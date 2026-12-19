@@ -2009,9 +2009,11 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   >, which asks about that `dev` alone ("Erase an old pool?", the focus on
   No, Esc no), naming the device, the disk it is on, the pool's name and
   both GUIDs, and saying that the backup has none of its data and the
-  restore erases it.  A yes passes `--accept-empty DEV` from then on;
-  Review plans again and lists it under Changes.  Not for a `dev` already
-  accepted.
+  restore erases it.  For a pool on LUKS or md (review-today P-5), it also
+  says what the pool is in and where ("dm-3, in a LUKS container on sdb2,
+  on ..."), from the problem's `container` and `container_at`.  A yes
+  passes `--accept-empty DEV` from then on; Review plans again and lists
+  it under Changes.  Not for a `dev` already accepted.
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
   problem, an old disk that holds none of the backup of a system whose
   backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu

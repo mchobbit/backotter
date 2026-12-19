@@ -1239,9 +1239,15 @@ pub const ZFS_STALE_POOL_TODO: &str = "If the old pool holds nothing you need (a
 pub const ZFS_STALE_POOL_TITLE: &str = "Erase an old pool?";
 /// DEV: the device; POOL: the pool's name (the restored pool's too); GUID
 /// and LIVE: the old pool's GUID and the backed-up pool's, when the plan
-/// names them; DISK: the disk it is on now.
-pub fn zfs_stale_pool(dev: &str, pool: Option<&str>, guid: Option<&str>, live: Option<&str>, disk: Option<&str>) -> String {
-    let on = disk.map(|d| format!(", on {d} right now,")).unwrap_or_default();
+/// names them; DISK: the disk it is on now; WITHIN: for a pool on LUKS or
+/// md, what it is in (`stale_pool_container`'s words).
+pub fn zfs_stale_pool(dev: &str, pool: Option<&str>, guid: Option<&str>, live: Option<&str>, disk: Option<&str>, within: Option<&str>) -> String {
+    let on = match (within, disk) {
+        (Some(w), Some(d)) => format!(", in {w}, on {d} right now,"),
+        (Some(w), None) => format!(", in {w},"),
+        (None, Some(d)) => format!(", on {d} right now,"),
+        (None, None) => String::new(),
+    };
     let named = pool.map(|p| format!(" named {p}")).unwrap_or_default();
     let id = guid.map(|g| format!(" (GUID {g})")).unwrap_or_default();
     let the = pool.map_or_else(|| "the pool".to_string(), |p| format!("the {p}"));
@@ -1252,6 +1258,20 @@ pub fn zfs_stale_pool(dev: &str, pool: Option<&str>, guid: Option<&str>, live: O
          If you go on, the restore erases it.  Nothing can give its data back after that.  To keep it, say No, then import it under another name and back up again, or restore onto another disk.\n\n\
          Erase {erase}?"
     )
+}
+/// A stale pool's container (`zfs_stale_pool`'s `container`, for a pool on
+/// LUKS or md: review-today P-5), as `zfs_stale_pool` says it: TYPE, the
+/// probe's name; AT, the target's device that holds it now.
+pub fn stale_pool_container(ty: &str, at: Option<&str>) -> String {
+    let what = match ty {
+        "crypto_LUKS" => "a LUKS container",
+        "linux_raid_member" => "an md (software RAID) array",
+        _ => "a container",
+    };
+    match at {
+        Some(a) => format!("{what} on {a}"),
+        None => what.to_string(),
+    }
 }
 pub const BTN_DONT: &str = "No";
 pub const BTN_TO_DISKS: &str = "Go back and change it";
@@ -1930,8 +1950,11 @@ mod tests {
             only_copy("sdb2", None, None, None),
             fs_unrecognised("sd0d", Some("gefs"), Some("/data"), true),
             fs_unrecognised("vg/x", None, None, false),
-            zfs_stale_pool("vdb1", Some("rpool"), Some("900"), Some("777"), Some("the WDC WD20EFRX-68EUZN0 (sdb)")),
-            zfs_stale_pool("vdb1", None, None, None, None),
+            zfs_stale_pool("vdb1", Some("rpool"), Some("900"), Some("777"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
+            zfs_stale_pool("vdb1", None, None, None, None, None),
+            zfs_stale_pool("dm-3", Some("rpool"), Some("900"), Some("777"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), Some(&stale_pool_container("crypto_LUKS", Some("sdb2")))),
+            zfs_stale_pool("md127", None, None, None, None, Some(&stale_pool_container("linux_raid_member", None))),
+            stale_pool_container("other", None),
             come_back_empty(3, false),
             left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)"),
             opens_disks(&["the system disk (CT1000P3PSSD8)".to_string(), "the /srv disk (WDC WD20EFRX-68EUZN0)".to_string()]),

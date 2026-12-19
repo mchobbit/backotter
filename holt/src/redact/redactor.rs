@@ -2,8 +2,8 @@ use crate::json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 use super::scrub::{
-    MOUNT_OPTIONS_MARK, Values, is_network_mount, scrub_mount_lines, scrub_recovery_keys,
-    scrub_report_passwords,
+    MOUNT_OPTION_KEYS, MOUNT_OPTIONS_MARK, PASSWORD_MARK, Values, is_secret_key, mount_entry,
+    scrub_recovery_keys, scrub_secrets_as,
 };
 use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
@@ -106,10 +106,9 @@ impl Redactor {
     fn text_as(&self, s: &str, words: bool, key: bool, mode: Values) -> String {
         let s = &scrub_recovery_keys(s);
         // Nor a network mount's options, nor a password (pass=, secret=
-        // and the like), --no-redact or not (RustAudit1 HD1-01, audit
-        // r2bugreport-3).
-        let s = &scrub_mount_lines(s);
-        let s = &scrub_report_passwords(s, mode);
+        // and the like), nor a URL's password, --no-redact or not
+        // (RustAudit1 HD1-01, audit r2bugreport-3, P-7): load's rule.
+        let s = &scrub_secrets_as(s, mode);
         let b = s.as_bytes();
         let mut out: Vec<u8> = Vec::with_capacity(b.len());
         let mut i = 0;
@@ -375,6 +374,10 @@ impl Redactor {
                                         self.str_val(s, k, Values::MountOptions)
                                     }
                                 }
+                                // A member named by a key: "password": "...".
+                                (_, Value::Str(s)) if is_secret_key(k) && !s.is_empty() => {
+                                    Value::Str(PASSWORD_MARK.to_string())
+                                }
                                 _ => self.val(x, k),
                             };
                             (self.key(k), v)
@@ -563,21 +566,3 @@ fn bin_fits(edge: Edge, wide: bool, b: &[u8], i: usize, len: usize) -> bool {
     edge.fits(&[unit(i.checked_sub(2)), b'x', unit(Some(i + len))], 1, 1)
 }
 
-/// The keys of a mount's options fields: fstab's and mountinfo's
-/// `options`, mountinfo's `super_options`.
-const MOUNT_OPTION_KEYS: [&str; 2] = ["options", "super_options"];
-
-/// Whether the object KV is a mount, and then whether a network one
-/// (`scrub::is_network_mount`): an fstab line (`type` with `spec` or
-/// `file`) or a mountinfo one (`fstype`).
-fn mount_entry(kv: &[(String, Value)]) -> Option<bool> {
-    let get = |k: &str| {
-        kv.iter()
-            .find(|(x, _)| x == k)
-            .and_then(|(_, v)| v.as_str())
-    };
-    let has = |k: &str| kv.iter().any(|(x, _)| x == k);
-    let fstype = get("fstype").or_else(|| get("type").filter(|_| has("spec") || has("file")))?;
-    let source = get("source").or_else(|| get("spec")).unwrap_or("");
-    Some(is_network_mount(fstype, source))
-}

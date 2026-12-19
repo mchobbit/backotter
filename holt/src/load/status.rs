@@ -452,6 +452,15 @@ pub(crate) struct Reading<'a> {
     /// (`restore_left_unfinished`): `next_stage` names the first of
     /// mount, restore and boot not done even once close's row reads done.
     pub left_unfinished: bool,
+    /// A target's raw device (a partition, or a disk with no table)
+    /// carries its md, LUKS, LVM or ZFS label with the layout's
+    /// identifier, as close's row reads them: an assemble stage made it
+    /// (the partition stage zeroes what was there), in this session or an
+    /// earlier one, ended or not.  Assemble can't make it again over that
+    /// (`next_stage`, audit review P-3's residual).  Not once a copy began
+    /// in this session (restore.started, any), as close's note needs too
+    /// (exec.rs `closed_before_made`, P-4).
+    pub assembled_seen: bool,
 }
 
 pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<'a> {
@@ -846,6 +855,11 @@ pub(crate) fn read_as<'a>(
     // `Close` once on-disk signatures match.
     let mut unsigned = vec![];
     let mut checked = 0usize;
+    // A raw device carries what assemble makes on it, with the layout's
+    // identifier: an md member's, a LUKS header's, a PV's or a pool's
+    // label.  The partition stage zeroes each partition's head and tail,
+    // so after it alone none does (`Reading::assembled_seen`).
+    let mut assembled_seen = false;
     let illumos = fam == Some(Family::Illumos);
     let mut check_raw = |name: &str, node: String| {
         // A replace's old device, or a spare that was in use: made as
@@ -878,6 +892,8 @@ pub(crate) fn read_as<'a>(
             checked += 1;
             if kind_at(sys, fam, &node).as_deref() != Some("zfs_member") {
                 unsigned.push(node);
+            } else {
+                assembled_seen = true;
             }
             return;
         }
@@ -903,6 +919,11 @@ pub(crate) fn read_as<'a>(
             } else {
                 unsigned.push(node);
             }
+        } else if matches!(
+            ty,
+            Some("linux_raid_member" | "crypto_LUKS" | "LVM2_member" | "zfs_member")
+        ) {
+            assembled_seen = true;
         }
     };
     for (src, tgt) in &mapping.pairs {
@@ -980,6 +1001,7 @@ pub(crate) fn read_as<'a>(
         openable,
         unfinished,
         left_unfinished,
+        assembled_seen: assembled_seen && !sys.exists(&restore_started_marker()),
     }
 }
 
@@ -1052,6 +1074,7 @@ fn next_stage(
     rows: &[(Stage, State, String)],
     unfinished: &[Stage],
     left_unfinished: bool,
+    assembled_seen: bool,
 ) -> Option<Stage> {
     if rows.last().is_some_and(|r| r.1 == State::Done) {
         let before_close = || rows.iter().take_while(|r| r.0 != Stage::Close);
@@ -1075,22 +1098,31 @@ fn next_stage(
         .take_while(|r| r.0 != Stage::Close)
         .find(|r| !matches!(r.1, State::Done | State::Nothing))
         .map_or(Stage::Close, |r| r.0);
-    if first == Stage::Assemble && closed_after_a_stop_in_making(rows, unfinished) {
+    if first == Stage::Assemble && closed_after_a_stop_in_making(rows, unfinished, assembled_seen) {
         return Some(Stage::Partition);
     }
     Some(first)
 }
 
-/// After a stop or failure in assemble or format (UNFINISHED holds it) and
-/// a close that let go of everything (close's row says only "not made:
-/// ...", its word when nothing of load's is open): assemble can't make
-/// again over what it made, and close's own note (exec.rs,
+/// After a stop or failure in assemble or format (UNFINISHED holds it), or
+/// an assemble that ran on these disks and no copy began since
+/// (ASSEMBLED_SEEN, `Reading::assembled_seen`: a `--through assemble` that
+/// ended leaves no mark), and a close that let go of everything (close's row says only
+/// "not made: ...", its word when nothing of load's is open): assemble
+/// can't make again over what it made, and close's own note (exec.rs,
 /// `closed_before_made`) says to start again with `--only partition
-/// --erase`, so `next` is partition, not assemble (audit review P-3).
-fn closed_after_a_stop_in_making(rows: &[(Stage, State, String)], unfinished: &[Stage]) -> bool {
-    unfinished
-        .iter()
-        .any(|s| matches!(s, Stage::Assemble | Stage::Format))
+/// --erase`, so `next` is partition, not assemble (audit review P-3, and
+/// its residual).  After the partition stage alone (then close) no raw
+/// device carries assemble's labels, and assemble stays next.
+fn closed_after_a_stop_in_making(
+    rows: &[(Stage, State, String)],
+    unfinished: &[Stage],
+    assembled_seen: bool,
+) -> bool {
+    (assembled_seen
+        || unfinished
+            .iter()
+            .any(|s| matches!(s, Stage::Assemble | Stage::Format)))
         && rows.last().is_some_and(|r| {
             r.0 == Stage::Close && r.1 == State::NotDone && r.2.starts_with("not made: ")
         })
@@ -1134,7 +1166,15 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
             }
         );
     }
-    match next_stage(&rows, &r.unfinished, r.left_unfinished) {
+    // Text mode has no Go on: with the tree closed after an unfinished
+    // restore, `next_stage`'s mount needs what assemble made opened first,
+    // which `--only open` does (audit review P-2; status_doc's `resume`
+    // says so with `opening`).
+    let next = match next_stage(&rows, &r.unfinished, r.left_unfinished, r.assembled_seen) {
+        Some(Stage::Mount) if r.openable => Some(Stage::Open),
+        n => n,
+    };
+    match next {
         None => out += "next: nothing; every stage is done\n",
         Some(s) => out += &format!("next: {}\n", s.name()),
     }
@@ -1295,7 +1335,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         Vec::new()
     };
     let mut next = if ok {
-        next_stage(&r.rows, &r.unfinished, r.left_unfinished)
+        next_stage(&r.rows, &r.unfinished, r.left_unfinished, r.assembled_seen)
     } else {
         None
     };
@@ -1450,10 +1490,18 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else if opening {
         resume_stages_opening(&r.rows, complete, booted)
     } else {
+        // From mount with this session's copy complete (restore.done,
+        // this layout's on these targets): a boot stage that failed, then
+        // close.  The copy isn't made again; mount, boot, close, as
+        // `resume_stages_opening` skips it (audit review P-1).  Boot's own
+        // check (the restored tree's marker file) still stands, and a
+        // later assemble or format stage takes restore.done away.
+        let copied = next == Some(Stage::Mount) && complete;
         next.map_or_else(Vec::new, |n| {
             Stage::WRITING
                 .iter()
                 .filter(|s| **s >= n)
+                .filter(|s| !(copied && **s == Stage::Restore))
                 .map(|s| s.name())
                 .collect()
         })
@@ -1584,14 +1632,36 @@ mod tests {
         let closed = rows((State::NotDone, "not made: /dev/vdb1, /dev/vdb2"));
         let open = rows((State::NotDone, "still open: /dev/md/0"));
         for u in [&[Stage::Assemble][..], &[Stage::Format][..]] {
-            assert_eq!(next_stage(&closed, u, false), Some(Stage::Partition), "{u:?}");
-            assert_eq!(next_stage(&open, u, false), Some(Stage::Assemble), "{u:?}");
+            assert_eq!(
+                next_stage(&closed, u, false, false),
+                Some(Stage::Partition),
+                "{u:?}"
+            );
+            assert_eq!(
+                next_stage(&open, u, false, false),
+                Some(Stage::Assemble),
+                "{u:?}"
+            );
         }
-        assert_eq!(next_stage(&closed, &[], false), Some(Stage::Assemble));
+        assert_eq!(
+            next_stage(&closed, &[], false, false),
+            Some(Stage::Assemble)
+        );
+        // P-3's residual: an assemble that ended (no mark), then close.
+        // What it made is on the raw devices: partition, as close's note.
+        assert_eq!(
+            next_stage(&closed, &[], false, true),
+            Some(Stage::Partition)
+        );
+        assert_eq!(next_stage(&open, &[], false, true), Some(Stage::Assemble));
         // Assemble done, format the first not done: as before.
         let mut f = closed.clone();
         f[1].1 = State::Done;
-        assert_eq!(next_stage(&f, &[Stage::Format], false), Some(Stage::Format));
+        assert_eq!(
+            next_stage(&f, &[Stage::Format], false, false),
+            Some(Stage::Format)
+        );
+        assert_eq!(next_stage(&f, &[], false, true), Some(Stage::Format));
     }
 
     /// The sample layout's MBR with its root partition `root` sectors long:
@@ -2543,6 +2613,16 @@ mod tests {
         assert_eq!(restore(&v), ("done".to_string(), String::new()));
         assert_eq!(v.bool_at(&["marks", "restore_complete"]), Some(true));
         golden("copy-done", &v);
+        // Text mode, this layout's start mark and no complete one (a restore
+        // that exited 1 with files lost, B1): partly, not "done, next:
+        // boot".
+        let done_mark = mark(&l, &s);
+        let _ = std::fs::remove_file(t.p(&restore_done_marker()));
+        let (_, ptext, _) = crate::load::run(&opts_j(&a), &l, &s);
+        assert!(ptext.contains("restore    partly"), "{ptext}");
+        assert!(ptext.contains("began and didn't end"), "{ptext}");
+        assert!(!ptext.contains("next: boot"), "{ptext}");
+        t.file(&restore_done_marker(), done_mark);
         // Text mode's rows: done with both marks, as with none.
         let (_, text2, _) = crate::load::run(&opts_j(&a), &l, &s);
         assert_eq!(text, text2);
@@ -3108,6 +3188,146 @@ mod tests {
         assert_eq!(doc_of(&l, &a, &s).1.get_str("next"), Some("close"));
     }
 
+    /// Audit review P-2: a LUKS tree closed after this session's restore
+    /// didn't end (here: the copy began, then close).  Text mode said
+    /// `next: mount`, which fails on a closed container; it says `open`,
+    /// as Go on's stages begin.  Under --json `next` stays mount (Go on's
+    /// `resume.stages` say open first).  With the container open again, or
+    /// on a layout with nothing to open, it's mount as before.
+    #[test]
+    fn audit_p2_text_next_opens_a_closed_tree_first() {
+        let t = rescue_j("status-p2-closed-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = luks_keyfile();
+        formatted(&t);
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        record(&t, &l, &s);
+        t.file(&format!("{RUN_DIR}/keys/cryptroot"), "k");
+        t.file(&restore_started_marker(), mark(&l, &s));
+        let base = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "status",
+        ];
+        let text = |s: &Sys| crate::load::run(&opts_j(&base), &l, s).1;
+        let out = text(&s);
+        assert!(
+            out.contains("\nclose      done") && out.ends_with("\nnext: open\n"),
+            "{out}"
+        );
+        let v = doc_of(&l, &[&base[..], &["--json"]].concat(), &s).1;
+        assert_eq!(v.get_str("next"), Some("mount"));
+        assert_eq!(
+            v.at(&["resume", "stages"]).unwrap().compact(),
+            r#"["open","mount","restore","boot","close"]"#
+        );
+        // The copy complete, boot not run (a boot stage that failed, then
+        // close): open still comes first.
+        t.file(&restore_done_marker(), mark(&l, &s))
+            .file(&boot_started_marker(), mark(&l, &s));
+        assert!(text(&s).ends_with("\nnext: open\n"), "{}", text(&s));
+        // Opened again (its node there): assemble's row done, nothing to
+        // open, so not open (the fake node holds no filesystem: format).
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let r = read(&lay, &opts_j(&base), &s);
+        for (_, node) in &r.built.made {
+            t.file(&crate::other::node_path(&s, node), "");
+        }
+        let out = text(&s);
+        assert!(
+            out.contains("\nassemble   done") && !out.contains("next: open"),
+            "{out}"
+        );
+    }
+
+    /// Audit review P-3's residual: a `--through assemble` that ended (no
+    /// unfinished mark), then `--only close`.  Close's row says only "not
+    /// made" (format never ran) and its note says to start again with
+    /// `--only partition --erase`; status said `next: assemble`, which
+    /// can't make again over what it made.  The LUKS header assemble made
+    /// is on its partition: next is partition, as the note.  After the
+    /// partition stage alone (no header: it zeroes the partitions), then
+    /// close, assemble is next, as before.
+    #[test]
+    fn audit_p3_next_after_an_ended_assemble_and_close_is_partition() {
+        let t = rescue_j("status-p3-assembled-closed", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = luks_keyfile();
+        record(&t, &l, &s);
+        let base = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "status",
+        ];
+        let next = |s: &Sys| {
+            let out = crate::load::run(&opts_j(&base), &l, s).1;
+            let v = doc_of(&l, &[&base[..], &["--json"]].concat(), s).1;
+            (
+                out.lines().last().unwrap_or("").to_string(),
+                v.get_str("next").map(str::to_string),
+                out,
+            )
+        };
+        // Partition, then close: nothing of assemble's on the disk.
+        let (text, json, out) = next(&s);
+        assert!(
+            out.contains("\nclose      not done       (not made: "),
+            "{out}"
+        );
+        assert_eq!(
+            (text.as_str(), json.as_deref()),
+            ("next: assemble", Some("assemble")),
+            "{out}"
+        );
+        // Assemble ended (its LUKS header there), then close.
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        let (text, json, out) = next(&s);
+        assert!(
+            out.contains("\nassemble   not done")
+                && out.contains("(not made: /dev/vdb1, /dev/vdb2)"),
+            "{out}"
+        );
+        assert_eq!(
+            (text.as_str(), json.as_deref()),
+            ("next: partition", Some("partition")),
+            "{out}"
+        );
+        // A copy began in this session (restore.started, any): close's
+        // note isn't given then (P-4), and `next` is as before.
+        t.file(&restore_started_marker(), "x\n");
+        let (text, json, out) = next(&s);
+        assert_eq!(
+            (text.as_str(), json.as_deref()),
+            ("next: assemble", Some("assemble")),
+            "{out}"
+        );
+        std::fs::remove_file(t.p(&restore_started_marker())).unwrap();
+        // Still open (its node there): close comes first, not partition.
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let r = read(&lay, &opts_j(&base), &s);
+        for (_, node) in &r.built.made {
+            t.file(&crate::other::node_path(&s, node), "");
+        }
+        let (text, _, out) = next(&s);
+        assert_ne!(text, "next: partition", "{out}");
+    }
+
     /// An NTFS the source's fstab mounts, on the target as found (the
     /// source's own disk in place, a resume, `--only mount`): mounted as
     /// main mounted it, so the backup's files under it go into it, not onto
@@ -3589,11 +3809,18 @@ mod tests {
             }
             // Where it isn't done and the session's partition stage wrote
             // the disk, Go on (Try again) runs from mount to close: the
-            // tree is mounted again before the copy or boot runs.
+            // tree is mounted again before the copy or boot runs.  With
+            // the copy complete (restore.done), not the copy again: mount,
+            // boot, close (audit review P-1).
             if c.next.is_some() && c.record && !c.opened {
+                let stages = if c.complete {
+                    r#"["mount","boot","close"]"#
+                } else {
+                    r#"["mount","restore","boot","close"]"#
+                };
                 assert_eq!(
                     v.at(&["resume"]).unwrap().compact(),
-                    r#"{"go_on":true,"why":[],"stages":["mount","restore","boot","close"]}"#,
+                    format!(r#"{{"go_on":true,"why":[],"stages":{stages}}}"#),
                     "{}",
                     c.name
                 );

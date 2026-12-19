@@ -11922,6 +11922,90 @@ fn a_disk_that_boots_by_bios_too_gets_its_bios_boot_code_back() {
     assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
 
+/// `corpus_json(name)` with a BIOS boot partition added to its first disk
+/// at AT (SECTORS long), and the disk's boot code GRUB's with its core
+/// there (CORE) or not found there.
+fn with_bios_boot(name: &str, at: u64, sectors: u64, core: bool) -> String {
+    let mut v = crate::json::parse(&corpus_json(name)).unwrap();
+    let disk = v.at_mut(&["storage", "disks", "0"]).unwrap();
+    let parts = disk
+        .get_mut("partitions")
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    let n = parts.len() + 1;
+    parts.push(
+        crate::json::parse(&format!(
+            r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "start_lba": {at}, "end_lba": {}, "sectors": {sectors}, "start_bytes": {}, "size_bytes": {}, "type": "21686148-6449-6e6f-744e-656564454649", "type_name": "BIOS boot", "uuid": "bc000000-0000-4000-8000-0000000000bb", "partlabel": "bios", "attributes": "0x0000000000000000", "attribute_flags": [], "links": [], "holders": [], "mounted_at": [], "content": null}}"#,
+            at + sectors - 1,
+            at * 512,
+            sectors * 512
+        ))
+        .unwrap(),
+    );
+    disk.put(
+        "boot_code",
+        crate::json::parse(&format!(
+            r#"{{"kind": "grub2", "first_bytes": "eb639000000000000000000000000000", "grub_core_lba": {at}, "grub_boot_drive": "0xff", "grub_core_present": {core}, "grub_core_in": "partition"}}"#
+        ))
+        .unwrap(),
+    );
+    v.compact()
+}
+
+/// Every stage's commands, as the plan shows them.
+fn all_stages(b: &Built) -> String {
+    [
+        Stage::Partition,
+        Stage::Assemble,
+        Stage::Format,
+        Stage::Mount,
+        Stage::Restore,
+        Stage::Boot,
+        Stage::Close,
+    ]
+    .iter()
+    .map(|st| text(b.stage(*st)))
+    .collect()
+}
+
+/// cmds2-3, B5 (option 3): a UEFI disk that boots by BIOS too (GRUB's core
+/// in its BIOS boot partition), restored by an arm that writes no BIOS
+/// GRUB (Debian's generic UEFI GRUB, Fedora's through shim), gets a
+/// WARNING that it boots by UEFI only and how to install GRUB for BIOS by
+/// hand; nothing a stage runs changes.  A BIOS boot partition with no core
+/// in the dump, an arm that writes the BIOS GRUB (`AnduinOS`, the
+/// transactional one, `TrueNAS`) and a BIOS source get none.
+#[test]
+fn a_disk_that_boots_by_bios_too_is_warned_of_when_its_bios_code_isnt_written() {
+    for (name, at, sectors, tool) in [
+        ("debian13-hostile", 16_517_120u64, 2048u64, "grub-install"),
+        ("fedora44-uefi", 33_552_384, 2015, "grub2-install"),
+    ] {
+        let b = built_from(&with_bios_boot(name, at, sectors, true), &[]);
+        let warned: Vec<&String> = b.notes.iter().filter(|n| n.contains("boots by BIOS too")).collect();
+        assert_eq!(warned.len(), 1, "{name}: {:#?}", b.notes);
+        let n = warned[0];
+        assert!(
+            n.starts_with("WARNING: vda boots by BIOS too (GRUB's core is in its BIOS boot partition, vda")
+                && n.contains("this restore writes no BIOS boot code, so /dev/vdb boots by UEFI only")
+                && n.contains(&format!("`{tool} --target=i386-pc /dev/vdb` in a chroot of the restored system")),
+            "{name}: {n}"
+        );
+        let none = built_from(&with_bios_boot(name, at, sectors, false), &[]);
+        assert!(!none.notes.iter().any(|n| n.contains("boots by BIOS too")), "{name}: {:#?}", none.notes);
+        assert_eq!(all_stages(&b), all_stages(&none), "{name}");
+        assert_eq!(b.problems, none.problems, "{name}");
+    }
+    for name in ["anduinos2", "microos", "truenas25", "rocky10-lvm"] {
+        let b = built_from(&corpus_json(name), &[]);
+        assert!(
+            !b.notes.iter().any(|n| n.contains("boots by BIOS too")),
+            "{name}: {:#?}",
+            b.notes
+        );
+    }
+}
+
 /// cmds2-4: the source's grub.cfg had an entry os-prober made (Windows on
 /// another disk, `GRUB_DISABLE_OS_PROBER=false`).  The boot stage's grub.cfg
 /// commands, run over a fake target whose grub-mkconfig adds what os-prober

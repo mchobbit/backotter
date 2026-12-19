@@ -4,7 +4,7 @@
 use super::{MIB, arr, put, run, s, u, zfs_root_tree};
 use crate::json::Value;
 use crate::parttable::build::mbr_entry;
-use crate::probe::zfs;
+use crate::probe::{luks, md, zfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
@@ -822,6 +822,316 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
     for x in ["exported ZFS pool rpool", "on vdb1", "GUID 777", "isn't in the backup"] {
         assert!(w[0].contains(x), "{x:?}: {}", w[0]);
     }
+}
+
+/// What a probe of IMG finds first, as the dump writes a device's content.
+fn probed(img: &[u8]) -> Value {
+    crate::probe::probe_all(&crate::bytes::MemSource(img.to_vec()))
+        .first()
+        .unwrap_or_else(|| panic!("nothing probed"))
+        .to_json()
+}
+
+/// `zfs_stale_dump(true)`'s V with the stale pool moved off vdb1 into a
+/// stack on it (review-today P-5): vdb1's content BASE, and STACK, each a
+/// (name, md array or not, its dm target, its slaves) from the bottom up,
+/// the last one holding the stale pool's label (GUID 900).
+fn stale_stacked(v: &Value, base: &Value, stack: &[(&str, bool, &str, &[&str])]) -> Value {
+    let mut v = v.clone();
+    let parts = v
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.get_str("name") == Some("vdb"))
+        .and_then(|d| d.get_mut("partitions"))
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    let p = parts
+        .iter_mut()
+        .find(|p| p.get_str("name") == Some("vdb1"))
+        .unwrap();
+    let pool = p.get("content").unwrap().clone();
+    assert_eq!(pool.get_str("type"), Some("zfs_member"));
+    p.put("content", base.clone());
+    let top = stack.last().unwrap().0;
+    for (i, (name, md, target, slaves)) in stack.iter().enumerate() {
+        let slaves: Vec<Value> = slaves.iter().map(|s| Value::from(*s)).collect();
+        let mut e = crate::json::parse(&format!(
+            r#"{{"name": "{name}", "path": "/dev/{name}", "kind": "{}", "size_bytes": 7340032, "holders": [], "partition_table": null, "partitions": []}}"#,
+            if *md { "md" } else { "dm" }
+        ))
+        .unwrap();
+        e.put("slaves", slaves.clone());
+        if *md {
+            let members: Vec<Value> = slaves
+                .iter()
+                .enumerate()
+                .map(|(n, s)| {
+                    crate::json::Obj::new()
+                        .set("device", s.clone())
+                        .set("slot", n.to_string())
+                        .set("state", "in_sync")
+                        .build()
+                })
+                .collect();
+            e.put(
+                "md",
+                crate::json::Obj::new()
+                    .set("level", "raid1")
+                    .set("raid_disks", 1)
+                    .set("metadata_version", "1.2")
+                    .set("members", members)
+                    .build(),
+            );
+        } else {
+            e.put(
+                "dm",
+                crate::json::Obj::new()
+                    .set("dm_name", format!("old{i}"))
+                    .set("target", *target)
+                    .build(),
+            );
+        }
+        if *name == top {
+            e.put("content", pool.clone());
+        } else {
+            e.put("content", Value::Null);
+        }
+        let sect = if *md { "md_arrays" } else { "dm_devices" };
+        if v.at(&["storage", sect]).and_then(Value::as_array).is_none() {
+            v.get_mut("storage").unwrap().put(sect, Vec::<Value>::new());
+        }
+        v.at_mut(&["storage", sect])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(e);
+    }
+    for l in v
+        .at_mut(&["storage", "zfs", "pools_from_labels"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .filter(|l| l.get_str("pool_guid") == Some("900"))
+    {
+        l.put("member_devices", vec![Value::from(top)]);
+    }
+    v
+}
+
+/// Review-today P-5 (LA6's `zfs_stale_pool` saw a stale pool only on a
+/// disk or partition): the stale same-named pool is on LUKS or md on vdb1,
+/// restored in place with --erase.  Refused (exit 4, nothing written) where
+/// the target holds right now the container whose wipe erases the pool:
+/// a LUKS container load formats anew (also under LVM), an md array whose
+/// labels the partition stage zeroes on its members.  The problem names
+/// the device, the container and where it is (`container`,
+/// `container_at`); `--accept-empty DEV` goes on.  Not refused: another
+/// LUKS UUID or another md creation time there (not that container), a
+/// blank target, a run that wipes nothing, a LUKS2 header the dump kept, an
+/// md array whose data begins past the stage's 4 MiB (its front labels
+/// stay), an LV on a plain PV (vgcfgrestore puts it back where it was).
+#[test]
+fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
+    use crate::load::codes::{Problem, ProblemCode};
+    let (src, v) = zfs_stale_dump(true);
+    let stale = |p: &[Problem]| -> Vec<Problem> {
+        p.iter()
+            .filter(|x| x.code == ProblemCode::ZfsStalePool)
+            .cloned()
+            .collect()
+    };
+    // vdd: the 16 MiB disk, vdd1 at sector 2048 holding IMG.
+    let rescue = |name: &str, img: Option<&[u8]>| {
+        let mut vdd = vec![0u8; 16 * MIB];
+        let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+        vdd[..512].copy_from_slice(&vdb[..512]);
+        if let Some(i) = img {
+            put(&mut vdd, 2048, i);
+        }
+        zfs_stale_rescue(&src, name, &vdd)
+    };
+    const LUKS_U: &str = "5ca1ab1e-0000-4000-8000-0000000000aa";
+    let luks_img = luks::sample::luks2(LUKS_U, "old");
+    let luks_base = probed(&luks_img);
+    assert_eq!(luks_base.get_str("type"), Some("crypto_LUKS"));
+    let on_luks: &[(&str, bool, &str, &[&str])] = &[("dm-9", false, "crypt", &["vdb1"])];
+
+    // LUKS in place: refused, naming the container.
+    let vl = stale_stacked(&v, &luks_base, on_luks);
+    let t = rescue("rescue-p5-luks", Some(&luks_img));
+    let (p, _) = zfs_stale_plan(&vl, &t, &[]);
+    let s = stale(&p);
+    assert_eq!(s.len(), 1, "{p:?}");
+    let f = |k: &str| s[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("pool"), f("guid"), f("live_guid")),
+        (
+            Some("dm-9".into()),
+            Some("vdd".into()),
+            Some("rpool".into()),
+            Some("900".into()),
+            Some("777".into())
+        )
+    );
+    assert_eq!(
+        (f("container"), f("container_at")),
+        (Some("crypto_LUKS".into()), Some("vdd1".into()))
+    );
+    for w in [
+        "dm-9: the exported ZFS pool rpool (GUID 900) is on dm-9, over the LUKS container vdb1",
+        &format!("(UUID {LUKS_U}), which is on /dev/vdd1 right now"),
+        "not the imported rpool (GUID 777)",
+        "no backup has it",
+        "the partition stage wipes /dev/vdd, and with it that LUKS container",
+        "zpool import 900 NEWNAME",
+        "--accept-empty dm-9",
+    ] {
+        assert!(s[0].text.contains(w), "{w:?}: {}", s[0].text);
+    }
+    // The way through, and a run that wipes nothing.
+    let (p, _) = zfs_stale_plan(&vl, &t, &["--accept-empty", "dm-9"]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    assert!(
+        !p.iter().any(|x| x.text.starts_with("--accept-empty dm-9")),
+        "{p:?}"
+    );
+    let (p, _) = zfs_stale_plan(&vl, &t, &["--only", "mount"]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    // Neighbours: another LUKS container there, a blank target.
+    let other = luks::sample::luks2("5ca1ab1e-0000-4000-8000-0000000000bb", "old");
+    let t2 = rescue("rescue-p5-luks-other", Some(&other));
+    assert!(stale(&zfs_stale_plan(&vl, &t2, &[]).0).is_empty());
+    let t3 = rescue("rescue-p5-luks-blank", None);
+    let (pb, _) = zfs_stale_plan(&vl, &t3, &[]);
+    assert!(stale(&pb).is_empty(), "{pb:?}");
+    // ... and the in-place problems are the blank one's plus this one.
+    let others = |p: &[Problem]| -> Vec<String> {
+        p.iter()
+            .filter(|x| x.code != ProblemCode::ZfsStalePool)
+            .map(|x| x.text.clone())
+            .collect()
+    };
+    assert_eq!(others(&zfs_stale_plan(&vl, &t, &[]).0), others(&pb));
+    // A header the dump kept: luksHeaderRestore keeps the volume key.
+    let mut kept = vl.clone();
+    kept.get_mut("storage").unwrap().put(
+        "luks_headers",
+        vec![
+            crate::json::Obj::new()
+                .set("device", "vdb1")
+                .set("file", "vdb1.luks")
+                .build(),
+        ],
+    );
+    assert!(stale(&zfs_stale_plan(&kept, &t, &[]).0).is_empty());
+
+    // LVM on LUKS: the LUKS container under it.
+    let lvm_on_luks: &[(&str, bool, &str, &[&str])] = &[
+        ("dm-8", false, "crypt", &["vdb1"]),
+        ("dm-9", false, "lvm", &["dm-8"]),
+    ];
+    let vll = stale_stacked(&v, &luks_base, lvm_on_luks);
+    let s = stale(&zfs_stale_plan(&vll, &t, &[]).0);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0].str_field("dev"), Some("dm-9"));
+    assert_eq!(s[0].str_field("container"), Some("crypto_LUKS"));
+    // An LV on a plain PV: put back where it was, not refused.
+    let pv = crate::json::parse(
+        r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-0000aa", "label": null, "version": "LVM2 001"}"#,
+    )
+    .unwrap();
+    let on_pv: &[(&str, bool, &str, &[&str])] = &[("dm-9", false, "lvm", &["vdb1"])];
+    assert!(stale(&zfs_stale_plan(&stale_stacked(&v, &pv, on_pv), &t, &[]).0).is_empty());
+
+    // md in place, its data 1 MiB into the member: refused.
+    let md_img = md::sample::v1(8 * MIB, 4096, "old:9", 1, 0, 0);
+    let md_base = |off: u64, created: Option<u64>| {
+        let mut c = probed(&md_img);
+        assert_eq!(c.get_str("type"), Some("linux_raid_member"));
+        c.put("data_offset_bytes", off);
+        c.put("component_size_bytes", 8 * MIB as u64 - off - 65536);
+        if let Some(n) = created {
+            c.put("creation_time", n);
+        }
+        c
+    };
+    let on_md: &[(&str, bool, &str, &[&str])] = &[("md9", true, "", &["vdb1"])];
+    let tm = rescue("rescue-p5-md", Some(&md_img));
+    let vm = stale_stacked(&v, &md_base(1 << 20, None), on_md);
+    let s = stale(&zfs_stale_plan(&vm, &tm, &[]).0);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(
+        (
+            s[0].str_field("dev"),
+            s[0].str_field("container"),
+            s[0].str_field("container_at")
+        ),
+        (Some("md9"), Some("linux_raid_member"), Some("vdd1"))
+    );
+    assert!(
+        s[0].text.contains("over the md array member vdb1")
+            && s[0].text.contains("--accept-empty md9"),
+        "{}",
+        s[0].text
+    );
+    let (p, _) = zfs_stale_plan(&vm, &tm, &["--accept-empty", "md9"]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    // Neighbours: its data 5 MiB in (the front labels stay); another
+    // array's member (made at another time) there.
+    let vm5 = stale_stacked(&v, &md_base(5 << 20, None), on_md);
+    assert!(stale(&zfs_stale_plan(&vm5, &tm, &[]).0).is_empty());
+    let here = probed(&md_img).get("creation_time").and_then(Value::as_u64);
+    let vmt = stale_stacked(&v, &md_base(1 << 20, Some(here.unwrap_or(0) + 1)), on_md);
+    assert!(stale(&zfs_stale_plan(&vmt, &tm, &[]).0).is_empty());
+
+    // The pool on a partition of the array (ZFS partitions an md device it
+    // is given whole: md9p1; the VM check's case): load makes no partitions
+    // inside an md array, and the array's table goes with its front.
+    let on_part = |v: &Value| {
+        let mut v = v.clone();
+        let a = v
+            .at_mut(&["storage", "md_arrays"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .find(|a| a.get_str("name") == Some("md9"))
+            .unwrap();
+        let pool = a.get("content").unwrap().clone();
+        a.put("content", Value::Null);
+        let mut part = crate::json::parse(
+            r#"{"name": "md9p1", "path": "/dev/md9p1", "number": 1, "start_lba": 2048, "size_bytes": 4194304}"#,
+        )
+        .unwrap();
+        part.put("content", pool);
+        a.put("partitions", vec![part]);
+        for l in v
+            .at_mut(&["storage", "zfs", "pools_from_labels"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .filter(|l| l.get_str("pool_guid") == Some("900"))
+        {
+            l.put("member_devices", vec![Value::from("md9p1")]);
+        }
+        v
+    };
+    let vp = on_part(&vm);
+    let s = stale(&zfs_stale_plan(&vp, &tm, &[]).0);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(
+        (
+            s[0].str_field("dev"),
+            s[0].str_field("container"),
+            s[0].str_field("container_at")
+        ),
+        (Some("md9p1"), Some("linux_raid_member"), Some("vdd1"))
+    );
+    assert!(s[0].text.contains("--accept-empty md9p1"), "{}", s[0].text);
+    let (p, _) = zfs_stale_plan(&vp, &tm, &["--accept-empty", "md9p1"]);
+    assert!(stale(&p).is_empty(), "{p:?}");
+    // Its data 5 MiB in: the array's table stays, and the partition.
+    assert!(stale(&zfs_stale_plan(&on_part(&vm5), &tm, &[]).0).is_empty());
 }
 
 /// zfs-6's other half: a hot spare's label on a device no imported pool

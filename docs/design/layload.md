@@ -160,7 +160,13 @@ this session's restore stage began and didn't end (`restore.started`
 without `restore.done`), its boot stage did (`boot.started` without
 `boot.done`), the open stage took the disks and no boot stage ended since,
 or its partition stage wrote them and the copy and the boot stage haven't
-both ended since, `next` is mount, not "nothing" (audit list A, entry 1).
+both ended since, `next` is mount, not "nothing" (audit list A, entry 1);
+in text mode `open` when what assemble made is there, closed (audit review
+P-2).  With the copy complete (`restore.done`), Go on's stages from there
+are mount, boot, close, not the copy again (audit review P-1).  An assemble
+or format stage removes `restore.done` as it begins: it makes anew what
+the copy is in (a text `--only format` over a finished restore; under
+`--json` that is refused, `remake_after_restore`).
 A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 
@@ -228,11 +234,22 @@ the table:
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
   partitions at their recorded sectors, types and boot flags.
-- Hybrid MBRs: recreated from `protective_mbr.entries`.
+- Hybrid MBRs are not recreated.  sfdisk writes a plain protective MBR (one
+  0xEE entry), and only its active byte and disk signature are put back from
+  `protective_mbr`; the hybrid's other entries are lost, so what reads only
+  the MBR (BIOS-booted Windows on GPT, Boot Camp, some boot ROMs) won't find
+  them.  The plan says so in a WARNING note (load/biosboot.rs,
+  `hybrid_mbr_note`: the entries by GPT partition, type and active flag, and
+  how to make them again with gdisk), and dump warns of it too.  (The
+  write-table path for the other systems, load/writetable.rs, does write the
+  entries.)
 
 Partitions keep their exact sectors, so alignment and every offset recorded
 inside them stay valid.  The BIOS boot partition and the gap after the MBR
-are left empty: `boot` writes GRUB there.
+are left empty: `boot` writes GRUB there where its arm installs GRUB for
+BIOS.  A Linux dump doesn't record the MBR's 440 bytes of code, so no other
+BIOS boot code comes back; the plan's WARNING notes name each shape that
+loses it (`boot`, "BIOS boot code that isn't written back").
 
 Raw GPT partitions (`raw_partition` in the dump, `src/rawpart.rs` and
 `load/rawvol.rs`; docs/design/gnome-os.md, GN3: a DPS usr or usr-verity
@@ -629,7 +646,9 @@ efivarfs bound in):
      Secure Boot on must enroll the MOK again (`mokutil --import`).
    - GRUB's core in a BIOS boot partition (AnduinOS installs both): a
      `grub-install --target=i386-pc` on each disk whose BIOS boot partition
-     held GRUB's core in the dump, before `update-grub`.
+     held GRUB's core in the dump, before `update-grub`.  The other UEFI
+     arms (the generic one, GRUB 2 through shim, the rest) write no BIOS
+     GRUB: see "BIOS boot code that isn't written back" below.
    - systemd-boot: `bootctl install`.  For Gentoo's `bls` and `uki`
      layouts it runs in `BOOTCTL_KEEP_ETC`, which puts
      `/etc/kernel/entry-token` back as the source had it (bootctl would
@@ -829,6 +848,37 @@ Detailed in docs/design/kde-linux.md; `load/kdelinux.rs` is the code.
   `VARIANT_ID` other than `testing`, BIOS, `--new-uuids`, `--fit-largest`,
   an active systemd-homed home, and an image file too big for the target.
 
+### BIOS boot code that isn't written back
+
+Audit B5 (2026-12-19, option 3): each shape below is found from the dump
+alone and gets a WARNING note in the plan (text mode's `# Notes (the
+plan's):` block, repeated on stderr at the end of a run; `--json`'s
+`notes`, code `other`).  Nothing is refused, and no stage writes anything
+else because of them; notes aren't in `plan_sha256`.
+
+- A UEFI source whose disk boots by BIOS too (GRUB's core in its BIOS boot
+  partition: cloud images, "both firmwares" installs), restored by a boot
+  stage that writes no BIOS GRUB to that disk (`bios_core_note`, audit
+  cmds2-3): the disk boots by UEFI only; the note gives the
+  `grub-install --target=i386-pc` (Fedora's `grub2-install`) to run by
+  hand.  The arms that write it (AnduinOS's, the transactional one,
+  TrueNAS's) get no note; a BIOS boot partition with no core in the dump
+  gets none either (`grub_core_partition_devices`' plain note, where those
+  arms call it).
+- A BIOS source whose MBR holds boot code that isn't GRUB's (syslinux's
+  mbr.bin, install-mbr, a Windows MBR) and starts GRUB installed to a
+  partition (`partition_grub_note`, audit r2fields-8): the restored MBR
+  has no code; the note says how to put a generic MBR or GRUB back, and
+  that the boot stage's `grub-install` to the partition has no `--force`.
+- A hybrid MBR (`hybrid_mbr_note`, audit fit-1 and cmds-4): see
+  `partition`.
+- A Puppy that booted by BIOS (load/puppy.rs, `puppy_bios_note`, audit
+  niche-2): only Puppy's UEFI boot is restored and no NVRAM entry is made;
+  the note gives the `efibootmgr` line to make one by hand.
+
+dump warns of the last three (report.rs, `warn_boot_code`); the first
+depends on which boot arm load picks, so only the plan says it.
+
 ### UEFI boot entries
 
 On the same machine with the original partition GUIDs, the firmware's old
@@ -875,7 +925,9 @@ done as close began (a stop before format), close that leaves nothing open
 ends 0 with a note naming `--only partition --erase`, while a "not made"
 after a format that read done, or after a copy began (`restore.started`),
 is still close's failure; status then names partition next, not
-assemble.  Close's other steps ask first too: each md member's `bko-holt
+assemble (after a stop marked unfinished, or after an assemble that ended
+when its md, LUKS, LVM or ZFS labels are on the targets' raw devices and
+no copy began: audit review P-3 and its residual).  Close's other steps ask first too: each md member's `bko-holt
 md-lbs` runs only when `mdadm --examine` finds a superblock on it (a member
 of an array assemble never made has none, and is skipped, said, 0), and an
 LV's ACTIVATION_SKIP or read-only flag is set only when `lvs` finds the LV
@@ -1084,8 +1136,11 @@ The tool erases disks.  So:
    record of a target with neither serial nor WWID names it by kernel
    name and size alone: the erase gate takes it only while that target
    still carries the table the record says (each partition at its
-   sectors), so another disk of that size that came up under the name is
-   refused without `--erase`.
+   sectors), or, for a source disk with no table, while it has no table
+   and no partitions and holds nothing but that disk's content (its type
+   and UUID; a ZFS member's pool by its name) or nothing at all
+   (review-today P-8), so another disk of that size that came up under the
+   name is refused without `--erase`.
    RUN_DIR is a tmpfs: a reboot forgets the records along with the
    session's mounts, imports and activations, so after one the disks count
    as found again and `--erase` starts over; so does a disk that comes back
@@ -1252,7 +1307,7 @@ except that the "target is smaller" problem now names the flag.
   extended partition, are refused with the reason.  So is moving a partition
   whose bytes the dump holds to put back where they were (an unmounted ESP, a
   boot area): a BIOS boot partition is not one of those, since `grub-install`
-  in the `boot` stage makes it again.  A FAT that moves is the one other
+  in the `boot` stage makes it again (where its arm installs GRUB for BIOS).  A FAT that moves is the one other
   thing that knows where it is: its BPB records its partition's first
   sector, which `mkfs.fat` is given as `-h`, so the fit writes the new one
   down, and refuses the move if what's recorded was never the partition's

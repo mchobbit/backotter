@@ -54,6 +54,9 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      backup's rpool (another GUID: zfs_stale_pool, audit
                      2026-12-14 list A, entry 6; A14), gone once
                      --accept-empty sdb2 names it
+  app-lovelace-stale-pool-luks  the same, the old pool on dm-3, in a LUKS
+                     container on sdb2 (review-today P-5), gone once
+                     --accept-empty dm-3 names it
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
   app-lovelace-stays  app-lovelace, the Crucial's grow saying / keeps its
@@ -714,6 +717,66 @@ def nonext_done():
     st["resume"] = {"go_on": False, "why": ["/dev/vdb: it can't be told from the source machine's own disk (the dump or the disk has no serial or WWID to compare), so an earlier restore there can't be told from the old system, and this session has no record that load's partition stage wrote it (a reboot forgets them)"], "stages": []}
     write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), st)
     open(os.path.join(SC, scen, "README"), "w").write(readme)
+
+
+def unmounted_status(stages):
+    """app-rec-wiped's Try again status when, after the failed boot stage,
+    the tree was unmounted from the shell (or closed): the copy complete
+    (restore.done), boot not run, the tree's rows unseen; next mount, and
+    Go on's STAGES as bko-holt gives them (audit review P-1)."""
+    st = status_after_restore()
+    for r in st["stages"]:
+        if r["name"] == "mount":
+            r.update(state="not_done", why="not mounted: /mnt/bko-target")
+        elif r["name"] in ("restore", "boot"):
+            r.update(state="unknown", why="the tree isn't mounted, so this can't be seen")
+    st.update(next="mount", all_done=False)
+    st["resume"] = {"go_on": True, "why": [], "stages": stages}
+    return st
+
+
+def unmounted():
+    """Audit review P-1: the boot stage fails after its key steps (the
+    secrets wiped), then the tree is unmounted from the shell, md1_crypt
+    still open.  Try again runs status's mount, boot, close (not the copy
+    again: it is complete), with no secret.  And the same after a close:
+    Go on opens first, which needs the passphrase that was wiped, so
+    Try again runs nothing."""
+    base = ("Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:\n"
+            "app-rec-wiped's run (the secrets wiped at keys_done, then the boot stage fails), then\n")
+    plan = open(os.path.join(REC, "04-plan", "stdout")).read()
+    scen = "app-rec-unmounted"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), unmounted_status(["mount", "boot", "close"]))
+    write(scen, "31-plan", load("plan", (), MAPS, 0, only=True, wiped=True), raw=plan)
+    write(scen, "32-mount", load("only-mount", (), MAPS, 0, commit=True, wiped=True),
+          events=stream(one_stage("mount"), "Built: the recorded mount stage alone."))
+    write(scen, "33-boot", load("only-boot", (), MAPS, 0, commit=True, wiped=True),
+          events=stream(with_wipe(one_stage("boot")), "Built: the recorded boot stage alone, its wipe and keys_done again (no key step ran)."))
+    write(scen, "34-close", load("only-close", (), MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    open(os.path.join(SC, scen, "README"), "w").write(
+        base + "the tree unmounted from the shell (md1_crypt still open).  Try again's status gives\n"
+        "mount, boot, close (the copy is complete: audit review P-1); bko-rescue runs them, with\n"
+        "no secret, to Done.\n")
+    scen = "app-rec-closed-wiped"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    st = unmounted_status(["open", "mount", "boot", "close"])
+    for r in st["stages"]:
+        if r["name"] == "assemble":
+            r.update(state="not_done", why="missing: /dev/mapper/md1_crypt")
+        elif r["name"] == "close":
+            r.update(state="done", why="")
+    st["open"] = {"containers": [], "pools": [], "mounted": []}
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), st)
+    open(os.path.join(SC, scen, "README"), "w").write(
+        base + "closed (`--only close` from the shell).  Go on opens first, which needs md1_crypt's\n"
+        "passphrase, wiped: Try again runs nothing (audit review P-1's neighbour).\n")
 
 
 def goon():
@@ -1486,14 +1549,21 @@ STALE_POOL = {"code": "zfs_stale_pool",
               "dev": "sdb2", "target": "sdb", "pool": "rpool", "guid": "9999999999999999999", "live_guid": "15105800815207446011"}
 
 
-def lovelace_stale_pool():
-    scen = "app-lovelace-stale-pool"
-    lovelace(scen, review=refused([STALE_POOL]))
+# The same for a pool on LUKS (review-today P-5): an old install's rpool in
+# a LUKS container on the WD Red's sdb2, the pool's device dm-3.
+STALE_POOL_LUKS = {"code": "zfs_stale_pool",
+                   "text": "dm-3: the exported ZFS pool rpool (GUID 9999999999999999999) is on dm-3, over the LUKS container sdb2 (UUID 5ca1ab1e-0000-4000-8000-0000000000aa), which is on /dev/sdb2 right now, and it is not the imported rpool (GUID 15105800815207446011) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes /dev/sdb, and with it that LUKS container); if it holds data, open what it is on, import it under another name (`zpool import 9999999999999999999 NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty dm-3 to restore with it erased",
+                   "dev": "dm-3", "target": "sdb", "pool": "rpool", "guid": "9999999999999999999", "live_guid": "15105800815207446011",
+                   "container": "crypto_LUKS", "container_at": "sdb2"}
+
+
+def lovelace_stale_pool(scen="app-lovelace-stale-pool", problem=STALE_POOL):
+    lovelace(scen, review=refused([problem]))
     keys = ("cryptroot", "cryptsrv")
     cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
     both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
     doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
-    write(scen, "30", load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=["sdb2"], only=True), doc)
+    write(scen, "30", load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[problem["dev"]], only=True), doc)
 
 
 # The A6 refusal (holt-json.md's disk_not_in_backup; unbacked.rs's text),
@@ -1735,6 +1805,7 @@ if __name__ == "__main__":
     lovelace_only_copy()
     lovelace("app-lovelace-root-unrecognised", review=refused([ROOT_UNRECOGNISED]))
     lovelace_stale_pool()
+    lovelace_stale_pool("app-lovelace-stale-pool-luks", STALE_POOL_LUKS)
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)
     lovelace_edge()
@@ -1750,6 +1821,7 @@ if __name__ == "__main__":
     moved()
     nonext()
     nonext_done()
+    unmounted()
     goon()
     reboot()
     closed()

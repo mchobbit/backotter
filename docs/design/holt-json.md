@@ -614,14 +614,23 @@ Common rules:
   `--json`, the log: `stdin` is null and `stdin_bytes` and `stdin_sha256`
   stand for it; the plan's `text` shows `# (N bytes, private: not
   shown)` in its heredoc's place.
-- A `password=` item's value (lilo.conf's, global or an image's, which
-  the dump keeps in `boot.lilo`'s options for the copy) is `<password>`
-  in everything load prints, in either mode (the text plan, a dry run's
-  copy of lilo.conf, a Problem that quotes an item, standard error, every
-  document and event) and in the log, text mode's included
-  (`redact::scrub_passwords`, RustAudit1 HD1-01).  The dump and the file
-  load writes keep it as it is.  A text plan with no password in it is
-  unchanged.
+- A secret is hidden in everything load prints, in either mode (the text
+  plan, a dry run's copy of lilo.conf, a Problem that quotes an item,
+  standard error, every document and event) and in the log, text mode's
+  included, which the restored system keeps as /var/log/bko-holt
+  (`redact::scrub_passwords`, and `redact::scrub_value` over each string
+  of a document; RustAudit1 HD1-01, audit P-7).  It is report-bug's rule
+  (below): the value of a `password=`, `password2=`, `pass=`, `pass2=`,
+  `passwd=`, `passphrase=` or `secret=` item (lilo.conf's, global or an
+  image's, which the dump keeps in `boot.lilo`'s options for the copy; a
+  mount's options) as `<password>`, also as `--KEY VALUE`, `"KEY":
+  "VALUE"` and a line's `KEY: VALUE`; a CIFS user name's `%PASS` and
+  curlftpfs's `user=USER:PASS` in a list of options; a URL's password as
+  `REDACTED`; and a network mount's options field as `<mount-options>`
+  (an fstab line that a heredoc writes, a mount command's `-o`).  The
+  dump and the files load writes keep them as they are, and `plan_sha256`
+  is over the commands, not this text.  A text plan with no secret in it
+  is unchanged.
 
 ### `bko-holt-error`
 
@@ -949,7 +958,17 @@ names resolve): `status::rows`, structured.
   (close's row says only "not made"), `next` is partition where the rows
   give assemble, in text mode too: assemble can't make again over what it
   made, and close's note names `--only partition --erase` (audit review
-  P-3).
+  P-3).  The same after an assemble that ended (no mark: a `--through
+  assemble`, then `--only close`) when a target's raw device carries an md,
+  LUKS, LVM or ZFS label with the layout's identifier
+  (`Reading::assembled_seen`) and no copy began in this session (no
+  `restore.started`, as close's note needs): the partition stage zeroes
+  what was there, so only an assemble stage made it.  After the partition stage alone,
+  then close, assemble stays next.  Text mode says `open` where `next` is
+  mount and what assemble made is there, closed (`Reading::openable`):
+  mount would fail on a closed container, and Go on's `resume.stages`
+  begin with open there (audit review P-2); `next` under `--json` stays
+  mount.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
@@ -977,7 +996,12 @@ names resolve): `status::rows`, structured.
   session's mark says so: a complete copy, a boot that ran), then
   `close`, never `assemble` or `format`; with both marks, `close` alone
   (or nothing when all is closed), nothing opened (RT10o's review); else the writing stages from
-  `next`; empty without Go on.  Go on opens when an unrecorded target is
+  `next`, but from mount with this session's copy complete (`restore.done`:
+  a boot stage that failed, then close) without `restore`: mount, boot,
+  close, as the opening stages skip it (audit review P-1; boot still
+  refuses a tree without the restored system's marker file, and an
+  assemble or format stage that runs again removes `restore.done`); empty
+  without Go on.  Go on opens when an unrecorded target is
   an earlier restore's, or what assemble made is there but closed
   (`Reading::openable`).  With nothing to open, file systems not all
   there are no Go on (the first run stopped before format ended); behind
@@ -1956,7 +1980,7 @@ lists every one.
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
-| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
+| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount, or its pool, is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
@@ -1974,7 +1998,7 @@ lists every one.
 | `lv_unread` | rawvol.rs `unread_problems`, `thin_problems`: an LV that wasn't active when the dump was made, so its content isn't in the backup | `lv` (`VG/LV`), `bytes` | Review: `--accept-empty` with that LV, on an explicit yes |
 | `fs_unrecognised` | unrecognised.rs `unrecognised_problems`: a device with nothing recognised on it (`content` null) that fstab, the mounts or `backup_sources` name, on a disk being restored, or a whole disk with no partition table (which gets no target) | `dev` (the device or `VG/LV`, as `--accept-empty` takes it), `mount`, `type`, `by` (`fstab`, `mounted`, `backup_sources`) | report, or the shell: `--accept-empty` with `dev` (never for `/`): bko-rescue's < It may come back empty > asks about that `dev` alone, the focus on No; bko-stick-restore `--accept-empty DEV` |
 | `only_copy` | unbacked.rs `only_copy_problems` (audit r2stacks-3): a filesystem format makes anew that was mounted nowhere when the dump was made (the `not_restored` note's `unmounted_fs`) is on a target this run wipes or formats right now, as the dump found it (its type and UUID, and an ext's creation time or a used space at least the dump's): the source's own disk restored in place, where it is the only copy; not on a target this session's partition stage wrote | `dev` (the source device, as `--accept-empty` takes it), `target`, `type`, `mount` (fstab's mount point, or empty) | the shell: mount it and back up again, or `--accept-empty` with `dev` on an explicit yes: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase its only copy?", the focus on No); bko-stick-restore `--accept-empty DEV` |
-| `zfs_stale_pool` | unbacked.rs `stale_pool_problems` (audit 2026-12-14 list A, entry 6; FIXES A14, Batch 3 concern 2): an exported pool with an imported pool's name but another GUID (the WARNING note "isn't the imported POOL ... but another pool of that name"; nothing restores it, no backup has it) holds its label right now on a target this run's partition stage wipes: the source's own disk restored in place with `--erase`, which would erase that pool and end with exit 0; not on a blank target or one holding something else (the note alone), not on a target this session's partition stage wrote, not on a run whose partition stage doesn't run | `dev` (the source device, as `--accept-empty` takes it), `target`, `pool` (its name, the imported pool's too), `guid` (the stale pool's), `live_guid` (the imported pool's) | the shell: import it under another name (`zpool import GUID NEWNAME`) and dump and back up again, or restore onto another disk, or `zpool labelclear` it; or `--accept-empty` with `dev` on an explicit yes, which erases it as before: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase an old pool?", naming the disk it is on, `pool` and both GUIDs, the focus on No); bko-stick-restore `--accept-empty DEV` |
+| `zfs_stale_pool` | unbacked.rs `stale_pool_problems` (audit 2026-12-14 list A, entry 6; FIXES A14, Batch 3 concern 2): an exported pool with an imported pool's name but another GUID (the WARNING note "isn't the imported POOL ... but another pool of that name"; nothing restores it, no backup has it) holds its label right now on a target this run's partition stage wipes: the source's own disk restored in place with `--erase`, which would erase that pool and end with exit 0; for a pool on LUKS or md (review-today P-5, `stacked_stale_problem`), the target holds right now the container under it whose wipe erases it (the same type and UUID, an md member's creation time too): a LUKS container load formats anew (also under LVM or md), or the members of an md array whose data begins in the first 4 MiB and ends in the last 1 MiB of each (so the stage zeroes all four labels; for a pool on a partition of the array, md9p1 as ZFS makes it on an md device given whole, the array's table goes with its front, and load makes no partitions inside an md array); not an LV on a plain PV, a LUKS2 header the dump kept, or an md array whose data begins past 4 MiB (they are put back where they were, the pool's front labels kept); not on a blank target or one holding something else (the note alone), not on a target this session's partition stage wrote, not on a run whose partition stage doesn't run | `dev` (the source device, as `--accept-empty` takes it: for a pool on LUKS or md, the device-mapper or md device the pool is on, or the array's partition), `target`, `pool` (its name, the imported pool's too), `guid` (the stale pool's), `live_guid` (the imported pool's); for a pool on LUKS or md, `container` (`crypto_LUKS` or `linux_raid_member`, the container found) and `container_at` (the target's device that holds it, kernel name) | the shell: import it under another name (`zpool import GUID NEWNAME`) and dump and back up again, or restore onto another disk, or `zpool labelclear` it; or `--accept-empty` with `dev` on an explicit yes, which erases it as before: bko-rescue's < It may be erased > asks about that `dev` alone ("Erase an old pool?", naming the disk it is on, `pool` and both GUIDs, the focus on No); bko-stick-restore `--accept-empty DEV` |
 | `disk_not_in_backup` | unbacked.rs `other_disk_problems` (audit 2026-12-14 A6: KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) and load/steamos.rs `steamos_layout_problems`: a system whose backup is its own tree only, and a used disk of the layout that holds none of that tree, so a restore would erase its target and leave it empty; one problem for all such disks (coded 2026-12-18; `other` before) | `disks` (the layout's disks, as `--leave-out-disk` takes them), `system` (the disks that hold the tree, as `dump --only-disk` takes them), `os` (`KDE Linux`, `Tiny Hat`, `Puppy`, `EasyOS`, `Ubuntu Core`, `SteamOS`) | Disks (asked once, before a target is chosen) or Review: `--leave-out-disk` with each of `disks`, on an explicit yes (No is the default); else dump again with `--only-disk` |
 | `raw_image_missing` | rawlist.rs `check`: `--repo`'s snapshot, listed before anything is written, doesn't hold a raw volume's or raw partition's image as the plan needs it | `path` (the image; null: all of them), `why` (`missing`, `size`, `unlisted`: the listing failed); with `size`, `have_bytes` and `need_bytes` | another snapshot, or report |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
@@ -2017,7 +2041,11 @@ written; plan and status list them), `not_restored` (`device`, `what`:
 KDE Linux, Tiny Hat, Puppy, EasyOS or Ubuntu Core; `mount`, fstab's mount
 point, where it has a line: format makes it anew and the restore puts
 nothing in it, since no backup of files has its files; an LV's is still
-`other`; load/unbacked.rs), and `other`.  Done's
+`other`; load/unbacked.rs), and `other` (among them, audit B5's
+WARNING notes on BIOS boot code a restore doesn't write back: a disk that
+boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
+MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
+written back").  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 
@@ -2833,15 +2861,25 @@ once.
   it into a report.  A `password=` item's value is `<password>` wherever
   it is in a report (the layout's and the dump's `boot.lilo` options, the
   plan, a log an older bko-holt wrote), `--no-redact` or not (RustAudit1
-  HD1-01).  So is the value of a `password2=`, `pass=`, `pass2=` or
-  `secret=` item (CIFS's and Ceph's mount options; audit r2bugreport-3);
-  in a mount's options field (fstab's and mountinfo's `options`,
-  mountinfo's `super_options`, and those fields of such lines in a log or
-  an attached file) a value runs to its `,` (not `,,`) or white space,
-  quotes and backslashes included.  A network mount's (cifs, smb3, smbfs,
-  ceph, davfs, sshfs, as a FUSE subtype too) options fields are
-  `<mount-options>` whole; its type, source and mount point stay.  load's
-  own output and log hide `password=` alone, as before.
+  HD1-01).  So is the value of a `password2=`, `pass=`, `pass2=`,
+  `passwd=` (ncpfs; ecryptfs's `passphrase_passwd=`), `passphrase=` or
+  `secret=` item (CIFS's and Ceph's mount options; audit r2bugreport-3,
+  P-7), also as `--KEY VALUE` and `"KEY": "VALUE"` (a JSON member of
+  that name too), and `password`, `password2`, `passphrase` and `secret`
+  as a line's `KEY: VALUE`; a CIFS user name's `%PASS` and curlftpfs's
+  `user=USER:PASS` in a list of options; and a URL's password
+  (`REDACTED`).  A quote or backslash inside a word is in its value
+  (`password=Ab'cd`); in a list of options (the key after a `,`) a value
+  ends at its `,`.  In a mount's options field (fstab's and mountinfo's
+  `options`, mountinfo's `super_options`, and those fields of such lines
+  in a log or an attached file, one with a `# comment` after it too, and
+  a mount command's `-o`) a value runs to its `,` (not `,,`) or white
+  space, quotes and backslashes included.  A network mount's (cifs, smb3,
+  smbfs, ceph, davfs, sshfs, curlftpfs, ncpfs, as a FUSE subtype too)
+  options fields are `<mount-options>` whole; its type, source and mount
+  point stay; on another line that names such a type as a word (findmnt
+  with more columns), each list of options (`a=b,c`) is.  load's own
+  output and log hide the same (Common rules).
 
 ## What each screen needs, and where it comes from
 

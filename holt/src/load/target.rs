@@ -1924,6 +1924,51 @@ fn zeroed_as_partition_left_it(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &
         })
 }
 
+/// Whether T, a disk with no serial or WWID that this session's partition
+/// record names (by kernel name and size alone), still is the disk that
+/// record speaks of: it carries D's table (`partition_done`), or, for a
+/// source disk with no table, `as_load_left_tableless`.
+fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    if d.table.is_some() {
+        partition_done(d, t)
+    } else {
+        as_load_left_tableless(d, t, sys)
+    }
+}
+
+/// Whether T holds nothing but what load puts on the target of D, a source
+/// disk with no table: no table and no partitions, and every signature on
+/// it D's content as the dump has it (its type, and its UUID where the dump
+/// gives one; a ZFS member's pool by its name, since a pool made anew gets
+/// a new GUID), or none at all.  The partition stage wipes such a target
+/// and zeroes its first 4 MiB and last 1 MiB, and format (or assemble)
+/// makes D's content there under the source's UUID, so a disk the record
+/// names holds that or nothing; another disk of that size that came up
+/// under the name with something else on it (a filesystem of another UUID,
+/// a table) isn't it (review-today P-8, LA5's residual for source disks
+/// with no table).  A disk that can't be read counts only when the scan
+/// found no signature on it.
+fn as_load_left_tableless(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    use crate::json::Value;
+    if t.table.is_some() || !t.parts.is_empty() {
+        return false;
+    }
+    let want = |k: &str| d.content.get(k).and_then(Value::as_str);
+    let Some(f) = sys.open_dev(&t.path()) else {
+        return t.signatures.is_empty();
+    };
+    crate::probe::probe_all(&f).iter().all(|x| {
+        Some(x.kind.as_str()) == want("type")
+            && match want("uuid") {
+                None => true,
+                Some(_) if x.kind == "zfs_member" => {
+                    want("label").is_some() && x.label.as_deref() == want("label")
+                }
+                Some(u) => x.uuid.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(u)),
+            }
+    })
+}
+
 /// Whether T carries D's partition table as the partition stage's sfdisk
 /// writes it: its identifier (when it has one other than an MBR's 0) and
 /// each partition at its sectors.  Not the late GPT names
@@ -1991,10 +2036,12 @@ pub fn erase_gate(
         // disk of that size that came up under the name, with this
         // layout's identifiers but not its table, isn't wiped without
         // --erase (open-findings-A entry 5; regression fixes, residual 5).
+        // A source disk with no table: the disk must hold nothing but what
+        // load puts there (`as_load_left_tableless`; review-today P-8).
         let known = has_kernel_identity(sys, t);
         if t.blank()
             || is_erased(opts, t, sys)
-            || (load_wrote(layout, d, t, sys) && (known || partition_done(d, t)))
+            || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(d, t, sys)))
             || (super::status::partition_unfinished_on(layout, src, t, sys)
                 && (known || as_partition_left_it(layout, d, t, sys)))
         {

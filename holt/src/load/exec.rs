@@ -32,9 +32,10 @@ use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// TEXT into the log, whatever the mode: a password= item's value as
-/// <password> (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf,
-/// `RustAudit1` HD1-01), and the password of every repository URL in it as
+/// TEXT into the log, whatever the mode: every secret's value as
+/// <password> and a network mount's options as <mount-options>
+/// (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf, `RustAudit1`
+/// HD1-01; an fstab heredoc's cifs line, audit P-7), and the password of every repository URL in it as
 /// `REDACTED` (`plan::text_repo_redacted`: text mode takes `--repo
 /// rest:https://user:pass@host/`, and the URL is in the run's arguments, the
 /// archiver's command and maybe its stderr, ext-audit 006).  The log goes
@@ -199,6 +200,10 @@ fn err_redacted(err: &[u8]) -> String {
     plan::text_repo_redacted(&String::from_utf8_lossy(err)).into_owned()
 }
 
+/// How many of the files an archiver could not restore a failure's text
+/// names (the log has every one).
+const LOST_FILES_SHOWN: usize = 10;
+
 /// ERR's last 5 lines: a failed command's `tail`.
 fn stderr_tail(err: &str) -> Vec<&str> {
     let mut tail: Vec<&str> = err.lines().rev().take(5).collect();
@@ -239,6 +244,37 @@ fn failed_text(
         None
     };
     let mut text = format!("{prog} failed ({status})");
+    // rustic-bko's exit 1: it restored what it could and names each file it
+    // could not, one `[ERROR] restore PATH: contents not restored` line
+    // each, above its "Some additional details / Backtrace" lines; the
+    // names say more than those lines (B1's VM check).
+    let lost = if c.archiver {
+        crate::sftp::archiver_lost_files(err)
+    } else {
+        Vec::new()
+    };
+    if !lost.is_empty() {
+        text.push_str(&format!(
+            ": the contents of {} {} could not be restored, so {} no contents on the target:",
+            lost.len(),
+            if lost.len() == 1 { "file" } else { "files" },
+            if lost.len() == 1 { "it has" } else { "they have" },
+        ));
+        for f in lost.iter().take(LOST_FILES_SHOWN) {
+            text.push_str("\n    ");
+            text.push_str(f);
+        }
+        if lost.len() > LOST_FILES_SHOWN {
+            text.push_str(&format!(
+                "\n    ... and {} more; the log names every one",
+                lost.len() - LOST_FILES_SHOWN
+            ));
+        }
+        text.push_str(
+            "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.",
+        );
+        return text;
+    }
     if let Some(k) = cause {
         text.push_str(": ");
         text.push_str(&k);
@@ -1525,6 +1561,13 @@ fn run_core(
         // earlier one's files is this tree's (audit cmds2-5).
         if matches!(s, Stage::Restore | Stage::Partition) {
             clear_boot_kept_copies(sys);
+        }
+        // Assemble or format makes what the copy is in anew (a text
+        // `--only format` over a finished restore, as nothing else here
+        // runs them then): this session's copy is no longer complete, so
+        // status's Go on doesn't skip it (audit review P-1).
+        if matches!(s, Stage::Assemble | Stage::Format) {
+            let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
         }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
@@ -3172,6 +3215,40 @@ mod tests {
         assert_eq!(e, "sh failed (exit status: 1):\n    subprocess ssh: Host key verification failed.");
     }
 
+    /// rustic-bko's exit 1 (B1): the failure names the files it could not
+    /// restore (and how many), not its "Some additional details" lines, and
+    /// points to `check --read-data`; more than the shown few are counted;
+    /// another command's stderr with the same lines is as before.
+    #[test]
+    fn an_archiver_failure_names_the_files_it_could_not_restore() {
+        let t = Tree::new("load-exec-lost-files");
+        let err = "[ERROR] restore srv/b1/big3.bin: contents not restored: blob d212f979 from pack bcb8f0a3 not decrypted: `rustic_core` experienced an error related to `cryptographic operations`.\nerror: `rustic_core` experienced an error related to `restore`.\n\nMessage:\nThe contents of `1` files could not be restored; see the errors above.\n\nSome additional details ...\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\n";
+        t.file("/err", err);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert_eq!(
+            e,
+            "sh failed (exit status: 1): the contents of 1 file could not be restored, so it has no contents on the target:\n    srv/b1/big3.bin\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it."
+        );
+        assert!(!e.contains("Backtrace"), "{e}");
+        // Many: the first LOST_FILES_SHOWN, then a count.
+        let many: String = (0..13)
+            .map(|i| format!("[ERROR] restore d/f{i}: contents not restored: blob x\n"))
+            .collect();
+        t.file("/err2", &many);
+        let script = format!("cat {} >&2; exit 1", t.p("/err2").display());
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(e.contains("the contents of 13 files could not be restored, so they have no contents"), "{e}");
+        assert!(e.contains("\n    d/f9\n"), "{e}");
+        assert!(!e.contains("d/f10"), "{e}");
+        assert!(e.contains("... and 3 more; the log names every one"), "{e}");
+        // Not the archiver: its stderr is as it was.
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.contains("[ERROR] restore d/f12"), "{e}");
+        assert!(!e.contains("check --read-data"), "{e}");
+    }
+
     /// With no ssh reason, the archiver's failure says rustic-bko's own
     /// `Message:`, which sits above its last 5 lines: a missing repository
     /// path's `No repository config file found` (the real-sftp test, case
@@ -3518,6 +3595,51 @@ mod tests {
             "{logged}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// load.log, which the restored system keeps as /var/log/bko-holt,
+    /// hides what a bug report hides (audit P-7): a CIFS fstab line that a
+    /// heredoc (`--reformat`'s rewritten fstab) carries has its options as
+    /// <mount-options>; pass=, pass2=, password2=, secret= and passwd=
+    /// values, a mount command's -o, and a URL's password are hidden; the
+    /// rest of each line stays.
+    #[test]
+    fn load_log_hides_mount_secrets() {
+        let t = Tree::new("load-exec-log-mount-secrets");
+        let log_path = t.p("/load.log");
+        let mut log = Some(std::fs::File::create(&log_path).unwrap());
+        let fstab = "UUID=1 / ext4 defaults 0 1\n\
+                     //nas/s1 /mnt/b cifs username=alice,pass=PwOne1,uid=1000 0 0\n\
+                     mon:/ /mnt/c ceph name=a,secret=PwTwo2== 0 0 # ceph\n\
+                     /srv/enc /mnt/g fuse.gocryptfs pass2=Pw'Three3,allow_other 0 0\n";
+        log_line(
+            &mut log,
+            &Cmd::write_file("/mnt/bko-target/etc/fstab", fstab.to_string()).shell(),
+        );
+        log_line(
+            &mut log,
+            "mount -t cifs -o password2=PwFour4,uid=1 //nas/s /mnt\n",
+        );
+        log_line(&mut log, "ncpmount -o passwd=PwFive5 x\nsecret: PwSix6\n");
+        log_line(&mut log, "davfs https://u:PwSeven7@h/d\n");
+        drop(log);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        for n in [
+            "PwOne1", "PwTwo2", "Three3", "PwFour4", "PwFive5", "PwSix6", "PwSeven7",
+        ] {
+            assert!(!logged.contains(n), "{n}: {logged}");
+        }
+        for want in [
+            "UUID=1 / ext4 defaults 0 1\n",
+            "//nas/s1 /mnt/b cifs <mount-options> 0 0\n",
+            "mon:/ /mnt/c ceph <mount-options> 0 0 # ceph\n",
+            "/srv/enc /mnt/g fuse.gocryptfs pass2=<password>,allow_other 0 0\n",
+            "mount -t cifs -o <mount-options> //nas/s /mnt\n",
+            "passwd=<password> x\nsecret: <password>\n",
+            "https://u:REDACTED@h/d",
+        ] {
+            assert!(logged.contains(want), "{want}\n{logged}");
+        }
     }
 
     /// The password in a repository's URL never reaches the log: not in the
@@ -8090,6 +8212,259 @@ mod tests {
         }
     }
 
+    /// Review-today P-8 (LA5's residual): a source disk with no partition
+    /// table, its target with no serial or WWID.  The partition stage ended
+    /// and its record names the target by kernel name and size alone; the
+    /// gate's table check (`partition_done`) has nothing to check for such
+    /// a disk, so another disk of that size that came up under the name,
+    /// carrying this layout's identifiers (another of its filesystems' UUID:
+    /// the source's own system disk, an earlier restore's), passed the
+    /// mapping (`is_ours`) and the gate, and `--only partition` wiped it
+    /// without --erase, in text mode and under --json.  Now such a disk must
+    /// hold nothing but the source disk's content (its type and UUID), or
+    /// nothing.  Neighbours that go on without --erase: the disk as the
+    /// stage left it, the disk with the swap format makes there; a disk
+    /// with a serial is told by it (the rule before, unchanged).  A disk
+    /// holding something of no UUID of the layout was refused before
+    /// (`not_blank`), and still is.
+    #[test]
+    fn p8_a_serialless_tableless_disk_swapped_in_after_the_partition_stage_is_not_wiped_without_erase()
+     {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        use crate::probe::misc::sample::swap;
+        const SIZE: usize = 64 << 20;
+        let ours = swap(16, "");
+        let swap_uuid = crate::probe::probe_all(&crate::bytes::MemSource(ours.clone()))[0]
+            .uuid
+            .clone()
+            .unwrap();
+        // rocky10-lvm, and vdb: no table, a swap on the whole disk.
+        let l = {
+            let file = format!(
+                "{}/tests/corpus/rocky10-lvm/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let mut v = crate::json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let mut vdb = v.at(&["storage", "disks", "0"]).unwrap().clone();
+            for (k, x) in [
+                ("name", Value::from("vdb")),
+                ("path", Value::from("/dev/vdb")),
+                ("devno", Value::from("252:16")),
+                ("size_bytes", Value::from(SIZE as u64)),
+                ("partition_table", Value::Null),
+                ("partitions", Value::from(Vec::<Value>::new())),
+                ("boot_code", Value::Null),
+                ("links", Value::from(Vec::<Value>::new())),
+            ] {
+                vdb.put(k, x);
+            }
+            vdb.put(
+                "content",
+                crate::json::parse(&format!(
+                    r#"{{"type": "swap", "usage": "other", "uuid": "{swap_uuid}", "label": null, "version": "1", "page_size": 4096, "last_page": 15, "size_bytes": 61440, "bad_pages": 0}}"#
+                ))
+                .unwrap(),
+            );
+            v.at_mut(&["storage", "disks"])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .push(vdb);
+            Layout::from_json(v).unwrap()
+        };
+        assert!(l.disk("vdb").is_some_and(|d| d.table.is_none() && d.used));
+        // An ext4 "precious" under UUID U.
+        let ext = |u: &str| {
+            with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, "precious"),
+                1024 + 104,
+                u,
+            )
+        };
+        // The layout's /boot (vda2) UUID: this layout's identifier.
+        let boot = l
+            .content("vda2")
+            .and_then(|c| c.get_str("uuid"))
+            .unwrap()
+            .to_string();
+        let mut other_swap = swap(16, "");
+        other_swap[1036] ^= 0xff;
+        // What vdc holds at the rerun: the whole disk, or a GPT with this
+        // layout's disk GUID and vdc1 holding the second image.
+        enum Holds {
+            AsLeft,
+            Disk(Vec<u8>),
+            Gpt(Vec<u8>),
+        }
+        // What the rerun does.
+        #[derive(PartialEq, Debug, Clone, Copy)]
+        enum Then {
+            GoesOn,
+            Gate,
+            NotBlank,
+        }
+        type Case = (Option<&'static str>, Option<&'static str>, Holds, Then);
+        let cases: Vec<Case> = vec![
+            (None, None, Holds::Disk(ext(&boot)), Then::Gate),
+            (None, None, Holds::Gpt(ext(&boot)), Then::Gate),
+            (None, None, Holds::AsLeft, Then::GoesOn),
+            (None, None, Holds::Disk(ours), Then::GoesOn),
+            (
+                None,
+                None,
+                Holds::Disk(ext("0b0b0b0b-0000-4000-8000-0000000000aa")),
+                Then::NotBlank,
+            ),
+            (None, None, Holds::Disk(other_swap), Then::NotBlank),
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                Holds::Disk(ext(&boot)),
+                Then::Gate,
+            ),
+            (
+                Some("NEW1"),
+                Some("NEW1"),
+                Holds::Disk(ext(&boot)),
+                Then::GoesOn,
+            ),
+        ];
+        let guid = l
+            .disk("vda")
+            .unwrap()
+            .table
+            .as_ref()
+            .unwrap()
+            .id
+            .clone()
+            .unwrap();
+        for (i, (first, then, holds, outcome)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let (t, s) = blank_rescue("load-exec-p8-swap", 33_554_432);
+                t.disk("vdc", "253:32", &vec![0u8; SIZE], 512);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdc/serial", format!("{n}\n"));
+                }
+                let args = |only: bool| {
+                    let mut a = vec!["--map", "vda=vdb", "--map", "vdb=vdc", "--commit"];
+                    a.extend(if only {
+                        ["--only", "partition"]
+                    } else {
+                        ["--through", "partition"]
+                    });
+                    if json {
+                        a.push("--json");
+                    }
+                    opts_of(&a)
+                };
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &args(false), &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                let record =
+                    std::fs::read_to_string(t.p(&crate::load::target::table_record("vdc")))
+                        .unwrap_or_default();
+                assert!(record.contains("no table: wiped"), "{i} {json}: {record}");
+                match &holds {
+                    Holds::AsLeft => {}
+                    Holds::Disk(img) => {
+                        let mut disk = vec![0u8; SIZE];
+                        disk[..img.len()].copy_from_slice(img);
+                        t.file("/dev/vdc", disk);
+                    }
+                    Holds::Gpt(img) => {
+                        let mut disk = vec![0u8; SIZE];
+                        let spec = GptSpec {
+                            disk_guid: &guid,
+                            parts: vec![(
+                                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                "0b0b0b0b-0000-4000-8000-000000000002",
+                                2048,
+                                SIZE as u64 / 512 - 2048,
+                                0,
+                                "",
+                            )],
+                        };
+                        write_gpt(&mut disk, 512, &spec);
+                        disk[1 << 20..(1 << 20) + img.len()].copy_from_slice(img);
+                        t.file("/dev/vdc", &disk);
+                        t.partition(
+                            "vdc",
+                            "vdc1",
+                            "253:33",
+                            1,
+                            2048,
+                            SIZE as u64 / 512 - 4096,
+                            &disk,
+                        );
+                    }
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdc/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdc/serial"));
+                    }
+                }
+                // The gate as the stages after partition meet it (under
+                // --json, on every stage).
+                let o = opts_of(&[
+                    "--map", "vda=vdb", "--map", "vdb=vdc", "--only", "format", "--json",
+                ]);
+                let p = crate::load::target::prepare(&l, &o, &s);
+                let gate =
+                    crate::load::target::erase_gate(&p.layout, &o, &p.system, &s, &p.mapping);
+                let erase_required = gate.iter().any(|p| {
+                    p.code == crate::load::codes::ProblemCode::EraseRequired
+                        && p.str_field("target") == Some("vdc")
+                });
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdc")).unwrap();
+                let (code, out, err) = run_with(&l, &args(true), &s, &[Stage::Partition], &step);
+                if outcome == Then::GoesOn {
+                    assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                    assert!(
+                        ran.borrow().iter().any(|c| c == "wipefs --all /dev/vdc"),
+                        "{i} {json}: {:?}",
+                        ran.borrow()
+                    );
+                    assert!(gate.is_empty(), "{i} {json}: {gate:?}");
+                    continue;
+                }
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{i} {json}: {out}{err}");
+                assert!(
+                    format!("{out}{err}").contains("--erase /dev/vdc"),
+                    "{i} {json}: {out}{err}"
+                );
+                assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                assert_eq!(
+                    std::fs::read(t.p("/dev/vdc")).unwrap(),
+                    before,
+                    "{i} {json}"
+                );
+                assert_eq!(
+                    (
+                        erase_required,
+                        format!("{out}{err}").contains("isn't blank")
+                    ),
+                    (outcome == Then::Gate, outcome == Then::NotBlank),
+                    "{i} {json}: {gate:?} {out}{err}"
+                );
+            }
+        }
+    }
+
     /// Audit Batch 6 re-check, exec-1 J1: the format stage stopped just
     /// before `btrfs subvolume set-default` (its last mkfs done), under
     /// --json and in text mode.  Nothing is open and every filesystem's
@@ -8229,6 +8604,29 @@ mod tests {
                 "{json}: {text}"
             );
             assert_eq!(v.get_bool("all_done"), Some(true), "{json}: {text}");
+            // Audit review P-1: format over the finished copy (a boot
+            // stage that failed, then `--only format`).  Under --json it is
+            // refused (J19's remake_after_restore) and nothing changes.
+            // In text mode it runs, and the copy it made anew over is no
+            // longer complete: restore.done goes, so Go on's stages hold
+            // the copy again (status skips it while restore.done is there).
+            std::fs::remove_file(t.p(&status::boot_marker())).unwrap();
+            let (code, out, err) = run_with(&l, &opts_of(&a2), &s, &[Stage::Format], &step);
+            if json {
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+                assert!(t.p(&status::restore_done_marker()).exists());
+                assert_eq!(
+                    st().1.at(&["resume", "stages"]).unwrap().compact(),
+                    r#"["mount","boot","close"]"#
+                );
+            } else {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(!t.p(&status::restore_done_marker()).exists());
+                assert_eq!(
+                    st().1.at(&["resume", "stages"]).unwrap().compact(),
+                    r#"["mount","restore","boot","close"]"#
+                );
+            }
         }
     }
     // ---- restore fidelity: what a mutation run found no test held ----------

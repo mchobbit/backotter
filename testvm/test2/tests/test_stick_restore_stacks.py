@@ -1405,6 +1405,20 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             "vdb1 holds an old ZFS pool.  It is not the pool that the backup has: it wasn't imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost.",
         ], r.stdout + r.stderr)
 
+    def test_an_old_pool_in_a_container_in_plain_words(self):
+        """zfs_stale_pool for a pool on LUKS or md (review-today P-5): its
+        container and where it is."""
+        self.plan(dict(self.STALE, dev="dm-3", container="crypto_LUKS", container_at="vdd2"),
+                  dict(self.STALE, dev="md9", target=None, pool=None, guid=None, live_guid=None, container="linux_raid_member"),
+                  dict(self.STALE, dev="dm-7", target=None, pool=None, guid=None, live_guid=None, container="x", container_at=None))
+        r = self.run_bash(["dm-3", "md9", "dm-7"])
+        self.assertIn("--accept-empty dm-3 --accept-empty md9 --accept-empty dm-7\n", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.words(r), [
+            "dm-3 (in a LUKS container on /dev/vdd2) on /dev/vdd holds an old ZFS pool named rpool (GUID 9999999999999999999).  It is not the rpool that the backup has (GUID 15105800815207446011): it wasn't imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost.",
+            "md9 (in an md (software RAID) array) holds an old ZFS pool.  It is not the pool that the backup has: it wasn't imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost.",
+            "dm-7 (in a container) holds an old ZFS pool.  It is not the pool that the backup has: it wasn't imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost.",
+        ], r.stdout + r.stderr)
+
     def test_no_refusal_or_root_gives_plainer_words(self):
         self.plan(self.ROOT)
         r = self.run_bash(["sda3", "sdz9"])

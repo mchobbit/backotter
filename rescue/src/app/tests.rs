@@ -3204,6 +3204,38 @@ fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
     ui.golden("Problem: the plan has a problem", 0, "help-stale-pool");
 }
 
+/// The same for an old pool in a LUKS container on that disk
+/// (`zfs_stale_pool` with `container` and `container_at`, review-today
+/// P-5): the question says what the pool is in and where; a yes passes
+/// `--accept-empty` with the pool's device (dm-3).
+#[test]
+fn an_old_pool_in_a_luks_container_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool-luks", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("dm-3: the exported ZFS pool rpool") && help.contains("< It may be erased >"), "{help}");
+    let q = ui.flat("Erase an old pool?", 0);
+    assert!(
+        q.contains("dm-3, in a LUKS container on sdb2, on the WDC WD20EFRX-68EUZN0 (sdb) right now, holds an old ZFS pool named rpool (GUID 9999999999999999999)."),
+        "{q}"
+    );
+    assert!(q.contains("Erase the old pool rpool on dm-3?") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["dm-3"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("dm-3 is erased: the old pool on it isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty dm-3")), "{plans:?}");
+}
+
 /// An old disk that holds none of the backup (`disk_not_in_backup`, audit
 /// 2026-12-14 A6): Disks asks before a disk is chosen for it, the focus on
 /// No; Yes leaves it out (`--leave-out-disk sdb` on every load after it, no
@@ -3642,6 +3674,49 @@ fn the_secrets_go_at_keys_done_and_try_again_passes_none() {
             assert!(!r.contains(w), "{w}: {r}");
         }
     }
+}
+
+#[test]
+fn audit_p1_try_again_after_the_tree_was_unmounted_mounts_and_boots_without_the_copy() {
+    // Audit review P-1: the boot stage failed after its key steps (the
+    // secrets wiped), then the tree was unmounted from the shell.
+    // bko-holt's status gives next mount and Go on's mount, boot, close:
+    // the copy is complete.  Try again ran mount, restore, boot, close
+    // from next (the whole copy again), and after the wipe refused it;
+    // now it runs status's three, with no secret, to Done.
+    let mut t = restore_t("app-rec-unmounted", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(t.app.secrets_wiped, "the wipe came");
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
+    let seen = t.seen.borrow();
+    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-mount".into(), "33-boot".into(), "34-close".into()]), "{:?}", seen.loads);
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 4, "{runs:#?}");
+    assert!(runs[1].contains(" --only mount ") && runs[2].contains(" --only boot ") && runs[3].contains(" --only close "), "{runs:#?}");
+    assert!(!runs.iter().any(|r| r.contains(" --only restore ")), "{runs:#?}");
+    for r in &runs[1..] {
+        for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot ", " --erase "] {
+            assert!(!r.contains(w), "{w}: {r}");
+        }
+    }
+}
+
+#[test]
+fn audit_p1_try_again_after_the_wipe_never_opens() {
+    // P-1's neighbour: the tree closed after the wipe, so Go on opens
+    // first, which needs md1_crypt's passphrase, wiped.  Try again says
+    // so and runs nothing, as before.
+    let mut t = restore_t("app-rec-closed-wiped", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let m = ui.flat("Nothing to try again", 0);
+    assert!(m.contains("open, mount, boot, close") && m.contains("were wiped"), "{m}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);
 }
 
 #[test]

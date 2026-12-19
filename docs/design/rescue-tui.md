@@ -643,7 +643,10 @@ screen: the type system says so.
     them is left (and an attached earlier session's:
     `sys::wipe_secrets`) and forgets them; that look comes only when the
     progress screen ticks, so it is the second line, not the guarantee.  Try again and Install without an entry then pass none of
-    them, nor `--repo` or `--snapshot`, and run only boot and close; a
+    them, nor `--repo` or `--snapshot`, and run only boot and close (and
+    mount first, when status's Go on gives mount, boot, close: the tree
+    unmounted after the failed boot stage, the copy complete; audit review
+    P-1); a
     passphrase their new plan still asks for (`key_needed`, bko-holt's
     `keys.done` gone) is asked for again, only that one, typed once, and
     wiped again at that run's `keys_done`.  A Review fix after the wipe
@@ -2752,7 +2755,12 @@ built"):
 - The Restore's rows: `open`'s events go on assemble's row
   (`restore::row_of`), and the rows Go on doesn't run are as status says
   (`before_go_on`): ticked when done, else "nothing to do".  Try again
-  runs `resume.stages` when Go on opens, and an `all_done` status after a
+  runs `resume.stages` whenever Go on is offered with them (when it
+  opens, and since audit review P-1 also mount, boot, close when the copy
+  is complete and only the boot stage failed before the tree was
+  unmounted or closed: the copy isn't made again; `--erase` only when
+  they begin with partition and that Review erased), else from `next` to
+  close; and an `all_done` status after a
   reboot (its close row reads done when nothing is open) isn't taken as
   Done while `earlier` names a target, nor while `resume.why` gives a
   reason Go on can't run (a target bko-holt can't tell from the source's

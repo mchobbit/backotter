@@ -17,6 +17,7 @@ mod anduinos;
 mod audit_md_probe;
 mod audit_probe;
 mod audit_r2bugreport;
+mod b5_boot_code;
 mod biglinux;
 mod btrfs_toplevel;
 mod bystanders;

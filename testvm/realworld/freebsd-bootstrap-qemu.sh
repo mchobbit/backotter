@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rehearse freebsd-bootstrap.sh end to end in QEMU (docs/design/freebsd-bs1.md,
 # "The rehearsal", F6): the FreeBSD rescue stick formats and stages a lane
-# drive through BackShot1's driver, installs FreeBSD 15.1 onto a blank NVMe
+# drive through BackShot1's driver, installs FreeBSD (15.2) onto a blank NVMe
 # disk with FreeBSD's own installer, detached, from the memstick's pkgbase
 # repository on that drive, and then the disk alone boots by the NVRAM entry
 # the bootstrap made, answering SSH as a100.  On any amd64 KVM host:
@@ -13,33 +13,39 @@
 # (zfs,ufs,zfs-geli; F6's three): each installs over the last on the same
 # disk and NVRAM, as on the A100.  TEST_IMG is a FreeBSD rescue image from
 # "make-img-bsd.sh --test freebsd" (copied, never written); MEDIA_DIR holds
+# the release's memstick and its checksum: FREEBSD_RELEASE, 15.2 (the
+# default since 2026-12-19) or 15.1.  For 15.2,
+# FreeBSD-15.2-RELEASE-amd64-memstick.img and announce-15.2.asc, or, short
+# of the signed announcement, FreeBSD's
+# CHECKSUM.SHA512-FreeBSD-15.2-RELEASE-amd64 (unsigned: say where it came
+# from), whose memstick line is checked, as Chopin's
+# ~/backotter-work/img-media/freebsd-15.2/ does; its repository goes to
+# tools/freebsd/media-15.2 and the bootstrap runs with --release 15.2 from
+# the drive's backshot1/freebsd/media-15.2.  For FREEBSD_RELEASE=15.1,
 # FreeBSD-15.1-RELEASE-amd64-memstick.img and announce-15.1.asc (the
 # memstick's SHA-256 is checked against the signed announcement's), as
-# ~/backotter-work/img-media/freebsd/ does.  bko-holt and rustic-bko come from
+# ~/backotter-work/img-media/freebsd/ does; its repository goes to
+# tools/freebsd/media and the bootstrap runs with --release 15.1 from the
+# drive's backshot1/freebsd/media.  bko-holt and rustic-bko come from
 # ~/backotter-work/holt-bin/freebsd/ and bko-bin/freebsd/ (HOLT=, RUSTIC=
-# override).  FREEBSD_RELEASE=15.2 installs 15.2 instead of 15.1 (the
-# default): MEDIA_DIR then holds FreeBSD-15.2-RELEASE-amd64-memstick.img and
-# announce-15.2.asc, or, short of the signed announcement, FreeBSD's
-# CHECKSUM.SHA512-FreeBSD-15.2-RELEASE-amd64 (unsigned: say where it came
-# from), whose memstick line is checked; its repository goes to
-# tools/freebsd/media-15.2 and the bootstrap runs with --release 15.2 from
-# the drive's backshot1/freebsd/media-15.2 (15.1's stays freebsd/media, its
-# command line as before).  The stick is the same 15.1-based image either
-# way.  Everything is written in WORK_DIR: BackShot1's keys (make-keys),
+# override).  The stick is the same 15.1-based image either way.
+# Everything is written in WORK_DIR: BackShot1's keys (make-keys),
 # the conf (a100-bsd.conf with this rehearsal's serials), the stick's copy
 # (the keys added by add-ssh-key.sh --host-key), a 24 GiB NVMe disk (serial
 # BKOBSDNVME01), an 8 GiB lane drive (BKOBSDLANE01), the stand-in mybig512
 # (012345678921, GPT, its partition XFS, its GUID in NEVER_PARTUUIDS),
 # OVMF's variables, TOOLS_DIR (tools/: bko-holt, rustic-bko and
-# freebsd/media, the memstick's usr/freebsd-packages), consoles and logs.
+# freebsd/media-15.2 or media, the memstick's usr/freebsd-packages),
+# consoles and logs.
 # The USB devices are on EHCI (FreeBSD 15.1 can't read QEMU's xHCI sticks:
 # stick/freebsd/README.md), 4 GiB of RAM.  The boots:
 #
 #   refuse   the stick, the NVMe, the blank lane drive, the stand-in and the
 #            memstick (read-only): the memstick's repository is copied out
-#            to tools/freebsd/media; then format-lane, format-lane --yes and
-#            stage --rescue must each refuse, naming the stand-in, and the
-#            lane drive's and the stand-in's images keep their SHA-256
+#            to tools/freebsd/media-15.2 (or media); then format-lane,
+#            format-lane --yes and stage --rescue must each refuse, naming
+#            the stand-in, and the lane drive's and the stand-in's images
+#            keep their SHA-256
 #   rescue   the stick, the NVMe and the lane drive: format-lane shows and
 #            writes nothing; format-lane of the NVMe's serial is refused;
 #            format-lane --yes makes /dev/ufs/BS1BSD, and the NVMe and the
@@ -49,9 +55,9 @@
 #            attached, the lane drive still at /mnt/bs1-backup, the keys and
 #            the passphrase gone from the stick's /tmp, BootNext set
 #   LAYOUT   the disk alone, from NVRAM: root's SSH with the fixed host key,
-#            host name a100, BootCurrent the bootstrap's entry, FreeBSD
-#            15.1, root's password locked, one host key, the layout's file
-#            systems and swap; zfs-geli: the loader's passphrase prompt typed
+#            host name a100, BootCurrent the bootstrap's entry, the
+#            release's FreeBSD, root's password locked, one host key, the
+#            layout's file systems and swap; zfs-geli: the loader's passphrase prompt typed
 #            by console-boot.py, once; zfs-bootpool-geli: /boot on the plain
 #            pool bootpool, zroot's provider a boot one without GELIBOOT,
 #            keyed by the passphrase and loader.conf's /boot/encryption.key,
@@ -112,12 +118,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOBSDNVME01 LANE=BKOBSDLANE01 STICK=BKOBSDSTICK1 NEVER=012345678921 MSTICK=BKOMEMSTICK1
 HOSTNAME_=a100
-REL=${FREEBSD_RELEASE:-15.1}
+REL=${FREEBSD_RELEASE:-15.2}
 case $REL in 15.1 | 15.2) ;; *) echo "freebsd-bootstrap-qemu: FREEBSD_RELEASE is 15.1 or 15.2, not \"$REL\"" >&2; exit 2 ;; esac
 MEMSTICK=FreeBSD-$REL-RELEASE-amd64-memstick.img
-# The drive's media directory and the bootstrap's --release: 15.1's as before.
-MEDIA_SUB=media REL_ARG=
-[[ $REL == 15.1 ]] || MEDIA_SUB=media-$REL REL_ARG="--release $REL "
+# The drive's media directory (15.1's is freebsd/media, from before
+# --release; another release's freebsd/media-R) and the bootstrap's
+# --release, always named: its default is 15.2 since 2026-12-19.
+MEDIA_SUB=media-$REL REL_ARG="--release $REL "
+[[ $REL != 15.1 ]] || MEDIA_SUB=media
 HOLT=${HOLT:-$HOME/backotter-work/holt-bin/freebsd/bko-holt}
 RUSTIC=${RUSTIC:-$HOME/backotter-work/bko-bin/freebsd/rustic-bko}
 export PATH=$PATH:/usr/sbin:/sbin

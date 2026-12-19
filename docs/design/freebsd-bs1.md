@@ -1277,7 +1277,7 @@ too.  Its `usr/freebsd-packages` (330 files, 730 MB, `offline/` with
 bko-holt 1cba8887 and rustic-bko, and that media alone; its `MANIFEST`).
 
 - `freebsd-bootstrap.sh [--release R]`: 15.1 (the default, its command line
-  unchanged) or 15.2; it refuses media whose `offline/` lacks
+  unchanged, until 2026-12-19: below) or 15.2; it refuses media whose `offline/` lacks
   `FreeBSD-runtime-R.pkg`.  The installer stays the stick's (15.1-p8's
   bsdinstall, pkg 2.9.2, OpenZFS 2.4); only the packages are 15.2's.  The
   15.1 repairs are flags in a `REPAIRS` table, kept for both releases:
@@ -1347,7 +1347,42 @@ and RUSTIC= to `tools/bko-holt` and `tools/rustic-bko` by those names.
 Left for the A100 (attended by the user; commands in the hand-over note):
 `--release 15.2` for each layout, from `tools-20261218-152`.  What QEMU
 doesn't show: 15.2's kernel on the A100's re0, i915 and USB, and its
-loader on the A100's firmware.
+loader on the A100's firmware.  (Done 2026-12-19, from
+`tools-20261218b-152`: below.)
+
+**2026-12-19: FreeBSD 15.2 on the A100: every layout PASS.**  On the real
+A100, from the 15.1-based FreeBSD rescue stick, `freebsd-bootstrap.sh
+--release 15.2` from the drive's `freebsd/media-15.2`, staged from
+`~/backotter-work/freebsd-bs1/tools-20261218b-152` (bko-holt sha256
+50fbf6a5, built from main 46e70031 with eeb6eb56; rustic-bko f6c7755d,
+0.12.0+backotter.8), each layout installed over the last:
+
+| layout | unlock | run | result | files compared | unexpected |
+|---|---|---|---|---|---|
+| `zfs-geli` | attended, step by step | `freebsd-15.2-20261219-054003` | PASS | 52,846 | 0 |
+| `zfs` | none | `freebsd-15.2-20261219-062804` | PASS, `cycle` | 52,842 | 0 |
+| `ufs` | none | `freebsd-15.2-20261219-065200` | PASS, `cycle` | 52,837 | 0 |
+| `zfs-bootpool-geli` (family F) | typed once at the install's first boot, then hands-free (`kenv bs1.unlock=drive:disk1p1`, UNLOCK=drive) | `freebsd-15.2-20261219-083232` | PASS, `cycle` | 52,854 | 0 |
+
+The install's repairs as QEMU showed them: the umount step passed on every
+layout (FIX_UMOUNT not needed, still guarded); for `zfs-bootpool-geli`,
+zpool.cache copied to /etc/zfs and bootpool unmounted, not exported
+(FIX_BOOTPOOL).  Each install had the fixed ed25519 host key alone.  What
+QEMU couldn't show held through every row: 15.2's kernel with the A100's
+re0 and the USB 2 lane drive, and its loader on the A100's firmware.  Logs:
+the Mac's
+`~/backotter-work/freebsd-bs1/a100-152-20261219/`.
+
+**15.2 is now the default**: `freebsd-bootstrap.sh` without `--release`
+installs 15.2 (and so refuses 15.1's `freebsd/media`); `--release 15.1`
+from `freebsd/media` installs 15.1, as before.  `bs1-qemu-bsd.py`'s
+`DEFAULT_RELEASE` and `freebsd-bootstrap-qemu.sh`'s `FREEBSD_RELEASE`
+default are 15.2 too, and both now name `--release` on every bootstrap
+command line (15.1's media path is still `freebsd/media`, 15.2's
+`freebsd/media-15.2`, as the lane drive has them).  The README's install
+block (testvm/realworld/backshot1/README.md, "FreeBSD: the a100-bsd lane")
+uses `$B/freebsd/media-15.2` and `tools-20261218b-152`.  The stick stays
+the 15.1-based image.
 
 ## Risks
 

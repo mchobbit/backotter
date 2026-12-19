@@ -612,6 +612,108 @@ echo "LEFT=${{LEAVE_OUT[*]}}"
         self.assertIn("LEFT=sdk mmcblk0\n", r.stdout, r.stdout + r.stderr)
 
 
+class AcceptEmpty(unittest.TestCase):
+    """--accept-empty DEV (audit 2026-12-14 list A, entry 4): load's JSON
+    plan without the flag says what each DEV holds (only_copy's and
+    fs_unrecognised's dev, type, mount, target, by; lv_unread's lv); the
+    words go on the confirm screen, LOAD gets the flag, and y is asked
+    before ERASE, Enter being no."""
+
+    ONLY_COPY = {"code": "only_copy", "dev": "sdb2", "target": "sdb", "type": "ext4", "mount": "/srv/archive",
+                 "text": "sdb2: its ext4 is on /dev/sdb2 right now, as the dump found it, ... or give --accept-empty sdb2 ..."}
+    UNRECOGNISED = {"code": "fs_unrecognised", "dev": "sda4", "mount": "/srv/old", "type": "reiserfs", "by": "fstab",
+                    "text": "sda4: nothing bko-holt recognises is on it ... or give --accept-empty sda4 ..."}
+    ROOT = {"code": "fs_unrecognised", "dev": "sda3", "mount": "/", "type": "reiserfs", "by": "fstab", "text": "sda3: ... no flag allows this"}
+    UNREAD = {"code": "lv_unread", "lv": "vg0/scratch", "bytes": 8 << 30, "text": "thin LV vg0/scratch ..."}
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-accept-empty-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "work").mkdir(mode=0o700)
+        exe(t / "bin" / "bko-holt", FAKE_HOLT)
+        os.environ["FAKE_T"] = str(t)
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("accept_empty_words", "accept_empty_confirm"))
+
+    def plan(self, *problems):
+        (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
+
+    def run_bash(self, accept, stdin="", then="accept_empty_words"):
+        t = self.t
+        acc = " ".join(f"'{a}'" for a in accept)
+        script = f"""set -uo pipefail
+export LC_ALL=C
+. {LIB}
+BIN={t}/bin WORK={t}/work LOG={t}/work/run.log REASON=
+ACCEPT=({acc}) ACC_WORDS=()
+LOAD=("$BIN/bko-holt" load {t}/layout.json --target /mnt/bko-target --map sdb=/dev/sdb --erase /dev/sdb)
+say() {{ printf '%s\n' "$*" >>"$LOG"; }}
+die() {{ echo "DIED: $*"; exit 1; }}
+trap 'echo "EXIT REASON=$REASON"' EXIT
+{self.funcs}
+{then}
+echo "LOAD=${{LOAD[*]}}"
+for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
+"""
+        exe(t / "s.sh", script)
+        return subprocess.run([BASH, str(t / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60)
+
+    def calls(self):
+        return (self.t / "calls").read_text().splitlines() if (self.t / "calls").exists() else []
+
+    def words(self, r):
+        return [l[6:] for l in r.stdout.splitlines() if l.startswith("WORDS=")]
+
+    def test_each_refusal_in_plain_words_and_the_flag_on_load(self):
+        self.plan({"code": "key_needed", "text": "x"}, self.ONLY_COPY, self.UNRECOGNISED, self.UNREAD)
+        r = self.run_bash(["sdb2", "sda4", "vg0/scratch"])
+        load = f"{self.t}/bin/bko-holt load {self.t}/layout.json --target /mnt/bko-target --map sdb=/dev/sdb --erase /dev/sdb"
+        # The plan asked without the flag; then LOAD has it, for each.
+        self.assertEqual(self.calls(), [f"load {self.t}/layout.json --target /mnt/bko-target --map sdb=/dev/sdb --erase /dev/sdb --json"])
+        self.assertIn(f"LOAD={load} --accept-empty sdb2 --accept-empty sda4 --accept-empty vg0/scratch\n", r.stdout, r.stdout + r.stderr)
+        w = self.words(r)
+        self.assertEqual(len(w), 3, r.stdout)
+        self.assertEqual(w[0], "sdb2 (ext4, listed in fstab for /srv/archive) is on /dev/sdb now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost.")
+        self.assertTrue(w[1].startswith("sda4 (reiserfs, mounted at /srv/old) holds something bko-holt doesn't recognise, so none of its files are in the backup.  It comes back EMPTY and is not mounted"), w[1])
+        self.assertIn("The restored fstab still names it", w[1])
+        self.assertEqual(w[2], "the LV vg0/scratch wasn't active when the backup's layout was made, so its content isn't in the backup.  It comes back EMPTY.")
+        self.assertIn("--accept-empty: sdb2 (ext4", (self.t / "work" / "run.log").read_text())
+
+    def test_no_refusal_or_root_gives_plainer_words(self):
+        self.plan(self.ROOT)
+        r = self.run_bash(["sda3", "sdz9"])
+        self.assertEqual(self.words(r), ["sda3 comes back EMPTY: what it holds isn't in the backup (the plan below says how).",
+                                         "sdz9 comes back EMPTY: what it holds isn't in the backup (the plan below says how)."], r.stdout + r.stderr)
+        self.assertIn("--accept-empty sda3 --accept-empty sdz9\n", r.stdout)
+
+    def test_nothing_without_the_option(self):
+        self.plan(self.ONLY_COPY)
+        r = self.run_bash([], then="accept_empty_words; accept_empty_confirm")
+        self.assertEqual(self.calls(), [], "no plan run")
+        self.assertNotIn("--accept-empty", r.stdout)
+        self.assertEqual(self.words(r), [])
+
+    def test_y_goes_on_enter_stops(self):
+        self.plan(self.ONLY_COPY)
+        r = self.run_bash(["sdb2"], "y\n", then="accept_empty_words; accept_empty_confirm")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LOAD=", r.stdout)
+        for answer in ("\n", "n\n", "no\n", "ERASE\n"):
+            r = self.run_bash(["sdb2"], answer, then="accept_empty_words; accept_empty_confirm")
+            self.assertEqual(r.returncode, 1, answer)
+            self.assertNotIn("LOAD=", r.stdout, answer)
+            self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
+
+    def test_option_takes_only_layout_names(self):
+        for bad in ("-x", "x; rm -rf /", "/dev/sdb2", "a/b/c", ""):
+            r = subprocess.run([BASH, str(SCRIPT), "--accept-empty", bad], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("usage: bko-stick-restore", r.stderr, bad)
+            self.assertIn("[--accept-empty DEV]...", r.stderr)
+        r = subprocess.run([BASH, str(SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
+        self.assertIn("--accept-empty DEV", r.stdout)
+
+
 class Script(unittest.TestCase):
     """What bko-stick-restore does with a stacked backup, read off its text."""
 
@@ -639,6 +741,15 @@ class Script(unittest.TestCase):
         self.assertLess(offer, t.index("for line in \"${DISKS[@]}\"; do\n    IFS=$'\\t' read -r name bytes serial model <<<\"$line\"\n    if [[ -n ${OPT_MAP[$name]+x} ]]; then\n        TAKEN"))
         self.assertIn('for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do LOAD+=(--leave-out-disk "$d"); done', t)
         self.assertIn('confirm_word "Type DEGRADED to build it degraded', t)
+        # --accept-empty: the plan's words once LOAD is whole but for the
+        # keys asked, and y asked after the confirm screen, before ERASE.
+        words = t.index("\naccept_empty_words\n")
+        self.assertLess(t.index('for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done'), words)
+        self.assertLess(words, keys)
+        ask = t.index("\naccept_empty_confirm\n")
+        self.assertLess(t.index('    STEP=done RESULT=DRY REASON=\n    exit 0\nfi'), ask)
+        self.assertLess(ask, erase)
+        self.assertIn('echo "Comes back EMPTY (--accept-empty): $x"', t)
 
     def test_keys_in_ram(self):
         t = self.t

@@ -75,6 +75,15 @@ pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", 
 /// Review's problem offers it.
 pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 
+/// A filesystem whose files aren't in the backup, that the restore would
+/// erase or leave empty (holt-json.md, "Plan problems"; audit 2026-12-14
+/// A27 and A18): `only_copy` (mounted nowhere when the dump was made, its
+/// only copy on a target this run wipes) and `fs_unrecognised` (nothing
+/// bko-holt recognises on it).  Their `dev` may come back empty
+/// (`--accept-empty`), on an explicit yes: Review's problem asks, the
+/// focus on No.  Never `/`, which bko-holt can't leave out.
+pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised"];
+
 /// The keys' problems, the Passphrases screen's.
 pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
 
@@ -297,6 +306,35 @@ pub struct Problem {
     /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
     /// Core`, `SteamOS`).
     pub os: Option<String>,
+    /// `only_copy`'s and `fs_unrecognised`'s (`ACCEPT_EMPTY_CODES`): the
+    /// device, as `--accept-empty` takes it (`sda3`, `VG/LV`).
+    pub dev: Option<String>,
+    /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
+    /// `fs_unrecognised`: the first it is named for).
+    pub mount: Option<String>,
+    /// Theirs too: the filesystem's type (json `type`).
+    pub fstype: Option<String>,
+    /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
+    /// `backup_sources`).
+    pub by: Option<String>,
+}
+
+/// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
+fn problem(p: &Value) -> Problem {
+    Problem {
+        code: st(p, "code").unwrap_or_else(|| "other".into()),
+        text: st(p, "text").unwrap_or_default(),
+        disk: st(p, "disk"),
+        lv: st(p, "lv"),
+        target: st(p, "target"),
+        name: st(p, "name"),
+        disks: strs(p, "disks"),
+        os: st(p, "os"),
+        dev: st(p, "dev"),
+        mount: st(p, "mount"),
+        fstype: st(p, "type"),
+        by: st(p, "by"),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -499,7 +537,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         })
         .collect();
     let coded = |k: &str| -> Vec<Problem> {
-        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name"), disks: strs(p, "disks"), os: st(p, "os") }).collect()
+        v.arr_at(&[k]).iter().map(problem).collect()
     };
     let source = v.get("source");
     Ok(Plan {
@@ -695,7 +733,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
             .collect(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
-        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name"), disks: strs(p, "disks"), os: st(p, "os") }).collect(),
+        problems: v.arr_at(&["problems"]).iter().map(problem).collect(),
     })
 }
 

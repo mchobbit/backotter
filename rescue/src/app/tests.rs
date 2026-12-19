@@ -2930,6 +2930,77 @@ fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
     assert!(t.app.accept_empty.is_empty());
 }
 
+/// A filesystem whose only copy the restore would erase (`only_copy`,
+/// audit 2026-12-14 A27) and one bko-holt recognises nothing on
+/// (`fs_unrecognised`, A18): each problem's fix asks about that device
+/// alone, in plain words, the focus on No; a yes passes `--accept-empty
+/// DEV` on every load after it, and Review names it.
+#[test]
+fn a_filesystem_not_in_the_backup_comes_back_empty_on_a_yes() {
+    let mut t = disks_t("app-lovelace-only-copy", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // only_copy's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // Planned again with it: fs_unrecognised's, and yes.
+        &[P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2: its ext4") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("If you can do without what is on it, let the restore erase it and make it anew, empty."), "{help}");
+    let title = "Erase its only copy?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sdb2 (ext4, listed in fstab for /srv/archive) is on the WDC WD20EFRX-68EUZN0 (sdb) right now, and that is its only copy"), "{q}");
+    assert!(q.contains("the restore erases sdb2 and makes it anew, EMPTY") && q.contains("Erase sdb2 and restore it empty?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    let help = ui.flat("Problem: the plan has a problem", 2);
+    assert!(help.contains("sda4: nothing bko-holt recognises is on it") && help.contains("< It may come back empty >"), "{help}");
+    assert!(help.contains("move its files to a filesystem bko-holt can make"), "{help}");
+    let q = ui.flat("Come back empty?", 0);
+    assert!(q.contains("sda4 (reiserfs, mounted at /srv/old) holds something bko-holt doesn't recognise, so none of its files are in the backup."), "{q}");
+    assert!(q.contains("sda4 comes back EMPTY and is not mounted") && q.contains("fstab still names it") && q.contains("Let sda4 come back empty?"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+    // Named in what Review shows, and in its run.
+    let last = ui.flat("Ready to restore", 3);
+    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && last.contains("sda4 comes back empty"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(plans[0].ends_with("--accept-empty sdb2"), "{plans:?}");
+    assert!(plans.last().unwrap().ends_with("--accept-empty sdb2 --accept-empty sda4"), "{plans:?}");
+    ui.golden(title, 0, "review-only-copy");
+    ui.golden("Come back empty?", 0, "review-fs-unrecognised");
+    ui.golden("Problem: the plan has a problem", 0, "help-only-copy");
+}
+
+/// `/` on a filesystem bko-holt recognises nothing on: no flag takes it,
+/// so its problem offers no way through.
+#[test]
+fn an_unrecognised_root_offers_no_way_through() {
+    let mut t = disks_t("app-lovelace-root-unrecognised", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("/ can't be left out, so no flag allows this"), "{help}");
+    assert!(!help.contains("come back empty") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    assert!(!ui.titles().iter().any(|x| x == "Come back empty?"), "{:?}", ui.titles());
+    assert!(t.app.accept_empty.is_empty() && t.app.reviewed.is_empty());
+}
+
 /// An old disk that holds none of the backup (`disk_not_in_backup`, audit
 /// 2026-12-14 A6): Disks asks before a disk is chosen for it, the focus on
 /// No; Yes leaves it out (`--leave-out-disk sdb` on every load after it, no

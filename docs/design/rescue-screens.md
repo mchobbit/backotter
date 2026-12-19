@@ -1990,6 +1990,18 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   back empty?", the focus on No).  A yes passes `--accept-empty VG/LV` from
   then on, Review plans again and lists it under Changes; another such LV
   is asked about in its turn.  Another snapshot or machine asks again.
+- `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
+  A, entry 4): plan problems, a filesystem whose files aren't in the
+  backup.  `only_copy`: it was mounted nowhere when the backup was made,
+  and its only copy is on a disk this restore wipes.  `fs_unrecognised`:
+  bko-holt recognises nothing on it.  Fix: < It may be erased > or < It
+  may come back empty >, which asks about that `dev` alone ("Erase its
+  only copy?" or "Come back empty?", the focus on No, Esc no), naming the
+  device, its type and mount point, and for `only_copy` the disk it is on,
+  as the problem carries them, and saying that its files are lost.  A yes
+  passes `--accept-empty DEV` from then on; Review plans again and lists
+  it under Changes.  No fix for an `fs_unrecognised` whose `mount` is
+  `/`, which bko-holt can't leave out, nor for a `dev` already accepted.
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
   problem, an old disk that holds none of the backup of a system whose
   backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu

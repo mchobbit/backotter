@@ -41,6 +41,14 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-lovelace-leave-out  lovelace, its sdb holding none of the backup
                      (disk_not_in_backup, audit 2026-12-14 A6) until
                      --leave-out-disk sdb: Disks asks, Review's problem too
+  app-lovelace-only-copy  app-lovelace, its Review plan refused for sdb2,
+                     mounted nowhere at dump time and its only copy on the
+                     WD Red (only_copy, audit 2026-12-14 A27), and for sda4,
+                     a reiserfs bko-holt doesn't recognise (fs_unrecognised,
+                     A18), each gone once --accept-empty names it
+  app-lovelace-root-unrecognised  app-lovelace, its Review plan refused for
+                     sda3, / on a filesystem bko-holt doesn't recognise
+                     (fs_unrecognised for /: no --accept-empty takes it)
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
   app-lovelace-stays  app-lovelace, the Crucial's grow saying / keeps its
@@ -1426,6 +1434,40 @@ def lovelace_empty():
 EMPTY = ["vg0/vm-101-disk-0", "vg0/scratch"]
 
 
+# A27's and A18's refusals (holt-json.md's only_copy and fs_unrecognised;
+# unbacked.rs's and unrecognised.rs's texts), hand-set on lovelace.
+ONLY_COPY = {"code": "only_copy",
+             "text": "sdb2: its ext4 \"archive\" is on /dev/sdb2 right now, as the dump found it, but it was mounted nowhere when the dump was made (fstab's line for /srv/archive, noauto), so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto /dev/sdb, or give --accept-empty sdb2 to restore with it made anew empty",
+             "dev": "sdb2", "target": "sdb", "type": "ext4", "mount": "/srv/archive"}
+UNRECOGNISED = {"code": "fs_unrecognised",
+                "text": "sda4: nothing bko-holt recognises is on it (its content in the dump is null), but fstab mounts /srv/old (reiserfs) from it: load would make no filesystem there, and that mount would fail after the disks were rewritten; move those files to a filesystem bko-holt load can make (or stop mounting it), then dump and back up again, or give --accept-empty sda4 to restore with it left empty and unmounted",
+                "dev": "sda4", "mount": "/srv/old", "type": "reiserfs", "by": "fstab"}
+ROOT_UNRECOGNISED = {"code": "fs_unrecognised",
+                     "text": "sda3: nothing bko-holt recognises is on it (its content in the dump is null), but fstab mounts / (reiserfs) from it: load would make no filesystem there, and that mount would fail after the disks were rewritten; / can't be left out, so no flag allows this: move the system to a filesystem bko-holt load can make, then dump and back up again",
+                     "dev": "sda3", "mount": "/", "type": "reiserfs", "by": "fstab"}
+EMPTY_FS = [ONLY_COPY, UNRECOGNISED]
+
+
+def refused(problems):
+    def edit(doc):
+        doc["problems"].extend(dict(x) for x in problems)
+        if problems:
+            doc["ok"], doc["exit"] = False, 4
+    return edit
+
+
+def lovelace_only_copy():
+    scen = "app-lovelace-only-copy"
+    lovelace(scen, review=refused(EMPTY_FS))
+    keys = ("cryptroot", "cryptsrv")
+    cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    for i, n in enumerate((1, 2)):
+        doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
+        refused(EMPTY_FS[n:])(doc)
+        write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[x["dev"] for x in EMPTY_FS[:n]], only=True), doc)
+
+
 # The A6 refusal (holt-json.md's disk_not_in_backup; unbacked.rs's text),
 # hand-set on lovelace as if its backup were an own-tree system's.
 NOT_IN_BACKUP = {"code": "disk_not_in_backup",
@@ -1637,6 +1679,8 @@ if __name__ == "__main__":
     lovelace("app-lovelace-bystander", review=bystander_touched)
     lovelace_empty()
     lovelace_leave_out()
+    lovelace_only_copy()
+    lovelace("app-lovelace-root-unrecognised", review=refused([ROOT_UNRECOGNISED]))
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)
     lovelace_edge()

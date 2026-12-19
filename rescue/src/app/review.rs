@@ -831,7 +831,7 @@ impl App {
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
         match self.accept_empty.as_slice() {
-            a if a.len() > 2 => v.push(s::come_back_empty(a.len())),
+            a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
         }
         for d in &self.leave_out {
@@ -858,11 +858,20 @@ impl App {
         let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
         // The old disks that hold none of the backup: left out on a yes.
         let out = Some(x.disks.clone()).filter(|d| x.code == plan::NOT_IN_BACKUP && !d.is_empty());
+        // A filesystem whose files aren't in the backup (its only copy, or
+        // nothing bko-holt recognises): empty on a yes.  Never `/`, and not
+        // again once accepted (bko-holt would be refusing something else).
+        let fs = x
+            .dev
+            .clone()
+            .filter(|d| plan::ACCEPT_EMPTY_CODES.contains(&x.code.as_str()) && !d.is_empty() && x.mount.as_deref() != Some("/") && !self.accept_empty.contains(d));
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
             return self.bystander_problem(ui, x);
         }
         let fixes = match x.code.as_str() {
             "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
+            "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
+            "fs_unrecognised" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
             // changed since it was shown, goes back to Disks.
@@ -882,6 +891,10 @@ impl App {
                 s::LV_UNREAD_TODO
             } else if out.is_some() {
                 s::LEAVE_OUT_TODO
+            } else if fs.is_some() && x.code == "only_copy" {
+                s::ONLY_COPY_TODO
+            } else if fs.is_some() {
+                s::FS_UNRECOGNISED_TODO
             } else {
                 s::REVIEW_PROBLEM_TODO
             }
@@ -890,14 +903,43 @@ impl App {
             again: true,
             back: None,
         };
-        match (self.problem(ui, p), lv, out) {
-            (Go::Swap(Step::Review), Some(lv), _) => self.accept_empty(ui, lv),
+        match (self.problem(ui, p), lv, out, fs) {
+            (Go::Swap(Step::Review), Some(lv), _, _) => {
+                let text = s::accept_empty(Clean::line(&lv, cap::LINE).as_str());
+                self.accept_empty(ui, lv, s::ACCEPT_EMPTY_TITLE, &text, s::BTN_LEAVE_EMPTY)
+            }
             // Review plans again either way.
-            (Go::Swap(Step::Review), None, Some(d)) => match self.leave_out_question(ui, s::SCR_REVIEW, x.os.as_deref(), &d) {
+            (Go::Swap(Step::Review), None, Some(d), _) => match self.leave_out_question(ui, s::SCR_REVIEW, x.os.as_deref(), &d) {
                 Ok(_) => Go::Stay,
                 Err(g) => g,
             },
-            (g, _, _) => g,
+            (Go::Swap(Step::Review), None, None, Some(dev)) => {
+                let (title, text, yes) = self.accept_empty_words(x, &dev);
+                self.accept_empty(ui, dev, title, &text, yes)
+            }
+            (g, _, _, _) => g,
+        }
+    }
+
+    /// The question for `only_copy`'s or `fs_unrecognised`'s DEV
+    /// (`plan::ACCEPT_EMPTY_CODES`): its title, its text (the device, what
+    /// is on it and where, as the refusal names them, and what a yes
+    /// loses), and its yes.
+    fn accept_empty_words(&self, x: &plan::Problem, dev: &str) -> (&'static str, String, &'static str) {
+        let dev = Clean::line(dev, cap::LINE).as_str().to_string();
+        let ty = x.fstype.as_deref().map(|t| Clean::line(t, 32).as_str().to_string()).filter(|t| !t.is_empty());
+        let mount = x.mount.as_deref().map(|m| Clean::line(m, 64).as_str().to_string()).filter(|m| !m.is_empty());
+        if x.code == "only_copy" {
+            let disk = x.target.as_deref().map(|t| {
+                self.plan
+                    .as_ref()
+                    .and_then(|p| p.candidate(t))
+                    .map(|c| format!("the {} ({})", disk_name(c.model.as_deref(), &c.node), Clean::line(&c.node, NODE_MAX).as_str()))
+                    .unwrap_or_else(|| format!("/dev/{}", Clean::line(t, NODE_MAX).as_str()))
+            });
+            (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk.as_deref()), s::BTN_ERASE_IT)
+        } else {
+            (s::FS_UNRECOGNISED_TITLE, s::fs_unrecognised(&dev, ty.as_deref(), mount.as_deref(), x.by.as_deref() == Some("fstab")), s::BTN_LEAVE_EMPTY)
         }
     }
 
@@ -977,19 +1019,20 @@ impl App {
         self.problem(ui, p)
     }
 
-    /// Whether LV, whose content isn't in the backup, may come back empty:
-    /// asked on its own, the focus on No.  Review plans again either way.
-    fn accept_empty(&mut self, ui: &mut dyn Ui, lv: String) -> Go {
-        let text = s::accept_empty(Clean::line(&lv, cap::LINE).as_str());
-        let mut q = Question::new(Chrome::ours(s::SCR_REVIEW, s::ACCEPT_EMPTY_TITLE), Clean::text(&text, cap::PROBLEM));
-        q.yes = o(s::BTN_LEAVE_EMPTY);
+    /// Whether DEV, an LV or a filesystem whose content isn't in the
+    /// backup, may come back empty (`--accept-empty DEV` on every load from
+    /// then on): TEXT asked on its own, YES its yes, the focus on No, Esc
+    /// No.  Review plans again either way.
+    fn accept_empty(&mut self, ui: &mut dyn Ui, dev: String, title: &str, text: &str, yes: &str) -> Go {
+        let mut q = Question::new(Chrome::ours(s::SCR_REVIEW, title), Clean::text(text, cap::PROBLEM));
+        q.yes = o(yes);
         q.no = o(s::BTN_DONT);
         q.no_first = true;
         q.esc_no = true;
         match ui.yes_no(&q) {
             Answer::Ok(true) => {
-                if !self.accept_empty.contains(&lv) {
-                    self.accept_empty.push(lv);
+                if !self.accept_empty.contains(&dev) {
+                    self.accept_empty.push(dev);
                 }
                 // What will be written changed: the serials go.
                 self.serials.clear();

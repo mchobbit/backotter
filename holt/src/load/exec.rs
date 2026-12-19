@@ -1332,13 +1332,29 @@ fn run_core(
     // document has them, and a --commit needs its hash (--expect-plan).
     // The WARNINGs are said again on stderr at the end.
     // (Scrubbed as the plan's text is: plan::render.)
+    // Then each fitted disk's own notes, which the plan says under "Fit"
+    // (A36's XFS made of two groups, among others), as "SRC -> TARGET,
+    // fitted: ..." (audit list A 9).  They stay out of `p.notes`, so the
+    // plan's text and hash are as they were.
+    let fit_notes = p
+        .fit
+        .disks
+        .iter()
+        .filter(|_| opts.fitting())
+        .flat_map(|d| {
+            d.notes
+                .iter()
+                .map(move |n| format!("{} -> {}, fitted: {n}", d.disk, d.target))
+        });
     let note_texts: Vec<String> = if opts.json {
         Vec::new()
     } else {
         p.notes
             .iter()
+            .map(|x| x.text.clone())
+            .chain(fit_notes)
             .map(|x| {
-                crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(x)).into_owned()
+                crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&x)).into_owned()
             })
             .collect()
     };
@@ -9262,6 +9278,77 @@ mod tests {
                 .unwrap()
                 .contains("note: WARNING: fstab's /win (ntfs)"),
         );
+    }
+
+    /// Audit list A 9 (A36): a fitted disk's own notes (`fit.disks[].notes`,
+    /// A36's "the XFS's allocation groups are made N each" among them) were
+    /// in the plan's "Fit" lines only: a text `--commit`, and load.log,
+    /// said `p.notes` alone.  Now they follow the plan's notes, each named
+    /// by its disk, in the output and the log; the plan's text and hash
+    /// stay as they were (they are not `p.notes`).  The layout: the
+    /// bios_mbr sample on a 17 GiB vda whose partitions end at 16 GiB; the
+    /// target a blank 16 GiB, so `--fit-largest` changes no partition and
+    /// says so.  Only the partition stage, its steps faked: the notes come
+    /// before it, and nothing here looks at what it does.
+    #[test]
+    fn audit_la9_text_commit_says_the_fits_notes() {
+        use crate::load::layout::sample;
+        let text = sample::bios_mbr().replacen(
+            r#""size_bytes": 17179869184, "logical_sector_size": 512"#,
+            r#""size_bytes": 18253611008, "logical_sector_size": 512"#,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-la9-fit-notes", 33_554_432);
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--fit-largest",
+                "10",
+                "--only",
+                "partition",
+            ];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let p = plan::check(&l, &a(&["--commit"]), &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let fitted: Vec<String> = p.fit.disks[0].notes.clone();
+        assert!(
+            fitted.iter().any(|n| n.starts_with("no partition changes: ")),
+            "{fitted:?}"
+        );
+        // Not the plan's own notes: those, and the plan's hash, unchanged.
+        assert!(
+            p.notes.iter().all(|n| !fitted.contains(&n.text)),
+            "{:?}",
+            p.notes
+        );
+        for o in [a(&["--commit"]), a(&[])] {
+            let (_, out, _) = run_with(&l, &o, &s, &o.stages(), &step);
+            let first = out.find("# ---- ").expect(&out);
+            let notes_at = out.find("# Notes (the plan's):\n").expect(&out);
+            assert!(notes_at < first, "{out}");
+            for n in &fitted {
+                let at = out
+                    .find(&format!("#   - vda -> /dev/vdb, fitted: {n}\n"))
+                    .expect(&out);
+                assert!(at < first, "{out}");
+            }
+        }
+        let log = std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+        for n in &fitted {
+            assert!(
+                log.contains(&format!("note: vda -> /dev/vdb, fitted: {n}\n")),
+                "{log}"
+            );
+        }
     }
 
     /// Audit mut-1, the multi-disk way in: nothing changed on the target of

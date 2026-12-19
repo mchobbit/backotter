@@ -59,13 +59,24 @@ shift 2; done; exit \"$r\"";
 /// is removed, /etc/kernel made by bootctl removed, and the mtime of the
 /// directory touched (/etc/kernel, else /etc) put back.  bootctl's status
 /// is the step's.
-pub(crate) const BOOTCTL_KEEP_ETC: &str = "t=$1; d=$t/etc/kernel; f=$d/entry-token; k=$d/.bko-entry-token; \
+///
+/// That directory's mtime is kept in it, as `.bko-entry-token.ref` (made in
+/// /tmp, then renamed in, after the link), and taken out again last: a step
+/// stopped while bootctl runs (no trap here) or a power cut leaves the link
+/// and the .ref (audit mut-8).  With a .ref there (/etc/kernel's first,
+/// /etc's) a run again is a rerun: the first run's link (or none, for a
+/// source without the file) and mtime are the source's, and nothing is
+/// kept again.
+pub(crate) const BOOTCTL_KEEP_ETC: &str = "t=$1; d=$t/etc/kernel; f=$d/entry-token; k=$d/.bko-entry-token; n=.bko-entry-token.ref; \
+if [ -e \"$d/$n\" ]; then p=$d; elif [ -e \"$t/etc/$n\" ]; then p=$t/etc; else \
 p=$d; [ -d \"$d\" ] || p=$t/etc; ref=$(mktemp) || exit 1; touch -r \"$p\" \"$ref\" || { rm -f \"$ref\"; exit 1; }; \
-had=0; if [ -e \"$f\" ] || [ -L \"$f\" ]; then had=1; rm -f \"$k\"; ln \"$f\" \"$k\" || { rm -f \"$ref\"; exit 1; }; fi; \
+rm -f \"$k\"; if [ -e \"$f\" ] || [ -L \"$f\" ]; then ln \"$f\" \"$k\" || { rm -f \"$ref\"; exit 1; }; fi; \
+mv -f \"$ref\" \"$p/$n\" || { rm -f \"$ref\"; exit 1; }; fi; \
+had=0; [ ! -e \"$k\" ] && [ ! -L \"$k\" ] || had=1; \
 chroot \"$t\" bootctl install --no-variables; r=$?; \
 if [ \"$had\" = 1 ]; then if [ \"$f\" -ef \"$k\" ]; then rm -f \"$k\"; else mv -f \"$k\" \"$f\" || r=1; fi; \
 else rm -f \"$f\"; [ \"$p\" = \"$d\" ] || rmdir \"$d\" 2>/dev/null; fi; \
-touch -r \"$ref\" \"$p\"; rm -f \"$ref\"; exit \"$r\"";
+ref=$(mktemp) && mv -f \"$p/$n\" \"$ref\" && touch -r \"$ref\" \"$p\"; rm -f \"$ref\"; exit \"$r\"";
 
 impl Builder<'_> {
     /// The boot stage's systemd-boot install for Gentoo's bls and uki

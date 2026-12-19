@@ -114,7 +114,8 @@ Decided 2026-12-14 (decision 5). What it means:
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
 row of `testvm/realworld/backshot1/bs1-all/rows.json`: 51 library rows and 11
-bootstrap rows, 11 more set aside (rows.json `waiting`, below).
+bootstrap rows, 11 more set aside (rows.json `waiting`, below). The
+FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 ## Testbeds and lanes
 
@@ -287,8 +288,10 @@ testbed has sets it aside with `waiting`:
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
   its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and
-  the user's DVD; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
-  and driver path, not trivially in.
+  the user's DVD; FreeBSD (`bs-freebsd`) stays `waiting` in rows.json, as
+  bs1-all doesn't drive the a100-bsd lane (its own stick, UFS drive and
+  driver path): its four rows run by hand in a sitting of their own ("The
+  FreeBSD block", below; since 2026-12-17).
 
 Each waiting row names a lane for when it joins.
 
@@ -349,6 +352,46 @@ layouts, then the rest; and ends on a row that needs nobody.
 The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first
 boot comes after an install of about 20 min (est.).
+
+## The FreeBSD block
+
+2026-12-17, F12 of docs/design/freebsd-bs1.md (D10). FreeBSD 15.1's four
+layouts joined once each fresh install passed on the A100 (F8-F11,
+2026-12-17; D10: a row joins once its fresh install passes). They are
+**not in rows.json** (`bs-freebsd` stays `waiting`, its digest unchanged)
+and **bs1-all doesn't drive them**: they run by hand with `backshot1 --on
+a100-bsd` (README, "FreeBSD: the a100-bsd lane").
+
+A sitting of their own, on the A100 after its lane's last row (or before its
+first). At the start the user unplugs the Linux stick, plugs in the FreeBSD
+stick (`STICK_SERIAL` 20240418000000) and the lane drive `BS1BSD`
+(`LANE_SERIAL` 0719940DA82A3D44, a root USB port, no hub) and boots the
+FreeBSD stick by F12; the first row's bootstrap erases what the a100 lane
+left. At the end: `release-drive` (the drive takes no SYNCHRONIZE CACHE),
+the FreeBSD stick and the drive out, the Linux stick in and booted by F12.
+Attended rows first (README, "Attended runs go first"), step by step; the
+block ends on a row that needs nobody.
+
+| # | row | layout | unlock | typed | mode | est. min | basis |
+|---|---|---|---|---|---|---|---|
+| 1 | `bsd-zfs-geli` | `zfs-geli` (GELIBOOT, onetime swap) | attended | 3: the install's first boot, the stick's loader, the restored system's | steps: to-stick, plan, phase2, reboot, wait-host, verify | 35 | F10: bootstrap to PHASE 1 OK 18 min; the round's steps about 10 min without the waits; `find-rescue` and `wait-host` again after each typed boot |
+| 2 | `bsd-zfs-bootpool-geli` | `zfs-bootpool-geli` | drive (family F) | 1: the install's first boot (before adopt), F11's record; maybe a 2nd at the stick's loader, which may probe row 1's GELIBOOT disk (inferred from F10; F11's to-stick from F10's disk found the stick in about 2 min, no prompt recorded): stay for row 2's to-stick | `restart` after adopt (the typed boot isn't `drive`), then `cycle 1` | 25 | F11: bootstrap to adopt 5 min, the restart about 2 (up in 81 s), phase 1 5 min, the cycle 6 min; the three-boot check (drive present, absent: typed once, present) about 15 more, if repeated |
+| 3 | `bsd-zfs` | `zfs` | none | 0 | `cycle 1` | 25 | F8: bootstrap to PHASE 1 OK 20 min with the tool root's first build (181 s), the cycle 6 min |
+| 4 | `bsd-ufs` | `ufs` | none | 0 | `cycle 1` | 25 | F9: to-stick to RESULT PASS 26 min (install about 2, adopt 3, phase 1 5, the cycle 6) |
+
+About 110 min, plus the two swaps and typing waits (est.). Row ids are this
+table's, not rows.json's. Each row is: to-stick from the last row's system
+(the first row: F12 and `find-rescue`), `list` (mounts the drive), the
+bootstrap on the stick, reboot, wait-host, adopt, (row 2: `restart`, then
+`kenv bs1.unlock` shows `drive:disk1p1`), stage, preflight, phase1, then
+the round. Row 1 needs `keys/disk-passphrase` on the drive (there since
+F10; rows 1 and 2 read it): before row 1, `mdo test -s
+/mnt/bs1-backup/backshot1/keys/disk-passphrase` on the stick after `list`;
+if it is missing, run row 3 or 4 first and write it from that installed
+system (README, "FreeBSD: the a100-bsd lane", GELI). PASS as F8-F11's:
+RESULT PASS, 0 unexpected, the restored system booted by its own NVRAM
+entry, BootOrder as before to-stick, no BootNext left; row 1 `UNLOCK=attended`, row 2 `kenv
+bs1.unlock=drive:diskNpM` on the restored system.
 
 ## Tooling to build
 

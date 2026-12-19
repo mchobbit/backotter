@@ -10,7 +10,7 @@
 # ---- partition ----
 # vdb -> /dev/sdq: clear the old table and signatures
 wipefs --all /dev/sdq
-# vdb -> /dev/sdq: the source's table, GUIDs and boot code exactly
+# vdb -> /dev/sdq: the source's table, GUIDs and boot code exactly, and the ESP vdb2 as the source's bytes (zeroed whole, then its non-zero runs)
 sh -c 'bko-holt write-table layout.json vdb /dev/sdq $(blockdev --getsize64 /dev/sdq)'
 # the kernel reads the new table
 partx -u /dev/sdq

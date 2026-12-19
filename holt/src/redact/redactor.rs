@@ -1,7 +1,10 @@
 use crate::json::Value;
 use std::collections::{BTreeMap, HashMap};
 
-use super::scrub::{scrub_passwords, scrub_passwords_as, scrub_recovery_keys};
+use super::scrub::{
+    MOUNT_OPTION_KEYS, MOUNT_OPTIONS_MARK, PASSWORD_MARK, Values, is_secret_key, mount_entry,
+    scrub_recovery_keys, scrub_secrets_as,
+};
 use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
 use super::{Edge, Entry, Kind, Sub, kind_key};
@@ -96,9 +99,16 @@ impl Redactor {
     }
 
     fn text_with(&self, s: &str, words: bool, key: bool) -> String {
+        self.text_as(s, words, key, Values::Text)
+    }
+
+    /// `text_with`, a password's value ended as MODE says.
+    fn text_as(&self, s: &str, words: bool, key: bool, mode: Values) -> String {
         let s = &scrub_recovery_keys(s);
-        // Nor a password, --no-redact or not (RustAudit1 HD1-01).
-        let s = &scrub_passwords(s);
+        // Nor a network mount's options, nor a password (pass=, secret=
+        // and the like), nor a URL's password, --no-redact or not
+        // (RustAudit1 HD1-01, audit r2bugreport-3, P-7): load's rule.
+        let s = &scrub_secrets_as(s, mode);
         let b = s.as_bytes();
         let mut out: Vec<u8> = Vec::with_capacity(b.len());
         let mut i = 0;
@@ -342,23 +352,53 @@ impl Redactor {
             },
             // A string that is a password= item (boot.lilo's options): its
             // value is the rest of it, spaces and all.
-            Value::Str(s) => match self
-                .whole
-                .get(s)
-                .and_then(|ts| ts.iter().find(|(k, _)| kind_key(*k, key)))
-            {
-                Some((_, t)) => Value::Str(t.clone()),
-                None => Value::Str(self.text(&scrub_passwords_as(s, true))),
-            },
+            Value::Str(s) => self.str_val(s, key, Values::Whole),
             Value::UInt(n) => Value::UInt(self.num(*n)),
             Value::Int(n) if *n > 0 => Value::Int(self.num(*n as u64) as i64),
             Value::Arr(a) => Value::Arr(a.iter().map(|x| self.val(x, key)).collect()),
-            Value::Obj(kv) => Value::Obj(
-                kv.iter()
-                    .map(|(k, x)| (self.key(k), self.val(x, k)))
-                    .collect(),
-            ),
+            Value::Obj(kv) => {
+                // A mount (fstab's line, mountinfo's): a network one's
+                // options are left out whole, another's are scrubbed as
+                // mount options (audit r2bugreport-3).
+                let mount = mount_entry(kv);
+                Value::Obj(
+                    kv.iter()
+                        .map(|(k, x)| {
+                            let v = match (mount, x) {
+                                (Some(net), Value::Str(s))
+                                    if MOUNT_OPTION_KEYS.contains(&k.as_str()) =>
+                                {
+                                    if net {
+                                        Value::Str(MOUNT_OPTIONS_MARK.to_string())
+                                    } else {
+                                        self.str_val(s, k, Values::MountOptions)
+                                    }
+                                }
+                                // A member named by a key: "password": "...".
+                                (_, Value::Str(s)) if is_secret_key(k) && !s.is_empty() => {
+                                    Value::Str(PASSWORD_MARK.to_string())
+                                }
+                                _ => self.val(x, k),
+                            };
+                            (self.key(k), v)
+                        })
+                        .collect(),
+                )
+            }
             other => other.clone(),
+        }
+    }
+
+    /// A string under KEY: its whole-value pseudonym, else the text
+    /// redacted, a password's value ended as MODE says.
+    fn str_val(&self, s: &str, key: &str, mode: Values) -> Value {
+        match self
+            .whole
+            .get(s)
+            .and_then(|ts| ts.iter().find(|(k, _)| kind_key(*k, key)))
+        {
+            Some((_, t)) => Value::Str(t.clone()),
+            None => Value::Str(self.text_as(s, true, false, mode)),
         }
     }
 
@@ -525,3 +565,4 @@ fn bin_fits(edge: Edge, wide: bool, b: &[u8], i: usize, len: usize) -> bool {
     };
     edge.fits(&[unit(i.checked_sub(2)), b'x', unit(Some(i + len))], 1, 1)
 }
+

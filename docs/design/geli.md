@@ -318,4 +318,8 @@ change, and the diffs are kept small and local.
   (*recommended*). Or HoltTest2 only.
 - **D7. Unattended boot of the restored system** (the loader reading a key
   file from a USB drive). Not part of this (*recommended*). It goes with a
-  future BackShot1 FreeBSD run.
+  future BackShot1 FreeBSD run. Done 2026-12-17 by BackShot1's FreeBSD
+  family F (`zfs-bootpool-geli`, `local.lua` reading the lane drive): F11
+  PASS on the A100: the cycle with nothing typed, `kenv
+  bs1.unlock=drive:disk1p1` (docs/design/freebsd-bs1.md, D7 and F11;
+  testvm/realworld/backshot1/README.md, "FreeBSD: the a100-bsd lane").

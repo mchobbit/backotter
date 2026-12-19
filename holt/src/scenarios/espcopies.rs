@@ -62,6 +62,7 @@ fn dump(t: &Tree) -> Value {
             options: "ro,umask=0077,utf8".into(),
             at: COPY_AT.into(),
         }],
+        ..Default::default()
     }));
     let os = crate::osrel::read(&sys);
     let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");

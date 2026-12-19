@@ -1,0 +1,11 @@
+--- a/holt/src/probe/ext.rs
++++ b/holt/src/probe/ext.rs
+@@ -223,7 +223,7 @@
+         kind: kind.to_string(),
+         usage: if kind == "jbd" { "other" } else { "filesystem" },
+         uuid: Some(uuid(sub(&b, 104, 16))),
+-        label: crate::bytes::label(sub(&b, 120, 16)),
++        label: crate::bytes::label(sub(&b, 120, 15)), // OG2-PLANT: the label one byte short
+         version: Some(format!("1.{}", le16(&b, 62))).filter(|_| le32(&b, 76) >= 1),
+         details: d,
+         extra: None,

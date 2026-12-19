@@ -9,7 +9,9 @@ from bs2lib import families as F, rules
 class TestLinux(unittest.TestCase):
     def test_matches_linux_only(self):
         self.assertEqual(F.family_of("debian13", K.dump("debian13")).name, "linux")
-        self.assertIsNone(F.family_of("freebsd15", K.dump("freebsd15")))
+        self.assertEqual(F.family_of("freebsd15", K.dump("freebsd15")).name, "freebsd")   # (A4's, since 2026-12-17)
+        lin = next(f for f in F.REGISTRY.families if f.name == "linux")
+        self.assertFalse(lin.matches("freebsd15", K.dump("freebsd15")))
         lin = next(f for f in F.REGISTRY.families if f.name == "linux")
         self.assertTrue(lin.matches("alpine324", K.dump("alpine324")))   # but alpine is more specific
         self.assertEqual(F.family_of("alpine324", K.dump("alpine324")).name, "alpine")

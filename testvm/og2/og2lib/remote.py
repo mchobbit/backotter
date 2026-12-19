@@ -86,6 +86,21 @@ class Remote:
         r = subprocess.run(argv, text=True, capture_output=True)
         return r.returncode, r.stdout, r.stderr
 
+    def pipe(self, src_host, src_cmd, dst_host, dst_cmd, timeout=1800):
+        """SRC_CMD's stdout on SRC_HOST into DST_CMD's stdin on DST_HOST (ssh A ... | ssh B ...: a stream
+        through this machine, nothing stored here, §5.1); (exit, stderr tail): the first failing side's."""
+        a = ["timeout", str(timeout), "ssh"] + SSH_OPTS + [ssh_dest(src_host, self.table), src_cmd]
+        b = ["timeout", str(timeout), "ssh"] + SSH_OPTS + [ssh_dest(dst_host, self.table), dst_cmd]
+        pa = subprocess.Popen(a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        pb = subprocess.Popen(b, stdin=pa.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        pa.stdout.close()
+        _, eb = pb.communicate()
+        ea = pa.stderr.read()
+        pa.wait()
+        if pa.returncode:
+            return pa.returncode, ea.decode(errors="replace")[-300:]
+        return pb.returncode, eb.decode(errors="replace")[-300:]
+
     def probe(self, host, run):
         """og2-host probe RUN's JSON on HOST, or {"error": ...}."""
         rc, out, err = self.run(host, f"python3 {HOST_OG2} probe {shlex.quote(run)}")

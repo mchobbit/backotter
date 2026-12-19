@@ -320,7 +320,9 @@ LANE_FAKES = {
     "id": "#!/bin/sh\necho 0\n",
     "sysctl": '#!/bin/sh\necho "$FAKE_DISKS"\n',
     "diskinfo": """#!/bin/sh
-d=${2#/dev/}
+for d; do :; done
+d=${d#/dev/}
+for x in $FAKE_NOMEDIA; do [ "$x" = "$d" ] && { echo "diskinfo: /dev/$d: ioctl(DIOCGMEDIASIZE) failed, probably not a disk." >&2; exit 1; }; done
 eval "i=\\${FAKE_IDENT_$d-}"
 printf '\\t512\\t# sectorsize\\n\\t1000\\t# mediasize in bytes (1.0K)\\n\\t%s\\t# Disk descr.\\n\\t%s\\t# Disk ident.\\n' "Fake $d" "$i"
 """,
@@ -409,6 +411,29 @@ class Lane(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn(why, err)
                 self.assertIn("unplug it (D3)", err)
+
+    def test_empty_card_reader_slot_is_skipped(self):
+        """The A100's reader: da1 the card, da2 its empty slot (same serial, no
+        medium, diskinfo fails as not a disk).  Skipped, in one line; the
+        dry format still finds one USB disk besides the stick."""
+        env = {"FAKE_DISKS": "nda0 da0 da1 da2", "FAKE_UMASS": "da0 da1 da2", "FAKE_NOMEDIA": "da2"}
+        rc, out, err, _ = self.lane("guard", **env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("bs1-lane: da2: no medium", out)
+        self.assertEqual(sum("no medium" in l for l in out.splitlines()), 1)
+        self.assertIn("every disk here is", out)
+        rc, out, err, calls = self.lane("format", "LANE0001", **env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("the lane drive to format: /dev/da1", out)
+        self.assertEqual(calls, [])
+
+    def test_medium_present_without_ident_still_refused(self):
+        """Only a missing medium is skipped: a readable disk with no ident stops it."""
+        rc, out, err, _ = self.lane("guard", FAKE_DISKS="nda0 da0 da1 da2", FAKE_UMASS="da0 da1 da2",
+                                    FAKE_IDENT_da2="", FAKE_NOMEDIA="")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("da2: no ident", err)
+        self.assertNotIn("no medium", out)
 
     def test_unset_stick_serial_refuses_the_stick(self):
         rc, _, err, _ = self.lane("guard", conf=CONF.replace("STICK_SERIAL=STICK001", "STICK_SERIAL="))

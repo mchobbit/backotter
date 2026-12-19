@@ -432,6 +432,21 @@ visit_units() {
         fi
         [[ -n $known ]] || visit_bad+="${visit_bad:+ }$u"
     done < <(printf '%s\n' "$visit_failed" "$now" | LC_ALL=C sort -u)
+    # A sysupdate image's older slot: the units bs1-sysupdate's
+    # OLDER_SLOT_ALLOWED lets fail there (GNOME OS's TPM units, the user's
+    # decision of 2026-12-18), none if it can't tell.
+    if [[ -n $visit_bad ]] && is_sysupdate; then
+        local allowed keep=''
+        # shellcheck disable=SC2086 # visit_bad: unit names, one word each
+        allowed=$(python3 "$SYSUPDATE_TOOL" older-slot-allowed "$RUN/baseline/sysupdate.txt" $visit_bad 2>>"$LOG") || allowed=
+        if [[ -n $allowed ]]; then
+            say "  allowed on the older slot: $(paste -sd ' ' <<<"$allowed") (bs1-sysupdate's OLDER_SLOT_ALLOWED)"
+            for u in $visit_bad; do
+                grep -Fxq -e "$u" <<<"$allowed" || keep+="${keep:+ }$u"
+            done
+            visit_bad=$keep
+        fi
+    fi
 }
 
 # deepin_visit: what this boot is (DEEPIN_VISIT: bs1-deepin visit's word), and
@@ -789,6 +804,11 @@ btrfs_subvols_check
 
 step "the layout, as the restored system sees it"
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
+# FreeBSD: an ESP the backup kept as its image (not mounted, so not in the
+# files: GhostBSD's stock layout) came back byte for byte.
+if [[ -n $FREEBSD ]] && grep -q '"esp_image"' "$RUN/layout.json"; then
+    check "each ESP kept as an image came back byte for byte" bsd_esp_images_same "$RUN/layout.json" "$ATTEMPT/after.json"
+fi
 
 step "the files, against the manifest from before the backup"
 # On ostree the tree is laid out from a dump: the restored system's own, else
@@ -803,7 +823,11 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$tree_layout" 2>/de
 TREE_BASELINE=$RUN/layout.json
 make_tree "$disk" "$tree_layout"
 must python3 "$HERE/bs1-manifest" "$TREE" "$ATTEMPT/manifest-after.tsv"
-python3 "$HERE/bs1-manifest" --compare "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-after.tsv" ${reformatted:+"$reformatted"} 2>&1 | tee "$ATTEMPT/compare.txt" | tee -a "$LOG" | tail -n 40
+# --lvm: the dumps say which volume groups load left above the source's
+# seqno (a thin pool, a fit), whose LVM backup and archive may be written
+# anew (bs1-manifest's lvm_groups); any other group's must stay as it was.
+python3 "$HERE/bs1-manifest" --compare "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-after.tsv" ${reformatted:+"$reformatted"} \
+    --lvm "$RUN/layout.json" "$ATTEMPT/after.json" 2>&1 | tee "$ATTEMPT/compare.txt" | tee -a "$LOG" | tail -n 40
 [[ ${PIPESTATUS[0]} -eq 0 ]] || { say "  FAIL  files differ outside what a boot changes (compare.txt)"; fails=$((fails + 1)); }
 
 # TrueNAS: the manifest leaves the middleware's database's bytes alone (a

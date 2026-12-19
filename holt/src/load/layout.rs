@@ -281,6 +281,112 @@ pub fn for_each_device_mut(v: &mut Value, mut f: impl FnMut(&mut Value)) {
     }
 }
 
+/// A dump from before `rewrite-1`'s fix resolved a UEFI boot entry's
+/// partition (`boot.efi.entries[].partition.device`) on GPT only: an entry
+/// on a dos disk (HD(N,MBR,SIGNATURE,...)) has `device` null, so load made
+/// no entry for it.  Each such entry on a primary partition (1-4) gets the
+/// partition of the one layout disk whose `disk_signature` is SIGNATURE,
+/// as `efi::boot_json` now resolves it (the kernel's SIGNATURE-NN).
+fn mbr_efi_entry_devices(v: &mut Value, disks: &[Disk]) {
+    let Some(entries) = v
+        .at_mut(&["boot", "efi", "entries"])
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for e in entries {
+        let Some(p) = e.get_mut("partition") else {
+            continue;
+        };
+        if s(p, "table").as_deref() != Some("dos")
+            || !p.get("device").is_none_or(Value::is_null)
+        {
+            continue;
+        }
+        let (Some(sig), Some(num)) = (
+            s(p, "uuid").and_then(|u| u32::from_str_radix(&u, 16).ok()),
+            p.get_u64_lenient("number"),
+        ) else {
+            continue;
+        };
+        if sig == 0 || !(1..=4).contains(&num) {
+            continue;
+        }
+        let id = format!("0x{sig:08x}");
+        let mut on = disks.iter().filter(|d| {
+            d.table
+                .as_ref()
+                .is_some_and(|t| t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str()))
+        });
+        let (Some(d), None) = (on.next(), on.next()) else {
+            continue;
+        };
+        if let Some(part) = d.parts.iter().find(|x| u64::from(x.number) == num) {
+            p.put("device", part.name.as_str());
+        }
+    }
+}
+
+/// A dump from before `r2stacks-1`'s fix may give an LVM physical volume on
+/// an md array with metadata 1.0 or 0.90 (whose data starts at its members'
+/// start) as one of the array's members: LVM refuses an md member, so the
+/// array is the PV.  Each such `device` becomes the array that has it as a
+/// member and shows the same PV's label itself.
+fn pv_on_md_member(v: &mut Value) {
+    // (member, array, the PV id the array shows)
+    let mut array_of: Vec<(String, String, String)> = Vec::new();
+    for a in v
+        .at(&["storage", "md_arrays"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(name), Some(pv)) = (s(a, "name"), a.get("content")) else {
+            continue;
+        };
+        let Some(id) = s(pv, "uuid").filter(|_| s(pv, "type").as_deref() == Some("LVM2_member"))
+        else {
+            continue;
+        };
+        for m in a
+            .at(&["md", "members"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(dev) = s(m, "device") {
+                array_of.push((dev, name.clone(), id.clone()));
+            }
+        }
+    }
+    if array_of.is_empty() {
+        return;
+    }
+    for vg in v
+        .at_mut(&["storage", "lvm", "volume_groups"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for pv in vg
+            .get_mut("physical_volumes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(dev), Some(id)) = (s(pv, "device"), s(pv, "id")) else {
+                continue;
+            };
+            let Some((_, md, _)) = array_of.iter().find(|(m, _, i)| *m == dev && *i == id) else {
+                continue;
+            };
+            if let Some(d) = pv.get_mut("device") {
+                *d = Value::from(md.clone());
+            }
+        }
+    }
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
     pub fn from_json(v: Value) -> Result<Self, String> {
@@ -390,6 +496,9 @@ impl Layout {
                 content,
             });
         }
+        let mut v = v;
+        pv_on_md_member(&mut v);
+        mbr_efi_entry_devices(&mut v, &disks);
         Ok(Self { v, disks })
     }
 
@@ -617,7 +726,7 @@ pub struct LeftOut {
 impl Layout {
     /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
     /// what sits on one (md, device-mapper: its slaves).
-    fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+    pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
         if disks.iter().any(|d| d == dev)
             || self
                 .disks
@@ -734,35 +843,65 @@ impl Layout {
 
     /// The layout without the source disks NAMES (--leave-out-disk,
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
-    /// partitions, and only a disk that holds none of those.
+    /// partitions, and only a disk that holds none of those; likewise the
+    /// other systems whose backup is their own tree (load/unbacked.rs), a
+    /// disk that holds none of `backup_sources`.
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
         let mut problems = Vec::new();
         let mut left: Vec<Disk> = Vec::new();
         let st = super::steamos::of(&self.v);
+        // The other systems whose backup is their own tree (load/unbacked.rs):
+        // a disk none of the tree is on, likewise.
+        let own = super::unbacked::own_tree(&self.v);
+        let tree_devs = super::unbacked::source_devices(self);
         for n in names {
             let Some(d) = self.disk(n) else {
                 problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
                 continue;
             };
-            let Some(st) = st else {
-                problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, leaves a disk out; dump this system again with --only-disk naming the disks to restore"));
-                continue;
+            let os = match (st, own) {
+                (Some(st), _) => {
+                    let holds = super::steamos::roles_on(st, d);
+                    if !holds.is_empty() {
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds SteamOS's own {}",
+                            holds.join(", ")
+                        ));
+                        continue;
+                    }
+                    "SteamOS"
+                }
+                (None, Some((os, _))) => {
+                    if !super::unbacked::holds_no_source(self, &tree_devs, n) {
+                        let on: Vec<String> = self
+                            .arr(&["storage", "backup_sources"])
+                            .iter()
+                            .filter(|b| {
+                                s(b, "device")
+                                    .is_some_and(|x| self.on_disks(&x, std::slice::from_ref(n), 0))
+                            })
+                            .filter_map(|b| s(b, "path"))
+                            .collect();
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds {os}'s backup tree ({})",
+                            on.join(", ")
+                        ));
+                        continue;
+                    }
+                    os
+                }
+                (None, None) => {
+                    problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out; dump this system again with --only-disk naming the disks to restore"));
+                    continue;
+                }
             };
-            let holds = super::steamos::roles_on(st, d);
-            if !holds.is_empty() {
-                problems.push(format!(
-                    "--leave-out-disk {n}: it holds SteamOS's own {}",
-                    holds.join(", ")
-                ));
-                continue;
-            }
             if std::iter::once(&d.content)
                 .chain(d.parts.iter().map(|p| &p.content))
                 .any(|c| s(c, "type").as_deref() == Some("zfs_member"))
             {
-                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on SteamOS; dump again with --only-disk naming the system's disk"));
+                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;
             }
             notes.push(format!(

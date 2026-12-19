@@ -54,8 +54,14 @@ pub const TARGETS: &[Target] = &[
     t("text_secrets", "rescue", rescue::text_secrets),
 ];
 
+/// A target by name: S1's (`TARGETS`) or S2's properties (`prop::PROPS`).
 pub fn find(name: &str) -> Option<&'static Target> {
-    TARGETS.iter().find(|t| t.name == name)
+    TARGETS.iter().chain(crate::prop::PROPS).find(|t| t.name == name)
+}
+
+/// Every target, S1's then S2's.
+pub fn all() -> impl Iterator<Item = &'static Target> {
+    TARGETS.iter().chain(crate::prop::PROPS)
 }
 
 #[cfg(test)]

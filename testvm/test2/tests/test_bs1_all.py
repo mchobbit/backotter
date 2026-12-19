@@ -862,6 +862,101 @@ class TestRun(Base):
         self.assertIn("x13: not running", p.stdout)
 
 
+# testvm/inputs-ensure, faked: each call logged (BS1FAKE/ensure.jsonl); an ensure makes the
+# input there (BS1FAKE/no-input goes) unless BS1FAKE/ensure-fails exists.
+ENSURE = r'''#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["BS1FAKE"]
+with open(os.path.join(d, "ensure.jsonl"), "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+if "--release" in sys.argv:
+    sys.exit(0)
+if os.path.exists(os.path.join(d, "ensure-fails")):
+    print("inputs-ensure (fake): in.k: exit 4", file=sys.stderr)
+    sys.exit(4)
+try:
+    os.unlink(os.path.join(d, "no-input"))
+except FileNotFoundError:
+    pass
+print("m@chopin.local:/bkoscratch/rebuild-inputs/k\tin.k@i0123456789abcdef")
+'''
+
+
+class TestInputsFromStore(Base):
+    """An input no enabled host holds comes from vm-store (iso-store.md 3.3): inputs-ensure --host
+    chopin for the rows' /bkoscratch/rebuild-inputs/NAME dirs, held for the install, released after."""
+
+    def setUp(self):
+        super().setUp()
+        exe(self.tmp / "inputs-ensure", ENSURE)
+        self.env.update(BS1ALL_INPUTS_ENSURE=str(self.tmp / "inputs-ensure"))
+        self.rules([{"step": "where", "out": "WHERE=rescue\nRESCUE=192.0.2.8", "times": 1}])
+
+    def ensures(self):
+        p = self.fake / "ensure.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def test_ensured_on_chopin_held_for_the_install_then_released(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        (self.fake / "no-input").touch()
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        e = self.ensures()
+        self.assertEqual(len(e), 2, e)
+        tok = e[0][e[0].index("--token") + 1]
+        self.assertRegex(tok, r"^bs1all-bs-k-\d+$")
+        self.assertEqual(e[0], ["--host", "chopin", "--token", tok, "--hours", "3", "k"])   # (30 + 120) min
+        self.assertEqual(e[1], ["--release", tok, "--host", "chopin"])
+        b = self.calls("g3", "bootstrap")[0]
+        self.assertIn("m@chopin.local:/bkoscratch/rebuild-inputs/k/k.iso", b["args"])
+        ssh = [json.loads(l) for l in (self.fake / "ssh.jsonl").read_text().splitlines()]
+        self.assertTrue(any("stat -Lc %s" in w[-1] for w in ssh))
+        self.assertFalse(any("stat -c %s" in w[-1] for w in ssh))
+        self.assert_no_driver_errors()
+
+    def test_a_kexec_install_keeps_the_hold_until_it_ends_and_a_resume_takes_it_again(self):
+        rows = self.rows([kboot("bs-k", "g3")], lanes=("g3",))
+        (self.fake / "no-input").touch()
+        self.rules([{"step": "wait-install", "sleep": 30}])
+        rid = self.start(rows)
+        self.wait_for(lambda: self.calls("g3", "wait-install", ends=False), what="wait-install to start")
+        e = self.ensures()
+        self.assertEqual([x[0] for x in e], ["--host"], e)          # not released while it installs
+        tok = e[0][e[0].index("--token") + 1]
+        TestRun.kill(self, "wait-install")
+        self.rules([{"step": "where", "out": "WHERE=none"}])
+        self.bs1all("resume", rid, check=0)
+        self.assertIn("passed=1 parked=0", self.wait_done())
+        e = self.ensures()
+        self.assertEqual([x[0] for x in e], ["--host", "--host", "--release"], e)
+        self.assertEqual(e[1][:4], ["--host", "chopin", "--token", tok])       # the replayed answer's hold again
+        self.assertEqual(e[2], ["--release", tok, "--host", "chopin"])
+        self.assert_no_driver_errors()
+
+    def test_held_by_no_host_and_no_entry_parks_and_releases(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        (self.fake / "no-input").touch()
+        (self.fake / "ensure-fails").touch()
+        self.start(rows)
+        self.assertIn("passed=0 parked=1", self.wait_done())
+        self.assertEqual(self.state("g3")["parked"]["bs-k"]["step"], "I.inputs")
+        e = self.ensures()
+        self.assertEqual([x[0] for x in e], ["--host", "--release"])
+        self.assertNotIn("bootstrap", [c["step"] for c in self.calls("g3")])
+
+    def test_found_on_a_host_asks_nothing_of_the_store(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        self.assertEqual(self.ensures(), [])
+
+    def test_dry_run_says_it(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        p = self.bs1all("dry-run", "--rows", str(rows), "--lanes", "g3", check=0)
+        self.assertIn("if none has it, inputs-ensure --host chopin k", p.stdout)
+        self.assertEqual(self.ensures(), [])
+
+
 class TestController(Base):
     """Bigfoot (Linux) and the Mac as the controller."""
 

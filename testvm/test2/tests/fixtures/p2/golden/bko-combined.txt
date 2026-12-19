@@ -110,7 +110,7 @@ current: 0
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 HoltTest2 plan: bko-holt code 5db6749 (not built), rustic-bko bko-bin, base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 128 of 128 cells, est. 742.4 gm, ~N wall, 59.1 GB (chopin 30.1, cinqcent 28.9)
+due: 130 of 130 cells, est. 763.1 gm, ~N wall, 59.1 GB (chopin 30.1, cinqcent 28.9)
   holt:aerynos                       any      holt:new  no PASS yet  6.0 gm  tsv
   holt:alpine324                     any      holt:new  no PASS yet  1.9 gm  tsv
   holt:alpine325                     any      holt:new  no PASS yet  1.9 gm  tsv
@@ -158,6 +158,8 @@ due: 128 of 128 cells, est. 742.4 gm, ~N wall, 59.1 GB (chopin 30.1, cinqcent 28
   holt:gentoo-uki                    any      holt:new  no PASS yet  4.0 gm  tsv
   holt:ghostbsd26                    any      holt:new  no PASS yet  4.0 gm  tsv
   holt:ghostbsd26-zfs                any      holt:new  no PASS yet  4.4 gm  tsv
+  holt:gnomeos51                     any      holt:new  no PASS yet  9.6 gm  tsv
+  holt:gnomeos51-tpm                 any      holt:new  no PASS yet  11.2 gm  tsv
   holt:guix15                        any      holt:new  no PASS yet  5.1 gm  tsv
   holt:guix15-bios                   any      holt:new  no PASS yet  4.0 gm  tsv
   holt:guix15-luks                   any      holt:new  no PASS yet  9.8 gm  tsv
@@ -360,7 +362,7 @@ due: 115 of 115 guests, est. 666.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:void-zbm-enc         any      new       no PASS yet  1.6 gm  tsv
   guest:zorin18              any      new       no PASS yet  1.8 gm  tsv
 current: 0
-note: not in any spec: gnomeos51
+note: not in any spec: gnomeos51, gnomeos51-tpm
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 ImgTest2: nothing due (7 not-runnable); base BASE
@@ -372,4 +374,4 @@ not runnable: img:dragonfly (dragonfly/bko-holt 29a491194633: no PASS at its dig
 not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60; illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60; illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60)
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 sweep: SweepTest2 never ran, due now
-combined: 344 due, 2019.9 gm, 21490 s wall, 60.8 GB, ['gate:selftest'] left over
+combined: 346 due, 2040.7 gm, 21687 s wall, 60.8 GB, ['gate:selftest'] left over

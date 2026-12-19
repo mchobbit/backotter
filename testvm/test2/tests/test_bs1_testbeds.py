@@ -184,7 +184,7 @@ class Confs(unittest.TestCase):
     def read(self, name):
         """The conf as plain sh reads it."""
         keys = ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS", "BACKUP_LABEL", "BACKUP_FSTYPE", "BACKUP_REPO", "TESTBED_READY",
-                "LANE_OS", "STICK_SWITCH", "STICK_SERIAL")
+                "LANE_OS", "STICK_SWITCH", "STICK_SERIAL", "USB_MACS_NONE")
         r = subprocess.run(["sh", "-euc", f'. "{BS1 / name}"\n' + "".join(f'echo "{k}=${{{k}:-}}"\n' for k in keys)],
                            capture_output=True, text=True, timeout=10, env={"PATH": os.environ["PATH"]})
         self.assertEqual((r.returncode, r.stderr), (0, ""))
@@ -206,13 +206,21 @@ class Confs(unittest.TestCase):
     def test_the_switch_is_g3s(self):
         """Its stick's serial with it, as the switch writes to that stick."""
         self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "g3") for c in [self.read(f"{n}.conf")]},
-                         {"a100": ("", ""), "a100-bsd": ("", ""), "x13": ("", ""), "g3": ("yes", "FC012A3B5455B")})
+                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""), "g3": ("yes", "FC012A3B5455B")})
 
     def test_the_freebsd_lane_is_the_a100(self):
         a, b = self.read("a100.conf"), self.read("a100-bsd.conf")
         self.assertEqual(b["LANE_OS"], "freebsd")
         for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
             self.assertEqual(a[k], b[k], k)
+
+
+    def test_every_conf_sweeps_the_shared_adapters(self):
+        """USB_MACS_NONE is bs1-d7's g3-d7.conf's alone: the repo's confs
+        keep the shared USB adapters in their sweeps."""
+        for f in sorted(BS1.glob("*.conf")):
+            with self.subTest(conf=f.name):
+                self.assertEqual(self.read(f.name)["USB_MACS_NONE"], "")
 
 
 class Selection(Case):
@@ -651,6 +659,36 @@ class State(Case):
                 r, _ = self.go("find-rescue", conf=c)
                 tried = re.findall(r"(\S+) \(not an unlocked", r.stderr.replace(":", " "))
                 self.assertEqual(tried, [usb, *own], r.stderr)
+        # USB_MACS_NONE=yes (bs1-d7's g3-d7.conf): the conf's own port alone.
+        g3 = (BS1 / "g3.conf").read_text()
+        (self.t / "g3-d7.conf").write_text(g3 + "USB_MACS_NONE=yes\n")
+        r, _ = self.go("find-rescue", conf=str(self.t / "g3-d7.conf"))
+        tried = re.findall(r"(\S+) \(not an unlocked", r.stderr.replace(":", " "))
+        self.assertEqual(tried, ["192.0.2.80"], r.stderr)
+
+    USB = "00:e0:4c:68:23:c3 c8:a3:62:50:99:10"
+
+    def test_macs_word(self):
+        """backshot1 macs: the sweeps' list, as each conf makes it; only
+        USB_MACS_NONE=yes drops the shared adapters, and only from the conf."""
+        g3 = (BS1 / "g3.conf").read_text()
+        (self.t / "g3-d7.conf").write_text(g3 + "USB_MACS_NONE=yes\n")
+        for c, want in ((None, f"{self.USB} 1c:83:41:e8:f7:38"), ("x13", f"{self.USB} 84:a9:38:9f:66:52"),
+                        ("g3", f"{self.USB} e0:51:d8:20:b1:d5"), ("a100-bsd", f"{self.USB} 1c:83:41:e8:f7:38"),
+                        (self.conf(SOURCE_HOST="thinkpad"), f"{self.USB} 84:a9:38:9f:66:52 1c:83:41:e8:f7:38"),
+                        (str(self.t / "g3-d7.conf"), "e0:51:d8:20:b1:d5")):
+            for env in ({}, {"USB_MACS_NONE": "yes"}):
+                with self.subTest(conf=c, env=env):
+                    r, log = self.go("macs", conf=c, **env)
+                    self.assertEqual((r.returncode, r.stdout, log), (0, f"MACS={want}\n", []), r.stderr)
+
+    def test_usb_macs_none_checked(self):
+        for kv, why in (({"USB_MACS_NONE": "no"}, "USB_MACS_NONE is yes or unset"),
+                        ({"USB_MACS_NONE": "yes"}, "no ONBOARD_MACS")):
+            with self.subTest(kv=kv):
+                r, log = self.go("macs", conf=self.conf(**kv))
+                self.assertEqual((r.returncode, r.stdout, log), (1, "", []))
+                self.assertIn(why, r.stderr)
 
 
 class WrongMachine(Case):

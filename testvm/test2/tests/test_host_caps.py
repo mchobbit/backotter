@@ -371,7 +371,8 @@ class Placement(unittest.TestCase):
         self.assertEqual(sorted(ctx.classes["holt"]["needs_host_zfs"]),
                          ["cachyos-zfs", "chimera-zfs", "debian13-zfs", "debian14", "guix15-zfs", "proxmox9", "proxmox9-mirror", "truenas25", "ubuntu24",
                           "ubuntu26-zfs", "ubuntu26-zfsmirror", "void-zbm", "void-zbm-enc"])
-        # guix15-zfs: its /home and /data pool (2026-12-02); debian14: its LUKS data pool tank (2026-12-16)
+        # guix15-zfs: its /home and /data pool (2026-12-02); debian14: its LUKS2 data pool tank,
+        # which vm-mount --ro imports on the host (2026-12-16, docs/design/debian14.md)
         cl = json.loads(json.dumps(ctx.classes))
         cl["holt"]["needs_host_zfs"] += ["freebsd15", "nosuch"]
         errs = plan.check_classes(plan.Ctx(REPO, hosts=[], options={"classes": cl}), holt_names=world.GUESTS)

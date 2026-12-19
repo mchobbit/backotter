@@ -2848,9 +2848,11 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
 GPTAUTO_GUEST = "arch-gptauto"
 # Each guest and the D9 filesystems source open must mount for it (Q35, Q40).  solus49 (the
 # farm's Solus 4.9) is on plain disks: its ESP nothing mounts is backed up all the same (E6).
+# void-zbm-enc's inactive boot environment (zroot/ROOT/void-6.18) is mounted on the stick and
+# backed up as /run/bko-be (F6, the user 2026-12-16).
 STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("alpine324-lvm", ()),
           ("fedora44", ()), ("leap16", ()), ("ubuntu26-raid", ("esp_copy",)), ("rocky10-raid5", ()),
-          ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ()),
+          ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ("zfs_be",)),
           ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
           (GPTAUTO_GUEST, ("esp_gpt_auto",)))
 STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42")

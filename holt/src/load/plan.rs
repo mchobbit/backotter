@@ -919,8 +919,43 @@ fn check_listed(
     problems.extend(no_archiver);
     problems.extend(raw_problems);
     problems.extend(missing_tools(sys, &built));
+    // A filesystem mounted nowhere at the dump, its only copy on a target
+    // this run wipes (load/unbacked.rs, audit r2stacks-3).
+    problems.extend(super::unbacked::only_copy_problems(
+        layout, opts, sys, &system, &mapping, &built,
+    ));
+    // A same-named stale ZFS pool's label on a target this run wipes
+    // (load/unbacked.rs, audit list A entry 6).
+    problems.extend(super::unbacked::stale_pool_problems(
+        layout, opts, sys, &system, &mapping, &built,
+    ));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
+    // `--only restore` and `--only boot` write into whatever is mounted at
+    // the tree; no stage of theirs mounts the targets' over another disk's
+    // (audit exec-2-only): at a place or above it, on a disk or a ZFS pool
+    // on one (A25's gaps).  --through's mount row counts neither that one
+    // nor one of the targets' it hides, so its mount stage runs.
+    if let Some(stage @ (Stage::Restore | Stage::Boot)) = opts.only {
+        let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+        let places: Vec<String> = std::iter::once(opts.target.clone())
+            .chain(built.mount_points.iter().cloned())
+            .collect();
+        for (path, disk) in target::foreign_tree(sys, &system, &targets, &opts.target, &places) {
+            problems.push(
+                Problem::new(
+                    ProblemCode::TreeNotTargets,
+                    format!(
+                        "{path} is {disk}'s, which is no target: --only {} would write into that disk's tree, not the targets'.  Unmount it (or close that restore), then run the mount stage (--only mount, or --through {})",
+                        stage.name(),
+                        stage.name()
+                    ),
+                )
+                .with("path", path.as_str())
+                .with("disk", disk.as_str()),
+            );
+        }
+    }
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
     notes.extend(raw_notes.0);
@@ -942,9 +977,8 @@ fn check_listed(
     if !sys.privileged {
         problems.push(Problem::new(ProblemCode::NotRoot, "not running as root: the target disks' tables and signatures can't be read, so blank disks can't be told from used ones"));
     }
-    // Under --json (holt-json.md, J19, J20 and "Secrets"): the erase gate,
-    // the run's own arguments, and the plan's hash.  Text mode never comes
-    // here.
+    // Under --json (holt-json.md, J20 and "Secrets"): the run's own
+    // arguments and the plan's hash, below; text mode never comes there.
     // open (J14): a container whose only key was load's temporary one can't
     // be opened once that key is gone (a reboot), or once boot replaced it
     // with the restored key file, which is inside it.
@@ -960,14 +994,82 @@ fn check_listed(
     if keys_done_late(layout, opts, sys, &system, &mapping) {
         problems.retain(|p| !KEY_STEP_CODES.contains(&p.code));
     }
+    // The erase gate (J19).  Under --json, on every target of every run
+    // but open's.  In text mode (since audit mut-1), only on a target this
+    // run would make something anew on (`would_run`'s writes: partition,
+    // or assemble's or format's creating commands): without it the
+    // partition stage wiped the source's own disk as found with no --erase
+    // (run for its changed table, or for another target's sake).  A text
+    // run of later stages on disks that already hold the layout's table
+    // and filesystems (a resume after a reboot, which forgets the records:
+    // `--only mount`, restore, boot, close, an `--only boot` repair) wipes
+    // nothing and goes on without --erase, as it always did.  open wipes
+    // nothing: under --json its gate takes an earlier restore's disks
+    // (J14) in place of --erase's.
+    if !only_open {
+        let gate = target::erase_gate(layout, opts, &system, sys, &mapping);
+        if opts.json || gate.is_empty() {
+            problems.extend(gate);
+        } else {
+            let would = would_run(layout, opts, sys, &system, &mapping, &built, || {
+                super::status::rows(given, opts, sys).0
+            });
+            let wiped = |p: &Problem| {
+                would
+                    .writes
+                    .iter()
+                    .any(|(t, w)| !w.is_empty() && p.str_field("target") == Some(t.as_str()))
+            };
+            for p in gate {
+                if wiped(&p) {
+                    problems.push(p);
+                    continue;
+                }
+                // A run that wipes nothing, but this session's records
+                // (a partition record, restore.started) put the source
+                // disk on another disk than this target: without --map the
+                // mapping takes the source's own disk, and a resume would
+                // go on over the old system in place (`--only restore`
+                // writing the backup's older files over it).  Still
+                // refused, saying which disk and what to pass.  With no
+                // record (a reboot cleared them), as before.
+                let (Some(src), Some(tgt)) = (p.str_field("disk"), p.str_field("target")) else {
+                    continue;
+                };
+                let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
+                    continue;
+                };
+                let elsewhere = target::recorded_elsewhere(layout, d, tgt, sys);
+                let by_map = opts.maps.iter().any(|(s, _)| s == src);
+                if !elsewhere.is_empty() {
+                    let src = src.to_string();
+                    problems.push(target::elsewhere_problem(
+                        p, &src, t, &elsewhere, &system, by_map,
+                    ));
+                    continue;
+                }
+                // The same across a reboot, which clears those records:
+                // with no --map for it, the source disk went to its own
+                // disk, and another attached disk carries its identifiers
+                // (an earlier restore's from this dump).  A resume of that
+                // restore would go on over the old system in place; still
+                // refused, naming that disk, and --map to either disk goes
+                // on (audit resume-no-map-in-place).  With no such disk (an
+                // in-place resume on the own disks), as before.
+                if !by_map {
+                    let others = target::carried_elsewhere(layout, d, opts, &system, &mapping);
+                    if !others.is_empty() {
+                        let src = src.to_string();
+                        problems.push(target::carried_problem(p, &src, t, &others, &system));
+                    }
+                }
+            }
+        }
+    }
     let mut kept_wipe = None;
     let json = opts.json.then(|| {
-        // open wipes nothing: its gate takes an earlier restore's disks
-        // (J14) in place of --erase's.
         if only_open {
             problems.extend(target::open_gate(layout, &system, sys, &mapping));
-        } else {
-            problems.extend(target::erase_gate(layout, opts, &system, sys, &mapping));
         }
         problems.extend(json_problems(layout, opts, sys, &built));
         let plan_sha256 = super::jsonout::plan_sha256(&built, &mapping, &system, sys);
@@ -1033,9 +1135,10 @@ pub(crate) const KEY_STEP_CODES: &[ProblemCode] = &[
 /// Whether boot's key steps ran in this `RUN_DIR` for this layout on these
 /// targets (`status::keys_done_here`) and OPTS runs nothing before boot: the
 /// boot stage again, close, a status; or a plan (`--through plan`) whose
-/// run would skip every stage before boot: this restore's copy complete
-/// (restore.done) and the partition stage not running again (no
-/// `--erase` that makes it run).  Then no key is needed: boot skips its key
+/// run would skip every stage before boot, or a mount stage (Go on's
+/// mount, boot, close once the tree was closed: audit review P-1), with
+/// this restore's copy complete (restore.done) and the partition stage
+/// not running again (no `--erase` that makes it run).  Then no key is needed: boot skips its key
 /// steps (exec.rs).  A marker another restore in this session left, or a
 /// plan of a restore begun again, needs the keys as ever.
 pub(crate) fn keys_done_late(
@@ -1055,10 +1158,12 @@ pub(crate) fn keys_done_late(
     {
         return true;
     }
-    stages
-        .iter()
-        .all(|s| matches!(s, Stage::Plan | Stage::Status | Stage::Boot | Stage::Close))
-        && super::status::restore_complete(layout, mapping, sys)
+    stages.iter().all(|s| {
+        matches!(
+            s,
+            Stage::Plan | Stage::Status | Stage::Mount | Stage::Boot | Stage::Close
+        )
+    }) && super::status::restore_complete(layout, mapping, sys)
         && !target::partition_runs(layout, opts, system, sys, mapping)
 }
 
@@ -1258,7 +1363,7 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
     } else {
         out.push('\n');
     }
-    // Never a recovery key nor a password= item's value (crate::redact),
+    // Never a recovery key nor a secret (crate::redact::scrub_passwords),
     // whatever the layout held.
     let out =
         crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&out)).into_owned();
@@ -1852,6 +1957,63 @@ mod tests {
         assert!(out.contains("names mycustom"), "{out}");
     }
 
+    /// A pool's log, cache and spare vdevs come back, each under its class
+    /// word, a mirrored log as a mirror.
+    #[test]
+    fn zpool_create_keeps_log_cache_and_spare_vdevs() {
+        let part = |n: u32| {
+            format!(
+                r#"{{"name": "vda{n}", "number": {n}, "start_lba": {}, "sectors": 2048, "type": "0xbf", "bootable": false,
+                     "content": {{"type": "zfs_member", "usage": "other", "label": "bpool"}}}}"#,
+                4_000_000 + n * 4096
+            )
+        };
+        let disk = |n: u32| {
+            format!(
+                r#""/dev/vda{n}": {{"name": "/dev/vda{n}", "vdev_type": "disk", "path": "/dev/vda{n}"}}"#
+            )
+        };
+        let parts = format!(
+            r#""label": "bpool"}}}}, {}, {}, {}, {}"#,
+            part(2),
+            part(3),
+            part(5),
+            part(6)
+        );
+        let vdevs = format!(
+            r#""logs": {{"mirror-1": {{"name": "mirror-1", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}}},
+               "l2cache": {{{}}}, "spares": {{{}}},"#,
+            disk(2),
+            disk(3),
+            disk(5),
+            disk(6)
+        );
+        let dump = bpool_dump()
+            .replacen(r#""label": "bpool"}}"#, &parts, 1)
+            .replace(r#""logs": null, "l2cache": null, "spares": null,"#, &vdevs);
+        let l = Layout::from_json(crate::json::parse(&dump).unwrap()).unwrap();
+        let b = commands::build(
+            &l,
+            &opts(&["--map", "vda=vdb"]),
+            &Mapping {
+                pairs: vec![("vda".into(), "vdb".into())],
+                ..Mapping::default()
+            },
+        );
+        let create = b
+            .stage(Stage::Assemble)
+            .iter()
+            .map(commands::Cmd::shell)
+            .find(|c| c.contains("zpool create"))
+            .unwrap();
+        assert!(
+            create.trim_end().ends_with(
+                " bpool /dev/vdb1 log mirror /dev/vdb2 /dev/vdb3 cache /dev/vdb5 spare /dev/vdb6"
+            ),
+            "{create}"
+        );
+    }
+
     /// A pool shaped like Ubuntu's ZFS install boot pool: most features
     /// disabled, a few enabled or active, and `compatibility` set locally
     /// (the ZFS-on-root guides set it for the boot pool so GRUB can read
@@ -2328,6 +2490,92 @@ mod tests {
         assert!(seen > 100, "{seen}");
     }
 
+    /// Audit mut-1, residual 3 of its text-mode gate: text mode refuses
+    /// a run without --erase only on a target `would_run`'s `writes` names,
+    /// so a creating step's `Cmd::on` (from `disks_under`, `pool_disks`)
+    /// is now a safety input: a step that makes something on several disks
+    /// must name each of them, or a run that remakes it over the source's
+    /// own disks would be let by on all but one.  Pinned for a btrfs
+    /// filesystem made on two disks' partitions (fedora44-raid: vda3 and
+    /// vdb3, `mkfs.btrfs` in format) and a pool on two disks
+    /// (ubuntu26-zfsmirror: `zpool create` in assemble), each disk mapped:
+    /// the step is on both, and `--only format` or `--only assemble` writes
+    /// both targets.
+    #[test]
+    fn a_step_making_one_thing_on_two_disks_writes_both_targets() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("corpus");
+        let t = tree();
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let system = target::System {
+            disks: vec![],
+            mounts: vec![],
+            pools: vec![],
+            pvs: vec![],
+            devs: vec![],
+            swaps: vec![],
+        };
+        for (dir, stage, what) in [
+            ("fedora44-raid", Stage::Format, "mkfs.btrfs"),
+            ("ubuntu26-zfsmirror", Stage::Assemble, "zpool create"),
+        ] {
+            let l = Layout::from_json(
+                crate::json::parse(
+                    &std::fs::read_to_string(corpus.join(dir).join("src.json")).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let pairs: Vec<(String, String)> = l
+                .disks
+                .iter()
+                .filter(|d| d.used)
+                .enumerate()
+                .map(|(i, d)| (d.name.clone(), format!("sd{}", (b'q' + i as u8) as char)))
+                .collect();
+            let targets: Vec<&str> = pairs
+                .iter()
+                .filter(|(s, _)| s == "vda" || s == "vdb")
+                .map(|(_, t)| t.as_str())
+                .collect();
+            assert_eq!(targets.len(), 2, "{dir}: {pairs:?}");
+            let m = Mapping {
+                pairs: pairs.clone(),
+                ..Mapping::default()
+            };
+            let o = opts(&["--repo", "/srv/r", "--only", stage.name()]);
+            let b = commands::build(&l, &o, &m);
+            let steps: Vec<&commands::Cmd> = b
+                .stage(stage)
+                .iter()
+                .filter(|c| !c.is_note() && c.check.is_none() && c.shell().contains(what))
+                .collect();
+            assert_eq!(steps.len(), 1, "{dir}: {what}: {:?}", b.stage(stage));
+            let c = steps[0];
+            for d in ["vda", "vdb"] {
+                assert!(
+                    c.on.iter().any(|x| x == d),
+                    "{dir}: {what} not on {d}: {:?}: {}",
+                    c.on,
+                    c.shell()
+                );
+            }
+            let would = would_run(&l, &o, &sys, &system, &m, &b, || {
+                unreachable!("--only reads no rows")
+            });
+            for tgt in &targets {
+                let w = would.writes.iter().find(|(t, _)| t == tgt).map(|(_, w)| w);
+                assert_eq!(
+                    w,
+                    Some(&vec![stage.name()]),
+                    "{dir}: {tgt}: {:?}",
+                    would.writes
+                );
+            }
+        }
+    }
+
     /// A password in --repo's URL: refused, and replaced wherever the
     /// --json run would show or record it.
     #[test]
@@ -2626,5 +2874,74 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("# Problems"), "{out}");
+    }
+
+    /// Mutation audit: `plan` itself carries the bystander check, so a disk
+    /// left alone whose ESP the restore's proxmox-boot-tool would find by
+    /// volume ID stops the run.
+    #[test]
+    fn a_bystander_the_stages_would_touch_stops_the_plan() {
+        let t = tree();
+        let esp = crate::probe::fat::sample::fat32(8192, 0x1234_abcd, "EFI");
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n")
+            .partition("vdc", "vdc1", "253:33", 1, 2048, 8192, &[])
+            .file("/dev/vdc1", &esp);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let o = opts(&["--map", "vda=vdb", "--exclude-disk", "vdc"]);
+        let vid = target::scan(&s, &o, &[]).disk("vdc").unwrap().uuids.clone();
+        assert!(!vid.is_empty(), "the ESP's volume ID wasn't read");
+        let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+        if let crate::json::Value::Obj(top) = &mut v {
+            for (k, x) in top.iter_mut() {
+                if let ("boot", crate::json::Value::Obj(b)) = (k.as_str(), x) {
+                    b.push((
+                        "proxmox_boot".into(),
+                        crate::json::parse(&format!(r#"{{"uuids": ["{}"]}}"#, vid[0])).unwrap(),
+                    ));
+                }
+            }
+        }
+        let l = Layout::from_json(v).unwrap();
+        let p = check(&l, &o, &s);
+        assert!(
+            p.problems
+                .iter()
+                .any(|x| x.code == crate::load::codes::ProblemCode::BystanderTouched),
+            "{:?}",
+            p.problems
+        );
+    }
+
+    /// Mutation audit: a ZFS dataset's passphrase file that ends in a
+    /// newline is refused, as a LUKS key's is: the newline would be part of
+    /// the passphrase the restored pool asks for.
+    #[test]
+    fn a_dataset_passphrase_file_ending_in_a_newline_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let j = sample::bios_mbr().replace(
+            r#""zfs": {"pools_from_labels": [], "tools": null}"#,
+            r#""zfs": {"pools_from_labels": [], "tools": {"imported_pools": [], "datasets": [{"name": "rpool/secret", "encryptionroot": "rpool/secret", "keyformat": "passphrase"}]}}"#,
+        );
+        assert_ne!(j, sample::bios_mbr());
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let mode = |p: &str, m: u32| {
+            std::fs::set_permissions(t.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let built = commands::build(&l, &opts(&[]), &Mapping::default());
+        let unsafe_keys = |content: &str| {
+            t.file("/keys/secret", content);
+            mode("/keys", 0o700);
+            mode("/keys/secret", 0o600);
+            let o = opts(&["--key-file", "rpool/secret=/keys/secret"]);
+            json_problems(&l, &o, &s, &built)
+                .iter()
+                .filter_map(|p| p.str_field("check").map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unsafe_keys("correct horse"), Vec::<String>::new());
+        assert_eq!(unsafe_keys("correct horse\n"), ["newline"]);
     }
 }

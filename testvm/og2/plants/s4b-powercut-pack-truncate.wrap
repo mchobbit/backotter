@@ -1,0 +1,23 @@
+#!/bin/sh
+# OG2-PLANT: S4b power cut (in the fault guest, then the cut) [bb] (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/NAME.wrap with rustic-bko's absolute path in place of the slot below (no PATH lookup:
+# it works under `sudo -n sh -c` and, rewritten to the guest's copy, in the fault guest).  It runs
+# the real rustic-bko; after a backup that exits 0 it truncates the repo's newest pack file by one
+# byte, the planted wrong thing.  Never a change to a fork, its tree or binary.
+cmd="" repo="" target="" prev="" last=""
+for a in "$@"; do
+    case "$prev" in -r|--repo) repo=$a ;; --target) target=$a ;; esac
+    case $a in backup|restore|check|forget|prune|init|snapshots|unlock) [ -n "$cmd" ] || cmd=$a ;; esac
+    prev=$a last=$a
+done
+@OG2_REAL@ "$@"
+rc=$?
+[ "$cmd" = backup ] && [ "$rc" = 0 ] && [ -n "$repo" ] && python3 - "$repo" <<'PY'
+import os, sys
+d = os.path.join(sys.argv[1], "data")
+packs = [os.path.join(dp, n) for dp, _, fns in os.walk(d) for n in fns]
+if packs:
+    p = max(packs, key=lambda x: (os.stat(x).st_mtime_ns, x))
+    os.truncate(p, max(0, os.path.getsize(p) - 1))
+PY
+exit $rc

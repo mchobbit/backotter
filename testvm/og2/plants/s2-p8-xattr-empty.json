@@ -1,0 +1,15 @@
+{
+ "kind": "wrap",
+ "harness": "S2bb",
+ "target": "bb.P8.ext4",
+ "tool": "rustic",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "guest",
+  "fsmeta_kind": "user-xattr",
+  "attr": "user.*",
+  "value_class": "empty",
+  "direction": "->rustic-bko"
+ },
+ "note": "§10 S2 P8 [bb]: rustic-bko's restore, then every empty-valued user.* xattr in its target removed; found as an fsmeta user-xattr difference in the restores onto rustic-bko (a fork finding blaming rustic-bko). Local proof (stand-in layer and tools): tests/test_og2_parity.py."
+}

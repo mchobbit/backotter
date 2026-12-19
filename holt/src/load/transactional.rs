@@ -2520,4 +2520,51 @@ mod tests {
             ]
         );
     }
+
+    /// MicroOS with slot 1 and its nested /etc as the source had them
+    /// read-only or not.
+    fn microos_ro(slot: bool, etc: bool) -> Value {
+        let mut v = microos();
+        for (path, ro) in [
+            ("@/.snapshots/1/snapshot", slot),
+            ("@/.snapshots/1/snapshot/etc", etc),
+        ] {
+            let i = v
+                .at(&["storage", "btrfs", "0", "subvolumes"])
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .position(|s| {
+                    s.get("path").and_then(Value::as_str) == Some(&format!("<FS_TREE>/{path}"))
+                })
+                .unwrap()
+                .to_string();
+            set_at(
+                &mut v,
+                &["storage", "btrfs", "0", "subvolumes", &i, "readonly"],
+                Value::Bool(ro),
+            );
+        }
+        v
+    }
+
+    /// A read-only subvolume nested in a shared snapshot is read-only again,
+    /// whether or not its slot is; and in a writable slot the atimes list
+    /// leaves it out.
+    #[test]
+    fn mutation_a_read_only_child_is_read_only_again() {
+        let t = top();
+        let set = format!("btrfs property set -ts {t}/@/.snapshots/1/snapshot/etc ro true\n");
+        for slot in [true, false] {
+            let b = plan(&microos_ro(slot, true), &["--repo", "/srv/repo"]);
+            let r = text(b.stage(Stage::Restore));
+            assert!(r.contains(&set), "slot read-only {slot}: {r}");
+            if !slot {
+                assert!(
+                    r.contains("-o -path /mnt/bko-target/.snapshots/1/snapshot/etc "),
+                    "{r}"
+                );
+            }
+        }
+    }
 }

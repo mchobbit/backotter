@@ -38,6 +38,25 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-lovelace-empty  app-lovelace, its Review plan with two LVs the dump
                      couldn't read (lv_unread), each gone once
                      --accept-empty names it
+  app-lovelace-leave-out  lovelace, its sdb holding none of the backup
+                     (disk_not_in_backup, audit 2026-12-14 A6) until
+                     --leave-out-disk sdb: Disks asks, Review's problem too
+  app-lovelace-only-copy  app-lovelace, its Review plan refused for sdb2,
+                     mounted nowhere at dump time and its only copy on the
+                     WD Red (only_copy, audit 2026-12-14 A27), and for sda4,
+                     a reiserfs bko-holt doesn't recognise (fs_unrecognised,
+                     A18), each gone once --accept-empty names it
+  app-lovelace-root-unrecognised  app-lovelace, its Review plan refused for
+                     sda3, / on a filesystem bko-holt doesn't recognise
+                     (fs_unrecognised for /: no --accept-empty takes it)
+  app-lovelace-stale-pool  app-lovelace, its Review plan refused for sdb2,
+                     holding an exported ZFS pool rpool that isn't the
+                     backup's rpool (another GUID: zfs_stale_pool, audit
+                     2026-12-14 list A, entry 6; A14), gone once
+                     --accept-empty sdb2 names it
+  app-lovelace-stale-pool-luks  the same, the old pool on dm-3, in a LUKS
+                     container on sdb2 (review-today P-5), gone once
+                     --accept-empty dm-3 names it
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
   app-lovelace-stays  app-lovelace, the Crucial's grow saying / keeps its
@@ -92,6 +111,11 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-rec-nonext     app-rec-moved's failure, its Try again's status with Go on
                      refused and no next stage (open question 41): bko-holt's
                      reason shown, nothing run
+  app-rec-nonext-done app-rec-nonext as bko-holt gives it when nothing open
+                     could take is there (after a reboot, a disk with no
+                     serial): next null and all_done true beside Go on's
+                     refusal (audit list A, entry 1): the refusal shown, not
+                     Done, nothing run
   app-rec-goon       app-rec-debian13 gone on with: each stage from status's
                      next (assemble) to close alone, to Done
   app-rec-reboot     app-rec-debian13 after a reboot mid-copy (RT10o): Go on
@@ -156,7 +180,7 @@ def sha(n):
     return ("%064x" % (0x51d0 + n))
 
 
-def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False):
+def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False, leave=()):
     """A load argv as holt_args.rs builds it.  STAGE: plan, status, or a
     writing run's: close (--through close), only-STAGE (--only STAGE);
     COMMIT adds --expect-plan and --commit, as Load::run_of does.  ONLY:
@@ -192,6 +216,8 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
         a += ["--reformat", m]
     for lv in empty:
         a += ["--accept-empty", lv]
+    for d in leave:
+        a += ["--leave-out-disk", d]
     if removable:
         a += ["--removable", "--no-nvram"]
     if commit:
@@ -670,6 +696,89 @@ def nonext():
     open(os.path.join(SC, scen, "README"), "w").write(readme)
 
 
+def nonext_done():
+    """app-rec-nonext as bko-holt writes it after a reboot when the target
+    can't be told from the source's own disk: nothing open could take, so
+    `all_done` true (status's `earlier_restore` needs `resumable`), with Go
+    on refused and its reason (audit list A, entry 1)."""
+    readme = ("Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:\n"
+              "app-rec-moved's failed boot, its Try again's status after a reboot with one\n"
+              "target open can't take back, as bko-holt gives it: go_on false with\n"
+              "resume.why, next null and all_done true (nothing open could take).\n"
+              "bko-rescue shows bko-holt's reason, not Done, and runs nothing (audit list A,\n"
+              "entry 1).\n")
+    scen = "app-rec-nonext-done"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(failed_boot(), "Built: the recorded stages through the copy, then grub-install fails in boot (cmd_failed), end 1."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    st = status_after_restore()
+    st.update(next=None, all_done=True)
+    st["resume"] = {"go_on": False, "why": ["/dev/vdb: it can't be told from the source machine's own disk (the dump or the disk has no serial or WWID to compare), so an earlier restore there can't be told from the old system, and this session has no record that load's partition stage wrote it (a reboot forgets them)"], "stages": []}
+    write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), st)
+    open(os.path.join(SC, scen, "README"), "w").write(readme)
+
+
+def unmounted_status(stages):
+    """app-rec-wiped's Try again status when, after the failed boot stage,
+    the tree was unmounted from the shell (or closed): the copy complete
+    (restore.done), boot not run, the tree's rows unseen; next mount, and
+    Go on's STAGES as bko-holt gives them (audit review P-1)."""
+    st = status_after_restore()
+    for r in st["stages"]:
+        if r["name"] == "mount":
+            r.update(state="not_done", why="not mounted: /mnt/bko-target")
+        elif r["name"] in ("restore", "boot"):
+            r.update(state="unknown", why="the tree isn't mounted, so this can't be seen")
+    st.update(next="mount", all_done=False)
+    st["resume"] = {"go_on": True, "why": [], "stages": stages}
+    return st
+
+
+def unmounted():
+    """Audit review P-1: the boot stage fails after its key steps (the
+    secrets wiped), then the tree is unmounted from the shell, md1_crypt
+    still open.  Try again runs status's mount, boot, close (not the copy
+    again: it is complete), with no secret.  And the same after a close:
+    Go on opens first, which needs the passphrase that was wiped, so
+    Try again runs nothing."""
+    base = ("Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:\n"
+            "app-rec-wiped's run (the secrets wiped at keys_done, then the boot stage fails), then\n")
+    plan = open(os.path.join(REC, "04-plan", "stdout")).read()
+    scen = "app-rec-unmounted"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), unmounted_status(["mount", "boot", "close"]))
+    write(scen, "31-plan", load("plan", (), MAPS, 0, only=True, wiped=True), raw=plan)
+    write(scen, "32-mount", load("only-mount", (), MAPS, 0, commit=True, wiped=True),
+          events=stream(one_stage("mount"), "Built: the recorded mount stage alone."))
+    write(scen, "33-boot", load("only-boot", (), MAPS, 0, commit=True, wiped=True),
+          events=stream(with_wipe(one_stage("boot")), "Built: the recorded boot stage alone, its wipe and keys_done again (no key step ran)."))
+    write(scen, "34-close", load("only-close", (), MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    open(os.path.join(SC, scen, "README"), "w").write(
+        base + "the tree unmounted from the shell (md1_crypt still open).  Try again's status gives\n"
+        "mount, boot, close (the copy is complete: audit review P-1); bko-rescue runs them, with\n"
+        "no secret, to Done.\n")
+    scen = "app-rec-closed-wiped"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    st = unmounted_status(["open", "mount", "boot", "close"])
+    for r in st["stages"]:
+        if r["name"] == "assemble":
+            r.update(state="not_done", why="missing: /dev/mapper/md1_crypt")
+        elif r["name"] == "close":
+            r.update(state="done", why="")
+    st["open"] = {"containers": [], "pools": [], "mounted": []}
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), st)
+    open(os.path.join(SC, scen, "README"), "w").write(
+        base + "closed (`--only close` from the shell).  Go on opens first, which needs md1_crypt's\n"
+        "passphrase, wiped: Try again runs nothing (audit review P-1's neighbour).\n")
+
+
 def goon():
     """app-rec-debian13 gone on with: status's next is assemble, so each
     stage from it to close alone (--only STAGE --commit), to Done."""
@@ -966,10 +1075,11 @@ def describe(c):
     return s + ")"
 
 
-def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra_problems=(), only=False):
+def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra_problems=(), only=False, left_out=()):
     """A plan document: CANDS here, TARGETS {source: (cand, matched_by)}.
     ONLY: given --only-disk for each target, so every other disk is a
-    bystander (target.rs's `refusal` and `map_disks`)."""
+    bystander (target.rs's `refusal` and `map_disks`).  LEFT_OUT: the old
+    disks --leave-out-disk names, listed with no target and no problem."""
     cands = json.loads(json.dumps(cands))
     disks, problems, notes, fits = [], [], [], []
     for src in SOURCES:
@@ -1014,7 +1124,7 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
                 if new != old:
                     notes.append({"code": "fit_change", "text": "%s -> %s: %s from %d to %d bytes (--fit sda=%s)" % (src["name"], c["path"], src["largest"]["partition"], old, new, fit),
                                   "disk": src["name"], "target": c["node"]})
-        else:
+        elif src["name"] not in left_out:
             problems.append({"code": "not_mapped", "text": "%s: no target disk; give --map %s=DEV" % (src["name"], src["name"]), "disk": src["name"]})
         disks.append({"source": src, "target": target})
     if not keys_given:
@@ -1397,6 +1507,115 @@ def lovelace_empty():
 EMPTY = ["vg0/vm-101-disk-0", "vg0/scratch"]
 
 
+# A27's and A18's refusals (holt-json.md's only_copy and fs_unrecognised;
+# unbacked.rs's and unrecognised.rs's texts), hand-set on lovelace.
+ONLY_COPY = {"code": "only_copy",
+             "text": "sdb2: its ext4 \"archive\" is on /dev/sdb2 right now, as the dump found it, but it was mounted nowhere when the dump was made (fstab's line for /srv/archive, noauto), so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto /dev/sdb, or give --accept-empty sdb2 to restore with it made anew empty",
+             "dev": "sdb2", "target": "sdb", "type": "ext4", "mount": "/srv/archive"}
+UNRECOGNISED = {"code": "fs_unrecognised",
+                "text": "sda4: nothing bko-holt recognises is on it (its content in the dump is null), but fstab mounts /srv/old (reiserfs) from it: load would make no filesystem there, and that mount would fail after the disks were rewritten; move those files to a filesystem bko-holt load can make (or stop mounting it), then dump and back up again, or give --accept-empty sda4 to restore with it left empty and unmounted",
+                "dev": "sda4", "mount": "/srv/old", "type": "reiserfs", "by": "fstab"}
+ROOT_UNRECOGNISED = {"code": "fs_unrecognised",
+                     "text": "sda3: nothing bko-holt recognises is on it (its content in the dump is null), but fstab mounts / (reiserfs) from it: load would make no filesystem there, and that mount would fail after the disks were rewritten; / can't be left out, so no flag allows this: move the system to a filesystem bko-holt load can make, then dump and back up again",
+                     "dev": "sda3", "mount": "/", "type": "reiserfs", "by": "fstab"}
+EMPTY_FS = [ONLY_COPY, UNRECOGNISED]
+
+
+def refused(problems):
+    def edit(doc):
+        doc["problems"].extend(dict(x) for x in problems)
+        if problems:
+            doc["ok"], doc["exit"] = False, 4
+    return edit
+
+
+def lovelace_only_copy():
+    scen = "app-lovelace-only-copy"
+    lovelace(scen, review=refused(EMPTY_FS))
+    keys = ("cryptroot", "cryptsrv")
+    cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    for i, n in enumerate((1, 2)):
+        doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
+        refused(EMPTY_FS[n:])(doc)
+        write(scen, "3%d" % i, load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[x["dev"] for x in EMPTY_FS[:n]], only=True), doc)
+
+
+# A14's in-place refusal (holt-json.md's zfs_stale_pool; unbacked.rs's
+# stale_pool_problems text), hand-set on lovelace: an old install's
+# exported rpool on the WD Red's sdb2.
+STALE_POOL = {"code": "zfs_stale_pool",
+              "text": "sdb2: the exported ZFS pool rpool (GUID 9999999999999999999) is on /dev/sdb2 right now, and it is not the imported rpool (GUID 15105800815207446011) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes /dev/sdb); if it holds data, import it under another name (`zpool import 9999999999999999999 NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty sdb2 to restore with it erased",
+              "dev": "sdb2", "target": "sdb", "pool": "rpool", "guid": "9999999999999999999", "live_guid": "15105800815207446011"}
+
+
+# The same for a pool on LUKS (review-today P-5): an old install's rpool in
+# a LUKS container on the WD Red's sdb2, the pool's device dm-3.
+STALE_POOL_LUKS = {"code": "zfs_stale_pool",
+                   "text": "dm-3: the exported ZFS pool rpool (GUID 9999999999999999999) is on dm-3, over the LUKS container sdb2 (UUID 5ca1ab1e-0000-4000-8000-0000000000aa), which is on /dev/sdb2 right now, and it is not the imported rpool (GUID 15105800815207446011) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes /dev/sdb, and with it that LUKS container); if it holds data, open what it is on, import it under another name (`zpool import 9999999999999999999 NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty dm-3 to restore with it erased",
+                   "dev": "dm-3", "target": "sdb", "pool": "rpool", "guid": "9999999999999999999", "live_guid": "15105800815207446011",
+                   "container": "crypto_LUKS", "container_at": "sdb2"}
+
+
+def lovelace_stale_pool(scen="app-lovelace-stale-pool", problem=STALE_POOL):
+    lovelace(scen, review=refused([problem]))
+    keys = ("cryptroot", "cryptsrv")
+    cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
+    write(scen, "30", load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[problem["dev"]], only=True), doc)
+
+
+# The A6 refusal (holt-json.md's disk_not_in_backup; unbacked.rs's text),
+# hand-set on lovelace as if its backup were an own-tree system's.
+NOT_IN_BACKUP = {"code": "disk_not_in_backup",
+                 "text": "Ubuntu Core: the dump has sdb (WDC WD20EFRX-68EUZN0, 1.8 TiB) too, which holds nothing of the backup's tree: its files aren't in the backup (the gadget's four partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk sdb; or dump again with --only-disk sda",
+                 "disks": ["sdb"], "system": ["sda"], "os": "Ubuntu Core"}
+
+
+def not_in_backup(doc):
+    doc["problems"].append(dict(NOT_IN_BACKUP))
+    doc["ok"], doc["exit"] = False, 4
+
+
+def lovelace_leave_out():
+    """app-lovelace-leave-out: lovelace whose sdb holds none of the backup
+    (disk_not_in_backup, audit 2026-12-14 A6) until --leave-out-disk sdb:
+    Disks asks first; Yes plans with the flag (sdb listed, no target), No
+    goes on with sdb on the WD Red, and Review's plan, refused, offers it
+    again."""
+    scen = "app-lovelace-leave-out"
+    fresh(scen)
+    stick(scen)
+    cands = json.loads(json.dumps([CT1000, WDRED_HERE, KINGSTON, STICK]))
+    keys = ("cryptroot", "cryptsrv")
+    n = [10]
+
+    def w(argv, doc):
+        write(scen, "%02d" % n[0], argv, doc)
+        n[0] += 1
+    out = ["sdb"]
+    ct = {"sda": (CT1000, "map")}
+    # Disks' first plan: refused for sdb.
+    w(load("plan"), plan(cands, {"sdb": (WDRED_HERE, "serial")}, extra_problems=[NOT_IN_BACKUP]))
+    # Yes: sdb left out on every load after it.
+    w(load("plan", leave=out), plan(cands, {}, left_out=out))
+    w(load("plan", maps=[("sda", CT)], erase=1, leave=out), plan(cands, ct, maps=[1], left_out=out))
+    w(load("status", maps=[("sda", CT)], leave=out), STATUS_FRESH)
+    w(load("status", keys, [("sda", CT)], leave=out), STATUS_FRESH)
+    w(load("plan", keys, [("sda", CT)], 1, only=True, leave=out), plan(cands, ct, maps=[1], keys_given=True, only=True, left_out=out))
+    # No: sdb on the WD Red; refused on every plan, Review's too.
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    w(load("plan", maps=[("sda", CT)], erase=1), plan(cands, {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], extra_problems=[NOT_IN_BACKUP]))
+    w(load("plan", maps=[("sda", CT), ("sdb", WD)], erase=2), plan(cands, both, maps=[1, 2], extra_problems=[NOT_IN_BACKUP]))
+    for k in ((), keys):
+        w(load("status", k, [("sda", CT), ("sdb", WD)]), STATUS_FRESH)
+    w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, only=True), plan(cands, both, maps=[1, 2], keys_given=True, only=True, extra_problems=[NOT_IN_BACKUP]))
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Hand-written by ../../make-disk-fixtures.py: lovelace, its sdb holding none of the backup\n"
+                "(disk_not_in_backup, audit 2026-12-14 A6) until --leave-out-disk sdb.\n")
+
+
 def unread(lvs):
     def edit(doc):
         for lv in lvs:
@@ -1582,6 +1801,11 @@ if __name__ == "__main__":
     lovelace("app-lovelace-changed", review=plan_changed)
     lovelace("app-lovelace-bystander", review=bystander_touched)
     lovelace_empty()
+    lovelace_leave_out()
+    lovelace_only_copy()
+    lovelace("app-lovelace-root-unrecognised", review=refused([ROOT_UNRECOGNISED]))
+    lovelace_stale_pool()
+    lovelace_stale_pool("app-lovelace-stale-pool-luks", STALE_POOL_LUKS)
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)
     lovelace_edge()
@@ -1596,6 +1820,8 @@ if __name__ == "__main__":
     restores()
     moved()
     nonext()
+    nonext_done()
+    unmounted()
     goon()
     reboot()
     closed()

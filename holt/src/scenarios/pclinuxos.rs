@@ -1185,3 +1185,33 @@ mkinitrd() {{ d={root}{dir}; [ ! -e $d/delete.map ] || return 9; echo shipped > 
     assert_eq!(text(&owners), "the owner's\n");
     assert_eq!(text(tab), "the source's\n");
 }
+
+/// Audit mut-9b: `MKINITRD_ONE` killed while mkinitrd has delete.map
+/// unpacked, then run again: the owner's delete.map is still aside as
+/// delete.map.bko-holt, and the rerun moves mkinitrd's leftover over it.
+/// The owner's file is gone.  (docs/design/pclinuxos.md's known limit says a
+/// killed mkinitrd can leave delete.map.bko-holt, not that a rerun
+/// overwrites it.)
+#[test]
+fn mkinitrd_one_run_again_keeps_the_owners_delete_map() {
+    let t = Tree::new("scn-mkinitrd-one-killed");
+    let dir = "/usr/lib/kbd/keymaps/i386/include";
+    t.dir(&format!("/lib/modules/{KV}/kernel"))
+        .file(&format!("{dir}/delete.map.gz"), "gz")
+        .file(&format!("{dir}/delete.map"), "the owner's\n");
+    let d = format!("{}{dir}", t.root().display());
+    // mkinitrd 6.0.93 unpacks delete.map in place; the run is stopped then.
+    let (code, _) = run_mkinitrd_one(
+        &t,
+        KV,
+        &format!("mkinitrd() {{ echo shipped > {d}/delete.map; kill -TERM $$; }}"),
+    );
+    assert_ne!(code, Some(0));
+    let (code, _) = run_mkinitrd_one(&t, KV, "mkinitrd() { :; }");
+    assert_eq!(code, Some(0));
+    let read = |f: &str| std::fs::read_to_string(t.p(&format!("{dir}/{f}"))).ok();
+    assert_eq!(
+        (read("delete.map"), read("delete.map.bko-holt")),
+        (Some("the owner's\n".to_string()), None),
+    );
+}

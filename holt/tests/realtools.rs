@@ -947,6 +947,127 @@ fn hybrid_mbr_from_sgdisk() {
     assert_eq!(gpt.parts.len(), 2);
 }
 
+/// Audit 2026-12-14 fit-1: a GPT disk with a hybrid MBR (an entry for the FAT
+/// ESP beside the 0xEE one).  Load's partition stage, its own commands run on
+/// an image from sfdisk on, leaves the source's MBR entries in sector 0
+/// (docs/design/layload.md: "Hybrid MBRs: recreated from
+/// `protective_mbr.entries`").  The source is the corpus's microos disk,
+/// made hybrid by sgdisk and recorded as dump records it.
+#[test]
+fn partition_stage_keeps_a_hybrid_mbr() {
+    use bko_holt::load::commands::Built;
+    use bko_holt::load::layout::Layout;
+    use bko_holt::load::{Parsed, Stage, parse_args};
+    if need("sgdisk").is_none() || need("sfdisk").is_none() {
+        return;
+    }
+    // The object key, or array index, under v.
+    fn under<'a>(v: &'a mut Value, k: &str) -> &'a mut Value {
+        match v {
+            Value::Obj(kv) => &mut kv.iter_mut().find(|(key, _)| key == k).unwrap().1,
+            Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
+            _ => panic!("nothing under {k}"),
+        }
+    }
+    let plan = |v: &Value| -> Built {
+        let layout = Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string()]) else {
+            panic!()
+        };
+        let mut m = bko_holt::load::target::Mapping::default();
+        m.pairs = vec![("vda".into(), "bkofit".into())];
+        bko_holt::load::commands::build(&layout, &o, &m)
+    };
+    // The partition stage's commands from sfdisk on, run on IMG.
+    let apply = |b: &Built, img: &Path| -> String {
+        let here = |x: &str| x.replace("/dev/bkofit", s(img));
+        let cmds = b.stage(Stage::Partition);
+        let first = cmds
+            .iter()
+            .position(|c| c.argv.first().is_some_and(|a| a == "sfdisk") && c.stdin.is_some())
+            .expect("the sfdisk script");
+        let mut ran = String::new();
+        for c in &cmds[first..] {
+            let Some(prog) = c.argv.first().filter(|p| *p != "udevadm") else {
+                continue;
+            };
+            let args: Vec<String> = c.argv[1..].iter().map(|a| here(a)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match &c.stdin {
+                Some(i) => run_stdin(prog, &args, &here(i)),
+                None => run(prog, &args),
+            };
+            ran += &c.shell();
+        }
+        ran
+    };
+    let read = |p: &Path| parttable::read_table(&FileSource::open(p).unwrap(), 512).unwrap();
+    let extents = |t: &Table| {
+        let Table::Gpt { gpt, .. } = t else {
+            panic!("not a GPT")
+        };
+        gpt.parts
+            .iter()
+            .map(|p| (p.number, p.first_lba, p.last_lba, p.uuid.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let mut dump = json::parse(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/microos/src.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let size = Layout::from_json(dump.clone()).unwrap().disks[0].size_bytes;
+    let total = size / 512;
+    // The source: the dump's GPT, then a hybrid MBR naming its ESP.
+    let dir = TempDir::new("rt-load-hybrid");
+    let src = image_bytes(&dir, "src", size);
+    apply(&plan(&dump), &src);
+    run("sgdisk", &["-h", "2", s(&src)]);
+    let t = read(&src);
+    let header = t.header_json(512, total);
+    assert_eq!(
+        header.at(&["protective_mbr", "hybrid"]),
+        Some(&Value::Bool(true))
+    );
+    let mut disk = &mut dump;
+    for k in ["storage", "disks", "0", "partition_table", "protective_mbr"] {
+        disk = under(disk, k);
+    }
+    *disk = header.at(&["protective_mbr"]).unwrap().clone();
+
+    // Its restore: planned with nothing said against it.
+    let b = plan(&dump);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let out = image_bytes(&dir, "out", size);
+    let ran = apply(&b, &out);
+    let got = read(&out);
+    // The commands ran: the GPT is the source's.
+    assert_eq!(extents(&got), extents(&t));
+    // And so is the MBR in front of it.
+    let entries = |h: &Value| {
+        h.at(&["protective_mbr", "entries"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                ["type", "start_lba", "sectors", "bootable"]
+                    .map(|k| e.get(k).map(Value::compact).unwrap())
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        entries(&got.header_json(512, total)),
+        entries(&header),
+        "the source's hybrid MBR entries (type, start, sectors, active) are gone\nnotes: {:?}\nran:\n{ran}",
+        b.notes
+    );
+}
+
 #[test]
 fn partitions_with_filesystems_end_to_end() {
     // A partitioned image whose partitions hold real filesystems: probing
@@ -1677,5 +1798,317 @@ fn fit_largest_keeps_the_luks_payload_offset() {
     assert_eq!(
         field(&out, "Filesystem UUID:"),
         ic.get("uuid").and_then(Value::as_str).unwrap()
+    );
+}
+
+/// load's plan for the dump V, its disk vda restored onto /dev/vdb.
+fn plan_of(v: Value) -> bko_holt::load::commands::Built {
+    use bko_holt::load::{self, commands, layout::Layout, target::Mapping};
+    let l = Layout::from_json(v).unwrap();
+    let Ok(load::Parsed::Run(o)) = load::parse_args(&["l.json".to_string()]) else {
+        panic!("load's options");
+    };
+    let m = Mapping {
+        pairs: vec![("vda".into(), "vdb".into())],
+        ..Mapping::default()
+    };
+    commands::build(&l, &o, &m)
+}
+
+/// Makes the filesystem CONTENT as load's format stage would on a partition
+/// of MIB MiB: the plan's own steps that name the partition, run on the
+/// image NAME in its place.  The image, or the first step that fails.
+fn format_as_load(dir: &TempDir, name: &str, mib: u64, content: &Value) -> Result<PathBuf, String> {
+    let sectors = (mib << 20) / 512;
+    let b = plan_of(fit_dump(
+        2048 + sectors + 2048,
+        &[(1, 2048, sectors, content.clone())],
+        "vda1",
+        mib << 20,
+        1 << 20,
+    ));
+    let img = image(dir, name, mib);
+    let steps: Vec<Vec<String>> = b
+        .stage(bko_holt::load::Stage::Format)
+        .iter()
+        .filter(|c| c.argv.iter().any(|a| a.contains("/dev/vdb1")))
+        .map(|c| {
+            c.argv
+                .iter()
+                .map(|a| a.replace("/dev/vdb1", s(&img)))
+                .collect()
+        })
+        .collect();
+    assert!(!steps.is_empty(), "no format steps: {:?}", b.problems);
+    for c in steps {
+        let exe = tool(&c[0]).unwrap_or_else(|| panic!("{} missing", c[0]));
+        let out = Command::new(exe)
+            .args(&c[1..])
+            .env("PATH", PATH)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return Err(format!(
+                "{}: {}",
+                c.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(img)
+}
+
+/// A bigalloc ext4 is made again, at its cluster size: under bigalloc
+/// `mke2fs -g` takes clusters a group, not blocks, and -C gives the cluster
+/// size (layload.md, "Feature sets").
+#[test]
+fn load_remakes_a_bigalloc_ext4() {
+    if need("mke2fs").is_none() || need("tune2fs").is_none() {
+        return;
+    }
+    let dir = TempDir::new("rt-load-bigalloc");
+    let mut wrong = Vec::new();
+    for cluster in [16384u64, 65536] {
+        let src = image(&dir, &format!("src{cluster}"), 512);
+        let c = cluster.to_string();
+        run(
+            "mke2fs",
+            &[
+                "-q",
+                "-F",
+                "-t",
+                "ext4",
+                "-b",
+                "4096",
+                "-O",
+                "bigalloc",
+                "-C",
+                &c,
+                s(&src),
+            ],
+        );
+        let want = probe::content_json(&probe_file(&src));
+        assert_eq!(
+            want.get("cluster_size").and_then(Value::as_u64),
+            Some(cluster)
+        );
+        match format_as_load(&dir, &format!("new{cluster}"), 512, &want) {
+            Err(e) => wrong.push(format!("cluster {cluster}: {e}")),
+            Ok(new) => {
+                let got = probe::content_json(&probe_file(&new));
+                for k in ["cluster_size", "blocks_per_group", "blocks", "reserved_gdt_blocks", "inodes"] {
+                    if got.get(k) != want.get(k) {
+                        wrong.push(format!(
+                            "cluster {cluster}: {k} {:?}, the source's {:?}",
+                            got.get(k),
+                            want.get(k)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An ext4 with `uninit_bg` and no `metadata_csum` (e2fsprogs 1.42's defaults:
+/// RHEL 7, Ubuntu 16.04) keeps it: mke2fs sets it when -O names it.
+#[test]
+fn load_keeps_an_ext4s_uninit_bg() {
+    use bko_holt::load::readback;
+    if need("mke2fs").is_none() || need("tune2fs").is_none() {
+        return;
+    }
+    let dir = TempDir::new("rt-load-uninit-bg");
+    let src = image(&dir, "src", 256);
+    run(
+        "mke2fs",
+        &[
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-O",
+            "none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,uninit_bg,dir_nlink,extra_isize",
+            s(&src),
+        ],
+    );
+    let want = probe::content_json(&probe_file(&src));
+    let has = |c: &Value| {
+        strs(c.get("features").unwrap())
+            .iter()
+            .any(|f| f == "uninit_bg")
+    };
+    assert!(has(&want), "{want:?}");
+    let new = format_as_load(&dir, "new", 256, &want).unwrap();
+    let got = probe::content_json(&probe_file(&new));
+    assert!(
+        has(&got),
+        "made without uninit_bg, and the read-back reports {:?}: {:?}",
+        readback::differences("new", &want, &got),
+        got.get("features")
+    );
+}
+
+/// `tune2fs -e remount-ro` or `-e panic` (in the superblock alone, not in
+/// fstab) holds on the restored filesystem.
+#[test]
+fn load_keeps_an_ext4s_errors_behaviour() {
+    if need("mke2fs").is_none() || need("tune2fs").is_none() {
+        return;
+    }
+    let dir = TempDir::new("rt-load-errors");
+    let mut wrong = Vec::new();
+    for behaviour in ["remount-ro", "panic"] {
+        let src = image(&dir, &format!("src-{behaviour}"), 64);
+        run("mke2fs", &["-q", "-F", "-t", "ext4", s(&src)]);
+        run("tune2fs", &["-e", behaviour, s(&src)]);
+        let want = probe::content_json(&probe_file(&src));
+        assert_eq!(
+            want.get("errors_behavior").and_then(Value::as_str),
+            Some(behaviour)
+        );
+        let new = format_as_load(&dir, &format!("new-{behaviour}"), 64, &want).unwrap();
+        let got = probe::content_json(&probe_file(&new));
+        let got = got.get("errors_behavior").and_then(Value::as_str);
+        if got != Some(behaviour) {
+            wrong.push(format!(
+                "the source's errors={behaviour} came back as {got:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An MBR's four entries: (boot flag, type, start LBA, sectors).
+fn mbr_entries(img: &Path) -> Vec<(u8, u8, u32, u32)> {
+    use std::io::Read;
+    let mut b = [0u8; 512];
+    std::fs::File::open(img)
+        .unwrap()
+        .read_exact(&mut b)
+        .unwrap();
+    let le = |a: &[u8]| u32::from_le_bytes(a.try_into().unwrap());
+    b[446..510]
+        .chunks(16)
+        .map(|e| (e[0], e[4], le(&e[8..12]), le(&e[12..16])))
+        .collect()
+}
+
+/// A GPT disk with a hybrid MBR (`sgdisk -h`; Boot Camp, BIOS-booted Windows
+/// on GPT) gets its MBR entries back (layload.md: "Hybrid MBRs: recreated
+/// from `protective_mbr.entries`"): the partition stage's own steps, run on
+/// an image, leave the source's four.
+#[test]
+fn load_recreates_a_hybrid_mbr() {
+    use std::io::{Seek, SeekFrom, Write};
+    if need("sgdisk").is_none() || need("sfdisk").is_none() || need("wipefs").is_none() {
+        return;
+    }
+    const MIB: u64 = 64;
+    let dir = TempDir::new("rt-load-hybrid");
+    let src = image(&dir, "src", MIB);
+    run(
+        "sgdisk",
+        &[
+            "-o",
+            "-n",
+            "1:2048:+10M",
+            "-t",
+            "1:0700",
+            "-n",
+            "2:0:0",
+            "-t",
+            "2:8300",
+            s(&src),
+        ],
+    );
+    run("sgdisk", &["-h", "1", s(&src)]);
+    // The hybrid entry active, as BIOS-booted Windows needs it.
+    let i = mbr_entries(&src)
+        .iter()
+        .position(|e| e.1 == 0x07)
+        .expect("sgdisk -h made a type 07 entry");
+    let mut f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+    f.seek(SeekFrom::Start(446 + 16 * i as u64)).unwrap();
+    f.write_all(&[0x80]).unwrap();
+    drop(f);
+    let want = mbr_entries(&src);
+
+    // The dump of that disk: its table and partitions, as dump reads them.
+    let t = parttable::read_table(&FileSource::open(&src).unwrap(), 512).unwrap();
+    let table = t.header_json(512, (MIB << 20) / 512);
+    assert_eq!(
+        table.at(&["protective_mbr", "hybrid"]),
+        Some(&Value::Bool(true))
+    );
+    let root = json::parse(
+        r#"{"type": "ext4", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455556666",
+            "block_size": 4096, "features": ["has_journal", "extent"]}"#,
+    )
+    .unwrap();
+    let parts: Vec<String> = [(1, Value::Null), (2, root)]
+        .into_iter()
+        .map(|(n, content)| {
+            let mut p = t.partition_json(n, 512).unwrap();
+            p.put("name", format!("vda{n}"));
+            p.put("content", content);
+            p.build().compact()
+        })
+        .collect();
+    let dump = format!(
+        r#"{{"format": "bko-holt", "schema": 1, "privileged": true, "host": {{"hostname": "t"}},
+             "os": {{"id": "debian", "version_id": "13"}}, "firmware": {{"mode": "bios"}},
+             "storage": {{
+               "disks": [{{"name": "vda", "kind": "disk", "size_bytes": {}, "logical_sector_size": 512,
+                 "model": null, "serial": null, "wwid": null,
+                 "partition_table": {}, "partitions": [{}], "content": null,
+                 "boot_code": {{"kind": "grub2"}}}}],
+               "md_arrays": [], "dm_devices": [], "lvm": {{"volume_groups": []}}, "btrfs": [],
+               "mounts": [], "fstab": [{{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666",
+                 "file": "/", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1,
+                 "resolves_to": "vda2"}}]}},
+             "boot": {{"loader": {{"name": "grub", "firmware": "bios", "via_shim": false}}, "efi": null,
+               "grub": {{"debconf": {{"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}}},
+               "kernels": {{"installed": [{{"version": "6.12.48+deb13-amd64", "running": true}}]}}}}}}"#,
+        MIB << 20,
+        table.compact(),
+        parts.join(", ")
+    );
+    let b = plan_of(json::parse(&dump).unwrap());
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let new = image(&dir, "new", MIB);
+    for c in b.stage(bko_holt::load::Stage::Partition) {
+        // A note runs nothing; udev has nothing to settle, and a new image
+        // nothing to zero (dd would cut a file short where it only
+        // overwrites a disk).
+        if c.argv.first().is_none_or(|p| p == "udevadm")
+            || c.argv.iter().any(|a| a.contains("if=/dev/zero"))
+        {
+            continue;
+        }
+        let argv: Vec<String> = c
+            .argv
+            .iter()
+            .map(|a| a.replace("/dev/vdb", s(&new)))
+            .collect();
+        let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        match &c.stdin {
+            Some(input) => run_stdin(&argv[0], &args, &input.replace("/dev/vdb", s(&new))),
+            None => run(&argv[0], &args),
+        };
+    }
+    // The GPT is back; the MBR in front of it must be the source's too.
+    let n = sfdisk_json(&new)
+        .at(&["partitiontable", "partitions"])
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    assert_eq!(n, Some(2), "the GPT");
+    assert_eq!(
+        mbr_entries(&new),
+        want,
+        "the MBR entries (boot, type, start, sectors), with no plan problem; notes {:?}",
+        b.notes
     );
 }

@@ -221,12 +221,12 @@ IGNORED = [
     (r"^storage\.disks\.\d+\.partitions\.\d+\.content\.device_uuid$", "an md member's own Device UUID: mdadm --create can't set it"),
     (r"\.content\.internal_uuid$", "bcachefs's internal UUID: bcachefs format sets only the user-visible one"),
     (r"\.content\.u64s$", "the bcachefs superblock's size, which grows with what the kernel records in it"),
-    (r"\.esp_image\.", "an ESP nothing mounts, kept byte for byte for load to write back: its loader rewrites it as the system runs (AlpineBSD's)"),
+    (r"\.esp_image(_format)?\.", "an ESP nothing mounts, kept byte for byte for load to write back, and its image's format (checksum, bytes stored, clusters in use: of the same bytes): its loader rewrites it as the system runs (AlpineBSD's)"),
     (r"\.(local_)?properties\.bootsize$", "illumos' zpool create -B property: load writes the ESP as the source's instead"),
     (r"^_illumos\.", "illumos: a pool's GUID can't be set (zpool reguid takes no -g there), and a clone (a boot environment) comes back as a plain dataset with files of its own, its origin snapshot not being backed up (judge.py bes holds the rest)"),
     (r"\.uuid:ufs$", "UFS's UUID (fs_id), HAMMER2's and RedoxFS's: their newfs makes a new one and takes none"),
     (r"\.links\.\d+:member$", "a by-uuid link of a filesystem's member UUID (bcachefs's), which can't be set"),
-    (r"^storage\.lvm\.volume_groups\.\d+\.(creation_host|seqno)$", "LVM records the last host to write the VG's metadata, and counts the writes"),
+    (r"^storage\.lvm\.volume_groups\.\d+\.creation_host$", "LVM records the last host to write the VG's metadata (its seqno is compared: lvm_seqno_why)"),
     (r"^storage\.lvm\.volume_groups\.\d+\.physical_volumes\.\d+\.device_hint$", "LVM's hint is the PV's path when the metadata was last written"),
     (r"(^|[.:])(top_guid|vdev_guid|metaslab_array|txg|alloc_space|vdev_zap_leaf|vdev_zap_top|vdev_zap_root)$", "ZFS vdev GUIDs and pool history can't be kept (the design's Identity section)"),
     (r"^storage\.zfs\.(pools_from_labels|tools\.imported_pools)\.\d+\.(top_level_vdevs|vdevs)\..*\.guid$", "ZFS vdev GUIDs can't be kept"),
@@ -502,9 +502,12 @@ def grub_bootnext(src, dst):
 
 # Fields added to the dump on 2026-11-05: a source dumped before then lacks them.
 # An imported pool's size (RT10m, 2026-12-07): a source dumped by an older
-# bko-holt lacks it; properties.size, compared, says the same.
+# bko-holt lacks it; properties.size, compared, says the same.  A FAT's
+# boot-sector geometry (the review of F5, 2026-12-16): compared where the
+# source's dump has it.
 NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content\.logical_block_size$",
-              r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$"]
+              r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$",
+              r"\.content\.(heads|sectors_per_track)$"]
 
 # Paths (relative to /) load's boot stage writes, and the kinds of difference
 # each may show.  Anything else that differs is the restore's fault.
@@ -2749,6 +2752,68 @@ def lvcreate_made(d):
     return names, uuids
 
 
+# A volume group's own fields LVM rewrites with any commit, not the group's
+# layout: lvm_seqno_why's sign of a fitted group is any other one differing.
+LVM_COMMIT_FIELDS = re.compile(r"^(seqno|creation_host|physical_volumes\.\d+\.device_hint)$")
+
+
+def lvm_seqno_why(k, va, vb, src, plan, a, b):
+    """Why volume group N's seqno (K: storage.lvm.volume_groups.N.seqno) may
+    be VB on the restored system where the source's is VA, or None.  load
+    restores a group at the source's seqno (docs/design/layload.md, "LVM:
+    from metadata"): the restored /etc/lvm/backup is the source's, and a
+    group at another seqno makes the restored system's first LVM command
+    (its boot's autoactivation) archive it into /etc/lvm/archive and write
+    it anew, which BackShot1's manifest then shows.  Both dumps are made
+    after a boot, so LVM's boot-time writes are on both sides.  Load's
+    exceptions all land above the source's, never below:
+    - a group with a thin pool (in SRC, the dump load was given): lvcreate
+      commits a pool or a thin LV two or three times, so load keeps the
+      dump's seqno in its metadata file;
+    - with --fit (PLAN), a group the fit changed (load's Fit::vgs): the one
+      judge.py's own plan resizes, or any whose record differs in the dumps
+      but for LVM_COMMIT_FIELDS (a PV's size or extents, an LV's size or
+      segments, each held to the plan on its own);
+    - a source seqno too small for close's lvchanges (one commit each, for a
+      read-only LV and an ACTIVATION_SKIP LV): the file's seqno is at least
+      0, vgcfgrestore commits 1, so the group lands at 1 + those.
+    Not seen here: a resumed load (HT_RESUME, debug-only), whose second close
+    runs those lvchanges again."""
+    m = re.fullmatch(r"storage\.lvm\.volume_groups\.(\d+)\.seqno", k)
+    if not m:
+        return None
+    if va is None:
+        return "the source's dump records no seqno for the group: load's metadata file has nothing to keep"
+    if not (isinstance(va, int) and isinstance(vb, int)):
+        return None
+    v = int(m.group(1))
+    groups = ((src.get("storage") or {}).get("lvm") or {}).get("volume_groups") or []
+    if v >= len(groups):
+        return None
+    vg = groups[v]
+    lvs = vg.get("logical_volumes") or []
+    if vb > va and any(s.get("type") == "thin-pool" for lv in lvs for s in lv.get("segments") or []):
+        return ("a group with a thin pool: load keeps the dump's seqno in its metadata file (lvcreate commits a pool "
+                "or a thin LV two or three times), so it lands above the source's")
+    if vb > va and plan is not None:
+        at = f"storage.lvm.volume_groups.{v}."
+        changed = v in plan["vgs"] or any(
+            x.startswith(at) and not LVM_COMMIT_FIELDS.match(x[len(at):]) and a.get(x, ABSENT) != b.get(x, ABSENT)
+            for x in set(a) | set(b))
+        if changed:
+            return ("a group the fit changed: load keeps the dump's seqno in its metadata file (the restored "
+                    "/etc/lvm/backup describes the group before the fit), so it lands above the source's")
+    writes = 0
+    for lv in lvs:
+        flags = list(lv.get("status") or []) + list(lv.get("flags") or [])
+        writes += "ACTIVATION_SKIP" in flags
+        writes += lv.get("status") is not None and "WRITE" not in flags
+    if va < 1 + writes and vb == 1 + writes:
+        return (f"the source's seqno {va} is below vgcfgrestore's commit and close's {writes} lvchange(s) "
+                f"(read-only, ACTIVATION_SKIP), so the group lands at {1 + writes}")
+    return None
+
+
 # A dm device's LVM layer (dm.lv_layer, its dm UUID's suffix) that reads a
 # thin pool's data: the data LV, the pool's target, and the pool LV's own.
 THIN_POOL_LAYERS = ("tdata", "tpool", "pool")
@@ -4239,6 +4304,17 @@ def reformat_expect(src, dst, reforms):
             ss["fstab"] = [e for e in ss["fstab"] if not (e.get("resolves_to") == dev and e.get("file") in folded)]
             entry.update(type=to, options=generic_options(entry.get("options")),
                          passno=(1 if mount == "/" else 2) if to == "ext4" else 0)
+            # A label cut to the new type's limit (reformat.rs new_label):
+            # rewrite.rs names the filesystem by its UUID where the spec
+            # named the old label (audit rewrite-2).
+            old_label = (holder or {}).get("content", {}).get("label")
+            limit = {"xfs": 12, "ext4": 16}.get(to)
+            spec = entry.get("spec") or ""
+            if isinstance(old_label, str) and limit and len(old_label.encode()) > limit and (
+                    spec in (f"LABEL={old_label}", f'LABEL="{old_label}"')
+                    or spec.startswith("/dev/disk/by-label/")):
+                entry["spec"] = f"UUID={uuid}"
+                notes.append(f"--reformat {mount}={to}: fstab names it by UUID={uuid}, its label {old_label!r} cut to {to}'s limit")
         # Slackware's mkinitrd (load's mkinitrd_replay, 8ff49dc): a reformat
         # of / remakes the initrd by the source's command with -f the new
         # type (added when it had none) and the old type's module in -m the
@@ -5306,6 +5382,9 @@ def main():
             port_moves.add(mv)
             why = ("by-path links name the disk's PCI address, the virtual machine's: tier 2's restored boot puts each disk "
                    "behind a PCIe root port of its own (vm-run --disk-ports), the source's was on pcie.0; nothing load restores")
+        # A volume group's seqno: the source's, but where load can't keep it.
+        if not why:
+            why = lvm_seqno_why(k, va, vb, src, plan, a, b)
         # Thin pools and their LVs, made anew by lvcreate (lvcreate_made).
         m = re.match(r"^(storage\.lvm\.volume_groups\.\d+)\.logical_volumes\.(\d+)\.(.+)$", k)
         if not why and m:

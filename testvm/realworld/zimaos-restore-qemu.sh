@@ -1475,7 +1475,7 @@ g3_secret_list() {
 g3_drive_secrets() {
     local out
     g3_secret_list
-    out=$(g3_on_drive "cd \"\$d/backshot1/runs/$1\" && echo \"FILES \$(find . -type f | wc -l)\" && { grep -rlaF -f - --exclude=repo-password . || [[ \$? == 1 ]]; }" <"$REST/secrets") || out=unread
+    out=$(g3_on_drive "cd \"\$d/backshot1/runs/$1\" && echo FILES \$(find . -type f | wc -l) && { grep -rlaF -f - --exclude=repo-password . || [[ \$? == 1 ]]; }" <"$REST/secrets") || out=unread
     check "g3: no password in $1's logs and records on the drive ($(paste -sd ' ' - <<<"$out"))" \
         bash -c '[[ $1 =~ ^FILES\ [1-9][0-9]*$ && $2 -ge 3 ]]' bash "$out" "$(grep -c . "$REST/secrets")"
 }

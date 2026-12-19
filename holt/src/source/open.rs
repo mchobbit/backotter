@@ -10,7 +10,7 @@ use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
 use crate::sys::safe_dev_name;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 #[path = "deepin.rs"]
@@ -116,6 +116,13 @@ const NOT_MOUNTED: &[&str] = &[
     "pstore",
 ];
 
+/// One of `mount_rest`'s mounts: a dataset (its name and mount point
+/// under the altroot) or an fstab line.
+enum Item {
+    Dataset(String, String),
+    Line(crate::mounts::FstabEntry),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootAt {
     Dev {
@@ -202,6 +209,7 @@ impl<'a> Opener<'a> {
                 altroot: o.altroot.clone(),
                 etc_upper: None,
                 tree_esps: Vec::new(),
+                tree_bes: Vec::new(),
                 view: Vec::new(),
                 steps: Vec::new(),
             },
@@ -2146,53 +2154,14 @@ impl<'a> Opener<'a> {
                 parse::subvol_list(&self.cmd(&["btrfs", "subvolume", "list", "-q", &top]).stdout);
             self.btrfs[i].top = Some(top.clone());
             self.btrfs[i].subvols.clone_from(&list);
-            let def_path = if def == 5 {
-                Some(String::new())
-            } else {
-                list.iter().find(|s| s.id == def).map(|s| s.path.clone())
-            };
-            let at = |p: &str| {
-                if p.is_empty() {
-                    top.clone()
-                } else {
-                    format!("{top}/{p}")
-                }
-            };
-            if let Some(p) = def_path.filter(|p| self.is_root(&at(p))) {
+            for (id, path) in self.btrfs_root_subvols(&uuid, &top, def, &list)? {
                 cands.push((
                     Root {
                         at: RootAt::Btrfs {
                             dev: dev.clone(),
                             uuid: uuid.clone(),
-                            id: def,
-                            path: p,
-                        },
-                        abroot: None,
-                        deepin: false,
-                    },
-                    label.clone(),
-                ));
-                continue;
-            }
-            let found: Vec<&parse::Subvol> = list
-                .iter()
-                .filter(|s| s.parent_uuid == "-" && self.is_root(&at(&s.path)))
-                .collect();
-            // A root inside another (an nspawn machine under
-            // @/var/lib/machines, a container's base layer) is that
-            // system's content, not a second installed system.
-            for s in found.iter().filter(|s| {
-                !found
-                    .iter()
-                    .any(|o| o.path != s.path && s.path.starts_with(&format!("{}/", o.path)))
-            }) {
-                cands.push((
-                    Root {
-                        at: RootAt::Btrfs {
-                            dev: dev.clone(),
-                            uuid: uuid.clone(),
-                            id: s.id,
-                            path: s.path.clone(),
+                            id,
+                            path,
                         },
                         abroot: None,
                         deepin: false,
@@ -2329,6 +2298,225 @@ impl<'a> Opener<'a> {
                 ),
             ),
         }
+    }
+
+    /// The subvolumes (ID, path) of the btrfs UUID, its top level mounted
+    /// at TOP, that hold the installed root.  What boots is the subvolume
+    /// the kernel command line's `rootflags=subvol=` or `subvolid=` names,
+    /// else the default subvolume (btrfs(5): `subvol=` overrides the
+    /// default).  A rolled-back root (Timeshift's restore, `mv @ @.old;
+    /// btrfs subvolume snapshot SNAP @`, `snapper rollback`) is a snapshot,
+    /// and the default may be one that doesn't boot, so:
+    /// - the root-holding subvolumes the boot entries name (grub.cfg and
+    ///   loader entries on the root and its /boot, /efi, /boot/efi,
+    ///   /etc/kernel/cmdline, grub's defaults; a line whose `root=` is
+    ///   another filesystem left out): one is the root; several are two
+    ///   installed systems when two of them aren't snapshots, else the
+    ///   default among them (openSUSE's loader entries, one a snapshot),
+    ///   else refused;
+    /// - none named: the default subvolume when it holds a root, else
+    ///   each non-snapshot one (a root inside another being its content),
+    ///   refused when the one's fstab mounts / from another root-holding
+    ///   subvolume (which of the two boots can't be told).
+    ///
+    /// The command lines are read from that pick, else (no pick: an
+    /// old root deleted after a rollback) from every root-holding one.
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_root_subvols(
+        &mut self,
+        uuid: &str,
+        top: &str,
+        def: u64,
+        list: &[parse::Subvol],
+    ) -> R<Vec<(u64, String)>> {
+        let at = |p: &str| {
+            if p.is_empty() {
+                top.to_string()
+            } else {
+                format!("{top}/{p}")
+            }
+        };
+        // (ID, path, a snapshot) of each subvolume holding a root, the top
+        // level's own (5, "") included.
+        let mut roots: Vec<(u64, String, bool)> = Vec::new();
+        if self.is_root(top) {
+            roots.push((5, String::new(), false));
+        }
+        for s in list {
+            if self.is_root(&at(&s.path)) {
+                roots.push((s.id, s.path.clone(), s.parent_uuid != "-"));
+            }
+        }
+        let words = |p: &str| {
+            if p.is_empty() {
+                "the top level".to_string()
+            } else {
+                p.to_string()
+            }
+        };
+        let pick: Vec<(u64, String)> = if let Some(d) = roots.iter().find(|r| r.0 == def) {
+            vec![(d.0, d.1.clone())]
+        } else {
+            let found: Vec<&(u64, String, bool)> =
+                roots.iter().filter(|r| r.0 != 5 && !r.2).collect();
+            // A root inside another (an nspawn machine under
+            // @/var/lib/machines, a container's base layer) is that
+            // system's content, not a second installed system.
+            found
+                .iter()
+                .filter(|s| {
+                    !found
+                        .iter()
+                        .any(|o| o.1 != s.1 && s.1.starts_with(&format!("{}/", o.1)))
+                })
+                .map(|s| (s.0, s.1.clone()))
+                .collect()
+        };
+        let from: Vec<String> = if pick.is_empty() {
+            roots.iter().map(|r| r.1.clone()).collect()
+        } else {
+            pick.iter().map(|r| r.1.clone()).collect()
+        };
+        let mut texts = Vec::new();
+        let mut seen = BTreeSet::new();
+        for p in &from {
+            let dir = at(p);
+            texts.extend(self.own_boot_texts(&dir));
+            texts.extend(self.boot_texts_in(&dir, &mut seen)?);
+        }
+        let mut named: Vec<(u64, String, bool)> = Vec::new();
+        let mut rootless: BTreeSet<String> = BTreeSet::new();
+        for b in texts.iter().flat_map(|t| parse::cmdline_root_subvols(t)) {
+            // root= on another filesystem: that line boots another system.
+            if b.root
+                .as_deref()
+                .and_then(|r| self.resolve_spec(r))
+                .is_some_and(|d| !d.uuid.eq_ignore_ascii_case(uuid))
+            {
+                continue;
+            }
+            let hit = roots.iter().find(|r| match (b.subvolid, &b.subvol) {
+                (Some(id), _) => r.0 == id,
+                (None, Some(p)) => r.1 == *p,
+                (None, None) => false,
+            });
+            match hit {
+                Some(r) => {
+                    if !named.iter().any(|n| n.0 == r.0) {
+                        named.push(r.clone());
+                    }
+                }
+                None => {
+                    rootless.insert(b.subvolid.map_or_else(
+                        || words(b.subvol.as_deref().unwrap_or_default()),
+                        |id| format!("ID {id}"),
+                    ));
+                }
+            }
+        }
+        for r in rootless {
+            self.note(format!(
+                "btrfs {uuid}: a kernel command line boots subvolume {r}, which holds no /etc/fstab and os-release: passed over"
+            ));
+        }
+        if named.is_empty() {
+            if let [(id, p)] = pick.as_slice() {
+                let fstab = self.read_in(&at(p), "etc/fstab").unwrap_or_default();
+                let line = crate::mounts::parse_fstab(&fstab)
+                    .into_iter()
+                    .find(|e| e.file == "/" && e.vfstype == "btrfs")
+                    .filter(|e| {
+                        self.resolve_spec(&e.spec)
+                            .is_none_or(|d| d.uuid.eq_ignore_ascii_case(uuid))
+                    });
+                if let Some(e) = line {
+                    let fs = parse::cmdline_root_subvols(&format!("rootflags={}", e.options));
+                    let other = fs.first().and_then(|b| {
+                        roots.iter().find(|r| {
+                            r.0 != *id
+                                && match (b.subvolid, &b.subvol) {
+                                    (Some(i), _) => r.0 == i,
+                                    (None, Some(s)) => r.1 == *s,
+                                    (None, None) => false,
+                                }
+                        })
+                    });
+                    if let Some(o) = other {
+                        return refuse(
+                            "two_roots",
+                            format!(
+                                "btrfs {uuid}: {} (ID {id}) holds an installed system{}, and its fstab mounts / from {} (ID {}), which holds one too; no kernel command line here names either (rootflags=subvol=), so which of the two boots can't be told",
+                                words(p),
+                                if *id == def {
+                                    " and is the default subvolume"
+                                } else {
+                                    ""
+                                },
+                                words(&o.1),
+                                o.0
+                            ),
+                        );
+                    }
+                }
+            }
+            return Ok(pick);
+        }
+        if named.len() == 1 {
+            return Ok(named.into_iter().map(|n| (n.0, n.1)).collect());
+        }
+        let mains: Vec<&(u64, String, bool)> = named.iter().filter(|n| !n.2).collect();
+        let mains: Vec<(u64, String)> = mains
+            .iter()
+            .filter(|s| {
+                !mains
+                    .iter()
+                    .any(|o| o.1 != s.1 && s.1.starts_with(&format!("{}/", o.1)))
+            })
+            .map(|s| (s.0, s.1.clone()))
+            .collect();
+        if mains.len() >= 2 {
+            return Ok(mains);
+        }
+        if let Some(d) = named.iter().find(|n| n.0 == def) {
+            return Ok(vec![(d.0, d.1.clone())]);
+        }
+        refuse(
+            "two_roots",
+            format!(
+                "btrfs {uuid}: the kernel command lines boot several subvolumes that hold an installed system ({}), none of them the default subvolume: which one boots can't be told",
+                named
+                    .iter()
+                    .map(|n| words(&n.1))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+    }
+
+    /// The kernel command lines the installed system at DIR keeps in
+    /// itself: grub's defaults, /etc/kernel/cmdline, and a /boot of its
+    /// own (loader entries, grub.cfg).
+    fn own_boot_texts(&self, dir: &str) -> Vec<String> {
+        let mut files: Vec<String> = [
+            "etc/default/grub",
+            "etc/kernel/cmdline",
+            "boot/grub/grub.cfg",
+            "boot/grub2/grub.cfg",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        if let Some(d) = self.in_root(dir, "boot/loader/entries") {
+            for f in self.h.list(&d) {
+                if std::path::Path::new(&f)
+                    .extension()
+                    .is_some_and(|e| e == "conf")
+                {
+                    files.push(format!("boot/loader/entries/{f}"));
+                }
+            }
+        }
+        files.iter().filter_map(|f| self.read_in(dir, f)).collect()
     }
 
     /// `ABRoot` (Vanilla OS): the present root's label from `vos-boot`'s
@@ -2614,26 +2802,7 @@ impl<'a> Opener<'a> {
                 ));
             }
         }
-        let mut files: Vec<String> = [
-            "etc/default/grub",
-            "etc/kernel/cmdline",
-            "boot/grub/grub.cfg",
-            "boot/grub2/grub.cfg",
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        if let Some(dir) = self.in_root(&alt, "boot/loader/entries") {
-            for f in self.h.list(&dir) {
-                if std::path::Path::new(&f)
-                    .extension()
-                    .is_some_and(|e| e == "conf")
-                {
-                    files.push(format!("boot/loader/entries/{f}"));
-                }
-            }
-        }
-        let mut texts: Vec<String> = files.iter().filter_map(|f| self.read_in(&alt, f)).collect();
+        let mut texts: Vec<String> = self.own_boot_texts(&alt);
         let unnamed = |s: &Self| {
             s.luks_open
                 .iter()
@@ -2676,7 +2845,14 @@ impl<'a> Opener<'a> {
     /// read-only at the probe directory for the look.
     fn boot_texts(&mut self) -> R<Vec<String>> {
         let alt = self.o.altroot.clone();
-        let fstab = self.read_in(&alt, "etc/fstab").unwrap_or_default();
+        self.boot_texts_in(&alt, &mut BTreeSet::new())
+    }
+
+    /// `boot_texts` for the installed system at DIR (its fstab names the
+    /// filesystems), each device once: those in SEEN are passed over, and
+    /// those looked at are added.
+    fn boot_texts_in(&mut self, dir: &str, seen: &mut BTreeSet<String>) -> R<Vec<String>> {
+        let fstab = self.read_in(dir, "etc/fstab").unwrap_or_default();
         let probe = self.probe_dir();
         let mut out = Vec::new();
         for e in crate::mounts::parse_fstab(&fstab) {
@@ -2690,7 +2866,10 @@ impl<'a> Opener<'a> {
                 .mounts
                 .iter()
                 .any(|m| m.get_str("source") == Some(&d.name));
-            if mounted || !matches!(d.fstype.as_str(), "vfat" | "ext2" | "ext3" | "ext4" | "xfs") {
+            if mounted
+                || !matches!(d.fstype.as_str(), "vfat" | "ext2" | "ext3" | "ext4" | "xfs")
+                || !seen.insert(d.name.clone())
+            {
                 continue;
             }
             self.h.mkdir(&probe).map_err(|e| Refusal {
@@ -2807,10 +2986,21 @@ impl<'a> Opener<'a> {
         true
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn mount_datasets(&mut self, root: &Root) -> R<()> {
+    /// The pools' datasets to mount (dataset, its mount point under the
+    /// altroot, the path in the installed system) and those with
+    /// mountpoint `legacy` or `none` (dataset, mountpoint, key status) to
+    /// look into when nothing mounts them (`look_into_unmounted`); what
+    /// isn't backed up is listed in `unmounted` here.  Mounted by
+    /// `mount_rest`, in one list with fstab's lines.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn dataset_plan(
+        &mut self,
+        root: &Root,
+    ) -> R<(Vec<(String, String, String)>, Vec<(String, String, String)>)> {
+        let mut plan = Vec::new();
+        let mut looks = Vec::new();
         if self.pools.is_empty() {
-            return Ok(());
+            return Ok((plan, looks));
         }
         let alt = self.o.altroot.clone();
         let root_ds = match &root.at {
@@ -2883,7 +3073,9 @@ impl<'a> Opener<'a> {
                 }
                 continue;
             }
-            if cm == "off" || cm == "noauto" {
+            // canmount=noauto with a legacy or none mountpoint is looked
+            // into below like canmount=on (mount(8) takes it either way).
+            if cm == "off" || (cm == "noauto" && real_mp) {
                 if real_mp {
                     let why = if cm == "noauto" && *mp == alt {
                         format!(
@@ -2902,7 +3094,15 @@ impl<'a> Opener<'a> {
                 }
                 continue;
             }
-            if !real_mp || mounted == "yes" {
+            if !real_mp {
+                // legacy: mounted by fstab, else by whatever mounts it
+                // (a .mount unit, a script, Docker); none: by nothing.
+                if matches!(mp.as_str(), "legacy" | "none") {
+                    looks.push((ds.clone(), mp.clone(), ks.clone()));
+                }
+                continue;
+            }
+            if mounted == "yes" {
                 continue;
             }
             if ks == "unavailable" {
@@ -2914,41 +3114,137 @@ impl<'a> Opener<'a> {
                 ));
                 continue;
             };
-            if is_mounted(self.h, mp) {
-                self.note(format!(
-                    "ZFS {ds}: {rel} is mounted already, not mounted again"
-                ));
+            plan.push((ds.clone(), mp.clone(), rel.to_string()));
+        }
+        Ok((plan, looks))
+    }
+
+    /// The dataset DS mounted at MP (REL in the installed system), once
+    /// its parents are.
+    fn mount_dataset(&mut self, ds: &str, mp: &str, rel: &str) -> R<()> {
+        if is_mounted(self.h, mp) {
+            self.note(format!(
+                "ZFS {ds}: {rel} is mounted already, not mounted again"
+            ));
+            return Ok(());
+        }
+        if !self.safe_target(rel) {
+            return refuse_dev(
+                "target_unsafe",
+                ds,
+                format!(
+                    "ZFS {ds}'s mount point {rel} isn't a directory in the installed system (or goes through a link)"
+                ),
+            );
+        }
+        self.mount_at("mount_failed", ds, mp, &["zfs", "mount", ds], "zfs", "ro")
+    }
+
+    /// The datasets with mountpoint `legacy` or `none` (canmount on or
+    /// noauto) that no fstab line mounted: nothing here knows where the
+    /// installed system has them (a .mount unit, a script, Docker's or
+    /// LXD's own), so they aren't backed up.  Each is looked into
+    /// read-only at the probe directory: one holding files is listed in
+    /// `unmounted`, so the run doesn't pass over it in silence (load makes
+    /// it empty); an empty one gets a note.
+    fn look_into_unmounted(&mut self, looks: &[(String, String, String)]) -> R<()> {
+        let probe = self.probe_dir();
+        for (ds, mp, ks) in looks {
+            if self
+                .mounts
+                .iter()
+                .any(|m| m.get_str("source") == Some(ds.as_str()))
+            {
                 continue;
             }
-            if !self.safe_target(rel) {
-                return refuse_dev(
-                    "target_unsafe",
-                    ds,
-                    format!(
-                        "ZFS {ds}'s mount point {rel} isn't a directory in the installed system (or goes through a link)"
-                    ),
+            let what = if mp == "legacy" {
+                "mountpoint=legacy and no fstab line (a .mount unit or a script mounts it?)"
+            } else {
+                "mountpoint=none"
+            };
+            let unmounted = |s: &mut Self, why: String| {
+                s.unmounted.push(
+                    Obj::new()
+                        .set("kind", "dataset")
+                        .set("name", ds.as_str())
+                        .set("why", why)
+                        .build(),
                 );
+            };
+            if ks == "unavailable" {
+                unmounted(
+                    self,
+                    format!("{what}, and its key isn't loaded: not mounted, not backed up"),
+                );
+                continue;
             }
-            let mp = mp.clone();
-            self.mount_at("mount_failed", ds, &mp, &["zfs", "mount", ds], "zfs", "ro")?;
+            self.h.mkdir(&probe).map_err(|e| Refusal {
+                code: "mount_failed",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+            let opts = if mp == "legacy" { "ro" } else { "ro,zfsutil" };
+            let got = self.probe(
+                &["mount", "-t", "zfs", "-o", opts, ds, &probe],
+                &probe,
+                |s| s.h.list(&probe).is_empty(),
+            )?;
+            match got {
+                Some(true) => self.note(format!(
+                    "ZFS {ds} ({what}) isn't mounted and holds no files: nothing to back up"
+                )),
+                Some(false) => unmounted(
+                    self,
+                    format!("{what}: not mounted, not backed up; it holds files"),
+                ),
+                None => unmounted(
+                    self,
+                    format!("{what}: won't mount to look into, not mounted, not backed up"),
+                ),
+            }
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
     fn mount_rest(&mut self, root: &Root) -> R<()> {
-        self.mount_datasets(root)?;
+        let (datasets, looks) = self.dataset_plan(root)?;
         let alt = self.o.altroot.clone();
         self.etc_upper(root)?;
         let fstab_rel = self.fstab_path(root);
         let text = self.read_in(&alt, &fstab_rel).unwrap_or_default();
-        let mut lines = crate::mounts::parse_fstab(&text);
-        lines.sort_by(|a, b| a.file.cmp(&b.file));
         let root_dev = match &root.at {
             RootAt::Dev { dev, .. } => dev.clone(),
             _ => String::new(),
         };
-        for e in lines {
+        // The datasets and fstab's lines in one list, in path order, so
+        // that a parent is mounted before what is below it, whichever
+        // kind each is (a dataset at /home/media below an fstab /home is
+        // mounted over /home's filesystem, not hidden under it).  At the
+        // same path the dataset is mounted, the line passed over.  A
+        // dataset whose mount point the line's filesystem hasn't is
+        // mounted before it instead (`mount_hidden_first`).
+        let lines = crate::mounts::parse_fstab(&text);
+        let mut all_ds = datasets.clone();
+        all_ds.sort_by(|a, b| a.2.cmp(&b.2));
+        let line_files: Vec<String> = lines.iter().map(|e| e.file.clone()).collect();
+        let mut early: BTreeSet<String> = BTreeSet::new();
+        let mut items: Vec<(String, Item)> = datasets
+            .into_iter()
+            .map(|(ds, mp, rel)| (rel, Item::Dataset(ds, mp)))
+            .collect();
+        items.extend(lines.into_iter().map(|e| (e.file.clone(), Item::Line(e))));
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, item) in items {
+            let e = match item {
+                Item::Dataset(ds, mp) => {
+                    if !early.contains(&ds) {
+                        self.mount_dataset(&ds, &mp, &rel)?;
+                    }
+                    continue;
+                }
+                Item::Line(e) => e,
+            };
             let opts: Vec<&str> = e.options.split(',').collect();
             if e.file == "/" || e.file == "none" || !e.file.starts_with('/') {
                 continue;
@@ -3003,6 +3299,12 @@ impl<'a> Opener<'a> {
                     "zfs",
                     "ro",
                 )?;
+                early.extend(self.mount_hidden_first(
+                    &e.file,
+                    (e.spec.as_str(), "zfs", "ro"),
+                    &all_ds,
+                    &line_files,
+                )?);
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
@@ -3092,9 +3394,96 @@ impl<'a> Opener<'a> {
                 None
             };
             let o = parse::fs_options_fat(&fstype, &e.options, fat.as_ref());
-            self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
+            let used = self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
+            early.extend(self.mount_hidden_first(
+                &e.file,
+                (d.name.as_str(), fstype.as_str(), used.as_str()),
+                &all_ds,
+                &line_files,
+            )?);
         }
-        Ok(())
+        self.look_into_unmounted(&looks)
+    }
+
+    /// After fstab's line at FILE was mounted from SRC (its type and the
+    /// options it was mounted with): the datasets right below it whose
+    /// mount point isn't a directory on its filesystem, and those below
+    /// them.  `zfs mount` makes a missing mount point, so the installed
+    /// system mounted those before FILE, which hides them there (a
+    /// dataset mounted by zfs-mount.service, then an ext4 at its parent).
+    /// They are mounted the same way here: FILE's mount undone, they
+    /// mounted (refused, as ever, where the filesystem below has no
+    /// directory either), FILE mounted again over them, and a note.  The
+    /// backup then holds what the installed system shows at their path,
+    /// as before audit open-4, instead of a refusal of the whole open.
+    /// Their names, for `mount_rest` to pass over.
+    fn mount_hidden_first(
+        &mut self,
+        file: &str,
+        (src, fstype, opts): (&str, &str, &str),
+        datasets: &[(String, String, String)],
+        lines: &[String],
+    ) -> R<Vec<String>> {
+        let below = |r: &str, p: &str| r.starts_with(&format!("{}/", p.trim_end_matches('/')));
+        let mut hidden: Vec<&(String, String, String)> = Vec::new();
+        for d in datasets.iter().filter(|d| below(&d.2, file)) {
+            if hidden.iter().any(|h| below(&d.2, &h.2)) {
+                hidden.push(d);
+                continue;
+            }
+            // Below another mount below FILE: on that one's filesystem.
+            let between = datasets
+                .iter()
+                .map(|o| &o.2)
+                .chain(lines)
+                .any(|o| below(&d.2, o) && below(o, file));
+            if !between && !is_mounted(self.h, &d.1) && !self.safe_target(&d.2) {
+                hidden.push(d);
+            }
+        }
+        if hidden.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target = format!("{}{file}", self.o.altroot);
+        let step = Step::Mount {
+            target: target.clone(),
+        };
+        if let Err(e) = close::undo(self.h, &step) {
+            return refuse("close_failed", e);
+        }
+        self.unrecord(&step);
+        if let Some(i) = self
+            .mounts
+            .iter()
+            .rposition(|m| m.get_str("target") == Some(file))
+        {
+            self.mounts.remove(i);
+        }
+        for (ds, mp, rel) in &hidden {
+            self.mount_dataset(ds, mp, rel)?;
+            if hidden.iter().any(|h| below(rel, &h.2)) {
+                continue;
+            }
+            let files = !self.h.list(mp).is_empty();
+            self.note(format!(
+                "{}ZFS {ds}'s mount point {rel} isn't a directory on fstab's {file} ({src}), so the installed system mounts {file} over it: mounted before {file}, as there, its files are hidden under {file}{}",
+                if files { "WARNING: " } else { "" },
+                if files {
+                    " and not backed up"
+                } else {
+                    " (it holds none)"
+                }
+            ));
+        }
+        self.mount_at(
+            "mount_failed",
+            src,
+            &target,
+            &["mount", "-t", fstype, "-o", opts, src, &target],
+            fstype,
+            opts,
+        )?;
+        Ok(hidden.iter().map(|h| h.0.clone()).collect())
     }
 
     /// The installed kernel's vfat defaults (`parse::fat_defaults`), from

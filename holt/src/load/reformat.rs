@@ -189,10 +189,20 @@ pub struct Change {
     pub to: String,
     /// The label, cut to the new type's limit.
     pub label: Option<String>,
+    /// The label it had, when `label` is that cut short: what names the
+    /// filesystem by it (fstab's `LABEL=`, `/dev/disk/by-label/`,
+    /// `root=LABEL=`) finds nothing at boot, so `bko-holt rewrite` names it
+    /// by its UUID, which stays (audit rewrite-2).
+    pub label_was: Option<String>,
     /// Its other mount points, each now a directory of `mount`.
     pub folded: Vec<String>,
-    /// btrfs subvolumes that weren't mounted, nor inside a mounted one.
+    /// btrfs subvolumes that weren't mounted, nor inside a mounted one
+    /// where the backup holds them (`hidden`: those below a mount, but
+    /// covered there by another).
     pub unmounted: Vec<String>,
+    /// Of `unmounted`, those inside a mounted one whose place there another
+    /// mount covers (audit meta-1), for the plan's note.
+    pub hidden: Vec<shared::Hidden>,
     /// btrfs subvolumes inside a mounted one: plain directories now.
     pub nested: Vec<String>,
     /// btrfs snapshots the backup holds, each (subvolume, where in the
@@ -215,6 +225,9 @@ pub struct Change {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Reformat {
     pub changes: Vec<Change>,
+    /// Every mount point the backup read (`shared::backup_mount_points`):
+    /// one below an alias is let through again (`restore_globs`).
+    pub mount_points: Vec<String>,
     pub problems: Problems,
     pub notes: Notes,
 }
@@ -460,7 +473,8 @@ pub fn generic_options(o: &str) -> (String, Vec<String>) {
 fn mounted_subvolume(options: &str, fs: &Value) -> String {
     for o in options.split(',') {
         if let Some(p) = o.strip_prefix("subvol=") {
-            return p.trim_matches('/').to_string();
+            // fstab's \040 decoded, as libmount does (audit records-2).
+            return crate::mounts::unescape(p).trim_matches('/').to_string();
         }
         if let Some(id) = o
             .strip_prefix("subvolid=")
@@ -529,6 +543,82 @@ fn loader_reads(v: &Value, src: &str) -> bool {
         Some(b) => b == src,
         None => on("/").as_deref() == Some(src),
     }
+}
+
+/// Whether a file NAME on an ESP is a rEFInd EFI driver for the filesystem
+/// type TY: `TY_ARCH.efi` (or `TY.efi`) in a `drivers...` directory
+/// (`EFI/refind/drivers_x64/ext4_x64.efi`), case aside as FAT has it.
+fn refind_driver(path: &str, ty: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let mut parts: Vec<&str> = p.split('/').collect();
+    let Some(file) = parts.pop() else {
+        return false;
+    };
+    let Some(stem) = file.strip_suffix(".efi") else {
+        return false;
+    };
+    parts.last().is_some_and(|d| d.starts_with("drivers"))
+        && (stem == ty || stem.split_once('_').is_some_and(|(t, _)| t == ty))
+}
+
+/// rEFInd and --reformat of the filesystem on SRC (type FROM) to TO, when
+/// rEFInd reads the kernels from it (/boot on it, or no /boot of its own and
+/// it holds /): it reads them through an EFI driver on the ESP, which the
+/// restore brings back as it was, and it has none for XFS at all (audit
+/// rewrite-3).  Err with the refusal: the ESPs the dump lists have a FROM
+/// driver and no TO one.  Ok with a note: the dump lists no ESP's files, or
+/// no FROM driver either (rEFInd reads it some other way), so whether it
+/// reads TO isn't known.
+fn refind_reads(
+    v: &Value,
+    src: &str,
+    from: &str,
+    to: &str,
+    what: &str,
+) -> Result<Option<String>, String> {
+    if v.at(&["boot", "loader", "name"]).and_then(Value::as_str) != Some("refind") {
+        return Ok(None);
+    }
+    let fstab = arr(v, &["storage", "fstab"]);
+    let on = |file: &str| {
+        fstab
+            .iter()
+            .find(|e| s(e, "file").as_deref() == Some(file))
+            .and_then(|e| s(e, "resolves_to"))
+    };
+    let reads = match on("/boot") {
+        Some(b) => b == src,
+        None => on("/").as_deref() == Some(src),
+    };
+    if !reads {
+        return Ok(None);
+    }
+    let files: Vec<String> = arr(v, &["boot", "esps"])
+        .iter()
+        .flat_map(|e| arr(e, &["contents", "files"]))
+        .filter_map(|f| s(f, "path"))
+        .collect();
+    let has = |ty: &str| files.iter().any(|p| refind_driver(p, ty));
+    if has(to) {
+        return Ok(None);
+    }
+    if files.is_empty() {
+        return Ok(Some(format!("{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, which comes back as it was, and the dump doesn't list the ESP's files: unless the ESP has a {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS), the restored system won't boot")));
+    }
+    // Kernels on the ESP itself (a hook's copies, unified kernel images):
+    // rEFInd may boot those, which no driver reads; said, not refused.
+    let esp_kernels = files.iter().any(|p| {
+        let l = p.to_ascii_lowercase();
+        l.rsplit('/').next().is_some_and(|f| f.starts_with("vmlinuz"))
+            || l.starts_with("efi/linux/")
+    });
+    if has(from) && !esp_kernels {
+        return Err(format!("{what}: rEFInd reads the kernels from it with the ESP's {from} driver, and the ESP has no {to} driver{}, so it wouldn't find them", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
+    }
+    if esp_kernels {
+        return Ok(Some(format!("{what}: rEFInd may read the kernels from it, and the ESP has no {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS); the ESP holds kernels of its own, which rEFInd boots without one: if it boots the ones on {} instead, the restored system won't boot", if on("/boot").is_some() { "/boot" } else { "/" })));
+    }
+    Ok(Some(format!("{what}: rEFInd reads the kernels from it, and the ESP has no {from} driver and no {to} driver (EFI/refind/drivers_*/), so how it reads them isn't known: if it is through a driver, the restored system won't boot")))
 }
 
 /// Why --reformat can't be done on layout V at all: one it edited already,
@@ -880,6 +970,7 @@ fn fold_mounts(
 fn classify_subvolumes(
     fs: &Value,
     mounts: &[Mount],
+    others: &[String],
     mounted_subs: &[String],
 ) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
     let all: Vec<(String, Option<String>, Option<String>)> = arr(fs, &["subvolumes"])
@@ -900,7 +991,7 @@ fn classify_subvolumes(
         if mounted_subs.contains(p) {
             continue;
         }
-        let Some(b) = shared::backup_path(mounts, p) else {
+        let Some(b) = shared::backup_path(mounts, others, p) else {
             unmounted.push(p.clone());
             continue;
         };
@@ -981,21 +1072,29 @@ fn features_for(
 
 /// CONTENT's label cut to TO's limit, with a note when it's cut; None for
 /// no label.
-fn new_label(content: &Value, to: &str, what: &str, notes: &mut Notes) -> Option<String> {
-    s(content, "label").filter(|l| !l.is_empty()).map(|l| {
-        let max = match to {
-            "xfs" => 12,
-            "ext4" => 16,
-            _ => 255,
-        };
-        let cut = cut_label(&l, max);
-        if cut != l {
-            notes.push(format!(
-                "{what}: the label {l:?} is cut to {cut:?}, {to}'s limit"
-            ));
-        }
-        cut
-    })
+/// The new filesystem's label, and the old one when that is cut short.
+fn new_label(
+    content: &Value,
+    to: &str,
+    what: &str,
+    notes: &mut Notes,
+) -> (Option<String>, Option<String>) {
+    let Some(l) = s(content, "label").filter(|l| !l.is_empty()) else {
+        return (None, None);
+    };
+    let max = match to {
+        "xfs" => 12,
+        "ext4" => 16,
+        _ => 255,
+    };
+    let cut = cut_label(&l, max);
+    if cut == l {
+        return (Some(cut), None);
+    }
+    notes.push(format!(
+        "{what}: the label {l:?} is cut to {cut:?}, {to}'s limit; what names it by its old label (fstab's LABEL= or /dev/disk/by-label/, root=LABEL=, a mount unit's What=) is made to name it by its UUID"
+    ));
+    (Some(cut), Some(l))
 }
 
 /// Whether a swap file under MOUNT refuses it (hibernation into it: the
@@ -1046,9 +1145,19 @@ fn one_change(
     // a mount (the backup holds them there), and those it doesn't hold.
     // A snapshot below a mount is left out of the restore, as is a
     // mounted subvolume seen again below another mount (shared.rs).
-    let (unmounted, nested, snapshots) = classify_subvolumes(&n.fs, &mounts, &mounted_subs);
+    // Another filesystem mounted at or above a path covers it: the backup
+    // holds that one's files there (audit meta-1).
+    let others = shared::backup_mount_points(v);
+    let (unmounted, nested, snapshots) =
+        classify_subvolumes(&n.fs, &mounts, &others, &mounted_subs);
+    // Those the backup doesn't hold though they lie below a mount: another
+    // covers them there (the plan's note says which).
+    let hidden: Vec<shared::Hidden> = unmounted
+        .iter()
+        .filter_map(|u| shared::hidden(&mounts, &others, u))
+        .collect();
     let aliases = if n.from == "btrfs" {
-        shared::aliases(&mounts)
+        shared::aliases(&mounts, &others)
     } else {
         Vec::new()
     };
@@ -1061,6 +1170,15 @@ fn one_change(
             format!("{what}: GRUB reads /boot from it; under GRUB, --reformat makes ext4 only"),
         ));
         return None;
+    }
+    match refind_reads(v, &n.src, &n.from, to, &what) {
+        Err(text) => {
+            r.problems
+                .push(refused("refind_reads", Some(mount), Some(to), text));
+            return None;
+        }
+        Ok(Some(note)) => r.notes.push(note),
+        Ok(None) => {}
     }
     if mount == "/" {
         if let Some(text) = root_boot_refusal(v, &what) {
@@ -1109,7 +1227,7 @@ fn one_change(
     } else {
         0
     };
-    let label = new_label(n.content, to, &what, &mut r.notes);
+    let (label, label_was) = new_label(n.content, to, &what, &mut r.notes);
     // Hibernation into a swap file on it: the file moves, resume_offset with it.
     if swap_refused(v, mount, to, &what, r) {
         return None;
@@ -1121,8 +1239,10 @@ fn one_change(
         from: n.from,
         to: to.to_string(),
         label,
+        label_was,
         folded,
         unmounted,
+        hidden,
         nested,
         snapshots,
         aliases,
@@ -1184,7 +1304,12 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
         ));
     }
     for u in &c.unmounted {
-        n.push(format!("reformat {}: subvolume {u} isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated", c.src));
+        match c.hidden.iter().find(|h| h.subvol == *u) {
+            // Below a mount, but another covers its place there (audit
+            // meta-1): the backup holds that one's files there.
+            Some(h) => n.push(format!("reformat {}: subvolume {u} isn't mounted, and the mount at {} covers where it lies ({}, below {}), so it isn't in the backup; it isn't recreated", c.src, h.by, h.path, h.at)),
+            None => n.push(format!("reformat {}: subvolume {u} isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated", c.src)),
+        }
     }
     for (sv, b) in &c.snapshots {
         n.push(format!("reformat {}: snapshot {sv} isn't recreated: {} has no btrfs snapshots, so the restore leaves out {b}", c.src, c.to));
@@ -1231,6 +1356,7 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
     if reformats.is_empty() {
         return r;
     }
+    r.mount_points = shared::backup_mount_points(v);
     if let Some(p) = layout_refusal(v) {
         r.problems.push(p);
         return r;
@@ -1255,11 +1381,13 @@ impl Reformat {
         // (`[`, `]`, `*`, `?`, `{`, `}`, `\`) aren't parsed as wildcards.
         let mut g = Vec::new();
         for c in &self.changes {
-            g.extend(
-                c.aliases
-                    .iter()
-                    .map(|a| format!("!{}/**", shared::glob_literal(a))),
-            );
+            // A mount point below an alias, let through again after it
+            // (`shared::alias_globs`): the restore stage puts `**` first.
+            let mut mps: Vec<String> = self.mount_points.clone();
+            mps.extend(std::iter::once(&c.mount).chain(&c.folded).cloned());
+            mps.sort();
+            mps.dedup();
+            g.extend(c.aliases.iter().flat_map(|a| shared::alias_globs(a, &mps)));
             g.extend(
                 c.snapshots
                     .iter()
@@ -1360,6 +1488,27 @@ pub fn edited(
 mod tests {
     use super::*;
     use crate::load::layout::sample;
+
+    /// fstab's `subvol=` names the subvolume as libmount gives it to the
+    /// kernel, its \040 a space (audit records-2); the recorded options,
+    /// which the rewritten fstab keeps (`generic_options`), stay escaped.
+    #[test]
+    fn mounted_subvolume_decodes_fstab_escapes() {
+        assert_eq!(
+            mounted_subvolume("defaults,subvol=/@VirtualBox\\040VMs", &Value::Null),
+            "@VirtualBox VMs"
+        );
+        assert_eq!(mounted_subvolume("subvol=@home", &Value::Null), "@home");
+        let e = crate::mounts::parse_fstab(
+            "UUID=x /a\\040b btrfs subvol=@a\\040b,comment=my\\040disk 0 0\n",
+        );
+        assert_eq!(e[0].file, "/a b");
+        assert_eq!(e[0].options, "subvol=@a\\040b,comment=my\\040disk");
+        assert_eq!(
+            generic_options(&e[0].options).0,
+            "comment=my\\040disk"
+        );
+    }
 
     fn eos() -> Value {
         crate::json::parse(
@@ -1648,6 +1797,112 @@ mod tests {
         );
         let edited_twice = apply(edited.clone(), &Reformat::default());
         assert_eq!(one(&edited_twice, &[("/", "xfs")]).0, "edited");
+    }
+
+    /// Audit meta-1, by --reformat's route: with the top level at /, @home
+    /// shows again at /@home, an alias left out; but where another
+    /// filesystem (the ESP here) was mounted at /@home the backup holds its
+    /// files there, so it is no alias, and one mounted below it (at
+    /// /@home/efi) is let through again after the alias's exclusion.
+    #[test]
+    fn another_filesystem_on_or_below_an_alias_is_restored() {
+        let top = eos()
+            .compact()
+            .replace("subvol=/@,noatime", "noatime");
+        let globs = |text: &str| {
+            let r = work_out(&crate::json::parse(text).unwrap(), &re(&[("/", "ext4")]));
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            (r.changes[0].aliases.clone(), r.restore_globs())
+        };
+        let (aliases, g) = globs(&top);
+        assert!(aliases.contains(&"/@home".to_string()), "{aliases:?}");
+        assert!(g.contains(&"!/@home/**".to_string()), "{g:?}");
+        assert!(g.iter().all(|x| x.starts_with('!')), "{g:?}");
+
+        let (aliases, g) = globs(&top.replace(r#""file":"/efi""#, r#""file":"/@home""#));
+        assert!(!aliases.contains(&"/@home".to_string()), "{aliases:?}");
+        assert!(!g.iter().any(|x| x.starts_with("!/@home")), "{g:?}");
+
+        let (aliases, g) = globs(&top.replace(r#""file":"/efi""#, r#""file":"/@home/efi""#));
+        assert!(aliases.contains(&"/@home".to_string()), "{aliases:?}");
+        let at = g.iter().position(|x| x == "!/@home/**").expect("the alias's exclusion");
+        assert_eq!(g[at + 1..at + 3], ["/@home/efi/**", "/@home/efi"], "{g:?}");
+        // The restore stage puts ** first for these.
+        let v = apply(
+            crate::json::parse(&top.replace(r#""file":"/efi""#, r#""file":"/@home/efi""#)).unwrap(),
+            &work_out(
+                &crate::json::parse(&top.replace(r#""file":"/efi""#, r#""file":"/@home/efi""#)).unwrap(),
+                &re(&[("/", "ext4")]),
+            ),
+        );
+        assert!(
+            v.at(&["load_reformat", "restore_globs"])
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("/@home/efi/**")))
+        );
+    }
+
+    /// Audit meta-1's plan note (VM 2a, al.1 rfx): a subvolume that lies
+    /// below a mount (@/srv/data at /srv/data, below /), where another
+    /// filesystem mounted at /srv covers it, isn't said to be "nor below a
+    /// mount": the note names the mount that covers it.  One that is below
+    /// no mount (@snapshots) keeps its wording.
+    #[test]
+    fn a_subvolume_another_mount_covers_is_said_so() {
+        let text = eos()
+            .compact()
+            .replace(
+                r#"{"id":256,"path":"<FS_TREE>/@"}"#,
+                r#"{"id":256,"path":"<FS_TREE>/@"},{"id":270,"path":"@/srv/data"}"#,
+            )
+            .replace(r#""file":"/efi""#, r#""file":"/srv""#);
+        assert!(
+            text.contains("@/srv/data") && text.contains(r#""file":"/srv""#),
+            "{text}"
+        );
+        let r = work_out(&crate::json::parse(&text).unwrap(), &re(&[("/", "ext4")]));
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        let c = &r.changes[0];
+        assert_eq!(c.unmounted, ["@/srv/data", "@snapshots"]);
+        assert_eq!(
+            c.hidden,
+            [shared::Hidden {
+                subvol: "@/srv/data".into(),
+                at: "/".into(),
+                path: "/srv/data".into(),
+                by: "/srv".into(),
+            }]
+        );
+        let texts = r.notes.texts();
+        let note = |sv: &str| {
+            texts
+                .iter()
+                .filter(|n| n.contains(&format!("subvolume {sv} ")))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            note("@/srv/data"),
+            [
+                "reformat nvme0n1p2: subvolume @/srv/data isn't mounted, and the mount at /srv covers where it lies (/srv/data, below /), so it isn't in the backup; it isn't recreated"
+            ],
+            "{:?}",
+            r.notes
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|n| n.contains("@/srv/data") && n.contains("nor below a mount"))
+        );
+        assert_eq!(
+            note("@snapshots"),
+            [
+                "reformat nvme0n1p2: subvolume @snapshots isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated"
+            ]
+        );
+        // With nothing mounted at /srv, it is a directory of /'s, as before.
+        let r = work_out(&eos(), &re(&[("/", "ext4")]));
+        assert!(r.changes[0].hidden.is_empty(), "{:?}", r.changes[0]);
     }
 
     /// openSUSE's layout: the root is snapper's snapshot 1, seen again

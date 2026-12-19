@@ -12,9 +12,9 @@
 #   - ZFS volume rpool/swap: made empty; archivers back up files, not zvols
 
 # ---- partition ----
-# c3t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
+# c3t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly, and the ESP c3t0d0s0 as the source's bytes (zeroed whole, then its non-zero runs)
 sh -c 'bko-holt write-table layout.json c3t0d0 /dev/rdsk/sdqp0 auto'
-# c4t0d0 -> /dev/sdr: the source's table, GUIDs and boot code exactly
+# c4t0d0 -> /dev/sdr: the source's table, GUIDs and boot code exactly, and the ESP c4t0d0s0 as the source's bytes (zeroed whole, then its non-zero runs)
 sh -c 'bko-holt write-table layout.json c4t0d0 /dev/rdsk/sdrp0 auto'
 
 # ---- assemble ----

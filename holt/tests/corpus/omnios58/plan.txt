@@ -11,7 +11,7 @@
 #   - boot environment omnios-r151058 (rpool/ROOT/omnios-r151058) isn't the booted one: it comes back as an empty plain dataset (only the booted BE is restored)
 
 # ---- partition ----
-# c3t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
+# c3t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly, and the ESP c3t0d0s0 as the source's bytes (zeroed whole, then its non-zero runs)
 sh -c 'bko-holt write-table layout.json c3t0d0 /dev/rdsk/sdqp0 auto'
 
 # ---- assemble ----

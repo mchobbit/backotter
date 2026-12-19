@@ -84,8 +84,9 @@ def state(root=None, known=None):
             _example(recs[s], e)
         elif e.get("ev") == "status" and s in recs:
             recs[s]["status"] = e.get("status")
-            if e.get("commit"):
-                recs[s]["commit"] = e["commit"]
+            for k in ("commit", "fixed_by", "bundle"):
+                if e.get(k):
+                    recs[s][k] = e[k]
     for s, (st, _) in (read_known() if known is None else known).items():
         if s in recs and recs[s]["status"] in ("open",):
             recs[s]["status"] = st
@@ -128,17 +129,38 @@ def seen_event(sig, raw, job, host):
                   host=host, job=job.get("job"), input=raw.get("input"), **_plant(job))
 
 
-def status_event(sig, status, note=None, commit=None):
+def status_event(sig, status, note=None, commit=None, **extra):
+    """EXTRA: fixed_by (sweep, a bundle, a fixer), bundle (cN-B)."""
     if status not in STATUSES:
         raise Og2Error(f"status {status!r} not one of {', '.join(STATUSES)}")
-    return _event("status", sig, status=status, note=note, commit=commit)
+    return _event("status", sig, status=status, note=note, commit=commit,
+                  **{k: v for k, v in extra.items() if v is not None})
 
 
-def set_status(sig, status, note=None, commit=None, root=None):
+def set_status(sig, status, note=None, commit=None, root=None, **extra):
     recs = state(root)
     if sig not in recs:
         raise Og2Error(f"no finding {sig}")
-    add([status_event(sig, status, note, commit)], root)
+    add([status_event(sig, status, note, commit, **extra)], root)
+
+
+def crate_of(rec):
+    """holt or rescue: the crate of a finding's fuzz target (its first), or None."""
+    from .sig import crate_of_target
+    for t in rec.get("targets") or ():
+        c = crate_of_target(t)
+        if c:
+            return c
+    return None
+
+
+def ck_of(rec):
+    """(CK, FILE) of a store record (None, None: no cause key: a fork or guest finding)."""
+    from .sig import cause_key, ck_file
+    if rec.get("kind") not in ("crash", "oracle", "fault", "layout", "weak-test", "ub") or rec.get("fork"):
+        return None, None
+    ck = cause_key(rec["kind"], rec.get("fields") or {})
+    return ck, ck_file(rec["kind"], rec.get("fields") or {}, ck, crate_of(rec))
 
 
 def next_sig(sig, recs):

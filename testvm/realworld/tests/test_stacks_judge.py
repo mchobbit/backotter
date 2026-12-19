@@ -385,5 +385,166 @@ class OldNewF4Test(unittest.TestCase):
         self.assertEqual(by["unexpected"], {"atime (dirs)": ["dev", "run", "var/dev/x", "devices/x"]})
 
 
+def layout(fat: dict, hostid: int, be_files: bool) -> dict:
+    """A normalized dump: a vfat ESP (FAT's geometry), a ZFS partition and pool label with
+    HOSTID, a ZFSBootMenu active BE and an inactive one (its kernels, initramfs if BE_FILES)."""
+    return {"storage": {"disks": [{"partitions": [
+                {"content": dict({"type": "vfat", "version": "FAT32"}, **fat)},
+                {"content": {"type": "zfs_member", "hostid": hostid}},
+                {"content": {"type": "ext4", "size_bytes": 1 << 30}}]}],
+            "zfs": {"pools_from_labels": [{"name": "zroot", "hostid": hostid}]}},
+            "boot": {"zfsbootmenu": {"bes": [
+                {"name": "void", "bootfs": True, "kernels": ["vmlinuz-7"], "initramfs": ["initramfs-7.img"]},
+                {"name": "void-6.18", "bootfs": False, "kernels": ["vmlinuz-6"] if be_files else [],
+                 "initramfs": ["initramfs-6.img"] if be_files else []}]}}}
+
+
+OLD_FAT = {"clusters": 130812, "heads": 64, "sectors_per_track": 32, "size_bytes": 536870912, "total_sectors": 1048576}
+SRC_FAT = {"clusters": 130811, "heads": 255, "sectors_per_track": 63, "size_bytes": 536868864, "total_sectors": 1048572}
+P0, P1 = "storage.disks.0.partitions.0.content", "storage.disks.0.partitions.1.content"
+# 20261216og1c's void-zbm-enc "dump old new" (OLD 4a669920, NEW 92e60dbd), shortened.
+OLD_NEW = [f"DIFF {P0}.{k}: {OLD_FAT[k]} -> {SRC_FAT[k]}" for k in OLD_FAT] + [
+    'DIFF boot.zfsbootmenu.bes.1.initramfs.0: "<absent>" -> "initramfs-6.img"',
+    'DIFF boot.zfsbootmenu.bes.1.kernels.0: "<absent>" -> "vmlinuz-6"',
+    f"DIFF {P1}.hostid: 1462966676 -> 12235020",
+    "DIFF storage.zfs.pools_from_labels.0.hostid: 1462966676 -> 12235020"]
+
+
+class DumpOldNewF5F6Test(unittest.TestCase):
+    """F5 and F6 (the user, 2026-12-16): "dump old new" differs on the vfat ESP's geometry
+    and size, the pools' hostid and the inactive BE's kernels and initramfs; intended where
+    NEW has the source's value ("dump src new" has no DIFF there), anything else a FAIL."""
+
+    def setUp(self):
+        self.old = layout(OLD_FAT, 1462966676, False)
+        self.new = layout(SRC_FAT, 12235020, True)
+
+    def sort(self, lines, src_new=()):
+        return sj.sort_dump_old_new(list(lines), list(src_new) if src_new is not None else None, self.old, self.new)
+
+    def test_all_intended(self):
+        meant, rest = self.sort(OLD_NEW)
+        self.assertEqual(rest, [])
+        whys = [w for _, w in meant]
+        self.assertEqual(sum(w.startswith("F5") for w in whys), 5)
+        self.assertEqual(sum(w.startswith("F6") for w in whys), 4)
+
+    def test_pre_existing_elsewhere_does_not_matter(self):
+        src_new = ['DIFF storage.zfs.pools_from_labels.0.top_level_vdevs.0.path: "/dev/vda2" -> "/dev/nvme0n1p2"',
+                   'DIFF storage.disks.0.partitions.1.content.pool_state: "active" -> "exported"']
+        self.assertEqual(self.sort(OLD_NEW, src_new)[1], [])
+
+    def test_new_not_as_the_source(self):
+        for ln in OLD_NEW:
+            p = sj.diff_path(ln)
+            meant, rest = self.sort([ln], [f"DIFF {p}: 1 -> 2"])
+            self.assertEqual((meant, rest), ([], [ln]), ln)
+        # A DIFF above the path (the whole content) or below it counts as well.
+        self.assertEqual(self.sort([OLD_NEW[0]], [f"DIFF {P0}: {{}} -> {{}}"])[1], [OLD_NEW[0]])
+        ln = OLD_NEW[5]
+        self.assertEqual(self.sort([ln], ["DIFF boot.zfsbootmenu.bes.1.initramfs.0.x: 1 -> 2"])[1], [ln])
+
+    def test_no_src_new_dump(self):
+        self.assertEqual(self.sort(OLD_NEW, None), ([], OLD_NEW))
+
+    def test_geometry_of_a_filesystem_not_vfat(self):
+        ln = "DIFF storage.disks.0.partitions.2.content.size_bytes: 1073741824 -> 1073741823"
+        self.assertEqual(self.sort([ln])[1], [ln])
+
+    def test_other_vfat_fields(self):
+        for k in ("uuid", "fat_bits", "sectors_per_cluster", "label", "hidden_sectors"):
+            ln = f"DIFF {P0}.{k}: 1 -> 2"
+            self.assertEqual(self.sort([ln])[1], [ln], k)
+
+    def test_be_files_other_ways(self):
+        for ln in ('DIFF boot.zfsbootmenu.bes.1.kernels.0: "vmlinuz-6" -> "<absent>"',
+                   'DIFF boot.zfsbootmenu.bes.1.kernels.0: "vmlinuz-5" -> "vmlinuz-6"',
+                   'DIFF boot.zfsbootmenu.bes.0.kernels.0: "<absent>" -> "vmlinuz-7"',
+                   'DIFF boot.zfsbootmenu.bes.1.commandline: "<absent>" -> "x"'):
+            self.assertEqual(self.sort([ln])[1], [ln], ln)
+
+    def test_other_hostid_or_zfs_fields(self):
+        for ln in (f"DIFF {P1}.guid: 1 -> 2", "DIFF storage.zfs.pools_from_labels.0.name: \"a\" -> \"b\"",
+                   "DIFF host.hostid: 1 -> 2"):
+            self.assertEqual(self.sort([ln])[1], [ln], ln)
+
+    def test_dump_at(self):
+        self.assertEqual(sj.dump_at(self.new, f"{P0}.type"), "vfat")
+        self.assertEqual(sj.dump_at(self.new, "boot.zfsbootmenu.bes.1.kernels.0"), "vmlinuz-6")
+        self.assertIsNone(sj.dump_at(self.new, "storage.disks.3"))
+        self.assertIsNone(sj.dump_at(self.new, "storage.disks.x"))
+
+
+class OldBackupExtraTest(unittest.TestCase):
+    """--backup-by-each: OLD's backup (GUEST-oldbk) isn't held to the D9 kinds only NEW's
+    bko-holt mounts (F6's zfs_be); NEW's is, and so are STACKS's other kinds."""
+    STACKS = (("void-zbm-enc", ("zfs_be",)), ("ubuntu26-raid", ("esp_copy",)), ("fedora44", ()),
+              ("x", ("esp_copy", "zfs_be")))
+
+    def test_new_keeps_every_kind(self):
+        for g, want in self.STACKS:
+            self.assertEqual(sj.want_extra(self.STACKS, g, "new"), want)
+
+    def test_old_without_zfs_be(self):
+        self.assertEqual(sj.want_extra(self.STACKS, "void-zbm-enc", "old"), ())
+        self.assertEqual(sj.want_extra(self.STACKS, "x", "old"), ("esp_copy",))
+        self.assertEqual(sj.want_extra(self.STACKS, "ubuntu26-raid", "old"), ("esp_copy",))
+        self.assertEqual(sj.want_extra(self.STACKS, "unknown", "old"), ())
+
+    def test_stick_backup_qemu_still_expects_zfs_be(self):
+        sbq = sj.load("sbq_t", sj.SBQ)
+        self.assertEqual(dict(sbq.STACKS)["void-zbm-enc"], ("zfs_be",))
+        self.assertEqual(sj.want_extra(sbq.STACKS, "void-zbm-enc", "new"), ("zfs_be",))
+
+
+class BootEnvTest(unittest.TestCase):
+    """Every judge stick boots GRUB's serial-console BackOtter menu by itself: boot.env on
+    its config partition (20261217f6: a release image waited at "Restore this PC")."""
+    STICK = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "stick")
+
+    def test_the_block_is_boot_tests(self):
+        bt = sj.load("boot_test_sj", os.path.join(self.STICK, "boot-test.py"))
+        self.assertEqual(sj.grub_env_block(sj.BOOT_ENV), bt.grub_env_block(sj.BOOT_ENV))
+        b = sj.grub_env_block(sj.BOOT_ENV)
+        self.assertEqual(len(b), 1024)
+        self.assertTrue(b.startswith(b"# GRUB Environment Block\nbko_default=advanced>more>bko-rescue-serial\n"
+                                     b"bko_timeout=1\n#"))
+
+    def test_the_entry_is_the_serial_rescue_one_on_every_menu(self):
+        # Today's menu takes the old path as an alias of its serial rescue entry, which
+        # boot-test.py's boot-env job checks (ImgTest2's uefi-boot-env, bios-boot-env).
+        bt = sj.load("boot_test_sj", os.path.join(self.STICK, "boot-test.py"))
+        self.assertEqual(bt.BOOT_ENV_ALIASES[sj.BOOT_ENV["bko_default"]], "other>bko-rescue-serial")
+        self.assertIn("other>bko-rescue-serial", bt.HARMLESS)
+        with open(os.path.join(self.STICK, "make-img.sh")) as f:
+            src = f.read()
+        self.assertIn("'^advanced>more>(bko-rescue-serial|", src)
+        self.assertTrue(sj.BOOT_ENV["bko_timeout"].isdigit())
+
+    @unittest.skipUnless(all(shutil.which(t) or os.path.exists(f"/sbin/{t}") for t in ("sfdisk", "mformat", "mmd",
+                                                                                        "mcopy", "mtype")),
+                         "sfdisk and mtools")
+    def test_put_boot_env(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        raw = os.path.join(d, "stick.raw")
+        with open(raw, "wb") as f:
+            f.truncate(40 << 20)
+        sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
+        subprocess.run([sfdisk, "-q", raw], input="label: gpt\n2048,4096\n6144,4096\n10240,32768\n", text=True,
+                       check=True, capture_output=True)
+        env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+        part = f"{raw}@@{10240 * 512}"
+        subprocess.run(["mformat", "-i", part, "-T", "32768", "-v", "BACKOTTER", "::"], check=True,
+                       capture_output=True, env=env)
+        subprocess.run(["mmd", "-i", part, "::/backotter"], check=True, capture_output=True, env=env)
+        sj.put_boot_env(raw)
+        sj.put_boot_env(raw)            # again: overwritten, not refused
+        got = subprocess.run(["mtype", "-i", part, "::/backotter/boot.env"], check=True, capture_output=True,
+                             env=env).stdout
+        self.assertEqual(got, sj.grub_env_block(sj.BOOT_ENV))
+        self.assertEqual(sorted(os.listdir(d)), ["stick.raw"])
+
+
 if __name__ == "__main__":
     unittest.main()

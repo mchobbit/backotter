@@ -1,0 +1,23 @@
+--- a/holt/src/load/exec.rs
++++ b/holt/src/load/exec.rs
+@@ -99,6 +99,8 @@
+     let feeder = feed(c, &mut child);
+     let read = |p: Option<Box<dyn Read + Send>>| {
+         std::thread::spawn(move || {
++            // OG2-PLANT: both pipe readers bump one counter with no synchronisation (TSan finds it)
++            unsafe { *OG2_PLANT_READS.0.get() += 1 };
+             let mut b = Vec::new();
+             if let Some(mut p) = p {
+                 let _ = p.read_to_end(&mut b);
+@@ -406,6 +408,11 @@
+     }
+ }
+ 
++// OG2-PLANT: a static counter in an UnsafeCell wrapper that claims Sync (a data race).
++struct Og2PlantRacy(std::cell::UnsafeCell<u64>);
++unsafe impl Sync for Og2PlantRacy {}
++static OG2_PLANT_READS: Og2PlantRacy = Og2PlantRacy(std::cell::UnsafeCell::new(0));
++
+ /// One line of a child's output, from its standard output (false) or
+ /// error (true); None at the end of that stream.
+ type Piece = (bool, Option<Vec<u8>>);

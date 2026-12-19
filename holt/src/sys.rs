@@ -400,6 +400,24 @@ pub struct SourceChroot {
     /// the dump lists each in boot.esps and `backup_sources` at that path,
     /// reading it on its own mount.
     pub tree_esps: Vec<TreeEsp>,
+    /// The inactive ZFS boot environments' datasets the opener mounted
+    /// read-only on the stick for the backup, which puts each under
+    /// `crate::zfs_be::BE_DIR` (F6, the user 2026-12-16): the dump takes
+    /// them for unmounted, as the running system has them, and lists each
+    /// BE as a backup source at its path (`crate::zfs_be`).
+    pub tree_bes: Vec<TreeBe>,
+}
+
+/// A dataset of an inactive ZFS boot environment of the opened source: its
+/// name, its path in the backup (/run/bko-be/NAME[/...], the path the dump's
+/// backup source for it has), the options the opener mounted it with, and
+/// where it is mounted on the stick, outside the tree (`at`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeBe {
+    pub dataset: String,
+    pub path: String,
+    pub options: String,
+    pub at: String,
 }
 
 /// An ESP of the opened source that the installed system never mounts:

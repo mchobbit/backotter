@@ -7,8 +7,10 @@ passes them in; nothing here reaches a host.
                              as BackShot2Alpine (200 tier 1 each, its 30 tier 2
                              shared, 1,000 tier 0)
   skipped(table, missing)    the SKIPPED list: every source sources.py classes
-                             as skipped, with its piece; every built source no
-                             host of the run holds ("missing"); tier 3 (A8)
+                             as skipped, with its piece; the tiers 1 and 2 of
+                             each tier-0-only one ("tiers": "1-2"; its tier 0
+                             runs); every built source no host of the run holds
+                             ("missing"); tier 3 (A8)
   groups(skipped)            that list by piece, in PIECES' order
   best(skipped)              the verdict a run can give at best
   tally(rows)                {(source, tier): {verdict: n}}, one row a case
@@ -70,11 +72,13 @@ CASE_RE = re.compile(r"^(.+)-([0-9a-f]{16})$")
 PLAN_RE = re.compile(r"(?:^|/)(?:pick-(.+)-t([12])\.txt:[12] (\S+)|sweep-(.+)\.txt:(\S+))$")
 
 
-def counts(sources, tier2_of, alpine=()):
+def counts(sources, tier2_of, alpine=(), tier0_only=()):
     """{source: (tier 0, tier 1, tier 2)} for an All run of SOURCES: T0 a source, tier 1
     T1_ALPINE for ALPINE's and T1 for the rest, tier 2 TIER2_OF(source, sources) (bs2's:
-    Alpine's 30 shared by its UEFI sources, 5 a UEFI source, none for a BIOS one)."""
-    return {s: (T0, T1_ALPINE if s in alpine else T1, tier2_of(s, sources)) for s in sources}
+    Alpine's 30 shared by its UEFI sources, 5 a UEFI source, none for a BIOS one); a
+    TIER0_ONLY source's T0 and none at tiers 1 and 2 (they are SKIPPED: skipped())."""
+    return {s: (T0, 0, 0) if s in tier0_only else (T0, T1_ALPINE if s in alpine else T1, tier2_of(s, sources))
+            for s in sources}
 
 
 def skipped(table, missing=None, tier3=True):
@@ -83,28 +87,38 @@ def skipped(table, missing=None, tier3=True):
     source" never listed), MISSING ({name: why}: built, but no host of the run holds it),
     and tier 3 (A8) when TIER3."""
     out = [{"name": n, "piece": c.piece, "why": c.why} for n, c in table.items()
-           if not c.built and c.piece is not None]
+           if not c.built and not getattr(c, "tier0", False) and c.piece is not None]
+    # A tier-0-only source (sources.py "tier0"): its tier 0 runs; its tiers 1 and 2 are SKIPPED.
+    out += [{"name": n, "piece": c.piece, "why": c.why, "tiers": "1-2"} for n, c in table.items()
+            if getattr(c, "tier0", False) and n not in (missing or {})]
     out += [{"name": n, "piece": "missing", "why": f"not on any host in this run ({w})"}
             for n, w in (missing or {}).items()]
     if tier3:
         out.append(dict(TIER3))
     order = {p: i for i, p in enumerate(PIECES)}
-    return sorted(out, key=lambda x: (order.get(x["piece"], len(order)), x["name"] != "tier 3", x["name"]))
+    return sorted(out, key=lambda x: (order.get(x["piece"], len(order)), "tiers" in x, x["name"] != "tier 3", x["name"]))
 
 
 def groups(sk):
-    """[(piece, [entry...])] of SK (skipped()'s list), in PIECES' order."""
+    """[(piece, [entry...])] of SK (skipped()'s list), in PIECES' order: a piece's skipped
+    sources, then (a group of its own) its tier-0-only sources' tiers 1 and 2."""
     out = []
     for x in sk:
-        if not out or out[-1][0] != x["piece"]:
+        if not out or out[-1][0] != x["piece"] or ("tiers" in out[-1][1][0]) != ("tiers" in x):
             out.append((x["piece"], []))
         out[-1][1].append(x)
     return out
 
 
 def sources_skipped(sk):
-    """How many sources SK names (tier 3 is a tier, not a source)."""
-    return sum(1 for x in sk if x["name"] != "tier 3")
+    """How many sources SK names (tier 3 is a tier, not a source; a tier-0-only source's
+    tiers 1 and 2 are tiers_skipped()'s)."""
+    return sum(1 for x in sk if x["name"] != "tier 3" and "tiers" not in x)
+
+
+def tiers_skipped(sk):
+    """How many sources run tier 0 only, their tiers 1 and 2 SKIPPED."""
+    return sum(1 for x in sk if "tiers" in x)
 
 
 def best(sk):
@@ -113,9 +127,12 @@ def best(sk):
         return "PASS"
     n = sources_skipped(sk)
     by = ", ".join(f"{p} {sum(1 for x in xs if x['name'] != 'tier 3')}" for p, xs in groups(sk)
-                   if any(x["name"] != "tier 3" for x in xs))
+                   if any(x["name"] != "tier 3" and "tiers" not in x for x in xs))
+    t = tiers_skipped(sk)
+    tby = ", ".join(f"{p} {len(xs)}" for p, xs in groups(sk) if "tiers" in xs[0])
     t3 = any(x["name"] == "tier 3" for x in sk)
     return (f"PARTIAL PASS at best ({n} sources SKIPPED" + (f": {by}" if by else "") +
+            (f"; tiers 1 and 2 of {t} tier-0-only sources SKIPPED: {tby}" if t else "") +
             ("; tier 3 SKIPPED" if t3 else "") + ")")
 
 
@@ -124,6 +141,12 @@ def skipped_words(sk, width=100):
     lines = []
     for p, xs in groups(sk):
         names = [x["name"] for x in xs]
+        if "tiers" in xs[0]:
+            # (Each why is "FAMILY: what is missing"; the missing driver once per text.)
+            lines.append(f"SKIPPED ({p}: {PIECES.get(p, p)}, tiers 1 and 2; their tier 0 runs): {len(xs)}: "
+                         + ", ".join(names))
+            lines += [f"  ({w[:width * 2]})" for w in dict.fromkeys(x["why"].split(": ", 1)[-1] for x in xs)]
+            continue
         head = f"SKIPPED ({p}: {PIECES.get(p, p)}): "
         whys = {x["why"] for x in xs}
         if p in ("A3", "A4", "A5", "A6") or len(whys) == 1 and len(xs) > 1:

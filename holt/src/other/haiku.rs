@@ -495,4 +495,223 @@ mod tests {
             assert_eq!(m("1", "size_bytes"), None);
         }
     }
+
+    /// Audit other-6: an unmounted ESP too big to keep (over `ESP_IMAGE_MAX`
+    /// of files, or over 4 GiB) is said, by the dump or by load's plan,
+    /// which otherwise formats it empty and reports success.
+    #[test]
+    fn an_esp_too_big_to_image_is_said() {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+        use crate::parttable::build::mbr_entry;
+        let os = crate::osrel::parse("ID=haiku\n");
+        let mut silent = Vec::new();
+        // 70 MiB, every sector in use; and 5 GiB, sparse but for its FAT.
+        for (sectors, filled) in [(143_360u32, true), (10_485_760, false)] {
+            let fat = crate::probe::fat::sample::fat32(sectors, 0x1a2b_3c4d, "EFI");
+            let end = 4096 * 512 + fat.len();
+            let mut img = vec![
+                0u8;
+                if filled {
+                    (4096 + sectors) as usize * 512
+                } else {
+                    end
+                }
+            ];
+            mbr_entry(&mut img[..512], 0, 0x80, 0xeb, 2048, 2048);
+            mbr_entry(&mut img[..512], 1, 0, 0xef, 4096, sectors);
+            img[510] = 0x55;
+            img[511] = 0xaa;
+            let bfs = crate::probe::bfs::sample::image("Haiku");
+            img[2048 * 512..2048 * 512 + bfs.len()].copy_from_slice(&bfs);
+            img[4096 * 512..end].copy_from_slice(&fat);
+            img[end..].fill(0xa5);
+            let t = crate::testutil::Tree::new("haiku-big-esp");
+            t.file("/dev/disk/scsi/2/0/0/raw", img);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(t.p("/dev/disk/scsi/2/0/0/raw"))
+                .unwrap()
+                .set_len(u64::from(4096 + sectors) * 512)
+                .unwrap();
+            let df = "Volume\n Type Total Free Flags Used% Device\n/boot\n bfs 1.0 MiB 0.5 MiB QAM-P-W 50% /dev/disk/scsi/2/0/0/0\n";
+            let boot = "   Mounted at: /boot\n   Block Size:    2.0 KiB (2048 byte)\n Total Blocks:    1.0 MiB (512 blocks)\n  Free Blocks:    0.5 MiB (256 blocks)\n";
+            let sys = Sys::new(
+                t.root(),
+                Box::new(
+                    crate::sys::FakeRunner::default()
+                        .with("df", df)
+                        .with("df /boot", boot),
+                ),
+                true,
+            );
+            let v = report(&sys, Family::Haiku, Some(&os), "2026-12-14T00:00:00Z");
+            let esp = v.at(&["storage", "disks", "0", "partitions", "1"]).unwrap();
+            // The fixture: a FAT ESP, mounted nowhere.
+            assert_eq!(
+                esp.at(&["content", "type"]).and_then(Value::as_str),
+                Some("vfat")
+            );
+            assert_eq!(
+                esp.get("mounted_at"),
+                Some(&Value::from(Vec::<String>::new()))
+            );
+            let l = Layout::from_json(v.clone()).unwrap();
+            let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+                unreachable!()
+            };
+            let b = commands::build(
+                &l,
+                &o,
+                &Mapping {
+                    pairs: vec![(l.disks[0].name.clone(), "sdq".into())],
+                    ..Mapping::default()
+                },
+            );
+            let warnings: Vec<String> = v
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|w| w.as_str().map(str::to_string))
+                .collect();
+            let said = warnings.iter().chain(&b.problems).any(|w| {
+                w.contains("ESP") || w.contains("scsi_2_0_0_1") || w.contains("/scsi/2/0/0/1")
+            });
+            if esp.get("esp_image").is_none() && !said {
+                let format: Vec<String> = b
+                    .stage(Stage::Format)
+                    .iter()
+                    .filter(|c| !c.is_note() && c.argv.join(" ").contains("/sdq/1"))
+                    .map(|c| c.argv.join(" "))
+                    .collect();
+                silent.push(format!(
+                    "{} MiB ESP: esp_image_too_big {:?}, dump warnings {warnings:?}, plan problems {:?}, notes {:?}, format {format:?}",
+                    sectors / 2048,
+                    esp.get("esp_image_too_big"),
+                    b.problems,
+                    b.notes
+                ));
+            }
+        }
+        assert!(silent.is_empty(), "{silent:#?}");
+    }
+
+    /// Haiku's lsindex for a boot volume with BFS's own indices and, after
+    /// them, `ADDED`: (mkindex's type word, lsindex's, the name).  Any other
+    /// program is `0`'s.
+    struct Indices(crate::sys::FakeRunner);
+
+    const ADDED: [(&str, &str, &str); 3] = [
+        ("string", "Text", "MAIL:from"),
+        ("string", "Text", "META:name"),
+        ("int", "Int-32", "PROJECT:number"),
+    ];
+
+    impl crate::sys::Runner for Indices {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            if prog.rsplit('/').next() != Some("lsindex") {
+                return self.0.run(prog, args);
+            }
+            let has = |a: &str, b: &str| args.contains(&a) || args.contains(&b);
+            // src/bin/lsindex.cpp's listings: --mkindex, -l, or the names.
+            Some(
+                [
+                    ("string", "Text", "BEOS:APP_SIG"),
+                    ("llong", "Int-64", "last_modified"),
+                    ("string", "Text", "name"),
+                    ("llong", "Int-64", "size"),
+                ]
+                .iter()
+                .chain(&ADDED)
+                .map(|(word, ty, name)| {
+                    if args.contains(&"--mkindex") {
+                        format!("mkindex -t {word} '{name}'\n")
+                    } else if has("-l", "--long") {
+                        format!("{ty:>16}  11/08/2026 02:00 PM  {:>8} {name}\n", 2048)
+                    } else {
+                        format!("{name}\n")
+                    }
+                })
+                .collect(),
+            )
+        }
+    }
+
+    /// Audit r2bsd-6: the indices added to a BFS volume (mail's, People's,
+    /// the user's own `mkindex`) are on the restored one: without them a
+    /// query on those attributes finds nothing.
+    #[test]
+    fn audit_r2bsd_6_bfs_indices_are_made_again() {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+        use crate::parttable::build::mbr_entry;
+        let mut img = vec![0u8; 8192 * 512];
+        mbr_entry(&mut img[..512], 0, 0x80, 0xeb, 2048, 4096);
+        let bfs = crate::probe::bfs::sample::image("Haiku");
+        img[2048 * 512..2048 * 512 + bfs.len()].copy_from_slice(&bfs);
+        let t = crate::testutil::Tree::new("haiku-indices");
+        t.file("/dev/disk/scsi/2/0/0/raw", img);
+        let df = "Volume\n Type Total Free Flags Used% Device\n/boot\n bfs 1.0 MiB 0.5 MiB QAM-P-W 50% /dev/disk/scsi/2/0/0/0\n";
+        let boot = "   Mounted at: /boot\n   Block Size:    2.0 KiB (2048 byte)\n Total Blocks:    1.0 MiB (512 blocks)\n  Free Blocks:    0.5 MiB (256 blocks)\n";
+        let sys = Sys::new(
+            t.root(),
+            Box::new(Indices(
+                crate::sys::FakeRunner::default()
+                    .with("df", df)
+                    .with("df /boot", boot),
+            )),
+            true,
+        );
+        let os = crate::osrel::parse("ID=haiku\n");
+        let v = report(&sys, Family::Haiku, Some(&os), "2026-12-14T00:00:00Z");
+        let l = Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs: vec![("scsi_2_0_0".into(), "scsi_3_0_0".into())],
+                ..Mapping::default()
+            },
+        );
+        let steps: Vec<String> = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+            Stage::Boot,
+        ]
+        .iter()
+        .flat_map(|&s| b.stage(s))
+        .filter(|c| !c.is_note())
+        .map(|c| match &c.stdin {
+            Some(text) => format!("{} {text}", c.argv.join(" ")),
+            None => c.argv.join(" "),
+        })
+        .collect();
+        // The fixture: the boot volume is made and mounted, with no problem.
+        assert_eq!(b.problems, Vec::<String>::new());
+        assert!(
+            steps.iter().any(|s| s.starts_with("mkfs -t bfs ")),
+            "{steps:#?}"
+        );
+        let lost: Vec<&str> = ADDED
+            .iter()
+            .map(|a| a.2)
+            .filter(|name| {
+                !steps
+                    .iter()
+                    .any(|s| s.contains("mkindex") && s.contains(name))
+            })
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "the source's indices {lost:?} are not made on the restored volume: in the dump: {}, warnings {:?}, notes {:?}, {steps:#?}",
+            lost.iter().any(|n| v.compact().contains(n)),
+            v.get("warnings"),
+            b.notes
+        );
+    }
 }

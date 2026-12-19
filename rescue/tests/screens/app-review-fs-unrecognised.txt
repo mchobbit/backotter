@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+                                                                                
+  ┌──────────────────────────── Come back empty? ────────────────────────────┐  
+  │                                                                          │  
+  │ sda4 (reiserfs, mounted at /srv/old) holds something bko-holt doesn't    │  
+  │ recognise, so none of its files are in the backup.  Nothing can give     │  
+  │ them back from there.                                                    │  
+  │                                                                          │  
+  │ If you go on, sda4 comes back EMPTY and is not mounted: what it holds    │  
+  │ now is erased if its disk is restored here, and what the backup has      │  
+  │ under /srv/old is restored into the filesystem above it.  The restored   │  
+  │ system's fstab still names it: make its filesystem, or take that line    │  
+  │ out, before you start the restored system.                               │  
+  │                                                                          │  
+  │ Let sda4 come back empty?                                                │  
+  │                                                                          │  
+  │                        < Yes, empty >    <  No  >                        │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddddddddddddddddddDDDDDDDDdddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+                                                                                
+  +---------------------------- Come back empty? ----------------------------+  
+  |                                                                          |  
+  | sda4 (reiserfs, mounted at /srv/old) holds something bko-holt doesn't    |  
+  | recognise, so none of its files are in the backup.  Nothing can give     |  
+  | them back from there.                                                    |  
+  |                                                                          |  
+  | If you go on, sda4 comes back EMPTY and is not mounted: what it holds    |  
+  | now is erased if its disk is restored here, and what the backup has      |  
+  | under /srv/old is restored into the filesystem above it.  The restored   |  
+  | system's fstab still names it: make its filesystem, or take that line    |  
+  | out, before you start the restored system.                               |  
+  |                                                                          |  
+  | Let sda4 come back empty?                                                |  
+  |                                                                          |  
+  |                        < Yes, empty >    <  No  >                        |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           

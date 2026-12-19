@@ -92,6 +92,7 @@ codes! {
         RepoHasPassword => "repo_has_password",
         EraseRequired => "erase_required",
         RemakeAfterRestore => "remake_after_restore",
+        TreeNotTargets => "tree_not_targets",
         OpenRefused => "open_refused",
         KeyLost => "key_lost",
         PlanChanged => "plan_changed",
@@ -106,6 +107,9 @@ codes! {
         ReformatRefused => "reformat_refused",
         LvUnread => "lv_unread",
         FsUnrecognised => "fs_unrecognised",
+        OnlyCopy => "only_copy",
+        ZfsStalePool => "zfs_stale_pool",
+        DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
@@ -133,6 +137,7 @@ codes! {
         RawImagesUnchecked => "raw_images_unchecked",
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
+        NotRestored => "not_restored",
         Other => "other",
     }
 }
@@ -260,6 +265,7 @@ pub const REFORMAT_REASONS: &[&str] = &[
     "not_linux",
     "own_tools",
     "grub_reads",
+    "refind_reads",
     "not_convertible",
     "same_type",
     "multi_device",

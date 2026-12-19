@@ -1397,6 +1397,134 @@ mod tests {
             "partition 1: a bad GUID"
         );
     }
+
+    // ---- Audit 2026-12-14, integer math and sizes (r2numbers) --------------
+
+    /// The layout of a 16 MiB GPT disk wd0 (SS-byte sectors) whose one
+    /// partition, at 1 MiB, is an unmounted ESP holding ESP: its `esp_image`
+    /// is what a dump keeps of that disk (`other::esp_image`).  With the
+    /// ESP's byte offset and the disk's size.
+    fn imaged_esp(ss: u64, esp: &[u8]) -> (Value, usize, usize) {
+        let (at, size) = (1usize << 20, 16usize << 20);
+        let mut src = vec![0u8; size];
+        src[at..at + esp.len()].copy_from_slice(esp);
+        let found = crate::other::Found {
+            name: "dk0".into(),
+            number: 1,
+            start: at as u64,
+            size: esp.len() as u64,
+            json: crate::json::Obj::new().set("type", crate::parttable::ESP),
+            contents: Vec::new(),
+        };
+        let mut extra = crate::json::Obj::new();
+        crate::other::esp_image(&MemSource(src), &found, &[], &mut extra);
+        let chunks = extra
+            .0
+            .into_iter()
+            .find(|(k, _)| k == "esp_image")
+            .unwrap()
+            .1;
+        let mut d = crate::json::parse(&format!(
+            r#"{{"name": "wd0", "size_bytes": {size}, "partition_table": {{"type": "gpt", "sector_size": {ss}, "disk_guid": "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f9"}},
+              "partitions": [{{"number": 1, "start_lba": {}, "sectors": {}, "size_bytes": {}, "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "uuid": "11111111-2222-4333-8444-555555555555"}}]}}"#,
+            at as u64 / ss,
+            esp.len() as u64 / ss,
+            esp.len()
+        ))
+        .unwrap();
+        d.at_mut(&["partitions", "0"])
+            .unwrap()
+            .put("esp_image", chunks);
+        (d, at, size)
+    }
+
+    /// Audit r2numbers-1: an imaged ESP is to come back byte for byte
+    /// (`esp_image`: "write back as they were"), also on a used disk, the
+    /// source's own after a bad upgrade say.  The dump keeps the non-zero
+    /// sectors, so what was zero on the source must be made zero again:
+    /// neither `--erase` (the disk's first MiB, or its signatures) nor a
+    /// format stage does it.
+    #[test]
+    fn audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk() {
+        // 2 MiB: a boot sector, a zero sector, a FAT sector, a zeroed rest
+        // of the FAT, and at 1 MiB a loader with a zero-filled stretch.
+        let mut esp = vec![0u8; 4096 * 512];
+        esp[..512].fill(0x11);
+        esp[2 * 512..3 * 512].fill(0xf8);
+        esp[2048 * 512..2056 * 512].fill(0x22);
+        esp[2064 * 512..2072 * 512].fill(0x33);
+        let (d, at, size) = imaged_esp(512, &esp);
+        let t = crate::testutil::TempDir::new("audit-r2numbers1");
+        let layout = t.path().join("l.json");
+        let dev = t.path().join("dev");
+        std::fs::write(
+            &layout,
+            format!(r#"{{"storage": {{"disks": [{}]}}}}"#, d.compact()),
+        )
+        .unwrap();
+        // write-table as load runs it, onto a device that held OLD bytes:
+        // the ESP's 512-byte sectors that aren't the source's after it.
+        let restored_onto = |old: u8| -> Vec<usize> {
+            std::fs::write(&dev, vec![old; size]).unwrap();
+            let args = [
+                layout.display().to_string(),
+                "wd0".into(),
+                dev.display().to_string(),
+                size.to_string(),
+            ];
+            assert_eq!(main(&args), 0);
+            let img = std::fs::read(&dev).unwrap();
+            esp.chunks(512)
+                .zip(img[at..at + esp.len()].chunks(512))
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        // Control: a blank disk.
+        assert_eq!(restored_onto(0), Vec::<usize>::new());
+        let wrong = restored_onto(0xaa);
+        assert!(
+            wrong.is_empty(),
+            "{} of the ESP's 4096 sectors keep the used disk's bytes (all of them zero on the source: {}): sector 1 {}, the loader's zero stretch (2056..2064) {}",
+            wrong.len(),
+            wrong
+                .iter()
+                .all(|&i| crate::bytes::is_zero(&esp[i * 512..(i + 1) * 512])),
+            wrong.contains(&1),
+            (2056..2064).all(|i| wrong.contains(&i)),
+        );
+    }
+
+    /// Audit r2numbers-4: NetBSD's and OpenBSD's raw disk devices, which
+    /// write-table writes, take only whole sectors (EINVAL else), and
+    /// OpenBSD's only ones that start on a sector too.  On a 4Kn disk an
+    /// imaged ESP's writes must be so, as the table's are: a FAT's boot
+    /// sector and first FAT sector are zero past byte 512.
+    #[test]
+    fn audit_r2numbers4_a_4kn_esp_image_is_written_in_whole_sectors() {
+        const SS: usize = 4096;
+        let mut esp = vec![0u8; 512 * SS];
+        esp[..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
+        esp[11..13].copy_from_slice(&(SS as u16).to_le_bytes());
+        esp[510..512].copy_from_slice(&[0x55, 0xaa]);
+        esp[SS..SS + 4].copy_from_slice(&[0xf8, 0xff, 0xff, 0x0f]);
+        // A file's sector whose data starts 512 bytes in.
+        esp[3 * SS + 512..3 * SS + 1024].fill(0x22);
+        let (d, at, size) = imaged_esp(SS as u64, &esp);
+        let writes = plan(&d, size as u64).unwrap();
+        // Control: the writes make the source's ESP (on a blank disk).
+        assert_eq!(&apply(&writes, size)[at..at + esp.len()], &esp[..]);
+        let bad: Vec<(u64, usize)> = writes
+            .iter()
+            .filter(|(off, b)| off % SS as u64 != 0 || b.len() % SS != 0)
+            .map(|(off, b)| (*off, b.len()))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "writes (offset, length) that a 4096-byte-sector raw device refuses (the ESP is at {at}): {bad:?}"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -538,7 +538,16 @@ fn whole_disk_fs_loop_zram() {
     assert!(other[0].get("content").unwrap().is_null());
     assert!(other[1].get("content").unwrap().is_null());
     assert_eq!(s(&other[2], &["content", "type"]), "swap");
-    assert!(arr(&v, &["warnings"]).is_empty());
+    // sdc's XFS is mounted nowhere: no backup has its files, and a restore
+    // makes it anew, empty (audit r2stacks-3).  Nothing else is said.
+    let w = arr(&v, &["warnings"]);
+    assert!(
+        w.len() == 1
+            && w[0].as_str().is_some_and(|w| w
+                .starts_with("sdc holds xfs \"bulk\" that nothing had mounted")
+                && w.contains("and a restore makes it anew, empty;")),
+        "{w:?}"
+    );
     let sw = arr(&v, &["storage", "swaps"]);
     assert_eq!(s(&sw[0], &["device"]), "zram0");
     assert!(sw[1].get("device").unwrap().is_null());

@@ -64,6 +64,7 @@ pub mod truenas;
 pub mod ugrd;
 pub mod umounttree;
 pub mod unflag;
+pub(crate) mod unbacked;
 pub(crate) mod unlisted;
 pub(crate) mod unrecognised;
 pub mod writetable;
@@ -239,7 +240,10 @@ pub struct Options {
     /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
     /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
     /// device with nothing recognised on it may be left empty and unmounted
-    /// (load/unrecognised.rs).
+    /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
+    /// whose only copy a target holds may be made anew, empty
+    /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
+    /// pool's device a target holds may be erased (`stale_pool_problems`).
     pub accept_empty: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
@@ -452,7 +456,14 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a partition, volume or disk (sda3, sd0d, vg/data) that
                     the system mounts and that bko-holt recognised nothing on
                     (GEFS, ReiserFS) gets no filesystem and isn't mounted,
-                    rather than being a problem.  Not /
+                    rather than being a problem.  Not /.  Or a filesystem
+                    mounted nowhere when the dump was made, so not in the
+                    backup, whose only copy a target holds now (the
+                    source's own disk): made anew, empty, rather than being
+                    a problem.  Or a device of an exported ZFS pool with an
+                    imported pool's name but another GUID (not in the
+                    backup) whose label a target this run wipes holds now:
+                    erased with the rest, rather than being a problem
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -496,12 +507,14 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     layout's other pools and the disks they're on are left
                     untouched, and a target holding one is refused
   --leave-out-disk SRC
-                    SteamOS: the source disk SRC (a disk in the layout, not
-                    one attached here), which isn't the system's (a Steam
-                    Deck's SD card) and whose files aren't in the backup,
-                    gets no target and isn't made; a target that is that
-                    disk is refused.  Without it, a layout with such a disk
-                    is a problem; give every stage the same
+                    a backup that is the system's own tree (SteamOS, KDE
+                    Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core): the
+                    source disk SRC (a disk in the layout, not one attached
+                    here), which holds none of that tree (a Steam Deck's SD
+                    card, a data disk) and whose files aren't in the
+                    backup, gets no target and isn't made; a target that is
+                    that disk is refused.  Without it, a layout with such a
+                    disk is a problem; give every stage the same
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1

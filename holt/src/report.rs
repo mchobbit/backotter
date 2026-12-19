@@ -11,7 +11,7 @@ use crate::osrel::OsRelease;
 use crate::parttable::{self, Table};
 use crate::probe::{self, Content};
 use crate::sys::Sys;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 mod btrfs;
@@ -1124,7 +1124,13 @@ fn lvm_json(ctx: &Ctx<'_>) -> Value {
     // Each VG from the PV with the newest metadata.
     let mut vgs: BTreeMap<String, (u64, Value)> = BTreeMap::new();
     let mut pv_dev: BTreeMap<String, String> = BTreeMap::new();
+    // The PVs recorded on a device that is no md member.  With md metadata
+    // 1.0 or 0.90 an array's data starts at its members' start, so each
+    // member shows the array's PV label too: the array is the PV
+    // (`r2stacks-1`), whichever order the scan gives.
+    let mut not_member: BTreeSet<String> = BTreeSet::new();
     for d in ctx.devs {
+        let member = d.contents.iter().any(|c| c.kind == "linux_raid_member");
         for c in &d.contents {
             if c.kind != "LVM2_member" {
                 continue;
@@ -1136,8 +1142,13 @@ fn lvm_json(ctx: &Ctx<'_>) -> Value {
                     .as_deref()
                     .is_some_and(|u| u.starts_with("LVM-") && u[4..].contains('-'));
             if let Some(u) = &c.uuid {
-                if !layer || !pv_dev.contains_key(u) {
+                if (!layer || !pv_dev.contains_key(u)) && !(member && not_member.contains(u)) {
                     pv_dev.insert(u.clone(), d.b.name.clone());
+                    if member {
+                        not_member.remove(u);
+                    } else {
+                        not_member.insert(u.clone());
+                    }
                 }
             }
             if let Some(vg) = &c.extra {
@@ -2018,6 +2029,13 @@ fn swaps_json(sys: &Sys, ctx: &Ctx<'_>) -> Vec<Value> {
 /// mounted nowhere: an automount whose device is absent (an fstab
 /// `x-systemd.automount` line for a disk not plugged in) would block the
 /// listing until systemd's device timeout, 90 s by default.
+///
+/// Likewise an fstab `x-systemd.automount` line whose device is here and
+/// mounted nowhere (a data filesystem, idle at dump time: audit
+/// r2bugreport-5): listed, so that it is mounted and backed up as the
+/// running system uses it; one that stays only autofs is warned about.  A
+/// spec that names no device here (a network share, a disk not plugged
+/// in) is never listed.
 fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
     let read = || {
         sys.read("/proc/self/mountinfo")
@@ -2033,19 +2051,48 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
         devs,
         mounts: &first,
     };
-    let unmounted_boot_part = devs.iter().any(|d| {
-        (probe.is_esp_partition(d) || probe.is_xbootldr_partition(d))
-            && !first.iter().any(|m| m.devno == d.b.devno)
-    });
-    if !unmounted_boot_part {
-        return first;
-    }
+    let unmounted = |d: &Dev| !first.iter().any(|m| m.devno == d.b.devno);
+    let unmounted_boot_part = devs
+        .iter()
+        .any(|d| (probe.is_esp_partition(d) || probe.is_xbootldr_partition(d)) && unmounted(d));
     // (SteamOS's /esp too, crate::steamos.)
-    let waiting: Vec<&str> = crate::sysupdate::checks::AUTOMOUNT_POINTS
-        .into_iter()
-        .chain(crate::steamos::AUTOMOUNTS)
-        .filter(|at| only_autofs(&first, at))
+    let mut waiting: Vec<String> = if unmounted_boot_part {
+        crate::sysupdate::checks::AUTOMOUNT_POINTS
+            .into_iter()
+            .chain(crate::steamos::AUTOMOUNTS)
+            .filter(|at| only_autofs(&first, at))
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // fstab's automounts of a device here that nothing mounts: (point, spec, device).
+    let fstab = sys
+        .read("/etc/fstab")
+        .map(|t| mounts::parse_fstab(&t))
+        .unwrap_or_default();
+    let local: Vec<(String, String, String)> = fstab
+        .iter()
+        .filter(|e| e.options.split(',').any(|o| o == "x-systemd.automount"))
+        .filter_map(|e| {
+            let at = if e.file.len() > 1 {
+                e.file.trim_end_matches('/')
+            } else {
+                e.file.as_str()
+            };
+            if !at.starts_with('/') || !only_autofs(&first, at) {
+                return None;
+            }
+            let name = probe.resolve(sys, &e.spec)?;
+            let d = devs.iter().find(|d| d.b.name == name)?;
+            unmounted(d).then(|| (at.to_string(), e.spec.clone(), name))
+        })
         .collect();
+    for (at, ..) in &local {
+        if !waiting.contains(at) {
+            waiting.push(at.clone());
+        }
+    }
     if waiting.is_empty() {
         return first;
     }
@@ -2054,11 +2101,213 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
     }
     let again = read();
     for at in waiting.iter().filter(|at| only_autofs(&again, at)) {
-        sys.warn(format!(
-            "{at} is an automount that listing it didn't mount: if the ESP belongs there, this dump has none of its files; mount it (ls {at}/) and dump again"
-        ));
+        match local.iter().find(|(x, ..)| x == at) {
+            Some((_, spec, dev)) => sys.warn(format!(
+                "{at} is an automount of {spec} ({dev}) that listing it didn't mount: this dump has none of its files, and a restore would make it anew, empty; mount it (ls {at}/) and dump again"
+            )),
+            None => sys.warn(format!(
+                "{at} is an automount that listing it didn't mount: if the ESP belongs there, this dump has none of its files; mount it (ls {at}/) and dump again"
+            )),
+        }
     }
     again
+}
+
+/// Each filesystem the dump saw that nothing had mounted and no backup
+/// source has (a second system's root, a data partition or array, a
+/// `noauto` /boot left unmounted: audit r2stacks-3,
+/// docs/design/clonezilla-lessons.md CL1b): no backup of files has what is
+/// on it, and a restore makes it anew, empty (load says so too:
+/// load/unbacked.rs), or doesn't make it: an md array's partition (load's
+/// `md_partitions`), and a whole disk's filesystem under an MBR table with
+/// partitions, which load takes for a leftover under that table when no
+/// fstab line, mount or backup source names the whole disk (probe-1:
+/// load's `leftover_under_table`).  The first of SECTIONS is the disks,
+/// the second the md arrays.
+/// Not a device something sits on (an md member, a PV,
+/// a LUKS container: what is inside it is the one to say), a raw partition
+/// (backed up as its image), an LV (load's own note: rawvol.rs
+/// `unmounted_lv_note`), nor one device of a btrfs mounted by another.  An
+/// fstab vfat /efi or /boot/efi was said already, above; an ESP that
+/// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
+/// ESPs, and load's boot stage puts the boot loader back into it.
+fn warn_unmounted(
+    sys: &Sys,
+    sections: &[&[Value]],
+    sources: &[BackupSource],
+    fstab: &[(&mounts::FstabEntry, Option<String>)],
+) {
+    use crate::load::unbacked::FILLED;
+    let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    let mut all: Vec<&Value> = Vec::new();
+    // The partitions of an md array (the second section): load makes none.
+    let mut in_md: Vec<&Value> = Vec::new();
+    // The whole disks (the first section) with partitions under an MBR
+    // table: load takes a filesystem on one for a leftover under that
+    // table, unless something names the whole disk (probe-1).
+    let mut under_mbr: Vec<&Value> = Vec::new();
+    for (i, sec) in sections.iter().enumerate() {
+        for x in *sec {
+            all.push(x);
+            let parts = x
+                .get("partitions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            if i == 1 {
+                in_md.extend(parts.clone());
+            }
+            if i == 0
+                && parts.clone().next().is_some()
+                && matches!(
+                    st(x, &["partition_table", "type"]).as_deref(),
+                    Some("dos" | "mbr")
+                )
+            {
+                under_mbr.push(x);
+            }
+            all.extend(parts);
+        }
+    }
+    let source_devs: Vec<&str> = sources.iter().filter_map(|s| s.device.as_deref()).collect();
+    let mounted = |x: &Value| {
+        x.get("mounted_at")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    };
+    let name = |x: &Value| st(x, &["name"]).unwrap_or_default();
+    // The filesystems a mounted (or backed-up) device has: a btrfs of
+    // several devices is mounted by one of them.
+    let covered: Vec<String> = all
+        .iter()
+        .filter(|x| mounted(x) || source_devs.contains(&name(x).as_str()))
+        .filter_map(|x| st(x, &["content", "uuid"]))
+        .collect();
+    for x in all.iter().copied() {
+        let Some(ty) = st(x, &["content", "type"]).filter(|t| FILLED.contains(&t.as_str())) else {
+            continue;
+        };
+        let n = name(x);
+        let held = x
+            .get("holders")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if held
+            || mounted(x)
+            || source_devs.contains(&n.as_str())
+            || x.get("raw_partition").is_some()
+            || crate::load::unbacked::is_esp(x)
+            || st(x, &["dm", "target"]).as_deref() == Some("lvm")
+            || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
+        {
+            continue;
+        }
+        let line = fstab
+            .iter()
+            .find(|(_, r)| r.as_deref() == Some(n.as_str()))
+            .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
+        // An automount: trigger_automounts listed it, and said so if it
+        // stayed unmounted.
+        if line
+            .as_ref()
+            .is_some_and(|(_, o)| o.contains(&"x-systemd.automount"))
+        {
+            continue;
+        }
+        if line.as_ref().is_some_and(|(f, _)| {
+            ty == "vfat"
+                && (matches!(*f, "/efi" | "/boot/efi")
+                    || (*f == "/boot" && crate::boot::is_gentoo(sys)))
+        }) {
+            continue;
+        }
+        let how = match &line {
+            Some((f, o)) if o.contains(&"noauto") => format!(" (fstab's line for {f}, noauto)"),
+            Some((f, _)) => format!(" (fstab's line for {f})"),
+            None => String::new(),
+        };
+        let label = st(x, &["content", "label"])
+            .map(|l| format!(" \"{l}\""))
+            .unwrap_or_default();
+        let n = match st(x, &["dm", "dm_name"]) {
+            Some(m) if m != n => format!("{n} ({m})"),
+            _ => n,
+        };
+        let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
+            "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
+        } else if line.is_none() && under_mbr.iter().any(|d| std::ptr::eq(*d, x)) {
+            // Mounted, a backup source or held, it was passed over above.
+            "a restore doesn't make it (bko-holt load takes a signature on the whole disk for a leftover under its partition table when nothing mounts the whole disk, and makes its partitions)"
+        } else {
+            "a restore makes it anew, empty"
+        };
+        sys.warn(format!(
+            "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; if it holds data, mount it and dump and back up again, or back it up another way"
+        ));
+    }
+}
+
+/// Each stack the dump records that bko-holt load can't make, and so
+/// refuses at plan time (audit probe-4, r2stacks-4, probe-5; load's
+/// `unsupported` problems `md_external_metadata`, `bcache`, `xfs_realtime`):
+/// an md array of firmware RAID (`external:` metadata: Intel IMSM or DDF),
+/// a bcache backing or cache device, an XFS with a realtime section.  The
+/// files are backed up as usual; it is the restore of the layout that
+/// can't be done.  A firmware RAID container is said through its volumes.
+fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
+    let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    let mut all: Vec<&Value> = Vec::new();
+    for sec in sections {
+        for x in *sec {
+            all.push(x);
+            all.extend(
+                x.get("partitions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    let metas: Vec<String> = all
+        .iter()
+        .filter_map(|x| st(x, &["md", "metadata_version"]))
+        .collect();
+    for x in all.iter().copied() {
+        let n = st(x, &["name"]).unwrap_or_default();
+        if let Some(meta) =
+            st(x, &["md", "metadata_version"]).filter(|m| m.starts_with("external:"))
+        {
+            let container = !meta.starts_with("external:/");
+            if container
+                && metas
+                    .iter()
+                    .any(|m| m.starts_with(&format!("external:/{n}/")))
+            {
+                continue;
+            }
+            sys.warn(format!(
+                "{n} is firmware RAID (md metadata {meta}: Intel Matrix Storage/IMSM or DDF, which the machine's firmware sets up), not a native md array: bko-holt load can't make it, and refuses to restore this layout; the files on it are backed up as usual"
+            ));
+        }
+        match st(x, &["content", "type"]).as_deref() {
+            Some("bcache") => sys.warn(format!(
+                "{n} is a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, and refuses to restore this layout; the files on it are backed up as usual",
+                st(x, &["content", "role"]).unwrap_or_else(|| "member".into())
+            )),
+            Some("xfs") => {
+                let rt = x
+                    .at(&["content", "realtime_blocks"])
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if rt > 0 {
+                    sys.warn(format!(
+                        "{n} holds an XFS with a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem; its files are backed up as usual"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The image file a file-backed erofs mount M reads (Linux 6.12's
@@ -2734,6 +2983,28 @@ pub fn build_with(
     let mut snapcore = (os.and_then(|o| o.get("ID")) == Some(crate::snapcore::OS_ID))
         .then(|| crate::snapcore::read(sys, &disks, &dm));
     if let Some(sc) = &snapcore {
+        // Every other filesystem on a block device (a data disk, a .mount
+        // unit's), as the other own-tree systems say it: not the base and
+        // gadget snaps (loop devices), nor the binds of the four's.
+        let tree: Vec<&str> = sc
+            .sources
+            .iter()
+            .filter_map(|s| s.device.as_deref())
+            .collect();
+        let mut said: Vec<&str> = Vec::new();
+        for s in &sources {
+            let Some(d) = s.device.as_deref() else {
+                continue;
+            };
+            if tree.contains(&d) || d.starts_with("loop") || said.contains(&d) {
+                continue;
+            }
+            said.push(d);
+            sys.warn(format!(
+                "Ubuntu Core: {} ({d}) is not in the backup tree, which is the gadget's four partitions only (docs/design/ubuntu-core.md); its files are not backed up, and a restore would make it anew, empty",
+                s.path
+            ));
+        }
         sources = sc.sources.clone();
     }
     // Tiny Hat (crate::tinyhat): the backup's tree is its three partitions
@@ -2938,6 +3209,8 @@ pub fn build_with(
             sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
         }
     }
+    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
+    warn_unbuildable(sys, &[&disks, &md, &dm]);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)

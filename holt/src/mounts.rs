@@ -69,6 +69,60 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
     out
 }
 
+/// Whether M, one of ALL (/proc/self/mountinfo's list), can't be reached at
+/// its mount point: another mount is stacked on it there, or the mount it is
+/// on is hidden, or another mount on that one covers a directory on the way
+/// to M (proc_pid_mountinfo(5): the topmost of the mounts stacked at a place
+/// is the one that is no other's parent there, reachable only if the mount
+/// above its place is).  Another restore's tree mounted over the targets'
+/// hides all of theirs (audit exec-2-only).  False where the list has no
+/// mount IDs (0: the BSDs' and illumos' lists), and for a mount whose
+/// parent isn't listed (the namespace's root).
+pub fn hidden(all: &[Mount], m: &Mount) -> bool {
+    // PATH strictly below DIR.
+    let below = |dir: &str, path: &str| {
+        (dir == "/" && path != "/")
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut m = m;
+    for _ in 0..=all.len() {
+        if m.id == 0 {
+            return false;
+        }
+        if all
+            .iter()
+            .any(|n| n.id != m.id && n.parent == m.id && n.target == m.target)
+        {
+            return true;
+        }
+        // The bottom of the stack at M's place, and the mount it is on.
+        let mut base = m;
+        let mut on = None;
+        for _ in 0..=all.len() {
+            match all.iter().find(|p| p.id == base.parent && p.id != base.id) {
+                Some(p) if p.target == m.target => base = p,
+                p => {
+                    on = p;
+                    break;
+                }
+            }
+        }
+        let Some(on) = on else {
+            return false;
+        };
+        if all
+            .iter()
+            .any(|n| n.parent == on.id && n.target != on.target && below(&n.target, &m.target))
+        {
+            return true;
+        }
+        m = on;
+    }
+    false
+}
+
 /// Virtual filesystems that say nothing about the disk layout.
 pub(crate) const PSEUDO: &[&str] = &[
     "proc",
@@ -195,14 +249,17 @@ pub struct FstabEntry {
 }
 
 /// fstab(5): six white-space-separated fields, the last two optional.
+/// White space is ASCII's, as for libmount and getmntent (spaces and tabs;
+/// a CR is taken too): a no-break or ideographic space is a character of
+/// the label or mount point it is in (audit r2names-1).
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
         if f.len() < 3 {
             continue;
         }
@@ -240,15 +297,16 @@ pub struct CrypttabEntry {
     pub options: String,
 }
 
-/// crypttab(5): name, device, key file ("none" or "-": ask), options.
+/// crypttab(5): name, device, key file ("none" or "-": ask), options;
+/// separated by ASCII white space, as fstab's (`parse_fstab`).
 pub fn parse_crypttab(text: &str) -> Vec<CrypttabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
         if f.len() < 2 {
             continue;
         }
@@ -577,6 +635,48 @@ bogus line
         assert!(m[0].to_json(None, None).get("size_bytes").is_none());
     }
 
+    /// Which mounts can be reached (audit exec-2-only): B's tree (40, 41)
+    /// with A's root mounted over it (50) and A's ESP on that (51); a disk
+    /// over A's /data (61 on 60); a /srv mount (71) that a later mount at
+    /// /srv's parent covers (72, on the same parent).
+    #[test]
+    fn hidden_mounts() {
+        let m = parse_mountinfo(
+            "22 22 0:1 / / rw - ext4 /dev/sda1 rw
+30 22 0:30 / /mnt rw - tmpfs tmpfs rw
+40 30 253:34 / /mnt/bko-target rw - ext4 /dev/vdc2 rw
+41 40 253:33 / /mnt/bko-target/boot/efi rw - vfat /dev/vdc1 rw
+50 40 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw
+51 50 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw
+60 50 253:19 / /mnt/bko-target/data rw - ext4 /dev/vdb3 rw
+61 60 253:49 / /mnt/bko-target/data rw - ext4 /dev/vdd1 rw
+71 50 253:50 / /mnt/bko-target/srv/www rw - ext4 /dev/vde1 rw
+72 50 253:51 / /mnt/bko-target/srv rw - ext4 /dev/vde2 rw
+",
+        );
+        let hid: Vec<u32> = m.iter().filter(|x| hidden(&m, x)).map(|x| x.id).collect();
+        assert_eq!(hid, [40, 41, 60, 71]);
+        // The kernel's order isn't needed: the same list backwards.
+        let r: Vec<Mount> = m.iter().rev().cloned().collect();
+        let hid: Vec<u32> = r.iter().filter(|x| hidden(&r, x)).map(|x| x.id).collect();
+        assert_eq!(hid, [71, 60, 41, 40]);
+        // A list with no mount IDs (the BSDs') hides nothing; nor does an
+        // ordinary system's.
+        let bsd: Vec<Mount> = m
+            .iter()
+            .map(|x| Mount {
+                id: 0,
+                parent: 0,
+                ..x.clone()
+            })
+            .collect();
+        assert!(!bsd.iter().any(|x| hidden(&bsd, x)));
+        let plain = parse_mountinfo(MOUNTINFO);
+        assert!(!plain.iter().any(|x| hidden(&plain, x)));
+        let ostree = parse_mountinfo(OSTREE);
+        assert!(!ostree.iter().any(|x| hidden(&ostree, x)));
+    }
+
     /// kinoite44's mountinfo (B1): the /etc bind comes before /sysroot.
     const OSTREE: &str = "51 1 0:42 / / ro,relatime shared:1 - overlay composefs ro,seclabel,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on
 48 51 0:37 /root/ostree/deploy/default/deploy/10e6a37f.1/etc /etc rw,relatime shared:2 - btrfs /dev/vda3 rw,seclabel,discard=async,space_cache=v2,subvolid=258,subvol=/root
@@ -673,6 +773,38 @@ short line
         let j = f[1].to_json(Some("vda1"));
         assert_eq!(j.get("resolves_to").and_then(Value::as_str), Some("vda1"));
         assert_eq!(j.get("type").and_then(Value::as_str), Some("ext4"));
+    }
+
+    /// Audit r2names-1: fstab(5)'s fields are separated by spaces and tabs
+    /// only (libmount, getmntent); a no-break or ideographic space is a
+    /// character of the label or mount point it's in.
+    #[test]
+    fn audit_r2names1_fstab_splits_on_space_and_tab_only() {
+        let f = parse_fstab(
+            "LABEL=Mes\u{a0}photos /data ext4 defaults 0 2\nUUID=x\t/mnt/a\u{3000}b\text4 defaults 0 2\n",
+        );
+        let got: Vec<(&str, &str, &str)> = f
+            .iter()
+            .map(|e| (e.spec.as_str(), e.file.as_str(), e.vfstype.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("LABEL=Mes\u{a0}photos", "/data", "ext4"),
+                ("UUID=x", "/mnt/a\u{3000}b", "ext4"),
+            ]
+        );
+    }
+
+    /// crypttab's fields too: a no-break space is the name's.
+    #[test]
+    fn crypttab_splits_on_ascii_white_space_only() {
+        let c = parse_crypttab("data\u{a0}2 UUID=abcd none luks\r\n");
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].device.as_str(), c[0].options.as_str()),
+            ("data\u{a0}2", "UUID=abcd", "luks")
+        );
     }
 
     #[test]

@@ -2754,7 +2754,10 @@ built"):
   (`before_go_on`): ticked when done, else "nothing to do".  Try again
   runs `resume.stages` when Go on opens, and an `all_done` status after a
   reboot (its close row reads done when nothing is open) isn't taken as
-  Done while `earlier` names a target.
+  Done while `earlier` names a target, nor while `resume.why` gives a
+  reason Go on can't run (a target bko-holt can't tell from the source's
+  own disk: nothing open could take, so `all_done` is true; audit list
+  A, entry 1): Try again shows those reasons and runs nothing.
 - Tests: `go_on_after_a_reboot_opens` (plan.rs) and the app test
   `go_on_after_a_reboot_opens_first` on the new scenario
   `app-rec-reboot` (make-disk-fixtures.py's `reboot()`: app-rec-debian13

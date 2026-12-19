@@ -9,8 +9,10 @@
 //! header, still resolves.  Sizes, offsets, feature flags, partition and
 //! filesystem types, kernel device names and the topology stay as they are,
 //! and so do names that identify no one (an installer's default hostname,
-//! labels such as EFI or swap0).  A recovery key and a `password=` item's
-//! value (LILO's) are never in a report, `--no-redact` or not.
+//! labels such as EFI or swap0).  A recovery key, the value of a
+//! `password=`, `password2=`, `pass=`, `pass2=` or `secret=` item (LILO's,
+//! a CIFS or Ceph mount's), and a network mount's whole options field
+//! (`scrub::is_network_mount`) are never in a report, `--no-redact` or not.
 //!
 //! A `Collector` learns the identifiers from one or more dumps (and any
 //! extra values, such as a repository URL), then `seal` gives the
@@ -31,7 +33,9 @@ mod tables;
 
 pub use collect::Collector;
 pub use redactor::Redactor;
-pub use scrub::{PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys};
+pub use scrub::{
+    MOUNT_OPTIONS_MARK, PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys,
+};
 pub use tables::{STRIP_MIN, is_b64_key, is_blob_key};
 
 use spans::{is_alnum, is_hex};

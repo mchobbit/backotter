@@ -335,6 +335,15 @@ pub struct App {
     pub(crate) reformat: Vec<(String, String)>,
     /// The LVs (`VG/LV`) the user agreed may come back empty.
     pub(crate) accept_empty: Vec<String>,
+    /// Those of them that hold an old ZFS pool (`zfs_stale_pool`): Review
+    /// says each is erased, not that it comes back empty.
+    pub(crate) accept_empty_pools: Vec<String>,
+    /// The old disks that hold none of the backup the user agreed to leave
+    /// out (`--leave-out-disk`, plan.rs `NOT_IN_BACKUP`).
+    pub(crate) leave_out: Vec<String>,
+    /// The old disks Disks has asked about (yes or no): asked once there;
+    /// Review's problem and the disk's own row ask again.
+    pub(crate) leave_out_asked: Vec<String>,
     /// What `status --json` found on the disks mapped.
     pub(crate) status: Option<plan::Status>,
     /// Resume's answer: Some(true) Go on, Some(false) Start again.
@@ -460,6 +469,9 @@ impl App {
             keys: Vec::new(),
             reformat: Vec::new(),
             accept_empty: Vec::new(),
+            accept_empty_pools: Vec::new(),
+            leave_out: Vec::new(),
+            leave_out_asked: Vec::new(),
             status: None,
             resume: None,
             pass_round: None,
@@ -862,6 +874,9 @@ impl App {
         self.lv_refused.clear();
         self.reformat.clear();
         self.accept_empty.clear();
+        self.accept_empty_pools.clear();
+        self.leave_out.clear();
+        self.leave_out_asked.clear();
         self.status = None;
         self.resume = None;
         self.pass_round = None;

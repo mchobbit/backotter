@@ -3090,6 +3090,219 @@ fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
     assert!(t.app.accept_empty.is_empty());
 }
 
+/// A filesystem whose only copy the restore would erase (`only_copy`,
+/// audit 2026-12-14 A27) and one bko-holt recognises nothing on
+/// (`fs_unrecognised`, A18): each problem's fix asks about that device
+/// alone, in plain words, the focus on No; a yes passes `--accept-empty
+/// DEV` on every load after it, and Review names it.
+#[test]
+fn a_filesystem_not_in_the_backup_comes_back_empty_on_a_yes() {
+    let mut t = disks_t("app-lovelace-only-copy", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // only_copy's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // Planned again with it: fs_unrecognised's, and yes.
+        &[P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2: its ext4") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("If you can do without what is on it, let the restore erase it and make it anew, empty."), "{help}");
+    let title = "Erase its only copy?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sdb2 (ext4, listed in fstab for /srv/archive) is on the WDC WD20EFRX-68EUZN0 (sdb) right now, and that is its only copy"), "{q}");
+    assert!(q.contains("the restore erases sdb2 and makes it anew, EMPTY") && q.contains("Erase sdb2 and restore it empty?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    let help = ui.flat("Problem: the plan has a problem", 2);
+    assert!(help.contains("sda4: nothing bko-holt recognises is on it") && help.contains("< It may come back empty >"), "{help}");
+    assert!(help.contains("move its files to a filesystem bko-holt can make"), "{help}");
+    let q = ui.flat("Come back empty?", 0);
+    assert!(q.contains("sda4 (reiserfs, mounted at /srv/old) holds something bko-holt doesn't recognise, so none of its files are in the backup."), "{q}");
+    assert!(q.contains("sda4 comes back EMPTY and is not mounted") && q.contains("fstab still names it") && q.contains("Let sda4 come back empty?"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+    // Named in what Review shows, and in its run.
+    let last = ui.flat("Ready to restore", 3);
+    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && last.contains("sda4 comes back empty"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(plans[0].ends_with("--accept-empty sdb2"), "{plans:?}");
+    assert!(plans.last().unwrap().ends_with("--accept-empty sdb2 --accept-empty sda4"), "{plans:?}");
+    ui.golden(title, 0, "review-only-copy");
+    ui.golden("Come back empty?", 0, "review-fs-unrecognised");
+    ui.golden("Problem: the plan has a problem", 0, "help-only-copy");
+}
+
+/// `/` on a filesystem bko-holt recognises nothing on: no flag takes it,
+/// so its problem offers no way through.
+#[test]
+fn an_unrecognised_root_offers_no_way_through() {
+    let mut t = disks_t("app-lovelace-root-unrecognised", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("/ can't be left out, so no flag allows this"), "{help}");
+    assert!(!help.contains("come back empty") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    assert!(!ui.titles().iter().any(|x| x == "Come back empty?"), "{:?}", ui.titles());
+    assert!(t.app.accept_empty.is_empty() && t.app.reviewed.is_empty());
+}
+
+/// An exported ZFS pool with the backed-up pool's name but another GUID,
+/// on a disk the restore wipes (`zfs_stale_pool`, audit 2026-12-14 list A,
+/// entry 6; A14): the problem's fix asks about that device alone, naming
+/// it, the disk it is on, the pool and both GUIDs, in plain words, the focus
+/// on No; a yes passes `--accept-empty DEV` on every load after it, and
+/// Review names it.
+#[test]
+fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // zfs_stale_pool's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2: the exported ZFS pool rpool") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("If the old pool holds nothing you need (an old install's leftover, say), let the restore erase it."), "{help}");
+    let title = "Erase an old pool?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sdb2, on the WDC WD20EFRX-68EUZN0 (sdb) right now, holds an old ZFS pool named rpool (GUID 9999999999999999999)."), "{q}");
+    assert!(q.contains("It is not the rpool that the backup has (GUID 15105800815207446011)") && q.contains("the backup has none of its data"), "{q}");
+    assert!(q.contains("the restore erases it") && q.contains("Erase the old pool rpool on sdb2?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2"]);
+    // Named in what Review shows, and in its run.
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sdb2 is erased: the old pool on it isn't in the backup.") && !last.contains("comes back empty") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty sdb2")), "{plans:?}");
+    ui.golden(title, 0, "review-stale-pool");
+    ui.golden("Problem: the plan has a problem", 0, "help-stale-pool");
+}
+
+/// An old disk that holds none of the backup (`disk_not_in_backup`, audit
+/// 2026-12-14 A6): Disks asks before a disk is chosen for it, the focus on
+/// No; Yes leaves it out (`--leave-out-disk sdb` on every load after it, no
+/// `--map` for it), and the restore goes on without a disk for it.
+#[test]
+fn a_disk_with_none_of_the_backup_is_left_out_on_a_yes() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        // Asked at once: Yes.
+        &[Reply::Yes],
+        // Planned again without it: old disk 1 onto the Crucial, as it is.
+        &[P, Pick(0), Pick(0), Pick(0), P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Review: one disk to confirm.
+        &[Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let title = "Leave a disk out?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 1, "asked once: {:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("The backup of this Ubuntu Core system holds the system's own files only.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
+    assert!(q.contains("nothing is erased or written for it") && q.contains("Leave it out of the restore?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("Enter: No | Esc: no"), "{q}");
+    let d = ui.text("Where each disk goes", 0);
+    assert!(d.contains("Old disk 2: WDC WD20EFRX-68EUZN0") && d.contains("-> left out: nothing is erased or written for it"), "{d}");
+    assert_eq!(t.app.leave_out, ["sdb"]);
+    // Every load after the yes names it, none maps it; none before.
+    let lines = holt_lines(&t);
+    assert!(!lines[0].0.contains("--leave-out-disk"), "{lines:#?}");
+    assert!(lines[1..].iter().all(|(l, _)| l.ends_with(" --leave-out-disk sdb") && !l.contains("--map sdb=")), "{lines:#?}");
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Old disk 2 (WDC WD20EFRX-68EUZN0) is left out: its files aren't in the backup."), "{review}");
+    assert!(!review.contains("WD-WCC4M5XK7HPL"), "one disk to confirm: {review}");
+    let run = only_run(&t);
+    assert_eq!(run.leave_out_disk, ["sdb"]);
+    assert!(run.map.iter().all(|(s, _)| s != "sdb"), "{:?}", run.map);
+    ui.golden(title, 0, "disks-leave-out");
+    // Another snapshot or machine: asked again.
+    t.app.forget_disks();
+    assert!(t.app.leave_out.is_empty() && t.app.leave_out_asked.is_empty());
+}
+
+/// No on Disks: the disk goes on as before (onto the WD Red here), never
+/// asked again there; Review's plan is refused and its problem offers it
+/// again (No: refused still; Yes: planned again without it).
+#[test]
+fn a_disk_with_none_of_the_backup_stays_unless_the_user_says_so() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    let pass = b"two words".to_vec();
+    let both = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Reply::No],
+        &[Pick(0), Pick(0), Pick(0), P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Restore: the problem's help; its fix asks: No, then Yes.
+        &[both(), B(20), Reply::No, P, both(), B(20), Reply::Yes],
+        // Planned again without it: one disk to confirm.
+        &[P, Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let title = "Leave a disk out?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 3, "{:?}", ui.titles());
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("give load --leave-out-disk sdb") && help.contains("< Leave the disk out >"), "{help}");
+    assert!(help.contains("If the restored system can do without what is on that disk, leave it out"), "{help}");
+    assert!(ui.flat("Ready to restore", 0).contains("Problem: Ubuntu Core: the dump has sdb"));
+    assert_eq!(t.app.leave_out, ["sdb"]);
+    let lines = holt_lines(&t);
+    let with: Vec<usize> = lines.iter().enumerate().filter(|(_, (l, _))| l.contains("--leave-out-disk")).map(|(i, _)| i).collect();
+    // Only the last plan, Review's after the yes, and never with sdb mapped.
+    assert_eq!(with, [lines.len() - 1], "{lines:#?}");
+    let last = &lines.last().unwrap().0;
+    assert!(!last.contains("--map sdb=") && !last.contains("--only-disk /dev/disk/by-id/ata-WDC"), "{last}");
+    assert_eq!(only_run(&t).leave_out_disk, ["sdb"]);
+    ui.golden("Problem: the plan has a problem", 0, "review-leave-out");
+}
+
+/// A disk left out, its row chosen on Disks: asked again; No takes it back
+/// in (planned again without the flag), and Disks doesn't ask on its own
+/// again.
+#[test]
+fn a_disk_left_out_is_taken_back_from_its_row() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    let mut ui = Shots::new(script(&[&to_disks(), &[Reply::Yes, P, Pick(1), Reply::No, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles().iter().filter(|x| *x == "Leave a disk out?").count(), 2, "{:?}", ui.titles());
+    assert!(t.app.leave_out.is_empty());
+    let lines = holt_lines(&t);
+    assert!(lines[1].0.ends_with(" --leave-out-disk sdb") && !lines.last().unwrap().0.contains("--leave-out-disk"), "{lines:#?}");
+    assert!(ui.flat("Where each disk goes", 1).contains("-> the same disk, found by its serial WD-WCC4M5XK7HPL"));
+}
+
 #[test]
 fn review_blocks_a_disk_it_cant_show() {
     let mut t = disks_t("app-lovelace-unshown", false);
@@ -3698,6 +3911,27 @@ fn try_again_with_go_on_refused_and_no_next_says_why() {
     ui.done();
     let m = ui.flat("Nothing to try again", 0);
     assert!(m.contains("names no stage to run next") && m.contains("Go on can't run: /dev/vdb: it can't be told from the source machine's own disk"), "{m}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);
+}
+
+#[test]
+fn audit_la1_try_again_with_go_on_refused_is_never_done() {
+    // Audit list A, entry 1: Try again's status after a reboot, a target
+    // open can't take back (no serial to tell it from the source's own
+    // disk), as bko-holt gives it: next null and all_done true (nothing
+    // open could take), beside Go on's refusal.  bko-rescue ended Done
+    // here, on a half-restored disk; it shows bko-holt's reason, as with
+    // all_done false, and runs nothing.
+    let mut t = restore_t("app-rec-nonext-done", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(!ui.titles().iter().any(|x| x.ends_with(" is restored")), "{:?}", ui.titles());
+    let m = ui.flat("Nothing to try again", 0);
+    assert!(m.contains("Go on can't run: /dev/vdb: it can't be told from the source machine's own disk"), "{m}");
+    assert!(t.app.restore.as_ref().is_none_or(|r| !matches!(r.end, Some(super::restore::End::Done))), "never Done");
     let seen = t.seen.borrow();
     assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
     assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);

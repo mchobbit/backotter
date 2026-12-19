@@ -1,6 +1,6 @@
 //! Vanilla OS 3 (docs/design/vanillaos.md): its thin LVM disk and `ABRoot`'s A/B roots.
 
-use super::{LINUX, MIB, arr, efi_load_option, put, run, s, set_at, tree_state, u};
+use super::{LINUX, MIB, arr, efi_load_option, put, run, s, set_at, tree_state, u, warning_texts};
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::parttable::ESP;
@@ -438,10 +438,12 @@ fn thin_lvm() {
         )),
         "{asm}"
     );
+    // Each closer's script (they're `sh -c` steps: asked first whether
+    // what they act on is there).
     let close: String = b
         .stage(Stage::Close)
         .iter()
-        .map(commands::Cmd::shell)
+        .map(|c| format!("{}\n", c.argv.last().unwrap()))
         .collect();
     let (skip, ro) = (
         close
@@ -462,6 +464,114 @@ fn thin_lvm() {
         skip < off && ro < off && !close.contains("root-a"),
         "{close}"
     );
+
+    // Audit review I-2 (LA2's gap): the group's closers run by sh over
+    // fakes that fail as LVM does ("Volume group ... not found", "Failed
+    // to find logical volume", exit 5).  With the group and root-b there,
+    // both flags are set and the group deactivated; close run again (the
+    // group gone, its PV closed) and close after a stop before root-b was
+    // made end 0, saying so; an lvchange that fails on root-b, there,
+    // still fails close.
+    let lvm_close: Vec<&commands::Cmd> = b
+        .stage(Stage::Close)
+        .iter()
+        .filter(|c| c.argv.last().is_some_and(|a| a.contains("vos-root")))
+        .collect();
+    assert_eq!(lvm_close.len(), 3, "{close}");
+    let script = format!(
+        "set -e\n{}",
+        lvm_close.iter().map(|c| c.shell()).collect::<String>()
+    );
+    let t = crate::testutil::TempDir::new("close-lv-flags");
+    let d = t.path().display().to_string();
+    let log = format!("{d}/calls");
+    // VG/LV, the last argument: the group (`vg-NAME`) and the LV
+    // (`lv-NAME`) there, as files.
+    let there = format!(
+        r#"for a; do :; done; vg=${{a%%/*}}; lv=${{a#*/}}
+[ -e {d}/vg-$vg ] || {{ echo "  Volume group \"$vg\" not found" >&2; exit 5; }}
+[ "$lv" = "$a" ] || [ -e {d}/lv-$lv ] || {{ echo "  Failed to find logical volume \"$a\"" >&2; exit 5; }}"#
+    );
+    let bin = crate::load::commands::tests::fakes(
+        t.path(),
+        &[
+            ("lvs", format!("echo \"lvs $*\" >>{log}\n{there}")),
+            ("vgs", format!("echo \"vgs $*\" >>{log}\n{there}")),
+            (
+                "lvchange",
+                format!(
+                    "echo \"lvchange $*\" >>{log}\n{there}\n[ ! -e {d}/refuse ] || {{ echo \"  Cannot change permissions of $a: it is in use.\" >&2; exit 5; }}"
+                ),
+            ),
+            (
+                "vgchange",
+                format!("echo \"vgchange $*\" >>{log}\n{there}\nrm -f {d}/active"),
+            ),
+            ("udevadm", String::new()),
+            ("sleep", String::new()),
+        ],
+    );
+    let put = |f: &str| std::fs::write(t.path().join(f), "").unwrap();
+    let gone = |f: &str| {
+        let _ = std::fs::remove_file(t.path().join(f));
+    };
+    let run = || {
+        gone("calls");
+        let o = crate::load::commands::tests::run_script(
+            &script,
+            &bin,
+            t.path(),
+            &t.path().join("tmp"),
+            None,
+        );
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    };
+    // Everything there: both flags set, then the group deactivated.
+    put("vg-vos-root");
+    put("lv-root-b");
+    put("active");
+    let (ok, out, err, calls) = run();
+    assert!(ok && !t.path().join("active").exists(), "{err}\n{out}\n{calls}\n{script}");
+    for want in [
+        "lvchange --devicesfile  --devices /dev/vdb3 --setactivationskip y vos-root/root-b\n",
+        "lvchange --devicesfile  --devices /dev/vdb3 --permission r vos-root/root-b\n",
+        "vgchange --devicesfile  --devices /dev/vdb3 --activate n vos-root\n",
+    ] {
+        assert!(calls.contains(want), "{want}: {calls}");
+    }
+    // Close run again: the group is gone; nothing done, 0, and said.
+    gone("vg-vos-root");
+    let (ok, out, err, calls) = run();
+    assert!(ok, "close again: {err}\n{out}\n{calls}");
+    assert!(!calls.contains("lvchange ") && !calls.contains("vgchange "), "{calls}");
+    assert_eq!(
+        out.matches("vos-root/root-b: not found, no flag to set\n").count(),
+        2,
+        "{out}"
+    );
+    // A stop before root-b was made: the group there, root-b not; its
+    // flags skipped, the group still deactivated.
+    put("vg-vos-root");
+    gone("lv-root-b");
+    put("active");
+    let (ok, out, err, calls) = run();
+    assert!(ok && !t.path().join("active").exists(), "no root-b: {err}\n{out}\n{calls}");
+    assert!(!calls.contains("lvchange ") && calls.contains("vgchange "), "{calls}");
+    // root-b there and lvchange refusing it: close fails, loudly, before
+    // the group is touched.
+    put("lv-root-b");
+    put("refuse");
+    let (ok, out, err, calls) = run();
+    assert!(
+        !ok && err.contains("Cannot change permissions of vos-root/root-b: it is in use."),
+        "a refusal: {err}\n{out}\n{calls}"
+    );
+    assert!(!calls.contains("vgchange "), "{calls}");
 }
 
 /// Vanilla OS's VG `vos-var` on vda4: one linear LV `var` (btrfs vos-var).
@@ -1163,6 +1273,59 @@ fn vanilla_guest() {
             .map(Cmd::shell)
             .collect::<String>()
             .contains("efibootmgr")
+    );
+}
+
+/// vos-b, the root not running, mounted elsewhere when dumped (at /mnt,
+/// which is /var/mnt on Vanilla): load still mounts it at /part-future, so the
+/// backup's tree must have it there, or the plan must refuse.
+#[test]
+fn vanilla_future_root_mounted_elsewhere() {
+    use crate::load::{Stage, commands::Cmd};
+    let at = "/var/mnt";
+    let t = vanilla_tree(true);
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file("/proc/self/mountinfo", format!("{mounts}31 27 0:38 / {at} rw,relatime shared:6 - btrfs /dev/mapper/vos--root-root--b rw,space_cache=v2,subvolid=5,subvol=/\n"));
+    // What vos-b holds, seen at that mount.
+    let b_tree = "/run/bko-holt/abroot-vos-b";
+    for f in [
+        "/abimage.abr".to_string(),
+        format!("/usr/lib/modules/{VANILLA_KB}/modules.dep"),
+    ] {
+        let c = std::fs::read(t.p(&format!("{b_tree}{f}"))).unwrap();
+        t.file(&format!("{at}{f}"), c);
+    }
+    let r = vanilla_runner()
+        .with(&format!("btrfs subvolume list -a -p -u -q {at}"), "")
+        .with(
+            &format!("btrfs subvolume get-default {at}"),
+            "ID 5 (FS_TREE)\n",
+        )
+        .with(&format!("btrfs subvolume list -a -r {at}"), "")
+        .with(&format!("btrfs property get -t s {at}"), "ro=false\n")
+        .with(&format!("btrfs property get -t i {at}"), "");
+    let v = run(&t, true, r);
+    let b = vanilla_plan(&v, &[]);
+    let mount: String = b.stage(Stage::Mount).iter().map(Cmd::shell).collect();
+    assert!(
+        mount.contains(
+            "mount -t btrfs -o defaults /dev/mapper/vos--root-root--b /mnt/bko-target/part-future\n"
+        ),
+        "{mount}"
+    );
+    let sources: Vec<(&str, &str)> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .map(|x| {
+            (
+                s(x, &["path"]),
+                x.get("device").and_then(Value::as_str).unwrap_or("-"),
+            )
+        })
+        .collect();
+    assert!(
+        sources.contains(&("/part-future", "dm-5")) || !b.problems.is_empty(),
+        "load mounts vos-b (dm-5) at /part-future, but the backup has it at {at} and nothing at /part-future: sources {sources:?}; no plan problem; dump warnings {:?}",
+        warning_texts(&v)
     );
 }
 

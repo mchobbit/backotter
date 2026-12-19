@@ -1374,7 +1374,12 @@ impl App {
             (st.resume_stages.clone(), before_go_on(&st), false)
         } else {
             let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str())) else {
-                if st.all_done && st.earlier.is_empty() {
+                // Done only when bko-holt also gives no reason Go on can't
+                // run: after a reboot, a target it can't tell from the
+                // source's own disk leaves nothing open could take, so
+                // `all_done` is true though the copy may not have ended
+                // (audit list A, entry 1); its reasons are shown below.
+                if st.all_done && st.earlier.is_empty() && st.why_not.is_empty() {
                     let before: Vec<(String, Mark)> = STAGES.iter().map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect();
                     let mut r = Restore::new(Vec::new(), &before);
                     let now = self.sys.now();

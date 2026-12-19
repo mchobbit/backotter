@@ -15,7 +15,7 @@ use crate::testutil::Tree;
 /// file (no loop device), the ESP at /boot behind gpt-auto's automount; two versions.  `esp_mounted`
 /// false leaves /boot as the autofs alone (the automount expired and
 /// listing it didn't mount it).
-fn kdelinux_tree(esp_mounted: bool) -> Tree {
+pub(super) fn kdelinux_tree(esp_mounted: bool) -> Tree {
     kdelinux_tree_with(esp_mounted, false)
 }
 
@@ -308,7 +308,7 @@ fn kdelinux_autofs_only_boot() {
 /// `etc_V.mstack` (V2's snapshotted forward from V1's), a home with
 /// snapper's `.snapshots` and one read-only snapshot; simple quotas with
 /// snapper's 1/0 over the home's snapshot.
-fn kdelinux_runner() -> FakeRunner {
+pub(super) fn kdelinux_runner() -> FakeRunner {
     let v1 = crate::sysupdate::tests::V1;
     let v2 = crate::sysupdate::tests::V2;
     let u = |n: u32| format!("4b0e0000-0000-4000-8000-{n:012}");

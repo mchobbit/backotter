@@ -299,6 +299,50 @@ fn centos_plan(home: &str) -> (Value, Built) {
     (v, b)
 }
 
+/// r2bugreport-4 (audit 2026-12-14): another package manager's database
+/// beside rpm's (the dpkg package itself ships an empty /var/lib/dpkg/status;
+/// pacman's database directory): the dump still lists rpm's packages and
+/// knows the initramfs generator, and load plans the restore.  The control
+/// has neither.
+#[test]
+fn r2bugreport_4_a_foreign_package_database_does_not_hide_rpms() {
+    let mut wrong = Vec::new();
+    for tool in [
+        None,
+        Some("/var/lib/dpkg/status"),
+        Some("/var/lib/pacman/local"),
+    ] {
+        let (t, runner) = centos("home");
+        match tool {
+            Some(p @ "/var/lib/dpkg/status") => {
+                t.file(p, "");
+            }
+            Some(p) => {
+                t.dir(p);
+            }
+            None => {}
+        }
+        let v = run(&t, true, runner);
+        let b = plan(&v);
+        let generator = v
+            .at(&["boot", "initramfs", "generator"])
+            .and_then(Value::as_str);
+        let dracut = v.at(&["boot", "packages", "dracut"]).map(Value::compact);
+        let ok = generator == Some("dracut") && dracut.is_some() && b.problems.is_empty();
+        match tool {
+            None => assert!(ok, "control: {generator:?} {dracut:?} {:?}", b.problems),
+            Some(p) if !ok => wrong.push(format!(
+                "with {p}: generator {generator:?}, boot.packages {}, load's problems {:?}, dump warnings {}",
+                v.at(&["boot", "packages"]).map(Value::compact).unwrap_or_default(),
+                b.problems,
+                v.at(&["warnings"]).map(Value::compact).unwrap_or_default(),
+            )),
+            Some(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 fn plan(v: &Value) -> Built {
     use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();

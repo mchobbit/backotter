@@ -82,7 +82,14 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   needed: a read-only import writes nothing, labels and hostid unchanged,
   S1), `zfs load-key` for each encryption root with
   a typed passphrase, then each `canmount=on` dataset mounted by its
-  `mountpoint`, parents first.  The root dataset is the pool's `bootfs`,
+  `mountpoint`, parents first, in one path-ordered list with fstab's
+  lines (an fstab mount over a dataset's parent would hide it; audit
+  open-4); one the fstab filesystem has no directory for is hidden on
+  the installed system too, so it is mounted before that line, with a
+  note.  A dataset with mountpoint `legacy` (no fstab line) or `none`
+  is looked into read-only: one holding files is named in `unmounted`
+  (nothing says where the installed system has it), an empty one noted
+  (audit open-3).  The root dataset is the pool's `bootfs`,
   or ZFSBootMenu's `org.zfsbootmenu` properties, else the one dataset
   with mountpoint `/` and canmount not off (Ubuntu sets no `bootfs`).  A DEGRADED pool is
   imported the same way and backed up (D2); no resilver, scrub, `clear`
@@ -289,7 +296,7 @@ on the hosts; full commands in each script's header):
   file:///run/...`, its keylocation is inside the encrypted root; Ubuntu:
   `cryptsetup open --readonly` of the keystore zvol, ext4 `ro,noload` on
   /run/keystore/rpool, then `zfs load-key`); `zfs mount` the root, then
-  canmount=on datasets parents first.  Close: keystore umount and close,
+  canmount=on datasets parents first, in path order with fstab's lines.  Close: keystore umount and close,
   `zpool export`.
 - **Mounts:** ext `ro,noload` (after `dumpe2fs`: no needs_recovery), XFS
   `ro,norecovery` (after `xfs_logprint -t`: clean), btrfs
@@ -333,8 +340,10 @@ on the hosts; full commands in each script's header):
 - Set every internal disk read-only first (above).  Covers bko-holt's
   own cryptsetup in the chroot (`--keep-luks-header`, untested under it).
 - Use `ro,rescue=nologreplay`; `btrfs device scan --forget` first; find
-  the root from a private top-level mount (the default subvolume, or the
-  non-snapshot one with /etc/fstab and os-release), released and
+  the root from a private top-level mount (the subvolume the kernel
+  command line's `rootflags=subvol=`/`subvolid=` names, snapshot or not:
+  a rolled-back root is one; else the default subvolume, or the
+  non-snapshot one with /etc/fstab and os-release; audit open-1, open-2), released and
   unmounted before the dump; keep fstab's options; keep `degraded` once
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,

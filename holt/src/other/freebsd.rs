@@ -932,7 +932,7 @@ pub fn report_only(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// What a dump with --exclude-disk or --only-disk can't leave out, as
@@ -1417,5 +1417,242 @@ mod tests {
         });
         assert_eq!(part_name("ada0", 1, &gpt), "ada0s1");
         assert_eq!(mbr_code_kind(&[0u8; 440]), "none");
+    }
+
+    // ---- dump, then load's plan of it -----------------------------------
+
+    /// A 4 MiB GPT disk with `parts` (type, first LBA, last LBA), their
+    /// GUIDs numbered in `disk`'s.
+    fn gpt_disk(disk: u32, parts: &[(&str, u64, u64)]) -> Vec<u8> {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let guid = |n: usize| format!("bc000000-0000-4000-8000-{disk:08x}{n:04x}");
+        let guids: Vec<String> = (0..=parts.len()).map(guid).collect();
+        let mut img = vec![0u8; 8192 * 512];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: &guids[0],
+                parts: parts
+                    .iter()
+                    .zip(&guids[1..])
+                    .map(|(&(ty, first, last), g)| (ty, g.as_str(), first, last, 0, ""))
+                    .collect(),
+            },
+        );
+        img
+    }
+
+    const UFS_T: &str = "516e7cb6-6ecf-11d6-8ff8-00022d09712b";
+
+    /// A UFS at `first` of `img`.
+    fn put_ufs(img: &mut [u8], first: usize) {
+        let ufs = probe::ufs::sample::image("");
+        img[first * 512..first * 512 + ufs.len()].copy_from_slice(&ufs);
+    }
+
+    fn diskinfo(n: &str, ident: &str) -> String {
+        format!(
+            "{n}\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n\t{ident}  \t# Disk ident.\n"
+        )
+    }
+
+    /// A UEFI FreeBSD on vtbd0: an ESP (p1, FAT16 with a loader in it) that
+    /// no fstab line or mount names, and a UFS root (p2) that both name by
+    /// `root`.  `data`: a second disk (its image), and the fstab and
+    /// `mount -p` line of what is on it.  Also the ESP's bytes.
+    fn uefi_ufs(
+        tag: &str,
+        root: &str,
+        data: Option<(Vec<u8>, &str)>,
+    ) -> (crate::testutil::Tree, crate::sys::FakeRunner, Vec<u8>) {
+        let mut img = gpt_disk(0, &[(crate::parttable::ESP, 40, 2087), (UFS_T, 4096, 8150)]);
+        let mut esp = probe::fat::sample::fat16(2048, 0x1a2b_3c4d, "EFI");
+        esp[1000 * 512..1000 * 512 + 16].copy_from_slice(b"loader.efi bytes");
+        img[40 * 512..2088 * 512].copy_from_slice(&esp);
+        put_ufs(&mut img, 4096);
+        let mut fstab = format!("{root}\t/\tufs\trw\t1\t1\n");
+        let mut mount = format!("{root}\t/\tufs\trw\t1 1\n");
+        let t = crate::testutil::Tree::new(tag);
+        t.file("/dev/vtbd0", img);
+        let mut r = crate::sys::FakeRunner::default()
+            .with("sysctl -n machdep.bootmethod", "UEFI")
+            .with("diskinfo -v vtbd0", &diskinfo("vtbd0", "S0"))
+            .with(
+                "dumpfs -m /dev/vtbd0p2",
+                "# newfs command for /dev/vtbd0p2 (/dev/vtbd0p2)\nnewfs -O 2 -U -j -t /dev/vtbd0p2 \n",
+            );
+        let mut disks = "vtbd0".to_string();
+        if let Some((image, line)) = data {
+            t.file("/dev/vtbd1", image);
+            disks += " vtbd1";
+            r = r.with("diskinfo -v vtbd1", &diskinfo("vtbd1", "S1")).with(
+                "dumpfs -m /dev/vtbd1p1",
+                "# newfs command for /dev/vtbd1p1 (/dev/vtbd1p1)\nnewfs -O 2 -U -j -t /dev/vtbd1p1 \n",
+            );
+            fstab += &format!("{line}\t2\t2\n");
+            mount += &format!("{line}\t2 2\n");
+        }
+        t.file("/etc/fstab", fstab);
+        let r = r
+            .with("sysctl -n kern.disks", &disks)
+            .with("mount -p", &mount);
+        (t, r, esp)
+    }
+
+    /// The dump of that system, load's plan of it onto vtbd4 (and vtbd5),
+    /// and the plan's commands, one line each: stage, words, why.
+    pub(in crate::other) fn dump_and_plan(
+        t: &crate::testutil::Tree,
+        r: crate::sys::FakeRunner,
+    ) -> (Value, crate::load::commands::Built, Vec<String>) {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+        let v = report(&sys, Family::FreeBsd, Some(&os), "2026-12-14T00:00:00Z");
+        let l = Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let pairs = l
+            .disks
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.name.clone(), format!("vtbd{}", 4 + i)))
+            .collect();
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs,
+                ..Mapping::default()
+            },
+        );
+        let lines = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Boot,
+        ]
+        .iter()
+        .flat_map(|&s| b.stage(s).iter().map(move |c| (s, c)))
+        .filter(|(_, c)| !c.is_note())
+        .map(|(s, c)| {
+            format!(
+                "{s:?}: {} {} # {}",
+                c.argv.join(" "),
+                c.stdin.as_deref().unwrap_or(""),
+                c.why.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+        (v, b, lines)
+    }
+
+    /// Audit other-1: an ESP nothing mounts (no /boot/efi line in fstab) is
+    /// kept as its bytes, as holt/README.md says and as the labelled,
+    /// illumos and Haiku dumps do, so load writes it back, loader and all,
+    /// rather than running newfs_msdos on it.
+    #[test]
+    fn an_unmounted_freebsd_esp_is_imaged() {
+        let (t, r, esp) = uefi_ufs("fbsd-esp", "/dev/vtbd0p2", None);
+        let (v, b, lines) = dump_and_plan(&t, r);
+        let p = v.at(&["storage", "disks", "0", "partitions", "0"]).unwrap();
+        // The fixture: a FAT ESP, mounted nowhere.
+        assert_eq!(
+            p.at(&["content", "type"]).and_then(Value::as_str),
+            Some("vfat")
+        );
+        assert_eq!(
+            p.get("mounted_at"),
+            Some(&Value::from(Vec::<String>::new()))
+        );
+        let on_esp: Vec<&String> = lines.iter().filter(|l| l.contains("vtbd4p1")).collect();
+        assert!(
+            p.get("esp_image").is_some(),
+            "the unmounted ESP isn't in the dump (no esp_image for its {} bytes); dump warnings {:?}; plan problems {:?}, notes {:?}, commands on the new ESP {on_esp:#?}",
+            esp.len(),
+            v.get("warnings"),
+            b.problems,
+            b.notes
+        );
+    }
+
+    /// Audit other-2: fstab names / by its UFS's fs_id (/dev/ufsid/ID; the
+    /// dump resolves it).  newfs draws a new fs_id, so load must set the old
+    /// one, rewrite the line or refuse; else the restored system stops at
+    /// mountroot.
+    #[test]
+    fn a_ufsid_root_is_not_restored_under_a_new_id() {
+        let id = "6a1b2c3d01020304"; // probe::ufs::sample's fs_id
+        let (t, r, _) = uefi_ufs("fbsd-ufsid", &format!("/dev/ufsid/{id}"), None);
+        let (v, b, lines) = dump_and_plan(&t, r);
+        assert_eq!(
+            v.at(&["storage", "fstab", "0", "resolves_to"])
+                .and_then(Value::as_str),
+            Some("vtbd0p2")
+        );
+        // Set (the ID, or its halves, in a command), rewritten or refused
+        // (either names it).
+        assert!(
+            lines
+                .iter()
+                .chain(&b.problems)
+                .any(|l| l.contains("ufsid") || l.contains(&id[..8])),
+            "fstab names /dev/ufsid/{id}, and nothing in the plan keeps that name or refuses: problems {:?}, notes {:?}, commands {lines:#?}",
+            b.problems,
+            b.notes
+        );
+    }
+
+    /// Audit other-4: a data file system fstab mounts from a device the
+    /// dump can't resolve (a gmirror, a diskid name, a bsdlabel partition in
+    /// an MBR slice) is mounted for the restore, or the plan refuses: else
+    /// its files go into the root's file system and fstab names a device
+    /// load never made.
+    #[test]
+    fn a_data_mount_the_dump_cannot_resolve_is_not_dropped() {
+        let gpt = || {
+            let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+            put_ufs(&mut img, 40);
+            img
+        };
+        let bsdlabel = || {
+            let mut img = vec![0u8; 8192 * 512];
+            crate::parttable::build::mbr_entry(&mut img[..512], 0, 0, 0xa5, 64, 8000);
+            img[510] = 0x55;
+            img[511] = 0xaa;
+            let mut slice = bsd_slice(8000, 0, &[(0, 16, 7000)]);
+            put_ufs(&mut slice, 16);
+            img[64 * 512..8064 * 512].copy_from_slice(&slice);
+            img
+        };
+        let mut dropped = Vec::new();
+        for (spec, image) in [
+            ("/dev/mirror/data", gpt()),
+            ("/dev/diskid/DISK-S1p1", gpt()),
+            ("/dev/vtbd1s1a", bsdlabel()),
+        ] {
+            let line = format!("{spec}\t/data\tufs\trw");
+            let (t, r, _) = uefi_ufs("fbsd-data", "/dev/vtbd0p2", Some((image, &line)));
+            let (v, b, lines) = dump_and_plan(&t, r);
+            let mounted = lines
+                .iter()
+                .any(|l| l.starts_with("Mount: ") && l.contains("/mnt/bko-target/data"));
+            let refused = b
+                .problems
+                .iter()
+                .any(|p| p.contains("/data") || p.contains(spec));
+            if !mounted && !refused {
+                dropped.push(format!(
+                    "{spec}: not mounted and not refused; dump warnings {:?}; plan problems {:?}, notes {:?}",
+                    v.get("warnings"),
+                    b.problems,
+                    b.notes
+                ));
+            }
+        }
+        assert!(dropped.is_empty(), "{dropped:#?}");
     }
 }

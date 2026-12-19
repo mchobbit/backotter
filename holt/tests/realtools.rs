@@ -1916,7 +1916,6 @@ fn load_remakes_a_bigalloc_ext4() {
 /// An ext4 with `uninit_bg` and no `metadata_csum` (e2fsprogs 1.42's defaults:
 /// RHEL 7, Ubuntu 16.04) keeps it: mke2fs sets it when -O names it.
 #[test]
-#[ignore = "cmds-5: an ext4 made with uninit_bg comes back without it"]
 fn load_keeps_an_ext4s_uninit_bg() {
     use bko_holt::load::readback;
     if need("mke2fs").is_none() || need("tune2fs").is_none() {
@@ -1956,7 +1955,6 @@ fn load_keeps_an_ext4s_uninit_bg() {
 /// `tune2fs -e remount-ro` or `-e panic` (in the superblock alone, not in
 /// fstab) holds on the restored filesystem.
 #[test]
-#[ignore = "cmds-8: an ext4 errors behaviour comes back as continue"]
 fn load_keeps_an_ext4s_errors_behaviour() {
     if need("mke2fs").is_none() || need("tune2fs").is_none() {
         return;

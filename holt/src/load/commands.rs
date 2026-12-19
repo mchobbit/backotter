@@ -5862,7 +5862,10 @@ impl Builder<'_> {
 
 /// e2fsprogs feature names mke2fs can set; anything else in a superblock
 /// (`needs_recovery`, `orphan_present`, ...) is state, not a choice.
-pub(crate) const EXT_SETTABLE: [&str; 30] = [
+/// `uninit_bg` (`gdt_csum`; e2fsprogs 1.42's default, RHEL 7 and Ubuntu
+/// 16.04) is one, though not beside `metadata_csum`, which supersedes it
+/// (`ext_superseded`).
+pub(crate) const EXT_SETTABLE: [&str; 31] = [
     "has_journal",
     "ext_attr",
     "resize_inode",
@@ -5893,6 +5896,7 @@ pub(crate) const EXT_SETTABLE: [&str; 30] = [
     "metadata_csum",
     "project",
     "verity",
+    "uninit_bg",
 ];
 
 /// The -E resize=BLOCKS that has mke2fs reserve exactly the content's
@@ -5973,6 +5977,24 @@ pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
     }
 }
 
+/// Whether the ext feature F is one the content C's other features
+/// supersede: `uninit_bg` beside `metadata_csum`.  mke2fs and tune2fs clear
+/// it then, and e2fsck takes the pair for damage and clears it too
+/// (e2fsprogs `PR_0_META_AND_GDT_CSUM_SET`), so no e2fsprogs makes it again:
+/// the group descriptors' checksums are `metadata_csum`'s either way.
+pub(crate) fn ext_superseded(c: &Value, f: &str) -> bool {
+    f == "uninit_bg"
+        && c.get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("metadata_csum")))
+}
+
+/// The errors behaviour (`tune2fs -e`, the superblock's `s_errors`) of the
+/// ext content C, as mke2fs's -e takes it: one the probe named.
+fn ext_errors(c: &Value) -> Option<String> {
+    s(c, "errors_behavior").filter(|e| matches!(e.as_str(), "continue" | "remount-ro" | "panic"))
+}
+
 pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     let ty = s(c, "type").unwrap_or("ext4".into());
     let feats: Vec<String> = c
@@ -5981,7 +6003,7 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|f| f.as_str())
-        .filter(|f| EXT_SETTABLE.contains(f))
+        .filter(|f| EXT_SETTABLE.contains(f) && !ext_superseded(c, f))
         .map(str::to_string)
         .collect();
     let mut a = vec![
@@ -6021,6 +6043,13 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     }
     if let Some(g) = num(c, "flex_bg_size") {
         a.extend(["-G".into(), g.to_string()]);
+    }
+    // The errors behaviour the source's superblock holds (tune2fs -e; not
+    // fstab's errors=, which the restored fstab keeps).  continue is
+    // mke2fs's own (ext2fs_initialize's EXT2_ERRORS_DEFAULT), so it goes
+    // unsaid; the read-back holds every one to the source's.
+    if let Some(e) = ext_errors(c).filter(|e| e != "continue") {
+        a.extend(["-e".into(), e]);
     }
     let mut ext = vec![];
     if let Some(h) = s(c, "hash_seed") {

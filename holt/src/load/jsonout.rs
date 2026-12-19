@@ -2782,6 +2782,9 @@ mod tests {
             o.only = Some(early);
             assert!(!late(&o), "{early:?}");
         }
+        // A mount stage only with this copy complete (below).
+        o.only = Some(crate::load::Stage::Mount);
+        assert!(!late(&o));
         let all = opts(&["--map", "vda=vdb", "--repo", "/r", "--through", "close", "--json"]);
         assert!(!late(&all));
         // A plan: its run would make the disks again (no table there yet,
@@ -2801,6 +2804,24 @@ mod tests {
         t.file("/dev/vdb", &table);
         t.file(&crate::load::status::restore_done_marker(), &mark);
         assert_eq!(needed(&through), 0);
+        // Go on's mount, boot, close once the tree was closed after a
+        // failed boot stage (audit review P-1): its mount asks for none.
+        let mount = opts(&["--map", "vda=vdb", "--only", "mount", "--json"]);
+        let keys = |o: &Options| {
+            super::super::plan::check(&lay, o, &s)
+                .problems
+                .0
+                .iter()
+                .filter(|p| p.code == super::super::codes::ProblemCode::KeyNeeded)
+                .count()
+        };
+        assert_eq!(keys(&mount), 0);
+        assert!(late(&mount));
+        // Without this copy's restore.done, its mount asks for them.
+        let done = std::fs::read(t.p(&crate::load::status::restore_done_marker())).unwrap();
+        std::fs::remove_file(t.p(&crate::load::status::restore_done_marker())).unwrap();
+        assert_eq!(keys(&mount), 2);
+        t.file(&crate::load::status::restore_done_marker(), done);
         // Begun again with --erase: the partition stage runs, so it does.
         assert_eq!(needed(&["--map", "vda=vdb", "--erase", "/dev/vdb", "--json"]), 2);
         std::fs::remove_file(t.p(&marker)).unwrap();

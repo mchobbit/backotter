@@ -1498,6 +1498,13 @@ fn run_core(
         if matches!(s, Stage::Restore | Stage::Partition) {
             clear_boot_kept_copies(sys);
         }
+        // Assemble or format makes what the copy is in anew (a text
+        // `--only format` over a finished restore, as nothing else here
+        // runs them then): this session's copy is no longer complete, so
+        // status's Go on doesn't skip it (audit review P-1).
+        if matches!(s, Stage::Assemble | Stage::Format) {
+            let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
+        }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
@@ -8168,6 +8175,29 @@ mod tests {
                 "{json}: {text}"
             );
             assert_eq!(v.get_bool("all_done"), Some(true), "{json}: {text}");
+            // Audit review P-1: format over the finished copy (a boot
+            // stage that failed, then `--only format`).  Under --json it is
+            // refused (J19's remake_after_restore) and nothing changes.
+            // In text mode it runs, and the copy it made anew over is no
+            // longer complete: restore.done goes, so Go on's stages hold
+            // the copy again (status skips it while restore.done is there).
+            std::fs::remove_file(t.p(&status::boot_marker())).unwrap();
+            let (code, out, err) = run_with(&l, &opts_of(&a2), &s, &[Stage::Format], &step);
+            if json {
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+                assert!(t.p(&status::restore_done_marker()).exists());
+                assert_eq!(
+                    st().1.at(&["resume", "stages"]).unwrap().compact(),
+                    r#"["mount","boot","close"]"#
+                );
+            } else {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(!t.p(&status::restore_done_marker()).exists());
+                assert_eq!(
+                    st().1.at(&["resume", "stages"]).unwrap().compact(),
+                    r#"["mount","restore","boot","close"]"#
+                );
+            }
         }
     }
     // ---- restore fidelity: what a mutation run found no test held ----------

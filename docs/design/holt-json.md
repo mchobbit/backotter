@@ -934,7 +934,17 @@ names resolve): `status::rows`, structured.
   (close's row says only "not made"), `next` is partition where the rows
   give assemble, in text mode too: assemble can't make again over what it
   made, and close's note names `--only partition --erase` (audit review
-  P-3).
+  P-3).  The same after an assemble that ended (no mark: a `--through
+  assemble`, then `--only close`) when a target's raw device carries an md,
+  LUKS, LVM or ZFS label with the layout's identifier
+  (`Reading::assembled_seen`) and no copy began in this session (no
+  `restore.started`, as close's note needs): the partition stage zeroes
+  what was there, so only an assemble stage made it.  After the partition stage alone,
+  then close, assemble stays next.  Text mode says `open` where `next` is
+  mount and what assemble made is there, closed (`Reading::openable`):
+  mount would fail on a closed container, and Go on's `resume.stages`
+  begin with open there (audit review P-2); `next` under `--json` stays
+  mount.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
@@ -962,7 +972,12 @@ names resolve): `status::rows`, structured.
   session's mark says so: a complete copy, a boot that ran), then
   `close`, never `assemble` or `format`; with both marks, `close` alone
   (or nothing when all is closed), nothing opened (RT10o's review); else the writing stages from
-  `next`; empty without Go on.  Go on opens when an unrecorded target is
+  `next`, but from mount with this session's copy complete (`restore.done`:
+  a boot stage that failed, then close) without `restore`: mount, boot,
+  close, as the opening stages skip it (audit review P-1; boot still
+  refuses a tree without the restored system's marker file, and an
+  assemble or format stage that runs again removes `restore.done`); empty
+  without Go on.  Go on opens when an unrecorded target is
   an earlier restore's, or what assemble made is there but closed
   (`Reading::openable`).  With nothing to open, file systems not all
   there are no Go on (the first run stopped before format ended); behind

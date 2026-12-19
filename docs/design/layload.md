@@ -143,7 +143,13 @@ this session's restore stage began and didn't end (`restore.started`
 without `restore.done`), its boot stage did (`boot.started` without
 `boot.done`), the open stage took the disks and no boot stage ended since,
 or its partition stage wrote them and the copy and the boot stage haven't
-both ended since, `next` is mount, not "nothing" (audit list A, entry 1).
+both ended since, `next` is mount, not "nothing" (audit list A, entry 1);
+in text mode `open` when what assemble made is there, closed (audit review
+P-2).  With the copy complete (`restore.done`), Go on's stages from there
+are mount, boot, close, not the copy again (audit review P-1).  An assemble
+or format stage removes `restore.done` as it begins: it makes anew what
+the copy is in (a text `--only format` over a finished restore; under
+`--json` that is refused, `remake_after_restore`).
 A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 
@@ -837,7 +843,9 @@ done as close began (a stop before format), close that leaves nothing open
 ends 0 with a note naming `--only partition --erase`, while a "not made"
 after a format that read done, or after a copy began (`restore.started`),
 is still close's failure; status then names partition next, not
-assemble.  Close's other steps ask first too: each md member's `bko-holt
+assemble (after a stop marked unfinished, or after an assemble that ended
+when its md, LUKS, LVM or ZFS labels are on the targets' raw devices and
+no copy began: audit review P-3 and its residual).  Close's other steps ask first too: each md member's `bko-holt
 md-lbs` runs only when `mdadm --examine` finds a superblock on it (a member
 of an array assemble never made has none, and is skipped, said, 0), and an
 LV's ACTIVATION_SKIP or read-only flag is set only when `lvs` finds the LV

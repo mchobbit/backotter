@@ -1351,10 +1351,12 @@ impl App {
     }
 
     /// Try again (rescue-screens.md, 10b): `status --json`, then each stage
-    /// from its `next` to `close` (when Go on opens first after a reboot,
-    /// J14: its `resume.stages`), `--only STAGE --commit`, under a new
-    /// plan's hash (the plan may change after partition: holt-json.md,
-    /// "What RT10j found").  `--erase` only when partition runs again.
+    /// of its `resume.stages` when Go on is offered (open first after a
+    /// reboot, J14; mount, boot, close when the copy is complete and only
+    /// the boot stage failed: audit review P-1), else from its `next` to
+    /// `close`, `--only STAGE --commit`, under a new plan's hash (the plan
+    /// may change after partition: holt-json.md, "What RT10j found").
+    /// `--erase` only when partition runs again.
     ///
     /// The new plan must write only the disks confirmed on Review, each
     /// the same disk (`same_disks`): else Disks, never a run.  `--erase`
@@ -1365,9 +1367,12 @@ impl App {
             Ok(st) => st,
             Err(g) => return if g == Go::Back { Go::Stay } else { g },
         };
-        // After a reboot Go on opens first (J14): status's own stages.
-        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if st.opens() && st.go_on {
-            (st.resume_stages.clone(), before_go_on(&st), false)
+        // Status's own stages when it offers Go on: after a reboot it
+        // opens first (J14); with this session's copy complete it leaves
+        // the copy out (audit review P-1).  Else from next to close.
+        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if st.go_on && !st.resume_stages.is_empty() {
+            let erase = !st.opens() && st.resume_stages.first().is_some_and(|x| x == "partition") && self.confirmed_erase;
+            (st.resume_stages.clone(), before_go_on(&st), erase)
         } else {
             let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str())) else {
                 // Done only when bko-holt also gives no reason Go on can't
@@ -1405,10 +1410,12 @@ impl App {
             let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
             (STAGES[from..].iter().map(|x| x.to_string()).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
         };
-        // After the wipe only boot and close are left: anything earlier
-        // would read the backup or make the containers again, with
-        // secrets this session no longer has.
-        if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "boot" | "close")) {
+        // After the wipe only mount, boot and close are left: anything
+        // else would read the backup, or make or open the containers
+        // again, with secrets this session no longer has.  Mount needs
+        // none (bko-holt asks for no key once the copy is complete and the
+        // key steps ran: audit review P-1).
+        if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "mount" | "boot" | "close")) {
             let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(&s::wiped_no_next(&stages.join(", ")), cap::PROBLEM));
             return match ui.message(&m) {
                 Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,

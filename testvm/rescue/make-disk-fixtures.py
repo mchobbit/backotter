@@ -711,6 +711,66 @@ def nonext_done():
     open(os.path.join(SC, scen, "README"), "w").write(readme)
 
 
+def unmounted_status(stages):
+    """app-rec-wiped's Try again status when, after the failed boot stage,
+    the tree was unmounted from the shell (or closed): the copy complete
+    (restore.done), boot not run, the tree's rows unseen; next mount, and
+    Go on's STAGES as bko-holt gives them (audit review P-1)."""
+    st = status_after_restore()
+    for r in st["stages"]:
+        if r["name"] == "mount":
+            r.update(state="not_done", why="not mounted: /mnt/bko-target")
+        elif r["name"] in ("restore", "boot"):
+            r.update(state="unknown", why="the tree isn't mounted, so this can't be seen")
+    st.update(next="mount", all_done=False)
+    st["resume"] = {"go_on": True, "why": [], "stages": stages}
+    return st
+
+
+def unmounted():
+    """Audit review P-1: the boot stage fails after its key steps (the
+    secrets wiped), then the tree is unmounted from the shell, md1_crypt
+    still open.  Try again runs status's mount, boot, close (not the copy
+    again: it is complete), with no secret.  And the same after a close:
+    Go on opens first, which needs the passphrase that was wiped, so
+    Try again runs nothing."""
+    base = ("Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:\n"
+            "app-rec-wiped's run (the secrets wiped at keys_done, then the boot stage fails), then\n")
+    plan = open(os.path.join(REC, "04-plan", "stdout")).read()
+    scen = "app-rec-unmounted"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), unmounted_status(["mount", "boot", "close"]))
+    write(scen, "31-plan", load("plan", (), MAPS, 0, only=True, wiped=True), raw=plan)
+    write(scen, "32-mount", load("only-mount", (), MAPS, 0, commit=True, wiped=True),
+          events=stream(one_stage("mount"), "Built: the recorded mount stage alone."))
+    write(scen, "33-boot", load("only-boot", (), MAPS, 0, commit=True, wiped=True),
+          events=stream(with_wipe(one_stage("boot")), "Built: the recorded boot stage alone, its wipe and keys_done again (no key step ran)."))
+    write(scen, "34-close", load("only-close", (), MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    open(os.path.join(SC, scen, "README"), "w").write(
+        base + "the tree unmounted from the shell (md1_crypt still open).  Try again's status gives\n"
+        "mount, boot, close (the copy is complete: audit review P-1); bko-rescue runs them, with\n"
+        "no secret, to Done.\n")
+    scen = "app-rec-closed-wiped"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    st = unmounted_status(["open", "mount", "boot", "close"])
+    for r in st["stages"]:
+        if r["name"] == "assemble":
+            r.update(state="not_done", why="missing: /dev/mapper/md1_crypt")
+        elif r["name"] == "close":
+            r.update(state="done", why="")
+    st["open"] = {"containers": [], "pools": [], "mounted": []}
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), st)
+    open(os.path.join(SC, scen, "README"), "w").write(
+        base + "closed (`--only close` from the shell).  Go on opens first, which needs md1_crypt's\n"
+        "passphrase, wiped: Try again runs nothing (audit review P-1's neighbour).\n")
+
+
 def goon():
     """app-rec-debian13 gone on with: status's next is assemble, so each
     stage from it to close alone (--only STAGE --commit), to Done."""
@@ -1720,6 +1780,7 @@ if __name__ == "__main__":
     moved()
     nonext()
     nonext_done()
+    unmounted()
     goon()
     reboot()
     closed()

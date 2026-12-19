@@ -3459,6 +3459,49 @@ fn the_secrets_go_at_keys_done_and_try_again_passes_none() {
 }
 
 #[test]
+fn audit_p1_try_again_after_the_tree_was_unmounted_mounts_and_boots_without_the_copy() {
+    // Audit review P-1: the boot stage failed after its key steps (the
+    // secrets wiped), then the tree was unmounted from the shell.
+    // bko-holt's status gives next mount and Go on's mount, boot, close:
+    // the copy is complete.  Try again ran mount, restore, boot, close
+    // from next (the whole copy again), and after the wipe refused it;
+    // now it runs status's three, with no secret, to Done.
+    let mut t = restore_t("app-rec-unmounted", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(t.app.secrets_wiped, "the wipe came");
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
+    let seen = t.seen.borrow();
+    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-mount".into(), "33-boot".into(), "34-close".into()]), "{:?}", seen.loads);
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 4, "{runs:#?}");
+    assert!(runs[1].contains(" --only mount ") && runs[2].contains(" --only boot ") && runs[3].contains(" --only close "), "{runs:#?}");
+    assert!(!runs.iter().any(|r| r.contains(" --only restore ")), "{runs:#?}");
+    for r in &runs[1..] {
+        for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot ", " --erase "] {
+            assert!(!r.contains(w), "{w}: {r}");
+        }
+    }
+}
+
+#[test]
+fn audit_p1_try_again_after_the_wipe_never_opens() {
+    // P-1's neighbour: the tree closed after the wipe, so Go on opens
+    // first, which needs md1_crypt's passphrase, wiped.  Try again says
+    // so and runs nothing, as before.
+    let mut t = restore_t("app-rec-closed-wiped", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let m = ui.flat("Nothing to try again", 0);
+    assert!(m.contains("open, mount, boot, close") && m.contains("were wiped"), "{m}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);
+}
+
+#[test]
 fn the_secrets_gone_disks_moved_goes_back_to_the_password() {
     // After the wipe, Try again's plan writes a disk not confirmed: the
     // help's Disks leads to the repository's password, as Review's fixes

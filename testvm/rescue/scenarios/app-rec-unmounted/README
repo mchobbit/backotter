@@ -1,0 +1,5 @@
+Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:
+app-rec-wiped's run (the secrets wiped at keys_done, then the boot stage fails), then
+the tree unmounted from the shell (md1_crypt still open).  Try again's status gives
+mount, boot, close (the copy is complete: audit review P-1); bko-rescue runs them, with
+no secret, to Done.

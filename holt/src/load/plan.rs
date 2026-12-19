@@ -1114,9 +1114,10 @@ pub(crate) const KEY_STEP_CODES: &[ProblemCode] = &[
 /// Whether boot's key steps ran in this `RUN_DIR` for this layout on these
 /// targets (`status::keys_done_here`) and OPTS runs nothing before boot: the
 /// boot stage again, close, a status; or a plan (`--through plan`) whose
-/// run would skip every stage before boot: this restore's copy complete
-/// (restore.done) and the partition stage not running again (no
-/// `--erase` that makes it run).  Then no key is needed: boot skips its key
+/// run would skip every stage before boot, or a mount stage (Go on's
+/// mount, boot, close once the tree was closed: audit review P-1), with
+/// this restore's copy complete (restore.done) and the partition stage
+/// not running again (no `--erase` that makes it run).  Then no key is needed: boot skips its key
 /// steps (exec.rs).  A marker another restore in this session left, or a
 /// plan of a restore begun again, needs the keys as ever.
 pub(crate) fn keys_done_late(
@@ -1136,10 +1137,12 @@ pub(crate) fn keys_done_late(
     {
         return true;
     }
-    stages
-        .iter()
-        .all(|s| matches!(s, Stage::Plan | Stage::Status | Stage::Boot | Stage::Close))
-        && super::status::restore_complete(layout, mapping, sys)
+    stages.iter().all(|s| {
+        matches!(
+            s,
+            Stage::Plan | Stage::Status | Stage::Mount | Stage::Boot | Stage::Close
+        )
+    }) && super::status::restore_complete(layout, mapping, sys)
         && !target::partition_runs(layout, opts, system, sys, mapping)
 }
 

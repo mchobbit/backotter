@@ -54,7 +54,8 @@
 #                         nothing on (fs_unrecognised, never /); an LV that
 #                         wasn't active (lv_unread); an old exported ZFS pool
 #                         with the backup's pool's name but another GUID, on
-#                         a disk this restore erases (zfs_stale_pool).  Its
+#                         a disk this restore erases, or in a LUKS container
+#                         or md array there (zfs_stale_pool).  Its
 #                         files are not in the backup and are lost.  The
 #                         confirm screen says so in plain words, and asks y
 #                         before ERASE (Enter: no).
@@ -305,7 +306,8 @@ for p in d.get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
-# target, pool, guid and live_guid; lv_unread's lv), asked
+# target, pool, guid and live_guid, and container and container_at for a pool
+# on LUKS or md; lv_unread's lv), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
@@ -347,6 +349,9 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     elif code == "zfs_stale_pool":
         pool, guid, live = c(p.get("pool")), c(p.get("guid"), 32), c(p.get("live_guid"), 32)
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else ""
+        box = {"crypto_LUKS": "a LUKS container", "linux_raid_member": "an md (software RAID) array"}.get(c(p.get("container"), 32), "a container" if c(p.get("container"), 32) else "")
+        if box:
+            on = " (in %s%s)%s" % (box, " on /dev/" + c(p.get("container_at"), 32) if c(p.get("container_at"), 32) else "", on)
         said[dev] = "%s%s holds an old ZFS pool%s%s.  It is not %s that the backup has%s: it wasn'"'"'t imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost." % (dev, on, " named " + pool if pool else "", " (GUID %s)" % guid if guid else "", "the " + pool if pool else "the pool", " (GUID %s)" % live if live else "")
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev

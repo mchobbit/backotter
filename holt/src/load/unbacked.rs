@@ -17,9 +17,10 @@
 //!     (`only_copy_problems`, audit r2stacks-3);
 //!   - an exported ZFS pool under an imported pool's name but with another
 //!     GUID (nothing restores it, commands.rs's WARNING note): where a
-//!     target this run wipes holds its label right now, a plan problem,
+//!     target this run wipes holds its label right now, or, for a pool on
+//!     LUKS or md, the container whose wipe erases it, a plan problem,
 //!     `zfs_stale_pool`, unless `--accept-empty` names its device
-//!     (`stale_pool_problems`, audit list A entry 6);
+//!     (`stale_pool_problems`, audit list A entry 6; review-today P-5);
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
@@ -245,6 +246,9 @@ pub struct StalePool {
 /// No backup has that pool (the dump didn't read it: it wasn't imported),
 /// and the partition stage zeroes its labels, so the restore would erase
 /// it and report success (audit list A entry 6, FIXES Batch 3 concern 2).
+/// A pool on LUKS or md (no disk or partition of the layout): by the
+/// container under it whose wipe erases it (`stacked_stale_problem`;
+/// review-today P-5).
 /// Not where the target is blank or holds something else (the WARNING
 /// note alone, as before), nor where this session's partition stage wrote
 /// the target, nor on a run whose partition stage doesn't run (nothing
@@ -273,6 +277,8 @@ pub(crate) fn stale_pool_problems(
             .iter()
             .find(|d| d.name == z.dev || d.parts.iter().any(|p| p.name == z.dev))
         else {
+            // On LUKS, md or LVM: what is under it (review-today P-5).
+            out.extend(stacked_stale_problem(layout, sys, system, mapping, z));
             continue;
         };
         let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
@@ -311,6 +317,188 @@ pub(crate) fn stale_pool_problems(
         );
     }
     out
+}
+
+/// Whether DEV is one of LAYOUT's disks or partitions.
+fn is_leaf(layout: &Layout, dev: &str) -> bool {
+    layout
+        .disks
+        .iter()
+        .any(|d| d.name == dev || d.parts.iter().any(|p| p.name == dev))
+}
+
+/// The disks and partitions DEV sits on (DEV itself when it is one), its
+/// slaves followed down (md members, device-mapper slaves).
+fn leaves(layout: &Layout, dev: &str, depth: usize, out: &mut Vec<String>) {
+    if is_leaf(layout, dev) {
+        if !out.iter().any(|x| x == dev) {
+            out.push(dev.to_string());
+        }
+        return;
+    }
+    if depth > 8 {
+        return;
+    }
+    for x in layout.slaves(dev) {
+        leaves(layout, &x, depth + 1, out);
+    }
+}
+
+/// Whether the partition stage, restoring in place, zeroes both pairs of
+/// ZFS labels of a pool on md array MD (its members MEMBERS): on every
+/// member that is a disk or partition, the array's data begins in the
+/// member's first `ZERO_HEAD` bytes (labels 0 and 1; metadata 0.90 and 1.0
+/// have no data offset) and ends in its last `ZERO_TAIL` (labels 2 and 3).
+/// Assemble makes the array again with the source's data offset and
+/// --assume-clean, so a pool whose labels the stage leaves (a data offset
+/// past 4 MiB, mdadm's for bigger members) is still there after the
+/// restore.  Figures the dump lacks count as zeroed.
+fn md_labels_zeroed(layout: &Layout, members: &[String]) -> bool {
+    use super::commands::{ZERO_HEAD, ZERO_TAIL};
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let disks: Vec<&String> = members.iter().filter(|m| is_leaf(layout, m)).collect();
+    !disks.is_empty()
+        && disks.iter().all(|m| {
+            let c = layout.content(m).cloned().unwrap_or(Value::Null);
+            let off = n(&c, "data_offset_bytes");
+            let front = off.is_none_or(|o| o < ZERO_HEAD);
+            let used = n(&c, "component_size_bytes").or_else(|| n(&c, "data_size_bytes"));
+            let size = layout.device(m).and_then(|d| n(d, "size_bytes"));
+            let end = match (off, used, size) {
+                (Some(o), Some(u), Some(s)) => o.saturating_add(u).saturating_add(ZERO_TAIL) > s,
+                _ => true,
+            };
+            front && end
+        })
+}
+
+/// The disks and partitions under DEV (a stale pool's device that is no
+/// disk or partition: a LUKS container's, an md array, an LV) whose wipe by
+/// the partition stage erases what is on DEV, each checked later by its
+/// own content (a LUKS header, an md member's superblock):
+///   - under a LUKS container that load formats anew (luksFormat: a new
+///     volume key, so nothing that was in it can be read again), whatever
+///     it sits on;
+///   - under an md array whose pool labels the stage zeroes on every
+///     member (`md_labels_zeroed`).
+///
+/// Not an LV on a plain PV, nor a LUKS2 header the dump kept: vgcfgrestore
+/// and luksHeaderRestore put them back where they were, and the stage zeroes
+/// only the first 4 MiB and last 1 MiB of what they are on, so the pool's
+/// front labels are left as a rule.
+fn erased_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if depth > 8 || is_leaf(layout, dev) {
+        return out;
+    }
+    let slaves = layout.slaves(dev);
+    for x in &slaves {
+        for l in erased_under(layout, x, depth + 1) {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    let md = layout
+        .device(dev)
+        .and_then(|d| d.at(&["md", "members"]))
+        .is_some();
+    let luks = !md
+        && slaves.len() == 1
+        && layout
+            .content(&slaves[0])
+            .and_then(|c| s(c, "type"))
+            .as_deref()
+            == Some("crypto_LUKS")
+        && crate::luksheader::kept(&layout.v, &slaves[0]).is_none();
+    if luks || (md && md_labels_zeroed(layout, &slaves)) {
+        for x in &slaves {
+            leaves(layout, x, depth + 1, &mut out);
+        }
+    }
+    out
+}
+
+/// Whether container C as the dump found it and HERE (a probe of it now)
+/// were made at the same time, where both say when (an md member's
+/// superblock does: an earlier restore's `mdadm --create` gives a new one;
+/// a LUKS header doesn't say).
+fn same_creation(c: &Value, here: &Value) -> bool {
+    let n = |v: &Value| v.get("creation_time").and_then(Value::as_u64);
+    match (n(c), n(here)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// LA6's `zfs_stale_pool` for a stale pool whose device Z is no disk or
+/// partition (ZFS on LUKS, on md; review-today P-5): refused when a
+/// disk or partition under it whose wipe erases the pool (`erased_under`)
+/// is on a target this run's partition stage wipes, not written by this
+/// session's partition stage, and holds right now the container it held
+/// when the dump was made (its LUKS header or md superblock: the same type
+/// and UUID; an md member's creation time too, `same_creation`).  What is
+/// inside a LUKS container can't be read without its key, so the container
+/// stands for the pool: an earlier restore's disk, which carries the
+/// source's LUKS UUID too, is refused as well, and `--accept-empty DEV`
+/// goes on.  Plain dm-crypt (no header to know it by)
+/// isn't something load restores.
+fn stacked_stale_problem(
+    layout: &Layout,
+    sys: &Sys,
+    system: &System,
+    mapping: &Mapping,
+    z: &StalePool,
+) -> Option<Problem> {
+    let found = erased_under(layout, &z.dev, 0)
+        .into_iter()
+        .find_map(|leaf| {
+            let c = layout.content(&leaf)?;
+            let (ty, uuid) = (s(c, "type")?, s(c, "uuid")?);
+            let d = layout
+                .disks
+                .iter()
+                .find(|d| d.name == leaf || d.parts.iter().any(|p| p.name == leaf))?;
+            let t = mapping.target_of(&d.name).and_then(|n| system.disk(n))?;
+            if super::target::load_wrote(layout, d, t, sys) {
+                return None;
+            }
+            let at = std::iter::once(&t.b).chain(t.parts.iter()).find(|b| {
+                sys.open_dev(&b.dev_path()).is_some_and(|f| {
+                    crate::probe::probe_all(&f).iter().any(|x| {
+                        x.kind == ty
+                            && x.uuid
+                                .as_deref()
+                                .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+                            && same_creation(c, &x.to_json())
+                    })
+                })
+            })?;
+            Some((leaf, t, at.name.clone(), at.dev_path(), ty, uuid))
+        })?;
+    let (leaf, t, at_name, at, ty, uuid) = found;
+    let what = match ty.as_str() {
+        "crypto_LUKS" => "LUKS container",
+        "linux_raid_member" => "md array member",
+        _ => "container",
+    };
+    let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
+    Some(
+        Problem::new(
+            ProblemCode::ZfsStalePool,
+            format!(
+                "{dev}: the exported ZFS pool {pool} (GUID {guid}) is on {dev}, over the {what} {leaf} (UUID {uuid}), which is on {at} right now, and it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}, and with it that {what}); if it holds data, open what it is on, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again, or restore onto another disk; if it is an old install's leftover, clear its labels (`zpool labelclear`) or give --accept-empty {dev} to restore with it erased",
+                t.path()
+            ),
+        )
+        .with("dev", dev.as_str())
+        .with("target", t.b.name.as_str())
+        .with("pool", pool.as_str())
+        .with("guid", guid.as_str())
+        .with("live_guid", live.as_str())
+        .with("container", ty.as_str())
+        .with("container_at", at_name.as_str()),
+    )
 }
 
 impl Builder<'_> {

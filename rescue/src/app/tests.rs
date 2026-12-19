@@ -3044,6 +3044,38 @@ fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
     ui.golden("Problem: the plan has a problem", 0, "help-stale-pool");
 }
 
+/// The same for an old pool in a LUKS container on that disk
+/// (`zfs_stale_pool` with `container` and `container_at`, review-today
+/// P-5): the question says what the pool is in and where; a yes passes
+/// `--accept-empty` with the pool's device (dm-3).
+#[test]
+fn an_old_pool_in_a_luks_container_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool-luks", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("dm-3: the exported ZFS pool rpool") && help.contains("< It may be erased >"), "{help}");
+    let q = ui.flat("Erase an old pool?", 0);
+    assert!(
+        q.contains("dm-3, in a LUKS container on sdb2, on the WDC WD20EFRX-68EUZN0 (sdb) right now, holds an old ZFS pool named rpool (GUID 9999999999999999999)."),
+        "{q}"
+    );
+    assert!(q.contains("Erase the old pool rpool on dm-3?") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["dm-3"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("dm-3 is erased: the old pool on it isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty dm-3")), "{plans:?}");
+}
+
 /// An old disk that holds none of the backup (`disk_not_in_backup`, audit
 /// 2026-12-14 A6): Disks asks before a disk is chosen for it, the focus on
 /// No; Yes leaves it out (`--leave-out-disk sdb` on every load after it, no

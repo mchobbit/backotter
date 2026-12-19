@@ -322,17 +322,21 @@ fn grub_json(sys: &Sys) -> Value {
 /// directory it started whole).  When everything fits, that is every file,
 /// as it always was.  Over that, the list is the old walk's files and, on
 /// top, the files of the `drivers*` directories (rEFInd's EFI drivers,
-/// which load's `--reformat` check reads) and of loader/entries, and the
-/// kernels those entries name, up to the cap's of those (audit list A item
+/// which load's `--reformat` check reads) and of loader/entries, the
+/// ESP's own kernels (`is_esp_kernel`: rEFInd boots those without a
+/// driver, and that check says so) and the kernels the entries name, up to
+/// the cap's of those (audit list A item
 /// 13: a large rEFInd theme in EFI/BOOT used to fill the list before
 /// EFI/refind's drivers); never fewer than the old walk listed, so what
 /// the loader detection and load read from it (refind.conf,
 /// BOOTX64.EFI...) stays.  Still in the walk's order.  `truncated` says
 /// whether any file was left out, `truncated_drivers` names each
-/// `drivers*` directory not listed whole (a deeper one too).  `truncated`
-/// is written on a list that left a file out or holds the cap's files or
-/// more, not otherwise (as in a dump older than the flag, whose list of 500
-/// or more may have been cut, unsaid).
+/// `drivers*` directory not listed whole (a deeper one too).  Both are
+/// written on a list that left a file out, a non-empty directory deeper
+/// than the walk goes included, whatever its length; `truncated` (false)
+/// alone on one of the cap's files or more that left nothing out; neither
+/// otherwise, as in a dump older than the flag (whose list of 500 or more
+/// may have been cut, unsaid).
 pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
     /// The tree under EFI/ and loader/: every file to the depth, in walk
     /// order, with its size, whether it is a priority file and whether the
@@ -366,9 +370,9 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
             } else if let Some(sz) = sys.file_size(&p) {
                 t.old += usize::from(old);
                 t.files.push(InvFile {
+                    first: first || is_esp_kernel(&r),
                     path: r,
                     size: sz,
-                    first,
                     old,
                 });
             }
@@ -472,6 +476,16 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
 pub(crate) const ESP_INVENTORY_CAP: usize = 500;
 /// How deep below EFI/ and loader/ it lists (EFI/ itself is 0).
 const ESP_INVENTORY_DEPTH: usize = 4;
+
+/// Whether REL (a file's path on an ESP) is a kernel of the ESP's own,
+/// which rEFInd may boot without a driver: a vmlinuz* anywhere, or a file
+/// under EFI/Linux/ (unified kernel images); load's `--reformat` check
+/// (load/reformat.rs, refind_reads) reads the ESP's list the same way.
+pub(crate) fn is_esp_kernel(rel: &str) -> bool {
+    let l = rel.to_ascii_lowercase();
+    l.rsplit('/').next().is_some_and(|f| f.starts_with("vmlinuz"))
+        || l.starts_with("efi/linux/")
+}
 
 /// Whether REL (a directory's path on an ESP) is a `drivers*` directory,
 /// where rEFInd keeps its EFI drivers (`EFI/refind/drivers_x64`), case
@@ -3124,6 +3138,30 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             // EFI/refind's rEFInd itself, past the old list, is left out.
             assert!(!paths.contains(&"EFI/refind/refind_x64.efi"), "{theme}");
         }
+    }
+
+    /// The ESP's own kernels past the old list (vmlinuz*, EFI/Linux/'s
+    /// unified images) are listed on top of it too: load's `--reformat`
+    /// check notes them where a cut list with only the drivers listed
+    /// would have refused (a large theme in EFI/BOOT ahead of EFI/Linux).
+    #[test]
+    fn esp_inventory_over_the_cap_lists_the_esps_kernels() {
+        let t = Tree::new("esp-cap-kernels");
+        refind_esp(&t, "0big", 900);
+        t.file("/esp/EFI/Linux/arch-linux.efi", vec![7u8; 20])
+            .file("/esp/EFI/zz/vmlinuz-6.1", vec![6u8; 20])
+            .file("/esp/EFI/zz/other.png", "o");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let old = old_esp_inventory(&s, "/esp");
+        assert!(!old.iter().any(|(p, _)| p.starts_with("EFI/Linux/")));
+        let inv = esp_inventory(&s, "/esp");
+        let paths: Vec<String> = inv_files(&inv).into_iter().map(|(p, _)| p).collect();
+        for want in ["EFI/Linux/arch-linux.efi", "EFI/zz/vmlinuz-6.1"] {
+            assert!(paths.iter().any(|p| p == want), "{want} not listed");
+        }
+        assert!(!paths.iter().any(|p| p == "EFI/zz/other.png"));
+        assert!(is_esp_kernel("EFI/BOOT/VMLINUZ.EFI") && is_esp_kernel("EFI/Linux/a/b.efi"));
+        assert!(!is_esp_kernel("EFI/LinuxX/a.efi") && !is_esp_kernel("EFI/refind/refind_x64.efi"));
     }
 
     /// A drivers directory itself cut (list A item 13): one past the old

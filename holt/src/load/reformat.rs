@@ -650,11 +650,7 @@ fn refind_reads(
     }
     // Kernels on the ESP itself (a hook's copies, unified kernel images):
     // rEFInd may boot those, which no driver reads; said, not refused.
-    let esp_kernels = files.iter().any(|p| {
-        let l = p.to_ascii_lowercase();
-        l.rsplit('/').next().is_some_and(|f| f.starts_with("vmlinuz"))
-            || l.starts_with("efi/linux/")
-    });
+    let esp_kernels = files.iter().any(|p| crate::boot::is_esp_kernel(p));
     if has(from) && !esp_kernels {
         return Err(format!("{what}: rEFInd reads the kernels from it with the ESP's {from} driver, and the ESP has no {to} driver{}, so it wouldn't find them", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
     }
@@ -673,7 +669,7 @@ fn refind_reads(
                     "dump the source again with this bko-holt, or restore without this --reformat",
                 ),
             };
-            return Err(format!("{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, and the dump's list of the ESP's files {why}, so whether the ESP has a {from} driver and no {to} driver isn't known{}; {way}", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
+            return Err(format!("{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, and the dump's list of the ESP's files {why}, so whether the ESP has a driver for {from} and none for {to} isn't known{}; {way}", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
         }
     }
     if esp_kernels {

@@ -69,11 +69,12 @@ Out, refused by `plan` with a reason:
   or no driver for either (audit rewrite-3).  The inventory lists about
   500 files of an ESP: what the old walk listed (it stops at the first
   directory it starts with 500 listed), and on top the `drivers*`
-  directories' and loader/entries' files it missed, and says `truncated`
-  (with `truncated_drivers`, the drivers directories not listed whole) when
-  it leaves any out (`truncated: false` on a list of 500 or more that left
-  nothing out; no key under that, as in older dumps); with no driver for
-  either type
+  directories' and loader/entries' files and the ESP's own kernels it
+  missed, and says `truncated` (with `truncated_drivers`, the drivers
+  directories not listed whole) when it leaves any file out, a non-empty
+  directory deeper than it walks included, however short the list
+  (`truncated: false` alone on a list of 500 or more that left nothing out;
+  neither key otherwise, as in older dumps); with no driver for either type
   listed and no kernel on the ESP, a drivers directory not listed whole, or
   a dump older than the flag that lists 500 files or more, is refused too
   (`refind_reads`; audit list A item 13);

@@ -1720,67 +1720,88 @@ fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
 /// line by the link: the snapshot, a raw volume load writes back
 /// unmounted, and nothing was restored into /srv.  The dump takes the
 /// mounted origin (by its mount's source), and load refuses a dump that
-/// took the snapshot (dump again).
+/// took the snapshot (dump again).  With the btrfs as the thin pool's
+/// first write, the pool's own devices, which show its superblock, are
+/// none of the devices the UUID names, in the dump or in load's refusal.
 #[test]
 fn fstab_names_the_mounted_btrfs_not_its_raw_thin_snapshot() {
-    let (t, r, o, sn, _) = btrfs_on_thin_origin_tree(false);
-    let old = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
-    t.file(
-        "/etc/fstab",
-        format!("{old}UUID={BTRFS_FSID} /srv btrfs defaults 0 0\n"),
-    )
-    .symlink(
-        &format!("/dev/disk/by-uuid/{BTRFS_FSID}"),
-        &format!("../../{sn}"),
-    );
-    let v = run(&t, true, r);
-    let srv = |v: &Value| {
-        arr(v, &["storage", "fstab"])
+    for pool_first in [false, true] {
+        let (t, r, o, sn, pool) = btrfs_on_thin_origin_tree(pool_first);
+        let old = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+        t.file(
+            "/etc/fstab",
+            format!("{old}UUID={BTRFS_FSID} /srv btrfs defaults 0 0\n"),
+        )
+        .symlink(
+            &format!("/dev/disk/by-uuid/{BTRFS_FSID}"),
+            &format!("../../{sn}"),
+        );
+        let v = run(&t, true, r);
+        let i = arr(&v, &["storage", "fstab"])
             .iter()
-            .find(|e| s(e, &["file"]) == "/srv")
-            .cloned()
-            .unwrap()
-    };
-    let e = srv(&v);
-    assert_eq!(s(&e, &["resolves_to"]), o, "{e:?}");
-    assert_eq!(s(&e, &["ambiguous", "picked_by"]), "mounted", "{e:?}");
-    let v = loadable(&v);
-    let b = qubes_plan(&v);
-    btrfs_origin_plan_ok(&b, "dump");
-    let on = format!(
-        "/dev/mapper/qubes_dom0-{}",
-        "vm-fedora-44-xfce-private-1794670063-back".replace('-', "--")
-    );
-    let mounts: Vec<String> = Stage::WRITING
-        .into_iter()
-        .flat_map(|st| b.stage(st))
-        .map(|c| c.argv.join(" "))
-        .filter(|l| l.starts_with("mount ") && l.ends_with("/mnt/bko-target/srv"))
-        .collect();
-    assert!(mounts.len() == 1 && mounts[0].contains(&on), "{mounts:#?}");
+            .position(|e| s(e, &["file"]) == "/srv")
+            .unwrap();
+        let e = &arr(&v, &["storage", "fstab"])[i];
+        assert_eq!(s(e, &["resolves_to"]), o, "{pool_first}: {e:?}");
+        assert_eq!(
+            s(e, &["ambiguous", "picked_by"]),
+            "mounted",
+            "{pool_first}: {e:?}"
+        );
+        let devices: Vec<&str> = arr(e, &["ambiguous", "devices"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(devices, [o.as_str(), sn.as_str()], "{pool_first}: {e:?}");
+        let v = loadable(&v);
+        let b = qubes_plan(&v);
+        btrfs_origin_plan_ok(&b, "dump");
+        let on = format!(
+            "/dev/mapper/qubes_dom0-{}",
+            "vm-fedora-44-xfce-private-1794670063-back".replace('-', "--")
+        );
+        let mounts: Vec<String> = Stage::WRITING
+            .into_iter()
+            .flat_map(|st| b.stage(st))
+            .map(|c| c.argv.join(" "))
+            .filter(|l| l.starts_with("mount ") && l.ends_with("/mnt/bko-target/srv"))
+            .collect();
+        assert!(
+            mounts.len() == 1 && mounts[0].contains(&on),
+            "{pool_first}: {mounts:#?}"
+        );
 
-    // As the dump before had it: the snapshot, by udev's link.
-    let i = arr(&v, &["storage", "fstab"])
-        .iter()
-        .position(|e| s(e, &["file"]) == "/srv")
-        .unwrap()
-        .to_string();
-    let mut older = v.clone();
-    set_in(
-        &mut older,
-        &["storage", "fstab", &i, "resolves_to"],
-        Value::from(sn.as_str()),
-    );
-    set_in(
-        &mut older,
-        &["storage", "fstab", &i, "ambiguous", "picked_by"],
-        Value::from("udev_link"),
-    );
-    let p = qubes_plan(&older).problems;
-    let want = format!(
-        "fstab's /srv (UUID={BTRFS_FSID}) is on {sn}, a raw volume, but {o} holds that filesystem too and load makes it: the dump took the raw one, so the backup's files under /srv would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)"
-    );
-    assert!(p.iter().any(|x| **x == *want), "{p:#?}");
+        // As the dump before had it: the snapshot, by udev's link, and
+        // with the btrfs first in the pool the visible pool LV listed too.
+        let i = i.to_string();
+        let mut older = v.clone();
+        set_in(
+            &mut older,
+            &["storage", "fstab", &i, "resolves_to"],
+            Value::from(sn.as_str()),
+        );
+        set_in(
+            &mut older,
+            &["storage", "fstab", &i, "ambiguous", "picked_by"],
+            Value::from("udev_link"),
+        );
+        let listed: Vec<Value> = pool
+            .last()
+            .into_iter()
+            .chain([&o, &sn])
+            .map(|d| Value::from(d.as_str()))
+            .collect();
+        set_in(
+            &mut older,
+            &["storage", "fstab", &i, "ambiguous", "devices"],
+            Value::Arr(listed),
+        );
+        let p = qubes_plan(&older).problems;
+        let want = format!(
+            "fstab's /srv (UUID={BTRFS_FSID}) is on {sn}, a raw volume written back unmounted, though load makes {o}, where the dump found that filesystem too: the backup's files under /srv would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)"
+        );
+        assert!(p.iter().any(|x| **x == *want), "{pool_first}: {p:#?}");
+    }
 }
 
 /// audit b1 rerun U2: the btrfs was the thin pool's first write, so the

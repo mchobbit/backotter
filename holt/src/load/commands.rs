@@ -7937,21 +7937,32 @@ impl Builder<'_> {
                 // thin origin and an idle thin snapshot of it (one UUID)
                 // fstab got the snapshot, a raw volume, by udev's link:
                 // what the backup has under FILE would be restored nowhere.
+                // (A thin pool's own devices, which show the LV written
+                // first into the pool, are no such device.)
+                let pool_own = |d: &str| {
+                    self.layout.arr(&["storage", "dm_devices"]).iter().any(|x| {
+                        s(x, "name").as_deref() == Some(d) && super::layout::thin_pool_own(x)
+                    })
+                };
                 let made: Vec<String> = e
                     .at(&["ambiguous", "devices"])
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .filter(|d| *d != src && !self.is_raw_volume(d) && self.names.dev(d).is_some())
+                    .filter(|d| {
+                        *d != src
+                            && !self.is_raw_volume(d)
+                            && !pool_own(d)
+                            && self.names.dev(d).is_some()
+                    })
                     .map(str::to_string)
                     .collect();
                 if !fell_back && !made.is_empty() {
                     let spec = s(e, "spec").unwrap_or_default();
                     self.problems.push(format!(
-                        "fstab's {file} ({spec}) is on {src}, a raw volume, but {} {} that filesystem too and load makes it: the dump took the raw one, so the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
-                        made.join(" and "),
-                        if made.len() == 1 { "holds" } else { "hold" }
+                        "fstab's {file} ({spec}) is on {src}, a raw volume written back unmounted, though load makes {}, where the dump found that filesystem too: the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
+                        made.join(" and ")
                     ));
                     continue;
                 }

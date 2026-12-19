@@ -550,7 +550,9 @@ impl Ctx<'_> {
     /// members, each a member of its own), a layer under another of them
     /// (an LVM origin's -real, an array's member) and a classic LVM
     /// snapshot beside its origin (lvm2 has udev give the origin the
-    /// links) aren't two.
+    /// links) aren't two.  A thin pool's own devices hold nothing a tag
+    /// names: what they show is the thin LV written first into the pool.
+    /// A btrfs is mounted by its mount's source (`mount_of`).
     fn tag(
         &self,
         sys: &Sys,
@@ -596,7 +598,10 @@ impl Ctx<'_> {
             ),
             _ => return None,
         };
-        let picked = pick(&*want)?;
+        // A thin pool's own devices show the superblock of the thin LV
+        // written first into the pool, and hold nothing of their own.
+        let want = |d: &Dev| want(d) && !btrfs::thin_pool_own(d);
+        let picked = pick(&want)?;
         let all: Vec<&Dev> = self.devs.iter().filter(|d| want(d)).collect();
         let top: Vec<&Dev> = all
             .iter()

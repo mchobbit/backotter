@@ -133,8 +133,9 @@ fn copies_apart<'a>(
 /// `_tmeta`, `-tpool` and the visible pool LV over them, `lv_layer` in
 /// storage.dm_devices): the start of its data is a thin LV's first chunk,
 /// so it shows that LV's superblock (a btrfs as the pool's first write)
-/// without being a device of it (audit b1 rerun, U2).
-fn thin_pool_own(d: &Dev) -> bool {
+/// without being a device of it (audit b1 rerun, U2), nor holding what
+/// an fstab or crypttab tag names (`Ctx::tag`).
+pub(super) fn thin_pool_own(d: &Dev) -> bool {
     d.b.dm_uuid
         .as_deref()
         .and_then(|u| u.strip_prefix("LVM-"))

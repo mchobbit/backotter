@@ -27,6 +27,10 @@ tag=$(date +%Y%m%d-%H%M%S)
 ram=/mnt/bko-ram/rescue-gui-flow-$tag
 shots=$HOME/backotter-work/rescue-gui-shots/flow
 echo "flow-test: $host, $ram"
+# The RAM dir goes whatever happens (a Ctrl-C, an rsync failing under -e);
+# the screenshots and a failure's log are fetched before it.
+trap 'ssh "$host" "rm -rf $ram" || true' EXIT
+trap 'exit 130' INT TERM
 rsync -aR --delete --exclude target --exclude __pycache__ \
     rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue rescue-gui \
     "$host:backotter-work/rescue-gui-wt/"
@@ -35,7 +39,8 @@ ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:flow-$tag ./cmp-run.sh -
     set -e
     export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=$ram/target
     mkdir -p $ram
-    (cd ~/backotter-work/rescue-gui-wt/rescue && cargo build --locked --offline 2>&1 | tail -2)
+    (cd ~/backotter-work/rescue-gui-wt/rescue && cargo build --locked --offline) > $ram/build.log 2>&1 || {
+        tail -40 $ram/build.log; exit 1; }
     WORK=$ram BKO_RESCUE=$ram/target/debug/bko-rescue BKO_RESCUE_GUI_SHOTS=$ram/flow-shots \
         ~/backotter-work/rescue-gui-wt/rescue-gui/check.sh $* > $ram/check.log 2>&1 || {
         grep -v \"^[<>] \" $ram/check.log | tail -60; exit 1; }
@@ -51,6 +56,5 @@ if [ "$rc" -ne 0 ]; then
     rsync -a "$host:$ram/check.log" "$shots/" 2>/dev/null || true
     echo "flow-test: FAIL ($rc); check.log in $shots" >&2
 fi
-ssh "$host" "rm -rf $ram"
 echo "flow-test: screenshots in $shots"
 exit "$rc"

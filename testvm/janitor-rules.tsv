@@ -96,6 +96,7 @@
 /mnt/bko-ram/midnightbsd41-wt	record	-	report	-	*	midnightbsd/src-upgrade.sh's SCRATCH_DIR (its build disk, kept when a run fails, for RESUME=1); listed only: /mnt/bko-ram is protected (a PASS deletes the build disk; a failure's is moved to /bkoscratch/midnightbsd41-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/obarun-wt-run*	record	-	report	-	*	obarun-bootstrap-qemu.sh's WORK_DIRs, one a rehearsal (clementi; docs/design/obarun.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and DISK_DIR's NVMe image are kept in /bkoscratch/obarun-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/gnomeos-bs-r*	record	-	report	-	*	gnomeos-bootstrap-qemu.sh's WORK_DIRs (cinqcent); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; the runs' logs are kept in ~/backotter-work/gnomeos-bs-logs, small)
+/mnt/bko-ram/rescue-gui-*	record	-	report	-	*	bko-rescue-gui's test work (rescue-gui/check.sh's WORK, flow-test.sh's cargo target and shots; docs/design/ui.md, "Development and tests"); listed only: /mnt/bko-ram is protected (both scripts delete what they made, on a failure too)
 
 # ---- rebuildable caches: deleted
 /bkoscratch/holt-warm/*	cache	days=3	delete	-	*	testvm/holt-warm rebuilds a tag cold; a test touches TAG/.last-used and writes target/, so idle = nothing in TAG changed; /bkoscratch/holt-warm itself (a bind mount on chopin) stays
@@ -106,6 +107,7 @@
 /bkoscratch/bko-audit/cache/target	cache	days=14	delete	-	*	cargo build output
 /bkoscratch/bko-audit/cache/gocache	cache	days=14	delete	-	*	go build cache
 {HOME}/backotter-work/rescue-gui-venv	cache	days=30	delete	-	*	bko-rescue-gui's PySide6 venv (docs/design/ui.md, "Development and tests"); rescue-gui/check.sh says how to make it again from rescue-gui/requirements.txt
+{HOME}/backotter-work/rescue-gui-wt	cache	days=30	delete	-	*	bko-rescue-gui's copy of the worktree on a host (rescue-gui/flow-test.sh rsyncs it again each run)
 /bkoscratch/bko-audit/cache/*	infra	-	keep	-	*	downloads (cargo-home, gomod)
 /bkoscratch/bko-audit/src	infra	-	keep	-
 

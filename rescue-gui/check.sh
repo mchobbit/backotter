@@ -12,8 +12,11 @@
 # from the GUI through the whole dry-run flow on testvm/rescue's fakes,
 # its screenshots in $WORK/flow-shots.  VENV (default
 # ~/backotter-work/rescue-gui-venv) holds PySide6 from requirements.txt;
-# WORK (default /mnt/bko-ram/rescue-gui-PID) holds the tests' temp files
-# and shots/, which the caller copies back and then deletes.
+# WORK holds the tests' temp files and shots/: a caller's WORK is the
+# caller's to copy back and delete.  With none given, check.sh makes
+# /mnt/bko-ram/rescue-gui-PID and deletes it at the end, on a failure too,
+# unless the shots step ran: then it stays for the caller to copy back and
+# delete (the janitor lists what is left).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 VENV=${VENV:-$HOME/backotter-work/rescue-gui-venv}
@@ -33,7 +36,11 @@ if [ -n "$missing" ]; then
     echo "  (installing one on a farm host is the user's OK: apt-get install -y ...)" >&2
     exit 2
 fi
-WORK=${WORK:-/mnt/bko-ram/rescue-gui-$$}
+if [ -z "${WORK:-}" ]; then
+    WORK=/mnt/bko-ram/rescue-gui-$$
+    trap '[ -e "$WORK/.keep" ] || rm -rf "$WORK"' EXIT
+    trap 'exit 130' INT TERM
+fi
 mkdir -p "$WORK"
 export TMPDIR="$WORK"
 export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QUICK_CONTROLS_STYLE=Basic
@@ -44,7 +51,7 @@ for step in "$@"; do
     case $step in
         protocol) "$py" -B -m unittest -v tests.test_protocol ;;
         dialogs) "$py" -B -m unittest -v tests.test_dialogs ;;
-        shots) "$py" -B tests/shots.py --out "$WORK/shots"; echo "shots in $WORK/shots" ;;
+        shots) : > "$WORK/.keep"; "$py" -B tests/shots.py --out "$WORK/shots"; echo "shots in $WORK/shots" ;;
         real)
             [ -n "${BKO_RESCUE:-}" ] || { echo "check.sh: real: set BKO_RESCUE to a bko-rescue built from this tree" >&2; exit 2; }
             BKO_RESCUE_GUI_SHOTS=${BKO_RESCUE_GUI_SHOTS:-$WORK/flow-shots} "$py" -B -m unittest -v tests.test_real_rescue

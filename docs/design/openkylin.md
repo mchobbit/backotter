@@ -1995,10 +1995,21 @@ Results (2026-12-20):
   gained openKylin's rules (55840702; the overlay mode from
   system-ovl.conf, 3087e878, after review). Restaged, verify again:
   RESULT PASS (missing 33, added 308, changed 304, none unexpected).
-- Not done: the rollback deployment's boot (`check-boot`, needs the
-  console). HoltTest1 on this layout (the user's request, 2026-12-20): the
-  `openkylin-custom` guest and ht1/vm-mount support are implemented ("HoltTest
-  guest", "The second guest"), not built or run yet.
+- HoltTest guest `openkylin-custom` built on Chopin (2026-12-20, from
+  9efd0e96, `LAYOUT=custom GUEST_OUT=~/backotter-work/vms/openkylin-custom`,
+  256 GiB virtio disk, port 3018): PASS; never in the vm-store.
+- HoltTest1 okc1 on it (bko-holt 40996e38ef5b, built from 8483b4a4; holt/src
+  unchanged since): RESULT PASS. The load refusals and dry run wrote
+  nothing; partition, assemble, format, mount, restore, boot and close
+  passed; the restored physical root lacks only /data, as the source;
+  fsmeta: 0 differences (34,357 from the boot stage); the restored disk
+  booted through the source's NVRAM entry; the default deployment (.1) and
+  the rollback (.0, through ht1's custom.cfg entry) are the source's; the
+  dumps agree (0 differences, 26 ignored, of 1090 fields). Report:
+  chopin:/bkoscratch/holttest1d/okc1/openkylin-custom/report.txt; Test2
+  ledger row chopin-20261220T214724Z-c4edad32.
+- Not done: the A100 rollback deployment's boot (`check-boot`, needs the
+  console).
 
 ## Rehearsal (QEMU, on a KVM host)
 

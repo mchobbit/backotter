@@ -196,8 +196,10 @@ if [[ ${HT_VARIANT:-} == rescue ]]; then
     RESCUE_UI=${HT_RESCUE_UI:-plain}
     [[ $RESCUE_UI == plain || $RESCUE_UI == full ]] || { echo "HT_RESCUE_UI: plain or full, not $RESCUE_UI" >&2; exit 2; }
     [[ -z ${HT_RESCUE_BIN:-} || -x ${HT_RESCUE_BIN:-} ]] || { echo "ht1: HT_RESCUE_BIN: no executable $HT_RESCUE_BIN" >&2; exit 2; }
-    for f in "$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py" \
-             "$(dirname "$T")/stick/layer/usr/lib/backotter/console" "$(dirname "$T")/stick/layer/usr/local/bin/bko-store"; do
+    # (The variant's own inputs: checked here, and their sha256s in logs/manifest.txt.)
+    RESCUE_INPUTS=("$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py"
+                   "$(dirname "$T")/stick/layer/usr/lib/backotter/console" "$(dirname "$T")/stick/layer/usr/local/bin/bko-store")
+    for f in "${RESCUE_INPUTS[@]}"; do
         [[ -r $f ]] || { echo "ht1: HT_VARIANT=rescue: no $f in this copy" >&2; exit 2; }
     done
     for c in mmd mcopy mdir qemu-io; do
@@ -4781,6 +4783,9 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
 say "HoltTest1 $G, run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ht_manifest "$RESCUER_IMG" "$BIN/bcachefs" "$BIN"/*.deb "$S/bko-holt"
 # t2-only: rescue
+# (The driver, its helpers and the launchers this copy puts on the image, by their sha256: the
+# manifest's own list has the harness, not them.)
+[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}"; do echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"; done >>"$R/logs/manifest.txt"
 # (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
 rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
 # t2-only-end

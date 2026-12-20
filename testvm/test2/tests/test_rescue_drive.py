@@ -130,6 +130,132 @@ class ByRow(unittest.TestCase):
         self.assertEqual(rd.by_row(text, self.PAIRS), [(1, "vdb", "vdc"), (2, "vda", "vdb")])
 
 
+class Sizes(unittest.TestCase):
+    """rescue-drive.py's gb, which must say a size as bko-rescue's gb (app/plan.rs) and
+    demo.rs's size do: checked against those functions' own Rust test values, read from the
+    Rust sources, so a change there that this copy doesn't follow fails here."""
+
+    def rust_cases(self):
+        import re
+        got = []
+        for rel, fn in (("rescue/src/app/plan.rs", "gb"), ("rescue/src/demo.rs", "size")):
+            with open(os.path.join(WT, rel)) as f:
+                text = f.read()
+            got += [(int(n.replace("_", "")), s) for n, s in
+                    re.findall(r"assert_eq!\(%s\(([\d_]+)\), \"([^\"]+)\"\)" % fn, text)]
+        return got
+
+    def test_as_the_rust_tests_say(self):
+        cases = self.rust_cases()
+        self.assertGreaterEqual(len(cases), 9, cases)
+        for n, want in cases:
+            self.assertEqual(rd.gb(n), want, n)
+
+    def test_the_harness_sizes(self):
+        # A 16 GiB target (the BSD guests'), the illumos decoy 2 GiB more, MB below 1 GB.
+        self.assertEqual(rd.gb(16 << 30), "17.2 GB")
+        self.assertEqual(rd.gb(18 << 30), "19.3 GB")
+        self.assertEqual(rd.gb(5_500_000), "5.50 MB")
+        self.assertEqual(rd.gb(55_000_000), "55.0 MB")
+
+
+# rescue/src/app/disks.rs one_disk_rows: a full-screen row "NAME (24 wide) SIZE (7)  SERIAL"
+# after its radio button, in a box; a plain one "N) NAME, SIZE, SERIAL[: VERDICT]".
+def full_chooser(*rows):
+    return "".join("  | %s %-24s%7s  no serial            |\n  |       (empty)          |\n" % (b, n, s)
+                   for b, n, s in rows)
+
+
+def plain_chooser(*rows):
+    return ("Old disk 1 of 1: where does it go?\n" +
+            "".join("  %d) %s, %s, no serial%s\n" % (i, n, s, v) for i, (n, s, v) in enumerate(rows, 1)) +
+            "Choose [1-%d, b]: " % len(rows))
+
+
+class Pick(unittest.TestCase):
+    """The chooser's answer for a target: by its name; by its --target-size only where it has
+    one (illumos) and no row names it; never by size without one (the BSDs' decoy is the
+    target's size)."""
+
+    SIZES = {"c2t0d0": 16 << 30}
+
+    def test_by_size_one_row(self):
+        rows = [("1", "Virtio Block Device", "17.2 GB"), ("2", "Virtio Block Device", "19.3 GB")]
+        self.assertEqual(rd.by_size(rows, "c2t0d0", self.SIZES), rows[0])
+
+    def test_by_size_stops(self):
+        same = [("1", "Virtio Block Device", "17.2 GB"), ("2", "Virtio Block Device", "17.2 GB")]
+        for rows, sizes in ((same, self.SIZES), (same[:1], {}), ([("1", "x", "19.3 GB")], self.SIZES)):
+            with self.assertRaises(rd.Stop):
+                rd.by_size(rows, "c2t0d0", sizes)
+
+    def test_full_rows(self):
+        text = full_chooser(("(*)", "Virtio Block Device", "17.2 GB"), ("( )", "vtbd2", "19.3 GB"))
+        self.assertEqual([r[1:] for r in rd.full_rows(text)],
+                         [("Virtio Block Device", "17.2 GB"), ("vtbd2", "19.3 GB")])
+
+    def test_full_by_name(self):
+        text = full_chooser(("(*)", "vtbd2", "17.2 GB"), ("( )", "vtbd1", "17.2 GB"))
+        row, what, note = rd.full_pick(text, "vtbd1", {"vtbd1": 16 << 30})
+        self.assertIsNone(note)
+        self.assertTrue(row.match("( ) vtbd1                    17.2 GB  no serial"))
+        self.assertFalse(row.match("(*) vtbd2                    17.2 GB  no serial"))
+
+    def test_full_a_row_not_drawn_yet_without_a_size_is_waited_for_by_name(self):
+        # Only the decoy's row drawn, the target's still to come (the redraw's first reads): with
+        # no --target-size the driver goes on by the name (focus_to), never by size to the decoy.
+        text = full_chooser(("(*)", "vtbd2", "17.2 GB"))
+        row, what, note = rd.full_pick(text, "vtbd1", {})
+        self.assertIsNone(note)
+        self.assertFalse(row.match("(*) vtbd2                    17.2 GB  no serial"))
+        self.assertTrue(row.match("( ) vtbd1                    17.2 GB  no serial"))
+
+    def test_full_by_size_where_no_row_names_it(self):
+        text = full_chooser(("(*)", "Virtio Block Device", "19.3 GB"), ("( )", "Virtio Block Device", "17.2 GB"))
+        row, what, note = rd.full_pick(text, "c2t0d0", self.SIZES)
+        self.assertIn("by its size", note)
+        self.assertTrue(row.match("( ) Virtio Block Device      17.2 GB  no serial"))
+        self.assertFalse(row.match("(*) Virtio Block Device      19.3 GB  no serial"))
+
+    def test_full_by_size_of_two_alike_stops(self):
+        text = full_chooser(("(*)", "Virtio Block Device", "17.2 GB"), ("( )", "Virtio Block Device", "17.2 GB"))
+        with self.assertRaises(rd.Stop):
+            rd.full_pick(text, "c2t0d0", self.SIZES)
+
+    def test_plain_by_name(self):
+        text = plain_chooser(("vtbd2", "17.2 GB", ""), ("vtbd1", "17.2 GB", ""))
+        self.assertEqual(rd.plain_pick(text, "vtbd1", {}), ("2", None))
+
+    def test_plain_by_name_the_last_list(self):
+        # A chooser shown again (back, then the disk again): its last list counts.
+        text = plain_chooser(("vtbd1", "17.2 GB", "")) + "b\n" + plain_chooser(("vtbd2", "17.2 GB", ""), ("vtbd1", "17.2 GB", ""))
+        self.assertEqual(rd.plain_pick(text, "vtbd1", {})[0], "2")
+
+    def test_plain_by_size(self):
+        text = plain_chooser(("Virtio Block Device", "17.2 GB", ""), ("Virtio Block Device", "19.3 GB", ": bigger"))
+        n, note = rd.plain_pick(text, "c2t0d0", self.SIZES)
+        self.assertEqual(n, "1")
+        self.assertIn("by its size", note)
+
+    def test_plain_no_name_and_no_size_stops(self):
+        text = plain_chooser(("vtbd2", "17.2 GB", ""))
+        with self.assertRaises(rd.Stop):
+            rd.plain_pick(text, "vtbd1", {})
+
+
+class Prompts(unittest.TestCase):
+    def test_plain_review(self):
+        for s in ("Choose [r, c, b]: ", "Choose [r, c, a, b]: "):
+            self.assertTrue(rd.PLAIN_REVIEW.search(s), s)
+        for s in ("Choose [1-2, b]: ", "Choose [r, b]: ", "Choose [r, c, a]: "):
+            self.assertFalse(rd.PLAIN_REVIEW.search(s), s)
+
+    def test_which_backup_waits_for_the_list(self):
+        self.assertFalse(rd.FULL_NEWEST.search("  Which backup?\n  Reading backups\n"))
+        self.assertFalse(rd.FULL_NEWEST.search("  ( ) 19 Dec 2026 02:41 UTC   newest\n"))
+        self.assertTrue(rd.FULL_NEWEST.search("  | (*) 20 Dec 2026 02:41 UTC   4.5 GB   newest |\n"))
+
+
 class SerialReader(unittest.TestCase):
     def test_raw_until_the_first_escape_then_the_screen(self):
         a, b = socket.socketpair()

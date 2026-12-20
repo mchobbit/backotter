@@ -25,7 +25,8 @@ interpreter held to that profile (plain mode: no escape at all).
 read off the screen: the machine named NAME, the password, the newest
 backup, each old disk onto its target as --map says (the old disk whose row
 names SRC; by position only where rows show models: by_row; a target by its
---target-size where no chooser row names it: by_size), the passphrase from
+--target-size where no chooser row names it, only for a target given one,
+ht1-bsd.sh's illumos: by_size), the passphrase from
 --passphrase-file twice on each Passphrase screen, each disk's size and name
 as its row asks, Restore); --ui plain presses P on the first screen and
 answers plain mode's numbered questions.  It waits for "NAME is restored",
@@ -265,6 +266,53 @@ def by_size(rows, tgt, sizes):
     return hit[0]
 
 
+def full_rows(text):
+    """A full-screen chooser's rows in TEXT, "(.) LABEL  SIZE": [(row, label, size text)]."""
+    return [(m.group(0), m.group(1), m.group(2))
+            for m in re.finditer(r"\(.\) (\S.*?)\s+([0-9.]+ [MGT]B)\b", text)]
+
+
+def full_pick(text, tgt, sizes):
+    """The full-screen chooser in TEXT (drawn whole) answered for the target TGT: (the focused
+    row's pattern to move to, what it is, a note or None).  The row that names TGT; else, only
+    where TGT has a --target-size (illumos, whose rows name no disk), the one row of its size
+    (by_size).  Without a size the named row is gone to as ever (focus_to presses on to it,
+    or stops): a size fallback there could take a decoy of the same size whose row was drawn
+    first (the BSDs' decoy is the target's size)."""
+    named = re.compile(r"\(.\) %s\b" % re.escape(tgt))
+    if named.search(text) or tgt not in sizes:
+        return named, "the disk %s" % tgt, None
+    _, label, size = by_size(full_rows(text), tgt, sizes)
+    return (re.compile(r"\(.\) %s\s+%s\b" % (re.escape(label), re.escape(size))),
+            "the disk %s by its size %s" % (tgt, size),
+            "disks: no row names %s: the row %s, %s, by its size" % (tgt, label, size))
+
+
+def plain_rows(text):
+    """Plain mode's chooser rows in TEXT, "N) LABEL, SIZE": [(N, label, size text)]."""
+    return re.findall(r"(\d+)\) ([^,\n]+), ([0-9.]+ [MGT]B)", text)
+
+
+def plain_pick(text, tgt, sizes):
+    """Plain mode's chooser in TEXT answered for the target TGT: (the number to type, a note
+    or None).  The last row that names TGT; else, only where TGT has a --target-size, the one
+    row of its size (by_size).  Stop otherwise."""
+    m = re.findall(r"(\d+)\) %s[,: ]" % re.escape(tgt), text)
+    if m:
+        return m[-1], None
+    if tgt not in sizes:
+        raise Stop("plain: no row for the disk %s in %r" % (tgt, text[-800:]))
+    n = by_size(plain_rows(text), tgt, sizes)[0]
+    return n, "disks: no row names %s: row %s by its size, %s" % (tgt, n, gb(sizes[tgt]))
+
+
+# Which backup?'s list on the full screen, the newest chosen (waited for, not its title: rt14v).
+FULL_NEWEST = re.compile(r"\(\*\) .*newest")
+# Plain Review's choice: "a) Advanced" only where a reformat is possible (review.rs), not on
+# the BSDs, where it is "Choose [r, c, b]: " (rt14v).
+PLAIN_REVIEW = re.compile(r"Choose \[r, c(?:, a)?, b\]: ")
+
+
 def wait_any(d, phrases, secs, since=None):
     """Until one of PHRASES shows (plain mode: in the text after SINCE); its index."""
     end = time.time() + secs
@@ -333,7 +381,7 @@ class Flow:
         # rt14v's netbsd11 and openbsd8 had the title over the last screen's "Reading
         # backups"): the list is waited for, not read at the title.
         try:
-            wait_any(d, [re.compile(r"\(\*\) .*newest")], 30)
+            wait_any(d, [FULL_NEWEST], 30)
         except Stop:
             raise Stop("Which backup? doesn't have the newest chosen: %s" % d.screen.text())
         d.keys("Enter")
@@ -388,19 +436,15 @@ class Flow:
                 self.focus_to(on, keys=("Up",), most=2 * len(self.map) + 2, what="old disk %d" % k)
             d.keys("Enter")
             d.wait("Old disk %d of %d: where does it go?" % (k, len(self.map)), secs=60)
-            d.pump(0.5)
+            # (The chooser's title comes before its rows: the redraw is read to its end before
+            # the rows are, or a row not drawn yet would look missing.)
+            d.quiet(0.5, 5)
             if says(d, NO_CANDIDATES):
                 raise Stop("Disks: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.screen.text())))
-            named = re.compile(r"\(.\) %s\b" % re.escape(tgt))
-            if named.search(d.screen.text()):
-                self.focus_to(lambda f: named.match(f[0]) is not None, what="the disk %s" % tgt)
-            else:
-                rows = [(m.group(0), m.group(1), m.group(2)) for m in
-                        re.finditer(r"\(.\) (\S.*?)\s+([0-9.]+ [MGT]B)\b", d.screen.text())]
-                _, label, size = by_size(rows, tgt, self.a.target_sizes)
-                self.log("disks: no row names %s: the row %s, %s, by its size" % (tgt, label, size))
-                row = re.compile(r"\(.\) %s\s+%s\b" % (re.escape(label), re.escape(size)))
-                self.focus_to(lambda f: row.match(f[0]) is not None, what="the disk %s by its size %s" % (tgt, size))
+            row, what, note = full_pick(d.screen.text(), tgt, self.a.target_sizes)
+            if note:
+                self.log(note)
+            self.focus_to(lambda f: row.match(f[0]) is not None, what=what)
             d.keys("Enter")
             i = wait_any(d, ["Where each disk goes", "This disk is much bigger"], 120)
             if i == 1:
@@ -500,13 +544,9 @@ class Flow:
             d.wait("where does it go?", secs=60, since=m2)
             if wait_any(d, ["Choose [", NO_CANDIDATES], 60, since=m2) == 1:
                 raise Stop("plain: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.text[m2:].decode(errors="replace"))))
-            try:
-                n = self.plain_choose(r"(\d+)\) %s[,: ]" % re.escape(tgt), m2, "the disk %s" % tgt)
-            except Stop:
-                text = d.text[m2:].decode(errors="replace").replace("\r", "")
-                rows = re.findall(r"(\d+)\) ([^,\n]+), ([0-9.]+ [MGT]B)", text)
-                n = by_size(rows, tgt, self.a.target_sizes)[0]
-                self.log("disks: no row names %s: row %s by its size, %s" % (tgt, n, gb(self.a.target_sizes[tgt])))
+            n, note = plain_pick(d.text[m2:].decode(errors="replace").replace("\r", ""), tgt, self.a.target_sizes)
+            if note:
+                self.log(note)
             m = d.mark()
             d.type(n, line=True)
             i = wait_any(d, [overview, "much bigger"], 120, since=m)
@@ -515,9 +555,7 @@ class Flow:
         self.step("disks")
         m = d.mark()
         d.type("o", line=True)
-        # (Review's "a) Advanced" only where a reformat is possible (review.rs): not on the
-        # BSDs, rt14v, where the choice is "Choose [r, c, b]: ".)
-        review = re.compile(r"Choose \[r, c(?:, a)?, b\]: ")
+        review = PLAIN_REVIEW
         while True:
             i = wait_any(d, ["Passphrase: ", "or b to go back: ", review, "Problem:"], 600, since=m)
             text = d.text[m:].decode(errors="replace").replace("\r", "")

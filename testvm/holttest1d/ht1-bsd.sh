@@ -88,8 +88,10 @@ if [[ $VARIANT == rescue ]]; then
     for v in HT_RESCUE_BIN HT_RESCUE_HOLT; do
         [[ -z ${!v:-} || ( -f ${!v} && -x ${!v} ) ]] || { echo "ht1-bsd: $v: no executable ${!v}" >&2; exit 2; }
     done
-    for f in "$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py" \
-             "$(dirname "$T")/stick/bsd/console" "$(dirname "$T")/stick/haiku/console" "$(dirname "$T")/stick/haiku/on-serial.py"; do
+    # (The variant's own inputs: checked here, and their sha256s in logs/manifest.txt.)
+    RESCUE_INPUTS=("$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py"
+                   "$(dirname "$T")/stick/bsd/console" "$(dirname "$T")/stick/haiku/console" "$(dirname "$T")/stick/haiku/on-serial.py")
+    for f in "${RESCUE_INPUTS[@]}"; do
         [[ -r $f ]] || { echo "ht1-bsd: HT_VARIANT=rescue: no $f in this copy" >&2; exit 2; }
     done
     for c in mmd mcopy mdir qemu-io; do
@@ -1674,6 +1676,19 @@ load_step() { local want=$1 name=$2; shift 2
 }
 
 # t2-only: rescue
+# Whether `load --only status`'s text in FILE (after bko-rescue's restore) has format "not
+# made yet" only for datasets of pools assemble finds missing: close exported them, and
+# status can't see an exported pool's datasets (rt14x's freebsd15, its root pool zroot).
+rescue_status_exported() {  # FILE
+    python3 -c '
+import re, sys
+t = open(sys.argv[1]).read()
+a = re.search(r"^assemble .*\(missing: (.*)\)\s*$", t, re.M)
+f = re.search(r"^format .*\(not made yet: (.*)\)\s*$", t, re.M)
+pools = [w[5:] for w in (a.group(1).split(", ") if a else []) if w.startswith("pool ")]
+names = f.group(1).split(", ") if f else []
+sys.exit(not (pools and names and all(n.split("/")[0] in pools for n in names)))' "$1"
+}
 # HT_VARIANT=rescue's config partition (RT14; ht1.sh's rescue_config): the backup's
 # hostname and repository ID (the backup's rescuer read them: logs/rescue-snaps.json,
 # rescue-repo.json), and the source's dump as the machine's system.json, the repository
@@ -1864,9 +1879,12 @@ EOF
     rm -rf "$R/logs/rescue"
     # (DragonFly's sio drops input faster than boot-test.py's TYPING_RATE, as img-boot.py types.)
     local rate=(); [[ $PLAT == dragonfly ]] && rate=(--rate 960)
+    # (The sizes only where the chooser's rows name no disk and the decoy is bigger: illumos.
+    # Elsewhere the decoy is the target's size, and a target picked by its size could be it.)
+    local tsize=(); [[ $PLAT != illumos ]] || tsize=(--target-size "$(IFS=,; echo "${sizes[*]}")")
     timeout 4500 python3 -B "$HERE/rescue-drive.py" --socket "$IMG_BOOT_RELAY" --ui "$RESCUE_UI" --hostname "$RESCUE_HOST" \
         --password-file "$R/repo-password" --map "$(IFS=,; echo "${pairs[*]}")" --out "$R/logs/rescue" --timeout 3600 "${rate[@]}" \
-        --rescue-bin "$rbin" --target-size "$(IFS=,; echo "${sizes[*]}")" "${restart[@]}" > "$R/logs/rescue-drive.log" 2>&1
+        --rescue-bin "$rbin" "${tsize[@]}" "${restart[@]}" > "$R/logs/rescue-drive.log" 2>&1
     rc=$?
     why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \
               "$R/logs/rescue/result.json" 2>/dev/null)
@@ -1891,14 +1909,7 @@ EOF
                 # datasets: format's row says "not made yet" for them, assemble's "missing:
                 # pool P" (rt14x's freebsd15, its root pool zroot).  So only a dataset of a pool
                 # that assemble finds is held to it there.
-                if [[ $st == format ]] && python3 -c '
-import re, sys
-t = open(sys.argv[1]).read()
-a = re.search(r"^assemble .*\(missing: (.*)\)\s*$", t, re.M)
-f = re.search(r"^format .*\(not made yet: (.*)\)\s*$", t, re.M)
-pools = [w[5:] for w in (a.group(1).split(", ") if a else []) if w.startswith("pool ")]
-names = f.group(1).split(", ") if f else []
-sys.exit(not (pools and names and all(n.split("/")[0] in pools for n in names)))' "$sf"; then
+                if [[ $st == format ]] && rescue_status_exported "$sf"; then
                     say "note: status after bko-rescue's restore: format's row can't see the exported pools' datasets ($(grep '^assemble ' "$sf" | sed 's/.*(missing: //; s/)[[:space:]]*$//'), exported by close)"
                     continue
                 fi
@@ -2475,6 +2486,9 @@ be_sh=(); [[ $PLAT != illumos ]] || be_sh=("$HERE/ht1-illumos-be.sh")
 if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" "$HERE/img-boot.d/$PLAT.json" "$T/../stick/boot-test.py" "${be_sh[@]}"
 else ht_manifest "$rimg" "${be_sh[@]}"; fi
 # t2-only: rescue
+# (The driver, its helpers and the launchers this copy puts on the image, by their sha256: the
+# manifest's own list has the harness, not them.)
+[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}"; do echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"; done >>"$R/logs/manifest.txt"
 # (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
 rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
 # t2-only-end

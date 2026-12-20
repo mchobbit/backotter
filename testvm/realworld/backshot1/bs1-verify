@@ -134,7 +134,10 @@
 # layout (PARTUUID, else UUID), mounted read-only under RO_MOUNTS for the
 # tree and taken down with it; one that can't be (an encrypted volume that
 # isn't open, no such device, ZFS) is said, and its files show as missing
-# (mount_unlisted in bs1-common).  Not on FreeBSD.
+# (mount_unlisted in bs1-common).  A btrfs subvolume of a filesystem nothing
+# mounts is bound from its top level, mounted read-only under RO_MOUNTS
+# too, and the subvolume check sees it at its path (btrfs_subvols_check
+# runs after the tree is made).  Not on FreeBSD.
 #
 # The check and --boot hold a sleep, idle and lid-switch inhibitor while
 # they run (hold_awake in bs1-common).
@@ -788,7 +791,10 @@ btrfs_subvols_same() {
 # ostree's included, the btrfs subvolumes are the baseline's.  A baseline
 # without the record (a phase 1 from before it: every backup on mybig512
 # until GF3) is skipped, and said; one with no btrfs in it has nothing to
-# compare.  Not on FreeBSD.
+# compare.  Not on FreeBSD.  Run once the files' tree is made: a btrfs the
+# backup had that nothing mounts now (a subvolume mounted by hand, the
+# A100's /srv/btr, 2026-12-20) is mounted then (mount_unlisted), and
+# btrfs_subvols takes that mount as at the backup's path.
 btrfs_subvols_check() {
     local base=$RUN/baseline/btrfs-subvolumes.txt
     [[ -z $FREEBSD ]] || return 0
@@ -800,7 +806,6 @@ btrfs_subvols_check() {
     check "the btrfs subvolumes are the baseline's, by path and read-only flag (btrfs-subvolumes-compare.txt)" btrfs_subvols_same
     [[ ! -s $ATTEMPT/btrfs-subvolumes-compare.txt ]] || head -n 20 "$ATTEMPT/btrfs-subvolumes-compare.txt" | sed 's/^/        /' | tee -a "$LOG"
 }
-btrfs_subvols_check
 
 step "the layout, as the restored system sees it"
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
@@ -822,6 +827,7 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$tree_layout" 2>/de
 # (bs1-common-freebsd's make_tree): there only what is mounted now.
 TREE_BASELINE=$RUN/layout.json
 make_tree "$disk" "$tree_layout"
+btrfs_subvols_check
 must python3 "$HERE/bs1-manifest" "$TREE" "$ATTEMPT/manifest-after.tsv"
 # --lvm: the dumps say which volume groups load left above the source's
 # seqno (a thin pool, a fit), whose LVM backup and archive may be written

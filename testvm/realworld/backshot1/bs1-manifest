@@ -131,6 +131,18 @@ put in /etc/tlp.d ("power": deepin_power).  Files under ostree/, persistent/ostr
 persistent/overlay/ and boot/immutable/ get the link count and flags columns:
 the three ostree repositories are linked into them.  lastore's apt token
 (DEEPIN_SECRET) is listed with no hash and no size, and never read.
+
+A row is tab-separated, one a line, so a free-text field (the path, a link
+target or an alias's path, the attributes) holding a tab, a newline or a
+carriage return, or starting with ESCAPED, is written as ESCAPED and the
+field with those and the backslash escaped (\\t \\n \\r \\\\: field), and read
+back as it was (unfield).  No path starts with "/", so only such a field
+does; every other field is written as it always was, byte for byte, a
+backslash in it included.  A manifest from before that (the BackShot1 run
+of 2026-12-20 on the A100 had "tab<TAB>name" and "new<LF>line" on /) has
+those raw: read finds each row by its mode and number fields (_parse), a
+line that ends before its row does joined with the next (a newline in its
+name or link target), and the fields before the mode as its path (tabs).
 """
 
 import base64
@@ -2308,7 +2320,7 @@ def read_confs(path):
         for line in f:
             rel, _, rest = line.rstrip("\n").partition("\t")
             if rel != STEAMOS_CONF:
-                if not rel.startswith("/"):
+                if rel not in FIRST_ROWS:
                     break
                 continue
             name, _, b64 = rest.partition("\t")
@@ -2758,27 +2770,219 @@ def write(root, out, layout=None):
                     mark = ovl_entry_mark(root, rel, ovl)
                     if mark is not None:
                         xa = with_mark(xa, mark)
-                f.write("\t".join([rel, oct(st.st_mode), str(st.st_uid), str(st.st_gid), "-" if extra == "secret" and secret else str(st.st_size), str(st.st_mtime_ns), extra, xa] + (links or [])) + "\n")
+                f.write("\t".join([field(rel), oct(st.st_mode), str(st.st_uid), str(st.st_gid), "-" if extra == "secret" and secret else str(st.st_size), str(st.st_mtime_ns),
+                                   field(extra), field(xa)] + (links or [])) + "\n")
             dirs[:] = [n for n in dirs if n not in again]
 
 
-def read(path):
-    """The rows, by path, and the ostree default deployment (None if not ostree)."""
+# A free-text field that can't be written as it is (the docstring, above):
+# ESCAPED, then the field with ESCAPES' characters escaped.  It starts with
+# "/", which no path does (the first rows' own, below, are known names), nor
+# an attributes column (NAME=..., "-" or unreadable:N), and a link target
+# that starts with it is escaped too.
+ESCAPED = "//bs1-esc/"
+ESCAPES = {"\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r"}
+UNESCAPES = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+_UNSAFE = re.compile(r"[\t\n\r]")
+_ESCAPE = re.compile(r"\\(.)", re.S)
+# The first rows' names (write, above): not files.
+FIRST_ROWS = (DEEPIN_DEFAULT, OSTREE_DEFAULT, ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT)
+
+
+def field(v):
+    """V as a manifest field: as it is, or escaped (ESCAPED)."""
+    if not _UNSAFE.search(v) and not v.startswith(ESCAPED):
+        return v
+    return ESCAPED + "".join(ESCAPES.get(c, c) for c in v)
+
+
+def unfield(v):
+    """A manifest field as it was written from (field's inverse)."""
+    if not v.startswith(ESCAPED):
+        return v
+    return _ESCAPE.sub(lambda m: UNESCAPES.get(m.group(1), m.group(0)), v[len(ESCAPED):])
+
+
+def shown(rel):
+    """REL for a report line: as it is, or quoted where it holds a tab, a
+    newline or a carriage return."""
+    return repr(rel) if _UNSAFE.search(rel) else rel
+
+
+# A row's fields after its path: mode (oct()), uid, gid, size ("-": deepin's
+# secret), mtime_ns, then the free-text extra and attributes, and on a
+# regular file the link count and flags.  A manifest from before the
+# attributes column (2026-11-09) has seven fields a row.
+_MODE = re.compile(r"(?:0o)?[0-7]+")
+_HEAD = re.compile(r"(?:0o)?[0-7]+\t[0-9]+\t[0-9]+\t(?:[0-9]+|-)\t-?[0-9]+")
+_XA_PAIR = r"[^,=\t\n]+=[^,\t\n]*"
+_XA = re.compile(rf"-|unreadable:-?[0-9]+|{_XA_PAIR}(?:,{_XA_PAIR})*|{re.escape(ESCAPED)}.*", re.S)
+# How many lines one row may be spread over in a manifest from before the
+# escapes (a newline a line): a link target is at most PATH_MAX.
+JOIN_MAX = 4096
+
+
+def _head(f):
+    """The index of the mode field in a line's fields F: the first after a
+    path with the four number fields after it; None if there is none."""
+    for i in range(1, len(f) - 4):
+        if _HEAD.fullmatch("\t".join(f[i:i + 5])):
+            return i
+    return None
+
+
+def _parse(f, attrs=True):
+    """A row from a line's fields F, (rel, rest) as written; or "start" where
+    F has no mode field (the start of a path with a newline in it, or the
+    end of the last row's link target or alias's path, with one), "short"
+    where the row may go on in the next line (a link target or an alias's
+    path with a newline), "odd" where its tail isn't a row's.  ATTRS: the
+    manifest has the attributes column.  Where the path has tabs, the
+    fields before the mode are the path; where the link target (any extra
+    but a regular file's) has them, the fields between the mtime and the
+    attributes."""
+    i = _head(f)
+    if i is None:
+        return "start"
+    rel, head, tail = "\t".join(f[:i]), f[i:i + 5], f[i + 5:]
+    if not tail:
+        return "short"
+    reg = stat.S_ISREG(int(head[0], 8))
+    if not attrs:
+        if reg:
+            return (rel, head + tail) if len(tail) == 1 else "odd"
+        return rel, head + ["\t".join(tail)]
+    if reg:
+        # Its extra (a hash, secret, unreadable:N) has no tab.
+        return (rel, head + tail) if len(tail) in (2, 4) and _XA.fullmatch(tail[1]) else "short" if len(tail) == 1 else "odd"
+    if len(tail) < 2:
+        return "short"
+    if not _XA.fullmatch(tail[-1]):
+        return "odd"
+    return rel, head + ["\t".join(tail[:-1]), tail[-1]]
+
+
+def _lines(f):
+    """F's lines, each without its newline."""
+    for line in f:
+        yield line[:-1] if line.endswith("\n") else line
+
+
+def rows_of(path, bad=None):
+    """(rel, rest) of each of the manifest's rows, in order, with their free
+    fields as they were (unfield): the first rows' (FIRST_ROWS) as they are,
+    split.  BAD: _raw_rows'."""
+    return _decoded(_raw_rows(path, bad))
+
+
+def _raw_rows(path, bad=None):
+    """rows_of's rows, their fields as written.  A line that can't be read
+    as a row (a manifest written before the escapes, whose row this can't
+    tell) goes in BAD as (line number, text) and is passed over, where BAD
+    is a list; else it is an error."""
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        src = _lines(f)
+        # Seven fields a row (no attributes column) or more: by the first rows.
+        ahead = [line for _, line in zip(range(1000), src)]
+        heads = [len(p) for p in (x.split("\t") for x in ahead) if len(p) >= 7 and _MODE.fullmatch(p[1]) and p[0] not in FIRST_ROWS]
+        attrs = sum(n >= 8 for n in heads) >= sum(n == 7 for n in heads)
+        pending = list(reversed(ahead))       # a stack: the next line last
+
+        def take():
+            if pending:
+                return pending.pop()
+            return next(src, None)
+
+        def whole(text):
+            r = _parse(text.split("\t"), attrs)
+            return r if isinstance(r, tuple) else None
+
+        # The last row read, held back until the next line's row is found:
+        # a line that starts no row (no mode field in it) may be the end of
+        # its link target or alias's path, a newline in it after a tab.
+        # (text, row): its lines as written, and (rel, rest).
+        held, n = None, 0
+        while True:
+            line = take()
+            if line is None:
+                break
+            n += 1
+            f1 = line.split("\t")
+            if f1[0] in FIRST_ROWS:
+                if held:
+                    yield held[1]
+                held = None
+                yield f1[0], f1[1:]
+                continue
+            r = _parse(f1, attrs)
+            if r == "start" and attrs and held and (joined := whole(held[0] + "\n" + line)):
+                held = (held[0] + "\n" + line, joined)
+                continue
+            used = []
+            while not isinstance(r, tuple) and len(used) < JOIN_MAX:
+                nxt = take()
+                if nxt is None:
+                    break
+                # A row the next line holds whole isn't this one's: this one
+                # is a row whose attributes this can't read.
+                if r == "odd" and whole(nxt):
+                    pending.append(nxt)
+                    break
+                used.append(nxt)
+                r = _parse("\n".join([line, *used]).split("\t"), attrs)
+            if isinstance(r, tuple):
+                n += len(used)
+                text = "\n".join([line, *used])
+            else:
+                pending.extend(reversed(used))
+                i = _head(f1)
+                if i is not None:
+                    # As it was read before the escapes (but a path's tabs).
+                    r, text = ("\t".join(f1[:i]), f1[i:]), line
+                elif bad is not None:
+                    bad.append((n, line))
+                    continue
+                else:
+                    raise ValueError(f"{path}: line {n} isn't a manifest row: {line!r}")
+            if held:
+                yield held[1]
+            # Only a link target or an alias's path may go on after a newline.
+            held = (text, r) if not stat.S_ISREG(int(r[1][0], 8)) else None
+            if held is None:
+                yield r
+        if held:
+            yield held[1]
+
+
+def _decoded(rows):
+    """ROWS (_raw_rows') with their free fields as they were (unfield)."""
+    for rel, rest in rows:
+        if rel in FIRST_ROWS:
+            yield rel, rest
+            continue
+        n = len(rest)
+        if n > 5 and rest[5].startswith(ESCAPED) or n > 6 and rest[6].startswith(ESCAPED):
+            rest = list(rest)
+            rest[5:7] = map(unfield, rest[5:7])
+        yield (unfield(rel) if rel.startswith(ESCAPED) else rel), rest
+
+
+def read(path, bad=None):
+    """The rows, by path, and the ostree default deployment (None if not
+    ostree).  BAD: rows_of's."""
     rows, default, deepin = {}, None, False
-    with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        for line in f:
-            rel, *rest = line.rstrip("\n").split("\t")
-            if rel == DEEPIN_DEFAULT:
-                deepin = True
-                continue
-            if rel == OSTREE_DEFAULT:
-                default = rest[0]
-                continue
-            if rel in (ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT):
-                continue
-            # A socket belongs to the process that made it, and isn't backed up.
-            if not stat.S_ISSOCK(int(rest[0], 8)):
-                rows[rel] = rest
+    for rel, rest in rows_of(path, bad):
+        if rel == DEEPIN_DEFAULT:
+            deepin = True
+            continue
+        if rel == OSTREE_DEFAULT:
+            default = rest[0]
+            continue
+        if rel in (ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT):
+            continue
+        # A socket belongs to the process that made it, and isn't backed up.
+        if not stat.S_ISSOCK(int(rest[0], 8)):
+            rows[rel] = rest
     if default is None and not deepin and any(rel.startswith(ostree_paths.DEPLOY + "/") for rel in rows):
         # A manifest written before the row: from the tree's own links.
         links = {rel: r[5] for rel, r in rows.items() if stat.S_ISLNK(int(r[0], 8))}
@@ -3142,7 +3346,8 @@ def lvm_ok(rel, label, old, new, free):
 
 
 def compare(old_path, new_path, reformatted=False, lvm=None):
-    (old, odef), (new, ndef) = read(old_path), read(new_path)
+    unread = [(old_path, []), (new_path, [])]
+    (old, odef), (new, ndef) = read(old_path, unread[0][1]), read(new_path, unread[1][1])
     if reformatted:
         old = {p: without_btrfs_xattrs(r) for p, r in old.items()}
     aliases = sorted({rel for rows in (old, new) for rel, r in rows.items() if len(r) > 5 and r[5].startswith("alias:")})
@@ -3381,7 +3586,10 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
         print(f"gcov: {gcov} counter files (*.gcda) written by a coverage-built program since the backup: expected")
     if FWUPD_CONF in changed and not kept(FWUPD_CONF, held) and fwupd_conf_ok("changed", FWUPD_CONF, old, new):
         print(f"fwupd: its start made {FWUPD_CONF} 0640 (was 0644), nothing else of it changed: expected")
-    bad = [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
+    # A line of a manifest from before the escapes that read couldn't tell
+    # a row in: whatever file it was isn't compared.
+    bad = [f"unreadable: {path} line {n}: {line!r}" for path, lines in unread for n, line in lines]
+    bad += [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
     if kde:
         bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
@@ -3412,7 +3620,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
                                                          or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                          or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
-        bad += [f"{label}: {p}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
+        bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
     counted = sum(1 for p in set(old) & set(new) if linked(old[p]) and linked(new[p]))
     if counted:
         print(f"ostree: link counts and inode flags compared for {counted} regular files under "
@@ -3484,6 +3692,9 @@ def db_compare(old_path, new_path, volatile=TRUENAS_DB_VOLATILE):
 
 def main():
     a = sys.argv[1:]
+    # A path that isn't UTF-8 is reported with its bytes escaped, not a crash.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     if len(a) >= 3 and a[0] == "--compare":
         rest, reformatted, lvm = a[3:], False, None
         while rest:

@@ -93,10 +93,10 @@ class Record(unittest.TestCase):
         (self.t / "list_srv_data_x").write_text("")
         (self.t / "ro_srv_data_x").write_text("")
 
-    def record(self, path=None):
-        script = functions(BS1 / "bs1-common", "on_disk", "btrfs_subvols") + "\nbtrfs_subvols vda\n"
+    def record(self, path=None, unlisted=""):
+        script = functions(BS1 / "bs1-common", "on_disk", "unlisted_path", "btrfs_subvols") + "\nbtrfs_subvols vda\n"
         return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
-                              env={"PATH": path or f"{self.bin}:{os.environ['PATH']}", "T": str(self.t)})
+                              env={"PATH": path or f"{self.bin}:{os.environ['PATH']}", "T": str(self.t), "UNLISTED": unlisted})
 
     def test_mounts_and_subvolumes_of_the_disk(self):
         r = self.record()
@@ -114,6 +114,33 @@ class Record(unittest.TestCase):
         # Listed by the system's own mount, never the tree's or another disk's.
         targets = {l.split()[-1] for l in (self.t / "btrfs.log").read_text().splitlines()}
         self.assertEqual(targets, {"/", "x"})
+
+    def test_verify_mount_of_a_hand_mounted_subvolume(self):
+        """bs1-verify's tree: the A100's /srv/btr (subvol=data, in no fstab,
+        2026-12-20) mounted by mount_unlisted, bound from its top level at
+        RO_MOUNTS/.btrfs/UUID: recorded as at /srv/btr, listed from where it
+        is, the top level's own mount left out."""
+        (self.t / "findmnt").write_text(FINDMNT + "\n".join([
+            r"/dev/vda4 /run/bs1-ro/.btrfs/c0ffee /",
+            r"/dev/vda4[/data] /run/bs1-ro/srv/btr /data",
+            r"/dev/vda4[/data] /run/bs1-src/srv/btr /data",
+        ]) + "\n")
+        (self.t / "list_run_bs1-ro_srv_btr").write_text(
+            "ID 256 gen 9 top level 5 path <FS_TREE>/data\nID 257 gen 9 top level 256 path data/nested\n"
+            "ID 258 gen 9 top level 5 path <FS_TREE>/other\n")
+        (self.t / "ro_run_bs1-ro_srv_btr").write_text("")
+        r = self.record(unlisted="/srv/btr\t/run/bs1-ro/srv/btr\tbtrfs\tunlisted\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertIn("fs\t/srv/btr\t/dev/vda4", lines)
+        self.assertEqual([l for l in lines if "\t/srv/btr\t" in l and l.startswith("mount")], ["mount\t/srv/btr\t/srv/btr\t/data"])
+        self.assertEqual(sorted(l for l in lines if l.startswith("subvol\t/srv/btr")),
+                         ["subvol\t/srv/btr\trw\tdata", "subvol\t/srv/btr\trw\tdata/nested", "subvol\t/srv/btr\trw\tother"])
+        self.assertFalse([l for l in lines if "bs1-" in l], lines)
+        self.assertIn("/run/bs1-ro/srv/btr", (self.t / "btrfs.log").read_text())
+        # Without UNLISTED (phase 1, or a mount verify didn't make): left out.
+        r = self.record()
+        self.assertFalse([l for l in r.stdout.splitlines() if "/srv/btr" in l or "bs1-" in l], r.stdout)
 
     def test_no_btrfs_nothing(self):
         (self.t / "findmnt").unlink()
@@ -239,6 +266,18 @@ class Compare(unittest.TestCase):
         r = self.compare(before, after)
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def test_hand_mounted_subvolume_through_verify_mount(self):
+        """The A100's /srv/btr: data and data/nested compared, other (outside
+        the backup's mounts) left out; before verify mounted it, nothing."""
+        before = rec(("fs", "/srv/btr", "/dev/nvme0n1p5"), ("mount", "/srv/btr", "/srv/btr", "/data"),
+                     ("subvol", "/srv/btr", "rw", "data"), ("subvol", "/srv/btr", "rw", "data/nested"), ("subvol", "/srv/btr", "rw", "other"))
+        r = self.compare(before, before.replace("/dev/nvme0n1p5", "/dev/mapper/bko-holt-ro-1"))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("btrfs at /srv/btr: the baseline's 2 subvolumes, the same (1 left out", r.stdout)
+        r = self.compare(before, before.replace("subvol\t/srv/btr\trw\tdata/nested\n", ""))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("missing: data/nested (rw)", r.stdout)
+
     def test_reformatted_not_compared(self):
         r = self.compare(BASE, "", reformat="/home=xfs\n")
         self.assertEqual(r.returncode, 0, r.stdout)
@@ -319,10 +358,13 @@ class Check(unittest.TestCase):
         self.assertIn("fails=1", r.stdout)
 
     def test_called_outside_the_ostree_branch(self):
-        """In the checks every system gets, before the files' tree is made."""
+        """Once, on every system, right after the files' tree is made: a
+        btrfs subvolume the backup had that nothing mounts now is mounted
+        for the tree (mount_unlisted) and seen there."""
         text = (BS1 / "bs1-verify").read_text()
+        self.assertEqual(text.count("\nbtrfs_subvols_check\n"), 1)
         call = text.index("\nbtrfs_subvols_check\n")
-        self.assertLess(call, text.index('step "the layout, as the restored system sees it"'))
+        self.assertEqual(text.rindex('\nmake_tree "$disk" "$tree_layout"\n', 0, call + 1) + len('\nmake_tree "$disk" "$tree_layout"'), call)
         self.assertGreater(call, text.index('step "the checks"'))
         self.assertLess(text.rfind("\nif is_ostree; then\n", 0, call), text.rfind("\nfi\n", 0, call))
 

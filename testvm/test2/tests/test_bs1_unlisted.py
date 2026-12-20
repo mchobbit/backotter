@@ -149,7 +149,7 @@ esac
     def mount(self, doc, have="/\n/boot/efi"):
         p = self.write_layout(doc)
         pre = f'on_disk() {{ [[ $1 == {self.dev}/nvme0n1* ]]; }}'
-        r = self.bash(self.lib("unlisted_sources", "by_uuid", "mount_unlisted", pre=pre)
+        r = self.bash(self.lib("unlisted_sources", "by_uuid", "btrfs_top", "btrfs_sub_bind", "mount_unlisted", pre=pre)
                       + f'mount_unlisted nvme0n1 "{p}" "$(printf "{have}")"\nprintf "%s" "$UNLISTED"\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
@@ -219,23 +219,82 @@ esac
         self.assertIn(f"mount -t vfat -o ro,nodev,nosuid,noexec {p6} {self.ro}/boot/efi2", self.logged())
         self.assertIn("/boot/efi2\t", r.stdout)
 
-    def test_btrfs_subvolume(self):
-        p2 = self.node("nvme0n1p2")
-        fsu = "3c89faac-7096-4062-8443-05b69de2511b"
-        self.fakes({p2: ("btrfs", fsu)})
-        extra = [{"path": "/data", "from": "/data", "device": "nvme0n1p2", "fstype": "btrfs", "source": "/dev/nvme0n1p2", "subvol": "/@data"}]
+    FSU = "3c89faac-7096-4062-8443-05b69de2511b"
+
+    def btrfs_doc(self, *subvols):
+        """The A100's /srv/btr (2026-12-20): btrfs subvolumes mounted by hand,
+        in no fstab, each SUBVOLS' (PATH, SUBVOL)."""
+        extra = [{"path": path, "from": path, "device": "nvme0n1p2", "fstype": "btrfs", "source": "/dev/nvme0n1p2", "subvol": sv}
+                 for path, sv in subvols]
         doc = layout(extra)
         doc["storage"]["disks"][0]["partitions"][1]["content"]["type"] = "btrfs"
         doc["storage"]["disks"][0]["partitions"][1]["uuid"] = None
-        # Not in the kernel: no log replay to be had read-only, so left out.
-        r = self.mount(doc, have="/\n/boot/efi\n/mnt/debian")
-        self.assertIn("the btrfs subvolume /@data of a filesystem nothing mounts", r.stdout)
-        self.assertEqual(self.marked(r.stdout), [], r.stdout)
+        return doc
+
+    def test_btrfs_subvolume_in_the_kernel(self):
+        p2 = self.node("nvme0n1p2")
+        self.fakes({p2: ("btrfs", self.FSU)})
         # In the kernel (/sys/fs/btrfs/UUID): a second mount, by subvol=.
-        (self.sysbtrfs / fsu).mkdir()
-        r = self.mount(doc, have="/\n/boot/efi\n/mnt/debian")
+        (self.sysbtrfs / self.FSU).mkdir()
+        r = self.mount(self.btrfs_doc(("/data", "/@data")), have="/\n/boot/efi\n/mnt/debian")
         self.assertIn(f"mount -t btrfs -o ro,nodev,nosuid,noexec,subvol=/@data {p2} {self.ro}/data", self.logged())
+        self.assertFalse([x for x in self.logged() if x.startswith(("bko-holt", "mount --bind"))])
         self.assertIn("/data\t", r.stdout)
+
+    def test_btrfs_subvolume_nothing_mounts(self):
+        """Not in the kernel: its top level by bko-holt ro-mount (no log
+        replayed into the device) under RO_MOUNTS/.btrfs, once, and each
+        subvolume bound from there, read-only."""
+        p2 = self.node("nvme0n1p2")
+        self.fakes({p2: ("btrfs", self.FSU)})
+        top = self.ro / ".btrfs" / self.FSU
+        (top / "data/nested").mkdir(parents=True)
+        (top / "other").mkdir()
+        # findmnt: the top level is mounted once bko-holt has mounted it.
+        exe(self.bin / "findmnt", f'#!/bin/sh\nfor a; do l=$a; done\n[ -e {self.t}/top-up ] && [ "$l" = "{top}" ] && exit 0\nexit 1\n')
+        exe(self.bin / "bko-holt", f"#!/bin/sh\necho \"bko-holt $*\" >>{self.log}\ntouch {self.t}/top-up\n")
+        r = self.mount(self.btrfs_doc(("/srv/btr", "/data"), ("/srv/nest", "/data/nested")), have="/\n/boot/efi\n/mnt/debian")
+        log = self.logged()
+        self.assertEqual([x for x in log if x.startswith(("bko-holt", "mount"))], [
+            f"bko-holt ro-mount -t btrfs {p2} {top}",
+            f"mount --bind {top}/data {self.ro}/srv/btr",
+            f"mount -o remount,bind,ro {self.ro}/srv/btr",
+            f"mount --bind {top}/data/nested {self.ro}/srv/nest",
+            f"mount -o remount,bind,ro {self.ro}/srv/nest"])
+        self.assertNotIn("subvol=", "\n".join(log))
+        self.assertEqual(self.marked(r.stdout), [f"/srv/btr\t{self.ro}/srv/btr\tbtrfs\tunlisted",
+                                                 f"/srv/nest\t{self.ro}/srv/nest\tbtrfs\tunlisted"], r.stdout)
+        self.assertNotIn("bko-holt ro-mount reads the top level only", r.stdout)
+
+    def test_btrfs_top_ours_already_then_no_subvol_mount(self):
+        """In the kernel only by btrfs_sub_bind's own top level (an earlier
+        subvolume of it, maybe a snapshot bko-holt replayed the log into):
+        bound from there, never a second mount of the device."""
+        p2 = self.node("nvme0n1p2")
+        self.fakes({p2: ("btrfs", self.FSU)})
+        (self.sysbtrfs / self.FSU).mkdir()
+        top = self.ro / ".btrfs" / self.FSU
+        (top / "data").mkdir(parents=True)
+        exe(self.bin / "findmnt", f'#!/bin/sh\nfor a; do l=$a; done\n[ "$l" = "{top}" ] && exit 0\nexit 1\n')
+        r = self.mount(self.btrfs_doc(("/srv/btr", "/data")), have="/\n/boot/efi\n/mnt/debian")
+        self.assertEqual([x for x in self.logged() if x.startswith(("bko-holt", "mount"))], [
+            f"mount --bind {top}/data {self.ro}/srv/btr", f"mount -o remount,bind,ro {self.ro}/srv/btr"])
+        self.assertEqual(len(self.marked(r.stdout)), 1, r.stdout)
+
+    def test_btrfs_subvolume_not_there_or_top_fails(self):
+        p2 = self.node("nvme0n1p2")
+        self.fakes({p2: ("btrfs", self.FSU)})
+        top = self.ro / ".btrfs" / self.FSU
+        r = self.mount(self.btrfs_doc(("/srv/btr", "/data")), have="/\n/boot/efi\n/mnt/debian")
+        self.assertIn(f"the btrfs at {top} has no subvolume data", r.stdout)
+        self.assertIn("/srv/btr: the read-only mount of", r.stdout)
+        self.assertEqual(self.marked(r.stdout), [], r.stdout)
+        self.assertFalse([x for x in self.logged() if x.startswith("mount --bind")])
+        self.fakes({p2: ("btrfs", self.FSU)}, mount_rc=1)
+        (top / "data").mkdir(parents=True)
+        r = self.mount(self.btrfs_doc(("/srv/btr", "/data")), have="/\n/boot/efi\n/mnt/debian")
+        self.assertEqual(self.marked(r.stdout), [], r.stdout)
+        self.assertFalse([x for x in self.logged() if x.startswith("mount --bind")])
 
     def test_failed_mount_is_left_out(self):
         p3 = self.node("nvme0n1p3")

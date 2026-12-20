@@ -739,6 +739,15 @@ on_disk() {
     return 1
 }
 
+# unlisted_path MP: the PATH of UNLISTED's line (mount_unlisted's) for MP.
+unlisted_path() {
+    local path mp fs mark
+    while IFS=$'\t' read -r path mp fs mark; do
+        [[ $mark == unlisted && $mp == "$1" ]] && { printf '%s\n' "$path"; return 0; }
+    done <<<"${UNLISTED:-}"
+    return 1
+}
+
 # btrfs_subvols DISK: each btrfs filesystem mounted from DISK, its mounts and
 # its subvolumes (btrfs subvolume list -a: nested ones and those nothing
 # mounts too), for bs1-verify's btrfs_subvols_compare (GF3,
@@ -750,25 +759,35 @@ on_disk() {
 #   mount KEY TARGET FSROOT        (each mount: what the backup reached)
 #   subvol KEY ro|rw PATH          (PATH from the top level, no <FS_TREE>/)
 # Mounts of BackShot1's own (the tree at /run/bs1-src, RO_MOUNTS, the
-# snapshot's /mnt/bs1-src) aren't the system's, and are left out.  Nothing
+# snapshot's /mnt/bs1-src) aren't the system's, and are left out, but
+# bs1-verify's of a filesystem the backup had that nothing mounts now
+# (mount_unlisted's, UNLISTED): each such mount at RO_MOUNTS/PATH is
+# recorded as at PATH, where the backup had it, and listed from where it
+# is (a btrfs subvolume mounted by hand: the A100's /srv/btr).  Nothing
 # on a system without btrfs; says why on stderr and false if a btrfs is
 # mounted and its subvolumes can't be listed.
 btrfs_subvols() {
-    local disk=$1 mounts dev key out ro
+    local disk=$1 mounts dev key at out ro p
     mounts=$({ findmnt -rno SOURCE,TARGET,FSROOT -t btrfs || true; } | while read -r src target root; do
         target=$(printf '%b' "$target")
-        case $target in (/run/bs1-*|/mnt/bs1-*) continue ;; esac
+        at=$target
+        # bs1-verify: one mount_unlisted made for the tree (UNLISTED), as
+        # at the path the backup had it.
+        if p=$(unlisted_path "$at"); then target=$p
+        else case $target in (/run/bs1-*|/mnt/bs1-*) continue ;; esac
+        fi
         on_disk "$src" "$disk" || continue
-        printf '%s\t%s\t%s\n' "${src%%\[*}" "$target" "$(printf '%b' "$root")"
+        printf '%s\t%s\t%s\t%s\n' "${src%%\[*}" "$target" "$(printf '%b' "$root")" "$at"
     done | LC_ALL=C sort)
     [[ -n $mounts ]] || return 0
     command -v btrfs >/dev/null || { echo "btrfs isn't installed, and $(cut -f2 <<<"$mounts" | paste -sd ' ' -) are btrfs" >&2; return 1; }
     while read -r dev; do
         key=$(awk -F'\t' -v d="$dev" '$1 == d { print $2; exit }' <<<"$mounts")
+        at=$(awk -F'\t' -v d="$dev" '$1 == d { print $4; exit }' <<<"$mounts")
         printf 'fs\t%s\t%s\n' "$key" "$dev"
         awk -F'\t' -v d="$dev" -v k="$key" '$1 == d { print "mount\t" k "\t" $2 "\t" $3 }' <<<"$mounts"
-        out=$(btrfs subvolume list -a "$key") || { echo "btrfs subvolume list -a $key failed" >&2; return 1; }
-        ro=$(btrfs subvolume list -a -r "$key") || { echo "btrfs subvolume list -a -r $key failed" >&2; return 1; }
+        out=$(btrfs subvolume list -a "$at") || { echo "btrfs subvolume list -a $at failed" >&2; return 1; }
+        ro=$(btrfs subvolume list -a -r "$at") || { echo "btrfs subvolume list -a -r $at failed" >&2; return 1; }
         ro=$(awk '$1 == "ID" { printf "%s ", $2 }' <<<"$ro")
         awk -v k="$key" -v ro="$ro" '
             BEGIN { n = split(ro, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
@@ -1072,6 +1091,31 @@ by_uuid() {
     [[ -n $found ]] && printf '%s\n' "$found"
 }
 
+# btrfs_top DEVICE UUID: where btrfs_sub_bind mounts the top level of the
+# btrfs UUID (the device's name where the dump has no UUID).
+btrfs_top() {
+    if [[ $2 != - ]]; then printf '%s\n' "$RO_MOUNTS/.btrfs/$2"
+    else printf '%s\n' "$RO_MOUNTS/.btrfs/$(basename "$(readlink -f "$1")")"; fi
+}
+# btrfs_sub_bind DEVICE UUID SUBVOL MP: btrfs SUBVOL (from the top level, as
+# the dump has it: /data) of the filesystem UUID on DEVICE, which nothing
+# mounts, read-only at MP: its top level by bko-holt ro-mount at btrfs_top
+# (RO_MOUNTS/.btrfs/UUID, unless it is there already: one for every
+# subvolume of it), SUBVOL bound from there and made read-only.  The bind's
+# FSROOT is SUBVOL's, as the backup's mount had it (btrfs_subvols).
+# drop_tree takes both down (a snapshot bko-holt made goes with the last).
+btrfs_sub_bind() {
+    local dev=$1 sv=$3 mp=$4 top
+    top=$(btrfs_top "$1" "$2")
+    if ! findmnt -rn "$top" >/dev/null 2>&1; then
+        mkdir -p "$top" || { say "  note  can't make $top"; return 1; }
+        run "$BIN/bko-holt" ro-mount -t btrfs "$dev" "$top" || return 1
+    fi
+    [[ -d $top/${sv#/} ]] || { say "  note  the btrfs at $top has no subvolume ${sv#/}"; return 1; }
+    run mount --bind "$top/${sv#/}" "$mp" || return 1
+    run mount -o remount,bind,ro "$mp" || { umount "$mp"; return 1; }
+}
+
 # mount_unlisted DISK BASELINE LIST: each of unlisted_sources' filesystems,
 # found by PARTUUID, else by its filesystem's UUID (never by kernel name,
 # which may change at boot), on DISK, holding the type and UUID the dump
@@ -1079,8 +1123,10 @@ by_uuid() {
 # own (and drop_tree takes them down, the EXIT trap too): bko-holt ro-mount
 # for an XFS, ext3/4 or btrfs (its log read, never replayed into the
 # device), a plain read-only mount for the rest; a btrfs subvolume but the
-# top level by subvol=, only where the kernel has that filesystem already
-# (no log to replay).  UNLISTED: the tree's lines for them, PATH<tab>
+# top level by subvol= where the kernel has that filesystem already (no log
+# to replay), else bound from its top level's bko-holt ro-mount
+# (btrfs_sub_bind: the A100's /srv/btr, subvol=data, 2026-12-20).
+# UNLISTED: the tree's lines for them, PATH<tab>
 # RO_MOUNTS/PATH<tab>FSTYPE<tab>unlisted.  What can't be mounted (an
 # encrypted volume that isn't open, no such device, no filesystem or another,
 # a mount that fails) is said and left out: the compare then shows its
@@ -1111,8 +1157,6 @@ mount_unlisted() {
             elif [[ $got != "$fs" ]]; then why="$dev holds $got, not $fs"
             elif [[ $uuid != - && $(blkid -p -o value -s UUID "$dev" 2>/dev/null) != "$uuid" ]]; then
                 why="$dev's filesystem isn't UUID $uuid"
-            elif [[ $fs == btrfs && $sv != - && $sv != / && ! -d /sys/fs/btrfs/$uuid ]]; then
-                why="the btrfs subvolume $sv of a filesystem nothing mounts (bko-holt ro-mount reads the top level only)"
             fi
         fi
         if [[ -n $why ]]; then
@@ -1122,8 +1166,15 @@ mount_unlisted() {
         mp=$RO_MOUNTS$path
         if ! findmnt -rn "$mp" >/dev/null 2>&1; then
             mkdir -p "$mp" || { say "  note  $path: can't make $mp; not mounted for the tree"; continue; }
-            if [[ $fs == btrfs && $sv != - && $sv != / ]]; then
+            if [[ $fs == btrfs && $sv != - && $sv != / && -d /sys/fs/btrfs/$uuid ]] && ! findmnt -rn "$(btrfs_top "$dev" "$uuid")" >/dev/null 2>&1; then
                 run mount -t btrfs -o "ro,nodev,nosuid,noexec,subvol=$sv" "$dev" "$mp"
+            elif [[ $fs == btrfs && $sv != - && $sv != / ]]; then
+                # Nothing mounts the filesystem (or only btrfs_sub_bind's
+                # top level does, for another of its subvolumes): its top
+                # level read-only (bko-holt ro-mount, the log never
+                # replayed into the device), and the subvolume bound from
+                # there.
+                btrfs_sub_bind "$dev" "$uuid" "$sv" "$mp"
             elif [[ $fs =~ ^(xfs|ext3|ext4|btrfs)$ ]]; then
                 run "$BIN/bko-holt" ro-mount -t "$fs" "$dev" "$mp"
             else

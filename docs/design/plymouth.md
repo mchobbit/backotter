@@ -1,7 +1,8 @@
 # A pretty boot for the Linux rescue image: Plymouth splash and a themed GRUB menu
 
 Status: spec, proposed 2026-12-20; revised the same day after a feasibility
-review and a completeness review; not approved. The user asked on 2026-12-20
+review and a completeness review; approved by the user 2026-12-20 with every
+open question's recommendation (OQ1-OQ20). The user asked on 2026-12-20
 for a boot that is not "ugly" and "text-y", and chose "option 2 + menu": a
 BackOtter-themed Plymouth splash on Plymouth's built-in two-step plugin, plus a
 themed GRUB menu. A quiet kernel line and a large console font come with it.

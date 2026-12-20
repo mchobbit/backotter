@@ -715,13 +715,21 @@ in each; section 8.2 of openkylin-custom.md):
 - **The manifest** (`bs1-manifest`'s `OPENKYLIN_*`, on a baseline with
   `ostree/pkgs/system-ovl.conf` and the default deployment's
   `ostree/pkgs/ovl-C.N`): the initramfs mounts `/etc`, `/usr` and
-  `/var/lib` as overlays whose uppers are that directory's
+  `/var/lib` as overlays whose uppers depend on `system-ovl.conf`'s
+  `[General] Mode`: in maintain mode (forced while
+  `MaintainSub=preinstall`, as on the A100) that directory's
   `etc-ovl/etc-tmpupper`, `usr-ovl/usr-tmpupper` and
-  `var-ovl/var-tmpupper/lib`.  The `/etc` and `/var/lib` uppers are
-  matched as `etc/` and `var/`, `data/root` and `data/home` as `root/` and
-  `home/`; the overlays' `work/work` scratch (emptied at every mount) is
-  expected.  The usr upper, the lower layers and the rollback deployment's
-  `ovl-C.N` get no exceptions.  openKylin's own boot writes (each seen
+  `var-ovl/var-tmpupper/lib`; in user mode (`normal`) `etc-ovl/etc-upper`
+  and `var-ovl/var-upper/lib`, `/usr` read-only.  The manifest records the
+  mode in a first row (`/openkylin-mode`); a baseline from before that row
+  takes the restored side's where `system-ovl.conf` has the baseline's
+  bytes.  Only where the mode is known and the same on both sides are
+  that mode's `/etc` and `/var/lib` uppers matched as `etc/` and `var/`;
+  `data/root` and `data/home` as `root/` and `home/`; the overlays'
+  `work/work` scratch (emptied at every mount) is expected.  The other
+  mode's uppers (in user mode the tmpupper holds what a failed switch
+  didn't save yet), the usr upper, the lower layers and the rollback
+  deployment's `ovl-C.N` get no exceptions.  openKylin's own boot writes (each seen
   again at a plain reboot of the restored system): the same bytes again
   for ostree-maintain's `system-ovl.conf`, kaiming's `browsers.conf`,
   package list and repository summary, four `/etc` files and `/invaild

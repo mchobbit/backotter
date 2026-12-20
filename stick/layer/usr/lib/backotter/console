@@ -6,10 +6,10 @@
 # starts it again whenever it exits.  It sets the console up (80x24 on a
 # serial line that says 0x0, the largest Terminus font that leaves 80x24 on a
 # framebuffer, doubled on a large one, the kernel's console log level 1),
-# runs a boot's backup or
-# restore first (below), then runs bko-rescue, not exec'd, again whenever it
-# ends, with stty sane after each run.  bko.dry-run on the kernel's command
-# line (GRUB's "BackOtter rescue (dry run)") runs it with --dry-run.
+# runs a boot's backup or restore first (below), then runs bko-rescue, not
+# exec'd, again whenever it ends, with stty sane after each run.  bko.dry-run
+# on the kernel's command line (GRUB's "BackOtter rescue (dry run)") runs it
+# with --dry-run.
 #
 # The menu (status, Shell, remote access, Reboot, Power off, items 5 and 6
 # below) stays: bko-rescue doesn't offer most of it.  It comes up after three
@@ -378,16 +378,21 @@ fix_size() {
 # large screen (docs/design/plymouth.md, OQ20) the 32x16 doubled comes first,
 # "Uni2-Terminus32x16 -d" (setfont -d: 64x32 cells), when it still leaves
 # 80x24 (3840x2160: 120x33; 2560x1600: 80x25); then, on a line of its own,
-# the plain pick, for a kernel or setfont that refuses the doubled one.
+# the plain pick, for a kernel or setfont that refuses the doubled one.  When
+# the font in use already leaves less than 80x24 (a pick made on a larger
+# screen, the driver or monitor since come up smaller: the doubled one at
+# 1920x1080 leaves 60x16), the pick goes by the pixels alone, smaller fonts
+# too, so a smaller screen is picked up next time as well.
 pick_font() {
-    local cols=$1 rows=$2 w=$3 h=$4 f fw fh
+    local cols=$1 rows=$2 w=$3 h=$4 f fw fh short=no
     [[ $cols =~ ^[0-9]+$ && $rows =~ ^[0-9]+$ && $w =~ ^[0-9]+$ && $h =~ ^[0-9]+$ ]] || return 0
+    ((cols >= 80 && rows >= 24)) || short=yes
     if ((h < 64 && cols * w / 32 >= 80 && rows * h / 64 >= 24)); then
         echo "Uni2-Terminus32x16 -d"
     fi
     for f in 32x16 28x14 24x12 22x11 20x10 18x10 16x8 14x8; do
         fh=${f%x*} fw=${f#*x}
-        ((fh > h)) || return 0
+        [[ $short == yes ]] || ((fh > h)) || return 0
         if ((cols * w / fw >= 80 && rows * h / fh >= 24)); then
             case $f in 16x8 | 14x8) f=${f%x8} ;; esac
             echo "Uni2-Terminus$f"
@@ -401,7 +406,7 @@ pick_font() {
 # pick_font's picks that loads; not on VGA text (vgacon), whose 80x25 leaves
 # no room for a bigger one anyway.
 set_font() {
-    local t r c w= h= k v f d
+    local t r c w= h= k v f d p picks
     t=$(this_tty)
     [[ $t == tty[1-9] || $t == tty[1-9][0-9] ]] || return 0
     command -v setfont >/dev/null && command -v showconsolefont >/dev/null || return 0
@@ -415,10 +420,16 @@ set_font() {
             [0-9]*x[0-9]*) w=${k%%x*} h=${k#*x} h=${h%%x*} ;;
         esac
     done < <(showconsolefont -i 2>/dev/null)
-    while read -r f d; do
+    # The picks first, so that setfont's stdin stays this console (kbd's
+    # getfd tries fd 0 first; without it, /dev/tty0 is the VT in front).
+    mapfile -t picks < <(pick_font "$c" "$r" "$w" "$h")
+    for p in "${picks[@]}"; do
+        f=${p%% *}
+        d=
+        [[ $p != *" "* ]] || d=${p#* }
         [[ -n $f && -e $FONTS/$f.psf.gz ]] || continue
         setfont ${d:+"$d"} "$FONTS/$f.psf.gz" 2>/dev/null && break
-    done < <(pick_font "$c" "$r" "$w" "$h")
+    done
 }
 
 # failed_line: "Boot problems: N failed units (tty2: systemctl --failed)"

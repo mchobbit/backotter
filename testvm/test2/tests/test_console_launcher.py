@@ -387,7 +387,14 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                            ("320 90 8 16", "Uni2-Terminus32x16"),      # 2560x1440: 22 rows doubled
                            ("200 70 8 16", "Uni2-Terminus32x16"),      # 1600x1120: 50 columns doubled
                            ("120 33 32 64", ""),                       # doubled already
-                           ("80 25 32 64", "")):
+                           ("80 25 32 64", ""),
+                           # Short of 80x24 already (a pick on a larger screen that came up
+                           # smaller since): by the pixels alone, smaller fonts too.
+                           ("60 16 32 64", "Uni2-Terminus32x16"),      # doubled at 1920x1080
+                           ("40 11 32 64", "Uni2-Terminus28x14"),      # doubled at 1280x720
+                           ("20 7 32 64", "Uni2-Terminus16"),          # doubled at 640x480
+                           ("64 24 16 32", "Uni2-Terminus24x12"),      # 32x16 at 1024x768
+                           ("40 15 16 32", "Uni2-Terminus16")):        # 32x16 at 640x480
             r, _ = lib.run(f"pick_font {args}")
             self.assertEqual(r.stdout.split("\n")[0], want, (args, r.stderr))
         # The doubled pick's fallback, for a kernel or setfont that refuses it: the plain pick.
@@ -426,6 +433,19 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         r, log = lib.run(refuse.format(tty="tty1", fonts=fonts), env={"SIZE": "135 480"})
         self.assertEqual(log, [f"setfont -d {fonts}/Uni2-Terminus32x16.psf.gz",
                                f"setfont {fonts}/Uni2-Terminus32x16.psf.gz"], r.stderr)
+        # The doubled one in use, the screen since come up at 1920x1080 (60x16): the plain 32x16.
+        doubled = new.replace("echo 8x16x512", "echo 32x64x512")
+        self.assertNotEqual(doubled, new)
+        r, log = lib.run(doubled.format(tty="tty1", fonts=fonts), env={"SIZE": "16 60"})
+        self.assertEqual(log, [f"setfont {fonts}/Uni2-Terminus32x16.psf.gz"], r.stderr)
+        # setfont's stdin is the launcher's (the console), not the pick list: kbd's getfd
+        # tries fd 0 first.  Here the launcher's stdin is empty; the pick list's next line
+        # would be "Uni2-Terminus32x16".
+        stdin = new.replace('setfont() {{ echo "setfont $*" >>"$LOG"; }}',
+                            'setfont() {{ local l=; read -r l; echo "setfont $* <$l>" >>"$LOG"; }}')
+        self.assertNotEqual(stdin, new)
+        r, log = lib.run(stdin.format(tty="tty1", fonts=fonts), env={"SIZE": "135 480"})
+        self.assertEqual(log, [f"setfont -d {fonts}/Uni2-Terminus32x16.psf.gz <>"], r.stderr)
         os.remove(os.path.join(fonts, "Uni2-Terminus32x16.psf.gz"))
         r, log = lib.run(new.format(tty="tty1", fonts=fonts), env={"SIZE": "135 480"})
         self.assertEqual(log, [], r.stderr)

@@ -565,7 +565,8 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   RT13's launcher shows one more line on its first-notes screen when
   `systemctl --failed` is not empty, "Boot problems: N failed units (tty2:
   systemctl --failed)", and that line alone is enough to show the screen
-  (OQ12).
+  (OQ12). PL7, 2026-12-20: the menu's status screen shows it too, since the
+  notes say that "menu" in bko-rescue's shell shows them again.
 - **Low RAM:** casper's warnings vanish under `quiet`, but
   `/run/backotter-lowmem` already makes the console say "low-RAM mode"
   (the launcher's RAM line), and the copy patch also sends a `plymouth

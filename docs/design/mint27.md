@@ -430,10 +430,11 @@ it, and the x13 run showed it ("The BackShot1 run", below).
     (UNLOCK=drive), and the first boot and the boot without the drive took
     a typed passphrase (attended), as designed.
 - Shown in QEMU: assumptions 1, 2, 4 and 5. Left open then: 3 (the x13
-  laptop branch), 6, and 7 (the GPG signature), and the openssh debs'
-  download path ("openssh-server's debs", above), which the rehearsal did
-  not show. Since then, the x13 run showed 3, and 7 was checked; see
-  "Unverified assumptions".
+  laptop branch), 6, and 7 (the GPG signature). The openssh debs' download
+  path ("openssh-server's debs", above) was shown in the rehearsal's run 2
+  (13:42, the live root's apt fetched openssh-server and openssh-sftp-server,
+  installed after the purge, `dpkg --audit` clean). Since then, the x13 run
+  showed 3, and 7 was checked; see "Unverified assumptions".
 
 **Without a bootstrap: the user's own install** (README "Asking for a run",
 option 3):
@@ -980,8 +981,9 @@ but for the user's comparison of the fingerprint; 6 is still open.
   - Fixing it would change dump output for every OS, so it is only flagged
     here.
   - The scenario's test compares the value trimmed.
-- **Still open:** assumption 6; the openssh debs' download path
-  (the x13 run found them on the drive and downloaded nothing).
+- **Still open:** assumption 6. (The openssh debs' download path was seen in
+  the QEMU rehearsal; on x13 the debs were already on the drive from the
+  cut-off first attempt, so nothing was downloaded there.)
 - **bs1-restore:** a `--load-wipes` restore can't be redone in the same
   stick boot (bko-holt refuses `remake_after_restore`; "The BackShot1 run",
   above). Not Mint-specific; not fixed.

@@ -274,6 +274,7 @@ class KeepBaseInitrd(unittest.TestCase):
             'die() { echo "build-backotter-layer: $*" >&2; exit 1; }\n'
             'log() { echo "$*"; }\n'
             f'KVER={self.KVER}\n'
+            + function(text, "overlay_opaque")
             + function(text, "keep_base_initrd")
             + f'keep_base_initrd "{self.upper}" "{self.base}"\necho done\n')
 
@@ -291,8 +292,9 @@ class KeepBaseInitrd(unittest.TestCase):
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.upper / "boot").exists())
-        self.assertIn(f"== /boot: the base's initrd.img-{self.KVER}; the layer's rebuild dropped: "
-                      f"initrd.img-{self.KVER} (4 KB)", r.stdout)
+        # du -k counts allocated blocks, which a compressing filesystem shrinks.
+        self.assertRegex(r.stdout, re.escape(f"== /boot: the base's initrd.img-{self.KVER}; the layer's "
+                                             f"rebuild dropped: initrd.img-{self.KVER} (") + r"\d+ KB\)\n")
         self.assertTrue(r.stdout.endswith("done\n"))
         # The base is never touched, and the layer's other files stay.
         self.assertEqual((self.base / "boot" / f"initrd.img-{self.KVER}").read_bytes(), b"base initrd")
@@ -307,7 +309,33 @@ class KeepBaseInitrd(unittest.TestCase):
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([p.name for p in b.iterdir()], ["layer-own.cfg"])
-        self.assertIn(f"dropped: initrd.img initrd.img-{self.KVER} (4 KB)", r.stdout)
+        self.assertRegex(r.stdout, re.escape(f"dropped: initrd.img initrd.img-{self.KVER} (") + r"\d+ KB\)\n")
+
+    def test_a_boot_that_stays_must_not_be_opaque(self):
+        b = self.rebuilt()
+        (b / "layer-own.cfg").write_text("kept\n")
+        # Stand in for trusted.overlay.opaque y, which only root can set.
+        self.script = self.script.replace(
+            '\nkeep_base_initrd "', '\noverlay_opaque() { [[ $1 == */boot ]]; }\nkeep_base_initrd "', 1)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"the layer's /boot is opaque: the base's initrd.img-{self.KVER} would not show through",
+                      r.stderr)
+
+    def test_an_opaque_boot_that_goes_is_no_matter(self):
+        self.rebuilt()
+        self.script = self.script.replace(
+            '\nkeep_base_initrd "', '\noverlay_opaque() { true; }\nkeep_base_initrd "', 1)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.upper / "boot").exists())
+
+    def test_overlay_opaque_reads_no_mark_on_a_plain_dir(self):
+        script = ('set -euo pipefail\ndie() { echo "$*" >&2; exit 1; }\n'
+                  + function(BUILD.read_text(), "overlay_opaque")
+                  + f'if overlay_opaque "{self.base}/boot"; then echo opaque; else echo plain; fi\n')
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, "plain\n"), r.stderr)
 
     def test_a_layer_with_no_boot_is_left_as_it_is(self):
         r = self.run_it()

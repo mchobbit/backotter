@@ -406,6 +406,19 @@ plymouth_theme() {
     log ""
     log "== Plymouth theme bko: $copied PNGs from the base's spinner theme (${#frames[@]} throbber frames)"
 }
+# overlay_opaque DIR: true if DIR, in an overlay's upper, hides the lower's
+# directory (trusted.overlay.opaque y; x only marks xwhiteouts inside).  Read
+# with Python, which needs no attr package; a host whose Python has no
+# getxattr (not Linux) has no overlay xattrs to read.
+overlay_opaque() {
+    local v
+    v=$(python3 -c 'import os, sys
+try:
+    print(os.getxattr(sys.argv[1], "trusted.overlay.opaque").decode())
+except (AttributeError, OSError):
+    pass' "$1") || die "cannot read $1's overlay xattrs"
+    [[ $v == y ]]
+}
 # keep_base_initrd UPPER BASE: the base's /boot/initrd.img* show through, not
 # the layer's.  The packages' initramfs triggers make dracut rebuild the base's
 # /boot/initrd.img-KVER in the merged root, and the rebuild lands in the upper
@@ -417,7 +430,8 @@ plymouth_theme() {
 # back through the overlay would leave a full copy of it in the upper.  Only
 # files and links go (a whiteout is check_whiteouts' to refuse), and /boot
 # with them if nothing else of the layer's is in it, so the base's /boot shows
-# through whole.
+# through whole.  A /boot that stays must not be opaque (trusted.overlay.opaque
+# y, from a delete and re-create): the base's initrd would not show through it.
 keep_base_initrd() {
     local up=$1/boot base=$2/boot p n dropped=()
     [[ -f $base/initrd.img-$KVER ]] || die "the base has no /boot/initrd.img-$KVER"
@@ -429,6 +443,9 @@ keep_base_initrd() {
             rm -f "$p"
         done
         rmdir "$up" 2>/dev/null || true
+        if [[ -d $up ]] && overlay_opaque "$up"; then
+            die "the layer's /boot is opaque: the base's initrd.img-$KVER would not show through"
+        fi
     fi
     log ""
     if ((${#dropped[@]})); then

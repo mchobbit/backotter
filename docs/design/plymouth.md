@@ -50,7 +50,7 @@ are unblocked (PL5 still needs PL3's slim).
   `/boot/initrd.img` inside the squashfs. It carries initramfs-tools-core
   and initramfs-tools-bin (0.151ubuntu3, in the slim manifest), but not the
   initramfs-tools package itself, and not casper: slim installs those two only
-  in its throwaway overlay (slim-base-layer.sh:416-451), on purpose. So no casper unit (no
+  in its throwaway overlay (slim-base-layer.sh:485-530), on purpose. So no casper unit (no
   casper-stop) runs in the image.
 - **tty1 on main.** agetty `--noreset --noclear --autologin root` runs
   `/usr/lib/backotter/console` (stick/layer/etc/systemd/system/
@@ -381,7 +381,7 @@ make-img.sh takes it from there. So new artwork needs no new slim.
 | artwork sources (SVG) | `stick/art/` | not installed; the PNGs are committed; a new img-inputs.tsv row (`none`) |
 
 Why the engine is in the base, not the layer: the initrd is built only in
-slim's throwaway overlay, whose lower dir is the base (slim-base-layer.sh:416-451);
+slim's throwaway overlay, whose lower dir is the base (slim-base-layer.sh:485-530);
 nothing from the layer reaches it. And the plymouth client in the root must be
 the same version as the daemon the initrd started. One install in the base
 gives both. The spinner PNGs are copied into `bko`, not symlinked, because the
@@ -429,8 +429,9 @@ arm64 ISO), as root in `bko.slice`:
 `control-20261220-arm64` built with the pre-plymouth script. The squashfs is
 +6.04 MiB (955,518,976 B against 949,182,464 B; 480 packages against 444:
 plymouth's 30 and six X11 client libraries that tier 1 orphans without it)
-and the casper initrd, at `COMPRESSLEVEL=19`, +1.00 MiB (83,133,372 B
-against 82,089,392 B), both within. plymouth there is 0ubuntu8, not 26.10's
+and the casper initrd, at `COMPRESSLEVEL=19` against the control's
+mkinitramfs default, +1.00 MiB (83,133,372 B against 82,089,392 B), both
+within. plymouth there is 0ubuntu8, not 26.10's
 0ubuntu10.1. Tier 1's purge fires dracut's trigger on arm64's base (not on
 amd64's), so slim-base-layer.sh puts the pre-plymouth `/boot/initrd.img`
 back a second time after tier 1.
@@ -444,7 +445,7 @@ file after the packages go in, so the trigger's rebuild never reaches the
 squashfs. PL3 also
 asserts that the base manifest gains no initramfs-tools (slim-base-layer.sh
 keeps it out on purpose) and that the overlay's `install initramfs-tools`
-(slim-base-layer.sh:429) still works with plymouth installed.
+(slim-base-layer.sh:498) still works with plymouth installed.
 
 The layer does the same (the user, 2026-12-20). Its packages' triggers
 rebuild the base's `/boot/initrd.img-KVER` in the merged root, and the

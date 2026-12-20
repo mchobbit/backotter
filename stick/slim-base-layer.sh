@@ -409,7 +409,10 @@ fi
 # install goes back once more.  No later step runs dpkg in the base.
 if [[ $(sha256sum <"$boot_initrd") != "$boot_initrd_sum" ]]; then
     cp -a "$OUT/boot-initrd.saved" "$boot_initrd"
-    [[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] || die "putting the old /boot/initrd.img-$kver back failed"
+    [[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] ||
+        die "putting the old /boot/initrd.img-$kver back after tier 1 failed"
+    [[ $(ls -A "$ROOT/boot") == "$boot_names" ]] ||
+        die "tier 1 changed /boot's names:"$'\n'"$(diff <(echo "$boot_names") <(ls -A "$ROOT/boot"))"
     log "Tier 1's purge rebuilt /boot/initrd.img-$kver; the one from before plymouth went back"
 fi
 rm -f "$OUT/boot-initrd.saved"

@@ -1,0 +1,129 @@
+# A LUKS key file behind a symbolic link (fix/crypttab-key-link, 2026-12-20)
+
+## The problem
+
+load makes a LUKS container whose crypttab names a key file with a
+temporary random key, since the key file comes back only with the
+restore. The boot stage then adds the restored key file's keyslot
+(`cryptsetup luksAddKey ... T/KEY`) and removes the temporary key
+(`Builder::restored_key_files`, holt/src/load/commands.rs). Those key steps
+run in the rescue system, before /dev, /proc, /sys and /run are bound into
+the restored tree T. cryptsetup therefore follows a link on KEY's path in
+the rescue system's namespace:
+
+- an absolute link (`/etc/keys/root.key -> /root/k`) reads the rescue
+  system's `/root/k`, not T's;
+- a relative link whose `..` climbs past T's root reaches T's parent,
+  whereas on the restored system `..` stops at /.
+
+If the rescue system has no such file, luksAddKey fails. If it has one,
+the keyslot holds the wrong key, and the step after it removes the
+temporary key. The restored system then can't open the container
+unattended. In the plain temporary-key case nothing opens it at all.
+
+The source's boot reads the key file as a chroot at its root would:
+systemd-cryptsetup in the real root, and the initramfs builders
+(initramfs-tools, dracut, mkinitcpio, ugrd) in `chroot T`. Only the keyslot
+step differed. The old guard (`[ -f ] && [ ! -L ] && readlink -f`) covered
+only key files the dump had recorded (`content.key_files`). Crypttab's key
+file and the encrypt hook's had no check. Its `warning:` reached only
+load.log, because the step wasn't `warns`.
+
+No supported OS or installer in the repository makes such a link: every
+documented key file is a regular file (Calamares' /crypto_keyfile.bin,
+/etc/cryptsetup-keys.d/NAME.key). The case is a hand-made crypttab.
+
+## The fix
+
+- **Boot stage** (`restored_key_files`, all three branches):
+  - Each key step starts with `bko-holt key-path T KEY`
+    (holt/src/keylink.rs). It resolves KEY inside T with
+    `rewrite::resolve_in_target`: absolute links from T, relative ones from
+    their directory, `..` clamped at T, at most 40 links.
+  - cryptsetup gets the path it prints (`"$k"`).
+  - It refuses (exit 3) a loop, a missing or dangling path, a directory,
+    FIFO or device, and a path leading under /dev, /proc, /sys or /run.
+  - The step names bko-holt as `"${BKO_HOLT:-bko-holt}"`. exec gives every
+    key step `BKO_HOLT=current_exe`, so the plan text (and `plan_sha256`,
+    the goldens) names no machine's path. HoltTest1's /mnt/share/bko-holt
+    isn't on PATH. Typed by hand, the bko-holt on PATH runs.
+- **Where the temporary key would be removed next** (crypttab's key file,
+  GRUB's cryptodisk, a hook file the dump didn't record):
+  - A refusal fails the step before any keyslot is added (`keylink::or_fail`).
+  - The temporary key's removal never runs, nor the wipe of RUN_DIR/keys,
+    so the temporary key still opens the container and the boot stage can
+    run again.
+  - The failure text says what to do next: start again from the format stage with
+    `--key-file NAME=FILE`. The boot-stage `--key-file` branch runs
+    `luksAddKey --key-file=GIVEN`, which works only on a container made
+    with that key.
+- **Where another keyslot stays** (`--key-file`'s; a recorded key file
+  crypttab doesn't name, whose `--expect KEY` stands in for the old guard):
+  a refusal prints a `warning:` and adds no keyslot (`keylink::or_warn`).
+  The step `warns`, so the terminal sees it. The recorded key file's old
+  warning is now shown on the terminal too.
+- **Dump**: for a crypttab key file that passes `restorable_key_file` and
+  has a link on its path, the entry records:
+  - `key_file_resolved`: where the link leads, read through `Sys`'s
+    readlink, its /etc overlay included, live or `--sysroot`;
+  - `key_file_regular`: whether that is a regular file.
+
+  Both are absent with no link, so existing dumps and corpora are
+  unchanged. `key_file_resolved` is redacted like `key_file`.
+- **Plan**:
+  - A recorded link leading under /dev, /proc, /sys or /run, a dangling
+    one, a loop, or one to anything other than a regular file is
+    `key_file_unrestorable` (`needs_key_file_link`). Its `unlock` is
+    `key_file_elsewhere`, and no temporary key is made.
+  - With `--key-file` it is a note instead.
+  - The boot stage resolves the key file every time, whatever the dump
+    recorded, because the backup is taken apart from the dump.
+
+## Restore output
+
+For a key file with no link (every guest so far), `key-path` prints `T/KEY`
+itself. The commands cryptsetup runs, the keyslots and their costs are
+unchanged. Only the plan's text gained the call.
+
+Of the corpus' golden plans, four changed, each in exactly its key step's
+line (plan.txt, and plan.json's argv and text): chimera-uefi,
+debian13-hostile, gentoo-systemd and pearos2611. Their `arch` field stays
+x86_64 (bless ran on an arm64 host, and its `arch` was put back by hand).
+The scenarios' expected key-step text was updated the same way
+(luks_keys, linuxlite, sparky, peppermint, dmcrypt, debian14, the keyslot
+cost test).
+
+## Still owed (the user's approval)
+
+- **fsmeta/judge comparison.** HoltTest1 on the key-file guests should show
+  no change in files, keyslot count or keyslot cost, and ht1.sh's
+  restored-keyfiles check should pass:
+  - debian13-stack, ubuntu26-luks, endeavouros;
+  - pearOS (the hook's key), Linux Lite (recorded), Debian 14
+    (/etc/cryptsetup-keys.d) and Sparky (`keyscript=/bin/cat`).
+- **A rehearsal guest with a linked key file.** It needs an absolute link,
+  a relative link, a directory link on the path, and a link to /run that
+  the plan refuses. It must show the restored system unlocking at boot from
+  the restored key file. ht1.sh's KEYFILES check reads only
+  /etc/crypttab, so it would need its own check for a linked hook file.
+
+## Follow-ups (not fixed here)
+
+- **ZFS** `keylocation=file://`: `zfs_key_file_checks`
+  (holt/src/load/zfsbootmenu.rs) runs `cmp -s GIVEN T/PATH` in the rescue
+  system, so a link there is followed in the rescue system. This is a
+  false refusal (the stage fails, nothing is damaged). `key_file_in_tree`
+  decides by the link path's mount, not its target's.
+- **FreeBSD GELI**: `geli_boot` (holt/src/other/geli.rs) runs
+  `geli setkey -K T/KEY` with no link check, so an absolute link keys the
+  rescue system's file.
+- **OpenRC dmcrypt and ugrd** entries reach `restored_key_files` as crypttab
+  lines and are resolved at boot like crypttab's own. Their dump records
+  (`key_present`, follow links) don't record the link, so a bad one is
+  found only at boot. dmcrypt's `in_backup` checks the link path's mount,
+  not its target's.
+- **crypto-4** (`/etc/cryptsetup-keys.d/NAME.key` found by name with
+  crypttab's `none`): when it is fixed, that file can be a link too, and
+  should go through the same `key-path`.
+- **Audit HD1-03** (`..` in a key path): the in-T resolver is the physical
+  answer that item asks about. Check it against this fix before closing it.

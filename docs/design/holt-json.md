@@ -100,7 +100,8 @@ Read from the code, so the protocol is built on what's there.
   `--license`, and hidden helpers the stages run (`snapcore-boot-areas`
   and its alias `boot-areas`, which Tiny Hat's boot stage runs, `md-lbs`, `umount-tree`, `efi-dedupe`, `grub-prefix`, `luks1-digest`,
   `raw-write`, `write-table`, `rewrite`, `fat-set`, `clear-restricting-flags`,
-  `log-copy`, `atimes-back`, `root-meta`).  It dispatches on the first argument alone
+  `log-copy`, `atimes-back`, `root-meta`, and `key-path`, which reads only:
+  the boot stage's key steps, docs/design/crypttab-key-link.md).  It dispatches on the first argument alone
   (`-V|--version` included).  `dump` already writes JSON (`format`
   `bko-holt`, `schema` 1, `report.rs`); its exit 3 means unsupported.
 - `load/mod.rs`: `Options`, `parse_args`, `Stage` (plan, status, partition,
@@ -859,7 +860,9 @@ Field by field:
     container GRUB reads /boot through, `GRUB_ENABLE_CRYPTODISK=y`, is
     `passphrase` instead: GRUB's prompt needs one);
   - `key_file_elsewhere`: the source's key file is on another device or
-    outside the tree; a key file must be given (`key_file_unrestorable`).
+    outside the tree, or the dump found it behind a link the restored
+    system can't read (`key_file_resolved`, "A crypttab key file behind a
+    link"); a key file must be given (`key_file_unrestorable`).
 
   `given`: a `--key-file` covers it.  `min_bytes` and `max_bytes`: what the
   tool takes and what the restored system's start-up prompt can take back
@@ -1981,7 +1984,7 @@ lists every one.
 | `data_unknown` | fit.rs `data_fits` | `disk`, `dev` | another disk (where the space used comes from) |
 | `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key); ZFS's existing one | `name`, `group`, `kind` | Passphrases |
 | `kept_header_key_needed` | commands.rs `luks_keep_header` | `name` | Passphrases, "the passphrase this disk had" |
-| `key_file_unrestorable` | commands.rs `needs_key_file` | `name`, `key_file` | Passphrases (a key must be given) |
+| `key_file_unrestorable` | commands.rs `needs_key_file`, `needs_key_file_link` | `name`, `key_file` | Passphrases (a key must be given) |
 | `key_name_unusable` | commands.rs (temp key name) | `name` | report |
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
@@ -2714,6 +2717,30 @@ them, as an aligned mkfs.fat makes it; one that isn't keeps its count:
 its heads, with the sectors per track load chose before.  A dump without
 them (older), or with a zero: as before (`fat_geometry`).
 Both are compared by HoltTest's judge, like the other FAT fields.
+
+### A crypttab key file behind a link (2026-12-20)
+
+`key_file_resolved` and `key_file_regular` in a `storage.crypttab[]`
+entry whose `key_file` is a file the restore brings back (an absolute
+path, no `..`, not `path:device`, not under /dev, /proc, /sys or /run)
+with a symbolic link anywhere on its path (crate::keylink,
+docs/design/crypttab-key-link.md).  `key_file_resolved`: the path it
+leads to in the source's tree, every link followed as a chroot at the
+root would follow it (an absolute link from the root, a relative one from
+its directory, `..` at the root staying there; the running system's /, or
+--sysroot's, /etc read through its overlay as `Sys` reads it); for a
+dangling link, the path that isn't there; null for a loop (more than 40
+links).  `key_file_regular`: whether that is a regular file.  Both are
+absent when no link is on the path (every dump so far), and in a dump made
+before they existed: load then plans as before.  load refuses at plan time
+(`key_file_unrestorable`, `name` and `key_file` as ever, the text naming
+the link and where it leads) a link that leads under /dev, /proc, /sys or
+/run, a dangling one, a loop and one to something other than a regular
+file, unless `--key-file NAME=FILE` covers the container (then a note,
+and its `unlock` is `key_file_elsewhere`).  Whatever the dump says, the
+boot stage resolves the key file again in the restored tree
+(`bko-holt key-path`): the backup is taken apart from the dump.
+`key_file_resolved` is redacted as `key_file` is.
 
 ### Schema
 

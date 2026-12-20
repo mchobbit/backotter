@@ -13,7 +13,9 @@
 # only read.  BSD_GUEST (default freebsd15) names another FreeBSD build
 # guest with a -rust image in vms-bko-build (freebsd14).  BSD_HOLD=1 keeps
 # the guest up after the steps until RAM_DIR/stop exists (for working in
-# it by hand: its port is in RAM_DIR/port).
+# it by hand: its port is in RAM_DIR/port).  Its own pid is in
+# RAM_DIR/host.pid: bsd-test.sh, interrupted, sends it TERM, and the EXIT
+# trap powers the guest off.
 set -euo pipefail
 ram=${1:?usage: bsd-host.sh RAM_DIR [STEP ...]}
 shift
@@ -26,6 +28,7 @@ img=$WORK/vms-bko-build/$guest-rust.qcow2 key=$WORK/vms-bko-build/$guest.id_ed25
 # shellcheck source=../testvm/vm-lib.sh
 . "$WORK/testvm/vm-lib.sh"
 mkdir -p "$ram/out"
+echo $$ >"$ram/host.pid"
 export TMPDIR=$ram
 # A free port for the guest's ssh (vm_boot refuses one that is taken).
 port=

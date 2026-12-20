@@ -30,7 +30,21 @@ tag=$(date +%Y%m%d-%H%M%S)
 ram=/mnt/bko-ram/rescue-gui-bsd-$tag
 out=$HOME/backotter-work/rescue-gui-shots/freebsd
 echo "bsd-test: $host, $ram"
-trap 'ssh "$host" "rm -rf $ram" || true' EXIT
+# On the way out, an interrupted run's bsd-host.sh too: a local ssh that
+# ends leaves the remote one running (no tty), with the guest up for
+# BSD_STEP_TIMEOUT (BSD_HOLD: for good) and the RAM dir it boots from
+# about to go.  TERM to the pid it wrote, once ps says that pid is still
+# bsd-host.sh; its EXIT trap powers the guest off; then the RAM dir goes.
+cleanup() {
+    ssh "$host" "p=\$(cat $ram/host.pid 2>/dev/null) &&
+        ps -o args= -p \$p 2>/dev/null | grep -q bsd-host.sh && {
+            echo 'bsd-test: stopping bsd-host.sh (pid '\$p') and its guest' >&2
+            kill -TERM \$p
+            for _ in \$(seq 150); do kill -0 \$p 2>/dev/null || break; sleep 1; done
+        }
+        rm -rf $ram" || true
+}
+trap cleanup EXIT
 trap 'exit 130' INT TERM
 rsync -aR --delete --exclude target --exclude __pycache__ \
     rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue rescue-gui \

@@ -97,6 +97,8 @@
 #     splash guard (backotter-splash-guard.timer), which quits or kills a
 #     plymouthd still there 240 s after boot, so a stuck splash can't keep
 #     the consoles dark
+#   - the base's /boot/initrd.img-KVER, not the packages' triggers' rebuild of
+#     it, which the layer drops (keep_base_initrd; plymouth.md)
 #   - cloud-init disabled; the ISO's package repository source removed
 #     (make-img.sh drops pool/ and dists/), and so are the build's own
 #     sources for Ubuntu's archive and apt.bcachefs.org
@@ -404,6 +406,37 @@ plymouth_theme() {
     log ""
     log "== Plymouth theme bko: $copied PNGs from the base's spinner theme (${#frames[@]} throbber frames)"
 }
+# keep_base_initrd UPPER BASE: the base's /boot/initrd.img* show through, not
+# the layer's.  The packages' initramfs triggers make dracut rebuild the base's
+# /boot/initrd.img-KVER in the merged root, and the rebuild lands in the upper
+# (39 MB in the image of 2026-12-17; more with plymouth in the base).  Nothing
+# in the image boots or reads it (the image boots casper's initrd), so the
+# layer keeps the base's, as slim-base-layer.sh keeps its own old one
+# (docs/design/plymouth.md, "The base's /boot/initrd.img").  Here that means
+# dropping the upper's copy, with the overlay unmounted: putting the old file
+# back through the overlay would leave a full copy of it in the upper.  Only
+# files and links go (a whiteout is check_whiteouts' to refuse), and /boot
+# with them if nothing else of the layer's is in it, so the base's /boot shows
+# through whole.
+keep_base_initrd() {
+    local up=$1/boot base=$2/boot p n dropped=()
+    [[ -f $base/initrd.img-$KVER ]] || die "the base has no /boot/initrd.img-$KVER"
+    if [[ -d $up ]]; then
+        for p in "$up"/initrd.img*; do
+            [[ -f $p || -L $p ]] || continue
+            n=${p##*/}
+            if [[ -L $p ]]; then dropped+=("$n"); else dropped+=("$n ($(du -k "$p" | cut -f1) KB)"); fi
+            rm -f "$p"
+        done
+        rmdir "$up" 2>/dev/null || true
+    fi
+    log ""
+    if ((${#dropped[@]})); then
+        log "== /boot: the base's initrd.img-$KVER; the layer's rebuild dropped: ${dropped[*]}"
+    else
+        log "== /boot: the base's initrd.img-$KVER; the layer had none of its own"
+    fi
+}
 # Everything in the layer must be additions; overlay whiteouts are character devices.
 check_whiteouts() {
     mapfile -t whiteouts < <(cd "$upper" && find . -type c | sed 's#^\.##' | sort)
@@ -684,6 +717,7 @@ trap - EXIT
 # apt's caches, package lists and AppStream's catalog are just caches: drop
 # the layer's copies so the base's show through unchanged.
 rm -rf "$upper/var/cache/apt" "$upper/var/lib/apt/lists" "$upper/var/lib/swcatalog"
+keep_base_initrd "$upper" "$SLIM/rootfs"
 check_whiteouts
 
 # --- Pack the layer -------------------------------------------------------------------

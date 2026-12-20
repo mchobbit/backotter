@@ -250,6 +250,80 @@ class CopyPngs(unittest.TestCase):
         self.assertIn("no usr/share/plymouth/themes/bko/bko.plymouth or watermark.png", r.stderr)
 
 
+class KeepBaseInitrd(unittest.TestCase):
+    """build-backotter-layer.sh's keep_base_initrd on a fake upper and base (PL3's choice,
+    the layer's half: the base's /boot/initrd.img shows through, the triggers' rebuild goes)."""
+
+    KVER = "7.3.0-15-generic"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="t2-pl-initrd-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.upper, self.base = self.t / "upper", self.t / "base"
+        b = self.base / "boot"
+        b.mkdir(parents=True)
+        (b / f"initrd.img-{self.KVER}").write_bytes(b"base initrd")
+        os.symlink(f"initrd.img-{self.KVER}", b / "initrd.img")
+        os.symlink(f"initrd.img-{self.KVER}", b / "initrd.img.old")
+        (b / f"vmlinuz-{self.KVER}").write_bytes(b"kernel")
+        (self.upper / "etc").mkdir(parents=True)
+        (self.upper / "etc" / "hostname").write_text("x\n")
+        text = BUILD.read_text()
+        self.script = (
+            'set -euo pipefail\n'
+            'die() { echo "build-backotter-layer: $*" >&2; exit 1; }\n'
+            'log() { echo "$*"; }\n'
+            f'KVER={self.KVER}\n'
+            + function(text, "keep_base_initrd")
+            + f'keep_base_initrd "{self.upper}" "{self.base}"\necho done\n')
+
+    def run_it(self):
+        return subprocess.run([BASH, "-c", self.script], capture_output=True, text=True)
+
+    def rebuilt(self):
+        b = self.upper / "boot"
+        b.mkdir(exist_ok=True)
+        (b / f"initrd.img-{self.KVER}").write_bytes(b"x" * 4096)
+        return b
+
+    def test_the_rebuild_and_the_empty_boot_go(self):
+        self.rebuilt()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.upper / "boot").exists())
+        self.assertIn(f"== /boot: the base's initrd.img-{self.KVER}; the layer's rebuild dropped: "
+                      f"initrd.img-{self.KVER} (4 KB)", r.stdout)
+        self.assertTrue(r.stdout.endswith("done\n"))
+        # The base is never touched, and the layer's other files stay.
+        self.assertEqual((self.base / "boot" / f"initrd.img-{self.KVER}").read_bytes(), b"base initrd")
+        self.assertEqual(sorted(p.name for p in (self.base / "boot").iterdir()),
+                         ["initrd.img", f"initrd.img-{self.KVER}", "initrd.img.old", f"vmlinuz-{self.KVER}"])
+        self.assertTrue((self.upper / "etc" / "hostname").is_file())
+
+    def test_links_go_too_and_other_boot_files_stay(self):
+        b = self.rebuilt()
+        os.symlink(f"initrd.img-{self.KVER}", b / "initrd.img")
+        (b / "layer-own.cfg").write_text("kept\n")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([p.name for p in b.iterdir()], ["layer-own.cfg"])
+        self.assertIn(f"dropped: initrd.img initrd.img-{self.KVER} (4 KB)", r.stdout)
+
+    def test_a_layer_with_no_boot_is_left_as_it_is(self):
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.upper / "boot").exists())
+        self.assertIn(f"== /boot: the base's initrd.img-{self.KVER}; the layer had none of its own", r.stdout)
+
+    def test_a_base_without_its_initrd_fails_the_build(self):
+        (self.base / "boot" / f"initrd.img-{self.KVER}").unlink()
+        self.rebuilt()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"the base has no /boot/initrd.img-{self.KVER}", r.stderr)
+        self.assertTrue((self.upper / "boot" / f"initrd.img-{self.KVER}").exists())
+
+
 class BuildScript(unittest.TestCase):
     def test_the_theme_is_made_after_the_layer_files_and_the_guard_is_enabled_and_checked(self):
         text = BUILD.read_text()
@@ -262,6 +336,14 @@ class BuildScript(unittest.TestCase):
         early = text.index('[[ -n $REFRESH_FROM || -d $SLIM/rootfs/$SPINNER_THEME ]] ||\n')
         self.assertLess(text.index("\nSPINNER_THEME="), early)
         self.assertLess(early, text.index("\ncheck_bin_files() {"))
+        # The base's /boot/initrd.img: dropped from the upper once the overlay is unmounted,
+        # before the whiteout check and the pack; a refresh keeps its parent's layer as it is.
+        keep = text.index('\nkeep_base_initrd "$upper" "$SLIM/rootfs"\n')
+        self.assertEqual(text.count('keep_base_initrd "$'), 1)
+        self.assertLess(text.index('\n# --- A refresh (--refresh-from)'), keep)
+        self.assertLess(text.rindex("\nunmount_from 0\n"), keep)
+        self.assertLess(keep, text.rindex("\ncheck_whiteouts\n"))
+        self.assertLess(keep, text.rindex("\npack_layer"))
         # Only additions: the theme's files are new, no base file is edited.
         self.assertIn("ALLOWED_WHITEOUTS=(/etc/apt/sources.list.d/cdrom.sources)\n", text)
 

@@ -434,6 +434,20 @@ asserts that the base manifest gains no initramfs-tools (slim-base-layer.sh
 keeps it out on purpose) and that the overlay's `install initramfs-tools`
 (slim-base-layer.sh:429) still works with plymouth installed.
 
+The layer does the same (the user, 2026-12-20). Its packages' triggers
+rebuild the base's `/boot/initrd.img-KVER` in the merged root, and the
+rebuild lands in the layer's upper: 39 MB in the image of 2026-12-17, 46 MB
+on the plymouth slim. build-backotter-layer.sh's `keep_base_initrd` drops it
+from the upper once the overlay is unmounted, and `/boot` with it when
+nothing else of the layer's is there, so the base's file shows through;
+putting the old file back through the overlay would leave a full copy in the
+upper. A refresh keeps its parent's layer as it is (C2). Built 2026-12-20 on
+Chopin on slim-20261220 (`/bkoscratch/imgbuild/plymouth/layer-20261220`):
+40,071,168 B, against 78,905,344 B for the 2026-12-17 image's layer as
+published and 39,960,576 B for that layer repacked without its initrd (the
+theme's 105 files are 121 KB). No `/boot` in the layer; the merged root's
+`/boot/initrd.img-7.3.0-15-generic` is the slim's (same sha256).
+
 **Boot-time budget.** At most 1 s more from the menu's Enter to the console,
 per mode, against today's image as the baseline (PL1b's numbers are in "PL1
 results": UEFI and BIOS within, run from RAM over). The

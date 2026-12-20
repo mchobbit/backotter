@@ -1,10 +1,10 @@
 # Audit ledger: tests for findings not yet fixed
 
-The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 65 still fail; with the 9 tests that were already ignored, 6 in the library and 3 in holt/tests, that is 74 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
+The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 61 still fail; with the 9 tests that were already ignored, 6 in the library and 3 in holt/tests, that is 70 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
 
 Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 65 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 41.
+Totals: 61 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 37.
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
@@ -28,7 +28,6 @@ Totals: 65 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 4
 | r2numbers-1 | `load::writetable::tests::audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
 | r2numbers-3 | `other::load::tests::audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2numbers-4 | `load::writetable::tests::audit_r2numbers4_a_4kn_esp_image_is_written_in_whole_sectors` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
-| records-1 | `scenarios::records::records_1_fat_label_in_the_oem_code_page` | unbootable | B16 | open | approval; realtools run and fsmeta |
 | zfs-1 | `load::commands::tests::audit_zfs1_only_the_booted_be_is_mounted_at_the_root` | unbootable | B11 | open | approval; ZFS VM (FreeBSD form needs a BSD host) |
 | cmds-6 | `load::commands::tests::a_sparse_zvol_is_made_sparse` | fidelity | B22 | open | approval; ZFS VM |
 | cmds-7 | `load::commands::tests::btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be` | fidelity | B13 | open | approval; VM |
@@ -38,7 +37,6 @@ Totals: 65 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 4
 | fit-2 | `load::fit::tests::a_filesystem_that_filled_its_device_to_whole_blocks_grows` | fidelity | B23 | open | approval; fsmeta |
 | mut-2 | `load::commands::tests::btrfs_devids_that_do_not_follow_the_node_names_are_kept` | fidelity | B13 | open | approval; VM with a two-device btrfs (a one-line key fix) |
 | niche-3 | `scenarios::tinyhat::audit_niche3_esp_keeps_the_tz_of_the_mount_it_was_read_through` | fidelity | B26 | open | approval; fsmeta; Tiny Hat guest |
-| open-5 | `source::tests::an_fstab_kernel_name_isnt_read_in_the_sticks_numbering_without_a_word` | fidelity | B20 | open | a note and a refusal for a wrong /; nothing needed |
 | r2bsd-5 | `other::labelled::tests::audit_r2bsd_5_ffsv2ea_is_recreated_with_extended_attributes` | fidelity | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-6 | `other::haiku::tests::audit_r2bsd_6_bfs_indices_are_made_again` | fidelity | A18 | needs-BSD | a Haiku host or guest |
 | r2bsd-7 | `other::labelled::tests::audit_r2bsd_7_netbsd_quotas_are_on_again` | fidelity | A18 | needs-BSD | a BSD host or guest |
@@ -55,8 +53,6 @@ Totals: 65 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 4
 | records-4 | `scenarios::records::records_4_subvolume_with_a_space_is_a_backup_source` | fidelity | A10 | open | approval; btrfs VM |
 | records-5 | `scenarios::records::records_5_unmounted_btrfs_raid1_profiles` | fidelity | B13 | open | approval; VM with a two-device btrfs |
 | records-6 | `scenarios::records::records_6_subvolume_names_keep_their_white_space` | fidelity | B13 | open | approval; btrfs VM |
-| records-7 | `scenarios::records::records_7a_latin1_ext_label` | fidelity | B21 | open | approval; fsmeta |
-| records-7 | `scenarios::records::records_7b_latin1_mount_point` | fidelity | B21 | open | approval; fsmeta |
 | zfs-2 | `load::commands::tests::audit_zfs2_a_clone_of_an_encrypted_dataset` | fidelity | B8 | needs-owner | owner OK for refusing it now; a real clone needs a VM |
 | zfs-4 | `load::commands::tests::audit_zfs4_a_sparse_zvol_stays_sparse` | fidelity | B22 | open | approval; ZFS VM |
 | cmds2-6 | `load::commands::tests::a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid` | minor | B-housekeeping | needs-owner | owner: add a plan note (writes nothing new) or delete the test |
@@ -88,4 +84,5 @@ These four fail on the base branch as well, so they are not audit tests for a fi
 - `cmds2-6`'s test (`a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid`) tests a finding judged intended. Either add the plan note it asks for (it writes nothing new) or delete the test; the owner's call.
 - B5's tests (`cmds2-3`, `r2fields-8`, `niche-2`) stay ignored on purpose: the owner decided on 2026-12-19 not to fix B5 beyond plan notes until a BIOS PC is available.
 - B1, B2, B4, B6 and the A-list fixes have no ignored tests: their audit tests pass.
+- records-1, records-7 and open-5 (and list A item 14, A22, which had no ignored test) are refused before anything is written (load/misread.rs `dump_misread`; source open's `root_line_elsewhere`). The refusals need the owner's approval. records-1's test now takes a refusal as an answer (B16 option 3); records-7's is the narrower form (refused only where fstab, crypttab or a boot entry names the label or the mount point).
 

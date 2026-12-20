@@ -7,6 +7,7 @@
 use super::{MIB, arr, bios_btrfs, bios_btrfs_runner, md_raid1_tree, put, run, s, uefi_shim};
 use crate::bytes::MemSource;
 use crate::json::{Obj, Value};
+use crate::load::codes::ProblemCode;
 use crate::load::commands::{self, Built, Cmd};
 use crate::load::layout::Layout;
 use crate::load::readback::differences;
@@ -158,14 +159,24 @@ fn mkfs_fat_for_real(c: &Cmd) -> Result<Vec<u8>, String> {
 }
 
 /// A FAT label is in the OEM code page: "DONNÉES" is 44 4f 4e 4e 90 45 53
-/// (CP437 and CP850).  The restore makes the volume with those bytes.
+/// (CP437 and CP850).  The restore makes the volume with those bytes, or
+/// (B16 option 3, load/misread.rs) refuses before anything is written:
+/// mkfs.fat, run with load's LC_ALL=C, takes no label that isn't ASCII.
 #[test]
-#[ignore = "records-1: a FAT label is not made in the OEM code page"]
 fn records_1_fat_label_in_the_oem_code_page() {
     for label in [&b"DONNEES"[..], b"DONN\x90ES"] {
         let t = fat_data_tree(label);
         let v = run(&t, true, FakeRunner::default());
         let b = plan(&v, &[("nvme1n1", "nvme9n1"), ("sdb", "sdz")]);
+        let refused = b.coded_problems().iter().any(|p| {
+            p.code == ProblemCode::DumpMisread
+                && p.str_field("what") == Some("fat_label")
+                && p.str_field("dev") == Some("sdb1")
+        });
+        if refused {
+            assert!(!label.is_ascii(), "the ASCII label {label:?} is refused: {:?}", b.problems);
+            continue;
+        }
         let mk = cmds(&b, Stage::Format, "mkfs.fat")
             .find(|c| c.argv.last().is_some_and(|d| d == "/dev/sdz1"))
             .unwrap_or_else(|| panic!("no mkfs.fat of /dev/sdz1: {:?}", b.problems));
@@ -493,7 +504,6 @@ fn mke2fs_for_real(c: &Cmd, dev: &str) -> Vec<u8> {
 /// An ext4 label is bytes.  A Latin-1 one ("Donn\xe9es", fstab mounting by
 /// LABEL=) is made again as it was, or the restore says it can't be.
 #[test]
-#[ignore = "records-7: a Latin-1 ext label is made again as UTF-8 unsaid"]
 fn records_7a_latin1_ext_label() {
     for label in [&b"Donnees"[..], b"Donn\xe9es"] {
         let spec = [&b"LABEL="[..], label].concat();
@@ -538,7 +548,6 @@ fn records_7a_latin1_ext_label() {
 /// restore, or the restore says it can't be: at another path the files
 /// under it land on the file system below.
 #[test]
-#[ignore = "records-7: a non-UTF-8 mount point is mounted at another path"]
 fn records_7b_latin1_mount_point() {
     let uuid = format!("UUID={DATA_UUID}");
     for point in [&b"/srv/donnees"[..], b"/srv/donn\xe9es"] {

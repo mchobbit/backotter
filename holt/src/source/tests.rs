@@ -3639,7 +3639,6 @@ fn a_dataset_on_its_fstab_parent_and_its_child_arent_taken_as_hidden() {
 }
 
 #[test]
-#[ignore = "open-5: the stick reads fstab's /dev/sdXN in its own numbering"]
 fn an_fstab_kernel_name_isnt_read_in_the_sticks_numbering_without_a_word() {
     // The installed system calls disk A sda and disk B sdb; the stick's
     // boot numbers them the other way round.
@@ -3694,4 +3693,56 @@ fn an_fstab_kernel_name_isnt_read_in_the_sticks_numbering_without_a_word() {
         "exit {c}; /srv/a holds the filesystem the installed system has at {at_a:?}, and no note says its name was taken as the stick's: {}",
         v.pretty()
     );
+}
+
+/// open-5's `/`: fstab mounts / from a kernel name.  The root is found on
+/// the stick's sda1 (the installed system's sdb1); fstab's `/dev/sda1 /`
+/// names it only where the numbering agrees.  Where it doesn't (fstab's
+/// /dev/sdb1 is, here, the other disk's data filesystem) the open is
+/// refused, before anything is mounted but the root, and all is closed.
+/// A name no device has here (/dev/sdc1) names nothing: the dump resolves
+/// it to nothing, and load mounts / from what was mounted there.
+#[test]
+fn a_root_line_by_kernel_name_on_another_device_is_refused() {
+    for (line, right) in [("/dev/sda1", true), ("/dev/sdb1", false), ("/dev/sdc1", true)] {
+        let disks = [
+            n("/dev/sda", "disk", "")
+                .set("serial", "DISK-B")
+                .kid(n("/dev/sda1", "part", "ext4").uuid("R")),
+            n("/dev/sdb", "disk", "")
+                .set("serial", "DISK-A")
+                .kid(n("/dev/sdb1", "part", "ext4").uuid("D")),
+        ];
+        let fstab = format!("{line} / ext4 errors=remount-ro 0 1\nUUID=D /srv ext4 defaults 0 2\n");
+        let mut f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&tree(&disks)))
+            .exact(&lsblk_key(&["/dev/sda", "/dev/sdb"]), Out::text(&tree(&disks)))
+            .content(
+                "/dev/sda1",
+                &[
+                    ("etc/fstab", fstab.as_str()),
+                    ("etc/os-release", "ID=debian\n"),
+                    ("srv/.k", ""),
+                ],
+            )
+            .content("/dev/sdb1", &[("data", "")]);
+        for (d, k) in [("/dev/sda1", "/dev/sda"), ("/dev/sdb1", "/dev/sdb")] {
+            let (argv, out) = lsblk_s(d, k);
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            f = f.text(&a, &out);
+        }
+        let f = clean_ext(f, &["/dev/sda1", "/dev/sdb1"]);
+        let (c, v) = open(&f, &opts(&["sda", "sdb"], &[]));
+        if right {
+            ok_or_show(c, &v, &f);
+            continue;
+        }
+        assert_ne!(c, 0, "{line}: {}", v.pretty());
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "root_line_elsewhere", "{line}: {text}");
+        assert!(text.contains(line) && text.contains("/dev/sda1") && text.contains("UUID="), "{text}");
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/sda", "/dev/sdb"]);
+    }
 }

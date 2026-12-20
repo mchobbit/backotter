@@ -890,6 +890,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         format.push(c);
     }
     let mount = b.mount();
+    b.misread_problems(&[&partition, &assemble, &format], &mount);
     let restore = b.restore();
     let boot = b.boot();
     let close = b.close();
@@ -8066,6 +8067,11 @@ impl Builder<'_> {
                     Some(l) if ty == "hammer2" => format!("{dev}@{l}"),
                     _ => dev,
                 };
+            // What the dump misread (load/misread.rs): a type that is a
+            // piece of the mount point (A22), a mount point that isn't
+            // UTF-8 (records-7).
+            self.fstab_type_problem(&file, &ty, &src);
+            self.mount_point_problem(&file, &src);
             let dir = format!("{target}{}", if file == "/" { "" } else { &file });
             // RedoxFS mounts through its FUSE driver (it goes to the
             // background once the tree is up).

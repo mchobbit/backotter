@@ -442,7 +442,8 @@ then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
 - **`main.rs`**: `--ui tui|pipe` (default `tui`).  `pipe` with `--plain`,
   `--lines`, `--colour` or any mode but the app is a usage error.
   `--ui=pipe` is Linux only for now (elsewhere: "--ui=pipe: Linux only for
-  now"); macOS builds and takes it for development.  A USAGE line, and
+  now"); macOS builds and takes it for development, and FreeBSD for the
+  BSD port's tests (rescue-gui/bsd-test.sh, 2026-12-20).  A USAGE line, and
   cases in the options tests.
 - **`pipe/run.rs`** (built there, not in app/mod.rs, so the terminal's
   path is untouched): `run_pipe(opts) -> i32` repeats `run`'s few lines
@@ -481,7 +482,8 @@ Tests, all `cargo test`, no crates:
   with a peer giving the same replies asks the same `(kind, title)` list.
 - The real fds: `FdWire` on a socket pair (data, a timeout within its
   wait, a write, EOF, a failed write); and `rescue/tests/pipe_binary.rs`,
-  the binary with `--ui=pipe` on testvm/rescue's fakes (Linux and macOS):
+  the binary with `--ui=pipe` on testvm/rescue's fakes (Linux, macOS and
+  FreeBSD):
   another version is bye `version` and exit 3, a closed stdin bye `quit`
   129 with the session's files already gone when it is read, SIGTERM to
   its own pid bye `signal` 143, `quit` 0, and every stdout line a JSON

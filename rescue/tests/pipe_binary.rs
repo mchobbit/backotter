@@ -5,7 +5,7 @@
 //! once the session's files are gone, and nothing but JSON lines on
 //! stdout.  The app runs on testvm/rescue's fakes, in a dry run.
 
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};

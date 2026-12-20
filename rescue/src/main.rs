@@ -141,8 +141,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         if o.plain || o.lines.is_some() || o.colour.is_some() || o.mode != Mode::App {
             return Err("--ui=pipe takes only --holt, --rustic and --dry-run".to_string());
         }
-        // macOS builds it for development only.
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        // macOS builds it for development only; FreeBSD for the BSD port
+        // of bko-rescue-gui (rescue-gui/bsd-test.sh runs it there).
+        if !cfg!(any(target_os = "linux", target_os = "macos", target_os = "freebsd")) {
             return Err("--ui=pipe: Linux only for now".to_string());
         }
     }
@@ -244,9 +245,14 @@ mod tests {
         assert_eq!(p(&["--rustic=/r"]).unwrap().rustic, "/r");
         assert!(!p(&[]).unwrap().pipe);
         assert!(!p(&["--ui", "tui", "--plain"]).unwrap().pipe);
-        let o = p(&["--ui=pipe", "--dry-run", "--holt", "/h", "--rustic", "/r"]).unwrap();
-        assert!(o.pipe && o.dry_run && o.mode == Mode::App);
-        assert_eq!((o.holt.as_deref(), o.rustic.as_str()), (Some("/h"), "/r"));
+        let o = p(&["--ui=pipe", "--dry-run", "--holt", "/h", "--rustic", "/r"]);
+        if cfg!(any(target_os = "linux", target_os = "macos", target_os = "freebsd")) {
+            let o = o.unwrap();
+            assert!(o.pipe && o.dry_run && o.mode == Mode::App);
+            assert_eq!((o.holt.as_deref(), o.rustic.as_str()), (Some("/h"), "/r"));
+        } else {
+            assert_eq!(o.unwrap_err(), "--ui=pipe: Linux only for now");
+        }
     }
 
     #[test]

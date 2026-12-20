@@ -947,7 +947,7 @@ impl Builder<'_> {
     }
 
     /// Whether NAME's device sits on SRC, straight or through others.
-    fn sits_on(&self, name: &str, src: &str, depth: usize) -> bool {
+    pub(crate) fn sits_on(&self, name: &str, src: &str, depth: usize) -> bool {
         let under = self.layout.slaves(name);
         under.iter().any(|x| x == src)
             || (depth < 8 && under.iter().any(|x| self.sits_on(x, src, depth + 1)))
@@ -1002,6 +1002,10 @@ impl Builder<'_> {
             if ty == "crypto_LUKS" && self.names.dev(src).is_some() && !self.is_raw_volume(src)
             {
                 self.closed_luks_note(src);
+            } else if ty == "linux_raid_member" && self.closed_container(src) {
+                // A member of an array that wasn't running, on a partition
+                // or a whole disk: as much is lost (audit list A item 8).
+                self.closed_md_note(src);
             }
             return;
         };
@@ -1039,6 +1043,24 @@ impl Builder<'_> {
         };
         self.notes.push(format!(
             "{src}: it holds a LUKS container{named} that was closed when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the LUKS header, so the container and its content don't come back{line}; open it (cryptsetup open), then dump and back up again, or back it up another way"
+        ));
+    }
+
+    /// `closed_lv_note`'s note for SRC, a partition or whole disk load
+    /// makes that holds a member of an md array that wasn't running when the
+    /// dump was made (none of the dump's arrays has it).
+    fn closed_md_note(&mut self, src: &str) {
+        let c = self.layout.content(src);
+        let name = c
+            .and_then(|c| s(c, "label"))
+            .map(|l| format!(" \"{l}\""))
+            .unwrap_or_default();
+        let uuid = c
+            .and_then(|c| s(c, "uuid"))
+            .map(|u| format!(" (UUID {u})"))
+            .unwrap_or_default();
+        self.notes.push(format!(
+            "{src}: it is a member of an md array{name}{uuid} that wasn't running when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the md superblock, so the array and its content don't come back; assemble it (mdadm --assemble) and mount what it holds, then dump and back up again, or back it up another way"
         ));
     }
 

@@ -1,6 +1,8 @@
 //! LUKS1 and LUKS2 headers.  Records what cryptsetup would need to make the
 //! same container again (cipher, key size, sector size, KDF, data offset,
-//! label, UUID); never salts, digests or key material.
+//! label, UUID); never salts, digests or key material.  One salt's hash
+//! names which luksFormat made the header (`format_id`), so that one made
+//! again under the same UUID tells itself apart.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -59,6 +61,8 @@ fn luks1(b: &[u8]) -> Content {
     // try, and what GRUB's cryptomount spends opening it (Guix's installer
     // makes LUKS1 that GRUB opens, docs/design/guix.md "guix15-luks").
     d.put_some("keyslot_iterations", first_iterations);
+    // The volume key digest's salt (mkDigestSalt).
+    d.put_some("format_id", format_id(sub(b, 132, 32)));
     Content {
         kind: "crypto_LUKS".into(),
         usage: "crypto",
@@ -77,6 +81,8 @@ fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
         .set("sequence_id", be64(b, 16));
     d.put_some("subsystem", crate::bytes::label(sub(b, 208, 48)));
     d.put("checksum_algorithm", crate::bytes::cstr(sub(b, 72, 32)));
+    // The primary binary header's salt (for its checksum).
+    d.put_some("format_id", format_id(sub(b, 104, 64)));
     // The JSON area follows the 4 KiB binary header, up to hdr_size.
     if (16384..=4 << 20).contains(&hdr_size) {
         let area = src.read_at(4096, (hdr_size - 4096) as usize);
@@ -99,6 +105,22 @@ fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
         details: d,
         extra: None,
     }
+}
+
+/// Which luksFormat made a header, from SALT, a random salt luksFormat
+/// wrote into it once (LUKS2: the primary binary header's; LUKS1: the
+/// volume key digest's): the first 16 hex digits of its SHA-256, never the
+/// salt.  Keyslot changes keep it; a container made again (under the same
+/// UUID, as load makes the source's) has another; luksHeaderRestore puts
+/// the same one back.  None where the salt is all zero (not a real
+/// header's).
+fn format_id(salt: &[u8]) -> Option<String> {
+    if salt.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut h = crate::bytes::sha256_hex(salt);
+    h.truncate(16);
+    Some(h)
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -373,6 +395,46 @@ mod tests {
                 .get("secondary_header"),
             Some(&Value::Bool(false))
         );
+    }
+
+    /// `format_id`: a hash of the salt luksFormat wrote once (LUKS2's
+    /// primary binary header's, LUKS1's digest's), 16 hex digits, not the
+    /// salt; another salt (a container made again under the same UUID) has
+    /// another; keyslots, label and sequence id don't move it; an all-zero
+    /// salt has none.
+    #[test]
+    fn format_id_names_the_luksformat_that_made_the_header() {
+        let id = |img: &[u8]| {
+            probe(&MemSource(img.to_vec()))
+                .unwrap()
+                .details
+                .build()
+                .get("format_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let mut a = sample::luks2(U, "cryptroot");
+        assert_eq!(id(&a), None);
+        a[104..168].fill(0x5a);
+        let got = id(&a).unwrap();
+        assert_eq!(got.len(), 16);
+        assert!(got.bytes().all(|b| b.is_ascii_hexdigit()), "{got}");
+        assert_eq!(got, crate::bytes::sha256_hex(&[0x5a; 64])[..16]);
+        // The same header with another sequence id, label and keyslots.
+        let mut same = sample::luks2_plain(U, "other");
+        same[104..168].fill(0x5a);
+        same[16..24].copy_from_slice(&9u64.to_be_bytes());
+        assert_eq!(id(&same).as_deref(), Some(got.as_str()));
+        let mut again = a.clone();
+        again[104] = 0x5b;
+        assert_ne!(id(&again).as_deref(), Some(got.as_str()));
+        // LUKS1: the digest's salt, bytes 132..164.
+        let mut b = vec![0u8; 4096];
+        b[0..6].copy_from_slice(MAGIC);
+        b[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(id(&b), None);
+        b[132..164].fill(0x77);
+        assert_eq!(id(&b).unwrap(), crate::bytes::sha256_hex(&[0x77; 32])[..16]);
     }
 
     #[test]

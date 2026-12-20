@@ -604,6 +604,12 @@ pub struct Built {
     /// (load/unbacked.rs `unbacked_note`).  The plan checks whether a
     /// target holds one as the dump found it (`only_copy_problems`).
     pub unbacked: Vec<String>,
+    /// The containers (source names) the dump found closed, which load
+    /// makes nothing on (load/unbacked.rs `closed_container`: crypto-1's
+    /// LUKS, an md member of no running array).  The plan checks whether a
+    /// target the partition stage wipes holds one as the dump found it
+    /// (`only_copy_problems`).
+    pub closed: Vec<String>,
 }
 
 impl Built {
@@ -807,6 +813,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
     };
@@ -921,6 +928,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         zfs_stale: b.zfs_stale,
         md_left_out: b.md_left_out,
         unbacked: b.unbacked,
+        closed: b.closed,
     }
 }
 
@@ -975,6 +983,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) md_left_out: Vec<String>,
     /// Built's `unbacked`.
     pub(crate) unbacked: Vec<String>,
+    /// Built's `closed`.
+    pub(crate) closed: Vec<String>,
     /// btrfs subvolumes on a noauto fstab line the source hadn't mounted,
     /// by that line's mount point: the subvolume and where the backup has
     /// its files, through another mount of the same btrfs (`btrfs_plans`,
@@ -6214,6 +6224,9 @@ impl Builder<'_> {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
+                if self.closed_container(&src) && !self.closed.contains(&src) {
+                    self.closed.push(src.clone());
+                }
                 self.closed_lv_note(&src, &ty);
                 continue;
             }

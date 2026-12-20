@@ -1,0 +1,451 @@
+//! The pipe's two ends (docs/design/ui.md, "bko-rescue-gui: the pipe
+//! protocol and the skin", "Framing" and "The Rust side"): the `Wire`
+//! trait (read with a timeout, write a line, the clock, a stderr line),
+//! the real one on private fds, and the fixed line buffer answers are
+//! read into.
+//!
+//! - `LineBuf` is IN_MAX bytes, allocated once.  Each line is wiped from
+//!   it as soon as it is read, the rest of the buffer moved down and the
+//!   tail wiped; all of it is wiped on drop.  A line that doesn't fit is
+//!   dropped up to its newline and reported as too long.
+//! - `FdWire::take_std` moves the protocol off fds 0 and 1 onto fds of its
+//!   own (close-on-exec), then puts /dev/null on fd 0 and fd 2's file on
+//!   fd 1, so no child and no stray print can write into the protocol.
+
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::time::Instant;
+
+use crate::secret::wipe;
+use crate::term::ffi;
+
+/// The most an answer line takes, its newline included.
+pub const IN_MAX: usize = 64 * 1024;
+/// The most a message line takes, its newline included.
+pub const OUT_MAX: usize = 4 * 1024 * 1024;
+
+/// What a read got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Got {
+    /// This many bytes.
+    Data(usize),
+    /// The GUI closed its end (or the read failed).
+    Eof,
+    /// Nothing within the wait.
+    Timeout,
+    /// A caught signal is waiting.
+    Signal,
+}
+
+pub trait Wire {
+    /// Up to `buf.len()` bytes, waiting at most `wait_ms` (None: until
+    /// some come).
+    fn read(&mut self, buf: &mut [u8], wait_ms: Option<u64>) -> Got;
+    /// One whole line, its newline included.  Blocks until it is written.
+    fn write_line(&mut self, line: &[u8]) -> io::Result<()>;
+    /// A monotonic clock.
+    fn now_ms(&mut self) -> u64;
+    /// One line for stderr.  Never a line's content.
+    fn note(&mut self, line: &str);
+}
+
+/// A line found in the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    /// The first this many bytes, its newline not counted.
+    Whole(usize),
+    /// A line past IN_MAX, dropped.
+    TooLong,
+}
+
+pub struct LineBuf {
+    buf: Box<[u8; IN_MAX]>,
+    len: usize,
+    /// Searched for a newline this far.
+    scanned: usize,
+    /// In a line too long, dropping it up to its newline.
+    skipping: bool,
+}
+
+impl Default for LineBuf {
+    fn default() -> Self {
+        LineBuf::new()
+    }
+}
+
+impl LineBuf {
+    pub fn new() -> LineBuf {
+        LineBuf { buf: Box::new([0; IN_MAX]), len: 0, scanned: 0, skipping: false }
+    }
+
+    /// A whole line waiting, if one is.
+    pub fn line(&mut self) -> Option<Line> {
+        match self.buf[self.scanned..self.len].iter().position(|&b| b == b'\n') {
+            Some(p) => {
+                let i = self.scanned + p;
+                self.scanned = 0;
+                if self.skipping {
+                    self.skipping = false;
+                    self.consume(i + 1);
+                    Some(Line::TooLong)
+                } else {
+                    Some(Line::Whole(i))
+                }
+            }
+            None => {
+                self.scanned = self.len;
+                if self.len == IN_MAX {
+                    // Too long: what came of it goes, and the rest of it
+                    // up to its newline.
+                    wipe(&mut self.buf[..]);
+                    self.len = 0;
+                    self.scanned = 0;
+                    self.skipping = true;
+                }
+                None
+            }
+        }
+    }
+
+    /// The line `line` found, `n` bytes.
+    pub fn bytes(&self, n: usize) -> &[u8] {
+        &self.buf[..n]
+    }
+
+    /// The first `n` bytes gone, wiped; the rest moved down and the tail
+    /// they left wiped.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.len);
+        wipe(&mut self.buf[..n]);
+        self.buf.copy_within(n..self.len, 0);
+        let len = self.len;
+        wipe(&mut self.buf[len - n..len]);
+        self.len -= n;
+        self.scanned = 0;
+    }
+
+    /// More bytes from `w`, at most what fits.
+    pub fn fill(&mut self, w: &mut dyn Wire, wait_ms: Option<u64>) -> Got {
+        let len = self.len;
+        let g = w.read(&mut self.buf[len..], wait_ms);
+        if let Got::Data(n) = g {
+            self.len += n.min(IN_MAX - len);
+        }
+        g
+    }
+
+    /// Whether every byte is zero (the tests' check that nothing stays).
+    pub fn is_zero(&self) -> bool {
+        self.buf.iter().all(|&b| b == 0)
+    }
+
+    /// Whether every byte past what waits to be read is zero.
+    pub fn tail_is_zero(&self) -> bool {
+        self.buf[self.len..].iter().all(|&b| b == 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for LineBuf {
+    fn drop(&mut self) {
+        wipe(&mut self.buf[..]);
+    }
+}
+
+/// The real pipe: bko-rescue-gui's ends, on fds of their own.
+pub struct FdWire {
+    inp: File,
+    out: File,
+    start: Instant,
+}
+
+impl FdWire {
+    /// The protocol moved off fds 0 and 1 (see the module's comment).
+    pub fn take_std() -> io::Result<FdWire> {
+        // try_clone_to_owned is fcntl(F_DUPFD_CLOEXEC): no child gets them.
+        let inp = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+        // Opened close-on-exec; dup2 gives fd 0 a copy without it.
+        let null = File::open("/dev/null")?;
+        ffi::dup_onto(null.as_raw_fd(), 0)?;
+        ffi::dup_onto(2, 1)?;
+        Ok(FdWire { inp, out, start: Instant::now() })
+    }
+}
+
+/// A poll's longest wait, so a signal that came just before it is seen.
+const POLL_SLICE_MS: u64 = 1000;
+
+impl Wire for FdWire {
+    fn read(&mut self, buf: &mut [u8], wait_ms: Option<u64>) -> Got {
+        let until = wait_ms.map(|w| self.now_ms().saturating_add(w));
+        loop {
+            if ffi::signal_pending() {
+                return Got::Signal;
+            }
+            let left = match until {
+                Some(u) => {
+                    let now = self.now_ms();
+                    if now >= u {
+                        return Got::Timeout;
+                    }
+                    (u - now).min(POLL_SLICE_MS)
+                }
+                None => POLL_SLICE_MS,
+            };
+            match ffi::poll_in(self.inp.as_raw_fd(), left as i32) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Got::Eof,
+            }
+            match self.inp.read(buf) {
+                Ok(0) => return Got::Eof,
+                Ok(n) => return Got::Data(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Got::Eof,
+            }
+        }
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        self.out.write_all(line)
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn note(&mut self, line: &str) {
+        eprintln!("{}", crate::text::ascii(line));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake {
+    //! A GUI for the tests: what it sends (bytes, an EOF, a signal, a
+    //! wait), what it reacts with to each line bko-rescue writes, and a
+    //! record of every line, note and wait.
+
+    use std::collections::VecDeque;
+    use std::io;
+
+    use super::{Got, Wire};
+    use crate::json::{self, Value};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum In {
+        Bytes(Vec<u8>),
+        /// Stays: every read after it is an EOF too.
+        Eof,
+        /// Stays, as a pending signal does.
+        Signal,
+        /// The next item comes this many ms later.
+        After(u64),
+    }
+
+    /// What the GUI sends back when bko-rescue writes a line.
+    pub type Peer = Box<dyn FnMut(&Value) -> Vec<In>>;
+
+    pub struct Fake {
+        pub inbox: VecDeque<In>,
+        /// Every line written, without its newline.
+        pub sent: Vec<String>,
+        pub notes: Vec<String>,
+        pub now: u64,
+        pub peer: Option<Peer>,
+        /// Writes before an EPIPE; None for never.
+        pub writes_left: Option<usize>,
+        /// Each read's wait.
+        pub waits: Vec<Option<u64>>,
+        /// Reads at most this many bytes at a time.
+        pub chunk: usize,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Fake { inbox: VecDeque::new(), sent: Vec::new(), notes: Vec::new(), now: 0, peer: None, writes_left: None, waits: Vec::new(), chunk: usize::MAX }
+        }
+    }
+
+    impl Fake {
+        pub fn sending(lines: &[&str]) -> Fake {
+            let mut f = Fake::default();
+            for l in lines {
+                f.inbox.push_back(In::Bytes(format!("{l}\n").into_bytes()));
+            }
+            f
+        }
+
+        /// The messages written, parsed.
+        pub fn messages(&self) -> Vec<Value> {
+            self.sent.iter().map(|l| json::parse(l).unwrap()).collect()
+        }
+
+        /// The `type` of each message written.
+        pub fn types(&self) -> Vec<String> {
+            self.messages().iter().map(|m| m.get_str("type").unwrap_or("").to_string()).collect()
+        }
+    }
+
+    impl Wire for Fake {
+        fn read(&mut self, buf: &mut [u8], wait_ms: Option<u64>) -> Got {
+            self.waits.push(wait_ms);
+            loop {
+                match self.inbox.pop_front() {
+                    None => {
+                        return match wait_ms {
+                            Some(w) => {
+                                self.now += w;
+                                Got::Timeout
+                            }
+                            // Nothing more will come.
+                            None => Got::Eof,
+                        };
+                    }
+                    Some(In::Bytes(mut b)) => {
+                        let n = b.len().min(buf.len()).min(self.chunk);
+                        buf[..n].copy_from_slice(&b[..n]);
+                        if n < b.len() {
+                            self.inbox.push_front(In::Bytes(b.split_off(n)));
+                        }
+                        return Got::Data(n);
+                    }
+                    Some(In::Eof) => {
+                        self.inbox.push_front(In::Eof);
+                        return Got::Eof;
+                    }
+                    Some(In::Signal) => {
+                        self.inbox.push_front(In::Signal);
+                        return Got::Signal;
+                    }
+                    Some(In::After(ms)) => match wait_ms {
+                        Some(w) if w < ms => {
+                            self.now += w;
+                            self.inbox.push_front(In::After(ms - w));
+                            return Got::Timeout;
+                        }
+                        _ => self.now += ms,
+                    },
+                }
+            }
+        }
+
+        fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+            if let Some(n) = &mut self.writes_left {
+                if *n == 0 {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+                *n -= 1;
+            }
+            assert_eq!(line.last(), Some(&b'\n'), "a line ends in its newline");
+            let body = &line[..line.len() - 1];
+            assert!(!body.contains(&b'\n'), "one line");
+            let s = String::from_utf8(body.to_vec()).expect("UTF-8");
+            let v = json::parse(&s).unwrap_or_else(|e| panic!("not JSON: {e}: {s}"));
+            self.sent.push(s);
+            if let Some(p) = &mut self.peer {
+                let more = p(&v);
+                self.inbox.extend(more);
+            }
+            Ok(())
+        }
+
+        fn now_ms(&mut self) -> u64 {
+            self.now
+        }
+
+        fn note(&mut self, line: &str) {
+            self.notes.push(line.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{Fake, In};
+    use super::*;
+
+    #[test]
+    fn lines_come_whole_across_reads_and_are_wiped() {
+        let mut w = Fake { chunk: 3, ..Fake::default() };
+        w.inbox.push_back(In::Bytes(b"ab\ncdefg\nh".to_vec()));
+        let mut b = LineBuf::new();
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            while let Some(l) = b.line() {
+                match l {
+                    Line::Whole(n) => {
+                        got.push(String::from_utf8(b.bytes(n).to_vec()).unwrap());
+                        b.consume(n + 1);
+                    }
+                    Line::TooLong => got.push("<long>".into()),
+                }
+            }
+            if b.fill(&mut w, Some(5)) == Got::Timeout {
+                break;
+            }
+        }
+        assert_eq!(got, ["ab", "cdefg"]);
+        assert_eq!(b.bytes(b.len()), b"h");
+        b.consume(1);
+        assert!(b.is_zero() && b.is_empty());
+    }
+
+    #[test]
+    fn a_line_too_long_is_dropped_to_its_newline() {
+        let mut w = Fake::default();
+        let mut long = vec![b'x'; IN_MAX + 10];
+        long.extend_from_slice(b"\nok\n");
+        w.inbox.push_back(In::Bytes(long));
+        let mut b = LineBuf::new();
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            while let Some(l) = b.line() {
+                match l {
+                    Line::Whole(n) => {
+                        got.push(String::from_utf8(b.bytes(n).to_vec()).unwrap());
+                        b.consume(n + 1);
+                    }
+                    Line::TooLong => got.push("<long>".into()),
+                }
+            }
+            if b.fill(&mut w, Some(5)) == Got::Timeout {
+                break;
+            }
+        }
+        assert_eq!(got, ["<long>", "ok"]);
+        assert!(b.is_zero());
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_most_fits() {
+        let mut w = Fake::default();
+        let mut l = vec![b'y'; IN_MAX - 1];
+        l.push(b'\n');
+        w.inbox.push_back(In::Bytes(l));
+        let mut b = LineBuf::new();
+        assert_eq!(b.fill(&mut w, Some(1)), Got::Data(IN_MAX));
+        assert_eq!(b.line(), Some(Line::Whole(IN_MAX - 1)));
+    }
+
+    #[test]
+    fn the_fake_waits_as_asked() {
+        let mut w = Fake::default();
+        w.inbox.extend([In::After(30), In::Bytes(b"a\n".to_vec())]);
+        let mut buf = [0u8; 8];
+        assert_eq!(w.read(&mut buf, Some(10)), Got::Timeout);
+        assert_eq!(w.now, 10);
+        assert_eq!(w.read(&mut buf, Some(100)), Got::Data(2));
+        assert_eq!(w.now, 30);
+        assert_eq!(w.read(&mut buf, None), Got::Eof);
+    }
+}

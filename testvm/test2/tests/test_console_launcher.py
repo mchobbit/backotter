@@ -6,7 +6,8 @@ driven with stubs: the loop (three failures in a row bring the menu, however lon
 an end with 0 brings it and resets the count, the menu's Enter goes back, no bko-rescue keeps
 it up), the dry run's flag (and its menu refusing items 5 and 6), the boot's run first, the
 busy menu before each start, --menu, the console's size and font, TERM where getty gave none,
-the shell's $ENV, the scan's folder per console, the first notes.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
+the shell's $ENV, the scan's folder per console, the first notes (the failed-units line too), the doubled
+font on a large screen.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
 real thing on a pty through stick/boot-test.py's Console: its first screen, the shell, the
 menu from there, and back.  No host, no VM."""
 
@@ -322,11 +323,41 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                        'first_notes', stdin="\n")
         self.assertIn("BackOtter rescue stick, on pc", r.stdout, r.stderr)
         self.assertIn("leave it plugged in", r.stdout)
-        r, _ = lib.run('ram_line() { :; }\neval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF")"\nfirst_notes; echo end',
-                       stdin="")
+        r, _ = lib.run('ram_line() { :; }\nfailed_line() { :; }\neval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF")"\n'
+                       'first_notes; echo end', stdin="")
         self.assertEqual(r.stdout, "end\n", "nothing to say: nothing shown")
+        # A failed unit alone is enough to show them (docs/design/plymouth.md, OQ12).
+        r, _ = lib.run('ram_line() { :; }\nhostname() { echo pc; }\nNOTE_S=1\n'
+                       'failed_line() { echo "Boot problems: 2 failed units (tty2: systemctl --failed)"; }\n'
+                       'eval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF")"\nfirst_notes', stdin="\n")
+        self.assertIn("BackOtter rescue stick, on pc\n\nBoot problems: 2 failed units (tty2: systemctl --failed)\n",
+                      r.stdout, r.stderr)
         r, log = lib.run('first_notes() { echo notes >>"$LOG"; }\nlaunch', codes=(1, 0))
         self.assertEqual(log, ["notes", "run ", "stty sane", "run ", "stty sane", "menu left"], r.stderr)
+
+    def test_the_failed_units_line(self):
+        lib = self.lib()
+        # systemctl --failed --no-legend --plain: a line per failed unit; timeout runs it.
+        stub = ('timeout() {{ shift; "$@"; }}\nsystemctl() {{ echo "$*" >>"$LOG"; printf "{units}"; }}\n'
+                'failed_line; echo end')
+        for units, want in (("", "end\n"),
+                            ("pl7-a.service loaded failed failed /bin/false\\n",
+                             "Boot problems: 1 failed unit (tty2: systemctl --failed)\nend\n"),
+                            ("a.service loaded failed failed x\\nb.mount loaded failed failed y\\n",
+                             "Boot problems: 2 failed units (tty2: systemctl --failed)\nend\n")):
+            r, log = lib.run(stub.format(units=units))
+            self.assertEqual(r.stdout, want, (units, r.stderr))
+            self.assertEqual(log, ["--failed --no-legend --plain"], r.stderr)
+        # No systemctl, or one that fails: nothing.
+        r, _ = lib.run('command() { return 1; }\nfailed_line; echo end')
+        self.assertEqual(r.stdout, "end\n", r.stderr)
+        r, _ = lib.run('timeout() { return 124; }\nsystemctl() { :; }\nfailed_line; echo end')
+        self.assertEqual(r.stdout, "end\n", r.stderr)
+        # The menu's status screen says it too ("menu" in bko-rescue's shell shows the notes again).
+        with open(LINUX) as f:
+            src = f.read()
+        show = src[src.index("\nshow_status() {"):]
+        self.assertIn("failed=$(failed_line)", show[:show.index("\n}\n")])
 
     def test_the_linux_menu_keeps_its_items_and_prompt(self):
         with open(LINUX) as f:
@@ -337,7 +368,8 @@ class LinuxLoop(LoopCases, unittest.TestCase):
 
     def test_the_font_leaves_80x24(self):
         lib = self.lib()
-        # COLS ROWS WIDTH HEIGHT of the font in use -> the font.
+        # COLS ROWS WIDTH HEIGHT of the font in use -> the font (the first pick; a doubled one's
+        # fallback is the next line, below).
         for args, want in (("240 67 8 16", "Uni2-Terminus32x16"),    # 1920x1080
                            ("170 48 8 16", "Uni2-Terminus32x16"),    # 1366x768: 85x24
                            ("128 48 8 16", "Uni2-Terminus24x12"),    # 1024x768
@@ -346,9 +378,24 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                            ("80 25 8 16", ""),                       # VGA text
                            ("120 33 16 32", ""),                     # 32x16 already
                            ("160 50 8 12", "Uni2-Terminus24x12"),    # 1280x600 in 8x12
-                           ("80 25 8 x", "")):
+                           ("80 25 8 x", ""),
+                           # HiDPI (docs/design/plymouth.md, OQ20): the 32x16 doubled, 64x32 cells,
+                           # when it leaves 80x24.
+                           ("480 135 8 16", "Uni2-Terminus32x16 -d"),  # 3840x2160: 120x33
+                           ("240 67 16 32", "Uni2-Terminus32x16 -d"),  # the same in 32x16
+                           ("320 100 8 16", "Uni2-Terminus32x16 -d"),  # 2560x1600: 80x25
+                           ("320 90 8 16", "Uni2-Terminus32x16"),      # 2560x1440: 22 rows doubled
+                           ("200 70 8 16", "Uni2-Terminus32x16"),      # 1600x1120: 50 columns doubled
+                           ("120 33 32 64", ""),                       # doubled already
+                           ("80 25 32 64", "")):
             r, _ = lib.run(f"pick_font {args}")
-            self.assertEqual(r.stdout.strip(), want, (args, r.stderr))
+            self.assertEqual(r.stdout.split("\n")[0], want, (args, r.stderr))
+        # The doubled pick's fallback, for a kernel or setfont that refuses it: the plain pick.
+        for args, want in (("480 135 8 16", ["Uni2-Terminus32x16 -d", "Uni2-Terminus32x16"]),
+                           ("240 67 16 32", ["Uni2-Terminus32x16 -d"]),    # 32x16 in use: nothing else
+                           ("240 67 8 16", ["Uni2-Terminus32x16"])):
+            r, _ = lib.run(f"pick_font {args}")
+            self.assertEqual(r.stdout.splitlines(), want, (args, r.stderr))
 
     def test_set_font_only_on_a_virtual_terminal(self):
         lib = self.lib()
@@ -370,6 +417,18 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertNotEqual(new, body)
         r, log = lib.run(new.format(tty="tty1", fonts=fonts), env={"SIZE": "50 160"})   # 1280x800
         self.assertEqual(log, [f"setfont {fonts}/Uni2-Terminus32x16.psf.gz"], r.stderr)
+        # 3840x2160 (plymouth.md, OQ20): setfont -d; refused, the plain 32x16; neither there, nothing.
+        r, log = lib.run(new.format(tty="tty1", fonts=fonts), env={"SIZE": "135 480"})
+        self.assertEqual(log, [f"setfont -d {fonts}/Uni2-Terminus32x16.psf.gz"], r.stderr)
+        refuse = new.replace('setfont() {{ echo "setfont $*" >>"$LOG"; }}',
+                             'setfont() {{ echo "setfont $*" >>"$LOG"; [ "$1" != -d ]; }}')
+        self.assertNotEqual(refuse, new)
+        r, log = lib.run(refuse.format(tty="tty1", fonts=fonts), env={"SIZE": "135 480"})
+        self.assertEqual(log, [f"setfont -d {fonts}/Uni2-Terminus32x16.psf.gz",
+                               f"setfont {fonts}/Uni2-Terminus32x16.psf.gz"], r.stderr)
+        os.remove(os.path.join(fonts, "Uni2-Terminus32x16.psf.gz"))
+        r, log = lib.run(new.format(tty="tty1", fonts=fonts), env={"SIZE": "135 480"})
+        self.assertEqual(log, [], r.stderr)
 
 
 class HaikuLoop(LoopCases, unittest.TestCase):

@@ -13,15 +13,19 @@
 # that is done here: its edits of the preseeded config, /var/log/installer/
 # ky-installer.cfg (gui_cfg).  As root, on the rescue:
 #
-#   openkylin-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME
+#   openkylin-bootstrap.sh [--layout default|custom] SERIAL ISO KEYS_DIR HOSTNAME
 #
+#   --layout  default (the default): the full-disk install with encryption
+#             described here; custom: the installer's custom-partition mode,
+#             no encryption (below, and docs/design/openkylin-custom.md)
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL)
 #   ISO       openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso (its SHA-256 is
 #             pinned here; the vendor publishes only an MD5, which the pinned
 #             file matches), on a disk that isn't SERIAL
 #   KEYS_DIR  authorized_keys (root's login), ssh_host_ed25519_key{,.pub}
 #             (the fixed host key) and disk-passphrase (the LUKS passphrase,
-#             printf '%s', no final newline), BackShot1's keys/ on the
+#             printf '%s', no final newline; not read with --layout
+#             custom), BackShot1's keys/ on the
 #             backup drive; the desktop user bko's password is kept there too,
 #             in openkylin-password (made on the first run, 0600)
 #   HOSTNAME  the installed system's host name
@@ -128,6 +132,37 @@
 # trap runs) could leave it at 0; a restore that fails is said loudly, with
 # the command that puts it back, and fails the run.
 #
+# --layout custom (the user's layout for the A100, 2026-12-20;
+# docs/design/openkylin-custom.md): the installer's own custom-partition
+# mode, no encryption, no LVM.  The GUI's config gets encrypty=false (the
+# seed's placeholder encryptyPWD stays; 11zz-bko-scrub deletes it all the
+# same) and in [custompartition] disk-custom=true, format-disk=true,
+# kos-start=1, kos-end=0 and the list "efi;boot;root;backup;data;srv;swap;"
+# (CUSTOM_*: srv SRV_MIB, the rest "default").  Then 10partition-efi and
+# 13mount-target return, and 10partition-efi-custom (its sizes by
+# autopart-efi-custom.sh, custom_layout_mib) and 13mount-target-custom make
+# GPT: p1 "EFI" 513 MiB at 1 MiB (size + 1), vfat ESP, the esp flag; p2
+# "boot" 2048, ext4 SYSBOOT; p3 "SYSROOT", XFS SYSROOT, the ostree sysroot
+# (60% of what is left, at most 102400, but half in the middle range: that
+# script's quirk); p4 "backup", ext4 KYLIN-BACKUP (/backup, noauto); p5
+# "data", btrfs DATA (/data, its top level; /home and /root bound from it);
+# p6 "srv", ext4 srv; p7 "logical" (parted's name for the swap), swap SWAP,
+# to parted's 100%.  The installer mounts an "other" partition such as srv
+# only during the install and writes no fstab line for it (genfstab reads
+# /sysroot, a fresh mount of p3): this run's in_chroot/26zz-bko-srv (job_srv)
+# mounts p6 at /sysroot/srv right before 27generate-fstab, so genfstab writes
+# "UUID=<p6> /srv ext4 rw,relatime 0 0" itself (systemd mounts it at /var/srv
+# when the deployment's /srv is the link var/srv).  Skipped: the disk
+# passphrase (KEYS_DIR's disk-passphrase isn't needed nor read), the SM4
+# checks and AF_ALG's relaxing (no luksFormat: af_alg_restrict is read,
+# logged, and checked unchanged at the end).  xfs and btrfs are loaded on
+# the rescue (the checks mount p3 and p5 read-only), the live root must have
+# mkfs.xfs, mkfs.btrfs and lsinitramfs.  The checks: the table, the
+# partition types, labels and file systems, no dm device and no LUKS on the
+# disk, an empty crypttab, the fstab genfstab wrote (fstab_ok_custom), the
+# sizes autopart-efi-custom.sh appended to the config, xfs.ko in the
+# initramfs the default BLS entry loads (MODULES=dep: the root's module).
+#
 # Prints BKO-OPENKYLIN-INSTALL-OK.  Exits 3 after it if the rescue's own
 # swaps didn't come back as they were (the install is good; said with "!!!").
 
@@ -176,7 +211,23 @@ PROC_SWAPS=/proc/swaps
 SYS_BLOCK=/sys/class/block
 HOST_SWAPS=()
 HOST_SWAPS_FAILED=
-USAGE="usage: openkylin-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
+# --layout custom: the [custompartition] keys gui_cfg writes, quoted as the
+# seed writes them (get_value strips the quotes), and srv's size in MiB.
+SRV_MIB=8192
+CUSTOM_PARTS='"efi;boot;root;backup;data;srv;swap;"'
+CUSTOM_EFI='"fs=fat32;mount=/boot/efi;size=default;"'
+CUSTOM_BOOT='"fs=ext4;mount=/boot;size=default;"'
+CUSTOM_ROOT='"fs=xfs;mount=/;size=default;"'
+CUSTOM_BACKUP='"fs=ext4;mount=/backup;size=default;"'
+CUSTOM_DATA='"fs=btrfs;mount=/data;size=default;"'
+CUSTOM_SRV='"fs=ext4;mount=/srv;size=8192;"'
+CUSTOM_SWAP='"fs=linux-swap;mount=[swap];size=default;"'
+# The GPT partition types 10partition-efi-custom's parted gives (ESP, Linux
+# file system data, Linux swap).
+PT_ESP=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+PT_LINUX=0fc63daf-8483-4772-8e79-3d69d8477de4
+PT_SWAP=0657fd6d-a4ab-43c4-84e5-0933c84b4f4f
+USAGE="usage: openkylin-bootstrap.sh [--layout default|custom] SERIAL ISO KEYS_DIR HOSTNAME"
 
 die() { echo "openkylin-bootstrap: $*" >&2; exit 1; }
 step() { echo "== $(date +%T) $*"; }
@@ -229,8 +280,16 @@ kernel_sm4() {
 # dm-crypt mapping as root.  Confirmed by rehearsal four (9af84e17): the
 # rescue's 2.8.7 said "Using temporary dmcrypt to access data", the live
 # root's 2.8.4 failed at "Updating keyslot area" and rolled back
-# (docs/design/openkylin.md).
+# (docs/design/openkylin.md).  With --layout custom (LAYOUT) there is no
+# luksFormat: whatever the value, it is left alone.
 af_alg_note() {
+    if [[ ${LAYOUT:-default} == custom ]]; then
+        case $1 in
+            "") echo "AF_ALG: no /proc/sys/crypto/af_alg_restrict (a kernel before 7.3): left alone (--layout custom: no LUKS volume)" ;;
+            *) echo "AF_ALG: af_alg_restrict $1: left alone (--layout custom: no LUKS volume, no luksFormat), checked unchanged at the end" ;;
+        esac
+        return 0
+    fi
     case $1 in
         "") echo "AF_ALG: no /proc/sys/crypto/af_alg_restrict (a kernel before 7.3): unrestricted, left alone" ;;
         0) echo "AF_ALG: af_alg_restrict 0: unrestricted, left alone" ;;
@@ -421,6 +480,53 @@ layout_mib() {
     echo "$efi $boot $backup $swap $root $data"
 }
 
+# custom_layout_mib REAL_MIB MEMTOTAL_KB SRV_MIB: autopart-efi-custom.sh's
+# sizes for --layout custom's list (efi, boot, root, backup, data and swap
+# "default", srv SRV_MIB; no parted-efi, no data device, kos-end=0, not a
+# virtual machine, no swap file), "efi boot root backup data srv swap" in
+# MiB, as it appends them to the config (efi-size= ... swap-size=; srv has
+# none: its size is its own).  backup and swap as autopart-efi.sh's; root
+# 60% of what is left, at least 16384, at most 102400 (half when that is
+# under 204800), and half in the range between, the custom script's quirk
+# (autopart-efi.sh keeps 60% there).  Fails where the script exits 1 (less
+# than nothing left after root).
+custom_layout_mib() {
+    local real=$1 ram=$2 srv=$3 efi=$EFI_MIB boot=$BOOT_MIB backup swap free root
+    backup=$((real / 9))
+    if ((backup < 16384)); then backup=16384; elif ((backup > 102400)); then backup=102400; fi
+    swap=$((ram * 12 / 1024 / 10))
+    ((swap <= 64000)) || swap=64000
+    free=$((real - efi - boot - backup - srv - swap))
+    root=$((free * 6 / 10))
+    if ((root < 16384)); then
+        root=16384
+    elif ((root > 102400)); then
+        root=102400
+        ((free >= 204800)) || root=$((free * 5 / 10))
+    else
+        root=$((free * 5 / 10))
+    fi
+    ((free - root >= 0)) || return 1
+    echo "$efi $boot $root $backup $((free - root)) $srv $swap"
+}
+
+# size_keys: the sizes autopart-efi-custom.sh appended to the config (stdin,
+# z.sh's /tmp/ky-installer.cfg), each key once: "efi boot root backup data
+# swap".  Fails when one is missing, twice there, or not a number.
+size_keys() {
+    awk -F= '
+        $1 ~ /^(efi|boot|root|backup|data|swap)-size$/ { v[$1] = $2; n[$1]++ }
+        END {
+            split("efi boot root backup data swap", k, " ")
+            for (i = 1; i <= 6; i++) {
+                x = k[i] "-size"
+                if (n[x] != 1 || v[x] !~ /^[0-9]+$/) exit 1
+                out = out (i > 1 ? " " : "") v[x]
+            }
+            print out
+        }'
+}
+
 # lv_mib MIB: what lvcreate -L MIB gives, rounded up to whole extents.
 lv_mib() { echo $(( ($1 + EXTENT_MIB - 1) / EXTENT_MIB * EXTENT_MIB )); }
 
@@ -453,6 +559,36 @@ table_ok() {
             ok = n == 3 && st[1] == m && en[1] == p2 - 1 && nm[1] == "EFI" && fl[1] ~ /esp/ &&
                  st[2] == p2 && en[2] == p3 - 1 && nm[2] == "boot" &&
                  st[3] == p3 && en[3] == end3 && end3 > p3 && nm[3] == "SYSROOT"
+            exit !ok
+        }'
+}
+
+# table_ok_custom SECTOR_BYTES EFI BOOT ROOT BACKUP DATA SRV: parted -m's
+# "unit s print" of the disk (stdin) is 10partition-efi-custom's table for
+# --layout custom, sizes in MiB (custom_layout_mib's): 7 rows; p1 "EFI"
+# from 1 MiB to 2 + EFI MiB less a sector (end = end + size + 1: 513 MiB
+# for 512), the esp flag; then each from where the one before ended, of its
+# size: "boot", "SYSROOT", "backup", "data", "srv"; p7 "logical" (parted's
+# mkpart logical linux-swap: on GPT the first word is the name) from there
+# to parted's 100%, the end table_ok computes.  The fs column and the flags
+# of p2 to p7 aren't read (blkid's checks are).
+table_ok_custom() {
+    local mib=$((1048576 / $1)) ents=$(((16384 + $1 - 1) / $1))
+    awk -F: -v m="$mib" -v g="$ents" -v sizes="$(($2 + 1)) $3 $4 $5 $6 $7" '
+        function s(x) { sub(/s$/, "", x); return x + 0 }
+        NR == 2 { disk = s($2); next }
+        NR > 2 { n++; st[$1] = s($2); en[$1] = s($3); nm[$1] = $6; fl[$1] = $7 }
+        END {
+            split(sizes, z, " ")
+            split("EFI boot SYSROOT backup data srv logical", want, " ")
+            ok = n == 7 && fl[1] ~ /(^|[ ,])esp([,;]|$)/
+            at = m
+            for (i = 1; i <= 6; i++) {
+                if (st[i] != at || en[i] != at + z[i] * m - 1 || nm[i] != want[i]) ok = 0
+                at += z[i] * m
+            }
+            end7 = int((disk - 2 - g + 1) / m) * m - 1
+            if (st[7] != at || en[7] != end7 || end7 <= at || nm[7] != want[7]) ok = 0
             exit !ok
         }'
 }
@@ -493,6 +629,51 @@ fstab_ok() {
         $1 == "/data/root" && $2 == "/root" && $3 == "none" && $4 == "defaults,bind" { o++; next }
         { bad++ }
         END { exit !(r == 1 && b == 1 && e == 1 && k == 1 && s == 1 && d == 1 && h == 1 && o == 1 && !bad) }'
+}
+
+# fstab_ok_custom ROOT BOOT ESP BACKUP SRV SWAP DATA: the installed fstab
+# (stdin) is 27generate-fstab's for --layout custom, with these UUIDs (p3,
+# p2, p1, p4, p6, p7, p5): genfstab's lines for / (xfs, pass 1; its options
+# as the kernel shows XFS's, not pinned), /boot (ext4), /boot/efi (vfat),
+# /backup (ext4, made "noauto 0 0" by its sed), /srv (p6, ext4, mounted
+# below /sysroot by 26zz-bko-srv: "rw,relatime 0 0"), the swap partition
+# ("none swap defaults"); then /data (p5, type none, as the script writes
+# it whatever the fs) and /home and /root bound from /data.  Nothing else:
+# no device path, no empty UUID=, no second swap, no swap by a path.
+fstab_ok_custom() {
+    (($# == 7)) && [[ -n $1 && -n $2 && -n $3 && -n $4 && -n $5 && -n $6 && -n $7 ]] || return 1
+    awk -v root="UUID=$1" -v boot="UUID=$2" -v esp="UUID=$3" -v backup="UUID=$4" -v srv="UUID=$5" -v swap="UUID=$6" -v data="UUID=$7" '
+        /^[ \t]*(#|$)/ { next }
+        $1 == root && $2 == "/" && $3 == "xfs" && $5 == "0" && $6 == "1" && NF == 6 { r++; next }
+        $1 == boot && $2 == "/boot" && $3 == "ext4" { b++; next }
+        $1 == esp && $2 == "/boot/efi" && $3 == "vfat" { e++; next }
+        $1 == backup && $2 == "/backup" && $3 == "ext4" && $4 == "noauto" && $5 == "0" && $6 == "0" { k++; next }
+        $1 == srv && $2 == "/srv" && $3 == "ext4" && $4 == "rw,relatime" && $5 == "0" && $6 == "0" && NF == 6 { v++; next }
+        $1 == swap && $2 == "none" && $3 == "swap" && $4 == "defaults" { s++; next }
+        $1 == data && $2 == "/data" && $3 == "none" && $4 == "rw,relatime" { d++; next }
+        $1 == "/data/home" && $2 == "/home" && $3 == "none" && $4 == "defaults,bind" { h++; next }
+        $1 == "/data/root" && $2 == "/root" && $3 == "none" && $4 == "defaults,bind" { o++; next }
+        { bad++ }
+        END { exit !(r == 1 && b == 1 && e == 1 && k == 1 && v == 1 && s == 1 && d == 1 && h == 1 && o == 1 && !bad) }'
+}
+
+# bls_initrd ENTRIES_DIR: the initrd (a path on /boot) of the BLS entry GRUB
+# boots by default: the one with the highest "version" (ostree numbers its
+# deployments' entries so, the first deployment highest), or the first
+# entry with an initrd when none has a version.  Fails when no entry has an
+# initrd.
+bls_initrd() {
+    local f v i best=-1 out=
+    for f in "$1"/*.conf; do
+        [[ -f $f ]] || continue
+        i=$(awk '$1 == "initrd" { print $2; exit }' "$f")
+        [[ -n $i ]] || continue
+        v=$(awk '$1 == "version" { print $2; exit }' "$f")
+        if [[ $v =~ ^[0-9]+$ ]]; then v=$((10#$v)); else v=0; fi
+        if ((v > best)); then best=$v out=$i; fi
+    done
+    [[ -n $out ]] || return 1
+    echo "$out"
 }
 
 # disk_devs: DISK and every block device on it, one "KNAME MAJ:MIN DEVNAME"
@@ -708,27 +889,43 @@ job_placed() {
 }
 
 
-# gui_cfg PWFILE KEYFILE DEVPATH HOSTNAME USERNAME LANGUAGE TIMEZONE: the
-# preseeded ky-installer.cfg (stdin) as the GUI leaves it for a full-disk
-# install with encryption (libKPartition's MainPartFrame::writeSettingIni
-# and FullPartitionFrame::setEncryptyToDisk, libPluginService's user and
-# locale pages): each key the GUI writes set where the seed has it, or added
-# after its section's header ([Encrypty] encrypty, encryptyPWD, TPMEncrypt;
-# [config] the rest), the two secrets as QByteArrays.  The secrets come from
-# their files (awk's input), never from a command line.  The keys the GUI
-# doesn't write keep the seed's values (lvm=false, enable-swapfile=false,
-# data-device empty, oem-config=false ...); no virtual-machine key, which the
-# GUI writes only when os-prober.log says virtual-machine=true.  Comments stay
-# (QSettings would drop them; the scripts read the file by grep).
+# gui_cfg PWFILE KEYFILE DEVPATH HOSTNAME USERNAME LANGUAGE TIMEZONE [LAYOUT]:
+# the preseeded ky-installer.cfg (stdin) as the GUI leaves it for a
+# full-disk install with encryption (libKPartition's
+# MainPartFrame::writeSettingIni and FullPartitionFrame::setEncryptyToDisk,
+# libPluginService's user and locale pages): each key the GUI writes set
+# where the seed has it, or added after its section's header ([Encrypty]
+# encrypty, encryptyPWD, TPMEncrypt; [config] the rest), the two secrets as
+# QByteArrays.  The secrets come from their files (awk's input), never from
+# a command line.  The keys the GUI doesn't write keep the seed's values
+# (lvm=false, enable-swapfile=false, data-device empty, oem-config=false
+# ...); no virtual-machine key, which the GUI writes only when os-prober.log
+# says virtual-machine=true.  Comments stay (QSettings would drop them; the
+# scripts read the file by grep).
+#
+# LAYOUT custom (default: default): no encryption, encrypty=false and
+# TPMEncrypt=false, no encryptyPWD written (the seed's placeholder stays)
+# and KEYFILE never read (/dev/null in its place); [config] as for default;
+# [custompartition] disk-custom=true, format-disk=true, kos-start=1,
+# kos-end=0 and the CUSTOM_* list and entries, custom-srv added after the
+# section's header (the seed has none).
 gui_cfg() {
-    awk -v dev="$3" -v host="$4" -v user="$5" -v lang="$6" -v tz="$7" '
+    local lay=${8:-default}
+    [[ $lay != custom ]] || set -- "$1" /dev/null "${@:3}"
+    awk -v dev="$3" -v host="$4" -v user="$5" -v lang="$6" -v tz="$7" -v lay="$lay" \
+        -v cparts="${CUSTOM_PARTS-}" -v cefi="${CUSTOM_EFI-}" -v cboot="${CUSTOM_BOOT-}" -v croot="${CUSTOM_ROOT-}" \
+        -v cbackup="${CUSTOM_BACKUP-}" -v cdata="${CUSTOM_DATA-}" -v csrv="${CUSTOM_SRV-}" -v cswap="${CUSTOM_SWAP-}" '
         function set(s, k, v) { sec[k] = s; val[k] = v; ord[++m] = k }
         FILENAME == ARGV[1] { pw = $0; next }
         FILENAME == ARGV[2] { key = $0; next }
         { line[++n] = $0; if (match($0, /^[A-Za-z0-9_-]+=/)) inseed[substr($0, 1, RLENGTH - 1)] = 1 }
         END {
-            set("Encrypty", "encrypty", "true")
-            set("Encrypty", "encryptyPWD", "@ByteArray(" key ")")
+            if (lay == "custom") {
+                set("Encrypty", "encrypty", "false")
+            } else {
+                set("Encrypty", "encrypty", "true")
+                set("Encrypty", "encryptyPWD", "@ByteArray(" key ")")
+            }
             set("Encrypty", "TPMEncrypt", "false")
             set("config", "automatic-installation", "1")
             set("config", "devpath", dev)
@@ -740,6 +937,20 @@ gui_cfg() {
             set("config", "autologin", "0")
             set("config", "language", lang)
             set("config", "timezone", tz)
+            if (lay == "custom") {
+                set("custompartition", "disk-custom", "true")
+                set("custompartition", "format-disk", "true")
+                set("custompartition", "kos-start", "1")
+                set("custompartition", "kos-end", "0")
+                set("custompartition", "custom-partitions", cparts)
+                set("custompartition", "custom-efi", cefi)
+                set("custompartition", "custom-boot", cboot)
+                set("custompartition", "custom-root", croot)
+                set("custompartition", "custom-backup", cbackup)
+                set("custompartition", "custom-data", cdata)
+                set("custompartition", "custom-srv", csrv)
+                set("custompartition", "custom-swap", cswap)
+            }
             for (i = 1; i <= n; i++) {
                 l = line[i]
                 if (l ~ /^\[.*\]$/) {
@@ -757,27 +968,53 @@ gui_cfg() {
         }' "$1" "$2" -
 }
 
-# cfg_keys_ok: the config (stdin) has each key the installer's run depends on
-# exactly once, with the GUI's value (the secrets only as present).
+# cfg_keys_ok DEVPATH HOSTNAME USERNAME LANGUAGE TIMEZONE [LAYOUT]: the
+# config (stdin) has each key the installer's run depends on exactly once,
+# with the GUI's value (the secrets only as present).  LAYOUT custom
+# (default: default): encrypty=false and the [custompartition] keys
+# gui_cfg writes, each once with its value; the user's password a
+# QByteArray; encryptyPWD absent or the seed's placeholder; none of the keys
+# that send the custom scripts onto another path (an old-style disk-root and
+# its siblings, parted-*, virtual-machine).  default refuses disk-custom
+# other than false.
 cfg_keys_ok() {
-    awk -v dev="$1" -v host="$2" -v user="$3" -v lang="$4" -v tz="$5" '
+    awk -v dev="$1" -v host="$2" -v user="$3" -v lang="$4" -v tz="$5" -v lay="${6:-default}" \
+        -v cparts="${CUSTOM_PARTS-}" -v cefi="${CUSTOM_EFI-}" -v cboot="${CUSTOM_BOOT-}" -v croot="${CUSTOM_ROOT-}" \
+        -v cbackup="${CUSTOM_BACKUP-}" -v cdata="${CUSTOM_DATA-}" -v csrv="${CUSTOM_SRV-}" -v cswap="${CUSTOM_SWAP-}" '
         BEGIN {
             want["encrypty"] = "true"; want["TPMEncrypt"] = "false"; want["lvm"] = "false"
             want["automatic-installation"] = "1"; want["devpath"] = dev; want["factory-backup"] = "0"
             want["enable-swapfile"] = "false"; want["data-device"] = ""; want["data-unformat"] = "false"
             want["oem-config"] = "false"; want["hostname"] = host; want["username"] = user
             want["autologin"] = "0"; want["language"] = lang; want["timezone"] = tz
-            secret["encryptyPWD"] = secret["password"] = 1
+            if (lay == "custom") {
+                want["encrypty"] = "false"; want["data-customize-size"] = "false"
+                want["disk-custom"] = "true"; want["format-disk"] = "true"; want["kos-start"] = "1"; want["kos-end"] = "0"
+                want["custom-partitions"] = cparts; want["custom-efi"] = cefi; want["custom-boot"] = cboot
+                want["custom-root"] = croot; want["custom-backup"] = cbackup; want["custom-data"] = cdata
+                want["custom-srv"] = csrv; want["custom-swap"] = cswap
+                for (k in want) if (want[k] == "" && k != "data-device") nowant = nowant " " k
+                secret["password"] = 1
+                split("disk-root disk-efi disk-boot disk-backup disk-swap disk-data parted-efi parted-num parted-boot virtual-machine", x, " ")
+                for (i in x) never[x[i]] = 1
+            } else {
+                secret["encryptyPWD"] = secret["password"] = 1
+            }
         }
         match($0, /^[A-Za-z0-9_-]+=/) {
             k = substr($0, 1, RLENGTH - 1); v = substr($0, RLENGTH + 1); seen[k]++
             if (k in want && v != want[k]) bad = bad " " k
             if (k in secret && v !~ /^@ByteArray\(.+\)$/) bad = bad " " k
-            if (k == "virtual-machine" || k == "disk-custom" && v != "false") bad = bad " " k
+            if (lay == "custom") {
+                if (k in never) bad = bad " " k
+                if (k == "encryptyPWD" && v != "@ByteArray(qwer1234)") bad = bad " " k
+            } else if (k == "virtual-machine" || k == "disk-custom" && v != "false") bad = bad " " k
         }
         END {
             for (k in want) if (seen[k] != 1) bad = bad " " k
             for (k in secret) if (seen[k] != 1) bad = bad " " k
+            if (seen["encryptyPWD"] > 1 && lay == "custom") bad = bad " encryptyPWD"
+            bad = bad nowant
             if (bad != "") { print "wrong or missing:" bad > "/dev/stderr"; exit 1 }
         }'
 }
@@ -822,6 +1059,30 @@ sed -i '/^password=/d' /tmp/ky-installer.cfg
 unset PASSWORD
 EOF
 }
+job_srv() {
+    cat <<'EOF'
+#!/bin/bash
+# BackOtter's openkylin-bootstrap.sh (--layout custom), not the installer's:
+# kylin-os-installer formats an "other" partition and mounts it at
+# /target/MOUNT for the install only; genfstab reads /sysroot, a fresh mount
+# of the root partition, so no fstab line ever names it.  The srv partition
+# (GPT name srv, ext4 labelled srv) is mounted at the physical root's srv
+# (13mount-target-custom's mkdir) below /sysroot, so 27generate-fstab's
+# genfstab writes its line as it writes /boot's and /backup's.  Each test a
+# command of its own: set -e stops at none that is in an && list but last,
+# nor at a negated one.
+bko_dev=$(lsblk -rno PATH,PARTLABEL "$(get_value devpath)" | awk '$2 == "srv" { print $1 }')
+[ -n "$bko_dev" ]
+[ "$(printf '%s\n' "$bko_dev" | wc -l)" -eq 1 ]
+[ "$(lsblk -dno FSTYPE "$bko_dev")" = ext4 ]
+[ "$(lsblk -dno LABEL "$bko_dev")" = srv ]
+mountpoint -q /sysroot
+[ -d /sysroot/srv ]
+if mountpoint -q /sysroot/srv; then false; fi
+mount "$bko_dev" /sysroot/srv
+unset bko_dev
+EOF
+}
 job_backshot1() {
     cat <<'EOF'
 #!/bin/bash
@@ -855,6 +1116,13 @@ EOF
 }
 
 # --- Arguments --------------------------------------------------------------------------
+# One optional leading --layout WORD (or --layout=WORD), then the four.
+LAYOUT=default
+case ${1:-} in
+    --layout) [[ $# -ge 2 ]] || die "$USAGE"; LAYOUT=$2; shift 2 ;;
+    --layout=*) LAYOUT=${1#--layout=}; shift ;;
+esac
+[[ $LAYOUT == default || $LAYOUT == custom ]] || die "$USAGE"
 [[ $# -eq 4 ]] || die "$USAGE"
 SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
@@ -864,11 +1132,22 @@ SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4
 [[ $EUID -eq 0 ]] || die "run it as root"
 [[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI"
 [[ -s $ISO ]] || die "no $ISO"
+# The layouts' own steps: each default-only part is in an "if [[ $LAYOUT ==
+# default ]]" (its lines left at the column they had before --layout came),
+# each custom-only part indented in an "if [[ $LAYOUT == custom ]]".
+if [[ $LAYOUT == default ]]; then
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do
     [[ -s $KEYS/$f ]] || die "no $KEYS/$f"
 done
 KEY=$KEYS/disk-passphrase
 check_passphrase "$KEY"
+else
+    # No LUKS volume: no disk passphrase, not even looked for (KEY empty).
+    for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
+        [[ -s $KEYS/$f ]] || die "no $KEYS/$f"
+    done
+    KEY=
+fi
 for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot unshare busybox losetup dd stat cmp od modprobe efibootmgr cryptsetup truncate swapon swapoff; do
     command -v $t >/dev/null || die "this system has no $t"
 done
@@ -883,10 +1162,20 @@ cmdline_ok </proc/cmdline || die "the kernel command line has a word that switch
 # what the installer makes on this machine.  sm4_generic gives the cipher
 # xts(sm4) needs; af_alg and algif_skcipher, cryptsetup's kernel crypto
 # (the live root's OpenSSL backend has no SM4-XTS of its own).
+if [[ $LAYOUT == default ]]; then
 for m in loop squashfs overlay dm_mod dm_crypt xts af_alg algif_skcipher sm4_generic; do modprobe "$m" 2>/dev/null || true; done
 sm4=$(kernel_sm4 </proc/crypto) ||
     die "this kernel has no SM4 cipher (/proc/crypto${sm4:+: $(paste -sd ';' - <<<"$sm4")}; modprobe sm4_generic: $(modprobe sm4_generic 2>&1 || true)): the installer would format p3 with AES, not the $CIPHER its live kernel gives"
 echo "the kernel's SM4: $(paste -sd ';' - <<<"$sm4")"
+fi
+# --layout custom: no SM4, no dm-crypt; xfs and btrfs for the checks'
+# read-only mounts of p3 and p5 (modules or built in: /proc/filesystems).
+if [[ $LAYOUT == custom ]]; then
+    for m in loop squashfs overlay dm_mod xfs btrfs; do modprobe "$m" 2>/dev/null || true; done
+    for m in xfs btrfs; do
+        awk -v f="$m" '$NF == f { ok = 1 } END { exit !ok }' /proc/filesystems || die "this kernel has no $m (modprobe $m: $(modprobe "$m" 2>&1 || true)): the checks can't mount the custom layout's $m"
+    done
+fi
 # Whether the live root's cryptsetup may use AF_ALG: the value read here is
 # the one af_alg_restore puts back (af_alg_relax changes it only for the
 # live root's sm4_use and z.sh).  No file: a kernel before 7.3, nothing to
@@ -902,6 +1191,7 @@ af_alg_note "$af_alg_restrict"
 if compgen -G '/sys/block/dm-*' >/dev/null; then
     die "device-mapper devices are open ($(cd /sys/block && echo dm-*)): the installer's z.sh removes them all; close them first"
 fi
+if [[ $LAYOUT == default ]]; then
 sm4_dir=$(mktemp -d)
 rc=0
 out=$(sm4_use "$sm4_dir") || rc=$?
@@ -909,6 +1199,7 @@ rm -rf "$sm4_dir"
 [[ $rc == 0 ]] || { sed 's/^/  /' <<<"$out" >&2; die "$CIPHER with a $KEY_BITS-bit key doesn't work on this kernel by the rescue's cryptsetup (above): the installer's luksFormat would fail, and nothing here may make p3 AES instead"; }
 echo "$CIPHER, $KEY_BITS-bit key: a LUKS2 volume made, opened, written and read back by the rescue's cryptsetup"
 [[ -z $out ]] || sed 's/^/  /' <<<"$out"
+fi
 
 step "checking $(basename "$ISO")"
 [[ $(stat -c %s "$ISO") == "$ISO_BYTES" ]] || die "$ISO is $(stat -c %s "$ISO") bytes, not $ISO_BYTES"
@@ -1162,6 +1453,13 @@ EOF
 for t in parted partprobe cryptsetup pvcreate vgcreate lvcreate mkfs.vfat mkfs.ext4 mkswap rsync ostree chattr lsblk fdisk archdetect sudo; do
     live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
 done
+# --layout custom: 13mount-target-custom's mkfs for root and data, and the
+# checks' list of the initramfs.
+if [[ $LAYOUT == custom ]]; then
+    for t in mkfs.xfs mkfs.btrfs lsinitramfs; do
+        live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
+    done
+fi
 [[ $(live archdetect) == amd64/efi ]] || die "the live root's archdetect says $(live archdetect), not amd64/efi"
 # The same volume by the installer's own cryptsetup (2.8.4, OpenSSL), in
 # the live root, before the disk is touched.  Its keyslot needs AF_ALG
@@ -1169,7 +1467,8 @@ done
 # (AF_ALG is a socket; the kernel's module autoload runs outside the chroot;
 # dm-crypt works in it, as rehearsal two's format-time check showed).  So
 # af_alg_restrict is 0 for this check only (af_alg_relax), and back to its
-# value right after it.
+# value right after it.  (--layout custom: no LUKS volume, none of this.)
+if [[ $LAYOUT == default ]]; then
 mkdir -m 700 "$L/tmp/bko-openkylin-sm4"
 rc=0
 af_alg_relax "the live root's sm4_use"
@@ -1183,6 +1482,7 @@ if [[ $rc != 0 ]]; then
 fi
 echo "$CIPHER, $KEY_BITS-bit key: the same by the live root's cryptsetup"
 [[ -z $out ]] || sed 's/^/  /' <<<"$out"
+fi
 echo "systemd-detect-virt: $(live systemd-detect-virt 2>/dev/null || true) (not read: the layout is the bare-metal one)"
 # casper's user, whom 00umount runs gsettings as.
 if ! live id -un 1000 >/dev/null 2>&1; then
@@ -1191,13 +1491,14 @@ fi
 
 step "the installer's config, as the GUI leaves it"
 mkdir -p "$L/var/log/installer"
-(umask 077; gui_cfg "$PWFILE" "$KEY" "$DISK" "$HOST" "$USERNAME" "$LANGUAGE" "$TZONE" \
+(umask 077; gui_cfg "$PWFILE" "$KEY" "$DISK" "$HOST" "$USERNAME" "$LANGUAGE" "$TZONE" "$LAYOUT" \
     <"$L/usr/share/kylin-os-installer/ky-installer.cfg" >"$L/var/log/installer/ky-installer.cfg")
-cfg_keys_ok "$DISK" "$HOST" "$USERNAME" "$LANGUAGE" "$TZONE" <"$L/var/log/installer/ky-installer.cfg" ||
+cfg_keys_ok "$DISK" "$HOST" "$USERNAME" "$LANGUAGE" "$TZONE" "$LAYOUT" <"$L/var/log/installer/ky-installer.cfg" ||
     die "the config isn't what the GUI would leave"
 grep -vE '^(encryptyPWD|password)=' "$L/var/log/installer/ky-installer.cfg" | grep -E '^[A-Za-z0-9_-]+=' | sed 's/^/  /'
-# Secrets, for the leak checks (one per line, no empty line).
-(umask 077; { cat "$KEY"; echo; cat "$PWFILE"; echo; } >"$W/secrets")
+# Secrets, for the leak checks (one per line, no empty line): the disk
+# passphrase (none with --layout custom: KEY empty) and the user's password.
+(umask 077; { [[ -z $KEY ]] || { cat "$KEY"; echo; }; cat "$PWFILE"; echo; } >"$W/secrets")
 # shellcheck disable=SC2329  # used by the traps' callers below
 scrub() { grep -avF -f "$W/secrets" || true; }
 
@@ -1207,10 +1508,21 @@ job_udev >"$L$SCRIPTS/prepare/20zz-bko-udev"
 job_scrub_password >"$L$SCRIPTS/in_chroot/22zz-bko-scrub"
 job_backshot1 >"$L$SCRIPTS/in_chroot/98zz-bko-backshot1"
 chmod 755 "$L$SCRIPTS/prepare/11zz-bko-scrub" "$L$SCRIPTS/prepare/20zz-bko-udev" "$L$SCRIPTS/in_chroot/22zz-bko-scrub" "$L$SCRIPTS/in_chroot/98zz-bko-backshot1"
+# --layout custom: p6 at /sysroot/srv for genfstab (job_srv).
+if [[ $LAYOUT == custom ]]; then
+    job_srv >"$L$SCRIPTS/in_chroot/26zz-bko-srv"
+    chmod 755 "$L$SCRIPTS/in_chroot/26zz-bko-srv"
+fi
 # Their places in run_scripts_dir's glob order: each right between the two
 # scripts it must come between.
-for x in "prepare 10partition-efi-custom 11zz-bko-scrub 12mkfs-log" "prepare 20setup-chroot 20zz-bko-udev 30mkfs-hw-sde" \
-         "in_chroot 21setup-user 22zz-bko-scrub 27generate-fstab" "in_chroot 97rsync-license 98zz-bko-backshot1 99remove-packages"; do
+placed=("prepare 10partition-efi-custom 11zz-bko-scrub 12mkfs-log" "prepare 20setup-chroot 20zz-bko-udev 30mkfs-hw-sde")
+if [[ $LAYOUT == custom ]]; then
+    placed+=("in_chroot 21setup-user 22zz-bko-scrub 26zz-bko-srv" "in_chroot 22zz-bko-scrub 26zz-bko-srv 27generate-fstab")
+else
+placed+=("in_chroot 21setup-user 22zz-bko-scrub 27generate-fstab")
+fi
+placed+=("in_chroot 97rsync-license 98zz-bko-backshot1 99remove-packages")
+for x in "${placed[@]}"; do
     read -r d a j b <<<"$x"
     live bash -c "cd $SCRIPTS/$d && printf '%s\\n' *" | job_placed "$a" "$j" "$b" ||
         die "$d/$j isn't right after $a and before $b in the scripts' order: $(live bash -c "cd $SCRIPTS/$d && echo *")"
@@ -1238,9 +1550,18 @@ udevadm settle
 # /proc is this kernel's): checked against what it made, below.
 REAL_MIB=$(( $(blockdev --getsize64 "$DISK") / 1024 / 1024 ))
 MEM_KB=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+if [[ $LAYOUT == custom ]]; then
+    # autopart-efi-custom.sh's, for the custom list (z.sh appends them to
+    # its config: compared below).
+    lay=$(custom_layout_mib "$REAL_MIB" "$MEM_KB" "$SRV_MIB") ||
+        die "$DISK ($REAL_MIB MiB) is too small for the installer's custom layout (autopart-efi-custom.sh exits)"
+    read -r efi boot root backup data srv swap <<<"$lay"
+    echo "layout (MiB, disk $REAL_MIB, MemTotal $MEM_KB kB, --layout custom): ESP $efi (+1), /boot $boot, root $root (xfs), backup $backup, data $data (btrfs), srv $srv, swap $swap (asked; p7 to the end)"
+else
 lay=$(layout_mib "$REAL_MIB" "$MEM_KB") || die "$DISK ($REAL_MIB MiB) is too small for the installer's layout (autopart-efi.sh exits)"
 read -r efi boot backup swap root data <<<"$lay"
 echo "layout (MiB, disk $REAL_MIB, MemTotal $MEM_KB kB): ESP $efi, /boot $boot; LVs root $root, data $data, backup $backup, swap $swap"
+fi
 
 # --- The installer ----------------------------------------------------------------------
 step "the installer: bash z.sh in $SCRIPTS (prepare, in_chroot, after, its tail)"
@@ -1250,12 +1571,17 @@ host_swaps_off "$PROC_SWAPS"
 # af_alg_restrict is 0 for z.sh's run only (10partition-efi's luksFormat and
 # luksOpen of p3, by the live root's 2.8.4), back to its value as soon as
 # z.sh returns, whatever it returned.  z.sh in its own mount namespace with
-# the live root as its root (live_pivot).
+# the live root as its root (live_pivot).  --layout custom: no luksFormat,
+# af_alg_restrict left as it is.
 t0=$SECONDS
 rc=0
+if [[ $LAYOUT == custom ]]; then
+    live_pivot bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?
+else
 af_alg_relax "z.sh (its luksFormat and luksOpen of $(part 3))"
 live_pivot bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?
 af_alg_restore || die "AF_ALG: af_alg_restrict didn't go back to $af_alg_restrict after z.sh (above; z.sh exit $rc)"
+fi
 echo "z.sh: exit $rc after $((SECONDS - t0)) s"
 # What the installer left running goes (its namespace and that namespace's
 # mounts of the target with it); then the swaps as z.sh left them, and the
@@ -1274,6 +1600,16 @@ fi
 ! grep -q '^encryptyPWD=' "$L/tmp/ky-installer.cfg" "$L/var/log/installer/ky-installer.cfg" || die "prepare/11zz-bko-scrub didn't run"
 [[ -e $L/run/bko-openkylin/backshot1-done ]] || die "in_chroot/98zz-bko-backshot1 didn't run"
 grep -E '^(deploy_hashvalue_root|deploy_hashvalue_backup|os_version_name|part-[a-z]+)=' "$L/tmp/ky-installer.cfg" | sed 's/^/  /'
+# --layout custom: 26zz-bko-srv ran (its mount is the fstab line checked
+# below); the sizes autopart-efi-custom.sh appended are custom_layout_mib's.
+if [[ $LAYOUT == custom ]]; then
+    [[ -x $L$SCRIPTS/in_chroot/26zz-bko-srv ]] || die "in_chroot/26zz-bko-srv is gone"
+    got=$(size_keys <"$L/tmp/ky-installer.cfg") ||
+        die "the config z.sh ran with hasn't each of efi-size, boot-size, root-size, backup-size, data-size, swap-size once: $(grep -E '^[a-z]+-size=' "$L/tmp/ky-installer.cfg" | paste -sd ' ' -)"
+    echo "  autopart-efi-custom.sh's sizes (efi boot root backup data swap): $got"
+    [[ $got == "$efi $boot $root $backup $data $swap" ]] ||
+        die "autopart-efi-custom.sh's sizes are $got, not $efi $boot $root $backup $data $swap (custom_layout_mib)"
+fi
 
 # --- What it made -----------------------------------------------------------------------
 step "the installed system, as the installer left it"
@@ -1299,6 +1635,31 @@ close_swap() {
 close_swap
 lss=$(blockdev --getss "$DISK")
 live parted -m -s "$DISK" unit s print >"$W/table" || die "parted can't read $DISK"
+# --layout custom: 10partition-efi-custom's seven partitions, their GPT
+# types, file systems and labels (13mount-target-custom's mkfs), nothing
+# held on any of them (no dm device), no LUKS.
+if [[ $LAYOUT == custom ]]; then
+    table_ok_custom "$lss" "$efi" "$boot" "$root" "$backup" "$data" "$srv" <"$W/table" ||
+        die "$DISK's table isn't 10partition-efi-custom's for ESP $efi (+1), /boot $boot, root $root, backup $backup, data $data, srv $srv, then swap to the end: $(tr '\n' ' ' <"$W/table")"
+    udevadm settle --timeout=30 || true
+    for x in "1:$PT_ESP" "2:$PT_LINUX" "3:$PT_LINUX" "4:$PT_LINUX" "5:$PT_LINUX" "6:$PT_LINUX" "7:$PT_SWAP"; do
+        got=$(lsblk -dno PARTTYPE "$(part "${x%%:*}")" | tr -d ' ' | tr '[:upper:]' '[:lower:]')
+        [[ $got == "${x#*:}" ]] || die "$(part "${x%%:*}")'s GPT type is ${got:-none}, not ${x#*:}"
+    done
+    for k in "$(readlink -f -- "$DISK")" $(for n in 1 2 3 4 5 6 7; do readlink -f -- "$(part $n)"; done); do
+        ! compgen -G "$SYS_BLOCK/${k##*/}/holders/*" >/dev/null ||
+            die "${k##*/} is held by $(cd "$SYS_BLOCK/${k##*/}/holders" && echo *): the custom layout has no dm device"
+    done
+    for dev in $(lsblk -lnpo NAME "$DISK"); do
+        [[ $(blkid -o value -s TYPE "$dev" || true) != crypto_LUKS ]] || die "$dev is LUKS: the custom layout has none"
+    done
+    for x in "1:vfat:ESP" "2:ext4:SYSBOOT" "3:xfs:SYSROOT" "4:ext4:KYLIN-BACKUP" "5:btrfs:DATA" "6:ext4:srv" "7:swap:SWAP"; do
+        IFS=: read -r n fs label <<<"$x"
+        dev=$(part "$n")
+        [[ $(blkid -o value -s TYPE "$dev") == "$fs" && $(blkid -o value -s LABEL "$dev") == "$label" ]] ||
+            die "$dev isn't $fs labelled $label: $(blkid "$dev")"
+    done
+else
 table_ok "$lss" <"$W/table" || die "$DISK's table isn't 10partition-efi's: $(tr '\n' ' ' <"$W/table")"
 [[ $(blkid -o value -s TYPE "$(part 3)") == crypto_LUKS ]] || die "$(part 3) isn't LUKS"
 live cryptsetup luksDump "$(part 3)" >"$W/luksdump"
@@ -1322,6 +1683,7 @@ for x in "$(part 1):vfat:ESP" "$(part 2):ext4:SYSBOOT" "$(lv root):ext4:SYSROOT"
     [[ $(blkid -o value -s TYPE "$dev") == "$fs" && $(blkid -o value -s LABEL "$dev") == "$label" ]] ||
         die "$dev isn't $fs labelled $label: $(blkid "$dev")"
 done
+fi
 
 # A read-only view: the root LV, its deployment with kylin's /etc and /usr
 # overlays (the installer's upper dirs as lower layers), the other volumes.
@@ -1330,11 +1692,22 @@ C=$W/check
 mount -t tmpfs -o size=1M,mode=0700 bko-check "$C"
 RT=$C/root
 mkdir -p "$RT" "$C"/{data,boot,esp,backup,etc,usr}
+if [[ $LAYOUT == custom ]]; then
+    # p3 the XFS root, p5 the btrfs /data (its top level), p6 the srv.
+    mkdir -p "$C/srv"
+    mount -t xfs -o ro "$(part 3)" "$RT"
+    mount -t btrfs -o ro "$(part 5)" "$C/data"
+    mount -o ro "$(part 2)" "$C/boot"
+    mount -o ro "$(part 1)" "$C/esp"
+    mount -o ro "$(part 4)" "$C/backup"
+    mount -o ro "$(part 6)" "$C/srv"
+else
 mount -o ro "$(lv root)" "$RT"
 mount -o ro "$(lv data)" "$C/data"
 mount -o ro "$(part 2)" "$C/boot"
 mount -o ro "$(part 1)" "$C/esp"
 mount -o ro "$(lv backup)" "$C/backup"
+fi
 read -r osname H <<<"$(head -n 1 "$RT/ostree/pkgs/ostree-version.info")"
 [[ $osname == "$OS" && $H =~ ^[0-9a-f]{64}\.1$ ]] || die "ostree-version.info says \"$osname $H\""
 D=$RT/ostree/deploy/$OS/deploy/$H
@@ -1344,6 +1717,50 @@ mount -t overlay overlay -o "ro,lowerdir=$OVL/etc-ovl/etc-lower:$D/etc" "$C/etc"
 mount -t overlay overlay -o "ro,lowerdir=$OVL/usr-ovl/usr-lower:$D/usr" "$C/usr"
 grep -qx "ID=$OS" "$C/usr/lib/os-release" || die "the deployment isn't openKylin"
 [[ $(cat "$C/etc/hostname") == "$HOST" ]] || die "the hostname is $(cat "$C/etc/hostname"), not $HOST"
+if [[ $LAYOUT == custom ]]; then
+    # No LUKS volume: crypttab (the deployment's own, none copied) names none.
+    [[ ! -e $C/etc/crypttab || -z $(grep -v '^\s*#' "$C/etc/crypttab" | grep -v '^\s*$') ]] ||
+        die "crypttab has a line, with no LUKS volume: $(grep -v '^\s*#' "$C/etc/crypttab" | grep -v '^\s*$' | paste -sd ';' -)"
+    uuids=()
+    for n in 3 2 1 4 6 7 5; do
+        uuids+=("$(blkid -o value -s UUID "$(part "$n")" || true)")
+    done
+    fstab_ok_custom "${uuids[@]}" <"$C/etc/fstab" ||
+        die "fstab isn't 27generate-fstab's for the custom layout (UUID= for / ${uuids[0]} xfs, /boot ${uuids[1]}, /boot/efi ${uuids[2]}, /backup ${uuids[3]} noauto, /srv ${uuids[4]}, the swap ${uuids[5]}, /data ${uuids[6]}; no other line but /home's and /root's binds): $(grep -v '^#' "$C/etc/fstab" | grep -v '^\s*$' | tr -s ' \t' ' ' | tr '\n' ';')"
+    # The physical root (p3's top level): srv, 13mount-target-custom's mount
+    # point of p6 for the install, empty; backup (16copy's bind of /backup);
+    # var; no data (/data is p5, mounted on the deployment's /data).
+    [[ -d $RT/srv && ! -L $RT/srv && -z $(ls -A "$RT/srv") ]] ||
+        die "the physical root's srv isn't an empty directory: $(ls -la "$RT/srv" 2>&1 | head -n 5 | paste -sd ';' -)"
+    [[ -d $RT/backup && -d $RT/var ]] || die "the physical root has no backup or no var: $(ls -A "$RT" | paste -sd ' ' -)"
+    [[ ! -e $RT/data && ! -L $RT/data ]] || die "the physical root has a data, which /data (p5) would hide"
+    if [[ -L $D/srv ]]; then
+        echo "the deployment's /srv: a link to $(readlink "$D/srv") (p6 mounts at /var/srv)"
+        [[ $(readlink "$D/srv") == var/srv ]] || die "the deployment's /srv is a link to $(readlink "$D/srv"), not var/srv"
+    elif [[ -d $D/srv ]]; then
+        echo "the deployment's /srv: a directory (p6 mounts there)"
+    else
+        die "the deployment has no /srv"
+    fi
+    [[ $(ls -A "$C/srv") == lost+found ]] || die "p6 (srv) holds more than lost+found: $(ls -A "$C/srv" | paste -sd ' ' -)"
+    for x in home root usershare; do
+        [[ -d $C/data/$x ]] || die "p5 (DATA) has no $x at its top level: $(ls -A "$C/data" | paste -sd ' ' -)"
+    done
+    echo "p5 (DATA, /data, mode $(stat -c %a "$C/data")): $(ls -A "$C/data" | paste -sd ' ' -)"
+    # A btrfs subvolume's root is inode 256 (the top level's own, $C/data, is
+    # left out by -mindepth): none, the installer makes plain directories.
+    subs=$(find "$C/data" -mindepth 1 -inum 256 2>/dev/null | head -n 5)
+    [[ -z $subs ]] || die "p5 (DATA) has btrfs subvolumes: $(paste -sd ' ' - <<<"$subs")"
+    # The initramfs of the entry GRUB boots: XFS's module in it (MODULES=dep
+    # took the root's), or the system can't mount its root.
+    initrd=$(bls_initrd "$C/boot/loader/entries") || die "no BLS entry with an initrd in $C/boot/loader/entries"
+    [[ -f $C/boot$initrd ]] || die "the default BLS entry's initrd /boot$initrd isn't there"
+    cp "$C/boot$initrd" "$L/tmp/bko-initrd.img"
+    live lsinitramfs /tmp/bko-initrd.img >"$W/initrd-list" || die "lsinitramfs can't list /boot$initrd"
+    rm -f "$L/tmp/bko-initrd.img"
+    grep -qE '(^|/)kernel/fs/xfs/xfs\.ko(\.[a-z0-9]+)?$' "$W/initrd-list" || die "/boot$initrd has no xfs.ko: the system couldn't mount its XFS root"
+    echo "/boot$initrd (the default BLS entry's): $(grep -E '(^|/)kernel/fs/xfs/xfs\.ko' "$W/initrd-list" | head -n 1)"
+else
 PARTUUID=$(blkid -o value -s PARTUUID "$(part 3)")
 [[ $(grep -v '^\s*#' "$C/etc/crypttab" | grep -v '^\s*$') == "$(crypttab_line "$DISK" "$PARTUUID")" ]] ||
     die "crypttab isn't 10partition-efi's line: $(cat "$C/etc/crypttab")"
@@ -1354,6 +1771,7 @@ for dev in "$(lv root)" "$(part 2)" "$(part 1)" "$(lv backup)" "$(lv swap)" "$(l
 done
 fstab_ok "${uuids[@]}" <"$C/etc/fstab" ||
     die "fstab isn't 27generate-fstab's as a live session writes it (UUID= for / ${uuids[0]}, /boot ${uuids[1]}, /boot/efi ${uuids[2]}, /backup ${uuids[3]}, the swap ${uuids[4]}, /data ${uuids[5]}; no other line but /home's and /root's binds): $(grep -v '^#' "$C/etc/fstab" | grep -v '^\s*$' | tr -s ' \t' ' ' | tr '\n' ';')"
+fi
 grep -q "^$USERNAME:" "$C/etc/passwd" || die "no user $USERNAME"
 # BackShot1's additions.
 [[ -x $C/usr/sbin/sshd ]] || die "openssh-server isn't installed"
@@ -1369,19 +1787,41 @@ done
 [[ ! -e $C/usr/sbin/policy-rc.d ]] || die "the BackShot1 job's policy-rc.d is left"
 # No secret in a file: the root LV but the ostree objects and the
 # deployments' /usr (hard links to them, the ISO's), the other volumes.
-leaks=$(grep -rlaF -f "$W/secrets" --exclude-dir=objects --exclude-dir=usr "$RT" "$C/data" "$C/boot" "$C/esp" "$C/backup" 2>/dev/null || true)
-[[ -z $leaks ]] || die "a secret (the disk passphrase or the user's password) is in: $leaks"
+# --layout custom: the srv partition too; the user's password the only secret.
+views=("$RT" "$C/data" "$C/boot" "$C/esp" "$C/backup")
+secrets="a secret (the disk passphrase or the user's password)"
+if [[ $LAYOUT == custom ]]; then
+    views+=("$C/srv")
+    secrets="the user's password"
+fi
+leaks=$(grep -rlaF -f "$W/secrets" --exclude-dir=objects --exclude-dir=usr "${views[@]}" 2>/dev/null || true)
+[[ -z $leaks ]] || die "$secrets is in: $leaks"
 echo "no secret in the new system's files"
 
 step "facts"
 sed -n 's/^PRETTY_NAME=//p' "$C/usr/lib/os-release"
 echo "deployments: $(ls "$RT/ostree/deploy/$OS/deploy" | tr '\n' ' '); kernel: $(ls "$D/usr/lib/modules" | tr '\n' ' ')"
 cat "$W/table"
+if [[ $LAYOUT == custom ]]; then
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE "$DISK"
+    # The file systems' features as mkfs.xfs and mkfs.btrfs of the live root
+    # chose them (the rescue's xfsprogs and btrfs-progs, where it has them).
+    if command -v xfs_info >/dev/null; then xfs_info "$RT" || true; else echo "(no xfs_info here)"; fi
+    if command -v btrfs >/dev/null; then
+        btrfs inspect-internal dump-super "$(part 5)" |
+            awk '/^(csum_type|nodesize|sectorsize|compat_flags|compat_ro_flags|incompat_flags)[ \t]/ { on = 1; print; next } on && /^[ \t]/ { print; next } { on = 0 }' || true
+    else
+        echo "(no btrfs here)"
+    fi
+    grep -v '^#' "$C/etc/fstab"
+    cat "$C/etc/crypttab" 2>/dev/null || true
+else
 lsblk -o NAME,SIZE,TYPE,FSTYPE,FSVER,LABEL,PARTLABEL "$DISK"
 grep -E '^(Version|UUID):|^\s+(cipher|Key|Cipher|PBKDF|Hash|Memory|Time cost|Iterations):' "$W/luksdump" | sort -u
 cat "$W/lvs"
 grep -v '^#' "$C/etc/fstab"
 cat "$C/etc/crypttab"
+fi
 grep -E '^GRUB_(CMDLINE|DISTRIBUTOR|DISABLE_OS_PROBER)' "$C/etc/default/grub" || true
 ls -la "$C/boot" "$C/boot/loader/" 2>/dev/null | head -n 30
 cat "$C"/boot/loader/entries/*.conf 2>/dev/null | grep -E '^(title|linux|initrd|options) ' || true
@@ -1398,7 +1838,11 @@ mkdir -p /var/log/bko-openkylin-install
 scrub <"$W/z.log" >/var/log/bko-openkylin-install/z.log
 scrub <"$L/var/log/installer/kylin-os-installer-detail.log" >/var/log/bko-openkylin-install/kylin-os-installer-detail.log 2>/dev/null || true
 
+if [[ $LAYOUT == custom ]]; then
+    step "closing: the checks' mounts, the live root"
+else
 step "closing: the checks' mounts, $VG, $MAP, the live root"
+fi
 umount_checks
 C=
 close_disk

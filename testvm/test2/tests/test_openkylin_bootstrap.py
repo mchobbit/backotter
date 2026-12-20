@@ -62,10 +62,14 @@ def pinned(name, text=TEXT):
     return m.group(1)
 
 
-CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "EXTENT_MIB", "LUKS_HDR_MIB"))
+# --layout custom's pins (gui_cfg's and cfg_keys_ok's [custompartition] values).
+CUSTOM_PINS = ("SRV_MIB", "CUSTOM_PARTS", "CUSTOM_EFI", "CUSTOM_BOOT", "CUSTOM_ROOT", "CUSTOM_BACKUP", "CUSTOM_DATA",
+               "CUSTOM_SRV", "CUSTOM_SWAP")
+CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "EXTENT_MIB", "LUKS_HDR_MIB") + CUSTOM_PINS)
 FUNCTIONS = ("die", "check_passphrase", "cmdline_ok", "layout_mib", "lv_mib", "swap_lv_mib", "table_ok",
              "map_name", "crypttab_line", "fstab_ok", "swaps_on", "job_placed", "gui_cfg", "cfg_keys_ok",
-             "job_scrub_passphrase", "job_udev", "job_scrub_password", "job_backshot1")
+             "job_scrub_passphrase", "job_udev", "job_scrub_password", "job_backshot1",
+             "custom_layout_mib", "table_ok_custom", "fstab_ok_custom", "job_srv")
 
 # A preseeded ky-installer.cfg shaped as the ISO's (its sections and keys, in
 # its order; its comments are left out).
@@ -169,6 +173,26 @@ class Arguments(unittest.TestCase):
         self.refused("absolute paths", "S7XMNF0Y787118", "o.iso", KEYS, "thinkpad")
         self.refused("absolute paths", "S7XMNF0Y787118", ISO, "keys", "thinkpad")
         self.refused("not openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso", "S7XMNF0Y787118", "/x/other.iso", KEYS, "thinkpad")
+
+    def test_layout_option(self):
+        # One optional leading --layout WORD or --layout=WORD, then the four.
+        for opt in (("--layout", "custom"), ("--layout=custom",), ("--layout", "default"), ("--layout=default",)):
+            self.accepted(*opt, "S7XMNF0Y787118", ISO, KEYS, "a100")
+        self.assertIn('USAGE="usage: openkylin-bootstrap.sh [--layout default|custom] SERIAL ISO KEYS_DIR HOSTNAME"', TEXT)
+
+    def test_layout_option_refused(self):
+        for args in (("--layout", "bogus", "S7XMNF0Y787118", ISO, KEYS, "a100"),
+                     ("--layout=bogus", "S7XMNF0Y787118", ISO, KEYS, "a100"),
+                     ("--layout=", "S7XMNF0Y787118", ISO, KEYS, "a100"),
+                     # No value: the serial taken for one, or nothing at all.
+                     ("--layout",), ("--layout", "S7XMNF0Y787118", ISO, KEYS, "a100"),
+                     ("--layout", "custom", "S7XMNF0Y787118", ISO, KEYS),
+                     ("--layout", "custom", "S7XMNF0Y787118", ISO, KEYS, "a100", "extra"),
+                     # Five positionals without the option; the option after them.
+                     ("S7XMNF0Y787118", ISO, KEYS, "a100", "custom"),
+                     ("S7XMNF0Y787118", ISO, KEYS, "a100", "--layout", "custom"),
+                     ("--LAYOUT", "custom", "S7XMNF0Y787118", ISO, KEYS, "a100")):
+            self.refused("usage: openkylin-bootstrap.sh [--layout default|custom]", *args)
 
 
 class Pins(unittest.TestCase):
@@ -2143,6 +2167,735 @@ class LivePivot(unittest.TestCase):
         self.assertEqual(out[1], "/")
         self.assertEqual(out[2], "stopping 1 processes left in the live root: sleep")
         self.assertEqual(out[3:], ["gone", "left 0"])
+
+
+# --- --layout custom (docs/design/openkylin-custom.md) -------------------------------
+
+class CustomPins(unittest.TestCase):
+    def test_constants(self):
+        self.assertEqual(int(pinned("SRV_MIB")), 8192)
+        self.assertEqual(pinned("CUSTOM_PARTS"), """'"efi;boot;root;backup;data;srv;swap;"'""")
+        self.assertEqual(pinned("CUSTOM_EFI"), """'"fs=fat32;mount=/boot/efi;size=default;"'""")
+        self.assertEqual(pinned("CUSTOM_BOOT"), """'"fs=ext4;mount=/boot;size=default;"'""")
+        self.assertEqual(pinned("CUSTOM_ROOT"), """'"fs=xfs;mount=/;size=default;"'""")
+        self.assertEqual(pinned("CUSTOM_BACKUP"), """'"fs=ext4;mount=/backup;size=default;"'""")
+        self.assertEqual(pinned("CUSTOM_DATA"), """'"fs=btrfs;mount=/data;size=default;"'""")
+        self.assertEqual(pinned("CUSTOM_SRV"), """'"fs=ext4;mount=/srv;size=8192;"'""")
+        self.assertEqual(pinned("CUSTOM_SWAP"), """'"fs=linux-swap;mount=[swap];size=default;"'""")
+        self.assertIn(f"size={pinned('SRV_MIB')};", pinned("CUSTOM_SRV"))
+        self.assertEqual((pinned("PT_ESP"), pinned("PT_LINUX"), pinned("PT_SWAP")),
+                         ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                          "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"))
+
+    def test_installer_reads_them(self):
+        # The custom scripts' own parsing (autopart-efi-custom.sh,
+        # 10partition-efi-custom, 13mount-target-custom): get_value's value,
+        # quotes dropped, ; made |, then fs=, mount= and size= cut out.  The
+        # list names the entries in order, swap last (parted's 100%).
+        parse = r'''
+v=$(echo "$1" | sed 's/\"//g'); v=${v//;/|}
+fs=$(echo ${v#*fs=}); fs=$(echo ${fs%%|*})
+mount=$(echo ${v#*mount=}); mount=$(echo ${mount%%|*})
+size=$(echo ${v#*size=}); size=$(echo ${size%%|*})
+echo "$fs $mount $size"
+'''
+        want = {"EFI": "fat32 /boot/efi default", "BOOT": "ext4 /boot default", "ROOT": "xfs / default",
+                "BACKUP": "ext4 /backup default", "DATA": "btrfs /data default", "SRV": "ext4 /srv 8192",
+                "SWAP": "linux-swap [swap] default"}
+        for name, got in want.items():
+            value = pinned(f"CUSTOM_{name}")[1:-1]
+            r = subprocess.run([BASH, "-c", parse, "parse", value], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout, got + "\n", name)
+        parts = pinned("CUSTOM_PARTS")[2:-2].rstrip(";").split(";")
+        self.assertEqual(parts, ["efi", "boot", "root", "backup", "data", "srv", "swap"])
+        # Each a name 13mount-target-custom greps (^custom-NAME=) and a label
+        # ext4 takes (16 bytes).
+        for p in parts:
+            self.assertRegex(p, r"^[a-z0-9]{1,16}$")
+
+
+class CustomLayout(Base):
+    def layout(self, mib, mem_kb, srv=8192):
+        rc, out, _ = self.sh(f"custom_layout_mib {mib} {mem_kb} {srv}")
+        return rc, [int(x) for x in out.split()]
+
+    @staticmethod
+    def reference(real, ram, srv):
+        """autopart-efi-custom.sh's arithmetic, in Python."""
+        backup = min(max(real // 9, 16384), 102400)
+        swap = min(ram * 12 // 1024 // 10, 64000)
+        free = real - 512 - 2048 - backup - srv - swap
+        root = free * 6 // 10
+        if root < 16384:
+            root = 16384
+        elif root > 102400:
+            root = 102400 if free >= 204800 else free * 5 // 10
+        else:
+            root = free * 5 // 10
+        if free - root < 0:
+            return None
+        return [512, 2048, root, backup, free - root, srv, swap]
+
+    def test_a100(self):
+        rc, got = self.layout(A100_MIB, 15900000)
+        self.assertEqual(rc, 0)
+        self.assertEqual(got, [512, 2048, 102400, 54265, 302337, 8192, 18632])
+
+    def test_rehearsal_256g(self):
+        # The QEMU rehearsal's disk: root in the A100's capped branch.
+        rc, got = self.layout(256 * 1024, 8140000)
+        self.assertEqual(rc, 0)
+        self.assertEqual(got, [512, 2048, 102400, 29127, 110326, 8192, 9539])
+
+    def test_96g_middle_range_half(self):
+        # 60% of 61629 is in the middle range: the custom script gives half.
+        rc, got = self.layout(96 * 1024, 8140000)
+        self.assertEqual(rc, 0)
+        self.assertEqual(got[2], 30814)
+        self.assertEqual(got[4], 30815)
+
+    def test_rules(self):
+        # The 16384 floor.
+        rc, got = self.layout(61511, 8000000)
+        self.assertEqual((rc, got[2], got[4]), (0, 16384, 61511 - 512 - 2048 - 16384 - 8192 - 9375 - 16384))
+        # Free under 204800 with 60% over 102400: half.
+        rc, got = self.layout(230000, 8000000)
+        free = 230000 - 512 - 2048 - 25555 - 8192 - 9375
+        self.assertEqual((rc, got[2], got[4]), (0, free // 2, free - free // 2))
+        # A disk too small: less than nothing after root.
+        self.assertNotEqual(self.layout(30000, 8000000)[0], 0)
+        self.assertNotEqual(self.layout(50000, 8000000)[0], 0)
+        # Backup and swap at their caps.
+        rc, got = self.layout(2000000, 60000000)
+        self.assertEqual((got[3], got[6]), (102400, 64000))
+
+    def test_against_the_reference(self):
+        cases = [(A100_MIB, 15900000), (262144, 8140000), (98304, 8140000), (61511, 8000000), (230000, 8000000),
+                 (60000, 4000000), (500000, 32000000), (1000000, 8000000), (153000, 16000000)]
+        for real, ram in cases:
+            rc, got = self.layout(real, ram)
+            want = self.reference(real, ram, 8192)
+            if want is None:
+                self.assertNotEqual(rc, 0, (real, ram))
+                continue
+            self.assertEqual(got, want, (real, ram))
+            # Every MiB of the disk is given out (laid out, the ESP's extra
+            # MiB and the 1 MiB start come off the swap partition at the end).
+            self.assertEqual(sum(got), real, (real, ram))
+
+
+def custom_rows(sector, disk, sizes, flags="boot, esp"):
+    """10partition-efi-custom's table as parted -m prints it: SIZES the
+    requested MiB (efi boot root backup data srv), the ESP one more, the
+    swap partition to parted's 100%."""
+    m = 1048576 // sector
+    last = disk - 2 - 16384 // sector
+    end = (last + 1) // m * m - 1
+    efi, boot, root, backup, data, srv = sizes
+    rows, at = [], m
+    for i, (z, nm, fs) in enumerate(zip((efi + 1, boot, root, backup, data, srv),
+                                        ("EFI", "boot", "SYSROOT", "backup", "data", "srv"),
+                                        ("fat32", "ext4", "xfs", "ext4", "btrfs", "ext4")), 1):
+        rows.append((i, at, at + z * m - 1, fs, nm, flags if i == 1 else ""))
+        at += z * m
+    rows.append((7, at, end, "linux-swap(v1)", "logical", "swap"))
+    return rows
+
+
+A100_CUSTOM = (512, 2048, 102400, 54265, 302337, 8192)
+REH_CUSTOM = (512, 2048, 102400, 29127, 110326, 8192)
+
+
+class TableCustom(Base):
+    def ok_table(self, sector, sizes, text):
+        return self.ok(f"table_ok_custom {sector} " + " ".join(map(str, sizes)), text)
+
+    def test_a100(self):
+        disk = 1000215216
+        rows = custom_rows(512, disk, A100_CUSTOM)
+        # The design's table: p1 2048-1052671, p6 to 962060287, p7 to 1000214527.
+        self.assertEqual(rows[0][1:3], (2048, 1052671))
+        self.assertEqual(rows[2][1:3], (5246976, 214962175))
+        self.assertEqual(rows[5][2], 962060287)
+        self.assertEqual(rows[6][1:3], (962060288, 1000214527))
+        self.assertEqual((rows[6][2] - rows[6][1] + 1) // 2048, 18630)
+        self.assertTrue(self.ok_table(512, A100_CUSTOM, parted_m(512, disk, rows)))
+        # The flags as parted may print them.
+        for flags in ("esp", "boot, esp", "esp, boot"):
+            self.assertTrue(self.ok_table(512, A100_CUSTOM, parted_m(512, disk, custom_rows(512, disk, A100_CUSTOM, flags))), flags)
+
+    def test_rehearsal_disks(self):
+        # 256 GiB at 512 and 4096-byte sectors: p7 9536 MiB.
+        for sector, disk in ((512, 536870912), (4096, 67108864)):
+            rows = custom_rows(sector, disk, REH_CUSTOM)
+            m = 1048576 // sector
+            self.assertEqual((rows[6][2] - rows[6][1] + 1) // m, 9536)
+            self.assertTrue(self.ok_table(sector, REH_CUSTOM, parted_m(sector, disk, rows)), sector)
+        for disk in (976773168, 250069680, 122880033):
+            sizes = (512, 2048, 16384, 16384, 10000, 8192)
+            self.assertTrue(self.ok_table(512, sizes, parted_m(512, disk, custom_rows(512, disk, sizes))), disk)
+
+    def test_wrong(self):
+        for sector, disk, sizes in ((512, 1000215216, A100_CUSTOM), (512, 536870912, REH_CUSTOM), (4096, 67108864, REH_CUSTOM)):
+            rows = custom_rows(sector, disk, sizes)
+            m = 1048576 // sector
+
+            def changed(i, **kw):
+                r = list(rows)
+                n, st, en, fs, nm, fl = r[i]
+                r[i] = (n, kw.get("st", st), kw.get("en", en), fs, kw.get("nm", nm), kw.get("fl", fl))
+                return parted_m(sector, disk, r)
+            bad = [changed(2, st=rows[2][1] + 1), changed(2, st=rows[2][1] - 1), changed(3, en=rows[3][2] - m),
+                   changed(3, en=rows[3][2] + 1), changed(0, st=2 * m), changed(0, en=513 * m - 1),
+                   changed(6, en=rows[6][2] + 1), changed(6, en=rows[6][2] - 1), changed(6, en=rows[6][2] - m),
+                   changed(6, nm="swap"), changed(2, nm="ROOT"), changed(5, nm="SRV"), changed(0, fl=""),
+                   changed(0, fl="boot"), changed(0, fl="no_esp"),
+                   parted_m(sector, disk, rows[:6]),
+                   parted_m(sector, disk, rows + [(8, rows[6][2] + 1, rows[6][2] + m, "", "x", "")]),
+                   # The default layout's three partitions.
+                   parted_m(sector, disk, Table.rows(self, sector, disk))]
+            for text in bad:
+                self.assertFalse(self.ok_table(sector, sizes, text), text)
+        # Another layout's sizes read against the A100's table.
+        rows = custom_rows(512, 1000215216, A100_CUSTOM)
+        self.assertFalse(self.ok_table(512, REH_CUSTOM, parted_m(512, 1000215216, rows)))
+        # And the default layout's check refuses the custom table.
+        self.assertFalse(self.ok("table_ok 512", parted_m(512, 1000215216, rows)))
+
+
+SEED_CUSTOM = SEED.replace("[custompartition]\ndisk-custom=false\n", """[custompartition]
+
+# a comment the seed has
+disk-custom=false
+format-disk=true
+kos-start=1
+kos-end=0
+custom-partitions="efi;boot;root;backup;data;swap;"
+custom-XXX="fs=***;mount=***;size=***;"
+custom-efi="fs=fat32;mount=/boot/efi;size=default;"
+custom-boot="fs=ext4;mount=/boot;size=default;"
+custom-root="fs=ext4;mount=/;size=default;"
+custom-backup="fs=ext4;mount=/backup;size=default;"
+custom-data="fs=ext4;mount=/data;size=default;"
+custom-swap="fs=linux-swap;mount=[swap];size=default;"
+bootloader=/dev/sda ATA ST1000DM003-1SB1
+partitions="/boot/efi:/dev/sda1;/:/dev/sda7;linux-swap:/dev/sda5;"
+""")
+
+
+class ConfigCustom(Base):
+    ARGS = "/dev/nvme0n1 a100 bko en_US Europe/Paris"
+
+    def cfg(self, pw=b"pwpwpwpwpw1234", key=None, layout="custom", seed=SEED_CUSTOM):
+        p = self.tmp(pw)
+        k = key or "/nonexistent/disk-passphrase"
+        return self.out(f"gui_cfg {p} {k} {self.ARGS.split()[0]} a100 bko en_US Europe/Paris {layout}", seed)
+
+    def keys_ok(self, cfg, layout="custom"):
+        return self.sh(f"cfg_keys_ok {self.ARGS} {layout}", cfg)
+
+    def test_gui_edits(self):
+        self.assertIn("[custompartition]\ndisk-custom=false\n", SEED)
+        cfg = self.cfg()
+        lines = cfg.splitlines()
+        # [Encrypty]: no encryption, the seed's placeholder left; TPMEncrypt added.
+        self.assertEqual(lines[:5], ["[Encrypty]", "TPMEncrypt=false", "encrypty=false", "encryptyPWD=@ByteArray(qwer1234)", "lvm=false"])
+        want = ["automatic-installation=1", "devpath=/dev/nvme0n1", "factory-backup=0", "hostname=a100", "username=bko",
+                "password=@ByteArray(pwpwpwpwpw1234)", "autologin=0", "language=en_US", "timezone=Europe/Paris",
+                "data-customize-size=false", "enable-swapfile=false", "data-device=", "data-unformat=false", "oem-config=false",
+                "disk-custom=true", "format-disk=true", "kos-start=1", "kos-end=0",
+                'custom-partitions="efi;boot;root;backup;data;srv;swap;"',
+                'custom-efi="fs=fat32;mount=/boot/efi;size=default;"', 'custom-boot="fs=ext4;mount=/boot;size=default;"',
+                'custom-root="fs=xfs;mount=/;size=default;"', 'custom-backup="fs=ext4;mount=/backup;size=default;"',
+                'custom-data="fs=btrfs;mount=/data;size=default;"', 'custom-srv="fs=ext4;mount=/srv;size=8192;"',
+                'custom-swap="fs=linux-swap;mount=[swap];size=default;"']
+        for kv in want:
+            self.assertEqual(lines.count(kv), 1, kv)
+        for k in ("encrypty", "encryptyPWD", "TPMEncrypt", "disk-custom", "custom-root", "custom-srv", "password", "kos-end"):
+            self.assertEqual(len([l for l in lines if l.startswith(k + "=")]), 1, k)
+        # custom-srv (not in the seed) right after the section's header; the
+        # others in place; what the GUI doesn't write, and comments, kept.
+        self.assertEqual(lines.index('custom-srv="fs=ext4;mount=/srv;size=8192;"'), lines.index("[custompartition]") + 1)
+        self.assertLess(lines.index("disk-custom=true"), lines.index('custom-root="fs=xfs;mount=/;size=default;"'))
+        for kv in ('custom-XXX="fs=***;mount=***;size=***;"', "# a comment the seed has", "bootloader=/dev/sda ATA ST1000DM003-1SB1"):
+            self.assertIn(kv, lines)
+        self.assertNotIn("virtual-machine", cfg)
+        self.assertNotIn("disk-root", cfg)
+        rc, _, err = self.keys_ok(cfg)
+        self.assertEqual(rc, 0, err)
+
+    def test_key_file_never_read(self):
+        # A missing key file is no matter; a real one's bytes go nowhere.
+        k = self.tmp(b"secretpassphrase1")
+        cfg = self.cfg(key=k)
+        self.assertNotIn("secretpassphrase1", cfg)
+        self.assertEqual(cfg, self.cfg())
+        self.assertIn('[[ $lay != custom ]] || set -- "$1" /dev/null "${@:3}"', function("gui_cfg"))
+
+    def test_keys_check_refuses(self):
+        cfg = self.cfg()
+        for old, new in (("kos-end=0", "kos-end=0\ndisk-root=102400"), ("kos-end=0", "kos-end=0\ndisk-root="),
+                         ("data-device=", "data-device=/dev/sdb"), ("kos-end=0", "kos-end=1024"),
+                         ('custom-srv="fs=ext4;mount=/srv;size=8192;"\n', ""),
+                         ('custom-root="fs=xfs;', 'custom-root="fs=ext4;'), ("encrypty=false", "encrypty=true"),
+                         ("kos-end=0", "kos-end=0\nparted-num=3"), ("reboot=1", "reboot=1\nvirtual-machine=true"),
+                         ("encryptyPWD=@ByteArray(qwer1234)", "encryptyPWD=@ByteArray(abcdefgh12)"),
+                         ("encryptyPWD=@ByteArray(qwer1234)", "encryptyPWD=@ByteArray(qwer1234)\nencryptyPWD=@ByteArray(qwer1234)"),
+                         ("kos-end=0", "kos-end=0\nparted-efi=1"), ("kos-end=0", "kos-end=0\nparted-boot=2"),
+                         ("kos-end=0", "kos-end=0\ndisk-data=1"), ("kos-end=0", "kos-end=0\ndisk-swap=1"),
+                         ("disk-custom=true", "disk-custom=false"), ("format-disk=true", "format-disk=false"),
+                         ("kos-start=1", "kos-start=100"), ("lvm=false", "lvm=true"), ("data-unformat=false", "data-unformat=true"),
+                         ("enable-swapfile=false", "enable-swapfile=true"), ("oem-config=false", "oem-config=true"),
+                         ("password=@ByteArray(pwpwpwpwpw1234)", "password=@ByteArray()"),
+                         ("password=@ByteArray(pwpwpwpwpw1234)", "password=pwpwpwpwpw1234"),
+                         ("hostname=a100", "hostname=a100\nhostname=x")):
+            self.assertIn(old, cfg, old)
+            rc, _, err = self.keys_ok(cfg.replace(old, new, 1))
+            self.assertNotEqual(rc, 0, new)
+            self.assertIn("wrong or missing", err)
+        # The seed's placeholder may go (11zz-bko-scrub deletes it).
+        rc, _, err = self.keys_ok(cfg.replace("encryptyPWD=@ByteArray(qwer1234)\n", ""))
+        self.assertEqual(rc, 0, err)
+
+    def test_default_layout_unchanged(self):
+        # The default layout on the full seed: [custompartition] as the seed
+        # has it, and its check refuses disk-custom=true (the custom config).
+        k = self.tmp(b"abcdefgh12")
+        cfg = self.cfg(key=k, layout="default")
+        self.assertIn("encryptyPWD=@ByteArray(abcdefgh12)", cfg)
+        self.assertIn("disk-custom=false", cfg)
+        self.assertIn('custom-root="fs=ext4;mount=/;size=default;"', cfg)
+        self.assertNotIn("custom-srv", cfg)
+        self.assertEqual(self.keys_ok(cfg, "default")[0], 0)
+        self.assertEqual(self.sh(f"cfg_keys_ok {self.ARGS}", cfg)[0], 0)
+        rc, _, err = self.keys_ok(self.cfg(), "default")
+        self.assertNotEqual(rc, 0)
+        rc, _, err = self.keys_ok(cfg.replace("disk-custom=false", "disk-custom=true"), "default")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("disk-custom", err)
+        # Without the argument, as before --layout came: default.
+        self.assertEqual(self.out(f"gui_cfg {self.tmp(b'pwpwpwpwpw1234')} {k} /dev/nvme0n1 a100 bko en_US Europe/Paris", SEED_CUSTOM), cfg)
+        # A custom config's check needs the custom pins (none empty).
+        rc, _, err = self.sh("unset CUSTOM_SRV\n" + f"cfg_keys_ok {self.ARGS} custom", self.cfg())
+        self.assertNotEqual(rc, 0)
+
+
+XFS_OPTS = "rw,relatime,attr2,inode64,logbufs=8,logbsize=32k,noquota"
+VFAT_OPTS = "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro"
+
+
+class FstabCustom(Base):
+    # p3, p2, p1, p4, p6, p7, p5's UUIDs (fstab_ok_custom's order).
+    UUIDS = ("0f6c1f6e-6a0e-4c43-9d55-1d7b8a1c2e01", "5d2c7a8b-1e3f-4a5b-8c9d-0e1f2a3b4c02", "A1B2-C3D4",
+             "7e8f9a0b-1c2d-4e3f-a4b5-c6d7e8f9a003", "2b3c4d5e-6f70-4a81-92a3-b4c5d6e7f806",
+             "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e04", "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c05")
+
+    def fstab(self, drop=(), **over):
+        """27generate-fstab's file as a live session writes it for the custom
+        layout (genfstab -p -U /sysroot's lines, 26zz-bko-srv's /srv among
+        them, then the /data line and the binds).  OVER: a target's line
+        (source, type, options, pass) changed; DROP: targets left out."""
+        root, boot, esp, backup, srv, swap, data = self.UUIDS
+        head = ("# /etc/fstab: static file system information.\n#\n"
+                "%-15s %-15s %-7s %-15s %-7s %s\n" % ("# <file system>", "<mount point>", "<type>", "<options>", "<dump>", "<pass>"))
+        mounts = {"/": ("/dev/nvme0n1p3 LABEL=SYSROOT", f"UUID={root}", "xfs", XFS_OPTS, "0 1"),
+                  "/boot": ("/dev/nvme0n1p2 LABEL=SYSBOOT", f"UUID={boot}", "ext4", "rw,relatime", "0 0"),
+                  "/boot/efi": ("/dev/nvme0n1p1 LABEL=ESP", f"UUID={esp}", "vfat", VFAT_OPTS, "0 0"),
+                  "/backup": ("/dev/nvme0n1p4 LABEL=KYLIN-BACKUP", f"UUID={backup}", "ext4", "noauto", "0 0"),
+                  "/srv": ("/dev/nvme0n1p6 LABEL=srv", f"UUID={srv}", "ext4", "rw,relatime", "0 0"),
+                  "none": ("/dev/nvme0n1p7 LABEL=SWAP", f"UUID={swap}", "swap", "defaults", "0 0"),
+                  "/data": (None, f"UUID={data}", "none", "rw,relatime", "0 0"),
+                  "/home": (None, "/data/home", "none", "defaults,bind", "0 0"),
+                  "/root": (None, "/data/root", "none", "defaults,bind", "0 0")}
+        body = ""
+        for target, (comment, src, fs, opts, pas) in mounts.items():
+            if target in drop:
+                continue
+            src, fs, opts, pas = over.get(target, (src, fs, opts, pas))
+            if comment:
+                body += f"# {comment}\n" + "%-20s" % src + "".join("\t%-10s" % x for x in (target, fs, opts)) + f"\t{pas}\n\n"
+            else:
+                body += f"{src}     \t{target}     \t{fs}     \t{opts}     \t{pas}\n"
+        return head + body
+
+    def ok_fstab(self, text, uuids=None):
+        return self.ok("fstab_ok_custom " + " ".join(shlex.quote(u) for u in (self.UUIDS if uuids is None else uuids)), text)
+
+    def test_good(self):
+        good = self.fstab()
+        self.assertTrue(self.ok_fstab(good))
+        flat = "".join(" ".join(l.split()) + "\n" for l in good.splitlines() if l and not l.startswith("#"))
+        self.assertEqual(len(flat.splitlines()), 9)
+        self.assertTrue(self.ok_fstab(flat))
+        # XFS's options as the kernel shows them aren't pinned.
+        self.assertTrue(self.ok_fstab(self.fstab(**{"/": (f"UUID={self.UUIDS[0]}", "xfs", "rw,relatime", "0 1")})))
+
+    def test_refused(self):
+        root, boot, esp, backup, srv, swap, data = self.UUIDS
+        bad = [self.fstab(drop=("/srv",)), self.fstab(drop=("/home",)), self.fstab(drop=("/root",)),
+               self.fstab(drop=("none",)), self.fstab(drop=("/backup",)), self.fstab(drop=("/data",)),
+               self.fstab(**{"/srv": ("/dev/nvme0n1p6", "ext4", "rw,relatime", "0 0")}),
+               self.fstab(**{"/srv": (f"UUID={srv}", "ext4", "rw,relatime", "0 2")}),
+               self.fstab(**{"/srv": (f"UUID={srv}", "ext4", "defaults", "0 0")}),
+               self.fstab(**{"/data": ("UUID=", "none", "rw,relatime", "0 0")}),
+               self.fstab() + "/dev/zram0          \tnone      \tswap      \tdefaults,pri=100\t0 0\n",
+               self.fstab(**{"none": ("/dev/nvme0n1p7", "swap", "defaults", "0 0")}),
+               self.fstab(**{"/backup": (f"UUID={backup}", "ext4", "rw,relatime", "0 0")}),
+               self.fstab(**{"/": (f"UUID={root}", "xfs", XFS_OPTS, "0 0")}),
+               self.fstab(**{"/": (f"UUID={root}", "ext4", "rw,relatime", "0 1")}),
+               self.fstab(**{"/data": (f"UUID={data}", "btrfs", "rw,relatime", "0 0")}),
+               self.fstab(**{"/": ("/dev/nvme0n1p3", "xfs", XFS_OPTS, "0 1")}),
+               self.fstab(**{"/boot": (f"UUID={root}", "ext4", "rw,relatime", "0 0")}),
+               self.fstab() + "tmpfs /tmp tmpfs defaults 0 0\n",
+               self.fstab() + "/data/root     \t/root     \tnone     \tdefaults,bind     \t0 0\n"]
+        for text in bad:
+            self.assertFalse(self.ok_fstab(text), text)
+        # An empty UUID given (blkid found none), or one missing.
+        self.assertFalse(self.ok_fstab(self.fstab(**{"/data": ("UUID=", "none", "rw,relatime", "0 0")}), self.UUIDS[:6] + ("",)))
+        self.assertFalse(self.ok_fstab(self.fstab(), self.UUIDS[:6]))
+        # The default layout's check refuses it, and this one the default's.
+        self.assertFalse(self.ok("fstab_ok " + " ".join(Tabs.UUIDS), self.fstab()))
+        self.assertFalse(self.ok("fstab_ok_custom " + " ".join(Tabs.UUIDS + ("x",)), Tabs.live_fstab()))
+
+    def test_call(self):
+        # The UUIDs in fstab_ok_custom's order: p3 p2 p1 p4 p6 p7 p5.
+        self.assertIn('    for n in 3 2 1 4 6 7 5; do\n        uuids+=("$(blkid -o value -s UUID "$(part "$n")" || true)")', TEXT)
+        self.assertIn('    fstab_ok_custom "${uuids[@]}" <"$C/etc/fstab" ||', TEXT)
+
+
+SRV_PARTS = ("/dev/nvme0n1 \n/dev/nvme0n1p1 EFI\n/dev/nvme0n1p2 boot\n/dev/nvme0n1p3 SYSROOT\n/dev/nvme0n1p4 backup\n"
+             "/dev/nvme0n1p5 data\n/dev/nvme0n1p6 srv\n/dev/nvme0n1p7 logical\n")
+LSBLK_SRV_STUB = """#!/bin/bash
+echo "lsblk $*" >>"$STUB_LOG"
+case "$1 $2" in
+    "-rno PATH,PARTLABEL") [ "$3" = /dev/nvme0n1 ] && cat "$STUB_PARTS" ;;
+    "-dno FSTYPE") echo "$STUB_FSTYPE" ;;
+    "-dno LABEL") echo "$STUB_LABEL" ;;
+    *) exit 9 ;;
+esac
+"""
+MOUNTPOINT_STUB = """#!/bin/bash
+echo "mountpoint $*" >>"$STUB_LOG"
+[ "$1" = -q ] || exit 9
+case " $STUB_MOUNTED " in *" $2 "*) exit 0 ;; esac
+exit 1
+"""
+
+
+class JobSrv(Base):
+    """in_chroot/26zz-bko-srv, sourced as run_scripts_dir does under the
+    installer's set -e, with lsblk, mountpoint and mount stubbed and
+    /sysroot a directory here."""
+
+    def run_srv(self, parts=SRV_PARTS, fstype="ext4", label="srv", mounted=("sysroot",), srv_dir=True):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "bin").mkdir()
+        for name, code in (("lsblk", LSBLK_SRV_STUB), ("mountpoint", MOUNTPOINT_STUB),
+                           ("mount", '#!/bin/bash\necho "mount $*" >>"$STUB_LOG"\n')):
+            (d / "bin" / name).write_text(code)
+            (d / "bin" / name).chmod(0o755)
+        (d / "sysroot").mkdir()
+        if srv_dir:
+            (d / "sysroot" / "srv").mkdir()
+        (d / "parts").write_text(parts)
+        (d / "log").write_text("")
+        job = d / "26zz-bko-srv"
+        job.write_text(self.out("job_srv").replace("/sysroot", f"{d}/sysroot"))
+        env = {**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}", "STUB_LOG": str(d / "log"),
+               "STUB_PARTS": str(d / "parts"), "STUB_FSTYPE": fstype, "STUB_LABEL": label,
+               "STUB_MOUNTED": " ".join(f"{d}/{m}" for m in mounted)}
+        r = subprocess.run([BASH, "-c", 'set -e\nget_value() { [ "$1" = devpath ] && echo /dev/nvme0n1; }\n'
+                            f". {job}\necho ${{bko_dev-unset}}"], capture_output=True, text=True, timeout=30, env=env)
+        return r.returncode, r.stdout, (d / "log").read_text().splitlines(), d
+
+    def test_mounts_p6(self):
+        rc, out, log, d = self.run_srv()
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(out, "unset\n")
+        self.assertEqual(log[0], "lsblk -rno PATH,PARTLABEL /dev/nvme0n1")
+        self.assertEqual(log[-1], f"mount /dev/nvme0n1p6 {d}/sysroot/srv")
+        self.assertEqual([x for x in log if x.startswith("mount ")], [f"mount /dev/nvme0n1p6 {d}/sysroot/srv"])
+
+    def test_refusals_before_the_mount(self):
+        for kw in ({"parts": SRV_PARTS.replace(" srv\n", " other\n")},
+                   {"parts": SRV_PARTS + "/dev/nvme0n1p8 srv\n"},
+                   {"parts": ""},
+                   {"label": "data"}, {"label": ""}, {"fstype": "xfs"}, {"fstype": ""},
+                   {"mounted": ("sysroot", "sysroot/srv")}, {"mounted": ()}, {"srv_dir": False}):
+            rc, out, log, _ = self.run_srv(**kw)
+            self.assertNotEqual(rc, 0, kw)
+            self.assertNotIn("unset", out, kw)
+            self.assertFalse([x for x in log if x.startswith("mount ")], kw)
+
+    def test_text(self):
+        job = self.out("job_srv")
+        self.assertEqual(subprocess.run([BASH, "-n"], input=job, capture_output=True, text=True).returncode, 0)
+        self.assertIn('lsblk -rno PATH,PARTLABEL "$(get_value devpath)"', job)
+        self.assertIn('mount "$bko_dev" /sysroot/srv', job)
+        # set -e stops at a failed test only when it is a command of its own:
+        # never inside an && list but last, nor negated.
+        code = [l for l in job.splitlines() if l and not l.startswith("#")]
+        self.assertFalse([l for l in code if "&&" in l or l.startswith("!") or " ! " in l], code)
+        self.assertNotRegex(job, r"\|\| *true|\(\s*\n")
+        self.assertNotIn("passphrase", job)
+
+    def test_placement(self):
+        jobs = ["22zz-bko-scrub", "26zz-bko-srv", "98zz-bko-backshot1"]
+        got = sorted(IN_CHROOT + jobs, key=lambda s: s.encode())
+        listing = "".join(n + "\n" for n in got)
+        i = got.index("26zz-bko-srv")
+        self.assertEqual(got[i - 2:i + 2], ["21setup-user", "22zz-bko-scrub", "26zz-bko-srv", "27generate-fstab"])
+        self.assertTrue(self.ok("job_placed 21setup-user 22zz-bko-scrub 26zz-bko-srv", listing))
+        self.assertTrue(self.ok("job_placed 22zz-bko-scrub 26zz-bko-srv 27generate-fstab", listing))
+        self.assertFalse(self.ok("job_placed 21setup-user 22zz-bko-scrub 27generate-fstab", listing))
+        self.assertIn('job_srv >"$L$SCRIPTS/in_chroot/26zz-bko-srv"', TEXT)
+        # The script's own checks, by layout.
+        block = TEXT[TEXT.index("\nplaced=(") + 1:TEXT.index('\nfor x in "${placed[@]}"; do\n')]
+        for layout, want in (("default", ["in_chroot 21setup-user 22zz-bko-scrub 27generate-fstab"]),
+                             ("custom", ["in_chroot 21setup-user 22zz-bko-scrub 26zz-bko-srv",
+                                         "in_chroot 22zz-bko-scrub 26zz-bko-srv 27generate-fstab"])):
+            r = subprocess.run([BASH, "-c", f"LAYOUT={layout}\n{block}\nprintf '%s\\n' \"${{placed[@]}}\""],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.splitlines(),
+                             ["prepare 10partition-efi-custom 11zz-bko-scrub 12mkfs-log", "prepare 20setup-chroot 20zz-bko-udev 30mkfs-hw-sde"]
+                             + want + ["in_chroot 97rsync-license 98zz-bko-backshot1 99remove-packages"], layout)
+
+
+class CustomHelpers(Base):
+    def test_size_keys(self):
+        fn = function("size_keys")
+        cfg = "devpath=/dev/nvme0n1\nefi-size=512\nboot-size=2048\nroot-size=102400\nbackup-size=54265\ndata-size=302337\nswap-size=18632\n"
+        r = subprocess.run([BASH, "-c", fn + "size_keys"], input=cfg, capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, "512 2048 102400 54265 302337 18632\n"))
+        for bad in (cfg.replace("swap-size=18632\n", ""), cfg + "root-size=1\n", cfg.replace("data-size=302337", "data-size="),
+                    cfg.replace("efi-size=512", "efi-size=default")):
+            r = subprocess.run([BASH, "-c", fn + "size_keys"], input=bad, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, bad)
+        self.assertIn('[[ $got == "$efi $boot $root $backup $data $swap" ]] ||', TEXT)
+
+    def test_bls_initrd(self):
+        fn = function("bls_initrd")
+        with tempfile.TemporaryDirectory() as d:
+            e = Path(d)
+            csum = "0c11" + "a" * 60
+            # Rehearsal twelve's entries: version 2 is the first deployment's.
+            (e / "ostree-1-openkylin.conf").write_text(f"title openkylin\nversion 1\noptions ostree=/ostree/boot.0/openkylin/{csum}/1\n"
+                                                       f"initrd /ostree/openkylin-{csum}/initramfs-old.img\n")
+            (e / "ostree-2-openkylin.conf").write_text(f"title openkylin\nversion 2\noptions ostree=/ostree/boot.0/openkylin/{csum}/0\n"
+                                                       f"initrd /ostree/openkylin-{csum}/initramfs-7.0.0-4-generic.img\n")
+            r = subprocess.run([BASH, "-c", fn + f"bls_initrd {d}"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout, f"/ostree/openkylin-{csum}/initramfs-7.0.0-4-generic.img\n")
+            for f in e.iterdir():
+                f.write_text(f.read_text().replace("version ", "x "))
+            r = subprocess.run([BASH, "-c", fn + f"bls_initrd {d}"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout, f"/ostree/openkylin-{csum}/initramfs-old.img\n")
+            for f in e.iterdir():
+                f.unlink()
+            r = subprocess.run([BASH, "-c", "set -e\n" + fn + f"bls_initrd {d}"], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+
+    @unittest.skipUnless(shutil.which("gawk"), "no gawk")
+    def test_config_awk_programs_parse(self):
+        # (Their -v lines run over two, which Awk's finder doesn't follow.)
+        for name in ("gui_cfg", "cfg_keys_ok", "table_ok_custom", "fstab_ok_custom", "size_keys"):
+            prog = re.search(r"'(.*)'", function(name), re.S).group(1)
+            r = subprocess.run(["gawk", "-o/dev/null", "--", prog], capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), name)
+
+    def test_af_alg_note(self):
+        note = function("af_alg_note")
+        for value, want in (("", "AF_ALG: no /proc/sys/crypto/af_alg_restrict "), ("1", "AF_ALG: af_alg_restrict 1: left alone"),
+                            ("0", "AF_ALG: af_alg_restrict 0: left alone")):
+            out = self.out(f"CIPHER={pinned('CIPHER')} LAYOUT=custom\n" + note + f"af_alg_note '{value}'")
+            self.assertTrue(out.startswith(want), out)
+            self.assertNotIn("set to 0", out)
+            # The rehearsal's af_alg_logged reads it as the value it is.
+            fn = function("af_alg_logged", QTEXT)
+            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+                f.write(out)
+            self.addCleanup(os.unlink, f.name)
+            r = subprocess.run([BASH, "-c", fn + f'af_alg_logged "{value or "absent"}" {f.name}'])
+            self.assertEqual(r.returncode, 0, out)
+
+
+def layout_regions(text=TEXT):
+    """The script's lines from "# --- Arguments" on, each with the layout
+    whose run alone reaches it: "default" (in an "if [[ $LAYOUT == default
+    ]]" or the col-0 else of a custom one), "custom", or "both"."""
+    out, mode, depth = [], None, 0
+    flip = {"default": "custom", "custom": "default"}
+    for line in text[text.index("# --- Arguments"):].splitlines():
+        if mode is None:
+            m = re.fullmatch(r"if \[\[ \$LAYOUT == (default|custom) \]\]; then", line)
+            if m:
+                mode, depth = m.group(1), 0
+                continue
+            out.append((line, "both"))
+            continue
+        if line == "fi":
+            if depth:
+                depth -= 1
+            else:
+                mode = None
+                continue
+        elif line == "else" and depth == 0:
+            mode = flip[mode]
+            continue
+        elif line.startswith("if ") and not re.search(r"\bfi$", line):
+            depth += 1
+        out.append((line, mode))
+    return out
+
+
+class LayoutStatic(unittest.TestCase):
+    """Which layout's run reaches what: the custom one never relaxes
+    AF_ALG, runs no SM4 check, and never reads the disk passphrase."""
+
+    def code(self):
+        return [(l, r) for l, r in layout_regions() if l.strip() and not l.lstrip().startswith("#")]
+
+    def test_regions(self):
+        regions = layout_regions()
+        self.assertTrue([l for l, r in regions if r == "custom"])
+        self.assertTrue([l for l, r in regions if r == "default"])
+        # A custom part is indented, a default one at the column it had.
+        for line, r in regions:
+            if r == "custom" and line.strip():
+                self.assertTrue(line.startswith("    "), line)
+
+    def test_custom_never_relaxes_af_alg_nor_runs_sm4(self):
+        for line, r in self.code():
+            if re.search(r"^\s*af_alg_relax |\bsm4_use\b|\bkernel_sm4\b|\bsm4_generic\b|\balgif_skcipher\b|--test-passphrase", line):
+                self.assertEqual(r, "default", line)
+        self.assertEqual(len([l for l, r in self.code() if re.match(r"af_alg_relax ", l)]), 2)
+        # z.sh runs in both, the custom run with nothing around it.
+        z = [(l, r) for l, r in self.code() if 'exec bash z.sh"' in l and l.lstrip().startswith("live_pivot ")]
+        self.assertEqual(sorted(r for _, r in z), ["custom", "default"])
+
+    def test_custom_never_reads_the_disk_passphrase(self):
+        for line, r in self.code():
+            if "disk-passphrase" in line or 'check_passphrase "$KEY"' in line:
+                self.assertEqual(r, "default", line)
+        # $KEY: set only in the default run, empty in the custom one; read
+        # in both only by the config (gui_cfg puts /dev/null in its place
+        # for custom) and the secrets (only when set).
+        self.assertIn(("    KEY=", "custom"), self.code())
+        self.assertIn(("KEY=$KEYS/disk-passphrase", "default"), self.code())
+        both = [l for l, r in self.code() if r == "both" and re.search(r'\$KEY\b|\$\{KEY', l)]
+        self.assertEqual(both, ['(umask 077; gui_cfg "$PWFILE" "$KEY" "$DISK" "$HOST" "$USERNAME" "$LANGUAGE" "$TZONE" "$LAYOUT" \\',
+                                '(umask 077; { [[ -z $KEY ]] || { cat "$KEY"; echo; }; cat "$PWFILE"; echo; } >"$W/secrets")'])
+
+    def test_custom_preflight(self):
+        custom = "\n".join(l for l, r in layout_regions() if r == "custom")
+        self.assertIn("for m in loop squashfs overlay dm_mod xfs btrfs; do modprobe", custom)
+        self.assertIn("for t in mkfs.xfs mkfs.btrfs lsinitramfs; do", custom)
+        self.assertIn('job_srv >"$L$SCRIPTS/in_chroot/26zz-bko-srv"', custom)
+        self.assertIn("table_ok_custom ", custom)
+        self.assertIn('mount -t xfs -o ro "$(part 3)" "$RT"', custom)
+        self.assertIn('mount -t btrfs -o ro "$(part 5)" "$C/data"', custom)
+        self.assertIn('mount -o ro "$(part 6)" "$C/srv"', custom)
+        self.assertIn("kernel/fs/xfs/xfs", custom)
+        self.assertNotIn("af_alg", custom)
+        # af_alg_restrict is read in both and checked unchanged at the end.
+        both = "\n".join(l for l, r in layout_regions() if r == "both")
+        self.assertIn('af_alg_note "$af_alg_restrict"', both)
+        self.assertIn('[[ -z $af_alg_restrict || $(cat "$AF_ALG_SYSCTL") == "$af_alg_restrict" ]] ||', both)
+
+
+class QemuCustom(unittest.TestCase):
+    def tmpdir(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        return Path(d)
+
+    def test_refused_before_anything_is_made(self):
+        d = self.tmpdir()
+        img = d / "img"
+        img.write_bytes(b"x")
+        for env, want in (({"LAYOUT": "custom", "GUEST_OUT": f"{d}/vms/new"}, "GUEST_OUT with LAYOUT=custom"),
+                          ({"LAYOUT": "custom", "GUEST_OUT": f"{d}/vms/new", "TARGET_BUS": "virtio"}, "GUEST_OUT with LAYOUT=custom"),
+                          ({"LAYOUT": "bogus"}, "LAYOUT=bogus: default or custom")):
+            work = d / "work"
+            r = subprocess.run([BASH, str(QEMU), str(img), str(img), str(work)], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, **env})
+            self.assertNotEqual(r.returncode, 0, env)
+            self.assertIn(want, r.stderr, env)
+            self.assertFalse(work.exists(), env)
+            self.assertFalse((d / "vms").exists(), env)
+
+    def test_size(self):
+        block = QTEXT[QTEXT.index("LAYOUT=${LAYOUT:-default}"):QTEXT.index("[[ $LAYOUT != custom ]] || SIZE=256G\n")]
+        self.assertIn("\nSIZE=96G ", QTEXT)
+        for layout, want in (("default", "96G"), ("custom", "256G"), ("", "96G")):
+            r = subprocess.run([BASH, "-c", 'die() { echo "$*" >&2; exit 1; }\nSIZE=96G\n' + block
+                                + "[[ $LAYOUT != custom ]] || SIZE=256G\necho $SIZE"],
+                               capture_output=True, text=True, timeout=30, env={**os.environ, "LAYOUT": layout})
+            self.assertEqual(r.stdout, want + "\n", layout)
+
+    def test_bootstrap_command_line(self):
+        start = QTEXT.index("if [[ $LAYOUT == custom ]]; then\n    ON_TIMEOUT=7200 on backotter")
+        block = QTEXT[start:QTEXT.index("\nfi\n", start) + 4]
+        for layout in ("default", "custom"):
+            r = subprocess.run([BASH, "-c", 'on() { echo "$@"; }\nP=/p ISO=/x/o.iso SERIAL=BKOOKYTEST KD=/k HOST=okytest W=/tmp\n'
+                                f"LAYOUT={layout}\n" + block.replace('>"$W/bootstrap.log" 2>&1', "")],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            line = r.stdout.strip()
+            if layout == "custom":
+                self.assertIn("bash /p/openkylin-bootstrap.sh --layout custom BKOOKYTEST /p/o.iso /k okytest", line)
+            else:
+                self.assertIn("bash /p/openkylin-bootstrap.sh BKOOKYTEST /p/o.iso /k okytest", line)
+                self.assertNotIn("--layout", line)
+        self.assertEqual(QTEXT.count("--layout custom $SERIAL"), 1)
+
+    def test_no_passphrase_typer_or_luks_boots(self):
+        self.assertIn("if [[ $LAYOUT == default ]]; then\nPASS=$K/disk-passphrase\n", QTEXT)
+        self.assertIn('KEYFILES+=" disk-passphrase"\nfi\n', QTEXT)
+        self.assertIn("for f in $KEYFILES; do put", QTEXT)
+        self.assertIn("[[ $LAYOUT == custom ]] || typer openkylin 30 ", QTEXT)
+        # The custom run ends after the openkylin boot: no drive, nodrive or guest.
+        end = QTEXT.index("if [[ $LAYOUT == custom ]]; then\n    if ((${#fails[@]})); then")
+        self.assertLess(QTEXT.index("vm openkylin drive\n"), end)
+        for later in ("== openkylin-drive", "== openkylin-nodrive", "== guest: $GUEST_OUT"):
+            self.assertLess(end, QTEXT.index(later))
+        self.assertIn("if [[ $LAYOUT == custom ]]; then adopt_custom; else adopt; fi", QTEXT)
+        self.assertIn("            custom_booted openkylin\n", QTEXT)
+        self.assertIn('check "no dm device on the disk (nothing but the disk and its partitions)"', QTEXT)
+        self.assertIn("'^AF_ALG: af_alg_restrict [0-9]+ -> 0 '", QTEXT)
+
+    def test_want_parts_and_checks(self):
+        r = subprocess.run([BASH, "-c", function("want_parts", QTEXT) + "want_parts nvme0n1p; want_parts vda"],
+                           capture_output=True, text=True, timeout=30)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[:7], ["nvme0n1p1 EFI vfat ESP c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                                     "nvme0n1p2 boot ext4 SYSBOOT 0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                     "nvme0n1p3 SYSROOT xfs SYSROOT 0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                     "nvme0n1p4 backup ext4 KYLIN-BACKUP 0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                     "nvme0n1p5 data btrfs DATA 0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                     "nvme0n1p6 srv ext4 srv 0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                     "nvme0n1p7 logical swap SWAP 0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"])
+        self.assertEqual(lines[7], "vda1 EFI vfat ESP c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+        # The same types the bootstrap checks.
+        for want in (pinned("PT_ESP"), pinned("PT_LINUX"), pinned("PT_SWAP")):
+            self.assertIn(want, r.stdout)
+        checks = re.search(r"^CUSTOM_CHECKS=\$\(cat <<'EOF'\n(.*?)\nEOF\n\)$", QTEXT, re.M | re.S).group(1)
+        self.assertEqual(subprocess.run([BASH, "-n"], input=checks, capture_output=True, text=True).returncode, 0)
+        names = re.findall(r'echo "ok (\w+)', checks)
+        self.assertEqual(names, ["root", "mounts", "srv", "backup", "swap", "nodm"])
+        cb = function("custom_booted", QTEXT)
+        for n in names:
+            self.assertIn(f"'ok {n}", cb)
+        self.assertIn("systemctl status --no-pager -l data.mount var-srv.mount srv.mount", cb)
+        self.assertIn("kernel/fs/xfs/xfs", cb)
+        ad = function("adopt_custom", QTEXT)
+        self.assertIn("'^luks: no LUKS volume on [^ ]+: nothing to do$'", ad)
+        self.assertIn("! test -e /etc/backshot1/luks-unlock", ad)
+        self.assertIn("a second bs1-adopt changes nothing", ad)
+        # bs1-luks says it so.
+        self.assertIn('lk_say "no LUKS volume on $disk: nothing to do"', (BS1 / "bs1-luks").read_text())
+        self.assertIn('lk_say() { echo "luks: $*"; }', (BS1 / "bs1-luks").read_text())
+
 
 
 class Scripts(unittest.TestCase):

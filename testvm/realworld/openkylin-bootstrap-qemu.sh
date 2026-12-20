@@ -119,6 +119,30 @@
 # DIR and DIR.part must not exist (checked before anything is made); DIR is
 # made as DIR.part and renamed at the end.
 #
+# LAYOUT=custom (default: default) rehearses openkylin-bootstrap.sh --layout
+# custom (docs/design/openkylin-custom.md: the installer's custom-partition
+# mode, no encryption; XFS root, btrfs /data, ext4 /srv, a swap partition)
+# instead, on a 256 GiB disk (sparse: about 30 GiB written), so that root
+# takes the A100's branch of autopart-efi-custom.sh (60% of what is left
+# over 102400, capped at 102400: 8 GiB of RAM gives backup 29127, swap
+# 9539, root 102400, data 110326, srv 8192, p7 9536).  No disk-passphrase is
+# made or staged (the drive's keys/ get the three SSH files), nothing is
+# typed, and there are no openkylin-drive or openkylin-nodrive boots (no
+# LUKS).  The rescue's teardown checks say "no dm device on the disk" for
+# "no mapping", and af_alg_restrict is unchanged (the bootstrap never relaxes
+# it).  The openkylin boot (the disk and the drive, from NVRAM, nothing
+# typed) checks the seven partitions (GPT names, types, file systems,
+# labels), /sysroot p3 xfs and / p3's deployment .1, /boot p2, /boot/efi p1,
+# /data p5 btrfs, /home and /root p5's, p6 ext4 at /var/srv with /srv ->
+# var/srv (or at /srv where the deployment has a directory there), the
+# physical root's srv empty, /backup not mounted, p7 the only swap, no dm
+# device and no crypttab line, xfs.ko in the booted initramfs, no failed
+# unit but the known ones, and saves systemctl status of data.mount,
+# var-srv.mount and srv.mount; then bs1-adopt says "no LUKS volume ...
+# nothing to do" and writes no record, twice, the second changing nothing.
+# GUEST_OUT is refused with it (a second openKylin guest is the user's
+# call).
+#
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
@@ -148,6 +172,10 @@ check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("
 GUEST_OUT=${GUEST_OUT:-}
 TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}
 GUEST_MEM=8192                  # the guest's memory under vm-run (vm-run-options' --memory), in MiB
+LAYOUT=${LAYOUT:-default}       # openkylin-bootstrap.sh's --layout
+case $LAYOUT in default|custom) ;; *) die "LAYOUT=$LAYOUT: default or custom" ;; esac
+# --layout custom: root in autopart-efi-custom.sh's capped branch, as on the A100.
+[[ $LAYOUT != custom ]] || SIZE=256G
 # target_dev BUS: "TDEV PP MAP" for the internal disk on BUS: its name, its
 # partitions' prefix (PP3 the LUKS2 volume) and 10partition-efi's mapping of
 # p3 ("${disk##*/}"3_crypt, the disk with a p after it for an NVMe or a name
@@ -188,6 +216,7 @@ tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
 read -r TDEV PP MAP <<<"$tdev"
 LUKSP=${PP}3                    # the LUKS2 volume, 10partition-efi's third partition
 if [[ -n $GUEST_OUT ]]; then
+    [[ $LAYOUT != custom ]] || die "GUEST_OUT with LAYOUT=custom: a second openKylin guest for HoltTest1 is the user's call (docs/design/openkylin-custom.md, section 7)"
     [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: MODULES=dep builds the initramfs for the disk the install saw, and ht1.sh boots on virtio"
     [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
     guest_out_ok "$GUEST_OUT" || exit 1
@@ -226,9 +255,15 @@ ssh-keygen -q -t ed25519 -N '' -C openkylin-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@openkylin-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
 printf 'openkylin-bootstrap-qemu %s\n' "$(cut -d' ' -f1,2 "$K/ssh_host_ed25519_key.pub")" >"$K/known_hosts"
+# The disk passphrase: none with LAYOUT=custom (no LUKS volume).
+PASS=
+KEYFILES="authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub"
+if [[ $LAYOUT == default ]]; then
 PASS=$K/disk-passphrase
 (umask 077; openssl rand -base64 64 | tr -dc 'a-z0-9' | head -c 24 >"$PASS")
 [[ $(wc -c <"$PASS") -eq 24 ]] || die "a short passphrase came out of openssl; run again"
+KEYFILES+=" disk-passphrase"
+fi
 
 cp "$IMG" "$W/stick.img"
 "${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
@@ -387,7 +422,7 @@ on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P
 t0=$SECONDS
 put "$HERE/openkylin-bootstrap.sh" "$P/openkylin-bootstrap.sh" 755
 put "$ISO" "$P/$(basename "$ISO")" 644
-for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
+for f in $KEYFILES; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
 # The rescue's af_alg_restrict before the bootstrap, read as the bootstrap
@@ -416,7 +451,11 @@ swaps >"$W/swaps-before.txt" 2>&1 || true
 echo "  the rescue's swaps: $(paste -sd ';' "$W/swaps-before.txt")"
 t0=$SECONDS
 set +e
+if [[ $LAYOUT == custom ]]; then
+    ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/openkylin-bootstrap.sh --layout custom $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
+else
 ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/openkylin-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
+fi
 rc=$?
 set -e
 echo "  openkylin-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
@@ -424,9 +463,13 @@ grep -E '^(layout|z\.sh|NVRAM)' "$W/bootstrap.log" || true
 tail -n 3 "$W/bootstrap.log"
 swaps >"$W/swaps-after.txt" 2>&1 || true
 check "openkylin-bootstrap.sh ran to the end" grep -qx BKO-OPENKYLIN-INSTALL-OK "$W/bootstrap.log"
-check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
+[[ -z $PASS ]] || check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|$MAP|kylin--vg'"
+if [[ $LAYOUT == custom ]]; then
+    check "no dm device on the disk (nothing but the disk and its partitions)" on backotter "! lsblk -nro TYPE /dev/$TDEV | grep -qvxE 'disk|part'"
+else
 check "no mapping of the disk is left open" on backotter "! ls /dev/mapper | grep -qE '^($MAP|kylin--vg-)'"
+fi
 check "nothing of the bootstrap's /run/bko-openkylin is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-openkylin' && ! test -e /run/bko-openkylin"
 check "no process's mount namespace still holds the target" on backotter "sudo -n sh -c '! grep -qs /run/bko-openkylin /proc/[0-9]*/mountinfo'"
 # Not any "squashfs": the rescue's own live layers (/cdrom/casper/ubuntu-server-
@@ -442,6 +485,7 @@ else
     echo "  --    the bootstrap read af_alg_restrict as $af_alg0 too: not reached (it stopped before its AF_ALG: line)"
 fi
 check "af_alg_restrict on the rescue is back to its original value ($af_alg0)" on backotter "test \"\$($AF_ALG_CMD)\" = '$af_alg0'"
+[[ $LAYOUT != custom ]] || check "the bootstrap never relaxed af_alg_restrict (--layout custom: no luksFormat)" sh -c "! grep -qE '^AF_ALG: af_alg_restrict [0-9]+ -> 0 ' '$W/bootstrap.log'"
 check "the squashfs's whole copy is beside the ISO" on backotter "test \"\$(stat -c %s $P/openKylin-Desktop-V3.0-SP1-20261110-x86_64.filesystem.squashfs)\" = 7475769344"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\openkylin\\" grep -qiE 'EFI.openkylin.(grub|shim)x64.efi' "$W/efibootmgr-rescue.txt"
@@ -516,6 +560,122 @@ adopt() {
     check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
 }
 
+# --layout custom (LAYOUT=custom).  want_parts PREFIX: the partitions as
+# the installed system's lsblk -rno NAME,PARTLABEL,FSTYPE,LABEL,PARTTYPE
+# lists them (PREFIX: their kernel names less the number, nvme0n1p or vda):
+# 10partition-efi-custom's GPT names and types, 13mount-target-custom's file
+# systems and labels.
+want_parts() {
+    local x
+    for x in "1 EFI vfat ESP c12a7328-f81f-11d2-ba4b-00a0c93ec93b" "2 boot ext4 SYSBOOT 0fc63daf-8483-4772-8e79-3d69d8477de4" \
+             "3 SYSROOT xfs SYSROOT 0fc63daf-8483-4772-8e79-3d69d8477de4" "4 backup ext4 KYLIN-BACKUP 0fc63daf-8483-4772-8e79-3d69d8477de4" \
+             "5 data btrfs DATA 0fc63daf-8483-4772-8e79-3d69d8477de4" "6 srv ext4 srv 0fc63daf-8483-4772-8e79-3d69d8477de4" \
+             "7 logical swap SWAP 0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"; do
+        echo "$1$x"
+    done
+}
+# CUSTOM_CHECKS: run on the guest by bash with the partitions' prefix (PP,
+# /dev/nvme0n1p) as $1; one line per check, "ok NAME" or "no NAME: what it
+# found".  root: /sysroot p3 xfs, / p3's deployment .1; mounts: /boot p2
+# ext4, /boot/efi p1 vfat, /data p5 btrfs (its top level), /home and /root
+# p5's; srv: p6 ext4 at /var/srv with /srv -> var/srv, or at /srv where the
+# deployment has a directory there, and the physical root's srv (the
+# installer's mount point) empty; backup: /backup not mounted (noauto);
+# swap: p7 the only swap in use; nodm: no dm device, no crypttab line.
+CUSTOM_CHECKS=$(cat <<'EOF'
+pp=$1
+src() { findmnt -no SOURCE "$1" | head -n 1 | sed 's|\[/\]$||'; }
+typ() { findmnt -no FSTYPE "$1" | head -n 1; }
+if [ "$(src /sysroot)" = "${pp}3" ] && [ "$(typ /sysroot)" = xfs ] &&
+   src / | grep -qxE "${pp}3\[/ostree/deploy/openkylin/deploy/[0-9a-f]{64}\.1\]"; then
+    echo "ok root"
+else
+    echo "no root: / $(findmnt -no SOURCE,FSTYPE / | head -n 1), /sysroot $(findmnt -no SOURCE,FSTYPE /sysroot | head -n 1)"
+fi
+if [ "$(src /boot)" = "${pp}2" ] && [ "$(typ /boot)" = ext4 ] && [ "$(src /boot/efi)" = "${pp}1" ] && [ "$(typ /boot/efi)" = vfat ] &&
+   [ "$(src /data)" = "${pp}5" ] && [ "$(typ /data)" = btrfs ] &&
+   [ "$(src /home)" = "${pp}5[/home]" ] && [ "$(src /root)" = "${pp}5[/root]" ]; then
+    echo "ok mounts"
+else
+    echo "no mounts: $(for m in /boot /boot/efi /data /home /root; do echo "$m $(findmnt -no SOURCE,FSTYPE "$m" | head -n 1);"; done)"
+fi
+t=
+if [ -L /srv ]; then
+    [ "$(readlink /srv)" != var/srv ] || t=/var/srv
+elif [ -d /srv ]; then
+    t=/srv
+fi
+if [ -n "$t" ] && mountpoint -q "$t" && [ "$(src "$t")" = "${pp}6" ] && [ "$(typ "$t")" = ext4 ] &&
+   [ -d /sysroot/srv ] && [ -z "$(ls -A /sysroot/srv)" ]; then
+    echo "ok srv $t"
+else
+    echo "no srv: /srv $(ls -ld /srv), ${t:-nothing}: $(findmnt -no SOURCE,FSTYPE "${t:-/srv}" | head -n 1), /sysroot/srv: $(ls -A /sysroot/srv 2>&1 | head -n 3)"
+fi
+if ! mountpoint -q /backup; then echo "ok backup"; else echo "no backup: $(findmnt -no SOURCE /backup)"; fi
+sw=$(swapon --show=NAME --noheadings | xargs -r -n 1 readlink -f | paste -sd ' ' -)
+if [ "$sw" = "$(readlink -f "${pp}7")" ]; then echo "ok swap"; else echo "no swap: ${sw:-none}"; fi
+dm=$(ls /sys/class/block | grep '^dm-' | paste -sd ' ' -)
+ct=$(grep -v '^\s*#' /etc/crypttab 2>/dev/null | grep -v '^\s*$')
+if [ -z "$dm" ] && [ -z "$ct" ]; then echo "ok nodm"; else echo "no nodm: dm ${dm:-none}; crypttab ${ct:-empty}"; fi
+EOF
+)
+# custom_booted NAME: the custom layout's checks of a boot (facts in
+# WORK_DIR/NAME-custom-facts.txt and NAME-srv-units.txt, CUSTOM_CHECKS's
+# lines in NAME-custom.txt).
+custom_booted() {
+    local n=$1 initrd
+    on root 'systemctl status --no-pager -l data.mount var-srv.mount srv.mount' >"$W/$n-srv-units.txt" 2>&1 || true
+    on root 'findmnt -R /var; ls -la /srv; readlink /srv; ls -la /sysroot /sysroot/srv; xfs_info /sysroot; btrfs filesystem show /data;
+             lsblk -o NAME,SIZE,TYPE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; swapon --show; cat /etc/fstab' >"$W/$n-custom-facts.txt" 2>&1 || true
+    on root "lsblk -rno NAME,PARTLABEL,FSTYPE,LABEL,PARTTYPE /dev/$TDEV" >"$W/$n-parts.txt" 2>&1 || true
+    want_parts "${PP##*/}" >"$W/$n-parts.want"
+    check "the seven partitions (GPT names and types, file systems, labels): EFI vfat ESP, boot ext4 SYSBOOT, SYSROOT xfs SYSROOT, backup ext4 KYLIN-BACKUP, data btrfs DATA, srv ext4 srv, logical swap SWAP" \
+        sh -c "awk 'NF == 5' '$W/$n-parts.txt' | cmp -s - '$W/$n-parts.want'"
+    on root "bash -s -- $PP" <<<"$CUSTOM_CHECKS" >"$W/$n-custom.txt" 2>&1 || true
+    grep -v '^ok ' "$W/$n-custom.txt" | sed 's/^/        /' || true
+    check "/sysroot is ${PP}3 (xfs), / its deployment .1 (${PP}3[/ostree/deploy/openkylin/deploy/<commit>.1])" grep -qx 'ok root' "$W/$n-custom.txt"
+    check "/boot ${PP}2 ext4, /boot/efi ${PP}1 vfat, /data ${PP}5 btrfs, /home and /root ${PP}5[/home] and ${PP}5[/root]" grep -qx 'ok mounts' "$W/$n-custom.txt"
+    check "${PP}6 ext4 at /var/srv with /srv -> var/srv (or at /srv, a directory); the physical root's srv empty" grep -qxE 'ok srv (/var/srv|/srv)' "$W/$n-custom.txt"
+    check "/backup isn't mounted (noauto)" grep -qx 'ok backup' "$W/$n-custom.txt"
+    check "${PP}7 is the only swap in use" grep -qx 'ok swap' "$W/$n-custom.txt"
+    check "no dm device, no crypttab line" grep -qx 'ok nodm' "$W/$n-custom.txt"
+    initrd=$(on root "$BOOTED_INITRD" || true)
+    echo "  the initramfs GRUB boots: $initrd"
+    on root "lsinitramfs '$initrd' | sed 's|^\./||'" >"$W/$n-initrd-list.txt" 2>&1 || true
+    check "that initramfs has xfs.ko (MODULES=dep took the root's)" grep -qE '(^|/)kernel/fs/xfs/xfs\.ko(\.[a-z0-9]+)?$' "$W/$n-initrd-list.txt"
+}
+# adopt_custom: as adopt, on the custom layout: bs1-adopt finds no LUKS
+# volume and does nothing about one (no record, crypttab as it was); a
+# second run changes nothing.
+adopt_custom() {
+    local names=() rc x f0=${#fails[@]}
+    check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
+    printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
+    for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
+    check "BackShot1's scripts staged on the drive" timeout --foreground 600 scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
+    ((${#fails[@]} == f0)) || return 0
+    on root "chmod 755 $BS1/bs1-*; chmod 700 $BS1/keys; chmod 600 $BS1/keys/*"
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt.log" 2>&1
+    rc=$?
+    set -e
+    echo "  bs1-adopt: exit $rc (adopt.log)"
+    grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
+    check "bs1-adopt passes" test "$rc" = 0
+    check "bs1-adopt: no LUKS volume, nothing to do" grep -qE '^luks: no LUKS volume on [^ ]+: nothing to do$' "$W/adopt.log"
+    check "no LUKS record (/etc/backshot1/luks-unlock), crypttab still without a line" \
+        on root '! test -e /etc/backshot1/luks-unlock && test -z "$(grep -v "^\s*#" /etc/crypttab 2>/dev/null | grep -v "^\s*$")"'
+    on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/openkylin-sshd.txt" 2>&1 || true
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/openkylin-sshd.txt"
+    on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
+    rc=$?
+    set -e
+    on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files-2.txt" || true
+    check "a second bs1-adopt changes nothing" sh -c "test $rc = 0 && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
+}
+
 # Units stock openKylin 3.0 SP1 fails on every boot, bare metal too, each
 # as UNIT|PATTERN: such a unit is known (written down, not a FAIL) only when
 # its own journal this boot has a line PATTERN matches (grep -E), its known
@@ -560,7 +720,11 @@ booted() {
     while read -r u _; do [[ -z $u || " $unknown " == *" $u "* ]] || known+=" $u"; done <"$W/$n-failed.txt"
     [[ -z $known ]] || echo "  known stock failures, each for its known cause ($n-failed-units.txt):$known"
     check "no unit failed but the known stock ones: $unknown" test -z "$unknown"
+    if [[ $LAYOUT == custom ]]; then
+        check "/sysroot is ${PP}3, xfs" on root "test \"\$(findmnt -no SOURCE /sysroot | sed 's/\\[.*//')\" = ${PP}3 && test \"\$(findmnt -no FSTYPE /sysroot)\" = xfs"
+    else
     check "/sysroot is kylin-vg's root LV, in $MAP" on root "test \"\$(findmnt -no SOURCE /sysroot | sed 's/\\[.*//')\" = /dev/mapper/kylin--vg-root && test -e /dev/mapper/$MAP"
+    fi
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\EFI\\openkylin\\" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qiE 'EFI.openkylin.(grub|shim)x64.efi'"
 }
@@ -570,11 +734,14 @@ if ((${#fails[@]} == 0)); then
     if [[ -n $GUEST_OUT ]]; then
         echo "== openkylin: the disk alone (HoltTest's guest, ${GUEST_MEM} MiB), from NVRAM, the passphrase typed"
         vm openkylin
+    elif [[ $LAYOUT == custom ]]; then
+        echo "== openkylin: the disk and $BIG, from NVRAM, nothing typed (no LUKS volume)"
+        vm openkylin drive
     else
         echo "== openkylin: the disk and $BIG, from NVRAM, the passphrase typed"
         vm openkylin drive
     fi
-    typer openkylin 30 45 60 80 100 130 160 200 240
+    [[ $LAYOUT == custom ]] || typer openkylin 30 45 60 80 100 130 160 200 240
     shots openkylin 20 40 60 90
     if wait_ssh root 500; then
         typer_stop
@@ -588,6 +755,9 @@ if ((${#fails[@]} == 0)); then
         check "os-release says openKylin 3.0" sh -c "grep -qx 'ID=openkylin' '$W/openkylin-facts.txt' && grep -qx 'VERSION_ID=\"3.0\"' '$W/openkylin-facts.txt'"
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "sshd and avahi are enabled" on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service'
+        if [[ $LAYOUT == custom ]]; then
+            custom_booted openkylin
+        else
         check "$MAP: LUKS2 on $LUKSP (GPT SYSROOT), sm4-xts-plain64, a 256-bit key" \
             on root "cryptsetup status $MAP | grep -qE '^ +cipher: +sm4-xts-plain64\$' && cryptsetup status $MAP | grep -qE '^ +keysize: +256 (\\[bits\\]|bits)\$' &&
                      test \"\$(cryptsetup luksDump $LUKSP | sed -n 's/^Version:\\s*//p')\" = 2 && test \"\$(lsblk -dno PARTLABEL $LUKSP)\" = SYSROOT"
@@ -602,14 +772,15 @@ if ((${#fails[@]} == 0)); then
                      findmnt -no SOURCE /home | grep -q "kylin--vg-data\[/home\]" && findmnt -no SOURCE /root | grep -q "kylin--vg-data\[/root\]"'
         check "crypttab: $MAP PARTUUID=<p3> none luks, its only line" \
             on root "test \"\$(grep -v '^\\s*#' /etc/crypttab | grep -v '^\\s*\$')\" = \"$MAP PARTUUID=\$(blkid -o value -s PARTUUID $LUKSP) none luks\""
+        fi
         check "no installer package (kylin-os-installer, casper)" \
             on root '! dpkg-query -W -f "\${db:Status-Status} \${Package}\n" kylin-os-installer casper ukui-installer-wayland 2>/dev/null | grep -q "^installed "'
         check "the user bko (sudo)" on root 'id -nG bko | tr " " "\n" | grep -qx sudo'
-        check "the passphrase is in no file of /etc, /root, /var/log, /var/tmp, /data or /boot" no_leak /etc /root /var/log /var/tmp /data /boot
+        [[ -z $PASS ]] || check "the passphrase is in no file of /etc, /root, /var/log, /var/tmp, /data or /boot" no_leak /etc /root /var/log /var/tmp /data /boot
         echo "  /run/ostree-booted: $(on root 'test -e /run/ostree-booted && echo exists || echo absent' || true)"
         if [[ -z $GUEST_OUT ]]; then
             echo "== openkylin: BackShot1's bs1-adopt, twice"
-            adopt
+            if [[ $LAYOUT == custom ]]; then adopt_custom; else adopt; fi
             on root "umount $B" || true
         fi
         vm_off root 'systemctl poweroff'
@@ -619,6 +790,14 @@ if ((${#fails[@]} == 0)); then
         fails+=(openkylin-boot)
     fi
     vm_kill
+fi
+
+# --layout custom: no LUKS volume, so no drive or nodrive boots (and no
+# guest: GUEST_OUT is refused with it).
+if [[ $LAYOUT == custom ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo PASS
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then

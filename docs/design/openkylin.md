@@ -1812,7 +1812,7 @@ btrfs (`DATA`, with /home and /root bound from it); an ext4 partition at /srv;
 a swap partition. It is selectable beside the default LUKS2/SM4 + LVM layout,
 which is unchanged (`--layout default` is the default).
 
-Implemented (committed on os/openkylin, not yet run anywhere):
+Implemented (committed on os/openkylin; results below):
 
 - `testvm/realworld/openkylin-bootstrap.sh [--layout default|custom] SERIAL ISO KEYS_DIR HOSTNAME`;
   with `custom`: no LUKS, no SM4/AF_ALG change, no disk passphrase.
@@ -1840,10 +1840,26 @@ on the stick as root:
 or through bs1-all's row `bs-openkylin-custom`. Then `backshot1 --on a100
 wait-host`, `stage TOOLS_DIR`, `adopt`, and the BackShot1 run.
 
-Not verified: the QEMU rehearsal and the A100 install have NOT been run; nor
-HoltTest1 on this layout, nor BackShot1. Unit tests only (python tests, holt
-cargo tests). /srv is not in the installer's fstab; a BackOtter in_chroot job
-adds it (openkylin-custom.md, 1.5).
+Results (2026-12-20):
+
+- QEMU rehearsal thirteen (Chopin, from 8483b4a4, `LAYOUT=custom`,
+  `/bkoscratch/openkylin-wt/reh13`): PASS, 38 checks. Layout on the 256 GiB
+  disk: ESP 512, /boot 2048, root 102400 (xfs), backup 29127, data 110447
+  (btrfs), srv 8192, swap 9418 MiB. The initramfs has xfs.ko (MODULES=dep);
+  /srv is p6 at /var/srv behind the deployment's `srv -> var/srv`; the only
+  failed unit is the stock dnsmasq. bs1-adopt twice: no LUKS, nothing to do.
+- A100 install: `backshot1 --on a100 bootstrap bs-openkylin-custom
+  openkylin-bootstrap.sh --erase-serial S7XMNF0Y787118 --input
+  chopin:/bkoscratch/rebuild-inputs/openkylin3sp1/openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso
+  --ok BKO-OPENKYLIN-INSTALL-OK --limit 150 -- --layout custom {SERIAL}
+  {INPUT:...} {KEYS} {HOST}`: BKO-OPENKYLIN-INSTALL-OK, NVRAM Boot0032
+  (\EFI\openkylin\grubx64.efi) first. Then `reboot`, `wait-host`
+  (openKylin 3.0 booted from Boot0032), `stage` with a bko-holt built from
+  8483b4a4 (x86-64, static, Rust 1.94.1) and rustic 0.12.0+backotter.8,
+  `adopt` (no LUKS: UNLOCK=none), `preflight`: PREFLIGHT OK. It would back
+  up / from /sysroot (xfs), /backup (ext4, read-only mount hint), /boot,
+  /boot/efi, /data (btrfs) and /srv from /var/srv (ext4).
+- Not run yet: BackShot1 itself on this install, HoltTest1 on this layout.
 
 ## Rehearsal (QEMU, on a KVM host)
 

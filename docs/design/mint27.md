@@ -16,7 +16,9 @@ moved to dracut. Its installer is no longer Ubiquity: it is Mint's own
   (`testvm/test2/tests/test_mint27_bootstrap.py`). See "The rehearsal",
   below.
 - BackShot1 on x13 (bs1-all row `bs-mint27`, run 20261220-150227): I, R
-  and B PASS. See "The BackShot1 run", below.
+  and B PASS. See "The BackShot1 run", below. Then by hand, the same day:
+  R3 (`--reformat /=btrfs`, run `linuxmint-27-20261220-184151`) PASS,
+  holt not refusing ("Round R3", below).
 - The restore comparison, from that run's records (no farm guest): for
   rounds R and B alike, judge.py 0 differences of 965 fields and
   bs1-manifest 0 unexpected, every path read by hand; and, from the two
@@ -324,8 +326,8 @@ The difference from Mint 22.3 (Ubiquity) is the layout:
     `resume_offset=`, so R3 runs. A person who installs by hand and keeps
     the laptop default gets the hibernating layout, and R3 is refused.
     Seen on x13: laptop yes, RAM 7597 MB, the UI's 8300 MB replaced by
-    2662 MB, no `62` drop-in, no `resume=` (row `bs-mint27` runs R and B,
-    not R3).
+    2662 MB, no `62` drop-in, no `resume=` (row `bs-mint27` runs R and B;
+    R3 was run by hand afterwards and was not refused: "Round R3", below).
 - **SSH.** The image has no openssh-server. bs1-adopt installs it with
   `apt-get install -y openssh-server` (it needs the network), together with
   the other tools it adds. The bootstrap brings the debs itself, as
@@ -494,6 +496,135 @@ baseline and bko-holt dump). Result: **I, R and B PASS.**
   can't be redone in the same stick boot: bko-holt refuses
   (`remake_after_restore`). After the stall, redoing B therefore needed a
   fresh boot of the stick. Not fixed.
+
+### Round R3: `--reformat /=btrfs` (x13, 2026-12-20)
+
+The user asked for it in chat on 2026-12-20 ("R3 --format /=btrfs round on
+x13", i.e. `--reformat /=btrfs`). It was run by hand from Bigfoot, outside bs1-all, from the copy
+`~/backotter-work/mint-wt` of os/mint at 5f131fd7, with the tools of
+`~/backotter-work/bs1all/tools-mint27-20261220` (the same bko-holt and
+rustic-bko as R and B). The driver's logs are in
+`~/backotter-work/mint27-r3/` on Bigfoot. Times are UTC. Result: **PASS.**
+
+- **Before:** x13 was up on B's restored system, unlocked from the drive,
+  and nothing else was using it (the testbed lock was free, no other
+  driver ran for x13). Its disk was serial `214532A60C34`. `preflight`
+  said `UNLOCK=drive`. `stage` put the tree of 5f131fd7 on the drive:
+  only `bs1-manifest` had changed since B, from the merge of main.
+- **Backup:** `phase1 --detach`, run `linuxmint-27-20261220-184151`
+  (18:41:51–18:45:02), of B's restored system. Snapshot `7428ff22`; the data
+  check passed.
+- **Restore:** `cycle linuxmint-27-20261220-184151 1 --erase-serial
+  214532A60C34 --hold --reformat /=btrfs`. This was a plain restore, without
+  `--load-wipes`. The restore was `20261220-184954`, and the round took
+  9 min.
+  - **The plan was not refused:** holt raised no `swap_refused`, since the
+    source has no `resume_offset`.
+  - The plan's notes:
+    - dm-0 goes from ext4 to btrfs with the same UUID `55848e92-…`, with
+      mkfs.btrfs's defaults for a 7.0 kernel;
+    - fstab's `/` becomes `btrfs defaults 0 0`, and `errors=remount-ro`
+      is dropped;
+    - the swapfile is made again.
+  - In load's format stage, `mkfs.btrfs -U 55848e92-…` was run on
+    `/dev/mapper/cryptroot` (btrfs-progs v7.1). `/boot` was made again as
+    ext4 with the source's features, and the ESP was restored too.
+  - The boot stage's `bko-holt rewrite`:
+    - rewrote fstab;
+    - made `/swapfile` again: `chattr -c +C`, `fallocate -l 2791309312`,
+      and `mkswap` with the source's UUID `554ef6fb-…` and 4096-byte
+      pages;
+    - checked with `--check` that `/boot/initrd.img-7.0.0-48-generic` has
+      `kernel/fs/btrfs/btrfs.ko`.
+  - Mint 27 already has btrfs-progs (6.17.1-1build1), so nothing had to be
+    installed first, unlike Xubuntu's R3.
+  - rustic-bko's own compare of the restored tree: 217831 `=`, no `+`,
+    `-`, `M` or `U`.
+- **Boot:** the restored system unlocked from the drive, with nothing
+  typed, and the firmware booted the restored ESP's entry. There were 29
+  firmware boot entries after the round, as after R and B.
+- **Verify** (18:55:40–18:56:45): **PASS**, all 11 checks, including
+  "/ is btrfs now", "the same swap is in use" and "LUKS cryptroot was
+  opened by the backup drive's key, not typed".
+  - The manifest: missing 24, added 24, changed 373, xattrs 1, of which
+    unexpected 0 (333311 files).
+  - Read on x13 afterwards:
+    - `/` is `/dev/mapper/cryptroot btrfs
+      rw,relatime,ssd,discard=async,space_cache=v2,subvolid=5,subvol=/`;
+    - `/swapfile` is in use (2.6G). It is `C` (no copy-on-write), mode
+      0600, root:root, and its mtime is the source's;
+    - the kernel command line is the source's, word for word (no
+      `rootflags=` is needed for subvolid 5);
+    - crypttab is unchanged, with bs1-luks's keyscript;
+    - no unit failed, and the system was `running`.
+  - The source's ext4 `/lost+found` came back as a plain directory on the
+    btrfs, as the source had it.
+- **`--hold`** masked the apt, packagekit, mintupdate and fwupd-refresh
+  timers for that boot only (`--runtime`). They come back at the next
+  boot. So fwupd didn't change `etc/fwupd/fwupd.conf`'s mode this time
+  (compare B's metadata walk, below).
+
+**R3, by bko-holt's dumps (judge.py).** The source is R3's `layout.json`
+(phase 1, from B's restored system). The restored side is R3's verify
+dump `restores/20261220-184954/after.json`. All of the restore's records
+were copied read-only from x13's drive to
+`~/backotter-work/mint27-judge/drive/R3-restore/`, and their sha256s match
+the drive's (`drive/R3-drive-sums.txt`).
+- `judge.py --reformat /=btrfs`: **0 differences, 13 ignored, of 919
+  fields** (`r3-judge.txt`). The ignored fields:
+  - the dump's time (2);
+  - usage (7);
+  - `/boot`'s `mkfs_time` (1);
+  - the initramfs's size (1);
+  - `/`'s mount device number and size (2).
+- judge.py compares the reformatted file system by type, UUID and label
+  only.
+- Without `--reformat` (`r3-judge-plain.txt`) judge.py lists 78
+  differences, all of them the change of type:
+  - the file system's own fields, under `storage.btrfs` and dm-0's
+    `content`;
+  - `backup_sources.0` (fstype, subvol);
+  - fstab's `/` (type, options, passno);
+  - the mount's fstype and super options.
+
+  Nothing else differs.
+- R's original source dump (the first install) against R3's restored
+  dump, `--reformat /=btrfs`, three rounds compounded: also **0
+  differences** (13 ignored, `rsrc-vs-r3-judge.txt`).
+
+**R3, file by file (bs1-manifest).** R3's baseline manifest was compared
+with its manifest-after, path by path (`r3-paths.tsv`, mdiff.py as for R
+and B). No path has a changed mode or owner. By class:
+- **missing 24:** the `var/tmp/systemd-private-*` entries of the source's
+  boot: 12 services, each a directory and its `tmp`. fwupd's was among
+  them, because fwupd had run on the source.
+- **added 24:**
+  - the 22 entries of the restored boot (11 services: fwupd didn't run,
+    because of the hold);
+  - `var/log/dmesg.3.gz` (the rotation);
+  - journald's `system@0006631548e1f7b6-….journal~`, the source's
+    journal, which was renamed as dirty at the restored boot.
+- **changed 373:**
+  - 312 under `boot/grub/` and 8 on the ESP: the same paths as in R and B,
+    written by load's grub-install and update-grub;
+  - `boot/initrd.img-7.0.0-48-generic`;
+  - `swapfile`: its sum only. The size, mode, owner and mtime are the
+    source's. Its inode flags went from ext4's extents flag (`0x80000`)
+    to btrfs's NOCOW (`0x800000`), as the rewrite does by design;
+  - `etc/fstab`: only the `/` line, `ext4 errors=remount-ro 0 1` →
+    `btrfs defaults 0 0`. This is the rewrite's edit, which bs1-manifest's
+    `--reformatted` expects, so it is not unexpected;
+  - 23 under `var/log/`, 20 under `var/lib/`, 2 under `etc/cups/` (the
+    printer's `.ppd` and `.ppd.O`, mtime only), 4 under `var/cache/` and
+    1 under `var/spool/`. These are the same runtime classes as in B, and
+    gvfs's `root-1be0d2a1.log` is among them this time;
+  - `printers.conf` and `subscriptions.conf` did not change this time.
+- **xattrs 1:** `system.journal`, journald's new file, with a new
+  `user.crtime_usec` only.
+
+Nothing in R3 was unexpected. The snapshot metadata walk that was done
+for R and B (snapcmp.py) was not repeated for R3, and no fsmeta.py record
+was made.
 
 ## The restore comparison (the gate's fsmeta/judge step)
 
@@ -750,8 +881,10 @@ after it (the running system). Results (`r-meta.*`, `b-meta.*`):
   `var/tmp/*`, `boot/grub/*`, `boot/efi/*`, `etc/cups/*`): a loss there
   would also count as expected. For R and B every such path was read by
   hand (above).
-- Only plain (R) and `--load-wipes` (B) restores; no `--reformat`, no
-  restore to another disk, no grow or fit.
+- Plain (R) and `--load-wipes` (B) restores, and since then one
+  `--reformat /=btrfs` (R3, "Round R3" above: judge.py and bs1-manifest
+  only, no snapshot metadata walk); no restore to another disk, no grow or
+  fit.
 - One machine (x13) and one install; no HoltTest repetition. A HoltTest
   needs a farm guest `mint27`, which an OS branch doesn't add (CLAUDE.md,
   "OS branches"; pearOS's branch did, on the user's decision of
@@ -859,7 +992,8 @@ but for the user's comparison of the fingerprint; 6 is still open.
   record). No HoltTest: Mint 27 has no farm guest, and an OS branch adds
   none; the six steps a guest `mint27` would take are listed there ("What
   this does not cover"), for the user to decide. BackShot1 on x13: PASS
-  (I, R, B).
+  (I, R, B), and R3 (`--reformat /=btrfs`, 2026-12-20, PASS, judge.py 0
+  differences, bs1-manifest 0 unexpected; not yet seen by the user).
 - **load's update-grub on Mint:** the restored grub.cfg's menu titles are
   GRUB's "Ubuntu" until the first boot's
   `ubuntu-system-adjustments-adjust-grub-title` puts Mint's back. The
@@ -868,4 +1002,5 @@ but for the user's comparison of the fingerprint; 6 is still open.
   update-grub on Mint does); flagged for the user.
 - **Can't be closed without another install or restore:** an fsmeta.py
   record of a source and its restore; a HoltTest (needs the guest);
-  `--reformat`, another disk, grow or fit; a second machine.
+  another disk, grow or fit; a second machine. (`--reformat /=btrfs`: run
+  on x13 2026-12-20, R3, PASS.)

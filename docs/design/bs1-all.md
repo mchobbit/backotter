@@ -113,8 +113,8 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 51 library rows and 11
-bootstrap rows, 12 more set aside (rows.json `waiting`, below). The
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 52 library rows and 11
+bootstrap rows, 11 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 ## Testbeds and lanes
@@ -123,7 +123,7 @@ FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library (1034) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS | 3 library, 9 bootstrap (635) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite | 4 library, 9 bootstrap (670) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -274,16 +274,16 @@ one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
 testbed has sets it aside with `waiting`:
 
-- 14 are covered by a library row (no reinstall): debian14, deepin, gentoo
-  (two runs), guix, kaos, kdelinux, mageia, neon, obarun, pika, slackware,
-  steamos, tuxedo, void-zbm.
+- 15 are covered by a library row (no reinstall): debian14, deepin, gentoo
+  (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, obarun, pika,
+  slackware, steamos, tuxedo, void-zbm.
 - 11 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, nobara, pclinuxos,
   pearos, peppermint, puppy, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 12 wait: linuxlite, lubuntu, mocaccino, openkylin, openmandriva,
+- 11 wait: lubuntu, mocaccino, openkylin, openmandriva,
   parrot, q4os, sparky and xubuntu have their support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and

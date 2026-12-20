@@ -27,6 +27,7 @@ pub(crate) mod keyboard;
 pub mod load;
 pub mod luksfetch;
 pub mod luksheader;
+pub(crate) mod lukskeys;
 pub mod lzma;
 pub mod mdsb;
 pub mod mounts;

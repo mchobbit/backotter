@@ -171,7 +171,11 @@ Read from the code, so the protocol is built on what's there.
   under `--json` that is a `key_needed` problem until `--key-file` gives
   it.  The same for a container crypttab gives no key file that
   mkinitcpio's `encrypt` hook opens with FILES's key file (pearOS:
-  `boot.initramfs.encrypt_key`), its key a `passphrase` as before.
+  `boot.initramfs.encrypt_key`), its key a `passphrase` as before, and for
+  one whose LUKS content records a key file the dump found opening it
+  (`content.key_files`: Linux Lite's Calamares, layload.md "Keys follow
+  the original system"): luksFormat takes the temporary key, and
+  assemble's `luksAddKey` asks for the new passphrase (twice).
 - **GELI** without a key file: `geli.rs`'s `prompt` runs `sh -c` reading
   `/dev/tty` with echo off, into `RUN_DIR/keys/SRC.pass` (asked once).
   It reads `/dev/tty` itself, so a null stdin doesn't stop it.

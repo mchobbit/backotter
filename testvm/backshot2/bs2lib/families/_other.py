@@ -18,7 +18,8 @@ What all of them have in common, and why:
   SKIPPED (Haiku's tier1 is "ht1-bsd" since ht1-bsd.sh's case mode for it:
   families/haiku.py);
 - no content drift: their content recipes (UFS/FFS, HAMMER2, BFS, RedoxFS,
-  ZFS) plant through the tier 1 driver, which isn't there yet.
+  ZFS) plant through the tier 1 driver, which isn't there yet (Haiku's is,
+  but no BFS recipe yet).
 
 What the generic draws already refuse here, so no family says it again:
 resizing or aligning a partition whose filesystem or container the draws
@@ -28,8 +29,9 @@ logical partition.
 
 from .. import dumpx
 
-TIER1_BSD = ("ht1-bsd.sh, its HoltTest1 driver, takes no BackShot2 case (HT_VARIANT=bs2: the drifted "
-             "layout, the case's targets and options, content planted through the rescuer)")
+TIER1_BSD = ("ht1-bsd.sh, its HoltTest1 driver, takes no BackShot2 case of this OS (its HT_VARIANT=bs2 "
+             "case mode is Haiku's only: the drifted layout, the case's targets and options, content "
+             "planted through the rescuer)")
 TIER1_OFFLINE = ("bs2-offline.sh takes Sculpt OS only: Redox's backup (redoxfs on a raw copy), its "
                  "serial-console boot check and a RedoxFS content recipe aren't built")
 PARTITION_OPS = ("gap_before", "align", "renumber", "resize", "swap_order")

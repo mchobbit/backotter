@@ -4,10 +4,12 @@
 Revised the same day: parallel lanes, and the word runs early.
 **Status (2026-12-17):** A0, A1, the Linux lane (A2, A7, A9), Sculpt OS of
 A6 (2026-12-03), A3 for Linux, and A4-A6's families with their tier 0 are
-built ("A3-A6, built" below); A4-A6's tiers 1 and 2 and A8 are not.
-`bs2 BackShot2All` runs 73 sources at every tier (every Linux source with a
-family, ZFS, md and more than one disk too, and Sculpt OS) and 21 at tier 0
-only (the BSDs, illumos, Haiku, Redox: no tier 1 driver yet), and lists
+built ("A3-A6, built" below); A4-A6's tiers 1 and 2 (but Haiku's tier 1,
+2026-12-20) and A8 are not.
+`bs2 BackShot2All` runs 74 sources at every tier (every Linux source with a
+family, ZFS, md and more than one disk too, Sculpt OS, and haiku6 since
+2026-12-20, tiers 0 and 1: "Haiku's tier 1, built") and 20 at tier 0
+only (the BSDs, illumos, Redox: no tier 1 driver yet), and lists
 their tiers 1 and 2, 17 other sources (freebsd15-geli-ufs, A8's 2, "later"'s
 14) and tier 3 as SKIPPED: PARTIAL PASS at best.  **Nothing built
 2026-12-17 has run on the farm: it waits for Bigfoot** (the farm proofs in
@@ -219,7 +221,7 @@ as everywhere.
 | A3 | ZFS, md and multi-disk drift, shared by Linux, BSD and illumos: ashift, vdev partitions placed and sized, md metadata version and offsets, per-disk targets, member placement. Rule 3 for pool and array names (Linux sources built 2026-12-17 with the generic drift; A3's own drift not: a new GENERATOR) | 2 d |
 | A4 | BSD: rule 2 tables (gpart, newfs, bsdlabel and disklabel for OpenBSD and NetBSD, HAMMER2), tier 0 dry runs in a source guest, rule 3 (`/dev/ada0p2` in fstab, `vfs.root.mountfrom`, boot code) (families and tier 0 "plan" built 2026-12-17; tiers 1-2, dry runs and own drift not) | 4 d |
 | A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3. OmniOS's guests and OpenIndiana's, whose `oi2610` adds UEFI (an ESP nothing mounts), a boot environment with a `/var` child and the dump volume; and inactive boot environments, which come back as full copies since FO3 (openindiana.md), so a case's target must hold them (family and tier 0 "plan" built 2026-12-17; tiers 1-2 not) | 1.75 d |
-| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku's and Redox's families and tier 0 2026-12-17, their tiers 1-2 not) | 1.5 d |
+| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku's and Redox's families and tier 0 2026-12-17; Haiku's tier 1 2026-12-20, no tier 2 (BIOS); Redox's tiers 1-2 not) | 1.5 d |
 | A7 | Content recipes per filesystem | 1 d |
 | A8 | B10: tier 3 glue, a case onto the Thinkpad through backshot1. Copy the library runs' `layout.json` and repositories from mybig512 to a host | 0.75 d |
 | A9 | The `BackShot2All` word, its `plan`, SKIPPED families (naming the unbuilt piece) and PARTIAL PASS, its report | 0.5 d |
@@ -527,7 +529,7 @@ waits for Bigfoot's farm proofs** (below).
   freebsd15-geli-ufs: load refuses every case without `--key-file
   vtbd0p3:1=FILE` (its GELI key slot 1 holds a passphrase), so it stays
   SKIPPED (A4, `sources.EXCLUDE`) until a case can carry one.
-- **Tier-0-only sources** (`sources.py` "tier0", 21): a family whose `tier1`
+- **Tier-0-only sources** (`sources.py` "tier0", 21; 20 since Haiku's tier 1): a family whose `tier1`
   is None.  bs2-host makes one ready from its corpus dump (`source
   SOURCE`: `source_from_corpus()`, no boot, no preparation, generation
   `corpus:` and the dump's sha256), every host of a run holds it (`held()`),
@@ -538,7 +540,8 @@ waits for Bigfoot's farm proofs** (below).
 - **What tiers 1 and 2 need** (not built): BackShot2's case in
   testvm/holttest1d/ht1-bsd.sh (`HT_VARIANT=bs2`: the drifted layout
   written before load, the case's targets and options, content planted
-  through the rescuer), which BSD, illumos and Haiku guests run under; for
+  through the rescuer), which BSD, illumos and Haiku guests run under
+  (Haiku's built 2026-12-20: "Haiku's tier 1, built"); for
   Redox, bs2-offline.sh's Redox path (redoxfs on a raw copy, the serial
   console's boot check); then per filesystem the content recipes (UFS/FFS,
   HAMMER2, BFS, RedoxFS, ZFS), tier 0's dry runs in a booted source guest

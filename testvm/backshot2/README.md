@@ -407,10 +407,11 @@ the sweep, the steer around known findings (`fail-003`'s for Alpine and
 every upstream UEFI GRUB, which runs only while `generate.KNOWN` names it:
 fixed since GENERATOR 5), tier 0's mode (`chroot`; NixOS, Sculpt OS and the
 systems other than Linux `plan`) and tier 1's driver (`tier1`: `ht1` ht1.sh,
-`offline` bs2-offline.sh, or None: none yet, so the source runs tier 0
+`offline` bs2-offline.sh, `ht1-bsd` ht1-bsd.sh's case mode (Haiku's since
+2026-12-20), or None: none yet, so the source runs tier 0
 only).  Every OS bko-holt supports has a family since 2026-12-17 (the BSDs,
 illumos, Haiku and Redox, `_other.py`: grow_only, tier 0 `plan`, no tier 1
-driver, no content drift); a dump of an OS with none is
+driver but Haiku's, no content drift); a dump of an OS with none is
 `families.skipped()` "unplanned" (`PLANNED` is empty).  Through
 `GENERATOR` 2, Alpine's cases were byte-identical to those drawn before the
 interface (`tests/golden/alpine.json`); each family's golden is rewritten
@@ -506,15 +507,17 @@ the boots behind the pins.
 
 `docs/design/bs2-all.md` is the plan; A2, A7 and A9 (the Linux lane),
 A6's Sculpt OS, A3 for Linux and the families and tier 0 of A4-A6 (the
-BSDs, illumos, Haiku, Redox) are built (2026-12-17); their tiers 1 and 2
-(no driver: ht1-bsd.sh takes no BackShot2 case, bs2-offline.sh takes Sculpt
+BSDs, illumos, Haiku, Redox) are built (2026-12-17), and Haiku's tier 1
+(2026-12-20; no tier 2, haiku6 is BIOS); the others' tiers 1 and 2 (no
+driver: ht1-bsd.sh's case mode is Haiku's only, bs2-offline.sh takes Sculpt
 OS only) and A8 not.
 
 **Sources** (`bs2lib/sources.py`, read at run time): every guest of
 `holt/tests/corpus/index.tsv` with a `src.json`, amd64 only.  `classify()`
-says "built" (bs2 runs it: today 73, every Linux source with a family, ZFS,
-md and more than one disk too since 2026-12-17, and Sculpt OS), "tier0"
-(its family has no tier 1 driver: the BSDs, illumos, Haiku, Redox, 21
+says "built" (bs2 runs it: today 74, every Linux source with a family, ZFS,
+md and more than one disk too since 2026-12-17, Sculpt OS, and haiku6 since
+2026-12-20), "tier0"
+(its family has no tier 1 driver: the BSDs, illumos, Redox, 20
 today; bs2-host prepares it from its corpus dump, no boot, generation
 `corpus:HASH`; its lead runs its tier 0 sweep, it draws no tier 1 or 2
 case, and the word lists its tiers 1 and 2 as SKIPPED) or SKIPPED with the

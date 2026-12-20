@@ -4,7 +4,8 @@
 Desktop ISO of 2026-12-04, with Nobara's own Tessel desktop) on the A100 from
 the rescue stick. It lays out the disk the way Nobara's own installer does
 when a person picks "Erase disk" and "Encrypt system" and changes nothing
-else. Secure Boot stays off. `nobara-bootstrap-qemu.sh` rehearses the
+else. With `--fs btrfs` it makes the installer's btrfs layout instead
+("The btrfs layout" below). Secure Boot stays off. `nobara-bootstrap-qemu.sh` rehearses the
 install and BackShot1's adopt and unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_nobara_bootstrap.py`.
 
@@ -183,6 +184,216 @@ Things the installer leaves behind, and the replay therefore keeps: three
 stale BLS entries from the build host's machine-id, the stray
 initramfs-freebsd.img, `/etc/timezone` and `/etc/default/locale`.
 
+## The btrfs layout (`--fs btrfs`)
+
+Added 2026-12-20; unit-tested only (no rehearsal, no hardware run yet).
+`nobara-bootstrap.sh --fs btrfs [--swap suspend|file] SERIAL ISO KEYS_DIR HOST`
+replays what a person gets from "Erase disk" with "Encrypt system" on and
+btrfs picked in the file-system drop-down, the only other choice
+(`partition.conf:216`, `availableFileSystemTypes: ["ext4","btrfs"]`).
+Without `--fs` the script does exactly what it did before.
+
+**Sources:**
+- The ISO's own files, unsquashed on Chopin in
+  `/bkoscratch/bko-nobara-btrfs-src-20261220` (removed afterwards):
+  - `usr/share/calamares/modules/{partition,mount,fstab,services-systemd}.conf`
+  - `/etc/grub.d/10_linux`
+  - nobara-updater's `update_recovery.py`
+  - `/etc/timeshift/timeshift.json`
+- The C++ code, from Nobara's rpm-sources `baseos/calamares` at cfa8fe9f
+  (2026-12-09; spec Release 151, as on the ISO). That is the KaOS tarball
+  b005897c with the spec's tarballs and patches 0005..0025 applied in the
+  spec's order.
+- The Python modules mount, fstab, grubcfg, nobaralvm, bootloader and umount
+  from that tree are byte-identical to the ISO's (md5).
+- kpmcore-26.08.3 from download.kde.org.
+
+Line numbers below are from the patched tree.
+
+**Swap choices** (`partition.conf:74-79`): `none`, `small`, `suspend` and
+`file`. `initialSwapChoice: suspend` (`:157`). There is no
+`swapPartitionName`.
+- `--swap suspend` is the default.
+- `--swap file` is the plain, offered "Swap to file".
+- `small` (min(8 GiB, the ramp) × 1.1, capped at 10% of the disk) and
+  `none` are not implemented. They are the same code with a smaller or no
+  swap partition.
+
+**What the installer does differently from ext4:**
+- `doAutopartition` (`PartitionActions.cpp:196-207`) sets
+  `nobaraLvmFileSystem` only for ext4 and xfs. So btrfs gets no LVM, no
+  nobara_reserve and no rollback LV. It sets only
+  `nobaraGuidedStorage=true`.
+- The swap is the stock partition module's (`:177-194`, `:208-235`):
+  - The partition is made only with `small` or `suspend`, and only if the
+    space after the ESP is more than requiredStorage (32 GiB) + 600 MiB +
+    the swap.
+  - The root ends at `lastUsable − (swap/512 + 1)`, its end on 4 KiB. The
+    swap runs from there to the last usable sector.
+  - It is made with `createNewPartition`, so it is **not encrypted**. The
+    patch's exception in `PartitionLayout.cpp:341-351` would leave a
+    LinuxSwap layout entry plain too.
+- `partitionLayout` (`partition.conf:375-383`): /boot is ext4, 2 GiB, and
+  stays unencrypted (the same exception, `mountPoint == "/boot"`). `/` is
+  100% of the rest, in the chosen file system, inside LUKS
+  (`createNewEncryptedPartition`, `:354-363`).
+- `layoutApply` (`PartitionCoreModule.cpp:1039-1040`) gives the root
+  partition the GPT name `root`.
+
+**Disk:**
+
+| Partition | Size | Content | GPT name / type | Mounted at |
+|---|---|---|---|---|
+| p1 | 600 MiB at 2 MiB | FAT32, as for ext4 | `EFI` / C12A7328 | /boot/efi |
+| p2 | 2 GiB | ext4, as for ext4, unencrypted | `boot` / 0FC63DAF | /boot |
+| p3 | to the swap (or to the end) | LUKS2 (kpmcore's luksFormat, as for ext4), `luks-<UUID>`, holding btrfs | `root` / 0FC63DAF | / (`@`), /home (`@home`), and with file /swap (`@swap`) |
+| p4 | `suspend` only: the suggestion, at least | linux-swap, **unencrypted**, label `swap` | none / 0657FD6D | swap |
+
+On g3 (the same 1,000,215,216-sector disk as the A100; MemTotal
+16,639,512,576 B), `suspend` gives:
+- p3: 959,038,984 sectors.
+- p4: from sector 964,466,184, 35,748,960 sectors (18,303,467,520 B; the
+  suggestion is 18,303,463,834 B).
+
+With `file`, p3 runs to sector 1,000,215,143.
+
+**kpmcore's commands:**
+- The root: `luks2::create` (as for ext4), then `mkfs.btrfs --force
+  /dev/mapper/luks-U` (`btrfs.cpp:137-160`; no features from the layout).
+  Then the label job runs `btrfs filesystem label /dev/mapper/luks-U ""`
+  (`btrfs.cpp:207-210`; luks forwards it to the inner file system), and the
+  check job `btrfs check` (`:131-134`).
+- The swap: `mkswap DEV` (`linuxswap.cpp:78-82`), the type set by
+  `sfdisk --part-type` (`sfdiskpartitiontable.cpp:170`), then `swaplabel
+  --label swap` (`:119-123`). There is no check job.
+
+**mount** (`mount/main.py:126-157`, `:280-323`; `mount.conf:50-59`,
+`:108-120`):
+1. The btrfs is mounted whole with
+   `defaults,relatime,compress=zstd:1,discard=async,X-fstrim.notrim,x-systemd.device-timeout=0`.
+2. `btrfs subvolume create` makes `/@` and `/@home`, plus `/@swap` for a
+   swap file.
+3. It is unmounted.
+4. Each subvolume is mounted with `subvol=/@,<options>`. `/@swap` takes the
+   btrfs_swap options `defaults,relatime,discard=async,X-fstrim.notrim`.
+   The subvolumes come with `/`, so /home is mounted before /boot.
+
+The live session `swapon`s p4 (`:347-353`); the script leaves that out.
+
+**fstab module** (`fstab/main.py`):
+- **The swap file** (`:336-370`, `:396-434`, `file` only): `/swap/swapfile`
+  is made empty, `chattr +C +m` runs on the live system (no CoW, no
+  compression), 512 MiB of zeros are written, then mode 600 and `mkswap`.
+  The size is fixed and is not the RAM-based suggestion: a 512 MiB swap
+  file, not one for hibernation.
+- **fstab** (`:197-304`), in the partitions' disk order:
+  - the ESP and /boot as for ext4;
+  - one line per subvolume, named by `/dev/mapper/luks-<UUID>` (not
+    `UUID=`), with options `subvol=/@,<btrfs options>` and pass 0;
+  - p4 as `UUID=… swap swap defaults 0 0`;
+  - the swap file as `/swap/swapfile swap swap defaults 0 0`;
+  - `tmpfs /tmp` when the root's disk is an SSD. Here that disk is the
+    LUKS partition's (e.g. nvme0n1), unlike ext4's `/dev/VG/root`, so an SSD
+    does get the /tmp line.
+- **crypttab** (`:144-185`, Nobara's `:176-178`): the padded line
+  `luks-U UUID=U none luks,discard,x-initrd.attach`. Nothing rewrites it
+  (nobaralvm's rewrite is LVM-only).
+
+**The other jobs:**
+- **luksbootkeyfile:** /boot is unencrypted, so it skips
+  (`LuksBootKeyFileJob.cpp:286-291`). There is no `/crypto_keyfile.bin` and
+  no key slot of its own.
+- **dracutlukscfg** (`DracutLuksCfgJob.cpp:25-36`, `:126-157`): the root is
+  LUKS, so it writes `/etc/dracut.conf.d/calamares-luks.conf` with the
+  header and `install_items+=" /etc/crypttab "`. It has no swap line, since
+  p4 isn't LUKS.
+- **nobaralvm** (`nobaralvm/main.py:44-46`, `:134-184`):
+  - create: does nothing.
+  - configure: writes only `offline.json`, `storage.json` (`{"fs": "btrfs"}`)
+    and `GRUB_DEFAULT=saved`.
+  - No `lvmdevices`, no 90-nobara-lvm.conf, no crypttab rewrite.
+  - fstrim.timer is still enabled by services-systemd. The btrfs lines
+    carry `X-fstrim.notrim` and use discard=async.
+- **grubcfg** (`grubcfg/main.py:164`, `:178-196`, `:224-240`, `:294-295`):
+  - `GRUB_CMDLINE_LINUX_DEFAULT='quiet rhgb rd.luks.uuid=U rd.luks.options=U=discard,x-initrd.attach splash resume=UUID=<p4>'`.
+    The swap file gets no `resume=`: the fstab module's swap entry isn't in
+    globalstorage.
+  - No `GRUB_ENABLE_CRYPTODISK`: /boot is a separate unencrypted partition.
+  - The key order is the same as for ext4.
+- **grub2-mkconfig:** its `10_linux` (`:69-79`, `:161-172`) adds
+  `root=UUID=<btrfs UUID> ro rootflags=subvol=@` to `/etc/kernel/cmdline`
+  and the BLS options. The script checks that the kernel's entry has
+  `root=UUID=`, `rootflags=subvol=@` and `rd.luks.uuid=`, that
+  calamares-luks.conf is there and 90-nobara-lvm.conf is not, and that there
+  is no `GRUB_ENABLE_CRYPTODISK`.
+- **Unchanged:** the bootloader (sb-shim), the shellprocess steps (the ESP
+  stub still finds /boot's fstab line), users, SSH and the leak check.
+
+**Nobara-specific, at run time, not at install:**
+- nobara-updater's recovery (`update_recovery.py:1-4`, `:25`, `:31-115`,
+  `:339`) supports "Btrfs or ext4/XFS on LVM". On btrfs it makes recovery
+  snapshots at the top level, `.nobara-updater/<job>/root`, outside `@`.
+- It refuses a snapshot while a swap file sits in the root subvolume. The
+  installer's `@swap` layout is the one it accepts.
+- Timeshift is installed, but its config has `btrfs_mode: false` and
+  `do_first_run: true`: nothing is set up.
+- No snapper. The 91nobara-rollback dracut module is LVM-only.
+
+**BackShot1:**
+- **Hands-free unlocking: no blocker.** /boot is unencrypted, GRUB asks for
+  nothing, and there is no key file.
+- bs1-luks makes it family S (dracut with GRUB-BLS): it takes
+  `rd.luks.options=U=…` off `/etc/default/grub`, `/etc/kernel/cmdline` and
+  the entries.
+- The padded crypttab line parses, already has every option the word
+  gave, and `--luks-off` restores it byte for byte. Unit tests:
+  `FamilySBtrfs` in `test_nobara_bootstrap.py`.
+- `rootflags=subvol=@`, `root=UUID=` and `resume=` are left alone.
+
+**Security note (the installer's choice, kept):** with `suspend` the swap
+partition is plaintext next to the encrypted root, so swapped pages and
+hibernation images are unencrypted.
+
+**bko-holt** (read-only check, 2026-12-20): nothing refuses this layout.
+- Dump records the subvolumes, their properties and mounts. Load recreates
+  the btrfs with its UUID and the subvolumes in ID order, mounts them with
+  fstab's options minus `x-*`, keeps the LUKS UUID (so `luks-<UUID>`
+  stays valid), and remakes p4 with its UUID and label. A btrfs-to-btrfs
+  restore keeps the NOCOW swap file through rustic-bko. grub2-mkconfig
+  then reproduces `rootflags=subvol=@`.
+- Gaps:
+  - (a) Top-level `.nobara-updater/<job>/root` snapshots (after an update)
+    are reached by no mount. Load makes them as empty snapshots of `@`
+    with no plan note (`holt/src/load/commands.rs:7528-7551`,
+    `shared.rs:571-573`).
+  - (b) The mount-option filter drops only lowercase `x-`
+    (`commands.rs:8252`). `X-fstrim.notrim` reaches `mount -o`, which
+    util-linux ignores.
+  - (c) No holt scenario covers this exact layout: btrfs fstab by
+    `/dev/mapper/luks-U` with `subvol=/@`, `@swap` with a swap file, a plain
+    swap partition beside LUKS, and LUKS sector size 4096 with btrfs.
+    `scenarios/ultramarine.rs` is the nearest.
+
+**Unverified (no run yet):**
+- The live tools' actual output (mkfs.btrfs's defaults, `btrfs check` on
+  the new file system).
+- That `chattr +m` succeeds on the live kernel's btrfs.
+- That the ISO's compiled partition module matches the patched source for
+  the swap and btrfs paths. Only the Python modules were compared.
+- The rootflags spelling (`subvol=@`, from reading 10_linux).
+- That the first boot opens the root with `rd.luks.uuid` and resumes from
+  p4.
+- The QEMU rehearsal (`nobara-bootstrap-qemu.sh`) still runs only the
+  default; it has no `--fs` pass-through yet.
+
+A g3 run would be, from the rescue (g3's disk is SATA serial
+`TTSMA259LX00914`):
+
+```
+bash $d/nobara/nobara-bootstrap.sh --fs btrfs [--swap file] TTSMA259LX00914 \
+    $d/nobara/Nobara-44-Desktop-2026-12-04.iso $d/keys g3
+```
+
 ## How the script replays the installer
 
 The script follows settings.conf's exec sequence in order:
@@ -251,7 +462,7 @@ At adopt it removes `rd.luks.options=U=...` for the adopted volumes only
 
 - `GRUB_CMDLINE_LINUX_DEFAULT` and `GRUB_CMDLINE_LINUX` in
   `/etc/default/grub`. bko-holt load reruns `grub2-mkconfig`
-  (holt/src/load/commands.rs:8549), which rewrites the entries from it.
+  (holt/src/load/commands.rs:11588-11618, `update_grub` and `remake_grub_cfg`), which rewrites the entries from it.
 - `/etc/kernel/cmdline`.
 - the `options` lines of `/boot/loader/entries/*.conf`.
 - `kernelopts` in `/boot/grub2/grubenv`, if present (padded back to its

@@ -55,6 +55,11 @@ def app():
         qInstallMessageHandler(handler)
         sys.excepthook = _slot_error
         print("harness: " + qtcompat.describe(), file=sys.stderr)
+        # As main() does: a missing Theme font said and mapped to a
+        # fallback, so the shots draw what the stick would (fonts.py;
+        # test_dialogs.Fonts fails when they are missing).
+        from bko_rescue_gui import fonts
+        fonts.apply()
     return _app
 
 

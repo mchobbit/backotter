@@ -101,6 +101,11 @@ bug to explain.  The shots land in
 `$WORK/shots` with an `index.html`; copy them to
 `~/backotter-work/rescue-gui-shots/STAMP/` on the Mac to look at, then
 delete `$WORK`.  There are no pixel goldens: fonts differ by host.
+Theme.qml's fonts (Noto Sans, Noto Sans Mono) must be installed where the
+tests run: without them every glyph may be a box, so `test_dialogs.Fonts`
+fails.  The program itself, missing one, says so once on stderr and maps
+it to a fallback (`bko_rescue_gui/fonts.py`: DejaVu Sans and DejaVu Sans
+Mono first).
 
 The two halves together: `rescue-gui/flow-test.sh [HOST] [STEP ...]`
 from the repo's top on the Mac builds bko-rescue from this tree on HOST

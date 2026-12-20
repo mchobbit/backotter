@@ -572,7 +572,14 @@ Every pair passes WCAG AA for its text size.
 
 - **Fonts**: Noto Sans (fonts-noto-core; Latin, Greek and Cyrillic, all
   `Clean` lets through), DejaVu Sans as the fallback; Noto Sans Mono,
-  then DejaVu Sans Mono.  Body 15 px at 768 rows, titles 22 px.
+  then DejaVu Sans Mono.  Body 15 px at 768 rows, titles 22 px.  At
+  startup, before the QML loads, the skin looks Theme.qml's families up
+  in QFontDatabase (`fonts.py`); one that is missing gets one warning on
+  stderr and a QFont substitution to its fallback (DejaVu, then
+  Liberation, then GNU FreeFont, then the platform's general or fixed
+  font, then any fixed-pitch family for the mono, then the first family
+  there is), since without it every glyph can be a box with every test
+  passing.  `test_dialogs.Fonts` fails where the tests run without them.
 - **Monospace where the TUI lines things up with spaces**: list items,
   Cycle labels, Review rows, the view, and any paragraph of `text` whose
   lines hold a run of three spaces after a character, or two after one

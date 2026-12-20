@@ -85,6 +85,10 @@ def main(argv=None):
         return 1
     app = QGuiApplication(sys.argv[:1])
     app.setApplicationName("bko-rescue-gui")
+    # Theme's fonts, before the QML: a missing one said once, and mapped
+    # to one that is there rather than drawn as boxes (fonts.py).
+    from . import fonts
+    fonts.apply()
     child = Child(rescue, o.args, debug=o.debug)
     hooks = Hooks(reboot=lambda: app.exit(EXIT_REBOOT),
                   text_console=lambda: app.exit(EXIT_TEXT_CONSOLE),

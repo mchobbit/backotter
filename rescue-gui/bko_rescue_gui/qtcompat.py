@@ -19,6 +19,9 @@ What differs between the two, and what this module does about it:
 - QImage.constBits() is a sized memoryview in PySide6 and a sip.voidptr
   without a size in PyQt6: `image_bytes()` gives bytes from either.
 - QQuickItem.boundingRect() is missing in PyQt6: use width() and height().
+- QFontDatabase's families(), systemFont() and isFixedPitch() and
+  QFont.insertSubstitution() (fonts.py) are static in both;
+  QFontMetrics.inFontUcs4() takes an int in both.
 - QTest (tests only) is loaded on first use, so the stick's runtime
   needs no QtTest library.
 - The rest is the same in both for what the skin uses: Qt 6's scoped
@@ -60,7 +63,7 @@ if BINDING == "pyside6":
     from PySide6.QtCore import (  # noqa: F401
         Property, QEvent, QObject, QPointF, QProcess, QProcessEnvironment, Qt, QTimer,
         Signal, Slot, qInstallMessageHandler, qVersion)
-    from PySide6.QtGui import QGuiApplication, QImage, QKeyEvent, qRgb  # noqa: F401
+    from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QFontMetrics, QGuiApplication, QImage, QKeyEvent, qRgb  # noqa: F401
     from PySide6.QtQml import QJSEngine, QJSValue, QQmlApplicationEngine  # noqa: F401
     from PySide6.QtQuick import QQuickItem, QQuickWindow  # noqa: F401
     BINDING_VERSION = _pkg.__version__
@@ -72,7 +75,7 @@ else:
     from PyQt6.QtCore import pyqtProperty as Property  # noqa: F401
     from PyQt6.QtCore import pyqtSignal as Signal  # noqa: F401
     from PyQt6.QtCore import pyqtSlot as Slot  # noqa: F401
-    from PyQt6.QtGui import QGuiApplication, QImage, QKeyEvent, qRgb  # noqa: F401
+    from PyQt6.QtGui import QFont, QFontDatabase, QFontInfo, QFontMetrics, QGuiApplication, QImage, QKeyEvent, qRgb  # noqa: F401
     from PyQt6.QtQml import QJSEngine, QJSValue, QQmlApplicationEngine  # noqa: F401
     from PyQt6.QtQuick import QQuickItem, QQuickWindow  # noqa: F401
     BINDING_VERSION = PYQT_VERSION_STR

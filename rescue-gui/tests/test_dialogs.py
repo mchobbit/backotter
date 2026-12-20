@@ -121,6 +121,105 @@ class Binding(unittest.TestCase):
         self.assertIn("ZeroDivisionError", r.stderr)
 
 
+class Fonts(unittest.TestCase):
+    """fonts.py: Theme.qml's families installed where the tests run (an
+    image or host without them fails here, not only in the look of the
+    shots), and the fallback when one is missing, on faked font lists."""
+
+    WANT = {"sans": "Noto Sans", "mono": "Noto Sans Mono"}
+
+    def test_the_theme_fonts_are_installed(self):
+        from bko_rescue_gui import fonts
+        harness.app()
+        found = fonts.installed()
+        want = fonts.theme_families()
+        self.assertEqual(want, self.WANT, "Theme.qml's families changed: update ui.md's \"Fonts\" and this test")
+        subs, warning = fonts.choose(want, *found)
+        families = found[0]
+        self.assertIsNone(warning, "%s (Qt sees %d families: %s)" % (warning, len(families), sorted(families)[:20]))
+
+    def test_all_there_no_warning(self):
+        from bko_rescue_gui import fonts
+        self.assertEqual(fonts.choose(self.WANT, ["DejaVu Sans", "Noto Sans [GOOG]", "noto sans mono"]), ({}, None))
+
+    def test_missing_falls_back_to_dejavu(self):
+        from bko_rescue_gui import fonts
+        subs, warning = fonts.choose(self.WANT, ["Liberation Mono", "DejaVu Sans Mono", "DejaVu Sans", "Liberation Sans"])
+        self.assertEqual(subs, {"Noto Sans": "DejaVu Sans", "Noto Sans Mono": "DejaVu Sans Mono"})
+        self.assertEqual(warning.count("\n"), 0)
+        self.assertTrue(warning.startswith("bko-rescue-gui: warning: missing fonts 'Noto Sans' (using 'DejaVu Sans'), "
+                                           "'Noto Sans Mono' (using 'DejaVu Sans Mono')"), warning)
+
+    def test_one_missing_one_said(self):
+        from bko_rescue_gui import fonts
+        subs, warning = fonts.choose(self.WANT, ["Noto Sans", "Liberation Mono [1ASC]"])
+        self.assertEqual(subs, {"Noto Sans Mono": "Liberation Mono [1ASC]"})
+        self.assertIn("missing font 'Noto Sans Mono' (using 'Liberation Mono [1ASC]')", warning)
+        self.assertNotIn("'Noto Sans' ", warning)
+
+    def test_then_the_system_fonts_then_fixed_pitch_then_the_first(self):
+        from bko_rescue_gui import fonts
+        fams = ["Zebra", "Courier 10 Pitch", "Helvetica", "Mono X"]
+        subs, _ = fonts.choose(self.WANT, fams, {"sans": "Helvetica", "mono": "Gone Mono"},
+                               lambda f: f in ("Courier 10 Pitch", "Mono X"))
+        self.assertEqual(subs, {"Noto Sans": "Helvetica", "Noto Sans Mono": "Courier 10 Pitch"})
+        subs, _ = fonts.choose(self.WANT, ["Zebra", "Ant"], {}, lambda f: False)
+        self.assertEqual(subs, {"Noto Sans": "Zebra", "Noto Sans Mono": "Zebra"})
+
+    def test_no_fonts_at_all_says_boxes(self):
+        # fontconfig with no fonts still lists its aliases; none draws.
+        from bko_rescue_gui import fonts
+        for fams in ([], ["Monospace", "Sans Serif", "Serif"]):
+            subs, warning = fonts.choose(self.WANT, fams, {"sans": "Sans Serif", "mono": "Monospace"},
+                                         lambda f: True, lambda f: False)
+            self.assertEqual(subs, {})
+            self.assertIn("missing fonts 'Noto Sans', 'Noto Sans Mono': no installed font draws text, "
+                          "so every glyph will be a box", warning)
+
+    def test_listed_but_unusable_is_missing(self):
+        from bko_rescue_gui import fonts
+        subs, _ = fonts.choose(self.WANT, ["Noto Sans", "Noto Sans Mono", "DejaVu Sans", "Sans Serif"], {},
+                               None, lambda f: f in ("Noto Sans Mono", "DejaVu Sans"))
+        self.assertEqual(subs, {"Noto Sans": "DejaVu Sans"})
+
+    def test_apply_maps_and_warns_once(self):
+        # apply() with a faked database: the substitution reaches Qt's
+        # table and the warning is one line on the stream given.
+        from unittest import mock
+        from bko_rescue_gui import fonts
+        from bko_rescue_gui.qtcompat import QFont
+        harness.app()
+        fake = (["DejaVu Sans", "DejaVu Sans Mono"], {"sans": "DejaVu Sans", "mono": "DejaVu Sans Mono"},
+                lambda f: False, lambda f: True)
+        err = io.StringIO()
+        for want in self.WANT.values():
+            # Back as harness.app()'s apply() left them, after.
+            self.addCleanup(QFont.insertSubstitutions, want, QFont.substitutes(want))
+            self.addCleanup(QFont.removeSubstitutions, want)
+            QFont.removeSubstitutions(want)
+        with mock.patch.object(fonts, "installed", return_value=fake):
+            fonts.apply(err)
+        self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
+        self.assertIn("'Noto Sans' (using 'DejaVu Sans')", err.getvalue())
+        # (Qt keeps its table in lower case.)
+        self.assertEqual(QFont.substitute("Noto Sans Mono").casefold(), "dejavu sans mono")
+
+    def test_a_substitution_is_what_qt_draws_with(self):
+        # The mechanism apply() relies on, in this binding: a family that
+        # isn't there, substituted, resolves to the fallback.
+        from bko_rescue_gui import fonts
+        from bko_rescue_gui.qtcompat import QFont, QFontInfo
+        harness.app()
+        families = fonts.installed()[0]
+        there = next((f for f in fonts.FALLBACKS["sans"] if f in families), None)
+        if there is None:
+            self.skipTest("none of %s installed" % (fonts.FALLBACKS["sans"],))
+        gone = "Bko No Such Sans"
+        self.addCleanup(QFont.removeSubstitutions, gone)
+        QFont.insertSubstitution(gone, there)
+        self.assertEqual(QFontInfo(QFont(gone, 15)).family(), there)
+
+
 class Main(unittest.TestCase):
     """main.main(), the whole program in its own process (its own
     QGuiApplication and exec()), with the fake as its child: Reboot,

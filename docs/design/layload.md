@@ -1578,6 +1578,47 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   crypttab.initramfs and `rd.luks.key=`, not FILES's file by itself), a
   `cryptkey=` on a device, or another FILES entry no `cryptkey=rootfs:`
   names; nor for a dump made before the field existed (2026-12-12).
+- A container crypttab gives no key (`none`, `-`, empty, or no line) that
+  a key file opened on the source though nothing at boot reads it
+  (Calamares's luksbootkeyfile with crypttab's `none`: Linux Lite 8.2's
+  `/crypto_keyfile.bin` in key slot 1 of each LUKS1 volume,
+  docs/design/linuxlite.md "The key file's key slot").  Which file is a
+  key of which container is known only by trying it, so dump tries
+  (`crate::lukskeys`, as root, not under --sysroot): on each LUKS device
+  no crypttab line gives a key, each candidate (`/crypto_keyfile.bin`,
+  `boot.initramfs.encrypt_key`'s file, and the key files crypttab names
+  for other containers; an absolute path in the tree, not under /dev,
+  /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic
+  link on its path) with `cryptsetup open --test-passphrase --verbose
+  --key-file=FILE DEV` (read-only: no mapping, nothing written;
+  `--disable-external-tokens` on a LUKS2 header with tokens, and a slot
+  a token holds is never a key file's).  What opened is recorded in the
+  device's content: `key_files`, each `{"key_file", "slot",
+  "iterations"}` (the slot from cryptsetup's "Key slot N unlocked.",
+  null when it doesn't say; `iterations`, LUKS1 only, that slot's PBKDF2
+  count read from the header).  No field when nothing opened, and in a
+  dump made before it existed (2026-12-20): load then adds nothing, the
+  plan exactly as before.  load (`load/lukskeys.rs`) takes the first
+  recorded file (mkinitcpio's hook file first, which then gets its
+  recorded slot and cost too) and makes the container as the hook's
+  above: the temporary key and a new passphrase (assemble's, or
+  `--key-file`'s), and `boot` adds the restored file and removes the
+  temporary key.  The slots are the source's: the key file goes back in
+  its recorded slot (`luksAddKey --key-slot=N`); made with the temporary
+  key, that key takes the highest other slot (LUKS1 7, LUKS2 31) and the
+  new passphrase the lowest other one (slot 0 for Linux Lite); made with
+  `--key-file`, its key takes the lowest other slot (`--key-slot` said to
+  luksFormat only when that isn't 0).  The key file's slot gets the
+  source's cost: LUKS1 the recorded iterations
+  (`--pbkdf-force-iterations`), LUKS2 that keyslot's KDF, memory,
+  threads and time (or PBKDF2 hash and iterations) from the header's
+  record.  The boot step first checks the restored file is a regular
+  file in the restored tree reached through no link (`readlink -f`),
+  else fails before any slot changes.  A recorded path the restore
+  doesn't bring back, a slot the LUKS version hasn't, a second file on
+  one slot, a `key_files` that isn't a list: a note each, no slot of it
+  added.  A second recorded file: a note, no slot (one key file per
+  container).
 - Volumes OpenRC's dmcrypt opens (`/etc/conf.d/dmcrypt`, the dump's
   `storage.dmcrypt`) and ugrd's containers (`config.toml`'s
   `[cryptsetup.NAME]`, `boot.initramfs.ugrd`) are crypttab's when
@@ -1587,7 +1628,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   whose key file wasn't there or isn't in the backup, and a detached
   header or loop file.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
-  path) aren't the source's slot for slot: without `--key-file`, slot 0 is
+  path, and the hook's without a recorded slot) aren't the source's slot
+  for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase at
   the source's first keyslot's cost (LUKS1: its PBKDF2 iterations), and
   slot 2 the key file at cryptsetup's default PBKDF; with `--key-file`,

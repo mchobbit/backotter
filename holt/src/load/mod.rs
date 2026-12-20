@@ -36,6 +36,7 @@ pub mod keptwipe;
 pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
+pub(crate) mod lukskeys;
 pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub mod open;

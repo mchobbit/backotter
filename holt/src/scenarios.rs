@@ -24,6 +24,7 @@ mod espcopies;
 mod gentoo_bls;
 mod gnomeos;
 mod kaos;
+mod linuxlite;
 mod mageia;
 mod obarun;
 mod openindiana;

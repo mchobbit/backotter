@@ -2494,7 +2494,7 @@ pub fn build_with(
             .collect()
     };
     let mut disks = section(&[Kind::Disk, Kind::Nbd, Kind::Ram], &|_| None);
-    let md = section(&[Kind::Md], &|d| Some(("md", md_json(sys, d))));
+    let mut md = section(&[Kind::Md], &|d| Some(("md", md_json(sys, d))));
     let mut dm = section(&[Kind::Dm], &|d| Some(("dm", dm_json(d))));
     {
         let others = dm.clone();
@@ -2950,6 +2950,15 @@ pub fn build_with(
         ),
         None => Value::Null,
     };
+    // Key files that open a LUKS container crypttab gives no key
+    // (Calamares's /crypto_keyfile.bin beside a `none`), each tried
+    // read-only and recorded with its key slot (crate::lukskeys).
+    {
+        let hook = crate::keyboard::encrypt_hook_key(sys)
+            .filter(|k| k.get("present").and_then(Value::as_bool) == Some(true))
+            .and_then(|k| k.get("file").and_then(Value::as_str).map(str::to_string));
+        crate::lukskeys::record(sys, &mut [&mut disks, &mut md, &mut dm], &crypttab, hook.as_deref());
+    }
     // OpenRC's dmcrypt (gentoo-finish.md GF6a): its entries resolved as
     // crypttab's are, each key file's presence (one on remdev='s
     // removable device, or under a key mode dmcrypt refuses, isn't looked

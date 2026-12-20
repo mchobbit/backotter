@@ -61,7 +61,12 @@
 #     nothing in an image sets, picks any entry by its path, such as
 #     other>bko-backup-serial (the QEMU tests set it in their stick copy's
 #     EFI partition grub.cfg).  The
-#     default line is a fixed 64-byte field that boot-test.py patches in place
+#     default line is a fixed 64-byte field that boot-test.py patches in place.
+#     On amd64 the menu is drawn with BackOtter's GRUB theme (stick/grub/themes/bko/,
+#     in /boot/grub/themes/bko/; docs/design/plymouth.md, "GRUB theme"), unless
+#     boot.env says bko_menu=text; entries whose console is the screen keep
+#     GRUB's video mode (under BIOS a VBE framebuffer), the others boot BIOS in
+#     VGA text
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -320,9 +325,11 @@ EOF
 # boxes reached only over the network: backotter/boot.env on this stick's
 # config partition, GRUB's 1024-byte environment block, which
 # `bko-holt stick --boot-default ID [--boot-timeout N]` writes and no image
-# has.  load_env with a variable list loads only bko_default and
-# bko_timeout, never code (checked under UEFI, Secure Boot lockdown and BIOS,
-# boot-menu.md B1).  The default is taken only when it is one of the harmless
+# has.  load_env with a variable list loads only bko_default,
+# bko_timeout and bko_menu, never code (checked under UEFI, Secure Boot
+# lockdown and BIOS, boot-menu.md B1).  bko_menu=text keeps GRUB's plain
+# text menu (GFX_CFG below; docs/design/plymouth.md OQ16), whatever the
+# default.  The default is taken only when it is one of the harmless
 # ids, the timeout only with it (BOOT_ENV_TIMEOUT if it isn't a number);
 # anything else, and GRUB waits as usual.  The harmless ids of the older
 # menus are aliases, made the same entry's path first: the menu before Other
@@ -345,7 +352,7 @@ set bko_timeout=
 set bko_leaf=
 if [ -n "$bko_pin" ]; then
     if [ -f "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" ]; then
-        load_env --skip-sig --file "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" bko_default bko_timeout
+        load_env --skip-sig --file "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" bko_default bko_timeout bko_menu
     fi
 fi
 # The older menus' paths: the same entries, now right under other>.
@@ -399,6 +406,90 @@ if [[ -n $SERIAL_CFG ]]; then
 fi
 BOOT_ENV_CFG=${BOOT_ENV_CFG//$'@SERIAL_KEYS@\n'/$SERIAL_KEYS}
 
+# BackOtter's look in GRUB (docs/design/plymouth.md, "GRUB theme"): the theme
+# stick/grub/themes/bko/, in the ISO tree's /boot/grub/themes/bko/, drawn by
+# gfxterm.  amd64 only: arm64's menu reaches its serial line only through the
+# firmware's copy of the EFI text console, which gfxterm would take it off
+# (plymouth.md OQ13).  After BOOT_ENV_CFG, so that a stick's boot.env can say
+# bko_menu=text: today's plain menu on console and serial, for a box that
+# sees GRUB only through its firmware's console redirection (a BMC, COM2;
+# OQ16).  Under Secure Boot GRUB loads no module from disk, so on EFI only
+# the signed grubx64.efi's built-in ones are used (gfxterm, gfxmenu, png,
+# efi_gop) and the only font is its memdisk's unicode.pf2, "GNU Unifont
+# Regular 16", which the bare loadfont finds first (PL1a); BIOS GRUB loads
+# vbe, png and gfxmenu from the ISO's i386-pc.  gfxmode=auto keeps the GOP's
+# mode on EFI (OVMF's 1280x800) and takes the EDID mode, else 640x480, on
+# BIOS.  gfxterm then takes console's place on the screen (both draw there),
+# and GRUB's own serial terminal (SERIAL_CFG) still gets the text menu and
+# countdown.  Every step is guarded: no theme.txt (ESP_CFG's $cmdpath
+# fallback leaves $prefix on the EFI partition), no font, or no video mode
+# (a BIOS without VBE: one error line), and the menu is plain at once.  A
+# missing or bad PNG is not silent (an error and a 10 s "Press any key" at
+# every menu level), hence the check below.  The theme is exported:
+# submenus see only exported variables, and Other Options... would be plain.
+GFX_CFG=
+theme_src=$(dirname "$0")/grub/themes/bko
+if [[ $arch == amd64 ]]; then
+    IFS= read -r -d '' GFX_CFG <<'EOF' || true
+# BackOtter's theme (docs/design/plymouth.md, "GRUB theme"); bko_menu=text in boot.env keeps the plain menu.
+if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi
+set gfxmode=auto
+if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then
+    if loadfont unicode; then
+        if terminal_output --append gfxterm; then
+            terminal_output --remove console
+            set theme=$prefix/themes/bko/theme.txt
+            export theme
+        fi
+    fi
+fi
+
+EOF
+    # Every PNG theme.txt names must be there and one GRUB's png.c reads (8-bit RGB
+    # or RGBA, not interlaced).  A "NAME_*.png" pixmap pattern is a 9-slice box: GRUB
+    # skips its missing pieces (gfxmenu/widget-box.c), but it needs the centre one,
+    # NAME_c.png, and every piece there must load.
+    python3 - "$theme_src" <<'EOF' || die "the GRUB theme $theme_src is incomplete or has a PNG GRUB can't read"
+import os, re, struct, sys
+d = sys.argv[1]
+try:
+    text = open(os.path.join(d, "theme.txt"), encoding="utf-8").read()
+except OSError as e:
+    sys.exit(f"make-img: no theme.txt: {e}")
+names = re.findall(r'"([^"]*\.png)"', text)
+if not names:
+    sys.exit("make-img: theme.txt names no PNG")
+want, bad = set(), []
+for n in names:
+    if "/" in n or n.count("*") > 1:
+        bad.append(f"{n}: not a plain file name or one NAME_*.png pattern")
+    elif "*" in n:
+        pieces = [n.replace("*", p) for p in ("nw", "n", "ne", "w", "c", "e", "sw", "s", "se")]
+        if not os.path.isfile(os.path.join(d, pieces[4])):
+            bad.append(f"{n}: no {pieces[4]}")
+        want.update(p for p in pieces if os.path.isfile(os.path.join(d, p)))
+    else:
+        want.add(n)
+for n in sorted(want):
+    try:
+        with open(os.path.join(d, n), "rb") as f:
+            head = f.read(33)
+    except OSError as e:
+        bad.append(f"{n}: {e.strerror}")
+        continue
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        bad.append(f"{n}: not a PNG")
+        continue
+    w, h, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", head[16:29])
+    if not w or not h or depth != 8 or colour not in (2, 6) or interlace:
+        bad.append(f"{n}: {w}x{h}, depth {depth}, colour type {colour}, interlace {interlace}: "
+                   "GRUB wants 8-bit RGB or RGBA, not interlaced")
+for b in bad:
+    print(f"make-img: theme: {b}", file=sys.stderr)
+sys.exit(1 if bad else 0)
+EOF
+fi
+
 # The default as a fixed field: `set default="ID"` padded with spaces after
 # the closing quote to DEFAULT_FIELD bytes, so that boot-test.py can write
 # any entry's path inside the quotes without moving the rest of the file.
@@ -427,11 +518,30 @@ stock_firmware=$(awk '
 [[ $stock_firmware != *fwsetup* ]] ||
     die "the stock menu runs fwsetup outside its \"UEFI Firmware Settings\" entry: a new ISO menu?"
 
-entry() {   # entry TITLE ID EXTRA_KERNEL_ARGS
+# entry TITLE ID EXTRA_KERNEL_ARGS GFXPAYLOAD.  GFXPAYLOAD (docs/design/plymouth.md,
+# "Kernel line per entry"): "screen" for an entry whose console is the screen (no
+# console=, no nomodeset), which keeps GRUB's video mode, so under BIOS too the kernel
+# gets GRUB's VBE framebuffer (simpledrm); "text" for every other entry, which boots
+# BIOS in VGA text as before gfxterm (vgacon; the risk Ubuntu's grub-gfxpayload-lists
+# is for stays off them) and keeps the mode under EFI.  arm64's menu has no theme:
+# keep, as before.  $bko_test_args, empty in every image, is the QEMU tests' (set in
+# their stick copy's EFI partition grub.cfg, as $bko_entry is).
+entry() {
+    local payload='set gfxpayload=keep'
+    case $4 in
+        screen) [[ " $3 " != *" console="* && " $3 " != *" nomodeset "* ]] ||
+                    die "entry $2: a screen entry with console= or nomodeset: $3" ;;
+        text)   [[ " $3 " == *" console="* || " $3 " == *" nomodeset "* ]] ||
+                    die "entry $2: a text entry with neither console= nor nomodeset: $3"
+                # shellcheck disable=SC2016  # GRUB's variable, not the shell's
+                [[ $arch == arm64 ]] ||
+                    payload='if [ "$grub_platform" = "pc" ]; then set gfxpayload=text; else set gfxpayload=keep; fi' ;;
+        *)      die "entry $2: gfxpayload ${4:-(none)}, not screen or text" ;;
+    esac
     cat <<EOF
 menuentry "$1" --id $2 {
-    set gfxpayload=keep
-    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent \$bko_media $3 ---
+    $payload
+    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent \$bko_media \$bko_test_args $3 ---
     initrd /casper/initrd
 }
 EOF
@@ -449,6 +559,8 @@ set menu_color_highlight=black/light-gray
 # The submenus run in their own context, which sees only exported variables.
 export menu_color_normal
 export menu_color_highlight
+# Extra kernel words for every entry: empty in every image; only the QEMU tests set it.
+export bko_test_args
 
 EOF
     printf '%s' "$SERIAL_CFG"
@@ -459,6 +571,7 @@ EOF
         echo
     fi
     printf '%s' "$BOOT_ENV_CFG"
+    printf '%s' "$GFX_CFG"
     # Last, so that it wins over both defaults above.
     cat <<'EOF'
 # An entry by its path, for the QEMU tests (docs/design/stick-backup-boot.md):
@@ -476,10 +589,10 @@ EOF
     # --test image their console is the serial line too (the last console=
     # is the primary one, where the console starts the run), so that
     # boot-test.py can boot them; a release image's stay on the screen.
-    top=
-    [[ $TEST != yes ]] || top="console=tty0 console=$serial,115200n8 "
-    entry "Restore this PC" bko-restore-ram "${top}toram bko.lowmem=auto bko.restore"
-    entry "Back up this PC" bko-backup-ram "${top}toram bko.lowmem=auto bko.stick-backup"
+    top='' top_gfx=screen
+    [[ $TEST != yes ]] || top="console=tty0 console=$serial,115200n8 " top_gfx=text
+    entry "Restore this PC" bko-restore-ram "${top}toram bko.lowmem=auto bko.restore" $top_gfx
+    entry "Back up this PC" bko-backup-ram "${top}toram bko.lowmem=auto bko.stick-backup" $top_gfx
     echo 'submenu "Other Options..." --id other {'
     {
         # Everything here runs from the stick, but the two run-from-RAM menus,
@@ -487,15 +600,15 @@ EOF
         # bko.lowmem (boot-menu.md: the user removed the "(low RAM)" entries,
         # 2026-12-15); the serial twins never had it (LO3).
         entry "Restore this PC (serial console $serial)" bko-restore-serial \
-            "console=tty0 console=$serial,115200n8 bko.restore"
+            "console=tty0 console=$serial,115200n8 bko.restore" text
         entry "Back up this PC (serial console $serial)" bko-backup-serial \
-            "console=tty0 console=$serial,115200n8 bko.stick-backup"
-        entry "BackOtter menu" bko-rescue ""
-        entry "BackOtter menu (safe graphics)" bko-rescue-nomodeset "nomodeset"
-        entry "BackOtter menu (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
-        entry "BackOtter menu (run from RAM)" bko-rescue-toram "toram"
+            "console=tty0 console=$serial,115200n8 bko.stick-backup" text
+        entry "BackOtter menu" bko-rescue "" screen
+        entry "BackOtter menu (safe graphics)" bko-rescue-nomodeset "nomodeset" text
+        entry "BackOtter menu (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8" text
+        entry "BackOtter menu (run from RAM)" bko-rescue-toram "toram" screen
         entry "BackOtter menu (run from RAM, serial console $serial)" bko-rescue-toram-serial \
-            "console=tty0 console=$serial,115200n8 toram"
+            "console=tty0 console=$serial,115200n8 toram" text
         cat <<'EOF'
 menuentry "Reboot" --id bko-reboot {
     reboot
@@ -871,6 +984,13 @@ declare -A files=(
     [./casper/$LAYER.manifest]=$LAYER_DIR/$LAYER.manifest
     [./casper/$LAYER.size]=$LAYER_DIR/$LAYER.size
 )
+# GFX_CFG's theme, amd64 only: theme.txt and its PNGs (checked above).
+if [[ -n $GFX_CFG ]]; then
+    for f in "$theme_src"/theme.txt "$theme_src"/*.png; do
+        [[ -f $f ]] || die "missing $f"
+        files[./boot/grub/themes/bko/${f##*/}]=$f
+    done
+fi
 for path in "${!files[@]}"; do
     awk -v p="$path" '$2 != p' "$work/md5sum.txt" >"$work/md5sum.tmp"
     echo "$(md5sum "${files[$path]}" | cut -d' ' -f1)  $path" >>"$work/md5sum.tmp"

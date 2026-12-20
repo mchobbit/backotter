@@ -1238,6 +1238,66 @@ def bash_major():
         return 0
 
 
+class GrubThemeCheck(unittest.TestCase):
+    """make-img.sh's check of the GRUB theme (docs/design/plymouth.md, "Make-img.sh's checks"):
+    every PNG theme.txt names there and one GRUB's png.c reads; a NAME_*.png pattern needs
+    NAME_c.png, and its other pieces may be missing."""
+
+    THEME = os.path.join(STICK, "grub", "themes", "bko")
+
+    @classmethod
+    def setUpClass(cls):
+        with open(MAKE_IMG) as f:
+            text = f.read()
+        (cls.script,) = re.findall(r'^    python3 - "\$theme_src" <<\'EOF\' \|\| die [^\n]*\n(.*?)^EOF\n', text, re.S | re.M)
+
+    def check(self, d):
+        return subprocess.run([sys.executable, "-", d], input=self.script, capture_output=True, text=True)
+
+    def copy(self):
+        tmp = tempfile.mkdtemp(prefix="grub-theme-")
+        self.addCleanup(shutil.rmtree, tmp)
+        d = os.path.join(tmp, "bko")
+        shutil.copytree(self.THEME, d)
+        return d
+
+    def test_the_repo_theme(self):
+        r = self.check(self.THEME)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_missing_and_bad_pngs(self):
+        import struct, zlib
+
+        def png(path, colour=6, depth=8, interlace=0):
+            ihdr = struct.pack(">IIBBBBB", 8, 32, depth, colour, 0, 0, interlace)
+            with open(path, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr
+                        + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr)))
+        d = self.copy()
+        os.remove(os.path.join(d, "select_e.png"))     # a box's piece: GRUB skips it
+        self.assertEqual(self.check(d).returncode, 0)
+        for gone in ("logo.png", "select_c.png", "scrollbar_thumb_c.png"):
+            d = self.copy()
+            os.remove(os.path.join(d, gone))
+            r = self.check(d)
+            self.assertNotEqual(r.returncode, 0, gone)
+            self.assertIn(gone, r.stderr)
+        for name, kw in (("logo.png", {"colour": 3}), ("select_w.png", {"depth": 16}),
+                         ("scrollbar_frame_c.png", {"interlace": 1})):
+            d = self.copy()
+            png(os.path.join(d, name), **kw)
+            r = self.check(d)
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn(f"{name}: 8x32", r.stderr)
+        d = self.copy()
+        with open(os.path.join(d, "logo.png"), "wb") as f:
+            f.write(b"GIF89a")
+        self.assertIn("logo.png: not a PNG", self.check(d).stderr)
+        d = self.copy()
+        os.remove(os.path.join(d, "theme.txt"))
+        self.assertIn("no theme.txt", self.check(d).stderr)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and bash_major() >= 4 and all(
     tool(c) for c in ("xorriso", "mksquashfs", "cpio", "unmkinitramfs", "mkfs.vfat", "mtype", "blkid")),
     "needs Linux's xorriso, mksquashfs, cpio, initramfs-tools, dosfstools, mtools, blkid and bash 4")
@@ -1370,7 +1430,7 @@ class MakeImgMenu(unittest.TestCase):
         self.assertEqual([ln.strip() for ln in head if ln.strip() == "terminal_input console"],
                          ["terminal_input console"] if arch == "amd64" else [])
         self.assertRegex(text, r'load_env --skip-sig --file "?\(\$bko_disk,gpt3\)/backotter/boot\.env"? '
-                               r'bko_default bko_timeout\n')
+                               r'bko_default bko_timeout bko_menu\n')
         for h in BT.HARMLESS:
             self.assertEqual(boot_env_default(head, h), h)
         for old, new in BT.BOOT_ENV_ALIASES.items():
@@ -1386,11 +1446,63 @@ class MakeImgMenu(unittest.TestCase):
         self.assertEqual(len(hook), 1, head)
         self.assertIn('set default="$bko_entry"', head[hook[0]])
         self.assertGreater(hook[0], max(n for n, ln in enumerate(head) if "load_env" in ln or "bko_default" in ln))
+        # BackOtter's GRUB theme (docs/design/plymouth.md, "GRUB theme"): amd64 only, after
+        # boot.env's read (bko_menu=text keeps the plain menu), before the tests' hook; the theme
+        # exported for the submenu.  arm64's menu stays plain.
+        stripped = [ln.strip() for ln in head]
+        gfx = [n for n, ln in enumerate(stripped) if "gfxterm" in ln or "theme" in ln or "gfxmode" in ln
+               or "vbe" in ln]
+        if arch == "amd64":
+            block = [
+                'if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi',
+                "set gfxmode=auto",
+                'if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then',
+                "if loadfont unicode; then",
+                "if terminal_output --append gfxterm; then",
+                "terminal_output --remove console",
+                "set theme=$prefix/themes/bko/theme.txt",
+                "export theme",
+                "fi", "fi", "fi"]
+            at = stripped.index(block[0])
+            self.assertEqual(stripped[at:at + len(block)], block)
+            self.assertEqual(gfx, [at, at + 1, at + 2, at + 4, at + 6, at + 7], head)
+            self.assertGreater(at, max(n for n, ln in enumerate(head) if "load_env" in ln or "bko_default" in ln))
+            self.assertGreater(hook[0], at + len(block) - 1)
+        else:
+            self.assertEqual(gfx, [], head)
+        self.assertIn("export bko_test_args", stripped)
+        self.assertNotIn("set bko_test_args", text)
+        # Every entry: $bko_test_args after $bko_media; gfxpayload kept on entries whose
+        # console is the screen, and on the others VGA text under BIOS (amd64; arm64 keeps).
+        pc_text = 'if [ "$grub_platform" = "pc" ]; then set gfxpayload=text; else set gfxpayload=keep; fi'
+        for p, i in t.items():
+            if i["linux"] is None:
+                continue
+            words = i["linux"]
+            self.assertEqual(words[words.index("$bko_media") + 1], "$bko_test_args", p)
+            text_entry = any(w.startswith("console=") or w == "nomodeset" for w in words)
+            want = pc_text if text_entry and arch == "amd64" else "set gfxpayload=keep"
+            self.assertEqual(i["body"][0], want, p)
+        screen = sorted(p for p, i in t.items() if i["linux"] and i["body"][0] == "set gfxpayload=keep")
+        if arch == "amd64":
+            self.assertEqual(screen, sorted(["other>bko-rescue", "other>bko-rescue-toram"]
+                                            + ([] if test else ["bko-restore-ram", "bko-backup-ram"])))
 
     def test_amd64_is_as_before(self):
         img, grub, md5 = self.build("amd64")
         self.assertTrue(img.startswith("backotter-live-linux-dev.") and img.endswith("-amd64.img"), img)
         self.check_menu(grub, "amd64", test=False)
+        # The GRUB theme's files, from stick/grub/themes/bko/, in the ISO tree and md5sum.txt.
+        theme = os.path.join(STICK, "grub", "themes", "bko")
+        names = sorted(n for n in os.listdir(theme) if n == "theme.txt" or n.endswith(".png"))
+        self.assertIn("theme.txt", names)
+        import hashlib
+        for n in names:
+            with open(os.path.join(theme, n), "rb") as f:
+                self.assertIn(f"{hashlib.md5(f.read()).hexdigest()}  ./boot/grub/themes/bko/{n}\n", md5)
+        r = subprocess.run(["xorriso", "-indev", self.img_path, "-find", "/boot/grub/themes/bko", "-type", "f"],
+                           capture_output=True, text=True)
+        self.assertEqual(sorted(re.findall(r"^'/boot/grub/themes/bko/([^']+)'$", r.stdout, re.M)), names, r.stdout)
         self.assertNotIn("-partition_offset 16", self.layout)
         self.assertIn("  ./boot/grub/grub.cfg\n", md5)
         self.assertNotIn("./pool/", md5)
@@ -1564,6 +1676,7 @@ class MakeImgMenu(unittest.TestCase):
         img, grub, md5 = self.build("arm64", "--test")
         self.assertTrue(img.endswith("-arm64.img"), img)
         self.check_menu(grub, "arm64", test=True)
+        self.assertNotIn("/themes/", md5)
         self.assertIn("console=tty0 console=ttyAMA0,115200n8 ---", grub)
         self.assertNotIn("ttyS0", grub)
         # Not amd64's stock firmware block (its bare grub_platform line and test); PIN_CFG's own

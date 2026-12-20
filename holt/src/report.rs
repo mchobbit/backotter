@@ -600,7 +600,7 @@ impl Ctx<'_> {
         };
         // A thin pool's own devices show the superblock of the thin LV
         // written first into the pool, and hold nothing of their own.
-        let want = |d: &Dev| want(d) && !btrfs::thin_pool_own(d);
+        let want = |d: &Dev| want(d) && !btrfs::thin_pool_own(self, d);
         let picked = pick(&want)?;
         let all: Vec<&Dev> = self.devs.iter().filter(|d| want(d)).collect();
         let top: Vec<&Dev> = all

@@ -131,21 +131,28 @@ fn copies_apart<'a>(
 
 /// Whether D is one of a thin pool's own devices (LVM's `_tdata`,
 /// `_tmeta`, `-tpool` and the visible pool LV over them, `lv_layer` in
-/// storage.dm_devices): the start of its data is a thin LV's first chunk,
-/// so it shows that LV's superblock (a btrfs as the pool's first write)
-/// without being a device of it (audit b1 rerun, U2), nor holding what
-/// an fstab or crypttab tag names (`Ctx::tag`).
-pub(super) fn thin_pool_own(d: &Dev) -> bool {
-    d.b.dm_uuid
-        .as_deref()
-        .and_then(|u| u.strip_prefix("LVM-"))
-        .and_then(|r| r.get(64..))
-        .is_some_and(|l| {
-            matches!(
-                l.trim_start_matches('-'),
-                "tdata" | "tmeta" | "tpool" | "pool"
-            )
+/// storage.dm_devices, and the raid1, mirror or cache sub-LVs under them:
+/// `crate::probe::lvm::thin_pool_own`, which load/layout.rs's
+/// `thin_pool_own` asks of a dump too): the start of its data is a thin
+/// LV's first chunk, so it shows that LV's superblock (a btrfs as the
+/// pool's first write) without being a device of it (audit b1 rerun, U2;
+/// audit D2), nor holding what an fstab or crypttab tag names
+/// (`Ctx::tag`).
+pub(super) fn thin_pool_own(ctx: &Ctx<'_>, d: &Dev) -> bool {
+    use crate::probe::lvm::LvDev;
+    let dev = |n: &str| {
+        let x = ctx.dev(n)?;
+        let rest = x.b.dm_uuid.as_deref()?.strip_prefix("LVM-")?;
+        Some(LvDev {
+            layer: rest
+                .get(64..)
+                .map(|l| l.trim_start_matches('-'))
+                .filter(|l| !l.is_empty()),
+            vg: rest.get(..32),
+            holders: x.b.holders.iter().map(String::as_str).collect(),
         })
+    };
+    crate::probe::lvm::thin_pool_own(&d.b.name, &dev)
 }
 
 /// The btrfs mounts of DEVS.
@@ -181,7 +188,7 @@ pub(super) fn btrfs_json(
 ) -> Value {
     let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
     for d in ctx.devs {
-        if d.fs_type().as_deref() == Some("btrfs") && !thin_pool_own(d) {
+        if d.fs_type().as_deref() == Some("btrfs") && !thin_pool_own(ctx, d) {
             if let Some(u) = d.fs_uuid() {
                 fss.entry(u).or_default().push(d);
             }

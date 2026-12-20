@@ -6091,9 +6091,10 @@ impl Builder<'_> {
         for sect in ["md_arrays", "dm_devices"] {
             for x in self.layout.arr(&["storage", sect]) {
                 // A thin pool's own devices (its data and metadata LVs, the
-                // pool): what a probe found on them is a thin LV's, or
-                // nothing.  lvcreate makes them (vg).
-                if super::layout::thin_pool_own(x) {
+                // pool, their raid1, mirror or cache sub-LVs): what a probe
+                // found on them is a thin LV's, or nothing.  lvcreate makes
+                // them (vg).
+                if super::layout::thin_pool_own(&self.layout.v, x) {
                     continue;
                 }
                 if let (Some(n), Some(c)) =
@@ -7905,9 +7906,10 @@ impl Builder<'_> {
                 continue;
             }
             // A thin pool's own devices (its data and metadata LVs, its
-            // -tpool, the visible pool LV) show the LV written first into
-            // the pool, and a dump from before the b1 btrfs-thin rerun's fix
-            // counted them among the devices a UUID names, so udev's link
+            // -tpool, the visible pool LV, their raid1, mirror or cache
+            // sub-LVs) show the LV written first into the pool, and a dump
+            // from before the b1 btrfs-thin rerun's fix (audit D2: the
+            // sub-LVs) counted them among the devices a UUID names, so udev's link
             // could make one fstab's pick: there is no filesystem of its
             // own to mount, and a mount of it would write into the pool's
             // data under its thin LVs.
@@ -7915,7 +7917,10 @@ impl Builder<'_> {
                 self.layout
                     .arr(&["storage", "dm_devices"])
                     .iter()
-                    .any(|x| s(x, "name").as_deref() == Some(d) && super::layout::thin_pool_own(x))
+                    .any(|x| {
+                        s(x, "name").as_deref() == Some(d)
+                            && super::layout::thin_pool_own(&self.layout.v, x)
+                    })
             };
             if !fell_back && pool_own(&src) {
                 let spec = s(e, "spec").unwrap_or_default();

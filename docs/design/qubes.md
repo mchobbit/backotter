@@ -709,6 +709,15 @@ references are to files and functions.
   (`copies_apart`: one sysfs doesn't list, mounted nowhere, with nothing
   over it or its disk, with a listed one's devid), so load makes the btrfs on its devices alone and the
   snapshot stays raw; an older dump listed it among the btrfs's devices.
+  A thin pool's own devices (its `_tdata` and `_tmeta`, its `-tpool`, the
+  visible pool LV, and the LVs of its VG only they hold: a raid1's
+  `_rimage_N` and `_rmeta_N`, a cache's `_corig`, `_cdata` and `_cmeta`,
+  which lvm2 gives no layer of their own; `probe::lvm::thin_pool_own`,
+  one rule for dump and load) show the superblock of the thin LV written
+  first into the pool: none is a btrfs's device or holds what an fstab
+  or crypttab tag names, and load drops them from an older dump's
+  storage.btrfs (audit b1 U2, D2). Load still refuses a pool on RAID or
+  cache (`thin_of`, above).
 - **Refused too** (`unread_problems`; 2026-12-02): any other thin LV, and
   any linear or striped one, that `inactive_lvs` finds in the dump, so
   nothing read it. Load made the first empty and the second

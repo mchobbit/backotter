@@ -4,8 +4,8 @@
 //! looked for first, their SHA-256s, and Qubes's boot arm.
 
 use super::{
-    MIB, QUBES_LUKS, arr, ext4_with, put, qubes_lvs, qubes_plan, qubes_plan_with, qubes_tree,
-    qubes_tree_without, run, s, set_at, set_in, warning_texts,
+    MIB, QUBES_LUKS, QUBES_VG, arr, ext4_with, put, qubes_lvs, qubes_plan, qubes_plan_with,
+    qubes_tree, qubes_tree_without, run, s, set_at, set_in, warning_texts,
 };
 use crate::json::Value;
 use crate::load::codes::{NoteCode, Notes, Problem, ProblemCode};
@@ -1977,6 +1977,280 @@ fn a_thin_pools_own_devices_are_no_btrfs_devices() {
         "{:#?}",
         b.problems
     );
+}
+
+/// LVM's raid1 sub-LVs under device-mapper device TOP, LV NAME of
+/// `qubes_tree`'s VG, as `lvcreate --type raid1 -m 1` makes them:
+/// NAME_rmeta_N and NAME_rimage_N (N 0 and 1) from dm-FIRST on, on the PV
+/// (dm-0), TOP their only holder, and no layer suffix in their dm UUIDs
+/// (lvm2's `build_dm_uuid` marks no raid image).  An image holds IMAGE,
+/// TOP's data (a raid1 image is a whole copy of it); a metadata LV zeros.
+/// The images' dm names, then the metadata LVs'.
+fn raid1_under(
+    t: &Tree,
+    top: &str,
+    name: &str,
+    first: usize,
+    image: &[u8],
+) -> (Vec<String>, Vec<String>) {
+    let (mut images, mut metas) = (Vec::new(), Vec::new());
+    for (i, (part, n)) in [("rmeta", 0), ("rimage", 0), ("rmeta", 1), ("rimage", 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let k = first + i;
+        let dm = format!("dm-{k}");
+        let lv = format!("{name}_{part}_{n}");
+        let dm_name = format!("qubes_dom0-{}", lv.replace('-', "--"));
+        let bytes = if part == "rimage" {
+            image.to_vec()
+        } else {
+            vec![0u8; 65536]
+        };
+        t.disk(&dm, &format!("253:{k}"), &bytes, 512)
+            .file(&format!("/sys/block/{dm}/dm/name"), format!("{dm_name}\n"))
+            .file(
+                &format!("/sys/block/{dm}/dm/uuid"),
+                format!("LVM-{QUBES_VG}qv{k:04}aaaabbbbccccddddeeeeffffff\n"),
+            )
+            .file(&format!("/sys/block/{dm}/slaves/dm-0"), "")
+            .file(&format!("/sys/block/dm-0/holders/{dm}"), "")
+            .file(&format!("/sys/block/{dm}/holders/{top}"), "")
+            .file(&format!("/sys/block/{top}/slaves/{dm}"), "")
+            .symlink(&format!("/dev/mapper/{dm_name}"), &format!("../{dm}"));
+        if part == "rimage" {
+            images.push(dm);
+        } else {
+            metas.push(dm);
+        }
+    }
+    (images, metas)
+}
+
+/// The strings of array X (none where it isn't one).
+fn strs(x: Option<&Value>) -> Vec<&str> {
+    x.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// The storage.dm_devices entry of device NAME in V.
+fn dm_entry<'a>(v: &'a Value, name: &str) -> &'a Value {
+    arr(v, &["storage", "dm_devices"])
+        .iter()
+        .find(|d| s(d, &["name"]) == name)
+        .unwrap_or_else(|| panic!("no {name}: {v:?}"))
+}
+
+/// audit D2: the btrfs was the first write into a thin pool whose data LV
+/// is raid1 (`lvcreate --type raid1`, then `lvconvert --type thin-pool`,
+/// as on the debian13 VM: the audit's vm/d2-*.md), so the raid1's images
+/// under the pool's _tdata (`vm-pool_tdata_rimage_0` and `_1`, the pool's
+/// own LVs, with no layer suffix in their dm UUIDs) show its superblock
+/// as the _tdata does.  They are none of its devices: the dump lists the
+/// origin and the snapshot alone, as for a linear pool, and load, given a
+/// dump from before that counted the images with the origin, leaves them
+/// out, so the plan makes the btrfs on the origin alone, never over the
+/// pool's data.  An fstab line an older dump resolved to an image is
+/// refused as one on the pool's own devices is (dump again).  (The VG's
+/// metadata here keeps vm-pool_tdata linear, so load plans the pool;
+/// version 1 refuses a raid1 pool data LV, as it did on the VM, whatever
+/// storage.btrfs says.)
+#[test]
+fn a_raid1_thin_pools_images_are_no_btrfs_devices() {
+    let (t, r, o, sn, pool) = btrfs_on_thin_origin_tree(true);
+    let img = crate::probe::btrfs::sample::image("", 0);
+    let (images, metas) = raid1_under(&t, &pool[0], "vm-pool_tdata", 61, &img);
+    let old = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+    t.file(
+        "/etc/fstab",
+        format!("{old}UUID={BTRFS_FSID} /srv btrfs defaults 0 0\n"),
+    )
+    .symlink(
+        &format!("/dev/disk/by-uuid/{BTRFS_FSID}"),
+        &format!("../../{o}"),
+    );
+    let v = run(&t, true, r);
+    // The images are in the dump as LVs of no layer, holding the btrfs.
+    for d in images.iter().chain(&metas) {
+        let x = dm_entry(&v, d);
+        assert!(
+            x.at(&["dm", "lv_layer"]).is_none_or(Value::is_null),
+            "{x:?}"
+        );
+        assert_eq!(strs(x.get("holders")), [pool[0].as_str()], "{x:?}");
+    }
+    for d in &images {
+        assert_eq!(s(dm_entry(&v, d), &["content", "type"]), "btrfs");
+    }
+    assert_eq!(btrfs_entries(&v), [o.clone(), sn.clone()], "{v:?}");
+    let i = arr(&v, &["storage", "fstab"])
+        .iter()
+        .position(|e| s(e, &["file"]) == "/srv")
+        .unwrap();
+    let e = &arr(&v, &["storage", "fstab"])[i];
+    assert_eq!(s(e, &["resolves_to"]), o, "{e:?}");
+    assert!(
+        !strs(e.at(&["ambiguous", "devices"]))
+            .iter()
+            .any(|d| images.iter().chain(&pool).any(|x| x == d)),
+        "{e:?}"
+    );
+    let v = loadable(&v);
+    btrfs_origin_plan_ok(&qubes_plan(&v), "dump");
+
+    // As the dump before D2 had it: the images with the origin.
+    let fss: Vec<Value> = arr(&v, &["storage", "btrfs"]).to_vec();
+    let at = fss
+        .iter()
+        .position(|f| s(f, &["uuid"]) == BTRFS_FSID)
+        .unwrap();
+    let mut list = fss.clone();
+    set_in(
+        &mut list[at],
+        &["devices"],
+        Value::Arr(
+            [images[0].as_str(), images[1].as_str(), o.as_str()]
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
+    );
+    let mut older = v.clone();
+    set_in(&mut older, &["storage", "btrfs"], Value::Arr(list));
+    // (Load takes the snapshot's all-raw entry out too: `btrfs_load_makes`.)
+    assert_eq!(
+        btrfs_entries(&Layout::from_json(older.clone()).unwrap().v),
+        [o.clone()]
+    );
+    btrfs_origin_plan_ok(&qubes_plan(&older), "older dump");
+
+    // An older dump whose fstab pick was an image.
+    set_in(
+        &mut older,
+        &["storage", "fstab", &i.to_string(), "resolves_to"],
+        Value::from(images[0].as_str()),
+    );
+    let p = qubes_plan(&older).problems;
+    let want = format!(
+        "fstab's /srv (UUID={BTRFS_FSID}) is on {}, one of a thin pool's own devices, which show only what was written first into the pool and hold no filesystem of their own: nothing can be mounted from it (a dump from an older bko-holt, which counted a thin pool's own devices among those a UUID names; dump again)",
+        images[0]
+    );
+    assert!(p.iter().any(|x| **x == *want), "{p:#?}");
+}
+
+/// A btrfs (fsid c0c1...cf) on `r1`, a raid1 LV of `qubes_tree`'s VG in no
+/// thin pool, its raid1 images (`raid1_under`, from dm-FIRST on) under it,
+/// mounted at /r1 and named in fstab by UUID.  The fsid, the LV's dm name
+/// and its images'.
+fn btrfs_on_raid1_lv(t: &Tree, first: usize) -> (String, String, Vec<String>) {
+    let fsid = "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf";
+    let mut img = crate::probe::btrfs::sample::image("", 0);
+    for (i, b) in img[0x10020..0x10030].iter_mut().enumerate() {
+        *b = 0xc0 + u8::try_from(i).unwrap();
+    }
+    let k = first + 4;
+    let dm = format!("dm-{k}");
+    t.disk(&dm, &format!("253:{k}"), &img, 512)
+        .file(&format!("/sys/block/{dm}/dm/name"), "qubes_dom0-r1\n")
+        .file(
+            &format!("/sys/block/{dm}/dm/uuid"),
+            format!("LVM-{QUBES_VG}qv{k:04}aaaabbbbccccddddeeeeffffff\n"),
+        )
+        .symlink("/dev/mapper/qubes_dom0-r1", &format!("../{dm}"))
+        .file(&format!("/sys/fs/btrfs/{fsid}/devices/{dm}"), "")
+        .dir("/r1");
+    let (images, _) = raid1_under(t, &dm, "r1", first, &img);
+    let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file(
+        "/etc/fstab",
+        format!("{fstab}UUID={fsid} /r1 btrfs defaults 0 0\n"),
+    )
+    .symlink(&format!("/dev/disk/by-uuid/{fsid}"), &format!("../../{dm}"))
+    .file(
+        "/proc/self/mountinfo",
+        format!("{mounts}31 26 0:53 / /r1 rw,relatime shared:6 - btrfs /dev/mapper/qubes_dom0-r1 rw,subvol=/\n"),
+    );
+    (fsid.to_string(), dm, images)
+}
+
+/// audit D2's negative case and its control: a btrfs on a raid1 LV in no
+/// thin pool (`btrfs_on_raid1_lv`), beside the raid1 thin pool of
+/// `a_raid1_thin_pools_images_are_no_btrfs_devices`, and alone beside a
+/// linear pool (the plain-raid1 control).  Neither the LV nor its images
+/// are a thin pool's own devices: the LV stays the btrfs's device in the
+/// dump, fstab's line resolves to it, and load leaves its storage.btrfs
+/// entry as the dump has it.  The entry is the same in both, the images
+/// still in it as before D2 (a raid1's images show the LV's superblock,
+/// and an LVM layer stays with what is over it, `copies_apart`: a
+/// separate matter, which load's refusal of a raid1 LV in version 1
+/// keeps from any target), and the pool's images stay out of the thin
+/// origin's entry.
+#[test]
+fn a_btrfs_on_a_raid1_lv_in_no_pool_stays_a_btrfs_device() {
+    let mut entries = Vec::new();
+    for raid_pool in [false, true] {
+        let (t, r, o, sn, pool) = btrfs_on_thin_origin_tree(raid_pool);
+        let img = crate::probe::btrfs::sample::image("", 0);
+        let pool_images = if raid_pool {
+            raid1_under(&t, &pool[0], "vm-pool_tdata", 61, &img).0
+        } else {
+            Vec::new()
+        };
+        let (fsid, lv, images) = btrfs_on_raid1_lv(&t, 70);
+        let v = run(&t, true, r);
+        assert_eq!(btrfs_entries(&v), [o.clone(), sn.clone()], "{raid_pool}");
+        let mine = |v: &Value| -> Vec<String> {
+            arr(v, &["storage", "btrfs"])
+                .iter()
+                .filter(|f| s(f, &["uuid"]) == fsid)
+                .map(|f| strs(f.get("devices")).join(" "))
+                .collect()
+        };
+        let got = mine(&v);
+        let mut want: Vec<&str> = images
+            .iter()
+            .map(String::as_str)
+            .chain([lv.as_str()])
+            .collect();
+        want.sort_unstable();
+        let mut have: Vec<&str> = got
+            .first()
+            .map(|g| g.split(' ').collect())
+            .unwrap_or_default();
+        have.sort_unstable();
+        assert!(got.len() == 1 && have == want, "{raid_pool}: {got:?}");
+        assert!(
+            !got[0]
+                .split(' ')
+                .any(|d| pool_images.iter().any(|x| x == d)),
+            "{raid_pool}: {got:?}"
+        );
+        let e = arr(&v, &["storage", "fstab"])
+            .iter()
+            .find(|e| s(e, &["file"]) == "/r1")
+            .unwrap();
+        assert_eq!(s(e, &["resolves_to"]), lv, "{raid_pool}: {e:?}");
+        for d in images.iter().chain([&lv]) {
+            assert!(
+                !crate::load::layout::thin_pool_own(&v, dm_entry(&v, d)),
+                "{raid_pool}: {d}"
+            );
+        }
+        for d in &pool_images {
+            assert!(
+                crate::load::layout::thin_pool_own(&v, dm_entry(&v, d)),
+                "{d}"
+            );
+        }
+        let taken = Layout::from_json(loadable(&v)).unwrap();
+        assert_eq!(mine(&taken.v), got, "{raid_pool}");
+        entries.push(got);
+    }
+    assert_eq!(entries[0], entries[1]);
 }
 
 /// audit b1 rerun, --reformat: the btrfs on the thin origin, mounted at

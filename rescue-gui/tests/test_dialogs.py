@@ -210,11 +210,14 @@ class Fonts(unittest.TestCase):
         from bko_rescue_gui import fonts
         from bko_rescue_gui.qtcompat import QFont, QFontInfo
         harness.app()
-        families = fonts.installed()[0]
-        there = next((f for f in fonts.FALLBACKS["sans"] if f in families), None)
-        if there is None:
-            self.skipTest("none of %s installed" % (fonts.FALLBACKS["sans"],))
+        families, _, _, usable = fonts.installed()
         gone = "Bko No Such Sans"
+        # One Qt wouldn't have picked for it anyway (asked by another
+        # unknown name: Qt caches what it resolved a name to).
+        unsubstituted = QFontInfo(QFont(gone + " Probe", 15)).family()
+        there = next((f for f in families if "[" not in f and f != unsubstituted and usable(f)), None)
+        if there is None:
+            self.skipTest("one usable family only: %s" % unsubstituted)
         self.addCleanup(QFont.removeSubstitutions, gone)
         QFont.insertSubstitution(gone, there)
         self.assertEqual(QFontInfo(QFont(gone, 15)).family(), there)

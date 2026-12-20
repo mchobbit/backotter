@@ -25,6 +25,26 @@ from bko_rescue_gui.child import Child  # noqa: E402
 
 FAKE = HERE / "fake_rescue.py"
 SAMPLES = HERE / "samples.jsonl"
+
+
+def _python3_on_path():
+    """fake_rescue.py runs by its `#!/usr/bin/env python3`, as the GUI's
+    child and as main()'s --rescue: where the PATH has no python3 (the
+    BSDs' packages give python3.12 and the like), a directory with one,
+    this Python, goes at its end, for this process and its children."""
+    if shutil.which("python3"):
+        return
+    import atexit
+    import shlex
+    d = tempfile.mkdtemp(prefix="rescue-gui-python-")
+    atexit.register(shutil.rmtree, d, True)
+    exe = Path(d) / "python3"
+    exe.write_text("#!/bin/sh\nexec %s \"$@\"\n" % shlex.quote(sys.executable), encoding="utf-8")
+    exe.chmod(0o700)
+    os.environ["PATH"] = os.pathsep.join(p for p in (os.environ.get("PATH", ""), d) if p)
+
+
+_python3_on_path()
 CANARY = "hunter2"
 
 _app = None

@@ -38,6 +38,12 @@ pub struct TargetDisk {
     pub hard_use: Vec<String>,
     pub boot_medium: bool,
     pub holds_root: bool,
+    /// The mount points of what is on it, through what's stacked on it, as
+    /// the scan of the other systems finds them (other/load.rs: softraid,
+    /// cgd, RAIDframe, GEOM, a pool's datasets): there no device numbers or
+    /// device tree say so, for `holds_mount`.  Empty on Linux, whose
+    /// `holds` reads its device tree.
+    pub mounted: Vec<String>,
 }
 
 /// A partition table's identifier as the dump writes it: the disk GUID, or
@@ -452,6 +458,7 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
             hard_use,
             boot_medium,
             holds_root,
+            mounted: Vec::new(),
         });
     }
     let pvs = host_pvs(sys, &all);
@@ -1620,19 +1627,22 @@ pub(crate) fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
 }
 
 /// Whether the mount at `MOUNT_POINT` is of something on T: one of its
-/// devices or what's stacked on them (LUKS, LVM, md), as scan reads mounts.
+/// devices or what's stacked on them (LUKS, LVM, md), as scan reads mounts;
+/// on the other systems, as their scan found it (`TargetDisk::mounted`).
 fn holds_mount(sys: &Sys, system: &System, t: &TargetDisk, mount_point: &str) -> bool {
-    system
-        .mounts
-        .iter()
-        .find(|m| m.target == mount_point)
-        .is_some_and(|m| holds(sys, system, t, m))
+    t.mounted.iter().any(|m| m == mount_point)
+        || system
+            .mounts
+            .iter()
+            .find(|m| m.target == mount_point)
+            .is_some_and(|m| holds(sys, system, t, m))
 }
 
 /// Whether the mount M is of something on T (`holds_mount`'s test).  An
 /// empty device number (the BSDs' and illumos' scans fill in none, for
 /// mounts or devices) never matches: only the names do there (RT14: every
-/// disk "held" the repository's mount, so a plan refused them all).
+/// disk "held" the repository's mount, so a plan refused them all), and
+/// what's stacked on a disk there is the scan's (`TargetDisk::mounted`).
 fn holds(sys: &Sys, system: &System, t: &TargetDisk, m: &Mount) -> bool {
     let mut names: Vec<String> = std::iter::once(t.b.name.clone())
         .chain(t.parts.iter().map(|p| p.name.clone()))
@@ -3472,6 +3482,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let system = |duid0: &str, duid2: &str| System {
             disks: vec![disk("sd0", duid0), disk("sd1", "1111111111111111"), disk("sd2", duid2)],
@@ -3579,6 +3590,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let (old, new) = (
             with("OLD-1", None),
@@ -3683,6 +3695,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let (sda, sdaa) = (disk("sda", "sda2"), disk("sdaa", "sdaa1"));
         let dm = |n: &str, dm: &str, slaves: &[&str]| BlockDev {
@@ -3775,6 +3788,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let system = System {
             disks: vec![disk("c3t0d0"), disk("c3t0d01")],
@@ -4778,6 +4792,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         assert!(partition_done(&d, &target(["root", "da\\ta \"x"])));
         // The script's name isn't compared (the script wrote it with the table).

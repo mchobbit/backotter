@@ -3119,6 +3119,21 @@ newer one on Linux).
   the mount names still holds it); Linux's numbers are never empty, so
   nothing changes there (`an_empty_device_number_holds_nothing`).  No BSD
   run passes the chooser until an image carries it.
+  Its review found the names too few: a repository on what's stacked on
+  the USB disk (OpenBSD softraid, NetBSD cgd or RAIDframe, FreeBSD ZFS on a
+  GPT or disk-id label, DragonFly's /dev/serno/ link) named no disk, so
+  that disk was offered.  Fixed: the BSD scan reads what's stacked
+  (`bioctl softraid0`, `cgdconfig -l`, `raidctl -s`, `kern.geom.conftxt`,
+  the pools' `zpool status -P` paths, devfs links), counts such a mount as
+  the disk's (in use), and records its mount points on the disk
+  (`TargetDisk::mounted`), so the backup's disk is `backup_drive` there as
+  on Linux, not `in_use`.  Refusals only; Linux's scan is unchanged
+  (other/load.rs tests: softraid, cgd and RAIDframe, a gpt-label pool,
+  serno).
+- *Console, fixed after the review:* a boot run whose console script died
+  before it wrote `ended` kept every other console on "menu busy" for good;
+  the script now leaves its pid in the mark, and a dead one ends the wait
+  (`boot_run_going`).
 - *Image, for the user (stick/freebsd):* the FreeBSD image doesn't preload
   zfs.ko, so the first ZFS command (bko-holt's plan, at Disks) loads it and
   the kernel prints `ZFS filesystem version: 5` and the pool version on its

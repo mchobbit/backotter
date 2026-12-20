@@ -1997,6 +1997,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let disks = vec![
             disk("vtbd0", vec![]),

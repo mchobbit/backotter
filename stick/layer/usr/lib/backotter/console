@@ -137,11 +137,28 @@ this_tty() { local t; t=$(tty 2>/dev/null) && echo "${t#/dev/}"; }
 
 # Whether this console starts the boot's run: asked for, the primary console,
 # and the first time in this boot (agetty restarts this script whenever it exits).
+# The script that starts it leaves its pid in the mark, for boot_run_going.
 boot_run_here() {
     boot_run_asked >/dev/null || return 1
     local p
     p=$(primary_console) && [[ $(this_tty) == "$p" ]] || return 1
-    { [[ -d /run/backotter ]] || mkdir -m 700 /run/backotter; } && mkdir -m 700 "$BOOT_MARK" 2>/dev/null
+    { [[ -d /run/backotter ]] || mkdir -m 700 /run/backotter; } && mkdir -m 700 "$BOOT_MARK" 2>/dev/null || return 1
+    { printf '%s\n' "$$" >"$BOOT_MARK/pid.new" && mv -f "$BOOT_MARK/pid.new" "$BOOT_MARK/pid"; } 2>/dev/null
+    return 0
+}
+
+# Whether the boot's run is still to end: no "ended" in its mark, and the
+# console script that started it ($BOOT_MARK/pid) is alive, or not yet known
+# (the primary console hasn't made the mark yet).  One whose script died
+# before it wrote "ended" (hung up or killed; boot_run_here never starts it
+# again) is over: the other consoles would wait for it for good.
+boot_run_going() {
+    local pid=
+    [[ ! -e $BOOT_MARK/ended ]] || return 1
+    [[ -e $BOOT_MARK/pid ]] || return 0
+    read -r pid 2>/dev/null <"$BOOT_MARK/pid"
+    [[ $pid =~ ^[0-9]+$ ]] || return 0
+    kill -0 "$pid" 2>/dev/null
 }
 
 # run_backup [boot]: bko-stick-backup in the foreground on this tty (it reads
@@ -314,9 +331,11 @@ show_status() {
         echo
         if [[ -e $BOOT_MARK/ended ]]; then
             echo "The ${what%-any} started at boot on $p has ended; its result is there."
-        else
+        elif boot_run_going; then
             echo "The ${what%-any} is running on $p."
             said=yes
+        else
+            echo "The ${what%-any} started at boot on $p stopped before its end."
         fi
     fi
     # One started from a menu (item 5 or 6) on another console, or a shell.
@@ -438,10 +457,11 @@ console_setup() {
 }
 
 # Whether a backup or restore runs on another console: the boot's (asked for,
-# not on this console, not ended) or one a menu or shell started there.
+# not on this console, still to end: boot_run_going) or one a menu or shell
+# started there.
 stick_busy_elsewhere() {
     local p
-    if boot_run_asked >/dev/null && p=$(primary_console) && [[ $(this_tty) != "$p" && ! -e $BOOT_MARK/ended ]]; then
+    if boot_run_asked >/dev/null && p=$(primary_console) && [[ $(this_tty) != "$p" ]] && boot_run_going; then
         return 0
     fi
     stick_run_going

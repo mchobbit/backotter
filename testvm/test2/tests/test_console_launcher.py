@@ -278,6 +278,33 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertEqual(log, ["backup", "restore any"], r.stdout + r.stderr)
         self.assertNotIn("dry run", r.stdout)
 
+    def test_a_boot_run_whose_console_died_keeps_no_other_console_waiting(self):
+        # RT14 review: the boot's run on the primary console ends with "ended" in its mark; one
+        # whose script died first (hung up, killed: boot_run_here never starts it again) is over
+        # by its pid, and the other consoles start bko-rescue.  Not yet made: still to come.
+        lib = self.lib()
+        mark = os.path.join(lib.dir, "boot-backup")
+        # The console's own stick_busy_elsewhere (sourced again, over the stubs').
+        pre = (f'BKO_CONSOLE_LIB=1 . "$SELF"\nBOOT_MARK="{mark}"\nboot_run_asked() {{ echo backup; }}\n'
+               'primary_console() { echo ttyS0; }\nthis_tty() { echo tty1; }\nstick_run_going() { return 1; }\n'
+               'busy() { if stick_busy_elsewhere; then echo busy; else echo free; fi; }\n')
+        r, _ = lib.run(pre + 'busy')
+        self.assertEqual(r.stdout, "busy\n", r.stderr)
+        # The primary console's script made the mark and is alive (this shell stands for it).
+        r, _ = lib.run(pre + 'mkdir "$BOOT_MARK" && echo $$ >"$BOOT_MARK/pid"\nbusy')
+        self.assertEqual(r.stdout, "busy\n", r.stderr)
+        # It died before it wrote "ended".
+        r, _ = lib.run(pre + 'sh -c "exit 0" & wait $!\necho $! >"$BOOT_MARK/pid"\nbusy\n'
+                       'show_status 2>/dev/null | grep "started at boot"')
+        self.assertEqual(r.stdout, "free\nThe backup started at boot on ttyS0 stopped before its end.\n",
+                         r.stderr)
+        # Ended: whatever its pid.
+        r, _ = lib.run(pre + 'echo $$ >"$BOOT_MARK/pid"; : >"$BOOT_MARK/ended"\nbusy')
+        self.assertEqual(r.stdout, "free\n", r.stderr)
+        # boot_run_here (its mkdir under /run, not run here) leaves its script's pid there.
+        with open(LINUX) as f:
+            self.assertIn("printf '%s\\n' \"$$\" >\"$BOOT_MARK/pid.new\"", f.read())
+
     def test_each_console_has_its_own_folder_for_the_scans_mounts(self):
         lib = self.lib()
         for tty, want in (("tty1", "/run/bko-store/tty1"), ("ttyS0", "/run/bko-store/ttyS0"),

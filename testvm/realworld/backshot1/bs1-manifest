@@ -617,6 +617,55 @@ PEAROS_REMADE = ["usr/local/bin/post_setup"]
 PEAROS_EXPECTED = ["home/*/.npm/_logs/*-debug-0.log"]
 PEAROS_BY_WRITER = {"etc/systemd/system/multi-user.target.wants/reflector.service": ["etc/pacman.d/mirrorlist"]}
 
+# openKylin 3.0 SP1 (docs/design/openkylin-custom.md; an ostree baseline with
+# kylin's ostree/pkgs/system-ovl.conf and the default deployment's overlay
+# directory ostree/pkgs/ovl-C.N).  Its initramfs mounts /etc, /usr and
+# /var/lib as overlays whose upper is that directory's etc-ovl/etc-tmpupper,
+# usr-ovl/usr-tmpupper and var-ovl/var-tmpupper/lib (system-ovl.conf's
+# [Overlay]), and fstab binds /root and /home from the btrfs /data.  So the
+# default deployment's /etc and /var/lib uppers are matched as etc/ and
+# var/ (as its etc/ is), and data/root and data/home as root/ and home/;
+# the usr upper, the lower layers and the rollback deployment's overlay
+# directory get no exceptions.  The overlays' work/work dirs are the
+# kernel's own scratch, emptied at every mount (OPENKYLIN_WORK: a whiteout
+# left there, or one made there, is no file of the system's).  Measured on
+# the A100 (BackShot1 openkylin-3.0-20261220-183353: the original's boot
+# 19:05:37, the restored one's 19:53:29, and a plain reboot of the restored
+# system at 19:58:42 that wrote them all again), each by its writer:
+# - written again at every boot with the same bytes (OPENKYLIN_REMADE):
+#   ostree-maintain's system-ovl.conf ("Setting system-ovl.conf config" at
+#   its start), kaiming-system-dbus's browsers.conf at its start, and its
+#   repository summary and package list when its curl reaches the
+#   repository; ukui-bluetooth's conf, dconf's local database, the dnsmasq
+#   resolv.conf NetworkManager writes, kylin-os-manager's
+#   size_exception_files.conf (every 10 min: 19:25:41 before, 19:35:41,
+#   during the backup, after), and the file "invaild path" some kylin
+#   service writes into / (the deployment's own directory).
+# - symlinks made again with the same target (OPENKYLIN_LINKS):
+#   kare-base-config-copy.service's kare-copy-config.sh runs "ln -sfn" for
+#   every entry of /usr/lib/cups and /usr/share/cups into
+#   /opt/system/lib/cups and /opt/system/resource/cups (cupsd's ServerBin
+#   and DataDir) at every boot, before cups.service.
+# - other bytes, same type, mode and owner (OPENKYLIN_CHANGED): kaiming's
+#   last_deferred_cleanup_boot_id (the boot's ID), kysdk-conf2's user.db,
+#   the power manager's conf, the biometric service's log in /.log, and
+#   ukui-audio-service's day log under /root/.log (added on another day:
+#   OPENKYLIN_ADDED).
+OPENKYLIN_SOURCE = "ostree/pkgs/system-ovl.conf"
+OPENKYLIN_UPPERS = {"etc-ovl/etc-tmpupper": "etc", "var-ovl/var-tmpupper": "var"}
+OPENKYLIN_BINDS = {"data/root": "root", "data/home": "home"}
+OPENKYLIN_WORK = ["etc-ovl/etc-work/work/#*", "usr-ovl/usr-work/work/#*", "var-ovl/var-work/lib/work/#*"]
+OPENKYLIN_REMADE = ["ostree/pkgs/system-ovl.conf", "var/opt/kaiming-tools/config/browsers.conf", "var/opt/kaiming/packages",
+                    "var/opt/kaiming/summary_kaiming-repo.json", "etc/bluetooth/ukui-bluetooth.conf", "etc/dconf/db/local",
+                    "etc/resolv.dnsmasq.conf", "etc/kylin-os-manager/size_exception_files.conf"]
+OPENKYLIN_LINKS = ["var/opt/system/lib/cups/*", "var/opt/system/resource/cups/*"]
+OPENKYLIN_CHANGED = ["var/opt/kaiming/info/last_deferred_cleanup_boot_id", "etc/kylin-config/user.db", "etc/power/power-manager.conf",
+                     "root/.log/ukui-volume-control/log/*_audio-service.log"]
+OPENKYLIN_ADDED = ["root/.log/ukui-volume-control/log/*_audio-service.log"]
+# In the default deployment's own directory (its /), from it.
+OPENKYLIN_DEPLOY_REMADE = ["invaild path"]
+OPENKYLIN_DEPLOY_CHANGED = [".log/ukui-biometric-uniauth.log"]
+
 # TrueNAS Community Edition 25.10 (docs/design/truenas.md; a baseline with
 # the middleware's client and its configuration database).  Its middleware
 # writes part of /etc from that database at every boot, whether it changed
@@ -957,6 +1006,57 @@ def runit_ok(label, rel, old, new):
     if label == "changed":
         return bool(match(RUNIT_CHANGED)) and tn_changed_ok(rel, old[rel], new[rel], RUNIT_CHANGED)
     return label == "added" and bool(match(RUNIT_ADDED)) and stat.S_ISREG(int(new[rel][0], 8))
+
+
+def openkylin_system(rows, default):
+    """An openKylin baseline's {"dep": its default deployment, "ovl": that
+    deployment's overlay directory}, or None (OPENKYLIN_SOURCE)."""
+    if not default or default == "-" or OPENKYLIN_SOURCE not in rows:
+        return None
+    ovl = f"ostree/pkgs/ovl-{os.path.basename(default)}"
+    if ovl not in rows or not stat.S_ISDIR(int(rows[ovl][0], 8)):
+        return None
+    return {"dep": default, "ovl": ovl}
+
+
+def openkylin_logical(rel, okylin):
+    """REL as openKylin's running system names it: the default deployment's
+    /etc and /var/lib uppers as etc/ and var/, data/root and data/home as
+    root/ and home/; else REL itself."""
+    tops = [(f"{okylin['ovl']}/{up}", to) for up, to in OPENKYLIN_UPPERS.items()] + list(OPENKYLIN_BINDS.items())
+    for top, to in tops:
+        if rel == top or rel.startswith(top + "/"):
+            return to + rel[len(top):]
+    return rel
+
+
+def openkylin_ok(label, rel, old, new, okylin, store):
+    """Whether REL's difference is openKylin's boot churn (OPENKYLIN_*,
+    above): its overlays' scratch, a mapped path's difference that the
+    lists for every system expect, or one of openKylin's own."""
+    if label in ("missing", "added") and any(fnmatch.fnmatch(rel, f"{okylin['ovl']}/{w}") for w in OPENKYLIN_WORK):
+        return True
+    lrel = openkylin_logical(rel, okylin)
+    mapped = lrel != rel
+    if mapped and expected(lrel, store, okylin["dep"], label == "added"):
+        return True
+    dep = okylin["dep"] + "/"
+    drel = rel[len(dep):] if rel.startswith(dep) else None
+    if label == "changed":
+        a, b = old[rel], new[rel]
+        if mapped and same(lrel, a, b, store, okylin["dep"]):
+            return True
+        if (any(fnmatch.fnmatch(lrel, pat) for pat in OPENKYLIN_REMADE)
+                or (drel is not None and drel in OPENKYLIN_DEPLOY_REMADE)):
+            return a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b, flags=False)
+        if any(fnmatch.fnmatch(lrel, pat) for pat in OPENKYLIN_LINKS):
+            return stat.S_ISLNK(int(a[0], 8)) and a[:4] + a[5:6] == b[:4] + b[5:6]
+        if (any(fnmatch.fnmatch(lrel, pat) for pat in OPENKYLIN_CHANGED)
+                or (drel is not None and drel in OPENKYLIN_DEPLOY_CHANGED)):
+            return a[:3] == b[:3] and links_same(a, b, flags=False)
+    if label == "added" and any(fnmatch.fnmatch(lrel, pat) for pat in OPENKYLIN_ADDED):
+        return stat.S_ISREG(int(new[rel][0], 8))
+    return False
 
 
 def solus_lacks(rows):
@@ -3753,6 +3853,14 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     bsd, bsd_remade = freebsd_lists(old)
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
+    okylin = openkylin_system(old, odef)
+    if okylin:
+        print(f"openKylin: the default deployment's overlay uppers ({' '.join(okylin['ovl'] + '/' + u for u in OPENKYLIN_UPPERS)}) "
+              f"matched as etc/ and var/, {' and '.join(OPENKYLIN_BINDS)} as {' and '.join(t + '/' for t in OPENKYLIN_BINDS.values())}; "
+              f"the overlays' work dirs' scratch expected; written again at each boot with the same bytes: {' '.join(OPENKYLIN_REMADE)} "
+              f"and, in the deployment's /, {' '.join(repr(p) for p in OPENKYLIN_DEPLOY_REMADE)}; symlinks made again with the same "
+              f"target: {' '.join(OPENKYLIN_LINKS)}; other bytes, same mode and owner: {' '.join(OPENKYLIN_CHANGED)} and, in the "
+              f"deployment's /, {' '.join(OPENKYLIN_DEPLOY_CHANGED)}; added: {' '.join(OPENKYLIN_ADDED)}")
     pup = puppy_uppers(old)
     pup_expected, pup_added = (puppy_rules(pup), PUPPY_ADDED) if pup else ([], [])
     if pup:
@@ -3814,6 +3922,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
         unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
+                       and not (okylin and openkylin_ok(label, p, old, new, okylin, store))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
                        and p not in snapper

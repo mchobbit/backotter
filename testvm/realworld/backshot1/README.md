@@ -712,6 +712,25 @@ in each; section 8.2 of openkylin-custom.md):
   (`kylin_backup_hinted`); before the dump, `check_coverage` names it and
   passes over it.  `/data` isn't in the physical root: the tree makes that
   mount point and takes it away again (`ostree_mount_points`, `drop_tree`).
+- **The manifest** (`bs1-manifest`'s `OPENKYLIN_*`, on a baseline with
+  `ostree/pkgs/system-ovl.conf` and the default deployment's
+  `ostree/pkgs/ovl-C.N`): the initramfs mounts `/etc`, `/usr` and
+  `/var/lib` as overlays whose uppers are that directory's
+  `etc-ovl/etc-tmpupper`, `usr-ovl/usr-tmpupper` and
+  `var-ovl/var-tmpupper/lib`.  The `/etc` and `/var/lib` uppers are
+  matched as `etc/` and `var/`, `data/root` and `data/home` as `root/` and
+  `home/`; the overlays' `work/work` scratch (emptied at every mount) is
+  expected.  The usr upper, the lower layers and the rollback deployment's
+  `ovl-C.N` get no exceptions.  openKylin's own boot writes (each seen
+  again at a plain reboot of the restored system): the same bytes again
+  for ostree-maintain's `system-ovl.conf`, kaiming's `browsers.conf`,
+  package list and repository summary, four `/etc` files and `/invaild
+  path`; `kare-copy-config.sh`'s `ln -sfn` cups links in
+  `/opt/system/{lib,resource}/cups` with the same target; other bytes
+  (same mode and owner) in kaiming's `last_deferred_cleanup_boot_id`, two
+  `/etc` files and two logs.  Run `openkylin-3.0-20261220-183353` (custom
+  layout, the A100): 227 changed, 48 added and 5 missing paths, all of them
+  that boot's or written by the live system during the backup.
 
 Two layouts, two rows of `bs1-all/rows.json`, both by
 `openkylin-bootstrap.sh` on the a100 lane, steps mode:
@@ -3822,6 +3841,9 @@ On Linux Lite (a baseline with `etc/llver`; `LINUXLITE_REMADE`, user,
 at every boot, and the hicolor `256x256/apps/ubuntu-logo-icon.png` link,
 which `etc/cron.hourly/logo` removes and links again; a new mtime only, the
 same bytes or target, mode and owner.
+On openKylin, its overlay uppers are matched as `/etc` and `/var/lib`, and
+its own boot writes have their lists (`OPENKYLIN_*`; "openKylin 3.0 SP1"
+above).
 Some of the ESP is held to its bytes although the rest of it may change
 (`KEPT`): on AnduinOS (a baseline with `EFI/AnduinOS/shimx64.efi`) shim,
 MokManager and the GRUB signed with the machine's own MOK, in

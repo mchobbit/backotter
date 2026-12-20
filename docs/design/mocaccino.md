@@ -525,6 +525,32 @@ New dirs (`/bkoscratch/mocaccino-wt/{disk,tools,build-holt}` and
 `/mnt/bko-ram/mocaccino-wt/holt-build`) fall under janitor-rules.tsv's
 `/bkoscratch/*-wt` and `/mnt/bko-ram/mocaccino-wt` rows.
 
+### The key-slot comparison (2026-12-20)
+
+The restore round twice on Chopin, the same ISO and rescue image
+(`backotter-live-linux-dev.20261209.f5c0310`), the round's script from
+the merged branch (it writes `luks-source.txt` and `luks-restored.txt`):
+OLD `run8-old` with bko-holt from 23495d30 (os/mocaccino before the
+merge; sha256 bdcee8e4...), NEW `run9-new` with bko-holt from e7dfe175
+(31f00d77's MocaccinoOS plans are byte-identical to it). Each round is a
+fresh install, so the source's costs differ between them.
+
+| | OLD `run8-old` | NEW `run9-new` |
+|---|---|---|
+| Round | PASS, 74 checks | PASS, 74 checks (same checks; only UUIDs and times differ) |
+| Source slots | 0 passphrase 6335806, 1 key file 3919910 | 0 passphrase 6177178, 1 key file 6213782 |
+| Restored slots | 0 passphrase 6335806, 1 key file **6797898** | 0 passphrase 6177178, 1 key file 6213782 |
+| The plan's key-file command | `luksAddKey` (no slot, the rescue's benchmark) | `luksAddKey --key-slot=1 --pbkdf-force-iterations=6213782` |
+| `luksAddKey` commands | 1 | 1 |
+
+Both put the passphrase in slot 0 at the source's cost (luksFormat) and
+the key file in slot 1. The difference is the
+key file's cost: OLD's is cryptsetup's benchmark on the rescue, NEW's is
+the source's, so NEW's restored header matches the source's slot for
+slot. Records: `chopin:/bkoscratch/mocaccino-wt/run{8-old,9-new}/`
+(`log`, `state/luks-*.txt`, `state/bs1-plan.txt`). Awaiting the user's
+approval.
+
 ## Real run (the Thinkpad)
 
 **Not done. It waits for the rehearsal.**
@@ -601,9 +627,9 @@ Not made:
     in that slot at that cost. Both reach load through the same
     `encrypt_hook_key` / `untabbed_key` path, so a container gets one
     key-file slot, one `luksAddKey` (see "The key file's keyslot" below
-    for which record decides what). MocaccinoOS's comparison (its QEMU
-    restore round, the restored and source `luksDump` compared) is to run
-    on this combination.
+    for which record decides what). MocaccinoOS's comparison ran on this
+    combination: see "The key-slot comparison (2026-12-20)" below. Awaiting
+    the user's approval.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md:** a row for
   MocaccinoOS (attended, family A) once the real run is done.
 - **Optional:** a Test2 guest (`mocaccino2612`) and its spec.json entries,

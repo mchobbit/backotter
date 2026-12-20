@@ -11,7 +11,10 @@
 # one).  The ISO's vmlinuz and initrd are for the old kernel, so the new
 # kernel's (signed) vmlinuz and a casper initrd for it, made in a throwaway
 # overlay with casper and initramfs-tools as Ubuntu's live builds make it,
-# go beside the base for make-img.sh.  OUT_DIR receives:
+# go beside the base for make-img.sh.  The base also gets the boot splash's
+# engine (plymouth and its two-step plugin, docs/design/plymouth.md), so that
+# the casper initrd carries it; its theme comes from BackOtter's layer.
+# OUT_DIR receives:
 #   rootfs/                          the slimmed tree
 #   ubuntu-server-minimal.squashfs   the rebuilt layer
 #   ubuntu-server-minimal.manifest   package list, in the format Ubuntu ships
@@ -109,6 +112,23 @@ TIER3_EXCLUDE=(
     'mellanox/mlxsw_spectrum*' 'mellanox/lc_ini_bundle_*'  # Mellanox Spectrum switch ASICs
     'mrvl/prestera/*'                                       # Marvell Prestera switch ASICs
 )
+
+# --- Plymouth -----------------------------------------------------------------
+# The boot splash's engine (docs/design/plymouth.md), installed after the
+# updates with no Recommends.  two-step is in plymouth-theme-spinner, whose
+# Depends bring the pango label plugin (plymouth-label), Ubuntu's fonts, cairo
+# and pango.  No alternatives step: default.plymouth stays the package's
+# (bgrt), plymouth's initramfs hook copies spinner, two-step and label-pango
+# as they are, and the kernel line's plymouth.splash=bko picks BackOtter's
+# theme, which comes from the layer.
+PLYMOUTH_PACKAGES=(plymouth plymouth-theme-spinner)
+# What the casper initrd must hold for two-step to draw; without them plymouth
+# falls back to bgrt or text without a word (make-img.sh checks them again).
+PLYMOUTH_INITRD_FILES=(two-step.so label-pango.so plymouthd)
+# The casper initrd's zstd level.  mkinitramfs's default is 1; plymouth's
+# libraries and fonts make the initrd 7.4 MiB bigger at 1, about 0.5 MiB at 19
+# (plymouth.md, "PL1 results"), for about 15 s of build time.
+INITRD_COMPRESSLEVEL=19
 
 # --- Compression -------------------------------------------------------------
 # The highest ratio the kernel can read.  The kernel's squashfs mounts xz,
@@ -301,6 +321,35 @@ log "== Updates, from $ARCHIVE $suite-updates and $suite-security"
 log "Packages updated: $updated"
 log "Kernel: $old_kver -> $kver"
 
+# --- Plymouth ------------------------------------------------------------------------
+# Installing it fires the initramfs trigger, and dracut rebuilds the base's own
+# /boot/initrd.img with plymouth in it (34 to 42 MB).  Nothing in the image
+# boots or reads that file (the image boots casper's initrd, below), so the
+# one from before the install goes back, and the trigger's rebuild never
+# reaches the squashfs.
+log ""
+log "== Plymouth"
+boot_initrd=$ROOT/boot/initrd.img-$kver
+[[ -f $boot_initrd && ! -L $boot_initrd ]] || die "no /boot/initrd.img-$kver"
+boot_names=$(ls -A "$ROOT/boot")
+boot_initrd_sum=$(sha256sum <"$boot_initrd")
+cp -a "$boot_initrd" "$OUT/boot-initrd.saved"
+pkgs_before=$(installed_only | LC_ALL=C sort)
+in_root apt-get "${apt_opts[@]}" -y -q --no-install-recommends install "${PLYMOUTH_PACKAGES[@]}" \
+    >"$OUT/plymouth.log" 2>&1 ||
+    { tail -n 20 "$OUT/plymouth.log" >&2; die "installing ${PLYMOUTH_PACKAGES[*]} failed; see $OUT/plymouth.log"; }
+mapfile -t plymouth_added < <(comm -13 <(echo "$pkgs_before") <(installed_only | LC_ALL=C sort))
+[[ ${#plymouth_added[@]} -gt 0 ]] || die "installing ${PLYMOUTH_PACKAGES[*]} added no package: was plymouth in the stock base?"
+mv -f "$OUT/boot-initrd.saved" "$boot_initrd"
+[[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] || die "putting the old /boot/initrd.img-$kver back failed"
+[[ $(ls -A "$ROOT/boot") == "$boot_names" ]] ||
+    die "installing plymouth changed /boot's names:"$'\n'"$(diff <(echo "$boot_names") <(ls -A "$ROOT/boot"))"
+log "plymouth $(in_root dpkg-query -W -f '${Version}' plymouth); /boot/initrd.img-$kver kept as it was"
+added=$(in_root dpkg-query -W -f '${Installed-Size}\t${Package}\n' "${plymouth_added[@]}" | sort -rn)
+log "Added packages (KB, name):"
+sed 's/^/  /' <<<"$added" | tee -a "$REPORT"
+log "Total: ${#plymouth_added[@]} packages, $(awk '{ s += $1 } END { printf "%.1f MB", s / 1024 }' <<<"$added")"
+
 # --- TIER 1 ------------------------------------------------------------------------
 if has_tier 1; then
     log ""
@@ -437,8 +486,18 @@ cat >"$conf/hooks/backotter-casper-uuid" <<EOF
 echo $casper_uuid >"\$DESTDIR/conf/uuid.conf"
 EOF
 chmod 755 "$conf/hooks/backotter-casper-uuid"
+# zstd (Ubuntu's default) at INITRD_COMPRESSLEVEL; conf.d is read after initramfs.conf.
+grep -q COMPRESSLEVEL "$ird_root/usr/sbin/mkinitramfs" ||
+    die "this initramfs-tools' mkinitramfs has no COMPRESSLEVEL"
+printf 'COMPRESS=zstd\nCOMPRESSLEVEL=%s\n' "$INITRD_COMPRESSLEVEL" >"$conf/conf.d/backotter-compress.conf"
 in_ird mkinitramfs -o /tmp/initrd "$kver" >>"$OUT/initrd.log" 2>&1 ||
     { tail -n 20 "$OUT/initrd.log" >&2; die "mkinitramfs failed"; }
+# plymouth's hook must have put two-step and its label plugin in.
+ird_files=$(in_ird lsinitramfs /tmp/initrd) || die "lsinitramfs failed"
+for f in "${PLYMOUTH_INITRD_FILES[@]}"; do
+    grep -qE "(^|/)${f//./\\.}\$" <<<"$ird_files" || die "the casper initrd has no $f: plymouth's hook didn't run as expected"
+done
+echo "initrd: zstd -$INITRD_COMPRESSLEVEL; has ${PLYMOUTH_INITRD_FILES[*]}" >>"$OUT/initrd.log"
 cp "$ird_root/tmp/initrd" "$OUT/initrd"
 cp "$ROOT/boot/vmlinuz-$kver" "$OUT/vmlinuz"
 chmod 644 "$OUT/initrd" "$OUT/vmlinuz"
@@ -460,6 +519,15 @@ in_root apt-get check -q >/dev/null || die "apt-get check failed"
 commands_after=$(present_commands)
 lost=$(comm -23 <(sort <<<"$commands_before") <(sort <<<"$commands_after"))
 [[ -z $lost ]] || die "slimming removed required commands: $lost"
+# casper and initramfs-tools stay in the throwaway overlay, plymouth or not
+# (the stock base has initramfs-tools-core and -bin, beside dracut).
+leaked=$(installed_only casper initramfs-tools)
+[[ -z $leaked ]] || die "the base has ${leaked//$'\n'/ }: they belong only in the initrd's overlay"
+for p in "${PLYMOUTH_PACKAGES[@]}"; do
+    [[ -n $(installed_only "$p") ]] || die "$p is not installed in the base"
+done
+[[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] ||
+    die "something after the plymouth install rebuilt /boot/initrd.img-$kver"
 
 cleanup
 trap - EXIT

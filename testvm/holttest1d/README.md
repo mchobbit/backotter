@@ -1601,8 +1601,16 @@ are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
   into it (the run's sshd first moved into a scope of its own, or the
   restart would take it); on FreeBSD, NetBSD, OpenBSD and DragonFly the
   root is remounted read-write and the image reboots into it, and
-  img-boot.py starts sshd again from its menu.  `logs/rescue-image.txt`
-  has the image's bko-rescue version and hashes.
+  img-boot.py starts sshd again from its menu; Haiku's (its
+  `stick/haiku/console` and `on-serial.py`) the same, its BFS root being
+  writable already; on illumos, whose root is the boot archive in RAM, the
+  run's sshd is started again in a contract of its own (`ctrun`, from
+  img-boot.py's own sshd line) and the serial console's SMF instance
+  (`backotter/console:serial`) is restarted into it from the shell
+  img-boot.py left (an image without `ctrun`: that shell execs the
+  launcher as `on-tty` starts it).  `logs/rescue-image.txt` has the
+  image's bko-rescue version and each file's sha256, read back over SSH
+  and hashed on the host (the illumos image has no sha256 tool).
 - `rescue-drive.py` connects to img-boot.py's relay (`IMG_BOOT_RELAY`, a
   Unix socket in R), reads `bko-rescue --profile` in bko-rescue's own
   shell, and answers: the machine, the password, the newest backup, each
@@ -1620,8 +1628,7 @@ No refusals, dry run or stage-by-stage load: bko-rescue's one `load
 --through close` is the rebuild.  It writes no Test2 ledger row (no cell is
 a rescue one), and its lines are `# t2-only: rescue` blocks.  Not built yet,
 and refused at the start (exit 2), never run with a setting dropped:
-illumos (its console's service restart would take the run's sshd), Haiku
-(its paths), GELI or softraid sources, UEFI sources (bko-rescue's load
+GELI or softraid sources, UEFI sources (bko-rescue's load
 writes NVRAM, and verify boots on a fresh one), arm64 guests (the getty
 restart is ttyS0's), and `HT_FIT`, `HT_REFORMAT`, `HT_POOLS` (so
 `truenas25-mirror`, unless `HT_POOLS` is set, empty), `HT_THROUGH`,
@@ -1631,7 +1638,14 @@ when the repository is on a mount other than `/` (docs/design/rescue-tui.md,
 "What RT14 built"), fixed in bko-holt (`holds()`: an empty device number
 matches nothing); with that bko-holt and this branch's bko-rescue put on
 the image (`HT_RESCUE_HOLT`, `HT_RESCUE_BIN`) freebsd15, openbsd8, netbsd11
-and dragonfly6 pass, plain and full (2026-12-20).  The driver puts
+and dragonfly6 pass, plain and full (2026-12-20), and omnios60 too, the
+same day.  haiku6 runs to Restore and stops at Make filesystems, plain and
+full: Haiku publishes a new table's partitions only at boot, bko-holt's
+`load --through close` doesn't stop for it, and bko-rescue offers no
+restart (docs/design/rescue-tui.md, "What RT14 built").  On illumos every
+virtio disk is a "Virtio Block Device" with no serial in bko-holt's plan,
+so the decoy is made 2 GiB bigger there and the driver picks a target its
+chooser doesn't name by its size (`--target-size`).  The driver puts
 each `--map` pair onto the old disk whose row names its source (a disk shown
 by its model goes by position), and stops when the rows aren't one a pair.
 A decoy whose label blkid can't find (exit 2) is a FAIL; only no answer
@@ -1648,8 +1662,9 @@ phases didn't all run (a shell error in one ends the phase loop) is a
 harness FAIL, not a PASS.
 `HT_RESCUE_BIN=FILE` puts FILE on the image as its bko-rescue, for one newer
 than the pin's (ht1.sh with this copy's bko-store beside it; ht1-bsd.sh onto
-the root with the launcher, before the reboot).  On the BSDs
-`HT_RESCUE_HOLT=FILE` puts FILE there as the image's bko-holt too, the one
+the root with the launcher, before the reboot or the console's restart).
+On the BSDs, illumos and Haiku `HT_RESCUE_HOLT=FILE` puts FILE there as the
+image's bko-holt too, the one
 bko-rescue's plan and load run (source, backup and verify keep the pin's):
 build both natively with `build-holt.sh` (`HOLT_CRATE=rescue` for
 bko-rescue) into a directory of the run's own.  It needs the pin and the RAM disk, as `+img` does, and mtools

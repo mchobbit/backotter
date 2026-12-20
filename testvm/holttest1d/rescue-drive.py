@@ -5,24 +5,27 @@
 Usage: rescue-drive.py --socket PATH --ui plain|full --hostname NAME
                        --password-file FILE [--passphrase-file FILE]
                        --map SRC=TGT[,SRC=TGT...] --out DIR
-                       [--restart COMMAND] [--timeout SECS]
+                       [--restart COMMAND] [--rescue-bin PATH] [--timeout SECS]
+                       [--target-size TGT=BYTES[,...]]
 
 PATH is img-boot.py's IMG_BOOT_RELAY socket: the console, which img-boot.py
 left at the root shell it started sshd from.  From that shell, with
---restart, COMMAND is typed (Linux: the serial getty restarted, so the
-console that RT13's launcher is starts anew, as at boot); without it, the
+--restart, COMMAND is typed (Linux: the serial getty restarted; illumos: the
+serial console's SMF instance; so the console that RT13's launcher is starts
+anew, as at boot); without it, the
 shell is one under bko-rescue (BSD: the launcher already ran bko-rescue, and
 img-boot.py took its first screen on to the menu's shell), so `exit` and
 Enter at the menu go back to bko-rescue.  At bko-rescue's first screen (its
 key line, as boot-test.py's MENU knows it) its own shell (s) runs `bko-rescue
---profile` and `--version` there, on that line and with that TERM, and exits:
+--profile` and `--version` (bko-rescue at --rescue-bin's path) there, on that line and with that TERM, and exits:
 from the redraw after it, every byte goes through testvm/rescue/screen.py's
 interpreter held to that profile (plain mode: no escape at all).
 
 --ui full answers each screen with the keys a person would press (the focus
 read off the screen: the machine named NAME, the password, the newest
 backup, each old disk onto its target as --map says (the old disk whose row
-names SRC; by position only where rows show models: by_row), the passphrase from
+names SRC; by position only where rows show models: by_row; a target by its
+--target-size where no chooser row names it: by_size), the passphrase from
 --passphrase-file twice on each Passphrase screen, each disk's size and name
 as its row asks, Restore); --ui plain presses P on the first screen and
 answers plain mode's numbered questions.  It waits for "NAME is restored",
@@ -237,6 +240,31 @@ def by_row(text, pairs):
     return out
 
 
+def gb(n):
+    """A size as bko-rescue shows it (app/plan.rs gb, demo.rs size): decimal, three figures."""
+    if n < 1_000_000_000:
+        mb = n / 1e6
+        return "%.0f MB" % mb if mb >= 100 else "%.1f MB" % mb if mb >= 10 else "%.2f MB" % mb
+    v, unit = n / 1e9, "GB"
+    if v >= 1000:
+        v, unit = v / 1000, "TB"
+    return "%.0f %s" % (v, unit) if v >= 100 else "%.1f %s" % (v, unit) if v >= 10 else "%.2f %s" % (v, unit)
+
+
+def by_size(rows, tgt, sizes):
+    """The one row of ROWS [(key, label, size text)] whose size is TGT's (--target-size), for a
+    chooser whose rows name no disk (illumos: every virtio disk a "Virtio Block Device", no
+    serial, rt15e): a person picks it by its size there.  Stop when TGT has no size or when no
+    row, or more than one, has it."""
+    if tgt not in sizes:
+        raise Stop("no row names the disk %s, and it has no --target-size: %s" % (tgt, rows))
+    want = gb(sizes[tgt])
+    hit = [r for r in rows if r[2] == want]
+    if len(hit) != 1:
+        raise Stop("no row names the disk %s, and %d rows are its size, %s: %s" % (tgt, len(hit), want, rows))
+    return hit[0]
+
+
 def wait_any(d, phrases, secs, since=None):
     """Until one of PHRASES shows (plain mode: in the text after SINCE); its index."""
     end = time.time() + secs
@@ -363,7 +391,16 @@ class Flow:
             d.pump(0.5)
             if says(d, NO_CANDIDATES):
                 raise Stop("Disks: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.screen.text())))
-            self.focus_to(lambda f: re.match(r"\(.\) %s\b" % re.escape(tgt), f[0]) is not None, what="the disk %s" % tgt)
+            named = re.compile(r"\(.\) %s\b" % re.escape(tgt))
+            if named.search(d.screen.text()):
+                self.focus_to(lambda f: named.match(f[0]) is not None, what="the disk %s" % tgt)
+            else:
+                rows = [(m.group(0), m.group(1), m.group(2)) for m in
+                        re.finditer(r"\(.\) (\S.*?)\s+([0-9.]+ [MGT]B)\b", d.screen.text())]
+                _, label, size = by_size(rows, tgt, self.a.target_sizes)
+                self.log("disks: no row names %s: the row %s, %s, by its size" % (tgt, label, size))
+                row = re.compile(r"\(.\) %s\s+%s\b" % (re.escape(label), re.escape(size)))
+                self.focus_to(lambda f: row.match(f[0]) is not None, what="the disk %s by its size %s" % (tgt, size))
             d.keys("Enter")
             i = wait_any(d, ["Where each disk goes", "This disk is much bigger"], 120)
             if i == 1:
@@ -463,7 +500,13 @@ class Flow:
             d.wait("where does it go?", secs=60, since=m2)
             if wait_any(d, ["Choose [", NO_CANDIDATES], 60, since=m2) == 1:
                 raise Stop("plain: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.text[m2:].decode(errors="replace"))))
-            n = self.plain_choose(r"(\d+)\) %s[,: ]" % re.escape(tgt), m2, "the disk %s" % tgt)
+            try:
+                n = self.plain_choose(r"(\d+)\) %s[,: ]" % re.escape(tgt), m2, "the disk %s" % tgt)
+            except Stop:
+                text = d.text[m2:].decode(errors="replace").replace("\r", "")
+                rows = re.findall(r"(\d+)\) ([^,\n]+), ([0-9.]+ [MGT]B)", text)
+                n = by_size(rows, tgt, self.a.target_sizes)[0]
+                self.log("disks: no row names %s: row %s by its size, %s" % (tgt, n, gb(self.a.target_sizes[tgt])))
             m = d.mark()
             d.type(n, line=True)
             i = wait_any(d, [overview, "much bigger"], 120, since=m)
@@ -532,8 +575,11 @@ def to_first_screen(d, a, log):
     d.send(b"s" if b"Arrows" in first.group(1) else b"\ts", settle=False)
     m = d.raw_mark()
     d.expect_raw(PROMPT, secs=60, nudge="\r", since=m)
-    d.line("stty -echo; echo %s-$((6*7)); echo term $TERM; /usr/local/bin/bko-rescue --version; /usr/local/bin/bko-rescue --profile; echo %s-$((6*7))-END"
-           % (MARK % 1, MARK % 1))
+    # (bash as sh, Haiku's: bracketed paste off, or its ESC [ ?2004l after the exit line below
+    # comes after begin(), where the profile allows no such sequence: rt15a's haiku6.)
+    d.line("stty -echo; [ -z \"$BASH_VERSION\" ] || bind 'set enable-bracketed-paste off' 2>/dev/null;"
+           " echo %s-$((6*7)); echo term $TERM; %s --version; %s --profile; echo %s-$((6*7))-END"
+           % (MARK % 1, a.rescue_bin, a.rescue_bin, MARK % 1))
     got = d.expect_raw(re.compile(rb"BKO-RT14-1-42\r?\n(.*?)BKO-RT14-1-42-END", re.S), secs=60, since=m)
     lines = got.group(1).decode(errors="replace").replace("\r", "").splitlines()
     version = next((l for l in lines if l.startswith("bko-rescue ")), "")
@@ -561,12 +607,17 @@ def main():
     ap.add_argument("--map", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--restart")
+    ap.add_argument("--rescue-bin", default="/usr/local/bin/bko-rescue",
+                    help="bko-rescue's path on the image (Haiku: /boot/system/non-packaged/bin/bko-rescue)")
     ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--target-size", default="",
+                    help="TGT=BYTES[,...]: each target's size, for a chooser whose rows name no disk (picked by it)")
     ap.add_argument("--rate", type=int, help="typing speed in bytes a second (DragonFly: 960, boot-test.py's TYPING_RATE)")
     a = ap.parse_args()
     a.password = open(a.password_file).read().strip("\n")
     a.passphrase = open(a.passphrase_file).read().strip("\n") if a.passphrase_file else ""
     a.map_pairs = [tuple(x.split("=", 1)) for x in a.map.split(",") if x]
+    a.target_sizes = {k: int(v) for k, v in (x.split("=", 1) for x in a.target_size.split(",") if x)}
     os.makedirs(a.out, exist_ok=True)
     tlog = open(os.path.join(a.out, "transcript.txt"), "w")
 

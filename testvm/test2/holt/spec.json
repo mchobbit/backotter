@@ -71,7 +71,7 @@
                 "harness": ["testvm/holttest1d/img-boot.py", "testvm/holttest1d/img-boot.d/{plat}.json", "stick/boot-test.py", "stick/zoo_guard.py"]},
         "json": {"harness": ["testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"]},
         "rescue": {"harness": ["testvm/holttest1d/config-part.py", "testvm/holttest1d/rescue-drive.py", "testvm/rescue/drive.py", "testvm/rescue/screen.py",
-                               "stick/bsd/console"]}
+                               "stick/bsd/console", "stick/haiku/console", "stick/haiku/on-serial.py"]}
       }
     },
     "offline": {

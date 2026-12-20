@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image; illumos and Haiku not built).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image; illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stop at Make filesystems: bko-holt's load needs a restart there that neither it nor bko-rescue makes).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -3109,6 +3109,10 @@ newer one on Linux).
 | netbsd11 | full | PASS (`rt14y`, Chopin; `rt14v`: the Which backup? race; `rt14w`: the zfs module's line, below) |
 | dragonfly6 | plain | PASS (`rt14w`, Clementi) |
 | dragonfly6 | full | PASS (`rt14w`, Czerny) |
+| omnios60 (illumos, ZFS root, two inactive boot environments; this branch's bko-rescue and bko-holt built natively from 17cda837, put on the image) | plain | PASS: restore, mtree (the boot environments too), boots, health, dumps agree (`rt15i`, Chopin; before it `rt15a`, `rt15c`, `rt15e`, `rt15g`: below) |
+| omnios60 | full (vt100, ASCII, no colour) | PASS, the same (`rt15j`, Chopin; `rt15d`, `rt15f`, `rt15h` before it) |
+| haiku6 (Haiku, BFS; the same) | plain | FAIL in bko-holt's load: machine, password, backup, Disks, Review, Restore, then Make filesystems failed (below; `rt15b`, Chopin, and again `rt15k` with the final harness; `rt15a` before it: bash's bracketed paste) |
+| haiku6 | full (vt100, ASCII, no colour) | the same stop at Make filesystems, every screen before it within the profile (`rt15c`, Chopin) |
 
 **Found.**
 
@@ -3215,12 +3219,65 @@ newer one on Linux).
     `a) Advanced` where no reformat is possible (the BSDs): "Choose [r, c,
     b]" (`rt14v`).
 
-**Not done.**  illumos (its console's service restart would take the run's
-sshd: a `ctrun` of its own first), Haiku (its paths), GELI and softraid
-sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
+- *illumos and Haiku (2026-12-20, Chopin):* ht1-bsd.sh's rescue blocks
+  now take both.  Haiku's launcher is `stick/haiku/console` and
+  `on-serial.py` under `/boot/system/non-packaged/lib/backotter`, its
+  bko-rescue in `/boot/system/non-packaged/bin`, and the image reboots
+  into them (its BFS root is writable).  illumos' root is the boot archive
+  in RAM, so a reboot would lose the launcher: the run's sshd, which
+  img-boot.py started from the serial console's shell and so in that SMF
+  instance's contract, is started again under `ctrun` in a contract of its
+  own (img-boot.py's own sshd line: the image has no `pargs`, `rt15c`),
+  checked to be outside the instance's (`svcs -p`), and rescue-drive.py
+  restarts `backotter/console:serial` from that shell, as Linux's getty.
+  Each file put on the image is hashed by reading it back over SSH (the
+  illumos image has no sha256 tool, `rt15a`).  On the way:
+  - *bko-holt, for the user (Haiku):* `load --through close` can't restore
+    Haiku in one go.  Its plan says, after partition, "Haiku publishes a new
+    table's partitions only at boot: restart this system before the format
+    stage", but the load goes on, and Make filesystems fails: "mkfs: Failed
+    to get disk device for path /dev/disk/scsi/2/1/0/0: No such file or
+    directory" (`rt15b` plain, `rt15c` full).  bko-rescue's Failure screen
+    then offers Help, Try again, Shell, Report and Power off: no restart,
+    and nothing tells the person one is needed.  HoltTest1's Haiku runs
+    pass because the harness reboots between partition and format.  Not
+    tried: a restart from bko-rescue's shell and Go on after it.  The fix
+    is a design choice (bko-holt stopping after partition on Haiku with a
+    "restart, then Go on" the screens can show, or bko-rescue running the
+    stages itself there).
+  - *bko-holt, for the user (Haiku):* the disk holding the backup is offered
+    as a target: Disks lists the rescuer's disk mounted at the repository
+    (`scsi_2_3_0`) as "Not used ... befs Haiku", and the chooser offers it
+    ("3) scsi_2_3_0, 25.8 GB, no serial: bigger").  `holds()` can't name it:
+    Haiku's mounts come from df as `/dev/disk/scsi/2/3/0/0`, which
+    `resolve_name` takes down to its last component, `0`, while the
+    partition is named `scsi_2_3_0_0` (other/haiku.rs `part_name`).  illumos
+    refuses it ("holds the backup being restored").  Refusals only; not
+    fixed here (holt/src).
+  - *bko-holt and bko-rescue, for the user (illumos):* the plan reports no
+    serial for the virtio disks (illumos knows them: the harness names its
+    disks by them) and the same model for each, so the chooser's rows for
+    the target and the decoy, both 16 GiB, were the same, "Virtio Block
+    Device, 17.2 GB, no serial" (`rt15e`).  Full screen tells them apart
+    by the contents line under each row (blank, or the decoy's pool);
+    plain mode's rows have none, so a person there couldn't tell which
+    disk is erased, and Review's "type its size and name" is the same for
+    both.  The harness now makes the illumos decoy 2 GiB bigger, and
+    rescue-drive.py picks a target by its size (`--target-size`) where no
+    row names it: a person's way when only sizes differ.
+  - *Harness, fixed:* Haiku's /bin/sh is bash, whose bracketed paste sent
+    `ESC [ ?2004l` after the driver's exit line from bko-rescue's shell,
+    after `begin()`, which the profile doesn't allow (`rt15a`): the driver
+    turns it off in that shell first.  A rescue run that stops before Done
+    for the harness's own reasons now skips verify too, as one whose
+    bko-rescue didn't reach Done.  The target sizes come from the source
+    images (`rt15g`: `qemu-img info` on a target QEMU holds fails).
+
+**Not done.**  Haiku's restore (above: the restart between partition and
+format), GELI and softraid sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
 UEFI sources (bko-rescue's load writes NVRAM and verify boots a fresh one;
 the run has to carry the NVRAM over or the load has to be told).  The BSD
-runs' PASS is with this branch's binaries put on the 2026-12-17 images;
+and illumos runs' PASS is with this branch's binaries put on the 2026-12-17 images;
 an image round with them is still to come.  UEFI sources and arm64 guests
 are refused by ht1.sh until then.
 

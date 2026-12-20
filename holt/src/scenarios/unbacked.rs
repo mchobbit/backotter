@@ -639,6 +639,61 @@ fn an_unassembled_md_members_only_copy_is_not_erased() {
     }
 }
 
+/// Review of rank 6: sdk1 is a member of an md array that was running when
+/// the dump was made, degraded, without it (removed, or kicked out at
+/// assembly): no array lists it as a slave, but one has its array UUID.  It
+/// holds a stale copy of what that array has, which the backup has, so it
+/// isn't the only copy: no `only_copy` in place, and no note that the array
+/// wasn't running (as before rank 6).
+#[test]
+fn a_member_kicked_out_of_a_running_md_array_is_not_an_only_copy() {
+    const MADE: u64 = 1_765_000_000;
+    let img = md_member(MADE);
+    let (src, v0) = container_source("only-copy-kicked-md", &img, "");
+    let member_uuid = arr(&v0, &["storage", "disks"])
+        .iter()
+        .find(|d| d.get_str("name") == Some("sdk"))
+        .and_then(|d| d.at(&["partitions"]))
+        .and_then(Value::as_array)
+        .and_then(|p| p.first())
+        .and_then(|p| p.at(&["content", "uuid"]))
+        .and_then(Value::as_str)
+        .unwrap()
+        .replace('-', "");
+    // mdadm's form of the array's UUID, as the dump's md_arrays has it.
+    let mdadm_uuid = (0..4)
+        .map(|i| &member_uuid[i * 8..i * 8 + 8])
+        .collect::<Vec<_>>()
+        .join(":");
+    let fs = probed(&data_ext4(1_765_000_100, 100));
+    let mut v = over_sdk1(&v0, "md9", true, "", &fs);
+    for a in v
+        .at_mut(&["storage", "md_arrays"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+    {
+        a.put("slaves", vec![Value::from("sdz1")]);
+        a.at_mut(&["md"]).unwrap().put("uuid", mdadm_uuid.as_str());
+        a.at_mut(&["md"]).unwrap().put(
+            "members",
+            crate::json::parse(r#"[{"device": "sdz1", "slot": "0", "state": "in_sync"}]"#).unwrap(),
+        );
+        a.put("content", Value::Null);
+    }
+    let b = planned(&v);
+    assert!(
+        !b.notes.iter().any(|n| n.starts_with("sdk1: it is a member of an md array")),
+        "{:?}",
+        b.notes
+    );
+    let t = rescue_of(&src, "rescue-kicked-md", &mbr_disk(&img));
+    assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty());
+    // The same member with no array of its UUID running: refused, as
+    // `an_unassembled_md_members_only_copy_is_not_erased` has it.
+    assert_eq!(only_copy_of(&v0, &t, &[], "sdk1").len(), 1);
+}
+
 /// V with a device NAME put over sdk1 (an md array, or a dm device of
 /// TARGET), holding CONTENT and mounted nowhere, sdk1 its slave.
 fn over_sdk1(v: &Value, name: &str, md: bool, target: &str, content: &Value) -> Value {

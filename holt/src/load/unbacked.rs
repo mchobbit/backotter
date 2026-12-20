@@ -803,7 +803,9 @@ impl Builder<'_> {
     /// container the dump found closed, which assemble doesn't make and
     /// format makes nothing on: a LUKS container no crypt device was open
     /// on (crypto-1), or, on a disk or partition, a member of no md array
-    /// the dump has (one that wasn't running).  Not an LV's (`closed_lv_note`
+    /// the dump has (one that wasn't running; not a member removed or
+    /// kicked out of an array the dump has running, by the array's UUID:
+    /// a stale copy of what that array holds).  Not an LV's (`closed_lv_note`
     /// says that: vgcfgrestore puts the LV back where it was), nor a raw
     /// volume's (its bytes come back).
     pub(crate) fn closed_container(&self, src: &str) -> bool {
@@ -826,10 +828,29 @@ impl Builder<'_> {
             .device(src)
             .and_then(|d| d.at(&["md", "members"]))
             .is_some();
+        // A member whose array the dump has running all the same (by the
+        // array's UUID) was removed from it or kicked out at assembly (a
+        // degraded array): it holds a stale copy of what the running array
+        // has, and the backup has that, so it isn't the only copy.
+        let array_runs = || {
+            let Some(u) = self
+                .layout
+                .content(src)
+                .and_then(|c| s(c, "uuid"))
+                .map(|u| crate::source::parse::norm_uuid(&u))
+            else {
+                return false;
+            };
+            self.layout
+                .arr(&["storage", "md_arrays"])
+                .iter()
+                .filter_map(|a| a.at(&["md", "uuid"]).and_then(Value::as_str))
+                .any(|a| crate::source::parse::norm_uuid(a) == u)
+        };
         let made = self.names.dev(src).is_some() && !self.is_raw_volume(src);
         made && match ty.as_str() {
             "crypto_LUKS" => (leaf || md) && !on("dm_devices", true),
-            "linux_raid_member" => leaf && !on("md_arrays", false),
+            "linux_raid_member" => leaf && !on("md_arrays", false) && !array_runs(),
             _ => false,
         }
     }

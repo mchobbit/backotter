@@ -11248,7 +11248,6 @@ fn audit_r2fields6_quota_limits_are_not_lost_silently() {
 /// r2fields-7: a V4 XFS without projid32bit and an asciici (case-folding)
 /// XFS are asked of mkfs.xfs, whose own choice is otherwise the opposite.
 #[test]
-#[ignore = "r2fields-7: an old V4 XFS is made with different mkfs defaults"]
 fn audit_r2fields7_mkfs_xfs_names_projid16_and_asciici() {
     let cmd = |c: &str| mkfs_xfs("/dev/x", &crate::json::parse(c).unwrap(), None).join(" ");
     let mut wrong = Vec::new();
@@ -11267,6 +11266,48 @@ fn audit_r2fields7_mkfs_xfs_names_projid16_and_asciici() {
         wrong.push(format!("asciici isn't asked for: {ci}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // A V5 one has projid32bit always (mkfs.xfs refuses it off with crc),
+    // and a V4 one with it isn't asked anything new.
+    assert!(!ci.contains("projid32bit"), "{ci}");
+    let v4_32 = cmd(
+        r#"{"block_size":4096,"version_flags":["attr","morebits"],"features":["lazysbcount","attr2","projid32bit"]}"#,
+    );
+    assert!(
+        v4_32.contains("crc=0") && !v4_32.contains("projid32bit"),
+        "{v4_32}"
+    );
+    assert!(!v4_32.contains("version=ci"), "{v4_32}");
+}
+
+/// cmds-5 and cmds-8: an ext4's uninit_bg (e2fsprogs 1.42's default) is
+/// asked of mke2fs, but not beside metadata_csum, where mke2fs leaves it
+/// off; and its errors behaviour other than continue (mke2fs's own) is
+/// set (-e).  A continue one's words are as before.
+#[test]
+fn mke2fs_keeps_uninit_bg_and_the_errors_behaviour() {
+    let cmd = |c: &str| mke2fs("/dev/x", &crate::json::parse(c).unwrap()).join(" ");
+    let old = cmd(
+        r#"{"type":"ext4","features":["has_journal","extent","uninit_bg"],"errors_behavior":"remount-ro"}"#,
+    );
+    assert!(
+        old.contains(" -O none,has_journal,extent,uninit_bg "),
+        "{old}"
+    );
+    assert!(old.contains(" -e remount-ro "), "{old}");
+    let csum = cmd(
+        r#"{"type":"ext4","features":["has_journal","uninit_bg","metadata_csum"],"errors_behavior":"panic"}"#,
+    );
+    assert!(
+        csum.contains(" -O none,has_journal,metadata_csum "),
+        "{csum}"
+    );
+    assert!(csum.contains(" -e panic "), "{csum}");
+    for e in ["continue", "unknown"] {
+        let plain = cmd(&format!(
+            r#"{{"type":"ext4","features":["has_journal"],"errors_behavior":"{e}"}}"#
+        ));
+        assert_eq!(plain, "mke2fs -F -q -t ext4 -O none,has_journal /dev/x");
+    }
 }
 
 /// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's

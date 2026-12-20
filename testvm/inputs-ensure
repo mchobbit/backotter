@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""inputs-ensure: rebuild inputs on a host, from vm-store (docs/design/iso-store.md section 3.1).
+
+  inputs-ensure [--host H] [--token T] [--pid P] [--hours N] NAME...
+      makes H's /bkoscratch/rebuild-inputs/NAME a link to vm-store's entry in.NAME (NAME: the
+      rebuild-inputs folder's name; in.NAME is taken too) and prints, per NAME, one line
+          TARGET:/bkoscratch/rebuild-inputs/NAME<TAB>in.NAME@VID
+      (TARGET: H's ssh target).  With --token, H holds the linked version under T (while pid P
+      runs on H, or for --hours; vm-store hold), so gc keeps it until `--release T`.
+        1. On Chopin (the store mirror): vm-store link --inputs in.NAME --hold T, which first
+           fetches a version the mirror pruned back from Bigfoot (iso-store.md 3.2).  When H is
+           Chopin that is the build's hold (--pid P); otherwise it is short (a hold of
+           BKO_INPUTS_BRIDGE_HOURS, default 6 h) and keeps Chopin's copy whole while H fetches.
+           Chopin holding the folder as a real folder (before its migration, iso-store.md I7):
+           vm-store hold in.NAME T and fetch there instead, no link.
+        2. On H (not Chopin): vm-store link --inputs in.NAME@VID --hold T --pid P (VID: the one
+           step 1 held), which fetches it from Chopin into H's cache under its cap; then step 1's
+           hold is released.  With Chopin out of reach, H links what it holds already (the
+           version its link names, else its cached latest), said so.
+      A real folder at H's /bkoscratch/rebuild-inputs/NAME (or a symlink there to a folder
+      elsewhere, not into a store's live dir) is unpublished inputs: used as it is, no store
+      involved, its line ends in <TAB>real (iso-store.md 1.6; rebuild-one.sh takes a real
+      folder first, as before).
+  inputs-ensure --release T [--host H]
+      drops T's holds on H (and on Chopin, any a crash left there).  The links stay until gc
+      evicts the entry.
+
+H: a hosts.json name (testvm/hosts.json beside this file, or BKO_HOSTS_JSON) or an ssh target;
+default this host.  Runs on the Mac or Bigfoot as a controller (ssh only), or on any farm host
+(rebuild-one.sh runs it as m on the build host).  Only Chopin talks to Bigfoot: this never does.
+
+Exit: 0 ok; 1 failed (vm-store's reason on stderr); 2 usage; 3 busy (try later); 4 no such entry
+(no in.NAME anywhere a source answered, and no real folder on H: rebuild-one.sh's cue to fall back
+to vms/GUEST); 5 no room on H or Chopin (vm-store's exit 4).  With several NAMEs, the worst.
+
+Environment: BKO_INPUTS_SSH (ssh words, default ssh -o BatchMode=yes -o ConnectTimeout=15),
+BKO_INPUTS_VM_STORE (vm-store on a remote host, default ~/backotter-work/testvm/vm-store),
+BKO_INPUTS_VM_STORE_LOCAL (vm-store here, default the one beside this file), BKO_INPUTS_MIRROR
+(Chopin: a name or ssh target; default the table's first enabled store-mirror host),
+BKO_INPUTS_HERE (this host's short name, default hostname -s), BKO_INPUTS_BRIDGE_HOURS.  H's
+inputs folder is its VM_STORE_INPUTS_DIR (default /bkoscratch/rebuild-inputs), as vm-store's.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+VID_RE = re.compile(r"i[0-9a-f]{16}")
+PREFIX = "in."
+SSH_FAILED = 255
+# vm-store's exits as ours: 4 (no room) is our 5, 6 (no such inputs entry) our 4, 5 (mismatch)
+# and 2 (vm-store's usage: our own words were wrong) are failures.
+RC_MAP = {0: 0, 1: 1, 2: 1, 3: 3, 4: 5, 5: 1, 6: 4}
+WORST = (1, 2, 5, 3, 4)
+# A link is vm-store's (link --inputs: into a store's live/in.NAME/VID/in.NAME) or a folder of
+# someone's own, followed: a symlink to a real folder elsewhere is "real" (unpublished inputs).
+PROBE = ('d=${VM_STORE_INPUTS_DIR:-/bkoscratch/rebuild-inputs}; echo "DIR $d"; for n in "$@"; do p=$d/$n; '
+         'if [ -L "$p" ]; then t=$(readlink "$p"); case "$t" in */live/in."$n"/i*/in."$n") '
+         'echo "$n link $t"; continue ;; esac; fi; '
+         'if [ -d "$p" ]; then echo "$n real"; elif [ -e "$p" ] || [ -L "$p" ]; then echo "$n other"; '
+         'else echo "$n none"; fi; done')
+LINK_VID_RE = re.compile(r".*/live/in\.(.+)/(i[0-9a-f]{16})/in\.\1")
+
+
+class Fail(Exception):
+    def __init__(self, msg, rc=1):
+        super().__init__(msg)
+        self.rc = rc
+
+
+def say(msg):
+    print(f"inputs-ensure: {msg}", file=sys.stderr, flush=True)
+
+
+def ssh_words():
+    return shlex.split(os.environ.get("BKO_INPUTS_SSH") or "ssh -o BatchMode=yes -o ConnectTimeout=15")
+
+
+def here():
+    return os.environ.get("BKO_INPUTS_HERE") or os.uname().nodename.split(".")[0]
+
+
+def table():
+    p = os.environ.get("BKO_HOSTS_JSON") or os.path.join(HERE, "hosts.json")
+    try:
+        with open(p) as f:
+            return [h for h in json.load(f)["hosts"] if h.get("enabled")]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Fail(f"can't read the host table {p}: {e}")
+
+
+class Host:
+    """A host by its short name and ssh target; local when it is this one."""
+
+    def __init__(self, word):
+        if "@" in word or "." in word:
+            self.target = word
+            self.name = word.rsplit("@", 1)[-1].split(".")[0]
+        else:
+            row = next((h for h in table() if h.get("name") == word), None)
+            if (row is None or not row.get("ssh")) and word != here():
+                raise Fail(f"{word}: no such enabled host in the table", 2)
+            self.name, self.target = word, row["ssh"] if row and row.get("ssh") else word
+        self.local = self.name == here()
+        self.dir = None
+        self.links = {}            # NAME: the target of its vm-store link here (kinds)
+
+    def __eq__(self, other):
+        return isinstance(other, Host) and self.name == other.name
+
+    def run(self, argv, script=None):
+        """(rc, stdout, stderr) of ARGV here or over ssh (SCRIPT: bash -c SCRIPT with ARGV as $@)."""
+        if script is not None:
+            argv = ["bash", "-c", script, "probe", *argv]
+        if not self.local:
+            argv = ssh_words() + [self.target, " ".join(shlex.quote(a) for a in argv)]
+        try:
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        except OSError as e:
+            return SSH_FAILED if not self.local else 1, "", f"{argv[0]}: {e}"
+        return r.returncode, r.stdout, r.stderr
+
+    def vs(self, *args):
+        """vm-store ARGS on this host: (rc, stdout); its messages go to our stderr, by host."""
+        if self.local:
+            argv = [os.environ.get("BKO_INPUTS_VM_STORE_LOCAL") or os.path.join(HERE, "vm-store"), *args]
+            try:
+                r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            except OSError as e:
+                raise Fail(f"can't run {argv[0]}: {e}")
+            rc, out, err = r.returncode, r.stdout, r.stderr
+        else:
+            vs = os.environ.get("BKO_INPUTS_VM_STORE") or "~/backotter-work/testvm/vm-store"
+            line = (vs if vs.startswith("~/") else shlex.quote(vs)) + " " + " ".join(shlex.quote(a) for a in args)
+            try:
+                r = subprocess.run(ssh_words() + [self.target, line], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True)
+            except OSError as e:
+                say(f"can't run ssh: {e}")
+                return SSH_FAILED, ""
+            rc, out, err = r.returncode, r.stdout, r.stderr
+        for l in err.splitlines():
+            if l.strip():
+                print(f"  {self.name}: {l}", file=sys.stderr, flush=True)
+        return rc, out
+
+    def kinds(self, names):
+        """{NAME: link|real|other|none} at this host's inputs folder (and self.dir set)."""
+        rc, out, err = self.run(names, PROBE)
+        if rc != 0:
+            raise Fail(f"{self.target}: can't look at its rebuild inputs folder: "
+                       f"{err.strip() or 'exit ' + str(rc)}", 1)
+        got = {}
+        for l in out.splitlines():
+            k, _, v = l.partition(" ")
+            if k == "DIR":
+                self.dir = v
+            elif k in names:
+                got[k], _, t = v.partition(" ")
+                if t:
+                    self.links[k] = t
+        missing = [n for n in names if n not in got]
+        if missing or not self.dir:
+            raise Fail(f"{self.target}: its probe answered no line for {', '.join(missing) or 'DIR'}")
+        return got
+
+
+def mirror():
+    m = os.environ.get("BKO_INPUTS_MIRROR")
+    if m:
+        return Host(m)
+    row = next((h for h in table() if "store-mirror" in (h.get("roles") or []) and h.get("ssh")), None)
+    if row is None:
+        raise Fail("no store-mirror host in the table (BKO_INPUTS_MIRROR names one)")
+    return Host(row["name"])
+
+
+def mapped(rc, what):
+    if rc == SSH_FAILED:
+        raise Fail(f"{what}: ssh failed", 1)
+    return RC_MAP.get(rc, 1)
+
+
+def vid_of(out, entry):
+    for l in out.splitlines():
+        f = l.split()
+        if len(f) >= 2 and f[0] == entry and VID_RE.fullmatch(f[1]):
+            return f[1]
+    return None
+
+
+def hold_args(token, pid, hours):
+    out = []
+    if token:
+        out += ["--hold", token]
+        if pid is not None:
+            out += ["--pid", str(pid)]
+        if hours is not None:
+            out += ["--hours", str(hours)]
+    return out
+
+
+def ensure_one(name, h, m, kh, km, a, bridge):
+    """(rc, line or None) for NAME on H, Chopin M; KH/KM: their kinds (KM None: M not reached)."""
+    entry = PREFIX + name
+    k = kh[name]
+    if k == "real":
+        say(f"{h.name}:{h.dir}/{name} is a real folder (unpublished inputs): used as it is")
+        return 0, f"{h.target}:{h.dir}/{name}\treal"
+    if k == "other":
+        raise Fail(f"{h.target}:{h.dir}/{name} is neither a folder nor a link: left alone")
+    if h == m:
+        rc, out = h.vs("link", "--inputs", entry, *hold_args(a.token, a.pid, a.hours))
+        rc = mapped(rc, f"{h.target}: link --inputs {entry}")
+        if rc:
+            return rc, None
+        vid = vid_of(out, entry)
+        if not vid:
+            raise Fail(f"{h.target}: link --inputs {entry} printed no version")
+        return 0, f"{h.target}:{h.dir}/{name}\t{entry}@{vid}"
+    vid, bridged = None, False
+    # Chopin out of reach: H's link names the version it holds (a pinned link caches no latest).
+    mt = LINK_VID_RE.fullmatch(h.links.get(name, ""))
+    held = mt[2] if k == "link" and mt and mt[1] == name else None
+    if km is None:
+        say(f"{m.target} is out of reach: {h.name} links what it holds of {entry} already"
+            + (f" ({held})" if held else ""))
+        vid = held
+    else:
+        if km[name] == "real":
+            # Chopin's folder is still a real one (iso-store.md I7 links it): no link there, its
+            # entry's latest held and made whole (a pruned one fetched back from Bigfoot).
+            rc, out = m.vs("hold", entry, bridge, "--hours", a.bridge_hours)
+            if rc == 0:
+                vid = next((l.split()[1] for l in out.splitlines() if l.split()[:1] == [entry]), None)
+                bridged = True
+                rc, _ = m.vs("fetch", f"{entry}@{vid}") if vid else (1, "")
+        else:
+            rc, out = m.vs("link", "--inputs", entry, "--hold", bridge, "--hours", a.bridge_hours)
+            vid = vid_of(out, entry) if rc == 0 else None
+            bridged = rc == 0          # (a failed link --hold leaves no hold of its own)
+        if rc == SSH_FAILED:
+            say(f"{m.target} is out of reach: {h.name} links what it holds of {entry} already"
+                + (f" ({held})" if held else ""))
+            vid, bridged = held, False
+        elif rc != 0:
+            if bridged:
+                m.vs("release", bridge, entry)
+            return mapped(rc, f"{m.target}: {entry}"), None
+        elif not vid:
+            m.vs("release", bridge, entry)
+            raise Fail(f"{m.target}: {entry} gave no version")
+    try:
+        rc, out = h.vs("link", "--inputs", entry + (f"@{vid}" if vid else ""), *hold_args(a.token, a.pid, a.hours))
+        rc = mapped(rc, f"{h.target}: link --inputs {entry}")
+        got = vid_of(out, entry) if rc == 0 else None
+    finally:
+        if bridged:
+            r, _ = m.vs("release", bridge, entry)
+            if r != 0:
+                say(f"{m.target}: the hold {bridge} on {entry} stays until it expires ({a.bridge_hours} h)")
+    if rc:
+        return rc, None
+    if not got:
+        raise Fail(f"{h.target}: link --inputs {entry} printed no version")
+    return 0, f"{h.target}:{h.dir}/{name}\t{entry}@{got}"
+
+
+def cmd_ensure(a):
+    names = []
+    for n in a.names:
+        n = n[len(PREFIX):] if n.startswith(PREFIX) else n
+        if not NAME_RE.fullmatch(n) or n in (".", ".."):
+            raise Fail(f"not a rebuild inputs folder name: {n!r}", 2)
+        if n not in names:
+            names.append(n)
+    h = Host(a.host) if a.host else Host(here())
+    m = mirror()
+    kh = h.kinds(names)
+    km = None
+    if h != m and any(kh[n] not in ("real",) for n in names):
+        try:
+            km = m.kinds(names)
+        except Fail as e:
+            say(str(e))
+    # Chopin's short hold for H's fetch: under T (so --release T finds one a crash left), else
+    # a token of this run's own.
+    bridge = a.token or f"inputs-ensure-{here()}-{os.getpid()}"
+    rcs = []
+    for n in names:
+        try:
+            rc, line = ensure_one(n, h, m, kh, km, a, bridge)
+        except Fail as e:
+            say(f"{PREFIX}{n}: {e}")
+            rc, line = e.rc, None
+        if rc == 4:
+            say(f"{PREFIX}{n}: no such entry (and no real folder on {h.name})")
+        elif rc:
+            say(f"{PREFIX}{n}: not ensured on {h.name} (exit {rc})")
+        if line:
+            print(line, flush=True)
+        rcs.append(rc)
+    return next((c for c in WORST if c in rcs), 0)
+
+
+def cmd_release(a):
+    h = Host(a.host) if a.host else Host(here())
+    m = mirror()
+    rc = 0
+    for x in ([h] if h == m else [h, m]):
+        r, out = x.vs("release", a.release)
+        if r == 0:
+            names = [l.split()[0] for l in out.splitlines() if l.split()]
+            if names:
+                say(f"{x.name}: released {a.release} on {' '.join(names)}")
+        elif x == h:
+            say(f"{x.target}: release {a.release} failed (exit {r})")
+            rc = 1
+        else:
+            say(f"{x.target}: release {a.release} failed (exit {r}); its holds expire by themselves")
+    return rc
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="inputs-ensure", description=__doc__.split("\n\n")[0])
+    p.add_argument("names", nargs="*", metavar="NAME")
+    p.add_argument("--host")
+    p.add_argument("--token")
+    p.add_argument("--pid", type=int)
+    p.add_argument("--hours", type=float)
+    p.add_argument("--release", metavar="TOKEN")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 2
+    a.bridge_hours = os.environ.get("BKO_INPUTS_BRIDGE_HOURS") or "6"
+    try:
+        float(a.bridge_hours)
+    except ValueError:
+        p.error(f"BKO_INPUTS_BRIDGE_HOURS is a number of hours, not {a.bridge_hours!r}")
+    for t in (a.token, a.release):
+        if t is not None and not TOKEN_RE.fullmatch(t):
+            p.error(f"not a hold token: {t!r} ([A-Za-z0-9][A-Za-z0-9._+-]*)")
+    if a.release:
+        if a.names or a.token or a.pid is not None or a.hours is not None:
+            p.error("--release T [--host H] takes nothing else")
+    elif not a.names:
+        p.error("name at least one rebuild inputs folder (or --release T)")
+    if (a.pid is not None or a.hours is not None) and not a.token:
+        p.error("--pid and --hours go with --token T")
+    if a.pid is not None and a.pid <= 0:
+        p.error("--pid is a process id")
+    if a.hours is not None and a.hours <= 0:
+        p.error("--hours is a number of hours (> 0)")
+    try:
+        return cmd_release(a) if a.release else cmd_ensure(a)
+    except Fail as e:
+        say(str(e))
+        return e.rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

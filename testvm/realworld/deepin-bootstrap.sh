@@ -4,10 +4,15 @@
 # deepin's own installer backend in a chroot of the ISO's live root:
 # deepin-installer-config, deepin-installer-parted and the installer's hook
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
-# HooksManager runs them.  Groundwork for BackShot1 on the Thinkpad (the
-# Lenovo A100); docs/design/deepin.md has the research.  NOT YET REHEARSED:
-# nothing here has run (deepin-bootstrap-qemu.sh is the rehearsal).  As root,
-# on the rescue:
+# HooksManager runs them.  Groundwork for BackShot1 on the A100;
+# docs/design/deepin.md has the research.  Rehearsed to a PASS by
+# deepin-bootstrap-qemu.sh (run 6, b6d24066, 2026-12-13), started under umask
+# 077.  On real hardware, x13: the first install (2026-12-13), from a caller
+# with umask 077, was unusable, which is why the caller's umask and environment
+# are no longer used (below); reinstalled the same day with b6d24066, and both
+# typed boots on 2026-12-14 were good (the second: systemd "running", no failed
+# unit).
+# As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
 #
@@ -20,7 +25,8 @@
 #             (the fixed host key), BackShot1's keys/ on the backup drive; the
 #             desktop user's password is kept there too, in deepin-password
 #             (made on the first run, 0600)
-#   HOSTNAME  default thinkpad; TIMEZONE default Europe/Paris
+#   HOSTNAME  default a100: on another testbed give its name (x13), which
+#             BackShot1 then looks for; TIMEZONE default Europe/Paris
 #   --luks    the installer's "full disk encryption" (DI_PARTITION_TYPE 2),
 #             its passphrase KEYS_DIR/disk-passphrase's bytes (printf '%s', no
 #             final newline; printable ASCII without ', below)
@@ -40,10 +46,11 @@
 # usec-askpass" (deepin's own askpass, which asks through Plymouth at boot).
 # GRUB with shim in EFI/deepin, the NVRAM entry "deepin"
 # (\EFI\deepin\shimx64.efi), shim also as EFI/boot/bootx64.efi; grub.cfg
-# written by deepin-immutable-ctl admin deploy, with root=UUID= (Roota) and
-# persistent=UUID= (_dde_data); the 6.18 kernel (the ISO's default "Install
-# Deepin 25 with kernel 6.18" entry: its oem hook 04_set_kernel purges the
-# 6.6 one); the desktop user bko.  Then only: root's authorized_keys (in
+# written by deepin-immutable-ctl admin deploy, with root=UUID= (Roota);
+# _dde_data's UUID is in the initrd, not on the command line (from
+# /usr/share/initramfs-tools/conf.d/persistent_uuid.conf); the 6.18 kernel
+# (the ISO's default "Install Deepin 25 with kernel 6.18" entry: its oem hook
+# 04_set_kernel purges the 6.6 one); the desktop user bko.  Then only: root's authorized_keys (in
 # /persistent/root, where fstab binds /root from; root's password stays
 # locked), the fixed host key, openssh-server (deepin's desktop has none: its
 # debs go in through the installer's own oem/deb mechanism, below), ssh
@@ -86,15 +93,41 @@
 # checked for nomodeset.
 #
 # The installer's own side effects on the machine that runs it, which this
-# can't avoid (they are in its hook functions): swapoff -a (the rescue's own
-# swap too), deleting the NVRAM's dump-* variables before grub-install, and
+# can't avoid (they are in its hook functions): deleting the NVRAM's dump-* variables before grub-install, and
 # the LUKS passphrase on a "bash -c" command line while
 # deepin-installer-parted formats and opens the volume (echo '...' |
-# cryptsetup).  One it would have, which this refuses: setup_swap (after
-# that swapoff -a) turns on every swap partition of every disk and genfstab
-# writes them into the installed fstab, so a swap partition on any disk but
-# SERIAL's stops this before the erase.  Everything this mounts is in a
-# mount namespace of its own, so nothing of the chroot outlives the run.
+# cryptsetup).  Two it would have, which this prevents: setup_swap (after a
+# swapoff -a) turns on every swap partition of every disk, and genfstab
+# writes them into the installed fstab; and where no swap is on (--luks:
+# setup_swap leaves LVs alone), generate_fstab writes the first swap lsblk
+# shows, of any kind.  So a swap on any disk but SERIAL's stops this before
+# the erase, and the rescue's own (zram0, which lsblk lists before an NVMe
+# disk) is off, and gone from udev's database, from just before the erase to
+# the end.  lsblk takes a device's type and UUID from that database, also in
+# the chroot, where udevadm settle does nothing: a wrapper around
+# deepin-installer-parted (in the chroot's /run) has udev read the new
+# partitions and LVs again before the installer looks at them.  Everything
+# this mounts is in a mount namespace of its own, so nothing of the chroot
+# outlives the run.
+#
+# The kernel that runs is the rescue's, whose modules the live root doesn't
+# have, and the installer's deepin-immutable-mount-root stops unless
+# "modprobe overlay" succeeds: the rescue's /lib/modules/$(uname -r) is bound
+# read-only into the live root.  Not into /target: nothing the hooks run there
+# calls modprobe, and update-initramfs -k all and the ostree commits would
+# pick the directory up.  A check after the hooks looks for that kernel's name
+# in the installed system.
+#
+# Nothing of the caller's reaches the installer but the arguments: umask 022
+# (deepin's installer makes the installed system's own directories with mkdir
+# -p), and a fixed environment, stdin and SIGPIPE (the re-exec below).  What is
+# secret is made private where it is written, and the last check looks at the
+# installed system as a user who isn't root.
+#
+# If the hooks fail, the log has where (BKO-ERR lines: each command that
+# failed in a job, as written, its variables not expanded) and, before
+# everything is unmounted, the mounts, the disk and the kernel's last
+# messages (evidence).
 #
 # openssh-server's debs: from ISO's name with .debs for .iso beside it, if
 # its SHA256SUMS checks; otherwise downloaded once (this needs the network)
@@ -105,6 +138,11 @@
 # Prints BKO-DEEPIN-INSTALL-OK.
 
 set -euo pipefail
+# Before anything is made, and for everything this starts.  With the caller's
+# 077 deepin's installer left /usr, /etc, /var and the overlays' upper dirs
+# 0700, and no service of the installed system that isn't root's could start
+# (x13).  Each secret below has a umask 077 of its own.
+umask 022
 ARGS=("$@")
 LUKS=no
 if [[ ${1:-} == --luks ]]; then LUKS=yes; shift; fi
@@ -113,7 +151,7 @@ if (($# < 3 || $# > 5)); then echo "$USAGE" >&2; exit 1; fi
 SERIAL=$1
 ISO=$2
 KEYS=$3
-HOST=${4:-thinkpad}
+HOST=${4:-a100}
 TZONE=${5:-Europe/Paris}
 ISO_SHA256=580b40c25ab5c437581db27dbd0fa3157499145e76dfcfefa0ec3c69ff3fe4ef
 ISO_NAME=deepin-desktop-community-25.3.0-amd64.iso
@@ -125,6 +163,7 @@ LIVE=/usr/lib/live/mount/medium          # the installer's DI_LIVE_DIR_ENV
 CONF=/etc/deepin-installer/deepin-installer.conf
 TOOLS=/usr/share/deepin-installer/tools
 CRYPT_MAP=luks_crypt0
+SYS_BLOCK=/sys/block
 # The ISO's grub.cfg, "Install Deepin 25 with kernel 6.18 desktop", as GRUB
 # hands it to the kernel.
 LIVE_CMDLINE="BOOT_IMAGE=/live/vmlinuz.efi boot=live union=overlay livecd-installer locales=zh_CN.UTF-8 console=tty splash --"
@@ -273,19 +312,169 @@ serial_disks() {
     awk -v s="$1" 'NF == 2 && $2 == s { print $1 }'
 }
 
-# swaps_outside NODES: the swap partitions (stdin: lsblk -rnpo
-# NAME,FSTYPE,TYPE) that aren't among NODES (one per line: the disk to
+# swaps_outside NODES: the swaps of any type, zram too (stdin: lsblk -rnpo
+# NAME,FSTYPE,TYPE), that aren't among NODES (one per line: the disk to
 # erase and everything on it).  The installer's setup_swap turns on every
 # swap partition lsblk shows and genfstab writes each into the installed
-# fstab.
+# fstab; with none on, generate_fstab writes the first swap lsblk shows,
+# whatever device it is.
 swaps_outside() {
     BKO_NODES=$1 awk 'BEGIN { n = split(ENVIRON["BKO_NODES"], a, "\n"); for (i = 1; i <= n; i++) skip[a[i]] = 1 }
-        $2 == "swap" && $3 == "part" && !($1 in skip) { print $1 }'
+        $2 == "swap" && !($1 in skip) { print $1 }'
+}
+
+# swap_unit DEV: the active systemd swap unit that has DEV on (the rescue's
+# zram0 is systemd-zram-generator's dev-zram0.swap), or nothing.
+swap_unit() {
+    local u
+    u=$(systemd-escape -p --suffix=swap "$1" 2>/dev/null) || return 1
+    [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
+    printf '%s\n' "$u"
+}
+# zram_forget DEV: DEV (/dev/zramN, its swap unit stopped) emptied, and udev
+# told.  Stopping its setup service (BindsTo= the swap unit, so it was going
+# down anyway) resets it to 0 bytes, but the kernel sends no uevent for a
+# change to size 0: udev's database would say ID_FS_TYPE=swap until the next
+# boot, and lsblk (2.40 and 2.41: it hides no empty device but a loop)
+# would show it.
+zram_forget() {
+    local z=${1#/dev/}
+    systemctl stop "systemd-zram-setup@$z.service" || true
+    for _ in $(seq 20); do
+        [[ $(cat "$SYS_BLOCK/$z/size") != 0 ]] || break
+        echo 1 2>/dev/null >"$SYS_BLOCK/$z/reset" || true
+        sleep 0.5
+    done
+    [[ $(cat "$SYS_BLOCK/$z/size") == 0 ]] || die "the rescue's $1 didn't reset"
+    timeout 60 udevadm trigger --action=change --settle "$1" || die "udev didn't look at $1 again"
+}
+# host_swaps_off SWAPS: every swap in SWAPS (/proc/swaps) off until the end,
+# each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for none) before
+# it is touched, so cleanup brings it back whatever fails here.  A unit's goes
+# off through systemctl, and a zram device with it (zram_forget).
+host_swaps_off() {
+    local s prio u
+    while read -r s _ _ _ prio; do
+        [[ $s == /* ]] || continue
+        u=$(swap_unit "$s") || u=-
+        HOST_SWAPS+=("$s $prio $u")
+        if [[ $u == - ]]; then
+            swapoff "$s" || die "couldn't turn the rescue's swap $s off"
+        else
+            systemctl stop "$u" || die "couldn't stop the rescue's swap $s ($u)"
+            case $s in /dev/zram*) zram_forget "$s" ;; esac
+        fi
+        echo "the rescue's swap $s is off until the end (priority $prio$([[ $u == - ]] || echo ", $u"))"
+    done < <(tail -n +2 "$1")
+}
+# host_swaps_back: those swaps on again.  Only warns.
+host_swaps_back() {
+    local r s prio u
+    for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
+        read -r s prio u <<<"$r"
+        if [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
+        elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
+        else swapon "$s" || echo "couldn't turn $s on again" >&2
+        fi
+    done
+    HOST_SWAPS=()
 }
 
 # fstab_swaps: the source of each swap line of an fstab (stdin).
 fstab_swaps() {
     awk '$1 !~ /^#/ && $3 == "swap" { print $1 }'
+}
+
+# has_step LIST STEP: DI_HOOKS_LIST (LIST, ;-separated directories) has the
+# step STEP.  init_hookslist joins its paths with a double slash
+# (.../tools/hooks//before_chroot), so each run of slashes counts as one.
+has_step() {
+    [[ ";$(tr -s / <<<"$1");" == *"/hooks/$2;"* ]]
+}
+
+# kernel_traces TARGET RELEASE: what in the installed system at TARGET is
+# named after the kernel RELEASE (the rescue's): a modules directory, an
+# initrd, in /boot, the deployments or the overlay layers, or a grub.cfg that
+# names it.
+kernel_traces() {
+    local d
+    for d in "$1/usr/lib/modules" "$1/boot" "$1/ostree/deploy" "$1/persistent/ostree/data" "$1/persistent/overlay"; do
+        [[ ! -d $d ]] || find "$d" -name "*$2*" -prune -print
+    done
+    [[ ! -f $1/boot/grub/grub.cfg ]] || grep -lF -- "$2" "$1/boot/grub/grub.cfg" || true
+}
+
+# evidence: what a failed run leaves, printed before cleanup unmounts it.  No
+# process list (the LUKS passphrase is on deepin-installer-parted's command
+# lines), and of the installer's config and logs only what holds no secret.
+evidence() {
+    set +e
+    echo "== $(date +%T) what the failed run left, before the clean-up"
+    echo "-- mounts in the live root's chroot"
+    awk -v r="$R/" 'index($5, r) == 1' /proc/self/mountinfo | cut -c1-700
+    echo "-- the disk and the swaps"
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS "$DISK"
+    cat /proc/swaps
+    echo "-- space"
+    df -h "$W" "$R/target" "$R/target/boot" "$R/target/boot/efi" "$R/target/persistent" 2>/dev/null
+    echo "-- the installer's devices"
+    grep -hE '^DI_(MOUNTS_POINTS|BOOTLOADER|(ROOT|BOOT|DATA)_DEVICE_CONFIG) *=' "$R$CONF"
+    echo "-- kernels, deployments and boot files in the target"
+    ls -la "$R/target/boot" "$R/target/usr/lib/modules" "$R/target/ostree/deploy/deepin/deploy" "$R/target/persistent/ostree/data" 2>&1
+    echo "-- the end of unsquashfs.log"
+    tail -c 500 "$R/var/log/deepin-installer/unsquashfs.log" 2>/dev/null | tr '\r' '\n' | tail -n 5
+    echo "-- the kernel's last messages"
+    dmesg | tail -n 60
+    echo "== end of what the failed run left"
+}
+
+# take_apart DISK: the swaps on DISK off, its VGs deactivated and its LUKS
+# mappings closed.  Twice, as each can hold the other open (LVM on LUKS,
+# deepin's own layout, needs the VG down first; LUKS on an LV the mapping
+# closed first).  Failures are left to the caller's look at what still is on
+# DISK.
+take_apart() {
+    local n vg
+    for n in $(lsblk -lnpo NAME "$1"); do swapoff "$n" 2>/dev/null || true; done
+    for _ in 1 2; do
+        # shellcheck disable=SC2046
+        for vg in $(pvs --noheadings -o vg_name $(lsblk -lnpo NAME "$1") 2>/dev/null | sort -u); do vgchange -an "$vg" || true; done
+        for n in $(lsblk -lnpo NAME,TYPE "$1" | awk '$2 == "crypt" { print $1 }' | sort -u); do cryptsetup close "$n" || true; done
+    done
+}
+
+# closed_dirs DIR...: those of the directories that a user who isn't root
+# can't list and enter (no r and x for others), as "MODE DIR", and those that
+# aren't there (a pattern that matched nothing).
+closed_dirs() {
+    local d m
+    for d in "$@"; do
+        if [[ ! -d $d ]]; then echo "missing $d"; continue; fi
+        m=$(ls -ld "$d/.")
+        m=${m:0:10}
+        [[ ${m:7:1} == r && ${m:9:1} == [xt] ]] || echo "$m $d"
+    done
+}
+# open_dirs TARGET ROOTA DATA: the directories that have to be open to
+# everyone: in the mounted TARGET, on ROOTA (its own ones, under TARGET's
+# mounts) and on DATA (_dde_data).  All 0755 (/tmp 1777) where umask 022 made
+# them, as far as run 5 shows them.  Left out: /boot and /root (0700 in run 5
+# too), and what run 5 doesn't show and no one enters by its path (the
+# overlays' work dirs, the deployments' own top directories).
+open_dirs() {
+    local t=$1 r=$2 p=$3
+    printf '%s\n' "$t" "$t"/{usr,usr/bin,usr/sbin,usr/lib,usr/lib/systemd,usr/local,etc,opt,var,var/lib,home} \
+        "$r" "$r"/{dev,etc,home,media,mnt,opt,persistent,proc,run,srv,sys,sysroot,tmp,usr,var} \
+        "$r"/ostree{,/deploy,/deploy/deepin,/deploy/deepin/deploy} "$r"/ostree/deploy/deepin/deploy/*/{usr,etc} \
+        "$p" "$p"/{home,var,ostree,ostree/data,overlay,overlay/data} \
+        "$p"/overlay/data/*.[0-9]* "$p"/overlay/data/*.[0-9]*/*-upper "$p"/overlay/data/layer-* "$p"/overlay/data/layer-*/{usr,etc,opt}
+}
+
+# nvram_entry: the number of the first deepin entry that boots shim, from
+# "efibootmgr -v" (stdin).  It reads to the end: leaving at the match would
+# kill efibootmgr by SIGPIPE where the list is long, and pipefail the script.
+nvram_entry() {
+    awk '!found && tolower($0) ~ /deepin/ && tolower($0) ~ /shimx64.efi/ { sub(/^Boot/, "", $1); sub(/\*.*/, "", $1); print $1; found = 1 }'
 }
 
 [[ $HOST =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "HOSTNAME \"$HOST\" isn't a plain host name"
@@ -296,8 +485,20 @@ fstab_swaps() {
 # A mount namespace of its own: the installer mounts and unmounts freely
 # (umount -Rlf /target, binds of /run and /dev), and none of it may reach
 # the rescue's own mounts; whatever is left goes with the namespace.
+# And nothing of the caller's, so that an ssh session, a systemd unit and a
+# console give the same install: the environment is this list (in_r gives the
+# chroot its own; here LC_ALL, LVM's, BASH_ENV or TMPDIR would change what the
+# rescue's tools print and do), stdin is /dev/null (ssh's is a pipe, a unit's
+# /dev/null), and SIGPIPE kills again (systemd starts a unit with it ignored,
+# a shell can't undo that and every child inherits it: python3 does).
 if [[ ${BKO_DEEPIN_NS:-} != 1 ]]; then
-    exec unshare --mount --propagation private env BKO_DEEPIN_NS=1 bash "$0" "${ARGS[@]}"
+    command -v python3 >/dev/null || die "this system has no python3"
+    exec unshare --mount --propagation private \
+        env -i BKO_DEEPIN_NS=1 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb LANG=C.UTF-8 \
+        python3 -I -c 'import os, signal, sys
+for s in (signal.SIGPIPE, signal.SIGXFSZ):    # python itself ignores both
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "${ARGS[@]}" </dev/null
 fi
 [[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI"
 [[ -s $ISO ]] || die "no $ISO"
@@ -306,11 +507,14 @@ DEBS=${ISO%.iso}.debs
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do [[ -s $KEYS/$f ]] || die "no $KEYS/$f"; done
 KEY=$KEYS/disk-passphrase
 [[ $LUKS == no ]] || check_passphrase "$KEY"
-for t in sha256sum wipefs blockdev chroot lsblk findmnt efibootmgr systemctl python3 awk cryptsetup vgchange base64 unshare; do
+for t in sha256sum wipefs blockdev chroot lsblk findmnt mountpoint efibootmgr systemctl systemd-escape udevadm python3 awk \
+         cryptsetup vgchange pvs lvs blkid sfdisk dd swapon swapoff base64 unshare; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 grep -qw overlay /proc/filesystems || modprobe overlay || die "no overlayfs"
 grep -qw squashfs /proc/filesystems || modprobe squashfs || die "no squashfs"
+KREL=$(uname -r)
+[[ -s /lib/modules/$KREL/modules.dep ]] || die "this system has no /lib/modules/$KREL: the installer's modprobe needs it"
 ! findmnt -rn "$W" >/dev/null || die "$W is mounted already"
 ! [[ -e /dev/mapper/$CRYPT_MAP ]] || die "/dev/mapper/$CRYPT_MAP is open already: an earlier run's? cryptsetup close $CRYPT_MAP"
 
@@ -324,11 +528,11 @@ iso_src=$(findmnt -nvo SOURCE -T "$ISO")
 iso_disk=$(lsblk -no PKNAME "$iso_src" 2>/dev/null | head -n 1)
 [[ /dev/$iso_disk != "$DISK" ]] || die "$ISO is on $DISK, the disk to erase"
 part() { case $DISK in *[0-9]) echo "${DISK}p$1" ;; *) echo "$DISK$1" ;; esac; }
-# No swap partition on any other disk: before_chroot/02_parted_manager's
-# setup_swap would turn it on and genfstab would write it into the installed
-# fstab (swaps_outside).
-foreign=$(lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")")
-[[ -z $foreign ]] || die "swap partitions on other disks: $(echo $foreign); the installer would turn them on and write them into the installed fstab"
+# No swap on any other disk: the installer would write it into the installed
+# fstab (swaps_outside).  The rescue's own zram is turned off before the
+# erase.
+foreign=$(lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")" | sed '\|^/dev/zram|d')
+[[ -z $foreign ]] || die "swap on other disks: $(echo $foreign); the installer would write it into the installed fstab"
 
 step "the ISO's SHA-256"
 sum=$(sha256sum "$ISO" | cut -d' ' -f1)
@@ -336,12 +540,15 @@ sum=$(sha256sum "$ISO" | cut -d' ' -f1)
 
 mkdir -p "$W"
 mount -t tmpfs -o size=3G,mode=0700 bko-deepin "$W"
-mkdir -p "$W"/{iso,base,extra,upper,work,root,oem}
+mkdir -p "$W"/{iso,base,extra,upper,work,root,oem,roota,data}
 R=$W/root
 VG=
+HOOKS_BEGUN=
+HOST_SWAPS=()
 cleanup() {
     set +e
     rm -f "$R/run/bko-deepin-password"
+    for m in "$W/roota" "$W/data"; do mountpoint -q "$m" && umount "$m"; done
     findmnt -rn "$R/target" >/dev/null && umount -R "$R/target" 2>/dev/null || umount -Rl "$R/target" 2>/dev/null
     for s in $(lsblk -lnpo NAME "$DISK" 2>/dev/null); do swapoff "$s" 2>/dev/null; done
     [[ -z $VG ]] || vgchange -an "$VG" >/dev/null 2>&1
@@ -350,9 +557,10 @@ cleanup() {
     for m in "$W/extra" "$W/base" "$W/iso"; do mountpoint -q "$m" && umount "$m"; done
     mountpoint -q "$W" && umount "$W"
     rmdir "$W" 2>/dev/null
+    host_swaps_back
     return 0
 }
-trap cleanup EXIT
+trap 'st=$?; ((st == 0)) || [[ -z $HOOKS_BEGUN ]] || evidence; cleanup' EXIT
 
 step "the live root's chroot (filesystem-extra over filesystem, as filesystem.module stacks them)"
 mount -o loop,ro "$ISO" "$W/iso"
@@ -385,11 +593,23 @@ mount -t tmpfs -o mode=0755 run "$R/run"
 if [[ -d /run/udev ]]; then mkdir -p "$R/run/udev"; mount --bind /run/udev "$R/run/udev"; fi
 mount -t tmpfs -o mode=1777 tmp "$R/tmp"
 mkdir -p "$R/tmp/.X11-unix"          # setup_mountpoint binds it into the target
+# The running kernel's modules (the header says why); the mount point is made
+# in the overlay's upper layer, in RAM.
+mkdir -p "$R/usr/lib/modules/$KREL"
+mount --bind "/lib/modules/$KREL" "$R/usr/lib/modules/$KREL"
+mount -o remount,bind,ro "$R/usr/lib/modules/$KREL"
 in_r() {
     chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb LANG=C.UTF-8 "$@"
 }
 deepin_sh() {        # deepin_sh SCRIPT: bash in the chroot, the installer's environment and functions loaded
     in_r bash -c "set -e; source $TOOLS/scripts/init_environment.sh >/dev/null; source \$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh; $1"
+}
+in_r modprobe overlay || die "the live root's modprobe doesn't find overlay for the running kernel $KREL: deepin-immutable-mount-root would stop"
+# other_swaps: the swaps off DISK, as this system's lsblk shows them, then as
+# the live root's (the installer's) does.  && keeps a failed lsblk a failure.
+other_swaps() {
+    lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")" &&
+        in_r lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(in_r lsblk -lnpo NAME "$DISK")"
 }
 echo "live root: $(sed -n 's/^PRETTY_NAME=//p' "$R/usr/lib/os-release"), immutable base $(cat "$R/etc/immutable.conf/base-name"), kernel $KVER"
 
@@ -402,6 +622,7 @@ for k in DI_EFI_SIZE_CONFIG:$EFI_MIB DI_BOOT_SIZE_CONFIG:$BOOT_MIB DI_ROOTA_SIZE
 done
 pwfile=$KEYS/deepin-password
 if [[ ! -s $pwfile ]]; then
+    rm -f "$pwfile"      # an empty one would keep its mode
     (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=\n' >"$pwfile")
     echo "made $USERNAME's password: $pwfile"
 fi
@@ -423,8 +644,9 @@ job=$R$TOOLS/hooks/in_chroot/04_set_kernel.job
 set_kernel_rewrite "$KVER" <"$job" >"$job.bko" && mv "$job.bko" "$job"
 hooks=$(deepin_sh 'installer_get DI_HOOKS_LIST')
 echo "hooks: $hooks"
-[[ ";$hooks;" == *"/hooks/before_chroot;"* && ";$hooks;" == *"/hooks/ostree;"* && ";$hooks;" == *"/hooks/user_config;"* ]] ||
-    die "DI_HOOKS_LIST has no before_chroot, ostree or user_config step: the jobs below need them"
+for s in before_chroot ostree user_config; do
+    has_step "$hooks" "$s" || die "DI_HOOKS_LIST has no $s step: the jobs below need before_chroot, ostree and user_config"
+done
 # This run's three jobs (the header says why), in the places the hooks'
 # order (by name, case ignored) gives them: after 02_parted_manager, after
 # 14_mount_bind_device, before 02_setup_user_info.
@@ -498,18 +720,24 @@ fi
 cp "$DEBS"/*.deb "$W/oem/deb/"
 sed 's/^/  /' "$DEBS/SHA256SUMS"
 
+# The rescue's own swap off, and out of lsblk's sight, or generate_fstab could
+# write it into the installed fstab.
+step "the rescue's own swap off"
+host_swaps_off /proc/swaps
+foreign=$(other_swaps) || die "couldn't list the swaps with lsblk, here or in the live root"
+[[ -z $foreign ]] || die "lsblk still shows swap off $DISK: $(echo $foreign); the installer would write it into the installed fstab"
+
 # The erase comes only now, after every check of the ISO, its installer and
 # the merged config, and after the debs.
 step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK"))"
 lsblk -o NAME,SIZE,FSTYPE,LABEL "$DISK"
-for m in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }'); do cryptsetup close "$m"; done
-for vg in $(lsblk -lnpo NAME "$DISK" | xargs -r pvs --noheadings -o vg_name 2>/dev/null | sort -u); do vgchange -an "$vg"; done
-for s in $(lsblk -lnpo NAME "$DISK"); do swapoff "$s" 2>/dev/null || true; done
+take_apart "$DISK"
 # Only the disk and its partitions are left to wipe: an md, bcache or other
-# device stacked on it (and perhaps on another disk) is the person's to take
-# apart, not wipefs's (which would write through it to its other members).
+# device stacked on it (and perhaps on another disk), or a mapping that
+# didn't close, is the person's to take apart, not wipefs's (which would
+# write through it to its other members).
 stacked=$(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 != "disk" && $2 != "part" { print $1 }')
-[[ -z $stacked ]] || die "$DISK still has $(echo $stacked) on it (md, bcache or another stacked device): take it apart first"
+[[ -z $stacked ]] || die "$DISK still has $(echo $stacked) on it (md, bcache, a mapping in use or another stacked device): take it apart first"
 wipefs -a $(lsblk -lnpo NAME "$DISK" | sort -r) >/dev/null
 sectors512=$(blockdev --getsz "$DISK")
 dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
@@ -518,11 +746,49 @@ blockdev --rereadpt "$DISK"
 udevadm settle
 
 step "the installer's hooks, in DI_HOOKS_LIST's order (HooksManagerPrivate::install)"
+mkdir -p "$R/run/bko-bin"
+cat >"$R/run/bko-bin/deepin-installer-parted" <<'EOF'
+#!/bin/bash
+# BackOtter (deepin-bootstrap.sh): deepin-installer-parted, then udev's view
+# of the disk made fresh.  The hooks read types and UUIDs with lsblk, from
+# udev's database (shrink_filesystem at once, the fstab and crypttab later),
+# and the installer's udevadm settle does nothing in a chroot: a filesystem
+# made before udev watched its device would stay unknown.  BKO_DISK is the
+# disk.
+set -e -o pipefail
+/usr/bin/deepin-installer-parted "$@"
+for n in $(lsblk -lno KNAME "$BKO_DISK" | sort -u); do echo change >"/sys/class/block/$n/uevent"; done
+for _ in $(seq 120); do
+    sleep 0.5
+    blank=$(lsblk -rno KNAME,TYPE,FSTYPE "$BKO_DISK" | awk '$2 != "disk" && $3 == "" { print $1 }')
+    [ -n "$blank" ] || [ -e /run/udev/queue ] || break
+done
+if [ -n "$blank" ]; then echo "deepin-bootstrap: lsblk shows no filesystem type on" $blank >&2; exit 1; fi
+if [ -e /run/udev/queue ]; then echo "deepin-bootstrap: udev is still busy after a minute" >&2; exit 1; fi
+# Still no swap but the disk's (generate_fstab takes the first lsblk shows).
+nodes=$(lsblk -lnpo NAME "$BKO_DISK")
+other=$(lsblk -rnpo NAME,FSTYPE | awk '$2 == "swap" { print $1 }' | { grep -vxF "$nodes" || true; })
+if [ -n "$other" ]; then echo "deepin-bootstrap: lsblk shows swap off $BKO_DISK:" $other >&2; exit 1; fi
+EOF
+chmod 755 "$R/run/bko-bin/deepin-installer-parted"
+# Read by every bash the hooks start (BASH_ENV), also in /target, where /run
+# is bound: the jobs run under bash -e, which says nothing about the command
+# it stopped at.  Only for hook_manager.sh and the jobs, by their names.
+cat >"$R/run/bko-hook-env" <<'EOF'
+case $0 in
+*/hook_manager.sh|*.job)
+    bko_err() { echo "BKO-ERR $1 $2:$3: ${4%%$'\n'*}" >&2; }
+    set -E
+    trap 'bko_err $? "${BASH_SOURCE[0]}" $LINENO "$BASH_COMMAND"' ERR ;;
+esac
+EOF
 cat >"$R/run/bko-run-hooks.sh" <<'EOF'
 set -e
 source /usr/share/deepin-installer/tools/scripts/init_environment.sh >/dev/null
 source "$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh"
 mkdir -p /var/log/deepin-installer
+export BKO_DISK=$1 PATH=/run/bko-bin:$PATH
+export BASH_ENV=/run/bko-hook-env
 IFS=';' read -ra steps <<<"$(installer_get DI_HOOKS_LIST)"
 for d in "${steps[@]}"; do
     [ -d "$d" ] || continue
@@ -531,14 +797,16 @@ for d in "${steps[@]}"; do
     # hidden files.
     while IFS= read -r job; do
         echo "BKO-HOOK ${job#$DI_INSTALL_TOOLS_DIR_ENV/}"
-        bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job" || { echo "BKO-HOOK-FAILED $job"; exit 1; }
+        # Its stdin is /dev/null, not the rest of this loop's list.
+        bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job" </dev/null || { echo "BKO-HOOK-FAILED $job"; exit 1; }
     done < <(find "$d" -mindepth 1 -maxdepth 1 ! -name '.*' | awk '{ print tolower($0) "\t" $0 }' | LC_ALL=C sort | cut -f2-)
 done
 echo BKO-HOOKS-OK
 EOF
 t0=$(date +%s)
 rc=0
-in_r bash /run/bko-run-hooks.sh 2>&1 | tee "$W/hooks.log" || rc=$?
+HOOKS_BEGUN=yes
+in_r bash /run/bko-run-hooks.sh "$DISK" 2>&1 | tee "$W/hooks.log" || rc=$?
 echo "the hooks took $(( $(date +%s) - t0 )) s"
 grep -qx BKO-HOOKS-OK "$W/hooks.log" || die "the installer's hooks didn't finish (exit $rc): $(grep -m1 BKO-HOOK-FAILED "$W/hooks.log" || tail -n 3 "$W/hooks.log")"
 
@@ -566,21 +834,26 @@ for spec in $(fstab_swaps <"$T/etc/fstab"); do
     esac
     [[ -n $dev ]] && grep -qxF "$(readlink -f "$dev")" <<<"$disk_nodes" || die "the installed fstab's swap $spec isn't on $DISK"
 done
+# Nothing of the rescue's kernel (its modules are bound into the live root).
+traces=$(kernel_traces "$T" "$KREL")
+[[ -z $traces ]] || die "the installed system has traces of the rescue's kernel $KREL: $(echo $traces)"
 # 14_zz_bko_target's file goes (the GUI's install has none), and the
 # rescue's own command line (delete_boot_1's fresh /proc) left no nomodeset.
 rm -f "$T/etc/default/grub.d/99-bko-no-os-prober.cfg"
 ! grep -qw nomodeset "$T/etc/default/grub" || die "the installed /etc/default/grub has nomodeset, from the rescue's command line"
 rh=$(root_home <"$T/etc/fstab")
 install -d -m 700 "$T$rh/.ssh"
-install -m 600 "$KEYS/authorized_keys" "$T$rh/.ssh/authorized_keys"
-install -m 600 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key"
+# umask 077 too: not every install(1) creates the file with -m's mode.
+(umask 077
+ install -m 600 "$KEYS/authorized_keys" "$T$rh/.ssh/authorized_keys"
+ install -m 600 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key")
 install -m 644 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
 [[ -x $T/usr/sbin/sshd ]] || die "openssh-server isn't installed in the target"
 systemctl --root="$T" enable ssh.service
 avahi=$(systemctl --root="$T" is-enabled avahi-daemon.service 2>&1 || true)
 [[ $avahi == enabled ]] || systemctl --root="$T" enable avahi-daemon.service
-mkdir -p "$T/var/log/bko-deepin-install"
-cp "$W/hooks.log" "$T/var/log/bko-deepin-install/"
+install -d -m 700 "$T/var/log/bko-deepin-install"
+(umask 077; install -m 600 "$W/hooks.log" "$T/var/log/bko-deepin-install/hooks.log")
 # The user's password, and with --luks the passphrase (and the base64 the
 # config held), in no file of the installed system's /etc, logs, /boot,
 # root's home, overlay layers or ostree repos (bare repos keep file objects
@@ -617,13 +890,33 @@ for u in ssh.service avahi-daemon.service deepin-installer.service deepin-instal
 done
 efibootmgr -v | grep -Ev '^ +(dp|data):' | grep -iE '^Boot(Current|Next|Order)|deepin'
 order=$(efibootmgr | sed -n 's/^BootOrder: //p')
-entry=$(efibootmgr -v | awk 'tolower($0) ~ /deepin/ && tolower($0) ~ /shimx64.efi/ { sub(/^Boot/, "", $1); sub(/\*.*/, "", $1); print $1; exit }')
+entry=$(efibootmgr -v | nvram_entry)
 [[ -n $entry ]] || die "grub-install made no NVRAM entry for \\EFI\\deepin\\shimx64.efi"
 [[ ${order%%,*} == "$entry" ]] || die "Boot$entry (deepin) isn't first in BootOrder: $order"
 echo "NVRAM: Boot$entry deepin, first in BootOrder"
 
+# The last check.  /target is mounted as the next boot mounts it: delete_boot_1
+# ran deepin-immutable-mount-root, the initramfs's own script, for the
+# deployment that boots (in run 5 the same base, layer and upper dirs as on
+# the booted system).  The directories under its mounts are seen through plain
+# binds of Roota and _dde_data.
+step "the installed system as a user who isn't root sees it"
+mount --bind "$T" "$W/roota"
+mount --bind "$T/persistent" "$W/data"
+mapfile -t dirs < <(open_dirs "$T" "$W/roota" "$W/data")
+closed=$(closed_dirs "${dirs[@]}")
+umount "$W/roota"
+umount "$W/data"
+[[ -z $closed ]] || die "only root can enter these directories of the installed system, or they aren't there:
+$closed"
+# What failed on x13: dbus-daemon, started by a user who isn't root.
+chroot "$T" /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups /bin/sh -ec \
+    '/usr/bin/true; /usr/bin/dbus-daemon --version >/dev/null; test -r /etc/passwd; ls /usr/bin /etc /opt /var/lib >/dev/null' ||
+    die "a user who isn't root (uid 65534) can't run programs in the installed system"
+echo "${#dirs[@]} directories are open to everyone, and uid 65534 runs dbus-daemon --version"
+
 step "taking the chroot away"
-cp "$W/hooks.log" /var/log/bko-deepin-install.log 2>/dev/null || true
+(umask 077; install -m 600 "$W/hooks.log" /var/log/bko-deepin-install.log 2>/dev/null) || true
 cleanup
 trap - EXIT
 [[ ! -e /dev/mapper/$CRYPT_MAP ]] || die "$CRYPT_MAP is still open"

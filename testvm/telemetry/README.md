@@ -1,7 +1,8 @@
 # Farm telemetry to Bigfoot
 
 Every 15 minutes each farm host (chopin, cinqcent, cage, copland, czerny,
-choubox) sends one batch to Bigfoot: its journal since the batch before (kernel messages
+clementi; choubox until it left the farm, 2026-12-13) sends one batch to Bigfoot:
+its journal since the batch before (kernel messages
 included) and a snapshot of its state. After a host freezes, the batches
 show what it was doing before, and the time the batches stopped dates the
 freeze. Written after Cage froze twice on 2026-11-16 (16:00 idle, 22:13
@@ -97,9 +98,15 @@ keep them) when storing one would leave Bigfoot's `/var` under 2 GiB free.
 Daily, `bko-log-prune.timer` on Bigfoot (installed by setup) prunes every farm
 log store there to 30 days, even when no batch arrives: the telemetry batches
 (`bko-telemetry-recv --prune`, as bkotel), farm-monitor's
-`/var/log/journal/remote` (`journalctl --vacuum-time`) and the rotated copies
+`/home/journal-remote` (`journalctl --vacuum-time`) and the rotated copies
 under `/var/log/bko-farm` (never the live `.log` files). One line per store in
 `journalctl -u bko-log-prune`.
+
+Each push is an ssh login as bkotel. Setup turns linger on for bkotel, so one
+systemd --user manager stays up instead of a new one per login, and masks the
+desktop user units that manager would try (pulseaudio, gpg-agent sockets,
+gnome-keyring, gcr-ssh-agent, speech-dispatcher): links to /dev/null in
+`~bkotel/.config/systemd/user`, whose dirs belong to root like `~/.ssh`.
 
 ## Install
 
@@ -171,7 +178,7 @@ backups. Readable by root and group `bkotel` (m) only.
 ## Removing
 
     testvm/telemetry/telemetry-setup.sh --uninstall cage          # one host
-    testvm/telemetry/telemetry-setup.sh --uninstall chopin cinqcent cage copland choubox
+    testvm/telemetry/telemetry-setup.sh --uninstall chopin cinqcent cage copland czerny clementi
 
 This stops and removes the timer, units, script, settings and
 `/var/lib/bko-telemetry` (key and spool) and `/run/bko-telemetry` on each host, and drops the host's

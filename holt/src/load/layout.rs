@@ -101,6 +101,30 @@ fn b(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// The key of OpenRC dmcrypt's `swap=` entry E with no `key=`: its
+/// cryptsetup `options=` (dmcrypt's default `-c aes -h sha1 -d
+/// /dev/urandom` when there are none) name it with `-d`/`--key-file`.
+/// None for a `target=`, a `key=`, or options naming no key file (a
+/// passphrase at every boot).
+fn dmcrypt_swap_key(e: &Value) -> Option<String> {
+    if s(e, "type").as_deref() != Some("swap") || s(e, "key_file").is_some() {
+        return None;
+    }
+    let opts = s(e, "cryptsetup_options").unwrap_or_else(|| "-c aes -h sha1 -d /dev/urandom".into());
+    let mut key = None;
+    let mut w = opts.split_whitespace();
+    while let Some(o) = w.next() {
+        if o == "-d" || o == "--key-file" {
+            key = w.next().map(str::to_string);
+        } else if let Some(k) = o.strip_prefix("--key-file=") {
+            key = Some(k.to_string());
+        } else if let Some(k) = o.strip_prefix("-d").filter(|k| !k.is_empty()) {
+            key = Some(k.to_string());
+        }
+    }
+    key
+}
+
 /// `"0x0000000000000001"` or a number.
 fn attrs(v: &Value) -> u64 {
     match v.get("attributes") {
@@ -257,6 +281,112 @@ pub fn for_each_device_mut(v: &mut Value, mut f: impl FnMut(&mut Value)) {
     }
 }
 
+/// A dump from before `rewrite-1`'s fix resolved a UEFI boot entry's
+/// partition (`boot.efi.entries[].partition.device`) on GPT only: an entry
+/// on a dos disk (HD(N,MBR,SIGNATURE,...)) has `device` null, so load made
+/// no entry for it.  Each such entry on a primary partition (1-4) gets the
+/// partition of the one layout disk whose `disk_signature` is SIGNATURE,
+/// as `efi::boot_json` now resolves it (the kernel's SIGNATURE-NN).
+fn mbr_efi_entry_devices(v: &mut Value, disks: &[Disk]) {
+    let Some(entries) = v
+        .at_mut(&["boot", "efi", "entries"])
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for e in entries {
+        let Some(p) = e.get_mut("partition") else {
+            continue;
+        };
+        if s(p, "table").as_deref() != Some("dos")
+            || !p.get("device").is_none_or(Value::is_null)
+        {
+            continue;
+        }
+        let (Some(sig), Some(num)) = (
+            s(p, "uuid").and_then(|u| u32::from_str_radix(&u, 16).ok()),
+            p.get_u64_lenient("number"),
+        ) else {
+            continue;
+        };
+        if sig == 0 || !(1..=4).contains(&num) {
+            continue;
+        }
+        let id = format!("0x{sig:08x}");
+        let mut on = disks.iter().filter(|d| {
+            d.table
+                .as_ref()
+                .is_some_and(|t| t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str()))
+        });
+        let (Some(d), None) = (on.next(), on.next()) else {
+            continue;
+        };
+        if let Some(part) = d.parts.iter().find(|x| u64::from(x.number) == num) {
+            p.put("device", part.name.as_str());
+        }
+    }
+}
+
+/// A dump from before `r2stacks-1`'s fix may give an LVM physical volume on
+/// an md array with metadata 1.0 or 0.90 (whose data starts at its members'
+/// start) as one of the array's members: LVM refuses an md member, so the
+/// array is the PV.  Each such `device` becomes the array that has it as a
+/// member and shows the same PV's label itself.
+fn pv_on_md_member(v: &mut Value) {
+    // (member, array, the PV id the array shows)
+    let mut array_of: Vec<(String, String, String)> = Vec::new();
+    for a in v
+        .at(&["storage", "md_arrays"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(name), Some(pv)) = (s(a, "name"), a.get("content")) else {
+            continue;
+        };
+        let Some(id) = s(pv, "uuid").filter(|_| s(pv, "type").as_deref() == Some("LVM2_member"))
+        else {
+            continue;
+        };
+        for m in a
+            .at(&["md", "members"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(dev) = s(m, "device") {
+                array_of.push((dev, name.clone(), id.clone()));
+            }
+        }
+    }
+    if array_of.is_empty() {
+        return;
+    }
+    for vg in v
+        .at_mut(&["storage", "lvm", "volume_groups"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for pv in vg
+            .get_mut("physical_volumes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(dev), Some(id)) = (s(pv, "device"), s(pv, "id")) else {
+                continue;
+            };
+            let Some((_, md, _)) = array_of.iter().find(|(m, _, i)| *m == dev && *i == id) else {
+                continue;
+            };
+            if let Some(d) = pv.get_mut("device") {
+                *d = Value::from(md.clone());
+            }
+        }
+    }
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
     pub fn from_json(v: Value) -> Result<Self, String> {
@@ -287,11 +417,23 @@ impl Layout {
             .unwrap_or("");
         // Slackware -current by its codename (osrel::check_supported).
         let codename = v.at(&["os", "version_codename"]).and_then(Value::as_str);
-        if !crate::osrel::supported(id, ver) && !crate::osrel::slackware_current(id, ver, codename)
+        // Debian 14 forky while testing by its codename too, sid in forky's
+        // cycle with it (osrel::debian_forky).
+        if !crate::osrel::supported(id, ver)
+            && !crate::osrel::slackware_current(id, ver, codename)
+            && !crate::osrel::debian_forky(id, ver, codename)
         {
+            let what = if ver.is_empty() { id.to_string() } else { format!("{id} {ver}") };
             return Err(format!(
-                "the source system is {id} {ver}; bko-holt load supports only {}",
+                "the source system is {what}; bko-holt load supports only {}",
                 crate::osrel::supported_names()
+            ));
+        }
+        // Peppermint OS: its Devuan edition only (osrel::peppermint_codename_ok).
+        if !crate::osrel::peppermint_codename_ok(id, codename) {
+            return Err(format!(
+                "the source system is Peppermint OS with VERSION_CODENAME={}; bko-holt load supports only its Devuan edition (VERSION_CODENAME=excalibur)",
+                codename.unwrap_or("")
             ));
         }
         // -current on x86_64 only (osrel::check_slackware_current_machine);
@@ -354,6 +496,9 @@ impl Layout {
                 content,
             });
         }
+        let mut v = v;
+        pv_on_md_member(&mut v);
+        mbr_efi_entry_devices(&mut v, &disks);
         Ok(Self { v, disks })
     }
 
@@ -451,16 +596,29 @@ impl Layout {
     }
 
     /// The crypttab line for a LUKS container, found by the name it was
-    /// opened under or by its UUID.
+    /// opened under or by its UUID; else OpenRC's dmcrypt entry for it
+    /// (`storage.dmcrypt`, gentoo-finish.md GF6a), which the dump writes
+    /// in crypttab's shape: its key file is restored and given a keyslot
+    /// as crypttab's is; else ugrd's container for it
+    /// (`boot.initramfs.ugrd.cryptsetup`, GF7), likewise.
     pub fn crypttab_entry(&self, dm_name: &str, luks_uuid: Option<&str>) -> Option<&Value> {
-        self.arr(&["storage", "crypttab"]).iter().find(|e| {
+        let names_it = |e: &&Value| {
             e.get("name").and_then(Value::as_str) == Some(dm_name)
                 || luks_uuid.is_some_and(|u| {
                     e.get("device")
                         .and_then(Value::as_str)
                         .is_some_and(|d| d.eq_ignore_ascii_case(&format!("UUID={u}")))
                 })
-        })
+        };
+        self.arr(&["storage", "crypttab"])
+            .iter()
+            .find(names_it)
+            .or_else(|| self.arr(&["storage", "dmcrypt", "entries"]).iter().find(names_it))
+            .or_else(|| {
+                self.arr(&["boot", "initramfs", "ugrd", "cryptsetup"])
+                    .iter()
+                    .find(names_it)
+            })
     }
 
     /// A plain dm-crypt device that crypttab makes afresh at every boot,
@@ -469,8 +627,13 @@ impl Layout {
     /// /dev/urandom ...,plain,swap`): (its open name, the key, the option).
     /// Nothing on it outlives a boot, so load makes nothing on it and
     /// leaves it to the restored crypttab.  A plain one with a real key
-    /// isn't this, and stays a Problem.
-    pub fn random_key_crypt(&self, name: &str) -> Option<(String, String, String)> {
+    /// isn't this, and stays a Problem.  OpenRC's dmcrypt `swap=` with no
+    /// `key=` is this too: dmcrypt opens it with its `options=`, by
+    /// default `-c aes -h sha1 -d /dev/urandom` (sys-fs/cryptsetup's
+    /// dmcrypt.rc, the stock conf.d's own swap example), so the key is
+    /// those options' `-d`/`--key-file`.  The last is what makes it:
+    /// `crypttab` or `/etc/conf.d/dmcrypt`.
+    pub fn random_key_crypt(&self, name: &str) -> Option<(String, String, String, &'static str)> {
         let dm = self
             .arr(&["storage", "dm_devices"])
             .iter()
@@ -485,8 +648,18 @@ impl Layout {
             .and_then(Value::as_str)
             .unwrap_or(name);
         let e = self.crypttab_entry(dm_name, None)?;
-        let key =
-            s(e, "key_file").filter(|k| matches!(k.as_str(), "/dev/urandom" | "/dev/random"))?;
+        let by = if self
+            .arr(&["storage", "dmcrypt", "entries"])
+            .iter()
+            .any(|d| std::ptr::eq(d, e))
+        {
+            "/etc/conf.d/dmcrypt"
+        } else {
+            "crypttab"
+        };
+        let key = s(e, "key_file")
+            .or_else(|| (by != "crypttab").then(|| dmcrypt_swap_key(e)).flatten())
+            .filter(|k| matches!(k.as_str(), "/dev/urandom" | "/dev/random"))?;
         let opt = e
             .get("options")
             .and_then(Value::as_array)
@@ -498,6 +671,7 @@ impl Layout {
             s(e, "name").unwrap_or_else(|| dm_name.to_string()),
             key,
             opt.to_string(),
+            by,
         ))
     }
 
@@ -552,7 +726,7 @@ pub struct LeftOut {
 impl Layout {
     /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
     /// what sits on one (md, device-mapper: its slaves).
-    fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+    pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
         if disks.iter().any(|d| d == dev)
             || self
                 .disks
@@ -669,35 +843,65 @@ impl Layout {
 
     /// The layout without the source disks NAMES (--leave-out-disk,
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
-    /// partitions, and only a disk that holds none of those.
+    /// partitions, and only a disk that holds none of those; likewise the
+    /// other systems whose backup is their own tree (load/unbacked.rs), a
+    /// disk that holds none of `backup_sources`.
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
         let mut problems = Vec::new();
         let mut left: Vec<Disk> = Vec::new();
         let st = super::steamos::of(&self.v);
+        // The other systems whose backup is their own tree (load/unbacked.rs):
+        // a disk none of the tree is on, likewise.
+        let own = super::unbacked::own_tree(&self.v);
+        let tree_devs = super::unbacked::source_devices(self);
         for n in names {
             let Some(d) = self.disk(n) else {
                 problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
                 continue;
             };
-            let Some(st) = st else {
-                problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, leaves a disk out; dump this system again with --only-disk naming the disks to restore"));
-                continue;
+            let os = match (st, own) {
+                (Some(st), _) => {
+                    let holds = super::steamos::roles_on(st, d);
+                    if !holds.is_empty() {
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds SteamOS's own {}",
+                            holds.join(", ")
+                        ));
+                        continue;
+                    }
+                    "SteamOS"
+                }
+                (None, Some((os, _))) => {
+                    if !super::unbacked::holds_no_source(self, &tree_devs, n) {
+                        let on: Vec<String> = self
+                            .arr(&["storage", "backup_sources"])
+                            .iter()
+                            .filter(|b| {
+                                s(b, "device")
+                                    .is_some_and(|x| self.on_disks(&x, std::slice::from_ref(n), 0))
+                            })
+                            .filter_map(|b| s(b, "path"))
+                            .collect();
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds {os}'s backup tree ({})",
+                            on.join(", ")
+                        ));
+                        continue;
+                    }
+                    os
+                }
+                (None, None) => {
+                    problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out; dump this system again with --only-disk naming the disks to restore"));
+                    continue;
+                }
             };
-            let holds = super::steamos::roles_on(st, d);
-            if !holds.is_empty() {
-                problems.push(format!(
-                    "--leave-out-disk {n}: it holds SteamOS's own {}",
-                    holds.join(", ")
-                ));
-                continue;
-            }
             if std::iter::once(&d.content)
                 .chain(d.parts.iter().map(|p| &p.content))
                 .any(|c| s(c, "type").as_deref() == Some("zfs_member"))
             {
-                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on SteamOS; dump again with --only-disk naming the system's disk"));
+                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;
             }
             notes.push(format!(
@@ -1233,6 +1437,26 @@ mod tests {
             "\"id\": \"linuxmint\", \"version_id\": \"22.3\"",
         );
         assert!(parse(&mint).is_ok());
+        // Debian 14 forky: released ("14"), or testing by its codename with
+        // no VERSION_ID (sid in forky's cycle says the same and is taken
+        // too; osrel::debian_forky).  Not another codename's empty
+        // VERSION_ID, nor an empty one.
+        let deb = |os: &str| good.replace("\"id\": \"debian\", \"version_id\": \"13\"", os);
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": \"14\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"forky\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_codename\": \"forky\"")).is_ok());
+        let e = parse(&deb("\"id\": \"debian\", \"version_id\": null")).map(|_| ()).unwrap_err();
+        assert!(e.starts_with("the source system is debian; bko-holt load supports only"), "{e}");
+        for os in [
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"duke\"",
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"trixie\"",
+            "\"id\": \"debian\", \"version_id\": null",
+            "\"id\": \"debian\", \"version_id\": \"15\", \"version_codename\": \"forky\"",
+            "\"id\": \"devuan\", \"version_id\": null, \"version_codename\": \"forky\"",
+        ] {
+            let e = parse(&deb(os)).map(|_| ()).unwrap_err();
+            assert!(e.contains("Debian 14"), "{os}: {e}");
+        }
         assert!(
             parse(&good.replace("\"privileged\": true", "\"privileged\": false"))
                 .unwrap_err()

@@ -908,6 +908,95 @@ class TestJudgeExpect(unittest.TestCase):
         self.assertEqual(self.judge_dumps(src, dst, "--grow", "0").returncode, 1)
 
     @staticmethod
+    def blank_boot(src):
+        """SRC's restored dump as a fresh NVRAM boots it with no shim fallback at EFI/BOOT
+        (deepin25, bs2a-20261216-0758): its "deepin" entry gone, the firmware's own numbered
+        anew from 0000, BootCurrent the disk's firmware entry, no "firmware booted" line."""
+        d = copy.deepcopy(src)
+        efi = d["boot"]["efi"]
+        left = [e for e in efi["entries"] if e["description"] != "deepin"]
+        new = {e["number"]: f"{i:04X}" for i, e in enumerate(left)}
+        efi["boot_order"] = [new[n] for n in efi["boot_order"] if n in new]
+        for e in left:
+            e["number"] = new[e["number"]]
+            e["in_boot_order"] = efi["boot_order"].index(e["number"])
+        efi["entries"] = left
+        efi["boot_current"] = next(e["number"] for e in left if "NVMe" in e["description"])
+        d["boot"]["loader"]["evidence"] = [x for x in d["boot"]["loader"]["evidence"] if not x.startswith("firmware booted ")]
+        return d
+
+    def judge_blank(self, src, dst, *flags):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = os.path.join(t, "a.json"), os.path.join(t, "b.json")
+            dump(src, a)
+            dump(dst, b)
+            return self.judge("--expect", *flags, a, b)
+
+    def test_no_nvram_without_a_fallback(self):
+        # bs2a-20261216-0758 deepin25 tier 1 (cinqcent): its source boots the install's NVRAM
+        # through "deepin"; the restored disk, on a fresh one, by EFI/BOOT's shim, which has no
+        # fbx64.efi beside it to make that entry again: 46 DIFFs, all boot.efi and the evidence.
+        src = corpus("deepin25")
+        dst = self.blank_boot(src)
+        r = self.judge_blank(src, dst)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('DIFF boot.efi.entries.2.description: "deepin" -> ', r.stdout)
+        r = self.judge_blank(src, dst, "--no-nvram")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("DIFF", r.stdout)
+        self.assertIn('--no-nvram: the restored boot\'s NVRAM had no entry of the machine\'s', r.stdout)
+        self.assertIn('the source\'s "deepin" (\\EFI\\deepin\\shimx64.efi) left out', r.stdout)
+        # Where it comes first, as ht1.sh passes BS2_JUDGE, and with --grow.
+        r = self.judge_blank(src, dst, "--grow", "0", "--no-nvram")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_no_nvram_still_judges_the_rest(self):
+        src = corpus("deepin25")
+        # A fallback at EFI/BOOT would have made the entry again: its absence counts.
+        dst = self.blank_boot(src)
+        dst["boot"]["esps"][0]["contents"]["files"].append({"path": "EFI/boot/fbx64.efi", "size": 5})
+        src2 = copy.deepcopy(src)
+        src2["boot"]["esps"][0]["contents"]["files"].append({"path": "EFI/boot/fbx64.efi", "size": 5})
+        r = self.judge_blank(src2, dst, "--no-nvram")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('"deepin"', r.stdout)
+        # The firmware's own entries, their order, and the rest of the evidence still count.
+        dst = self.blank_boot(src)
+        dst["boot"]["efi"]["boot_order"][:2] = dst["boot"]["efi"]["boot_order"][1::-1]
+        r = self.judge_blank(src, dst, "--no-nvram")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('DIFF boot.efi.boot_order.0: "UiApp" -> "UEFI QEMU NVMe Ctrl SERIAL1 1"', r.stdout)
+        dst = self.blank_boot(src)
+        dst["boot"]["efi"]["entries"][-1]["description"] = "EFI Shell"
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        dst = self.blank_boot(src)
+        dst["boot"]["loader"]["evidence"] = dst["boot"]["loader"]["evidence"][1:]
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        dst = self.blank_boot(src)
+        dst["boot"]["loader"]["via_shim"] = False
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        # An ESP file gone is a DIFF as ever.
+        dst = self.blank_boot(src)
+        dst["boot"]["esps"][0]["contents"]["files"] = [f for f in dst["boot"]["esps"][0]["contents"]["files"]
+                                                     if f["path"] != "EFI/deepin/BOOTX64.CSV"]
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        # Nothing missing: the same dump passes, and an entry kept is compared as ever.
+        self.assertEqual(self.judge_blank(src, src, "--no-nvram").returncode, 0)
+        dst = copy.deepcopy(src)
+        dst["boot"]["efi"]["entries"][2]["device_path"] = ["HD(1,GPT,00000000-0000-4000-8000-000000000000,0x800,0x96000)/File(\\EFI\\deepin\\shimx64.efi)"]
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+
+    def test_no_nvram_with_nvram_kept(self):
+        # Tier 2 with the case's --no-nvram: the shared store's rescuer entries aside, the
+        # machine's entries are compared as a set, and "deepin" is expected missing.
+        src = corpus("deepin25")
+        dst = self.blank_boot(src)
+        r = self.judge_blank(src, dst, "--nvram-kept", "--disk-ports")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        r = self.judge_blank(src, dst, "--nvram-kept", "--disk-ports", "--no-nvram")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    @staticmethod
     def moved(d, moves):
         """D's by-path links with each PCI address in MOVES {old: new} replaced, as tier 2's root ports leave them."""
         d = copy.deepcopy(d)
@@ -992,6 +1081,34 @@ class TestJudgeExpect(unittest.TestCase):
                 r = subprocess.run([sys.executable, host, "apply", p, src, f"{t}/out.json", "--tier", str(tier)], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn(want, r.stdout.splitlines())
+
+    def test_apply_no_nvram(self):
+        # bs2a-20261216-0758: tier 1 on UEFI ran load --no-nvram --no-nvram (ht1.sh's and the
+        # case's); every tier 1 UEFI judge, and a tier 2 one of a --no-nvram case, gets --no-nvram.
+        host = os.path.join(BS2, "bs2-host")
+        uefi = corpus("deepin25")
+        env = {k: v for k, v in os.environ.items() if k != "HT_NVRAM"}
+        with tempfile.TemporaryDirectory() as t:
+            src, p = f"{t}/src.json", f"{t}/c.case"
+            dump(uefi, src)
+
+            def apply(opts, tier, flag="1", **more):
+                C.write(p, {"source": "deepin25", "edits": [], "load_options": opts})
+                r = subprocess.run([sys.executable, host, "apply", p, src, f"{t}/out.json", "--tier", str(tier), "--uefi", flag],
+                                   capture_output=True, text=True, env=dict(env, **more))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return [x for x in r.stdout.splitlines() if x.startswith(("BS2_FLAGS=", "BS2_JUDGE="))]
+            self.assertEqual(apply(["--no-nvram", "--new-uuids"], 1),
+                             ["BS2_FLAGS=(--new-uuids)", "BS2_JUDGE=(--expect --new-uuids --no-nvram)"])
+            self.assertEqual(apply([], 1), ["BS2_FLAGS=()", "BS2_JUDGE=(--expect --no-nvram)"])
+            # HT_NVRAM=1: ht1.sh adds none, so the case's stays (once).
+            self.assertEqual(apply(["--no-nvram", "--no-nvram"], 1, HT_NVRAM="1"),
+                             ["BS2_FLAGS=(--no-nvram)", "BS2_JUDGE=(--expect --no-nvram)"])
+            self.assertEqual(apply(["--no-nvram"], 2),
+                             ["BS2_FLAGS=(--no-nvram)", "BS2_JUDGE=(--expect --nvram-kept --disk-ports --no-nvram)"])
+            self.assertEqual(apply([], 2), ["BS2_FLAGS=()", "BS2_JUDGE=(--expect --nvram-kept --disk-ports)"])
+            # (bs2-offline.sh's --uefi 0 on a UEFI dump: its flags as the case has them.)
+            self.assertEqual(apply(["--no-nvram"], 1, "0"), ["BS2_FLAGS=(--no-nvram)", "BS2_JUDGE=(--expect --no-nvram)"])
 
     def test_apply_reformat_out_of_flags(self):
         # --reformat goes to BS2_REFORMAT (ht1-bs2.sh makes it HT_REFORMAT), never BS2_FLAGS or a judge's flags.

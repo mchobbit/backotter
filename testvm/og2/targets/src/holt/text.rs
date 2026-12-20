@@ -2,7 +2,8 @@
 //! files, the first byte picking the parser (`ARMS`, `% ARMS.len()`), the
 //! rest its text.  The private ones (`pub(crate)`: blockdev, boot and its
 //! packages, slackware, abroot, ostree, transactional, sysupdate, steamos,
-//! store, qubes, zfs_be, zfsbootmenu, arch, keyboard, tz) come through
+//! store, qubes, zfs_be, zfsbootmenu, arch, keyboard, tz, boot::ugrd,
+//! stick's settings, ovlorigin's pairs) come through
 //! the overlay; without it their arms run nothing.  Oracle: no panic, no
 //! hang, no allocation past libFuzzer's limit.
 
@@ -233,6 +234,67 @@ pub const ARMS: &[Arm] = &[
     ("load::rawlist*", |t, _b| overlay(t, |t| {
         #[cfg(feature = "overlay")]
         d(bko_holt::fuzz_api::rawlist_parse(t));
+        let _ = t;
+    })),
+    // Rows inventory.tsv gained after OG2-4 (appended, as every arm).
+    ("easyos", |t, _b| {
+        d(bko_holt::easyos::parse_cmdline(t));
+        d(bko_holt::easyos::parse_pupstate(t));
+        d(bko_holt::easyos::parse_specs(t));
+    }),
+    ("puppy", |t, _b| {
+        d(bko_holt::puppy::parse_distro_specs(t));
+        d(bko_holt::puppy::parse_pupstate(t));
+        d(bko_holt::puppy::parse_savespec(t));
+    }),
+    ("load::archcap+rootmeta", |t, _b| {
+        lines(t, |l| {
+            d(bko_holt::load::archcap::parse(l));
+            d(bko_holt::load::rootmeta::Ts::parse(l));
+        });
+    }),
+    ("mounts::parse_dmcrypt", |t, _b| d(bko_holt::mounts::parse_dmcrypt(t))),
+    ("ovlorigin", |t, b| {
+        d(bko_holt::ovlorigin::parse(b));
+        lines(t, |l| d(bko_holt::ovlorigin::Handle::parse_text(l)));
+        if let Ok(v) = bko_holt::json::parse(t) {
+            d(bko_holt::ovlorigin::Paired::from_json(&v));
+            for x in v.as_array().into_iter().flatten() {
+                d(bko_holt::ovlorigin::Paired::from_json(x));
+            }
+        }
+    }),
+    ("sftp::parse", |t, _b| lines(t, |l| d(bko_holt::sftp::parse(l)))),
+    ("source::state::Step::from_json", |t, _b| {
+        if let Ok(v) = bko_holt::json::parse(t) {
+            d(bko_holt::source::state::Step::from_json(&v));
+            for x in v.as_array().into_iter().flatten() {
+                d(bko_holt::source::state::Step::from_json(x));
+            }
+        }
+    }),
+    ("stick::boot::parse_choice", |t, _b| {
+        let (id, timeout) = t.split_once('\n').map_or((t, None), |(a, b)| (a, Some(b)));
+        d(bko_holt::stick::boot::parse_choice(id, timeout));
+        d(bko_holt::stick::boot::parse_choice(id, None));
+    }),
+    ("zimaos", |t, _b| {
+        d(bko_holt::zimaos::parse_answer(t));
+        d(bko_holt::zimaos::parse_cmdline(t));
+    }),
+    ("boot::ugrd*", |t, _b| overlay(t, |t| {
+        #[cfg(feature = "overlay")]
+        d(bko_holt::fuzz_api::ugrd_cryptsetup(t));
+        let _ = t;
+    })),
+    ("stick::parse_settings*", |t, _b| overlay(t, |t| {
+        #[cfg(feature = "overlay")]
+        d(bko_holt::fuzz_api::stick_settings(_b));
+        let _ = t;
+    })),
+    ("ovlorigin::read_pairs*", |t, _b| overlay(t, |t| {
+        #[cfg(feature = "overlay")]
+        d(bko_holt::fuzz_api::ovlorigin_pairs(t));
         let _ = t;
     })),
 ];

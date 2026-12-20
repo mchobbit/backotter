@@ -5,9 +5,12 @@ bs1-manifest ROOT OUT.tsv [--layout LAYOUT]
                                      every file under ROOT, with a checksum
                                      (LAYOUT: bko-holt dump's, for SteamOS's
                                      copied-up entries, below)
-bs1-manifest --compare OLD NEW [--reformatted]
+bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER]
                                      differences; exit 1 if any isn't expected
-                                     (--reformatted: after bs1-restore --reformat)
+                                     (--reformatted: after bs1-restore --reformat;
+                                     --lvm: the source's and the restored system's
+                                     bko-holt dumps, for the volume groups whose
+                                     LVM backup may be written anew: lvm_groups)
 bs1-manifest --db-dump DB OUT        an SQLite database's schema and rows, sorted
 bs1-manifest --db-compare OLD NEW    two of those; exit 1 if they differ
                                      (TrueNAS's freenas-v1.db, TRUENAS_DB_VOLATILE)
@@ -113,6 +116,37 @@ and the FAT at run/easyos/esp, never the merged /.  The session's upper
 mapping as Puppy's); the rest of the working partition and the FAT must
 come back as they were, and only the boot's own churn (EASYOS_IN_UPPER and
 the rest, easyos_rules) is expected besides.
+
+On deepin 25 (its immutable system: docs/design/deepin.md), ROOT is Roota
+with _dde_data at persistent, /boot and the ESP, never the overlays mounted at
+/etc, /usr and /opt.  The first row ("/deepin-default") names the default
+deployment and the directories its three overlays are made of, whose files
+are matched against the lists as etc/, usr/ and opt/, and persistent/var, home
+and root as var/, home/ and root/.  Everything else comes back as it was: the
+base deployments, the checkouts, the rollback deployment's layers, /boot
+(grubenv aside) and the ESP.  The row also names the deployments never booted,
+which lack a layer ("unbooted"): when one was booted since, what its boot made
+is expected (deepin_visited), and the SHA-256 of each file its power modes can
+put in /etc/tlp.d ("power": deepin_power).  Files under ostree/, persistent/ostree/,
+persistent/overlay/ and boot/immutable/ get the link count and flags columns:
+the three ostree repositories are linked into them.  lastore's apt token
+(DEEPIN_SECRET) is listed with no hash and no size, and never read.
+
+A first row ("/passwd-users") holds the users of the tree's etc/passwd by
+name and uid, so the comparison can tell whose a new udisks automount
+directory (media/USER) is (udisks_media).
+
+A row is tab-separated, one a line, so a free-text field (the path, a link
+target or an alias's path, the attributes) holding a tab, a newline or a
+carriage return, or starting with ESCAPED, is written as ESCAPED and the
+field with those and the backslash escaped (\\t \\n \\r \\\\: field), and read
+back as it was (unfield).  No path starts with "/", so only such a field
+does; every other field is written as it always was, byte for byte, a
+backslash in it included.  A manifest from before that (the BackShot1 run
+of 2026-12-20 on the A100 had "tab<TAB>name" and "new<LF>line" on /) has
+those raw: read finds each row by its mode and number fields (_parse), a
+line that ends before its row does joined with the next (a newline in its
+name or link target), and the fields before the mode as its path (tabs).
 """
 
 import base64
@@ -125,6 +159,7 @@ import os
 import re
 import sqlite3
 import stat
+import struct
 import sys
 import urllib.parse
 
@@ -211,7 +246,8 @@ EXPECTED = [
     # mounted at /swapfile), in use at backup time and written anew by
     # systemd-swap at every boot (docs/design/biglinux.md, BL6).
     "swapfile/*",
-    "etc/lvm/archive/*", "etc/lvm/backup/*", "etc/lvm/devices/*", "etc/selinux/*/active/*", ".autorelabel",
+    # (Not etc/lvm/backup or etc/lvm/archive: lvm_ok has them.)
+    "etc/lvm/devices/*", "etc/selinux/*/active/*", ".autorelabel",
     # bs1-adopt removes these, and some systems make them again at boot.  Not the
     # ed25519 key: that one has to stay what it was.
     "etc/ssh/ssh_host_rsa_key*", "etc/ssh/ssh_host_ecdsa_key*", "etc/ssh/ssh_host_dsa_key*",
@@ -361,8 +397,9 @@ QOL_EXPECTED = ["etc/group", "etc/group-", "etc/gshadow", "etc/gshadow-", QOL_TR
 # users' passwords and SSH keys, make the host keys anew (ssh_deletekeys),
 # set the locale and timezone, and the installer's cloud-config turns it off
 # after; Python compiles the modules it imported first; snapd seeds its
-# snaps (their units, the root's snap dirs); multipathd and LVM make their
-# directories at their first start (ubuntu26-luks: 48 added, 8 changed).
+# snaps (their units, the root's snap dirs); multipathd makes its
+# directories at its first start (ubuntu26-luks: 48 added, 8 changed), and
+# LVM's are lvm_ok's (a baseline without etc/lvm/backup/VG: its own rule).
 CLOUD_INIT_INSTANCES = "var/lib/cloud/instances/"
 CLOUD_INIT_FIRST = [
     "etc/cloud/cloud-init.disabled", "etc/ssh/sshd_config.d/50-cloud-init.conf", "etc/ssh/ssh_host_*",
@@ -370,13 +407,63 @@ CLOUD_INIT_FIRST = [
     "etc/timezone", "etc/localtime", "etc/locale.conf", "etc/locale.gen", "usr/lib/locale/locale-archive",
     "usr/lib/python3*/__pycache__*",
     "etc/systemd/system/*.wants/snap.*", "root/snap", "root/snap/*",
-    "etc/multipath", "etc/multipath/*", "etc/lvm/archive", "etc/lvm/backup", "root/.cache",
+    "etc/multipath", "etc/multipath/*", "root/.cache",
 ]
+# LVM's metadata backup and archive (lvm_ok).  bko-holt's load restores a
+# volume group at the source's seqno (docs/design/layload.md, "LVM: from
+# metadata"), so the restored /etc/lvm/backup/VG, the source's, is current,
+# and LVM writes neither it nor etc/lvm/archive.  At another seqno the first
+# LVM command that runs its check_current_backup (a boot's autoactivation on
+# Ubuntu 26.04, Rocky, Alma, Gentoo, Tumbleweed: BackShot1 with bko-holt
+# before fix/lvm-pv-used, every group one above the source's) archives the
+# old backup and the group into etc/lvm/archive/VG_NNNNN-N.vg, making the
+# directory, and writes the backup anew.  So those paths may differ only:
+# - for a group whose backup the baseline lacks (an installer's disk whose
+#   system never wrote one: Debian 13, Mint, Pop!_OS and elementary had none
+#   and got none; where one is made, it can't be told from the restore's);
+# - for a group lvm_groups names from the dumps (bs1-verify's --lvm: the
+#   source's layout.json and the restored system's after.json): one with a
+#   thin pool, one the fit changed (--fit-largest: a PV's size or extents,
+#   an LV's size), and one whose seqno is too small for load to keep, all
+#   of which load leaves above the source's seqno.
+# The directories themselves may be added only where such a group is.
+LVM_BACKUP, LVM_ARCHIVE = "etc/lvm/backup", "etc/lvm/archive"
+LVM_ARCHIVED = re.compile(r"(.+)_[0-9]+-[0-9]+\.vg")
 # sshd's first start makes every host key type there is none of (ssh-keygen
 # -A: Arch's sshdgenkeys.service, arch-gptauto's ed25519 and
 # mldsa44_ed25519).  Only with no host key in the baseline: a key it has
 # stays held (EXPECTED's rsa, ecdsa and dsa aside).
 SSH_HOST_KEYS = "etc/ssh/ssh_host_*"
+# systemd's: a system that has never finished a boot has neither .updated
+# stamp, and systemd-update-done.service writes both at the end of its first
+# (rocky10-raid5, Q40 20261210b on chopin and cinqcent; the first round's
+# restore, which didn't boot, had both paths below exactly as the source).
+# Only with both stamps missing in the baseline and both there after:
+#   etc/udev/hwdb.bin  systemd-hwdb-update.service (ConditionNeedsUpdate=/etc)
+#     compiles it again, from the same hwdb.d: a new mtime, the same
+#     otherwise.  Other bytes, mode, owner or label stay unexpected.
+#   tmp  systemd-tmpfiles (tmp.conf's /tmp) gives it the policy's label; the
+#     installer had left the root_t it was made with.  That one change of
+#     label and nothing else: a mode or owner is "changed", another label or
+#     attribute stays in "xattrs".
+UPDATE_STAMPS = ["etc/.updated", "var/.updated"]
+HWDB_UPDATE_UNIT = "usr/lib/systemd/system/systemd-hwdb-update.service"
+HWDB_REMADE = ["etc/udev/hwdb.bin"]
+TMPFILES_TMP = "usr/lib/tmpfiles.d/tmp.conf"
+TMP_LABELS = (b"system_u:object_r:root_t:s0\x00", b"system_u:object_r:tmp_t:s0\x00")
+
+# Alpine restored onto an NVMe disk or an SD card: load adds that disk's word
+# to mkinitfs.conf's features when they lack it (holt/src/load/mkinitfs.rs; the
+# user's decision, 2026-12-14).  The list of the restored system has what the
+# file would hash to without the words load adds for the disks its root is on
+# (root_disks: nvme, mmc or both), at the end of the value as it adds them
+# (mkinitfs_without), so the change is expected only when the baseline's file
+# is that, byte for byte, with the same mode and owner: its mtime is load's.
+# Any other change of it, or of its attributes, is unexpected; so is the word
+# where the root's disk is another kind.
+MKINITFS_CONF = "etc/mkinitfs/mkinitfs.conf"
+MKINITFS_WITHOUT = "/mkinitfs-without"
+MKINITFS_ADDS = ("nvme", "mmc", "nvme mmc")
 
 # Proxmox VE (a baseline with pvebanner: docs/design/proxmox.md).  These are
 # written again with the same bytes: pvebanner.service writes etc/issue at
@@ -461,6 +548,44 @@ MAGEIA_EXPECTED = ["etc/sysconfig/harddrake2/previous_hw"]
 PCLINUXOS_SOURCE = "etc/pclinuxos-release"
 PCLINUXOS_REMADE = ["etc/issue", "etc/issue.net", "boot/config", ".autofsck", ".cache/dconf/user"]
 PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*"]
+
+# Debian-family runit with runit-services (Devuan 6's runit-init, Peppermint
+# OS: docs/design/peppermint.md; a baseline with entries under
+# usr/share/runit/sv.now, the layout runit-services' runscripts use, which
+# neither Void's nor Artix's runit has), by a boot of the A100 after the
+# restore (BackShot1 verify, 2026-12-13: these 11 paths and nothing else
+# failed).  When a runscript starts its service it writes the start time
+# (an epoch, 11 bytes) to the service's .meta/wtime, so other bytes and
+# mtime at every boot; and runit's override of the sysv script writes the
+# service's empty etc/runit/override-sysv.d/NAME.pkgrunit when the runit
+# service is used, so a new mtime, or the file new at a service's first
+# start.  Changed only as a regular file of the same mode and owner; one
+# directory level each (no deeper path matches); a .pkgrunit added only as
+# a regular file.  Anything else of the runit tree is held.
+RUNIT_SOURCE = "usr/share/runit/sv.now"
+RUNIT_CHANGED = ["usr/share/runit/sv.now/*/.meta/wtime", "etc/runit/override-sysv.d/*.pkgrunit"]
+RUNIT_ADDED = ["etc/runit/override-sysv.d/*.pkgrunit"]
+# Void's runit (void-runit; a baseline with the script itself): every
+# shutdown sources etc/runit/shutdown.d/40-hwclock.sh, whose "hwclock
+# --systohc --utc" (rc.conf's HARDWARECLOCK) writes the time into
+# etc/adjtime (void-zbm-enc, Q40 20261214og1; the first round's restore,
+# which didn't boot, had it exactly as the source).  Other bytes and mtime,
+# with the same size (only its two 10-digit times move), mode, owner and
+# attributes; made anew or gone, it is held.
+VOID_HWCLOCK = "etc/runit/shutdown.d/40-hwclock.sh"
+VOID_CHANGED = ["etc/adjtime"]
+
+# 66's boot@system module (Obarun 0.9.2.0, 2026-12-15: g3, run
+# obarun-20261215-175515, restore 20261215-175948), by what wrote each: two
+# of its oneshots run at every boot and write the same thing again, so new
+# mtimes (the boot's), but the same otherwise.  local-sethostname writes
+# etc/hostname from boot@system's HOSTNAME (its HostnameFile); local-time
+# runs s6-ln -nsf /usr/share/zoneinfo/${TZ} /etc/localtime, the same link
+# target again.  The baseline's mtimes are the previous boot's for the same
+# reason.  Other bytes or another target, mode or owner, made anew or gone:
+# held.
+BOOT66_REMADE = {"usr/share/66/service/boot/frontend/local/local-sethostname": ["etc/hostname"],
+                 "usr/share/66/service/boot/frontend/local/local-time": ["etc/localtime"]}
 
 # pearOS NiceC0re 2026.11 (docs/design/pearos.md, "Real run" and "Second
 # restore"; a baseline with its first-login setup's usr/local/bin/post_setup).
@@ -781,12 +906,15 @@ def present_same(a, b):
     return stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
 
 
-def held_ok(label, p, old, new, present, timed=()):
+def held_ok(label, p, old, new, present, timed=(), strict=()):
     """Whether a held (kept) path's difference is still all right: a changed
     one with the same type and bytes (and, matching a TIMED pattern, the
-    same mtime), or a SOLUS_PRESENT one still (or now, added at a boot) a
-    regular file."""
+    same mtime; matching a STRICT one, the same mode, owner and mtime too, as
+    a path not held is compared), or a SOLUS_PRESENT one still (or now, added
+    at a boot) a regular file."""
     if label == "changed":
+        if any(fnmatch.fnmatch(p, pat) for pat in strict):
+            return held_strict(old[p], new[p])
         if any(fnmatch.fnmatch(p, pat) for pat in timed):
             return kept_same(old[p], new[p]) and old[p][4] == new[p][4]
         return kept_same(old[p], new[p]) or (p in present and present_same(old[p], new[p]))
@@ -801,6 +929,18 @@ def pclos_run_ok(label, rel, old):
     if not rel.startswith("var/run/"):
         return False
     return label == "added" or not stat.S_ISDIR(int(old[rel][0], 8)) or rel.startswith("var/run/user/")
+
+
+def runit_ok(label, rel, old, new):
+    """Whether REL's difference is runit-services' boot churn: a RUNIT_CHANGED
+    file changed, still a regular file of the same mode and owner, or a
+    RUNIT_ADDED one added as a regular file.  A pattern's * stands for one
+    name: REL has as many slashes as the pattern."""
+    def match(pats):
+        return [pat for pat in pats if fnmatch.fnmatch(rel, pat) and rel.count("/") == pat.count("/")]
+    if label == "changed":
+        return bool(match(RUNIT_CHANGED)) and tn_changed_ok(rel, old[rel], new[rel], RUNIT_CHANGED)
+    return label == "added" and bool(match(RUNIT_ADDED)) and stat.S_ISREG(int(new[rel][0], 8))
 
 
 def solus_lacks(rows):
@@ -844,6 +984,182 @@ def gcov_ok(label, rel, old, new):
     return label == "added" and stat.S_ISREG(int(new[rel][0], 8))
 
 
+# fwupd's own config.  fwupd (since about 1.9) makes it 0640 when it starts,
+# as it may hold secrets (a remote's password); a package's 0644 lasts until
+# its first start.  fwupd.service runs on demand, and fwupd-refresh.timer,
+# overdue after the backup, fired at the restored system's boot and started
+# it (Xubuntu 26.04.1 on x13, ubuntu-26.04-20261219-073928, R4: ctime at
+# fwupd's start; R1-R3 booted within minutes of their backups, before the
+# timer was due).  So exactly that change is expected: a regular file whose
+# permission bits went from 0644 to 0640 and nothing else, type, owner,
+# group, size, mtime, content and xattrs as they were.  Any other change of
+# it stays unexpected.
+FWUPD_CONF = "etc/fwupd/fwupd.conf"
+FWUPD_CONF_MODES = (stat.S_IFREG | 0o644, stat.S_IFREG | 0o640)
+
+
+def fwupd_conf_ok(label, rel, old, new):
+    """Whether REL's difference is fwupd's tightening of FWUPD_CONF: changed,
+    its mode from 0644 to 0640 alone."""
+    if label != "changed" or rel != FWUPD_CONF:
+        return False
+    a, b = old[rel], new[rel]
+    return ((int(a[0], 8), int(b[0], 8)) == FWUPD_CONF_MODES and a[1:6] == b[1:6] and a[6:7] == b[6:7]
+            and links_same(a, b))
+
+
+# apt-listchanges (Debian 13's 4.x).  Its apt-listchanges.timer
+# (OnCalendar=hourly, WantedBy=timers.target, enabled by the package) runs
+# apt-listchanges.service, a oneshot: `python3 -m
+# apt_listchanges.populate_database --profile apt` fills its database
+# (/var/lib/apt/listchanges and -old, var/lib/*: EXPECTED), then
+# ExecStartPost's `systemctl disable apt-listchanges.timer` removes the
+# timer's link.  The restored system's boot gave the timer its first run
+# since the backup (SparkyLinux 8.4 on a100, sparky-8.4-20261220-050955:
+# the link gone, journal "Removed '/etc/systemd/system/timers.target.wants/
+# apt-listchanges.timer'", and Python's bytecode for populate_database, the
+# one module of the package without its .pyc in the baseline, new).  So,
+# only when the baseline has the service and the link (a symlink to the
+# timer), the after manifest lacks the link and shows the service ran (the
+# populate_database module's bytecode new, which nothing but that service
+# imports, or its database written: added, or other bytes or mtime), the
+# link gone is expected, and so is a new bytecode file in the package's
+# __pycache__ for a module whose .py the baseline has, a regular file
+# (Python writes one for each module the service imports that has none).
+# A new __pycache__ directory, a changed .pyc, the link gone with no sign
+# of the service's run, stay unexpected.
+ALC_SERVICE = "usr/lib/systemd/system/apt-listchanges.service"
+ALC_TIMER_LINK = "etc/systemd/system/timers.target.wants/apt-listchanges.timer"
+ALC_PKG = "usr/lib/python3/dist-packages/apt_listchanges"
+ALC_PYCACHE = f"{ALC_PKG}/__pycache__"
+ALC_PYC = re.compile(re.escape(ALC_PYCACHE) + r"/([^/.]+)\.cpython-[0-9]+\.pyc")
+ALC_DB = "var/lib/apt/listchanges"
+
+
+def alc_ran(old, new):
+    """Why the rows say apt-listchanges.service ran since the backup and
+    disabled its timer (a phrase for the report), or None."""
+    link = old.get(ALC_TIMER_LINK)
+    if (ALC_SERVICE not in old or link is None or ALC_TIMER_LINK in new or not stat.S_ISLNK(int(link[0], 8))
+            or os.path.basename(link[5]) != "apt-listchanges.timer"):
+        return None
+    main = next((p for p in new if p not in old and stat.S_ISREG(int(new[p][0], 8))
+                 and (m := ALC_PYC.fullmatch(p)) and m.group(1) == "populate_database"), None)
+    if main:
+        return f"{main} is new"
+    db = new.get(ALC_DB)
+    if db and stat.S_ISREG(int(db[0], 8)) and (ALC_DB not in old or old[ALC_DB][3:6] != db[3:6]):
+        return f"its database {ALC_DB} was written"
+    return None
+
+
+def alc_ok(label, rel, old, new):
+    """Whether REL's difference is apt-listchanges.service's, once alc_ran
+    says it ran: its timer's link gone, or a new .pyc of the package's whose
+    .py the baseline has."""
+    if label == "missing":
+        return rel == ALC_TIMER_LINK
+    m = ALC_PYC.fullmatch(rel) if label == "added" else None
+    src = f"{ALC_PKG}/{m.group(1)}.py" if m else None
+    return bool(m) and stat.S_ISREG(int(new[rel][0], 8)) and src in old and stat.S_ISREG(int(old[src][0], 8))
+
+
+# udisks2's automount directory.  udisksd mounts a filesystem for a user at
+# /media/USER/LABEL (or /run/media/USER/LABEL); /media/USER, when it isn't
+# there, it makes (calculate_mount_point, udiskslinuxfilesystem.c, the same
+# from 2.10.1 to master): mkdir 0750 as root, under udisks2.service's
+# default umask 022 (the unit sets none), then add_acl adds user:UID:r-x to
+# the ACL the mode gives and acl_calc_mask's the mask, so root:root,
+# drwxr-x---+ with user::rwx, user:UID:r-x, group::r-x, mask::r-x,
+# other::---.  (The mkdir 0700 is LABEL's.)  It removes LABEL at the
+# unmount and leaves /media/USER.  The
+# restored SparkyLinux 8.4's desktop automounted its ESP once after the boot
+# ("Mounted /dev/sda2 at /media/root/ESP on behalf of uid 0",
+# sparky-8.4-20261220-050955) and left an empty media/root.  So a directory
+# media/NAME added since the backup is expected when it is empty in the
+# after manifest, root's, 0750, with that ACL and no other attribute: its
+# named user's uid NAME's in the restored system's passwd (the manifest's
+# PASSWD_USERS row), or 0 for root.  With contents, another mode, owner or
+# ACL, or a NAME the passwd doesn't give that uid, it stays unexpected.
+UDISKS_MEDIA = re.compile(r"media/([^/]+)")
+ACL_ACCESS = "system.posix_acl_access"
+# Linux's ACL xattr (posix_acl_xattr.h): a version, then (tag, perm, id).
+ACL_VERSION, ACL_UNDEFINED_ID = 2, 0xFFFFFFFF
+ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER = 0x01, 0x02, 0x04, 0x10, 0x20
+UDISKS_ACL = [(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, 5), (ACL_MASK, 5), (ACL_OTHER, 0)]
+
+
+def acl_entries(b):
+    """[(tag, perm, id), ...] of a system.posix_acl_* value, or None."""
+    if len(b) < 4 or (len(b) - 4) % 8 or struct.unpack_from("<I", b)[0] != ACL_VERSION:
+        return None
+    return [struct.unpack_from("<HHI", b, 4 + 8 * i) for i in range((len(b) - 4) // 8)]
+
+
+def udisks_media(rel, rows, users):
+    """(NAME, uid) if REL, in ROWS (the after manifest's), is udisks's empty
+    media/NAME for NAME (USERS: the restored passwd's, PASSWD_USERS), else
+    None.  Whether REL is new is the caller's."""
+    m = UDISKS_MEDIA.fullmatch(rel)
+    r = rows.get(rel)
+    if not m or r is None or int(r[0], 8) != stat.S_IFDIR | 0o750 or list(r[1:3]) != ["0", "0"] or len(r) < 7:
+        return None
+    if any(under(p, rel) and p != rel for p in rows):
+        return None
+    xa = parse_xattrs(r[6])
+    if set(xa) != {ACL_ACCESS}:
+        return None
+    try:
+        ents = acl_entries(base64.b64decode(xa[ACL_ACCESS], validate=True))
+    except ValueError:
+        return None
+    if not ents:
+        return None
+    named = [e for e in ents if e[0] == ACL_USER]
+    rest = sorted((t, perm) for t, perm, _ in ents if t != ACL_USER)
+    if len(named) != 1 or named[0][1] != 5 or rest != UDISKS_ACL:
+        return None
+    name, uid = m.group(1), named[0][2]
+    if users.get(name) == uid or (name == "root" and uid == 0):
+        return name, uid
+    return None
+
+
+# The restored system's users ({name: uid} of the tree's etc/passwd), a
+# first row of the manifest (write), for udisks_media.  A manifest from
+# before it (2026-12-20) has none: then only root's is known.
+PASSWD_USERS = "/passwd-users"
+
+
+def passwd_users(root):
+    """{name: uid} of ROOT's etc/passwd, a regular file inside ROOT; {} for
+    none."""
+    p = os.path.join(root, "etc", "passwd")
+    real = os.path.realpath(root)
+    try:
+        if os.path.commonpath([real, os.path.realpath(p)]) != real or not stat.S_ISREG(os.lstat(p).st_mode):
+            return {}
+        out = {}
+        with open(p, encoding="utf-8", errors="surrogateescape") as f:
+            for ln in f:
+                x = ln.rstrip("\n").split(":")
+                if len(x) >= 3 and x[0] and x[2].isdigit():
+                    out.setdefault(x[0], int(x[2]))
+        return out
+    except (OSError, ValueError):
+        return {}
+
+
+def read_passwd(path):
+    """The manifest's PASSWD_USERS, {} where it has none."""
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for _, line in zip(range(8), f):
+            rel, _, rest = line.rstrip("\n").partition("\t")
+            if rel == PASSWD_USERS:
+                return json.loads(rest)
+    return {}
+
+
 def kept(rel, extra=()):
     return any(fnmatch.fnmatch(rel, pat) for pat in (*KEPT, *extra))
 
@@ -853,6 +1169,15 @@ def kept_same(a, b):
     file the same size and content (or link target)."""
     ta, tb = stat.S_IFMT(int(a[0], 8)), stat.S_IFMT(int(b[0], 8))
     return ta == tb and (ta == stat.S_IFDIR or (a[3] == b[3] and a[5] == b[5]))
+
+
+def held_strict(a, b):
+    """A held path's rows compared as same() compares a path no rule
+    excuses: a directory's mode and owner, else mode, owner, size, mtime and
+    content."""
+    if stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8)):
+        return a[:3] == b[:3]
+    return a[:6] == b[:6] and links_same(a, b)
 
 # A systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md, "BackShot1
 # on the A100" 7; bs1-common's is_sysupdate).  The tree is the physical btrfs
@@ -895,6 +1220,77 @@ def uki_uncounted(rows):
                 rel = n
         out[rel] = r
     return out, renamed
+
+# KDE Linux (docs/design/kde-linux.md, "BackShot1" 6; bs1-common's
+# is_kdelinux): the tree is the btrfs top level, not a system root:
+# kde-linux_V.erofs (and .caibx) for each version, the /etc layers in
+# etc.mstack.v/, and @system (the running /, the ESP at @system/boot).
+# Its paths are judged as HoltTest1's judge.py maps them (kdelinux_path,
+# testvm/holttest1d/judge.py, beside this on the drive): the booted
+# version's /etc layer's rw/data as etc/, @system/X as X (the ESP as boot/),
+# a UKI without its boot counter; then the usual rules hold.  Load writes
+# no boot file, so judge.py's KDELINUX_KEPT is held to the baseline's bytes
+# (KDELINUX_HELD: the same paths as fnmatch patterns, but etc/, which boots
+# change as anywhere); the /etc trees among them (the other versions' layers,
+# @system/etc, @system/.etc.*), which nothing writes at the restored boot,
+# keep their mode, owner and mtime too (KDELINUX_STRICT: held, so no
+# EXPECTED rule excuses them, and compared as strictly as a path not held:
+# V1's /etc, booted later by set-oneshot, keeps its shadow's 0000 root);
+# the booted layer's overlay work directory is the
+# kernel's (KDELINUX_EXPECTED); and the baseline must have judge.py's
+# KDELINUX_REQUIRED, the booted version's UKI and image.  Detected by an
+# etc.mstack.v/ layer and @system/ in the baseline.
+KDELINUX_HELD = ["boot/EFI/BOOT", "boot/EFI/BOOT/*", "boot/EFI/systemd", "boot/EFI/systemd/*",
+                 "boot/EFI/Linux", "boot/EFI/Linux/*", "boot/loader/loader.conf", "boot/loader/addons", "boot/loader/addons/*",
+                 "kde-linux_*.erofs", "kde-linux_*.erofs.caibx", "etc.mstack.v/origin-for_*",
+                 "etc.mstack.v/etc_*.mstack/rw/data", "etc.mstack.v/etc_*.mstack/rw/data/*",
+                 "@system/etc", "@system/etc/*", "@system/.etc.*"]
+KDELINUX_STRICT = ["etc.mstack.v/etc_*.mstack/rw/data", "etc.mstack.v/etc_*.mstack/rw/data/*",
+                   "@system/etc", "@system/etc/*", "@system/.etc.*"]
+KDELINUX_EXPECTED = ["etc.mstack.v/etc_*.mstack/rw/work", "etc.mstack.v/etc_*.mstack/rw/work/*"]
+
+
+def _judge():
+    """testvm/holttest1d/judge.py: beside this on the drive, else in the repo."""
+    for d in (_here, os.path.join(_here, "..", "..", "holttest1d")):
+        if os.path.isfile(os.path.join(d, "judge.py")):
+            if d not in sys.path:
+                sys.path.append(d)
+            break
+    import judge  # noqa: E402
+    return judge
+
+
+def kdelinux_system(rows):
+    """KDE Linux's booted version, if ROWS are of its top level, else None."""
+    if "@system" not in rows or not any(p.startswith("etc.mstack.v/") for p in rows):
+        return None
+    return _judge().kdelinux_booted(rows)
+
+
+def kdelinux_mapped(rows, booted):
+    """ROWS with each path as judge.py's kdelinux_path judges it, and the
+    UKIs that lost their boot counter ("OLD -> NEW").  Two paths that
+    would map to one (a UKI with and without a counter) keep their own
+    names, as judge.py's kdelinux_record does."""
+    j = _judge()
+    mapped = {p: j.kdelinux_path(p, booted) for p in rows}
+    taken = {}
+    for p, q in mapped.items():
+        taken.setdefault(q, []).append(p)
+    out, renamed = {}, []
+    for p, r in rows.items():
+        q = mapped[p] if len(taken[mapped[p]]) == 1 else j.kdelinux_path(p, booted, strip=False)
+        if q != j.kdelinux_path(p, booted, strip=False):
+            renamed.append(f"{p} -> {q}")
+        out[q] = r
+    return out, renamed
+
+
+def kdelinux_lacks(rows, booted):
+    """What KDE Linux's (mapped) baseline ROWS lack, as regular files."""
+    want = list(_judge().KDELINUX_REQUIRED) + [f"boot/EFI/Linux/kde-linux_{booted}.efi", f"kde-linux_{booted}.erofs"]
+    return [p for p in want if p not in rows or not stat.S_ISREG(int(rows[p][0], 8))]
 
 # ABRoot (Vanilla OS: docs/design/vanillaos.md): the tree is the present
 # root, raw (its image's /etc), with the other root at part-future and the
@@ -986,10 +1382,448 @@ def abroot_logical(rel, present):
     return ABROOT_HELD + rel
 
 
-def logical(rel, ostree=None, abroot=None, steamos=False, puppy=()):
+def logical(rel, ostree=None, abroot=None, steamos=False, puppy=(), deepin=None):
+    if deepin:
+        return deepin_logical(rel, deepin)
     if puppy:
         rel = puppy_logical(rel, puppy)
     return abroot_logical(ostree_paths.logical(steamos_logical(rel) if steamos else rel, ostree), abroot)
+
+
+# deepin 25's immutable system (docs/design/deepin.md; bs1-common's
+# is_deepin).  Marked by deepin-immutable-ctl's list of deployments.  load
+# regenerates nothing there, so the rules are narrow: a path is matched
+# against the lists only as a file of the running system (deepin_logical);
+# the rest is compared with no exception but deepin_ok's.  What a boot
+# writes, from r6's and x13's two boots each:
+#   - in the default deployment's layers and persistent/var, home and root:
+#     the lists' own (etc/.updated, machine-id, ld.so.cache, var/lib/*,
+#     var/log/*, var/cache/*, the home's caches);
+#   - DEEPIN_REMADE, by the running system's paths: written again at each
+#     boot or login with the same bytes: dde-daemon's timesyncd drop-in, the
+#     account tools' lock and imwheel's configuration;
+#   - DEEPIN_POWER, in the top /etc layer: deepin-power-control's tlp drop-in
+#     for the power mode, balance from the login, saving once the desktop was
+#     idle for 5 min or so, the others by the user's choice or a low battery.
+#     It writes the mode's file and removes the others', which leaves a
+#     whiteout over a lower layer's: a new inode, so a new time, at each boot.
+#     Only a whiteout, bytes the baseline has for that file, or the bytes the
+#     tool makes for that mode from its own files in /usr pass, and one gone
+#     only with another there (deepin_power_ok).  The list of the restored
+#     system works those bytes out (deepin_power), and they count only while
+#     each file they come from is the baseline's (deepin_power_known);
+#   - DEEPIN_SECRET: lastore's apt token, another at each boot;
+#   - boot/grub/grubenv, GRUB's; boot/immutable/lock, deepin-immutable-ctl's
+#     empty lock file (its time);
+#   - overlayfs's own <EXT>/{usr,etc,opt,var}-work/work, made again at each
+#     mount, of the default deployment;
+#   - media/USER/NAME, the mount points udisks makes on Roota for the
+#     desktop's drives: only empty directories (deepin_media);
+#   - trusted.overlay.origin's value under persistent/overlay/ (a file
+#     copied up anew): present before and after.  Opaque marks, redirects and
+#     whiteouts must come back as they were;
+#   - a deployment never booted before the backup, the rollback's usually, has
+#     no directory yet for the layer its config names, and only a var-upper.
+#     Its first boot (deepin-immutable-mount-root) makes the layer and its
+#     own X-upper and X-work (run r7).  Where the layer is there after and
+#     wasn't before (deepin_visited), what was added in those is that
+#     boot's, and its var-upper is matched against the lists as var/.
+DEEPIN_SOURCE = "persistent/ostree/data/status.list"
+DEEPIN_DEFAULT = "/deepin-default"
+DEEPIN_PARTS = ("etc", "usr", "opt")
+DEEPIN_BINDS = (("persistent/var/usrlocal", "usr/local"), ("persistent/var", "var"), ("persistent/home", "home"), ("persistent/root", "root"))
+DEEPIN_HELD = "//deepin-held/"
+DEEPIN_LINKED = ("ostree", "persistent/ostree", "persistent/overlay", "boot/immutable")
+DEEPIN_KEPT = ["boot/efi/[!N]*"]                    # all of the ESP but OVMF's NvVars
+DEEPIN_REMADE = ["etc/.pwd.lock", "etc/systemd/timesyncd.conf.d/deepin.conf", "home/*/.imwheelrc"]
+DEEPIN_MODES = ("balance", "saving", "performance", "lowbat")
+DEEPIN_POWER = tuple(f"tlp.d/30_deepin-power-control_{m}.conf" for m in DEEPIN_MODES)
+DEEPIN_POWER_SRC = "share/deepin-power-control"     # under /usr: configs/*.conf and rules/*.yaml
+DEEPIN_POWER_CONDITIONS = 10                        # more of them aren't tried: 2^10 files a mode
+DEEPIN_SECRET = "apt/apt.conf.d/99lastore-token.conf"
+# chattr(1)'s flags: the others (ext4's extents, inline data and the like)
+# are how the filesystem stores a file.
+DEEPIN_FLAGS = 0x13C0FF
+
+
+def deepin_secret(rel):
+    """Whether REL is lastore's apt token, in any layer or checkout."""
+    return rel.startswith("persistent/") and rel.endswith("/" + DEEPIN_SECRET)
+
+
+def deepin_unbooted(root, exts):
+    """{EXT: [DIR, ...]}: the layers those of EXTS name in their config by
+    hash that aren't in the tree ROOT, so deployments never booted."""
+    out = {}
+    for ext in exts:
+        dirs = []
+        try:
+            with open(os.path.join(root, "persistent/ostree/data", ext, "config"), encoding="utf-8", errors="surrogateescape") as f:
+                for ln in f:
+                    k, _, v = (x.strip() for x in ln.partition("="))
+                    d = f"persistent/overlay/data/layer-{v}"
+                    if (k in ("upper", "lower", "opt_upper", "opt_lower") and v and v != "none" and v.partition(":")[0] != "default"
+                            and d not in dirs and not os.path.isdir(os.path.join(root, d))):
+                        dirs.append(d)
+        except OSError:
+            pass
+        if dirs:
+            out[ext] = dirs
+    return out
+
+
+def deepin_visited(before, rows):
+    """BEFORE's deployments never booted (deepin_default's "unbooted", or
+    None) whose layers ROWS, a later manifest's, has: booted since."""
+    return {e: dirs for e, dirs in ((before or {}).get("unbooted") or {}).items() if all(d in rows for d in dirs)}
+
+
+def deepin_default(root):
+    """The default deployment of the deepin tree ROOT and the directories its
+    overlays are made of ({"ext": EXT, "etc": [DIR, ...], "usr": ..., "opt":
+    ...}), and, if any, the others never booted ("unbooted":
+    deepin_unbooted's); None if it isn't one."""
+    try:
+        with open(os.path.join(root, DEEPIN_SOURCE), encoding="utf-8", errors="surrogateescape") as f:
+            exts = [ln.strip() for ln in f if ln.strip() and ":" not in ln]
+    except OSError:
+        return None
+    ext = exts[0] if exts else "-"
+    cfg = {}
+    try:
+        with open(os.path.join(root, "persistent/ostree/data", ext, "config"), encoding="utf-8", errors="surrogateescape") as f:
+            for ln in f:
+                k, eq, v = ln.partition("=")
+                if eq and not k.lstrip().startswith("#"):
+                    cfg[k.strip()] = v.strip()
+    except OSError:
+        pass
+    d = {"ext": ext}
+    for part in DEEPIN_PARTS:
+        refs = (cfg.get("upper") or "default", cfg.get("lower") or "none")
+        if part == "opt":
+            refs = (cfg.get("opt_upper") or refs[0], cfg.get("opt_lower") or refs[1])
+        dirs = []
+        for ref in refs:
+            if ref == "none":
+                continue
+            if ref == "default" or ref.startswith("default:"):
+                dirs.append(f"persistent/overlay/data/{ref[len('default:'):] or ext}/{part}-upper")
+            else:
+                dirs.append(f"persistent/overlay/data/layer-{ref}/{part}")
+        d[part] = dirs
+    unbooted = deepin_unbooted(root, exts[1:])
+    if unbooted:
+        d["unbooted"] = unbooted
+    return d
+
+
+def deepin_logical(rel, deepin):
+    """REL as the lists name it on deepin: a layer of the default deployment
+    as the path its overlay shows it at, _dde_data's var, home and root as
+    theirs (and the var-upper of a deployment booted since the baseline, as
+    var); the ESP, mnt and media as they are; else held (no list's)."""
+    for part in (*DEEPIN_PARTS, "var"):
+        for d in deepin.get(part) or []:
+            if under(rel, d):
+                return part + rel[len(d):]
+    for src, dst in DEEPIN_BINDS:
+        if under(rel, src):
+            return dst + rel[len(src):]
+    if any(under(rel, t) for t in ("boot/efi", "mnt", "media")):
+        return rel
+    return DEEPIN_HELD + rel
+
+
+def deepin_media(rel, rows):
+    """Whether REL is one of udisks's mount points (media/USER/NAME, or
+    media/USER) in ROWS, with nothing but such empty directories in it."""
+    if not re.fullmatch(r"media/[^/]+(/[^/]+)?", rel):
+        return False
+    return all(stat.S_ISDIR(int(r[0], 8)) and p.count("/") <= 2 for p, r in rows.items() if under(p, rel))
+
+
+def overlay_files(root, layers, rel):
+    """The regular files below REL in the overlay of LAYERS (directories of
+    the tree ROOT, the top one first): {path below REL: path in ROOT}.
+    ValueError at what isn't followed here: a redirected directory, a link."""
+    def xattr(p, name):
+        try:
+            return os.getxattr(p, name, follow_symlinks=False)
+        except OSError:
+            return None
+
+    dirs = []
+    for layer in layers:
+        p, last = layer, False
+        for comp in ("", *rel.split("/")):
+            p = os.path.join(p, comp) if comp else p
+            try:
+                st = os.lstat(os.path.join(root, p))
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(st.st_mode):
+                last = True         # a whiteout or a file: nothing below it
+                break
+            if xattr(os.path.join(root, p), OVL_REDIRECT) is not None:
+                raise ValueError(f"{p} is redirected")
+            last = last or xattr(os.path.join(root, p), OVL_OPAQUE) == b"y"
+        else:
+            dirs.append(p)
+        if last:
+            break
+    out, names = {}, {}
+    for d in dirs:
+        for n in os.listdir(os.path.join(root, d)):
+            names.setdefault(n, f"{d}/{n}")
+    for n, p in names.items():
+        st = os.lstat(os.path.join(root, p))
+        if stat.S_ISDIR(st.st_mode):
+            out.update({f"{n}/{k}": v for k, v in overlay_files(root, layers, f"{rel}/{n}").items()})
+        elif stat.S_ISREG(st.st_mode):
+            out[n] = p
+        elif not (stat.S_ISCHR(st.st_mode) and st.st_rdev == 0):
+            raise ValueError(f"{p} is neither a file nor a directory")
+    return out
+
+
+# deepin-power-control (github.com/linuxdeepin/deepin-power-control,
+# internal/config/parser.go and internal/rules; 2.0.8 in deepin 25.3) makes
+# /etc/tlp.d/30_deepin-power-control_MODE.conf of /usr/share/deepin-power-control:
+# each configs/*.conf in the order of their paths, its part before any section
+# and its [MODE] section, then each rules/*.yaml's "config" whose "match" holds,
+# a later value of a key replacing an earlier one.  The file names each key's
+# last source.  So its bytes follow the mode and the rules' features alone:
+# what the machine is (portable, epp, zhaoxin, a PCI device) and, dev-idle-on,
+# whether it runs on battery now.  The features aren't looked up here: each
+# combination of them is made.  What these parsers don't know is refused
+# (ValueError): then only the bytes the baseline has pass.
+
+def power_value(v):
+    """An INI value as the tool writes it: without its double quotes."""
+    v = v.strip()
+    if len(v) > 1 and v[0] == v[-1] == '"':
+        v = v[1:-1]
+    if re.search(r"""["'`\\%#;]""", v):
+        raise ValueError(f"the value {v!r}")
+    return v
+
+
+def power_ini(text):
+    """{SECTION: {KEY: VALUE}} of a configs/*.conf; "DEFAULT": before any."""
+    out = {"DEFAULT": {}}
+    cur = out["DEFAULT"]
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln[0] in "#;":
+            continue
+        m = re.fullmatch(r"\[(\w+)\]", ln)
+        if m:
+            cur = out.setdefault(m.group(1), {})
+            continue
+        m = re.fullmatch(r"(\w+)\s*=(.*)", ln)
+        if not m:
+            raise ValueError(f"the line {ln!r}")
+        cur[m.group(1)] = power_value(m.group(2))
+    return out
+
+
+def power_yaml(text):
+    """A rules/*.yaml: the YAML of lists of mappings, mappings, [a, b] and
+    scalars (all strings here) that such files use."""
+    lines = []
+    for ln in text.splitlines():
+        s = re.sub(r"(^|\s)#.*", "", ln).rstrip()
+        if s.strip():
+            lines.append((len(s) - len(s.lstrip(" ")), s.strip()))
+
+    def scalar(v):
+        m = re.fullmatch(r"""'([^'\\]*)'|"([^"\\]*)"|([\w./-][^'"\[\]{},]*)""", v)
+        if not m or (m.group(3) and re.search(r":(\s|$)", v)):
+            raise ValueError(f"the value {v!r}")
+        return next(g for g in m.groups() if g is not None)
+
+    def block():
+        indent, first = lines[0]
+        if first.startswith("- "):
+            out = []
+            while lines and lines[0][0] == indent and lines[0][1].startswith("- "):
+                rest = lines[0][1][1:]
+                lines[0] = (indent + 1 + len(rest) - len(rest.lstrip()), rest.strip())
+                out.append(block())
+        else:
+            out = {}
+            while lines and lines[0][0] == indent:
+                m = re.fullmatch(r"([\w.-]+):(?:\s+(.*))?", lines[0][1])
+                if not m or m.group(1) in out:
+                    raise ValueError(f"the line {lines[0][1]!r}")
+                lines.pop(0)
+                v = m.group(2)
+                if v and v[0] == "[" and v[-1] == "]":
+                    out[m.group(1)] = [scalar(x.strip()) for x in v[1:-1].split(",")]
+                elif v:
+                    out[m.group(1)] = scalar(v)
+                else:
+                    out[m.group(1)] = block() if lines and lines[0][0] > indent else None
+        if lines and lines[0][0] > indent:
+            raise ValueError(f"the line {lines[0][1]!r}")
+        return out
+
+    out = block() if lines else []
+    if lines or not isinstance(out, list):
+        raise ValueError("not a list of rules")
+    return out
+
+
+def power_sources(files):
+    """What the tool merges, in its order, from FILES ({path below its
+    directory: text}): (name, modes or None for all, the features any of which
+    it takes or None, {SECTION: {KEY: VALUE}}, "" for the mode's own)."""
+    out = []
+    for rel in sorted(f for f in files if f.startswith("configs/") and f.endswith(".conf")):
+        name = os.path.basename(rel)
+        ini, modes = power_ini(files[rel]), None
+        feature = frozenset([name.split("@")[1].removesuffix(".conf")]) if "@" in name else None
+        if len(ini) == 1:
+            stem = name.removesuffix(".conf")
+            modes = [m for m in ("performance", "balance", "saving", "lowbat") if stem == m or f"_{m}" in stem or f"-{m}" in stem][:1] or None
+        out.append((name, modes, feature, ini))
+    for rel in sorted(f for f in files if f.startswith("rules/") and f.endswith(".yaml")):
+        for rule in power_yaml(files[rel]):
+            match = rule.get("match") or {}
+            if set(rule) - {"match", "config", "write", "exec"} or not isinstance(match, dict) or set(match) - {"mode", "feature"}:
+                raise ValueError(f"a rule of {rel}")
+            items = rule.get("config")
+            if items is None:
+                continue
+            if len(set(rule) - {"match"}) != 1 or not isinstance(items, dict) or not all(isinstance(v, str) for v in items.values()):
+                raise ValueError(f"a config of {rel}")
+            modes, feature = match.get("mode"), match.get("feature")
+            if isinstance(feature, dict):
+                feature = [f"{k}:{x}" if x else k for k, v in feature.items() for x in (v if isinstance(v, list) else [v])]
+            feature = frozenset([feature] if isinstance(feature, str) else feature) if feature else None
+            out.append((f"rule: {os.path.basename(rel)}", [modes] if isinstance(modes, str) else modes, feature,
+                        {"": {k: power_value(v) for k, v in items.items()}}))
+    return out
+
+
+def power_file(sources, mode, on):
+    """The tool's file for MODE of SOURCES (power_sources), where the sets of
+    features in ON hold."""
+    merged = {}
+    for name, modes, feature, parts in sources:
+        if (modes and mode not in modes) or (feature and feature not in on):
+            continue
+        for sec in ("DEFAULT", mode, ""):
+            for k, v in parts.get(sec, {}).items():
+                merged[k] = (name, sec or mode, v)
+    by = {}
+    for k, (name, sec, v) in merged.items():
+        by.setdefault(name, {}).setdefault(sec, []).append(f"{k}={v}\n")
+    out = "# This file is auto-generated by deepin-power-control. DO NOT EDIT.\n"
+    for name in sorted(by):
+        out += f"\n# >>> From File: {name}\n"
+        for sec in sorted(by[name], key=lambda s: (s != "DEFAULT", s)):
+            out += f"# [{sec}]\n" + "".join(sorted(by[name][sec], key=lambda x: x.partition("=")[0])) + "\n"
+    return out
+
+
+def deepin_power(root, deepin):
+    """What the running system's deepin-power-control can write in each mode:
+    {"from": [its files, in the tree ROOT], "sha256": {MODE: [...]}}, or
+    {"unknown": WHY}; None without the package."""
+    ext = f"persistent/ostree/data/{deepin['ext']}/checkout/usr"
+    layers = [*deepin["usr"], ext]
+    try:
+        with open(os.path.join(root, ext, "share/deepin-immutable-ctl/state/ostree-parent"), encoding="utf-8") as f:
+            layers.append(f"ostree/deploy/deepin/deploy/{f.read().strip()}/usr")
+    except OSError:
+        pass
+    try:
+        paths = {f: p for f, p in overlay_files(root, layers, DEEPIN_POWER_SRC).items() if re.fullmatch(r"configs/.*\.conf|rules/.*\.yaml", f)}
+        if not paths:
+            return None
+        files = {}
+        for f, p in paths.items():
+            with open(os.path.join(root, p), encoding="utf-8") as fd:
+                files[f] = fd.read()
+        sources = power_sources(files)
+        conditions = sorted({s[2] for s in sources if s[2]}, key=sorted)
+        if len(conditions) > DEEPIN_POWER_CONDITIONS:
+            raise ValueError(f"{len(conditions)} features")
+        sha = {m: sorted({hashlib.sha256(power_file(sources, m, [c for i, c in enumerate(conditions) if n >> i & 1]).encode()).hexdigest()
+                          for n in range(1 << len(conditions))}) for m in DEEPIN_MODES}
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        return {"unknown": str(e)}
+    return {"from": sorted(paths.values()), "sha256": sha}
+
+
+def deepin_power_known(after, old, new):
+    """({MODE: [SHA-256, ...]}, a line about it) from AFTER, the later
+    manifest's deployment (deepin_power's "power"): nothing unless each file
+    they come from is the baseline's, byte for byte."""
+    p = (after or {}).get("power")
+    if not p or "unknown" in p:
+        return {}, f"not worked out ({p['unknown'] if p else 'this list has none'}), so only bytes the baseline has pass"
+    other = [f for f in p["from"] if f not in old or f not in new or not stat.S_ISREG(int(old[f][0], 8)) or old[f][3] != new[f][3] or old[f][5] != new[f][5]]
+    if other:
+        return {}, f"made from files that aren't the baseline's ({' '.join(other)}), so only bytes the baseline has pass"
+    return p["sha256"], f"worked out from deepin-power-control's {len(p['from'])} files in /usr, which are the baseline's"
+
+
+def whiteout(row):
+    """Whether ROW is overlayfs's mark for a removed file (root's, mode 0)."""
+    return int(row[0], 8) == stat.S_IFCHR and row[1:4] == ["0", "0", "0"] and row[5] == "dev:0:0"
+
+
+def deepin_power_ok(label, rel, old, new, deepin):
+    """Whether LABEL's difference at REL is deepin-power-control's change of
+    the power mode, or its writing the same mode again (DEEPIN_POWER)."""
+    top = (deepin.get("etc") or [None])[0]
+    name = next((n for n in DEEPIN_POWER if top and rel == f"{top}/{n}"), None)
+    if name is None or label not in ("missing", "added", "changed"):
+        return False
+    a, b = old.get(rel), new.get(rel)
+    if b is None or whiteout(b):
+        # Removed: another mode's file is there instead.
+        others = [new[p] for n in DEEPIN_POWER if n != name and (p := f"{top}/{n}") in new]
+        return any(stat.S_ISREG(int(o[0], 8)) for o in others) and (a is None or whiteout(a) or stat.S_ISREG(int(a[0], 8)))
+    if not stat.S_ISREG(int(b[0], 8)) or b[:3] != ["0o100644", "0", "0"]:
+        return False
+    if a is not None and not whiteout(a) and not (a[:3] == b[:3] and links_same(a, b)):
+        return False
+    # Its bytes: this mode's, as the tool makes them, or as the baseline has
+    # them here or in a layer.
+    if b[5] in (deepin.get("power") or {}).get(DEEPIN_MODES[DEEPIN_POWER.index(name)], ()):
+        return True
+    return any(r[3] == b[3] and r[5] == b[5] and stat.S_ISREG(int(r[0], 8)) for p, r in old.items() if p.endswith("/" + name))
+
+
+def deepin_ok(label, rel, old, new, deepin):
+    """Whether LABEL's difference at REL is a boot's on deepin (above)."""
+    if deepin_power_ok(label, rel, old, new, deepin):
+        return True
+    if re.fullmatch(re.escape(f"persistent/overlay/data/{deepin.get('ext')}/") + r"(usr|etc|opt|var)-work/work(/.*)?", rel):
+        return True
+    if label == "added" and any(under(rel, d) for d in deepin.get("made") or []):
+        return True
+    if label in ("missing", "added"):
+        if deepin_media(rel, old if label == "missing" else new):
+            return True
+        return deepin_secret(rel) and deepin_logical(rel, deepin) == "etc/" + DEEPIN_SECRET
+    a, b = old[rel], new[rel]
+    if label == "changed":
+        if not (stat.S_ISREG(int(a[0], 8)) and a[:3] == b[:3]):
+            return False
+        lrel = deepin_logical(rel, deepin)
+        if rel == "boot/grub/grubenv" or lrel == "etc/" + DEEPIN_SECRET:
+            return True
+        return (rel == "boot/immutable/lock" or any(fnmatch.fnmatch(lrel, p) for p in DEEPIN_REMADE)) and a[3] == b[3] and a[5] == b[5]
+    # xattrs: an origin's value alone.
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    return (under(rel, "persistent/overlay") and OVL_ORIGIN in x and OVL_ORIGIN in y
+            and {k: v for k, v in x.items() if k != OVL_ORIGIN} == {k: v for k, v in y.items() if k != OVL_ORIGIN})
+
 
 # SteamOS 3 (docs/design/steamos.md, "Per-boot churn and bs1-manifest's
 # rules"): the tree is the booted slot's rootfs at / (raw: its image's
@@ -1054,6 +1888,20 @@ STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf
                     "var/mnt/var/lib/systemd/random-seed", "var/mnt/var/lib/systemd/timesync/clock",
                     "var/mnt/var/lib/systemd/timers/*", "var/mnt/var/lib/NetworkManager/*",
                     "var/mnt/var/lib/bluetooth/*", "var/mnt/var/lib/sddm/*", "var/mnt/var/lib/iwd/*"]
+# steam.sh makes these two links of the user's home again at every start of
+# the Steam client (rm -f, ln -s), so Game Mode does at every boot: a new
+# mtime is right for them, and nothing else (steam_link_remade).
+STEAMOS_STEAM_LINK = re.compile(r"home/[^/]+/\.steam(?:path|pid)")
+# /usr/bin/steamos-wifi-set-backend (and steamos-polkit-helpers/
+# steamos-wifi-set-backend-privileged) writes NetworkManager's Wi-Fi backend
+# drop-in again at every boot with a Wi-Fi device, so the baseline's mtime is
+# the source's last boot and the after one is the restored system's (x13,
+# steamos-3.9.8-20261215-064141: 9 s into its first boot; the QEMU rehearsal
+# has no Wi-Fi device).  Only the booted slot's upper copy: its twin under
+# upper/previous/ and the other slot's stayed as they were, and the rootfs's
+# /etc is strict.  A new mtime alone, the bytes, owner, mode, size and flags
+# the same (steamos_boot_written).
+STEAMOS_WIFI_BACKEND = STEAMOS_UPPER + "NetworkManager/conf.d/99-valve-wifi-backend.conf"
 # Added by the restore: load's log, in home's offload (as var/log/bko-holt).
 STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offload/var/log/bko-holt/*"]
 # Each slot's /etc upper root and its overlay's lower (the slot's rootfs's
@@ -1629,7 +2477,7 @@ def read_confs(path):
         for line in f:
             rel, _, rest = line.rstrip("\n").partition("\t")
             if rel != STEAMOS_CONF:
-                if not rel.startswith("/"):
+                if rel not in FIRST_ROWS:
                     break
                 continue
             name, _, b64 = rest.partition("\t")
@@ -1722,14 +2570,48 @@ GUIX_REMADE = ["etc/*", "bin/sh", "usr/bin/env"]
 # boot/entropy, var/run/*, the dhclient leases and pkg's -shm, zpool.cache
 # on ZFS, .sujournal on UFS, var/db/entropy/* on `zfs`; root's and users' sh
 # history, mounttab and ntpd's drift none (no login shell, no NFS, no ntpd
-# there), and they stay for the A100, where a person logs in.
+# there), and they stay for the A100, where a person logs in.  GhostBSD
+# (F13's rehearsal, 2026-12-17): ntpd is on, and FreeBSD 15's rc.d/ntpd
+# keeps its PID file in /var/db/ntp, and its drift file there too (FreeBSD
+# 15 runs ntpd as the ntpd user with /var/db/ntp/ntpd.drift; the old
+# /var/db/ntpd.drift stays listed for older installs).  ntpd writes the
+# drift only once it has a frequency estimate (after some time up, then
+# hourly), so the short QEMU runs and F13's first A100 cycle didn't see it;
+# the stock-ESP A100 run (2026-12-18) did.  And pkg's rc.d/pkg_triggers (pkg 2.9,
+# which adopt's install brings: pkg upgrades itself first) runs `pkg
+# triggers` at every boot while /var/db/pkg/triggers holds a deferred
+# trigger, as GhostBSD's image ships one that never clears, so the package
+# database and its write-ahead log are written at each boot (the package
+# list itself is verify's own check).
 # FREEBSD_REMADE: written again at every boot, the same but for its mtime:
 # rc.d/zfs's `zfs share -a`.
 FREEBSD_SOURCE = "boot/kernel/kernel"
 FREEBSD_REMADE = ["etc/zfs/exports"]
 FREEBSD_EXPECTED = ["entropy", "boot/entropy", "var/db/entropy/*", "var/run/*", "var/db/dhclient.leases.*", "root/.sh_history",
                     "home/*/.sh_history", "var/db/mounttab", "boot/zfs/zpool.cache", "var/db/ntpd.drift",
-                    "var/db/pkg/local.sqlite-shm", ".sujournal", "*/.sujournal"]
+                    "var/db/pkg/local.sqlite-shm", ".sujournal", "*/.sujournal", "var/db/ntp/ntpd.pid",
+                    "var/db/pkg/local.sqlite", "var/db/pkg/local.sqlite-wal", "var/db/ntp/ntpd.drift"]
+# The boot-pool layout (15.x's ZFSBOOT_BOOT_POOL, BackShot1's zfs-bootpool-geli,
+# family F): /boot is a link into the boot pool's boot/, mounted at
+# /bootpool, so the kernel is at bootpool/boot/kernel/kernel and a boot's
+# own files in /boot are matched there.  And bko-holt load writes the GELI
+# provider's metadata backup /boot/PROV.eli again for the new provider
+# (docs/design/geli.md load step 5, keyed_by: both), so its bytes differ
+# after every restore (seen at F11's first round, 2026-12-15:
+# bootpool/boot/nda0p4.eli).
+FREEBSD_BOOTPOOL = "bootpool/"
+FREEBSD_BOOTPOOL_EXPECTED = [FREEBSD_BOOTPOOL + p for p in FREEBSD_EXPECTED if p.startswith("boot/")] + [FREEBSD_BOOTPOOL + "boot/*.eli"]
+
+
+def freebsd_lists(old):
+    """A baseline's FreeBSD lists, (EXPECTED, REMADE): none unless it has
+    FreeBSD's kernel at boot/kernel/kernel, or at bootpool/boot/kernel/kernel
+    (the boot-pool layout, which takes FREEBSD_BOOTPOOL_EXPECTED too)."""
+    if FREEBSD_SOURCE in old:
+        return FREEBSD_EXPECTED, FREEBSD_REMADE
+    if FREEBSD_BOOTPOOL + FREEBSD_SOURCE in old:
+        return FREEBSD_EXPECTED + FREEBSD_BOOTPOOL_EXPECTED, FREEBSD_REMADE
+    return [], []
 
 # A store system's lists, by what compare() finds in the baseline.
 STORE_EXPECTED = {"nixos": NIXOS_EXPECTED, "guix": GUIX_EXPECTED}
@@ -1977,12 +2859,25 @@ def write(root, out, layout=None):
     # objects are linked into every deployment.
     digests = {}
     with open(out, "w", encoding="utf-8", errors="surrogateescape") as f:
-        ostree = ostree_paths.is_ostree(root)
+        # deepin's ostree checkouts aren't an ostree system's (above).
+        deepin = deepin_default(root)
+        if deepin:
+            power = deepin_power(root, deepin)
+            if power:
+                deepin["power"] = power
+            f.write(f"{DEEPIN_DEFAULT}\t{json.dumps(deepin, sort_keys=True)}\n")
+        ostree = not deepin and ostree_paths.is_ostree(root)
         if ostree:
             f.write(f"{OSTREE_DEFAULT}\t{ostree_paths.default_deployment(root) or '-'}\n")
         present = abroot_present(root)
         if present:
             f.write(f"{ABROOT_PRESENT}\t{present}\n")
+        mkinitfs = mkinitfs_without(root)
+        if mkinitfs:
+            f.write(f"{MKINITFS_WITHOUT}\t{json.dumps(mkinitfs, sort_keys=True)}\n")
+        users = passwd_users(root)
+        if users:
+            f.write(f"{PASSWD_USERS}\t{json.dumps(users, sort_keys=True)}\n")
         steamos = os.path.isfile(os.path.join(root, STEAMOS_SOURCE))
         ovl = OvlCtx(ovl_layout_pairs(layout), ovl_layout_seen(layout)) if steamos else None
         if steamos:
@@ -1995,7 +2890,8 @@ def write(root, out, layout=None):
                 rel = os.path.relpath(p, root)
                 st = os.lstat(p)
                 extra, links = "-", None
-                under = ostree and (rel == "ostree" or rel.startswith("ostree/"))
+                counted = (ostree and (rel == "ostree" or rel.startswith("ostree/"))) or (deepin and any(under(rel, t) for t in DEEPIN_LINKED))
+                secret = deepin and deepin_secret(rel)
                 try:
                     if stat.S_ISDIR(st.st_mode):
                         first = seen.setdefault((st.st_dev, st.st_ino), rel)
@@ -2004,6 +2900,9 @@ def write(root, out, layout=None):
                             again.append(name)
                     elif stat.S_ISLNK(st.st_mode):
                         extra = os.readlink(p)
+                    elif stat.S_ISREG(st.st_mode) and secret:
+                        # Never read: neither its bytes nor their hash here.
+                        extra = "secret"
                     elif stat.S_ISREG(st.st_mode):
                         key = (st.st_dev, st.st_ino)
                         extra, fl = digests.get(key, (None, None))
@@ -2014,13 +2913,15 @@ def write(root, out, layout=None):
                                 digests[key] = (extra, fl)
                         # The link count only under ostree/: elsewhere "-",
                         # and the flags aren't compared (links_same).
-                        links = [str(st.st_nlink) if under else "-", fl]
+                        if deepin and fl not in (None, "-"):
+                            fl = f"{int(fl, 16) & DEEPIN_FLAGS:#x}"
+                        links = [str(st.st_nlink) if counted else "-", fl]
                     elif stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
                         extra = f"dev:{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
                 except OSError as e:
                     extra = f"unreadable:{e.errno}"
                 if stat.S_ISREG(st.st_mode) and links is None:
-                    links = [str(st.st_nlink) if under else "-", "-"]
+                    links = [str(st.st_nlink) if counted else "-", "-"]
                 xa = xattrs(p)
                 if steamos and rel in STEAMOS_UPPER_ROOTS:
                     etc = os.path.join(root, STEAMOS_UPPER_ROOTS[rel])
@@ -2029,25 +2930,247 @@ def write(root, out, layout=None):
                     mark = ovl_entry_mark(root, rel, ovl)
                     if mark is not None:
                         xa = with_mark(xa, mark)
-                f.write("\t".join([rel, oct(st.st_mode), str(st.st_uid), str(st.st_gid), str(st.st_size), str(st.st_mtime_ns), extra, xa] + (links or [])) + "\n")
+                f.write("\t".join([field(rel), oct(st.st_mode), str(st.st_uid), str(st.st_gid), "-" if extra == "secret" and secret else str(st.st_size), str(st.st_mtime_ns),
+                                   field(extra), field(xa)] + (links or [])) + "\n")
             dirs[:] = [n for n in dirs if n not in again]
 
 
-def read(path):
-    """The rows, by path, and the ostree default deployment (None if not ostree)."""
-    rows, default = {}, None
-    with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        for line in f:
-            rel, *rest = line.rstrip("\n").split("\t")
-            if rel == OSTREE_DEFAULT:
-                default = rest[0]
+# A free-text field that can't be written as it is (the docstring, above):
+# ESCAPED, then the field with ESCAPES' characters escaped.  It starts with
+# "/", which no path does (the first rows' own, below, are known names), nor
+# an attributes column (NAME=..., "-" or unreadable:N), and a link target
+# that starts with it is escaped too.
+ESCAPED = "//bs1-esc/"
+ESCAPES = {"\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r"}
+UNESCAPES = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+_UNSAFE = re.compile(r"[\t\n\r]")
+_ESCAPE = re.compile(r"\\(.)", re.S)
+# The first rows' names (write, above): not files.
+FIRST_ROWS = (DEEPIN_DEFAULT, OSTREE_DEFAULT, ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT, PASSWD_USERS)
+
+
+def field(v):
+    """V as a manifest field: as it is, or escaped (ESCAPED)."""
+    if not _UNSAFE.search(v) and not v.startswith(ESCAPED):
+        return v
+    return ESCAPED + "".join(ESCAPES.get(c, c) for c in v)
+
+
+def unfield(v):
+    """A manifest field as it was written from (field's inverse)."""
+    if not v.startswith(ESCAPED):
+        return v
+    return _ESCAPE.sub(lambda m: UNESCAPES.get(m.group(1), m.group(0)), v[len(ESCAPED):])
+
+
+def shown(rel):
+    """REL for a report line: as it is, or quoted where it holds a tab, a
+    newline or a carriage return."""
+    return repr(rel) if _UNSAFE.search(rel) else rel
+
+
+# A row's fields after its path: mode (oct()), uid, gid, size ("-": deepin's
+# secret), mtime_ns, then the free-text extra and attributes, and on a
+# regular file the link count and flags.  A manifest from before the
+# attributes column (2026-11-09) has seven fields a row.
+_MODE = re.compile(r"(?:0o)?[0-7]+")
+_HEAD = re.compile(r"(?:0o)?[0-7]+\t[0-9]+\t[0-9]+\t(?:[0-9]+|-)\t-?[0-9]+")
+# A pair: an attribute's name, which has its namespace ("user.", "security.",
+# FreeBSD's "acl.", bko.overlay-origin), and its value in base64 (xattrs,
+# bsd_attrs, with_mark): what a tab or a newline in an old manifest's path
+# or link target can't pass for.
+_XA_PAIR = r"[^,=\t\n.]+\.[^,=\t\n]*=[A-Za-z0-9+/]*={0,2}"
+_XA = re.compile(rf"-|unreadable:-?[0-9]+|{_XA_PAIR}(?:,{_XA_PAIR})*|{re.escape(ESCAPED)}.*", re.S)
+# How many lines one row may be spread over in a manifest from before the
+# escapes (a newline a line): a link target is at most PATH_MAX.
+JOIN_MAX = 4096
+
+
+def _head(f):
+    """The index of the mode field in a line's fields F: the first after a
+    path with the four number fields after it; None if there is none."""
+    for i in range(1, len(f) - 4):
+        if _HEAD.fullmatch("\t".join(f[i:i + 5])):
+            return i
+    return None
+
+
+def _parse(f, attrs=True):
+    """A row from a line's fields F, (rel, rest) as written; or "start" where
+    F has no mode field (the start of a path with a newline in it, or the
+    end of the last row's link target or alias's path, with one), "short"
+    where the row may go on in the next line (a link target or an alias's
+    path with a newline), "odd" where its tail isn't a row's.  ATTRS: the
+    manifest has the attributes column.  Where the path has tabs, the
+    fields before the mode are the path; where the link target (any extra
+    but a regular file's) has them, the fields between the mtime and the
+    attributes."""
+    i = _head(f)
+    if i is None:
+        return "start"
+    rel, head, tail = "\t".join(f[:i]), f[i:i + 5], f[i + 5:]
+    if not tail:
+        return "short"
+    reg = stat.S_ISREG(int(head[0], 8))
+    if not attrs:
+        if reg:
+            return (rel, head + tail) if len(tail) == 1 else "odd"
+        return (rel, head + ["\t".join(tail)]) if _free(head[0], tail) else "odd"
+    if reg:
+        # Its extra (a hash, secret, unreadable:N) has no tab.
+        return (rel, head + tail) if len(tail) in (2, 4) and _XA.fullmatch(tail[1]) else "short" if len(tail) == 1 else "odd"
+    if len(tail) < 2:
+        return "short"
+    if not _XA.fullmatch(tail[-1]) or not _free(head[0], tail[:-1]):
+        return "odd"
+    return rel, head + ["\t".join(tail[:-1]), tail[-1]]
+
+
+def _free(mode, extra):
+    """Whether a non-regular file's extra field, EXTRA (its pieces between
+    tabs), may be what it is: only a link target or an alias's path holds
+    a tab or a newline; a directory's "-", a device's dev:M:N never."""
+    return len(extra) == 1 and "\n" not in extra[0] or stat.S_ISLNK(int(mode, 8)) or extra[0].startswith("alias:")
+
+
+def _fits(row):
+    """Whether ROW, (rel, rest), is a symlink's whose target is as long as
+    its size says."""
+    rest = row[1]
+    return (stat.S_ISLNK(int(rest[0], 8)) and len(rest) > 5 and rest[3].isdigit()
+            and len(rest[5].encode("utf-8", "surrogateescape")) == int(rest[3]))
+
+
+def _lines(f):
+    """F's lines, each without its newline."""
+    for line in f:
+        yield line[:-1] if line.endswith("\n") else line
+
+
+def rows_of(path, bad=None):
+    """(rel, rest) of each of the manifest's rows, in order, with their free
+    fields as they were (unfield): the first rows' (FIRST_ROWS) as they are,
+    split.  BAD: _raw_rows'."""
+    return _decoded(_raw_rows(path, bad))
+
+
+def _raw_rows(path, bad=None):
+    """rows_of's rows, their fields as written.  A line that can't be read
+    as a row (a manifest written before the escapes, whose row this can't
+    tell) goes in BAD as (line number, text) and is passed over, where BAD
+    is a list; else it is an error."""
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        src = _lines(f)
+        # Seven fields a row (no attributes column) or more: by the first
+        # rows, a regular file's where there are any (seven, else eight or
+        # ten: never a link target's tab or newline in them).
+        ahead = [line for _, line in zip(range(1000), src)]
+        heads = [(len(p), _HEAD.fullmatch("\t".join(p[1:6])) and stat.S_ISREG(int(p[1], 8)))
+                 for p in (x.split("\t") for x in ahead) if len(p) >= 7 and _MODE.fullmatch(p[1]) and p[0] not in FIRST_ROWS]
+        if any(reg for _, reg in heads):
+            heads = [h for h in heads if h[1]]
+        attrs = sum(n >= 8 for n, _ in heads) >= sum(n == 7 for n, _ in heads)
+        pending = list(reversed(ahead))       # a stack: the next line last
+
+        def take():
+            if pending:
+                return pending.pop()
+            return next(src, None)
+
+        def whole(text):
+            r = _parse(text.split("\t"), attrs)
+            return r if isinstance(r, tuple) else None
+
+        # The last row read, held back until the next line's row is found:
+        # a line that starts no row (no mode field in it) may be the end of
+        # its link target or alias's path, a newline in it after a tab.
+        # (text, row): its lines as written, and (rel, rest).
+        held, n = None, 0
+        while True:
+            line = take()
+            if line is None:
+                break
+            n += 1
+            f1 = line.split("\t")
+            if f1[0] in FIRST_ROWS:
+                if held:
+                    yield held[1]
+                held = None
+                yield f1[0], f1[1:]
                 continue
-            if rel in (ABROOT_PRESENT, STEAMOS_CONF):
+            r = _parse(f1, attrs)
+            # A symlink's size is its target's length: where the held row's
+            # target has it, the line is the start of the next path, not
+            # the rest of that target.
+            if r == "start" and attrs and held and (joined := whole(held[0] + "\n" + line)) and (_fits(joined) or not _fits(held[1])):
+                held = (held[0] + "\n" + line, joined)
                 continue
-            # A socket belongs to the process that made it, and isn't backed up.
-            if not stat.S_ISSOCK(int(rest[0], 8)):
-                rows[rel] = rest
-    if default is None and any(rel.startswith(ostree_paths.DEPLOY + "/") for rel in rows):
+            used = []
+            while not isinstance(r, tuple) and len(used) < JOIN_MAX:
+                nxt = take()
+                if nxt is None:
+                    break
+                # A row the next line holds whole isn't this one's: this one
+                # is a row whose attributes this can't read.
+                if r == "odd" and whole(nxt):
+                    pending.append(nxt)
+                    break
+                used.append(nxt)
+                r = _parse("\n".join([line, *used]).split("\t"), attrs)
+            if isinstance(r, tuple):
+                n += len(used)
+                text = "\n".join([line, *used])
+            else:
+                pending.extend(reversed(used))
+                i = _head(f1)
+                if i is not None:
+                    # As it was read before the escapes (but a path's tabs).
+                    r, text = ("\t".join(f1[:i]), f1[i:]), line
+                elif bad is not None:
+                    bad.append((n, line))
+                    continue
+                else:
+                    raise ValueError(f"{path}: line {n} isn't a manifest row: {line!r}")
+            if held:
+                yield held[1]
+            # Only a link target or an alias's path may go on after a newline.
+            held = (text, r) if stat.S_ISLNK(int(r[1][0], 8)) or len(r[1]) > 5 and r[1][5].startswith("alias:") else None
+            if held is None:
+                yield r
+        if held:
+            yield held[1]
+
+
+def _decoded(rows):
+    """ROWS (_raw_rows') with their free fields as they were (unfield)."""
+    for rel, rest in rows:
+        if rel in FIRST_ROWS:
+            yield rel, rest
+            continue
+        n = len(rest)
+        if n > 5 and rest[5].startswith(ESCAPED) or n > 6 and rest[6].startswith(ESCAPED):
+            rest = list(rest)
+            rest[5:7] = map(unfield, rest[5:7])
+        yield (unfield(rel) if rel.startswith(ESCAPED) else rel), rest
+
+
+def read(path, bad=None):
+    """The rows, by path, and the ostree default deployment (None if not
+    ostree).  BAD: rows_of's."""
+    rows, default, deepin = {}, None, False
+    for rel, rest in rows_of(path, bad):
+        if rel == DEEPIN_DEFAULT:
+            deepin = True
+            continue
+        if rel == OSTREE_DEFAULT:
+            default = rest[0]
+            continue
+        if rel in (ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT, PASSWD_USERS):
+            continue
+        # A socket belongs to the process that made it, and isn't backed up.
+        if not stat.S_ISSOCK(int(rest[0], 8)):
+            rows[rel] = rest
+    if default is None and not deepin and any(rel.startswith(ostree_paths.DEPLOY + "/") for rel in rows):
         # A manifest written before the row: from the tree's own links.
         links = {rel: r[5] for rel, r in rows.items() if stat.S_ISLNK(int(r[0], 8))}
         dirs = {rel for rel, r in rows.items() if stat.S_ISDIR(int(r[0], 8))}
@@ -2063,6 +3186,13 @@ def read_present(path):
             if rel == ABROOT_PRESENT:
                 return rest
     return None
+
+
+def read_deepin(path):
+    """The manifest's deepin deployment (its first row), or None."""
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        rel, _, rest = f.readline().rstrip("\n").partition("\t")
+    return json.loads(rest) if rel == DEEPIN_DEFAULT else None
 
 
 def flags_same(a, b):
@@ -2093,7 +3223,22 @@ def linked(row):
     return len(row) > 8 and row[7] != "-"
 
 
-def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False, puppy=()):
+def steam_link_remade(rel, a, b):
+    """Whether REL is ~/.steampath or ~/.steampid, a symlink in both, with
+    the same target, owner and mode: only its mtime may differ."""
+    return (STEAMOS_STEAM_LINK.fullmatch(rel) is not None and stat.S_ISLNK(int(a[0], 8)) and stat.S_ISLNK(int(b[0], 8))
+            and a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b))
+
+
+def steamos_boot_written(rel, a, b):
+    """Whether REL is the booted slot's Wi-Fi backend drop-in in its /etc
+    upper, a regular file in both, with the same bytes, size, owner, mode and
+    flags: only its mtime may differ."""
+    return (rel == STEAMOS_WIFI_BACKEND and stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
+            and a[:4] + a[5:6] == b[:4] + b[5:6] and len(a) > 8 and len(b) > 8 and a[7:9] == b[7:9])
+
+
+def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False, puppy=(), deepin=None):
     # A directory's size only says how big it has ever been, and its mtime
     # moves whenever something inside it does.
     if stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8)):
@@ -2101,9 +3246,11 @@ def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=Fal
     remade = (REMADE + STORE_REMADE.get(store, []) + (ostree_paths.REMADE if ostree else []) + (ABROOT_REMADE if abroot else [])
               + list(remade_also))
     # SteamOS's rootfs: nothing is remade there.
-    if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos, puppy), pat) for pat in remade):
+    if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos, puppy, deepin), pat) for pat in remade):
         # Written again by the running system, so its flags are its kernel's.
         return a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b, flags=False)
+    if steamos and (steam_link_remade(rel, a, b) or steamos_boot_written(rel, a, b)):
+        return True
     return a[:6] == b[:6] and links_same(a, b)
 
 
@@ -2123,7 +3270,7 @@ def xattr_diff(a, b):
     return "; ".join(f"{k}: {show(x.get(k))} -> {show(y.get(k))}" for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k))
 
 
-def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, puppy=()):
+def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, puppy=(), deepin=None):
     """Whether a difference at REL is one a boot or the restore makes.  STORE:
     "nixos" or "guix" for a store system, else None.  OSTREE:
     the default deployment (its etc is etc), or "-" (an ostree system's whose
@@ -2132,13 +3279,14 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, p
     (abroot_logical).  STEAMOS: a SteamOS baseline: steamos_strict's paths
     get nothing, the rest is matched as steamos_logical has it, and
     STEAMOS_EXPECTED (and, added, STEAMOS_ADDED) by that or by REL itself.
-    PUPPY: a Puppy baseline's save folder uppers, each matched as /."""
+    PUPPY: a Puppy baseline's save folder uppers, each matched as /.
+    DEEPIN: a deepin manifest's default deployment (deepin_logical)."""
     if steamos and steamos_strict(rel):
         return False
     pats = EXPECTED + STORE_EXPECTED.get(store, []) + (ostree_paths.EXPECTED if ostree else [])
     if added:
         pats = pats + ADDED + (ostree_paths.ADDED if ostree else [])
-    lrel = logical(rel, ostree, abroot, steamos, puppy)
+    lrel = logical(rel, ostree, abroot, steamos, puppy, deepin)
     if any(fnmatch.fnmatch(lrel, pat) for pat in pats):
         return True
     own = (STEAMOS_EXPECTED + (STEAMOS_ADDED if added else [])) if steamos else []
@@ -2172,6 +3320,88 @@ def relabeled_boot(rel, a, b):
         return False
     x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
     return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {"security.selinux"}
+
+
+def tmp_relabeled(rel, a, b):
+    """Whether REL is the root's /tmp, its extended attributes differing only
+    in the SELinux label, from the one to the other of TMP_LABELS."""
+    if rel != "tmp" or not (stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8))):
+        return False
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {"security.selinux"}:
+        return False
+    return tuple(base64.b64decode(v.get("security.selinux") or "") for v in (x, y)) == TMP_LABELS
+
+
+def root_disks(root, sys_dev="/sys/dev/block"):
+    """The kernel names of the disks and partitions ROOT's filesystem is on,
+    through md, LUKS and LVM; none where it can't be told (ZFS)."""
+    dev = os.stat(root).st_dev
+    at = f"{os.major(dev)}:{os.minor(dev)}"
+    if not os.path.exists(f"{sys_dev}/{at}"):
+        # btrfs has a device number of its own: the mount's source.
+        at = None
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+                for line in f:
+                    left, _, right = line.partition(" - ")
+                    if left.split()[2] == f"{os.major(dev)}:{os.minor(dev)}" and right.split()[1].startswith("/dev/"):
+                        rdev = os.stat(right.split()[1]).st_rdev
+                        at = f"{os.major(rdev)}:{os.minor(rdev)}"
+                        break
+        except (OSError, IndexError):
+            pass
+    out, todo = set(), [os.path.realpath(f"{sys_dev}/{at}")] if at else []
+    while todo:
+        d = todo.pop()
+        try:
+            below = sorted(os.listdir(f"{d}/slaves"))
+        except OSError:
+            below = []
+        todo += [os.path.realpath(f"{d}/slaves/{x}") for x in below]
+        if not below:
+            out.add(os.path.basename(d))
+    return out
+
+
+def mkinitfs_without(root):
+    """{WORDS: [size, SHA-256]} of ROOT's mkinitfs.conf without each of
+    MKINITFS_ADDS its disks need, at the end of its one features="..." (or
+    '...') line; {} for none."""
+    try:
+        with open(os.path.join(root, MKINITFS_CONF), "rb") as f:
+            b = f.read()
+    except OSError:
+        return {}
+    disks = root_disks(root)
+    kinds = {w for w, name in (("nvme", "nvme"), ("mmc", "mmcblk")) if any(d.startswith(name) for d in disks)}
+    out = {}
+    for words in MKINITFS_ADDS:
+        if not set(words.split()) <= kinds:
+            continue
+        was, n = re.subn(rb"""^([ \t]*(?:export[ \t]+)?features=(["'])(?:(?!\2)[^\n])*) """ + words.encode() + rb"\2", rb"\1\2", b, flags=re.M)
+        if n == 1:
+            out[words] = [str(len(was)), hashlib.sha256(was).hexdigest()]
+    return out
+
+
+def read_mkinitfs(path):
+    """The manifest's mkinitfs_without, {} where it has none."""
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for _, line in zip(range(8), f):
+            rel, _, rest = line.rstrip("\n").partition("\t")
+            if rel == MKINITFS_WITHOUT:
+                return json.loads(rest)
+    return {}
+
+
+def mkinitfs_added(old, new, without):
+    """The words load added to mkinitfs.conf (MKINITFS_WITHOUT), or None:
+    nothing but them and the mtime differs."""
+    a, b = old.get(MKINITFS_CONF), new.get(MKINITFS_CONF)
+    if a is None or b is None or a[:3] != b[:3] or not stat.S_ISREG(int(a[0], 8)) or not links_same(a, b):
+        return None
+    return next((w for w, row in without.items() if w in MKINITFS_ADDS and [a[3], a[5]] == row and a[5] != b[5]), None)
 
 
 def compress_property(a, b):
@@ -2238,14 +3468,88 @@ def without_btrfs_xattrs(row):
     return row[:6] + [",".join(kept) or "-"] + row[7:]
 
 
-def compare(old_path, new_path, reformatted=False):
-    (old, odef), (new, ndef) = read(old_path), read(new_path)
+def lvm_groups(layout_path, after_path):
+    """{VG: why load left it above the source's seqno} from the source's dump
+    (LAYOUT_PATH, the run's layout.json) and the restored system's
+    (AFTER_PATH, bs1-verify's after.json); and a line per group saying its
+    seqno on both sides.  A group with a thin pool (lvcreate commits it
+    more than once), one the fit changed (its PV's size or extents, an LV's
+    size: load's Fit::vgs), and one whose source seqno is below
+    vgcfgrestore's commit and close's lvchanges (read-only and
+    ACTIVATION_SKIP LVs, one each).  A dump that can't be read names none."""
+    def groups(path):
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return {g.get("name"): g for g in ((d.get("storage") or {}).get("lvm") or {}).get("volume_groups") or []
+                if isinstance(g, dict) and g.get("name")}
+    src, dst = groups(layout_path), groups(after_path)
+    if src is None or dst is None:
+        return {}, [f"LVM: {path} unreadable, so no group is excused" for path, g in ((layout_path, src), (after_path, dst)) if g is None]
+    free, lines = {}, []
+    for name, g in sorted(src.items()):
+        h = dst.get(name) or {}
+        lvs = g.get("logical_volumes") or []
+        sizes = lambda vg: ([(p.get("id"), p.get("dev_size_bytes"), p.get("pe_count")) for p in vg.get("physical_volumes") or []],
+                            sorted((lv.get("name") or "", lv.get("size_bytes") or 0) for lv in vg.get("logical_volumes") or []))
+        writes = 0
+        for lv in lvs:
+            flags = list(lv.get("status") or []) + list(lv.get("flags") or [])
+            writes += ("ACTIVATION_SKIP" in flags) + (lv.get("status") is not None and "WRITE" not in flags)
+        seq = g.get("seqno")
+        if any(s.get("type") == "thin-pool" for lv in lvs for s in lv.get("segments") or []):
+            free[name] = "a thin pool"
+        elif h and sizes(g) != sizes(h):
+            free[name] = "fitted"
+        elif isinstance(seq, int) and seq < 1 + writes:
+            free[name] = f"seqno {seq} below load's {1 + writes}"
+        lines.append(f"LVM: {name}: seqno {seq} in the source's dump, {h.get('seqno', '(no such group)')} restored"
+                     + (f"; {free[name]}, so LVM may write its backup and archive anew" if name in free else ""))
+    return free, lines
+
+
+def lvm_ok(rel, label, old, new, free):
+    """Whether REL's difference (LABEL: missing, added, changed, xattrs) is
+    LVM's own writing of its metadata backup or archive (LVM_BACKUP's
+    comment): a file of a group in FREE (lvm_groups), or of one whose
+    backup OLD, the baseline, lacks; either directory added, only with such
+    a group's file in it in NEW, the restored system's rows, or where the
+    baseline has no etc/lvm/backup at all (an LVM that never wrote one
+    makes both, empty, at its first start: Ubuntu's first boot, Q40)."""
+    def loose(vg):
+        return vg in free or f"{LVM_BACKUP}/{vg}" not in old
+
+    def file_ok(path):
+        top, _, name = path.rpartition("/")
+        if top == LVM_BACKUP:
+            return label != "missing" and loose(name)   # (LVM never deletes a backup)
+        m = LVM_ARCHIVED.fullmatch(name) if top == LVM_ARCHIVE else None
+        return bool(m) and loose(m.group(1))
+    if rel in (LVM_BACKUP, LVM_ARCHIVE):
+        return label == "added" and (LVM_BACKUP not in old or any(p.startswith(rel + "/") and file_ok(p) for p in new))
+    return file_ok(rel)
+
+
+def compare(old_path, new_path, reformatted=False, lvm=None):
+    unread = [(old_path, []), (new_path, [])]
+    (old, odef), (new, ndef) = read(old_path, unread[0][1]), read(new_path, unread[1][1])
     if reformatted:
         old = {p: without_btrfs_xattrs(r) for p, r in old.items()}
     aliases = sorted({rel for rows in (old, new) for rel, r in rows.items() if len(r) > 5 and r[5].startswith("alias:")})
     if aliases:
         old, new = unaliased(old, aliases), unaliased(new, aliases)
         print(f"aliases, compared once: {' '.join(aliases)}")
+    # KDE Linux: both sides mapped by the baseline's booted version.
+    kde = kdelinux_system(old)
+    if kde:
+        old, oren = kdelinux_mapped(old, kde)
+        new, nren = kdelinux_mapped(new, kde)
+        print(f"KDE Linux: version {kde} booted; the top level judged as judge.py's kdelinux_path maps it (etc.mstack.v/etc_{kde}.mstack/rw/data "
+              f"as etc/, @system/X as X); {sum(1 for p in old if kept(p, KDELINUX_HELD))} paths of the image files, the other /etc layers, "
+              f"@system/etc, systemd-boot, loader.conf, the addons and the UKIs held to the baseline's bytes; UKIs compared by their names "
+              f"without a boot counter" + (f" (before: {'; '.join(oren)})" if oren else "") + (f" (after: {'; '.join(nren)})" if nren else ""))
     store = "nixos" if "etc/NIXOS" in old else "guix" if "var/guix/profiles/system" in old else None
     if odef or ndef:
         print(f"ostree: default deployment {odef or '(none)'}, after {ndef or '(none)'}; its etc is matched as etc/")
@@ -2259,6 +3563,27 @@ def compare(old_path, new_path, reformatted=False):
               "the other root's upper, the other root and the init LV get no exceptions")
         if apre != apost:
             print("ABRoot: the present root moved")
+    dpre, dpost = read_deepin(old_path), read_deepin(new_path)
+    if dpre or dpost:
+        print(f"deepin: default deployment {(dpre or {}).get('ext', '(none)')}, after {(dpost or {}).get('ext', '(none)')}; its layers are matched "
+              "as etc/, usr/ and opt/, and persistent/var, home and root as var/, home/ and root/; the base deployments, the checkouts, the "
+              "rollback deployment's layers and /boot get no exceptions; written again at each boot or login with the same bytes: "
+              f"{' '.join(DEEPIN_REMADE)}; the power mode's tlp drop-in: {' '.join('etc/' + n for n in DEEPIN_POWER)}; lastore's apt token isn't recorded")
+        power, why = deepin_power_known(dpost, old, new)
+        print(f"deepin: the power modes' drop-ins are {why}")
+        for d in filter(None, (dpre, dpost)):
+            d["power"] = power
+        if {**(dpre or {}), "unbooted": None} != {**(dpost or {}), "unbooted": None}:
+            print("deepin: the default deployment or its layers moved")
+        # Booted since: its first boot's directories, and its /var.
+        for ext, dirs in sorted(deepin_visited(dpre, new).items()):
+            top = f"persistent/overlay/data/{ext}"
+            print(f"deepin: deployment {ext} was never booted before the backup and has been since ({' '.join(dirs)} is there now), so what "
+                  "that boot added to its layer and to its own upper and work directories is expected, and its var-upper is matched as var/")
+            for d in filter(None, (dpre, dpost)):
+                d["made"] = d.get("made", []) + dirs + [f"{top}/{p}-{k}" for p in (*DEEPIN_PARTS, "var") for k in ("upper", "work")]
+                d["var"] = d.get("var", []) + [f"{top}/var-upper"]
+    dmapping = {"missing": dpre, "added": dpost, "changed": dpre, "xattrs": dpre}
     amapping = {"missing": apre, "added": apost, "changed": apre, "xattrs": apre}
     sysupdate = sysupdate_system(old)
     if sysupdate:
@@ -2294,6 +3619,9 @@ def compare(old_path, new_path, reformatted=False):
         held = held + SOLUS_KEPT
         n = sum(1 for p in old if any(fnmatch.fnmatch(p, pat) for pat in SOLUS_KEPT))
         print(f"Solus: its ESP at /boot held to the baseline's bytes: {n} paths of EFI/com.solus-project, EFI/BOOT, loader/ and solus-enroll-me.cer")
+    if dpre:
+        held = held + DEEPIN_KEPT
+        print(f"deepin: {sum(1 for p in old if kept(p, DEEPIN_KEPT))} paths of the ESP held to the baseline's bytes")
     kaos, kaos_lacks = [], []
     if all(p in old for p in KAOS_SOURCE):
         kaos = [ci_pattern(p) for p in KAOS_KEPT]
@@ -2324,6 +3652,9 @@ def compare(old_path, new_path, reformatted=False):
               f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}; "
               f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK}), and so each "
               f"copied-up entry's that the dump paired; one it didn't pair kept as it was, naming no inode as restored")
+    lvm_free, lvm_lines = lvm_groups(*lvm) if lvm else ({}, [])
+    for line in lvm_lines:
+        print(line)
     cloud_first = (not any(p.startswith(CLOUD_INIT_INSTANCES) for p in old)
                    and any(p.startswith(CLOUD_INIT_INSTANCES) for p in new))
     keys_first = (not any(fnmatch.fnmatch(p, SSH_HOST_KEYS) for p in old)
@@ -2331,9 +3662,22 @@ def compare(old_path, new_path, reformatted=False):
     first_boot = (CLOUD_INIT_FIRST if cloud_first else []) + ([SSH_HOST_KEYS] if keys_first else [])
     if cloud_first:
         print(f"first boot: cloud-init's first instance came after the backup (none in the baseline), so its work, "
-              f"snapd's seeding and multipathd's and LVM's first starts are expected: {' '.join(CLOUD_INIT_FIRST)}")
+              f"snapd's seeding and multipathd's first start are expected: {' '.join(CLOUD_INIT_FIRST)}")
     if keys_first:
         print(f"first boot: the baseline has no SSH host key, so those sshd's first start made are expected: {SSH_HOST_KEYS}")
+    updated_first = all(p not in old and p in new for p in UPDATE_STAMPS)
+    hwdb_remade = HWDB_REMADE if updated_first and HWDB_UPDATE_UNIT in old else []
+    tmp_first = updated_first and TMPFILES_TMP in old
+    if hwdb_remade:
+        print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-hwdb-update's first run is expected, "
+              f"with a new mtime, but the same otherwise: {' '.join(hwdb_remade)}")
+    if tmp_first:
+        print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-tmpfiles' label on /tmp is expected "
+              "(root_t to tmp_t alone)")
+    mkinitfs = mkinitfs_added(old, new, read_mkinitfs(new_path))
+    if mkinitfs:
+        print(f"Alpine: load added {mkinitfs!r} to {MKINITFS_CONF}'s features for the disk restored onto: expected, with a new mtime; "
+              "nothing else in it changed")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -2356,6 +3700,16 @@ def compare(old_path, new_path, reformatted=False):
     if pclos:
         print(f"PCLinuxOS: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(pclos_remade)}; "
               f"other bytes expected: {' '.join(pclos_expected)} and var/run/* but its directories")
+    runit = any(p.startswith(RUNIT_SOURCE + "/") for p in old)
+    if runit:
+        print(f"runit-services: other bytes expected, same mode and owner: {' '.join(RUNIT_CHANGED)}; "
+              f"added as a regular file: {' '.join(RUNIT_ADDED)}")
+    void = VOID_HWCLOCK in old
+    if void:
+        print(f"Void: other bytes expected, same size, mode and owner: {' '.join(VOID_CHANGED)} ({VOID_HWCLOCK}, at every shutdown)")
+    b66 = [pat for src, pats in BOOT66_REMADE.items() if src in old for pat in pats]
+    if b66:
+        print(f"66 boot@system: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(b66)}")
     pear = PEAROS_SOURCE in old
     pear_remade, pear_expected = (PEAROS_REMADE, PEAROS_EXPECTED) if pear else ([], [])
     if pear:
@@ -2365,6 +3719,9 @@ def compare(old_path, new_path, reformatted=False):
     if sysupdate:
         held = held + SYSUPDATE_KEPT
     su_expected = SYSUPDATE_EXPECTED if sysupdate else []
+    if kde:
+        held = held + KDELINUX_HELD
+        su_expected = su_expected + KDELINUX_EXPECTED
     if su_expected:
         print(f"sysupdate image: other bytes expected: {' '.join(su_expected)}")
     tn = all(p in old for p in TRUENAS_SOURCE)
@@ -2373,7 +3730,7 @@ def compare(old_path, new_path, reformatted=False):
         print(f"TrueNAS: written again from the middleware's database at every boot, so with new mtimes, but the same otherwise: "
               f"{' '.join(tn_remade)}; other bytes expected: {' '.join(tn_changed)} (the database compared by its rows, "
               f"bs1-verify), and the running system's {' '.join(tn_expected)}")
-    bsd, bsd_remade = (FREEBSD_EXPECTED, FREEBSD_REMADE) if FREEBSD_SOURCE in old else ([], [])
+    bsd, bsd_remade = freebsd_lists(old)
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
     pup = puppy_uppers(old)
@@ -2392,8 +3749,8 @@ def compare(old_path, new_path, reformatted=False):
               f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
               f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade,
-                                                                steamos, puppy=pup))
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + b66 + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
+                                                                steamos, puppy=pup, deepin=dpre))
     if pear_remade:
         changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos, puppy=pup)]
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
@@ -2414,11 +3771,29 @@ def compare(old_path, new_path, reformatted=False):
                if not kept(p, held) and gcov_ok(label, p, old, new))
     if gcov:
         print(f"gcov: {gcov} counter files (*.gcda) written by a coverage-built program since the backup: expected")
-    bad = [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
+    if FWUPD_CONF in changed and not kept(FWUPD_CONF, held) and fwupd_conf_ok("changed", FWUPD_CONF, old, new):
+        print(f"fwupd: its start made {FWUPD_CONF} 0640 (was 0644), nothing else of it changed: expected")
+    alc = alc_ran(old, new)
+    if alc:
+        n = sum(1 for p in added if not kept(p, held) and alc_ok("added", p, old, new))
+        print(f"apt-listchanges: its hourly timer ran apt-listchanges.service since the backup ({alc}), which disabled the timer: "
+              f"{ALC_TIMER_LINK} gone and {n} new bytecode files in {ALC_PYCACHE} (their .py in the baseline): expected")
+    users = read_passwd(new_path)
+    media = {p: m for p in added if not kept(p, held) and (m := udisks_media(p, new, users))}
+    for p, (name, uid) in sorted(media.items()):
+        print(f"udisks: {p}, empty, root's, 0750 with an ACL granting uid {uid} r-x, is the directory udisksd made for "
+              f"{name}'s automounts: expected")
+    # A line of a manifest from before the escapes that read couldn't tell
+    # a row in: whatever file it was isn't compared.
+    bad = [f"unreadable: {path} line {n}: {line!r}" for path, lines in unread for n, line in lines]
+    bad += [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
+    if kde:
+        bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
-        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos)]
-        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup)
+        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
+        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
+                       and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
                        and p not in snapper
@@ -2426,20 +3801,29 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
+                       and not (runit and runit_ok(label, p, old, new))
+                       and not (void and label == "changed" and old[p][3] == new[p][3] and tn_changed_ok(p, old[p], new[p], VOID_CHANGED))
+                       and not (mkinitfs and label == "changed" and p == MKINITFS_CONF)
                        and not (eos and easyos_copy_ok(label, p, eos, old, new))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pear_expected)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
+                       and not lvm_ok(p, label, old, new, lvm_free)
+                       and not fwupd_conf_ok(label, p, old, new)
+                       and not (alc and alc_ok(label, p, old, new))
+                       and not (label == "added" and p in media)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
+                                                         or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                          or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
-        bad += [f"{label}: {p}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
+        bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
     counted = sum(1 for p in set(old) & set(new) if linked(old[p]) and linked(new[p]))
     if counted:
-        print(f"ostree: link counts and inode flags compared for {counted} regular files under ostree/")
+        print(f"ostree: link counts and inode flags compared for {counted} regular files under "
+              + (" ".join(f"{t}/" for t in DEEPIN_LINKED) if dpre else "ostree/"))
     print(f"files compared: {len(old)}")
     for line in bad:
         print(line)
@@ -2507,8 +3891,19 @@ def db_compare(old_path, new_path, volatile=TRUENAS_DB_VOLATILE):
 
 def main():
     a = sys.argv[1:]
-    if len(a) in (3, 4) and a[0] == "--compare" and a[3:] in ([], ["--reformatted"]):
-        return compare(a[1], a[2], reformatted=a[3:] == ["--reformatted"])
+    # A path that isn't UTF-8 is reported with its bytes escaped, not a crash.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    if len(a) >= 3 and a[0] == "--compare":
+        rest, reformatted, lvm = a[3:], False, None
+        while rest:
+            if rest[0] == "--reformatted":
+                reformatted, rest = True, rest[1:]
+            elif rest[0] == "--lvm" and len(rest) >= 3 and lvm is None:
+                lvm, rest = (rest[1], rest[2]), rest[3:]
+            else:
+                sys.exit(__doc__)
+        return compare(a[1], a[2], reformatted=reformatted, lvm=lvm)
     if len(a) == 3 and a[0] == "--db-dump":
         db_dump(a[1], a[2])
         return 0

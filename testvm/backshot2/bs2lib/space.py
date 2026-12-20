@@ -103,6 +103,8 @@ def ratios(path=SIZES_TSV):
 def estimate(source, path=SIZES_TSV):
     """(tools bytes, prep bytes, kind): SIZES' measured row, else the corpus dump's used
     bytes times ratios() ("est."), else 20 and 5 GiB (no dump: "est.")."""
+    if source in SRC.tier0_only():
+        return 0, 1 << 20, "measured"   # (no preparation: its corpus dump, bs2-host source)
     row = table(path).get(source)
     if row:
         return row[0], row[1], "measured"
@@ -118,10 +120,12 @@ class Need:
     """A host's /bkoscratch in a run: PEAK bytes more than now at the worst moment (the
     preparing's running sum, or the end of it plus the SSD lane's case and the records),
     END the change once prepared (negative: it frees), and the words of what goes where
-    (LINES: one per source that changes, biggest first)."""
+    (LINES: one per source that changes, biggest first); SSD_WHY: what fills the SSD lane, in
+    words (bs2's space_of())."""
     peak: int = 0
     end: int = 0
     ssd: int = 0
+    ssd_why: str = ""
     records: int = 0
     lines: list = field(default_factory=list)
     est: list = field(default_factory=list)

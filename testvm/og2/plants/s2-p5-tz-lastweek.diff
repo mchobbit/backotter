@@ -1,0 +1,12 @@
+--- a/holt/src/tz.rs
++++ b/holt/src/tz.rs
+@@ -704,6 +704,9 @@
+             while day >= next {
+                 day -= 7;
+             }
++            if w == 5 {
++                day -= 7; // OG2-PLANT: the last week's change one week early
++            }
+             day
+         }
+     }

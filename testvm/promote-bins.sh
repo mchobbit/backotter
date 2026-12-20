@@ -30,10 +30,15 @@
 # read by the images as holt-bin is, so it goes as holt-bin does (the image
 # locks, the round's refusal).  Two more checks before it goes: a source with
 # no PLATFORM/bko-rescue (no rescue-bin, or an empty one) promotes nothing
-# and says so, not a failure (bko-rescue is optional until RT13); and a
-# source whose SHA256SUMS is missing (a refresh cut short) or lacks a line
-# for one of its PLATFORM/bko-rescue is promoted nowhere: an unsealed set
-# would pass the sha256 checks and be refused by the next image round.
+# and, when --sets names rescue-bin, FAILS the set (every image carries
+# bko-rescue since 2026-12-14: fill the source's rescue-bin first,
+# stick/img-refresh-rescue.sh; the other sets still go).  With no --sets it
+# says so (rescue-bin: NOT PROMOTED) and isn't a failure: a routine bko-bin or
+# holt-bin promotion's exit status speaks for those, and the image builds and
+# the round refuse a platform without bko-rescue anyway.  And a source whose
+# SHA256SUMS is missing (a refresh cut short) or lacks a line for one of its
+# PLATFORM/bko-rescue is promoted nowhere: an unsealed set would pass the
+# sha256 checks and be refused by the next image round.
 #
 # For each set: on the source, every SHA256SUMS in the set must check
 # (sha256sum -c), and a manifest of every file's sha256 (and every symlink's
@@ -85,13 +90,13 @@ usage() { sed -n '8p' "$0" | sed 's/^# //' >&2; exit 2; }
 # shellcheck source=go-netbsd-fix.sh
 . "$here/go-netbsd-fix.sh"
 
-dry=no del=no from="" sets=$ALL_SETS
+dry=no del=no from="" sets=$ALL_SETS named=no
 while [[ $# -gt 0 ]]; do
     case $1 in
         --dry-run) dry=yes ;;
         --delete) del=yes ;;
         --from) from=${2:-}; shift ;;
-        --sets) sets=$(echo "${2:-}" | tr ',' ' '); shift ;;
+        --sets) sets=$(echo "${2:-}" | tr ',' ' ') named=yes; shift ;;
         -h|--help) usage ;;
         -*) die "unknown option $1" ;;
         *) break ;;
@@ -252,7 +257,13 @@ for set in $sets; do
         rc=$?
         case $rc in
             0) ;;
-            4) log "$set: none on $from (no PLATFORM/bko-rescue in $from:$W/$set): nothing to promote (bko-rescue is optional until RT13)"
+            4) why="none on $from (no PLATFORM/bko-rescue in $from:$W/$set), and every image carries bko-rescue: fill it there first (stick/img-refresh-rescue.sh COMMIT, from build-holt.sh's HOLT_CRATE=rescue builds): promoted nowhere"
+               if [[ $named == yes ]]; then
+                   log "$set: FAILED: $why"
+                   failed+=" $set@$from"
+               else
+                   log "$set: NOT PROMOTED: $why (not a failure without --sets; --sets rescue-bin fails on it)"
+               fi
                continue ;;
             *) log "$set: FAILED: $from:$W/$set isn't sealed (its SHA256SUMS is missing or lacks a bko-rescue; exit $rc): promoted nowhere"
                failed+=" $set@$from"
@@ -300,8 +311,10 @@ for set in $sets; do
         if [[ $trc != 0 && $trc != 3 ]]; then
             log "$h $set: FAILED: can't read $t:$W/$set (exit $trc)"; failed+=" $set@$h"; continue
         fi
-        todo=$(comm -23 <(printf '%s\n' "$man" | LC_ALL=C sort) <(printf '%s\n' "$tman" | LC_ALL=C sort) | grep -v '^$')
-        extra=$(comm -13 <(printf '%s\n' "$man" | paths | LC_ALL=C sort -u) \
+        # comm in C's order too, as the lists are sorted: under the caller's locale
+        # (en_US.UTF-8: ./SHA256SUMS after ./dragonfly/) it called them unsorted.
+        todo=$(LC_ALL=C comm -23 <(printf '%s\n' "$man" | LC_ALL=C sort) <(printf '%s\n' "$tman" | LC_ALL=C sort) | grep -v '^$')
+        extra=$(LC_ALL=C comm -13 <(printf '%s\n' "$man" | paths | LC_ALL=C sort -u) \
             <(printf '%s\n' "$tman" | grep -v '^$' | paths | LC_ALL=C sort -u))
         nextra=$(printf '%s' "$extra" | grep -c . || true)
         xnote=""

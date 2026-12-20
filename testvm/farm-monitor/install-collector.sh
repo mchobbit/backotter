@@ -15,8 +15,11 @@
 #      /var/log/bko-farm/{,netconsole/}, /var/lib/bko-farm/.
 #   4. systemd-journal-remote on plain HTTP, TCP 19532 (the package's
 #      socket), one journal file per sending address, under
-#      /var/log/journal/remote/, capped (MaxUse=6G, KeepFree=10G,
-#      MaxFileSize=128M): drop-ins only, the package's files untouched.
+#      /home/journal-remote/ (Bigfoot's /var is too small for 30 days),
+#      capped (MaxUse=30G, KeepFree=20G, MaxFileSize=128M): drop-ins only,
+#      the package's files untouched.  What an older install kept in
+#      /var/log/journal/remote/ is moved there (journal-remote stopped
+#      for the move).  bko-log-prune (testvm/telemetry) vacuums it to 30 days.
 #   5. bko-farm-netconsole.service (UDP 6666) and bko-farm-heartbeat.service.
 #   6. /etc/logrotate.d/bko-farm.
 #   7. Bigfoot's ufw is NOT changed: the two rules the farm needs are
@@ -24,7 +27,8 @@
 #
 # --uninstall: stops and removes everything 2-6 added, and disables
 # journal-remote; what was received stays (owned by root then).
-# --purge also deletes /var/log/bko-farm and /var/log/journal/remote, and
+# --purge also deletes /var/log/bko-farm, /home/journal-remote (and the old
+# /var/log/journal/remote), and
 # the package when this script installed it.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -36,7 +40,9 @@ ETC=/etc/bko-farm
 LIB=/usr/local/lib/bko-farm
 LOG=/var/log/bko-farm
 STATE=/var/lib/bko-farm
-REMOTE=/var/log/journal/remote
+REMOTE=/home/journal-remote
+OLD_REMOTE=/var/log/journal/remote   # where installs before 2026-12-14 wrote
+JR_USER=systemd-journal-remote       # the package's user
 PKG_MARK=$ETC/.pkg-installed-by-bko-farm
 JR_CONF=/etc/systemd/journal-remote.conf.d/bko-farm.conf
 JR_DROPIN=/etc/systemd/system/systemd-journal-remote.service.d/bko-farm.conf
@@ -102,7 +108,7 @@ if ((uninstall)); then
     rm -rf "$LIB" "$STATE"
     find "$ETC" -mindepth 1 ! -path "$PKG_MARK" -delete 2>/dev/null || true
     if ((purge)); then
-        rm -rf "$LOG" "$REMOTE"
+        rm -rf "$LOG" "$REMOTE" "$OLD_REMOTE"
         if [[ -e $PKG_MARK ]]; then
             apt-get purge -y "$PKG"
             say "package $PKG purged"
@@ -168,23 +174,32 @@ for b in "$jr_bin" /usr/lib/systemd/systemd-journal-remote /lib/systemd/systemd-
     if [[ -n $b && -x $b ]]; then jr_bin=$b; break; fi
 done
 [[ -x $jr_bin ]] || die "cannot find the systemd-journal-remote binary"
+getent passwd "$JR_USER" >/dev/null || die "no user $JR_USER (the package makes it)"
+install -d -m 0755 -o "$JR_USER" -g "$JR_USER" "$REMOTE"
 mkdir -p "$(dirname "$JR_CONF")" "$(dirname "$JR_DROPIN")"
 cat >"$JR_CONF" <<'EOF'
 # bko-farm (testvm/farm-monitor/install-collector.sh): one file per sender,
-# and a cap on what the farm may take of Bigfoot's root fs.
+# and a cap on what the farm may take of Bigfoot's /home.  Age (30 days) is
+# bko-log-prune's job; these caps are only the backstop.
 [Remote]
 SplitMode=host
-MaxUse=6G
-KeepFree=10G
+MaxUse=30G
+KeepFree=20G
 MaxFileSize=128M
 EOF
 cat >"$JR_DROPIN" <<EOF
 # bko-farm (testvm/farm-monitor/install-collector.sh): plain HTTP on the
 # socket unit's port 19532 instead of the package's HTTPS (which needs
 # certificates).  LAN only, no TLS, no client check: ufw limits it to $LAN.
+# The journals go to $REMOTE (Bigfoot's /var is too small): the package's
+# ProtectHome=yes hides /home, so /home is an empty tmpfs here with only
+# that dir bound in, and the package's LogsDirectory (the old path) is off.
 [Service]
 ExecStart=
 ExecStart=$jr_bin --listen-http=-3 --output=$REMOTE/
+LogsDirectory=
+ProtectHome=tmpfs
+BindPaths=$REMOTE
 EOF
 
 # 5. our services
@@ -242,6 +257,25 @@ $LOG/heartbeat.log $LOG/netconsole/*.log {
 EOF
 
 systemctl daemon-reload
+# Move what an older install received in $OLD_REMOTE.  journal-remote and its
+# socket stop for it (the senders retry from their cursor), so no file is
+# open and no new one appears; a name already in $REMOTE is left in place.
+if [[ -d $OLD_REMOTE ]] && [[ -n $(find "$OLD_REMOTE" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+    say "moving $OLD_REMOTE to $REMOTE"
+    systemctl stop systemd-journal-remote.socket systemd-journal-remote.service
+    n=0 kept=0
+    for f in "$OLD_REMOTE"/* "$OLD_REMOTE"/.[!.]*; do
+        [[ -e $f || -L $f ]] || continue
+        if [[ -e $REMOTE/${f##*/} || -L $REMOTE/${f##*/} ]]; then
+            kept=$((kept + 1))
+        else
+            mv -- "$f" "$REMOTE/"
+            n=$((n + 1))
+        fi
+    done
+    say "moved $n files; $kept left in $OLD_REMOTE (same name already in $REMOTE)"
+fi
+if [[ -d $OLD_REMOTE ]]; then rmdir "$OLD_REMOTE" 2>/dev/null || true; fi
 systemctl enable systemd-journal-remote.socket "${UNITS[@]}"
 systemctl start systemd-journal-remote.socket
 # A running journal-remote keeps its old command line until restarted.

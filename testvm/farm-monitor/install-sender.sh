@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install (or remove) the bko-farm sender on one farm host (chopin,
-# cinqcent, cage, copland, czerny, choubox, clementi): its journal streams to Bigfoot
+# cinqcent, cage, copland, czerny, clementi): its journal streams to Bigfoot
 # and its kernel console goes there over netconsole
 # (testvm/farm-monitor/README.md).
 # Run on the host, from a copy of this directory, after the collector is
@@ -146,7 +146,7 @@ if ((uninstall)); then
         find "$STATE" -mindepth 1 ! -path "$PKG_MARK" -delete 2>/dev/null || true
         rmdir "$STATE" 2>/dev/null || true
     fi
-    say "removed.  Bigfoot keeps what it received (/var/log/journal/remote, /var/log/bko-farm)."
+    say "removed.  Bigfoot keeps what it received (/home/journal-remote, /var/log/bko-farm)."
     exit 0
 fi
 
@@ -320,6 +320,6 @@ Test (see README):
   logger -t bko-farm-test "hello from \$(hostname)"
   echo "<4>bko-farm netconsole test" | sudo tee /dev/kmsg
 then on Bigfoot:
-  sudo journalctl -D /var/log/journal/remote -t bko-farm-test -n 5
+  sudo journalctl -D /home/journal-remote -t bko-farm-test -n 5
   tail /var/log/bko-farm/netconsole/by-name/$(hostname -s).log
 EOF

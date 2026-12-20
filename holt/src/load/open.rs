@@ -309,16 +309,24 @@ impl Builder<'_> {
         }
         let import = a.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
         let qh = shell_quote(here);
-        self.openers.push(
-            Cmd::new(&[
-                "sh",
-                "-c",
-                &format!("zpool list -H -o name {qh} >/dev/null 2>&1 || {import}"),
-            ])
-            .why(format!(
-                "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already)"
-            )),
-        );
+        // Under the source's hostid, as assemble made it (F6): the labels
+        // it writes from here on, the export's too, carry the source's.
+        let hostid = self.source_hostid(name);
+        let script = match hostid {
+            Some(h) => format!(
+                "zpool list -H -o name {qh} >/dev/null 2>&1 && exit 0; {}",
+                super::commands::under_hostid(h, &[], &import, &[])
+            ),
+            None => format!("zpool list -H -o name {qh} >/dev/null 2>&1 || {import}"),
+        };
+        let mut c = Cmd::new(&["sh", "-c", &script]).why(format!(
+            "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already){}",
+            hostid.map_or_else(String::new, |h| format!(", {}", super::commands::hostid_words(h)))
+        ));
+        if hostid.is_some() {
+            c = c.warns();
+        }
+        self.openers.push(c);
         for (ds, key) in keys {
             let q = shell_quote(ds);
             let loc = shell_quote(&format!("file://{key}"));

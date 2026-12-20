@@ -72,6 +72,128 @@ class Efibootmgr(unittest.TestCase):
         self.assertEqual(nv, {"current": None, "next": None, "order": [], "entries": {}})
 
 
+class GhostBSD(unittest.TestCase):
+    """ghostbsd-zfs (F13): named, not in all; its label, its bootstrap, the
+    deletion of the last install's entry of either label, and the checks of
+    its first boot."""
+
+    NV = """BootCurrent: 0003
+BootOrder  : 0005, 0003, 0000
++Boot0003* BKO rescue HD(1,MBR,0x90909090,0x1,0x10418)/File(\\EFI\\BOOT\\bootx64.efi)
+ Boot0005* GhostBSD HD(1,GPT,0b3e2b6a-1f24-11f0-8a3b-1c872c6a1ef3,0x28,0x82000)/File(\\EFI\\ghostbsd\\BOOTX64.EFI)
+                         nda0p1:/EFI/ghostbsd/BOOTX64.EFI /boot/efi//EFI/ghostbsd/BOOTX64.EFI
+ Boot0006* FreeBSD HD(1,GPT,11111111-1f24-11f0-8a3b-1c872c6a1ef3,0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)
+ Boot0000* UiApp Fv(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)
+"""
+
+    def test_layouts(self):
+        self.assertIn("ghostbsd-zfs", Q.LAYOUTS)
+        self.assertNotIn("ghostbsd-zfs", Q.ALL)
+
+    def test_labels(self):
+        self.assertEqual((Q.os_label("ghostbsd-zfs"), Q.os_label("zfs"), Q.os_label("zfs-bootpool-geli")),
+                         ("GhostBSD", "FreeBSD", "FreeBSD"))
+        nv = Q.parse_efibootmgr(self.NV)
+        self.assertEqual(Q.labelled(nv, "GhostBSD"), ["0005"])
+        self.assertEqual(Q.os_entries(nv), ["0005", "0006"])
+
+    def test_bootstrap_for(self):
+        g = Q.bootstrap_for("ghostbsd-zfs")
+        self.assertEqual(g["cmd"], f"mdo sh {Q.B}/ghostbsd/ghostbsd-bootstrap.sh BKOBSDNVME01 zfs {Q.B}/ghostbsd/media {Q.B}/keys a100")
+        self.assertEqual((g["run"], g["ok"], g["label"]), ("/var/run/backotter/ghostbsd-install", "BKO-GHOSTBSD-INSTALL-OK", "GhostBSD"))
+        # --stock-esp: the bootstrap's, for GhostBSD's alone.
+        self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", True)["cmd"], g["cmd"] + " --stock-esp")
+        # 15.2 the default since 2026-12-19 (it passed every layout on the
+        # A100): media-15.2, the option always named.
+        self.assertEqual(Q.DEFAULT_RELEASE, "15.2")
+        f = Q.bootstrap_for("ufs")
+        self.assertEqual(f["cmd"], f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh --release 15.2 BKOBSDNVME01 ufs {Q.B}/freebsd/media-15.2 {Q.B}/keys a100")
+        self.assertEqual(Q.bootstrap_for("ufs", True)["cmd"], f["cmd"])
+        self.assertEqual(Q.bootstrap_for("ufs", False, "15.2")["cmd"], f["cmd"])
+        self.assertEqual((f["run"], f["ok"], f["label"]), ("/var/run/backotter/freebsd-install", "BKO-FREEBSD-INSTALL-OK", "FreeBSD"))
+        # --release 15.1: the drive's freebsd/media, as before --release, and
+        # the option named (the bootstrap's own default is 15.2).
+        self.assertEqual(Q.bootstrap_for("zfs", False, "15.1")["cmd"],
+                         f"mdo sh {Q.B}/freebsd/freebsd-bootstrap.sh --release 15.1 BKOBSDNVME01 zfs {Q.B}/freebsd/media {Q.B}/keys a100")
+        self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", False, "15.1")["cmd"], g["cmd"])
+        self.assertEqual(Q.bootstrap_for("ghostbsd-zfs", False, "15.2")["cmd"], g["cmd"])
+
+    def test_release_facts(self):
+        k = "/etc/ssh/ssh_host_ed25519_key"
+        self.assertTrue(Q.release_facts(f"15.2-RELEASE\n{k}\n", "15.2")[0])
+        self.assertTrue(Q.release_facts(f"15.1-RELEASE-p3\n{k}\n", "15.1")[0])
+        self.assertFalse(Q.release_facts(f"15.1-RELEASE\n{k}\n", "15.2")[0])
+        self.assertFalse(Q.release_facts(f"15.20-RELEASE\n{k}\n", "15.2")[0])
+        ok, why = Q.release_facts(f"15.2-RELEASE\n{k}\n/etc/ssh/ssh_host_mldsa44_ed25519_key\n", "15.2")
+        self.assertFalse(ok)
+        self.assertIn("ssh_host_mldsa44_ed25519_key", why)
+        self.assertFalse(Q.release_facts("", "15.2")[0])
+
+    def test_deleted_entries_of_either_label(self):
+        log = ("  deleting Boot0003, the last install's FreeBSD entry on nda0\n"
+               "  deleting Boot0005, the last install's GhostBSD entry on nda0\n"
+               "  deleting Boot0007, the last install's ubuntu entry on nda0\n")
+        self.assertEqual(Q.deleted_entries(log), ["0003", "0005"])
+
+    FACTS = """OSREL NAME=GhostBSD
+OSREL ID=ghostbsd
+FSTAB # Device\tMountpoint\tFStype\tOptions\tDump\tPass#
+FSTAB /dev/nda0p3\tnone\tswap\tsw\t0\t0
+FSTAB /dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2
+zroot/ROOT/default\t/\tzfs\trw,nfsv4acls\t0\t0
+/dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2
+RCCONFD xconfig
+PROC lightdm
+PROC sshd
+TESTER uid=1001(tester) gid=1001(tester) groups=1001(tester),0(wheel),5(operator),44(video)
+RC firewall_myservices: 22/tcp
+RC ifconfig_vtnet0: DHCP
+"""
+
+    def test_ghostbsd_checks(self):
+        got = Q.ghostbsd_checks(self.FACTS)
+        self.assertTrue(all(ok for ok, _ in got), [w for ok, w in got if not ok])
+        self.assertEqual(len(got), 6)
+        bad = (self.FACTS.replace("FSTAB /dev/nda0p1", "FSTAB #").replace("RCCONFD xconfig", "RCCONFD initial_setup")
+               + "LIGHTDM autologin-user=tester\n")
+        failed = [w for ok, w in Q.ghostbsd_checks(bad) if not ok]
+        self.assertEqual(failed, ["/boot/efi is nda0p1, from fstab, mounted", "the user tester, and Setup Station off",
+                                  "lightdm running, nobody logged in by it"])
+
+    def test_ghostbsd_checks_stock_esp(self):
+        """--stock-esp: the ESP in no fstab line and not mounted, and the
+        fstab line or the mount fails it."""
+        stock = (self.FACTS.replace("FSTAB /dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2\n", "")
+                 .replace("/dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2\n", ""))
+        self.assertNotIn("nda0p1", stock)
+        got = Q.ghostbsd_checks(stock, True)
+        self.assertTrue(all(ok for ok, _ in got), [w for ok, w in got if not ok])
+        self.assertEqual(len(got), 6)
+        self.assertEqual([w for ok, w in Q.ghostbsd_checks(stock) if not ok], ["/boot/efi is nda0p1, from fstab, mounted"])
+        what = "the ESP (nda0p1) in no fstab line and not mounted, as a stock install (--stock-esp)"
+        for facts in (self.FACTS, stock + "/dev/nda0p1\t/mnt\tmsdosfs\trw\t0\t0\n",
+                      stock + "FSTAB /dev/label/efibsd\t/boot/efi\tmsdosfs\trw\t2\t2\n"):
+            self.assertEqual([w for ok, w in Q.ghostbsd_checks(facts, True) if not ok], [what])
+        # A commented-out line is no line.
+        self.assertTrue(all(ok for ok, _ in Q.ghostbsd_checks(stock + "FSTAB #/dev/nda0p1\t/boot/efi\tmsdosfs\trw\t2\t2\n", True)))
+
+    def test_stock_esp_needs_a_ghostbsd_layout(self):
+        import subprocess
+        import sys
+        r = subprocess.run([sys.executable, str(BS1 / "bs1-qemu-bsd.py"), "--layouts", "zfs", "--stock-esp", "i", "m", "w"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--stock-esp is for GhostBSD's layouts", r.stderr)
+
+    def test_first_layout_ghostbsd_needs_a_tool_root(self):
+        import subprocess
+        import sys
+        r = subprocess.run([sys.executable, str(BS1 / "bs1-qemu-bsd.py"), "--layouts", "ghostbsd-zfs", "i", "m", "w"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--tool-root", r.stderr)
+
+
 class Console(unittest.TestCase):
     def test_prompts_between_offsets(self):
         log = (b"Consoles: EFI console\r\nGELI Passphrase for disk0p3: \r\nCalculating GELI Decryption Key\r\n"
@@ -137,6 +259,24 @@ class Churn(unittest.TestCase):
         self.assertEqual(got.get("remade:etc/zfs/exports"), ["etc/zfs/exports"])
         self.assertEqual(got.get("unexpected"), ["etc/rc.conf"])
         self.assertNotIn("usr/bin/true", sum(got.values(), []))
+
+    def test_the_boot_pool_layout(self):
+        # F11's first round: the kernel and /boot's files under bootpool/,
+        # the GELI metadata backup written again by load.
+        k = MF.FREEBSD_BOOTPOOL + MF.FREEBSD_SOURCE
+        old = {k: row(), "bootpool/boot/entropy": row(digest="1"), "bootpool/boot/nda0p4.eli": row(digest="1"),
+               "bootpool/boot/zfs/zpool.cache": row(digest="1"), "bootpool/boot/loader.conf": row(digest="1"),
+               "var/run/dmesg.boot": row(digest="1")}
+        new = {p: row(digest="2") for p in old}
+        new[k] = row()
+        got = Q.churn(MF, old, new)
+        self.assertEqual(got.get("bootpool/boot/entropy"), ["bootpool/boot/entropy"])
+        self.assertEqual(got.get("bootpool/boot/*.eli"), ["bootpool/boot/nda0p4.eli"])
+        self.assertEqual(got.get("bootpool/boot/zfs/zpool.cache"), ["bootpool/boot/zfs/zpool.cache"])
+        self.assertEqual(got.get("var/run/*"), ["var/run/dmesg.boot"])
+        self.assertEqual(got.get("unexpected"), ["bootpool/boot/loader.conf"])
+        pats = [ln.split("\t")[0] for ln in Q.churn_lines({}, MF)]
+        self.assertIn("bootpool/boot/*.eli", pats)
 
     def test_not_freebsd_no_bsd_list(self):
         old = {"boot/entropy": row(digest="1")}

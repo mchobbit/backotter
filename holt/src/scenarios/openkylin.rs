@@ -601,7 +601,14 @@ fn openkylin_plan_restores_ostree_on_luks_and_lvm() {
         .iter()
         .position(|c| c.why.as_deref() == Some("the atimes this stage's reads changed, put back"))
         .unwrap_or_else(|| panic!("{boot:?}"));
-    assert!(boot[back].argv.iter().any(|a| a.contains("atimes.after")), "{:?}", boot[back]);
+    // The put-back lists the tree as it is then (find over the target,
+    // /data's mount included) against the listing from before.
+    assert!(
+        boot[back].argv.iter().any(|a| a.contains("atimes-back")
+            && a.contains("find /mnt/bko-target \\( -path /mnt/bko-target/dev")),
+        "{:?}",
+        boot[back]
+    );
     assert_eq!(um, back + 1, "{boot:?}");
     assert_eq!(boot.len(), um + 2, "{boot:?}");
     assert!(

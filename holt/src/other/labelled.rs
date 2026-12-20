@@ -577,7 +577,7 @@ pub fn report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::other) mod tests {
     use super::*;
 
     #[test]
@@ -673,5 +673,319 @@ mod tests {
             }
             assert_eq!(newfs_from_probe(Family::NetBsd, &v), None, "without {k}");
         }
+    }
+
+    // ---- dump, then load's plan of it -----------------------------------
+
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+
+    /// `disklabel DISK`'s text for a disk of `total` 512-byte sectors;
+    /// `duid`: OpenBSD's line; `parts`: (letter, sectors, offset, fstype).
+    pub(in crate::other) fn disklabel(
+        total: u64,
+        duid: Option<&str>,
+        parts: &[(char, u64, u64, &str)],
+    ) -> String {
+        let mut t = format!("bytes/sector: 512\ntotal sectors: {total}\n");
+        if let Some(d) = duid {
+            t += &format!("duid: {d}\n");
+        }
+        t += "\n16 partitions:\n";
+        for (l, size, offset, fstype) in parts {
+            t += &format!(" {l}: {size} {offset} {fstype}\n");
+        }
+        t
+    }
+
+    /// A disk of 16384 sectors with the MBR entries `mbr` (slot, type, start,
+    /// sectors; none: no MBR at all) and each of `at`'s bytes at its sector.
+    pub(in crate::other) fn bsd_disk(
+        mbr: &[(usize, u8, u32, u32)],
+        at: &[(usize, &[u8])],
+    ) -> Vec<u8> {
+        let mut img = vec![0u8; 16384 * 512];
+        for &(slot, ptype, start, sectors) in mbr {
+            crate::parttable::build::mbr_entry(&mut img[..512], slot, 0, ptype, start, sectors);
+        }
+        for &(sector, bytes) in at {
+            img[sector * 512..sector * 512 + bytes.len()].copy_from_slice(bytes);
+        }
+        img
+    }
+
+    /// NetBSD 11.1 booted by BIOS from ld0: the NetBSD slice (MBR slot 3)
+    /// with / in the disklabel's "a" (`root`, its file system) and swap in
+    /// "b".  `fat`: a FAT16 in slot 0 before it; `e`: with the disklabel's
+    /// entry for that FAT, mounted on /dos.  `dumpfs`: of /.
+    pub(in crate::other) fn netbsd_mbr(
+        tag: &str,
+        fat: bool,
+        e: bool,
+        root: &[u8],
+        dumpfs: &str,
+    ) -> (Tree, FakeRunner) {
+        let dos = probe::fat::sample::fat16(2048, 0x1a2b_3c4d, "DOS");
+        let mut mbr = vec![(3, 0xa9, 4096, 12288)];
+        let mut at: Vec<(usize, &[u8])> = vec![(4096, root)];
+        if fat {
+            mbr.push((0, 0x0e, 64, 2048));
+            at.push((64, &dos));
+        }
+        let mut parts = vec![
+            ('a', 8192, 4096, "4.2BSD"),
+            ('b', 4096, 12288, "swap"),
+            ('c', 12288, 4096, "unused"),
+            ('d', 16384, 0, "unused"),
+        ];
+        let mut fstab = "/dev/ld0a / ffs rw,log 1 1\n/dev/ld0b none swap sw 0 0\n".to_string();
+        let mut mount = "/dev/ld0a on / type ffs (log, local)\n".to_string();
+        if e {
+            parts.push(('e', 2048, 64, "MSDOS"));
+            fstab += "/dev/ld0e /dos msdos rw 0 0\n";
+            mount += "/dev/ld0e on /dos type msdos (local)\n";
+        }
+        let t = Tree::new(tag);
+        t.file("/dev/rld0d", bsd_disk(&mbr, &at))
+            .file("/etc/fstab", fstab);
+        let r = FakeRunner::default()
+            .with("hostname", "nb\n")
+            .with("sysctl -n machdep.bootmethod", "BIOS\n")
+            .with("sysctl -n hw.disknames", "ld0")
+            .with("disklabel ld0", &disklabel(16384, None, &parts))
+            .with("mount", &mount)
+            .with("dumpfs -s /dev/rld0a", dumpfs);
+        (t, r)
+    }
+
+    /// NetBSD's `dumpfs -s` of `netbsd_mbr`'s /: `format`, `magic` and
+    /// `flags` as it prints them.
+    pub(in crate::other) fn netbsd_dumpfs(format: &str, magic: &str, flags: &str) -> String {
+        format!(
+            "file system: /dev/rld0a\nformat\t{format}\nendian\tlittle-endian\nmagic\t{magic}\ttime\tThu Nov  5 21:10:45 2026\nncg\t4\tsize\t2048\tblocks\t1900\nbsize\t16384\tshift\t14\tmask\t0xffffc000\nfsize\t2048\tshift\t11\tmask\t0xfffff800\nbpg\t64\tfpg\t512\tipg\t256\nminfree\t5%\toptim\ttime\tmaxcontig 4\tmaxbpg\t2048\nflags\t{flags}\n"
+        )
+    }
+
+    /// The dump of that system and load's plan of it, the dump's disks in
+    /// order onto `targets`; the plan's commands, one "Stage: words" each.
+    pub(in crate::other) fn dump_and_plan(
+        fam: Family,
+        t: &Tree,
+        r: FakeRunner,
+        targets: &[&str],
+    ) -> (Value, crate::load::commands::Built, Vec<String>) {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let os = crate::osrel::parse(if fam == Family::NetBsd {
+            "ID=netbsd\nVERSION_ID=\"11.1\"\n"
+        } else {
+            "ID=openbsd\nVERSION_ID=\"8.0\"\n"
+        });
+        let v = report(&sys, fam, Some(&os), "2026-12-14T00:00:00Z");
+        let l = Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        assert_eq!(l.disks.len(), targets.len(), "the fixture's disks");
+        let pairs = l
+            .disks
+            .iter()
+            .zip(targets)
+            .map(|(d, t)| (d.name.clone(), (*t).to_string()))
+            .collect();
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs,
+                ..Mapping::default()
+            },
+        );
+        let lines = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Boot,
+        ]
+        .iter()
+        .flat_map(|&s| b.stage(s).iter().map(move |c| (s, c)))
+        .filter(|(_, c)| !c.is_note())
+        .map(|(s, c)| format!("{s:?}: {}", c.argv.join(" ")))
+        .collect();
+        (v, b, lines)
+    }
+
+    /// Audit r2bsd-3: OpenBSD on a GPT disk (UEFI's default: an ESP, and
+    /// OpenBSD's partition holding the disklabel, whose "i" is the ESP).
+    /// load either refuses it, or plans nothing on the GPT partitions' own
+    /// names (/dev/sd11, /dev/sd12: OpenBSD has no such nodes) and no
+    /// newfs_msdos over the ESP it writes as the source's.
+    #[test]
+    #[ignore = "r2bsd-3: OpenBSD on GPT is planned on nodes that do not exist"]
+    fn audit_r2bsd_3_openbsd_on_gpt_is_refused_or_planned_on_real_nodes() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let mut img = vec![0u8; 16384 * 512];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "bc000000-0000-4000-8000-000000000001",
+                parts: vec![
+                    (
+                        crate::parttable::ESP,
+                        "bc000000-0000-4000-8000-000000000002",
+                        64,
+                        2111,
+                        0,
+                        "EFI System Area",
+                    ),
+                    (
+                        "824cc7a0-36a8-11e3-890a-952519ad3f61",
+                        "bc000000-0000-4000-8000-000000000003",
+                        4096,
+                        16350,
+                        0,
+                        "OpenBSD Area",
+                    ),
+                ],
+            },
+        );
+        let esp = probe::fat::sample::fat16(2048, 0x1a2b_3c4d, "EFI");
+        img[64 * 512..64 * 512 + esp.len()].copy_from_slice(&esp);
+        let ufs = probe::ufs::sample::image("");
+        img[4096 * 512..4096 * 512 + ufs.len()].copy_from_slice(&ufs);
+        let duid = "1111111111111111";
+        let t = Tree::new("openbsd-gpt");
+        t.file("/dev/rsd0c", img)
+            .file("/etc/fstab", format!("{duid}.a / ffs rw 1 1\n"));
+        let r = FakeRunner::default()
+            .with("hostname", "ob\n")
+            .with(
+                "dmesg",
+                "OpenBSD 8.0 (GENERIC)\nbios0 at mainbus0\nefi0 at bios0: UEFI 2.7\n",
+            )
+            .with("sysctl -n hw.disknames", &format!("sd0:{duid}"))
+            .with(
+                "disklabel sd0",
+                &disklabel(
+                    16384,
+                    Some(duid),
+                    &[
+                        ('a', 12255, 4096, "4.2BSD"),
+                        ('c', 16384, 0, "unused"),
+                        ('i', 2048, 64, "MSDOS"),
+                    ],
+                ),
+            )
+            .with("mount", "/dev/sd0a on / type ffs (local)\n");
+        let (v, b, lines) = dump_and_plan(Family::OpenBsd, &t, r, &["sd1"]);
+        // The fixture: a UEFI GPT disk, its ESP kept as its bytes, / in "a".
+        assert_eq!(
+            v.at(&["boot", "loader", "firmware"])
+                .and_then(Value::as_str),
+            Some("uefi")
+        );
+        let disk = v.at(&["storage", "disks", "0"]).unwrap();
+        assert!(
+            disk.at(&["partitions", "0", "esp_image"]).is_some(),
+            "{disk:?}"
+        );
+        assert_eq!(
+            disk.at(&["partitions", "1", "type"])
+                .and_then(Value::as_str),
+            Some("824cc7a0-36a8-11e3-890a-952519ad3f61")
+        );
+        let wrong: Vec<&String> = lines
+            .iter()
+            .filter(|l| {
+                ["/dev/sd11", "/dev/rsd11", "/dev/sd12", "/dev/rsd12"]
+                    .iter()
+                    .any(|n| l.contains(n))
+                    || (l.contains("newfs_msdos") && l.contains("sd1i"))
+            })
+            .collect();
+        assert!(
+            !b.problems.is_empty() || wrong.is_empty(),
+            "nothing refuses (dump warnings {:?}; plan problems {:?}), and the plan has {wrong:#?}",
+            v.get("warnings"),
+            b.problems
+        );
+    }
+
+    /// Audit r2bsd-5: NetBSD's FFSv2ea (newfs -O 2ea: extended attributes
+    /// and ACLs) is made as one again, with dumpfs on the source as without.
+    #[test]
+    #[ignore = "r2bsd-5: NetBSD FFSv2ea is not recreated"]
+    fn audit_r2bsd_5_ffsv2ea_is_recreated_with_extended_attributes() {
+        // The sample superblock, with FS_UFS2EA_MAGIC.
+        let mut root = probe::ufs::sample::image("");
+        root[65536 + 1372..65536 + 1376].copy_from_slice(&0x1901_2038_u32.to_le_bytes());
+        let (t, r) = netbsd_mbr(
+            "netbsd-2ea",
+            false,
+            false,
+            &root,
+            &netbsd_dumpfs("FFSv2ea", "19012038", "wapbl "),
+        );
+        let (v, b, lines) = dump_and_plan(Family::NetBsd, &t, r, &["ld4"]);
+        let a = v
+            .at(&["storage", "disks", "0", "label_partitions", "0"])
+            .unwrap();
+        // The fixture: the dump knows, and load has no problem with it.
+        assert_eq!(
+            a.at(&["content", "extended_attributes"]),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(b.problems, Vec::<String>::new());
+        let newfs: Vec<&String> = lines.iter().filter(|l| l.contains(" newfs ")).collect();
+        assert!(
+            newfs.len() == 1 && newfs[0].contains(" -O 2ea "),
+            "the source's / is FFSv2ea (the dump's newfs: {:?}), and load makes {newfs:?}",
+            a.get("newfs")
+        );
+    }
+
+    /// Audit r2bsd-7: NetBSD's quotas in the file system (quota2: newfs or
+    /// tunefs -q) are on again on the restored one, for each type the
+    /// source had.
+    #[test]
+    #[ignore = "r2bsd-7: NetBSD quotas are not turned on again"]
+    fn audit_r2bsd_7_netbsd_quotas_are_on_again() {
+        let dumpfs =
+            netbsd_dumpfs("FFSv2", "19540119", "wapbl quotas ") + "usrquota 4 grpquota 5\n";
+        let (t, r) = netbsd_mbr(
+            "netbsd-quota",
+            false,
+            false,
+            &probe::ufs::sample::image(""),
+            &dumpfs,
+        );
+        let (v, b, lines) = dump_and_plan(Family::NetBsd, &t, r, &["ld4"]);
+        assert_eq!(b.problems, Vec::<String>::new());
+        assert!(lines.iter().any(|l| l.contains(" newfs ")), "{lines:#?}");
+        let off: Vec<&str> = ["-q user", "-q group"]
+            .into_iter()
+            .filter(|q| {
+                !lines
+                    .iter()
+                    .any(|l| (l.contains("newfs ") || l.contains("tunefs ")) && l.contains(q))
+            })
+            .collect();
+        let newfs: Vec<&String> = lines.iter().filter(|l| l.contains("newfs ")).collect();
+        assert!(
+            off.is_empty(),
+            "the source has user and group quotas, and no newfs or tunefs gives {off:?}: {newfs:?}; dump's ffs_flags {:?}, warnings {:?}; plan notes {:?}",
+            v.at(&[
+                "storage",
+                "disks",
+                "0",
+                "label_partitions",
+                "0",
+                "ffs_flags"
+            ]),
+            v.get("warnings"),
+            b.notes
+        );
     }
 }

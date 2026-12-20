@@ -14,7 +14,8 @@ by itself after farm rebuilds.
    SHA-256 in the Mac's ledger whose +img panel passed or wasn't needed, no FAIL since, its
    provenance naming both images (img_round.py current_images and proven).  And its os_epoch
    within the cadence (D3: 14 days), so that a published image is never older in OS updates
-   than the cadence allows.  A platform that has none is named, and the set is refused.
+   than the cadence allows; and its provenance must record a bko-rescue with its commit (every
+   image carries one, as bko-holt, since 2026-12-14; an older image is not published).  A platform that has none is named, and the set is refused.
 3. The host.  --host, else the least loaded host (load a core, as pick-host ranks) that holds
    a publishable image of every platform of the set.
 4. Publish.  stick/img-publish-host.sh runs there (sent over ssh): under each platform's shared
@@ -79,6 +80,12 @@ def publishable(gathered, plat, rows, today):
             out[h] = (None, f"not proven (C4): {pwhy}")
             continue
         pv = im["provenance"]
+        pb = pv.get("bins") or {}
+        if not pb.get("bko-rescue") or not pb.get("rescue_commit"):
+            out[h] = (None, "no bko-rescue in it (its provenance records "
+                            + ("no rescue_commit" if pb.get("bko-rescue") else "none")
+                            + "): every image carries bko-rescue: rebuild it")
+            continue
         age = R.epoch_age(pv, today)
         epoch = (pv.get("base") or {}).get("os_epoch")
         if age is None or age > CADENCE_DAYS:

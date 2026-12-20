@@ -230,7 +230,7 @@ echo "make-img-bsd t=$t parent=$parent tp=$BKO_TREE_PARENT" >>"$CALLS"
 h() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$1" | cut -d' ' -f1; }
 id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 bins() {
-    for f in "$BKO_BIN/netbsd/restic-bko" "$BKO_BIN/netbsd/rustic-bko" "$BKO_HOLT_BIN/netbsd/bko-holt"; do
+    for f in "$BKO_BIN/netbsd/restic-bko" "$BKO_BIN/netbsd/rustic-bko" "$BKO_HOLT_BIN/netbsd/bko-holt" "$BKO_RESCUE_BIN/netbsd/bko-rescue"; do
         [ -f "$f" ] && printf 'root\t/usr/local/bin/%s\tf\t0555\t0:0\t1\t%s\t-\n' "${f##*/}" "$(h "$f")"
     done
 }

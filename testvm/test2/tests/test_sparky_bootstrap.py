@@ -1,5 +1,5 @@
 """sparky-bootstrap.sh (testvm/realworld: SparkyLinux 8.4 Xfce on the
-Thinkpad, the Lenovo A100, from the rescue stick, laid out as Sparky's
+A100, from the rescue stick, laid out as Sparky's
 Calamares 3.3.14 does "Erase disk" with "Encrypt system") and its QEMU
 rehearsal: the arguments, the pins, and the installer's rules as the
 script's own functions run them from its text: the partition table
@@ -13,17 +13,22 @@ files, the displaymanager module's lightdm autologin, the users module's
 sequence, the passphrase file's shape.  The rehearsal: what it stages
 (`backshot1 stage`'s scripts), its three boots, family A (attended) as
 bs1-luks and backshot1 have it, and bs1-luks's luks_adopt on a fake root
-as the bootstrap leaves it.  No root, no disk: the script stops at its root
+as the bootstrap leaves it.  The farm guest: make-sparky.sh around the
+rehearsal's SPARKY_GUEST mode.  No root, no disk: the script stops at its root
 check.  Runs on bash 3.2 (the luks_adopt test: bash 4)."""
 
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -143,21 +148,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/sparky/sparkylinux-8.4-x86_64-xfce.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOSPKTEST", iso, "/mnt/bs1-backup/backshot1/keys", "spktest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/s.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "s.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "s.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -252,7 +257,7 @@ class Pins(unittest.TestCase):
         # dpkg runs: back after each, and on a failure (cleanup).
         self.assertEqual(TEXT.count("\nprobe_stub\n") + TEXT.count("\n    probe_stub\n"), 2)
         self.assertEqual(TEXT.count("\nprobe_back\n") + TEXT.count("\n    probe_back\n"), 2)
-        self.assertIn('mv "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"', function("cleanup"))
+        self.assertIn('mv -T "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"', function("cleanup"))
         self.assertIn('echo "exit 0" >"$T/usr/sbin/grub-probe"', function("probe_stub"))
 
 
@@ -286,8 +291,8 @@ class Layout(Base):
             'start=77312, size=10408382, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"'])
 
     def test_rehearsal_checks_the_esp(self):
-        self.assertIn('/sys/class/block/nvme0n1p1/start)" = 4096', QTEXT)
-        self.assertIn('/sys/class/block/nvme0n1p1/size)" = 614400', QTEXT)
+        self.assertIn("/sys/class/block/'\"$ESPP\"'/start)\" = 4096", QTEXT)
+        self.assertIn("/sys/class/block/'\"$ESPP\"'/size)\" = 614400", QTEXT)
 
 
 class Ssd(Base):
@@ -488,9 +493,9 @@ class Locale(Base):
                          "EndSection\n")
 
     def test_hosts(self):
-        self.assertEqual(self.out("hosts_text thinkpad"),
+        self.assertEqual(self.out("hosts_text a100"),
                          "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
-                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  a100\n")
 
 
 # lightdm's /etc/lightdm/lightdm.conf, shortened, as the module's two seds
@@ -684,23 +689,112 @@ class Guards(unittest.TestCase):
                 self.assertEqual(r.returncode, want, (src, disk, r.stdout, r.stderr))
                 self.assertEqual("fine" in r.stdout, want == 0, (src, disk, r.stdout))
 
+    @staticmethod
+    def write_lists():
+        return [re.search(rf'^{n}="([^"]*)"', TEXT, re.M | re.S).group(1).split()
+                for n in ("WRITE_FILES", "PLACE_FILES", "WRITE_DIRS")]
+
     def test_writes_resolve_inside_the_target(self):
-        files = re.search(r'^WRITE_FILES="([^"]*)"', TEXT, re.M | re.S).group(1).split()
-        dirs = re.search(r'^WRITE_DIRS="([^"]*)"', TEXT, re.M | re.S).group(1).split()
+        files, place, dirs = self.write_lists()
         for f in ("root/.ssh/authorized_keys", "etc/ssh/sshd_config.d/10-backshot1.conf", "etc/fstab", "etc/crypttab",
-                  "etc/crypttab.bak", "crypto_keyfile.bin", "usr/sbin/grub-probe", "usr/sbin/policy-rc.d",
-                  "tmp/efi-install", "tmp/signed-install", "tmp/sparkyfix", "etc/lightdm/lightdm.conf",
-                  "usr/share/initramfs-tools/hooks/encrypt_hook", "etc/default/grub", "root/tester-password"):
+                  "usr/sbin/policy-rc.d", "tmp/efi-install", "tmp/signed-install", "tmp/sparkyfix",
+                  "etc/lightdm/lightdm.conf", "usr/share/initramfs-tools/hooks/encrypt_hook", "etc/default/grub",
+                  "root/tester-password", "etc/timezone", "etc/default/locale", "etc/locale.gen"):
             self.assertIn(f, files)
+        # Replaced (rm -f, mv -T) or made in the chroot: their directory only.
+        for f in ("etc/localtime", "etc/resolv.conf", "etc/crypttab.bak", "crypto_keyfile.bin", "etc/machine-id",
+                  "var/lib/dbus/machine-id", "usr/sbin/grub-probe", "usr/sbin/grub-probe.bak",
+                  "var/lib/urandom/random-seed", "etc/ssh/ssh_host_ed25519_key"):
+            self.assertIn(f, place)
+            self.assertNotIn(f, files)
         for d in ("etc", "etc/ssh", "etc/default", "root/.ssh", "debs", "tmp", "boot/efi/EFI"):
             self.assertIn(d, dirs)
         self.assertIn('realpath -m -- "$T/$f"', TEXT)
+        self.assertIn('realpath -m -- "$T/$d"', TEXT)
         checks = [m.start() for m in re.finditer(r"^check_writes$", TEXT, re.M)]
         self.assertEqual(len(checks), 4)
         # Again after each run of the image's own packages' scripts.
         for after in ("in_root apt-get --purge -q -y autoremove", "in_root /tmp/signed-install", "apt-get -y -q install"):
             i = TEXT.index(after)
             self.assertTrue(any(c > i for c in checks), after)
+
+    def test_place_files_are_replaced(self):
+        """A PLACE_FILES entry's own link is never followed from outside:
+        SetTimezoneJob's rm -f and ln -s in the target (the first rehearsal
+        stopped at the image's absolute /etc/localtime link), mv -T over
+        the others."""
+        self.assertIn('in_root rm -f /etc/localtime || true\nin_root ln -s "/usr/share/zoneinfo/$TZONE" /etc/localtime\n',
+                      TEXT)
+        self.assertNotIn("$T/etc/localtime", TEXT)
+        self.assertNotIn("ln -s -f \"/usr/share/zoneinfo", TEXT)
+        self.assertIn('rm -f "$T/etc/resolv.conf"\n    cp -L /etc/resolv.conf "$T/etc/resolv.conf"', TEXT)
+        self.assertIn('mv -T "$T/etc/crypttab" "$T/etc/crypttab.bak"', TEXT)
+        self.assertIn('mv -T "$T/usr/sbin/grub-probe" "$T/usr/sbin/grub-probe.bak"', function("probe_stub"))
+        self.assertIn('mv -T "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"', function("probe_back"))
+        self.assertIn('rm -f "$T"/etc/ssh/ssh_host_*\ninstall', TEXT)
+        self.assertIn("in_root ln -sf /etc/machine-id /var/lib/dbus/machine-id", TEXT)
+        self.assertIn("in_root dd if=/dev/urandom of=/crypto_keyfile.bin", TEXT)
+        # No PLACE_FILES entry is written through by a redirect from here
+        # (grub-probe's stub only once the mv has taken the image's away).
+        code = "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#"))
+        for f in self.write_lists()[1]:
+            if f != "usr/sbin/grub-probe":
+                self.assertNotRegex(code, rf'>>?"\$T/{re.escape(f)}"', f)
+        # grub-probe's stub is made only after the mv took the image's away.
+        stub = function("probe_stub")
+        self.assertLess(stub.index("mv -T"), stub.index('>"$T/usr/sbin/grub-probe"'))
+
+    def run_check(self, links):
+        """check_writes from the script's text on a fake target holding
+        LINKS {path: link target}; its status and output."""
+        files, place, dirs = self.write_lists()
+        with tempfile.TemporaryDirectory() as t:
+            # check_writes resolves with GNU realpath -m.
+            Path(t, "bin").mkdir()
+            if not shtools.gnu_bin(Path(t, "bin"), "realpath"):
+                self.skipTest("check_writes needs GNU realpath (-m) (on a Mac, Homebrew's coreutils)")
+            root = Path(t, "target")
+            for d in ("etc/default", "etc/ssh", "var/lib/dbus", "usr/sbin", "usr/share/zoneinfo/Etc"):
+                (root / d).mkdir(parents=True, exist_ok=True)
+            Path(t, "outside").mkdir()
+            for p, to in links.items():
+                if (root / p).is_dir():
+                    shutil.rmtree(root / p)
+                (root / p).parent.mkdir(parents=True, exist_ok=True)
+                (root / p).symlink_to(to)
+            script = ("set -euo pipefail\ndie() { echo \"die: $*\"; exit 1; }\n"
+                      f"T='{root}'\nTR=$(realpath \"$T\")\nUSERNAME=tester\n"
+                      f"WRITE_FILES='{' '.join(files)}'\nPLACE_FILES='{' '.join(place)}'\n"
+                      f"WRITE_DIRS='{' '.join(dirs).replace('$USERNAME', 'tester')}'\n"
+                      + function("check_writes") + "check_writes\necho fine\n")
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "PATH": f"{t}/bin:{os.environ['PATH']}"})
+            return r.returncode, r.stdout
+
+    def test_check_writes_on_a_fake_target(self):
+        # The image's own absolute links on replaced files pass: localtime
+        # (as the Sparky ISO has it), resolv.conf, the D-Bus ID's link.
+        rc, out = self.run_check({"etc/localtime": "/usr/share/zoneinfo/Etc/UTC",
+                                  "etc/resolv.conf": "/run/NetworkManager/resolv.conf",
+                                  "var/lib/dbus/machine-id": "/etc/machine-id",
+                                  "etc/default/locale": "../locale.conf"})
+        self.assertEqual((rc, "fine" in out), (0, True), out)
+        for links, what in (({"etc/fstab": "/etc/fstab"}, "/etc/fstab resolves"),
+                            ({"etc/timezone": "../../outside/tz"}, "/etc/timezone resolves"),
+                            ({"etc/ssh": "/etc/ssh"}, "/etc/ssh/sshd_config.d/10-backshot1.conf resolves"),
+                            ({"var/lib/urandom": "../../../outside"}, "/var/lib/urandom (for"),
+                            ({"usr/sbin/grub-probe.bak": "/usr/sbin"}, None),
+                            ({"etc/localtime": "/usr/share/zoneinfo/Etc/UTC", "etc/default": "/etc/default"},
+                             "/etc/default/locale resolves")):
+            with self.subTest(links=links):
+                rc, out = self.run_check(links)
+                if what is None:
+                    # A link in a PLACE_FILES entry's own name: mv -T replaces it.
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(what, out)
+                    self.assertIn("outside the target", out)
 
     def test_rehearsal_passphrase_never_on_a_command_line(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
@@ -734,7 +828,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_three_boots(self):
         for want in ("vm rescue rescue", "vm sparky drive typed", "vm sparky-nodrive - typed",
@@ -745,7 +838,8 @@ class RehearsalBs1(unittest.TestCase):
         # one prompt only (the initramfs has the key file): no second typer.
         self.assertNotIn("UNLOCK=drive", QTEXT)
         self.assertNotIn("type-luks-passphrase.py", QTEXT)
-        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        # Four vm lines: the sparky boot's is "- typed" in a guest's install (Guest below).
+        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 4)
         self.assertTrue((TESTVM / "console-boot.py").is_file())
 
     def test_secure_boot_firmware_empty_store(self):
@@ -987,21 +1081,366 @@ class MachineId(unittest.TestCase):
             self.assertIn("DIE: the new /etc/machine-id is the image's", r.stdout)
 
 
-class BlockedRealRun(unittest.TestCase):
-    # bko-holt dump refuses ID=sparky: the doc and the rehearsal say so.
+class Guest(unittest.TestCase):
+    """The sparky farm guest: make-sparky.sh around the rehearsal's
+    SPARKY_GUEST mode, which a rehearsal never enters (its QEMU line, its
+    checks and its boots stay as they were); the guest's own hardware (a
+    virtio disk; the rescue boot on the Secure Boot build, whose SecureBoot
+    variable makes securebootinstall run, the later boots on OVMF without
+    it, all on one variable store), its partition names, the check that
+    "Sparky" comes first in that store, its fstab checks for a rotational
+    vda, its stop before BackShot1's adopt and the nodrive boot, the first
+    boot's setup script (the serial console after the installer's GRUB
+    words), the check boot's commands, the builder's arguments.
+    sparky-bootstrap.sh itself has no guest case."""
+
+    MAKE = TESTVM / "make-sparky.sh"
+    HEAD = re.compile(r"^SERIAL=BKOSPKTEST.*?^KD=.*?\n", re.M | re.S)
+    CMDLINE = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash"
+    KARGS = "console=tty0 console=ttyS0,115200n8"
+    SECBOOT = "if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd"
+    PLAIN = "if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd"
+    # The rehearsal's store after the rescue boot (2026-12-13), without the dp: lines.
+    EFIBOOTMGR = ("BootCurrent: 0001\nTimeout: 0 seconds\nBootOrder: 0002,0001,0000\n"
+                  "Boot0000* UiApp\tFvVol(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)\n"
+                  "Boot0001* UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:02.0-1\tPciRoot(0x0)/Pci(0x2,0x0)/USB(0,0){auto_created_boot_option}\n"
+                  "Boot0002* Sparky\tHD(1,GPT,7a137110-6092-4ded-9bfa-3e0ef056f56d,0x1000,0x96000)/\\EFI\\Sparky\\shimx64.efi\n")
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="spk-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "argv"
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def head(self, guest, tail):
+        """The rehearsal's head run for real, GUEST set or not, then TAIL."""
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"SPARKY_GUEST": guest, "SPARKY_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        return self.bash(f"W={self.t} OVMF=/o PORT=2992 INTERNAL=/i.qcow2 HERE=/h PASS=/p\n"
+                         f"{self.HEAD.search(QTEXT).group(0)}{tail}", env)
+
+    def names(self, guest):
+        r = self.head(guest, 'echo "$HOST $TDEV $SIZE $ESPP $ROOTP"\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def qemu_argv(self, guest, args):
+        """vm()'s QEMU command line (console-boot.py's, when typed)."""
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' qemu \"$@\" >{self.log}\n")
+        exe(self.bin / "python3", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        r = self.head(guest, f"{function('vm', QTEXT)}vm {args}\nwait\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        self.assertEqual(self.names(""), "spktest nvme0n1 40G nvme0n1p1 nvme0n1p2")
+        for args in ("rescue rescue", "sparky drive typed", "sparky-nodrive - typed"):
+            argv = self.qemu_argv("", args)
+            self.assertIn("nvme,drive=internal,serial=BKOSPKTEST", self.opts(argv, "-device"))
+            self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+            self.assertEqual(self.opts(argv, "-global"), ["driver=cfi.pflash01,property=secure,value=on"])
+            self.assertIn(self.SECBOOT, self.opts(argv, "-drive"))
+
+    def test_guest_hardware(self):
+        self.assertEqual(self.names("sparky"), "sparky vda 32G vda1 vda2")
+        store = f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd"
+        # The rescue boot: the Secure Boot build, whose SecureBoot variable
+        # the installer looks for (OVMF_CODE_4M.fd has none).
+        argv = self.qemu_argv("sparky", "rescue rescue")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOSPKTEST", dev)
+        self.assertNotIn("nvme,drive=internal,serial=BKOSPKTEST", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", dev)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+        self.assertIn(self.SECBOOT, self.opts(argv, "-drive"))
+        self.assertIn(store, self.opts(argv, "-drive"))
+        self.assertIn("SecureBoot-*", TEXT)
+        # The first boot: vm-run --no-secure-boot's firmware, the disk alone,
+        # no bootindex, the same store, the passphrase typed by console-boot.py.
+        argv = self.qemu_argv("sparky", "sparky - typed")
+        self.assertEqual(argv[:4], ["/h/../console-boot.py", f"{self.t}/console-sparky.log", "/p", "--"])
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOSPKTEST", self.opts(argv, "-device"))
+        self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
+        self.assertFalse([a for a in argv if "bootindex" in a], argv)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn(self.PLAIN, self.opts(argv, "-drive"))
+        self.assertNotIn(self.SECBOOT, self.opts(argv, "-drive"))
+        self.assertIn(store, self.opts(argv, "-drive"))
+        # The store is the rescue boot's, never refreshed before the guest's first boot.
+        self.assertEqual(QTEXT.count('cp "$OVMF/OVMF_VARS_4M.fd"'), 1)
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"SPARKY_GUEST=sparky\n{self.HEAD.search(QTEXT).group(0)}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("SPARKY_GUEST needs SPARKY_GUEST_SETUP", r.stderr)
+
+    def test_nvram_first(self):
+        def first(text):
+            f = self.t / "efibootmgr.txt"
+            f.write_text(text)
+            return self.bash(function("nvram_first", QTEXT) + f"nvram_first {f}").returncode == 0
+        good = self.EFIBOOTMGR
+        self.assertTrue(first(good))
+        # efibootmgr's other form, with File(...).
+        self.assertTrue(first(good.replace("/\\EFI\\Sparky\\shimx64.efi", "/File(\\EFI\\Sparky\\shimx64.efi)")))
+        # Another entry first (the shell's, say); unsigned GRUB's (no shim); no BootOrder.
+        self.assertFalse(first(good.replace("BootOrder: 0002,0001,0000", "BootOrder: 0000,0002,0001")))
+        self.assertFalse(first(good.replace("shimx64.efi", "grubx64.efi")))
+        self.assertFalse(first(good.replace("BootOrder: 0002,0001,0000\n", "")))
+        block = QTEXT[QTEXT.index("if [[ -n $GUEST ]]; then\n    # The guest boots on this store"):QTEXT.index('check "the drive unmounts')]
+        self.assertIn('nvram_first "$W/efibootmgr-rescue.txt"', block)
+
+    def test_guest_mode_stops_before_adopt_and_nodrive(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$SPARKY_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), setup)
+        self.assertLess(QTEXT.index("vm sparky - typed"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm sparky-nodrive - typed"))
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== sparky: BackShot1's bs1-adopt, twice\"\n            adopt sparky\n", block)
+        self.assertIn("the passphrase is not in guest-setup.log", block)
+        # Partitions by ESPP and ROOTP only.
+        self.assertNotIn("nvme0n1p", QTEXT)
+
+    def test_fstab_checks_follow_the_rotational_flag(self):
+        base = re.search(r"^        FSTAB_OK='(.*?)'\n", QTEXT, re.M | re.S).group(1)
+        ssd_check = base + re.search(r'an SSD\), its only lines" \\\n\s*on root "\$FSTAB_OK"\'(.*?)\'\n', QTEXT, re.S).group(1)
+        hdd_check = base + re.search(r'a hard disk\), its only lines" \\\n\s*on root "\$FSTAB_OK"\'(.*?)\'\n', QTEXT, re.S).group(1)
+        for ssd in ("yes", "no"):
+            lines = [fstab_py("UUID=ABCD-1234", "/boot/efi", "vfat", "defaults", 2),
+                     fstab_py(f"/dev/mapper/{MAP}", "/", "ext4", "defaults", 1)]
+            if ssd == "yes":
+                lines.append(fstab_py("tmpfs", "/tmp", "tmpfs", "defaults,noatime,mode=1777", 0))
+            fstab = self.t / f"fstab-{ssd}"
+            fstab.write_text(FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines))
+            for check, want in ((ssd_check, ssd == "yes"), (hdd_check, ssd == "no")):
+                r = subprocess.run([BASH, "-c", check.replace("/etc/fstab", str(fstab))], capture_output=True, text=True)
+                self.assertEqual(r.returncode == 0, want, (ssd, check))
+        self.assertIn('[[ -z $GUEST ]] || rot=$(on root "cat /sys/block/$TDEV/queue/rotational" || true)', QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "console=ttyS0"):
+            self.assertNotIn(word, TEXT)
+
+    def installed_grub(self):
+        """/etc/default/grub as the bootstrap leaves it."""
+        (self.t / "grub.in").write_text(GRUB_IMAGE)
+        r = self.bash(function("grub_default_rewrite") +
+                      f"grub_default_rewrite {self.t}/grub.in '{self.CMDLINE}' Sparky yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_setup_script(self):
+        text = self.MAKE.read_text()
+        consts = "".join(re.search(rf"^{n}=.*\n", text, re.M).group(0) for n in ("USERNAME", "KARGS"))
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = r.stdout
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        self.assertIn("chpasswd -e", s)
+        self.assertIn("rm -f /root/tester-password", s)
+        # As little as that: the installer's target, Plymouth and GRUB's terminal stay.
+        for word in ("set-default", "plymouth", "GRUB_TERMINAL", "grub-install"):
+            self.assertNotIn(word, s)
+        installed = self.installed_grub()
+        grub, cfg = self.t / "grub", self.t / "grub.cfg"
+        grub.write_text(installed)
+        for f in ("chpasswd", "rm", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        exe(self.bin / "update-grub", f"#!/bin/bash\n. {grub} 2>/dev/null\n{{ echo '  cryptomount -u {UUID.replace('-', '')}'\n"
+                                      f"echo \"  linux /boot/vmlinuz ro $GRUB_CMDLINE_LINUX_DEFAULT\"; }} >{cfg}\n")
+        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
+            # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.
+            exe(self.bin / "sed", '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n')
+        body = s.replace("f=/etc/default/grub", f"f={grub}").replace("/boot/grub/grub.cfg", str(cfg))
+        # Twice: the farm's words once, after the installer's, and nothing else of the file moved.
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(grub.read_text(), installed.replace(self.CMDLINE, f"{self.CMDLINE} {self.KARGS}"))
+        self.assertIn(f"ro {self.CMDLINE} {self.KARGS}\n", cfg.read_text())
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+        for bad, why in ((installed.replace("GRUB_ENABLE_CRYPTODISK=y\n", ""), "lost GRUB_ENABLE_CRYPTODISK=y"),
+                         (installed + "GRUB_CMDLINE_LINUX_DEFAULT='quiet'\n", "not one GRUB_CMDLINE_LINUX_DEFAULT line"),
+                         (GRUB_IMAGE, "no GRUB_CMDLINE_LINUX_DEFAULT='...' line")):
+            grub.write_text(bad)
+            r = self.bash(body)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(why, r.stdout)
+
+    def test_check_boot_commands(self):
+        """The check boot's remote script parses, and each check's command too."""
+        body = re.search(r"\"\$\{ssh_root\[@\]\}\" '(exec 2>&1; fail=0.*?exit \$fail)' </dev/null >check-boot\.txt",
+                         self.MAKE.read_text(), re.S).group(1)
+        self.assertNotIn("'", body)
+        r = subprocess.run([BASH, "-n", "-c", body], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        printed = body.replace('t() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi; }',
+                               't() { printf "%s\\n" "$2"; }')
+        printed = "\n".join(line for line in printed.splitlines() if line.lstrip().startswith(("t ", "t() ")))
+        cmds = subprocess.run([BASH, "-c", printed], capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(len(cmds), 11, cmds)
+        for c in cmds:
+            self.assertEqual(subprocess.run([BASH, "-n", "-c", c], capture_output=True).returncode, 0, c)
+
+        def holds(path, text):
+            """The check that reads PATH, as eval runs it, on TEXT in its place."""
+            f = self.t / "fake"
+            f.write_text(text)
+            c = next(c for c in cmds if path in c).replace(path, str(f))
+            return subprocess.run([BASH, "-c", 'eval "$1"', "x", c], capture_output=True).returncode == 0
+        # Against the installer's own words and line.
+        line = f"BOOT_IMAGE=/boot/vmlinuz root=UUID=x ro {self.CMDLINE} {self.KARGS}\n"
+        self.assertTrue(holds("/proc/cmdline", line))
+        self.assertFalse(holds("/proc/cmdline", line.replace(" " + self.KARGS, "")))
+        self.assertFalse(holds("/proc/cmdline", line.replace(UUID, "1" + UUID[1:], 1)))
+        tab = CRYPTTAB_HEADER + "\n" + crypttab_py(MAP, "UUID=" + UUID, "/crypto_keyfile.bin", OPTIONS) + "\n"
+        self.assertTrue(holds("/etc/crypttab", tab))
+        self.assertFalse(holds("/etc/crypttab", tab.replace("/crypto_keyfile.bin", "none")))
+        self.assertFalse(holds("/etc/crypttab", tab + "swap /dev/vda3 /dev/urandom swap\n"))
+        osr = 'PRETTY_NAME="SparkyLinux 8.4 (Seven-Sisters)"\nVERSION_ID="8.4"\nID=sparky\nID_LIKE=debian\n'
+        self.assertTrue(holds("/etc/os-release", osr))
+        self.assertFalse(holds("/etc/os-release", osr.replace("ID=sparky", "ID=debian")))
+        self.assertFalse(holds("/etc/os-release", osr.replace('"8.4"', '"9.0"')))
+        exe(self.bin / "efibootmgr", f"#!/bin/sh\ncat {self.t}/efibootmgr.txt\n")
+        c = next(c for c in cmds if "BootCurrent" in c)
+        for cur, ok in (("0002", True), ("0001", False)):
+            (self.t / "efibootmgr.txt").write_text(self.EFIBOOTMGR.replace("BootCurrent: 0001", f"BootCurrent: {cur}"))
+            self.assertEqual(self.bash(c).returncode == 0, ok, cur)
+        # The ESP, on a fake one (names in the case the check gives).
+        esp = self.t / "efi" / "EFI"
+        for x in ("sparky/shimx64.efi", "sparky/grubx64.efi", "sparky/grub.cfg", "debian/shimx64.efi",
+                  "debian/grubx64.efi", "debian/grub.cfg", "boot/bootx64.efi"):
+            (esp / x).parent.mkdir(parents=True, exist_ok=True)
+            (esp / x).write_text("shim" if "shim" in x else "grub")
+        c = next(c for c in cmds if "/boot/efi/EFI" in c).replace("/boot/efi/EFI", str(esp))
+        self.assertEqual(self.bash(c).returncode, 0, c)
+        (esp / "boot/bootx64.efi").write_text("shim")
+        self.assertNotEqual(self.bash(c).returncode, 0)
+        (esp / "boot/bootx64.efi").write_text("grub")
+        (esp / "debian/shimx64.efi").unlink()       # no securebootinstall
+        self.assertNotEqual(self.bash(c).returncode, 0)
+
+    def test_serial_prompt_is_console_boots(self):
+        """GRUB's prompt, as the rehearsal's serial console had it, is one console-boot.py answers."""
+        m = re.search(r"^PROMPT = re\.compile\(rb\"(.*)\"\)$", (TESTVM / "console-boot.py").read_text(), re.M)
+        self.assertTrue(m)
+        self.assertTrue(re.search(m.group(1).encode(), f"\r\nEnter passphrase for hd1,gpt2 ({UUID}): ".encode()))
+        text = self.MAKE.read_text()
+        self.assertIn("grep -aqi 'enter passphrase for' check-boot-serial.log", text)
+        # And the initramfs's prompt is none, as ht1.sh's keyfiles_record has it.
+        self.assertIn("! grep -aqi 'please unlock disk' check-boot-serial.log", text)
+        self.assertIn("grep -aq 'Please unlock disk'", (TESTVM / "holttest1d" / "ht1.sh").read_text())
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.access(self.MAKE, os.X_OK))
+        other, iso = self.t / "other.iso", self.t / "sparkylinux-8.4-x86_64-xfce.iso"
+        img, w = self.t / "rescue.img", self.t / "w"
+        for f in (other, iso, img):
+            f.write_text("x")
+        for args, why in ((["sparky84", "/x", "/y", "/z"], "NAME is sparky"),
+                          (["sparky", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["sparky"], "usage:"),
+                          (["sparky", other, "/y", w], "the ISO should be sparkylinux-8.4-x86_64-xfce.iso"),
+                          (["sparky", iso, self.t / "none.img", w], "no such rescue image")):
+            r = subprocess.run([BASH, str(self.MAKE), *map(str, args)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+            self.assertFalse(w.exists())
+        # A built guest is never overwritten.
+        w.mkdir()
+        (w / "sparky.qcow2").write_text("x")
+        exe(self.t / "add-ssh-key.sh", "#!/bin/sh\nexit 0\n")
+        r = subprocess.run([BASH, str(self.MAKE), "sparky", str(iso), str(img), str(w)], capture_output=True, text=True,
+                           timeout=30, env={**os.environ, "ADD_SSH_KEY": str(self.t / "add-ssh-key.sh")})
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue("already exists; move it away" in r.stderr or "needs " in r.stderr, r.stderr)
+        self.assertEqual(sorted(p.name for p in w.iterdir()), ["sparky.qcow2"])
+
+    def test_builder_keeps_a_failures_evidence(self):
+        text = self.MAKE.read_text()
+        keep = function("keep_evidence", text)
+        for want in ('"$work"/sq/*.log', '"$work"/sq/*.png', '"$work"/sq/vars.fd', '"$work"/vm-run.log',
+                     'install -m 600 "$work/sq/keys/$f"', "failed-$(date"):
+            self.assertIn(want, keep)
+        # What it copies: never the stick's copy, the fake mybig512 with the ISO or setup.sh.
+        copied = "\n".join(line for line in keep.splitlines() if not line.lstrip().startswith("#"))
+        for never in ("stick", "mybig512", ".raw", "setup.sh"):
+            self.assertNotIn(never, copied)
+        self.assertIn("if ((rc != 0)); then keep_evidence || :; fi", function("cleanup", text))
+        # Kept, and the work dir gone, also when the check boot's VM died by itself.
+        for vm in ("true & qemu_pid=$!; wait $qemu_pid", "qemu_pid="):
+            work = self.t / "work"
+            work.mkdir()
+            r = self.bash(f"work={work}\nkeep_evidence() {{ echo KEPT; }}\n{function('cleanup', text)}"
+                          f"trap cleanup EXIT\n{vm}\nexit 1\n")
+            self.assertEqual((r.returncode, r.stdout), (1, "KEPT\n"), r.stderr)
+            self.assertFalse(work.exists())
+
+    def test_builder_shellcheck(self):
+        sc = shutil.which("shellcheck")
+        if not sc:
+            self.skipTest("no shellcheck")
+        r = subprocess.run([sc, "-S", "warning", str(self.MAKE), str(QEMU)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        # --guest-vars: the installer's entry, as the A100 boots through it (ht1.sh's GVARS).
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOSPKTEST --memory 4096"', text)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOSPKTEST ")
+        self.assertEqual(re.search(r"^ISO_NAME=(\S+)$", text, re.M).group(1), pinned("ISO_NAME"))
+        for f in ('"$work/sq/keys/disk-passphrase" console-passphrase', ">root-password", '"$work/sq/keys/id_ed25519" id_ed25519',
+                  ">vm-run-options", 'cp "$work/sq/vars.fd" uefi-vars.fd', 'mv internal.qcow2 "$DISK"', "DISK=$name.qcow2",
+                  "SPARKY_GUEST=$name", "SPARKY_GUEST_SETUP=$work/setup.sh", "qemu-img snapshot -c fresh-install",
+                  "console-boot.py", "== INSTALLED", "devpath=Partition"):
+            self.assertIn(f, text)
+        # ht1.sh types a guest's console-passphrase at every boot, boots it on
+        # copies of uefi-vars.fd with --no-secure-boot (GVARS), and reads its
+        # vm-run-options and id_ed25519 from ~/backotter-work/vms/GUEST.
+        ht1 = (TESTVM / "holttest1d" / "ht1.sh").read_text()
+        for f in ("console-passphrase", 'gkey=$W/vms/$G/id_ed25519', '$W/vms/$G/vm-run-options', "W=/home/m/backotter-work",
+                  '--guest-vars) d=${o[++i]}', "devpath=Partition\\(", '" --no-secure-boot "'):
+            self.assertIn(f, ht1)
+
+
+class RealRun(unittest.TestCase):
+    # BackShot1 passed on the A100 (2026-12-14), with bko-holt's support for
+    # ID=sparky (os/sparky); the rehearsal still proves the install only.
     DOC = TESTVM.parent / "docs" / "design" / "sparky.md"
 
-    def test_doc_says_blocked(self):
+    def test_doc_records_the_pass(self):
         doc = self.DOC.read_text()
         real = doc[doc.index("## Real run"):doc.index("## Open doubts")]
-        self.assertIn("BLOCKED", real)
-        self.assertIn("ID=sparky", real)
+        self.assertIn("**PASS on 2026-12-14**", real)
+        self.assertIn("sparky-8.4-20261214-110145", real)
         self.assertIn('("sparky", "8", "SparkyLinux 8")', doc)
 
-    def test_rehearsal_header_says_blocked(self):
+    def test_doc_has_the_guest(self):
+        doc = self.DOC.read_text()
+        guest = doc[doc.index("## The farm guest (sparky)"):doc.index("## HoltTest")]
+        for want in ("make-sparky.sh", "SPARKY_GUEST", "--guest-vars uefi-vars.fd", "cmp-run.sh --reserve 8 12"):
+            self.assertIn(want, guest)
+
+    def test_rehearsal_header_says_install_only(self):
         head = QTEXT[:QTEXT.index("set -euo pipefail")]
-        self.assertIn("BLOCKED", head)
         self.assertIn("never a backup", head)
+        self.assertIn("PASSED on the A100", head)
+        self.assertNotIn("BLOCKED", head)
 
 
 if __name__ == "__main__":

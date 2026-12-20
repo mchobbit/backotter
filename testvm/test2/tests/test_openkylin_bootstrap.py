@@ -2440,7 +2440,8 @@ class RehearsalBs1(unittest.TestCase):
         # (openKylin's), which falls to family D; the rehearsal reads the
         # family from the record, and boots with the drive only on D.
         luks = (BS1 / "bs1-luks").read_text()
-        self.assertIn('if lk_ostree && [[ $gen != initramfs-tools ]]; then family=A reason="ostree (bko-holt load refuses LUKS there)"', luks)
+        # deepin (ostree-booted too) is told apart first (main's deepin support).
+        self.assertIn('elif lk_ostree && ! lk_deepin && [[ $gen != initramfs-tools ]]; then family=A reason="ostree (bko-holt load refuses LUKS there)"', luks)
         self.assertIn("initramfs-tools) family=D ;;", luks)
         self.assertIn('[[ $family == D ]]', QTEXT)
 

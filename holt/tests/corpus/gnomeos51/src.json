@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-09T07:12:57Z",
+  "generated": "2026-12-09T10:34:32Z",
   "privileged": true,
   "host": {
     "hostname": "host1",
@@ -423,13 +423,13 @@
               "label": "root",
               "version": null,
               "total_bytes": 43445628928,
-              "bytes_used": 85090304,
+              "bytes_used": 103813120,
               "num_devices": 1,
               "sector_size": 4096,
               "node_size": 16384,
               "stripe_size": 4096,
               "checksum": "crc32c",
-              "generation": 59,
+              "generation": 75,
               "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
               "compat_ro_features": ["free_space_tree", "free_space_tree_valid", "block_group_tree"],
               "device": {
@@ -506,7 +506,7 @@
         "path": "/dev/loop0",
         "kind": "loop",
         "devno": "7:0",
-        "size_bytes": 33255374848,
+        "size_bytes": 33255342080,
         "size": "31 GiB",
         "logical_sector_size": 512,
         "physical_sector_size": 512,
@@ -515,7 +515,7 @@
         "links": [
           "/dev/disk/by-diskseq/13",
           "/dev/disk/by-label/label-1",
-          "/dev/disk/by-loop-inode/0:37-827",
+          "/dev/disk/by-loop-inode/0:38-958",
           "/dev/disk/by-uuid/bc000000-0000-4000-8000-00000000000c"
         ],
         "holders": [],
@@ -529,8 +529,8 @@
           "label": "label-1",
           "version": "1",
           "page_size": 4096,
-          "last_page": 8118987,
-          "size_bytes": 33255374848,
+          "last_page": 8118979,
+          "size_bytes": 33255342080,
           "bad_pages": 0
         },
         "mounted_at": [],
@@ -593,7 +593,7 @@
         "subvolumes": [
           {
             "id": 256,
-            "gen": 59,
+            "gen": 57,
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
@@ -645,7 +645,7 @@
           },
           {
             "id": 260,
-            "gen": 62,
+            "gen": 77,
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
@@ -677,14 +677,14 @@
         "target": "/",
         "source": "/dev/vda6",
         "fstype": "btrfs",
-        "devno": "0:34",
+        "devno": "0:37",
         "device": "vda6",
         "root": "/",
         "options": "rw,nodev,relatime",
         "super_options": "rw,discard=async,space_cache=v2,subvolid=5,subvol=/",
         "size_bytes": 43445628928,
-        "used_bytes": 102961152,
-        "available_bytes": 42795167744
+        "used_bytes": 122171392,
+        "available_bytes": 42776023040
       },
       {
         "target": "/boot",
@@ -760,7 +760,7 @@
       {
         "file": "/dev/loop0",
         "type": "partition",
-        "size_bytes": 33255370752,
+        "size_bytes": 33255337984,
         "used_bytes": 0,
         "priority": -1,
         "device": "loop0"
@@ -1732,7 +1732,7 @@
           {
             "device": "loop0",
             "file": "/swap/label-1",
-            "size_bytes": 33255370752
+            "size_bytes": 33255337984
           }
         ],
         "refusals": []
@@ -1763,7 +1763,7 @@
     "posix_rule": null,
     "utc_offset_seconds": null,
     "abbreviation": null,
-    "measured_at": "2026-12-09T07:12:57Z",
+    "measured_at": "2026-12-09T10:34:32Z",
     "rtc": "utc",
     "rtc_from": "default"
   },

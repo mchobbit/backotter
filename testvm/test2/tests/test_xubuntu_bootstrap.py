@@ -1,4 +1,4 @@
-"""xubuntu-bootstrap.sh (testvm/realworld: Xubuntu 26.04.1 on the Thinkpad,
+"""xubuntu-bootstrap.sh (testvm/realworld: Xubuntu 26.04.1 on the A100,
 the Lenovo A100, from the rescue stick, laid out as Xubuntu's installer,
 ubuntu-desktop-bootstrap over subiquity and curtin, does "Erase disk" with
 "Use LVM and encryption") and its QEMU rehearsal: the arguments, and the
@@ -7,7 +7,8 @@ subiquity's scaled partition sizes and curtin's sfdisk script, the VG and LV
 sizes, curtin's mkfs flags, its swap size, fstab and crypttab to the byte,
 GRUB's carried-over command line and the /etc/default/grub rewrite, the
 installer's /etc/hosts, keyboard, netplan and cloud-init files, the user's
-groups, the kernels curtin reconfigures, the unattended-upgrades file, the
+groups, the kernels curtin reconfigures, the live kernel apt keeps as the
+booted one, curtin's purge of the old kernel, the unattended-upgrades file, the
 passphrase file's shape, the order of the steps.  The rehearsal's BackShot1
 phase: what it stages (`backshot1 stage`'s scripts), and bs1-luks's family S
 on the installer's own crypttab ("dm_crypt-0 UUID=UUID none luks") in a fake
@@ -73,7 +74,7 @@ BACKSPACE="guess"
 
 # subiquity's HOSTS_CONTENT.
 HOSTS = """127.0.0.1 localhost
-127.0.1.1 thinkpad
+127.0.1.1 a100
 
 # The following lines are desirable for IPv6 capable hosts
 ::1     ip6-localhost ip6-loopback
@@ -104,7 +105,8 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
 FUNCTIONS = ["die", "check_passphrase", "scale_part", "align_up", "align_down", "layout_bytes", "layout_sfdisk",
              "vg_bytes", "lv_bytes", "mkfs_args", "swap_bytes", "volume_spec", "fstab_text", "crypttab_text",
              "carryover_params", "grub_default_replace", "hosts_text", "keyboard_text", "netplan_text",
-             "installer_groups", "linux_images", "uu_conf_text", "cloudinit_py"]
+             "installer_groups", "linux_images", "bzimage_release", "booted_kernel_conf", "uu_conf_text",
+             "cloudinit_py"]
 
 
 # subiquity's sizes, in Python as subiquity computes them (its
@@ -172,21 +174,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/xubuntu/xubuntu-26.04.1-desktop-amd64.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOXUBTEST", iso, "/mnt/bs1-backup/backshot1/keys", "xubtest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/x.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "x.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "x.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -340,7 +342,7 @@ class Swap(Base):
             for avail in (8 * GIB, 30 * GIB, 200 * GIB):
                 self.assertEqual(int(self.out(f"swap_bytes {mem} {avail}")), swap_py(mem, avail), (mem, avail))
 
-    def test_the_thinkpads_ram(self):
+    def test_the_a100s_ram(self):
         # 8 GiB of RAM (MemTotal a little less) and a big /: 4 GiB, as the
         # rehearsal checks.
         self.assertEqual(int(self.out(f"swap_bytes {7800 * MIB} {35 * GIB}")), 4 * GIB)
@@ -427,7 +429,7 @@ class Grub(Base):
 
 class Files(Base):
     def test_hosts(self):
-        self.assertEqual(self.out("hosts_text thinkpad"), HOSTS)
+        self.assertEqual(self.out("hosts_text a100"), HOSTS)
 
     def test_keyboard(self):
         self.assertEqual(self.out('keyboard_text us "" ""'), DEFAULT_KEYBOARD)
@@ -450,6 +452,48 @@ class Files(Base):
              "linux-headers-generic/ii /linux-headers\n"
              "linux-image-7.0.0-31-generic/ii /fuse-module, linux-image\n")
         self.assertEqual(self.out("linux_images", q), f"linux-image-{KVER}\nlinux-image-7.0.0-31-generic\n")
+
+    def bzimage(self, release):
+        """A file with an x86 boot setup header whose kernel_version string
+        (at its pointer + 0x200) is RELEASE's uname -v-style line."""
+        img = bytearray(0x400)
+        img[0x202:0x206] = b"HdrS"
+        img[0x20E:0x210] = (0x380 - 0x200).to_bytes(2, "little")
+        line = f"{release} (buildd@lcy02-amd64-048) #30-Ubuntu SMP PREEMPT_DYNAMIC".encode() + b"\0junk"
+        img[0x380:0x380 + len(line)] = line
+        d = Path(tempfile.mkdtemp(prefix="xub-bz-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "vmlinuz").write_bytes(bytes(img))
+        return d / "vmlinuz"
+
+    def test_bzimage_release(self):
+        self.assertEqual(self.out(f"bzimage_release '{self.bzimage(KVER)}'"), f"{KVER}\n")
+        self.assertEqual(self.out(f"bzimage_release '{self.bzimage('7.2.12+deb13-amd64')}'"), "7.2.12+deb13-amd64\n")
+        d = Path(tempfile.mkdtemp(prefix="xub-bz-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "not").write_bytes(b"\0" * 0x400)
+        self.assertNotEqual(self.sh(f"bzimage_release '{d / 'not'}'")[0], 0)
+
+    def test_booted_kernel_conf(self):
+        # libapt's kernel protection regex for the booted kernel, as apt-get
+        # -o Debug::pkgAutoRemove=1 prints it in the target (26.04's
+        # APT::VersionedKernelPackages), one NeverAutoRemove entry a pattern.
+        pats = ["linux-.*", "kfreebsd-.*", "gnumach-.*", ".*-modules", ".*-kernel"]
+        out = self.out("booted_kernel_conf " + " ".join(f"'{x}'" for x in [KVER] + pats))
+        self.assertEqual(out, "APT::NeverAutoRemove {\n"
+                              '  "^linux-.*-7\\.0\\.0-30-generic$";\n'
+                              '  "^kfreebsd-.*-7\\.0\\.0-30-generic$";\n'
+                              '  "^gnumach-.*-7\\.0\\.0-30-generic$";\n'
+                              '  "^.*-modules-7\\.0\\.0-30-generic$";\n'
+                              '  "^.*-kernel-7\\.0\\.0-30-generic$";\n'
+                              "};\n")
+        regexes = re.findall(r'"(.*)";', out)
+        for name in (f"linux-image-unsigned-{KVER}", f"linux-modules-{KVER}", f"linux-main-modules-zfs-{KVER}",
+                     f"linux-headers-{KVER}", f"linux-tools-{KVER}"):
+            self.assertTrue(any(re.match(x, name) for x in regexes), name)
+        for name in ("linux-image-7.0.0-48-generic", "linux-image-7.0.0-300-generic", "linux-image-7x0x0-30-generic"):
+            self.assertFalse(any(re.match(x, name) for x in regexes), name)
+        self.assertIn('"^linux-.*-7\\.2\\.12\\+deb13-amd64$";', self.out("booted_kernel_conf 7.2.12+deb13-amd64 'linux-.*'"))
 
     def test_unattended_upgrades(self):
         out = self.out("uu_conf_text security")
@@ -478,7 +522,7 @@ class CloudInit(Base):
         prog = out / "ci.py"
         prog.write_text(self.out("cloudinit_py"))
         extra = '["/etc/cloud/cloud.cfg.d/00-subiquity-disable-cloudinit-networking.cfg", "/etc/netplan/00-installer-config.yaml"]'
-        r = subprocess.run(["python3", "-I", str(prog), "tester", "en_US.UTF-8", "Europe/Paris", "thinkpad", str(out), extra],
+        r = subprocess.run(["python3", "-I", str(prog), "tester", "en_US.UTF-8", "Europe/Paris", "a100", str(out), extra],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         import yaml  # noqa: PLC0415 (only with PyYAML)
@@ -503,7 +547,7 @@ class CloudInit(Base):
         self.assertEqual(cfg["write_files"][0]["path"], "/etc/cloud/cloud-init.disabled")
         self.assertTrue(cfg["write_files"][0]["defer"])
         self.assertRegex(ds["datasource"]["None"]["metadata"]["instance-id"], r"^[0-9a-f-]{36}$")
-        self.assertEqual((out / "etc/hostname").read_text(), "thinkpad\n")
+        self.assertEqual((out / "etc/hostname").read_text(), "a100\n")
         clean = (c / "clean.d/99-installer").read_text()
         self.assertEqual(mode(c / "clean.d/99-installer"), 0o755)
         self.assertTrue(clean.startswith("#!/usr/bin/env python3\n# Remove live-installer config artifacts when running: sudo cloud-init clean\n"))
@@ -541,6 +585,42 @@ class InstallerSteps(unittest.TestCase):
         self.assertIn('in_root setupcon --save-only || die', CODE)
         self.assertIn("oem=$(in_root ubuntu-drivers list-oem) || die", CODE)
         self.assertIn('[[ -z $oem ]] || die "this machine takes OEM metapackages', CODE)
+
+    def test_kernel_purge_as_curtin(self):
+        # curtin's distro.purge_packages: run_apt_command("autopurge",
+        # assume_downloaded=True): eatmydata when the target has it,
+        # run_apt_command's default options, no apt-get update; its output
+        # in the log (apt's resolver installs linux-image-unsigned-<old>).
+        self.assertIn('if in_root sh -c \'command -v eatmydata\' >/dev/null; then emd=(eatmydata); fi', CODE)
+        self.assertIn('    in_root "${emd[@]}" apt-get "${APT_OPTS[@]}" autopurge $before\n', CODE)
+        for line in CODE.splitlines():
+            if "autopurge" in line:
+                self.assertNotIn("/dev/null", line)
+        self.assertNotIn(" purge ", CODE)
+        self.assertIn("APT_OPTS=(--quiet --assume-yes --option=Dpkg::options::=--force-unsafe-io "
+                      "--option=Dpkg::Options::=--force-confold)", CODE)
+        # ensure_one_kernel's before/after: purge only when the install brought a kernel.
+        i = CODE.index("before=$(kernels)")
+        self.assertLess(i, CODE.index("apt_install linux-generic"))
+        self.assertLess(CODE.index("apt_install linux-generic"), CODE.index("after=$(kernels)"))
+
+    def test_chroot_dev_as_curtin(self):
+        # ChrootableTarget: mount --bind /dev (not recursive: no /dev/pts).
+        self.assertIn('mount --bind /dev "$T/dev"\n', CODE)
+        self.assertNotIn('--rbind /dev "$T/dev"', CODE)
+
+    def test_apt_sees_the_live_kernel(self):
+        # The installer's apt and unattended-upgrades run under the live
+        # kernel (casper/vmlinuz), which they keep as the booted one.
+        self.assertIn('LIVE_KREL=$(bzimage_release "$C/vmlinuz") || die', CODE)
+        self.assertRegex(CODE, r"(?m)^APT_LIVE_KERNEL=/run/\S+\.conf$")
+        self.assertIn('DEBIAN_FRONTEND=noninteractive APT_CONFIG="$APT_LIVE_KERNEL" "$@"; }', CODE)
+        self.assertIn('booted_kernel_conf "$LIVE_KREL" "${kpats[@]}" >"$T$APT_LIVE_KERNEL"', CODE)
+        self.assertIn("apt-config dump --format '%v%n' APT::VersionedKernelPackages", CODE)
+        # Written before any in_root, and in the target's /run (a tmpfs).
+        self.assertLess(CODE.index('mount -t tmpfs tmpfs "$T/run"'), CODE.index(': >"$T$APT_LIVE_KERNEL"'))
+        self.assertLess(CODE.index(': >"$T$APT_LIVE_KERNEL"'), CODE.index("in_root "))
+        self.assertLess(CODE.index('>"$T$APT_LIVE_KERNEL"\n'), CODE.index("in_root apt-get update"))
 
     def guard(self, all_vgs, pvs_map):
         """The 'another disk has a VG' guard from the script's text, with
@@ -629,6 +709,15 @@ class Scripts(unittest.TestCase):
         self.assertIn("/var/lib/cloud/instance/boot-finished", QTEXT)
         self.assertIn("curtin-preserve-sources.cfg", QTEXT)
 
+    def test_qemu_old_kernel_state(self):
+        # The rehearsal's check of what curtin's purge leaves of the image's kernel.
+        self.assertRegex(QTEXT, rf"(?m)^IMAGE_KREL={re.escape(KVER)}\s")
+        for s in ('test "$(st linux-image-$r)" = installed', 'test "$(st linux-image-unsigned-$k)" != installed',
+                  'test "$s" != installed && test "$s" != config-files',
+                  "for p in linux-image-unsigned-$k linux-modules-$k linux-main-modules-zfs-$k; do test \"$(st $p)\" = installed",
+                  "test -s /boot/vmlinuz-$k && test -s /boot/initrd.img-$k"):
+            self.assertIn(s, QTEXT)
+
     def test_qemu_port_is_its_own(self):
         port = re.search(r"(?m)^PORT=\$\{4:-(\d+)\}", QTEXT).group(1)
         for other in (TESTVM / "realworld").glob("*-qemu.sh"):
@@ -653,7 +742,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm xubuntu drive", "vm xubuntu-drive drive", "vm xubuntu-nodrive\n",

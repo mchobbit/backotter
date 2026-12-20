@@ -244,11 +244,12 @@ fi
 mkdir "$work/www"
 sed -e "s|@HOSTNAME@|$guest_name|" -e "s|@ROOT_PASSWORD_HASH@|$hash|" \
     -e "s|@AUTHORIZED_KEY@|$(cat id_ed25519.pub)|" -e "s|@IMAGE_URL@|$image_url|" \
-    -e "/^@STORAGE@\$/{r $here/fedora/storage-$storage.ks" -e "d}" "$here/fedora/$ks" >"$work/www/ks.cfg"
+    -e "/^@STORAGE@\$/{r $here/fedora/storage-$storage.ks" -e d -e '}' "$here/fedora/$ks" >"$work/www/ks.cfg"
 if [[ $arch == arm64 ]]; then
     # The serial console is virt's PL011; mcelog is x86's (no package to
     # leave out on aarch64).
-    sed -i -e 's/console=ttyS0,115200n8/console=ttyAMA0,115200n8/g' -e '/^-mcelog$/d' "$work/www/ks.cfg"
+    sed -i.bak -e 's/console=ttyS0,115200n8/console=ttyAMA0,115200n8/g' -e '/^-mcelog$/d' "$work/www/ks.cfg"
+    rm -f "$work/www/ks.cfg.bak"
     ! grep -qE 'ttyS0|mcelog$' "$work/www/ks.cfg" || die "ks.cfg still names ttyS0 or mcelog; fix the arm64 arm's sed"
 fi
 if grep -n '@[A-Z_]\+@' "$work/www/ks.cfg"; then die "ks.cfg placeholders left unfilled"; fi

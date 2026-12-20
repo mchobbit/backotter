@@ -21,8 +21,9 @@
 #
 # Handles plain partitions holding ext2/3/4, XFS, vfat and swap.  It stops,
 # having changed nothing, at LUKS, LVM, md RAID, ZFS, btrfs, NTFS or anything
-# else; at more than one installed system; and at any filesystem the installed
-# system doesn't mount, since that would be erased without being backed up.
+# else; at a deepin 25, whose system is in layers on two filesystems; at more
+# than one installed system; and at any filesystem the installed system
+# doesn't mount, since that would be erased without being backed up.
 #
 # A disk counts as external if it's on USB, or an SD card (mmcblk*).  Anything
 # else that isn't the stick counts as internal and is erased.
@@ -147,6 +148,8 @@ refuse_unhandled
 
 step "finding the installed system"
 find_roots
+[[ ${#ROOTS[@]} -ge 1 || ${#DEEPIN_ROOTS[@]} -eq 0 ]] ||
+    die "${DEEPIN_ROOTS[*]} holds a deepin 25, whose system is in layers on two filesystems, which $THIS doesn't handle (bko-stick-backup does)"
 [[ ${#ROOTS[@]} -ge 1 ]] || die "no installed system on the internal disks"
 [[ ${#ROOTS[@]} -eq 1 ]] || die "more than one installed system (${ROOTS[*]}); this test handles one"
 ROOT=${ROOTS[0]}

@@ -1,0 +1,21 @@
+{
+ "kind": "patch",
+ "harness": "S6",
+ "target": "san.miri",
+ "budget_slot_min": 30,
+ "params": {
+  "modules": [
+   "lzma"
+  ]
+ },
+ "expect": {
+  "kind": "ub",
+  "tool": "miri",
+  "report_kind": "out-of-bounds",
+  "frames": [
+   "holt/src/lzma.rs::decode"
+  ]
+ },
+ "canary": false,
+ "note": "§10 S6 Miri: the lzma plant above, found by `cargo miri test --lib -- lzma::` (its tests reach a match at the end: checked on stable with a panic in its place)."
+}

@@ -113,14 +113,15 @@ class RoomCount(Base):
     def test_number_alone_whatever_the_hints_print(self):
         (self.t / "m").mkdir()
         exe(self.bin / "df", '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/dm-1 100 7 93 7%% %s\\n" "$2"\n')
-        script = ('is_ostree() { true; }\n'
+        script = ('RO_MOUNTS=/run/bs1-ro\nis_ostree() { true; }\n'
                   'mount_hints() { echo "+ mount -o ro /dev/mapper/kylin--vg-backup /run/bs1-ro/backup"; }\n'
                   'kylin_backup_hinted() { mount_hints "$@"; echo "SAY: hinted"; }\n'
                   f'internal_mounts() {{ printf "/\\t{self.t}/m\\text4\\n"; }}\n'
                   + function(COMMON, "space_in_use")
-                  + 'need=$(space_in_use nvme0n1 layout.json); echo "need=$need"; echo $((need + 2 * 3))\n')
+                  + 'need=$(space_in_use nvme0n1 layout.json); echo "need=$need"; echo $((${need%% *} + 2 * 3))\n')
         r = self.bash(script)
-        self.assertEqual((r.returncode, r.stdout), (0, "need=7168\n7174\n"), r.stderr)
+        # "BYTES SKIPPED" (room_need reads both): nothing under RO_MOUNTS here.
+        self.assertEqual((r.returncode, r.stdout), (0, "need=7168 0\n7174\n"), r.stderr)
         self.assertNotIn("kylin_backup_hinted", function(COMMON, "space_in_use"))
 
 
@@ -535,11 +536,11 @@ class CallSites(unittest.TestCase):
         # leftovers go before its dump; bs1-verify compares the physical
         # roots' lists after its dump and counts drop_tree before RESULT.
         b = BACKUP.read_text()
-        self.assertIn("trap 'rawpart_unstage; drop_tree || exit 1' EXIT", b)
+        self.assertIn("rawvol_unstage; rawpart_unstage; drop_tree || exit 1' EXIT", b)
         self.assertIn("""trap 'rm -rf "$hdr"; drop_tree || exit 1' EXIT""", b)
         # One recorded that is still there stops the run.
         left = "if is_ostree && ! tree_made_leftovers; then\n    die "
-        self.assertLess(b.index(left), b.index('"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$RUN") >"$RUN/layout.json"'))
+        self.assertLess(b.index(left), b.index('"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$hdr") >"$RUN/layout.json"'))
         self.assertGreater(b.index(left), b.index('step "the layout"'))
         v = VERIFY.read_text()
         self.assertIn("trap 'drop_tree || exit 1' EXIT", v)
@@ -561,7 +562,7 @@ class CallSites(unittest.TestCase):
         self.assertEqual(v.count(counted), 1)
         self.assertLess(v.index('make_tree "$disk" "$tree_layout"'), v.index(counted))
         self.assertLess(v.index(counted), v.rindex('if [[ $fails -eq 0 ]]; then r=PASS'))
-        boot = v[v.index("if [[ $BOOT_CHECK == yes ]]; then\n    step "):]
+        boot = v[v.rindex("if [[ $BOOT_CHECK == yes ]]; then\n", 0, v.index('step "this boot\'s deployment, against the baseline"')):]
         boot = boot[:boot.index("\n    exit\nfi\n")]
         self.assertNotIn("drop_tree", boot)
         self.assertIn('\n    rm -f "$LOG.check"\n    if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi\n', boot)
@@ -573,8 +574,10 @@ class CallSites(unittest.TestCase):
         self.assertNotIn("kylin_backup_hinted", function(COMMON, "space_in_use"))
         b = BACKUP.read_text()
         self.assertLess(b.index('why=$(ostree_preflight "$RUN/layout.json")'), b.index(backup_block()))
-        self.assertLess(b.index(backup_block()), b.index('need=$(space_in_use "$disk" "$RUN/layout.json")'))
-        self.assertLess(b.index('need=$(space_in_use'), b.index('make_tree "$disk" "$RUN/layout.json"'))
+        # The room count (room_need, which calls space_in_use) after the hint.
+        self.assertLess(b.index(backup_block()), b.index('room=$(room_need "$disk" "$RUN/layout.json")'))
+        self.assertLess(b.index('room=$(room_need "$disk" "$RUN/layout.json")'), b.index('make_tree "$disk" "$RUN/layout.json"'))
+        self.assertIn('used=$(space_in_use "$1" "$2")', function(COMMON, "room_need"))
         cov = function(COMMON, "check_coverage")
         self.assertIn("local mounted devnos name kname devno fs uuid target src kb\n", cov)
         self.assertIn("kylin_backup_dev() {", t)

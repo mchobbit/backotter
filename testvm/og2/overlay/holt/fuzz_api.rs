@@ -259,3 +259,19 @@ pub fn sys_df_pk(text: &str) -> Option<(u64, u64, u64)> {
 pub fn rawlist_parse(text: &str) -> String {
     crate::load::rawlist::og2_listing_parse(text)
 }
+
+/// boot/ugrd.rs's config.toml `cryptsetup` reader (`ugrd` is private to
+/// boot, so the shim sits in boot.rs).
+pub fn ugrd_cryptsetup(text: &str) -> String {
+    crate::boot::og2_ugrd_cryptsetup(text)
+}
+
+/// stick.rs's settings.json reader, on the file's bytes.
+pub fn stick_settings(b: &[u8]) -> String {
+    crate::stick::og2_parse_settings(b)
+}
+
+/// ovlorigin.rs's reading of the dump's pairs (a JSON array).
+pub fn ovlorigin_pairs(text: &str) -> String {
+    crate::ovlorigin::og2_read_pairs(text)
+}

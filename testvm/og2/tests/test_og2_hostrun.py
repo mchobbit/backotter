@@ -53,9 +53,9 @@ class HostRun(og2test.Og2Case):
         self.assertEqual((res["verdict"], res["exit"]), ("HARNESS", 4))
 
     def test_unbuilt_class_is_harness_naming_its_step(self):
-        res = H.run_job(self.job(cls="fuzz"), poll=0.05)
+        res = H.run_job(self.job(cls="build"), poll=0.05)       # OG2-6 built guest: build is the last unbuilt
         self.assertEqual(res["verdict"], "HARNESS")
-        self.assertIn("OG2-4", res["reason"])
+        self.assertIn(J.built_in("build"), res["reason"])
 
     def test_stop_file_before_start(self):
         p = self.job(seconds=5)

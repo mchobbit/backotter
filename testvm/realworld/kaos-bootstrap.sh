@@ -85,7 +85,9 @@
 # package installs it in /usr/share/limine); that the pacman hook's
 # dracut-install builds for that kernel and makes
 # initramfs-linux-fallback.img (Limine's second entry); that /sbin/init is
-# dinit, with services for sshd, avahi-daemon and NetworkManager; that the
+# dinit, with services for sshd, avahi-daemon and NetworkManager; that its
+# kernel has the drivers of the disk and of each connected network
+# interface; that the
 # limine module writes the limine.conf this script knows; dracut's hostonly
 # settings (printed); which layers besides root-image the ISO has
 # (10-overlay.sqfs: the live /etc/skel userkf5 copies from); kpmcore's
@@ -481,14 +483,16 @@ used_gfx_removals() {
     case $1 in *vmware*|*vmwgfx*) ;; *) echo xf86-video-vmware ;; esac
 }
 
-# disk_modules SYS_DEVICE: the kernel modules bound to SYS_DEVICE (a
+# disk_modules SYS_DEVICE [own]: the kernel modules bound to SYS_DEVICE (a
 # /sys/block/DISK/device, resolved) and each device above it: what a
-# hostonly initramfs needs to see the disk.
+# hostonly initramfs needs to see the disk.  "own": no further up than the
+# first PCI device, the disk's controller (above it are bridges).
 disk_modules() {
     local p
     p=$(cd -P "$1" && pwd)
     while [[ $p == /*/* ]]; do
         if [[ -e $p/driver/module ]]; then basename "$(cd -P "$p/driver/module" && pwd)"; fi
+        if [[ ${2:-} == own && $(readlink "$p/subsystem" 2>/dev/null) == */pci ]]; then break; fi
         p=${p%/*}
     done
 }
@@ -516,6 +520,67 @@ image_kernels() {
 builtin_module() {
     local re=${2//[-_]/[-_]}
     grep -qE "(^|/)$re\.ko$" "$1"
+}
+
+# has_module DIR NAME: true when the kernel whose modules directory is DIR
+# has NAME, built in or as a .ko (any compression, - and _ alike).
+has_module() {
+    local g=${2//[-_]/[-_]}
+    [[ -f $1/modules.builtin ]] || die "no $1/modules.builtin"
+    builtin_module "$1/modules.builtin" "$2" && return 0
+    [[ -n $(find "$1/" \( -name "$g.ko" -o -name "$g.ko.*" \) -print -quit) ]]
+}
+
+# disk_need SYS_DEVICE DIR: the disk's modules (disk_modules) that the
+# kernel of DIR has under that name.  The names come from the stick's kernel,
+# and some built-in drivers have neither a .ko nor a modules.builtin line
+# (pcieport, a PCIe root port's: module pcieportdrv): those are dropped, and
+# said on stderr.  The disk's own driver and its controller's never are.
+disk_need() {
+    local all own m need=""
+    all=$(disk_modules "$1" | sort -u)
+    own=$(disk_modules "$1" own)
+    for m in $all; do
+        if has_module "$2" "$m"; then
+            need+="$m "
+        elif grep -qxF -- "$m" <<<"$own"; then
+            die "the kernel of $2 has no $m, the disk's own driver: the installed system could not read its disk"
+        else
+            echo "disk driver $m: its kernel has no module of that name, so the images aren't asked for it" >&2
+        fi
+    done
+    [[ -n $need ]] || die "no driver is known for the disk ($1) that the kernel of $2 has"
+    # shellcheck disable=SC2086  # need's words
+    printf '%s\n' $need
+}
+
+# net_modules SYS_NET: "INTERFACE MODULE" for each interface that has a
+# device and a carrier ("-": a driver that names no module).
+net_modules() {
+    local d m
+    for d in "$1"/*; do
+        [[ -e $d/device && $(cat "$d/carrier" 2>/dev/null) == 1 ]] || continue
+        m=-
+        if [[ -e $d/device/driver/module ]]; then m=$(basename "$(cd -P "$d/device/driver/module" && pwd)"); fi
+        echo "${d##*/} $m"
+    done
+}
+
+# net_check SYS_NET DIR: stop unless the kernel of DIR has the driver of
+# every interface net_modules lists.
+net_check() {
+    local list i m
+    list=$(net_modules "$1")
+    [[ -n $list ]] || { echo "network: no interface has a carrier, so no driver was checked"; return 0; }
+    while read -r i m; do
+        if [[ $m == - ]]; then
+            echo "network: $i's driver names no module: not checked"
+        elif has_module "$2" "$m"; then
+            echo "network: $i's driver $m is in the installed system's kernel"
+        else
+            die "the kernel of $2 has no $m, the driver of $i, which is connected: the installed system could never be reached over SSH through it"
+        fi
+    done <<<"$list"
 }
 
 # initramfs_lacks LIST MODS CRYPTTAB MAP UUID MODULES_BUILTIN MODULE...: what
@@ -891,6 +956,14 @@ dinit_service "$SQ" sshd >/dev/null || die "root-image has no dinit service for 
 dinit_service "$SQ" avahi-daemon avahi >/dev/null || die "root-image has no dinit service for avahi-daemon (BackShot1 reaches the host as $HOST.local)"
 dinit_service "$SQ" NetworkManager networkmanager >/dev/null || die "root-image has no dinit service for NetworkManager: nothing would bring the network up for sshd"
 [[ -e $SQ/usr/share/zoneinfo/$TZONE ]] || die "root-image has no zoneinfo for $TZONE"
+# The drivers: the images are checked for the disk's after the erase, and a
+# connected network interface without one would leave no SSH.
+need=$(disk_need "/sys/block/${DISK##*/}/device" "$SQ/$MODDIR/$kver")
+for m in dm_crypt xfs; do
+    has_module "$SQ/$MODDIR/$kver" "$m" || die "root-image's kernel $kver has no $m, which its root needs"
+done
+echo "disk drivers, all in kernel $kver: $(paste -sd ' ' - <<<"$need") (and dm_crypt, xfs)"
+net_check /sys/class/net "$SQ/$MODDIR/$kver"
 [[ -f $L/etc/locale.gen ]] || die "the live system has no /etc/locale.gen (localecfg would skip locale-gen)"
 echo "kernel $kver (modules in /$MODDIR), init $init"
 echo "dracut's hostonly settings: $(cat "$SQ"/etc/dracut.conf "$SQ"/etc/dracut.conf.d/*.conf "$SQ"/usr/lib/dracut/dracut.conf.d/*.conf 2>/dev/null |
@@ -1116,9 +1189,10 @@ for img in "$INITRAMFS" "$FALLBACK"; do
 done
 # What a boot needs from each image: dracut's crypt module, cryptsetup, the
 # installer's crypttab, XFS, dm-crypt and the root disk's drivers (the
-# stick's sysfs tells which; built-in ones need nothing).
+# stick's sysfs tells which; built-in ones need nothing, and a name this
+# kernel doesn't know was dropped, as before the erase).
 builtin=$T/$MODDIR/$kver/modules.builtin
-need=$(disk_modules "/sys/block/${DISK##*/}/device" | sort -u)
+need=$(disk_need "/sys/block/${DISK##*/}/device" "$T/$MODDIR/$kver")
 need=$(printf '%s\n' $need dm_crypt xfs | sort -u)
 for img in "$INITRAMFS" "$FALLBACK"; do
     list=$(in_root lsinitrd "$img") || die "lsinitrd $img failed"

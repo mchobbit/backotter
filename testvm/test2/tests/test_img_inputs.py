@@ -70,8 +70,9 @@ def copy_repo(dst):
     wr(os.path.join(dst, "testvm", "vm-store"), ZOO_VM_STORE, 0o755)
 
 
-def make_world(root, gen="ab" * 32):
-    """A host: BKO_WORK with bko-bin, holt-bin, media and the snapshot builders, its stick/ copy."""
+def make_world(root, gen="ab" * 32, rescue=True):
+    """A host: BKO_WORK with bko-bin, holt-bin, rescue-bin (every image carries bko-rescue; RESCUE
+    False: none), media and the snapshot builders, its stick/ copy."""
     w = os.path.join(root, "work")
     copy_repo(w)
     for p in II.PLATFORMS:
@@ -79,6 +80,9 @@ def make_world(root, gen="ab" * 32):
         wr(os.path.join(w, "bko-bin", p, "rustic-bko"), f"rustic {p}\n", 0o755)
         wr(os.path.join(w, "holt-bin", p, "bko-holt"), f"holt {p}\n", 0o755)
         wr(os.path.join(w, "holt-bin", p, "COMMIT"), "cd" * 20 + "\n")
+        if rescue:
+            wr(os.path.join(w, "rescue-bin", p, "bko-rescue"), f"rescue {p}\n", 0o755)
+            wr(os.path.join(w, "rescue-bin", p, "COMMIT"), "cd" * 20 + "\n")
     wr(os.path.join(w, "bko-bin", "BUILD-INFO"), "bko-bin set from round rel99, assembled now\n")
     wr(os.path.join(w, "img-media", "netbsd", "11.1", "base.tar.xz"), "base\n")
     wr(os.path.join(w, "img-media", "netbsd", "MEDIA"), "11.1/base.tar.xz\n")
@@ -261,7 +265,8 @@ class Digests(EnvCase):
     def test_the_mode_list_is_in_tests(self):
         modes = self.dig("linux")["tests"]["modes"]
         self.assertEqual(modes, ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-2stick", "bios-2stick", "uefi-toram",
-                                 "uefi-toram-repo", "uefi-backup-ram"])
+                                 "uefi-toram-repo", "uefi-backup-ram", "uefi-restore-ram-otherdisk",
+                                 "bios-boot-env"])
         self.assertEqual(self.dig("freebsd")["tests"]["modes"], ["bios", "uefi"])
 
     def test_two_hosts_with_the_same_inputs_agree(self):
@@ -379,6 +384,7 @@ class TreeList(unittest.TestCase):
         swaps = II.swap_rows("freebsd", WT)
         base = ["root\t/bin/sh\tf\t0755\t0:0\t2\taa\t-",
                 "root\t/usr/local/bin/bko-holt\tf\t0755\t0:0\t5\tbb\t-",
+                "root\t/usr/local/bin/bko-rescue\tf\t0755\t0:0\t5\tff\t-",
                 "root\t/usr/local/bin/restic-bko\tf\t0755\t0:0\t5\tcc\t-",
                 "root\t/.disk/backotter.json\tf\t0644\t0:0\t5\tdd\t-",
                 "root\t/etc/fstab\tf\t0644\t0:0\t5\tee\t-",
@@ -391,7 +397,7 @@ class TreeList(unittest.TestCase):
         self.assertNotEqual(II.os_manifest(other, swaps)[0], m)
         self.assertEqual(II.os_manifest(base[:1], swaps)[1],
                          ["root:/usr/local/bin/restic-bko", "root:/usr/local/bin/bko-holt",
-                          "root:/.disk/backotter.json", "root:/etc/fstab", "root:/conf/base/etc/fstab"])
+                          "root:/usr/local/bin/bko-rescue", "root:/.disk/backotter.json", "root:/etc/fstab", "root:/conf/base/etc/fstab"])
 
     def test_every_platform_has_a_swap_list(self):
         for p in II.PLATFORMS:
@@ -536,7 +542,7 @@ class ImgOne(EnvCase):
         names = set(os.listdir(d)) - {"prev-" + x for x in ()}
         for n in ("x.img", "bko-bin.sha256", "bko-holt.commit", "build.log", "result.txt", "done.exit", "test"):
             self.assertIn(n, names)
-        self.assertEqual(names - {"x.img", "bko-bin.sha256", "bko-holt.commit", "build.log", "result.txt",
+        self.assertEqual(names - {"x.img", "bko-bin.sha256", "bko-holt.commit", "bko-rescue.commit", "build.log", "result.txt",
                                   "done.exit", "test", "compress.log", "provenance.json", "os-tree.txt", "inputs.log",
                                   "SHA256SUMS", "retain.log"}, set())
         self.assertEqual(rd(os.path.join(d, "x.img")), "image\n")
@@ -590,6 +596,8 @@ class GuestLock(EnvCase):
            "BUILD_VM_PORT=2999 BUILD_VM_MODE=snapshot\nfetch() { MEDIA=(m.img); }\n")
         wr(os.path.join(self.w, "bko-bin", "fakebsd", "restic-bko"), "r\n", 0o755)
         wr(os.path.join(self.w, "holt-bin", "fakebsd", "bko-holt"), "h\n", 0o755)
+        # every image carries bko-rescue (docs/design/rescue-tui.md): the builder checks it first
+        wr(os.path.join(self.w, "rescue-bin", "fakebsd", "bko-rescue"), "b\n", 0o755)
         set_generation(self.w, "fakevm", "12" * 32)
         wr(os.path.join(self.w, "vms", "fakevm", "id_ed25519"), "key\n")
         self.path = os.path.join(self.t, "path")

@@ -2,7 +2,8 @@
 //! untrusted bytes grouped by what they read, each target picking a
 //! parser by its first byte, as `text` does for holt.
 //!
-//!   plan_stick    `app::plan::read_plan`, `read_status`, `app::stick::read`
+//!   plan_stick    `app::plan::read_plan`, `read_status`, `app::stick::read`,
+//!                 `app::pending::read_fat_id` (the bytes as a file)
 //!   repo_restore  `app::repo::config_id`, `snapshots`,
 //!                 `app::restore::scan_tail` (private: the overlay), `read_lock`
 //!   time          `app::time::parse_rfc3339`, `Rule::parse` (and `at`),
@@ -24,7 +25,15 @@ fn d<T: std::fmt::Debug>(t: T) {
 
 pub fn plan_stick(data: &[u8]) -> Verdict {
     use bko_rescue::app::{plan, stick};
-    let (a, rest) = arm(data, 3);
+    let (a, rest) = arm(data, 4);
+    if a == 3 {
+        // A stick's FAT identity off its device: the bytes as a file.
+        let f = crate::holt::docs::scratch_dir().join("fat.img");
+        if std::fs::write(&f, rest).is_ok() {
+            d(bko_rescue::app::pending::read_fat_id(&f));
+        }
+        return Ok(());
+    }
     let Ok(v) = json::parse(&text(rest)) else { return Ok(()) };
     match a {
         0 => d(plan::read_plan(&v)),

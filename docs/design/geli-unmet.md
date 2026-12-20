@@ -15,6 +15,53 @@ decisions hold here. est. marks an estimate.
 QEMU is done: freebsd15-geli, -bios, -ufs and freebsd15-geli+img passed
 HoltTest2 at af6f59b on 2026-12-01.
 
+## Plan, 2026-12-14 (supersedes the tables below where they differ)
+
+Done since 2026-12-07: F6 (af529127) and F7 (14fe7f03), both 2026-12-08;
+the whole FreeBSD rehearsal again at HEAD on 2026-12-12 (0f595dfa: `zfs`,
+`ufs`, `zfs-geli`, three rounds, PASS 186 checks, 7 GELI prompts) and the
+lane's tool root (`backshot1 tools`). P6 is done (geli-a100.md). Still
+open: F11 in QEMU, and everything on the A100.
+
+Changed facts: mybig512 is gone (Bigfoot holds its contents); the Linux
+lane's backups are on Bigfoot's REST store; the Thinkpad is testbed `a100`;
+image rounds run from Bigfoot (`linux-og`). The FreeBSD lane uses its own
+UFS2 drive, so none of this blocks it.
+
+**Claude, no hardware (can start now, in parallel with R2-R4):**
+
+| | What | Owner | Done when | est. |
+|---|---|---|---|---|
+| C1 | F11's QEMU half: the `--bootpool-geli` guest, family F, `local.lua` (with `geom_eli_passphrase_prompt=NO`), console-boot.py and vm-update matching `GELI Passphrase:`, ht1-bsd.sh mounting the boot-pool layout, `geli_key_test`'s key file, load rewriting `/boot/<prov>.eli`; F7 for `zfs-bootpool-geli` | the FreeBSD session (local_0916fddf); the user said go 2026-12-15 | HoltTest1 PASS on two pick-host hosts; three QEMU boots: drive present and nothing typed, drive absent and typed, restored with the drive | 1.5-2 d |
+| C2 | The four GELI cells, `t2 explain` first, after C1's holt changes; `+img` after the running round-20261214 ends | the FreeBSD session, last step | each current or PASS from committed code | 0.25 d |
+| C3 | A FreeBSD image carrying C1's bko-holt and `stick/` fixes, if C1 makes any (not needed for R1-R4) | Bigfoot's image round, on your say-so | an image round with them, its FreeBSD proof cells PASS | per round |
+
+**You, with the A100 (testbed `a100`; not while BackShot1All uses it):**
+
+| | What | You do | est. (yours) |
+|---|---|---|---|
+| R0 | Choose | a second USB stick for the FreeBSD image; a lane drive of 128 GB or more and its label (Q1); keying the stick on the Mac (install `sfdisk`/`mcopy`) or on a farm host; a window when `a100` is free | — |
+| R1 | F2, first look, read-only | boot the stick by F12, type `lsdev` and `boot` at `OK` (answers Q2) | 1 h |
+| R2 | F3, lane drive | plug it in, say yes to formatting its serial | 0.5 h |
+| R3 | F8 `zfs`, F9 `ufs` | plug and unplug only; Claude erases the NVMe (`S7XMNF0Y787118`), installs, cycles | 0.5 d each, mostly unattended |
+| R4 | F10 `zfs-geli`, **goal 1** | write the passphrase onto the lane drive once from the booted stick; type it twice a round at the A100 | 0.5 d, at the screen |
+| R5 | F11 on the A100, **goal 2** (needs C1, and R1 showing USB at the loader) | turn off any fast boot that skips USB; type only at the drive-absent boot | 0.5 d |
+
+If R1 shows the loader can't see the lane drive but sees the stick, R5
+uses D7 option 3 (the stick's slice); if it sees neither, goal 2 ends in
+QEMU at C1.
+
+**Paused 2026-12-15 (user): the A100 steps R0-R5 wait until January,
+when the user revisits them.** The keyed FreeBSD image is on the Mac at
+`~/backotter-work/geli-a100/keyed-a100.img` (20261214.846a1f2, mode 600:
+it holds BackShot1's host key); no stick written. The 117 GB stick in the
+A100 is the Linux image (`bs1-a100` backups), never to be overwritten.
+
+Order: say go for C1 and pick R0's items now; R1 and R2 don't wait for
+C1; R3 then R4 (the spec's order: `zfs` and `ufs` before the attended
+run); R5 last. Your total at the A100: about two days, half of it
+unattended.
+
 ## What can be done without the user
 
 "Prepare FreeBSD bare-metal support" (local_0916fddf-8399-411a-8f65-01a1e38ad364)

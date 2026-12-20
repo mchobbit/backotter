@@ -8,7 +8,7 @@
 #   - dk0: the ESP, written as the source's with the partition table
 
 # ---- partition ----
-# ld0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
+# ld0 -> /dev/sdq: the source's table, GUIDs and boot code exactly, and the ESP dk0 as the source's bytes (zeroed whole, then its non-zero runs)
 sh -c 'bko-holt write-table layout.json ld0 /dev/rsdqd $(disklabel sdq | awk '\''/^bytes.sector:/ { b = $2 } /^total sectors:/ { t = $3 } END { print b * t }'\'')'
 # the GPT's partitions as wedges
 sh -c 'dkctl sdq listwedges | grep -q '\''^dk'\'' || dkctl sdq makewedges'
@@ -31,7 +31,7 @@ cat > /run/bko-holt/archiver-profile.toml <<'EOF'
 
 EOF
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
-RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' latest /mnt/bko-target
+RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table

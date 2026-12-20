@@ -208,6 +208,14 @@ bko-rescue reads none of this: it takes `dry_run` from the api document
 only, and checks a copy by its exit, schema, version, install ID and
 `bytes`.
 
+Every api document bko-rescue accepts (one listing `stick_copy`), the
+recorded ones too, lists `only_disk`, `wipe_secret` and `ssh_key`
+(`make-disk-fixtures.py`'s `flag_features`; holt-json.md's open question
+50), as today's bko-holt does: fake-bko-holt refuses `--only-disk`,
+`--wipe-secret`, `--ssh-key` and `--fit` as an older bko-holt does when
+its scenario's api document doesn't list them.  app-test.py's
+`test_older_holt` copies app-three with them taken out.
+
 | Scenario | What Disks to Review see |
 |---|---|
 | `app-rec-debian13` | recorded: rec-debian13-stack's whole-run plan for every plan, its status after partition for every status (a resume: Go on) |

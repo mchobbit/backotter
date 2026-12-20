@@ -125,8 +125,9 @@ const DRIVERS: [&str; 8] = [
 
 /// What the image's filesystem is made without: what names the source's, and
 /// its size and what follows from it.  (A second XFS or btrfs of a UUID
-/// that's mounted wouldn't mount.)
-const LEFT_OUT: [&str; 22] = [
+/// that's mounted wouldn't mount.)  Nor an ext's errors behaviour: the trial
+/// mount of one that says panic would panic the rescue system at an error.
+const LEFT_OUT: [&str; 23] = [
     "uuid",
     "label",
     "blocks",
@@ -149,6 +150,7 @@ const LEFT_OUT: [&str; 22] = [
     "sections_per_zone",
     "grub_env_block",
     "reserved_blocks",
+    "errors_behavior",
 ];
 
 /// The memory the image and its tmpfs can take, and what must be free for it.
@@ -922,8 +924,10 @@ mod tests {
             .set("hash_seed", "h-h")
             .set("descriptor_size", 64u64)
             .set("reserved_gdt_blocks", 127u64)
+            .set("errors_behavior", "panic")
             .set("features", vec!["resize_inode", "extent", "casefold"])
             .build();
+        // Nor -e panic: the trial's mount mustn't panic the rescue system.
         let (argv, mib) = mkfs("ext4", &scratch(&ext4, &[&casefold(5, 2)])).unwrap();
         assert_eq!(
             argv.join(" "),

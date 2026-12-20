@@ -256,3 +256,69 @@ def shared_slots(n, p):
     if n <= 0 or p <= 0:
         return 0
     return max(0, int(math.floor(n * p - math.sqrt(n * p * (1 - p)))))
+
+
+# ---- a case's own reservation past its source's room: inode tables on LUKS ----
+
+DRAWS = 40               # bs2-host enqueue: N cases try at most N * DRAWS seeds (its tried < N * 40)
+GROW_SAMPLE = 200        # most(): at most this many seeds a tier
+TIER2_FROM = 500000      # bs2's draw_cmd(): tier 2 draws start there (--from 500000)
+_GROWTH = {}
+
+
+def growable(dump):
+    """Whether a case of DUMP can write inode table past the source's (case.itable_growth()):
+    some ext2/3/4 filesystem of DUMP sits on dm-crypt.  No edit adds a dm-crypt layer, so
+    for any other source every case's growth is 0."""
+    from . import dumpx
+    return any(c.get("type") in ("ext2", "ext3", "ext4") and C._crypted(dump, dev) for dev, c in dumpx.filesystems(dump))
+
+
+def growth(source, t1=GROW_SAMPLE, t2=0):
+    """The most bytes of inode table past the source's own (case.itable_growth()) a case of
+    SOURCE writes, of the cases the generator draws on its first T1 tier 1 seeds (bs2-host
+    enqueue's draws start at SHARE_FROM) and its first T2 tier 2 seeds (from TIER2_FROM, those
+    that touch an ESP, as enqueue keeps them), over its corpus dump (a slimmed source's full
+    guest's: its tables at least the slimmed one's), caps={} (shared_share()'s way).  The
+    lead draws a case's tier 1 from the first N * DRAWS seeds, the first N that pass tier 0:
+    with T1 = N * DRAWS, every case it can draw (but for its own caps.json).  0 for a source
+    with no ext filesystem on dm-crypt (growable()), no dump, or an error (on stderr: an
+    estimate).  Cached."""
+    key = (source, t1, t2)
+    if key in _GROWTH:
+        return _GROWTH[key]
+    g = 0
+    try:
+        from . import generate as G, sources as SRC
+        d = SRC.dump(source)
+        if d and growable(d):
+            for seed in range(SHARE_FROM, SHARE_FROM + t1):
+                g = max(g, C.itable_growth(G.generate(source, None, d, seed, caps={}), d))
+            for seed in range(TIER2_FROM, TIER2_FROM + t2):
+                c = G.generate(source, None, d, seed, caps={})
+                if C.touches_esp(c, d):
+                    g = max(g, C.itable_growth(c, d))
+    except Exception as e:   # (an estimate: in doubt, its room's)
+        import sys
+        print(f"bs2: {source}: its cases' inode tables past the source's couldn't be worked out ({e}): "
+              f"counted as none", file=sys.stderr)
+        g = 0
+    _GROWTH[key] = g
+    return g
+
+
+def most(source, t1=GROW_SAMPLE, t2=0, path=SIZES):
+    """The most disk (GiB) any of SOURCE's cases reserves, as bs2-host case_disk() works it
+    out unclamped (an own-backup case): need()'s D and a GiB for each (part of a) GiB of
+    inode table it writes past the source's (growth() over T1 and T2 seeds: case.disk_gib()).
+    Over a host's RAM-disk ceiling on a host that takes SSD cases, such a case works on its
+    SSD (bs2-host over_ram()) under --reserve-ssd of this; on a source whose cases work on the
+    SSD there anyway (scratch() "ssd"), the same.  deepin25 (D 26, ext4 on LUKS): its cases
+    of up to 6.5 GiB of tables ask 33 of chopin's 29 GiB (bs2a-20261216-0535)."""
+    return need(source, path)[0] + -(-growth(source, t1, t2) // (1 << 30))
+
+
+def draws(cases):
+    """The seeds bs2-host enqueue may try for CASES cases of a tier (N * DRAWS), at most
+    GROW_SAMPLE: most()'s T1 or T2."""
+    return min(GROW_SAMPLE, max(0, int(cases)) * DRAWS)

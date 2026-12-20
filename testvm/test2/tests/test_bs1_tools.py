@@ -385,9 +385,9 @@ class Imports(unittest.TestCase):
 
     def test_covers_the_staged_scripts(self):
         drv = (BS1 / "backshot1").read_text()
-        m = re.search(r'cp "\$here"/bs1-\{([a-z,-]+)\} "\$here/\.\./\.\./ostree_paths\.py" "\$t/"', drv)
+        m = re.search(r'cp "\$here"/bs1-\{([a-z,-]+)\} "\$here/bs1-(deepin)" "\$here/\.\./\.\./ostree_paths\.py" "\$t/"', drv)
         self.assertIsNotNone(m, "stage_tree's list of scripts")
-        files = [BS1 / f"bs1-{n}" for n in m.group(1).split(",")] + [BS1.parent.parent / "ostree_paths.py"]
+        files = [BS1 / f"bs1-{n}" for n in [*m.group(1).split(","), m.group(2)]] + [BS1.parent.parent / "ostree_paths.py"]
         self.assertIn(BS1 / "bs1-tools-check", files)
         found = set()
         std = set(getattr(sys, "stdlib_module_names", ()))
@@ -418,13 +418,14 @@ class Driver(unittest.TestCase):
             (self.t / "keys" / f).write_text("x\n")
         (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
         self.conf = self.t / "c.conf"
-        self.conf.write_text("LANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        self.conf.write_text("SOURCE_HOST=a100\nLANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
         # ssh: the last word is the command; each logged as "WHERE: COMMAND".
         put(self.t, "bin/ssh", """#!/bin/sh
 for a; do l=$a; done
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
-true) [ ! -e "$T/host-down" ] || exit 255 ;;
+*'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # has_disk
+true) [ ! -e "$T/$w-down" ] || exit 255 ;;
 *guard*) cat >/dev/null; echo "$w: guard" >>"$T/log" ;;
 *bs1-tools-check*bs1-to-stick*|*bs1-tools-check*bin/bash*) echo "$w: $l" >>"$T/log" ;;
 *bs1-tools-check*) echo "$w: $l" >>"$T/log"; [ ! -e "$T/tools-bad" ] || { echo "bs1-tools-check: incomplete" >&2; exit 1; } ;;
@@ -444,7 +445,7 @@ esac
 
     def test_tools_is_the_freebsd_lanes(self):
         c = self.t / "linux.conf"
-        c.write_text("INTERNAL_SERIAL=S\nBACKUP_LABEL=B\n")
+        c.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S\nBACKUP_LABEL=B\n")
         r, log = self.run_it("tools", conf=c)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("FreeBSD lane's", r.stderr)

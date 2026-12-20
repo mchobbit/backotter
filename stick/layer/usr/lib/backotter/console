@@ -16,11 +16,18 @@
 # still starts bko-stick-restore without it, for scripts and tests.  One run
 # per boot: a command line naming more than one starts only the first named.
 # A boot with toram (the top two GRUB items) says whether it runs from RAM or,
-# short of RAM, from the stick.
+# short of RAM, from the stick.  A low-RAM boot runs from the stick and says
+# so: the top two on a PC with under 3.0 GiB of MemTotal, where the initrd
+# skipped the RAM copy and left LOWMEM_MARK (boot-menu.md, "Automatic low-RAM
+# mode"), or bko.lowmem on the command line (LR2); bko-stick-backup and
+# bko-stick-restore cap their own threads then (bko-stick-lib's lowmem_mode
+# and lowmem_cap).  Nothing waits for a key for it.
 
 BACKUP_ARG=bko.stick-backup
 RESTORE_ARG=bko.stick-restore
 RESTORE_ANY_ARG=bko.restore
+LOWMEM_ARG=bko.lowmem                    # low-RAM mode whatever the RAM (boot-menu.md, LR2)
+LOWMEM_MARK=/run/backotter-lowmem        # the initrd's: the automatic low-RAM mode (bko-stick-lib's)
 BOOT_MARK=/run/backotter/boot-backup     # made by the one console that starts the boot's run
 BACKUP=/usr/local/bin/bko-stick-backup
 RESTORE=/usr/local/bin/bko-stick-restore
@@ -42,19 +49,40 @@ boot_run_asked() {
     return 1
 }
 
-# ram_line: on a boot with toram (boot-menu.md's top items, or Advanced >
-# Something else > run from RAM), whether casper copied the stick into RAM
+# ram_line [backup|restore]: on a boot with toram (boot-menu.md's top items,
+# or Other Options > run from RAM), whether casper copied the stick into RAM
 # (/cdrom a tmpfs) or, short of RAM, fell back to running from the stick.
-# The RAM line too when /cdrom is a tmpfs without toram; nothing else.
+# The RAM line too when /cdrom is a tmpfs without toram.  On a low-RAM boot
+# the low-RAM line instead, naming the run it is for (the status screen:
+# none): the automatic one (LOWMEM_MARK, the top items under 3.0 GiB of
+# MemTotal) with the PC's RAM, its MemTotal rounded down to a tenth of a GiB
+# (so at most 2.9), and bko.lowmem's as before.  Nothing else.  Bash
+# builtins and findmnt only.
 ram_line() {
-    local words w toram=no fs
+    local words w toram=no lowmem=no fs k v kib= tenths have="under 3.0 GiB" until=.
     read -r -a words 2>/dev/null </proc/cmdline
     for w in "${words[@]}"; do
-        case $w in toram | toram=*) toram=yes ;; esac
+        case $w in
+            toram | toram=*) toram=yes ;;
+            "$LOWMEM_ARG") lowmem=yes ;;
+        esac
     done
+    [[ $lowmem == yes || ! -e $LOWMEM_MARK ]] || lowmem=auto
+    case ${1:-} in restore | backup) until=" until the $1 ends." ;; esac
     fs=$(findmnt -nro FSTYPE /cdrom 2>/dev/null)
     if [[ $fs == tmpfs ]]; then
         echo "Running from RAM: you may unplug the stick once it says so"
+    elif [[ $lowmem == auto ]]; then
+        while read -r k v _; do
+            [[ $k == MemTotal: ]] && kib=$v
+        done 2>/dev/null </proc/meminfo
+        if [[ $kib =~ ^[0-9]+$ ]]; then
+            tenths=$((kib * 10 / 1048576))
+            have="$((tenths / 10)).$((tenths % 10)) GiB"
+        fi
+        echo "This PC has $have of RAM: running from this stick in low-RAM mode; leave it plugged in$until"
+    elif [[ $lowmem == yes ]]; then
+        echo "Low-RAM mode: running from this stick; leave it plugged in$until"
     elif [[ $toram == yes && -n $fs ]]; then
         echo "Not enough RAM to copy the stick: running from it; leave it plugged in"
     fi
@@ -89,7 +117,7 @@ run_backup() {
     local rc ram
     clear 2>/dev/null
     echo "BackOtter: backing this PC up to this stick."
-    ram=$(ram_line)
+    ram=$(ram_line backup)
     [[ -z $ram ]] || echo "$ram"
     echo
     "$BACKUP"
@@ -137,7 +165,7 @@ run_restore() {
     else
         echo "BackOtter: restoring this PC from this stick."
     fi
-    ram=$(ram_line)
+    ram=$(ram_line restore)
     [[ -z $ram ]] || echo "$ram"
     echo
     "$RESTORE" "${args[@]}"

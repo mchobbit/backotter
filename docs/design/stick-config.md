@@ -117,14 +117,22 @@ only those two variables, never commands.  It is a GRUB environment block
 
 GRUB uses `bko_default` only when it is one of the harmless ids, which boot
 the BackOtter menu and never back up or restore:
-`advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
-`advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
-`advanced>more>bko-rescue-toram-serial`.  Any other value is ignored and the
-menu waits as usual.  Remote access then needs `authorized_keys` as well.
+`other>bko-rescue`, `other>bko-rescue-nomodeset`, `other>bko-rescue-serial`,
+`other>bko-rescue-toram` and `other>bko-rescue-toram-serial`, or the same
+entries' paths in the older menus, before Other Options (`advanced>bko-rescue`,
+`advanced>bko-rescue-nomodeset`, `advanced>more>bko-rescue-serial`,
+`advanced>more>bko-rescue-toram` and `advanced>more>bko-rescue-toram-serial`)
+and with Advanced inside Other Options (`other>advanced>bko-rescue` and so on),
+which it takes as aliases (boot-menu.md, "Automatic low-RAM mode").  Any other value is ignored and the menu waits as usual.  Remote access then needs `authorized_keys` as well.
 
 `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file;
-`--boot-default none` removes it.  No image ships one, so a stick boots
-nothing by itself unless someone asked.
+`--boot-default none` removes it.  It runs only on Linux started off that
+very stick (holt/src/stick/boot.rs): it finds the partition through the
+disk the running system was started from (`/cdrom`, or `live-media=`), so
+it can't write a stick that is merely plugged in, nor from another
+computer; README.txt says so for someone who finds the partition in a file
+manager.  No image ships one, so a stick boots nothing by itself unless
+someone asked.
 
 ## The image marker, inside the image
 
@@ -320,6 +328,16 @@ system.json's is (at most 4096 bytes); one that is empty, has a blank or a
 control character, or holds a password (`user:password@`: never in a URL,
 the stick asks for it) is refused: that machine's own URL stands, the rest
 of the file applies, and a note names the machine, never the URL.
+
+An `sftp://[USER@]HOST[:PORT]/PATH` URL's PATH is always from `/` on the
+server, never from the login's home as restic's `sftp:` takes it
+(approved 2026-12-10 by the user): rustic-bko reaches sftp through
+opendal, whose root is absolute.  The login name is the URL's USER, else
+root; the login is by key only (no password), and the server's key must
+be in root's known_hosts in RAM first (bko-rescue's host-key screen).
+bko-rescue does so (built 2026-12-10), and bko-holt's own runs too
+(built 2026-12-14: holt/src/sftp.rs, `--ssh-key FILE`; holt-json.md's
+open question 49, backup-store.md's open question 3).
 
 Readers (`bko-holt stick`, holt-json.md's "bko-holt-stick") strip a UTF-8
 byte-order mark first, since some Windows editors write one and JSON

@@ -131,6 +131,22 @@ put in /etc/tlp.d ("power": deepin_power).  Files under ostree/, persistent/ostr
 persistent/overlay/ and boot/immutable/ get the link count and flags columns:
 the three ostree repositories are linked into them.  lastore's apt token
 (DEEPIN_SECRET) is listed with no hash and no size, and never read.
+
+A first row ("/passwd-users") holds the users of the tree's etc/passwd by
+name and uid, so the comparison can tell whose a new udisks automount
+directory (media/USER) is (udisks_media).
+
+A row is tab-separated, one a line, so a free-text field (the path, a link
+target or an alias's path, the attributes) holding a tab, a newline or a
+carriage return, or starting with ESCAPED, is written as ESCAPED and the
+field with those and the backslash escaped (\\t \\n \\r \\\\: field), and read
+back as it was (unfield).  No path starts with "/", so only such a field
+does; every other field is written as it always was, byte for byte, a
+backslash in it included.  A manifest from before that (the BackShot1 run
+of 2026-12-20 on the A100 had "tab<TAB>name" and "new<LF>line" on /) has
+those raw: read finds each row by its mode and number fields (_parse), a
+line that ends before its row does joined with the next (a newline in its
+name or link target), and the fields before the mode as its path (tabs).
 """
 
 import base64
@@ -143,6 +159,7 @@ import os
 import re
 import sqlite3
 import stat
+import struct
 import sys
 import urllib.parse
 
@@ -989,6 +1006,158 @@ def fwupd_conf_ok(label, rel, old, new):
     a, b = old[rel], new[rel]
     return ((int(a[0], 8), int(b[0], 8)) == FWUPD_CONF_MODES and a[1:6] == b[1:6] and a[6:7] == b[6:7]
             and links_same(a, b))
+
+
+# apt-listchanges (Debian 13's 4.x).  Its apt-listchanges.timer
+# (OnCalendar=hourly, WantedBy=timers.target, enabled by the package) runs
+# apt-listchanges.service, a oneshot: `python3 -m
+# apt_listchanges.populate_database --profile apt` fills its database
+# (/var/lib/apt/listchanges and -old, var/lib/*: EXPECTED), then
+# ExecStartPost's `systemctl disable apt-listchanges.timer` removes the
+# timer's link.  The restored system's boot gave the timer its first run
+# since the backup (SparkyLinux 8.4 on a100, sparky-8.4-20261220-050955:
+# the link gone, journal "Removed '/etc/systemd/system/timers.target.wants/
+# apt-listchanges.timer'", and Python's bytecode for populate_database, the
+# one module of the package without its .pyc in the baseline, new).  So,
+# only when the baseline has the service and the link (a symlink to the
+# timer), the after manifest lacks the link and shows the service ran (the
+# populate_database module's bytecode new, which nothing but that service
+# imports, or its database written: added, or other bytes or mtime), the
+# link gone is expected, and so is a new bytecode file in the package's
+# __pycache__ for a module whose .py the baseline has, a regular file
+# (Python writes one for each module the service imports that has none).
+# A new __pycache__ directory, a changed .pyc, the link gone with no sign
+# of the service's run, stay unexpected.
+ALC_SERVICE = "usr/lib/systemd/system/apt-listchanges.service"
+ALC_TIMER_LINK = "etc/systemd/system/timers.target.wants/apt-listchanges.timer"
+ALC_PKG = "usr/lib/python3/dist-packages/apt_listchanges"
+ALC_PYCACHE = f"{ALC_PKG}/__pycache__"
+ALC_PYC = re.compile(re.escape(ALC_PYCACHE) + r"/([^/.]+)\.cpython-[0-9]+\.pyc")
+ALC_DB = "var/lib/apt/listchanges"
+
+
+def alc_ran(old, new):
+    """Why the rows say apt-listchanges.service ran since the backup and
+    disabled its timer (a phrase for the report), or None."""
+    link = old.get(ALC_TIMER_LINK)
+    if (ALC_SERVICE not in old or link is None or ALC_TIMER_LINK in new or not stat.S_ISLNK(int(link[0], 8))
+            or os.path.basename(link[5]) != "apt-listchanges.timer"):
+        return None
+    main = next((p for p in new if p not in old and stat.S_ISREG(int(new[p][0], 8))
+                 and (m := ALC_PYC.fullmatch(p)) and m.group(1) == "populate_database"), None)
+    if main:
+        return f"{main} is new"
+    db = new.get(ALC_DB)
+    if db and stat.S_ISREG(int(db[0], 8)) and (ALC_DB not in old or old[ALC_DB][3:6] != db[3:6]):
+        return f"its database {ALC_DB} was written"
+    return None
+
+
+def alc_ok(label, rel, old, new):
+    """Whether REL's difference is apt-listchanges.service's, once alc_ran
+    says it ran: its timer's link gone, or a new .pyc of the package's whose
+    .py the baseline has."""
+    if label == "missing":
+        return rel == ALC_TIMER_LINK
+    m = ALC_PYC.fullmatch(rel) if label == "added" else None
+    src = f"{ALC_PKG}/{m.group(1)}.py" if m else None
+    return bool(m) and stat.S_ISREG(int(new[rel][0], 8)) and src in old and stat.S_ISREG(int(old[src][0], 8))
+
+
+# udisks2's automount directory.  udisksd mounts a filesystem for a user at
+# /media/USER/LABEL (or /run/media/USER/LABEL); /media/USER, when it isn't
+# there, it makes (calculate_mount_point, udiskslinuxfilesystem.c, the same
+# from 2.10.1 to master): mkdir 0750 as root, under udisks2.service's
+# default umask 022 (the unit sets none), then add_acl adds user:UID:r-x to
+# the ACL the mode gives and acl_calc_mask's the mask, so root:root,
+# drwxr-x---+ with user::rwx, user:UID:r-x, group::r-x, mask::r-x,
+# other::---.  (The mkdir 0700 is LABEL's.)  It removes LABEL at the
+# unmount and leaves /media/USER.  The
+# restored SparkyLinux 8.4's desktop automounted its ESP once after the boot
+# ("Mounted /dev/sda2 at /media/root/ESP on behalf of uid 0",
+# sparky-8.4-20261220-050955) and left an empty media/root.  So a directory
+# media/NAME added since the backup is expected when it is empty in the
+# after manifest, root's, 0750, with that ACL and no other attribute: its
+# named user's uid NAME's in the restored system's passwd (the manifest's
+# PASSWD_USERS row), or 0 for root.  With contents, another mode, owner or
+# ACL, or a NAME the passwd doesn't give that uid, it stays unexpected.
+UDISKS_MEDIA = re.compile(r"media/([^/]+)")
+ACL_ACCESS = "system.posix_acl_access"
+# Linux's ACL xattr (posix_acl_xattr.h): a version, then (tag, perm, id).
+ACL_VERSION, ACL_UNDEFINED_ID = 2, 0xFFFFFFFF
+ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER = 0x01, 0x02, 0x04, 0x10, 0x20
+UDISKS_ACL = [(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, 5), (ACL_MASK, 5), (ACL_OTHER, 0)]
+
+
+def acl_entries(b):
+    """[(tag, perm, id), ...] of a system.posix_acl_* value, or None."""
+    if len(b) < 4 or (len(b) - 4) % 8 or struct.unpack_from("<I", b)[0] != ACL_VERSION:
+        return None
+    return [struct.unpack_from("<HHI", b, 4 + 8 * i) for i in range((len(b) - 4) // 8)]
+
+
+def udisks_media(rel, rows, users):
+    """(NAME, uid) if REL, in ROWS (the after manifest's), is udisks's empty
+    media/NAME for NAME (USERS: the restored passwd's, PASSWD_USERS), else
+    None.  Whether REL is new is the caller's."""
+    m = UDISKS_MEDIA.fullmatch(rel)
+    r = rows.get(rel)
+    if not m or r is None or int(r[0], 8) != stat.S_IFDIR | 0o750 or list(r[1:3]) != ["0", "0"] or len(r) < 7:
+        return None
+    if any(under(p, rel) and p != rel for p in rows):
+        return None
+    xa = parse_xattrs(r[6])
+    if set(xa) != {ACL_ACCESS}:
+        return None
+    try:
+        ents = acl_entries(base64.b64decode(xa[ACL_ACCESS], validate=True))
+    except ValueError:
+        return None
+    if not ents:
+        return None
+    named = [e for e in ents if e[0] == ACL_USER]
+    rest = sorted((t, perm) for t, perm, _ in ents if t != ACL_USER)
+    if len(named) != 1 or named[0][1] != 5 or rest != UDISKS_ACL:
+        return None
+    name, uid = m.group(1), named[0][2]
+    if users.get(name) == uid or (name == "root" and uid == 0):
+        return name, uid
+    return None
+
+
+# The restored system's users ({name: uid} of the tree's etc/passwd), a
+# first row of the manifest (write), for udisks_media.  A manifest from
+# before it (2026-12-20) has none: then only root's is known.
+PASSWD_USERS = "/passwd-users"
+
+
+def passwd_users(root):
+    """{name: uid} of ROOT's etc/passwd, a regular file inside ROOT; {} for
+    none."""
+    p = os.path.join(root, "etc", "passwd")
+    real = os.path.realpath(root)
+    try:
+        if os.path.commonpath([real, os.path.realpath(p)]) != real or not stat.S_ISREG(os.lstat(p).st_mode):
+            return {}
+        out = {}
+        with open(p, encoding="utf-8", errors="surrogateescape") as f:
+            for ln in f:
+                x = ln.rstrip("\n").split(":")
+                if len(x) >= 3 and x[0] and x[2].isdigit():
+                    out.setdefault(x[0], int(x[2]))
+        return out
+    except (OSError, ValueError):
+        return {}
+
+
+def read_passwd(path):
+    """The manifest's PASSWD_USERS, {} where it has none."""
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for _, line in zip(range(8), f):
+            rel, _, rest = line.rstrip("\n").partition("\t")
+            if rel == PASSWD_USERS:
+                return json.loads(rest)
+    return {}
 
 
 def kept(rel, extra=()):
@@ -2308,7 +2477,7 @@ def read_confs(path):
         for line in f:
             rel, _, rest = line.rstrip("\n").partition("\t")
             if rel != STEAMOS_CONF:
-                if not rel.startswith("/"):
+                if rel not in FIRST_ROWS:
                     break
                 continue
             name, _, b64 = rest.partition("\t")
@@ -2706,6 +2875,9 @@ def write(root, out, layout=None):
         mkinitfs = mkinitfs_without(root)
         if mkinitfs:
             f.write(f"{MKINITFS_WITHOUT}\t{json.dumps(mkinitfs, sort_keys=True)}\n")
+        users = passwd_users(root)
+        if users:
+            f.write(f"{PASSWD_USERS}\t{json.dumps(users, sort_keys=True)}\n")
         steamos = os.path.isfile(os.path.join(root, STEAMOS_SOURCE))
         ovl = OvlCtx(ovl_layout_pairs(layout), ovl_layout_seen(layout)) if steamos else None
         if steamos:
@@ -2758,27 +2930,246 @@ def write(root, out, layout=None):
                     mark = ovl_entry_mark(root, rel, ovl)
                     if mark is not None:
                         xa = with_mark(xa, mark)
-                f.write("\t".join([rel, oct(st.st_mode), str(st.st_uid), str(st.st_gid), "-" if extra == "secret" and secret else str(st.st_size), str(st.st_mtime_ns), extra, xa] + (links or [])) + "\n")
+                f.write("\t".join([field(rel), oct(st.st_mode), str(st.st_uid), str(st.st_gid), "-" if extra == "secret" and secret else str(st.st_size), str(st.st_mtime_ns),
+                                   field(extra), field(xa)] + (links or [])) + "\n")
             dirs[:] = [n for n in dirs if n not in again]
 
 
-def read(path):
-    """The rows, by path, and the ostree default deployment (None if not ostree)."""
+# A free-text field that can't be written as it is (the docstring, above):
+# ESCAPED, then the field with ESCAPES' characters escaped.  It starts with
+# "/", which no path does (the first rows' own, below, are known names), nor
+# an attributes column (NAME=..., "-" or unreadable:N), and a link target
+# that starts with it is escaped too.
+ESCAPED = "//bs1-esc/"
+ESCAPES = {"\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r"}
+UNESCAPES = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+_UNSAFE = re.compile(r"[\t\n\r]")
+_ESCAPE = re.compile(r"\\(.)", re.S)
+# The first rows' names (write, above): not files.
+FIRST_ROWS = (DEEPIN_DEFAULT, OSTREE_DEFAULT, ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT, PASSWD_USERS)
+
+
+def field(v):
+    """V as a manifest field: as it is, or escaped (ESCAPED)."""
+    if not _UNSAFE.search(v) and not v.startswith(ESCAPED):
+        return v
+    return ESCAPED + "".join(ESCAPES.get(c, c) for c in v)
+
+
+def unfield(v):
+    """A manifest field as it was written from (field's inverse)."""
+    if not v.startswith(ESCAPED):
+        return v
+    return _ESCAPE.sub(lambda m: UNESCAPES.get(m.group(1), m.group(0)), v[len(ESCAPED):])
+
+
+def shown(rel):
+    """REL for a report line: as it is, or quoted where it holds a tab, a
+    newline or a carriage return."""
+    return repr(rel) if _UNSAFE.search(rel) else rel
+
+
+# A row's fields after its path: mode (oct()), uid, gid, size ("-": deepin's
+# secret), mtime_ns, then the free-text extra and attributes, and on a
+# regular file the link count and flags.  A manifest from before the
+# attributes column (2026-11-09) has seven fields a row.
+_MODE = re.compile(r"(?:0o)?[0-7]+")
+_HEAD = re.compile(r"(?:0o)?[0-7]+\t[0-9]+\t[0-9]+\t(?:[0-9]+|-)\t-?[0-9]+")
+# A pair: an attribute's name, which has its namespace ("user.", "security.",
+# FreeBSD's "acl.", bko.overlay-origin), and its value in base64 (xattrs,
+# bsd_attrs, with_mark): what a tab or a newline in an old manifest's path
+# or link target can't pass for.
+_XA_PAIR = r"[^,=\t\n.]+\.[^,=\t\n]*=[A-Za-z0-9+/]*={0,2}"
+_XA = re.compile(rf"-|unreadable:-?[0-9]+|{_XA_PAIR}(?:,{_XA_PAIR})*|{re.escape(ESCAPED)}.*", re.S)
+# How many lines one row may be spread over in a manifest from before the
+# escapes (a newline a line): a link target is at most PATH_MAX.
+JOIN_MAX = 4096
+
+
+def _head(f):
+    """The index of the mode field in a line's fields F: the first after a
+    path with the four number fields after it; None if there is none."""
+    for i in range(1, len(f) - 4):
+        if _HEAD.fullmatch("\t".join(f[i:i + 5])):
+            return i
+    return None
+
+
+def _parse(f, attrs=True):
+    """A row from a line's fields F, (rel, rest) as written; or "start" where
+    F has no mode field (the start of a path with a newline in it, or the
+    end of the last row's link target or alias's path, with one), "short"
+    where the row may go on in the next line (a link target or an alias's
+    path with a newline), "odd" where its tail isn't a row's.  ATTRS: the
+    manifest has the attributes column.  Where the path has tabs, the
+    fields before the mode are the path; where the link target (any extra
+    but a regular file's) has them, the fields between the mtime and the
+    attributes."""
+    i = _head(f)
+    if i is None:
+        return "start"
+    rel, head, tail = "\t".join(f[:i]), f[i:i + 5], f[i + 5:]
+    if not tail:
+        return "short"
+    reg = stat.S_ISREG(int(head[0], 8))
+    if not attrs:
+        if reg:
+            return (rel, head + tail) if len(tail) == 1 else "odd"
+        return (rel, head + ["\t".join(tail)]) if _free(head[0], tail) else "odd"
+    if reg:
+        # Its extra (a hash, secret, unreadable:N) has no tab.
+        return (rel, head + tail) if len(tail) in (2, 4) and _XA.fullmatch(tail[1]) else "short" if len(tail) == 1 else "odd"
+    if len(tail) < 2:
+        return "short"
+    if not _XA.fullmatch(tail[-1]) or not _free(head[0], tail[:-1]):
+        return "odd"
+    return rel, head + ["\t".join(tail[:-1]), tail[-1]]
+
+
+def _free(mode, extra):
+    """Whether a non-regular file's extra field, EXTRA (its pieces between
+    tabs), may be what it is: only a link target or an alias's path holds
+    a tab or a newline; a directory's "-", a device's dev:M:N never."""
+    return len(extra) == 1 and "\n" not in extra[0] or stat.S_ISLNK(int(mode, 8)) or extra[0].startswith("alias:")
+
+
+def _fits(row):
+    """Whether ROW, (rel, rest), is a symlink's whose target is as long as
+    its size says."""
+    rest = row[1]
+    return (stat.S_ISLNK(int(rest[0], 8)) and len(rest) > 5 and rest[3].isdigit()
+            and len(rest[5].encode("utf-8", "surrogateescape")) == int(rest[3]))
+
+
+def _lines(f):
+    """F's lines, each without its newline."""
+    for line in f:
+        yield line[:-1] if line.endswith("\n") else line
+
+
+def rows_of(path, bad=None):
+    """(rel, rest) of each of the manifest's rows, in order, with their free
+    fields as they were (unfield): the first rows' (FIRST_ROWS) as they are,
+    split.  BAD: _raw_rows'."""
+    return _decoded(_raw_rows(path, bad))
+
+
+def _raw_rows(path, bad=None):
+    """rows_of's rows, their fields as written.  A line that can't be read
+    as a row (a manifest written before the escapes, whose row this can't
+    tell) goes in BAD as (line number, text) and is passed over, where BAD
+    is a list; else it is an error."""
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        src = _lines(f)
+        # Seven fields a row (no attributes column) or more: by the first
+        # rows, a regular file's where there are any (seven, else eight or
+        # ten: never a link target's tab or newline in them).
+        ahead = [line for _, line in zip(range(1000), src)]
+        heads = [(len(p), _HEAD.fullmatch("\t".join(p[1:6])) and stat.S_ISREG(int(p[1], 8)))
+                 for p in (x.split("\t") for x in ahead) if len(p) >= 7 and _MODE.fullmatch(p[1]) and p[0] not in FIRST_ROWS]
+        if any(reg for _, reg in heads):
+            heads = [h for h in heads if h[1]]
+        attrs = sum(n >= 8 for n, _ in heads) >= sum(n == 7 for n, _ in heads)
+        pending = list(reversed(ahead))       # a stack: the next line last
+
+        def take():
+            if pending:
+                return pending.pop()
+            return next(src, None)
+
+        def whole(text):
+            r = _parse(text.split("\t"), attrs)
+            return r if isinstance(r, tuple) else None
+
+        # The last row read, held back until the next line's row is found:
+        # a line that starts no row (no mode field in it) may be the end of
+        # its link target or alias's path, a newline in it after a tab.
+        # (text, row): its lines as written, and (rel, rest).
+        held, n = None, 0
+        while True:
+            line = take()
+            if line is None:
+                break
+            n += 1
+            f1 = line.split("\t")
+            if f1[0] in FIRST_ROWS:
+                if held:
+                    yield held[1]
+                held = None
+                yield f1[0], f1[1:]
+                continue
+            r = _parse(f1, attrs)
+            # A symlink's size is its target's length: where the held row's
+            # target has it, the line is the start of the next path, not
+            # the rest of that target.
+            if r == "start" and attrs and held and (joined := whole(held[0] + "\n" + line)) and (_fits(joined) or not _fits(held[1])):
+                held = (held[0] + "\n" + line, joined)
+                continue
+            used = []
+            while not isinstance(r, tuple) and len(used) < JOIN_MAX:
+                nxt = take()
+                if nxt is None:
+                    break
+                # A row the next line holds whole isn't this one's: this one
+                # is a row whose attributes this can't read.
+                if r == "odd" and whole(nxt):
+                    pending.append(nxt)
+                    break
+                used.append(nxt)
+                r = _parse("\n".join([line, *used]).split("\t"), attrs)
+            if isinstance(r, tuple):
+                n += len(used)
+                text = "\n".join([line, *used])
+            else:
+                pending.extend(reversed(used))
+                i = _head(f1)
+                if i is not None:
+                    # As it was read before the escapes (but a path's tabs).
+                    r, text = ("\t".join(f1[:i]), f1[i:]), line
+                elif bad is not None:
+                    bad.append((n, line))
+                    continue
+                else:
+                    raise ValueError(f"{path}: line {n} isn't a manifest row: {line!r}")
+            if held:
+                yield held[1]
+            # Only a link target or an alias's path may go on after a newline.
+            held = (text, r) if stat.S_ISLNK(int(r[1][0], 8)) or len(r[1]) > 5 and r[1][5].startswith("alias:") else None
+            if held is None:
+                yield r
+        if held:
+            yield held[1]
+
+
+def _decoded(rows):
+    """ROWS (_raw_rows') with their free fields as they were (unfield)."""
+    for rel, rest in rows:
+        if rel in FIRST_ROWS:
+            yield rel, rest
+            continue
+        n = len(rest)
+        if n > 5 and rest[5].startswith(ESCAPED) or n > 6 and rest[6].startswith(ESCAPED):
+            rest = list(rest)
+            rest[5:7] = map(unfield, rest[5:7])
+        yield (unfield(rel) if rel.startswith(ESCAPED) else rel), rest
+
+
+def read(path, bad=None):
+    """The rows, by path, and the ostree default deployment (None if not
+    ostree).  BAD: rows_of's."""
     rows, default, deepin = {}, None, False
-    with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        for line in f:
-            rel, *rest = line.rstrip("\n").split("\t")
-            if rel == DEEPIN_DEFAULT:
-                deepin = True
-                continue
-            if rel == OSTREE_DEFAULT:
-                default = rest[0]
-                continue
-            if rel in (ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT):
-                continue
-            # A socket belongs to the process that made it, and isn't backed up.
-            if not stat.S_ISSOCK(int(rest[0], 8)):
-                rows[rel] = rest
+    for rel, rest in rows_of(path, bad):
+        if rel == DEEPIN_DEFAULT:
+            deepin = True
+            continue
+        if rel == OSTREE_DEFAULT:
+            default = rest[0]
+            continue
+        if rel in (ABROOT_PRESENT, STEAMOS_CONF, MKINITFS_WITHOUT, PASSWD_USERS):
+            continue
+        # A socket belongs to the process that made it, and isn't backed up.
+        if not stat.S_ISSOCK(int(rest[0], 8)):
+            rows[rel] = rest
     if default is None and not deepin and any(rel.startswith(ostree_paths.DEPLOY + "/") for rel in rows):
         # A manifest written before the row: from the tree's own links.
         links = {rel: r[5] for rel, r in rows.items() if stat.S_ISLNK(int(r[0], 8))}
@@ -3142,7 +3533,8 @@ def lvm_ok(rel, label, old, new, free):
 
 
 def compare(old_path, new_path, reformatted=False, lvm=None):
-    (old, odef), (new, ndef) = read(old_path), read(new_path)
+    unread = [(old_path, []), (new_path, [])]
+    (old, odef), (new, ndef) = read(old_path, unread[0][1]), read(new_path, unread[1][1])
     if reformatted:
         old = {p: without_btrfs_xattrs(r) for p, r in old.items()}
     aliases = sorted({rel for rows in (old, new) for rel, r in rows.items() if len(r) > 5 and r[5].startswith("alias:")})
@@ -3381,7 +3773,20 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
         print(f"gcov: {gcov} counter files (*.gcda) written by a coverage-built program since the backup: expected")
     if FWUPD_CONF in changed and not kept(FWUPD_CONF, held) and fwupd_conf_ok("changed", FWUPD_CONF, old, new):
         print(f"fwupd: its start made {FWUPD_CONF} 0640 (was 0644), nothing else of it changed: expected")
-    bad = [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
+    alc = alc_ran(old, new)
+    if alc:
+        n = sum(1 for p in added if not kept(p, held) and alc_ok("added", p, old, new))
+        print(f"apt-listchanges: its hourly timer ran apt-listchanges.service since the backup ({alc}), which disabled the timer: "
+              f"{ALC_TIMER_LINK} gone and {n} new bytecode files in {ALC_PYCACHE} (their .py in the baseline): expected")
+    users = read_passwd(new_path)
+    media = {p: m for p in added if not kept(p, held) and (m := udisks_media(p, new, users))}
+    for p, (name, uid) in sorted(media.items()):
+        print(f"udisks: {p}, empty, root's, 0750 with an ACL granting uid {uid} r-x, is the directory udisksd made for "
+              f"{name}'s automounts: expected")
+    # A line of a manifest from before the escapes that read couldn't tell
+    # a row in: whatever file it was isn't compared.
+    bad = [f"unreadable: {path} line {n}: {line!r}" for path, lines in unread for n, line in lines]
+    bad += [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
     if kde:
         bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
@@ -3406,13 +3811,15 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
                        and not gcov_ok(label, p, old, new)
                        and not lvm_ok(p, label, old, new, lvm_free)
                        and not fwupd_conf_ok(label, p, old, new)
+                       and not (alc and alc_ok(label, p, old, new))
+                       and not (label == "added" and p in media)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
                                                          or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                          or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
-        bad += [f"{label}: {p}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
+        bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
     counted = sum(1 for p in set(old) & set(new) if linked(old[p]) and linked(new[p]))
     if counted:
         print(f"ostree: link counts and inode flags compared for {counted} regular files under "
@@ -3484,6 +3891,9 @@ def db_compare(old_path, new_path, volatile=TRUENAS_DB_VOLATILE):
 
 def main():
     a = sys.argv[1:]
+    # A path that isn't UTF-8 is reported with its bytes escaped, not a crash.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     if len(a) >= 3 and a[0] == "--compare":
         rest, reformatted, lvm = a[3:], False, None
         while rest:

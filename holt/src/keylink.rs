@@ -85,7 +85,10 @@ enum End {
 /// that isn't a link).  A link that leads below /dev, /proc, /sys or /run,
 /// even one that ends elsewhere, stops the walk there: the restore doesn't
 /// bring back what is below them (boot mounts its own), so the restored
-/// boot finds nothing there, whatever the tree asked has.  The dump's side
+/// boot finds nothing there, whatever the tree asked has.  A trailing `/`
+/// (or `/.`), on K or on a link's target, names a directory, as the
+/// kernel's open() takes it: the part before it must be one, so a key
+/// file written `/etc/k/` is missing, not `/etc/k`.  The dump's side
 /// (`of`) and the boot stage's (`resolve`) walk alike.  The links
 /// followed, and where it ends.
 fn walk(
@@ -94,12 +97,20 @@ fn walk(
     exists: impl Fn(&str) -> bool,
     is_dir: impl Fn(&str) -> bool,
 ) -> (u32, End) {
+    // The parts of P, last first; a trailing `/` kept as an empty last
+    // part, so the part before it is asked to be a directory (it isn't
+    // the last) and the path is written with it.
     let parts = |p: &str| -> Vec<String> {
-        p.split('/')
+        let mut v: Vec<String> = p
+            .split('/')
             .filter(|c| !c.is_empty() && *c != ".")
-            .rev()
             .map(str::to_string)
-            .collect()
+            .collect();
+        if !v.is_empty() && (p.ends_with('/') || p.ends_with("/.")) {
+            v.push(String::new());
+        }
+        v.reverse();
+        v
     };
     let mut todo = parts(k);
     let mut cur: Vec<String> = Vec::new();
@@ -112,6 +123,10 @@ fn walk(
         at(&next)
     };
     while let Some(c) = todo.pop() {
+        // A trailing `/`: the part before it was a directory.
+        if c.is_empty() {
+            continue;
+        }
         if c == ".." {
             cur.pop();
             continue;
@@ -332,20 +347,24 @@ pub(crate) fn resolve(target: &str, k: &str, expect: Option<&str>) -> Result<Pat
     Ok(real)
 }
 
-const USAGE: &str = "usage: bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn]\n";
+const USAGE: &str =
+    "usage: bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn | --why-on-stdout]\n";
 
-/// `bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn]`: the boot
-/// stage's key steps (load's `restored_key_files`).  Prints `KEY_FILE` as
-/// the restored system in TARGET reads it (`resolve`), else says why not
-/// on standard error (`warning: ` first with --warn) and exits `REFUSED`,
-/// or `REFUSED_LINK` when a symbolic link is on its path in TARGET.  Reads
+/// `bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn |
+/// --why-on-stdout]`: the boot stage's key steps (load's
+/// `restored_key_files`).  Prints `KEY_FILE` as the restored system in
+/// TARGET reads it (`resolve`), else says why not on standard error
+/// (`warning: ` first with --warn; on standard output instead with
+/// --why-on-stdout, for a caller that only then knows whether it is a
+/// warning: `or_fail`'s `Kept::Given`) and exits `REFUSED`, or
+/// `REFUSED_LINK` when a symbolic link is on its path in TARGET.  Reads
 /// only; writes nothing.
 pub fn main(args: &[String]) -> u8 {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
     let mut pos: Vec<&str> = Vec::new();
     let mut expect: Option<&str> = None;
-    let mut warn = false;
+    let mut why = Why::Stderr;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -356,7 +375,8 @@ pub fn main(args: &[String]) -> u8 {
                 };
                 expect = Some(e);
             }
-            "--warn" => warn = true,
+            "--warn" => why = Why::Warn,
+            "--why-on-stdout" => why = Why::Stdout,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return 0;
@@ -383,22 +403,34 @@ pub fn main(args: &[String]) -> u8 {
             0
         }
         Err(e) => {
-            eprintln!(
-                "{}bko-holt key-path: {}",
-                if warn { "warning: " } else { "" },
-                e.text
-            );
+            match why {
+                Why::Stderr => eprintln!("bko-holt key-path: {}", e.text),
+                Why::Warn => eprintln!("warning: bko-holt key-path: {}", e.text),
+                Why::Stdout => println!("bko-holt key-path: {}", e.text),
+            }
             if e.linked { REFUSED_LINK } else { REFUSED }
         }
     }
+}
+
+/// Where `key-path` says why it refused a key file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Standard error: the step fails on it.
+    Stderr,
+    /// Standard error, `warning: ` first (--warn): the step goes on.
+    Warn,
+    /// Standard output (--why-on-stdout), for the script to print as a
+    /// warning or not, once it knows which.
+    Stdout,
 }
 
 /// The shell words of the boot stage's call: `"${BKO_HOLT:-bko-holt}"
 /// key-path T K` (exec gives a key step `BKO_HOLT`, the bko-holt that runs
 /// the plan, so the plan names no machine's path; typed by hand, the
 /// bko-holt on PATH), with `--expect K` when EXPECT (a recorded key file:
-/// no link on its path).
-pub(crate) fn call(t: &str, k: &str, expect: bool, warn: bool) -> String {
+/// no link on its path), and WHY's flag.
+pub(crate) fn call(t: &str, k: &str, expect: bool, why: Why) -> String {
     use crate::load::shell_quote;
     let mut s = format!(
         "\"${{BKO_HOLT:-bko-holt}}\" key-path {} {}",
@@ -409,8 +441,10 @@ pub(crate) fn call(t: &str, k: &str, expect: bool, warn: bool) -> String {
         s.push_str(" --expect ");
         s.push_str(&shell_quote(k));
     }
-    if warn {
-        s += " --warn";
+    match why {
+        Why::Stderr => {}
+        Why::Warn => s += " --warn",
+        Why::Stdout => s += " --why-on-stdout",
     }
     s
 }
@@ -439,13 +473,17 @@ pub(crate) enum Kept<'a> {
     /// link on its path (`REFUSED_LINK`) gets no keyslot, and the step a
     /// warning, once --key-file's key is shown to open the container: as
     /// the plan does for such a link the dump found (luks's note), the link
-    /// left as restored.
-    Given(&'a str),
+    /// left as restored.  The keyslot crypttab's `key-slot=N` names, if
+    /// any: then --key-file's key must open that keyslot, the only one the
+    /// restored boot tries (the format stage, which saw no link, left it
+    /// free for the key file and put --key-file's key in another).
+    Given(&'a str, Option<u64>),
 }
 
 /// The text of `or_fail`'s refusal for OPEN_AS's key file K on UNDER;
 /// LINKED: refused with a symbolic link on its path (`REFUSED_LINK`; with
-/// `Kept::Given`, --key-file's key opening nothing either).
+/// `Kept::Given`, --key-file's key opening nothing either, or not the
+/// keyslot crypttab's `key-slot=` names).
 fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: bool) -> String {
     let start = format!(
         "{open_as}: no keyslot of the restored key file {k}: bko-holt key-path refused it (above)."
@@ -457,27 +495,36 @@ fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: boo
         Kept::TempOr(beside) => format!(
             "No keyslot was changed: {under} still opens with the temporary key while this run has it, else with {beside}."
         ),
-        Kept::Given(_) if linked => format!(
+        Kept::Given(_, Some(n)) if linked => format!(
+            "Nor does --key-file's key open keyslot {n} of {under}, the only keyslot the restored boot tries (crypttab's key-slot={n}): the format stage left it free for {k} and made {under} with another key in another keyslot, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
+        ),
+        Kept::Given(_, None) if linked => format!(
             "Nor does --key-file's key open {under}: the format stage made it with another key, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
         ),
-        Kept::Given(_) => format!(
+        Kept::Given(..) => format!(
             "No keyslot was changed: {under} opens as it did, with --key-file's key if the format stage was given it, else with the temporary key (kept, {also})."
         ),
     };
-    let go_on = if linked {
-        let again = match kept {
-            Kept::Given(_) => {
-                "run the boot stage again with the format stage's --key-file, if it had one; else "
-            }
-            _ => "",
-        };
-        format!(
-            "To go on, {again}start again from the format stage with --key-file {open_as}=FILE, and the same at the boot stage (FILE: the key the source read at boot, or a passphrase): that boot stage adds no keyslot of {k}, which stays as restored, and {open_as} opens with FILE's key; or, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again"
-        )
-    } else {
-        format!(
+    let go_on = match kept {
+        // Starting again from the format stage leaves keyslot N free for
+        // K again: the key must be put in N by hand.
+        Kept::Given(_, Some(n)) if linked => format!(
+            "To go on, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again; else put a key you have in keyslot {n} (cryptsetup luksAddKey --key-slot={n} --key-file=OLD {under} FILE, OLD: the format stage's --key-file, else the temporary key; starting again from the format stage leaves keyslot {n} free for {k} again) and run the boot stage again with --key-file {open_as}=FILE: it then adds no keyslot of {k}, which stays as restored, and the restored boot opens {under} with FILE's key in keyslot {n}"
+        ),
+        _ if linked => {
+            let again = match kept {
+                Kept::Given(..) => {
+                    "run the boot stage again with the format stage's --key-file, if it had one; else "
+                }
+                _ => "",
+            };
+            format!(
+                "To go on, {again}start again from the format stage with --key-file {open_as}=FILE, and the same at the boot stage (FILE: the key the source read at boot, or a passphrase): that boot stage adds no keyslot of {k}, which stays as restored, and {open_as} opens with FILE's key; or, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again"
+            )
+        }
+        _ => format!(
             "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again"
-        )
+        ),
     };
     format!("{start} {opens} {go_on}")
 }
@@ -498,8 +545,12 @@ fn call_failed(open_as: &str) -> String {
 /// when `key-path` itself couldn't run, that.  With --key-file
 /// (`Kept::Given`), a key file refused with a link on its path instead
 /// gets no keyslot and a `warning:` (the step `warns`), once --key-file's
-/// key opens UNDER (`luks_key_test`): nothing then is locked out, nor any
-/// keyslot changed.  Then BODY.
+/// key opens UNDER (`luks_key_test`; with crypttab's `key-slot=N`, opens
+/// keyslot N: `luks_key_test_slot`): nothing then is locked out, nor any
+/// keyslot changed.  `key-path` gives its reason on standard output there
+/// (`Why::Stdout`), which the script prints as a warning only on that
+/// path, so a refusal that fails the step is never labelled one.  Then
+/// BODY.
 pub(crate) fn or_fail(
     t: &str,
     k: &str,
@@ -508,31 +559,37 @@ pub(crate) fn or_fail(
     kept: Kept<'_>,
     body: &str,
 ) -> String {
+    use crate::load::commands::{luks_key_test, luks_key_test_slot};
     use crate::load::shell_quote;
     let say = |linked| shell_quote(&refused_text(k, open_as, under, kept, linked));
-    let fail_link = format!("echo {} >&2; exit {REFUSED_LINK}", say(true));
-    let (on_link, warn) = match kept {
-        Kept::Given(g) => {
-            let skipped = format!(
-                "warning: {open_as}: the restored key file {k} has a symbolic link on its path that bko-holt key-path refused (above): no keyslot of it is added, and it stays as restored; {open_as} opens with --key-file's key, as the plan does for such a link the dump found"
-            );
-            (
-                crate::load::commands::luks_key_test(
-                    g,
-                    &shell_quote(under),
-                    &format!("echo {} >&2; exit 0", shell_quote(&skipped)),
-                    &fail_link,
-                ),
-                true,
-            )
-        }
-        _ => (fail_link, false),
+    let failed = shell_quote(&call_failed(open_as));
+    let Kept::Given(given, pin) = kept else {
+        return format!(
+            "k=$({}) || {{ s=$?; case $s in {REFUSED}) echo {} >&2; exit $s ;; {REFUSED_LINK}) echo {} >&2; exit {REFUSED_LINK} ;; *) echo {failed} \"$s\" >&2; exit $s ;; esac; }}; {body}",
+            call(t, k, false, Why::Stderr),
+            say(false),
+            say(true),
+        );
     };
+    let in_slot = pin
+        .map(|n| format!(" in keyslot {n}, as crypttab's key-slot={n} asks"))
+        .unwrap_or_default();
+    let skipped = shell_quote(&format!(
+        "warning: {open_as}: the restored key file {k} has a symbolic link on its path that bko-holt key-path refused (the warning above): no keyslot of it is added, and it stays as restored; {open_as} opens with --key-file's key{in_slot}, as the plan does for such a link the dump found"
+    ));
+    // --key-file's key tried in a subshell: 0 opens, 2 doesn't, anything
+    // else cryptsetup's own failure (said, its status kept).
+    let dev = shell_quote(under);
+    let test = match pin {
+        Some(n) => luks_key_test_slot(given, n, &dev, "exit 0", "exit 2"),
+        None => luks_key_test(given, &dev, "exit 0", "exit 2"),
+    };
+    let why = "printf '%s\\n' \"$k\" >&2";
     format!(
-        "k=$({}) || {{ s=$?; case $s in {REFUSED}) echo {} >&2; exit $s ;; {REFUSED_LINK}) {on_link} ;; *) echo {} \"$s\" >&2; exit $s ;; esac; }}; {body}",
-        call(t, k, false, warn),
+        "k=$({}) || {{ s=$?; case $s in {REFUSED}) {why}; echo {} >&2; exit $s ;; {REFUSED_LINK}) ( {test} ); o=$?; case $o in 0) printf 'warning: %s\\n' \"$k\" >&2; echo {skipped} >&2; exit 0 ;; 2) {why}; echo {} >&2; exit {REFUSED_LINK} ;; *) {why}; exit $o ;; esac ;; *) echo {failed} \"$s\" >&2; exit $s ;; esac; }}; {body}",
+        call(t, k, false, Why::Stdout),
         say(false),
-        shell_quote(&call_failed(open_as)),
+        say(true),
     )
 }
 
@@ -553,7 +610,7 @@ pub(crate) fn or_warn(
     use crate::load::shell_quote;
     format!(
         "if k=$({}); then {body}; else s=$?; case $s in {REFUSED}|{REFUSED_LINK}) ;; *) echo {} \"$s\" >&2; exit $s ;; esac; echo {} >&2; fi",
-        call(t, k, expect, true),
+        call(t, k, expect, Why::Warn),
         shell_quote(&call_failed(open_as)),
         shell_quote(&format!("warning: {warning}"))
     )
@@ -733,6 +790,30 @@ mod tests {
         // `..` out of /dev itself is followed (boot has /dev too).
         link(&t, "/etc/keys/devup.key", "/dev/../root/k");
         assert_eq!(on(&t, &resolve(&t, "/etc/keys/devup.key", None)), "/root/k");
+        // A trailing `/` names a directory, as open() takes it: a regular
+        // file written so is missing (no link: 3), and so is one a link
+        // names so; a directory link written so is followed.
+        write(&t, "/etc/plain.key", b"x");
+        for k in ["/etc/plain.key/", "/etc/plain.key/.", "/etc/plain.key//"] {
+            let e = refused(k);
+            assert!(
+                !e.linked && e.text.contains("not in the restored tree"),
+                "{k}: {e:?}"
+            );
+        }
+        link(&t, "/etc/keys/slash.key", "/root/k/");
+        let e = refused("/etc/keys/slash.key");
+        assert!(e.linked && e.text.contains("leads to /root/k/,"), "{e:?}");
+        let e = refused("/etc/keys/devup.key/");
+        assert!(e.linked && e.text.contains("leads to /root/k/,"), "{e:?}");
+        write(&t, "/var/keys2/home.key", b"x");
+        link(&t, "/etc/hk2", "/var/keys2/");
+        assert_eq!(
+            on(&t, &resolve(&t, "/etc/hk2/home.key", None)),
+            "/var/keys2/home.key"
+        );
+        let e = refused("/etc/hk2/");
+        assert!(e.text.contains("leads to /var/keys2, a directory"), "{e:?}");
         // Not a path the restore brings back at all.
         for k in ["/run/k", "/a/../k", "k", "/k:LABEL=X"] {
             assert!(!refused(k).linked, "{k}");
@@ -755,8 +836,12 @@ mod tests {
     #[test]
     fn scripts() {
         assert_eq!(
-            call("/mnt/bko-target", "/etc/k", true, true),
+            call("/mnt/bko-target", "/etc/k", true, Why::Warn),
             "\"${BKO_HOLT:-bko-holt}\" key-path /mnt/bko-target /etc/k --expect /etc/k --warn"
+        );
+        assert_eq!(
+            call("/t", "/k", false, Why::Stdout),
+            "\"${BKO_HOLT:-bko-holt}\" key-path /t /k --why-on-stdout"
         );
         let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Temp, "B");
         assert!(
@@ -780,15 +865,25 @@ mod tests {
             "B",
         );
         assert!(s.contains("/dev/vdb3 still opens with the temporary key while this run has it, else with the new passphrase."), "{s}");
-        // --key-file: the call warns (its reason reaches the terminal when
-        // the step goes on), and the link's case tests --key-file's key.
-        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g"), "B");
+        // --key-file: the call's reason comes on stdout, for the script to
+        // label a warning only when the step goes on; the link's case
+        // tests --key-file's key (keyslot N alone with crypttab's
+        // key-slot=N).
+        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", None), "B");
         assert!(
-            s.starts_with("k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k --warn) || {")
-                && s.contains("4) cryptsetup open --test-passphrase --key-file=/g /dev/vdb3 2>/dev/null;")
+            s.starts_with("k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k --why-on-stdout) || {")
+                && s.contains("4) ( cryptsetup open --test-passphrase --key-file=/g /dev/vdb3 2>/dev/null;")
                 && s.contains("beside the passphrase asked for with GRUB'\\''s cryptodisk or mkinitcpio'\\''s encrypt hook")
                 && !s.contains("regular file holding")
                 && !s.contains("The temporary key is kept"),
+            "{s}"
+        );
+        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", Some(2)), "B");
+        assert!(
+            s.contains("4) ( cryptsetup open --test-passphrase --key-slot=2 --key-file=/g /dev/vdb3 2>/dev/null;")
+                && s.contains("Nor does --key-file'\\''s key open keyslot 2 of /dev/vdb3")
+                && s.contains("cryptsetup luksAddKey --key-slot=2 --key-file=OLD /dev/vdb3 FILE")
+                && s.contains("opens with --key-file'\\''s key in keyslot 2, as crypttab'\\''s key-slot=2 asks"),
             "{s}"
         );
         let s = or_warn("/t", "/k", "root", false, "root: w", "B");
@@ -803,7 +898,9 @@ mod tests {
     /// failure of the call (127: no bko-holt) says that instead, never
     /// that the key file was refused.  With --key-file, a link's refusal
     /// warns and goes on, BODY not run, once --key-file's key opens the
-    /// container, and fails the step when it doesn't.  `or_warn`'s refusal
+    /// container (keyslot N alone, with crypttab's key-slot=N), and fails
+    /// the step when it doesn't; a refusal that fails is never labelled a
+    /// warning.  `or_warn`'s refusal
     /// warns, whichever it was.
     #[test]
     fn scripts_under_sh() {
@@ -842,14 +939,18 @@ mod tests {
                 format!("{}{ran}", String::from_utf8_lossy(&o.stderr)),
             )
         };
-        let refuse = fake(
-            "refuses",
-            "echo 'bko-holt key-path: /k: not in the restored tree' >&2; exit 3",
-        );
-        let refuse_link = fake(
-            "refuses-link",
-            "echo 'bko-holt key-path: /k: leads to /gone, dangling' >&2; exit 4",
-        );
+        // key-path refusing as `main` does: the reason on stderr, after
+        // `warning: ` with --warn, or on stdout with --why-on-stdout.
+        let refusing = |name: &str, why: &str, code: u8| {
+            fake(
+                name,
+                &format!(
+                    "o=2; p=; for a; do case $a in --warn) p='warning: ' ;; --why-on-stdout) o=1 ;; esac; done; echo \"${{p}}bko-holt key-path: {why}\" >&$o; exit {code}"
+                ),
+            )
+        };
+        let refuse = refusing("refuses", "/k: not in the restored tree", REFUSED);
+        let refuse_link = refusing("refuses-link", "/k: leads to /gone, dangling", REFUSED_LINK);
         let gone = Path::new(&t).join("no-such-bko-holt");
         let ok = fake("resolves", "echo /t/root/k");
         let body = "echo \"body $k\"";
@@ -893,19 +994,26 @@ mod tests {
         let (code, out, _) = sh(&f, &ok, 0);
         assert_eq!((code, out.as_str()), (Some(0), "body /t/root/k\n"));
         // --key-file.
-        let g = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g"), body);
-        // No link: fails as a missing key file did, no key tested.
+        let g = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", None), body);
+        // No link: fails as a missing key file did, no key tested, the
+        // refusal never labelled a warning.
         let (code, out, err) = sh(&g, &refuse, 0);
         assert_eq!(code, Some(3));
         assert!(
-            out.is_empty() && err.contains("opens as it did") && !err.contains("cryptsetup"),
+            out.is_empty()
+                && err.starts_with("bko-holt key-path: /k: not in the restored tree\n")
+                && err.contains("opens as it did")
+                && !err.contains("warning")
+                && !err.contains("cryptsetup"),
             "{err}"
         );
-        // A link, --key-file's key opening it: a warning, BODY not run.
+        // A link, --key-file's key opening it: a warning (key-path's
+        // reason labelled one, then the step's), BODY not run.
         let (code, out, err) = sh(&g, &refuse_link, 0);
         assert_eq!(code, Some(0));
         assert!(
             out.is_empty()
+                && err.starts_with("warning: bko-holt key-path: /k: leads to /gone, dangling\n")
                 && err.contains("cryptsetup open --test-passphrase --key-file=/g /dev/vdb3")
                 && err.contains(
                     "warning: root: the restored key file /k has a symbolic link on its path"
@@ -913,25 +1021,57 @@ mod tests {
                 && !err.contains("luksAddKey"),
             "{err}"
         );
-        // ... not opening it: the step fails, saying so.
+        // ... not opening it: the step fails, saying so, no `warning:`.
         let (code, out, err) = sh(&g, &refuse_link, 2);
         assert_eq!(code, Some(4));
         assert!(
             out.is_empty()
+                && err.starts_with("bko-holt key-path: /k: leads to /gone, dangling\n")
                 && err.contains("Nor does --key-file's key open /dev/vdb3")
                 && err.contains("run the boot stage again with the format stage's --key-file")
-                && !err.contains("warning: root"),
+                && !err.contains("warning"),
             "{err}"
         );
-        // ... cryptsetup failing otherwise: its exit.
+        // ... cryptsetup failing otherwise: its exit, and the reason.
         let (code, _, err) = sh(&g, &refuse_link, 5);
         assert_eq!(code, Some(5));
         assert!(
-            err.contains("exit 5") && !err.contains("warning: root"),
+            err.contains("exit 5")
+                && err.contains("bko-holt key-path: /k: leads to /gone")
+                && !err.contains("warning"),
             "{err}"
         );
         let (code, out, _) = sh(&g, &ok, 0);
         assert_eq!((code, out.as_str()), (Some(0), "body /t/root/k\n"));
+        let (code, _, err) = sh(&g, &gone, 0);
+        assert_eq!(code, Some(127));
+        assert!(err.contains("could not be run") && !err.contains("warning"), "{err}");
+        // crypttab's key-slot=1: --key-file's key must open keyslot 1, the
+        // only one the restored boot tries.  An empty keyslot 1 (exit 1,
+        // the format stage left it for the key file) or one with another
+        // key (2) fails the step, nothing changed; opening it, a warning.
+        let p = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", Some(1)), body);
+        for empty in [1, 2] {
+            let (code, out, err) = sh(&p, &refuse_link, empty);
+            assert_eq!(code, Some(4), "{err}");
+            assert!(
+                out.is_empty()
+                    && err.contains("cryptsetup open --test-passphrase --key-slot=1 --key-file=/g /dev/vdb3")
+                    && err.contains("Nor does --key-file's key open keyslot 1 of /dev/vdb3")
+                    && err.contains("luksAddKey --key-slot=1")
+                    && !err.contains("warning"),
+                "{err}"
+            );
+        }
+        let (code, out, err) = sh(&p, &refuse_link, 0);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(
+            out.is_empty()
+                && err.contains("--key-slot=1 --key-file=/g")
+                && err.contains("opens with --key-file's key in keyslot 1")
+                && !err.contains("luksAddKey"),
+            "{err}"
+        );
         // or_warn: refused either way: a warning, exit 0; no bko-holt: 127.
         let w = or_warn("/t", "/k", "root", true, "root: skipped", body);
         for holt in [&refuse, &refuse_link] {
@@ -1004,6 +1144,11 @@ mod tests {
         );
         symlink("/root", t.p("/etc/keys/dir.key")).unwrap();
         assert_eq!(of(&sys, "/etc/keys/dir.key"), l("/root", false));
+        // A trailing `/` names a directory: none on a regular file.
+        assert_eq!(of(&sys, "/root/k/"), None);
+        assert_eq!(of(&sys, "/etc/root.key/"), l("/root/k/", false));
+        symlink("/root/k/", t.p("/etc/keys/slash.key")).unwrap();
+        assert_eq!(of(&sys, "/etc/keys/slash.key"), l("/root/k/", false));
         symlink("b", t.p("/etc/keys/a")).unwrap();
         symlink("a", t.p("/etc/keys/b")).unwrap();
         assert_eq!(

@@ -116,13 +116,14 @@ Haiku; Redox and Sculpt OS from Linux):
   wasn't clean (THDATA, which Tiny Hat never unmounts cleanly); `dump
   --disk` reads such an XFS the same way, and refuses (`xfs_log`) when it
   can't.
-- `bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn]`
+- `bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn | --why-on-stdout]`
   (`src/keylink.rs`) prints KEY_FILE, a key file's path on the restored
   system, as that system reads it from the restored tree TARGET: every
   symbolic link on its path followed inside TARGET, as a chroot would
   (`..` stops at TARGET's root).  It refuses (exit 3, or 4 with a
   symbolic link on the path, the reason on standard error, `warning: `
-  first with `--warn`) a loop, a path that isn't there, one that isn't a
+  first with `--warn`, or on standard output with `--why-on-stdout`, for
+  a script that decides only then whether it is a warning) a loop, a path that isn't there, one that isn't a
   regular file or leads under /dev, /proc, /sys or /run or through them,
   and one other than `--expect`'s.  load's boot stage runs
   it before each keyslot it adds of a restored key file (as

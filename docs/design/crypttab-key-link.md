@@ -40,7 +40,10 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     (holt/src/keylink.rs). It resolves KEY inside T as the dump resolves
     it in the source's tree (`keylink::walk`, one walk for both):
     absolute links from T, relative ones from their directory, `..`
-    clamped at T, at most 40 links.
+    clamped at T, at most 40 links. A trailing `/` (on KEY or on a
+    link's target) names a directory, as the kernel's open() takes it:
+    a regular file written `/etc/k/` is missing (3), as cryptsetup found
+    it before.
   - cryptsetup gets the path it prints (`"$k"`).
   - It refuses a loop, a missing or dangling path, a directory, FIFO or
     device, and a path leading under /dev, /proc, /sys or /run, or
@@ -82,7 +85,16 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     stage may have made it with the temporary key (no `--key-file`
     there), and then the wipe after the key steps would leave no keyslot
     anyone has. Otherwise the step fails, nothing changed, its text
-    naming the format stage's `--key-file`. Without a link (3) it fails,
+    naming the format stage's `--key-file`. With crypttab's `key-slot=N`
+    the key must open keyslot N, the only one the restored boot tries
+    (`luks_key_test_slot`): a format stage that saw no link left N free
+    for the key file and put `--key-file`'s key in another, so the step
+    fails, nothing changed, its text saying to put the file the link
+    leads to back, or a key in keyslot N by hand (starting again from
+    the format stage leaves N free again). `key-path` gives its reason on
+    standard output there (`--why-on-stdout`), and the script prints it
+    as a `warning:` only when the step goes on, so a refusal that fails
+    the step is never labelled one. Without a link (3) it fails,
     as a missing key file always failed it (cryptsetup's
     `--test-passphrase` on it), so plain key files behave as before.
   - A `key-path` call that fails other than by refusing (exit 127: no

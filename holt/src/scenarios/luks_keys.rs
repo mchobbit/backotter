@@ -21,8 +21,8 @@ use crate::sys::FakeRunner;
 fn luks_restored_key_file_with_and_without_key_file() {
     let kf_c = super::key_or_fail("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3");
     let kf_r = super::key_or_fail("/etc/keys/root.key", "cryptdata", "/dev/vdb3");
-    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase"));
-    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase"));
+    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
+    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
     let plan = |key: &str, opts: &str, extra: &[&str]| {
         let t = elementary(true);
@@ -213,8 +213,8 @@ fn a_key_file_systemd_finds_by_name_is_not_left_without_its_keyslot_silently() {
 fn luks1_restored_key_file_with_and_without_key_file() {
     let kf_c = super::key_or_fail("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3");
     let kf_r = super::key_or_fail("/etc/keys/root.key", "cryptdata", "/dev/vdb3");
-    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase"));
-    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase"));
+    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
+    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
     let uuid = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
     let plan = |key: &str, opts: &str, extra: &[&str]| {
@@ -899,7 +899,7 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         assert_eq!(keys, [("cryptdata".to_string(), "passphrase", true)]);
         assert!(!asm.contains("luksAddKey") && !asm.contains(&format!("of={tmp} ")), "{asm}");
         assert!(
-            bt.contains(&format!("# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside --key-file's, unless it opens /dev/vdb3 already\nsh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; ", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase")))),
+            bt.contains(&format!("# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside --key-file's, unless it opens /dev/vdb3 already\nsh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; ", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None)))),
             "{bt}"
         );
         assert!(!bt.contains("luksRemoveKey"), "{bt}");
@@ -1442,7 +1442,8 @@ fn luks_key_file_behind_a_link() {
     // the restored tree doesn't have after all gets no keyslot and a
     // warning once --key-file's key opens the container (as the note for
     // a link the dump found), else fails the step, nothing changed
-    // (keylink's `scripts_under_sh`).
+    // (keylink's `scripts_under_sh`; the plan's own step under sh, with
+    // crypttab's key-slot= too: load's `a_key_file_key_step_under_sh`).
     let (_, problems, _, _, bt) = plan(
         "/etc/keys/root.key",
         "luks",
@@ -1451,7 +1452,7 @@ fn luks_key_file_behind_a_link() {
     );
     assert!(problems.is_empty(), "{problems:?}");
     assert!(
-        bt.contains(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac'\n", super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase")))),
+        bt.contains(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac'\n", super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None)))),
         "{bt}"
     );
 }

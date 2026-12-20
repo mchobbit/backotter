@@ -11269,7 +11269,8 @@ impl Builder<'_> {
             // fails the step before any keyslot changes (keylink::or_fail),
             // as a missing key file always did; with --key-file, one
             // refused with a link on its path gets no keyslot instead, once
-            // --key-file's key opens the container (`Kept::Given`).
+            // --key-file's key opens the container, keyslot N with
+            // crypttab's key-slot=N (`Kept::Given`).
             // A recorded key file is the one the dump tried: a regular
             // file in the restored tree, reached through no link
             // (`--expect` itself).  Anything else gets no key slot, and a
@@ -11391,11 +11392,15 @@ impl Builder<'_> {
                 // did, before any keyslot changes; one behind a link
                 // instead warns and adds none, once --key-file's key opens
                 // it (keylink::Kept::Given), as the plan's note does for a
-                // link the dump found.
+                // link the dump found.  With crypttab's key-slot=N it must
+                // open keyslot N, the only one the restored boot tries: the
+                // format stage, which saw no link, left N free for the key
+                // file and put --key-file's key elsewhere, so the step
+                // fails instead, nothing changed.
                 let step = if recorded {
                     Cmd::new(&["sh", "-c", &keylink::or_warn(t, &k, &open_as, true, &skipped, &add)]).warns()
                 } else {
-                    Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Given(&g), &add)]).warns()
+                    Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Given(&g, pin), &add)]).warns()
                 };
                 out.push(
                     step.why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))

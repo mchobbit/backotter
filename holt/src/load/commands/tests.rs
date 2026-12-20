@@ -14425,6 +14425,127 @@ fn crypttab_key_slot_goes_to_the_key_crypttab_opens_with() {
     }
 }
 
+/// The boot stage's --key-file key step as the plan writes it, run by sh
+/// with a fake bko-holt (`BKO_HOLT`, as exec gives a key step) and
+/// cryptsetup (crate::keylink::or_fail, `Kept::Given`).  Crypttab's key
+/// file refused with no link on its path (3) fails the step, no key
+/// tested, nothing labelled a warning.  Refused with a link (4), it gets
+/// no keyslot and a warning once --key-file's key opens the container;
+/// with crypttab's key-slot=0 only if it opens keyslot 0, the one the
+/// restored boot tries, which the format stage left free for the key file
+/// (`crypttab_key_slot_goes_to_the_key_crypttab_opens_with`): an empty
+/// keyslot 0 fails the step, nothing changed.  Resolved, the key file's
+/// keyslot is added beside --key-file's, in keyslot 0 with key-slot=0.
+#[test]
+fn a_key_file_key_step_under_sh() {
+    let key = Some("/etc/keys/data.key");
+    let d = crate::testutil::TempDir::new("load-key-file-step-sh");
+    let log = d.path().join("log");
+    let bin = fakes(
+        d.path(),
+        &[
+            (
+                "cryptsetup",
+                format!(
+                    "echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*--key-file=/root/pass*) exit \"$OPENS\" ;; *--test-passphrase*) exit 2 ;; esac; exit 0",
+                    log.display()
+                ),
+            ),
+            (
+                "holt",
+                "[ \"$CODE\" = 0 ] && { echo /t/root/k; exit 0; }; o=2; p=; for a; do case $a in --warn) p='warning: ' ;; --why-on-stdout) o=1 ;; esac; done; echo \"${p}bko-holt key-path: /etc/keys/data.key: $WHY\" >&$o; exit \"$CODE\"".into(),
+            ),
+        ],
+    );
+    let holt = format!("{bin}/holt");
+    let step = |opts: &[&str]| {
+        let b = built_from(&data_luks("", key, opts), &["--key-file", "data=/root/pass"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let adds: Vec<&Cmd> = b
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| c.key_step && c.argv.last().is_some_and(|s| s.contains("luksAddKey")))
+            .collect();
+        assert_eq!(adds.len(), 1, "{adds:#?}");
+        assert!(adds[0].warns, "{:?}", adds[0]);
+        adds[0].argv.last().unwrap().clone()
+    };
+    let sh = |script: &str, code: u8, opens: u8| {
+        let _ = std::fs::remove_file(&log);
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .env("BKO_HOLT", &holt)
+            .env("CODE", code.to_string())
+            .env("WHY", if code == 4 { "leads to /gone, dangling" } else { "not in the restored tree" })
+            .env("OPENS", opens.to_string())
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .output()
+            .unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    };
+    for (opts, slot) in [(&["luks"][..], None), (&["luks", "key-slot=0"][..], Some(0))] {
+        let script = step(opts);
+        let tag = format!("{opts:?}");
+        // No link: fails, no key tested, no `warning`.
+        let (code, err, calls) = sh(&script, 3, 0);
+        assert_eq!(code, Some(3), "{tag}: {err}");
+        assert!(
+            err.starts_with("bko-holt key-path: /etc/keys/data.key: not in the restored tree\n")
+                && err.contains("put /etc/keys/data.key back in the restored tree")
+                && !err.contains("warning"),
+            "{tag}: {err}"
+        );
+        assert_eq!(calls, "", "{tag}");
+        // A link, --key-file's key opening it (in keyslot 0 with
+        // key-slot=0): a warning, no keyslot added.
+        let (code, err, calls) = sh(&script, 4, 0);
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        let tested = match slot {
+            Some(n) => format!("cryptsetup open --test-passphrase --key-slot={n} --key-file=/root/pass /dev/vdb2"),
+            None => "cryptsetup open --test-passphrase --key-file=/root/pass /dev/vdb2".into(),
+        };
+        assert!(
+            err.starts_with("warning: bko-holt key-path: /etc/keys/data.key: leads to /gone, dangling\n")
+                && err.contains("warning: data: the restored key file /etc/keys/data.key has a symbolic link on its path"),
+            "{tag}: {err}"
+        );
+        assert_eq!(calls.trim_end(), tested, "{tag}");
+        // ... not opening it (key-slot=0: keyslot 0 empty, exit 1, as the
+        // format stage left it): fails, nothing changed, no `warning`.
+        let (code, err, calls) = sh(&script, 4, if slot.is_some() { 1 } else { 2 });
+        assert_eq!(code, Some(4), "{tag}: {err}");
+        assert!(
+            err.starts_with("bko-holt key-path: /etc/keys/data.key: leads to /gone, dangling\n")
+                && !err.contains("warning")
+                && !calls.contains("luksAddKey"),
+            "{tag}: {err}{calls}"
+        );
+        if slot.is_some() {
+            assert!(
+                err.contains("Nor does --key-file's key open keyslot 0 of /dev/vdb2")
+                    && err.contains("cryptsetup luksAddKey --key-slot=0 --key-file=OLD /dev/vdb2 FILE"),
+                "{err}"
+            );
+        } else {
+            assert!(err.contains("Nor does --key-file's key open /dev/vdb2:"), "{err}");
+        }
+        // Resolved: the key file's keyslot beside --key-file's.
+        let (code, err, calls) = sh(&script, 0, 0);
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        let add = calls.lines().find(|l| l.contains("luksAddKey")).unwrap_or_default();
+        assert!(
+            add.starts_with("cryptsetup luksAddKey --key-file=/root/pass ")
+                && add.ends_with(" /dev/vdb2 /t/root/k")
+                && add.contains("--key-slot=0") == slot.is_some(),
+            "{tag}: {calls}"
+        );
+    }
+}
+
 /// crypto-keyslot-pbkdf-cost: the restored key file's keyslot costs what
 /// the source's did, not what cryptsetup benchmarks on the machine load runs
 /// on (a 3 GiB rescuer gave a 1 GiB machine's key file an argon2 keyslot

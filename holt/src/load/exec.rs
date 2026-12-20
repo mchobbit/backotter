@@ -5786,6 +5786,13 @@ mod tests {
         assert_eq!(code, Some(4), "{err}");
         assert!(err.contains("leads to /run/keys/k") && err.contains("start again from the format stage with --key-file cryptroot=FILE"), "{err}");
         assert_eq!(calls, "", "no cryptsetup at all");
+        // No link on its path (missing): fails the same, saying to put the
+        // file back, never labelled a warning.
+        let missing = fake("holt-missing", "echo 'bko-holt key-path: /etc/keys/root.key: not in the restored tree' >&2; exit 3");
+        let (code, err, calls) = sh(&missing);
+        assert_eq!(code, Some(3), "{err}");
+        assert!(err.contains("not in the restored tree") && err.contains("The temporary key is kept") && err.contains("put /etc/keys/root.key back in the restored tree") && !err.contains("warning"), "{err}");
+        assert_eq!(calls, "", "no cryptsetup at all");
         let resolve = fake("holt-resolves", "echo /mnt/bko-target/root/k");
         let (code, err, calls) = sh(&resolve);
         assert_eq!(code, Some(0), "{err}");

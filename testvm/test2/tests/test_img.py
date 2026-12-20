@@ -2076,6 +2076,32 @@ class BootModes(unittest.TestCase):
                                  capture_output=True, text=True, timeout=60)
             self.assertEqual(bsd.returncode, 2, bsd.stderr)
 
+    def test_splash_modes(self):
+        # docs/design/plymouth.md, "Tests": the entries whose console is the screen (boot-test.py
+        # --screen), Esc in uefi-splash alone, the run from RAM twin's --toram; no swap disk; the
+        # zoo as in any mode; Linux only.
+        modes = {"uefi-splash": ("uefi", ["--screen", "splash", "--esc"]),
+                 "uefi-secureboot-splash": ("uefi-secureboot", ["--screen", "splash"]),
+                 "bios-splash": ("bios", ["--screen", "splash"]),
+                 "uefi-toram-splash": ("uefi", ["--screen", "splash", "--toram"]),
+                 "bios-safe": ("bios", ["--screen", "safe"])}
+        r = self.run_modes(modes=tuple(modes))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        zoo = "zoo: ro-boot-zoo@" in rd(os.path.join(self.out, "boot-modes.txt"))
+        for m, (fw, flags) in modes.items():
+            out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0].split()
+            self.assertEqual(out[1], fw, out)
+            at = out.index("--screen")
+            self.assertEqual(out[at:at + len(flags)], flags, out)
+            self.assertEqual("--esc" in out, m == "uefi-splash", out)
+            self.assertEqual("--toram" in out, m == "uefi-toram-splash", out)
+            self.assertNotIn("--swap-disk", out)
+            self.assertEqual("--zoo" in out, zoo, out)
+        for m in modes:
+            bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "freebsd", self.img, self.out, m],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(bsd.returncode, 2, bsd.stderr)
+
     def test_two_stick_copies_are_held_to_the_ram_gib_when_tmpdir_is_the_ram_dir(self):
         ram = os.path.join(self.t, "ram")
         os.makedirs(ram)
@@ -2159,7 +2185,7 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.here, "img-one.sh"), re.sub(r'(?m)^MODES_linux="[^"]*"', f'MODES_linux="{line}"', self.one))
 
     def test_the_round_tests_the_two_stick_modes(self):
-        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk bios-boot-env"$')
+        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk bios-boot-env uefi-splash uefi-secureboot-splash bios-splash uefi-toram-splash bios-safe"$')
         self.assertRegex(self.one, r'(?m)^MODES_other="bios uefi"$')
 
     def test_two_stick_copies_on_the_current_numbers(self):

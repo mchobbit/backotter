@@ -168,8 +168,13 @@ class CheckScript(unittest.TestCase):
             # No tag is typed, and each check is there once.
             self.assertFalse([l for l in ls if BT.ARCH_LINE.match(l)])
             self.assertEqual(len(names(ls)), len(set(names(ls))))
+        # The splash's theme in the initrd and the root: amd64's alone (plymouth.md, OQ13).
+        for n in ("initrd-plymouth", "plymouth-theme"):
+            self.assertIn(n, names(amd64))
+            self.assertNotIn(n, names(arm64))
         # The rest is the same for both, in the same order.
-        common = lambda ls: [l for l in ls if "firmware-" not in l and "llvm-gone" not in l]
+        common = lambda ls: [l for l in ls if "firmware-" not in l and "llvm-gone" not in l
+                             and not re.match(r"check (initrd-plymouth|plymouth-theme) ", l)]
         self.assertEqual(common(amd64), common(arm64))
         self.assertIn("check modem-firmware-kept 'ls -d /usr/lib/firmware/qcom/sdx61'", arm64)
 
@@ -204,11 +209,25 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
     """A menu of docs/design/boot-menu.md's shape, as make-img.sh writes it (for boot-test.py's
     menu helpers, without a build): the top two (toram bko.lowmem=auto; on a --test image their
     console on the serial line too), Other Options... with Advanced's entries in it.
-    LOWMEM_EVERYWHERE: bko.lowmem=auto on a serial twin too (wrong)."""
+    LOWMEM_EVERYWHERE: bko.lowmem=auto on a serial twin too (wrong).  As make-img.sh writes it
+    since the plymouth branch (docs/design/plymouth.md): $bko_test_args after $bko_media, exported
+    in the head after a comment line; SCREEN and gfxpayload=keep on the entries whose console is the
+    screen (amd64), VGA text under BIOS on the others; the GRUB theme's block (amd64)."""
+    amd64 = serial == "ttyS0"
+    pc_text = 'if [ "$grub_platform" = "pc" ]; then set gfxpayload=text; else set gfxpayload=keep; fi'
+
     def entry(title, eid, args, ind):
-        return (f'{ind}menuentry "{title}" --id {eid} {{\n{ind}    set gfxpayload=keep\n'
+        text = "console=" in args or "nomodeset" in args.split()
+        words = args if text or not amd64 else " ".join(w for w in (args, " ".join(SCREEN)) if w)
+        return (f'{ind}menuentry "{title}" --id {eid} {{\n{ind}    {pc_text if text and amd64 else "set gfxpayload=keep"}\n'
                 f"{ind}    linux  /casper/vmlinuz layerfs-path=x.squashfs hostname=backotter nopersistent $bko_media "
-                f"{args} ---\n{ind}    initrd /casper/initrd\n{ind}}}\n")
+                f"$bko_test_args {words} ---\n{ind}    initrd /casper/initrd\n{ind}}}\n")
+    gfx = ('if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi\n'
+           "set gfxmode=auto\n"
+           'if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then\n'
+           "    if loadfont unicode; then\n        if terminal_output --append gfxterm; then\n"
+           "            terminal_output --remove console\n            set theme=$prefix/themes/bko/theme.txt\n"
+           "            export theme\n        fi\n    fi\nfi\n") if amd64 else ""
 
     def hidden(text):
         return 'if [ -e "($bko_disk,gpt4)/restorable.json" ]; then\n' + text + "fi\n" if hide_restore else text
@@ -217,10 +236,13 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
     default = f'set default="{BT.TEST_DEFAULT}"' if test else 'set default=""'
     harmless = "|".join(p.rsplit(">", 1)[1] for p in BT.HARMLESS)
     lowmem = " bko.lowmem=auto" if lowmem_everywhere else ""
-    return (f"set timeout={timeout or ('3' if test else '-1')}\n{default.ljust(64)}\n"
+    return (f"set timeout={timeout or ('3' if test else '-1')}\n{default.ljust(64)}\n\n"
+            "loadfont unicode\n\n"
+            "# Extra kernel words for every entry: empty in every image; only the QEMU tests set it.\n"
+            "export bko_test_args\n\n"
             "if serial --unit=0 --speed=115200; then terminal_input console serial; terminal_output console serial; fi\n"
             "if [ -f ($bko_disk,gpt3)/backotter/boot.env ]; then\n"
-            "    load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout\n"
+            "    load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout bko_menu\n"
             "fi\n"
             "if regexp --set=1:bko_leaf '^advanced>(bko-rescue|bko-rescue-nomodeset)$' \"$bko_default\"; then\n"
             '    set bko_default="other>$bko_leaf"\n'
@@ -234,6 +256,7 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
             f"if regexp '^other>({harmless})$' \"$bko_default\"; then\n"
             '    set default="$bko_default"\n    set timeout="$bko_timeout"\n'
             + ("    terminal_input console\n" if serial == "ttyS0" else "") + "fi\n"
+            + gfx +
             "# An entry by its id path, for the QEMU tests.\n"
             'if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi\n\n'
             + entry("Restore this PC", "bko-restore-ram", top + "toram bko.lowmem=auto bko.restore", "")
@@ -375,7 +398,7 @@ class BootMenuHarness(unittest.TestCase):
         # The dry run's entry (rescue-tui.md, D14): there, titled so, and bko.dry-run on it alone.
         for bad in (spec_menu().replace("--id bko-rescue-dry-run", "--id x"),
                     spec_menu().replace('"BackOtter rescue (dry run)"', '"Dry run"'),
-                    spec_menu().replace("$bko_media nomodeset ---", "$bko_media nomodeset bko.dry-run ---")):
+                    spec_menu().replace("$bko_media $bko_test_args nomodeset ---", "$bko_media $bko_test_args nomodeset bko.dry-run ---")):
             self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(bad.encode()))["menu-dry-run"])
         # An image from before RT13 (its console's old menu first) has no dry run's entry: not
         # wanted there (D7).  One whose console shows bko-rescue first wants it.
@@ -407,12 +430,8 @@ class BootMenuHarness(unittest.TestCase):
         for bad in ("toram bko.restore ---", "bko.lowmem=auto bko.restore ---", "toram bko.lowmem bko.restore ---"):
             menu = spec_menu().replace("toram bko.lowmem=auto bko.restore ---", bad)
             self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(menu.encode()))["menu-lowmem"], bad)
-        forced = spec_menu().replace('"BackOtter menu (safe graphics)" --id bko-rescue-nomodeset {\n        set gfxpayload=keep\n'
-                                     '        linux  /casper/vmlinuz layerfs-path=x.squashfs hostname=backotter nopersistent '
-                                     '$bko_media nomodeset ---',
-                                     '"BackOtter menu (safe graphics)" --id bko-rescue-nomodeset {\n        set gfxpayload=keep\n'
-                                     '        linux  /casper/vmlinuz layerfs-path=x.squashfs hostname=backotter nopersistent '
-                                     '$bko_media nomodeset bko.lowmem ---')
+        forced = spec_menu().replace('hostname=backotter nopersistent $bko_media $bko_test_args nomodeset ---',
+                                     'hostname=backotter nopersistent $bko_media $bko_test_args nomodeset bko.lowmem ---')
         self.assertNotEqual(forced, spec_menu())
         self.assertEqual(dict((n, (ok, d)) for n, ok, d in BT.menu_shape_checks(forced.encode()))["menu-lowmem"][1],
                          "automatic low-RAM entries bko-restore-ram, bko-backup-ram: toram bko.lowmem=auto; on no "
@@ -701,6 +720,324 @@ class BootMenuHarness(unittest.TestCase):
                 mock.patch.object(BT, "run", return_value=True) as run:
             self.assertEqual(BT.main(), 0)
         self.assertEqual(run.call_args.kwargs["zoo"], "/z")
+
+
+def ppm(w, h, fill, boxes=()):
+    """A P6 PPM W x H of colour FILL, with BOXES ((x0, y0, x1, y1, colour)) drawn over it."""
+    px = bytearray(bytes(fill) * (w * h))
+    for x0, y0, x1, y1, c in boxes:
+        for y in range(y0, y1):
+            px[(y * w + x0) * 3:(y * w + x1) * 3] = bytes(c) * (x1 - x0)
+    return b"P6\n%d %d\n255\n" % (w, h) + bytes(px)
+
+
+def png_pixels(path):
+    """An 8-bit RGB PNG with no filter (write_png's), decoded: width, height, RGB bytes."""
+    import struct
+    import zlib
+    with open(path, "rb") as f:
+        data = f.read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    at, idat = 8, b""
+    w = h = 0
+    while at < len(data):
+        n, kind = struct.unpack(">I4s", data[at:at + 8])
+        body = data[at + 8:at + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, colour = struct.unpack(">IIBB", body[:10])
+            assert (depth, colour) == (8, 2)
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + n
+    rows = zlib.decompress(idat)
+    return w, h, b"".join(rows[y * (w * 3 + 1) + 1:(y + 1) * (w * 3 + 1)] for y in range(h))
+
+
+class SplashHarness(unittest.TestCase):
+    """boot-test.py --screen (docs/design/plymouth.md, "Tests"): the screen transport in the menu's
+    $bko_test_args, the screendumps and what they show, the guest's screen checks, the host's."""
+    GRUB = [(0, 0, 160, 100, BT.THEME_RGB), (60, 4, 100, 18, BT.LOGO_RGB), (50, 30, 110, 34, BT.LOGO_RGB)]
+    SPLASH = [(0, 0, 160, 100, BT.THEME_RGB), (60, 36, 100, 48, BT.LOGO_RGB), (76, 66, 84, 70, (255, 255, 255))]
+    TEXT = [(0, 0, 160, 100, (0, 0, 0))] + [(2, y, 120, y + 3, (200, 200, 200)) for y in range(2, 98, 6)]
+
+    def write_img(self, text, at=(4096, 70000)):
+        tmp = tempfile.mkdtemp(prefix="pl8-img-")
+        self.addCleanup(shutil.rmtree, tmp)
+        img = os.path.join(tmp, "i.img")
+        b = bytearray(128 << 10)
+        for a in at:
+            b[a:a + len(text)] = text
+        with open(img, "wb") as f:
+            f.write(b)
+        return img, tmp
+
+    def test_test_args_patches(self):
+        text = spec_menu().encode()
+        img, tmp = self.write_img(text)
+        comment = b"# Extra kernel words for every entry: empty in every image; only the QEMU tests set it."
+        at = text.index(comment)
+        got = BT.test_args_patches(img, tmp, BT.TRANSPORT_ARGS, text)
+        new = f'set bko_test_args="{BT.TRANSPORT_ARGS}"'.encode().ljust(len(comment))
+        self.assertEqual(got, [(4096 + at, new), (70000 + at, new)])
+        patched = text[:at] + new + text[at + len(comment):]
+        self.assertEqual(len(patched), len(text))
+        head = head_lines(patched.decode())
+        n = head.index(new.decode())
+        self.assertEqual(head[n + 1], "export bko_test_args")
+        # With the default patched too (the same menu, another line): both land, the rest is kept.
+        both = dict(BT.default_patches(img, tmp, BT.SCREEN_ENTRY["splash"], text) + got)
+        self.assertEqual(len(both), 4)
+        # A by-hand mode's words after the transport's, while they fit (67 bytes of words here).
+        self.assertEqual(len(BT.test_args_patches(img, tmp, BT.TRANSPORT_ARGS + " emergency", text)[0][1]), len(comment))
+        with self.assertRaisesRegex(RuntimeError, "too short"):
+            BT.test_args_patches(img, tmp, BT.TRANSPORT_ARGS + " systemd.unit=emergency.target", text)
+        for bad in ('a"b', "a$b", "a\nb"):
+            with self.assertRaises(ValueError):
+                BT.test_args_patches(img, tmp, bad, text)
+        # A menu from before the plymouth branch: no export; one whose line before it is no comment.
+        old = text.replace(b"export bko_test_args\n", b"")
+        img2, tmp2 = self.write_img(old)
+        with self.assertRaisesRegex(RuntimeError, "exports no bko_test_args"):
+            BT.test_args_patches(img2, tmp2, BT.TRANSPORT_ARGS, old)
+        bare = text.replace(comment + b"\n", b"loadfont unicode\n")
+        img3, tmp3 = self.write_img(bare)
+        with self.assertRaisesRegex(RuntimeError, "no comment"):
+            BT.test_args_patches(img3, tmp3, BT.TRANSPORT_ARGS, bare)
+
+    def test_sector_runs_keep_every_patch(self):
+        # The default's field and bko_test_args's line share a sector of the menu: both land (the
+        # first PL8 run on Chopin booted the serial entry, its default put back by the second write).
+        tmp = tempfile.mkdtemp(prefix="pl8-sec-")
+        self.addCleanup(shutil.rmtree, tmp)
+        img = os.path.join(tmp, "i.img")
+        base = bytes(range(256)) * 16
+        with open(img, "wb") as f:
+            f.write(base)
+        runs = BT.sector_runs(img, [(530, b"AAAA"), (900, b"BB"), (1020, b"CCCCCCCC"), (3000, b"D")])
+        self.assertEqual([(o, len(d)) for o, d in runs], [(512, 1024), (2560, 512)])
+        want = bytearray(base)
+        for off, data in ((530, b"AAAA"), (900, b"BB"), (1020, b"CCCCCCCC"), (3000, b"D")):
+            want[off:off + len(data)] = data
+        for off, data in runs:
+            self.assertEqual(data, bytes(want[off:off + len(data)]))
+
+    def test_make_img_leaves_room_for_the_transport(self):
+        # make-img.sh's head: the comment right before "export bko_test_args" holds the transport and a
+        # by-hand mode's word (boot-modes.sh: 67 bytes of words), and nothing sets it.
+        with open(MAKE_IMG, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        n = lines.index("export bko_test_args")
+        self.assertTrue(lines[n - 1].startswith("# "), lines[n - 1])
+        self.assertGreaterEqual(len(lines[n - 1]), len(f'set bko_test_args="{BT.TRANSPORT_ARGS} emergency"'))
+        self.assertEqual(len(lines[n - 1]) - len('set bko_test_args=""'), 67)
+
+    def test_frame_kind(self):
+        for boxes, kind in ((self.GRUB, "grub"), (self.SPLASH, "splash"), (self.TEXT, "text"),
+                            ([(0, 0, 160, 100, (0, 0, 0))], "black"), ([(0, 0, 160, 100, (0, 0, 170))], "other")):
+            data = ppm(160, 100, (9, 9, 9), boxes)
+            w, h, px = 160, 100, data[len(b"P6\n160 100\n255\n"):]
+            with self.subTest(kind=kind):
+                self.assertEqual(BT.frame_kind(w, h, px)["kind"], kind)
+        # The toram bar (accent at .66) is no GRUB: the logo's band only counts at the top.
+        bar = self.SPLASH + [(40, 64, 120, 66, BT.LOGO_RGB)]
+        self.assertEqual(BT.frame_kind(160, 100, ppm(160, 100, (0, 0, 0), bar)[15:])["kind"], "splash")
+
+    def test_ppm_and_png(self):
+        tmp = tempfile.mkdtemp(prefix="pl8-png-")
+        self.addCleanup(shutil.rmtree, tmp)
+        p = os.path.join(tmp, "f.ppm")
+        with open(p, "wb") as f:
+            f.write(ppm(31, 7, (1, 2, 3), [(3, 1, 9, 5, (250, 128, 0))]))
+        w, h, px = BT.read_ppm(p)
+        self.assertEqual((w, h, len(px)), (31, 7, 31 * 7 * 3))
+        BT.write_png(os.path.join(tmp, "f.png"), w, h, px)
+        self.assertEqual(png_pixels(os.path.join(tmp, "f.png")), (w, h, px))
+        self.assertFalse(os.path.exists(os.path.join(tmp, "f.png.part")))
+        with open(p, "wb") as f:
+            f.write(b"P6\n31 7\n255\n" + b"\0" * 10)
+        with self.assertRaises(ValueError):
+            BT.read_ppm(p)
+
+    def test_screens(self):
+        # The thread's screendumps (QMP mocked: each writes the next frame), a PNG on each change of
+        # kind and for each named frame, Esc once the splash has been up ESC_AFTER_S.
+        tmp = tempfile.mkdtemp(prefix="pl8-screens-")
+        self.addCleanup(shutil.rmtree, tmp)
+        out = os.path.join(tmp, "boot-uefi-splash.screens")
+        os.makedirs(out)
+        with open(os.path.join(out, "old.png"), "w") as f:
+            f.write("x")
+        seq = [ppm(160, 100, (0, 0, 0))] + [ppm(160, 100, (0, 0, 0), self.GRUB)] * 2 + \
+              [ppm(160, 100, (0, 0, 0), self.SPLASH)] * 4
+        state = {"n": 0, "esc": 0, "keys": []}
+
+        def qmp(sock, command, arguments=None, timeout=30):
+            if command == "send-key":
+                state["keys"].append(arguments["keys"][0]["data"])
+                state["esc"] += 1
+                return {}
+            self.assertEqual(command, "screendump")
+            if state["esc"] == 1:
+                frame = ppm(160, 100, (0, 0, 0), self.TEXT)
+            else:
+                frame = seq[min(state["n"], len(seq) - 1)]
+                state["n"] += 1
+            with open(arguments["filename"], "wb") as f:
+                f.write(frame)
+            return {}
+        with mock.patch.object(BT, "qmp", qmp), mock.patch.object(BT, "SCREEN_STEP", 0.01), \
+                mock.patch.object(BT, "ESC_AFTER_S", 0.02), mock.patch.object(BT, "ESC_SETTLE_S", 0.01):
+            s = BT.Screens(os.path.join(tmp, "q"), tmp, out, BT.time.monotonic(), esc=True)
+            for _ in range(500):
+                if "esc-back" in s.esc_frames:
+                    break
+                BT.time.sleep(0.01)
+            s.pause()
+            grub = s.shoot("grub")
+            s.stop()
+        self.assertFalse(os.path.exists(os.path.join(out, "old.png")))
+        self.assertEqual(state["keys"], ["esc", "esc"])
+        self.assertEqual((s.esc_frames["esc"]["kind"], s.esc_frames["esc-back"]["kind"]), ("text", "splash"))
+        self.assertEqual(grub["tag"], "grub")
+        kinds = [f["kind"] for f in s.frames]
+        self.assertEqual(kinds[:4], ["black", "grub", "grub", "splash"])
+        kept = sorted(f for f in os.listdir(out) if f.endswith(".png"))
+        self.assertEqual([f.split("-", 2)[2] for f in kept][:3], ["black.png", "grub.png", "splash.png"])
+        self.assertIn("text-esc.png", [f.split("-", 2)[2] for f in kept])
+        self.assertIn("splash-esc-back.png", [f.split("-", 2)[2] for f in kept])
+        self.assertEqual(kept[-1].split("-", 2)[2], "splash-grub.png")
+        self.assertEqual([f["png"] != "" for f in s.frames],
+                         [i == 0 or s.frames[i]["tag"] != "" or s.frames[i]["kind"] != s.frames[i - 1]["kind"]
+                          for i in range(len(s.frames))])
+        self.assertEqual(len(kept), sum(1 for f in s.frames if f["png"]))
+        for f in kept:
+            self.assertEqual(png_pixels(os.path.join(out, f))[:2], (160, 100))
+        listed = rd_lines(os.path.join(out, "frames.txt"))
+        self.assertEqual(len(listed), len(s.frames))
+        checks = dict((n, (ok, d)) for n, ok, d in BT.screen_checks(s, "splash", s.now() + 1, 0.5, True))
+        self.assertTrue(all(ok for ok, _ in checks.values()), checks)
+        self.assertEqual(list(checks), ["grub-theme", "splash-shown", "splash-esc"])
+        self.assertIn("a second Esc: splash", checks["splash-esc"][1])
+        self.assertFalse(BT.screen_checks(s, "safe", s.now() + 1, None, False)[0][1])
+
+    def test_screen_checks(self):
+        class S:
+            frames, esc_frames, esc_error = [], {}, ""
+            kinds = BT.Screens.kinds
+        s = S()
+        f = lambda t, kind, bg=0.0, tag="": {"t": t, "kind": kind, "bg": bg, "tag": tag, "png": f"{t}.png"}
+        s.frames = [f(1, "black"), f(4, "grub", 0.97, "grub"), f(9, "splash", 0.98), f(23, "splash", 0.98),
+                    f(26, "black"), f(40, "splash", 0.98)]
+        got = dict((n, (ok, d)) for n, ok, d in BT.screen_checks(s, "splash", 30.0, 4.0, False))
+        self.assertEqual(list(got), ["grub-theme", "splash-shown"])
+        self.assertTrue(got["grub-theme"][0])
+        self.assertIn("the splash from 9.0 to 23.0 s", got["splash-shown"][1])
+        self.assertIn("at 30.0 s", got["splash-shown"][1])
+        # Esc asked for and never sent; sent, and the splash stayed (fails); safe graphics.
+        got = dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))
+        self.assertFalse(got["splash-esc"])
+        s.esc_frames = {"esc": dict(f(12, "splash", 0.98), sent=10.5)}
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
+        s.esc_frames = {"esc": dict(f(12, "text", 0.0), sent=10.5)}
+        self.assertTrue(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
+        self.assertFalse(BT.screen_checks(s, "safe", 30.0, 4.0, False)[0][1])
+        self.assertTrue(BT.screen_checks(s, "safe", 8.0, 4.0, False)[0][1])
+        # Neither GRUB's theme nor the splash before the console.
+        s.frames = [f(1, "black"), f(30, "other")]
+        got = dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, None, False))
+        self.assertEqual(got, {"grub-theme": False, "splash-shown": False})
+
+    def test_splash_shutdown(self):
+        class S:
+            def __init__(self, frames):
+                self.frames, self.t, self.steps = frames, 50.0, []
+            kinds = BT.Screens.kinds
+            def now(self):
+                return self.t
+            def resume(self, step):
+                self.steps.append(step)
+            def stop(self):
+                self.t = 53.0
+        con, proc = mock.Mock(), mock.Mock()
+        s = S([{"t": 51.0, "kind": "splash", "png": "x.png"}])
+        name, ok, detail = BT.splash_shutdown(con, proc, s, "linux")
+        con.send.assert_called_once_with("poweroff\n")
+        proc.wait.assert_called_once_with(timeout=BT.SHUTDOWN_WAIT_S)
+        self.assertEqual((name, ok, s.steps), ("splash-shutdown", True, [BT.SHUTDOWN_STEP]))
+        self.assertIn("the shutdown splash at 51.0 s", detail)
+        proc.wait.side_effect = BT.subprocess.TimeoutExpired("q", 90)
+        self.assertFalse(BT.splash_shutdown(con, proc, S([{"t": 51.0, "kind": "splash", "png": ""}]), "linux")[1])
+        proc.wait.side_effect = None
+        self.assertFalse(BT.splash_shutdown(con, proc, S([{"t": 49.0, "kind": "splash", "png": ""}]), "linux")[1])
+
+    def test_serial_stream(self):
+        grub = b"Restore this PC\r\n The highlighted entry will be executed automatically in 3s.\r\n"
+        ok = grub + b"[    0.000000] Linux version 7.3\r\nChoose [1-6]: "
+        self.assertTrue(BT.serial_stream_check(ok)[1])
+        self.assertFalse(BT.serial_stream_check(grub + b"Choose [1-6]: ")[1])
+        self.assertFalse(BT.serial_stream_check(b"Restore this PC\r\n[    0.0] Linux version 7.3\r\nChoose [1-6]: ")[1])
+
+    def test_the_screen_checks(self):
+        names = lambda s: [l.split()[1] for l in s.splitlines() if l.startswith("check ")]
+        base = names(BT.check_script("linux", "usb"))
+        self.assertIn("serial-plain", base)
+        for screen, ram, fw, want in (
+                ("splash", None, "uefi", ["splash-boot", "splash-quit", "console-font"]),
+                ("splash", None, "uefi-secureboot", ["splash-boot", "splash-quit", "console-font"]),
+                ("splash", None, "bios", ["splash-boot", "splash-quit", "console-font", "bios-simpledrm"]),
+                ("splash", "toram", "uefi", ["splash-boot", "splash-quit", "console-font", "toram-progress"]),
+                ("safe", None, "bios", ["safe-plain", "safe-vgacon"]),
+                ("safe", None, "uefi", ["safe-plain"])):
+            with self.subTest(screen=screen, ram=ram, fw=fw):
+                text = BT.check_script("linux", "usb", ram=ram, screen=screen, firmware=fw)
+                got = names(text)
+                plain = names(BT.check_script("linux", "usb", ram=ram))
+                drops = BT.SCREEN_DROPS[screen]
+                self.assertEqual(got, [n for n in plain if n not in drops] + want)
+                self.assertFalse([l for l in text.splitlines() if BT.SCREEN_TAG.match(l)])
+                self.assertFalse([l for l in text.splitlines() if l.startswith("#") and "[splash" in l])
+        self.assertNotIn("serial-plain", names(BT.check_script("linux", "usb", screen="splash", firmware="uefi")))
+        self.assertIn("serial-plain", names(BT.check_script("linux", "usb", screen="safe", firmware="bios")))
+        # The run from RAM twin's checks leave out what reads the stick's /cdrom, the theme in the
+        # initrd's archive among them.
+        self.assertNotIn("initrd-plymouth", names(BT.check_script("linux", "usb", ram="toram", screen="splash",
+                                                                   firmware="uefi")))
+        # Every tagged line is one check of three shell words, typed one at a time (the tty's 4 KB).
+        import shlex
+        with open(os.path.join(STICK, "linux", "screen-checks.sh"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("#") or not line.strip():
+                    continue
+                t = BT.SCREEN_TAG.match(line)
+                self.assertTrue(t, line[:60])
+                self.assertEqual(len(shlex.split(line[t.end():])), 3, line[:60])
+                self.assertLess(len(line), 3000)
+
+    def test_main_takes_the_screen(self):
+        for argv, want in ((["uefi", "--screen", "splash", "--esc"], ("splash", True, None, None)),
+                           (["uefi", "--screen", "splash", "--toram"], ("splash", False, None, "toram")),
+                           (["bios", "--screen", "safe", "--zoo", "/z"], ("safe", False, None, None)),
+                           (["uefi", "--screen", "splash", "--test-args", "emergency"], ("splash", False, "emergency", None))):
+            with mock.patch.object(sys, "argv", ["boot-test.py", "i.img"] + argv + ["--arch", "amd64"]), \
+                    mock.patch.object(BT, "run", return_value=True) as run:
+                self.assertEqual(BT.main(), 0, argv)
+            kw = run.call_args.kwargs
+            self.assertEqual((kw["screen"], kw["esc"], kw["test_args"], kw["ram"]), want, argv)
+        for argv in (["uefi", "--esc"], ["uefi", "--test-args", "x"], ["uefi", "--screen", "safe", "--toram"],
+                     ["uefi", "--screen", "splash", "--boot-env"], ["uefi", "--screen", "splash", "--low-memory"],
+                     ["uefi", "--screen", "splash", "--media", "cdrom"], ["uefi", "--screen", "splash", "--arch", "arm64"],
+                     ["uefi", "--screen", "splash", "--default-restore", "2048"], ["uefi", "--screen", "nope"]):
+            arch = [] if "--arch" in argv else ["--arch", "amd64"]
+            with mock.patch.object(sys, "argv", ["boot-test.py", "i.img"] + argv + arch), \
+                    mock.patch.object(BT, "run") as run, mock.patch("sys.stderr"), self.assertRaises(SystemExit) as e:
+                BT.main()
+            self.assertEqual(e.exception.code, 2, argv)
+            run.assert_not_called()
+
+
+def rd_lines(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().splitlines()
 
 
 class RepoDisk(unittest.TestCase):
@@ -1556,6 +1893,10 @@ class MakeImgMenu(unittest.TestCase):
             self.assertEqual(gfx, [], head)
         self.assertIn("export bko_test_args", stripped)
         self.assertNotIn("set bko_test_args", text)
+        # The screen transport's room (boot-test.py's test_args_patches: the comment before the export).
+        whole = grub.splitlines()
+        before = whole[whole.index("export bko_test_args") - 1]
+        self.assertTrue(before.startswith("#") and len(before) >= len(f'set bko_test_args="{BT.TRANSPORT_ARGS}"'), before)
         # Every entry: $bko_test_args after $bko_media; gfxpayload kept on entries whose
         # console is the screen, and on the others VGA text under BIOS (amd64; arm64 keeps).
         pc_text = 'if [ "$grub_platform" = "pc" ]; then set gfxpayload=text; else set gfxpayload=keep; fi'

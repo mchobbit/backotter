@@ -40,6 +40,12 @@ check zfs-no-autoimport 'for u in zfs-import-cache zfs-import-scan zfs-mount; do
 check ro-boot-units-masked 'n=0; for u in e2scrub_reap.service e2scrub_all.timer fstrim.timer xfs_scrub_all.timer systemd-pstore.service systemd-hibernate-clear.service; do s=$(systemctl is-enabled $u 2>/dev/null); test "$s" = masked || { echo "$u: ${s:-unknown}"; exit 1; }; n=$((n + 1)); done; echo "$n masked"'
 check ro-boot-udev-masked 'for r in 64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules; do f=/etc/udev/rules.d/$r; test -f $f || { echo "$f missing"; exit 1; }; ! grep -Eqv "^[[:space:]]*(#|\$)" $f || { echo "$f has rules"; exit 1; }; if udevadm cat --help >/dev/null 2>&1; then udevadm cat $r 2>/dev/null | grep -qx "# $f" || { echo "udevadm cat $r: not $f"; exit 1; }; v="udevadm cat shows /etc"; else v="no udevadm cat, file test only"; fi; done; echo "3 empty, $v"'
 check ro-boot-initrd 'n=$(grep -acF "[ \"\${1}\" = iso9660 ]" /cdrom/casper/initrd); echo "patched is_supported_fs ${n:-0} time(s)"; test "$n" = 1'
+# The splash's theme (docs/design/plymouth.md, "Where everything goes"): in the initrd's
+# appended archive (uncompressed, so grep finds its name; two-step.so, label-pango.so and
+# plymouthd in the slim's compressed part are make-img.sh's build-time checks), and in the
+# root for the shutdown splash and mode changes.  amd64: arm64 has no splash yet (OQ13).
+[amd64] check initrd-plymouth 'n=$(grep -acF "usr/share/plymouth/themes/bko/bko.plymouth" /cdrom/casper/initrd); echo "the theme in the appended archive of the initrd: ${n:-0} time(s)"; test "${n:-0}" -ge 1'
+[amd64] check plymouth-theme 'cd /usr/share/plymouth/themes/bko && ls bko.plymouth lock.png entry.png bullet.png throbber-0001.png | tr "\n" " " && grep -qx "ModuleName=two-step" bko.plymouth'
 # Each build's own casper UUID (docs/design/ro-boot.md, "Two sticks"): the
 # medium's and the initrd's are the marker's image_id.
 check casper-identity 'i=$(python3 -c "import json; print(json.load(open(\"/cdrom/.disk/backotter.json\"))[\"image_id\"])"); c=$(cat /cdrom/.disk/casper-uuid*); n=$(grep -acF "$i" /cdrom/casper/initrd); echo "image $i, .disk/casper-uuid* $c, in the initrd $n time(s)"; test "$c" = "$i" && test "$n" = 1'
@@ -81,5 +87,9 @@ check sshd-off-at-boot '! systemctl is-active -q ssh.service && ! systemctl is-a
 check remote-access '/usr/lib/backotter/remote-access >/run/ra.out 2>&1 || { tail -n 3 /run/ra.out; exit 1; }; pw=$(sed -n "s/^Password: //p" /run/backotter/remote-access); printf "#!/bin/sh\necho %s\n" "$pw" >/root/.askpass; chmod 700 /root/.askpass; who=$(SSH_ASKPASS=/root/.askpass SSH_ASKPASS_REQUIRE=force setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null backotter@127.0.0.1 whoami </dev/null 2>/run/ssh.err); rm -f /root/.askpass; if test "$who" = backotter; then echo "password login over SSH works"; else tail -n 3 /run/ssh.err; journalctl -u ssh -n 4 --no-pager -o cat; exit 1; fi'
 check root-ssh-refused '! SSH_ASKPASS=/bin/false SSH_ASKPASS_REQUIRE=force setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o NumberOfPasswordPrompts=1 root@127.0.0.1 true </dev/null 2>/dev/null'
 check failed-units 'n=$(systemctl --failed --no-legend | wc -l); systemctl --failed --no-legend | cut -c1-60; test $n -eq 0'
+# A boot with no splash stays plain (docs/design/plymouth.md, "Kernel line per entry"): no
+# splash on the command line, and plymouth-start.service skipped by its condition (or not
+# there: an image from before the plymouth slim).  boot-test.py --screen splash leaves it out.
+check serial-plain 'case " $(cat /proc/cmdline) " in *" splash "*) echo "splash on the command line"; exit 1 ;; esac; l=$(systemctl show -P LoadState plymouth-start.service); r=$(systemctl show -P ConditionResult plymouth-start.service); s=$(systemctl show -P ActiveState plymouth-start.service); echo "no splash; plymouth-start.service $l, $s, condition $r"; test "$s" = inactive && { test "$l" = not-found || test "$r" = no; }'
 check marker 'cd /cdrom && grep "  ./.disk/backotter.json$" md5sum.txt | md5sum -c --quiet && python3 -c "import json; m = json.load(open(\".disk/backotter.json\")); print(m[\"image_id\"], m[\"platform\"], m[\"base\"][\"os\"], m[\"base\"][\"release\"], \"zfs\", m[\"zfs\"][\"version\"], len(m[\"zfs\"][\"features\"]), \"features\")"'
 check memory 'free -m | awk "/Mem:/{print \$3 \" MB used of \" \$2}"'

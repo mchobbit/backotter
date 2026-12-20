@@ -43,6 +43,7 @@ linux	stick/linux/toram-pulled-checks.sh	tests
 linux	stick/linux/ramcopy-checks.sh	tests
 linux	stick/linux/toram-repo-checks.sh	tests
 linux	stick/linux/replug-checks.sh	tests
+linux	stick/linux/screen-checks.sh	tests
 freebsd	stick/freebsd/checks.sh	tests
 freebsd	stick/freebsd/config-checks.sh	tests
 freebsd	stick/freebsd/manifest.sh	tests

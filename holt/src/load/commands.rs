@@ -11452,7 +11452,7 @@ impl Builder<'_> {
                 let script = if recorded {
                     format!("{}; {remove}", keylink::or_warn(t, &k, &open_as, true, &skipped, &add))
                 } else {
-                    keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::TempOr(beside), &format!("{add}; {remove}"))
+                    keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::TempOr(beside, pin), &format!("{add}; {remove}"))
                 };
                 let step = Cmd::new(&["sh", "-c", &script])
                     .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
@@ -11468,7 +11468,7 @@ impl Builder<'_> {
             // second then never runs, and the temporary key stays.
             let (r, x, u) = (keylink::VAR, shell_quote(&tmp), shell_quote(&under));
             out.push(
-                Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Temp, &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}")))])
+                Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Temp(pin), &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}")))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );

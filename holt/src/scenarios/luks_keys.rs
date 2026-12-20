@@ -578,7 +578,7 @@ fn luks1_grub_cryptodisk_boot_inside_needs_a_passphrase() {
     assert!(digest < at && at < open, "{asm}");
     assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
     assert!(
-        bt.contains(&format!("sh -c '{}{}'\n", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::TempOr("the passphrase GRUB asks for")), fallback(&tmp, "/dev/vdb3"))),
+        bt.contains(&format!("sh -c '{}{}'\n", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::TempOr("the passphrase GRUB asks for", None)), fallback(&tmp, "/dev/vdb3"))),
         "{bt}"
     );
     assert!(!bt.contains(&replaced), "{bt}");
@@ -845,7 +845,7 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
     assert!(ask < open, "{asm}");
     assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
     let add = format!(
-        "# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside the new passphrase (unless it opens /dev/vdb3 already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)\nsh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb3 \"$k\"; else cryptsetup luksAddKey /dev/vdb3 \"$k\"; fi || exit ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac; [ ! -e {tmp} ] || {{ cryptsetup open --test-passphrase --key-file={tmp} /dev/vdb3 2>/dev/null; s=$?; case $s in 0) cryptsetup luksRemoveKey /dev/vdb3 {tmp} ;; 2) : ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac; }}'\n", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::TempOr("the new passphrase"))
+        "# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside the new passphrase (unless it opens /dev/vdb3 already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)\nsh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb3 \"$k\"; else cryptsetup luksAddKey /dev/vdb3 \"$k\"; fi || exit ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac; [ ! -e {tmp} ] || {{ cryptsetup open --test-passphrase --key-file={tmp} /dev/vdb3 2>/dev/null; s=$?; case $s in 0) cryptsetup luksRemoveKey /dev/vdb3 {tmp} ;; 2) : ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac; }}'\n", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::TempOr("the new passphrase", None))
     );
     let at = bt.find(&add).expect(&bt);
     assert_eq!(bt.matches("luksAddKey --key-file=").count(), 1, "{bt}");

@@ -259,7 +259,7 @@ fn peppermint_guest() {
     assert_eq!(keys, vec![(open_as(), "passphrase")]);
     let bt = plan_text_of(b.stage(Stage::Boot));
     let add = bt
-        .find(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb2 2>/dev/null;", super::key_or_fail_kept("/crypto_keyfile.bin", &open_as(), "/dev/vdb2", crate::keylink::Kept::TempOr("the passphrase GRUB asks for"))))
+        .find(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb2 2>/dev/null;", super::key_or_fail_kept("/crypto_keyfile.bin", &open_as(), "/dev/vdb2", crate::keylink::Kept::TempOr("the passphrase GRUB asks for", None))))
         .expect(&bt);
     // No swap, so no resume= to keep: plain update-initramfs.
     let i = bt

@@ -1854,11 +1854,17 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   had it; for a link, its text says to start again from the format stage
   with `--key-file NAME=FILE` (and the same at the boot stage) otherwise,
   since a `--key-file` given to the boot stage alone can't add a keyslot
-  to a container the temporary key made.  With `--key-file` a key file
+  to a container the temporary key made.  With crypttab's `key-slot=N` it
+  says instead to put a key in keyslot N by hand (`luksAddKey
+  --key-slot=N`, with the temporary key) and run the boot stage again with
+  `--key-file NAME=FILE`: a format stage that sees no link leaves keyslot
+  N free for the key file again.  With `--key-file` a key file
   with no link on its path fails the step the same way, as a missing key
   file always failed it; one refused with a link gets no keyslot and a
-  `warning:` once `--key-file`'s key is shown to open the container (as
-  the plan's note for a link the dump found), else fails, nothing changed.
+  `warning:` once `--key-file`'s key is shown to open the container (with
+  crypttab's `key-slot=N`, to open keyslot N, the only one the restored
+  boot tries), as the plan's note for a link the dump found, else fails,
+  nothing changed.
   A recorded key file crypttab doesn't name warns and adds none, with
   `--key-file` or without (another keyslot opens it: `--key-file`'s, or
   the new passphrase asked for beside the temporary key).  The dump records where a crypttab key file behind a

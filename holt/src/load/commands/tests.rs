@@ -14447,7 +14447,7 @@ fn a_key_file_key_step_under_sh() {
             (
                 "cryptsetup",
                 format!(
-                    "echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*--key-file=/root/pass*) exit \"$OPENS\" ;; *--test-passphrase*) exit 2 ;; esac; exit 0",
+                    "echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*--key-slot=*--key-file=/root/pass*) exit \"${{OPENS#*:}}\" ;; *--test-passphrase*--key-file=/root/pass*) exit \"${{OPENS%%:*}}\" ;; *--test-passphrase*) exit 2 ;; esac; exit 0",
                     log.display()
                 ),
             ),
@@ -14470,14 +14470,16 @@ fn a_key_file_key_step_under_sh() {
         assert!(adds[0].warns, "{:?}", adds[0]);
         adds[0].argv.last().unwrap().clone()
     };
-    let sh = |script: &str, code: u8, opens: u8| {
+    // OPENS: --key-file's test exits it, or, OPENS being A:B, A, and B
+    // when one keyslot alone is asked.
+    let sh = |script: &str, code: u8, opens: &str| {
         let _ = std::fs::remove_file(&log);
         let o = std::process::Command::new("/bin/sh")
             .args(["-c", script])
             .env("BKO_HOLT", &holt)
             .env("CODE", code.to_string())
             .env("WHY", if code == 4 { "leads to /gone, dangling" } else { "not in the restored tree" })
-            .env("OPENS", opens.to_string())
+            .env("OPENS", opens)
             .env("PATH", format!("{bin}:/usr/bin:/bin"))
             .output()
             .unwrap();
@@ -14491,7 +14493,7 @@ fn a_key_file_key_step_under_sh() {
         let script = step(opts);
         let tag = format!("{opts:?}");
         // No link: fails, no key tested, no `warning`.
-        let (code, err, calls) = sh(&script, 3, 0);
+        let (code, err, calls) = sh(&script, 3, "0");
         assert_eq!(code, Some(3), "{tag}: {err}");
         assert!(
             err.starts_with("bko-holt key-path: /etc/keys/data.key: not in the restored tree\n")
@@ -14502,10 +14504,11 @@ fn a_key_file_key_step_under_sh() {
         assert_eq!(calls, "", "{tag}");
         // A link, --key-file's key opening it (in keyslot 0 with
         // key-slot=0): a warning, no keyslot added.
-        let (code, err, calls) = sh(&script, 4, 0);
+        let (code, err, calls) = sh(&script, 4, "0");
         assert_eq!(code, Some(0), "{tag}: {err}");
         let tested = match slot {
-            Some(n) => format!("cryptsetup open --test-passphrase --key-slot={n} --key-file=/root/pass /dev/vdb2"),
+            // Any keyslot first, then keyslot N alone.
+            Some(n) => format!("cryptsetup open --test-passphrase --key-file=/root/pass /dev/vdb2\ncryptsetup open --test-passphrase --key-slot={n} --key-file=/root/pass /dev/vdb2"),
             None => "cryptsetup open --test-passphrase --key-file=/root/pass /dev/vdb2".into(),
         };
         assert!(
@@ -14514,9 +14517,10 @@ fn a_key_file_key_step_under_sh() {
             "{tag}: {err}"
         );
         assert_eq!(calls.trim_end(), tested, "{tag}");
-        // ... not opening it (key-slot=0: keyslot 0 empty, exit 1, as the
-        // format stage left it): fails, nothing changed, no `warning`.
-        let (code, err, calls) = sh(&script, 4, if slot.is_some() { 1 } else { 2 });
+        // ... not opening it (key-slot=0: it opens another keyslot, and
+        // keyslot 0 is empty, exit 1, as the format stage left it): fails,
+        // nothing changed, no `warning`.
+        let (code, err, calls) = sh(&script, 4, if slot.is_some() { "0:1" } else { "2" });
         assert_eq!(code, Some(4), "{tag}: {err}");
         assert!(
             err.starts_with("bko-holt key-path: /etc/keys/data.key: leads to /gone, dangling\n")
@@ -14530,11 +14534,23 @@ fn a_key_file_key_step_under_sh() {
                     && err.contains("cryptsetup luksAddKey --key-slot=0 --key-file=OLD /dev/vdb2 FILE"),
                 "{err}"
             );
+            // --key-file unreadable (exit 1 on any keyslot): cryptsetup's
+            // own exit, keyslot 0 never asked, not that it doesn't open it.
+            let (code, err, calls) = sh(&script, 4, "1");
+            assert_eq!(code, Some(1), "{tag}: {err}");
+            assert!(
+                err.contains("cryptsetup open --test-passphrase on /dev/vdb2: exit 1")
+                    && !err.contains("Nor does")
+                    && !err.contains("warning")
+                    && !calls.contains("--key-slot=")
+                    && !calls.contains("luksAddKey"),
+                "{tag}: {err}{calls}"
+            );
         } else {
             assert!(err.contains("Nor does --key-file's key open /dev/vdb2:"), "{err}");
         }
         // Resolved: the key file's keyslot beside --key-file's.
-        let (code, err, calls) = sh(&script, 0, 0);
+        let (code, err, calls) = sh(&script, 0, "0");
         assert_eq!(code, Some(0), "{tag}: {err}");
         let add = calls.lines().find(|l| l.contains("luksAddKey")).unwrap_or_default();
         assert!(

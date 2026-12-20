@@ -905,7 +905,7 @@ fn in_sh(script: &str) -> String {
 /// temporary key the step after it removes: K resolved in the restored
 /// tree into `$k`, else the step fails.
 fn key_or_fail(k: &str, name: &str, under: &str) -> String {
-    key_or_fail_kept(k, name, under, crate::keylink::Kept::Temp)
+    key_or_fail_kept(k, name, under, crate::keylink::Kept::Temp(None))
 }
 
 /// `key_or_fail`, KEPT saying what still opens UNDER on a refusal.

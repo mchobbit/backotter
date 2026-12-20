@@ -76,8 +76,16 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     format stage with `--key-file NAME=FILE`, and the same at the boot
     stage, whose step then goes on without a keyslot of KEY (below); or,
     if the backup lacks the file the link leads to, put that back and run
-    the boot stage again. It never says to make KEY a regular file: the
-    source had a link there, and restore output keeps it.
+    the boot stage again. With crypttab's `key-slot=N` (any of the three
+    kinds, `Kept`'s pin) the format stage again would leave keyslot N free
+    for KEY, and `--key-file`'s key in another, which the restored boot
+    doesn't try: the text says instead to put the file the link leads to
+    back, or a key in keyslot N by hand (`cryptsetup luksAddKey
+    --key-slot=N`, with the temporary key, the format stage's
+    `--key-file`, or the passphrase asked for beside the temporary key)
+    and run the boot stage again with `--key-file NAME=FILE`. It never
+    says to make KEY a regular file: the source had a link there, and
+    restore output keeps it.
   - With `--key-file`, a refusal with a link (4) is what the plan does for
     a link the dump found: no keyslot of KEY, a `warning:` (the step
     `warns`), and the link left as restored. But only once `--key-file`'s
@@ -87,7 +95,10 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     anyone has. Otherwise the step fails, nothing changed, its text
     naming the format stage's `--key-file`. With crypttab's `key-slot=N`
     the key must open keyslot N, the only one the restored boot tries
-    (`luks_key_test_slot`): a format stage that saw no link left N free
+    (`luks_key_test_slot`, asked only once `luks_key_test` shows the key
+    opens some keyslot: keyslot N alone exits 1 both when N is empty and
+    when `--key-file` can't be read, and the latter keeps cryptsetup's
+    own exit, as without `key-slot=`): a format stage that saw no link left N free
     for the key file and put `--key-file`'s key in another, so the step
     fails, nothing changed, its text saying to put the file the link
     leads to back, or a key in keyslot N by hand (starting again from

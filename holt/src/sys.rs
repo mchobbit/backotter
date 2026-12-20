@@ -46,6 +46,15 @@ pub trait Runner {
         self.run(prog, args)
     }
 
+    /// The command's standard output and its exit status, for a tool whose
+    /// status says what happened (cryptsetup's 2: no key took the key
+    /// file; any other failure: it couldn't tell).  None when it couldn't
+    /// run, was killed by a signal, or ran out of time.  A runner that
+    /// can't tell the status says 0 for a command `run` answers.
+    fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        self.run(prog, args).map(|o| (o, 0))
+    }
+
     /// Whether PROG is installed where `run` looks for it: `run` says None
     /// both for a tool that isn't there and for one that ran and failed,
     /// and a caller whose answer differs (no zpool on a system with ZFS
@@ -131,6 +140,18 @@ impl Runner for RealRunner {
         self.exec_status(&exe, args).map(|(out, _)| out)
     }
 
+    fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        if prog.contains('/') {
+            return None;
+        }
+        let exe = SYSTEM_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())?;
+        let (out, st) = self.exec_full(&exe, args)?;
+        st.code().map(|c| (out, c))
+    }
+
     fn installed(&self, prog: &str) -> bool {
         !prog.contains('/')
             && SYSTEM_PATH
@@ -154,6 +175,12 @@ impl RealRunner {
     /// Standard output, and whether it exited 0 (None: it couldn't run, or
     /// ran out of time).
     fn exec_status(&self, exe: &Path, args: &[&str]) -> Option<(String, bool)> {
+        self.exec_full(exe, args).map(|(out, st)| (out, st.success()))
+    }
+
+    /// Standard output, and its exit status (None: it couldn't run, or ran
+    /// out of time).
+    fn exec_full(&self, exe: &Path, args: &[&str]) -> Option<(String, std::process::ExitStatus)> {
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
@@ -195,7 +222,7 @@ impl RealRunner {
                 }
             }
         };
-        let ok = status?.success();
+        let st = status?;
         // Its output ends when the pipe closes: a process it left in the
         // background with the pipe open (or one stuck as above) gets what's
         // left of the time limit, then the command counts as timed out.
@@ -207,7 +234,7 @@ impl RealRunner {
         if out.len() as u64 > MAX_STDOUT {
             return None;
         }
-        Some((String::from_utf8_lossy(&out).into_owned(), ok))
+        Some((String::from_utf8_lossy(&out).into_owned(), st))
     }
 }
 
@@ -335,7 +362,8 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// Answers from a table, for tests: key "prog arg1 arg2".  A command it
-/// has no answer for fails; a program named by `without` isn't installed.
+/// has no answer for fails (`run_code`: with the status `exits` gives it,
+/// else it couldn't run); a program named by `without` isn't installed.
 /// `calls`, every command asked, is shared: a test keeps a clone of it to
 /// read once the runner is boxed in a `Sys`.
 #[derive(Default)]
@@ -343,9 +371,17 @@ pub struct FakeRunner {
     pub answers: HashMap<String, String>,
     pub calls: std::rc::Rc<RefCell<Vec<String>>>,
     pub missing: Vec<String>,
+    /// `run_code`'s status for a command with no answer.
+    pub exits: HashMap<String, i32>,
 }
 
 impl FakeRunner {
+    /// CMD fails with STATUS (for `run_code`; `run` says None).
+    pub fn exits(mut self, cmd: &str, status: i32) -> Self {
+        self.exits.insert(cmd.to_string(), status);
+        self
+    }
+
     pub fn with(mut self, cmd: &str, out: &str) -> Self {
         self.answers.insert(cmd.to_string(), out.to_string());
         self
@@ -369,6 +405,17 @@ impl Runner for FakeRunner {
             return None;
         }
         self.answers.get(&key).cloned()
+    }
+
+    fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        let key = std::iter::once(prog)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        match self.run(prog, args) {
+            Some(o) => Some((o, 0)),
+            None => self.exits.get(&key).map(|&c| (String::new(), c)),
+        }
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -1008,6 +1055,12 @@ impl Sys {
     /// `Runner::run_any`.
     pub fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.runner.run_any(prog, args)
+    }
+
+    /// Runs a system tool and gives its exit status too; see
+    /// `Runner::run_code`.
+    pub fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        self.runner.run_code(prog, args)
     }
 
     /// Runs the program at an absolute path; see `Runner::run_file`.

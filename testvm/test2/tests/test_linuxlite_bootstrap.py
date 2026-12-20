@@ -1,5 +1,5 @@
 """linuxlite-bootstrap.sh (testvm/realworld: Linux Lite 8.2, Ubuntu 26.04.1
-underneath, on the A100, from the rescue stick, laid
+underneath, on a BackShot1 testbed (a100, x13 or g3), from its rescue stick, laid
 out as Linux Lite's Calamares 3.3.14 does "Erase disk" with "Encrypt
 system") and its QEMU rehearsal: the arguments, and the installer's rules as
 the script's own functions run them from its text: doAutopartition's table
@@ -16,7 +16,10 @@ its order.  The rehearsal's BackShot1 phase: what it stages (`backshot1
 stage`'s scripts), the record it wants (family A: GRUB asks before Linux, as
 bs1-luks's lk_grub_luks and bs1-common's grub_luks_reason word it), the four
 boots, each later one typed.  No root, no disk: the script stops at its root
-check.  Everything here runs on bash 3.2."""
+check.  The testbeds: each conf's serial and host name as arguments, g3's
+SATA disk and RAM, the disk refusals failing closed, the Secure Boot
+refusal, and docs/design/linuxlite.md's g3 command against g3.conf and the
+script.  Everything here runs on bash 3.2."""
 
 import os
 import re
@@ -36,6 +39,7 @@ SCRIPT = TESTVM / "realworld" / "linuxlite-bootstrap.sh"
 QEMU = TESTVM / "realworld" / "linuxlite-bootstrap-qemu.sh"
 BS1 = TESTVM / "realworld" / "backshot1"
 BASH = shutil.which("bash")
+DOC = TESTVM.parent / "docs" / "design" / "linuxlite.md"
 TEXT = SCRIPT.read_text()
 QTEXT = QEMU.read_text()
 UUID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
@@ -85,7 +89,7 @@ def pinned(name):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
                     ("ESP_START_MIB", "ESP_MIB", "GPT_TAIL", "REQUIRED_GIB", "ROOT_NAME", "GUID_ESP", "GUID_LINUX"))
-FUNCTIONS = ["die", "check_passphrase", "swap_bytes", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
+FUNCTIONS = ["die", "check_passphrase", "secure_boot_on", "swap_bytes", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "openswap_text", "xorg_keyboard_text",
              "default_keyboard_text", "vconsole_rewrite", "grub_cmdline", "grub_default_params",
              "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "hosts_text", "lightdm_autologin_off",
@@ -1024,6 +1028,773 @@ class RehearsalBs1(unittest.TestCase):
         rec, want = r.stdout.splitlines()
         self.assertRegex(rec, want)
         self.assertTrue(rec.endswith(f"(GRUB_ENABLE_CRYPTODISK=y in {tmp}/grub)"), rec)
+
+
+def language_chain(lang):
+    """Linux Lite's calamares-write-language-chain.sh (shellprocess, its
+    third step): the LANGUAGE line it appends to /etc/default/locale, from
+    LANG (read from the ISO's squashfs, 2026-12-11)."""
+    base = lang.split(".", 1)[0]
+    short = base.split("_", 1)[0]
+    return f"LANGUAGE={base}:en" if short == "en" else f"LANGUAGE={base}:{short}:en"
+
+
+KNOWN_LINE = "user@110.service loaded failed failed User Manager for UID 110"
+PAM_LINE = "user@110.service: Failed to set up PAM session: Operation not permitted"
+CHKPWD_LINE = "could not obtain user info (lightdm)"
+
+
+class RehearsalChecks(unittest.TestCase):
+    """The rehearsal's boot checks, run from its text: the locale.conf it
+    wants, the one failed unit the image makes itself (rehearsal run 3), and
+    what a failed check prints."""
+
+    def run_q(self, body, env=None):
+        script = ("set -euo pipefail\nfails=()\n" + function("check", QTEXT) + function("found", QTEXT) +
+                  function("checkv", QTEXT) + function("other_failed", QTEXT) +
+                  function("want_locale_conf", QTEXT) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30, env=env)
+        return r
+
+    def test_locale_conf_wanted(self):
+        # localecfg's file (the script's own locale_conf_text), then the
+        # helper's LANGUAGE line: eleven lines, as on run 3's disk.
+        r = subprocess.run([BASH, "-c", function("locale_conf_text") + "locale_conf_text en_US.UTF-8 fr_FR.UTF-8"],
+                           capture_output=True, text=True, timeout=30)
+        localecfg = r.stdout
+        want = self.run_q("want_locale_conf\n").stdout
+        self.assertEqual(want, localecfg + language_chain("en_US.UTF-8") + "\n")
+        self.assertEqual(len(want.splitlines()), 11)
+        self.assertTrue(want.endswith("\nLANGUAGE=en_US:en\n"))
+        self.assertEqual(language_chain("fr_FR.UTF-8"), "LANGUAGE=fr_FR:fr:en")
+        self.assertEqual(pinned("LOCALE"), "en_US.UTF-8")
+        # The helper runs in shellprocess, after localecfg wrote the file.
+        self.assertIn("/usr/libexec/linuxlite/calamares-write-language-chain.sh", SHELLPROCESS)
+        self.assertLess(TEXT.index('locale_conf_text "$LOCALE" "$LC_LOCALE" >"$T/etc/default/locale"'),
+                        TEXT.index("sp /usr/libexec/linuxlite/calamares-write-language-chain.sh"))
+        # The check compares the whole file, and no longer counts ten lines.
+        self.assertIn('cmp -s "$W/linuxlite-locale.want" "$W/linuxlite-locale.conf"', QTEXT)
+        self.assertNotIn("wc -l </etc/locale.conf", QTEXT)
+
+    def known_failed(self, passwd_field="x", shadow=False, journal=PAM_LINE, chkpwd=CHKPWD_LINE):
+        # Run 3's journal (cage, 2026-12-11): unix_chkpwd's line, then
+        # (systemd)'s; the stub journalctl gives unix_chkpwd's for -t.
+        t = Path(tempfile.mkdtemp(prefix="ll-known-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        stubs = {"id": "echo 110",
+                 "getent": f"echo 'lightdm:{passwd_field}:110:122:Light Display Manager:/var/lib/lightdm:/bin/false'",
+                 "journalctl": (f"case \"$*\" in *'-t unix_chkpwd'*) printf '%s\\n' '{chkpwd}' ;;"
+                                f" *) printf '%s\\n' 'something else' '{chkpwd}' '{journal}' ;; esac")}
+        for name, body in stubs.items():
+            (t / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+            os.chmod(t / "bin" / name, 0o755)
+        if shadow:
+            (t / "shadow").write_text("lightdm:*:20000:0:99999:7:::\n")
+        cmd = re.search(r"^KNOWN_FAILED='(.*?)'$", QTEXT, re.M | re.S).group(1)
+        self.assertIn("test ! -e /etc/shadow", cmd)
+        cmd = cmd.replace("/etc/shadow", str(t / "shadow"))
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=30,
+                           env={"PATH": f"{t}/bin:/usr/bin:/bin"})
+        return r.stdout
+
+    def test_known_failed_only_for_its_cause(self):
+        self.assertEqual(self.known_failed(), KNOWN_LINE + "\n")
+        self.assertEqual(self.known_failed(shadow=True), "")
+        self.assertEqual(self.known_failed(passwd_field="!"), "")
+        self.assertEqual(self.known_failed(journal="user@110.service: Main process exited, code=exited, status=1/FAILURE"), "")
+        # PAM refused for another reason than lightdm's missing shadow entry.
+        self.assertEqual(self.known_failed(chkpwd="something else"), "")
+        self.assertIn('journalctl -b -o cat -t unix_chkpwd | grep -qx "could not obtain user info (lightdm)"', QTEXT)
+
+    def test_other_failed(self):
+        t = Path(tempfile.mkdtemp(prefix="ll-failed-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        other = "foo.service loaded failed failed Foo"
+        (t / "failed").write_text(f"{KNOWN_LINE}\n{other}\n")
+        (t / "known").write_text(KNOWN_LINE + "\n")
+        (t / "none").write_text("")
+        (t / "only").write_text(KNOWN_LINE + "\n")
+        (t / "uid").write_text(KNOWN_LINE.replace("110", "111") + "\n")
+        r = self.run_q(f"other_failed {t}/failed {t}/known; echo .; other_failed {t}/failed {t}/none; echo .;"
+                       f" other_failed {t}/only {t}/known; echo .; other_failed {t}/uid {t}/known\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"{other}\n.\n{KNOWN_LINE}\n{other}\n.\n.\n{KNOWN_LINE.replace('110', '111')}\n")
+        # booted() checks what is left, and keeps the boot's evidence.
+        booted = function("booted", QTEXT)
+        self.assertIn('on root "$KNOWN_FAILED" >"$W/$n-failed-known.txt"', booted)
+        self.assertIn('test ! -s "$W/$n-failed-other.txt"', booted)
+        self.assertNotIn('test ! -s "$W/$n-failed.txt"', booted)
+        self.assertIn("journalctl -b -p warning -o short-monotonic --no-pager | tail -n 400", booted)
+        self.assertIn('>"$W/$n-journal-warnings.txt"', booted)
+        self.assertIn('>"$W/$n-failed-status.txt"', booted)
+
+    def test_a_failed_check_prints_what_it_found(self):
+        t = Path(tempfile.mkdtemp(prefix="ll-found-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "pass").write_text("sekritpassphrase")
+        lines = "".join(f"line {i}\\n" for i in range(40))
+        r = self.run_q(f"PASS={t}/pass\n"
+                       f"checkv good '@echo never' true\n"
+                       f"checkv bad \"@printf 'value 1\\nthe sekritpassphrase here\\n{lines}'\" false\n"
+                       "printf 'fails: %s\\n' \"${fails[@]}\"\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], "  ok    good")
+        self.assertEqual(out[1], "  FAIL  bad")
+        self.assertEqual(out[2], "        found: value 1")
+        self.assertNotIn("sekrit", r.stdout)
+        self.assertEqual(sum(1 for line in out if line.startswith("        found: ")), 30)
+        self.assertEqual(out[-1], "fails: bad")
+        self.assertNotIn("never", r.stdout)
+
+    def test_every_installed_boot_check_shows(self):
+        # On the installed boots (booted, the first boot's checks, adopt),
+        # every check but those naming their findings already is a checkv.
+        start = QTEXT.index("# adopt NAME:")
+        end = QTEXT.index("# later NAME DRIVE:")
+        plain = [line.strip() for line in QTEXT[start:end].splitlines() if re.match(r"\s*check ", line)]
+        self.assertEqual(sorted(plain), sorted([
+            "check \"BackShot1's scripts staged on the drive\" timeout --foreground 600 scp \"${SCP_OPTS[@]}\" "
+            "\"${names[@]}\" \"$HERE/../ostree_paths.py\" \"$W/bs1.conf\" \"root@127.0.0.1:$BS1/\"",
+            "check \"the boot finished: $(cat \"$W/$n-state.txt\")\" grep -qxE 'running|degraded' \"$W/$n-state.txt\"",
+            "check \"the passphrase is in no file of /etc, /root or /boot\" no_leak /etc /root /boot"]))
+        # The tester's show names the hash's kind, never the hash.
+        show = QTEXT[QTEXT.index('checkv "the user tester'):QTEXT.index("pwf() {")]
+        self.assertIn('echo "$u: $k (from $f)"', show)
+        self.assertNotRegex(show, r'echo[^;]*\$p\b')
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, 0o755)
+
+
+def conf(name):
+    """A testbed conf's plain assignments (backshot1/NAME.conf)."""
+    out = {}
+    for line in (BS1 / f"{name}.conf").read_text().splitlines():
+        m = re.match(r"^([A-Z_][A-Z0-9_]*)=(\S*)$", line)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+class Testbeds(Base):
+    """The script on each BackShot1 testbed: what `backshot1 bootstrap`
+    gives it (the conf's INTERNAL_SERIAL and SOURCE_HOST, the ISO and the
+    keys on the drive, whatever the drive is), and g3's SATA disk."""
+
+    TESTBEDS = ("a100", "x13", "g3")
+
+    def test_each_conf_is_a_command_line(self):
+        d = "/mnt/bs1-backup/backshot1"
+        for t in self.TESTBEDS:
+            c = conf(t)
+            self.assertEqual(c["SOURCE_HOST"], t)
+            self.assertTrue(c["BACKUP_LABEL"].startswith("bs1-"), t)
+            r = subprocess.run([BASH, str(SCRIPT), c["INTERNAL_SERIAL"], f"{d}/bootstrap/bs-linuxlite/linux-lite-8.2-64bit.iso",
+                                f"{d}/keys", c["SOURCE_HOST"]], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("run it as root", r.stderr, t)
+
+    def test_no_testbed_in_the_script(self):
+        # The drive and the machine come from the arguments alone.
+        code = "\n".join(line for line in TEXT.splitlines() if not line.lstrip().startswith("#"))
+        for t in self.TESTBEDS:
+            c = conf(t)
+            for k in ("INTERNAL_SERIAL", "BACKUP_LABEL", "ONBOARD_MACS"):
+                self.assertNotIn(c[k], code, (t, k))
+        for word in ("mybig512", "bs1-backup", "S7XMNF0Y787118", "TTSMA259LX00914", "214532A60C34"):
+            self.assertNotIn(word, code)
+
+    def test_g3_disk(self):
+        # g3: a 477 GB SATA SSD (512-byte sectors) and 16 GB of RAM, of
+        # which MemTotal shows less: over 8 GiB, so 8 GiB x 1.1, as the A100.
+        for ram in (15_700_000_000, 16 * GIB):
+            got = self.layout_of(512, 1000215216, ram)
+            self.assertEqual(len(got), 4)
+            self.assertTrue(got[3].endswith(f"size={9448928051 // 512 + 1}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4"))
+            start3 = int(got[3].split("start=")[1].split(",")[0])
+            self.assertEqual(start3 + 9448928051 // 512 + 1, 1000215216 - 66)
+
+    def layout_of(self, ss, total, ram):
+        got = self.out(f"layout_sfdisk {ss} {total} {ram}").splitlines()
+        self.assertEqual(got, layout_py(ss, total, ram))
+        return got
+
+    def test_sata_partition_names(self):
+        part = function("part")
+        for disk, want in (("/dev/sda", "/dev/sda1 /dev/sda2 /dev/sda3"), ("/dev/sdb", "/dev/sdb1 /dev/sdb2 /dev/sdb3"),
+                           ("/dev/nvme0n1", "/dev/nvme0n1p1 /dev/nvme0n1p2 /dev/nvme0n1p3")):
+            r = subprocess.run([BASH, "-c", f"DISK={disk}\n{part}echo $(part 1) $(part 2) $(part 3)"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.strip(), want)
+        # The fstab module's disk for a SATA root partition, and its SSD test.
+        self.assertEqual(self.out("fstab_module_disk /dev/sda2"), "sda\n")
+        with tempfile.TemporaryDirectory() as t:
+            Path(t, "sda", "queue").mkdir(parents=True)
+            Path(t, "sda", "queue", "rotational").write_text("0\n")
+            self.assertEqual(self.out(f"disk_ssd {t} sda"), "yes\n")
+
+
+class SecureBoot(Base):
+    def state(self, data):
+        with tempfile.TemporaryDirectory() as t:
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            if data is not None:
+                v.write_bytes(data)
+            return self.out(f"if secure_boot_on '{v}'; then echo on; else echo off; fi").strip()
+
+    def test_variable(self):
+        # efivarfs: four bytes of attributes (NV|BS|RT = 7), then the value.
+        self.assertEqual(self.state(b"\x06\x00\x00\x00\x01"), "on")
+        self.assertEqual(self.state(b"\x06\x00\x00\x00\x00"), "off")
+        self.assertEqual(self.state(None), "off")
+
+    def refused(self, make):
+        with tempfile.TemporaryDirectory() as t:
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            make(v)
+            rc, out, err = self.sh(f"if secure_boot_on '{v}'; then echo on; else echo off; fi")
+        self.assertEqual(rc, 1, (out, err))
+        self.assertEqual(out, "")
+        return err
+
+    def test_fails_closed(self):
+        # There but unreadable (a directory: od fails, root or not), empty,
+        # attributes only, or a value that isn't 0 or 1: never "off".
+        self.assertIn("can't read", self.refused(lambda v: v.mkdir()))
+        self.assertIn("can't read", self.refused(lambda v: v.write_bytes(b"")))
+        self.assertIn("can't read", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00")))
+        self.assertIn("value is 2", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00\x02")))
+        # A value of more than one byte: not SecureBoot's UINT8.
+        self.assertIn("6 bytes", self.refused(lambda v: v.write_bytes(b"\x06\x00\x00\x00\x00\x00")))
+        # A dangling link is there too.
+        self.assertIn("can't read", self.refused(lambda v: v.symlink_to(Path(v.parent, "gone"))))
+
+    def test_an_od_that_cannot_skip(self):
+        # The rescue's od (Ubuntu 26.10's uutils 0.12) fails on an efivarfs
+        # file read with -j ("cannot skip past end of combined input"), where
+        # GNU od reads it: the QEMU rehearsal of 2026-12-19 died at once,
+        # Secure Boot off.  Here an od that fails on -j or -N: the variable
+        # is read whole, no skip.
+        real = shutil.which("od")
+        with tempfile.TemporaryDirectory() as bindir, tempfile.TemporaryDirectory() as t:
+            od = Path(bindir, "od")
+            od.write_text("#!/bin/sh\n"
+                          "for a in \"$@\"; do case $a in -j*|-N*) "
+                          "echo 'od: cannot skip past end of combined input' >&2; exit 1;; esac; done\n"
+                          f"exec '{real}' \"$@\"\n")
+            od.chmod(0o755)
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            for data, want in ((b"\x06\x00\x00\x00\x00", "off"), (b"\x06\x00\x00\x00\x01", "on")):
+                v.write_bytes(data)
+                self.assertEqual(self.out(f"PATH='{bindir}':$PATH\n"
+                                          f"if secure_boot_on '{v}'; then echo on; else echo off; fi").strip(), want)
+
+    def test_od_failure_shown(self):
+        # A failing od's own words go into the refusal, not to /dev/null.
+        with tempfile.TemporaryDirectory() as bindir, tempfile.TemporaryDirectory() as t:
+            od = Path(bindir, "od")
+            od.write_text("#!/bin/sh\necho 'od: some read error' >&2\nexit 1\n")
+            od.chmod(0o755)
+            v = Path(t, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+            v.write_bytes(b"\x06\x00\x00\x00\x00")
+            rc, out, err = self.sh(f"PATH='{bindir}':$PATH\n"
+                                   f"if secure_boot_on '{v}'; then echo on; else echo off; fi")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("can't read", err)
+        self.assertIn("od: some read error", err)
+
+    def test_no_skip_in_the_read(self):
+        body = function("secure_boot_on")
+        self.assertNotRegex(body, r"\bod\b[^\n]* -[jN]")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
+    def test_unreadable_file(self):
+        def make(v):
+            v.write_bytes(b"\x06\x00\x00\x00\x00")
+            v.chmod(0)
+        self.assertIn("can't read", self.refused(make))
+
+    def test_efi_global_variable_guid(self):
+        # SecureBoot lives under EFI_GLOBAL_VARIABLE's GUID, nowhere else.
+        self.assertRegex(TEXT, r"\nSB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c\n")
+        self.assertEqual(TEXT.count("SecureBoot-"), 1)
+
+    def test_refused_before_anything_is_touched(self):
+        self.assertIn("SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c\n", TEXT)
+        sb = TEXT.index('! secure_boot_on "$SB_VAR" || die "Secure Boot is on')
+        mounted = TEXT.index("findmnt -rn -t efivarfs /sys/firmware/efi/efivars >/dev/null || die")
+        self.assertLess(mounted, sb)
+        for later in ('step "checking $(basename "$ISO")"', "on_disk() {", 'mount -t tmpfs -o size=2G', 'step "erasing $DISK'):
+            self.assertLess(sb, TEXT.index(later), later)
+
+
+class DiskGuards(unittest.TestCase):
+    """The disk's refusals: not USB, not the disk holding the ISO, the keys
+    (the drive: on the testbeds a partition of the stick) or the stick, and
+    nothing on it mounted; each fails closed."""
+
+    def test_checks_fail_closed(self):
+        self.assertIn('tran=$(lsblk -dno TRAN "$DISK") || die', TEXT)
+        self.assertNotIn("[[ $(lsblk -dno TRAN", TEXT)
+        self.assertIn('mps=$(lsblk -nro MOUNTPOINTS "$DISK") || die', TEXT)
+        self.assertIn('src=$(findmnt -nro SOURCE --target "$p") || die', TEXT)
+        self.assertIn('on_disk "$src" "$p"', TEXT)
+        self.assertIn('on_disk "$src" "the stick"', TEXT)
+        self.assertIn("is a USB disk", TEXT)
+        self.assertNotIn("holder()", TEXT)
+        # All before the erase.
+        erase = TEXT.index('step "erasing $DISK')
+        for c in ('mps=$(lsblk -nro MOUNTPOINTS "$DISK")', 'on_disk "$src" "the stick"'):
+            self.assertLess(TEXT.index(c), erase)
+
+    def test_on_disk(self):
+        # A fake lsblk/losetup/findmnt: g3's stick sdb, its partition 4 (the
+        # drive bs1-g3) on it; /dev/md0 on sda and sdb; /dev/loop0 backed by
+        # a file on /dev/sda2.
+        with tempfile.TemporaryDirectory() as t:
+            b = Path(t, "bin")
+            b.mkdir()
+            exe(b / "lsblk", "#!/bin/sh\nfor a; do d=$a; done\ncase $d in\n"
+                "/dev/sdb4) printf '/dev/sdb4 part\\n/dev/sdb disk\\n' ;;\n"
+                "/dev/md0) printf '/dev/md0 raid1\\n/dev/sda1 part\\n/dev/sda disk\\n/dev/sdb2 part\\n/dev/sdb disk\\n' ;;\n"
+                "/dev/loop0) printf '/dev/loop0 loop\\n' ;;\n"
+                "/dev/sda2) printf '/dev/sda2 part\\n/dev/sda disk\\n' ;;\n"
+                "/dev/odd) printf '/dev/odd mpath\\n' ;;\n"
+                "/dev/broken) exit 1 ;;\nesac\n")
+            exe(b / "losetup", "#!/bin/sh\necho '/srv/x.img  '\n")
+            exe(b / "findmnt", "#!/bin/sh\necho '/dev/sda2[/srv]'\n")
+            fn = function("on_disk", TEXT)
+            self.assertIn("[[ -b $s ]] || return 0", fn)
+            fn = fn.replace("[[ -b $s ]]", "[[ $s == /dev/* ]]")
+            for src, disk, want in (("/dev/sdb4", "/dev/sda", 0), ("/dev/sdb4", "/dev/sdb", 1),
+                                    ("/dev/sdb4[/@]", "/dev/sdb", 1), ("/dev/md0", "/dev/sda", 1),
+                                    ("/dev/md0", "/dev/nvme0n1", 0), ("/dev/loop0", "/dev/sda", 1),
+                                    ("/dev/loop0", "/dev/sdb", 0), ("tmpfs", "/dev/sda", 0),
+                                    ("/dev/odd", "/dev/sda", 1), ("/dev/broken", "/dev/sda", 1), ("", "/dev/sda", 1)):
+                r = subprocess.run([BASH, "-c", "set -euo pipefail\ndie() { echo \"die: $*\"; exit 1; }\n"
+                                    f"DISK={disk}\n{fn}on_disk '{src}' it; echo fine"],
+                                   capture_output=True, text=True, timeout=30,
+                                   env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C"})
+                self.assertEqual(r.returncode, want, (src, disk, r.stdout, r.stderr))
+                self.assertEqual("fine" in r.stdout, want == 0, (src, disk, r.stdout))
+
+
+class RealRunDoc(unittest.TestCase):
+    """docs/design/linuxlite.md's g3 command line against g3.conf, the script
+    and `backshot1 bootstrap`'s placeholders."""
+
+    def command(self):
+        doc = DOC.read_text()
+        m = re.search(r"^bs bootstrap bs-linuxlite linuxlite-bootstrap\.sh (.*?)(?: 2>&1 \| tee \S+)?$",
+                      doc.replace("\\\n", " "), re.M)
+        self.assertIsNotNone(m, "no `bs bootstrap bs-linuxlite` line in linuxlite.md")
+        return shlex.split(re.sub(r"\s+", " ", m.group(1)))
+
+    def test_g3_command(self):
+        a = self.command()
+        g3 = conf("g3")
+        self.assertEqual(a[a.index("--erase-serial") + 1], g3["INTERNAL_SERIAL"])
+        last = [line for line in TEXT.splitlines() if line.startswith("echo BKO-")][-1].split()[1]
+        self.assertEqual(a[a.index("--ok") + 1], last)
+        self.assertEqual(TEXT.rstrip().splitlines()[-2:], [f"echo {last}", "trap - EXIT"])
+        inputs = [a[i + 1] for i, x in enumerate(a) if x == "--input"]
+        self.assertEqual([i.rsplit("/", 1)[1] for i in inputs],
+                         ["linux-lite-8.2-64bit.iso", "linux-lite-8.2-64bit.iso.sha256"])
+        for i in inputs:
+            host = i.split(":", 1)[0]
+            self.assertIn(host, ("cage", "czerny"))
+        # The script's four arguments, in its order.
+        self.assertEqual(a[a.index("--") + 1:], ["{SERIAL}", "{INPUT:linux-lite-8.2-64bit.iso}", "{KEYS}", "{HOST}"])
+        self.assertIn("SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4", TEXT)
+
+    def test_doc_names_g3s_drive_and_switch(self):
+        doc = DOC.read_text()
+        g3 = conf("g3")
+        self.assertIn(f"LABEL={g3['BACKUP_LABEL']}", doc)
+        self.assertEqual(g3["BACKUP_FSTYPE"], "ext4")
+        self.assertIn(f"mount -t {g3['BACKUP_FSTYPE']} LABEL={g3['BACKUP_LABEL']}", doc)
+        self.assertEqual(g3["STICK_SWITCH"], "yes")
+        self.assertIn(g3["STICK_SERIAL"], doc)
+        self.assertNotIn("## Real run (the A100)", doc)
+
+
+
+MAKE = TESTVM / "make-linuxlite.sh"
+MTEXT = MAKE.read_text()
+RUN_OPTIONS = "--uefi --no-secure-boot --disk-bus nvme --disk-serials BKOLLTEST --memory 4096"
+KARGS = "console=tty0 console=ttyS0,115200n8 plymouth.enable=0"
+
+
+class Guest(Base):
+    """The linuxlite82 HoltTest guest: make-linuxlite.sh around the
+    rehearsal's LINUXLITE_GUEST mode, which a rehearsal never enters (its
+    QEMU lines, checks and boots stay as they were); the guest's hardware
+    (the rehearsal's NVMe disk, OVMF without Secure Boot), its stop before
+    BackShot1's adopt and the drive boots, the first boot's setup script on
+    the /etc/default/grub the bootstrap writes, the check boot's script on
+    stand-ins, the prompts console-boot.py must answer, vm-run-options as
+    ht1.sh and vm-run read them, the builder's arguments, and the doc's
+    commands.  linuxlite-bootstrap.sh itself has no guest case."""
+
+    HEAD = re.compile(r"^SERIAL=BKOLLTEST HOST=lltest\n.*?^KD=.*?\n", re.M | re.S)
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="ll-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def head(self, guest, tail):
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"LINUXLITE_GUEST": guest, "LINUXLITE_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        return self.bash(f"set -euo pipefail\n{self.HEAD.search(QTEXT).group(0)}{tail}", env)
+
+    def qemu_argv(self, guest, *args):
+        """vm()'s command line (console-boot.py's, then QEMU's), GUEST set or not."""
+        log = self.t / "argv"
+        (self.t / "realworld").mkdir(exist_ok=True)
+        for name in ("bin/qemu-system-x86_64", "console-boot.py"):
+            exe(self.t / name, f"#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" >>{log}\n")
+        exe(self.bin / "python3", "#!/bin/sh\ncase $1 in -c) exit 0 ;; esac\nexec \"$@\"\n")
+        r = self.head(guest, f"W={self.t} OVMF=/o PORT=29999 INTERNAL=/i.qcow2 HERE={self.t}/realworld PASS={self.t}/pass\n"
+                             + function("die", QTEXT) + function("vm", QTEXT) + f"vm {' '.join(args)}\nwait\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = log.read_text().splitlines()
+        log.unlink()
+        return out
+
+    def test_names(self):
+        r = self.head("", 'echo "$HOST $TDEV $SIZE ${GUEST:-none}"\n')
+        self.assertEqual((r.returncode, r.stdout), (0, "lltest nvme0n1 40G none\n"), r.stderr)
+        r = self.head("linuxlite82", 'echo "$HOST $TDEV $SIZE $GUEST"\n')
+        self.assertEqual((r.returncode, r.stdout), (0, "linuxlite82 nvme0n1 40G linuxlite82\n"), r.stderr)
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"set -euo pipefail\nLINUXLITE_GUEST=linuxlite82\n{self.HEAD.search(QTEXT).group(0)}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("LINUXLITE_GUEST needs LINUXLITE_GUEST_SETUP", r.stderr)
+
+    def test_rehearsal_hardware_unchanged(self):
+        argv = self.qemu_argv("", "rescue", "rescue")
+        self.assertIn("q35,smm=on", argv)
+        self.assertIn("driver=cfi.pflash01,property=secure,value=on", argv)
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", argv)
+        argv = self.qemu_argv("", "linuxlite", "drive", "typed")
+        self.assertIn("usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512", argv)
+
+    def test_guest_hardware(self):
+        argv = self.qemu_argv("linuxlite82", "rescue", "rescue")
+        self.assertIn("nvme,drive=internal,serial=BKOLLTEST", argv)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", argv)
+        self.assertEqual([b for a, b in zip(argv, argv[1:]) if a == "-machine"], ["q35"])
+        self.assertNotIn("-global", argv)
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", argv)
+        self.assertNotIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", argv)
+        # The first installed boot: the disk alone (no drive), NVMe first,
+        # console-boot.py on the serial console for GRUB's prompt.
+        argv = self.qemu_argv("linuxlite82", "linuxlite", "-", "typed")
+        self.assertTrue(argv[0].endswith("console-boot.py"))
+        self.assertIn("nvme,drive=internal,serial=BKOLLTEST,bootindex=1", argv)
+        self.assertFalse([a for a in argv if a.startswith("usb-storage")], argv)
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", argv)
+
+    def test_guest_mode_stops_before_adopt_and_the_drive_boots(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$LINUXLITE_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), QTEXT.index("        vm linuxlite - typed\n"))
+        self.assertLess(QTEXT.index("        vm linuxlite - typed\n"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(QTEXT.index("adopt linuxlite\n"), stop)
+        self.assertLess(stop, QTEXT.index("later linuxlite-drive drive"))
+        self.assertLess(stop, QTEXT.index("later linuxlite-nodrive -"))
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== linuxlite: BackShot1's bs1-adopt, twice\"\n            adopt linuxlite\n", block)
+        self.assertIn("the passphrase is not in guest-setup.log", block)
+        # The rehearsal's own first boot still has the drive.
+        self.assertIn("    else\n        echo \"== linuxlite: the disk and $BIG", QTEXT)
+        self.assertIn("        vm linuxlite drive typed\n", QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "console=ttyS0", "plymouth.enable"):
+            self.assertNotIn(word, TEXT)
+
+    # --- The setup script ---------------------------------------------------
+
+    def installed_grub(self):
+        """/etc/default/grub as the bootstrap leaves it (grub_default_rewrite on the image's)."""
+        f = self.t / "image-grub"
+        f.write_text(GRUB_IMAGE)
+        cmd = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash resume=/dev/mapper/{SMAP}"
+        return self.out(f"grub_default_rewrite {f} '{cmd}' 'Linux Lite' yes"), cmd
+
+    def setup_body(self, grub, grub_d=None):
+        """make-linuxlite.sh's setup script on GRUB (and GRUB.d/x.cfg), with
+        update-grub writing grub.cfg's lines from what it reads."""
+        r = self.bash(re.search(r"^KARGS=.*\n", MTEXT, re.M).group(0) + function("setup_script", MTEXT) + "setup_script")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = r.stdout
+        g = self.t / "grub"
+        g.write_text(grub)
+        (self.t / "grub.d").mkdir(exist_ok=True)
+        if grub_d is not None:
+            (self.t / "grub.d" / "x.cfg").write_text(grub_d)
+        cfg = self.t / "grub.cfg"
+        exe(self.bin / "systemctl", "#!/bin/sh\necho graphical.target\n")
+        exe(self.bin / "hostname", "#!/bin/sh\necho linuxlite82\n")
+        exe(self.bin / "update-grub", f"#!/bin/bash\n. {g}; for x in {g}.d/*.cfg; do [ -e \"$x\" ] && . \"$x\"; done\n"
+                                      f"printf '  cryptomount -u {UUID.replace('-', '')}\\n  linux /boot/vmlinuz root=/dev/mapper/{MAP} ro %s\\n' "
+                                      f"\"$GRUB_CMDLINE_LINUX_DEFAULT\" >{cfg}\n")
+        body = s.replace("f=/etc/default/grub", f"f={g}").replace("/boot/grub/grub.cfg", str(cfg))
+        self.assertNotIn("/etc/default", body)
+        return s, body, g, cfg
+
+    def test_setup_script(self):
+        grub, cmd = self.installed_grub()
+        self.assertIn(f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\n", grub)
+        s, body, g, cfg = self.setup_body(grub)
+        self.assertTrue(s.startswith("KARGS=") and "set -euo pipefail\n" in s)
+        self.assertIn("update-grub", s)
+        # Nothing of the users, the target or the initramfs.
+        for no in ("chpasswd", "passwd", "set-default", "update-initramfs", "tester-password"):
+            self.assertNotIn(no, s)
+        # Twice: the farm's words once, after the installer's, in its single quotes.
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(g.read_text(), grub.replace(f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd}'",
+                                                     f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd} {KARGS}'"))
+        self.assertIn(f"ro {cmd} {KARGS}\n", cfg.read_text())
+        self.assertIn("default: graphical.target", r.stdout)
+
+    def test_setup_script_double_quotes(self):
+        s, body, g, cfg = self.setup_body('GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n')
+        r = self.bash(body)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(g.read_text(), f'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash {KARGS}"\n')
+
+    def test_setup_script_refuses(self):
+        grub, cmd = self.installed_grub()
+        for text, grub_d, why in (
+                (grub, "GRUB_CMDLINE_LINUX_DEFAULT='quiet'\n", "GRUB_CMDLINE_LINUX_DEFAULT is \"quiet\" after"),
+                (grub + "GRUB_CMDLINE_LINUX_DEFAULT='quiet'\n", None, "not one GRUB_CMDLINE_LINUX_DEFAULT line"),
+                (grub.replace(f"'{cmd}'", "quiet"), None, "isn't quoted"),
+                (grub.replace(f"'{cmd}'", f"'{cmd}' # x"), None, "isn't one quoted word"),
+                (grub.replace(f"'{cmd}'", "'quiet $X'"), None, "more than plain words"),
+                (grub.replace(f"'{cmd}'", "''"), None, "is empty")):
+            _, body, g, _ = self.setup_body(text, grub_d)
+            r = self.bash(body)
+            self.assertNotEqual(r.returncode, 0, why)
+            self.assertIn(why, r.stdout, why)
+            if grub_d is None:
+                self.assertEqual(g.read_text(), text, why)
+            if grub_d is not None:
+                (self.t / "grub.d" / "x.cfg").unlink()
+        # A grub.cfg that lost GRUB's cryptomount line, or lists another system.
+        for line, why in (("  linux /boot/vmlinuz %s\\n", "no cryptomount -u line"),
+                          ('  cryptomount -u x\\nmenuentry "Other (on /dev/sdb1)" {\\n  linux %s\\n', "names another system")):
+            _, body, g, cfg = self.setup_body(grub)
+            exe(self.bin / "update-grub", f"#!/bin/bash\n. {g}\nprintf '{line}' \"$GRUB_CMDLINE_LINUX_DEFAULT\" >{cfg}\n")
+            r = self.bash(body)
+            self.assertNotEqual(r.returncode, 0, why)
+            self.assertIn(why, r.stdout)
+
+    # --- The check boot -----------------------------------------------------
+
+    RU, SU = UUID, SUUID
+
+    def check_env(self, **over):
+        """Stand-ins for the guest's commands and files; OVER changes one."""
+        t = self.t
+        esp = t / "efi"
+        for x, data in (("EFI/BOOT/BOOTX64.EFI", "grub"), ("EFI/Linux_Lite/grubx64.efi", "grub"),
+                        ("EFI/ubuntu/grub.cfg", "cfg")):
+            (esp / x).parent.mkdir(parents=True, exist_ok=True)
+            (esp / x).write_text(data)
+        files = {
+            "cmdline": over.get("cmdline", f"BOOT_IMAGE=/boot/vmlinuz-7.3.0-linuxlite root=/dev/mapper/{MAP} ro quiet "
+                                           f"cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash "
+                                           f"resume=/dev/mapper/{SMAP} {KARGS}\n"),
+            "os-release": 'PRETTY_NAME="Linux Lite 8.2"\nID=ubuntu\nVERSION_ID="26.04"\n',
+            "crypttab": over.get("crypttab", f"# header\n{MAP} UUID={UUID} none luks\n{SMAP} UUID={SUUID} none luks\n"),
+            "tester-password": "pw\n",
+        }
+        for k, v in files.items():
+            (t / k).write_text(v)
+        os.chmod(t / "tester-password", 0o600)
+        initrd = over.get("initrd", f"{MAP} UUID={UUID} none luks,keyscript=x\n{SMAP} UUID={SUUID} none luks\n")
+        failed = over.get("failed", KNOWN_LINE + "\n")
+        b = self.bin
+        exe(b / "systemctl", "#!/bin/sh\ncase $1 in is-system-running) echo degraded; exit 1 ;;\n"
+                             f"  --failed) printf '%b' '{failed}' ;; get-default) echo graphical.target ;; is-enabled) exit 0 ;; esac\n")
+        exe(b / "id", "#!/bin/sh\n[ \"$1 $2\" = '-u lightdm' ] && { echo 110; exit 0; }\n[ \"$1\" = tester ] && exit 0\nexit 1\n")
+        exe(b / "hostname", "#!/bin/sh\necho linuxlite82\n")
+        exe(b / "uname", "#!/bin/sh\necho 7.3.0-linuxlite\n")
+        exe(b / "cryptsetup", "#!/bin/sh\ncase $1 in\n"
+                              f"  luksUUID) case $2 in *p2) echo {UUID} ;; *p3) echo {SUUID} ;; esac ;;\n"
+                              f"  status) case $2 in {MAP}) d=/dev/nvme0n1p2 ;; {SMAP}) d=/dev/nvme0n1p3 ;; *) exit 4 ;; esac; "
+                              "printf '  type:    LUKS1\\n  device:  %s\\n' $d ;;\n"
+                              "  luksDump) printf 'LUKS header information for %s\\n\\nVersion:       \\t1\\n' $2 ;;\nesac\n")
+        exe(b / "findmnt", "#!/bin/sh\nfor a; do last=$a; done\ncase \"$* \" in\n"
+                           f"  '-no SOURCE / ') echo /dev/mapper/{MAP} ;;\n  '-no FSTYPE / ') echo ext4 ;;\n"
+                           f"  '-no SOURCE {esp} ') echo /dev/nvme0n1p1 ;;\n  '-R / ') echo '/ /dev/mapper/{MAP} ext4 rw' ;;\n"
+                           "  *) exit 1 ;;\nesac\n")
+        exe(b / "swapon", over.get("swapon", "#!/bin/sh\necho /dev/dm-1\n"))
+        exe(b / "readlink", f"#!/bin/sh\ncase $2 in /dev/dm-1|/dev/mapper/{SMAP}) echo /dev/dm-1 ;; *) echo \"$2\" ;; esac\n")
+        exe(b / "efibootmgr", "#!/bin/sh\nprintf 'BootCurrent: 0001\\nBoot0001* UEFI QEMU NVMe Ctrl BKOLLTEST 1\\tPciRoot(0x0)\\n'\n")
+        exe(b / "sshd", "#!/bin/sh\nprintf 'port 22\\npermitrootlogin without-password\\n'\n")
+        exe(b / "lsblk", "#!/bin/sh\nexit 0\n")
+        exe(b / "df", "#!/bin/sh\nprintf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\n"
+                      f"/dev/mapper/{MAP} 40000000000 7516192768 30000000000 20%% /\\n'\n")
+        exe(b / "unmkinitramfs", f"#!/bin/sh\nmkdir -p \"$2/main/cryptroot\" && printf '%s' '{initrd}' >\"$2/main/cryptroot/crypttab\"\n")
+        body = function("check_script", MTEXT)
+        r = self.bash(body + "check_script")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = r.stdout
+        for path, local in (("/proc/cmdline", t / "cmdline"), ("/usr/lib/os-release", t / "os-release"),
+                            ("/etc/crypttab", t / "crypttab"), ("/root/tester-password", t / "tester-password"),
+                            ("/boot/efi", esp), ("/etc/fstab", t / "crypttab")):
+            self.assertIn(path, s)
+            s = s.replace(path, str(local))
+        return s
+
+    def run_check(self, **over):
+        r = self.bash(self.check_env(**over))
+        lines = [ln for ln in r.stdout.splitlines() if ln.startswith(("ok    ", "FAIL  "))]
+        return r.returncode, lines
+
+    def test_check_boot_script(self):
+        rc, lines = self.run_check()
+        self.assertEqual(len(lines), 12, lines)
+        self.assertEqual([ln for ln in lines if not ln.startswith("ok    ")], [])
+        self.assertEqual(rc, 0)
+        self.assertIn("ok    the boot finished; no unit failed but the image's own user@110.service", lines)
+        script = function("check_script", MTEXT)
+        self.assertIn("the layout CRYPT_SWAPS_VIEW keeps", script)
+
+    def test_check_boot_script_fails(self):
+        cases = {
+            "the initrd's cryptroot/crypttab has / and the swap": {"initrd": f"{MAP} UUID={UUID} none luks\n"},
+            "the command line": {"cmdline": f"BOOT_IMAGE=/x root=/dev/mapper/{MAP} ro quiet splash\n"},
+            "crypttab": {"crypttab": f"{MAP} UUID={UUID} none luks\n"},
+            "the boot finished": {"failed": KNOWN_LINE + "\\nfoo.service loaded failed failed Foo\n"},
+            "the swap": {"swapon": "#!/bin/sh\nexit 0\n"},
+        }
+        for name, over in cases.items():
+            rc, lines = self.run_check(**over)
+            self.assertNotEqual(rc, 0, name)
+            bad = [ln for ln in lines if ln.startswith("FAIL  ")]
+            self.assertEqual(len(bad), 1, (name, bad))
+            self.assertTrue(bad[0].startswith("FAIL  " + name), (name, bad))
+
+    def test_prompts_are_console_boots(self):
+        """The three prompts the guest asks on the serial console, and
+        systemd-cryptsetup's (a restored initrd without the swap's line), are
+        ones console-boot.py types at."""
+        m = re.search(r"^PROMPT = re\.compile\(rb\"(.*)\"\)$", (TESTVM / "console-boot.py").read_text(), re.M)
+        prompt = re.compile(m.group(1).encode())
+        for text in (b"Enter passphrase for hd0,gpt2 (0f1e2d3c4b5a49688776a5b4c3d2e1f0): ",
+                     f"\r\nPlease unlock disk {MAP}: ".encode(), f"\r\nPlease unlock disk {SMAP}: ".encode(),
+                     f"\r\nPlease enter passphrase for disk {SMAP}: ".encode()):
+            self.assertTrue(prompt.search(text), text)
+        self.assertIn("grep -aqi 'enter passphrase for hd0,gpt2' check-boot-serial.log", MTEXT)
+        self.assertIn("grep -aoiE 'please unlock disk luks-[0-9a-f-]{36}' check-boot-serial.log", MTEXT)
+
+    def test_run_options_as_ht1_and_vm_run_read_them(self):
+        self.assertIn(f'RUN_OPTIONS="{RUN_OPTIONS}"', MTEXT)
+        opts = RUN_OPTIONS.split()
+        self.assertEqual(opts[opts.index("--disk-bus") + 1], "nvme")
+        self.assertEqual(opts[opts.index("--disk-serials") + 1], "BKOLLTEST")
+        self.assertNotIn("--guest-vars", opts)
+        ht1 = (TESTVM / "holttest1d" / "ht1.sh").read_text()
+        self.assertIn('[[ $SBUS == virtio || $SBUS == nvme ]]', ht1)
+        self.assertIn("for f in console-passphrase zfs-passphrase", ht1)
+        # A uefi-vars.fd in the guest dir would be booted on (GVARS): none is written, one there is refused.
+        self.assertIn("GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd}", ht1)
+        self.assertNotRegex(MTEXT, r"(?m)^[^#]*(cp|install)[^\n]*uefi-vars\.fd")
+        self.assertIn("[[ -e uefi-vars.fd ]] && die", MTEXT)
+        vmrun = (TESTVM / "vm-run").read_text()
+        self.assertIn('nvme) disk_args+=(-device "nvme,drive=disk$i,serial=${serials[$i]:-backotter$i}', vmrun)
+        # The check boot boots it as vm-run-options says, through console-boot.py.
+        self.assertIn('python3 "$here/console-boot.py" check-boot-serial.log console-passphrase --', MTEXT)
+        self.assertIn('"$here/vm-run" "${opts[@]}" --snapshot "$DISK"', MTEXT)
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.access(MAKE, os.X_OK))
+        self.assertRegex(MTEXT, r"(?m)^ISO_NAME=linux-lite-8\.2-64bit\.iso$")
+        for args, why in ((["linuxlite"], "usage:"), (["linuxlite8", "/x", "/y", "/z"], "NAME is linuxlite82"),
+                          (["linuxlite82", "/nonexistent.iso", "/y", "/z"], "no such ISO")):
+            r = subprocess.run([BASH, str(MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn(why, r.stderr)
+        w = self.t / "w"
+        iso = self.t / "other.iso"
+        iso.write_text("x")
+        r = subprocess.run([BASH, str(MAKE), "linuxlite82", str(iso), "/y", str(w)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the ISO should be linux-lite-8.2-64bit.iso", r.stderr)
+        iso = self.t / "linux-lite-8.2-64bit.iso"
+        iso.write_text("x")
+        r = subprocess.run([BASH, str(MAKE), "linuxlite82", str(iso), str(self.t / "none.img"), str(w)],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such rescue image", r.stderr)
+        self.assertFalse(w.exists())
+        # A built guest is never overwritten, nor a dir with a uefi-vars.fd used.
+        img = self.t / "rescue.img"
+        img.write_text("x")
+        exe(self.t / "add-ssh-key.sh", "#!/bin/sh\nexit 0\n")
+        w.mkdir()
+        for f, why in (("linuxlite82.qcow2", "already exists; move it away"), ("uefi-vars.fd", "uefi-vars.fd is there")):
+            (w / f).write_text("x")
+            r = subprocess.run([BASH, str(MAKE), "linuxlite82", str(iso), str(img), str(w)], capture_output=True, text=True,
+                               timeout=30, env={**os.environ, "ADD_SSH_KEY": str(self.t / "add-ssh-key.sh")})
+            self.assertEqual(r.returncode, 1)
+            self.assertTrue(why in r.stderr or "needs " in r.stderr, r.stderr)
+            self.assertEqual(sorted(p.name for p in w.iterdir()), [f])
+            (w / f).unlink()
+
+    def test_shellcheck(self):
+        sc = shutil.which("shellcheck")
+        if not sc:
+            self.skipTest("no shellcheck")
+        r = subprocess.run([sc, "-S", "warning", str(MAKE), str(QEMU)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_doc(self):
+        doc = DOC.read_text()
+        sec = doc[doc.index("## HoltTest guest\n"):doc.index("## Real run")]
+        flat = sec.replace("\\\n", " ")
+        self.assertIn(pinned("ISO_SHA256") + "  linux-lite-8.2-64bit.iso", sec)
+        self.assertRegex(flat, r"cmp-run\.sh --reserve 8 12 env TMPDIR=\S+\s+~/backotter-work/linuxlite-wt/testvm/make-linuxlite\.sh linuxlite82")
+        self.assertIn("testvm/pick-host --reserve 8 12", sec)
+        self.assertIn("czerny", sec)
+        self.assertIn("/bkoscratch/rebuild-inputs/linuxlite82/linux-lite-8.2-64bit.iso", sec)
+        self.assertIn("rsync -a --delete --exclude .git --exclude target ./ \"$H\":backotter-work/linuxlite-wt/", sec)
+        runs = re.findall(r"HT_PORT=(\d+) HT_HOLT=\S+ +setsid -f ./cmp-run\.sh --reserve (\d+) (\d+) sudo -E "
+                          r"~/backotter-work/linuxlite-wt/testvm/holttest1d/ht1\.sh linuxlite82 (\S+)", flat)
+        self.assertTrue(runs, "no ht1.sh line")
+        for port, d, m, _ in runs:
+            self.assertTrue(2690 <= int(port) <= 2699)
+            self.assertEqual((d, m), ("14", "4"))
+        self.assertIn("git archive 66adafc2 holt", sec)
+        r = subprocess.run(["git", "-C", str(TESTVM.parent), "log", "--format=%s", "-1", "66adafc2"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            self.assertNotIn("CRYPT_SWAPS_VIEW", r.stdout)
+        self.assertIn("plymouth.enable=0", sec)
+        self.assertIn("does not test the Plymouth-only prompts", re.sub(r"\s+", " ", sec))
+        self.assertIn("/bkoscratch/linuxlite-wt/vms/linuxlite82", sec)
 
 
 if __name__ == "__main__":

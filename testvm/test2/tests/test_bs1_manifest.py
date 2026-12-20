@@ -664,6 +664,96 @@ class Boot66Churn(unittest.TestCase):
         self.assertIn("\nchanged: etc/localtime\n", out)
 
 
+class LinuxLiteChurn(unittest.TestCase):
+    """Linux Lite 8.2 (g3, ubuntu-26.04-20261219-194009): prettypatchll's
+    sed -i writes usr/lib/os-release anew with the same bytes at every boot,
+    and the hourly logo job removes and links the hicolor
+    ubuntu-logo-icon.png again with the same target; new mtimes only, each
+    only with its writer, and only on a Linux Lite baseline (etc/llver)."""
+
+    PRETTY = "usr/lib/systemd/system/prettypatchll.service"
+    LOGO = "etc/cron.hourly/logo"
+    OS_RELEASE = "usr/lib/os-release"
+    ICON = "usr/share/icons/hicolor/256x256/apps/ubuntu-logo-icon.png"
+    TARGET = "/usr/share/icons/ubuntu-logo-icon.png"
+    TEXT = 'NAME="Ubuntu"\nPRETTY_NAME="Linux Lite 8.2"\n'
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/llver", "Linux Lite 8.2\n")
+        put(self.root, self.PRETTY, "[Service]\nExecStart=/etc/llpretty/patchpretty\n")
+        put(self.root, self.LOGO, "#!/bin/sh\n")
+        put(self.root, self.OS_RELEASE, self.TEXT)
+        put(self.root, self.TARGET.lstrip("/"), "PNG").chmod(0o777)
+        (self.root / self.ICON).parent.mkdir(parents=True)
+        os.symlink(self.TARGET, self.root / self.ICON)
+        os.utime(self.root / self.ICON, (1, 1), follow_symlinks=False)
+
+    compare = SlackwareChurn.compare
+
+    def sed(self, text=None):
+        """sed -i: a new file with the (edited) bytes over the old one."""
+        p = self.root / self.OS_RELEASE
+        tmp = p.with_name("sedXYZ")
+        tmp.write_text(self.TEXT if text is None else text)
+        tmp.chmod(0o644)
+        t = time.time() + 100
+        os.utime(tmp, (t, t))
+        os.replace(tmp, p)
+
+    def relink(self, target=TARGET):
+        link = self.root / self.ICON
+        link.unlink()
+        os.symlink(target, link)
+        t = time.time() + 100
+        os.utime(link, (t, t), follow_symlinks=False)
+        (self.root / self.TARGET.lstrip("/")).chmod(0o777)
+
+    def boot(self):
+        self.sed()
+        self.relink()
+
+    def test_a_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Linux Lite: written again at every boot or hour, so with new mtimes, but the same otherwise: "
+                      f"{self.OS_RELEASE} {self.ICON}", out)
+        self.assertIn("changed: 0, of which unexpected: 0", out)
+
+    def test_other_bytes_are_held(self):
+        rc, out = self.compare(lambda: self.sed(self.TEXT.replace("8.2", "8.4")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+
+    def test_another_target_is_held(self):
+        rc, out = self.compare(lambda: self.relink("/usr/share/icons/other-logo.png"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.ICON}\n", out)
+
+    def test_another_mode_is_held(self):
+        rc, out = self.compare(lambda: (self.boot(), os.chmod(self.root / self.OS_RELEASE, 0o600)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertNotIn(f"changed: {self.ICON}", out)
+
+    def test_each_by_its_writer(self):
+        (self.root / self.PRETTY).unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertNotIn(f"changed: {self.ICON}", out)
+
+    def test_not_linux_lite(self):
+        (self.root / "etc/llver").unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("Linux Lite", out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertIn(f"\nchanged: {self.ICON}\n", out)
+
+
 class PearosChurn(unittest.TestCase):
     """pearOS NiceC0re 2026.11's restored boot (the A100, 2026-12-11 and -12):
     its first-login setup cp's usr/local/bin/post_setup again (a new mtime

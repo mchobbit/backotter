@@ -14,16 +14,28 @@
 #
 #   linuxlite-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME
 #
-#   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
-#             not a USB disk, not the one holding ISO or KEYS_DIR, not the
-#             stick's
+#   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL;
+#             the testbed conf's INTERNAL_SERIAL): not a USB disk, not the
+#             one holding ISO or KEYS_DIR (the drive), not the stick's
 #   ISO       linux-lite-8.2-64bit.iso; its sha256 is checked here (the
 #             vendor publishes a sha256 sum and no signature)
-#   KEYS_DIR  BackShot1's keys/ on the backup drive: authorized_keys (root's
+#   KEYS_DIR  BackShot1's keys/ on the drive: authorized_keys (root's
 #             login), ssh_host_ed25519_key{,.pub} (the fixed host key) and
 #             disk-passphrase, the volumes' passphrase (printf '%s', no final
 #             newline, printable ASCII: the one a person types at the
 #             installer's "Encrypt system", at GRUB and in the initramfs)
+#   HOSTNAME  the installed system's host name (the conf's SOURCE_HOST:
+#             a100, x13 or g3)
+#
+# Nothing here is a testbed's: the drive (the stick's own ext4 partition 4,
+# LABEL=bs1-<testbed>, on all three; mybig512's XFS on the A100 before) is
+# only where ISO and KEYS_DIR are, which the caller names.  From the
+# controller, `backshot1 --on TESTBED bootstrap` puts this script and the
+# ISO on the drive and fills in all four (docs/design/linuxlite.md, "Real
+# run").  It refuses a machine not booted by UEFI, or with Secure Boot on
+# (the installed system boots from the ESP's fallback, a copy of Ubuntu's
+# GRUB that the firmware's own keys don't sign, and Linux Lite's kernel is
+# unsigned), before anything is erased.
 #
 # The disk, as Calamares 3.3.14's doAutopartition and kpmcore's sfdisk
 # backend make it (UEFI, GPT; partition.conf: efiSystemPartitionSize 512M,
@@ -130,6 +142,7 @@ USERNAME=tester
 DE_SESSION=xfce
 USER_GROUPS=sudo,adm,cdrom,dip,plugdev,lpadmin,sambashare,users,video
 W=/run/bko-linuxlite
+SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 umask 022    # the installer's: the files written below get its modes
 
 die() { echo "linuxlite-bootstrap: $*" >&2; exit 1; }
@@ -146,6 +159,30 @@ check_passphrase() {
     [[ $(tail -c 1 "$1" | od -An -tx1 | tr -d ' ') != 0a ]] || die "$1 ends with a newline: it must be printf '%s' PASSPHRASE"
     [[ $(tr -dc '\r\n' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a newline or CR in it"
     [[ $(LC_ALL=C tr -d ' -~' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a character that isn't printable ASCII: it must be typeable at GRUB's prompt"
+}
+
+# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
+# global variable GUID's) says on: its value, the byte after the four of
+# attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
+# that is there but can't be read, isn't four bytes of attributes and one
+# of value, or holds anything else dies rather than passing for off.  od
+# reads the whole variable, no -j or -N: the rescue's od (Ubuntu 26.10's
+# uutils 0.12) fails "cannot skip past end of combined input" on an
+# efivarfs file it is asked to skip in, where GNU od reads it.
+secure_boot_on() {
+    local out b=() x
+    [[ -e $1 || -L $1 ]] || return 1
+    out=$(od -An -t u1 -v "$1" 2>&1) || die "can't read $1 (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || die "can't read $1 (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    done
+    (( ${#b[@]} == 5 )) || die "can't read $1: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+    case ${b[4]} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) die "$1's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told" ;;
+    esac
 }
 
 # swap_bytes RAM_BYTES AVAILABLE_BYTES: swapSuggestion for "small" swap: 2 x
@@ -454,6 +491,9 @@ check_passphrase "$KEY"
 for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup cryptsetup find realpath cmp od awk swapon swapoff; do
     command -v $t >/dev/null || die "this system has no $t"
 done
+# Secure Boot off, read from efivarfs: not mounted, it can't be told.
+findmnt -rn -t efivarfs /sys/firmware/efi/efivars >/dev/null || die "efivarfs isn't mounted on /sys/firmware/efi/efivars: whether Secure Boot is on can't be told"
+! secure_boot_on "$SB_VAR" || die "Secure Boot is on: the installed system's fallback GRUB and Linux Lite's kernel aren't signed for this firmware; turn it off in the firmware's setup first"
 grep -qw squashfs /proc/filesystems || modprobe squashfs 2>/dev/null || true
 grep -qw overlay /proc/filesystems || modprobe overlay 2>/dev/null || true
 
@@ -462,19 +502,42 @@ sum=$(sha256sum "$ISO" | awk '{ print $1 }')
 [[ $sum == "$ISO_SHA256" ]] || die "$ISO's sha256 is $sum, not $ISO_SHA256 (linux-lite-8.2-64bit.iso)"
 
 # The disk, by serial and nothing else: not USB, nor the one holding the ISO
-# or the keys (the backup drive), nor the stick's.
-holder() { lsblk -snlpo NAME,TYPE "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }'; }
+# or the keys (the drive: on the testbeds a partition of the stick itself),
+# nor the stick's.  Each check fails closed: a command that errors, or a
+# block device whose disks can't be told, stops the run (sparky-bootstrap.sh's).
+# on_disk SOURCE WHAT: dies if findmnt's SOURCE (a btrfs "[/subvol]" cut
+# off) is on $DISK.  A source that is no block device (tmpfs, a network
+# file system) is on no disk; a block device is on the disks under it
+# (all of them: an md array or an LV may sit on several), a loop device on
+# the one holding its backing file.
+on_disk() {
+    local s=${1%%\[*} d t l bf
+    [[ -n $s ]] || die "can't tell what $2 is mounted from"
+    [[ -b $s ]] || return 0
+    d=$(lsblk -snlpo NAME,TYPE "$s" | awk '$2 == "disk" || $2 == "loop" { print $2, $1 }') ||
+        die "lsblk can't tell which disk holds $2 ($s)"
+    [[ -n $d ]] || die "can't tell which disk holds $2 ($s)"
+    while read -r t l; do
+        if [[ $t == disk ]]; then [[ $l != "$DISK" ]] || die "$2 is on $DISK"; continue; fi
+        # shellcheck disable=SC2015  # die exits: no fall-through
+        bf=$(losetup -nO BACK-FILE "$l" | sed 's/[[:space:]]*$//') && [[ $bf == /* ]] ||
+            die "can't tell what file backs $l ($2)"
+        bf=$(findmnt -nro SOURCE --target "$bf") || die "findmnt can't tell what holds $l's backing file ($2)"
+        on_disk "$bf" "$2"
+    done <<<"$d"
+}
 disks=$(lsblk -dnrpo NAME,TYPE,SERIAL | awk -v s="$SERIAL" '$2 == "disk" && $3 == s { print $1 }')
 [[ -n $disks && $(wc -l <<<"$disks") -eq 1 ]] || die "not exactly one disk has serial $SERIAL (found: $(paste -sd ' ' - <<<"${disks:-none}"))"
 DISK=$disks
-[[ $(lsblk -dno TRAN "$DISK" | tr -d ' ') != usb ]] || die "$DISK (serial $SERIAL) is a USB disk"
+tran=$(lsblk -dno TRAN "$DISK") || die "lsblk can't tell how $DISK (serial $SERIAL) is attached"
+[[ ${tran//[[:space:]]/} != usb ]] || die "$DISK (serial $SERIAL) is a USB disk"
 for p in "$ISO" "$KEYS"; do
-    [[ $(holder "$(findmnt -nro SOURCE --target "$p")") != "$DISK" ]] || die "$p is on $DISK"
+    src=$(findmnt -nro SOURCE --target "$p") || die "findmnt can't tell what holds $p"
+    on_disk "$src" "$p"
 done
-if src=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $src ]]; then
-    [[ $(holder "$src") != "$DISK" ]] || die "the stick is on $DISK"
-fi
-if lsblk -nro MOUNTPOINTS "$DISK" | grep -q .; then die "something on $DISK is mounted"; fi
+if src=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $src ]]; then on_disk "$src" "the stick"; fi
+mps=$(lsblk -nro MOUNTPOINTS "$DISK") || die "lsblk can't list what is mounted from $DISK"
+if grep -q . <<<"$mps"; then die "something on $DISK is mounted"; fi
 part() { case $DISK in *[0-9]) echo "${DISK}p$1" ;; *) echo "$DISK$1" ;; esac; }
 ESP=$(part 1) ROOTP=$(part 2) SWAPP=$(part 3)
 

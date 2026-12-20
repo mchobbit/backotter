@@ -1331,6 +1331,283 @@ fn update_initramfs_keeps_the_auto_resume_device() {
     assert_eq!(mtime(&confd), was);
 }
 
+/// `CRYPT_SWAPS_VIEW` over a fake tree ($R for the target, its
+/// proc/swaps the rescue's with no swap on): each restored image is its
+/// own cryptroot/crypttab (a fake unmkinitramfs copies it there), and
+/// the fake update-initramfs does what cryptsetup's hook does with
+/// /proc/swaps (get_resume_devno's own pipeline): the swap's line only
+/// when the device that pipeline picks is its mapping, /dev/dm-7.  It
+/// also writes in the target's /tmp, whose times are put back.  Linux
+/// Lite 8.2 on g3, 2026-12-19.
+#[test]
+fn crypt_swaps_view_keeps_the_swaps_line() {
+    let t = crate::testutil::TempDir::new("crypt-swaps");
+    let r = t.path().join("root");
+    let tmp = t.path().join("tmp");
+    let boot = r.join("boot");
+    std::fs::create_dir_all(&boot).unwrap();
+    std::fs::create_dir_all(r.join("proc")).unwrap();
+    let rtmp = r.join("tmp");
+    std::fs::create_dir_all(&rtmp).unwrap();
+    let rescue = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+    let swaps = r.join("proc/swaps");
+    let both = "luks-root UUID=r none luks\nluks-swap UUID=s none luks\n";
+    let image = boot.join("initrd.img-7.3.0-linuxlite");
+    let log = r.join("log");
+    let old = age(&rtmp);
+    let reset = |crypttab: &str| {
+        age(&rtmp);
+        std::fs::write(&swaps, rescue).unwrap();
+        std::fs::write(&image, crypttab).unwrap();
+        let _ = std::fs::remove_file(&log);
+    };
+    // cryptsetup-initramfs's get_resume_devno, as it reads /proc/swaps.
+    let hook = "touch \"$R/tmp/x\" && rm \"$R/tmp/x\"; \
+                dev=$(grep ^/dev/ \"$R/proc/swaps\" | sort -rnk3 | head -n 1 | cut -d \" \" -f 1); \
+                for i in \"$R\"/boot/initrd.img-*; do { echo 'luks-root UUID=r none luks'; \
+                [ \"$dev\" = /dev/dm-7 ] && echo 'luks-swap UUID=s none luks'; } > \"$i\"; done";
+    let update =
+        format!("echo \"update-initramfs $*\"; grep '^/dev/' \"$R/proc/swaps\"; {hook}; :");
+    let base = |update: String, extra: &[(&str, String)]| {
+        let mut f: Vec<(&str, String)> = vec![
+            ("chroot", "shift; exec \"$@\"".into()),
+            (
+                "unmkinitramfs",
+                "mkdir -p \"$2/main/cryptroot\" && cp \"$1\" \"$2/main/cryptroot/crypttab\"".into(),
+            ),
+            (
+                "readlink",
+                "[ \"$1\" = -f ] || exit 9; case $2 in /dev/mapper/luks-swap) echo /dev/dm-7 ;; *) exit 1 ;; esac".into(),
+            ),
+            (
+                "blockdev",
+                "[ \"$1\" = --getsize64 ] && [ \"$2\" = /dev/dm-7 ] && echo 8589934592".into(),
+            ),
+            (
+                "mount",
+                "echo \"mount $*\" >> \"$R/log\"; [ \"$1\" = --bind ] && cp \"$3\" \"$3.orig\" && cp \"$2\" \"$3\"".into(),
+            ),
+            ("umount", "echo \"umount $*\" >> \"$R/log\"; mv \"$1.orig\" \"$1\"".into()),
+            ("update-initramfs", update),
+        ];
+        for (n, b) in extra {
+            f.retain(|(m, _)| m != n);
+            f.push((n, b.clone()));
+        }
+        fakes(t.path(), &f)
+    };
+    let script = |names: &str| {
+        format!(
+            "set -- \"$R\" {names} -- chroot \"$R\" update-initramfs -u -k all; {}",
+            CRYPT_SWAPS_VIEW.replace("/boot/", "$R/boot/")
+        )
+    };
+    let out = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let err = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let clean = |what: &str| {
+        assert_eq!(mtime(&rtmp), old, "{what}: the target's /tmp's mtime");
+        assert_eq!(std::fs::read_to_string(&swaps).unwrap(), rescue, "{what}");
+        assert!(!r.join("proc/swaps.orig").exists(), "{what}");
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "{what}: temporary files left"
+        );
+    };
+    let bin = base(update.clone(), &[]);
+
+    // (1) The restored image unlocks the swap, and has no zz-resume-auto:
+    // update-initramfs sees the mapping in /proc/swaps, the remade image
+    // keeps the line, and the view goes after.
+    reset(both);
+    let o = run_script(&script("luks-swap"), &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", err(&o));
+    // The line as the kernel's swap_show writes it: the path padded with
+    // spaces to column 40, a size under 10000000 KiB with two tabs after.
+    assert_eq!(
+        out(&o),
+        format!(
+            "luks-swap: a restored initramfs unlocks it (its cryptroot/crypttab has its line): the chroot's /proc/swaps shows /dev/dm-7 while the initramfs is remade\n\
+             update-initramfs -u -k all\n{:<40}partition\t8388608\t\t0\t\t-2\n",
+            "/dev/dm-7"
+        )
+    );
+    assert_eq!(err(&o), "");
+    assert_eq!(std::fs::read_to_string(&image).unwrap(), both);
+    let l = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        l.starts_with(&format!("mount --bind {}/", tmp.display())),
+        "{l}"
+    );
+    assert!(
+        l.ends_with(&format!(
+            " {}\numount {}\n",
+            swaps.display(),
+            swaps.display()
+        )),
+        "{l}"
+    );
+    assert_eq!(l.lines().count(), 2, "{l}");
+    clean("kept");
+    // A swap of 10000000 KiB or more: one tab after its size, and the
+    // hook still picks it.
+    reset(both);
+    let big = base(
+        update.clone(),
+        &[(
+            "blockdev",
+            "[ \"$1\" = --getsize64 ] && [ \"$2\" = /dev/dm-7 ] && echo 17179869184".into(),
+        )],
+    );
+    let o = run_script(&script("luks-swap"), &big, &r, &tmp, None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).ends_with(&format!(
+            "update-initramfs -u -k all\n{:<40}partition\t16777216\t0\t\t-2\n",
+            "/dev/dm-7"
+        )),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(err(&o), "");
+    assert_eq!(std::fs::read_to_string(&image).unwrap(), both);
+    clean("big");
+
+    // (2) No such line in the restored image: update-initramfs as it is,
+    // no mount, nothing said; and a name load didn't give isn't looked at.
+    for (old, names) in [
+        ("luks-root UUID=r none luks\n", "luks-swap"),
+        (both, "luks-other"),
+    ] {
+        reset(old);
+        let o = run_script(&script(names), &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{}", err(&o));
+        assert_eq!(out(&o), "update-initramfs -u -k all\n", "{names}");
+        assert_eq!(err(&o), "", "{names}");
+        assert!(!log.exists(), "{names}");
+        clean(names);
+    }
+    // No unmkinitramfs in the chroot: as it is.
+    reset(both);
+    let bare = fakes(
+        t.path(),
+        &[
+            ("chroot", "shift; exec \"$@\"".into()),
+            ("update-initramfs", update.clone()),
+        ],
+    );
+    for tool in [
+        "sh", "awk", "grep", "mktemp", "rm", "cat", "touch", "sort", "head", "cut",
+    ] {
+        let at = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|d| std::path::Path::new(d).join(tool))
+            .find(|p| p.exists())
+            .unwrap();
+        std::os::unix::fs::symlink(at, std::path::Path::new(&bare).join(tool)).unwrap();
+    }
+    let o = run_script(&script("luks-swap"), &bare, &r, &tmp, Some(&bare));
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "update-initramfs -u -k all\n");
+    clean("no unmkinitramfs");
+
+    // The chroot's shell is stopped while it unpacks an image (a TERM):
+    // the unpacked dir still goes; nothing read, so update-initramfs as
+    // it is.
+    reset(both);
+    let cut = base(
+        update.clone(),
+        &[(
+            "unmkinitramfs",
+            "mkdir -p \"$2/main/cryptroot\" && cp \"$1\" \"$2/main/cryptroot/crypttab\" && kill -TERM $PPID".into(),
+        )],
+    );
+    let o = run_script(&script("luks-swap"), &cut, &r, &tmp, None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "update-initramfs -u -k all\n");
+    assert!(!log.exists());
+    clean("unpack stopped");
+
+    // The mapping isn't open: a warning, no view.
+    reset(both);
+    let shut = base(update.clone(), &[("readlink", "exit 1".into())]);
+    let o = run_script(&script("luks-swap"), &shut, &r, &tmp, None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "update-initramfs -u -k all\n");
+    assert!(err(&o).starts_with("warning: luks-swap: a restored initramfs unlocks it, but /dev/mapper/luks-swap isn't open"), "{}", err(&o));
+    assert!(!log.exists());
+    clean("not open");
+
+    // The hook leaves the line out all the same: a warning, status 0.
+    reset(both);
+    let deaf = base(
+        "echo \"update-initramfs $*\"; for i in \"$R\"/boot/initrd.img-*; do echo 'luks-root UUID=r none luks' > \"$i\"; done".into(),
+        &[],
+    );
+    let o = run_script(&script("luks-swap"), &deaf, &r, &tmp, None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        err(&o).starts_with(
+            "warning: luks-swap: no remade initramfs's cryptroot/crypttab has its line"
+        ),
+        "{}",
+        err(&o)
+    );
+    clean("left out");
+
+    // (3) update-initramfs's failure is the script's, the view taken away
+    // and no check after it.
+    reset(both);
+    let failing = base(
+        "grep -q '^/dev/dm-7' \"$R/proc/swaps\" || exit 9; exit 5".into(),
+        &[],
+    );
+    let o = run_script(&script("luks-swap"), &failing, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(5), "{}", err(&o));
+    assert_eq!(err(&o), "");
+    clean("failed");
+    // A TERM while update-initramfs runs: the view still goes, status 143,
+    // in each shell.
+    let killed = base(
+        "grep -q '^/dev/dm-7' \"$R/proc/swaps\" && echo saw; kill -TERM $PPID; echo built".into(),
+        &[],
+    );
+    for sh in shells() {
+        reset(both);
+        let o = run_script_in(&sh, &script("luks-swap"), &killed, &r, &tmp, None);
+        assert_eq!(o.status.code(), Some(143), "{sh:?}: {}", err(&o));
+        assert!(out(&o).ends_with("saw\nbuilt\n"), "{sh:?}: {}", out(&o));
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .ends_with(&format!("umount {}\n", swaps.display())),
+            "{sh:?}"
+        );
+        clean(&format!("{sh:?}"));
+    }
+    // The bind fails: the step fails before update-initramfs runs.
+    reset(both);
+    let unbound = base(update.clone(), &[("mount", "exit 32".into())]);
+    let o = run_script(&script("luks-swap"), &unbound, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(32), "{}", err(&o));
+    assert!(!out(&o).contains("update-initramfs"), "{}", out(&o));
+    clean("bind failed");
+    // The view can't be taken away: the step fails, said, even when
+    // update-initramfs succeeded.
+    reset(both);
+    let stuck = base(update.clone(), &[("umount", "exit 32".into())]);
+    let o = run_script(&script("luks-swap"), &stuck, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(
+        err(&o).contains("/proc/swaps: the view of the swaps not taken away"),
+        "{}",
+        err(&o)
+    );
+    // (The fake mount's copy stays, as a real bind would.)
+    std::fs::rename(r.join("proc/swaps.orig"), &swaps).unwrap();
+    clean("stuck");
+}
+
 fn built(extra: &[&str]) -> Built {
     built_from(&sample::bios_mbr(), extra)
 }
@@ -4357,6 +4634,122 @@ fn initramfs_resume_kept() {
         text(built_from(&eos, &[]).stage(Stage::Boot))
             .contains("chroot /mnt/bko-target dracut-rebuild\n")
     );
+}
+
+/// `luks_keyfile` with the swap in a LUKS1 container of its own, in
+/// crypttab as Calamares names it (Linux Lite 8.2's layout), and
+/// initramfs-tools's generator (EXTRA after it).
+fn luks_swap(generator: &str, extra: &str) -> String {
+    let swap = r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#;
+    let name = "luks-c5c5c5c5-0000-4000-8000-000000000005";
+    let j = sample::luks_keyfile()
+        .replacen(
+            swap,
+            r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "c5c5c5c5-0000-4000-8000-000000000005", "label": null, "version": "1"}"#,
+            1,
+        )
+        .replacen(
+            r#""dm_devices": ["#,
+            &format!(
+                r#""dm_devices": [{{"name": "dm-2", "kind": "dm", "size_bytes": 1997586432, "slaves": ["vda2"], "holders": [], "content": {swap},
+                   "dm": {{"dm_name": "{name}", "mapper_path": "/dev/mapper/{name}", "target": "crypt", "crypt_type": "LUKS1"}}}},"#
+            ),
+            1,
+        )
+        .replacen(
+            r#""crypttab": ["#,
+            &format!(
+                r#""crypttab": [{{"name": "{name}", "device": "UUID=c5c5c5c5-0000-4000-8000-000000000005", "key_file": null, "options": ["luks"], "resolves_to": "vda2"}}, "#
+            ),
+            1,
+        )
+        .replacen(
+            r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+            &format!(
+                r#"{{"spec": "/dev/mapper/{name}", "file": "none", "type": "swap", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "dm-2"}}"#
+            ),
+            1,
+        )
+        .replacen(
+            r#""efi": null,"#,
+            &format!(r#""efi": null, "initramfs": {{"generator": "{generator}"{extra}}},"#),
+            1,
+        );
+    assert_eq!(j.matches(name).count(), 4, "{j}");
+    j
+}
+
+/// An initramfs-tools source whose swap is in a LUKS container of its own
+/// (Linux Lite 8.2 on g3, 2026-12-19): the boot stage's update-initramfs
+/// runs inside `CRYPT_SWAPS_VIEW`, given the container's crypttab name,
+/// with or without `UPDATE_INITRAMFS_RESUME`; the plan says why.  No such
+/// container, or another generator: the command as it was.
+#[test]
+fn initramfs_tools_keeps_a_luks_swaps_line() {
+    let name = "luks-c5c5c5c5-0000-4000-8000-000000000005";
+    let view = |inner: &str| {
+        format!(
+            "sh -c {} sh /mnt/bko-target {name} -- {inner}\n",
+            shell_quote(CRYPT_SWAPS_VIEW)
+        )
+    };
+    let resume = format!(
+        "chroot /mnt/bko-target sh -c {}",
+        shell_quote(UPDATE_INITRAMFS_RESUME)
+    );
+    let plain = "chroot /mnt/bko-target update-initramfs -u -k all";
+    for (extra, inner) in [
+        ("", resume.as_str()),
+        (r#", "resume": "auto""#, resume.as_str()),
+        (r#", "resume": "none""#, plain),
+        (
+            r#", "resume": "UUID=5e5e5e5e-0000-4000-8000-000000000002""#,
+            plain,
+        ),
+    ] {
+        let b = built_from(&luks_swap("initramfs-tools", extra), &[]);
+        let bt = text(b.stage(Stage::Boot));
+        let want = view(inner);
+        let at = bt.find(&want).unwrap_or_else(|| panic!("{extra}: {bt}"));
+        assert!(
+            bt[..at].ends_with("# a remade image set without that line is a warning\n"),
+            "{extra}: {bt}"
+        );
+        assert!(
+            bt.contains(&format!("# initramfs-tools: {name} (LUKS, a swap, in crypttab): cryptsetup's hook gives an image the resume device's line in cryptroot/crypttab, from RESUME, else from /proc/swaps")),
+            "{bt}"
+        );
+        // Once, and its warnings reach the terminal.
+        assert_eq!(bt.matches("update-initramfs -u -k all").count(), 1, "{bt}");
+        let c = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(2).is_some_and(|a| a == CRYPT_SWAPS_VIEW))
+            .unwrap();
+        assert!(c.warns);
+        assert!(!c.key_step);
+    }
+    // No LUKS swap: the commands are today's (initramfs_resume_kept).
+    let keyfile = sample::luks_keyfile().replacen(
+        r#""efi": null,"#,
+        r#""efi": null, "initramfs": {"generator": "initramfs-tools"},"#,
+        1,
+    );
+    let bt = text(built_from(&keyfile, &[]).stage(Stage::Boot));
+    assert!(bt.contains(&format!("{resume}\n")), "{bt}");
+    assert!(!bt.contains("CRYPT") && !bt.contains("/proc/swaps"), "{bt}");
+    // The swap LV of LVM on LUKS: its container is the PV's, not a swap.
+    let lvm = sample::fittable_lvm(true).replacen(
+        r#""efi": null,"#,
+        r#""efi": null, "initramfs": {"generator": "initramfs-tools"},"#,
+        1,
+    );
+    assert!(!text(built_from(&lvm, &[]).stage(Stage::Boot)).contains("/proc/swaps"));
+    // dracut's hosts don't run cryptsetup's hook.
+    for g in ["dracut", "booster", "mkinitcpio"] {
+        let bt = text(built_from(&luks_swap(g, ""), &[]).stage(Stage::Boot));
+        assert!(!bt.contains("/proc/swaps"), "{g}: {bt}");
+    }
 }
 
 #[test]

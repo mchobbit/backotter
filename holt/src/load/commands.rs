@@ -9,6 +9,7 @@
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
 use super::layout::{Disk, Layout, Part, TableKind};
+use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
@@ -1919,6 +1920,71 @@ unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto
 [ -z \"$r\" ] || { { [ -n \"$g\" ] || { w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && mv -f \"$w\" \"$k\" && g=1; }; } && printf 'RESUME=%s\\n' \"$r\" > \"$c\"; } || exit; update-initramfs -u -k all; s=$?; \
 [ -z \"$g\" ] || { rm -f \"$c\" && w=$(mktemp) && mv -f \"$k\" \"$w\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
+/// initramfs-tools' update-initramfs, with the LUKS swaps a restored image
+/// unlocked kept in the image it remakes: `sh -c CRYPT_SWAPS_VIEW sh T
+/// NAME... -- COMMAND...` runs COMMAND (the chroot's update-initramfs, or
+/// `UPDATE_INITRAMFS_RESUME`'s script) with the target's /proc/swaps showing
+/// those of NAME's mappings whose line the restored images'
+/// cryptroot/crypttab has.
+///
+/// cryptsetup-initramfs's cryptroot hook writes cryptroot/crypttab: the
+/// lines for / and /usr's devices, crypttab's `initramfs` ones, and the
+/// resume device's (its `get_resume_devno`).  That last one is RESUME when
+/// it is set (conf.d, `UPDATE_INITRAMFS_RESUME`'s zz-resume-auto), else
+/// /proc/swaps' biggest /dev entry: on the source, update-initramfs ran with
+/// the encrypted swap on (Calamares's installs do; so does a running
+/// system), so the image unlocks it; in the chroot no swap is on, the line
+/// is gone, and the restored system never opens its swap (Linux Lite 8.2
+/// on g3, 2026-12-19: swap.target failed, verify's "the same swap is in
+/// use" with it).  So for each NAME (load: a LUKS container in crypttab
+/// that holds a swap) whose line a restored /boot/initrd.img-* has
+/// (unmkinitramfs, in the chroot), its open mapping (`/dev/dm-N`, opened by
+/// assemble and still open: its key isn't needed) goes in a file of the
+/// rescue system's that is bound over T/proc/swaps while COMMAND runs,
+/// its line as the kernel's swap_show writes it: the path padded with
+/// spaces to column 40 (at least one), then `partition` and tabs.  The
+/// hook reads the device with `grep ^/dev/ /proc/swaps | sort -rnk3 |
+/// head -n 1 | cut -d " " -f 1` (initramfs-tools' resume hook too), so a
+/// tab right after the path would give it the whole line, no device.
+/// Nothing is turned on or written on the target, and the hook sees what
+/// it saw at the source's build: the mapping by its /dev path.  T/proc is
+/// an rbind made rslave, so the rescue's own /proc/swaps is untouched.  No
+/// such line (or no unmkinitramfs): COMMAND as it is, no mount.  The view
+/// and the file go on every exit, a signal's too (an EXIT trap; HUP, INT
+/// and TERM exit 129, 130 and 143, ignored while the bind is made and
+/// while it is taken away, and caught again for the check after); a view
+/// not taken away fails the step.  unmkinitramfs unpacks into the
+/// target's /tmp (the rescue's /run may be too small for an image's
+/// firmware); its dir goes on the chroot shell's every exit, and
+/// T/tmp's atime and mtime, kept in a rescue-side file first, are put
+/// back on every exit (not put back: the step fails).  After a COMMAND
+/// that succeeded, a remade image set without a NAME's line is a
+/// `warning:` (the restored system wouldn't unlock it, but boots).
+pub(crate) const CRYPT_SWAPS_VIEW: &str = concat!(
+    "set -f; t=$1; shift; n=; while [ $# -gt 0 ] && [ \"$1\" != -- ]; do n=\"$n $1\"; shift; done; [ $# -gt 1 ] || exit 2; shift; ",
+    "v=$t/proc/swaps; f=; g=; k=; m=; h=; ",
+    "a() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }; ",
+    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; umount \"$v\" || { echo \"$v: the view of the swaps not taken away\" >&2; return 1; }; }; ",
+    "b() { [ -z \"$h\" ] || { h=; touch -r \"$m\" \"$t/tmp\" || { echo \"$t/tmp: its times not put back\" >&2; return 1; }; }; [ -z \"$m\" ] || rm -f \"$m\"; m=; }; ",
+    "trap 'u; rm -f \"$f\"; b' EXIT; a; ",
+    "if [ -d \"$t/tmp\" ] && [ ! -L \"$t/tmp\" ]; then m=$(mktemp) && touch -r \"$t/tmp\" \"$m\" && h=1 || exit; fi; ",
+    "r() { chroot \"$t\" sh -c 'command -v unmkinitramfs >/dev/null || exit 0; d=; c() { [ -z \"$d\" ] || rm -rf \"$d\"; }; trap c EXIT; trap \"exit 1\" HUP INT TERM; ",
+    "for i in /boot/initrd.img-*; do [ -f \"$i\" ] || continue; d=$(mktemp -d) || exit; ",
+    "unmkinitramfs \"$i\" \"$d\" 2>/dev/null; cat \"$d/cryptroot/crypttab\" \"$d/main/cryptroot/crypttab\" 2>/dev/null; rm -rf \"$d\"; d=; done' | awk '$1 !~ /^#/ { print $1 }'; }; ",
+    "o=$(r); for x in $n; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || continue; ",
+    "if d=$(readlink -f \"/dev/mapper/$x\") && z=$(blockdev --getsize64 \"$d\"); then ",
+    "if [ -z \"$f\" ]; then f=$(mktemp) && printf 'Filename\\t\\t\\t\\tType\\t\\tSize\\t\\tUsed\\t\\tPriority\\n' > \"$f\" || exit; fi; ",
+    "z=$((z / 1024)); { printf '%-39s partition\\t%s\\t' \"$d\" \"$z\"; [ \"$z\" -ge 10000000 ] || printf '\\t'; printf '0\\t\\t-2\\n'; } >> \"$f\" || exit; k=\"$k $x\"; ",
+    "echo \"$x: a restored initramfs unlocks it (its cryptroot/crypttab has its line): the chroot's /proc/swaps shows $d while the initramfs is remade\"; ",
+    "else echo \"warning: $x: a restored initramfs unlocks it, but /dev/mapper/$x isn't open: the remade one won't\" >&2; fi; done; ",
+    "if [ -n \"$f\" ]; then [ -f \"$v\" ] || { echo \"$v: not there (the target's /proc isn't mounted)\" >&2; exit 1; }; ",
+    "trap '' HUP INT TERM; mount --bind \"$f\" \"$v\" && g=1 || exit; a; fi; ",
+    "\"$@\"; s=$?; u || { [ \"$s\" -ne 0 ] || s=1; }; a; ",
+    "if [ \"$s\" -eq 0 ] && [ -n \"$k\" ]; then o=$(r); for x in $k; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || ",
+    "echo \"warning: $x: no remade initramfs's cryptroot/crypttab has its line, which the restored one had: the restored system won't unlock it at boot\" >&2; done; fi; ",
+    "b || { [ \"$s\" -ne 0 ] || s=1; }; exit \"$s\""
+);
+
 /// BIOS grub-install onto a disk that may end in a NILFS2 partition: `sh -c
 /// GRUB_BIOS_NILFS2 sh DISK COMMAND...` runs COMMAND with the disk's last
 /// 4 KiB not looking like a NILFS2 superblock.  grub-bios-setup won't embed
@@ -3422,7 +3488,7 @@ impl Builder<'_> {
     /// that a passphrase or key file opens: LUKS1's active ones, LUKS2's
     /// that no token holds (systemd-tpm2's, -fido2's, -recovery's are
     /// another key).  None when the dump doesn't say.
-    fn source_open_keyslots(&self, name: &str) -> Option<u64> {
+    pub(crate) fn source_open_keyslots(&self, name: &str) -> Option<u64> {
         let c = self.layout.slaves(name).first().and_then(|u| self.layout.content(u))?;
         if s(c, "version").as_deref() == Some("1") {
             return num(c, "keyslots_active");
@@ -4219,7 +4285,10 @@ impl Builder<'_> {
             // usec-full-crypt token marks its typed passphrase's slot, so
             // that slot's is copied, before any other's (the user's
             // decision, 2026-12-14).
-            let ks = luks_passphrase_keyslot(&c);
+            // A keyslot the dump found a key file opening
+            // (`content.key_files`) isn't the passphrase's: left out of
+            // the choice while another is left (load/lukskeys.rs).
+            let ks = luks_passphrase_keyslot(&self.passphrase_cost_view(&name, &c));
             if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -4303,18 +4372,38 @@ impl Builder<'_> {
         // boot stage adds the restored key file (restored_key_files).  The
         // key is a passphrase still (plan.json's `unlock`), as crypttab
         // says.
-        let hook_key = if tab_key.is_none() && !keyctl && temp_key_name(&open_as).is_some() {
-            match self.encrypt_hook_key(&name, &open_as) {
-                Some(HookKey::Add(k)) => Some(k),
-                Some(HookKey::Note(n)) => {
+        // Likewise a key file the source's dump found opening it though
+        // crypttab doesn't name it (`content.key_files`: Calamares's
+        // luksbootkeyfile, Linux Lite's /crypto_keyfile.bin in slot 1;
+        // load/lukskeys.rs), put back in the source's slot.
+        let untabbed = if tab_key.is_none() && !keyctl && temp_key_name(&open_as).is_some() {
+            let u = match self.untabbed_key(&name, &open_as) {
+                Some(Untabbed::Add(u)) => Some(u),
+                Some(Untabbed::Note(n)) => {
                     self.notes.push(n);
                     None
                 }
                 None => None,
-            }
+            };
+            let notes = self.recorded_key_notes(&name, &open_as, u.as_ref().map(|u| u.path.as_str()));
+            self.notes.extend(notes);
+            u
         } else {
+            // The dump found a key file opening it, which load can't give
+            // its slot back here: said, not skipped silently.
+            if tab_key.is_none() && self.has_recorded_key_files(&name) {
+                self.notes.push(format!(
+                    "{open_as}: the dump found a key file opening it (content.key_files), but {}: no keyslot of it is added",
+                    if keyctl {
+                        "its passphrase is a key group's (crypttab's keyscript)"
+                    } else {
+                        "its name is one bko-holt can't keep a temporary key under"
+                    }
+                ));
+            }
             None
         };
+        let hook_key = untabbed.as_ref().map(|u| u.path.clone());
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
@@ -4406,7 +4495,8 @@ impl Builder<'_> {
                 )));
                 Some(tmp)
             }
-            (None, None) => hook_key.as_ref().map(|k| {
+            (None, None) => untabbed.as_ref().map(|u| {
+                let k = &u.path;
                 let tmp = format!(
                     "{RUN_DIR}/keys/{}",
                     temp_key_name(&open_as).unwrap_or_default()
@@ -4418,11 +4508,29 @@ impl Builder<'_> {
                     "700",
                     &format!("{RUN_DIR}/keys"),
                 ]));
-                out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={tmp}"), "bs=64", "count=1", "status=none"]).why(format!(
-                    "{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it"
-                )));
+                let why = if u.hook {
+                    format!("{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it")
+                } else {
+                    format!("{open_as}: the key file {k} ({}) gets its key slot back once it's restored; until then a temporary key, and a new passphrase beside it", u.origin())
+                };
+                out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={tmp}"), "bs=64", "count=1", "status=none"]).why(why));
                 tmp
             }),
+        };
+        // The recorded key file's slot is the source's: luksFormat's key
+        // and the new passphrase keep out of it (load/lukskeys.rs,
+        // `slots_around`).
+        // A recorded one whose slot the dump's cryptsetup didn't say: the
+        // temporary key out of the way still, so the passphrase and the
+        // key file take the lowest slots, as they did there.
+        let recorded_slot = untabbed.as_ref().filter(|u| u.recorded).and_then(|u| u.slot);
+        let (mut format_slot, mut ask_slot) = match untabbed.as_ref().filter(|u| u.recorded) {
+            Some(u) if key.is_some() => super::lukskeys::slots_around(
+                u.slot,
+                crate::lukskeys::slots_of(&version),
+                given,
+            ),
+            _ => (None, None),
         };
         let mut why = if key.is_none() {
             format!("LUKS{version} on {dev}: asks for the new passphrase")
@@ -4438,17 +4546,25 @@ impl Builder<'_> {
         // passphrase take other keyslots, so N is free for it.  Else the
         // passphrase crypttab asks for is luksFormat's (typed, or
         // --key-file's), or with mkinitcpio's encrypt hook the new one
-        // asked for beside the temporary key.
-        let (mut format_slot, mut ask_slot) = (None, None);
+        // asked for beside the temporary key.  A key file the dump found
+        // in a keyslot crypttab doesn't name (`recorded_slot`) keeps it:
+        // the other keys keep out of it, and should crypttab's key-slot=
+        // name that same keyslot (which the source's key file held, so the
+        // passphrase never opened it there), the dump's keyslots stand and
+        // a note says so.
         let tab_entry = self
             .layout
             .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
             .cloned();
         match tab_entry.as_ref().map(|e| crypttab_key_slot(e, &version)) {
+            Some(Ok(Some(n))) if recorded_slot == Some(n) => self.notes.push(format!(
+                "{open_as}: crypttab's key-slot={n} names the keyslot the dump found {} opening: the key file goes back in it, and the other keys take the keyslots they'd take without key-slot=",
+                untabbed.as_ref().map(|u| u.path.as_str()).unwrap_or_default()
+            )),
             Some(Ok(Some(n))) => {
                 let file_added = tab_key.as_deref().is_some_and(restorable_key_file)
                     && (given || temp_key_name(&open_as).is_some());
-                let mut others = other_keyslots(n);
+                let mut others = other_keyslots(n).filter(|&i| Some(i) != recorded_slot);
                 if file_added {
                     format_slot = others.next();
                     ask_slot = others.next();
@@ -4482,6 +4598,7 @@ impl Builder<'_> {
                     "luksAddKey".into(),
                     format!("--key-file={tmp}"),
                 ];
+                add.extend(ask_slot.map(|p| format!("--key-slot={p}")));
                 add.extend(
                     a.iter()
                         .filter(|x| {
@@ -4490,13 +4607,16 @@ impl Builder<'_> {
                         })
                         .cloned(),
                 );
-                if let Some(n) = ask_slot {
-                    add.push(format!("--key-slot={n}"));
-                }
                 add.push(dev.clone());
-                let why = match &hook_key {
-                    Some(k) => format!(
-                        "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {k} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had"
+                let why = match &untabbed {
+                    Some(u) if u.hook => format!(
+                        "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had",
+                        u.path
+                    ),
+                    Some(u) => format!(
+                        "{open_as}: crypttab gives it no key file, and {} ({}) has a key slot of its own: asks for the new passphrase, a keyslot beside the key file's, as the source had",
+                        u.path,
+                        u.origin()
                     ),
                     None => format!(
                         "{open_as}: GRUB reads /boot from it (GRUB_ENABLE_CRYPTODISK=y) and asks for a passphrase before crypttab's key file {} can be read: asks for the new passphrase, a keyslot beside the key file's, as the source had",
@@ -11064,21 +11184,45 @@ impl Builder<'_> {
             // crypttab's key field `none`), as the format stage found it
             // (luks: there when the dump was made, a file in the restored
             // tree, a name a temporary key can be kept under).
-            let (k, hook) = match tab
+            // Or one the source's dump found opening it though crypttab
+            // doesn't name it (`content.key_files`, load/lukskeys.rs), back
+            // in the source's key slot at its cost.
+            let (k, hook, untabbed): (String, bool, Option<UntabbedKey>) = match tab
                 .as_ref()
                 .and_then(|e| s(e, "key_file"))
                 .filter(|k| !matches!(k.as_str(), "none" | "-" | ""))
             {
-                Some(k) => (k, false),
+                Some(k) => (k, false, None),
                 None if tab.as_ref().is_some_and(|e| Self::keyctl_key(e).is_some())
                     || temp_key_name(&open_as).is_none() =>
                 {
                     continue;
                 }
-                None => match self.encrypt_hook_key(&name, &open_as) {
-                    Some(HookKey::Add(k)) => (k, true),
+                None => match self.untabbed_key(&name, &open_as) {
+                    Some(Untabbed::Add(u)) => (u.path.clone(), true, Some(u)),
                     _ => continue,
                 },
+            };
+            // The recorded slot and cost (none for crypttab's key file, or
+            // a hook's the dump didn't record: as before).
+            let slot_opts = untabbed.as_ref().map(UntabbedKey::add_options).unwrap_or_default();
+            // A recorded key file is the one the dump tried: a regular
+            // file in the restored tree, reached through no link (else
+            // cryptsetup would read another file, maybe the rescue
+            // system's).  Anything else gets no key slot, and a warning;
+            // the step goes on (the temporary key is still removed, the
+            // new passphrase's slot stays): crypttab doesn't name the
+            // file, and nothing at boot needs it.
+            let plain = |body: String| match untabbed.as_ref().filter(|u| u.recorded) {
+                Some(_) => {
+                    let (r, tq) = (shell_quote(&format!("{t}{k}")), shell_quote(t));
+                    format!(
+                        "if [ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f {tq})\"{} ]; then {body}; else echo {} >&2; fi",
+                        shell_quote(&k),
+                        shell_quote(&format!("warning: {open_as}: the restored {k} isn't a regular file in the restored tree (a link, or missing): no key slot of it is added")),
+                    )
+                }
+                None => body,
             };
             let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
@@ -11133,8 +11277,15 @@ impl Builder<'_> {
             let version = s(&header, "version").unwrap_or_else(|| "2".into());
             let pin = crypttab_key_slot(&e, &version).ok().flatten().filter(|_| !hook);
             // The keyslot costs what the source's did (key_file_keyslot_cost),
-            // not what cryptsetup benchmarks here.
-            let mut new_slice: String = key_file_keyslot_cost(&header, &version, pin)
+            // not what cryptsetup benchmarks here.  A key file the dump
+            // found in its own keyslot has that keyslot's cost already
+            // (`slot_opts`, load/lukskeys.rs): that one, not a guess.
+            let recorded_cost = untabbed.as_ref().is_some_and(|u| !u.cost.is_empty());
+            let mut new_slice: String = (if recorded_cost {
+                Vec::new()
+            } else {
+                key_file_keyslot_cost(&header, &version, pin)
+            })
                 .iter()
                 .map(|a| format!(" {}", shell_quote(a)))
                 .collect();
@@ -11154,10 +11305,9 @@ impl Builder<'_> {
                 .iter()
                 .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
                 .collect();
-            let of_hook = if hook {
-                " (mkinitcpio's FILES=, which its encrypt hook opens it with)"
-            } else {
-                ""
+            let of_hook = match &untabbed {
+                Some(u) => format!(" ({})", u.origin()),
+                None => String::new(),
             };
             if let Some(given) = self.opts.key_file(&open_as) {
                 // Not a file in the restored tree (Debian's keyscript=
@@ -11183,7 +11333,7 @@ impl Builder<'_> {
                     shell_quote(&under),
                 );
                 out.push(
-                    Cmd::new(&["sh", "-c", &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}"))])
+                    Cmd::new(&["sh", "-c", &plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}")))])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
                         .key_step(),
                 );
@@ -11224,7 +11374,7 @@ impl Builder<'_> {
                 out.push(
                     Cmd::new(&["sh", "-c", &format!(
                         "{}; [ ! -e {x} ] || {{ {}; }}",
-                        key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit")),
+                        plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"))),
                         luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
                     )])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
@@ -11976,11 +12126,87 @@ impl Builder<'_> {
                             .str_at(&["boot", "initramfs", "resume"])
                             .is_none_or(|r| r == "auto") =>
                 {
-                    Cmd::new(&["chroot", t, "sh", "-c", UPDATE_INITRAMFS_RESUME])
+                    self.crypt_swaps_view(
+                        t,
+                        Cmd::new(&["chroot", t, "sh", "-c", UPDATE_INITRAMFS_RESUME]),
+                    )
                 }
+                // A LUKS swap in crypttab: its line in the images kept too
+                // (CRYPT_SWAPS_VIEW); none, update-initramfs as it is.
+                Some("initramfs-tools") => self.crypt_swaps_view(
+                    t,
+                    Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
+                ),
                 _ => Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
             },
         )
+    }
+
+    /// initramfs-tools' command INNER, run inside `CRYPT_SWAPS_VIEW` when
+    /// the source has a LUKS swap in crypttab (`luks_swaps`): the
+    /// restored images' line for it stays in the remade ones.  Without
+    /// one, INNER as it is.
+    fn crypt_swaps_view(&self, t: &str, inner: Cmd) -> Cmd {
+        let names = self.luks_swaps();
+        if names.is_empty() {
+            return inner;
+        }
+        let mut argv: Vec<String> = ["sh", "-c", CRYPT_SWAPS_VIEW, "sh", t]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        argv.extend(names.iter().cloned());
+        argv.push("--".into());
+        argv.extend(inner.argv);
+        Cmd {
+            argv,
+            why: Some(format!(
+                "initramfs-tools: {} (LUKS, a swap, in crypttab): cryptsetup's hook gives an image the resume device's line in cryptroot/crypttab, \
+                 from RESUME, else from /proc/swaps, where the source had its swap on and this chroot has none\n\
+                 so the restored images are read first (unmkinitramfs), and each of these whose line they have is shown in the chroot's /proc/swaps \
+                 (a file of the rescue's bound over it) while the initramfs is remade, then taken away; nothing is turned on or written on the target\n\
+                 a remade image set without that line is a warning",
+                names.join(", ")
+            )),
+            warns: true,
+            ..inner
+        }
+    }
+
+    /// The crypttab names of the source's LUKS containers that hold a swap
+    /// directly (Calamares's encrypted swap, `luks-UUID`): what an
+    /// initramfs-tools image may unlock as its resume device.  Each is
+    /// opened under that name by assemble.  A swap LV in a volume group
+    /// on LUKS isn't one: its container is the PV's.
+    fn luks_swaps(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in self.layout.arr(&["storage", "dm_devices"]) {
+            let luks = d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
+                && d.at(&["dm", "crypt_type"])
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.starts_with("LUKS"));
+            if !luks || d.at(&["content", "type"]).and_then(Value::as_str) != Some("swap") {
+                continue;
+            }
+            let Some(dm_name) = d.at(&["dm", "dm_name"]).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = self
+                .layout
+                .crypttab_entry(dm_name, d.at(&["dm", "luks_uuid"]).and_then(Value::as_str))
+                .and_then(|e| s(e, "name"))
+            else {
+                continue;
+            };
+            if crate::sys::safe_dev_name(&name)
+                && !name.starts_with('-')
+                && !name.chars().any(char::is_whitespace)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        out
     }
 
     /// Whether the source's crypttab has a line.

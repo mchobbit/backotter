@@ -548,8 +548,16 @@ the key file in slot 1. The difference is the
 key file's cost: OLD's is cryptsetup's benchmark on the rescue, NEW's is
 the source's, so NEW's restored header matches the source's slot for
 slot. Records: `chopin:/bkoscratch/mocaccino-wt/run{8-old,9-new}/`
-(`log`, `state/luks-*.txt`, `state/bs1-plan.txt`). Awaiting the user's
-approval.
+(`log`, `state/luks-*.txt`, `state/bs1-plan.txt`).
+
+Rerun on the final code, `run10-new` (bko-holt from 0de660ce, whose
+MocaccinoOS plans differ from e7dfe175's only by the boot stage's
+plain-file guard around the key file's `luksAddKey`): PASS, 74 checks;
+source slot 0 passphrase 6159036, slot 1 key file 6403516; restored the
+same, slot for slot; one `luksAddKey --key-slot=1
+--pbkdf-force-iterations=6403516`, inside the guard, which took the add
+branch. Records: `chopin:/bkoscratch/mocaccino-wt/run10-new/`. Awaiting
+the user's approval.
 
 ## Real run (the Thinkpad)
 

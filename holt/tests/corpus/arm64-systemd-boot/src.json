@@ -146,6 +146,8 @@
               "size_bytes": 36700160,
               "clusters": 70526,
               "hidden_sectors": 2048,
+              "sectors_per_track": 0,
+              "heads": 0,
               "media": "0xf8",
               "oem_name": "mkfs.fat",
               "root_cluster": 2,

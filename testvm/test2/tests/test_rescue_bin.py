@@ -1,5 +1,5 @@
-"""RT9's tests (docs/design/rescue-tui.md, "The set and the images", "Files that change"): bko-rescue
-as an optional tool on the images.  stick/img-refresh-rescue.sh's rescue-bin set (a staging set too);
+"""RT9's tests (docs/design/rescue-tui.md, "The set and the images", "Files that change", "Required
+on every image"): bko-rescue as a tool every image carries (the user, 2026-12-14).  stick/img-refresh-rescue.sh's rescue-bin set (a staging set too);
 img_round.py's rescue_check (holt-bin's COMMIT must be rescue-bin's or an ancestor of it) and the
 round's rescue-bin set; img_round_facts.py's commits; img-one.sh's bko-bin.sha256, bko-rescue.commit
 and BKO_PLAN_RESCUE_BIN; img_inputs.py's bins; the swap list; the seven checks.sh and manifest.sh;
@@ -84,7 +84,107 @@ class RescueCheck(unittest.TestCase):
     def test_an_ancestor_passes(self):
         bad, warn, seen = self.check({"netbsd": commits()}, anc=True)
         self.assertEqual((bad, warn), ({}, []))
-        self.assertEqual(seen, [(H40, R40)])   # holt's is asked to be an ancestor of rescue's
+        self.assertEqual(seen[0], (H40, R40))   # holt's is asked to be an ancestor of rescue's
+        # Then the newest floor rescue's has, and holt's has it too.
+        self.assertEqual(seen[1:], [("dd49f613", R40), ("dd49f613", H40)])
+
+    def line(self, order, unknown=()):
+        """An ancestor over the commits ORDER, oldest first, each the parent of the next; one in
+        UNKNOWN is a commit git doesn't have."""
+        def ancestor(a, b):
+            if a in unknown or b in unknown:
+                return f"fatal: Not a valid commit name {a}"
+            return order.index(a) <= order.index(b)
+        return ancestor
+
+    def test_holt_without_a_floor_rescue_has_refuses(self):
+        """Open question 50: holt-bin an ancestor of rescue-bin, but from before a bko-holt commit
+        whose flags or features rescue-bin's bko-rescue passes or asks for: refused, naming the
+        newest such floor rescue-bin has."""
+        old, new = "1" * 40, "2" * 40
+        floors = [f for f, _ in reversed(R.RESCUE_HOLT_FLOORS)]   # oldest first
+        cases = [
+            # holt before every floor, rescue after them all: the newest named.
+            ([old] + floors + [new], "dd49f613"),
+            # rescue between --ssh-key and the features: --ssh-key named.
+            ([old, "3997e3e5", "e6ad44ee", "b45ce8d2", new, "dd49f613"], "b45ce8d2"),
+            # holt with --only-disk and --wipe-secret, rescue with --ssh-key.
+            (["3997e3e5", "e6ad44ee", old, "b45ce8d2", new, "dd49f613"], "b45ce8d2"),
+            # holt before --only-disk only.
+            ([old, "3997e3e5", new, "e6ad44ee", "b45ce8d2", "dd49f613"], "3997e3e5"),
+        ]
+        for order, named in cases:
+            with self.subTest(named=named, order=order):
+                bad, warn = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order))
+                self.assertEqual(warn, [])
+                self.assertIn(f"holt-bin's commit 1111111 predates {named} (", bad["netbsd"])
+                self.assertIn("which rescue-bin's 2222222 relies on", bad["netbsd"])
+                self.assertIn(f"at or after {named} (stick/img-refresh-holt.sh)", bad["netbsd"])
+
+    def test_holt_with_every_floor_rescue_has_passes(self):
+        old, new = "1" * 40, "2" * 40
+        floors = [f for f, _ in reversed(R.RESCUE_HOLT_FLOORS)]
+        for order in (floors + [old, new],                      # both after every floor
+                      [old, new] + floors,                      # both before every floor
+                      ["3997e3e5", "e6ad44ee", old, new, "b45ce8d2", "dd49f613"]):   # the same floors
+            with self.subTest(order=order):
+                bad, warn = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order))
+                self.assertEqual((bad, warn), ({}, []))
+
+    def test_a_floor_git_doesnt_have_is_not_rescues(self):
+        """A floor this repository doesn't have (a branch not merged yet) can't be under rescue-bin's
+        commit: the older floors are checked."""
+        old, new = "1" * 40, "2" * 40
+        order = ["3997e3e5", "e6ad44ee", "b45ce8d2", old, new]
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613",)))
+        self.assertEqual(bad, {})
+        order = ["3997e3e5", "e6ad44ee", old, "b45ce8d2", new]
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613",)))
+        self.assertIn("predates b45ce8d2", bad["netbsd"])
+
+    def test_a_floor_git_cant_place_under_holt_refuses(self):
+        old, new = "1" * 40, "2" * 40
+
+        def ancestor(a, b):
+            if (a, b) == ("dd49f613", old):
+                return "git: timed out"
+            return True
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], ancestor)
+        self.assertIn("can't tell whether dd49f613 is an ancestor of 1111111: git: timed out", bad["netbsd"])
+
+    def test_rescues_older_features_came_after_the_flags(self):
+        """Open question 50: bko-rescue (app/mod.rs ONLY_DISK_FEATURES, WIPE_SECRET_FEATURES) takes a
+        bko-holt listing an older feature as one with the flag.  Checked here against bko-holt's
+        history, not a copy of the table: the commit that first put each such feature in holt/src has
+        the flag's commit as an ancestor."""
+        src = open(os.path.join(WT, "rescue", "src", "app", "mod.rs")).read()
+        flags = {"ONLY_DISK_FEATURES": "3997e3e5", "WIPE_SECRET_FEATURES": "e6ad44ee"}
+        for const, flag in flags.items():
+            m = re.search(r"pub const %s: &\[&str\] = &\[([^\]]*)\];" % const, src)
+            self.assertIsNotNone(m, const)
+            names = [x.strip() for x in m.group(1).split(",") if x.strip()]
+            consts = {"FIT_FEATURE": "fit_per_disk"}
+            names = [consts.get(n, n.strip('"')) for n in names]
+            self.assertEqual(names[0], const.split("_FEATURES")[0].lower())
+            for name in names[1:]:
+                with self.subTest(const=const, feature=name):
+                    r = subprocess.run(["git", "-C", WT, "log", "--format=%H", "--reverse", "-S", '"%s"' % name, "--", "holt/src"],
+                                       capture_output=True, text=True, timeout=120)
+                    first = r.stdout.split()[:1]
+                    if r.returncode or not first:
+                        self.skipTest(f"no history of {name} here: {r.stderr.strip()[:100]}")
+                    a = R.is_ancestor(flag, first[0])
+                    if isinstance(a, str):
+                        self.skipTest(f"{flag} not in this repository: {a}")
+                    self.assertIs(a, True, f"{name} first listed in {first[0][:8]}, which lacks {flag}")
+
+    def test_the_floors_are_in_this_repository_newest_first(self):
+        floors = [f for f, _ in R.RESCUE_HOLT_FLOORS]
+        for a, b in zip(floors[1:], floors):
+            r = R.is_ancestor(a, b)
+            if isinstance(r, str):
+                self.skipTest(f"{a} or {b} not in this repository: {r}")
+            self.assertIs(r, True, f"{a} an ancestor of {b}")
 
     def test_a_later_holt_refuses(self):
         bad, _, _ = self.check({"netbsd": commits()}, anc=False)
@@ -107,21 +207,40 @@ class RescueCheck(unittest.TestCase):
         bad, _, _ = self.check({"netbsd": commits(holt=None)})
         self.assertIn("holt-bin has no COMMIT", bad["netbsd"])
 
-    def test_holt_without_rescue_is_a_warning_until_rt13(self):
+    def test_holt_without_rescue_refuses(self):
+        # (Every image carries bko-rescue since 2026-12-14: no longer a warning.)
         c = {p: commits(rescue=None, rescue_bin=False) for p in ("netbsd", "haiku")}
         bad, warn, _ = self.check(c, plats=("netbsd", "haiku"))
-        self.assertEqual(bad, {})
-        self.assertEqual(warn, ["no bko-rescue in rescue-bin for netbsd, haiku: their images go without it "
-                                "(optional until RT13)"])
+        self.assertEqual(warn, [])
+        self.assertEqual(sorted(bad), ["haiku", "netbsd"])
+        self.assertEqual(bad["netbsd"], "rescue-bin has no bko-rescue, and every image carries one: build it from "
+                                        "aaaaaaaaaaaa (build-holt.sh with HOLT_CRATE=rescue) and fill rescue-bin "
+                                        f"(stick/img-refresh-rescue.sh {H40} netbsd)")
+        bad, _, _ = self.check({"netbsd": commits(holt=None, rescue=None, rescue_bin=False)})
+        self.assertIn("stick/img-refresh-rescue.sh holt-bin's COMMIT netbsd", bad["netbsd"])
+        # Neither binary: refused too (a holt-bin without the platform is no image either).
+        bad, _, _ = self.check({"netbsd": commits(holt=None, rescue=None, holt_bin=False, rescue_bin=False)})
+        self.assertIn("rescue-bin has no bko-rescue", bad["netbsd"])
 
     def test_only_the_platforms_named_are_checked(self):
-        bad, warn, _ = self.check({"netbsd": commits(holt_bin=False)}, plats=("haiku",))
+        bad, warn, _ = self.check({"netbsd": commits(holt_bin=False), "haiku": commits(rescue=H40)}, plats=("haiku",))
         self.assertEqual((bad, warn), ({}, []))
 
-    def test_facts_without_commits_warn(self):
-        bad, warn, _ = self.check(None)
-        self.assertEqual(bad, {})
-        self.assertIn("give no bko-holt or bko-rescue commits", warn[0])
+    def test_facts_without_commits_refuse(self):
+        bad, warn, _ = self.check(None, plats=("netbsd", "haiku"))
+        self.assertEqual(warn, [])
+        self.assertEqual(sorted(bad), ["haiku", "netbsd"])
+        self.assertIn("give no bko-holt or bko-rescue commits (an older stick/ there: sync it)", bad["netbsd"])
+        self.assertEqual(self.check(None, plats=())[:2], ({}, []))
+
+    def test_rescue_missing(self):
+        c = {p: commits() for p in SEVEN}
+        self.assertEqual(R.rescue_missing(c, SEVEN), {})
+        c["haiku"] = commits(rescue=None, rescue_bin=False)
+        del c["illumos"]
+        self.assertEqual(sorted(R.rescue_missing(c, SEVEN)), ["haiku", "illumos"])
+        self.assertIn("img-refresh-rescue.sh", R.rescue_missing(c, SEVEN)["haiku"])
+        self.assertEqual(sorted(R.rescue_missing(None, ("netbsd",))), ["netbsd"])
 
     def test_is_ancestor_in_this_repository(self):
         head = subprocess.run(["git", "-C", WT, "rev-parse", "HEAD"], capture_output=True, text=True)
@@ -141,8 +260,8 @@ class Plan(unittest.TestCase):
         g, rows, pvs = TR.fresh_world()
         for h in g:
             g[h]["facts"]["commits"] = {p: dict(commits(), **over) for p in TR.PLATS}
-            if over.get("rescue_bin", True):   # (a rescue-bin with binaries has its SHA256SUMS)
-                g[h]["facts"]["sets"]["rescue-bin"] = "r" * 64
+            # (a rescue-bin with binaries has its SHA256SUMS; one without has none)
+            g[h]["facts"]["sets"]["rescue-bin"] = "r" * 64 if over.get("rescue_bin", True) else None
         return g, rows
 
     def plan(self, g, rows, anc=True, opts=None):
@@ -154,6 +273,28 @@ class Plan(unittest.TestCase):
         p = self.plan(g, rows)
         self.assertIsNone(p["refused"])
         self.assertEqual(p["warnings"], [])
+
+    def test_no_rescue_bin_on_the_reference_refuses_the_plan(self):
+        g, rows = self.world(rescue=None, rescue_bin=False)
+        p = self.plan(g, rows)
+        self.assertEqual(p["refused"], "the reference chopin has no rescue-bin/SHA256SUMS (every image carries "
+                                       "bko-rescue: stick/img-refresh-rescue.sh fills rescue-bin)")
+        self.assertEqual(R.render(p), ["img-round plan: refused: " + p["refused"]])
+
+    def test_a_platform_missing_from_rescue_bin_refuses_the_plan_even_unbuilt(self):
+        # (Nothing to build: a reused or retested image without bko-rescue would fail its checks.)
+        g, rows = self.world()
+        for h in g:
+            g[h]["facts"]["commits"]["haiku"].update(rescue=None, rescue_bin=False)
+        p = self.plan(g, rows)
+        self.assertTrue(p["refused"].startswith("bko-rescue missing from chopin's rescue-bin (rescue-tui.md, RT9): "
+                                                "haiku: rescue-bin has no bko-rescue"), p["refused"])
+        self.assertNotIn("netbsd", p["refused"])
+        # Facts from an older stick/ (no commits): every platform.
+        g, rows = self.world()
+        del g["chopin"]["facts"]["commits"]
+        p = self.plan(g, rows)
+        self.assertIn("linux: the reference's facts give no bko-rescue (an older stick/ there: sync it)", p["refused"])
 
     def test_a_built_platform_with_a_later_holt_refuses_the_plan(self):
         g, rows = self.world()
@@ -168,13 +309,11 @@ class Plan(unittest.TestCase):
         self.assertIsNone(p["refused"])
         self.assertEqual(p["platforms"]["netbsd"]["action"], "full")
 
-    def test_no_rescue_is_a_warning_in_the_plan_and_its_rendering(self):
-        g, rows = self.world(rescue=None, rescue_bin=False)
-        p = self.plan(g, rows, opts={"full": {"netbsd", "haiku"}, "no_refresh": False})
-        self.assertIsNone(p["refused"])
-        self.assertEqual(p["warnings"], ["no bko-rescue in rescue-bin for netbsd, haiku: their images go without "
-                                         "it (optional until RT13)"])
-        self.assertIn("  warning: no bko-rescue in rescue-bin for netbsd, haiku", "\n".join(R.render(p)))
+    def test_warnings_are_rendered(self):
+        g, rows = self.world()
+        p = self.plan(g, rows)
+        p["warnings"] = ["a warning"]
+        self.assertIn("  warning: a warning", "\n".join(R.render(p)))
 
     def test_a_mismatched_rescue_bin_refuses_the_plan(self):
         g, rows = self.world()
@@ -200,9 +339,9 @@ class Plan(unittest.TestCase):
         g, rows = self.world(rescue=None, rescue_bin=False)
         g["cage"]["facts"]["commits"]["netbsd"]["rescue_bin"] = True
         self.assertIn("no SHA256SUMS on cage (a refresh cut short)", self.plan(g, rows)["refused"])
-        # No binaries and no sums: no set, as before.
+        # No binaries and no sums: no set, which is refused now (every image carries bko-rescue).
         g, rows = self.world(rescue=None, rescue_bin=False)
-        self.assertIsNone(self.plan(g, rows)["refused"])
+        self.assertIn("the reference chopin has no rescue-bin/SHA256SUMS", self.plan(g, rows)["refused"])
 
     def test_the_rescue_bin_set_is_rendered(self):
         g, rows = self.world()
@@ -258,7 +397,7 @@ class Facts(TI.EnvCase):
         return R.parse_facts(r.stdout)["facts"]
 
     def test_no_rescue_bin(self):
-        w = TI.make_world(os.path.join(self.t, "a"))
+        w = TI.make_world(os.path.join(self.t, "a"), rescue=False)
         self.use(w)
         f = self.run_facts(w)
         self.assertIsNone(f["sets"]["rescue-bin"])
@@ -267,7 +406,7 @@ class Facts(TI.EnvCase):
         self.assertNotIn("bko-rescue", f["bin_sizes"]["netbsd"])
 
     def test_a_rescue_bin(self):
-        w = TI.make_world(os.path.join(self.t, "a"))
+        w = TI.make_world(os.path.join(self.t, "a"), rescue=False)
         self.use(w)
         wr(os.path.join(w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
         wr(os.path.join(w, "rescue-bin", "netbsd", "COMMIT"), R40 + "\n")
@@ -285,7 +424,7 @@ class Inputs(TI.EnvCase):
     """img_inputs.py: bko-rescue among the bins when rescue-bin has it; the swap list's rows."""
 
     def test_bins_of_takes_bko_rescue_when_there(self):
-        w = TI.make_world(os.path.join(self.t, "a"))
+        w = TI.make_world(os.path.join(self.t, "a"), rescue=False)
         self.use(w)
         before = TI.II.bins_of("netbsd")
         self.assertNotIn("bko-rescue", before)
@@ -300,32 +439,36 @@ class Inputs(TI.EnvCase):
         finally:
             del os.environ["BKO_RESCUE_BIN"]
 
-    def test_every_platform_swaps_an_optional_bko_rescue_beside_bko_holt(self):
+    def test_every_platform_swaps_a_required_bko_rescue_beside_bko_holt(self):
         for p in SEVEN:
             rows = [r for r in TI.II.swap_rows(p, WT) if r["kind"] == "bin"]
             holt = [r for r in rows if r["path"].endswith("/bko-holt")]
             rescue = [r for r in rows if r["path"].endswith("/bko-rescue")]
             self.assertEqual(len(holt), 1, p)
             self.assertEqual([(r["tree"], r["path"], r["optional"]) for r in rescue],
-                             [(holt[0]["tree"], holt[0]["path"][:-len("bko-holt")] + "bko-rescue", True)], p)
+                             [(holt[0]["tree"], holt[0]["path"][:-len("bko-holt")] + "bko-rescue", False)], p)
 
     def test_an_image_without_bko_rescue_keeps_its_os_manifest(self):
-        # The new optional rows name no path an image before RT9 has: its manifest is as it was.
+        # The rows name no path an image before RT9 has: its manifest is as it was (a refresh of it
+        # that adds bko-rescue keeps its parent's), and its listing misses only bko-rescue's row.
         lines = ["root\t/usr/local/bin/bko-holt\tf\t0\t0\t755\t" + "1" * 64, "root\t/etc/rc\tf\t0\t0\t644\t" + "2" * 64]
         swaps = TI.II.swap_rows("netbsd", WT)
         old = [s for s in swaps if not s["path"].endswith("/bko-rescue")]
-        self.assertEqual(TI.II.os_manifest(lines, swaps)[:2], TI.II.os_manifest(lines, old)[:2])
+        self.assertEqual(TI.II.os_manifest(lines, swaps)[0], TI.II.os_manifest(lines, old)[0])
+        self.assertEqual(set(TI.II.os_manifest(lines, swaps)[1]) - set(TI.II.os_manifest(lines, old)[1]),
+                         {"root:/usr/local/bin/bko-rescue"})
 
 
 class Scripts(unittest.TestCase):
     """The seven platforms' build.sh, checks.sh and manifest.sh, and the layer's."""
 
-    def test_each_build_sh_swaps_and_installs_bko_rescue_if_there(self):
+    def test_each_build_sh_swaps_and_installs_bko_rescue(self):
         for p in SEVEN[1:]:
             text = rd(os.path.join(STICK, p, "build.sh"))
             self.assertRegex(text, r'(?m)^BINS="[^"]*\bbko-holt bko-rescue"', p)
-            self.assertRegex(text, r'\[ ! -f [^]]*in/bko-rescue"? \] \|\| install -m [57]55 |'
-                                   r'if \[ -f "\$here/in/bko-rescue" \]', p)
+            # (always: make-img-bsd.sh refuses a build without one, and in/ has it)
+            self.assertNotRegex(text, r'\[ ! -f [^]]*in/bko-rescue|if \[ -f "\$here/in/bko-rescue" \]', p)
+            self.assertRegex(text, r'(?m)^\s*(install -m [57]55 .*in/bko-rescue|cp .*"\$here/in/bko-rescue")', p)
 
     def test_each_platforms_checks_run_bko_rescues_three(self):
         for p in SEVEN:
@@ -343,7 +486,8 @@ class Scripts(unittest.TestCase):
                     if m[2]:
                         (body,) = re.findall(r"(?ms)^%s\)\n.*?;;$" % re.escape(m[2].strip()), body)
                 self.assertIn(what, body, (p, name))
-                self.assertIn("optional until RT13", body, (p, name))
+                self.assertIn("no bko-rescue on this image (every image has one)\"; exit 1;", body, (p, name))
+                self.assertNotIn("RT13", body, (p, name))
             mf = [x for x in rd(os.path.join(STICK, p, "manifest.sh")).splitlines() if x.startswith("mf bin:bko-rescue ")]
             self.assertEqual(len(mf), 1, p)
             self.assertLess(len(mf[0]), 300, p)
@@ -401,24 +545,64 @@ class Scripts(unittest.TestCase):
                 got, out = self.run_checks('case $1 in --check-tty) echo "check-tty: FAIL: x"; exit 1 ;; esac\n', p)
                 self.assertEqual(got["rescue-tty"], "FAIL", out)
 
-    def test_no_bko_rescue_passes_with_a_warning(self):
+    def test_no_bko_rescue_fails(self):
         for p in SEVEN:
             with self.subTest(platform=p):
                 got, out = self.run_checks(None, p)
-                self.assertEqual(got, {"bko-rescue": "ok", "rescue-tty": "ok", "rescue-profile": "ok"}, out)
-                self.assertEqual(out.count("warning: no bko-rescue on this image (optional until RT13)"), 3)
+                self.assertEqual(got, {"bko-rescue": "FAIL", "rescue-tty": "FAIL", "rescue-profile": "FAIL"}, out)
+                self.assertEqual(out.count("no bko-rescue on this image (every image has one)"), 3)
 
-    def test_the_layer_installs_bko_rescue_if_there_with_the_machine_check(self):
+    def test_no_check_anywhere_lets_an_image_without_bko_rescue_pass(self):
+        for f in [os.path.join(STICK, p, "checks.sh") for p in SEVEN] + [
+                os.path.join(STICK, "linux", n) for n in ("replug-checks.sh", "toram-repo-checks.sh")]:
+            text = rd(f)
+            self.assertNotIn("optional until RT13", text, f)
+            self.assertNotRegex(text, r"bko-rescue[^\n]*exit 0; }", f)
+
+    def test_the_layer_requires_bko_rescue_with_the_machine_check(self):
         text = rd(os.path.join(STICK, "build-backotter-layer.sh"))
         self.assertIn('f=$BKO_RESCUE_BIN/$BIN_OS/bko-rescue', text)
+        self.assertIn('[[ -f $f ]] || die "no $f: every image carries bko-rescue', text)
         self.assertIn('[[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary', text)
-        self.assertIn('rm -f "$1/usr/local/bin/bko-rescue"', text)
+        self.assertNotIn('rm -f "$1/usr/local/bin/bko-rescue"', text)
+        self.assertNotIn("RESCUE=no", text)
+        self.assertIn('install -D -o root -g root -m 755 "$BKO_RESCUE_BIN/$BIN_OS/bko-rescue"', text)
         self.assertIn('rescue_v=$(in_root bko-rescue --version)', text)
+        # (Checked before OUT_DIR is touched: check_bin_files runs before the first mkdir -p "$OUT".)
+        self.assertLess(text.index("\ncheck_bin_files\n"), text.index('mkdir -p "$OUT"'))
 
-    def test_make_img_bsd_copies_bko_rescue_if_there(self):
+    def test_the_layer_refuses_a_missing_bko_rescue_for_either_architecture(self):
+        if not BASH:
+            self.skipTest("no bash")
+        text = rd(os.path.join(STICK, "build-backotter-layer.sh"))
+        body = text[text.index("check_bin_files() {"):text.index("\ncheck_bin_files\n")]
+        for arch, bin_os, machine in (("amd64", "linux", "3e00"), ("arm64", "linux-arm64", "b700")):
+            with self.subTest(arch=arch):
+                t = tempfile.mkdtemp(prefix="t2-rt9-layer-")
+                self.addCleanup(shutil.rmtree, t, True)
+                for d, n in (("bb", "restic-bko"), ("bb", "rustic-bko"), ("hb", "bko-holt")):
+                    wr(os.path.join(t, d, bin_os, n), "x\n", 0o755)
+                script = ('die() { echo "build-backotter-layer: $*" >&2; exit 1; }\n'
+                          f'elf_machine() {{ echo {machine}; }}\nARCHIVERS=(restic-bko rustic-bko)\n'
+                          f'BKO_BIN={t}/bb BKO_HOLT_BIN={t}/hb BKO_RESCUE_BIN={t}/rb BIN_OS={bin_os} '
+                          f'ELF_MACHINE={machine} BKO_ARCH={arch}\n' + body + "\ncheck_bin_files\necho checked\n")
+                r = subprocess.run([BASH, "-c", script], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"no {t}/rb/{bin_os}/bko-rescue: every image carries bko-rescue", r.stderr)
+                self.assertIn(f"img-refresh-rescue.sh COMMIT {bin_os}", r.stderr)
+                wr(os.path.join(t, "rb", bin_os, "bko-rescue"), "x\n", 0o755)
+                r = subprocess.run([BASH, "-c", script], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout), (0, "checked\n"), r.stderr)
+
+    def test_make_img_bsd_requires_bko_rescue(self):
         text = rd(os.path.join(STICK, "make-img-bsd.sh"))
         self.assertIn("BKO_RESCUE_BIN=${BKO_RESCUE_BIN:-$WORK/rescue-bin}", text)
-        self.assertIn('cp "$BKO_RESCUE_BIN/$PLATFORM/bko-rescue" "$work/in/"', text)
+        self.assertIn('[[ -f $BKO_RESCUE_BIN/$PLATFORM/bko-rescue ]] ||\n'
+                      '    die "no $BKO_RESCUE_BIN/$PLATFORM/bko-rescue: every image carries bko-rescue', text)
+        self.assertIn('\ncp "$BKO_RESCUE_BIN/$PLATFORM/bko-rescue" "$work/in/"\n', text)
+        # (Before the builder is touched: the check comes before the work directory and the VM.)
+        self.assertLess(text.index('[[ -f $BKO_RESCUE_BIN/$PLATFORM/bko-rescue ]]'), text.index('cp "$BKO_HOLT_BIN'))
+        self.assertNotIn("optional until RT13", text)
 
 
 class ImgOne(unittest.TestCase):
@@ -471,13 +655,22 @@ class ImgOne(unittest.TestCase):
         self.assertEqual(pv["bins"]["rescue_commit"], R40)
         self.assertEqual(pv["bins"]["bko-rescue"], sha("rescue\n"))
 
-    def test_without_one_a_warning(self):
-        r = self.run_one(BKO_PLAN_RESCUE_BIN="none")
-        self.assertEqual(r.returncode, 0, r.stderr + rd(os.path.join(self.d, "result.txt")))
-        self.assertNotIn("bko-rescue", rd(os.path.join(self.d, "bko-bin.sha256")))
-        self.assertFalse(os.path.exists(os.path.join(self.d, "bko-rescue.commit")))
-        self.assertIn("warning: no bko-rescue", rd(os.path.join(self.d, "result.txt")))
-        self.assertNotIn("rescue_commit", json.loads(rd(os.path.join(self.d, "provenance.json")))["bins"])
+    def test_without_one_refused_before_anything_moves(self):
+        wr(os.path.join(self.d, "old.img"), "the set before\n")
+        for env in ({"BKO_PLAN_RESCUE_BIN": "none"}, {}):
+            r = self.run_one(**env)
+            self.assertEqual(r.returncode, 5, r.stderr)
+            self.assertIn("rescue-bin/netbsd/bko-rescue: every image carries bko-rescue; fill rescue-bin "
+                          "(stick/img-refresh-rescue.sh COMMIT netbsd", r.stderr)
+            self.assertEqual(os.listdir(self.d), ["old.img"])
+
+    def test_without_its_commit_refused_before_anything_moves(self):
+        self.rescue()
+        os.remove(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"))
+        r = self.run_one(BKO_PLAN_RESCUE_BIN=sha("sums of rescue-bin\n"))
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("rescue-bin/netbsd/bko-rescue has no COMMIT (a refresh cut short)", r.stderr)
+        self.assertEqual(os.listdir(self.d), [])
 
     def test_a_rescue_bin_that_moved_since_the_plan_refuses(self):
         self.rescue()
@@ -499,6 +692,8 @@ class ImgOne(unittest.TestCase):
         self.assertEqual(os.listdir(self.d), [])
 
     def test_a_rescue_bin_the_plan_had_and_the_host_lost_refuses(self):
+        self.rescue()
+        os.remove(os.path.join(self.w, "rescue-bin", "SHA256SUMS"))
         r = self.run_one(BKO_PLAN_RESCUE_BIN=sha("sums of rescue-bin\n"))
         self.assertEqual(r.returncode, 5, r.stderr)
         self.assertIn("rescue-bin/SHA256SUMS is missing", r.stderr)
@@ -666,8 +861,9 @@ RB_W = "backotter-work"
 @unittest.skipUnless(RD.REAL_RSYNC, "no rsync here")
 class PromoteRescue(unittest.TestCase):
     """testvm/promote-bins.sh carries rescue-bin as it carries holt-bin: checked by a manifest,
-    under the image locks, refused while a round holds the host; none on the source is said and
-    skipped (optional until RT13); an unsealed source (no SHA256SUMS, or a bko-rescue without its
+    under the image locks, refused while a round holds the host; none on the source FAILS the set
+    when --sets names it (every image carries bko-rescue; with no --sets it is said, not failed),
+    the other sets still going; an unsealed source (no SHA256SUMS, or a bko-rescue without its
     line) goes nowhere; an arm64 host gets linux-arm64/ alone."""
 
     def setUp(self):
@@ -704,17 +900,58 @@ class PromoteRescue(unittest.TestCase):
         r = self.pb("--sets", "rescue-bin", "cage")
         self.assertIn("cage rescue-bin: up to date (7 files)", r.stdout)
 
+    def test_under_a_locale_that_sorts_otherwise(self):
+        # 2026-12-15 (promote-bins.sh --sets holt-bin,rescue-bin all, on Bigfoot): the lists are
+        # sorted in C's order, ./SHA256SUMS before ./freebsd/; comm under en_US.UTF-8 called them
+        # unsorted ("comm: file 1 is not in sorted order") and could have miscounted.  A copy of
+        # one file, and a file there that the source hasn't (README: C puts it before ./freebsd/).
+        loc = next((n for n in subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.split()
+                    if n.lower().replace("-", "") == "en_us.utf8"), None) if shutil.which("locale") else None
+        if not loc:
+            self.skipTest("no en_US.UTF-8 locale here")
+        env = {"LC_ALL": loc, "LANG": loc}
+        r = self.w.run([RD.PROMOTE, "--sets", "rescue-bin", "cage"], env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cage rescue-bin: 7 of 7 files copied from chopin, all 7 checked by sha256", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+        self.w.put("cage", f"{self.rb}/linux/COMMIT", H40 + "\n")
+        self.w.put("cage", f"{self.rb}/README", "a file only cage has\n")
+        r = self.w.run([RD.PROMOTE, "--dry-run", "--sets", "rescue-bin", "cage"], env=env)
+        self.assertIn("cage rescue-bin: would copy 1 of 7 files (./linux/COMMIT); "
+                      "1 there that chopin hasn't (./README), kept", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+        r = self.w.run([RD.PROMOTE, "--sets", "rescue-bin", "cage"], env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cage rescue-bin: 1 of 7 files copied from chopin, all 7 checked by sha256; "
+                      "1 there that chopin hasn't (./README), kept", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+        self.assertEqual(self.w.read("cage", f"{self.rb}/linux/COMMIT"), R40 + "\n")
+        r = self.w.run([RD.PROMOTE, "--sets", "rescue-bin", "cage"], env=env)
+        self.assertIn("cage rescue-bin: up to date (7 files; 1 there that chopin hasn't (./README), kept)", r.stdout)
+        self.assertNotIn("sorted order", r.stderr)
+
     def test_a_default_promotion_takes_it(self):
         r = self.pb("--dry-run", "cage")
         self.assertIn("promoting bko-bin, cmp-bin, holt-bin, rescue-bin from chopin", r.stdout)
         self.assertIn("cage rescue-bin: would copy 7 of 7 files", r.stdout)
 
-    def test_none_on_the_source_is_said_and_skipped(self):
+    def test_none_on_the_source_fails_the_set_and_the_rest_goes(self):
         shutil.rmtree(os.path.join(self.w.home("chopin"), self.rb))
         r = self.pb("--sets", "holt-bin,rescue-bin", "cage")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("rescue-bin: none on chopin (no PLATFORM/bko-rescue in chopin:backotter-work/rescue-bin): "
-                      "nothing to promote (bko-rescue is optional until RT13)", r.stdout)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("rescue-bin: FAILED: none on chopin (no PLATFORM/bko-rescue in chopin:backotter-work/rescue-bin), "
+                      "and every image carries bko-rescue: fill it there first", r.stdout)
+        self.assertIn("FAILED: rescue-bin@chopin", r.stdout)
+        self.assertIsNotNone(self.w.read("cage", f"{RB_W}/holt-bin/linux/bko-holt"))
+        self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
+
+    def test_none_on_the_source_without_sets_is_said_not_failed(self):
+        # (a routine promotion with no --sets: its exit speaks for the sets that went)
+        shutil.rmtree(os.path.join(self.w.home("chopin"), self.rb))
+        r = self.pb("cage")
+        self.assertIn("rescue-bin: NOT PROMOTED: none on chopin", r.stdout)
+        self.assertNotIn("rescue-bin@chopin", r.stdout)
+        self.assertNotIn("rescue-bin: FAILED", r.stdout)
         self.assertIsNotNone(self.w.read("cage", f"{RB_W}/holt-bin/linux/bko-holt"))
         self.assertFalse(os.path.exists(os.path.join(self.w.home("cage"), self.rb)))
 
@@ -769,7 +1006,8 @@ class PromoteRescue(unittest.TestCase):
 class XcopyRescue(unittest.TestCase):
     """stick/img-xcopy.sh brings DEST's rescue-bin along with an image that has a bko-rescue, as
     it brings holt-bin (test_img.XcopyHolt's stubs: an ssh that runs the remote side in a
-    directory here, real rsync through it); never a failed platform for it (optional until RT13)."""
+    directory here, real rsync through it); never a failed platform for it (the image carries its
+    own bko-rescue, and no test runs DEST's rescue-bin)."""
     HOLT, RESC = sha("holt\n"), sha("new rescue\n")
     HC, RC = "b" * 40, "c" * 40
 
@@ -844,14 +1082,16 @@ exec sh -c "$*"
     def test_an_image_without_bko_rescue_leaves_dests(self):
         wr(os.path.join(self.w, "images", "netbsd", "bko-bin.sha256"), "%s  ./bko-holt\n" % self.HOLT)
         r = self.run_it()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("netbsd: the image has no bko-rescue: DEST's rescue-bin/netbsd left as it is", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # (an older image: a WARNING, still copied)
+        self.assertIn("netbsd: WARNING: DEST's rescue-bin/netbsd NOT brought in line with the image (its pin goes "
+                      "without bko-rescue): the image has no bko-rescue (built before every image carried one; "
+                      "img-publish won't take it): DEST's rescue-bin/netbsd left as it is", r.stderr)
         self.untouched()
 
     def test_this_hosts_rescue_bin_moved_is_a_warning(self):
         wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "newer rescue\n", 0o755)
         r = self.run_it()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # (optional until RT13: not a failed platform)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # (DEST's rescue-bin: not a failed platform)
         self.assertIn("netbsd: WARNING: DEST's rescue-bin/netbsd NOT brought in line with the image", r.stderr)
         self.assertIn("stick/img-refresh-rescue.sh %s netbsd there" % self.RC, r.stderr)
         self.untouched()

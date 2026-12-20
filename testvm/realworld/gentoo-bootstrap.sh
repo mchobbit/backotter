@@ -17,7 +17,7 @@
 #
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
 #             not a USB disk, not the stick's, not the backup drive's
-#   HOSTNAME  the installed system's host name, default thinkpad
+#   HOSTNAME  the installed system's host name, default a100
 #   --init    systemd (the default: LUKS2 holding LVM, --layout luks-esp)
 #             or openrc (btrfs, --layout btrfs); --layout is the init's own
 #             and may be left out
@@ -31,8 +31,9 @@
 # drive).
 #
 # Takes no secrets on its command line or in its environment.  The backup
-# drive is LABEL=mybig512, wherever it is mounted (/mnt/bs1-backup, as
-# backshot1's $DRIVE does, when nothing has it).  Its backshot1/keys/ gives
+# drive is LABEL=mybig512 (an XFS), or BACKUP_LABEL and BACKUP_FSTYPE in the
+# environment, wherever it is mounted (/mnt/bs1-backup, as backshot1's $DRIVE
+# does, when nothing has it).  Its backshot1/keys/ gives
 # the volume's passphrase (disk-passphrase: no final newline, printable
 # ASCII, since it is typed at the first boot), root's authorized_keys and
 # the fixed host key ssh_host_ed25519_key{,.pub}.  The passphrase is read
@@ -105,7 +106,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
 USAGE="usage: gentoo-bootstrap.sh [--detach] [--init systemd|openrc] [--layout luks-esp|btrfs] [--inputs DIR] SERIAL [HOSTNAME]"
-BACKUP_LABEL=mybig512
+BACKUP_LABEL=${BACKUP_LABEL:-mybig512} BACKUP_FSTYPE=${BACKUP_FSTYPE:-xfs}
 # make-bootstrap.sh's GENTOO_STAGE3, the systemd one (test2's
 # test_gentoo_bootstrap.py checks that they agree).
 STAGE3=stage3-amd64-systemd-20261108T170107Z.tar.xz
@@ -128,9 +129,33 @@ MAP=cryptroot
 VG=vg0
 BOOT_LABEL=gentoo
 BOOT_LOADER='\EFI\gentoo\grubx64.efi'
-SECURE_BOOT_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e98c2b0e0b8c
+SECURE_BOOT_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 
 die() { echo "gentoo-bootstrap: $*" >&2; exit 1; }
+
+# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
+# global variable GUID's) says on: its value, the byte after the four of
+# attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
+# that is there but can't be read, isn't four bytes of attributes and one
+# of value, or holds anything else dies rather than passing for off.  od
+# reads the whole variable, no -j or -N: the rescue's od (Ubuntu 26.10's
+# uutils 0.12) fails "cannot skip past end of combined input" on an
+# efivarfs file it is asked to skip in, where GNU od reads it.
+secure_boot_on() {
+    local out b=() x
+    [[ -e $1 || -L $1 ]] || return 1
+    out=$(od -An -t u1 -v "$1" 2>&1) || die "can't read $1 (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || die "can't read $1 (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    done
+    (( ${#b[@]} == 5 )) || die "can't read $1: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+    case ${b[4]} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) die "$1's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told" ;;
+    esac
+}
 say() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 # check_passphrase FILE: its shape, never its bytes: 8 to 512 of them,
@@ -191,7 +216,7 @@ fi
 gentoo_layout=luks-esp root_fs=ext4
 [[ $layout != btrfs ]] || gentoo_layout=efi-btrfs root_fs=btrfs
 SERIAL=${pos[0]}
-HOSTNAME_=${pos[1]:-thinkpad}
+HOSTNAME_=${pos[1]:-a100}
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
 [[ $HOSTNAME_ =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "HOSTNAME \"$HOSTNAME_\" isn't a plain host name"
 CMDLINE=${BKO_GENTOO_CMDLINE:-}
@@ -310,8 +335,7 @@ trap on_exit EXIT
 [[ -f /cdrom/.disk/backotter.json ]] || die "this isn't the BackOtter rescue stick (no /cdrom/.disk/backotter.json)"
 [[ -d /sys/firmware/efi ]] || die "this system wasn't booted by UEFI"
 findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars
-# The firmware's SecureBoot variable: 4 attribute bytes, then 1 if it's on.
-if [[ -r $SECURE_BOOT_VAR && $(od -An -tu1 -j4 -N1 "$SECURE_BOOT_VAR" | tr -d ' ') == 1 ]]; then
+if secure_boot_on "$SECURE_BOOT_VAR"; then
     die "Secure Boot is on: Gentoo's GRUB here is unsigned (no shim); turn Secure Boot off in the firmware's setup"
 fi
 for t in sha256sum gpgv tar xz cryptsetup pvcreate vgcreate lvcreate vgchange pvs vgs sfdisk wipefs blockdev \
@@ -328,8 +352,8 @@ getent ahosts distfiles.gentoo.org >/dev/null || die "distfiles.gentoo.org doesn
 drive=$({ findmnt -nro TARGET -S "LABEL=$BACKUP_LABEL" || true; } | awk 'NR == 1')
 if [[ -z $drive ]]; then
     mkdir -p /mnt/bs1-backup
-    modprobe -q xfs 2>/dev/null || true
-    mount "LABEL=$BACKUP_LABEL" /mnt/bs1-backup || die "can't mount LABEL=$BACKUP_LABEL"
+    modprobe -q "$BACKUP_FSTYPE" 2>/dev/null || true
+    mount -t "$BACKUP_FSTYPE" "LABEL=$BACKUP_LABEL" /mnt/bs1-backup || die "can't mount LABEL=$BACKUP_LABEL"
     drive=/mnt/bs1-backup
 fi
 KEYS=$drive/backshot1/keys

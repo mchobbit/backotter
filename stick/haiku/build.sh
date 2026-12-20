@@ -47,7 +47,7 @@ CONFIG_SECTORS=524288           # marker.py's config.img, 256 MiB
 ROOM_MB=256                     # free space in the BFS
 lib=system/non-packaged/lib/backotter
 BINDIR=/system/non-packaged/bin
-BINS="rustic-bko bko-holt bko-rescue"   # in BINDIR (Haiku has no restic-bko); bko-rescue optional until RT13
+BINS="rustic-bko bko-holt bko-rescue"   # in BINDIR (Haiku has no restic-bko); every image has bko-rescue (make-img-bsd.sh)
 
 disks=() mounts=()
 cleanup() {
@@ -184,8 +184,7 @@ assemble() {
     # --- The layout ------------------------------------------------------------------
     esp_start=$(entry 2 8) esp_sectors=$(entry 2 12)
     used_kb=$(du -sk src/system src/home | awk '{ n += $1 } END { print n }')
-    ours_kb=$(du -skL in/rustic-bko in/bko-holt | awk '{ n += $1 } END { print n }')
-    [ ! -f in/bko-rescue ] || ours_kb=$((ours_kb + $(du -skL in/bko-rescue | cut -f1)))
+    ours_kb=$(du -skL in/rustic-bko in/bko-holt in/bko-rescue | awk '{ n += $1 } END { print n }')
     # BFS keeps small attributes in the inodes, which du doesn't count: 10%
     # for those, the journal and the indices.
     bfs_sectors=$(( ((used_kb + ours_kb) * 11 / 10 + ROOM_MB * 1024) * 2 ))
@@ -347,8 +346,7 @@ EOF
 
     mkdir -p "$lib" system/non-packaged/bin .disk
     install -m 755 ../in/console ../in/remote-access ../in/boot ../in/on-serial.py "$lib/"
-    install -m 755 ../in/rustic-bko ../in/bko-holt system/non-packaged/bin/
-    [ ! -f ../in/bko-rescue ] || install -m 755 ../in/bko-rescue system/non-packaged/bin/
+    install -m 755 ../in/rustic-bko ../in/bko-holt ../in/bko-rescue system/non-packaged/bin/
     install -m 444 ../in/backotter.json .disk/
 }
 

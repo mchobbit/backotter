@@ -78,7 +78,7 @@ exit {rc}
         moves_m = [("/etc/os-release", str(self.osrel)), ("/etc/gentoo-release", str(self.gentoo)), ("/var/db/pkg", str(self.db))]
         moves_p = [("/etc/gentoo-release", str(self.gentoo)), ("/var/db/pkg", str(self.db))]
         moves_d = [("/etc/luet/luet.yaml", str(self.yaml)), ("/var/luet/db /var/cache/luet", f"{self.t}/var-luet-default {self.cachedir}")]
-        return ("is_sysupdate() { return 1; }\nis_puppy() { return 1; }\n"
+        return ("is_sysupdate() { return 1; }\nis_easyos() { return 1; }\nis_puppy() { return 1; }\n"
                 + function(COMMON, "is_mocaccino", moves_m) + function(COMMON, "luet_db", moves_d)
                 + function(COMMON, "luet_packages", [("/run/bs1-luet.", f"{self.rundir}/bs1-luet.")])
                 + function(COMMON, "package_list", moves_p))

@@ -20,13 +20,13 @@
 # Everything is written in WORK_DIR: the stick's
 # copy (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB NVMe disk
 # (serial BKOMOCTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, console
+# labelled mybig512, as the A100's), OVMF's variables, keys, console
 # logs.  The drive is staged over SSH as mybig512 is: the ISO and the script
 # in backshot1/mocaccino/, the keys in backshot1/keys/ with a fresh
 # disk-passphrase (24 lower-case letters and digits, which QEMU's sendkey
 # names as themselves; no final newline, as BackShot1 keeps it).  The
 # firmware is OVMF's Secure Boot build with an empty store, so Secure Boot is
-# off but supported, as on the Thinkpad.  8 GiB of RAM, as the Thinkpad has.
+# off but supported, as on the A100.  8 GiB of RAM, as the A100 has.
 # Three boots:
 #
 #   rescue     the stick, the blank disk and the drive: mocaccino-bootstrap.sh;
@@ -165,7 +165,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOMOCTEST HOST=moctest
 TDEV=nvme0n1 SIZE=40G           # the target disk
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/mocaccino
 KD=$B/backshot1/keys
@@ -175,7 +175,7 @@ die() { echo "mocaccino-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos"
 # The record's fields as the rehearsal prints them (REC_FIELDS, run on the
 # guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
 # have written (want_family_a, a pattern): family A, dracut, GRUB's reason
@@ -322,7 +322,7 @@ vm() {      # vm NAME [rescue|drive|-|restored] [typed]: starts QEMU in the back
     local d=(-drive "if=none,id=internal,format=qcow2,file=$disk" -device "nvme,drive=internal,serial=$serial")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the A100).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")

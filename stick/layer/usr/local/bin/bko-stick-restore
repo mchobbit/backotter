@@ -3,7 +3,8 @@
 #
 # Usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID]
 #                          [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]...
-#                          [--passphrase-file FILE]... [--dry-run]
+#                          [--passphrase-file FILE]... [--accept-empty DEV]...
+#                          [--dry-run]
 #        (as root: from the stick's shell, menu item 6 or the GRUB entries;
 #        docs/design/stick-restore-boot.md, docs/design/boot-menu.md)
 #
@@ -44,6 +45,21 @@
 #   --passphrase-file FILE  a passphrase, from a file in RAM (no final
 #                         newline), tried for every encrypted volume before
 #                         asking: for test benches.  One or more, in order
+#   --accept-empty DEV    as bko-holt load's: DEV (its name in the backup's
+#                         layout, sda3, or an LV as VG/LV) comes back EMPTY
+#                         instead of the plan refusing it.  For the refusals
+#                         that name it: a filesystem mounted nowhere when the
+#                         backup was made, whose only copy is on a disk this
+#                         restore erases (only_copy); one bko-holt recognises
+#                         nothing on (fs_unrecognised, never /); an LV that
+#                         wasn't active (lv_unread); an old exported ZFS pool
+#                         with the backup's pool's name but another GUID, on
+#                         a disk this restore erases, or in a LUKS container
+#                         or md array there (zfs_stale_pool).  Its
+#                         files are not in the backup and are lost.  The
+#                         confirm screen says so in plain words, and asks y
+#                         before ERASE (Enter: no).
+#                         One for each
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
 #
@@ -52,8 +68,11 @@
 # PC's disks; with --any-disk always, Enter taking the only one or the only
 # one made on this PC's disks); the password; the newest backup or an older one (o);
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
-# to make it whole; for each disk of the backup that isn't here, which disk
-# takes it; each encrypted volume's passphrase; ERASE.
+# to make it whole; y to leave out a disk of the backup that holds none of it
+# (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
+# EasyOS, Ubuntu Core, SteamOS; bko-holt refuses it otherwise); for each disk
+# of the backup that isn't here, which disk takes it; each encrypted volume's
+# passphrase; with --accept-empty, y to restore with it empty; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
 # stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
@@ -86,6 +105,11 @@
 # is read as before: README.txt says which snapshot was checked, layouts/
 # holds each run's layout.
 #
+# On a low-RAM boot ("Restore this PC" on a PC with under 3.0 GiB of RAM, or
+# bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
+# the archiver capped at 2 threads (bko-stick-lib's lowmem_cap; bko-holt load
+# reads BKO_ARCHIVER_THREADS); what the restore writes is the same.
+#
 # Exit status: 0 PASS (or a dry run's end); 1 refused or stopped before
 # anything was written; 2 failed after erasing began: the disks may have been
 # erased and won't start as they are; 3 restored, boot loader set up, but a
@@ -109,13 +133,23 @@ ANY=no TO_MENU=no BKDEV= BKFS= BKDISK= BKON="this stick" BKPART="the stick's par
 FOUND=() FOUND_TEXT=() FOUND_MATCH=()
 KEYS=() PPF=() TYPED=() KEYSAID=() TOKENS=() DEG_LINES=() NK=0 KEYFILE= NOTED=no HDRS=
 SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
+# bko-stick-stacks heal's answer for a degraded build without fstab's ESP: esp
+# (PARTITION DISK UUID), or otheresp, noesp or lostesp (the word, DIR, SPEC, STOPS, OTHER or WHY).
+# NOLOADER: why the ESP it has doesn't start the system unless load's plan
+# installs a boot loader on it.  BIOSBOOT: what says the system starts by BIOS
+# when the dump, made on a stick started by UEFI, says UEFI.  ESPENTRY: the
+# UEFI boot entries made for ESPCOPY's copy after load's boot stage (bko-stick-stacks
+# esp-entries' entry lines: NUMBER LABEL LOADER DATA), on /dev/ENTRYTGT, ENTRYAT of
+# load's entries before them in BootOrder; ENTRYMADE once they are; NOENTRY when
+# none is made for it, ENTRYWHY why.
+ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT='' ENTRYAT=0 ENTRYMADE=no ENTRYWHY='' ENTRYNONE=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=()
 declare -A OPT_MAP=()
 
-usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--dry-run]" >&2; exit 1; }
+usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--dry-run]" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --any-disk) ANY=yes; shift ;;
@@ -129,6 +163,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
+        --accept-empty)
+            # As bko-holt load takes it: a layout name, or VG/LV.
+            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
+            shift 2
+            ;;
         --dry-run) DRY=yes; shift ;;
         -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) usage ;;
@@ -221,6 +261,386 @@ src_words() {
     echo "$t)"
 }
 
+# esp_gone: the missing ESP of ESPLEFT, for a sentence.
+esp_gone() {
+    local e="the EFI partition the system"
+    if [[ ${ESPLEFT[1]} == - ]]; then e+=" starts from"; else e+=" mounts at ${ESPLEFT[1]} (${ESPLEFT[2]})"; fi
+    echo "$e was on a missing disk"
+}
+
+# esp_words: what a degraded build does without the ESP fstab mounts, at
+# /boot/efi as a rule, which was on a missing disk (ESPCOPY or ESPLEFT; nothing without
+# either): said on the confirm screen and with the result.
+esp_words() {
+    local gone
+    if [[ ${#ESPCOPY[@]} -gt 0 ]]; then
+        espcopy_words
+    elif [[ ${#ESPLEFT[@]} -gt 0 ]]; then
+        gone=$(esp_gone) gone=${gone^}
+        case ${ESPLEFT[0]} in
+            otheresp) echo "$gone, and isn't made again: the boot loader is on the other one, ${ESPLEFT[4]}." ;;
+            *) echo "$gone, and isn't made again: ${ESPLEFT[4]}. The restored system may not start from these disks." ;;
+        esac
+        if [[ ${ESPLEFT[3]} == yes ]]; then
+            echo "Its first boot may stop there (emergency mode): its fstab waits for ${ESPLEFT[1]}. Add nofail to that line, or take it out."
+        fi
+    else
+        return 0
+    fi
+    [[ ${#ESPENTRY[@]} -eq 0 || $NOENTRY == yes ]] || espentry_words
+    [[ $NOENTRY == no ]] ||
+        echo "No UEFI boot entry is made${ENTRYWHY:+ ($ENTRYWHY)}: if this PC doesn't start the restored system by itself, choose its disk in the firmware's boot menu."
+}
+
+# espentry_words: the UEFI boot entries ESPENTRY makes for the ESP copy, in
+# their boot order (they are made last first), before or after (ENTRYMADE),
+# and where in BootOrder (ENTRYAT).
+espentry_words() {
+    local line n label loader data w= where
+    for line in "${ESPENTRY[@]}"; do
+        IFS=$'\t' read -r n label loader data <<<"$line"
+        w="$label ($loader)${w:+; $w}"
+    done
+    local when="is made for it after the restore"
+    [[ $ENTRYMADE == no ]] || when="was made for it"
+    case $ENTRYAT in
+        0) where="first in the firmware's boot order" ;;
+        1) where="in the firmware's boot order after 1 other entry this restore makes, as in the source's" ;;
+        *) where="in the firmware's boot order after $ENTRYAT other entries this restore makes, as in the source's" ;;
+    esac
+    if [[ ${#ESPENTRY[@]} -gt 1 ]]; then
+        when=${when/is made/are made} when=${when/was made/were made}
+        echo "UEFI boot entries $w $when, on /dev/$ENTRYTGT, $where."
+    else
+        echo "A UEFI boot entry, $w, $when, on /dev/$ENTRYTGT, $where."
+    fi
+}
+
+# espentry_read FILE: bko-stick-stacks esp-entries' answer: ESPENTRY and
+# ENTRYAT, or ENTRYNONE (why none is made; "load": load's plan makes it).
+espentry_read() {
+    local line
+    ESPENTRY=() ENTRYAT=0 ENTRYNONE=
+    while IFS= read -r line; do
+        case $line in
+            entry$'\t'*) ESPENTRY+=("${line#entry$'\t'}") ;;
+            at$'\t'*) ENTRYAT=${line#at$'\t'} ;;
+            none$'\t'*) ENTRYNONE=${line#none$'\t'} ;;
+        esac
+    done <"$1"
+    [[ $ENTRYAT =~ ^[0-9]+$ ]] || ENTRYAT=0
+    [[ ${#ESPENTRY[@]} -gt 0 || -n $ENTRYNONE ]] || ENTRYNONE="no boot loader of the system's was found on it"
+}
+
+# seen_ids: the partition GUIDs and MBR disk signatures on this machine's
+# disks now, the stick's among them, for esp-entries: none of them is the
+# missing disk.  Not the target disks' (TARGETS): read before the erase, they
+# are what is to be replaced, maybe the source's own (a restore onto the disk
+# the backup lacked).
+seen_ids() {
+    local d t
+    for d in $(lsblk -dnro NAME 2>>"$LOG"); do
+        for t in ${TARGETS[@]+"${TARGETS[@]}"}; do
+            [[ $d != "${t#/dev/}" ]] || continue 2
+        done
+        lsblk -nro PARTUUID,PTUUID "/dev/$d" 2>>"$LOG"
+    done | tr ' ' '\n' | grep . || true
+}
+
+# bootorder: BootOrder, as efibootmgr says it (comma-separated).
+bootorder() {
+    efibootmgr 2>>"$LOG" | sed -n 's/^BootOrder: *//p'
+}
+
+# espcopy_files: the paths of the files on the ESP copy as the boot stage left
+# them, one a line, read with it mounted read-only; exit 1 when they can't be.
+# The copy: the partition of /dev/ENTRYTGT whose number ESPENTRY names, its
+# vfat UUID (blkid -p, not the cache) checked against ESPCOPY's.
+espcopy_files() {
+    local p u n dev= mnt=$WORK/esp-ro rc sys=${SYSBLOCK:-/sys/class/block}
+    n=${ESPENTRY[0]%%$'\t'*}
+    for p in $(lsblk -lnpo NAME,TYPE "/dev/$ENTRYTGT" 2>>"$LOG" | awk '$2 == "part" {print $1}'); do
+        [[ $(cat "$sys/${p##*/}/partition" 2>/dev/null) != "$n" ]] || dev=$p
+    done
+    if [[ -z $dev ]]; then
+        echo "espcopy_files: no partition $n on /dev/$ENTRYTGT" >>"$LOG"
+        return 1
+    fi
+    u=$(blkid -p -s UUID -o value "$dev" 2>>"$LOG")
+    if [[ ${u^^} != "${ESPCOPY[2]^^}" ]]; then
+        echo "espcopy_files: $dev's vfat UUID is ${u:-none}, not ${ESPCOPY[2]}" >>"$LOG"
+        return 1
+    fi
+    mkdir -p "$mnt" && mount -t vfat -o ro,noatime "$dev" "$mnt" 2>>"$LOG" || return 1
+    (cd "$mnt" && find . -type f | sed 's|^\./||')
+    rc=$?
+    umount "$mnt" 2>>"$LOG" || rc=1
+    return $rc
+}
+
+# efivars_rw [MOUNTS]: whether this stick was started by UEFI and can write
+# UEFI variables: efivarfs mounted read-write (MOUNTS: /proc/mounts).
+efivars_rw() {
+    awk '$2 == "/sys/firmware/efi/efivars" && $3 == "efivarfs" { f = 0; n = split($4, o, ","); for (i = 1; i <= n; i++) if (o[i] == "rw") f = 1 }
+         END { exit !f }' "${1:-/proc/mounts}" 2>/dev/null
+}
+
+# espentry_plan: what a degraded build whose ESP copy takes the missing disk's
+# place (ESPCOPY) makes for it in NVRAM, read off load's plan before ERASE
+# (the user, 2026-12-16): nothing when load's boot stage makes an entry for
+# that partition itself; else ESPENTRY's entries, made by espentry_make after
+# that stage, on a stick started by UEFI that can write UEFI variables; else
+# NOENTRY, and ENTRYWHY why.
+espentry_plan() {
+    local i
+    ESPENTRY=() ENTRYTGT=
+    for i in "${!SRCS[@]}"; do
+        [[ ${SRCS[$i]} != "${ESPCOPY[1]}" ]] || ENTRYTGT=${TARGETS[$i]}
+    done
+    if [[ -z $ENTRYTGT ]] || ! seen_ids >"$WORK/esp-seen.txt" ||
+        ! "$STACKSPY" esp-entries "$LAYOUT" "${ESPCOPY[0]}" "$ENTRYTGT" "$WORK/plan.txt" "$WORK" "$WORK/esp-seen.txt" - \
+            >"$WORK/esp-entries.txt" 2>>"$LOG"; then
+        NOENTRY=yes ENTRYWHY="its boot loader can't be told; see run.log"
+        return 0
+    fi
+    espentry_read "$WORK/esp-entries.txt"
+    if [[ $ENTRYNONE == load ]]; then
+        ESPENTRY=() NOENTRY=no
+    elif [[ -n $ENTRYNONE ]]; then
+        ESPENTRY=() NOENTRY=yes ENTRYWHY=$ENTRYNONE
+    elif ! efivars_rw; then
+        ESPENTRY=() NOENTRY=yes ENTRYWHY="this stick wasn't started by UEFI, or can't write UEFI variables"
+    elif ! command -v efibootmgr >/dev/null; then
+        ESPENTRY=() NOENTRY=yes ENTRYWHY="this stick has no efibootmgr"
+    else
+        NOENTRY=no
+        say "after load's boot stage, a UEFI boot entry for the ESP copy on /dev/$ENTRYTGT: $(printf '%s\n' "${ESPENTRY[@]}" | tr '\t' ' ' | paste -sd ';' | sed 's/;/; /g') (after $ENTRYAT of load's in BootOrder)"
+    fi
+}
+
+# espentry_make: ESPENTRY's entries made, as load's boot stage makes the
+# source's: chosen again from the copy's files as the boot stage left them
+# (espcopy_files), then bko-holt efi-dedupe, once for each loader, and
+# efibootmgr --create; then BootOrder puts them after the first ENTRYAT of
+# load's entries (efibootmgr --bootorder), as the source had them.
+# ENTRYMADE=yes, or, when none could be made, NOENTRY and ENTRYWHY.  A failure
+# leaves the restore as it is (a WARNING).
+espentry_make() {
+    local line n label loader data made=0 seen= before after x k
+    local -a a new order want
+    if ! espcopy_files >"$WORK/esp-files.txt"; then
+        say "WARNING: the ESP copy's files couldn't be read after the boot stage (see run.log): its boot entry is the one planned"
+        espentry_read "$WORK/esp-entries.txt"
+    elif ! "$STACKSPY" esp-entries "$LAYOUT" "${ESPCOPY[0]}" "$ENTRYTGT" "$WORK/plan.txt" "$WORK" "$WORK/esp-seen.txt" \
+            "$WORK/esp-files.txt" >"$WORK/esp-entries-after.txt" 2>>"$LOG"; then
+        say "WARNING: the boot entry couldn't be chosen again from the ESP copy's files after the boot stage (bko-stick-stacks esp-entries; see run.log): it is the one planned"
+        espentry_read "$WORK/esp-entries.txt"
+    else
+        espentry_read "$WORK/esp-entries-after.txt"
+        if [[ -n $ENTRYNONE ]]; then
+            say "no UEFI boot entry for the ESP copy after all, by its files after the boot stage: $ENTRYNONE"
+            [[ $ENTRYNONE == load ]] || NOENTRY=yes ENTRYWHY=$ENTRYNONE
+            ESPENTRY=()
+            return 0
+        fi
+    fi
+    for line in "${ESPENTRY[@]}"; do
+        IFS=$'\t' read -r n label loader data <<<"$line"
+        [[ $seen != *$'\n'"$n $loader"$'\n'* ]] || continue
+        seen+=$'\n'"$n $loader"$'\n'
+        run "$BIN/bko-holt" efi-dedupe "/dev/$ENTRYTGT" "$n" "$loader" ||
+            say "WARNING: NVRAM's entries for $loader weren't checked for duplicates (bko-holt efi-dedupe)"
+    done
+    before=$(bootorder)
+    for line in "${ESPENTRY[@]}"; do
+        IFS=$'\t' read -r n label loader data <<<"$line"
+        a=(efibootmgr --quiet --create --disk "/dev/$ENTRYTGT" --part "$n" --label "$label" --loader "$loader")
+        [[ $data == - ]] || a+=(--append-binary-args "$data")
+        if run "${a[@]}"; then
+            made=$((made + 1))
+        else
+            say "WARNING: the UEFI boot entry $label ($loader) couldn't be made (efibootmgr)"
+        fi
+    done
+    if [[ $made -eq 0 ]]; then
+        NOENTRY=yes ENTRYWHY="efibootmgr failed; see run.log"
+        return 0
+    fi
+    ENTRYMADE=yes
+    # Where the source had them: after the first ENTRYAT of load's, which lead
+    # BootOrder (each made first); efibootmgr put the new ones before them.
+    after=$(bootorder)
+    new=() order=()
+    for x in ${after//,/ }; do [[ ,$before, == *,$x,* ]] || new+=("$x"); done
+    [[ -z $before ]] || IFS=, read -r -a order <<<"$before"
+    k=$ENTRYAT
+    [[ $k -le ${#order[@]} ]] || k=${#order[@]}
+    want=("${order[@]:0:k}" ${new[@]+"${new[@]}"} "${order[@]:k}")
+    x=$(IFS=,; echo "${want[*]}")
+    if [[ ${#new[@]} -eq 0 ]]; then
+        say "WARNING: BootOrder can't be read (efibootmgr): the new entries are where efibootmgr put them, first"
+        ENTRYAT=0
+    elif [[ -z $before && $ENTRYAT -gt 0 ]]; then
+        say "WARNING: BootOrder couldn't be read before the new entries were made (efibootmgr): they are where efibootmgr put them, first, not after load's as in the source's"
+        ENTRYAT=0
+    elif [[ $x != "$after" ]] && ! run efibootmgr --quiet --bootorder "$x"; then
+        say "WARNING: BootOrder couldn't be set to $x: the new entries are first in it"
+        ENTRYAT=0
+    fi
+}
+
+# espcopy_words: what a degraded build does with the ESP copy that takes the
+# place of the missing disk's (ESPCOPY), its target named when one is chosen.
+espcopy_words() {
+    local i line n b s m words="disk ${ESPCOPY[1]}" on=
+    for line in ${DISKS[@]+"${DISKS[@]}"}; do
+        IFS=$'\t' read -r n b s m <<<"$line"
+        [[ $n != "${ESPCOPY[1]}" ]] || words="disk $(src_words "$n" "$b" "$s" "$m")"
+    done
+    for i in "${!SRCS[@]}"; do
+        [[ ${SRCS[$i]} != "${ESPCOPY[1]}" ]] || on=", restored onto /dev/${TARGETS[$i]},"
+    done
+    echo "The EFI partition the system mounts at /boot/efi was on a missing disk: the copy of it on the backup's $words$on takes its place, with its UUID ${ESPCOPY[2]}."
+    echo "Don't connect the old missing disk to this PC again unless it is erased first: its EFI partition has that same UUID."
+}
+
+# mkinitfs_words: what load said it did, or couldn't do, to Alpine's
+# mkinitfs.conf for the disk restored onto (load/mkinitfs.rs), once each.
+mkinitfs_words() {
+    [[ ! -f $WORK/run.log ]] ||
+        sed -n 's/^[^$]*bko-holt: warning: \([^$]*\)$/\1/p' "$WORK/run.log" |
+            awk '/\/etc\/mkinitfs\/mkinitfs\.conf/ && /the disk restored onto needs/ && !seen[$0]++'
+}
+
+# leave_out_offer: on a system whose backup is its own tree only (KDE Linux,
+# Tiny Hat, Puppy, EasyOS, Ubuntu Core, SteamOS), a disk of the layout that
+# holds none of that tree makes bko-holt refuse the restore
+# (disk_not_in_backup, holt-json.md; audit 2026-12-14 A6): it would erase the
+# disk it goes to and leave it empty.  load's JSON plan, with nothing mapped
+# yet (it only reads), names those disks; asked once, before any disk is
+# chosen, No the default.  y puts them in LEAVE_OUT, which load gets as
+# --leave-out-disk on every run: no target, nothing erased or written for
+# them.  A bko-holt without --leave-out-disk, or a plan that can't be read,
+# asks nothing: the plan below says what it refuses.
+leave_out_offer() {
+    local doc=$WORK/plan-leave-out.json rc line os names words="" n a
+    [[ $("$BIN/bko-holt" load --help 2>&1) == *"--leave-out-disk"* ]] || return 0
+    "$BIN/bko-holt" load "$LAYOUT" --target "$TGT" --json >"$doc" 2>>"$LOG"
+    rc=$?
+    if [[ ! ($rc -eq 0 || $rc -eq 4) || ! -s $doc ]]; then
+        say "can't read which of the backup's disks hold none of it (bko-holt load --json, exit $rc); the plan below says what it refuses"
+        return 0
+    fi
+    line=$(python3 -c 'import json, re, sys
+d = json.load(open(sys.argv[1]))
+for p in d.get("problems") or []:
+    if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
+        continue
+    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", x)]
+    os = p.get("os") if isinstance(p.get("os"), str) else ""
+    os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
+    if ds:
+        print(os + "\t" + " ".join(ds))
+    break' "$doc" 2>>"$LOG") || return 0
+    [[ -n $line ]] || return 0
+    IFS=$'\t' read -r os names <<<"$line"
+    for n in $names; do
+        local name bytes serial model x
+        for x in "${DISKS[@]}"; do
+            IFS=$'\t' read -r name bytes serial model <<<"$x"
+            [[ $name == "$n" ]] && words+="${words:+, }$(src_words "$name" "$bytes" "$serial" "$model")"
+        done
+    done
+    [[ -n $words ]] || words=$names
+    {
+        echo
+        echo "The backup of this ${os:-system} holds the system's own files only.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
+        echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore."
+    } | tee -p -a "$LOG"
+    read -r -p "Leave it out of the restore?  y: leave it out   Enter: no " a || die "no answer"
+    say "answer: $a"
+    case $a in
+        y | Y | yes | YES)
+            for n in $names; do LEAVE_OUT+=("$n"); done
+            say "left out (--leave-out-disk): $names"
+            ;;
+        *) say "not left out: $names" ;;
+    esac
+}
+
+# accept_empty_words: for each --accept-empty DEV, what it holds and what the
+# restore does to it, in plain words, from the refusal that names it in
+# load's JSON plan (holt-json.md, "Plan problems": only_copy's and
+# fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
+# target, pool, guid and live_guid, and container and container_at for a pool
+# on LUKS or md; lv_unread's lv), asked
+# of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
+# the confirm screen shows, and LOAD gets --accept-empty DEV.  A plan that
+# can't be read, or no refusal for DEV, gives plainer words.
+accept_empty_words() {
+    [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
+    local doc=$WORK/plan-accept-empty.json rc line d
+    "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+    rc=$?
+    [[ ($rc -eq 0 || $rc -eq 4) && -s $doc ]] ||
+        say "can't read what the plan says of ${ACCEPT[*]} (bko-holt load --json, exit $rc)"
+    while IFS= read -r line; do ACC_WORDS+=("$line"); done < <(python3 -c 'import json, sys
+want = sys.argv[2:]
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    d = {}
+def c(v, n=64):
+    v = v if isinstance(v, str) else ""
+    return "".join(x for x in v if x.isprintable() and x != "	")[:n]
+said = {}
+for p in (d.get("problems") if isinstance(d, dict) else None) or []:
+    if not isinstance(p, dict):
+        continue
+    code = p.get("code")
+    dev = p.get("lv") if code == "lv_unread" else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool") else None
+    if dev not in want or dev in said:
+        continue
+    ty, mount = c(p.get("type"), 32), c(p.get("mount"))
+    if code == "only_copy":
+        what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
+        on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
+        said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
+    elif code == "fs_unrecognised":
+        if mount == "/":
+            continue
+        what = " (%s%s)" % (ty or "a filesystem", ", mounted at " + mount if mount else "") if ty or mount else ""
+        fstab = "  The restored fstab still names it: make its filesystem, or take that line out, before starting the restored system." if p.get("by") == "fstab" else ""
+        said[dev] = "%s%s holds something bko-holt doesn'"'"'t recognise, so none of its files are in the backup.  It comes back EMPTY and is not mounted: what it holds now is erased if its disk is restored here, and what the backup has %s goes into the filesystem above it.%s" % (dev, what, "under " + mount if mount else "under it", fstab)
+    elif code == "zfs_stale_pool":
+        pool, guid, live = c(p.get("pool")), c(p.get("guid"), 32), c(p.get("live_guid"), 32)
+        on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else ""
+        box = {"crypto_LUKS": "a LUKS container", "linux_raid_member": "an md (software RAID) array"}.get(c(p.get("container"), 32), "a container" if c(p.get("container"), 32) else "")
+        if box:
+            on = " (in %s%s)%s" % (box, " on /dev/" + c(p.get("container_at"), 32) if c(p.get("container_at"), 32) else "", on)
+        said[dev] = "%s%s holds an old ZFS pool%s%s.  It is not %s that the backup has%s: it wasn'"'"'t imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost." % (dev, on, " named " + pool if pool else "", " (GUID %s)" % guid if guid else "", "the " + pool if pool else "the pool", " (GUID %s)" % live if live else "")
+    else:
+        said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
+for dev in want:
+    print(said.get(dev, "%s comes back EMPTY: what it holds isn'"'"'t in the backup (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
+    for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
+}
+
+# accept_empty_confirm: with --accept-empty, after the confirm screen and
+# before ERASE: y restores with them empty; anything else (Enter) stops,
+# nothing changed.
+accept_empty_confirm() {
+    [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
+    local a
+    read -r -p "Restore with ${ACCEPT[*]} EMPTY, the files on them lost?  y: yes   Enter: no " a || die "no answer"
+    say "answer: $a"
+    case $a in
+        y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} come back empty" ;;
+        *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
+    esac
+}
+
 # machine_layout DIR: the layout a machine folder's disks are told by before
 # the password: its last finished run's (logs/STAMP/layout.json, RESULT PASS,
 # or PARTIAL: stick-stacks D2's, its backup kept and checked), else an old
@@ -290,20 +710,65 @@ os_release_name() {
             [[ $t == /* ]] && p=$1$t
         fi
         [[ -f $p ]] || continue
-        sed -n 's/^PRETTY_NAME=//p' "$p" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+        pretty_name "$p"
         return 0
     done
     return 1
 }
 
+# pretty_name FILE: the PRETTY_NAME of this os-release.
+pretty_name() {
+    sed -n 's/^PRETTY_NAME=//p' "$1" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+}
+
+# deepin_name PARTITION: PRETTY_NAME of the deepin 25 whose root, PARTITION,
+# is mounted at PROBE.  Its os-release is in the layers of /usr and /etc
+# (docs/design/deepin.md), most of them on the filesystem its fstab names for
+# /persistent: that one is mounted there, read-only, for the look.  It is
+# looked for on the same disk only (a copy of this deepin on another disk has
+# the same UUIDs), and left alone when it is mounted already.  It goes through
+# a loop device, which is read-only itself: ro,noload alone doesn't keep ext4
+# from its orphan cleanup or from noting an error in the superblock.  False
+# when anything on the way is missing or damaged.
+deepin_name() {
+    local SRC=$PROBE SRC_VIEW='' at=$PROBE/persistent f uuid disk p fs dev='' name=''
+    f=$(in_src /etc/fstab)
+    [[ -n $f ]] || return 1
+    uuid=$(awk '$1 !~ /^#/ && $2 == "/persistent" { print $1; exit }' "$f" | tr -d "\"'")
+    case $uuid in
+        UUID=?*) uuid=${uuid#UUID=} ;;
+        /dev/disk/by-uuid/?*) uuid=${uuid#/dev/disk/by-uuid/} ;;
+        *) return 1 ;;
+    esac
+    disk=$(lsblk -no PKNAME "$1" 2>/dev/null | head -n 1)
+    [[ -n $disk ]] || return 1
+    while read -r p _; do
+        [[ $(blkid -p -s UUID -o value "$p" 2>/dev/null) == "$uuid" ]] && { dev=$p; break; }
+    done < <(parts_of "$disk")
+    [[ -n $dev && $dev != "$1" ]] || return 1
+    fs=$(blkid -p -s TYPE -o value "$dev" 2>/dev/null)
+    case $fs in ext2 | ext3 | ext4 | xfs) ;; *) return 1 ;; esac
+    ! findmnt -rn -S "$dev" >/dev/null || return 1
+    mount -t "$fs" -o "$(ro_opts "$fs"),loop,nodev,nosuid,noexec" "$dev" "$at" || return 1
+    if SRC_VIEW=$(deepin_view); then
+        f=$(in_src /etc/os-release /usr/lib/os-release)
+        [[ -z $f ]] || name=$(pretty_name "$f")
+    fi
+    umount "$at" || umount -l "$at"
+    [[ -n $name ]] && echo "$name"
+}
+
 # os_of PARTITION: the OS on it, if it is a root filesystem that can be
 # mounted read-only without replaying a journal (ro_opts; docs/design/
-# ro-boot.md).  A partition mounted already is left alone.
+# ro-boot.md), an ext2/3/4 or XFS through a read-only loop device as
+# deepin_name's (the person may still say no to ERASE).  A partition mounted
+# already is left alone.  A deepin 25 is
+# named even when its layers can't be read: the disk is about to be erased.
 os_of() {
     local fs o name= r
     fs=$(blkid -p -s TYPE -o value "$1" 2>/dev/null)
     case $fs in
-        ext2 | ext3 | ext4 | xfs) o=$(ro_opts "$fs") ;;
+        ext2 | ext3 | ext4 | xfs) o="$(ro_opts "$fs"),loop" ;;
         btrfs) o=ro,rescue=nologreplay ;;
         *) return 1 ;;
     esac
@@ -312,6 +777,9 @@ os_of() {
     for r in "$PROBE" "$PROBE/@"; do
         name=$(os_release_name "$r") && [[ -n $name ]] && break
     done
+    if [[ -z $name ]] && deepin_root "$PROBE"; then
+        name=$(deepin_name "$1" 2>>"$LOG") || name="deepin (version unreadable)"
+    fi
     umount "$PROBE" 2>>"$LOG" || umount -l "$PROBE" 2>>"$LOG"
     [[ -n $name ]] && echo "$name"
 }
@@ -389,11 +857,16 @@ snap_text() {
 
 # fs_opts FS: how a filesystem that may hold backups is mounted to look in it
 # and to read them: read-only, nothing replayed (no journal or log), no device
-# node or program off it.  False for a type it isn't looked in.
+# node or program off it.  An ext2/3/4 or XFS goes through a loop device,
+# read-only itself (mount sets it so for ro), as deepin_name's: ro,noload
+# alone doesn't keep ext4 from its orphan cleanup or from noting an error in
+# the superblock (docs/design/ro-boot.md), on a disk nobody chose.  Not a
+# btrfs: a loop device would be a second device with its fsid, and ro,
+# rescue=nologreplay writes nothing.  False for a type it isn't looked in.
 fs_opts() {
     case $1 in
         btrfs) echo ro,rescue=nologreplay,nodev,nosuid,noexec ;;
-        ext2 | ext3 | ext4 | xfs) echo "$(ro_opts "$1"),nodev,nosuid,noexec" ;;
+        ext2 | ext3 | ext4 | xfs) echo "$(ro_opts "$1"),loop,nodev,nosuid,noexec" ;;
         *) return 1 ;;
     esac
 }
@@ -501,13 +974,33 @@ scan_backups() {
     done
 }
 
+# bk_disks: every disk the chosen backup's filesystem (BKDEV, BKFS) is on, by
+# kernel name: BKDISK, and for a btrfs on several devices the disk under each
+# of them (scan_backups looks in it once, through the first member it meets).
+# A member is any block device whose superblock carries the fs's UUID (a
+# partition, or a dm or md device: the disks under it count); a copy of the
+# fs on another disk counts as well, which only holds one disk more.
+bk_disks() {
+    local uuid dev type
+    echo "$BKDISK"
+    lsblk -snro NAME,TYPE "$BKDEV" 2>/dev/null | awk '$2 == "disk" { print $1 }'
+    [[ $BKFS == btrfs ]] || return 0
+    uuid=$(blkid -p -s UUID -o value "$BKDEV" 2>/dev/null)
+    [[ -n $uuid ]] || return 0
+    while read -r dev type; do
+        [[ $type != rom && $(blkid -p -s UUID -o value "$dev" 2>/dev/null) == "$uuid" ]] || continue
+        lsblk -snro NAME,TYPE "$dev" 2>/dev/null | awk '$2 == "disk" { print $1 }'
+    done < <(lsblk -nrpo NAME,TYPE 2>/dev/null)
+}
+
 # choose_backup: the backup to restore, from scan_backups' list: --machine's
-# (the first found of that name), else the one picked (Enter: the only one,
-# or the only one made on this PC's disks).  None found: the question, which
+# (the first found of that name), else the one picked (Enter: the only one
+# made on this PC's disks; none of them, or several: no default, a number).  None found: the question, which
 # looks again on Enter (run from RAM, the stick may be pulled and the disk
 # with the backup plugged in), m back to the menu (exit 4).  Then MID, and
 # its filesystem mounted read-only at BK as partition 4 is; its disk, unless
-# it is the stick, goes in HOLD_DISKS (never a target).
+# it is the stick, goes in HOLD_DISKS (never a target), with every other disk
+# its filesystem is on (bk_disks).
 choose_backup() {
     local a i def= n=0 top d
     while :; do
@@ -531,14 +1024,14 @@ choose_backup() {
         done
         [[ -n $PICK ]] || die "--machine $OPT_MACHINE: no disk holds a finished backup of that name"
     else
-        if [[ ${#FOUND[@]} -eq 1 ]]; then
-            def=1
-        else
-            for i in "${!FOUND_MATCH[@]}"; do
-                [[ ${FOUND_MATCH[$i]} == yes ]] && { n=$((n + 1)); def=$((i + 1)); }
-            done
-            [[ $n -eq 1 ]] || def=
-        fi
+        # Enter takes only a backup made on this PC's disks, even when it
+        # is the only one found: another machine's is never the default
+        # (it would erase this PC's disks for a stranger's layout), so it
+        # takes typing its number.
+        for i in "${!FOUND_MATCH[@]}"; do
+            [[ ${FOUND_MATCH[$i]} == yes ]] && { n=$((n + 1)); def=$((i + 1)); }
+        done
+        [[ $n -eq 1 ]] || def=
         echo
         if [[ -n $STICK ]]; then echo "The backups found, this stick's first:"; else echo "The backups found:"; fi
         menu "$def" "${FOUND_TEXT[@]}"
@@ -559,9 +1052,13 @@ choose_backup() {
     d=$(machine_dir "$MID")
     [[ -f $d/README.txt && -f $(machine_layout "$d") && -f $d/repo/config ]] || die "$BKDEV holds no finished backup $MID now"
     MACHINES=("$MID")
+    # shellcheck disable=SC2034  # HOLD_DISKS is bko-stick-lib's (find_disks)
+    HOLD_DISKS=()
+    for d in $(bk_disks); do
+        [[ $d == "$STICK" || " ${HOLD_DISKS[*]:-} " == *" $d "* ]] || HOLD_DISKS+=("$d")
+    done
+    say "held, never a target: the disk(s) the backup's filesystem is on: ${HOLD_DISKS[*]:-none but the stick}"
     if [[ $BKDISK != "$STICK" ]]; then
-        # shellcheck disable=SC2034  # HOLD_DISKS is bko-stick-lib's (find_disks)
-        HOLD_DISKS=("$BKDISK")
         BKON=$(disk_words "/dev/$BKDISK")
         BKPART="$BKDEV on $(disk_words "/dev/$BKDISK")"
         BKTHING="the disk"
@@ -785,6 +1282,18 @@ token_words() {
     fi
 }
 
+# kept_refusal PLAN: whether the only thing load's refused text plan has
+# against it is that assemble would clear containers whose LUKS2 headers the
+# backup kept, over a restore from earlier in this boot, finished or not
+# (holt/src/load/keptwipe.rs, whose words these are).  Every problem counted
+# in its "# Problems (N)" has to be that one.
+kept_refusal() {
+    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
+         f && /^#   - / { n++; if (!index($0, ": assemble would clear the LUKS containers whose headers the backup kept, ")) other = 1; next }
+         f { exit }
+         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -792,13 +1301,17 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
-    # in this boot: it starts over from the partition stage.
+    # in this boot.  Where the backup kept LUKS2 headers, the next run starts
+    # over from the partition stage, after its own ERASE (REDO).  Elsewhere
+    # load skips what it finds done (the partitions by its record of them,
+    # file systems that are there), makes closed containers anew and copies
+    # everything again.
     if [[ $ERASING == yes && $RESULT != PASS ]] && findmnt -rn "$TGT" >/dev/null; then
         say "unmounting the restored tree, so that the restore can be run again"
         run "${LOAD[@]}" --only close --commit
         ! findmnt -rn "$TGT" >/dev/null || run umount --recursive "$TGT"
     fi
-    findmnt -rn "$PROBE" >/dev/null && umount "$PROBE"
+    findmnt -rn "$PROBE" >/dev/null && umount --recursive "$PROBE"     # deepin_name mounts inside it
     if [[ -d $WORK ]]; then
         lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL >"$WORK/lsblk-end.txt" 2>&1
         dmesg -T >"$WORK/dmesg.txt" 2>&1
@@ -829,6 +1342,9 @@ finish() {
             [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
+            [[ $BUILT_DEGRADED == no ]] || while IFS= read -r x; do say "$x"; done < <(esp_words)
+            # What load had to say about Alpine's initramfs (load/mkinitfs.rs).
+            while IFS= read -r x; do say "$x"; done < <(mkinitfs_words)
             for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
                 IFS=$'\t' read -r a b c <<<"$x"
                 say "Enrol again: $(token_words "$a" "$b" "$c")"
@@ -880,6 +1396,9 @@ PROFILE=$WORK/archiver-profile.toml
 (umask 077 && : >"$PROFILE") || die "can't write $PROFILE"
 cp "$0" "$WORK/bko-stick-restore.script" 2>/dev/null
 [[ $DRY == no ]] || say "dry run: nothing will be written"
+# Low-RAM mode (boot-menu.md, LR2 and "Automatic low-RAM mode"): the archiver's thread cap,
+# before anything runs one (bko-stick-lib).
+lowmem_cap
 
 if [[ -n $PW ]]; then
     [[ -s $PW ]] || die "--password-file $PW is empty or missing"
@@ -1204,6 +1723,10 @@ case $hrc in
                     say "the healthy layout adds $a ($(hsize "$b"), its partitions as $c's) for $d"
                     ;;
                 note) say "note: $a" ;;
+                esp) ESPCOPY=("$a" "$b" "$c") ;;
+                otheresp | noesp | lostesp) ESPLEFT=("$what" "$a" "$b" "$c" "$d") ;;
+                noloader) NOLOADER=$a ;;
+                biosboot) BIOSBOOT=$a ;;
             esac
         done <"$WORK/heal.txt"
         nlayout=$(layout_info "$LAYOUT" | tail -n +2 | wc -l | tr -d ' ')
@@ -1222,10 +1745,18 @@ case $hrc in
             fi
             [[ $degrade_ok == yes ]] ||
                 die "the backup's degraded array or pool can't be built degraded either (a ZFS raidz, or a pool disk that isn't part of a mirror, is missing from it); nothing was changed"
+            # No ESP of the system's is left, whatever its boot loader: it
+            # couldn't start, so nothing is erased for it (the user's
+            # decision, 2026-12-14).
+            [[ -z $BIOSBOOT ]] ||
+                die "it can't be built degraded from this backup: the system starts by BIOS ($BIOSBOOT, and it has no EFI partition), but the backup was made on a stick that had started by UEFI, with the disk its boot loader was on missing, and so says UEFI. Start the stick by BIOS (the firmware's legacy or CSM boot), make the backup again and restore that one; nothing was changed"
+            [[ ${ESPLEFT[0]-} != lostesp ]] || die "it can't be built degraded: $(esp_gone), and ${ESPLEFT[4]}; nothing was changed"
             echo "Restored from what the backup has, it is built DEGRADED: as it was when the backup was made."
             confirm_word "Type DEGRADED to build it degraded (anything else stops, nothing changed): " DEGRADED
             LAYOUT=$WORK/layout-degraded.json BUILT_DEGRADED=yes
             say "built degraded, from the members the backup has"
+            [[ ${#ESPCOPY[@]} -eq 0 ]] || say "the ESP copy ${ESPCOPY[0]} gets the vfat UUID ${ESPCOPY[2]} that fstab names for /boot/efi: it was on a disk missing when the backup was made"
+            [[ ${#ESPLEFT[@]} -eq 0 ]] || say "$(esp_gone) when the backup was made (${ESPLEFT[0]}: ${ESPLEFT[4]})"
         fi
         ;;
     3) [[ $SNAP_TAGS != *degraded:* ]] || say "tagged degraded, but its layout names every member: restored as it is" ;;
@@ -1258,6 +1789,22 @@ fi
 step "the disks to restore onto"
 mapfile -t DISKS < <(layout_info "$LAYOUT" | tail -n +2)
 [[ ${#DISKS[@]} -ge 1 ]] || die "the backup's layout names no disk"
+# A disk that holds none of the backup: asked first, and a disk left out
+# gets no disk here (load's --leave-out-disk).
+leave_out_offer
+if [[ ${#LEAVE_OUT[@]} -gt 0 ]]; then
+    kept=()
+    for line in "${DISKS[@]}"; do
+        name=${line%%$'\t'*}
+        if [[ " ${LEAVE_OUT[*]} " == *" $name "* ]]; then
+            [[ -z ${OPT_MAP[$name]+x} ]] || die "--map $name=${OPT_MAP[$name]}: $name is left out, so it gets no disk; nothing was changed"
+            continue
+        fi
+        kept+=("$line")
+    done
+    DISKS=(${kept[@]+"${kept[@]}"})
+    [[ ${#DISKS[@]} -ge 1 ]] || die "every disk of the backup is left out; nothing was changed"
+fi
 for k in "${!OPT_MAP[@]}"; do
     printf '%s\n' "${DISKS[@]}" | cut -f1 | grep -qxF -- "$k" ||
         die "--map $k=${OPT_MAP[$k]}: the backup has no disk $k (it has: $(printf '%s\n' "${DISKS[@]}" | cut -f1 | tr '\n' ' '))"
@@ -1314,6 +1861,8 @@ done
 
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --target "$TGT")
 for i in "${!SRCS[@]}"; do LOAD+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done
+# Each stage needs it again (holt-json.md, --leave-out-disk).
+for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do LOAD+=(--leave-out-disk "$d"); done
 # A bko-holt whose load has --only-disk leaves every other disk (this stick
 # among them) alone.  Without it, the check of the plan below is all.
 if holt_has_only_disk; then
@@ -1346,6 +1895,9 @@ sys.exit(0 if isinstance(json.load(open(sys.argv[1])).get("snapshot_root"), dict
         say "WARNING: this backup keeps the root directory's own metadata (owner, mode, times, SELinux label), and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't put it back: the restored root keeps what the restore gave it, and the check after the restore fails on it; write a newer image to the stick"
 fi
 for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
+# --accept-empty: what each holds, from the plan's refusal, and the flag on
+# every load (as --map).
+accept_empty_words
 
 # ---- 4b. The encrypted volumes' keys, before the confirm screen ---------------------------
 
@@ -1377,10 +1929,70 @@ say "\$ ${LOAD[*]}"
 rc=$?
 cat "$WORK/plan.txt" >>"$LOG"
 say "  exit $rc (the plan: plan.txt)"
+PLANS=("$WORK/plan.txt")
+# A restore from earlier in this boot is on the disks, and load won't clear
+# its containers, whose LUKS2 headers the backup kept, unless the partition
+# stage wipes the disks first: planned so here (no --commit: nothing is
+# written), and run so only after ERASE.  This plan has load's other checks
+# too, so nothing else is passed over.
+if [[ $rc -eq 4 && $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; then
+    say "a restore from earlier in this boot, finished or not, is on $(targets_text): load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems in plan.txt are only that)"
+    say "\$ ${LOAD[*]} --only partition"
+    "${LOAD[@]}" --only partition >"$WORK/plan-erase.txt" 2>&1
+    rc=$?
+    cat "$WORK/plan-erase.txt" >>"$LOG"
+    say "  exit $rc (the erase's plan: plan-erase.txt)"
+    [[ $rc -eq 0 ]] ||
+        die "bko-holt load's plan to erase the earlier restore refuses (exit $rc): $(grep '^bko-holt load: ' "$WORK/plan-erase.txt" | head -n 5 | paste -sd ' ' | grep . || echo see plan-erase.txt); nothing was changed"
+    PLANS+=("$WORK/plan-erase.txt")
+    REDO=yes
+fi
 if [[ $rc -ne 0 ]]; then
     why=$(sed -n 's/^#   - //p' "$WORK/plan.txt" | head -n 5 | paste -sd ';' | sed 's/;/; /g')
     [[ -n $why ]] || why=$(grep -v '^#' "$WORK/plan.txt" | grep . | tail -n 2 | paste -sd ' ')
     die "bko-holt load's plan refuses (exit $rc): ${why:-see plan.txt}; nothing was changed"
+fi
+# The disks holding the backup are never targets (find_disks leaves them out;
+# this is the check that it did).
+for t in "${TARGETS[@]}"; do
+    [[ " ${HOLD_DISKS[*]:-} " != *" $t "* ]] || die "/dev/$t holds the backup being restored and can't be a target; nothing was changed"
+done
+# Refused before anything is erased when load's boot stage would install a
+# boot loader on an ESP it has nowhere to mount: it would fail with the disks
+# erased.  Whole restores too (the user, 2026-12-16): a backup without the
+# EFI partition its boot loader goes on.  Only what the plan installs on an
+# ESP is looked at (grub-install --efi-directory, bootctl install), so BIOS
+# plans, ESP-less systems, ZFSBootMenu, loaders that come back as files and
+# ESPs nothing mounts (D9) are never refused here.
+if ! x=$("$STACKSPY" esp-unmounted "$WORK/plan.txt" "$TGT" 2>>"$LOG" | head -n 1); then
+    [[ $BUILT_DEGRADED == no ]] || die "can't tell from the plan where the boot loader goes; nothing was changed"
+    say "WARNING: can't tell from the plan where the boot loader goes (bko-stick-stacks esp-unmounted; see run.log): not checked"
+    x=
+fi
+if [[ -n $x && $BUILT_DEGRADED == yes ]]; then
+    why="the plan mounts no EFI partition at $x for the boot loader"
+    [[ ${ESPLEFT[0]-} != noesp ]] || why=${ESPLEFT[4]}
+    [[ ${#ESPLEFT[@]} -gt 0 || ${#ESPCOPY[@]} -eq 0 ]] || ESPLEFT=(esp /boot/efi "UUID ${ESPCOPY[2]}")
+    [[ ${#ESPLEFT[@]} -eq 0 ]] || why="$(esp_gone), and $why"
+    die "it can't be built degraded: $why; nothing was changed"
+elif [[ -n $x ]]; then
+    die "it can't be restored: load's plan installs the boot loader at $x, but mounts no EFI partition there (its ESP may be on a disk that isn't restored, or not where fstab mounts one), so its boot stage would fail with the disks erased; nothing was changed"
+fi
+# Built degraded, where an ESP may be missing: refused too when load's boot
+# stage installs no boot loader (behind shim, Limine, rEFInd: they come back
+# as files) and the ESP left holds none.  (BIOS plans have neither.)
+if [[ $BUILT_DEGRADED == yes ]]; then
+    if [[ -n $NOLOADER ]]; then
+        x=$("$STACKSPY" esp-installs "$WORK/plan.txt" 2>>"$LOG") ||
+            die "can't tell from the plan whether a boot loader is installed; nothing was changed"
+        [[ $x == yes ]] ||
+            die "it can't be built degraded: $NOLOADER, and this system's is only restored, not installed anew; nothing was changed"
+    fi
+    if [[ ${#ESPCOPY[@]} -gt 0 ]]; then
+        espentry_plan
+    else
+        grep -qE '^[^#]*efibootmgr .*--create' "$WORK/plan.txt" || NOENTRY=yes
+    fi
 fi
 others=()
 # Every other disk, made-up ones (real_disk) too: they are only looked for in the plan.
@@ -1389,13 +2001,13 @@ while read -r n type; do
 done < <(lsblk -dnro NAME,TYPE)
 for d in "${others[@]}"; do
     if [[ $ONLY_DISK == no ]]; then
-        ! grep -qE "/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" "$WORK/plan.txt" ||
+        ! grep -qE "/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" "${PLANS[@]}" ||
             die "the plan touches /dev/$d, which must be left alone; nothing was changed"
     else
         # A disk, or a partition of it, that the plan maps to ("# ... ->
         # /dev/X") or a command names; not the plan's other comments, which
         # under --only-disk list the disks it leaves alone (bko-realworld-1a).
-        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$WORK/plan.txt" ||
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "${PLANS[@]}" ||
             die "the plan touches /dev/$d, which must be left alone; nothing was changed"
     fi
 done
@@ -1412,6 +2024,7 @@ STEP="waiting for confirmation"
     for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "${x^}."; done
     [[ $HEALED == no ]] || echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."
     [[ $BUILT_DEGRADED == no ]] || echo "It is restored DEGRADED, from the members the backup has: add disks to it later."
+    [[ $BUILT_DEGRADED == no ]] || esp_words
     if [[ ${#KEYSAID[@]} -gt 0 ]]; then
         echo "Encrypted volumes:"
         for x in "${KEYSAID[@]}"; do echo "  $x"; done
@@ -1422,6 +2035,7 @@ STEP="waiting for confirmation"
     done
     echo
     echo "THESE DISKS WILL BE ERASED, and the backup restored onto them:"
+    [[ $REDO == no ]] || echo "(A restore from earlier in this boot, finished or not, is on them.  It is erased too, and the restore starts over.)"
     for t in "${TARGETS[@]}"; do
         echo
         echo "/dev/$t: $(lsblk -dno MODEL "/dev/$t" | sed 's/ *$//' | grep . || echo no model), $(lsblk -dno SIZE "/dev/$t" | tr -d ' '), serial $(lsblk -dno SERIAL "/dev/$t" | tr -d ' ' | grep . || echo none)"
@@ -1439,6 +2053,14 @@ STEP="waiting for confirmation"
             esac
         done
     done
+    for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do
+        echo
+        echo "Left out: the backup's disk $d.  It holds none of the backup: no disk here is erased or written for it, and the restored system comes back without its files."
+    done
+    for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
+        echo
+        echo "Comes back EMPTY (--accept-empty): $x"
+    done
     echo
     echo "What goes onto them (bko-holt load's plan):"
     awk '/^# Disks:/ { f = 1; next } f && /^#   / { print "  " substr($0, 5); next } f { exit }' "$WORK/plan.txt"
@@ -1448,7 +2070,9 @@ STEP="waiting for confirmation"
          f { exit }' "$WORK/plan.txt"
     echo
     if [[ $ANY == yes && $BKDISK != "$STICK" ]]; then
-        echo "Neither ${STICK:+the stick, }the disk holding the backup ($BKDEV) nor any other disk is written to.  The whole plan: $WORK/plan.txt"
+        x=$(printf '/dev/%s ' "${HOLD_DISKS[@]}")
+        if [[ ${#HOLD_DISKS[@]} -gt 1 ]]; then x="the disks holding the backup ($BKDEV; ${x% })"; else x="the disk holding the backup ($BKDEV)"; fi
+        echo "Neither ${STICK:+the stick, }$x nor any other disk is written to.  The whole plan: $WORK/plan.txt"
     else
         echo "The stick and any other disk are not written to.  The whole plan: $WORK/plan.txt"
     fi
@@ -1458,6 +2082,7 @@ if [[ $DRY == yes ]]; then
     exit 0
 fi
 echo
+accept_empty_confirm
 confirm_word "Everything on the disks above will be erased.  Type ERASE to go on: " ERASE
 
 # ---- 6. The restore ------------------------------------------------------------------
@@ -1465,13 +2090,16 @@ confirm_word "Everything on the disks above will be erased.  Type ERASE to go on
 # From the first write on, nothing may stop it half-way but a failure: a
 # half-restored disk won't boot.  Ignored, the signals are ignored by load and
 # the archiver too; a power cut still leaves the disks unbootable, and the
-# restore run again starts over from the partition stage.
+# restore run again, in a new boot, starts over from the partition stage.
 trap '' INT HUP PIPE
 trap 'die "stopped (SIGTERM) during: $STEP"' TERM
 ERASING=yes
 say "From here on Ctrl-C and hangups are ignored: a half-restored disk won't boot."
 
 step "erasing the disks and restoring the backup"
+if [[ $REDO == yes ]]; then
+    run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
+fi
 run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through restore failed (exit $?)"
 
 # D8: with the restored tree still mounted, before the boot stage rewrites
@@ -1492,6 +2120,8 @@ step "setting up the boot loader"
 run "${LOAD[@]}" --through close --commit || die "bko-holt load --through close failed (exit $?)"
 # Restored, boot loader and all: a failure from here on is a check's (exit 3).
 LOADED=yes
+# A degraded build's ESP copy: the boot entry load's boot stage didn't make.
+[[ ${#ESPENTRY[@]} -eq 0 ]] || espentry_make
 
 step "checking the disks against the layout"
 "${LOAD[@]}" --only status >"$WORK/status.txt" 2>&1

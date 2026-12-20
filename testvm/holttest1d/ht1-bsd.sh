@@ -336,7 +336,7 @@ rfw=(); [[ -f $rdir/vm-run-options ]] && read -ra rfw < "$rdir/vm-run-options"
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run
 # works, and what it keeps").  RESC holds the repository: a rerun from
 # rebuild or verify needs it.
-HT_BULK=('src-*.qcow2' 'dst-*.qcow2' rescuer.qcow2 rescuer-try.qcow2 decoy.qcow2 prep-boot.qcow2 rustic-bko repo-password tmp img.qcow2 img-key img-key.pub)
+HT_BULK=('src-*.qcow2' 'dst-*.qcow2' rescuer.qcow2 rescuer-try.qcow2 decoy.qcow2 prep-boot.qcow2 rustic-bko repo-password tmp img.qcow2 img-key img-key.pub geli-keys)
 HT_ZIP=(src.listing dst.listing)
 # t2-only: json
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-json.listing)
@@ -826,6 +826,17 @@ EOF
     fi
     sshk "$1" "[ -s $GELI_KEY ] && [ \"\$(stat -f %Lp $GELI_KEY)\" = 600 ]" || {
         GELI_WHY="$GELI_KEY in the rescuer is empty or not mode 600"; return 1; }
+    # The source's key files geli_keys_take copied (geli_keycopy's), as
+    # GELI_DIR/kf-PART-N.
+    local kf kb
+    if [[ $PLAT != openbsd && -n ${2:-} ]] && [[ -n $(geli_keycopy "$R/dumps/src.json" 2>/dev/null) ]]; then
+        for kf in "$GELI_KEYS"/*.*; do
+            [[ -s $kf ]] || { GELI_WHY="no copy of the source's GELI key files in $GELI_KEYS (the source phase takes them)"; return 1; }
+            kb=${kf##*/}
+            timeout 60 ssh -q -i "$1" -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$GUSER@127.0.0.1" "umask 077; cat > $GELI_DIR/kf-${kb%.*}-${kb##*.}" < "$kf" || {
+                GELI_WHY="$GELI_DIR/kf-${kb%.*}-${kb##*.} couldn't be written in the rescuer"; return 1; }
+        done
+    fi
     ((want1)) || return 0
     # Slot 1's, beside it: load's --key-file NAME:1=FILE and the verify's
     # geli attach -n 1 -j.  Never slot 0's file for slot 1, nor the other
@@ -836,7 +847,54 @@ EOF
     sshk "$1" "[ -s $GELI_KEY1 ] && [ \"\$(stat -f %Lp $GELI_KEY1)\" = 600 ]" || {
         GELI_WHY="$GELI_KEY1 in the rescuer is empty or not mode 600"; return 1; }
 }
-geli_key_rm() { sshk "$1" "rm -f $GELI_KEY $GELI_KEY.nl $GELI_KEY1; umount $GELI_DIR 2>/dev/null; rmdir $GELI_DIR 2>/dev/null; true" >/dev/null 2>&1; }   # KEY
+geli_key_rm() { sshk "$1" "rm -f $GELI_KEY $GELI_KEY.nl $GELI_KEY1 $GELI_DIR/kf-*; umount $GELI_DIR 2>/dev/null; rmdir $GELI_DIR 2>/dev/null; true" >/dev/null 2>&1; }   # KEY
+
+# The GELI providers whose key files the rescuer can't read before it
+# attaches them, one line each: the partition and its key files
+# (comma-separated, the source's own paths).  Those of a provider keyed by
+# key files (or both) on a ZFS-root layout whose key files no fstab mount
+# point but / holds: bsdinstall's boot-pool layout (make-freebsd.sh
+# --bootpool-geli), /boot/encryption.key in the boot pool behind the /boot
+# link, which no fstab entry names and the pool on the provider itself hides.
+# The source phase copies those files from the live source into
+# R/geli-keys (mode 600, PART.N for the Nth); geli_key_put puts them in the
+# rescuer's GELI_DIR as kf-PART-N, and the mount script attaches with them.
+GELI_KEYS=$R/geli-keys
+geli_keycopy() { # LAYOUT
+    local geli; geli=$(geli_provs "$1") || return 1
+    HT_GELI=$geli python3 - "$1" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+zfs = ((d.get("storage") or {}).get("zfs") or {}).get("tools") or {}
+if not zfs.get("imported_pools"):
+    sys.exit(0)
+mps = [e["file"] for e in (d["storage"].get("fstab") or [])
+       if e.get("resolves_to") and str(e.get("file") or "").startswith("/") and e.get("file") != "/" and e.get("type") != "swap"]
+def held(path):
+    return any(path == m or path.startswith(m.rstrip("/") + "/") for m in mps)
+for l in os.environ.get("HT_GELI", "").splitlines():
+    part, _, keyed, _, kfs = (l.split() + ["-"] * 5)[:5]
+    if keyed in ("keyfile", "both") and kfs != "-" and not any(held(k) for k in kfs.split(",")):
+        print(part, kfs)
+PY
+}
+# The source's key files for geli_keycopy's providers, from the live source
+# (KEY, its ssh key) into GELI_KEYS.  Each must be a file of some bytes.
+geli_keys_take() { # KEY LAYOUT
+    local kc part kfs kf i
+    kc=$(geli_keycopy "$2") || { echo "the layout's GELI records can't be read (geli_keycopy)"; return 1; }
+    rm -rf "$GELI_KEYS"
+    [[ -n $kc ]] || return 0
+    (umask 077; mkdir -p "$GELI_KEYS") || { echo "can't make $GELI_KEYS"; return 1; }
+    while read -r part kfs; do
+        i=0
+        for kf in ${kfs//,/ }; do
+            (umask 077; sshk "$1" "cat $kf" > "$GELI_KEYS/$part.$i") && [[ -s $GELI_KEYS/$part.$i ]] ||
+                { echo "the source's GELI key file $kf (for $part) couldn't be read"; return 1; }
+            i=$((i + 1))
+        done
+    done <<<"$kc"
+}
 
 # The mount point the layout's fstab puts on PART's GELI provider (geli2.md's
 # /data on vtbd0p4.eli), or nothing.  Swap is none: it has no mount point.
@@ -850,6 +908,28 @@ for e in (d.get("storage") or {}).get("fstab") or []:
             and str(e.get("file") or "").startswith("/"):
         print(e["file"])
         break
+PY
+}
+# Whether PART's GELI provider holds a ZFS pool's member (the probe of the
+# provider in the record's content).
+geli_holds_pool() { # LAYOUT PART
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); part = sys.argv[2]
+def geli_of(x):
+    c = x.get("content") if isinstance(x.get("content"), dict) else {}
+    for g in (x.get("geli"), c.get("geli")):
+        if isinstance(g, dict):
+            return g
+    return c if c.get("type") == "geli" else None
+for disk in (d.get("storage") or {}).get("disks") or []:
+    for x in [disk] + (disk.get("partitions") or []):
+        if x.get("name") != part or geli_of(x) is None:
+            continue
+        inner = geli_of(x).get("content")
+        inner = inner if isinstance(inner, list) else [inner]
+        sys.exit(0 if any(isinstance(c, dict) and c.get("type") == "zfs_member" for c in inner) else 1)
+sys.exit(1)
 PY
 }
 # The devices (vtbd0p2) whose swap the dump marks onetime: GELI made at each
@@ -923,9 +1003,9 @@ geli_slot1_check() { # LAYOUT FIRST KEY GELI
 # Mounts the layout's filesystems read-only at MP, its first disk being
 # the rescuer's Nth (and so on): a shell script for the rescuer.
 mount_script() { # LAYOUT FIRST MP
-    local geli sr be=""; geli=$(geli_provs "$1") && sr=$(sr_vols "$1") || return 1
+    local geli sr kc be=""; geli=$(geli_provs "$1") && sr=$(sr_vols "$1") && kc=$(geli_keycopy "$1") || return 1
     [[ $PLAT != illumos ]] || be=$(be_mount_lines "$1" "$3") || return 1
-    HT_BE=$be HT_GELI=$geli HT_SR=$sr HT_GELI_KEY=$GELI_KEY HT_GELI_DIR=$GELI_DIR python3 - "$1" "$2" "$3" "$PLAT" "${RN[@]}" <<'PY'
+    HT_BE=$be HT_GELI=$geli HT_SR=$sr HT_GELI_KC=$kc HT_GELI_KEY=$GELI_KEY HT_GELI_DIR=$GELI_DIR python3 - "$1" "$2" "$3" "$PLAT" "${RN[@]}" <<'PY'
 import json, os, re, sys
 d = json.load(open(sys.argv[1])); first = int(sys.argv[2]); mp = sys.argv[3]; plat = sys.argv[4]; rn = sys.argv[5:]
 geli = [l.split() for l in os.environ.get("HT_GELI", "").splitlines() if l.strip()]
@@ -966,12 +1046,19 @@ mounts = (["/"] if zfs.get("imported_pools") else []) + [e["file"] for e in fs]
 def holder(path):
     """The deepest of those mount points that holds PATH, or None."""
     return max((m for m in mounts if path == m or path.startswith(m.rstrip("/") + "/")), key=len, default=None)
+# geli_keycopy's providers: their key files are the source's copies in
+# GELI_DIR (kf-PART-N), which geli_key_put put there.
+kc = {l.split()[0] for l in os.environ.get("HT_GELI_KC", "").splitlines() if l.strip()}
 def attach(part, keyed, kfs):
     """The lines that attach PART's provider read-only.  A key file's path is
     the source's own (/etc/geli/p4.key), so MP + it in the rescuer, its file
-    system being mounted at MP + its own mount point."""
+    system being mounted at MP + its own mount point; or its copy, for
+    geli_keycopy's."""
     n = node(part)
-    ks = " ".join(f"-k {mp}{f}" for f in kfs)
+    if part in kc:
+        ks = " ".join(f"-k {gdir}/kf-{part}-{i}" for i in range(len(kfs)))
+    else:
+        ks = " ".join(f"-k {mp}{f}" for f in kfs)
     if keyed == "passphrase":
         how = f"-j {key0}"
     elif keyed in ("keyfile", "both") and not kfs:
@@ -994,7 +1081,7 @@ def attach(part, keyed, kfs):
 pending = []   # (part, keyed, key files, the mount point that holds them)
 for part, _, keyed, *rest in geli:
     kfs = [] if len(rest) < 2 or rest[1] == "-" else rest[1].split(",")
-    if keyed == "passphrase" or not kfs:
+    if keyed == "passphrase" or not kfs or part in kc:
         # (No key file where one is wanted: attach() says so and stops.)
         out += attach(part, keyed, kfs)
         continue
@@ -1303,6 +1390,40 @@ awk 'NR == FNR { gsub(/,/, ""); b[$1] = $0; next } { gsub(/,/, ""); split(b[$1],
 echo "== zpool status -v"; zpool status -v 2>&1
 EOF
 }
+# HT1-RESCUERFMA: the illumos rescuer's fault manager at the end of the
+# rebuild, in logs/rebuild-fma.txt, and a note when its console showed a ZFS
+# fault.  t2h-20261212T1054-747b's holt:oi2610 (cinqcent): 49 s into load's
+# restore stage the rescuer's zfs-diagnosis logged ZFS-8000-FD twice ("I/O
+# errors ... exceeded acceptable levels") and zfs-retire degraded the new
+# pool's vdev; the state is kept in its label (aux_state err_exceeded), so the
+# restored system's first zpool status -x said DEGRADED (a health FAIL, and
+# judge's 2 fields) while every file agreed.  The host logged nothing (no
+# I/O error, no OOM; a full RAM disk pauses QEMU, werror=enospc, it doesn't
+# fail the I/O), and the same single FD fault was in 6 of 45 oi2610 rebuilds
+# on 5 hosts (9.4-9.6 GiB restores), in none of 39 omnios60 ones (2.7-4.1
+# GiB): the errors arise in the rescuer.  Which vdev, which errno (zio_err)
+# and the driver's counters weren't kept, as the rescuer's overlay goes when
+# it stops: this keeps them, in every illumos rebuild (a pass's baseline).
+rescuer_fma_sh() {
+    cat <<'EOF'
+echo "== fmdump -e"; fmdump -e 2>&1 | tail -n 80
+echo "== fmdump -eV, ZFS's (the first 300 lines)"; fmdump -eV -c 'ereport.fs.zfs.*' 2>&1 | head -n 300
+echo "== fmadm faulty"; fmadm faulty 2>&1 | head -n 100
+echo "== kstat -c device_error"; kstat -p -c device_error 2>&1 | grep -v -E ':(crtime|snaptime)	' | head -n 100
+echo "== kstat -m vioblk"; kstat -p -m vioblk 2>&1 | grep -v -E ':(crtime|snaptime)	' | head -n 100
+echo "== ::memstat"; echo ::memstat | mdb -k 2>&1 | head -n 30
+echo "== /var/adm/messages"; tail -n 60 /var/adm/messages 2>&1
+echo "== zpool status -v"; zpool status -v 2>&1 | head -n 60
+EOF
+}
+rescuer_fma() { # KEY
+    [[ $PLAT == illumos ]] || return 0
+    TMO=120 sshk "$1" "$(rescuer_fma_sh)" > "$R/logs/rebuild-fma.txt" 2>&1
+    local ids
+    ids=$(grep -a -o 'SUNW-MSG-ID: ZFS-8000-[0-9A-Z]*' "$R/logs/rescuer-serial.log" 2>/dev/null | sed 's/^SUNW-MSG-ID: //' | sort | uniq -c | awk '{ printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1 }')
+    [[ -z $ids ]] ||
+        say "note: the rescuer's fault manager diagnosed a ZFS fault during the rebuild ($ids): a vdev of the new pool it retired comes back DEGRADED (HT1-RESCUERFMA; logs/rescuer-serial.log, logs/rebuild-fma.txt)"
+}
 
 phase_source() {
     say "== source: $G"
@@ -1321,6 +1442,13 @@ phase_source() {
         ok "dump on the live source"
     else
         bad "dump on the live source: $(tail -1 "$R/logs/source-dump.err")"
+    fi
+    # The key files the rescuer can't read before the attach (geli_keycopy:
+    # the boot-pool layout's /boot/encryption.key), copied while the source
+    # is up.
+    local kwhy
+    if [[ -s $R/dumps/src.json ]] && ! kwhy=$(geli_keys_take "$gkey" "$R/dumps/src.json"); then
+        bad "the source's GELI key files for the rescuer: $kwhy"
     fi
     sshk "$gkey" "rm -f /tmp/bko-holt"
     vm_down "$gkey"
@@ -1380,6 +1508,9 @@ phase_backup() {
     local gpart gprov gkeyed gmp
     [[ -z $geli ]] || while read -r gpart gprov gkeyed _ _; do
         case $gkeyed in keyfile|both) ;; *) continue ;; esac
+        # A pool's member (the boot-pool layout's zroot): its files are the
+        # tree's, in the listing below.
+        geli_holds_pool "$R/dumps/src.json" "$gpart" && continue
         gmp=$(geli_fstab_mp "$R/dumps/src.json" "$gpart")
         [[ -n $gmp ]] || { bad "the source's fstab mounts nothing on $gpart's GELI provider, which a key file opens"; continue; }
         if TMO=1800 sshk "$rkey" "$(geli_files_list "/mnt/src$gmp")" > "$R/logs/source-geli-files-$gpart.txt" 2> "$R/logs/source-geli-files-$gpart.err"; then
@@ -1738,6 +1869,7 @@ phase_rebuild() {
         fi
     fi
     sshk "$rkey" "cat /var/run/bko-holt/log/load.log" > "$R/logs/rebuild-load.log"
+    rescuer_fma "$rkey"
     # A rebuild that failed keeps the rescuer's sshd log: the overlay it
     # wrote goes below, and an ssh 255 (ht_load_try) is told by it --
     # "closed preauth" (no answer in time) or a session cut off.
@@ -1829,7 +1961,7 @@ kept_or_down() {
 }
 
 # mtree's report, but for what the boot stage writes.
-BOOT_STAGE_RE='^(extra: |missing: )?(\./)?(var/log/bko-holt|var/log|boot/zfs/zpool\.cache|etc/zfs/zpool\.cache|boot/zfs|etc/zfs|\.sujournal)( |:|/|$)'
+BOOT_STAGE_RE='^(extra: |missing: )?(\./)?(var/log/bko-holt|var/log|boot/zfs/zpool\.cache|bootpool/boot/zfs/zpool\.cache|etc/zfs/zpool\.cache|boot/zfs|bootpool/boot/zfs|etc/zfs|\.sujournal)( |:|/|$)'
 
 phase_verify() {
     # A rescuer HT_KEEP left up has the targets open.
@@ -1839,13 +1971,15 @@ phase_verify() {
     # GELI, as the backup's: the rescuer boots through console-boot.py and
     # attaches the restored providers with the passphrase load gave them.
     # load rewrites /var/backups/PROVIDER.eli for the new provider and
-    # removes a stale one (the design's D5): mtree may see those change.
+    # removes a stale one (the design's D5): mtree may see those change; so
+    # /boot's, the boot-pool layout's (geli init -B), in bootpool/boot.
     local geli sr ck="" boot_re=$EXTRA_BOOT_RE
     geli=$(geli_provs "$R/dumps/src.json" 2>/dev/null) || geli=""   # (no layout: the mount script says so)
     sr=$(sr_vols "$R/dumps/src.json" 2>/dev/null) || sr=""
     if [[ -n $geli ]]; then
         ck=$gpass
         boot_re+='|^(extra: |missing: )?(\./)?var/backups(/[^/ ]+\.eli)?( |:|$)'
+        boot_re+='|^(extra: |missing: )?(\./)?bootpool/boot(/[^/ ]+\.eli)?( |:|$)'
     fi
     # softraid: the rescuer's attach and detach (bioctl -d rewrites the
     # volume's flags, clearing the bootable one installboot set) would leave
@@ -1946,11 +2080,21 @@ phase_verify() {
         local gpart gprov gkeyed gmp
         while read -r gpart gprov gkeyed _ _; do
             case $gkeyed in keyfile|both) ;; *) continue ;; esac
+            # A pool's member (the boot-pool layout's zroot): the kernel
+            # attached it at boot with the loader's passphrase and the key
+            # file the loader preloaded, and the boot itself proves the pool;
+            # its files are the tree's, which mtree compared.
+            local gpool=""; geli_holds_pool "$R/dumps/src.json" "$gpart" && gpool=1
             if awk -v p="$gprov.eli" -v c="$gprov" '/^HT1-MOUNTS$/ { s = 1 } !s && $1 == p && $3 == c { f = 1 } END { exit !f }' "$R/logs/restored-geli.txt"; then
-                ok "geli status: the restored $gprov.eli is attached on $gprov (rc.conf's geli_devices, its key file on the encrypted root)"
+                if [[ -n $gpool ]]; then
+                    ok "geli status: the restored $gprov.eli is attached on $gprov (at boot, with the passphrase and the restored key file the loader loaded)"
+                else
+                    ok "geli status: the restored $gprov.eli is attached on $gprov (rc.conf's geli_devices, its key file on the encrypted root)"
+                fi
             else
                 bad "geli status: the restored $gprov.eli isn't attached on $gprov (logs/restored-geli.txt)"
             fi
+            [[ -z $gpool ]] || continue
             gmp=$(geli_fstab_mp "$R/dumps/src.json" "$gpart")
             if [[ -z $gmp ]]; then
                 bad "the source's fstab mounts nothing on $gpart's GELI provider, which a key file opens"

@@ -392,7 +392,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored TINYHAT"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "Tiny Hat: the ESP, TINYHAT and THDATA are restored as they were; no grub-install, no grub-mkconfig, no initramfs, no chroot (there is no root to chroot into: / is the squashfs under THDATA's upper), and no UEFI entry (the source has none)";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

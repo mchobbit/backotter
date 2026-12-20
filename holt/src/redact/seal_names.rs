@@ -129,6 +129,7 @@ impl Sealer {
             && !self.c.os_words.contains(&orig.to_ascii_lowercase());
         if wordy {
             self.sub(orig, &pseudo, Edge::Word);
+            self.name_bin(orig, &pseudo);
         } else {
             self.whole(kind, orig, &pseudo);
         }
@@ -136,12 +137,47 @@ impl Sealer {
             let trimmed = orig.trim();
             self.sub(trimmed, &pseudo, Edge::Word);
             self.sub(trimmed, &pseudo, Edge::Left);
+            let collapsed = trimmed
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>();
+            // In a blob as a firmware writes it: trimmed, its runs of
+            // spaces as one (EDK2's BmEliminateExtraSpaces, in the
+            // description of a disk's own boot entry), and as udev's
+            // by-id link has it (a kernel command line in optional data).
+            for f in [
+                trimmed.to_string(),
+                collapsed.join(" "),
+                collapsed.join("_"),
+                trimmed.replace(' ', "_"),
+            ] {
+                if f != orig {
+                    self.name_bin(&f, &pseudo);
+                }
+            }
             if orig.contains(' ') {
-                self.sub(
-                    orig.trim().replace(' ', "_"),
-                    pseudo.replace(' ', "_"),
-                    Edge::Word,
-                );
+                // In text as udev's by-id link has it: each run of spaces
+                // as one _ (udev_replace_whitespace), and each space as
+                // one; and with each run as one space, as a firmware's
+                // boot entry has it (the dump's `description` of the
+                // entry, beside its UTF-16 in the load option).  As its
+                // stand-in in a blob (`name_bin` above), not the
+                // pseudonym: that maps back to the serial with its
+                // spaces, so the redacted dump wouldn't map back to the
+                // form (`bugreport::check_plan`).
+                let mut text_forms = vec![collapsed.join("_"), trimmed.replace(' ', "_")];
+                if collapsed.join(" ") != trimmed {
+                    text_forms.push(collapsed.join(" "));
+                }
+                for f in text_forms {
+                    let t = self
+                        .r
+                        .bin_text
+                        .iter()
+                        .find(|(x, _)| *x == f)
+                        .map_or_else(|| pseudo.replace(' ', "_"), |(_, t)| t.clone());
+                    self.sub(f, t, Edge::Word);
+                }
             }
         }
         if dash && wordy {
@@ -151,6 +187,8 @@ impl Sealer {
                 pseudo.replace('-', "--"),
                 Edge::Word,
             );
+            // A kernel command line's /dev/mapper/ path in a load option.
+            self.name_bin(&orig.replace('-', "--"), &pseudo.replace('-', "--"));
         }
         match kind {
             Kind::Label => {
@@ -181,7 +219,18 @@ impl Sealer {
                     for (f, t) in forms {
                         self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
                         self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                        // In a blob (root=LABEL= in a load option's
+                        // optional data): a wordy name's own forms have
+                        // it there (`name_bin`, and the udev form below),
+                        // a short one has it only here.
+                        if !wordy {
+                            self.name_bin_after(pre, &f, &t, Some(Edge::Word));
+                            self.name_bin_after(&format!("{pre}\""), &f, &t, Some(Edge::Right));
+                        }
                     }
+                }
+                if wordy && udev_encode(orig) != orig {
+                    self.name_bin(&udev_encode(orig), &udev_encode(&pseudo));
                 }
                 // FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of
                 // it, as GEOM mangles it (my%20disk): fstab's specs and
@@ -202,6 +251,12 @@ impl Sealer {
                     };
                     if let (Some(f), Some(t)) = (node(orig), node(&pseudo)) {
                         if f != format!("{pre}{orig}") || t != format!("{pre}{pseudo}") {
+                            // A GELI metadata backup's name of a gpt/
+                            // node (geli init -B's gpt_NODE.eli), as load's
+                            // boot stage names it.
+                            if pre == "gpt/" {
+                                self.nodes.push((f.replace('/', "_"), t.replace('/', "_"), orig.to_string()));
+                            }
                             self.nodes.push((f, t, orig.to_string()));
                         }
                     }
@@ -240,6 +295,9 @@ impl Sealer {
                     format!("/home/{pseudo}"),
                     Edge::Right,
                 );
+                if !wordy {
+                    self.name_bin_after("/home/", orig, &pseudo, Some(Edge::Right));
+                }
                 self.sub(
                     format!("USERDATA/{orig}_"),
                     format!("USERDATA/{pseudo}_"),
@@ -287,6 +345,34 @@ impl Sealer {
         };
         self.entry(kind, orig, &pseudo);
         self.sub(orig, &pseudo, Edge::Any);
+        self.name_bin(orig, &pseudo);
+    }
+
+    /// A value too short to replace wherever it appears (an sftp folder,
+    /// `/zelda`), replaced in FORMS only: [before, the value as written
+    /// there, after], each with the value's pseudonym (a secret's, the
+    /// one it has as a path when it has one) between the same two.
+    pub(super) fn keyed(&mut self, kind: Kind, orig: &str, forms: &[[String; 3]]) {
+        let pseudo = match self
+            .r
+            .entries
+            .iter()
+            .find(|e| e.kind == kind && e.original == orig)
+        {
+            Some(e) => e.pseudonym.clone(),
+            None => {
+                let p = self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone();
+                self.entry(kind, orig, &p);
+                p
+            }
+        };
+        for [before, value, after] in forms {
+            self.sub(
+                format!("{before}{value}{after}"),
+                format!("{before}{pseudo}{after}"),
+                Edge::Right,
+            );
+        }
     }
 
     /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
@@ -302,6 +388,7 @@ impl Sealer {
         let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
         self.entry(Kind::Id, orig, &p);
         self.r.stripped.push(p.clone());
+        self.name_bin(orig, &p);
         // In values and text wherever it is, but never in an object key:
         // bko-holt's keys are its own words, not the user's.
         if !self.r.subs.iter().any(|s| s.from == orig) {

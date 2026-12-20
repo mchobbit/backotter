@@ -307,6 +307,44 @@ Layouts:
 UFS on GELI (geli-ufs.sh's layout) is out of scope for the A100 (QEMU
 covers it, geli2.md).
 
+`zfs-bootpool-geli` needed three repairs to 15.1's own boot-pool install
+(freebsd-bootstrap.sh, F11 rehearsal on cinqcent, 2026-12-15):
+
+- zfsboot mounts a tmpfs on the new root before it creates it, so the
+  bootstrap now makes `$CHROOT` first. Without it the script restarted the
+  partitioning forever.
+- The boot pool sits inside zroot's tree, so the installer's
+  `zpool export zroot` found zroot busy. The boot pool is now unmounted, not
+  exported, so its `zpool.cache` keeps both pools.
+- 15.1 imports nothing from `/boot/zfs/zpool.cache` at boot. The kernel
+  imports only the root pool, and rc.d/zpool reads `/etc/zfs/zpool.cache`
+  first. So the cache is copied to `/etc/zfs`. The ESP's fstab entry gets
+  `late`, because `/boot/efi` lies through the `/boot` link and
+  mountcritlocal runs before rc.d/zpool.
+
+bs1-adopt's ESP check matches mount -p's real path, `/bootpool/boot/efi`.
+
+All three boots D7 asks for PASSed in the whole-cycle rehearsal
+(`bs1-qemu-bsd.py --layouts zfs-bootpool-geli`, three rounds, cinqcent,
+2026-12-15, from a git archive of 9858d4b5 with a FreeBSD bko-holt built
+from it, sha256 32755238; run freebsd-15.1-20261215-101326; logs in
+cinqcent:~/backotter-work/geli-c1c-logs/bootpool.log and bootpool-run/):
+
+- With the drive: nothing typed, `bs1.unlock=drive:disk1p1`.
+- Without it: one passphrase typed at loader.lua, none at the kernel,
+  `bs1.unlock=none`.
+- The restored system, with the drive: nothing typed in any of the three
+  rounds (round 1 step by step, rounds 2-3 by `cycle`), and each verify saw
+  `kenv bs1.unlock=drive:disk1p1`. The stick's own boots asked nothing (its
+  loader tastes only GELIBOOT providers).
+
+Two prompts in the whole run: the first install's boot and the drive-absent
+boot. Each verify's churn: what a boot changes, plus `bootpool/boot/nda0p4.eli`,
+the GELI metadata backup bko-holt load writes again for the new provider
+(bs1-manifest's FREEBSD_BOOTPOOL_EXPECTED; the first try at 7956ddb3 failed
+verify on that list, fixed in 9858d4b5). The same day `zfs-geli` alone
+(chopin, 7956ddb3) still PASSed: 7 prompts in three rounds, as at 0f595dfa.
+
 ## GELI unlock
 
 How FreeBSD unlocks, from the survey's reading of 15.0 and 15.1 source
@@ -507,7 +545,7 @@ option 3 (the stick's slice) or family F in QEMU only.
 |---|---|---|---|
 | F1 | `stick/bsd/key-access` (FreeBSD: `backotter`, mdo, the one host key), installed by build.sh as `/etc/rc.d/backotter_key_access`; `add-ssh-key.sh` run on the FreeBSD image (comment fixed, code only if the test fails); the key login case as `stick/key-login-test.py` (SSH-driven, so it runs on release images too; boot-test.py drives the serial console only). stick/bsd/* is in every VM platform's image digest (img-inputs.tsv), so the next image round builds all of them in full. Built 2026-11-27: mac_do(4) and `/usr/bin/mdo` are in 15.1 base, and the rule `uid=N>uid=0,gid=*,+gid=*` (sysctl `security.mac.do.rules`) lets `mdo id -u` print 0; `add-ssh-key.sh` worked unchanged on the MBR image | a `--test` and a release image boot in QEMU, sshd answers `backotter@` by key with the pinned host key, `mdo id -u` prints 0, root can't log in, and with no keys the image is as before | 0.75 d |
 | F2 | First look at the A100, read-only: the user boots the F1 stick by F12; checks over SSH | `machdep.bootmethod` is UEFI; the root mounted over xHCI and two full reads of the stick's root slice give one SHA-256; `re0` shows 8168H; the idents of every disk by `diskinfo -v` (nda0 is S7XMNF0Y787118; the stick's becomes `STICK_SERIAL`); `efibootmgr -v` and BootOrder saved on the Mac; the SecureBoot variable read (`efivar` [inferred tool]); `lsdev` at the loader's `OK` prompt, with a USB drive in (Q2); nothing written to any disk or to NVRAM | 0.25 d + an hour of the user's |
-| F3 | The lane drive and `thinkpad-bsd.conf` on the A100 (needs F6's QEMU run of `format-lane` and `stage --rescue`) | after the user's chat yes for that serial, the drive is `/dev/ufs/BS1BSD` on the stick, `backshot1/` staged, a multi-GB file written and read back with one SHA-256 and `re0` keeping its link through a multi-GB copy, and `format-lane`/`stage` refuse an unlisted disk | 0.5 d |
+| F3 | The lane drive and `a100-bsd.conf` on the A100 (needs F6's QEMU run of `format-lane` and `stage --rescue`) | after the user's chat yes for that serial, the drive is `/dev/ufs/BS1BSD` on the stick, `backshot1/` staged, a multi-GB file written and read back with one SHA-256 and `re0` keeping its link through a multi-GB copy, and `format-lane`/`stage` refuse an unlisted disk | 0.5 d |
 | F4 | bko-holt `dump --only-disk` on FreeBSD: filter every section other/freebsd.rs:388-458 builds (`disks`, `mounts`, `fstab`, `swaps`, `glabels`, `zfs`), so the lane drive's `/mnt/bs1-backup` mount and labels go too; unit tests; HoltTest1BSD `freebsd15` and `freebsd15-geli` on two pick-host hosts (High subagent) | the lib.rs:93-96 refusal is gone, a dump with the drive and stick attached names only the internal disk anywhere, and both HoltTest1 runs PASS | 0.75 d |
 | F5 | `bs1-common-freebsd` and the FreeBSD branches of the driver (`DRIVE`, `stage --rescue`, `format-lane`, the marker tests), adopt, backup, restore, verify, manifest, to-stick, the luks guard (High subagents, one script each) | shellcheck clean; each script's FreeBSD branch runs on a freebsd15 guest by hand; the 13 `test_bs1_*.py` pass; `ubuntu26-uefi` and `alpine324-uefi` rehearsals still PASS | 2.5 d |
 | F6 | `freebsd-bootstrap.sh`, `bsddialog-bs1` and `freebsd-bootstrap-qemu.sh`, layouts `zfs`, `ufs`, `zfs-geli` (needs F1: the QEMU bootstrap logs in to the `--test` image by key; and F5's `format-lane`/`stage --rescue`) | `format-lane` and `stage --rescue` refuse the stand-in mybig512 and format only the named disk; each layout installs detached in QEMU onto an emulated NVMe with the drive at `/mnt/bs1-backup`, and boots alone by its NVRAM entry, answering SSH as `thinkpad` | 1 d |
@@ -515,9 +553,149 @@ option 3 (the stick's slice) or family F in QEMU only.
 | F8 | The A100, `zfs`: confirm `backshot1 list` (on the Linux lane) shows a PASSed backup of the current install first; bootstrap, adopt, preflight, phase 1, `cycle 1` (its first to-stick is the first NVRAM write on the A100, with F2's saved BootOrder to put back) | RESULT PASS, the restored system booted by the restored ESP's entry, BootOrder as saved | 0.5 d |
 | F9 | The A100, `ufs` | as F8 | 0.25 d |
 | F10 | The A100, `zfs-geli`, attended, step by step: to-stick, plan, phase2, reboot, wait-host, verify | RESULT PASS with the user typing at each prompt (the stick's and the restored system's); `UNLOCK=attended` in unlock.txt | 0.5 d |
-| F11 | Family F: `make-freebsd.sh --bootpool-geli` guest and HoltTest1 of its `keyed_by: both` restore (geli.md load step 5); the bs1-luks step and `local.lua`; F7 for `zfs-bootpool-geli` with the bootindex arrangement; then the A100, gated on F2's `lsdev` | HoltTest1 PASS on two hosts; the rehearsal's three boots as D7 says; on the A100, a cycle with nothing typed and `kenv bs1.unlock` showing the drive | 1.5 d |
+| F11 | Family F: `make-freebsd.sh --bootpool-geli` guest and HoltTest1 of its `keyed_by: both` restore (geli.md load step 5); the bs1-luks step and `local.lua`; F7 for `zfs-bootpool-geli` with the bootindex arrangement; then the A100, gated on F2's `lsdev` | HoltTest1 PASS on two hosts; the rehearsal's three boots as D7 says; on the A100, a cycle with nothing typed and `kenv bs1.unlock` showing the drive. QEMU half done 2026-12-15: HoltTest1 `freebsd15-geli-bootpool` PASS on cinqcent and chopin (c1p3; c1g after the review fixes), judge 0 differences; the whole-cycle rehearsal PASS with the three boots (drive present: 0 prompts; drive absent: 1 typed; restored with the drive: 0 prompts, three rounds), see "The install". Left: the A100 | 1.5 d |
 | F12 | Docs: README's FreeBSD section, bs1-all.md's FreeBSD block and rows, geli.md D7's pointer | the rows are in bs1-all.md with their estimates, and the README says how to run the lane | 0.25 d |
 | F13 | GhostBSD 26 (below) | a GhostBSD `zfs` cycle PASS on the A100 | 1.5 d |
+
+**F2 done 2026-12-17.** The A100 on the keyed FreeBSD stick (image
+backotter-live-freebsd-dev.20261214.846a1f2): `machdep.bootmethod` UEFI;
+the root mounted over xHCI and two full reads of it hashed the same
+(7dceac20...); re0 RTL8168 rev 0x15 at 1000baseT; nda0
+S7XMNF0Y787118, the stick 20240418000000 (`STICK_SERIAL`); SecureBoot 0;
+`efibootmgr -v` and BootOrder saved in
+`~/backotter-work/freebsd-bs1/a100-f2-20261217/`. `lsdev` was not run:
+Q2 is left to F11's `kenv` check. Nothing written to a disk or NVRAM.
+
+**F3 2026-12-17: staged, but the lane drive fails read-back.** With the
+user's yes, da1 (ident 000000002961, a 128 GB card in a USB2 card reader,
+Genesys Logic) is GPT + UFS2 `/dev/ufs/BS1BSD` (`LANE_SERIAL`, da041521).
+`stage --rescue` from the Mac put `backshot1/` on it: bko-holt built at
+da041521 (it has 34f5e11b and 7fa8689c) on cinqcent, sha256 302d9d99...,
+rustic-bko rel18 from bko-bin (f6c7755d...), and `freebsd/media`, the 15.1
+memstick's `usr/freebsd-packages` (330 files in `offline/`, 751 MB; the
+memstick's SHA-256 checked against the signed announcement, then attached
+read-only on the stick by `mdconfig` and copied out). The tool root is not
+built: the stick has no pkg or network, so F8's `stage` on the installed
+system builds it (bs1-tools ensure). Checks:
+
+- re0 kept its link through 4 GiB from the Mac over SSH (159 s, 27 MB/s):
+  1000baseT active, no new link-state line, 0 Ierrs/Oerrs. PASS.
+- `format-lane` (no `--yes`) refused the NVMe's, the stick's and an unknown
+  serial; with a conf whose `LANE_SERIAL` was another, `stage --rescue`
+  refused da1 by the guard (D3) and left `backshot1/` unchanged. PASS.
+- The 4 GiB (random) written to the drive hashed the same on the Mac and
+  on the A100 as it was written (8df686f8...), but read back after a
+  remount it failed twice, at different offsets (36.19 GB, then 32.95
+  GB): `READ(10)` "ABORTED COMMAND asc:47,1 (Data phase CRC error
+  detected)", retries exhausted, `g_vfs_done` error 5. The writes had the
+  same CRC errors, retried with success. Raw 1 GiB reads of the partition
+  had 3 CRC errors at bs=64k, 1 at 1m, 0 at 32k (all recovered by
+  retries); 49 such errors in the boot's dmesg. **FAIL.** The reader
+  (umass1) and the stick (umass0) both hang off a USB2 hub (uhub1, vendor
+  0x214b, with an RTL8152 adapter, ure0), not a root port: the reader in a
+  root port, or
+  another reader or card, is the next try; `kern.maxphys=65536` alone
+  doesn't cure it (CRC errors at 64k too). Until a 4 GiB read-back passes,
+  the staged files' bytes on the drive are unproven too. The test file was
+  deleted. Logs: `~/backotter-work/freebsd-bs1/a100-f3-20261217/`.
+
+**F3 PASS 2026-12-17, on a second drive.** The user put a 128 GB PNY USB
+2.0 flash drive (da1, ident 0719940DA82A3D44, an Ubuntu installer before)
+straight into an A100 port (uhub0, no hub) and said yes to formatting it;
+the card reader is gone. `LANE_SERIAL` is now 0719940DA82A3D44.
+`format-lane --yes` made it GPT + UFS2 SU+J `/dev/ufs/BS1BSD`. 4 GiB of
+`/dev/random` written to it (862 s, 5.0 MB/s: a slow drive) hashed
+f27c6ef7... as written and the same after a remount. PASS, and no new
+CRC error (dmesg still 49, all from the reader). `stage --rescue` from
+the same TOOLS_DIR then staged `backshot1/` (bko-holt 0.2.6 from
+da041521, rustic 0.12.0+backotter.8, `freebsd/media`) and exited 0. The
+drive takes no SYNCHRONIZE CACHE (da(4): "Mode page 8 missing"), so it
+must be unmounted (`release-drive`) before it is pulled. The re0 and
+refusal checks above stand (they don't depend on the drive). Logs:
+`~/backotter-work/freebsd-bs1/a100-f3b-20261217/`.
+
+**F8 PASS 2026-12-17 (`zfs` on the A100).** Before the erase: the
+internal disk held KDE neon 24.04 (hostname a100), backed up by
+neon-24.04-20261215-203231 (Bigfoot's record: PHASE 1 OK, `check
+--read-data` exit 0); since then only CUPS state and logs had changed.
+The user said "Start F8". `freebsd-bootstrap.sh S7XMNF0Y787118 zfs`
+from the stick: BKO-FREEBSD-INSTALL-OK in about 2 min, Boot0005
+FreeBSD made first in BootOrder and BootNext; the reboot came up on it
+(BootCurrent 0005, zroot 468G). By `BS1_HOST=192.168.68.55` (`a100.local`
+didn't resolve before adopt's avahi, Q5): adopt PASS; `stage` built the
+tool root (35 MB of 1002, 181 s); preflight `UNLOCK=none`; phase 1
+freebsd-15.1-20261217-093452 OK, its repository on the lane drive. The
+first `cycle 1` failed at to-stick: the stick was up, but the driver's
+find-rescue saw an empty ARP table under Homebrew bash (macOS Local
+Network privacy; fixed in 494fec92, a launchd job reads it). That round
+was finished by hand (plan, phase2, reboot, wait-host, verify: PASS),
+then `cycle ... 1` again from 494fec92: **round 1 PASS in 6 min**,
+RESCUE found, 51,988 files compared, 0 unexpected (missing 3, added 3,
+changed 29, all expected churn), the restored system booted by its own
+Boot0005, BootOrder after the round exactly as before to-stick, no
+BootNext left, 50 firmware entries. The order differs from F2's saved
+one only by the firmware's and the install's own changes: Boot0005
+(the install) first, Boot0030 "UEFI OS" (the firmware's entry for the
+new ESP's fallback loader) second, and 002D (debian, on the erased ESP)
+moved last. rustic-bko warns that it can't set owner, mode and times on
+`boot/efi` (the msdosfs mount point); verify counts nothing unexpected.
+Logs: `~/backotter-work/freebsd-bs1/a100-f8-20261217/`.
+
+**F9 PASS 2026-12-17 (`ufs` on the A100), first try, no fixes.** The
+user said "Start F9". `to-stick` from F8's restored system found the
+stick (494fec92's ARP read: RESCUE=192.168.68.55);
+`freebsd-bootstrap.sh S7XMNF0Y787118 ufs` deleted F8's Boot0005 and made
+a new Boot0005 FreeBSD, BootNext, BKO-FREEBSD-INSTALL-OK; the reboot
+came up on it. Adopt PASS, `stage` found the tool root current (35 MB,
+built at F8), preflight `UNLOCK=none`, phase 1
+freebsd-15.1-20261217-111803 OK. `cycle ... 1`: **round 1 PASS in 6
+min**, 51,982 files compared, 0 unexpected (missing 2, added 3, changed
+29), the restored system booted by its own Boot0005, BootOrder after
+the round as before to-stick, no BootNext left, 50 firmware entries.
+Since F8 the firmware also moved 002C (neon, on the erased ESP) last.
+The same `boot/efi` owner/mode/time warnings as F8.
+Logs: `~/backotter-work/freebsd-bs1/a100-f9-20261217/`.
+
+**F10 PASS 2026-12-17 (`zfs-geli` on the A100, attended).** The user
+wrote `keys/disk-passphrase` on the lane drive by
+`~/backotter-work/freebsd-bs1/set-geli-passphrase.sh` (asked twice over
+SSH, not echoed; 12 bytes, mode 600). `freebsd-bootstrap.sh ... zfs-geli`
+deleted F9's Boot0005, made a new one, BKO-FREEBSD-INSTALL-OK; the user
+typed at the new install's loader (nda0p3.eli GELIBOOT, nda0p2.eli
+onetime swap). adopt (luks: A, the loader asks), `stage` (tool root
+current), preflight `UNLOCK=attended`, phase 1
+freebsd-15.1-20261217-124205 OK (its record has NEEDS_PASSPHRASE_AT_BOOT;
+no unlock.txt). The round step by step: to-stick, then the user typed
+at the **stick's** loader too (it probes the GELIBOOT disk), plan PASS,
+phase2 PASS, reboot, the user typed at the restored system's loader,
+wait-host, verify: **PASS**, 51,993 files compared, 0 unexpected
+(missing 2, added 3, changed 29), BootCurrent 0005, BootOrder as before
+to-stick, no BootNext, both providers ACTIVE. Three prompts typed (the
+install's first boot, the stick, the restored system), as the QEMU
+rehearsal's count. Note for attended runs: to-stick's 420 s and
+wait-host's 600 s ran out while the prompts waited for the user; each
+step was rerun (`find-rescue`, `wait-host`) once the user had typed.
+Logs: `~/backotter-work/freebsd-bs1/a100-f10-20261217/`.
+
+**F11 PASS 2026-12-17 (`zfs-bootpool-geli`, family F, on the A100).**
+`freebsd-bootstrap.sh ... zfs-bootpool-geli` made Boot0005,
+BKO-FREEBSD-INSTALL-OK; the user typed once at the install's first boot
+(nda0p4.eli zroot, nda0p3.eli swap; pools bootpool and zroot). adopt
+wrote family F (local.lua, geli-unlock providers='nda0p4' keyfiles
+/boot/encryption.key, loader mark `BS1-LOADER-MARK BS1BSD` on the lane
+drive); the passphrase is in no file under /etc, /boot or /root; a
+second adopt wrote nothing. **Q2 answered yes:** the A100's firmware
+lets loader.lua read the USB lane drive. Three boots: drive present,
+up in 81 s, nothing typed, `bs1.unlock=drive:disk1p1`; drive absent,
+the loader asked once, `bs1.unlock=none`, both providers ACTIVE; drive
+back, nothing typed, `drive:disk1p1`. preflight `UNLOCK=drive`, phase 1
+freebsd-15.1-20261217-161128 OK. `cycle ... 1`, nothing typed (the
+stick's loader does not prompt: zroot is not GELIBOOT): **PASS in
+6 min**, 52,000 files compared, 0 unexpected (missing 2, added 3,
+changed 31), BootCurrent 0005, BootOrder as before the cycle, restored
+system unlocked from the drive (`drive:disk1p1`), both providers
+ACTIVE, both pools ONLINE. Logs:
+`~/backotter-work/freebsd-bs1/a100-f11-20261217/`.
 
 **F4 done 2026-11-27 (b7e5db3).** `other::freebsd::report_only` still
 reads the disks it leaves out (to tell which mounts are theirs), then
@@ -555,8 +733,9 @@ things differ from the table:
   files as own, and family F as drive only with `kenv bs1.unlock=drive*`
   and `/etc/backshot1/geli-unlock` present (F11 finishes it).
 
-The driver takes `BS1_CONF` (a name beside it or a path), and
-`thinkpad-bsd.conf` sets `LANE_OS=freebsd`. With the default conf every
+The driver takes `--on` or `BS1_CONF` (a name beside it or a path; since
+2026-12-13 it has no default), and
+`a100-bsd.conf` (until 2026-12-13 `thinkpad-bsd.conf`) sets `LANE_OS=freebsd`. With the Linux conf every
 command string the driver sends is unchanged (checked with ssh faked:
 identical). On FreeBSD:
 
@@ -801,6 +980,43 @@ root with one file moved aside stopped `list` naming bs1-tools-check and
 PASS with the new root. `--from` is unit-tested only. For F8: `stage`
 (or `backshot1 tools`) after adopt, on the A100's installed system.
 
+**The full rehearsal again, at HEAD, 2026-12-12 (before F8).** Cinqcent
+(pick-host's choice for `--reserve 16 6`), under `cmp-run.sh --reserve 16
+6`, the 20261212 `--test` image (cf9c247; the 20261207 one was gone from
+the farm), the 15.1 memstick as before, bko-holt and rustic-bko from the
+host's holt-bin and bko-bin:
+
+- `bs1-qemu-bsd.py --layouts all --rounds 3`, a fresh bootstrap, the tool
+  root built by `backshot1 tools` (35 MB of 1002, 155 s; `stage` and the
+  later layouts found it current): first FAIL at `zfs`'s preflight. Since
+  b26dea45 (2026-12-10) the preflight made its LUKS2 header directory with
+  `mktemp -d /run/bs1-hdr.XXXXXX`, and FreeBSD has no /run. Fixed in
+  8c9e7ebb: `SYS_RUN` in bs1-common (`/run`), `/var/run` in
+  bs1-common-freebsd, bs1-backup's `hdr_at=$SYS_RUN`; Linux unchanged
+  (Puppy keeps RO_MOUNTS); test_bs1_freebsd.py `RunDir`. On the A100 it
+  changes only where the preflight's own temporary directory is (made and
+  removed in the preflight, never handed to dump on FreeBSD); nothing on
+  the ESP, NVRAM or the lane drive. The rest of 205ebb34..HEAD was audited
+  for the FreeBSD lane: nothing else reached there breaks.
+- Again from 8c9e7ebb: **PASS, 186 checks, 0 FAIL, 44 min**, WORK_DIR
+  10 GiB at the end. Every F7 check held: each to-stick's BootNext
+  honoured once (BootCurrent 000A "BKO rescue", no BootNext left,
+  BootOrder 0003,0000,0002,0001,0004-0009 as before); each restored boot
+  the source's Boot0003; 11 entries after every round of every layout;
+  the bootstrap's re-made FreeBSD entry took 0003 again for `ufs` and
+  `zfs-geli`; the stand-in refused by every step on both sides (9 on the
+  installed system per layout, 3 on the stick, verify) and its image
+  unchanged; `cycle` refused the attended `zfs-geli` run, whose rounds 2
+  and 3 ran step by step; **7 GELI prompts** (one at the install, two a
+  round), none for `zfs` and `ufs`; a tool root with a file moved aside
+  stopped `list` in each layout; 9 verifies, nothing outside the churn
+  lists (`.sujournal` 3, zpool.cache and etc/zfs/exports 6, the rest as F7).
+- `--tool-root` for real: `--layouts zfs --rounds 1` with a fresh
+  bootstrap and the first run's WORK_DIR/tool-root sent by `backshot1
+  tools --from`: trimmed (nothing to drop), checked and installed in 2 s,
+  `stage` found it current, phase 2 and verify PASS on it: **PASS, 49
+  checks, 0 FAIL, 20 min**, 11 entries, 0 GELI prompts.
+
 F1 and F4 are independent and can run side by side; F2 needs F1; F5 needs
 F4; F6 needs F1 and F5; F7 needs F6; F3 needs F6; F8 needs F2, F3 and F7.
 Nothing writes to the A100's disks, NVRAM or a real USB drive before F3,
@@ -827,6 +1043,346 @@ asks. Total 11.5 d (est.).
   `kld_list` override ready), its own pkg repo for adopt, an automount of
   the lane drive (which `DRIVE` reuses), and its rc setup (*check* whether
   GhostBSD 26 is on rc.d or OpenRC).
+
+**F13 build 2026-12-17 (code and unit tests; nothing run in QEMU or on
+the A100 yet).**  From the F13 design (read off the cached 26.2 ISO, sha256
+477ff4c7...cff9): `data/system.img` is a ZFS stream of the live root;
+GhostBSD 26 is rc.d (`rc_system="bsdrc"`), not OpenRC; Install Station
+writes a pc-sysinstall configuration, UEFI comes from
+`machdep.bootmethod`, and pc-sysinstall copies the running root by cpdup.
+What was built:
+
+- `testvm/realworld/ghostbsd-bootstrap.sh SERIAL zfs MEDIA_DIR KEYS_DIR
+  HOSTNAME [--no-drm] [--stock-esp]`, POSIX sh, run from the drive's
+  `backshot1/ghostbsd/` on the stick.  freebsd-bootstrap.sh's checks, plus
+  no leftover live system (pool `bkoghostlive`, its md, mounts) and 6 GiB
+  of RAM.  Detached: the ISO's SHA-256 against its `.sha256`; the live
+  root received (tar from the ISO into `zfs recv`) into `bkoghostlive` on
+  an 8g swap-backed md (lz4, `primarycache=none`, `cachefile=none`, the
+  ARC capped at 2 GiB for the run), mounted with devfs and a tmpfs `/tmp`;
+  `zfs version` userland against the stick's module (a different
+  major.minor stops it); clear_part on the old partitions; `pc-sysinstall
+  -c` chrooted there with Install Station's file (its datasets, its sizes:
+  disk MB less 512, swap = `hw.realmem`, 100 for UEFI; its runCommands),
+  then a runExtCommand copying the keys and a runScript post-install
+  (Setup Station's part: host name, user `tester`, UTC, `initial_setup`
+  off; DHCP per Ethernet interface; sshd with the fixed key, root by key,
+  root locked; `firewall_myservices=22/tcp`; XDrivers removed; the ESP's
+  fstab line unless `--stock-esp`; xconfig off with `--no-drm`;
+  `BACKOTTER-POST-INSTALL: OK` checked).  efibootmgr and kldload shims
+  first in the chroot's PATH: efibootmgr's changes are logged, not made
+  (the request is checked: `-L GhostBSD`, `EFI/ghostbsd/BOOTX64.EFI`), a
+  module already in the kernel answers 0.  Then the live system down (on
+  any exit too; never `rm -rf` under it), and the NVRAM as
+  freebsd-bootstrap.sh: entries labelled FreeBSD or GhostBSD on the disk's
+  old or new GUIDs deleted, "GhostBSD" made, BootNext.
+  `BKO-GHOSTBSD-INSTALL-OK`.
+- freebsd-bootstrap.sh: `entries_on` takes a label list, and the
+  deletion is of FreeBSD's and GhostBSD's entries, so a FreeBSD row after
+  a GhostBSD row deletes the GhostBSD entry (the disk and NVRAM helpers
+  are shared word for word, a unit test holds them so).
+- The driver: `stage` puts `ghostbsd-bootstrap.sh` in
+  `backshot1/ghostbsd/` and `TOOLS_DIR/ghostbsd/media` (the ISO, linked
+  into stage's temporary tree where it can be) in
+  `backshot1/ghostbsd/media`.
+- bs1-adopt: ipfw's switch is `firewall_enable` (it read `ipfw_enable`,
+  which nothing sets: GhostBSD's ipfw was never named); the
+  "workstation" rules are named with whether 22/tcp is in
+  `firewall_myservices`, unchanged; LightDM's autologin named
+  (`desktop_autologin`, also in bs1-common-freebsd's `hold_awake`, which
+  warns at each hold); `bectl list` shown after adopt's packages (R4).
+- The rehearsal: `freebsd-bootstrap-qemu.sh ghostbsd-zfs` (GHOSTBSD_MEDIA,
+  8 GiB of RAM, 32 GiB NVMe and lane drive, the GhostBSD boot checks) and
+  `bs1-qemu-bsd.py`'s `ghostbsd-zfs` (named, not in `all`; labels by
+  layout; a GhostBSD first layout needs `--tool-root`, as GhostBSD has no
+  FreeBSD-ports repository to build the tool root from).
+- Unit tests: test_bs1_ghostbsd.py (new), test_bs1_qemu_bsd.py's
+  GhostBSD class; README "FreeBSD: the a100-bsd lane", "GhostBSD (F13)".
+
+Open: R1 (bko-holt keeps no image of an unmounted FreeBSD ESP: the user
+chooses between the fstab line, built as the default and named as a
+deviation, and the holt fix; the holt fix is now built, uncommitted on
+2026-12-18, see "R1's holt fix" below), the QEMU rehearsal (R2's chroot NVRAM path,
+R3's memory, R4's packages, R5's SSH delay, R6/R7's first boot, the churn
+list), then the A100 cycle.
+
+**F13 QEMU rehearsal 2026-12-17: PASS.**  On Chopin (pick-host's choice),
+from git archives of HEAD at `~/backotter-work/f13-wt`, the
+20261217.2dd7d12 `--test` image, Chopin's holt-bin and bko-bin, the cached
+26.2 ISO in `GHOSTBSD_MEDIA`, `WEAR_TAG=F13:ghostbsd`.  The last run, from
+24e803e9: `bs1-qemu-bsd.py --layouts ghostbsd-zfs --rounds 2 --tool-root`
+(the 35 MB tool root the run before built on its FreeBSD `zfs` system),
+under `cmp-run.sh --reserve-ssd 30 10` (the RAM disk had 17 GiB free):
+PASS, 59 checks (freebsd-bootstrap-qemu.sh's 36 as one), 44 min, WORK_DIR
+21 GiB at the end.  The run before, `zfs,ghostbsd-zfs` with one round
+(from 3ab6ea8c), held the path the A100 takes: the FreeBSD row PASS, then
+GhostBSD installed over it from the stick to-stick booted (the bootstrap
+deleted FreeBSD's Boot0003 in real NVRAM and the new "GhostBSD" took the
+number), adopt, stage (the drive's tool root current: one ABI), preflight,
+phase1, round 1's restore; its verify failed on the churn below. What held:
+
+**F13 PASS 2026-12-18 (GhostBSD 26.2 `zfs` on the A100, hands-free).**
+With the user's yes to R1's default (the ESP's fstab line, a named
+deviation; `/dev/nda0p1 /boot/efi msdosfs` in the restored fstab). The
+ISO (sha256 477ff4c7...cff9) came from Chopin's cache to the tools dir and
+by `stage` to the lane drive (`ghostbsd/media/`). From F11's restored
+family-F FreeBSD: to-stick (no prompt), `list`, `ghostbsd-bootstrap.sh
+S7XMNF0Y787118 zfs ... a100`: BKO-GHOSTBSD-INSTALL-OK in **6 min** over
+USB 2 (nda0p1 260M ESP, p2 460G zfs, p3 16G swap), F11's Boot0005 deleted
+and "GhostBSD" made Boot0005 with BootNext; the lane drive stayed mounted
+on the stick (the umount shim held). `reboot`, `wait-host`: GhostBSD
+booted by itself, **no i915 hang** (drm kept, no `--no-drm`). adopt
+(ipfw "workstation": 22/tcp in; mDNS blocked, so BS1_HOST), stage (tool
+root current), preflight `UNLOCK=none`, phase 1
+ghostbsd-26.2-20261218-023612 OK, `cycle ... 1`: **PASS in 12 min**,
+279,603 files compared, 0 unexpected (missing 4, added 8, changed 60),
+BootCurrent 0005, 50 firmware entries, one BE (`default`), zroot ONLINE.
+BootOrder: as at the cycle's start; against the copy before to-stick the
+firmware had moved its own VenHw entry Boot000A (Kubuntu) to the end, as
+it moved Boot0020 during F11, not BackShot1's doing. SSH to GhostBSD waits
+~10 s before the banner, so a ConnectTimeout of 5 s fails (the driver's
+own timeouts are fine). Logs: `~/backotter-work/freebsd-bs1/a100-f13-20261218/`.
+
+- The install, 106 s in QEMU (the ISO in the host's page cache: its
+  SHA-256 14 s, the live root's `zfs recv` 8 s, pc-sysinstall 75 s): the
+  live root 2.94G (7.17G logical), zfs 2.4.2 on both sides, a 32768 MB
+  disk as zroot 23964 MB and swap 8192 MB (the RAM).  R2: pc-sysinstall
+  asked `efibootmgr -c -l /mnt/boot/efi/EFI/ghostbsd/BOOTX64.EFI -L
+  GhostBSD` through the shim, the boot entries were the same before and
+  after it, and kldload was asked for efirt alone.  R3: 8 GiB of RAM was
+  enough.  Install Station's own dataset string makes pc-sysinstall skip
+  `zroot/usr/src` ("missing '=' for property=value argument": `/usr/src`
+  has no properties): what a user gets, left so.
+- The first boot: root's SSH 26 s after power-on, BootCurrent "GhostBSD",
+  os-release `ghostbsd`, `tester` and no Setup Station, LightDM up with no
+  autologin, DHCP on vtnet0, 22/tcp through ipfw, `/boot/efi` nda0p1 from
+  fstab (the R1 line), one boot environment; the swap is
+  `/dev/label/swap0`, pc-sysinstall's glabel on nda0p3.  R5: every SSH
+  login takes about 10 s (10.3 s each run), not fixed.
+- R4: adopt's `pkg install py312-sqlite3` upgraded pkg first (2.8.4 to
+  2.9.4) and brought GhostBSD-zstd and GhostBSD-zstd-lib32 from
+  GhostBSD-base; still one boot environment.
+- The refusals with the stand-in, as F7's; to-stick's BootNext honoured
+  once; 11 boot entries after round 1 and after `cycle`'s round 2,
+  BootOrder unchanged, the restored ESP's Boot0003 booted each time.
+  Verify: 279,540 files compared, 0 unexpected, in both rounds.
+- The churn of each verify: boot/entropy, entropy, var/run/* (29),
+  var/db/entropy/*, the dhclient leases, etc/zfs/exports's mtime, pkg's
+  -shm, and GhostBSD's own: var/db/ntp/ntpd.pid (GhostBSD runs ntpd) and
+  var/db/pkg/local.sqlite with its -wal (pkg 2.9's rc.d/pkg_triggers runs
+  `pkg triggers` at every boot, as GhostBSD's image ships a deferred
+  trigger in /var/db/pkg/triggers that never clears); those three joined
+  FREEBSD_EXPECTED.
+
+Five fixes it needed: pc-sysinstall's `kern.geom.debugflags=16` and
+`disk_ident` labels off are put back after it (38fd5b3f); the
+post-install's devfs is mounted and unmounted by runExtCommands, from the
+live system's side, as umount(8) chrooted in the new system took the
+stick's own /dev (03f498fd); an umount shim in pc-sysinstall's chroot, as
+its `umount -f /mnt` took the stick's /mnt tmpfs with the lane drive on it
+(left listed, unreachable and dirty: the A100 would have lost the drive
+mid-run) (aad04b24); the rehearsal's swap check takes the glabel
+(3ab6ea8c); the churn list (24e803e9).  Records: Chopin
+`/bkoscratch/f13-wt` (each attempt's logs, the tool root).
+
+What QEMU didn't show, for the A100: i915 (xconfig loads no DRM under
+QEMU; the A100's first boot loads drm-612-kmod's i915kms: a hang there is
+`--no-drm`'s case); re0 in place of vtnet0 (the post-install sets DHCP on
+every interface `ifconfig -l ether` lists on the stick); the ISO read from
+the PNY on USB 2 (about 4 GB for the SHA-256 and 3 GB again for the live
+root: some minutes, not seconds); 16 GiB of RAM, so a 16 GiB swap and a
+smaller zroot.  Open: R1, then the A100 cycle.
+
+**R1's holt fix (built 2026-12-18; pending the user's approval and the
+`--stock-esp` rehearsal).**  R1 is fixed by this change, not yet accepted:
+bko-holt's FreeBSD dump keeps an unmounted ESP as its bytes (`esp_image`,
+as the illumos, Haiku, NetBSD/OpenBSD and offline dumps already did), and
+load's write-table writes it back with the table instead of a newfs_msdos.
+write-table now zeroes each imaged ESP's whole span first (in 1 MiB
+writes), then writes the image's non-zero runs, so the restored ESP is the
+source's byte for byte rather than keeping the target's old bytes between
+the runs; that changes every family's imaged-ESP restore (illumos, Haiku,
+NetBSD/OpenBSD, Redox, Genode, offline), toward fidelity, and the plan's
+write-table line says so ("and the ESP NAME as the source's bytes (zeroed
+whole, then its non-zero runs)").  The harness takes a `--stock-esp`
+GhostBSD install (no ESP line in fstab): bs1-adopt's bsd_esp_check lets an
+unmounted ESP by and refuses one mounted by hand, by any of its names,
+with no fstab line (it would come back empty: no image of a mounted ESP,
+and the restore mounts only what fstab lists); the preflight's
+bsd_esp_images stops on the same case in the layout; verify checks each
+kept image came back byte for byte.  Until the user approves it and the
+`--stock-esp` QEMU rehearsal passes, the fstab line stays the default.
+
+**R1 on the A100: free clusters (user-approved, 2026-12-18).**  The
+A100's GhostBSD ESP (260 MiB, 1.3 MB of files) holds over 64 MiB of an
+earlier install's bytes in its free clusters, so phase1 stopped ("more
+than bko-holt's 64 MiB of it isn't zeros").  The image of a FAT ESP now
+holds only its metadata (reserved sectors with the boot sector, FSInfo
+and backup boot sector; every FAT; FAT12/16's root directory) and its
+allocated clusters (a FAT entry neither free nor bad in any FAT copy),
+plus anything past the last whole cluster (`holt/src/fatfs/used.rs`);
+free and bad clusters aren't stored and come back as zeros (write-table
+zeroes the whole span first, as before).  The 64 MiB cap is on the bytes
+stored.  Each image now says what it is (`esp_image_format`: version 2,
+kind `fat` with the FAT type and cluster counts, or kind `raw` with why:
+not a sane FAT12/16/32, exFAT, NTFS, a FAT over 32 MiB, or a chain in the
+active FAT that loops, is cross-linked, leaves the volume or runs into a
+free cluster; those are kept whole, never guessed at), its stored bytes
+and a CRC-32 over its runs; write-table refuses another version, an
+unknown kind or a mismatching checksum (damaged, or a redacted copy) before
+writing anything, and loads a dump without one (the whole partition's
+non-zero runs) as before.  Every family that images an ESP (FreeBSD,
+illumos, NetBSD/OpenBSD, Haiku, offline) gets it.  bsd_esp_images reads
+holt's answer (and says fat or raw); bsd_esp_images_same compares the
+merged bytes, and a backup's whole-partition image against the restored
+ESP's FAT image by the bytes the latter holds.  Rehearsed 2026-12-18 on
+Chopin (eeb6eb56, bko-holt cross-built for FreeBSD): `bs1-qemu-bsd.py
+--layouts ghostbsd-zfs --stock-esp --rounds 1` with DIRTY_ESP=1 (the
+NVMe's 260 MiB ESP area 0xa5 before the install) PASS, 55 checks: the
+preflight kept nda0p1 as "1293824 bytes in 16 runs: its FAT16's metadata
+and 85 allocated clusters" (16634 clusters of 16 KiB), verify's "each ESP
+kept as an image came back byte for byte" ok, the manifests' unexpected
+paths 0; the restored ESP has no 0xa5 sector left, both its files read
+back, and its image's CRC-32 is the backup's.  A bsdinstall FAT32 ESP
+(freebsd15-geli's, 260 MiB, 512-byte clusters) passes
+`real_esps_round_trip` (1.3 MB stored; dirtied, the same image).
+
+- 2026-12-18, the stock-ESP A100 run: verify failed on one unexpected
+  change, `var/db/ntp/ntpd.drift`. FreeBSD 15 runs ntpd as the ntpd user
+  with its drift file in /var/db/ntp (the PID file's directory), not
+  /var/db/ntpd.drift, and ntpd writes it only once it has a frequency
+  estimate, then hourly, so the QEMU rehearsals and F13's first A100 cycle
+  didn't see it; plain FreeBSD 15.1 rounds run no ntpd. It joined
+  FREEBSD_EXPECTED (the old path stays for older installs).
+- 2026-12-19: stock GhostBSD 26.2 (--stock-esp, no ESP fstab line) on the
+  A100 PASS: run ghostbsd-26.2-20261218-222807, round 2 (round 1 failed on
+  var/db/ntp/ntpd.drift, fixed bd1eb80d), 279,606 files, 0 unexpected, ESP
+  restored from its FAT image (metadata + allocated clusters, eeb6eb56) byte
+  for byte, firmware booted the restored entry; bko-holt from
+  tools-20261218b.
+
+## FreeBSD 15.2
+
+**2026-12-18: the lane takes 15.2 as a choice; QEMU PASS for every layout;
+the A100 waits for the user.**  15.2-RELEASE came out 2026-12-15.  Its
+memstick (`FreeBSD-15.2-RELEASE-amd64-memstick.img.xz`, downloaded with the
+user's yes to Chopin's `/bkoscratch/rebuild-inputs/freebsd-15.2/`, SHA-512
+checked against `CHECKSUM.SHA512-FreeBSD-15.2-RELEASE-amd64`, which is
+unsigned: no signed announcement was fetched) unpacked to
+`~/backotter-work/img-media/freebsd-15.2/` there, its `.img` SHA-512 checked
+too.  Its `usr/freebsd-packages` (330 files, 730 MB, `offline/` with
+`FreeBSD-runtime-15.2.pkg`) is the Mac's
+`~/backotter-work/freebsd-bs1/tools-20261217/freebsd/media-15.2`, beside
+15.1's `media`, and `tools-20261218-152` (hard links: tools-20261218's
+bko-holt 1cba8887 and rustic-bko, and that media alone; its `MANIFEST`).
+
+- `freebsd-bootstrap.sh [--release R]`: 15.1 (the default, its command line
+  unchanged, until 2026-12-19: below) or 15.2; it refuses media whose `offline/` lacks
+  `FreeBSD-runtime-R.pkg`.  The installer stays the stick's (15.1-p8's
+  bsdinstall, pkg 2.9.2, OpenZFS 2.4); only the packages are 15.2's.  The
+  15.1 repairs are flags in a `REPAIRS` table, kept for both releases:
+  15.2's `bsdinstall/{script,zfsboot,umount,mount,config,bootconfig}` and
+  `rc.d/{zpool,zfs,mountcritlocal}` are 15.1's byte for byte (read off both
+  memsticks).  The bootstrap now prints what each repair met
+  (`repair: ...`): with this stick the umount step **passed** for both
+  releases (F13's 15.1 log too: no "ignoring" line), so FIX_UMOUNT isn't
+  needed any more but stays, guarded; the boot pool's two (zpool.cache to
+  /etc/zfs, unmount not export) fired for 15.2, and the late ESP line is
+  in the restored fstab.  `freebsd-bootstrap-qemu.sh` takes
+  `FREEBSD_RELEASE=15.2` (the memstick checked against announce-15.2.asc,
+  or the CHECKSUM.SHA512 file; media-15.2; `--release 15.2`), and
+  `bs1-qemu-bsd.py --release 15.2` checks each source's `freebsd-version
+  -u`, that the fixed ed25519 key is its only host key, and the run's name
+  `freebsd-15.2-`.
+- Host keys: 15.2's rc.d/sshd makes a hybrid `mldsa44-ed25519` key
+  (`sshd_mldsa44_ed25519_enable`, on by default).  The bootstrap's setup
+  part and bs1-adopt (FreeBSD) turn it off and remove one made, by what
+  the system's rc.d/sshd knows (15.1 and GhostBSD 26.2: unchanged).  The
+  Mac's OpenSSH 10.3p1 and Debian's 10.0 know no ML-DSA host key type;
+  with the fixed ed25519 key alone, the pinning (`HostKeyAlias
+  bs1-thinkpad`) works as on 15.1.  Checked from the Mac to a rehearsal's
+  15.2 source (through Chopin): sshd "OpenSSH_10.6 FreeBSD-20261110", kex
+  mlkem768x25519-sha256, host key ssh-ed25519, matched the pinned entry.
+  Should a 15.2 system have the hybrid key as well, these clients don't
+  ask for it and still get the ed25519 one [inferred].
+- ZFS: 15.1's OpenZFS 2.4.2 and 15.2's 2.4.4 carry the same feature list
+  (`compatibility.d/openzfs-2.4`, sha256 2eff56ff..., the same on the
+  stick), so the stick imports, plans (no ZfsFeatureUnknown) and writes
+  15.2's pools; the pools are made by the stick's zpool anyway.  No new
+  rescue image is needed.
+- bko-holt: osrel.rs takes FreeBSD by its major (`("freebsd", "15", ...)`),
+  so 15.2 is supported; no holt change.
+- bsdinstall's other 15.2 changes (pkgbase's TMPDIR in the new root,
+  "Packages" no longer a tech preview, a hardening item) are in the
+  memstick's installer, which the lane doesn't run.
+- The churn list: nothing new.  Every 15.2 verify's changes fell in
+  FREEBSD_EXPECTED, FREEBSD_BOOTPOOL_EXPECTED and the general lists.
+
+The rehearsal, Chopin (pick-host's choice), from a git archive of d0e83d88
+with this change, the 20261217.2dd7d12 `--test` image (15.1-based), the
+host's holt-bin bko-holt (2344131) and rustic-bko rel18, the 35 MB tool
+root F13 built on 15.1 (`--tool-root`, as the A100's drive has one from
+15.1: `stage`'s ensure found it current on 15.2), under `cmp-run.sh
+--reserve`, `WEAR_TAG=FBSD152:rehearsal:*`, two rounds each (round 1 step
+by step, round 2 by `cycle`; `zfs-geli` step by step, `cycle` refusing it):
+
+| layout | result | files compared | unexpected |
+|---|---|---|---|
+| `zfs` | PASS | 52,840 | 0 (missing 1, added 3, changed 28-29) |
+| `ufs` | PASS | 52,835 | 0 (missing 1, added 3, changed 28) |
+| `zfs-geli` | PASS, 5 prompts (1 + 2 a round) | 52,845 | 0 (missing 2, added 3, changed 28) |
+| `zfs-bootpool-geli` | PASS, 2 prompts (install, drive absent); 0 in rounds | 52,851 | 0 (missing 1, added 3, changed 30) |
+
+`zfs,ufs,zfs-geli`: 181 checks, 0 FAIL, 37 min, WORK_DIR 9.9 GiB;
+`zfs-bootpool-geli`: 64 checks, 0 FAIL, 17 min (D7's three boots as at
+F11).  `zfs` again with the A100's own bko-holt (302d9d99, the
+`tools-20261217` one, by HOLT=): PASS, 55 checks, 14 min, 52,840 files, 0
+unexpected; and with tools-20261218's (1cba8887, from 5f592b61, the lane's
+since that day): PASS, 55 checks, 14 min, 52,841 files, 0 unexpected.  Each later layout installed over the last from the stick, the last
+install's Boot0003 deleted in real NVRAM and remade; 11 entries after every
+round.  Logs: Chopin `~/backotter-work/fbsd152-logs/` (`main-run/`,
+`bootpool-run/`, `a100holt-run/`, `holt1cba-run/`).  One harness fix: freebsd-bootstrap-qemu.sh copies HOLT=
+and RUSTIC= to `tools/bko-holt` and `tools/rustic-bko` by those names.
+
+Left for the A100 (attended by the user; commands in the hand-over note):
+`--release 15.2` for each layout, from `tools-20261218-152`.  What QEMU
+doesn't show: 15.2's kernel on the A100's re0, i915 and USB, and its
+loader on the A100's firmware.  (Done 2026-12-19, from
+`tools-20261218b-152`: below.)
+
+**2026-12-19: FreeBSD 15.2 on the A100: every layout PASS.**  On the real
+A100, from the 15.1-based FreeBSD rescue stick, `freebsd-bootstrap.sh
+--release 15.2` from the drive's `freebsd/media-15.2`, staged from
+`~/backotter-work/freebsd-bs1/tools-20261218b-152` (bko-holt sha256
+50fbf6a5, built from main 46e70031 with eeb6eb56; rustic-bko f6c7755d,
+0.12.0+backotter.8), each layout installed over the last:
+
+| layout | unlock | run | result | files compared | unexpected |
+|---|---|---|---|---|---|
+| `zfs-geli` | attended, step by step | `freebsd-15.2-20261219-054003` | PASS | 52,846 | 0 |
+| `zfs` | none | `freebsd-15.2-20261219-062804` | PASS, `cycle` | 52,842 | 0 |
+| `ufs` | none | `freebsd-15.2-20261219-065200` | PASS, `cycle` | 52,837 | 0 |
+| `zfs-bootpool-geli` (family F) | typed once at the install's first boot, then hands-free (`kenv bs1.unlock=drive:disk1p1`, UNLOCK=drive) | `freebsd-15.2-20261219-083232` | PASS, `cycle` | 52,854 | 0 |
+
+The install's repairs as QEMU showed them: the umount step passed on every
+layout (FIX_UMOUNT not needed, still guarded); for `zfs-bootpool-geli`,
+zpool.cache copied to /etc/zfs and bootpool unmounted, not exported
+(FIX_BOOTPOOL).  Each install had the fixed ed25519 host key alone.  What
+QEMU couldn't show held through every row: 15.2's kernel with the A100's
+re0 and the USB 2 lane drive, and its loader on the A100's firmware.  Logs:
+the Mac's
+`~/backotter-work/freebsd-bs1/a100-152-20261219/`.
+
+**15.2 is now the default**: `freebsd-bootstrap.sh` without `--release`
+installs 15.2 (and so refuses 15.1's `freebsd/media`); `--release 15.1`
+from `freebsd/media` installs 15.1, as before.  `bs1-qemu-bsd.py`'s
+`DEFAULT_RELEASE` and `freebsd-bootstrap-qemu.sh`'s `FREEBSD_RELEASE`
+default are 15.2 too, and both now name `--release` on every bootstrap
+command line (15.1's media path is still `freebsd/media`, 15.2's
+`freebsd/media-15.2`, as the lane drive has them).  The README's install
+block (testvm/realworld/backshot1/README.md, "FreeBSD: the a100-bsd lane")
+uses `$B/freebsd/media-15.2` and `tools-20261218b-152`.  The stick stays
+the 15.1-based image.
 
 ## Risks
 

@@ -582,14 +582,14 @@ fn mageia_luks_plain_boot() {
     assert!(
         asm.contains("cryptsetup luksFormat ")
             && asm.contains(&format!(" --uuid={LUKS_UUID} /dev/vdb3\n"))
-            && asm.contains("cryptsetup open /dev/vdb3 crypt_vda3\n"),
+            && asm.contains("cryptsetup open --persistent --allow-discards /dev/vdb3 crypt_vda3\n# LUKS2 on /dev/vdb3: cryptsetup open exits 0 even when it can't make the flags persistent\n# check: /dev/vdb3's LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n"),
         "{asm}"
     );
     let bt = boot_stage(&b);
     assert!(
         bt.contains("chroot /mnt/bko-target grub2-install --target=x86_64-efi --efi-directory=/boot/EFI --bootloader-id=mageia --no-nvram\n")
             && bt.contains("grub2-mkconfig -o /boot/grub2/grub.cfg\n")
-            && bt.contains(&shell_quote(crate::load::commands::DRACUT_EACH_KERNEL)),
+            && bt.contains(&shell_quote(crate::load::commands::DRACUT_EACH_KERNEL_TAB)),
         "{bt}"
     );
     // The whole plan names no Fedora-style image and no shim.

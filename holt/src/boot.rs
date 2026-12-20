@@ -8,6 +8,7 @@ use crate::sys::Sys;
 
 // --- Package databases (boot/packages.rs) ---------------------------------------
 
+mod gentoo_bls;
 mod packages;
 pub(crate) use packages::*;
 
@@ -774,6 +775,11 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
     // replaced as initrd-V.img.old.
     let mut old_copies: Vec<&str> = Vec::new();
     for f in &files {
+        // Gentoo genkernel 3's leftovers (kernel-genkernel-ARCH-K, its
+        // initramfs and System.map): not a kernel named genkernel-ARCH-K.
+        if f.split_once('-').is_some_and(|(_, v)| v.starts_with("genkernel-")) {
+            continue;
+        }
         if (f.ends_with(".old")
             && [
                 "vmlinuz-",
@@ -962,7 +968,8 @@ pub(crate) const INSTALL_CONF: &[&str] =
 /// distribution's (docs/design/gentoo.md): installkernel's install.conf
 /// names it (`initrd_generator`: dracut, ugrd or none; `uki_generator`; layout,
 /// where the images go).  Without one: none if /boot has no initramfs-*,
-/// genkernel if it's installed, else dracut.  The generator, then the
+/// genkernel if it's installed, else dracut if that is, else unknown
+/// (which load refuses).  The generator, then the
 /// boot.initramfs fields only Gentoo's dumps have: installkernel (the file
 /// and its three keys, or null), evidence, and `lib_modules_initrd` (the
 /// kernels with an image at /lib/modules/K/initrd, which load refuses).
@@ -992,10 +999,13 @@ fn gentoo_initramfs(
             .set("uki_generator", key("uki_generator"))
             .build()
     });
-    let in_boot = sys
-        .list("/boot")
-        .iter()
-        .any(|f| f.starts_with("initramfs-") && !f.ends_with(".old"));
+    // genkernel 3's leftovers (initramfs-genkernel-ARCH-K) are no kernel's
+    // image (kernels_json skips them too), so they make no generator.
+    let in_boot = sys.list("/boot").iter().any(|f| {
+        f.starts_with("initramfs-")
+            && !f.starts_with("initramfs-genkernel-")
+            && !f.ends_with(".old")
+    });
     let generator = match (&conf, key("initrd_generator").filter(|g| !g.is_empty())) {
         (Some((p, _)), Some(g)) => {
             why.push(format!("{p} says initrd_generator={g}"));
@@ -1015,9 +1025,17 @@ fn gentoo_initramfs(
             } else if has("genkernel") {
                 why.push("genkernel is installed".into());
                 "genkernel".into()
-            } else {
+            } else if has("dracut") {
                 why.push("/boot has initramfs-* and genkernel isn't installed".into());
+                why.push("dracut is installed".into());
                 "dracut".into()
+            } else {
+                // Not dracut's, as far as this can tell (a hand-made cpio,
+                // better-initramfs, ugrd without installkernel): load
+                // refuses it by name (GF1).
+                why.push("/boot has initramfs-* and genkernel isn't installed".into());
+                why.push("dracut isn't installed either".into());
+                "unknown".into()
             }
         }
     };
@@ -1044,14 +1062,17 @@ fn gentoo_initramfs(
         .into_iter()
         .filter(|k| sys.is_file(&format!("/lib/modules/{k}/initrd")))
         .collect();
-    (
-        Some(generator),
-        vec![
-            ("installkernel", installkernel.into()),
-            ("evidence", why.into()),
-            ("lib_modules_initrd", lib_initrd.into()),
-        ],
-    )
+    let mut fields = vec![
+        ("installkernel", installkernel.into()),
+        ("evidence", why.into()),
+        ("lib_modules_initrd", lib_initrd.into()),
+    ];
+    // ugrd's containers and key files (boot/ugrd.rs), when it has a
+    // configuration: only then, so no other Gentoo dump changes.
+    if let Some(u) = ugrd::json(sys) {
+        fields.push(("ugrd", u));
+    }
+    (Some(generator), fields)
 }
 
 /// `initramfs_json` with no ESPs mounted, for the tests.
@@ -1747,6 +1768,8 @@ pub(crate) fn boot_json(
     // The machine's boot names (crate::arch): BOOTX64.EFI or BOOTAA64.EFI.
     let names = crate::arch::names_of(sys);
     let mut sd_boot = None;
+    // Where sd_boot was read (an unmounted ESP's: none).
+    let mut sd_boot_at: Option<String> = None;
     // (device, mount point, contents, systemd-boot's files)
     let mut read: Vec<(String, Option<String>, Value, Option<Value>)> = esps
         .iter()
@@ -1810,6 +1833,7 @@ pub(crate) fn boot_json(
             });
         }
         if sd_boot.is_none() {
+            sd_boot_at = mnt.clone().filter(|_| sd.is_some());
             sd_boot = sd;
         }
         esp_list.push(
@@ -1825,6 +1849,7 @@ pub(crate) fn boot_json(
         // Not on ostree: those are ostree's own entries, which GRUB's
         // blscfg reads (boot.ostree.entries).
         sd_boot = systemd_boot_json(sys, "/boot");
+        sd_boot_at = sd_boot.as_ref().map(|_| "/boot".to_string());
     }
     let current_file = efi_boot
         .get("boot_current")
@@ -1881,6 +1906,25 @@ pub(crate) fn boot_json(
         }
     }
     let is_ostree = ostree.is_some();
+    // Gentoo's: on Gentoo only, so no other system's dump changes; its
+    // bls and generic_uki (boot/gentoo_bls.rs, GF5 and GF8) only where
+    // there is one.
+    let gentoo = (is_gentoo(sys) && !is_ostree).then(|| {
+        let mut g = gentoo_json(sys, packages);
+        if let Value::Obj(go) = &mut g {
+            if let Some(b) = sd_boot_at
+                .as_deref()
+                .zip(sd_boot.as_ref())
+                .and_then(|(at, sd)| gentoo_bls::bls_json(sys, at, sd))
+            {
+                go.push(("bls".into(), b));
+            }
+            if gentoo_bls::generic_uki(sys) {
+                go.push(("generic_uki".into(), Value::from(true)));
+            }
+        }
+        g
+    });
     let mut o = Obj::new()
         .set("loader", loader)
         .set("efi", efi_boot)
@@ -1923,7 +1967,40 @@ pub(crate) fn boot_json(
         o.put_some("elilo", elilo_json(sys, esps));
         o.put_some("slackware", slackware_json(sys, packages));
     }
+    o.put_some("gentoo", gentoo);
     o.build()
+}
+
+/// boot.gentoo, on Gentoo only (docs/design/gentoo-finish.md, GF1 and D4):
+/// `chost`, the CHOST most of Portage's installed packages were built for
+/// (their /var/db/pkg CHOST files; null with none), whose musl (`-linux-musl...`) load
+/// notes as untested; and `split_usr`, whether /bin is a directory rather
+/// than a link into /usr (merged-usr, the 23.0 profiles'), which load
+/// refuses.
+pub(crate) fn gentoo_json(sys: &Sys, packages: &[Package]) -> Value {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for p in packages.iter().filter(|p| !p.arch.is_empty()) {
+        match counts.iter_mut().find(|(a, _)| *a == p.arch) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((&p.arch, 1)),
+        }
+    }
+    // The most packages' CHOST; of two as many, the first seen.
+    let chost = counts
+        .iter()
+        .fold(None::<(&str, usize)>, |best, &(a, n)| match best {
+            Some((_, m)) if m >= n => best,
+            _ => Some((a, n)),
+        })
+        .map(|(a, _)| a);
+    let split_usr = match sys.readlink("/bin") {
+        Some(t) => !t.trim_start_matches('/').starts_with("usr/"),
+        None => sys.is_dir("/bin"),
+    };
+    Obj::new()
+        .set("chost", chost)
+        .set("split_usr", split_usr)
+        .build()
 }
 
 /// `AnduinOS`'s Machine Owner Key: anduinos-secureboot-toolkit makes it at
@@ -1986,6 +2063,7 @@ pub(crate) fn refind_json(sys: &Sys) -> Option<Value> {
 
 mod mkinitrd_rh;
 mod slackware;
+mod ugrd;
 pub(crate) use mkinitrd_rh::*;
 pub(crate) use slackware::*;
 

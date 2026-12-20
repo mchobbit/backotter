@@ -55,10 +55,10 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 109)   # 104 (tinyhat64, kubuntu2604), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 120)   # 115 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
-        # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS)
-        self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "freebsd15-builder",
+        # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14)
+        self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
                                                             "omnios58", "omnios58-mirror"])
         self.assertEqual(self.sf.data["excluded"]["freebsd15-builder"], "a build helper")
         # OmniOS r151058's two: GuestTest2 moved to omnios60 and omnios60-mirror (2026-11-27)
@@ -89,7 +89,7 @@ class Spec(unittest.TestCase):
                                       "microos", "aeon", "ubuntu24-uefi", "ubuntu24-luks", "elementary8", "elementary8-luks",
                                       "void-zbm", "void-zbm-enc", "freebsd15-geli-bios", "freebsd15-geli-ufs", "slackware15", "slackware15-uefi", "pclinuxos", "pclinuxos-bios", "mageia10",
                                       "alpine324-arm64", "debian13-arm64", "debian13-zfs-arm64", "fedora44-arm64", "ubuntu26-arm64",
-                                      "alpine325", "kubuntu2604"]))
+                                      "alpine325", "kubuntu2604", "pearos2611", "kdelinux", "gentoo-btrfs", "gentoo-sdboot", "gentoo-uki", "gentoo-luks", "gentoo-ugrd", "tuxedo", "ultramarine45", "steamos3", "debian14"]))
         for n in new:
             self.assertIn("testvm/test2/guest/new-guest.sh", self.sf.entry(n)["harness"], n)
 
@@ -104,6 +104,9 @@ class Spec(unittest.TestCase):
         q = self.sf.entry("qubes43")       # dom0 has no network: a console probe, refreshed by a reinstall (docs/design/qubes.md)
         self.assertEqual((q["kind"], q["update"], q["timeout_s"]), ("qubes", False, 7200))
         self.assertIn("testvm/test2/guest/probe-qubes.sh", q["harness"])
+        # steamos3 (docs/design/steamos.md, Decision 13): a merge would write image-state, and then
+        # vm-store publish --changed would take the guest
+        self.assertIs(self.sf.entry("steamos3")["update"], False)
         d = self.sf.entry("dragonfly6")
         self.assertEqual((d["cpus"], d["memory"], d["timeout_s"]), (4, 6144, 7200))
         # Proxmox VE: 2048 ran the update out of memory (t2v-20261204T0725-2db8: pve-manager's
@@ -140,7 +143,7 @@ class Spec(unittest.TestCase):
         with open(os.path.join(REPO, "testvm/test2/guest/limits.json"), encoding="utf-8") as f:
             d = json.load(f)
         self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kinoite44", "mageia10", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pikaos4", "pikaos4-luks",
-                                     "slackware15", "slackware15-uefi", "vanilla3"])
+                                     "slackware15", "slackware15-uefi", "steamos3", "vanilla3"])
         self.assertEqual(sorted(d["kinoite44"]), ["after:boot-state", "after:failed-units", "after:fstab", "image:free"])
         # PikaOS (pikaos.md): its one apt suite, pika, is rolling (sid's), with no -security suite
         for g in ("pikaos4", "pikaos4-luks"):
@@ -150,6 +153,9 @@ class Spec(unittest.TestCase):
         self.assertEqual(d["vanilla3"]["after:failed-units"]["lines"], ["failed systemd-networkd-wait-online.service"])
         self.assertEqual(d["vanilla3"]["after:boot-state"]["lines"], ["state degraded"])
         self.assertEqual(sorted(d["vanilla3"]), ["after:boot-state", "after:failed-units"])
+        self.assertEqual(d["steamos3"]["after:failed-units"]["lines"], ["failed kdumpst-init.service"])
+        self.assertEqual(d["steamos3"]["after:boot-state"]["lines"], ["state degraded"])
+        self.assertEqual(sorted(d["steamos3"]), ["after:boot-state", "after:failed-units"])
         # OmniOS (make-omnios.sh): cloud-init:initlocal disabled after the first boot, so the stages
         # that require it stay offline at every boot
         for g in ("omnios60", "omnios60-mirror"):
@@ -2320,6 +2326,34 @@ class PrePlan(unittest.TestCase):
         io.sh = sh
         guest.pre_plan(ctx, Word(), lambda x: None, io=io)
         self.assertTrue(ctx.facts["chopin"]["guests"]["manjaro"]["imgsum"])
+
+    def test_a_held_guest_is_left_out(self):
+        """holds.json's guests run no cell: no image sum of a guest linked by hand, no identity."""
+        io = FakeIO()
+        rs = RS(Word(), hosts=("cinqcent",))
+        ctx = Ctx(rs)
+        ctx.facts = {"cinqcent": {"guests": {
+            "manjaro": {"generation": None, "imgsum": None, "disks": [{"path": "/w/manjaro.qcow2"}]},
+            "tuxedo": {"generation": None, "imgsum": None, "disks": [{"path": "/w/tuxedo.qcow2"}]}}}}
+        ctx.options = {"universe": ["guest:manjaro", "guest:tuxedo"]}
+        ctx.holds = {"tuxedo": "not published yet"}
+        asked = []
+
+        def sh(host, cmd, timeout=60, input=None):
+            asked.append(cmd)
+            return 0, json.dumps({"/w/manjaro.qcow2": "ab" * 32}) + "\n", ""
+        io.sh = sh
+        said = []
+        guest.pre_plan(ctx, Word(), said.append, io=io)
+        self.assertTrue(ctx.facts["cinqcent"]["guests"]["manjaro"]["imgsum"])
+        self.assertIsNone(ctx.facts["cinqcent"]["guests"]["tuxedo"]["imgsum"])
+        self.assertEqual(len(asked), 1)
+        self.assertNotIn("tuxedo", asked[0])
+        self.assertEqual(said, ["cinqcent: image sums of manjaro"])
+        ctx.holds = {}      # (T2_UNHOLD=tuxedo: the plan runs it, so its sums are taken)
+        asked.clear()
+        guest.pre_plan(ctx, Word(), said.append, io=io)
+        self.assertIn("tuxedo", asked[0])
 
 
 class Sweep(unittest.TestCase):

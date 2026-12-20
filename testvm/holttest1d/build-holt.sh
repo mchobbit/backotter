@@ -97,7 +97,15 @@
 # refresh script writes), by any path, test or not (exit 2).  Exit 3: built
 # and landed, but the header test failed.  HOLT_INFO's JSON adds "crate" and
 # "abi" (ok or FAIL).  --reserved's WEAR_TAG is rescue:RUN:build-PLATFORM.
+#
+# Its stdin is never read: /dev/null from the start.  vm_ssh is an ssh
+# without -n, so a guest command would otherwise take whatever the caller's
+# stdin holds; under `ssh HOST bash -s <<EOS` that is the rest of the
+# caller's script (2026-12-15, the first bko-rescue round: the seven builds
+# ran and the img-refresh-rescue.sh after them never did, the ssh exit 0).
+# What a guest is meant to read goes to it by a pipe or a file, as below.
 set -euo pipefail
+exec </dev/null
 
 WORK=/home/m/backotter-work
 HERE=$(dirname "$(realpath "$0")")
@@ -268,7 +276,7 @@ case $PLATFORM in
     # dependency listing") and leaves it, so cargo can't load.  cargo
     # --version checks that it loads.
     dragonfly) VM=dragonfly6 RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
-    illumos) VM=omnios58 RUST='pkg install -q ooce/developer/rust developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' ;;
+    illumos) VM=omnios60 RUST='pkg install -q ooce/developer/rust developer/gcc15; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' ;;
     haiku) VM=haiku6 RUST='pkgman install -y rust_bin gcc binutils haiku_devel' GUEST_PATH=/bin:/boot/system/bin:/boot/system/non-packaged/bin
         export VM_USER=user ;;   # Haiku's uid 0
     *) echo "build-holt: PLATFORM: $PLATFORMS" >&2; exit 2 ;;
@@ -448,7 +456,15 @@ fi
 env="PATH=$GUEST_PATH; export PATH"
 if ! vm_ssh "$env; command -v cargo && command -v cc" >/dev/null 2>&1; then
     echo "Installing Rust"
-    vm_ssh "$env; $RUST" >"$LOGS/rust-install.log" 2>&1 || { tail -20 "$LOGS/rust-install.log" >&2; exit 1; }
+    # One more try after a failed install: a package fetch fails now and then
+    # (DragonFly's mirror, holt-ref ref-20261218-bsd4: "An error occurred while
+    # fetching package").  The first try's output: rust-install-try1.log.
+    if ! vm_ssh "$env; $RUST" >"$LOGS/rust-install.log" 2>&1; then
+        echo "build-holt: installing Rust failed; once more in 30 s ($LOGS/rust-install-try1.log)" >&2
+        mv -f "$LOGS/rust-install.log" "$LOGS/rust-install-try1.log"
+        sleep 30
+        vm_ssh "$env; $RUST" >"$LOGS/rust-install.log" 2>&1 || { tail -20 "$LOGS/rust-install.log" >&2; exit 1; }
+    fi
     # Haiku: haiku_devel must match the haiku package, so pkgman upgrades
     # that too when the guest is behind its repository, and none of it takes
     # effect until the next boot.  The guest reboots in the same QEMU, so on

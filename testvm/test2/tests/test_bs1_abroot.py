@@ -603,10 +603,13 @@ echo "$s"
                 os.symlink(shutil.which(tool), self.bin / tool)
         lib = bash_functions(BS1 / "bs1-common", "system_settled") + "\n" + bash_functions(BS1 / "bs1-verify", "boot_finished")
         # bs1-verify's own lines, with check() as it is less its log.
+        v = (BS1 / "bs1-verify").read_text()
         script = (f'RC_M=/nonexistent\nfails=0\nsay() {{ echo "SAY: $*"; }}\n'
                   'check() { local what=$1; shift; if "$@"; then say "  ok    $what"; else say "  FAIL  $what"; fails=$((fails + 1)); fi; }\n'
                   f'{lib}\nsettled=0\nstate=$(system_settled) || settled=$?\n'
-                  'check "the boot finished (system state: $state)" boot_finished "$state" "$settled"\necho "fails=$fails"\n')
+                  + bash_functions(BS1 / "bs1-common", "pid1_name") + "\nPID1=/proc/1 na=0\n"
+                  'not_applicable() { say "  n/a   $1"; na=$((na + 1)); }\n'
+                  + v[v.index("if [[ $state == no-systemd ]]"):v.index("[[ -z $cron_at_boot ]]")] + 'echo "fails=$fails na=$na"\n')
         return subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True, timeout=30,
                               env={"PATH": str(self.bin) if not systemctl else f"{self.bin}:/bin:/usr/bin",
                                    "LC_ALL": "C", "OSTYPE": "linux-gnu"})
@@ -632,11 +635,12 @@ echo "$s"
                 self.assertIn(f"  FAIL  the boot finished (system state: {shown})", r.stdout, r.stderr)
                 self.assertIn("fails=1", r.stdout)
 
-    def test_no_systemd_unchanged(self):
-        # No systemctl on PATH, no rc.M, not FreeBSD: passed at once, as before.
+    def test_an_unknown_init_is_not_applicable(self):
+        # No systemctl on PATH, no rc.M, not FreeBSD: nothing was looked at.
         r = self.verify(None, systemctl=False)
-        self.assertIn("  ok    the boot finished (system state: no-systemd)", r.stdout, r.stderr)
-        self.assertIn("fails=0", r.stdout)
+        self.assertIn("  n/a   the boot finished: nothing here tells under this init (", r.stdout, r.stderr)
+        self.assertNotIn("  ok ", r.stdout)
+        self.assertIn("fails=0 na=1", r.stdout)
 
     def test_a_zero_with_a_strange_state_fails(self):
         lib = bash_functions(BS1 / "bs1-verify", "boot_finished")

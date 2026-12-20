@@ -202,6 +202,14 @@ fn main() -> ExitCode {
         // Reads and writes nothing but its report: load's boot stage on
         // GNOME OS (load/gnomeos.rs).
         Some("gnomeos-check") => ExitCode::from(bko_holt::load::gnomeos::main(&args[1..])),
+        // Reads and writes nothing but its report: load's boot stage on
+        // ZimaOS (load/zimaos.rs).
+        Some("zimaos-check") => ExitCode::from(bko_holt::load::zimaos::main(&args[1..])),
+        // Reads one disk's GPT for the ZimaOS dump's scan of this machine's
+        // disks, in a process of its own (zimaos.rs `host_disks`).
+        Some(bko_holt::zimaos::READ_GPT) => {
+            ExitCode::from(bko_holt::zimaos::read_gpt_main(&args[1..]))
+        }
         Some("rawpart-stage") => ExitCode::from(bko_holt::rawpart::main(&args[1..])),
         Some("write-table") => ExitCode::from(bko_holt::load::writetable::main(&args[1..])),
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),
@@ -372,7 +380,18 @@ fn dump(args: &[String]) -> ExitCode {
         // Chrooted into a system `bko-holt source open` mounted (the
         // stick's dump), the dump reads from the disks what the stick's own
         // boot would show; on the running system this is None.
-        None => Sys::host().with_source(bko_holt::source::chrooted_source()),
+        None => {
+            let source = bko_holt::source::chrooted_source();
+            if source.is_some() {
+                if let Err(e) = bko_holt::source::enter_source_view() {
+                    eprintln!(
+                        "bko-holt dump: the opened system's own mounts (its /usr, /etc and /opt are layers) can't be made for the dump: {e}"
+                    );
+                    return ExitCode::from(3);
+                }
+            }
+            Sys::host().with_source(source)
+        }
     }
     .with_keyboard_desktop(keyboard_desktop);
     if !disks.is_empty() {

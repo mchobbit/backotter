@@ -144,13 +144,15 @@ def line(tree, path, h="aa", size=1, typ="f"):
 class RefreshCheck(RepoCase):
     """C2 and C3 over fixture listings, layouts given."""
 
-    BINS = {"restic-bko": "11" * 32, "rustic-bko": "22" * 32, "bko-holt": "33" * 32}
+    BINS = {"restic-bko": "11" * 32, "rustic-bko": "22" * 32, "bko-holt": "33" * 32, "bko-rescue": "44" * 32}
 
     def setUp(self):
         super().setUp()
         self.t = os.path.realpath(__import__("tempfile").mkdtemp(prefix="t2-i3c-"))
         self.addCleanup(__import__("shutil").rmtree, self.t, True)
         self.p, self.c = os.path.join(self.t, "p"), os.path.join(self.t, "c")
+        # (the parent has no bko-rescue: an image from before every image carried one, which a
+        # refresh may still take, adding it)
         old = {"restic-bko": "aa" * 32, "rustic-bko": "bb" * 32, "bko-holt": "cc" * 32}
         for d, bins, idx in ((self.p, old, "1"), (self.c, self.BINS, "2")):
             for sub, cfg in (("", "normal"), ("test", "serial")):
@@ -204,6 +206,12 @@ class RefreshCheck(RepoCase):
         with self.assertRaisesRegex(II.Refused, r"C1: the release image's layer:/usr/local/bin/bko-holt"):
             self.check()
 
+    def test_a_refresh_without_bko_rescue_is_refused(self):
+        # Every image carries bko-rescue (2026-12-14): its swap row is no longer optional.
+        self.edit("test", lambda ls: [x for x in ls if "/bko-rescue\t" not in x])
+        with self.assertRaisesRegex(II.Refused, r"C1: the test image has no layer:/usr/local/bin/bko-rescue"):
+            self.check()
+
     def test_siblings_must_differ_as_their_parents_did(self):
         # The test copy made like the release (its menu's line): refused, as its parent's differs.
         self.edit("test", lambda ls: [x.replace("serial", "normal") for x in ls])
@@ -243,9 +251,9 @@ else
     date +%s%N >"$OUT/t/var/log/dpkg.log"; echo "== Packages added" >"$OUT/report.txt"
 fi
 mkdir -p "$OUT/t/usr/local/bin"
-cp "$BKO_BIN/linux/restic-bko" "$BKO_BIN/linux/rustic-bko" "$BKO_HOLT_BIN/linux/bko-holt" "$OUT/t/usr/local/bin/"
+cp "$BKO_BIN/linux/restic-bko" "$BKO_BIN/linux/rustic-bko" "$BKO_HOLT_BIN/linux/bko-holt" "$BKO_RESCUE_BIN/linux/bko-rescue" "$OUT/t/usr/local/bin/"
 [ -z "$EXTRA" ] || echo extra >"$OUT/t/etc/extra"
-echo "== Archivers, and bko-holt" >>"$OUT/report.txt"
+echo "== Archivers, bko-holt and bko-rescue" >>"$OUT/report.txt"
 tar -cf "$OUT/$L.squashfs" -C "$OUT/t" . ; rm -rf "$OUT/t"
 echo "linux-image-7.3.0-1-generic 7.3" >"$OUT/$L.manifest"; echo 1 >"$OUT/$L.size"
 ''', 0o755)

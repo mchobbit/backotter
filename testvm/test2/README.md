@@ -21,10 +21,10 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+reformat]` | the due HoltTest cells | one line |
 | `HoltTest2 G+reformat-TYPE`, `HoltTest2 +reformat` | the `load --reformat /=TYPE` round trips (classes.json `holt.variants`: 7 cells, one per boot family), fresh; `+reformat` alone: all of them | runs them anyway |
 | `HoltTest2X [X...]`, X in D A M U Z F C V BSD H I G Obscure | that family's guests, fresh (HoltTest1's letters) | runs them anyway |
-| `HoltTest2All` | all 98 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
+| `HoltTest2All` | all 112 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
 | `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
-| `GuestTest2All` | the graded audit: all 104 guests fresh, sha256 identity | runs them all anyway |
+| `GuestTest2All` | the graded audit: all 115 guests fresh, sha256 identity | runs them all anyway |
 | `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
 | `ImgTest2 [PLAT...] [release] [stale]` | images built since their PASS and owed panels, or those platforms fresh; `release` requires the panel | one line |
 | `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
@@ -61,9 +61,9 @@ its rows count only where the binaries are equal (R14).
   takes the round at the fork heads (BKO_GIT's `backotter` HEADs), or builds it as
   `t2r-R7-C7-U7`; GateTest2 takes that round, else bko-bin.  A round is always built on
   every build-role host of the table (chopin, cinqcent, copland and cage since
-  2026-11-14, czerny since 2026-11-19), whatever `--hosts` names, its units dealt over
-  them by `build-round.sh` (stick/deal-units.py: only the build hosts together have what
-  every unit needs); the run's private copy is made first on the builders `--hosts` leaves out, and
+  2026-11-14, czerny since 2026-11-19, clementi since 2026-12-04), whatever `--hosts` names,
+  its units dealt over them by `build-round.sh` (stick/deal-units.py: only the build hosts
+  together have what every unit needs); the run's private copy is made first on the builders `--hosts` leaves out, and
   the round is copied to the other `--hosts` with `build-round.sh
   --dist-hosts`; a round already built that a `--hosts` host lacks is copied there
   (`--dist-only`).  HoltTest2 builds bko-holt only on the big build-role hosts among
@@ -108,8 +108,8 @@ vm-store caches at their generation, with no boot, since vm-store never carries 
 inside BkoTest2), `t2 self-test`, and the test-only `t2 ledger seed-current`
 (`--family guest` sets `extra.try_ran`, `--family img` seeds PASSes at the images' binaries' digests).  Options anywhere:
 `--hosts H,H` (of testvm/hosts.json's enabled hosts: chopin, cinqcent, copland, cage, czerny,
-choubox; default its default hosts (copland and cage since 2026-11-14, choubox since
-2026-11-17, czerny since 2026-11-19); each host once; a cell whose
+clementi, bigfoot; default its default hosts, the six amd64 ones (copland and cage since
+2026-11-14, czerny since 2026-11-19, clementi since 2026-12-13); each host once; a cell whose
 reservation is over a host's ceiling, its facts' `preflight.ram.ceiling`, is never placed there, a cell is
 kept off a host its facts say can't run it (below), and one no host can take is not
 runnable; testvm/HOSTS.md has the table and how a host joins), `--json` (the plan as
@@ -150,16 +150,17 @@ can run it: ...`).  Facts without `caps` check none of the caps, and ones
 without `rescuers` no rescuer image.  The identity check asks each
 host only about the guests it should hold.
 
-A host with a `max_wall_x` (testvm/hosts.json's limits; choubox's is 2 since 2026-11-18,
-the slowest host, whose slowness cost flakes and reruns) leaves two kinds of HoltTest2 and
+A host with a `max_wall_x` (testvm/hosts.json's limits; choubox's, the slowest host, was 2
+from 2026-11-18 until it left the farm on 2026-12-13, its slowness having cost flakes and
+reruns; no enabled host has one now) leaves two kinds of HoltTest2 and
 GuestTest2 cells to the others (`Planner.fit_wall`): a long one, whose wall elsewhere (the
 median of its last 5 measured walls on the other hosts, PASS or FAIL, else its estimate) is
 over `max_wall_x` times its family's median cell wall elsewhere; and one the host is slow
 at, whose last 3 walls there in 14 days are over `max_wall_x` times its wall elsewhere and
-over that family median.  The reasons say `kept off choubox: ...`.  It only moves a cell: a
-run whose only host is capped (`--hosts choubox`) still runs it there.  Its ceiling still
-keeps the big holt sources off it first; SticTest2's placement is drive.py's (choubox's
-one stic slot).  Undo: `max_wall_x` null, or the line out of choubox's row.
+over that family median.  The reasons say `kept off HOST: ...`.  It only moves a cell: a
+run whose only host is capped (`--hosts HOST`) still runs it there.  The host's ceiling still
+keeps the big holt sources off it first; SticTest2's placement is drive.py's (the host's
+`stic_slots`).  Undo: `max_wall_x` null, or the line out of the host's row.
 
 For each cell, in order (`t2lib/plan.py`):
 
@@ -457,7 +458,8 @@ notes.  Defaults, overridable in classes.json policy.guest.run: `net_probe_urls`
 A known disk-heavy holt cell has a write allowance (holt/spec.json `write_allow`, a plain
 holt:GUEST cell only): its own bytes in each attempt (wear tags ht1:RUN:GUEST, ht1:RUN-r2:GUEST),
 up to the allowance, don't count toward that rule; what it writes over the allowance, and
-every other cell's bytes, do.  holt:vanilla3 has 36 GB: it runs on /bkoscratch
+every other cell's bytes, do.  holt:kdelinux has 38 GB, est. from its HoltTest1 disk peaks (30.15
+and 30.08 GB, 2026-12-12), for the same reason.  holt:vanilla3 has 36 GB: it runs on /bkoscratch
 (holt_disk_mode) and writes ~30 GB a run (29.57 and 29.98 GB measured, 2026-11-17), so
 without it any HoltTest2 with vanilla3 stopped every later start.  The stop's words and the
 report's budget line still give the true total, the line adding how much of it was allowed.
@@ -509,7 +511,7 @@ The tests that model the farm read `tests/farm/hosts.json`, the host table as it
 2026-11-28 (copland a small default host), as BKO_HOSTS_JSON (each sets it before it imports
 t2lib), so a host leaving or joining testvm/hosts.json changes nothing they test; the live
 table's own checks (test_host_table, the real-table tests of test_host_limits, test_ties and
-test_audit_hosts, drive.py --self-test) read testvm/hosts.json (copland out 2026-11-29 to 2026-12-02).
+test_audit_hosts, drive.py --self-test) read testvm/hosts.json (copland out 2026-11-29 to 2026-12-02, choubox since 2026-12-13).
 `t2 self-test` runs each test file in a process of its own, 6 at once (`T2_SELFTEST_JOBS`,
 never more than the CPUs), the biggest files first, each with a TMPDIR of its own: ~110 s
 rather than 688 s one after another.  The tests in `UNIT_SERIAL` (t2) leave the pool and
@@ -534,7 +536,7 @@ with every cell, fixture forks for BKO_GIT, both hosts' facts and seeded rows).
 ## Stand-ins until later pieces
 
 Until M1 affected.sh v1 serves the carry rule and any holt code change outside
-`plan_visible` reaches all 98 sources; until G2 a judge change makes cells due
+`plan_visible` reaches all 112 sources; until G2 a judge change makes cells due
 (`policy.judge_change`); until H3 `+close` is refused, variants run as runs of their
 own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
 

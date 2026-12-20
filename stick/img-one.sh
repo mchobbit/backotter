@@ -31,7 +31,8 @@
 # BKO_WORK/stick), ISO and SL (Linux's source ISO, by default the one SL's
 # report.txt names, and slimmed base),
 # BKO_HOLT_BIN (default BKO_WORK/holt-bin), BKO_RESCUE_BIN (default
-# BKO_WORK/rescue-bin; bko-rescue is optional until rescue-tui.md's RT13).
+# BKO_WORK/rescue-bin: every image carries bko-rescue, as bko-holt, since
+# 2026-12-14).
 # stick/img-lanes.sh runs it under a reservation.
 #
 # A flock on images/.lock-PLATFORM is held for the whole build, and done.exit
@@ -39,18 +40,20 @@
 # images/P/bko-holt.commit gets the 40 hex of holt-bin/P/COMMIT, written after
 # bko-bin.sha256 and only when holt-bin/P/bko-holt still is what that file
 # records: ImgTest2's refusal looks a bko-holt up by this commit, and an image
-# without the file is refused.  bko-rescue the same, when rescue-bin/P has one:
-# bko-bin.sha256's ./bko-rescue line and images/P/bko-rescue.commit (from
-# rescue-bin/P/COMMIT); none, a warning in result.txt (optional until RT13).
+# without the file is refused.  bko-rescue the same: bko-bin.sha256's
+# ./bko-rescue line and images/P/bko-rescue.commit (from rescue-bin/P/COMMIT).
+# A rescue-bin/P without a bko-rescue, or without its COMMIT, refuses the
+# build before anything moves (exit 5): every image carries it (the user,
+# 2026-12-14; a tool, not the console, until rescue-tui.md's RT13).
 # A stopped build (TERM, INT, HUP) shuts down the
 # FreeBSD builder it started and leaves no done.exit.  Exit 0 with done.exit
 # written (0, or how many boot modes failed), 1 on a failed build (done.exit
 # 1), 2 on bad usage or when T2_HOST_ROOT is a test's and the images
 # directory is the real one, 3 when a build of this platform is already under
 # way, 4 when a refresh's parent is refused (nothing moved, no done.exit
-# written), 5 when the host's bko-bin or holt-bin set is not the plan's
-# (BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN, BKO_PLAN_RESCUE_BIN below; nothing
-# moved either), 6 when a
+# written), 5 when the host's bko-bin, holt-bin or rescue-bin set is not the
+# plan's (BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN, BKO_PLAN_RESCUE_BIN below), or
+# its rescue-bin/P has no bko-rescue or no COMMIT (nothing moved either), 6 when a
 # VM platform's refresh found that the new binaries don't fit the parent's
 # free space (done.exit 1: the planner then builds the platform in full).
 #
@@ -69,7 +72,14 @@
 # repository disk, a 256 MiB ext4 file made from the image's own rustic-bko,
 # is in TMPDIR too, for the length of the mode.  uefi-backup-ram (docs/design/
 # boot-menu.md) backs a small internal disk up to the stick from RAM (about 3
-# minutes; the disk, 256 MiB, in TMPDIR).
+# minutes; the disk, 256 MiB, in TMPDIR).  uefi-restore-ram-otherdisk (the
+# same) backs BKO_WORK's vms/ubuntu26-uefi up to a first stick, then restores
+# it from RAM with "Restore this PC", that stick plugged in as another disk
+# (its backup and the restored disks, about 5 GiB, in TMPDIR: img-lanes.sh's
+# floor holds them).  bios-boot-env (the same; since 2026-12-16) boots a
+# boot.env default with noise on the serial line during GRUB's countdown, which
+# must go on (boot-test.py's boot-env-serial-noise), then a boot.env GRUB must
+# ignore: two short boots, nothing beyond the overlays in TMPDIR.
 #
 # Provenance (docs/design/img-speed.md §3, C7): the inputs' digests are taken
 # when the build starts (img_inputs.py digest; for FreeBSD once its builder is
@@ -95,7 +105,7 @@
 # build's own lock); BKO_IMG_RETAIN=0 skips it.
 set -u
 # The boot modes each image is tested in (img_inputs.py's tests digest reads these two lines).
-MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram"
+MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk bios-boot-env"
 MODES_other="bios uefi"
 REFRESH=""
 if [[ ${1:-} == --refresh-from ]]; then REFRESH=${2:-}; shift 2 || exit 2; fi
@@ -150,10 +160,21 @@ fi
 # C10: a round's unit is built from the round's sets.  BKO_PLAN_BKO_BIN,
 # BKO_PLAN_HOLT_BIN and BKO_PLAN_RESCUE_BIN (the SHA-256 of the plan's bko-bin,
 # holt-bin and rescue-bin SHA256SUMS, as its facts took them; "none" for a
-# rescue-bin the plan's host had none of) refuse a host whose sets moved since
-# (a promotion, an img-refresh-holt.sh or img-refresh-rescue.sh): exit 5,
-# nothing moved, no done.exit written.  "none" with a rescue-bin/P/bko-rescue
-# and no SHA256SUMS (a refresh cut short) is refused the same way.
+# rescue-bin the plan's host had none of, which a round no longer plans a
+# build from) refuse a host whose sets moved since (a promotion, an
+# img-refresh-holt.sh or img-refresh-rescue.sh): exit 5, nothing moved, no
+# done.exit written.  "none" with a rescue-bin/P/bko-rescue and no SHA256SUMS
+# (a refresh cut short) is refused the same way.
+# First, every image carries bko-rescue: none in rescue-bin/P, or no COMMIT
+# for it, refuses the build here, before anything moves (exit 5).
+if [[ ! -f $RB/$P/bko-rescue ]]; then
+    echo "img-one: no $RB/$P/bko-rescue: every image carries bko-rescue; fill rescue-bin (stick/img-refresh-rescue.sh COMMIT $P, from build-holt.sh's HOLT_CRATE=rescue build of holt-bin's commit); not built" >&2
+    exit 5
+fi
+if ! head -n 1 "$RB/$P/COMMIT" 2>/dev/null | grep -Eqx '[0-9a-f]{40}'; then
+    echo "img-one: $RB/$P/bko-rescue has no COMMIT (a refresh cut short): rerun stick/img-refresh-rescue.sh; not built" >&2
+    exit 5
+fi
 for v in BKO_PLAN_BKO_BIN:$B BKO_PLAN_HOLT_BIN:$H BKO_PLAN_RESCUE_BIN:$RB; do
     k=${v%%:*} want=${!k:-} f=${v#*:}/SHA256SUMS
     [[ -n $want ]] || continue
@@ -183,17 +204,16 @@ if [[ -n $pdir ]]; then
     [[ -f $pdir/provenance.json && -f $pdir/$prel ]] || fail "the parent set is gone from $pdir"
     echo "refresh of $pdir: $(pj '"test image " + d["test"]["sha256"][:12] + ", OS epoch " + str(d["os_epoch"])')" >>"$r"
 fi
-# (bko-rescue only when rescue-bin/P has one: optional until RT13.)
 bins() {
     (cd "$B/$P" && sha256sum ./*-bko) && (cd "$H/$P" && sha256sum ./bko-holt) &&
-        { [[ ! -f $RB/$P/bko-rescue ]] || (cd "$RB/$P" && sha256sum ./bko-rescue); }
+        (cd "$RB/$P" && sha256sum ./bko-rescue)
 }
-bins >bko-bin.sha256 || fail "no bko-bin/$P or holt-bin/$P"
+bins >bko-bin.sha256 || fail "no bko-bin/$P, holt-bin/$P or rescue-bin/$P"
 { head -n 1 "$B/BUILD-INFO"; echo "bko-holt from holt-bin, commit $(cut -c1-7 "$H/$P/COMMIT")"
-  if [[ -f $RB/$P/bko-rescue ]]; then echo "bko-rescue from rescue-bin, commit $(cut -c1-7 "$RB/$P/COMMIT" 2>/dev/null)"
-  else echo "warning: no bko-rescue (no $RB/$P/bko-rescue; optional until RT13)"; fi; } >>"$r"
+  echo "bko-rescue from rescue-bin, commit $(cut -c1-7 "$RB/$P/COMMIT" 2>/dev/null)"; } >>"$r"
 # commit_file NAME SET: the commit of the NAME this image carries, in NAME.commit,
-# or no file (bko-holt's: the image is refused).
+# or no file (the image is then refused: ImgTest2 for bko-holt's, img_publish.py for
+# bko-rescue's).
 commit_file() {
     local want got c
     want=$(awk -v n="./$1" '$2 == n { print $1 }' bko-bin.sha256)
@@ -206,7 +226,7 @@ commit_file() {
     fi
 }
 commit_file bko-holt "$H"
-[[ ! -f $RB/$P/bko-rescue ]] || commit_file bko-rescue "$RB"
+commit_file bko-rescue "$RB"
 
 # The builder's identity now, against the plan's when one was given.
 plan_check() {

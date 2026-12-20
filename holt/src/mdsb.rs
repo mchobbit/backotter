@@ -12,9 +12,10 @@
     clippy::unwrap_used
 )]
 
-use crate::bytes::{le16, le32};
+use crate::bytes::{ByteSource, FileSource, le16, le32};
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 
 const MAGIC: u32 = 0xa92b_4efc;
 const LBS: usize = 224;
@@ -44,7 +45,11 @@ fn csum(sb: &[u8]) -> Option<u32> {
 }
 
 /// Sets the field in the superblock at byte `offset` of `dev`.  Ok(true)
-/// when it changed, Ok(false) when it already held `value`.
+/// when it changed, Ok(false) when it already held `value`.  The superblock
+/// is read past `dev`'s page cache (`FileSource::open_direct`): md writes it
+/// past that cache, where a copy read while the array ran can outlive its
+/// stop (a udev worker still holding the member), and writing that one back
+/// would give the member an old event count.
 ///
 /// # Errors
 ///
@@ -57,10 +62,10 @@ pub fn set_logical_block_size(dev: &str, offset: u64, value: u32) -> Result<bool
         .write(true)
         .open(dev)
         .map_err(|e| format!("{dev}: {e}"))?;
-    let mut sb = vec![0u8; 4096];
-    f.seek(SeekFrom::Start(offset))
-        .and_then(|_| f.read_exact(&mut sb))
-        .map_err(|e| format!("{dev}: reading the superblock: {e}"))?;
+    let mut sb = FileSource::open_direct(Path::new(dev))
+        .map_err(|e| format!("{dev}: {e}"))?
+        .read_exact_at(offset, 4096)
+        .ok_or_else(|| format!("{dev}: the superblock at byte {offset} can't be read"))?;
     if le32(&sb, 0) != MAGIC || le32(&sb, 4) != 1 {
         return Err(format!("{dev}: no md v1 superblock at byte {offset}"));
     }
@@ -147,6 +152,50 @@ mod tests {
                 .contains("no md v1 superblock")
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A superblock changed behind the member's page cache (md's own writes
+    /// pass it) is the one md-lbs changes, not the cached one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "root only: a loop device"]
+    fn superblock_read_past_the_cache() {
+        use std::os::unix::fs::FileExt;
+        const EVENTS: usize = 200;
+        let sb = |events: u32| {
+            let mut sb = vec![0u8; 4096];
+            sb[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+            sb[4..8].copy_from_slice(&1u32.to_le_bytes());
+            sb[EVENTS..EVENTS + 4].copy_from_slice(&events.to_le_bytes());
+            sb[MAX_DEV..MAX_DEV + 4].copy_from_slice(&128u32.to_le_bytes());
+            sb[LBS..LBS + 4].copy_from_slice(&512u32.to_le_bytes());
+            let c = csum(&sb).unwrap();
+            sb[CSUM..CSUM + 4].copy_from_slice(&c.to_le_bytes());
+            sb
+        };
+        let dir = crate::testutil::TempDir::new("mdsb-cache");
+        let path = dir.path().join("img");
+        let mut img = vec![0u8; 2 << 20];
+        img[4096..8192].copy_from_slice(&sb(5));
+        std::fs::write(&path, &img).unwrap();
+        let l = crate::testutil::Loop::new(&path);
+        // Held open, its cache is kept.
+        let held = std::fs::File::open(&l.0).unwrap();
+        let cached = || {
+            let mut b = vec![0u8; 4096];
+            held.read_exact_at(&mut b, 4096).unwrap();
+            le32(&b, EVENTS)
+        };
+        assert_eq!(cached(), 5);
+        // The image file is the disk: a write to it passes the loop's cache.
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all_at(&sb(9), 4096).unwrap();
+        f.sync_all().unwrap();
+        assert_eq!(cached(), 5, "the cache isn't stale: nothing tested");
+        assert_eq!(set_logical_block_size(&l.0, 4096, 0), Ok(true));
+        let after = std::fs::read(&path).unwrap();
+        let after = &after[4096..8192];
+        assert_eq!((le32(after, EVENTS), le32(after, LBS)), (9, 0));
     }
 
     #[test]

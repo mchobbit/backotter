@@ -1,0 +1,26 @@
+# og2 regress's calls (docs/design/ottergrind2.md §5.4): what a regression test calls with a
+# finding's input, per fuzz target and arm, beside the fixture og2-replay replays.  og2lib/
+# regress.py derives the `text` target's simple arms from targets/src/holt/text.rs and the
+# overlay's fuzz_api.rs itself; a row here adds a target or arm, or overrides a derived one.
+#   target  arm  where  call
+# arm: - (the target does not dispatch), a `text` arm's name, or IDX/N (the first byte % N == IDX).
+# where: pub (CRATE/tests/og2_regress.rs, through the crate's pub API) or lib:FILE (a test module
+# og2_regress appended to FILE, from the repo root: a pub(crate) or private parser, in the fix
+# commit).  call: Rust statements over `data: Vec<u8>` (the input), `rest: &[u8]` (after its
+# first byte), `t: String` (rest as text) and `s: String` (data as text); a panic or a failed
+# assert is the finding.  A target or arm with no row: the fixture alone is its regression test.
+json	-	pub	let _ = bko_holt::json::parse(&s);
+text_secrets	0/4	pub	for (nl, c) in [(true, bko_rescue::text::Clean::text(&t, usize::MAX)), (false, bko_rescue::text::Clean::line(&t, usize::MAX))] { let v = c.as_str(); assert!(!v.chars().any(|ch| (ch.is_control() && !(nl && ch == '\n')) || ch == '\u{1b}' || ch == '\u{7f}'), "Clean kept a control character: {v:?}"); }
+repo_restore	0/4	pub	let _ = bko_rescue::app::repo::config_id(rest);
+repo_restore	1/4	pub	let _ = bko_rescue::app::repo::snapshots(rest);
+repo_restore	2/4	pub	let _ = bko_rescue::app::restore::read_lock(rest);
+repo_restore	3/4	lib:rescue/src/app/restore.rs	let (whole, b) = match rest.split_first() { Some((w, b)) => (w & 1 == 1, b), None => (true, rest) }; let _ = crate::app::restore::scan_tail(b, whole);
+text	easyos	pub	let _ = format!("{:?} {:?} {:?}", bko_holt::easyos::parse_cmdline(&t), bko_holt::easyos::parse_pupstate(&t), bko_holt::easyos::parse_specs(&t));
+text	puppy	pub	let _ = format!("{:?} {:?} {:?}", bko_holt::puppy::parse_distro_specs(&t), bko_holt::puppy::parse_pupstate(&t), bko_holt::puppy::parse_savespec(&t));
+text	load::archcap+rootmeta	pub	for l in t.lines() { let _ = format!("{:?} {:?}", bko_holt::load::archcap::parse(l), bko_holt::load::rootmeta::Ts::parse(l)); }
+text	sftp::parse	pub	for l in t.lines() { let _ = format!("{:?}", bko_holt::sftp::parse(l)); }
+text	zimaos	pub	let _ = format!("{:?} {:?}", bko_holt::zimaos::parse_answer(&t), bko_holt::zimaos::parse_cmdline(&t));
+text	stick::boot::parse_choice	pub	let (id, timeout) = t.split_once('\n').map_or((t.as_str(), None), |(a, b)| (a, Some(b))); let _ = format!("{:?} {:?}", bko_holt::stick::boot::parse_choice(id, timeout), bko_holt::stick::boot::parse_choice(id, None));
+text	boot::ugrd*	lib:holt/src/boot/ugrd.rs	let _ = format!("{:?}", crate::boot::ugrd::parse_cryptsetup(&t));
+text	stick::parse_settings*	lib:holt/src/stick.rs	let _ = format!("{:?}", crate::stick::parse_settings(rest));
+text	ovlorigin::read_pairs*	lib:holt/src/ovlorigin.rs	let _ = format!("{:?}", crate::ovlorigin::read_pairs(&t));

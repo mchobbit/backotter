@@ -1,0 +1,22 @@
+{
+ "kind": "wrap",
+ "harness": "S4bbb",
+ "target": "bb.eio",
+ "tool": "restic",
+ "budget_slot_min": 90,
+ "params": {
+  "tool": "restic",
+  "ops": [
+   "backup"
+  ],
+  "cases_n": 3
+ },
+ "expect": {
+  "kind": "fault",
+  "fault": "eio",
+  "outcome": "silent-wrong",
+  "error": "exit-0-with-unreadable-source",
+  "program": "restic-bko"
+ },
+ "note": "\u00a710 S4b EIO [bb]: restic-bko's backup maps exit 3 to 0; under an error segment over a source file's extent, rule 6: exit 0 with a fault-list file in the set (silent-wrong). Local proof: tests/test_og2_bbfault.py."
+}

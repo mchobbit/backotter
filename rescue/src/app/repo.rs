@@ -104,7 +104,10 @@ pub struct Place {
 /// An address as rustic-bko takes it: `sftp://[user@]host[:port]/path`,
 /// `rest:http[s]://host[:port]/path`, or an absolute path.  None for
 /// anything else, or one with a password in it (holt-json.md, Secrets 9:
-/// the password goes in its file).
+/// the password goes in its file).  An sftp address is refused as
+/// bko-holt refuses it (holt/src/sftp.rs, `parse`), so one that logs in
+/// here is one bko-holt takes too: no white space of any kind (a no-break
+/// space included), port 0 never, and a path that is more than slashes.
 pub fn place(url: &str) -> Option<Place> {
     let url = url.trim();
     if url.is_empty() || url.len() > cap::LINE || url.chars().any(|c| c.is_control() || c == ' ') {
@@ -122,14 +125,18 @@ pub fn place(url: &str) -> Option<Place> {
     } else {
         return None;
     };
+    let sftp = url.starts_with("sftp://");
+    if sftp && url.chars().any(char::is_whitespace) {
+        return None;
+    }
     let (auth, path) = rest.split_once('/')?;
-    if path.is_empty() {
+    if path.is_empty() || (sftp && path.trim_matches('/').is_empty()) {
         return None;
     }
     let hostport = match auth.rsplit_once('@') {
         Some((user, _)) if user.contains(':') => return None,
         // An sftp login name goes to ssh: a plain one only.
-        Some((user, _)) if url.starts_with("sftp://") && !plain_user(user) => return None,
+        Some((user, _)) if sftp && !plain_user(user) => return None,
         Some((_, hp)) => hp,
         None => auth,
     };
@@ -148,7 +155,7 @@ pub fn place(url: &str) -> Option<Place> {
             None => (hostport.to_string(), default_port),
         },
     };
-    if host.is_empty() || host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) {
+    if port == 0 || host.is_empty() || host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) {
         return None;
     }
     Some(Place { url: url.to_string(), host: Some(host), port })
@@ -163,7 +170,7 @@ fn plain_user(u: &str) -> bool {
 /// An sftp address, as opendal's sftp service takes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sftp {
-    /// The login name in the address; None: ssh's own (root's).
+    /// The login name in the address; None: root (`sftp_env`).
     pub user: Option<String>,
     pub host: String,
     pub port: u16,
@@ -184,7 +191,9 @@ pub fn sftp(url: &str) -> Option<Sftp> {
 /// The variables rustic-bko's opendal sftp service reads (`OPENDAL_` and
 /// the option's name): the endpoint with its port always (opendal's ssh
 /// takes `ssh://HOST:PORT`, a bare IPv6 address included, the port after
-/// its last colon), the root, the user, the key file, and strict
+/// its last colon), the root, the user (the address's, else root, always
+/// given as bko-holt gives it: a `User` in root's ssh_config never picks
+/// another), the key file, and strict
 /// known-hosts checking (ssh never adds a key itself: the host-key
 /// screen does, hostkey.rs).  A path, never a secret: the key stays in
 /// its file.
@@ -194,9 +203,7 @@ pub fn sftp_env(s: &Sftp, key: Option<&Path>) -> Vec<(String, String)> {
         ("OPENDAL_ROOT".to_string(), s.root.clone()),
         ("OPENDAL_KNOWN_HOSTS_STRATEGY".to_string(), "strict".to_string()),
     ];
-    if let Some(u) = &s.user {
-        v.push(("OPENDAL_USER".to_string(), u.clone()));
-    }
+    v.push(("OPENDAL_USER".to_string(), s.user.clone().unwrap_or_else(|| "root".to_string())));
     if let Some(k) = key {
         v.push(("OPENDAL_KEY".to_string(), k.display().to_string()));
     }
@@ -415,6 +422,14 @@ mod tests {
             "sftp://-x@nas/y",
             "sftp://a$b@nas/y",
             "sftp://@nas/y",
+            // As bko-holt refuses them (holt/src/sftp.rs): any white space,
+            // port 0, a path of slashes only.
+            "sftp://nas/srv/a\u{a0}b",
+            "sftp://nas/srv/a\u{2003}b",
+            "sftp://nas:0/x",
+            "rest:https://h:0/x",
+            "sftp://nas//",
+            "sftp://nas///",
         ] {
             assert_eq!(place(bad), None, "{bad}");
         }
@@ -433,7 +448,7 @@ mod tests {
         assert_eq!(c.line(), "/r --repository opendal:sftp --password-file /run/bko-rescue/s-1-0/password --no-progress cat config");
         assert_eq!(
             c.env,
-            [("OPENDAL_ENDPOINT", "ssh://nas.local:22"), ("OPENDAL_ROOT", "/backotter/lovelace"), ("OPENDAL_KNOWN_HOSTS_STRATEGY", "strict")].map(|(k, v)| (k.to_string(), v.to_string()))
+            [("OPENDAL_ENDPOINT", "ssh://nas.local:22"), ("OPENDAL_ROOT", "/backotter/lovelace"), ("OPENDAL_KNOWN_HOSTS_STRATEGY", "strict"), ("OPENDAL_USER", "root")].map(|(k, v)| (k.to_string(), v.to_string()))
         );
         // A bare IPv6 address: opendal's ssh takes the port after the last
         // colon, so the port is always written.

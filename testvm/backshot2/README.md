@@ -87,7 +87,14 @@ Each host needs, once:
 - `/bkoscratch/backshot2/bin/`: `bko-holt` (the build under test: a static
   build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (`cargo test
   --release --no-run --test bs2_plan`'s binary) and `caps.json` (`bs2-host caps`);
-  the same on every host (`bs2 bin FROM` copies one host's to the others);
+  the same on every host (`bs2 bin FROM` copies one host's to the others).
+  bin/ is copied by hand, so it falls behind: a preparation and a tier 0
+  sweep say so when bin/'s bko-holt (no `BS2_HOLT`) is another build, more
+  than a day older than the host's promoted
+  `~/backotter-work/holt-bin/linux/bko-holt`, or bin/'s `bs2_plan` (no
+  `BS2_PLANNER`) is that old (`old_holt()`: a warning, never a refusal;
+  bin/'s of 2026-12-01 refused Deepin 25, bko-holt at its dump and
+  bs2_plan in every tier 0 plan, 2026-12-16);
 - ht1.sh's (`/bkoscratch/holttest1d/bin/`'s debs, the rescuers).
 
 Times (`SECS` in bs2): tier 1 measured ~155 s a case (2026-11-11, cinqcent,
@@ -358,7 +365,9 @@ load itself.
 | ledger | `bs2lib/ledger.py`: Test2's ledger, family `bs2` |
 | A1 the family interface (BackShot2All) | `bs2lib/families/` (registry `__init__.py`, `base.py`, one module per family or trait); `tests/test_families.py` (registry, goldens `tests/golden/FAMILY.json`, smoke over every Linux corpus dump), `tests/test_family_*.py` |
 | A2 every built Linux source at tiers 1 and 2 | `bs2lib/sources.py` (the source table), `bs2lib/room.py` (`scratch()`: RAM or SSD), bs2-host's queue (the SSD lane), `tests/test_bs2_sources.py`, `tests/test_bs2_placement.py` |
-| A6 Sculpt OS (Haiku and Redox not built) | `bs2lib/families/sculpt.py`, `bs2-offline.sh` (its preparation and tier 1), `tests/test_family_sculpt.py` |
+| A3 ZFS, md, more than one disk (Linux) | `bs2lib/sources.py` (built since 2026-12-17: ht1.sh and `ht1-bs2.sh` take every dumped disk), `bs2lib/case.py` `touches_esp` (an ESP on md), `bs2lib/slim.py` `A3_WHOLE` |
+| A4-A6 the BSDs, illumos, Haiku, Redox (tier 0) | `bs2lib/families/` `freebsd.py`, `netbsd.py`, `openbsd.py`, `dragonfly.py`, `illumos.py`, `haiku.py`, `redox.py` and `_other.py` (what they share); tier 0 from the corpus dump (bs2-host `source_from_corpus()`); `tests/test_family_other.py`, `tests/test_bs2_tier0only.py` |
+| A6 Sculpt OS | `bs2lib/families/sculpt.py`, `bs2-offline.sh` (its preparation and tier 1), `tests/test_family_sculpt.py` |
 | A7 content recipes per filesystem | `bs2lib/content.py`, `bs2lib/families/linux.py` `choose()`, `tests/test_family_content.py` |
 | A9 the BackShot2All word | `bs2` (`BackShot2All`), `bs2lib/allrun.py` (counts, SKIPPED, report, verdict), `tests/test_bs2_all.py` |
 | Slimming the big sources | `bs2lib/slim.py` (which, the step's script, slim.json), `slim-sizes.tsv` (their room), bs2-host's `prepare_with_ht1()` and `slim_own_boot()`, `tests/test_bs2_slim.py` |
@@ -395,9 +404,13 @@ Alpine and Guix have their own) and where `/srv` really is (`srv(dump)`:
 ABRoot's content lands in `/var/srv`),
 the sweep, the steer around known findings (`fail-003`'s for Alpine and
 every upstream UEFI GRUB, which runs only while `generate.KNOWN` names it:
-fixed since GENERATOR 5), and tier 0's mode (`chroot`; NixOS and Sculpt OS `plan`).  A
-source with no family (the BSDs, illumos, Haiku, Redox) is
-`families.skipped()`: `PLANNED` names the piece that builds it.  Through
+fixed since GENERATOR 5), tier 0's mode (`chroot`; NixOS, Sculpt OS and the
+systems other than Linux `plan`) and tier 1's driver (`tier1`: `ht1` ht1.sh,
+`offline` bs2-offline.sh, or None: none yet, so the source runs tier 0
+only).  Every OS bko-holt supports has a family since 2026-12-17 (the BSDs,
+illumos, Haiku and Redox, `_other.py`: grow_only, tier 0 `plan`, no tier 1
+driver, no content drift); a dump of an OS with none is
+`families.skipped()` "unplanned" (`PLANNED` is empty).  Through
 `GENERATOR` 2, Alpine's cases were byte-identical to those drawn before the
 interface (`tests/golden/alpine.json`); each family's golden is rewritten
 only with a new `GENERATOR` (3, 2026-11-17: fail-004 and fail-005 back in
@@ -432,7 +445,8 @@ for the UEFI sources, bs2's `UEFI`; each case reserves its source's room,
 cinqcent (29.0 23.2), copland, cage and czerny (9.0 10.1), not choubox
 (3.0 6.0), which bs2's `held()` leaves out for these sources, saying so,
 though its cache has both guests; `BS2_HOLT=PATH` runs another bko-holt on
-the hosts).  A queued case whose `cmp-run.sh` fails before the case writes
+the hosts, and `BS2_PLANNER=PATH` another bs2_plan for tier 0, both passed
+on to every host command, `bs2`'s `PASS_VARS`).  A queued case whose `cmp-run.sh` fails before the case writes
 its row (a reservation refused) gets a HARNESS row in `tierN-queue.jsonl`
 from the queue, so `bs2 status` counts it rather than losing it.  Its first run,
 bs2a-20261124-1028, found fail-006 (load kept grubx64.efi's "(,gpt3)"
@@ -489,17 +503,24 @@ the boots behind the pins.
 
 ## BackShot2All
 
-`docs/design/bs2-all.md` is the plan; A2, A7 and A9 (the Linux lane) and
-A6's Sculpt OS are built, A3-A5, A6's Haiku and Redox, and A8 not.
+`docs/design/bs2-all.md` is the plan; A2, A7 and A9 (the Linux lane),
+A6's Sculpt OS, A3 for Linux and the families and tier 0 of A4-A6 (the
+BSDs, illumos, Haiku, Redox) are built (2026-12-17); their tiers 1 and 2
+(no driver: ht1-bsd.sh takes no BackShot2 case, bs2-offline.sh takes Sculpt
+OS only) and A8 not.
 
 **Sources** (`bs2lib/sources.py`, read at run time): every guest of
 `holt/tests/corpus/index.tsv` with a `src.json`, amd64 only.  `classify()`
-says "built" (bs2 runs it: today 55, every one-disk Linux source with a
-family, not ZFS or md, and Sculpt OS) or SKIPPED with the piece that builds it: A3 (ZFS,
-md, more than one disk: derived from the dump), A4 (the BSDs), A5
-(illumos), A6 (Haiku, Redox), A8 (BackShot1's real machines),
+says "built" (bs2 runs it: today 73, every Linux source with a family, ZFS,
+md and more than one disk too since 2026-12-17, and Sculpt OS), "tier0"
+(its family has no tier 1 driver: the BSDs, illumos, Haiku, Redox, 21
+today; bs2-host prepares it from its corpus dump, no boot, generation
+`corpus:HASH`; its lead runs its tier 0 sweep, it draws no tier 1 or 2
+case, and the word lists its tiers 1 and 2 as SKIPPED) or SKIPPED with the
+piece that builds it: A4 (freebsd15-geli-ufs: load wants its GELI
+passphrase, `--key-file`, which no case carries yet), A8 (BackShot1's real machines),
 "later" (`EXCLUDE`: guix15-luks, LUKS1; pclinuxos and pclinuxos-bios, nothing
-of BackShot2 written for PCLinuxOS yet; mageia10, nor for Mageia; uc24-fde, not a HoltTest2 source).
+of BackShot2 written for PCLinuxOS yet; mageia10, nor for Mageia; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; uc24-fde, not a HoltTest2 source).
 `uefi()` comes from the dump (tier 2 for those only, on the cases that
 touch an ESP or the NVRAM, `case.touches_esp`); `secs(source, tier)` is a
 case's seconds: measured for Alpine's four and Guix's two, else 0.7 of
@@ -541,7 +562,7 @@ corpus RUN` (RUN-corpus), then `bs2 BackShot2All leftovers RUN` (RUN-lo).
 FAIL (any FAIL, the corpus's and leftovers' too), INCOMPLETE (rows short of
 the plan, a host that didn't answer, HARNESS, INVALID or UNSUPPORTED rows,
 the corpus or leftovers not run), PARTIAL PASS (all passed, something
-SKIPPED: every run until A3-A6 and A8 are in) or PASS.  Its rows in Test2's
+SKIPPED: every run until A4-A6's tiers 1 and 2 and A8 are in) or PASS.  Its rows in Test2's
 ledger say word `BackShot2All` (`BS2_WORD`, passed on like `BS2_HOLT`);
 BackShot2's say `BackShot2`.
 
@@ -620,6 +641,14 @@ then:
   loop-mounted read-only (2.0 GiB to 0.2).  A copy without `/usr/bin/env`,
   which every dry run runs, is never fresh, so the partitions' copy made
   before that is copied anew.
+  deepin 25 (deepin25) is the same: its Roota's /usr and /etc are empty,
+  overlays of layers on Roota and `_dde_data` at boot, so a raw copy had no
+  /usr/bin/env and took the layers whole (13.9 GiB, never fresh: tier 0
+  died "its tools here aren't its generation", bs2a-20261216-0354).  Its
+  tools are `/usr` and `/etc` as its default deployment boots them
+  (`deepin_view()`: ostree_paths.py's `deepin_layers()`, each a read-only
+  overlay of its layers, as vm-chroot mounts them on a read-only image),
+  without `/persistent`, `/ostree` and `/sysroot`.
 - **Older preparations pruned**: each `bs2-host source` removes every
   preparation but the current that no live work refers to
   (`prune_preps()`: no process has a file or cwd in it, no mount shows a
@@ -638,7 +667,13 @@ then:
   else the corpus dump's used bytes times the 90th percentile of the
   measured ratios (tools/used, prep/used).  The
   run refuses to start, naming each host, its need and its free space,
-  unless `BS2_SPACE_MARGIN_GIB` (30) is left at the peak.
+  unless `BS2_SPACE_MARGIN_GIB` (30) is left at the peak; a host with
+  SSD-lane cases needs its `ssd_floor_gib` (hosts.json, 80) instead, or
+  `SSD_FLOOR_GIB` from the environment when set (bs2 `ssd_floor()`), which
+  bs2 also passes to the hosts (`PASS_VARS`) so the cmp-run.sh that admits
+  a case's `--reserve-ssd` keeps the same floor.  `SSD_FLOOR_GIB` is for a
+  run live with the user only (2026-12-16: 15 for one deepin25 run on
+  chopin), never an unattended or scheduled one.
 
 ## Slimming
 
@@ -658,6 +693,16 @@ Sources that already fit everywhere are left alone.
 are (`slim.FULL_FAT`), by the user's choice: three full desktop guests (LUKS,
 ostree, snapper) still go through every tier, and HoltTest1 and BackShot1
 still cover every guest whole.
+
+**Left whole**: `deepin25` (D 26) is over the ceiling too, but the step can't
+bring it under (`slim.WHOLE`), so it isn't slimmed and runs on the big hosts
+only, room.py's ceiling rule as for any unslimmed source.  deepin 25's `/usr`
+is an overlay its initramfs mounts read-only, over ostree checkouts on Roota
+and `_dde_data` (docs/design/deepin.md): made writable, a deletion there frees
+nothing (the lower layers keep every byte) and only writes whiteouts into the
+upper layer on `/persistent`, which the backup holds.  What the step could
+take, its package cache and logs, came to 94 MiB of 14.6 GiB used (bs2a-20261216-0323,
+whose preparation on chopin and cinqcent failed on every `/usr` path).
 
 **The step** runs as ht1.sh's `HT_SOURCE_PREP` (`slim.script()`, written to
 `preps/NAME/slim.sh`): as root in the booted source, in the preparation's own
@@ -684,7 +729,12 @@ distro's own tools, and deletes paths only where none fits:
 
 The per-root steps (locale to firmware) run on every root the source boots:
 ABRoot's two (vanilla3: the other root is mounted beside for the step, and
-the source phase boots both after it, as ever).  A btrfs snapshot is never
+the source phase boots both after it, as ever).  A read-only filesystem is never made writable for
+the step (`slim.READ_ONLY`; ABRoot's root aside, put back at the reboot): a
+per-root step whose paths are all on read-only filesystems is skipped (`SLIM
+note NAME ROOT skipped: read-only MOUNT`, and its step line says so, 0 freed),
+and a path `rm` can't remove because its filesystem is read-only is kept, a
+note for its mount, not an error; any other `rm` failure is still one.  A btrfs snapshot is never
 slimmed (`slim.SNAPSHOTS`), so anduinos2's read-only deployment of its root
 keeps what the live root lost: slimming it (made writable, the steps, made
 read-only again) left it last written after the snapshot made after it, and
@@ -882,6 +932,15 @@ otherwise finish early (`bs2 BackShot2 mint22 mx25 neon24 ...`) takes them.
    lets a by-path link differ in its leading `pci-`/`virtio-pci-` address
    alone (the rest of the link the source's, one new address for each old
    one); any other link change is a DIFF (bs2a-20261124-1738).
+   Every tier 1 judge of a UEFI source, and a tier 2 one of a `--no-nvram`
+   case, gets `--no-nvram` (bs2-host apply): the restored boot's NVRAM
+   holds no entry of the machine's, so on a source whose ESP has no shim
+   fallback at `EFI/BOOT` (deepin25: `fbx64.efi` in `EFI/deepin` alone) the
+   source's entries on its disks are expected missing, the boot order is
+   compared by entry, and BootCurrent and the evidence's "firmware booted"
+   line when it booted through one (judge.py `blank_nvram()`;
+   bs2a-20261216-0758).  ht1.sh gives load `--no-nvram` itself at tier 1,
+   so apply leaves the case's own out of `BS2_FLAGS` there.
 5. A FAIL is shrunk (`bs2-host shrink`) and copied into `cases/` as
    `fail-NNN-NAME.case`, with its check and excerpt; "finding" says whose.
    Run the shrink itself without `cmp-run.sh --reserve`: each of its

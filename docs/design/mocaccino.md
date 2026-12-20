@@ -520,10 +520,10 @@ New dirs (`/bkoscratch/mocaccino-wt/{disk,tools,build-holt}` and
 On the stick:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/mocaccino/mocaccino-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/mocaccino/MocaccinoOS-KDE-0.20261201.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 Then the Thinkpad boots it, with the passphrase typed at GRUB and possibly
@@ -580,6 +580,18 @@ Not made:
 - **bko-holt:** made on `os/mocaccino` (2026-12-12, see "bko-holt"
   below); it waits for the user's approval with HoltTest and an
   fsmeta/judge comparison, since it changes restore output.
+  - **The key file's key slot, combined with Linux Lite's (merge of
+    `origin/main`, 2026-12-20).** os/linuxlite's fix (docs/design/linuxlite.md,
+    "The key file's key slot"; layload.md, "Keys follow the original
+    system") also restores this slot: its dump records `content.key_files`
+    (`/crypto_keyfile.bin`, the slot it opened, LUKS1's iterations) by
+    `cryptsetup open --test-passphrase`, and load puts the key file back
+    in that slot at that cost. Both reach load through the same
+    `encrypt_hook_key` / `untabbed_key` path, so a container gets one
+    key-file slot, one `luksAddKey` (see "The key file's keyslot" below
+    for which record decides what). MocaccinoOS's comparison (its QEMU
+    restore round, the restored and source `luksDump` compared) is to run
+    on this combination.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md:** a row for
   MocaccinoOS (attended, family A) once the real run is done.
 - **Optional:** a Test2 guest (`mocaccino2612`) and its spec.json entries,
@@ -700,6 +712,18 @@ adversarial review (see "Review fixes"). Unit tests only so far
     slot 0 is empty, slot 1 the passphrase, slot 2 the key file.
   - Before this change the restore made the passphrase's keyslot only.
     That was the fidelity gap.
+  - With Linux Lite's record too (`content.key_files`, from a dump by a
+    bko-holt with both changes, merged 2026-12-20): `dracut_key` still
+    says which file and container (`HookKey::Add`), and the record names
+    the same file, so `untabbed_key` takes it once, with the recorded
+    slot and cost. luksFormat's temporary key goes to the highest slot
+    (LUKS1: 7), the new passphrase to the lowest other (0), and `boot`
+    adds the key file with `--key-slot=1 --pbkdf-force-iterations=N` (the
+    source's slot and iterations), then removes the temporary key: slots
+    0 and 1, as the source had. Without the record (an older dump), as
+    above: slots 1 and 2. A record that names another file, or a
+    `dracut_key` without `opens`, falls to the record's own rules
+    (load/lukskeys.rs).
   - It applies to any dracut system with this layout, not only MocaccinoOS
     (a Calamares + dracut install with crypttab `none` and
     `/crypto_keyfile.bin` in `install_items`, such as EndeavourOS or

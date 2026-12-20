@@ -87,9 +87,12 @@ fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     let restic = super::rawvol::is_restic(&opts.archiver);
     // rustic-bko's empty profile first (archprofile.rs).
     let mut a = super::archprofile::args(&opts.archiver);
+    // An sftp repository: rustic-bko's opendal:sftp (crate::sftp; its
+    // variables in `check`'s run).
+    let (repo, _) = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref());
     a.extend([
         if restic { "--repo" } else { "--repository" }.to_string(),
-        repo.to_string(),
+        repo,
     ]);
     if let Some(p) = &opts.password_file {
         a.extend(["--password-file".to_string(), p.clone()]);
@@ -212,10 +215,13 @@ pub(crate) fn check(
     }
     let cell = cell?;
     let listed = cell.get_or_init(|| {
+        let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+        // The thread cap, as the restore's (archcap.rs).
+        env.extend(super::archcap::env(opts.archiver_threads));
         let run = |long: bool| {
             let a = ls_argv(opts, repo, long);
             let args: Vec<&str> = a.iter().map(String::as_str).collect();
-            sys.run_archiver(exe, &args, asks)
+            sys.run_archiver(exe, &args, &env, asks)
         };
         // rustic before 0.12 refuses --long with --json (a usage error,
         // exit 2): the names alone then, without sizes.

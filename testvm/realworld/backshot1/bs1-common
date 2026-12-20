@@ -1,7 +1,8 @@
 # BackShot1: what bs1-backup, bs1-restore and bs1-verify share.  Sourced.
 #
 # bs1.conf, beside this file, names the machine: SOURCE_HOST, INTERNAL_SERIAL,
-# BACKUP_LABEL.  Everything acts on the disk with that serial, never a /dev name.
+# BACKUP_LABEL, and the names it had before, FORMER_NAMES.  Everything acts
+# on the disk with that serial, never a /dev name.
 
 set -uo pipefail
 # Then NixOS's two, and Guix System's three: neither has any of the others.
@@ -30,6 +31,11 @@ RUNS=$HERE/runs
 # source by its canonical path (docs/design/bazzite.md, B5).
 TREE=/run/bs1-src
 SNAP=/mnt/bs1-src
+# The system's runtime directory, where a step keeps what it makes for
+# itself alone (the preflight's LUKS2 header directory): /run, which isn't
+# sticky as /tmp is.  bs1-common-freebsd's is /var/run, as FreeBSD has no
+# /run (a mkdir of /run would land in the backup).
+SYS_RUN=/run
 LOG=/dev/null STEP=starting
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$LOG"; }
@@ -48,19 +54,65 @@ must() { run "$@" || die "this failed: $*"; }
 
 [[ $EUID -eq 0 ]] || { echo "$0: run it as root" >&2; exit 2; }
 
+# our_name NAME: NAME is this testbed's, now (SOURCE_HOST) or before it was
+# renamed (FORMER_NAMES: until its next bs1-adopt, or in a backup from then).
+our_name() { [[ -n $1 && " $SOURCE_HOST ${FORMER_NAMES:-} " == *" $1 "* ]]; }
+
 # Artix has no hostname command.  Up to the first dot: Slackware's rc.M sets
 # the kernel's host name to /etc/HOSTNAME's, fully qualified
 # (thinkpad.localdomain).
 this_host() { local h; h=$(cat /proc/sys/kernel/hostname); printf '%s\n' "${h%%.*}"; }
 
+# disk_serial DISK: DISK's serial as lsblk's SERIAL gives it (for a USB
+# disk udev's ID_SERIAL_SHORT, which usb_id takes from the USB device's
+# iSerial).  Where lsblk has none, because no udev rule set ID_SERIAL*
+# (EasyOS 7.5.3 on the A100, 2026-12-12: SERIAL empty for both USB disks,
+# and the SCSI device's own serial attribute unreadable, ENXIO), the
+# iSerial read as usb_id reads it: the serial attribute of the USB device
+# DISK hangs from, the nearest ancestor of /sys/block/DISK/device with
+# idVendor and idProduct (a hub above it is never asked).  As usb_id, a
+# serial with a control byte, a byte above 0x7f or a comma counts as none;
+# otherwise outer spaces go, inner runs of spaces become one _, and any
+# byte but [0-9A-Za-z#+.:=@_-] becomes _.  Nothing when there is none, or
+# DISK isn't a USB disk.  DISK_SYS moves for the unit tests.
+DISK_SYS=/sys
+disk_serial() {
+    local s p
+    s=$(lsblk -dno SERIAL "/dev/$1" 2>/dev/null | tr -d ' ')
+    if [[ -z $s ]]; then
+        p=$(readlink -f "$DISK_SYS/block/$1/device" 2>/dev/null) || p=
+        while [[ $p == "$DISK_SYS"/devices/?* ]]; do
+            if [[ -f $p/idVendor && -f $p/idProduct ]]; then
+                s=$(cat "$p/serial" 2>/dev/null) || s=
+                if printf '%s' "$s" | LC_ALL=C grep -q "[^ -~$(printf '\177')]\|,"; then
+                    s=
+                else
+                    s=$(printf '%s\n' "$s" | sed -e 's/^ *//' -e 's/ *$//' -e 's/  */_/g' | LC_ALL=C tr -c '0-9A-Za-z#+.:=@_\n-' '_')
+                fi
+                break
+            fi
+            p=${p%/*}
+        done
+    fi
+    printf '%s\n' "$s"
+}
+
 # The one disk with INTERNAL_SERIAL, by name.
 internal_disk() {
-    local found d
+    local found d v
     found=$(lsblk -dnro NAME,SERIAL | awk -v s="$INTERNAL_SERIAL" '$2 == s { print $1 }')
     # lsblk gets some disks' serials from udev, which Alpine doesn't run.
     if [[ -z $found ]]; then
         for d in /sys/block/*; do
             [[ $(cat "$d/serial" "$d/device/serial" 2>/dev/null | tr -d ' \n') == "$INTERNAL_SERIAL" ]] && found+=${d##*/}$'\n'
+        done
+        # A SATA disk has no such file: its SCSI page 0x80, where lsblk has no
+        # serial for it, as backshot1's has_disk (there: why ATA alone, and
+        # whole).
+        [[ -n $found ]] || for d in /sys/block/*; do
+            read -r v 2>/dev/null <"$d/device/vendor" || continue
+            [[ $v == ATA && -z $(lsblk -dno SERIAL "/dev/${d##*/}" 2>/dev/null | tr -d ' ') ]] || continue
+            [[ $(tail -c +5 "$d/device/vpd_pg80" 2>/dev/null | LC_ALL=C tr -c ' -~' '?' | tr -d ' ') == "$INTERNAL_SERIAL" ]] && found+=${d##*/}$'\n'
         done
         found=${found%$'\n'}
     fi
@@ -69,6 +121,65 @@ internal_disk() {
 }
 
 disk_of() { lsblk -no PKNAME "$1" | head -n 1; }
+
+# stick_words DISK: how the user tells a disk apart, for "unplug ...".
+stick_words() {
+    local model serial
+    model=$(lsblk -dno MODEL "/dev/$1" 2>/dev/null | sed 's/ *$//')
+    serial=$(disk_serial "$1")
+    echo "/dev/$1 (${model:-no model}, serial ${serial:-none})"
+}
+# find_stick: sets config, the stick's BACKOTTER partition, and disk, the
+# stick's disk (sdb), or dies.  Linux; FreeBSD's is bs1-to-stick's own.
+# The stick is what holds the BACKOTTER configuration partition: the only
+# disk that has one, or the one whose serial is STICK_SERIAL when bs1.conf
+# names it.  With two BackOtter sticks plugged in, BootNext could name the
+# wrong one (docs/design/ro-boot.md, "Two sticks").  Disks are counted, not
+# partitions: a disk with two BACKOTTER partitions is still one stick.
+# STICK_SERIAL is matched against lsblk's SERIAL here (udev's ID_SERIAL_SHORT,
+# a USB stick's iSerial; read from sysfs where udev set none: disk_serial)
+# and against diskinfo's ident on FreeBSD (bs1-to-stick), which for a USB
+# stick is the same iSerial: one value serves both.
+# With STICK_SWITCH (g3) a second BackOtter stick is refused even so: that
+# firmware may start either, and only STICK_SERIAL's has the switch.
+find_stick() {
+    local configs internal c d w n=0 sticks=0 list='' all='' seen=' '
+    configs=$(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null)
+    [[ -n $configs ]] || die "no stick here: nothing is labelled BACKOTTER"
+    config='' disk=''
+    while read -r c; do
+        [[ -n $c ]] || continue
+        d=$(disk_of "$c")
+        # One disk once; one whose disk can't be told is a stick of its own.
+        if [[ -n $d ]]; then
+            [[ $seen != *" $d "* ]] || continue
+            seen="$seen$d "
+        fi
+        w="$(stick_words "${d:-?}") holding $c"
+        all="${all:+$all, }$w"
+        sticks=$((sticks + 1))
+        if [[ -n ${STICK_SERIAL:-} ]]; then
+            [[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue
+        fi
+        n=$((n + 1))
+        list="${list:+$list, }$w"
+        config=$c disk=$d
+    done <<<"$configs"
+    [[ -z ${STICK_SERIAL:-} || $n -gt 0 ]] || die "none of the BackOtter sticks plugged in has serial $STICK_SERIAL (bs1.conf's STICK_SERIAL): $all"
+    [[ $n -eq 1 ]] || die "$n BackOtter sticks are plugged in: $list.  Unplug all but the rescue stick (BootNext would name one of them), and run this again"
+    [[ -z ${STICK_SWITCH:-} || $sticks -eq 1 ]] || die "$sticks BackOtter sticks are plugged in: $all.  This firmware may start any of them, and only one has the switch: unplug all but $(stick_words "$disk"), and run this again"
+    [[ -n $disk && $(lsblk -dno TRAN "/dev/$disk") == usb ]] || die "BACKOTTER is on $config, which isn't a USB disk"
+    internal=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
+    [[ $disk != "$internal" ]] || die "the stick can't be the internal disk"
+}
+
+# same_bytes A B: whether files A and B hold the same bytes (by cmp, from
+# diffutils; else by bash, after their sizes, for a system without it).
+same_bytes() {
+    [[ -f $1 && -f $2 ]] || return 1
+    if command -v cmp >/dev/null; then cmp -s "$1" "$2"; return; fi
+    [[ $(wc -c <"$1") -eq $(wc -c <"$2") && "$(cat "$1")" == "$(cat "$2")" ]] 2>/dev/null
+}
 
 # The backup drive's own disk, checked: on USB, and not the internal disk.
 backup_disk() {
@@ -161,10 +272,104 @@ removable_loader() {
     return 1
 }
 
+# deepin 25 in its immutable mode (docs/design/deepin.md): os-release's
+# ID=deepin, and deepin-immutable-ctl's list of deployments, whose first line
+# is the default one.  It keeps its systems in ostree repositories, and its
+# initramfs writes /run/ostree-booted, but it is no ostree system as
+# is_ostree means it: / is an ordinary ext4 (Roota), a second one (_dde_data)
+# is at /persistent, and /usr, /etc and /opt are overlays whose layers are in
+# those two; every other mount of them is a bind of a subdirectory.  So the
+# tree is the plain one, /, /persistent, /boot and /boot/efi.  bs1-deepin has
+# its records and checks.  DEEPIN_STATUS moves for the unit tests.
+DEEPIN_STATUS=/persistent/ostree/data/status.list
+is_deepin() {
+    local id
+    [[ -e $DEEPIN_STATUS ]] || return 1
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == deepin ]]
+}
+# deepin's jobs, for a BackShot1 run (docs/design/deepin.md).  The cleanup
+# job (DEEPIN_CLEAN: `deepin-immutable-ctl admin deploy --auto-refresh`, a
+# timer 5 min after the kernel starts) removes what a merge at boot left and
+# can make a new deployment, so deepin_settle lets it run once, to its end,
+# before the dump and before any comparison; then deepin_hold_updates stops
+# and masks it and the updaters for this boot (--runtime: in /run): lastore
+# (D-Bus starts lastore-daemon; it makes the lastoreAuto* timers with
+# systemd-run), apt's, the app store's and dpkg's database backup.
+DEEPIN_CLEAN=deepin-immutable-cleanup
+DEEPIN_TIMERS="$DEEPIN_CLEAN.timer lastoreAutoCheck.timer lastoreAutoClean.timer lastoreAutoUpdateToken.timer lastoreRetryPostMsg.timer lastore-auto-download.timer lastore-abort-auto-download.timer apt-daily.timer apt-daily-upgrade.timer deepin-appstore-checkappupgrade.timer dpkg-db-backup.timer"
+DEEPIN_SERVICES="$DEEPIN_CLEAN.service lastore-daemon.service lastore-smartmirror-daemon.service lastore-auto-download.service lastore-abort-auto-download.service lastore-after-upgrade-check.service lastore-build-system-info.service lastoreAutoCheck.service lastoreAutoClean.service lastoreAutoUpdateToken.service lastoreRetryPostMsg.service watchOsVersion.path watchOsVersion.service apt-daily.service apt-daily-upgrade.service deepin-appstore-checkappupgrade.service"
+# Which says this boot's cleanup job is done: a masked unit that is done is
+# forgotten by systemd, and its times with it.
+DEEPIN_SETTLED=/run/bs1-deepin-settled
+DEEPIN_WAIT=1500 DEEPIN_POLL=5
+# deepin_settle: on deepin, waits until the cleanup job has run in this boot
+# and is done.  Says what it waited for; false, and why, if the job failed,
+# can't come any more in this boot, or took longer than DEEPIN_WAIT s.
+# Changes nothing.  Nothing elsewhere.
+deepin_settle() {
+    local waited=0 state ended status timer
+    is_deepin || return 0
+    if [[ -e $DEEPIN_SETTLED ]]; then cat "$DEEPIN_SETTLED"; return 0; fi
+    while :; do
+        state=$(systemctl show -P ActiveState "$DEEPIN_CLEAN.service" 2>/dev/null) || state=
+        ended=$(systemctl show -P ExecMainExitTimestampMonotonic "$DEEPIN_CLEAN.service" 2>/dev/null) || ended=
+        status=$(systemctl show -P ExecMainStatus "$DEEPIN_CLEAN.service" 2>/dev/null) || status=
+        timer=$(systemctl show -P ActiveState "$DEEPIN_CLEAN.timer" 2>/dev/null) || timer=
+        case $state in
+        failed) echo "deepin's cleanup job ($DEEPIN_CLEAN.service) failed in this boot (status ${status:-?}): its journal says why; a merge may be half done"; return 1 ;;
+        inactive)
+            if [[ $ended =~ ^[0-9]+$ && $ended -gt 0 ]]; then
+                [[ ${status:-0} == 0 ]] || { echo "deepin's cleanup job ($DEEPIN_CLEAN.service) ended with status $status in this boot"; return 1; }
+                echo "deepin's cleanup job ran in this boot and is done" | tee "$DEEPIN_SETTLED"
+                return 0
+            fi
+            [[ $timer == active ]] || { echo "deepin's cleanup job ($DEEPIN_CLEAN.service) hasn't run in this boot, and its timer is ${timer:-unknown}, so it won't (deepin masks it itself in the boot that makes the first backup deployment): reboot, then run this again"; return 1; }
+            ;;
+        '') echo "systemctl doesn't say whether deepin's cleanup job ($DEEPIN_CLEAN.service) ran"; return 1 ;;
+        esac
+        [[ $waited -lt $DEEPIN_WAIT ]] || { echo "deepin's cleanup job ($DEEPIN_CLEAN.service) isn't done after $DEEPIN_WAIT s ($state)"; return 1; }
+        [[ $waited -gt 0 ]] || echo "waiting for deepin's cleanup job ($DEEPIN_CLEAN.timer: 5 min after the boot)" >&2
+        sleep "$DEEPIN_POLL"
+        waited=$((waited + DEEPIN_POLL))
+    done
+}
+# deepin_hold_updates: the jobs above stopped and masked for this boot only.
+# After deepin_settle, and once bs1-deepin busy says none is at work.
+deepin_hold_updates() {
+    local u
+    is_deepin || return 0
+    for u in $DEEPIN_TIMERS lastore-daemon.service lastore-smartmirror-daemon.service watchOsVersion.path; do
+        if systemctl is-active -q "$u"; then systemctl stop "$u"; say "stopped $u for this boot"; fi
+    done
+    # shellcheck disable=SC2086
+    if systemctl mask --runtime $DEEPIN_TIMERS $DEEPIN_SERVICES >/dev/null 2>&1; then
+        say "masked for this boot (--runtime, in /run): $DEEPIN_TIMERS $DEEPIN_SERVICES"
+    else
+        say "WARNING: couldn't mask deepin's update jobs ($DEEPIN_TIMERS $DEEPIN_SERVICES): one could start under this"
+    fi
+}
+# deepin_hold_rollback CHECK...: in a rollback entry's boot, nothing can confirm
+# the rollback any more, in this boot only.  deepin shows a question there in
+# place of the login screen (/usr/bin/dde-rollback), whose focused Confirm has
+# lastore-daemon run `deepin-immutable-ctl admin rollback -w` and reboot;
+# with that daemon stopped and masked (--runtime, in /run) an Enter there
+# fails and changes nothing.  Nor can "Cancel and Reboot": reboot by SSH or the
+# power button; the next boot is the default again.  The cleanup job's timer
+# goes too: it would come 5 min after the boot, and the visit doesn't wait.
+# CHECK is asked between the mask and the stop, and false leaves the daemon
+# alone: stopped under a running confirmation, it would take that with it.
+deepin_hold_rollback() {
+    is_deepin || return 0
+    systemctl mask --runtime lastore-daemon.service "$DEEPIN_CLEAN.timer" >/dev/null 2>&1 || { echo "couldn't mask lastore-daemon.service and $DEEPIN_CLEAN.timer"; return 1; }
+    "$@" || return 1
+    systemctl stop lastore-daemon.service "$DEEPIN_CLEAN.timer"
+    ! systemctl is-active -q lastore-daemon.service || { echo "lastore-daemon.service is still active"; return 1; }
+}
 # An ostree system (Bazzite, Silverblue, Kinoite): its / is a composefs
 # overlay, and the physical root, fstab's /, is at /sysroot
-# (docs/design/bazzite.md).
-is_ostree() { [[ -e /run/ostree-booted ]]; }
+# (docs/design/bazzite.md).  deepin isn't one (is_deepin, above).
+is_ostree() { [[ -e /run/ostree-booted ]] && ! is_deepin; }
 # An ABRoot system (Vanilla OS: docs/design/vanillaos.md), by ABRoot's own
 # marker as bko-holt dump finds it: two roots, / the present one, read-only,
 # with an overlay on /etc whose upper is in /var/lib/abroot/etc/LABEL; the
@@ -196,12 +401,16 @@ steamos_automounts() {
 # (--runtime: in /run, nothing written to the /etc upper; a mask blocks
 # D-Bus activation too, so the Steam client can't start one), each stopped
 # first if it runs.  The person's step stays: no Steam login in Game Mode
-# during a run (README.md).
+# during a run (README.md).  bs1-backup first asks bs1-steamos busy whether
+# an update is under way: a stop would cut it short.
 steamos_hold_updates() {
-    local u
+    local u st
     is_steamos || return 0
     for u in atomupd rauc; do
-        if systemctl is-active -q "$u.service"; then systemctl stop "$u.service"; say "stopped $u.service for this boot"; fi
+        # "activating" too: atomupd waits up to 20 s for the clock as it starts.
+        st=$(systemctl is-active "$u.service" 2>/dev/null) || true
+        case $st in active|activating|reloading|deactivating) ;; *) continue ;; esac
+        if systemctl stop "$u.service"; then say "stopped $u.service for this boot"; else say "WARNING: couldn't stop $u.service"; fi
     done
     if systemctl mask --runtime atomupd.service rauc.service >/dev/null 2>&1; then
         say "masked atomupd.service and rauc.service for this boot (--runtime, in /run)"
@@ -225,6 +434,22 @@ is_sysupdate() {
     [[ -n $v ]] || return 1
     compgen -G "$SYSUPDATE_D/*.transfer" >/dev/null
 }
+# KDE Linux (docs/design/kde-linux.md), a sysupdate image of its own kind, as
+# bko-holt dump finds it (holt/src/sysupdate.rs, KDE_OS_ID and
+# KDE_IMAGE_PATTERN): os-release's ID=kde-linux, and its image transfer
+# 50-root-x86-64-erofs.transfer (MatchPattern=kde-linux_@v.erofs).  No
+# slots: the btrfs top level at /system holds an erofs image file per
+# version (kde-linux_V.erofs), each version's /etc layer (etc.mstack.v) and
+# @system, the running /; the tree is the layout's (the top level, and the
+# ESP at @system/boot), with no raw partition.  Its delta proxy,
+# kde-linux-sysupdated (.socket, enabled), is held with sysupdate's units
+# (KDELINUX_MASK).
+is_kdelinux() {
+    local id
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == kde-linux ]] && is_sysupdate && [[ -e $SYSUPDATE_D/50-root-x86-64-erofs.transfer ]]
+}
+KDELINUX_MASK="kde-linux-sysupdated.socket kde-linux-sysupdated.service"
 # sysupdate's daemons, which run on any desktop (GNOME Software asks them)
 # without an update under way: systemd-sysupdated (updatectl's jobs, each a
 # systemd-sysupdate worker) and fwupd (firmware, whose update moves the
@@ -243,19 +468,187 @@ SYSUPDATE_MASK="systemd-sysupdate-update.timer systemd-sysupdate-update.service 
 # busy): a stop would cut a firmware flash short.  The person keeps GNOME
 # Software's automatic updates off for the whole run (README.md).
 sysupdate_hold_updates() {
-    local u
+    local u mask=$SYSUPDATE_MASK kde=
     is_sysupdate || return 0
-    for u in systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer systemd-sysupdated.service fwupd.service; do
+    # KDE Linux: its delta proxy's socket and service too (KDELINUX_MASK).
+    if declare -F is_kdelinux >/dev/null && is_kdelinux; then kde=$KDELINUX_MASK mask+=" $KDELINUX_MASK"; fi
+    for u in systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer systemd-sysupdated.service fwupd.service $kde; do
         if systemctl is-active -q "$u"; then systemctl stop "$u"; say "stopped $u for this boot"; fi
     done
     # shellcheck disable=SC2086
-    if systemctl mask --runtime $SYSUPDATE_MASK >/dev/null 2>&1; then
-        say "masked for this boot (--runtime, in /run): $SYSUPDATE_MASK"
+    if systemctl mask --runtime $mask >/dev/null 2>&1; then
+        say "masked for this boot (--runtime, in /run): $mask"
     else
-        say "WARNING: couldn't mask $SYSUPDATE_MASK: an update could start under this"
+        say "WARNING: couldn't mask $mask: an update could start under this"
     fi
 }
-root_mount() { if is_ostree; then echo /sysroot; else echo /; fi; }
+# Puppy Linux (docs/design/puppy.md: TrixiePup64 Wayland, a frugal install
+# in PUPMODE 12), as bko-holt dump finds it live (holt/src/puppy.rs): by the
+# initrd's record of the boot, PUPSTATE, never by os-release (bdrv's
+# ID=debian).  There is no root on a disk: / is an overlay of the sfs files
+# under the save folder's upper, and /etc/fstab is empty.  The tree is the
+# layout's (internal_mounts): the ext4 Puppy has at PUPPY_SAVE_AT (vmlinuz,
+# initrd.gz, the sfs files, SAVESPEC and the save folder, whose upper/ is
+# the overlay's upper) and the ESP at /run/puppy/esp, which nothing
+# mounts: mount_hints mounts it read-only under RO_MOUNTS, as the dump's
+# hint says.  Never the merged /.  So the root-on-disk checks ask for
+# PUPPY_SAVE_AT (root_mount).  Puppy has bdrv's systemctl, but busybox init
+# is PID 1 (system_settled, failed_units, hold_snapshotters).  PUPSTATE
+# moves for the unit tests.
+PUPSTATE=/etc/rc.d/PUPSTATE
+PUPPY_SAVE_AT=/initrd/mnt/dev_save
+# Not on EasyOS, whose easy.sfs carries PUPSTATE too (is_easyos, below).
+is_puppy() { [[ -f $PUPSTATE ]] && ! is_easyos; }
+# puppy_mode: PUPSTATE's PUPMODE, read, not sourced (12: the save folder is
+# the overlay's upper, written as it goes; dump refuses any other).
+puppy_mode() { sed -n "s/^PUPMODE=[\"']\{0,1\}\([0-9]*\).*/\1/p" "$PUPSTATE" 2>/dev/null | tail -n 1; }
+# Puppy's /run is a plain directory in the save layer, not a tmpfs, so
+# whatever BackShot1 made under it would be written into the save folder's
+# upper, which is in the backup (docs/design/puppy.md, item 7).
+# puppy_scratch DIR: a small private tmpfs of BackShot1's own at DIR (TREE,
+# RO_MOUNTS), unless it is there already; the tree's and the mount hints'
+# mount points (initrd/mnt/dev_save, run/puppy/esp, where holt's ESP_AT
+# has the ESP) are made in it, and the preflight's header directory.
+# drop_tree unmounts it and removes DIR: only DIR itself, an empty
+# directory, is in the upper while the run lasts (and so in the backup, and
+# in the baseline's manifest; verify makes it again).  Mode 755: TREE's is
+# the backup's root directory.
+PUPPY_SCRATCH=bs1-scratch
+puppy_scratch() {
+    [[ $(findmnt -rno SOURCE -M "$1" 2>/dev/null) == "$PUPPY_SCRATCH" ]] && return 0
+    mkdir -p "$1" || die "can't make $1"
+    must mount -t tmpfs -o mode=755,size=1m "$PUPPY_SCRATCH" "$1"
+    must mount --make-private "$1"
+}
+# EasyOS (docs/design/easyos.md: 7.5.3, its drive image dd'd whole, the
+# session written straight to the disk: easyos-bootstrap.sh), as bko-holt
+# dump finds it live (holt/src/easyos.rs): by /etc/DISTRO_SPECS's
+# DISTRO_NAME_NORMAL='EasyOS', before is_puppy (easy.sfs carries Puppy's
+# PUPSTATE) and before os-release (easy.sfs's says Devuan 6).  The kernel's
+# wkg_uuid= names the working partition (dump refuses an EasyOS booted
+# without it), which EasyOS's initrd mounts at /mnt/<its kernel name>
+# (easyos_wkg_at).  There is no root on a disk: / is an overlay of easy.sfs
+# under the working directory's .session/session1.  The tree is the
+# layout's (internal_mounts): that ext4 as mounted, and the FAT (Limine) at
+# EASYOS_ESP_AT, which nothing mounts: mount_hints mounts it read-only under
+# RO_MOUNTS.  Never the merged /.  So the root-on-disk checks ask for the
+# working partition (root_mount).  EasyOS's /run is a plain directory of the
+# session, as Puppy's is of its save layer, so TREE and RO_MOUNTS are
+# puppy_scratch's tmpfs here too.  The tree's path for the working partition
+# is the dump's (boot.easyos.wkg_at): a live dump's is the running kernel's
+# name, an offline one's the rescue's (easyos.md, deviation 8), so the
+# scripts read it from the layout (easyos_layout) and never assume
+# nvme0n1p2.  BusyBox init: rc.sysinit, then rc.services (system_settled,
+# failed_units).  The paths move for the unit tests.
+EASYOS_SPECS=/etc/DISTRO_SPECS
+EASYOS_CMDLINE=/proc/cmdline
+# shellcheck disable=SC2034 # bs1-backup says it
+EASYOS_ESP_AT=/run/easyos/esp
+is_easyos() { grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" "$EASYOS_SPECS"; }
+# easyos_state KEY: PUPSTATE's KEY (the initrd's record of this boot:
+# WKG_DEV, WKG_DIR, EOSMODE, EOS_TOP_LEVEL_ZRAM), read, not sourced.
+easyos_state() { sed -n "s/^$1=[\"']\{0,1\}\([^\"'; ]*\).*/\1/p" "$PUPSTATE" 2>/dev/null | tail -n 1; }
+# easyos_arg KEY: the kernel command line's KEY= (wkg_uuid, wkg_dir), its
+# double quotes removed as the kernel removes them; the last one counts.
+easyos_arg() { tr -s '[:space:]' '\n' <"$EASYOS_CMDLINE" 2>/dev/null | tr -d '"' | sed -n "s/^$1=//p" | tail -n 1; }
+# easyos_wkg_at: where this boot has its working partition, /mnt/<kernel
+# name>: the partition whose file system UUID wkg_uuid= names (blkid, a
+# full probe), else PUPSTATE's WKG_DEV.  Nothing, and false, when neither
+# names a kernel name.
+easyos_wkg_at() {
+    local u dev=
+    u=$(easyos_arg wkg_uuid | tr 'A-F' 'a-f')
+    [[ -z $u ]] || dev=$(blkid -c /dev/null -o device -t "UUID=$u" 2>/dev/null | head -n 1)
+    [[ -n $dev ]] || dev=$(easyos_state WKG_DEV)
+    dev=${dev#/dev/}
+    [[ $dev =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    echo "/mnt/$dev"
+}
+# easyos_wkg_dir: the working directory (easyos), without its slashes, as
+# wkg_dir= names it, else PUPSTATE's WKG_DIR.
+easyos_wkg_dir() {
+    local d
+    d=$(easyos_arg wkg_dir)
+    [[ -n $d ]] || d=$(easyos_state WKG_DIR)
+    d=${d#/}; d=${d%/}
+    printf '%s\n' "$d"
+}
+# easyos_session_check: whether this EasyOS writes its session straight to
+# the disk, the one live mode bko-holt dump takes (holt/src/easyos.rs,
+# zram_refusal and the overlay's upper): .zramtl.flg 0, PUPSTATE's
+# EOS_TOP_LEVEL_ZRAM 0 and EOSMODE's bit 1 clear, and /'s overlay upper the
+# working directory's .session/session1.  Else says why, in dump's words,
+# and false.
+easyos_session_check() {
+    local at dir flag top mode upper want
+    at=$(easyos_wkg_at) ||
+        { echo "EasyOS: the kernel's command line has no wkg_uuid= that names a partition here, and PUPSTATE no WKG_DEV: bko-holt reads EasyOS booted from its image's working partition only"; return 1; }
+    dir=$(easyos_wkg_dir)
+    flag=$(tr -d ' \n' <"$at/${dir:+$dir/}.zramtl.flg" 2>/dev/null) || flag=
+    top=$(easyos_state EOS_TOP_LEVEL_ZRAM)
+    mode=$(easyos_state EOSMODE)
+    [[ $mode =~ ^[0-9]+$ ]] || mode=0
+    if [[ $flag != 0 || ( -n $top && $top != 0 ) ]] || (( mode & 2 )); then
+        echo "EasyOS: the session is in zram (${dir:+$dir/}.zramtl.flg says \"$flag\", EOS_TOP_LEVEL_ZRAM=${top:-?}, EOSMODE=$mode): what changed since the last save is in RAM, and EasyOS writes it to .session/session1 only when it saves (at shutdown, when asked), so the disk isn't the running system and no moment of it can be trusted live. Write 0 to ${dir:+$dir/}.zramtl.flg (EasyOS's own ask-save-zram1 choice: the session written straight to the disk) and reboot (bko-holt dump refuses it too)"
+        return 1
+    fi
+    upper=$(findmnt -nro FSTYPE,OPTIONS -M / 2>/dev/null | awk '$1 == "overlay" { u = ""; n = split($2, o, ","); for (i = 1; i <= n; i++) if (o[i] ~ /^upperdir=/) u = substr(o[i], 10) } END { print u }')
+    want=$at/${dir:+$dir/}.session/session1
+    [[ ${upper%/} == "$want" ]] ||
+        { echo "EasyOS: the overlay at / has its upper at ${upper:-nothing}, not $want: the session isn't written straight to the disk (zram mode, or a layout bko-holt doesn't know), so the disk isn't the running system"; return 1; }
+}
+# easyos_layout LAYOUT: boot.easyos's working partition as the dump has it,
+# "WKG_AT<tab>WKG_DIR<tab>LOST_FOUND<tab>FSCKME": its path in the tree
+# (/mnt/NAME), the working directory (easyos; "." for the partition's root:
+# a tab is IFS white space, so an empty field would vanish in read), whether
+# the partition's root had a lost+found, and whether the working directory
+# had .fsckme.flg, rc.sysinit's running flag (each yes, no, or - for a dump
+# that doesn't say).  Nothing for a layout without boot.easyos, or with a
+# path load wouldn't make.
+easyos_layout() {
+    python3 - "$1" <<'PY' 2>/dev/null
+import json, re, sys
+e = (json.load(open(sys.argv[1])).get("boot") or {}).get("easyos")
+if isinstance(e, dict):
+    at, d = e.get("wkg_at"), e.get("wkg_dir")
+    d = d if isinstance(d, str) else ""
+    w = e.get("wkg") if isinstance(e.get("wkg"), dict) else {}
+    yn = lambda v: "-" if not isinstance(v, bool) else "yes" if v else "no"
+    if isinstance(at, str) and re.fullmatch(r"/mnt/[A-Za-z0-9_-]+", at) and all(p not in ("", ".", "..") for p in d.split("/") if d):
+        print(f"{at}\t{d or '.'}\t{yn(w.get('root_lost_found'))}\t{yn(w.get('fsckme_flg'))}")
+PY
+}
+# easyos_fsck_lost_found AT: whether AT/lost+found is what e2fsck's pass 3
+# makes when the root has none: a directory, not a link, empty, mode 0700,
+# 0:0, one block of the file system (mke2fs's is 16 KiB).  easyos_fsck_said
+# AT: what says so, and the file system's last check and mount count.
+easyos_fsck_lost_found() {
+    local lf=$1/lost+found
+    [[ -d $lf && ! -L $lf && -z $(ls -A "$lf") ]] || return 1
+    [[ $(stat -c '%a %u %g %s' "$lf") == "700 0 0 $(stat -f -c %S "$1")" ]]
+}
+# easyos_flag_said AT DIR WHAT: whether load's log on the restored working
+# partition (AT/bko-holt/load.log) says "easyos: running flag DIR/WHAT"
+# (DIR "." for the root): bko-holt's boot stage resets the working
+# directory's running flags for a dump of a running EasyOS (holt's
+# load/easyos.rs flags_cmd; the user's decision, 2026-12-12) and says so:
+# ".fsckme.flg removed", ".XLOADED true written false".  A load by an older
+# bko-holt, or one that kept a flag asking for a check (REQUEST), says
+# nothing of the kind.  easyos_flag_reset AT DIR: whether it removed
+# .fsckme.flg.
+easyos_flag_said() {
+    local d=$2/
+    [[ $2 != . ]] || d=
+    grep -qF "easyos: running flag $d$3" "$1/bko-holt/load.log" 2>/dev/null
+}
+easyos_flag_reset() { easyos_flag_said "$1" "$2" ".fsckme.flg removed"; }
+easyos_fsck_said() {
+    local dev
+    dev=$(findmnt -nro SOURCE -M "$1" 2>/dev/null) || dev=
+    printf 'lost+found %s, block size %s' "$(stat -c '%a %u:%g %s' "$1/lost+found" 2>/dev/null || echo none)" "$(stat -f -c %S "$1" 2>/dev/null || echo ?)"
+    [[ -z $dev ]] || printf '; %s' "$(dumpe2fs -h "$dev" 2>/dev/null | sed -n 's/^\(Last checked\|Mount count\): *\(.*\)/\1 \2/p' | paste -sd ';' -)"
+}
+root_mount() { if is_ostree; then echo /sysroot; elif is_easyos; then easyos_wkg_at; elif is_puppy; then echo "$PUPPY_SAVE_AT"; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # The updaters an ostree system may have: uupd is Bazzite's (ublue's), the
 # others Fedora's own; and an ABRoot one: Vanilla OS's vanilla-updates (vso
@@ -268,6 +661,10 @@ root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # UPDATER_DAEMONS.  bs1-backup and bs1-verify hold them off for the boot they
 # run in; the person disables them for longer (README.md).
 UPDATERS="uupd rpm-ostreed-automatic bootc-fetch-apply-updates vanilla-updates atomupd rauc systemd-sysupdate-update systemd-sysupdate-reboot"
+# KDE Linux's delta proxy (docs/design/kde-linux.md, "The run" 2): socket-
+# activated, its service runs only while sysupdate downloads through it.
+# Its socket is held by sysupdate_hold_updates (KDELINUX_MASK).
+UPDATERS+=" kde-linux-sysupdated"
 # Where bs1-backup and bs1-verify mount, read-only, the filesystems an ABRoot
 # system mounts nowhere (backup_sources' "from": null), as each one's mount
 # hint says: RO_MOUNTS/boot/init and RO_MOUNTS/part-future.  The tree binds
@@ -288,7 +685,7 @@ RO_MOUNTS=/run/bs1-ro
 SNAPSHOTTERS="snapper-timeline snapper-cleanup booster-reassert anduinos-btrfs-snapshots-manager-scheduler"
 hold_snapshotters() {
     local u
-    command -v systemctl >/dev/null || return 0
+    command -v systemctl >/dev/null && ! is_puppy || return 0
     for u in $SNAPSHOTTERS; do
         if systemctl is-active -q "$u.timer"; then systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
         # A run already under way finishes first.
@@ -342,6 +739,66 @@ on_disk() {
     return 1
 }
 
+# unlisted_path MP: the PATH of UNLISTED's line (mount_unlisted's) for MP.
+unlisted_path() {
+    local path mp fs mark
+    while IFS=$'\t' read -r path mp fs mark; do
+        [[ $mark == unlisted && $mp == "$1" ]] && { printf '%s\n' "$path"; return 0; }
+    done <<<"${UNLISTED:-}"
+    return 1
+}
+
+# btrfs_subvols DISK: each btrfs filesystem mounted from DISK, its mounts and
+# its subvolumes (btrfs subvolume list -a: nested ones and those nothing
+# mounts too), for bs1-verify's btrfs_subvols_compare (GF3,
+# docs/design/gentoo-finish.md: a nested /srv subvolume nothing checked).
+# Tab-separated lines; KEY names the filesystem by its first mount point in
+# C order, as the restored system mounts it again (not by device, which may
+# change, nor by subvolume ID):
+#   fs KEY DEVICE
+#   mount KEY TARGET FSROOT        (each mount: what the backup reached)
+#   subvol KEY ro|rw PATH          (PATH from the top level, no <FS_TREE>/)
+# Mounts of BackShot1's own (the tree at /run/bs1-src, RO_MOUNTS, the
+# snapshot's /mnt/bs1-src) aren't the system's, and are left out, but
+# bs1-verify's of a filesystem the backup had that nothing mounts now
+# (mount_unlisted's, UNLISTED): each such mount at RO_MOUNTS/PATH is
+# recorded as at PATH, where the backup had it, and listed from where it
+# is (a btrfs subvolume mounted by hand: the A100's /srv/btr).  Nothing
+# on a system without btrfs; says why on stderr and false if a btrfs is
+# mounted and its subvolumes can't be listed.
+btrfs_subvols() {
+    local disk=$1 mounts dev key at out ro p
+    mounts=$({ findmnt -rno SOURCE,TARGET,FSROOT -t btrfs || true; } | while read -r src target root; do
+        target=$(printf '%b' "$target")
+        at=$target
+        # bs1-verify: one mount_unlisted made for the tree (UNLISTED), as
+        # at the path the backup had it.
+        if p=$(unlisted_path "$at"); then target=$p
+        else case $target in (/run/bs1-*|/mnt/bs1-*) continue ;; esac
+        fi
+        on_disk "$src" "$disk" || continue
+        printf '%s\t%s\t%s\t%s\n' "${src%%\[*}" "$target" "$(printf '%b' "$root")" "$at"
+    done | LC_ALL=C sort)
+    [[ -n $mounts ]] || return 0
+    command -v btrfs >/dev/null || { echo "btrfs isn't installed, and $(cut -f2 <<<"$mounts" | paste -sd ' ' -) are btrfs" >&2; return 1; }
+    while read -r dev; do
+        key=$(awk -F'\t' -v d="$dev" '$1 == d { print $2; exit }' <<<"$mounts")
+        at=$(awk -F'\t' -v d="$dev" '$1 == d { print $4; exit }' <<<"$mounts")
+        printf 'fs\t%s\t%s\n' "$key" "$dev"
+        awk -F'\t' -v d="$dev" -v k="$key" '$1 == d { print "mount\t" k "\t" $2 "\t" $3 }' <<<"$mounts"
+        out=$(btrfs subvolume list -a "$at") || { echo "btrfs subvolume list -a $at failed" >&2; return 1; }
+        ro=$(btrfs subvolume list -a -r "$at") || { echo "btrfs subvolume list -a -r $at failed" >&2; return 1; }
+        ro=$(awk '$1 == "ID" { printf "%s ", $2 }' <<<"$ro")
+        awk -v k="$key" -v ro="$ro" '
+            BEGIN { n = split(ro, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
+            $1 == "ID" && (i = index($0, " path ")) {
+                p = substr($0, i + 6)
+                sub(/^<FS_TREE>\//, "", p)
+                print "subvol\t" k "\t" (($2 in r) ? "ro" : "rw") "\t" p
+            }' <<<"$out" | LC_ALL=C sort
+    done < <(cut -f1 <<<"$mounts" | LC_ALL=C sort -u)
+}
+
 # The real filesystems mounted from DISK, parents first: PATH<tab>FROM<tab>FSTYPE,
 # PATH where the tree has it, FROM where the running system mounts it.  They
 # are one path but on ostree, where LAYOUT (bko-holt dump's) is read: its
@@ -354,13 +811,17 @@ on_disk() {
 # and /efi, the ESP at /esp and home at /home as mounted, and the other
 # slot's rootfs, var and efi at /var/mnt, /var/mnt/var and /var/mnt/efi from
 # RO_MOUNTS.  A sysupdate system's too (is_sysupdate): GNOME OS's physical
-# root at / and its ESP at /boot, as mounted.  A raw partition's source
+# root at / and its ESP at /boot, as mounted.  Puppy's too (is_puppy): the
+# ext4 at /initrd/mnt/dev_save as mounted, and the ESP at /run/puppy/esp
+# from RO_MOUNTS; no /.  EasyOS's too (is_easyos): the working partition
+# at /mnt/NAME as mounted, the FAT at /run/easyos/esp from RO_MOUNTS; no /.
+# A raw partition's source
 # (fstype raw: GNOME OS's /usr slots, an image at /.bko-holt/rawpart/) is no
 # mount: rawpart_stage stages it, and the tree binds the stage there.
 internal_mounts() {
     local disk=$1 layout=${2:-} target src fs root
-    if is_ostree || is_abroot || is_steamos || is_sysupdate; then
-        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system too), and there is none" >&2; return 1; }
+    if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then
+        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system and Puppy too), and there is none" >&2; return 1; }
         python3 - "$layout" "$RO_MOUNTS" <<'PY' | while IFS=$'\t' read -r target root fs src; do
 import json, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
@@ -402,12 +863,18 @@ PY
 # What the tree's filesystems hold, in bytes, each filesystem counted once:
 # three mounts of one btrfs are one filesystem.  df -Pk, not GNU's -B1
 # --output, which FreeBSD's df (Chimera's) lacks: POSIX's columns, in KiB.
+# "BYTES SKIPPED": SKIPPED, the sources under RO_MOUNTS that aren't mounted
+# yet (the preflight's, on ABRoot, SteamOS, Puppy, EasyOS: phase 1 mounts
+# them), not counted, and no df error for them.
 space_in_use() {
     local from fs kib
     kib=$(internal_mounts "$@" | while IFS=$'\t' read -r _ from fs; do
+        if [[ $from == "$RO_MOUNTS"/* ]] && ! findmnt -rn --mountpoint "$from" >/dev/null 2>&1; then
+            echo "- 0"; continue
+        fi
         df -Pk "$from" | awk 'NR == 2 { print $1, $3 }'
-    done | awk '{ sub(/\[.*/, "", $1) } !seen[$1]++ { n += $2 } END { print n + 0 }') || return
-    echo $((kib * 1024))
+    done | awk '$1 == "-" { s++; next } { sub(/\[.*/, "", $1) } !seen[$1]++ { n += $2 } END { print n + 0, s + 0 }') || return
+    echo "$((${kib%% *} * 1024)) ${kib#* }"
 }
 
 # mount_cbm_esp DISK: Solus keeps its ESP out of fstab, and clr-boot-manager
@@ -560,6 +1027,175 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
     done <<<"$list"
 }
 
+# Filesystems the backup's tree had that the restored system doesn't mount
+# (bs1-verify's TREE_BASELINE): one mounted by hand when the backup was made,
+# in no fstab (the A100's Debian root at /mnt/debian, 2026-12-16), is
+# restored, but no boot mounts it again, so the tree would show its mount
+# point empty and the compare every file on it missing.  unlisted_sources
+# BASELINE, the paths in the tree on stdin: each of BASELINE's
+# backup_sources (the backup's own dump, laid out as the system mounted
+# them: "from" its "path") whose path isn't in the tree, tab-separated:
+#   PATH FSTYPE SUBVOL PARTUUID UUID CRYPT
+# SUBVOL btrfs's (else -); PARTUUID the partition's, UUID the filesystem's,
+# each - when the dump has none; CRYPT yes when the device rests on a dm
+# crypt volume (LUKS) or a crypto_LUKS member.  Or SKIP PATH WHY for one
+# that can't be mounted here: a ZFS dataset.  Raw sources and mount
+# hints ("from" null or elsewhere: the layout systems') aren't the
+# running system's mounts, and are left out, and so is / (the tree has none
+# without it: make_tree stops).
+unlisted_sources() {
+    python3 -c '
+import json, sys
+st = json.load(open(sys.argv[1]))["storage"]
+have = {l.rstrip("\n") for l in sys.stdin if l.strip()}
+nodes = {}
+def walk(v):
+    if isinstance(v, dict):
+        if isinstance(v.get("name"), str) and v["name"] not in nodes:
+            nodes[v["name"]] = v
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk({k: v for k, v in st.items() if k != "backup_sources"})
+def crypt(name, seen=()):
+    n = nodes.get(name) or {}
+    if (n.get("dm") or {}).get("target") == "crypt" or (n.get("content") or {}).get("type") == "crypto_LUKS":
+        return True
+    return any(crypt(s, seen + (name,)) for s in n.get("slaves") or [] if s not in seen)
+for s in st.get("backup_sources") or []:
+    path, fs = s.get("path"), s.get("fstype")
+    if not path or s.get("from") != path or fs == "raw" or path in have:
+        continue
+    if path == "/":
+        continue
+    if fs == "zfs":
+        print("SKIP\t%s\ta ZFS dataset (%s), which this does not mount" % (path, s.get("source")))
+        continue
+    n = nodes.get(s.get("device") or "") or {}
+    part = n.get("uuid") if "number" in n else None
+    uuid = (n.get("content") or {}).get("uuid")
+    print("\t".join([path, fs or "-", s.get("subvol") or "-", part or "-", uuid or "-",
+                     "yes" if crypt(s.get("device") or "") else "no"]))' "$1"
+}
+
+# by_uuid DISK UUID: the one device on DISK whose filesystem has UUID.
+by_uuid() {
+    local d found=
+    for d in $(blkid -o device -t "UUID=$2" 2>/dev/null); do
+        on_disk "$d" "$1" || continue
+        [[ -z $found ]] || return 1
+        found=$d
+    done
+    [[ -n $found ]] && printf '%s\n' "$found"
+}
+
+# btrfs_top DEVICE UUID: where btrfs_sub_bind mounts the top level of the
+# btrfs UUID (the device's name where the dump has no UUID).
+btrfs_top() {
+    if [[ $2 != - ]]; then printf '%s\n' "$RO_MOUNTS/.btrfs/$2"
+    else printf '%s\n' "$RO_MOUNTS/.btrfs/$(basename "$(readlink -f "$1")")"; fi
+}
+# btrfs_sub_bind DEVICE UUID SUBVOL MP: btrfs SUBVOL (from the top level, as
+# the dump has it: /data) of the filesystem UUID on DEVICE, which nothing
+# mounts, read-only at MP: its top level by bko-holt ro-mount at btrfs_top
+# (RO_MOUNTS/.btrfs/UUID, unless it is there already: one for every
+# subvolume of it), SUBVOL bound from there and made read-only.  The bind's
+# FSROOT is SUBVOL's, as the backup's mount had it (btrfs_subvols).
+# drop_tree takes both down (a snapshot bko-holt made goes with the last).
+btrfs_sub_bind() {
+    local dev=$1 sv=/${3#/} mp=$4 top root rel
+    top=$(btrfs_top "$1" "$2")
+    if ! findmnt -rn "$top" >/dev/null 2>&1; then
+        mkdir -p "$top" || { say "  note  can't make $top"; return 1; }
+        run "$BIN/bko-holt" ro-mount -t btrfs "$dev" "$top" || return 1
+    fi
+    # ro-mount names no subvolid=5: a filesystem with a default subvolume
+    # set (btrfs subvolume set-default) shows that one at TOP, its path
+    # from the top level the mount's FSROOT.
+    root=$(findmnt -rno FSROOT "$top" 2>/dev/null | head -n 1)
+    root=$(printf '%b' "$root") root=${root%/}
+    if [[ -z $root ]]; then rel=${sv#/}
+    elif [[ $sv == "$root" ]]; then rel=
+    elif [[ $sv == "$root"/* ]]; then rel=${sv#"$root"/}
+    else say "  note  the btrfs at $top is its default subvolume $root, which doesn't hold $sv"; return 1
+    fi
+    [[ -d $top/$rel ]] || { say "  note  the btrfs at $top has no subvolume ${sv#/}"; return 1; }
+    run mount --bind "$top${rel:+/$rel}" "$mp" || return 1
+    run mount -o remount,bind,ro "$mp" || { umount "$mp"; return 1; }
+}
+
+# mount_unlisted DISK BASELINE LIST: each of unlisted_sources' filesystems,
+# found by PARTUUID, else by its filesystem's UUID (never by kernel name,
+# which may change at boot), on DISK, holding the type and UUID the dump
+# recorded, mounted read-only at RO_MOUNTS/PATH, as mount_hints mounts its
+# own (and drop_tree takes them down, the EXIT trap too): bko-holt ro-mount
+# for an XFS, ext3/4 or btrfs (its log read, never replayed into the
+# device), a plain read-only mount for the rest; a btrfs subvolume but the
+# top level by subvol= where the kernel has that filesystem already (no log
+# to replay), else bound from its top level's bko-holt ro-mount
+# (btrfs_sub_bind: the A100's /srv/btr, subvol=data, 2026-12-20).
+# UNLISTED: the tree's lines for them, PATH<tab>
+# RO_MOUNTS/PATH<tab>FSTYPE<tab>unlisted.  What can't be mounted (an
+# encrypted volume that isn't open, no such device, no filesystem or another,
+# a mount that fails) is said and left out: the compare then shows its
+# files missing.
+UNLISTED=
+mount_unlisted() {
+    local disk=$1 base=$2 list=$3 path fs sv part uuid crypt dev got mp why
+    UNLISTED=
+    [[ -s $base ]] || { say "  note  no backup layout ($base): only what is mounted now is in the tree"; return 0; }
+    list=$(cut -f1 <<<"$list" | unlisted_sources "$base") || { say "  note  can't read $base's backup_sources: only what is mounted now is in the tree"; return 0; }
+    while IFS=$'\t' read -r path fs sv part uuid crypt; do
+        [[ -n $path ]] || continue
+        if [[ $path == SKIP ]]; then
+            say "  note  $fs was in the backup and isn't mounted now: not mounted for the tree ($sv)"
+            continue
+        fi
+        why='' dev=''
+        if [[ $part != - && -e /dev/disk/by-partuuid/$part ]]; then dev=/dev/disk/by-partuuid/$part
+        elif [[ $uuid != - ]]; then dev=$(by_uuid "$disk" "$uuid") || dev=
+        fi
+        if [[ -z $dev ]]; then
+            if [[ $crypt == yes ]]; then why="it is on an encrypted volume, and no open device has its UUID $uuid"
+            else why="no device has its PARTUUID $part or UUID $uuid"; fi
+        elif ! on_disk "$(readlink -f "$dev")" "$disk"; then why="$dev isn't on $disk"
+        else
+            got=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null) || got=
+            if [[ -z $got ]]; then why="$dev has no filesystem"
+            elif [[ $got != "$fs" ]]; then why="$dev holds $got, not $fs"
+            elif [[ $uuid != - && $(blkid -p -o value -s UUID "$dev" 2>/dev/null) != "$uuid" ]]; then
+                why="$dev's filesystem isn't UUID $uuid"
+            fi
+        fi
+        if [[ -n $why ]]; then
+            say "  note  $path ($fs) was in the backup and isn't mounted now; not mounted for the tree: $why"
+            continue
+        fi
+        mp=$RO_MOUNTS$path
+        if ! findmnt -rn "$mp" >/dev/null 2>&1; then
+            mkdir -p "$mp" || { say "  note  $path: can't make $mp; not mounted for the tree"; continue; }
+            if [[ $fs == btrfs && $sv != - && $sv != / && -d /sys/fs/btrfs/$uuid ]] && ! findmnt -rn "$(btrfs_top "$dev" "$uuid")" >/dev/null 2>&1; then
+                run mount -t btrfs -o "ro,nodev,nosuid,noexec,subvol=$sv" "$dev" "$mp"
+            elif [[ $fs == btrfs && $sv != - && $sv != / ]]; then
+                # Nothing mounts the filesystem (or only btrfs_sub_bind's
+                # top level does, for another of its subvolumes): its top
+                # level read-only (bko-holt ro-mount, the log never
+                # replayed into the device), and the subvolume bound from
+                # there.
+                btrfs_sub_bind "$dev" "$uuid" "$sv" "$mp"
+            elif [[ $fs =~ ^(xfs|ext3|ext4|btrfs)$ ]]; then
+                run "$BIN/bko-holt" ro-mount -t "$fs" "$dev" "$mp"
+            else
+                run mount -t "$fs" -o ro,nodev,nosuid,noexec "$dev" "$mp"
+            fi || { say "  note  $path: the read-only mount of $dev failed; not in the tree"; continue; }
+        fi
+        say "  $path ($fs) was in the backup and isn't mounted now: $dev mounted read-only at $mp for the tree"
+        UNLISTED+=$path$'\t'$mp$'\t'$fs$'\tunlisted\n'
+    done <<<"$list"
+}
+
 # The read-only tree of DISK's filesystems at $TREE.  Binds of each one alone, so
 # /proc, /sys, /run and the backup drive aren't in it.  LAYOUT: internal_mounts';
 # on ABRoot and SteamOS, its mount hints are mounted first (mount_hints).
@@ -569,20 +1205,48 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # other slot's bind at $TREE/var/mnt landed on the live /var/mnt too, over the
 # backup drive (/mnt/bs1-backup is var/mnt/bs1-backup there): the run's
 # scripts and its run dir were gone (S9, 2026-12-09).
+# Puppy's tree has no /: TREE and RO_MOUNTS are puppy_scratch's tmpfs, and
+# each bind's mount point (initrd/mnt/dev_save, run/puppy/esp) is made there.
+# EasyOS's the same way (mnt/NAME, run/easyos/esp), NAME the layout's.
+# TREE_BASELINE (bs1-verify: the backup's layout): where the tree is the
+# running system's mounts (not a layout's), what the backup had and nothing
+# mounts now is mounted under RO_MOUNTS and bound in too (mount_unlisted);
+# one whose mount point isn't a directory in the tree is said and left out.
+TREE_BASELINE=
 make_tree() {
-    local path from dst list
+    local path from dst list mark
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
-    if is_abroot || is_steamos; then mount_hints "$@"; fi
+    if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; fi
+    if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
+    if [[ -n ${TREE_BASELINE:-} ]] && ! { is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; }; then
+        mount_unlisted "$1" "$TREE_BASELINE" "$list"
+        [[ -z $UNLISTED ]] || list=$(printf '%s\n%s' "$list" "$UNLISTED" | LC_ALL=C sort)
+    fi
     mkdir -p "$TREE"
-    while IFS=$'\t' read -r path from _; do
+    if is_puppy || is_easyos; then puppy_scratch "$TREE"; fi
+    while IFS=$'\t' read -r path from _ mark; do
         [[ -n $path ]] || continue
         dst=$TREE${path%/}
+        if is_puppy || is_easyos; then must mkdir -p "$dst"; fi
+        if [[ ${mark:-} == unlisted && ! -d $dst ]]; then
+            say "  note  $path: the tree has no directory there to mount it on; left out"
+            continue
+        fi
         must mount --bind "$from" "$dst"
         must mount --make-private "$dst"
         must mount -o remount,bind,ro "$dst"
     done <<<"$list"
-    findmnt -rn "$TREE" >/dev/null || die "nothing on $1 is mounted"
+    # Puppy's TREE is a mount of its own (puppy_scratch): the save partition
+    # must be in it.
+    if is_puppy; then findmnt -rn "$TREE$PUPPY_SAVE_AT" >/dev/null || die "$PUPPY_SAVE_AT (on $1) isn't in the tree"
+    elif is_easyos; then
+        # The working partition, at the layout's path for it.
+        path=$(easyos_layout "${2:-}" | cut -f1)
+        [[ -n $path ]] || die "the layout ${2:-} has no boot.easyos working partition"
+        findmnt -rn "$TREE$path" >/dev/null || die "EasyOS's working partition $path (on $1) isn't in the tree"
+    else findmnt -rn "$TREE" >/dev/null || die "nothing on $1 is mounted"
+    fi
 }
 
 drop_tree() {
@@ -590,6 +1254,15 @@ drop_tree() {
     if findmnt -rn "$TREE" >/dev/null; then umount --recursive "$TREE"; fi
     # mount_hints' read-only mounts, deepest first.
     findmnt -rno TARGET | awk -v r="$RO_MOUNTS/" 'index($0, r) == 1' | LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+    # Puppy: puppy_scratch's tmpfs at RO_MOUNTS, emptied above, and the two
+    # mount points, out of the save layer's /run again (EasyOS: its
+    # session's /run).
+    if [[ $(findmnt -rno SOURCE -M "$RO_MOUNTS" 2>/dev/null) == "$PUPPY_SCRATCH" ]]; then umount "$RO_MOUNTS"; fi
+    if is_puppy || is_easyos; then
+        for m in "$TREE" "$RO_MOUNTS"; do
+            [[ ! -d $m ]] || findmnt -rn "$m" >/dev/null || rmdir "$m" 2>/dev/null || true
+        done
+    fi
     sync
 }
 
@@ -655,9 +1328,414 @@ rawpart_unstage() {
     RAWPART_STAGE='' RAWPART_MADE=''
 }
 
+# Raw volumes (crate::qubes::raw_volumes: an LV bko-holt dump takes as its
+# bytes, not its files: Nobara's read-only nobara_reserve, which holds no
+# file system, docs/design/nobara.md G7; one holding a partition table or a
+# type load can't make).  The dump lists each as a backup source of fstype
+# raw, from null, at /.bko-holt/raw/VG/LV.img of the backup's tree, which
+# load looks for before it erases anything (in the snapshot it restores,
+# by the archiver's ls, with its size) and writes back to its LV (bko-holt
+# raw-write, by the archiver's dump, checked by the LV.img.sha256 beside
+# it); no mount has it.  rawvol_mountpoint, before the baseline's manifest,
+# makes /.bko-holt/raw in the running root (the tree's bind of / shows it),
+# so that the manifest records it: load restores that directory (only what
+# is under it goes to the LVs), unlike rawpart's.  rawvol_stream LAYOUT
+# STAGE RECORD, after the manifest and the repository's init, streams each
+# LV straight into the repository (RUSTIC), its own snapshot by rustic-bko
+# backup from stdin at SNAP/.bko-holt/raw/VG/LV.img, read once: RAWVOL_TEE_PY
+# reads it, hashes and counts what it passes on, so the SHA-256 is of the
+# very bytes the repository took (LV.img.sha256; RECORD, baseline/rawvol.txt,
+# "VG/LV BYTES SHA256 DEVICE", which bs1-restore holds the restored LV to),
+# and a stream of another size than the dump's LV fails it.  Nothing of the
+# LV lands on the drive, which so needs room for the repository's share
+# alone (with the repository on the drive: each LV at its full size,
+# checked before it streams), not for a copy as well (the A100's run of
+# 2026-12-13 ran out of room with both).  An LV that isn't active is
+# activated for it (lvchange -ay -K) and deactivated again.  STAGE (on the
+# drive) holds the .sha256 files alone, as VG/LV.img.sha256; it is given
+# the mount point's owner, mode, xattrs and times (the backup's node of
+# /.bko-holt/raw is STAGE's root) and bound read-only at TREE/.bko-holt/raw
+# for the tree's backup.  rawvol_merge LAYOUT, after it, merges the tree's
+# snapshot and the LVs' into one (rustic-bko merge --delete, as
+# bko-stick-backup merges its ESP copies' snapshot: a directory both have
+# keeps the tree's node, which has times where the stdin snapshots' made-up
+# directories have none), so the one snapshot load restores from holds the
+# images where it looks, and checks it does, by ls, as load does.
+# rawvol_unstage undoes the stage, the mount point and the activation,
+# after the backup and on every exit.  rawvol_mountpoint and rawvol_stream
+# run in this shell, not in $(...), so that rawvol_unstage knows what they
+# made: each says what it did, or why not, in RAWVOL_SAY.  Nothing when the
+# layout lists none.
+RAWVOL=.bko-holt/raw
+RAWVOL_ROOT='' RAWVOL_DEVDIR=/dev RAWVOL_SYSBLOCK=/sys/block
+# py_out SCRIPT ARGS...: python3 -c SCRIPT ARGS (standard input its own),
+# what it printed; or, when it fails, why, never nothing (the last line of
+# what it printed, and its standard error's last, a traceback's exception),
+# and false.
+py_out() {
+    local out err ef rc=0
+    ef=$(mktemp "${TMPDIR:-/tmp}/bs1-py.XXXXXX") || { echo "no temporary file for python3's standard error"; return 1; }
+    out=$(python3 -c "$@" 2>"$ef") || rc=$?
+    err=$(grep . "$ef" | tail -n 1)
+    rm -f "$ef"
+    if ((rc == 0)); then
+        [[ -z $out ]] || printf '%s\n' "$out"
+        return 0
+    fi
+    out=$(grep . <<<"$out" | tail -n 1)
+    [[ -z $out || -z $err ]] || out+=" ($err)"
+    echo "${out:-${err:-python3 exited $rc and said nothing}}"
+    return 1
+}
+RAWVOL_STAGE='' RAWVOL_MADE='' RAWVOL_ACTIVATED='' RAWVOL_SAY=''
+# A line each: VG LV SIZE_BYTES PATH ("?" first for one that isn't
+# /dev/VG/LV at /.bko-holt/raw/VG/LV.img, SIZE "?" for one with no size):
+# ht1.sh's.
+RAWVOLS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get("storage") or {}
+size = {}
+for g in (st.get("lvm") or {}).get("volume_groups") or []:
+    for l in g.get("logical_volumes") or []:
+        size[(g.get("name"), l.get("name"))] = l.get("size_bytes")
+for b in st.get("backup_sources") or []:
+    p, src = str(b.get("path") or ""), str(b.get("source") or "")
+    if b.get("fstype") != "raw" or not p.startswith("/.bko-holt/raw/"):
+        continue
+    w = src[len("/dev/"):].split("/") if src.startswith("/dev/") else []
+    if len(w) != 2 or not all(w) or p != f"/.bko-holt/raw/{w[0]}/{w[1]}.img":
+        print("?", src or "?", "?", p)
+        continue
+    print(w[0], w[1], size.get((w[0], w[1])) or "?", p)'
+# SRC DST: DST (a directory) given SRC's owner, mode, xattrs (ACLs and the
+# SELinux label among them) and atime and mtime: ht1.sh's.
+RAWVOL_META_PY='import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+st = os.lstat(src)
+os.chown(dst, st.st_uid, st.st_gid)
+os.chmod(dst, st.st_mode & 0o7777)
+for n in os.listxattr(src, follow_symlinks=False):
+    os.setxattr(dst, n, os.getxattr(src, n, follow_symlinks=False), follow_symlinks=False)
+os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)'
+# rawvol_list LAYOUT: RAWVOLS_PY's lines; or why not, and false, for one
+# load couldn't find or the dump has no size of.
+rawvol_list() {
+    local out
+    out=$(py_out "$RAWVOLS_PY" "$1") || { echo "can't read the raw volumes in $1: $out"; return 1; }
+    if grep -q '^?' <<<"$out"; then
+        echo "a raw volume's source isn't /dev/VG/LV at /$RAWVOL/VG/LV.img: $(grep '^?' <<<"$out" | head -n 2 | cut -d' ' -f2,4 | tr '\n' ' ')"; return 1
+    fi
+    if awk 'NF && $3 !~ /^[0-9]+$/ { f = 1 } END { exit !f }' <<<"$out"; then
+        echo "the dump has no size of the raw volume $(awk 'NF && $3 !~ /^[0-9]+$/ { print $1 "/" $2; exit }' <<<"$out")"; return 1
+    fi
+    [[ -z $out ]] || printf '%s\n' "$out"
+}
+# rawvol_bytes LAYOUT: what the raw volumes hold at their full size, in bytes (0: none).
+rawvol_bytes() {
+    local l
+    l=$(rawvol_list "$1") || { echo "$l"; return 1; }
+    awk 'NF { n += $3 } END { print n + 0 }' <<<"$l"
+}
+# rawvol_size DEVICE: its size in bytes.
+rawvol_size() {
+    blockdev --getsize64 "$1" 2>/dev/null || stat -L -c %s "$1"
+}
+# rawvol_busy DEV: why DEV (/dev/VG/LV) mustn't be read for the stream,
+# and true: its device-mapper device is open (dmsetup's open count: it's
+# mounted, or a program or a VM has it) or held (a holder in sysfs: a
+# dm-crypt, a partition mapping, an md array on it), so its bytes may be
+# changing under the read; or that can't be told.  False, saying nothing,
+# when it's neither.  Before the stream opens it, so its reader isn't
+# counted.
+rawvol_busy() {
+    local node dm name open h holders=''
+    node=$(readlink -f "$1" 2>/dev/null) || node=''
+    dm=${node##*/}
+    [[ $dm =~ ^dm-[0-9]+$ ]] || { echo "$1 isn't a device-mapper device (${node:-unresolved}), so whether it's in use can't be told"; return 0; }
+    name=$(cat "$RAWVOL_SYSBLOCK/$dm/dm/name" 2>/dev/null) || name=''
+    [[ -n $name ]] || { echo "$1 ($dm) has no device-mapper name in $RAWVOL_SYSBLOCK/$dm/dm, so whether it's in use can't be told"; return 0; }
+    open=$(dmsetup info -c --noheadings -o open -- "$name" 2>/dev/null | tr -d ' ') || open=''
+    [[ $open =~ ^[0-9]+$ ]] || { echo "dmsetup info can't tell whether $1 ($dm, $name) is open"; return 0; }
+    ((open == 0)) || { echo "$1 ($dm, $name) is open ($open): mounted, or a program or a VM has it, so its bytes may change while they're read; stop what uses it and back up again"; return 0; }
+    for h in "$RAWVOL_SYSBLOCK/$dm/holders/"*; do
+        [[ -e $h || -L $h ]] || continue
+        holders+=" ${h##*/}$( [[ -r $RAWVOL_SYSBLOCK/${h##*/}/dm/name ]] && printf ' (%s)' "$(cat "$RAWVOL_SYSBLOCK/${h##*/}/dm/name")")"
+    done
+    [[ -z $holders ]] || { echo "$1 ($dm, $name) is held by$holders, so its bytes may change while they're read; close what's on it and back up again"; return 0; }
+    return 1
+}
+# rawvol_preflight LAYOUT: what phase 1 will stage, or why it can't, and
+# false: an active LV whose size isn't the dump's.  Changes nothing.
+rawvol_preflight() {
+    local l vg lv bytes have why n=0 off=''
+    l=$(rawvol_list "$1") || { echo "$l"; return 1; }
+    [[ -n $l ]] || return 0
+    while read -r vg lv bytes _; do
+        if [[ -e $RAWVOL_DEVDIR/$vg/$lv ]]; then
+            have=$(rawvol_size "$RAWVOL_DEVDIR/$vg/$lv") || have='?'
+            [[ $have == "$bytes" ]] || { echo "the raw volume $vg/$lv holds $have bytes, the dump's LV $bytes"; return 1; }
+            if why=$(rawvol_busy "$RAWVOL_DEVDIR/$vg/$lv"); then echo "the raw volume $vg/$lv can't be streamed: $why"; return 1; fi
+        else
+            off+=" $vg/$lv"
+        fi
+        n=$((n + 1))
+    done <<<"$l"
+    echo "phase 1 streams $n raw volumes ($(($(awk '{ n += $3 } END { print n + 0 }' <<<"$l") / 1048576)) MiB at their full size: $(awk '{ printf "%s%s/%s", (n++ ? " " : ""), $1, $2 }' <<<"$l")) from the LV straight into the repository at /$RAWVOL, each read once to its SHA-256, nothing of it staged on the drive${off:+; not active, so phase 1 activates them for the stream (lvchange -ay -K) and deactivates them after:$off}"
+}
+rawvol_mountpoint() {
+    local d
+    RAWVOL_SAY=''
+    for d in "$RAWVOL_ROOT/.bko-holt" "$RAWVOL_ROOT/$RAWVOL"; do
+        [[ -d $d && ! -L $d ]] && continue
+        [[ ! -e $d && ! -L $d ]] || { RAWVOL_SAY="$d is there and isn't a directory"; return 1; }
+        mkdir -m 700 "$d" || { RAWVOL_SAY="can't make $d"; return 1; }
+        RAWVOL_MADE="$d $RAWVOL_MADE"
+    done
+    [[ -d $TREE/$RAWVOL ]] || { RAWVOL_SAY="the tree has no $RAWVOL (its bind of / doesn't show /$RAWVOL)"; return 1; }
+    RAWVOL_SAY="/$RAWVOL, the raw volumes' mount point for the backup, is in the running root${RAWVOL_MADE:+ (made: $RAWVOL_MADE)}, so the baseline's manifest has it as the restore brings it back"
+}
+# PATH SUMFILE: PATH's bytes to stdout, read once, and "SHA256 BYTES" of
+# what was passed on in SUMFILE once all of it was (none if it failed).
+RAWVOL_TEE_PY='import hashlib, sys
+src, sumf = sys.argv[1], sys.argv[2]
+h, n, w = hashlib.sha256(), 0, sys.stdout.buffer
+with open(src, "rb", buffering=0) as f:
+    while True:
+        b = f.read(4 << 20)
+        if not b:
+            break
+        h.update(b)
+        n += len(b)
+        w.write(b)
+w.flush()
+with open(sumf, "w") as o:
+    o.write("%s %d\n" % (h.hexdigest(), n))'
+# shellcheck disable=SC2034  # (RAWVOL_SAY: the caller's to say)
+rawvol_stream() {
+    local layout=$1 stage=$2 rec=$3 l vg lv bytes dev have free sum got err a n=0 ondrive=yes
+    local -a pst
+    RAWVOL_SAY=''
+    l=$(rawvol_list "$layout") || { RAWVOL_SAY=$l; return 1; }
+    [[ -n $l ]] || return 0
+    [[ -d $TREE/$RAWVOL ]] || { RAWVOL_SAY="the tree has no $RAWVOL to bind the checksums at (rawvol_mountpoint makes it)"; return 1; }
+    [[ ${#RUSTIC[@]} -gt 0 ]] || { RAWVOL_SAY="no repository to stream the raw volumes into (rustic_in)"; return 1; }
+    for a in "${RUSTIC[@]}"; do [[ $a != rest:* ]] || ondrive=no; done
+    [[ ! -e $stage ]] || { RAWVOL_SAY="$stage is there already"; return 1; }
+    RAWVOL_STAGE=$stage
+    mkdir -p "$stage" || { RAWVOL_SAY="can't make $stage"; return 1; }
+    : >"$rec" || { RAWVOL_SAY="can't write $rec"; return 1; }
+    while read -r vg lv bytes _ <&3; do
+        dev=$RAWVOL_DEVDIR/$vg/$lv
+        if [[ ! -e $dev ]]; then
+            if lvchange -ay -K "$vg/$lv" </dev/null >/dev/null 2>&1; then RAWVOL_ACTIVATED+=" $vg/$lv"; fi
+            udevadm settle </dev/null >/dev/null 2>&1
+            [[ -e $dev ]] || { RAWVOL_SAY="$vg/$lv isn't active, and lvchange -ay -K $vg/$lv didn't make $dev"; return 1; }
+        fi
+        have=$(rawvol_size "$dev") || have='?'
+        [[ $have == "$bytes" ]] || { RAWVOL_SAY="$vg/$lv: $dev holds $have bytes, the dump's LV $bytes"; return 1; }
+        if err=$(rawvol_busy "$dev"); then RAWVOL_SAY="$vg/$lv: not streamed: $err"; return 1; fi
+        # The repository's growth, on the drive: the LV at its full size,
+        # as if none of it compressed (old ciphertext doesn't).  df -Pk:
+        # POSIX's columns, in KiB.
+        if [[ $ondrive == yes ]]; then
+            free=$(df -Pk "$stage" | awk 'NR == 2 { print $4 }')
+            [[ $free =~ ^[0-9]+$ ]] || free=0
+            free=$((free * 1024))
+            ((free > bytes)) || { RAWVOL_SAY="$vg/$lv: $((bytes / 1048576)) MiB wouldn't surely fit in the repository on the drive ($((free / 1048576)) MiB free)"; return 1; }
+        fi
+        mkdir -p "$stage/$vg" || { RAWVOL_SAY="can't make $stage/$vg"; return 1; }
+        rm -f "$stage.sum"
+        say "\$ python3 (RAWVOL_TEE_PY: $dev, read once to its SHA-256) | ${RUSTIC[*]} backup - --stdin-filename $SNAP/$RAWVOL/$vg/$lv.img"
+        python3 -c "$RAWVOL_TEE_PY" "$dev" "$stage.sum" 2>"$stage.err" |
+            "${RUSTIC[@]}" backup - --stdin-filename "$SNAP/$RAWVOL/$vg/$lv.img" >>"$LOG" 2>&1
+        pst=("${PIPESTATUS[@]}")
+        err=$(grep . "$stage.err" 2>/dev/null | tail -n 1)
+        cat "$stage.err" >>"$LOG" 2>/dev/null
+        rm -f "$stage.err"
+        [[ ${pst[0]} -eq 0 ]] || { RAWVOL_SAY="$vg/$lv: reading $dev failed (exit ${pst[0]}: ${err:-it said nothing})"; rm -f "$stage.sum"; return 1; }
+        [[ ${pst[1]} -eq 0 ]] || { RAWVOL_SAY="$vg/$lv: rustic-bko's backup of its stream failed (exit ${pst[1]}; run.log says why)"; rm -f "$stage.sum"; return 1; }
+        read -r sum got _ <"$stage.sum" 2>/dev/null || sum=''
+        rm -f "$stage.sum"
+        [[ $sum =~ ^[0-9a-f]{64}$ ]] || { RAWVOL_SAY="$vg/$lv: no SHA-256 of the stream"; return 1; }
+        [[ $got == "$bytes" ]] || { RAWVOL_SAY="$vg/$lv: the stream held ${got:-?} bytes, not the LV's $bytes"; return 1; }
+        echo "$sum  $lv.img" >"$stage/$vg/$lv.img.sha256"
+        echo "$vg/$lv $bytes $sum $dev" >>"$rec"
+        n=$((n + 1))
+    done 3<<<"$l"
+    if ! err=$(python3 -c "$RAWVOL_META_PY" "$TREE/$RAWVOL" "$stage" 2>&1); then
+        RAWVOL_SAY="give the stage the owner, mode, xattrs and times of /$RAWVOL: $(tail -n 1 <<<"$err")"; return 1
+    fi
+    if ! { mount --bind "$stage" "$TREE/$RAWVOL" && mount --make-private "$TREE/$RAWVOL" &&
+           mount -o remount,bind,ro "$TREE/$RAWVOL"; }; then
+        RAWVOL_SAY="can't bind $stage read-only at $TREE/$RAWVOL"; return 1
+    fi
+    RAWVOL_SAY="$n raw volumes streamed from the LV into the repository, a snapshot each at $SNAP/$RAWVOL/VG/LV.img, each its dump's size and read once to its SHA-256 (in ${rec##*/}, and LV.img.sha256 staged beside it, bound read-only at $RAWVOL for the tree's backup): $(awk '{ printf "%s%s (%s bytes)", (n++ ? ", " : ""), $1, $2 }' "$rec")"
+}
+# The snapshots' IDs for rawvol_merge, from `snapshots --json` on stdin
+# (grouped or not): the tree's (paths SNAP alone) first, then each raw
+# volume's (paths its image alone), in the order argv names the images;
+# or why not, and exit 1: one missing, or twice, or a snapshot of anything
+# else (each run's repository holds this run's alone), or one whose
+# summary has an error_count or items_incomplete that isn't 0 (a backup
+# that left something out: the merge's new summary wouldn't say so).
+RAWVOL_SNAPS_PY='import json, sys
+snap, images = sys.argv[1], sys.argv[2:]
+items = json.load(sys.stdin)
+sns = [s for g in items for s in (g["snapshots"] if isinstance(g, dict) and "snapshots" in g else [g])]
+by, short = {}, []
+for s in sns:
+    by.setdefault(tuple(s.get("paths") or []), []).append(s.get("id") or "?")
+    sm = s.get("summary") or {}
+    for k in ("error_count", "items_incomplete"):
+        if sm.get(k):
+            short.append("%s of %s %s" % (k, (s.get("paths") or ["?"])[0], sm.get(k)))
+out, bad = [], []
+for p in [snap] + images:
+    ids = by.pop((p,), [])
+    if len(ids) != 1:
+        bad.append(f"{len(ids)} snapshots of {p}")
+    else:
+        out.append(ids[0])
+bad += [f"a snapshot of {list(k)}" for k in by]
+if bad:
+    print("the repository should hold one snapshot of the tree and one of each raw volume, and holds " + "; ".join(bad))
+    sys.exit(1)
+if short:
+    print("a snapshot to merge is of an incomplete backup (in its summary: " + "; ".join(short) + "): the merged one would not say so")
+    sys.exit(1)
+print("\n".join(out))'
+# The images in the merged snapshot, from `ls --json --long --recursive
+# latest:SNAP/.bko-holt` on stdin (as load's plan lists them,
+# load/rawlist.rs): each "VG/LV BYTES" of argv must be a file of BYTES at
+# raw/VG/LV.img with raw/VG/LV.img.sha256 beside it.  Says what is amiss,
+# and exit 1.
+RAWVOL_LS_PY='import json, sys
+nodes = json.load(sys.stdin)
+have = {n.get("path"): n for n in nodes if isinstance(n, dict) and n.get("type") == "file"}
+bad = []
+for vl, size in zip(sys.argv[1::2], sys.argv[2::2]):
+    img = have.get(f"raw/{vl}.img")
+    if img is None:
+        bad.append(f"no {vl}.img")
+    elif img.get("size") != int(size):
+        bad.append("%s.img holds %s bytes, not %s" % (vl, img.get("size"), size))
+    if f"raw/{vl}.img.sha256" not in have:
+        bad.append(f"no {vl}.img.sha256")
+if bad:
+    print("; ".join(bad))
+    sys.exit(1)'
+# shellcheck disable=SC2034  # (RAWVOL_SAY: the caller's to say)
+rawvol_merge() {
+    local layout=$1 keep=${2:-} l ids out pairs n
+    RAWVOL_SAY=''
+    l=$(rawvol_list "$layout") || { RAWVOL_SAY=$l; return 1; }
+    [[ -n $l ]] || return 0
+    out=$("${RUSTIC[@]}" snapshots --json 2>>"$LOG") || { RAWVOL_SAY="rustic-bko snapshots failed before the merge"; return 1; }
+    # The snapshots as they were, summaries and all: the merged one has a
+    # summary of its own.
+    if [[ -n $keep ]]; then
+        printf '%s\n' "$out" >"$keep" || { RAWVOL_SAY="can't keep the snapshots before the merge in $keep"; return 1; }
+    fi
+    # shellcheck disable=SC2046  # the images, one word each (no blank in a VG or LV name)
+    ids=$(py_out "$RAWVOL_SNAPS_PY" "$SNAP" $(awk -v s="$SNAP/$RAWVOL" '{ print s "/" $1 "/" $2 ".img" }' <<<"$l") <<<"$out") ||
+        { RAWVOL_SAY=$ids; return 1; }
+    say "\$ ${RUSTIC[*]} merge --delete $(tr '\n' ' ' <<<"$ids")"
+    # shellcheck disable=SC2086  # the IDs, one word each
+    "${RUSTIC[@]}" merge --delete $ids >>"$LOG" 2>&1 || { RAWVOL_SAY="rustic-bko merge failed (run.log says why)"; return 1; }
+    out=$("${RUSTIC[@]}" snapshots --json 2>>"$LOG") || { RAWVOL_SAY="rustic-bko snapshots failed after the merge"; return 1; }
+    n=$(py_out 'import json, sys
+print(sum(len(g["snapshots"]) if isinstance(g, dict) and "snapshots" in g else 1 for g in json.load(sys.stdin)))' <<<"$out") ||
+        { RAWVOL_SAY="can't count the snapshots after the merge: $n"; return 1; }
+    [[ $n == 1 ]] || { RAWVOL_SAY="the repository holds $n snapshots after the merge, not one"; return 1; }
+    out=$("${RUSTIC[@]}" ls --json --long --recursive "latest:$SNAP/.bko-holt" 2>>"$LOG") ||
+        { RAWVOL_SAY="rustic-bko ls of latest:$SNAP/.bko-holt failed after the merge, as load's would"; return 1; }
+    pairs=$(awk '{ print $1 "/" $2, $3 }' <<<"$l")
+    # shellcheck disable=SC2086  # VG/LV BYTES pairs
+    out=$(py_out "$RAWVOL_LS_PY" $pairs <<<"$out") || { RAWVOL_SAY="the merged snapshot's $SNAP/$RAWVOL isn't what load will look for: $out"; return 1; }
+    RAWVOL_SAY="the tree's snapshot and the raw volumes' $(grep -c . <<<"$l") merged into one, which holds each image at /$RAWVOL/VG/LV.img at its LV's size, with its .sha256, as load's plan lists them"
+}
+rawvol_unstage() {
+    local d l
+    [[ -n $RAWVOL_STAGE$RAWVOL_MADE$RAWVOL_ACTIVATED ]] || return 0
+    if findmnt -rn "$TREE/$RAWVOL" >/dev/null 2>&1; then umount "$TREE/$RAWVOL" 2>/dev/null || umount -l "$TREE/$RAWVOL"; fi
+    [[ -z $RAWVOL_STAGE ]] || rm -rf "$RAWVOL_STAGE" "$RAWVOL_STAGE.sum" "$RAWVOL_STAGE.err"
+    for l in $RAWVOL_ACTIVATED; do
+        lvchange -an "$l" </dev/null >/dev/null 2>&1 || say "couldn't deactivate $l again (phase 1 activated it to copy it)"
+    done
+    for d in $RAWVOL_MADE; do rmdir "$d" 2>/dev/null; done
+    RAWVOL_STAGE='' RAWVOL_MADE='' RAWVOL_ACTIVATED=''
+}
+# rawvol_same LAYOUT RECORD: each raw volume LAYOUT lists, on the restored
+# disk (in the rescue system, after load's restore stage), holds the bytes
+# phase 1 staged: its size and SHA-256 are RECORD's (baseline/rawvol.txt),
+# read from the LV itself, not skipped.  An LV load left inactive is
+# activated (lvchange -ay -K).  A line each, "VG/LV BYTES SHA256 same" or
+# "DIFFERS ...", and false if any differs or can't be read.
+rawvol_same() {
+    local l vg lv bytes want dev have sum bad=0
+    l=$(rawvol_list "$1") || { echo "DIFFERS $l"; return 1; }
+    [[ -n $l ]] || return 0
+    [[ -s $2 ]] || { echo "DIFFERS no record of the staged raw volumes ($2)"; return 1; }
+    while read -r vg lv bytes _ <&3; do
+        want=$(awk -v k="$vg/$lv" '$1 == k { print $2, $3 }' "$2" | tail -n 1)
+        [[ -n $want ]] || { echo "DIFFERS $vg/$lv: not in $2"; bad=1; continue; }
+        [[ ${want%% *} == "$bytes" ]] || { echo "DIFFERS $vg/$lv: the record has ${want%% *} bytes, the layout $bytes"; bad=1; continue; }
+        dev=$RAWVOL_DEVDIR/$vg/$lv
+        if [[ ! -e $dev ]]; then
+            lvchange -ay -K "$vg/$lv" </dev/null >/dev/null 2>&1
+            udevadm settle </dev/null >/dev/null 2>&1
+        fi
+        [[ -e $dev ]] || { echo "DIFFERS $vg/$lv: no $dev"; bad=1; continue; }
+        have=$(rawvol_size "$dev") || have='?'
+        [[ $have == "$bytes" ]] || { echo "DIFFERS $vg/$lv: $dev holds $have bytes, the source's $bytes"; bad=1; continue; }
+        sum=$(sha256sum <"$dev" | cut -c1-64)
+        [[ $sum == "${want#* }" ]] || { echo "DIFFERS $vg/$lv: $dev's SHA-256 is ${sum:-unreadable}, the source's ${want#* }"; bad=1; continue; }
+        echo "$vg/$lv $bytes $sum same"
+    done 3<<<"$l"
+    return "$bad"
+}
+
+# room_need DISK LAYOUT: what phase 1 needs free on the drive, as "BYTES
+# WHAT".  With the repository on the drive (BACKUP_REPO unset): what the
+# tree's filesystems hold (space_in_use), each raw partition twice (staged
+# on the drive, then in the repository) and each raw volume once at its
+# full size, as if none of it compressed (streamed into the repository,
+# never staged).  With a network repository the drive holds the run's
+# records and the raw partitions' stage alone.  Or why not, and false.
+room_need() {
+    local raw rv used skip inuse
+    raw=$(rawpart_bytes "$2") || { echo "can't read the raw partitions in $2"; return 1; }
+    rv=$(rawvol_bytes "$2") || { echo "$rv"; return 1; }
+    if [[ -n $BACKUP_REPO ]]; then
+        echo "$raw the raw partitions' stage ($((raw / 1048576)) MiB) alone: the repository is on the network ($BACKUP_REPO)"
+        return 0
+    fi
+    used=$(space_in_use "$1" "$2") || { echo "can't tell what the tree's filesystems hold"; return 1; }
+    skip=${used#* } used=${used%% *}
+    [[ $skip =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || { echo "can't tell what the tree's filesystems hold"; return 1; }
+    inuse="in use $((used / 1048576)) MiB"
+    ((skip == 0)) || inuse="in use at least $((used / 1048576)) MiB ($skip sources under $RO_MOUNTS not counted: phase 1 mounts them)"
+    echo "$((used + 2 * raw + rv)) $inuse, raw partitions $((raw / 1048576)) MiB twice (staged, then in the repository), raw volumes $((rv / 1048576)) MiB (in the repository at their full size, streamed, not staged)"
+}
+
 # This system's name for its backup's folder: ubuntu-26.10, debian-13, arch.
+# Puppy's from DISTRO_SPECS, as bko-holt's os-release for it (puppy-2606),
+# not bdrv's debian-13.
+PUPPY_SPECS=/etc/DISTRO_SPECS
 distro_name() {
     local f name=linux
+    # EasyOS's from DISTRO_SPECS too, as bko-holt's os-release for it
+    # (easyos-7.5.3), not easy.sfs's devuan-6.
+    if is_easyos; then
+        name=easyos-$(sed -n "s/^DISTRO_VERSION=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$EASYOS_SPECS" 2>/dev/null | tail -n 1 || true)
+        printf '%s' "${name%-}" | tr -c 'A-Za-z0-9._-' '_'
+        return
+    fi
+    if is_puppy; then
+        name=puppy-$(sed -n "s/^DISTRO_VERSION=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$PUPPY_SPECS" 2>/dev/null | tail -n 1 || true)
+        printf '%s' "${name%-}" | tr -c 'A-Za-z0-9._-' '_'
+        return
+    fi
     for f in /etc/os-release /usr/lib/os-release; do
         [[ -r $f ]] || continue
         name=$(. "$f"; echo "${ID:-linux}${VERSION_ID:+-$VERSION_ID}")
@@ -684,6 +1762,29 @@ sysupdate_packages() {
     systemd-confext list 2>/dev/null | sed 's/^/confext /'
     for f in /var/lib/extensions/* /var/lib/confexts/*; do
         [[ ! -f $f ]] || echo "image-file $f $(sha256sum <"$f" | cut -d' ' -f1)"
+    done
+}
+
+# Puppy (docs/design/puppy.md): dpkg's (bdrv's Debian packages and what
+# Puppy's apt installed: puppy-bootstrap.sh's openssh-server, avahi-daemon
+# and fdisk) and PPM's list of the packages woof built into the sfs files.
+PUPPY_PKGS=/var/packages/woof-installed-packages
+# A line that says so for a list that can't be read (bs1-backup runs this
+# under set -e).
+puppy_packages() {
+    dpkg-query -W -f 'dpkg ${Package}\t${Version}\n' || echo "dpkg: dpkg-query listed nothing"
+    if [[ -r $PUPPY_PKGS ]]; then sed 's/^/woof /' "$PUPPY_PKGS"; else echo "woof: no $PUPPY_PKGS"; fi
+}
+
+# EasyOS (docs/design/easyos.md): dpkg's (easy.sfs's Devuan packages) and
+# the package manager's (PKGget) own lists in /root/.packages: the
+# packages woof built into easy.sfs, the devx's, and the person's.
+EASYOS_PKGS=/root/.packages
+easyos_packages() {
+    local f
+    dpkg-query -W -f 'dpkg ${Package}\t${Version}\n' || echo "dpkg: dpkg-query listed nothing"
+    for f in woof-installed-packages devx-only-installed-packages user-installed-packages; do
+        if [[ -r $EASYOS_PKGS/$f ]]; then sed "s/^/${f%%-*} /" "$EASYOS_PKGS/$f"; else echo "${f%%-*}: no $EASYOS_PKGS/$f"; fi
     done
 }
 
@@ -760,6 +1861,9 @@ package_list() {
     # A sysupdate system first, by its own marks (GNOME OS 51 has none of the
     # package managers below; an image could carry one as a tool).
     if is_sysupdate; then sysupdate_packages
+    # EasyOS and Puppy before dpkg, whose list is only part of theirs.
+    elif is_easyos; then easyos_packages
+    elif is_puppy; then puppy_packages
     # MocaccinoOS before Gentoo: it has /etc/gentoo-release too.  A line that
     # says so if luet lists nothing or can't (no database, no copy of it, luet
     # failed): bs1-backup runs this under set -e.
@@ -838,8 +1942,10 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc once it's done; no-systemd at once on any other init.  "unknown" (or the state
-# it was still in) and false if the boot didn't finish by then.  bs1-backup
+# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit or 66 once no
+# service is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
+# Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
+# the state it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
 # taken while the source was still "starting" missed a unit that failed a
@@ -863,8 +1969,113 @@ bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 =
 rc_d_running() { grep -qszxE -e "${RC_D_RC//./\\.}" /proc/[0-9]*/cmdline; }
 RC_D_RC=/etc/rc.d/rc
 PCLINUXOS_RELEASE=/etc/pclinuxos-release
+# Puppy (is_puppy): busybox init runs rc.sysinit, and rc.services starts
+# every executable /etc/init.d/* one at a time (BackShot1's SSH,
+# rc.firewall-backshot1, among the first), so sshd answers before the rest
+# is through.  The boot is finished when no process's argument is either
+# script, matched whole as rc_d_running matches /etc/rc.d/rc.  bdrv's
+# systemctl is there, but systemd isn't PID 1.
+# EasyOS's busybox init the same way (inittab's ::sysinit: rc.sysinit, which
+# starts rc.services in the background).  Its rc.services_ipc helpers, which
+# rc.services starts for PE_SERVICE_MANAGER's services and which wait for
+# events for ever (X's among them), are no part of it: an argument is
+# matched whole, so /etc/rc.d/rc.services_ipc is never rc.services
+# (ht1.sh's EasyOS BOOTSTATE waits the same way).
+PUPPY_RC="/etc/rc.d/rc.sysinit /etc/rc.d/rc.services"
+puppy_rc_running() {
+    local r a=()
+    for r in $PUPPY_RC; do a+=(-e "${r//./\\.}"); done
+    grep -qszxE "${a[@]}" /proc/[0-9]*/cmdline
+}
+# pid1_name: PID 1's program: its name, or, when the kernel started it as
+# /sbin/init and that is a link to another init (KaOS's, to /usr/bin/dinit),
+# its executable's, as bs1-adopt's init_system reads it.
+PID1=/proc/1
+pid1_name() {
+    local n
+    n=$(cat "$PID1/comm" 2>/dev/null)
+    if [[ $n == init ]]; then n=$(readlink "$PID1/exe" 2>/dev/null) || n=init; n=${n##*/}; n=${n% (deleted)}; fi
+    echo "$n"
+}
+is_dinit() { command -v dinitctl >/dev/null && [[ $(pid1_name) == dinit ]]; }
+# dinit_services changing|failed: the services in that state, from dinitctl
+# list (dinitctl(8)): "[{+}     ] sshd (pid: 314)", a box ten characters
+# wide, with << or >> for a change under way and X for a service that failed
+# to start or whose process ended badly ("[     {X}]", "[[ ]<<   ]").  False
+# when it lists nothing.
+dinit_services() {
+    dinitctl list 2>/dev/null | awk -v want="$1" '
+        { box = substr($0, 1, 10); name = substr($0, 12); sub(/ .*$/, "", name) }
+        want == "changing" && box ~ /<<|>>/ { print name }
+        want == "failed" && box ~ /X/ { print name }
+        END { exit !NR }'
+}
+# 66 (Obarun, docs/design/obarun.md): PID 1 is 66-scandir.  `66 status`
+# lists every tree's services, "|-NAME (pid=N|done, state=Enabled, ...)";
+# `66 status NAME`'s Status line says what one is doing: "enabled, up (pid
+# 767) since 2s by boot", "enabled, done since 4s by boot", or starting,
+# stopping, finishing, restarting while it changes.
+is_66() { command -v 66 >/dev/null && [[ $(pid1_name) == 66-scandir ]]; }
+# (Its callers ask `command -v 66` first, so that a caller's copy of one of
+# them without is_66 beside it, as the tests take them, never reaches it.)
+# s66_services changing|failed: the enabled services in that state (failed:
+# neither up nor done, nor changing).  False when 66 lists none.  `66
+# status`'s tree has each one's pid or done but not what it is doing, and
+# `66 status` takes one service (its usage, 0.9.2.0), so one call each.
+# Every call is bounded: one that doesn't answer in time counts as changing
+# (and failed), and ends the pass, as the next ones would hang as well.
+s66_services() {
+    local names n st rc
+    names=$(timeout -k 5 10 66 status 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") }
+        /^[|`]-[^ ]+ \(pid=.*state=Enabled/ { sub(/^[|`]-/, ""); sub(/ .*$/, ""); print }') || true
+    [[ -n $names ]] || return 1
+    for n in $names; do
+        rc=0
+        st=$(timeout -k 5 10 66 status "$n" 2>/dev/null) || rc=$?
+        if [[ $rc -eq 124 || $rc -eq 137 ]]; then echo "$n"; return 0; fi
+        st=$(awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }' <<<"$st")
+        if [[ $st =~ (^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|$) ]]; then
+            [[ $1 != changing ]] || echo "$n"
+        elif [[ $1 == failed && ! $st =~ ^enabled,\ (up\ \(pid\ [0-9]+\)|done)( |$) ]]; then
+            echo "$n"
+        fi
+    done
+}
 system_settled() {
-    local s=''
+    local s='' end
+    if command -v 66 >/dev/null && is_66; then
+        # At most 60 passes 5 s apart, and 5 minutes all told.
+        end=$((SECONDS + 300))
+        for _ in $(seq 60); do
+            if ! s=$(s66_services changing); then s=unknown
+            elif [[ -z $s ]]; then echo 66-finished; return 0
+            else s="66: ${s//$'\n'/ } changing"
+            fi
+            (( SECONDS + 5 < end )) || break
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
+    if is_dinit; then
+        for _ in $(seq 60); do
+            if ! s=$(dinit_services changing); then s=unknown
+            elif [[ -z $s ]]; then echo dinit-finished; return 0
+            else s="dinit: ${s//$'\n'/ } changing"
+            fi
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
+    if is_puppy || is_easyos; then
+        for _ in $(seq 60); do
+            puppy_rc_running || { echo rc.services-finished; return 0; }
+            sleep 5
+        done
+        echo unknown
+        return 1
+    fi
     if [[ $OSTYPE == freebsd* ]]; then
         for _ in $(seq 60); do
             bsd_rc_running || { echo rc-finished; return 0; }
@@ -900,12 +2111,28 @@ system_settled() {
 }
 
 failed_units() {
-    if command -v systemctl >/dev/null; then
+    # Puppy's and EasyOS's busybox init keeps no failed services: nothing.
+    if is_puppy || is_easyos; then return 0
+    elif is_dinit; then dinit_services failed | LC_ALL=C sort
+    elif command -v 66 >/dev/null && is_66; then s66_services failed | LC_ALL=C sort
+    elif command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
         # Shepherd (Guix System): herd status lists them under Failed:, one
         # " X NAME" a line, as HoltTest1's ht1.sh reads it.
         herd status 2>/dev/null | awk '/^[A-Z][^:]*:$/ { sec = $0; next } sec == "Failed:" { print $2 }' | LC_ALL=C sort
+    fi
+}
+# failed_units_by: what failed_units asks here, or false where it has nothing
+# to ask, and an empty list says nothing.
+failed_units_by() {
+    if is_puppy || is_easyos; then return 1
+    elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
+    elif is_dinit; then echo dinit
+    elif command -v 66 >/dev/null && is_66; then echo 66
+    elif command -v systemctl >/dev/null; then echo systemd
+    elif command -v herd >/dev/null; then echo shepherd
+    else return 1
     fi
 }
 
@@ -954,8 +2181,92 @@ layout_is_uefi() {
     python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("firmware", {}).get("mode") == "uefi" else 1)' "$1"
 }
 
+# A network repository (README.md, "Network repository"): BACKUP_REPO in
+# bs1.conf, rest:http(s)://USER@HOST[:PORT]/PATH, the base each run's
+# repository is made under, BACKUP_REPO/RUN, as it is runs/RUN/repo on the
+# drive without it.  No password in it: the REST login's is the drive's
+# keys/rest-password (backshot1 stage puts it there, mode 600), which
+# bs1-rustic puts in the URL it hands rustic-bko in RUSTIC_REPOSITORY, never
+# in an argument or a log.  Phase 1 writes the run's URL in RUN/repo-url, and
+# every later step reads it from there (repo_of), whatever bs1.conf says by
+# then.  The repository's own password is RUN/repo-password either way.
+# Unset: nothing of this, and the repository is on the drive as before.
+BACKUP_REPO=${BACKUP_REPO:-}
+REST_PASSWORD=$HERE/keys/rest-password
+# repo_of RUN_DIR: where that run's repository is: RUN_DIR/repo-url's URL,
+# else RUN_DIR/repo.
+repo_of() {
+    if [[ -s $1/repo-url ]]; then head -n 1 "$1/repo-url"; else printf '%s/repo\n' "$1"; fi
+}
+# repo_new RUN_DIR: where a new run's repository goes: BACKUP_REPO/RUN, or
+# RUN_DIR/repo.
+repo_new() {
+    if [[ -n $BACKUP_REPO ]]; then printf '%s/%s\n' "${BACKUP_REPO%/}" "${1##*/}"; else printf '%s/repo\n' "$1"; fi
+}
+# archiver_for REPO: the program that opens REPO: bs1-rustic for a rest:
+# URL (it adds the REST login's password), rustic-bko itself for the rest.
+archiver_for() {
+    if [[ $1 == rest:* ]]; then printf '%s\n' "$HERE/bs1-rustic"; else printf '%s\n' "$BIN/rustic-bko"; fi
+}
+# backup_repo_check URL: why URL (BACKUP_REPO, or a run's repo-url) isn't
+# one BackShot1 opens, and false: a rest: URL of http or https, a user and
+# no password in it (the password is keys/rest-password's, which must be
+# there), a host and a path.  Nothing for a path on the drive.
+backup_repo_check() {
+    local u=$1
+    [[ $u == rest:* ]] || { [[ $u == /* ]] && return 0; echo "the repository $u is neither a rest: URL nor a path on the drive"; return 1; }
+    [[ $u =~ ^rest:https?://[^/@:]+@[^/@[:space:]]+/[^[:space:]]*[^/[:space:]]$ ]] ||
+        { echo "BACKUP_REPO must be rest:http(s)://USER@HOST[:PORT]/PATH, with the REST login's user, no password and no / at its end (the password is $REST_PASSWORD): $u"; return 1; }
+    [[ -s $REST_PASSWORD ]] || { echo "the network repository's login needs its password in $REST_PASSWORD (backshot1 stage puts it there from the controller's ~/.ssh/backshot1/rest-password)"; return 1; }
+    # tr on the raw bytes (grep would split a line at a NUL): printable
+    # ASCII alone, no newline, no NUL, as rest-server's htpasswd login
+    # takes it.
+    [[ $(LC_ALL=C tr -d ' -~' <"$REST_PASSWORD" | wc -c | tr -d ' ') == 0 ]] ||
+        { echo "$REST_PASSWORD has a byte that isn't printable ASCII (a newline, a NUL, a control or non-ASCII character): the REST login's password must be printf '%s' PASSWORD, printable ASCII"; return 1; }
+}
+# rest_check URL: whether the REST server at URL (a repository's, rest:...,
+# with its user) answers and takes the login: a HEAD of URL/config with
+# keys/rest-password's password, read inside Python (never an argument).
+# Prints "present" (a repository is there), "absent" (none, the login
+# taken), or why not and false: unreachable, the login refused.
+REST_CHECK_PY='import base64, sys, urllib.error, urllib.parse, urllib.request
+url, pwf = sys.argv[1], sys.argv[2]
+u = urllib.parse.urlsplit(url[len("rest:"):])
+if not u.hostname or u.scheme not in ("http", "https"):
+    print("%s is no rest:http(s)://USER@HOST[:PORT]/PATH URL" % url)
+    sys.exit(1)
+host = u.hostname + (f":{u.port}" if u.port else "")
+plain = urllib.parse.urlunsplit((u.scheme, host, u.path.rstrip("/") + "/config", "", ""))
+req = urllib.request.Request(plain, method="HEAD")
+who = b""
+if u.username:
+    pw = open(pwf, "rb").read().rstrip(b"\n")
+    who = urllib.parse.unquote(u.username).encode()
+    req.add_header("Authorization", "Basic " + base64.b64encode(who + b":" + pw).decode())
+try:
+    with urllib.request.urlopen(req, timeout=15) as r:
+        print("present")
+except urllib.error.HTTPError as e:
+    if e.code == 404:
+        print("absent")
+    elif e.code in (401, 403):
+        print("the REST server at %s://%s refused the login of %s for %s (HTTP %d): check %s, and the user in the server htpasswd" % (u.scheme, host, who.decode() or "nobody", u.path, e.code, pwf))
+        sys.exit(1)
+    else:
+        print(f"the REST server at {u.scheme}://{host} answered HTTP {e.code} for {u.path}/config")
+        sys.exit(1)
+except (OSError, ValueError) as e:
+    why = getattr(e, "reason", e)
+    print(f"the REST server at {u.scheme}://{host} does not answer: {why}")
+    sys.exit(1)'
+rest_check() {
+    py_out "$REST_CHECK_PY" "$1" "$REST_PASSWORD"
+}
+
 rustic_in() {       # rustic_in RUN_DIR: sets RUSTIC for that run's repository
-    RUSTIC=("$BIN/rustic-bko" -r "$1/repo" --password-file "$1/repo-password" --no-progress --no-cache)
+    local repo
+    repo=$(repo_of "$1")
+    RUSTIC=("$(archiver_for "$repo")" -r "$repo" --password-file "$1/repo-password" --no-progress --no-cache)
 }
 
 # Unlocking from the backup drive (bs1-luks, bs1-unlock-key,
@@ -1058,7 +2369,7 @@ unlock_klog() {
 }
 
 # unlock_how NAME HOW: how this boot opened the volume the record names, HOW
-# being the record's S, D, E, N, B, Z, G, P or K (family S's Ubuntu ZFS keystore):
+# being the record's S, D, E, N, B, Z, G, P, R, U or K (family S's Ubuntu ZFS keystore):
 # drive (the backup drive's key), typed, or fetched (E, K: the key was
 # copied, but couldn't be tested); or T, an own volume by its TPM2 token
 # (the record's own NAME:UUID:tpm2): own (the token opened it) or typed.
@@ -1077,8 +2388,10 @@ unlock_how() {
         fi
         ;;
     # K: BackShot1's dracut hooks around the zfs module's (bs1-luks,
-    # "Ubuntu's ZFS keystore") mark it, as D's keyscript and E's hook do.
-    D | E | K)
+    # "Ubuntu's ZFS keystore") mark it, as D's keyscript and E's hook do;
+    # R: BackShot1's pre-mount hook after dracut's crypt module (bs1-luks,
+    # "Family R").
+    D | E | K | R)
         if [[ -r $UNLOCK_MARK ]]; then
             awk -v n="$name" '$1 == n { h = $2 } END { print (h == "" ? "typed" : h) }' "$UNLOCK_MARK"
         else
@@ -1143,8 +2456,26 @@ unlock_how() {
         else echo typed
         fi
         ;;
+    U)
+        # KDE Linux (bs1-luks, family U): the global addon's rd.luks.key
+        # makes systemd-cryptsetup-generator mount the drive at keydev-NAME,
+        # as S's crypttab does.  But gpt-auto opens the root by a unit of its
+        # own (systemd-cryptsetup@root): two cryptsetup units at this boot
+        # are the unit-name collision (docs/design/kde-linux.md, "Unlocking
+        # from the drive"), whichever opened it.
+        if [[ $(cryptsetup_units | grep -c .) -gt 1 ]]; then echo two-units
+        else unlock_how "$name" S
+        fi
+        ;;
     *) echo unknown ;;
     esac
+}
+
+# cryptsetup_units: the systemd-cryptsetup@ units this boot's journal names
+# (the initrd's too), one a line, escaped as systemd names them.
+cryptsetup_units() {
+    journalctl -b -q --no-pager -o export -u 'systemd-cryptsetup@*.service' 2>/dev/null |
+        sed -n 's/^_\{0,1\}\(SYSTEMD_\)\{0,1\}UNIT=\(systemd-cryptsetup@.*\.service\)$/\2/p' | LC_ALL=C sort -u
 }
 
 # layout_zfs_passphrase LAYOUT: the ZFS encryption roots that ask.

@@ -485,6 +485,33 @@ fn gnomeos_tpm_guest() {
     );
 }
 
+/// A root --sysroot dump (`Sys::sysroot`, privileged) of gnomeos51-tpm
+/// runs no `cryptsetup luksHeaderBackup`, so it makes nothing in the tree
+/// for the LUKS2 root's header (no /run/bko-holt/luks-headers, no
+/// /run/bko-holt); it says the header isn't kept, in the words of the
+/// command's failure.  The whole dump leaves the tree as it was.
+#[test]
+fn gnomeos_sysroot_untouched() {
+    let t = gnomeos_tree(true);
+    assert!(!t.p("/run/bko-holt").exists());
+    let none = t.p("/nonexistent");
+    let before = super::tree_state(t.root(), &none);
+    let sys = Sys::sysroot(t.root(), true);
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-12-09T00:00:00Z");
+    assert!(v.at(&["boot", "sysupdate", "gnomeos"]).is_some());
+    assert!(!t.p("/run/bko-holt").exists());
+    let after = super::tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(w.contains("`cryptsetup luksHeaderBackup "), "{w}");
+}
+
 /// What version 1 refuses at plan time: --new-uuids; a source without the
 /// restore marker; a slot partition that isn't raw in the dump; BIOS; a
 /// dump's own refusal; a layout it doesn't know; a dropped root header.

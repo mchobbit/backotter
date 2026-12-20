@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S2",
+ "target": "prop.P5-glibc",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "glibc",
+  "path_prefix": "tz"
+ },
+ "local_test": "props::s2_p5_tz_lastweek",
+ "local_expect": "path=tz.at"
+}

@@ -4,7 +4,7 @@
 //! looked for first, their SHA-256s, and Qubes's boot arm.
 
 use super::{
-    MIB, QUBES_LUKS, arr, put, qubes_lvs, qubes_plan, qubes_plan_with, qubes_tree,
+    MIB, QUBES_LUKS, arr, ext4_with, put, qubes_lvs, qubes_plan, qubes_plan_with, qubes_tree,
     qubes_tree_without, run, s, set_at, set_in, warning_texts,
 };
 use crate::json::Value;
@@ -492,7 +492,13 @@ fn raw_images_are_looked_for_first() {
         fn run(&self, _: &str, _: &[&str]) -> Option<String> {
             None
         }
-        fn run_archiver(&self, p: &str, a: &[&str], asks: bool) -> Result<String, String> {
+        fn run_archiver(
+            &self,
+            p: &str,
+            a: &[&str],
+            _: &[(String, String)],
+            asks: bool,
+        ) -> Result<String, String> {
             assert!(!asks);
             match a.contains(&"--long") {
                 true => Err(format!("{p} exited 2: For more information, try '--help'.")),
@@ -1298,5 +1304,82 @@ fn a_failed_assemble_says_how_to_start_again() {
             && err.contains("bko-holt load: assemble: pvcreate: exit status: 5\n")
             && err.contains("to start again, run --only partition with --erase /dev/vdb, which lets go of that and wipes it\n"),
         "{code} {err}"
+    );
+}
+
+/// A thin LV with a thin snapshot, open under LUKS with ext4 mounted at
+/// /data: load makes a LUKS container on the LV and restores /data's files
+/// through the open mapping, so no image may then be written to the LV
+/// underneath it.  The plan refuses, or has no such write.
+#[test]
+#[ignore = "immutable-1: a raw write under an open LUKS on a thin origin"]
+fn no_raw_write_under_an_open_luks_on_a_thin_origin() {
+    const LUKS: &str = "9b0e5c11-0000-4000-8000-0000000000da";
+    let lv = "vm-sys-net-private-1794670300-back";
+    let (t, r) = host();
+    let dev = dm_of(lv);
+    let mut img = vec![0u8; 4 * MIB];
+    put(&mut img, 0, &luks::sample::luks2(LUKS, ""));
+    let append = |path: &str, line: &str| {
+        let old = std::fs::read_to_string(t.p(path)).unwrap();
+        t.file(path, format!("{old}{line}\n"));
+    };
+    t.file(&format!("/dev/{dev}"), img)
+        .disk(
+            "dm-60",
+            "253:60",
+            &ext4_with("", "9b0e5c11-0000-4000-8000-0000000000db"),
+            512,
+        )
+        .file("/sys/block/dm-60/dm/name", "data\n")
+        .file(
+            "/sys/block/dm-60/dm/uuid",
+            format!("CRYPT-LUKS2-{}-data\n", LUKS.replace('-', "")),
+        )
+        .file(&format!("/sys/block/dm-60/slaves/{dev}"), "")
+        .file(&format!("/sys/block/{dev}/holders/dm-60"), "")
+        .symlink("/dev/mapper/data", "../dm-60")
+        .dir("/data");
+    append(
+        "/proc/self/mountinfo",
+        "29 26 253:60 / /data rw,relatime shared:4 - ext4 /dev/mapper/data rw",
+    );
+    append("/etc/fstab", "/dev/mapper/data /data ext4 defaults 0 2");
+    append("/etc/crypttab", &format!("data UUID={LUKS} none"));
+    let v = run(&t, true, r);
+    // The source's stack: LUKS on the LV, its mapping's ext4 at /data.
+    assert_eq!(s(dm(&v, lv), &["content", "type"]), "crypto_LUKS");
+    let open = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .find(|d| s(d, &["name"]) == "dm-60")
+        .unwrap();
+    assert_eq!(s(open, &["mounted_at", "0"]), "/data");
+    assert_eq!(s(open, &["slaves", "0"]), dev);
+
+    let b = qubes_plan(&v);
+    let node = format!("/dev/mapper/qubes_dom0-{}", lv.replace('-', "--"));
+    let opened = b
+        .stage(Stage::Assemble)
+        .iter()
+        .any(|c| c.argv.first().is_some_and(|a| a == "cryptsetup") && c.argv.contains(&node));
+    let written = b.stage(Stage::Restore).iter().any(|c| {
+        c.argv
+            .iter()
+            .any(|a| a.contains("raw-write --size") && a.contains(&format!(" {node}; ")))
+    });
+    let steps: Vec<String> = [Stage::Assemble, Stage::Format, Stage::Mount, Stage::Restore]
+        .into_iter()
+        .flat_map(|st| b.stage(st))
+        .map(|c| c.argv.join(" "))
+        .filter(|l| {
+            l.split([' ', ';'])
+                .any(|w| w == node || w == "/dev/mapper/data")
+        })
+        .collect();
+    assert!(
+        !b.problems.is_empty() || !(opened && written),
+        "the plan has no problem, opens a LUKS container on {node} and writes the raw image onto that LV underneath it (raw_volume: {:?}):\n{}",
+        dm(&v, lv).get("raw_volume").map(Value::compact),
+        steps.join("\n")
     );
 }

@@ -1357,6 +1357,11 @@ class TestFixes(Base):
         seen = {}
 
         def holt(world, w_, ctx, shared, out):
+            # (Not while the main thread still starts the children: one it hadn't started is rightly left for the resume.)
+            t = time.time()
+            while {e[1] for e in self.runs_of()} < set(bko.PARALLEL) and time.time() - t < 20:
+                time.sleep(0.01)
+            seen["ran"] = sorted(e[1] for e in self.runs_of())
             signal.pthread_kill(main, signal.SIGINT)
             t = time.time()
             while not shared.guards.tripped() and time.time() - t < 5:
@@ -1372,6 +1377,7 @@ class TestFixes(Base):
         self.addCleanup(signal.signal, signal.SIGINT, old)
         before = signal.getsignal(signal.SIGINT)
         ex = self.conduct("BkoTest2 rel4")
+        self.assertEqual(seen.get("ran"), sorted(bko.PARALLEL))
         self.assertEqual(ex, 130)
         self.assertEqual(seen["tripped"], [bko.INTERRUPTED])
         self.assertEqual(seen["locks"], ALL_LOCKS)              # held while a child still ran

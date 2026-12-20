@@ -87,6 +87,8 @@ fn own_tree(v: &Value) -> bool {
         || super::snapcore::of(v).is_some()
         || super::tinyhat::of(v).is_some()
         || super::puppy::of(v).is_some()
+        || super::zimaos::of(v).is_some()
+        || super::easyos::of(v).is_some()
 }
 
 /// Whether a mount of type T needs a filesystem on its device: not swap,
@@ -135,9 +137,18 @@ fn needs_fs(t: &str) -> bool {
 
 /// Whether device D has nothing recognised on it and nothing else says what
 /// load does with it.  Only an explicit `"content": null` counts: a
-/// partitioned disk may have no such key.
-fn blank(d: &Value) -> bool {
+/// partitioned disk may have no such key.  WHOLE: D is a whole disk, whose
+/// sector 0 the dump always reads as `boot_code` (`kind: none` when it is
+/// all zero), and reads as an MBR `partition_table` when it ends in 55AA
+/// (a loader put on a filesystem on the whole disk): only its partitions
+/// make it a container (`probe-3`).  (The dump doesn't look for a
+/// filesystem on a whole GPT disk, so one stays out.)
+fn blank(d: &Value, whole: bool) -> bool {
     let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
+    let mbr = d
+        .at(&["partition_table", "type"])
+        .and_then(Value::as_str)
+        .is_some_and(|t| matches!(t, "dos" | "mbr"));
     let some = |k: &str| {
         d.get(k)
             .and_then(Value::as_array)
@@ -156,9 +167,9 @@ fn blank(d: &Value) -> bool {
         && !set("raw_partition")
         && !set("raw_volume")
         && !set("esp_image")
-        && !set("boot_code")
+        && (whole || !set("boot_code"))
         // A container of partitions, or a softraid chunk or key disk.
-        && !set("partition_table")
+        && ((whole && mbr) || !set("partition_table"))
         && !some("partitions")
         && !some("label_partitions")
         && !set("softraid_volume")
@@ -199,16 +210,17 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             return;
         }
         let dev = provider(v, e, src);
-        let Some(d) = device_in(v, dev).filter(|d| blank(d)) else {
-            return;
-        };
         let whole = arr(v, &["storage", "disks"])
             .iter()
             .any(|x| s(x, "name") == Some(dev));
+        let Some(d) = device_in(v, dev).filter(|d| blank(d, whole)) else {
+            return;
+        };
         // A noauto line on a whole disk with nothing on it (a card reader,
-        // a removable drive): not mounted at boot and no target made.
-        // Mounted or backed up all the same, it is named for that.
-        if whole && by == By::Fstab && has_option(e, &["noauto"]) {
+        // a removable drive): not mounted at boot and no target made.  A
+        // nofail one likewise: boot goes on without it.  Mounted or backed
+        // up all the same, it is named for that.
+        if whole && by == By::Fstab && has_option(e, &["noauto", "nofail"]) {
             return;
         }
         if let Some(n) = out.iter_mut().find(|n| n.dev == dev) {
@@ -312,6 +324,11 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     ] {
         used.extend(arr(v, &["storage", list]).iter().filter_map(|e| s(e, key)));
     }
+    used.extend(
+        arr(v, &["storage", "dmcrypt", "entries"])
+            .iter()
+            .filter_map(|e| s(e, "resolves_to")),
+    );
     for d in arr(v, &["storage", "dm_devices"]) {
         used.extend(arr(d, &["slaves"]).iter().filter_map(Value::as_str));
     }
@@ -326,7 +343,7 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     let mut out = Vec::new();
     let mut add = |d: &Value, what: &'static str| {
         if let Some(n) = s(d, "name") {
-            if blank(d) && !used.contains(&n) {
+            if blank(d, false) && !used.contains(&n) {
                 out.push(Unused {
                     dev: n.to_string(),
                     name: called(d, n),
@@ -895,6 +912,7 @@ mod tests {
             r#"{"snapcore": {}}"#,
             r#"{"tinyhat": {}}"#,
             r#"{"puppy": {}}"#,
+            r#"{"zimaos": {}}"#,
             r#"{"sysupdate": {"kdelinux": {}}}"#,
         ] {
             assert_eq!(named(&j(&format!(r#"{{{mounted}, "boot": {boot}}}"#))), []);

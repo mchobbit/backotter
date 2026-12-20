@@ -38,6 +38,48 @@
 # dracut's btrfs module in place of lvm, no lvm service and no getty on
 # ttyS0 (a real machine may have no serial port); grub-mkconfig names the
 # kernel /@/boot/... and puts rootflags=subvol=@ on its command line.
+# LAYOUT efi-btrfs with GENTOO_METAL=no (gentoo-btrfs; gentoo-finish.md GF4
+# and D5): that install as a guest, with what a long-lived Gentoo carries
+# and no other guest has: installkernel[dracut] alone, so its compat layout
+# (no install.conf of the owner's; the build runs grub-mkconfig, as such an
+# owner does), two gentoo-kernel-bin slots (the newest and the newest of
+# the series before it), the newest's .old copies (emerge --config runs
+# installkernel again), and intel-microcode[initramfs]'s early image
+# (/boot/intel-uc.img, which grub-mkconfig puts first on each initrd line);
+# a getty on ttyS0 as the other guests, still no lvm service.
+# LAYOUT efi-root (gentoo-sdboot, GF5): systemd, / ext4 on a partition of
+# its own (no LVM, no LUKS), the ESP at /efi, systemd-boot instead of GRUB
+# (sys-apps/systemd[boot], bootctl install), and installkernel[dracut,
+# systemd,systemd-boot], whose bls layout has kernel-install put each
+# kernel and dracut's initramfs on the ESP as MACHINE-ID/KV/linux and
+# initrd, and a loader entry naming them with /etc/kernel/cmdline's options.
+# LAYOUT efi-uki (gentoo-uki, GF8): gentoo-sdboot's install with another
+# USE: gentoo-kernel-bin[generic-uki,-initramfs] and installkernel[systemd,
+# systemd-boot,uki], so the prebuilt generic UKI goes to the ESP's
+# EFI/Linux as it is (no initramfs or UKI is made on the machine), and
+# systemd-boot finds it there; it has no root= of its own, so the root
+# partition is GPT-typed for systemd's gpt-auto generator (common.sh).
+# LAYOUT efi-luks-lvm (gentoo-luks, GF6a): OpenRC over LUKS, gentoo's
+# install with / and /home in vg0 inside LUKS2 (and swap as an LV), /boot
+# an ext4 of its own outside it (GRUB reads no LUKS2 by a key file) and
+# the ESP at /efi: dracut's crypt module without systemd (its
+# cryptroot-ask) opens / with the key file it copies into the initramfs
+# (crypttab names it; install_items, as gentoo-systemd's), rd.luks.uuid
+# on GRUB's command line; the lvm service in boot.  And a second LUKS2
+# (common.sh's DATA_PART), ext4 at /srv/data, that OpenRC's dmcrypt
+# service (in boot) opens as cryptdata from /etc/conf.d/dmcrypt with a
+# key file on / (/etc/cryptsetup-keys.d/cryptdata.key, 64 random bytes;
+# LUKS_KEY opens it too, as a passphrase would).
+# LAYOUT efi-luks-btrfs (gentoo-ugrd, GF7 and D6): OpenRC, LUKS2 holding
+# btrfs @ (/) and @home (/home), /boot ext4 and the ESP at /efi as
+# gentoo-luks's, a swap partition; installkernel[ugrd,grub], so ugrd, not
+# dracut, makes /boot/initramfs-KV.img, from /etc/ugrd/config.toml, whose
+# [cryptsetup.cryptroot] pins the LUKS2's UUID and puts its key file in
+# the image (include_key); no crypttab.  ugrd's host-only build runs in
+# the install's chroot as bko-holt load's does in a rescue's (its first
+# trial, gentoo-finish.md GF7's check); the image is read back with the
+# live system's bsdtar (no dracut, so no lsinitrd) for the key file,
+# cryptsetup and btrfs's module.
 #
 # Every input is checked: the stage3 by make-bootstrap.sh (gpgv), the tree's
 # snapshot by emerge-webrsync (the gentoo-release key the stage3 ships), the
@@ -101,20 +143,42 @@ case $GENTOO_METAL in
 no) ;;
 yes)
     case $GENTOO_INIT/$LAYOUT in
-    systemd/luks-esp) ;;
-    openrc/efi-btrfs)
-        # No LVM and no XFS: btrfs-progs instead (avahi comes below).
-        PACKAGES="sys-fs/btrfs-progs sys-fs/dosfstools sys-boot/grub sys-boot/efibootmgr net-misc/dhcpcd sys-kernel/installkernel" ;;
+    systemd/luks-esp|openrc/efi-btrfs) ;;
     *) echo "GENTOO_METAL=yes is gentoo-systemd's install (luks-esp) or OpenRC on btrfs (efi-btrfs), not $GENTOO_INIT on $LAYOUT"; false ;;
     esac
-    PACKAGES="$PACKAGES sys-kernel/linux-firmware sys-apps/dbus net-dns/avahi"
-    allowed="$allowed $METAL_SOURCE_OK"
     ;;
 *) echo "GENTOO_METAL=$GENTOO_METAL: yes or no"; false ;;
 esac
+# The boot setup: GRUB by grub-install and installkernel's grub layout
+# (gentoo, gentoo-systemd, the metal ones), GRUB with installkernel's
+# compat layout and grub-mkconfig run here (gentoo-btrfs), or systemd-boot
+# (efi-root and efi-uki: its bls or uki layout).
+BOOT=grub INITRD=dracut
+case $GENTOO_INIT/$LAYOUT in
+    openrc/efi-lvm|systemd/luks-esp) ;;
+    # gentoo-luks: gentoo's, and cryptsetup (dracut's crypt, OpenRC's dmcrypt).
+    openrc/efi-luks-lvm) PACKAGES="$PACKAGES sys-fs/cryptsetup" ;;
+    # gentoo-ugrd: btrfs-progs, cryptsetup and ugrd, no LVM or XFS.
+    openrc/efi-luks-btrfs)
+        PACKAGES="sys-fs/btrfs-progs sys-fs/cryptsetup sys-fs/dosfstools sys-boot/grub sys-boot/efibootmgr net-misc/dhcpcd net-dns/avahi sys-kernel/installkernel sys-kernel/ugrd"
+        INITRD=ugrd ;;
+    openrc/efi-btrfs)
+        # No LVM and no XFS: btrfs-progs instead (avahi comes below).
+        PACKAGES="sys-fs/btrfs-progs sys-fs/dosfstools sys-boot/grub sys-boot/efibootmgr net-misc/dhcpcd sys-kernel/installkernel"
+        # gentoo-btrfs: avahi (its services, as gentoo's) and the early
+        # microcode image; installkernel's compat layout.
+        [[ $GENTOO_METAL == yes ]] || { PACKAGES="$PACKAGES net-dns/avahi sys-firmware/intel-microcode"; BOOT=compat; } ;;
+    systemd/efi-root) PACKAGES="sys-fs/dosfstools sys-boot/efibootmgr sys-kernel/installkernel" BOOT=bls ;;
+    systemd/efi-uki) PACKAGES="sys-fs/dosfstools sys-boot/efibootmgr sys-kernel/installkernel" BOOT=uki ;;
+    *) echo "gentoo.sh installs OpenRC on efi-lvm, efi-btrfs, efi-luks-lvm or efi-luks-btrfs, or systemd on luks-esp, efi-root or efi-uki, not $GENTOO_INIT on $LAYOUT"; false ;;
+esac
+if [[ $GENTOO_METAL == yes ]]; then
+    PACKAGES="$PACKAGES sys-kernel/linux-firmware sys-apps/dbus net-dns/avahi"
+    allowed="$allowed $METAL_SOURCE_OK"
+fi
 
 mkfs_root "$ROOT_PART"
-if [[ $LAYOUT == efi-btrfs ]]; then
+if [[ $LAYOUT == efi-btrfs || $LAYOUT == efi-luks-btrfs ]]; then
     # The subvolumes made at the top level, then each mounted where it goes.
     mount -t btrfs "$ROOT_PART" "$ROOT_MNT"
     btrfs subvolume create "$ROOT_MNT/@"
@@ -139,6 +203,19 @@ systemd) [[ -x $ROOT_MNT/usr/lib/systemd/systemd ]] || { echo "the stage3 has no
 *) echo "GENTOO_INIT=$GENTOO_INIT: openrc or systemd"; false ;;
 esac
 cp -L /etc/resolv.conf "$ROOT_MNT/etc/resolv.conf"
+# gentoo-luks's second LUKS2: LUKS_KEY (the passphrase a person would
+# type, and BackShot1's drive key) in one slot, a key file of its own on /
+# (64 random bytes, root's only, as cryptroot's) in another, which dmcrypt
+# opens it with; then ext4 in it at /srv/data.  common.sh's finish closes it.
+if [[ -n ${DATA_PART:-} ]]; then
+    install -d -m 700 "$ROOT_MNT/etc/cryptsetup-keys.d"
+    (umask 0377; head -c 64 /dev/urandom >"$ROOT_MNT/etc/cryptsetup-keys.d/cryptdata.key")
+    printf '%s' "$LUKS_KEY" | cryptsetup -q luksFormat --type luks2 --key-file - "$DATA_PART"
+    printf '%s' "$LUKS_KEY" | cryptsetup luksAddKey --key-file - "$DATA_PART" "$ROOT_MNT/etc/cryptsetup-keys.d/cryptdata.key"
+    cryptsetup open --key-file "$ROOT_MNT/etc/cryptsetup-keys.d/cryptdata.key" "$DATA_PART" cryptdata
+    mkfs.ext4 -q -F /dev/mapper/cryptdata
+    mount -t ext4 --mkdir /dev/mapper/cryptdata "$ROOT_MNT/srv/data"
+fi
 
 api_mounts() {
     mount -t proc -o nosuid,noexec,nodev proc "$ROOT_MNT/proc"
@@ -179,12 +256,26 @@ ACCEPT_LICENSE="-* @FREE @BINARY-REDISTRIBUTABLE"
 GRUB_PLATFORMS="efi-64"
 EOF
 mkdir -p "$ROOT_MNT/etc/portage/package.use"
-cat >"$ROOT_MNT/etc/portage/package.use/gentoo-guest" <<'EOF'
-sys-kernel/installkernel dracut grub
+# installkernel's USE picks its layout (its /usr/lib/kernel/install.conf):
+# grub with grub, compat with neither grub nor systemd-boot, bls with
+# systemd-boot, uki with uki.  systemd-boot is sys-apps/systemd[boot].
+case $BOOT in
+grub) ik_use="$INITRD grub" ;;
+compat) ik_use="dracut" ;;
+bls) ik_use="dracut systemd systemd-boot" ;;
+uki) ik_use="systemd systemd-boot uki" ;;
+esac
+cat >"$ROOT_MNT/etc/portage/package.use/gentoo-guest" <<EOF
+sys-kernel/installkernel $ik_use
 net-dns/avahi -gtk -qt5 -qt6 -python -mono -introspection
 sys-fs/lvm2 lvm
 EOF
-[[ $GENTOO_INIT == openrc ]] || echo 'sys-apps/systemd cryptsetup' >>"$ROOT_MNT/etc/portage/package.use/gentoo-guest"
+case $BOOT in
+grub) [[ $GENTOO_INIT == openrc ]] || echo 'sys-apps/systemd cryptsetup' >>"$ROOT_MNT/etc/portage/package.use/gentoo-guest" ;;
+compat) echo 'sys-firmware/intel-microcode initramfs' >>"$ROOT_MNT/etc/portage/package.use/gentoo-guest" ;;
+bls) echo 'sys-apps/systemd boot' >>"$ROOT_MNT/etc/portage/package.use/gentoo-guest" ;;
+uki) printf '%s\n' 'sys-apps/systemd boot' 'sys-kernel/gentoo-kernel-bin generic-uki -initramfs' >>"$ROOT_MNT/etc/portage/package.use/gentoo-guest" ;;
+esac
 
 in_gentoo emerge-webrsync
 echo "BACKOTTER-GENTOO-TREE: $(cat "$ROOT_MNT/var/db/repos/gentoo/metadata/timestamp.chk")"
@@ -209,7 +300,21 @@ if [[ $GENTOO_INIT == systemd ]]; then
     plan_ok --oneshot --newuse sys-apps/systemd
     in_gentoo emerge --oneshot --newuse sys-apps/systemd
 fi
-plan_ok --noreplace $PACKAGES $KERNEL
+# gentoo-btrfs: two slots, the newest gentoo-kernel-bin the tree offers and
+# the newest of the series before it (6.18.65 and 6.12.x, say): the tree
+# keeps the older long-term series, where it drops a series' older
+# versions soon.  OLDER is installed --oneshot, as an owner keeps a kernel
+# that depclean hasn't removed yet.
+OLDER=""
+if [[ $BOOT == compat ]]; then
+    NEWEST=$(in_gentoo portageq best_visible / ebuild "$KERNEL" || true)
+    series=${NEWEST#"$KERNEL"-}; series=${series%%-r[0-9]*}; series=${series%.*}
+    [[ -n $NEWEST && $series == [0-9]*.[0-9]* ]] || { echo "portageq has no visible $KERNEL"; false; }
+    OLDER=$(in_gentoo portageq best_visible / ebuild "<$KERNEL-$series" || true)
+    [[ -n $OLDER ]] || { echo "portageq has no visible $KERNEL older than series $series: one slot only"; false; }
+    echo "BACKOTTER-GENTOO-KERNELS: $NEWEST $OLDER"
+fi
+plan_ok --noreplace $PACKAGES $KERNEL ${OLDER:+"=$OLDER"}
 
 in_gentoo emerge --noreplace $PACKAGES
 
@@ -231,6 +336,29 @@ UUID=$(uuid "$SWAP_PART")  none   swap  sw                  0 0
 UUID=$(uuid "$ROOT_PART")  /      btrfs  defaults,noatime,subvol=@      0 0
 UUID=$(uuid "$ROOT_PART")  /home  btrfs  defaults,noatime,subvol=@home  0 0
 EOF
+elif [[ $LAYOUT == efi-luks-lvm ]]; then
+    cat >"$ROOT_MNT/etc/fstab" <<EOF
+UUID=$(uuid "$ESP_PART")  /efi   vfat  umask=0077          0 2
+UUID=$(uuid "$BOOT_PART")  /boot  ext4  defaults,noatime    0 2
+UUID=$(uuid "$SWAP_PART")  none   swap  sw                  0 0
+UUID=$(uuid "$ROOT_PART")  /      $ROOT_FS  defaults,noatime    0 1
+UUID=$(uuid "$HOME_PART")  /home  xfs   defaults,noatime    0 2
+UUID=$(uuid /dev/mapper/cryptdata)  /srv/data  ext4  defaults,noatime  0 2
+EOF
+elif [[ $LAYOUT == efi-luks-btrfs ]]; then
+    cat >"$ROOT_MNT/etc/fstab" <<EOF
+UUID=$(uuid "$ESP_PART")  /efi   vfat  umask=0077          0 2
+UUID=$(uuid "$BOOT_PART")  /boot  ext4  defaults,noatime    0 2
+UUID=$(uuid "$SWAP_PART")  none   swap  sw                  0 0
+UUID=$(uuid "$ROOT_PART")  /      btrfs  defaults,noatime,subvol=@      0 0
+UUID=$(uuid "$ROOT_PART")  /home  btrfs  defaults,noatime,subvol=@home  0 0
+EOF
+elif [[ $LAYOUT == efi-root || $LAYOUT == efi-uki ]]; then
+    cat >"$ROOT_MNT/etc/fstab" <<EOF
+UUID=$(uuid "$ESP_PART")  /efi   vfat  umask=0077          0 2
+UUID=$(uuid "$SWAP_PART")  none   swap  sw                  0 0
+UUID=$(uuid "$ROOT_PART")  /      $ROOT_FS  defaults,noatime    0 1
+EOF
 else
     cat >"$ROOT_MNT/etc/fstab" <<EOF
 UUID=$(uuid "$ESP_PART")  /boot  vfat  umask=0077          0 2
@@ -244,8 +372,25 @@ fi
 # opens / with it.  rd.luks.uuid on the command line names the volume;
 # crypttab's name for it, cryptroot, wins.  GENTOO_METAL: no key file, so
 # systemd-cryptsetup asks for the passphrase (key field none).
+# gentoo-luks: crypttab and the key file as gentoo-systemd's, for dracut's
+# crypt module without systemd (cryptroot-ask reads crypttab's key file
+# from the image), and dmcrypt's entry for the data volume.  gentoo-ugrd:
+# ugrd's config.toml instead of crypttab, and no rd.luks.uuid (ugrd opens
+# what its config names).
 LUKS_CMDLINE=""
-if [[ -n $LUKS_PART ]]; then
+if [[ $INITRD == ugrd ]]; then
+    install -d -m 700 "$ROOT_MNT/etc/cryptsetup-keys.d"
+    (umask 0377; printf '%s' "$LUKS_KEY" >"$ROOT_MNT/etc/cryptsetup-keys.d/cryptroot.key")
+    mkdir -p "$ROOT_MNT/etc/ugrd"
+    cat >"$ROOT_MNT/etc/ugrd/config.toml" <<EOF
+# BackOtter's gentoo-ugrd test guest (testvm/bootstrap/gentoo.sh): ugrd
+# opens / (LUKS2, btrfs @) with the key file it puts in the image.
+[cryptsetup.cryptroot]
+uuid = "$(uuid "$LUKS_PART")"
+key_file = "/etc/cryptsetup-keys.d/cryptroot.key"
+include_key = true
+EOF
+elif [[ -n $LUKS_PART ]]; then
     if [[ $GENTOO_METAL == no ]]; then
         install -d -m 700 "$ROOT_MNT/etc/cryptsetup-keys.d"
         (umask 0377; printf '%s' "$LUKS_KEY" >"$ROOT_MNT/etc/cryptsetup-keys.d/cryptroot.key")
@@ -257,6 +402,16 @@ if [[ -n $LUKS_PART ]]; then
     fi
     LUKS_CMDLINE=" rd.luks.uuid=$(uuid "$LUKS_PART")"
 fi
+if [[ -n ${DATA_PART:-} ]]; then
+    cat >>"$ROOT_MNT/etc/conf.d/dmcrypt" <<EOF
+
+# BackOtter's gentoo-luks test guest: the data volume (/srv/data), its key
+# file on /.
+target=cryptdata
+source='UUID=$(uuid "$DATA_PART")'
+key='/etc/cryptsetup-keys.d/cryptdata.key'
+EOF
+fi
 echo "$GUEST_NAME" >"$ROOT_MNT/etc/hostname"
 [[ $GENTOO_INIT != openrc ]] || sed -i "s/^hostname=.*/hostname=\"$GUEST_NAME\"/" "$ROOT_MNT/etc/conf.d/hostname"
 printf '127.0.0.1\tlocalhost\n::1\t\tlocalhost\n127.0.1.1\t%s\n' "$GUEST_NAME" >"$ROOT_MNT/etc/hosts"
@@ -266,12 +421,14 @@ printf 'root:%s\n' "$ROOT_PASSWORD_HASH" | in_gentoo chpasswd -e
 
 if [[ $GENTOO_INIT == openrc ]]; then
     # OpenRC: the Thinkpad's services (lvm in boot, for lvm2[lvm]), and a
-    # getty on the serial console.  efi-btrfs: neither.
+    # getty on the serial console.  efi-btrfs: no lvm service; on a real
+    # machine (GENTOO_METAL) no getty either (it may have no serial port).
     services="sshd dhcpcd dbus avahi-daemon"
-    if [[ $LAYOUT != efi-btrfs ]]; then
+    if [[ $GENTOO_METAL == no ]]; then
         ln -sfn agetty "$ROOT_MNT/etc/init.d/agetty.ttyS0"
         printf 'baud="115200"\nterm_type="vt100"\n' >"$ROOT_MNT/etc/conf.d/agetty.ttyS0"
-        in_gentoo rc-update add lvm boot
+        [[ $LAYOUT == efi-btrfs || $LAYOUT == efi-luks-btrfs ]] || in_gentoo rc-update add lvm boot
+        [[ -z ${DATA_PART:-} ]] || in_gentoo rc-update add dmcrypt boot
         services="$services agetty.ttyS0"
     fi
     for s in $services; do in_gentoo rc-update add $s default; done
@@ -306,23 +463,53 @@ fi
 # entry afterwards, with the stick's efibootmgr.)
 # gentoo-systemd pins installkernel's layout in /etc/kernel/install.conf
 # (read instead of /usr/lib/kernel's, whole, by installkernel and by
-# systemd's kernel-install alike).
-cat >>"$ROOT_MNT/etc/default/grub" <<EOF
+# systemd's kernel-install alike).  gentoo-btrfs (compat): installkernel
+# runs dracut only, and grub-mkconfig is run here once the kernels are in.
+# gentoo-sdboot and gentoo-uki (bls, uki): systemd-boot, by bootctl install
+# into EFI/systemd and the fallback path alike, with no EFI variables
+# either; installkernel's own install.conf (USE's), not pinned.  bootctl's
+# and kernel-install's check that /efi is an ESP is relaxed: the live
+# system's udev, not the chroot's, knows the partition.
+case $LAYOUT in efi-lvm|efi-btrfs|efi-root|efi-uki|efi-luks-lvm|efi-luks-btrfs) efi=/efi ;; *) efi=/boot ;; esac
+if [[ $BOOT == grub || $BOOT == compat ]]; then
+    cat >>"$ROOT_MNT/etc/default/grub" <<EOF
 GRUB_CMDLINE_LINUX="$SERIAL_CMDLINE$LUKS_CMDLINE"
 GRUB_TIMEOUT=2
 EOF
-case $LAYOUT in efi-lvm|efi-btrfs) efi=/efi ;; *) efi=/boot ;; esac
-if [[ $GENTOO_INIT == systemd ]]; then
-    mkdir -p "$ROOT_MNT/etc/kernel"
-    printf 'layout=grub\ninitrd_generator=dracut\nuki_generator=none\n' >"$ROOT_MNT/etc/kernel/install.conf"
+    if [[ $GENTOO_INIT == systemd ]]; then
+        mkdir -p "$ROOT_MNT/etc/kernel"
+        printf 'layout=grub\ninitrd_generator=dracut\nuki_generator=none\n' >"$ROOT_MNT/etc/kernel/install.conf"
+    fi
+    in_gentoo grub-install --target=x86_64-efi --efi-directory=$efi --bootloader-id=gentoo --no-nvram
+    in_gentoo grub-install --target=x86_64-efi --efi-directory=$efi --removable
+else
+    # bls: kernel-install writes each loader entry's options from
+    # /etc/kernel/cmdline (else from the live system's /proc/cmdline).
+    if [[ $BOOT == bls ]]; then
+        mkdir -p "$ROOT_MNT/etc/kernel"
+        echo "root=UUID=$(uuid "$ROOT_PART") ro $SERIAL_CMDLINE" >"$ROOT_MNT/etc/kernel/cmdline"
+    fi
+    in_gentoo env SYSTEMD_RELAX_ESP_CHECKS=1 bootctl install --no-variables --esp-path=$efi
 fi
-in_gentoo grub-install --target=x86_64-efi --efi-directory=$efi --bootloader-id=gentoo --no-nvram
-in_gentoo grub-install --target=x86_64-efi --efi-directory=$efi --removable
-in_gentoo emerge --noreplace $KERNEL
+case $BOOT in
+grub) in_gentoo emerge --noreplace $KERNEL ;;
+compat)
+    in_gentoo emerge --noreplace $KERNEL
+    in_gentoo emerge --oneshot --noreplace "=$OLDER"
+    # The newest one's files installed again: installkernel keeps the ones
+    # it replaces as vmlinuz-KV.old, initramfs-KV.img.old, ...
+    in_gentoo emerge --config "=$NEWEST"
+    in_gentoo grub-mkconfig -o /boot/grub/grub.cfg
+    ;;
+bls|uki) in_gentoo env SYSTEMD_RELAX_ESP_CHECKS=1 emerge --noreplace $KERNEL ;;
+esac
 mods=("$ROOT_MNT"/lib/modules/*)
-[[ ${#mods[@]} == 1 ]] || { echo "not one kernel: ${mods[*]}"; false; }
-check_root_module "${mods[0]}"
-kv=${mods[0]##*/}
+nk=1; [[ $BOOT != compat ]] || nk=2
+[[ ${#mods[@]} == "$nk" ]] || { echo "not $nk kernel(s): ${mods[*]}"; false; }
+kvs=()
+for m in "${mods[@]}"; do check_root_module "$m"; kvs+=("${m##*/}"); done
+# KV: the newest (the only one but on gentoo-btrfs).
+kv=$(printf '%s\n' "${kvs[@]}" | sort -V | tail -n 1)
 # The kernel's name in /boot: installkernel's own script calls it
 # vmlinuz-KV; under systemd's kernel-install, its 90-compat.install plugin
 # (layout grub) calls it kernel-KV, which grub-mkconfig finds as well.  On
@@ -332,21 +519,77 @@ kv=${mods[0]##*/}
 image=vmlinuz; [[ $GENTOO_INIT == openrc ]] || image=kernel
 boot_path='(/boot)?' root_module=lvm
 [[ $LAYOUT != efi-btrfs ]] || boot_path=/@/boot root_module=btrfs
-for f in $image-$kv initramfs-$kv.img; do [[ -s $ROOT_MNT/boot/$f ]] || { echo "no /boot/$f"; false; }; done
-grep -Eq "^[[:space:]]*linux[[:space:]]+$boot_path/$image-$kv " "$ROOT_MNT/boot/grub/grub.cfg" || { echo "grub.cfg has no $kv"; false; }
-if [[ $LAYOUT == efi-btrfs ]]; then
-    grep -Eq "^[[:space:]]*linux[[:space:]].* rootflags=subvol=@( |\$)" "$ROOT_MNT/boot/grub/grub.cfg" ||
-        { echo "grub.cfg's linux line has no rootflags=subvol=@"; false; }
+# The images: /boot/initramfs-KV.img (grub, compat), the ESP's
+# MACHINE-ID/KV/initrd (bls), none (uki: the generic UKI has its own).
+images=()
+if [[ $BOOT == grub || $BOOT == compat ]]; then
+    for k in "${kvs[@]}"; do
+        for f in $image-$k initramfs-$k.img; do [[ -s $ROOT_MNT/boot/$f ]] || { echo "no /boot/$f"; false; }; done
+        grep -Eq "^[[:space:]]*linux[[:space:]]+$boot_path/$image-$k " "$ROOT_MNT/boot/grub/grub.cfg" || { echo "grub.cfg has no $k"; false; }
+        [[ $INITRD == ugrd ]] || images+=("/boot/initramfs-$k.img")
+    done
+    if [[ $LAYOUT == efi-btrfs || $LAYOUT == efi-luks-btrfs ]]; then
+        grep -Eq "^[[:space:]]*linux[[:space:]].* rootflags=subvol=@( |\$)" "$ROOT_MNT/boot/grub/grub.cfg" ||
+            { echo "grub.cfg's linux line has no rootflags=subvol=@"; false; }
+    fi
+else
+    mid=$(cat "$ROOT_MNT/etc/machine-id")
+    for f in EFI/systemd/systemd-bootx64.efi EFI/BOOT/BOOTX64.EFI; do
+        [[ -s $ROOT_MNT$efi/$f ]] || { echo "bootctl install left no $efi/$f"; false; }
+    done
+    ! compgen -G "$ROOT_MNT/boot/initramfs-*" >/dev/null || { echo "an initramfs in /boot: not installkernel's $BOOT layout"; false; }
 fi
-# Not grep -q: lsinitrd, cut off by its exit, would fail the pipe.
-in_gentoo lsinitrd -m "/boot/initramfs-$kv.img" >"$GENTOO_TMP/modules"
-grep -x $root_module "$GENTOO_TMP/modules" >/dev/null || { echo "initramfs-$kv.img has no $root_module module"; false; }
-if [[ -n $LUKS_PART ]]; then
-    for m in crypt systemd; do
+if [[ $BOOT == compat ]]; then
+    for f in vmlinuz-$kv.old initramfs-$kv.img.old intel-uc.img; do [[ -s $ROOT_MNT/boot/$f ]] || { echo "no /boot/$f"; false; }; done
+    grep -Eq "^[[:space:]]*initrd[[:space:]]+$boot_path/intel-uc\.img " "$ROOT_MNT/boot/grub/grub.cfg" ||
+        { echo "grub.cfg's initrd lines don't start with intel-uc.img"; false; }
+    [[ ! -e $ROOT_MNT/etc/kernel/install.conf ]] || { echo "an /etc/kernel/install.conf: not the owner-less compat layout"; false; }
+fi
+if [[ $BOOT == bls ]]; then
+    # kernel-install's: the entry MACHINE-ID-KV.conf naming MACHINE-ID/KV/linux
+    # and initrd, with /etc/kernel/cmdline's root=.
+    entry=$ROOT_MNT$efi/loader/entries/$mid-$kv.conf
+    [[ -s $entry ]] || { echo "no loader entry $efi/loader/entries/$mid-$kv.conf"; false; }
+    for f in linux initrd; do
+        [[ -s $ROOT_MNT$efi/$mid/$kv/$f ]] || { echo "no $efi/$mid/$kv/$f"; false; }
+        grep -Eq "^$f[[:space:]]+/$mid/$kv/$f\$" "$entry" || { echo "the loader entry names no /$mid/$kv/$f"; false; }
+    done
+    grep -Eq "^options[[:space:]].*root=UUID=$(uuid "$ROOT_PART")( |\$)" "$entry" || { echo "the loader entry's options have no root=UUID"; false; }
+    images+=("$efi/$mid/$kv/initrd")
+    root_module=systemd
+fi
+if [[ $BOOT == uki ]]; then
+    ukis=("$ROOT_MNT$efi"/EFI/Linux/*"$kv"*.efi)
+    [[ -s ${ukis[0]} ]] || { echo "no generic UKI for $kv in $efi/EFI/Linux"; false; }
+    [[ ! -e $ROOT_MNT$efi/$mid/$kv/initrd ]] || { echo "an initrd made for $kv: not the generic UKI alone"; false; }
+fi
+for i in "${images[@]}"; do
+    # Not grep -q: lsinitrd, cut off by its exit, would fail the pipe.
+    in_gentoo lsinitrd -m "$i" >"$GENTOO_TMP/modules"
+    grep -x $root_module "$GENTOO_TMP/modules" >/dev/null || { echo "${i##*/} ($i) has no $root_module module"; false; }
+done
+if [[ $INITRD == ugrd ]]; then
+    # ugrd's image (a compressed cpio; the live system's bsdtar reads it):
+    # the key file config.toml includes, cryptsetup, and btrfs's module
+    # unless the kernel has it built in.
+    bsdtar -tf "$ROOT_MNT/boot/initramfs-$kv.img" >"$GENTOO_TMP/files"
+    want=('etc/cryptsetup-keys\.d/cryptroot\.key' 'cryptsetup')
+    grep -qs kernel/fs/btrfs/btrfs.ko "$ROOT_MNT/lib/modules/$kv/modules.builtin" || want+=('btrfs\.ko(\.[a-z]+)?')
+    for f in "${want[@]}"; do
+        grep -E -- "(^|/)$f\$" "$GENTOO_TMP/files" >/dev/null || { echo "ugrd's initramfs-$kv.img has no ${f//\\/}"; false; }
+    done
+elif [[ -n $LUKS_PART ]]; then
+    # dracut's crypt module, and systemd's with systemd-cryptsetup (or,
+    # under OpenRC, none: cryptroot-ask).
+    for m in crypt $([[ $GENTOO_INIT != systemd ]] || echo systemd); do
         grep -x $m "$GENTOO_TMP/modules" >/dev/null || { echo "initramfs-$kv.img has no $m module"; false; }
     done
+    if [[ $GENTOO_INIT == openrc ]]; then
+        ! grep -x systemd "$GENTOO_TMP/modules" >/dev/null || { echo "initramfs-$kv.img has systemd's module under OpenRC"; false; }
+    fi
     in_gentoo lsinitrd "/boot/initramfs-$kv.img" >"$GENTOO_TMP/files"
     want=(' etc/crypttab' '/systemd-cryptsetup')
+    [[ $GENTOO_INIT == systemd ]] || want=(' etc/crypttab' '/cryptroot-ask')
     [[ $GENTOO_METAL == yes ]] || want=(' etc/cryptsetup-keys.d/cryptroot.key' "${want[@]}")
     for f in "${want[@]}"; do
         grep -E -- "$f( |$)" "$GENTOO_TMP/files" >/dev/null || { echo "initramfs-$kv.img has no${f/\// .../}"; false; }
@@ -362,8 +605,10 @@ if [[ -n $LUKS_PART ]]; then
     grep -q "^[[:space:]]*linux[[:space:]].* rd\.luks\.uuid=$(uuid "$LUKS_PART")" "$ROOT_MNT/boot/grub/grub.cfg" ||
         { echo "grub.cfg's linux line has no rd.luks.uuid"; false; }
     # Not dracut's own choice of path, /boot/MACHINE-ID/K/initrd, which it
-    # takes when /boot/loader/entries and /boot/MACHINE-ID exist.
-    [[ ! -e $ROOT_MNT/boot/loader/entries && ! -e $ROOT_MNT/boot/$(cat "$ROOT_MNT/etc/machine-id") ]] ||
+    # takes when /boot/loader/entries and /boot/MACHINE-ID exist.  (An
+    # OpenRC install, gentoo-luks, may have no /etc/machine-id.)
+    mid=$(cat "$ROOT_MNT/etc/machine-id" 2>/dev/null || true)
+    [[ ! -e $ROOT_MNT/boot/loader/entries && ( -z $mid || ! -e $ROOT_MNT/boot/$mid ) ]] ||
         { echo "kernel-install made a BLS layout in /boot"; false; }
 fi
 # ping: cap_net_raw (getcap, the live system's: the Arch ISO has libcap),
@@ -384,14 +629,26 @@ echo "== facts"
 echo "ping: $ping_held"
 cat "$ROOT_MNT/usr/lib/kernel/install.conf" "$ROOT_MNT/etc/kernel/install.conf" 2>/dev/null | grep -v '^#' | grep . || true
 ls -l "$ROOT_MNT/boot" "$ROOT_MNT/lib/modules/$kv" "$ROOT_MNT$efi"/EFI/*
-in_gentoo dracut --version
+# (gentoo-uki has no dracut: nothing on it makes an initramfs.)
+[[ $BOOT == uki || $INITRD == ugrd ]] || in_gentoo dracut --version
+if [[ $INITRD == ugrd ]]; then
+    ls -d "$ROOT_MNT"/var/db/pkg/sys-kernel/ugrd-[0-9]*
+    cat "$ROOT_MNT/etc/ugrd/config.toml"
+fi
+[[ -z ${DATA_PART:-} ]] || grep -v '^#' "$ROOT_MNT/etc/conf.d/dmcrypt" | grep .
 echo "source-built:"; for d in "$ROOT_MNT"/var/db/pkg/*/*/; do [[ -e ${d}BINPKGMD5 ]] || echo "  ${d#"$ROOT_MNT"/var/db/pkg/}"; done
-ls "$(ls -d "$ROOT_MNT"/var/db/pkg/sys-boot/grub-[0-9]*/)"
+[[ $BOOT != grub && $BOOT != compat ]] || ls "$(ls -d "$ROOT_MNT"/var/db/pkg/sys-boot/grub-[0-9]*/)"
 if [[ $GENTOO_INIT == openrc ]]; then
     in_gentoo rc-update show
 else
     in_gentoo systemctl list-unit-files --state=enabled --no-pager
-    grep -h CMDLINE "$ROOT_MNT/etc/default/grub"
+    if [[ $BOOT == grub ]]; then
+        grep -h CMDLINE "$ROOT_MNT/etc/default/grub"
+    else
+        # systemd-boot's: loader.conf, the entries, the ESP's tree.
+        cat "$ROOT_MNT/etc/kernel/cmdline" "$ROOT_MNT$efi"/loader/loader.conf "$ROOT_MNT$efi"/loader/entries/*.conf 2>/dev/null || true
+        (cd "$ROOT_MNT$efi" && find . -type f | sort)
+    fi
     in_gentoo systemctl --version | head -n 2
 fi
 echo "== end of facts"

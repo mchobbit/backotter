@@ -174,11 +174,29 @@ fn luet_cmd(t: &Tree) -> String {
 }
 
 /// luet's listing (of its database's copy), and the key file opening the
-/// LUKS1 root (vda2), as `cryptsetup open --test-passphrase` says.
+/// LUKS1 root (vda2), as `cryptsetup open --test-passphrase` says: to
+/// `dracut_key`'s test, and to `crate::lukskeys`' (`content.key_files`,
+/// Linux Lite's), whose `--verbose` names slot 1, as the rehearsal's
+/// header has it.
 fn runner(t: &Tree) -> FakeRunner {
     FakeRunner::default()
         .with(&luet_cmd(t), LUET)
         .with(&test_key(t, "/dev/vda2"), "")
+        .with(KEY_FILES_TEST, "Key slot 1 unlocked.\nCommand successful.\n")
+}
+
+/// `crate::lukskeys`' read-only test of /crypto_keyfile.bin on the root's
+/// LUKS1 device.
+const KEY_FILES_TEST: &str = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda2";
+
+/// The path of the root's LUKS content (vda2's) in a dump.
+const LUKS_CONTENT: [&str; 6] = ["storage", "disks", "0", "partitions", "1", "content"];
+
+/// V as a dump made before `content.key_files` (os/mocaccino's own
+/// bko-holt, approved 2026-12-12): `dracut_key` alone says the key file's
+/// keyslot.
+fn without_key_files(v: &Value) -> Value {
+    without_in(v, &LUKS_CONTENT, "key_files")
 }
 
 /// The dump's `cryptsetup open --test-passphrase` of `/crypto_keyfile.bin`
@@ -305,8 +323,17 @@ fn mocaccino_guest() {
     let luks = v.at(&["storage", "disks", "0", "partitions", "1", "content"]).unwrap();
     assert_eq!((s(luks, &["type"]), s(luks, &["version"]), s(luks, &["uuid"])), ("crypto_LUKS", "1", LUKS));
     assert_eq!(luks.get("keyslots_active").and_then(Value::as_u64), Some(2));
+    // Linux Lite's record too: the same file, its slot and iterations.
+    assert_eq!(
+        luks.get("key_files").map(Value::compact).as_deref(),
+        Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1,"iterations":1000000}]"#)
+    );
     assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
 
+    // The plan of a dump without that record (os/mocaccino's own, as
+    // approved 2026-12-12): `dracut_key`'s path alone, cryptsetup's own
+    // slots and cost.  With the record: mocaccino_key_files_one_slot.
+    let v = without_key_files(&v);
     let b = plan(&v, &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let m = mapper();
@@ -324,10 +351,20 @@ fn mocaccino_guest() {
         "{asm}"
     );
     assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
+    // No slot named, no cost from a record: luksFormat's slot 0 for the
+    // temporary key, the passphrase in the next free one.
+    assert!(asm.contains(&format!("cryptsetup luksAddKey --key-file={tmp} --pbkdf-force-iterations=7598376 /dev/vdb2\n")), "{asm}");
+    assert!(!asm.contains("--key-slot="), "{asm}");
     let bt = plan_text_of(b.stage(Stage::Boot));
     let add = bt
         .find(&format!("# {m}: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside the new passphrase (unless it opens /dev/vdb2 already), added with the temporary key, which is then removed"))
         .expect(&bt);
+    // One command adds it, in the lowest free slot (no --key-slot).
+    let r = "/mnt/bko-target/crypto_keyfile.bin";
+    let adds: Vec<&str> = bt.lines().filter(|l| !l.starts_with('#') && l.contains("luksAddKey")).collect();
+    assert_eq!(adds.len(), 1, "{bt}");
+    assert!(adds[0].contains(&format!("then cryptsetup luksAddKey --key-file={tmp} /dev/vdb2 {r}; else cryptsetup luksAddKey /dev/vdb2 {r}; fi")), "{bt}");
+    assert!(!bt.contains("--key-slot="), "{bt}");
     assert!(bt.contains(&format!("cryptsetup luksRemoveKey /dev/vdb2 {tmp}")), "{bt}");
     let dracut = bt
         .find(&format!("chroot /mnt/bko-target sh -c {} sh /etc/crypttab /crypto_keyfile.bin\n", shell_quote(MOCACCINO_DRACUT)))
@@ -360,6 +397,82 @@ fn mocaccino_guest() {
     assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin"), "{bt}");
 }
 
+/// A dump with both records of the key file's keyslot (merge of
+/// os/linuxlite's fix, 2026-12-20): `dracut_key` (os/mocaccino's: dracut's
+/// `install_items` carries /crypto_keyfile.bin, and it opened the root's
+/// container) and `content.key_files` (Linux Lite's: it opened slot 1, at
+/// 1000000 iterations).  One key file, one keyslot: `untabbed_key` takes
+/// dracut's file with the record's slot and cost, so luksFormat's
+/// temporary key goes to slot 7, the new passphrase to slot 0 (at slot
+/// 0's cost), and boot adds the key file once, in slot 1 at the source's
+/// iterations, then removes the temporary key.  With --key-file, its key
+/// in slot 0 and the key file in slot 1 the same way.  A `dracut_key`
+/// that doesn't apply (no `opens`) leaves the record's own path: still one
+/// keyslot, in slot 1.
+#[test]
+fn mocaccino_key_files_one_slot() {
+    let m = mapper();
+    let tmp = format!("{RUN_DIR}/keys/{m}");
+    let r = "/mnt/bko-target/crypto_keyfile.bin";
+    let t = mocaccino(true);
+    let v = run(&t, true, runner(&t));
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":true}}"#)));
+    assert!(v.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).is_some());
+    let adds = |bt: &str| -> Vec<String> { bt.lines().filter(|l| !l.starts_with('#') && l.contains("luksAddKey")).map(str::to_string).collect() };
+
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let keys: Vec<(String, &str, bool)> = b.keys.iter().map(|k| (k.names[0].clone(), k.unlock, k.given)).collect();
+    assert_eq!(keys, [(m.clone(), "passphrase", false)]);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert!(
+        asm.contains(&format!("# {m}: the source had a keyslot of the key file /crypto_keyfile.bin, which dracut's install_items carries into the initramfs; until that's restored, a temporary key, and a new passphrase beside it\ndd if=/dev/urandom of={tmp} bs=64 count=1 status=none\n")),
+        "{asm}"
+    );
+    assert!(asm.contains(&format!(" --uuid={LUKS} --key-slot=7 --key-file={tmp} /dev/vdb2\n")), "{asm}");
+    assert!(
+        asm.contains(&format!("# {m}: crypttab gives it no key file, and dracut's install_items carries /crypto_keyfile.bin, whose keyslot the source had: asks for the new passphrase, a keyslot beside the key file's, as the source had\ncryptsetup luksAddKey --key-file={tmp} --key-slot=0 --pbkdf-force-iterations=7598376 /dev/vdb2\n")),
+        "{asm}"
+    );
+    assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
+    // Boot: one command adds the key file, in the source's slot at its
+    // iterations (each branch: with the temporary key, or the passphrase
+    // asked for), then the temporary key goes.
+    assert!(bt.contains(&format!("# {m}: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside the new passphrase (unless it opens /dev/vdb2 already), added with the temporary key, which is then removed")), "{bt}");
+    let a = adds(&bt);
+    assert_eq!(a.len(), 1, "{bt}");
+    assert!(
+        a[0].contains(&format!("then cryptsetup luksAddKey --key-file={tmp} --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb2 {r}; else cryptsetup luksAddKey --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb2 {r}; fi")),
+        "{bt}"
+    );
+    assert_eq!(a[0].matches("luksAddKey").count(), 2, "{bt}");
+    assert!(bt.contains(&format!("cryptsetup luksRemoveKey /dev/vdb2 {tmp}")), "{bt}");
+    assert!(!b.notes.iter().any(|n| n.contains("one key file per container") || n.contains("isn't among the key files")), "{:?}", b.notes);
+
+    // --key-file: its key in slot 0 (luksFormat's own), nothing asked,
+    // the key file in slot 1 at its iterations.
+    let b = plan(&v, &["--key-file", &format!("{m}=/root/disk-passphrase")]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert!(!asm.contains("luksAddKey") && !asm.contains("--key-slot="), "{asm}");
+    let a = adds(&bt);
+    assert_eq!(a.len(), 1, "{bt}");
+    assert!(a[0].contains(&format!("cryptsetup luksAddKey --key-file=/root/disk-passphrase --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb2 {r}")), "{bt}");
+    assert!(bt.contains(&format!("# {m}: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside --key-file's")), "{bt}");
+
+    // `dracut_key` without `opens` (it gives a note): the record's own
+    // path, one keyslot still, in slot 1.
+    let b = plan(&without_in(&v, &["boot", "initramfs", "dracut_key"], "opens"), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
+    assert!(asm.contains(&format!("cryptsetup luksAddKey --key-file={tmp} --key-slot=0 --pbkdf-force-iterations=7598376 /dev/vdb2\n")), "{asm}");
+    let a = adds(&bt);
+    assert_eq!(a.len(), 1, "{bt}");
+    assert!(a[0].contains(&format!("cryptsetup luksAddKey --key-file={tmp} --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb2 {r}")), "{bt}");
+    assert!(bt.contains(&format!("# {m}: the restored key file /crypto_keyfile.bin (which opened the source's key slot 1 though crypttab doesn't name it, as the dump found)")), "{bt}");
+}
+
 /// The key file's keyslot, and the image step, where the record differs:
 /// an older dump without `dracut_key` (the passphrase alone, as before),
 /// a key file missing at the dump (a note, nothing added, and the image
@@ -376,6 +489,10 @@ fn mocaccino_key_slot_and_image_cases() {
     let tmp = format!("{RUN_DIR}/keys/{m}");
     let t = mocaccino(true);
     let v = run(&t, true, runner(&t));
+    // os/mocaccino's cases are of `dracut_key`'s path: dumps without Linux
+    // Lite's record (`content.key_files`), which mocaccino_key_files_one_slot
+    // covers.
+    let v = without_key_files(&v);
     let without = |v: &Value, field: &str| without_in(v, &["boot", "initramfs"], field);
     // An older dump: no keyslot of the key file, the passphrase only.
     let b = plan(&without(&v, "dracut_key"), &[]);

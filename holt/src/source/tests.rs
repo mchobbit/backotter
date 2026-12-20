@@ -4,6 +4,8 @@
 
 #![allow(clippy::many_single_char_names)]
 
+mod deepin;
+
 use super::host::{Host, Out};
 use super::open::Opts;
 use super::parse::LSBLK_COLUMNS;
@@ -1551,12 +1553,13 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
     assert_eq!(d.get_arr("vdevs").unwrap().len(), 2);
     // The root by mountpoint / (no bootfs), ZBM's inactive one passed over.
     assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    // Datasets and fstab's lines in one list, in path order (audit open-4).
     assert_eq!(
         f.mounted(),
         [
             ALT.to_string(),
-            format!("{ALT}/home"),
-            format!("{ALT}/boot/efi")
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home")
         ]
     );
     let un: Vec<&str> = v
@@ -1569,6 +1572,325 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     assert!(f.called("zpool export rpool"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The ZBM machine of `zfs_fake` with bootfs rpool/ROOT/void and an
+/// inactive boot environment rpool/ROOT/old (no `active=off`) holding a
+/// child at /var; ROOT_FILES more in the root.
+fn be_fake(root_files: &[(&str, &str)], old_key: &str) -> Fake {
+    be_fake_kids(root_files, old_key, &[("rpool/ROOT/old/var", "/var", &[("log/x", "")])])
+}
+
+/// `be_fake` with KIDS for rpool/ROOT/old's children: each a dataset, its
+/// mount point in the boot environment and its files.
+fn be_fake_kids(root_files: &[(&str, &str)], old_key: &str, kids: &[(&str, &str, &[(&str, &str)])]) -> Fake {
+    be_fake_more(root_files, old_key, kids, &[])
+}
+
+/// `be_fake_kids` with more inactive boot environments, BES: each a
+/// dataset (canmount=noauto, mountpoint /, its key loaded) and its files.
+fn be_fake_more(
+    root_files: &[(&str, &str)],
+    old_key: &str,
+    kids: &[(&str, &str, &[(&str, &str)])],
+    bes: &[(&str, &[(&str, &str)])],
+) -> Fake {
+    let (mut a, mut b) = (String::new(), String::new());
+    for (ds, at, _) in kids {
+        a += &format!("{ds}\ton\t{ALT}{at}\t{old_key}\tno\n");
+        b += &format!("{ds}\t{ALT}{at}\ton\tno\t{old_key}\t-\n");
+    }
+    for (ds, _) in bes {
+        a += &format!("{ds}\tnoauto\t{ALT}\tavailable\tno\n");
+        b += &format!("{ds}\t{ALT}\tnoauto\tno\tavailable\t-\n");
+    }
+    let mut f = zfs_fake("ONLINE")
+        .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "rpool/ROOT/void\n")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\t{old_key}\tno\n{a}rpool/home\ton\t{ALT}/home\tavailable\tno\n"),
+        )
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+            &format!("rpool\tnone\toff\tno\t-\t-\nrpool/ROOT\tnone\toff\tno\tavailable\t-\nrpool/ROOT/void\t{ALT}\tnoauto\tyes\tavailable\ton\nrpool/ROOT/old\t{ALT}\tnoauto\tno\t{old_key}\t-\n{b}rpool/home\t{ALT}/home\ton\tyes\tavailable\t-\n"),
+        )
+        .content("rpool/ROOT/void", root_files)
+        .content("rpool/ROOT/old", &[("etc/os-release", "ID=void\n"), ("var/.k", "")]);
+    for (ds, _, files) in kids {
+        f = f.content(ds, files);
+    }
+    for (ds, files) in bes {
+        f = f.content(ds, files);
+    }
+    f.content("bko-be", &[])
+}
+
+/// F6 (the user's decision of 2026-12-16): an inactive ZFS boot environment
+/// and its child, as the dump lists them (`crate::zfs_be`), are mounted
+/// read-only on the stick, outside the tree, under our own tmpfs at their
+/// paths below /run/bko-be, named in `extra` and the state's `tree_bes`, no
+/// longer in `unmounted`; nothing over the root's /run, nothing written;
+/// close unmounts them before the tmpfs.
+#[test]
+fn an_inactive_boot_environment_is_mounted_on_the_stick_for_the_backup() {
+    let f = be_fake(&[("run/.k", "")], "available");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    let dir = format!("{WORK}/be");
+    let (old, var) = (format!("{dir}/old"), format!("{dir}/old/var"));
+    let tmpfs = f.index(&format!("mount -t tmpfs -o size=1m,nr_inodes=4096,mode=0700 bko-be {dir}"));
+    let ro = "ro,zfsutil,nodev,nosuid,noexec";
+    let m_old = f.index(&format!("mount -t zfs -o {ro} rpool/ROOT/old {old}"));
+    let m_var = f.index(&format!("mount -t zfs -o {ro} rpool/ROOT/old/var {var}"));
+    assert!(tmpfs < m_old && m_old < m_var);
+    assert!(!f.called("zfs mount rpool/ROOT/old"));
+    assert!(!f.mounted().iter().any(|m| m.starts_with(&format!("{ALT}/run"))));
+    let ex: Vec<(&str, &str, &str, &str)> = v
+        .get_arr("extra")
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e.get_str("kind").unwrap(),
+                e.get_str("dev").unwrap(),
+                e.get_str("target").unwrap(),
+                e.get_str("at").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ex,
+        [
+            ("zfs_be", "rpool/ROOT/old", "/run/bko-be/old", old.as_str()),
+            ("zfs_be", "rpool/ROOT/old/var", "/run/bko-be/old/var", var.as_str())
+        ]
+    );
+    // Not the tree's mounts; not unmounted any more.  (The tree's in one
+    // path order, datasets and fstab lines together: audit open-4.)
+    let targets: Vec<&str> = v
+        .get_arr("mounts")
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get_str("target"))
+        .collect();
+    assert_eq!(targets, ["/", "/boot/efi", "/home"]);
+    assert!(
+        !v.get_arr("unmounted")
+            .unwrap()
+            .iter()
+            .any(|u| u.get_str("name").is_some_and(|n| n.starts_with("rpool/ROOT/old"))),
+        "{}",
+        v.pretty()
+    );
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes
+            .iter()
+            .map(|b| (b.dataset.as_str(), b.path.as_str(), b.at.as_str(), b.options.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("rpool/ROOT/old", "/run/bko-be/old", old.as_str(), ro),
+            ("rpool/ROOT/old/var", "/run/bko-be/old/var", var.as_str(), ro)
+        ]
+    );
+    for w in ["zfs set", "zfs inherit", "zpool set", "touch", "setfattr"] {
+        assert!(!f.called(w), "ran {w}");
+    }
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+    let calls = f.calls.borrow();
+    let off = |t: &str| calls.iter().rposition(|c| *c == format!("umount {t}")).unwrap();
+    assert!(off(&var) < off(&old) && off(&old) < off(&dir));
+}
+
+/// F6: no root /run directory, or a /run/bko-be of the root's own (the
+/// backup's would mix with it), or a boot environment whose key isn't
+/// loaded: nothing of it is mounted, and it stays in `unmounted`, as before.
+#[test]
+fn inactive_boot_environments_left_as_before() {
+    for (files, key, why) in [
+        (&[][..], "available", "no /run that is a real directory"),
+        (&[("run/bko-be/x", "")][..], "available", "its own /run/bko-be"),
+        (&[("run/.k", "")][..], "unavailable", "its key isn't loaded"),
+    ] {
+        let f = be_fake(files, key);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert!(!f.called("rpool/ROOT/old /run"), "{why}");
+        assert!(
+            v.get_arr("notes").unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.contains(why))),
+            "{why}: {}",
+            v.pretty()
+        );
+        let un: Vec<&str> = v
+            .get_arr("unmounted")
+            .unwrap()
+            .iter()
+            .filter_map(|u| u.get_str("name"))
+            .collect();
+        assert_eq!(un, ["rpool/ROOT/old", "rpool/ROOT/old/var"], "{why}");
+        assert!(super::state::State::load(&f, STATE).unwrap().unwrap().tree_bes.is_empty());
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// The review of F6 (2026-12-16): a boot environment's children are
+/// mounted by path, parents first, as load mounts them: old/a at /var/lib
+/// after old/b at /var, where a's mount point is (in name order, a's went
+/// first, b's hid it, and a's files were lost).
+#[test]
+fn inactive_boot_environment_children_mounted_parents_first() {
+    let f = be_fake_kids(
+        &[("run/.k", "")],
+        "available",
+        &[
+            ("rpool/ROOT/old/a", "/var/lib", &[("x", "")]),
+            ("rpool/ROOT/old/b", "/var", &[("lib/.k", ""), ("log/y", "")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let dir = format!("{WORK}/be");
+    let ro = "ro,zfsutil,nodev,nosuid,noexec";
+    let m = |ds: &str, at: &str| f.index(&format!("mount -t zfs -o {ro} {ds} {dir}/{at}"));
+    let (old, b, a) = (m("rpool/ROOT/old", "old"), m("rpool/ROOT/old/b", "old/var"), m("rpool/ROOT/old/a", "old/var/lib"));
+    assert!(old < b && b < a, "{old} {b} {a}");
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| b.path.as_str()).collect::<Vec<_>>(),
+        ["/run/bko-be/old", "/run/bko-be/old/var", "/run/bko-be/old/var/lib"]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The review of F6: source open mounts only what its state can read back
+/// (`state::tree_be_kept`), its dataset name, mount point and place alike,
+/// so the dump's `extra` and the state's `tree_bes` agree.  A child with a
+/// space in its mount point stays in `unmounted`, with a note, as before;
+/// the boot environment's others are taken.
+#[test]
+fn inactive_boot_environment_child_the_state_cant_keep_left_as_before() {
+    let f = be_fake_kids(
+        &[("run/.k", "")],
+        "available",
+        &[
+            ("rpool/ROOT/old/var", "/var", &[("log/x", ""), ("my data/.k", "")]),
+            ("rpool/ROOT/old/data", "/var/my data", &[("z", "")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(!f.called("rpool/ROOT/old/data /"), "{:?}", f.calls.borrow());
+    assert!(
+        v.get_arr("notes").unwrap().iter().any(|n| n
+            .as_str()
+            .is_some_and(|n| n.contains("ZFS rpool/ROOT/old/data: its name or mount point (/run/bko-be/old/var/my data) has a space"))),
+        "{}",
+        v.pretty()
+    );
+    let ex: Vec<&str> = v
+        .get_arr("extra")
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get_str("dev"))
+        .collect();
+    assert_eq!(ex, ["rpool/ROOT/old", "rpool/ROOT/old/var"]);
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| b.dataset.as_str()).collect::<Vec<_>>(),
+        ex
+    );
+    let un: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("name"))
+        .collect();
+    assert_eq!(un, ["rpool/ROOT/old/data"]);
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The review of F6, BE paths nesting: rpool/ROOT/old and rpool/BE2/old
+/// share a name in one pool, and rpool/ROOT/rpool's short place,
+/// /run/bko-be/rpool, would be around theirs (/run/bko-be/rpool/ROOT/old,
+/// …), so every boot environment is at its whole name (`zfs_be::build`):
+/// all four are mounted, none inside another, and none is in `unmounted`.
+#[test]
+fn inactive_boot_environments_whose_places_would_nest_taken_at_their_whole_names() {
+    let f = be_fake_more(
+        &[("run/.k", "")],
+        "available",
+        &[],
+        &[
+            ("rpool/BE2/old", &[("etc/os-release", "ID=void\n")]),
+            ("rpool/ROOT/rpool", &[("etc/os-release", "ID=void\n")]),
+            ("rpool/ROOT/new", &[("etc/os-release", "ID=void\n")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| (b.dataset.as_str(), b.path.as_str())).collect::<Vec<_>>(),
+        [
+            ("rpool/BE2/old", "/run/bko-be/rpool/BE2/old"),
+            ("rpool/ROOT/new", "/run/bko-be/rpool/ROOT/new"),
+            ("rpool/ROOT/old", "/run/bko-be/rpool/ROOT/old"),
+            ("rpool/ROOT/rpool", "/run/bko-be/rpool/ROOT/rpool"),
+        ]
+    );
+    let un: Vec<&str> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.get_str("name"))
+        .collect();
+    assert!(un.is_empty(), "{un:?}");
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The review of F6: two of a boot environment's children at one place (a
+/// legacy one at its name, var, and one whose mountpoint is /var): the one
+/// mounted on top (by path, then name) is taken, the hidden one isn't
+/// mounted for nothing (`zfs_be::shadowed`), with a note.
+#[test]
+fn inactive_boot_environment_child_hidden_by_another_not_mounted() {
+    let f = be_fake_kids(
+        &[("run/.k", "")],
+        "available",
+        &[
+            ("rpool/ROOT/old/a", "/var", &[("x", "")]),
+            ("rpool/ROOT/old/b", "/var", &[("y", "")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(!f.called(&format!("rpool/ROOT/old/a {WORK}")), "{:?}", f.calls.borrow());
+    assert!(f.called(&format!("rpool/ROOT/old/b {WORK}/be/old/var")));
+    assert!(
+        v.get_arr("notes").unwrap().iter().any(|n| n.as_str().is_some_and(|n| n
+            .contains("ZFS rpool/ROOT/old/a: rpool/ROOT/old/b is mounted at its place (/run/bko-be/old/var) on top of it"))),
+        "{}",
+        v.pretty()
+    );
+    let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+    assert_eq!(
+        st.tree_bes.iter().map(|b| b.dataset.as_str()).collect::<Vec<_>>(),
+        ["rpool/ROOT/old", "rpool/ROOT/old/b"]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
 }
 
@@ -3075,6 +3397,33 @@ fn state_tree_esps_are_checked_when_read() {
     assert!(super::state::tree_esps_of(&crate::json::parse("{}").unwrap()).is_empty());
 }
 
+/// The state's tree_bes (F6): only plain dataset names, paths under
+/// /run/bko-be and absolute `at`s, none with a `.` or `..` component; an
+/// older state without them reads as none.
+#[test]
+fn state_tree_bes_are_checked_when_read() {
+    let v = crate::json::parse(
+        r#"{"tree_bes": [{"dataset": "rpool/ROOT/old", "path": "/run/bko-be/old", "options": "ro,zfsutil", "at": "/run/bko-holt/source/be/old"},
+            {"dataset": "rpool/ROOT/old/var", "path": "/run/bko-be/old/var", "at": "/run/bko-holt/source/be/old/var"},
+            {"dataset": "rpool/ROOT/x", "path": "/run/bko-be/x", "at": "/run/x/../../etc"},
+            {"dataset": "rpool/../x", "path": "/run/bko-be/x", "at": "/x"},
+            {"dataset": "rpool/ROOT/a b", "path": "/run/bko-be/a b", "at": "/x/a b"},
+            {"dataset": "rpool/ROOT/y", "path": "/run/bko-be/../y", "at": "/x"},
+            {"dataset": "rpool/ROOT/z", "path": "/boot", "at": "/x"},
+            {"dataset": "rpool/ROOT/w", "path": "/run/bko-be/w", "at": "x"}]}"#,
+    )
+    .unwrap();
+    let b = super::state::tree_bes_of(&v);
+    assert_eq!(
+        b.iter()
+            .map(|b| (b.dataset.as_str(), b.options.as_str()))
+            .collect::<Vec<_>>(),
+        [("rpool/ROOT/old", "ro,zfsutil"), ("rpool/ROOT/old/var", "ro")]
+    );
+    assert_eq!(b[1].at, "/run/bko-holt/source/be/old/var");
+    assert!(super::state::tree_bes_of(&crate::json::parse("{}").unwrap()).is_empty());
+}
+
 /// Puppy Linux (crate::puppy): an ext4 with a frugal install and no fstab
 /// is no installed root; `source open` says so, names it and the way it is
 /// read offline (`dump --disk`), and closes everything.
@@ -3100,4 +3449,753 @@ fn a_puppy_frugal_install_is_refused_with_the_way_to_read_it() {
     let f = esp_machine(&[(&format!("{d}/vmlinuz"), ""), (&format!("{d}/initrd.gz"), "")], false, "");
     let (_, v) = open(&f, &opts(&["vda"], &[]));
     assert_eq!(refusal(&v).0, "no_root", "{}", v.pretty());
+}
+
+/// ZimaOS (crate::zimaos): its partitions (fixed PARTUUIDs) and no
+/// installed root; `source open` says so and the way it is read offline
+/// (`dump --disk`), and closes everything.
+#[test]
+fn zimaos_is_refused_with_the_way_to_read_it() {
+    zimaos_refused_with(&[(".log/x", "")]);
+}
+
+/// `ZimaOS`'s fixed PARTUUIDs are conclusive: an `EasyOS` working dir or a
+/// Puppy frugal install on its casaos-data doesn't make it either.
+#[test]
+fn zimaos_is_told_before_an_easyos_dir_or_a_puppy_frugal_install_on_it() {
+    zimaos_refused_with(&[
+        (".log/x", ""),
+        ("easyos/vmlinuz", ""),
+        ("easyos/initrd", ""),
+        (
+            "easyos/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs",
+            "",
+        ),
+        ("easyos/releases/easy-7.5.3/vmlinuz", ""),
+        ("pup/vmlinuz", ""),
+        ("pup/initrd.gz", ""),
+        ("pup/puppy_dpupt64w_2606.sfs", ""),
+    ]);
+}
+
+/// A `ZimaOS` disk whose casaos-data (p8) holds P8 is refused as zimaos.
+fn zimaos_refused_with(p8: &[(&str, &str)]) {
+    use crate::zimaos::{GUIDS, NAMES};
+    let p = |k: usize, fs: &str| {
+        n(&format!("/dev/vda{}", k + 1), "part", fs)
+            .set("partuuid", GUIDS[k].to_ascii_uppercase())
+            .set("partlabel", NAMES[k])
+    };
+    let disks = vec![
+        n("/dev/vda", "disk", "")
+            .set("serial", "ZIMA1")
+            .kid(p(0, "vfat").uuid("5A49-4D41"))
+            .kid(p(2, "squashfs"))
+            .kid(p(6, "ext4").uuid("O1"))
+            .kid(p(7, "ext4").uuid("D1")),
+    ];
+    let t = tree(&disks);
+    let mut all = vec![stick()];
+    all.extend(disks.iter().cloned());
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&tree(&all)))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda7", &[("upper_etc/hostname", "zima\n")])
+        .content("/dev/vda8", p8);
+    for d in ["/dev/vda1", "/dev/vda3", "/dev/vda7", "/dev/vda8"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    let f = clean_ext(f, &["/dev/vda7", "/dev/vda8"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "zimaos"), "{}", v.pretty());
+    assert!(
+        text.contains("/dev/vda1") && text.contains("/dev/vda8") && text.contains("dump --disk"),
+        "{text}"
+    );
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// EasyOS (crate::easyos): an ext4 with its working directory and no
+/// fstab is no installed root; `source open` says so and how it is read.
+#[test]
+fn an_easyos_working_partition_is_refused_with_the_way_to_read_it() {
+    let f = esp_machine(
+        &[
+            ("easyos/vmlinuz", ""),
+            ("easyos/initrd", ""),
+            ("easyos/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs", ""),
+            ("easyos/releases/easy-7.5.3/vmlinuz", ""),
+            ("easyos/.session/session1/etc/hostname", "easy\n"),
+        ],
+        false,
+        "",
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "easyos_wkg"), "{}", v.pretty());
+    assert!(text.contains("/dev/vda2:/easyos") && text.contains("dump --disk"), "{text}");
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// `close::release` over a fake /proc: the first process found in a
+/// namespace (a udev worker) is gone before nsenter opens it; the next
+/// process in that namespace (udevd) takes the tree out instead.  Each
+/// namespace is still done once (500, a second live process in udevd's,
+/// isn't entered again), and our own never (600, in ours, has the tree).
+#[test]
+fn release_survives_a_process_gone() {
+    struct P {
+        procs: RefCell<BTreeMap<String, String>>,
+        calls: RefCell<Vec<String>>,
+    }
+    impl Host for P {
+        fn run(&self, argv: &[&str]) -> Out {
+            // nsenter -t PID ...: the worker is gone by then.
+            if argv[2] == "27677" {
+                self.procs.borrow_mut().remove("27677");
+                return Out::fail(1, "nsenter: cannot open /proc/27677/ns/mnt: No such file or directory");
+            }
+            self.calls.borrow_mut().push(argv.join(" "));
+            Out::text("")
+        }
+        fn read(&self, path: &str) -> Option<String> {
+            let pid = path.strip_prefix("/proc/")?.strip_suffix("/mountinfo")?;
+            self.procs.borrow().get(pid)?;
+            Some("22 1 0:40 / /mnt/bko-src rw - ext4 /dev/vda2 rw\n".into())
+        }
+        fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn lexists(&self, _: &str) -> bool {
+            false
+        }
+        fn is_real_dir(&self, _: &str) -> bool {
+            false
+        }
+        fn readlink(&self, path: &str) -> Option<String> {
+            if path == "/proc/self/ns/mnt" {
+                return Some("mnt:[1]".into());
+            }
+            let pid = path.strip_prefix("/proc/")?.strip_suffix("/ns/mnt")?;
+            self.procs.borrow().get(pid).cloned()
+        }
+        fn realpath(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn list(&self, path: &str) -> Vec<String> {
+            assert_eq!(path, "/proc");
+            ["27677", "464", "468", "500", "600", "self"].map(String::from).to_vec()
+        }
+        fn mkdir(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_private(&self, _: &str, _: &str, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove(&self, _: &str) {}
+        fn lock(&self, _: &str) -> Result<Option<Box<dyn std::any::Any>>, String> {
+            Ok(None)
+        }
+        fn key_problem(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn sleep(&self, _: u64) {}
+        fn log(&self, _: &str) {}
+    }
+    let h = P {
+        procs: RefCell::new(
+            [
+                ("27677", "mnt:[2]"),
+                ("464", "mnt:[3]"),
+                ("468", "mnt:[2]"),
+                ("500", "mnt:[2]"),
+                ("600", "mnt:[1]"),
+            ]
+                .map(|(p, n)| (p.to_string(), n.to_string()))
+                .into(),
+        ),
+        calls: RefCell::new(Vec::new()),
+    };
+    super::close::release(&h, &["/mnt/bko-src".to_string()]);
+    assert_eq!(
+        *h.calls.borrow(),
+        [
+            "nsenter -t 464 -m umount --recursive /mnt/bko-src",
+            "nsenter -t 468 -m umount --recursive /mnt/bko-src",
+        ]
+    );
+}
+
+// ---- audit 2026-12-14: what `source open` takes and passes over -------------------
+
+/// One btrfs (vda2) with /boot on ext4 (vda1).  DEF is get-default's
+/// line, LIST `subvolume list -q`'s.  ROOTS are the subvolumes holding an
+/// installed system (ID, path, the subvolume its fstab and kernel line
+/// boot), each with its own path in etc/hostname.  BOOTED is the ID a
+/// mount with fstab's own `subvol=` gets.
+fn btrfs_roots(def: &str, list: &str, roots: &[(u64, &str, &str)], booted: u64) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("BOOT"))
+        .kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"))]);
+    let top = format!("{WORK}/top-FS1");
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(&["btrfs", "inspect-internal", "dump-super", "/dev/vda2"], "csum_type\t0 (crc32c)\nmagic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t1\n")
+        .text(&["btrfs", "subvolume", "get-default", &top], def)
+        .text(&["btrfs", "subvolume", "list", "-q", &top], list)
+        .text(&["btrfs", "inspect-internal", "rootid", ALT], &format!("{booted}\n"))
+        .content("/dev/vda2", &[("@home/m/x", "")]);
+    let mut grub = String::new();
+    for &(id, path, boots) in roots {
+        let fstab = format!(
+            "UUID=FS1 / btrfs subvol={boots} 0 0\nUUID=BOOT /boot ext4 defaults 1 2\nUUID=FS1 /home btrfs subvol=@home 0 0\n"
+        );
+        f = f.content(
+            "/dev/vda2",
+            &[
+                (&format!("{path}/etc/fstab"), &fstab),
+                (&format!("{path}/etc/os-release"), "ID=arch\n"),
+                (&format!("{path}/etc/hostname"), path),
+                (&format!("{path}/boot/.k"), ""),
+                (&format!("{path}/home/.k"), ""),
+            ],
+        );
+        let _ = writeln!(
+            grub,
+            "linux /vmlinuz root=UUID=FS1 ro rootflags=subvol={boots}"
+        );
+        f.subvol_ids.insert(id, path.to_string());
+    }
+    let mut f = f.content("/dev/vda1", &[("vmlinuz", ""), ("grub/grub.cfg", &grub)]);
+    for d in ["/dev/vda1", "/dev/vda2"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    clean_ext(f, &["/dev/vda1"])
+}
+
+#[test]
+fn a_rolled_back_btrfs_root_is_opened_not_the_one_moved_aside() {
+    // `mv @ @.broken; btrfs subvolume snapshot @snapshots/1 @` (a Timeshift
+    // restore leaves the same shape): the / that boots is a snapshot, the old
+    // root it replaced is not, and both hold fstab and os-release.
+    let f = btrfs_roots(
+        "ID 5 (FS_TREE)\n",
+        "ID 256 gen 9 top level 5 parent_uuid - path @.broken\n\
+         ID 257 gen 9 top level 5 parent_uuid - path @home\n\
+         ID 258 gen 9 top level 5 parent_uuid 1-2 path @snapshots/1\n\
+         ID 259 gen 9 top level 5 parent_uuid 3-4 path @\n",
+        &[
+            (256, "@.broken", "@"),
+            (258, "@snapshots/1", "@"),
+            (259, "@", "@"),
+        ],
+        259,
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(
+        (
+            v.str_at(&["root", "subvol"]),
+            f.read(&format!("{ALT}/etc/hostname")).as_deref(),
+        ),
+        (Some("@"), Some("@")),
+        "(root.subvol, etc/hostname of the tree's /): {}",
+        v.pretty()
+    );
+}
+
+#[test]
+fn the_btrfs_default_subvolume_doesnt_overrule_fstab_and_the_kernel_line() {
+    // What boots is what fstab and rootflags=subvol= name, wherever
+    // `set-default` (or `snapper rollback`) left the default.
+    let outcome = |f: Fake| {
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        match v.str_at(&["root", "subvol"]) {
+            Some(s) if c == 0 => s.to_string(),
+            _ => refusal(&v).0,
+        }
+    };
+    let set_default = |def: &str| {
+        btrfs_roots(
+            def,
+            "ID 256 gen 9 top level 5 parent_uuid - path @\n\
+             ID 257 gen 9 top level 5 parent_uuid - path @home\n\
+             ID 258 gen 9 top level 5 parent_uuid 1-2 path @snapshots/1/snapshot\n",
+            &[(256, "@", "@"), (258, "@snapshots/1/snapshot", "@")],
+            256,
+        )
+    };
+    // Two distributions on one btrfs are two installed systems.
+    let two = |def: &str| {
+        btrfs_roots(
+            def,
+            "ID 256 gen 9 top level 5 parent_uuid - path @arch\n\
+             ID 257 gen 9 top level 5 parent_uuid - path @fedora\n\
+             ID 258 gen 9 top level 5 parent_uuid - path @home\n",
+            &[(256, "@arch", "@arch"), (257, "@fedora", "@fedora")],
+            256,
+        )
+    };
+    let got = [
+        outcome(set_default("ID 5 (FS_TREE)\n")),
+        outcome(set_default(
+            "ID 258 gen 9 top level 5 path @snapshots/1/snapshot\n",
+        )),
+        outcome(two("ID 5 (FS_TREE)\n")),
+        outcome(two("ID 256 gen 9 top level 5 path @arch\n")),
+    ];
+    // The same two disks, each with the default at the top and moved.
+    assert_eq!(got, ["@", "@", "two_roots", "two_roots"]);
+}
+
+#[test]
+fn the_btrfs_root_is_the_one_the_boot_entries_name_else_refused_when_unclear() {
+    let outcome = |f: &Fake| {
+        let (c, v) = open(f, &opts(&["vda"], &[]));
+        match v.str_at(&["root", "subvol"]) {
+            Some(s) if c == 0 => s.to_string(),
+            _ => refusal(&v).0,
+        }
+    };
+    let rolled_back = || {
+        btrfs_roots(
+            "ID 5 (FS_TREE)\n",
+            "ID 256 gen 9 top level 5 parent_uuid - path @.broken\n\
+             ID 257 gen 9 top level 5 parent_uuid - path @home\n\
+             ID 258 gen 9 top level 5 parent_uuid 1-2 path @snapshots/1\n\
+             ID 259 gen 9 top level 5 parent_uuid 3-4 path @\n",
+            &[
+                (256, "@.broken", "@"),
+                (258, "@snapshots/1", "@"),
+                (259, "@", "@"),
+            ],
+            259,
+        )
+    };
+    // No kernel command line to read (a UKI's is in the EFI binary): the
+    // moved-aside root's fstab mounts / from @, which holds a root too.
+    let unread = rolled_back().content("/dev/vda1", &[("grub/grub.cfg", "")]);
+    let (_, v) = open(&unread, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "two_roots", "{}", v.pretty());
+    assert!(text.contains("@.broken") && text.contains("mounts / from @"), "{text}");
+    // A line whose root= is another filesystem boots another system.
+    let other = rolled_back().content(
+        "/dev/vda1",
+        &[(
+            "grub/grub.cfg",
+            "linux /vmlinuz root=UUID=FS1 rootflags=subvol=@\nlinux /vmlinuz root=UUID=BOOT rootflags=subvol=@snapshots/1\n",
+        )],
+    );
+    // The old root deleted after the rollback: only snapshots hold a root
+    // (no_root before), the boot entries name @.
+    let deleted = btrfs_roots(
+        "ID 5 (FS_TREE)\n",
+        "ID 257 gen 9 top level 5 parent_uuid - path @home\n\
+         ID 258 gen 9 top level 5 parent_uuid 1-2 path @snapshots/1\n\
+         ID 259 gen 9 top level 5 parent_uuid 3-4 path @\n",
+        &[(258, "@snapshots/1", "@"), (259, "@", "@")],
+        259,
+    );
+    // openSUSE with systemd-boot: an entry for each snapshot, / by the
+    // default subvolume (no subvol= in fstab), the first install's root
+    // not a snapshot.
+    let suse_fstab = "UUID=FS1 / btrfs defaults 0 0\nUUID=BOOT /boot ext4 defaults 1 2\n";
+    let suse = btrfs_roots(
+        "ID 260 gen 9 top level 256 path @/.snapshots/5/snapshot\n",
+        "ID 256 gen 9 top level 5 parent_uuid - path @\n\
+         ID 257 gen 9 top level 256 parent_uuid - path @/.snapshots/1/snapshot\n\
+         ID 260 gen 9 top level 256 parent_uuid 5-6 path @/.snapshots/5/snapshot\n",
+        &[
+            (257, "@/.snapshots/1/snapshot", "@/.snapshots/1/snapshot"),
+            (260, "@/.snapshots/5/snapshot", "@/.snapshots/5/snapshot"),
+        ],
+        260,
+    )
+    .content(
+        "/dev/vda2",
+        &[
+            ("@/.snapshots/1/snapshot/etc/fstab", suse_fstab),
+            ("@/.snapshots/5/snapshot/etc/fstab", suse_fstab),
+        ],
+    );
+    // The same with GRUB, which names no subvolume: the default boots.
+    let mut suse_grub = btrfs_roots(
+        "ID 260 gen 9 top level 256 path @/.snapshots/5/snapshot\n",
+        "ID 256 gen 9 top level 5 parent_uuid - path @\n\
+         ID 257 gen 9 top level 256 parent_uuid - path @/.snapshots/1/snapshot\n\
+         ID 260 gen 9 top level 256 parent_uuid 5-6 path @/.snapshots/5/snapshot\n",
+        &[(260, "@/.snapshots/5/snapshot", "x")],
+        260,
+    )
+    .content(
+        "/dev/vda2",
+        &[("@/.snapshots/5/snapshot/etc/fstab", suse_fstab)],
+    )
+    .content("/dev/vda1", &[("grub/grub.cfg", "linux /vmlinuz root=UUID=FS1 ro\n")]);
+    // A mount without subvol= gets the default.
+    let mut suse = suse;
+    for f in [&mut suse, &mut suse_grub] {
+        f.default_sub
+            .insert("/dev/vda2".into(), "@/.snapshots/5/snapshot".into());
+    }
+    assert_eq!(
+        [
+            outcome(&other),
+            outcome(&deleted),
+            outcome(&suse),
+            outcome(&suse_grub)
+        ],
+        ["@", "@", "@/.snapshots/5/snapshot", "@/.snapshots/5/snapshot"]
+    );
+}
+
+#[test]
+fn a_legacy_or_none_zfs_dataset_fstab_doesnt_name_isnt_passed_over_in_silence() {
+    // rpool/varlog, mountpoint=legacy, mounted at /var/log by a systemd
+    // var-log.mount unit and not by fstab; rpool/old, mountpoint=none.  Each
+    // must be mounted, stop the run or at least be named (stick-stacks.md
+    // section 1); load makes every dataset of the layout.
+    let f = zfs_fake("ONLINE").text(
+        &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\nrpool/varlog\ton\tlegacy\t-\tno\nrpool/old\ton\tnone\t-\tno\n"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    let doc = v.compact();
+    let unnamed: Vec<&str> = ["rpool/varlog", "rpool/old"]
+        .into_iter()
+        .filter(|ds| !doc.contains(ds))
+        .collect();
+    assert_eq!(unnamed, Vec::<&str>::new(), "exit {c}: {}", v.pretty());
+}
+
+#[test]
+fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
+    let f = zfs_fake("ONLINE")
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!(
+                "rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\n\
+                 rpool/home\ton\t{ALT}/home\tavailable\tno\nrpool/varlog\ton\tlegacy\t-\tno\nrpool/lxd\tnoauto\tlegacy\t-\tno\nrpool/empty\ton\tnone\t-\tno\n\
+                 rpool/locked\ton\tlegacy\tunavailable\tno\nrpool/bad\ton\tnone\t-\tno\nrpool/lf\ton\tlegacy\t-\tno\nrpool/gone\toff\tlegacy\t-\tno\n"
+            ),
+        )
+        .content(
+            "rpool/ROOT/void",
+            &[
+                ("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nrpool/lf /opt/lf zfs defaults 0 0\n"),
+                ("opt/lf/.k", ""),
+            ],
+        )
+        .content("rpool/varlog", &[("syslog", "")])
+        .content("rpool/lxd", &[("c1/rootfs/etc/hostname", "")])
+        .content("rpool/lf", &[("x", "")])
+        .words(&["mount", "-t", "zfs", "rpool/bad"], Out::fail(1, "cannot mount"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let un: Vec<(String, String)> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u.get_str("name").unwrap_or_default().to_string(),
+                u.get_str("why").unwrap_or_default().to_string(),
+            )
+        })
+        .filter(|u| u.0 != "rpool/ROOT/old")
+        .collect();
+    let names: Vec<&str> = un.iter().map(|u| u.0.as_str()).collect();
+    // The fstab line's is mounted; canmount=off is never mounted (the
+    // container datasets), as before.
+    assert_eq!(names, ["rpool/varlog", "rpool/lxd", "rpool/locked", "rpool/bad"], "{un:?}");
+    assert!(un[0].1.contains("mountpoint=legacy") && un[0].1.contains("holds files"), "{un:?}");
+    assert!(un[2].1.contains("key isn't loaded"), "{un:?}");
+    assert!(un[3].1.contains("mountpoint=none") && un[3].1.contains("won't mount"), "{un:?}");
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes.iter().any(|n| n.compact().contains("rpool/empty") && n.compact().contains("no files")),
+        "{}",
+        v.pretty()
+    );
+    assert!(f.called("mount -t zfs -o ro,zfsutil rpool/empty"));
+    assert!(f.called("mount -t zfs -o ro rpool/varlog"));
+    assert_eq!(
+        f.mounted(),
+        [
+            ALT.to_string(),
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home"),
+            format!("{ALT}/opt/lf")
+        ]
+    );
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// `zfs_fake` with /home an ext4 of its own (vda4) and, for rpool/home,
+/// rpool/media at /home/media.  LEFTOVER: the root's filesystem still has a
+/// home/media directory, under /home.
+fn zfs_media_under_home(leftover: bool) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+        .kid(n("/dev/vda3", "part", "zfs_member"))
+        .kid(n("/dev/vda4", "part", "ext4").uuid("HOME"))]);
+    let mut f = zfs_fake("ONLINE")
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/media\ton\t{ALT}/home/media\tavailable\tno\n"),
+        )
+        .content("rpool/ROOT/void", &[("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME /home ext4 defaults 0 2\n")])
+        .content("rpool/media", &[("film", "")])
+        .content("/dev/vda4", &[("media/.k", ""), ("m/x", "")]);
+    if leftover {
+        f = f.content("rpool/ROOT/void", &[("home/media/.k", "")]);
+    }
+    f.zfs_mp
+        .insert("rpool/media".into(), format!("{ALT}/home/media"));
+    let (argv, out) = lsblk_s("/dev/vda4", "/dev/vda");
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let f = f.text(&a, &out);
+    clean_ext(f, &["/dev/vda4"])
+}
+
+#[test]
+fn a_zfs_dataset_below_an_fstab_mount_point_isnt_hidden_under_it() {
+    let outcome = |leftover: bool| {
+        let f = zfs_media_under_home(leftover);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        let media = format!("{ALT}/home/media");
+        // A later mount at a parent hides what was mounted below it.
+        let m = f.mounted();
+        let seen = m.iter().position(|t| *t == media).is_some_and(|i| {
+            !m[i + 1..]
+                .iter()
+                .any(|t| media.starts_with(&format!("{t}/")))
+        });
+        (
+            if c == 0 {
+                "ok".to_string()
+            } else {
+                refusal(&v).0
+            },
+            seen,
+            m,
+        )
+    };
+    let (a, b) = (outcome(true), outcome(false));
+    assert_eq!(
+        [(a.0.as_str(), a.1), (b.0.as_str(), b.1)],
+        [("ok", true), ("ok", true)],
+        "(outcome, /home/media reachable), with and without the leftover directory; mounts in order: {:?} and {:?}",
+        a.2,
+        b.2
+    );
+}
+
+/// `zfs_fake` with /home an ext4 of its own (vda4) and rpool/media at
+/// /home/media (and, with CHILD, rpool/media/sub at /home/media/sub).
+/// EXT4_DIR: the ext4 has a media directory; ROOT_DIR: the root's
+/// filesystem has home/media under /home (zfs mount made it there when the
+/// dataset was mounted before the ext4).
+fn zfs_media_order(ext4_dir: bool, root_dir: bool, child: bool) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+        .kid(n("/dev/vda3", "part", "zfs_member"))
+        .kid(n("/dev/vda4", "part", "ext4").uuid("HOME"))]);
+    let mut rows = format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/media\ton\t{ALT}/home/media\tavailable\tno\n");
+    if child {
+        rows.push_str(&format!("rpool/media/sub\ton\t{ALT}/home/media/sub\tavailable\tno\n"));
+    }
+    let mut f = zfs_fake("ONLINE")
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(
+            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+            &rows,
+        )
+        .content("rpool/ROOT/void", &[("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME /home ext4 defaults 0 2\n")])
+        .content("rpool/media", &[("film", ""), ("sub/.k", "")])
+        .content("rpool/media/sub", &[("s", "")])
+        .content("/dev/vda4", &[("m/x", "")]);
+    if ext4_dir {
+        f = f.content("/dev/vda4", &[("media/.k", "")]);
+    }
+    if root_dir {
+        f = f.content("rpool/ROOT/void", &[("home/media/.k", "")]);
+    }
+    f.zfs_mp
+        .insert("rpool/media".into(), format!("{ALT}/home/media"));
+    f.zfs_mp
+        .insert("rpool/media/sub".into(), format!("{ALT}/home/media/sub"));
+    let (argv, out) = lsblk_s("/dev/vda4", "/dev/vda");
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let f = f.text(&a, &out);
+    clean_ext(f, &["/dev/vda4"])
+}
+
+/// Audit regression (open-4's fix): a dataset mounted before an ext4 at
+/// its parent, which has no directory for it, is hidden on the installed
+/// system.  It used to be opened (the dataset hidden); the path-order fix
+/// refused the whole open target_unsafe.  It is opened again, the dataset
+/// mounted first as there, with a note.
+#[test]
+fn a_dataset_the_fstab_parent_hides_is_mounted_first_with_a_note_not_refused() {
+    for child in [false, true] {
+        let f = zfs_media_order(false, true, child);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let mut want = vec![
+            ALT.to_string(),
+            format!("{ALT}/boot/efi"),
+            format!("{ALT}/home/media"),
+        ];
+        if child {
+            want.push(format!("{ALT}/home/media/sub"));
+        }
+        // /home last, over the dataset, as on the installed system (the
+        // fake's lookup goes by the longest mount point, not by order).
+        want.push(format!("{ALT}/home"));
+        assert_eq!(f.mounted(), want, "child {child}");
+        let doc: Vec<&str> = v
+            .get_arr("mounts")
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get_str("target"))
+            .collect();
+        assert_eq!(
+            doc,
+            want.iter()
+                .map(|t| t.strip_prefix(ALT).filter(|r| !r.is_empty()).unwrap_or("/"))
+                .collect::<Vec<_>>(),
+            "{}",
+            v.pretty()
+        );
+        let notes: Vec<String> = v
+            .get_arr("notes")
+            .unwrap()
+            .iter()
+            .map(Value::compact)
+            .filter(|n| n.contains("hidden"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{}", v.pretty());
+        assert!(
+            notes[0].contains("WARNING") && notes[0].contains("rpool/media's") && notes[0].contains("/home"),
+            "{notes:?}"
+        );
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// Neither the ext4 nor the root's filesystem has the dataset's
+/// directory: refused, as before the path-order fix.
+#[test]
+fn a_dataset_with_no_directory_anywhere_is_still_refused() {
+    let f = zfs_media_order(false, false, false);
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    assert_ne!(c, 0);
+    assert_eq!(refusal(&v).0, "target_unsafe", "{}", v.pretty());
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The ext4 has the dataset's directory (audit open-4): the dataset goes
+/// over it, and its child on it, with no note; neither is taken as hidden
+/// for the child's directory the ext4 hasn't.
+#[test]
+fn a_dataset_on_its_fstab_parent_and_its_child_arent_taken_as_hidden() {
+    for root_dir in [false, true] {
+        let f = zfs_media_order(true, root_dir, true);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(
+            f.mounted(),
+            [
+                ALT.to_string(),
+                format!("{ALT}/boot/efi"),
+                format!("{ALT}/home"),
+                format!("{ALT}/home/media"),
+                format!("{ALT}/home/media/sub"),
+            ]
+        );
+        assert!(f.lexists(&format!("{ALT}/home/media/film")));
+        assert!(
+            !v.get_arr("notes")
+                .unwrap()
+                .iter()
+                .any(|n| n.compact().contains("hidden")),
+            "{}",
+            v.pretty()
+        );
+    }
+}
+
+#[test]
+#[ignore = "open-5: the stick reads fstab's /dev/sdXN in its own numbering"]
+fn an_fstab_kernel_name_isnt_read_in_the_sticks_numbering_without_a_word() {
+    // The installed system calls disk A sda and disk B sdb; the stick's
+    // boot numbers them the other way round.
+    let disks = [
+        n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R")),
+        n("/dev/sda", "disk", "")
+            .set("serial", "DISK-B")
+            .kid(n("/dev/sda1", "part", "ext4").uuid("B")),
+        n("/dev/sdb", "disk", "")
+            .set("serial", "DISK-A")
+            .kid(n("/dev/sdb1", "part", "ext4").uuid("A")),
+    ];
+    let mut all =
+        vec![n("/dev/sdc", "disk", "").kid(
+            n("/dev/sdc1", "part", "iso9660").set("mountpoints", vec![Value::from("/cdrom")]),
+        )];
+    all.extend(disks.iter().cloned());
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&tree(&all)))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/sda", "/dev/sdb"]), Out::text(&tree(&disks)))
+        .content(
+            "/dev/vda1",
+            &[
+                ("etc/fstab", "UUID=R / ext4 defaults 0 1\n/dev/sda1 /srv/a ext4 defaults 0 2\n/dev/sdb1 /srv/b ext4 defaults 0 2\n"),
+                ("etc/os-release", "ID=debian\n"),
+                ("srv/a/.k", ""),
+                ("srv/b/.k", ""),
+            ],
+        )
+        // Where the installed system has each one.
+        .content("/dev/sdb1", &[("mounted-at", "/srv/a")])
+        .content("/dev/sda1", &[("mounted-at", "/srv/b")]);
+    for (d, k) in [
+        ("/dev/vda1", "/dev/vda"),
+        ("/dev/sda1", "/dev/sda"),
+        ("/dev/sdb1", "/dev/sdb"),
+    ] {
+        let (argv, out) = lsblk_s(d, k);
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    let f = clean_ext(f, &["/dev/vda1", "/dev/sda1", "/dev/sdb1"]);
+    let (c, v) = open(&f, &opts(&["vda", "sda", "sdb"], &[]));
+    let at_a = f.read(&format!("{ALT}/srv/a/mounted-at"));
+    let said = ["notes", "unmounted"].iter().any(|k| {
+        v.get_arr(k)
+            .is_some_and(|a| a.iter().any(|x| x.compact().contains("/dev/sda1")))
+    });
+    // Right, refused or at least said.
+    assert!(
+        c != 0 || said || at_a.as_deref() == Some("/srv/a"),
+        "exit {c}; /srv/a holds the filesystem the installed system has at {at_a:?}, and no note says its name was taken as the stick's: {}",
+        v.pretty()
+    );
 }

@@ -768,6 +768,38 @@ fn steamos_fresh_install() {
     assert_eq!(s(&v, &["boot", "packages", "grub"]), "2:2.12-holo1");
 }
 
+/// A file kept under /mnt on the running slot (on its var, no mount there):
+/// the backup's tree has the other slot's rootfs over that directory, so the
+/// file isn't backed up, and the dump must at least say so.
+#[test]
+#[ignore = "immutable-3: SteamOS files under /mnt are left out unsaid"]
+fn steamos_files_under_mnt_are_said() {
+    let st = Steam::default();
+    let (v, warnings) = steamos_dump_fakes(
+        st,
+        steamos_runner(st),
+        &[],
+        &[("/var/mnt/myscripts/backup.sh", "#!/bin/sh\n")],
+        &[],
+    );
+    // The tree's /var/mnt is the other slot's rootfs, not var's directory.
+    assert_eq!(s(source(&v, "/var/mnt"), &["device"]), "vda5");
+    let paths: Vec<(&str, Option<&str>)> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .map(|x| (s(x, &["path"]), x.get("from").and_then(Value::as_str)))
+        .collect();
+    let in_a_source = paths
+        .iter()
+        .any(|(_, f)| f.is_some_and(|f| f.starts_with("/var/mnt")));
+    let said = warnings
+        .iter()
+        .any(|w| w.contains("/var/mnt") || w.contains("/mnt/") || w.contains("myscripts"));
+    assert!(
+        in_a_source || said,
+        "/mnt/myscripts/backup.sh is in no backup source (path, from): {paths:?}; and no warning names it: {warnings:?}"
+    );
+}
+
 /// The other slot not cleanly unmounted (a hard power-off mid-update):
 /// rootfs-B's log tree is replayed into a throwaway snapshot, never into
 /// rootfs-B; var-B's journal needs recovery, but its journal is on another
@@ -1404,6 +1436,25 @@ fn steamos_load_plans() {
             assert!(!boot[*i].iter().any(|x| x == "--source"), "{:?}", boot[*i]);
             assert!(boot[*i].iter().any(|x| x == "--source-uuid"), "{:?}", boot[*i]);
         }
+        // A slot with no upper in the dump: the step says so, and isn't
+        // given pairs.
+        for x in SLOT {
+            let sl = arr(&v, &["boot", "steamos", "slots"])
+                .iter()
+                .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
+                .unwrap();
+            let absent = sl.get("etc_origins_upper_absent").is_some();
+            let c = b
+                .stage(Stage::Boot)
+                .iter()
+                .find(|c| has(&c.argv, &format!("SteamOS slot {x}'s /etc overlay")))
+                .unwrap();
+            let why = c.why.as_deref().unwrap();
+            assert_eq!(why.contains("had no /etc upper"), absent, "{x}: {why}");
+            assert!(!(absent && has(&c.argv, "--entries")), "{:?}", c.argv);
+            let told = c.argv.iter().any(|a| a == "--upper-absent");
+            assert_eq!(told, absent, "{:?}", c.argv);
+        }
 
         // --no-nvram.
         let nn = argvs(&plan(&v, &["--no-nvram"]), Stage::Boot);
@@ -1467,18 +1518,22 @@ fn steamos_etc_handles() {
                 .unwrap_or_else(|| panic!("{x}: {boot:?}"));
             assert_eq!(a[1], "ovl-origin");
             let n = a.len();
-            assert_eq!(
-                a[2..n - 2],
-                [
-                    "--what".to_string(),
-                    format!("SteamOS slot {x}'s /etc overlay"),
-                    "--source".into(),
-                    h[i].into(),
-                    "--source-uuid".into(),
-                    st.fsid(i).into()
-                ],
-                "{a:?}"
-            );
+            let mut want = vec![
+                "--what".to_string(),
+                format!("SteamOS slot {x}'s /etc overlay"),
+                "--source".into(),
+                h[i].into(),
+                "--source-uuid".into(),
+                st.fsid(i).into(),
+            ];
+            // A slot the dump saw no upper in (it never booted): told so.
+            let sl = slots
+                .iter()
+                .find(|v| v.get("slot").and_then(Value::as_str) == Some(x));
+            if sl.unwrap().get("etc_origins_upper_absent").is_some() {
+                want.push("--upper-absent".into());
+            }
+            assert_eq!(a[2..n - 2], want, "{a:?}");
             assert_eq!(a[n - 2], format!("{var}/lib/overlays/etc/upper"));
             assert_eq!(a[n - 1], format!("{root}/etc"));
         }
@@ -1926,6 +1981,21 @@ fn steamos_load_beyond_the_eight() {
             && has(&b.problems, "dump again with --only-disk vda"),
         "{:?}",
         b.problems
+    );
+    // Coded, with the disks --leave-out-disk takes (bko-rescue's offer).
+    let coded: Vec<_> = b
+        .coded_problems()
+        .0
+        .into_iter()
+        .filter(|p| p.code == crate::load::codes::ProblemCode::DiskNotInBackup)
+        .collect();
+    assert!(
+        coded.len() == 1
+            && coded[0].text.starts_with("SteamOS: the dump has mmcblk0 (")
+            && coded[0].field("disks") == Some(&Value::Arr(vec!["mmcblk0".into()]))
+            && coded[0].field("system") == Some(&Value::Arr(vec!["vda".into()]))
+            && coded[0].str_field("os") == Some("SteamOS"),
+        "{coded:?}"
     );
     // A partition of the user's on the system's disk: made anew, empty.
     let extra = |ty: &str| {

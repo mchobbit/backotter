@@ -615,7 +615,12 @@ stacked disks keeps): five `--glob` arguments, or one more line of the glob
 file; re-blessed 2026-12-10 for that alone.  Since E4 (2026-12-10) the
 snapper roots' plans (leap16, microos, tumbleweed) let the mount-point
 directories their alias shows bare through again: `**` first in the glob
-file, then those paths after the aliases' exclusions.  At boot they regenerate nothing: the check of modeenv against
+file, then those paths after the aliases' exclusions.  Since
+stick-backup.md B6 (approved 2026-12-10, built 2026-12-14) a plan whose
+layout has no raw volumes also leaves out `/.bko-holt/**`, before
+`/.bko-holt` (a glob leaves out only the path it names): six `--glob`
+arguments, or one more line of the glob file; the plans changed only so,
+by that one glob.  At boot they regenerate nothing: the check of modeenv against
 the restored trees, `bko-holt snapcore-boot-areas`, the log and the atimes;
 no grub-install, update-grub, chroot or NVRAM entry.  The kept headers' key
 files and header files are the golden plans' own (common/mod.rs, "The
@@ -794,8 +799,13 @@ and inode the same before and after; their provenance.tsv written by hand,
 generation `-`).  They are the first with `boot.sysupdate` and with raw
 partitions in `storage.backup_sources` (`/.bko-holt/rawpart/UUID.img`, not
 mounts: golden_plans.rs checks that the restore stage writes each back).
-They are not HoltTest2 sources until GN7's HoltTest1 PASS (gnome-os.md,
-"What GN8 built"), so golden_plans.rs notes them until they are.  Their
+On 2026-12-12 they became HoltTest2 sources (gnome-os.md, "What
+registration did"), and their dumps were replaced by GN7's HoltTest1 PASS
+runs' source dumps: gnomeos51 from run `gn7b` on chopin, gnomeos51-tpm from
+`gn7e` on chopin (PASS, the bko-holt 0.2.6 built from 472ebb56's holt/,
+the images the same as the runs recorded; `collect-dumps.sh --sources`,
+generation `-`).  Their plans changed only in the header's dump time
+(plan.json also in the ESP's `used_bytes`).  Their
 golden plans make the GPT exact with the empty slot's entry kept, write the
 four slot partitions back from the snapshot's images with `bko-holt
 raw-write`, mount the btrfs top level at / (on gnomeos51-tpm, the header
@@ -803,6 +813,69 @@ put back with `luksHeaderRestore` and opened as `root` with `--key-file`)
 and the ESP at /boot, and at boot run `bko-holt gnomeos-check` and make the
 `org.gnome.os` NVRAM entry for `\EFI\org.gnome.os\shimx64.efi`: no chroot,
 no bootctl, no initramfs.
+pearos2611 (`make-pearos.sh`: pearOS NiceC0re 2026.11, Arch-based, as its
+Calamares installs it, replayed; UEFI without Secure Boot, GPT with a FAT32
+ESP at /boot/efi and a LUKS1 root holding ext4, mkinitcpio's `encrypt` hook
+with `/crypto_keyfile.bin` in `FILES=`, GRUB in EFI/pearOS_NiceC0re opening
+the volume itself; docs/design/pearos.md), built on Chopin and published on
+2026-12-12, was added the same day (os/pearos) from its first HoltTest1 run
+`pear1` on cinqcent, PASS, dumped by the promoted holt-bin's bko-holt 0.2.6
+(25848b09, with `boot.initramfs.encrypt_key`), the image the same as the
+run recorded (generation `-`).  Its golden plan makes LUKS1 again with the
+source's cipher, key size and digest iterations (`luks1-digest`), asks for
+the new passphrase for the keyslot GRUB reads, and at boot adds the
+restored `/crypto_keyfile.bin` as a keyslot with the temporary key, then
+runs `mkinitcpio -P`, `grub-install --bootloader-id=pearOS_NiceC0re
+--no-nvram` and `grub-mkconfig`, and makes the `pearOS_NiceC0re` NVRAM
+entry.
+kdelinux (`make-kdelinux.sh`: KDE Linux by testvm/kdelinux/install.sh from
+the rescue stick, two versions, 202611240254 and 202611270255 by sysupdate;
+UEFI, systemd-boot with a Type #2 UKI a version, the ESP at @system/boot by
+gpt-auto, the btrfs top level holding @system, etc.mstack.v and an erofs
+image file a version, simple quotas; docs/design/kde-linux.md) was added on
+2026-12-12 from its HoltTest1 run `k7f` on cinqcent, PASS, dumped by the
+bko-holt 0.2.6 that run used (holt-bin 0b642f729731), collected with
+`--hosts chopin,cinqcent --sources` (the newest PASS of `k7e` and `k7f`).  Its
+golden plan makes the btrfs with `-O ...,squota,...`, the subvolumes in path
+order (a placeholder for the source's ID 262, @system/.etc.EPOCH's, deleted
+before quotas are on; the restore makes that snapshot), restores the image
+files, UKIs, loader.conf and /etc layers as they were, and makes the two
+systemd-boot NVRAM entries: no chroot, no bootctl install, no initramfs.
+steamos3 (`make-steamos.sh`: SteamOS from Valve's recovery image by its own
+installer, 3.8.14 in slot A and the update to 3.9.5 in slot B, which is
+booted; UEFI without Secure Boot, an NVMe disk with esp, efi-A and efi-B
+(FAT), rootfs-A and rootfs-B (read-only btrfs), var-A and var-B, home; steamcl
+choosing the slot; /etc an overlay on /var; docs/design/steamos.md) was added
+on 2026-12-14 from its HoltTest1 run `s7b` on chopin, PASS, dumped by the
+bko-holt 0.2.6 that run used. The guest is only on Chopin and Cinqcent and
+never in the vm-store (Valve's EULA, Decision 13 there): collect its dump from
+one of those two. The dump has the installer's filesystem labels (both efi
+partitions `efi`, both var partitions `var`, FAT32); the system image's own
+(`efi-A` and `efi-B`, FAT16) are in no dump: `steamos_load_plans`
+(holt/src/scenarios/steamos.rs) plans them from a made-up one. Its golden plan
+makes the eight partitions with their own names, types and PARTUUIDs, mounts
+both slots where `storage.backup_sources` has them (golden_plans.rs checks
+that the two agree), restores the boot chain as it was, checks the partsets,
+boot records and each slot's GRUB against the new GPT, puts the /etc overlays'
+origins back, makes the `SteamOS` NVRAM entry for steamcl.efi and, last, makes
+both rootfs read-only again: no chroot, no mkinitcpio, no grub-install.
+deepin25 (deepin 25's deepin-immutable, ostree-based, as deepin's installer
+makes it with full-disk encryption; UEFI on an NVMe disk, GPT with a FAT32
+ESP at /boot/efi, an ext4 /boot, and a LUKS2 volume holding LVM with Roota
+at / and _dde_data at /persistent, both ext4; docs/design/deepin.md) was
+added on 2026-12-15 from its first HoltTest2 PASS, `t2h-20261215T0027-33f7`
+on cinqcent, dumped by bko-holt 0.2.6 with the source's LUKS2 header kept,
+the image the same as the run recorded (generation `-`).  Like steamos3's
+(step 3 below), its binary data held a disk serial: OVMF's NVMe boot entry
+(`boot.efi.entries[1]`, "UEFI QEMU NVMe Ctrl SERIAL 1") carries it in the
+UTF-16 description inside `load_option_hex`.  It is the first dump whose
+serial redact.rs replaces there itself, with a stand-in of the same length
+(9897f63a), where steamos3's was left to corpus_build's step 3; the parsed
+description takes the usual `SERIAL1`.  Its golden plan puts the source's LUKS2 header
+back with `luksHeaderRestore` (no luksFormat), restores the VG with
+`vgcfgrestore`, restores /boot, the ESP, the deployments and their layers
+verbatim, and makes the `deepin` NVRAM entry for `\EFI\deepin\shimx64.efi`:
+no chroot, no update-initramfs, no update-grub, no grub-install.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -839,7 +912,15 @@ raw dumps are), for each dump:
    `os.kernel_version` or `os.kernel_release` (which redact.rs leaves as
    they are) that is a hostname redact.rs replaced becomes that hostname's
    pseudonym (dragonfly6's build signature, debian13's release tag).
-   index.tsv's `scrubbed` counts both.
+   A disk's serial in a `load_option_hex` becomes its pseudonym too, at the
+   same length (steamos3's: OVMF's own entry for an NVMe disk holds the
+   serial in UTF-16, and redact.rs replaced it in `description` only).
+   Since 9897f63a redact.rs gives it a stand-in of its own length itself
+   (deepin25's), so this backstop finds nothing in a build with that
+   redact.rs: steamos3's src.json, built before it, has step 3's form
+   (the pseudonym filled with `_`), and a build of its raw dump today
+   would have redact.rs's (filled with `x`).
+   index.tsv's `scrubbed` counts all three.
 4. Third-party boot code (FreeBSD's and NetBSD's boot blocks, illumos's and
    Sculpt's ESP images, MBR boot code) is replaced by a fixed filler of the
    same length (the bytes `bko-holt corpus: boot code left out, see
@@ -1133,6 +1214,34 @@ of one kind: sysupdate's match patterns (`gnomeos_@v` with an `.efi` suffix and 
 taken for e-mail addresses; leakscan.py and corpus_build's step 3 now
 leave a match pattern whose every `@` is a sysupdate specifier alone, at
 that JSON path only (`boot.sysupdate.transfers[].{source,target}.match_pattern[]`).
+Their GN7 PASS dumps (2026-12-12) were collected and built twice the same
+way, from a private directory on cinqcent (/bkoscratch/linux-og-gnreg, the
+warm holt build at /bkoscratch/holt-warm/linux-og-gnreg): chopin with 140
+of its 145 strings, cinqcent with 142 of its 147 and the raw dumps'
+identifiers, copland with 127 of its 132, cage and czerny with 129 of
+their 134, choubox with 108 of its 112, Bigfoot with the git e-mail, 0
+findings (their plans scanned too), and the recovery-key check on cinqcent
+again: none; the same sha256 from both builds (src.json `f2d2618f...` and
+`b313bbfa...`, the rows' index.tsv `f8dc35b5...`).
+So did kdelinux (2026-12-12), collected and built twice from a private
+directory on Bigfoot (the linux-og controller, a farm host: the raw dump
+never left the farm, and was deleted after the build): Bigfoot with 32 of its
+39 strings and the raw dump's identifiers, and with the git e-mail, 0
+findings (its plans scanned too); the same sha256 from both builds (src.json
+`b29ceb3e...`, the row's index.tsv `5200f9f1...`).  The other hosts' strings
+(collect-dumps.sh --scan on chopin, cinqcent and the small hosts) were not
+scanned: that session ran nothing on the farm.  Its plan.json was blessed on
+aarch64 and its `here.arch` set back to `x86_64` by hand, as every other
+plan.json has it (plan_json.rs's check passes only on x86_64 hosts).
+So did steamos3 (2026-12-14), collected and built twice in a private
+directory on cinqcent (/bkoscratch/linux-og-steamos-s8, deleted after the
+build): chopin with 143 of its 148 strings, cinqcent with 143 of its 148 and
+the raw dump's identifiers, copland with 127 of its 132, cage and czerny with
+129 of their 134, clementi with 131 of its 136, Bigfoot (the controller) with
+the git e-mail, 0 findings (its plans scanned too); the same sha256 from both
+builds (src.json `6a00dcc8...`, index.tsv `66cf828e...`).  Its first build
+had 1 finding, the disk's serial in UTF-16 in a `load_option_hex`: step 3
+replaces it since.
 
 So did tinyhat64 (2026-12-08; Tiny Hat 1.0.9, docs/design/tinyhat.md TH7),
 collected from HoltTest1 run `th9reg` on chopin (PASS, bko-holt 0.2.6, the
@@ -1149,6 +1258,20 @@ Tiny Hat arm checks).  Its golden plan has `+bigger` (1 GiB, as every
 `/ mounted` invariant (holt/tests/common/invariants.rs) knows Tiny Hat: no
 `/` of its own, THDATA at /persist, TINYHAT at /run/tinyhat/boot, the ESP at
 /run/tinyhat/esp.
+
+So did deepin25 (2026-12-15), collected and built twice from a private
+directory on cinqcent (~/backotter-work/deepin-corpus, mode 0700, the holt
+build in its RAM disk, all deleted after the build): chopin with 144 of its
+149 strings, cinqcent with 143 of its 148 and the raw dump's identifiers,
+copland with 127 of its 132, cage and czerny with 129 of their 134,
+clementi with 131 of its 136, the Mac with the git e-mail, 0 findings (its
+plans scanned on the Mac too); the same sha256 from both builds (src.json
+`f50ab926...`, index.tsv `3fbf4ecc...`), 29 identifiers, a plan of 256
+lines, check_plan ok, nothing scrubbed or filled.  Its first collection, on
+2026-12-15 before 9897f63a, failed the scan on cinqcent only: the serial
+in `load_option_hex` (above).  `golden_plans` report: only deepin25
+differs (new), no invariant broken; plan.txt and plan.json blessed on
+cinqcent, no other guest's files changed.
 
 ## The golden plans
 

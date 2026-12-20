@@ -1,0 +1,12 @@
+{
+ "kind": "patch",
+ "harness": "S4a",
+ "target": "dump.damaged-stack",
+ "budget_slot_min": 60,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "mdadm",
+  "path": "md.raid_disks"
+ },
+ "note": "probe::md's v1 superblock reports raid_disks one short; the guest's own md0/md1 (1.2) and the scratch arrays show it"
+}

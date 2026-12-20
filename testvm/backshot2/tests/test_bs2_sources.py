@@ -22,23 +22,40 @@ class Table(unittest.TestCase):
         for g in TF.EXPECTED:
             if g in K.guests():
                 self.assertIn(g, t, g)
-                self.assertIn(t[g].status, (S.BUILT, S.SKIPPED), g)
+                self.assertIn(t[g].status, (S.BUILT, S.SKIPPED, S.TIER0), g)
                 if not t[g].built:
                     self.assertTrue(t[g].piece and t[g].why, t[g])
 
     def test_a3_from_the_dumps(self):
-        for g in A3:
+        # Built since 2026-12-17: ht1.sh and ht1-bs2.sh take every dumped disk.
+        for g in A3 + ["guix15-zfs", "truenas25", "ubuntu24", "void-zbm", "void-zbm-enc"]:
             c = S.classify(g)
-            self.assertEqual((c.status, c.piece), (S.SKIPPED, "A3"), c)
+            self.assertEqual((c.status, c.piece), (S.BUILT, None), c)
+            self.assertIn(g, S.built())
         self.assertIn("ZFS", S.classify("ubuntu26-zfs").why)
         self.assertIn("md", S.classify("fedora44-raid").why)
         self.assertIn("2 disks", S.classify("proxmox9-mirror").why)
         self.assertIn("ZFS", S.classify("ubuntu24").why)   # (its root is a pool)
+        self.assertIn("one disk, Linux", S.classify("debian13").why)
 
-    def test_non_linux_take_their_planned_piece(self):
+    def test_non_linux_run_tier_0_only(self):
         for g, piece in TF.PLANNED_GUESTS.items():
             if g in K.guests():
-                self.assertEqual((S.classify(g).status, S.classify(g).piece), (S.SKIPPED, piece), g)
+                c = S.classify(g)
+                self.assertEqual((c.status, c.piece), (S.TIER0, piece), g)
+                self.assertTrue(c.tier0 and not c.built, g)
+                self.assertIn(g, S.tier0_only())
+                self.assertNotIn(g, S.skipped())
+                self.assertIn("tier 0 only; tiers 1 and 2 skipped", c.phrase())
+        self.assertIn("ht1-bsd.sh", S.classify("freebsd15").why)
+        self.assertIn("bs2-offline.sh takes Sculpt OS only", S.classify("redox").why)
+        self.assertEqual(set(S.tier0_only()) & set(S.built()), set())
+        self.assertTrue(S.corpus_gen("freebsd15").startswith("corpus:"))
+        self.assertEqual(len(S.corpus_gen("freebsd15")), len("corpus:") + 16)
+        self.assertIsNone(S.corpus_gen("nosuch"))
+        c = S.classify("freebsd15-geli-ufs")   # (load wants its GELI passphrase: EXCLUDE)
+        self.assertEqual((c.status, c.piece), (S.SKIPPED, "A4"))
+        self.assertIn("--key-file", c.why)
 
     def test_the_rest_skipped_with_a_lane(self):
         c = S.classify("guix15-luks")
@@ -47,18 +64,21 @@ class Table(unittest.TestCase):
         c = S.classify("guix15-lvm")                                     # LVM on LUKS1 (2026-12-02)
         self.assertEqual((c.status, c.piece), (S.SKIPPED, "later"))
         self.assertIn("LUKS1", c.why)
-        self.assertEqual(S.classify("guix15-zfs").piece, "A3")           # its /home and /data pool
+        self.assertTrue(S.classify("guix15-zfs").built)                  # its /home and /data pool (A3)
         self.assertEqual(S.classify("uc24-fde").piece, "later")          # not a HoltTest2 source
         self.assertEqual(S.classify("bs1-ubuntu2610-zfsenc").piece, "A8")   # the Thinkpad's
         self.assertIsNone(S.classify("debian13-arm64").piece)
         self.assertNotIn("debian13-arm64", S.table())
         self.assertNotIn("arm64-grub-shim", S.table())                    # (an aarch64 fixture)
         self.assertIsNone(S.classify("nosuch").piece)
-        self.assertIn("skipped (A3)", S.classify("cachyos-zfs").phrase())
-        # Only debian13-hostile, guix15-luks and guix15-lvm are LUKS1 among the corpus's LUKS sources:
-        # the rest are LUKS2.
+        self.assertEqual(S.classify("cachyos-zfs").phrase(), "cachyos-zfs: built")
+        # Only debian13-hostile, guix15-luks, guix15-lvm and pearos2611 (GRUB cryptodisk) are LUKS1 among
+        # the corpus's LUKS sources: the rest are LUKS2.
         l1 = [g for g in S.candidates() if any(v != "2" for v in S.luks_versions(S.dump(g)).values())]
-        self.assertEqual(l1, ["debian13-hostile", "guix15-luks", "guix15-lvm"])
+        self.assertEqual(l1, ["debian13-hostile", "guix15-luks", "guix15-lvm", "pearos2611"])
+        c = S.classify("pearos2611")
+        self.assertEqual((c.status, c.piece), (S.SKIPPED, "later"))
+        self.assertIn("LUKS1", c.why)
         c = S.classify("debian13-hostile")                               # (OtterGrind1 r4 C-GUESTS)
         self.assertEqual((c.status, c.piece), (S.SKIPPED, "later"))
         self.assertIn("LUKS1", c.why)
@@ -75,8 +95,8 @@ class Table(unittest.TestCase):
         for g in b:
             if g not in S.ALPINE_SOURCES:
                 d = S.dump(g)
-                self.assertIsNone(S.multi(d), g)
-                self.assertEqual(len(dumpx.disks(d)), 1, g)
+                self.assertEqual(S.multi(d) is None, len(dumpx.disks(d)) == 1 and g not in A3 + ["guix15-zfs", "truenas25",
+                                 "ubuntu24", "void-zbm", "void-zbm-enc", "proxmox9"], g)
         self.assertGreaterEqual(len(b), 45)
         self.assertEqual(set(S.others()) & set(S.ALPINE_SOURCES + S.GUIX_SOURCES), set())
         self.assertEqual(list(S.others()), sorted(S.others()))

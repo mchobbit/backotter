@@ -775,8 +775,8 @@ the same bytes as g3's second restore used). `--reserve 14 4`; peaks 12.7 and
 Records: `chopin:/bkoscratch/holttest1d/ll1-{old,new}/linuxlite82/`
 (`report.txt`, `logs/fsmeta-compare.txt`, `logs/fsjudge.txt`,
 `logs/judge.txt`, `dumps/`); ledger rows chopin-20261220T075827Z-83c44a90
-(old) and chopin-20261220T080942Z-f7ac7e66 (new). Awaiting the user's
-approval.
+(old) and chopin-20261220T080942Z-f7ac7e66 (new). **Approved by the user
+2026-12-20.** The key-slot difference is not part of that approval.
 
 ### The key file's key slot (found 2026-12-20; not fixed)
 
@@ -1099,8 +1099,8 @@ on, nothing written on the target beyond the images (the unpacked images
 go in its /tmp, whose times are put back), no key used. A remade
 image set without the line is a warning in restore.log. Systems whose
 images had no such line, and other generators, run the command as
-before. The user approved this restore-output change (2026-12-19); the
-next g3 run is its fsmeta/judge comparison.
+before. The user approved this restore-output change (2026-12-19), and its
+fsmeta/judge comparison (below) on 2026-12-20.
 
 ### The second restore: PASS (2026-12-20)
 

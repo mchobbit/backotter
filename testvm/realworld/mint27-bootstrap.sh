@@ -65,7 +65,9 @@
 # "Ubuntu" in 50_linuxmint.cfg), memtest86+ purged, update-grub, grub-mkconfig
 # twice, adjust-grub-title until a "Linux Mint" entry shows; update-initramfs
 # -t -u -k all, the live hook removed, update-initramfs -u -k all again,
-# adjust-grub-title, the initrd's sha1sum; dpkg --configure -a, autoremove;
+# adjust-grub-title, the initrd's sha1sum (it fails on Mint 27, which has no
+# /var/lib/initramfs-tools; the installer ignores that, and so does this);
+# dpkg --configure -a, autoremove;
 # the logs in /var/log/installer.  Before that, in start_installation: the
 # live packages (casper/filesystem.manifest-remove, less the en_US language
 # packs and what they need, by the installer's own keep_language_packages)
@@ -373,13 +375,40 @@ host_swaps_off() {
         echo "the rescue's swap $s is off until the end (priority $prio$([[ $u == - ]] || echo ", $u"))"
     done < <(tail -n +2 "$1")
 }
+# swap_unit_start UNIT: systemctl start UNIT.  If that fails (once, on a
+# rehearsal: "A dependency job for dev-zram0.swap failed"), a few lines on
+# why to stderr (systemctl status of UNIT and the services it Requires= or
+# BindsTo=, such as systemd-zram-setup@zram0.service, and the journal's last
+# lines on zram or UNIT), then up to 3 more tries, each after udevadm settle
+# and reset-failed of UNIT and those services.
+swap_unit_start() {
+    local u=$1 deps try
+    systemctl start "$u" && return 0
+    deps=$(systemctl show --property=Requires --property=BindsTo --value "$u" 2>/dev/null |
+        tr ' ' '\n' | grep -E '^[^[:space:]]+\.service$' | sort -u | tr '\n' ' ') || deps=
+    {
+        echo "couldn't start $u; what systemd says:"
+        # shellcheck disable=SC2086
+        systemctl status --no-pager --full --lines=4 "$u" $deps 2>&1 | head -n 30
+        echo "the journal's last lines on zram or $u:"
+        journalctl -b --no-pager -n 300 2>/dev/null | grep -iF -e zram -e "$u" | tail -n 8
+    } | sed 's/^/    /' >&2 || true
+    for try in 2 3 4; do
+        if command -v udevadm >/dev/null; then udevadm settle --timeout=10 || true; fi
+        # shellcheck disable=SC2086
+        systemctl reset-failed "$u" $deps 2>/dev/null || true
+        sleep 2
+        if systemctl start "$u"; then echo "started $u on try $try" >&2; return 0; fi
+    done
+    return 1
+}
 # host_swaps_back: the rescue's own swaps on again, as they were.  Only
 # warns: the install itself is done.
 host_swaps_back() {
     local r s prio u now
     for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
         read -r s prio u <<<"$r"
-        if [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
+        if [[ $u != - ]]; then swap_unit_start "$u" || echo "couldn't start $u ($s) again" >&2
         elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
         else swapon "$s" || echo "couldn't turn $s on again" >&2
         fi
@@ -791,7 +820,9 @@ in_sh "rm -f /usr/share/initramfs-tools/hooks/live"
 real_ui=$(chroot "$T" /bin/sh -c 'dpkg-divert --truename /usr/sbin/update-initramfs' 2>/dev/null || true)
 in_sh "${real_ui:-/usr/sbin/update-initramfs} -u -k all" || die "update-initramfs -u -k all failed"
 in_sh /usr/share/ubuntu-system-adjustments/systemd/adjust-grub-title || echo "adjust-grub-title exited $? (the installer goes on)"
-in_sh "/usr/bin/sha1sum /boot/initrd.img-$kver > /var/lib/initramfs-tools/$kver" || die "the initrd's sha1sum couldn't be written"
+# installer.py runs this through os.system() and ignores what it returns; on
+# Mint 27 it fails (initramfs-tools 0.151ubuntu1 has no /var/lib/initramfs-tools).
+in_sh "/usr/bin/sha1sum /boot/initrd.img-$kver > /var/lib/initramfs-tools/$kver" || echo "the initrd's sha1sum exited $? (the installer goes on)"
 [[ -s $T/boot/initrd.img-$kver ]] || die "no /boot/initrd.img-$kver"
 initrd_tab=$(in_root sh -c 'd=$(mktemp -d /tmp/bko-initrd.XXXXXX) && unmkinitramfs "$1" "$d" &&
     find "$d" -path "*/cryptroot/crypttab" -exec cat {} +; rc=$?; rm -rf "$d"; exit $rc' sh "/boot/initrd.img-$kver")

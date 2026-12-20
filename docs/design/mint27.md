@@ -206,6 +206,10 @@ machine:
 13. **Cleanup.** A sha1sum file, `dpkg --configure -a`, the cdrom line
     removed from the apt sources, `apt-get autoremove`, and the logs moved to
     `/var/log/installer`. Then it unmounts. The LUKS mapping is left open.
+    On Mint 27 the sha1sum write (`sha1sum /boot/initrd.img-KVER >
+    /var/lib/initramfs-tools/KVER`) fails: initramfs-tools 0.151ubuntu1 has
+    no `/var/lib/initramfs-tools`. The installer runs it through
+    `os.system()` and ignores the failure; the bootstrap notes it and goes on.
 
 On a machine with an en_US locale and no Broadcom or NVIDIA hardware, no step
 needs the network.

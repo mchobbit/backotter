@@ -282,6 +282,68 @@ class Order(unittest.TestCase):
     def test_host_swaps_off_before_the_initramfs(self):
         self.assertLess(TEXT.index('host_swaps_off "$PROC_SWAPS"'), TEXT.index('"/usr/sbin/update-initramfs -t -u -k all"'))
 
+    def test_initrd_sha1sum_does_not_die(self):
+        # installer.py ignores it (os.system); on Mint 27 it fails: no /var/lib/initramfs-tools.
+        line = next(ln for ln in TEXT.splitlines() if ln.startswith('in_sh "/usr/bin/sha1sum /boot/initrd.img-$kver'))
+        self.assertNotIn("die ", line)
+        self.assertIn("(the installer goes on)", line)
+        self.assertNotIn("mkdir", TEXT[TEXT.index("adjust-grub-title exited"):TEXT.index(line)])
+
+
+class SwapBack(unittest.TestCase):
+    """swap_unit_start and host_swaps_back with a fake systemctl."""
+
+    def run_back(self, fails):
+        with tempfile.TemporaryDirectory() as d:
+            swaps = Path(d) / "swaps"
+            swaps.write_text("Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n")
+            stubs = f"""
+LOG={d}/log; N={d}/n; echo 0 >"$N"
+systemctl() {{
+    echo "systemctl $*" >>"$LOG"
+    case $1 in
+    start) n=$(( $(cat "$N") + 1 )); echo $n >"$N"; (( n > {fails} )) && return 0
+           echo "A dependency job for $2 failed." >&2; return 1 ;;
+    show) printf '%s\n' "systemd-zram-setup@zram0.service system.slice" "dev-zram0.device"; return 0 ;;
+    status) echo "x $5 - failed"; return 3 ;;
+    *) return 0 ;;
+    esac
+}}
+udevadm() {{ echo "udevadm $*" >>"$LOG"; }}
+journalctl() {{ printf '%s\n' "systemd[1]: zram setup failed" "kernel: unrelated"; }}
+sleep() {{ :; }}
+"""
+            r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + stubs + function("swap_unit_start") + function("host_swaps_back")
+                                + f"PROC_SWAPS={swaps}\nHOST_SWAPS=('/dev/zram0 100 dev-zram0.swap')\nhost_swaps_back\n"
+                                + "cat \"$LOG\""], capture_output=True, text=True)
+            return r
+
+    def test_first_try(self):
+        r = self.run_back(0)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(r.stdout, "systemctl start dev-zram0.swap\n")
+
+    def test_retries_after_settle_and_reset_failed(self):
+        r = self.run_back(2)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("couldn't start dev-zram0.swap; what systemd says:", r.stderr)
+        self.assertIn("    x dev-zram0.swap - failed", r.stderr)
+        self.assertIn("    systemd[1]: zram setup failed", r.stderr)
+        self.assertNotIn("unrelated", r.stderr)
+        self.assertIn("started dev-zram0.swap on try 3", r.stderr)
+        self.assertNotIn("couldn't start dev-zram0.swap (/dev/zram0) again", r.stderr)
+        self.assertIn("systemctl status --no-pager --full --lines=4 dev-zram0.swap systemd-zram-setup@zram0.service\n", r.stdout)
+        self.assertIn("systemctl reset-failed dev-zram0.swap systemd-zram-setup@zram0.service\n", r.stdout)
+        self.assertIn("udevadm settle --timeout=10\n", r.stdout)
+        self.assertEqual(r.stdout.count("systemctl start "), 3)
+
+    def test_gives_up_warning_only(self):
+        r = self.run_back(99)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("systemctl start "), 4)
+        self.assertIn("couldn't start dev-zram0.swap (/dev/zram0) again", r.stderr)
+
 
 class Rehearsal(unittest.TestCase):
     def test_stages_what_backshot1_stage_does(self):

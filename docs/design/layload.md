@@ -234,15 +234,25 @@ the table:
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
   partitions at their recorded sectors, types and boot flags.
-- Hybrid MBRs are not recreated.  sfdisk writes a plain protective MBR (one
-  0xEE entry), and only its active byte and disk signature are put back from
-  `protective_mbr`; the hybrid's other entries are lost, so what reads only
-  the MBR (BIOS-booted Windows on GPT, Boot Camp, some boot ROMs) won't find
-  them.  The plan says so in a WARNING note (load/biosboot.rs,
-  `hybrid_mbr_note`: the entries by GPT partition, type and active flag, and
-  how to make them again with gdisk), and dump warns of it too.  (The
-  write-table path for the other systems, load/writetable.rs, does write the
-  entries.)
+- Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
+  fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot
+  1); after it, the partition stage writes the source's four entries over
+  it (load/biosboot.rs, `hybrid_mbr`; the bytes from
+  `writetable::pmbr_area`): each in its slot (`number`), with its type,
+  active flag, start, length and CHS bytes (dump's `chs_start` and
+  `chs_end`; computed as fdisk does for a dump without them).  The MBR's
+  boot code area is left as before, and so is the disk signature, put back
+  on its own.  On a bigger target an 0xEE entry that reached the source's
+  end reaches the target's (its CHS end too, unless both are past CHS's
+  reach); one that covered less (gdisk's hybrids) stays as it was.  A
+  plain protective MBR (one 0xEE entry in slot 1) gets only its active
+  byte, as before.  `--fit-largest` moves each hybrid entry with the
+  partition it names exactly, and refuses the fit when an entry covers
+  bytes the fit moves or cuts without naming one partition, or would pass
+  32 bits.  What isn't written back, and is said in a WARNING (plan and
+  dump): an extended entry and its logical partitions in that MBR, whose
+  EBRs load doesn't make.  The write-table path for the other systems,
+  load/writetable.rs, writes the same entries.
 
 Partitions keep their exact sectors, so alignment and every offset recorded
 inside them stay valid.  The BIOS boot partition and the gap after the MBR

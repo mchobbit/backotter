@@ -23,6 +23,10 @@ pub struct MbrPart {
     pub start: u64,
     pub sectors: u64,
     pub logical: bool,
+    /// The entry's CHS bytes as on disk: its first sector's (bytes 1-3)
+    /// and its last's (5-7).  Only a GPT's protective or hybrid MBR
+    /// records them (`chs_start`, `chs_end`), for load to write back.
+    pub chs: [u8; 6],
 }
 
 impl MbrPart {
@@ -112,6 +116,7 @@ struct RawEntry {
     ptype: u8,
     start: u32,
     sectors: u32,
+    chs: [u8; 6],
 }
 
 fn raw_entries(sector: &[u8]) -> [RawEntry; 4] {
@@ -122,6 +127,7 @@ fn raw_entries(sector: &[u8]) -> [RawEntry; 4] {
             ptype: crate::bytes::u8_at(e, 4),
             start: le32(e, 8),
             sectors: le32(e, 12),
+            chs: [1, 2, 3, 5, 6, 7].map(|i| crate::bytes::u8_at(e, i)),
         }
     })
 }
@@ -155,6 +161,7 @@ pub fn parse_mbr(sector0: &[u8]) -> Option<Mbr> {
             start: u64::from(e.start),
             sectors: u64::from(e.sectors),
             logical: false,
+            chs: e.chs,
         });
     }
     Some(Mbr {
@@ -212,6 +219,7 @@ pub fn read_mbr(src: &dyn ByteSource, ss: u64) -> Option<Mbr> {
                     start,
                     sectors: u64::from(e[0].sectors),
                     logical: true,
+                    chs: e[0].chs,
                 });
                 next_number += 1;
             }
@@ -448,6 +456,9 @@ impl Table {
         match self {
             Self::Gpt { pmbr, gpt } => {
                 let hybrid: Vec<&MbrPart> = pmbr.parts.iter().filter(|p| p.ptype != 0xee).collect();
+                // One 0xEE entry in slot 1, as sfdisk writes it: load writes
+                // no entry of its own, so no CHS bytes are recorded.
+                let plain = matches!(pmbr.parts.as_slice(), [p] if p.ptype == 0xee && p.number == 1);
                 let mut problems = pmbr.problems.clone();
                 problems.extend(gpt.problems.iter().cloned());
                 Obj::new()
@@ -479,7 +490,7 @@ impl Table {
                                 "entries",
                                 pmbr.parts
                                     .iter()
-                                    .map(|p| mbr_part_json(p, ss, pmbr.disk_signature))
+                                    .map(|p| pmbr_part_json(p, ss, pmbr.disk_signature, plain))
                                     .collect::<Vec<_>>(),
                             ),
                     )
@@ -528,8 +539,20 @@ fn mbr_part_obj(p: &MbrPart, ss: u64, sig: u32) -> Obj {
         .set("uuid", format!("{sig:08x}-{:02x}", p.number))
 }
 
-fn mbr_part_json(p: &MbrPart, ss: u64, sig: u32) -> Value {
-    mbr_part_obj(p, ss, sig).build()
+/// An entry of a GPT's protective (or hybrid) MBR: as an MBR's, and,
+/// unless the MBR is PLAIN (one 0xEE entry, in slot 1), with its CHS
+/// bytes as on disk (six hex digits each, in the entry's byte order),
+/// which load writes back with the rest of the entry (audit cmds-4, fit-1:
+/// load/biosboot.rs `hybrid_mbr`).  A plain one is sfdisk's to write.
+fn pmbr_part_json(p: &MbrPart, ss: u64, sig: u32, plain: bool) -> Value {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let o = mbr_part_obj(p, ss, sig);
+    if plain {
+        return o.build();
+    }
+    o.set("chs_start", hex(&p.chs[..3]))
+        .set("chs_end", hex(&p.chs[3..]))
+        .build()
 }
 
 /// A GPT entry's length in sectors.  Its LBAs are the disk's, unchecked
@@ -927,6 +950,8 @@ mod tests {
             h.at(&["protective_mbr", "hybrid"]),
             Some(&Value::Bool(false))
         );
+        // A plain protective MBR: sfdisk's to write, so no CHS recorded.
+        assert!(h.at(&["protective_mbr", "entries", "0", "chs_start"]).is_none());
         assert_eq!(h.get("revision").and_then(Value::as_str), Some("1.0"));
         let p = t.partition_json(3, 512).unwrap().build();
         assert_eq!(
@@ -1125,17 +1150,24 @@ mod tests {
     fn hybrid_mbr() {
         let mut img = gpt_disk(512, 8192);
         mbr_entry(&mut img[..512], 1, 0x80, 0x0c, 2048, 2048);
+        // Its CHS bytes, as the tool that made it wrote them: recorded as
+        // they are, for load to write back (audit cmds-4).
+        img[463..466].copy_from_slice(&[0x20, 0x21, 0x00]);
+        img[467..470].copy_from_slice(&[0x41, 0x02, 0x01]);
         let t = read_table(&MemSource(img), 512).unwrap();
         let h = t.header_json(512, 8192);
         assert_eq!(
             h.at(&["protective_mbr", "hybrid"]),
             Some(&Value::Bool(true))
         );
-        assert_eq!(
-            h.at(&["protective_mbr", "entries", "1", "type"])
-                .and_then(Value::as_str),
-            Some("0x0c")
-        );
+        let e = |k: &str| {
+            h.at(&["protective_mbr", "entries", "1", k])
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(e("type").as_deref(), Some("0x0c"));
+        assert_eq!(e("chs_start").as_deref(), Some("202100"));
+        assert_eq!(e("chs_end").as_deref(), Some("410201"));
     }
 
     #[test]

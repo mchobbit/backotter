@@ -25,8 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shtools  # noqa: E402
 
 # bko-stick-restore runs on the rescue image with GNU's paste, which reads stdin with no
-# file operand (BSD's needs one).  On a Mac, Homebrew's gpaste first.
-shtools.gnu_first("paste")
+# file operand (BSD's needs one), and GNU's tee (leave_out_offer's tee -p; BSD's has no
+# -p).  On a Mac, Homebrew's gpaste and gtee first.
+shtools.gnu_first("paste", "tee")
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("bko-stick-restore's tests don't run as root")

@@ -324,9 +324,21 @@ verify; verify's own checks, the unlock check among them, aren't repeated):
 
 ## Order
 
-Within a lane, rows.json's order. Each lane puts its attended rows first, so
-the typing happens at the start, on three machines at once; then the biggest
-layouts, then the rest; and ends on a row that needs nobody.
+Within a lane, the rows that need a person come first, and rows.json's order
+otherwise (the driver's `plan_lanes`, since 2026-12-19; before, only rows.json's
+hand order did it, and a waiting row that joins sat after the unattended
+ones). A row needs a person when its `attended` is true, its `unlock` is
+`attended` (typed at each restored boot, B's after `adopt_before_b` aside), or
+its `first_boot_typed` is (a bootstrap's install's first boot). The sort is
+stable, so the order among those rows, and among the rest (Guix LUKS, then
+the Aeon canary), is rows.json's. So the typing happens at the start, on three
+machines at once; then the biggest layouts, then the rest; and each lane ends
+on a row that needs nobody. `start` writes the order to the run's state:
+`resume` keeps it, `requeue` puts its row first. Two cases it can't move: a
+`mybig512-label` row turned "typed once" after it parked, which is requeued
+when the fixer is done; and Guix LUKS (GRUB may ask), a `mybig512-label` row,
+which rows.json keeps right after the attended block. `dry-run` prints how
+many rows of each lane need a person.
 
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
@@ -351,7 +363,13 @@ layouts, then the rest; and ends on a row that needs nobody.
 
 The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first
-boot comes after an install of about 20 min (est.).
+boot comes after an install of about 20 min (est.). By est_min (typed waits
+not counted): a100's five typed boots fall in the first 80 min, about 15 min
+apart (Guix's GRUB, if it asks, near 95); x13's eight in the first 215 min,
+15 to 25 min apart but about 75 between Kubuntu's first boot and pearOS's;
+g3's seven over about 345 min: one at each bootstrap's first boot, 50 to 90
+min apart (each install, then its hands-free R and B), and Peppermint's three
+(first boot, the restart after adopt, R's boot) at the end.
 
 ## The FreeBSD block
 
@@ -370,7 +388,9 @@ FreeBSD stick by F12; the first row's bootstrap erases what the a100 lane
 left. At the end: `release-drive` (the drive takes no SYNCHRONIZE CACHE),
 the FreeBSD stick and the drive out, the Linux stick in and booted by F12.
 Attended rows first (README, "Attended runs go first"), step by step; the
-block ends on a row that needs nobody.
+block ends on a row that needs nobody. The driver's sort ("Order") doesn't
+reach these rows (not in rows.json): the table's order does it, rows 1 and 2
+(the typed ones) first.
 
 | # | row | layout | unlock | typed | mode | est. min | basis |
 |---|---|---|---|---|---|---|---|

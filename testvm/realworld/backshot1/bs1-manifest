@@ -967,6 +967,30 @@ def gcov_ok(label, rel, old, new):
     return label == "added" and stat.S_ISREG(int(new[rel][0], 8))
 
 
+# fwupd's own config.  fwupd (since about 1.9) makes it 0640 when it starts,
+# as it may hold secrets (a remote's password); a package's 0644 lasts until
+# its first start.  fwupd.service runs on demand, and fwupd-refresh.timer,
+# overdue after the backup, fired at the restored system's boot and started
+# it (Xubuntu 26.04.1 on x13, ubuntu-26.04-20261219-073928, R4: ctime at
+# fwupd's start; R1-R3 booted within minutes of their backups, before the
+# timer was due).  So exactly that change is expected: a regular file whose
+# permission bits went from 0644 to 0640 and nothing else, type, owner,
+# group, size, mtime, content and xattrs as they were.  Any other change of
+# it stays unexpected.
+FWUPD_CONF = "etc/fwupd/fwupd.conf"
+FWUPD_CONF_MODES = (stat.S_IFREG | 0o644, stat.S_IFREG | 0o640)
+
+
+def fwupd_conf_ok(label, rel, old, new):
+    """Whether REL's difference is fwupd's tightening of FWUPD_CONF: changed,
+    its mode from 0644 to 0640 alone."""
+    if label != "changed" or rel != FWUPD_CONF:
+        return False
+    a, b = old[rel], new[rel]
+    return ((int(a[0], 8), int(b[0], 8)) == FWUPD_CONF_MODES and a[1:6] == b[1:6] and a[6:7] == b[6:7]
+            and links_same(a, b))
+
+
 def kept(rel, extra=()):
     return any(fnmatch.fnmatch(rel, pat) for pat in (*KEPT, *extra))
 
@@ -3355,6 +3379,8 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
                if not kept(p, held) and gcov_ok(label, p, old, new))
     if gcov:
         print(f"gcov: {gcov} counter files (*.gcda) written by a coverage-built program since the backup: expected")
+    if FWUPD_CONF in changed and not kept(FWUPD_CONF, held) and fwupd_conf_ok("changed", FWUPD_CONF, old, new):
+        print(f"fwupd: its start made {FWUPD_CONF} 0640 (was 0644), nothing else of it changed: expected")
     bad = [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
     if kde:
@@ -3379,6 +3405,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
                        and not lvm_ok(p, label, old, new, lvm_free)
+                       and not fwupd_conf_ok(label, p, old, new)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed

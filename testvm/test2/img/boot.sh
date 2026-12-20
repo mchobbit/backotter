@@ -10,7 +10,9 @@
 # docs/design/boot-menu.md; its 256 MiB disk in TMPDIR) and
 # uefi-restore-ram-otherdisk (vms/ubuntu26-uefi backed up to a stick, then
 # restored from RAM off it: the same; about 5 GiB in TMPDIR, which img.py's
-# reservation holds, MODE_TMP_GIB).  For each,
+# reservation holds, MODE_TMP_GIB) and bios-boot-env (a boot.env default, with
+# noise on the serial line during GRUB's countdown, which must go on: the
+# same, "Headless boxes").  For each,
 # stick/boot-test.py writes OUT/boot-MODE.log (the serial console),
 # OUT/boot-MODE.out (its verdicts) and OUT/boot-MODE.rc.
 # stick/boot-modes.sh runs them, N at once (default 1; img.py picks N from the host's ceiling and

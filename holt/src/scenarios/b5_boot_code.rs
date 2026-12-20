@@ -1,6 +1,7 @@
 //! Audit B5 (option 3): BIOS boot code a Linux restore doesn't write back
 //! is warned of, at dump (report.rs `warn_boot_code`) and in the plan
-//! (load/biosboot.rs), and nothing a stage runs changes.
+//! (load/biosboot.rs), and nothing a stage runs changes; a hybrid MBR's
+//! entries are written back (audit fit-1, cmds-4).
 
 use super::{bios_btrfs, bios_btrfs_runner, run, uefi_shim};
 use crate::bootcode::samples as grub;
@@ -127,15 +128,18 @@ fn b5_grub_in_a_partition_with_a_generic_mbr_is_warned_of() {
 }
 
 /// fit-1, cmds-4: a GPT disk with a hybrid MBR (the ESP listed as a 0x0c
-/// entry, active, beside the 0xEE one).  dump warns that load writes a
-/// plain protective MBR; the plan's WARNING names the entry by its GPT
-/// partition and says how to make it again; the partition stage is the
-/// same as without the hybrid.
+/// entry, active, beside the 0xEE one).  dump records the entries with
+/// their CHS bytes and warns of nothing; the partition stage writes the
+/// four entries back over sfdisk's protective MBR, each in its slot, and
+/// is otherwise the same as without the hybrid.  Only an extended entry,
+/// whose EBRs load doesn't write, is warned of.
 #[test]
-fn b5_hybrid_mbr_is_warned_of() {
+fn b5_hybrid_mbr_is_written_back() {
     let t = uefi_shim();
     let mut s0 = std::fs::read(t.p("/dev/nvme1n1")).unwrap()[..512].to_vec();
     mbr_entry(&mut s0, 1, 0x80, 0x0c, 2048, 71680);
+    s0[463..466].copy_from_slice(&[0x20, 0x21, 0x00]);
+    s0[467..470].copy_from_slice(&[0xfe, 0xff, 0xff]);
     patch(&t, "/dev/nvme1n1", 0, &s0);
     let v = run(&t, true, FakeRunner::default());
     let pm = v
@@ -147,26 +151,59 @@ fn b5_hybrid_mbr_is_warned_of() {
         "{}",
         pm.compact()
     );
+    let e = pm.at(&["entries", "1"]).unwrap();
+    assert_eq!(e.get("number").and_then(Value::as_u64), Some(2), "{}", e.compact());
+    assert_eq!(e.get("chs_start").and_then(Value::as_str), Some("202100"));
+    assert_eq!(e.get("chs_end").and_then(Value::as_str), Some("feffff"));
     let at_dump = warnings(&v);
     assert!(
-        at_dump.iter().any(|x| x.starts_with("nvme1n1 has a hybrid MBR (beside the GPT, its MBR lists partitions of type 0x0c): bko-holt load writes a plain protective MBR without them")),
+        !at_dump.iter().any(|x| x.contains("hybrid MBR")),
         "{at_dump:#?}"
     );
     let b = plan(&v, "nvme1n1");
-    let warned: Vec<&String> = b
-        .notes
-        .iter()
-        .filter(|n| n.contains("hybrid MBR"))
-        .collect();
-    assert_eq!(warned.len(), 1, "{:#?}", b.notes);
     assert!(
-        warned[0].starts_with("WARNING: nvme1n1 has a hybrid MBR: besides the GPT, its MBR lists partition 1 (type 0x0c, active) for what reads only the MBR")
-            && warned[0].contains("so /dev/vdb loses those entries")
-            && warned[0].contains("gdisk's recovery menu (r, then h)"),
-        "{}",
-        warned[0]
+        !b.notes.iter().any(|n| n.contains("hybrid MBR") || n.contains("MBR beside the GPT")),
+        "{:#?}",
+        b.notes
     );
-    // Notes only: without the hybrid entry, the same commands.
+    let part = b.stage(Stage::Partition);
+    let written: Vec<&commands::Cmd> = part
+        .iter()
+        .filter(|c| c.argv.iter().any(|a| a.contains("seek=446 count=64")))
+        .collect();
+    assert_eq!(written.len(), 1, "{}", all_commands(&b));
+    let w = written[0].shell();
+    assert!(
+        w.contains("slot 1 type 0xee") && w.contains("slot 2 type 0x0c partition 1, active"),
+        "{w}"
+    );
+    // The entry's 16 bytes, CHS and all, in slot 2 (bytes 16..32 of the 64).
+    let slot2: String = s0[462..478].iter().map(|b| format!("\\{b:03o}")).collect();
+    assert!(w.contains(&slot2), "{w}");
+    // On a bigger target, the 0xEE entry (which reached the source's end)
+    // reaches the target's, CHS end and all; the hybrid entry stays.
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let bigger = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("nvme1n1".into(), "vdb".into())],
+            bigger: vec!["nvme1n1".into()],
+            target_bytes: vec![("nvme1n1".into(), 128 << 20)],
+            ..Mapping::default()
+        },
+    );
+    let wb = bigger
+        .stage(Stage::Partition)
+        .iter()
+        .find(|c| c.argv.iter().any(|a| a.contains("seek=446 count=64")))
+        .map(commands::Cmd::shell)
+        .unwrap_or_default();
+    assert!(wb.contains("slot 1 type 0xee sectors 1+262143,") && wb.contains(&slot2), "{wb}");
+    // Without the hybrid entry, the same commands but that one.
     let mut plain = v.clone();
     let pmbr = plain
         .at_mut(&["storage", "disks", "0", "partition_table", "protective_mbr"])
@@ -177,11 +214,42 @@ fn b5_hybrid_mbr_is_warned_of() {
     }
     let bp = plan(&plain, "nvme1n1");
     assert!(
-        !bp.notes.iter().any(|n| n.contains("hybrid MBR")),
-        "{:#?}",
-        bp.notes
+        !bp.stage(Stage::Partition)
+            .iter()
+            .any(|c| c.argv.iter().any(|a| a.contains("seek=446 count=64"))),
+        "{}",
+        all_commands(&bp)
     );
-    assert_eq!(all_commands(&b), all_commands(&bp));
+    assert_eq!(all_commands(&b).replace(&w, ""), all_commands(&bp));
+    assert_eq!(b.problems, bp.problems);
+    // An extended entry beside the GPT: the others are written, it is
+    // warned of, at dump and in the plan.
+    let mut s1 = s0.clone();
+    mbr_entry(&mut s1, 2, 0, 0x05, 73728, 2048);
+    patch(&t, "/dev/nvme1n1", 0, &s1);
+    let mut ebr = vec![0u8; 512];
+    ebr[510] = 0x55;
+    ebr[511] = 0xaa;
+    patch(&t, "/dev/nvme1n1", 73728 * 512, &ebr);
+    let v = run(&t, true, FakeRunner::default());
+    assert!(
+        warnings(&v).iter().any(|x| x.starts_with("nvme1n1 has a hybrid MBR with an extended partition (beside the GPT, its MBR lists partitions of type 0x05)")),
+        "{:#?}",
+        warnings(&v)
+    );
+    let b = plan(&v, "nvme1n1");
+    let warned: Vec<&String> = b
+        .notes
+        .iter()
+        .filter(|n| n.contains("MBR beside the GPT"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{:#?}", b.notes);
+    assert!(
+        warned[0].starts_with("WARNING: nvme1n1's MBR beside the GPT holds entry 3 (type 0x05, an extended partition), which bko-holt load doesn't write back"),
+        "{}",
+        warned[0]
+    );
+    assert!(all_commands(&b).contains("seek=446 count=64"));
     // The stock disk: no warning at dump.
     let v = run(&uefi_shim(), true, FakeRunner::default());
     assert!(!warnings(&v).iter().any(|x| x.contains("hybrid MBR")));

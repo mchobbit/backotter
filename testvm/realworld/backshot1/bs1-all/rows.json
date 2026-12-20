@@ -1867,13 +1867,25 @@
   {
    "id": "bs-xubuntu",
    "os": "Xubuntu 26.04.1",
-   "stack": "subiquity replay, LUKS -> LVM ext4, dracut; family S",
+   "stack": "subiquity replay: 1075M ESP, 2G ext4 /boot, LUKS2 -> LVM ubuntu-vg/ubuntu-lv ext4 (whole VG), /swap.img, shim+GRUB; dracut; family S",
    "kind": "bootstrap",
    "bootstrap": {
     "script": "xubuntu-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:xubuntu-26.04.1-desktop-amd64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "xubuntu-26.04.1-desktop-amd64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/xubuntu2604"
+      ]
+     }
+    ],
+    "ok": "BKO-XUBUNTU-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
@@ -1881,15 +1893,15 @@
    "attended": true,
    "unlock": "drive",
    "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
+   "est_min": 70,
+   "notes": "First run on x13 2026-12-19 (run ubuntu-26.04-20261219-073928, docs/design/xubuntu.md): install 15 + ISO copy 4; R1 plain, R2 --load-wipes, R3 --load-wipes --reformat /=btrfs; R4 plain with fix/lvm-pv-used's bko-holt PASS. Needs bko-holt with fix/lvm-pv-used (else verify FAILs on etc/lvm/archive). Typed once, at the first boot before adopt. est: install 20, first boot + stage + adopt 10, R 15+15, B 7.",
    "mode": "cycle",
    "halves": [
     "I",
     "R",
     "B"
    ],
-   "first_boot_typed": false,
+   "first_boot_typed": true,
    "waiting": "its OS branch os/xubuntu isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
   },
   {

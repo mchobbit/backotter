@@ -145,15 +145,16 @@ written in the stick's overlay).  First it names advanced>more>bko-rescue-serial
 path of other>bko-rescue-serial (an alias since Other Options), with
 bko_timeout=5, over a default made other>bko-rescue (no serial console):
 GRUB must take the alias, count down from 5 and the console come up on the serial
-line, and the usual checks run.  Under BIOS that boot also gets noise on the serial
+line, and the usual checks run.  On amd64 that boot also gets noise on the serial
 line once GRUB's countdown shows there (SERIAL_NOISE: a NUL and a space, as a COM port
 with nothing on it may bring), and host check boot-env-serial-noise wants the countdown
 to go on (a tick of fewer seconds, or the kernel's start) and the system to come up by itself: a default taken
 from boot.env reads no keys from the serial line (boot-menu.md, "Headless boxes"; the
 A100, 2026-12-16).  On an image from before that, GRUB reads the space, its countdown
 stops and the menu waits: the check FAILs NOISE_WAIT_S s after the noise, and the boot
-ends there.  Not under UEFI: OVMF reads COM1 too and hands its keys to GRUB's console,
-so the noise would stop any image's countdown.  Then it names bko-restore-ram, which
+ends there.  Under UEFI that boot's OVMF is kept off COM1 (QUIET_COM1_VARS in its
+variables): as it ships, OVMF reads COM1 too and hands its keys to GRUB's console, so the
+noise would stop any image's countdown.  Then it names bko-restore-ram, which
 isn't harmless, with bko_timeout=1: GRUB must ignore both, count down from the menu's
 own timeout and boot its own default (the serial entry), which starts no restore; no
 noise there (a boot.env ignored keeps serial keys).  That boot's serial log is LOG
@@ -366,16 +367,37 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
 COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
-# --boot-env's first boot, under BIOS (NOISE_MODES): what a COM port with nothing on it may bring
-# while GRUB counts down (a break read as a NUL, a stray space).  Never a key that does anything
-# in GRUB's menu (e, c, Enter, digits, arrows), but a key all the same: any key stops a countdown
-# that reads it (GRUB's NUL is no key, the space is).  Not under UEFI: OVMF's TerminalDxe reads
-# COM1 too and puts its keys on GRUB's console (testvm/holttest1d/ht1.sh, guix15), whatever
-# terminal_input says; SeaBIOS reads nothing there.  NOISE_WAIT_S: how long after the noise
-# the countdown's next tick (or the kernel's start) may take.
+# --boot-env's first boot, under BIOS and UEFI (NOISE_MODES; amd64): what a COM port with nothing
+# on it may bring while GRUB counts down (a break read as a NUL, a stray space).  Never a key that
+# does anything in GRUB's menu (e, c, Enter, digits, arrows), but a key all the same: any key stops
+# a countdown that reads it (GRUB's NUL is no key, the space is).  SeaBIOS reads nothing there.
+# OVMF does: it makes COM1 a console of its own (its PlatformBootManagerLib adds the ISA bridge's
+# COM1 to ConIn, ConOut and ErrOut at every boot), and its TerminalDxe puts the port's keys on
+# GRUB's console (testvm/holttest1d/ht1.sh, guix15), whatever terminal_input says, so the noise
+# would stop any image's countdown.  A PC like the A100 has no such console, and UEFI's noise
+# boot gets OVMF's variables made so (QUIET_COM1_VARS).  NOISE_WAIT_S: how long after the
+# noise the countdown's next tick (or the kernel's start) may take.
 SERIAL_NOISE = "\x00 "
-NOISE_MODES = ("bios",)
+NOISE_MODES = ("bios", "uefi")
 NOISE_WAIT_S = 15
+# UEFI's noise boot (quiet_com1): ConIn, ConOut and ErrOut written into the copy of OVMF's
+# variables before it starts, with attributes OVMF never gives them (non-volatile and boot
+# service, not runtime: NV_BS).  edk2's variable driver refuses to rewrite a variable with other
+# attributes, so OVMF's own update at boot fails and they stay these: ConIn the PS/2 keyboard
+# alone (q35's LPC at 00:1f.0), ConOut and ErrOut empty.  OVMF then never makes COM1 a console
+# nor reads it, while GRUB's `serial --unit=0` still finds the UART at 0x3f8 and reads it when
+# terminal_input says so.  ConIn alone isn't enough: OVMF's terminal on COM1 for ConOut still
+# reads the port, and takes the noise before GRUB does on an image that reads serial keys
+# (boot-menu.md, "Headless boxes": tried on Clementi, 2026-12-16).  virt-fw-vars
+# (python3-virt-firmware, on every farm host: testvm/HOSTS.md) writes them.
+GLOBAL_VARIABLE = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+NV_BS = 0x3
+DP_END = "7fff0400"
+PS2_KEYBOARD = ("02010c00d041030a00000000"     # PciRoot(0x0): ACPI PNP0A03, UID 0
+                "01010600" "00" "1f"           # Pci(0x1F,0x0): function 0, device 0x1f
+                "02010c00d041030300000000"     # Acpi(PNP0303,0x0): the PS/2 keyboard
+                + DP_END)
+QUIET_COM1_VARS = (("ConIn", PS2_KEYBOARD), ("ConOut", DP_END), ("ErrOut", DP_END))
 # --backup-ram's internal disk and --restore-otherdisk's run (boot-menu.md): the
 # machine's install-id and hostname, the backup's password, and the console's screens.
 SRC_SERIAL = "BKOSRC"
@@ -1221,8 +1243,21 @@ def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
     ]
 
 
+def quiet_com1(vars_copy: str, tmp: str) -> None:
+    """QUIET_COM1_VARS into VARS_COPY, a copy of OVMF's variables (virt-fw-vars --set-json)."""
+    if not shutil.which("virt-fw-vars"):
+        raise RuntimeError("no virt-fw-vars (python3-virt-firmware) to keep OVMF off COM1")
+    spec = os.path.join(tmp, "quiet-com1.json")
+    with open(spec, "w", encoding="utf-8") as f:
+        json.dump({"version": 2, "variables": [{"name": n, "guid": GLOBAL_VARIABLE, "attr": NV_BS, "data": d}
+                                               for n, d in QUIET_COM1_VARS]}, f)
+    subprocess.run(["virt-fw-vars", "--inplace", vars_copy, "--set-json", spec], check=True, capture_output=True)
+
+
 def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
-                 arch: str = "amd64", other: str | None = None, patches: list[tuple[int, bytes]] = ()) -> list[str]:
+                 arch: str = "amd64", other: str | None = None, patches: list[tuple[int, bytes]] = (),
+                 quiet: bool = False) -> list[str]:
+    """QUIET (amd64 UEFI only): OVMF keeps off COM1 (quiet_com1), as --boot-env's noise boot wants."""
     if arch == "arm64":
         if platform != "linux":
             raise ValueError(f"arm64 has no {platform} image: linux only")
@@ -1245,6 +1280,8 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
     code, vars_template = FIRMWARE[mode]
     vars_copy = os.path.join(tmp, "OVMF_VARS.fd")
     shutil.copy(os.path.join(OVMF, vars_template), vars_copy)
+    if quiet:
+        quiet_com1(vars_copy, tmp)
     # SMM, and flash only SMM may write, for Secure Boot's firmware alone:
     # OVMF_CODE_4M.fd has no SMM, and given them it keeps its variables in RAM.
     if mode == "uefi-secureboot":
@@ -1330,12 +1367,12 @@ def run_job(img: str, platform: str, mode: str, media: str, log_path: str, timeo
                 env = "backotter/boot.env"
                 # The old path of TEST_DEFAULT: the alias must boot the same entry.
                 alias = next(a for a, p in BOOT_ENV_ALIASES.items() if p == TEST_DEFAULT)
-                # Under BIOS, noise on the serial line during the countdown (SERIAL_NOISE): the
-                # default must boot all the same.
+                # Noise on the serial line during the countdown (SERIAL_NOISE; under UEFI, OVMF
+                # kept off COM1): the default must boot all the same.
                 ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra=extra,
                           default="other>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
                           files={env: grub_env_block({"bko_default": alias, "bko_timeout": "5"})},
-                          noise="boot-env-serial-noise" if mode in NOISE_MODES else None)
+                          noise="boot-env-serial-noise" if mode in NOISE_MODES and arch == "amd64" else None)
                 print(f"{mode}: boot.env naming bko-restore-ram, a second boot "
                       f"(serial log {side_log(log_path, 'ignored')})")
                 ignored = boot(img, platform, mode, media, side_log(log_path, "ignored"), timeout, user, None, arch,
@@ -1584,7 +1621,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 more += ["-qmp", f"unix:{sock},server=on,wait=off"]
             if swap:
                 more = swap_disk(tmp) + more
-            cmd = qemu_command(img, platform, mode, media, tmp, arch, other, patches) + more
+            cmd = qemu_command(img, platform, mode, media, tmp, arch, other, patches,
+                               quiet=bool(noise) and mode != "bios") + more
             if ram == "lowmem":
                 mib = low_memory_mib(img)
                 cmd[cmd.index("-m") + 1] = str(mib)

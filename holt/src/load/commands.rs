@@ -5587,9 +5587,14 @@ impl Builder<'_> {
         if let Some(n) = min_ashift {
             let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
             match self.fam {
+                // FreeBSD: OpenZFS's vfs.zfs.vdev.min_auto_ashift (FreeBSD 13 on);
+                // the old vfs.zfs.min_auto_ashift only where it isn't, as its
+                // every use prints "WARNING: sysctl vfs.zfs.min_auto_ashift is
+                // deprecated" on the kernel's console (FreeBSD 15), which is the
+                // serial line bko-rescue draws on (RT14, rt14v).
                 Some(crate::other::Family::FreeBsd) => {
-                    pre.push(format!("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null"));
-                    post.push("sysctl vfs.zfs.min_auto_ashift=$old >/dev/null".to_string());
+                    pre.push(format!("ak=vfs.zfs.vdev.min_auto_ashift; sysctl -n $ak >/dev/null 2>&1 || ak=vfs.zfs.min_auto_ashift; old=$(sysctl -n $ak); sysctl $ak={n} >/dev/null"));
+                    post.push("[ -z \"$ak\" ] || sysctl $ak=$old >/dev/null".to_string());
                     said.push(format!("its vdevs' ashift {n}, as the source's"));
                 }
                 f if f.is_none_or(crate::other::Family::on_linux) => {

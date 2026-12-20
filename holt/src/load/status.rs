@@ -178,6 +178,160 @@ pub(crate) fn partition_unfinished_on(
         })
 }
 
+/// Haiku's restart mark (RT14): Haiku publishes a new table's partitions
+/// only at boot, so a stage after partition can't run in the boot the
+/// table was written in.  A committed partition stage on such a system
+/// writes it as it begins and again at its end: `restore_mark_text`, a
+/// `boot_id ID` line (this boot's identity, `crate::sys::boot_id`: not the
+/// clock's, which can be set), and at the end a `heads TGT SHA` line for
+/// each target (`target::partition_heads`: what its partitions begin with,
+/// which only format changes).  Any later stage of a committed run is
+/// refused while it names this boot (`partitioned_this_boot`: exit 6,
+/// `restart_needed`), whatever the run's shape (`--only`, `--through` with
+/// partition skipped), and while it names no boot that can be told from
+/// this one (an older bko-holt's `boot SECS`, by the clock: `ThisBoot::
+/// CantTell`).  After the restart the heads tie the partition record to the
+/// disk it was written on (`target::recorded_ours`).  Haiku's `RUN_DIR` is
+/// on the boot volume, so the mark lasts across boots; a partition stage
+/// that runs writes it anew, so only the latest partition stage's speaks.
+pub fn restart_marker() -> String {
+    format!("{RUN_DIR}/partitioned.boot")
+}
+
+/// Written as a committed format stage begins on a system that restarts
+/// after partition (Haiku, `restart_marker`), as the restart mark is
+/// (`restart_mark_text`): `restore_mark_text` and a `boot_id ID` line (the
+/// boot format began in), and again at the stage's end with a `heads TGT
+/// SHA` line for each target (`target::partition_heads`: what format
+/// made).  From the stage's start the targets hold format's work, not what
+/// the partition stage left, so their heads no longer match the restart
+/// mark's; the boot (no restart since, so T's node is still the disk
+/// format began on) or format's end heads tie them to the disk instead
+/// (`target::recorded_ours`).  A partition stage that runs removes it.
+pub fn format_began_marker() -> String {
+    format!("{RUN_DIR}/format.began")
+}
+
+/// Whether a mark names this boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThisBoot {
+    /// Its `boot_id` is this boot's.
+    Yes,
+    /// No mark, or its `boot_id` is another boot's.
+    No,
+    /// A mark with no `boot_id`: an older bko-holt's, whose `boot SECS`
+    /// came from the clock, so nothing tells whether a restart came since;
+    /// or one whose `boot_id` is no identity (a torn or edited mark).
+    CantTell,
+}
+
+/// The restart mark's text (`restart_marker`): `restore_mark_text`, the
+/// boot BOOT, and HEADS, (target, `target::partition_heads`) each.  With
+/// CLOCK_BOOT (`crate::sys::clock_boot_time`) also a `boot SECS` line, for
+/// an older bko-holt that reads the mark (the stick re-flashed, or the
+/// binary swapped, while `RUN_DIR` stays): it knows no `boot_id`, and with
+/// no `boot` line it would take the mark for another boot's and format
+/// before the restart.  This bko-holt never reads `boot SECS`
+/// (`names_boot` goes by `boot_id` alone).
+pub(crate) fn restart_mark_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    boot: &crate::sys::BootId,
+    clock_boot: Option<std::time::SystemTime>,
+    heads: &[(String, String)],
+) -> String {
+    let mut s = restore_mark_text(layout, mapping);
+    s += &format!("boot_id {}\n", boot.as_str());
+    if let Some(secs) = clock_boot.and_then(|b| b.duration_since(std::time::UNIX_EPOCH).ok()) {
+        s += &format!("boot {}\n", secs.as_secs());
+    }
+    for (t, h) in heads {
+        s += &format!("heads {t} {h}\n");
+    }
+    s
+}
+
+/// Whether the restart mark says a partition stage ran in the boot BOOT
+/// (`ThisBoot`; no mark: `No`).  Any layout's: a table written in this boot
+/// is unseen until a restart, whichever restore wrote it.
+pub fn partitioned_this_boot(sys: &Sys, boot: &crate::sys::BootId) -> ThisBoot {
+    sys.read(&restart_marker())
+        .map_or(ThisBoot::No, |t| names_boot(&t, boot))
+}
+
+/// Whether a mark's TEXT names the boot BOOT: by its `boot_id` line, or
+/// `CantTell` with none (an older mark's `boot SECS`, the clock's) or one
+/// that is no identity (a torn or edited mark: nothing says which boot).
+fn names_boot(text: &str, boot: &crate::sys::BootId) -> ThisBoot {
+    let mut ids = text.lines().filter_map(|l| l.strip_prefix("boot_id "));
+    match ids.next().and_then(|id| crate::sys::BootId::parse(id.trim())) {
+        None => ThisBoot::CantTell,
+        Some(id) if id == *boot => ThisBoot::Yes,
+        Some(_) => ThisBoot::No,
+    }
+}
+
+/// The `heads` the mark at MARKER gives target TGT, when it is LAYOUT's
+/// and names source disk SRC on TGT.
+fn mark_heads(marker: &str, layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
+    let text = sys.read(marker)?;
+    if !names_pair(&text, layout, src, tgt) {
+        return None;
+    }
+    let want = format!("heads {tgt} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(want.as_str()).map(|h| h.trim().to_string()))
+}
+
+/// The `heads` the restart mark gives target TGT (what the partition stage
+/// left), when the mark is LAYOUT's and names source disk SRC on TGT.
+pub(crate) fn recorded_heads(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
+    mark_heads(&restart_marker(), layout, src, tgt, sys)
+}
+
+/// The `heads` format.began gives target TGT (what a format stage of
+/// LAYOUT, SRC on TGT, made by its end).
+pub(crate) fn format_made_heads(
+    layout: &Layout,
+    src: &str,
+    tgt: &str,
+    sys: &Sys,
+) -> Option<String> {
+    mark_heads(&format_began_marker(), layout, src, tgt, sys)
+}
+
+/// Whether format.began is LAYOUT's, names source disk SRC on TGT, and
+/// names the boot BOOT by its identity: a format stage onto TGT began in
+/// this boot, so with no restart since TGT's node is still that disk.  An
+/// older format.began (`boot SECS`, the clock's: `ThisBoot::CantTell`), or
+/// no BOOT, says nothing of the disk: false.
+pub(crate) fn format_began_this_boot(
+    layout: &Layout,
+    src: &str,
+    tgt: &str,
+    sys: &Sys,
+    boot: Option<&crate::sys::BootId>,
+) -> bool {
+    boot.is_some_and(|b| {
+        sys.read(&format_began_marker()).is_some_and(|t| {
+            names_pair(&t, layout, src, tgt) && names_boot(&t, b) == ThisBoot::Yes
+        })
+    })
+}
+
+/// Whether a mark's TEXT (`restore_mark_text` first) is LAYOUT's and has
+/// SRC's target line naming TGT.
+fn names_pair(text: &str, layout: &Layout, src: &str, tgt: &str) -> bool {
+    let head = format!(
+        "layout {} {}",
+        layout.hostname(),
+        layout.str_at(&["generated"]).unwrap_or("-")
+    );
+    let pair = format!("target {src} {tgt}");
+    let mut l = text.lines();
+    l.next() == Some(head.as_str()) && l.any(|x| x == pair)
+}
+
 /// The copy's complete mark: see `restore_started_marker`.
 pub fn restore_done_marker() -> String {
     format!("{RUN_DIR}/restore.done")
@@ -1590,6 +1744,36 @@ mod tests {
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
 
+    /// Which boot a mark names (RT14): by its `boot_id` alone; an older
+    /// mark (`boot SECS` only) or a `boot_id` that is no identity can't
+    /// tell (fail safe), and the `boot SECS` written beside `boot_id` for
+    /// an older reader changes nothing.
+    #[test]
+    fn a_mark_names_its_boot_by_its_identity() {
+        let id = |c: &str| crate::sys::BootId::parse(&c.repeat(32)).unwrap();
+        let (this, other) = (id("a"), id("b"));
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let m = target::Mapping {
+            pairs: vec![("vda".to_string(), "vdb".to_string())],
+            ..Default::default()
+        };
+        let clock = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let mark = restart_mark_text(&l, &m, &this, Some(clock), &[("vdb".into(), "h".into())]);
+        assert!(mark.contains(&format!("\nboot_id {}\nboot 1800000000\nheads vdb h\n", this.as_str())), "{mark}");
+        assert_eq!(names_boot(&mark, &this), ThisBoot::Yes);
+        assert_eq!(names_boot(&mark, &other), ThisBoot::No);
+        let plain = restart_mark_text(&l, &m, &this, None, &[]);
+        assert!(!plain.contains("\nboot "), "{plain}");
+        assert_eq!(names_boot(&plain, &this), ThisBoot::Yes);
+        let old = plain.replace(&format!("boot_id {}", this.as_str()), "boot 1800000000");
+        assert_eq!(names_boot(&old, &this), ThisBoot::CantTell);
+        for torn in ["boot_id ", "boot_id aaaa", "boot_id AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "boot_idx"] {
+            let t = plain.replace(&format!("boot_id {}", this.as_str()), torn);
+            assert_eq!(names_boot(&t, &this), ThisBoot::CantTell, "{torn}");
+            assert_eq!(names_boot(&t, &other), ThisBoot::CantTell, "{torn}");
+        }
+    }
+
     #[test]
     fn blank_disk_means_partition_next() {
         let t = Tree::new("load-status");
@@ -1997,6 +2181,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let disks = vec![
             disk("vtbd0", vec![]),

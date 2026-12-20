@@ -24,7 +24,8 @@ use super::keptwipe;
 use super::layout::Layout;
 use super::status::{self, State};
 use super::{
-    EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, EXIT_STOPPED, Options, RUN_DIR, Stage, plan,
+    EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, EXIT_RESTART, EXIT_STOPPED, Options, RUN_DIR, Stage,
+    plan,
 };
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
@@ -328,6 +329,20 @@ pub struct Events<'a> {
     /// A dry run under `BKO_HOLT_NO_COMMIT` (open question 5): the
     /// restore stage's archiver runs as `restore --dry-run` (`dry_archiver`).
     dry_archiver: bool,
+    /// This boot's identity, on a system that sees a new table's
+    /// partitions only once restarted (Haiku's: `restart_boot`), or why it
+    /// can't be had there; else None.  A committed partition stage writes
+    /// it in its restart mark, and a committed run's later stage stops for
+    /// a restart while the mark names this boot
+    /// (`status::partitioned_this_boot`: `restart_needed`, exit 6).  With
+    /// no identity, or a mark that names no boot one can be told by, a
+    /// committed run writes nothing from partition on (`commit_refused`).
+    booted_at: Option<Result<crate::sys::BootId, String>>,
+    /// When this boot began by the clock, where `booted_at` is wanted
+    /// (Haiku's: `crate::sys::clock_boot_time`): the `boot SECS` line the
+    /// marks carry for an older bko-holt (`status::restart_mark_text`),
+    /// never read to tell a boot.
+    clock_boot: Option<std::time::SystemTime>,
     stopping: bool,
     /// The run's lock, let go just before `end`, so a reader acting on
     /// `end` finds it gone.
@@ -342,6 +357,8 @@ impl<'a> Events<'a> {
             stop,
             signal: || "SIGTERM",
             dry_archiver: false,
+            booted_at: restart_boot(),
+            clock_boot: restart_clock(),
             stopping: false,
             lock: None,
         }
@@ -354,6 +371,8 @@ impl<'a> Events<'a> {
             stop,
             signal: || "SIGTERM",
             dry_archiver: false,
+            booted_at: restart_boot(),
+            clock_boot: restart_clock(),
             stopping: false,
             lock: None,
         }
@@ -373,6 +392,30 @@ impl<'a> Events<'a> {
             dry_archiver: on,
             ..self
         }
+    }
+
+    /// The same, on a system that restarts after partition in the boot
+    /// BOOT (or whose boot can't be told: Err), or (None) on one that
+    /// doesn't (`booted_at`; tests).
+    #[must_use]
+    pub fn booted_at(self, boot: Option<Result<crate::sys::BootId, String>>) -> Self {
+        Events {
+            booted_at: boot,
+            clock_boot: None,
+            ..self
+        }
+    }
+
+    /// The same, the marks' `boot SECS` line (for an older bko-holt) from
+    /// CLOCK_BOOT (`clock_boot`; tests: `booted_at` leaves none).
+    #[must_use]
+    pub fn clock_boot(self, clock_boot: Option<std::time::SystemTime>) -> Self {
+        Events { clock_boot, ..self }
+    }
+
+    /// This boot's identity, where one is needed and known (`booted_at`).
+    fn boot(&self) -> Option<crate::sys::BootId> {
+        self.booted_at.as_ref().and_then(|b| b.as_ref().ok()).cloned()
     }
 
     fn emit(&mut self, v: Value) {
@@ -412,6 +455,50 @@ impl<'a> Events<'a> {
         self.emit(f.build());
         self.end(EXIT_FAILED, false, t0);
     }
+}
+
+/// This boot's identity (`crate::sys::boot_id`), on a system that sees a
+/// new partition table's partitions only once restarted: Haiku publishes
+/// them at boot (RT14: the format stage found no disk device for them).
+/// Err there when it can't be had; None elsewhere.
+fn restart_boot() -> Option<Result<crate::sys::BootId, String>> {
+    crate::sys::boot_id()
+        .filter(|_| crate::other::Family::current() == Some(crate::other::Family::Haiku))
+}
+
+/// When this boot began by the clock, where `restart_boot` is wanted
+/// (`Events::clock_boot`): for an older bko-holt's reading of the marks.
+fn restart_clock() -> Option<std::time::SystemTime> {
+    crate::sys::clock_boot_time()
+        .filter(|_| crate::other::Family::current() == Some(crate::other::Family::Haiku))
+}
+
+/// The text of the stop for a restart after the partition stage
+/// (`restart_needed`), NEXT the stage the run would have gone on with.
+fn restart_text(next: Stage) -> String {
+    format!(
+        "this system sees the new partitions only once restarted: restart it, then run the same load again; it goes on from {}",
+        next.name()
+    )
+}
+
+/// What each of P's targets' partitions begin with now
+/// (`target::partition_heads`, by its partition record's lines), for the
+/// restart mark and format.began; a target that can't be read gets no
+/// line, so its record makes it no one's after the restart
+/// (`target::recorded_ours`).
+fn restart_heads(layout: &Layout, p: &plan::Planned, sys: &Sys) -> Vec<(String, String)> {
+    p.mapping
+        .pairs
+        .iter()
+        .filter_map(|(src, tgt)| {
+            let ss = layout.disk(src)?.sector_size;
+            let path = super::target::table_record(tgt);
+            let rec = p.mapping.records.iter().find(|(x, _)| *x == path)?;
+            let h = super::target::partition_heads(&rec.1, tgt, ss, sys)?;
+            Some((tgt.clone(), h))
+        })
+        .collect()
 }
 
 /// What runs one step under `run_core`: `run_cmd_json`, `run_cmd`, or a test's
@@ -1493,6 +1580,65 @@ fn run_core(
                 continue;
             }
         }
+        // Haiku sees a new table's partitions only after a restart (RT14):
+        // while the restart mark names this boot, no later stage of a
+        // committed run runs, whatever the run's shape (`--only format`
+        // after `--only partition`, a `--through` that skipped partition as
+        // done).  After the restart the same run goes on.
+        // Where a boot can't be told from the next (no identity, or a mark
+        // an older bko-holt left, by the clock), whether the system
+        // restarted since a partition stage can't be: nothing from
+        // partition on is written (fail safe: format on a table not yet
+        // seen could write at the old one's extents).
+        let cant_tell = match &ev.booted_at {
+            Some(Err(why)) if opts.commit && s >= Stage::Partition => Some(format!(
+                "this system's boots can't be told apart ({why}), so whether it restarted since partitioning can't be checked; nothing from {} on was written",
+                s.name()
+            )),
+            Some(Ok(boot)) if opts.commit && s > Stage::Partition
+                && status::partitioned_this_boot(sys, boot) == status::ThisBoot::CantTell =>
+            {
+                Some(format!(
+                    "{} names no boot this bko-holt can tell (an older bko-holt's, by the clock), so whether this system restarted since partitioning can't be checked; nothing from {} on was written, and running this again won't change that. To go on, from the shell: run the partition stage again (`bko-holt load LAYOUT --map ... --only partition --erase TARGET --commit`: it erases the targets), restart, then go on (in bko-rescue, Resume)",
+                    status::restart_marker(),
+                    s.name()
+                ))
+            }
+            _ => None,
+        };
+        if let Some(text) = cant_tell {
+            log_line(&mut log, &format!("FAILED: {text}"));
+            ev.fail(
+                jsonout::failed_event(
+                    Some(s.name()),
+                    None,
+                    FailureCode::CommitRefused,
+                    None,
+                    &FailFacts::default(),
+                    &text,
+                    log_at,
+                ),
+                t0,
+            );
+            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+        }
+        if let Some(boot) = ev.boot().filter(|_| opts.commit && s > Stage::Partition) {
+            if status::partitioned_this_boot(sys, &boot) == status::ThisBoot::Yes {
+                let text = restart_text(s);
+                log_line(&mut log, &format!("RESTART: {text}"));
+                out += &format!("# Restart needed: {text}\n");
+                err += &format!("bko-holt load: {text}\n");
+                ev.emit(
+                    jsonout::event("restart_needed")
+                        .set("stage", Stage::Partition.name())
+                        .set("next", s.name())
+                        .set("why", text.as_str())
+                        .build(),
+                );
+                ev.end(EXIT_RESTART, false, t0);
+                return (EXIT_RESTART, out, err);
+            }
+        }
         let marker = crate::other::restored_marker(&layout.v);
         // A dry run under --json goes through boot and close as it does the
         // other stages, printing what they would run (J11).
@@ -1569,6 +1715,28 @@ fn run_core(
         if matches!(s, Stage::Assemble | Stage::Format) {
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
         }
+        // Haiku (RT14): what's on the targets from here is format's, not
+        // as the partition stage left them (`status::format_began_marker`,
+        // with the boot it began in).
+        if let Some(boot) = ev.boot().filter(|_| s == Stage::Format) {
+            let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
+            if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: format: {e}\n"));
+            }
+        }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
@@ -1613,8 +1781,30 @@ fn run_core(
                 keptwipe::emptied_marker(),
                 status::unfinished_marker(Stage::Assemble),
                 status::unfinished_marker(Stage::Format),
+                status::format_began_marker(),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
+            }
+            // Haiku (RT14): from here the table may be one this boot can't
+            // see; the mark says so before the stage writes anything.
+            if let Some(boot) = ev.boot() {
+                let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
+                if let Err(e) = write_mark(sys, &status::restart_marker(), &text) {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, format!("bko-holt load: partition: {e}\n"));
+                }
             }
             if opts.json {
                 let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
@@ -1930,12 +2120,23 @@ fn run_core(
         }
         if s == Stage::Partition {
             // (And, for a kept header's container, that the disks are empty.)
-            let wrote = write_records(sys, &p.mapping.records).and_then(|()| {
-                if p.built.kept.is_empty() {
-                    return Ok(());
-                }
-                write_mark(sys, &keptwipe::emptied_marker(), &mark)
-            });
+            let wrote = write_records(sys, &p.mapping.records)
+                .and_then(|()| {
+                    if p.built.kept.is_empty() {
+                        return Ok(());
+                    }
+                    write_mark(sys, &keptwipe::emptied_marker(), &mark)
+                })
+                .and_then(|()| match ev.boot() {
+                    // (Haiku: the restart mark again, with what the
+                    // partitions begin with, for after the restart.)
+                    Some(boot) => {
+                        let heads = restart_heads(layout, &p, sys);
+                        let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &heads);
+                        write_mark(sys, &status::restart_marker(), &text)
+                    }
+                    None => Ok(()),
+                });
             if let Err(e) = wrote {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
@@ -2040,6 +2241,19 @@ fn run_core(
                 t0,
             );
             return (EXIT_FAILED, out, format!("bko-holt load: {msg}\n"));
+        }
+        // Haiku (RT14): format.began again once the disks show format
+        // done, with what format made on each target, which ties it to the
+        // disk after a restart before anything else writes there
+        // (`target::recorded_ours`).  Unwritten, the mark keeps the boot
+        // alone: after a restart the target is refused without --erase, as
+        // after a format that didn't end.
+        if let Some(boot) = ev.boot().filter(|_| s == Stage::Format) {
+            let heads = restart_heads(layout, &p, sys);
+            let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &heads);
+            if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
         }
         // open (J14): what it opened is load's own, an earlier session's:
         // each target it opened with no record of this session gets one,
@@ -2347,8 +2561,9 @@ fn dry_stage(
 // ---- one load at a time (J8) ---------------------------------------------
 
 /// The lock a --json --commit run holds for as long as it runs: a line of
-/// JSON, its pid and its start time (`crate::sys::process_start`), for a
-/// restarted bko-rescue to find it and for the stop to signal it.
+/// JSON, its pid and its start time (`crate::sys::process_start`), and on
+/// Haiku its boot (`crate::sys::boot_id`), for a restarted bko-rescue to
+/// find it and for the stop to signal it.
 pub fn lock_path() -> String {
     format!("{RUN_DIR}/load.lock")
 }
@@ -2362,30 +2577,52 @@ enum Holder {
     Stale,
 }
 
-/// Who holds the lock at PATH.
+/// Who holds the lock at PATH.  Asked only by a run that doesn't hold it
+/// (`Lock::take` before its own is made, text mode's look).
 fn holder(path: &std::path::Path) -> Holder {
-    holder_since(path, crate::sys::boot_time())
+    let boot = crate::sys::boot_id().and_then(Result::ok);
+    holder_since(path, boot.as_ref(), crate::sys::clock_boot_time())
 }
 
-/// holder, the system booted at BOOT where that is known (Haiku's: there
-/// no start time tells a reused pid, and `RUN_DIR` outlives a reboot), when
-/// a lock written before it is stale whatever its pid.
-fn holder_since(path: &std::path::Path, boot: Option<std::time::SystemTime>) -> Holder {
+/// holder, in the boot BOOT where that is known (Haiku's: there no start
+/// time tells a reused pid, and `RUN_DIR` outlives a reboot), when a lock
+/// whose `boot` is another boot's is stale whatever its pid.  Where the
+/// lock's boot and this one can't be compared there (CLOCK_BOOT, this
+/// boot's start by the clock, is Haiku's alone: `crate::sys::
+/// clock_boot_time`), a lock with no `boot` (an older bko-holt's, or one
+/// written in a boot whose identity couldn't be had) or a boot unknown
+/// now: stale when it names this process (no lock is this run's yet, so
+/// its pid has come round again: Haiku's team ids repeat from boot to
+/// boot), or was written before CLOCK_BOOT (the older bko-holt's own test,
+/// no worse than it was; a clock step can mislead it, which a lock with a
+/// `boot` never meets); else by its pid, as elsewhere.
+fn holder_since(
+    path: &std::path::Path,
+    boot: Option<&crate::sys::BootId>,
+    clock_boot: Option<std::time::SystemTime>,
+) -> Holder {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Holder::Stale;
     };
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    if let (Some(m), Some(b)) = (modified, boot) {
-        if m < b {
-            return Holder::Stale;
-        }
-    }
     let v = crate::json::parse(text.trim()).ok();
-    let Some(pid) = v
+    let theirs = v.as_ref().and_then(|v| v.get_str("boot"));
+    let pid = v
         .as_ref()
         .and_then(|v| v.get_u64("pid"))
-        .and_then(|p| u32::try_from(p).ok())
-    else {
+        .and_then(|p| u32::try_from(p).ok());
+    match (boot, theirs) {
+        (Some(b), Some(t)) if t != b.as_str() => return Holder::Stale,
+        (Some(_), Some(_)) => {}
+        _ => {
+            if let Some(cb) = clock_boot {
+                if pid == Some(std::process::id()) || modified.is_some_and(|m| m < cb) {
+                    return Holder::Stale;
+                }
+            }
+        }
+    }
+    let Some(pid) = pid else {
         // Not a lock's line: one being written now, or one left torn long
         // ago.
         let young = modified
@@ -2455,9 +2692,11 @@ impl Lock {
         let guard = sys.p(&format!("{}.takeover", lock_path()));
         let _ = mkdir_private(&sys.p(RUN_DIR));
         let me = std::process::id();
+        let boot = crate::sys::boot_id().and_then(Result::ok);
         let line = Obj::new()
             .set("pid", me)
             .set("start", crate::sys::process_start(me))
+            .set("boot", boot.as_ref().map(crate::sys::BootId::as_str))
             .build()
             .compact()
             + "\n";
@@ -5247,7 +5486,7 @@ mod tests {
                     assert!(in_cmd && !dry, "{n:?}");
                     in_cmd = false;
                 }
-                "stage" | "skip" | "stage_done" | "failed" | "problems" => {
+                "stage" | "skip" | "stage_done" | "failed" | "problems" | "restart_needed" => {
                     assert!(!in_cmd || dry, "{n:?}");
                     (in_cmd, dry) = (false, false);
                 }
@@ -5798,6 +6037,202 @@ mod tests {
             (Some(4), Some(4))
         );
         assert!(!t.p(&lock_path()).exists());
+    }
+
+    /// RT14 (haiku6): Haiku sees a new table's partitions only once
+    /// restarted.  A committed partition stage writes the restart mark
+    /// (this boot, and what the partitions begin with), and while it names
+    /// this boot no later stage of a committed run runs, whatever the
+    /// run's shape: a `--through` stops after partition's `stage_done`
+    /// (`restart_needed`, `end` with exit 6, nothing of assemble's), and so
+    /// do a `--through` that skips partition as done and an `--only
+    /// assemble` (bko-rescue's Start again, Try again and Go on run so).
+    /// `--only partition` has no later stage and ends 0.  After a restart
+    /// (another boot), a dry run, and where no restart is needed, nothing
+    /// stops.
+    #[test]
+    fn haiku_stops_after_partition_for_a_restart() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap().clone();
+        let (t, s) = blank_rescue("load-exec-restart", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            crate::parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+        }
+        let ran: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        // (sfdisk's table as the reguid test writes it, for partition's
+        // read-back; and at Haiku's raw node, for the restart mark's heads.)
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", &mbr).file("/dev/disk/vdb/raw", &mbr);
+                let raw = std::fs::OpenOptions::new().write(true).open(t.p("/dev/disk/vdb/raw")).unwrap();
+                raw.set_len(d.size_bytes).unwrap();
+                for p in &d.parts {
+                    let b = format!("/sys/block/vdb/vdb{}", p.number);
+                    t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                        .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                        .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                        .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                        .dir(&format!("{b}/holders"))
+                        .file(&format!("/dev/vdb{}", p.number), "");
+                }
+            }
+            Ok(Vec::new())
+        };
+        let never = || false;
+        let go = |a: &[&str], stages: &[Stage], boot: Option<Result<crate::sys::BootId, String>>| {
+            ran.borrow_mut().clear();
+            let lines = RefCell::new(Vec::new());
+            let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
+            let (code, _, err) = run_core(
+                &l,
+                &opts_of(a),
+                &s,
+                stages,
+                &step,
+                &mut Events::to(&mut sink, &never).booted_at(boot),
+            );
+            let evs: Vec<Value> = lines
+                .into_inner()
+                .iter()
+                .map(|l| crate::json::parse(l).unwrap())
+                .collect();
+            (code, evs, err)
+        };
+        let id = |c: &str| crate::sys::BootId::parse(&c.repeat(32)).unwrap();
+        let (id0, id1) = (id("0"), id("1"));
+        let b0 = Some(Ok(id0.clone()));
+        let b1 = Some(Ok(id1.clone()));
+        let restarted = |evs: &[Value], next: &str| {
+            let r = &of_kind(evs, "restart_needed");
+            assert_eq!(r.len(), 1, "{:?}", names(evs));
+            assert_eq!((r[0].get_str("stage"), r[0].get_str("next")), (Some("partition"), Some(next)));
+            assert!(r[0].get_str("why").unwrap().contains(&format!("restart it, then run the same load again; it goes on from {next}")));
+            let end = evs.last().unwrap();
+            assert_eq!((end.get_u64("exit"), end.get_bool("stopped")), (Some(6), Some(false)));
+            assert!(!of_kind(evs, "stage").iter().any(|e| e.get_str("stage") == Some(next)), "{:?}", names(evs));
+        };
+        let through = ["--map", "vda=vdb", "--through", "assemble", "--commit", "--json"];
+        let both = [Stage::Partition, Stage::Assemble];
+        let (code, evs, err) = go(&through, &both, b0.clone());
+        assert_eq!(code, EXIT_RESTART, "{err}");
+        assert_order(&evs);
+        let n = names(&evs);
+        assert_eq!(&n[n.len() - 3..], ["stage_done", "restart_needed", "end"], "{n:?}");
+        restarted(&evs, "assemble");
+        assert!(!ran.borrow().iter().any(|c| c.starts_with("zpool")), "{:?}", ran.borrow());
+        assert!(err.contains("bko-holt load: this system sees the new partitions only once restarted"), "{err}");
+        assert!(std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap().contains("RESTART: this system sees"));
+        // The mark: the layout's, this boot, what vdb's partitions begin with.
+        let mark = std::fs::read_to_string(t.p(&status::restart_marker())).unwrap();
+        let want = format!("\ntarget vda vdb\nboot_id {}\nheads vdb ", id0.as_str());
+        assert!(mark.starts_with("layout ") && mark.contains(&want), "{mark}");
+        // The same run again, partition skipped as done: it stops before
+        // assemble all the same.
+        let (code, evs, _) = go(&through, &both, b0.clone());
+        assert_eq!(code, EXIT_RESTART);
+        assert!(of_kind(&evs, "skip").iter().any(|e| e.get_str("stage") == Some("partition")), "{:?}", names(&evs));
+        restarted(&evs, "assemble");
+        // `--only assemble` in the same boot: the same.
+        let only_asm = ["--map", "vda=vdb", "--only", "assemble", "--commit", "--json"];
+        let (code, evs, _) = go(&only_asm, &[Stage::Assemble], b0.clone());
+        assert_eq!(code, EXIT_RESTART);
+        restarted(&evs, "assemble");
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // After the restart (another boot): assemble runs.
+        let (code, evs, err) = go(&only_asm, &[Stage::Assemble], b1.clone());
+        assert!(of_kind(&evs, "restart_needed").is_empty(), "{code} {err}");
+        assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{:?}", names(&evs));
+        // Format after the restart: format.began names this boot as it
+        // begins.  (Here format's read-back fails, the stand-in steps
+        // making nothing: a format that didn't end leaves the boot alone,
+        // no heads, so after another restart its target is no one's.)
+        let only_fmt = ["--map", "vda=vdb", "--only", "format", "--commit", "--json"];
+        let began = RefCell::new(None::<String>);
+        let fmt_step = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys, e: &mut Events<'_>, a: &At| {
+            began
+                .borrow_mut()
+                .get_or_insert_with(|| std::fs::read_to_string(t.p(&status::format_began_marker())).unwrap_or_default());
+            step(c, f, x, e, a)
+        };
+        let lines = RefCell::new(Vec::new());
+        let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
+        let (code, _, err) = run_core(&l, &opts_of(&only_fmt), &s, &[Stage::Format], &fmt_step, &mut Events::to(&mut sink, &never).booted_at(b1.clone()).clock_boot(Some(UNIX_EPOCH + Duration::from_secs(1_800_000_600))));
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("format ran, but the disks don't show it done"), "{err}");
+        let began = began.into_inner().unwrap();
+        // (With the clock's boot beside the identity, for an older
+        // bko-holt, which reads only `boot SECS`.)
+        assert!(began.starts_with("layout ") && began.ends_with(&format!("\ntarget vda vdb\nboot_id {}\nboot 1800000600\n", id1.as_str())), "{began}");
+        assert_eq!(std::fs::read_to_string(t.p(&status::format_began_marker())).unwrap(), began);
+        // The partition stage alone: nothing after it to stop before.
+        let only = ["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit", "--json"];
+        let (code, evs, err) = go(&only, &[Stage::Partition], b0.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(of_kind(&evs, "restart_needed").is_empty());
+        let refused = |evs: &[Value], stage: &str| {
+            let f = &of_kind(evs, "failed");
+            assert_eq!(f.len(), 1, "{:?}", names(evs));
+            assert_eq!((f[0].get_str("code"), f[0].get_str("stage")), (Some("commit_refused"), Some(stage)));
+            assert!(of_kind(evs, "restart_needed").is_empty());
+            assert!(!of_kind(evs, "stage").iter().any(|e| e.get_str("stage") == Some(stage)), "{:?}", names(evs));
+        };
+        // An older bko-holt's restart mark, its boot by the clock (`boot
+        // SECS`): no boot tells whether a restart came since, in this boot
+        // or another, so assemble writes nothing (fail safe), and the
+        // partition stage, which writes the mark anew, still runs.
+        let marked = std::fs::read_to_string(t.p(&status::restart_marker())).unwrap();
+        let old = marked.replace(&format!("boot_id {}", id0.as_str()), "boot 1800000000");
+        assert!(old.contains("\nboot 1800000000\n"), "{old}");
+        t.file(&status::restart_marker(), old.as_str());
+        for b in [&b0, &b1] {
+            ran.borrow_mut().clear();
+            let (code, evs, err) = go(&only_asm, &[Stage::Assemble], b.clone());
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            refused(&evs, "assemble");
+            assert!(err.contains("names no boot this bko-holt can tell") && err.contains("run the partition stage again"), "{err}");
+            assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        }
+        let (code, _, err) = go(&only, &[Stage::Partition], b1.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(std::fs::read_to_string(t.p(&status::restart_marker())).unwrap().contains(&format!("\nboot_id {}\n", id1.as_str())));
+        let (code, evs, _) = go(&only_asm, &[Stage::Assemble], b1.clone());
+        assert_eq!(code, EXIT_RESTART);
+        restarted(&evs, "assemble");
+        // A boot whose identity can't be had: no committed stage from
+        // partition on writes anything, a dry run as before.
+        let unknown = Some(Err("no rootfs".to_string()));
+        for (a, st, name) in [(&only[..], Stage::Partition, "partition"), (&only_asm[..], Stage::Assemble, "assemble")] {
+            ran.borrow_mut().clear();
+            let (code, evs, err) = go(a, &[st], unknown.clone());
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            refused(&evs, name);
+            assert!(err.contains("this system's boots can't be told apart (no rootfs)"), "{err}");
+            assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        }
+        let dry_only = ["--map", "vda=vdb", "--only", "assemble", "--json"];
+        let (code, evs, err) = go(&dry_only, &[Stage::Assemble], unknown.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(of_kind(&evs, "failed").is_empty());
+        // A dry run writes nothing: nothing to restart for.
+        let dry = ["--map", "vda=vdb", "--through", "assemble", "--erase", "/dev/vdb", "--json"];
+        let (code, evs, err) = go(&dry, &both, b0.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(of_kind(&evs, "restart_needed").is_empty());
+        assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")));
+        // Linux and the BSDs (no restart needed): assemble runs after
+        // partition, as before.
+        let again = ["--map", "vda=vdb", "--through", "assemble", "--erase", "/dev/vdb", "--commit", "--json"];
+        let (_, evs, _) = go(&again, &both, None);
+        assert!(of_kind(&evs, "restart_needed").is_empty());
+        assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{:?}", names(&evs));
+        assert_eq!(restart_boot().is_some(), cfg!(target_os = "haiku"));
     }
 
     /// A stop asked for while a step runs: that step ends, then stopping,
@@ -6534,10 +6969,12 @@ mod tests {
             let l2 = Lock::take(&s).unwrap_or_else(|e| panic!("{line}: {e:?}"));
             drop(l2);
         }
-        // Held by a live load (this process, as it started).
+        // Held by a live load (this process, as it started, in this boot
+        // where one is told: Haiku's).
         let held = Obj::new()
             .set("pid", me)
             .set("start", crate::sys::process_start(me))
+            .set("boot", crate::sys::boot_id().and_then(Result::ok).as_ref().map(crate::sys::BootId::as_str))
             .build()
             .compact()
             + "\n";
@@ -6599,19 +7036,68 @@ mod tests {
         assert!(err.contains("another bko-holt load is running"), "{err}");
         // Not ours to remove.
         assert_eq!(std::fs::read_to_string(t.p(&lock_path())).unwrap(), held);
-        // Where the boot time is known (Haiku's), a lock older than the
-        // boot is stale, even with a live pid.
+        // Where the boot is known (Haiku's), a lock of another boot is
+        // stale, even with a live pid; one of this boot goes by its pid,
+        // whatever its age or the clock (the clock less the uptime said
+        // nothing once set).
         let at = t.p(&lock_path());
+        let (this, other) = (
+            crate::sys::BootId::parse(&"c".repeat(32)).unwrap(),
+            crate::sys::BootId::parse(&"d".repeat(32)).unwrap(),
+        );
         let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
-        assert_eq!(holder_since(&at, Some(hour_ago)), Holder::Live(Some(me)));
-        std::fs::File::options()
-            .write(true)
-            .open(&at)
-            .unwrap()
-            .set_modified(hour_ago - Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(holder_since(&at, Some(hour_ago)), Holder::Stale);
-        assert_eq!(holder_since(&at, None), Holder::Live(Some(me)));
+        let lock_of = |pid: u32, b: Option<&crate::sys::BootId>| {
+            Obj::new().set("pid", pid).set("start", None::<String>).set("boot", b.map(crate::sys::BootId::as_str)).build().compact() + "\n"
+        };
+        let aged = |secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(&at)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+        // A live pid not ours (a child's), as an older bko-holt's would be.
+        let mut kid = Command::new("sleep").arg("60").spawn().unwrap();
+        let k = kid.id();
+        t.file(&lock_path(), lock_of(k, Some(&other)).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, Some(&this), None), Holder::Stale);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        t.file(&lock_path(), lock_of(k, Some(&this)).as_str());
+        aged(30 * 86400);
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(k)));
+        // One with no boot (an older bko-holt's, or one written where the
+        // identity couldn't be had), on Haiku (the clock's boot known):
+        // stale once older than the clock's boot, as the older bko-holt
+        // had it (review of 440d50a1: a power-off left it, and its pid
+        // came round again), else by its pid...
+        t.file(&lock_path(), lock_of(k, None).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(k)));
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Live(Some(k)));
+        aged(7200);
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        // ...and so is one of a boot unknown now, by the clock.
+        t.file(&lock_path(), lock_of(k, Some(&other)).as_str());
+        aged(7200);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        // Elsewhere (no clock's boot) by its pid alone, as ever.
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        t.file(&lock_path(), lock_of(k, None).as_str());
+        aged(7200);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        kid.kill().unwrap();
+        kid.wait().unwrap();
+        // A boot-less lock that names this process, on Haiku: not this
+        // run's (none is yet), its pid come round again; elsewhere by pid.
+        t.file(&lock_path(), lock_of(me, None).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(me)));
+        t.file(&lock_path(), lock_of(me, Some(&this)).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(me)));
+        t.file(&lock_path(), held.as_str());
         // A takeover under way (its guard young): a stale lock waits for
         // it, and stays as it is.
         let stale = format!("{{\"pid\":{gone},\"start\":null}}\n");

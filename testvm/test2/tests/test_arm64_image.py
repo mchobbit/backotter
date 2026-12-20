@@ -249,6 +249,7 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
             + entry("BackOtter menu (run from RAM)", "bko-rescue-toram", "toram", "    ")
             + entry(f"BackOtter menu (run from RAM, serial console {serial})", "bko-rescue-toram-serial", sc + " toram",
                     "    ")
+            + entry("BackOtter rescue (dry run)", "bko-rescue-dry-run", "bko.dry-run", "    ")
             + '    menuentry "Reboot" --id bko-reboot {\n        reboot\n    }\n'
             + '    if [ "$grub_platform" = "efi" ]; then\n'
             + '    menuentry "UEFI firmware settings" --id bko-fwsetup {\n        fwsetup\n    }\n'
@@ -363,7 +364,7 @@ class BootMenuHarness(unittest.TestCase):
         for test in (True, False):
             checks = BT.menu_shape_checks(spec_menu(test=test).encode())
             self.assertEqual([n for n, _, _ in checks],
-                             ["menu-top", "menu-timeout", "menu-restore", "menu-lowmem", "menu-paths"])
+                             ["menu-top", "menu-timeout", "menu-restore", "menu-lowmem", "menu-dry-run", "menu-paths"])
             self.assertTrue(all(ok for _, ok, _ in checks), checks)
         bad = dict((n, ok) for n, ok, _ in BT.menu_shape_checks(spec_menu(hide_restore=True).encode()))
         self.assertFalse(bad["menu-restore"])
@@ -371,6 +372,26 @@ class BootMenuHarness(unittest.TestCase):
         self.assertFalse(bad["menu-timeout"])
         flipped = spec_menu().replace('menuentry "Restore this PC" --id bko-restore-ram', 'menuentry "Restore" --id bko-restore-ram')
         self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(flipped.encode()))["menu-top"])
+        # The dry run's entry (rescue-tui.md, D14): there, titled so, and bko.dry-run on it alone.
+        for bad in (spec_menu().replace("--id bko-rescue-dry-run", "--id x"),
+                    spec_menu().replace('"BackOtter rescue (dry run)"', '"Dry run"'),
+                    spec_menu().replace("$bko_media nomodeset ---", "$bko_media nomodeset bko.dry-run ---")):
+            self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(bad.encode()))["menu-dry-run"])
+        # An image from before RT13 (its console's old menu first) has no dry run's entry: not
+        # wanted there (D7).  One whose console shows bko-rescue first wants it.
+        no_dry = spec_menu().replace("--id bko-rescue-dry-run", "--id x")
+        checks = BT.menu_shape_checks(no_dry.encode())
+        old_log = b"BackOtter rescue stick (placeholder console) on backotter\r\n  1) Shell\r\nChoose [1-6]: "
+        new_log = (b"BackOtter rescue stick: the menu, on backotter\r\n\x1b[7m Arrows: move | s: shell | "
+                   b"L: lines | C: colour | P: plain\x1b[0m\r\nChoose [1-6]: ")
+        gated = dict((n, (ok, d)) for n, ok, d in BT.dry_run_gate(checks, old_log))
+        self.assertTrue(gated["menu-dry-run"][0], gated["menu-dry-run"])
+        self.assertIn("before RT13", gated["menu-dry-run"][1])
+        self.assertEqual([c for c in BT.dry_run_gate(checks, old_log) if c[0] != "menu-dry-run"],
+                         [c for c in checks if c[0] != "menu-dry-run"], "only menu-dry-run")
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, new_log))["menu-dry-run"])
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, old_log + new_log))["menu-dry-run"])
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, b"login: "))["menu-dry-run"])
         gone = spec_menu().replace("--id bko-rescue-toram-serial", "--id x")
         checks = dict((n, (ok, d)) for n, ok, d in BT.menu_shape_checks(gone.encode()))
         self.assertEqual(checks["menu-paths"], (False, "missing: other>bko-rescue-toram-serial"))
@@ -1309,12 +1330,13 @@ class MakeImgMenu(unittest.TestCase):
             "other>bko-rescue-serial": f"BackOtter menu (serial console {serial})",
             "other>bko-rescue-toram": "BackOtter menu (run from RAM)",
             "other>bko-rescue-toram-serial": f"BackOtter menu (run from RAM, serial console {serial})",
+            "other>bko-rescue-dry-run": "BackOtter rescue (dry run)",
             "other>bko-reboot": "Reboot",
             "other>bko-fwsetup": "UEFI firmware settings"})
         self.assertEqual(list(other), [
             "other>bko-restore-serial", "other>bko-backup-serial", "other>bko-rescue",
             "other>bko-rescue-nomodeset", "other>bko-rescue-serial", "other>bko-rescue-toram",
-            "other>bko-rescue-toram-serial", "other>bko-reboot", "other>bko-fwsetup"])
+            "other>bko-rescue-toram-serial", "other>bko-rescue-dry-run", "other>bko-reboot", "other>bko-fwsetup"])
         # No submenu inside Other Options..., no Advanced or "more", no low-RAM entries.
         self.assertFalse([p for p, i in t.items() if i["depth"] > 1], t.keys())
         self.assertFalse([p for p in t if p.split(">")[-1] in ("more", "advanced") or ">more>" in p
@@ -1334,6 +1356,7 @@ class MakeImgMenu(unittest.TestCase):
         top = sc if test else []
         own = {"other>bko-rescue-nomodeset": ["nomodeset"], "other>bko-rescue-serial": sc,
                "other>bko-rescue-toram": ["toram"], "other>bko-rescue-toram-serial": sc + ["toram"],
+               "other>bko-rescue-dry-run": ["bko.dry-run"],
                "other>bko-backup-serial": sc + ["bko.stick-backup"],
                "other>bko-restore-serial": sc + ["bko.restore"],
                "bko-backup-ram": top + ["toram", "bko.lowmem=auto", "bko.stick-backup"],

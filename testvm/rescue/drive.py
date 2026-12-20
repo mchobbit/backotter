@@ -239,8 +239,17 @@ class Drive:
     def take(self, data):
         self.out += data
         if self.to_plain_pending:
+            # (PLAIN_HEAD can come split across reads, as a 9600-baud line gives them: a tail
+            # that may be its start waits for the next read.)
+            data = getattr(self, "_pend", b"") + data
+            self._pend = b""
             i = data.find(PLAIN_HEAD)
             if i < 0:
+                k = next((k for k in range(min(len(data), len(PLAIN_HEAD) - 1), 0, -1)
+                          if PLAIN_HEAD.startswith(data[-k:])), 0)
+                if k:
+                    self._pend = data[-k:]
+                    data = data[:-k]
                 return self.screen.feed(data)
             self.screen.feed(data[:i])
             self.screen.end()

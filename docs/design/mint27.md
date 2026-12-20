@@ -10,9 +10,12 @@ moved to dracut. Its installer is no longer Ubiquity: it is Mint's own
 
 - Done: the design doc (this file), the `SUPPORTED` row, unit tests, and a
   scenario.
-- Not written: a bootstrap. See "A bootstrap", below.
-- Not run: a QEMU rehearsal, a HoltTest, a BackShot1 run, and an adversarial
-  review of the `holt/src` change.
+- Written, not rehearsed: the bootstrap `testvm/realworld/mint27-bootstrap.sh`,
+  its QEMU rehearsal `mint27-bootstrap-qemu.sh`, their unit tests
+  (`testvm/test2/tests/test_mint27_bootstrap.py`), and the bs1-all row
+  `bs-mint27`. See "A bootstrap", below.
+- Not run: the QEMU rehearsal, a HoltTest, a BackShot1 run, and an
+  adversarial review of the `holt/src` change.
 
 Every fact below comes from reading the ISO's files without root. Nothing
 was installed or booted.
@@ -285,86 +288,100 @@ The difference from Mint 22.3 (Ubiquity) is the layout:
     the offset is fixed by hand**. The system still boots. This is existing
     behaviour, the same for every swapfile system.
   - holt **refuses** `--reformat /=btrfs` on such a source (`swap_refused`).
-    That is BackShot1's R3 round. A run on x13 will have R3 refused unless
+    That is BackShot1's R3 round. A run on x13 would have R3 refused unless
     the swapfile is made smaller than the RAM at install time (the UI's
     "Swapfile size"), or R3 is skipped.
-  - **The user decides** which.
+  - **The bootstrap makes the swapfile smaller than the RAM**, as a person
+    would in the UI: where the recommendation is at least the RAM, it uses
+    the size the UI recommends for a non-laptop (the square root of the RAM
+    in GB, shown to one decimal). It writes no `62` drop-in and no
+    `resume_offset=`, so R3 runs. A person who installs by hand and keeps
+    the laptop default gets the hibernating layout, and R3 is refused.
 - **SSH.** The image has no openssh-server. bs1-adopt installs it with
   `apt-get install -y openssh-server` (it needs the network), together with
-  the other tools it adds. An offline bootstrap would have to bring the debs
-  itself, as deepin-bootstrap.sh does.
+  the other tools it adds. The bootstrap brings the debs itself, as
+  deepin-bootstrap.sh does (below), so bs1-adopt then needs no network.
 - **Removed tools.** The installed system has no fdisk or gparted
   (live-installer purges them). BackShot1 does not use them; bko-holt's load
   runs from the stick.
-- **bs1-all.** A Mint 27 row belongs beside `lib-mint`, once a run passes.
+- **bs1-all.** The row `bs-mint27` (lane x13, attended, unlock drive,
+  first boot typed) runs mint27-bootstrap.sh. The ISO must first be put in
+  `/bkoscratch/rebuild-inputs/mint27` on a farm host.
 
 ## A bootstrap
 
-No `testvm/realworld/mint27-bootstrap.sh` was written. The pattern for one is
-clear:
-- `linuxlite-bootstrap.sh` replays Calamares on an Ubuntu 26.04 casper
-  squashfs, chrooted into from the rescue stick;
-- `linuxlite-bootstrap-qemu.sh` rehearses it;
-- `testvm/test2/tests/` holds the unit tests.
+**Status: written, not rehearsed (2026-12-20).** Nothing in it has run on a
+disk. It was written from the installer's code, and only its pure functions
+are tested:
+- `testvm/realworld/mint27-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME`
+  replays live-installer 2026.12.14.1's "Erase disk" with "Encrypt", steps
+  1–13 above, in the installer's order. The live root is the ISO's squashfs
+  under a tmpfs overlay; the target is the live root's `/target`. Before it
+  erases, it checks that the installer's code holds the commands it replays
+  (word for word), and stops if it doesn't. The header lists every place
+  where it is not the installer.
+- `testvm/realworld/mint27-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]`
+  rehearses it. Port 3051, NVMe serial BKOMINTTEST, host mint27test, 8 GiB
+  RAM, OVMF Secure Boot build with an empty store. Four boots: rescue, then
+  mint27 (typed, then bs1-adopt twice), then mint27-drive, then
+  mint27-nodrive.
+- `testvm/test2/tests/test_mint27_bootstrap.py` tests the arguments, the
+  swapfile rule against the installer's own function, the file texts to
+  the byte, the order of the replay, and the rehearsal's family D record
+  and crypttab line.
 
-live-installer's automated path is shorter than Calamares', and every
-command it runs is listed above. It is not written because the gate
-requires a QEMU rehearsal of the bootstrap on a KVM host, and none could
-run here. An untested script of about 600 lines that erases a disk, plus a
-rehearsal script of about 550 lines, should not go onto a testbed unseen.
+Its choices:
+- **The swapfile is smaller than the RAM** (see "BackShot1 for Mint 27"
+  above). The bootstrap computes the installer's recommendation with the
+  installer's own `is_laptop` and `get_swapfile_recommended_mb`, run from
+  the image. If that is at least the RAM, it uses the non-laptop size. It
+  prints `swapfile: N MB`, and checks that no `62` drop-in and no
+  `resume_offset` were written.
+- **openssh-server's debs:** kept beside the ISO in
+  `linuxmint-27-xfce-64bit.debs/` with a SHA256SUMS. If they are missing or
+  their sums are wrong, they are downloaded once with the live root's apt,
+  before the disk is erased (this needs the network). They are `dpkg -i`'d
+  into the target after the installer's steps, followed by root by key, the
+  fixed host key, and avahi. The bs1-all driver stages only the ISO, so a
+  BackShot1 run downloads the debs each time (the stick's wired network).
+- **Language packs:** the purge list is the ISO's
+  `casper/filesystem.manifest-remove` less what the installer's own
+  `keep_language_packages` keeps for en_US. That function is run from the
+  image.
+- **Stops where the installer only warns:** a failed `dpkg -i` of the boot
+  loader, a failed grub-install, no "Linux Mint" GRUB entry, or a Broadcom
+  card that would need broadcom-sta-dkms.
 
-**What the script must replay** (steps 1–13 above), with the usual
-BackShot1 contract. Its usage line would be `SERIAL ISO KEYS_DIR HOSTNAME`,
-the same as linuxlite-bootstrap.sh:
-- **Disk choice and the live root.** The disk is chosen by serial only, with
-  the same guards. The live root is the ISO's squashfs under a tmpfs
-  overlay; the target is mounted at the live root's `/target`.
-- **Partitions** with the live root's `parted`, `mkfs.vfat`, `mkfs.ext4`
-  and `cryptsetup`, exactly as step 1. The LUKS passphrase is read from
-  `KEYS_DIR/disk-passphrase` on stdin.
-- **The swapfile size** from the stick's RAM and its laptop test. On x13 it
-  is RAM × 1.1, and the resume drop-in is written. Alternatively, a flag
-  for a smaller swapfile, if the user wants R3 to run.
-- **The rsync** with live-installer's options and excludes, then the
-  kernel and initrd copy, then the purge of the remove manifest. The list
-  is in the ISO's `casper/filesystem.manifest-remove`.
-- **The user** `tester`, with a random password in `/root/tester-password`.
-  Root locked.
-- **The written files:** fstab, crypttab, host name and hosts, the locale
-  and time zone, the keyboard, the initramfs `modules`, grub.d `61` (and
-  `62`), and `tmpfiles.d/encrypted-swap.conf`.
-- **GRUB:** the four pool debs `dpkg -i`'d, the mok files removed,
-  `grub-install --force --target=x86_64-efi DISK` with efivarfs (so the
-  NVRAM entry `ubuntu` is made, as by the installer), memtest86+ purged,
-  `update-grub` with os-prober off while building (a deviation, as in the
-  other bootstraps), then `adjust-grub-title`.
-- **The initramfs:** `update-initramfs -t -u -k all`, then remove the
-  `live` hook and run `update-initramfs -u -k all`.
-- **BackShot1's SSH.** openssh-server's debs, which the ISO lacks: fetched
-  once with the network and kept beside the ISO with a SHA256SUMS
-  (deepin-bootstrap.sh's way). Then root by key, the fixed host key, and
-  avahi enabled.
-- **Checks:** the passphrase in no file of the target; the initramfs's
-  `cryptroot/crypttab` names `cryptroot`. Then close the mapping. Prints
-  `BKO-MINT27-INSTALL-OK`.
+**What the rehearsal must show** (the gate's QEMU run, on a KVM host):
+- The replay runs to `BKO-MINT27-INSTALL-OK` and the teardown leaves
+  nothing mounted or open.
+- grub-install makes the NVRAM entry `ubuntu` for `\EFI\ubuntu\shimx64.efi`
+  (assumption 2, below), and the firmware boots it.
+- The layout to the sector: p1 2048+1050624, p2 1052672+4194304, p3 from
+  5246976, LUKS2 aes-xts-plain64 512-bit argon2id.
+- fstab, crypttab and `61_live-installer.cfg` to the byte. No `62` and no
+  `resume=` on the command line.
+- The purge leaves no live package and doesn't break dpkg. `passwd -dl root`
+  locks root.
+- The downloaded openssh-server debs install cleanly after the purge and
+  autoremove (`dpkg --audit` is empty).
+- The first boot asks once behind Plymouth. bs1-adopt records family D and
+  adds the keyscript to `luks,discard,tries=3`. The drive boot then unlocks
+  with nothing typed, and the boot without the drive still takes a typed
+  passphrase.
+- `cryptdevice=` on the command line is harmless (assumption 5).
 
-**The `-qemu` rehearsal** would follow linuxlite-bootstrap-qemu.sh:
-- a blank NVMe disk with serial BKOMINTTEST and a fake mybig512;
-- OVMF with Secure Boot supported but off;
-- one passphrase typed blind behind Plymouth (initramfs-tools, family D;
-  GRUB asks nothing);
-- then bs1-adopt, and boots with the drive unlocking.
-
-QEMU shows no battery, so the laptop path (the resume drop-in) is only
-reached with a fake chassis type (`-smbios type=3,...`).
+QEMU shows no battery and no portable chassis, so the laptop branch (the
+smaller-than-recommended size) is reached only on x13. The unit tests cover
+it.
 
 **Without a bootstrap: the user's own install** (README "Asking for a run",
 option 3):
 1. Boot the ISO on the testbed.
 2. Pick "Erase disk", tick "Encrypt", and type the testbed's
    `keys/disk-passphrase`.
-3. Leave the swapfile at its default, or set it below the RAM so that R3
-   can run.
+3. Set the swapfile below the RAM so that R3 can run, as the bootstrap
+   does, or leave the default and skip R3.
 4. Make any user.
 5. Boot the installed system, run `sudo sh .../backshot1/bs1-adopt` from
    the stick's partition 4, with the network up (for openssh-server), and
@@ -380,8 +397,9 @@ That covers the BackShot1 run. It does not cover the gate's QEMU rehearsal.
 2. **The NVRAM label is `ubuntu`.** grub-install lower-cases
    GRUB_DISTRIBUTOR for its bootloader id and uses that as the label.
 3. **The swap size on x13.** The laptop test (`/sys/class/power_supply`, DMI
-   chassis) should say "laptop" there, so `resume_offset` should be on the
-   command line. Not seen.
+   chassis) should say "laptop" there, so the installer would put
+   `resume_offset` on the command line. The bootstrap then picks the smaller
+   size. Not seen.
 4. **Hands-free unlock.** bs1-luks's family D keyscript works on
    live-installer's `cryptroot` crypttab line (`luks,discard,tries=3`) as
    it did on Mint 22.3's. Not run.
@@ -407,7 +425,8 @@ That covers the BackShot1 run. It does not cover the gate's QEMU rehearsal.
   - Fixing it would change dump output for every OS, so it is only flagged
     here.
   - The scenario's test compares the value trimmed.
-- **The bootstrap and its QEMU rehearsal** (above). The gate needs them.
+- **The bootstrap's QEMU rehearsal** (above). The gate needs it. The
+  bootstrap is written but has never run.
 - **An adversarial review** of the `holt/src` change, a HoltTest guest or
   run of a Mint 27 restore with an fsmeta/judge comparison, the user's
-  approval, a BackShot1 run, and the bs1-all row.
+  approval, and a BackShot1 run (row `bs-mint27`).

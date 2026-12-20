@@ -180,6 +180,33 @@ class CopyPngs(unittest.TestCase):
         self.assertIn("usr/share/plymouth/themes/spinner/entry.png is a link to "
                       "/usr/share/pixmaps/ubuntu-logo-text-dark.png", r.stderr)
 
+    def test_a_relative_link_out_of_the_root_is_refused(self):
+        (self.t / "host-lock.png").write_bytes(PNG + b"host")
+        (self.src / "lock.png").unlink()
+        os.symlink("../../../../../../host-lock.png", self.src / "lock.png")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("usr/share/plymouth/themes/spinner/lock.png resolves to ", r.stderr)
+        self.assertIn("host-lock.png, outside the base's tree here", r.stderr)
+        self.assertFalse((self.dst / "lock.png").exists())
+
+    def test_a_spinner_directory_that_leads_out_of_the_root_is_refused(self):
+        host = self.t / "host-spinner"
+        self.src.rename(host)
+        os.symlink(host, self.src)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("usr/share/plymouth/themes/spinner resolves to ", r.stderr)
+        self.assertIn("host-spinner, outside the base's tree here", r.stderr)
+
+    def test_a_spinner_directory_linked_inside_the_root_is_followed(self):
+        inside = self.root / "usr/share/plymouth/themes/spinner-real"
+        self.src.rename(inside)
+        os.symlink("spinner-real", self.src)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("== Plymouth theme bko: 103 PNGs", r.stdout)
+
     def test_a_dangling_link_is_refused(self):
         (self.src / "bullet.png").unlink()
         os.symlink("nowhere.png", self.src / "bullet.png")
@@ -231,6 +258,10 @@ class BuildScript(unittest.TestCase):
         self.assertLess(text.index('\nplymouth_theme "$root"\n'), text.index("\n# --- Checks"))
         self.assertIn("ENABLE_UNITS=(backotter-key-access.service backotter-splash-guard.timer)\n", text)
         self.assertIn("in_root sh -n /usr/lib/backotter/splash-guard\n", text)
+        # A full build refuses a base without plymouth before the apt install.
+        early = text.index('[[ -n $REFRESH_FROM || -d $SLIM/rootfs/$SPINNER_THEME ]] ||\n')
+        self.assertLess(text.index("\nSPINNER_THEME="), early)
+        self.assertLess(early, text.index("\ncheck_bin_files() {"))
         # Only additions: the theme's files are new, no base file is edited.
         self.assertIn("ALLOWED_WHITEOUTS=(/etc/apt/sources.list.d/cdrom.sources)\n", text)
 

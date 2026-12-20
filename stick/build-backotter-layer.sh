@@ -220,6 +220,10 @@ OUT=$3
 [[ $EUID -eq 0 ]] || die "must run as root"
 [[ -f $SOURCE_ISO ]] || die "no such ISO: $SOURCE_ISO"
 [[ -d $SLIM/rootfs ]] || die "$SLIM has no rootfs/ (run slim-base-layer.sh first)"
+# A full build needs the base's spinner theme (plymouth_theme): refused here,
+# not after the apt install and the DKMS build.  (plymouth_theme checks again.)
+[[ -n $REFRESH_FROM || -d $SLIM/rootfs/$SPINNER_THEME ]] ||
+    die "the base has no $SPINNER_THEME: build the slim with plymouth (slim-base-layer.sh; docs/design/plymouth.md, PL3)"
 [[ -d $here/layer ]] || die "missing $here/layer"
 [[ -f $here/$BCACHEFS_KEY ]] || die "missing $here/$BCACHEFS_KEY"
 command -v mksquashfs >/dev/null || die "missing mksquashfs"
@@ -364,15 +368,21 @@ holt_api() {
 # its Secure-Boot-off badge only when the file is there; the look has none)
 # and the names stick/layer has (the spinner's watermark.png is a link to
 # Ubuntu's logo; ours wins).  A link is followed, but only a relative one: an
-# absolute one would name a file on the build host.  Then two-step's
-# must-haves: without lock.png, entry.png or bullet.png, or with no throbber
-# frames, it fails with no error and plymouth shows bgrt (PL1b).
+# absolute one would name a file on the build host (ROOT is an overlay mount,
+# not a chroot).  So is a relative one, or a link in the spinner directory's
+# own path, that leads out of ROOT: each PNG and the directory must resolve
+# inside it.  Then two-step's must-haves: without lock.png, entry.png or
+# bullet.png, or with no throbber frames, it fails with no error and plymouth
+# shows bgrt (PL1b).
 plymouth_theme() {
-    local src=$1/$SPINNER_THEME dst=$1/$BKO_THEME p n copied=0 frames
+    local src=$1/$SPINNER_THEME dst=$1/$BKO_THEME p n r top copied=0 frames
     [[ -f $dst/bko.plymouth && -f $dst/watermark.png ]] ||
         die "no $BKO_THEME/bko.plymouth or watermark.png: stick/layer's files are missing"
     [[ -d $src ]] ||
         die "the base has no $SPINNER_THEME: build the slim with plymouth (slim-base-layer.sh; docs/design/plymouth.md, PL3)"
+    top=$(realpath "$1")
+    r=$(realpath "$src")
+    [[ $r == "$top"/* ]] || die "$SPINNER_THEME resolves to $r, outside the base's tree here"
     for p in "$src"/*.png; do
         [[ -e $p || -L $p ]] || continue
         n=${p##*/}
@@ -380,8 +390,11 @@ plymouth_theme() {
         if [[ -L $p && $(readlink "$p") == /* ]]; then
             die "$SPINNER_THEME/$n is a link to $(readlink "$p"), outside the base's tree here"
         fi
-        [[ -f $p ]] || die "$SPINNER_THEME/$n is no file"
-        install -o root -g root -m 644 "$p" "$dst/$n"
+        # (realpath fails on a dangling link on macOS, where the unit test runs too.)
+        r=$(realpath "$p" 2>/dev/null) || r=""
+        [[ -n $r && -f $r ]] || die "$SPINNER_THEME/$n is no file"
+        [[ $r == "$top"/* ]] || die "$SPINNER_THEME/$n resolves to $r, outside the base's tree here"
+        install -o root -g root -m 644 "$r" "$dst/$n"
         copied=$((copied + 1))
     done
     for n in lock.png entry.png bullet.png throbber-0001.png; do

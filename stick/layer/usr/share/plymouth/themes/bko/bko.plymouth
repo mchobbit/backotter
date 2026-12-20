@@ -38,7 +38,9 @@ ProgressBarBackgroundColor=0x374151
 ProgressBarForegroundColor=0x2563EB
 MessageBelowAnimation=true
 
-# No end animation in any mode: it adds time at quit (the boot-time budget).
+# No end animation in any mode the image uses (boot-up, shutdown, reboot,
+# system-upgrade): it adds time at quit (the boot-time budget).  updates,
+# firmware-upgrade and system-reset are never entered and keep the default.
 [boot-up]
 UseEndAnimation=false
 SubTitle=Esc: boot messages

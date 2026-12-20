@@ -126,8 +126,9 @@ PLYMOUTH_PACKAGES=(plymouth plymouth-theme-spinner)
 # falls back to bgrt or text without a word (make-img.sh checks them again).
 PLYMOUTH_INITRD_FILES=(two-step.so label-pango.so plymouthd)
 # The casper initrd's zstd level.  mkinitramfs's default is 1; plymouth's
-# libraries and fonts make the initrd 7.4 MiB bigger at 1, about 0.5 MiB at 19
-# (plymouth.md, "PL1 results"), for about 15 s of build time.
+# libraries and fonts make the initrd 7.4 MiB bigger at 1 (plymouth.md, "PL1
+# results"), 0.92 MiB at 19 (PL3's slim-20261220 against a same-day build
+# without plymouth), for about 15 s of build time.
 INITRD_COMPRESSLEVEL=19
 
 # --- Compression -------------------------------------------------------------
@@ -338,8 +339,14 @@ pkgs_before=$(installed_only | LC_ALL=C sort)
 in_root apt-get "${apt_opts[@]}" -y -q --no-install-recommends install "${PLYMOUTH_PACKAGES[@]}" \
     >"$OUT/plymouth.log" 2>&1 ||
     { tail -n 20 "$OUT/plymouth.log" >&2; die "installing ${PLYMOUTH_PACKAGES[*]} failed; see $OUT/plymouth.log"; }
-mapfile -t plymouth_added < <(comm -13 <(echo "$pkgs_before") <(installed_only | LC_ALL=C sort))
+mapfile -t plymouth_added < <(LC_ALL=C comm -13 <(echo "$pkgs_before") <(installed_only | LC_ALL=C sort))
 [[ ${#plymouth_added[@]} -gt 0 ]] || die "installing ${PLYMOUTH_PACKAGES[*]} added no package: was plymouth in the stock base?"
+# Nothing of casper's or initramfs-tools' may come in with plymouth: they
+# belong only in the initrd's overlay (the final check sees only exact names).
+for p in "${plymouth_added[@]}"; do
+    [[ $p != casper* && $p != initramfs-tools* ]] ||
+        die "installing ${PLYMOUTH_PACKAGES[*]} pulled $p into the base"
+done
 mv -f "$OUT/boot-initrd.saved" "$boot_initrd"
 [[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] || die "putting the old /boot/initrd.img-$kver back failed"
 [[ $(ls -A "$ROOT/boot") == "$boot_names" ]] ||

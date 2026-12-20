@@ -1652,6 +1652,9 @@ class Guest(Base):
         exe(b / "efibootmgr", "#!/bin/sh\nprintf 'BootCurrent: 0001\\nBoot0001* UEFI QEMU NVMe Ctrl BKOLLTEST 1\\tPciRoot(0x0)\\n'\n")
         exe(b / "sshd", "#!/bin/sh\nprintf 'port 22\\npermitrootlogin without-password\\n'\n")
         exe(b / "lsblk", "#!/bin/sh\nexit 0\n")
+        # The guest's GNU stat -c %a; the file's real mode (a Mac's BSD stat has -f %Lp).
+        exe(b / "stat", "#!/bin/sh\n[ \"$1 $2\" = '-c %a' ] || exit 2\n"
+                        "/usr/bin/stat -c %a \"$3\" 2>/dev/null || /usr/bin/stat -f %Lp \"$3\"\n")
         exe(b / "df", "#!/bin/sh\nprintf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\n"
                       f"/dev/mapper/{MAP} 40000000000 7516192768 30000000000 20%% /\\n'\n")
         exe(b / "unmkinitramfs", f"#!/bin/sh\nmkdir -p \"$2/main/cryptroot\" && printf '%s' '{initrd}' >\"$2/main/cryptroot/crypttab\"\n")

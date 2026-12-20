@@ -2028,6 +2028,14 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   or machine asks again.
 - `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
   needs.  No fix: another snapshot.
+- `dump_misread` (audit 2026-12-14 Batch 4): a plan problem, something the
+  dump read wrongly that would fail after the wipe or come back as other
+  bytes the restored system names (`what`: `fs_type`, `fat_label`,
+  `label`, `mount_point`, `root_line`).  No fix: bko-rescue has no screen
+  of its own for it yet, so it is shown as a code it doesn't know (below):
+  bko-holt's text, which says what to change on the source (an ASCII or
+  UTF-8 label, fstab by UUID=) before backing up again, or for `fs_type`
+  to dump again, and the restore blocked.
 - The reformat refusals: plan problems with `--reformat`.  No fix: shown
   on Advanced, where another type can be chosen.
 - `wrong_passphrase`: not bko-holt's code but bko-rescue's reading of a

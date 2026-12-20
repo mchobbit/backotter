@@ -111,6 +111,7 @@ codes! {
         ZfsStalePool => "zfs_stale_pool",
         DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
+        DumpMisread => "dump_misread",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
         Unsupported => "unsupported",

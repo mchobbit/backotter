@@ -2752,6 +2752,7 @@ impl<'a> Opener<'a> {
             if d.fstype != "crypto_LUKS" {
                 continue;
             }
+            self.kernel_name_note(&format!("crypttab: {}", e.name), &e.device, &d);
             if safe_dev_name(&e.name) {
                 self.names_luks.insert(norm_uuid(&d.uuid), e.name.clone());
             } else {
@@ -2923,6 +2924,71 @@ impl<'a> Opener<'a> {
             .iter()
             .find(|d| d.name == real || format!("/dev/{}", d.kname) == real)
             .cloned()
+    }
+
+    /// open-5: fstab's or crypttab's SPEC (for WHAT: "fstab: /srv/a"), a
+    /// disk's kernel name, is read in this system's numbering of the disks,
+    /// which the installed system's need not be: said, with the disk it
+    /// took (a full restore puts each filesystem back where it was read
+    /// from, but the backup's paths may be another disk's).
+    fn kernel_name_note(&mut self, what: &str, spec: &str, d: &Dev) {
+        if !crate::load::misread::kernel_disk_name(spec) {
+            return;
+        }
+        let serial = self
+            .devs
+            .iter()
+            .filter(|x| x.ty == "disk" && x.children.contains(&d.name))
+            .flat_map(|x| self.serials(x))
+            .next()
+            .map_or_else(String::new, |s| format!(", on the disk with serial {s}"));
+        self.note(format!(
+            "{what} names {spec}, a kernel name, read as this system numbers the disks ({}{serial}); the installed system may number them otherwise, so check that this is the device it means (UUID=, LABEL= or PARTUUID= don't depend on the numbering)",
+            d.name
+        ));
+    }
+
+    /// open-5: fstab's `/` line, by a disk's kernel name (SPEC), names
+    /// another device than the one the root was found on: this system
+    /// numbers the disks otherwise than the installed one, and the dump
+    /// would record / as that device's, so a restore would mount another
+    /// filesystem at /.  Refused; there is no way past but fstab by UUID=.
+    fn root_line(&self, spec: &str, root: &Root) -> R<()> {
+        if !crate::load::misread::kernel_disk_name(spec) {
+            return Ok(());
+        }
+        let (dev, uuid) = match &root.at {
+            RootAt::Dev { dev, .. } => (
+                dev.clone(),
+                self.dev(dev).map(|d| d.uuid.clone()).unwrap_or_default(),
+            ),
+            RootAt::Btrfs { dev, uuid, .. } => (dev.clone(), uuid.clone()),
+            RootAt::Zfs { .. } => return Ok(()),
+        };
+        // A name no device has here is no device: the dump resolves it to
+        // nothing, and load mounts / from what was mounted there.
+        let named = match self.resolve_spec(spec) {
+            Some(d) => d.name,
+            None => match self.h.realpath(spec) {
+                Some(r) => r,
+                None => return Ok(()),
+            },
+        };
+        let same = named == dev
+            || (!uuid.is_empty()
+                && self
+                    .dev(&named)
+                    .is_some_and(|d| norm_uuid(&d.uuid) == norm_uuid(&uuid)));
+        if same {
+            return Ok(());
+        }
+        refuse_dev(
+            "root_line_elsewhere",
+            spec,
+            format!(
+                "fstab mounts / from {spec}, which is {named} as this system numbers the disks, but the installed system's root is on {dev}: the disks are numbered otherwise here, and the backup would record / on the wrong device; change fstab's / line to UUID= (or LABEL=, PARTUUID=) on the installed system, then back up again"
+            ),
+        )
     }
 
     // the rest of the tree ---------------------------------------------------
@@ -3205,6 +3271,9 @@ impl<'a> Opener<'a> {
                 Item::Line(e) => e,
             };
             let opts: Vec<&str> = e.options.split(',').collect();
+            if e.file == "/" {
+                self.root_line(&e.spec, root)?;
+            }
             if e.file == "/" || e.file == "none" || !e.file.starts_with('/') {
                 continue;
             }
@@ -3306,6 +3375,7 @@ impl<'a> Opener<'a> {
                 };
                 return refuse_dev(code, &e.spec, why);
             };
+            self.kernel_name_note(&format!("fstab: {}", e.file), &e.spec, &d);
             if d.name == root_dev {
                 self.note(format!(
                     "fstab: {} is the root's own device: not mounted again",

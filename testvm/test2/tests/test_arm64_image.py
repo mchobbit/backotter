@@ -1832,18 +1832,19 @@ class MakeImgMenu(unittest.TestCase):
                  'cat() { case "$1" in /proc/cmdline) echo "$CMDLINE" ;; *) command cat "$@" ;; esac; }\n'
                  'awk() { case "$*" in *MemTotal*) echo "$TOTAL" ;; *meminfo*) echo 99999999 ;; '
                  '*) command awk "$@" ;; esac; }\n'
-                 'cp() { sleep 1.2; command cp "$@"; sleep 1.3; }\n'
+                 'cp() { sleep 1.2; if [ "$CPFAIL" = yes ]; then command cp "$2" "$4"; sleep 1.3; return 1; fi; '
+                 'command cp "$@"; sleep 1.3; }\n'
                  'plymouth() { echo "$*" >>"$CALLS"; [ "$1" != --ping ] || [ "$PING" = yes ]; }\n'
                  'LIVE_MEDIA_PATH=casper\ncopy_live_to "$MEDIUM" ram\necho "rc=$?"\n')
 
-        def run(ping, cmdline="toram", total=8388608):
+        def run(ping, cmdline="toram", total=8388608, cpfail="no"):
             shutil.rmtree(medium + "_swap", ignore_errors=True)
             for f in (progress, calls):
                 if os.path.exists(f):
                     os.remove(f)
             r = subprocess.run(["busybox", "sh", "-c", ours + stubs], capture_output=True, text=True,
                                env=dict(os.environ, MEDIUM=medium, PING=ping, CALLS=calls, CMDLINE=cmdline,
-                                        TOTAL=str(total)))
+                                        TOTAL=str(total), CPFAIL=cpfail))
             log = pathlib.Path(calls).read_text().splitlines() if os.path.exists(calls) else []
             lines = pathlib.Path(progress).read_text().splitlines() if os.path.exists(progress) else None
             return r.stdout + r.stderr, log, lines
@@ -1868,6 +1869,16 @@ class MakeImgMenu(unittest.TestCase):
         self.assertTrue(abs(int(rows[-1][1]) - 800) <= 16, lines)
         self.assertEqual(sorted(os.listdir(os.path.join(medium + "_swap", "casper"))),
                          [f"{base}.backotter.squashfs", f"{base}.squashfs"])
+        # A copy cp says failed (here only the smaller file made it): the bar and the last
+        # line end on the real percent, never 100, and the boot-up mode comes back; casper
+        # goes on as the stock function does.
+        _, log, lines = run("yes", cpfail="yes")
+        rows = [ln.split() for ln in lines]
+        kib, tot, last = int(rows[-1][1]), int(rows[-1][2]), int(rows[-1][3])
+        self.assertTrue(abs(kib - 200) <= 16, lines)
+        self.assertEqual(last, kib * 100 // tot, lines)
+        self.assertNotIn("100", [w[3] for w in rows], lines)
+        self.assertEqual(log[-2:], [f"system-update --progress={last}", "change-mode --boot-up"], log)
         # No daemon: only the ping, no file, and the same console text.
         plain, log, lines = run("no")
         self.assertEqual(log, ["--ping"])

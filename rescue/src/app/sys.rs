@@ -1294,12 +1294,17 @@ mod tests {
         // Its session id (/proc/self/stat's field 6) is its own pid.  No
         // /proc on macOS (development only), whose ps gives no session id
         // (sess= is 0): its process group there, and ps's "s" (session
-        // leader) flag, which setpgid alone would not give.
+        // leader) flag, which setpgid alone would not give.  The BSDs and
+        // illumos: ps's sid (no /proc/self/stat; FreeBSD has no /proc
+        // mounted), one -o each, as FreeBSD's ps takes all after the first
+        // `=` as that column's header.
         let macos = cfg!(target_os = "macos");
         let script = if macos {
             "set -- $(ps -o pgid=,stat= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$,\\\"stat\\\":\\\"$2\\\"}\"; echo oops >&2; exit 3"
-        } else {
+        } else if cfg!(target_os = "linux") {
             "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        } else {
+            "set -- $(ps -o sid= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
         };
         let c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
         let (ev, er) = (base.join("events-1"), base.join("stderr-1"));

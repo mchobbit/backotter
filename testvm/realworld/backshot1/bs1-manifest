@@ -1066,9 +1066,13 @@ def alc_ok(label, rel, old, new):
 
 # udisks2's automount directory.  udisksd mounts a filesystem for a user at
 # /media/USER/LABEL (or /run/media/USER/LABEL); /media/USER, when it isn't
-# there, it makes: mkdir 0700 as root, then an access ACL granting USER's
-# uid r-x (calculate_mount_point, add_acl), so root:root, drwxr-x---+ (the
-# mask r-x).  It removes LABEL at the unmount and leaves /media/USER.  The
+# there, it makes (calculate_mount_point, udiskslinuxfilesystem.c, the same
+# from 2.10.1 to master): mkdir 0750 as root, under udisks2.service's
+# default umask 022 (the unit sets none), then add_acl adds user:UID:r-x to
+# the ACL the mode gives and acl_calc_mask's the mask, so root:root,
+# drwxr-x---+ with user::rwx, user:UID:r-x, group::r-x, mask::r-x,
+# other::---.  (The mkdir 0700 is LABEL's.)  It removes LABEL at the
+# unmount and leaves /media/USER.  The
 # restored SparkyLinux 8.4's desktop automounted its ESP once after the boot
 # ("Mounted /dev/sda2 at /media/root/ESP on behalf of uid 0",
 # sparky-8.4-20261220-050955) and left an empty media/root.  So a directory
@@ -1082,7 +1086,7 @@ ACL_ACCESS = "system.posix_acl_access"
 # Linux's ACL xattr (posix_acl_xattr.h): a version, then (tag, perm, id).
 ACL_VERSION, ACL_UNDEFINED_ID = 2, 0xFFFFFFFF
 ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER = 0x01, 0x02, 0x04, 0x10, 0x20
-UDISKS_ACL = [(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, 0), (ACL_MASK, 5), (ACL_OTHER, 0)]
+UDISKS_ACL = [(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, 5), (ACL_MASK, 5), (ACL_OTHER, 0)]
 
 
 def acl_entries(b):

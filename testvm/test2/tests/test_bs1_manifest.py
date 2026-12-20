@@ -1247,7 +1247,7 @@ class AptListchangesTimer(unittest.TestCase):
         self.assertNotIn(f"added: {self.PYC}", out)
 
 
-def acl(uid, user=7, named=5, group=0, mask=5, other=0, *more):
+def acl(uid, user=7, named=5, group=5, mask=5, other=0, *more):
     """A system.posix_acl_access value: USER_OBJ, USER uid, GROUP_OBJ, MASK,
     OTHER (and MORE (tag, perm, id))."""
     u = 0xFFFFFFFF
@@ -1260,6 +1260,10 @@ class UdisksMedia(unittest.TestCase):
     an ACL granting uid 0 r-x (SparkyLinux 8.4 on a100,
     sparky-8.4-20261220-050955): a new media/USER like that is expected for
     a user of the restored passwd, or root."""
+
+    # The restored SparkyLinux 8.4's media/root, its manifest row's ACL:
+    # user::rwx, user:0:r-x, group::r-x, mask::r-x, other::---.
+    SPARKY_ACL = "AgAAAAEABwD/////AgAFAAAAAAAEAAUA/////xAABQD/////IAAAAP////8="
 
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -1312,6 +1316,17 @@ class UdisksMedia(unittest.TestCase):
         self.assertIn("udisks: media/root, empty, root's, 0750 with an ACL granting uid 0 r-x, is the directory "
                       "udisksd made for root's automounts: expected", out)
 
+    def test_sparky_bytes(self):
+        v = base64.b64decode(self.SPARKY_ACL, validate=True)
+        self.assertEqual(M.acl_entries(v), [(0x01, 7, 0xFFFFFFFF), (0x02, 5, 0), (0x04, 5, 0xFFFFFFFF),
+                                            (0x10, 5, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+        self.assertEqual(v, acl(0))
+        row = ["0o40750", "0", "0", "4096", "1797748208209194670", "-", f"system.posix_acl_access={self.SPARKY_ACL}"]
+        self.assertEqual(M.udisks_media("media/root", {"media/root": row}, {}), ("root", 0))
+        rc, out = self.compare(self.made("root", 0, value=v))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("udisks: media/root, empty, root's, 0750 with an ACL granting uid 0 r-x", out)
+
     def test_a_user_of_the_passwd(self):
         rc, out = self.compare(self.made("m", 1000))
         self.assertEqual(rc, 0, out)
@@ -1349,8 +1364,10 @@ class UdisksMedia(unittest.TestCase):
 
     def test_other_mode_owner_or_acl(self):
         cases = [("mode", {"mode": 0o700}, "0\t0"), ("owner", {}, "1000\t0"), ("group", {}, "0\t1000"),
-                 ("rwx", {"value": acl(0, 7, 7, 0, 7)}, "0\t0"), ("group bits", {"value": acl(0, 7, 5, 5)}, "0\t0"),
-                 ("two users", {"value": acl(0, 7, 5, 0, 5, 0, (0x02, 5, 1000))}, "0\t0"),
+                 ("rwx", {"value": acl(0, 7, 7, 0, 7)}, "0\t0"), ("group ---", {"value": acl(0, 7, 5, 0)}, "0\t0"),
+                 ("group rwx", {"value": acl(0, 7, 5, 7, 7)}, "0\t0"), ("mask rwx", {"value": acl(0, 7, 5, 5, 7)}, "0\t0"),
+                 ("other r-x", {"value": acl(0, 7, 5, 5, 5, 5)}, "0\t0"), ("named rwx", {"value": acl(0, 7, 7)}, "0\t0"),
+                 ("two users", {"value": acl(0, 7, 5, 5, 5, 0, (0x02, 5, 1000))}, "0\t0"),
                  ("bad value", {"value": b"\x02\x00\x00\x00\x01"}, "0\t0"), ("no acl", {"value": b""}, "0\t0")]
         for why, kw, owner in cases:
             with self.subTest(why=why):

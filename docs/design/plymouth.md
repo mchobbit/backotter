@@ -1,0 +1,906 @@
+# A pretty boot for the Linux rescue image: Plymouth splash and a themed GRUB menu
+
+Status: spec, proposed 2026-12-20; revised the same day after a feasibility
+review and a completeness review; not approved. The user asked on 2026-12-20
+for a boot that is not "ugly" and "text-y", and chose "option 2 + menu": a
+BackOtter-themed Plymouth splash on Plymouth's built-in two-step plugin, plus a
+themed GRUB menu. A quiet kernel line and a large console font come with it.
+Work is on branch `plymouth` (worktree `~/git/backotter-plymouth`, cut from main
+a2ac113f), at the user's request; the main machine merges it when the user says.
+Nothing is built. Linux image only (`backotter-live-linux-*.img`, from
+`stick/make-img.sh`): amd64 first, arm64 as far as the facts below allow. The
+other six platforms keep their own loaders and consoles.
+
+The plan builds on the unmerged branch `bko-rescue` (RT13, built 2026-12-19:
+the launcher on tty1, its font pick, the dry-run entry, boot-test.py's new
+`MENU`). The steps that touch the console, the entry list or boot-test.py
+(PL5, PL7, PL8) wait until `bko-rescue` is in main and main is merged into
+`plymouth` (clean merges only). The others can go now.
+
+## Today
+
+- **GRUB.** A text menu, white on black, `loadfont unicode`
+  (make-img.sh:441-453). Every entry sets `gfxpayload=keep` and boots
+  `linux /casper/vmlinuz ... layerfs-path=... hostname=backotter nopersistent
+  $bko_media EXTRA ---` (`entry()`, make-img.sh:430-438). No `quiet`, no
+  `splash`. On amd64 the menu goes to the serial port too
+  (`terminal_output console serial`, `SERIAL_CFG`, make-img.sh:378-385). No
+  `gfxmode` is set, so a BIOS boot stays in VGA text mode and the kernel gets
+  no framebuffer.
+- **Kernel and initrd.** All kernel and casper text scrolls on tty1. The
+  run-from-RAM copy is one `cp -a` with no progress (make-img.sh:745). Its
+  patch prints an unconditional `mount -t tmpfs ...` line (make-img.sh:693).
+- **No Plymouth anywhere.** Checked on Chopin (slim-20261120, from
+  `ubuntu-26.10-live-server-amd64.iso`): no plymouth package in the slim base,
+  and `lsinitramfs slim/initrd | grep -ic plymouth` is 0. The stock ISO's
+  `ubuntu-server` layer has plymouth, but make-img.sh drops that layer
+  (make-img.sh:884-886).
+- **The base's initramfs tool.** The base has dracut 112-7 and a 34 MB
+  `/boot/initrd.img` inside the squashfs. casper and initramfs-tools are not
+  in it: slim installs them only in its throwaway overlay
+  (slim-base-layer.sh:416-451), on purpose. So no casper unit (no
+  casper-stop) runs in the image.
+- **tty1 on main.** agetty `--noreset --noclear --autologin root` runs
+  `/usr/lib/backotter/console` (stick/layer/etc/systemd/system/
+  getty@tty1.service.d/60-backotter-console.conf), the bash placeholder: it
+  clears the screen and shows the status and `Choose [1-6]:`
+  (console:249-325). The console font is console-setup's `Fixed 8x16`.
+- **tty1 on `bko-rescue`.** RT13's launcher (rescue-tui.md, "What RT13
+  built") runs bko-rescue on tty1. It picks the tallest Uni2-Terminus font
+  that leaves 80x24 (`pick_font`, `set_font`, console:368-406 on that branch),
+  runs `dmesg -n 1` (:454), and shows a first-notes screen (`first_notes`,
+  `NOTE_S`, :434-447) when there is a RAM line or a remote-access note. The
+  same branch adds the GRUB entry "BackOtter rescue (dry run)"
+  (`bko-rescue-dry-run`, `bko.dry-run`) and a `MENU` in boot-test.py that also
+  matches bko-rescue's first screen.
+
+## Goals
+
+1. From GRUB to the console, a screen boot shows BackOtter's look: a themed
+   GRUB menu, then a splash with the logo and a spinner, then the console.
+2. Nothing is hidden. Esc shows the boot messages. Any failure (an initrd
+   panic, an emergency shell, a failed unit) ends on a text screen that says
+   so. The menu says which keys do what. A plain text boot stays one menu
+   item away.
+3. Run from RAM shows how far the copy has got.
+4. The console comes up in a large, readable font.
+5. Serial-console entries, and every entry whose console is the serial line,
+   stay plain text: no splash, no `quiet`, and the harness's existing serial
+   regexes match unchanged.
+6. It works on the firmware framebuffer alone (simpledrm). No GPU driver is
+   needed for any of it.
+
+## Non-goals
+
+- No GPU driver added to or removed from the image. The initrd does gain
+  initramfs-tools' `minimal_drm` modules (bochs, cirrus, virtio-gpu,
+  vboxvideo), which plymouth's `FRAMEBUFFER=y` brings in, so those load
+  earlier than today (OQ19). No real-PC GPU driver (i915, amdgpu, nouveau)
+  enters the initrd. All drivers still load on the normal entries
+  (rescue-ram.md, "Decided: keep all firmware and drivers").
+- No script-plugin theme, no animation beyond the stock spinner frames, no
+  sound.
+- No splash for the other platforms, and none for restored systems (bko-holt
+  keeps their own `boot_prompt` handling, rescue-screens.md:2649).
+- The GUI under cage is not built here (ui.md:134-147; branch
+  `bko-rescue-gui`). This spec only fixes the hand-off rules it must follow.
+
+## Facts this design rests on
+
+Checked on Chopin, read-only, 2026-12-20, unless marked *Check*.
+
+**Kernel** (7.3.0-11-generic, the slim's): `CONFIG_DRM_SIMPLEDRM=y`,
+`CONFIG_SYSFB_SIMPLEFB=y`, `CONFIG_FB_EFI` and `CONFIG_FB_VESA` not set,
+`CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER=y`, `CONFIG_FONT_TER16x32=y`,
+`CONFIG_DRM_PANIC=y`, `CONFIG_LOGO` not set; `DRM_BOCHS` and `DRM_VIRTIO_GPU`
+are modules. So the firmware framebuffer is a DRM device (simpledrm via sysfb)
+from the first moment, with no initrd module. Plymouth's `drm.so` renderer can
+use it.
+
+**Slim base.** No plymouth, no plugins, no themes. Installed: `kbd`,
+`console-setup`, `libdrm2`, `libpng16-16t64`, GRUB 2.14 BIOS bits,
+`grub-gfxpayload-lists`, dracut 112-7. Not installed: cairo, pango,
+fontconfig, any font in `/usr/share/fonts` (the directory is missing).
+`/usr/share/consolefonts` has the Uni2 and Uni3 Terminus fonts, every one a
+512-glyph PSF2 (today's Uni2-Fixed16 is 512-glyph too, so a Terminus font
+loses no colours), and `setfont`. `/usr/share/pixmaps/ubuntu-logo-text-dark.png`
+is there. The initrd has `setfont`, `loadkeys`, `Uni2-Fixed16.psf.gz` and a
+`du` (the RAM-copy patch already runs `du -ks`, make-img.sh:736).
+
+**Signed GRUB** (`grubx64.efi` on the 26.10 ISO, `2.14-2ubuntu1`, 95 built-in
+modules, parsed from its mods section): `gfxterm`, `gfxmenu`,
+`gfxterm_background`, `png`, `jpeg`, `font`, `efi_gop`, `video`, `serial`,
+`trig` are built in. `all_video`, `efi_uga`, `tga`, `vbe` are not. Under
+Secure Boot GRUB loads no module from disk (make-img.sh:222-225), so the theme
+may use only built-in modules. BIOS GRUB loads modules from the ISO's
+`boot/grub/i386-pc` (make-img.sh:338-339), which has `all_video`, `vbe`,
+`gfxmenu`, `png` and the rest.
+
+**GRUB fonts under Secure Boot** (grub2-unsigned 2.14 source): lockdown marks
+font files for verification and shim rejects them (kern/lockdown.c,
+kern/efi/sb.c); files on `(memdisk)` are exempt (kern/verifiers.c); a bare
+`loadfont unicode` finds `(memdisk)/fonts/unicode.pf2` first (font/font.c).
+Theme, PNG and config files are not verified. So under Secure Boot the only
+font is the memdisk's "Unifont Regular 16", and a theme naming any other font
+falls back to text there (Debian #1034535 is the same trap). *Check* in PL1a
+that Ubuntu's signed `grubx64.efi` has a memdisk holding that file (extract
+and list it), and that gfxterm draws text under OVMF with SB. Today's EFI menu
+is on the console terminal, so a failing `loadfont` would not show. The A100
+has SB off (a100-secure-boot-off), so only QEMU tests this path.
+
+**GRUB outputs** (normal/menu.c, term/gfxterm.c): with `theme` set, gfxmenu
+draws on gfxterm and every other active output, the serial port included,
+still gets the text menu. But gfxterm and `console` both draw on the screen,
+so gfxterm takes `console`'s place: after that only GRUB's own `serial
+--unit=0` (0x3f8) carries the text menu. A firmware's own console redirection
+(OVMF's TerminalDxe, a BMC, COM2, a PCI 16550; boot-menu.md:119-122, :206-232)
+reads `ConOut`, which GRUB no longer writes, so on any port but COM1 such a
+box sees no menu (OQ16). *Check* in PL1a that boot-test.py's `grub-serial`
+check (the three top titles on the serial line, boot-test.py:850-856) and the
+countdown regex (`COUNTDOWN`, boot-test.py:346) still match.
+
+**GRUB modes.** `gfxmode=auto` on efi_gop keeps the GOP's current mode
+(GRUB source, from memory, unverified), which is not always the panel's native
+one; simpledrm then gets the same mode as today. With `vbe` and no EDID, GRUB
+may fall back to 640x480 (from memory, unverified). *Check* both, and OVMF's
+own mode, in PL1a.
+
+**Plymouth** (26.10: `24.004.60+git20250831.4a3c171d-0ubuntu10.1`; upstream
+4a3c171d, Ubuntu packaging read for the rest; the feasibility review read the
+Debian 24.004.60 sources, older than that snapshot):
+
+- Ubuntu starts plymouth only with `splash` on the kernel line (the
+  initramfs-tools `init-premount/plymouth` script and the
+  `ConditionKernelCommandLine=splash` that ubuntu-add-splash-option.patch
+  adds to `plymouth-start.service`). An entry without `splash` gets no
+  plymouth at all.
+- If `/sys/class/tty/console/active` names any console besides the VT,
+  plymouth draws no graphics anywhere and forces the details view
+  (ply-device-manager.c, in 24.004.60 as well). So `console=ttyS0` entries
+  stay text twice over.
+- Ubuntu sets `UseSimpledrm=1`, `ShowDelay=0`, `DeviceTimeout=8`
+  (enable-usesimpledrm.patch, plymouthd.defaults). Read in upstream
+  4a3c171d: the drm renderer skips a simpledrm output at 640x480, 800x600 or
+  1024x768, waiting for a native driver, until `DeviceTimeout` (8 s) or a
+  forced open (drm/plugin.c `check_simpledrm_resolution`). 24.004.60 has no
+  such function, and there ply-device-manager.c tests
+  `ply_kernel_command_line_has_argument("plymouth.use-simpledrm")`, which
+  matches only the bare word, so `plymouth.use-simpledrm=2` would be a no-op.
+  *Check* (PL1b) on the exact 0ubuntu10 build, at 800x600 and 1024x768, the
+  bare word and `=2`, and cite the snapshot's code (OQ11).
+- When a native DRM driver binds later (i915, amdgpu; bochs or virtio-gpu in
+  QEMU), plymouth moves to it: a visible blink, perhaps a new resolution.
+- The two-step plugin is in package `plymouth-theme-spinner`, not `plymouth`
+  (Ubuntu's debian/*.install). Its hard Depends are `plymouth (=)`,
+  `plymouth-label (=)` and `lsb-release` (packages.ubuntu.com, 26.10,
+  0ubuntu10). `plymouth-label` is the pango label plugin: it Depends on
+  `fonts-ubuntu`, `fontconfig-config`, `libcairo2`, `libpango-1.0-0`,
+  `libpangocairo-1.0-0` and `libglib2.0-0t64`, and cairo brings libx11,
+  libxcb and libxrender. `--no-install-recommends` skips none of these, and
+  the base has none of them. So the label plugin is pango's, with Ubuntu's
+  fonts, whether we want it or not (OQ4).
+- The hook (`plymouth.hook`, `set -e`) copies the theme named by the
+  `default.plymouth` alternative and that theme's plugin, the text theme named
+  by `text.plymouth`, `details.so`, `drm.so`, `frame-buffer.so`,
+  `label-pango.so` when present (so with `plymouth-label` installed, always),
+  the fonts and fontconfig files pango needs, and for a graphical theme
+  `/usr/share/pixmaps/ubuntu-logo-text-dark.png` (in the base, see above).
+  pango in the initrd finds only the fonts the hook copies: Ubuntu's. *Check*
+  (PL1b) which font files and family names those are.
+- two-step (24.004.60 source): `show_splash_screen` fails without
+  `lock.png`, and `ply_entry_load` needs `entry.png` and `bullet.png`; a view
+  that fails to load fails the splash, and plymouth drops to details or text
+  with no error. The mode keys are `Title` and `SubTitle`. The background is a
+  gradient from `BackgroundStartColor` to `BackgroundEndColor`.
+  `UseEndAnimation` defaults to true, which adds time at quit. The SB-off
+  emblem shows only when its file is in the theme. Esc uses the in-splash
+  console viewer only when `ply_console_viewer_preferred()`, else the details
+  view.
+- The hook's conf-hook sets `FRAMEBUFFER=y`, so initramfs-tools adds the
+  `minimal_drm` modules (bochs, cirrus, virtio-gpu, vboxvideo; not i915,
+  amdgpu or nouveau).
+- `plymouth.splash=NAME` on the kernel line picks a theme, but only one that
+  is in the initrd. *Check* (PL1b) that Ubuntu's build honours it over the
+  alternative.
+- Boot-up progress is an estimate from `/var/lib/plymouth/boot-duration`, 60 s
+  when that file is missing. A live medium never keeps it, so a boot-up
+  progress bar would be fiction.
+- `plymouth system-update --progress=N` drives the bar only in the updates,
+  system-upgrade, firmware-upgrade and system-reset modes. `plymouth
+  change-mode --system-upgrade` and `--boot-up` switch modes.
+- systemd side: `getty@.service` is `After=plymouth-quit-wait.service`, so
+  tty1's autologin starts only after plymouth has quit; `emergency.service`
+  and `rescue.service` run `plymouth --wait quit` first (both checked in the
+  base's units); initramfs-tools' `scripts/panic` runs `plymouth quit`.
+  `plymouth-quit-wait.service` has `TimeoutSec=0`. *Check* (PL1b) whether
+  `serial-getty@.service` is ordered after it too.
+- Shutdown and reboot run a new plymouthd from the root fs (plymouth-poweroff,
+  -reboot, -halt, -kexec), also gated on `splash`.
+- arm64: ACPI SPCR adds a serial preferred console even with no `console=`,
+  and plymouth then forces text (consistent with 24.004.60's device manager).
+
+**initramfs-tools `quiet`.** `quiet` hides casper's `log_*_msg` lines; they do
+not reach plymouth (research of scripts/functions `_log_msg`). *Check* (PL1b)
+that `log_warning_msg` is silenced too, since BackOtter's two low-RAM lines
+(make-img.sh:722, :729) use it.
+
+## The look
+
+One look from GRUB to the console. No asset exists in the repo today (no svg,
+png, pf2, psf, ttf or otf in `git ls-files`), and no BackOtter logo or
+palette is defined anywhere. The only palette is the planned GUI's
+(`rescue-gui/bko_rescue_gui/qml/Theme.qml` on branch `bko-rescue-gui`).
+Proposed (OQ1, OQ2):
+
+- **Background:** a flat colour, #1F2937 (the GUI's top bar), no full-screen
+  picture. A flat colour fits any resolution and aspect. Two-step draws a
+  gradient, so `BackgroundStartColor` and `BackgroundEndColor` are both
+  #1F2937.
+- **Logo:** one PNG, the "watermark", centred a little above the middle
+  (vertical .40).
+- **Spinner:** the stock spinner theme's throbber frames, below the logo
+  (vertical .70). The boot-up mode has no progress bar (see above).
+- **Progress bar:** only for the run-from-RAM copy, accent #2563EB on
+  #374151, with the percentage ("Run from RAM").
+- **Text:** one line under the spinner for messages (`plymouth
+  display-message`), and a subtitle line, "Esc: boot messages", so the key is
+  not hidden. Text in #F3F4F6, in Ubuntu's font (the one the hook copies;
+  family name per PL1b); the Esc log in its monospace face.
+- **No Secure Boot warning badge:** the theme ships no `emblem-warning.png`
+  (two-step draws it only when SB is off and the file is there).
+- **No end animation:** `UseEndAnimation=false`, for the boot-time budget.
+- **GRUB:** the same background colour, the same logo at the top, the menu in
+  a centred column in "Unifont Regular 16", the selected item on an #2563EB
+  bar (a small 9-slice PNG), a countdown label (`__timeout__`) when there is
+  a countdown, and a key line at the bottom: "Enter: boot   e: edit   c:
+  command line   Esc: back". The layout must fit 640x480 (the possible vbe
+  fallback, PL1a).
+
+HiDPI: plymouth has no @2x lookup. It draws 1x images upscaled by its device
+scale (2 at 2880x1620 and above, force-scale-guessing.patch). Ship 1x assets
+only; they go a little soft on 4K screens. GRUB does not scale fonts at all:
+Unifont 16 is small on a 4K panel (OQ7).
+
+## Where everything goes
+
+The engine goes in the slim base. The look goes in the BackOtter layer, and
+make-img.sh takes it from there. So new artwork needs no new slim.
+
+| What | Where | How it gets there |
+|---|---|---|
+| plymouth, libplymouth5, plymouth-theme-spinner (two-step), and what its Depends force: plymouth-label (pango), lsb-release, fonts-ubuntu, fontconfig-config, cairo, pango, glib and the X11 client libraries | slim base squashfs | `apt-get install --no-install-recommends` in slim-base-layer.sh after the full-upgrade (:260-302); the full list *checked* in PL1b with `apt-get -s` |
+| `default.plymouth` = spinner, `text.plymouth` = text | slim base | `update-alternatives --set` in slim, so Ubuntu's hook copies two-step, label-pango, Ubuntu's fonts, details and a text fallback into the initrd; no BackOtter initramfs hook |
+| the theme `bko`: bko.plymouth, watermark.png, and every PNG of the base's spinner theme but `emblem-warning.png` (throbber and animation frames, lock, entry, bullet, box, progress pieces) | squashfs, for the shutdown splash | `stick/layer/usr/share/plymouth/themes/bko/` (a new directory: a drop-in, allowed by build-backotter-layer.sh:63-65); bko.plymouth and watermark.png from the repo, the spinner PNGs copied at layer build from the base (the layer is built on an overlay of `SLIM/rootfs`, build-backotter-layer.sh:58) |
+| the same theme | casper initrd | make-img.sh's appended cpio (:554-840), taken from the layer squashfs with `unsquashfs` (one copy feeds both); later cpio entries win, as the casper script patches already rely on |
+| the splash guard: `backotter-splash-guard.timer`, `.service`, `/usr/lib/backotter/splash-guard` | squashfs | `stick/layer/` (new files) |
+| the theme choice | kernel line | `plymouth.splash=bko`: no base config file is edited, which the layer rule forbids |
+| GRUB theme (theme.txt, logo, selection pixmaps) | the ISO tree, `/boot/grub/themes/bko/` | `stick/grub/themes/bko/` in the repo, added to make-img.sh's `files` map (:861-873), so md5sum.txt and `-map` follow |
+| artwork sources (SVG) | `stick/art/` | not installed; the PNGs are committed; a new img-inputs.tsv row (`none`) |
+
+Why the engine is in the base, not the layer: the initrd is built only in
+slim's throwaway overlay, whose lower dir is the base (slim-base-layer.sh:416-451);
+nothing from the layer reaches it. And the plymouth client in the root must be
+the same version as the daemon the initrd started. One install in the base
+gives both. The spinner PNGs are copied into `bko`, not symlinked, because the
+hook and the cpio take only the chosen theme's directory.
+
+**Make-img.sh's checks.** With `SCREEN` on, make-img.sh `die`s unless
+`lsinitramfs "$SLIM/initrd"` lists `two-step.so`, `label-pango.so` and
+`plymouthd`, and unless the theme it appends has `bko.plymouth`, `lock.png`,
+`entry.png`, `bullet.png` and `throbber-0001.png`. So a slim without the
+packages, or a theme two-step would silently refuse, fails the build instead
+of shipping a silent text boot.
+
+**Size budget.** At most 10 MiB more in the squashfs and 6 MiB more in the
+casper initrd (today 779.3 MB and 83 MB). The run-from-RAM copy (849 MiB,
+rescue-ram.md) grows by the same squashfs delta, which matters at the low-RAM
+edge (3.0 GiB `MemTotal`). pango's closure (cairo, pango, glib, harfbuzz,
+freetype, fontconfig, pixman, the X11 client libraries, fonts-ubuntu) comes on
+top of plymouth's own, in the squashfs and again in the initrd, so the budget
+is tight. PL1b estimates both from `apt-get -s` and the packages' installed
+sizes before PL3; PL3 measures them. Over budget, stop and ask.
+
+**The base's `/boot/initrd.img`.** Installing plymouth in the base will
+likely fire the initramfs trigger, and dracut then rebuilds the base's 34 MB
+`/boot/initrd.img` with its plymouth module, which grows the squashfs. The
+live image boots casper's initrd, not this one. PL1b checks whether the
+trigger fires and whether anything reads that file; PL3 then counts a rebuilt
+file in the budget or keeps the old one (stop and ask if it is over). PL3 also
+asserts that the base manifest gains no initramfs-tools (slim-base-layer.sh
+keeps it out on purpose) and that the overlay's `install initramfs-tools`
+(slim-base-layer.sh:429) still works with plymouth installed.
+
+**Boot-time budget.** At most 1 s more from the menu's Enter to the console,
+per mode, against today's image as the baseline (measured in PL1b). The
+method: on UEFI, `systemd-analyze` (firmware, loader, kernel, initrd,
+userspace) plus `getty@tty1`'s start in the journal's monotonic time; the
+splash modes have no serial kernel line to time from. QEMU leaves out GRUB
+reading the larger initrd, which is slow from a USB stick on BIOS, and the
+theme's draw; PL11's A100 run times those by hand. The known risk is the 8 s
+`DeviceTimeout` gap at 800x600 or 1024x768 (OQ11).
+
+## Kernel line per entry
+
+The words for a screen boot, called `SCREEN` below:
+
+```
+quiet splash loglevel=3 systemd.show_status=true plymouth.splash=bko plymouth.use-simpledrm
+```
+
+`plymouth.use-simpledrm` is the bare word, which 24.004.60 reads; PL1b picks
+the final form (OQ11). `systemd.show_status=true` is OQ18.
+
+| Entry | id | Words added | Why |
+|---|---|---|---|
+| Restore this PC (release image) | `bko-restore-ram` | `SCREEN` | its console is the screen |
+| Back up this PC (release image) | `bko-backup-ram` | `SCREEN` | same |
+| Restore / Back up this PC on a `--test` image | same ids | none | their console is the serial line (make-img.sh:476-480) |
+| Restore / Back up this PC (serial console) | `bko-restore-serial`, `bko-backup-serial` | none | serial |
+| BackOtter menu | `bko-rescue` | `SCREEN` | screen, on every image (OQ6) |
+| BackOtter menu (safe graphics) | `bko-rescue-nomodeset` | none | the plain text boot (OQ5) |
+| BackOtter menu (serial console) | `bko-rescue-serial` | none | serial |
+| BackOtter menu (run from RAM) | `bko-rescue-toram` | `SCREEN` | screen, on every image (OQ6) |
+| BackOtter menu (run from RAM, serial console) | `bko-rescue-toram-serial` | none | serial |
+| BackOtter rescue (dry run) (`bko-rescue` branch) | `bko-rescue-dry-run` | `SCREEN` | screen, on every image |
+
+- No `fbcon=font:TER16x32`: on a 1024x768 screen it leaves 64x24, under the
+  80x24 every bko-rescue screen needs (ui.md:320-326). The font is picked at
+  run time instead ("Console font").
+- No `vt.global_cursor_default=0`: it would hide the cursor in tty2-6's root
+  shells and at the console's prompt. Plymouth hides it while it draws.
+- No `noprompt`: there is no casper-stop prompt in the image (see "Today").
+- The rule is simple and testable: an entry gets `SCREEN` exactly when it has
+  no `console=` word and no `nomodeset`. The words go with the entry's own
+  extras, before `---` (`entry()`, make-img.sh:430-438).
+- Every entry also gets `$bko_test_args` after `$bko_media`: empty in every
+  image, set only by the QEMU tests, as `$bko_entry` is ("Tests"). It is
+  exported, since the submenu's entries use it.
+- `gfxpayload`: `entry()` gains an argument for it. `SCREEN` entries keep
+  `gfxpayload=keep`. Every other entry sets `gfxpayload=text` on BIOS (`pc`)
+  and `keep` on EFI, so the serial entries, the `--test` top two and safe
+  graphics boot BIOS in VGA text exactly as today (the risk Ubuntu's
+  `grub-gfxpayload-lists` exists for stays off them).
+- arm64 keeps its stock `$cmdline` quirks first (make-img.sh:456-460) and gets
+  `SCREEN` only if PL1c passes (OQ13).
+
+## Failure visibility
+
+- **Esc** toggles the boot messages: two-step's in-splash console viewer when
+  plymouth prefers it, otherwise the details view. The subtitle says so. What
+  there is to see depends on OQ18: under `quiet loglevel=3` alone, systemd
+  prints status only on errors and the kernel only errors, so the view would
+  be nearly empty.
+- **The initrd fails** (no medium, a bad squashfs): initramfs-tools'
+  `scripts/panic` runs `plymouth quit`, and the panic shell is on a text VT.
+- **systemd fails** to reach the target: `emergency.service` and
+  `rescue.service` quit plymouth first.
+- **plymouth hangs or never quits:** `plymouth-quit-wait.service` has no
+  timeout, and tty1's getty waits for it, so a stuck daemon would leave tty1
+  dark for ever. No timeout is added to that unit: key-access holds
+  `plymouth-quit.service` back for up to its 180 s (see "Hand-off"), and a
+  short timeout would fail the unit on any slow boot. Nor can the console
+  guard it, since getty@tty1 starts only after it. Instead a timer,
+  `backotter-splash-guard.timer` (`OnStartupSec=240`: key-access's 180 s plus
+  a margin; `ConditionKernelCommandLine=splash` on its service), runs
+  `/usr/lib/backotter/splash-guard`: if `plymouth --ping` still answers, it
+  runs `plymouth quit` and logs why; if the daemon is still there 10 s later,
+  it kills the pid in `/run/plymouth/pid`. It always exits 0, so it is never
+  a failed unit itself; a `plymouth-quit-wait` that fails after the kill is a
+  real boot problem and shows as one. On a healthy boot it finds no daemon and
+  does nothing.
+- **A unit failed** during a quiet boot: the messages were under the splash.
+  RT13's launcher shows one more line on its first-notes screen when
+  `systemctl --failed` is not empty, "Boot problems: N failed units (tty2:
+  systemctl --failed)", and that line alone is enough to show the screen
+  (OQ12).
+- **Low RAM:** casper's warnings vanish under `quiet`, but
+  `/run/backotter-lowmem` already makes the console say "low-RAM mode"
+  (the launcher's RAM line), and the copy patch also sends a `plymouth
+  display-message`.
+- **key-access** writes its notes to stderr, so to the journal
+  (key-access:81, :178, :230, :237), and the remote-access text to
+  `/run/backotter/remote-access`, which the console shows (its first notes).
+  None of it needs the VT, so the splash hides nothing there.
+- **The plain boot stays visible:** "BackOtter menu (safe graphics)" boots
+  with no splash and no `quiet`, and the serial entries show everything on the
+  serial line. GRUB's `e` still edits any entry.
+
+## Run from RAM: the copy's progress
+
+The copy is ours: make-img.sh's `copy_live_to` patch (:659-760) runs the
+squashfs copy in the initrd, after `init-premount/plymouth` started the
+daemon, so the splash is up during it.
+
+The patch gains, around its `cp -a` (:745):
+
+1. If `plymouth --ping` answers: `plymouth change-mode --system-upgrade`.
+2. In the background, every second (`sleep 1`; busybox may not take
+   fractions): `du -sk` of the target, against the raw sum of the squashfs
+   files and `.disk` (not the patch's `size`, which adds 5%, `s + int(s / 20)`,
+   so the bar would stall near 95%), then `plymouth system-update
+   --progress=$pct`, and one line to `/run/backotter-toram-progress` for the
+   tests.
+3. After the copy: stop the loop, `plymouth system-update --progress=100`,
+   `plymouth change-mode --boot-up`.
+
+The theme's `[system-upgrade]` section: `Title=Run from RAM`,
+`SubTitle=Copying BackOtter into memory`, `UseProgressBar=true`,
+`ProgressBarShowPercentComplete=true`, `SuppressMessages=false`.
+
+Without plymouth (serial entries) nothing changes: no loop, no new text on the
+serial line, so the serial regexes see exactly today's stream. In low-RAM mode
+there is no copy and no mode switch. *Check* (PL1b) that `du` on tmpfs is fast
+enough at one call a second.
+
+Plymouth's shadow buffer (about 33 MB at 4K) is resident when the copy's
+`MemFree`+`Cached` fit test runs. That matters only at the edge; PL10's
+low-RAM splash boot measures it.
+
+## Hand-off to the console on tty1
+
+- Ordering is already right: `getty@tty1` is `After=plymouth-quit-wait.service`.
+- `backotter-key-access.service` gains `plymouth-quit.service` in its
+  `Before=`, so the splash stays up while key-access copies the stick's
+  settings (up to its 180 s limit), instead of a dark text VT. It is our own
+  unit, so no drop-in is needed; ordering against a unit that is skipped (no
+  `splash`) is harmless. getty@tty1 is already after key-access, so this
+  delays the console by nothing.
+- `plymouth quit` (not `--retain-splash`): fbcon redraws tty1 anyway, and the
+  launcher clears it at once. What can flash between the two is tty1's old
+  text, which `quiet loglevel=3` keeps to almost nothing; the launcher's
+  `dmesg -n 1` keeps the kernel off it afterwards. PL10's screendumps show
+  whether that is visible.
+- The DRM hand-over (simpledrm to a native driver) can blink during the splash.
+  Accepted: drivers keep loading (rescue-ram.md).
+
+## Hand-off to the GUI (later, not built here)
+
+For whoever builds the cage entry (ui.md:134-147), the pattern GDM uses:
+
+- the unit: `Conflicts=plymouth-quit.service`, `After=plymouth-quit.service
+  plymouth-start.service systemd-user-sessions.service`,
+  `OnFailure=plymouth-quit.service`;
+- `ExecStartPre=plymouth deactivate` (cage needs DRM master on the simpledrm
+  card), then `plymouth quit --retain-splash` once the first frame is up, with
+  a 20 s timeout;
+- the GUI's colours already match the splash's (#1F2937), so the change is
+  small;
+- the GUI's "safe graphics only" rule (ui.md:138-140) is about the GUI; on a
+  splash entry a native driver may have replaced simpledrm by then (OQ19).
+
+ui.md gets a pointer to this section in PL9.
+
+## Shutdown and reboot
+
+- The console's backup result uses `systemctl poweroff` or `reboot`
+  (console:132-152): on a splash boot, plymouth's shutdown units show the
+  `[shutdown]` or `[reboot]` section (logo, spinner, title "Shutting down" or
+  "Restarting"), `SuppressMessages=false`, Esc as at boot.
+- After a restore PASS the console uses sysrq (console:183-190, :220-225),
+  bypassing systemd: no shutdown splash there, and that is fine.
+- There is no casper "remove the medium" prompt to keep: casper is not in the
+  base, so casper-stop never runs in the image (see "Today").
+
+## GRUB theme
+
+The menu head (make-img.sh:441-453 and the blocks after it) becomes, in
+outline:
+
+```
+set timeout=...
+set default="..."                      (the 64-byte field, unchanged)
+
+loadfont unicode
+set menu_color_normal=white/black      (kept: the text menu on serial and the fallback)
+set menu_color_highlight=black/light-gray
+export menu_color_normal
+export menu_color_highlight
+export bko_test_args                   (empty; set only by the QEMU tests)
+
+SERIAL_CFG                             (unchanged: terminal_output console serial)
+PIN_CFG, the stock $cmdline
+BOOT_ENV_CFG                           (its load_env also reads bko_menu)
+
+amd64 only:
+if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi
+set gfxmode=auto
+if [ "$bko_menu" != "text" ]; then
+    if loadfont unicode; then
+        if terminal_output --append gfxterm; then
+            terminal_output --remove console
+            set theme=$prefix/themes/bko/theme.txt
+            export theme
+        fi
+    fi
+fi
+
+the $bko_entry line                    (still last)
+```
+
+- `set timeout=` stays the first such line, and the default field and entry
+  syntax are untouched, so `menu_timeout`, `default_patches` and
+  `ENTRY_HEAD`/`ENTRY_ID` (boot-test.py:338-341, :723-775) still hold.
+  `SERIAL_CFG` and `SERIAL_KEYS` are untouched: gfxterm changes outputs only,
+  and the boot.env branch's `terminal_input console` still decides the keys.
+- The block comes after `BOOT_ENV_CFG` so that a stick's `boot.env` can say
+  `bko_menu=text` (OQ16). `load_env` already takes named variables only
+  (make-img.sh:348), so the line gains one name.
+- `export theme`, because submenus see only exported variables
+  (make-img.sh:449-451): without it "Other Options..." would drop to text.
+- Under Secure Boot only built-in modules are named, and the `insmod` lines
+  run on BIOS only. `all_video` is never named on EFI.
+- The theme names only "Unifont Regular 16", the font every boot has. No
+  `.pf2` of our own: under SB it would fail to load, and the build has no
+  `grub-mkfont` (grub-common is not installed). One look on every boot.
+- **Fallback:** if the font does not load, or `terminal_output --append
+  gfxterm` fails (no GOP mode, a BIOS without VBE), no theme is set and the
+  plain menu shows as today. If the theme file or a PNG fails to load,
+  gfxmenu falls back to the text menu. *Check* in PL1a that `--append`
+  returns an error on failure and that the brief moment with both `console`
+  and gfxterm active leaves nothing on screen.
+- **`$prefix`:** after ESP_CFG it is `($root)/boot/grub` on the ISO 9660
+  (make-img.sh:294-296), so the theme path works. When ESP_CFG falls back to
+  `$cmdpath/grub.cfg` (make-img.sh:314-315), `$prefix` stays on the ESP, the
+  theme file is missing and the menu is plain. That is acceptable.
+- **Serial** gets the text menu next to the themed one on screen, on COM1
+  through GRUB's own serial terminal. A firmware's own redirection does not
+  (see "Facts", OQ16).
+- **BIOS:** `insmod vbe` from the ISO's `i386-pc` and `gfxpayload=keep` on
+  the `SCREEN` entries hand the kernel a VBE framebuffer, which sysfb turns
+  into simpledrm, so BIOS screen boots get the splash too (OQ8). Every other
+  entry sets `gfxpayload=text` on BIOS ("Kernel line per entry"). *Check* in
+  PL1a, with the 640x480 fallback.
+- **gfxmode:** `auto`. On EFI that likely keeps the GOP's current mode, which
+  simpledrm then inherits as today (OQ7; *Check* in PL1a).
+- **arm64:** no theme, and the block is not written. Its menu reaches the
+  serial line only through the firmware's mirroring of the EFI text console
+  (make-img.sh:373-377, boot-menu.md OQ2); gfxterm draws pixels and would take
+  the menu off the serial line. arm64 keeps today's menu (OQ13).
+
+## Console font
+
+RT13's launcher already does this (branch `bko-rescue`): at each start on a
+VT on a framebuffer it picks the tallest Uni2-Terminus font that leaves 80x24,
+from the current font's cell size (`showconsolefont -i`) and the terminal's
+size (`stty size`); never on a serial line, and not on VGA text (vgacon).
+This spec changes only where it runs: BIOS screen entries now get a VBE
+framebuffer, so the pick runs there too, while safe graphics and the serial
+entries keep VGA text as today. agetty restarts the launcher, so a resolution
+change after a native driver binds is picked up next time.
+
+By that rule: 640x480 gives 16x8 (80x30); 800x600 gives 20x10 (80x30);
+1024x768 gives 24x12 (85x32); 1366x768 gives 32x16 (85x24); 1920x1080 gives
+32x16 (120x33); 3840x2160 gives 32x16 (240x67), small on a 14-inch 4K panel
+(OQ20).
+
+The kernel's built-in TER16x32 is not used: one size for every screen fails
+the 80x24 rule on small ones (OQ14).
+
+## Tests
+
+**boot-test.py.** QEMU already runs with `-display none` and, in some modes,
+a QMP socket (`qmp()`, boot-test.py:1120; `-qmp`, :1565). `-display none`
+still has a VGA device, so `screendump` works; with `format: png` (QEMU 7.1
+and later) it writes PNGs directly.
+
+- A **screen transport** for the splash modes: boot the screen entry by its
+  id path (`other>bko-rescue`, `other>bko-rescue-toram`, through the existing
+  `bko_entry` patch), and in the same patch set `bko_test_args` to
+  `systemd.wants=serial-getty@ttyS0.service`. ttyS0 is then a getty but not a
+  kernel console, so `/sys/class/tty/console/active` stays `tty0`, the
+  splash stays graphical, and the `SCREEN` rule still holds. That getty runs
+  the BackOtter console (stick/layer/etc/systemd/system/
+  serial-getty@.service.d/60-backotter-console.conf), so the harness drives
+  its menu to the shell item, as it does today (on `bko-rescue`: its `MENU`
+  and `TO_MENU`); the boot's run, if any, starts on tty1, the primary
+  console. From there `checks.sh` runs unchanged. Meanwhile the harness takes
+  a `screendump` every second. No typing on tty2, no keymap or timing
+  dependence.
+- New checks there:
+  - `grub-theme`: a screendump while GRUB waits shows the theme colour on most
+    of the screen (UEFI, UEFI+SB and BIOS).
+  - `splash-shown`: some screendump between kernel start and tty1's console
+    is mostly #1F2937.
+  - `splash-esc`: during the splash, QMP `send-key esc`; the next screendump
+    is no longer mostly #1F2937.
+  - `splash-quit`: `plymouth --ping` fails, `plymouth-quit-wait.service`
+    ended with result success, and `getty@tty1` started after it (journal
+    order, like `key-access-before-console`).
+  - `toram-progress`: `/run/backotter-toram-progress` rises and ends at 100.
+  - `console-font`: `showconsolefont -C /dev/tty1 -i` gives the size the rule
+    gives for QEMU's resolution.
+  - `splash-shutdown`: the harness's power-off ends with QEMU gone within
+    90 s, and a screendump during it is mostly #1F2937.
+  - The screendumps are kept as PNGs in the run dir for the user to look at.
+- The existing serial modes gain `serial-plain`: `/proc/cmdline` has no
+  `splash`, `plymouth-start.service` was skipped by its condition, and the
+  serial stream still matches `KERNEL_START`, `MENU`, `LOGIN` and
+  `COUNTDOWN` as today (the regexes themselves do not change).
+- `grub-serial` (boot-test.py:850-856) stays as it is: with gfxterm the three
+  top titles must still reach the serial line. It passes on GRUB's own COM1
+  terminal, so it cannot see OQ16's loss; `uefi-com2-menu` below does.
+- In QEMU the initrd's bochs driver takes over from simpledrm during the
+  splash, so the DRM hand-over is tested too.
+
+**boot-modes.sh and img-one.sh.** Each mode below is in boot-modes.sh. Those
+marked *round* join `MODES_linux` (img-one.sh:108); the others are by hand,
+run in PL10, and any checks file of their own gets a `none` row in
+img-inputs.tsv, as the low-RAM modes' have (img-inputs.tsv:39-41).
+
+| Mode | Boots | Checks | |
+|---|---|---|---|
+| `uefi-splash` | `other>bko-rescue` | the new checks, Esc and shutdown included | *round* |
+| `uefi-secureboot-splash` | the same, SB on | `grub-theme`, `splash-shown`, `splash-quit` | *round* |
+| `bios-splash` | the same, BIOS | the same, and simpledrm from VBE | *round* |
+| `uefi-toram-splash` | `other>bko-rescue-toram` | the same and `toram-progress` | *round* |
+| `bios-safe` | `other>bko-rescue-nomodeset`, BIOS | no `splash`, no `quiet` in `/proc/cmdline`, plymouth skipped, vgacon (no simpledrm card) | *round* |
+| `uefi-safe` | the same, UEFI | no `splash`, no `quiet`, plymouth skipped | by hand |
+| `uefi-splash-slow` | `other>bko-rescue`, the stick throttled (QEMU `throttling.bps-total`) so kernel to console takes over 2 minutes | `failed-units` 0, `splash-quit`, the console up | by hand |
+| `uefi-splash-emergency` | `bko_test_args` adds `systemd.unit=emergency.target` | after 60 s the screendump is a text screen, not #1F2937 | by hand |
+| `uefi-splash-panic` | `bko_test_args` adds a second, bogus `layerfs-path=` (*Check* in PL1b that casper takes the last) | the panic shell's text screen | by hand |
+| `uefi-splash-lowmem` | `other>bko-rescue-toram` in 2 GiB | no copy, the display-message, the console's low-RAM line | by hand |
+| `uefi-release-top-splash` | a release image's "Back up this PC" (`SCREEN`, toram, `bko.lowmem=auto`, the boot's run), with the transport | the splash, `toram-progress`, then the existing `--backup-ram` checks | by hand |
+| `uefi-dryrun-splash` | `other>bko-rescue-dry-run` | `splash-shown`, `splash-quit`, bko-rescue in dry run | by hand |
+| `uefi-com2-menu` | OVMF with its terminal on COM2 only, the release image's menu | the menu is absent on COM2 (OQ16's loss, recorded), and present with `bko_menu=text` in boot.env | by hand |
+
+A `--test` image's top two put `console=` on themselves (make-img.sh:476-480;
+boot-test.py:162-165), so only `uefi-release-top-splash` boots the entries
+users actually boot.
+
+A stuck plymouthd (SIGSTOP from an initrd `break=` shell) is checked by hand
+in PL1b: the splash guard brings the console up after its delay. It is not a
+mode: stopping the daemon at the right moment would need a hook in the image.
+
+**stick/linux/checks.sh.**
+
+- `initrd-plymouth`: the appended cpio (uncompressed, so `grep -a` finds it,
+  as `ro-boot-initrd` does, checks.sh:42) holds `themes/bko/bko.plymouth`.
+  The files in the slim's zstd part (`two-step.so`, `label-pango.so`,
+  `plymouthd`) are not visible to that method; make-img.sh checks them at
+  build time ("Make-img.sh's checks").
+- `plymouth-theme`: `/usr/share/plymouth/themes/bko/bko.plymouth`,
+  `lock.png`, `entry.png` and `bullet.png` in the root fs.
+- `failed-units` (checks.sh:83) must stay at 0 in every mode: plymouth's units
+  on a serial boot are skipped by condition, not failed, and nothing has a
+  short timeout.
+- `tty1-console`, `key-access-before-console`, `console-item5` and
+  `console-item6` stay as they are (or as `bko-rescue` leaves them).
+
+**testvm/test2/tests/test_arm64_image.py.**
+
+- The kernel-word twin rule (:1330-1343) becomes: base = `other>bko-rescue`'s
+  words less `SCREEN`; an entry has `SCREEN` exactly when it has no
+  `console=` and no `nomodeset` (amd64; arm64 per OQ13). Every entry has
+  `$bko_test_args`; the dry-run entry is in the table.
+- The literal `terminal_output console serial` (:1358-1360) stays; the test
+  gains the gfxterm block on amd64 and its absence on arm64, and the
+  `gfxpayload` per entry.
+- The theme files are in the ISO tree's `files` map; the fake ISO
+  (`fake_inputs`, :1169-1236) needs nothing new, since the theme comes from
+  the repo, not the ISO.
+- `spec_menu()` (:204-257) follows the new head.
+
+**Also driven by serial, unchanged:** testvm/realworld/stick-backup-qemu.py
+and testvm/holttest1d/img-boot.py boot serial entries; PL8 runs their unit
+tests to prove it.
+
+**Digests.**
+
+- The Linux **base**: make-img.sh, `stick/layer/**`, the new `stick/grub/**`
+  row, and a new slim through its five files (img_inputs.py:413-421): a full
+  build, a refresh is refused (img_inputs.py `parent_check`). PL3 alone
+  re-keys nothing: slim-base-layer.sh is a `none` row (img-inputs.tsv:70);
+  only the new slim's files do.
+- The **tests** digest of **all seven platforms**: boot-test.py and
+  boot-modes.sh are `all ... tests` rows (img-inputs.tsv:10-11), so PL8
+  re-keys every ImgTest2All cell, BSD, illumos and Haiku included, not only
+  img:linux. checks.sh and `MODES_linux` add the Linux ones. OQ17.
+- `img-digest.sh --lint` must pass with the new rows (`stick/grub/`,
+  `stick/art/`).
+
+No stic digest input changes.
+
+**The path to an image** (each on the user's say-so): PL10's `--test` image
+and release image on a farm host from `~/backotter-work/plymouth-wt`; the new
+slim seeded as a normal `slim-YYYYMMDD` and `slim` repointed on the round's
+hosts *before* the merge (harmless for main as it is: without `splash`
+plymouth stays inert); then the merge into main; an image round on Bigfoot
+(`stick/img-round.sh`), ImgTest2 (img:linux, or ImgTest2All per OQ17),
+`img-publish.sh`; then the A100 and the X13 by hand. make-img.sh's checks
+stop a round that would pair the new menu with an old slim.
+
+**Real hardware.** BackShot1 pins `advanced>bko-rescue` through boot.env
+(testvm/realworld/backshot1/bs1-to-stick:123), and stick-backup runs on the
+A100 use the top entries: both become splash boots on x13, a100 and g3, and
+BackShot1All's lanes with them. They drive the stick over SSH, so the splash
+itself does not matter to them, but the key-access ordering and the splash
+guard do. One BackShot1 run, on a testbed the user names, is a gate before
+img-publish.
+
+## Rollback
+
+- **Per boot:** "BackOtter menu (safe graphics)", the serial entries, GRUB's
+  `e`, or a stick pinned to `other>bko-rescue-nomodeset` by boot.env
+  (`bko-holt stick --boot-default`). `bko_menu=text` in boot.env gives the
+  plain GRUB menu.
+- **Per build:** drop the `SCREEN` words only. Without `splash` plymouth stays
+  inert, so no new slim is needed, and make-img.sh's plymouth checks do not
+  apply.
+- **Per release:** republish the retained `prev-*` set (img-retain.sh) and
+  repoint `slim` back. The old slim directory stays until the new images
+  PASS.
+
+## Open questions (recommendations first)
+
+- **OQ1. Who makes the logo, and in what form?** Recommendation: a placeholder
+  made in the repo now (the word "BackOtter" in a bold sans, as outlines in
+  the SVG, with a plain otter mark, SVG in `stick/art/`, PNG committed),
+  replaced when the user brings real art. Sizes: the splash watermark 480x120
+  RGBA PNG at 1x; the GRUB logo the same file; selection bar pieces 8x32. No
+  HiDPI variants, since plymouth has no @2x lookup.
+- **OQ2. Which colours?** Recommendation: the GUI branch's palette (#1F2937
+  background, #2563EB accent, #F3F4F6 text, #B91C1C for errors), so splash,
+  GRUB and the coming GUI look like one product. The TUI keeps Whiptail's
+  blue (rescue-tui.md, approved).
+- **OQ3. Spinner or progress bar at boot?** Recommendation: the spinner. A
+  boot-up bar on a live medium is a 60 s guess. The bar is for the RAM copy
+  only, where the numbers are real.
+- **OQ4. How does the splash draw text?** Recommendation: accept
+  `plymouth-label` (pango) with Ubuntu's fonts, as forced: two-step's own
+  package Depends on it, and Ubuntu's hook then copies `label-pango.so` and
+  its fonts as is. No label-freetype, no DejaVu, no hook of our own. The cost
+  is pango's closure in the squashfs and the initrd (see "Size budget"); if
+  it is over budget, the choice comes back to the user (two-step without
+  text is not offered: no subtitle, no message line, no in-splash Esc log).
+- **OQ5. What does "safe graphics" boot as?** Recommendation: the plain text
+  boot: `nomodeset`, no `quiet`, no `splash`, and `gfxpayload=text` on BIOS.
+  It is the entry for "something is wrong with the screen", so it should avoid
+  the splash too, and it keeps a text boot one visible item away.
+- **OQ6. Do a `--test` image's screen entries get the splash?**
+  Recommendation: yes (`bko-rescue`, `bko-rescue-toram`, `bko-rescue-dry-run`),
+  so the new splash modes test what users get. Every entry whose console is
+  the serial line, the `--test` top two included, stays plain.
+- **OQ7. Which GRUB resolution?** Recommendation: `gfxmode=auto`. On EFI it
+  likely keeps the GOP's current mode, so simpledrm and the console get what
+  they get today; it is not necessarily the panel's native mode. A fixed
+  1920x1080 would make Unifont 16 bigger on 4K screens, but stretches or
+  letterboxes other panels and changes what simpledrm and the console get.
+  PL1a checks what `auto` gives on OVMF and BIOS. Revisit after the A100 and
+  X13 photos.
+- **OQ8. A graphical GRUB on BIOS?** Recommendation: yes, guarded by `insmod
+  vbe` and `terminal_output --append gfxterm`, so a BIOS without VBE gets
+  today's menu, and with the framebuffer handed only to `SCREEN` entries.
+  Without it a BIOS boot has no framebuffer and no splash.
+- **OQ9. A splash at shutdown and reboot?** Recommendation: yes, with messages
+  shown.
+- **OQ10. The RAM copy: a bar or a text line?** Recommendation: the
+  system-upgrade bar with the percentage. A bar reads at a glance across the
+  room.
+- **OQ11. Force simpledrm open?** Recommendation: yes on `SCREEN` entries,
+  with the word PL1b shows the 0ubuntu10 build honours (the bare
+  `plymouth.use-simpledrm` in 24.004.60; `=2` only if the snapshot's code
+  reads a value). Without it a PC whose firmware is at 800x600 or 1024x768
+  may show nothing for 8 s, if the snapshot has the resolution skip. If
+  neither form works and the gap is there, PL1b reports it and the user
+  decides. The cost: the splash may blink when the native driver binds, which
+  happens at native resolutions anyway.
+- **OQ12. Show failed units in the console?** Recommendation: yes, one line
+  on the launcher's first notes when there are any. A quiet boot must not
+  swallow failures.
+- **OQ13. arm64?** Recommendation: the same packages (the arm64 slim on
+  Bigfoot) and `SCREEN` on its screen entries only if PL1c shows a splash on
+  arm64 QEMU. SPCR adds a serial preferred console even without `console=`,
+  which forces plymouth to text; `plymouth.ignore-serial-consoles` is the knob
+  if so. GRUB stays plain on arm64 until boot-menu.md OQ2 is settled. If PL1c
+  can't run, arm64 gets no `SCREEN` words in this round.
+- **OQ14. The console font: picked at run time, or `fbcon=font:TER16x32` on
+  the kernel line?** Recommendation: at run time, by RT13's 80x24 rule
+  (ui.md:320-326), as built. The kernel line's font is too big below
+  1280x768.
+- **OQ15. Plymouth in the base or the layer?** Recommendation: the base (a new
+  slim). The initrd is built only from the base, and the root's client must
+  match the initrd's daemon. The theme stays out of slim, so artwork changes
+  need only a normal full build.
+- **OQ16. Headless boxes that see GRUB only through the firmware's console
+  redirection** (a BMC, COM2, a PCI UART) lose the menu once gfxterm replaces
+  `console`; a release image's `timeout=-1` then waits at a menu nobody sees.
+  Recommendation: accept it, and give such a box a way back: `bko_menu=text`
+  in the stick's boot.env keeps today's `terminal_output console serial`.
+  boot.env is written by `bko-holt stick --boot-default` (holt/src, not
+  changed here), by `grub-editenv`, or as bs1-to-stick writes it; a
+  `bko-holt` option for it is a later change. COM1 boxes keep GRUB's own
+  serial menu, and a boot.env default still boots by itself. boot-menu.md
+  "Headless boxes" documents it (PL9), and `uefi-com2-menu` records it. The
+  alternative, no themed menu at all, gives up half of "option 2 + menu".
+- **OQ17. The all-platform re-key.** PL8's boot-test.py and boot-modes.sh
+  edits re-key the tests digest of all seven platforms, so ImgTest2All
+  reruns everywhere. Recommendation: land PL8 after `bko-rescue` is merged
+  and take the new images in the same round as RT13's, whose boot-test.py
+  change re-keys them all anyway: one re-key for both. If PL8 must land on
+  its own, put the transport and the new checks in a Linux-only file with a
+  `linux ... tests` row, so only img:linux re-keys (boot-test.py still gains
+  the call, which re-keys all once).
+- **OQ18. What does Esc show?** Under `quiet loglevel=3` alone, next to
+  nothing. Recommendation: `systemd.show_status=true` on `SCREEN` entries, so
+  the in-splash log and the details view list every unit as it starts, while
+  plymouth holds the console (tty1 stays clean until it quits), and the
+  kernel still prints errors (`loglevel=3`). The alternative, `loglevel=3`
+  without `quiet`, brings casper's lines back but floods the log with kernel
+  text. PL1b checks what Esc shows with each.
+- **OQ19. GPU modules in the initrd.** plymouth's `FRAMEBUFFER=y` adds
+  bochs, cirrus, virtio-gpu and vboxvideo to the initrd, so in VMs they load
+  and take over from simpledrm earlier than today; `SCREEN` entries also let
+  plymouth move to i915 or amdgpu mid-splash. Recommendation: keep both, as
+  rescue-ram.md decided for drivers: no real-PC driver enters the initrd, the
+  VM drivers are what the root loads today anyway, and the QEMU modes then
+  test the hand-over. The alternative, `FRAMEBUFFER=n` in a conf file of our
+  own (its order against plymouth's conf-hook a *Check*), keeps the initrd
+  as today and moves the blink later. ui.md's "safe graphics only" is the
+  GUI's rule and is not changed.
+- **OQ20. HiDPI console.** At 3840x2160 the rule gives 32x16, 240x67 cells,
+  small on a 14-inch panel. Recommendation: let RT13's pick try a doubled
+  32x16 first (`setfont -d`, 64x32 cells) when it still leaves 80x24: 3840x2160
+  gives 120x33, 2560x1600 gives 80x25, 2560x1440 stays at 32x16. A small
+  change to the launcher (PL7).
+
+## Order of work (after approval; source changes by High-effort Opus subagents)
+
+| Step | What | Where |
+|------|------|-------|
+| PL1a | GRUB scratch checks, ISO and make-img only, on a farm host via `pick-host` under `cmp-run.sh --reserve`, QEMU UEFI, UEFI+SB and BIOS: grubx64.efi's memdisk listed (`fonts/unicode.pf2`), gfxterm drawing text under SB; a theme and PNGs from the ISO tree under SB; `export theme` in a submenu; `--append gfxterm` and `--remove console` (failure, no garbage); the text menu and countdown on serial (`grub-serial`, `COUNTDOWN`); BIOS `vbe` giving simpledrm, and `gfxpayload=text` giving vgacon; what `gfxmode=auto` gives on OVMF and BIOS; the 640x480 layout; OVMF on COM2 showing no menu | scratch |
+| PL1b | Plymouth scratch checks in a copy of the slim rootfs, same host: `apt-get -s install --no-install-recommends` (every new package, installed sizes, the size estimate); whether the initramfs trigger rebuilds `/boot/initrd.img`, and whether anything reads it; the hook's files (label-pango, which fonts, the logo) and the font family names; two-step with and without lock, entry and bullet (the silent failure); `plymouth.splash=` honoured; `plymouth.use-simpledrm` and `=2` at 800x600 and 1024x768 on the 0ubuntu10 build, with the code cited; subtitle and message line; Esc's view with and without `systemd.show_status=true`; `change-mode --system-upgrade` with `system-update --progress`; `du` speed on tmpfs; `log_warning_msg` under `quiet`; whether the text and details fallbacks show "Ubuntu 26.10" from os-release (reported; changing it is a later choice); `serial-getty@` ordering against `plymouth-quit-wait`; a second `layerfs-path=` winning; a stuck plymouthd and the splash guard; the boot-time baseline per mode | scratch |
+| PL1c | arm64: the same splash check in arm64 QEMU, and SPCR (needs Bigfoot's arm64 ISO: the user's say-so) | scratch, Bigfoot |
+| PL2 | Artwork: placeholder logo and GRUB pieces per OQ1 and OQ2; img-inputs.tsv rows | `stick/art/`, `stick/grub/themes/bko/`, `stick/img-inputs.tsv` |
+| PL3 | Slim: the packages and the two alternatives; built on Chopin or Cinqcent (the hosts with the shared slim path, amd64; Bigfoot is arm64) under `pick-host --reserve`, outside a live round, into a scratch dir outside `/bkoscratch/imgbuild/server` (`/bkoscratch/imgbuild/plymouth/slim-YYYYMMDD`, with a janitor-rules.tsv row), `slim` not repointed; sizes against the budget; no initramfs-tools in the base manifest, `/boot/initrd.img` as PL1b decided, the overlay's `install initramfs-tools` still working | `stick/slim-base-layer.sh`, `testvm/janitor-rules.tsv` |
+| PL4 | The layer: the theme (the spinner PNGs copied at layer build), the splash guard timer, service and script, key-access `Before=plymouth-quit.service` | `stick/layer/**`, `stick/build-backotter-layer.sh` |
+| PL5 | The initrd and the words (after `bko-rescue` is in): the theme from the layer squashfs into make-img.sh's cpio, the build-time checks, the RAM-copy progress in the `copy_live_to` patch, and `SCREEN` on the entries | `stick/make-img.sh` |
+| PL6 | GRUB, without `SCREEN`: the gfxterm block after `BOOT_ENV_CFG`, `bko_menu` in its `load_env`, `$bko_test_args`, `entry()`'s gfxpayload argument, BIOS `vbe`, theme files in the `files` map | `stick/make-img.sh` |
+| PL7 | The launcher (after `bko-rescue` is in): the failed-units line in the first notes, the doubled font (OQ20) | `stick/layer/usr/lib/backotter/console` |
+| PL8a | Harness transport (after `bko-rescue` is in): `bko_test_args` in the `bko_entry` patch, screendumps as PNG, QMP `send-key esc` | `stick/boot-test.py` (or a Linux-only file, OQ17) |
+| PL8b | Harness checks and modes; the twin rule and head lines in the unit tests | `stick/boot-test.py`, `stick/boot-modes.sh`, `stick/img-one.sh`, `stick/linux/checks.sh`, `testvm/test2/tests/test_arm64_image.py` |
+| PL9 | Docs: boot-menu.md's entry table (kernel words, gfxpayload) and "Headless boxes" (OQ16, `bko_menu`), ui.md's GUI hand-off pointer, rescue-tui.md (the failed-units line, the doubled font) | `docs/design` |
+| PL10 | A `--test` image and a release image from `~/backotter-work/plymouth-wt` with the PL3 slim: all Linux boot modes, the *round* splash modes and the by-hand ones; screendumps, sizes and boot times to the user | farm |
+| PL11 | The user: look and approve; the new slim seeded as `slim-YYYYMMDD` (img-seed) and `slim` repointed on the round's hosts; then the merge into main; the image round on Bigfoot, ImgTest2 (OQ17), one BackShot1 on a testbed the user names, img-publish; the A100 and X13 by hand (look, Esc, the RAM copy, safe graphics, BIOS if the A100 can, a stopwatch from Enter to the console) | the user, Bigfoot, A100, X13 |
+
+PL1a, PL1b, PL2, PL3, PL4 and PL6 can go now. PL6 changes how the menu
+looks and gives BIOS screen entries a framebuffer, but adds no `SCREEN`
+words, so an image round in between ships no silent boot. PL5, PL7 and PL8
+wait for `bko-rescue` in main, merged into `plymouth`; PL5 also waits for PL3
+(two-step in the initrd). PL8 lands before PL10. Source changes are made by
+High-effort Opus subagents (project rule), and each step gets a High
+lines-review. No step touches `holt/src`, the forks or restore output, so no
+adversarial review is needed.
+
+## Not chosen
+
+- **A script-plugin theme.** More freedom, but a small language to maintain
+  and test; two-step does all this spec needs.
+- **Plymouth's `bgrt` theme** (the firmware's logo). It shows the PC maker's
+  logo, not BackOtter's, and on QEMU and many PCs there is none.
+- **A full-screen background picture.** It must be cropped or stretched for
+  every aspect; a flat colour needs neither.
+- **Our own GRUB fonts (.pf2).** Rejected under Secure Boot, and no
+  `grub-mkfont` on the build.
+- **label-freetype with DejaVu.** two-step's package forces the pango label
+  plugin, and Ubuntu's hook copies it whenever it is there (OQ4).
+- **A timeout on `plymouth-quit-wait.service`.** It would fail on any boot
+  where key-access runs long; the splash guard does the job without a failed
+  unit.
+- **Typing on tty2 to reach a shell.** QMP `send-key` depends on timing, the
+  keymap and autovt; `systemd.wants=` of the serial getty does not.
+- **The kernel's TER16x32 for everyone** (OQ14).
+- **Plymouth in the layer only.** It never reaches the initrd (OQ15).
+- **Hiding the kernel and GRUB text with no way back.** Against the user's
+  rule on hidden options: Esc, the safe-graphics entry, the serial entries
+  and `bko_menu=text` keep it all in reach.
+
+## Out of scope
+
+- The cage GUI and its boot entry (ui.md, branch `bko-rescue-gui`); this spec
+  only records the hand-off pattern it should use.
+- RT13's launcher itself (rescue-tui.md, built on `bko-rescue`); PL7 adds two
+  small things to it.
+- A `bko-holt stick` option that writes `bko_menu` (OQ16).
+- A Wi-Fi or network status on the splash (the images are wired only).
+- Other platforms' loaders and consoles.
+- Real artwork beyond the placeholder (OQ1).

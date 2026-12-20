@@ -1655,7 +1655,8 @@ impl App {
                 }
                 "readback_failed" | "not_done_after" | "write_failed" | "internal" | "commit_refused" => {
                     let what = failure.as_ref().map(|f| f.text.as_str().to_string()).unwrap_or_default();
-                    (s::GENERAL_TITLE.into(), what, s::GENERAL_WHY.into(), s::REPORT_TODO.into(), None, false)
+                    let todo = if code == "commit_refused" { s::REFUSED_TODO } else { s::REPORT_TODO };
+                    (s::GENERAL_TITLE.into(), what, s::GENERAL_WHY.into(), todo.into(), None, false)
                 }
                 _ => {
                     let what = match end {

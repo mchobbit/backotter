@@ -2062,7 +2062,7 @@ written back").  Done's
 | `readback_failed` | a read-back found the device not as the source's | report |
 | `not_done_after` | a stage ran but the disks don't show it done.  Not for close after a stop before format (format's row not done as close began, no `restore.started`): when close leaves nothing of load's open and its row says only "not made", it ends 0 with a note on standard error ("close: nothing of load's is open now, but the restore isn't made (...; format wasn't done as close began); to start again, run --only partition with --erase DEV"), no `failed` event (layload.md, `close`) | report |
 | `no_restored_tree` | `boot` with no restored system in the tree (`--commit`) | Try again from Restore |
-| `commit_refused` | `--commit` under `--sysroot` or not as root.  On Haiku (RT14) also a committed stage from partition on when the boot can't be told from the next (no identity at `/.bko-holt-boot-id`: `stage` partition or later), or, after partition, when the restart mark names no boot by its identity (an older bko-holt's `boot SECS`, by the clock): whether a restart came since can't be checked, so nothing is written; the text says to run the partition stage again (it erases the targets), restart, then go on | internal |
+| `commit_refused` | `--commit` under `--sysroot` or not as root.  On Haiku (RT14) also a committed stage from partition on when the boot can't be told from the next (no identity at `/.bko-holt-boot-id`: `stage` partition or later), or, after partition, when the restart mark names no boot by its identity (an older bko-holt's `boot SECS`, by the clock, or a `boot_id` that is no identity): whether a restart came since can't be checked, so nothing is written, again and again; the text says to run the partition stage again from the shell (it erases the targets), restart, then go on (bko-rescue: Resume), and bko-rescue's Failure says the way on is the shell's (`REFUSED_TODO`) | internal |
 | `write_failed` | a file load writes (a record, `boot.done`, a step's file), or a stage's writes not on the disks: a syncfs or fsync error, a file system the kernel made read-only, a ZFS pool suspended (holt/src/load/settle.rs) | report |
 | `lock_held` | another load holds the lock (J8); a `start`, then this, then `end` | wait, or the shell |
 | `internal` | a panic | report |
@@ -2445,7 +2445,14 @@ choice.
 
 Under `--json`, a writing run takes `RUN_DIR/load.lock` (`O_EXCL`, its pid
 and start time inside, removed at `end`; a lock whose pid is gone, or
-alive with another start time, is taken over).  A second writing run
+alive with another start time, is taken over).  On Haiku, where no start
+time tells a reused pid and `RUN_DIR` outlives a restart, the lock also
+carries `"boot"`, the boot's identity (`/.bko-holt-boot-id`, RT14): one of
+another boot is taken over whatever its pid.  One with no `"boot"` (an
+older bko-holt's, or written where the identity couldn't be had) is taken
+over there when it names the run's own pid (Haiku's team ids repeat from
+boot to boot) or is older than the boot by the clock (the older bko-holt's
+own test).  A second writing run
 writes `start`, `failed` with `lock_held` and the holder's pid, and `end`.
 A restarted bko-rescue reads the lock to know a load is still running and
 which events file to follow (it keeps that path in its own

@@ -1846,12 +1846,97 @@ pub const BOOT_ID_LINK: &str = "/.bko-holt-boot-id";
 
 /// This boot's identity (`BootId`), on a system that restarts after
 /// partition (Haiku: `BOOT_ID_LINK`'s), or the reason it can't be had
-/// there; None elsewhere, where nothing needs it.
+/// there; None elsewhere, where nothing needs it.  The link's folder must
+/// be rootfs (`fs_name`): anywhere else (a root that is a disk's volume)
+/// the link would outlast a restart, every boot would have one identity,
+/// and a restart after partition would never be seen.
 #[cfg(target_os = "haiku")]
 pub fn boot_id() -> Option<Result<BootId, String>> {
-    Some(boot_id_at(Path::new(BOOT_ID_LINK), || {
-        crate::recovery::random_bytes(crate::recovery::RANDOM_DEVICE)
+    let root = Path::new(BOOT_ID_LINK).parent().unwrap_or(Path::new("/"));
+    let rootfs = fs_name(root).and_then(|n| {
+        (n == "rootfs").then_some(()).ok_or_else(|| {
+            format!(
+                "{} is {n}, not rootfs: {BOOT_ID_LINK} would outlast a restart",
+                root.display()
+            )
+        })
+    });
+    Some(rootfs.and_then(|()| {
+        boot_id_at(Path::new(BOOT_ID_LINK), || {
+            crate::recovery::random_bytes(crate::recovery::RANDOM_DEVICE)
+        })
     }))
+}
+
+/// Where `fs_info`'s `fsh_name` (the file system's handler: rootfs, bfs,
+/// ...) is, and how long: after `dev` (int32, padded), `root` (int64),
+/// `flags` (uint32, padded), six off_t, `device_name[128]` and
+/// `volume_name[B_FILE_NAME_LENGTH]` (256); `B_OS_NAME_LENGTH` (32) long.
+/// The struct is 488 bytes (Haiku's fs_info.h, x86_64).
+#[cfg(any(target_os = "haiku", test))]
+const FSH_NAME: (usize, usize) = (456, 32);
+
+/// `fsh_name` of the `fs_info` in BUF (`FSH_NAME`): up to its NUL, None
+/// when empty, unterminated or not UTF-8.
+#[cfg(any(target_os = "haiku", test))]
+fn fsh_name_in(buf: &[u8]) -> Option<String> {
+    let (at, n) = FSH_NAME;
+    let field = buf.get(at..at + n)?;
+    let end = field.iter().position(|&b| b == 0)?;
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&field[..end]).ok().map(str::to_string)
+}
+
+/// The file system PATH is on, by its handler's name (Haiku's
+/// `fs_stat_dev`): rootfs for the in-memory root, bfs for a disk's volume.
+#[cfg(target_os = "haiku")]
+pub fn fs_name(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: the declaration matches libroot's fs_stat_dev (fs_info.h):
+    // dev_t is int32, status_t too; the call site upholds the pointer's
+    // requirements.
+    unsafe extern "C" {
+        fn fs_stat_dev(dev: i32, info: *mut u8) -> i32;
+    }
+    let dev = std::fs::metadata(path)
+        .map_err(|e| format!("can't stat {}: {e}", path.display()))?
+        .dev();
+    let dev = i32::try_from(dev).map_err(|_| format!("{}'s device {dev} isn't a dev_t", path.display()))?;
+    let mut buf = [0u64; 128];
+    // SAFETY: fs_stat_dev writes one fs_info (488 bytes on x86_64) through
+    // the pointer, which points at BUF's 1024 bytes, aligned for fs_info's
+    // int64 fields and living for the call.
+    let rc = unsafe { fs_stat_dev(dev, buf.as_mut_ptr().cast()) };
+    if rc != 0 {
+        return Err(format!("can't read {}'s volume (fs_stat_dev: {rc})", path.display()));
+    }
+    let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    fsh_name_in(&bytes).ok_or_else(|| format!("{}'s volume names no file system", path.display()))
+}
+
+/// When this boot began by the clock (Haiku: the clock less system_time(),
+/// microseconds since boot), which a clock step moves: only for what an
+/// older bko-holt reads or left, which named its boot so (a lock with no
+/// `boot`, `exec::holder_since`; the `boot SECS` line beside `boot_id` in
+/// the restart mark and format.began, `status::restart_mark_text`), never
+/// to tell this boot from another.  None elsewhere.
+#[cfg(target_os = "haiku")]
+pub fn clock_boot_time() -> Option<std::time::SystemTime> {
+    // SAFETY: system_time() is libroot's (OS.h), takes nothing, has no
+    // preconditions and returns a bigtime_t (int64) for every caller.
+    unsafe extern "C" {
+        safe fn system_time() -> i64;
+    }
+    std::time::SystemTime::now()
+        .checked_sub(Duration::from_micros(u64::try_from(system_time()).ok()?))
+}
+
+/// When this boot began by the clock: only Haiku's (`clock_boot_time`).
+#[cfg(not(target_os = "haiku"))]
+pub fn clock_boot_time() -> Option<std::time::SystemTime> {
+    None
 }
 
 /// This boot's identity where a system needs one: only Haiku's.
@@ -2895,6 +2980,27 @@ mod tests {
         let t = std::fs::read_link(BOOT_ID_LINK).unwrap();
         assert_eq!(t.to_str(), Some(a.as_str()));
         eprintln!("boot id {}", a.as_str());
+        // The link's folder is rootfs; the boot volume isn't (fs_info's
+        // layout, `FSH_NAME`, read right).
+        assert_eq!(fs_name(Path::new("/")).unwrap(), "rootfs");
+        assert_eq!(fs_name(Path::new("/boot")).unwrap(), "bfs");
+        assert!(clock_boot_time().is_some());
+    }
+
+    /// `fs_info`'s `fsh_name` (`FSH_NAME`): up to its NUL; none when empty
+    /// or unterminated.
+    #[test]
+    fn fsh_name_read_from_fs_info() {
+        let (at, n) = FSH_NAME;
+        let mut b = vec![0xffu8; 488];
+        b[at..at + n].fill(0);
+        assert_eq!(fsh_name_in(&b), None, "empty");
+        b[at..at + 6].copy_from_slice(b"rootfs");
+        assert_eq!(fsh_name_in(&b).as_deref(), Some("rootfs"));
+        b[at..at + n].fill(b'x');
+        assert_eq!(fsh_name_in(&b), None, "unterminated");
+        assert_eq!(fsh_name_in(&b[..at + 3]), None, "short");
+        assert_eq!(clock_boot_time().is_some(), cfg!(target_os = "haiku"));
     }
 
     /// The boot identity (RT14): the first call makes the link, every

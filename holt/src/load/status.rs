@@ -220,20 +220,31 @@ pub enum ThisBoot {
     /// No mark, or its `boot_id` is another boot's.
     No,
     /// A mark with no `boot_id`: an older bko-holt's, whose `boot SECS`
-    /// came from the clock, so nothing tells whether a restart came since.
+    /// came from the clock, so nothing tells whether a restart came since;
+    /// or one whose `boot_id` is no identity (a torn or edited mark).
     CantTell,
 }
 
 /// The restart mark's text (`restart_marker`): `restore_mark_text`, the
-/// boot BOOT, and HEADS, (target, `target::partition_heads`) each.
+/// boot BOOT, and HEADS, (target, `target::partition_heads`) each.  With
+/// CLOCK_BOOT (`crate::sys::clock_boot_time`) also a `boot SECS` line, for
+/// an older bko-holt that reads the mark (the stick re-flashed, or the
+/// binary swapped, while `RUN_DIR` stays): it knows no `boot_id`, and with
+/// no `boot` line it would take the mark for another boot's and format
+/// before the restart.  This bko-holt never reads `boot SECS`
+/// (`names_boot` goes by `boot_id` alone).
 pub(crate) fn restart_mark_text(
     layout: &Layout,
     mapping: &target::Mapping,
     boot: &crate::sys::BootId,
+    clock_boot: Option<std::time::SystemTime>,
     heads: &[(String, String)],
 ) -> String {
     let mut s = restore_mark_text(layout, mapping);
     s += &format!("boot_id {}\n", boot.as_str());
+    if let Some(secs) = clock_boot.and_then(|b| b.duration_since(std::time::UNIX_EPOCH).ok()) {
+        s += &format!("boot {}\n", secs.as_secs());
+    }
     for (t, h) in heads {
         s += &format!("heads {t} {h}\n");
     }
@@ -249,12 +260,13 @@ pub fn partitioned_this_boot(sys: &Sys, boot: &crate::sys::BootId) -> ThisBoot {
 }
 
 /// Whether a mark's TEXT names the boot BOOT: by its `boot_id` line, or
-/// `CantTell` with none (an older mark's `boot SECS`, the clock's).
+/// `CantTell` with none (an older mark's `boot SECS`, the clock's) or one
+/// that is no identity (a torn or edited mark: nothing says which boot).
 fn names_boot(text: &str, boot: &crate::sys::BootId) -> ThisBoot {
     let mut ids = text.lines().filter_map(|l| l.strip_prefix("boot_id "));
-    match ids.next() {
+    match ids.next().and_then(|id| crate::sys::BootId::parse(id.trim())) {
         None => ThisBoot::CantTell,
-        Some(id) if id.trim() == boot.as_str() => ThisBoot::Yes,
+        Some(id) if id == *boot => ThisBoot::Yes,
         Some(_) => ThisBoot::No,
     }
 }
@@ -1731,6 +1743,36 @@ mod tests {
     use crate::load::{Parsed, parse_args};
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
+
+    /// Which boot a mark names (RT14): by its `boot_id` alone; an older
+    /// mark (`boot SECS` only) or a `boot_id` that is no identity can't
+    /// tell (fail safe), and the `boot SECS` written beside `boot_id` for
+    /// an older reader changes nothing.
+    #[test]
+    fn a_mark_names_its_boot_by_its_identity() {
+        let id = |c: &str| crate::sys::BootId::parse(&c.repeat(32)).unwrap();
+        let (this, other) = (id("a"), id("b"));
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let m = target::Mapping {
+            pairs: vec![("vda".to_string(), "vdb".to_string())],
+            ..Default::default()
+        };
+        let clock = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let mark = restart_mark_text(&l, &m, &this, Some(clock), &[("vdb".into(), "h".into())]);
+        assert!(mark.contains(&format!("\nboot_id {}\nboot 1800000000\nheads vdb h\n", this.as_str())), "{mark}");
+        assert_eq!(names_boot(&mark, &this), ThisBoot::Yes);
+        assert_eq!(names_boot(&mark, &other), ThisBoot::No);
+        let plain = restart_mark_text(&l, &m, &this, None, &[]);
+        assert!(!plain.contains("\nboot "), "{plain}");
+        assert_eq!(names_boot(&plain, &this), ThisBoot::Yes);
+        let old = plain.replace(&format!("boot_id {}", this.as_str()), "boot 1800000000");
+        assert_eq!(names_boot(&old, &this), ThisBoot::CantTell);
+        for torn in ["boot_id ", "boot_id aaaa", "boot_id AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "boot_idx"] {
+            let t = plain.replace(&format!("boot_id {}", this.as_str()), torn);
+            assert_eq!(names_boot(&t, &this), ThisBoot::CantTell, "{torn}");
+            assert_eq!(names_boot(&t, &other), ThisBoot::CantTell, "{torn}");
+        }
+    }
 
     #[test]
     fn blank_disk_means_partition_next() {

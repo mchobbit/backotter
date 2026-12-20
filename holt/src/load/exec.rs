@@ -338,6 +338,11 @@ pub struct Events<'a> {
     /// no identity, or a mark that names no boot one can be told by, a
     /// committed run writes nothing from partition on (`commit_refused`).
     booted_at: Option<Result<crate::sys::BootId, String>>,
+    /// When this boot began by the clock, where `booted_at` is wanted
+    /// (Haiku's: `crate::sys::clock_boot_time`): the `boot SECS` line the
+    /// marks carry for an older bko-holt (`status::restart_mark_text`),
+    /// never read to tell a boot.
+    clock_boot: Option<std::time::SystemTime>,
     stopping: bool,
     /// The run's lock, let go just before `end`, so a reader acting on
     /// `end` finds it gone.
@@ -353,6 +358,7 @@ impl<'a> Events<'a> {
             signal: || "SIGTERM",
             dry_archiver: false,
             booted_at: restart_boot(),
+            clock_boot: restart_clock(),
             stopping: false,
             lock: None,
         }
@@ -366,6 +372,7 @@ impl<'a> Events<'a> {
             signal: || "SIGTERM",
             dry_archiver: false,
             booted_at: restart_boot(),
+            clock_boot: restart_clock(),
             stopping: false,
             lock: None,
         }
@@ -394,8 +401,16 @@ impl<'a> Events<'a> {
     pub fn booted_at(self, boot: Option<Result<crate::sys::BootId, String>>) -> Self {
         Events {
             booted_at: boot,
+            clock_boot: None,
             ..self
         }
+    }
+
+    /// The same, the marks' `boot SECS` line (for an older bko-holt) from
+    /// CLOCK_BOOT (`clock_boot`; tests: `booted_at` leaves none).
+    #[must_use]
+    pub fn clock_boot(self, clock_boot: Option<std::time::SystemTime>) -> Self {
+        Events { clock_boot, ..self }
     }
 
     /// This boot's identity, where one is needed and known (`booted_at`).
@@ -448,6 +463,13 @@ impl<'a> Events<'a> {
 /// Err there when it can't be had; None elsewhere.
 fn restart_boot() -> Option<Result<crate::sys::BootId, String>> {
     crate::sys::boot_id()
+        .filter(|_| crate::other::Family::current() == Some(crate::other::Family::Haiku))
+}
+
+/// When this boot began by the clock, where `restart_boot` is wanted
+/// (`Events::clock_boot`): for an older bko-holt's reading of the marks.
+fn restart_clock() -> Option<std::time::SystemTime> {
+    crate::sys::clock_boot_time()
         .filter(|_| crate::other::Family::current() == Some(crate::other::Family::Haiku))
 }
 
@@ -1577,7 +1599,7 @@ fn run_core(
                 && status::partitioned_this_boot(sys, boot) == status::ThisBoot::CantTell =>
             {
                 Some(format!(
-                    "{} names no boot this bko-holt can tell (an older bko-holt's, by the clock), so whether this system restarted since partitioning can't be checked; nothing from {} on was written: run the partition stage again (it erases the targets), restart, then go on",
+                    "{} names no boot this bko-holt can tell (an older bko-holt's, by the clock), so whether this system restarted since partitioning can't be checked; nothing from {} on was written, and running this again won't change that. To go on, from the shell: run the partition stage again (`bko-holt load LAYOUT --map ... --only partition --erase TARGET --commit`: it erases the targets), restart, then go on (in bko-rescue, Resume)",
                     status::restart_marker(),
                     s.name()
                 ))
@@ -1697,7 +1719,7 @@ fn run_core(
         // as the partition stage left them (`status::format_began_marker`,
         // with the boot it began in).
         if let Some(boot) = ev.boot().filter(|_| s == Stage::Format) {
-            let text = status::restart_mark_text(layout, &p.mapping, &boot, &[]);
+            let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
             if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
@@ -1766,7 +1788,7 @@ fn run_core(
             // Haiku (RT14): from here the table may be one this boot can't
             // see; the mark says so before the stage writes anything.
             if let Some(boot) = ev.boot() {
-                let text = status::restart_mark_text(layout, &p.mapping, &boot, &[]);
+                let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
                 if let Err(e) = write_mark(sys, &status::restart_marker(), &text) {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -2110,7 +2132,7 @@ fn run_core(
                     // partitions begin with, for after the restart.)
                     Some(boot) => {
                         let heads = restart_heads(layout, &p, sys);
-                        let text = status::restart_mark_text(layout, &p.mapping, &boot, &heads);
+                        let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &heads);
                         write_mark(sys, &status::restart_marker(), &text)
                     }
                     None => Ok(()),
@@ -2228,7 +2250,7 @@ fn run_core(
         // after a format that didn't end.
         if let Some(boot) = ev.boot().filter(|_| s == Stage::Format) {
             let heads = restart_heads(layout, &p, sys);
-            let text = status::restart_mark_text(layout, &p.mapping, &boot, &heads);
+            let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &heads);
             if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
                 log_line(&mut log, &format!("note: {e}"));
             }
@@ -2555,32 +2577,52 @@ enum Holder {
     Stale,
 }
 
-/// Who holds the lock at PATH.
+/// Who holds the lock at PATH.  Asked only by a run that doesn't hold it
+/// (`Lock::take` before its own is made, text mode's look).
 fn holder(path: &std::path::Path) -> Holder {
     let boot = crate::sys::boot_id().and_then(Result::ok);
-    holder_since(path, boot.as_ref())
+    holder_since(path, boot.as_ref(), crate::sys::clock_boot_time())
 }
 
 /// holder, in the boot BOOT where that is known (Haiku's: there no start
 /// time tells a reused pid, and `RUN_DIR` outlives a reboot), when a lock
-/// whose `boot` is another boot's is stale whatever its pid.  A lock with
-/// no `boot` (an older bko-holt's) goes by its pid alone, as elsewhere.
-fn holder_since(path: &std::path::Path, boot: Option<&crate::sys::BootId>) -> Holder {
+/// whose `boot` is another boot's is stale whatever its pid.  Where the
+/// lock's boot and this one can't be compared there (CLOCK_BOOT, this
+/// boot's start by the clock, is Haiku's alone: `crate::sys::
+/// clock_boot_time`), a lock with no `boot` (an older bko-holt's, or one
+/// written in a boot whose identity couldn't be had) or a boot unknown
+/// now: stale when it names this process (no lock is this run's yet, so
+/// its pid has come round again: Haiku's team ids repeat from boot to
+/// boot), or was written before CLOCK_BOOT (the older bko-holt's own test,
+/// no worse than it was; a clock step can mislead it, which a lock with a
+/// `boot` never meets); else by its pid, as elsewhere.
+fn holder_since(
+    path: &std::path::Path,
+    boot: Option<&crate::sys::BootId>,
+    clock_boot: Option<std::time::SystemTime>,
+) -> Holder {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Holder::Stale;
     };
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let v = crate::json::parse(text.trim()).ok();
-    if let (Some(b), Some(theirs)) = (boot, v.as_ref().and_then(|v| v.get_str("boot"))) {
-        if theirs != b.as_str() {
-            return Holder::Stale;
-        }
-    }
-    let Some(pid) = v
+    let theirs = v.as_ref().and_then(|v| v.get_str("boot"));
+    let pid = v
         .as_ref()
         .and_then(|v| v.get_u64("pid"))
-        .and_then(|p| u32::try_from(p).ok())
-    else {
+        .and_then(|p| u32::try_from(p).ok());
+    match (boot, theirs) {
+        (Some(b), Some(t)) if t != b.as_str() => return Holder::Stale,
+        (Some(_), Some(_)) => {}
+        _ => {
+            if let Some(cb) = clock_boot {
+                if pid == Some(std::process::id()) || modified.is_some_and(|m| m < cb) {
+                    return Holder::Stale;
+                }
+            }
+        }
+    }
+    let Some(pid) = pid else {
         // Not a lock's line: one being written now, or one left torn long
         // ago.
         let young = modified
@@ -6010,6 +6052,7 @@ mod tests {
     /// stops.
     #[test]
     fn haiku_stops_after_partition_for_a_restart() {
+        use std::time::{Duration, UNIX_EPOCH};
         let l = corpus_layout("debian13-zfs");
         let d = l.disk("vda").unwrap().clone();
         let (t, s) = blank_rescue("load-exec-restart", d.size_bytes / 512);
@@ -6120,11 +6163,13 @@ mod tests {
         };
         let lines = RefCell::new(Vec::new());
         let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
-        let (code, _, err) = run_core(&l, &opts_of(&only_fmt), &s, &[Stage::Format], &fmt_step, &mut Events::to(&mut sink, &never).booted_at(b1.clone()));
+        let (code, _, err) = run_core(&l, &opts_of(&only_fmt), &s, &[Stage::Format], &fmt_step, &mut Events::to(&mut sink, &never).booted_at(b1.clone()).clock_boot(Some(UNIX_EPOCH + Duration::from_secs(1_800_000_600))));
         assert_eq!(code, EXIT_FAILED, "{err}");
         assert!(err.contains("format ran, but the disks don't show it done"), "{err}");
         let began = began.into_inner().unwrap();
-        assert!(began.starts_with("layout ") && began.ends_with(&format!("\ntarget vda vdb\nboot_id {}\n", id1.as_str())), "{began}");
+        // (With the clock's boot beside the identity, for an older
+        // bko-holt, which reads only `boot SECS`.)
+        assert!(began.starts_with("layout ") && began.ends_with(&format!("\ntarget vda vdb\nboot_id {}\nboot 1800000600\n", id1.as_str())), "{began}");
         assert_eq!(std::fs::read_to_string(t.p(&status::format_began_marker())).unwrap(), began);
         // The partition stage alone: nothing after it to stop before.
         let only = ["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit", "--json"];
@@ -6924,10 +6969,12 @@ mod tests {
             let l2 = Lock::take(&s).unwrap_or_else(|e| panic!("{line}: {e:?}"));
             drop(l2);
         }
-        // Held by a live load (this process, as it started).
+        // Held by a live load (this process, as it started, in this boot
+        // where one is told: Haiku's).
         let held = Obj::new()
             .set("pid", me)
             .set("start", crate::sys::process_start(me))
+            .set("boot", crate::sys::boot_id().and_then(Result::ok).as_ref().map(crate::sys::BootId::as_str))
             .build()
             .compact()
             + "\n";
@@ -6990,28 +7037,66 @@ mod tests {
         // Not ours to remove.
         assert_eq!(std::fs::read_to_string(t.p(&lock_path())).unwrap(), held);
         // Where the boot is known (Haiku's), a lock of another boot is
-        // stale, even with a live pid; one of this boot, or one with no
-        // boot (an older bko-holt's), goes by its pid, whatever its age or
-        // the clock (the clock less the uptime said nothing once set).
+        // stale, even with a live pid; one of this boot goes by its pid,
+        // whatever its age or the clock (the clock less the uptime said
+        // nothing once set).
         let at = t.p(&lock_path());
         let (this, other) = (
             crate::sys::BootId::parse(&"c".repeat(32)).unwrap(),
             crate::sys::BootId::parse(&"d".repeat(32)).unwrap(),
         );
-        assert_eq!(holder_since(&at, Some(&this)), Holder::Live(Some(me)));
-        let with_boot = |b: &crate::sys::BootId| format!("{{\"pid\":{me},\"start\":null,\"boot\":\"{}\"}}\n", b.as_str());
-        t.file(&lock_path(), with_boot(&other).as_str());
-        assert_eq!(holder_since(&at, Some(&this)), Holder::Stale);
-        assert_eq!(holder_since(&at, None), Holder::Live(Some(me)));
-        t.file(&lock_path(), with_boot(&this).as_str());
-        let long_ago = std::time::SystemTime::now() - Duration::from_secs(30 * 86400);
-        std::fs::File::options()
-            .write(true)
-            .open(&at)
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
-        assert_eq!(holder_since(&at, Some(&this)), Holder::Live(Some(me)));
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let lock_of = |pid: u32, b: Option<&crate::sys::BootId>| {
+            Obj::new().set("pid", pid).set("start", None::<String>).set("boot", b.map(crate::sys::BootId::as_str)).build().compact() + "\n"
+        };
+        let aged = |secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(&at)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+        // A live pid not ours (a child's), as an older bko-holt's would be.
+        let mut kid = Command::new("sleep").arg("60").spawn().unwrap();
+        let k = kid.id();
+        t.file(&lock_path(), lock_of(k, Some(&other)).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, Some(&this), None), Holder::Stale);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        t.file(&lock_path(), lock_of(k, Some(&this)).as_str());
+        aged(30 * 86400);
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(k)));
+        // One with no boot (an older bko-holt's, or one written where the
+        // identity couldn't be had), on Haiku (the clock's boot known):
+        // stale once older than the clock's boot, as the older bko-holt
+        // had it (review of 440d50a1: a power-off left it, and its pid
+        // came round again), else by its pid...
+        t.file(&lock_path(), lock_of(k, None).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(k)));
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Live(Some(k)));
+        aged(7200);
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        // ...and so is one of a boot unknown now, by the clock.
+        t.file(&lock_path(), lock_of(k, Some(&other)).as_str());
+        aged(7200);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        // Elsewhere (no clock's boot) by its pid alone, as ever.
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        t.file(&lock_path(), lock_of(k, None).as_str());
+        aged(7200);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        kid.kill().unwrap();
+        kid.wait().unwrap();
+        // A boot-less lock that names this process, on Haiku: not this
+        // run's (none is yet), its pid come round again; elsewhere by pid.
+        t.file(&lock_path(), lock_of(me, None).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(me)));
+        t.file(&lock_path(), lock_of(me, Some(&this)).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(me)));
         t.file(&lock_path(), held.as_str());
         // A takeover under way (its guard young): a stale lock waits for
         // it, and stays as it is.

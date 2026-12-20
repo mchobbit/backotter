@@ -4321,7 +4321,7 @@ mod tests {
         let heads = partition_heads(rec, "vdb", d.sector_size, &s).unwrap();
         let mark = |l: &Layout, b: &crate::sys::BootId, h: &str| {
             let hs: Vec<(String, String)> = (!h.is_empty()).then(|| ("vdb".to_string(), h.to_string())).into_iter().collect();
-            crate::load::status::restart_mark_text(l, &m, b, &hs)
+            crate::load::status::restart_mark_text(l, &m, b, None, &hs)
         };
         let began = crate::load::status::format_began_marker();
         t.file(&crate::load::status::restart_marker(), mark(&l, &boot, &heads));

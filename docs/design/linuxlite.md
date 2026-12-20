@@ -778,7 +778,7 @@ Records: `chopin:/bkoscratch/holttest1d/ll1-{old,new}/linuxlite82/`
 (old) and chopin-20261220T080942Z-f7ac7e66 (new). **Approved by the user
 2026-12-20.** The key-slot difference is not part of that approval.
 
-### The key file's key slot (found 2026-12-20; not fixed)
+### The key file's key slot (found 2026-12-20; fixed in 59a65038, comparison pending)
 
 Calamares's luksbootkeyfile adds `/crypto_keyfile.bin` to each volume
 (slot 1; "luksbootkeyfile" above), and the source has two slots on each.
@@ -791,6 +791,30 @@ sda2 and sda3), which BackShot1's verify doesn't check. Boot is unaffected.
 Putting the slot back (luksAddKey of the restored key file, as load does
 where crypttab names the key file) would change restore output: it needs
 the user's say-so and its own comparison.
+
+**Fixed in 59a65038** (the user approved the fix, 2026-12-20; layload.md,
+"Keys follow the original system").  The dump now tries each candidate
+key file on each LUKS device no crypttab line gives a key, read-only
+(`cryptsetup open --test-passphrase --verbose --key-file=F DEV`), and
+records what opened in the device's content: `key_files`, here
+`[{"key_file": "/crypto_keyfile.bin", "slot": 1, "iterations": N}]` on
+both containers (N slot 1's PBKDF2 count from the header).  load acts on
+that record only: the container is made with the temporary key in slot
+7 and the new passphrase in slot 0 (or, with `--key-file`, as BackShot1
+runs it, that key in slot 0), and the boot stage adds the restored
+`/crypto_keyfile.bin` in slot 1 at N iterations, then removes the
+temporary key.  So both containers end with slots 0 and 1 as the source
+had them, slot 0 at the source's slot-0 cost.  A dump made before this
+(no `key_files`) restores exactly as before.
+
+**Comparison pending.**  The fsmeta/judge comparison of this change (OLD
+d31d60db, NEW 59a65038 or later, on `linuxlite82`) hasn't run.  Both the
+source's and the restored system's dumps must come from NEW (the field is
+NEW's); the judge should then show no `keyslots_active` difference and
+equal `key_files`.  Without `--key-file` the assemble stage now asks for
+the new passphrase through `cryptsetup luksAddKey` ("Enter new passphrase
+for key slot:"), not luksFormat: a console-typing harness must expect
+that prompt.
 
 ## Real run (the testbed the user names; g3's steps)
 

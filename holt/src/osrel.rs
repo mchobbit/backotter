@@ -121,8 +121,9 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// shim in EFI/tuxedo, shim also the fallback loader in EFI/BOOT
 /// (docs/design/tuxedo.md).  Linux Lite 8.2 says it is Ubuntu 26.04
 /// (`ID=ubuntu`, `VERSION_ID="26.04"`, only `PRETTY_NAME` names it), so the
-/// Ubuntu 26.04 row takes it with no row of its own; its test is
-/// `linuxlite82` in `HoltTest1` (`scenarios/linuxlite.rs`).  Arch
+/// Ubuntu 26.04 row takes it with no row of its own; its test is the
+/// guest `linuxlite82` (testvm/make-linuxlite.sh; `HoltTest1` by hand, in
+/// no family yet) and its scenario `scenarios/linuxlite.rs`.  Arch
 /// and Artix have mkinitcpio and grub-mkconfig, Alpine mkinitfs and
 /// grub-mkconfig, Fedora dracut and grub2-mkconfig; `AerynOS`'s initramfs
 /// comes prebuilt with its kernel, and systemd-boot boots it.  Chimera

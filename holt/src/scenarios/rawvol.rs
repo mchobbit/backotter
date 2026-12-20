@@ -1801,6 +1801,96 @@ fn fstab_names_the_mounted_btrfs_not_its_raw_thin_snapshot() {
             "fstab's /srv (UUID={BTRFS_FSID}) is on {sn}, a raw volume written back unmounted, though load makes {o}, where the dump found that filesystem too: the backup's files under /srv would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)"
         );
         assert!(p.iter().any(|x| **x == *want), "{pool_first}: {p:#?}");
+
+        // An older dump whose pick was the visible pool LV (udev's link
+        // can point there, as the btrfs was the pool's first write): a
+        // thin pool's own device shows only the chunk written first into
+        // the pool, and mounting it would write into the pool's data.
+        // Refused (dump again).
+        if let Some(pl) = pool.last() {
+            let mut older = older.clone();
+            set_in(
+                &mut older,
+                &["storage", "fstab", &i, "resolves_to"],
+                Value::from(pl.as_str()),
+            );
+            let b = qubes_plan(&older);
+            let want = format!(
+                "fstab's /srv (UUID={BTRFS_FSID}) is on {pl}, one of a thin pool's own devices, which show only what was written first into the pool and hold no filesystem of their own: nothing can be mounted from it (a dump from an older bko-holt, which counted a thin pool's own devices among those a UUID names; dump again)"
+            );
+            assert!(b.problems.iter().any(|x| **x == *want), "{:#?}", b.problems);
+            let pool_node = "/dev/mapper/qubes_dom0-vm--pool ";
+            assert!(
+                !Stage::WRITING
+                    .into_iter()
+                    .flat_map(|st| b.stage(st))
+                    .any(|c| c.argv.join(" ").starts_with("mount ")
+                        && c.argv.join(" ").contains(pool_node)),
+                "{:#?}",
+                b.problems
+            );
+        }
+    }
+}
+
+/// audit b1 btrfs-thin review D1: an active LV holding a filesystem
+/// (`data`, made empty), unmounted when the source was dumped, which
+/// fstab names by UUID with noauto, and a raw clone of it (`databak`, a
+/// thin snapshot here) with the same UUID, which udev's by-uuid link
+/// points to.  The dump takes the clone, a raw volume, by that link, and
+/// load writes it back and mounts nothing at /data, with a note, as it
+/// always did: nothing of the backup is under /data.  Neither an ext4
+/// nor an unmounted btrfs is the older dump's mounted btrfs that load
+/// refuses (`fstab_names_the_mounted_btrfs_not_its_raw_thin_snapshot`).
+#[test]
+fn an_unmounted_filesystem_with_a_raw_clone_keeps_the_note() {
+    let data = "vm-sys-firewall-private";
+    let databak = "vm-sys-net-private";
+    for fs in ["ext4", "btrfs"] {
+        let (t, r) = host();
+        let (d, b) = (dm_of(data), dm_of(databak));
+        let (img, uuid) = if fs == "ext4" {
+            let u = "d1d1d1d1-0000-4000-8000-0000000000d1";
+            (ext4_with("data", u), u.to_string())
+        } else {
+            (
+                crate::probe::btrfs::sample::image("", 0),
+                BTRFS_FSID.to_string(),
+            )
+        };
+        let old = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+        t.file(&format!("/dev/{d}"), &img)
+            .file(&format!("/dev/{b}"), &img)
+            .file(
+                "/etc/fstab",
+                format!("{old}UUID={uuid} /data {fs} noauto 0 0\n"),
+            )
+            .symlink(&format!("/dev/disk/by-uuid/{uuid}"), &format!("../../{b}"));
+        let v = run(&t, true, r);
+        let raw = raw_lvs(&v);
+        assert!(!raw.iter().any(|l| l == data), "{fs}: {raw:?}");
+        assert!(raw.iter().any(|l| l == databak), "{fs}: {raw:?}");
+        let e = arr(&v, &["storage", "fstab"])
+            .iter()
+            .find(|e| s(e, &["file"]) == "/data")
+            .unwrap()
+            .clone();
+        assert_eq!(s(&e, &["resolves_to"]), b, "{fs}: {e:?}");
+        assert_eq!(
+            s(&e, &["ambiguous", "picked_by"]),
+            "udev_link",
+            "{fs}: {e:?}"
+        );
+        let p = qubes_plan(&loadable(&v));
+        assert!(
+            !p.problems.iter().any(|x| x.contains("/data")),
+            "{fs}: {:#?}",
+            p.problems
+        );
+        let note = format!(
+            "fstab's /data is on {b}, a raw volume: written from its image by the restore stage, not mounted for the restore"
+        );
+        assert!(p.notes.iter().any(|n| **n == *note), "{fs}: {:#?}", p.notes);
     }
 }
 

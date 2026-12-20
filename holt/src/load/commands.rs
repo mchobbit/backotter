@@ -7904,6 +7904,26 @@ impl Builder<'_> {
             if self.unmade.contains(&src) {
                 continue;
             }
+            // A thin pool's own devices (its data and metadata LVs, its
+            // -tpool, the visible pool LV) show the LV written first into
+            // the pool, and a dump from before the b1 btrfs-thin rerun's fix
+            // counted them among the devices a UUID names, so udev's link
+            // could make one fstab's pick: there is no filesystem of its
+            // own to mount, and a mount of it would write into the pool's
+            // data under its thin LVs.
+            let pool_own = |d: &str| {
+                self.layout
+                    .arr(&["storage", "dm_devices"])
+                    .iter()
+                    .any(|x| s(x, "name").as_deref() == Some(d) && super::layout::thin_pool_own(x))
+            };
+            if !fell_back && pool_own(&src) {
+                let spec = s(e, "spec").unwrap_or_default();
+                self.problems.push(format!(
+                    "fstab's {file} ({spec}) is on {src}, one of a thin pool's own devices, which show only what was written first into the pool and hold no filesystem of their own: nothing can be mounted from it (a dump from an older bko-holt, which counted a thin pool's own devices among those a UUID names; dump again)"
+                ));
+                continue;
+            }
             let Some(dev) = self.names.dev(&src) else {
                 self.notes
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));
@@ -7937,12 +7957,31 @@ impl Builder<'_> {
                 // thin origin and an idle thin snapshot of it (one UUID)
                 // fstab got the snapshot, a raw volume, by udev's link:
                 // what the backup has under FILE would be restored nowhere.
+                // Only that: a btrfs load makes that the source had mounted
+                // at FILE (in its mounts, or a backup source there).  An
+                // unmounted filesystem with a raw clone (an ext4 LV fstab
+                // mounts noauto and a dd copy of it the dump activated) has
+                // nothing of the backup under FILE: the note as before.
                 // (A thin pool's own devices, which show the LV written
                 // first into the pool, are no such device.)
-                let pool_own = |d: &str| {
-                    self.layout.arr(&["storage", "dm_devices"]).iter().any(|x| {
-                        s(x, "name").as_deref() == Some(d) && super::layout::thin_pool_own(x)
-                    })
+                let at = file.trim_end_matches('/');
+                let mounted_here = |d: &str| {
+                    let here = |x: &Value, k: &str| {
+                        s(x, "device").as_deref() == Some(d)
+                            && s(x, k).is_some_and(|p| p.trim_end_matches('/') == at)
+                    };
+                    self.layout
+                        .arr(&["storage", "mounts"])
+                        .iter()
+                        .any(|m| here(m, "target"))
+                        || self
+                            .layout
+                            .arr(&["storage", "backup_sources"])
+                            .iter()
+                            .any(|b| here(b, "path"))
+                };
+                let btrfs = |d: &str| {
+                    self.layout.content(d).and_then(|c| s(c, "type")).as_deref() == Some("btrfs")
                 };
                 let made: Vec<String> = e
                     .at(&["ambiguous", "devices"])
@@ -7954,6 +7993,8 @@ impl Builder<'_> {
                         *d != src
                             && !self.is_raw_volume(d)
                             && !pool_own(d)
+                            && btrfs(d)
+                            && mounted_here(d)
                             && self.names.dev(d).is_some()
                     })
                     .map(str::to_string)

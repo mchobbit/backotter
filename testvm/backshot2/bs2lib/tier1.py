@@ -131,6 +131,9 @@ def run_once(case, name, source, tier, run, port, here, testvm, root, holt, scra
     env = dict(os.environ, HT_VARIANT="bs2", BS2_CASE=cpath, BS2_NAME=name, BS2_TIER=str(tier),
                BS2_HOST=os.path.join(here, "bs2-host"), HT_RECORDS=root,
                HT_HOLT=holt, HT_PORT=str(port), HT_QUICK="1", **env_of(scratch, root))
+    if not holt:
+        # (A source of another platform: ht1-bsd.sh picks that platform's bko-holt itself, bs2-host holt_for().)
+        env.pop("HT_HOLT", None)
     log = f"{root}/runs/{run}/logs/{name}.t{tier}.log"
     os.makedirs(os.path.dirname(log), exist_ok=True)
     t0 = time.time()

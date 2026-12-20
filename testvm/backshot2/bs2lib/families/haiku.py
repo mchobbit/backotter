@@ -10,6 +10,15 @@ room the target makes) and renumber (another MBR entry) are what's left.
 fstab's /dev/disk/scsi/2/0/0/0 names the disk's first entry, so rule 3
 keeps a renumber away from it while fstab names it so.  BFS's own geometry
 (block size) and a BFS content recipe are A6's next step.
+
+Tier 1 ("ht1-bsd", sources.no_prep()): ht1.sh hands a case to ht1-bsd.sh,
+whose case mode for Haiku is testvm/backshot2/ht1-bsd-bs2-haiku.sh: the
+drifted layout to load and the judge (--expect), the case's targets, load's
+options and its snapshots (the other ones a seeded change apart, written
+into the source's BFS by the rescuer).  Each case boots and backs up its own
+source: bs2-host source prepares nothing and takes the corpus dump to draw
+from.  Not built, so a FAIL or a refusal, never a PASS: content drift (none
+is drawn: no_content), --reformat, and tier 2 (haiku6 is BIOS: none drawn).
 """
 
 from . import _other as O
@@ -34,6 +43,5 @@ FAMILY = Family(
     content=O.no_content,
     grow_only=True,
     tier0="plan",
-    tier1=None,
-    tier1_why=O.TIER1_BSD,
+    tier1="ht1-bsd",
 )

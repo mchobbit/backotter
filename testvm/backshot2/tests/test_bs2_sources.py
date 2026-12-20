@@ -40,7 +40,7 @@ class Table(unittest.TestCase):
 
     def test_non_linux_run_tier_0_only(self):
         for g, piece in TF.PLANNED_GUESTS.items():
-            if g in K.guests():
+            if g in K.guests() and not S.no_prep(g):   # (Haiku's: built, test_bs2_haiku.py)
                 c = S.classify(g)
                 self.assertEqual((c.status, c.piece), (S.TIER0, piece), g)
                 self.assertTrue(c.tier0 and not c.built, g)

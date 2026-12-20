@@ -15,7 +15,8 @@ What all of them have in common, and why:
   Redox's ht1-offline.sh), neither of which takes BackShot2's case (the
   drifted layout, the case's targets and options, content planted in the
   source): the word runs their tier 0 and lists their tiers 1 and 2 as
-  SKIPPED;
+  SKIPPED (Haiku's tier1 is "ht1-bsd" since ht1-bsd.sh's case mode for it:
+  families/haiku.py);
 - no content drift: their content recipes (UFS/FFS, HAMMER2, BFS, RedoxFS,
   ZFS) plant through the tier 1 driver, which isn't there yet.
 

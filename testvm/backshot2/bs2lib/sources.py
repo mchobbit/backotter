@@ -18,7 +18,8 @@ guest added to the corpus joins without an edit here.  Alpine's four
         bko-holt supports has a family since 2026-12-17);
       - a real machine's dump (index.tsv's host "realworld": BackShot1's
         Thinkpad): no QEMU guest; A8's tier 3 takes BackShot1 library runs;
-      - a family whose tier1 is None (the BSDs, illumos, Haiku, Redox): "tier0";
+      - a family whose tier1 is None (the BSDs, illumos, Redox): "tier0";
+        (Haiku's tier1 is "ht1-bsd" since its A6 case mode: built, below)
       - not a HoltTest2 source (testvm/test2/classes.json holt.families
         and no_family): ht1.sh, which runs a case's tiers 1 and 2, doesn't
         take it ("later");
@@ -34,6 +35,13 @@ guest added to the corpus joins without an edit here.  Alpine's four
   uefi(name)       its dump's firmware is UEFI
   offline(name)    bko-holt reads it off its disks (Sculpt OS): its cases run
                    through bs2-offline.sh, not ht1.sh
+  no_prep(name)    its family's tier1 is "ht1-bsd" (Haiku's): ht1.sh hands its
+                   cases to ht1-bsd.sh, whose case mode (testvm/backshot2/
+                   ht1-bsd-bs2-PLATFORM.sh) boots and backs up each case's
+                   source itself, so bs2-host source prepares nothing and takes
+                   its corpus dump to draw from, as a tier-0-only source's
+  platform(name)   the bko-holt and rustic-bko build a case of it runs: "linux",
+                   or a no_prep() source's family's name (ht1-bsd.sh's PLAT)
   secs(name, tier) -> (seconds a case, "measured" | "est."; a slimmed source's
                    tier 1 from its slim-sizes.tsv row when measured)
 """
@@ -94,6 +102,8 @@ EXCLUDE = {
 }
 
 BUILT, SKIPPED, TIER0 = "built", "skipped", "tier0"
+# A family's tier1 whose cases run through ht1-bsd.sh's case mode (no_prep()).
+HT1_BSD = "ht1-bsd"
 
 
 @dataclass(frozen=True)
@@ -253,6 +263,9 @@ def classify(name):
                                              "LUKS2's only (edits.LuksGeometry, geometry.luks2); a later lane")
     m = multi(d)
     disks = f"{m}, " if m else "one disk, "
+    if fam.tier1 == HT1_BSD:
+        return Class(name, BUILT, why=f"{disks}{fam.name} through ht1-bsd.sh's case mode (testvm/backshot2/"
+                                      f"ht1-bsd-bs2-{fam.name}.sh): no preparation, its cases drawn from its corpus dump")
     return Class(name, BUILT, why=f"{disks}read off it ({fam.name})" if offline(name) else f"{disks}Linux ({fam.name})")
 
 
@@ -302,6 +315,28 @@ def uefi(name):
         return ALPINE_UEFI[name]
     d = dump(name)
     return d is not None and dumpx.firmware(d) == "uefi"
+
+
+@functools.lru_cache(maxsize=None)
+def _family(name):
+    """NAME's family (families.family_of on its corpus dump), or None."""
+    from . import families as F
+    d = dump(name)
+    return F.family_of(name, d) if d is not None else None
+
+
+def no_prep(name):
+    """Whether NAME's cases run through ht1-bsd.sh's case mode (its family's tier1 HT1_BSD):
+    each boots and backs up its own source, so nothing is prepared (bs2-host source takes its
+    corpus dump to draw cases from) and nothing of a preparation is reused."""
+    fam = _family(name)
+    return fam is not None and fam.tier1 == HT1_BSD
+
+
+def platform(name):
+    """The build of bko-holt and rustic-bko a case of NAME runs: "linux", or for a no_prep()
+    source its family's name, ht1-bsd.sh's PLAT (holt-bin/PLAT/bko-holt, bko-bin/PLAT/rustic-bko)."""
+    return _family(name).name if no_prep(name) else "linux"
 
 
 def offline(name):
@@ -375,7 +410,9 @@ def secs(name, tier):
     if row and row.get("t1_s"):
         return int(row["t1_s"]), "measured" if tier == 1 else "est."
     wall = (holt_rows().get(name) or (NO_ROW_S, None))[0]
-    return max(FLOOR_S, int(round(REUSE * wall))), "est."
+    # (A no_prep() source's case reuses nothing: HoltTest1's whole run, and a rescuer boot more
+    # for a --snapshot case's other snapshots, which the estimate leaves out.)
+    return max(FLOOR_S, int(round((1.0 if no_prep(name) else REUSE) * wall))), "est."
 
 
 def disk_gb(name):

@@ -9,9 +9,13 @@
 //! - Only the keys in `KEYS` are kept; any other key's value is read and
 //!   thrown away (unknown fields are ignored), its strings never stored.
 //! - A known key twice, or a value of the wrong kind for its key (nested,
-//!   a fraction, an integer past i64, a secret past `secret::CAP`, an
-//!   array of strings and integers mixed) is `Field(KEY)`.  Anything else
-//!   that isn't this JSON is `NotJson`.
+//!   a fraction, an integer past i64, an array of strings and integers
+//!   mixed) is `Field(KEY)`.  Anything else that isn't this JSON is
+//!   `NotJson`.
+//! - A secret past `secret::CAP` is no fault: a person can paste one.  Its
+//!   key's value is `Over`, every byte of it (and of the other `secrets`)
+//!   wiped, and pipe.rs refuses it as the full screen's field would stop
+//!   taking characters.
 //! - Control characters in a secret are dropped, as the full screen's
 //!   field drops them from the keyboard; other strings keep them for
 //!   pipe.rs to drop or refuse.
@@ -37,6 +41,8 @@ pub enum Val {
     Secret(Secret),
     /// `secrets`' strings.
     Secrets(Vec<Secret>),
+    /// `secret`, or one of `secrets`, past `secret::CAP`: nothing kept.
+    Over,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +62,7 @@ impl fmt::Debug for Val {
             Val::Arr(v) => write!(f, "Arr({v:?})"),
             Val::Secret(s) => write!(f, "Secret(<{} bytes>)", s.len()),
             Val::Secrets(v) => write!(f, "Secrets({:?})", v.iter().map(|s| format!("<{} bytes>", s.len())).collect::<Vec<_>>()),
+            Val::Over => f.write_str("Over"),
         }
     }
 }
@@ -265,7 +272,7 @@ impl P<'_> {
                 self.string(&mut Sink::Secret(&mut s, &mut over))?;
                 if over {
                     // `s` drops here, wiped.
-                    return Err(Bad::Field(k));
+                    return Ok(Val::Over);
                 }
                 Ok(Val::Secret(s))
             }
@@ -289,6 +296,7 @@ impl P<'_> {
         self.i += 1;
         let mut items: Vec<Item> = Vec::new();
         let mut keep: Vec<Secret> = Vec::new();
+        let mut any_over = false;
         self.ws();
         if !self.eat(b']') {
             loop {
@@ -298,10 +306,12 @@ impl P<'_> {
                         let mut s = Secret::new();
                         let mut over = false;
                         self.string(&mut Sink::Secret(&mut s, &mut over))?;
+                        // An over-long one drops here, wiped; the rest at the end.
                         if over {
-                            return Err(Bad::Field(k));
+                            any_over = true;
+                        } else {
+                            keep.push(s);
                         }
-                        keep.push(s);
                     }
                     Some(b'"') => {
                         if matches!(items.first(), Some(Item::Int(_))) {
@@ -331,7 +341,10 @@ impl P<'_> {
                 return Err(Bad::NotJson);
             }
         }
-        if secrets {
+        if secrets && any_over {
+            // `keep` drops here, wiped.
+            Ok(Val::Over)
+        } else if secrets {
             Ok(Val::Secrets(keep))
         } else {
             Ok(Val::Arr(items))
@@ -571,7 +584,11 @@ mod tests {
             v => panic!("{v:?}"),
         }
         let big = format!(r#"{{"secret":"{}"}}"#, "x".repeat(crate::secret::CAP + 1));
-        assert_eq!(p(&big).unwrap_err(), Bad::Field("secret"));
+        assert!(matches!(p(&big).unwrap().take("secret"), Some(Val::Over)));
+        let big = format!(r#"{{"secrets":["a","{}","b"],"id":4}}"#, "x".repeat(crate::secret::CAP + 1));
+        let mut f = p(&big).unwrap();
+        assert!(matches!(f.take("secrets"), Some(Val::Over)));
+        assert_eq!(f.int("id"), Some(4));
         let fits = format!(r#"{{"secret":"{}"}}"#, "x".repeat(crate::secret::CAP));
         assert!(p(&fits).is_ok());
     }

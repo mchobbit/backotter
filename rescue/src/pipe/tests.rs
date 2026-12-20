@@ -264,6 +264,27 @@ fn a_password_and_a_passphrase_come_back_as_secrets() {
     assert_eq!(p.wire.messages()[1].get_str("why"), Some("bad field secrets"));
 }
 
+/// A pasted password past secret::CAP is a person's answer: refused, the
+/// dialog kept, no fault counted.
+#[test]
+fn a_secret_past_its_cap_is_refused_not_a_fault() {
+    let pw = Password::new(c("The backup password"), o("Type it."));
+    let big = r"\u00e9".repeat(crate::secret::CAP / 2 + 1);
+    let mut p = pipe(&[&format!(r#"{{"id":ID,"answer":"ok","secret":"{big}"}}"#), r#"{"id":ID,"answer":"ok","secret":"fits"}"#]);
+    match p.password(&pw) {
+        Answer::Ok(s) => assert_eq!(s.expose(), b"fits"),
+        a => panic!("{:?}", a.map(|_| ())),
+    }
+    let want = format!("That is too long: at most {} bytes.", crate::secret::CAP);
+    assert_eq!(types(&p), ["password", "refused"]);
+    assert_eq!(p.wire.messages()[1].get_str("notice"), Some(want.as_str()));
+    let pp = Passphrase::new(c("Passphrases"), o("Type it twice."), vec![o("Passphrase:"), o("Type it again:")]);
+    let mut p = pipe(&[&format!(r#"{{"id":ID,"answer":"ok","secrets":["a","{big}"]}}"#), r#"{"id":ID,"answer":"ok","secrets":["a","a"]}"#]);
+    assert!(matches!(p.passphrase(&pp), Answer::Ok(_)));
+    assert_eq!(types(&p), ["passphrase", "refused"]);
+    assert!(p.buffer_is_zero());
+}
+
 #[test]
 fn words_follow_the_word_widgets_rules() {
     let w = Words::new(c("Recovery key"), o("Type the twelve words."), o("plain"));
@@ -277,17 +298,21 @@ fn words_follow_the_word_widgets_rules() {
     toolong[5] = "sausagess";
     let mut digit = WORDS;
     digit[1] = "w1nner";
-    let mut p = pipe(&[&words_answer(&bad3), &words_answer(&empty1), &words_answer(&toolong), &words_answer(&digit), &words_answer(&WORDS[..11]), &words_answer(&short)]);
+    let mut part = WORDS;
+    part[10] = "tha";
+    let mut p = pipe(&[&words_answer(&bad3), &words_answer(&empty1), &words_answer(&toolong), &words_answer(&digit), &words_answer(&WORDS[..11]), &words_answer(&part), &words_answer(&short)]);
     match p.words(&w) {
         Answer::Ok(s) => assert_eq!(s.expose(), WORDS.join(" ").as_bytes()),
         a => panic!("{:?}", a.map(|_| ())),
     }
     let v = p.wire.messages();
-    assert_eq!(types(&p), ["words", "refused", "refused", "refused", "error", "error"]);
+    assert_eq!(types(&p), ["words", "refused", "refused", "refused", "error", "error", "refused"]);
     assert_eq!(v[1].get_str("notice"), Some("Word 3 isn't one of the recovery words."));
     assert_eq!(v[2].get_str("notice"), Some("Type all 12 words first: word 1 is empty."));
     assert_eq!(v[3].get_str("notice"), Some("Word 6 isn't one of the recovery words."));
     assert_eq!(v[4].get_str("why"), Some("bad field secrets"));
+    // Not the TUI's "(tha: thank, that)": no letters of the key go back.
+    assert_eq!(v[6].get_str("notice"), Some("Word 11: type more of it."));
     assert_eq!(v[0].get_arr("list").unwrap().len(), bip39::list().len());
     assert_eq!((v[0].get_u64("count"), v[0].get_u64("unique"), v[0].get_u64("word_max")), (Some(12), Some(4), Some(8)));
 }
@@ -563,6 +588,8 @@ fn a_secret_is_never_in_a_message_or_a_stderr_line() {
         &format!(r#"{{"id":ID,"answer":"ok","secret":"{CANARY}"}}"#),
         &format!(r#"{{"id":ID,"answer":"ok","secrets":["{CANARY}","x","x","x","x","x","x","x","x","x","x","x"]}}"#),
         r#"{"id":ID,"answer":"ok","secrets":["hunter","x","x","x","x","x","x","x","x","x","x","x"]}"#,
+        // Partial: the TUI would say "(hun: hundred, hungry, hunt)".
+        r#"{"id":ID,"answer":"ok","secrets":["hun","legal","winner","thank","year","wave","sausage","worth","useful","legal","winner","yellow"]}"#,
         r#"{"id":ID,"answer":"back"}"#,
         &format!(r#"{{"id":ID,"answer":"ok","pick":0,"secret":"{CANARY}"}}"#),
     ]);
@@ -583,6 +610,10 @@ fn a_secret_is_never_in_a_message_or_a_stderr_line() {
     assert!(p.buffer_is_zero(), "the line buffer is wiped");
     let all = format!("{:?}{:?}", p.wire.sent, p.wire.notes);
     assert!(!all.contains(CANARY) && !all.contains("hunter"), "{all}");
+    // The words message carries the whole list; nothing else names a word.
+    let rest: Vec<&String> = p.wire.sent.iter().filter(|l| !l.contains(r#""type":"words""#)).collect();
+    let rest = format!("{rest:?}{:?}", p.wire.notes);
+    assert!(!rest.contains("hun") && !rest.contains("hundred"), "{rest}");
     assert!(p.wire.types().contains(&"error".to_string()) && p.wire.types().contains(&"refused".to_string()));
 }
 

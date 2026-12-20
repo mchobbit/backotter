@@ -435,7 +435,8 @@ impl<W: Wire> Pipe<W> {
 
 /// The twelve words typed into a `Words` widget, a word at a time, so its
 /// rules (completion, the list, what each refusal says) are the full
-/// screen's.
+/// screen's; but a refusal never names the letters typed (a recovery
+/// key's) or the words they could start.
 fn take_words(secrets: &[Secret]) -> Step<Secret> {
     let mut w = crate::widgets::words::Words::new();
     for (i, s) in secrets.iter().enumerate() {
@@ -450,10 +451,26 @@ fn take_words(secrets: &[Secret]) -> Step<Secret> {
             w.key(Key::Char(char::from(b)));
         }
     }
+    // Words::take names a part-typed word's letters and its completions;
+    // under the pipe they would travel back in `refused`, so that refusal
+    // is said here without them.  The first fault in word order, as take's.
+    for i in 0..COUNT {
+        match crate::bip39::typed(w.word(i)) {
+            crate::bip39::Typed::Partial => return Step::Refuse(Clean::ours(&format!("Word {}: type more of it.", i + 1))),
+            crate::bip39::Typed::Empty | crate::bip39::Typed::Unknown => break,
+            _ => {}
+        }
+    }
     match w.take() {
         Ok(s) => Step::Answer(Answer::Ok(s)),
         Err(why) => Step::Refuse(why),
     }
+}
+
+/// A secret past `secret::CAP`: refused, as the full screen's field stops
+/// taking characters there.
+fn over_cap() -> Clean {
+    Clean::ours(&format!("That is too long: at most {} bytes.", crate::secret::CAP))
 }
 
 fn secrets_of(fl: &mut Flat, n: usize) -> Option<Vec<Secret>> {
@@ -528,6 +545,7 @@ impl<W: Wire> Ui for Pipe<W> {
         self.ask(|id| enc::password(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
             Said::Ok => match fl.take("secret") {
                 Some(Val::Secret(s)) => Step::Answer(Answer::Ok(s)),
+                Some(Val::Over) => Step::Refuse(over_cap()),
                 _ => Step::Bad("secret"),
             },
             s => Step::other(s),
@@ -618,6 +636,7 @@ impl<W: Wire> Ui for Pipe<W> {
 
     fn words(&mut self, d: &ui::Words) -> Answer<Secret> {
         self.ask(|id| enc::words(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
+            Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => Step::Refuse(over_cap()),
             Said::Ok => match secrets_of(fl, COUNT) {
                 Some(v) => take_words(&v),
                 None => Step::Bad("secrets"),
@@ -633,6 +652,7 @@ impl<W: Wire> Ui for Pipe<W> {
     fn passphrase(&mut self, d: &ui::Passphrase) -> Answer<Vec<Secret>> {
         let n = d.labels.len();
         self.ask(|id| enc::passphrase(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
+            Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => Step::Refuse(over_cap()),
             Said::Ok => match secrets_of(fl, n) {
                 Some(v) => Step::Answer(Answer::Ok(v)),
                 None => Step::Bad("secrets"),

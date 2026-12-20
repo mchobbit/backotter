@@ -7466,6 +7466,7 @@ impl Builder<'_> {
         }
         self.clone_notes();
         self.illumos_be_notes();
+        self.unbacked_bootfs_note();
         self.unmounted_note();
     }
 
@@ -8188,6 +8189,28 @@ impl Builder<'_> {
         // environments that aren't booted (none of either elsewhere).
         let illumos_root = self.illumos_root();
         let other_bes = self.illumos_other_bes();
+        // Linux, FreeBSD: the dataset the source had at `/`.  Any other
+        // with mountpoint=/ (a BE that isn't the booted one: the bootfs of
+        // an activation awaiting its reboot, one mounted elsewhere at dump
+        // time) and its descendants are left unmounted: mounted, it would
+        // cover the booted one, take its files, and leave the bootfs empty
+        // (audit zfs-1).  One restored through its sources is mounted
+        // there (`be_mount_cmds`).
+        let zfs_root = self.booted_zfs_root();
+        let not_root: Vec<String> = match &zfs_root {
+            None => Vec::new(),
+            Some(r) => self
+                .layout
+                .arr(&["storage", "zfs", "tools", "datasets"])
+                .iter()
+                .filter(|d| {
+                    s(d, "mountpoint").as_deref() == Some("/")
+                        && s(d, "canmount").as_deref() != Some("off")
+                })
+                .filter_map(|d| s(d, "name"))
+                .filter(|n| n != r && !r.starts_with(&format!("{n}/")))
+                .collect(),
+        };
         for ds in self
             .layout
             .v
@@ -8226,6 +8249,21 @@ impl Builder<'_> {
             if other_bes.iter().any(|b| b.holds(&name))
                 || (mp == "/" && illumos_root.as_ref().is_some_and(|r| *r != name))
             {
+                continue;
+            }
+            if let Some(top) = not_root
+                .iter()
+                .find(|n| **n == name || name.starts_with(&format!("{n}/")))
+            {
+                if mp.starts_with('/')
+                    && canmount != "off"
+                    && (canmount != "noauto" || was_mounted)
+                {
+                    self.notes.push(format!(
+                        "ZFS: {name} (mountpoint {mp}) isn't mounted for the restore: {top} isn't the booted root ({}), and its mountpoint is the booted one's; it comes back empty",
+                        zfs_root.as_deref().unwrap_or_default()
+                    ));
+                }
                 continue;
             }
             if !mp.starts_with('/')

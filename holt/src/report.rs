@@ -2821,6 +2821,20 @@ pub fn build_with(
         sources.extend(be_sources);
         sources.sort_by(|a, b| a.path.cmp(&b.path));
     }
+    // A bootfs that isn't the booted root and has no source: load makes
+    // the booted root the bootfs (audit zfs-1).
+    if crate::other::Family::current().is_none() {
+        let root = layout_mounts
+            .iter()
+            .rev()
+            .find(|m| m.target == "/" && m.fstype == "zfs")
+            .map(|m| m.source.clone());
+        if let Some(w) =
+            root.and_then(|r| crate::zfs_be::bootfs_warning(&zfs_tools, &r, &sources))
+        {
+            sys.warn(w);
+        }
+    }
     // The ESPs the installed system never mounts, which source open
     // mounted in the tree (D9): sources with the mount a backup makes.
     let tree_esps = tree_esps(sys, &ctx);

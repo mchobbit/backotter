@@ -1,6 +1,11 @@
 # openKylin 3.0 SP1: the installer's custom layout on the A100 (design)
 
-Status: design only, 2026-12-20 (os/openkylin). Nothing here is implemented.
+Status: 2026-12-20 (os/openkylin). Implemented: the bootstrap's `--layout custom`,
+its QEMU rehearsal switch `LAYOUT=custom`, the test file, holt's scenario
+(`openkylin_custom.rs`) and the BackShot1 arm (bs1-ostree, bs1-verify, row
+`bs-openkylin-custom`); see "Custom layout" in openkylin.md. NOT run yet: the
+QEMU rehearsal, HoltTest1 and the A100 install. The sections below are the
+design these were written from.
 Companion to docs/design/openkylin.md (the default LUKS2/SM4 + LVM layout,
 family D, holt's ostree support, the HoltTest guest), whose sections this
 cites as "openkylin.md, ...".

@@ -1802,6 +1802,49 @@ ledger; no Test2 cell exists for the guest.
   the snapshot: the backup's fstab and the fsmeta of `/` show them.
 - The guest's ~30 GiB qcow2 sits in the host's `~/backotter-work/vms`.
 
+## Custom layout (A100, 2026-12-20)
+
+Design and details: docs/design/openkylin-custom.md. The user's chosen layout,
+made by the installer's own custom-partition mode (`disk-custom=true`), not
+encrypted: GPT; ESP vfat; /boot ext4 2048 MiB (`SYSBOOT`); XFS root
+(`SYSROOT`, the ostree sysroot); `KYLIN-BACKUP` ext4 (/backup, noauto); /data
+btrfs (`DATA`, with /home and /root bound from it); an ext4 partition at /srv;
+a swap partition. It is selectable beside the default LUKS2/SM4 + LVM layout,
+which is unchanged (`--layout default` is the default).
+
+Implemented (committed on os/openkylin, not yet run anywhere):
+
+- `testvm/realworld/openkylin-bootstrap.sh [--layout default|custom] SERIAL ISO KEYS_DIR HOSTNAME`;
+  with `custom`: no LUKS, no SM4/AF_ALG change, no disk passphrase.
+- `testvm/realworld/openkylin-bootstrap-qemu.sh`: `LAYOUT=custom` (256 GiB
+  sparse disk so root takes the A100-like capped branch; no typed passphrase,
+  no drive/nodrive boots; `GUEST_OUT` refused with custom).
+- `testvm/test2/tests/test_openkylin_bootstrap.py` (custom cases added).
+- holt: `holt/src/scenarios/openkylin_custom.rs` (HoltTest1 scenario).
+- BackShot1: openKylin arm of bs1-ostree/bs1-verify, README section, and the
+  bs1-all row `bs-openkylin-custom` (`--layout custom`, lane a100).
+
+Rehearse in QEMU (on a KVM host, `cmp-run.sh --reserve 50 10`; needs the
+user's go-ahead):
+
+    LAYOUT=custom testvm/realworld/openkylin-bootstrap-qemu.sh TEST_IMG \
+        /bkoscratch/rebuild-inputs/openkylin3sp1/openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso WORK_DIR [PORT]
+
+Run on the A100 (user's go-ahead for "Run BackShot1 on a100 for openKylin 3.0
+SP1" first): put the script, the ISO and the keys on the drive by hand as in
+testvm/realworld/backshot1/README.md, "Putting a bootstrap on the drive", then
+on the stick as root:
+
+    bash openkylin-bootstrap.sh --layout custom SERIAL ISO KEYS_DIR HOSTNAME
+
+or through bs1-all's row `bs-openkylin-custom`. Then `backshot1 --on a100
+wait-host`, `stage TOOLS_DIR`, `adopt`, and the BackShot1 run.
+
+Not verified: the QEMU rehearsal and the A100 install have NOT been run; nor
+HoltTest1 on this layout, nor BackShot1. Unit tests only (python tests, holt
+cargo tests). /srv is not in the installer's fstab; a BackOtter in_chroot job
+adds it (openkylin-custom.md, 1.5).
+
 ## Rehearsal (QEMU, on a KVM host)
 
 ```

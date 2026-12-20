@@ -6,7 +6,7 @@ import QtQuick.Controls.Basic
 Button {
     id: b
     property var spec: ({})
-    property bool primary: spec.act === "ok" || spec.act === "yes" || spec.act === "no-first" || spec.act === "restart"
+    property bool primary: spec.primary === true || spec.act === "ok" || spec.act === "yes" || spec.act === "no-first" || spec.act === "restart"
     property bool compactSize: false
     text: spec.label || ""
     activeFocusOnTab: true

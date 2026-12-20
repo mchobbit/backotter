@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
+from PySide6.QtCore import Qt  # noqa: E402
 
 SIZES = ((1024, 768), (800, 600), (1920, 1080))
 
@@ -69,6 +70,12 @@ def scenes():
         g.bridge.on_ended({"code": 0, "signal": None, "bye": {"type": "bye", "why": "done", "code": 0},
                            "start_error": None, "words": "finished", "stderr": ""})
     out.append(("95-fatal-finished", finished))
+
+    def reboot_ask(g):
+        crashed(g)
+        harness.pump(60)
+        g.key(Qt.Key.Key_B, "b")
+    out.append(("96-fatal-reboot-ask", reboot_ask))
     return out
 
 

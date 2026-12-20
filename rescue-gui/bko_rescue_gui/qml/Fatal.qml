@@ -2,28 +2,55 @@ import QtQuick
 
 // bko-rescue has ended (or said something this GUI doesn't understand):
 // what happened in words, the last lines of its stderr, and Restart,
-// Reboot or Text console.
+// Reboot or Text console.  Reboot asks first (Cancel focused, Esc is
+// Cancel); only its Reboot calls bridge.reboot().
 Frame {
     id: d
     property var f: bridge.fatal
-    title: f.ended ? (f.code === 0 && !f.fault ? "bko-rescue has finished" : "bko-rescue has stopped")
+    property bool asking: false
+    property int focusAfter: 0
+    title: asking ? "Reboot this computer now?"
+         : f.ended ? (f.code === 0 && !f.fault ? "bko-rescue has finished" : "bko-rescue has stopped")
                    : "Stopping bko-rescue"
-    keyLine: "Tab: next | Enter: press | r: restart | b: reboot | t: text console"
-    buttons: [
+    keyLine: asking ? "Tab: next | Enter: press | Esc: cancel"
+                    : "Tab: next | Enter: press | r: restart | b: reboot | t: text console"
+    buttons: asking ? [
+        { label: "Reboot", key: null, act: "reboot-now" },
+        { label: "Cancel", key: null, act: "cancel", primary: true }
+    ] : [
         { label: "Restart", key: "r", act: "restart" },
         { label: "Reboot", key: "b", act: "reboot" },
         { label: "Text console", key: "t", act: "console" }
     ]
-    focusButton: 0
+    focusButton: asking ? 1 : focusAfter
+    function ask(on) {
+        focusAfter = 1   // back on Reboot after Cancel
+        asking = on
+        Qt.callLater(startFocus)
+    }
     pressHook: function (b) {
         if (b.act === "restart") bridge.restart()
-        else if (b.act === "reboot") bridge.reboot()
+        else if (b.act === "reboot") ask(true)
+        else if (b.act === "reboot-now") bridge.reboot()
+        else if (b.act === "cancel") ask(false)
         else bridge.textConsole()
         return true
     }
-    Notice { text: d.f.fault || "" }
+    escapeHook: function () {
+        if (asking) ask(false)
+        return true
+    }
     PText {
         width: parent.width
+        visible: d.asking
+        objectName: "rebootWords"
+        text: "Nothing has been written to the disks by this screen."
+              + (d.f.ended ? "" : "  bko-rescue ends first (it wipes its files).")
+    }
+    Notice { text: d.asking ? "" : (d.f.fault || "") }
+    PText {
+        width: parent.width
+        visible: !d.asking
         objectName: "endWords"
         text: d.f.ended ? "bko-rescue " + d.f.words + "."
                         : (d.f.restarting ? "Restarting once bko-rescue has ended (it wipes its files first)."
@@ -31,13 +58,13 @@ Frame {
     }
     PText {
         width: parent.width
-        visible: d.f.ended === true
+        visible: !d.asking && d.f.ended === true
         color: Theme.muted
         text: "Restart begins again from the first screen.  Reboot restarts this computer.  Text console leaves the graphical screens."
     }
     PText {
         width: parent.width
-        visible: (d.f.stderr || "").length > 0
+        visible: !d.asking && (d.f.stderr || "").length > 0
         color: Theme.muted
         font.pixelSize: Theme.small
         text: "The last lines bko-rescue wrote:"
@@ -45,7 +72,7 @@ Frame {
     // The end of stderr is what matters (a panic's message): shown first,
     // the rest above it by arrows, PgUp, PgDn, Home, End or the mouse.
     Rectangle {
-        visible: (d.f.stderr || "").length > 0
+        visible: !d.asking && (d.f.stderr || "").length > 0
         width: parent.width
         height: Math.min(errText.implicitHeight + 2 * Theme.gap, Theme.px(260))
         radius: Theme.px(6)

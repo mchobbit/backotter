@@ -563,13 +563,83 @@ class Ending(Case):
         g.wait_dialog(1)   # a new bko-rescue, from the first screen
         self.assertEqual(len([m for m in g.received() if m.get("type") == "hello"]), 2)
 
-    def test_signal_and_reboot(self):
+    def killed(self):
         g = self.gui([send(sample("menu")), {"sleep": 300}, {"kill": signal.SIGKILL}])
         g.wait_view("fatal")
         harness.wait(lambda: g.bridge.fatal.get("ended"), what="ended")
+        return g
+
+    def asking(self, g):
+        return g.find("rebootWords").property("visible")
+
+    def test_signal_and_reboot_asks_first(self):
+        g = self.killed()
         self.assertIn("signal 9", g.bridge.fatal["words"])
         g.key(K.Key_B, "b")
+        harness.pump(60)
+        self.assertEqual(g.rec.calls, [], "b alone must not reboot")
+        self.assertEqual(g.bridge.view, "fatal")
+        self.assertTrue(self.asking(g))
+        self.assertFalse(g.find("endWords").property("visible"))
+        self.assertIn("Esc: cancel", g.find("keyLine").property("text"))
+        self.assertEqual(g.focus().property("text"), "Cancel")
+        g.key(K.Key_B, "b")   # a second b isn't a yes either
+        harness.pump(60)
+        self.assertEqual(g.rec.calls, [])
+        self.assertTrue(self.asking(g))
+        g.key(K.Key_Tab)
+        self.assertEqual(g.focus().property("text"), "Reboot")
+        g.key(K.Key_Return)
         self.assertEqual(g.rec.calls, ["reboot"])
+
+    def test_reboot_cancel_and_esc_go_back(self):
+        g = self.killed()
+        g.key(K.Key_B, "b")
+        harness.pump(60)
+        g.key(K.Key_Return)   # on Cancel
+        harness.pump(60)
+        self.assertFalse(self.asking(g))
+        self.assertTrue(g.find("endWords").property("visible"))
+        self.assertIn("b: reboot", g.find("keyLine").property("text"))
+        self.assertEqual(g.focus().property("text"), "Reboot")
+        g.key(K.Key_Return)   # Reboot on the end screen: asks again
+        harness.pump(60)
+        self.assertTrue(self.asking(g))
+        g.key(K.Key_Escape)
+        harness.pump(60)
+        self.assertFalse(self.asking(g))
+        self.assertEqual(g.rec.calls, [])
+        self.assertEqual(g.bridge.view, "fatal")
+        g.key(K.Key_R, "r")   # the end screen's letters work again
+        harness.wait(lambda: len([m for m in g.received() if m.get("type") == "hello"]) == 2, 8000, "a second hello")
+
+    def test_reboot_by_clicks(self):
+        g = self.killed()
+        g.click(g.find("button:reboot"))
+        harness.pump(60)
+        self.assertEqual(g.rec.calls, [])
+        self.assertTrue(self.asking(g))
+        g.click(g.find("button:cancel"))
+        harness.pump(60)
+        self.assertFalse(self.asking(g))
+        g.click(g.find("button:reboot"))
+        harness.pump(60)
+        g.click(g.find("button:reboot-now"))
+        self.assertEqual(g.rec.calls, ["reboot"])
+
+    def test_reboot_while_stopping_waits_for_the_end(self):
+        g = self.gui([send(sample("menu")), send({"type": "error", "id": 1, "why": "bad field pick"}),
+                      {"sleep": 1500}, {"exit": 0}], end=False)
+        g.wait_view("fatal")
+        self.assertFalse(g.bridge.fatal.get("ended"))
+        g.key(K.Key_B, "b")
+        harness.pump(60)
+        self.assertIn("ends first", g.find("rebootWords").property("text"))
+        g.key(K.Key_Tab)
+        g.key(K.Key_Return)
+        self.assertEqual(g.rec.calls, [])
+        harness.wait(lambda: g.rec.calls == ["reboot"], 8000, "the hook after the end")
+        self.assertFalse(g.child.running())
 
     def test_finished(self):
         g = self.gui([send({"type": "bye", "why": "done", "code": 0}), {"exit": 0}])

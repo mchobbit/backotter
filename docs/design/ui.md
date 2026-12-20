@@ -378,7 +378,11 @@ file; controls shown as `?`), and offers:
 
 - **Restart** (the default): bko-rescue again with the same arguments, a
   new session from the first screen.
-- **Reboot**: the GUI exits 20.
+- **Reboot**: asks first ("Reboot this computer now?  Nothing has been
+  written to the disks by this screen.", Reboot or Cancel, the focus on
+  Cancel, Esc is Cancel; no letter there, so `b` twice is no yes); only
+  its Reboot makes the GUI exit 20 (once bko-rescue has ended, which the
+  question says while it hasn't).  Cancel goes back to the fatal screen.
 - **Text console**: the GUI exits 21.
 
 The launcher (RT13) acts on 20 and 21; the GUI itself runs no system
@@ -621,8 +625,9 @@ never with system Python packages:
    live radio sends `moved` per arrow; 200 ticks and a 50k-line view keep
    the event loop responsive (a timer still fires); the child's death
    shows the fatal screen and Restart starts a new one, at once or once a
-   stopping child has ended; a password field is empty after OK, and a
-   paste past 1024 bytes is cut there.
+   stopping child has ended; Reboot (`b` or a click) only asks, and only
+   its confirm calls the hook, Cancel and Esc going back; a password
+   field is empty after OK, and a paste past 1024 bytes is cut there.
 3. **Screenshots** (`shots.py`): each sample at 1024x768, 800x600 and
    1920x1080, as PNGs with an `index.html`, from the fake peer only (a
    real run's Words would be in them, so main.py has no such option).

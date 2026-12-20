@@ -30,7 +30,8 @@ that won't load), 0 its window closed.
 
 If bko-rescue ends or says something the GUI doesn't understand, the end
 screen says what happened, shows the last 40 lines of its stderr (kept in
-memory only) and offers Restart, Reboot or Text console.
+memory only) and offers Restart, Reboot or Text console.  Reboot asks
+first (Reboot or Cancel, the focus on Cancel, Esc is Cancel).
 
 ## Layout
 

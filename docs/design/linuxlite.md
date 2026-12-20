@@ -778,7 +778,7 @@ Records: `chopin:/bkoscratch/holttest1d/ll1-{old,new}/linuxlite82/`
 (old) and chopin-20261220T080942Z-f7ac7e66 (new). **Approved by the user
 2026-12-20.** The key-slot difference is not part of that approval.
 
-### The key file's key slot (found 2026-12-20; fixed in 59a65038 and a7d7cf9e, comparison pending)
+### The key file's key slot (found 2026-12-20; fixed in 59a65038 and a7d7cf9e; HoltTest PASS)
 
 Calamares's luksbootkeyfile adds `/crypto_keyfile.bin` to each volume
 (slot 1; "luksbootkeyfile" above), and the source has two slots on each.
@@ -828,15 +828,26 @@ passphrase asked by `luksAddKey`) are the known ones.  Each needs the
 user's approval and its own fsmeta/judge comparison before os/linuxlite
 merges.
 
-**Comparison pending.**  The fsmeta/judge comparison of this change (OLD
-d31d60db, NEW a7d7cf9e or later, on `linuxlite82`) hasn't run.  Both the
-source's and the restored system's dumps must come from NEW (the field is
-NEW's), each made live and as root (a `--sysroot` or unprivileged dump
-tries nothing and has no `key_files`); the judge should then show no
-`keyslots_active` difference and equal `key_files`.  Without `--key-file` the assemble stage now asks for
-the new passphrase through `cryptsetup luksAddKey` ("Enter new passphrase
-for key slot:"), not luksFormat: a console-typing harness must expect
-that prompt.
+**The comparison (2026-12-20).** HoltTest1 on Chopin, guest `linuxlite82`;
+OLD is `ll1-new` above (bko-holt d31d60db, 7c61a8b7...), NEW is `ll2-new`
+(bko-holt from 512bf7ba, code a7d7cf9e; sha256 c028aaa3...). Both dumps of
+NEW's run come from NEW, live and as root (ht1.sh's dumps). ht1.sh gives
+load `--key-file` (the guest's console-passphrase), so the luksAddKey
+prompt wasn't met.
+
+| | OLD `ll1-new` | NEW `ll2-new` |
+|---|---|---|
+| fsmeta | 0 differences (375 from the boot stage) | 0 differences (375 from the boot stage) |
+| health | ok | ok (swap on, both containers open) |
+| judge | 2 of 693: `keyslots_active` 2 -> 1 on both | 0 of 699 |
+| key slots, `/` and swap | source 2, restored 1 | source 2, restored 2; `key_files` `/crypto_keyfile.bin` slot 1 on both, the same iterations (5753502, 5809284) |
+| RESULT | FAIL (1) | PASS |
+
+The six extra fields are NEW's `key_files` records, equal on both sides.
+Records: `chopin:/bkoscratch/holttest1d/ll2-new/linuxlite82/`; ledger row
+chopin-20261220T111011Z-9fbcb1c2. Awaiting the user's approval (Linux
+Lite's restore output only; pearOS and MocaccinoOS are not covered by
+this run).
 
 ## Real run (the testbed the user names; g3's steps)
 

@@ -41,8 +41,7 @@ files without root. The rehearsal (below) is the first install and boot.
   `sha256sum.txt.gpg` was checked on 2026-12-20: a good signature by key
   `300F846BA25BAE09`, fingerprint
   `27DE B156 44C6 B3CF 3BD7 D291 300F 846B A25B AE09`. That fingerprint
-  has still to be compared with the one linuxmint.com publishes, by the
-  user.
+  matches the one linuxmint.com/verify.php publishes (compared 2026-12-20).
 - Download: from the kernel.org mirror (linuxmint/stable/27/), and the same
   file from ftp.fau.de (8 ranged requests, concatenated, then checked against
   the sum). Copy: `~/backotter-work/mint27-inputs/fau/linuxmint-27-xfce-64bit.iso`
@@ -963,8 +962,9 @@ but for the user's comparison of the fingerprint; 6 is still open.
 7. **The ISO's signature.** Checked 2026-12-20: `sha256sum.txt.gpg` is a
    good signature by key `300F846BA25BAE09` (fingerprint
    `27DEB15644C6B3CF3BD7D291300F846BA25BAE09`), and the ISO matches
-   `sha256sum.txt`. Open only until the user compares that fingerprint with
-   the one linuxmint.com publishes.
+   `sha256sum.txt`. The fingerprint matches the one
+   linuxmint.com/verify.php publishes (fetched and compared 2026-12-20).
+   Closed.
 
 ## Open points
 
@@ -980,8 +980,7 @@ but for the user's comparison of the fingerprint; 6 is still open.
   - Fixing it would change dump output for every OS, so it is only flagged
     here.
   - The scenario's test compares the value trimmed.
-- **Still open:** assumption 6; the GPG fingerprint's comparison with
-  linuxmint.com (assumption 7, the user's); the openssh debs' download path
+- **Still open:** assumption 6; the openssh debs' download path
   (the x13 run found them on the drive and downloaded nothing).
 - **bs1-restore:** a `--load-wipes` restore can't be redone in the same
   stick boot (bko-holt refuses `remake_after_restore`; "The BackShot1 run",

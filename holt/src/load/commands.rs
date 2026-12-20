@@ -6093,10 +6093,7 @@ impl Builder<'_> {
                 // A thin pool's own devices (its data and metadata LVs, the
                 // pool): what a probe found on them is a thin LV's, or
                 // nothing.  lvcreate makes them (vg).
-                if matches!(
-                    x.at(&["dm", "lv_layer"]).and_then(Value::as_str),
-                    Some("tdata" | "tmeta" | "tpool" | "pool")
-                ) {
+                if super::layout::thin_pool_own(x) {
                     continue;
                 }
                 if let (Some(n), Some(c)) =
@@ -7907,6 +7904,26 @@ impl Builder<'_> {
             if self.unmade.contains(&src) {
                 continue;
             }
+            // A thin pool's own devices (its data and metadata LVs, its
+            // -tpool, the visible pool LV) show the LV written first into
+            // the pool, and a dump from before the b1 btrfs-thin rerun's fix
+            // counted them among the devices a UUID names, so udev's link
+            // could make one fstab's pick: there is no filesystem of its
+            // own to mount, and a mount of it would write into the pool's
+            // data under its thin LVs.
+            let pool_own = |d: &str| {
+                self.layout
+                    .arr(&["storage", "dm_devices"])
+                    .iter()
+                    .any(|x| s(x, "name").as_deref() == Some(d) && super::layout::thin_pool_own(x))
+            };
+            if !fell_back && pool_own(&src) {
+                let spec = s(e, "spec").unwrap_or_default();
+                self.problems.push(format!(
+                    "fstab's {file} ({spec}) is on {src}, one of a thin pool's own devices, which show only what was written first into the pool and hold no filesystem of their own: nothing can be mounted from it (a dump from an older bko-holt, which counted a thin pool's own devices among those a UUID names; dump again)"
+                ));
+                continue;
+            }
             let Some(dev) = self.names.dev(&src) else {
                 self.notes
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));
@@ -7934,6 +7951,62 @@ impl Builder<'_> {
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
+                // A dump from before the b1 btrfs-thin rerun's fix took a
+                // mounted btrfs as mounted nowhere (its mount's device
+                // number is the filesystem's own), so of the btrfs on a
+                // thin origin and an idle thin snapshot of it (one UUID)
+                // fstab got the snapshot, a raw volume, by udev's link:
+                // what the backup has under FILE would be restored nowhere.
+                // Only that: a btrfs load makes that the source had mounted
+                // at FILE (in its mounts, or a backup source there).  An
+                // unmounted filesystem with a raw clone (an ext4 LV fstab
+                // mounts noauto and a dd copy of it the dump activated) has
+                // nothing of the backup under FILE: the note as before.
+                // (A thin pool's own devices, which show the LV written
+                // first into the pool, are no such device.)
+                let at = file.trim_end_matches('/');
+                let mounted_here = |d: &str| {
+                    let here = |x: &Value, k: &str| {
+                        s(x, "device").as_deref() == Some(d)
+                            && s(x, k).is_some_and(|p| p.trim_end_matches('/') == at)
+                    };
+                    self.layout
+                        .arr(&["storage", "mounts"])
+                        .iter()
+                        .any(|m| here(m, "target"))
+                        || self
+                            .layout
+                            .arr(&["storage", "backup_sources"])
+                            .iter()
+                            .any(|b| here(b, "path"))
+                };
+                let btrfs = |d: &str| {
+                    self.layout.content(d).and_then(|c| s(c, "type")).as_deref() == Some("btrfs")
+                };
+                let made: Vec<String> = e
+                    .at(&["ambiguous", "devices"])
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|d| {
+                        *d != src
+                            && !self.is_raw_volume(d)
+                            && !pool_own(d)
+                            && btrfs(d)
+                            && mounted_here(d)
+                            && self.names.dev(d).is_some()
+                    })
+                    .map(str::to_string)
+                    .collect();
+                if !fell_back && !made.is_empty() {
+                    let spec = s(e, "spec").unwrap_or_default();
+                    self.problems.push(format!(
+                        "fstab's {file} ({spec}) is on {src}, a raw volume written back unmounted, though load makes {}, where the dump found that filesystem too: the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
+                        made.join(" and ")
+                    ));
+                    continue;
+                }
                 self.notes.push(format!(
                     "fstab's {file} is on {src}, a raw volume: written from its image by the restore stage, not mounted for the restore"
                 ));
@@ -10282,9 +10355,15 @@ impl Builder<'_> {
 
     /// Two btrfs of one fsid (a cloned partition or disk: storage.btrfs
     /// lists each for itself): load finds a btrfs by its fsid, so it can't
-    /// make both.  `SteamOS`'s two rootfs have a problem of their own.
+    /// make both.  `SteamOS`'s two rootfs have a problem of their own.  One
+    /// on raw devices alone isn't made (its bytes come back as they were),
+    /// so it is no twin of the other: `Layout::from_json` leaves such a
+    /// one out beside a btrfs load makes (audit b1 rerun, U1), and two of
+    /// them are made by neither.
     fn btrfs_twin_problems(&mut self) {
         let fss = self.layout.arr(&["storage", "btrfs"]).to_vec();
+        let raw = super::layout::raw_device_names(&self.layout.v);
+        let made = |f: &Value| !super::layout::btrfs_all_raw(f, &raw);
         let on = |f: &Value| {
             f.get("devices")
                 .and_then(Value::as_array)
@@ -10301,6 +10380,8 @@ impl Builder<'_> {
             for b in &fss[i + 1..] {
                 if s(b, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
                     && !(rootfs(a) && rootfs(b))
+                    && made(a)
+                    && made(b)
                 {
                     found.push(format!("btrfs {uuid}: two separate filesystems have this fsid ({} and {}), and a restore finds a btrfs by its fsid; dump the source again with --exclude-disk naming a clone's disk, or give one a new fsid on the source (btrfstune -u) and dump again", on(a), on(b)));
                 }

@@ -1178,8 +1178,18 @@ image's own `user@110.service`, as before the backup. `ubuntu.sources`
 kept its immutable flag (`lsattr`: `----i---------e-------`).
 bs1-all's row for this is `lib-linuxlite-g3` (it replaces the waiting
 `bs-linuxlite`: a library row, no reinstall; steps mode for the three
-prompts). Still owed: the fsmeta/judge comparison for the restore
+prompts). Then owed, all done 2026-12-20: the fsmeta/judge comparison for the restore
 change, HoltTest and the osrel row.
+
+**The osrel row (2026-12-20).** None of its own is needed: Linux Lite's
+`/usr/lib/os-release` (from the ISO's squashfs; `/etc/os-release` links
+to it) says `ID=ubuntu`, `VERSION_ID="26.04"`, `NAME="Ubuntu"`; only
+`PRETTY_NAME="Linux Lite 8.2"` names it. `holt/src/osrel.rs`'s
+`("ubuntu", "26", "Ubuntu 26.04")` row takes it, as it does Lubuntu. The
+SUPPORTED doc comment names it, and the test `osrel::tests::linuxlite82`
+pins that exact file: accepted, matched by that one row, not listed in
+`supported_names()`, and named "Linux Lite 8.2" in the refusal at another
+Ubuntu major (1c9ef1d7; holt suite 1945 passed, reviewed).
 
 ### g3's risks
 

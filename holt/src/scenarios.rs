@@ -48,6 +48,7 @@ mod neon;
 mod obarun;
 mod openindiana;
 mod openkylin;
+mod openkylin_custom;
 mod ostree;
 mod pclinuxos;
 mod peppermint;

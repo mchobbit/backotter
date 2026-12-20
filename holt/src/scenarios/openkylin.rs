@@ -13,9 +13,9 @@ use crate::testutil::Tree;
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 /// The commit's checksum (the deployments' names) and the bootcsum
 /// (/boot/ostree/openkylin-BOOTCSUM), rehearsal twelve's.
-const CSUM: &str = "ad3fdfa781884d9f210df086aec21e8e16ce20f0b719307d07f2745b536ea85b";
-const BOOTCSUM: &str = "0c11417ffd99ab6cbd263d86ab2c007aeb34a1c48aeaf853463bb3c62f6453ee";
-const KV: &str = "7.0.0-4-generic";
+pub(super) const CSUM: &str = "ad3fdfa781884d9f210df086aec21e8e16ce20f0b719307d07f2745b536ea85b";
+pub(super) const BOOTCSUM: &str = "0c11417ffd99ab6cbd263d86ab2c007aeb34a1c48aeaf853463bb3c62f6453ee";
+pub(super) const KV: &str = "7.0.0-4-generic";
 /// The PARTUUIDs, the LUKS2 UUID, the file systems' UUIDs (`ext::sample`'s
 /// with the first byte changed), the ESP's volume ID.
 const ESP_PART: &str = "0c0c0c0c-28fe-4272-915d-af240c250001";
@@ -23,12 +23,12 @@ const BOOT_PART: &str = "0c0c0c0c-28fe-4272-915d-af240c250002";
 const P3_PART: &str = "0c0c0c0c-28fe-4272-915d-af240c250003";
 const LUKS_UUID: &str = "1c1c1c1c-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
 const ROOT: &str = "5b111213-1415-1617-1819-1a1b1c1d1e1f";
-const BOOT: &str = "78111213-1415-1617-1819-1a1b1c1d1e1f";
+pub(super) const BOOT: &str = "78111213-1415-1617-1819-1a1b1c1d1e1f";
 const DATA: &str = "0b111213-1415-1617-1819-1a1b1c1d1e1f";
-const BACKUP: &str = "f9111213-1415-1617-1819-1a1b1c1d1e1f";
+pub(super) const BACKUP: &str = "f9111213-1415-1617-1819-1a1b1c1d1e1f";
 /// `misc::sample::swap`'s UUID.
-const SWAP: &str = "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf";
-const ESP_ID: u32 = 0xc5cd_29d5;
+pub(super) const SWAP: &str = "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf";
+pub(super) const ESP_ID: u32 = 0xc5cd_29d5;
 /// kylin-vg's UUID, as device-mapper writes it.
 const VG: &str = "KyLnVG0000111122223333444455555a";
 /// The crypttab bs1-adopt leaves (family D), and the installer's.
@@ -49,7 +49,7 @@ fn luks2_sm4(uuid: &str) -> Vec<u8> {
 }
 
 /// `ext::sample`'s ext4 with LABEL and UUID's first byte FIRST.
-fn ext4(label: &str, first: u8) -> Vec<u8> {
+pub(super) fn ext4(label: &str, first: u8) -> Vec<u8> {
     let mut i = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, label);
     i[1024 + 104] = first;
     i
@@ -300,7 +300,7 @@ fn openkylin_plan(v: &Value, extra: &[&str]) -> Built {
 }
 
 /// load's plan of V onto TGT, whose transport is TRANSPORT (None: not told).
-fn openkylin_plan_to(v: &Value, extra: &[&str], tgt: &str, transport: Option<&str>) -> Built {
+pub(super) fn openkylin_plan_to(v: &Value, extra: &[&str], tgt: &str, transport: Option<&str>) -> Built {
     use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
     let mut a = vec!["l.json".to_string()];
@@ -324,7 +324,7 @@ fn openkylin_plan_to(v: &Value, extra: &[&str], tgt: &str, transport: Option<&st
 
 /// V with the value at PATH (object keys, array indexes) set to X, a key
 /// that isn't there added.
-fn with_at(v: &Value, path: &[&str], x: Value) -> Value {
+pub(super) fn with_at(v: &Value, path: &[&str], x: Value) -> Value {
     let mut v = v.clone();
     let (last, parent) = path.split_last().unwrap();
     let mut cur = &mut v;
@@ -356,7 +356,7 @@ fn index_of(v: &Value, path: &[&str], key: &str, want: &str) -> String {
         .to_string()
 }
 
-fn stage(b: &Built, st: Stage) -> String {
+pub(super) fn stage(b: &Built, st: Stage) -> String {
     b.stage(st).iter().map(Cmd::shell).collect()
 }
 

@@ -201,7 +201,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   of a file in deepin's layers; `src/deepin.rs`, `src/load/deepin.rs`,
   docs/design/deepin.md), and openKylin 3.0 (3.0 SP1 checked:
   kylin's ostree with its own overlays, on LVM inside an SM4 LUKS2
-  container; docs/design/openkylin.md);
+  container, or on plain GPT partitions from its installer's custom
+  mode: XFS physical root, btrfs /data, ext4 /srv and noauto /backup;
+  docs/design/openkylin.md, openkylin-custom.md);
 - ostree (image-mode) systems among them: Bazzite 44, Fedora's atomic
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), and
   openKylin 3.0, told apart
@@ -452,7 +454,9 @@ hand, then `--only boot`.
 - `storage.backup_sources`: the filesystems a whole-system backup reads,
   each at the path fstab mounts it (`path`) and where the running system
   has it (`from`), aliases left out; `storage.physical_root` is the one at
-  `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
+  `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home
+  (openKylin's custom-mode `/srv` from /var/srv, where systemd mounts it
+  through the deployment's `srv -> var/srv` link).
   A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
   its bytes as a sparse image at `path`, which the backup makes; a raw
   volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`

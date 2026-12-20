@@ -24,7 +24,7 @@ moved to dracut. Its installer is no longer Ubiquity: it is Mint's own
   directory mtimes, inode flags, project IDs and sparse files compared too
   (no difference the restore made beyond load's boot stage). No fsmeta.py
   record exists. See "The restore comparison", below, for what that covers
-  and what it doesn't. The user's approval of it is still owed.
+  and what it doesn't. The user approved it as it stands on 2026-12-20, with its gaps (no fsmeta.py record, no HoltTest guest, plain and --load-wipes restores only).
 - Not run: a HoltTest (Mint 27 has no farm guest, and an OS branch adds
   none; "The restore comparison", below, says what one would take).
 
@@ -853,7 +853,7 @@ but for the user's comparison of the fingerprint; 6 is still open.
 - **bs1-restore:** a `--load-wipes` restore can't be redone in the same
   stick boot (bko-holt refuses `remake_after_restore`; "The BackShot1 run",
   above). Not Mint-specific; not fixed.
-- **For the gate:** the user's approval of the restore comparison ("The
+- **For the gate:** the user approved the restore comparison on 2026-12-20 (accepted with these gaps) ("The
   restore comparison", above: judge.py and bs1-manifest path by path on
   rounds R and B, the snapshot metadata comparison for both, no fsmeta.py
   record). No HoltTest: Mint 27 has no farm guest, and an OS branch adds

@@ -76,9 +76,13 @@ class Counts(unittest.TestCase):
             self.assertIn("enqueue alpine324-uefi 10 --tier 2 ", c)
             self.assertIn("enqueue debian13 20 --tier 1 ", c)
             self.assertNotIn("enqueue debian13 5 --tier 2", c, "debian13 is BIOS: no tier 2")
+            # (The BSDs through ht1-bsd.sh since 2026-12-20: alpinebsd, UEFI, takes tier 2.)
             c = B.draw_cmd("chopin", ["alpinebsd", "debian13"], list(B.SOURCES), n, "bs2all-x")
-            self.assertNotIn("enqueue alpinebsd", c)   # (UEFI, but tier 0 only: no tier 1 or 2 case)
-            self.assertEqual(B.tier2_of("alpinebsd", list(B.SOURCES)), 0)
+            self.assertIn("enqueue alpinebsd 20 --tier 1 ", c)
+            self.assertIn("enqueue alpinebsd 5 --tier 2 ", c)
+            self.assertEqual(B.tier2_of("alpinebsd", list(B.SOURCES)), 5)
+            c = B.draw_cmd("chopin", ["omnios58", "debian13"], list(B.SOURCES), n, "bs2all-x")
+            self.assertNotIn("enqueue omnios58", c)   # (tier 0 only: no tier 1 or 2 case)
             # (illumos through ht1-bsd.sh since 2026-12-20: oi2610, its one UEFI source, takes tier 2.)
             c = B.draw_cmd("chopin", ["oi2610", "omnios60"], list(B.SOURCES), n, "bs2all-x")
             self.assertIn("enqueue oi2610 20 --tier 1 ", c)
@@ -88,7 +92,8 @@ class Counts(unittest.TestCase):
         # (A plain int n is as before: BackShot2's N, 5 x N tier 0.)
         self.assertEqual(B.sweep_n(200), 1000)
         self.assertEqual(B.n_of(7, "debian13"), 7)
-        self.assertEqual((B.n_of(7, "haiku6"), B.sweep_n(7, "haiku6")), (0, 35))   # (BackShot2 haiku6 7)
+        self.assertEqual((B.n_of(7, "omnios58"), B.sweep_n(7, "omnios58")), (0, 35))   # (BackShot2 omnios58 7)
+        self.assertEqual(B.n_of(7, "haiku6"), 7)   # (Haiku's tier 1 is built: ht1-bsd-bs2-haiku.sh)
         self.assertEqual(B.n_of(7, "freebsd15"), 7)   # (the BSDs' tier 1 is built: bs2lib/bsd.py)
 
 
@@ -96,8 +101,9 @@ class Skipped(unittest.TestCase):
     def test_grouped_by_piece_from_the_real_corpus(self):
         sk = AR.skipped(S.table())
         pieces = [p for p, _ in AR.groups(sk)]
-        for p in ("A5", "A6", "A8"):
+        for p in ("A5", "A8"):
             self.assertIn(p, pieces)
+        self.assertNotIn("A6", pieces)   # (Sculpt OS, Haiku's and Redox's tier 1 built)
         self.assertNotIn("A4", pieces)   # (the BSDs' tiers 1 and 2 built 2026-12-20)
         self.assertNotIn("A3", pieces)   # (built 2026-12-17)
         self.assertEqual(pieces, sorted(pieces, key=list(AR.PIECES).index), "in PIECES' order")
@@ -111,7 +117,7 @@ class Skipped(unittest.TestCase):
         self.assertNotIn("A4", tiers)
         self.assertNotIn("A4", whole)   # (freebsd15-geli-ufs: its slot 1 key file at both tiers)
         self.assertIn("omnios58", tiers["A5"])
-        self.assertEqual(tiers["A6"], ["redox"])   # (Sculpt OS and Haiku are built)
+        self.assertNotIn("A6", tiers)   # (Sculpt OS, Haiku and Redox are built)
         self.assertIn("guix15-luks", whole["later"])
         text = "\n".join(AR.skipped_words(sk))
         self.assertNotIn("SKIPPED (A4", text)

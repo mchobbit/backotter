@@ -41,16 +41,18 @@ class Table(unittest.TestCase):
         self.assertIn("one disk, Linux", S.classify("debian13").why)
 
     def test_non_linux_run_tier_0_only(self):
+        # (Built since 2026-12-20: the BSDs', illumos' HoltTest2 guests' and Haiku's through
+        # ht1-bsd.sh's case mode, Redox's through bs2-offline.sh: only omnios58's two are left.)
+        self.assertEqual(sorted(S.tier0_only()), ["omnios58", "omnios58-mirror"])
         for g, piece in TF.PLANNED_GUESTS.items():
-            if g in K.guests() and not S.no_prep(g):   # (Haiku's: built, test_bs2_haiku.py)
+            if g in K.guests() and g in S.tier0_only():
                 c = S.classify(g)
                 self.assertEqual((c.status, c.piece), (S.TIER0, piece), g)
                 self.assertTrue(c.tier0 and not c.built, g)
                 self.assertIn(g, S.tier0_only())
                 self.assertNotIn(g, S.skipped())
                 self.assertIn("tier 0 only; tiers 1 and 2 skipped", c.phrase())
-        self.assertIn("ht1-bsd.sh", S.classify("omnios60").why)
-        self.assertIn("bs2-offline.sh takes Sculpt OS only", S.classify("redox").why)
+        self.assertIn("ht1-bsd.sh's case mode runs HoltTest2's guests only", S.classify("omnios58").why)
         self.assertEqual(set(S.tier0_only()) & set(S.built()), set())
         self.assertTrue(S.corpus_gen("freebsd15").startswith("corpus:"))
         self.assertEqual(len(S.corpus_gen("freebsd15")), len("corpus:") + 16)
@@ -107,7 +109,7 @@ class Table(unittest.TestCase):
         self.assertIn("sculpt2610", S.others())
         self.assertFalse(S.uefi("sculpt2610"))             # BIOS: no tier 2
         self.assertTrue(S.offline("sculpt2610"))
-        self.assertEqual([g for g in S.built() if S.offline(g)], ["sculpt2610"])
+        self.assertEqual([g for g in S.built() if S.offline(g)], ["redox", "sculpt2610"])
         self.assertFalse(S.offline("alpine324-lvm"))       # (no corpus dump of its own)
 
     def test_uefi_as_before_for_alpine_and_guix(self):

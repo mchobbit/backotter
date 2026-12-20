@@ -924,6 +924,7 @@ class SplashHarness(unittest.TestCase):
         class S:
             frames, esc_frames, esc_error = [], {}, ""
             kinds = BT.Screens.kinds
+            last_grub = BT.Screens.last_grub
         s = S()
         f = lambda t, kind, bg=0.0, tag="": {"t": t, "kind": kind, "bg": bg, "tag": tag, "png": f"{t}.png"}
         s.frames = [f(1, "black"), f(4, "grub", 0.97, "grub"), f(9, "splash", 0.98), f(23, "splash", 0.98),
@@ -939,13 +940,95 @@ class SplashHarness(unittest.TestCase):
         s.esc_frames = {"esc": dict(f(12, "splash", 0.98), sent=10.5)}
         self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
         s.esc_frames = {"esc": dict(f(12, "text", 0.0), sent=10.5)}
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
+        # The second Esc must bring the splash back.
+        s.esc_frames["esc-back"] = dict(f(14, "text", 0.0), sent=13.5)
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
+        s.esc_frames["esc-back"] = dict(f(14, "splash", 0.98), sent=13.5)
         self.assertTrue(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
         self.assertFalse(BT.screen_checks(s, "safe", 30.0, 4.0, False)[0][1])
         self.assertTrue(BT.screen_checks(s, "safe", 8.0, 4.0, False)[0][1])
+        # A frame of GRUB's that classes "splash" (its logo missed the top band) before GRUB's
+        # last frame is no splash.
+        s.frames = [f(1, "black"), f(3, "splash", 0.97), f(4, "grub", 0.97, "grub"), f(26, "black")]
+        got = dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, False))
+        self.assertEqual(got, {"grub-theme": True, "splash-shown": False})
+        self.assertTrue(BT.screen_checks(s, "safe", 30.0, 4.0, False)[0][1])
         # Neither GRUB's theme nor the splash before the console.
         s.frames = [f(1, "black"), f(30, "other")]
         got = dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, None, False))
         self.assertEqual(got, {"grub-theme": False, "splash-shown": False})
+
+    def test_esc_waits_for_grubs_last_frame(self):
+        class S:
+            frames = []
+            kinds = BT.Screens.kinds
+            last_grub = BT.Screens.last_grub
+            splash_since = BT.Screens.splash_since
+        s = S()
+        f = lambda t, kind: {"t": t, "kind": kind}
+        s.frames = [f(1, "black"), f(2, "splash"), f(3, "splash"), f(4, "splash")]
+        self.assertEqual(s.splash_since(), 2)
+        s.frames += [f(5, "grub")]
+        self.assertIsNone(s.splash_since())
+        s.frames += [f(6, "splash"), f(7, "black"), f(8, "splash")]
+        self.assertEqual(s.splash_since(), 6)
+        self.assertEqual(s.last_grub(5), -1.0)
+        self.assertEqual(s.last_grub(), 5)
+
+    def run_check(self, line, stubs, cd=None):
+        """LINE (a check, its tag gone) under sh with CHECK_FUNCTION, STUBS (name: script) first
+        on PATH: (its result, what it said)."""
+        tmp = tempfile.mkdtemp(prefix="pl8-check-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for name, body in stubs.items():
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(tmp, name), 0o755)
+        env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+        out = subprocess.run(["sh", "-c", BT.CHECK_FUNCTION + line], capture_output=True, text=True,
+                             env=env, cwd=cd or tmp).stdout
+        m = re.search(r"BKO-CHECK \S+ (ok|FAIL) ?(.*)", out)
+        self.assertTrue(m, out)
+        return m[1], m[2]
+
+    def test_console_font_goes_by_the_screen(self):
+        def line(px):
+            text = BT.check_script("linux", "usb", screen="splash", firmware="uefi", screen_px=px)
+            self.assertNotIn("@SCREEN_PX@", text)
+            return next(l for l in text.splitlines() if l.startswith("check console-font "))
+        font = lambda wh, rows, cols: {"showconsolefont": f'echo "{wh}x512"', "stty": f'echo "{rows} {cols}"'}
+        r, said = self.run_check(line("1280x800"), font("16x32", 25, 80))
+        self.assertEqual(r, "ok", said)
+        self.assertIn("the screen 1280x800", said)
+        # The font right for tty1's cells, but not for QEMU's screen; the cells short of the screen's.
+        self.assertEqual(self.run_check(line("1024x768"), font("16x32", 24, 64))[0], "FAIL")
+        self.assertEqual(self.run_check(line("1280x800"), font("16x32", 24, 80))[0], "FAIL")
+        self.assertEqual(self.run_check(line("1024x768"), font("12x24", 32, 85))[0], "ok")
+        # No screendump: no size, so no verdict but a FAIL.
+        r, said = self.run_check(line(""), font("16x32", 25, 80))
+        self.assertEqual(r, "FAIL")
+        self.assertIn("no screen size", said)
+
+    def test_plymouth_theme_needs_every_file(self):
+        theme = "/usr/share/plymouth/themes/bko"
+        line = next(l for l in BT.check_script("linux", "usb").splitlines() if l.startswith("check plymouth-theme "))
+        self.assertIn(f"cd {theme} ", line)
+        tmp = tempfile.mkdtemp(prefix="pl8-theme-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        line = line.replace(theme, tmp)
+        names = ["bko.plymouth", "lock.png", "entry.png", "bullet.png", "throbber-0001.png"]
+        for n in names:
+            with open(os.path.join(tmp, n), "w", encoding="utf-8") as fh:
+                fh.write("[Plymouth Theme]\nModuleName=two-step\n" if n == "bko.plymouth" else "png")
+        self.assertEqual(self.run_check(line, {})[0], "ok")
+        for n in ("lock.png", "bullet.png"):
+            os.rename(os.path.join(tmp, n), os.path.join(tmp, n + ".x"))
+            r, said = self.run_check(line, {})
+            self.assertEqual((r, f"no {n}" in said), ("FAIL", True), said)
+            os.rename(os.path.join(tmp, n + ".x"), os.path.join(tmp, n))
+        open(os.path.join(tmp, "entry.png"), "w").close()
+        self.assertEqual(self.run_check(line, {})[0], "FAIL")
 
     def test_splash_shutdown(self):
         class S:

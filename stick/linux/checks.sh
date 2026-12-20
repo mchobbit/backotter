@@ -45,7 +45,7 @@ check ro-boot-initrd 'n=$(grep -acF "[ \"\${1}\" = iso9660 ]" /cdrom/casper/init
 # plymouthd in the slim's compressed part are make-img.sh's build-time checks), and in the
 # root for the shutdown splash and mode changes.  amd64: arm64 has no splash yet (OQ13).
 [amd64] check initrd-plymouth 'n=$(grep -acF "usr/share/plymouth/themes/bko/bko.plymouth" /cdrom/casper/initrd); echo "the theme in the appended archive of the initrd: ${n:-0} time(s)"; test "${n:-0}" -ge 1'
-[amd64] check plymouth-theme 'cd /usr/share/plymouth/themes/bko && ls bko.plymouth lock.png entry.png bullet.png throbber-0001.png | tr "\n" " " && grep -qx "ModuleName=two-step" bko.plymouth'
+[amd64] check plymouth-theme 'cd /usr/share/plymouth/themes/bko || exit 1; for f in bko.plymouth lock.png entry.png bullet.png throbber-0001.png; do test -s "$f" || { echo "no $f (or empty)"; exit 1; }; done; echo "bko.plymouth lock.png entry.png bullet.png throbber-0001.png"; grep -qx "ModuleName=two-step" bko.plymouth'
 # Each build's own casper UUID (docs/design/ro-boot.md, "Two sticks"): the
 # medium's and the initrd's are the marker's image_id.
 check casper-identity 'i=$(python3 -c "import json; print(json.load(open(\"/cdrom/.disk/backotter.json\"))[\"image_id\"])"); c=$(cat /cdrom/.disk/casper-uuid*); n=$(grep -acF "$i" /cdrom/casper/initrd); echo "image $i, .disk/casper-uuid* $c, in the initrd $n time(s)"; test "$c" = "$i" && test "$n" = 1'

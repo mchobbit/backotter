@@ -191,13 +191,14 @@ one each quarter second through the power-off, each classified by the theme's co
 and listed in LOG's name less its suffix plus ".screens/frames.txt"; every frame whose kind
 changes, and every frame taken by name, is kept there as a PNG.  Host checks for "splash":
 grub-theme (a frame of GRUB's theme, one taken when GRUB's countdown shows on the serial line),
-splash-shown (a frame of the splash before the console), with --esc splash-esc (QMP send-key esc
-during the splash: the next frame no longer mostly the theme's background; then Esc again, back to
-the splash) and splash-shutdown (the power-off typed before the verdicts: QEMU gone within 90 s,
+splash-shown (a frame of the splash after GRUB's last and before the console), with --esc
+splash-esc (QMP send-key esc during the splash, after GRUB's last frame: the next frame no longer
+mostly the theme's background; then Esc again, and the next frame the splash) and splash-shutdown (the power-off typed before the verdicts: QEMU gone within 90 s,
 and a frame of the shutdown splash meanwhile); for "safe": safe-no-splash.  The guest's
 linux/screen-checks.sh, its lines for the boot (screen_tags: splash-boot, splash-quit,
 console-font; toram-progress with --toram; bios-simpledrm under BIOS; safe-plain, and under BIOS
-safe-vgacon), and none of checks.sh's serial-plain for "splash".  --test-args WORDS: more kernel
+safe-vgacon), and none of checks.sh's serial-plain for "splash"; a frame "console" is taken
+before them, console-font's screen size (@SCREEN_PX@).  --test-args WORDS: more kernel
 words after the transport's, for the by-hand modes (boot-modes.sh), as long as they fit that
 comment line.  The serial boots instead get host check serial-stream (amd64): GRUB's countdown
 and the kernel's first line on the serial line, before the console, as the regexes above read them.
@@ -1473,8 +1474,8 @@ class Screens:
             if not self.paused.is_set():
                 f = self.shoot()
                 if f and self.want_esc and not self.esc_frames and not self.esc_error and f["kind"] == "splash":
-                    first = next(x["t"] for x in self.frames if x["kind"] == "splash")
-                    if f["t"] - first >= ESC_AFTER_S:
+                    first = self.splash_since()
+                    if first is not None and f["t"] - first >= ESC_AFTER_S:
                         self._esc()
             self.stopped.wait(self.step)
 
@@ -1531,16 +1532,30 @@ class Screens:
         """The frames of KIND taken after AFTER and before BEFORE (seconds since QEMU started)."""
         return [f for f in self.frames if f["kind"] == kind and after < f["t"] < before]
 
+    def last_grub(self, before: float = float("inf")) -> float:
+        """When the last frame of GRUB's theme before BEFORE was taken, -1.0 when none was: a
+        "splash" frame counts only after it (a frame of GRUB's whose logo the top band misses
+        classes "splash" too)."""
+        g = self.kinds("grub", before=before)
+        return g[-1]["t"] if g else -1.0
+
+    def splash_since(self) -> float | None:
+        """When the splash came up after GRUB's last frame so far (its first "splash" frame
+        since), None when it hasn't."""
+        s = self.kinds("splash", after=self.last_grub())
+        return s[0]["t"] if s else None
+
 
 def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | None,
                   esc: bool) -> list[tuple[str, bool, str]]:
     """The host's checks of a --screen boot, from its screendumps, up to the console's menu on the
     serial line (MENU_T s after QEMU started; GRUB_T: GRUB's countdown on it, or None).  "splash":
-    grub-theme (a frame of GRUB's theme), splash-shown (a frame of the splash before the console),
-    with ESC splash-esc (the frame after Esc no longer mostly THEME_RGB).  "safe": safe-no-splash
-    (no frame of the splash before the console)."""
+    grub-theme (a frame of GRUB's theme), splash-shown (a frame of the splash after GRUB's last
+    and before the console), with ESC splash-esc (the frame after Esc no longer mostly THEME_RGB,
+    the one after the second Esc the splash again).  "safe": safe-no-splash (no frame of the
+    splash after GRUB's last and before the console)."""
     g = screens.kinds("grub", before=menu_t)
-    s = screens.kinds("splash", before=menu_t)
+    s = screens.kinds("splash", after=screens.last_grub(menu_t), before=menu_t)
     at = f"; the console's menu on the serial line at {menu_t:.1f} s ({len(screens.frames)} screendumps)"
     if screen == "safe":
         return [("safe-no-splash", not s, ("no frame of the splash" if not s else
@@ -1559,9 +1574,10 @@ def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | 
         if e is None:
             out.append(("splash-esc", False, screens.esc_error or "no Esc sent: the splash wasn't up long enough"))
         else:
-            out.append(("splash-esc", e["bg"] < 0.5,
+            out.append(("splash-esc", e["bg"] < 0.5 and b is not None and b["kind"] == "splash",
                         f"Esc at {e['sent']:.1f} s: then {e['kind']}, background {e['bg']:.0%} ({e['png']})"
-                        + (f"; a second Esc: {b['kind']}, background {b['bg']:.0%} ({b['png']})" if b else "")))
+                        + (f"; a second Esc: {b['kind']}, background {b['bg']:.0%} ({b['png']})" if b
+                           else "; no frame after a second Esc")))
     return out
 
 
@@ -2004,8 +2020,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
         start = time.monotonic()
-        screens = Screens(sock, tmp, os.path.splitext(log_path)[0] + ".screens", start, esc) if screen else None
+        screens = None
         try:
+            if screen:
+                screens = Screens(sock, tmp, os.path.splitext(log_path)[0] + ".screens", start, esc)
             noisy, got, grub_t = None, None, None
             if noise:
                 noisy, got = serial_noise(con, log_path, host, noise, timeout)
@@ -2090,11 +2108,14 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             elif job == "env-ignored":
                 script = CHECK_FUNCTION + ENV_IGNORED
             else:
+                # The console on the screen, for the user and for console-font's screen size.
+                shot = screens.shoot("console") if screens else None
                 script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
                                                        old_menu=no_esp_menu and mode != "bios", ram=ram,
                                                        swap=swap, repo=repo,
                                                        auto=auto_kind(auto_mib) if auto_mib else None,
-                                                       screen=screen, firmware=mode)
+                                                       screen=screen, firmware=mode,
+                                                       screen_px=shot["size"] if shot else "")
                 if job == "env-applied":
                     script += ENV_APPLIED
                 if manifest:
@@ -2226,7 +2247,8 @@ def screen_tags(screen: str | None, ram: str | None = None, firmware: str = "") 
 
 def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None,
                  old_menu: bool = False, ram: str | None = None, swap: bool = False, repo: bool = False,
-                 auto: str | None = None, screen: str | None = None, firmware: str = "") -> str:
+                 auto: str | None = None, screen: str | None = None, firmware: str = "",
+                 screen_px: str = "") -> str:
     """PLATFORM/checks.sh, and PLATFORM/config-checks.sh on a USB stick,
     without their leading comments (not every shell takes typed comments).
     A line that starts "[ARCH] " is one architecture's: typed without that
@@ -2241,7 +2263,8 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
     too; "toram", PLATFORM/toram-checks.sh and auto-toram-checks.sh too, and none of
     TORAM_DROPS; either, none of AUTO_DROPS.  SCREEN (--screen, "splash" or "safe"; FIRMWARE the
     mode, bios, uefi or uefi-secureboot): PLATFORM/screen-checks.sh too, its lines whose tag is one
-    of screen_tags' (typed without it) and no other, and none of SCREEN_DROPS[SCREEN]."""
+    of screen_tags' (typed without it) and no other, and none of SCREEN_DROPS[SCREEN]; @SCREEN_PX@
+    in them replaced by SCREEN_PX (the console's screendump, WIDTHxHEIGHT; empty when none came)."""
     names = ["checks.sh"] + (["config-checks.sh"] if media == "usb" else [])
     if old_menu:
         names += ["oldmenu-checks.sh"]
@@ -2285,7 +2308,8 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
                 continue
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
-    return repo_vars("\n".join(parts).replace("@BOOTED_ID@", booted_id or "")) + "\n"
+    text = "\n".join(parts).replace("@BOOTED_ID@", booted_id or "").replace("@SCREEN_PX@", screen_px)
+    return repo_vars(text) + "\n"
 
 
 def manifest_script(platform: str) -> str:

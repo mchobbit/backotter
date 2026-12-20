@@ -49,9 +49,10 @@
 # By hand only (plymouth.md's table; boot-test.py directly, its screendumps to look at):
 # uefi-safe (boot-test.py IMG uefi --screen safe); uefi-splash-slow (--screen splash, with
 # the stick throttled by hand in boot-test.py's QEMU line: throttling.bps-total, kernel to
-# console over 2 minutes); uefi-splash-emergency (--screen splash --test-args emergency: a
-# text screen, not the splash, after 60 s, and boot-test.py fails at its timeout, as no getty
-# comes); uefi-splash-panic (--test-args layerfs-path=x, a second, bogus one: the panic
+# console over 2 minutes); uefi-splash-emergency (--screen splash --test-args emergency, systemd's
+# short word for the spec's systemd.unit=emergency.target, which doesn't fit: a text screen,
+# not the splash, after 60 s; whether the serial getty still comes, as systemd.wants= adds to
+# the boot's first unit, is PL10's to see); uefi-splash-panic (--test-args layerfs-path=x, a second, bogus one: the panic
 # shell's text screen); uefi-splash-lowmem (--screen splash --toram, the guest's -m 2048 by
 # hand: no copy, plymouth's message, the console's low-RAM line); uefi-release-top-splash
 # (a release image's "Back up this PC" made the default by hand, the transport as above);

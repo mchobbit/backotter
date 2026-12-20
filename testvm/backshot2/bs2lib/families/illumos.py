@@ -7,6 +7,16 @@ too (OpenIndiana's, FO3), come back as full copies, so a target is never
 smaller (grow_only).  _other.py says what every family of a system other
 than Linux shares.
 
+Tiers 1 and 2 ("ht1-bsd", sources.no_prep()): ht1.sh hands a case to
+ht1-bsd.sh, whose case mode for illumos is testvm/backshot2/ht1-bsd-bs2-illumos.sh
+(docs/design/bs2-all.md, "illumos at tiers 1 and 2"): the drifted layout to
+load and the judge (--expect), each target the case's size, load's options and
+its snapshots (the other ones a seeded change apart, written into the source's
+pool by the rescuer); tier 2 (oi2610, UEFI) with one NVRAM over the rebuild's
+rescuer and the restored boot, the targets in their source disks' PCI slots
+(bs2lib/illumos_t1.py).  Each case boots and backs up its own source.  Only
+HoltTest2's illumos guests take it (sources.py: omnios58's two stay tier 0).
+
 What the generator draws: gap_before, align and resize (the pool's
 partition the edits refuse), on the first disk.  Not drawn:
 - renumber and swap_order: illumos names a partition by its number (cXtYdZsN
@@ -49,6 +59,5 @@ FAMILY = Family(
     content=O.no_content,
     grow_only=True,
     tier0="plan",
-    tier1=None,
-    tier1_why=O.TIER1_BSD,
+    tier1="ht1-bsd",
 )

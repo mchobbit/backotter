@@ -559,7 +559,7 @@ waits for Bigfoot's farm proofs** (below).
    gets a fixer (a bko-holt finding is shrunk into `cases/`, a harness one
    fixed in bs2).
 3. The tier-0-only path: `bs2 BackShot2 freebsd15 alpinebsd openbsd8
-   omnios60 oi2610 redox 1 --sweep 200` (no tier 1 case; each
+   omnios58 redox 1 --sweep 200` (no tier 1 case; each
    source made ready from its corpus dump, no boot; haiku6 has its own
    proof since its tier 1: "Haiku's tier 1, built").
 4. Then the full `bs2all run` (or `bs2all start` and `bs2all finish`).
@@ -630,6 +630,78 @@ from Bigfoot" says):
    second snapshot's ID.
 4. Every FAIL or HARNESS gets a fixer, as the proofs above; then haiku6 joins
    the full `bs2all run`.
+
+### illumos at tiers 1 and 2, built (2026-12-20)
+
+Built on the Mac on branch `claude/bs2-illumos-aacf86`, with no farm, host
+or testbed: unit tests (`tests/test_bs2_illumos.py`: ht1-bsd.sh's own four
+phases with the hooks, in bash, every host tool stood in) and a dry run of
+`bs2 BackShot2All plan` with the hosts stood in.  **It waits for Bigfoot's
+farm proof** (below): no illumos case has run on a host.
+
+- **Which.**  HoltTest2's illumos guests: omnios60, omnios60-mirror,
+  oi2610, oi2610-bios (`families/illumos.py` tier1 `"ht1-bsd"`, as
+  Haiku's: `sources.no_prep()`, `platform()` "illumos").  omnios58 and
+  omnios58-mirror stay tier 0 only, their tiers 1 and 2 SKIPPED (A5): they
+  aren't HoltTest2 sources (`testvm/test2/classes.json` holt.families), so
+  no HoltTest2 PASS vouches for ht1-bsd.sh on them.  Tier 2 is UEFI's:
+  oi2610 only (the others boot BIOS).  `BackShot2All` draws 20 tier 1
+  cases for each of the four and 5 tier 2 cases for oi2610; ~337-360 s a
+  case est. (HoltTest1's whole run: nothing reused).
+- **How.**  ht1.sh hands an illumos guest to ht1-bsd.sh, which with
+  `HT_VARIANT=bs2` sources `testvm/backshot2/ht1-bsd-bs2-illumos.sh` and
+  calls its hooks (the shared `# t2-only: bs2` blocks: no Test2 holt cell
+  re-keys).  No preparation: each case boots and backs up its own source
+  (`bs2-host source` takes the corpus dump to draw from); bko-holt and
+  rustic-bko are illumos' (holt-bin's and bko-bin's, `HT_HOLT_BIN` and
+  `HT_BKO_BIN` to name others; tier1.py passes no `HT_HOLT`).
+  - source: as ever, then `bs2-host apply` (`HT_NVRAM=1`: the case's
+    `--no-nvram` stays its own): `dumps/live.json` the source's dump,
+    `dumps/drifted.json` the case's layout.  The family draws only
+    `target_size` edits and `--snapshot`, `--no-nvram`, `--removable`
+    (oi2610); content drift and `--reformat` FAIL (none is drawn).
+  - backup: ht1-bsd.sh's; a `--snapshot` case then boots that rescuer again
+    for the other snapshots: the pool imported by the backup's own mount
+    script (illumos' imports it read-write; the root boot environment,
+    where `srv/bs2` is, mounts writable), before each backup the round's
+    seeded changes (`bs2-host change`, the bytes a Linux source gets) put
+    under `/srv/bs2/rounds`, the listing taken again at the snapshot load
+    restores.
+  - rebuild: each target the case's size (`bs2_grow` makes ht1-bsd.sh's
+    `size_of` say a disk's target until load has its arguments: a mirror's
+    disks may grow by different amounts); load gets the drifted layout,
+    the case's options and its snapshot by index (oldest first).  Tier 2
+    boots the rebuild's rescuer under OVMF, Secure Boot off, with the case's
+    own NVRAM file (`R/vars.fd`), its disk in slot 16 (first to boot), each
+    target in the PCI slot its source disk has (`bs2lib/illumos_t1.py
+    slots`: the dump's vdev `phys_path`, which is the disk's name on
+    illumos: oi2610 3, omnios60 and oi2610-bios 4, the mirror 4 and 5), the
+    decoy in the first free slot from 4.  The backup's, the rounds' and the
+    verify's rescuers stay BIOS.
+  - verify: the restored boot at the source's own slots, on tier 2 with the
+    rescuer's NVRAM (`--uefi-vars`) and Secure Boot off; judge.py with
+    `bs2-host apply`'s flags against the drifted layout (checked on the four
+    corpus dumps).  illumos' load writes no NVRAM entry (installboot, or the
+    ESP's image back byte for byte), so `--no-nvram` and `--removable`
+    change nothing load does.
+- **Re-keys.**  No Test2 holt or stic cell (ht1-bsd.sh's lines are the
+  shared `bs2` blocks, byte for byte Haiku's); gate:selftest (its tree
+  input `testvm/backshot2/**`) and every bs2 ledger row (`bs2lib/*.py`).
+- **What only the farm can prove:** the omnios60 rescuer booting under
+  OVMF from slot 16 on q35 with the targets at their source slots; the
+  restored oi2610 booting from the NVRAM the rescuer left; the rounds'
+  writes into the imported pool; real seconds and room (`ram-sizes.tsv`
+  D: omnios60 7, -mirror 8, oi2610 17, oi2610-bios 11; oi2610's two are
+  `slim.WHOLE`: never slimmed, so they stay off the small hosts' RAM).
+
+**Its farm proof** (Bigfoot, under its claim, from `BS2_WT=bs2all-wt`,
+after step 1 above; holt-bin's and bko-bin's illumos builds current on
+every host):
+1. `bs2 BackShot2 omnios60 omnios60-mirror oi2610 oi2610-bios 2 --tier2 1`
+   (2 tier 1 cases each and oi2610's tier 2 case); every FAIL gets a fixer.
+2. `bs2 BackShot2 oi2610 omnios60-mirror 5 --tier2 2`, for the
+   `--snapshot` cases' rounds and a second tier 2 case.
+3. Then they join the full run (step 4 above) with no flag.
 
 ### Starting it from Bigfoot
 

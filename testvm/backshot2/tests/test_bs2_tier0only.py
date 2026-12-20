@@ -35,7 +35,7 @@ class Host(unittest.TestCase):
 
     def test_generation_is_the_corpus_dumps(self):
         self.assertEqual(self.H.generation("freebsd15"), S.corpus_gen("freebsd15"))
-        self.assertTrue(self.H.generation("omnios60").startswith("corpus:"))
+        self.assertTrue(self.H.generation("omnios58").startswith("corpus:"))   # (omnios60 is built: illumos' case mode)
 
     def test_ready_from_the_corpus_dump(self):
         d = self.H.source_dir("redox")

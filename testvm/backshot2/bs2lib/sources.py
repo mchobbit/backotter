@@ -252,6 +252,9 @@ def classify(name):
             return Class(name, SKIPPED, piece, why)
         return Class(name, TIER0, fam.piece, f"{fam.name}: {fam.tier1_why}")
     if name not in holt_sources():
+        if fam.tier1 == HT1_BSD:   # (omnios58's two: ht1-bsd.sh's case mode is HoltTest2's guests')
+            return Class(name, TIER0, fam.piece, f"{fam.name}: not a HoltTest2 source (testvm/test2/classes.json "
+                                                 "holt.families): ht1-bsd.sh's case mode runs HoltTest2's guests only")
         return Class(name, SKIPPED, "later", "not a HoltTest2 source (testvm/test2/classes.json holt.families): "
                                              "ht1.sh, which runs tiers 1 and 2, doesn't take it; a later lane")
     if name in EXCLUDE:

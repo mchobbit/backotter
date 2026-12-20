@@ -21,8 +21,9 @@ class Families(unittest.TestCase):
     def test_hooks(self):
         for g in OTHERS:
             h = F.hooks(g, K.dump(g))
-            # (Haiku's tier 1 runs through ht1-bsd.sh's case mode since A6's: tests/test_bs2_haiku.py.)
-            t1 = "ht1-bsd" if h.names == ["haiku"] else None
+            # (Haiku's tier 1 runs through ht1-bsd.sh's case mode since A6's: tests/test_bs2_haiku.py;
+            # illumos' tiers 1 and 2 since A5's: tests/test_bs2_illumos.py.)
+            t1 = "ht1-bsd" if h.names in (["haiku"], ["illumos"]) else None
             self.assertEqual((h.names, h.tier0, h.tier1, h.grow_only), ([TF.BUILT_GUESTS[g][0]], "plan", t1, True), g)
             self.assertTrue(h.tier1_why or t1, g)
             self.assertIsNone(h.recipe(K.dump(g)), g)   # (no content drift until a tier 1 driver plants it)

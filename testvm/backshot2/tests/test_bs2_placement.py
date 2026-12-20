@@ -106,6 +106,13 @@ class TierTwo(unittest.TestCase):
             if s in S.ALPINE_SOURCES or not S.uefi(s):
                 continue
             d = S.dump(s)
+            if s == "oi2610":
+                # (illumos: its EFI label's s0 has no GPT type in the dump and nothing mounts
+                # it; slices never renumber (families/illumos.py), so only --no-nvram and
+                # --removable send a case to tier 2: test_bs2_illumos.py.)
+                self.assertTrue(C.touches_esp({"edits": [], "load_options": ["--no-nvram"]}, d), s)
+                self.assertFalse(C.touches_esp({"edits": [], "load_options": []}, d), s)
+                continue
             esps = C._esp_parts(d)   # (fedora44-raid's ESP is md126 on vda2 and vdb2: its members)
             self.assertTrue(esps, s)
             dk = next(x for x in dumpx.disks(d) if any(p["name"] in esps for p in x["partitions"]))

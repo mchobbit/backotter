@@ -63,6 +63,8 @@ first (Reboot or Cancel, the focus on Cancel, Esc is Cancel).
                          from Machine to Done and out, by protocol.py alone and
                          by the offscreen GUI's keys, a screenshot of each screen
     flow-test.sh         from the Mac: bko-rescue built on a farm host, check.sh real there
+    bsd-test.sh          from the Mac: all of it again in a throwaway FreeBSD guest
+                         (bsd-host.sh on the farm host, bsd-guest.sh in the guest)
 
 `test_protocol.py` also decodes the shared golden
 `rescue/tests/pipe-samples.jsonl`, the one pipe.rs's cargo tests write, so
@@ -109,6 +111,16 @@ the RAM dir and brings the flow's screenshots back to
 runs `real` after the other three.  `BKO_QT_BINDING=pyqt6
 rescue-gui/flow-test.sh HOST` runs it under PyQt6 (shots in
 `rescue-gui-shots/flow-pyqt6/`).
+
+On FreeBSD: `rescue-gui/bsd-test.sh [HOST] [STEP ...]` from the repo's
+top on the Mac boots freebsd15's Rust build image on a throwaway
+`-snapshot` overlay in `/mnt/bko-ram` on HOST (default: `testvm/pick-host
+--reserve 8 6 --guest freebsd15`), installs Python 3.12, PySide6 and the
+Noto fonts there with pkg, and runs bko-rescue's cargo test, its header
+test, then check.sh's four steps with pkg's python3.12, offscreen.  The
+logs, `pkgs.txt` (versions and disk used) and the screenshots land in
+`~/backotter-work/rescue-gui-shots/freebsd/`.  bsd-guest.sh's header
+lists the steps; `pty` (testvm/rescue's pty tools) runs only when named.
 
 The venvs' rows in testvm/janitor-rules.tsv are
 `{HOME}/backotter-work/rescue-gui-venv` and `rescue-gui-venv-pyqt6`.

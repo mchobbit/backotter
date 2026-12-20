@@ -123,10 +123,10 @@ top on the Mac boots freebsd15's Rust build image on a throwaway
 `-snapshot` overlay in `/mnt/bko-ram` on HOST (default: `testvm/pick-host
 --reserve 8 6 --guest freebsd15`), installs Python 3.12, PySide6 and the
 Noto fonts there with pkg, and runs bko-rescue's cargo test, its header
-test, then check.sh's four steps with pkg's python3.12, offscreen.  The
-logs, `pkgs.txt` (versions and disk used) and the screenshots land in
-`~/backotter-work/rescue-gui-shots/freebsd/`.  bsd-guest.sh's header
-lists the steps; `pty` (testvm/rescue's pty tools) runs only when named.
+test, testvm/rescue's pty tools, then check.sh's four steps with pkg's
+python3.12, offscreen.  The logs, `pkgs.txt` (versions and disk used) and
+the screenshots land in `~/backotter-work/rescue-gui-shots/freebsd/`.
+bsd-guest.sh's header lists the steps.
 
 The venvs' rows in testvm/janitor-rules.tsv are
 `{HOME}/backotter-work/rescue-gui-venv` and `rescue-gui-venv-pyqt6`.

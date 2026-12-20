@@ -1106,9 +1106,17 @@ The header test runs there and agrees (54 facts, 10 symbols; check.sh
 drops Mach-O's leading `_`), and the x86_64 SDK gives the same facts.
 `Os::MacOs` has no row in the profile table: its `ttysNNN` ptys take the
 ssh rule.  `cargo test`, the goldens, the byte streams, the fuzz-style
-tests and the three pty runs pass there; the pty tools allow, on darwin
-only, for a pty revoked when its session leader exits, a typed ^D echoed
-as `^D` and two backspaces, and output in 1 KiB pieces.  Nothing ships
+tests and the three pty runs pass there.  The pty tools (drive.py's
+`pty_traits`, 2026-12-20) find by trying this kernel's ptys, not by its
+name, what 4.4BSD's do (macOS, FreeBSD, and so OpenBSD, NetBSD and
+DragonFly): a pty revoked when its session leader exits (its settings
+then read from the master) and a typed ^D echoed as `^D` and two
+backspaces; and every kernel's read comes in pieces (1 KiB on macOS,
+about 2 KiB on FreeBSD, 4 KiB on Linux), so a read takes what follows at
+once.  FreeBSD also throws away a revoked pty's unsent output, so
+bko-rescue, as its session's leader, drains its terminal before it exits
+(`tty::drain_if_leader`): `--profile`'s lines were lost now and then, the
+run got the default rules, and demo-test failed.  Nothing ships
 for macOS (images, build-holt.sh, img-refresh-rescue.sh and bincheck have
 no macOS entry), and the Linux farm run stays the reference
 (rescue/README.md, "On the Mac").

@@ -14,17 +14,14 @@
 #   cargo    cargo test --no-fail-fast (the goldens, the app under the pipe,
 #            tests/pipe_binary.rs)
 #   abi      rescue/abi/check.sh with the guest's cc
+#   pty      testvm/rescue's pty-test.py, demo-test.py and app-test.py
+#            (drive.py finds what FreeBSD's ptys do that Linux's don't by
+#            trying them, and puts a python3 for the fakes on its runs'
+#            PATH: pkg has only python3.12)
 #   protocol, dialogs, shots, real
 #            rescue-gui/check.sh's steps, with pkg's python3.12 and PySide6,
-#            offscreen, the software renderer
-# and, only when named (not in the default: testvm/rescue's pty tools
-# don't allow for FreeBSD's ptys yet, which revoke as macOS's do):
-#   pty      testvm/rescue's pty-test.py, demo-test.py and app-test.py,
-#            after /usr/bin/python3 as a link to pkg's python3.12, for the
-#            fakes' `#!/usr/bin/env python3` under those tools' PATH of
-#            /usr/bin:/bin only (drive.py's, app-test.py's; test_real_rescue
-#            puts its own python3 first on its PATH): a workaround, in this
-#            throwaway guest only, until those tools do the same
+#            offscreen, the software renderer (dialogs fails without the
+#            skin's fonts: test_dialogs.Fonts)
 # Each step's verdict goes to /tmp/bko-out/summary.txt (PASS or FAIL NAME),
 # its output to /tmp/bko-out/STEP.log, the screenshots to
 # /tmp/bko-out/shots and /tmp/bko-out/flow-shots.  A failed step doesn't
@@ -38,7 +35,7 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 export PATH
 [ -d $T/rescue ] || { echo "bsd-guest: no $T/rescue" >&2; exit 2; }
 mkdir -p $OUT
-[ $# -gt 0 ] || set -- pkgs build cargo abi protocol dialogs shots real
+[ $# -gt 0 ] || set -- pkgs build cargo abi pty protocol dialogs shots real
 # The packages: what the port study (gui-ports/report.md) names for
 # FreeBSD: py312-pyside6, which pulls Qt 6 and Python 3.12 in; and the
 # skin's fonts (Theme.qml: Noto Sans, Noto Sans Mono; ui.md "Fonts"),
@@ -85,7 +82,6 @@ for step in "$@"; do
         cargo) as_user "cd $T/rescue && cargo test --locked --offline --no-fail-fast 2>&1" >$log 2>&1 || rc=$? ;;
         abi) as_user "cd $T/rescue && sh abi/check.sh $B 2>&1" >$log 2>&1 || rc=$? ;;
         pty)
-            [ -e /usr/bin/python3 ] || ln -s /usr/local/bin/$PY /usr/bin/python3
             for t in pty-test demo-test app-test; do
                 echo "-- $t"
                 as_user "cd $T/rescue && $PY -B ../testvm/rescue/$t.py $B 2>&1" || { rc=$?; echo "-- $t: FAIL ($rc)"; }

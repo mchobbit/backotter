@@ -217,6 +217,9 @@ fn main() {
             app::run(&p, &f, app::Opts { holt: o.holt.clone(), rustic: o.rustic.clone(), dry_run: o.dry_run })
         }
     };
+    // What is still queued on the terminal goes out before the exit can
+    // revoke it (tty::drain_if_leader).
+    tty::drain_if_leader();
     std::process::exit(code);
 }
 

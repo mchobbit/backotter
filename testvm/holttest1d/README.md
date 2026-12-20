@@ -1645,7 +1645,9 @@ full: Haiku publishes a new table's partitions only at boot, bko-holt's
 restart (docs/design/rescue-tui.md, "What RT14 built").  On illumos every
 virtio disk is a "Virtio Block Device" with no serial in bko-holt's plan,
 so the decoy is made 2 GiB bigger there and the driver picks a target its
-chooser doesn't name by its size (`--target-size`).  The driver puts
+chooser doesn't name by its size (`--target-size`, given there alone: on
+the other systems the decoy is the target's size, so a size could pick it;
+the chooser is read once its redraw has ended).  The driver puts
 each `--map` pair onto the old disk whose row names its source (a disk shown
 by its model goes by position), and stops when the rows aren't one a pair.
 A decoy whose label blkid can't find (exit 2) is a FAIL; only no answer
@@ -1930,7 +1932,9 @@ Each run also records, in `logs/`:
   ht1.sh, of the run's copy of it in the share), rustic-bko, the driver,
   ht1-lib.sh, judge.py, fsmeta.py, vm-run, vm-mount and the debs and
   bcachefs; the rescuer image and the guest's disks (size, mtime, inode,
-  and the rescuer's `.sha256`).  The report's `binaries:` line has
+  and the rescuer's `.sha256`); for `HT_VARIANT=rescue`, also the sha256
+  of rescue-drive.py, config-part.py, img-boot.py, drive.py, screen.py and
+  the launchers the run puts on the image.  The report's `binaries:` line has
   bko-holt's and rustic-bko's sums, and where rustic-bko came from.
   ht1.sh's report also has a `note:` line naming any setting for debugging
   or tests that is set (`HT_QUICK`, `HT_THROUGH`, `HT_KEEP`, `HT_FAIL_AT`,

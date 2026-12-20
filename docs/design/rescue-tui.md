@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image; illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stop at Make filesystems: bko-holt's load needs a restart there that neither it nor bko-rescue makes).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stop at Make filesystems: bko-holt's load needs a restart there that neither it nor bko-rescue makes).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -3101,7 +3101,7 @@ newer one on Linux).
 | dragonfly6 | plain | the same stop (`rt14o`; `rt14l` and `rt14n` before it: the typing rate and the plain head, below) |
 | debian13, after the review (2026-12-20) | plain, the pin's bko-rescue | PASS, the same (`rt14r`) |
 | debian13, after the review | full, this branch's bko-rescue (`HT_RESCUE_BIN`, ca63e24065ab) | PASS, the same (`rt14t`; `rt14s` before it: the Done race, below) |
-| freebsd15, after the review (2026-12-20; this branch's bko-rescue and bko-holt put on the image, `HT_RESCUE_BIN` and `HT_RESCUE_HOLT`, built natively from f4191baf, FreeBSD's bko-holt again from 477afb75) | plain | PASS: restore, mtree, boots, health, dumps agree (`rt14z`, Chopin; `rt14x` before it: the status check, below) |
+| freebsd15, after the review (2026-12-20; this branch's bko-rescue and bko-holt put on the image, `HT_RESCUE_BIN` and `HT_RESCUE_HOLT`, built natively from the `rt14-wt` copy just after f4191baf, FreeBSD's bko-holt again from it 63 s before 477afb75 was committed: "Provenance", below) | plain | PASS: restore, mtree, boots, health, dumps agree (`rt14z`, Chopin; `rt14x` before it: the status check, below) |
 | freebsd15 | full (vt100, ASCII, no colour) | PASS, the same (`rt14z`; `rt14v` before it: the ashift sysctl's warning, below; `rt14x`: the status check) |
 | openbsd8 | plain | PASS (`rt14x`, Cage; `rt14v` before it: Review's choices, below) |
 | openbsd8 | full | PASS (`rt14w`, Copland; `rt14v` before it: the Which backup? race, below) |
@@ -3109,15 +3109,17 @@ newer one on Linux).
 | netbsd11 | full | PASS (`rt14y`, Chopin; `rt14v`: the Which backup? race; `rt14w`: the zfs module's line, below) |
 | dragonfly6 | plain | PASS (`rt14w`, Clementi) |
 | dragonfly6 | full | PASS (`rt14w`, Czerny) |
-| omnios60 (illumos, ZFS root, two inactive boot environments; this branch's bko-rescue and bko-holt built natively from 17cda837, put on the image) | plain | PASS: restore, mtree (the boot environments too), boots, health, dumps agree (`rt15i`, Chopin; before it `rt15a`, `rt15c`, `rt15e`, `rt15g`: below) |
+| omnios60 (illumos, ZFS root, two inactive boot environments; this branch's bko-rescue and bko-holt built natively from the copy after 17cda837, put on the image) | plain | PASS: restore, mtree (the boot environments too), boots, health, dumps agree (`rt15i`, Chopin; before it `rt15a`, `rt15c`, `rt15e`, `rt15g`: below) |
 | omnios60 | full (vt100, ASCII, no colour) | PASS, the same (`rt15j`, Chopin; `rt15d`, `rt15f`, `rt15h` before it) |
 | haiku6 (Haiku, BFS; the same) | plain | FAIL in bko-holt's load: machine, password, backup, Disks, Review, Restore, then Make filesystems failed (below; `rt15b`, Chopin, and again `rt15k` with the final harness; `rt15a` before it: bash's bracketed paste) |
 | haiku6 | full (vt100, ASCII, no colour) | the same stop at Make filesystems, every screen before it within the profile (`rt15c`, Chopin) |
+| freebsd15, netbsd11, openbsd8, dragonfly6, omnios60, after the second review (2026-12-20; the committed harness, 7f8f0462; the same binaries) | plain and full | PASS, each the same as before (`rt16a`: Cinqcent, Chopin, Cage, Copland, Clementi, Czerny; below) |
+| haiku6, the same | plain | the same stop at Make filesystems (`rt16a`, Chopin); full not run again |
 
 **Found.**
 
-- *bko-holt, fixed after the review (holt/src, 2026-12-20; its own review
-  still due):* on FreeBSD (and every system
+- *bko-holt, fixed after the review (holt/src, 2026-12-20; ac3f201d and
+  3516540a, reviewed after, below):* on FreeBSD (and every system
   `other/load.rs` scans: NetBSD, OpenBSD, DragonFly, illumos), `plan --json`
   without `--map` refuses every disk as `backup_drive` ("holds the backup
   being restored") when the local repository is on any mount but `/`.
@@ -3197,7 +3199,7 @@ newer one on Linux).
     console, over bko-rescue's full screen (`rt14v`: screen.py's fault at
     Make filesystems).  It sets `vfs.zfs.vdev.min_auto_ashift` now, the old
     name only where that isn't; the same ashift, restore output unchanged.
-    Its adversarial review is still due.
+    Reviewed after (below).
   - *Image, for the user (stick/netbsd):* NetBSD's image doesn't preload
     the zfs module either, and bko-holt's plan loads it on a source with no
     pool too: "ZFS filesystem version: 5" in the screen's last cell
@@ -3272,6 +3274,68 @@ newer one on Linux).
     for the harness's own reasons now skips verify too, as one whose
     bko-rescue didn't reach Done.  The target sizes come from the source
     images (`rt15g`: `qemu-img info` on a target QEMU holds fails).
+
+- *The second review (2026-12-20):* the BSD PASS runs above had used
+  earlier, uncommitted harnesses (each run's `logs/manifest.txt` hashes the
+  ht1-bsd.sh it ran: only freebsd15's `rt14z` ran 579c8465's), and no
+  manifest said which rescue-drive.py ran.  Done after it:
+  - *Reviews of the holt/src commits* (High, read through, the 2309-test
+    holt suite run once after, 0 failed, cinqcent): 477afb75 (the ashift
+    sysctl) has no correctness fault.  Its post step's `[ -z "$ak" ]` is
+    dead on FreeBSD (FreeBSD never takes `under_hostid`, whose EXIT trap is
+    what such a guard is for, and `ak` is always set before the create),
+    and with neither sysctl there the create still fails with sysctl's own
+    error, as before; left as they are (a change re-keys seven golden plans
+    and needs FreeBSD's bko-holt built again, for no difference).
+    3516540a (the backup's disk under what's stacked on it, 460 lines of
+    other/load.rs) has none either: `TargetDisk::mounted` is filled only by
+    the BSD scan and read only by `holds_mount`, for `backup_drive`; the
+    stack walk (`Stacked::on`) can't loop (a seen list); a dataset of a
+    pool the load itself owns lands in `mounted` too, but only an exact
+    match with the repository's mount point refuses, so it refuses nothing
+    a target needs.  Refusals only; restore output unchanged.
+  - *Driver, fixed:* at the full-screen chooser the rows were read 0.5 s
+    after its title, and a target row not drawn yet fell through to the
+    size pick; with `--target-size` on every BSD and the decoy the target's
+    size there, a lone decoy row would have been its one match (a FAIL at
+    the decoy check, not a false PASS).  The chooser is read once its
+    redraw has ended, a size pick (`full_pick`, `plain_pick`) is made only
+    for a target that has a `--target-size`, and ht1-bsd.sh gives one on
+    illumos alone, where the decoy is 2 GiB bigger.
+  - *Harness:* a rescue run's `logs/manifest.txt` now hashes the
+    variant's own inputs too (rescue-drive.py, config-part.py, img-boot.py,
+    drive.py, screen.py, the launchers); the status check's exported-pool
+    test is a function (`rescue_status_exported`) with cases in
+    ht1-bsd-test.sh; test_rescue_drive.py checks `gb` against plan.rs's and
+    demo.rs's own Rust test values, and the size pick, the chooser rows,
+    Review's plain choice and Which backup?'s list.  Not unit-tested: the
+    phases.tsv count guard (exercised by every run below, its failure path
+    by none) and the illumos `ctrun`/`svcs` script.  The phase-count guard
+    stays in the rescue blocks only: in a plain, img or other cell it would
+    re-key that cell (a `t2-only` block keys only its variant).
+  - *Provenance:* the build records name the copy (`src`
+    ~/backotter-work/rt14-wt), not a commit.  bko-rescue for the four BSDs
+    was built on Chopin at 00:36-00:38Z and their bko-holt on Cinqcent at
+    00:39-00:41Z, after f4191baf (00:31Z); FreeBSD's bko-holt again at
+    01:07:53Z, 63 s before 477afb75 was committed (01:08:56Z), from its
+    tree; illumos' and Haiku's at 01:35-01:43Z, after 17cda837.  holt/ and
+    rescue/ haven't changed since 477afb75, and Chopin's copy matched the
+    branch head for them before it was refreshed; the build logs show
+    build-holt's port lock, not the cmp-run.sh reservation.  The runs below
+    use those same binaries (the sha256s in their ok lines).
+  - *Again from the committed harness* (`rt16a`, from the copy at
+    7f8f0462, its `COMMIT` in the manifest's tree line, ht1-bsd.sh
+    56e4b30e1d61, rescue-drive.py ad24020d6834): RESULT PASS with 4
+    phases.tsv rows, bko-rescue's PASS over the serial console, mtree,
+    boots by itself, health and 0 dump differences for freebsd15 plain and
+    full (Cinqcent; the zfs module and exported-pool notes as before),
+    netbsd11 plain and full (Chopin; the zfs note), openbsd8 plain (Cage)
+    and full (Copland), dragonfly6 plain (Clementi) and full (Czerny);
+    omnios60 plain (Cinqcent) and full (Chopin) PASS the same, both inactive
+    boot environments' mtree, the old one booted and judge.py bes too, the
+    target picked by its size (`--target-size`); haiku6 plain stops at
+    Make filesystems as `rt15k` did, its chooser passed by the disk's name
+    (no `--target-size` there now).  haiku6 full wasn't run again.
 
 **Not done.**  Haiku's restore (above: the restart between partition and
 format), GELI and softraid sources (bko-rescue's passphrases; the driver has `--passphrase-file`),

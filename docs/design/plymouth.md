@@ -2,7 +2,11 @@
 
 Status: spec, proposed 2026-12-20; revised the same day after a feasibility
 review and a completeness review; approved by the user 2026-12-20 with every
-open question's recommendation (OQ1-OQ20). The user asked on 2026-12-20
+open question's recommendation (OQ1-OQ20). After PL1a and PL1b the user
+accepted, on 2026-12-20, the nine design changes PL1 forced and the size
+choices as recommended: the base keeps its old `/boot/initrd.img`, the casper
+initrd is built at `COMPRESSLEVEL=19`, and the run-from-RAM time is measured
+again in PL10. The user asked on 2026-12-20
 for a boot that is not "ugly" and "text-y", and chose "option 2 + menu": a
 BackOtter-themed Plymouth splash on Plymouth's built-in two-step plugin, plus a
 themed GRUB menu. A quiet kernel line and a large console font come with it.
@@ -283,7 +287,8 @@ reports: `/Users/mchobbit/backotter-work/plymouth-pl1` (PL1a) and
 | casper initrd, `COMPRESSLEVEL=19` | | | about +0.46 MiB net against today's | within |
 
 The rebuilt base initrd grows from 34.0 to 41.6 MB. `COMPRESSLEVEL=19`
-costs about 15 s of build time. Which row PL3 takes is the user's call.
+costs about 15 s of build time. The user chose (2026-12-20): the old
+`/boot/initrd.img` kept (+4.06 MiB) and `COMPRESSLEVEL=19` (about +0.46 MiB).
 
 **Boot time, QEMU start to the console menu** (PL1b; means of 3 runs where
 three are given; noise about ±0.7 s; budget 1 s):
@@ -397,15 +402,18 @@ PL1b measured both, and both are over as packaged (numbers in "PL1
 results"): the squashfs +11.15 MiB, of which the packages are 4.06 MiB and
 the rebuilt `/boot/initrd.img` the rest; the casper initrd +7.36 MiB at
 mkinitramfs's default zstd -1. At `COMPRESSLEVEL=19` the initrd is about
-0.46 MiB over today's. Which way to stay within the budget is the user's
-call (still open).
+0.46 MiB over today's. The user chose (2026-12-20) to keep the old
+`/boot/initrd.img` and to build the casper initrd at `COMPRESSLEVEL=19`;
+the run-from-RAM time (+1.84 s, with the prototype's 1 s sleep) is
+measured again in PL10.
 
 **The base's `/boot/initrd.img`.** PL1b, 2026-12-20: installing plymouth
 fires the trigger, and dracut rebuilds the base's `/boot/initrd.img` (34.0 to
 41.6 MB, mode 0600). The live image boots casper's initrd, not this one, and
 nothing in the image reads it (only holt/src reads a target's `/boot`). PL3
-counts a rebuilt file in the budget, keeps the old one or deletes it, as the
-user decides (the rebuilt file is over). PL3 also
+keeps the old one (the user, 2026-12-20): it restores the pre-install
+file after the packages go in, so the trigger's rebuild never reaches the
+squashfs. PL3 also
 asserts that the base manifest gains no initramfs-tools (slim-base-layer.sh
 keeps it out on purpose) and that the overlay's `install initramfs-tools`
 (slim-base-layer.sh:429) still works with plymouth installed.

@@ -412,3 +412,433 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let t = rescue_of(&m, "rescue-only-copy-mounted", &img);
     assert!(only_copy(&vm, &t, &[]).is_empty());
 }
+
+// ---- rank 6: only_copy for closed containers and for filesystems on md
+// or LUKS (audit crypto-1; list A item 8, A27's md and LUKS exclusions) --
+
+/// What a probe of IMG finds first, as the dump writes a device's content.
+fn probed(img: &[u8]) -> Value {
+    crate::probe::probe_all(&crate::bytes::MemSource(img.to_vec()))
+        .first()
+        .unwrap_or_else(|| panic!("nothing probed"))
+        .to_json()
+}
+
+/// The `only_copy` problems of a plan of V on T (`only_copy`'s targets and
+/// --erase, with EXTRA), and whether --accept-empty DEV (when EXTRA gives
+/// it) named something the plan knows.
+fn only_copy_of(v: &Value, t: &Tree, extra: &[&str], dev: &str) -> Vec<Problem> {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a: Vec<String> = [
+        "/run/x/l.json",
+        "--map",
+        "sda=vdb",
+        "--map",
+        "sdk=vdc",
+        "--erase",
+        "/dev/vdb",
+        "--erase",
+        "/dev/vdc",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = parse_args(&a) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let p = crate::load::plan::check(&l, &o, &sys);
+    let bad = format!("--accept-empty {dev}: not");
+    assert!(
+        !p.problems.iter().any(|x| x.text.starts_with(&bad)),
+        "{:?}",
+        p.problems
+    );
+    p.problems
+        .0
+        .into_iter()
+        .filter(|x| x.code == ProblemCode::OnlyCopy)
+        .collect()
+}
+
+/// A source whose sdk1 holds IMG (a container's first bytes), dumped.
+fn container_source(name: &str, img: &[u8], crypttab: &str) -> (Tree, Value) {
+    let src = machine(name, "", "");
+    let disk = mbr_disk(img);
+    src.disk("sdk", "8:160", &disk, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &disk);
+    if !crypttab.is_empty() {
+        src.file("/etc/crypttab", crypttab);
+    }
+    let v = run(&src, true, FakeRunner::default());
+    (src, v)
+}
+
+/// A LUKS2 header of UUID, its binary header's salt all SALT (0: none, a
+/// header from before `format_id`'s probe can't be told from one).
+fn luks_salted(uuid: &str, salt: u8) -> Vec<u8> {
+    let mut img = crate::probe::luks::sample::luks2(uuid, "");
+    img[104..168].fill(salt);
+    img
+}
+
+/// An md 1.2 member's superblock (8 MiB, its data 1 MiB in), made at
+/// CREATED (a creation time).
+fn md_member(created: u64) -> Vec<u8> {
+    let mut img = crate::probe::md::sample::v1(8 * MIB, 4096, "old:9", 1, 0, 0);
+    img[4096 + 64..4096 + 72].copy_from_slice(&created.to_le_bytes());
+    img
+}
+
+const LUKS_U: &str = "5ca1ab1e-0000-4000-8000-0000000000c1";
+
+/// crypto-1: a LUKS container on sdk1 that crypttab opens `noauto` and was
+/// closed when the dump was made.  Load makes sdk1 anew with nothing on it,
+/// not even the header, so in place (its target holds the container as the
+/// dump found it) the plan refuses, `only_copy`, naming it, the container
+/// and the way on (`--accept-empty sdk1`, which the frontends' buttons
+/// pass); the note stays.  Not refused: a blank target, another
+/// container there (another UUID, or the same UUID made by another
+/// luksFormat), this session's own table there, a run whose partition stage
+/// doesn't run (`--only format` makes nothing on it either).
+#[test]
+fn crypto_1_a_closed_luks_containers_only_copy_is_not_erased() {
+    let img = luks_salted(LUKS_U, 0x5a);
+    let tab = format!("cold UUID={LUKS_U} none luks,noauto\n");
+    let (src, v) = container_source("only-copy-closed-luks", &img, &tab);
+    let c = arr(&v, &["storage", "disks"])
+        .iter()
+        .find(|d| d.get_str("name") == Some("sdk"))
+        .and_then(|d| d.at(&["partitions"]))
+        .and_then(Value::as_array)
+        .and_then(|p| p.first())
+        .and_then(|p| p.get("content"))
+        .cloned()
+        .unwrap();
+    assert_eq!(c.get_str("type"), Some("crypto_LUKS"));
+    assert!(c.get_str("format_id").is_some(), "{c:?}");
+
+    let t = rescue_of(&src, "rescue-closed-luks", &mbr_disk(&img));
+    let p = only_copy_of(&v, &t, &[], "sdk1");
+    assert_eq!(p.len(), 1, "{p:?}");
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("mount")),
+        (
+            Some("sdk1".into()),
+            Some("vdc".into()),
+            Some("crypto_LUKS".into()),
+            Some(String::new())
+        )
+    );
+    assert_eq!(
+        (f("container"), f("container_at")),
+        (Some("crypto_LUKS".into()), Some("vdc1".into()))
+    );
+    for w in [
+        &format!("sdk1: it holds a LUKS container (crypttab's cold) (UUID {LUKS_U}) that was closed when the dump was made, and it is on /dev/vdc1 right now, as the dump found it"),
+        "this is its only copy",
+        "not even the LUKS header",
+        "cryptsetup open",
+        "before restoring onto /dev/vdc",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    // The way through (a plan as before); runs that don't wipe.
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "sdk1"], "sdk1").is_empty());
+    assert!(only_copy_of(&v, &t, &["--only", "mount"], "sdk1").is_empty());
+    assert!(only_copy_of(&v, &t, &["--only", "format"], "sdk1").is_empty());
+    // Blank; another container; the same UUID by another luksFormat.
+    for (name, img) in [
+        ("rescue-closed-luks-blank", vec![0u8; 72 * MIB]),
+        (
+            "rescue-closed-luks-other",
+            mbr_disk(&luks_salted("5ca1ab1e-0000-4000-8000-0000000000c2", 0x5a)),
+        ),
+        ("rescue-closed-luks-again", mbr_disk(&luks_salted(LUKS_U, 0x5b))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty(), "{name}");
+    }
+    // This session's partition stage wrote vdc.
+    let t = rescue_of(&src, "rescue-closed-luks-recorded", &mbr_disk(&img));
+    record_tables(&v, &t);
+    assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty());
+    // The note is still there, and the plan without --erase's in-place
+    // target is the blank one's.
+    let b = planned(&v);
+    assert!(
+        b.notes.iter().any(|n| n.starts_with("sdk1: it holds a LUKS container (crypttab's cold) that was closed")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// The partition records this session's partition stage would leave on T
+/// for V's disks (`only_copy`'s mapping): load's own tables there.
+fn record_tables(v: &Value, t: &Tree) {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = parse_args(&[
+        "/run/x/l.json".to_string(),
+        "--map".into(),
+        "sda=vdb".into(),
+        "--map".into(),
+        "sdk=vdc".into(),
+    ]) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    for (path, text) in crate::load::target::prepare(&l, &o, &sys).mapping.records {
+        if path.ends_with("/vdc") {
+            t.file(&path, text);
+        }
+    }
+}
+
+/// List A item 8: sdk1 is a member of an md array that wasn't running when
+/// the dump was made (none of the dump's arrays has it).  Load makes sdk1
+/// anew with nothing on it, which the plan now says (a note), and in place
+/// (its target holds that member, made at the same time) refuses,
+/// `only_copy`.  Not refused: a member made at another time there (an
+/// earlier restore's `mdadm --create`), a blank target.
+#[test]
+fn an_unassembled_md_members_only_copy_is_not_erased() {
+    const MADE: u64 = 1_765_000_000;
+    let img = md_member(MADE);
+    let (src, v) = container_source("only-copy-closed-md", &img, "");
+    let b = planned(&v);
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("sdk1: it is a member of an md array \"old:9\"")).collect();
+    assert_eq!(said.len(), 1, "{:?}", b.notes);
+    assert!(said[0].contains("wasn't running when the dump was made") && said[0].contains("mdadm --assemble"), "{}", said[0]);
+
+    let t = rescue_of(&src, "rescue-closed-md", &mbr_disk(&img));
+    let p = only_copy_of(&v, &t, &[], "sdk1");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("type"), p[0].str_field("container_at")),
+        (Some("sdk1"), Some("linux_raid_member"), Some("vdc1"))
+    );
+    for w in [
+        "sdk1: it is a member of an md array \"old:9\"",
+        "that wasn't running when the dump was made, and it is on /dev/vdc1 right now, as the dump found it",
+        "not even the md superblock",
+        "mdadm --assemble",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "sdk1"], "sdk1").is_empty());
+    for (name, img) in [
+        ("rescue-closed-md-blank", vec![0u8; 72 * MIB]),
+        ("rescue-closed-md-again", mbr_disk(&md_member(MADE + 86_400))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "sdk1").is_empty(), "{name}");
+    }
+}
+
+/// V with a device NAME put over sdk1 (an md array, or a dm device of
+/// TARGET), holding CONTENT and mounted nowhere, sdk1 its slave.
+fn over_sdk1(v: &Value, name: &str, md: bool, target: &str, content: &Value) -> Value {
+    let mut v = v.clone();
+    let mut e = crate::json::parse(&format!(
+        r#"{{"name": "{name}", "path": "/dev/{name}", "kind": "{}", "size_bytes": 7340032, "holders": [], "slaves": ["sdk1"], "partition_table": null, "partitions": [], "mounted_at": []}}"#,
+        if md { "md" } else { "dm" }
+    ))
+    .unwrap();
+    if md {
+        e.put(
+            "md",
+            crate::json::parse(
+                r#"{"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "members": [{"device": "sdk1", "slot": "0", "state": "in_sync"}]}"#,
+            )
+            .unwrap(),
+        );
+    } else {
+        e.put(
+            "dm",
+            crate::json::parse(&format!(r#"{{"dm_name": "old", "target": "{target}"}}"#)).unwrap(),
+        );
+    }
+    e.put("content", content.clone());
+    let sect = if md { "md_arrays" } else { "dm_devices" };
+    if v.at(&["storage", sect]).and_then(Value::as_array).is_none() {
+        v.get_mut("storage").unwrap().put(sect, Vec::<Value>::new());
+    }
+    v.at_mut(&["storage", sect])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .push(e);
+    v
+}
+
+/// List A item 8, A27's md and LUKS exclusions: an ext4 mounted nowhere at
+/// dump time on an md array (md9) or in an open LUKS container (dm-9) over
+/// sdk1.  Format makes it anew, so in place, where the target holds the
+/// container under it as the dump found it, the plan refuses (`only_copy`,
+/// its `dev` the filesystem's device, with `container`, `container_at`).
+/// Not refused: that container made again by an earlier restore (an md
+/// member made at another time, a LUKS header from another luksFormat), a
+/// LUKS header the dump kept (luksHeaderRestore puts the same one back) or
+/// one from a dump that doesn't say which luksFormat made it, an LV (LVM
+/// over sdk1), a blank target, `--accept-empty DEV`.
+#[test]
+fn a27_an_unmounted_filesystem_on_md_or_luks_is_not_erased_in_place() {
+    const MADE: u64 = 1_765_000_000;
+    let fs = probed(&data_ext4(1_765_000_100, 100));
+    assert_eq!(fs.get_str("type"), Some("ext4"));
+
+    // md.
+    let md_img = md_member(MADE);
+    let (src, v0) = container_source("only-copy-on-md", &md_img, "");
+    let v = over_sdk1(&v0, "md9", true, "", &fs);
+    let b = planned(&v);
+    assert!(
+        b.coded_notes().iter().any(|n| n.code == NoteCode::NotRestored && n.text.starts_with("md9: WARNING")),
+        "{:?}",
+        b.notes
+    );
+    assert!(!b.notes.iter().any(|n| n.starts_with("sdk1: it is a member")), "{:?}", b.notes);
+    let t = rescue_of(&src, "rescue-on-md", &mbr_disk(&md_img));
+    let p = only_copy_of(&v, &t, &[], "md9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("container"), f("container_at")),
+        (
+            Some("md9".into()),
+            Some("vdc".into()),
+            Some("ext4".into()),
+            Some("linux_raid_member".into()),
+            Some("vdc1".into())
+        )
+    );
+    for w in [
+        "md9: its ext4 \"data\" is on md9, over the md array member sdk1",
+        "which is on /dev/vdc1 right now, as the dump found it",
+        "mounted nowhere when the dump was made",
+        "only copy",
+        "--accept-empty md9",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "md9"], "md9").is_empty());
+    for (name, img) in [
+        ("rescue-on-md-blank", vec![0u8; 72 * MIB]),
+        ("rescue-on-md-again", mbr_disk(&md_member(MADE + 86_400))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "md9").is_empty(), "{name}");
+    }
+
+    // LUKS.
+    let luks = luks_salted(LUKS_U, 0x5a);
+    let (src, v0) = container_source("only-copy-in-luks", &luks, "");
+    let v = over_sdk1(&v0, "dm-9", false, "crypt", &fs);
+    let t = rescue_of(&src, "rescue-in-luks", &mbr_disk(&luks));
+    let p = only_copy_of(&v, &t, &[], "dm-9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("container"), p[0].str_field("container_at")),
+        (Some("dm-9"), Some("crypto_LUKS"), Some("vdc1"))
+    );
+    assert!(
+        p[0].text.contains(&format!("dm-9: its ext4 \"data\" is on dm-9, over the LUKS container sdk1 (UUID {LUKS_U}), which is on /dev/vdc1 right now")),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "dm-9"], "dm-9").is_empty());
+    // An earlier restore's container (another luksFormat), a blank target.
+    for (name, img) in [
+        ("rescue-in-luks-blank", vec![0u8; 72 * MIB]),
+        ("rescue-in-luks-again", mbr_disk(&luks_salted(LUKS_U, 0x5b))),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy_of(&v, &t, &[], "dm-9").is_empty(), "{name}");
+    }
+    // A header the dump kept.
+    let mut kept = v.clone();
+    kept.get_mut("storage").unwrap().put(
+        "luks_headers",
+        vec![crate::json::Obj::new().set("device", "sdk1").set("file", "sdk1.luks").build()],
+    );
+    assert!(only_copy_of(&kept, &t, &[], "dm-9").is_empty());
+    // A dump that doesn't say which luksFormat made it.
+    let bare = luks_salted(LUKS_U, 0);
+    let (src0, v0) = container_source("only-copy-in-luks-bare", &bare, "");
+    let vb = over_sdk1(&v0, "dm-9", false, "crypt", &fs);
+    let t = rescue_of(&src0, "rescue-in-luks-bare", &mbr_disk(&bare));
+    assert!(only_copy_of(&vb, &t, &[], "dm-9").is_empty());
+
+    // An LV over sdk1: vgcfgrestore puts it back; the note alone.
+    let pv = crate::json::parse(
+        r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-0000aa", "label": null, "version": "LVM2 001"}"#,
+    )
+    .unwrap();
+    let mut vl = over_sdk1(&v0, "dm-9", false, "lvm", &fs);
+    for d in vl
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .filter(|d| d.get_str("name") == Some("sdk"))
+    {
+        d.at_mut(&["partitions"])
+            .and_then(Value::as_array_mut)
+            .unwrap()[0]
+            .put("content", pv.clone());
+    }
+    let t = rescue_of(&src0, "rescue-on-lv", &mbr_disk(&bare));
+    assert!(only_copy_of(&vl, &t, &[], "dm-9").is_empty());
+}
+
+/// crypto-1 on md: a LUKS container on an md array (md9 over sdk1) that
+/// was closed when the dump was made.  The partition stage zeroes the
+/// members' first 4 MiB, the array's data 1 MiB in, and with it the
+/// header: refused in place where the member is the dump's.  Its data 5
+/// MiB in, the header is left (assemble makes the array again over it):
+/// not refused.
+#[test]
+fn crypto_1_a_closed_luks_container_on_md_is_not_erased_unasked() {
+    const MADE: u64 = 1_765_000_000;
+    let md_img = md_member(MADE);
+    let (src, v0) = container_source("only-copy-closed-on-md", &md_img, "");
+    let luks = probed(&luks_salted(LUKS_U, 0x5a));
+    let at = |v: &Value, off: u64| {
+        let mut v = over_sdk1(v, "md9", true, "", &luks);
+        for d in v
+            .at_mut(&["storage", "disks"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .filter(|d| d.get_str("name") == Some("sdk"))
+        {
+            d.at_mut(&["partitions"])
+                .and_then(Value::as_array_mut)
+                .unwrap()[0]
+                .get_mut("content")
+                .unwrap()
+                .put("data_offset_bytes", off);
+        }
+        v
+    };
+    let t = rescue_of(&src, "rescue-closed-on-md", &mbr_disk(&md_img));
+    let v = at(&v0, 1 << 20);
+    let p = only_copy_of(&v, &t, &[], "md9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("type"), p[0].str_field("container"), p[0].str_field("container_at")),
+        (Some("md9"), Some("crypto_LUKS"), Some("linux_raid_member"), Some("vdc1"))
+    );
+    assert!(
+        p[0].text.contains("md9: it holds a LUKS container")
+            && p[0].text.contains("and the md array member sdk1 (UUID ")
+            && p[0].text.contains("under it is on /dev/vdc1 right now"),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy_of(&v, &t, &["--accept-empty", "md9"], "md9").is_empty());
+    assert!(only_copy_of(&at(&v0, 5 << 20), &t, &[], "md9").is_empty());
+}

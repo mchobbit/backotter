@@ -4744,6 +4744,7 @@ fn leap16_uefi_grub_through_shim() {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
     };
@@ -5852,6 +5853,7 @@ fn zfs_create_time_properties() {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
     };
@@ -6616,6 +6618,7 @@ fn vg_text() {
             zfs_stale: vec![],
             md_left_out: vec![],
             unbacked: vec![],
+            closed: vec![],
             noauto_btrfs: BTreeMap::new(),
             left_empty_paths: vec![],
         };

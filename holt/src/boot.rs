@@ -920,7 +920,10 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
 }
 
 /// /proc/cmdline split into words, with the storage-related ones picked out.
+/// The file's trailing newline is trimmed first (shell_words splits on
+/// blanks only), so neither the last word nor its value carries it.
 pub(crate) fn cmdline_json(cmdline: &str) -> Value {
+    let cmdline = cmdline.trim();
     let words = shell_words(cmdline);
     let mut picked = Obj::new();
     for w in &words {
@@ -953,7 +956,7 @@ pub(crate) fn cmdline_json(cmdline: &str) -> Value {
         }
     }
     Obj::new()
-        .set("raw", cmdline.trim())
+        .set("raw", cmdline)
         .set("words", words)
         .set("storage", picked)
         .build()
@@ -2162,6 +2165,38 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             z.at(&["storage", "root"]).and_then(Value::as_str),
             Some("ZFS=rpool/ROOT/debian")
         );
+    }
+
+    /// /proc/cmdline ends in a newline; no word, picked value or raw keeps it.
+    #[test]
+    fn cmdline_trailing_newline() {
+        for end in ["\n", "\r\n"] {
+            let c = cmdline_json(&format!(
+                "BOOT_IMAGE=/vmlinuz-linux root=UUID=abc rw resume=UUID=def resume_offset=1625636{end}"
+            ));
+            let words: Vec<&str> = c
+                .get("words")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(words.last(), Some(&"resume_offset=1625636"), "{end:?}");
+            assert!(words.iter().all(|w| !w.contains(['\n', '\r'])), "{end:?}");
+            assert_eq!(
+                c.at(&["storage", "resume_offset"]).and_then(Value::as_str),
+                Some("1625636"),
+                "{end:?}"
+            );
+            assert_eq!(
+                c.get("raw").and_then(Value::as_str),
+                Some("BOOT_IMAGE=/vmlinuz-linux root=UUID=abc rw resume=UUID=def resume_offset=1625636"),
+                "{end:?}"
+            );
+        }
+        // A bare word last: its storage value is "" (not "\n").
+        let c = cmdline_json("root=/dev/vda2 ro\n");
+        assert_eq!(c.at(&["storage", "ro"]).and_then(Value::as_str), Some(""));
     }
 
     fn pk(names: &[&str]) -> Vec<Package> {

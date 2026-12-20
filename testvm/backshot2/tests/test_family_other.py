@@ -21,8 +21,10 @@ class Families(unittest.TestCase):
     def test_hooks(self):
         for g in OTHERS:
             h = F.hooks(g, K.dump(g))
-            self.assertEqual((h.names, h.tier0, h.tier1, h.grow_only), ([TF.BUILT_GUESTS[g][0]], "plan", None, True), g)
-            self.assertTrue(h.tier1_why, g)
+            # (illumos' tiers 1 and 2 run through ht1-bsd.sh's case mode since A5's: tests/test_bs2_illumos.py.)
+            t1 = "ht1-bsd" if h.names == ["illumos"] else None
+            self.assertEqual((h.names, h.tier0, h.tier1, h.grow_only), ([TF.BUILT_GUESTS[g][0]], "plan", t1, True), g)
+            self.assertTrue(h.tier1_why or t1, g)
             self.assertIsNone(h.recipe(K.dump(g)), g)   # (no content drift until a tier 1 driver plants it)
         self.assertEqual(F.hooks("sculpt2610", K.dump("sculpt2610")).tier1, "offline")
         self.assertEqual(F.hooks("debian13", K.dump("debian13")).tier1, "ht1")

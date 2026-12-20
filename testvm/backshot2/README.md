@@ -367,6 +367,7 @@ load itself.
 | A2 every built Linux source at tiers 1 and 2 | `bs2lib/sources.py` (the source table), `bs2lib/room.py` (`scratch()`: RAM or SSD), bs2-host's queue (the SSD lane), `tests/test_bs2_sources.py`, `tests/test_bs2_placement.py` |
 | A3 ZFS, md, more than one disk (Linux) | `bs2lib/sources.py` (built since 2026-12-17: ht1.sh and `ht1-bs2.sh` take every dumped disk), `bs2lib/case.py` `touches_esp` (an ESP on md), `bs2lib/slim.py` `A3_WHOLE` |
 | A4-A6 the BSDs, illumos, Haiku, Redox (tier 0) | `bs2lib/families/` `freebsd.py`, `netbsd.py`, `openbsd.py`, `dragonfly.py`, `illumos.py`, `haiku.py`, `redox.py` and `_other.py` (what they share); tier 0 from the corpus dump (bs2-host `source_from_corpus()`); `tests/test_family_other.py`, `tests/test_bs2_tier0only.py` |
+| A5 illumos at tiers 1 and 2 (HoltTest2's four guests; tier 2 oi2610) | `ht1-bsd-bs2-illumos.sh` (ht1-bsd.sh's case mode for illumos, its `# t2-only: bs2` hooks), `bs2lib/illumos_t1.py` (tier 2's PCI slots), `tests/test_bs2_illumos.py`; docs/design/bs2-all.md "illumos at tiers 1 and 2" |
 | A6 Sculpt OS | `bs2lib/families/sculpt.py`, `bs2-offline.sh` (its preparation and tier 1), `tests/test_family_sculpt.py` |
 | A7 content recipes per filesystem | `bs2lib/content.py`, `bs2lib/families/linux.py` `choose()`, `tests/test_family_content.py` |
 | A9 the BackShot2All word | `bs2` (`BackShot2All`), `bs2lib/allrun.py` (counts, SKIPPED, report, verdict), `tests/test_bs2_all.py` |

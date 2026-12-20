@@ -222,6 +222,15 @@ def holt_bin():
     return os.environ.get("BS2_HOLT") or f"{ROOT}/bin/bko-holt"
 
 
+def holt_for(source):
+    """The bko-holt a case of SOURCE runs, for its HT_HOLT: holt_bin() (Linux's), or None for
+    a source of another platform (sources.platform(): Haiku's, through ht1-bsd.sh's case
+    mode), whose bko-holt ht1-bsd.sh picks itself: HT_HOLT_BIN's PLAT/bko-holt, else the
+    promoted holt-bin's, vouched for by its SHA256SUMS (ht1-lib.sh ht_holt_pick)."""
+    from bs2lib import sources as SRCS
+    return holt_bin() if SRCS.platform(source) == "linux" else None
+
+
 # A day: bin/'s bko-holt older than the host's promoted holt-bin by more is said (old_holt()).
 OLD_HOLT_S = 86400
 
@@ -404,6 +413,10 @@ def cmd_source(a):
     if src in SRCS.tier0_only():
         print(source_from_corpus(src, d))
         return
+    if SRCS.no_prep(src):
+        # (ht1-bsd.sh's case mode boots and backs up each case's own source: nothing to prepare.)
+        print(source_from_corpus(src, d, gen=generation(src)))
+        return
     with open(f"{d}/.prep.lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)   # (one preparation of a source at a time; the second finds it ready)
         gen = generation(src)
@@ -443,20 +456,23 @@ def cmd_source(a):
         print(f"{src}: {note}{', ' + tnote if tnote else ''}, at {gen[:16]}{pruned_words(pruned)}")
 
 
-def source_from_corpus(src, d, corpus=None):
+def source_from_corpus(src, d, corpus=None, gen=None):
     """A tier-0-only source (bs2lib/sources.py "tier0": no tier 1 driver in BackShot2 yet) made
     ready from its corpus dump: D/src.json its copy and D/gen its corpus generation
     (sources.corpus_gen()); no boot, no preparation, no tools (its family's tier 0 is "plan").
-    Its words."""
+    With GEN (a sources.no_prep() source: Haiku's), D/gen is GEN, its guest's generation (what
+    its tier 1 cases boot), and the copy is made again whenever the corpus dump differs from it
+    too.  Its words."""
     from bs2lib import sources as SRCS
     corpus = corpus or SRCS.CORPUS
-    gen = SRCS.corpus_gen(src, corpus)
-    if gen is None:
+    t1 = gen is not None
+    gen = gen if t1 else SRCS.corpus_gen(src, corpus)
+    if gen is None or (t1 and SRCS.corpus_gen(src, corpus) is None):
         die(f"{src}: no corpus dump {corpus}/{src}/src.json")
-    if source_ready(src) == gen:
-        return f"{src}: ready (its corpus dump), at {gen}"
     with open(f"{corpus}/{src}/src.json") as f:
         text = f.read()
+    if source_ready(src) == gen and (not t1 or _read(f"{d}/src.json") == text):
+        return f"{src}: ready (its corpus dump), at {gen}"
     json.loads(text)
     with open(f"{d}/src.json.part", "w") as f:
         f.write(text)
@@ -464,7 +480,18 @@ def source_from_corpus(src, d, corpus=None):
     with open(f"{d}/gen.part", "w") as f:
         f.write(gen + "\n")
     os.replace(f"{d}/gen.part", f"{d}/gen")
+    if t1:
+        return f"{src}: its corpus dump, no preparation (ht1-bsd.sh's case mode boots and backs up each case's source), at {gen}"
     return f"{src}: its corpus dump, tier 0 only (no tier 1 driver yet), at {gen}"
+
+
+def _read(path):
+    """PATH's text, or None."""
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 # ---- the tools: a copy of the source's root for tier 0's dry runs (bs2lib/tier0.py) -----
@@ -1056,10 +1083,21 @@ def tier0_cases(source, gen, dump, cases, run, keep_passes=0):
     return results
 
 
-def bins():
+def bins(source=None):
+    """The binaries a row is keyed to, by their sha256: bs2's Linux bko-holt, bs2_plan and
+    rustic-bko; for a SOURCE of another platform (sources.platform(): Haiku's), also the
+    PLAT/bko-holt and PLAT/rustic-bko its case runs (ht1-bsd.sh's picks: HT_HOLT_BIN's or
+    holt-bin's, HT_BKO_BIN's or bko-bin's; ht1-lib.sh ht_holt_pick, ht_rustic_take)."""
+    from bs2lib import sources as SRCS
     out = {}
+    more = ()
+    plat = SRCS.platform(source) if source else "linux"
+    if plat != "linux":
+        hb = os.environ.get("HT_HOLT_BIN") or f"{WORK}/holt-bin"
+        bb = os.environ.get("HT_BKO_BIN") or f"{WORK}/bko-bin"
+        more = ((f"{plat}/bko-holt", f"{hb}/{plat}/bko-holt"), (f"{plat}/rustic-bko", f"{bb}/{plat}/rustic-bko"))
     for name, p in (("linux/bko-holt", holt_bin()), ("bs2_plan", os.environ.get("BS2_PLANNER") or f"{ROOT}/bin/bs2_plan"),
-                    ("linux/rustic-bko", f"{WORK}/bko-bin/linux/rustic-bko")):
+                    ("linux/rustic-bko", f"{WORK}/bko-bin/linux/rustic-bko")) + more:
         try:
             with open(p, "rb") as f:
                 out[name] = "sha256:" + hashlib.sha256(f.read()).hexdigest()
@@ -1286,7 +1324,7 @@ def cmd_tier1(a):
     slim_own_boot(src, a.tier, a.run)
     repo_room_env(a.case, c, src, dump, a.tier, scratch)
     port = port_claim(a)   # (held until this exits: the case's every boot, and its retry, on it)
-    rc = T1.run(c, name, src, gen, dump, a.tier, a.run, port.port, HERE, TESTVM, ROOT, holt_bin(), bins(), scratch=scratch)
+    rc = T1.run(c, name, src, gen, dump, a.tier, a.run, port.port, HERE, TESTVM, ROOT, holt_for(src), bins(src), scratch=scratch)
     sys.exit(rc)
 
 

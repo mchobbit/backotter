@@ -14,6 +14,8 @@ from bs2lib import dumpx, room as RM, sources as S
 # The Linux sources with ZFS, md or more than one disk (docs/design/bs2-all.md "Sources").
 A3 = ["cachyos-zfs", "chimera-zfs", "debian13-zfs", "debian13-stack", "fedora44-raid", "proxmox9", "proxmox9-mirror",
       "rocky10-raid5", "ubuntu26-raid", "ubuntu26-zfs", "ubuntu26-zfsmirror"]
+# The illumos sources built through ht1-bsd.sh (2026-12-20; ZFS roots): test_bs2_illumos.py.
+ILLUMOS_BUILT = ["oi2610", "oi2610-bios", "omnios60", "omnios60-mirror"]
 
 
 class Table(unittest.TestCase):
@@ -40,7 +42,7 @@ class Table(unittest.TestCase):
 
     def test_non_linux_run_tier_0_only(self):
         for g, piece in TF.PLANNED_GUESTS.items():
-            if g in K.guests():
+            if g in K.guests() and not S.no_prep(g):   # (Haiku's: built, test_bs2_haiku.py)
                 c = S.classify(g)
                 self.assertEqual((c.status, c.piece), (S.TIER0, piece), g)
                 self.assertTrue(c.tier0 and not c.built, g)
@@ -96,7 +98,7 @@ class Table(unittest.TestCase):
             if g not in S.ALPINE_SOURCES:
                 d = S.dump(g)
                 self.assertEqual(S.multi(d) is None, len(dumpx.disks(d)) == 1 and g not in A3 + ["guix15-zfs", "truenas25",
-                                 "ubuntu24", "void-zbm", "void-zbm-enc", "proxmox9"], g)
+                                 "ubuntu24", "void-zbm", "void-zbm-enc", "proxmox9"] + ILLUMOS_BUILT, g)
         self.assertGreaterEqual(len(b), 45)
         self.assertEqual(set(S.others()) & set(S.ALPINE_SOURCES + S.GUIX_SOURCES), set())
         self.assertEqual(list(S.others()), sorted(S.others()))

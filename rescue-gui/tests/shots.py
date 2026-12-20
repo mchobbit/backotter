@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
-from PySide6.QtCore import Qt  # noqa: E402
+from harness import Qt  # noqa: E402
 
 SIZES = ((1024, 768), (800, 600), (1920, 1080))
 
@@ -112,6 +112,9 @@ def main(argv):
     print("%d scenes, %d shots in %s" % (len(rows), sum(len(c) for _, c in rows), out))
     if harness.QML_WARNINGS:
         print("QML warnings:\n  " + "\n  ".join(sorted(set(harness.QML_WARNINGS))), file=sys.stderr)
+        return 1
+    if harness.SLOT_ERRORS:
+        print("exceptions in slots:\n  " + "\n  ".join(harness.SLOT_ERRORS), file=sys.stderr)
         return 1
     return 0
 

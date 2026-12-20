@@ -13,9 +13,10 @@
 # cargo target and the tests' files to /mnt/bko-ram/rescue-gui-flow-$TAG
 # under cmp-run.sh --reserve as the host's user, deleted at the end.  The
 # venv (~/backotter-work/rescue-gui-venv) must exist: README.md says how.
-# Screenshots (and, on a failure, check.log) land in
-# ~/backotter-work/rescue-gui-shots/flow/ here, replaced each run.  Exit:
-# the tests' status.
+# BKO_QT_BINDING=pyqt6 runs the GUI under PyQt6 instead (check.sh: its
+# venv rescue-gui-venv-pyqt6).  Screenshots (and, on a failure, check.log)
+# land in ~/backotter-work/rescue-gui-shots/flow/ here (flow-pyqt6/ for
+# PyQt6), replaced each run.  Exit: the tests' status.
 set -eu
 top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
@@ -25,8 +26,11 @@ host=${1:-}
 [ $# -gt 0 ] || set -- real
 tag=$(date +%Y%m%d-%H%M%S)
 ram=/mnt/bko-ram/rescue-gui-flow-$tag
-shots=$HOME/backotter-work/rescue-gui-shots/flow
-echo "flow-test: $host, $ram"
+binding=${BKO_QT_BINDING:-pyside6}
+case $binding in pyside6) shots=flow ;; pyqt6) shots=flow-pyqt6 ;;
+    *) echo "flow-test: BKO_QT_BINDING=$binding: pyside6 or pyqt6" >&2; exit 2 ;; esac
+shots=$HOME/backotter-work/rescue-gui-shots/$shots
+echo "flow-test: $host, $ram, $binding"
 # The RAM dir goes whatever happens (a Ctrl-C, an rsync failing under -e);
 # the screenshots and a failure's log are fetched before it.
 trap 'ssh "$host" "rm -rf $ram" || true' EXIT
@@ -41,10 +45,11 @@ ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:flow-$tag ./cmp-run.sh -
     mkdir -p $ram
     (cd ~/backotter-work/rescue-gui-wt/rescue && cargo build --locked --offline) > $ram/build.log 2>&1 || {
         tail -40 $ram/build.log; exit 1; }
-    WORK=$ram BKO_RESCUE=$ram/target/debug/bko-rescue BKO_RESCUE_GUI_SHOTS=$ram/flow-shots \
+    WORK=$ram BKO_QT_BINDING=$binding BKO_RESCUE=$ram/target/debug/bko-rescue BKO_RESCUE_GUI_SHOTS=$ram/flow-shots \
         ~/backotter-work/rescue-gui-wt/rescue-gui/check.sh $* > $ram/check.log 2>&1 || {
         grep -v \"^[<>] \" $ram/check.log | tail -60; exit 1; }
-    grep -v \"^[<>] \" $ram/check.log | tail -12
+    grep \"^== binding\" $ram/check.log
+    grep -v \"^[<>] \" $ram/check.log | grep -v \"^== binding\" | tail -12
 '" || rc=$?
 mkdir -p "$shots"
 rm -rf "${shots:?}"/*

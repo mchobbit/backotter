@@ -386,8 +386,8 @@ file; controls shown as `?`), and offers:
 - **Text console**: the GUI exits 21.
 
 The launcher (RT13) acts on 20 and 21; the GUI itself runs no system
-command.  It exits 1 on its own failure (QML that won't load, PySide6
-missing) and 0 when its window is closed in development.
+command.  It exits 1 on its own failure (QML that won't load, no Qt
+binding) and 0 when its window is closed in development.
 
 **Quitting.**  The GUI sends `quit`, closes bko-rescue's stdin, waits 10 s,
 then sends SIGTERM to its child's pid (and only that pid), and SIGKILL 50 s
@@ -498,6 +498,7 @@ Tests, all `cargo test`, no crates:
 rescue-gui/
   README.md            what it is, how to run and test it
   requirements.txt     PySide6-Essentials, pinned with its hashes
+  requirements-pyqt6.txt  PyQt6 instead, pinned, for check.sh's second binding
   check.sh             every test below, on a farm host
   flow-test.sh         from the Mac: bko-rescue built on a farm host, then check.sh's steps there
   bko_rescue_gui/
@@ -506,6 +507,7 @@ rescue-gui/
     protocol.py        framing, hello, decode and encode, caps, redaction (no Qt)
     child.py           bko-rescue as a QProcess: start, restart, stderr ring, quit
     bridge.py          the QObject QML sees: the dialog, answer(), press(), moved()
+    qtcompat.py        the Qt binding, PySide6 or PyQt6: every Qt name comes from here
     qml/
       qmldir  Main.qml  Theme.qml (singleton)  Frame.qml  ButtonRow.qml
       BkoButton.qml  BkoField.qml  ListBox.qml  PText.qml (a Text, PlainText)
@@ -517,11 +519,27 @@ rescue-gui/
       ShellNotice.qml  Working.qml  Fatal.qml
   tests/
     test_protocol.py   test_dialogs.py   test_real_rescue.py   shots.py
-    fake_rescue.py     harness.py        samples.jsonl
+    fake_rescue.py     harness.py        samples.jsonl         shotdiff.py
 ```
 
-- Python 3.11 or newer, stdlib only besides PySide6.  `protocol.py` has
-  no Qt, so its tests run anywhere.
+- Python 3.11 or newer, stdlib only besides a Qt binding.  `protocol.py`
+  has no Qt, so its tests run anywhere.
+- **The Qt binding** (2026-12-20, Approach A of the BSD port study):
+  PySide6 or PyQt6, through `qtcompat.py` only; a test fails if any
+  other file imports either.  `BKO_QT_BINDING=pyside6|pyqt6` forces one;
+  otherwise PySide6 if it imports, else PyQt6.  The Linux stick and
+  FreeBSD use PySide6; OpenBSD and NetBSD package only PyQt6.
+  `qtcompat` exports PySide6's names (Signal, Slot, Property for PyQt6's
+  pyqtSignal, pyqtSlot, pyqtProperty) and smooths what differs: an
+  exception in a slot is printed and the loop goes on in both (PyQt6
+  aborts under Python's own `sys.excepthook`; `uniform_exceptions()`,
+  which main.py calls, installs one that prints); `image_bytes()` reads a
+  QImage under both (PyQt6's `constBits()` has no size); QTest loads on
+  first use.  QQuickItem has no `boundingRect()` in PyQt6, so code uses
+  `width()` and `height()`.  Scoped enums, `exec()`, QProcess's
+  QByteArray, a QJSValue for a JS object passed as `"QVariant"` and
+  dicts or lists returned through `"QVariant"` properties behave the same.
+  `--debug` prints the binding and Qt versions first.
 - `main.py`: `bko-rescue-gui [--rescue PATH] [--size WxH] [--debug] [--
   ARGS]`, ARGS passed to bko-rescue after `--ui=pipe`.  It sets
   `QT_QUICK_BACKEND=software` when unset, and uses QtQuick.Controls'
@@ -598,8 +616,9 @@ never with system Python packages:
 - Copy: rsync the worktree (no `target/`, no venvs) to
   `~/backotter-work/rescue-gui-wt` on the host.
 - Venv: `~/backotter-work/rescue-gui-venv`, made with `python3 -m venv`,
-  then `pip install --require-hashes -r rescue-gui/requirements.txt`.
-  Kept between runs; a row in `testvm/janitor-rules.tsv` covers it.  The
+  then `pip install --require-hashes -r rescue-gui/requirements.txt`; for
+  PyQt6, `rescue-gui-venv-pyqt6` from `requirements-pyqt6.txt`.
+  Kept between runs; rows in `testvm/janitor-rules.tsv` cover them.  The
   wheel needs a few system libraries (EGL, xkbcommon, fontconfig);
   `check.sh` names any missing, and installing one on a farm host is the
   user's OK (`apt-get install -y`).
@@ -608,7 +627,12 @@ never with system Python packages:
   bko-rescue's own tests do.
 - Headless: `QT_QPA_PLATFORM=offscreen`, `QT_QUICK_BACKEND=software`.
 
-`rescue-gui/check.sh` runs, in order, all with stdlib `unittest`:
+`rescue-gui/check.sh` runs, in order, all with stdlib `unittest`, under
+one binding (`BKO_QT_BINDING`, default pyside6; `VENV` defaults to that
+binding's venv), its first line the binding, the Qt and the Python it
+used.  Both bindings pass every step; `tests/shotdiff.py A B` compares
+two runs' shots pixel by pixel (PySide6 and PyQt6 give identical PNGs on
+one host).  An exception in a slot fails the step under both.
 
 1. **Protocol** (`test_protocol.py`, no Qt): every line of
    `rescue/tests/pipe-samples.jsonl` decodes; answers encode to the
@@ -627,7 +651,9 @@ never with system Python packages:
    shows the fatal screen and Restart starts a new one, at once or once a
    stopping child has ended; Reboot (`b` or a click) only asks, and only
    its confirm calls the hook, Cancel and Esc going back; a password
-   field is empty after OK, and a paste past 1024 bytes is cut there.
+   field is empty after OK, and a paste past 1024 bytes is cut there;
+   `main()` in its own process exits 20, 21 and 0 for Reboot, Text
+   console and a closed window, its child having had `quit`.
 3. **Screenshots** (`shots.py`): each sample at 1024x768, 800x600 and
    1920x1080, as PNGs with an `index.html`, from the fake peer only (a
    real run's Words would be in them, so main.py has no such option).

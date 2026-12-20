@@ -5,10 +5,8 @@ property: `answer()` encodes and writes it at once.
 `view` is what Main.qml shows: starting, dialog, shell, fatal.
 """
 
-from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
-from PySide6.QtQml import QJSValue
-
 from . import protocol
+from .qtcompat import Property, QJSValue, QObject, QTimer, Signal, Slot
 
 WORKING_AFTER_MS = 400
 

@@ -223,7 +223,7 @@ class Gui(unittest.TestCase):
 
     def test_flow(self):
         import harness
-        from PySide6.QtCore import Qt, QTimer
+        from harness import Qt, QTimer
         K = Qt.Key
 
         run = Run("gui")
@@ -386,6 +386,7 @@ class Gui(unittest.TestCase):
         check_after(self, run, stderr, logged + json.dumps(b.sent))
         _index(shots, shot)
         self.assertEqual(harness.QML_WARNINGS, [], "QML warnings")
+        self.assertEqual(harness.SLOT_ERRORS, [], "exceptions in slots")
 
 
 class Tee:

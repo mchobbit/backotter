@@ -107,6 +107,7 @@
 /bkoscratch/bko-audit/cache/target	cache	days=14	delete	-	*	cargo build output
 /bkoscratch/bko-audit/cache/gocache	cache	days=14	delete	-	*	go build cache
 {HOME}/backotter-work/rescue-gui-venv	cache	days=30	delete	-	*	bko-rescue-gui's PySide6 venv (docs/design/ui.md, "Development and tests"); rescue-gui/check.sh says how to make it again from rescue-gui/requirements.txt
+{HOME}/backotter-work/rescue-gui-venv-pyqt6	cache	days=30	delete	-	*	bko-rescue-gui's PyQt6 venv, check.sh's second binding (docs/design/ui.md, "Development and tests"); rescue-gui/check.sh says how to make it again from rescue-gui/requirements-pyqt6.txt
 {HOME}/backotter-work/rescue-gui-wt	cache	days=30	delete	-	*	bko-rescue-gui's copy of the worktree on a host (rescue-gui/flow-test.sh rsyncs it again each run)
 /bkoscratch/bko-audit/cache/*	infra	-	keep	-	*	downloads (cargo-home, gomod)
 /bkoscratch/bko-audit/src	infra	-	keep	-

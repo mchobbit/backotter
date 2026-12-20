@@ -707,16 +707,18 @@ impl Layout {
 
     /// Whether dracut's `install_items` key file opened the container
     /// whose LUKS UUID is UUID when the dump tried it
-    /// (`boot.initramfs.dracut_key.opens`, `cryptsetup open
-    /// --test-passphrase --key-file`): None where it wasn't tried (a dump
+    /// (`boot.initramfs.dracut_key.opens`, cryptsetup's read-only test,
+    /// `crate::lukskeys::test_key`): None where it wasn't tried (a dump
     /// older than the field, one made without root or cryptsetup, or a
-    /// container whose device the dump didn't find).
-    pub fn dracut_key_opens(&self, uuid: &str) -> Option<bool> {
+    /// container whose device the dump didn't find); Some(None) where it
+    /// was and the answer isn't known (null: the dump's warnings say why,
+    /// or a value that isn't true or false).
+    pub fn dracut_key_opens(&self, uuid: &str) -> Option<Option<bool>> {
         match self.v.at(&["boot", "initramfs", "dracut_key", "opens"])? {
             Value::Obj(o) => o
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(uuid))
-                .and_then(|(_, v)| v.as_bool()),
+                .map(|(_, v)| v.as_bool()),
             _ => None,
         }
     }

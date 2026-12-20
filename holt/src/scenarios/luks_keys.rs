@@ -971,6 +971,20 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         let want = format!("{n}: the boot entries name more than one container under / (cryptdevice=UUID={uuid2}:cryptboot, cryptdevice=UUID={uuid}:cryptdata), and mkinitcpio's encrypt hook opens one: no keyslot of its key file /crypto_keyfile.bin (FILES=) is added");
         assert!(notes.contains(&want), "{want}\n{notes:?}");
     }
+    // The same two containers, cryptdata's record naming another file
+    // first and the hook's after it (the hook's note, not an `Add`): the
+    // record's first file gets its slot, as it always has; the hook's file
+    // isn't preferred (only dracut's `install_items` file is,
+    // `Builder::untabbed_key`).
+    let mut first = w.clone();
+    first
+        .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+        .unwrap()
+        .put("key_files", crate::json::parse(r#"[{"key_file":"/boot/k.bin","slot":2},{"key_file":"/crypto_keyfile.bin","slot":1}]"#).unwrap());
+    let (_, _, _, bt, notes) = plan(&first, &[]);
+    assert!(bt.contains(&format!("--key-file={tmp} --key-slot=2 /dev/vdb3 /mnt/bko-target/boot/k.bin;")), "{bt}");
+    assert!(!bt.contains("/mnt/bko-target/crypto_keyfile.bin;"), "{bt}");
+    assert!(notes.iter().any(|n| n.starts_with("cryptdata: the dump found /crypto_keyfile.bin opening it too")), "{notes:?}");
     // LUKS2 (pearOS makes LUKS1; a LUKS2 container the hook opens is the
     // same): the sample header's one keyslot is systemd-tpm2's token's, so
     // no keyslot a passphrase or key file opens besides: a note, nothing

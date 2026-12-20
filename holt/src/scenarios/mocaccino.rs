@@ -174,20 +174,27 @@ fn luet_cmd(t: &Tree) -> String {
 }
 
 /// luet's listing (of its database's copy), and the key file opening the
-/// LUKS1 root (vda2), as `cryptsetup open --test-passphrase` says: to
-/// `dracut_key`'s test, and to `crate::lukskeys`' (`content.key_files`,
-/// Linux Lite's), whose `--verbose` names slot 1, as the rehearsal's
-/// header has it.
+/// LUKS1 root (vda2), as `cryptsetup open --test-passphrase --verbose`
+/// says: slot 1, as the rehearsal's header has it.  The dump's one test of
+/// the key file there (`crate::lukskeys::test_key`): its record
+/// (`content.key_files`, Linux Lite's) and `dracut_key.opens` both read it.
 fn runner(t: &Tree) -> FakeRunner {
     FakeRunner::default()
         .with(&luet_cmd(t), LUET)
-        .with(&test_key(t, "/dev/vda2"), "")
         .with(KEY_FILES_TEST, "Key slot 1 unlocked.\nCommand successful.\n")
 }
 
-/// `crate::lukskeys`' read-only test of /crypto_keyfile.bin on the root's
-/// LUKS1 device.
+/// `crate::lukskeys::test_key`'s read-only test of `/crypto_keyfile.bin` on
+/// the root's LUKS1 device.
 const KEY_FILES_TEST: &str = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda2";
+
+/// The same test on the second container's device (vda3).
+const KEY_FILES_TEST_TWO: &str = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda3";
+
+/// The cryptsetup commands a dump ran, from CALLS.
+fn cryptsetup_calls(calls: &std::rc::Rc<std::cell::RefCell<Vec<String>>>) -> Vec<String> {
+    calls.borrow().iter().filter(|c| c.starts_with("cryptsetup ")).cloned().collect()
+}
 
 /// The path of the root's LUKS content (vda2's) in a dump.
 const LUKS_CONTENT: [&str; 6] = ["storage", "disks", "0", "partitions", "1", "content"];
@@ -197,12 +204,6 @@ const LUKS_CONTENT: [&str; 6] = ["storage", "disks", "0", "partitions", "1", "co
 /// keyslot.
 fn without_key_files(v: &Value) -> Value {
     without_in(v, &LUKS_CONTENT, "key_files")
-}
-
-/// The dump's `cryptsetup open --test-passphrase` of `/crypto_keyfile.bin`
-/// on DEV.
-fn test_key(t: &Tree, dev: &str) -> String {
-    format!("cryptsetup open --test-passphrase --key-file {} {dev}", t.p("/crypto_keyfile.bin").display())
 }
 
 /// The plan of dump V, vda going to vdb, with EXTRA arguments.
@@ -518,7 +519,7 @@ fn mocaccino_key_slot_and_image_cases() {
     // The key file didn't open the container when the dump tried it (two
     // keyslots in the header all the same): nothing added, a note.
     let t = mocaccino(true);
-    let r = FakeRunner::default().with(&luet_cmd(&t), LUET);
+    let r = FakeRunner::default().with(&luet_cmd(&t), LUET).exits(KEY_FILES_TEST, 2);
     let no = run(&t, true, r);
     assert_eq!(no.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":false}}"#)));
     assert_eq!(no.at(&["storage", "disks", "0", "partitions", "1", "content", "keyslots_active"]).and_then(Value::as_u64), Some(2));
@@ -653,11 +654,19 @@ fn mocaccino_dracut_conf_cases() {
 #[test]
 fn mocaccino_two_containers() {
     let t = mocaccino_with(true, true);
-    let both = runner(&t).with(&test_key(&t, "/dev/vda3"), "");
+    let both = runner(&t).with(KEY_FILES_TEST_TWO, "Key slot 1 unlocked.\nCommand successful.\n");
+    let calls = both.calls.clone();
     let v = run(&t, true, both);
     let k = v.at(&["boot", "initramfs", "dracut_key"]).unwrap();
     assert_eq!(k.get("luks_uuid").map(Value::compact), Some(format!(r#"["{LUKS}","{TWO}"]"#)));
     assert_eq!(k.get("opens").map(Value::compact), Some(format!(r#"{{"{LUKS}":true,"{TWO}":true}}"#)));
+    // One test of the key file on each device, which the record and
+    // `opens` share.
+    assert_eq!(cryptsetup_calls(&calls), [KEY_FILES_TEST, KEY_FILES_TEST_TWO]);
+    // The mixed case below: TWO's (vda3) record left out, as in a dump
+    // whose `opens` came from a test of its own (os/mocaccino's before
+    // 2026-12-20, when the record's test of vda3 had no answer).
+    let v = without_in(&v, &["storage", "disks", "0", "partitions", "2", "content"], "key_files");
     let under_root = |v: &Value| {
         let mut w = v.clone();
         let root = w
@@ -686,8 +695,7 @@ fn mocaccino_two_containers() {
     }
     // The mixed case: the root's container (vdb2) has Linux Lite's record
     // too (`content.key_files`: slot 1 at 1000000 iterations), TWO's
-    // (vdb3) only `dracut_key` (the record's test of vda3 had no answer, a
-    // warning).  vdb2: the temporary key in slot 7, the passphrase in 0 at
+    // (vdb3) only `dracut_key`.  vdb2: the temporary key in slot 7, the passphrase in 0 at
     // slot 0's cost, the key file back in slot 1 at its iterations.
     // vdb3: no slot named (luksFormat's own for the temporary key), the
     // passphrase at the source's slot 0 cost, and the key file in the
@@ -711,9 +719,10 @@ fn mocaccino_two_containers() {
     );
     assert!(bt.contains(&format!("then cryptsetup luksAddKey --key-file={tmp2} /dev/vdb3 {r}; else cryptsetup luksAddKey /dev/vdb3 {r}; fi")), "{bt}");
     assert!(!b.notes.iter().any(|n| n.contains("more than one container")), "{:?}", b.notes);
-    // The key file opens the root's container only: TWO gets a note.
+    // The key file opens the root's container only (vda3's test exits
+    // 2): TWO gets a note.
     let t = mocaccino_with(true, true);
-    let v = run(&t, true, runner(&t));
+    let v = run(&t, true, runner(&t).exits(KEY_FILES_TEST_TWO, 2));
     assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":true,"{TWO}":false}}"#)));
     let b = plan(&under_root(&v), &[]);
     let bt = plan_text_of(b.stage(Stage::Boot));
@@ -936,10 +945,13 @@ fn mocaccino_rd_luks_key_file_gets_its_slot() {
         .file("/etc/default/grub.d/key.cfg", format!("GRUB_CMDLINE_LINUX=\"rd.luks.key={kf}\"\n"));
     let slot2: Vec<u8> = 0x00ac_71f3u32.to_be_bytes().into_iter().chain(2_000_000u32.to_be_bytes()).collect();
     patch_root(&t, 208 + 48 * 2, &slot2);
-    let r = runner(&t)
-        .with(&format!("cryptsetup open --test-passphrase --key-file {} /dev/vda2", t.p(kf).display()), "")
-        .with(&format!("cryptsetup open --test-passphrase --verbose --key-file={kf} /dev/vda2"), "Key slot 2 unlocked.\nCommand successful.\n");
+    let kf_test = format!("cryptsetup open --test-passphrase --verbose --key-file={kf} /dev/vda2");
+    let r = runner(&t).with(&kf_test, "Key slot 2 unlocked.\nCommand successful.\n");
+    let calls = r.calls.clone();
     let v = run(&t, true, r);
+    // One test per key file on the device: `opens` is the record's answer
+    // for dracut's file, never a run of its own.
+    assert_eq!(cryptsetup_calls(&calls), [KEY_FILES_TEST.to_string(), kf_test]);
     assert_eq!(
         v.at(&["boot", "initramfs", "dracut_key"]).map(Value::compact),
         Some(format!(r#"{{"file":"{kf}","present":true,"luks_uuid":["{LUKS}"],"opens":{{"{LUKS}":true}}}}"#))
@@ -970,31 +982,83 @@ fn mocaccino_rd_luks_key_file_gets_its_slot() {
 
 /// A LUKS2 root with a token (systemd-tpm2's, holding key slot 0) that
 /// opens it by itself: neither the record nor `dracut_key.opens` takes
-/// that for the key file's.  The plain test (which said true before) isn't
-/// run; `opens` leaves the container out, `content.key_files` has nothing,
-/// and the plan adds no keyslot of the key file (a note says why).
+/// that for the key file's.  The dump's one test (`--disable-external-tokens`)
+/// opens the token's slot: unknown, a warning says why, `opens` gives the
+/// container null (tried, the answer unknown), `content.key_files` has
+/// nothing, and the plan adds no keyslot of the key file, its note saying
+/// the dump tried and the answer isn't known.
 #[test]
 fn mocaccino_token_is_no_evidence() {
     let m = mapper();
     let t = mocaccino(true);
     patch_root(&t, 0, &crate::probe::luks::sample::luks2(LUKS, ""));
-    let key = t.p("/crypto_keyfile.bin").display().to_string();
-    let guarded = format!("cryptsetup open --test-passphrase --verbose --disable-external-tokens --key-file {key} /dev/vda2");
     let rec = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin --disable-external-tokens /dev/vda2";
-    let r = runner(&t).with(&guarded, "Key slot 0 unlocked.\nCommand successful.\n").with(rec, "Key slot 0 unlocked.\nCommand successful.\n");
+    let r = runner(&t).with(rec, "Key slot 0 unlocked.\nCommand successful.\n");
     let calls = r.calls.clone();
     let v = run(&t, true, r);
     let luks = v.at(&LUKS_CONTENT).unwrap();
     assert_eq!(s(luks, &["version"]), "2");
     assert!(luks.get("key_files").is_none(), "{}", luks.compact());
-    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact).as_deref(), Some("{}"));
-    let c = calls.borrow().clone();
-    assert!(!c.contains(&test_key(&t, "/dev/vda2")), "{c:?}");
-    assert!(c.contains(&guarded) && c.iter().any(|x| x == rec), "{c:?}");
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":null}}"#)));
+    assert_eq!(cryptsetup_calls(&calls), [rec]);
     assert!(arr(&v, &["warnings"]).iter().any(|w| w.as_str().is_some_and(|w| w.contains("opened key slot 0, which a token holds"))), "{:?}", v.get("warnings"));
     let b = plan(&v, &[]);
     let all: String = b.stages.iter().map(|(_, c)| plan_text_of(c)).collect();
     assert!(!all.lines().any(|l| !l.starts_with('#') && l.contains("luksAddKey") && l.contains("crypto_keyfile.bin")), "{all}");
-    let want = format!("{m}: dracut's install_items carries /crypto_keyfile.bin, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none");
-    assert!(b.notes.contains(&want), "{:?}", b.notes);
+    assert!(b.notes.contains(&unknown_note(&m)), "{:?}", b.notes);
+}
+
+/// The plan's note on M's container where the dump tried dracut's key file
+/// and the answer isn't known (`dracut_key.opens` null).
+fn unknown_note(m: &str) -> String {
+    format!("{m}: dracut's install_items carries /crypto_keyfile.bin, and the dump tried whether it opens the source's container (cryptsetup open --test-passphrase), but the answer isn't known (the dump's warnings say why): no keyslot of it is added, as the source may have had none")
+}
+
+/// `MocaccinoOS`'s LUKS1 root where the dump's test of the key file fails
+/// other than with exit 2 (exit 1: no memory, say) or doesn't finish:
+/// unknown, never false and never true.  `opens` gives null, the record
+/// has nothing, a warning says why, and the plan adds no keyslot of the
+/// key file: its note says the dump tried and the answer isn't known, not
+/// that it didn't try.  A record that names the key file (a dump's own
+/// that disagrees, damaged) doesn't stand in for `opens`' answer: no
+/// keyslot by the record's keyslot count either.
+#[test]
+fn mocaccino_unknown_is_no_keyslot() {
+    let m = mapper();
+    let t = mocaccino(true);
+    let good = run(&t, true, runner(&t));
+    for (r, why) in [
+        (FakeRunner::default().with(&luet_cmd(&t), LUET).exits(KEY_FILES_TEST, 1), "failed (exit 1)"),
+        (FakeRunner::default().with(&luet_cmd(&t), LUET), "didn't finish"),
+    ] {
+        let calls = r.calls.clone();
+        let v = run(&t, true, r);
+        assert_eq!(cryptsetup_calls(&calls), [KEY_FILES_TEST], "{why}");
+        assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":null}}"#)), "{why}");
+        assert!(v.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).is_none(), "{why}");
+        let warn = format!("/dev/vda2: cryptsetup's read-only test of the key file /crypto_keyfile.bin {why}: whether it is a key of the container isn't known, and a restore gives it no key slot");
+        assert!(arr(&v, &["warnings"]).iter().any(|w| w.as_str() == Some(warn.as_str())), "{why}: {:?}", v.get("warnings"));
+        let b = plan(&v, &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+        assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{why}: {asm}{bt}");
+        assert!(b.notes.contains(&unknown_note(&m)), "{why}: {:?}", b.notes);
+        assert!(!b.notes.iter().any(|n| n.contains("didn't try")), "{why}: {:?}", b.notes);
+        // A record naming the key file beside that null (the good dump's,
+        // slot 1, two keyslots in the header): still no keyslot of it.
+        let mut odd = v.clone();
+        let kf = good.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).unwrap().clone();
+        odd.at_mut(&LUKS_CONTENT).unwrap().put("key_files", kf);
+        let b = plan(&odd, &[]);
+        let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+        assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{why}: {asm}{bt}");
+        assert!(b.notes.contains(&unknown_note(&m)), "{why}: {:?}", b.notes);
+    }
+    // And where the test exits 2 (false), a record naming the file doesn't
+    // add it either.
+    let mut odd = run(&t, true, FakeRunner::default().with(&luet_cmd(&t), LUET).exits(KEY_FILES_TEST, 2));
+    let kf = good.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).unwrap().clone();
+    odd.at_mut(&LUKS_CONTENT).unwrap().put("key_files", kf);
+    let bt = plan_text_of(plan(&odd, &[]).stage(Stage::Boot));
+    assert!(!bt.contains("luksAddKey"), "{bt}");
 }

@@ -525,6 +525,12 @@ pub(crate) enum HookKey {
     Add(String),
     /// None is, and the plan says why.
     Note(String),
+    /// None is for the file (its path in the restored tree), and the plan
+    /// says why: the dump tried dracut's key file on the container and it
+    /// didn't open it, or the answer isn't known.  No record of key files
+    /// (`content.key_files`) stands in for that answer
+    /// (`Builder::untabbed_key`).
+    Refused(String, String),
 }
 
 /// LUKS2's persistent activation flags (the header's `config.flags`, as
@@ -3485,7 +3491,9 @@ impl Builder<'_> {
     /// `rd.luks.uuid=` names (dracut opens them all, so no one-container
     /// rule), and only one the key file opened when the dump tried it
     /// (`dracut_key.opens`), never by a keyslot count; a dump that didn't
-    /// try (older, or without root) gives a note and no keyslot.
+    /// try (older, or without root) gives a note and no keyslot, and one
+    /// that tried, where the file didn't open it or the answer isn't known
+    /// (null), `Refused`.
     pub(crate) fn encrypt_hook_key(&self, name: &str, open_as: &str) -> Option<HookKey> {
         let dm = self
             .layout
@@ -3548,8 +3556,15 @@ impl Builder<'_> {
             // on the source's container (`dracut_key.opens`).
             let uuid = named.iter().find(|(n, _)| n == name).map(|(_, c)| c.trim_start_matches("UUID=").to_string())?;
             return Some(match self.layout.dracut_key_opens(&uuid) {
-                Some(true) => HookKey::Add(file),
-                Some(false) => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added")),
+                Some(Some(true)) => HookKey::Add(file),
+                Some(Some(false)) => {
+                    let note = format!("{open_as}: dracut's install_items carries {file}, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added");
+                    HookKey::Refused(file, note)
+                }
+                Some(None) => {
+                    let note = format!("{open_as}: dracut's install_items carries {file}, and the dump tried whether it opens the source's container (cryptsetup open --test-passphrase), but the answer isn't known (the dump's warnings say why): no keyslot of it is added, as the source may have had none");
+                    HookKey::Refused(file, note)
+                }
                 None => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none")),
             });
         }

@@ -698,15 +698,22 @@ adversarial review (see "Review fixes"). Unit tests only so far
   named), whether it was there, the `rd.luks.uuid=` UUIDs of the boot
   entries' command lines, and `opens`: for each of those containers whose
   LUKS device the dump finds (the one device under its open dm-crypt
-  mapping, else `/dev/disk/by-uuid/UUID`), whether `cryptsetup open
-  --test-passphrase --key-file FILE DEVICE` opened it. That is run only
-  as root, with the file there, stdin null, nothing printed. A token must
-  not be the evidence: the dump reads the device's LUKS header first. A
-  header it can't read leaves that container out (unknown). LUKS1 (as
-  MocaccinoOS has) and LUKS2 with no token are tried as above. LUKS2 with
-  a token (systemd-tpm2) is tried with `--verbose
-  --disable-external-tokens`: true only on exit 0 with a key slot no
-  token holds, false on exit 2, else unknown (a dump warning).
+  mapping, else `/dev/disk/by-uuid/UUID`), whether the key file opened
+  it. That is the answer of the dump's one `cryptsetup open
+  --test-passphrase --verbose --key-file=FILE DEVICE` of that file on
+  that device (`lukskeys::test_key`), which the record of key files
+  (`content.key_files`, below) asked first: one cryptsetup run, one
+  answer for both (fix of 2026-12-20; before it, `opens` had a test of
+  its own, without `--verbose`, that took a timeout or exit 1 for false).
+  It is run only as root, not under --sysroot, with the file there, stdin
+  null. A token must not be the evidence: the dump reads the device's
+  LUKS header first, and a LUKS2 header with a token (systemd-tpm2) is
+  tried with `--disable-external-tokens`. true: exit 0 naming a key slot
+  no token holds (LUKS1, as MocaccinoOS has, and LUKS2 with no token:
+  exit 0 alone). false: exit 2. null, tried and the answer unknown:
+  anything else (a token's slot, no slot named beside a token, exit 1, an
+  argon2 slot out of memory, the time limit, a header the dump can't
+  read), with a dump warning saying why.
   `install_items` is read as dracut reads its configuration:
   /etc/dracut.conf, then the `*.conf` of /etc/dracut.conf.d and
   /usr/lib/dracut/dracut.conf.d sorted together by name (dracut's
@@ -717,10 +724,14 @@ adversarial review (see "Review fixes"). Unit tests only so far
     UUID, under /, and that `opens` says the key file opened. dracut opens
     every `rd.luks.uuid=` container, so there is no one-container rule
     (mkinitcpio's stays as it was). A container the key file didn't open
-    gets a note and no keyslot. A dump without `opens` (made before it, or
-    without root or cryptsetup) gets a note and no keyslot: the
-    conservative choice, since the source may have had none. No keyslot
-    count stands in for the evidence any more.
+    gets a note and no keyslot. One whose answer is null gets a note that
+    the dump tried and the answer isn't known (the dump's warnings say
+    why), and no keyslot. A dump without `opens` (made before it, or
+    without root or cryptsetup, or under --sysroot) gets a note and no
+    keyslot: the conservative choice, since the source may have had none.
+    No keyslot count stands in for the evidence any more: where `opens`
+    says false or null, a record naming the file (a dump that disagrees
+    with itself) doesn't add it either.
   - The container is made with a temporary key. `assemble` asks for a new
     passphrase and adds it beside the temporary key. `boot` adds the
     restored `/crypto_keyfile.bin` and then removes the temporary key.
@@ -741,7 +752,8 @@ adversarial review (see "Review fixes"). Unit tests only so far
     0 and 1, as the source had. Without the record (an older dump), as
     above: slots 1 and 2. A record that names another file, or a
     `dracut_key` without `opens`, falls to the record's own rules
-    (load/lukskeys.rs).
+    (load/lukskeys.rs); with `opens` false or null for dracut's file, the
+    record's other files only.
   - The record's candidates include dracut's file (fix after the merge,
     2026-12-20). With `rd.luks.key=/etc/keys/root.key` in `install_items`
     and a `/crypto_keyfile.bin` that opens the container too, the record
@@ -876,6 +888,22 @@ approval of the restore-output change. **Approved by the user,
   is and reported.
 - luet reads a private copy of its database, never the source's.
 - resume= carried through the drop-in and checked.
+
+**Review fixes** (2026-12-20, adversarial re-review of ee3c1435):
+
+- One test of a key file per device (`lukskeys::test_key`, kept in
+  `Sys`): the record of key files and `dracut_key.opens` read the same
+  answer, with the same rules (above), so they can't disagree, and an
+  argon2 header is tried once. A timeout or exit 1 on LUKS1 is null now,
+  never false.
+- `opens` null means "tried, not known" (a dump warning says why); load's
+  note says so, and no record of the file adds it by a keyslot count
+  where `opens` is false or null.
+- `dracut_key` under --sysroot has no `opens` (no command runs).
+- `untabbed_key` prefers dracut's `install_items` file only; mkinitcpio's
+  plans take the record's first file, as on main.
+- MocaccinoOS's own plans (LUKS1, no token, /crypto_keyfile.bin, no
+  `rd.luks.key=`) are unchanged, and so are Linux Lite's and pearOS's.
 
 **Not settled.**
 

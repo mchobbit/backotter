@@ -502,16 +502,21 @@ hand, then `--only boot`.
   `rd.luks.key=`'s path when it names no key device) for the containers
   the boot entries name by `rd.luks.uuid=` or `rd.luks.name=UUID=`:
   `file`, `present`, `luks_uuid` (each UUID, `luks-` taken off) and,
-  with the file there and the dump run as root, `opens` (each UUID whose
-  LUKS device the dump found: whether `cryptsetup open --test-passphrase
-  --key-file FILE DEVICE` opened it).  dracut's configuration is read as
+  with the file there and the dump run as root (not under --sysroot),
+  `opens` (each UUID whose LUKS device the dump found: true where the
+  dump's one read-only test of the file there, `cryptsetup open
+  --test-passphrase --verbose --key-file=FILE DEVICE`, the same that
+  `content.key_files` records, opened a key slot no token holds, false
+  on its exit 2, null where it tried and the answer isn't known, a dump
+  warning saying why).  dracut's configuration is read as
   dracut reads it (/etc/dracut.conf, then /etc/dracut.conf.d and
   /usr/lib/dracut/dracut.conf.d sorted together, /etc shadowing).
   MocaccinoOS's Calamares writes crypttab's key field as `none`, puts
   /crypto_keyfile.bin in the LUKS1 root's second keyslot and in
   `install_items`; `load` gives that keyslot back as for `encrypt_key`,
   for each container under / so named that `opens` says the key file
-  opened; with no `opens` (an older dump, no root), a note and none.
+  opened; with `opens` false or null, or no `opens` (an older dump, no
+  root), a note and none.
   Where `content.key_files` names the file too, that keyslot goes back
   as the record says (its number, its cost): one keyslot either way.
 - `boot.initramfs.mocaccino_dracut`, on MocaccinoOS (os-release's

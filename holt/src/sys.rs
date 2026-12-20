@@ -549,6 +549,11 @@ pub struct Sys {
     /// LUKS header's backup) is left out, and nothing is made in the tree
     /// for one.
     runs_commands: bool,
+    /// `crate::lukskeys::test_key`'s answers, by key file and device: the
+    /// dump tries a key file on a LUKS device once, and its record
+    /// (`content.key_files`) and `boot.initramfs.dracut_key.opens` both
+    /// read that one answer.
+    key_tests: RefCell<HashMap<(String, String), crate::lukskeys::KeyTest>>,
 }
 
 impl Sys {
@@ -564,6 +569,7 @@ impl Sys {
             handles: HashMap::new(),
             xattrs: HashMap::new(),
             runs_commands: true,
+            key_tests: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1145,6 +1151,17 @@ impl Sys {
 
     pub fn warnings(&self) -> Vec<String> {
         self.warnings.borrow().clone()
+    }
+
+    /// The answer `crate::lukskeys::test_key` kept for the key file and
+    /// device of ID, when it has tried them.
+    pub(crate) fn key_test(&self, id: &(String, String)) -> Option<crate::lukskeys::KeyTest> {
+        self.key_tests.borrow().get(id).copied()
+    }
+
+    /// Keeps `crate::lukskeys::test_key`'s answer T for ID.
+    pub(crate) fn keep_key_test(&self, id: (String, String), t: crate::lukskeys::KeyTest) {
+        self.key_tests.borrow_mut().insert(id, t);
     }
 
     /// F(AT) with DEV (as `mount` takes it) mounted read-only at AT, a

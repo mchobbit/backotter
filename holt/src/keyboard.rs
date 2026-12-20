@@ -337,7 +337,8 @@ fn dracut_install_items(conf: &str) -> Vec<String> {
 /// UUID of the boot entries' `rd.luks.uuid=` (`luks-` taken off) and
 /// `rd.luks.name=UUID=`, as `boot_cmdlines` gives them], "opens"}`, the
 /// last with the file there, as root: for each UUID, whether the key file
-/// opens that container (`dracut_key_opens`).  The configuration is read
+/// opens that container (`dracut_key_opens`: true, false, or null where
+/// the dump tried and the answer isn't known).  The configuration is read
 /// as dracut reads it (`dracut_conf`).  The file:
 /// `rd.luks.key=`'s path when it names one in the initramfs (no key
 /// device), else /crypto_keyfile.bin; either must be in `install_items`.
@@ -444,43 +445,36 @@ fn dracut_conf(sys: &Sys) -> String {
 }
 
 /// `dracut_key`'s `opens`: for each container UUID whose LUKS device the
-/// dump finds (`luks_device_of`), whether the key file FILE opens it, as
-/// `cryptsetup open --test-passphrase --key-file FILE DEVICE` says (no
-/// mapping made, nothing printed, stdin null so nothing is asked): the
+/// dump finds (`luks_device_of`), whether the key file FILE opens it: the
 /// evidence that the source's header had a keyslot of the key file, which
-/// load needs before it adds one.  None (no field) without root (the key
-/// file is root's), or without cryptsetup: load then adds no keyslot.
-///
-/// A token can't be the evidence (`crate::lukskeys::record`'s guards): the
-/// device's header is read first, and a UUID is left out (unknown: load
-/// adds no keyslot, a note says why) where it isn't a LUKS header the dump
-/// reads.  LUKS1, and LUKS2 with no token, are tried as above, true when
-/// cryptsetup succeeds (`MocaccinoOS`'s LUKS1 root).  LUKS2 with a token
-/// (systemd-tpm2's, which may open it by itself): tried with
-/// `--disable-external-tokens --verbose`, true only on exit 0 with a "Key
-/// slot N unlocked." no token holds, false on exit 2 (no key available);
-/// a token's slot, no slot said, or any other failure is unknown, and a
-/// dump warning.
+/// load needs before it adds one.  The answer is `crate::lukskeys::test_key`'s
+/// (the dump's record of key files asked it first, `content.key_files`,
+/// and a device it tried isn't tried again): true where cryptsetup opened
+/// a key slot no token holds (LUKS1, or LUKS2 with no token: where it
+/// opened it at all), false on its exit 2 (no key available), null where
+/// it isn't known (a token's slot, no slot said beside a token, another
+/// failure, the time limit, or a LUKS header the dump can't read: a dump
+/// warning says why, and load adds no keyslot).  A UUID whose device the
+/// dump doesn't find is left out.  None (no field) under --sysroot (no
+/// command runs), without root (the key file is root's), or without
+/// cryptsetup: load then adds no keyslot.
 fn dracut_key_opens(sys: &Sys, file: &str, uuids: &[String]) -> Option<Value> {
-    if !sys.privileged || !sys.installed("cryptsetup") {
+    if !sys.privileged || !sys.runs_commands() || !sys.installed("cryptsetup") {
         return None;
     }
-    let key = sys.p(file).display().to_string();
     let mut o = Obj::new();
     for u in uuids {
         let Some(dev) = luks_device_of(sys, u) else {
             continue;
         };
-        if let Some(opens) = dracut_key_opens_one(sys, file, &key, &dev) {
-            o.put(u, opens);
-        }
+        o.put(u, dracut_key_opens_one(sys, file, &dev));
     }
     Some(o.build())
 }
 
-/// Whether the key file FILE (at KEY in the tree) opens the LUKS device
-/// DEV, as `dracut_key_opens` says: None where it isn't known.
-fn dracut_key_opens_one(sys: &Sys, file: &str, key: &str, dev: &str) -> Option<bool> {
+/// Whether the key file FILE opens the LUKS device DEV, as
+/// `dracut_key_opens` says: None where it isn't known.
+fn dracut_key_opens_one(sys: &Sys, file: &str, dev: &str) -> Option<bool> {
     let Some(head) = sys.open_dev(dev).and_then(|s| crate::probe::luks::probe(&s)) else {
         sys.warn(format!(
             "{dev}: its LUKS header couldn't be read, so whether dracut's key file {file} opens it (and no token does) isn't known: a restore gives the key file no keyslot there"
@@ -488,30 +482,10 @@ fn dracut_key_opens_one(sys: &Sys, file: &str, key: &str, dev: &str) -> Option<b
         return None;
     };
     let version = head.version.clone().unwrap_or_default();
-    let details = head.details.build();
-    let held = crate::lukskeys::token_slots(&details);
-    let tokens = details.get("tokens").and_then(Value::as_array).map(Vec::len);
-    if version == "1" || (version == "2" && tokens == Some(0)) {
-        return Some(sys.run("cryptsetup", &["open", "--test-passphrase", "--key-file", key, dev]).is_some());
-    }
-    let unknown = |why: String| {
-        sys.warn(format!(
-            "{dev}: cryptsetup's read-only test of dracut's key file {file} {why}: whether it is a key of the container isn't known, and a restore gives it no keyslot there"
-        ));
-        None
-    };
-    if version != "2" || tokens.is_none() {
-        return unknown(format!("wasn't made (LUKS version {version:?}, its tokens not read)"));
-    }
-    let args = ["open", "--test-passphrase", "--verbose", "--disable-external-tokens", "--key-file", key, dev];
-    match sys.run_code("cryptsetup", &args) {
-        Some((out, 0)) => match crate::lukskeys::unlocked_slot(&out).filter(|&n| n < crate::lukskeys::slots_of("2")) {
-            Some(n) if held.contains(&n) => unknown(format!("opened key slot {n}, which a token holds")),
-            Some(_) => Some(true),
-            None => unknown("succeeded but didn't say which key slot opened, and the header has a token".to_string()),
-        },
-        Some((_, 2)) => Some(false),
-        r => unknown(r.map_or_else(|| "didn't finish".to_string(), |(_, c)| format!("failed (exit {c})"))),
+    match crate::lukskeys::test_key(sys, file, dev, &version, &head.details.build()) {
+        crate::lukskeys::KeyTest::Opens(_) => Some(true),
+        crate::lukskeys::KeyTest::NotKey => Some(false),
+        crate::lukskeys::KeyTest::Unknown => None,
     }
 }
 
@@ -2496,21 +2470,39 @@ mod tests {
             .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS1-{}-luks-{u}\n", u.replace('-', "")))
             .file("/sys/block/dm-0/slaves/vda2", "")
             .file("/dev/vda2", luks1_head());
-        let try_it = format!("cryptsetup open --test-passphrase --key-file {} /dev/vda2", t.p("/crypto_keyfile.bin").display());
-        let opens = |privileged: bool, r: crate::sys::FakeRunner| {
-            let calls = r.calls.clone();
-            let v = dracut_key(&Sys::new(t.root(), Box::new(r), privileged)).unwrap();
+        let try_it = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda2".to_string();
+        let opens = |sys: &Sys, calls: &std::rc::Rc<std::cell::RefCell<Vec<String>>>| {
+            let v = dracut_key(sys).unwrap();
             let c = calls.borrow().clone();
             (v.get("opens").map(Value::compact), c)
         };
-        let (o, c) = opens(true, crate::sys::FakeRunner::default().with(&try_it, ""));
+        let run = |privileged: bool, r: crate::sys::FakeRunner| {
+            let calls = r.calls.clone();
+            opens(&Sys::new(t.root(), Box::new(r), privileged), &calls)
+        };
+        // LUKS1 opened (no slot said: no token there could have): true.
+        let (o, c) = run(true, crate::sys::FakeRunner::default().with(&try_it, ""));
         assert_eq!(o, Some(format!(r#"{{"{u}":true}}"#)));
         assert_eq!(c, std::slice::from_ref(&try_it));
-        assert_eq!(opens(true, crate::sys::FakeRunner::default()).0, Some(format!(r#"{{"{u}":false}}"#)));
-        assert_eq!(opens(true, crate::sys::FakeRunner::default().without("cryptsetup")).0, None);
-        let (o, c) = opens(false, crate::sys::FakeRunner::default().with(&try_it, ""));
+        // Exit 2: false.  No answer (the time limit) or exit 1: tried,
+        // the answer unknown (null), never false.
+        assert_eq!(run(true, crate::sys::FakeRunner::default().exits(&try_it, 2)).0, Some(format!(r#"{{"{u}":false}}"#)));
+        assert_eq!(run(true, crate::sys::FakeRunner::default()).0, Some(format!(r#"{{"{u}":null}}"#)));
+        assert_eq!(run(true, crate::sys::FakeRunner::default().exits(&try_it, 1)).0, Some(format!(r#"{{"{u}":null}}"#)));
+        // No cryptsetup, not root, or --sysroot (no command runs): not
+        // tried (no field), nothing run.
+        assert_eq!(run(true, crate::sys::FakeRunner::default().without("cryptsetup")).0, None);
+        let (o, c) = run(false, crate::sys::FakeRunner::default().with(&try_it, ""));
         assert_eq!(o, None);
         assert!(c.is_empty(), "{c:?}");
+        assert_eq!(dracut_key(&Sys::sysroot(t.root(), true)).unwrap().get("opens"), None);
+        // The dump's record tried the file on the device first: its answer,
+        // no second cryptsetup run (one per key file and device).
+        let r = crate::sys::FakeRunner::default().with(&try_it, "Key slot 1 unlocked.\n");
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        assert_eq!(crate::lukskeys::test_key(&sys, "/crypto_keyfile.bin", "/dev/vda2", "1", &Value::Null), crate::lukskeys::KeyTest::Opens(Some(1)));
+        assert_eq!(opens(&sys, &calls), (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]));
         // Not a UUID (a path, say): no device looked for.
         assert_eq!(luks_device_of(&sys_of(&t), "../../vda2"), None);
         assert_eq!(luks_device_of(&sys_of(&t), &u.to_ascii_uppercase()).as_deref(), Some("/dev/vda2"));
@@ -2526,14 +2518,13 @@ mod tests {
     }
 
     /// `dracut_key.opens` never takes a token's work for the key file's
-    /// (`crate::lukskeys::record`'s guards).  A LUKS2 header with a token
-    /// (systemd-tpm2's, holding slot 0): tried with `--verbose
-    /// --disable-external-tokens`, true only on exit 0 with a slot no token
-    /// holds; the token's slot, no slot said, or a failure other than exit
-    /// 2 leave the UUID out (unknown) with a warning; exit 2 is false.  The
-    /// plain test that LUKS1 has is never run there.  LUKS2 with no token:
-    /// the plain test, as LUKS1.  A header the dump can't read: unknown,
-    /// nothing run.
+    /// (`crate::lukskeys::test_key`, the record's own test).  A LUKS2
+    /// header with a token (systemd-tpm2's, holding slot 0): tried with
+    /// `--verbose --disable-external-tokens`, true only on exit 0 with a
+    /// slot no token holds; the token's slot, no slot said, or a failure
+    /// other than exit 2 are unknown (null) with a warning; exit 2 is
+    /// false.  LUKS2 with no token: no `--disable-external-tokens`, as
+    /// LUKS1.  A header the dump can't read: unknown, nothing run.
     #[test]
     fn dracut_key_opens_token_guard() {
         let u = "40c0ffee-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
@@ -2544,9 +2535,8 @@ mod tests {
             .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS2-{}-luks-{u}\n", u.replace('-', "")))
             .file("/sys/block/dm-0/slaves/vda2", "")
             .file("/dev/vda2", crate::probe::luks::sample::luks2(u, ""));
-        let key = t.p("/crypto_keyfile.bin").display().to_string();
-        let plain = format!("cryptsetup open --test-passphrase --key-file {key} /dev/vda2");
-        let guarded = format!("cryptsetup open --test-passphrase --verbose --disable-external-tokens --key-file {key} /dev/vda2");
+        let plain = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda2".to_string();
+        let guarded = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin --disable-external-tokens /dev/vda2".to_string();
         let opens = |r: crate::sys::FakeRunner| {
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
@@ -2554,20 +2544,15 @@ mod tests {
             let c = calls.borrow().clone();
             (v.get("opens").map(Value::compact), c, sys.warnings())
         };
-        let with_exit = |code: i32| {
-            let mut r = crate::sys::FakeRunner::default();
-            r.exits.insert(guarded.clone(), code);
-            r
-        };
-        // The token's slot 0 unlocked (the plain test would say true):
-        // unknown, said.
+        let null = format!(r#"{{"{u}":null}}"#);
+        // The token's slot 0 unlocked: unknown, said.
         let (o, c, w) = opens(crate::sys::FakeRunner::default().with(&plain, "").with(&guarded, "Key slot 0 unlocked.\nCommand successful.\n"));
-        assert_eq!(o.as_deref(), Some("{}"));
+        assert_eq!(o.as_ref(), Some(&null));
         assert_eq!(c, std::slice::from_ref(&guarded));
         assert!(w.iter().any(|w| w.contains("opened key slot 0, which a token holds")), "{w:?}");
         // No slot said: unknown.
         let (o, _, w) = opens(crate::sys::FakeRunner::default().with(&guarded, "Command successful.\n"));
-        assert_eq!(o.as_deref(), Some("{}"));
+        assert_eq!(o.as_ref(), Some(&null));
         assert!(w.iter().any(|w| w.contains("didn't say which key slot")), "{w:?}");
         // A slot of its own: true.
         let (o, _, w) = opens(crate::sys::FakeRunner::default().with(&guarded, "Key slot 1 unlocked.\nCommand successful.\n"));
@@ -2575,12 +2560,14 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         // Exit 2: false.  Exit 1 (an older cryptsetup without the option),
         // or no answer: unknown.
-        assert_eq!(opens(with_exit(2)).0, Some(format!(r#"{{"{u}":false}}"#)));
-        let (o, _, w) = opens(with_exit(1));
-        assert_eq!(o.as_deref(), Some("{}"));
+        assert_eq!(opens(crate::sys::FakeRunner::default().exits(&guarded, 2)).0, Some(format!(r#"{{"{u}":false}}"#)));
+        let (o, _, w) = opens(crate::sys::FakeRunner::default().exits(&guarded, 1));
+        assert_eq!(o.as_ref(), Some(&null));
         assert!(w.iter().any(|w| w.contains("failed (exit 1)")), "{w:?}");
-        assert_eq!(opens(crate::sys::FakeRunner::default()).0.as_deref(), Some("{}"));
-        // LUKS2 with no token: the plain test, as LUKS1.
+        let (o, _, w) = opens(crate::sys::FakeRunner::default());
+        assert_eq!(o.as_ref(), Some(&null));
+        assert!(w.iter().any(|w| w.contains("didn't finish")), "{w:?}");
+        // LUKS2 with no token: no --disable-external-tokens, as LUKS1.
         t.file("/dev/vda2", crate::probe::luks::sample::luks2_plain(u, ""));
         let (o, c, _) = opens(crate::sys::FakeRunner::default().with(&plain, ""));
         assert_eq!(o, Some(format!(r#"{{"{u}":true}}"#)));
@@ -2588,7 +2575,7 @@ mod tests {
         // No header the dump reads: unknown, nothing run.
         t.file("/dev/vda2", vec![0u8; 4096]);
         let (o, c, w) = opens(crate::sys::FakeRunner::default().with(&plain, ""));
-        assert_eq!(o.as_deref(), Some("{}"));
+        assert_eq!(o.as_ref(), Some(&null));
         assert!(c.is_empty(), "{c:?}");
         assert!(w.iter().any(|w| w.contains("LUKS header couldn't be read")), "{w:?}");
     }

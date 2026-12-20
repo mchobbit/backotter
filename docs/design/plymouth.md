@@ -6,7 +6,11 @@ open question's recommendation (OQ1-OQ20). After PL1a and PL1b the user
 accepted, on 2026-12-20, the nine design changes PL1 forced and the size
 choices as recommended: the base keeps its old `/boot/initrd.img`, the casper
 initrd is built at `COMPRESSLEVEL=19`, and the run-from-RAM time is measured
-again in PL10. The user asked on 2026-12-20
+again in PL10. After PL3 the user chose, on 2026-12-20, to read the size
+budget against a same-day control slim built without plymouth (PL3:
+squashfs +5.73 MiB, casper initrd +0.92 MiB, both within); the layer keeps
+its old `/boot/initrd.img`, as the slim does; and arm64 gets an arm64 slim
+with plymouth, built on Bigfoot (OQ13, option (a)). The user asked on 2026-12-20
 for a boot that is not "ugly" and "text-y", and chose "option 2 + menu": a
 BackOtter-themed Plymouth splash on Plymouth's built-in two-step plugin, plus a
 themed GRUB menu. A quiet kernel line and a large console font come with it.
@@ -16,11 +20,13 @@ Nothing is built. Linux image only (`backotter-live-linux-*.img`, from
 `stick/make-img.sh`): amd64 first, arm64 as far as the facts below allow. The
 other six platforms keep their own loaders and consoles.
 
-The plan builds on the unmerged branch `bko-rescue` (RT13, built 2026-12-19:
+The plan builds on the branch `bko-rescue` (RT13, built 2026-12-19:
 the launcher on tty1, its font pick, the dry-run entry, boot-test.py's new
 `MENU`). The steps that touch the console, the entry list or boot-test.py
-(PL5, PL7, PL8) wait until `bko-rescue` is in main and main is merged into
-`plymouth` (clean merges only). The others can go now.
+(PL5, PL7, PL8) waited until `bko-rescue` was in main and main was merged
+into `plymouth`. `bko-rescue` is in main now (6c7aedc1, with
+`bko-rescue-gui`), and main is merged into `plymouth`, so PL5, PL7 and PL8
+are unblocked (PL5 still needs PL3's slim).
 
 ## Today
 
@@ -41,9 +47,10 @@ the launcher on tty1, its font pick, the dry-run entry, boot-test.py's new
   `ubuntu-server` layer has plymouth, but make-img.sh drops that layer
   (make-img.sh:884-886).
 - **The base's initramfs tool.** The base has dracut 112-7 and a 34 MB
-  `/boot/initrd.img` inside the squashfs. casper and initramfs-tools are not
-  in it: slim installs them only in its throwaway overlay
-  (slim-base-layer.sh:416-451), on purpose. So no casper unit (no
+  `/boot/initrd.img` inside the squashfs. It carries initramfs-tools-core
+  and initramfs-tools-bin (0.151ubuntu3, in the slim manifest), but not the
+  initramfs-tools package itself, and not casper: slim installs those two only
+  in its throwaway overlay (slim-base-layer.sh:416-451), on purpose. So no casper unit (no
   casper-stop) runs in the image.
 - **tty1 on main.** agetty `--noreset --noclear --autologin root` runs
   `/usr/lib/backotter/console` (stick/layer/etc/systemd/system/
@@ -406,6 +413,15 @@ mkinitramfs's default zstd -1. At `COMPRESSLEVEL=19` the initrd is about
 `/boot/initrd.img` and to build the casper initrd at `COMPRESSLEVEL=19`;
 the run-from-RAM time (+1.84 s, with the prototype's 1 s sleep) is
 measured again in PL10.
+
+PL3 built the real slim on Chopin (`/bkoscratch/imgbuild/plymouth/slim-20261220`)
+next to a same-day control slim built without plymouth (`control-20261220`),
+so that the 73 package updates since slim-20261120 don't count against the
+budget. The user chose (2026-12-20) to read the budget against that control:
+the squashfs is +5.73 MiB (792.9 MB against 787.2 MB) and the casper
+initrd, at `COMPRESSLEVEL=19`, +0.92 MiB, both within. The old
+`/boot/initrd.img` is kept, in the slim and so in the image. The arm64 slim
+(OQ13) is measured the same way on Bigfoot.
 
 **The base's `/boot/initrd.img`.** PL1b, 2026-12-20: installing plymouth
 fires the trigger, and dracut rebuilds the base's `/boot/initrd.img` (34.0 to
@@ -949,7 +965,8 @@ img-publish.
 - **OQ12. Show failed units in the console?** Recommendation: yes, one line
   on the launcher's first notes when there are any. A quiet boot must not
   swallow failures.
-- **OQ13. arm64?** Recommendation: the same packages (the arm64 slim on
+- **OQ13. arm64?** (Chosen 2026-12-20: option (a), an arm64 slim with
+  plymouth, built on Bigfoot.) Recommendation: the same packages (the arm64 slim on
   Bigfoot) and `SCREEN` on its screen entries only if PL1c shows a splash on
   arm64 QEMU. SPCR adds a serial preferred console even without `console=`,
   which forces plymouth to text; `plymouth.ignore-serial-consoles` is the knob
@@ -1031,7 +1048,8 @@ img-publish.
 PL1a, PL1b, PL2, PL3, PL4 and PL6 can go now. PL6 changes how the menu
 looks and gives BIOS screen entries a framebuffer, but adds no `SCREEN`
 words, so an image round in between ships no silent boot. PL5, PL7 and PL8
-wait for `bko-rescue` in main, merged into `plymouth`; PL5 also waits for PL3
+waited for `bko-rescue` in main, merged into `plymouth`; that merge is done
+(main 6c7aedc1, 2026-12-20), so they can go. PL5 also needs PL3's slim
 (two-step in the initrd). PL8 lands before PL10. Source changes are made by
 High-effort Opus subagents (project rule), and each step gets a High
 lines-review. No step touches `holt/src`, the forks or restore output, so no

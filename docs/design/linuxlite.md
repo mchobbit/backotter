@@ -823,10 +823,12 @@ change isn't Linux Lite's alone: any source whose crypttab gives a
 container no key while `/crypto_keyfile.bin` (or the encrypt hook's file)
 opens it gets the slot back.  pearOS (docs/design/pearos.md: slots now
 the source's, 7/0/1, instead of the key file in slot 2) and MocaccinoOS
-(docs/design/mocaccino.md: a key slot it didn't get before, and the new
-passphrase asked by `luksAddKey`) are the known ones.  Each needs the
-user's approval and its own fsmeta/judge comparison before os/linuxlite
-merges.
+are the known ones.  pearOS's comparison ran 2026-12-20 (pearos.md: both
+PASS, judge 0 differences; NEW puts the key file in slot 1 at the
+source's cost). MocaccinoOS's support is on os/mocaccino, not here, and
+its own bko-holt already restores the slot by another path
+(mocaccino.md, "Correction (2026-12-20)"); the two changes conflict, so
+its comparison belongs to the merge that combines them.
 
 **The comparison (2026-12-20).** HoltTest1 on Chopin, guest `linuxlite82`;
 OLD is `ll1-new` above (bko-holt d31d60db, 7c61a8b7...), NEW is `ll2-new`

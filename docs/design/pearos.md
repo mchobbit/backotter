@@ -586,6 +586,19 @@ attended, as with Manjaro.
   field restores as before.  It needs the user's approval and its own
   fsmeta/judge comparison on pearos2611 (both dumps from the new
   bko-holt, live, as root) before os/linuxlite merges.
+  **The comparison (2026-12-20, Chopin, HoltTest1 on pearos2611):** OLD
+  `pr1-old` (bko-holt d31d60db) and NEW `pr1-new` (from 512bf7ba, code
+  a7d7cf9e) both PASS: fsmeta 0 differences (415 from the boot stage),
+  judge 0 differences (580 fields OLD, 583 NEW: the three are NEW's
+  `key_files` record, equal on both sides, `/crypto_keyfile.bin` slot 1
+  at 6432980 iterations). The rebuild logs' cryptsetup lines show the
+  change: OLD adds the key file with no `--key-slot` and at the rescue's
+  benchmark cost; NEW adds the passphrase with `--key-slot=0` at slot 0's
+  6472690 and the key file with `--key-slot=1
+  --pbkdf-force-iterations=6432980`, the source's. ht1.sh gives load
+  `--key-file`, so the new luksAddKey prompt wasn't met. Records:
+  `chopin:/bkoscratch/holttest1d/pr1-{old,new}/pearos2611/`. Awaiting the
+  user's approval.
 - **bs1-luks / bs1-common:** nothing is needed for family A. Hands-free
   would need a GRUB `cryptomount -k` family for mkinitcpio (see above).
 - **testvm/janitor-rules.tsv:** the rehearsal's WORK_DIRs and the NVMe image

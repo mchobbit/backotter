@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`) (see "Haiku: the restart after partitioning"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -3121,6 +3121,8 @@ newer one on Linux).
 | haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt18a`, Chopin) |
 | haiku6, after the review of e83e39e6 (2026-12-20; the copy at 6e19efaa, its bko-holt a3c49bab4706 built natively from it on Chopin, bko-rescue c62e271aaff8 as `rt18a`'s (rescue/ unchanged), put on the image) | plain | PASS: Restart to go on after partitioning, Restart, Resume's Go on after the restart (format, mount, restore, boot, close in the resumed log, each stage after format ours by `format.began`'s boot), Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt19a`, Chopin; kept in /bkoscratch/holttest1d/rt19a) |
 | haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt19a`, Chopin) |
+| haiku6, the boot by its identity (2026-12-20, "Haiku: the boot's identity"; bko-holt 2c1c78f22083 built natively from the copy on Chopin, bko-rescue c62e271aaff8 as `rt19a`'s, put on the image) | plain | PASS: Restart to go on after partitioning (the restart mark's `boot_id`), Restart, Resume's Go on after the restart, Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt20a`, Chopin; kept in /bkoscratch/holttest1d/rt20a) |
+| haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt20a`, Chopin) |
 
 **Found.**
 
@@ -3420,7 +3422,8 @@ both").**  Haiku publishes a new table's partitions only at boot.
   (`--only STAGE`) reached Make filesystems unrestarted.  Now a committed
   partition stage on Haiku writes a restart mark, `RUN_DIR/partitioned.boot`
   (`status::restart_marker`: the layout and targets, `boot SECS`, when this
-  boot began, by `sys::boot_time`, and at the stage's end `heads TGT SHA`),
+  boot began, by `sys::boot_time`; since "Haiku: the boot's identity",
+  below, `boot_id ID`, and at the stage's end `heads TGT SHA`),
   as it begins and again at its end; any later stage of a committed run is
   refused while the mark names this boot (within 5 s), whatever the run:
   `restart_needed` (`next` the stage it would have run) and exit 6.
@@ -3502,6 +3505,59 @@ format's end heads and not once they change, another layout's
 `format.began` not ours; format.began's boot line as format begins, and no
 heads after a format that didn't end.  haiku6 plain and full again with it
 (`rt19a`, the table above): PASS.  Restore output: unchanged.
+
+**Haiku: the boot's identity (2026-12-20, the user approved the fix).**
+Which boot a mark or the lock was written in was the clock less Haiku's
+system_time() (`sys::boot_time`), matched within 5 s.  A clock step of
+more than 5 s within one boot (a time sync, the user's `date`) made it
+look like a restart: format would run before Haiku had published the new
+table, and mkfs could write at the old partitions' extents; a clock reset
+to the same time at every boot (no RTC battery, a VM's fixed clock) made
+every restart look like none, so the restore was refused for a restart
+forever.  Now a boot is told by its identity (`sys::boot_id`, `BootId`):
+16 bytes of the random source (`recovery::random_bytes`), 32 hex digits,
+kept as the target of a symlink, `/.bko-holt-boot-id`, in Haiku's root.
+That root is rootfs, in memory, made anew at every boot (the volumes are
+mounted under it; checked on haiku6: `df /` says rootfs, its links dated
+at the boot, and a symlink can be made there), so the link is gone after
+any restart and nothing but a restart removes it.  The first caller in a
+boot makes it (`symlink` makes it or fails if it is there, so of two at
+once one makes it and the other reads that), every later one reads it; a
+link there that names no identity is an error and is left alone.  Its
+users: the restart mark and `format.began` carry `boot_id ID` in place of
+`boot SECS` (`status::restart_mark_text`); `partitioned_this_boot` says
+`ThisBoot::{Yes, No, CantTell}`; `format_began_this_boot` is true only for
+this boot's identity; the lock line carries `"boot"` and a lock of another
+boot is stale whatever its pid (`exec::holder_since`; the lock's mtime
+against the clock's boot is gone).  Fail safe, for what an older
+bko-holt left on the stick: a restart mark with no `boot_id` (`boot SECS`)
+can't say whether a restart came since, so a committed stage after
+partition writes nothing (`commit_refused`, exit 1, "run the partition
+stage again (it erases the targets), restart, then go on"; the partition
+stage itself still runs and writes the mark anew); an older
+`format.began` names no boot, so `recorded_ours` goes by the heads alone,
+as after a restart; a lock with no `boot` goes by its pid, as elsewhere.
+Where the identity can't be had on Haiku (rootfs refusing the link, no
+random source), a committed stage from partition on writes nothing
+(`commit_refused`); a dry run is unchanged.  holt-json.md's exit 6 and
+`commit_refused` rows say so.  Unit tests: `boot_id_made_once_then_read`
+(made once and read back, a failing source, a foreign link or file left
+alone, eight threads at once get one identity), the restart test's marks
+by identity, an older mark refused for assemble in this boot and another
+and the partition stage rewriting it, no identity refusing partition and
+assemble (a dry run not), the lock by its boot, `recorded_ours` with an
+older `format.began`; on Haiku itself `haiku_boot_id_kept_in_rootfs`.
+On haiku6 (a kept build guest on Chopin, the copy's bko-holt built in it):
+the link absent at first, then one identity for every call in the boot,
+the same after the clock was set a day ahead and then back to 2017, and a
+new one after `shutdown -r` (the link gone at boot, made anew).
+`boot_id_made_once_then_read` passes there too (three of the Linux
+fixtures' tests don't run on Haiku: its scan, a full disk; nothing of the
+boot's).  RT14 again with this bko-holt (2c1c78f22083) and `rt19a`'s
+bko-rescue (c62e271aaff8; rescue/ unchanged since) put on the image
+(`rt20a`, the table above): plain and full PASS, the restart mark naming
+its boot by `boot_id`.  Restore output: unchanged (the marks and the
+lock are in `RUN_DIR`, the identity in rootfs).
 
 **Not done.**  GELI and softraid sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
 UEFI sources (bko-rescue's load writes NVRAM and verify boots a fresh one;

@@ -182,13 +182,15 @@ pub(crate) fn partition_unfinished_on(
 /// only at boot, so a stage after partition can't run in the boot the
 /// table was written in.  A committed partition stage on such a system
 /// writes it as it begins and again at its end: `restore_mark_text`, a
-/// `boot SECS` line (when this boot began, `crate::sys::boot_time`), and
-/// at the end a `heads TGT SHA` line for each target (`target::
-/// partition_heads`: what its partitions begin with, which only format
-/// changes).  Any later stage of a committed run is refused while it
-/// names this boot (`partitioned_this_boot`: exit 6, `restart_needed`),
-/// whatever the run's shape (`--only`, `--through` with partition
-/// skipped).  After the restart the heads tie the partition record to the
+/// `boot_id ID` line (this boot's identity, `crate::sys::boot_id`: not the
+/// clock's, which can be set), and at the end a `heads TGT SHA` line for
+/// each target (`target::partition_heads`: what its partitions begin with,
+/// which only format changes).  Any later stage of a committed run is
+/// refused while it names this boot (`partitioned_this_boot`: exit 6,
+/// `restart_needed`), whatever the run's shape (`--only`, `--through` with
+/// partition skipped), and while it names no boot that can be told from
+/// this one (an older bko-holt's `boot SECS`, by the clock: `ThisBoot::
+/// CantTell`).  After the restart the heads tie the partition record to the
 /// disk it was written on (`target::recorded_ours`).  Haiku's `RUN_DIR` is
 /// on the boot volume, so the mark lasts across boots; a partition stage
 /// that runs writes it anew, so only the latest partition stage's speaks.
@@ -198,7 +200,7 @@ pub fn restart_marker() -> String {
 
 /// Written as a committed format stage begins on a system that restarts
 /// after partition (Haiku, `restart_marker`), as the restart mark is
-/// (`restart_mark_text`): `restore_mark_text` and a `boot SECS` line (the
+/// (`restart_mark_text`): `restore_mark_text` and a `boot_id ID` line (the
 /// boot format began in), and again at the stage's end with a `heads TGT
 /// SHA` line for each target (`target::partition_heads`: what format
 /// made).  From the stage's start the targets hold format's work, not what
@@ -210,16 +212,16 @@ pub fn format_began_marker() -> String {
     format!("{RUN_DIR}/format.began")
 }
 
-/// How far apart two readings of one boot's start may be: each is the
-/// clock now less the time since boot, read a moment apart.  Between two
-/// boots they are at least the first boot's whole uptime apart (its
-/// partition stage included), far more than this.
-const SAME_BOOT_SECS: u64 = 5;
-
-/// BOOT in whole seconds since the epoch (0 before it).
-fn boot_secs(boot: std::time::SystemTime) -> u64 {
-    boot.duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Whether a mark names this boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThisBoot {
+    /// Its `boot_id` is this boot's.
+    Yes,
+    /// No mark, or its `boot_id` is another boot's.
+    No,
+    /// A mark with no `boot_id`: an older bko-holt's, whose `boot SECS`
+    /// came from the clock, so nothing tells whether a restart came since.
+    CantTell,
 }
 
 /// The restart mark's text (`restart_marker`): `restore_mark_text`, the
@@ -227,33 +229,34 @@ fn boot_secs(boot: std::time::SystemTime) -> u64 {
 pub(crate) fn restart_mark_text(
     layout: &Layout,
     mapping: &target::Mapping,
-    boot: std::time::SystemTime,
+    boot: &crate::sys::BootId,
     heads: &[(String, String)],
 ) -> String {
     let mut s = restore_mark_text(layout, mapping);
-    s += &format!("boot {}\n", boot_secs(boot));
+    s += &format!("boot_id {}\n", boot.as_str());
     for (t, h) in heads {
         s += &format!("heads {t} {h}\n");
     }
     s
 }
 
-/// Whether the restart mark says a partition stage ran in the boot that
-/// began at BOOT: its `boot` line within `SAME_BOOT_SECS` of it.  Any
-/// layout's: a table written in this boot is unseen until a restart,
-/// whichever restore wrote it.
-pub fn partitioned_this_boot(sys: &Sys, boot: std::time::SystemTime) -> bool {
+/// Whether the restart mark says a partition stage ran in the boot BOOT
+/// (`ThisBoot`; no mark: `No`).  Any layout's: a table written in this boot
+/// is unseen until a restart, whichever restore wrote it.
+pub fn partitioned_this_boot(sys: &Sys, boot: &crate::sys::BootId) -> ThisBoot {
     sys.read(&restart_marker())
-        .is_some_and(|t| names_boot(&t, boot))
+        .map_or(ThisBoot::No, |t| names_boot(&t, boot))
 }
 
-/// Whether a mark's TEXT has a `boot` line within `SAME_BOOT_SECS` of BOOT.
-fn names_boot(text: &str, boot: std::time::SystemTime) -> bool {
-    let now = boot_secs(boot);
-    text.lines()
-        .filter_map(|l| l.strip_prefix("boot "))
-        .filter_map(|n| n.trim().parse::<u64>().ok())
-        .any(|b| b.abs_diff(now) <= SAME_BOOT_SECS)
+/// Whether a mark's TEXT names the boot BOOT: by its `boot_id` line, or
+/// `CantTell` with none (an older mark's `boot SECS`, the clock's).
+fn names_boot(text: &str, boot: &crate::sys::BootId) -> ThisBoot {
+    let mut ids = text.lines().filter_map(|l| l.strip_prefix("boot_id "));
+    match ids.next() {
+        None => ThisBoot::CantTell,
+        Some(id) if id.trim() == boot.as_str() => ThisBoot::Yes,
+        Some(_) => ThisBoot::No,
+    }
 }
 
 /// The `heads` the mark at MARKER gives target TGT, when it is LAYOUT's
@@ -286,18 +289,21 @@ pub(crate) fn format_made_heads(
 }
 
 /// Whether format.began is LAYOUT's, names source disk SRC on TGT, and
-/// names the boot that began at BOOT: a format stage onto TGT began in this
-/// boot, so with no restart since TGT's node is still that disk.
+/// names the boot BOOT by its identity: a format stage onto TGT began in
+/// this boot, so with no restart since TGT's node is still that disk.  An
+/// older format.began (`boot SECS`, the clock's: `ThisBoot::CantTell`), or
+/// no BOOT, says nothing of the disk: false.
 pub(crate) fn format_began_this_boot(
     layout: &Layout,
     src: &str,
     tgt: &str,
     sys: &Sys,
-    boot: Option<std::time::SystemTime>,
+    boot: Option<&crate::sys::BootId>,
 ) -> bool {
     boot.is_some_and(|b| {
-        sys.read(&format_began_marker())
-            .is_some_and(|t| names_pair(&t, layout, src, tgt) && names_boot(&t, b))
+        sys.read(&format_began_marker()).is_some_and(|t| {
+            names_pair(&t, layout, src, tgt) && names_boot(&t, b) == ThisBoot::Yes
+        })
     })
 }
 

@@ -747,9 +747,10 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             continue;
         }
         let own = loads_own(sys, system, opts, &pools, &t.b.name);
+        let boot = crate::sys::boot_id().and_then(Result::ok);
         let recorded = recorded_ours(
             crate::other::Family::current(),
-            crate::sys::boot_time(),
+            boot.as_ref(),
             layout,
             d,
             t,
@@ -2542,8 +2543,9 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
 /// they begin with that now (`partition_heads`).  Once a format stage of
 /// this layout onto T has begun (`status::format_began_marker`) what's
 /// there is format's, and T is still that disk while format.began names
-/// the boot that began at BOOT (`crate::sys::boot_time`: no restart since,
-/// so T's node can't name another disk), or while T begins with what
+/// the boot BOOT by its identity (`crate::sys::boot_id`: no restart since,
+/// so T's node can't name another disk; an older format.began, which named
+/// its boot by the clock, never does), or while T begins with what
 /// format.began says format made at its end.  After a restart that came
 /// once format began, past format's end heads (a stop or failure part way,
 /// or a later stage's writes) nothing on T tells it from another disk with
@@ -2554,7 +2556,7 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
 /// Elsewhere false: refusals there are as before.
 fn recorded_ours(
     fam: Option<crate::other::Family>,
-    boot: Option<std::time::SystemTime>,
+    boot: Option<&crate::sys::BootId>,
     layout: &Layout,
     d: &Disk,
     t: &TargetDisk,
@@ -4303,9 +4305,10 @@ mod tests {
         };
         assert!(codes(false).contains(&C::NotBlank));
         assert!(!codes(true).contains(&C::NotBlank), "{:?}", codes(true));
-        let boot = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
-        let later = Some(boot + std::time::Duration::from_secs(600));
-        let ours_at = |b: Option<std::time::SystemTime>| recorded_ours(Some(Haiku), b, &l, d, tg, &s);
+        let id = |c: &str| crate::sys::BootId::parse(&c.repeat(32)).unwrap();
+        let (boot, after) = (id("a"), id("b"));
+        let later = Some(&after);
+        let ours_at = |b: Option<&crate::sys::BootId>| recorded_ours(Some(Haiku), b, &l, d, tg, &s);
         // No record yet: not ours, on Haiku too.
         assert!(!ours_at(later));
         // The record the partition stage writes: not enough alone.
@@ -4316,17 +4319,17 @@ mod tests {
         // The restart mark the stage ends with: what the partitions began
         // with then, as now.
         let heads = partition_heads(rec, "vdb", d.sector_size, &s).unwrap();
-        let mark = |l: &Layout, b: std::time::SystemTime, h: &str| {
+        let mark = |l: &Layout, b: &crate::sys::BootId, h: &str| {
             let hs: Vec<(String, String)> = (!h.is_empty()).then(|| ("vdb".to_string(), h.to_string())).into_iter().collect();
             crate::load::status::restart_mark_text(l, &m, b, &hs)
         };
         let began = crate::load::status::format_began_marker();
-        t.file(&crate::load::status::restart_marker(), mark(&l, boot, &heads));
+        t.file(&crate::load::status::restart_marker(), mark(&l, &boot, &heads));
         assert!(ours_at(later));
         // A format stage that began after the restart and wrote nothing
         // yet (a failure at its first step), then another restart: the
         // partitions begin as the partition stage left them, ours.
-        t.file(&began, mark(&l, boot, ""));
+        t.file(&began, mark(&l, &boot, ""));
         assert!(ours_at(later));
         std::fs::remove_file(t.p(&began)).unwrap();
         // Another disk of the size under vdb, with the same table and
@@ -4345,38 +4348,46 @@ mod tests {
         assert!(!ours_at(later));
         // Once a format stage onto it began, what's there is format's: ours
         // in the boot format began in (T's node can't have moved since)...
-        t.file(&began, mark(&l, boot, ""));
-        assert!(ours_at(Some(boot)));
-        assert!(ours_at(Some(boot + std::time::Duration::from_secs(3))));
+        t.file(&began, mark(&l, &boot, ""));
+        assert!(ours_at(Some(&boot)));
         // ...but not after a restart (another boot), nor where the boot is
         // unknown: the format.began of a format that didn't end says
         // nothing of the disk now under vdb (review of e83e39e6, high).
         assert!(!ours_at(later));
         assert!(!ours_at(None));
+        // An older bko-holt's format.began, its boot by the clock (`boot
+        // SECS`): it names no boot, so not ours in any (a clock set back
+        // to the same time each boot made a restart look like none).
+        let old_began = mark(&l, &boot, "").replace(&format!("boot_id {}", boot.as_str()), "boot 1800000000");
+        assert!(old_began.contains("\nboot 1800000000\n"), "{old_began}");
+        t.file(&began, old_began.as_str());
+        assert!(!ours_at(Some(&boot)));
+        assert!(!ours_at(later));
+        t.file(&began, mark(&l, &boot, ""));
         // Another layout's format.began: not ours in that boot either.
         let other = {
             assert!(text.contains(r#""hostname": "deb13""#));
             Layout::from_json(crate::json::parse(&text.replacen(r#""hostname": "deb13""#, r#""hostname": "other""#, 1)).unwrap()).unwrap()
         };
-        t.file(&began, mark(&other, boot, ""));
-        assert!(!ours_at(Some(boot)));
+        t.file(&began, mark(&other, &boot, ""));
+        assert!(!ours_at(Some(&boot)));
         // A format that ended: what it made on vdb (here the patched bytes)
         // ties it to the disk after a restart, while vdb begins with that.
-        t.file(&began, mark(&l, boot, &old));
+        t.file(&began, mark(&l, &boot, &old));
         assert!(ours_at(later));
         patch(b"BFS1 another system's");
         assert!(!ours_at(later), "not what format made, nor what partition left");
-        assert!(ours_at(Some(boot)));
-        t.file(&began, mark(&other, boot, &old));
+        assert!(ours_at(Some(&boot)));
+        t.file(&began, mark(&other, &boot, &old));
         patch(b"BFS1 the old system's");
         assert!(!ours_at(later), "another layout's heads");
         std::fs::remove_file(t.p(&began)).unwrap();
         patch(&[0u8; 21]);
         assert!(ours_at(later));
         // The restart mark another layout's (an earlier restore's): not ours.
-        t.file(&crate::load::status::restart_marker(), mark(&other, boot, &heads));
+        t.file(&crate::load::status::restart_marker(), mark(&other, &boot, &heads));
         assert!(!ours_at(later));
-        t.file(&crate::load::status::restart_marker(), mark(&l, boot, &heads));
+        t.file(&crate::load::status::restart_marker(), mark(&l, &boot, &heads));
         assert!(ours_at(later));
         // Linux and the BSDs: refusals as before.
         assert!(!recorded_ours(None, later, &l, d, tg, &s));

@@ -1816,24 +1816,81 @@ fn psinfo_start(buf: &[u8], pid: u32) -> Option<String> {
         .then(|| format!("{secs}.{nanos:09}"))
 }
 
-/// When this system booted, where process_start can't tell (Haiku: its
-/// system_time(), microseconds since boot): a lock written before it is
-/// one whose pid has come round again.  None elsewhere.
-#[cfg(target_os = "haiku")]
-pub fn boot_time() -> Option<std::time::SystemTime> {
-    // SAFETY: system_time() is libroot's (OS.h), takes nothing, has no
-    // preconditions and returns a bigtime_t (int64) for every caller.
-    unsafe extern "C" {
-        safe fn system_time() -> i64;
+/// One boot of this system, told from every other without the wall clock
+/// (Haiku, RT14): 32 lowercase hex digits, 16 bytes of the random source
+/// (`crate::recovery::random_bytes`), drawn by the first caller in a boot
+/// and kept as the target of the symlink `BOOT_ID_LINK` (`boot_id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootId(String);
+
+impl BootId {
+    /// TEXT as a boot's identity: 32 lowercase hex digits, else None.
+    pub fn parse(text: &str) -> Option<Self> {
+        (text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| Self(text.to_string()))
     }
-    std::time::SystemTime::now()
-        .checked_sub(Duration::from_micros(u64::try_from(system_time()).ok()?))
+
+    /// The identity's 32 digits.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-/// When this system booted, where `process_start` can't tell: only Haiku's.
+/// Where Haiku keeps this boot's identity: a symlink in its root, which is
+/// rootfs, held in memory and made anew, empty, at every boot (the disks'
+/// volumes are mounted under it, never at it).  So the link is gone after
+/// any restart, and nothing else changes it: setting the clock, even back
+/// to the same time at every boot, doesn't (the restart's former test, the
+/// clock less system_time(), did).
+pub const BOOT_ID_LINK: &str = "/.bko-holt-boot-id";
+
+/// This boot's identity (`BootId`), on a system that restarts after
+/// partition (Haiku: `BOOT_ID_LINK`'s), or the reason it can't be had
+/// there; None elsewhere, where nothing needs it.
+#[cfg(target_os = "haiku")]
+pub fn boot_id() -> Option<Result<BootId, String>> {
+    Some(boot_id_at(Path::new(BOOT_ID_LINK), || {
+        crate::recovery::random_bytes(crate::recovery::RANDOM_DEVICE)
+    }))
+}
+
+/// This boot's identity where a system needs one: only Haiku's.
 #[cfg(not(target_os = "haiku"))]
-pub fn boot_time() -> Option<std::time::SystemTime> {
+pub fn boot_id() -> Option<Result<BootId, String>> {
     None
+}
+
+/// The boot identity kept at LINK: read, or, when there is none, made from
+/// FRESH's bytes.  `symlink` makes LINK or fails when it is there, so of two
+/// callers at once one makes it and the other reads that one's: every
+/// caller in a boot gets the same.  Whatever is read back must be an
+/// identity, else an error (nothing is replaced: a link this didn't make
+/// says nothing of the boot).
+#[cfg(any(target_os = "haiku", test))]
+pub(crate) fn boot_id_at(
+    link: &Path,
+    fresh: impl FnOnce() -> Result<[u8; 16], String>,
+) -> Result<BootId, String> {
+    let read = || {
+        let t = std::fs::read_link(link)
+            .map_err(|e| format!("can't read {}, this boot's identity: {e}", link.display()))?;
+        t.to_str().and_then(BootId::parse).ok_or_else(|| {
+            format!(
+                "{} names no boot identity ({}): not bko-holt's",
+                link.display(),
+                t.display()
+            )
+        })
+    };
+    if std::fs::symlink_metadata(link).is_ok() {
+        return read();
+    }
+    let id: String = fresh()?.iter().map(|b| format!("{b:02x}")).collect();
+    match std::os::unix::fs::symlink(&id, link) {
+        Ok(()) => read(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read(),
+        Err(e) => Err(format!("can't make {}, this boot's identity: {e}", link.display())),
+    }
 }
 
 /// No core dumps for this process or its children (cryptsetup and the
@@ -2823,7 +2880,76 @@ mod tests {
         assert_eq!(psinfo_start(&b, 4711), None);
         b[88..104].fill(0);
         assert_eq!(psinfo_start(&b, 4711), None);
-        assert_eq!(boot_time().is_some(), cfg!(target_os = "haiku"));
+        assert_eq!(boot_id().is_some(), cfg!(target_os = "haiku"));
+    }
+
+    /// Haiku's own (RT14): kept in rootfs at `BOOT_ID_LINK`, every call in
+    /// a boot the same.  Printed, for the by-hand check across a clock
+    /// change and a restart (docs/design/rescue-tui.md, "The boot's
+    /// identity").
+    #[cfg(target_os = "haiku")]
+    #[test]
+    fn haiku_boot_id_kept_in_rootfs() {
+        let a = boot_id().unwrap().unwrap();
+        assert_eq!(boot_id().unwrap().unwrap(), a);
+        let t = std::fs::read_link(BOOT_ID_LINK).unwrap();
+        assert_eq!(t.to_str(), Some(a.as_str()));
+        eprintln!("boot id {}", a.as_str());
+    }
+
+    /// The boot identity (RT14): the first call makes the link, every
+    /// later one reads the same (its bytes not drawn again); a link of
+    /// another's, or one that names no identity, is an error and stays.
+    #[test]
+    fn boot_id_made_once_then_read() {
+        let t = Tree::new("boot-id");
+        let link = t.root().join("boot-id");
+        let calls = std::cell::Cell::new(0);
+        let fresh = |b: u8| {
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                let mut x = [b; 16];
+                x[0] = 0xab;
+                Ok(x)
+            }
+        };
+        let a = boot_id_at(&link, fresh(1)).unwrap();
+        assert_eq!(a.as_str(), "ab010101010101010101010101010101");
+        assert_eq!(std::fs::read_link(&link).unwrap().to_str(), Some(a.as_str()));
+        assert_eq!(boot_id_at(&link, fresh(2)).unwrap(), a);
+        assert_eq!(calls.get(), 1, "drawn once");
+        // A random source that fails: no link, an error.
+        let other = t.root().join("other");
+        let e = boot_id_at(&other, || Err("no source".to_string())).unwrap_err();
+        assert_eq!(e, "no source");
+        assert!(std::fs::symlink_metadata(&other).is_err());
+        // Something else at the link: refused, left as it is.
+        std::os::unix::fs::symlink("not-an-id", &other).unwrap();
+        assert!(boot_id_at(&other, fresh(3)).unwrap_err().contains("names no boot identity"));
+        assert_eq!(std::fs::read_link(&other).unwrap().to_str(), Some("not-an-id"));
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&other, "ab010101010101010101010101010101").unwrap();
+        assert!(boot_id_at(&other, fresh(4)).unwrap_err().contains("can't read"));
+        // Two at once: one makes it, both get that one.
+        let race = t.root().join("race");
+        let got: Vec<BootId> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let race = &race;
+                    sc.spawn(move || boot_id_at(race, move || Ok([i + 0x10; 16])).unwrap())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(got.iter().all(|g| *g == got[0]), "{got:?}");
+        assert_eq!(std::fs::read_link(&race).unwrap().to_str(), Some(got[0].as_str()));
+        // What parses as one.
+        assert!(BootId::parse("0123456789abcdef0123456789abcdef").is_some());
+        assert!(BootId::parse("0123456789ABCDEF0123456789abcdef").is_none());
+        assert!(BootId::parse("0123456789abcdef").is_none());
+        assert!(BootId::parse("0123456789abcdef0123456789abcdeg").is_none());
+        assert!(BootId::parse("1800000000").is_none(), "an older mark's boot SECS");
     }
 
     /// ABRoot's /etc overlay, read in a source the stick opened: the

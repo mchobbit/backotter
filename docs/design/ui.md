@@ -530,7 +530,9 @@ rescue-gui/
   PySide6 or PyQt6, through `qtcompat.py` only; a test fails if any
   other file imports either.  `BKO_QT_BINDING=pyside6|pyqt6` forces one;
   otherwise PySide6 if it imports, else PyQt6.  The Linux stick and
-  FreeBSD use PySide6; OpenBSD and NetBSD package only PyQt6.
+  FreeBSD use PySide6; OpenBSD 8.0 packages both (pyside6 6.11.2,
+  py3-qt6 6.11.0), NetBSD only PyQt6 (PySide6 is in pkgsrc-wip only;
+  the port study, gui-ports/report.md).
   `qtcompat` exports PySide6's names (Signal, Slot, Property for PyQt6's
   pyqtSignal, pyqtSlot, pyqtProperty) and smooths what differs: an
   exception in a slot is printed and the loop goes on in both (PyQt6

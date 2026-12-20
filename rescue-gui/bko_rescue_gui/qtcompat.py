@@ -5,7 +5,8 @@ from here; tests/test_protocol.py fails on a direct import.
 
 The binding: BKO_QT_BINDING=pyside6 or pyqt6 forces one (and fails if it
 is missing); otherwise PySide6 if it imports, else PyQt6.  PySide6 is the
-Linux stick's and FreeBSD's; OpenBSD and NetBSD package only PyQt6.
+Linux stick's and FreeBSD's; OpenBSD 8.0 packages both (pyside6 6.11.2,
+py3-qt6 6.11.0); NetBSD only PyQt6 (PySide6 is in pkgsrc-wip only).
 
 What differs between the two, and what this module does about it:
 - Signal/Slot/Property are pyqtSignal/pyqtSlot/pyqtProperty in PyQt6:

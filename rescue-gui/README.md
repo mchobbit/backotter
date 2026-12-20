@@ -16,7 +16,8 @@ PySide6 or PyQt6, drawn by Qt's software renderer
 (`QT_QUICK_BACKEND=software`): no GPU driver, no shader effects.
 `bko_rescue_gui/qtcompat.py` picks the binding: `BKO_QT_BINDING=pyside6`
 or `pyqt6` forces one, otherwise PySide6 if it imports, else PyQt6 (the
-Linux stick and FreeBSD have PySide6; OpenBSD and NetBSD only PyQt6).
+Linux stick and FreeBSD have PySide6, OpenBSD packages both, NetBSD
+only PyQt6).
 Every module imports Qt from qtcompat only; a test fails on a direct
 `PySide6` or `PyQt6` import.  `--debug` prints the binding and Qt
 versions first.

@@ -1,5 +1,5 @@
 # bko-rescue-gui under PyQt6 instead of PySide6 (bko_rescue_gui/qtcompat.py;
-# OpenBSD and NetBSD package only PyQt6), for check.sh's second binding:
+# NetBSD packages only PyQt6), for check.sh's second binding:
 #   python3 -m venv --without-pip VENV
 #   python3 -m pip --python VENV/bin/python install --require-hashes -r requirements-pyqt6.txt
 # The hashes are of the x86_64 manylinux wheels the farm's Python 3.13 takes

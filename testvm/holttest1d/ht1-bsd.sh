@@ -63,11 +63,25 @@ JSON_RUN=""
 ESPFMT=""
 [[ $VARIANT != espfmt ]] || ESPFMT=1 VARIANT=img
 # t2-only-end
+# t2-only: bs2
+# "bs2" (docs/design/bs2-all.md, A6): a BackShot2 case, run as a plain run
+# with the hooks of testvm/backshot2/ht1-bsd-bs2-PLATFORM.sh (sourced below,
+# once PLAT is known; bs2_* there), in BS2_NAME.  (No Test2 cell's: these
+# blocks do nothing in any other run.)
+BS2_RUN=""
+[[ $VARIANT != bs2 ]] || BS2_RUN=1 VARIANT=""
+# t2-only-end
 case $VARIANT in ""|bigger|oneshot|img) ;; *) echo "HT_VARIANT: bigger, oneshot or img" >&2; exit 2 ;; esac
 GV=$G${VARIANT:+-$VARIANT}
 # t2-only: json
 [[ -z $JSON_RUN ]] || GV=$G-json
 [[ -z $ESPFMT ]] || GV=$G-espfmt
+# t2-only-end
+# t2-only: bs2
+if [[ -n $BS2_RUN ]]; then
+    [[ -n ${BS2_NAME:-} ]] || { echo "ht1-bsd: HT_VARIANT=bs2 needs BS2_NAME (bs2-host tier1 sets it)" >&2; exit 2; }
+    GV=$BS2_NAME
+fi
 # t2-only-end
 PORT=${HT_PORT:-2690}
 export SSH_PORT=$PORT
@@ -146,6 +160,13 @@ esac
 GUSER=${GUSER:-root}
 # Where the rescuer keeps the repository and the tools: root's home.
 RH=/root; [[ $PLAT == haiku ]] && RH=/boot/home
+# t2-only: bs2
+if [[ -n $BS2_RUN ]]; then
+    [[ -r $T/backshot2/ht1-bsd-bs2-$PLAT.sh ]] || { echo "ht1-bsd: no BackShot2 case mode for $PLAT (no $T/backshot2/ht1-bsd-bs2-$PLAT.sh)" >&2; exit 2; }
+    # shellcheck source=../backshot2/ht1-bsd-bs2-haiku.sh
+    . "$T/backshot2/ht1-bsd-bs2-$PLAT.sh"
+fi
+# t2-only-end
 # +img (ImgTest2's panel, as ht1.sh's HT_VARIANT=img): the rebuild runs in
 # BackOtter's own rescue image of this system, the --test image t2-host tool
 # img pin pinned, as the first disk through a 16 GiB throwaway overlay
@@ -1630,10 +1651,17 @@ phase_rebuild() {
     local try=$R/rescuer-try.qcow2
     rm -f "$try"; qemu-img create -q -f qcow2 -b "$RESC" -F qcow2 "$try"
     local grow=0; [[ $VARIANT == bigger ]] && grow=$((1 << 30))
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || bs2_grow || return
+    # t2-only-end
     rm -f "${dst[@]}" "$R/decoy.qcow2"
     for ((i = 0; i < n; i++)); do
         qemu-img create -q -f qcow2 "${dst[i]}" "$(($(size_of "${imgs[i]}") + grow))"
     done
+    # t2-only: bs2
+    # (A case mode whose targets grow its disks by different amounts makes them again here.)
+    [[ -z $BS2_RUN ]] || ! declare -F bs2_targets >/dev/null || bs2_targets || return
+    # t2-only-end
     qemu-img create -q -f qcow2 "$R/decoy.qcow2" "$(size_of "$gimg")"
     # (+img: the rescuer is the image, reached with the run's key, from here
     # to the rebuild's end.)
@@ -1781,6 +1809,9 @@ phase_rebuild() {
     }
     map+=("${erase[@]}")
     local repo=(--repo $RREPO/repo --password-file $RREPO/repo-password --archiver $RARCH --snapshot "latest:/mnt/src")
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || bs2_load_args || { vm_down "$rkey"; return; }
+    # t2-only-end
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_private_args
     # t2-only-end
@@ -2148,6 +2179,9 @@ phase_verify() {
     [[ $PLAT != illumos ]] || be_boot_restored
     vm_down "$gkey"
     local grow=(); [[ $VARIANT == bigger ]] && grow=(--grow $((1 << 30)))
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || bs2_judge_args
+    # t2-only-end
     if python3 "$HERE/judge.py" "${grow[@]}" "$R/dumps/src.json" "$R/dumps/restored.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
@@ -2164,6 +2198,9 @@ say "HoltTest1 $G ($PLAT), run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 be_sh=(); [[ $PLAT != illumos ]] || be_sh=("$HERE/ht1-illumos-be.sh")
 if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" "$HERE/img-boot.d/$PLAT.json" "$T/../stick/boot-test.py" "${be_sh[@]}"
 else ht_manifest "$rimg" "${be_sh[@]}"; fi
+# t2-only: bs2
+[[ -z $BS2_RUN ]] || bs2_wrap
+# t2-only-end
 for p in "${PHASES[@]}"; do ht_phase_start "$p"; "phase_$p"; ht_phase_end "$p"; done
 # t2-only: json
 [[ -z $JSON_RUN ]] || json_done

@@ -1,5 +1,5 @@
 """S5's plants proven locally on the real planner (OG2_CARGO=1: it builds holt's bs2_plan test binary,
-release and offline, in four overlaid copies of the checkout: several minutes each).  No root, no
+release and offline, in six overlaid copies of the checkout: several minutes each).  No root, no
 host: tier 0's plan and og2's plan-text checks only (§10's S5 rows; the dry runs and tier 1 wait for
 Bigfoot).  Each copy: OG2_LOCAL/s5-copy-NAME (overlay/apply.sh --from, never the checkout)."""
 
@@ -10,9 +10,9 @@ import subprocess
 import unittest
 
 import og2test
-from og2lib import layouts as L, local as LC
+from og2lib import layouts as L, local as LC, plansh as PSH
 
-PLANTS = ("s5-unaligned-start", "s5-ext4-b-dropped", "s5-fit-under-1mib")
+PLANTS = ("s5-unaligned-start", "s5-ext4-b-dropped", "s5-fit-under-1mib", "s5-label-exec", "s5-label-changed")
 
 
 @unittest.skipUnless(os.environ.get("OG2_CARGO") == "1", "OG2_CARGO=1: real cargo builds on plant copies")
@@ -73,6 +73,16 @@ class PlantsOnTheRealPlanner(unittest.TestCase):
                 break
         return out
 
+    def names(self):
+        """A name break (ext label of vda1, xfs label of vda3) of every variant: accepted (2026-12-20)."""
+        out = []
+        for dev in ("vda1", "vda3"):
+            for v in L.Name.variants:
+                out.append(L.og2_case(L.base_case("alpine324", None, 1), "layout.outside-rules",
+                                      [{"op": "name", "variant": v, "where": "label", "dev": dev,
+                                        "value": f"og2{L.Name.PIECES[v]}x"}]))
+        return out
+
     def test_clean_head(self):
         self.assertEqual(self.judge(None, "layout.tier0", [self.aligned(), self.ext_bs()]),
                          [("PASS", None), ("PASS", None)])
@@ -80,6 +90,9 @@ class PlantsOnTheRealPlanner(unittest.TestCase):
         cases = [L.draw_case(self.b, "layout.tier0", "alpine324", None, self.alp, s) for s in range(150)]
         got = self.judge(None, "layout.tier0", cases)
         self.assertEqual([x for x in got if x[0] != "PASS"], [])
+        if PSH.find_bash():
+            got = self.judge(None, "layout.outside-rules", self.names())
+            self.assertFalse([x for x in got if x[1] and x[1].startswith("label-exec:")], got)
 
     def test_unaligned_start_plant(self):
         self.assertEqual(self.judge("s5-unaligned-start", "layout.tier0", [self.aligned()]),
@@ -92,3 +105,13 @@ class PlantsOnTheRealPlanner(unittest.TestCase):
     def test_fit_under_1mib_plant(self):
         got = self.judge("s5-fit-under-1mib", "layout.outside-rules", self.nofits())
         self.assertIn(("FINDING", "accepted:nofit:under-1mib"), got)
+
+    @unittest.skipUnless(PSH.find_bash(), "no bash 4 or newer here")
+    def test_label_exec_plant(self):
+        got = self.judge("s5-label-exec", "layout.outside-rules", self.names())
+        self.assertIn(("FINDING", "label-exec:cmdsub"), got)
+
+    @unittest.skipUnless(PSH.find_bash(), "no bash 4 or newer here")
+    def test_label_changed_plant(self):
+        got = self.judge("s5-label-changed", "layout.outside-rules", self.names())
+        self.assertIn(("FINDING", "label-changed:squote"), got)

@@ -17,13 +17,16 @@ moved to dracut. Its installer is no longer Ubiquity: it is Mint's own
   below.
 - BackShot1 on x13 (bs1-all row `bs-mint27`, run 20261220-150227): I, R
   and B PASS. See "The BackShot1 run", below.
-- The restore comparison, from that run's records (no farm guest): judge.py
-  0 differences of 965 fields, bs1-manifest 0 unexpected, for round R; for
-  round B only the on-drive counts. No fsmeta.py record exists. See "The
-  restore comparison", below, for what that covers and what it doesn't.
-  The user's approval of it is still owed.
+- The restore comparison, from that run's records (no farm guest): for
+  rounds R and B alike, judge.py 0 differences of 965 fields and
+  bs1-manifest 0 unexpected, every path read by hand; and, from the two
+  backups' snapshots and a read-only walk of x13, hard-link groups, atimes,
+  directory mtimes, inode flags, project IDs and sparse files compared too
+  (no difference the restore made beyond load's boot stage). No fsmeta.py
+  record exists. See "The restore comparison", below, for what that covers
+  and what it doesn't. The user's approval of it is still owed.
 - Not run: a HoltTest (Mint 27 has no farm guest, and an OS branch adds
-  none).
+  none; "The restore comparison", below, says what one would take).
 
 Every fact in the sections up to "A bootstrap" comes from reading the ISO's
 files without root. The rehearsal (below) is the first install and boot.
@@ -497,7 +500,10 @@ baseline and bko-holt dump). Result: **I, R and B PASS.**
 Mint 27 has no farm guest, and an OS branch adds none, so there is no
 HoltTest and no fsmeta.py record of a restored disk. What was compared
 instead (2026-12-20, on Bigfoot, from the records above; the outputs and
-the script that lists the paths are in `~/backotter-work/mint27-judge/`):
+the script that lists the paths are in `~/backotter-work/mint27-judge/`;
+round B's records and R's verify records were copied there read-only from
+x13's drive later that day, under `drive/`, their sha256s matching the
+drive's, `drive-sums.txt`):
 
 **Round R, by bko-holt's dumps (judge.py).** B's phase 1 ran on the system
 R had restored, after its first boot and R's verify. So B's `layout.json`
@@ -521,11 +527,19 @@ The dump holds no NVRAM entry list, so judge.py doesn't see the NVRAM; that
 is BackShot1's "firmware booted the restored ESP's entry" check and its
 entry count.
 
+R's own verify also made a dump of the restored system (`after.json`, its
+"bko-holt dump works" check, in the first minutes of the restored boot).
+judge.py on R's `layout.json` and that `after.json`: **0 differences, 14
+ignored, of 965 fields** (the same classes; one free-blocks field fewer).
+
 **Round R, file by file (bs1-manifest).** `bs1-manifest --compare` of R's
 baseline manifest against B's baseline manifest (the same restored system,
 a minute or two after the on-drive verify's manifest): missing 23, added 28, changed
 372, xattrs 1, of which unexpected 0. That matches the on-drive verify's
-counts (371 changed there; one more runtime file moved in between). Every path, by class:
+counts (371 changed there; one more runtime file moved in between). The
+on-drive verify's own manifest-after, listed path by path the same way
+(`r-verify-paths.tsv`), is this list less `swapfile`, whose pages hadn't
+changed yet when verify ran. Every path, by class:
 - **missing 23:** 22 are `var/tmp/systemd-private-*` directories of the
   source's running services (they are made per boot); 1 is
   `var/lib/lightdm/.local/share/gvfs-metadata/root-*.log`, a journal with a
@@ -541,7 +555,11 @@ counts (371 changed there; one more runtime file moved in between). Every path, 
   - 312 under `boot/grub/` (305 in `x86_64-efi/`, `grub.cfg`, `grubenv`,
     fonts, locale): **mtime only**, the same bytes. load's boot stage ran
     grub-install and update-grub, which wrote them again with the same
-    content (`grub.cfg` too: the restored UUIDs are the source's);
+    content (`grub.cfg` too: the restored UUIDs are the source's).
+    Corrected below ("Metadata bs1-manifest doesn't compare"): 310 are
+    load's; `grub.cfg` and `grubenv` were last written at the first boot,
+    and `grub.cfg` has the source's bytes only after Mint's title fix-up
+    at that boot;
   - 8 on the ESP (`EFI/ubuntu/{shimx64,grubx64,mmx64}.efi`, `BOOTX64.CSV`,
     `grub.cfg`, `EFI/BOOT/{BOOTX64,fbx64,mmx64}.efi`): mtime only, the
     same bytes, from the same grub-install;
@@ -563,37 +581,220 @@ counts (371 changed there; one more runtime file moved in between). Every path, 
   mask stays `r--`, the mode 0640). The directory's access and default
   ACLs are the source's.
 
-**Round B: counts only.** B's manifest-after and the dump of B's restored
-system stay on the backup drive, on x13, and x13 is done; nothing of them
-is on Bigfoot. So for B there is only the on-drive verify: missing 23,
-added 25, changed 375, xattrs 1, 0 unexpected, and its 10 checks. The
-classes are presumably those of R (the same system, one round later), but
-B's paths were **not** looked at one by one, and judge.py was **not** run
-on B.
+**Round B, by bko-holt's dumps (judge.py).** B's source dump is B's
+`layout.json` (phase 1, on the system R restored); the restored side is
+the dump B's verify made (`restores/20261220-162305/after.json`, copied
+from the drive). judge.py, plain form: **0 differences, 12 ignored, of 965
+fields** (the dump's time 2, usage 7, `mkfs_time` of /boot and root 2 —
+`--load-wipes` made them anew — and the initramfs's size 1). R's source
+dump (the original install) against B's restored dump, two rounds
+compounded: also 0 differences (14 ignored).
+
+**Round B, file by file (bs1-manifest).** B's baseline manifest against
+B's manifest-after (verify's, the restored system's first boot), listed
+path by path (`b-paths.tsv`, the same mdiff.py): missing 23, added 25,
+changed 375, xattrs 1, of which unexpected 0, 333245 files; the counts are
+the on-drive verify's (`b-cmp.txt` matches `compare.txt`). No path has a
+changed mode or owner. Every path, by class:
+- **missing 23:** the 22 `var/tmp/systemd-private-*` entries of the
+  source's boot (11 services, each a directory and its `tmp`), and gvfs's
+  `root-d887a318.log` (random name).
+- **added 25:** the same 11 services' 22 entries of the restored boot,
+  gvfs's new `root-1be0d2a1.log`, `var/log/dmesg.2.gz` (the boot's dmesg
+  rotation pushed the source's `dmesg.1.gz` down), and journald's
+  `system@000663133bd2d641-….journal~`. That one is the source's
+  `system.journal` renamed as dirty at the restored boot: its
+  `user.crtime_usec` and ACL are the source's file's, and its mtime
+  (15:38:32 UTC) falls inside B's backup (15:37:30–15:38:38), so it holds
+  the snapshot's bytes; journald renamed it and wrote nothing to it.
+- **changed 375:**
+  - 312 under `boot/grub/` and 8 on the ESP: **mtime only** (same size and
+    sum), the same 320 paths as in R; load's grub-install and update-grub,
+    but for `grub.cfg` and `grubenv`, last written at the first boot
+    (below);
+  - `boot/initrd.img-7.0.0-48-generic`: size, mtime and sum; load's
+    `update-initramfs -u -k all`;
+  - `swapfile`: sum only;
+  - 22 under `var/log/`: Xorg.0.log{,.old}, auth.log, boot.log, cups's
+    access_log and error_log, dmesg, dmesg.0, dmesg.1.gz (the rotation),
+    gpu-manager.log, kern.log, lightdm's three logs, mintsystem.log,
+    syslog, sysstat/sa20, the two ubuntu-system-adjustments logs, wtmp,
+    the journal's `system.journal`, and `bko-holt/load.log` (B's restore
+    log, written over R's: load writes it by design);
+  - 20 under `var/lib/`: NetworkManager's lease and timestamps, alsa's
+    `dmics-nhlt.json`, bluetooth's attributes, boltd's three, lightdm's
+    `.Xauthority`, greeter state, gvfs `root` and wireplumber state,
+    plymouth's boot-duration, systemd's random-seed and timesync clock,
+    ubuntu-drivers-common's `last_gfx_boot`, upower's five history files;
+  - 6 under `etc/cups/`: the printer's `.ppd` and `.ppd.O` (mtime only),
+    `printers.conf{,.O}` and `subscriptions.conf{,.O}` (cups-browsed
+    re-adds the network printer at boot); 4 under `var/cache/` (cups and
+    cups-browsed); `var/spool/cups/tmp/cups-dbus-notifier-lockfile`.
+- **xattrs 1:** `var/log/journal/<machine-id>/system.journal`, journald's
+  new file: a new `user.crtime_usec`; its ACL is the same as the source's
+  file's this time, since the source's (made at R's restored boot) had
+  already inherited the directory's default ACL (`r-x` group entry).
+
+Against R's list: B lacks R's four first-restore additions
+(`var/log/bko-holt/`, its `load.log`, `dmesg.1.gz`, the `.ppd.O`), which
+the source now had; `load.log`, `dmesg.1.gz` and `.ppd.O` move to
+"changed", and `dmesg.2.gz` is new. Nothing else differs between the two
+lists (the `systemd-private` names and gvfs's random names aside).
+Nothing in B was unexpected.
+
+**Metadata bs1-manifest doesn't compare: from the snapshots.** The source
+disks are gone, but each backup's snapshot keeps its source's metadata as
+phase 1 read it from the read-only tree: rustic-bko's node list gives each
+path's mode, owner, size, mtime, atime, inode number and link count,
+xattrs, and the generic attributes `linux.inode_flags`,
+`linux.project_id`, `unix.sparse` and `linux.fat_attrs`. Read with
+`rustic-bko ls --json --long latest` on x13 (the drive's bs1-rustic, no
+cache, the FIFO in /run; read-only, the REST store untouched), into
+`snap/`:
+- **R:** R's snapshot `1a3a8801` (the original install) against B's
+  snapshot `b350943d` (R's restored system, about 3 minutes into its first
+  boot) — R's source against R's restore, both as rustic-bko read them.
+- **B:** B's snapshot `b350943d` against a walk of x13 as it ran (B's
+  restored system, its first boot, 52 minutes up). The walk
+  (`statwalk.py`, piped over SSH, nothing written on x13) reads no file's
+  data: lstat, the xattrs, the inode flags, project ID and FAT attributes
+  by ioctl on an `O_NOATIME` fd, `SEEK_HOLE`, and directory listings
+  through `O_NOATIME` fds; the atimes of /usr, /usr/share and /etc were the
+  same before and after it. 60 snapshot paths under /run, /tmp, /proc,
+  /sys and /dev (files on the root file system under those mount points)
+  can't be seen by a walk and were left out.
+
+`snapcmp.py` compares the two; `timeclass.py` sorts each time difference
+by when the restored side's value was set: before the restore, during it
+(R 15:28:59–15:33:23 UTC, B 16:23:05–16:27:41 UTC: load's boot stage), or
+after it (the running system). Results (`r-meta.*`, `b-meta.*`):
+
+| | R | B |
+|---|---|---|
+| paths compared | 333217 | 333162 |
+| hard-link groups (all regular files with nlink > 1) | 16 = 16, the same members | 16 = 16, the same members |
+| inode flags, project IDs | all 0 both sides | all 0 both sides |
+| sparse files | 1 = 1 (`usr/lib/locale/locale-archive`) | the same |
+| FAT attributes | none recorded (the defaults) | ESP files archive only, directories directory only: the defaults |
+| xattrs | 1 (`system.journal`, above) | 1 (the same) |
+| mode or owner | 0 | 1: `etc/fwupd/fwupd.conf` 0644 → 0640 |
+| atimes (files, symlinks) | 4043: 4041 after the restore, 2 rotation | 4162: 4159 after, 3 rotation |
+| directory atimes | 257, all after the restore | 275, all after |
+| mtimes (files, symlinks) | 371: 319 during, 48 after, 4 rotation | 387: 320 during, 61 after, 6 rotation |
+| directory mtimes | 24: 4 during, 20 after | 41: 5 during, 36 after |
+
+- **Hard links:** 16 groups each side (`usr/bin/coreutils` and its 115
+  `usr/lib/cargo/bin/coreutils/*` links, `perl`/`perl5.40.1`,
+  `unzip`/`zipinfo`, ...), every group whole (its link count is its size).
+  Inode *numbers* are not kept (R: 45 of 333217 the same; B: 40655), as no
+  file-level restore onto a new file system keeps them; fsmeta.py doesn't
+  compare them either.
+- **During the restore:** only what load's boot stage writes: 310 of the
+  312 `boot/grub/` files and the 8 ESP files (mtime only), the initramfs,
+  `var/log/bko-holt/load.log`, and the directories `/boot`, `/boot/grub`,
+  `boot/grub/{locale,x86_64-efi}` and (B) `var/log/bko-holt`. **No atime
+  was set during the restore**: every atime that differs was set by the
+  running system afterwards, though the boot stage's chroot reads
+  thousands of files. The other two `boot/grub/` files were written again
+  at the restored boot itself (R 15:34:34, B 16:28:41 UTC), ending with
+  the source's bytes, so the bs1-manifest lines above that put all 312 on
+  load are right for 310:
+  - `grubenv`: grub2-common.service's "Record successful boot", at every
+    boot (the original install's first boot did it too, 15:22:38);
+  - `grub.cfg`: load's update-grub wrote it with GRUB's own menu title
+    "Ubuntu", and Mint's `ubuntu-system-adjustments-adjust-grub-title`
+    put "Linux Mint 27 Xfce" back at the first boot (its log, read on
+    x13: "Grub title found: Ubuntu ... Replaced title and/or vt_handoff
+    in /boot/grub/grub.cfg"). So between the restore and the first boot
+    the restored grub.cfg's menu titles were not the source's; that boot
+    makes them so, as after any update-grub on Mint. The original
+    install's grub.cfg kept its install-time mtime (15:09:13): the
+    installer had already set the title.
+- **Rotation:** the "before" rows are rotated files that keep the times of
+  the file they were (B's `dmesg.0` has the source's `dmesg` mtime and
+  atime to the nanosecond; likewise `Xorg.0.log.old`, `dmesg.1.gz`, CUPS's
+  `.O` copies).
+- **After the restore:** the runtime files of the classes above, plus, in
+  B only (the walk ran later): anacron's `cron.daily` (16:33:41 UTC, 5
+  minutes after boot) and the fwupd-refresh timer's first fwupd (17:10:06
+  UTC). They added 64 paths (`var/backups/aptitude.pkgstates.0`, Python
+  `__pycache__` of apt, aptkit and mintsysadm, `var/cache/fwupd`,
+  `var/lib/fwupd`, `var/lib/linuxmint/mintsysadm`) and the
+  `var/spool/anacron` and `var/lib/systemd/timers` stamps. fwupd 2.1.6 also
+  made `etc/fwupd/fwupd.conf` 0640 at its start: its ctime is 17:10:07 UTC,
+  fwupd's start; B's verify manifest (16:29 UTC) still had 0644, the
+  source's, and mtime and content are the source's. Not restore output.
+- B's "added" count is 90: the snapshot root `/` (a comparison artifact),
+  the manifest's 25, and those 64.
 
 **What this does not cover:**
-- **No fsmeta.py comparison.** fsmeta.py needs a walk of the source and of
-  the restored disk; neither record exists, and x13 may not be used again
-  for one. So these were not compared: hard-link groups and inode identity
-  (bs1-manifest records no link count for an ordinary file), atimes,
-  directory mtimes and sizes (bs1-manifest compares a directory's mode and
-  owner only), inode flags (recorded, not compared), device numbers'
-  details, sparse files' holes, and project IDs.
+- **No fsmeta.py record, and none can be made now.** fsmeta.py hashes
+  every file, which on x13's relatime mounts would change the atimes it
+  records (its own doc asks for a noatime mount); a read-only run would
+  need a remount, and the source disks are gone. The snapshot comparison
+  above stands in for it, with these limits:
+  - the source side is what rustic-bko recorded, not an independent walk:
+    a field the archiver failed to record would be missed on both sides
+    (in R) or show only as a difference (in B);
+  - holes are compared as "sparse or not", not by fsmeta's hole blocks;
+    content by bs1-manifest's sums, not fsmeta's; ctimes not at all
+    (unrestorable);
+  - R's restored side is B's snapshot, read 3 minutes into the restored
+    boot; B's is 52 minutes in, after anacron and fwupd: runtime noise
+    is sorted by time, not avoided;
+  - device nodes: none on the walked file systems.
+  A restored-side fsmeta.py record was not captured: the walk's record
+  (`snap/B-restored-walk.jsonl.gz`) already serves as this system's
+  metadata baseline, and fsmeta.py's own would have to change atimes.
 - bs1-manifest's expected classes are broad (`var/log/*`, `var/lib/*`,
   `var/tmp/*`, `boot/grub/*`, `boot/efi/*`, `etc/cups/*`): a loss there
-  would also count as expected. For R every such path was read by hand
-  (above); for B it was not.
-- R's dump on the restored side was made by B's phase 1, not by a
-  dedicated dump; any field that a few minutes of running changes is
-  ignored by judge.py anyway.
+  would also count as expected. For R and B every such path was read by
+  hand (above).
 - Only plain (R) and `--load-wipes` (B) restores; no `--reformat`, no
   restore to another disk, no grow or fit.
-- One machine (x13) and one install; no HoltTest repetition.
+- One machine (x13) and one install; no HoltTest repetition. A HoltTest
+  needs a farm guest `mint27`, which an OS branch doesn't add (CLAUDE.md,
+  "OS branches"; pearOS's branch did, on the user's decision of
+  2026-12-12). What it would take, on the main machine or by the user's
+  leave here:
+  1. a guest builder: a guest mode for `mint27-bootstrap-qemu.sh`
+     (`MINT27_GUEST=NAME`, `MINT27_GUEST_SETUP=FILE`), as make-pearos.sh
+     and make-ultramarine.sh have: the live-installer layout (ESP, ext4
+     /boot, LUKS2 `cryptroot`, swapfile) on a 32 GiB virtio disk, OVMF
+     without Secure Boot, a serial console (`console=ttyS0`), the
+     passphrase typed by console-boot.py at cryptsetup's prompt, root's
+     password and key, multi-user.target, a check boot, and the qcow2
+     snapshot `fresh-install`; `vm-run-options`
+     `--uefi --no-secure-boot --guest-vars uefi-vars.fd`; a
+     `rebuild-one.sh` recipe;
+  2. the ISO: `linuxmint-27-xfce-64bit.iso`, sha256 `fe25a1fd…8ff25`
+     (kernel.org's linuxmint/stable/27/; a copy on Bigfoot,
+     `~/backotter-work/mint27-inputs/fau/`), in
+     `/bkoscratch/rebuild-inputs/mint27` on the building host;
+  3. the build on Chopin (or a pick-host host, `cmp-run.sh --reserve`),
+     from a `-wt` copy;
+  4. a first HoltTest1 cell by hand (ht1.sh), whose fsmeta and judge the
+     user approves;
+  5. `vm-store publish mint27` on Chopin, with the user's OK (only Chopin
+     talks to Bigfoot's store; later refreshes by `vm-update --ship`, never
+     by copying images);
+  6. on main: `classes.json` (a holt family: M beside mint22, or U;
+     `holt.uefi`), `holt/spec.json` (linux, uefi, nvboot-efivars.sh,
+     console-boot.py), `guest/spec.json` (apt, `established` false),
+     `holds.json` until its corpus dump is in, `estimates.tsv`,
+     `holttest1d/ram-sizes.tsv`, the holttest1all batch line and README
+     row, and the corpus dump (`holt/tests/corpus/README.md`, "Adding a
+     source").
 
-**Result:** for R, judge.py 0 differences and bs1-manifest 0 unexpected,
-with every difference accounted for above; for B, 0 unexpected by count.
-That is evidence, not an fsmeta/judge PASS in the HoltTest sense, and it
-needs the user's approval.
+**Result:** for R and for B, judge.py 0 differences and bs1-manifest 0
+unexpected, every path read and accounted for; hard-link groups, inode
+flags, project IDs, sparse files and xattrs the same as the source's; no
+atime set by the restore; mtimes changed only by load's boot stage and,
+later, by the running system. One mode change, made by fwupd after
+verify. One transient: until the first boot the restored grub.cfg carries
+update-grub's "Ubuntu" menu title, which Mint's own boot service puts back
+to the source's. That is evidence, not an fsmeta/judge PASS in the
+HoltTest sense, and it needs the user's approval.
 
 ## Unverified assumptions
 
@@ -653,7 +854,18 @@ but for the user's comparison of the fingerprint; 6 is still open.
   stick boot (bko-holt refuses `remake_after_restore`; "The BackShot1 run",
   above). Not Mint-specific; not fixed.
 - **For the gate:** the user's approval of the restore comparison ("The
-  restore comparison", above: judge.py and bs1-manifest on round R, counts
-  only for B, no fsmeta.py record). No HoltTest: Mint 27 has no farm guest,
-  and an OS branch adds none; a guest would be the main machine's to add.
-  BackShot1 on x13: PASS (I, R, B).
+  restore comparison", above: judge.py and bs1-manifest path by path on
+  rounds R and B, the snapshot metadata comparison for both, no fsmeta.py
+  record). No HoltTest: Mint 27 has no farm guest, and an OS branch adds
+  none; the six steps a guest `mint27` would take are listed there ("What
+  this does not cover"), for the user to decide. BackShot1 on x13: PASS
+  (I, R, B).
+- **load's update-grub on Mint:** the restored grub.cfg's menu titles are
+  GRUB's "Ubuntu" until the first boot's
+  `ubuntu-system-adjustments-adjust-grub-title` puts Mint's back. The
+  bytes end as the source's; a restore whose first boot never ran that
+  service would keep the "Ubuntu" title. Not changed (it is what any
+  update-grub on Mint does); flagged for the user.
+- **Can't be closed without another install or restore:** an fsmeta.py
+  record of a source and its restore; a HoltTest (needs the guest);
+  `--reformat`, another disk, grow or fit; a second machine.

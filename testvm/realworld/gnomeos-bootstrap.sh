@@ -148,6 +148,31 @@ USAGE="usage: gnomeos-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME (stage 1, on the
 # erased_note: once stage 1 has started erasing, every failure says so.
 erased_note() { [[ -z ${ERASED:-} ]] || printf ' (%s is erased now: fix the cause, then run stage 1 again)' "$DISK"; }
 die() { echo "gnomeos-bootstrap: $*$(erased_note)" >&2; exit 1; }
+
+# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
+# global variable GUID's) says on: its value, the byte after the four of
+# attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
+# that is there but can't be read, isn't four bytes of attributes and one
+# of value, or holds anything else dies rather than passing for off.  od
+# reads the whole variable, no -j or -N: the rescue's od (Ubuntu 26.10's
+# uutils 0.12) fails "cannot skip past end of combined input" on an
+# efivarfs file it is asked to skip in, where GNU od reads it.
+secure_boot_on() {
+    local out b=() x
+    [[ -e $1 || -L $1 ]] || return 1
+    out=$(od -An -t u1 -v "$1" 2>&1) || die "can't read $1 (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || die "can't read $1 (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    done
+    (( ${#b[@]} == 5 )) || die "can't read $1: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+    case ${b[4]} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) die "$1's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told" ;;
+    esac
+}
+
 step() { echo "== $(date +%T) $*"; }
 plain_host() { [[ $1 =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
 
@@ -407,9 +432,7 @@ stage1() {
     [[ $ISO == /* && $KEYS == /* ]] || die "ISO and KEYS_DIR take absolute paths"
     [[ $EUID -eq 0 ]] || die "run it as root"
     [[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI"
-    local sb
-    sb=$(od -An -tx1 -j4 -N1 "$SECUREBOOT" 2>/dev/null | tr -d ' \n' || true)
-    [[ $sb != 01 ]] || die "Secure Boot is on: GNOME's shim isn't signed by Microsoft, and the first boot's credentials need it off (turn it off in the firmware)"
+    ! secure_boot_on "$SECUREBOOT" || die "Secure Boot is on: GNOME's shim isn't signed by Microsoft, and the first boot's credentials need it off (turn it off in the firmware)"
     [[ -s $ISO ]] || die "no $ISO"
     local f
     for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do

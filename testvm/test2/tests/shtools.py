@@ -10,7 +10,9 @@ Not a test file (no test_ prefix); a test imports it with tests/ on sys.path:
 and skips, saying which, when one isn't there (Homebrew's bash and
 coreutils give the Mac both).  gnu_first() puts GNU builds first on the test
 process's own PATH, for every script it runs.  sock_dir() is a directory short
-enough for a Unix socket's path under t2 self-test's long TMPDIR on a Mac."""
+enough for a Unix socket's path under t2 self-test's long TMPDIR on a Mac.
+uutils_od() and SecureBootRead are the rescue's od as Secure Boot checks meet
+it, and the cases every such check (secure_boot_on's form) must pass."""
 
 import atexit
 import os
@@ -113,3 +115,161 @@ def sock_dir(test, prefix="t2s-"):
     d = tempfile.mkdtemp(prefix=prefix, dir="/tmp")
     test.addCleanup(shutil.rmtree, d, True)
     return Path(d)
+
+
+# Secure Boot's variable, in efivarfs: EFI_GLOBAL_VARIABLE's GUID (a wrong one,
+# SB_BAD_GUID, was in mageia-, gentoo- and pclinuxos-bootstrap.sh: the check never
+# saw the variable), four bytes of attributes (NV|BS|RT: 6 or 7), then the value.
+SB_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+SB_BAD_GUID = "8be4df61-93ca-11d2-aa0d-e98c2b0e0b8c"
+SB_NAME = "SecureBoot-" + SB_GUID
+SB_ON, SB_OFF = b"\x06\x00\x00\x00\x01", b"\x06\x00\x00\x00\x00"
+UUTILS_OD_ERR = "od: cannot skip past end of combined input"
+
+
+def uutils_od(d, only=SB_GUID):
+    """D/od (D a directory, for PATH; returned): an od that fails on a skip or
+    a count (-j, -N, --skip-bytes, --read-bytes) as the rescue stick's does on an
+    efivarfs file (Ubuntu 26.10's uutils coreutils 0.12: "cannot skip past end of
+    combined input", rc 1, where GNU od reads it), and is the real od otherwise.
+    Only when an argument has ONLY in it (default: the EFI global variable GUID,
+    as in an efivarfs file's name; "" for any): a regular file it skips in."""
+    real = shutil.which("od")
+    od = Path(d, "od")
+    od.write_text("#!/bin/sh\n"
+                  "skip=no hit=no\n"
+                  'for a in "$@"; do\n'
+                  "    case $a in -j*|-N*|--skip-bytes*|--read-bytes*) skip=yes ;; esac\n"
+                  f"    case $a in *'{only}'*) hit=yes ;; esac\n"
+                  "done\n"
+                  f"if [ $skip = yes ] && [ $hit = yes ]; then echo '{UUTILS_OD_ERR}' >&2; exit 1; fi\n"
+                  f"exec '{real}' \"$@\"\n")
+    od.chmod(0o755)
+    return Path(d)
+
+
+def failing_od(d, words="od: some read error"):
+    """D/od: an od that says WORDS on stderr and fails, whatever it is asked."""
+    od = Path(d, "od")
+    od.write_text(f"#!/bin/sh\necho '{words}' >&2\nexit 1\n")
+    od.chmod(0o755)
+    return Path(d)
+
+
+
+def bash_function(text, name):
+    """NAME's text from a bash file's TEXT: one line `NAME() { ...; }`, or from
+    `NAME() {` to the first `}` alone on a line."""
+    import re
+    m = (re.search(rf"^{re.escape(name)}\(\) {{ .*; }}\n", text, re.M)
+         or re.search(rf"^{re.escape(name)}\(\) {{[^\n]*\n.*?^}}\n", text, re.M | re.S))
+    assert m, f"no function {name}"
+    return m.group(0)
+
+
+def sb_check(functions, var, first=None, call='secure_boot_on "$SB"', bash="bash"):
+    """FUNCTIONS (bash: the check and the die it calls), then CALL with SB=VAR and
+    the directory FIRST (or None) first on PATH, under set -euo pipefail, printing
+    "on" or "off": SecureBootRead's sb_run for a script whose check is a function."""
+    script = ("set -euo pipefail\n" + functions + f"\nSB='{var}'\n"
+              + (f"PATH='{first}':$PATH\n" if first else "")
+              + f"if {call}; then echo on; else echo off; fi\n")
+    return subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=60)
+
+class SecureBootRead:
+    """The cases for a script's Secure Boot check in linuxlite-bootstrap.sh's
+    form (secure_boot_on): no variable is off; the whole variable read, no -j or
+    -N (uutils_od); four bytes of attributes and one of value, 1 on, 0 off; there
+    but unreadable, another length or another value fails closed, od's own words
+    in the refusal.  A mixin, before unittest.TestCase.  The test class gives
+
+      sb_run(var, first): the check run on the variable file VAR (a Path, there
+        or not), with the directory FIRST (or None) first on PATH after anything
+        the script sets: a CompletedProcess whose stdout is "on" or "off" (a
+        line), or empty with a nonzero exit and the refusal on stderr;
+      sb_body(): the check's text, for the no-skip test;
+
+    and, for test_sb_wired, the script's text SB_TEXT, the assignment naming the
+    variable (SB_ASSIGN, e.g. "SB_VAR="), the check's call (SB_CALL), what must
+    come before it (SB_AFTER: efivarfs mounted) and after it (SB_BEFORE: the
+    first thing that touches the disk)."""
+
+    SB_TEXT = None
+    SB_ASSIGN = SB_CALL = ""
+    SB_AFTER = SB_BEFORE = ()
+
+    def sb_try(self, make=None, first=None):
+        with tempfile.TemporaryDirectory() as t:
+            v = Path(t, SB_NAME)
+            if make is not None:
+                make(v)
+            return self.sb_run(v, first)
+
+    def sb_state(self, data):
+        r = self.sb_try(None if data is None else lambda v: v.write_bytes(data))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.strip()
+
+    def sb_refused(self, make, first=None):
+        r = self.sb_try(make, first)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip(), "", r.stderr)
+        return r.stderr
+
+    def test_sb_variable(self):
+        self.assertEqual(self.sb_state(SB_ON), "on")
+        self.assertEqual(self.sb_state(SB_OFF), "off")
+        self.assertEqual(self.sb_state(b"\x07\x00\x00\x00\x01"), "on")
+        self.assertEqual(self.sb_state(None), "off")
+
+    def test_sb_fails_closed(self):
+        # There but unreadable (a directory: od fails, or reads nothing),
+        # empty, attributes only, a value that isn't 0 or 1, a value of more
+        # than SecureBoot's one byte, a dangling link: never "off".
+        self.assertIn("can't read", self.sb_refused(lambda v: v.mkdir()))
+        self.assertIn("can't read", self.sb_refused(lambda v: v.write_bytes(b"")))
+        self.assertIn("can't read", self.sb_refused(lambda v: v.write_bytes(SB_OFF[:4])))
+        self.assertIn("value is 2", self.sb_refused(lambda v: v.write_bytes(SB_OFF[:4] + b"\x02")))
+        self.assertIn("6 bytes", self.sb_refused(lambda v: v.write_bytes(SB_OFF + b"\x00")))
+        self.assertIn("can't read", self.sb_refused(lambda v: v.symlink_to(Path(v.parent, "gone"))))
+        if os.geteuid() != 0:     # (root reads a mode-000 file)
+            def unreadable(v):
+                v.write_bytes(SB_OFF)
+                v.chmod(0)
+            self.assertIn("can't read", self.sb_refused(unreadable))
+
+    def test_sb_rescue_od(self):
+        # The rescue's od can't skip in an efivarfs file: read whole, it
+        # tells on from off.
+        with tempfile.TemporaryDirectory() as b:
+            od = uutils_od(b)
+            for data, want in ((SB_OFF, "off"), (SB_ON, "on")):
+                r = self.sb_try(lambda v: v.write_bytes(data), od)
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, want), r.stderr)
+
+    def test_sb_od_failure_shown(self):
+        # A failing od's own words go into the refusal, not to /dev/null.
+        with tempfile.TemporaryDirectory() as b:
+            err = self.sb_refused(lambda v: v.write_bytes(SB_OFF), failing_od(b))
+        self.assertIn("can't read", err)
+        self.assertIn("od: some read error", err)
+
+    def test_sb_no_skip(self):
+        body = self.sb_body()
+        self.assertRegex(body, r"\bod -An -t ?u1 -v ")
+        self.assertNotRegex(body, r"\bod\b[^\n]* -[jN]")
+
+    def test_sb_wired(self):
+        if self.SB_TEXT is None:
+            self.skipTest("no script text given")
+        t = self.SB_TEXT
+        # EFI_GLOBAL_VARIABLE's GUID, the only SecureBoot variable named.
+        self.assertNotIn(SB_BAD_GUID, t)
+        self.assertIn(f"{self.SB_ASSIGN}/sys/firmware/efi/efivars/{SB_NAME}\n", t)
+        self.assertEqual(t.count("SecureBoot-"), 1)
+        self.assertEqual(t.count(self.SB_CALL), 1, self.SB_CALL)
+        c = t.index(self.SB_CALL)
+        for a in self.SB_AFTER:
+            self.assertLess(t.index(a), c, a)
+        for b in self.SB_BEFORE:
+            self.assertLess(c, t.index(b), b)

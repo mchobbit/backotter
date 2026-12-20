@@ -2457,9 +2457,36 @@ lk_u_args() {
     fi
 }
 
-# lk_secure_boot: is Secure Boot on (the EFI variable's data byte is 1)?
+# lk_secure_boot: whether efivarfs's SecureBoot variable, LK_SECUREBOOT,
+# says on: its value, the byte after the four of attributes, is 1 (true).
+# No variable: off (false, 1); 0: off.  A variable that is there but can't
+# be read, isn't four bytes of attributes and one of value, or holds
+# anything else: 2, saying why (lk_err), never off: off makes family U, an
+# unsigned addon systemd-stub won't load under Secure Boot, and the boots
+# the record promises unattended would ask.  od reads the whole variable,
+# no -j or -N: uutils' od (the rescue stick's, Ubuntu 26.10's 0.12) fails
+# "cannot skip past end of combined input" on an efivarfs file it is asked
+# to skip in, where GNU od reads it.
 lk_secure_boot() {
-    [[ -r $LK_SECUREBOOT ]] && [[ $(od -An -tu1 -j4 -N1 "$LK_SECUREBOOT" 2>/dev/null | tr -d ' \n') == 1 ]]
+    local v=$LK_SECUREBOOT out b=() x
+    [[ -e $v || -L $v ]] || return 1
+    if ! out=$(od -An -t u1 -v "$v" 2>&1); then
+        lk_err "can't read $v (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+        return 2
+    fi
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || { lk_err "can't read $v (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"; return 2; }
+    done
+    if (( ${#b[@]} != 5 )); then
+        lk_err "can't read $v: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+        return 2
+    fi
+    case ${b[4]} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) lk_err "$v's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told"; return 2 ;;
+    esac
 }
 
 # lk_u_addon ARGS: the global addon on the ESP, built with ARGS as its
@@ -2528,7 +2555,8 @@ lk_is_root_dev() {
 # by the global addon (family U, above); a root with a systemd-tpm2 token
 # is own, as lk_sysupdate's; any other volume, Secure Boot on (systemd-stub loads only signed
 # addons), or no ukify or addon stub is attended, and family A over an
-# earlier U leaves its addon in place: --luks-off first.  The record keeps
+# earlier U leaves its addon in place: --luks-off first.  A Secure Boot
+# variable that can't be read (lk_secure_boot) is false, nothing changed.  The record keeps
 # the ESP and the addon (esp=, image=) and the form; its volumes name the
 # root both ways (root, and luks-UUID, the uuid form's unit's mapping), as
 # either unit may open it.  The bootstrap's one-off addon goes with family U
@@ -2538,7 +2566,7 @@ lk_is_root_dev() {
 # without it the next boot would ask, and says so.  The /etc the record is
 # in is the booted version's own layer (README.md, "KDE Linux").
 lk_kdelinux() {
-    local vols=$1 fstype=$2 dev uuid name family=U reason='' args='' vol_list=() own_list=() unhandled=() ruuid=''
+    local vols=$1 fstype=$2 dev uuid name family=U reason='' args='' vol_list=() own_list=() unhandled=() ruuid='' sb
     case $LK_U_FORM in uuid | name) ;; *) lk_err "BS1_LUKS_U_FORM=$LK_U_FORM: uuid or name"; return 1 ;; esac
     while read -r dev uuid name; do
         [[ -n $dev ]] || continue
@@ -2551,7 +2579,10 @@ lk_kdelinux() {
         ruuid=$uuid
     done <<<"$vols"
     if [[ -n $ruuid ]]; then
-        if lk_secure_boot; then unhandled+=("Secure Boot is on, and systemd-stub loads only signed addons: the drive's key can't reach the initrd")
+        sb=0
+        lk_secure_boot || sb=$?
+        (( sb < 2 )) || return 1
+        if (( sb == 0 )); then unhandled+=("Secure Boot is on, and systemd-stub loads only signed addons: the drive's key can't reach the initrd")
         elif ! command -v ukify >/dev/null || [[ ! -f $LK_U_STUB ]]; then unhandled+=("no ukify or no $LK_U_STUB to build the addon with")
         elif ! lk_u_esp_ok; then unhandled+=("the ESP isn't mounted at $LK_U_ESP")
         else

@@ -998,5 +998,22 @@ printf 'DEVNAME=/dev/sdb\\nLABEL=%s\\nUUID={self.UUID}\\nTYPE=ext4\\n' "${{LABEL
                 self.assertEqual(self.sh(qfn("g3_left") + '\ng3_left "$1"', str(f)).stdout.strip(), str(n), data)
 
 
+class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """The Secure Boot refusal (secure_boot_on, run on the rescue stick, whose
+    od is uutils'): fails closed, as ZimaOS's GRUB isn't signed; checked once
+    efivarfs is mounted, before the disk is erased."""
+    SB_TEXT = TEXT
+    SB_ASSIGN = "SB_VAR="
+    SB_CALL = 'if secure_boot_on "$SB_VAR"; then\n    die "Secure Boot is on'
+    SB_AFTER = ("findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs",)
+    SB_BEFORE = ('step "erasing $DISK',)
+
+    def sb_body(self):
+        return function("secure_boot_on")
+
+    def sb_run(self, v, first):
+        return shtools.sb_check(function("die") + self.sb_body(), v, first, bash=BASH)
+
+
 if __name__ == "__main__":
     unittest.main()

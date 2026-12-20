@@ -14,6 +14,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -32,6 +33,9 @@ LUKS = BS1 / "bs1-luks"
 BOOTSTRAP = REALWORLD / "mageia-bootstrap.sh"
 REHEARSAL = REALWORLD / "mageia-bootstrap-qemu.sh"
 BASH = shutil.which("bash")
+
+sys.path.insert(0, str(TESTS))
+import shtools  # noqa: E402
 
 
 def modern_bash():
@@ -703,6 +707,25 @@ class BootstrapDropin(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         # crypttab by name: Mageia's dracut isn't host-only (rehearsed 2026-12-01).
         self.assertEqual(r.stdout.strip(), "omit=[network] add=[systemd crypt] items=[/etc/crypttab]")
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """mageia-bootstrap.sh's Secure Boot refusal (secure_boot_on, run on the
+    rescue stick, whose od is uutils'): fails closed; the variable under
+    EFI_GLOBAL_VARIABLE's GUID (a wrong one hid it before); checked once
+    efivarfs is mounted, before the disk is erased."""
+    SB_TEXT = BOOTSTRAP.read_text()
+    SB_ASSIGN = "SECURE_BOOT_VAR="
+    SB_CALL = 'if secure_boot_on "$SECURE_BOOT_VAR"; then\n    die "Secure Boot is on'
+    SB_AFTER = ("findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs",)
+    SB_BEFORE = ('say "erasing $DISK"',)
+
+    def sb_body(self):
+        return function(BOOTSTRAP, "secure_boot_on")
+
+    def sb_run(self, v, first):
+        return shtools.sb_check(function(BOOTSTRAP, "die") + self.sb_body(), v, first, bash=BASH)
 
 
 if __name__ == "__main__":

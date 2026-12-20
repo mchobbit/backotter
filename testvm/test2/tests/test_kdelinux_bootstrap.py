@@ -1072,5 +1072,23 @@ class Bs1QemuFamilyU(unittest.TestCase):
         Q.fails.clear()
 
 
+class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """secure_boot, the Secure Boot refusal (run on the rescue stick, whose od
+    is uutils'): fails closed, as family U's addon is unsigned; checked once
+    UEFI is seen, before the disk is released and erased."""
+    SB_TEXT = BOOT.read_text()
+    SB_ASSIGN = "SECUREBOOT="
+    SB_CALL = '! secure_boot || die "Secure Boot is on'
+    SB_AFTER = ('[[ -d /sys/firmware/efi/efivars ]] || die',)
+    SB_BEFORE = ('release "$DISK"',)
+
+    def sb_body(self):
+        return shtools.bash_function(self.SB_TEXT, "secure_boot")
+
+    def sb_run(self, v, first):
+        return sh(BOOT_SRC + f'SECUREBOOT="{v}"\n' + (f'PATH="{first}:$PATH"\n' if first else "")
+                  + "if secure_boot; then echo on; else echo off; fi\n")
+
+
 if __name__ == "__main__":
     unittest.main()

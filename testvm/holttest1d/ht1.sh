@@ -2697,8 +2697,10 @@ echo "entry $([ -r "$f" ] && tail -c +5 "$f" | tr -d "\0")"
 echo "ukis $(ls /boot/EFI/Linux 2>/dev/null | grep -E "^gnomeos_.*[.]efi\$" | sed -E "s/[+][0-9]+(-[0-9]+)?[.]efi\$/.efi/" | LC_ALL=C sort | paste -sd " " -)"
 echo "cmdline $(cat /proc/cmdline)"'
 # The firmware's Secure Boot and setup mode (efivarfs: the value is the
-# byte after the 4-byte attributes), the source's and each restored boot's.
-GNOMEOS_SB='for v in SecureBoot SetupMode; do echo "$v $(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/$v-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d " ")"; done'
+# byte after the 4-byte attributes, the fifth), the source's and each
+# restored boot's.  od reads the whole variable, no -j or -N, which
+# uutils' od (Ubuntu 26.10's 0.12) fails on an efivarfs file.
+GNOMEOS_SB='for v in SecureBoot SetupMode; do set -- $(od -An -tu1 -v /sys/firmware/efi/efivars/$v-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null); echo "$v ${5:-}"; done'
 # FILE, a GNOMEOS_SB record, in words for the report: "SecureBoot 1
 # SetupMode 0"; a variable it couldn't read "absent" (firmware without Secure
 # Boot has neither: gnomeos51's OVMF), and Secure Boot then off.  The records

@@ -125,7 +125,7 @@ MNT=$STATE/mnt                  # a private tmpfs: nothing under it reaches othe
 MAP=crypt_root
 BOOT_LABEL=mageia
 BOOT_LOADER='\EFI\mageia\grubx64.efi'
-SECURE_BOOT_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e98c2b0e0b8c
+SECURE_BOOT_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 MIRRORLIST_DEFAULT=https://mirrors.mageia.org/api/mageia.10.x86_64.list
 PACKAGES="basesystem urpmi kernel-desktop-latest dracut grub2-efi grub2-common efibootmgr cryptsetup
           openssh-server openssh-clients avahi lib64nss-mdns2 shorewall msec python3 initscripts dhcpcd
@@ -133,6 +133,30 @@ PACKAGES="basesystem urpmi kernel-desktop-latest dracut grub2-efi grub2-common e
 SYSTEMD_DROPIN=/etc/dracut.conf.d/99-bko-mageia-systemd.conf
 
 die() { echo "mageia-bootstrap: $*" >&2; exit 1; }
+
+# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
+# global variable GUID's) says on: its value, the byte after the four of
+# attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
+# that is there but can't be read, isn't four bytes of attributes and one
+# of value, or holds anything else dies rather than passing for off.  od
+# reads the whole variable, no -j or -N: the rescue's od (Ubuntu 26.10's
+# uutils 0.12) fails "cannot skip past end of combined input" on an
+# efivarfs file it is asked to skip in, where GNU od reads it.
+secure_boot_on() {
+    local out b=() x
+    [[ -e $1 || -L $1 ]] || return 1
+    out=$(od -An -t u1 -v "$1" 2>&1) || die "can't read $1 (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || die "can't read $1 (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    done
+    (( ${#b[@]} == 5 )) || die "can't read $1: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+    case ${b[4]} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) die "$1's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told" ;;
+    esac
+}
 say() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 # check_passphrase FILE: its shape, never its bytes: 8 to 512 of them,
@@ -346,7 +370,7 @@ trap 'exit 143' TERM
 [[ -f /cdrom/.disk/backotter.json ]] || die "this isn't the BackOtter rescue stick (no /cdrom/.disk/backotter.json)"
 [[ -d /sys/firmware/efi ]] || die "this system wasn't booted by UEFI"
 findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars
-if [[ -r $SECURE_BOOT_VAR && $(od -An -tu1 -j4 -N1 "$SECURE_BOOT_VAR" | tr -d ' ') == 1 ]]; then
+if secure_boot_on "$SECURE_BOOT_VAR"; then
     die "Secure Boot is on: turn it off in the firmware's setup for Mageia (docs/design/mageia.md)"
 fi
 for t in sha512sum cryptsetup sfdisk wipefs blockdev blkid lsblk findmnt efibootmgr chroot udevadm getent swapoff losetup; do

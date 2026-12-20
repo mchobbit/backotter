@@ -20,6 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import test_bs1_mageia as M  # noqa: E402  (its root guard, Base and function)
+import shtools  # noqa: E402
 
 ADOPT, BASH, Base, exe, function = M.ADOPT, M.BASH, M.Base, M.exe, M.function
 REALWORLD, BS1 = M.REALWORLD, M.BS1
@@ -603,6 +604,26 @@ class NoOsProber(Base):
         for at in runs:
             self.assertLess(text.index(on), at)
             self.assertGreater(text.index(off), at)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """pclinuxos-bootstrap.sh's Secure Boot refusal (secure_boot_on, run on
+    the rescue stick, whose od is uutils'): fails closed, as PCLinuxOS has no
+    shim; the variable under EFI_GLOBAL_VARIABLE's GUID (a wrong one hid it
+    before); checked after efivarfs is mounted (before the namespace), before
+    the disk is erased."""
+    SB_TEXT = BOOTSTRAP.read_text()
+    SB_ASSIGN = "SECURE_BOOT_VAR="
+    SB_CALL = 'if secure_boot_on "$SECURE_BOOT_VAR"; then\n    die "Secure Boot is on'
+    SB_AFTER = ("findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs",)
+    SB_BEFORE = ('say "erasing $DISK"',)
+
+    def sb_body(self):
+        return function(BOOTSTRAP, "secure_boot_on")
+
+    def sb_run(self, v, first):
+        return shtools.sb_check(function(BOOTSTRAP, "die") + self.sb_body(), v, first, bash=BASH)
 
 
 if __name__ == "__main__":

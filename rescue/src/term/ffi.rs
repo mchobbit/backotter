@@ -358,6 +358,7 @@ unsafe extern "C" {
     fn kill(pid: Pid, sig: c_int) -> c_int;
     fn ttyname(fd: c_int) -> *mut c_char;
     fn setsid() -> Pid;
+    fn dup2(from: c_int, to: c_int) -> c_int;
     // NetBSD renames statvfs for each layout of its struct (10's f_mntfromlabel).
     #[cfg_attr(target_os = "netbsd", link_name = "__statvfs90")]
     fn statvfs(path: *const c_char, buf: *mut StatvfsBuf) -> c_int;
@@ -385,6 +386,7 @@ const SYMS: &[(&str, &str)] = &[
     ("ttyname", "ttyname"),
     ("setsid", "setsid"),
     ("statvfs", STATVFS_LINK),
+    ("dup2", "dup2"),
 ];
 
 /// Spare bytes after our termios, so a system struct bigger than ours
@@ -726,6 +728,14 @@ pub fn new_session(cmd: &mut std::process::Command) {
     }
 }
 
+/// `to` made a copy of `from` (dup2), closing what `to` was: `--ui=pipe`
+/// puts /dev/null on fd 0 and stderr on fd 1 once the protocol has fds
+/// of its own (pipe/wire.rs).  The copy isn't close-on-exec.
+pub fn dup_onto(from: c_int, to: c_int) -> io::Result<()> {
+    // SAFETY: dup2() takes any two ints; a bad fd is an EBADF error.
+    check(unsafe { dup2(from, to) })
+}
+
 /// Whether a process (or a zombie) `pid` is there: kill(pid, 0).
 pub fn exists(pid: u32) -> bool {
     match Pid::try_from(pid) {
@@ -922,7 +932,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), v.len());
         assert!(v.iter().skip_while(|l| !l.starts_with("sym ")).all(|l| l.starts_with("sym ")));
-        assert_eq!(v.iter().filter(|l| l.starts_with("sym ")).count(), 10);
+        assert_eq!(v.iter().filter(|l| l.starts_with("sym ")).count(), 11);
     }
 
     #[cfg(target_os = "linux")]

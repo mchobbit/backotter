@@ -5075,3 +5075,6 @@ mod haiku;
 
 // An sftp repository: the host-key screen and the key file: tests/sftp.rs.
 mod sftp;
+
+// The app under --ui=pipe, against the scripted Ui: tests/pipe.rs.
+mod pipe;

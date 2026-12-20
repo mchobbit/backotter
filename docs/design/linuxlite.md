@@ -878,6 +878,26 @@ images had no such line, and other generators, run the command as
 before. The user approved this restore-output change (2026-12-19); the
 next g3 run is its fsmeta/judge comparison.
 
+### The second restore: PASS (2026-12-20)
+
+Same backup (ubuntu-26.04-20261219-194009), bko-holt rebuilt from
+d31d60db and staged, bs1-manifest with the Linux Lite allowances
+(66adafc2). The plan showed the CRYPT_SWAPS_VIEW step; phase 2 passed
+(restore 20261219-204414) with no warning in restore.log. The restored
+boot asked its three prompts (GRUB, then root and swap behind the
+splash; the first wait-host's 30 min ran out before they were typed),
+and verify passed every check: `swapon --show` has `/dev/dm-1`, and the
+restored initramfs's cryptroot/crypttab has both lines again, `/` and
+the swap. bs1-manifest compared 291117 files: 36 missing, 29 added, 373
+changed, 1 xattr difference, none unexpected; os-release and the icon
+link are the two Linux Lite allowances. The only failed unit is the
+image's own `user@110.service`, as before the backup. `ubuntu.sources`
+kept its immutable flag (`lsattr`: `----i---------e-------`).
+bs1-all's row for this is `lib-linuxlite-g3` (it replaces the waiting
+`bs-linuxlite`: a library row, no reinstall; steps mode for the three
+prompts). Still owed: the fsmeta/judge comparison for the restore
+change, HoltTest and the osrel row.
+
 ### g3's risks
 
 - **The first boot has no NVRAM entry.** The installer's grub-install sees
@@ -942,10 +962,8 @@ is reached by hand with F12. The A100's NVRAM: "Open items".
   shellprocess's `LANGUAGE=en_US:en`. Fixed: the boot checks accept that
   one unit only while its cause holds, and compare `locale.conf` whole.
   Not rerun yet; boots 3 and 4 (after bs1-adopt) haven't run.
-- **`chattr +i` on `ubuntu.sources`** (choose-apt-mirror.sh). Does bko-holt's
-  backup record the immutable flag, and its restore put it back? If not,
-  verify should show a difference. Restore fidelity says it must be kept. To
-  be checked in the first round trip.
+- **`chattr +i` on `ubuntu.sources`** (choose-apt-mirror.sh): kept. g3's
+  second restore has the flag back (`lsattr`, 2026-12-20).
 - **The shared machine-id.** Every install has the image's 2020
   `/etc/machine-id`. A restore keeps it, which is right, but it may confuse
   anything that keys on it across the farm's Linux Lite systems.

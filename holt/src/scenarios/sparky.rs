@@ -234,8 +234,9 @@ const INSTALL: &str = "chroot /mnt/bko-target grub-install --target=x86_64-efi -
 /// EFI/debian stays as restored: nothing names it.
 fn boot_steps(bt: &str, loader: &str) {
     let tmp = format!("{RUN_DIR}/keys/{}", open_as());
+    let kf = super::key_or_fail("/crypto_keyfile.bin", &open_as(), "/dev/vdb2");
     let add = bt
-        .find(&format!("sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/crypto_keyfile.bin /dev/vdb2 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin; else cryptsetup luksAddKey /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin; fi || exit ;; "))
+        .find(&format!("sh -c '{kf}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb2 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb2 \"$k\"; else cryptsetup luksAddKey /dev/vdb2 \"$k\"; fi || exit ;; "))
         .expect(bt);
     assert!(
         bt.contains(&format!(
@@ -406,7 +407,7 @@ fn sparky_guest() {
     );
     let bt = plan_text_of(b.stage(Stage::Boot));
     assert!(
-        bt.contains(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin ;; ")
+        bt.contains(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\" ;; ")
             && !bt.contains("luksRemoveKey")
             && bt.contains(INSTALL)
             && bt.contains("env LANG=C update-grub\n"),

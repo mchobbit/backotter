@@ -24,6 +24,7 @@ pub(crate) mod efi;
 pub mod fatfs;
 pub mod json;
 pub(crate) mod keyboard;
+pub mod keylink;
 pub mod load;
 pub mod luksfetch;
 pub mod luksheader;

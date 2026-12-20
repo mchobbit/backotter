@@ -893,6 +893,29 @@ fn plan_text_of(cmds: &[crate::load::commands::Cmd]) -> String {
     cmds.iter().map(crate::load::commands::Cmd::shell).collect()
 }
 
+/// SCRIPT as it reads inside a plan's `sh -c '...'` (its quotes doubled up
+/// as `shell_quote` writes them), without the outer two.
+fn in_sh(script: &str) -> String {
+    let q = crate::load::shell_quote(&format!("{script}@"));
+    q[1..q.len() - 2].to_string()
+}
+
+/// A boot key step's start, inside its `sh -c '...'`, for crypttab's key
+/// file K of NAME on UNDER (crate::keylink::or_fail): K resolved in the
+/// restored tree into `$k`, else the step fails.
+fn key_or_fail(k: &str, name: &str, under: &str) -> String {
+    in_sh(&crate::keylink::or_fail("/mnt/bko-target", k, name, under, ""))
+}
+
+/// A boot key step's start and end around its body, inside its `sh -c
+/// '...'`, for a key file K whose keyslot can be left out
+/// (crate::keylink::or_warn) with WARNING.
+fn key_or_warn(k: &str, expect: bool, warning: &str) -> (String, String) {
+    let s = in_sh(&crate::keylink::or_warn("/mnt/bko-target", k, expect, warning, "@BODY@"));
+    let (a, b) = s.split_once("@BODY@").unwrap();
+    (a.to_string(), b.to_string())
+}
+
 /// Every scenario's dump, by name, for tests that must hold over all of
 /// them (load's fit.rs).  Each tree is built, dumped and dropped before the
 /// next: held all at once they were ~3.5 GiB of tmpfs.

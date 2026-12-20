@@ -101,9 +101,14 @@ fn linuxlite_key_file_slot_back() {
         Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1,"iterations":1000000}]"#)
     );
     let tmp = format!("{RUN_DIR}/keys/cryptdata");
-    let r = "/mnt/bko-target/crypto_keyfile.bin";
-    let plain = format!("if [ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f /mnt/bko-target)\"/crypto_keyfile.bin ]; then ");
-    let warn = "; else echo 'warning: cryptdata: the restored /crypto_keyfile.bin isn'\\''t a regular file in the restored tree (a link, or missing): no key slot of it is added' >&2; fi";
+    // The file resolved in the restored tree, with no link on its way
+    // (`bko-holt key-path --expect`, crate::keylink), into $k.
+    let r = "\"$k\"";
+    let (plain, warn) = super::key_or_warn(
+        "/crypto_keyfile.bin",
+        true,
+        "cryptdata: the restored /crypto_keyfile.bin is not a regular file in the restored tree reached through no link (above): no key slot of it is added",
+    );
 
     // Without --key-file.
     let p = plan(&v, &[]);
@@ -124,12 +129,12 @@ fn linuxlite_key_file_slot_back() {
     assert!(!p.asm.contains("asks for the new passphrase\ncryptsetup luksFormat"), "{}", p.asm);
     let add = format!(
         "sh -c '{}cryptsetup open --test-passphrase --key-file={r} /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb3 {r}; else cryptsetup luksAddKey --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb3 {r}; fi || exit ;; ",
-        plain.replace('\'', "'\\''")
+        plain
     );
     let at = p.boot.find(&add).expect(&p.boot);
     // The file check failing warns and goes on: the temporary key is
     // still removed after it.
-    let w = p.boot.find(&format!("esac{}; [ ! -e {tmp} ] || {{ ", warn.replace('\'', "'\\''"))).expect(&p.boot);
+    let w = p.boot.find(&format!("esac{warn}; [ ! -e {tmp} ] || {{ ")).expect(&p.boot);
     let rm = p.boot.find(&format!("case $s in 0) cryptsetup luksRemoveKey /dev/vdb3 {tmp} ;;")).expect(&p.boot);
     assert!(at < w && w < rm, "{}", p.boot);
     assert!(
@@ -157,7 +162,7 @@ fn linuxlite_key_file_slot_back() {
             "{}",
             p.boot
         );
-        assert!(p.boot.contains(&plain.replace('\'', "'\\''")) && p.boot.contains(&format!("esac{}'\n", warn.replace('\'', "'\\''"))), "{}", p.boot);
+        assert!(p.boot.contains(&plain) && p.boot.contains(&format!("esac{warn}'\n")), "{}", p.boot);
         assert!(!p.boot.contains("luksRemoveKey"), "{}", p.boot);
     }
 
@@ -213,7 +218,7 @@ fn linuxlite_key_file_record_checked() {
     let null = with_key_files(&v, Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":null}]"#));
     let p = plan(&null, &[]);
     assert!(p.asm.contains(" --key-slot=7 --key-file=") && p.asm.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=0 "), "{}", p.asm);
-    assert!(p.boot.contains("then cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptdata /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin;"), "{}", p.boot);
+    assert!(p.boot.contains("then cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptdata /dev/vdb3 \"$k\";"), "{}", p.boot);
     let p = plan(&null, &["--key-file", "cryptdata=/root/k"]);
     assert!(!p.asm.contains("--key-slot"), "{}", p.asm);
     // Two recorded: the first gets its slot back, the other a note.
@@ -267,7 +272,7 @@ fn linuxlite_key_file_slot_luks2_cost() {
     assert!(p.asm.contains(" --key-slot=31 --key-file="), "{}", p.asm);
     assert!(p.asm.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=1 --pbkdf=argon2id "), "{}", p.asm);
     assert!(
-        p.boot.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=0 --pbkdf=pbkdf2 --hash=sha512 --pbkdf-force-iterations=1000000 /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin"),
+        p.boot.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=0 --pbkdf=pbkdf2 --hash=sha512 --pbkdf-force-iterations=1000000 /dev/vdb3 \"$k\""),
         "{}",
         p.boot
     );

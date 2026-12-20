@@ -13,6 +13,7 @@ use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
+use crate::keylink;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
@@ -460,6 +461,31 @@ fn needs_key_file(open_as: &str, k: &str) -> Problem {
     Problem::new(ProblemCode::KeyFileUnrestorable, text)
         .with("name", open_as)
         .with("key_file", k)
+}
+
+/// The plan problem for a LUKS container whose crypttab key file K the dump
+/// found behind a link the restored system's boot can't read (WHY:
+/// `keylink::Link::refusal`) and no --key-file covers.
+fn needs_key_file_link(open_as: &str, k: &str, why: &str) -> Problem {
+    let text = format!(
+        "{open_as}: crypttab's key file {why}: the restored system's boot couldn't read it, and the restore can't add a keyslot of it: give --key-file {open_as}=FILE"
+    );
+    Problem::new(ProblemCode::KeyFileUnrestorable, text)
+        .with("name", open_as)
+        .with("key_file", k)
+}
+
+/// Why crypttab's entry E's key file K, a path the restore brings back,
+/// still can't be read by the restored system's boot: the dump found a
+/// link on its path to something that isn't a regular file it restores
+/// (crate::keylink).  None for any other entry, and for a dump made
+/// before the record existed (2026-12-20): the boot stage's step checks
+/// it then.
+pub(crate) fn key_file_link_refusal(e: &Value, k: &str) -> Option<String> {
+    if !restorable_key_file(k) {
+        return None;
+    }
+    keylink::Link::recorded(e).and_then(|l| l.refusal(k))
 }
 
 /// A boot key step's test of KEY (a shell-quoted key file, its slice
@@ -4339,6 +4365,16 @@ impl Builder<'_> {
             .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
             .and_then(|e| s(e, "key_file"))
             .filter(|k| !matches!(k.as_str(), "none" | "-" | ""));
+        // A key file behind a link the restored boot can't read (into
+        // /dev, /proc, /sys or /run, dangling, a loop, not a regular file;
+        // crate::keylink): no keyslot of it can be made, as one on another
+        // device.
+        let tab_link = tab_key.as_deref().and_then(|k| {
+            self.layout
+                .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
+                .and_then(|e| key_file_link_refusal(e, k))
+        });
+        let tab_restorable = |k: &str| restorable_key_file(k) && tab_link.is_none();
         // The question this container is (holt-json.md, the plan's keys):
         // what unlocks it, given a --key-file or not.
         // A passphrase the source asked for once at boot for a group
@@ -4359,7 +4395,7 @@ impl Builder<'_> {
         // for in assemble) gets a keyslot of its own.
         let cryptodisk = tab_key.as_deref().is_some_and(|k| {
             !keyctl
-                && restorable_key_file(k)
+                && tab_restorable(k)
                 && temp_key_name(&open_as).is_some()
                 && self.grub_reads_boot_through(&name)
         });
@@ -4407,7 +4443,7 @@ impl Builder<'_> {
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
-            Some(k) if !restorable_key_file(k) || temp_key_name(&open_as).is_none() => {
+            Some(k) if !tab_restorable(k) || temp_key_name(&open_as).is_none() => {
                 "key_file_elsewhere"
             }
             Some(_) if cryptodisk => "passphrase",
@@ -4465,8 +4501,17 @@ impl Builder<'_> {
                 .with("kind", "luks"),
             );
         }
+        if let (Some(why), true) = (&tab_link, given) {
+            self.notes.push(format!(
+                "{open_as}: crypttab's key file {why}: the restored system's boot couldn't read it, so no keyslot of it is added; {open_as} opens with --key-file's key"
+            ));
+        }
         let key = match (self.opts.key_file(&open_as), &tab_key) {
             (Some(f), _) => Some(f.to_string()),
+            (None, Some(k)) if restorable_key_file(k) && tab_link.is_some() => {
+                self.problem_once_coded(needs_key_file_link(&open_as, k, tab_link.as_deref().unwrap_or_default()));
+                None
+            }
             // A key the restore doesn't bring back (on another device, or
             // not a path in the restored tree): the temporary key would be
             // the container's only one, lost when the rescue system stops.
@@ -11208,26 +11253,31 @@ impl Builder<'_> {
                     _ => continue,
                 },
             };
+            let under = self
+                .layout
+                .slaves(&name)
+                .first()
+                .and_then(|u| self.names.dev(u))
+                .unwrap_or_default();
             // The recorded slot and cost (none for crypttab's key file, or
             // a hook's the dump didn't record: as before).
             let slot_opts = untabbed.as_ref().map(UntabbedKey::add_options).unwrap_or_default();
+            // The key file is read as the restored system reads it: every
+            // link on its path followed inside T, as a chroot at T would
+            // (crate::keylink: `bko-holt key-path`), never in the rescue
+            // system, whose own file cryptsetup would otherwise make a
+            // keyslot of.  `$k` is the file that names.
             // A recorded key file is the one the dump tried: a regular
-            // file in the restored tree, reached through no link (else
-            // cryptsetup would read another file, maybe the rescue
-            // system's).  Anything else gets no key slot, and a warning;
-            // the step goes on (the temporary key is still removed, the
-            // new passphrase's slot stays): crypttab doesn't name the
-            // file, and nothing at boot needs it.
-            let plain = |body: String| match untabbed.as_ref().filter(|u| u.recorded) {
-                Some(_) => {
-                    let (r, tq) = (shell_quote(&format!("{t}{k}")), shell_quote(t));
-                    format!(
-                        "if [ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f {tq})\"{} ]; then {body}; else echo {} >&2; fi",
-                        shell_quote(&k),
-                        shell_quote(&format!("warning: {open_as}: the restored {k} isn't a regular file in the restored tree (a link, or missing): no key slot of it is added")),
-                    )
-                }
-                None => body,
+            // file in the restored tree, reached through no link
+            // (`--expect` itself).  Anything else gets no key slot, and a
+            // warning the terminal sees; the step goes on (the temporary
+            // key is still removed, the new passphrase's slot stays):
+            // crypttab doesn't name the file, and nothing at boot needs it.
+            let recorded = untabbed.as_ref().is_some_and(|u| u.recorded);
+            let skipped = if recorded {
+                format!("{open_as}: the restored {k} is not a regular file in the restored tree reached through no link (above): no key slot of it is added")
+            } else {
+                format!("{open_as}: the restored key file {k} is not one the restored system can read (above): no keyslot of it is added; {under} opens with the key of --key-file")
             };
             let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
@@ -11240,12 +11290,6 @@ impl Builder<'_> {
             {
                 continue;
             }
-            let under = self
-                .layout
-                .slaves(&name)
-                .first()
-                .and_then(|u| self.names.dev(u))
-                .unwrap_or_default();
             // Made with --key-file's key: that keyslot stays (it's how the
             // restore was opened, and BackShot1's typed passphrase), and the
             // restored key file gets one beside it, as the source had (Manjaro's
@@ -11332,14 +11376,11 @@ impl Builder<'_> {
                     ));
                     continue;
                 }
-                let (r, g, u) = (
-                    shell_quote(&format!("{t}{k}")),
-                    shell_quote(given),
-                    shell_quote(&under),
-                );
+                let (r, g, u) = (keylink::VAR, shell_quote(given), shell_quote(&under));
                 out.push(
-                    Cmd::new(&["sh", "-c", &plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}")))])
+                    Cmd::new(&["sh", "-c", &keylink::or_warn(t, &k, recorded, &skipped, &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}")))])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
+                        .warns()
                         .key_step(),
                 );
                 continue;
@@ -11349,6 +11390,10 @@ impl Builder<'_> {
             // lookup differs, never skipped with the temporary key the only one.
             if !restorable_key_file(&k) {
                 self.problem_once_coded(needs_key_file(&open_as, &k));
+                continue;
+            }
+            if let Some(why) = untabbed.is_none().then(|| key_file_link_refusal(&e, &k)).flatten() {
+                self.problem_once_coded(needs_key_file_link(&open_as, &k, &why));
                 continue;
             }
             let Some(safe_open) = temp_key_name(&open_as) else {
@@ -11368,35 +11413,39 @@ impl Builder<'_> {
                 } else {
                     "the passphrase GRUB asks for"
                 };
-                let (r, x, u) = (
-                    shell_quote(&format!("{t}{k}")),
-                    shell_quote(&tmp),
-                    shell_quote(&under),
-                );
+                let (r, x, u) = (keylink::VAR, shell_quote(&tmp), shell_quote(&under));
                 // Run again (a boot stage tried again before its key
                 // steps all ran) it adds no second keyslot of the same key
                 // and removes the temporary one only while it still opens.
-                out.push(
-                    Cmd::new(&["sh", "-c", &format!(
-                        "{}; [ ! -e {x} ] || {{ {}; }}",
-                        plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"))),
-                        luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
-                    )])
-                        .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
-                        .key_step(),
+                let add = key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"));
+                let remove = format!(
+                    "[ ! -e {x} ] || {{ {}; }}",
+                    luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
                 );
+                // A recorded key file it can't read: no keyslot, a
+                // warning, the temporary key removed still.  Crypttab's
+                // (GRUB's cryptodisk) or the hook's: the step fails before
+                // the temporary key is removed.
+                let script = if recorded {
+                    format!("{}; {remove}", keylink::or_warn(t, &k, true, &skipped, &add))
+                } else {
+                    keylink::or_fail(t, &k, &open_as, &under, &format!("{add}; {remove}"))
+                };
+                let step = Cmd::new(&["sh", "-c", &script])
+                    .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
+                    .key_step();
+                out.push(if recorded { step.warns() } else { step });
                 continue;
             }
             // Each step can run again (a boot stage tried again before its
             // key steps all ran): no second keyslot of the same key, and
             // the temporary key removed only while it still opens.
-            let (r, x, u) = (
-                shell_quote(&format!("{t}{k}")),
-                shell_quote(&tmp),
-                shell_quote(&under),
-            );
+            // The first fails, before any keyslot is added, on a key file
+            // the restored system couldn't read (crate::keylink): the
+            // second then never runs, and the temporary key stays.
+            let (r, x, u) = (keylink::VAR, shell_quote(&tmp), shell_quote(&under));
             out.push(
-                Cmd::new(&["sh", "-c", &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
+                Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}")))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );

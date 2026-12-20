@@ -68,8 +68,9 @@ fn restorable(k: &str) -> bool {
 
 /// Whether the absolute path K is written in its one plain form: no empty
 /// component (`//`, a trailing `/`), no `.` or `..`.  The boot stage's
-/// check of the restored file compares the path as text with what
-/// `readlink -f` gives, so `/./crypto_keyfile.bin` would never match.
+/// check of the restored file (`bko-holt key-path --expect`,
+/// crate::keylink) compares the path as text with the one it resolves to,
+/// so `/./crypto_keyfile.bin` would never match.
 pub(crate) fn normal_path(k: &str) -> bool {
     k.strip_prefix('/')
         .is_some_and(|r| r.split('/').all(|c| !matches!(c, "" | "." | "..")))

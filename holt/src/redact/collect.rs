@@ -283,7 +283,7 @@ impl Collector {
                 }
             }
             self.add(Ident::Name(Kind::Label, s.to_string()));
-        } else if ["key_file", "keyfile", "key", "keyfiles"].contains(&key) {
+        } else if ["key_file", "keyfile", "key", "keyfiles", crate::keylink::RESOLVED].contains(&key) {
             self.key_path(t);
         } else if key == "keylocation" || (key == "value" && parent == "keylocation") {
             if let Some(p) = t.strip_prefix("file://") {

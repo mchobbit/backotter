@@ -14448,7 +14448,7 @@ fn the_restored_key_files_keyslot_costs_what_the_sources_did() {
         assert!(b.problems.is_empty(), "{extra:?}: {:?}", b.problems);
         let adds = boot_key_adds(&b);
         assert_eq!(adds.len(), 1, "{extra:?}: {adds:#?}");
-        assert!(adds[0].contains(&format!(" {COST} /dev/vdb2 /mnt/bko-target/etc/keys/data.key")), "{extra:?}: {}", adds[0]);
+        assert!(adds[0].contains(&format!(" {COST} /dev/vdb2 \"$k\"")), "{extra:?}: {}", adds[0]);
     }
     // key-slot=1: keyslot 1's own cost; keyslot 0's with key-slot=0.
     let two = header(&format!("{SMALL}, {big}"), "");

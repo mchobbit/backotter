@@ -327,15 +327,54 @@ fn mbr_efi_entry_devices(v: &mut Value, disks: &[Disk]) {
     }
 }
 
-/// Whether storage.dm_devices entry D is one of a thin pool's own devices
-/// (its data and metadata LVs, its -tpool, the visible pool LV): what a
-/// probe found on one is a thin LV's (its first chunk), or nothing.
-/// lvcreate makes them (vg).
-pub(crate) fn thin_pool_own(d: &Value) -> bool {
-    matches!(
-        d.at(&["dm", "lv_layer"]).and_then(Value::as_str),
-        Some("tdata" | "tmeta" | "tpool" | "pool")
-    )
+/// Whether storage.dm_devices entry D of layout V is one of a thin pool's
+/// own devices (its data and metadata LVs, its -tpool, the visible pool
+/// LV, and the raid1, mirror or cache sub-LVs under them:
+/// `crate::probe::lvm::thin_pool_own`, the rule the dump's
+/// report/btrfs.rs `thin_pool_own` follows): what a probe found on one is
+/// a thin LV's (its first chunk), or nothing.  lvcreate makes them (vg).
+/// A dump without `holders` gives the layers alone, as before audit D2.
+pub(crate) fn thin_pool_own<'a>(v: &'a Value, d: &'a Value) -> bool {
+    use crate::probe::lvm::LvDev;
+    fn view(x: &Value) -> Option<LvDev<'_>> {
+        let layer = x.at(&["dm", "lv_layer"]).and_then(Value::as_str);
+        if layer.is_none() && x.at(&["dm", "target"]).and_then(Value::as_str) != Some("lvm") {
+            return None;
+        }
+        Some(LvDev {
+            layer,
+            vg: x
+                .at(&["dm", "vg_uuid"])
+                .or_else(|| x.at(&["dm", "vg"]))
+                .and_then(Value::as_str),
+            holders: x
+                .get("holders")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect(),
+        })
+    }
+    let dms: &'a [Value] = v
+        .at(&["storage", "dm_devices"])
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let Some(name) = d.get("name").and_then(Value::as_str) else {
+        return view(d)
+            .and_then(|x| x.layer)
+            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"));
+    };
+    let dev = |n: &str| {
+        if n == name {
+            view(d)
+        } else {
+            dms.iter()
+                .find(|x| x.get("name").and_then(Value::as_str) == Some(n))
+                .and_then(view)
+        }
+    };
+    crate::probe::lvm::thin_pool_own(name, &dev)
 }
 
 /// The source devices of V whose bytes load writes back as they were, and
@@ -391,7 +430,7 @@ pub(crate) fn btrfs_load_makes(v: &mut Value) {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|d| thin_pool_own(d))
+        .filter(|d| thin_pool_own(v, d))
         .filter_map(|d| s(d, "name"))
         .collect();
     let raw = raw_device_names(v);

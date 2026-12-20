@@ -455,8 +455,9 @@ fn restart_text(next: Stage) -> String {
 
 /// What each of P's targets' partitions begin with now
 /// (`target::partition_heads`, by its partition record's lines), for the
-/// restart mark; a target that can't be read gets no line, so its record
-/// makes it no one's after the restart (`target::recorded_ours`).
+/// restart mark and format.began; a target that can't be read gets no
+/// line, so its record makes it no one's after the restart
+/// (`target::recorded_ours`).
 fn restart_heads(layout: &Layout, p: &plan::Planned, sys: &Sys) -> Vec<(String, String)> {
     p.mapping
         .pairs
@@ -1649,9 +1650,11 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
         }
         // Haiku (RT14): what's on the targets from here is format's, not
-        // as the partition stage left them (`status::format_began_marker`).
-        if s == Stage::Format && ev.booted_at.is_some() {
-            if let Err(e) = write_mark(sys, &status::format_began_marker(), &mark) {
+        // as the partition stage left them (`status::format_began_marker`,
+        // with the boot it began in).
+        if let Some(boot) = ev.booted_at.filter(|_| s == Stage::Format) {
+            let text = status::restart_mark_text(layout, &p.mapping, boot, &[]);
+            if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -2172,6 +2175,19 @@ fn run_core(
                 t0,
             );
             return (EXIT_FAILED, out, format!("bko-holt load: {msg}\n"));
+        }
+        // Haiku (RT14): format.began again once the disks show format
+        // done, with what format made on each target, which ties it to the
+        // disk after a restart before anything else writes there
+        // (`target::recorded_ours`).  Unwritten, the mark keeps the boot
+        // alone: after a restart the target is refused without --erase, as
+        // after a format that didn't end.
+        if let Some(boot) = ev.booted_at.filter(|_| s == Stage::Format) {
+            let heads = restart_heads(layout, &p, sys);
+            let text = status::restart_mark_text(layout, &p.mapping, boot, &heads);
+            if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
         }
         // open (J14): what it opened is load's own, an earlier session's:
         // each target it opened with no record of this session gets one,
@@ -6039,6 +6055,26 @@ mod tests {
         let (code, evs, err) = go(&only_asm, &[Stage::Assemble], b1);
         assert!(of_kind(&evs, "restart_needed").is_empty(), "{code} {err}");
         assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{:?}", names(&evs));
+        // Format after the restart: format.began names this boot as it
+        // begins.  (Here format's read-back fails, the stand-in steps
+        // making nothing: a format that didn't end leaves the boot alone,
+        // no heads, so after another restart its target is no one's.)
+        let only_fmt = ["--map", "vda=vdb", "--only", "format", "--commit", "--json"];
+        let began = RefCell::new(None::<String>);
+        let fmt_step = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys, e: &mut Events<'_>, a: &At| {
+            began
+                .borrow_mut()
+                .get_or_insert_with(|| std::fs::read_to_string(t.p(&status::format_began_marker())).unwrap_or_default());
+            step(c, f, x, e, a)
+        };
+        let lines = RefCell::new(Vec::new());
+        let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
+        let (code, _, err) = run_core(&l, &opts_of(&only_fmt), &s, &[Stage::Format], &fmt_step, &mut Events::to(&mut sink, &never).booted_at(b1));
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("format ran, but the disks don't show it done"), "{err}");
+        let began = began.into_inner().unwrap();
+        assert!(began.starts_with("layout ") && began.ends_with("\ntarget vda vdb\nboot 1800000600\n"), "{began}");
+        assert_eq!(std::fs::read_to_string(t.p(&status::format_began_marker())).unwrap(), began);
         // The partition stage alone: nothing after it to stop before.
         let only = ["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit", "--json"];
         let (code, evs, err) = go(&only, &[Stage::Partition], b0);

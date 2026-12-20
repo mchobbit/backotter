@@ -747,7 +747,14 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             continue;
         }
         let own = loads_own(sys, system, opts, &pools, &t.b.name);
-        let recorded = recorded_ours(crate::other::Family::current(), layout, d, t, sys);
+        let recorded = recorded_ours(
+            crate::other::Family::current(),
+            crate::sys::boot_time(),
+            layout,
+            d,
+            t,
+            sys,
+        );
         check_target(d, t, opts, &ours, own, recorded, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
         m.target_bytes.push((d.name.clone(), t.b.size_bytes));
@@ -2532,20 +2539,28 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
 /// and T must still be the disk the partition stage left: the latest
 /// partition stage's restart mark (`status::restart_marker`, this layout's,
 /// D on T) gives what its partitions began with at the stage's end, and
-/// they begin with that now (`partition_heads`); or a format stage of this
-/// layout onto T has begun since (`status::format_began_marker`), after
-/// which what's there is format's.  Haiku's `RUN_DIR` is on the boot
-/// volume, so these last across boots; a partition stage that runs writes
-/// the restart mark and the records anew and removes format.began, so
-/// only the latest partition stage's speak.  Elsewhere false: refusals
-/// there are as before.
+/// they begin with that now (`partition_heads`).  Once a format stage of
+/// this layout onto T has begun (`status::format_began_marker`) what's
+/// there is format's, and T is still that disk while format.began names
+/// the boot that began at BOOT (`crate::sys::boot_time`: no restart since,
+/// so T's node can't name another disk), or while T begins with what
+/// format.began says format made at its end.  After a restart that came
+/// once format began, past format's end heads (a stop or failure part way,
+/// or a later stage's writes) nothing on T tells it from another disk with
+/// the layout's table: not ours, so refused without --erase as before.
+/// Haiku's `RUN_DIR` is on the boot volume, so these last across boots; a
+/// partition stage that runs writes the restart mark and the records anew
+/// and removes format.began, so only the latest partition stage's speak.
+/// Elsewhere false: refusals there are as before.
 fn recorded_ours(
     fam: Option<crate::other::Family>,
+    boot: Option<std::time::SystemTime>,
     layout: &Layout,
     d: &Disk,
     t: &TargetDisk,
     sys: &Sys,
 ) -> bool {
+    use super::status::{format_began_this_boot, format_made_heads, recorded_heads};
     if fam != Some(crate::other::Family::Haiku)
         || d.table.is_none()
         || !partition_done(d, t)
@@ -2553,15 +2568,23 @@ fn recorded_ours(
     {
         return false;
     }
-    if super::status::format_began_on(layout, &d.name, &t.b.name, sys) {
+    let (src, tgt) = (d.name.as_str(), t.b.name.as_str());
+    if format_began_this_boot(layout, src, tgt, sys, boot) {
         return true;
     }
-    let Some(want) = super::status::recorded_heads(layout, &d.name, &t.b.name, sys) else {
+    let want: Vec<String> = [
+        recorded_heads(layout, src, tgt, sys),
+        format_made_heads(layout, src, tgt, sys),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if want.is_empty() {
         return false;
-    };
-    sys.read(&table_record(&t.b.name))
-        .and_then(|r| partition_heads(&r, &t.b.name, d.sector_size, sys))
-        .is_some_and(|h| h == want)
+    }
+    sys.read(&table_record(tgt))
+        .and_then(|r| partition_heads(&r, tgt, d.sector_size, sys))
+        .is_some_and(|h| want.contains(&h))
 }
 
 /// How much of each partition `partition_heads` reads: a BFS's superblock
@@ -4228,10 +4251,12 @@ mod tests {
     /// table the record names and is still the disk the partition stage
     /// left: its partitions begin as the restart mark says (another disk
     /// of the size under the name, the source's own with its data, isn't
-    /// ours: the review of 602cbef6), or a format stage onto it has begun
-    /// since.  With no record, no restart mark or another layout's, on
-    /// another system, or with another table on it, it is refused as
-    /// before.
+    /// ours: the review of 602cbef6).  Once a format stage onto it has
+    /// begun, it is ours in that boot, or after a restart while it begins
+    /// with what format made by its end; not after a restart otherwise (the
+    /// review of e83e39e6).  With no record, no restart mark or another
+    /// layout's, on another system, or with another table on it, it is
+    /// refused as before.
     #[test]
     fn haiku_a_table_this_session_wrote_is_ours_by_its_record() {
         use crate::load::codes::ProblemCode as C;
@@ -4278,20 +4303,32 @@ mod tests {
         };
         assert!(codes(false).contains(&C::NotBlank));
         assert!(!codes(true).contains(&C::NotBlank), "{:?}", codes(true));
+        let boot = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let later = Some(boot + std::time::Duration::from_secs(600));
+        let ours_at = |b: Option<std::time::SystemTime>| recorded_ours(Some(Haiku), b, &l, d, tg, &s);
         // No record yet: not ours, on Haiku too.
-        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
+        assert!(!ours_at(later));
         // The record the partition stage writes: not enough alone.
         let m = map(&l, &o, &sy, &s);
         let (path, rec) = m.records.iter().find(|(p, _)| p.ends_with("/vdb")).unwrap();
         t.file(path, rec.as_str());
-        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s), "no restart mark");
+        assert!(!ours_at(later), "no restart mark");
         // The restart mark the stage ends with: what the partitions began
         // with then, as now.
         let heads = partition_heads(rec, "vdb", d.sector_size, &s).unwrap();
-        let boot = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
-        let mark = |l: &Layout, h: &str| crate::load::status::restart_mark_text(l, &m, boot, &[("vdb".to_string(), h.to_string())]);
-        t.file(&crate::load::status::restart_marker(), mark(&l, &heads));
-        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
+        let mark = |l: &Layout, b: std::time::SystemTime, h: &str| {
+            let hs: Vec<(String, String)> = (!h.is_empty()).then(|| ("vdb".to_string(), h.to_string())).into_iter().collect();
+            crate::load::status::restart_mark_text(l, &m, b, &hs)
+        };
+        let began = crate::load::status::format_began_marker();
+        t.file(&crate::load::status::restart_marker(), mark(&l, boot, &heads));
+        assert!(ours_at(later));
+        // A format stage that began after the restart and wrote nothing
+        // yet (a failure at its first step), then another restart: the
+        // partitions begin as the partition stage left them, ours.
+        t.file(&began, mark(&l, boot, ""));
+        assert!(ours_at(later));
+        std::fs::remove_file(t.p(&began)).unwrap();
         // Another disk of the size under vdb, with the same table and
         // something in a partition (the source's own, its data): not ours.
         let p1 = d.parts[0].start_lba * d.sector_size;
@@ -4303,30 +4340,53 @@ mod tests {
             f.write_all(b).unwrap();
         };
         patch(b"BFS1 the old system's");
-        assert_ne!(partition_heads(rec, "vdb", d.sector_size, &s).as_deref(), Some(heads.as_str()));
-        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
-        // Once a format stage onto it began, what's there is format's.
-        t.file(&crate::load::status::format_began_marker(), crate::load::status::restore_mark_text(&l, &m));
-        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
-        std::fs::remove_file(t.p(&crate::load::status::format_began_marker())).unwrap();
+        let old = partition_heads(rec, "vdb", d.sector_size, &s).unwrap();
+        assert_ne!(old, heads);
+        assert!(!ours_at(later));
+        // Once a format stage onto it began, what's there is format's: ours
+        // in the boot format began in (T's node can't have moved since)...
+        t.file(&began, mark(&l, boot, ""));
+        assert!(ours_at(Some(boot)));
+        assert!(ours_at(Some(boot + std::time::Duration::from_secs(3))));
+        // ...but not after a restart (another boot), nor where the boot is
+        // unknown: the format.began of a format that didn't end says
+        // nothing of the disk now under vdb (review of e83e39e6, high).
+        assert!(!ours_at(later));
+        assert!(!ours_at(None));
+        // Another layout's format.began: not ours in that boot either.
+        let other = {
+            assert!(text.contains(r#""hostname": "deb13""#));
+            Layout::from_json(crate::json::parse(&text.replacen(r#""hostname": "deb13""#, r#""hostname": "other""#, 1)).unwrap()).unwrap()
+        };
+        t.file(&began, mark(&other, boot, ""));
+        assert!(!ours_at(Some(boot)));
+        // A format that ended: what it made on vdb (here the patched bytes)
+        // ties it to the disk after a restart, while vdb begins with that.
+        t.file(&began, mark(&l, boot, &old));
+        assert!(ours_at(later));
+        patch(b"BFS1 another system's");
+        assert!(!ours_at(later), "not what format made, nor what partition left");
+        assert!(ours_at(Some(boot)));
+        t.file(&began, mark(&other, boot, &old));
+        patch(b"BFS1 the old system's");
+        assert!(!ours_at(later), "another layout's heads");
+        std::fs::remove_file(t.p(&began)).unwrap();
         patch(&[0u8; 21]);
-        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
-        // The mark another layout's (an earlier restore's): not ours.
-        assert!(text.contains(r#""hostname": "deb13""#));
-        let other = Layout::from_json(crate::json::parse(&text.replacen(r#""hostname": "deb13""#, r#""hostname": "other""#, 1)).unwrap()).unwrap();
-        t.file(&crate::load::status::restart_marker(), mark(&other, &heads));
-        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
-        t.file(&crate::load::status::restart_marker(), mark(&l, &heads));
-        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
+        assert!(ours_at(later));
+        // The restart mark another layout's (an earlier restore's): not ours.
+        t.file(&crate::load::status::restart_marker(), mark(&other, boot, &heads));
+        assert!(!ours_at(later));
+        t.file(&crate::load::status::restart_marker(), mark(&l, boot, &heads));
+        assert!(ours_at(later));
         // Linux and the BSDs: refusals as before.
-        assert!(!recorded_ours(None, &l, d, tg, &s));
-        assert!(!recorded_ours(Some(crate::other::Family::FreeBsd), &l, d, tg, &s));
+        assert!(!recorded_ours(None, later, &l, d, tg, &s));
+        assert!(!recorded_ours(Some(crate::other::Family::FreeBsd), later, &l, d, tg, &s));
         // Another table on it (the partitions moved): the record isn't it.
         write(2048);
         let sy = scan(&s, &o, &[]);
         let tg = sy.disk("vdb").unwrap();
         assert!(!partition_done(d, tg));
-        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
+        assert!(!recorded_ours(Some(Haiku), later, &l, d, tg, &s));
     }
 
     /// The disk holding the repository on Haiku (RT14, haiku6): its

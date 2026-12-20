@@ -196,11 +196,16 @@ pub fn restart_marker() -> String {
     format!("{RUN_DIR}/partitioned.boot")
 }
 
-/// Written with `restore_mark_text` as a committed format stage begins on
-/// a system that restarts after partition (Haiku, `restart_marker`): from
-/// then on the targets hold what format made, not what the partition stage
-/// left, so their heads no longer match the restart mark's.  A partition
-/// stage that runs removes it.
+/// Written as a committed format stage begins on a system that restarts
+/// after partition (Haiku, `restart_marker`), as the restart mark is
+/// (`restart_mark_text`): `restore_mark_text` and a `boot SECS` line (the
+/// boot format began in), and again at the stage's end with a `heads TGT
+/// SHA` line for each target (`target::partition_heads`: what format
+/// made).  From the stage's start the targets hold format's work, not what
+/// the partition stage left, so their heads no longer match the restart
+/// mark's; the boot (no restart since, so T's node is still the disk
+/// format began on) or format's end heads tie them to the disk instead
+/// (`target::recorded_ours`).  A partition stage that runs removes it.
 pub fn format_began_marker() -> String {
     format!("{RUN_DIR}/format.began")
 }
@@ -238,19 +243,23 @@ pub(crate) fn restart_mark_text(
 /// layout's: a table written in this boot is unseen until a restart,
 /// whichever restore wrote it.
 pub fn partitioned_this_boot(sys: &Sys, boot: std::time::SystemTime) -> bool {
-    let now = boot_secs(boot);
-    sys.read(&restart_marker()).is_some_and(|t| {
-        t.lines()
-            .filter_map(|l| l.strip_prefix("boot "))
-            .filter_map(|n| n.trim().parse::<u64>().ok())
-            .any(|b| b.abs_diff(now) <= SAME_BOOT_SECS)
-    })
+    sys.read(&restart_marker())
+        .is_some_and(|t| names_boot(&t, boot))
 }
 
-/// The `heads` the restart mark gives target TGT, when the mark is
-/// LAYOUT's and names source disk SRC on TGT.
-pub(crate) fn recorded_heads(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
-    let text = sys.read(&restart_marker())?;
+/// Whether a mark's TEXT has a `boot` line within `SAME_BOOT_SECS` of BOOT.
+fn names_boot(text: &str, boot: std::time::SystemTime) -> bool {
+    let now = boot_secs(boot);
+    text.lines()
+        .filter_map(|l| l.strip_prefix("boot "))
+        .filter_map(|n| n.trim().parse::<u64>().ok())
+        .any(|b| b.abs_diff(now) <= SAME_BOOT_SECS)
+}
+
+/// The `heads` the mark at MARKER gives target TGT, when it is LAYOUT's
+/// and names source disk SRC on TGT.
+fn mark_heads(marker: &str, layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
+    let text = sys.read(marker)?;
     if !names_pair(&text, layout, src, tgt) {
         return None;
     }
@@ -259,10 +268,37 @@ pub(crate) fn recorded_heads(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -
         .find_map(|l| l.strip_prefix(want.as_str()).map(|h| h.trim().to_string()))
 }
 
-/// Whether format.began is LAYOUT's and names source disk SRC on TGT.
-pub(crate) fn format_began_on(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> bool {
-    sys.read(&format_began_marker())
-        .is_some_and(|t| names_pair(&t, layout, src, tgt))
+/// The `heads` the restart mark gives target TGT (what the partition stage
+/// left), when the mark is LAYOUT's and names source disk SRC on TGT.
+pub(crate) fn recorded_heads(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
+    mark_heads(&restart_marker(), layout, src, tgt, sys)
+}
+
+/// The `heads` format.began gives target TGT (what a format stage of
+/// LAYOUT, SRC on TGT, made by its end).
+pub(crate) fn format_made_heads(
+    layout: &Layout,
+    src: &str,
+    tgt: &str,
+    sys: &Sys,
+) -> Option<String> {
+    mark_heads(&format_began_marker(), layout, src, tgt, sys)
+}
+
+/// Whether format.began is LAYOUT's, names source disk SRC on TGT, and
+/// names the boot that began at BOOT: a format stage onto TGT began in this
+/// boot, so with no restart since TGT's node is still that disk.
+pub(crate) fn format_began_this_boot(
+    layout: &Layout,
+    src: &str,
+    tgt: &str,
+    sys: &Sys,
+    boot: Option<std::time::SystemTime>,
+) -> bool {
+    boot.is_some_and(|b| {
+        sys.read(&format_began_marker())
+            .is_some_and(|t| names_pair(&t, layout, src, tgt) && names_boot(&t, b))
+    })
 }
 
 /// Whether a mark's TEXT (`restore_mark_text` first) is LAYOUT's and has

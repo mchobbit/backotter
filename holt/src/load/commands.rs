@@ -2276,7 +2276,12 @@ impl Builder<'_> {
                 })
                 .and_then(Value::as_bool)
                 == Some(true);
-            if pmbr_active {
+            // A hybrid MBR (or an 0xEE entry in another slot): the source's
+            // four entries over sfdisk's (load/biosboot.rs), its active flags
+            // with them.
+            if let Some(c) = self.hybrid_mbr(&src, &dev) {
+                out.push(c);
+            } else if pmbr_active {
                 out.push(Cmd::new(&["sh", "-c", &format!("printf '\\200' | dd of={qdev} bs=1 seek=446 count=1 conv=notrunc status=none")]).why("the protective MBR's entry active, as the source's"));
             }
             // A protective MBR with a disk signature (KIWI's images, MicroOS's:
@@ -2289,9 +2294,6 @@ impl Builder<'_> {
                     .collect();
                 out.push(Cmd::new(&["sh", "-c", &format!("printf '{oct}' | dd of={qdev} bs=1 seek=440 count=4 conv=notrunc status=none")]).why(format!("the protective MBR's disk signature, {sig:08x}, as the source's")));
             }
-            // A hybrid MBR's other entries aren't made again: a WARNING
-            // (load/biosboot.rs).
-            self.hybrid_mbr_note(&src, &dev);
             if d.parts.iter().any(|p| p.extended) {
                 self.notes.push(format!("{src}: the extended partition and its EBRs are made by sfdisk; logical partitions keep their starts"));
             }
@@ -5465,9 +5467,14 @@ impl Builder<'_> {
         if let Some(n) = min_ashift {
             let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
             match self.fam {
+                // FreeBSD: OpenZFS's vfs.zfs.vdev.min_auto_ashift (FreeBSD 13 on);
+                // the old vfs.zfs.min_auto_ashift only where it isn't, as its
+                // every use prints "WARNING: sysctl vfs.zfs.min_auto_ashift is
+                // deprecated" on the kernel's console (FreeBSD 15), which is the
+                // serial line bko-rescue draws on (RT14, rt14v).
                 Some(crate::other::Family::FreeBsd) => {
-                    pre.push(format!("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null"));
-                    post.push("sysctl vfs.zfs.min_auto_ashift=$old >/dev/null".to_string());
+                    pre.push(format!("ak=vfs.zfs.vdev.min_auto_ashift; sysctl -n $ak >/dev/null 2>&1 || ak=vfs.zfs.min_auto_ashift; old=$(sysctl -n $ak); sysctl $ak={n} >/dev/null"));
+                    post.push("[ -z \"$ak\" ] || sysctl $ak=$old >/dev/null".to_string());
                     said.push(format!("its vdevs' ashift {n}, as the source's"));
                 }
                 f if f.is_none_or(crate::other::Family::on_linux) => {
@@ -5862,7 +5869,10 @@ impl Builder<'_> {
 
 /// e2fsprogs feature names mke2fs can set; anything else in a superblock
 /// (`needs_recovery`, `orphan_present`, ...) is state, not a choice.
-pub(crate) const EXT_SETTABLE: [&str; 30] = [
+/// `uninit_bg` (`gdt_csum`; e2fsprogs 1.42's default, RHEL 7 and Ubuntu
+/// 16.04) is one, though not beside `metadata_csum`, which supersedes it
+/// (`ext_superseded`).
+pub(crate) const EXT_SETTABLE: [&str; 31] = [
     "has_journal",
     "ext_attr",
     "resize_inode",
@@ -5893,6 +5903,7 @@ pub(crate) const EXT_SETTABLE: [&str; 30] = [
     "metadata_csum",
     "project",
     "verity",
+    "uninit_bg",
 ];
 
 /// The -E resize=BLOCKS that has mke2fs reserve exactly the content's
@@ -5973,6 +5984,24 @@ pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
     }
 }
 
+/// Whether the ext feature F is one the content C's other features
+/// supersede: `uninit_bg` beside `metadata_csum`.  mke2fs and tune2fs clear
+/// it then, and e2fsck takes the pair for damage and clears it too
+/// (e2fsprogs `PR_0_META_AND_GDT_CSUM_SET`), so no e2fsprogs makes it again:
+/// the group descriptors' checksums are `metadata_csum`'s either way.
+pub(crate) fn ext_superseded(c: &Value, f: &str) -> bool {
+    f == "uninit_bg"
+        && c.get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("metadata_csum")))
+}
+
+/// The errors behaviour (`tune2fs -e`, the superblock's `s_errors`) of the
+/// ext content C, as mke2fs's -e takes it: one the probe named.
+fn ext_errors(c: &Value) -> Option<String> {
+    s(c, "errors_behavior").filter(|e| matches!(e.as_str(), "continue" | "remount-ro" | "panic"))
+}
+
 pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     let ty = s(c, "type").unwrap_or("ext4".into());
     let feats: Vec<String> = c
@@ -5981,7 +6010,7 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|f| f.as_str())
-        .filter(|f| EXT_SETTABLE.contains(f))
+        .filter(|f| EXT_SETTABLE.contains(f) && !ext_superseded(c, f))
         .map(str::to_string)
         .collect();
     let mut a = vec![
@@ -6021,6 +6050,13 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     }
     if let Some(g) = num(c, "flex_bg_size") {
         a.extend(["-G".into(), g.to_string()]);
+    }
+    // The errors behaviour the source's superblock holds (tune2fs -e; not
+    // fstab's errors=, which the restored fstab keeps).  continue is
+    // mke2fs's own (ext2fs_initialize's EXT2_ERRORS_DEFAULT), so it goes
+    // unsaid; the read-back holds every one to the source's.
+    if let Some(e) = ext_errors(c).filter(|e| e != "continue") {
+        a.extend(["-e".into(), e]);
     }
     let mut ext = vec![];
     if let Some(h) = s(c, "hash_seed") {
@@ -8711,11 +8747,34 @@ impl Builder<'_> {
                     format!("{opts},compress-force=zstd")
                 };
             }
+            // An ext whose superblock says panic (tune2fs -e panic, which
+            // format keeps) and whose fstab names no errors=: mounted for
+            // the restore with errors=remount-ro, so that an error there (a
+            // failing or full target) fails the stage, settle seeing the
+            // read-only superblock, instead of panicking the rescue system
+            // mid-restore.  A mount option only: the superblock keeps the
+            // source's.
+            let calm = matches!(ty.as_str(), "ext2" | "ext3" | "ext4")
+                && !opts.split(',').any(|o| o.starts_with("errors="))
+                && self
+                    .layout
+                    .content(&src)
+                    .and_then(|c| s(c, "errors_behavior"))
+                    .is_some_and(|e| e == "panic");
+            if calm {
+                opts = if opts == "defaults" {
+                    "errors=remount-ro".to_string()
+                } else {
+                    format!("{opts},errors=remount-ro")
+                };
+            }
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
                 file.clone(),
                 if force {
                     c.why("compress-force=zstd: the source's btrfs is zstd-compressed, and no property or fstab option says so")
+                } else if calm {
+                    c.why("errors=remount-ro for the restore only: the source's ext superblock says panic on an error (kept), which here would panic the rescue system instead of failing the stage")
                 } else {
                     c
                 },

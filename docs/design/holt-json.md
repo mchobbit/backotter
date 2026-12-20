@@ -488,7 +488,7 @@ keeps today's behaviour.
 
 ### Exit statuses
 
-Unchanged, plus one under `--json` only:
+Unchanged, plus 5 under `--json` only and 6 on Haiku:
 
 | Exit | Meaning | Under `--json` |
 |---|---|---|
@@ -498,6 +498,7 @@ Unchanged, plus one under `--json` only:
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
 | 4 | plan problems: nothing written | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
 | 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
+| 6 | on a system that sees a new table's partitions only once restarted (Haiku; RT14), a committed run came to a stage after partition in the boot a partition stage ran in (its restart mark, `RUN_DIR/partitioned.boot`, names the boot by its identity, kept in rootfs at `/.bko-holt-boot-id`, not by the clock), whatever the run's shape: a `--through` past partition, one that skipped partition as done, an `--only format`.  Restart, then run the same load again, which goes on (partition done, by its records in `RUN_DIR`, which Haiku keeps on the boot volume).  `--only partition` ends 0.  Text mode too, its stderr saying so | `restart_needed`, then `end` |
 | 101 | bko-holt panicked (Rust's own status) | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
 
 ## Versions and schemas
@@ -1072,6 +1073,7 @@ Every event has `event`.  The rest:
 | `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
+| `restart_needed` | `stage` (`partition`), `next` (the stage the run would have run: the first after partition it doesn't skip), `why` (as text mode's stderr line) | On Haiku only (RT14): it publishes a new table's partitions at boot, so the format stage would find no device for them.  Before any stage after partition of a committed run while the restart mark names this boot (after partition's `stage_done` in a `--through`, or first in an `--only` run); the run ends there, exit 6.  `--only partition` and a dry run don't stop. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
 | `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
 | `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now; every repository URL's password in them `REDACTED`, "Secrets" 9), `log` | Then `end`.  Codes below. |
@@ -2060,7 +2062,7 @@ written back").  Done's
 | `readback_failed` | a read-back found the device not as the source's | report |
 | `not_done_after` | a stage ran but the disks don't show it done.  Not for close after a stop before format (format's row not done as close began, no `restore.started`): when close leaves nothing of load's open and its row says only "not made", it ends 0 with a note on standard error ("close: nothing of load's is open now, but the restore isn't made (...; format wasn't done as close began); to start again, run --only partition with --erase DEV"), no `failed` event (layload.md, `close`) | report |
 | `no_restored_tree` | `boot` with no restored system in the tree (`--commit`) | Try again from Restore |
-| `commit_refused` | `--commit` under `--sysroot` or not as root | internal |
+| `commit_refused` | `--commit` under `--sysroot` or not as root.  On Haiku (RT14) also a committed stage from partition on when the boot can't be told from the next (no identity at `/.bko-holt-boot-id`: `stage` partition or later), or, after partition, when the restart mark names no boot by its identity (an older bko-holt's `boot SECS`, by the clock, or a `boot_id` that is no identity): whether a restart came since can't be checked, so nothing is written, again and again; the text says to run the partition stage again from the shell (it erases the targets), restart, then go on (bko-rescue: Resume), and bko-rescue's Failure says the way on is the shell's (`REFUSED_TODO`) | internal |
 | `write_failed` | a file load writes (a record, `boot.done`, a step's file), or a stage's writes not on the disks: a syncfs or fsync error, a file system the kernel made read-only, a ZFS pool suspended (holt/src/load/settle.rs) | report |
 | `lock_held` | another load holds the lock (J8); a `start`, then this, then `end` | wait, or the shell |
 | `internal` | a panic | report |
@@ -2443,7 +2445,14 @@ choice.
 
 Under `--json`, a writing run takes `RUN_DIR/load.lock` (`O_EXCL`, its pid
 and start time inside, removed at `end`; a lock whose pid is gone, or
-alive with another start time, is taken over).  A second writing run
+alive with another start time, is taken over).  On Haiku, where no start
+time tells a reused pid and `RUN_DIR` outlives a restart, the lock also
+carries `"boot"`, the boot's identity (`/.bko-holt-boot-id`, RT14): one of
+another boot is taken over whatever its pid.  One with no `"boot"` (an
+older bko-holt's, or written where the identity couldn't be had) is taken
+over there when it names the run's own pid (Haiku's team ids repeat from
+boot to boot) or is older than the boot by the clock (the older bko-holt's
+own test).  A second writing run
 writes `start`, `failed` with `lock_held` and the holder's pid, and `end`.
 A restarted bko-rescue reads the lock to know a load is still running and
 which events file to follow (it keeps that path in its own

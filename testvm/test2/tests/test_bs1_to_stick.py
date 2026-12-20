@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 if os.geteuid() == 0:
@@ -1168,6 +1169,125 @@ esac
         self.assertNotIn("next", self.st())
         self.assertEqual(self.reboots(), "")
         self.assert_clean()
+
+
+class RescueEntry(StickFakes):
+    """bs1-rescue-entry, on the Linux stick at `backshot1 reboot` (no
+    STICK_SWITCH): bs1-to-stick's "BKO rescue" entry for this stick's ESP
+    deleted by bs1-efi delete LABEL PARTITION, the stick found as bs1-to-stick
+    finds it; another entry of that description, and bs1-restore's BootNext,
+    stay."""
+
+    GUID = "4f6b0a52-6c1e-4d2b-9a77-0123456789ab"
+
+    def setUp(self):
+        super().setUp()
+        t, b = self.t, self.bin
+        text = (BS1 / "bs1-rescue-entry").read_text()
+        self.assertIn("/sys/firmware/efi", text)
+        exe(self.here / "bs1-rescue-entry", text.replace("/sys/", f"{t}/sys/"))
+        (self.here / "bs1-efi").write_text((BS1 / "bs1-efi").read_text().replace('SYS = "/sys"', f'SYS = "{t}/sys"'))
+        # sysfs as the kernel has it, for bs1-efi's HD() node: the stick sdz
+        # and its ESP sdz2 (bs1-to-stick's /sys/class/block/sdz2/partition too).
+        shutil.rmtree(t / "sys/class/block/sdz2")
+        disk = t / "sys/devices/pci0000:00/usb1/sdz"
+        (disk / "queue").mkdir(parents=True)
+        (disk / "queue/logical_block_size").write_text("512\n")
+        for f, v in (("partition", 2), ("start", 2048), ("size", 65536)):
+            (disk / "sdz2").mkdir(exist_ok=True)
+            (disk / "sdz2" / f).write_text(f"{v}\n")
+        (t / "sys/class/block/sdz").symlink_to(disk)
+        (t / "sys/class/block/sdz2").symlink_to(disk / "sdz2")
+        (b / "lsblk").rename(b / "lsblk.stick")
+        exe(b / "lsblk", f"""#!/bin/sh
+case "$*" in
+"-ndo PTTYPE,PARTUUID /dev/sdz2") echo "gpt {self.GUID}" ;;
+*) exec {b}/lsblk.stick "$@" ;;
+esac
+""")
+        self.vars = t / "efivars"
+        self.vars.mkdir()
+
+    def entry(self, n, label, guid=None, num=2):
+        dp = b""
+        if guid:
+            dp = struct.pack("<BBHIQQ16sBB", 4, 1, 42, num, 2048, 65536, uuid.UUID(guid).bytes_le, 2, 2)
+        dp += b"\x7f\xff\x04\x00"
+        self.var(f"Boot{n:04X}").write_bytes(struct.pack("<IIH", 7, 1, len(dp)) + (label + "\0").encode("utf-16-le") + dp)
+
+    def var(self, name):
+        return self.vars / f"{name}-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+
+    def entry_run(self, *args, **extra):
+        env = {"PATH": f"{self.bin}:{self.sys_bin}", "LC_ALL": "C", "TMPDIR": str(self.t / "tmp"),
+               "BS1_EFIVARS": str(self.vars), **extra}
+        return subprocess.run([BASH, str(self.here / "bs1-rescue-entry"), *args], capture_output=True, text=True, timeout=30, env=env)
+
+    def test_bs1_efi_delete_for_the_sticks_esp(self):
+        self.assertIn('\nLABEL="BKO rescue"', (BS1 / "bs1-rescue-entry").read_text())
+        r = self.entry_run()
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertEqual(self.efi_calls("efivarfs.log"), f"{self.here}/bs1-efi delete BKO rescue /dev/sdz2\n")
+        self.assertIn('no "BKO rescue" entry for the stick\'s ESP (/dev/sdz2) is left in the firmware', r.stdout)
+        # It neither mounts nor writes anything of the stick's, nor reboots.
+        self.assertEqual((self.mounts(), self.efi_calls(), self.reboots()), ([], "", ""))
+        self.assert_no_temp()
+
+    def test_the_firmware_after(self):
+        """For real, through bs1-efi on a fake efivarfs."""
+        (self.t / "real-efi").touch()
+        num = lambda n: struct.pack("<IH", 7, n)
+        self.entry(1, "debian")
+        self.entry(2, "BKO rescue", self.GUID)                                       # this stick's
+        self.entry(3, "BKO rescue", "0e5c3a61-0000-4000-8000-000000000001")          # another's
+        self.entry(4, "BKO restored", self.GUID)
+        self.entry(5, "BKO rescue", self.GUID, num=1)                                # its other partition
+        self.var("BootOrder").write_bytes(num(1))
+        self.var("BootNext").write_bytes(num(4))                                     # bs1-restore's
+        r = self.entry_run()
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertIn("deleted Boot0002 (BKO rescue)", r.stdout)
+        for n in (3, 5):
+            self.assertIn(f"kept Boot000{n} (BKO rescue): it names another partition than /dev/sdz2", r.stdout)
+        self.assertEqual(sorted(p.name.split("-")[0] for p in self.vars.iterdir()),
+                         ["Boot0001", "Boot0003", "Boot0004", "Boot0005", "BootNext", "BootOrder"])
+        self.assertEqual((self.var("BootOrder").read_bytes(), self.var("BootNext").read_bytes()), (num(1), num(4)))
+        # Again: nothing left to delete, nothing changed.
+        r = self.entry_run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("deleted", r.stdout)
+
+    def test_refusals(self):
+        """Exit 1, saying why, and bs1-efi not run: no ESP, two sticks, STICK_SERIAL's not here."""
+        for touch, extra, why in (("no-esp", {}, "/dev/sdz has no vfat partition labelled ESP: no entry deleted"),
+                                  ("second-stick", {}, "2 BackOtter sticks are plugged in"),
+                                  (None, {"STICK_SERIAL": "NOPE"}, "has serial NOPE")):
+            with self.subTest(why=why):
+                if touch:
+                    (self.t / touch).touch()
+                r = self.entry_run(**extra)
+                if touch:
+                    (self.t / touch).unlink()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(why, r.stdout)
+                self.assertEqual(self.efi_calls("efivarfs.log"), "")
+
+    def test_bs1_efi_fails(self):
+        (self.t / "efi-fails").touch()
+        r = self.entry_run()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('the "BKO rescue" entry for /dev/sdz2 may still be in the firmware (bs1-efi, above)', r.stdout)
+
+    def test_not_uefi(self):
+        shutil.rmtree(self.t / "sys/firmware")
+        r = self.entry_run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("wasn't booted by UEFI: no boot entry to delete", r.stdout)
+        self.assertEqual(self.efi_calls("efivarfs.log"), "")
+
+    def test_usage(self):
+        self.assertEqual(self.entry_run("now").returncode, 2)
+        self.assertEqual(self.efi_calls("efivarfs.log"), "")
 
 
 if __name__ == "__main__":

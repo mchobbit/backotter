@@ -118,6 +118,31 @@ pub fn dir_of(name: &str) -> String {
     format!("/dev/disk/{path}")
 }
 
+/// A name for a /dev/disk node, as the report and load's scan name disks:
+/// a whole disk's raw device (/dev/disk/scsi/2/3/0/raw) or its directory
+/// is the disk's name (`name_of`: `scsi_2_3_0`); any other node its path's
+/// components joined (/dev/disk/scsi/2/3/0/0, as df names a mount's
+/// device: `scsi_2_3_0_0`; under /dev/disk/virtual the same,
+/// `virtual_virtio_block_0_0`).  For a partition that is the scan's name
+/// (`part_name`: the table's number less one) only where Haiku's index of
+/// it is that, as for primary partitions with no empty slot before them;
+/// a logical one's node (0_1, 1_0) or one after a gap names no partition
+/// the scan has, so load tells the disk a mount is on by its directory
+/// (`load::target`'s `haiku_node_of`), not by this name.  None for a path
+/// outside /dev/disk, for /dev/disk itself, and for one with an empty, `.`
+/// or `..` component.
+pub fn dev_name(spec: &str) -> Option<String> {
+    let rest = spec.strip_prefix("/dev/disk/")?.trim_end_matches('/');
+    let rest = rest.strip_suffix("/raw").unwrap_or(rest);
+    if rest.is_empty()
+        || rest == "raw"
+        || rest.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return None;
+    }
+    Some(name_of(&format!("/dev/disk/{rest}")))
+}
+
 /// Partition `n` (from 1, the table's) of disk `disk` (`name_of`'s name), as
 /// the report names it: Haiku numbers a disk's partitions from 0.
 pub fn part_name(disk: &str, n: u32) -> String {
@@ -132,23 +157,48 @@ pub fn part_path(disk: &str, n: u32) -> String {
 
 /// df's volumes: (mount point, file system type, device).
 pub fn parse_df(text: &str) -> Vec<(String, String, String)> {
-    let strip = |s: &str| {
-        let mut o = String::new();
-        let mut esc = false;
-        for c in s.chars() {
-            if c == '\u{1b}' {
-                esc = true;
-            } else if esc {
-                if c.is_ascii_alphabetic() {
-                    esc = false;
-                }
-            } else {
-                o.push(c);
+    parse_df_lines(text.lines().map(strip_escapes).collect())
+}
+
+/// `parse_df`, a mount point longer than df's column (17 characters) read
+/// too: df follows it with a line of the column's padding before its
+/// type's line (haiku6's /boot/system/cache/tmp/bko-repo, RT14 rt17a), so
+/// blank lines are skipped.  load's scan reads mounts so, for every
+/// stage: every mount point past 17 characters, which it missed before, is
+/// seen now, the backup's (its disk is refused) and load's own under
+/// --target past /mnt/bko-target itself (/mnt/bko-target/boot/efi), so
+/// the targets' `mounted`, the scan's `in_use` (never for what's under
+/// --target) and status's, close's and the refusals' reading of mounts
+/// take them in; nothing it writes changes.  The report keeps
+/// `parse_df`'s reading for now, as a change there would change the
+/// layout a backup records (restore fidelity: the user's call).
+pub fn parse_df_wrapped(text: &str) -> Vec<(String, String, String)> {
+    parse_df_lines(
+        text.lines()
+            .map(strip_escapes)
+            .filter(|l| !l.trim().is_empty())
+            .collect(),
+    )
+}
+
+fn strip_escapes(s: &str) -> String {
+    let mut o = String::new();
+    let mut esc = false;
+    for c in s.chars() {
+        if c == '\u{1b}' {
+            esc = true;
+        } else if esc {
+            if c.is_ascii_alphabetic() {
+                esc = false;
             }
+        } else {
+            o.push(c);
         }
-        o
-    };
-    let lines: Vec<String> = text.lines().map(strip).collect();
+    }
+    o
+}
+
+fn parse_df_lines(lines: Vec<String>) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     for w in lines.windows(2) {
         let mp = w[0].trim();
@@ -372,6 +422,20 @@ mod tests {
                 "/dev/disk/scsi/2/0/0/0".into()
             )]
         );
+        // haiku6's df with the repository mounted at /tmp/bko-repo (/tmp is
+        // /boot/system/cache/tmp): the long mount point wraps (RT14 rt17a).
+        let t = "\u{1b}[1mVolume\u{1b}[0m\n Type        Total      Free      Flags   Used%  Device\n----------- ---------- --------- ------- ------ -------------------\n\u{1b}[1m/boot             \u{1b}[0m\n        bfs  875.0 MiB 226.0 MiB QAM-P-W    74% /dev/disk/scsi/2/0/0/0  \n\u{1b}[1m/boot/system      \u{1b}[0m\n  packagefs          0         0 QAM-P--   100%                         \n\u{1b}[1m/boot/home/config \u{1b}[0m\n  packagefs          0         0 QAM-P--   100%                         \n\u{1b}[1m/boot/system/cache/tmp/bko-repo \n                  \u{1b}[0m\n        bfs   16.0 GiB  11.8 GiB QAM-P--    26% /dev/disk/scsi/2/3/0/0  \n";
+        // (The report's reading, as before: the wrapped one isn't read.)
+        assert_eq!(parse_df(t).len(), 1);
+        let got = parse_df_wrapped(t);
+        assert_eq!(
+            got.iter().map(|m| (m.0.as_str(), m.2.as_str())).collect::<Vec<_>>(),
+            [
+                ("/boot", "/dev/disk/scsi/2/0/0/0"),
+                ("/boot/system/cache/tmp/bko-repo", "/dev/disk/scsi/2/3/0/0"),
+            ]
+        );
+        assert_eq!(dev_name(&got[1].2).as_deref(), Some("scsi_2_3_0_0"));
     }
 
     /// RT10m: `df /boot`'s detailed form on haiku6 (hrev59866), exact to

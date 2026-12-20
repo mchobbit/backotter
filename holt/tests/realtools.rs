@@ -1066,6 +1066,11 @@ fn partition_stage_keeps_a_hybrid_mbr() {
         "the source's hybrid MBR entries (type, start, sectors, active) are gone\nnotes: {:?}\nran:\n{ran}",
         b.notes
     );
+    assert_eq!(
+        table_area(&out),
+        table_area(&src),
+        "the MBR's partition table bytes, CHS included\nran:\n{ran}"
+    );
 }
 
 #[test]
@@ -2111,4 +2116,17 @@ fn load_recreates_a_hybrid_mbr() {
         "the MBR entries (boot, type, start, sectors), with no plan problem; notes {:?}",
         b.notes
     );
+    // Byte for byte, the CHS fields sgdisk wrote included.
+    assert_eq!(table_area(&new), table_area(&src), "the MBR's partition table bytes");
+}
+
+/// Bytes 446..510 of IMG's first sector: its MBR's four entries.
+fn table_area(img: &Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut b = [0u8; 512];
+    std::fs::File::open(img)
+        .unwrap()
+        .read_exact(&mut b)
+        .unwrap();
+    b[446..510].to_vec()
 }

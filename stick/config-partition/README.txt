@@ -73,8 +73,8 @@ bko-holt writes it only from Linux started off this very stick: it finds
 the partition through the disk the running system was started from, so it
 can't do it from your own computer, from another stick, or with this one
 merely plugged in.  Boot the machine from this stick, choose the boot menu's
-Other Options... > BackOtter menu, then 1) Shell, and run as
-root:
+Other Options... > BackOtter menu, press s on bko-rescue's first screen (a
+shell; press Tab first if the cursor is in a field), and run as root:
 
   bko-holt stick --boot-default 'other>bko-rescue' --boot-timeout 10
   bko-holt stick --boot-default none        (removes it)

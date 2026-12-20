@@ -369,6 +369,59 @@ class TestDryRun(Base):
         for row in (broken(), waiting):
             self.bs1all("dry-run", "--rows", str(self.rows([row], lanes=("g3",))), check=0)
 
+    def test_rows_needing_a_person_go_first(self):
+        """In each lane, attended, typed-unlock and typed-first-boot rows come first; rows.json's order
+        otherwise, waiting rows still skipped, and --only keeps the same order."""
+        typed_boot = boot("bs-t", "x13")                                    # attended, first boot typed
+        flag_only = lib("lib-f", "x13", "f-1", X13, attended=True)          # attended by the flag alone
+        first_boot = boot("bs-fb", "x13", attended=False)                   # first_boot_typed alone
+        rows = self.rows([lib("lib-u1", "x13", "u-1", X13), lib("lib-m", "x13", "m-1", X13, unlock="mybig512-label"),
+                          lib("lib-a1", "x13", "a-1", X13, unlock="attended", mode="steps"), typed_boot,
+                          lib("lib-u2", "x13", "u-2", X13), flag_only, first_boot,
+                          boot("bs-w", "x13", waiting="its OS branch"),
+                          lib("lib-b1", "a100", "b-1", A100), lib("lib-b2", "a100", "b-2", A100, unlock="attended",
+                                                                  mode="steps")])
+        out = self.bs1all("dry-run", "--rows", str(rows), check=0).stdout
+
+        def order(lane, text):
+            block = text[text.index(f"== lane {lane} "):]
+            block = block[:block.index("\n==", 1)] if "\n==" in block[1:] else block
+            return re.findall(r"^  ((?:lib|bs)-[a-z0-9-]+): ", block, re.M)
+        self.assertEqual(order("x13", out), ["lib-a1", "bs-t", "lib-f", "bs-fb", "lib-u1", "lib-m", "lib-u2"])
+        self.assertEqual(order("a100", out), ["lib-b2", "lib-b1"])
+        self.assertRegex(out, r"lane x13 .*: 7 rows, est\. \d+ min; the first 4 need a person")
+        self.assertIn("bs-w (x13): waiting: its OS branch", out)
+        only = self.bs1all("dry-run", "--rows", str(rows), "--lanes", "x13", "--only", "lib-u2", "bs-fb", "lib-a1",
+                           check=0).stdout
+        self.assertEqual(order("x13", only), ["lib-a1", "bs-fb", "lib-u2"])
+
+    def test_real_rows_need_a_person_first(self):
+        """The committed rows.json: every lane's queue starts with all its rows that need a person, in
+        rows.json's order, and the rest keep theirs (the Aeon canary right after Guix)."""
+        sys.path.insert(0, str(DRIVER.parent))
+        try:
+            from importlib.machinery import SourceFileLoader
+            from importlib.util import module_from_spec, spec_from_loader
+            spec = spec_from_loader("bs1_all_driver", SourceFileLoader("bs1_all_driver", str(DRIVER)))
+            mod = module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.path.pop(0)
+        doc = json.loads(REAL_ROWS.read_text())
+        queues, _ = mod.plan_lanes(doc, list(doc["lanes"]), None)
+        byid = {r["id"]: r for r in doc["rows"]}
+        for l, q in queues.items():
+            with self.subTest(lane=l):
+                flags = [mod.needs_person(byid[i]) for i in q]
+                self.assertEqual(flags, sorted(flags, reverse=True), q)
+                self.assertTrue(any(flags) and not flags[-1], q)
+                file_order = [r["id"] for r in doc["rows"] if r["id"] in q]
+                for want in (True, False):
+                    self.assertEqual([i for i in q if mod.needs_person(byid[i]) == want],
+                                     [i for i in file_order if mod.needs_person(byid[i]) == want])
+        a = queues["a100"]
+        self.assertEqual(a.index("lib-aeon"), a.index("lib-guix-luks") + 1)
+
     def test_invalid_rows_refused(self):
         rows = self.rows([lib("lib-x", "x13", "x-1", X13), lib("lib-x", "a100", "bad name", A100)])
         p = self.bs1all("dry-run", "--rows", str(rows), check=1)
@@ -386,6 +439,14 @@ class TestStart(Base):
         p = self.bs1all("start", "--rows", str(rows), "--tools", str(self.tools), check=1)
         self.assertIn("isn't SHA256SUMS's", p.stderr)
         p = self.bs1all("start", "--rows", str(rows), check=2)
+
+    def test_the_queue_puts_typed_rows_first(self):
+        """start writes the reordered queue to state.json (what resume goes on from)."""
+        rows = self.rows([lib("lib-u", "x13", "u-1", X13),
+                          lib("lib-a", "x13", "a-1", X13, unlock="attended", mode="steps")])
+        self.rules([{"step": "where", "sleep": 5}])         # hold the lane at lane.start
+        self.start(rows, "--lanes", "x13")
+        self.assertEqual(self.state("x13")["queue"], ["lib-a", "lib-u"])
 
     def test_refuses_while_another_driver_lives(self):
         d = self.home / "20260101-000000"

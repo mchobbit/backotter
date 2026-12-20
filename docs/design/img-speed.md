@@ -1553,6 +1553,16 @@ whenever a guest is updated.
   `size()` and `reserve_gib` are unchanged; the peak rule measures them
   from the next round on. `deal-units.py`'s 8.5 minutes is still the
   six-mode figure (about 2 minutes more each, rescue-ram.md).
+- **The serial-noise check in the round (2026-12-16, boot-menu.md,
+  "Headless boxes"; the user's decision).** `MODES_linux` gains
+  `bios-boot-env` (11 modes), and ImgTest2's `img:linux` the same (9): a
+  `boot.env` default with noise on the serial line during GRUB's countdown,
+  which must go on, then a `boot.env` GRUB must ignore. Its checks are
+  `boot-test.py`'s own, so `img-inputs.tsv` gains nothing; img-one.sh is a
+  `base` input of every platform, so the edit makes the next round build all
+  seven again. Nothing beyond the overlays goes in TMPDIR, so `size()` and
+  `reserve_gib` are unchanged. A pin from before the "Other Options" menu
+  has no `other>bko-rescue` and fails the mode at its setup.
 
 ## 10. Speedup 7: proof cells on all six amd64 hosts
 

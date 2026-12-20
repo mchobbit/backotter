@@ -2685,7 +2685,8 @@ fn legacy_pool_keeps_its_version() {
 
 /// The review of F6 (illumos' min-ashift): a pool whose ashift property is
 /// 0 (automatic) is made under the least ashift its vdevs' labels have:
-/// Linux's zfs_vdev_min_auto_ashift, FreeBSD's vfs.zfs.min_auto_ashift.
+/// Linux's zfs_vdev_min_auto_ashift, FreeBSD's vfs.zfs.vdev.min_auto_ashift (the
+/// old vfs.zfs.min_auto_ashift where that isn't: its use warns on the console).
 /// illumos' ZFS has no such setting (its vdevs take their disks'), so its
 /// plan wrote Linux's /sys path, which isn't there: now nothing, and a note
 /// where the source's ashift was more than 9.
@@ -2740,7 +2741,11 @@ fn zfs_least_ashift_by_system() {
     );
     let (freebsd, _) = plan(Some("freebsd"), 12);
     assert!(
-        freebsd.contains("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift=12 >/dev/null"),
+        freebsd.contains("ak=vfs.zfs.vdev.min_auto_ashift; sysctl -n $ak >/dev/null 2>&1 || ak=vfs.zfs.min_auto_ashift; old=$(sysctl -n $ak); sysctl $ak=12 >/dev/null"),
+        "{freebsd}"
+    );
+    assert!(
+        freebsd.contains(r#"[ -z "$ak" ] || sysctl $ak=$old >/dev/null"#),
         "{freebsd}"
     );
     assert!(!freebsd.contains("/sys/"), "{freebsd}");
@@ -16878,4 +16883,80 @@ fn audit_b6_recheck_unlisted_mounts_beside_a_reformat() {
         "{:?}",
         b.notes
     );
+}
+
+/// cmds-5: an ext4 with `uninit_bg` (e2fsprogs 1.42's default) is made with
+/// it; beside `metadata_csum`, which supersedes it, it goes unasked (mke2fs
+/// would clear it).  cmds-8: the superblock's errors behaviour goes to -e,
+/// but mke2fs's own continue, and one the probe couldn't name, go unsaid.
+#[test]
+fn ext4_keeps_uninit_bg_and_its_errors_behaviour() {
+    let make = |feats: &str, errors: &str| {
+        let c = crate::json::parse(&format!(
+            r#"{{"type": "ext4", "block_size": 4096, "blocks": 65536, "errors_behavior": "{errors}", "features": [{feats}]}}"#
+        ))
+        .unwrap();
+        mke2fs("/dev/x", &c)
+    };
+    let opt = |a: &[String], o: &str| a.iter().position(|x| x == o).map(|i| a[i + 1].clone());
+    let a = make(r#""has_journal", "extent", "uninit_bg""#, "continue");
+    assert_eq!(opt(&a, "-O").as_deref(), Some("none,has_journal,extent,uninit_bg"), "{a:?}");
+    assert_eq!(opt(&a, "-e"), None, "{a:?}");
+    let a = make(r#""has_journal", "uninit_bg", "metadata_csum""#, "continue");
+    assert_eq!(opt(&a, "-O").as_deref(), Some("none,has_journal,metadata_csum"), "{a:?}");
+    for e in ["remount-ro", "panic"] {
+        let a = make(r#""has_journal""#, e);
+        assert_eq!(opt(&a, "-e").as_deref(), Some(e), "{a:?}");
+    }
+    assert_eq!(opt(&make(r#""has_journal""#, "unknown"), "-e"), None);
+}
+
+/// cmds-8's follow-on: an ext whose superblock says panic (kept by format)
+/// is mounted for the restore with errors=remount-ro, unless fstab names an
+/// errors= of its own; the superblock's own errors behaviour is untouched.
+#[test]
+fn a_panicking_ext_is_mounted_for_the_restore_with_errors_remount_ro() {
+    let boot = |errors: Option<&str>, options: &str| {
+        let mut j = sample::bios_mbr();
+        if let Some(e) = errors {
+            j = j.replacen(
+                r#""reserved_blocks": 12211,"#,
+                &format!(r#""reserved_blocks": 12211, "errors_behavior": "{e}","#),
+                1,
+            );
+        }
+        j = j.replacen(
+            r#""file": "/boot", "type": "ext4", "options": "defaults""#,
+            &format!(r#""file": "/boot", "type": "ext4", "options": "{options}""#),
+            1,
+        );
+        let b = built_from(&j, &[]);
+        let mk = b
+            .stage(Stage::Format)
+            .iter()
+            .find(|c| c.argv.first().map(String::as_str) == Some("mke2fs"))
+            .map(|c| c.argv.join(" "))
+            .expect("the /boot mke2fs");
+        let c = b
+            .stage(Stage::Mount)
+            .iter()
+            .find(|c| {
+                c.argv.first().map(String::as_str) == Some("mount")
+                    && c.argv.last().map(String::as_str) == Some("/mnt/bko-target/boot")
+            })
+            .cloned()
+            .expect("the /boot mount");
+        (c.argv[2..5].join(" "), c.why.unwrap_or_default(), mk)
+    };
+    let (o, why, mk) = boot(Some("panic"), "defaults");
+    assert_eq!(o, "ext4 -o errors=remount-ro");
+    assert!(why.contains("panic"), "{why}");
+    assert!(mk.contains(" -e panic "), "{mk}");
+    assert_eq!(boot(Some("panic"), "noatime").0, "ext4 -o noatime,errors=remount-ro");
+    assert_eq!(boot(Some("panic"), "errors=continue").0, "ext4 -o errors=continue");
+    for e in [None, Some("continue"), Some("remount-ro")] {
+        let (o, why, _) = boot(e, "defaults");
+        assert_eq!(o, "ext4 -o defaults", "{e:?}");
+        assert!(why.is_empty(), "{e:?}: {why}");
+    }
 }

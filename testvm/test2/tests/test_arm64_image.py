@@ -66,6 +66,36 @@ class BootTestQemu(unittest.TestCase):
         # arch's default is amd64.
         self.assertEqual(command("linux", "uefi", "usb")[0], command("linux", "uefi", "usb", arch="amd64")[0])
 
+    def test_quiet_com1(self):
+        # UEFI's noise boot (boot-menu.md, "Headless boxes"): ConIn, ConOut and ErrOut written into
+        # the copy of OVMF's variables with NV|BS (OVMF's own are NV|BS|RT, so it can't rewrite
+        # them), none naming COM1; the command line is as without.
+        with mock.patch.object(BT.shutil, "which", return_value="/usr/bin/virt-fw-vars"), \
+                mock.patch("builtins.open", mock.mock_open()) as op, mock.patch.object(BT.json, "dump") as dump:
+            cmd, run, copy = command("linux", "uefi", "usb", quiet=True)
+        self.assertEqual(cmd, command("linux", "uefi", "usb")[0])
+        op.assert_called_once_with("/t/quiet-com1.json", "w", encoding="utf-8")
+        self.assertEqual(run.call_args.args[0], ["virt-fw-vars", "--inplace", "/t/OVMF_VARS.fd", "--set-json",
+                                                 "/t/quiet-com1.json"])
+        got = dump.call_args.args[0]
+        self.assertEqual(got["version"], 2)
+        self.assertEqual([(v["name"], v["guid"], v["attr"]) for v in got["variables"]],
+                         [(n, "8be4df61-93ca-11d2-aa0d-00e098032b8c", 3) for n in ("ConIn", "ConOut", "ErrOut")])
+        conin, conout, errout = (bytes.fromhex(v["data"]) for v in got["variables"])
+        # PciRoot(0x0)/Pci(0x1F,0x0)/Acpi(PNP0303,0x0), then the end node.
+        self.assertEqual(conin, bytes([2, 1, 12, 0]) + (0x0a0341d0).to_bytes(4, "little") + bytes(4)
+                         + bytes([1, 1, 6, 0, 0, 0x1f])
+                         + bytes([2, 1, 12, 0]) + (0x030341d0).to_bytes(4, "little") + bytes(4)
+                         + bytes([0x7f, 0xff, 4, 0]))
+        self.assertEqual(conout, bytes([0x7f, 0xff, 4, 0]))
+        self.assertEqual(errout, conout)
+        # Without it, or under BIOS, nothing is written.
+        for args, kw in ((("linux", "uefi", "usb"), {}), (("linux", "bios", "usb"), {"quiet": True})):
+            self.assertNotIn("virt-fw-vars", [c.args[0][0] for c in command(*args, **kw)[1].call_args_list])
+        # No virt-fw-vars: the guest can't be set up (boot() reports it).
+        with mock.patch.object(BT.shutil, "which", return_value=None), self.assertRaises(RuntimeError):
+            command("linux", "uefi", "usb", quiet=True)
+
     def test_arm64_stick(self):
         cmd, run, copy = command("linux", "uefi", "usb", arch="arm64")
         self.assertEqual(cmd, [
@@ -219,6 +249,7 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
             + entry("BackOtter menu (run from RAM)", "bko-rescue-toram", "toram", "    ")
             + entry(f"BackOtter menu (run from RAM, serial console {serial})", "bko-rescue-toram-serial", sc + " toram",
                     "    ")
+            + entry("BackOtter rescue (dry run)", "bko-rescue-dry-run", "bko.dry-run", "    ")
             + '    menuentry "Reboot" --id bko-reboot {\n        reboot\n    }\n'
             + '    if [ "$grub_platform" = "efi" ]; then\n'
             + '    menuentry "UEFI firmware settings" --id bko-fwsetup {\n        fwsetup\n    }\n'
@@ -333,7 +364,7 @@ class BootMenuHarness(unittest.TestCase):
         for test in (True, False):
             checks = BT.menu_shape_checks(spec_menu(test=test).encode())
             self.assertEqual([n for n, _, _ in checks],
-                             ["menu-top", "menu-timeout", "menu-restore", "menu-lowmem", "menu-paths"])
+                             ["menu-top", "menu-timeout", "menu-restore", "menu-lowmem", "menu-dry-run", "menu-paths"])
             self.assertTrue(all(ok for _, ok, _ in checks), checks)
         bad = dict((n, ok) for n, ok, _ in BT.menu_shape_checks(spec_menu(hide_restore=True).encode()))
         self.assertFalse(bad["menu-restore"])
@@ -341,6 +372,26 @@ class BootMenuHarness(unittest.TestCase):
         self.assertFalse(bad["menu-timeout"])
         flipped = spec_menu().replace('menuentry "Restore this PC" --id bko-restore-ram', 'menuentry "Restore" --id bko-restore-ram')
         self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(flipped.encode()))["menu-top"])
+        # The dry run's entry (rescue-tui.md, D14): there, titled so, and bko.dry-run on it alone.
+        for bad in (spec_menu().replace("--id bko-rescue-dry-run", "--id x"),
+                    spec_menu().replace('"BackOtter rescue (dry run)"', '"Dry run"'),
+                    spec_menu().replace("$bko_media nomodeset ---", "$bko_media nomodeset bko.dry-run ---")):
+            self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(bad.encode()))["menu-dry-run"])
+        # An image from before RT13 (its console's old menu first) has no dry run's entry: not
+        # wanted there (D7).  One whose console shows bko-rescue first wants it.
+        no_dry = spec_menu().replace("--id bko-rescue-dry-run", "--id x")
+        checks = BT.menu_shape_checks(no_dry.encode())
+        old_log = b"BackOtter rescue stick (placeholder console) on backotter\r\n  1) Shell\r\nChoose [1-6]: "
+        new_log = (b"BackOtter rescue stick: the menu, on backotter\r\n\x1b[7m Arrows: move | s: shell | "
+                   b"L: lines | C: colour | P: plain\x1b[0m\r\nChoose [1-6]: ")
+        gated = dict((n, (ok, d)) for n, ok, d in BT.dry_run_gate(checks, old_log))
+        self.assertTrue(gated["menu-dry-run"][0], gated["menu-dry-run"])
+        self.assertIn("before RT13", gated["menu-dry-run"][1])
+        self.assertEqual([c for c in BT.dry_run_gate(checks, old_log) if c[0] != "menu-dry-run"],
+                         [c for c in checks if c[0] != "menu-dry-run"], "only menu-dry-run")
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, new_log))["menu-dry-run"])
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, old_log + new_log))["menu-dry-run"])
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.dry_run_gate(checks, b"login: "))["menu-dry-run"])
         gone = spec_menu().replace("--id bko-rescue-toram-serial", "--id x")
         checks = dict((n, (ok, d)) for n, ok, d in BT.menu_shape_checks(gone.encode()))
         self.assertEqual(checks["menu-paths"], (False, "missing: other>bko-rescue-toram-serial"))
@@ -455,7 +506,7 @@ class BootMenuHarness(unittest.TestCase):
         # The noise: no key that does anything in GRUB's menu, but a key (the space).
         self.assertEqual(BT.SERIAL_NOISE, "\x00 ")
         self.assertFalse(set(BT.SERIAL_NOISE) & set("ec\r\n\x1b0123456789^v"))
-        self.assertEqual(BT.NOISE_MODES, ("bios",))
+        self.assertEqual(BT.NOISE_MODES, ("bios", "uefi"))
 
     def noisy_console(self, serial, after=b""):
         """A Console on a pipe that holds SERIAL (what the guest printed), its log in a temporary
@@ -545,13 +596,16 @@ class BootMenuHarness(unittest.TestCase):
         self.assertEqual([(n, ok) for n, ok, _ in host], [("boot-env-serial-noise", False)])
         self.assertEqual(sent.getvalue(), b"")
 
-    def test_boot_env_noise_only_under_bios(self):
-        # --boot-env: the noise on its first boot (the boot.env default) under BIOS only; never
-        # on the second, whose boot.env is ignored (serial keys kept, its countdown may stop).
-        for mode, noise in (("bios", "boot-env-serial-noise"), ("uefi", None), ("uefi-secureboot", None)):
-            with self.subTest(mode=mode), mock.patch.object(BT, "menu_cfg", return_value=b"set timeout=3\n"), \
+    def test_boot_env_noise_under_bios_and_uefi(self):
+        # --boot-env: the noise on its first boot (the boot.env default) under BIOS and UEFI on
+        # amd64 (not uefi-secureboot, nor arm64, whose menu keeps serial keys); never on the
+        # second, whose boot.env is ignored (serial keys kept, its countdown may stop).
+        for mode, arch, noise in (("bios", "amd64", "boot-env-serial-noise"), ("uefi", "amd64", "boot-env-serial-noise"),
+                                  ("uefi-secureboot", "amd64", None), ("uefi", "arm64", None)):
+            with self.subTest(mode=mode, arch=arch), \
+                    mock.patch.object(BT, "menu_cfg", return_value=b"set timeout=3\n"), \
                     mock.patch.object(BT, "boot", return_value=True) as boot, mock.patch("builtins.print"):
-                self.assertTrue(BT.run_job("i.img", "linux", mode, "usb", "/o/b.log", 300, "u", None, "amd64",
+                self.assertTrue(BT.run_job("i.img", "linux", mode, "usb", "/o/b.log", 300, "u", None, arch,
                                            [], "boot-env", None))
             first, second = boot.call_args_list
             self.assertEqual((first.kwargs["job"], first.kwargs["noise"]), ("env-applied", noise))
@@ -1276,12 +1330,13 @@ class MakeImgMenu(unittest.TestCase):
             "other>bko-rescue-serial": f"BackOtter menu (serial console {serial})",
             "other>bko-rescue-toram": "BackOtter menu (run from RAM)",
             "other>bko-rescue-toram-serial": f"BackOtter menu (run from RAM, serial console {serial})",
+            "other>bko-rescue-dry-run": "BackOtter rescue (dry run)",
             "other>bko-reboot": "Reboot",
             "other>bko-fwsetup": "UEFI firmware settings"})
         self.assertEqual(list(other), [
             "other>bko-restore-serial", "other>bko-backup-serial", "other>bko-rescue",
             "other>bko-rescue-nomodeset", "other>bko-rescue-serial", "other>bko-rescue-toram",
-            "other>bko-rescue-toram-serial", "other>bko-reboot", "other>bko-fwsetup"])
+            "other>bko-rescue-toram-serial", "other>bko-rescue-dry-run", "other>bko-reboot", "other>bko-fwsetup"])
         # No submenu inside Other Options..., no Advanced or "more", no low-RAM entries.
         self.assertFalse([p for p, i in t.items() if i["depth"] > 1], t.keys())
         self.assertFalse([p for p in t if p.split(">")[-1] in ("more", "advanced") or ">more>" in p
@@ -1301,6 +1356,7 @@ class MakeImgMenu(unittest.TestCase):
         top = sc if test else []
         own = {"other>bko-rescue-nomodeset": ["nomodeset"], "other>bko-rescue-serial": sc,
                "other>bko-rescue-toram": ["toram"], "other>bko-rescue-toram-serial": sc + ["toram"],
+               "other>bko-rescue-dry-run": ["bko.dry-run"],
                "other>bko-backup-serial": sc + ["bko.stick-backup"],
                "other>bko-restore-serial": sc + ["bko.restore"],
                "bko-backup-ram": top + ["toram", "bko.lowmem=auto", "bko.stick-backup"],

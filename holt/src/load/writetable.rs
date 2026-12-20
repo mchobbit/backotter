@@ -73,6 +73,120 @@ fn mbr_type(t: &str) -> Option<u8> {
     u8::from_str_radix(t.trim_start_matches("0x"), 16).ok()
 }
 
+/// Six hex digits (dump's `chs_start`, `chs_end`) as the 3 CHS bytes.
+pub(crate) fn chs_bytes(v: &Value, k: &str) -> Option<[u8; 3]> {
+    let h = s(v, k)?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let b = |i: usize| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok();
+    Some([b(0)?, b(1)?, b(2)?])
+}
+
+/// The first LBA CHS can't address (1024 cylinders of 255 heads and 63
+/// sectors).
+pub(crate) const CHS_REACH: u64 = 1024 * 255 * 63;
+
+/// Whether an MBR entry's recorded CHS bytes for sector OLD still hold for
+/// sector NEW: the same sector, or both past CHS's reach, where each tool
+/// writes its own marker (fe ff ff, ff ff ff), which stays the source's.
+/// Otherwise they are computed again, as fdisk does.
+pub(crate) fn chs_still(old: u64, new: u64) -> bool {
+    old == new || (old >= CHS_REACH && new >= CHS_REACH)
+}
+
+/// A GPT's protective MBR's four entries, bytes 446..510 of sector 0, as
+/// the dump's `protective_mbr.entries` record them (a hybrid MBR's too:
+/// audit cmds-4, fit-1).  Each entry goes in its own slot (`number`, 1-4;
+/// one without a number takes the first free slot, in the dump's order),
+/// with its type, active flag, start, length and CHS bytes (`chs_start`,
+/// `chs_end`; where the dump has none, an older dump's or an entry
+/// `--fit-largest` moved, computed as fdisk does).  On a device of another
+/// size than the source's (`total` sectors, not `src_total`), an 0xEE entry
+/// that reached the source's end reaches the device's (as sfdisk makes it,
+/// up to 2^32 - 1 sectors), its CHS end along with it.
+pub(crate) struct PmbrArea {
+    pub bytes: [u8; 64],
+    /// The entries left out, as said to the user: a logical or extended
+    /// one (whose EBRs this doesn't write), a number past 4, a slot taken
+    /// twice.
+    pub left_out: Vec<String>,
+}
+
+pub(crate) fn pmbr_area(entries: &[Value], src_total: u64, total: u64) -> PmbrArea {
+    let mut bytes = [0u8; 64];
+    let mut used = [false; 4];
+    let mut left_out = Vec::new();
+    let mut placed: Vec<(usize, &Value)> = Vec::new();
+    // Numbered entries first, so one without a number takes a slot none of
+    // them names.
+    for e in entries.iter().filter(|e| u(e, "number").is_some()) {
+        let n = u(e, "number").unwrap_or(0);
+        let ty = s(e, "type").unwrap_or_else(|| "?".into());
+        let logical = e.get("logical").and_then(Value::as_bool) == Some(true);
+        let extended = e.get("extended").and_then(Value::as_bool) == Some(true)
+            || mbr_type(&ty).is_some_and(crate::parttable::is_extended);
+        if logical || extended {
+            left_out.push(format!(
+                "entry {n} (type {ty}, {})",
+                if logical { "a logical partition" } else { "an extended partition" }
+            ));
+            continue;
+        }
+        match usize::try_from(n).ok().filter(|n| (1..=4).contains(n)) {
+            Some(i) if !used[i - 1] => {
+                used[i - 1] = true;
+                placed.push((i - 1, e));
+            }
+            Some(_) => left_out.push(format!("a second entry {n} (type {ty})")),
+            None => left_out.push(format!("entry {n} (type {ty}), past the MBR's four")),
+        }
+    }
+    for e in entries.iter().filter(|e| u(e, "number").is_none()) {
+        match used.iter().position(|x| !x) {
+            Some(i) => {
+                used[i] = true;
+                placed.push((i, e));
+            }
+            None => left_out.push(format!(
+                "an entry of type {} with no room left",
+                s(e, "type").unwrap_or_else(|| "?".into())
+            )),
+        }
+    }
+    for (i, e) in placed {
+        let ty = s(e, "type").and_then(|t| mbr_type(&t)).unwrap_or(0xee);
+        let start = u(e, "start_lba").unwrap_or(1);
+        let mut len = u(e, "sectors").unwrap_or(total.saturating_sub(1));
+        let mut chs_end = chs_bytes(e, "chs_end");
+        if ty == 0xee && total != src_total && start.saturating_add(len) >= src_total.min(1 << 32)
+        {
+            let last = |n: u64| start.saturating_add(n.saturating_sub(1));
+            let old_end = last(len);
+            len = total.saturating_sub(start).min(u64::from(u32::MAX));
+            // Past CHS's reach on both disks: the source's own bytes for it.
+            if !chs_still(old_end, last(len)) {
+                chs_end = None;
+            }
+        }
+        let slot = &mut bytes[16 * i..16 * i + 16];
+        mbr_entry(
+            slot,
+            e.get("bootable").and_then(Value::as_bool) == Some(true),
+            ty,
+            start,
+            len,
+        );
+        if let Some(c) = chs_bytes(e, "chs_start") {
+            slot[1..4].copy_from_slice(&c);
+        }
+        if let Some(c) = chs_end {
+            slot[5..8].copy_from_slice(&c);
+        }
+    }
+    PmbrArea { bytes, left_out }
+}
+
 /// The writes, as (byte offset, bytes), that put `disk`'s table (its JSON
 /// in a dump) on a device of `size` bytes.  The GPT's backup goes at the
 /// device's end, and its last usable LBA follows it there when the device
@@ -234,7 +348,7 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
                 h
             };
             // The protective MBR: the source's entries (a hybrid MBR's
-            // too), the 0xee one reaching the new end.
+            // too), each in its slot, the 0xee one reaching the new end.
             let pm = t
                 .at(&["protective_mbr", "entries"])
                 .and_then(Value::as_array)
@@ -248,21 +362,8 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
             mbr[440..444].copy_from_slice(&sig.to_le_bytes());
             if pm.is_empty() {
                 mbr_entry(&mut mbr[446..462], false, 0xee, 1, total - 1);
-            }
-            for (i, e) in pm.iter().take(4).enumerate() {
-                let ty = s(e, "type").and_then(|t| mbr_type(&t)).unwrap_or(0xee);
-                let start = u(e, "start_lba").unwrap_or(1);
-                let mut len = u(e, "sectors").unwrap_or(total - 1);
-                if ty == 0xee && start.saturating_add(len) >= src_total.min(1 << 32) {
-                    len = total.saturating_sub(start).min(u64::from(u32::MAX));
-                }
-                mbr_entry(
-                    &mut mbr[446 + 16 * i..462 + 16 * i],
-                    e.get("bootable").and_then(Value::as_bool) == Some(true),
-                    ty,
-                    start,
-                    len,
-                );
+            } else {
+                mbr[446..510].copy_from_slice(&pmbr_area(&pm, src_total, total).bytes);
             }
             // Whole sectors (illumos' EFI label has 9 entries, 1152 bytes, and
             // a raw disk device takes only whole sectors).
@@ -827,6 +928,94 @@ mod tests {
             assert_eq!(&img[40 * 512..40 * 512 + 3], b"BTX");
         }
         assert!(plan(&d, 8 << 20).unwrap_err().contains("smaller"));
+    }
+
+    /// A hybrid MBR's entries go back slot for slot (audit cmds-4, fit-1):
+    /// type, active flag, start, length and the recorded CHS bytes, an
+    /// empty slot left empty, CHS computed where the dump has none; on a
+    /// bigger device only an 0xEE entry that reached the source's end
+    /// follows the device's; an extended entry is left out.
+    #[test]
+    fn a_hybrid_mbr_goes_back_slot_for_slot() {
+        let pm = crate::json::parse(
+            r#"[{"number": 1, "start_lba": 2048, "sectors": 20480, "type": "0x0c", "bootable": true, "chs_start": "202100", "chs_end": "fe3f05"},
+                {"number": 2, "start_lba": 1, "sectors": 2047, "type": "0xee", "bootable": false, "chs_start": "000200", "chs_end": "1f2000"},
+                {"number": 4, "start_lba": 22528, "sectors": 100, "type": "0x83", "bootable": false}]"#,
+        )
+        .unwrap();
+        let pm = pm.as_array().unwrap();
+        let le = |n: u32| n.to_le_bytes();
+        let entry = |boot: u8, c0: [u8; 3], ty: u8, c1: [u8; 3], start: u32, n: u32| {
+            let mut e = vec![boot];
+            e.extend(c0);
+            e.push(ty);
+            e.extend(c1);
+            e.extend(le(start));
+            e.extend(le(n));
+            e
+        };
+        let a = pmbr_area(pm, 32768, 32768);
+        assert!(a.left_out.is_empty(), "{:?}", a.left_out);
+        assert_eq!(a.bytes[0..16], entry(0x80, [0x20, 0x21, 0], 0x0c, [0xfe, 0x3f, 5], 2048, 20480)[..]);
+        assert_eq!(a.bytes[16..32], entry(0, [0, 2, 0], 0xee, [0x1f, 0x20, 0], 1, 2047)[..]);
+        assert_eq!(a.bytes[32..48], [0u8; 16]);
+        assert_eq!(a.bytes[48..64], entry(0, chs(22528), 0x83, chs(22627), 22528, 100)[..]);
+        // A bigger device: the 0xEE entry didn't reach the end, so stays.
+        assert_eq!(pmbr_area(pm, 32768, 65536).bytes, a.bytes);
+        // One that did reaches the new end, its CHS end with it.
+        let whole = crate::json::parse(
+            r#"[{"number": 1, "start_lba": 1, "sectors": 32767, "type": "0xee", "chs_start": "000200", "chs_end": "ffffff"},
+                {"number": 3, "start_lba": 2048, "sectors": 8, "type": "0x05", "extended": true}]"#,
+        )
+        .unwrap();
+        let b = pmbr_area(whole.as_array().unwrap(), 32768, 65536);
+        assert_eq!(b.bytes[0..16], entry(0, [0, 2, 0], 0xee, chs(65535), 1, 65535)[..]);
+        assert_eq!(b.bytes[32..48], [0u8; 16]);
+        assert_eq!(b.left_out, vec!["entry 3 (type 0x05, an extended partition)"]);
+        // The same size: the source's own figures, all of them.
+        let c = pmbr_area(whole.as_array().unwrap(), 32768, 32768);
+        assert_eq!(c.bytes[0..16], entry(0, [0, 2, 0], 0xee, [0xff; 3], 1, 32767)[..]);
+        // Past CHS's reach on both disks, the recorded CHS end stays.
+        let past = crate::json::parse(
+            r#"[{"number": 1, "start_lba": 1, "sectors": 19999999, "type": "0xee", "chs_start": "000200", "chs_end": "feffff"}]"#,
+        )
+        .unwrap();
+        let d = pmbr_area(past.as_array().unwrap(), 20_000_000, 40_000_000);
+        assert_eq!(d.bytes[5..8], [0xfe, 0xff, 0xff]);
+        assert_eq!(d.bytes[12..16], le(39_999_999));
+    }
+
+    /// write-table writes the hybrid MBR beside the GPT as the dump has it.
+    #[test]
+    fn write_table_keeps_a_hybrid_mbr() {
+        let hy = GPT.replace(
+            r#""entries": [{"number": 1, "start_lba": 1, "sectors": 32767, "type": "0xee", "bootable": true, "uuid": "00000000-01"}]"#,
+            r#""entries": [{"number": 1, "start_lba": 2048, "sectors": 30680, "type": "0xa5", "bootable": true, "uuid": "00000000-01", "chs_start": "012233", "chs_end": "445566"},
+                           {"number": 3, "start_lba": 1, "sectors": 32767, "type": "0xee", "bootable": false, "uuid": "00000000-03"}]"#,
+        );
+        assert_ne!(hy, GPT);
+        let d = crate::json::parse(&hy).unwrap();
+        let img = apply(&plan(&d, 16_777_216).unwrap(), 16_777_216);
+        let Some(Table::Gpt { pmbr, gpt }) = read_table(&MemSource(img.clone()), 512) else {
+            panic!("no GPT")
+        };
+        assert_eq!(gpt.parts.len(), 2);
+        let got: Vec<_> = pmbr
+            .parts
+            .iter()
+            .map(|p| (p.number, p.boot_flag, p.ptype, p.start, p.sectors, p.chs))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, 0x80, 0xa5, 2048, 30680, [1, 0x22, 0x33, 0x44, 0x55, 0x66]),
+                (3, 0, 0xee, 1, 32767, {
+                    let (a, b) = (chs(1), chs(32767));
+                    [a[0], a[1], a[2], b[0], b[1], b[2]]
+                }),
+            ]
+        );
+        assert_eq!(&img[462..478], &[0u8; 16]);
     }
 
     #[test]

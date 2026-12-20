@@ -1,11 +1,13 @@
 //! BIOS boot code a Linux restore doesn't write back, said as WARNING
 //! notes in the plan (audit B5, option 3): nothing is refused, and no stage
-//! writes anything else because of them.
+//! writes anything else because of them; and a hybrid MBR's entries, which
+//! the partition stage writes back (`hybrid_mbr`, audit fit-1, cmds-4).
 //!
-//! The partition stage writes a new table with sfdisk and puts back only
-//! the protective MBR's active byte and disk signature; BIOS boot code comes
-//! back only where a boot-stage arm installs it (GRUB for BIOS).  Each shape
-//! below is found from the dump alone:
+//! The partition stage writes a new table with sfdisk and puts back the
+//! protective MBR's entries (a hybrid MBR's too), active byte and disk
+//! signature, but not its boot code; BIOS boot code comes back only where
+//! a boot-stage arm installs it (GRUB for BIOS).  Each shape below is found
+//! from the dump alone:
 //!
 //! - a UEFI source whose disk boots by BIOS too: GRUB's core in a BIOS boot
 //!   partition, where the boot stage writes no BIOS GRUB to that disk
@@ -14,12 +16,13 @@
 //!   install-mbr, a Windows MBR) that starts GRUB installed to a partition:
 //!   Linux dumps don't record the MBR's 440 bytes (`partition_grub_note`,
 //!   audit r2fields-8);
-//! - a hybrid MBR, whose extra entries become a plain protective MBR
-//!   (`hybrid_mbr_note`, audit fit-1 and cmds-4);
+//! - a hybrid MBR's entries the partition stage can't write back: a
+//!   logical or extended one (`hybrid_mbr`, audit fit-1 and cmds-4, which
+//!   writes the others);
 //! - a Puppy booted by BIOS (load/puppy.rs, `puppy_bios_note`, audit niche-2).
 //!
-//! dump warns of the hybrid MBR, the partition's GRUB and the BIOS-booted
-//! Puppy too (report.rs, `warn_boot_code`).
+//! dump warns of those hybrid MBR entries, the partition's GRUB and the
+//! BIOS-booted Puppy too (report.rs, `warn_boot_code`).
 
 use super::commands::{Builder, Cmd};
 use crate::json::Value;
@@ -175,52 +178,90 @@ impl Builder<'_> {
         self.notes.extend(said);
     }
 
-    /// audit fit-1, cmds-4: a GPT disk with a hybrid MBR.  sfdisk writes a
-    /// plain protective MBR (one 0xEE entry), and the partition stage puts
-    /// back only its active byte and disk signature, so the other entries
-    /// are lost; what reads only the MBR (BIOS-booted Windows on GPT, Boot
-    /// Camp, some boot ROMs) won't find them.
-    pub(crate) fn hybrid_mbr_note(&mut self, src: &str, dev: &str) {
+    /// audit fit-1, cmds-4: a GPT disk with a hybrid MBR (entries beside
+    /// the 0xEE one, for what reads only the MBR: BIOS-booted Windows on
+    /// GPT, Boot Camp, some boot ROMs), or a protective MBR whose 0xEE entry
+    /// isn't in the first slot.  sfdisk writes a plain protective MBR (one
+    /// 0xEE entry, in slot 1), so the partition stage writes the source's
+    /// four entries over it, after sfdisk: each in its slot, with its type,
+    /// active flag, start, length and CHS bytes
+    /// (`writetable::pmbr_area`); the MBR's boot code and disk signature
+    /// are left as before.  None for a plain protective MBR, whose active
+    /// byte the stage puts back itself.  What it can't write (a logical or
+    /// extended entry, whose EBRs it doesn't make) gets a WARNING.
+    pub(crate) fn hybrid_mbr(&mut self, src: &str, dev: &str) -> Option<Cmd> {
         let layout = self.layout;
-        let Some(pm) = layout
+        let pm = layout
             .device(src)
-            .and_then(|v| v.at(&["partition_table", "protective_mbr"]))
-        else {
-            return;
+            .and_then(|v| v.at(&["partition_table", "protective_mbr"]))?;
+        let entries = pm.get("entries").and_then(Value::as_array)?;
+        let ty = |e: &Value| e.get("type").and_then(Value::as_str).map(str::to_string);
+        let plain = match entries.as_slice() {
+            [e] => {
+                ty(e).as_deref() == Some("0xee") && e.get_u64_lenient("number").unwrap_or(1) == 1
+            }
+            _ => false,
         };
-        if pm.get("hybrid").and_then(Value::as_bool) != Some(true) {
-            return;
+        if plain || entries.is_empty() {
+            return None;
         }
-        let parts = layout
-            .disks
-            .iter()
-            .find(|d| d.name == src)
-            .map(|d| d.parts.as_slice())
-            .unwrap_or_default();
-        let list: Vec<String> = pm
-            .get("entries")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|e| e.get("type").and_then(Value::as_str) != Some("0xee"))
-            .map(|e| {
-                let ty = e.get("type").and_then(Value::as_str).unwrap_or("?");
-                let start = e.get("start_lba").and_then(Value::as_u64).unwrap_or(0);
-                let active = if e.get("bootable").and_then(Value::as_bool) == Some(true) {
-                    ", active"
-                } else {
-                    ""
+        let d = layout.disks.iter().find(|d| d.name == src)?;
+        let ss = d.sector_size.max(1);
+        let src_total = d.size_bytes / ss;
+        // On a bigger target (or one --fit-largest sized the table to), an
+        // 0xEE entry that reached the source's end reaches the target's.
+        let total = if self.names.mapping.bigger.iter().any(|b| b == src) {
+            self.names
+                .mapping
+                .target_bytes
+                .iter()
+                .find(|(s, _)| s == src)
+                .map_or(src_total, |(_, b)| b / ss)
+        } else {
+            src_total
+        };
+        let area = super::writetable::pmbr_area(entries, src_total, total);
+        let parts = d.parts.as_slice();
+        let words: Vec<String> = area
+            .bytes
+            .chunks_exact(16)
+            .enumerate()
+            .filter(|(_, e)| e[4] != 0)
+            .map(|(i, e)| {
+                let le = |b: &[u8]| b.iter().rev().fold(0u64, |a, x| (a << 8) | u64::from(*x));
+                let (start, len) = (le(&e[8..12]), le(&e[12..16]));
+                let what = match parts
+                    .iter()
+                    .find(|p| p.start_lba == start && p.sectors == len)
+                {
+                    Some(p) => format!("partition {}", p.number),
+                    None => format!("sectors {start}+{len}"),
                 };
-                match parts.iter().find(|p| p.start_lba == start) {
-                    Some(p) => format!("partition {} (type {ty}{active})", p.number),
-                    None => format!("sectors from {start} (type {ty}{active})"),
-                }
+                let active = if e[0] == 0x80 { ", active" } else { "" };
+                format!("{} type 0x{:02x} {what}{active}", i + 1, e[4])
             })
             .collect();
-        self.notes.push(format!(
-            "WARNING: {src} has a hybrid MBR: besides the GPT, its MBR lists {} for what reads only the MBR (BIOS-booted Windows, Boot Camp, some boot ROMs); bko-holt load writes a plain protective MBR, so {dev} loses those entries; if anything on this machine needs them, make the hybrid MBR again by hand after the restore, with gdisk's recovery menu (r, then h) giving the same partitions, types and active flag",
-            list.join(", ")
-        ));
+        if !area.left_out.is_empty() {
+            self.notes.push(format!(
+                "WARNING: {src}'s MBR beside the GPT holds {}, which bko-holt load doesn't write back; {dev} gets the other entries only; if anything on this machine needs them, make them again by hand after the restore (gdisk's recovery menu: r, then h)",
+                area.left_out.join(", ")
+            ));
+        }
+        let oct: String = area.bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+        let qdev = super::shell_quote(dev);
+        Some(
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &format!(
+                    "printf '{oct}' | dd of={qdev} bs=1 seek=446 count=64 conv=notrunc status=none"
+                ),
+            ])
+            .why(format!(
+                "the source's MBR entries beside the GPT, over sfdisk's protective one: slot {}",
+                words.join(", slot ")
+            )),
+        )
     }
 }
 

@@ -3718,6 +3718,28 @@ and both then passed.  Not rehearsed yet: `bs1-all` itself on hardware, and
 `bootstrap --kexec` with `wait-install` on a real machine, or for AlmaLinux.
 CentOS's passed in QEMU (2026-12-14, docs/design/centos.md, `BS1_KEXEC`).
 
+**A restore redone in the same boot.**  `bs1-restore` run again in the
+stick boot of an earlier restore (it wrote the disk and a later step, the
+comparison say, failed; or the copy itself failed) erases that restore
+first, from load's partition stage, which load's records of this boot
+would otherwise skip.  Two refusals of load's lead there, each only when
+it is the plan's one problem: the text plan's kept LUKS2 headers
+(`holt/src/load/keptwipe.rs`, any backup that kept them), and, with
+`--load-wipes`, the `--json` plan's `remake_after_restore`
+(docs/design/holt-json.md, J19: a restore began on the disk this
+session, and assemble or format would make it anew with no partition
+stage first).  Then `bs1-restore` plans `load --only partition` too
+(`plan-erase.txt`, no `--commit`), checks it as it checks the plan (the
+drive, the stick and the bystanders untouched; with `--load-wipes`, a
+partition stage to run), and after the serial and mount checks runs
+`--only partition --commit`, then `--through restore --commit`, whose
+"partition: done already" is then right; load's log has to show the
+disk zeroed.  Either way the same stages run after the same wipe.  Any other
+problem beside it, in either plan, stops it with "nothing has been
+erased".  `--plan-only` stops after `plan-erase.txt` and says a restore
+without it erases the earlier one first.  Tests:
+`testvm/test2/tests/test_restore_retry.py`, `test_bs1_load_wipes.py`.
+
 ## What guards the wipe
 
 - `bs1-restore` wipes only with `--erase-serial` naming this machine's disk.

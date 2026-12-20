@@ -370,6 +370,75 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         r = self.restore("--load-wipes")
         self.assert_refused_unwiped(r, "gave no plan document")
 
+    # --- the same boot's restore redone: the --json plan refuses the remake ---
+
+    def remake_plan(self, *extra):
+        doc = plan_doc(will_erase=False)
+        doc.update(ok=False, exit=4, problems=[
+            {"code": "remake_after_restore", "disk": "nvme0n1", "target": "nvme0n1", "stage": s,
+             "text": f"nvme0n1 -> /dev/nvme0n1: {s} would make what it makes anew there, over the copy this "
+                     "session's restore began on it; to start again, run --only partition with --erase "
+                     "/dev/nvme0n1, which wipes it first"} for s in ("assemble", "format")] + list(extra))
+        self.set_plan(doc)
+        (self.t / "json.rc").write_text("4\n")
+
+    def test_redo_after_a_finished_load(self):
+        """A restore from earlier in this boot (the disk written, a later
+        step failed): the text plan passes, the --json plan has only
+        remake_after_restore against it.  load --only partition is planned
+        (plan-erase.txt) and run after the wipe step, then the rest."""
+        self.remake_plan()
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 0, self.log[-3000:])
+        self.assertIn("RESULT: PASS", self.log)
+        self.assert_script_wiped_nothing()
+        holt = [c for c in self.called("bko-holt") if " load " in f" {c} "]
+        json_at = next(i for i, c in enumerate(holt) if c.endswith(" --json"))
+        erase_at = next(i for i, c in enumerate(holt) if c.endswith(" --only partition"))
+        part_at = next(i for i, c in enumerate(holt) if c.endswith(" --only partition --commit"))
+        restore_at = next(i for i, c in enumerate(holt) if c.endswith(" --through restore --commit"))
+        self.assertLess(json_at, erase_at)
+        self.assertLess(erase_at, part_at)
+        self.assertLess(part_at, restore_at)
+        self.assertTrue((self.attempt / "plan-erase.txt").exists())
+        self.assertIn("load won't make it anew without wiping it", self.log)
+        self.assertIn("load --only partition wipes /dev/nvme0n1", self.log)
+        self.assertNotIn("the partition stage wipes /dev/nvme0n1 (the plan", self.log)
+        # The serial and the mounts were read again before the first commit.
+        serial_at = max(i for i, c in enumerate(self.calls) if c == "lsblk -dno SERIAL /dev/nvme0n1")
+        commit_at = min(i for i, c in enumerate(self.calls) if "--only partition --commit" in c)
+        self.assertLess(serial_at, commit_at)
+        self.assertEqual([p.name for p in (self.t / "rundir").iterdir() if p.name.startswith("load-keys.")], [])
+
+    def test_redo_plan_only(self):
+        self.remake_plan()
+        r = self.restore("--plan-only", "--load-wipes")
+        self.assertEqual(r.returncode, 0, self.log[-2000:])
+        self.assertIn("a restore without --plan-only erases it first", self.log)
+        self.assertTrue((self.attempt / "plan-erase.txt").exists())
+        self.assertEqual(self.committed(), [])
+        self.assert_script_wiped_nothing()
+
+    def test_remake_and_another_problem_still_refused(self):
+        for other in ({"code": "key_file_unsafe", "text": "its directory is 755", "name": "pw"},
+                      {"code": "remake_after_restore", "text": "nvme0n1 -> /dev/sdb: format would ...",
+                       "disk": "nvme0n1", "target": "sdb", "stage": "format"}):
+            with self.subTest(code=other["code"]):
+                shutil.rmtree(self.run_dir / "restores", True)
+                (self.t / "calls").write_text("")
+                self.remake_plan(other)
+                r = self.restore("--load-wipes")
+                self.assert_refused_unwiped(r, "load's --json plan failed (exit 4")
+                self.assertFalse((self.attempt / "plan-erase.txt").exists())
+                self.assertFalse(any(c.endswith(" --only partition") for c in self.called("bko-holt")))
+
+    def test_remake_alone_with_another_exit_still_refused(self):
+        self.remake_plan()
+        (self.t / "json.rc").write_text("1\n")
+        r = self.restore("--load-wipes")
+        self.assert_refused_unwiped(r, "load's --json plan failed (exit 1")
+        self.assertFalse((self.attempt / "plan-erase.txt").exists())
+
     def test_text_plan_without_partition_commands(self):
         (self.t / "plan.txt").write_text(PLAN_TXT.replace(
             "wipefs --all /dev/nvme0n1\nsfdisk /dev/nvme0n1 <<'EOF'\nlabel: gpt\nEOF\n", "# (nothing to do)\n"))

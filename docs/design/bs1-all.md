@@ -661,6 +661,14 @@ mybig512 conf). New and changed:
   the wipe: its dry run (`plan-erase.txt`, not a `plan.json`) has to show
   the partition stage, load's log has to show the disk zeroed after it, and
   "partition: done already" is then right for the run that follows.
+  Without kept headers the text plan passes over that restore, and with
+  `--load-wipes` load's `--json` plan refuses it instead
+  (`remake_after_restore`: the restore began on the disk this session,
+  its table recorded, so no partition stage). Refused for that alone (every
+  problem that code, on the internal disk; bs1-restore's
+  `remake_refusal`), bs1-restore takes the same way, `plan-erase.txt`
+  and `--only partition --commit` first; any other problem in the `--json`
+  plan still stops it before anything is erased.
 - The attempt directory gets a file `load-wipes`, and the log says "the
   script's release and wipe skipped: bko-holt load --erase does them".
 - **In every mode**, `--plan-only` included, after the `bko-holt --version`

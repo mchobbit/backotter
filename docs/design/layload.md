@@ -1781,14 +1781,17 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   (older, or not as root, or under --sysroot) gets a note and no keyslot.
   `opens` is the answer of the dump's one test of that file on that
   device, the same one its `content.key_files` record (below) reads
-  (`crate::lukskeys::test_key`, run once per key file and device): true
+  (`crate::lukskeys::test_key`, run once per key file and device; a
+  container crypttab gives a key is left out, nothing tried, as the
+  record tries nothing there): true
   where cryptsetup's exit 0 named a key slot no token holds (on a header
-  with no token, LUKS1 as MocaccinoOS's, exit 0 alone), false on exit 2,
+  where no token holds a key slot, LUKS1 as MocaccinoOS's, exit 0
+  alone), false on exit 2,
   and null (tried, the answer unknown) for anything else: a token's slot,
   no slot named beside a token, another exit (no memory for argon2), the
   time limit, a header the dump can't read; a dump warning says why.  A
-  LUKS2 header with a token (systemd-tpm2's) is tried with
-  `--disable-external-tokens`, so a token is never that evidence.  A
+  LUKS2 header where a token (systemd-tpm2's) holds a key slot is tried
+  with `--disable-external-tokens`, so a token is never that evidence.  A
   null gets a note saying the dump tried and the answer isn't known, and
   no keyslot; nor does a record naming the file stand in for a false or
   null `opens` by its keyslot count.  Whether that
@@ -1813,18 +1816,19 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic link
   on its path) with `cryptsetup open --test-passphrase --verbose
   --key-file=FILE DEV` (read-only: no mapping, nothing written;
-  `--disable-external-tokens` on a LUKS2 header with tokens; a LUKS2
+  `--disable-external-tokens` on a LUKS2 header where a token holds a
+  key slot; a LUKS2
   device whose tokens the dump hasn't isn't tried).  Exit 2 ("No key
   available") is "not a key"; a token's slot, no slot named on a header
-  with a token, any other failure or the time limit (no memory for an
+  where a token holds a key slot, any other failure or the time limit (no memory for an
   argon2 slot, a cryptsetup older than 2.4 on a LUKS2 header with tokens)
   is unknown, a dump warning naming the device and file, and nothing is
   recorded of it.  Each file is tried on a device once
   (`lukskeys::test_key`): `dracut_key.opens` (above) is that same answer.
   What opened is recorded in the device's content: `key_files`, each
   `{"key_file", "slot", "iterations"}` (the slot from cryptsetup's "Key
-  slot N unlocked.", null when it doesn't say, only on a header with no
-  token; `iterations`, LUKS1 only,
+  slot N unlocked.", null when it doesn't say, only on a header where no
+  token holds a key slot; `iterations`, LUKS1 only,
   that slot's PBKDF2 count read from the header).  No field when nothing
   opened, when nothing was tried (--sysroot, not root), and in a dump made
   before it existed (2026-12-20): load then adds nothing new, the plan
@@ -1836,7 +1840,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   hold the same key, one slot, the hook's is kept), else the first
   recorded file (with dracut, its `install_items` file first when the
   record has it though `dracut_key` gives a note, unless `opens` said
-  false or null for it: then never that file; mkinitcpio's hook file gets
+  false or null for it: then never that file, and the plan has the
+  refusal's note, not one to add it by hand; mkinitcpio's hook file gets
   no such preference, the first recorded file as before); a hook file the
   record doesn't name gets no slot (a note).  With an `rd.luks.key=` file and a
   `/crypto_keyfile.bin` that both open the container, dracut's file gets

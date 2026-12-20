@@ -503,7 +503,8 @@ hand, then `--only boot`.
   the boot entries name by `rd.luks.uuid=` or `rd.luks.name=UUID=`:
   `file`, `present`, `luks_uuid` (each UUID, `luks-` taken off) and,
   with the file there and the dump run as root (not under --sysroot),
-  `opens` (each UUID whose LUKS device the dump found: true where the
+  `opens` (each UUID whose LUKS device the dump found and no crypttab
+  line gives a key, nothing tried there: true where the
   dump's one read-only test of the file there, `cryptsetup open
   --test-passphrase --verbose --key-file=FILE DEVICE`, the same that
   `content.key_files` records, opened a key slot no token holds, false

@@ -33,16 +33,18 @@
 //! LUKS2 device whose tokens the dump hasn't.
 //!
 //! One test, one answer (`test_key`): `cryptsetup open --test-passphrase
-//! --verbose --key-file=FILE` (with `--disable-external-tokens` where the
-//! LUKS2 header has a token: systemd-tpm2's could open it by itself).
-//! Exit 0 naming a key slot no token holds: the file opens that slot (exit
-//! 0 naming none: it opens the container, the slot unknown, only where the
-//! header has no token).  Exit 2 ("No key available"): not a key of it.
-//! Anything else (a token's slot, no slot said where there is a token,
-//! another exit, the time limit) is a dump warning: unknown, and nothing
-//! recorded.  Each key file is tried on a device once: dracut's key file's
+//! --verbose --key-file=FILE` (with `--disable-external-tokens` where a
+//! token of the LUKS2 header holds a key slot: systemd-tpm2's could open
+//! it by itself).  Exit 0 naming a key slot no token holds: the file opens
+//! that slot (exit 0 naming none: it opens the container, the slot
+//! unknown, only where no token holds a key slot).  Exit 2 ("No key
+//! available"): not a key of it.  Anything else (a token's slot, no slot
+//! said where a token holds one, another exit, the time limit) is a dump
+//! warning: unknown, and nothing recorded.  Each key file is tried on a device once: dracut's key file's
 //! `boot.initramfs.dracut_key.opens` takes the record's answer for it
-//! (`crate::keyboard::dracut_key`), never a test of its own beside it.
+//! (`crate::keyboard::dracut_key`), never a test of its own beside it,
+//! and tries nothing on a container crypttab gives a key, as the record
+//! doesn't (`crypttab_keyed`).
 
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
@@ -154,7 +156,8 @@ fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyTest {
     /// cryptsetup's exit 0, opening the key slot it named, which no token
-    /// holds (None: it named none, on a header with no token).
+    /// holds (None: it named none, on a header where no token holds a key
+    /// slot).
     Opens(Option<u64>),
     /// Exit 2, "No key available with this passphrase": not a key of it.
     NotKey,
@@ -178,13 +181,27 @@ fn device_id(sys: &Sys, node: &str) -> String {
 /// keeps the answer; `record` and `crate::keyboard::dracut_key` both ask).
 /// The caller has checked the dump runs commands, as root.
 pub(crate) fn test_key(sys: &Sys, k: &str, node: &str, version: &str, header: &Value) -> KeyTest {
-    let id = (k.to_string(), device_id(sys, node));
-    if let Some(t) = sys.key_test(&id) {
+    if let Some(t) = kept_test(sys, k, node) {
         return t;
     }
     let t = test_key_once(sys, k, node, version, header);
-    sys.keep_key_test(id, t);
+    sys.keep_key_test((k.to_string(), device_id(sys, node)), t);
     t
+}
+
+/// `test_key`'s answer for the key file K on the device NODE, when it has
+/// tried them: no header read, no cryptsetup run.
+pub(crate) fn kept_test(sys: &Sys, k: &str, node: &str) -> Option<KeyTest> {
+    sys.key_test(&(k.to_string(), device_id(sys, node)))
+}
+
+/// Whether `record` found a crypttab line giving the device NODE a key
+/// (its kernel name, links followed, the line's `resolves_to`): it tried
+/// no key file there, and `crate::keyboard::dracut_key` tries none.  The
+/// record is made first (`crate::report::build`).
+pub(crate) fn crypttab_keyed(sys: &Sys, node: &str) -> bool {
+    let id = device_id(sys, node);
+    id.rsplit('/').next().is_some_and(|n| sys.crypttab_keyed(n))
 }
 
 /// `test_key`'s one cryptsetup run.
@@ -204,9 +221,10 @@ fn test_key_once(sys: &Sys, k: &str, node: &str, version: &str, header: &Value) 
     }
     // A token (systemd-tpm2's) could open it by itself, with no word of
     // the key file: external tokens are left out, and a token's slot is
-    // no answer.
-    let tokened = version == "2" && tokens.is_some_and(|t| !t.is_empty());
+    // no answer.  A token that holds no key slot (`token_slots`) opens
+    // none: no guard for it.
     let held = token_slots(header);
+    let tokened = version == "2" && !held.is_empty();
     let key = format!("--key-file={k}");
     let mut args = vec!["open", "--test-passphrase", "--verbose", key.as_str()];
     if tokened {
@@ -222,7 +240,7 @@ fn test_key_once(sys: &Sys, k: &str, node: &str, version: &str, header: &Value) 
             Some(n) if held.contains(&n) => unknown(format!("opened key slot {n}, which a token holds")),
             Some(n) => KeyTest::Opens(Some(n)),
             None if !tokened => KeyTest::Opens(None),
-            None => unknown("succeeded but didn't say which key slot opened, and the header has a token".to_string()),
+            None => unknown("succeeded but didn't say which key slot opened, and a token of the header holds a key slot".to_string()),
         },
         Some((_, 2)) => KeyTest::NotKey,
         r => unknown(r.map_or_else(|| "didn't finish".to_string(), |(_, c)| format!("failed (exit {c})"))),
@@ -251,6 +269,14 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             )
         })
         .collect();
+    // Kept for `dracut_key`'s `opens`, made after this: it tries nothing
+    // where this doesn't (`crypttab_keyed`).
+    sys.keep_crypttab_keyed(
+        tab.iter()
+            .filter(|(_, k)| k.is_some())
+            .filter_map(|(to, _)| to.clone())
+            .collect(),
+    );
     let mut candidates: Vec<String> = std::iter::once(CALAMARES_KEY_FILE.to_string())
         .chain(initramfs_keys.iter().cloned())
         .chain(tab.iter().filter_map(|(_, k)| k.clone()))
@@ -472,6 +498,58 @@ mod tests {
             assert_eq!(run(&sys, &mut d, &tab(&[("vda9", Some("/keys/k.bin"))])), None, "{n}");
             assert!(calls.borrow().is_empty(), "{n}: {:?}", calls.borrow());
         }
+    }
+
+    /// A LUKS2 token that holds no key slot is no token here (`token_slots`
+    /// empty): the test runs without `--disable-external-tokens`, and a
+    /// success naming no slot opens the container, the slot unknown, as on
+    /// a header with no token.  The record keeps it (slot null).
+    #[test]
+    fn token_holding_no_slot_is_no_guard() {
+        let t = Tree::new("lukskeys-slotless-token");
+        t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
+        let r = FakeRunner::default().with(&format!("{TEST} /dev/vda2"), "Command successful.\n");
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let tokens = r#"[{"id":"0","type":"systemd-recovery","keyslots":[]}]"#;
+        let mut d = vec![disk(vec![luks("vda2", "2", tokens)])];
+        record(&sys, &mut [&mut d], &tab(&[("vda2", None)]), &[]);
+        assert_eq!(
+            d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
+            Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":null}]"#)
+        );
+        assert_eq!(*calls.borrow(), [format!("{TEST} /dev/vda2")]);
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+        // A token holding a slot: guarded, and no slot said is unknown.
+        let guarded = format!("{TEST} --disable-external-tokens /dev/vda2");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default().with(&guarded, "Command successful.\n")), true);
+        let h = crate::json::parse(r#"{"tokens":[{"type":"systemd-tpm2","keyslots":["0"]}]}"#).unwrap();
+        assert_eq!(test_key(&sys, "/crypto_keyfile.bin", "/dev/vda2", "2", &h), KeyTest::Unknown);
+        assert!(sys.warnings().iter().any(|w| w.contains("a token of the header holds a key slot")), "{:?}", sys.warnings());
+    }
+
+    /// A crypttab line giving a device a key: the record tries nothing
+    /// there and keeps it (`crypttab_keyed`, by kernel name, links
+    /// followed) for `dracut_key`'s `opens`; a line with no key isn't kept.
+    #[test]
+    fn crypttab_keyed_devices_are_kept() {
+        let t = Tree::new("lukskeys-keyed");
+        t.file("/crypto_keyfile.bin", vec![7u8; 2048])
+            .file("/dev/vda2", "")
+            .symlink("/dev/disk/by-uuid/40c0ffee-0000-4000-8000-000000000002", "../../vda2");
+        let r = FakeRunner::default().with(&format!("{TEST} /dev/vda3"), "Key slot 1 unlocked.\n");
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let mut d = vec![disk(vec![luks("vda2", "1", "[]"), luks("vda3", "1", "[]")])];
+        record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/root.key")), ("vda3", None)]), &[]);
+        assert_eq!(*calls.borrow(), [format!("{TEST} /dev/vda3")]);
+        assert!(crypttab_keyed(&sys, "/dev/vda2"));
+        assert!(crypttab_keyed(&sys, "/dev/disk/by-uuid/40c0ffee-0000-4000-8000-000000000002"));
+        assert!(!crypttab_keyed(&sys, "/dev/vda3"));
+        // Not root: nothing kept (and nothing tried).
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/root.key"))]), &[]);
+        assert!(!crypttab_keyed(&sys, "/dev/vda2"));
     }
 
     /// Another container's crypttab key file is a candidate too; with no

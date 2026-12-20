@@ -698,8 +698,10 @@ adversarial review (see "Review fixes"). Unit tests only so far
   named), whether it was there, the `rd.luks.uuid=` UUIDs of the boot
   entries' command lines, and `opens`: for each of those containers whose
   LUKS device the dump finds (the one device under its open dm-crypt
-  mapping, else `/dev/disk/by-uuid/UUID`), whether the key file opened
-  it. That is the answer of the dump's one `cryptsetup open
+  mapping, else `/dev/disk/by-uuid/UUID`) and no crypttab line gives a
+  key, whether the key file opened it. A container crypttab gives a key
+  is left out and nothing is tried there, as the record of key files
+  tries nothing there (load's crypttab steps cover it). That is the answer of the dump's one `cryptsetup open
   --test-passphrase --verbose --key-file=FILE DEVICE` of that file on
   that device (`lukskeys::test_key`), which the record of key files
   (`content.key_files`, below) asked first: one cryptsetup run, one
@@ -707,10 +709,12 @@ adversarial review (see "Review fixes"). Unit tests only so far
   its own, without `--verbose`, that took a timeout or exit 1 for false).
   It is run only as root, not under --sysroot, with the file there, stdin
   null. A token must not be the evidence: the dump reads the device's
-  LUKS header first, and a LUKS2 header with a token (systemd-tpm2) is
-  tried with `--disable-external-tokens`. true: exit 0 naming a key slot
-  no token holds (LUKS1, as MocaccinoOS has, and LUKS2 with no token:
-  exit 0 alone). false: exit 2. null, tried and the answer unknown:
+  LUKS header first (unless the record already tried the file there:
+  its answer, no header read), and a LUKS2 header where a token
+  (systemd-tpm2) holds a key slot is tried with
+  `--disable-external-tokens`. true: exit 0 naming a key slot no token
+  holds (LUKS1, as MocaccinoOS has, and LUKS2 where no token holds a
+  key slot: exit 0 alone). false: exit 2. null, tried and the answer unknown:
   anything else (a token's slot, no slot named beside a token, exit 1, an
   argon2 slot out of memory, the time limit, a header the dump can't
   read), with a dump warning saying why.
@@ -753,7 +757,8 @@ adversarial review (see "Review fixes"). Unit tests only so far
     above: slots 1 and 2. A record that names another file, or a
     `dracut_key` without `opens`, falls to the record's own rules
     (load/lukskeys.rs); with `opens` false or null for dracut's file, the
-    record's other files only.
+    record's other files only, and the plan's note on dracut's file is
+    the refusal's (never "add it by hand").
   - The record's candidates include dracut's file (fix after the merge,
     2026-12-20). With `rd.luks.key=/etc/keys/root.key` in `install_items`
     and a `/crypto_keyfile.bin` that opens the container too, the record
@@ -900,6 +905,14 @@ approval of the restore-output change. **Approved by the user,
   note says so, and no record of the file adds it by a keyslot count
   where `opens` is false or null.
 - `dracut_key` under --sysroot has no `opens` (no command runs).
+- Second re-review (2026-12-20): `opens` leaves out a container crypttab
+  gives a key and runs nothing there, as the record (main ran no
+  cryptsetup on such systems: OpenMandriva, EndeavourOS); the record's
+  kept answer is read before the LUKS header; `--disable-external-tokens`
+  and the no-slot refusal again only where a token holds a key slot, as
+  on main; with `opens` false or null and another recorded file added,
+  the refusal's note is in the plan, and no note asks to add dracut's
+  file by hand.
 - `untabbed_key` prefers dracut's `install_items` file only; mkinitcpio's
   plans take the record's first file, as on main.
 - MocaccinoOS's own plans (LUKS1, no token, /crypto_keyfile.bin, no

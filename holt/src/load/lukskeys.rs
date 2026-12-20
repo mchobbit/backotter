@@ -323,14 +323,27 @@ impl Builder<'_> {
     /// The notes on the container NAME's `content.key_files` (the entries
     /// left out, and those beyond the one load adds, ADDED), for the plan;
     /// and on mkinitcpio's encrypt-hook file when the dump recorded others
-    /// opening it but not that one.
+    /// opening it but not that one.  Where dracut's file is `Refused` and
+    /// the record has another, which `untabbed_key` takes (or notes), the
+    /// refusal's note: never one asking to add dracut's file by hand.
     pub(crate) fn recorded_key_notes(&self, name: &str, open_as: &str, added: Option<&str>) -> Vec<String> {
-        let hook = match self.encrypt_hook_key(name, open_as) {
-            Some(HookKey::Add(k)) => Some(k),
-            _ => None,
+        let (hook, refused) = match self.encrypt_hook_key(name, open_as) {
+            Some(HookKey::Add(k)) => (Some(k), None),
+            Some(HookKey::Refused(f, n)) => (None, Some((f, n))),
+            _ => (None, None),
         };
         let (rec, mut notes) = self.recorded_key_files(name, open_as, hook.as_deref());
-        for r in rec.iter().filter(|r| added.is_some_and(|a| a != r.path)) {
+        if let Some((f, n)) = &refused {
+            // `untabbed_key` said it only where the record had no other.
+            if rec.iter().any(|r| &r.path != f) {
+                notes.push(n.clone());
+            }
+        }
+        let refused = refused.map(|(f, _)| f);
+        for r in rec
+            .iter()
+            .filter(|r| added.is_some_and(|a| a != r.path) && refused.as_ref() != Some(&r.path))
+        {
             notes.push(format!("{open_as}: the dump found {} opening it too, and load gives one key file per container its slot back: add it by hand if it's wanted (cryptsetup luksAddKey DEVICE {})", r.path, r.path));
         }
         if let Some(k) = hook.filter(|k| !rec.is_empty() && !rec.iter().any(|r| &r.path == k)) {
@@ -354,10 +367,11 @@ impl Builder<'_> {
     /// hook's needs too (dracut's: `dracut_key.opens`, not a count).  With
     /// dracut, the first is its `install_items` file when the record has
     /// it though `dracut_key` gives a note, and never that file where
-    /// `opens` said false or null (`HookKey::Refused`); mkinitcpio's hook
-    /// file is never preferred so (the record's first, as before).  A
-    /// `Note` when one says why
-    /// not; None when nothing applies.  The format and the boot stage ask
+    /// `opens` said false or null (`HookKey::Refused`: its note here only
+    /// where the record has no other file, else `recorded_key_notes`'s);
+    /// mkinitcpio's hook file is never preferred so (the record's first,
+    /// as before).  A `Note` when one says why not; None when nothing
+    /// applies.  The format and the boot stage ask
     /// the same, so they agree.  The caller has checked crypttab gives it
     /// no key.
     pub(crate) fn untabbed_key(&self, name: &str, open_as: &str) -> Option<Untabbed> {

@@ -554,11 +554,17 @@ fn mocaccino_key_slot_and_image_cases() {
     assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
     assert!(!b.notes.iter().any(|n| n.contains("install_items")), "{:?}", b.notes);
     // crypttab naming the key file: crypttab's (GRUB cryptodisk's), the
-    // field changes nothing.
+    // field changes nothing.  Neither the record nor `opens` tries a key
+    // file there (no cryptsetup run): the container is left out of
+    // `opens`, load's crypttab steps cover it.
     let t = mocaccino(true);
     t.file("/etc/crypttab", format!("{m} UUID={LUKS} /crypto_keyfile.bin luks\n"));
-    let tab = run(&t, true, runner(&t));
-    assert!(tab.at(&["boot", "initramfs", "dracut_key"]).is_some());
+    let r = runner(&t);
+    let calls = r.calls.clone();
+    let tab = run(&t, true, r);
+    assert!(cryptsetup_calls(&calls).is_empty(), "{:?}", calls.borrow());
+    assert_eq!(tab.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact).as_deref(), Some("{}"));
+    assert!(tab.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).is_none());
     let (a, b) = (plan(&tab, &[]), plan(&without(&tab, "dracut_key"), &[]));
     assert_eq!(plan_text_of(a.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Assemble)));
     assert!(!plan_text_of(a.stage(Stage::Boot)).contains("install_items"));
@@ -978,6 +984,44 @@ fn mocaccino_rd_luks_key_file_gets_its_slot() {
     let want = format!("{m}: the dump found /crypto_keyfile.bin opening it too, and load gives one key file per container its slot back: add it by hand if it's wanted (cryptsetup luksAddKey DEVICE /crypto_keyfile.bin)");
     assert!(b.notes.contains(&want), "{:?}", b.notes);
     assert!(!b.notes.iter().any(|n| n.contains("isn't among the key files")), "{:?}", b.notes);
+}
+
+/// dracut's `rd.luks.key=` file refused (`dracut_key.opens` false: the
+/// dump's test said it doesn't open the container) while the record names
+/// another file opening it (`/crypto_keyfile.bin`, slot 1): that one gets
+/// its slot back, and the plan says why dracut's file has none (the
+/// refusal's note), never asking to add it by hand.  So too where the
+/// record doesn't name dracut's file at all.
+#[test]
+fn mocaccino_refused_key_beside_another_recorded() {
+    let m = mapper();
+    let kf = "/etc/keys/root.key";
+    let t = mocaccino(true);
+    t.file(kf, vec![9u8; 512])
+        .file("/etc/dracut.conf.d/90-root-key.conf", format!("install_items+=\" {kf} \"\n"))
+        .file("/etc/default/grub.d/key.cfg", format!("GRUB_CMDLINE_LINUX=\"rd.luks.key={kf}\"\n"));
+    let slot2: Vec<u8> = 0x00ac_71f3u32.to_be_bytes().into_iter().chain(2_000_000u32.to_be_bytes()).collect();
+    patch_root(&t, 208 + 48 * 2, &slot2);
+    let kf_test = format!("cryptsetup open --test-passphrase --verbose --key-file={kf} /dev/vda2");
+    let v = run(&t, true, runner(&t).with(&kf_test, "Key slot 2 unlocked.\nCommand successful.\n"));
+    let refused = format!("{m}: dracut's install_items carries {kf}, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added");
+    let by_hand = format!("cryptsetup luksAddKey DEVICE {kf}");
+    let mut no = v.clone();
+    no.at_mut(&["boot", "initramfs", "dracut_key", "opens"]).unwrap().put(LUKS, false);
+    let mut only_other = no.clone();
+    let first = no.at(&LUKS_CONTENT).and_then(|c| c.at(&["key_files", "0"])).unwrap().clone();
+    only_other.at_mut(&LUKS_CONTENT).unwrap().put("key_files", Value::Arr(vec![first]));
+    for (d, what) in [(&no, "both recorded"), (&only_other, "the other recorded")] {
+        let b = plan(d, &[]);
+        assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
+        let bt = plan_text_of(b.stage(Stage::Boot));
+        let adds: Vec<&str> = bt.lines().filter(|l| !l.starts_with('#') && l.contains("luksAddKey")).collect();
+        assert_eq!(adds.len(), 1, "{what}: {bt}");
+        assert!(adds[0].contains("--key-slot=1 ") && adds[0].contains("/mnt/bko-target/crypto_keyfile.bin"), "{what}: {bt}");
+        assert!(!adds[0].contains(kf), "{what}: {bt}");
+        assert_eq!(b.notes.iter().filter(|n| **n == refused).count(), 1, "{what}: {:?}", b.notes);
+        assert!(!b.notes.iter().any(|n| n.contains(&by_hand)), "{what}: {:?}", b.notes);
+    }
 }
 
 /// A LUKS2 root with a token (systemd-tpm2's, holding key slot 0) that

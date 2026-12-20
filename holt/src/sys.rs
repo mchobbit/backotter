@@ -554,6 +554,11 @@ pub struct Sys {
     /// (`content.key_files`) and `boot.initramfs.dracut_key.opens` both
     /// read that one answer.
     key_tests: RefCell<HashMap<(String, String), crate::lukskeys::KeyTest>>,
+    /// The devices (kernel names) a crypttab line gives a key, as
+    /// `crate::lukskeys::record` reads the dump's `storage.crypttab`: it
+    /// tries no key file there, and `boot.initramfs.dracut_key.opens`
+    /// (made after it) none either.
+    crypttab_keyed: RefCell<Vec<String>>,
 }
 
 impl Sys {
@@ -570,6 +575,7 @@ impl Sys {
             xattrs: HashMap::new(),
             runs_commands: true,
             key_tests: RefCell::new(HashMap::new()),
+            crypttab_keyed: RefCell::new(Vec::new()),
         }
     }
 
@@ -1162,6 +1168,18 @@ impl Sys {
     /// Keeps `crate::lukskeys::test_key`'s answer T for ID.
     pub(crate) fn keep_key_test(&self, id: (String, String), t: crate::lukskeys::KeyTest) {
         self.key_tests.borrow_mut().insert(id, t);
+    }
+
+    /// Whether `crate::lukskeys::record` found a crypttab line giving the
+    /// device NAME (its kernel name) a key.
+    pub(crate) fn crypttab_keyed(&self, name: &str) -> bool {
+        self.crypttab_keyed.borrow().iter().any(|n| n == name)
+    }
+
+    /// Keeps NAMES, the devices `crate::lukskeys::record` found crypttab
+    /// giving a key.
+    pub(crate) fn keep_crypttab_keyed(&self, names: Vec<String>) {
+        *self.crypttab_keyed.borrow_mut() = names;
     }
 
     /// F(AT) with DEV (as `mount` takes it) mounted read-only at AT, a

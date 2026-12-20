@@ -450,21 +450,24 @@ fn dracut_conf(sys: &Sys) -> String {
 /// load needs before it adds one.  The answer is `crate::lukskeys::test_key`'s
 /// (the dump's record of key files asked it first, `content.key_files`,
 /// and a device it tried isn't tried again): true where cryptsetup opened
-/// a key slot no token holds (LUKS1, or LUKS2 with no token: where it
-/// opened it at all), false on its exit 2 (no key available), null where
-/// it isn't known (a token's slot, no slot said beside a token, another
-/// failure, the time limit, or a LUKS header the dump can't read: a dump
-/// warning says why, and load adds no keyslot).  A UUID whose device the
-/// dump doesn't find is left out.  None (no field) under --sysroot (no
-/// command runs), without root (the key file is root's), or without
-/// cryptsetup: load then adds no keyslot.
+/// a key slot no token holds (LUKS1, or LUKS2 where no token holds a key
+/// slot: where it opened it at all), false on its exit 2 (no key
+/// available), null where it isn't known (a token's slot, no slot said
+/// beside a token's, another failure, the time limit, or a LUKS header the
+/// dump can't read: a dump warning says why, and load adds no keyslot).
+/// A UUID whose device the dump doesn't find is left out, and so is one
+/// whose device a crypttab line gives a key: the record tried nothing
+/// there (`crate::lukskeys::crypttab_keyed`), nor does this, and load's
+/// own key steps cover it.  None (no field) under --sysroot (no command
+/// runs), without root (the key file is root's), or without cryptsetup:
+/// load then adds no keyslot.
 fn dracut_key_opens(sys: &Sys, file: &str, uuids: &[String]) -> Option<Value> {
     if !sys.privileged || !sys.runs_commands() || !sys.installed("cryptsetup") {
         return None;
     }
     let mut o = Obj::new();
     for u in uuids {
-        let Some(dev) = luks_device_of(sys, u) else {
+        let Some(dev) = luks_device_of(sys, u).filter(|d| !crate::lukskeys::crypttab_keyed(sys, d)) else {
             continue;
         };
         o.put(u, dracut_key_opens_one(sys, file, &dev));
@@ -473,8 +476,18 @@ fn dracut_key_opens(sys: &Sys, file: &str, uuids: &[String]) -> Option<Value> {
 }
 
 /// Whether the key file FILE opens the LUKS device DEV, as
-/// `dracut_key_opens` says: None where it isn't known.
+/// `dracut_key_opens` says: None where it isn't known.  The record's
+/// answer first, when it tried them (`crate::lukskeys::kept_test`): no
+/// header read for it.
 fn dracut_key_opens_one(sys: &Sys, file: &str, dev: &str) -> Option<bool> {
+    let answer = |t| match t {
+        crate::lukskeys::KeyTest::Opens(_) => Some(true),
+        crate::lukskeys::KeyTest::NotKey => Some(false),
+        crate::lukskeys::KeyTest::Unknown => None,
+    };
+    if let Some(t) = crate::lukskeys::kept_test(sys, file, dev) {
+        return answer(t);
+    }
     let Some(head) = sys.open_dev(dev).and_then(|s| crate::probe::luks::probe(&s)) else {
         sys.warn(format!(
             "{dev}: its LUKS header couldn't be read, so whether dracut's key file {file} opens it (and no token does) isn't known: a restore gives the key file no keyslot there"
@@ -482,11 +495,7 @@ fn dracut_key_opens_one(sys: &Sys, file: &str, dev: &str) -> Option<bool> {
         return None;
     };
     let version = head.version.clone().unwrap_or_default();
-    match crate::lukskeys::test_key(sys, file, dev, &version, &head.details.build()) {
-        crate::lukskeys::KeyTest::Opens(_) => Some(true),
-        crate::lukskeys::KeyTest::NotKey => Some(false),
-        crate::lukskeys::KeyTest::Unknown => None,
-    }
+    answer(crate::lukskeys::test_key(sys, file, dev, &version, &head.details.build()))
 }
 
 /// The LUKS device (/dev/NAME) of the container whose LUKS UUID is UUID:
@@ -2503,6 +2512,19 @@ mod tests {
         let sys = Sys::new(t.root(), Box::new(r), true);
         assert_eq!(crate::lukskeys::test_key(&sys, "/crypto_keyfile.bin", "/dev/vda2", "1", &Value::Null), crate::lukskeys::KeyTest::Opens(Some(1)));
         assert_eq!(opens(&sys, &calls), (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]));
+        // A crypttab line gives the device a key (the record, made first,
+        // found so and tried nothing there): nothing tried here either,
+        // the container left out.  A line with no key: tried.
+        let record = |tab: &str| {
+            let r = crate::sys::FakeRunner::default().with(&try_it, "");
+            let calls = r.calls.clone();
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut none: Vec<Value> = Vec::new();
+            crate::lukskeys::record(&sys, &mut [&mut none], &crate::json::parse(tab).unwrap(), &[]);
+            opens(&sys, &calls)
+        };
+        assert_eq!(record(r#"[{"resolves_to":"vda2","key_file":"/etc/keys/root.key"}]"#), (Some("{}".to_string()), vec![]));
+        assert_eq!(record(r#"[{"resolves_to":"vda2","key_file":null}]"#), (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]));
         // Not a UUID (a path, say): no device looked for.
         assert_eq!(luks_device_of(&sys_of(&t), "../../vda2"), None);
         assert_eq!(luks_device_of(&sys_of(&t), &u.to_ascii_uppercase()).as_deref(), Some("/dev/vda2"));
@@ -2578,6 +2600,16 @@ mod tests {
         assert_eq!(o.as_ref(), Some(&null));
         assert!(c.is_empty(), "{c:?}");
         assert!(w.iter().any(|w| w.contains("LUKS header couldn't be read")), "{w:?}");
+        // The record's answer, kept, comes before the header is read: a
+        // header read failing after it changes nothing, and says nothing.
+        let r = crate::sys::FakeRunner::default().with(&plain, "Key slot 1 unlocked.\n");
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let h = crate::json::parse(r#"{"tokens":[]}"#).unwrap();
+        assert_eq!(crate::lukskeys::test_key(&sys, "/crypto_keyfile.bin", "/dev/vda2", "2", &h), crate::lukskeys::KeyTest::Opens(Some(1)));
+        assert_eq!(dracut_key(&sys).unwrap().get("opens").map(Value::compact), Some(format!(r#"{{"{u}":true}}"#)));
+        assert_eq!(*calls.borrow(), std::slice::from_ref(&plain));
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
     }
 
     /// `boot.initramfs.encrypt_key` (docs/design/pearos.md): pearOS's

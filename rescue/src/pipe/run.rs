@@ -7,6 +7,8 @@
 //! session's setup is the same few lines.  No `Facts::gather` (it reads
 //! the terminal): `Where` is this OS, neither ssh nor serial.
 
+use std::io::Write as _;
+
 use crate::app::{self, sys, App, Exit, Opts, Where};
 use crate::term::ffi;
 use crate::term::profile::Os;
@@ -28,7 +30,7 @@ pub fn run_pipe(opts: Opts) -> i32 {
     let code = match FdWire::take_std() {
         Ok(w) => session(&mut Pipe::new(w), opts, app::session_base, Os::this()),
         Err(e) => {
-            eprintln!("bko-rescue: --ui=pipe: {}", crate::text::ascii(&e.to_string()));
+            let _ = writeln!(std::io::stderr(), "bko-rescue: --ui=pipe: {}", crate::text::ascii(&e.to_string()));
             1
         }
     };
@@ -38,41 +40,49 @@ pub fn run_pipe(opts: Opts) -> i32 {
     code
 }
 
+/// How the session ends: its exit status, and the bye still to send (None
+/// when it was sent already, or can't be).  The bye goes last, after the
+/// session's files are wiped, so a GUI that sees it may let go at once.
+pub struct Ending {
+    pub code: i32,
+    pub bye: Option<&'static str>,
+}
+
+/// A signal caught: its exit status, the flag taken (so `run_pipe`
+/// raises nothing more).
+fn by_signal() -> Ending {
+    let code = ffi::take_signal().map_or(128 + ffi::SIGTERM, |s| 128 + s);
+    Ending { code, bye: Some("signal") }
+}
+
 /// The exit status a Quit gives, by why the pipe ended; and the bye, where
 /// one can still be sent.
-fn quit_code<W: Wire>(pipe: &mut Pipe<W>) -> i32 {
+fn quit_code<W: Wire>(pipe: &mut Pipe<W>) -> Ending {
     // The app quit with no word from the pipe: a signal it saw first.
     let end = match pipe.end() {
         None if ffi::signal_pending() => Some(End::Signal),
         e => e,
     };
     match end {
-        None | Some(End::Quit) => {
-            pipe.bye("quit", 0);
-            0
-        }
-        Some(End::Signal) => {
-            let code = ffi::take_signal().map_or(128 + ffi::SIGTERM, |s| 128 + s);
-            pipe.bye("signal", code);
-            code
-        }
+        None | Some(End::Quit) => Ending { code: 0, bye: Some("quit") },
+        Some(End::Signal) => by_signal(),
         // As a hang-up would.
-        Some(End::Eof) => {
-            pipe.bye("quit", 128 + ffi::SIGHUP);
-            128 + ffi::SIGHUP
-        }
-        Some(End::Epipe) => 128 + ffi::SIGHUP,
+        Some(End::Eof) => Ending { code: 128 + ffi::SIGHUP, bye: Some("quit") },
+        Some(End::Epipe) => Ending { code: 128 + ffi::SIGHUP, bye: None },
         // Its bye is sent.
-        Some(End::Version | End::Faults) => EXIT_PROTOCOL,
+        Some(End::Version | End::Faults) => Ending { code: EXIT_PROTOCOL, bye: None },
     }
 }
 
-/// The handshake, then the app on `pipe` until it is done.
+/// The handshake, then the app on `pipe` until it is done; the bye last.
 pub fn session<W: Wire>(pipe: &mut Pipe<W>, opts: Opts, base: impl FnOnce() -> Result<std::path::PathBuf, String>, os: Os) -> i32 {
     match pipe.hello(opts.dry_run, env!("CARGO_PKG_VERSION"), ffi::OS) {
         Hello::Ok => {}
         Hello::Failed => return EXIT_PROTOCOL,
-        Hello::Signal => return quit_code(pipe),
+        Hello::Signal => {
+            let e = quit_code(pipe);
+            return say_bye(pipe, e);
+        }
     }
     let base = match base() {
         Ok(b) => b,
@@ -93,17 +103,24 @@ pub fn session<W: Wire>(pipe: &mut Pipe<W>, opts: Opts, base: impl FnOnce() -> R
     let scratch = session.dir.clone();
     let real = sys::RealSys::new(base, scratch);
     let mut app = App::new(Box::new(real), session, opts, Where { os, ssh: false, serial: false });
-    let code = drive(&mut app, pipe);
+    let ending = drive(&mut app, pipe);
     // As `run`: the scan's mounts but the chosen repository's, then the
-    // session's files, wiped.
+    // session's files, wiped; only then the bye.
     app.release_stores();
     drop(app);
-    code
+    say_bye(pipe, ending)
 }
 
-/// The app on `pipe`, with the shell's notice for a shell: the exit
-/// status, its bye sent.
-pub fn drive<W: Wire>(app: &mut App, pipe: &mut Pipe<W>) -> i32 {
+fn say_bye<W: Wire>(pipe: &mut Pipe<W>, e: Ending) -> i32 {
+    if let Some(why) = e.bye {
+        pipe.bye(why, e.code);
+    }
+    e.code
+}
+
+/// The app on `pipe`, with the shell's notice for a shell: how it ended,
+/// the bye not yet sent.
+pub fn drive<W: Wire>(app: &mut App, pipe: &mut Pipe<W>) -> Ending {
     loop {
         match app.run(pipe) {
             // The GUI says there is no shell here; then the same step.
@@ -112,16 +129,15 @@ pub fn drive<W: Wire>(app: &mut App, pipe: &mut Pipe<W>) -> i32 {
                     return quit_code(pipe);
                 }
             }
-            Exit::Done(c) => {
-                pipe.bye("done", c);
-                return c;
-            }
+            // A signal that came as it finished ends it, as `run_pipe`
+            // would raise it: the bye says so.
+            Exit::Done(_) if ffi::signal_pending() => return by_signal(),
+            Exit::Done(c) => return Ending { code: c, bye: Some("done") },
             Exit::Quit => return quit_code(pipe),
             // The pipe never answers Plain.
             Exit::Plain => {
                 pipe.wire.note("bko-rescue: --ui=pipe: the app asked for plain mode, which the pipe never answers");
-                pipe.bye("done", 1);
-                return 1;
+                return Ending { code: 1, bye: Some("done") };
             }
         }
     }

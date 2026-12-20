@@ -181,6 +181,14 @@ impl FdWire {
     }
 }
 
+#[cfg(test)]
+impl FdWire {
+    /// Two ends of the tests' own.
+    fn of(inp: File, out: File) -> FdWire {
+        FdWire { inp, out, start: Instant::now() }
+    }
+}
+
 /// A poll's longest wait, so a signal that came just before it is seen.
 const POLL_SLICE_MS: u64 = 1000;
 
@@ -225,7 +233,8 @@ impl Wire for FdWire {
     }
 
     fn note(&mut self, line: &str) {
-        eprintln!("{}", crate::text::ascii(line));
+        // Not eprintln!, which panics when the GUI's end of stderr is gone.
+        let _ = writeln!(io::stderr(), "{}", crate::text::ascii(line));
     }
 }
 
@@ -435,6 +444,43 @@ mod tests {
         let mut b = LineBuf::new();
         assert_eq!(b.fill(&mut w, Some(1)), Got::Data(IN_MAX));
         assert_eq!(b.line(), Some(Line::Whole(IN_MAX - 1)));
+    }
+
+    /// The real wire on a socket pair: data, a timeout within its wait, a
+    /// write, EOF when the GUI's end closes, and a failed write once the
+    /// GUI's reading end is gone.
+    #[test]
+    fn an_fd_wire_reads_data_times_out_and_sees_eof() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let (ours_in, mut gui_out) = UnixStream::pair().unwrap();
+        let (ours_out, mut gui_in) = UnixStream::pair().unwrap();
+        let mut w = FdWire::of(File::from(OwnedFd::from(ours_in)), File::from(OwnedFd::from(ours_out)));
+        let mut buf = [0u8; 16];
+        let t0 = w.now_ms();
+        assert_eq!(w.read(&mut buf, Some(30)), Got::Timeout);
+        let waited = w.now_ms() - t0;
+        assert!((30..2000).contains(&waited), "{waited}");
+        gui_out.write_all(b"{}\n").unwrap();
+        assert_eq!(w.read(&mut buf, Some(5000)), Got::Data(3));
+        assert_eq!(&buf[..3], b"{}\n");
+        w.write_line(b"{\"type\":\"x\"}\n").unwrap();
+        let mut got = [0u8; 13];
+        gui_in.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"{\"type\":\"x\"}\n");
+        drop(gui_out);
+        assert_eq!(w.read(&mut buf, None), Got::Eof);
+        drop(gui_in);
+        // Rust's runtime ignores SIGPIPE, so this is EPIPE, not a death.
+        let mut failed = false;
+        for _ in 0..64 {
+            if w.write_line(&[b'x'; 4096]).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "a write to a GUI that has gone fails");
     }
 
     #[test]

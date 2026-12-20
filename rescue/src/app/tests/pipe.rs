@@ -203,11 +203,12 @@ fn a_shell_under_the_pipe_is_the_guis_notice_then_the_same_step() {
         peer(m)
     }));
     let mut pipe = Pipe::new(f);
-    let code = crate::pipe::run::drive(&mut t.app, &mut pipe);
-    assert_eq!(code, 0);
+    let end = crate::pipe::run::drive(&mut t.app, &mut pipe);
+    // The bye is session()'s, after the wipe.
+    assert_eq!((end.code, end.bye), (0, Some("quit")));
     let types = pipe.wire.types();
     assert!(types.contains(&"shell".to_string()), "{types:?}");
-    assert_eq!(types.last().map(String::as_str), Some("bye"));
+    assert!(!types.contains(&"bye".to_string()), "{types:?}");
     assert_eq!(t.seen.borrow().shells, 0, "no shell runs under the pipe");
     let a = asked.borrow();
     assert_eq!(a.iter().filter(|(_, t)| t == "Which machine is this?").count(), 2, "{a:?}");

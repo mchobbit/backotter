@@ -778,7 +778,7 @@ Records: `chopin:/bkoscratch/holttest1d/ll1-{old,new}/linuxlite82/`
 (old) and chopin-20261220T080942Z-f7ac7e66 (new). **Approved by the user
 2026-12-20.** The key-slot difference is not part of that approval.
 
-### The key file's key slot (found 2026-12-20; fixed in 59a65038, comparison pending)
+### The key file's key slot (found 2026-12-20; fixed in 59a65038 and a7d7cf9e, comparison pending)
 
 Calamares's luksbootkeyfile adds `/crypto_keyfile.bin` to each volume
 (slot 1; "luksbootkeyfile" above), and the source has two slots on each.
@@ -807,11 +807,33 @@ temporary key.  So both containers end with slots 0 and 1 as the source
 had them, slot 0 at the source's slot-0 cost.  A dump made before this
 (no `key_files`) restores exactly as before.
 
+**Review follow-up in a7d7cf9e.**  A test cryptsetup fails other than
+with exit 2 ("No key available"), or that runs out of time, is now a dump
+warning (nothing recorded, so no slot: look for it in the dump's
+warnings).  With a record, only a recorded file gets a slot, and only
+when the source had a keyslot beside it; a null slot still puts the
+temporary key in 7 and the passphrase in 0; a recorded slot a token
+holds is refused; the LUKS2 passphrase's cost never comes from the key
+file's slot.  A restored `/crypto_keyfile.bin` that isn't a plain file
+now gives a `warning:` in the boot stage and no slot, and the stage goes
+on (it failed before).
+
+**Other systems' restore output changes too (not approved yet).**  The
+change isn't Linux Lite's alone: any source whose crypttab gives a
+container no key while `/crypto_keyfile.bin` (or the encrypt hook's file)
+opens it gets the slot back.  pearOS (docs/design/pearos.md: slots now
+the source's, 7/0/1, instead of the key file in slot 2) and MocaccinoOS
+(docs/design/mocaccino.md: a key slot it didn't get before, and the new
+passphrase asked by `luksAddKey`) are the known ones.  Each needs the
+user's approval and its own fsmeta/judge comparison before os/linuxlite
+merges.
+
 **Comparison pending.**  The fsmeta/judge comparison of this change (OLD
-d31d60db, NEW 59a65038 or later, on `linuxlite82`) hasn't run.  Both the
+d31d60db, NEW a7d7cf9e or later, on `linuxlite82`) hasn't run.  Both the
 source's and the restored system's dumps must come from NEW (the field is
-NEW's); the judge should then show no `keyslots_active` difference and
-equal `key_files`.  Without `--key-file` the assemble stage now asks for
+NEW's), each made live and as root (a `--sysroot` or unprivileged dump
+tries nothing and has no `key_files`); the judge should then show no
+`keyslots_active` difference and equal `key_files`.  Without `--key-file` the assemble stage now asks for
 the new passphrase through `cryptsetup luksAddKey` ("Enter new passphrase
 for key slot:"), not luksFormat: a console-typing harness must expect
 that prompt.

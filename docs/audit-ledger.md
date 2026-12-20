@@ -1,10 +1,10 @@
 # Audit ledger: tests for findings not yet fixed
 
-The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 60 still fail; with the 9 tests that were already ignored, 6 in the library and 3 in holt/tests, that is 69 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
+The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 59 still fail; with the 9 tests that were already ignored, 6 in the library and 3 in holt/tests, that is 68 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
 
 Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 60 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 36.
+Totals: 59 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 35.
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
@@ -27,7 +27,6 @@ Totals: 60 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 3
 | r2numbers-1 | `load::writetable::tests::audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
 | r2numbers-3 | `other::load::tests::audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2numbers-4 | `load::writetable::tests::audit_r2numbers4_a_4kn_esp_image_is_written_in_whole_sectors` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
-| zfs-1 | `load::commands::tests::audit_zfs1_only_the_booted_be_is_mounted_at_the_root` | unbootable | B11 | open | approval; ZFS VM (FreeBSD form needs a BSD host) |
 | cmds-6 | `load::commands::tests::a_sparse_zvol_is_made_sparse` | fidelity | B22 | open | approval; ZFS VM |
 | cmds-7 | `load::commands::tests::btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be` | fidelity | B13 | open | approval; VM |
 | cmds2-3 | `load::commands::tests::a_disk_that_boots_by_bios_too_gets_its_bios_boot_code_back` | fidelity | B5 | held | owner dropped the real fix 2026-12-19; waits for a BIOS PC (see FIXES.md, B5 decision) |

@@ -10048,7 +10048,6 @@ fn add_dataset(v: &mut Value, like: &str, edits: &str, props: &str) {
 /// booted one is default.  The backup holds default's files, so default
 /// alone is mounted at the target's / (or the plan is refused).
 #[test]
-#[ignore = "zfs-1: two ZFS boot environments are mounted at /"]
 fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
     let new = "zroot/ROOT/14.5-RELEASE_2026-11-06_085140";
     let pairs = [("vtbd0", "vtbd1")];
@@ -10082,8 +10081,13 @@ fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
         .map(str::to_string)
         .collect();
     let refused = b.problems.iter().any(|p| p.contains(new));
+    // The new BE has no backup source (FreeBSD's have none), so it comes
+    // back empty: the bootfs must be the booted one, or the machine
+    // doesn't boot.
     assert!(
-        refused || at_root(&b) == ["zroot/ROOT/default"],
+        refused
+            || at_root(&b) == ["zroot/ROOT/default"]
+                && set == ["zpool set bootfs=zroot/ROOT/default zroot"],
         "mounted at /, each over the one before: {:?}; then {set:?}; problems {:?}",
         at_root(&b),
         b.problems
@@ -13580,4 +13584,160 @@ fn an_old_dumps_foreign_package_list_is_refused() {
         let v = read(g);
         assert_eq!(why(&with(&v, &[])), Vec::<String>::new(), "{g}");
     }
+}
+
+/// void-zbm's dump edited by EDIT: (the datasets the mount stage mounts at
+/// the target's `/`, in order; the format stage's `zpool set bootfs=`
+/// lines; the build).
+fn void_zbm_roots(guest: &str, edit: &dyn Fn(&mut Value)) -> (Vec<String>, Vec<String>, Built) {
+    let mut v = zfs_corpus_json(guest);
+    edit(&mut v);
+    let b = zfsmirror_built(&v.compact(), &[("vda", "vdb")]);
+    let roots = b
+        .stage(Stage::Mount)
+        .iter()
+        .filter(|c| c.argv.starts_with(&["zfs".into(), "mount".into()]))
+        .map(|c| c.argv.last().unwrap().clone())
+        .filter(|d| d.starts_with("zroot/ROOT/"))
+        .collect();
+    let set = text(b.stage(Stage::Format))
+        .lines()
+        .filter(|l| l.starts_with("zpool set bootfs="))
+        .map(str::to_string)
+        .collect();
+    (roots, set, b)
+}
+
+/// The pool's bootfs set to the BE ZFSBootMenu didn't boot (void-zbm's
+/// void-6.18, `zpool set bootfs` or the menu's default).
+fn bootfs_is_the_other(v: &mut Value) {
+    v.at_mut(&[
+        "storage",
+        "zfs",
+        "tools",
+        "imported_pools",
+        "0",
+        "properties",
+    ])
+    .unwrap()
+    .put("bootfs", "zroot/ROOT/void-6.18");
+}
+
+/// The dump's backup source for DS left out (it had none).
+fn no_source_for(v: &mut Value, ds: &str) {
+    v.at_mut(&["storage", "backup_sources"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .retain(|b| b.get_str("source") != Some(ds));
+}
+
+/// Linux (zfs-1): a bootfs BE that the backup has no files for (no backup
+/// source: its key wasn't loaded, ZFSBootMenu hides it, an older dump) is
+/// neither mounted over the booted root nor left the bootfs, which would be
+/// an empty dataset; the booted root is the bootfs, and a note says so.
+#[test]
+fn an_unbacked_bootfs_be_is_not_mounted_at_the_root() {
+    let other = "zroot/ROOT/void-6.18";
+    let booted = vec!["zroot/ROOT/void".to_string()];
+    let set_booted = vec!["zpool set bootfs=zroot/ROOT/void zroot".to_string()];
+    let said = |b: &Built| {
+        b.notes.iter().any(|n| {
+            n.starts_with(&format!(
+                "ZFS pool zroot: its bootfs {other} isn't the booted root (zroot/ROOT/void)"
+            ))
+        })
+    };
+    // No source of its own.
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+        bootfs_is_the_other(v);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // Locked: an encryption root of its own whose key wasn't loaded.
+    let (roots, set, b) = void_zbm_roots("void-zbm-enc", &|v| {
+        bootfs_is_the_other(v);
+        let d = dataset_mut(v, other);
+        d.put("keystatus", "unavailable");
+        d.put("encryptionroot", other);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+    // ZFSBootMenu's org.zfsbootmenu:active=off: no BE, so no source.
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+        bootfs_is_the_other(v);
+        let d = dataset_mut(v, other);
+        let mut p = d.get("properties").cloned().unwrap();
+        p.put(
+            "org.zfsbootmenu:active",
+            crate::json::parse(r#"{"value": "off", "source": "local"}"#).unwrap(),
+        );
+        d.put("properties", p);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+}
+
+/// Linux (zfs-1's second trigger): a BE mounted elsewhere when the dump was
+/// made (`mount -t zfs -o zfsutil`) says mounted=yes, so the dump takes it
+/// for a booted one and gives it no source.  Only the mount table's `/` is
+/// mounted at the target's root, whichever is the bootfs.
+#[test]
+fn a_be_mounted_elsewhere_at_dump_is_not_mounted_at_the_root() {
+    let other = "zroot/ROOT/void-6.18";
+    let booted = vec!["zroot/ROOT/void".to_string()];
+    let set_booted = vec!["zpool set bootfs=zroot/ROOT/void zroot".to_string()];
+    for bootfs_other in [false, true] {
+        let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+            if bootfs_other {
+                bootfs_is_the_other(v);
+            }
+            dataset_mut(v, other).put("mounted", "yes");
+            no_source_for(v, other);
+        });
+        assert_eq!((&roots, &set), (&booted, &set_booted), "{bootfs_other}");
+        assert!(
+            b.notes.iter().any(|n| n.starts_with(&format!(
+                "ZFS: {other} (mountpoint /) isn't mounted for the restore: {other} isn't the booted root (zroot/ROOT/void)"
+            ))),
+            "{:?}",
+            b.notes
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+    }
+}
+
+/// The neighbours zfs-1's fix must not move: a bootfs BE that has its own
+/// backup source stays the bootfs, restored where the backup mounted it
+/// (not at `/`), with no note; void-zbm as dumped mounts the booted root
+/// alone and keeps it the bootfs.
+#[test]
+fn a_backed_up_bootfs_be_stays_the_bootfs() {
+    let (roots, set, b) = void_zbm_roots("void-zbm", &bootfs_is_the_other);
+    assert_eq!(roots, ["zroot/ROOT/void"]);
+    assert_eq!(set, ["zpool set bootfs=zroot/ROOT/void-6.18 zroot"]);
+    assert!(
+        text(b.stage(Stage::Mount)).contains(
+            "mount -t zfs -o zfsutil zroot/ROOT/void-6.18 /mnt/bko-target/run/bko-be/void-6.18\n"
+        ),
+        "{}",
+        text(b.stage(Stage::Mount))
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("isn't the booted root")),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|_| {});
+    assert_eq!(roots, ["zroot/ROOT/void"]);
+    assert_eq!(set, ["zpool set bootfs=zroot/ROOT/void zroot"]);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("isn't the booted root")),
+        "{:?}",
+        b.notes
+    );
 }

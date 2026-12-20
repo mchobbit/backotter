@@ -679,6 +679,22 @@ the synced one.)
     for neon24, openbsd8-crypt and ubuntu24-uefi;
   - test_77: an `aeon/__pycache__` directory in the Mac tree.
 
+## The booted root at `/` (audit zfs-1)
+
+Only the dataset the dump's mount table has at `/` is mounted at the
+target's `/` (Linux and FreeBSD; illumos has its own rule). Any other
+dataset with `mountpoint=/` and `canmount` not `off`, and its descendants,
+stays unmounted unless it is restored through its own backup source at
+`/run/bko-be/NAME`. Before, the pool's bootfs or a BE mounted elsewhere at
+dump time was mounted at `/` too, over or under the booted one, so the
+restore's files could land in the wrong dataset.
+
+Where the pool's bootfs is another dataset that the backup has no files
+for (no source of its own: its key wasn't loaded, ZFSBootMenu hides it,
+it was mounted elsewhere at dump time, an older dump), load makes the
+booted root the bootfs, with a note, and the dump warns. A bootfs that has
+its own source stays the bootfs. `TrueNAS`'s pool keeps its refusal.
+
 ## Test2 registration
 
 (2026-11-17, uncommitted.) Both guests are HoltTest2 sources and GuestTest2

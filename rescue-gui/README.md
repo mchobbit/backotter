@@ -49,6 +49,11 @@ memory only) and offers Restart, Reboot or Text console.
       harness.py         the GUI under test: keys, clicks, waits, grabs
       shots.py           a PNG of every dialog type at 1024x768, 800x600, 1920x1080
       samples.jsonl      one message of each type, the skin's own examples
+      test_real_rescue.py  the two halves together: a real bko-rescue --ui=pipe
+                         --dry-run on testvm/rescue's fakes (app-rec-dry), driven
+                         from Machine to Done and out, by protocol.py alone and
+                         by the offscreen GUI's keys, a screenshot of each screen
+    flow-test.sh         from the Mac: bko-rescue built on a farm host, check.sh real there
 
 `test_protocol.py` also decodes the shared golden
 `rescue/tests/pipe-samples.jsonl`, the one pipe.rs's cargo tests write, so
@@ -73,6 +78,15 @@ default) offscreen (`QT_QPA_PLATFORM=offscreen`).  The shots land in
 `$WORK/shots` with an `index.html`; copy them to
 `~/backotter-work/rescue-gui-shots/STAMP/` on the Mac to look at, then
 delete `$WORK`.  There are no pixel goldens: fonts differ by host.
+
+The two halves together: `rescue-gui/flow-test.sh [HOST] [STEP ...]`
+from the repo's top on the Mac builds bko-rescue from this tree on HOST
+(default: `testvm/pick-host --reserve 6 4`) in `/mnt/bko-ram`, runs
+`check.sh real` (or the STEPs named) with `BKO_RESCUE` set to it, deletes
+the RAM dir and brings the flow's screenshots back to
+`~/backotter-work/rescue-gui-shots/flow/` (with `check.log` on a failure).
+`check.sh real` alone needs `BKO_RESCUE`; with it set, a bare `check.sh`
+runs `real` after the other three.
 
 The venv's row in testvm/janitor-rules.tsv is
 `{HOME}/backotter-work/rescue-gui-venv`.

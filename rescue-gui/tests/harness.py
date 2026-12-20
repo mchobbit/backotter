@@ -84,9 +84,11 @@ class Recorder:
 
 class Gui:
     """The whole GUI with fake_rescue.py as its child (steps: the fake's
-    script), or with no child at all (steps None: messages fed by hand)."""
+    script), or with no child at all (steps None: messages fed by hand),
+    or with a real bko-rescue (rescue: (program, args, env); see
+    test_real_rescue.py)."""
 
-    def __init__(self, steps=None, size=(1024, 768), debug=False):
+    def __init__(self, steps=None, size=(1024, 768), debug=False, rescue=None):
         app()
         self.dir = Path(tempfile.mkdtemp(prefix="rescue-gui-test-"))
         self.log = self.dir / "fake.log"
@@ -98,6 +100,9 @@ class Gui:
             script = self.dir / "script.jsonl"
             script.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
             self.child = Child(str(FAKE), ["--script", str(script), "--log", str(self.log)], debug=debug)
+        elif rescue is not None:
+            program, args, env = rescue
+            self.child = Child(program, args, debug=debug, env=env)
         self.bridge = Bridge(self.child, hooks)
         self.engine, self.win = gui_main.make_engine(app(), self.bridge)
         assert self.win is not None, "Main.qml didn't load"

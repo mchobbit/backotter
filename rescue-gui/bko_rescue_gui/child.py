@@ -6,7 +6,7 @@ It does the handshake itself and hands every later message to `message`.
 
 import sys
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 from . import protocol
 
@@ -20,11 +20,14 @@ class Child(QObject):
     fault = Signal(str)           # bko-rescue said something we don't understand
     ended = Signal(object)        # {"code", "signal", "bye", "start_error", "words", "stderr"}
 
-    def __init__(self, program, args, debug=False, parent=None):
+    def __init__(self, program, args, debug=False, env=None, parent=None):
+        """env: the child's whole environment (a dict), or None for the
+        GUI's own."""
         super().__init__(parent)
         self.program = program
         self.args = list(args)
         self.debug = debug
+        self.env = dict(env) if env is not None else None
         self.proc = None
         self.reader = None
         self.stderr = bytearray()
@@ -52,6 +55,11 @@ class Child(QObject):
         p.setProgram(self.program)
         p.setArguments(["--ui=pipe"] + self.args)
         p.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        if self.env is not None:
+            e = QProcessEnvironment()
+            for k, v in self.env.items():
+                e.insert(k, v)
+            p.setProcessEnvironment(e)
         p.readyReadStandardOutput.connect(self._on_stdout)
         p.readyReadStandardError.connect(self._on_stderr)
         p.finished.connect(self._on_finished)

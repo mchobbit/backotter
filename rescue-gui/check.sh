@@ -6,7 +6,11 @@
 #   cd ~/backotter-work && WEAR_TAG=rescue-gui:RUN ./cmp-run.sh --reserve 1 2 \
 #       ~/backotter-work/rescue-gui-wt/rescue-gui/check.sh [protocol] [dialogs] [shots]
 #
-# With no step named, all three, in that order.  VENV (default
+# With no step named, all three, in that order, then `real` when BKO_RESCUE
+# is set.  `real` (tests/test_real_rescue.py) needs BKO_RESCUE, a
+# bko-rescue built from this tree (flow-test.sh builds one), and drives it
+# from the GUI through the whole dry-run flow on testvm/rescue's fakes,
+# its screenshots in $WORK/flow-shots.  VENV (default
 # ~/backotter-work/rescue-gui-venv) holds PySide6 from requirements.txt;
 # WORK (default /mnt/bko-ram/rescue-gui-PID) holds the tests' temp files
 # and shots/, which the caller copies back and then deletes.
@@ -34,13 +38,17 @@ mkdir -p "$WORK"
 export TMPDIR="$WORK"
 export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QUICK_CONTROLS_STYLE=Basic
 cd "$here"
-[ $# -gt 0 ] || set -- protocol dialogs shots
+[ $# -gt 0 ] || { set -- protocol dialogs shots; [ -z "${BKO_RESCUE:-}" ] || set -- "$@" real; }
 for step in "$@"; do
     echo "== $step"
     case $step in
         protocol) "$py" -B -m unittest -v tests.test_protocol ;;
         dialogs) "$py" -B -m unittest -v tests.test_dialogs ;;
         shots) "$py" -B tests/shots.py --out "$WORK/shots"; echo "shots in $WORK/shots" ;;
+        real)
+            [ -n "${BKO_RESCUE:-}" ] || { echo "check.sh: real: set BKO_RESCUE to a bko-rescue built from this tree" >&2; exit 2; }
+            BKO_RESCUE_GUI_SHOTS=${BKO_RESCUE_GUI_SHOTS:-$WORK/flow-shots} "$py" -B -m unittest -v tests.test_real_rescue
+            echo "flow shots in ${BKO_RESCUE_GUI_SHOTS:-$WORK/flow-shots}" ;;
         *) echo "check.sh: no step $step" >&2; exit 2 ;;
     esac
 done

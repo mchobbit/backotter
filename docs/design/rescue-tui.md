@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS, the BSDs stop at the disk chooser on a bko-holt refusal bug, illumos and Haiku not built).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image; illumos and Haiku not built).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -3101,6 +3101,14 @@ newer one on Linux).
 | dragonfly6 | plain | the same stop (`rt14o`; `rt14l` and `rt14n` before it: the typing rate and the plain head, below) |
 | debian13, after the review (2026-12-20) | plain, the pin's bko-rescue | PASS, the same (`rt14r`) |
 | debian13, after the review | full, this branch's bko-rescue (`HT_RESCUE_BIN`, ca63e24065ab) | PASS, the same (`rt14t`; `rt14s` before it: the Done race, below) |
+| freebsd15, after the review (2026-12-20; this branch's bko-rescue and bko-holt put on the image, `HT_RESCUE_BIN` and `HT_RESCUE_HOLT`, built natively from f4191baf, FreeBSD's bko-holt again from 477afb75) | plain | PASS: restore, mtree, boots, health, dumps agree (`rt14z`, Chopin; `rt14x` before it: the status check, below) |
+| freebsd15 | full (vt100, ASCII, no colour) | PASS, the same (`rt14z`; `rt14v` before it: the ashift sysctl's warning, below; `rt14x`: the status check) |
+| openbsd8 | plain | PASS (`rt14x`, Cage; `rt14v` before it: Review's choices, below) |
+| openbsd8 | full | PASS (`rt14w`, Copland; `rt14v` before it: the Which backup? race, below) |
+| netbsd11 | plain | PASS (`rt14x`, Chopin; `rt14v` before it: Review's choices) |
+| netbsd11 | full | PASS (`rt14y`, Chopin; `rt14v`: the Which backup? race; `rt14w`: the zfs module's line, below) |
+| dragonfly6 | plain | PASS (`rt14w`, Clementi) |
+| dragonfly6 | full | PASS (`rt14w`, Czerny) |
 
 **Found.**
 
@@ -3117,8 +3125,8 @@ newer one on Linux).
   backup on a USB disk it can restore nothing on the BSDs.  Fixed: an empty
   devno never matches, so only the names do there (the disk whose partition
   the mount names still holds it); Linux's numbers are never empty, so
-  nothing changes there (`an_empty_device_number_holds_nothing`).  No BSD
-  run passes the chooser until an image carries it.
+  nothing changes there (`an_empty_device_number_holds_nothing`).  The BSD
+  runs pass the chooser with it put on the image (below).
   Its review found the names too few: a repository on what's stacked on
   the USB disk (OpenBSD softraid, NetBSD cgd or RAIDframe, FreeBSD ZFS on a
   GPT or disk-id label, DragonFly's /dev/serno/ link) named no disk, so
@@ -3174,13 +3182,47 @@ newer one on Linux).
   blanks over Restoring's longer line in the next, and the driver looked
   for Cancel between them; it now reads the redraw to its end first.
 
+- *The BSD runs after the review (2026-12-20):* one guest each of FreeBSD,
+  OpenBSD, NetBSD and DragonFly, plain and full, all PASS, with this
+  branch's bko-rescue and bko-holt put on the pin's image (ht1-bsd.sh's
+  `HT_RESCUE_BIN` and `HT_RESCUE_HOLT`; no image built, no bin refreshed).
+  On the way:
+  - *bko-holt, fixed (477afb75):* on FreeBSD 15 the pool's create set the
+    least ashift by `vfs.zfs.min_auto_ashift`, whose every use prints
+    "WARNING: sysctl vfs.zfs.min_auto_ashift is deprecated" on the kernel's
+    console, over bko-rescue's full screen (`rt14v`: screen.py's fault at
+    Make filesystems).  It sets `vfs.zfs.vdev.min_auto_ashift` now, the old
+    name only where that isn't; the same ashift, restore output unchanged.
+    Its adversarial review is still due.
+  - *Image, for the user (stick/netbsd):* NetBSD's image doesn't preload
+    the zfs module either, and bko-holt's plan loads it on a source with no
+    pool too: "ZFS filesystem version: 5" in the screen's last cell
+    (`rt14w`).  The harness loads it first, as on FreeBSD, and the ok line
+    carries it as a known finding.
+  - *bko-holt, minor:* after close has exported a pool, `load --only
+    status` says format "not done (not made yet: zroot/...)" and assemble
+    "missing: pool zroot" beside "next: nothing; every stage is done":
+    status can't see an exported pool's datasets, and says not done rather
+    than unknown.  The harness takes it as a note (`rt14x`).
+  - *Harness, fixed:* a `${V:+...}` holding an apostrophe in ht1-bsd.sh's
+    note line was a "bad substitution", which ends bash's phase loop with no
+    FAIL said: `rt14u`'s eight runs said RESULT PASS with no rebuild and no
+    verify.  ht1.sh and ht1-bsd.sh now count the run's phases.tsv rows, and
+    a run short of them is a harness FAIL.  The driver read Which backup? at
+    its title, before the list was drawn (`rt14v`, netbsd11 and openbsd8 at
+    115200 baud); it waits for the list now, and reads Disks, the chooser's
+    return and Review once the redraw has ended.  Plain Review has no
+    `a) Advanced` where no reformat is possible (the BSDs): "Choose [r, c,
+    b]" (`rt14v`).
+
 **Not done.**  illumos (its console's service restart would take the run's
 sshd: a `ctrun` of its own first), Haiku (its paths), GELI and softraid
 sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
 UEFI sources (bko-rescue's load writes NVRAM and verify boots a fresh one;
-the run has to carry the NVRAM over or the load has to be told), and every
-BSD run past the disk chooser, until an image carries bko-holt's fix.
-UEFI sources and arm64 guests are refused by ht1.sh until then.
+the run has to carry the NVRAM over or the load has to be told).  The BSD
+runs' PASS is with this branch's binaries put on the 2026-12-17 images;
+an image round with them is still to come.  UEFI sources and arm64 guests
+are refused by ht1.sh until then.
 
 ## The app on top (later)
 

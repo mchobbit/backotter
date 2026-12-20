@@ -1629,7 +1629,9 @@ restart is ttyS0's), and `HT_FIT`, `HT_REFORMAT`, `HT_POOLS` (so
 the BSDs it stopped at the disk chooser: bko-holt's plan refused every disk
 when the repository is on a mount other than `/` (docs/design/rescue-tui.md,
 "What RT14 built"), fixed in bko-holt (`holds()`: an empty device number
-matches nothing), which needs an image that carries it.  The driver puts
+matches nothing); with that bko-holt and this branch's bko-rescue put on
+the image (`HT_RESCUE_HOLT`, `HT_RESCUE_BIN`) freebsd15, openbsd8, netbsd11
+and dragonfly6 pass, plain and full (2026-12-20).  The driver puts
 each `--map` pair onto the old disk whose row names its source (a disk shown
 by its model goes by position), and stops when the rows aren't one a pair.
 A decoy whose label blkid can't find (exit 2) is a FAIL; only no answer

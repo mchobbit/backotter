@@ -8,17 +8,17 @@ moved to dracut. Its installer is no longer Ubiquity: it is Mint's own
 
 **Status (2026-12-20):**
 
-- Done: the design doc (this file), the `SUPPORTED` row, unit tests, and a
-  scenario.
-- Written, not rehearsed: the bootstrap `testvm/realworld/mint27-bootstrap.sh`,
-  its QEMU rehearsal `mint27-bootstrap-qemu.sh`, their unit tests
-  (`testvm/test2/tests/test_mint27_bootstrap.py`), and the bs1-all row
-  `bs-mint27`. See "A bootstrap", below.
-- Not run: the QEMU rehearsal, a HoltTest, a BackShot1 run, and an
-  adversarial review of the `holt/src` change.
+- Done: the design doc (this file), the `SUPPORTED` row, unit tests, a
+  scenario, and an adversarial review of the `holt/src` change.
+- Rehearsed in QEMU (PASS on clementi, run 2, 2026-12-20): the bootstrap
+  `testvm/realworld/mint27-bootstrap.sh`, its QEMU rehearsal
+  `mint27-bootstrap-qemu.sh`, their unit tests
+  (`testvm/test2/tests/test_mint27_bootstrap.py`). See "The rehearsal",
+  below. Written, not yet run: the bs1-all row `bs-mint27`.
+- Not run: a HoltTest, an fsmeta/judge comparison, and a BackShot1 run.
 
-Every fact below comes from reading the ISO's files without root. Nothing
-was installed or booted.
+Every fact in the sections up to "A bootstrap" comes from reading the ISO's
+files without root. The rehearsal (below) is the first install and boot.
 
 ## The ISO
 
@@ -314,9 +314,9 @@ The difference from Mint 22.3 (Ubiquity) is the layout:
 
 ## A bootstrap
 
-**Status: written, not rehearsed (2026-12-20).** Nothing in it has run on a
-disk. It was written from the installer's code, and only its pure functions
-are tested:
+**Status: rehearsed in QEMU, PASS (2026-12-20, run 2 on clementi; see "The
+rehearsal", below).** It was written from the installer's code; its pure
+functions have unit tests:
 - `testvm/realworld/mint27-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME`
   replays live-installer 2026.12.14.1's "Erase disk" with "Encrypt", steps
   1–13 above, in the installer's order. The live root is the ISO's squashfs
@@ -379,6 +379,31 @@ QEMU shows no battery and no portable chassis, so the laptop branch (the
 smaller-than-recommended size) is reached only on x13. The unit tests cover
 it.
 
+### The rehearsal (2026-12-20, clementi)
+
+- **Run 1: FAIL.** The replay stopped at step 13's initrd sha1sum write:
+  Mint 27's initramfs-tools 0.151ubuntu1 has no `/var/lib/initramfs-tools`,
+  so `sha1sum ... > /var/lib/initramfs-tools/KVER` fails. installer.py runs
+  it through `os.system()` and ignores the failure, so the bootstrap now
+  notes it and goes on (no mkdir), as the installer does. The run also
+  showed one failure to put the rescue stick's own swap back ("A dependency
+  job for dev-zram0.swap failed"). It is not explained and did not happen
+  again in run 2. `host_swaps_back` now logs the unit's status and the
+  journal's zram lines, and retries up to 3 times (still warn-only). Both
+  fixed in a3464062.
+- **Run 2: PASS.** Four boots, 62 checks ok: rescue 11, mint27 38,
+  mint27-drive 6, mint27-nodrive 7.
+  - swapfile 2800 MB (smaller than the 8 GiB RAM; no `62` drop-in, no
+    `resume_offset`).
+  - NVRAM entry `ubuntu` (assumption 2).
+  - bs1-adopt recorded family D. The drive boot unlocked with nothing typed
+    (UNLOCK=drive), and the first boot and the boot without the drive took
+    a typed passphrase (attended), as designed.
+- Shown in QEMU: assumptions 1, 2, 4 and 5. Still open: 3 (the x13 laptop
+  branch), 6, and 7 (the GPG signature is unchecked), and the openssh debs'
+  download path ("openssh-server's debs", above), which the rehearsal did
+  not show.
+
 **Without a bootstrap: the user's own install** (README "Asking for a run",
 option 3):
 1. Boot the ISO on the testbed.
@@ -395,25 +420,32 @@ That covers the BackShot1 run. It does not cover the gate's QEMU rehearsal.
 
 ## Unverified assumptions
 
-1. **live-installer's code is what runs.** Nothing was installed or booted.
-   The layout, the commands and the file texts above are read from the
-   code, not seen on a disk.
+1, 2, 4 and 5 were shown in the QEMU rehearsal (2026-12-20, "The
+rehearsal", above); 3, 6 and 7 are still open.
+
+1. **live-installer's code is what runs.** The layout, the commands and the
+   file texts above are read from the code. Shown in QEMU: the bootstrap's
+   replay of it installed a system that boots.
 2. **The NVRAM label is `ubuntu`.** grub-install lower-cases
    GRUB_DISTRIBUTOR for its bootloader id and uses that as the label.
+   Shown in QEMU: the entry is `ubuntu`.
 3. **The swap size on x13.** The laptop test (`/sys/class/power_supply`, DMI
    chassis) should say "laptop" there, so the installer would put
    `resume_offset` on the command line. The bootstrap then picks the smaller
-   size. Not seen.
+   size. Not seen (QEMU is no laptop); still open.
 4. **Hands-free unlock.** bs1-luks's family D keyscript works on
    live-installer's `cryptroot` crypttab line (`luks,discard,tries=3`) as
-   it did on Mint 22.3's. Not run.
+   it did on Mint 22.3's. Shown in QEMU: the drive boot unlocked with
+   nothing typed, the boot without the drive asked.
 5. **The `cryptdevice=` and second `root=` arguments are harmless.**
    initramfs-tools ignores `cryptdevice=`, and holt keeps both arguments
-   unchanged through the restore. Shown in the scenario only.
+   unchanged through the restore. Shown in QEMU for the boot (the
+   installed system boots with them); holt's restore of them is shown in
+   the scenario only.
 6. **Ubiquity and oem-config in the pool.** Assumed to be for OEM installs
-   only, and not a second desktop install path.
+   only, and not a second desktop install path. Still open.
 7. **The ISO's signature.** Only the sha256 against `sha256sum.txt` was
-   checked. `sha256sum.txt.gpg` was not verified.
+   checked. `sha256sum.txt.gpg` was not verified. Still open.
 
 ## Open points
 
@@ -429,8 +461,8 @@ That covers the BackShot1 run. It does not cover the gate's QEMU rehearsal.
   - Fixing it would change dump output for every OS, so it is only flagged
     here.
   - The scenario's test compares the value trimmed.
-- **The bootstrap's QEMU rehearsal** (above). The gate needs it. The
-  bootstrap is written but has never run.
-- **An adversarial review** of the `holt/src` change, a HoltTest guest or
-  run of a Mint 27 restore with an fsmeta/judge comparison, the user's
-  approval, and a BackShot1 run (row `bs-mint27`).
+- **Still open after the rehearsal:** assumptions 3, 6 and 7, and the
+  openssh debs' download path ("The rehearsal", above).
+- **For the gate:** a HoltTest guest or run of a Mint 27 restore with an
+  fsmeta/judge comparison, the user's approval, and a BackShot1 run (row
+  `bs-mint27`).

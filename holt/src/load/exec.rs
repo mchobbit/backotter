@@ -329,10 +329,13 @@ pub struct Events<'a> {
     /// A dry run under `BKO_HOLT_NO_COMMIT` (open question 5): the
     /// restore stage's archiver runs as `restore --dry-run` (`dry_archiver`).
     dry_archiver: bool,
-    /// Whether a writing run stops after the partition stage when a later
-    /// stage is to run (`restart_needed`, exit 6): the running system sees
-    /// a new table's partitions only once restarted (Haiku's default).
-    restart_after_partition: bool,
+    /// When this boot began, on a system that sees a new table's
+    /// partitions only once restarted (Haiku's: `restart_boot`), else None.
+    /// A committed partition stage writes it in its restart mark, and a
+    /// committed run's later stage stops for a restart while the mark
+    /// names this boot (`status::partitioned_this_boot`: `restart_needed`,
+    /// exit 6).
+    booted_at: Option<std::time::SystemTime>,
     stopping: bool,
     /// The run's lock, let go just before `end`, so a reader acting on
     /// `end` finds it gone.
@@ -347,7 +350,7 @@ impl<'a> Events<'a> {
             stop,
             signal: || "SIGTERM",
             dry_archiver: false,
-            restart_after_partition: restarts_after_partition(),
+            booted_at: restart_boot(),
             stopping: false,
             lock: None,
         }
@@ -360,7 +363,7 @@ impl<'a> Events<'a> {
             stop,
             signal: || "SIGTERM",
             dry_archiver: false,
-            restart_after_partition: restarts_after_partition(),
+            booted_at: restart_boot(),
             stopping: false,
             lock: None,
         }
@@ -382,12 +385,12 @@ impl<'a> Events<'a> {
         }
     }
 
-    /// The same, stopping after the partition stage when ON
-    /// (`restart_after_partition`; tests).
+    /// The same, on a system that restarts after partition whose boot
+    /// began at BOOT, or (None) on one that doesn't (`booted_at`; tests).
     #[must_use]
-    pub fn restart_after_partition(self, on: bool) -> Self {
+    pub fn booted_at(self, boot: Option<std::time::SystemTime>) -> Self {
         Events {
-            restart_after_partition: on,
+            booted_at: boot,
             ..self
         }
     }
@@ -431,20 +434,41 @@ impl<'a> Events<'a> {
     }
 }
 
-/// Whether this system sees a new partition table's partitions only once
-/// restarted: Haiku publishes them at boot (RT14: the format stage found
-/// no disk device for them).
-fn restarts_after_partition() -> bool {
-    crate::other::Family::current() == Some(crate::other::Family::Haiku)
+/// When this boot began, on a system that sees a new partition table's
+/// partitions only once restarted: Haiku publishes them at boot (RT14: the
+/// format stage found no disk device for them).  None elsewhere, and on
+/// Haiku should its clock not tell.
+fn restart_boot() -> Option<std::time::SystemTime> {
+    (crate::other::Family::current() == Some(crate::other::Family::Haiku))
+        .then(crate::sys::boot_time)
+        .flatten()
 }
 
-/// The text of the stop after the partition stage on a system that must
-/// restart first (`restart_needed`), NEXT the stage the run goes on from.
+/// The text of the stop for a restart after the partition stage
+/// (`restart_needed`), NEXT the stage the run would have gone on with.
 fn restart_text(next: Stage) -> String {
     format!(
         "this system sees the new partitions only once restarted: restart it, then run the same load again; it goes on from {}",
         next.name()
     )
+}
+
+/// What each of P's targets' partitions begin with now
+/// (`target::partition_heads`, by its partition record's lines), for the
+/// restart mark; a target that can't be read gets no line, so its record
+/// makes it no one's after the restart (`target::recorded_ours`).
+fn restart_heads(layout: &Layout, p: &plan::Planned, sys: &Sys) -> Vec<(String, String)> {
+    p.mapping
+        .pairs
+        .iter()
+        .filter_map(|(src, tgt)| {
+            let ss = layout.disk(src)?.sector_size;
+            let path = super::target::table_record(tgt);
+            let rec = p.mapping.records.iter().find(|(x, _)| *x == path)?;
+            let h = super::target::partition_heads(&rec.1, tgt, ss, sys)?;
+            Some((tgt.clone(), h))
+        })
+        .collect()
 }
 
 /// What runs one step under `run_core`: `run_cmd_json`, `run_cmd`, or a test's
@@ -1526,6 +1550,28 @@ fn run_core(
                 continue;
             }
         }
+        // Haiku sees a new table's partitions only after a restart (RT14):
+        // while the restart mark names this boot, no later stage of a
+        // committed run runs, whatever the run's shape (`--only format`
+        // after `--only partition`, a `--through` that skipped partition as
+        // done).  After the restart the same run goes on.
+        if let Some(boot) = ev.booted_at.filter(|_| opts.commit && s > Stage::Partition) {
+            if status::partitioned_this_boot(sys, boot) {
+                let text = restart_text(s);
+                log_line(&mut log, &format!("RESTART: {text}"));
+                out += &format!("# Restart needed: {text}\n");
+                err += &format!("bko-holt load: {text}\n");
+                ev.emit(
+                    jsonout::event("restart_needed")
+                        .set("stage", Stage::Partition.name())
+                        .set("next", s.name())
+                        .set("why", text.as_str())
+                        .build(),
+                );
+                ev.end(EXIT_RESTART, false, t0);
+                return (EXIT_RESTART, out, err);
+            }
+        }
         let marker = crate::other::restored_marker(&layout.v);
         // A dry run under --json goes through boot and close as it does the
         // other stages, printing what they would run (J11).
@@ -1602,6 +1648,26 @@ fn run_core(
         if matches!(s, Stage::Assemble | Stage::Format) {
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
         }
+        // Haiku (RT14): what's on the targets from here is format's, not
+        // as the partition stage left them (`status::format_began_marker`).
+        if s == Stage::Format && ev.booted_at.is_some() {
+            if let Err(e) = write_mark(sys, &status::format_began_marker(), &mark) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: format: {e}\n"));
+            }
+        }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
@@ -1646,8 +1712,30 @@ fn run_core(
                 keptwipe::emptied_marker(),
                 status::unfinished_marker(Stage::Assemble),
                 status::unfinished_marker(Stage::Format),
+                status::format_began_marker(),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
+            }
+            // Haiku (RT14): from here the table may be one this boot can't
+            // see; the mark says so before the stage writes anything.
+            if let Some(boot) = ev.booted_at {
+                let text = status::restart_mark_text(layout, &p.mapping, boot, &[]);
+                if let Err(e) = write_mark(sys, &status::restart_marker(), &text) {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, format!("bko-holt load: partition: {e}\n"));
+                }
             }
             if opts.json {
                 let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
@@ -1963,12 +2051,23 @@ fn run_core(
         }
         if s == Stage::Partition {
             // (And, for a kept header's container, that the disks are empty.)
-            let wrote = write_records(sys, &p.mapping.records).and_then(|()| {
-                if p.built.kept.is_empty() {
-                    return Ok(());
-                }
-                write_mark(sys, &keptwipe::emptied_marker(), &mark)
-            });
+            let wrote = write_records(sys, &p.mapping.records)
+                .and_then(|()| {
+                    if p.built.kept.is_empty() {
+                        return Ok(());
+                    }
+                    write_mark(sys, &keptwipe::emptied_marker(), &mark)
+                })
+                .and_then(|()| match ev.booted_at {
+                    // (Haiku: the restart mark again, with what the
+                    // partitions begin with, for after the restart.)
+                    Some(boot) => {
+                        let heads = restart_heads(layout, &p, sys);
+                        let text = status::restart_mark_text(layout, &p.mapping, boot, &heads);
+                        write_mark(sys, &status::restart_marker(), &text)
+                    }
+                    None => Ok(()),
+                });
             if let Err(e) = wrote {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
@@ -2153,27 +2252,6 @@ fn run_core(
                 .set("checked", true)
                 .build(),
         );
-        // Haiku sees the new table's partitions only after a restart (RT14):
-        // a writing run stops here, before a stage that needs them; after
-        // the restart the same run goes on (partition done, by its records).
-        let next = stages.iter().copied().skip_while(|x| *x != s).nth(1);
-        if let Some(next) = next.filter(|_| {
-            s == Stage::Partition && opts.commit && ev.restart_after_partition
-        }) {
-            let text = restart_text(next);
-            log_line(&mut log, &format!("RESTART: {text}"));
-            out += &format!("# Restart needed: {text}\n");
-            err += &format!("bko-holt load: {text}\n");
-            ev.emit(
-                jsonout::event("restart_needed")
-                    .set("stage", s.name())
-                    .set("next", next.name())
-                    .set("why", text.as_str())
-                    .build(),
-            );
-            ev.end(EXIT_RESTART, false, t0);
-            return (EXIT_RESTART, out, err);
-        }
     }
     for x in note_texts.iter().filter(|x| x.contains("WARNING")) {
         err += &format!("bko-holt load: {x}\n");
@@ -5855,12 +5933,19 @@ mod tests {
     }
 
     /// RT14 (haiku6): Haiku sees a new table's partitions only once
-    /// restarted, so a writing run whose stages go past partition stops
-    /// after it: `stage_done`, `restart_needed` (the next stage), `end`
-    /// with exit 6, and nothing of assemble's.  With partition the last
-    /// stage, in a dry run, and where no restart is needed, nothing stops.
+    /// restarted.  A committed partition stage writes the restart mark
+    /// (this boot, and what the partitions begin with), and while it names
+    /// this boot no later stage of a committed run runs, whatever the
+    /// run's shape: a `--through` stops after partition's `stage_done`
+    /// (`restart_needed`, `end` with exit 6, nothing of assemble's), and so
+    /// do a `--through` that skips partition as done and an `--only
+    /// assemble` (bko-rescue's Start again, Try again and Go on run so).
+    /// `--only partition` has no later stage and ends 0.  After a restart
+    /// (another boot), a dry run, and where no restart is needed, nothing
+    /// stops.
     #[test]
     fn haiku_stops_after_partition_for_a_restart() {
+        use std::time::{Duration, UNIX_EPOCH};
         let l = corpus_layout("debian13-zfs");
         let d = l.disk("vda").unwrap().clone();
         let (t, s) = blank_rescue("load-exec-restart", d.size_bytes / 512);
@@ -5874,11 +5959,13 @@ mod tests {
         }
         let ran: RefCell<Vec<String>> = RefCell::new(Vec::new());
         // (sfdisk's table as the reguid test writes it, for partition's
-        // read-back.)
+        // read-back; and at Haiku's raw node, for the restart mark's heads.)
         let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
             ran.borrow_mut().push(c.argv.join(" "));
             if c.argv.first().is_some_and(|p| p == "sfdisk") {
-                t.file("/dev/vdb", &mbr);
+                t.file("/dev/vdb", &mbr).file("/dev/disk/vdb/raw", &mbr);
+                let raw = std::fs::OpenOptions::new().write(true).open(t.p("/dev/disk/vdb/raw")).unwrap();
+                raw.set_len(d.size_bytes).unwrap();
                 for p in &d.parts {
                     let b = format!("/sys/block/vdb/vdb{}", p.number);
                     t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
@@ -5892,7 +5979,7 @@ mod tests {
             Ok(Vec::new())
         };
         let never = || false;
-        let go = |a: &[&str], stages: &[Stage], restart: bool| {
+        let go = |a: &[&str], stages: &[Stage], boot: Option<std::time::SystemTime>| {
             ran.borrow_mut().clear();
             let lines = RefCell::new(Vec::new());
             let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
@@ -5902,7 +5989,7 @@ mod tests {
                 &s,
                 stages,
                 &step,
-                &mut Events::to(&mut sink, &never).restart_after_partition(restart),
+                &mut Events::to(&mut sink, &never).booted_at(boot),
             );
             let evs: Vec<Value> = lines
                 .into_inner()
@@ -5911,40 +5998,65 @@ mod tests {
                 .collect();
             (code, evs, err)
         };
+        let b0 = Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+        let b1 = Some(UNIX_EPOCH + Duration::from_secs(1_800_000_600));
+        let restarted = |evs: &[Value], next: &str| {
+            let r = &of_kind(evs, "restart_needed");
+            assert_eq!(r.len(), 1, "{:?}", names(evs));
+            assert_eq!((r[0].get_str("stage"), r[0].get_str("next")), (Some("partition"), Some(next)));
+            assert!(r[0].get_str("why").unwrap().contains(&format!("restart it, then run the same load again; it goes on from {next}")));
+            let end = evs.last().unwrap();
+            assert_eq!((end.get_u64("exit"), end.get_bool("stopped")), (Some(6), Some(false)));
+            assert!(!of_kind(evs, "stage").iter().any(|e| e.get_str("stage") == Some(next)), "{:?}", names(evs));
+        };
         let through = ["--map", "vda=vdb", "--through", "assemble", "--commit", "--json"];
         let both = [Stage::Partition, Stage::Assemble];
-        let (code, evs, err) = go(&through, &both, true);
+        let (code, evs, err) = go(&through, &both, b0);
         assert_eq!(code, EXIT_RESTART, "{err}");
         assert_order(&evs);
         let n = names(&evs);
         assert_eq!(&n[n.len() - 3..], ["stage_done", "restart_needed", "end"], "{n:?}");
-        let r = &of_kind(&evs, "restart_needed")[0];
-        assert_eq!((r.get_str("stage"), r.get_str("next")), (Some("partition"), Some("assemble")));
-        assert!(r.get_str("why").unwrap().contains("restart it, then run the same load again; it goes on from assemble"));
-        let end = evs.last().unwrap();
-        assert_eq!((end.get_u64("exit"), end.get_bool("stopped")), (Some(6), Some(false)));
-        assert!(!of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{n:?}");
+        restarted(&evs, "assemble");
         assert!(!ran.borrow().iter().any(|c| c.starts_with("zpool")), "{:?}", ran.borrow());
         assert!(err.contains("bko-holt load: this system sees the new partitions only once restarted"), "{err}");
         assert!(std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap().contains("RESTART: this system sees"));
+        // The mark: the layout's, this boot, what vdb's partitions begin with.
+        let mark = std::fs::read_to_string(t.p(&status::restart_marker())).unwrap();
+        assert!(mark.starts_with("layout ") && mark.contains("\ntarget vda vdb\nboot 1800000000\nheads vdb "), "{mark}");
+        // The same run again, partition skipped as done: it stops before
+        // assemble all the same.
+        let (code, evs, _) = go(&through, &both, b0);
+        assert_eq!(code, EXIT_RESTART);
+        assert!(of_kind(&evs, "skip").iter().any(|e| e.get_str("stage") == Some("partition")), "{:?}", names(&evs));
+        restarted(&evs, "assemble");
+        // `--only assemble` in the same boot: the same.
+        let only_asm = ["--map", "vda=vdb", "--only", "assemble", "--commit", "--json"];
+        let (code, evs, _) = go(&only_asm, &[Stage::Assemble], b0);
+        assert_eq!(code, EXIT_RESTART);
+        restarted(&evs, "assemble");
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // After the restart (another boot): assemble runs.
+        let (code, evs, err) = go(&only_asm, &[Stage::Assemble], b1);
+        assert!(of_kind(&evs, "restart_needed").is_empty(), "{code} {err}");
+        assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{:?}", names(&evs));
         // The partition stage alone: nothing after it to stop before.
         let only = ["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit", "--json"];
-        let (code, evs, err) = go(&only, &[Stage::Partition], true);
+        let (code, evs, err) = go(&only, &[Stage::Partition], b0);
         assert_eq!(code, EXIT_OK, "{err}");
         assert!(of_kind(&evs, "restart_needed").is_empty());
         // A dry run writes nothing: nothing to restart for.
         let dry = ["--map", "vda=vdb", "--through", "assemble", "--erase", "/dev/vdb", "--json"];
-        let (code, evs, err) = go(&dry, &both, true);
+        let (code, evs, err) = go(&dry, &both, b0);
         assert_eq!(code, EXIT_OK, "{err}");
         assert!(of_kind(&evs, "restart_needed").is_empty());
         assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")));
         // Linux and the BSDs (no restart needed): assemble runs after
         // partition, as before.
         let again = ["--map", "vda=vdb", "--through", "assemble", "--erase", "/dev/vdb", "--commit", "--json"];
-        let (_, evs, _) = go(&again, &both, false);
+        let (_, evs, _) = go(&again, &both, None);
         assert!(of_kind(&evs, "restart_needed").is_empty());
         assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{:?}", names(&evs));
-        assert_eq!(restarts_after_partition(), cfg!(target_os = "haiku"));
+        assert_eq!(restart_boot().is_some(), cfg!(target_os = "haiku"));
     }
 
     /// A stop asked for while a step runs: that step ends, then stopping,

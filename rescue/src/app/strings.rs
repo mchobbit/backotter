@@ -1494,7 +1494,12 @@ pub const STICK_IN: &str = "Remove the stick first, or the computer may start fr
 // ---- 10c. Restart to go on (Haiku: new partitions are seen only at boot) ----
 pub const SCR_RESTART: &str = "Restart";
 pub const RESTART_TITLE: &str = "Restart to go on";
-pub const RESTART_TEXT: &str = "The disks are partitioned.  Haiku sees new partitions only after a restart, so the restore stops here for now: nothing has failed.\n\nLeave the stick in and press Restart.  bko-rescue starts again from the stick: choose this machine, the same backup and the same disks, and it offers Go on, which carries on from Make filesystems.";
+pub const RESTART_TEXT: &str = "The disks are partitioned.  Haiku sees new partitions only after a restart, so the restore stops here for now: nothing has failed.\n\nLeave the stick in and press Restart.  bko-rescue starts again from the stick: choose this machine, the same backup and the same disks, and it offers Go on";
+/// The end of `RESTART_TEXT`: the stage Go on carries on from, LABEL its
+/// plain words (bko-holt's `restart_needed`'s `next`).
+pub fn restart_goes_on(label: &str) -> String {
+    format!(", which carries on from {label}.")
+}
 pub const RESTART_KEYS: &str = "Tab: buttons | Enter: press | s: shell";
 pub const OFF_FAILED_TITLE: &str = "That didn't work";
 pub fn off_failed(what: &str, why: &str) -> String {

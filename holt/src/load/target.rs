@@ -1167,7 +1167,11 @@ pub fn partition_done(d: &Disk, t: &TargetDisk) -> bool {
 /// kernel name): the table it wrote, or, for a source disk with no table,
 /// the wipe its content goes on.  `RUN_DIR` is the rescue system's tmpfs: a
 /// reboot forgets the record along with the session's mounts, imports and
-/// activations, so a record always speaks of what this session did.
+/// activations, so a record always speaks of what this session did.  Not
+/// on Haiku, whose `RUN_DIR` is on the boot volume (/var is the boot
+/// volume's): there records last across boots, as the restart between
+/// partition and format needs (RT14), until a partition stage onto the
+/// disk writes it anew; `recorded_ours` says what they count for there.
 pub fn table_record(tgt: &str) -> String {
     format!("{RUN_DIR}/partitioned/{tgt}")
 }
@@ -1695,6 +1699,22 @@ fn holds_on(
     }) || std::iter::once(&t.b)
         .chain(t.parts.iter())
         .any(|b| devno(&b.devno))
+        || (fam == Some(crate::other::Family::Haiku) && haiku_node_of(&t.b.name, &m.source))
+}
+
+/// Whether SPEC is a /dev/disk node of Haiku disk DISK (`haiku::name_of`'s
+/// name): its raw device, or any node in its directory (a partition's,
+/// whatever its index: a logical one's 0_1 or 1_0, or after a gap in the
+/// table), as df names a mount's device.  The scan names partitions by the
+/// table's numbers (`haiku::part_name`), which Haiku's own indices need not
+/// follow, so the disk's directory, not the partition's name, tells it.
+fn haiku_node_of(disk: &str, spec: &str) -> bool {
+    let dir = crate::other::haiku::dir_of(disk);
+    spec.strip_prefix(dir.as_str())
+        .and_then(|r| r.strip_prefix('/'))
+        .is_some_and(|r| {
+            !r.is_empty() && !r.contains('/') && (r == "raw" || r.split('_').all(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())))
+        })
 }
 
 /// The disk scanned here that the mount M is on, when none of TARGETS (the
@@ -1854,9 +1874,16 @@ fn repo_mount(
 fn real_path(sys: &Sys, path: &str) -> Option<String> {
     let mut head = path.trim_end_matches('/').to_string();
     let mut tail: Vec<String> = Vec::new();
+    // (The root canonicalized too: a test's under a link, macOS's /var.)
+    let root = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
     loop {
         if let Ok(c) = std::fs::canonicalize(sys.p(if head.is_empty() { "/" } else { &head })) {
-            let rel = c.strip_prefix(sys.root()).ok()?.to_string_lossy().into_owned();
+            let rel = c
+                .strip_prefix(&root)
+                .or_else(|_| c.strip_prefix(sys.root()))
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
             let mut out = format!("/{}", rel.trim_start_matches('/'));
             for t in tail.iter().rev() {
                 if !out.ends_with('/') {
@@ -2491,14 +2518,27 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
     out
 }
 
-/// Whether T counts as an earlier stage's of this layout by this session's
-/// partition record on FAM (None: Linux), not by the layout's identifiers:
-/// on Haiku only, where a table carries none (its MBRs' disk signature is
-/// 0, which `TargetDisk::is_ours` takes for no identity), so after the
-/// restart Haiku needs between partition and format (RT14) Go on's stages
-/// were refused as "not blank" without --erase.  The record must say load
-/// wrote D's table on T, and T must carry that table (`partition_done`).
-/// Elsewhere false: refusals there are as before.
+/// Whether T counts as an earlier stage's of this layout by load's own
+/// records on FAM (None: Linux), not by the layout's identifiers: on Haiku
+/// only, where a table carries none (its MBRs' disk signature is 0, which
+/// `TargetDisk::is_ours` takes for no identity), so after the restart
+/// Haiku needs between partition and format (RT14) Go on's stages were
+/// refused as "not blank" without --erase.  Haiku's scan gives a disk no
+/// serial or WWID, so a partition record names T by its node and size
+/// alone, and the source's own disk (or a clone of it) carries exactly
+/// the layout's table: a restart that brought another disk of that size
+/// up under T's node would make it pass for T.  So the record must say
+/// load wrote D's table on T, T must carry that table (`partition_done`),
+/// and T must still be the disk the partition stage left: the latest
+/// partition stage's restart mark (`status::restart_marker`, this layout's,
+/// D on T) gives what its partitions began with at the stage's end, and
+/// they begin with that now (`partition_heads`); or a format stage of this
+/// layout onto T has begun since (`status::format_began_marker`), after
+/// which what's there is format's.  Haiku's `RUN_DIR` is on the boot
+/// volume, so these last across boots; a partition stage that runs writes
+/// the restart mark and the records anew and removes format.began, so
+/// only the latest partition stage's speak.  Elsewhere false: refusals
+/// there are as before.
 fn recorded_ours(
     fam: Option<crate::other::Family>,
     layout: &Layout,
@@ -2506,10 +2546,56 @@ fn recorded_ours(
     t: &TargetDisk,
     sys: &Sys,
 ) -> bool {
-    fam == Some(crate::other::Family::Haiku)
-        && d.table.is_some()
-        && partition_done(d, t)
-        && load_wrote(layout, d, t, sys)
+    if fam != Some(crate::other::Family::Haiku)
+        || d.table.is_none()
+        || !partition_done(d, t)
+        || !load_wrote(layout, d, t, sys)
+    {
+        return false;
+    }
+    if super::status::format_began_on(layout, &d.name, &t.b.name, sys) {
+        return true;
+    }
+    let Some(want) = super::status::recorded_heads(layout, &d.name, &t.b.name, sys) else {
+        return false;
+    };
+    sys.read(&table_record(&t.b.name))
+        .and_then(|r| partition_heads(&r, &t.b.name, d.sector_size, sys))
+        .is_some_and(|h| h == want)
+}
+
+/// How much of each partition `partition_heads` reads: a BFS's superblock
+/// and the first of its log and bitmap, a FAT's boot sector and tables.
+const HEAD_BYTES: u64 = 64 << 10;
+
+/// What target TGT's partitions begin with (Haiku, RT14): the SHA-256 of
+/// the first `HEAD_BYTES` of each partition its partition record RECORD
+/// names (`partition N START SECTORS`, in sectors of SS bytes), read from
+/// its raw node (`haiku::dir_of`), each after its number.  Haiku's
+/// partition stage writes the table and nothing in the partitions, so
+/// until format runs these are what they were at the stage's end; another
+/// disk of the size under TGT's node gives other bytes unless it is a
+/// copy of this one.  None when it can't be read whole.
+pub(crate) fn partition_heads(record: &str, tgt: &str, ss: u64, sys: &Sys) -> Option<String> {
+    use crate::bytes::ByteSource;
+    let dev = sys.open_dev(&format!("{}/raw", crate::other::haiku::dir_of(tgt)))?;
+    let ss = ss.max(1);
+    let mut all = Vec::new();
+    for l in record.lines() {
+        let mut w = l.split_whitespace();
+        let (Some("partition"), Some(n), Some(start), Some(sectors)) =
+            (w.next(), w.next(), w.next(), w.next())
+        else {
+            continue;
+        };
+        let (start, sectors): (u64, u64) = (start.parse().ok()?, sectors.parse().ok()?);
+        let from = start.checked_mul(ss)?;
+        let len = sectors.checked_mul(ss)?.min(HEAD_BYTES);
+        let b = dev.read_exact_at(from, usize::try_from(len).ok()?)?;
+        all.extend(format!("partition {n}\n").bytes());
+        all.extend(b);
+    }
+    Some(crate::bytes::sha256_hex(&all))
 }
 
 /// OWN: load's own is on T (`loads_own`), from an earlier stage of this
@@ -4138,9 +4224,14 @@ mod tests {
     /// a target can't be told the layout's by its table (`is_ours`), and
     /// after the restart between partition and format Go on's plan said
     /// "the target isn't blank (a partition table); give --erase".  On
-    /// Haiku this session's partition record makes it ours, while it
-    /// carries the table the record names; with no record, on another
-    /// system, or with another table on it, it is refused as before.
+    /// Haiku load's partition record makes it ours while it carries the
+    /// table the record names and is still the disk the partition stage
+    /// left: its partitions begin as the restart mark says (another disk
+    /// of the size under the name, the source's own with its data, isn't
+    /// ours: the review of 602cbef6), or a format stage onto it has begun
+    /// since.  With no record, no restart mark or another layout's, on
+    /// another system, or with another table on it, it is refused as
+    /// before.
     #[test]
     fn haiku_a_table_this_session_wrote_is_ours_by_its_record() {
         use crate::load::codes::ProblemCode as C;
@@ -4159,6 +4250,9 @@ mod tests {
             }
             mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
             t.file("/dev/vdb", &mbr);
+            // (Haiku's raw node, the disk's size, for the heads.)
+            t.file("/dev/disk/vdb/raw", &mbr);
+            std::fs::OpenOptions::new().write(true).open(t.p("/dev/disk/vdb/raw")).unwrap().set_len(d.size_bytes).unwrap();
             for p in &d.parts {
                 let b = format!("/sys/block/vdb/vdb{}", p.number);
                 t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
@@ -4186,10 +4280,43 @@ mod tests {
         assert!(!codes(true).contains(&C::NotBlank), "{:?}", codes(true));
         // No record yet: not ours, on Haiku too.
         assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
-        // The record the partition stage writes.
+        // The record the partition stage writes: not enough alone.
         let m = map(&l, &o, &sy, &s);
         let (path, rec) = m.records.iter().find(|(p, _)| p.ends_with("/vdb")).unwrap();
         t.file(path, rec.as_str());
+        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s), "no restart mark");
+        // The restart mark the stage ends with: what the partitions began
+        // with then, as now.
+        let heads = partition_heads(rec, "vdb", d.sector_size, &s).unwrap();
+        let boot = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let mark = |l: &Layout, h: &str| crate::load::status::restart_mark_text(l, &m, boot, &[("vdb".to_string(), h.to_string())]);
+        t.file(&crate::load::status::restart_marker(), mark(&l, &heads));
+        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
+        // Another disk of the size under vdb, with the same table and
+        // something in a partition (the source's own, its data): not ours.
+        let p1 = d.parts[0].start_lba * d.sector_size;
+        let raw = t.p("/dev/disk/vdb/raw");
+        let patch = |b: &[u8]| {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&raw).unwrap();
+            f.seek(SeekFrom::Start(p1 + 1024)).unwrap();
+            f.write_all(b).unwrap();
+        };
+        patch(b"BFS1 the old system's");
+        assert_ne!(partition_heads(rec, "vdb", d.sector_size, &s).as_deref(), Some(heads.as_str()));
+        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
+        // Once a format stage onto it began, what's there is format's.
+        t.file(&crate::load::status::format_began_marker(), crate::load::status::restore_mark_text(&l, &m));
+        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
+        std::fs::remove_file(t.p(&crate::load::status::format_began_marker())).unwrap();
+        patch(&[0u8; 21]);
+        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
+        // The mark another layout's (an earlier restore's): not ours.
+        assert!(text.contains(r#""hostname": "deb13""#));
+        let other = Layout::from_json(crate::json::parse(&text.replacen(r#""hostname": "deb13""#, r#""hostname": "other""#, 1)).unwrap()).unwrap();
+        t.file(&crate::load::status::restart_marker(), mark(&other, &heads));
+        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
+        t.file(&crate::load::status::restart_marker(), mark(&l, &heads));
         assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
         // Linux and the BSDs: refusals as before.
         assert!(!recorded_ours(None, &l, d, tg, &s));
@@ -4271,6 +4398,30 @@ mod tests {
         let sy = with_repo("/dev/disk/scsi/2/1/0/raw");
         assert_eq!(code(Some(Haiku), &sy, "scsi_2_1_0"), Some(R::BackupDrive));
         assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), None);
+        // A logical partition's node (1_0, 0_1) and one after an empty
+        // slot (2, the table's partition 4 with 2 and 3 empty): the scan
+        // names partitions by the table's numbers, which Haiku's indices
+        // needn't follow, so the disk's directory tells it (the review of
+        // 602cbef6).  Linux's reading as before.
+        for dev in ["/dev/disk/scsi/2/3/0/1_0", "/dev/disk/scsi/2/3/0/0_1", "/dev/disk/scsi/2/3/0/2"] {
+            let sy = with_repo(dev);
+            assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), Some(R::BackupDrive), "{dev}");
+            assert_eq!(code(Some(Haiku), &sy, "scsi_2_1_0"), None, "{dev}");
+            assert_eq!(code(Some(Haiku), &sy, "virtual_virtio_block_0"), None, "{dev}");
+            assert_eq!(code(None, &sy, "scsi_2_3_0"), None, "{dev}");
+        }
+        assert!(haiku_node_of("virtual_virtio_block_0", "/dev/disk/virtual/virtio_block/0/raw"));
+        assert!(haiku_node_of("virtual_virtio_block_0", "/dev/disk/virtual/virtio_block/0/3"));
+        for (disk, spec) in [
+            ("scsi_2_3", "/dev/disk/scsi/2/3/0/0"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/01/0"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/0"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/0/"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/0/0_"),
+            ("virtual_virtio_block_0", "/dev/disk/virtual/virtio_block/0/x"),
+        ] {
+            assert!(!haiku_node_of(disk, spec), "{disk} {spec}");
+        }
         // A repository on the stick's /boot (where the scan says / is) is
         // no other disk's.
         let o2 = opts(&["--repo", "/boot/home/repo"]);

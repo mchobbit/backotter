@@ -118,15 +118,19 @@ pub fn dir_of(name: &str) -> String {
     format!("/dev/disk/{path}")
 }
 
-/// The name the report and load's scan give a /dev/disk node: a whole
-/// disk's raw device (/dev/disk/scsi/2/3/0/raw) or its directory is the
-/// disk's name (`name_of`: `scsi_2_3_0`); a partition's node
-/// (/dev/disk/scsi/2/3/0/0, Haiku's numbering from 0; a logical one's
-/// /dev/disk/scsi/2/3/0/0_1) the disk's name with its index after it
-/// (`part_name`: `scsi_2_3_0_0`), as df names a mount's device; under
-/// /dev/disk/virtual the same (`virtual_virtio_block_0_0`).  None for a
-/// path outside /dev/disk, for /dev/disk itself, and for one with an empty,
-/// `.` or `..` component.
+/// A name for a /dev/disk node, as the report and load's scan name disks:
+/// a whole disk's raw device (/dev/disk/scsi/2/3/0/raw) or its directory
+/// is the disk's name (`name_of`: `scsi_2_3_0`); any other node its path's
+/// components joined (/dev/disk/scsi/2/3/0/0, as df names a mount's
+/// device: `scsi_2_3_0_0`; under /dev/disk/virtual the same,
+/// `virtual_virtio_block_0_0`).  For a partition that is the scan's name
+/// (`part_name`: the table's number less one) only where Haiku's index of
+/// it is that, as for primary partitions with no empty slot before them;
+/// a logical one's node (0_1, 1_0) or one after a gap names no partition
+/// the scan has, so load tells the disk a mount is on by its directory
+/// (`load::target`'s `haiku_node_of`), not by this name.  None for a path
+/// outside /dev/disk, for /dev/disk itself, and for one with an empty, `.`
+/// or `..` component.
 pub fn dev_name(spec: &str) -> Option<String> {
     let rest = spec.strip_prefix("/dev/disk/")?.trim_end_matches('/');
     let rest = rest.strip_suffix("/raw").unwrap_or(rest);
@@ -159,10 +163,15 @@ pub fn parse_df(text: &str) -> Vec<(String, String, String)> {
 /// `parse_df`, a mount point longer than df's column (17 characters) read
 /// too: df follows it with a line of the column's padding before its
 /// type's line (haiku6's /boot/system/cache/tmp/bko-repo, RT14 rt17a), so
-/// blank lines are skipped.  load's scan reads mounts so (the backup's
-/// disk); the report keeps `parse_df`'s reading for now, as a change there
-/// would change the layout a backup records (restore fidelity: the user's
-/// call).
+/// blank lines are skipped.  load's scan reads mounts so, for every
+/// stage: every mount point past 17 characters, which it missed before, is
+/// seen now, the backup's (its disk is refused) and load's own under
+/// --target past /mnt/bko-target itself (/mnt/bko-target/boot/efi), so
+/// the targets' `mounted`, the scan's `in_use` (never for what's under
+/// --target) and status's, close's and the refusals' reading of mounts
+/// take them in; nothing it writes changes.  The report keeps
+/// `parse_df`'s reading for now, as a change there would change the
+/// layout a backup records (restore fidelity: the user's call).
 pub fn parse_df_wrapped(text: &str) -> Vec<(String, String, String)> {
     parse_df_lines(
         text.lines()

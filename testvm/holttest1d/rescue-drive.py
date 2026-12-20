@@ -546,11 +546,25 @@ class Flow:
         self.focus_to(lambda f: f[0].strip("<> ") == "OK", keys=("Tab",), most=8, what="OK")
         d.keys("Enter")
 
+    def go_on_review(self, text):
+        """After the restart, Review is Go on's: nothing erased, nothing partitioned again
+        (a resume that wiped the disks again would still end in Done)."""
+        if not self.resumed:
+            return
+        flat = " ".join(text.split())
+        if "Nothing is erased: the restore goes on from" not in flat or "ERASED" in flat:
+            raise Stop("Review after the restart isn't Go on's (nothing erased): %s" % text[-1500:])
+        m = re.search(r'goes on from "([^"]+)"', flat)
+        if m and m.group(1) == "Make partitions":
+            raise Stop("Review after the restart goes on from Make partitions: %s" % text[-1500:])
+        self.log("review: Go on's, from %s" % (m.group(1) if m else "?"))
+
     def review_full(self):
         d = self.d
         # (Its title first: the rows under it are read once the redraw has ended.)
         d.quiet(0.5, 5)
         self.step("review")
+        self.go_on_review(d.screen.text())
         rows = [r for r in d.screen.text().split("\n") if "no serial: type " in r]
         typed = [re.sub(r"[│|]", "", r.split("no serial: type ", 1)[1]).strip() for r in rows]
         if len(typed) != len(self.map):
@@ -655,6 +669,7 @@ class Flow:
         m = d.mark()
         d.type("o", line=True)
         review = PLAIN_REVIEW
+        seen = ""  # (Review's text, its confirmations' questions and all.)
         while True:
             i = wait_any(d, ["Passphrase: ", "or b to go back: ", review, "Problem:", RESUME_TITLE], 600, since=m)
             text = d.text[m:].decode(errors="replace").replace("\r", "")
@@ -681,6 +696,7 @@ class Flow:
                 continue
             if i == 1:
                 self.step("review")
+                seen += text
                 want = re.search(r"type its size and name, (.+?), or b to go back: ", text)
                 if not want:
                     raise Stop("plain: a disk's confirmation that isn't by size and name: %r" % text[-400:])
@@ -688,10 +704,12 @@ class Flow:
                 d.type(want.group(1), line=True)
                 continue
             if i == 2:
+                seen += text
                 break
             raise Stop("a problem before Review: %s" % text[-800:])
         if self.resume and not self.resumed:
             raise Stop("--resume: no Resume offer (%s) before Review" % RESUME_TITLE)
+        self.go_on_review(seen)
         self.step("review confirmed")
         m = d.mark()
         d.type("r", line=True)

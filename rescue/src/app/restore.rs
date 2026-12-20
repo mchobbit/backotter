@@ -1156,7 +1156,7 @@ impl App {
         match self.restore.as_ref().and_then(|r| r.end.clone()) {
             Some(End::Done) if self.opts.dry_run => self.dry_done(ui),
             Some(End::Done) => self.done(ui),
-            Some(End::Restart { .. }) => self.restart_to_go_on(ui),
+            Some(End::Restart { next }) => self.restart_to_go_on(ui, &next),
             Some(e) => self.failure(ui, e),
             None => Go::Stay,
         }
@@ -1283,17 +1283,22 @@ impl App {
 
     /// 10c. Restart to go on (RT14): the run stopped after partitioning,
     /// as bko-holt does on Haiku, which sees new partitions only at boot.
-    /// Nothing failed: the stages so far, what to do, and Restart (the
-    /// stick stays in: it starts bko-rescue again, whose Resume offers Go
-    /// on), Shell and Power off.  The session's secrets are wiped first:
-    /// its files are on the boot volume, kept across the restart.
-    fn restart_to_go_on(&mut self, ui: &mut dyn Ui) -> Go {
+    /// Nothing failed: the stages so far, what to do, the stage Go on
+    /// carries on from (NEXT, bko-holt's), and Restart (the stick stays
+    /// in: it starts bko-rescue again, whose Resume offers Go on), Shell
+    /// and Power off.  The session's secrets are wiped and forgotten
+    /// first, as at any end: on Haiku they are in RAM (`session_base`), so
+    /// the restart would lose them anyway, and Go on asks for what it
+    /// still needs.  (bko-holt's own files in its `RUN_DIR`, its partition
+    /// records and marks, are on the boot volume and last.)
+    fn restart_to_go_on(&mut self, ui: &mut dyn Ui, next: &str) -> Go {
         let full = ui.full_screen();
         let r = self.restore.as_ref().expect("a restore ended");
         let assemble = self.assemble();
         let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
         text.push('\n');
         text.push_str(s::RESTART_TEXT);
+        text.push_str(&s::restart_goes_on(&label(next, &assemble)));
         let mut m = Message::new(Chrome::ours(s::SCR_RESTART, s::RESTART_TITLE), Clean::text(&text, cap::PROBLEM * 2));
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
         m.chrome.keys = Some(o(s::RESTART_KEYS));
@@ -1317,8 +1322,8 @@ impl App {
         }
     }
 
-    /// The session's secret files wiped and forgotten (before a restart
-    /// that keeps its files: Haiku's run dirs are on the boot volume).
+    /// The session's secret files wiped and forgotten, before a restart
+    /// or a power off from Restart to go on.
     fn forget_secrets(&mut self) {
         sys::wipe_secrets(&self.session.dir);
         self.secrets_wiped = true;

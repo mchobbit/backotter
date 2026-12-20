@@ -120,6 +120,22 @@ class Flows(unittest.TestCase):
             self.run_flow("full", "vt220", resume=True)
         self.assertIn("no Resume offer", str(e.exception))
 
+    def test_after_the_restart_review_must_be_go_ons(self):
+        # --resume: Review after the restart must be Go on's (nothing erased, not from Make
+        # partitions); a resumed pass that would erase or partition again stops (the review
+        # of 602cbef6).  Before Resume nothing is asked of it.
+        logs = []
+        f = types.SimpleNamespace(resumed=True, log=logs.append)
+        ok = 'Nothing is erased: the restore goes on from "Make filesystems".  Type the last six'
+        rd.Flow.go_on_review(f, "Review\n" + ok)
+        self.assertEqual(logs, ["review: Go on's, from Make filesystems"])
+        for bad in ("These disks will be ERASED, then filled from the backup.",
+                    'Nothing is erased: the restore goes on from "Make partitions".',
+                    ok + "\n  1. vdb   12.9 GB   ERASED"):
+            with self.subTest(bad=bad), self.assertRaises(rd.Stop):
+                rd.Flow.go_on_review(f, bad)
+        rd.Flow.go_on_review(types.SimpleNamespace(resumed=False, log=logs.append), "will be ERASED")
+
     def test_the_backup_disk_must_be_said_refused(self):
         # app-rec-restore's Disks says nothing of a vdz: --backup-disk vdz stops at Disks.
         with self.assertRaises(rd.Stop) as e:

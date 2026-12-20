@@ -3560,7 +3560,9 @@ fn a_restart_after_partitioning_offers_restart_and_go_on() {
     assert!(text.contains("< Restart >") && text.contains("< Power off >"), "{text}");
     let flat = ui.flat("Restart to go on", 0);
     assert!(flat.contains("Haiku sees new partitions only after a restart") && flat.contains("nothing has failed"), "{flat}");
-    assert!(flat.contains("Leave the stick in and press Restart.") && flat.contains("it offers Go on, which carries on from Make filesystems."), "{flat}");
+    // (The stage bko-holt's restart_needed names as next, assemble here,
+    // in its plain words: no fixed Make filesystems.)
+    assert!(flat.contains("Leave the stick in and press Restart.") && flat.contains("it offers Go on, which carries on from Set up RAID and encryption."), "{flat}");
     let seen = t.seen.borrow();
     assert_eq!(seen.started.len(), 1, "{:#?}", seen.started);
     assert!(seen.started[0].0.contains(" --through close ") && seen.started[0].0.ends_with(" --commit"), "{}", seen.started[0].0);
@@ -4086,6 +4088,34 @@ fn go_on_runs_each_stage_and_ticks_what_status_says_is_done() {
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish") && !done.contains("[ ]"), "{done}");
 }
 
+
+/// RT14 (Haiku), the review of 602cbef6: Go on's runs are `--only STAGE`,
+/// and in the boot that partitioned bko-holt refuses the first of them for
+/// a restart (its restart mark: restart_needed, exit 6), as it does a
+/// `--through` after partition.  Restart to go on, not a Failure, naming
+/// the stage bko-holt gives; nothing else runs.  After the restart Go on
+/// is app-rec-goon's (`go_on_runs_each_stage_and_ticks_what_status_says_is_done`).
+#[test]
+fn go_on_before_the_restart_haiku_needs_offers_restart() {
+    let mut t = restore_t("app-rec-goon-restart", false);
+    let pass = b"for md1".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, B(B_RESTART)],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    let titles = ui.titles();
+    assert!(titles.iter().any(|x| x == "Restart to go on") && !titles.iter().any(|x| x.contains("stopped")), "{titles:?}");
+    let flat = ui.flat("Restart to go on", 0);
+    assert!(flat.contains("it offers Go on, which carries on from Set up RAID and encryption."), "{flat}");
+    let seen = t.seen.borrow();
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    assert!(runs[0].contains(" --only assemble ") && !runs[0].contains("--erase"), "{}", runs[0]);
+    assert_eq!(seen.offs, ["reboot"]);
+}
 
 #[test]
 fn go_on_after_a_reboot_opens_first() {

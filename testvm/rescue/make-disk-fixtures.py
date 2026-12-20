@@ -120,6 +120,8 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      Done, nothing run
   app-rec-goon       app-rec-debian13 gone on with: each stage from status's
                      next (assemble) to close alone, to Done
+  app-rec-goon-restart app-rec-goon in Haiku's boot that partitioned (RT14):
+                     Go on's first run stops for a restart (exit 6)
   app-rec-reboot     app-rec-debian13 after a reboot mid-copy (RT10o): Go on
                      runs status's resume.stages, open (built) then mount to
                      close, each alone; Review's plan's erase_required passed
@@ -813,6 +815,29 @@ def goon():
     open(os.path.join(SC, scen, "README"), "w").write(
         "Built by ../../make-disk-fixtures.py: app-rec-debian13's recorded documents, and Go on's\n"
         "runs, each recorded stage from assemble to close alone, to Done.\n")
+
+
+def goon_restart():
+    """app-rec-goon on Haiku in the boot that partitioned (RT14, the review
+    of 602cbef6): Go on's first run, --only assemble, is refused by
+    bko-holt's restart mark (restart_needed, end 6, exit 6) as a --through
+    run after partition is, so Restart to go on comes, naming assemble.
+    After the restart, Go on is app-rec-goon's own."""
+    scen = "app-rec-goon-restart"
+    fresh(scen)
+    src = os.path.join(SC, "app-rec-goon")
+    for c in sorted(os.listdir(src)):
+        # (Up to Review's plan: nothing runs after the stop.)
+        if os.path.isdir(os.path.join(src, c)) and c < "20":
+            copy_call("app-rec-goon", c, scen, c)
+    why = "this system sees the new partitions only once restarted: restart it, then run the same load again; it goes on from assemble"
+    ev = [start_of(["assemble"]), {"event": "restart_needed", "stage": "partition", "next": "assemble", "why": why}, end(6, secs=0.2)]
+    write(scen, "21-assemble", load("only-assemble", KEY, MAPS, 0, commit=True), exit=6,
+          events=stream(ev, "Built: Go on's first run in the boot that partitioned: bko-holt's stop for a restart (Haiku's, RT14), end 6."),
+          stderr="bko-holt load: %s\n" % why)
+    open(os.path.join(SC, scen, "README"), "w").write(
+        "Built by ../../make-disk-fixtures.py: app-rec-goon on Haiku before the restart (RT14): Go on's\n"
+        "first run (--only assemble) stops for a restart (restart_needed, end 6, exit 6).\n")
 
 
 def open_cmds():
@@ -1840,6 +1865,7 @@ if __name__ == "__main__":
     nonext_done()
     unmounted()
     goon()
+    goon_restart()
     reboot()
     closed()
     fit_feature()

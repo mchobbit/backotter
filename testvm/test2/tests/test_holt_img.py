@@ -230,8 +230,9 @@ class Driver(unittest.TestCase):
         self.assertIn("return 1", ready)
         calls = re.findall(r"^.*\brescuer_ready \$\(\(.*$", ht, re.M)
         # (the fifth: the rescuer's reboot after the rebuild, RT10o c69a7240; the sixth:
-        # HT_VARIANT=rescue's reboot into this copy's launcher, RT14)
-        self.assertEqual(len(calls), 6)
+        # HT_VARIANT=rescue's reboot into this copy's launcher, RT14; the seventh: the
+        # restart bko-rescue asks for after partitioning on Haiku, RT14 602cbef6)
+        self.assertEqual(len(calls), 7)
         for c in calls:
             self.assertRegex(c, r"rescuer_ready \$\(\([^)]*\)\) \|\| \{ harness .*\$RR_WHY|if ! rescuer_ready ", c)
         # ht_end: a run cut short says so in a FAIL line, counted in its RESULT's.

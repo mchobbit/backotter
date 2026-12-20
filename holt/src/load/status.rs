@@ -178,6 +178,106 @@ pub(crate) fn partition_unfinished_on(
         })
 }
 
+/// Haiku's restart mark (RT14): Haiku publishes a new table's partitions
+/// only at boot, so a stage after partition can't run in the boot the
+/// table was written in.  A committed partition stage on such a system
+/// writes it as it begins and again at its end: `restore_mark_text`, a
+/// `boot SECS` line (when this boot began, `crate::sys::boot_time`), and
+/// at the end a `heads TGT SHA` line for each target (`target::
+/// partition_heads`: what its partitions begin with, which only format
+/// changes).  Any later stage of a committed run is refused while it
+/// names this boot (`partitioned_this_boot`: exit 6, `restart_needed`),
+/// whatever the run's shape (`--only`, `--through` with partition
+/// skipped).  After the restart the heads tie the partition record to the
+/// disk it was written on (`target::recorded_ours`).  Haiku's `RUN_DIR` is
+/// on the boot volume, so the mark lasts across boots; a partition stage
+/// that runs writes it anew, so only the latest partition stage's speaks.
+pub fn restart_marker() -> String {
+    format!("{RUN_DIR}/partitioned.boot")
+}
+
+/// Written with `restore_mark_text` as a committed format stage begins on
+/// a system that restarts after partition (Haiku, `restart_marker`): from
+/// then on the targets hold what format made, not what the partition stage
+/// left, so their heads no longer match the restart mark's.  A partition
+/// stage that runs removes it.
+pub fn format_began_marker() -> String {
+    format!("{RUN_DIR}/format.began")
+}
+
+/// How far apart two readings of one boot's start may be: each is the
+/// clock now less the time since boot, read a moment apart.  Between two
+/// boots they are at least the first boot's whole uptime apart (its
+/// partition stage included), far more than this.
+const SAME_BOOT_SECS: u64 = 5;
+
+/// BOOT in whole seconds since the epoch (0 before it).
+fn boot_secs(boot: std::time::SystemTime) -> u64 {
+    boot.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The restart mark's text (`restart_marker`): `restore_mark_text`, the
+/// boot BOOT, and HEADS, (target, `target::partition_heads`) each.
+pub(crate) fn restart_mark_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    boot: std::time::SystemTime,
+    heads: &[(String, String)],
+) -> String {
+    let mut s = restore_mark_text(layout, mapping);
+    s += &format!("boot {}\n", boot_secs(boot));
+    for (t, h) in heads {
+        s += &format!("heads {t} {h}\n");
+    }
+    s
+}
+
+/// Whether the restart mark says a partition stage ran in the boot that
+/// began at BOOT: its `boot` line within `SAME_BOOT_SECS` of it.  Any
+/// layout's: a table written in this boot is unseen until a restart,
+/// whichever restore wrote it.
+pub fn partitioned_this_boot(sys: &Sys, boot: std::time::SystemTime) -> bool {
+    let now = boot_secs(boot);
+    sys.read(&restart_marker()).is_some_and(|t| {
+        t.lines()
+            .filter_map(|l| l.strip_prefix("boot "))
+            .filter_map(|n| n.trim().parse::<u64>().ok())
+            .any(|b| b.abs_diff(now) <= SAME_BOOT_SECS)
+    })
+}
+
+/// The `heads` the restart mark gives target TGT, when the mark is
+/// LAYOUT's and names source disk SRC on TGT.
+pub(crate) fn recorded_heads(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
+    let text = sys.read(&restart_marker())?;
+    if !names_pair(&text, layout, src, tgt) {
+        return None;
+    }
+    let want = format!("heads {tgt} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(want.as_str()).map(|h| h.trim().to_string()))
+}
+
+/// Whether format.began is LAYOUT's and names source disk SRC on TGT.
+pub(crate) fn format_began_on(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> bool {
+    sys.read(&format_began_marker())
+        .is_some_and(|t| names_pair(&t, layout, src, tgt))
+}
+
+/// Whether a mark's TEXT (`restore_mark_text` first) is LAYOUT's and has
+/// SRC's target line naming TGT.
+fn names_pair(text: &str, layout: &Layout, src: &str, tgt: &str) -> bool {
+    let head = format!(
+        "layout {} {}",
+        layout.hostname(),
+        layout.str_at(&["generated"]).unwrap_or("-")
+    );
+    let pair = format!("target {src} {tgt}");
+    let mut l = text.lines();
+    l.next() == Some(head.as_str()) && l.any(|x| x == pair)
+}
+
 /// The copy's complete mark: see `restore_started_marker`.
 pub fn restore_done_marker() -> String {
     format!("{RUN_DIR}/restore.done")

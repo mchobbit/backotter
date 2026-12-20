@@ -1,0 +1,5 @@
+# Built: Go on's first run in the boot that partitioned: bko-holt's stop for a restart (Haiku's, RT14), end 6.
+delay 0.01
+{"event":"start","format":"bko-holt-events","schema":1,"version":"0.2.6","generated":"2026-11-24T22:01:04Z","pid":6393,"commit":true,"dry_run":false,"stages":["assemble"],"stage_commands":{"assemble":9},"plan_sha256":"d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1","log":"/run/bko-holt/log/load.log","layout":{"hostname":"debian13-stack","generated":"2026-11-24T21:58:37Z"}}
+{"event":"restart_needed","stage":"partition","next":"assemble","why":"this system sees the new partitions only once restarted: restart it, then run the same load again; it goes on from assemble"}
+{"event":"end","exit":6,"stopped":false,"secs":0.2}

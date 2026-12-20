@@ -1908,16 +1908,32 @@ EOF
         else
             say "note: bko-rescue stopped after partitioning for a restart (Restart to go on, Haiku); its Restart pressed, the run goes on after the restart"
             restarted=", Restart to go on after partitioning, then Resume's Go on after the restart"
+            local rn_before=("${RN[@]}")
             sleep 20
             vm_wait "$rkey" "$R/logs/rescuer-serial.log"; wrc=$?
             ((wrc == 0)) || { bad "the restart bko-rescue asked for after partitioning ($(wait_why $wrc); logs/rescuer-serial.log)"; vm_down "$rkey"; return; }
             rescuer_ready $((n + 2 + IMG)) || { harness "the restart bko-rescue asked for (its disks: $RR_WHY)"; vm_down "$rkey"; return; }
+            # (The second pass reuses --map and --backup-disk as worked out before the restart:
+            # the disks must have come up under the same names, or it would drive the wrong ones.)
+            [[ "${RN[*]}" == "${rn_before[*]}" ]] ||
+                { harness "the restart bko-rescue asked for: the disks' names changed (${rn_before[*]} before, ${RN[*]} after), so the driver's --map and --backup-disk are stale"; vm_down "$rkey"; return; }
             img_setup || { harness "the restart bko-rescue asked for (the repository's disk: $(tail -n 1 "$R/logs/rescuer-img-setup.log"))"; vm_down "$rkey"; return; }
             # (And bko-holt's partition records, which Go on's plan reads: they must have lasted.)
-            sshk "$rkey" "$RHOLT load $RH/layout.json ${smap[*]} --only status; ls -la /var/run/bko-holt /var/run/bko-holt/partitioned; head -n 20 /var/run/bko-holt/partitioned/*" > "$R/logs/rescue-status-restarted.txt" 2>&1
+            sshk "$rkey" "$RHOLT load $RH/layout.json ${smap[*]} --only status; ls -la /var/run/bko-holt /var/run/bko-holt/partitioned; head -n 20 /var/run/bko-holt/partitioned/* /var/run/bko-holt/partitioned.boot" > "$R/logs/rescue-status-restarted.txt" 2>&1
+            # (bko-holt's log so far: the resumed pass must not partition or erase again.)
+            local logn; logn=$(sshk "$rkey" "wc -l < /var/run/bko-holt/log/load.log" 2>/dev/null | tr -dc 0-9)
             timeout 4500 python3 -B "$HERE/rescue-drive.py" "${drive[@]}" --out "$R/logs/rescue" --resume > "$R/logs/rescue-drive.log" 2>&1
             rc=$?
             ((rc == 3)) && rc=1
+            if [[ -z $logn ]]; then
+                harness "bko-holt's log couldn't be read before the resumed pass: whether it partitioned again isn't known"
+            elif sshk "$rkey" "tail -n +$((logn + 1)) /var/run/bko-holt/log/load.log" > "$R/logs/rescue-load-resumed.log" 2>&1; then
+                if grep -Eq '==== stage partition$| write-table |dd if=/dev/zero ' "$R/logs/rescue-load-resumed.log"; then
+                    bad "the resumed restore after the restart partitioned or erased again (logs/rescue-load-resumed.log)"; rc=1
+                fi
+            else
+                harness "bko-holt's log couldn't be read after the resumed pass (logs/rescue-load-resumed.log)"
+            fi
         fi
     fi
     why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \

@@ -456,7 +456,13 @@ try:
     text = open(os.path.join(d, "theme.txt"), encoding="utf-8").read()
 except OSError as e:
     sys.exit(f"make-img: no theme.txt: {e}")
-names = re.findall(r'"([^"]*\.png)"', text)
+# GRUB's theme parser takes a value quoted or bare ("file = logo.png"): both count.
+# Comment lines go first, and quoted strings before the bare match, so that neither
+# a comment nor the words inside a string ("text = \"see: a.png\"") names a file
+# (a file name has no white space).
+text = re.sub(r'(?m)^[ \t]*#.*$', '', text)
+names = re.findall(r'"([^"\s]*\.png)"', text)
+names += re.findall(r'[=:][ \t]*([^\s"{};]+\.png)(?=[\s};]|$)', re.sub(r'"[^"]*"', '""', text))
 if not names:
     sys.exit("make-img: theme.txt names no PNG")
 want, bad = set(), []
@@ -528,7 +534,7 @@ stock_firmware=$(awk '
 # their stick copy's EFI partition grub.cfg, as $bko_entry is).
 entry() {
     local payload='set gfxpayload=keep'
-    case $4 in
+    case ${4-} in
         screen) [[ " $3 " != *" console="* && " $3 " != *" nomodeset "* ]] ||
                     die "entry $2: a screen entry with console= or nomodeset: $3" ;;
         text)   [[ " $3 " == *" console="* || " $3 " == *" nomodeset "* ]] ||

@@ -1297,6 +1297,23 @@ class GrubThemeCheck(unittest.TestCase):
         os.remove(os.path.join(d, "theme.txt"))
         self.assertIn("no theme.txt", self.check(d).stderr)
 
+    def test_bare_names_comments_and_strings(self):
+        """A bare value ("file = x.png", "desktop-image: x.png") names a PNG too; a
+        comment line or the words inside a quoted string don't."""
+        for line in ("+ image { file = gone.png }", "desktop-image: gone.png"):
+            d = self.copy()
+            with open(os.path.join(d, "theme.txt"), "a") as f:
+                f.write(line + "\n")
+            r = self.check(d)
+            self.assertNotEqual(r.returncode, 0, line)
+            self.assertIn("gone.png", r.stderr)
+        d = self.copy()
+        with open(os.path.join(d, "theme.txt"), "a") as f:
+            f.write('# file = "gone.png"\n  # desktop-image: gone.png\n'
+                    '+ label { text = "see: gone.png" }\n')
+        r = self.check(d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 @unittest.skipUnless(sys.platform.startswith("linux") and bash_major() >= 4 and all(
     tool(c) for c in ("xorriso", "mksquashfs", "cpio", "unmkinitramfs", "mkfs.vfat", "mtype", "blkid")),

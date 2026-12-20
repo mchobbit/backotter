@@ -745,6 +745,53 @@ What to expect, not yet seen:
 
 Remove the `vms/linuxlite82` link when done.
 
+## The fsmeta/judge comparison of CRYPT_SWAPS_VIEW (2026-12-20)
+
+Asked for by the user, 2026-12-20. HoltTest1 on Chopin, guest `linuxlite82`
+(built by make-linuxlite.sh, "HoltTest guest" above; its build check passed:
+`/` and the swap on LUKS1 containers of their own, the swap in use, the
+initrd's cryptroot/crypttab with both). OLD is bko-holt from 66adafc2 (the
+commit before e34247ed; sha256 a2bd9bc9...), NEW from d31d60db (7c61a8b7...,
+the same bytes as g3's second restore used). `--reserve 14 4`; peaks 12.7 and
+12.8 GiB.
+
+| | OLD `ll1-old` | NEW `ll1-new` |
+|---|---|---|
+| fsmeta | 0 differences (376 from the boot stage) | 0 differences (375 from the boot stage) |
+| health | FAIL: the swap's LUKS not open, no swap | ok |
+| judge | 42 of 693 fields | 2 of 693 fields |
+| cryptsetup prompts on the restored boot's serial | 1 (root only) | 2 (root and swap), as the source's |
+| RESULT | FAIL (2) | FAIL (1) |
+
+- OLD's 40 extra judge fields are all the swap: its container not open
+  (`dm_devices.1`, the partition's holder), so no swap and fstab's swap line
+  resolving to nothing. That is g3's first restore again. NEW has none.
+- The one boot-stage excuse NEW no longer needs is `tmp`'s times (NEW puts
+  them back after unpacking the images there); `var/tmp` stays, as before.
+- **Both** runs have the same 2 fields: `keyslots_active` 2 -> 1 on both
+  containers. It is not from this change (OLD has it too); see "The key
+  file's key slot" below. It is what fails NEW's judge.
+
+Records: `chopin:/bkoscratch/holttest1d/ll1-{old,new}/linuxlite82/`
+(`report.txt`, `logs/fsmeta-compare.txt`, `logs/fsjudge.txt`,
+`logs/judge.txt`, `dumps/`); ledger rows chopin-20261220T075827Z-83c44a90
+(old) and chopin-20261220T080942Z-f7ac7e66 (new). Awaiting the user's
+approval.
+
+### The key file's key slot (found 2026-12-20; not fixed)
+
+Calamares's luksbootkeyfile adds `/crypto_keyfile.bin` to each volume
+(slot 1; "luksbootkeyfile" above), and the source has two slots on each.
+crypttab's key field is `none` and the initramfs's cryptroot doesn't name the
+key file, so nothing on the system uses it at boot. A restore makes each
+container with the passphrase only: one slot. The file
+`/crypto_keyfile.bin` is restored, but it no longer opens either volume.
+g3's restored system shows the same (`cryptsetup luksDump`: slot 0 only on
+sda2 and sda3), which BackShot1's verify doesn't check. Boot is unaffected.
+Putting the slot back (luksAddKey of the restored key file, as load does
+where crypttab names the key file) would change restore output: it needs
+the user's say-so and its own comparison.
+
 ## Real run (the testbed the user names; g3's steps)
 
 **Not run yet.** The user asked on 2026-12-19: "Run BackShot1 on g3 for

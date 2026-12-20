@@ -692,7 +692,8 @@ restore's files could land in the wrong dataset.
 Where the pool's bootfs is another dataset that the backup has no files
 for (no source of its own: its key wasn't loaded, ZFSBootMenu hides it,
 it was mounted elsewhere at dump time, an older dump), load makes the
-booted root the bootfs, with a note, and the dump warns. A bootfs that has
+booted root the bootfs, with a note, and a Linux dump warns (a FreeBSD
+dump doesn't; its inactive BEs never have a source). A bootfs that has
 its own source stays the bootfs. `TrueNAS`'s pool keeps its refusal.
 
 ## Test2 registration

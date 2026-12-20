@@ -13710,6 +13710,42 @@ fn a_be_mounted_elsewhere_at_dump_is_not_mounted_at_the_root() {
     }
 }
 
+/// zfs-1's descendants: a child of a BE that isn't the booted root, here
+/// one mounted elsewhere at dump time (no source), whose mountpoint (/var,
+/// canmount=on) is the booted root's child's too, is made but not mounted
+/// (mounted, it would cover the booted one's /var and take its files),
+/// with a note; the booted root's own child is mounted.
+#[test]
+fn a_child_of_a_be_that_isnt_booted_is_not_mounted() {
+    let other = "zroot/ROOT/void-6.18";
+    let (mounted, _, b) = void_zbm_roots("void-zbm", &|v| {
+        dataset_mut(v, other).put("mounted", "yes");
+        no_source_for(v, other);
+        add_dataset(
+            v,
+            "zroot/home",
+            r#"{"name": "zroot/ROOT/void/var", "mountpoint": "/var", "canmount": "on", "mounted": "yes"}"#,
+            "{}",
+        );
+        add_dataset(
+            v,
+            "zroot/home",
+            r#"{"name": "zroot/ROOT/void-6.18/var", "mountpoint": "/var", "canmount": "on", "mounted": "no"}"#,
+            "{}",
+        );
+    });
+    assert_eq!(mounted, ["zroot/ROOT/void", "zroot/ROOT/void/var"]);
+    making(&b, "zroot/ROOT/void-6.18/var");
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(&format!(
+            "ZFS: {other}/var (mountpoint /var) isn't mounted for the restore: {other} isn't the booted root (zroot/ROOT/void)"
+        ))),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
 /// The neighbours zfs-1's fix must not move: a bootfs BE that has its own
 /// backup source stays the bootfs, restored where the backup mounted it
 /// (not at `/`), with no note; void-zbm as dumped mounts the booted root

@@ -3409,6 +3409,35 @@ mod tests {
         assert_eq!(std::fs::metadata(&file).unwrap().ino(), ino);
     }
 
+    /// A key step runs with `BKO_HOLT` set to this bko-holt (the test
+    /// binary here), so its `"${BKO_HOLT:-bko-holt}" key-path` finds it on
+    /// PATH or not, in text mode (`run_cmd`) and under --json
+    /// (`run_cmd_json`); a step that isn't a key step gets the
+    /// environment as it is.
+    #[test]
+    fn a_key_step_is_given_bko_holt() {
+        let t = crate::testutil::Tree::new("load-exec-bko-holt-env");
+        let out = t.p("/env");
+        let script = format!("printf %s \"${{BKO_HOLT-unset}}\" > {}", out.display());
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let never = || false;
+        let read = || std::fs::read_to_string(&out).unwrap();
+        let key = Cmd::new(&["sh", "-c", &script]).key_step();
+        let mut plain = Cmd::new(&["sh", "-c", &script]);
+        plain.env.push(("BKO_HOLT".into(), "untouched".into()));
+        assert_eq!(run_cmd(&key, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), exe);
+        assert_eq!(run_cmd(&plain, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), "untouched");
+        let at = At {
+            stage: Stage::Boot,
+            n: 1,
+            part: None,
+        };
+        assert!(run_cmd_json(&key, &mut None, &Sys::host(), &mut Events::none(&never), &at).is_ok());
+        assert_eq!(read(), exe);
+    }
+
     /// A command that `warns` gives back its stderr's warning lines when it
     /// succeeds; one that doesn't gives back nothing; a failure ends with
     /// its stderr's last lines.

@@ -2729,7 +2729,9 @@ leads to in the source's tree, every link followed as a chroot at the
 root would follow it (an absolute link from the root, a relative one from
 its directory, `..` at the root staying there; the running system's /, or
 --sysroot's, /etc read through its overlay as `Sys` reads it); for a
-dangling link, the path that isn't there; null for a loop (more than 40
+dangling link, the path that isn't there; for one that passes through
+/dev, /proc, /sys or /run, the first path below one of them (`false`
+beside it), the rest left unfollowed; null for a loop (more than 40
 links).  `key_file_regular`: whether that is a regular file.  Both are
 absent when no link is on the path (every dump so far), and in a dump made
 before they existed: load then plans as before.  load refuses at plan time
@@ -2737,7 +2739,7 @@ before they existed: load then plans as before.  load refuses at plan time
 the link and where it leads) a link that leads under /dev, /proc, /sys or
 /run, a dangling one, a loop and one to something other than a regular
 file, unless `--key-file NAME=FILE` covers the container (then a note,
-and its `unlock` is `key_file_elsewhere`).  Whatever the dump says, the
+no boot step of that key file, and its `unlock` is `key_file_elsewhere`).  Whatever the dump says, the
 boot stage resolves the key file again in the restored tree
 (`bko-holt key-path`): the backup is taken apart from the dump.
 `key_file_resolved` is redacted as `key_file` is.

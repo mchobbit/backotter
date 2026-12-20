@@ -1852,14 +1852,19 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   run again once the tree is put right; its text says to start again from
   the format stage with `--key-file NAME=FILE` otherwise, since a
   `--key-file` given to the boot stage alone can't add a keyslot to a
-  container the temporary key made.  Where another keyslot stays
-  (`--key-file`'s, or a recorded key file crypttab doesn't name), it warns
-  and adds none.  The dump records where a crypttab key file behind a
+  container the temporary key made.  With `--key-file` the step fails the
+  same way, as a missing key file always failed it: the format stage may
+  have made the container with the temporary key, which the wipe after
+  the key steps would otherwise leave as its only keyslot.  A recorded
+  key file crypttab doesn't name warns and adds none (another keyslot
+  opens it; with `--key-file`, once `--key-file`'s key is shown to open
+  the container).  The dump records where a crypttab key file behind a
   link leads (`key_file_resolved`, `key_file_regular`, holt-json.md "A
   crypttab key file behind a link"): one leading under /dev, /proc, /sys
-  or /run, dangling, a loop or not a regular file is refused at plan time
-  as one on another device is (`key_file_unrestorable`; with `--key-file`
-  a note).  docs/design/crypttab-key-link.md.
+  or /run (or through them), dangling, a loop or not a regular file is
+  refused at plan time as one on another device is
+  (`key_file_unrestorable`; with `--key-file` a note, and no boot step of
+  it).  docs/design/crypttab-key-link.md.
 - Volumes OpenRC's dmcrypt opens (`/etc/conf.d/dmcrypt`, the dump's
   `storage.dmcrypt`) and ugrd's containers (`config.toml`'s
   `[cryptsetup.NAME]`, `boot.initramfs.ugrd`) are crypttab's when

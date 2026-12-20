@@ -47,21 +47,38 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     key step `BKO_HOLT=current_exe`, so the plan text (and `plan_sha256`,
     the goldens) names no machine's path. HoltTest1's /mnt/share/bko-holt
     isn't on PATH. Typed by hand, the bko-holt on PATH runs.
-- **Where the temporary key would be removed next** (crypttab's key file,
-  GRUB's cryptodisk, a hook file the dump didn't record):
-  - A refusal fails the step before any keyslot is added (`keylink::or_fail`).
+- **Crypttab's key file and a hook file the dump didn't record**, with or
+  without `--key-file` (`keylink::or_fail`):
+  - A refusal fails the step before any keyslot is added or removed, as a
+    missing key file always failed it (cryptsetup's `--test-passphrase`
+    on it).
   - The temporary key's removal never runs, nor the wipe of RUN_DIR/keys,
-    so the temporary key still opens the container and the boot stage can
-    run again.
-  - The failure text says what to do next: start again from the format stage with
-    `--key-file NAME=FILE`. The boot-stage `--key-file` branch runs
-    `luksAddKey --key-file=GIVEN`, which works only on a container made
-    with that key.
-- **Where another keyslot stays** (`--key-file`'s; a recorded key file
-  crypttab doesn't name, whose `--expect KEY` stands in for the old guard):
-  a refusal prints a `warning:` and adds no keyslot (`keylink::or_warn`).
-  The step `warns`, so the terminal sees it. The recorded key file's old
-  warning is now shown on the terminal too.
+    so the temporary key (if the container was made with one) still opens
+    it and the boot stage can run again.
+  - The failure text says what still opens the container and what to do
+    next (`keylink::Kept`). Made with a temporary key: start again from
+    the format stage with `--key-file NAME=FILE`; the boot-stage
+    `--key-file` branch runs `luksAddKey --key-file=GIVEN`, which works
+    only on a container made with that key. GRUB's cryptodisk and the
+    hook's file: the temporary key while the run has it, else the
+    passphrase asked for beside it (a retry after a reboot). With
+    `--key-file`: put the key file right in the restored tree and run the
+    boot stage again, or start again from the format stage.
+  - With `--key-file` the step must not only warn: the format stage may
+    have made the container with the temporary key (no `--key-file`
+    there), and then the wipe after the key steps would leave no keyslot
+    anyone has. Nothing else checks that `--key-file`'s key opens the
+    container before the wipe.
+  - A `key-path` call that fails other than by refusing (exit 127: no
+    bko-holt on PATH and `BKO_HOLT` unset, the plan run by hand) says that,
+    with its exit status, not that the key file is unreadable.
+- **A recorded key file crypttab doesn't name** (its `--expect KEY` stands
+  in for the old guard): a refusal prints a `warning:` and adds no keyslot
+  (`keylink::or_warn`); the new passphrase's keyslot stays. The step
+  `warns`, so the terminal sees it; the old warning reached only load.log.
+  With `--key-file`, the step first checks that `--key-file`'s key opens
+  the container (`luks_key_test`), and fails, nothing changed, when it
+  doesn't, for the same reason as above.
 - **Dump**: for a crypttab key file that passes `restorable_key_file` and
   has a link on its path, the entry records:
   - `key_file_resolved`: where the link leads, read through `Sys`'s
@@ -75,7 +92,20 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     one, a loop, or one to anything other than a regular file is
     `key_file_unrestorable` (`needs_key_file_link`). Its `unlock` is
     `key_file_elsewhere`, and no temporary key is made.
-  - With `--key-file` it is a note instead.
+  - With `--key-file` it is a note instead, and the boot stage has no step
+    for that key file (`--key-file`'s keyslot opens it). Nor does crypttab's
+    `key-slot=N` keep keyslot N free for it: `--key-file`'s key goes there.
+  - A link that passes through /dev, /proc, /sys or /run on its way
+    (`/etc/keys/k -> /run/x`, where `/run/x -> /root/k` on the dump's
+    system) is refused too: the dump stops at the first path below one of
+    them and records it (`key_file_resolved: /run/x`, `key_file_regular:
+    false`), never reading the dump system's /run, which the restored
+    boot's won't have.
+  - The dump reads the path one part at a time through `Sys::readlink`,
+    so on a dump whose /etc is read through an overlay (ABRoot), a
+    directory link in the upper layer is the last part of one question and
+    is seen and followed from its place in /etc, not passed through unseen
+    (a test: `dump_records_links_through_the_etc_overlay`).
   - The boot stage resolves the key file every time, whatever the dump
     recorded, because the backup is taken apart from the dump.
 
@@ -89,6 +119,11 @@ Of the corpus' golden plans, four changed, each in exactly its key step's
 line (plan.txt, and plan.json's argv and text): chimera-uefi,
 debian13-hostile, gentoo-systemd and pearos2611. Their `arch` field stays
 x86_64 (bless ran on an arm64 host, and its `arch` was put back by hand).
+The review round after it (`or_fail`'s text per case, `keylink::Kept`, and
+its separate message for a `key-path` that could not run) changed the same
+four lines again, and nothing else; the goldens were rewritten by a script
+that rebuilt each step's refusal text and checked against
+`golden_plans`. No corpus plan has a `--key-file` key step.
 The scenarios' expected key-step text was updated the same way
 (luks_keys, linuxlite, sparky, peppermint, dmcrypt, debian14, the keyslot
 cost test).
@@ -117,6 +152,15 @@ cost test).
 - **FreeBSD GELI**: `geli_boot` (holt/src/other/geli.rs) runs
   `geli setkey -K T/KEY` with no link check, so an absolute link keys the
   rescue system's file.
+- **mkinitcpio's encrypt hook key file** (`FILES=`, pearOS'
+  /crypto_keyfile.bin) **and recorded key files** (`content.key_files`,
+  holt/src/lukskeys.rs) get no dump-side link record: `keylink::of` runs
+  only for `storage.crypttab` entries. A bad link in the hook's file is
+  found only at boot, after the container was made with a temporary key,
+  and recovery means starting again from the format stage with
+  `--key-file`. A recorded key file's link is refused at boot by
+  `--expect` and only warns (another keyslot opens it). Recording the
+  hook file's link would let the plan refuse it first.
 - **OpenRC dmcrypt and ugrd** entries reach `restored_key_files` as crypttab
   lines and are resolved at boot like crypttab's own. Their dump records
   (`key_present`, follow links) don't record the link, so a bad one is

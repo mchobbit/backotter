@@ -901,17 +901,23 @@ fn in_sh(script: &str) -> String {
 }
 
 /// A boot key step's start, inside its `sh -c '...'`, for crypttab's key
-/// file K of NAME on UNDER (crate::keylink::or_fail): K resolved in the
-/// restored tree into `$k`, else the step fails.
+/// file K of NAME on UNDER (crate::keylink::or_fail), made with a
+/// temporary key the step after it removes: K resolved in the restored
+/// tree into `$k`, else the step fails.
 fn key_or_fail(k: &str, name: &str, under: &str) -> String {
-    in_sh(&crate::keylink::or_fail("/mnt/bko-target", k, name, under, ""))
+    key_or_fail_kept(k, name, under, crate::keylink::Kept::Temp)
+}
+
+/// `key_or_fail`, KEPT saying what still opens UNDER on a refusal.
+fn key_or_fail_kept(k: &str, name: &str, under: &str, kept: crate::keylink::Kept<'_>) -> String {
+    in_sh(&crate::keylink::or_fail("/mnt/bko-target", k, name, under, kept, ""))
 }
 
 /// A boot key step's start and end around its body, inside its `sh -c
-/// '...'`, for a key file K whose keyslot can be left out
-/// (crate::keylink::or_warn) with WARNING.
-fn key_or_warn(k: &str, expect: bool, warning: &str) -> (String, String) {
-    let s = in_sh(&crate::keylink::or_warn("/mnt/bko-target", k, expect, warning, "@BODY@"));
+/// '...'`, for NAME's recorded key file K whose keyslot can be left out
+/// (crate::keylink::or_warn) with WARNING, after GUARD.
+fn key_or_warn(k: &str, name: &str, guard: &str, warning: &str) -> (String, String) {
+    let s = in_sh(&crate::keylink::or_warn("/mnt/bko-target", k, name, true, guard, warning, "@BODY@"));
     let (a, b) = s.split_once("@BODY@").unwrap();
     (a.to_string(), b.to_string())
 }

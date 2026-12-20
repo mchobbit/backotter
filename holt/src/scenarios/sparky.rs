@@ -234,7 +234,7 @@ const INSTALL: &str = "chroot /mnt/bko-target grub-install --target=x86_64-efi -
 /// EFI/debian stays as restored: nothing names it.
 fn boot_steps(bt: &str, loader: &str) {
     let tmp = format!("{RUN_DIR}/keys/{}", open_as());
-    let kf = super::key_or_fail("/crypto_keyfile.bin", &open_as(), "/dev/vdb2");
+    let kf = super::key_or_fail_kept("/crypto_keyfile.bin", &open_as(), "/dev/vdb2", crate::keylink::Kept::TempOr("the passphrase GRUB asks for"));
     let add = bt
         .find(&format!("sh -c '{kf}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb2 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb2 \"$k\"; else cryptsetup luksAddKey /dev/vdb2 \"$k\"; fi || exit ;; "))
         .expect(bt);

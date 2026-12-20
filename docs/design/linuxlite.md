@@ -818,14 +818,14 @@ file's slot.  A restored `/crypto_keyfile.bin` that isn't a plain file
 now gives a `warning:` in the boot stage and no slot, and the stage goes
 on (it failed before).
 
-**Other systems' restore output changes too (not approved yet).**  The
+**Other systems' restore output changes too (pearOS approved 2026-12-20; MocaccinoOS at its merge).**  The
 change isn't Linux Lite's alone: any source whose crypttab gives a
 container no key while `/crypto_keyfile.bin` (or the encrypt hook's file)
 opens it gets the slot back.  pearOS (docs/design/pearos.md: slots now
 the source's, 7/0/1, instead of the key file in slot 2) and MocaccinoOS
 are the known ones.  pearOS's comparison ran 2026-12-20 (pearos.md: both
 PASS, judge 0 differences; NEW puts the key file in slot 1 at the
-source's cost). MocaccinoOS's support is on os/mocaccino, not here, and
+source's cost); the user approved it 2026-12-20. MocaccinoOS's support is on os/mocaccino, not here, and
 its own bko-holt already restores the slot by another path
 (mocaccino.md, "Correction (2026-12-20)"); the two changes conflict, so
 its comparison belongs to the merge that combines them.
@@ -848,8 +848,8 @@ prompt wasn't met.
 The six extra fields are NEW's `key_files` records, equal on both sides.
 Records: `chopin:/bkoscratch/holttest1d/ll2-new/linuxlite82/`; ledger row
 chopin-20261220T111011Z-9fbcb1c2. **Approved by the user 2026-12-20**
-(Linux Lite's restore output only; pearOS and MocaccinoOS are not covered by
-this run).
+(Linux Lite's restore output only; pearOS was compared and approved
+separately, above; MocaccinoOS isn't covered).
 
 ## Real run (the testbed the user names; g3's steps)
 

@@ -573,7 +573,7 @@ attended, as with Manjaro.
   mkinitcpio and grub-install (docs/design/layload.md, "Keys follow the
   original system"). Dumps made before it have no field and restore as
   before.
-- **bko-holt, os/linuxlite (2026-12-20; not approved for pearOS yet):**
+- **bko-holt, os/linuxlite (2026-12-20; approved for pearOS 2026-12-20):**
   Linux Lite's key-slot fix (docs/design/linuxlite.md, "The key file's
   key slot") changes pearOS's restore output too.  A dump from that
   bko-holt also tries `/crypto_keyfile.bin` read-only and records it in
@@ -597,8 +597,8 @@ attended, as with Manjaro.
   6472690 and the key file with `--key-slot=1
   --pbkdf-force-iterations=6432980`, the source's. ht1.sh gives load
   `--key-file`, so the new luksAddKey prompt wasn't met. Records:
-  `chopin:/bkoscratch/holttest1d/pr1-{old,new}/pearos2611/`. Awaiting the
-  user's approval.
+  `chopin:/bkoscratch/holttest1d/pr1-{old,new}/pearos2611/`. **Approved
+  by the user 2026-12-20.**
 - **bs1-luks / bs1-common:** nothing is needed for family A. Hands-free
   would need a GRUB `cryptomount -k` family for mkinitcpio (see above).
 - **testvm/janitor-rules.tsv:** the rehearsal's WORK_DIRs and the NVMe image

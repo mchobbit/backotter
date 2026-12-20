@@ -16,7 +16,10 @@ BackOtter-themed Plymouth splash on Plymouth's built-in two-step plugin, plus a
 themed GRUB menu. A quiet kernel line and a large console font come with it.
 Work is on branch `plymouth` (worktree `~/git/backotter-plymouth`, cut from main
 a2ac113f), at the user's request; the main machine merges it when the user says.
-Nothing is built. Linux image only (`backotter-live-linux-*.img`, from
+Built so far (2026-12-20, not yet in any image): PL1a, PL1b, PL2, PL3 (the
+amd64 slim `slim-20261220` and the arm64 slim `slim-20261220-arm64`, both in
+`/bkoscratch/imgbuild/plymouth/`), PL4 (with the layer `layer-20261220`) and
+PL6. Linux image only (`backotter-live-linux-*.img`, from
 `stick/make-img.sh`): amd64 first, arm64 as far as the facts below allow. The
 other six platforms keep their own loaders and consoles.
 

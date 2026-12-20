@@ -679,6 +679,55 @@ are left out: their files are in the physical root already.
   check-boot NAME` must say so.  Each check adds a line to the restore's
   `BOOTS`.  Nothing on the laptop is written for this but by GRUB itself.
 
+### openKylin 3.0 SP1: ostree without rpm-ostree
+
+openKylin (os-release `ID=openkylin` with `/run/ostree-booted`;
+docs/design/openkylin.md, docs/design/openkylin-custom.md) is an ostree
+system with none of Fedora's tools: no rpm-ostree, composefs, SELinux or
+bootupd, and Debian's GRUB.  Its `/` is the booted deployment's directory
+bound from the physical root, its stateroot `openkylin`, `/boot/loader` ->
+`loader.0`.  bs1-ostree and bs1-verify have an openKylin arm (`is_openkylin`
+in each; section 8.2 of openkylin-custom.md):
+
+- **Preflight** reads `ostree admin status`: no `(staged)` deployment, and
+  the first one listed (the next boot's) is the booted `*` one; then the
+  btrfs subvolumes as above.  Output it can't read is a refusal.
+- **The record** (`deployments.txt`) has `selinux -` and no `rpm-ostree`
+  lines (rpm-ostree, getenforce and grub2-editenv are optional there), its
+  grubenv from `grub-editenv /boot/grub/grubenv list`, and one more line,
+  `rootfs TYPE`, the physical root's file system type.
+- **verify** checks, instead of the composefs overlay, that `/` is the
+  booted deployment (findmnt's FSROOT `/ostree/deploy/openkylin/deploy/C.N`)
+  on a file system of the baseline's `rootfs` type; it leaves out
+  rpm-ostree's list, `rpm-ostree status`, `bootupctl` and `bootupd-state`.
+  The rest stays: `ostree fsck`, `ostree admin status`, the deployments, BLS
+  entries, loader, command line, link counts, the deployments' `lsattr -d`
+  (their immutable flag, which the restore puts back after filling them),
+  btrfs space and grubenv's `boot_counter`.
+- **check-boot** wants that same `/`, and `ostree admin status`'s
+  deployments (stateroot, checksum and serial, in order) to be the
+  baseline's, none staged.
+- `/backup` (KYLIN-BACKUP) is fstab's `noauto`: `bko-holt dump` lists it
+  with a read-only mount hint, and the tree mounts it so
+  (`kylin_backup_hinted`); before the dump, `check_coverage` names it and
+  passes over it.  `/data` isn't in the physical root: the tree makes that
+  mount point and takes it away again (`ostree_mount_points`, `drop_tree`).
+
+Two layouts, two rows of `bs1-all/rows.json`, both by
+`openkylin-bootstrap.sh` on the a100 lane, steps mode:
+
+- `bs-openkylin`: the installer's default, LUKS2 (SM4) -> LVM `kylin-vg`
+  with an ext4 root, data, backup and swap; family D, typed once at the
+  first boot.
+- `bs-openkylin-custom` (`--layout custom`): the installer's custom
+  partition mode, unencrypted: GPT, ESP, 2G ext4 `/boot`, XFS root with the
+  ostree sysroot, ext4 noauto `/backup`, btrfs `/data` (with `/home` and
+  `/root` bound from it), an ext4 partition at `/srv` (mounted at
+  `/var/srv`), a swap partition.  Nothing typed.
+
+Both wait for os/openkylin's merge.  openKylin's updater units are not in
+bs1-common's `UPDATERS` yet (open: the rehearsal names them).
+
 ## PikaOS: rEFInd and booster
 
 PikaOS 4 boots by rEFInd (files on the ESP, its options in

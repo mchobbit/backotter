@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+import sys
 
 if os.geteuid() == 0:
     # These run BackShot1's scripts against fakes.  As root, on a real
@@ -23,6 +24,7 @@ if os.geteuid() == 0:
 
 TESTS = Path(__file__).resolve().parent
 TESTVM = TESTS.parent.parent
+sys.path.insert(0, str(TESTS))
 
 CSUM = "10e6a37f" * 8
 DEP0 = f"ostree/deploy/default/deploy/{CSUM}.0"
@@ -265,6 +267,248 @@ class TestBootCheck(unittest.TestCase):
         _, lines, ok = self.check(DEP0, "ostree=/ostree/boot.1/default/b/1 root=UUID=x rw", hostname="fedora")
         self.assertTrue(ok, lines)
         self.assertFalse(any("hostname" in ln for ln in lines))
+
+
+# openKylin (docs/design/openkylin-custom.md, 8.2): no rpm-ostree, getenforce
+# or bootupd; `ostree admin status`, Debian's grubenv, / the deployment's
+# directory on the physical root.
+OKY0 = f"ostree/deploy/openkylin/deploy/{CSUM}.0"
+OKY1 = f"ostree/deploy/openkylin/deploy/{CSUM}.1"
+CSUM2 = "5b2c0d1e" * 8
+REF = "    origin refspec: openkylin:openkylin/desktop/v3.0sp1/community/general/all/release/amd64\n"
+ADMIN = f"* openkylin {CSUM}.1\n{REF}  openkylin {CSUM}.0 (rollback)\n{REF}"
+ADMIN_ROLLBACK_BOOTED = f"  openkylin {CSUM}.1 (pending)\n{REF}* openkylin {CSUM}.0\n{REF}"
+ADMIN_STAGED = f"  openkylin {CSUM2}.0 (staged)\n{REF}* openkylin {CSUM}.1\n{REF}  openkylin {CSUM}.0 (rollback)\n{REF}"
+ADMIN_PENDING = f"  openkylin {CSUM2}.0 (pending)\n{REF}* openkylin {CSUM}.1\n{REF}"
+# The custom layout's sources (XFS root, btrfs /data at its top level).
+OKY_SOURCES = [
+    {"path": "/", "from": "/sysroot", "device": "nvme0n1p3", "fstype": "xfs", "source": "/dev/nvme0n1p3", "subvol": None},
+    {"path": "/data", "from": "/data", "device": "nvme0n1p5", "fstype": "btrfs", "source": "/dev/nvme0n1p5", "subvol": "/"},
+]
+
+
+def fake_run(answers, calls=None):
+    """subprocess.run for bs1-ostree: ANSWERS maps a command's first word to
+    its output (a tool missing if absent: FileNotFoundError)."""
+    def run(cmd, **kw):
+        if calls is not None:
+            calls.append(cmd)
+        if cmd[0] not in answers:
+            raise FileNotFoundError(cmd[0])
+        a = answers[cmd[0]]
+        a = a(cmd) if callable(a) else a
+        return T.subprocess.CompletedProcess(cmd, 0 if a is not None else 1, a or "", "")
+    return run
+
+
+class TestIsOpenKylin(unittest.TestCase):
+    def test_os_release_and_ostree_booted(self):
+        t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t)
+        rel, flag = t / "os-release", t / "ostree-booted"
+        rel.write_text('NAME="openKylin"\nID=openkylin\nVERSION_ID="3.0"\n')
+        self.assertFalse(T.is_openkylin(str(rel), str(flag)))
+        flag.write_text("")
+        self.assertTrue(T.is_openkylin(str(rel), str(flag)))
+        for text in ('ID="openkylin"\n', "ID='openkylin'\n"):
+            rel.write_text(text)
+            self.assertTrue(T.is_openkylin(str(rel), str(flag)), text)
+        for text in ("ID=fedora\nID_LIKE=openkylin\n", "ID=kylin\n", ""):
+            rel.write_text(text)
+            self.assertFalse(T.is_openkylin(str(rel), str(flag)), text)
+        rel.unlink()
+        self.assertFalse(T.is_openkylin(str(rel), str(flag)))
+
+
+class TestOpenKylinPreflight(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.layout = self.t / "layout.json"
+        self.layout.write_text(json.dumps({"storage": {"backup_sources": OKY_SOURCES}}))
+
+    def problems(self, admin, listing=""):
+        return T.preflight(str(self.layout), None, {"/data": listing}, openkylin=True, admin=admin)
+
+    def test_clean(self):
+        self.assertEqual(self.problems(ADMIN), [])
+
+    def test_staged(self):
+        p = self.problems(ADMIN_STAGED)
+        self.assertEqual(p, [f"deployment {CSUM2}.0 is staged: its etc and boot entry wait for the next shutdown",
+                             f"deployment {CSUM2}.0 is pending: the next boot starts it, not the booted {CSUM}.1"])
+
+    def test_pending(self):
+        self.assertEqual(self.problems(ADMIN_PENDING),
+                         [f"deployment {CSUM2}.0 is pending: the next boot starts it, not the booted {CSUM}.1"])
+        # A rollback booted by hand: the default is still the next boot's.
+        p = self.problems(ADMIN_ROLLBACK_BOOTED)
+        self.assertEqual(p, [f"deployment {CSUM}.1 is pending: the next boot starts it, not the booted {CSUM}.0"])
+
+    def test_unreadable_or_failed(self):
+        with mock.patch.object(T, "out", lambda cmd: None):
+            self.assertEqual(self.problems(None), ["ostree admin status failed"])
+        p = self.problems("No deployments.\n")
+        self.assertEqual(len(p), 1)
+        self.assertIn("ostree admin status lists no deployment bs1-ostree can read: No deployments.", p[0])
+
+    def test_btrfs_data_subvolume(self):
+        # /data's top level is mounted: a subvolume in it is in the backup.
+        self.assertEqual(self.problems(ADMIN, "ID 256 gen 9 top level 5 path snaps\n"), [])
+
+    def test_main_without_rpm_ostree(self):
+        # The command as bs1-backup runs it: rpm-ostree and getenforce not
+        # installed, ostree and btrfs answer.
+        calls = []
+        run = fake_run({"ostree": ADMIN, "btrfs": ""}, calls)
+        buf = io.StringIO()
+        with mock.patch.object(T.subprocess, "run", run), mock.patch.object(T, "is_openkylin", lambda: True), \
+                contextlib.redirect_stdout(buf):
+            rc = T.main(["preflight", str(self.layout)])
+        self.assertEqual((rc, buf.getvalue()), (0, ""))
+        self.assertEqual([c[0] for c in calls], ["ostree", "btrfs"])
+        buf = io.StringIO()
+        with mock.patch.object(T.subprocess, "run", fake_run({"ostree": ADMIN_STAGED, "btrfs": ""})), \
+                mock.patch.object(T, "is_openkylin", lambda: True), contextlib.redirect_stdout(buf):
+            rc = T.main(["preflight", str(self.layout)])
+        self.assertEqual(rc, 1)
+        self.assertIn("is staged", buf.getvalue())
+        # Elsewhere rpm-ostree missing is still "couldn't tell".
+        buf = io.StringIO()
+        with mock.patch.object(T.subprocess, "run", fake_run({"ostree": ADMIN, "btrfs": ""})), \
+                mock.patch.object(T, "is_openkylin", lambda: False), contextlib.redirect_stdout(buf):
+            rc = T.main(["preflight", str(self.layout)])
+        self.assertEqual(rc, 2)
+        self.assertIn("couldn't tell: MissingTool: rpm-ostree is not installed", buf.getvalue())
+
+
+class TestOpenKylinRecord(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        import test_ostree_paths
+        test_ostree_paths.openkylin(self.t)
+        self.cmdline = (f"BOOT_IMAGE=/ostree/openkylin-x/vmlinuz root=UUID=r rw "
+                        f"ostree=/ostree/boot.0/openkylin/{test_ostree_paths.BOOTCSUM}/0 quiet splash\n")
+
+    def record(self, answers, openkylin=True):
+        calls = []
+        with mock.patch.object(T.subprocess, "run", fake_run(answers, calls)), \
+                mock.patch.object(T, "is_openkylin", lambda: openkylin):
+            return T.record(str(self.t), self.cmdline, openkylin=openkylin), calls
+
+    ANSWERS = {"lsattr": lambda c: f"----i---------e------- {c[-1]}\n", "ostree": ADMIN, "findmnt": "xfs\n"}
+
+    def test_no_getenforce_and_debians_grubenv(self):
+        (self.t / "boot" / "grub").mkdir()
+        (self.t / "boot" / "grub" / "grubenv").write_text("# GRUB Environment Block\n")
+        lines, calls = self.record(dict(self.ANSWERS, **{"grub-editenv": "saved_entry=0\nnext_entry=\n"}))
+        self.assertEqual(lines, [
+            f"booted {OKY1}", f"default {OKY1}",
+            f"deployment {OKY0} hostname=-", f"deployment {OKY1} hostname=-",
+            f"entry ostree-1.conf {OKY0} options=root=UUID=r rw ostree=/ostree/boot.0/openkylin/{'1cc09936' * 8}/1",
+            f"entry ostree-2.conf {OKY1} options=root=UUID=r rw ostree=/ostree/boot.0/openkylin/{'1cc09936' * 8}/0",
+            "loader loader.0", f"cmdline {T.kargs(self.cmdline)}",
+            "selinux -", "bootupd-state -", "bootupctl -",
+            "grubenv saved_entry=0", "grubenv next_entry=",
+            f"lsattr {OKY0} ----i---------e-------", f"lsattr {OKY1} ----i---------e-------",
+        ] + [f"status {s}" for s in ADMIN.splitlines()] + ["rootfs xfs"])
+        self.assertIn(["grub-editenv", str(self.t / "boot" / "grub" / "grubenv"), "list"], calls)
+        self.assertIn(["findmnt", "-rno", "FSTYPE", "-M", str(self.t)], calls)
+        self.assertNotIn("grub2-editenv", [c[0] for c in calls])
+
+    def test_no_grubenv_at_all(self):
+        # Neither Debian's grubenv nor grub2-editenv: no grubenv lines.
+        lines, calls = self.record(dict(self.ANSWERS, findmnt="ext4\n"))
+        self.assertFalse(any(ln.startswith("grubenv ") for ln in lines))
+        self.assertEqual(lines[-1], "rootfs ext4")
+        self.assertIn("grub2-editenv", [c[0] for c in calls])
+
+    def test_elsewhere_unchanged(self):
+        # Not openKylin: getenforce missing stops the record (exit 2), no
+        # rootfs line, Fedora's grubenv.
+        with self.assertRaises(T.MissingTool):
+            self.record(self.ANSWERS, openkylin=False)
+        ans = dict(self.ANSWERS, **{"getenforce": "Enforcing\n", "rpm-ostree": '{"deployments": []}', "grub2-editenv": "a=1\n"})
+        (self.t / "boot" / "grub").mkdir()
+        (self.t / "boot" / "grub" / "grubenv").write_text("")
+        lines, calls = self.record(ans, openkylin=False)
+        self.assertIn("grubenv a=1", lines)
+        self.assertNotIn("grub-editenv", [c[0] for c in calls])
+        self.assertFalse(any(ln.startswith("rootfs ") for ln in lines))
+
+
+OKY_BASELINE = f"""booted {OKY1}
+default {OKY1}
+deployment {OKY0} hostname=openkylin
+deployment {OKY1} hostname=openkylin
+entry ostree-1.conf {OKY0} options=root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/1
+entry ostree-2.conf {OKY1} options=root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/0
+selinux -
+""" + "".join(f"status {s}\n" for s in ADMIN.splitlines()) + "rootfs xfs\n"
+
+
+class TestOpenKylinBootCheck(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.base = self.t / "deployments.txt"
+        self.base.write_text(OKY_BASELINE)
+
+    def check(self, booted, n, root_fs=None, admin=ADMIN, **kw):
+        args = dict(hostname="openkylin", selinux="-", openkylin=True, admin=admin,
+                    root_fs=root_fs if root_fs is not None else ["xfs", f"/{booted}"])
+        args.update(kw)
+        return T.boot_check(str(self.base), booted, f"BOOT_IMAGE=/ostree/x/vmlinuz root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/{n}", **args)
+
+    def test_default_and_rollback_on_xfs(self):
+        kind, lines, ok = self.check(OKY1, 0)
+        self.assertEqual((kind, ok), ("default", True), lines)
+        self.assertIn(f"  ok    / is the booted deployment on the baseline's physical root (xfs /{OKY1}): xfs /{OKY1}", lines)
+        self.assertIn("  ok    ostree's deployments are the baseline's: none staged or new", lines)
+        self.assertFalse(any("composefs" in ln or "rpm-ostree" in ln for ln in lines), lines)
+        kind, lines, ok = self.check(OKY0, 1, admin=ADMIN_ROLLBACK_BOOTED)
+        self.assertEqual((kind, ok), ("rollback", True), lines)
+
+    def test_ext4_root(self):
+        # The default (LUKS/LVM) layout's root is ext4.
+        self.base.write_text(OKY_BASELINE.replace("rootfs xfs", "rootfs ext4"))
+        _, lines, ok = self.check(OKY1, 0, root_fs=["ext4", f"/{OKY1}"])
+        self.assertTrue(ok, lines)
+        _, lines, ok = self.check(OKY1, 0, root_fs=["xfs", f"/{OKY1}"])
+        self.assertFalse(ok)
+        self.assertEqual(sum(1 for ln in lines if ln.startswith("  FAIL")), 1, lines)
+
+    def test_wrong_deployment_or_composefs(self):
+        # / is the other deployment's directory, or not a bind of the
+        # physical root at all.
+        for fs in (["xfs", f"/{OKY0}"], ["overlay", "composefs"], ["xfs", "/"], []):
+            _, lines, ok = self.check(OKY1, 0, root_fs=fs)
+            self.assertFalse(ok, fs)
+            self.assertTrue(any(ln.startswith("  FAIL  / is the booted deployment") for ln in lines), (fs, lines))
+
+    def test_no_rootfs_in_the_baseline(self):
+        self.base.write_text(OKY_BASELINE.replace("rootfs xfs\n", ""))
+        _, lines, ok = self.check(OKY1, 0)
+        self.assertFalse(ok)
+        self.assertIn(f"  FAIL  / is the booted deployment on the baseline's physical root (- /{OKY1}): xfs /{OKY1}", lines)
+
+    def test_staged_or_new_deployment(self):
+        # "": ostree admin status failed (out's None).
+        for admin in (ADMIN_STAGED, f"* openkylin {CSUM}.1\n{REF}", ""):
+            _, lines, ok = self.check(OKY1, 0, admin=admin)
+            self.assertFalse(ok, admin)
+            self.assertIn("  FAIL  ostree's deployments are the baseline's: none staged or new", lines)
+
+    def test_reads_findmnt_and_admin_status(self):
+        calls = []
+        run = fake_run({"findmnt": f"xfs /{OKY1}\n", "ostree": ADMIN}, calls)
+        with mock.patch.object(T.subprocess, "run", run), mock.patch.object(T, "is_openkylin", lambda: True):
+            _, lines, ok = T.boot_check(str(self.base), OKY1, "root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/0",
+                                        hostname="openkylin")
+        self.assertTrue(ok, lines)
+        self.assertEqual(sorted(c[0] for c in calls), ["findmnt", "getenforce", "ostree"])
+        self.assertIn(["findmnt", "-rno", "FSTYPE,FSROOT", "/"], calls)
 
 
 if __name__ == "__main__":

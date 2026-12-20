@@ -370,6 +370,14 @@ deepin_hold_rollback() {
 # overlay, and the physical root, fstab's /, is at /sysroot
 # (docs/design/bazzite.md).  deepin isn't one (is_deepin, above).
 is_ostree() { [[ -e /run/ostree-booted ]] && ! is_deepin; }
+# openKylin (docs/design/openkylin-custom.md, section 8.2): ostree without
+# Fedora's rpm-ostree, composefs, SELinux and bootupd; its / is the booted
+# deployment's directory of the physical root.  bs1-ostree's is_openkylin
+# is the same test.
+is_openkylin() {
+    is_ostree || return 1
+    [[ $(. /etc/os-release 2>/dev/null && echo "${ID:-}") == openkylin ]]
+}
 # An ABRoot system (Vanilla OS: docs/design/vanillaos.md), by ABRoot's own
 # marker as bko-holt dump finds it: two roots, / the present one, read-only,
 # with an overlay on /etc whose upper is in /var/lib/abroot/etc/LABEL; the

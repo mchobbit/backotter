@@ -20,6 +20,17 @@ A tool these read (lsattr, getenforce, ostree, rpm-ostree, findmnt,
 grub2-editenv; not bootupctl) not installed: exit 2, naming it, rather than
 a "-" that would match the other side's.
 
+openKylin (docs/design/openkylin-custom.md, section 8.2; os-release
+ID=openkylin with /run/ostree-booted) is ostree without Fedora's tools: no
+rpm-ostree, SELinux or bootupd, Debian's GRUB.  There rpm-ostree, getenforce
+and grub2-editenv are optional (no rpm-ostree lines, selinux -); preflight
+reads `ostree admin status` (nothing staged, the first deployment the booted
+one); the record's grubenv is `grub-editenv /boot/grub/grubenv list` when
+that file is there, and it has one more key, `rootfs TYPE` (the physical
+root's file system type); boot-check wants / to be the booted deployment's
+directory on a file system of that type, not composefs, and `ostree admin
+status`'s deployments to be the baseline's, none staged.
+
 TREE is BackShot1's fstab tree (bs1-common's make_tree): the physical root,
 with /boot, /home and /var as fstab mounts them.  BASELINE is a run's
 baseline/deployments.txt.  The record's keys:
@@ -39,6 +50,7 @@ baseline/deployments.txt.  The record's keys:
   grubenv KEY=VALUE          grubenv's keys
   lsattr DEP FLAGS           lsattr -d of each deployment root
   status LINE                ostree admin status, line by line
+  rootfs TYPE                openKylin only: the physical root's FSTYPE
 
 DEPLOYMENT is a path from the physical root (ostree/deploy/S/deploy/C.N).
 """
@@ -57,10 +69,32 @@ sys.path[:0] = [_here, os.path.join(_here, "..", "..")]
 import ostree_paths  # noqa: E402
 
 SYSROOT = "/sysroot"
+OS_RELEASE = "/etc/os-release"
+OSTREE_BOOTED = "/run/ostree-booted"
 
 
 # Tools a record may lack: "-" is its documented value then.
 OPTIONAL_TOOLS = {"bootupctl"}
+# On openKylin also these: it has none of them (grub2-editenv only where
+# there is no /boot/grub/grubenv for Debian's grub-editenv).
+OPENKYLIN_OPTIONAL_TOOLS = {"rpm-ostree", "getenforce", "grub2-editenv"}
+
+
+def is_openkylin(os_release=OS_RELEASE, ostree_booted=OSTREE_BOOTED):
+    """Whether this is a booted openKylin: os-release's ID=openkylin and
+    ostree's /run/ostree-booted (bs1-common's kylin_backup_dev's test)."""
+    if not os.path.exists(ostree_booted):
+        return False
+    try:
+        with open(os_release, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return False
+    for line in text.splitlines():
+        k, eq, v = line.partition("=")
+        if eq and k.strip() == "ID":
+            return v.strip().strip("'\"") == "openkylin"
+    return False
 
 
 class MissingTool(Exception):
@@ -73,7 +107,7 @@ def out(cmd):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     except FileNotFoundError:
-        if cmd[0] in OPTIONAL_TOOLS:
+        if cmd[0] in OPTIONAL_TOOLS or (cmd[0] in OPENKYLIN_OPTIONAL_TOOLS and is_openkylin()):
             return None
         raise MissingTool(f"{cmd[0]} is not installed: bs1-ostree needs it ({' '.join(cmd)})")
     except OSError:
@@ -109,8 +143,53 @@ def rpm_ostree_lines(status=None):
     return lines
 
 
-def preflight(layout, status=None, subvolumes=None):
-    """The reasons not to back up now, each a line."""
+# A deployment's line in `ostree admin status`: "* " for the booted one,
+# else two spaces; the stateroot, CHECKSUM.SERIAL, and maybe "(staged)",
+# "(pending)" or "(rollback)".  Its other lines (origin refspec, Version,
+# Pinned) are indented further.
+_ADMIN_DEPLOYMENT = re.compile(r"^([* ]) (\S+) ([0-9a-f]{64}\.[0-9]+)(?: \(([^)]*)\))?\s*$")
+
+
+def admin_deployments(text):
+    """`ostree admin status`'s deployments, in its order, each {"stateroot",
+    "id" (CHECKSUM.SERIAL), "booted", "note" (staged, pending, rollback or
+    None)}."""
+    deps = []
+    for line in text.splitlines():
+        m = _ADMIN_DEPLOYMENT.match(line)
+        if m:
+            deps.append({"stateroot": m[2], "id": m[3], "booted": m[1] == "*", "note": m[4]})
+    return deps
+
+
+def admin_status_problems(text):
+    """openKylin's preflight from `ostree admin status`'s TEXT: no staged
+    deployment, and the first one listed (the next boot's) the booted one."""
+    if text is None:
+        return ["ostree admin status failed"]
+    deps = admin_deployments(text)
+    if not deps:
+        # A refusal missed because the output wasn't read would let the
+        # backup through.
+        return [f"ostree admin status lists no deployment bs1-ostree can read: {' | '.join(text.splitlines()) or 'nothing'}"]
+    problems = []
+    for d in deps:
+        if d["note"] == "staged":
+            problems.append(f"deployment {d['id']} is staged: its etc and boot entry wait for the next shutdown")
+    if not deps[0]["booted"]:
+        b = next((d["id"] for d in deps if d["booted"]), "none")
+        problems.append(f"deployment {deps[0]['id']} is pending: the next boot starts it, not the booted {b}")
+    return problems
+
+
+def preflight(layout, status=None, subvolumes=None, openkylin=None, admin=None):
+    """The reasons not to back up now, each a line.  On openKylin from
+    `ostree admin status` (ADMIN, its text, for tests), else from rpm-ostree
+    (STATUS, its JSON)."""
+    if openkylin if openkylin is not None else is_openkylin():
+        if admin is None:
+            admin = out(["ostree", "admin", "status"])
+        return admin_status_problems(admin) + uncovered_subvolumes(layout, subvolumes)
     problems = []
     if status is None:
         text = out(["rpm-ostree", "status", "--json"])
@@ -183,9 +262,16 @@ def deployment_dirs(tree):
     return ostree_paths.deployments(tree)
 
 
-def record(tree):
+def record(tree, cmdline=None, openkylin=None):
+    """The record's lines (see the module's doc); CMDLINE /proc/cmdline's
+    (for tests), OPENKYLIN is_openkylin()'s."""
+    if openkylin is None:
+        openkylin = is_openkylin()
+    if cmdline is None:
+        with open("/proc/cmdline") as f:
+            cmdline = f.read()
     boot = os.path.join(tree, "boot")
-    lines = [f"booted {booted(tree) or '-'}", f"default {ostree_paths.default_deployment(tree) or '-'}"]
+    lines = [f"booted {booted(tree, cmdline) or '-'}", f"default {ostree_paths.default_deployment(tree) or '-'}"]
     for dep in deployment_dirs(tree):
         try:
             with open(os.path.join(tree, dep, "etc", "hostname")) as f:
@@ -201,8 +287,7 @@ def record(tree):
         lines.append(f"loader {os.readlink(os.path.join(boot, 'loader'))}")
     except OSError:
         lines.append("loader -")
-    with open("/proc/cmdline") as f:
-        lines.append(f"cmdline {kargs(f.read())}")
+    lines.append(f"cmdline {kargs(cmdline)}")
     lines.append(f"selinux {(out(['getenforce']) or '-').strip()}")
     lines += rpm_ostree_lines()
     try:
@@ -212,7 +297,12 @@ def record(tree):
         lines.append("bootupd-state -")
     m = re.search(r"^\s*Update:\s*(.*)$", out(["bootupctl", "status"]) or "", re.M)
     lines.append(f"bootupctl {m[1].strip() if m else '-'}")
-    for kv in (out(["grub2-editenv", os.path.join(boot, "grub2", "grubenv"), "list"]) or "").splitlines():
+    debian_env = os.path.join(boot, "grub", "grubenv")
+    if openkylin and os.path.exists(debian_env):
+        env = out(["grub-editenv", debian_env, "list"])
+    else:
+        env = out(["grub2-editenv", os.path.join(boot, "grub2", "grubenv"), "list"])
+    for kv in (env or "").splitlines():
         if kv.strip():
             lines.append(f"grubenv {kv.strip()}")
     for dep in deployment_dirs(tree):
@@ -220,6 +310,10 @@ def record(tree):
         lines.append(f"lsattr {dep} {a}")
     for s in (out(["ostree", "admin", "status"]) or "-\n").splitlines():
         lines.append(f"status {s}")
+    if openkylin:
+        # The physical root (TREE is its bind): boot-check's type for /.
+        fs = (out(["findmnt", "-rno", "FSTYPE", "-M", tree]) or "").split()
+        lines.append(f"rootfs {fs[-1] if fs else '-'}")
     return lines
 
 
@@ -278,9 +372,14 @@ def parse(path):
     return keyed
 
 
-def boot_check(baseline, now_booted=None, cmdline=None, hostname=None, selinux=None, rpm=None, root_fs=None):
+def boot_check(baseline, now_booted=None, cmdline=None, hostname=None, selinux=None, rpm=None, root_fs=None,
+               openkylin=None, admin=None):
     """(kind, lines, ok): which of the baseline's deployments this boot
-    started, and the checks of it against the baseline's record."""
+    started, and the checks of it against the baseline's record.  On
+    openKylin ROOT_FS is / 's [FSTYPE, FSROOT] and ADMIN `ostree admin
+    status`'s text (for tests); elsewhere ROOT_FS is [FSTYPE, SOURCE]."""
+    if openkylin is None:
+        openkylin = is_openkylin()
     base = parse(baseline)
     now_booted = now_booted if now_booted is not None else booted()
     if cmdline is None:
@@ -290,8 +389,12 @@ def boot_check(baseline, now_booted=None, cmdline=None, hostname=None, selinux=N
         with open("/proc/sys/kernel/hostname") as f:
             hostname = f.read().strip()
     selinux = selinux if selinux is not None else (out(["getenforce"]) or "-").strip()
-    rpm = rpm if rpm is not None else [ln.partition(" ")[2] for ln in rpm_ostree_lines()]
-    root_fs = root_fs if root_fs is not None else (out(["findmnt", "-no", "FSTYPE,SOURCE", "/"]) or "").split()
+    if openkylin:
+        root_fs = root_fs if root_fs is not None else (out(["findmnt", "-rno", "FSTYPE,FSROOT", "/"]) or "").split()
+        admin = admin if admin is not None else out(["ostree", "admin", "status"])
+    else:
+        rpm = rpm if rpm is not None else [ln.partition(" ")[2] for ln in rpm_ostree_lines()]
+        root_fs = root_fs if root_fs is not None else (out(["findmnt", "-no", "FSTYPE,SOURCE", "/"]) or "").split()
     default = (base.get("default") or ["-"])[0]
     deps = {v.split()[0]: v for v in base.get("deployment", [])}
     kind = "default" if now_booted == default else "rollback" if now_booted in deps else "unknown"
@@ -308,8 +411,19 @@ def boot_check(baseline, now_booted=None, cmdline=None, hostname=None, selinux=N
     if host != "-":
         check(hostname == host, f"the hostname is its etc/hostname's from the baseline ({host}): {hostname}")
     check(selinux == (base.get("selinux") or ["-"])[0], f"SELinux is as before: {selinux}")
-    check(root_fs == ["overlay", "composefs"], f"/ is a composefs overlay: {' '.join(root_fs) or 'nothing'}")
-    check(rpm == base.get("rpm-ostree", []), "rpm-ostree's deployments are the baseline's: none staged or new")
+    if openkylin:
+        # / is the deployment's directory bound from the physical root.
+        want = [(base.get("rootfs") or ["-"])[0], f"/{now_booted}"]
+        check(want[0] != "-" and root_fs == want,
+              f"/ is the booted deployment on the baseline's physical root ({' '.join(want)}): {' '.join(root_fs) or 'nothing'}")
+        now = admin_deployments(admin or "")
+        before = admin_deployments("\n".join(base.get("status", [])))
+        ids = lambda deps: [(d["stateroot"], d["id"]) for d in deps]
+        check(bool(now) and ids(now) == ids(before) and not any(d["note"] == "staged" for d in now),
+              "ostree's deployments are the baseline's: none staged or new")
+    else:
+        check(root_fs == ["overlay", "composefs"], f"/ is a composefs overlay: {' '.join(root_fs) or 'nothing'}")
+        check(rpm == base.get("rpm-ostree", []), "rpm-ostree's deployments are the baseline's: none staged or new")
     return kind, res, all(r.startswith("  ok") for r in res)
 
 

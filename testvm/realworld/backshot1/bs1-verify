@@ -551,7 +551,9 @@ if is_ostree; then
     # First, so nothing stages a deployment while the rest is compared.
     hold_updates
     check "no updater ran since this boot" updaters_quiet
-    check "rpm-ostree's deployments are the baseline's: none staged or new" rpm_ostree_same
+    # openKylin has no rpm-ostree: its deployments are compared below
+    # (ostree admin status).
+    if ! is_openkylin; then check "rpm-ostree's deployments are the baseline's: none staged or new" rpm_ostree_same; fi
 elif is_abroot; then
     # First, so no upgrade writes the other root while the rest is compared.
     hold_updates
@@ -897,8 +899,21 @@ if is_ostree; then
     }
     no_boot_counter() { ! grep '^grubenv boot_counter=' "$O/deployments.txt"; }
     at_latest() { grep -x 'bootupctl At latest version' "$O/deployments.txt"; }
+    # openKylin (docs/design/openkylin-custom.md, section 8.2): / is the
+    # booted deployment's directory on the physical root, of the baseline's
+    # type (its record's rootfs); no rpm-ostree, composefs or bootupd.
+    okylin_root() {
+        local want
+        want="$(sed -n 's/^rootfs //p' "$B/deployments.txt") /$(sed -n 's/^booted //p' "$O/deployments.txt")"
+        echo "/: $(findmnt -rno FSTYPE,FSROOT /), want $want"
+        [[ $want != " /"* && $want != "- /"* && $(findmnt -rno FSTYPE,FSROOT /) == "$want" ]]
+    }
     check "the booted deployment is the baseline's, checksum and serial: $(sed -n 's/^booted //p' "$O/deployments.txt")" same booted
-    check "/ is a composefs overlay" test "$(findmnt -no FSTYPE,SOURCE /)" == "overlay composefs"
+    if is_openkylin; then
+        check "/ is the booted deployment on the physical root, of the baseline's type" okylin_root
+    else
+        check "/ is a composefs overlay" test "$(findmnt -no FSTYPE,SOURCE /)" == "overlay composefs"
+    fi
     check "SELinux is as before: $(sed -n 's/^selinux //p' "$O/deployments.txt")" same selinux
     check "ostree admin status is the baseline's: deployments, order, pins" same status
     check "the deployments and their hostnames are the baseline's" same deployment
@@ -909,9 +924,11 @@ if is_ostree; then
     check "the deployment roots' flags (lsattr -d) are the baseline's" same lsattr
     check "each btrfs filesystem uses at most 5% more than before" space_within
     check "ostree fsck passes (every object's checksum)" sh -c "ostree fsck >'$O/fsck.txt' 2>&1"
-    check "rpm-ostree status works" rpm-ostree status
-    check "bootupctl status says At latest version" at_latest
-    check "bootupd-state.json is the baseline's" same bootupd-state
+    if ! is_openkylin; then
+        check "rpm-ostree status works" rpm-ostree status
+        check "bootupctl status says At latest version" at_latest
+        check "bootupd-state.json is the baseline's" same bootupd-state
+    fi
     check "grubenv has no boot_counter" no_boot_counter
 fi
 

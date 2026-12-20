@@ -61,6 +61,24 @@ class KylinBackup(Base):
             r = self.bash(self.lib("kylin_backup_dev") + "kylin_backup_dev && echo yes || echo no")
             self.assertEqual(r.stdout, "no\n", (kw, r.stderr))
 
+    def test_custom_layouts_partition_by_uuid(self):
+        # The custom layout (docs/design/openkylin-custom.md, 8.3): fstab's
+        # /backup is UUID=..., a partition; only findmnt -s -e evaluates it
+        # (to /dev/nvme0n1p4, a file here).
+        (self.t / "os-release").write_text(OPENKYLIN)
+        dev = self.t / "nvme0n1p4"
+        dev.write_text("")
+        exe(self.bin / "findmnt", f"""#!/bin/sh
+case "$*" in
+"-s -rno OPTIONS /backup") echo noauto ;;
+"-s -rno SOURCE /backup") echo UUID=5e1f0c2a-6b1d-4f7e-9d0a-2b4c6e8f0a1c ;;
+"-s -e -rno SOURCE /backup") echo {dev} ;;
+*) exit 1 ;;
+esac
+""")
+        r = self.bash(self.lib("kylin_backup_dev") + "kylin_backup_dev")
+        self.assertEqual((r.returncode, r.stdout), (0, f"{dev.resolve()}\n"), r.stderr)
+
     def hinted(self, hint_mounts, **kw):
         self.setup_fakes(**kw)
         mounted = f'"{self.t}/ro/backup"' if hint_mounts else ""
@@ -155,8 +173,8 @@ esac
         lines = "".join(f"{n} {n} {d} {f}\\n" for n, d, f in rows)
         exe(self.lsblk, f'#!/bin/sh\nprintf "{lines}"\n')
 
-    def run_cov(self, *args):
-        lib = (f'RO_MOUNTS="{self.t}/ro"\nREAL_FS=ext4\nPROXMOX_ESPS="{self.t}/none"\nTRUENAS_VERSION="{self.t}/none"\n'
+    def run_cov(self, *args, real_fs="ext4"):
+        lib = (f'RO_MOUNTS="{self.t}/ro"\nREAL_FS=\'{real_fs}\'\nPROXMOX_ESPS="{self.t}/none"\nTRUENAS_VERSION="{self.t}/none"\n'
                'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\n'
                + function(COMMON, "is_truenas") + function(COMMON, "truenas_esp")
                + function(COMMON, "kylin_backup_dev", [("/etc/os-release", str(self.t / "os-release"))])
@@ -188,6 +206,76 @@ esac
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("SAY: ", r.stdout)
         self.assertIn(f"DIE: {other} (ext4) isn't mounted", r.stderr)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class CustomCoverage(Base):
+    """The custom layout (docs/design/openkylin-custom.md, 8.1 and 8.3): seven
+    partitions, no LVM.  p1 the ESP, p2 /boot, p3 the XFS physical root (/
+    its deployment's bind, findmnt's SOURCE with [/ostree/...]), p4 the
+    noauto KYLIN-BACKUP (fstab's UUID=), p5 the btrfs /data, p6 the ext4
+    /srv mounted at /var/srv, p7 swap.  Before the dump only p4 is said
+    and passed over; p6 counts as mounted; swap isn't a file system."""
+
+    devices, run_cov = Coverage.devices, Coverage.run_cov
+
+    PARTS = (("p1", "259:1", "vfat"), ("p2", "259:2", "ext4"), ("p3", "259:3", "xfs"), ("p4", "259:4", "ext4"),
+             ("p5", "259:5", "btrfs"), ("p6", "259:6", "ext4"), ("p7", "259:7", "swap"))
+
+    def setup_custom(self, srv_mounted=True):
+        (self.t / "os-release").write_text(OPENKYLIN)
+        dev = {n: str(self.t / f"nvme0n1{n}") for n, _, _ in self.PARTS}
+        for d in dev.values():
+            Path(d).write_text("")
+        mounts = [("/boot/efi", "p1"), ("/boot", "p2"), ("/sysroot", "p3"), ("/", "p3"), ("/data", "p5"),
+                  ("/home", "p5"), ("/root", "p5")] + ([("/var/srv", "p6")] if srv_mounted else [])
+        # A bind's SOURCE carries its root in brackets: the deployment's
+        # directory for /, data's home and root for /home and /root.
+        brk = {"/": "[/ostree/deploy/openkylin/deploy/c.1]", "/home": "[/home]", "/root": "[/root]"}
+        majmin = {p: m for p, m, _ in self.PARTS}
+        sources = " ".join(f"'{dev[p]}{brk.get(t, '')}'" for t, p in mounts)
+        devnos = " ".join(majmin[p] for _, p in mounts)
+        pairs = " ".join(f"'{t} {dev[p]}{brk.get(t, '')}'" for t, p in mounts)
+        exe(self.bin / "findmnt", f"""#!/bin/sh
+case "$*" in
+"-rno SOURCE") printf '%s\\n' {sources} ;;
+"-rno MAJ:MIN") printf '%s\\n' {devnos} ;;
+"-rno TARGET,SOURCE") printf '%s\\n' {pairs} ;;
+"-s -rno OPTIONS /backup") echo noauto ;;
+"-s -e -rno SOURCE /backup") echo {dev["p4"]} ;;
+*) exit 1 ;;
+esac
+""")
+        self.lsblk = self.bin / "lsblk"
+        self.devices([(dev[n], m, f) for n, m, f in self.PARTS])
+        (self.t / "layout.json").write_text('{"storage": {"backup_sources": []}}')
+        return dev
+
+    def real_fs(self):
+        return re.search(r"^REAL_FS='([^']*)'$", COMMON.read_text(), re.M).group(1)
+
+    def test_custom_layout_before_the_dump(self):
+        dev = self.setup_custom()
+        r = self.run_cov("nvme0n1", real_fs=self.real_fs())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        said = [ln for ln in r.stdout.splitlines() if ln.startswith("SAY: ")]
+        self.assertEqual(len(said), 1, r.stdout)
+        self.assertIn(f"SAY: {dev['p4']} (ext4) isn't mounted: it is openKylin's noauto /backup", said[0])
+        self.assertTrue(r.stdout.endswith("passed\n"), r.stdout)
+
+    def test_srv_unmounted_stops(self):
+        # Without the bootstrap's /srv line (the installer's own result,
+        # design R2) p6 isn't mounted: the run stops.
+        dev = self.setup_custom(srv_mounted=False)
+        r = self.run_cov("nvme0n1", real_fs=self.real_fs())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"DIE: {dev['p6']} (ext4) isn't mounted, so it wouldn't be backed up", r.stderr)
+
+    def test_with_a_layout_backup_stops(self):
+        dev = self.setup_custom()
+        r = self.run_cov("nvme0n1", str(self.t / "layout.json"), real_fs=self.real_fs())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"DIE: {dev['p4']} (ext4) isn't mounted, so it wouldn't be backed up", r.stderr)
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -282,6 +370,24 @@ class MountPoints(Base):
         self.assertIn(f"SAY: made {root}/data for the tree", r.stdout)
         self.assertNotIn("FAILED", r.stdout)
         self.assertTrue((root / "backup").is_dir())
+
+    def test_custom_layout_only_data_made(self):
+        # The custom layout's physical root (XFS): the installer made srv
+        # and backup there, not data.  Only /data is made; the others are
+        # left as they are, and drop_tree takes away only /data.
+        root = self.t / "sysroot"
+        for n in ("backup", "srv"):
+            (root / n).mkdir(parents=True)
+        (root / "srv" / "keep").write_text("")
+        os.utime(root, (1_000_000_000, 1_100_000_000))
+        lay = self.layout(["/backup", "/data", "/srv"])
+        r = self.bash(self.lib() + f'ostree_mount_points {lay}\necho "made=$TREE_MADE"\n'
+                      f'drop_tree\necho "made=$TREE_MADE"\nstat -c "%X %Y" {root}\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [x for x in r.stdout.splitlines() if not x.startswith("SAY: ")]
+        self.assertEqual(lines, [f"made={root}/data", "made=", "1000000000 1100000000"], r.stdout)
+        self.assertEqual(sorted(x.name for x in root.iterdir()), ["backup", "srv"])
+        self.assertTrue((root / "srv" / "keep").exists())
 
     def test_one_that_wont_go_stays_named_and_recorded(self):
         root = self.t / "sysroot"
@@ -581,6 +687,57 @@ class CallSites(unittest.TestCase):
         cov = function(COMMON, "check_coverage")
         self.assertIn("local mounted devnos name kname devno fs uuid target src kb\n", cov)
         self.assertIn("kylin_backup_dev() {", t)
+
+    def test_verify_guards(self):
+        """bs1-verify on openKylin (docs/design/openkylin-custom.md, 8.2):
+        rpm-ostree, composefs, rpm-ostree status, bootupctl and
+        bootupd-state only elsewhere; its own root check there; the rest
+        for both."""
+        v = VERIFY.read_text()
+        self.assertIn("    if ! is_openkylin; then check \"rpm-ostree's deployments are the baseline's: none staged or new\" "
+                      "rpm_ostree_same; fi\n", v)
+        self.assertEqual(v.count("rpm_ostree_same"), 2)    # defined, and that call
+        i = v.index("if is_ostree; then\n    step \"the deployments, against the baseline's\"")
+        block = v[i:v.index("\nfi\n", i) + 4]
+        self.assertIn("    if is_openkylin; then\n"
+                      "        check \"/ is the booted deployment on the physical root, of the baseline's type\" okylin_root\n"
+                      "    else\n"
+                      "        check \"/ is a composefs overlay\" test \"$(findmnt -no FSTYPE,SOURCE /)\" == \"overlay composefs\"\n"
+                      "    fi\n", block)
+        self.assertIn("    if ! is_openkylin; then\n"
+                      "        check \"rpm-ostree status works\" rpm-ostree status\n"
+                      "        check \"bootupctl status says At latest version\" at_latest\n"
+                      "        check \"bootupd-state.json is the baseline's\" same bootupd-state\n"
+                      "    fi\n", block)
+        # Kept for both: in the block itself, not in a guard.
+        for kept in ("same booted", "same selinux", "same status", "same deployment", "same entry", "same loader",
+                     "same cmdline", 'diff "$B/links.txt" "$O/links.txt"', "same lsattr", "space_within",
+                     "ostree fsck >", "no_boot_counter"):
+            lines = [ln for ln in block.splitlines() if ln.startswith("    check ") and kept in ln]
+            self.assertEqual(len(lines), 1, kept)
+        self.assertEqual(block.count("is_openkylin"), 2)
+        # The baseline's rootfs (bs1-ostree record, openKylin only) against
+        # the restored / .
+        root = block[block.index("    okylin_root() {"):]
+        root = root[:root.index("\n    }\n")]
+        self.assertIn("sed -n 's/^rootfs //p' \"$B/deployments.txt\"", root)
+        self.assertIn('[[ $want != " /"* && $want != "- /"* && $(findmnt -rno FSTYPE,FSROOT /) == "$want" ]]', root)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class IsOpenKylin(Base):
+    def test_only_openkylins_ostree(self):
+        rel = self.t / "os-release"
+        fn = function(COMMON, "is_openkylin", [("/etc/os-release", str(rel))])
+        for text, ostree, want in ((OPENKYLIN, True, "yes"), (OPENKYLIN, False, "no"), ('ID="openkylin"\n', True, "yes"),
+                                   ("ID=fedora\n", True, "no"), (None, True, "no")):
+            if text is None:
+                rel.unlink()
+            else:
+                rel.write_text(text)
+            r = self.bash(f"is_ostree() {{ {'true' if ostree else 'false'}; }}\n" + fn
+                          + "if is_openkylin; then echo yes; else echo no; fi\n")
+            self.assertEqual((r.returncode, r.stdout), (0, want + "\n"), (text, ostree, r.stderr))
 
 
 if __name__ == "__main__":

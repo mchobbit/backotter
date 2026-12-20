@@ -2815,7 +2815,11 @@ def shown(rel):
 # attributes column (2026-11-09) has seven fields a row.
 _MODE = re.compile(r"(?:0o)?[0-7]+")
 _HEAD = re.compile(r"(?:0o)?[0-7]+\t[0-9]+\t[0-9]+\t(?:[0-9]+|-)\t-?[0-9]+")
-_XA_PAIR = r"[^,=\t\n]+=[^,\t\n]*"
+# A pair: an attribute's name, which has its namespace ("user.", "security.",
+# FreeBSD's "acl.", bko.overlay-origin), and its value in base64 (xattrs,
+# bsd_attrs, with_mark): what a tab or a newline in an old manifest's path
+# or link target can't pass for.
+_XA_PAIR = r"[^,=\t\n.]+\.[^,=\t\n]*=[A-Za-z0-9+/]*={0,2}"
 _XA = re.compile(rf"-|unreadable:-?[0-9]+|{_XA_PAIR}(?:,{_XA_PAIR})*|{re.escape(ESCAPED)}.*", re.S)
 # How many lines one row may be spread over in a manifest from before the
 # escapes (a newline a line): a link target is at most PATH_MAX.
@@ -2851,15 +2855,30 @@ def _parse(f, attrs=True):
     if not attrs:
         if reg:
             return (rel, head + tail) if len(tail) == 1 else "odd"
-        return rel, head + ["\t".join(tail)]
+        return (rel, head + ["\t".join(tail)]) if _free(head[0], tail) else "odd"
     if reg:
         # Its extra (a hash, secret, unreadable:N) has no tab.
         return (rel, head + tail) if len(tail) in (2, 4) and _XA.fullmatch(tail[1]) else "short" if len(tail) == 1 else "odd"
     if len(tail) < 2:
         return "short"
-    if not _XA.fullmatch(tail[-1]):
+    if not _XA.fullmatch(tail[-1]) or not _free(head[0], tail[:-1]):
         return "odd"
     return rel, head + ["\t".join(tail[:-1]), tail[-1]]
+
+
+def _free(mode, extra):
+    """Whether a non-regular file's extra field, EXTRA (its pieces between
+    tabs), may be what it is: only a link target or an alias's path holds
+    a tab or a newline; a directory's "-", a device's dev:M:N never."""
+    return len(extra) == 1 and "\n" not in extra[0] or stat.S_ISLNK(int(mode, 8)) or extra[0].startswith("alias:")
+
+
+def _fits(row):
+    """Whether ROW, (rel, rest), is a symlink's whose target is as long as
+    its size says."""
+    rest = row[1]
+    return (stat.S_ISLNK(int(rest[0], 8)) and len(rest) > 5 and rest[3].isdigit()
+            and len(rest[5].encode("utf-8", "surrogateescape")) == int(rest[3]))
 
 
 def _lines(f):
@@ -2882,10 +2901,15 @@ def _raw_rows(path, bad=None):
     is a list; else it is an error."""
     with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
         src = _lines(f)
-        # Seven fields a row (no attributes column) or more: by the first rows.
+        # Seven fields a row (no attributes column) or more: by the first
+        # rows, a regular file's where there are any (seven, else eight or
+        # ten: never a link target's tab or newline in them).
         ahead = [line for _, line in zip(range(1000), src)]
-        heads = [len(p) for p in (x.split("\t") for x in ahead) if len(p) >= 7 and _MODE.fullmatch(p[1]) and p[0] not in FIRST_ROWS]
-        attrs = sum(n >= 8 for n in heads) >= sum(n == 7 for n in heads)
+        heads = [(len(p), _HEAD.fullmatch("\t".join(p[1:6])) and stat.S_ISREG(int(p[1], 8)))
+                 for p in (x.split("\t") for x in ahead) if len(p) >= 7 and _MODE.fullmatch(p[1]) and p[0] not in FIRST_ROWS]
+        if any(reg for _, reg in heads):
+            heads = [h for h in heads if h[1]]
+        attrs = sum(n >= 8 for n, _ in heads) >= sum(n == 7 for n, _ in heads)
         pending = list(reversed(ahead))       # a stack: the next line last
 
         def take():
@@ -2915,7 +2939,10 @@ def _raw_rows(path, bad=None):
                 yield f1[0], f1[1:]
                 continue
             r = _parse(f1, attrs)
-            if r == "start" and attrs and held and (joined := whole(held[0] + "\n" + line)):
+            # A symlink's size is its target's length: where the held row's
+            # target has it, the line is the start of the next path, not
+            # the rest of that target.
+            if r == "start" and attrs and held and (joined := whole(held[0] + "\n" + line)) and (_fits(joined) or not _fits(held[1])):
                 held = (held[0] + "\n" + line, joined)
                 continue
             used = []
@@ -2947,7 +2974,7 @@ def _raw_rows(path, bad=None):
             if held:
                 yield held[1]
             # Only a link target or an alias's path may go on after a newline.
-            held = (text, r) if not stat.S_ISREG(int(r[1][0], 8)) else None
+            held = (text, r) if stat.S_ISLNK(int(r[1][0], 8)) or len(r[1]) > 5 and r[1][5].startswith("alias:") else None
             if held is None:
                 yield r
         if held:

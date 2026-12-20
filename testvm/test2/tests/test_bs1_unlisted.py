@@ -281,6 +281,25 @@ esac
             f"mount --bind {top}/data {self.ro}/srv/btr", f"mount -o remount,bind,ro {self.ro}/srv/btr"])
         self.assertEqual(len(self.marked(r.stdout)), 1, r.stdout)
 
+    def test_btrfs_default_subvolume_at_top(self):
+        """A filesystem with a default subvolume (set-default /@): ro-mount
+        shows that at TOP (FSROOT /@), so /@/data is bound from TOP/data,
+        and /other, which /@ doesn't hold, is left out, never TOP/other."""
+        p2 = self.node("nvme0n1p2")
+        self.fakes({p2: ("btrfs", self.FSU)})
+        (self.sysbtrfs / self.FSU).mkdir()
+        top = self.ro / ".btrfs" / self.FSU
+        (top / "data").mkdir(parents=True)
+        (top / "other").mkdir()
+        exe(self.bin / "findmnt", f'#!/bin/sh\nfor a; do l=$a; done\n[ "$l" = "{top}" ] || exit 1\n'
+                                  f'case " $* " in (*" FSROOT "*) echo /@ ;; esac\nexit 0\n')
+        r = self.mount(self.btrfs_doc(("/srv/btr", "/@/data"), ("/srv/other", "/other")),
+                       have="/\n/boot/efi\n/mnt/debian")
+        self.assertEqual([x for x in self.logged() if x.startswith(("bko-holt", "mount"))], [
+            f"mount --bind {top}/data {self.ro}/srv/btr", f"mount -o remount,bind,ro {self.ro}/srv/btr"])
+        self.assertIn("is its default subvolume /@, which doesn't hold /other", r.stdout)
+        self.assertEqual(self.marked(r.stdout), [f"/srv/btr\t{self.ro}/srv/btr\tbtrfs\tunlisted"], r.stdout)
+
     def test_btrfs_subvolume_not_there_or_top_fails(self):
         p2 = self.node("nvme0n1p2")
         self.fakes({p2: ("btrfs", self.FSU)})

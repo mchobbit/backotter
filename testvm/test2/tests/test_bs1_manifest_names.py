@@ -207,6 +207,40 @@ class OldBaseline(Base):
         self.assertEqual(rows["lnk2"][5:7], ["x\t-\ny", "-"])
         self.assertEqual(rows["zz"][0], "0o40755")
 
+    def test_tab_dash_newline_in_a_path_not_taken_into_the_row_before(self):
+        """A path holding TAB - LF after a directory or a symlink: its first
+        line would pass for the rest of that row's extra field ("-" as its
+        attributes).  A directory's extra never holds a tab; a symlink's
+        target is as long as its size."""
+        reg = "\t0o100644\t0\t0\t1\t1\t2d71\t-\t-\t0x0"
+        (self.t / "old.tsv").write_bytes("".join([
+            "plain" + reg + "\n",
+            "d\t0o40755\t0\t0\t4096\t1\t-\t-\n",
+            "n\t-\nx" + reg + "\n",
+            "l\t0o120777\t0\t0\t3\t1\tabc\t-\n",
+            "r\t-\ny" + reg + "\n",
+            "l2\t0o120777\t0\t0\t5\t1\tx\t-\n",
+            "y\t-\n",
+        ]).encode())
+        rows, _ = M.read(str(self.t / "old.tsv"))
+        self.assertEqual(sorted(rows), ["d", "l", "l2", "n\t-\nx", "plain", "r\t-\ny"])
+        self.assertEqual(rows["d"][5:7], ["-", "-"])
+        self.assertEqual(rows["l"][5:7], ["abc", "-"])
+        # Its size says the target goes on: x TAB - LF y.
+        self.assertEqual(rows["l2"][5:7], ["x\t-\ny", "-"])
+
+    def test_format_by_regular_files(self):
+        """Symlinks whose targets end in a newline have seven fields on
+        their first line; the regular files say the attributes column is
+        there."""
+        lnk = "\t0o120777\t0\t0\t2\t1\t"
+        (self.t / "old.tsv").write_bytes("".join(
+            [f"l{i}{lnk}\n" + "a\t-\n" for i in range(5)] + ["f\t0o100644\t0\t0\t1\t1\t2d71\t-\t-\t0x0\n"]).encode())
+        rows, _ = M.read(str(self.t / "old.tsv"))
+        self.assertEqual(rows["l0"][5:7], ["\na", "-"])
+        self.assertEqual(rows["f"][5:], ["2d71", "-", "-", "0x0"])
+        self.assertEqual(len(rows), 6)
+
     def test_before_the_attributes_column(self):
         """Seven fields a row (2026-11-08)."""
         (self.t / "old.tsv").write_text("".join([

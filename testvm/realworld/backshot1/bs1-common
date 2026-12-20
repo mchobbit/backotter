@@ -1105,14 +1105,24 @@ btrfs_top() {
 # FSROOT is SUBVOL's, as the backup's mount had it (btrfs_subvols).
 # drop_tree takes both down (a snapshot bko-holt made goes with the last).
 btrfs_sub_bind() {
-    local dev=$1 sv=$3 mp=$4 top
+    local dev=$1 sv=/${3#/} mp=$4 top root rel
     top=$(btrfs_top "$1" "$2")
     if ! findmnt -rn "$top" >/dev/null 2>&1; then
         mkdir -p "$top" || { say "  note  can't make $top"; return 1; }
         run "$BIN/bko-holt" ro-mount -t btrfs "$dev" "$top" || return 1
     fi
-    [[ -d $top/${sv#/} ]] || { say "  note  the btrfs at $top has no subvolume ${sv#/}"; return 1; }
-    run mount --bind "$top/${sv#/}" "$mp" || return 1
+    # ro-mount names no subvolid=5: a filesystem with a default subvolume
+    # set (btrfs subvolume set-default) shows that one at TOP, its path
+    # from the top level the mount's FSROOT.
+    root=$(findmnt -rno FSROOT "$top" 2>/dev/null | head -n 1)
+    root=$(printf '%b' "$root") root=${root%/}
+    if [[ -z $root ]]; then rel=${sv#/}
+    elif [[ $sv == "$root" ]]; then rel=
+    elif [[ $sv == "$root"/* ]]; then rel=${sv#"$root"/}
+    else say "  note  the btrfs at $top is its default subvolume $root, which doesn't hold $sv"; return 1
+    fi
+    [[ -d $top/$rel ]] || { say "  note  the btrfs at $top has no subvolume ${sv#/}"; return 1; }
+    run mount --bind "$top${rel:+/$rel}" "$mp" || return 1
     run mount -o remount,bind,ro "$mp" || { umount "$mp"; return 1; }
 }
 

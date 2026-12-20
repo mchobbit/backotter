@@ -556,8 +556,8 @@ plain-file guard around the key file's `luksAddKey`): PASS, 74 checks;
 source slot 0 passphrase 6159036, slot 1 key file 6403516; restored the
 same, slot for slot; one `luksAddKey --key-slot=1
 --pbkdf-force-iterations=6403516`, inside the guard, which took the add
-branch. Records: `chopin:/bkoscratch/mocaccino-wt/run10-new/`. Awaiting
-the user's approval.
+branch. Records: `chopin:/bkoscratch/mocaccino-wt/run10-new/`. **Approved by
+the user, 2026-12-20.**
 
 ## Real run (the Thinkpad)
 
@@ -636,8 +636,8 @@ Not made:
     `encrypt_hook_key` / `untabbed_key` path, so a container gets one
     key-file slot, one `luksAddKey` (see "The key file's keyslot" below
     for which record decides what). MocaccinoOS's comparison ran on this
-    combination: see "The key-slot comparison (2026-12-20)" below. Awaiting
-    the user's approval.
+    combination: see "The key-slot comparison (2026-12-20)" below.
+    **Approved by the user, 2026-12-20.**
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md:** a row for
   MocaccinoOS (attended, family A) once the real run is done.
 - **Optional:** a Test2 guest (`mocaccino2612`) and its spec.json entries,

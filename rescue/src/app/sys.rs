@@ -426,11 +426,31 @@ impl Job for RealJob {
             // before the wait, so the group's id can't have been reused.
             crate::term::ffi::kill_group(c.id(), crate::term::ffi::SIGKILL);
             let _ = c.kill();
-            let st = c.wait().ok();
+            // Not wait(): a child in uninterruptible sleep (a mount, a read
+            // of a failing disk) never ends, SIGKILL or not, and a wait for
+            // it would hang the console for good (rescue-tui.md, "What RT13
+            // built").  It is left behind after KILL_WAIT, its status unknown.
+            let st = reap(&mut c, KILL_WAIT);
             self.ssh.end();
             let code = st.and_then(|s| if s.signal().is_some() { None } else { s.code() });
             let o = self.finish(code);
             self.done = Some(o);
+        }
+    }
+}
+
+/// How long a killed job's child gets to end before it is left behind.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// C's exit status once it has ended, waiting at most LIMIT; None if it
+/// hasn't (or can't be asked).
+fn reap(c: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let t0 = Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) if t0.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => return None,
         }
     }
 }
@@ -1304,6 +1324,20 @@ mod tests {
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");
         drop(j);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A child that doesn't end (as one in uninterruptible sleep, which
+    /// SIGKILL can't end) is waited for KILL_WAIT at most, never for good.
+    #[test]
+    fn reap_waits_a_bounded_time() {
+        let mut c = Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let t0 = Instant::now();
+        assert!(reap(&mut c, Duration::from_millis(200)).is_none());
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(5), "{took:?}");
+        let _ = c.kill();
+        assert!(reap(&mut c, Duration::from_secs(5)).is_some_and(|st| st.signal().is_some()));
+        assert!(KILL_WAIT <= Duration::from_secs(10));
     }
 
     /// Each job and a dry run's load get an ssh state directory of their

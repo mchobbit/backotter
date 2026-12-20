@@ -479,6 +479,24 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         r = self.cli("scan", "--json", "--no-mount", "--base", self.t / "b2", env=env)
         self.assertEqual([s["device"] for s in json.loads(r.stdout)["stores"]], ["/dev/sdb1"])
 
+    def test_another_consoles_mounts_are_not_read_but_mounted_again(self):
+        # tty1's and the serial console's bko-rescue each scan into a folder of their own
+        # (rescue-tui.md, "What RT13 built"): one's release must not take what the other reads.
+        env = self.fake_tools("/run/bko-store/ttyS0/sdb1")
+        d = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        devs = {s["device"]: s for s in d["stores"]}
+        self.assertEqual((devs["/dev/sdb1"]["top"], devs["/dev/sdb1"]["mounted_here"]), (str(self.t / "base" / "sdb1"), True))
+        calls = (self.t / "calls").read_text().splitlines()
+        self.assertEqual([c.split()[-1] for c in calls], [str(self.t / "base" / "sdb1"), str(self.t / "base" / "sdb2")])
+        f = store.foreign
+        self.assertTrue(f("/run/bko-store/sdb1", "/run/bko-store/tty1"))
+        self.assertTrue(f("/run/bko-store/ttyS0/sdb1", "/run/bko-store/tty1"))
+        self.assertFalse(f("/run/bko-store/tty1/sdb1", "/run/bko-store/tty1"))
+        self.assertFalse(f("/run/bko-store/sdb1", "/run/bko-store"), "the one folder of an older bko-rescue: its own")
+        self.assertTrue(f("/run/bko-store/tty1/sdb1", "/run/bko-store"))
+        self.assertFalse(f("/media/usb", "/run/bko-store/tty1"), "the person's own mounts are read as before")
+        self.assertFalse(f("/run/bko-storex/a", "/run/bko-store/tty1"))
+
     def test_scan_unmounts_what_holds_no_store(self):
         env = self.fake_tools(None)
         exe(self.t / "bin" / "mount", "#!/bin/sh\necho \"mount $*\" >>%s/calls\n" % self.t)

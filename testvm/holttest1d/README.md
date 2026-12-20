@@ -1581,6 +1581,110 @@ PLAT`, as ImgTest2 leaves it) and the RAM disk, as `+img` does:
       setsid -f ./cmp-run.sh --reserve D M \
         sudo -E testvm/holttest1d/ht1.sh GUEST RUN >/bkoscratch/holttest1d/RUN-GUEST-espfmt.log 2>&1 </dev/null
 
+## bko-rescue on the serial console: HT_VARIANT=rescue
+
+`HT_VARIANT=rescue` (docs/design/rescue-tui.md, RT14; built 2026-12-19 on
+the branch `bko-rescue`) is an `+img` run, in `RUN/GUEST-rescue`
+(`GUEST-rescue-full` with `HT_RESCUE_UI=full`), whose rebuild is
+bko-rescue's, answered over the image's serial console as a person would,
+instead of `bko-holt load`'s stages over SSH.  Source, backup and verify
+are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
+
+- `config-part.py` writes the source's `system.json` (its dump as the
+  layout, the backup's hostname and repository ID, the repository where
+  the image sees it, a typed password) onto the image's BACKOTTER partition
+  in the run's overlay, before the image boots: only the 64 KiB chunks it
+  changed go into the overlay (`qemu-io write -s`), read back after; the
+  pinned image is never written.
+- This copy's launcher replaces the image's over SSH (RT13's launchers are
+  newer than any image so far): on Linux the serial getty is restarted
+  into it (the run's sshd first moved into a scope of its own, or the
+  restart would take it); on FreeBSD, NetBSD, OpenBSD and DragonFly the
+  root is remounted read-write and the image reboots into it, and
+  img-boot.py starts sshd again from its menu; Haiku's (its
+  `stick/haiku/console` and `on-serial.py`) the same, its BFS root being
+  writable already; on illumos, whose root is the boot archive in RAM, the
+  run's sshd is started again in a contract of its own (`ctrun`, from
+  img-boot.py's own sshd line) and the serial console's SMF instance
+  (`backotter/console:serial`) is restarted into it from the shell
+  img-boot.py left (an image without `ctrun`: that shell execs the
+  launcher as `on-tty` starts it).  `logs/rescue-image.txt` has the
+  image's bko-rescue version and each file's sha256, read back over SSH
+  and hashed on the host (the illumos image has no sha256 tool).
+- `rescue-drive.py` connects to img-boot.py's relay (`IMG_BOOT_RELAY`, a
+  Unix socket in R), reads `bko-rescue --profile` in bko-rescue's own
+  shell, and answers: the machine, the password, the newest backup, each
+  old disk onto its target, Review's confirmations, Restore, Done.  Plain
+  mode (`TERM=dumb`'s numbered questions), or `HT_RESCUE_UI=full`, where
+  every byte after the first screen goes through `testvm/rescue/screen.py`
+  (a sequence outside the console's profile is a FAIL) and the Done box
+  must draw whole.  `logs/rescue/` has the transcript, the profile and
+  `result.json`.
+- Then `load --only status` must say partition, format and close done and
+  nothing next (on the BSDs format's datasets of a pool close exported, which
+  status can't see, are a note), and the decoy must keep its filesystem.
+
+No refusals, dry run or stage-by-stage load: bko-rescue's one `load
+--through close` is the rebuild.  It writes no Test2 ledger row (no cell is
+a rescue one), and its lines are `# t2-only: rescue` blocks.  Not built yet,
+and refused at the start (exit 2), never run with a setting dropped:
+GELI or softraid sources, UEFI sources (bko-rescue's load
+writes NVRAM, and verify boots on a fresh one), arm64 guests (the getty
+restart is ttyS0's), and `HT_FIT`, `HT_REFORMAT`, `HT_POOLS` (so
+`truenas25-mirror`, unless `HT_POOLS` is set, empty), `HT_THROUGH`,
+`HT_RESUME` and `HT_QUICK`, which bko-rescue's one load doesn't take.  On
+the BSDs it stopped at the disk chooser: bko-holt's plan refused every disk
+when the repository is on a mount other than `/` (docs/design/rescue-tui.md,
+"What RT14 built"), fixed in bko-holt (`holds()`: an empty device number
+matches nothing); with that bko-holt and this branch's bko-rescue put on
+the image (`HT_RESCUE_HOLT`, `HT_RESCUE_BIN`) freebsd15, openbsd8, netbsd11
+and dragonfly6 pass, plain and full (2026-12-20), and omnios60 too, the
+same day.  Haiku publishes a new table's partitions only at boot: there
+bko-holt stops after partition (exit 6) and bko-rescue shows Restart to go
+on; the driver presses Restart (its exit 3), ht1-bsd.sh waits for the
+restart, readies the disks and the repository again (status and bko-holt's
+partition records in `logs/rescue-status-restarted.txt`), and runs the
+driver again with `--resume`, which requires Resume's Go on and goes on to
+Done (the first pass in `logs/rescue-1/`, `logs/rescue-drive-1.log`;
+docs/design/rescue-tui.md, "Haiku: the restart after partitioning").
+A restart asked for anywhere else is a FAIL.  The driver's `--backup-disk`
+(the repository's disk, by name; not on illumos, whose rows show models)
+requires bko-rescue to say it "holds the backup being restored" and fails
+a chooser that offers it.  `logs/rescue-plan.txt` has the image's df and
+bko-holt's plan without `--map`, as Disks asks it.  On illumos every
+virtio disk is a "Virtio Block Device" with no serial in bko-holt's plan,
+so the decoy is made 2 GiB bigger there and the driver picks a target its
+chooser doesn't name by its size (`--target-size`, given there alone: on
+the other systems the decoy is the target's size, so a size could pick it;
+the chooser is read once its redraw has ended).  The driver puts
+each `--map` pair onto the old disk whose row names its source (a disk shown
+by its model goes by position), and stops when the rows aren't one a pair.
+A decoy whose label blkid can't find (exit 2) is a FAIL; only no answer
+over ssh is a HARNESS.  A run whose bko-rescue doesn't reach Done skips
+verify.  The ok line names the bko-rescue it drove (its version, which has
+no commit, its sha256's head, the pin's or `HT_RESCUE_BIN`'s): a PASS
+without `HT_RESCUE_BIN` tests the pin's bko-rescue, not this copy's.  Every
+file put on the image (launcher, bko-rescue, bko-store) is checked by its
+sha256 before it is renamed into place.  On FreeBSD and NetBSD the harness
+loads the zfs module before bko-rescue when the image hasn't (bko-holt's
+plan loads it, a source without ZFS too, and its version line would land on
+the screen): the ok line carries that as a known finding.  A run whose
+phases didn't all run (a shell error in one ends the phase loop) is a
+harness FAIL, not a PASS.
+`HT_RESCUE_BIN=FILE` puts FILE on the image as its bko-rescue, for one newer
+than the pin's (ht1.sh with this copy's bko-store beside it; ht1-bsd.sh onto
+the root with the launcher, before the reboot or the console's restart).
+On the BSDs, illumos and Haiku `HT_RESCUE_HOLT=FILE` puts FILE there as the
+image's bko-holt too, the one
+bko-rescue's plan and load run (source, backup and verify keep the pin's):
+build both natively with `build-holt.sh` (`HOLT_CRATE=rescue` for
+bko-rescue) into a directory of the run's own.  It needs the pin and the RAM disk, as `+img` does, and mtools
+and qemu-io on the host:
+
+    cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \
+      setsid -f ./cmp-run.sh --reserve 6 5 \
+        sudo -E testvm/holttest1d/ht1.sh GUEST RUN >/bkoscratch/holttest1d/RUN-GUEST-rescue.log 2>&1 </dev/null
+
 ## Where a run works, and what it keeps
 
 All three drivers write the same way, through `ht1-lib.sh`:
@@ -1837,7 +1941,9 @@ Each run also records, in `logs/`:
   ht1.sh, of the run's copy of it in the share), rustic-bko, the driver,
   ht1-lib.sh, judge.py, fsmeta.py, vm-run, vm-mount and the debs and
   bcachefs; the rescuer image and the guest's disks (size, mtime, inode,
-  and the rescuer's `.sha256`).  The report's `binaries:` line has
+  and the rescuer's `.sha256`); for `HT_VARIANT=rescue`, also the sha256
+  of rescue-drive.py, config-part.py, img-boot.py, drive.py, screen.py and
+  the launchers the run puts on the image.  The report's `binaries:` line has
   bko-holt's and rustic-bko's sums, and where rustic-bko came from.
   ht1.sh's report also has a `note:` line naming any setting for debugging
   or tests that is set (`HT_QUICK`, `HT_THROUGH`, `HT_KEEP`, `HT_FAIL_AT`,

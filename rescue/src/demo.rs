@@ -1010,7 +1010,8 @@ pub const CMDS_MAX: usize = 5000;
 /// gauge shows them: one JSON object a line, `start` (format
 /// `bko-holt-events`, schema 1, `stages`, `commit`, `dry_run`) first, then
 /// `problems`, `stage`, `skip`, `cmd`, `cmd_done`, `progress`, `warning`,
-/// `stopping`, `stage_done`, `failed`, and `end` (`exit`, `stopped`) last;
+/// `stopping`, `stage_done`, `restart_needed`, `failed`, and `end` (`exit`,
+/// `stopped`) last;
 /// or, instead of all of them, one `bko-holt-error` document.  An event
 /// or field it doesn't know is skipped; a value it acts on and doesn't
 /// know fails closed (a skip's unknown reason, a failure's unknown code);
@@ -1051,6 +1052,9 @@ pub struct Follow {
     /// stage's key steps ran and bko-holt wiped its own keys; bko-rescue
     /// wipes its secrets (restore.rs).
     pub keys_done: bool,
+    /// A `restart_needed` event came (Haiku, RT14): the stage the run goes
+    /// on from once the machine has restarted.
+    pub restart_next: Option<Clean>,
     pub failed: Option<Failure>,
     /// A `problems` event's codes and texts: nothing ran.
     pub problems: Option<Vec<(Clean, Clean)>>,
@@ -1412,6 +1416,7 @@ impl Follow {
             }
             "warning" => self.warnings += 1,
             "keys_done" => self.keys_done = true,
+            "restart_needed" => self.restart_next = Some(Clean::line(v.get_str("next").unwrap_or("?"), 32)),
             "stopping" => {
                 self.stopping = true;
                 self.now = Some(Clean::ours("stopping after the command now running"));

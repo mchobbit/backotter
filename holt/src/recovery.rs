@@ -250,14 +250,14 @@ pub fn generate() -> Result<Words, String> {
 /// even on a system that was never seeded (no hardware source, no saved
 /// seed: entropy(7)), and nothing here can tell.
 #[cfg(target_os = "linux")]
-const RANDOM_DEVICE: &str = "/dev/random";
+pub(crate) const RANDOM_DEVICE: &str = "/dev/random";
 #[cfg(not(target_os = "linux"))]
-const RANDOM_DEVICE: &str = "/dev/urandom";
+pub(crate) const RANDOM_DEVICE: &str = "/dev/urandom";
 
 /// 16 bytes from the random device at PATH.  A plain file there (a bare
 /// chroot's /dev, say) is refused, and so are 16 equal bytes: a broken source
 /// such as /dev/zero in its place, not chance (one in 2^120).
-fn random_bytes(path: &str) -> Result<[u8; 16], String> {
+pub(crate) fn random_bytes(path: &str) -> Result<[u8; 16], String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)
         .map_err(|e| format!("can't open {path}, the system's random source: {e}"))?;

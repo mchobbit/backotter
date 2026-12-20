@@ -342,6 +342,21 @@ class Screen(unittest.TestCase):
             for text in (f"echo BKO-VGA-0A1B2C3D >{l1.SERIAL_DEV[p]}\n", boot_test.POWEROFF.get(p, "shutdown -p now")):
                 l1.type_keys(lambda s, c, a: None, "/s", text)
 
+    def test_the_shells_keys_follow_what_the_console_shows(self):
+        # Before RT13 the old menu's item 1; since, bko-rescue's s (after a Tab off a text field),
+        # or plain mode's s and Enter (rescue-tui.md, D7).
+        k = lambda t: l1.shell_keys(boot_test, t)
+        self.assertEqual(k(b"BackOtter rescue stick (placeholder console) on x\r\nChoose [1-6]: "), "1\n")
+        self.assertEqual(k(b"\x1b[7m Arrows: move | Enter: pick | s: shell | L: lines | C: colour | P: plain"), "s")
+        self.assertEqual(k(b"\x1b[7m Tab: next | s: shell | L: lines | C: colour | P: plain"), "\ts")
+        self.assertEqual(k(b"1) Type a location\r\nChoose [1-2, s]: "), "s\n")
+        self.assertEqual(k(b""), "\ts", "nothing seen")
+        # The last one counts: the old menu after bko-rescue's screen (menu in its shell).
+        self.assertEqual(k(b"\x1b[7m Tab: next | s: shell | L: lines | C: colour | P: plain\x1b[0m Choose [1-4]: "), "1\n")
+        for keys in ("s", "\ts", "s\n", "1\n"):
+            l1.type_keys(lambda s, c, a: None, "/s", keys)
+        self.assertIn("/dev/vcs1", l1.VCS_TEXT)
+
     def test_release_nic_reaches_nothing_outside(self):
         # The release boot types on the screen: its one NIC is slirp with restrict=on (QEMU's
         # default NIC, which boot-test.py's command gets, reaches the internet), the key login's

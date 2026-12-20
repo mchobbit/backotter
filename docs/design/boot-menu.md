@@ -65,7 +65,9 @@ the stock firmware entries      (as today: "Boot from next volume" and the like)
 ```
 
 "BackOtter menu" is today's console menu (Shell, Allow remote access, Reboot,
-Power off, Back up, Restore), and bko-rescue's TUI once RT13 lands. The shell
+Power off, Back up, Restore), and bko-rescue's TUI since RT13 (rescue-tui.md,
+"What RT13 built"; the menu stays reachable from it, and the titles are
+unchanged). The shell
 stays the console's item 1, not a GRUB entry. "Reboot" is GRUB's own `reboot`,
 with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
 
@@ -571,12 +573,15 @@ Other Options...                    other
     BackOtter menu (serial console ttyS0)             other>bko-rescue-serial
     BackOtter menu (run from RAM)                     other>bko-rescue-toram          toram
     BackOtter menu (run from RAM, serial console)     other>bko-rescue-toram-serial   toram
+    BackOtter rescue (dry run)                        other>bko-rescue-dry-run        bko.dry-run
     Reboot                                            other>bko-reboot                (GRUB reboot)
     UEFI firmware settings                            other>bko-fwsetup               (UEFI only)
     the stock firmware entries
 ```
 
-(ttyAMA0 on arm64. On a `--test` image the top two also carry
+(The dry run's entry since RT13: the console runs `bko-rescue --dry-run`;
+rescue-tui.md, "Dry run" and "What RT13 built".  It isn't one of `boot.env`'s
+harmless defaults.  ttyAMA0 on arm64. On a `--test` image the top two also carry
 `console=tty0 console=ttyS0,115200n8` (ttyAMA0 on arm64), so boot-test can
 boot them; a release image's top two have no `console=`.)
 

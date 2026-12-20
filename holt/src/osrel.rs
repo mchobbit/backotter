@@ -119,7 +119,11 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// OS 24.04 (Ubuntu 24.04 underneath, its own kernel) does too: LVM VG
 /// `system` inside LUKS2 (`crypt_dev_<dev>`), an ext3 /boot, GRUB through
 /// shim in EFI/tuxedo, shim also the fallback loader in EFI/BOOT
-/// (docs/design/tuxedo.md).  Arch
+/// (docs/design/tuxedo.md).  Linux Lite 8.2 says it is Ubuntu 26.04
+/// (`ID=ubuntu`, `VERSION_ID="26.04"`, only `PRETTY_NAME` names it), so the
+/// Ubuntu 26.04 row takes it with no row of its own; its test is the
+/// guest `linuxlite82` (testvm/make-linuxlite.sh; `HoltTest1` by hand, in
+/// no family yet) and its scenario `scenarios/linuxlite.rs`.  Arch
 /// and Artix have mkinitcpio and grub-mkconfig, Alpine mkinitfs and
 /// grub-mkconfig, Fedora dracut and grub2-mkconfig; `AerynOS`'s initramfs
 /// comes prebuilt with its kernel, and systemd-boot boots it.  Chimera
@@ -889,6 +893,36 @@ pub(crate) mod tests {
         let devuan = parse("ID=devuan\nID_LIKE=debian\nVERSION_ID=13\n");
         assert!(check_supported(Some(&devuan)).is_err());
         assert!(check_supported(None).unwrap_err().contains("os-release"));
+    }
+
+    /// Linux Lite 8.2's /usr/lib/os-release (/etc/os-release links to it),
+    /// from the vendor ISO's casper/filesystem.squashfs: Ubuntu's own file
+    /// but for `PRETTY_NAME`.
+    const LINUXLITE82: &str = "PRETTY_NAME=\"Linux Lite 8.2\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\nVERSION=\"26.04.1 LTS (Resolute Raccoon)\"\nVERSION_CODENAME=resolute\nID=ubuntu\nID_LIKE=debian\nHOME_URL=\"https://www.ubuntu.com/\"\nSUPPORT_URL=\"https://help.ubuntu.com/\"\nBUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"\nPRIVACY_POLICY_URL=\"https://www.ubuntu.com/legal/terms-and-policies/privacy-policy\"\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n";
+
+    /// Linux Lite 8.2 is supported by the Ubuntu 26.04 row (no row of its
+    /// own); not at another Ubuntu major.
+    #[test]
+    fn linuxlite82() {
+        let o = parse(LINUXLITE82);
+        assert_eq!(o.get("ID"), Some("ubuntu"));
+        assert_eq!(o.get("VERSION_ID"), Some("26.04"));
+        assert_eq!(o.get("PRETTY_NAME"), Some("Linux Lite 8.2"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert_eq!(
+            SUPPORTED
+                .iter()
+                .filter(|(i, v, _)| *i == "ubuntu" && *v == "26")
+                .map(|r| r.2)
+                .collect::<Vec<_>>(),
+            ["Ubuntu 26.04"]
+        );
+        assert!(!supported_names().contains("Linux Lite"));
+        let e = check_supported(Some(&parse(&LINUXLITE82.replace("26.04", "22.04")))).unwrap_err();
+        assert!(
+            e.starts_with("this is Linux Lite 8.2 (ID=ubuntu, VERSION_ID=22.04)"),
+            "{e}"
+        );
     }
 
     /// The installed forky system's /etc/os-release (base-files, Debian

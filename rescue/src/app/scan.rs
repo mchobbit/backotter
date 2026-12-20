@@ -128,18 +128,46 @@ fn path_ok(p: &str) -> bool {
     p.starts_with('/') && !p.chars().any(char::is_control)
 }
 
-/// `bko-store scan --json`.
+/// The variable the Linux console sets for each bko-rescue it starts: its
+/// own folder for the scan's mounts, `/run/bko-store/<tty>` (rescue-tui.md,
+/// "What RT13 built").  tty1 and the serial console each run a bko-rescue;
+/// with one folder between them, one's scan or release would unmount what
+/// the other reads or kept.
+pub const BASE_VAR: &str = "BKO_STORE_BASE";
+/// Where every scan's folder is (bko-store's SCAN_ROOT).
+const BASE_ROOT: &str = "/run/bko-store/";
+
+/// `--base DIR` for BASE, when it is a folder of its own in /run/bko-store
+/// (one name, no control characters, not `.` or `..`); else nothing, and
+/// bko-store's default, /run/bko-store.
+fn base_args(base: Option<&str>) -> Vec<std::ffi::OsString> {
+    match base.and_then(|b| b.strip_prefix(BASE_ROOT)) {
+        Some(n) if !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.chars().any(char::is_control) => {
+            vec!["--base".into(), format!("{BASE_ROOT}{n}").into()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn base_env() -> Option<String> {
+    std::env::var(BASE_VAR).ok()
+}
+
+/// `bko-store scan --json [--base DIR]`.
 pub fn cmd(prog: &Path) -> Cmd {
-    let mut c = Cmd::new(prog, vec!["scan".into(), "--json".into()]);
+    let mut args: Vec<std::ffi::OsString> = vec!["scan".into(), "--json".into()];
+    args.extend(base_args(base_env().as_deref()));
+    let mut c = Cmd::new(prog, args);
     c.stdout_max = super::DOC_MAX;
     c.timeout_ms = SCAN_MS;
     c
 }
 
-/// `bko-store release [--keep PATH]`: the scan's mounts unmounted, but
-/// the one PATH (the chosen repository, a local path) is in.
+/// `bko-store release [--base DIR] [--keep PATH]`: the scan's mounts
+/// unmounted, but the one PATH (the chosen repository, a local path) is in.
 pub fn release_cmd(prog: &Path, keep: Option<&str>) -> Cmd {
     let mut args: Vec<std::ffi::OsString> = vec!["release".into()];
+    args.extend(base_args(base_env().as_deref()));
     if let Some(k) = keep {
         args.push("--keep".into());
         args.push(k.into());
@@ -305,6 +333,18 @@ mod tests {
         assert!(read(&doc(r#"{"id":"x","repo":"relative/repo"}"#)).is_err());
         assert!(read(&doc(r#"{"id":"x"}"#)).is_err());
         assert_eq!(read(&doc("")).unwrap(), vec![], "a store with no machine isn't listed");
+    }
+
+    #[test]
+    fn a_consoles_own_base_and_nothing_else() {
+        let a = |b: &str| base_args(Some(b)).iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(a("/run/bko-store/tty1"), ["--base", "/run/bko-store/tty1"]);
+        assert_eq!(a("/run/bko-store/ttyS0"), ["--base", "/run/bko-store/ttyS0"]);
+        for bad in ["", "/run/bko-store", "/run/bko-store/", "/run/bko-store/..", "/run/bko-store/.", "/run/bko-store/a/b",
+                    "/tmp/x", "/run/bko-store/a\nb", "run/bko-store/tty1"] {
+            assert!(a(bad).is_empty(), "{bad:?}");
+        }
+        assert!(base_args(None).is_empty());
     }
 
     /// holt-json.md's open question 46, as `bko-store q46` picks them.

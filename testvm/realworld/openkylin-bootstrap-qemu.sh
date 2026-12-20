@@ -115,9 +115,16 @@
 #   uefi-vars.fd      OVMF's variables, with grub-install's entry
 #   vm-run-options    --uefi --no-secure-boot --memory GUEST_MEM
 #   id_ed25519{,.pub} root's login key (KEYS_DIR's authorized_keys)
-#   luks-passphrase   the volume's passphrase, as typed (no final newline)
+#   luks-passphrase   the volume's passphrase, as typed (no final newline);
+#                     none with LAYOUT=custom (no LUKS volume)
 # DIR and DIR.part must not exist (checked before anything is made); DIR is
-# made as DIR.part and renamed at the end.
+# made as DIR.part and renamed at the end.  With LAYOUT=custom (below) it
+# builds HoltTest1's second openKylin guest, openkylin-custom (DIR
+# ~/backotter-work/vms/openkylin-custom; the user's request, 2026-12-20:
+# "Run HoltTest1 on the custom layout"): the same steps on the custom
+# layout's 256 GiB virtio disk (vda1 to vda7), nothing typed, the custom
+# layout's checks of the installed system (custom_booted) on vda, with
+# virtio_blk in the booted initramfs (MODULES=dep) or the kernel.
 #
 # LAYOUT=custom (default: default) rehearses openkylin-bootstrap.sh --layout
 # custom (docs/design/openkylin-custom.md: the installer's custom-partition
@@ -140,8 +147,9 @@
 # unit but the known ones, and saves systemctl status of data.mount,
 # var-srv.mount and srv.mount; then bs1-adopt says "no LUKS volume ...
 # nothing to do" and writes no record, twice, the second changing nothing.
-# GUEST_OUT is refused with it (a second openKylin guest is the user's
-# call).
+# With GUEST_OUT (the openkylin-custom guest, above) the openkylin boot is
+# of the disk alone and has no bs1-adopt; then the guest's folder, as the
+# default layout's.
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
@@ -197,8 +205,9 @@ guest_out_ok() {
 }
 # guest_dir DISK VARS KEYS PASS DIR: ht1.sh's guest folder DIR (NAME, DIR's
 # name): NAME.qcow2 from DISK, uefi-vars.fd from VARS, vm-run-options, root's
-# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS; made in DIR.part,
-# then renamed.
+# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS (none for an empty
+# PASS: LAYOUT=custom, no LUKS volume, so ht1.sh types nothing and gives
+# vm-mount no key); made in DIR.part, then renamed.
 guest_dir() {
     local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
     name=$(basename "$out") tmp=$out.part
@@ -209,14 +218,13 @@ guest_dir() {
         echo "--uefi --no-secure-boot --memory $GUEST_MEM" >"$tmp/vm-run-options" &&
         install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
         install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
-        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        { [[ -z $pass ]] || install -m 600 "$pass" "$tmp/luks-passphrase"; } &&
         mv "$tmp" "$out"
 }
 tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
 read -r TDEV PP MAP <<<"$tdev"
 LUKSP=${PP}3                    # the LUKS2 volume, 10partition-efi's third partition
 if [[ -n $GUEST_OUT ]]; then
-    [[ $LAYOUT != custom ]] || die "GUEST_OUT with LAYOUT=custom: a second openKylin guest for HoltTest1 is the user's call (docs/design/openkylin-custom.md, section 7)"
     [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: MODULES=dep builds the initramfs for the disk the install saw, and ht1.sh boots on virtio"
     [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
     guest_out_ok "$GUEST_OUT" || exit 1
@@ -643,6 +651,14 @@ custom_booted() {
     echo "  the initramfs GRUB boots: $initrd"
     on root "lsinitramfs '$initrd' | sed 's|^\./||'" >"$W/$n-initrd-list.txt" 2>&1 || true
     check "that initramfs has xfs.ko (MODULES=dep took the root's)" grep -qE '(^|/)kernel/fs/xfs/xfs\.ko(\.[a-z0-9]+)?$' "$W/$n-initrd-list.txt"
+    # On virtio (the openkylin-custom guest): the disk's driver too, which
+    # ht1.sh's boots of the source and the restored disk need (or the
+    # kernel's own, built in).
+    if [[ $TARGET_BUS == virtio ]]; then
+        on root 'grep -h virtio_blk /lib/modules/$(uname -r)/modules.builtin' >"$W/$n-builtin-virtio.txt" 2>&1 || true
+        check "virtio_blk is in that initramfs (MODULES=dep took the disk's) or built into the kernel" \
+            sh -c "grep -qE '(^|/)virtio_blk\\.ko(\\.[a-z0-9]+)?\$' '$W/$n-initrd-list.txt' || grep -qE '(^|/)virtio_blk\\.ko\$' '$W/$n-builtin-virtio.txt'"
+    fi
 }
 # adopt_custom: as adopt, on the custom layout: bs1-adopt finds no LUKS
 # volume and does nothing about one (no record, crypttab as it was); a
@@ -731,7 +747,10 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    if [[ -n $GUEST_OUT ]]; then
+    if [[ -n $GUEST_OUT && $LAYOUT == custom ]]; then
+        echo "== openkylin: the disk alone (HoltTest's guest, ${GUEST_MEM} MiB), from NVRAM, nothing typed (no LUKS volume)"
+        vm openkylin
+    elif [[ -n $GUEST_OUT ]]; then
         echo "== openkylin: the disk alone (HoltTest's guest, ${GUEST_MEM} MiB), from NVRAM, the passphrase typed"
         vm openkylin
     elif [[ $LAYOUT == custom ]]; then
@@ -792,9 +811,10 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
-# --layout custom: no LUKS volume, so no drive or nodrive boots (and no
-# guest: GUEST_OUT is refused with it).
-if [[ $LAYOUT == custom ]]; then
+# --layout custom: no LUKS volume, so no drive or nodrive boots; with
+# GUEST_OUT (the openkylin-custom guest) the folder below, as the default
+# layout's.
+if [[ $LAYOUT == custom && -z $GUEST_OUT ]]; then
     if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
     echo PASS
     exit 0
@@ -812,7 +832,7 @@ if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then
         echo "  note  no virt-fw-vars here: the store's entry not read back (the boot above came through it)"
     fi
     ((${#fails[@]})) ||
-        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519, luks-passphrase)" \
+        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519${PASS:+, luks-passphrase})" \
             guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
 elif ((${#fails[@]} == 0)) && [[ $family == D ]]; then
     echo "== openkylin-drive: the disk and $BIG, nothing typed"

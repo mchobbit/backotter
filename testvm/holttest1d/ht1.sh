@@ -2203,7 +2203,9 @@ done
 grub2-editenv /boot/grub2/grubenv set default="$id" && echo "$id"'
 OSTREE_UNSET='grub2-editenv /boot/grub2/grubenv unset default'
 # t2-only: kylin
-# openKylin (docs/design/openkylin.md "HoltTest guest") boots Debian's GRUB
+# openKylin (docs/design/openkylin.md "HoltTest guest": both guests,
+# openkylin and openkylin-custom, whose /boot is the second partition too,
+# the openkylin* glob below) boots Debian's GRUB
 # from (,gpt2)/grub: grub-editenv, /boot/grub/grubenv (there, empty, from
 # the install), and a grub.cfg (ostree's, in /boot/loader, linked from
 # /boot/grub) made by grub-mkconfig, whose header boots next_entry once and

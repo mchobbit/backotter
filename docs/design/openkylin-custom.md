@@ -429,8 +429,9 @@ Add a paragraph for `--layout custom`: the preseed, the scripts that run
   guest, MemTotal about 8,140,000 kB: backup 29127, swap 9539, root 102400,
   data 110326, srv 8192, p7 9536. At 96 GiB root would fall in the middle
   range (half of 61629: 30814) instead; the test pins both.
-- `GUEST_OUT` with `LAYOUT=custom`: refused (a second openKylin guest needs
-  the user's OK; section 7).
+- `GUEST_OUT` with `LAYOUT=custom`: refused at first (section 7); since the
+  user's request of 2026-12-20 it builds the `openkylin-custom` HoltTest guest
+  (openkylin.md, "HoltTest guest", "The second guest").
 - No disk-passphrase made or staged (the drive's keys/ get the three ssh
   files); no `typer` at the first boot (nothing asks); no
   openkylin-drive/openkylin-nodrive boots (no LUKS family).
@@ -643,6 +644,12 @@ vm-mount/ht1 work for plain partitions with XFS physical root and the
 missing /data (its `kylin` blocks assume the default layout). Recommendation:
 none; ask the user if they want one (Q6).
 
+Answered (user, 2026-12-20): "Run HoltTest1 on the custom layout". The
+`openkylin-custom` guest (`LAYOUT=custom GUEST_OUT=...`, virtio, 256 GiB) and
+what vm-mount and ht1.sh needed for it are in openkylin.md, "HoltTest guest",
+"The second guest": ht1.sh's `openkylin*` branches already fit it, and
+vm-mount's kylin block mounts the XFS root's snapshot with `nouuid`.
+
 ## 8. BS1: BackShot1 on the custom layout
 
 ### 8.1 What already holds
@@ -733,7 +740,7 @@ Design (an openKylin arm, keyed on os-release `ID=openkylin` with
   false, the same `waiting` text, notes pointing here.
 - README.md (backshot1): the openKylin lines: both layouts, the row, the
   openKylin arm of bs1-ostree.
-- vm-mount/ht1: no change (no guest, section 7).
+- vm-mount/ht1: no change for BackShot1; for the HoltTest guest see section 7.
 
 Tests: `python3 -m pytest -q testvm/test2/tests/test_bs1_openkylin.py
 testvm/test2/tests/test_bs1_ostree.py testvm/test2/tests/test_ostree_paths.py`

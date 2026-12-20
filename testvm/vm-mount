@@ -1707,7 +1707,11 @@ if [[ -n $ostree_dep || -d $mp/ostree/deploy ]] && compgen -G "$mp/ostree/pkgs/o
         if [[ $ro == yes ]]; then
             umount "$mp"
             kcow=$(xfs_replay_snapshot "$root") || { undo; die "openKylin: no snapshot of $root to make ${kmiss//$'\n'/ } in"; }
-            mount "$kcow" "$mp" || { undo; die "openKylin: could not mount the snapshot of $root"; }
+            # The custom layout's XFS physical root (openkylin-custom;
+            # docs/design/openkylin-custom.md): nouuid, as mount_fs gives
+            # every XFS (a restore's or another copy's of the same UUID).
+            kopt=(); [[ $(blkid -s TYPE -o value "$root" || true) != xfs ]] || kopt=(-o nouuid)
+            mount "${kopt[@]}" "$kcow" "$mp" || { undo; die "openKylin: could not mount the snapshot of $root"; }
         fi
         read -r ka km < <(stat -c '%X %Y' "$mp")
         for t in $kmiss; do mkdir -m 755 "$mp$t"; done

@@ -1802,6 +1802,127 @@ ledger; no Test2 cell exists for the guest.
   the snapshot: the backup's fstab and the fsmeta of `/` show them.
 - The guest's ~30 GiB qcow2 sits in the host's `~/backotter-work/vms`.
 
+#### The second guest: openkylin-custom (user, 2026-12-20)
+
+**The exception's extension.** The user asked (2026-12-20): "Run HoltTest1
+on the custom layout". That extends the exception above to a second
+openKylin guest, `openkylin-custom`, on the same terms: built on ONE farm
+host (Chopin) at `~/backotter-work/vms/openkylin-custom` and kept there,
+never put in the vm-store (no `vm-store publish`, no other host's copy). It
+is the custom layout's install ("Custom layout (A100, 2026-12-20)" below,
+docs/design/openkylin-custom.md) as `openkylin-bootstrap.sh --layout custom`
+leaves it, booted once. The default guest `openkylin` is unchanged.
+
+**How it is built.** `LAYOUT=custom GUEST_OUT=DIR openkylin-bootstrap-qemu.sh
+TEST_IMG ISO WORK_DIR [PORT]`. It is rehearsal thirteen's install with the
+default guest's GUEST_OUT steps, and these differences from the
+`openkylin` guest:
+
+- **The disk:** virtio-blk (`TARGET_BUS=virtio`, as for any GUEST_OUT),
+  serial `BKOOKYTEST`, **256 GiB** sparse (the custom rehearsal's size: root
+  takes autopart-efi-custom.sh's capped branch, 102400 MiB, as on the A100;
+  at 96 GiB it would get the middle range's half). Partitions vda1 to vda7:
+  ESP 512 (+1), /boot 2048, root (XFS) 102400, backup about 29127, data
+  (btrfs) about 110000, srv 8192, swap to the end (the exact backup, data
+  and swap sizes follow MemTotal under the GUEST_OUT firmware; the bootstrap
+  checks its own figures). About 30 GiB of it gets written (the squashfs
+  copy's freed blocks stay in the qcow2), so a ~30 GiB `openkylin-custom.qcow2`.
+- **Nothing typed**: no LUKS volume, so no disk-passphrase is made and the
+  folder has **no `luks-passphrase`**: ht1.sh then types nothing (its
+  `gpass` is empty), gives vm-mount no `--key` and load no `--key-file`, and
+  sets up no vm-luks-vm helper.
+- **The checks of the installed system** are the custom rehearsal's
+  (`custom_booted`): the seven partitions on vda (GPT names, types, file
+  systems, labels), `/sysroot` vda3 xfs and `/` its deployment `.1`, /boot
+  vda2, /boot/efi vda1, /data vda5 btrfs with /home and /root from it, vda6
+  ext4 at /var/srv (`/srv -> var/srv`), the physical root's `srv` empty,
+  /backup not mounted, vda7 the only swap, no dm device or crypttab line,
+  xfs.ko in the booted initramfs, plus **virtio_blk in that initramfs**
+  (MODULES=dep took the disk's driver, as the default guest's does) or built
+  into the kernel. No bs1-adopt, no drive boots.
+- **The folder**: `openkylin-custom.qcow2`, `uefi-vars.fd` (grub-install's
+  "openkylin" entry, ht1.sh's `GV_ENTRY`), `vm-run-options` (`--uefi
+  --no-secure-boot --memory 8192`), `id_ed25519{,.pub}`.
+
+On Chopin, from Bigfoot in this worktree (PORT 3018: not the rehearsal's
+3016 nor a by-hand HoltTest port; one build or rehearsal per port):
+
+```
+rsync -a --delete --exclude .git --exclude target ./ chopin:backotter-work/openkylin-wt/ &&
+  ssh chopin 'test ! -e ~/backotter-work/vms/openkylin-custom && mkdir -p /bkoscratch/openkylin-wt/guest-custom &&
+    cd ~/backotter-work && WEAR_TAG=openkylin:guest-custom setsid -f ./cmp-run.sh --reserve 0 10 \
+      env LAYOUT=custom GUEST_OUT=/home/m/backotter-work/vms/openkylin-custom DISK_DIR=/bkoscratch/openkylin-wt/guest-custom \
+      /home/m/backotter-work/openkylin-wt/testvm/realworld/openkylin-bootstrap-qemu.sh \
+      /bkoscratch/rebuild-inputs/kubuntu2604-rescue/rescue-test.img \
+      /bkoscratch/rebuild-inputs/openkylin3sp1/openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso \
+      /bkoscratch/openkylin-wt/guest-custom/w 3018 >/bkoscratch/openkylin-wt/guest-custom-build.log 2>&1 </dev/null'
+```
+
+It ends with `PASS` (the folder made) or `FAILED:` and the checks. On a PASS
+remove `/bkoscratch/openkylin-wt/guest-custom`; on a failure move it to
+`/bkoscratch/openkylin-wt/fail-guest-custom-N`. The same reservation as the
+default guest's: the 256 GiB disk is sparse, ~30 GiB of it written on
+/bkoscratch.
+
+**What ht1.sh and vm-mount do for it.** Every openKylin branch of ht1.sh is
+a `case $G in openkylin*)` or `[[ $G != openkylin* ]]`, so the custom guest
+takes the same steps as the default one, and none of them assumes LUKS or
+LVM:
+
+- the ostree baseline and the rollback (`OSTREE_OTHER`, `OSTREE_UNSET`,
+  `KYLIN_GRUBENV`): the custom layout's GRUB is the same installer's, with
+  /boot on the second partition (`(,gpt2)/grub`, `/boot/grub/grubenv`);
+- vm-mount: the XFS vda3 is the root the search finds (no fstab on vda1 or
+  vda2); kylin's overlays send it through `mount_ostree` (the default
+  deployment's fstab from etc-lower); fstab's `/boot`, `/boot/efi`, `/srv`
+  (vda6 at the physical root's `srv`, where bko-holt dump's `/srv` source
+  maps and load mounts it) and `/data` (type none: mounted as the btrfs
+  blkid finds, its top level) are mounted, the binds skipped, the noauto
+  `/backup` mounted by the kylin block; the physical root lacks `/data`
+  only (it has the installer's `srv` and `backup`), made with `--ro` in the
+  throwaway snapshot of vda3, now mounted with `nouuid` for an XFS (as
+  mount_fs mounts every XFS; the default guest's ext4 LV as before);
+  `kylin_lacks_check` holds the restored side's line (`/data`) to the
+  source's;
+- no luks-passphrase: nothing typed, no `--key`, no helper VM.
+
+ram-sizes.tsv's `openkylin-custom` row is the default guest's estimate, D 64
+M 9 (not measured; no LUKS, so the repository compresses): a disk-mode run.
+
+**The run** on Chopin (`HT_PORT` 2694, a free by-hand port that differs
+from the default guest's 2695; `okc1` the run's name; `HT_HOLT` a bko-holt
+built from this branch's head, x86-64 static, as the A100 run's: cargo on
+Chopin with `PATH=$HOME/.cargo/bin`, not build-holt.sh's shared bin):
+
+```
+ssh chopin 'cd ~/backotter-work && WEAR_TAG=ht1:okc1:openkylin-custom HT_PORT=2694 HT_RAM=0 \
+    HT_HOLT=/bkoscratch/openkylin-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 0 9 sudo -E /home/m/backotter-work/openkylin-wt/testvm/holttest1d/ht1.sh openkylin-custom okc1 \
+    >/bkoscratch/openkylin-wt/ht1-okc1.log 2>&1 </dev/null'
+```
+
+Records in `/bkoscratch/holttest1d/okc1/openkylin-custom/` (`report.txt`,
+`logs/backup-mount.log` and `logs/verify-mount.log` with vm-mount's "the
+physical root lacks: /data" lines, `logs/fsjudge.txt`, `logs/judge.txt`).
+
+**What to watch** (none of it run yet):
+
+- the installer's custom scripts (10partition-efi-custom,
+  13mount-target-custom) on a virtio disk: rehearsal thirteen and the A100
+  were NVMe; the bootstrap's table, fstab and mount checks stop it if they
+  name partitions otherwise;
+- virtio_blk in the MODULES=dep initramfs (the new check), and the first
+  boot from vda;
+- whether the install leaves `/boot/grub/grubenv` (OSTREE_OTHER refuses
+  none or an empty one) and `/run/ostree-booted`, as on the default layout;
+- the XFS features mkfs.xfs gave the root against the host's kernel
+  (vm-mount, the snapshot's log replay) and the rescuer's (load's mkfs.xfs);
+  `xfs_info /sysroot` is in the build's `openkylin-custom-facts.txt`;
+- `/srv`: the backup's tree has vda6 at `srv` (not `var/srv`), and the
+  restored disk's fsmeta of both;
+- the ~30 GiB qcow2 in Chopin's `~/backotter-work/vms`, beside the default
+  guest's.
+
 ## Custom layout (A100, 2026-12-20)
 
 Design and details: docs/design/openkylin-custom.md. The user's chosen layout,
@@ -1818,7 +1939,8 @@ Implemented (committed on os/openkylin; results below):
   with `custom`: no LUKS, no SM4/AF_ALG change, no disk passphrase.
 - `testvm/realworld/openkylin-bootstrap-qemu.sh`: `LAYOUT=custom` (256 GiB
   sparse disk so root takes the A100-like capped branch; no typed passphrase,
-  no drive/nodrive boots; `GUEST_OUT` refused with custom).
+  no drive/nodrive boots; with `GUEST_OUT` the `openkylin-custom` HoltTest
+  guest: "HoltTest guest", "The second guest").
 - `testvm/test2/tests/test_openkylin_bootstrap.py` (custom cases added).
 - holt: `holt/src/scenarios/openkylin_custom.rs` (HoltTest1 scenario).
 - BackShot1: openKylin arm of bs1-ostree/bs1-verify, README section, and the
@@ -1874,7 +1996,9 @@ Results (2026-12-20):
   system-ovl.conf, 3087e878, after review). Restaged, verify again:
   RESULT PASS (missing 33, added 308, changed 304, none unexpected).
 - Not done: the rollback deployment's boot (`check-boot`, needs the
-  console), HoltTest1 on this layout.
+  console). HoltTest1 on this layout (the user's request, 2026-12-20): the
+  `openkylin-custom` guest and ht1/vm-mount support are implemented ("HoltTest
+  guest", "The second guest"), not built or run yet.
 
 ## Rehearsal (QEMU, on a KVM host)
 

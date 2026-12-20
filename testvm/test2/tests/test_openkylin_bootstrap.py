@@ -2810,11 +2810,15 @@ class QemuCustom(unittest.TestCase):
         return Path(d)
 
     def test_refused_before_anything_is_made(self):
+        """LAYOUT=custom with GUEST_OUT (the openkylin-custom guest; the
+        user's request, 2026-12-20) is no longer refused as such: it is
+        held to GUEST_OUT's own refusals, before anything is made."""
         d = self.tmpdir()
         img = d / "img"
         img.write_bytes(b"x")
-        for env, want in (({"LAYOUT": "custom", "GUEST_OUT": f"{d}/vms/new"}, "GUEST_OUT with LAYOUT=custom"),
-                          ({"LAYOUT": "custom", "GUEST_OUT": f"{d}/vms/new", "TARGET_BUS": "virtio"}, "GUEST_OUT with LAYOUT=custom"),
+        (d / "vms" / "openkylin-custom").mkdir(parents=True)
+        for env, want in (({"LAYOUT": "custom", "GUEST_OUT": f"{d}/vms/openkylin-custom"}, "exists already"),
+                          ({"LAYOUT": "custom", "GUEST_OUT": f"{d}/vms/new", "TARGET_BUS": "nvme"}, "GUEST_OUT needs TARGET_BUS=virtio"),
                           ({"LAYOUT": "bogus"}, "LAYOUT=bogus: default or custom")):
             work = d / "work"
             r = subprocess.run([BASH, str(QEMU), str(img), str(img), str(work)], capture_output=True, text=True, timeout=30,
@@ -2822,7 +2826,58 @@ class QemuCustom(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, env)
             self.assertIn(want, r.stderr, env)
             self.assertFalse(work.exists(), env)
-            self.assertFalse((d / "vms").exists(), env)
+            self.assertFalse((d / "vms" / "new").exists(), env)
+        self.assertNotIn("GUEST_OUT with LAYOUT=custom", QTEXT)
+
+    def test_guest_out_custom_gets_past_the_refusals(self):
+        """LAYOUT=custom GUEST_OUT=NEW on virtio (its default then) passes the
+        refusals: the run goes on to WORK_DIR (here it stops at the missing
+        inputs, after making WORK_DIR, never NEW)."""
+        d = self.tmpdir()
+        work = d / "work"
+        r = subprocess.run([BASH, str(QEMU), str(d / "no-img"), str(d / "no-iso"), str(work)], capture_output=True,
+                           text=True, timeout=30,
+                           env={**os.environ, "LAYOUT": "custom", "GUEST_OUT": f"{d}/vms/openkylin-custom"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"no {d}/no-img or {d}/no-iso", r.stderr)
+        self.assertTrue(work.is_dir())
+        self.assertFalse((d / "vms").exists())
+
+    def test_guest_out_custom_flow(self):
+        """With GUEST_OUT the custom run boots the disk alone with nothing
+        typed, skips bs1-adopt, and ends in the guest's folder, not the
+        custom rehearsal's early PASS."""
+        self.assertIn('if [[ -n $GUEST_OUT && $LAYOUT == custom ]]; then\n'
+                      '        echo "== openkylin: the disk alone (HoltTest\'s guest, ${GUEST_MEM} MiB), from NVRAM, nothing typed (no LUKS volume)"\n'
+                      '        vm openkylin\n', QTEXT)
+        self.assertIn("[[ $LAYOUT == custom ]] || typer openkylin 30 ", QTEXT)
+        end = QTEXT.index("if [[ $LAYOUT == custom && -z $GUEST_OUT ]]; then\n    if ((${#fails[@]})); then")
+        guest = QTEXT.index("if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then\n    # HoltTest's guest")
+        self.assertLess(end, guest)
+        self.assertIn('guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"', QTEXT[guest:])
+        # The custom checks of the installed system run for the guest too.
+        self.assertIn("        if [[ $LAYOUT == custom ]]; then\n            custom_booted openkylin\n", QTEXT)
+        cb = function("custom_booted", QTEXT)
+        self.assertIn("if [[ $TARGET_BUS == virtio ]]; then", cb)
+        self.assertIn("virtio_blk is in that initramfs (MODULES=dep took the disk's) or built into the kernel", cb)
+
+    def test_virtio_blk_check(self):
+        """custom_booted's virtio_blk check: in the booted initramfs's
+        listing, or in modules.builtin; neither fails."""
+        cb = function("custom_booted", QTEXT)
+        line = cb[cb.index('sh -c "grep -qE'):]
+        line = line[:line.index("\n")]
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        for initrd, builtin, want in (("usr/lib/modules/7.0.0-1-generic/kernel/drivers/block/virtio_blk.ko.zst\n", "", 0),
+                                      ("lib/modules/k/kernel/drivers/block/virtio_blk.ko\n", "", 0),
+                                      ("kernel/fs/xfs/xfs.ko.zst\n", "kernel/drivers/block/virtio_blk.ko\n", 0),
+                                      ("kernel/fs/xfs/xfs.ko.zst\n", "", 1),
+                                      ("kernel/drivers/block/virtio_blk_extra.ko\n", "", 1)):
+            (d / "n-initrd-list.txt").write_text(initrd)
+            (d / "n-builtin-virtio.txt").write_text(builtin)
+            r = subprocess.run([BASH, "-c", f"W={d} n=n\n{line}"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, want, (initrd, builtin, r.stderr))
 
     def test_size(self):
         block = QTEXT[QTEXT.index("LAYOUT=${LAYOUT:-default}"):QTEXT.index("[[ $LAYOUT != custom ]] || SIZE=256G\n")]
@@ -2855,7 +2910,7 @@ class QemuCustom(unittest.TestCase):
         self.assertIn("for f in $KEYFILES; do put", QTEXT)
         self.assertIn("[[ $LAYOUT == custom ]] || typer openkylin 30 ", QTEXT)
         # The custom run ends after the openkylin boot: no drive, nodrive or guest.
-        end = QTEXT.index("if [[ $LAYOUT == custom ]]; then\n    if ((${#fails[@]})); then")
+        end = QTEXT.index("if [[ $LAYOUT == custom && -z $GUEST_OUT ]]; then\n    if ((${#fails[@]})); then")
         self.assertLess(QTEXT.index("vm openkylin drive\n"), end)
         for later in ("== openkylin-drive", "== openkylin-nodrive", "== guest: $GUEST_OUT"):
             self.assertLess(end, QTEXT.index(later))
@@ -3029,6 +3084,35 @@ class GuestOut(unittest.TestCase):
         self.assertFalse(out2.exists())
         self.assertTrue((d / "vms" / "openkylin2.part").exists())
 
+    def test_guest_dir_without_a_passphrase(self):
+        """LAYOUT=custom's guest (openkylin-custom): PASS empty, so no
+        luks-passphrase (ht1.sh then types nothing and gives vm-mount no key)."""
+        d = self.tmpdir()
+        stub = d / "bin"
+        stub.mkdir()
+        (stub / "qemu-img").write_text('#!/bin/sh\n[ "$1 $2 $3" = "convert -O qcow2" ] || exit 9\ncp "$4" "$5"\n')
+        (stub / "qemu-img").chmod(0o755)
+        keys = d / "keys"
+        keys.mkdir()
+        (keys / "id_ed25519").write_text("private\n")
+        (keys / "id_ed25519.pub").write_text("ssh-ed25519 AAAA test\n")
+        (d / "internal.qcow2").write_text("disk")
+        (d / "vars.fd").write_text("vars")
+        out = d / "vms" / "openkylin-custom"
+        rc, _, err = self.qsh(f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} '' {out}",
+                              {"PATH": f"{stub}:{os.environ['PATH']}"})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ["id_ed25519", "id_ed25519.pub", "openkylin-custom.qcow2", "uefi-vars.fd", "vm-run-options"])
+        self.assertEqual((out / "vm-run-options").read_text(), "--uefi --no-secure-boot --memory 8192\n")
+        self.assertFalse((d / "vms" / "openkylin-custom.part").exists())
+        # ht1.sh's lookup of a guest's passphrase finds none there.
+        ht1 = (TESTVM / "holttest1d" / "ht1.sh").read_text()
+        look = next(l for l in ht1.splitlines() if l.startswith("gpass=\"\"; for f in "))
+        r = subprocess.run([BASH, "-c", f"W={d} G=openkylin-custom\n{look}\necho \"gpass=$gpass\""],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout, "gpass=\n", r.stderr)
+
     def run_qemu(self, env, work):
         """The script up to its refusals (nothing is made before them)."""
         img = self.tmp_file()
@@ -3081,6 +3165,7 @@ class GuestOut(unittest.TestCase):
         self.assertIn('guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"', QTEXT)
         self.assertIn('echo "== openkylin: the disk alone (HoltTest\'s guest, ${GUEST_MEM} MiB), from NVRAM, the passphrase typed"\n        vm openkylin\n',
                       QTEXT)
+        self.assertIn('the guest\'s folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519${PASS:+, luks-passphrase})', QTEXT)
 
 
 class RehearsalBs1(unittest.TestCase):

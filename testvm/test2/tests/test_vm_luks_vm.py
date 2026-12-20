@@ -413,6 +413,52 @@ class KylinLacks(unittest.TestCase):
         self.assertEqual(self.lacks(self.FSTAB, ("boot",)), self.LINE + "/backup /data\n")
         self.assertEqual(self.lacks(self.FSTAB, ("boot", "backup", "data")), self.LINE + "-\n")
 
+    # The custom layout's (openkylin-custom; docs/design/openkylin-custom.md):
+    # an XFS physical root with the installer's srv (and backup) in it, a
+    # swap partition, /srv and a btrfs /data typed none.
+    CUSTOM = ("UUID=0f6c / xfs rw,relatime,attr2,inode64 0 1\nUUID=5d2c /boot ext4 rw,relatime 0 0\n"
+              "UUID=A1B2-C3D4 /boot/efi vfat rw 0 0\nUUID=7e8f /backup ext4 noauto 0 0\nUUID=2b3c /srv ext4 rw,relatime 0 0\n"
+              "UUID=3c4d none swap defaults 0 0\nUUID=9a8b /data none rw,relatime 0 0\n"
+              "/data/home /home none defaults,bind 0 0\n/data/root /root none defaults,bind 0 0\n")
+
+    def test_custom_layout_lacks_data_only(self):
+        self.assertEqual(self.lacks(self.CUSTOM, ("boot", "backup", "srv")), self.LINE + "/data\n")
+        self.assertEqual(self.lacks(self.CUSTOM, ("boot", "backup")), self.LINE + "/data /srv\n")
+        self.assertEqual(self.lacks(self.CUSTOM, ("boot", "backup", "srv", "data")), self.LINE + "-\n")
+
+    def made(self, fstype, ro="yes"):
+        """The kylin block's making of the missing mount points, from its
+        text, with the host's commands stubbed: what it ran, in order."""
+        body = [b for g, b in Blocks().blocks(MOUNT.read_text()) if g == "kylin" and "kmiss=" in b][0]
+        snip = body[body.index("    kmiss=$(awk"):body.rstrip().rindex("fi")]
+        mp = self.d / "mp"
+        shutil.rmtree(mp, ignore_errors=True)
+        for t in ("boot", "backup", "srv"):
+            (mp / t).mkdir(parents=True)
+        (self.d / "fstab").write_text(self.CUSTOM)
+        log = self.d / "log"
+        log.write_text("")
+        stubs = (f'umount() {{ echo "umount $*" >>{log}; }}\n'
+                 f'xfs_replay_snapshot() {{ echo "snapshot $*" >>{log}; echo /dev/mapper/vm-mount-1-cow-nbd0p3; }}\n'
+                 f'blkid() {{ echo {fstype}; }}\n'
+                 f'mount() {{ echo "mount $*" >>{log}; }}\n'
+                 'undo() { :; }\ndie() { echo "die $*" >&2; exit 1; }\n')
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nmp={mp}\nfstab_file={self.d}/fstab\nro={ro}\n"
+                            f"root=/dev/nbd0p3\n{stubs}{snip}"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((mp / "data").is_dir())
+        return log.read_text().replace(str(mp), "MP")
+
+    def test_snapshot_of_an_xfs_root_mounts_with_nouuid(self):
+        """--ro: the custom layout's XFS root's snapshot mounts with nouuid
+        (as mount_fs's every XFS); the default layout's ext4 LV's as ever."""
+        self.assertEqual(self.made("xfs"), "umount MP\nsnapshot /dev/nbd0p3\n"
+                                           "mount -o nouuid /dev/mapper/vm-mount-1-cow-nbd0p3 MP\nmount -o remount,ro MP\n")
+        self.assertEqual(self.made("ext4"), "umount MP\nsnapshot /dev/nbd0p3\n"
+                                            "mount /dev/mapper/vm-mount-1-cow-nbd0p3 MP\nmount -o remount,ro MP\n")
+        self.assertEqual(self.made("xfs", ro="no"), "")
+
     def check(self, src, dst, guest="openkylin3sp1"):
         kylin = [b for g, b in Blocks().blocks(HT1.read_text()) if g == "kylin"][0]
         fn = kylin[kylin.index("KYLIN_LACKS="):]
@@ -439,6 +485,11 @@ class KylinLacks(unittest.TestCase):
         out = self.check(None, None)
         self.assertIn("FAIL openKylin: the source's mount said nothing", out)
         self.assertEqual(self.check(None, None, guest="alma10"), "fails=0\n")
+        # The custom layout's guest is held to it as the default's.
+        out = self.check(None, None, guest="openkylin-custom")
+        self.assertIn("FAIL openKylin: the source's mount said nothing", out)
+        out = self.check("/data", "/data", guest="openkylin-custom")
+        self.assertTrue(out.endswith("fails=0\n"), out)
 
     def test_ht1_checks_it_in_verify(self):
         text = HT1.read_text()

@@ -559,9 +559,77 @@ waits for Bigfoot's farm proofs** (below).
    gets a fixer (a bko-holt finding is shrunk into `cases/`, a harness one
    fixed in bs2).
 3. The tier-0-only path: `bs2 BackShot2 freebsd15 alpinebsd openbsd8
-   omnios60 oi2610 haiku6 redox 1 --sweep 200` (no tier 1 case; each
-   source made ready from its corpus dump, no boot).
+   omnios60 oi2610 redox 1 --sweep 200` (no tier 1 case; each
+   source made ready from its corpus dump, no boot; haiku6 has its own
+   proof since its tier 1: "Haiku's tier 1, built").
 4. Then the full `bs2all run` (or `bs2all start` and `bs2all finish`).
+
+### Haiku's tier 1, built (2026-12-20)
+
+Built on the Mac on branch `claude/bs2-haiku-547b7b`, with no farm, host or
+testbed: unit tests (`tests/test_bs2_haiku.py`, the hooks in bash with ssh
+and QEMU stood in, ht1-bsd.sh's own phase_rebuild among them) and a dry run
+of `bs2 BackShot2All plan` with the hosts stood in (haiku6: 1,000 tier 0,
+20 tier 1, 0 tier 2, ~201 s a case est.; no longer SKIPPED).  **It waits for
+Bigfoot's farm proof** (below): no Haiku case has run on a host.
+
+- **How.**  The family's `tier1` is `"ht1-bsd"` (`families/haiku.py`;
+  `sources.no_prep()`, `platform()`), so haiku6 is a built source.  A case
+  runs through ht1.sh, which hands haiku* to ht1-bsd.sh; with
+  `HT_VARIANT=bs2` ht1-bsd.sh sources `testvm/backshot2/ht1-bsd-bs2-PLAT.sh`
+  (`ht1-bsd-bs2-haiku.sh`; another PLAT, none yet, is refused, exit 2) and
+  calls its hooks: `bs2_grow` (the targets' sizes), `bs2_load_args` (load's
+  options, the snapshot), `bs2_judge_args` (judge.py's flags), `bs2_wrap`
+  (the four phases wrapped).  Every one of those lines sits in a `# t2-only:
+  bs2` block of ht1-bsd.sh, so no Test2 holt cell re-keys (each plain,
+  bigger, oneshot, img, json and espfmt key is the one before).
+- **What a case does.**  source: ht1-bsd.sh's, then `bs2-host apply` on the
+  fresh dump (`dumps/live.json`; the drifted layout `dumps/drifted.json`).
+  backup: ht1-bsd.sh's, by the source's own dump; a --snapshot case (Haiku
+  draws `{count 2|3, restore I}`) then boots the backup's rescuer again, and
+  before each other snapshot writes the round's seeded change (`bs2-host
+  change` into a mirror on the host, `/srv/bs2/rounds`) into the source's BFS
+  mounted read-write, backs it up read-only, and lists the files again at the
+  snapshot load restores.  rebuild: targets of the case's sizes, load given
+  the drifted layout, the case's options and `--snapshot ID:/mnt/src`.
+  verify: the restored files against that listing, `judge.py --expect` (and
+  `--grow`) against the drifted layout.  `dumps/src.json` is the source's dump
+  in backup and the drifted layout in rebuild and verify (the hooks copy it).
+- **No preparation.**  `bs2-host source haiku6` takes the corpus dump to
+  draw from (generation: the guest's), and each case boots its own source and
+  backs it up: no boot, backup, rescuer state or zram target is reused, so a
+  case is HoltTest1's whole run (~201 s, `sources.secs`).  Its bko-holt and
+  rustic-bko are Haiku's (`holt-bin/haiku`, `bko-bin/haiku`: bs2-host passes
+  no `HT_HOLT`); its rows are keyed to them too (`bins(source)`).
+- **Not built, each a refusal or a FAIL, never a PASS:** content drift (no
+  BFS recipe; Linux can't write BFS; the family draws none); `--reformat`;
+  tier 2 (haiku6 is BIOS, so none is drawn; `BS2_TIER=2` exits 2); a target
+  smaller than its disk, or disks grown by different amounts (grow_only:
+  never drawn).  Its cases are drawn from the corpus dump: if haiku6's disk
+  ever differs in size from that dump's, `bs2-host apply` refuses (HARNESS)
+  until the corpus is refreshed.
+- **Keys.**  ht1-bsd.sh's hunks key no holt cell.  Every bs2 ledger row
+  re-keys (bs2lib/*.py and bs2-host are its harness), and gate:selftest
+  (`tree:testvm/backshot2/**`).  `ht1-bsd-bs2-haiku.sh` and ht1-bsd.sh are
+  not in the bs2 harness (`ledger.HARNESS_FILES`), as ht1-bs2.sh isn't.
+
+**Bigfoot's farm proof** (under its farm claim, from its branch head with
+this merged and `origin/main` merged in, `BS2_WT=bs2all-wt`, as "Starting it
+from Bigfoot" says):
+1. Haiku's binaries on every host that holds haiku6: `ls
+   ~/backotter-work/holt-bin/haiku/bko-holt ~/backotter-work/bko-bin/haiku/rustic-bko`
+   and their `SHA256SUMS` lines (ht1-bsd.sh refuses otherwise, exit 2).
+2. `testvm/backshot2/bs2 BackShot2 haiku6 4 --sweep 20` (tier 0 and four
+   tier 1 cases on whichever hosts hold haiku6; no tier 2).
+3. After 2, on the hosts it prepared: a --snapshot case by hand (seed 45: target +512 bytes, three snapshots,
+   the second restored), from the checkout:
+   `python3 -c 'import sys; sys.path.insert(0, "testvm/backshot2/tests"); sys.path.insert(0, "testvm/backshot2"); import corpus_cases as K; from bs2lib import case as C; C.write("testvm/backshot2/haiku6-snap.case", next(c for c in K.cases("haiku6") if c["seed"] == 45))'`,
+   then `testvm/backshot2/bs2 replay testvm/backshot2/haiku6-snap.case --tier 1`
+   (and delete the file after).  Its report must show `PASS rustic-bko backup
+   3 of 3`, `PASS 3 snapshots in the repository`, and load's restore of the
+   second snapshot's ID.
+4. Every FAIL or HARNESS gets a fixer, as the proofs above; then haiku6 joins
+   the full `bs2all run`.
 
 ### Starting it from Bigfoot
 
@@ -636,7 +704,7 @@ the table: there is no list to edit.
 | `sweep(dump, opts)` | load's options this source can take (`--removable` where its loader has it) | in turn |
 | `grow_only` | load refuses `--fit-largest` for the layout whole: a drawn target is never smaller, the flag never drawn (Sculpt OS) | any |
 | `tier0` | `chroot` (dry runs in a chroot of the source's root), `guest` (in one booted source guest, batched: A4-A6), `plan` (load plan and invariants only) | the family's |
-| `tier1`, `tier1_why` | tiers 1 and 2's driver: `ht1` (ht1.sh with ht1-bs2.sh), `offline` (bs2-offline.sh), None (none yet: the source runs tier 0 only, its tiers 1 and 2 SKIPPED; `tier1_why` says what's missing) (2026-12-17) | the family's |
+| `tier1`, `tier1_why` | tiers 1 and 2's driver: `ht1` (ht1.sh with ht1-bs2.sh), `offline` (bs2-offline.sh), `ht1-bsd` (ht1-bsd.sh's case mode, `ht1-bsd-bs2-PLAT.sh`, no preparation: Haiku's since 2026-12-20), None (none yet: the source runs tier 0 only, its tiers 1 and 2 SKIPPED; `tier1_why` says what's missing) (2026-12-17) | the family's |
 
 **Rules for lanes.**
 - A lane owns its modules and their tests (`tests/test_family_NAME.py`). The
@@ -707,6 +775,7 @@ the table: there is no list to edit.
   passes.
 - Left by 2026-12-17's build ("A3-A6, built"): tiers 1 and 2 of A4-A6 (a
   BackShot2 case in ht1-bsd.sh, outside BackShot2's files; Redox in
-  bs2-offline.sh); A3's own drift (a new GENERATOR); content recipes for
+  bs2-offline.sh; Haiku's built 2026-12-20, its farm proof waiting: "Haiku's
+  tier 1, built"); A3's own drift (a new GENERATOR); content recipes for
   ZFS, UFS/FFS, HAMMER2, BFS, RedoxFS; tier 0 dry runs in a booted guest;
   freebsd15-geli-ufs's GELI key file; A8.

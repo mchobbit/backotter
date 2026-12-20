@@ -1,0 +1,592 @@
+"""The dialogs, offscreen, against fake_rescue.py (docs/design/ui.md,
+"Development and tests", 2): for each type the focus starts right, keys
+and clicks give the expected answer, a refusal keeps the fields, a live
+radio sends `moved`, ticks keep the event loop responsive, the child's
+death shows the end screen, and secrets are cleared and never logged.
+"""
+
+import io
+import re
+import signal
+import sys
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+from harness import CANARY, Gui, hello, sample  # noqa: E402
+from PySide6.QtCore import Qt, QTimer  # noqa: E402
+
+K = Qt.Key
+SHIFT = Qt.KeyboardModifier.ShiftModifier
+QML = Path(harness.__file__).resolve().parent.parent / "bko_rescue_gui" / "qml"
+
+
+def send(m):
+    return {"send": m}
+
+
+def expect(**kw):
+    return {"expect": kw}
+
+
+class Case(unittest.TestCase):
+    def gui(self, steps, end=True, **kw):
+        """end: the fake exits 0 once its script is done (else it waits
+        for the GUI's quit or EOF)."""
+        g = Gui(hello() + steps + ([{"exit": 0}] if end else []), **kw)
+        self.addCleanup(g.close)
+        return g
+
+    def done(self, g):
+        """The fake reached the end of its script with every expect met."""
+        harness.wait(lambda: not g.child.running(), 8000, "the fake to end")
+        self.assertEqual(g.mismatch(), [])
+        self.assertEqual(g.bridge.fatal.get("code"), 0, g.bridge.fatal)
+        # JS numbers are floats; every number on the wire must be an int.
+        self.assertEqual([a for a in g.answers() if floats(a)], [])
+
+
+def floats(v):
+    if isinstance(v, float):
+        return True
+    if isinstance(v, dict):
+        return any(floats(x) for x in v.values())
+    if isinstance(v, list):
+        return any(floats(x) for x in v)
+    return False
+
+
+class Plain(unittest.TestCase):
+    """bridge.plain: what QML passes, as the plain values protocol.py encodes."""
+
+    def test_js_values(self):
+        from PySide6.QtQml import QJSEngine
+        from bko_rescue_gui.bridge import plain
+        harness.app()
+        e = QJSEngine()
+        v = e.evaluate("({pick: 2, choices: [1, 0], yes: true, typed: 'a', none: null, half: 1.5})")
+        self.assertEqual(plain(v), {"pick": 2, "choices": [1, 0], "yes": True, "typed": "a", "none": None,
+                                    "half": 1.5})
+        self.assertFalse(floats(plain(v)["choices"]))
+        self.assertEqual(plain({"n": 3.0, "s": ["x"]}), {"n": 3, "s": ["x"]})
+
+
+class Menu(Case):
+    def test_keys(self):
+        g = self.gui([send(sample("menu")), expect(id=1, answer="ok", pick=1)])
+        g.wait_dialog(1)
+        self.assertEqual(g.focus().property("rows") is not None, True)   # the list
+        g.key(K.Key_Down)
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_focus_button_and_back(self):
+        m = dict(sample("menu"), focus_button=1)
+        g = self.gui([send(m), expect(id=1, answer="back")])
+        g.wait_dialog(1)
+        self.assertEqual(g.focus().property("text"), "Back")
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_double_click_picks(self):
+        g = self.gui([send(sample("menu")), {"read": True}])
+        g.wait_dialog(1)
+        g.click(g.focus(), double=True)   # the list's middle: one of its two rows
+        a = g.wait_answers(1)[0]
+        self.assertEqual((a["answer"], a["pick"] in (0, 1)), ("ok", True))
+
+    def test_esc_is_back(self):
+        g = self.gui([send(sample("menu")), expect(id=1, answer="back")])
+        g.wait_dialog(1)
+        g.key(K.Key_Escape)
+        self.done(g)
+
+
+class Radio(Case):
+    def test_none_refused_then_chosen(self):
+        r = sample("radio", 2)
+        g = self.gui([send(r), expect(id=2, answer="ok", pick=None),
+                      send({"type": "refused", "id": 2, "notice": r["none"]}),
+                      expect(id=2, answer="ok", pick=1)])
+        g.wait_dialog(2)
+        g.key(K.Key_Return)
+        harness.wait(lambda: g.bridge.notice == r["none"], what="the refusal")
+        self.assertEqual(g.bridge.view, "dialog")
+        self.assertFalse(g.bridge.busy)
+        g.key(K.Key_Down)
+        g.key(K.Key_Down)
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_blocked_row_says_why(self):
+        r = sample("radio", 2)
+        g = self.gui([send(r), expect(id=2, answer="ok", pick=2),
+                      send({"type": "refused", "id": 2, "notice": r["blocked"][0][1]}),
+                      expect(id=2, answer="shell")])
+        g.wait_dialog(2)
+        why = g.find("blockedWhy")
+        self.assertFalse(why.property("visible"))
+        for _ in range(3):
+            g.key(K.Key_Down)
+        self.assertEqual(why.property("text"), r["blocked"][0][1])
+        self.assertTrue(why.property("visible"))
+        g.key(K.Key_Return)   # bko-rescue refuses it, as it would the TUI's
+        harness.wait(lambda: g.bridge.notice == r["blocked"][0][1], what="the refusal")
+        g.key(K.Key_S, "s")   # this radio has no Back
+        self.done(g)
+
+    def test_shell_letter(self):
+        g = self.gui([send(sample("radio", 2)), expect(id=2, answer="shell")])
+        g.wait_dialog(2)
+        g.key(K.Key_S, "s")
+        self.done(g)
+
+    def test_live_sends_moved(self):
+        g = self.gui([send(sample("radio", 3)), expect(id=3, moved=1), expect(id=3, moved=2),
+                      expect(id=3, moved=1), expect(id=3, answer="ok", pick=1)])
+        g.wait_dialog(3)
+        g.key(K.Key_Down)
+        g.key(K.Key_Down)
+        g.key(K.Key_Up)
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_try_it_is_thrown_away(self):
+        g = self.gui([send(sample("radio", 3)), expect(id=3, answer="ok", pick=0)])
+        g.wait_dialog(3)
+        g.key(K.Key_Tab)
+        self.assertEqual(g.focus().objectName(), "tryIt")
+        g.type("qwerty")
+        g.key(K.Key_Tab)   # OK
+        g.key(K.Key_Return)
+        self.done(g)
+        self.assertNotIn("qwerty", str(g.answers()))
+
+    def test_click_chooses(self):
+        g = self.gui([send(sample("radio", 2)), expect(id=2, answer="ok", pick=0)])
+        g.wait_dialog(2)
+        box = g.focus()
+        g.click(box)   # the middle row of three? the list is 3 rows tall: row 1
+        g.key(K.Key_Up)
+        g.key(K.Key_Return)
+        self.done(g)
+
+
+class Choose(Case):
+    def test_typed(self):
+        g = self.gui([send(sample("choose")), expect(id=4, answer="ok", typed="/mnt/backup")])
+        g.wait_dialog(4)
+        g.key(K.Key_Tab)
+        self.assertEqual(g.focus().objectName(), "field")
+        g.type("/mnt/backup")
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_list_enter_picks_even_with_text(self):
+        m = dict(sample("choose"), value="/old")
+        g = self.gui([send(m), expect(id=4, answer="ok", pick=1)])
+        g.wait_dialog(4)
+        g.key(K.Key_Down)
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_focus_field(self):
+        m = dict(sample("choose"), focus_field=True, value="sftp://x")
+        g = self.gui([send(m), expect(id=4, answer="ok", typed="sftp://x")])
+        g.wait_dialog(4)
+        self.assertEqual(g.focus().objectName(), "field")
+        g.key(K.Key_Return)
+        self.done(g)
+
+
+class Input(Case):
+    def test_text_and_max(self):
+        g = self.gui([send(sample("input")), expect(id=5, answer="ok", text="YES")])
+        g.wait_dialog(5)
+        self.assertEqual(g.focus().objectName(), "field")
+        g.type("YESS")   # max 3
+        g.key(K.Key_Return)
+        self.done(g)
+
+
+class Password(Case):
+    def test_secret_sent_cleared_not_logged(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            g = self.gui([send(sample("password")), expect(id=6, answer="ok", secret=CANARY),
+                          {"sleep": 300}], debug=True)
+            g.wait_dialog(6)
+            field = g.focus()
+            self.assertEqual(field.objectName(), "field")
+            g.type(CANARY)
+            g.key(K.Key_Return)
+            g.wait_answers(1)
+            self.assertEqual(field.property("text"), "")
+            self.done(g)
+        self.assertNotIn(CANARY, err.getvalue())
+        self.assertIn('"secret":"<7 chars>"', err.getvalue())
+        self.assertNotIn(CANARY, str(g.bridge.sent))
+
+    def test_other_button(self):
+        g = self.gui([send(sample("password")), expect(id=6, answer="button", n=1)])
+        g.wait_dialog(6)
+        g.type("abc")
+        g.key(K.Key_Tab)
+        g.key(K.Key_Tab)
+        self.assertEqual(g.focus().property("text"), "Use recovery key instead")
+        g.key(K.Key_Return)
+        self.done(g)
+        self.assertNotIn("secret", g.answers()[0])
+
+    def test_working_shows(self):
+        g = self.gui([send(sample("password")), expect(id=6, answer="ok"), {"sleep": 900},
+                      send(sample("message"))], end=False)
+        g.wait_dialog(6)
+        g.key(K.Key_Return)
+        harness.wait(lambda: g.bridge.busy, what="busy")
+        harness.wait(lambda: g.bridge.working, 2000, "Working")
+        g.wait_dialog(11)
+        self.assertFalse(g.bridge.working)
+
+
+class Words(Case):
+    WORDS = ["legal", "winner", "thank", "year", "wave", "sausage",
+             "worth", "useful", "legal", "winner", "thank", "yellow"]
+
+    def test_twelve_with_completion(self):
+        g = self.gui([send(sample("words")), expect(id=7, answer="ok", secrets=self.WORDS)])
+        g.wait_dialog(7)
+        self.assertEqual(g.focus().objectName(), "word0")
+        for i, w in enumerate(self.WORDS):
+            if len(w) > 4 and i % 2 == 0:
+                g.type(w[:4])
+                line = g.find("completion").property("text")
+                self.assertIn(w, line)
+                g.key(K.Key_Space, " ")   # takes it and moves on
+            else:
+                g.type(w)
+                if i + 1 < 12:
+                    g.key(K.Key_Tab)
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_unknown_word_said_and_refusal_keeps(self):
+        g = self.gui([send(sample("words")), {"read": True},
+                      send({"type": "refused", "id": 7, "notice": "Word 1 isn't one of the recovery words."}),
+                      expect(id=7, answer="back")])
+        g.wait_dialog(7)
+        g.type("zzzz")
+        self.assertEqual(g.find("completion").property("text"), "Word 1 isn't one of the recovery words.")
+        g.key(K.Key_Return)
+        harness.wait(lambda: g.bridge.notice != "", what="the refusal")
+        self.assertEqual(g.find("word0").property("text"), "zzzz")
+        g.key(K.Key_Escape)
+        self.done(g)
+
+    def test_letters_only(self):
+        g = self.gui([send(sample("words")), {"read": True}])
+        g.wait_dialog(7)
+        g.type("ab1-c")
+        self.assertEqual(g.find("word0").property("text"), "abc")
+
+
+class Passphrase(Case):
+    def test_two_fields_enter_moves(self):
+        g = self.gui([send(sample("passphrase", 9)), expect(id=9, answer="ok", secrets=[CANARY, CANARY]),
+                      {"sleep": 200}])
+        g.wait_dialog(9)
+        self.assertEqual(g.focus().objectName(), "pass0")
+        g.type(CANARY)
+        g.key(K.Key_Return)
+        self.assertEqual(g.focus().objectName(), "pass1")
+        g.type(CANARY)
+        g.key(K.Key_Return)
+        g.wait_answers(1)
+        self.assertEqual(g.find("pass0").property("text"), "")
+        self.assertEqual(g.find("pass1").property("text"), "")
+        self.done(g)
+
+
+class Question(Case):
+    def test_no_first_esc_no_and_yes(self):
+        q = sample("question")
+        g = self.gui([send(q), expect(id=10, answer="ok", yes=False),
+                      send(dict(q, id=20)), expect(id=20, answer="ok", yes=False),
+                      send(dict(q, id=21)), expect(id=21, answer="ok", yes=True)])
+        g.wait_dialog(10)
+        self.assertEqual(g.focus().property("text"), "Keep going")
+        g.key(K.Key_Return)
+        g.wait_dialog(20)
+        g.key(K.Key_Escape)
+        g.wait_dialog(21)
+        g.key(K.Key_Backtab, "", SHIFT)
+        self.assertEqual(g.focus().property("text"), "Stop")
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_yes_first_with_back(self):
+        q = dict(sample("question"), no_first=False, esc_no=False,
+                 buttons=[{"label": "Back", "key": None, "act": "back"}])
+        g = self.gui([send(q), expect(id=10, answer="back")])
+        g.wait_dialog(10)
+        self.assertEqual(g.focus().property("text"), "Stop")
+        g.key(K.Key_Escape)
+        self.done(g)
+
+
+class Message(Case):
+    def test_letter_and_focus(self):
+        g = self.gui([send(sample("message")), expect(id=11, answer="button", n=1),
+                      send(dict(sample("message"), id=12, focus=2)), expect(id=12, answer="back"),
+                      send(dict(sample("message"), id=13, buttons=[{"label": "OK", "key": None, "act": "ok"}],
+                                esc_back=True)),
+                      expect(id=13, answer="back")])
+        g.wait_dialog(11)
+        self.assertEqual(g.focus().property("text"), "Go on")
+        g.key(K.Key_H, "h")
+        g.wait_dialog(12)
+        self.assertEqual(g.focus().property("text"), "Back")
+        g.key(K.Key_Return)
+        g.wait_dialog(13)
+        g.key(K.Key_Escape)
+        self.done(g)
+
+
+class View(Case):
+    def test_scroll_and_close(self):
+        g = self.gui([send(sample("view")), expect(id=12, answer="ok")], size=(800, 600))
+        g.wait_dialog(12)
+        view = g.find("view")
+        self.assertEqual(g.focus().objectName(), "view")
+        flick = [c for c in view.childItems() if c.metaObject().className().startswith("QQuickFlickable")][0]
+        g.key(K.Key_End)
+        self.assertGreater(flick.property("contentY"), 0)
+        g.key(K.Key_Home)
+        self.assertEqual(flick.property("contentY"), 0)
+        g.key(K.Key_Right)
+        self.assertGreater(flick.property("contentX"), 0)
+        g.key(K.Key_Return)
+        self.done(g)
+
+
+class Progress(Case):
+    def test_ticks_keep_the_loop_and_hidden_key(self):
+        g = self.gui([send(sample("progress")), {"ticks": {"id": 13, "count": 200, "every_ms": 3}},
+                      {"sleep": 100}, expect(id=13, answer="button", n=2)])
+        g.wait_dialog(13)
+        fired = []
+        t = QTimer()
+        t.timeout.connect(lambda: fired.append(1))
+        t.start(20)
+        harness.wait(lambda: g.bridge.progress.get("line") == "200 of 200", 10000, "the last tick")
+        t.stop()
+        self.assertGreater(len(fired), 5)
+        self.assertEqual(g.bridge.progress.get("pct"), 100)
+        self.assertEqual(g.find("tickLine").property("text"), "200 of 200")
+        g.key(K.Key_Return)   # nothing has the focus: nothing happens
+        harness.pump(100)
+        self.assertEqual(g.answers(), [])
+        g.key(K.Key_L, "l")
+        self.done(g)
+
+    def test_tab_to_stop(self):
+        g = self.gui([send(sample("progress")), expect(id=13, answer="button", n=1)])
+        g.wait_dialog(13)
+        g.key(K.Key_Tab)
+        g.key(K.Key_Tab)
+        self.assertEqual(g.focus().property("text"), "Stop")
+        g.key(K.Key_Return)
+        self.done(g)
+
+    def test_stale_tick_ignored(self):
+        g = self.gui([send(sample("progress")), send({"type": "tick", "id": 99, "text": "x", "pct": 5, "line": "no"}),
+                      {"read": True}])
+        g.wait_dialog(13)
+        harness.pump(200)
+        self.assertEqual(g.bridge.progress.get("line"), "")
+
+
+class Review(Case):
+    def test_typed_refused_kept_and_back(self):
+        r = sample("review")
+        g = self.gui([send(r), expect(id=14, answer="ok", typed=["f3a9c1", "XK7HPL"]),
+                      send({"type": "refused", "id": 14, "notice": r["rows"][1]["wrong"]}),
+                      expect(id=14, answer="back", typed=["f3a9c1", "XK7HPL"])])
+        g.wait_dialog(14)
+        self.assertEqual(g.focus().objectName(), "serial0")
+        g.key(K.Key_Return)
+        self.assertEqual(g.focus().objectName(), "serial1")
+        g.type("XK7HPL")
+        g.key(K.Key_Return)
+        self.assertEqual(g.focus().property("text"), "Show what would happen")
+        g.key(K.Key_Return)
+        harness.wait(lambda: g.bridge.notice == r["rows"][1]["wrong"], what="the refusal")
+        self.assertEqual(g.find("serial1").property("text"), "XK7HPL")
+        g.key(K.Key_Escape)
+        self.done(g)
+
+    def test_commands_letter_carries_typed(self):
+        r = sample("review")
+        g = self.gui([send(r), expect(id=14, answer="button", n=1, typed=["f3a9c1", ""])])
+        g.wait_dialog(14)
+        g.key(K.Key_Tab)
+        g.key(K.Key_Tab)   # off the fields: letters are the buttons'
+        g.key(K.Key_C, "c")
+        self.done(g)
+
+
+class Cycle(Case):
+    def test_space_cycles(self):
+        g = self.gui([send(sample("cycle")), expect(id=15, answer="ok", choices=[1, 0, 0])])
+        g.wait_dialog(15)
+        self.assertEqual(g.focus().objectName(), "cycle")
+        g.key(K.Key_Space, " ")          # / ext4 -> xfs
+        g.key(K.Key_Down)
+        g.key(K.Key_Space, " ")          # /srv ext4 -> xfs (wraps)
+        g.key(K.Key_Down)
+        g.key(K.Key_Space, " ")          # /boot/efi: nothing to have
+        g.key(K.Key_Return)
+        self.done(g)
+
+
+class Shell(Case):
+    def test_back_answers_ok(self):
+        g = self.gui([send({"type": "shell", "id": 16}), expect(id=16, answer="ok"), send(sample("menu")),
+                      expect(id=1, answer="back")])
+        g.wait_view("shell")
+        self.assertEqual(g.focus().property("text"), "Back")
+        g.key(K.Key_Return)
+        g.wait_dialog(1)
+        g.key(K.Key_Escape)
+        self.done(g)
+
+    def test_text_console_quits_then_hooks(self):
+        g = self.gui([send({"type": "shell", "id": 16})], end=False)
+        g.wait_view("shell")
+        g.key(K.Key_T, "t")
+        harness.wait(lambda: g.rec.calls == ["text_console"], what="the hook")
+        self.assertFalse(g.child.running())
+        self.assertEqual(g.answers()[-1], {"id": 16, "answer": "quit"})
+
+
+class Ending(Case):
+    def test_crash_then_restart(self):
+        g = self.gui([send(sample("menu")), {"sleep": 600},
+                      {"stderr": "thread 'main' panicked at x.rs:1:1\n\x1b[31mred\n"}, {"exit": 101}])
+        g.wait_dialog(1)
+        g.wait_view("fatal")
+        harness.wait(lambda: g.bridge.fatal.get("ended"), what="ended")
+        f = g.bridge.fatal
+        self.assertEqual(f["code"], 101)
+        self.assertIn("crashed", g.find("endWords").property("text"))
+        self.assertIn("panicked", f["stderr"])
+        self.assertIn("?[31mred", f["stderr"])
+        self.assertEqual(g.focus().property("text"), "Restart")
+        g.key(K.Key_Return)
+        g.wait_dialog(1)   # a new bko-rescue, from the first screen
+        self.assertEqual(len([m for m in g.received() if m.get("type") == "hello"]), 2)
+
+    def test_signal_and_reboot(self):
+        g = self.gui([send(sample("menu")), {"sleep": 300}, {"kill": signal.SIGKILL}])
+        g.wait_view("fatal")
+        harness.wait(lambda: g.bridge.fatal.get("ended"), what="ended")
+        self.assertIn("signal 9", g.bridge.fatal["words"])
+        g.key(K.Key_B, "b")
+        self.assertEqual(g.rec.calls, ["reboot"])
+
+    def test_finished(self):
+        g = self.gui([send({"type": "bye", "why": "done", "code": 0}), {"exit": 0}])
+        g.wait_view("fatal")
+        harness.wait(lambda: g.bridge.fatal.get("ended"), what="ended")
+        self.assertEqual(g.bridge.fatal["words"], "finished")
+        self.assertEqual(g.bridge.fatal["bye"]["why"], "done")
+
+    def test_version_mismatch(self):
+        g = Gui([send({"bko_rescue_ui": 2, "type": "hello", "program": "bko-rescue", "version": "9"}),
+                 {"read": True}, {"exit": 3}])
+        self.addCleanup(g.close)
+        g.wait_view("fatal")
+        harness.wait(lambda: g.bridge.fatal.get("ended"), what="ended")
+        self.assertEqual(g.bridge.fatal["fault"], "This bko-rescue-gui speaks version 1; bko-rescue speaks 2.")
+        self.assertEqual(g.received()[0]["type"], "hello")   # ours, sent anyway
+
+    def test_junk_line(self):
+        g = self.gui([{"raw": "this is not json"}], end=False)
+        g.wait_view("fatal")
+        harness.wait(lambda: g.bridge.fatal.get("ended"), 15000, "ended")
+        self.assertEqual(g.bridge.fatal["fault"], "not json")
+        self.assertEqual(g.answers()[-1].get("answer"), "quit")
+
+    def test_unknown_type(self):
+        g = self.gui([send({"type": "dance", "id": 1})], end=False)
+        g.wait_view("fatal")
+        self.assertEqual(g.bridge.fatal["fault"], "unknown type")
+
+    def test_error_from_rescue(self):
+        g = self.gui([send(sample("menu")), {"read": True}, send({"type": "error", "id": 1, "why": "bad field pick"})],
+                     end=False)
+        g.wait_dialog(1)
+        g.key(K.Key_Return)
+        g.wait_view("fatal")
+        self.assertIn("bad field pick", g.bridge.fatal["fault"])
+
+    def test_cannot_start(self):
+        g = Gui(None)
+        self.addCleanup(g.close)
+        from bko_rescue_gui.child import Child
+        c = Child("/nonexistent/bko-rescue", [])
+        c.ended.connect(g.bridge.on_ended)
+        c.start()
+        g.wait_view("fatal")
+        self.assertIn("could not be started", g.bridge.fatal["words"])
+
+    def test_window_close_quits_child(self):
+        g = self.gui([send(sample("menu"))], end=False)
+        g.wait_dialog(1)
+        g.win.close()
+        harness.wait(lambda: g.rec.calls == ["closed"], what="closed")
+        self.assertEqual(g.answers()[-1], {"id": 1, "answer": "quit"})
+
+
+class Sizes(Case):
+    def test_small_screen_scrolls_and_wraps(self):
+        g = self.gui([send(sample("review")), {"read": True}], size=(800, 600))
+        g.wait_dialog(14)
+        # Tab to the last button: it must be reachable and in the window.
+        for _ in range(5):
+            g.key(K.Key_Tab)
+        it = g.focus()
+        self.assertEqual(it.property("text"), "Back")
+        p = it.mapToScene(it.boundingRect().bottomRight())
+        self.assertLessEqual(p.y(), 600)
+        self.assertLessEqual(p.x(), 800)
+
+
+class Source(unittest.TestCase):
+    """The rules the QML must keep (ui.md, "The look")."""
+
+    def files(self):
+        return sorted(QML.glob("*.qml"))
+
+    def test_plain_text_only(self):
+        for f in self.files():
+            s = f.read_text()
+            uses = re.findall(r"(?<![\w.])(Text|Label)\s*\{", s)
+            if f.name == "PText.qml":
+                self.assertIn("textFormat: Text.PlainText", s)
+                continue
+            self.assertEqual(uses, [], f.name + ": a Text other than PText")
+            self.assertNotIn("textFormat:", s, f.name)
+
+    def test_no_shader_effects(self):
+        for f in self.files():
+            s = f.read_text()
+            for bad in ("ShaderEffect", "MultiEffect", "layer.effect", "layer.enabled", "GraphicalEffects",
+                        "DropShadow", "FastBlur", "Qt5Compat"):
+                self.assertNotIn(bad, s, f.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

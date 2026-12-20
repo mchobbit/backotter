@@ -1639,10 +1639,19 @@ when the repository is on a mount other than `/` (docs/design/rescue-tui.md,
 matches nothing); with that bko-holt and this branch's bko-rescue put on
 the image (`HT_RESCUE_HOLT`, `HT_RESCUE_BIN`) freebsd15, openbsd8, netbsd11
 and dragonfly6 pass, plain and full (2026-12-20), and omnios60 too, the
-same day.  haiku6 runs to Restore and stops at Make filesystems, plain and
-full: Haiku publishes a new table's partitions only at boot, bko-holt's
-`load --through close` doesn't stop for it, and bko-rescue offers no
-restart (docs/design/rescue-tui.md, "What RT14 built").  On illumos every
+same day.  Haiku publishes a new table's partitions only at boot: there
+bko-holt stops after partition (exit 6) and bko-rescue shows Restart to go
+on; the driver presses Restart (its exit 3), ht1-bsd.sh waits for the
+restart, readies the disks and the repository again (status and bko-holt's
+partition records in `logs/rescue-status-restarted.txt`), and runs the
+driver again with `--resume`, which requires Resume's Go on and goes on to
+Done (the first pass in `logs/rescue-1/`, `logs/rescue-drive-1.log`;
+docs/design/rescue-tui.md, "Haiku: the restart after partitioning").
+A restart asked for anywhere else is a FAIL.  The driver's `--backup-disk`
+(the repository's disk, by name; not on illumos, whose rows show models)
+requires bko-rescue to say it "holds the backup being restored" and fails
+a chooser that offers it.  `logs/rescue-plan.txt` has the image's df and
+bko-holt's plan without `--map`, as Disks asks it.  On illumos every
 virtio disk is a "Virtio Block Device" with no serial in bko-holt's plan,
 so the decoy is made 2 GiB bigger there and the driver picks a target its
 chooser doesn't name by its size (`--target-size`, given there alone: on

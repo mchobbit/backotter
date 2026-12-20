@@ -440,7 +440,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 })
                 .collect()
         }
-        Family::Haiku => super::haiku::parse_df(&sys.run("df", &[]).unwrap_or_default())
+        Family::Haiku => super::haiku::parse_df_wrapped(&sys.run("df", &[]).unwrap_or_default())
             .into_iter()
             .map(|(file, vfstype, spec)| mounts::FstabEntry {
                 spec,

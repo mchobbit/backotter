@@ -1882,14 +1882,48 @@ EOF
     # (The sizes only where the chooser's rows name no disk and the decoy is bigger: illumos.
     # Elsewhere the decoy is the target's size, and a target picked by its size could be it.)
     local tsize=(); [[ $PLAT != illumos ]] || tsize=(--target-size "$(IFS=,; echo "${sizes[*]}")")
-    timeout 4500 python3 -B "$HERE/rescue-drive.py" --socket "$IMG_BOOT_RELAY" --ui "$RESCUE_UI" --hostname "$RESCUE_HOST" \
-        --password-file "$R/repo-password" --map "$(IFS=,; echo "${pairs[*]}")" --out "$R/logs/rescue" --timeout 3600 "${rate[@]}" \
-        --rescue-bin "$rbin" "${tsize[@]}" "${restart[@]}" > "$R/logs/rescue-drive.log" 2>&1
+    # (What bko-rescue's Disks will be told, asked first the way it asks: the image's mounts and
+    # bko-holt's plan without --map, its candidates and their refusals.)
+    sshk "$rkey" "df; echo BKO-RT14-PLAN; $RHOLT load $RH/layout.json --repo $RREPO/repo --through plan --json" > "$R/logs/rescue-plan.txt" 2>&1
+    # (The repository's disk, the last: bko-rescue must say it holds the backup, and never
+    # offer it: rt16a's haiku6 offered it.  By its name, which the rows show everywhere but
+    # on illumos, whose rows show models.)
+    local restarted="" bdisk=()
+    [[ $PLAT == illumos ]] || bdisk=(--backup-disk "${RN[n + 2]}")
+    local drive=(--socket "$IMG_BOOT_RELAY" --ui "$RESCUE_UI" --hostname "$RESCUE_HOST" --password-file "$R/repo-password"
+                 --map "$(IFS=,; echo "${pairs[*]}")" --timeout 3600 "${rate[@]}" --rescue-bin "$rbin" "${tsize[@]}" "${bdisk[@]}")
+    timeout 4500 python3 -B "$HERE/rescue-drive.py" "${drive[@]}" --out "$R/logs/rescue" "${restart[@]}" > "$R/logs/rescue-drive.log" 2>&1
     rc=$?
+    # Haiku sees new partitions only at boot: bko-rescue stops after partitioning (Restart to
+    # go on, bko-holt's exit 6) and the driver pressed its Restart (exit 3), as a person would.
+    # The image restarts into the launcher; img-boot.py starts sshd again at bko-rescue's first
+    # screen, the repository is mounted again, and the driver goes through the same flow to
+    # Resume's Go on and on to Done (--resume).  The first pass's files: logs/rescue-1,
+    # logs/rescue-drive-1.log; what status says after the restart: logs/rescue-status-restarted.txt.
+    if ((rc == 3)); then
+        rm -rf "$R/logs/rescue-1"; mv "$R/logs/rescue" "$R/logs/rescue-1"; mv "$R/logs/rescue-drive.log" "$R/logs/rescue-drive-1.log"
+        if [[ $PLAT != haiku ]]; then
+            bad "bko-rescue over the serial console ($ver; $RESCUE_UI): Restart to go on, which only Haiku needs (logs/rescue-1/transcript.txt)"
+            rc=1
+        else
+            say "note: bko-rescue stopped after partitioning for a restart (Restart to go on, Haiku); its Restart pressed, the run goes on after the restart"
+            restarted=", Restart to go on after partitioning, then Resume's Go on after the restart"
+            sleep 20
+            vm_wait "$rkey" "$R/logs/rescuer-serial.log"; wrc=$?
+            ((wrc == 0)) || { bad "the restart bko-rescue asked for after partitioning ($(wait_why $wrc); logs/rescuer-serial.log)"; vm_down "$rkey"; return; }
+            rescuer_ready $((n + 2 + IMG)) || { harness "the restart bko-rescue asked for (its disks: $RR_WHY)"; vm_down "$rkey"; return; }
+            img_setup || { harness "the restart bko-rescue asked for (the repository's disk: $(tail -n 1 "$R/logs/rescuer-img-setup.log"))"; vm_down "$rkey"; return; }
+            # (And bko-holt's partition records, which Go on's plan reads: they must have lasted.)
+            sshk "$rkey" "$RHOLT load $RH/layout.json ${smap[*]} --only status; ls -la /var/run/bko-holt /var/run/bko-holt/partitioned; head -n 20 /var/run/bko-holt/partitioned/*" > "$R/logs/rescue-status-restarted.txt" 2>&1
+            timeout 4500 python3 -B "$HERE/rescue-drive.py" "${drive[@]}" --out "$R/logs/rescue" --resume > "$R/logs/rescue-drive.log" 2>&1
+            rc=$?
+            ((rc == 3)) && rc=1
+        fi
+    fi
     why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \
               "$R/logs/rescue/result.json" 2>/dev/null)
     if ((rc == 0)); then
-        ok "bko-rescue ($ver; $RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console (logs/rescue/transcript.txt)$zfs_known"
+        ok "bko-rescue ($ver; $RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console$restarted$( ((${#bdisk[@]})) && echo ", the backup's disk ${RN[n + 2]} refused") (logs/rescue/transcript.txt)$zfs_known"
         RESCUE_FAILED=""
     else
         bad "bko-rescue over the serial console ($ver; $RESCUE_UI): ${why%% |*} (rc $rc; logs/rescue/transcript.txt, logs/rescue-drive.log)"

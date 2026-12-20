@@ -3540,6 +3540,36 @@ fn the_stick_pulled_after_bko_rescue_read_it_keeps_the_log_pending() {
     assert!(t.seen.borrow().ran.iter().any(|(l, _, _)| l.contains("/fake/bin/mount ")));
 }
 
+/// RT14 (Haiku): bko-holt stops after partitioning for a restart (its
+/// `restart_needed`, exit 6).  No Failure: Restart to go on, partitioning
+/// ticked and the rest waiting, what to do (the stick left in, Go on after
+/// it), and Restart, Shell and Power off; Restart restarts at once, the
+/// stick in and nothing asked about it, the session's secrets wiped first.
+#[test]
+fn a_restart_after_partitioning_offers_restart_and_go_on() {
+    let mut t = restore_t("app-rec-restart", false);
+    t.seen.borrow_mut().exists.push(PathBuf::from("/dev/sdc3"));
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    let titles = ui.titles();
+    assert!(titles.iter().any(|x| x == "Restart to go on"), "{titles:?}");
+    assert!(!titles.iter().any(|x| x.contains("stopped") || x == "The stick is still in" || x.contains("is restored")), "{titles:?}");
+    let text = ui.text("Restart to go on", 0);
+    assert!(text.contains("[x] Make partitions") && text.contains("[ ] Make filesystems"), "{text}");
+    assert!(text.contains("< Restart >") && text.contains("< Power off >"), "{text}");
+    let flat = ui.flat("Restart to go on", 0);
+    assert!(flat.contains("Haiku sees new partitions only after a restart") && flat.contains("nothing has failed"), "{flat}");
+    assert!(flat.contains("Leave the stick in and press Restart.") && flat.contains("it offers Go on, which carries on from Make filesystems."), "{flat}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "{:#?}", seen.started);
+    assert!(seen.started[0].0.contains(" --through close ") && seen.started[0].0.ends_with(" --commit"), "{}", seen.started[0].0);
+    assert_eq!(seen.offs, ["reboot"], "at once: no stick question");
+    drop(seen);
+    assert!(t.app.secrets_wiped && t.app.password.is_none() && t.app.keys.is_empty());
+    assert!(!t.base.0.join("run.json").exists(), "the run is over");
+}
+
 #[test]
 fn restart_with_the_stick_in_asks_first() {
     let mut t = restore_t("app-rec-restore", false);
@@ -3757,7 +3787,7 @@ fn after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once() {
     // one is asked for, typed once, then the runs pass it, and the next
     // keys_done wipes it again.
     let mut t = restore_t("app-rec-wiped-keys", false);
-    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, Secrets(vec![b"for md1".to_vec()]), P, P, P, P, Reply::Quit]]));
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, Secrets(vec![b"for md1".to_vec()]), P, P, P, P, P, P, Reply::Quit]]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     ui.done();
     let titles = ui.titles();
@@ -3765,9 +3795,16 @@ fn after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once() {
     let asked = ui.flat("Passphrase 1 of 1", 1);
     assert!(asked.contains(s::PASS_AFTER_WIPE) && asked.contains(s::LABEL_PASSPHRASE) && !asked.contains(s::LABEL_AGAIN), "{asked}");
     let seen = t.seen.borrow();
-    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-status".into(), "33-plan".into(), "34-boot".into(), "35-close".into()]), "{:?}", seen.loads);
+    // Boot's keys_done wiped it again: close's run comes from a new plan
+    // with no key (RT14 haiku6 rt17e: bko-holt refused a run naming a
+    // wiped file, "isn't there").
+    assert!(seen.loads.ends_with(&["32-status".to_string(), "33-plan".into(), "33-plan".into(), "34-boot".into(), "35-plan".into(), "36-close".into()]), "{:?}", seen.loads);
     let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
     assert!(runs[1].contains(" --only boot ") && runs[1].contains(" --key-file md1_crypt=") && !runs[1].contains(" --password-file "), "{runs:#?}");
+    assert_eq!(runs.len(), 3, "{runs:#?}");
+    for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot ", " --wipe-secret "] {
+        assert!(runs[2].contains(" --only close ") && !runs[2].contains(w), "{w}: {runs:#?}");
+    }
     // The passphrase typed again goes with the next boot stage's keys.
     assert_eq!(runs[1].matches(" --wipe-secret ").count(), 1, "{runs:#?}");
     assert!(!runs[1].contains("/password "), "{runs:#?}");

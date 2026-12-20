@@ -46,6 +46,23 @@ def rescue_bin():
     return None
 
 
+def drain(d, secs=5):
+    """The pty's output read until it is quiet, unread by the interpreter: after Restart the
+    driver reads nothing back, and a process can't exit while its pty holds unread output
+    (macOS waits for the drain)."""
+    import select
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([d.t.master], [], [], 0.5)
+        if not r:
+            return
+        try:
+            if not os.read(d.t.master, 65536):
+                return
+        except OSError:
+            return
+
+
 class Flows(unittest.TestCase):
     """The flows against the fake bko-holt's recorded restore of debian13-stack's disks."""
 
@@ -57,10 +74,10 @@ class Flows(unittest.TestCase):
         self.app.BIN = os.path.abspath(self.bin)
         self.app.FAILS.clear()
 
-    def run_flow(self, ui, term):
-        r = self.app.Run("rd-%s-%s-%d" % (ui, term, time.monotonic_ns()), holt="app-rec-restore", fake_mount=True, state=True, term=term)
+    def run_flow(self, ui, term, holt="app-rec-restore", **more):
+        r = self.app.Run("rd-%s-%s-%d" % (ui, term, time.monotonic_ns()), holt=holt, fake_mount=True, state=True, term=term)
         a = types.SimpleNamespace(hostname="lovelace", password=self.app.PASSWORD, passphrase="for md1",
-                                  map_pairs=[("vda", "vdb"), ("vdb", "vdc")], timeout=60)
+                                  map_pairs=[("vda", "vdb"), ("vdb", "vdc")], timeout=60, **more)
         seen = []
         flow = rd.Flow(r.d, a, seen.append)
         try:
@@ -68,6 +85,7 @@ class Flows(unittest.TestCase):
             flow.full() if ui == "full" else flow.plain()
             flow.secrets_kept()
         finally:
+            drain(r.d)
             r.d.close()
         return flow, r
 
@@ -87,6 +105,26 @@ class Flows(unittest.TestCase):
         self.assertTrue(r.d.plain)
         self.assertIn("passphrase", flow.steps)
         self.assertEqual(flow.steps[-1], "end")
+
+    def test_restart_to_go_on_presses_restart(self):
+        # RT14 (Haiku): bko-holt stops after partitioning for a restart (app-rec-restart:
+        # restart_needed, exit 6): Restart to go on, its Restart pressed; Restarted, not a Stop.
+        for ui in ("full", "plain"):
+            with self.subTest(ui=ui):
+                with self.assertRaises(rd.Restarted):
+                    self.run_flow(ui, "vt220", holt="app-rec-restart")
+
+    def test_a_resume_needs_the_resume_offer(self):
+        # --resume: a Resume offer is required before Review (the fake has none here).
+        with self.assertRaises(rd.Stop) as e:
+            self.run_flow("full", "vt220", resume=True)
+        self.assertIn("no Resume offer", str(e.exception))
+
+    def test_the_backup_disk_must_be_said_refused(self):
+        # app-rec-restore's Disks says nothing of a vdz: --backup-disk vdz stops at Disks.
+        with self.assertRaises(rd.Stop) as e:
+            self.run_flow("full", "vt220", backup_disk="vdz")
+        self.assertIn("the backup's disk vdz was never said to hold the backup", str(e.exception))
 
     def test_a_secret_on_the_console_stops_it(self):
         d = types.SimpleNamespace(out=b"... hunter2 ...", plain=True)
@@ -373,6 +411,41 @@ class NotOffered(unittest.TestCase):
         self.assertEqual(rd.not_offered(text), "vtbd0, 17.2 GB: this stick, never a target; "
                                               "vtbd1, 17.2 GB: holds the backup being restored, never a target")
         self.assertEqual(rd.not_offered("nothing"), "(no Not offered lines)")
+
+
+class BackupDisk(unittest.TestCase):
+    """--backup-disk's reading: the Not offered line that says a disk holds the backup, and a
+    chooser's rows that offer it (rt16a's haiku6: scsi_2_3_0 offered)."""
+
+    PLAIN = ("Not offered: scsi_2_0_0, 17.2 GB: this stick, never a target.\n"
+             "Not offered: scsi_2_3_0, 25.8 GB: holds the backup being restored, never a\ntarget.\n"
+             "  1) scsi_2_1_0, 17.2 GB, no serial   2) scsi_2_2_0, 17.2 GB, no serial\n  b) back\n")
+
+    def test_said_refused(self):
+        self.assertTrue(rd.backup_refused(self.PLAIN, "scsi_2_3_0"))
+        self.assertFalse(rd.backup_refused(self.PLAIN, "scsi_2_0_0"))
+        self.assertFalse(rd.backup_refused(self.PLAIN, "scsi_2_3"))
+        full = ("| Not offered:  ld3, 17.2 GB: holds the backup being restored, never a     |\n"
+                "|   target                                                                 |\n")
+        self.assertTrue(rd.backup_refused(full, "ld3"))
+
+    def test_offered(self):
+        self.assertFalse(rd.offers(self.PLAIN, "scsi_2_3_0", True))
+        self.assertTrue(rd.offers(self.PLAIN, "scsi_2_2_0", True))
+        old = "  3) scsi_2_3_0, 25.8 GB, no serial: bigger   b) back\n"
+        self.assertTrue(rd.offers(old, "scsi_2_3_0", True))
+        self.assertTrue(rd.offers("  (*) scsi_2_3_0    25.8 GB\n", "scsi_2_3_0", False))
+        self.assertFalse(rd.offers("  (*) scsi_2_3_00    25.8 GB\n", "scsi_2_3_0", False))
+
+    def test_a_chooser_offering_it_stops_the_flow(self):
+        d = types.SimpleNamespace(plain=True, out=b"")
+        a = types.SimpleNamespace(hostname="h", password="p", passphrase="", map_pairs=[], timeout=1, backup_disk="scsi_2_3_0")
+        f = rd.Flow(d, a, lambda s: None)
+        with self.assertRaises(rd.Stop):
+            f.backup_check("  3) scsi_2_3_0, 25.8 GB, no serial: bigger   b) back\n", True)
+        f.backup_check(self.PLAIN, True)
+        self.assertTrue(f.backup_said)
+        f.backup_checked()
 
 
 class Relay(unittest.TestCase):

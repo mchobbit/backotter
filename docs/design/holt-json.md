@@ -488,7 +488,7 @@ keeps today's behaviour.
 
 ### Exit statuses
 
-Unchanged, plus one under `--json` only:
+Unchanged, plus 5 under `--json` only and 6 on Haiku:
 
 | Exit | Meaning | Under `--json` |
 |---|---|---|
@@ -498,6 +498,7 @@ Unchanged, plus one under `--json` only:
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
 | 4 | plan problems: nothing written | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
 | 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
+| 6 | a writing run stopped after the partition stage, a later stage to run, on a system that sees a new table's partitions only once restarted (Haiku; RT14): restart, then run the same load again, which goes on from the next stage (partition done, by its records in `RUN_DIR`, which Haiku keeps on the boot volume). Text mode too, its stderr saying so | `restart_needed`, then `end` |
 | 101 | bko-holt panicked (Rust's own status) | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
 
 ## Versions and schemas
@@ -1072,6 +1073,7 @@ Every event has `event`.  The rest:
 | `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
+| `restart_needed` | `stage` (`partition`), `next` (the stage the run goes on from), `why` (as text mode's stderr line) | After partition's `stage_done`, on Haiku only (RT14): it publishes a new table's partitions at boot, so the format stage would find no device for them.  The run ends there, exit 6; `--only partition` and a dry run don't stop. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
 | `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
 | `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now; every repository URL's password in them `REDACTED`, "Secrets" 9), `log` | Then `end`.  Codes below. |

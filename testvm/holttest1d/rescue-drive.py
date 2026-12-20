@@ -6,7 +6,8 @@ Usage: rescue-drive.py --socket PATH --ui plain|full --hostname NAME
                        --password-file FILE [--passphrase-file FILE]
                        --map SRC=TGT[,SRC=TGT...] --out DIR
                        [--restart COMMAND] [--rescue-bin PATH] [--timeout SECS]
-                       [--target-size TGT=BYTES[,...]]
+                       [--target-size TGT=BYTES[,...]] [--backup-disk NAME]
+                       [--resume]
 
 PATH is img-boot.py's IMG_BOOT_RELAY socket: the console, which img-boot.py
 left at the root shell it started sshd from.  From that shell, with
@@ -34,10 +35,19 @@ or stops at a failure screen, a fault of the interpreter, or the timeout
 (--timeout, 3600 s for the restore).  Nothing it types is a secret on the
 screen: the password and the passphrase are checked never to be sent back.
 
+--backup-disk NAME: the disk holding the backup (the repository's mount), which
+bko-rescue must say is not offered ("holds the backup being restored") and
+never offer in a chooser.  A restore that stops after partitioning for a
+restart (Restart to go on: Haiku, which sees new partitions only at boot) is
+answered as a person would, Restart pressed, and the exit is 3; then, after
+the restart, --resume drives the same flow to Resume's Go on (the Resume
+offer is required then, a second restart a failure) and on to Done.
+
 DIR gets transcript.txt (the plain text, or the screens it passed through,
 one after each step), profile.txt, version.txt and result.json ({ok, why,
-ui, steps, version, profile}).  Exit 0 when bko-rescue says NAME is
-restored; 1 otherwise, with the reason on standard error.  Python's stdlib
+ui, steps, version, profile, restart}).  Exit 0 when bko-rescue says NAME is
+restored; 3 when Restart to go on came and Restart was pressed (restart
+true); 1 otherwise, with the reason on standard error.  Python's stdlib
 only; drive.py and screen.py come from testvm/rescue beside this copy.
 """
 
@@ -63,6 +73,28 @@ MARK = "BKO-RT14-%d"
 
 class Stop(Exception):
     """The flow can't go on: why."""
+
+
+class Restarted(Exception):
+    """Restart to go on came, and its Restart was pressed: the machine restarts."""
+
+
+# rescue/src/app/strings.rs RESTART_TITLE and RESUME_TITLE.
+RESTART_TITLE = "Restart to go on"
+RESUME_TITLE = "A restore was started here before"
+BACKUP_REFUSED = "holds the backup being restored"
+
+
+def backup_refused(text, name):
+    """Whether TEXT's Not offered lines say the disk NAME holds the backup."""
+    return any(re.match(r"%s\b[^;]*: %s" % (re.escape(name), BACKUP_REFUSED), x)
+               for x in not_offered(text).split("; "))
+
+
+def offers(text, name, plain):
+    """Whether a chooser's TEXT has a row that offers the disk NAME."""
+    rx = r"(\d+)\) %s[,: ]" % re.escape(name) if plain else r"\(.\) %s\b" % re.escape(name)
+    return re.search(rx, text) is not None
 
 
 class Line:
@@ -340,12 +372,34 @@ class Flow:
         self.passphrase = a.passphrase
         self.map = a.map_pairs
         self.steps = []
+        # --backup-disk: whether a Not offered line said it holds the backup.
+        self.backup_said = False
+        self.resume = getattr(a, "resume", False)
+        self.resumed = False
 
     def step(self, what):
         self.steps.append(what)
         self.log("step: %s" % what)
         if not self.d.plain:
             self.log(self.d.screen.text())
+
+    def backup_check(self, text, chooser):
+        """--backup-disk's: TEXT (Disks, or a CHOOSER) says the backup's disk isn't offered,
+        or at least offers it nowhere (a chooser)."""
+        name = getattr(self.a, "backup_disk", "")
+        if not name:
+            return
+        if backup_refused(text, name):
+            if not self.backup_said:
+                self.step("backup disk %s refused: %s" % (name, BACKUP_REFUSED))
+            self.backup_said = True
+        if chooser and offers(text, name, self.d.plain):
+            raise Stop("Disks: the backup's disk %s is offered as a target (Not offered: %s)" % (name, not_offered(text)))
+
+    def backup_checked(self):
+        if getattr(self.a, "backup_disk", "") and not self.backup_said:
+            raise Stop("Disks: the backup's disk %s was never said to hold the backup (Not offered: %s)"
+                       % (self.a.backup_disk, not_offered(self.d.dump() if self.d.plain else self.d.screen.text())))
 
     def secrets_kept(self):
         for s in (self.password, self.passphrase):
@@ -390,7 +444,10 @@ class Flow:
             raise Stop("no Disks screen: %s" % d.screen.text())
         self.disks_full()
         while True:
-            i = wait_any(d, [re.compile(r"Passphrase \d+ of \d+"), "Ready to restore", "Problem:", "h: help"], 600)
+            i = wait_any(d, [re.compile(r"Passphrase \d+ of \d+"), "Ready to restore", "Problem:", "h: help", RESUME_TITLE], 600)
+            if i == 4:
+                self.resume_full()
+                continue
             if i == 0:
                 self.step("passphrase")
                 if not self.passphrase:
@@ -406,8 +463,38 @@ class Flow:
             if i == 1:
                 break
             raise Stop("a problem before Review: %s" % d.screen.text())
+        if self.resume and not self.resumed:
+            raise Stop("--resume: no Resume offer (%s) before Review" % RESUME_TITLE)
         self.review_full()
         self.restore_wait_full()
+
+    def resume_full(self):
+        d = self.d
+        if not self.resume or self.resumed:
+            raise Stop("a Resume offer where none was expected: %s" % d.screen.text())
+        d.quiet(0.5, 5)
+        self.step("resume")
+        self.resumed = True
+        self.focus_to(lambda f: f[0].strip("<> ") == "Go on", keys=("Tab",), most=8, what="Go on")
+        d.keys("Enter")
+        d.gone(RESUME_TITLE, secs=120)
+
+    def restart_full(self):
+        """Restart to go on, drawn whole: its rows and Restart pressed."""
+        d = self.d
+        try:
+            d.wait("Tab: buttons | Enter: press", secs=60)
+        except (drive.Failed, TimeoutError):
+            raise Stop("Restart to go on: the box never finished drawing: %s" % d.screen.text())
+        d.quiet(0.5, 5)
+        if "< Restart >" not in d.screen.text() or "Cancel" in d.screen.text():
+            raise Stop("Restart to go on: no Restart, or Restoring's Cancel still there: %s" % d.screen.text())
+        self.step("restart screen")
+        self.focus_to(lambda f: f[0].strip("<> ") == "Restart", keys=("Tab",), most=8, what="Restart")
+        # (Sent, not read back through the interpreter: what the console shows next is the
+        # restart's, its launcher's reset among it, no screen of bko-rescue's: rt17b.)
+        d.send(drive.KEYS["Enter"], settle=False)
+        raise Restarted("Restart to go on: Restart pressed")
 
     def disks_full(self):
         d = self.d
@@ -415,6 +502,7 @@ class Flow:
         # rows' targets under them too, before they're read.)
         d.wait("Old disk %d: " % len(self.map), secs=60)
         d.quiet(0.5, 5)
+        self.backup_check(d.screen.text(), False)
         order = by_row(d.screen.text(), self.map)
         self.log("disks: %s" % ", ".join("old disk %d %s -> %s" % o for o in order))
         for k, src, tgt in order:
@@ -441,6 +529,7 @@ class Flow:
             d.quiet(0.5, 5)
             if says(d, NO_CANDIDATES):
                 raise Stop("Disks: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.screen.text())))
+            self.backup_check(d.screen.text(), True)
             row, what, note = full_pick(d.screen.text(), tgt, self.a.target_sizes)
             if note:
                 self.log(note)
@@ -451,6 +540,8 @@ class Flow:
                 d.keys("Enter")
                 d.wait("Where each disk goes", secs=120)
             d.quiet(0.5, 5)
+            self.backup_check(d.screen.text(), False)
+        self.backup_checked()
         self.step("disks")
         self.focus_to(lambda f: f[0].strip("<> ") == "OK", keys=("Tab",), most=8, what="OK")
         d.keys("Enter")
@@ -478,8 +569,10 @@ class Flow:
         d = self.d
         d.wait("Restoring %s" % self.host, secs=120)
         self.step("restoring")
-        i = wait_any(d, ["%s is restored" % self.host, "h: help | r: report", "Problem:"], self.a.timeout)
+        i = wait_any(d, ["%s is restored" % self.host, "h: help | r: report", "Problem:", RESTART_TITLE], self.a.timeout)
         self.step("end")
+        if i == 3 and not self.resume:
+            self.restart_full()
         if i != 0:
             raise Stop("the restore didn't end in Done: %s" % d.screen.text())
         # The title comes first in the redraw: the Done box is whole once its
@@ -532,6 +625,7 @@ class Flow:
         if i != 0:
             raise Stop("no Disks question: %s" % d.text[m:].decode(errors="replace")[-800:])
         order = by_row(d.text[m:].decode(errors="replace").replace("\r", ""), self.map)
+        self.backup_check(d.text[m:].decode(errors="replace").replace("\r", ""), False)
         self.log("disks: %s" % ", ".join("old disk %d %s -> %s" % o for o in order))
         for k, src, tgt in order:
             text = d.text[m:].decode(errors="replace").replace("\r", "")
@@ -544,6 +638,9 @@ class Flow:
             d.wait("where does it go?", secs=60, since=m2)
             if wait_any(d, ["Choose [", NO_CANDIDATES], 60, since=m2) == 1:
                 raise Stop("plain: bko-rescue offers no disk for old disk %d: %s" % (k, not_offered(d.text[m2:].decode(errors="replace"))))
+            # (The chooser whole: its question line, after its rows.)
+            wait_any(d, [re.compile(r"Choose \[[^\]]*\]: ")], 60, since=m2)
+            self.backup_check(d.text[m2:].decode(errors="replace").replace("\r", ""), True)
             n, note = plain_pick(d.text[m2:].decode(errors="replace").replace("\r", ""), tgt, self.a.target_sizes)
             if note:
                 self.log(note)
@@ -552,13 +649,26 @@ class Flow:
             i = wait_any(d, [overview, "much bigger"], 120, since=m)
             if i == 1:
                 raise Stop("plain: the much bigger question (not in HoltTest's same-size targets)")
+            self.backup_check(d.text[m:].decode(errors="replace").replace("\r", ""), False)
+        self.backup_checked()
         self.step("disks")
         m = d.mark()
         d.type("o", line=True)
         review = PLAIN_REVIEW
         while True:
-            i = wait_any(d, ["Passphrase: ", "or b to go back: ", review, "Problem:"], 600, since=m)
+            i = wait_any(d, ["Passphrase: ", "or b to go back: ", review, "Problem:", RESUME_TITLE], 600, since=m)
             text = d.text[m:].decode(errors="replace").replace("\r", "")
+            if i == 4:
+                if not self.resume or self.resumed:
+                    raise Stop("a Resume offer where none was expected: %s" % text[-800:])
+                wait_any(d, [re.compile(r"Choose \[[^\]]*\]: ")], 60, since=m)
+                text = d.text[m:].decode(errors="replace").replace("\r", "")
+                self.step("resume")
+                self.resumed = True
+                k = self.plain_choose(r"(\w)\) go on\b", m, "Go on")
+                m = d.mark()
+                d.type(k, line=True)
+                continue
             if i == 0:
                 self.step("passphrase")
                 if not self.passphrase:
@@ -580,13 +690,22 @@ class Flow:
             if i == 2:
                 break
             raise Stop("a problem before Review: %s" % text[-800:])
+        if self.resume and not self.resumed:
+            raise Stop("--resume: no Resume offer (%s) before Review" % RESUME_TITLE)
         self.step("review confirmed")
         m = d.mark()
         d.type("r", line=True)
         d.wait("Type c and Enter to stop", secs=120, since=m)
         self.step("restoring")
-        i = wait_any(d, ["%s is restored" % self.host, "h) help", "Problem:"], self.a.timeout, since=m)
+        i = wait_any(d, ["%s is restored" % self.host, "h) help", "Problem:", RESTART_TITLE], self.a.timeout, since=m)
         self.step("end")
+        if i == 3 and not self.resume:
+            wait_any(d, [re.compile(r"Choose \[[^\]]*\]: ")], 60, since=m)
+            self.step("restart screen")
+            k = self.plain_choose(r"(\w)\) restart\b", m, "Restart")
+            # (Sent, not read back: the restart's output isn't bko-rescue's plain text.)
+            d.send(k.encode() + b"\n", settle=False)
+            raise Restarted("Restart to go on: Restart pressed")
         if i != 0:
             raise Stop("the restore didn't end in Done: %s" % d.text[m:].decode(errors="replace")[-1500:])
         if b"\x1b" in d.text:
@@ -651,6 +770,10 @@ def main():
     ap.add_argument("--target-size", default="",
                     help="TGT=BYTES[,...]: each target's size, for a chooser whose rows name no disk (picked by it)")
     ap.add_argument("--rate", type=int, help="typing speed in bytes a second (DragonFly: 960, boot-test.py's TYPING_RATE)")
+    ap.add_argument("--backup-disk", default="",
+                    help="the disk holding the backup: said not offered, and offered nowhere")
+    ap.add_argument("--resume", action="store_true",
+                    help="after Restart to go on's restart: Resume's Go on, required, then on to Done")
     a = ap.parse_args()
     a.password = open(a.password_file).read().strip("\n")
     a.passphrase = open(a.passphrase_file).read().strip("\n") if a.passphrase_file else ""
@@ -663,7 +786,7 @@ def main():
         tlog.write(s + "\n")
         tlog.flush()
 
-    result = {"ok": False, "why": None, "ui": a.ui, "steps": [], "version": None, "profile": None}
+    result = {"ok": False, "why": None, "ui": a.ui, "steps": [], "version": None, "profile": None, "restart": False}
     d = None
     flow = None
     try:
@@ -674,6 +797,18 @@ def main():
         flow.full() if a.ui == "full" else flow.plain()
         flow.secrets_kept()
         result["ok"] = True
+    except Restarted as e:
+        flow.secrets_kept()
+        result.update(restart=True, why="%s" % e)
+        # (What the console shows as the restart begins, raw, for the transcript: never fed
+        # to the interpreter, which would call the launcher's reset a fault.)
+        tail, end = b"", time.time() + 10
+        while time.time() < end:
+            b = d.t.read(0.5)
+            if b is None:
+                break
+            tail += b
+        log("---- after Restart (raw, %d bytes): %r" % (len(tail), tail[-600:]))
     except (Stop, drive.Failed, screen.Fault) as e:
         result["why"] = "%s: %s" % (type(e).__name__, e)
     finally:
@@ -689,6 +824,9 @@ def main():
         with open(os.path.join(a.out, "result.json"), "w") as f:
             json.dump(result, f, indent=1)
         tlog.close()
+    if result["restart"]:
+        sys.stderr.write("rescue-drive: %s\n" % result["why"])
+        return 3
     if not result["ok"]:
         sys.stderr.write("rescue-drive: %s\n" % result["why"])
         return 1

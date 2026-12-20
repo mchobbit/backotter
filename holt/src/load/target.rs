@@ -274,6 +274,20 @@ fn signatures_of(sys: &Sys, d: &BlockDev, out: &mut Vec<String>, uuids: &mut Vec
 
 /// The kernel name a /dev path (or a by-id/by-path link) stands for.
 pub fn resolve_name(sys: &Sys, spec: &str) -> String {
+    resolve_name_on(crate::other::Family::current(), sys, spec)
+}
+
+/// `resolve_name` on the system FAM (None: Linux).  Haiku's /dev/disk
+/// nodes are no links, so a path's last component ("0" of
+/// /dev/disk/scsi/2/3/0/0) is no name: there the scan's own names are
+/// given (`haiku::dev_name`: `scsi_2_3_0_0`), so the backup's disk is
+/// told by its partition's mount (RT14: the disk holding the repository
+/// was offered as a target).  Every other system's paths go as before.
+pub(crate) fn resolve_name_on(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    spec: &str,
+) -> String {
     if !spec.starts_with('/') {
         return spec.to_string();
     }
@@ -283,6 +297,11 @@ pub fn resolve_name(sys: &Sys, spec: &str) -> String {
         .or_else(|| spec.strip_prefix("/dev/rdsk/"))
     {
         return n.to_string();
+    }
+    if fam == Some(crate::other::Family::Haiku) {
+        if let Some(n) = crate::other::haiku::dev_name(spec) {
+            return n;
+        }
     }
     std::fs::canonicalize(sys.p(spec))
         .ok()
@@ -728,7 +747,8 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             continue;
         }
         let own = loads_own(sys, system, opts, &pools, &t.b.name);
-        check_target(d, t, opts, &ours, own, &mut m, sys);
+        let recorded = recorded_ours(crate::other::Family::current(), layout, d, t, sys);
+        check_target(d, t, opts, &ours, own, recorded, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
         m.target_bytes.push((d.name.clone(), t.b.size_bytes));
     }
@@ -1629,13 +1649,19 @@ pub(crate) fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
 /// Whether the mount at `MOUNT_POINT` is of something on T: one of its
 /// devices or what's stacked on them (LUKS, LVM, md), as scan reads mounts;
 /// on the other systems, as their scan found it (`TargetDisk::mounted`).
-fn holds_mount(sys: &Sys, system: &System, t: &TargetDisk, mount_point: &str) -> bool {
+fn holds_mount(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    system: &System,
+    t: &TargetDisk,
+    mount_point: &str,
+) -> bool {
     t.mounted.iter().any(|m| m == mount_point)
         || system
             .mounts
             .iter()
             .find(|m| m.target == mount_point)
-            .is_some_and(|m| holds(sys, system, t, m))
+            .is_some_and(|m| holds_on(fam, sys, system, t, m))
 }
 
 /// Whether the mount M is of something on T (`holds_mount`'s test).  An
@@ -1644,11 +1670,23 @@ fn holds_mount(sys: &Sys, system: &System, t: &TargetDisk, mount_point: &str) ->
 /// disk "held" the repository's mount, so a plan refused them all), and
 /// what's stacked on a disk there is the scan's (`TargetDisk::mounted`).
 fn holds(sys: &Sys, system: &System, t: &TargetDisk, m: &Mount) -> bool {
+    holds_on(crate::other::Family::current(), sys, system, t, m)
+}
+
+/// `holds` on the system FAM (None: Linux): M's source named as
+/// `resolve_name_on` names it there.
+fn holds_on(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    system: &System,
+    t: &TargetDisk,
+    m: &Mount,
+) -> bool {
     let mut names: Vec<String> = std::iter::once(t.b.name.clone())
         .chain(t.parts.iter().map(|p| p.name.clone()))
         .collect();
     names.extend(super::release::stack(&system.devs, &t.b.name));
-    let src = resolve_name(sys, &m.source);
+    let src = resolve_name_on(fam, sys, &m.source);
     let devno = |d: &str| !m.devno.is_empty() && d == m.devno;
     names.iter().any(|n| {
         let b = system.devs.iter().find(|b| b.name == *n);
@@ -1780,18 +1818,58 @@ pub(crate) fn foreign_tree(
 }
 
 /// The mount point a local --repo is under: the longest mount here that
-/// holds it.  None for a repository that isn't a local path.
-fn repo_mount(system: &System, opts: &Options) -> Option<String> {
+/// holds it.  None for a repository that isn't a local path.  On Haiku
+/// the repository's real path too (`real_path`): its /tmp is a link to
+/// /boot/system/cache/tmp, and df names a volume mounted at /tmp/bko-repo
+/// by the real path (RT14 rt17a); elsewhere the path as given, as before.
+fn repo_mount(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    system: &System,
+    opts: &Options,
+) -> Option<String> {
     let repo = opts.repo.as_deref().filter(|r| r.starts_with('/'))?;
+    let mut paths = vec![repo.to_string()];
+    if fam == Some(crate::other::Family::Haiku) {
+        paths.extend(real_path(sys, repo).filter(|r| r != repo));
+    }
     system
         .mounts
         .iter()
         .map(|m| m.target.as_str())
         .filter(|t| {
-            *t == "/" || repo == *t || repo.starts_with(&format!("{}/", t.trim_end_matches('/')))
+            paths.iter().any(|repo| {
+                *t == "/"
+                    || repo == *t
+                    || repo.starts_with(&format!("{}/", t.trim_end_matches('/')))
+            })
         })
         .max_by_key(|t| t.len())
         .map(str::to_string)
+}
+
+/// PATH with its links resolved, as an absolute path on SYS (its root
+/// taken off): its nearest ancestor that exists, canonicalized, and the
+/// rest as given.  None when not even / resolves.
+fn real_path(sys: &Sys, path: &str) -> Option<String> {
+    let mut head = path.trim_end_matches('/').to_string();
+    let mut tail: Vec<String> = Vec::new();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(sys.p(if head.is_empty() { "/" } else { &head })) {
+            let rel = c.strip_prefix(sys.root()).ok()?.to_string_lossy().into_owned();
+            let mut out = format!("/{}", rel.trim_start_matches('/'));
+            for t in tail.iter().rev() {
+                if !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(t);
+            }
+            return Some(out);
+        }
+        let (h, t) = head.rsplit_once('/')?;
+        tail.push(t.to_string());
+        head = h.to_string();
+    }
 }
 
 /// Why T can never be a target of LAYOUT here, or None (holt-json.md, the
@@ -1800,6 +1878,19 @@ fn repo_mount(system: &System, opts: &Options) -> Option<String> {
 /// read-only one, one whose sector size no source disk has.  A held disk,
 /// one that isn't blank and one of another size aren't refused.
 pub fn refusal(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    t: &TargetDisk,
+) -> Option<(super::codes::RefusalCode, String)> {
+    refusal_on(crate::other::Family::current(), layout, opts, system, sys, t)
+}
+
+/// `refusal` on the system FAM (None: Linux), whose device paths
+/// `resolve_name_on` reads.
+pub(crate) fn refusal_on(
+    fam: Option<crate::other::Family>,
     layout: &Layout,
     opts: &Options,
     system: &System,
@@ -1830,7 +1921,7 @@ pub fn refusal(
         ));
     }
     if let Some(mp) =
-        repo_mount(system, opts).filter(|mp| mp != "/" && holds_mount(sys, system, t, mp))
+        repo_mount(fam, sys, system, opts).filter(|mp| mp != "/" && holds_mount(fam, sys, system, t, mp))
     {
         return Some((
             R::BackupDrive,
@@ -2400,16 +2491,40 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
     out
 }
 
+/// Whether T counts as an earlier stage's of this layout by this session's
+/// partition record on FAM (None: Linux), not by the layout's identifiers:
+/// on Haiku only, where a table carries none (its MBRs' disk signature is
+/// 0, which `TargetDisk::is_ours` takes for no identity), so after the
+/// restart Haiku needs between partition and format (RT14) Go on's stages
+/// were refused as "not blank" without --erase.  The record must say load
+/// wrote D's table on T, and T must carry that table (`partition_done`).
+/// Elsewhere false: refusals there are as before.
+fn recorded_ours(
+    fam: Option<crate::other::Family>,
+    layout: &Layout,
+    d: &Disk,
+    t: &TargetDisk,
+    sys: &Sys,
+) -> bool {
+    fam == Some(crate::other::Family::Haiku)
+        && d.table.is_some()
+        && partition_done(d, t)
+        && load_wrote(layout, d, t, sys)
+}
+
 /// OWN: load's own is on T (`loads_own`), from an earlier stage of this
 /// layout: a mount under --target, or one of the layout's pools imported
 /// there.  Neither need be in `in_use` (load's own mounts aren't, and a
 /// pool takes no holders), and wipefs can't have the disk while it's there.
+/// RECORDED: T is this layout's by this session's record (`recorded_ours`).
+#[allow(clippy::too_many_arguments)]
 fn check_target(
     src: &Disk,
     t: &TargetDisk,
     opts: &Options,
     ours: &[String],
     own: bool,
+    recorded: bool,
     m: &mut Mapping,
     sys: &Sys,
 ) {
@@ -2471,7 +2586,7 @@ fn check_target(
     }
     // Busy or written on by an earlier stage of this same layout is fine:
     // that's what status and the later stages expect to find.
-    let is_ours = t.is_ours(src, ours);
+    let is_ours = t.is_ours(src, ours) || recorded;
     let erase = is_erased(opts, t, sys);
     if (!t.in_use.is_empty() || own) && is_ours && erase {
         // An earlier stage's, or the old system's on the source's own disk:
@@ -3969,6 +4084,217 @@ mod tests {
         };
         assert!(linux.disks.iter().any(|d| d.b.name == "vdb" && holds(&s, &linux, d, &m)));
         assert!(!linux.disks.iter().any(|d| d.b.name != "vdb" && holds(&s, &linux, d, &m)));
+    }
+
+    /// RT14 (haiku6, rt15b/rt16a): Haiku's mounts name a partition by its
+    /// /dev/disk node, /dev/disk/scsi/2/3/0/0, which isn't a link, so its
+    /// last component ("0") named no disk and the disk holding the
+    /// repository was offered as a target.  On Haiku every node form names
+    /// the scan's disk or partition; on Linux the same paths are read as
+    /// ever (canonicalized), and its by-id links still resolve.
+    #[test]
+    fn haiku_device_paths_name_the_scans_disks() {
+        use crate::other::Family::Haiku;
+        let t = tree();
+        let s = sys(&t);
+        let haiku = |p: &str| resolve_name_on(Some(Haiku), &s, p);
+        for (path, name) in [
+            ("/dev/disk/scsi/2/3/0/0", "scsi_2_3_0_0"),
+            ("/dev/disk/scsi/2/3/0/1", "scsi_2_3_0_1"),
+            ("/dev/disk/scsi/2/3/0/raw", "scsi_2_3_0"),
+            ("/dev/disk/scsi/2/3/0", "scsi_2_3_0"),
+            ("/dev/disk/scsi/2/3/0/0_1", "scsi_2_3_0_0_1"),
+            ("/dev/disk/ata/0/master/raw", "ata_0_master"),
+            ("/dev/disk/ata/0/master/2", "ata_0_master_2"),
+            ("/dev/disk/usb/0/0/raw", "usb_0_0"),
+            ("/dev/disk/usb/0/0/0", "usb_0_0_0"),
+            ("/dev/disk/nvme/0/n1/raw", "nvme_0_n1"),
+            ("/dev/disk/nvme/0/n1/0", "nvme_0_n1_0"),
+            ("/dev/disk/virtual/virtio_block/0/raw", "virtual_virtio_block_0"),
+            ("/dev/disk/virtual/virtio_block/0/0", "virtual_virtio_block_0_0"),
+            ("/dev/disk/mmc/0/0/raw", "mmc_0_0"),
+        ] {
+            assert_eq!(haiku(path), name, "{path}");
+        }
+        // Each partition's name is the scan's (`part_name`), and each
+        // disk's directory and raw node the scan's disk (`name_of`).
+        assert_eq!(haiku(&crate::other::haiku::part_path("scsi_2_3_0", 1)), crate::other::haiku::part_name("scsi_2_3_0", 1));
+        assert_eq!(haiku(&crate::other::haiku::part_path("virtual_virtio_block_1", 2)), crate::other::haiku::part_name("virtual_virtio_block_1", 2));
+        assert_eq!(haiku(&format!("{}/raw", crate::other::haiku::dir_of("ata_0_master"))), "ata_0_master");
+        // What isn't a /dev/disk node goes as before.
+        assert_eq!(haiku("scsi_2_3_0_0"), "scsi_2_3_0_0");
+        assert_eq!(haiku("/dev/dsk/c1t0d0s0"), "c1t0d0s0");
+        for odd in ["/dev/disk/", "/dev/disk/raw", "/dev/disk/scsi//0/raw", "/dev/disk/../sda"] {
+            assert_eq!(crate::other::haiku::dev_name(odd), None, "{odd}");
+        }
+        // Linux, the same tree: a by-id link to its disk, and Haiku's form
+        // read as Linux always read it (its last component), unchanged.
+        assert_eq!(resolve_name_on(None, &s, "/dev/disk/by-id/virtio-tgt"), "vdb");
+        assert_eq!(resolve_name_on(None, &s, "/dev/disk/scsi/2/3/0/0"), "disk/scsi/2/3/0/0");
+        assert_eq!(resolve_name_on(None, &s, "/dev/disk/by-id/virtio-tgt"), resolve_name(&s, "/dev/disk/by-id/virtio-tgt"));
+    }
+
+    /// RT14 (haiku6, rt17c): Haiku's MBRs carry no disk signature (0), so
+    /// a target can't be told the layout's by its table (`is_ours`), and
+    /// after the restart between partition and format Go on's plan said
+    /// "the target isn't blank (a partition table); give --erase".  On
+    /// Haiku this session's partition record makes it ours, while it
+    /// carries the table the record names; with no record, on another
+    /// system, or with another table on it, it is refused as before.
+    #[test]
+    fn haiku_a_table_this_session_wrote_is_ours_by_its_record() {
+        use crate::load::codes::ProblemCode as C;
+        use crate::other::Family::Haiku;
+        let t = tree();
+        let text = sample::bios_mbr().replacen(r#""disk_signature": "1f2e3d4c""#, r#""disk_signature": "00000000""#, 1);
+        assert!(text.contains(r#""disk_signature": "00000000""#));
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let d = l.disk("vda").unwrap();
+        // The table the partition stage writes, as the kernel shows it.
+        let write = |shift: u64| {
+            let mut mbr = vec![0u8; 512];
+            for (slot, p) in d.parts.iter().enumerate() {
+                let (start, n) = ((p.start_lba + shift) as u32, p.sectors as u32);
+                parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+            }
+            mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+            t.file("/dev/vdb", &mbr);
+            for p in &d.parts {
+                let b = format!("/sys/block/vdb/vdb{}", p.number);
+                t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                    .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                    .file(&format!("{b}/start"), format!("{}\n", p.start_lba + shift))
+                    .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                    .dir(&format!("{b}/holders"))
+                    .file(&format!("/dev/vdb{}", p.number), "");
+            }
+        };
+        write(0);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let o = opts(&["--map", "vda=vdb"]);
+        let sy = scan(&s, &o, &[]);
+        let tg = sy.disk("vdb").unwrap();
+        let ours = layout_uuids(&l);
+        assert!(partition_done(d, tg), "{:?} {:?}", tg.table, tg.parts);
+        assert!(!tg.is_ours(d, &ours), "a signature of 0 is no identity");
+        let codes = |recorded: bool| {
+            let mut m = Mapping::default();
+            check_target(d, tg, &o, &ours, false, recorded, &mut m, &s);
+            m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
+        };
+        assert!(codes(false).contains(&C::NotBlank));
+        assert!(!codes(true).contains(&C::NotBlank), "{:?}", codes(true));
+        // No record yet: not ours, on Haiku too.
+        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
+        // The record the partition stage writes.
+        let m = map(&l, &o, &sy, &s);
+        let (path, rec) = m.records.iter().find(|(p, _)| p.ends_with("/vdb")).unwrap();
+        t.file(path, rec.as_str());
+        assert!(recorded_ours(Some(Haiku), &l, d, tg, &s));
+        // Linux and the BSDs: refusals as before.
+        assert!(!recorded_ours(None, &l, d, tg, &s));
+        assert!(!recorded_ours(Some(crate::other::Family::FreeBsd), &l, d, tg, &s));
+        // Another table on it (the partitions moved): the record isn't it.
+        write(2048);
+        let sy = scan(&s, &o, &[]);
+        let tg = sy.disk("vdb").unwrap();
+        assert!(!partition_done(d, tg));
+        assert!(!recorded_ours(Some(Haiku), &l, d, tg, &s));
+    }
+
+    /// The disk holding the repository on Haiku (RT14, haiku6): its
+    /// partition mounted at /tmp/bko-repo, as df names it, is refused as
+    /// `backup_drive`; the blank target beside it isn't, and nor is the
+    /// disk under the stick's /boot as the backup's.  Read as Linux reads
+    /// paths (the bug), nothing names it: Linux's refusals are as before.
+    #[test]
+    fn haiku_the_disk_holding_the_repository_is_refused() {
+        use crate::load::codes::RefusalCode as R;
+        use crate::other::Family::Haiku;
+        let t = tree();
+        let s = sys(&t);
+        let disk = |name: &str, parts: &[&str]| TargetDisk {
+            b: BlockDev {
+                name: name.into(),
+                size_bytes: 17_179_869_184,
+                logical_block_size: 512,
+                physical_block_size: 512,
+                ..BlockDev::default()
+            },
+            parts: parts
+                .iter()
+                .map(|p| BlockDev {
+                    name: (*p).into(),
+                    kind: Kind::Partition,
+                    parent: Some(name.into()),
+                    ..BlockDev::default()
+                })
+                .collect(),
+            table: None,
+            signatures: vec![],
+            uuids: vec![],
+            in_use: vec![],
+            hard_use: vec![],
+            boot_medium: false,
+            holds_root: false,
+            mounted: vec![],
+        };
+        let mount = |source: &str, target: &str| Mount {
+            source: source.into(),
+            target: target.into(),
+            fstype: "bfs".into(),
+            ..Default::default()
+        };
+        let with_repo = |dev: &str| System {
+            disks: vec![disk("scsi_2_1_0", &[]), disk("scsi_2_3_0", &["scsi_2_3_0_0"]), disk("virtual_virtio_block_0", &["virtual_virtio_block_0_0"])],
+            mounts: vec![mount("/dev/disk/scsi/2/0/0/0", "/boot"), mount(dev, "/tmp/bko-repo")],
+            pools: vec![],
+            pvs: vec![],
+            devs: vec![],
+            swaps: vec![],
+        };
+        let system = with_repo("/dev/disk/scsi/2/3/0/0");
+        let l = layout();
+        let o = opts(&["--repo", "/tmp/bko-repo/home/repo"]);
+        let code = |fam: Option<crate::other::Family>, sy: &System, name: &str| {
+            refusal_on(fam, &l, &o, sy, &s, sy.disk(name).unwrap()).map(|(c, _)| c)
+        };
+        assert_eq!(code(Some(Haiku), &system, "scsi_2_3_0"), Some(R::BackupDrive));
+        let (_, why) = refusal_on(Some(Haiku), &l, &o, &system, &s, system.disk("scsi_2_3_0").unwrap()).unwrap();
+        assert!(why.contains("holds /tmp/bko-repo, where the repository /tmp/bko-repo/home/repo is"), "{why}");
+        assert_eq!(code(Some(Haiku), &system, "scsi_2_1_0"), None);
+        // The same repository on a virtio-blk disk, and on a disk with no
+        // table (its BFS on the raw device).
+        let sy = with_repo("/dev/disk/virtual/virtio_block/0/0");
+        assert_eq!(code(Some(Haiku), &sy, "virtual_virtio_block_0"), Some(R::BackupDrive));
+        assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), None);
+        let sy = with_repo("/dev/disk/scsi/2/1/0/raw");
+        assert_eq!(code(Some(Haiku), &sy, "scsi_2_1_0"), Some(R::BackupDrive));
+        assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), None);
+        // A repository on the stick's /boot (where the scan says / is) is
+        // no other disk's.
+        let o2 = opts(&["--repo", "/boot/home/repo"]);
+        assert_eq!(refusal_on(Some(Haiku), &l, &o2, &system, &s, system.disk("scsi_2_3_0").unwrap()).map(|(c, _)| c), None);
+        // Linux's reading of the same paths names no disk: as before.
+        assert_eq!(code(None, &system, "scsi_2_3_0"), None);
+        // haiku6 (rt17a): /tmp is a link to /boot/system/cache/tmp, and df
+        // names the volume mounted at /tmp/bko-repo by that real path.
+        t.file("/boot/system/cache/tmp/bko-repo/home/repo/config", "")
+            .symlink("/tmp", "boot/system/cache/tmp");
+        let s = sys(&t);
+        let real = with_repo("/dev/disk/scsi/2/3/0/0");
+        let real = System {
+            mounts: vec![real.mounts[0].clone(), mount("/dev/disk/scsi/2/3/0/0", "/boot/system/cache/tmp/bko-repo")],
+            ..real
+        };
+        assert_eq!(real_path(&s, "/tmp/bko-repo/home/repo").as_deref(), Some("/boot/system/cache/tmp/bko-repo/home/repo"));
+        assert_eq!(real_path(&s, "/tmp/bko-repo/not/made").as_deref(), Some("/boot/system/cache/tmp/bko-repo/not/made"));
+        let got = refusal_on(Some(Haiku), &l, &o, &real, &s, real.disk("scsi_2_3_0").unwrap());
+        assert_eq!(got.as_ref().map(|g| g.0), Some(R::BackupDrive), "{got:?}");
+        assert!(got.unwrap().1.contains("holds /boot/system/cache/tmp/bko-repo, where the repository /tmp/bko-repo/home/repo is"));
+        assert_eq!(refusal_on(Some(Haiku), &l, &o, &real, &s, real.disk("scsi_2_1_0").unwrap()).map(|g| g.0), None);
+        // Elsewhere the path is taken as given, as before.
+        assert_eq!(refusal_on(None, &l, &o, &real, &s, real.disk("scsi_2_3_0").unwrap()).map(|g| g.0), None);
     }
 
     /// OG4 C-LOAD (4Kn): a source of 4096-byte logical sectors goes onto a

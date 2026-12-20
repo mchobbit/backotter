@@ -2685,7 +2685,8 @@ fn legacy_pool_keeps_its_version() {
 
 /// The review of F6 (illumos' min-ashift): a pool whose ashift property is
 /// 0 (automatic) is made under the least ashift its vdevs' labels have:
-/// Linux's zfs_vdev_min_auto_ashift, FreeBSD's vfs.zfs.min_auto_ashift.
+/// Linux's zfs_vdev_min_auto_ashift, FreeBSD's vfs.zfs.vdev.min_auto_ashift (the
+/// old vfs.zfs.min_auto_ashift where that isn't: its use warns on the console).
 /// illumos' ZFS has no such setting (its vdevs take their disks'), so its
 /// plan wrote Linux's /sys path, which isn't there: now nothing, and a note
 /// where the source's ashift was more than 9.
@@ -2740,7 +2741,11 @@ fn zfs_least_ashift_by_system() {
     );
     let (freebsd, _) = plan(Some("freebsd"), 12);
     assert!(
-        freebsd.contains("old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift=12 >/dev/null"),
+        freebsd.contains("ak=vfs.zfs.vdev.min_auto_ashift; sysctl -n $ak >/dev/null 2>&1 || ak=vfs.zfs.min_auto_ashift; old=$(sysctl -n $ak); sysctl $ak=12 >/dev/null"),
+        "{freebsd}"
+    );
+    assert!(
+        freebsd.contains(r#"[ -z "$ak" ] || sysctl $ak=$old >/dev/null"#),
         "{freebsd}"
     );
     assert!(!freebsd.contains("/sys/"), "{freebsd}");

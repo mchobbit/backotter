@@ -1,10 +1,10 @@
 # Audit ledger: tests for findings not yet fixed
 
-The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 65 still fail; with the 9 tests that were already ignored, 6 in the library and 3 in holt/tests, that is 74 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
+The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all 64 still fail; with the 9 tests that were already ignored, 6 in the library and 3 in holt/tests, that is 73 in all), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
 
 Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 65 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 41.
+Totals: 64 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 40.
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
@@ -23,7 +23,6 @@ Totals: 65 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 4
 | r2bsd-3 | `other::labelled::tests::audit_r2bsd_3_openbsd_on_gpt_is_refused_or_planned_on_real_nodes` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-4 | `other::load::tests::audit_r2bsd_4_a_fat_beside_the_bsd_slice_is_not_made_on_a_missing_node` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-8 | `other::load::tests::audit_r2bsd_8_a_disklabel_without_an_mbr_is_written` | unbootable | A18 | needs-BSD | a BSD host or guest |
-| r2fields-7 | `load::commands::tests::audit_r2fields7_mkfs_xfs_names_projid16_and_asciici` | unbootable | B16 | open | approval; realtools run and fsmeta |
 | r2fields-8 | `load::commands::tests::audit_r2fields8_grub_in_a_partition_boots_again` | unbootable | B5 | held | waits with B5 for a BIOS PC; b5warn adds a plan note |
 | r2numbers-1 | `load::writetable::tests::audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
 | r2numbers-3 | `other::load::tests::audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size` | unbootable | A18 | needs-BSD | a BSD host or guest |
@@ -76,10 +75,8 @@ Totals: 65 ignored tests. By status: held 3, needs-BSD 18, needs-owner 3, open 4
 
 ## Not ignored: realtools failures that also fail on base
 
-These four fail on the base branch as well, so they are not audit tests for a finding, and they are left failing and unmarked. They need the real tools (mkfs, sfdisk and so on) and fail where the tool's output differs:
+These two fail on the base branch as well, so they are not audit tests for a finding, and they are left failing and unmarked. They need the real tools (mkfs, sfdisk and so on) and fail where the tool's output differs. (Two more, `load_keeps_an_ext4s_errors_behaviour` and `load_keeps_an_ext4s_uninit_bg`, were here until cmds-8 and cmds-5 were fixed.)
 
-- `load_keeps_an_ext4s_errors_behaviour` (realtools, fails on base)
-- `load_keeps_an_ext4s_uninit_bg` (realtools, fails on base)
 - `load_recreates_a_hybrid_mbr` (realtools, fails on base)
 - `partition_stage_keeps_a_hybrid_mbr` (realtools, fails on base)
 

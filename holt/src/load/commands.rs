@@ -5296,7 +5296,11 @@ impl Builder<'_> {
 
 /// e2fsprogs feature names mke2fs can set; anything else in a superblock
 /// (`needs_recovery`, `orphan_present`, ...) is state, not a choice.
-pub(crate) const EXT_SETTABLE: [&str; 30] = [
+/// `uninit_bg` (e2fsprogs 1.42's default, RHEL 7's and Ubuntu 16.04's
+/// ext4) too: mke2fs sets it when -O names it, and clears it by itself
+/// beside `metadata_csum`, which supersedes it (`mke2fs` below leaves it
+/// out there, as the read-back does).
+pub(crate) const EXT_SETTABLE: [&str; 31] = [
     "has_journal",
     "ext_attr",
     "resize_inode",
@@ -5327,7 +5331,16 @@ pub(crate) const EXT_SETTABLE: [&str; 30] = [
     "metadata_csum",
     "project",
     "verity",
+    "uninit_bg",
 ];
+
+/// Whether the ext content C has `metadata_csum`, beside which mke2fs
+/// leaves `uninit_bg` (its older form) off, whatever -O says.
+pub(crate) fn ext_csum_supersedes_uninit_bg(c: &Value) -> bool {
+    c.get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("metadata_csum")))
+}
 
 /// The -E resize=BLOCKS that has mke2fs reserve exactly the content's
 /// reserved GDT blocks, worked out as mke2fs works them out from it
@@ -5416,6 +5429,7 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|f| f.as_str())
         .filter(|f| EXT_SETTABLE.contains(f))
+        .filter(|f| *f != "uninit_bg" || !ext_csum_supersedes_uninit_bg(c))
         .map(str::to_string)
         .collect();
     let mut a = vec![
@@ -5455,6 +5469,14 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     }
     if let Some(g) = num(c, "flex_bg_size") {
         a.extend(["-G".into(), g.to_string()]);
+    }
+    // What the kernel does on an error, set in the superblock (`tune2fs
+    // -e`): only the two that aren't mke2fs's default, continue, so every
+    // other plan is as before.
+    if let Some(e) =
+        s(c, "errors_behavior").filter(|e| matches!(e.as_str(), "remount-ro" | "panic"))
+    {
+        a.extend(["-e".into(), e]);
     }
     let mut ext = vec![];
     if let Some(h) = s(c, "hash_seed") {
@@ -5514,6 +5536,14 @@ fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
     }
 }
 
+/// Whether the XFS content C has ASCII case-insensitive names (its
+/// version_flags' asciici).
+pub(crate) fn xfs_ascii_ci(c: &Value) -> bool {
+    c.get("version_flags")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("asciici")))
+}
+
 pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     let f: Vec<&str> = c
         .get("features")
@@ -5549,6 +5579,13 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
         i.push(format!("size={sz}"));
     }
     i.push(format!("exchange={}", on("exchange")));
+    // A V4 XFS (no crc) made before projid32bit was mkfs.xfs's default
+    // (xfsprogs 3.2.0; RHEL 6's): mkfs.xfs turns it on unasked, and the
+    // read-back would stop the format.  A V5 one always has it (mkfs.xfs
+    // refuses projid32bit=0 with crc).
+    if !f.contains(&"crc") && !f.contains(&"projid32bit") {
+        i.push("projid32bit=0".into());
+    }
     // The most of the space inodes may take: mkfs.xfs's default depends on
     // the size, which --fit-largest changes.  It's an inode option (-d
     // maxpct is refused).
@@ -5560,6 +5597,13 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
         n.push(format!("size={d}"));
     }
     n.push(format!("parent={}", on("parent")));
+    // ASCII case-insensitive names (version_flags' asciici, a superblock
+    // version bit, not a feature): mkfs.xfs's -n version=ci.  Only then, so
+    // every other plan is as before.  A kernel built without
+    // CONFIG_XFS_SUPPORT_ASCII_CI can't mount it: kernelfs asks first.
+    if xfs_ascii_ci(c) {
+        n.push("version=ci".into());
+    }
     let mut a = [
         xfs_test_env(c, logdev),
         vec![

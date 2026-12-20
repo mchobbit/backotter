@@ -585,7 +585,7 @@ Bigfoot's farm proof** (below): no Haiku case has run on a host.
   `sources.no_prep()`, `platform()`), so haiku6 is a built source.  A case
   runs through ht1.sh, which hands haiku* to ht1-bsd.sh; with
   `HT_VARIANT=bs2` ht1-bsd.sh sources `testvm/backshot2/ht1-bsd-bs2-PLAT.sh`
-  (`ht1-bsd-bs2-haiku.sh`; another PLAT, none yet, is refused, exit 2) and
+  (`ht1-bsd-bs2-haiku.sh`; a PLAT with no such file is refused, exit 2) and
   calls its hooks: `bs2_grow` (the targets' sizes), `bs2_load_args` (load's
   options, the snapshot), `bs2_judge_args` (judge.py's flags), `bs2_wrap`
   (the four phases wrapped).  Every one of those lines sits in a `# t2-only:

@@ -96,9 +96,8 @@ class Plan(unittest.TestCase):
             B.all_plan()
         t = out.getvalue()
         self.assertRegex(t, r"(?m)^redox +\S+ +1000 +20 +0 ")
-        a6 = [l for l in t.splitlines() if l.startswith("SKIPPED (A6")]
-        self.assertTrue(a6, "haiku6's tiers 1 and 2 stay SKIPPED under A6")
-        self.assertFalse([l for l in a6 if "redox" in l], a6)
+        self.assertRegex(t, r"(?m)^haiku6 +\S+ +1000 +20 +0 ")   # (Haiku's tier 1 too, 2026-12-20)
+        self.assertFalse([l for l in t.splitlines() if l.startswith("SKIPPED (A6")], "nothing of A6 SKIPPED")
 
 
 class OfflineScript(unittest.TestCase):

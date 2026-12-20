@@ -94,7 +94,9 @@ class Blocks(unittest.TestCase):
             data = f.read()
         with open(HOOK) as f:
             hook = f.read()
-        for fn in set(re.findall(rb"\b(bs2_[a-z_]+)\b", data)):
+        # (A hook ht1-bsd.sh calls only when `declare -F` finds it, bs2_targets, is optional.)
+        optional = set(re.findall(rb"declare -F (bs2_[a-z_]+)", data))
+        for fn in set(re.findall(rb"\b(bs2_[a-z_]+)\b", data)) - optional:
             self.assertRegex(hook, rf"(?m)^{fn.decode()}\(\) \{{", fn)
 
     def test_syntax(self):
@@ -124,7 +126,7 @@ export PATH="$WD/bin:$PATH"
 R=$WD/$NAME; mkdir -p "$R/logs" "$R/dumps" "$R/tmp"
 printf '%s\n' "$CASE" > "$R/x.case"
 G=$SOURCE PLAT=illumos HERE=$TV/holttest1d T=$TV RUN=t BS2_RUN=1 PHASES=(source backup rebuild verify)
-RH=/root RHOLT=/root/bko-holt RARCH=/root/rustic-bko RREPO=/root IMG=0 IMG_ID="" JSON_RUN="" ESPFMT="" VARIANT=""
+RH=/root RHOLT=/root/bko-holt RARCH=/root/rustic-bko RREPO=/root IMG=0 IMG_ID="" JSON_RUN="" ESPFMT="" VARIANT="" RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
 HT_QUICK=1 HT_STARTED=1 HT_BULK=() GPATH=/usr/bin GUSER=root PORT=2690 gpass="" BOOTSTATE="state" HEALTH="health"
 EXTRA_BOOT_RE='^$' KNOWN_RE='^$' BOOT_STAGE_RE='^$' BACKUP_STATE="" LIST_WHY="" GELI_DIR=/tmp/g fails=0 hfails=0 HARNESS_WHY=""
 HOLT=$WD/bko-holt RUSTIC=$WD/rustic-bko; echo holt > "$HOLT"; echo rustic > "$RUSTIC"

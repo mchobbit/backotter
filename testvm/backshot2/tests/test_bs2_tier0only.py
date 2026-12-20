@@ -55,7 +55,8 @@ class Host(unittest.TestCase):
 
 class Bs2(unittest.TestCase):
     def test_space_counts_a_dump_only(self):
-        self.assertEqual(SP.estimate("redox"), (0, 1 << 20, "measured"))
+        for s in S.tier0_only()[:1]:
+            self.assertEqual(SP.estimate(s), (0, 1 << 20, "measured"), s)
 
     def test_held_everywhere_a_host_answers(self):
         out = mock.Mock(returncode=0, stdout="@ceiling 9.0 10.1\ndebian13\n")

@@ -40,7 +40,7 @@ class Table(unittest.TestCase):
 
     def test_non_linux_run_tier_0_only(self):
         for g, piece in TF.PLANNED_GUESTS.items():
-            if g in K.guests():
+            if g in K.guests() and g != "redox":   # (Redox's tier 1 is built: test_family_redox.py)
                 c = S.classify(g)
                 self.assertEqual((c.status, c.piece), (S.TIER0, piece), g)
                 self.assertTrue(c.tier0 and not c.built, g)
@@ -48,7 +48,6 @@ class Table(unittest.TestCase):
                 self.assertNotIn(g, S.skipped())
                 self.assertIn("tier 0 only; tiers 1 and 2 skipped", c.phrase())
         self.assertIn("ht1-bsd.sh", S.classify("freebsd15").why)
-        self.assertIn("bs2-offline.sh takes Sculpt OS only", S.classify("redox").why)
         self.assertEqual(set(S.tier0_only()) & set(S.built()), set())
         self.assertTrue(S.corpus_gen("freebsd15").startswith("corpus:"))
         self.assertEqual(len(S.corpus_gen("freebsd15")), len("corpus:") + 16)
@@ -108,7 +107,7 @@ class Table(unittest.TestCase):
         self.assertIn("sculpt2610", S.others())
         self.assertFalse(S.uefi("sculpt2610"))             # BIOS: no tier 2
         self.assertTrue(S.offline("sculpt2610"))
-        self.assertEqual([g for g in S.built() if S.offline(g)], ["sculpt2610"])
+        self.assertEqual([g for g in S.built() if S.offline(g)], ["redox", "sculpt2610"])
         self.assertFalse(S.offline("alpine324-lvm"))       # (no corpus dump of its own)
 
     def test_uefi_as_before_for_alpine_and_guix(self):

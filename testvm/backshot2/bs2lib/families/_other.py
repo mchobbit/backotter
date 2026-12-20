@@ -11,11 +11,11 @@ What all of them have in common, and why:
 - tier0 "plan": the dry runs would need the source's own gpart, newfs,
   zpool or mkbfs in a booted source guest ("guest", not built); load's plan
   of the drifted layout and its invariants run on any Linux host;
-- tier1 None: their HoltTest1 driver is testvm/holttest1d/ht1-bsd.sh (and
-  Redox's ht1-offline.sh), neither of which takes BackShot2's case (the
-  drifted layout, the case's targets and options, content planted in the
-  source): the word runs their tier 0 and lists their tiers 1 and 2 as
-  SKIPPED;
+- tier1 None: their HoltTest1 driver is testvm/holttest1d/ht1-bsd.sh,
+  which takes no BackShot2 case (the drifted layout, the case's targets and
+  options, content planted in the source): the word runs their tier 0 and
+  lists their tiers 1 and 2 as SKIPPED (Redox's is bs2-offline.sh's since
+  2026-12-20: families/redox.py);
 - no content drift: their content recipes (UFS/FFS, HAMMER2, BFS, RedoxFS,
   ZFS) plant through the tier 1 driver, which isn't there yet.
 
@@ -29,8 +29,6 @@ from .. import dumpx
 
 TIER1_BSD = ("ht1-bsd.sh, its HoltTest1 driver, takes no BackShot2 case (HT_VARIANT=bs2: the drifted "
              "layout, the case's targets and options, content planted through the rescuer)")
-TIER1_OFFLINE = ("bs2-offline.sh takes Sculpt OS only: Redox's backup (redoxfs on a raw copy), its "
-                 "serial-console boot check and a RedoxFS content recipe aren't built")
 PARTITION_OPS = ("gap_before", "align", "renumber", "resize", "swap_order")
 
 

@@ -368,6 +368,7 @@ load itself.
 | A3 ZFS, md, more than one disk (Linux) | `bs2lib/sources.py` (built since 2026-12-17: ht1.sh and `ht1-bs2.sh` take every dumped disk), `bs2lib/case.py` `touches_esp` (an ESP on md), `bs2lib/slim.py` `A3_WHOLE` |
 | A4-A6 the BSDs, illumos, Haiku, Redox (tier 0) | `bs2lib/families/` `freebsd.py`, `netbsd.py`, `openbsd.py`, `dragonfly.py`, `illumos.py`, `haiku.py`, `redox.py` and `_other.py` (what they share); tier 0 from the corpus dump (bs2-host `source_from_corpus()`); `tests/test_family_other.py`, `tests/test_bs2_tier0only.py` |
 | A6 Sculpt OS | `bs2lib/families/sculpt.py`, `bs2-offline.sh` (its preparation and tier 1), `tests/test_family_sculpt.py` |
+| A6 Redox's tier 1 (2026-12-20) | `bs2lib/families/redox.py` (`tier1` "offline"), `bs2-offline.sh`'s Redox path, `tests/test_family_redox.py` |
 | A7 content recipes per filesystem | `bs2lib/content.py`, `bs2lib/families/linux.py` `choose()`, `tests/test_family_content.py` |
 | A9 the BackShot2All word | `bs2` (`BackShot2All`), `bs2lib/allrun.py` (counts, SKIPPED, report, verdict), `tests/test_bs2_all.py` |
 | Slimming the big sources | `bs2lib/slim.py` (which, the step's script, slim.json), `slim-sizes.tsv` (their room), bs2-host's `prepare_with_ht1()` and `slim_own_boot()`, `tests/test_bs2_slim.py` |
@@ -409,7 +410,7 @@ systems other than Linux `plan`) and tier 1's driver (`tier1`: `ht1` ht1.sh,
 `offline` bs2-offline.sh, or None: none yet, so the source runs tier 0
 only).  Every OS bko-holt supports has a family since 2026-12-17 (the BSDs,
 illumos, Haiku and Redox, `_other.py`: grow_only, tier 0 `plan`, no tier 1
-driver, no content drift); a dump of an OS with none is
+driver but Redox's since 2026-12-20, no content drift); a dump of an OS with none is
 `families.skipped()` "unplanned" (`PLANNED` is empty).  Through
 `GENERATOR` 2, Alpine's cases were byte-identical to those drawn before the
 interface (`tests/golden/alpine.json`); each family's golden is rewritten
@@ -501,19 +502,34 @@ saved rescuer state and no zram target.  What it draws, what it pins and why
 are the module's docstring; `docs/design/bs2-all.md` "Sculpt OS, built" has
 the boots behind the pins.
 
+**Redox** (`redox`, `families/redox.py`; tier 1 2026-12-20, **not run on
+the farm yet**) runs through `bs2-offline.sh` too, its Redox path being
+ht1-offline.sh's: the check boot is root's login on the serial console and
+`uname -s` (`redox/console.py`, by `vm-run-options`: SeaBIOS), the case's
+backup mounts RedoxFS from the raw copy with redoxfs (FUSE, from
+`~/backotter-work/tools/redox/bin`, or `BS2_REDOX_TOOLS`; foreground job,
+waited for after the unmount), load runs with redoxfs and redoxfs-mkfs
+installed in the rescuer, and fsmeta judges without atimes
+(`--no-atime`).  One boot of the restored disk (BIOS), no tier 2 (BIOS) and
+no content drift (redoxfs's FUSE side lets no chmod through: the module's
+docstring); a `--snapshot` case's changes are made under umask 022.  A
+case reserves 2 GiB of RAM disk and 4 of memory (holttest1d/ram-sizes.tsv)
+and takes ~120 s (est.).  The farm proof and its commands are in
+`docs/design/bs2-all.md`, "Redox's tier 1, built".
+
 ## BackShot2All
 
 `docs/design/bs2-all.md` is the plan; A2, A7 and A9 (the Linux lane),
 A6's Sculpt OS, A3 for Linux and the families and tier 0 of A4-A6 (the
-BSDs, illumos, Haiku, Redox) are built (2026-12-17); their tiers 1 and 2
-(no driver: ht1-bsd.sh takes no BackShot2 case, bs2-offline.sh takes Sculpt
-OS only) and A8 not.
+BSDs, illumos, Haiku, Redox) are built (2026-12-17), and Redox's tier 1
+(2026-12-20, bs2-offline.sh); the others' tiers 1 and 2 (no driver:
+ht1-bsd.sh takes no BackShot2 case) and A8 not.
 
 **Sources** (`bs2lib/sources.py`, read at run time): every guest of
 `holt/tests/corpus/index.tsv` with a `src.json`, amd64 only.  `classify()`
-says "built" (bs2 runs it: today 73, every Linux source with a family, ZFS,
-md and more than one disk too since 2026-12-17, and Sculpt OS), "tier0"
-(its family has no tier 1 driver: the BSDs, illumos, Haiku, Redox, 21
+says "built" (bs2 runs it: today 74, every Linux source with a family, ZFS,
+md and more than one disk too since 2026-12-17, Sculpt OS and Redox), "tier0"
+(its family has no tier 1 driver: the BSDs, illumos, Haiku, 20
 today; bs2-host prepares it from its corpus dump, no boot, generation
 `corpus:HASH`; its lead runs its tier 0 sweep, it draws no tier 1 or 2
 case, and the word lists its tiers 1 and 2 as SKIPPED) or SKIPPED with the

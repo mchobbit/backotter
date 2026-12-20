@@ -21,8 +21,9 @@ class Families(unittest.TestCase):
     def test_hooks(self):
         for g in OTHERS:
             h = F.hooks(g, K.dump(g))
-            self.assertEqual((h.names, h.tier0, h.tier1, h.grow_only), ([TF.BUILT_GUESTS[g][0]], "plan", None, True), g)
-            self.assertTrue(h.tier1_why, g)
+            tier1 = "offline" if g == "redox" else None   # (Redox's: bs2-offline.sh, test_family_redox.py)
+            self.assertEqual((h.names, h.tier0, h.tier1, h.grow_only), ([TF.BUILT_GUESTS[g][0]], "plan", tier1, True), g)
+            self.assertTrue(h.tier1_why or h.tier1, g)
             self.assertIsNone(h.recipe(K.dump(g)), g)   # (no content drift until a tier 1 driver plants it)
         self.assertEqual(F.hooks("sculpt2610", K.dump("sculpt2610")).tier1, "offline")
         self.assertEqual(F.hooks("debian13", K.dump("debian13")).tier1, "ht1")

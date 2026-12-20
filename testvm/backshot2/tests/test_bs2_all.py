@@ -103,7 +103,7 @@ class Skipped(unittest.TestCase):
         self.assertIn("freebsd15", tiers["A4"])
         self.assertEqual(whole["A4"], ["freebsd15-geli-ufs"])   # (its GELI passphrase: EXCLUDE)
         self.assertIn("omnios58", tiers["A5"])
-        self.assertEqual(tiers["A6"], ["haiku6", "redox"])   # (Sculpt OS is built)
+        self.assertEqual(tiers["A6"], ["haiku6"])   # (Sculpt OS and Redox are built)
         self.assertIn("guix15-luks", whole["later"])
         text = "\n".join(AR.skipped_words(sk))
         self.assertIn("SKIPPED (A4: the BSDs, tiers 1 and 2; their tier 0 runs): ", text)

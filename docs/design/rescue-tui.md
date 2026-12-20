@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`) (see "Haiku: the restart after partitioning"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`) (see "Haiku: the restart after partitioning"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -3119,6 +3119,8 @@ newer one on Linux).
 | haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt17f`, Chopin) |
 | haiku6, after the review of 602cbef6 (2026-12-20; the copy at e83e39e6, its bko-holt 86566aa14ac6 and bko-rescue c62e271aaff8 built natively from it on Chopin, put on the image) | plain | PASS: Restart to go on after partitioning (bko-holt's restart mark: `restart_needed` before format, "carries on from Make filesystems"), Restart, the disks under the same names after it, the mark and records read back, Resume's Go on (Review: "Nothing is erased: the restore goes on from Make filesystems"), format to close and nothing of partition's in bko-holt's log after the restart, Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt18a`, Chopin; kept in /bkoscratch/holttest1d/rt18a) |
 | haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt18a`, Chopin) |
+| haiku6, after the review of e83e39e6 (2026-12-20; the copy at 6e19efaa, its bko-holt a3c49bab4706 built natively from it on Chopin, bko-rescue c62e271aaff8 as `rt18a`'s (rescue/ unchanged), put on the image) | plain | PASS: Restart to go on after partitioning, Restart, Resume's Go on after the restart (format, mount, restore, boot, close in the resumed log, each stage after format ours by `format.began`'s boot), Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt19a`, Chopin; kept in /bkoscratch/holttest1d/rt19a) |
+| haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt19a`, Chopin) |
 
 **Found.**
 
@@ -3474,6 +3476,32 @@ both").**  Haiku publishes a new table's partitions only at boot.
   by `app-rec-wiped-keys` (Linux's fixture); no farm Go on run on Linux,
   the BSDs or illumos was made.  Restore output: nothing here writes into a
   restored tree or changes a command's bytes; the marks are in `RUN_DIR`.
+
+**After the review of e83e39e6 (2026-12-20).**  One finding (high):
+`recorded_ours` took `format.began` (the layout and the pair, nothing of
+the disk) as enough for every run after format began, across boots.  A
+format, mount or restore that failed or stopped, a restart, and another
+disk of the size with the layout's table under the target's node (the
+source's own, its data) would have been ours: Go on's `--only format`
+would have run `mkfs -t bfs` on it without --erase, or mount and restore
+written into it.  Now (6e19efaa) `format.began` carries the boot it began
+in (`boot SECS`, as the restart mark), and once format's read-back shows
+it done, a `heads TGT SHA` line per target (what format made,
+`partition_heads`).  `recorded_ours` takes it only while it names this
+boot (no restart since, so the node is still that disk: Go on's later
+stages and Try again in the same boot), or while the target begins with
+format's end heads (a restart before anything else wrote there); else, as
+before, the restart mark's heads (a format that wrote nothing yet).  After
+a restart past those (a format that didn't end, a mount's or restore's
+writes) nothing on the target tells it from another disk with the
+layout's table, so it is refused without --erase: Start again, not Go on.
+This also closes the 602cbef6 review's "Left:" case (a disk renamed onto
+the target's node by a second reboot after format).  Unit tests: the
+finding's case refused, ours in format's boot, ours after a restart by
+format's end heads and not once they change, another layout's
+`format.began` not ours; format.began's boot line as format begins, and no
+heads after a format that didn't end.  haiku6 plain and full again with it
+(`rt19a`, the table above): PASS.  Restore output: unchanged.
 
 **Not done.**  GELI and softraid sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
 UEFI sources (bko-rescue's load writes NVRAM and verify boots a fresh one;

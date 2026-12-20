@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -1133,6 +1134,245 @@ class FwupdConfMode(unittest.TestCase):
         self.assertFalse(ok(["0o100640", "0", "1", *a[3:]]))
         self.assertFalse(ok(["0o120777", *a[1:]]))
         self.assertFalse(M.fwupd_conf_ok("added", self.CONF, {self.CONF: a}, {self.CONF: ["0o100640", *a[1:]]}))
+
+
+class AptListchangesTimer(unittest.TestCase):
+    """apt-listchanges.timer, hourly, ran apt-listchanges.service at the
+    restored system's boot, which populates its database and disables the
+    timer (SparkyLinux 8.4 on a100, sparky-8.4-20261220-050955): the link
+    gone and new bytecode of the package's modules are expected, only with
+    a sign that the service ran."""
+
+    LINK = "etc/systemd/system/timers.target.wants/apt-listchanges.timer"
+    PKG = "usr/lib/python3/dist-packages/apt_listchanges"
+    PYC = f"{PKG}/__pycache__/populate_database.cpython-313.pyc"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "usr/lib/systemd/system/apt-listchanges.service", "[Service]\nType=oneshot\n")
+        put(self.root, "usr/lib/systemd/system/apt-listchanges.timer", "[Timer]\nOnCalendar=hourly\n")
+        for m in ("populate_database", "ALCConfig", "ALCSeenDb"):
+            put(self.root, f"{self.PKG}/{m}.py", "#\n")
+        put(self.root, f"{self.PKG}/__pycache__/ALCConfig.cpython-313.pyc", "pyc")
+        (self.root / self.LINK).parent.mkdir(parents=True)
+        os.symlink("/usr/lib/systemd/system/apt-listchanges.timer", self.root / self.LINK)
+        put(self.root, "etc/systemd/system/timers.target.wants/fstrim.timer", "")
+        (self.root / "var/lib/apt").mkdir(parents=True)
+
+    def compare(self, change):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def fired(self, *pycs, db=False, unlink=True):
+        def change():
+            if unlink:
+                (self.root / self.LINK).unlink()
+            for p in pycs:
+                put(self.root, p, "pyc")
+            if db:
+                put(self.root, "var/lib/apt/listchanges", "db")
+        return change
+
+    def test_sparky(self):
+        rc, out = self.compare(self.fired(self.PYC))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("missing: 1, of which unexpected: 0", out)
+        self.assertIn("added: 1, of which unexpected: 0", out)
+        self.assertIn("apt-listchanges: its hourly timer ran apt-listchanges.service since the backup "
+                      f"({self.PYC} is new), which disabled the timer: {self.LINK} gone and 1 new bytecode files in "
+                      f"{self.PKG}/__pycache__ (their .py in the baseline): expected", out)
+
+    def test_by_its_database(self):
+        other = f"{self.PKG}/__pycache__/ALCSeenDb.cpython-313.pyc"
+        rc, out = self.compare(self.fired(other, db=True))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(its database var/lib/apt/listchanges was written)", out)
+
+    def test_link_gone_with_no_sign_of_the_run(self):
+        rc, out = self.compare(self.fired())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {self.LINK}", out)
+        self.assertNotIn("apt-listchanges:", out)
+
+    def test_pyc_with_the_link_still_there(self):
+        rc, out = self.compare(self.fired(self.PYC, unlink=False))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PYC}", out)
+
+    def test_pyc_with_no_source(self):
+        stray = f"{self.PKG}/__pycache__/other.cpython-313.pyc"
+        rc, out = self.compare(self.fired(self.PYC, stray))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {stray}", out)
+        self.assertNotIn(f"added: {self.PYC}", out)
+
+    def test_a_changed_pyc(self):
+        def change():
+            self.fired(self.PYC)()
+            put(self.root, f"{self.PKG}/__pycache__/ALCConfig.cpython-313.pyc", "other")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.PKG}/__pycache__/ALCConfig.cpython-313.pyc", out)
+
+    def test_another_timer_gone(self):
+        def change():
+            self.fired(self.PYC)()
+            (self.root / "etc/systemd/system/timers.target.wants/fstrim.timer").unlink()
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing: etc/systemd/system/timers.target.wants/fstrim.timer", out)
+        self.assertNotIn(f"missing: {self.LINK}", out)
+
+    def test_no_service_in_the_baseline(self):
+        (self.root / "usr/lib/systemd/system/apt-listchanges.service").unlink()
+        rc, out = self.compare(self.fired(self.PYC))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {self.LINK}", out)
+
+    def test_a_pyc_directory_made(self):
+        shutil.rmtree(self.root / self.PKG / "__pycache__")
+        rc, out = self.compare(self.fired(self.PYC))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PKG}/__pycache__", out)
+        self.assertNotIn(f"added: {self.PYC}", out)
+
+
+def acl(uid, user=7, named=5, group=0, mask=5, other=0, *more):
+    """A system.posix_acl_access value: USER_OBJ, USER uid, GROUP_OBJ, MASK,
+    OTHER (and MORE (tag, perm, id))."""
+    u = 0xFFFFFFFF
+    ents = [(0x01, user, u), (0x02, named, uid), (0x04, group, u), (0x10, mask, u), (0x20, other, u), *more]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in sorted(ents))
+
+
+class UdisksMedia(unittest.TestCase):
+    """udisksd's automount left /media/root, empty, root's, drwxr-x---+ with
+    an ACL granting uid 0 r-x (SparkyLinux 8.4 on a100,
+    sparky-8.4-20261220-050955): a new media/USER like that is expected for
+    a user of the restored passwd, or root."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/passwd", "root:x:0:0:root:/root:/bin/bash\nm:x:1000:1000:m:/home/m:/bin/bash\n")
+        (self.root / "media").mkdir()
+        self.acls = {}
+
+    def xattrs(self, p):
+        rel = os.path.relpath(p, self.root)
+        v = self.acls.get(rel)
+        return "-" if v is None else f"system.posix_acl_access={base64.b64encode(v).decode()}"
+
+    def compare(self, change, owner="0\t0", passwd=True):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", self.xattrs):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        # Made by root, as udisksd makes it: the tests run as a user.
+        lines = b.read_text().splitlines(keepends=True)
+        out = []
+        for ln in lines:
+            f = ln.split("\t")
+            if f[0].startswith("media/") and len(f) > 3:
+                f[2:4] = owner.split("\t")
+            if f[0] == M.PASSWD_USERS and not passwd:
+                continue
+            out.append("\t".join(f))
+        b.write_text("".join(out))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def made(self, name, uid, mode=0o750, value=None):
+        def change():
+            d = self.root / "media" / name
+            d.mkdir()
+            os.chmod(d, mode)
+            self.acls[f"media/{name}"] = acl(uid) if value is None else value
+        return change
+
+    def test_sparky_root(self):
+        rc, out = self.compare(self.made("root", 0))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("added: 1, of which unexpected: 0", out)
+        self.assertIn("udisks: media/root, empty, root's, 0750 with an ACL granting uid 0 r-x, is the directory "
+                      "udisksd made for root's automounts: expected", out)
+
+    def test_a_user_of_the_passwd(self):
+        rc, out = self.compare(self.made("m", 1000))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("udisks: media/m, empty, root's, 0750 with an ACL granting uid 1000 r-x", out)
+
+    def test_root_with_no_passwd_row(self):
+        rc, out = self.compare(self.made("root", 0), passwd=False)
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(self.made("m", 1000), passwd=False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added: media/m", out)
+
+    def test_not_a_user_or_not_theirs(self):
+        for name, uid in (("x", 1000), ("m", 1001), ("root", 1000), ("m", 0)):
+            with self.subTest(name=name, uid=uid):
+                rc, out = self.compare(self.made(name, uid))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"added: media/{name}", out)
+                self.assertNotIn("udisks:", out)
+                (self.root / "media" / name).rmdir()
+
+    def test_with_contents(self):
+        def change():
+            self.made("root", 0)()
+            (self.root / "media/root/ESP").mkdir()
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added: media/root", out)
+        self.assertNotIn("udisks:", out)
+
+    def test_in_the_baseline(self):
+        self.made("root", 0)()
+        rc, out = self.compare(lambda: os.chmod(self.root / "media/root", 0o755), owner="0\t0")
+        self.assertNotIn("udisks:", out)
+
+    def test_other_mode_owner_or_acl(self):
+        cases = [("mode", {"mode": 0o700}, "0\t0"), ("owner", {}, "1000\t0"), ("group", {}, "0\t1000"),
+                 ("rwx", {"value": acl(0, 7, 7, 0, 7)}, "0\t0"), ("group bits", {"value": acl(0, 7, 5, 5)}, "0\t0"),
+                 ("two users", {"value": acl(0, 7, 5, 0, 5, 0, (0x02, 5, 1000))}, "0\t0"),
+                 ("bad value", {"value": b"\x02\x00\x00\x00\x01"}, "0\t0"), ("no acl", {"value": b""}, "0\t0")]
+        for why, kw, owner in cases:
+            with self.subTest(why=why):
+                rc, out = self.compare(self.made("root", 0, **kw), owner=owner)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("added: media/root", out)
+                (self.root / "media/root").rmdir()
+
+    def test_not_under_media(self):
+        rows = {"mnt/root": ["0o40750", "0", "0", "4096", "1", "-", "system.posix_acl_access=" + base64.b64encode(acl(0)).decode()]}
+        self.assertIsNone(M.udisks_media("mnt/root", rows, {}))
+        rows = {"media/a/root": rows["mnt/root"]}
+        self.assertIsNone(M.udisks_media("media/a/root", rows, {}))
+
+    def test_passwd_row(self):
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(b))
+        self.assertEqual(M.read_passwd(str(b)), {"root": 0, "m": 1000})
+        rows, _ = M.read(str(b))
+        self.assertNotIn(M.PASSWD_USERS, rows)
+        self.assertIn("etc/passwd", rows)
 
 
 class SnapperFilelist(unittest.TestCase):

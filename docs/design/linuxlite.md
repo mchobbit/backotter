@@ -568,6 +568,183 @@ cd /mnt/bko-ram && WEAR_TAG=linuxlite:rehearse DISK_DIR=/bkoscratch/linuxlite-wt
   must start it that way.
 - Every ssh to the guest goes under `timeout`.
 
+## HoltTest guest
+
+Not built or run yet. The guest `linuxlite82` is for the fsmeta/judge
+comparison that the CRYPT_SWAPS_VIEW restore change still owes ("The first
+restore's swap"): the same backup restored by bko-holt without the change
+(OLD, 66adafc2, the commit before e34247ed) and with it (NEW, this branch's
+head), each through ht1.sh. Linux Lite is the only layout that triggers the
+change: its swap is in a LUKS1 container of its own, listed in crypttab,
+under initramfs-tools with no RESUME set, so the installed initrd's
+cryptroot/crypttab lists the swap only because the swap was on when the
+installer made it.
+
+`testvm/make-linuxlite.sh` builds it, as make-tuxedo.sh builds tuxedo:
+`linuxlite-bootstrap.sh` on the rescue stick, in QEMU, through
+`linuxlite-bootstrap-qemu.sh`'s `LINUXLITE_GUEST` mode. That mode is the
+rehearsal with four changes:
+
+- the host name is `linuxlite82`;
+- the firmware is `OVMF_CODE_4M.fd` on plain q35 (vm-run
+  `--no-secure-boot`'s);
+- the first installed boot has the disk alone, with no drive;
+- in bs1-adopt's place, the setup script runs, and the run stops there with
+  `INSTALLED`.
+
+The disk is the rehearsal's: 40 GiB, NVMe, serial `BKOLLTEST`. So the
+layout, the partition names (`nvme0n1p1`-`p3`) and every check of the first
+boot stay as they are. ht1.sh boots it as NVMe (`--disk-bus nvme`, its
+SBUS, as for easyos and deepin25); the rescuer's targets stay virtio.
+
+The setup changes one thing. `GRUB_CMDLINE_LINUX_DEFAULT` keeps the
+installer's words in their single quotes and gets `console=tty0
+console=ttyS0,115200n8 plymouth.enable=0` after them; then `update-grub`.
+Every later boot then asks all three times on the serial console:
+
+1. GRUB's "Enter passphrase for hd0,gpt2";
+2. cryptroot's "Please unlock disk luks-<root>:";
+3. the same for `luks-<swap>`.
+
+console-boot.py types `console-passphrase` at each one. **So HoltTest does
+not test the Plymouth-only prompts:** g3's BackShot1 runs typed those. The
+initramfs, crypttab, fstab, the ESP, the users (root locked, tester's random
+password) and the graphical target stay the installer's. ht1.sh needs no
+root password, and logs in as root by `id_ed25519` only. The image's own
+failed `user@110.service` is on the source's boots and the restored disk's
+alike, and ht1.sh's boot state allows a restored line only if the source
+has it too.
+
+`vm-run-options` is `--uefi --no-secure-boot --disk-bus nvme --disk-serials
+BKOLLTEST --memory 4096`. There is no `--guest-vars` and no
+`uefi-vars.fd`: the installer made no NVRAM entry, so each boot gets a
+fresh store and the firmware finds `EFI/BOOT/BOOTX64.EFI`, as peppermint's
+guest and g3 do. ht1.sh would boot on a `uefi-vars.fd` if one were in the
+dir, so the builder refuses a dir that has one.
+
+The guest dir, `/bkoscratch/linuxlite-wt/vms/linuxlite82/`, holds:
+
+- `linuxlite82.qcow2`, with the qcow2 snapshot `fresh-install`;
+- `console-passphrase`;
+- `vm-run-options`;
+- `id_ed25519` and `id_ed25519.pub`;
+- the logs (`install.log`, `bootstrap.log`, `install-serial.log`,
+  `first-boot-serial.log`, `guest-setup.log`, `check-boot.txt`,
+  `check-boot-serial.log`).
+
+The check boot (vm-run-options, `--snapshot`, through console-boot.py)
+checks these:
+
+- GRUB's prompt and both cryptroot prompts, by name, are on the serial
+  console;
+- the command line is the installer's words, then the serial console;
+- `/` and the swap are each on their LUKS1 container, and the swap is in
+  use;
+- crypttab has its two lines;
+- **the initrd's cryptroot/crypttab lists both volumes;**
+- the ESP's fallback is GRUB;
+- root logs in by key only.
+
+It prints U (GiB used in `/`, which holds `/boot`) and the HoltTest D that
+the rule below gives.
+
+**Reservations.** The build runs under `--reserve 8 12`, as the rehearsal
+does: the RAM disk (`TMPDIR`) holds the stick's copy and the fake
+mybig512 with the 2.4 GiB ISO, and memory is the install VM's 8 GiB plus
+QEMU's overhead. The disk is in the guest dir on `/bkoscratch`: about
+8 GiB written, as in the rehearsal.
+
+For HoltTest, ram-size.sh has no row and its default is too small, so D
+comes from tuxedo.md's rule: D = ceil(1.10 x 1.3 x U + 0.25). Suggested:
+`--reserve 14 4`, which covers U up to 9.6 GiB. Raise D if the builder's
+line says more. M is 4, as for any 4 GiB guest. The run's peak
+(`report.txt`) replaces the estimate.
+
+**The build.** From a controller, in this worktree. Pick the host first.
+Its `cmp-run.sh --ceiling` must hold both the build's 8 12 and HoltTest's
+14 4. The ISO is on Czerny only, and Czerny is too small for either, so
+the ISO is copied over:
+
+```
+cd ~/git/backotter-os-linuxlite
+H=$(testvm/pick-host --reserve 8 12 --needs rescuer-uefi --needs debs) && echo "$H"
+ssh "$H" '~/backotter-work/cmp-run.sh --ceiling'    # D 14 and M 12 must fit
+Z=$(. testvm/hosts.sh; hosts_get czerny ssh)
+IMG=<the rescue test image, in the host's ~/backotter-work/images/linux/test/>
+ssh "$H" "df -h /bkoscratch /mnt/bko-ram; ls -l ~/backotter-work/images/linux/test/$IMG"
+rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/linuxlite-wt/
+ssh "$H" 'mkdir -p /bkoscratch/linuxlite-wt/inputs /bkoscratch/linuxlite-wt/vms'
+scp -3 "$Z":/bkoscratch/rebuild-inputs/linuxlite82/linux-lite-8.2-64bit.iso "$H":/bkoscratch/linuxlite-wt/inputs/
+ssh "$H" 'cd /bkoscratch/linuxlite-wt/inputs && echo "c0967038ec23522648285d306021829bf4602327a137ecb1bdc3d4be4026e9b0  linux-lite-8.2-64bit.iso" | sha256sum -c'
+ssh "$H" "mkdir -p /mnt/bko-ram/linuxlite-guest && cd ~/backotter-work &&
+  WEAR_TAG=linuxlite:guest setsid -f ./cmp-run.sh --reserve 8 12 env TMPDIR=/mnt/bko-ram/linuxlite-guest \
+    ~/backotter-work/linuxlite-wt/testvm/make-linuxlite.sh linuxlite82 \
+    /bkoscratch/linuxlite-wt/inputs/linux-lite-8.2-64bit.iso \
+    ~/backotter-work/images/linux/test/$IMG \
+    /bkoscratch/linuxlite-wt/vms/linuxlite82 \
+    >/bkoscratch/linuxlite-wt/make-linuxlite.log 2>&1 </dev/null"
+ssh "$H" 'tail -n 3 /bkoscratch/linuxlite-wt/make-linuxlite.log'    # once it has finished
+ssh "$H" 'rmdir /mnt/bko-ram/linuxlite-guest'
+```
+
+- `TMPDIR` goes inside the reservation, because cmp-run.sh's `sudo -E`
+  drops it.
+- The build ends with `Done: /bkoscratch/linuxlite-wt/vms/linuxlite82/linuxlite82.qcow2`,
+  or with `make-linuxlite:` and a log to read. On a failure, read
+  `install.log` and `failed-*/` in the guest dir with grep and tail, never
+  whole.
+- The builder refuses an existing `linuxlite82.qcow2`. Move the dir away
+  before a rebuild.
+- The guest is not published and not registered. `/bkoscratch/*-wt` is
+  under janitor-rules.tsv (21 days).
+
+**The two bko-holts**, OLD and NEW, are built on the host by
+`build-holt.sh linux`, as tuxedo.md does it. The OLD tree is taken from git
+here:
+
+```
+git archive 66adafc2 holt | ssh "$H" 'mkdir -p /bkoscratch/linuxlite-wt/old && tar -x -C /bkoscratch/linuxlite-wt/old'
+for v in old new; do
+  case $v in old) src=/bkoscratch/linuxlite-wt/old/holt ;; new) src='$HOME/backotter-work/linuxlite-wt/holt' ;; esac
+  ssh "$H" "mkdir -p /mnt/bko-ram/linuxlite-holt && cd ~/backotter-work &&
+    WEAR_TAG=ht1:ll1-$v:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/linuxlite-holt \
+      HOLT_SRC=$src HOLT_OUT=/bkoscratch/linuxlite-wt/holt-bin-$v \
+      HOLT_LOGS=/bkoscratch/linuxlite-wt/holt-logs-$v ~/backotter-work/linuxlite-wt/testvm/holttest1d/build-holt.sh linux;
+    rm -rf /mnt/bko-ram/linuxlite-holt"
+done
+ssh "$H" 'ls -l /bkoscratch/linuxlite-wt/holt-bin-*/bko-holt'
+```
+
+**The runs.** This is tuxedo.md's "The run" form. First link the guest,
+then run ht1.sh once per bko-holt, one after the other, with all four
+phases. `HT_PORT` is a free by-hand port from 2690 to 2699:
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/linuxlite82 || ln -sn /bkoscratch/linuxlite-wt/vms/linuxlite82 ~/backotter-work/vms/linuxlite82'
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:ll1-old:linuxlite82 HT_PORT=2696 HT_HOLT=/bkoscratch/linuxlite-wt/holt-bin-old/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 14 4 sudo -E ~/backotter-work/linuxlite-wt/testvm/holttest1d/ht1.sh linuxlite82 ll1-old \
+    >/bkoscratch/linuxlite-wt/ht1-ll1-old.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 1 /bkoscratch/holttest1d/ll1-old/linuxlite82/report.txt'    # once it has finished; then the same with new
+```
+
+Each run's records are in `/bkoscratch/holttest1d/RUN/linuxlite82/`:
+`report.txt`, `logs/fsmeta-compare.txt`, `logs/fsjudge.txt` and
+`logs/judge.txt`. The user approves NEW's three, and the diff of OLD's and
+NEW's.
+
+What to expect, not yet seen:
+
+- In NEW, the restored initrd lists the swap again.
+- `logs/restored-serial.log` should show the difference. NEW should have
+  both cryptroot prompts. OLD should have only the root's, and the swap
+  opened later by systemd-cryptsetup.
+- On this guest, systemd's prompt ("Please enter passphrase for disk ...")
+  is on the serial console too, and console-boot.py's prompt pattern takes
+  it. So OLD's restored boot may well get its swap, unlike g3's 90 s wait.
+  The comparison rests on the restore's output, not on OLD failing to boot.
+
+Remove the `vms/linuxlite82` link when done.
+
 ## Real run (the testbed the user names; g3's steps)
 
 **Not run yet.** The user asked on 2026-12-19: "Run BackShot1 on g3 for

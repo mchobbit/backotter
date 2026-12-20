@@ -90,6 +90,21 @@
 # isn't ../../stick's.  PORT defaults to 2986, which no other bootstrap
 # rehearsal uses; vm() stops if it is taken.
 #
+# LINUXLITE_GUEST=NAME, for testvm/make-linuxlite.sh (a rehearsal never sets
+# it), installs the HoltTest guest NAME: the rescue boot as above, its checks
+# made, with the host name NAME and OVMF without Secure Boot (vm-run
+# --no-secure-boot's OVMF_CODE_4M.fd, plain q35, on the same variable store);
+# the disk stays the rehearsal's 40 GiB NVMe with serial BKOLLTEST (the
+# testbeds' bus, and the guest's: vm-run --disk-bus nvme, which ht1.sh knows),
+# so the layout, the names (nvme0n1p1-p3) and every check stay as they are.
+# Then the linuxlite boot alone (the disk only, typed at GRUB and twice on
+# the keyboard), its checks made, and, in BackShot1's adopt's place, the
+# script LINUXLITE_GUEST_SETUP=FILE run as root on it (bash -s, its output in
+# WORK_DIR/guest-setup.log), which makes the later boots ask the initramfs's
+# two prompts on the serial console.  No drive or nodrive boot.  Prints
+# INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519, disk-passphrase) and
+# DISK_DIR/internal.qcow2 are then the guest's.
+#
 # Prints PASS and exits 0 if all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -102,6 +117,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOLLTEST HOST=lltest
 TDEV=nvme0n1 SIZE=40G           # the target disk
+GUEST=${LINUXLITE_GUEST:-}      # a guest's install (above)
+if [[ -n $GUEST ]]; then
+    [[ -n ${LINUXLITE_GUEST_SETUP:-} && -s $LINUXLITE_GUEST_SETUP ]] ||
+        { echo "linuxlite-bootstrap-qemu: LINUXLITE_GUEST needs LINUXLITE_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST
+fi
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/linuxlite
@@ -168,7 +189,7 @@ mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
 K=$W/keys
-rm -rf "$K"; mkdir -p -m 700 "$K"
+rm -rf "$K"; mkdir -m 700 "$K"
 ssh-keygen -q -t ed25519 -N '' -C linuxlite-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@linuxlite-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
@@ -217,6 +238,10 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # A guest's: vm-run --no-secure-boot's firmware (its NVMe disk as here).
+    if [[ -n ${GUEST:-} ]]; then
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     # The installed disk boots from the firmware's own NVMe entry (its
     # EFI/BOOT/BOOTX64.EFI: grub-install made no NVRAM entry), first, so no
     # network boot is tried before it.
@@ -402,7 +427,7 @@ vm_off backotter 'sudo -n systemctl poweroff'
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
 ADOPT_FILES='sha256sum /etc/hostname /etc/crypttab /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys /etc/backshot1/luks-unlock /boot/initrd.img-* 2>&1'
-uuid= suuid=
+uuid="" suuid=""
 # adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
 # mybig512 (the keys are there already, from the rescue boot), then
 # bs1-adopt twice.
@@ -472,8 +497,13 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== linuxlite: the disk and $BIG, the passphrase typed at GRUB and twice on the keyboard"
-    vm linuxlite drive typed
+    if [[ -n $GUEST ]]; then
+        echo "== linuxlite: the guest's disk alone, the passphrase typed at GRUB and twice on the keyboard"
+        vm linuxlite - typed
+    else
+        echo "== linuxlite: the disk and $BIG, the passphrase typed at GRUB and twice on the keyboard"
+        vm linuxlite drive typed
+    fi
     typer_after_grub linuxlite "${TYPE_DELAYS[@]}"
     shots linuxlite 30 60 90 120 180
     if wait_ssh root 900; then
@@ -590,9 +620,22 @@ if ((${#fails[@]} == 0)); then
                      case $(pwf tester) in "\$y\$j9T\$"*) ;; *) exit 1 ;; esac && case $(pwf root) in x|"!"*|"*"*) ;; *) exit 1 ;; esac'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
         echo "  the initramfs's prompts (not checked): $(grep -ciE 'passphrase' "$W/linuxlite-facts.txt" || true) journal lines about a passphrase; typer: $(tr '\n' ' ' <"$W/typer-linuxlite.log")"
-        echo "== linuxlite: BackShot1's bs1-adopt, twice"
-        adopt linuxlite
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$LINUXLITE_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                checkv "the guest's setup ran (exit $rc)" "@tail -n 15 '$W/guest-setup.log'" test "$rc" = 0
+                checkv "the passphrase is not in guest-setup.log" "@echo 'guest-setup.log holds it'" \
+                    sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== linuxlite: BackShot1's bs1-adopt, twice"
+            adopt linuxlite
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         echo "  FAIL  the installed disk never answered on SSH (console-linuxlite.log, screen-linuxlite-*.png, typer-linuxlite.log)"
@@ -600,6 +643,11 @@ if ((${#fails[@]} == 0)); then
     fi
     vm_kill
     unpass
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 # later NAME DRIVE: a typed boot after bs1-adopt, bs1-verify --unlock run

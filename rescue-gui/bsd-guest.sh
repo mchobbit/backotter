@@ -9,12 +9,7 @@
 # order by default:
 #   pkgs     pkg install -y Python, PySide6 (the guest is thrown away), and
 #            note the versions and the disk they took (pkgs.txt), and
-#            fail unless fontconfig has the skin's two fonts; then
-#            /usr/bin/python3 as a link to pkg's python3.12, for the fakes'
-#            `#!/usr/bin/env python3` under the tests' PATH of /usr/bin:/bin
-#            only (test_real_rescue.py's Run, drive.py's): a workaround,
-#            in this throwaway guest only, until the tests' PATH has
-#            /usr/local/bin
+#            fail unless fontconfig has the skin's two fonts
 #   build    cargo build of rescue/ (debug), as the test user
 #   cargo    cargo test --no-fail-fast (the goldens, the app under the pipe,
 #            tests/pipe_binary.rs)
@@ -24,7 +19,12 @@
 #            offscreen, the software renderer
 # and, only when named (not in the default: testvm/rescue's pty tools
 # don't allow for FreeBSD's ptys yet, which revoke as macOS's do):
-#   pty      testvm/rescue's pty-test.py, demo-test.py and app-test.py
+#   pty      testvm/rescue's pty-test.py, demo-test.py and app-test.py,
+#            after /usr/bin/python3 as a link to pkg's python3.12, for the
+#            fakes' `#!/usr/bin/env python3` under those tools' PATH of
+#            /usr/bin:/bin only (drive.py's, app-test.py's; test_real_rescue
+#            puts its own python3 first on its PATH): a workaround, in this
+#            throwaway guest only, until those tools do the same
 # Each step's verdict goes to /tmp/bko-out/summary.txt (PASS or FAIL NAME),
 # its output to /tmp/bko-out/STEP.log, the screenshots to
 # /tmp/bko-out/shots and /tmp/bko-out/flow-shots.  A failed step doesn't
@@ -80,12 +80,12 @@ for step in "$@"; do
                 fc-list : family | tr ',' '\n' | grep -Ex "$FONTS" | sort -u | sed 's/^/font: /'
             } >$OUT/pkgs.txt 2>&1
             [ "$(grep -c '^font: ' $OUT/pkgs.txt)" -eq 2 ] || { echo "pkgs: fontconfig lacks one of: $FONTS" >>$OUT/pkgs.txt; rc=1; }
-            cat $OUT/pkgs.txt >>$log
-            [ -e /usr/bin/python3 ] || ln -s /usr/local/bin/$PY /usr/bin/python3 ;;
+            cat $OUT/pkgs.txt >>$log ;;
         build) as_user "cd $T/rescue && cargo --version && rustc --version && cargo build --locked --offline 2>&1" >$log 2>&1 || rc=$? ;;
         cargo) as_user "cd $T/rescue && cargo test --locked --offline --no-fail-fast 2>&1" >$log 2>&1 || rc=$? ;;
         abi) as_user "cd $T/rescue && sh abi/check.sh $B 2>&1" >$log 2>&1 || rc=$? ;;
         pty)
+            [ -e /usr/bin/python3 ] || ln -s /usr/local/bin/$PY /usr/bin/python3
             for t in pty-test demo-test app-test; do
                 echo "-- $t"
                 as_user "cd $T/rescue && $PY -B ../testvm/rescue/$t.py $B 2>&1" || { rc=$?; echo "-- $t: FAIL ($rc)"; }

@@ -1859,7 +1859,22 @@ Results (2026-12-20):
   `adopt` (no LUKS: UNLOCK=none), `preflight`: PREFLIGHT OK. It would back
   up / from /sysroot (xfs), /backup (ext4, read-only mount hint), /boot,
   /boot/efi, /data (btrfs) and /srv from /var/srv (ext4).
-- Not run yet: BackShot1 itself on this install, HoltTest1 on this layout.
+- BackShot1 on the A100 (2026-12-20), RUN openkylin-3.0-20261220-183353,
+  steps mode: phase1 --detach OK (47.5 GiB, 677,628 files, 7.1 GiB added to
+  the REST repository, read-data check passed); to-stick; plan PASS;
+  phase2 RESULT PASS; reboot, wait-host (openKylin booted from Boot0032).
+  The first verify FAILED one check, the manifest compare: 280 entries,
+  all openKylin's own per-boot writes or the live system's writes during
+  the backup, none in the restore window, none in mode, owner, xattrs,
+  links or flags (kare-copy-config.sh's cups links under
+  /var/opt/system, the overlay uppers and work dirs,
+  ostree-maintain-daemon's system-ovl.conf, kaiming, root's desktop
+  state). A reboot of the restored system rewrote them again. bs1-manifest
+  gained openKylin's rules (55840702; the overlay mode from
+  system-ovl.conf, 3087e878, after review). Restaged, verify again:
+  RESULT PASS (missing 33, added 308, changed 304, none unexpected).
+- Not done: the rollback deployment's boot (`check-boot`, needs the
+  console), HoltTest1 on this layout.
 
 ## Rehearsal (QEMU, on a KVM host)
 

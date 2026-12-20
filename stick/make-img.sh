@@ -68,7 +68,9 @@
 #     in /boot/grub/themes/bko/; docs/design/plymouth.md, "GRUB theme"), unless
 #     boot.env says bko_menu=text; entries whose console is the screen keep
 #     GRUB's video mode (under BIOS a VBE framebuffer), the others boot BIOS in
-#     VGA text
+#     VGA text; and those screen entries boot quiet, with BackOtter's Plymouth
+#     splash (SCREEN below; docs/design/plymouth.md, "Kernel line per entry"),
+#     whose theme the initrd's appended archive carries, taken from the layer
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -148,6 +150,21 @@ if [[ $arch == arm64 ]]; then
     serial=ttyAMA0 boot_extra=(-boot_image any partition_offset=16)
     [[ -z $(sed -n '/^set cmdline=/,/^fi$/p' "$work/grub.cfg.stock") ]] || grub_cmdline='$cmdline '
 fi
+# SCREEN, the kernel words of a screen boot (docs/design/plymouth.md, "Kernel line
+# per entry"): quiet, and Plymouth's splash in BackOtter's theme (plymouth.splash=bko;
+# its files in the layer, and in the initrd's appended archive below), with simpledrm
+# opened at once (=2: the bare word gives 1, Ubuntu's default already, and a firmware
+# at 800x600 or 1024x768 showed 12 s of black, PL1b), systemd's status lines for Esc's
+# view (OQ18) and the kernel's errors only.  On exactly the entries whose console is
+# the screen (entry()'s "screen": no console=, no nomodeset); the serial entries,
+# safe graphics and a --test image's top two stay plain.  arm64 gets none until an
+# arm64 QEMU run shows its splash (PL1c, OQ13): its SPCR serial console forces
+# plymouth to text.  With SCREEN set the slim's initrd must have two-step and the
+# layer the theme, or the build stops ("Make-img.sh's checks"): else two-step would
+# silently fall back to bgrt, the PC maker's logo.
+SCREEN=
+[[ $arch != amd64 ]] ||
+    SCREEN='quiet splash loglevel=3 systemd.show_status=true plymouth.splash=bko plymouth.use-simpledrm=2'
 
 # --- The output name ---------------------------------------------------------------
 if [[ -d $OUT_IMG ]]; then
@@ -532,13 +549,15 @@ stock_firmware=$(awk '
 # gets GRUB's VBE framebuffer (simpledrm); "text" for every other entry, which boots
 # BIOS in VGA text as before gfxterm (vgacon; the risk Ubuntu's grub-gfxpayload-lists
 # is for stays off them) and keeps the mode under EFI.  arm64's menu has no theme:
-# keep, as before.  $bko_test_args, empty in every image, is the QEMU tests' (set in
+# keep, as before.  A "screen" entry also gets the SCREEN words after its own (none
+# on arm64).  $bko_test_args, empty in every image, is the QEMU tests' (set in
 # their stick copy's EFI partition grub.cfg, as $bko_entry is).
 entry() {
-    local payload='set gfxpayload=keep'
+    local payload='set gfxpayload=keep' words=$3
     case ${4-} in
         screen) [[ " $3 " != *" console="* && " $3 " != *" nomodeset "* ]] ||
-                    die "entry $2: a screen entry with console= or nomodeset: $3" ;;
+                    die "entry $2: a screen entry with console= or nomodeset: $3"
+                [[ -z $SCREEN ]] || words=${words:+$words }$SCREEN ;;
         text)   [[ " $3 " == *" console="* || " $3 " == *" nomodeset "* ]] ||
                     die "entry $2: a text entry with neither console= nor nomodeset: $3"
                 # shellcheck disable=SC2016  # GRUB's variable, not the shell's
@@ -549,7 +568,7 @@ entry() {
     cat <<EOF
 menuentry "$1" --id $2 {
     $payload
-    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent \$bko_media \$bko_test_args $3 ---
+    linux  /casper/vmlinuz ${grub_cmdline}layerfs-path=$LAYER.squashfs hostname=backotter nopersistent \$bko_media \$bko_test_args $words ---
     initrd /casper/initrd
 }
 EOF
@@ -682,7 +701,8 @@ fi
 # three things (docs/design/ro-boot.md): casper mounts only ISO 9660, which
 # never writes; 13swap is a no-op; and the layer's empty udev rules mask md
 # assembly, LVM autoactivation and bcache registration.  The same archive
-# carries the two-stick parts (see "Which stick boots" above).  Done here, not in
+# carries the two-stick parts (see "Which stick boots" above), the RAM copy's
+# patch, and the splash's theme (docs/design/plymouth.md).  Done here, not in
 # slim-base-layer.sh, so that the next image round carries it without a new
 # slim.
 unmkinitramfs "$SLIM/initrd" "$work/initrd.x" || die "unmkinitramfs failed on $SLIM/initrd"
@@ -839,11 +859,15 @@ EOF
         # fit, and the mark in /run (moved into the system's /run) says the
         # system runs in low-RAM mode.  bko.lowmem itself (GRUB's e, scripts:
         # low-RAM mode whatever the RAM, LR2) means from the stick too: no
-        # copy, and no mark (the system reads the argument).
+        # copy, and no mark (the system reads the argument).  `quiet` (a
+        # splash boot's) silences log_warning_msg, so the splash shows the line
+        # too, when plymouth runs (docs/design/plymouth.md, "Failure visibility").
         for bko_w in $(cat /proc/cmdline); do
             case "${bko_w}" in
                 bko.lowmem)
                     log_warning_msg "BackOtter: bko.lowmem: low-RAM mode, running from the stick (no copy to RAM)"
+                    command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null &&
+                        plymouth display-message --text="Low-RAM mode (bko.lowmem): running from the stick" 2>/dev/null
                     return 1
                     ;;
                 bko.lowmem=auto)
@@ -851,6 +875,8 @@ EOF
                     if [ -n "${bko_kib}" ] && [ "${bko_kib}" -lt 3145728 ] 2>/dev/null; then
                         { echo "${bko_kib}" >/run/backotter-lowmem; } 2>/dev/null
                         log_warning_msg "BackOtter: ${bko_kib}k of RAM, under 3.0 GiB: low-RAM mode, running from the stick (no copy to RAM)"
+                        command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null &&
+                            plymouth display-message --text="Low-RAM mode: $((bko_kib / 1024)) MiB of RAM, under 3.0 GiB: running from the stick" 2>/dev/null
                         return 1
                     fi
                     ;;
@@ -866,7 +892,37 @@ EOF
     if [ "${copytodev}" = "ram" ]; then
         # BackOtter (docs/design/rescue-ram.md, R3b): the squashfs files only.
         mkdir -p "${copyto}/${LIVE_MEDIA_PATH}"
+        # BackOtter (docs/design/plymouth.md, "Run from RAM"): on a splash boot,
+        # the copy's progress as the theme's system-upgrade bar.  Once a second,
+        # du of the copy against the files' own size (not ${size}, which has 5%
+        # on top, so the bar would stall at 95%), at most 99 until the copy is
+        # done, and a line "UPTIME KIB TOTAL_KIB PERCENT" for each in
+        # /run/backotter-toram-progress (moved into the system's /run), for the
+        # tests; then 100 and the boot-up mode again.  No plymouth (a serial
+        # boot): no loop, no file, nothing more on the console.
+        bko_loop=
+        if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+            bko_total=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs "${copyfrom}/.disk" | awk '{ s += $1 } END { print s + 0 }')
+            plymouth change-mode --system-upgrade 2>/dev/null
+            (
+                while :; do
+                    bko_line=$(du -ks "${copyto}" | awk -v t="${bko_total}" -v u="$(cut -d' ' -f1 /proc/uptime)" '
+                        { p = t > 0 ? int($1 * 100 / t) : 0; if (p > 99) p = 99; print u, $1, t, p; exit }')
+                    echo "${bko_line}" >>/run/backotter-toram-progress
+                    plymouth system-update --progress="${bko_line##* }"
+                    sleep 1
+                done
+            ) >/dev/null 2>&1 &
+            bko_loop=$!
+        fi
         cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs "${copyto}/${LIVE_MEDIA_PATH}/"
+        if [ -n "${bko_loop}" ]; then
+            kill "${bko_loop}" 2>/dev/null
+            wait "${bko_loop}" 2>/dev/null
+            echo "$(cut -d' ' -f1 /proc/uptime) $(du -ks "${copyto}" | awk '{ print $1; exit }') ${bko_total} 100" >>/run/backotter-toram-progress
+            plymouth system-update --progress=100 2>/dev/null
+            plymouth change-mode --boot-up 2>/dev/null
+        fi
     else
         cp -a ${copyfrom}/* ${copyto}
     fi
@@ -895,7 +951,9 @@ printf '%s' "${casper_text/"$stock_copy"/"$ours_copy"}" >"$stage/scripts/casper"
 [[ $(grep -cF 'size=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF 'cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF '[ "${bko_kib}" -lt 3145728 ]' "$stage/scripts/casper") -eq 1 &&
-    $(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1 ]] ||
+    $(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF 'plymouth change-mode --system-upgrade' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF '>>/run/backotter-toram-progress' "$stage/scripts/casper") -eq 2 ]] ||
     die "couldn't patch scripts/casper's copy_live_to"
 cp -p "$uuid_conf" "$stage/conf/uuid.conf"
 echo "$image_id" >"$stage/conf/uuid.conf"
@@ -931,6 +989,30 @@ for r in 64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules; do
     install -m 644 "$(dirname "$0")/layer/etc/udev/rules.d/$r" "$stage/etc/udev/rules.d/$r" ||
         die "stick/layer has no etc/udev/rules.d/$r"
 done
+# The splash's theme (docs/design/plymouth.md, "Where everything goes"): the
+# layer's usr/share/plymouth/themes/bko, the very files the root has (a mode
+# change reloads the PNGs from the root, PL1b), since Ubuntu's initramfs hook
+# copies only the default.plymouth theme (bgrt) and plymouth.splash=bko picks
+# only a theme the initrd has.  With SCREEN only.  two-step shows nothing
+# without lock.png, entry.png and bullet.png, nor a spinner without its
+# throbber frames, and falls back to bgrt without a word, so the build stops
+# instead (and on the slim's two-step.so, label-pango.so and plymouthd, below).
+plymouth_theme=usr/share/plymouth/themes/bko
+if [[ -n $SCREEN ]]; then
+    # No xattrs: the cpio carries none, and a build that isn't root can't write the
+    # layer's trusted.overlay.* ones (unsquashfs then fails).
+    unsquashfs -no-progress -no-xattrs -d "$work/layer-theme" "$LAYER_DIR/$LAYER.squashfs" "$plymouth_theme" \
+        >"$work/unsquashfs.log" 2>&1 || { cat "$work/unsquashfs.log" >&2; die "can't take $plymouth_theme from the layer"; }
+    for f in bko.plymouth lock.png entry.png bullet.png throbber-0001.png; do
+        [[ -f $work/layer-theme/$plymouth_theme/$f && -s $work/layer-theme/$plymouth_theme/$f ]] ||
+            die "the layer's $plymouth_theme has no $f: two-step would fall back to bgrt (an older layer?  See docs/design/plymouth.md, \"Make-img.sh's checks\")"
+    done
+    grep -qx 'ModuleName=two-step' "$work/layer-theme/$plymouth_theme/bko.plymouth" ||
+        die "the layer's $plymouth_theme/bko.plymouth isn't a two-step theme"
+    mkdir -p "$stage/${plymouth_theme%/*}"
+    cp -R "$work/layer-theme/$plymouth_theme" "$stage/$plymouth_theme"
+    find "$stage/$plymouth_theme" -type f -exec chmod 644 {} +
+fi
 # The directories are in the stock initrd too, and an archive's entry for one
 # sets its mode: the stock 755.  No entry for "." itself, which would set the
 # root's.  The slim initrd's mtime on everything, so the same inputs make the
@@ -962,6 +1044,17 @@ for f in scripts/casper-helpers scripts/casper conf/uuid.conf; do
 done
 grep -qx conf/conf.d/backotter-live-media.conf "$work/initrd.extra.list" ||
     die "the appended archive has no conf/conf.d/backotter-live-media.conf"
+# A splash boot needs the slim's plymouth (docs/design/plymouth.md, "Make-img.sh's
+# checks"): plymouthd, the two-step plugin and the pango label plugin two-step
+# loads, in its own initrd (a slim from before plymouth has none of them).
+if [[ -n $SCREEN ]]; then
+    for f in two-step.so label-pango.so plymouthd; do
+        grep -qE "(^|/)${f//./\\.}\$" "$work/initrd.slim.list" ||
+            die "the slim's initrd has no $f, but the menu's screen entries boot a splash: a slim from before plymouth?  See docs/design/plymouth.md, \"Make-img.sh's checks\""
+    done
+    grep -qx "$plymouth_theme/bko.plymouth" "$work/initrd.extra.list" ||
+        die "the appended archive has no $plymouth_theme/bko.plymouth"
+fi
 
 # The medium's casper UUID: the stock ISO's one .disk/casper-uuid-* file,
 # whatever casper's matches_uuid could find, gets this build's.

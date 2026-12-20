@@ -1165,7 +1165,27 @@ prereqs)
 esac
 swapon -a
 """,
+    # The slim's plymouth (docs/design/plymouth.md, PL3): what make-img.sh's checks look
+    # for, as Ubuntu's initramfs hook copies them.
+    "usr/sbin/plymouthd": "#!/bin/sh\n",
+    "usr/bin/plymouth": "#!/bin/sh\n",
+    "usr/lib/x86_64-linux-gnu/plymouth/two-step.so": "elf\n",
+    "usr/lib/x86_64-linux-gnu/plymouth/label-pango.so": "elf\n",
+    "usr/share/plymouth/themes/default.plymouth": "[Plymouth Theme]\nModuleName=two-step\n",
 }
+
+# The splash's theme in the layer (stick/layer's bko.plymouth, and the spinner PNGs
+# build-backotter-layer.sh copies in), cut down: make-img.sh takes it into the initrd.
+PLYMOUTH_THEME = "usr/share/plymouth/themes/bko"
+THEME_FILES = {
+    "bko.plymouth": "[Plymouth Theme]\nName=BackOtter\nModuleName=two-step\n\n[two-step]\n"
+                    "ImageDir=/usr/share/plymouth/themes/bko\n",
+    "watermark.png": "png\n", "lock.png": "png\n", "entry.png": "png\n", "bullet.png": "png\n",
+    "throbber-0001.png": "png\n", "throbber-0002.png": "png\n", "animation-0001.png": "png\n",
+}
+
+# make-img.sh's SCREEN: the words of a screen boot (plymouth.md, "Kernel line per entry").
+SCREEN = "quiet splash loglevel=3 systemd.show_status=true plymouth.splash=bko plymouth.use-simpledrm=2".split()
 
 
 # mkfs.vfat and blkid are in /sbin, outside a user's PATH on Debian.
@@ -1187,13 +1207,14 @@ def fake_esp(path, arch):
         subprocess.run(c, check=True, capture_output=True, env=env)
 
 
-def fake_inputs(tmp, arch, holt_runs=True, api_file=None):
+def fake_inputs(tmp, arch, holt_runs=True, api_file=None, initrd_drop=(), theme_drop=()):
     """A stock ISO with the files make-img.sh reads and drops, its UEFI El Torito
     image appended as partition 2, and slim and layer directories as
     slim-base-layer.sh and build-backotter-layer.sh would leave them.  API_FILE:
     the layer's holt-api.json, as build-backotter-layer.sh writes it (None: a
     layer from before it).  HOLT_RUNS=False: the layer's bko-holt can't run on
-    this host (an arm64 layer on an amd64 host)."""
+    this host (an arm64 layer on an amd64 host).  INITRD_DROP: the slim initrd's files
+    (SLIM_INITRD's keys) left out; THEME_DROP: the layer theme's (THEME_FILES') left out."""
     iso = os.path.join(tmp, "iso")
     base = "ubuntu-server-minimal"
     files = {
@@ -1221,7 +1242,8 @@ def fake_inputs(tmp, arch, holt_runs=True, api_file=None):
         wr(os.path.join(slim, p), f"slim {p}\n")
     initrd = os.path.join(tmp, "initrd-tree")
     for p, d in SLIM_INITRD.items():
-        wr(os.path.join(initrd, p), d, 0o755 if p == "init" or p.startswith("scripts/") else 0o644)
+        if p not in initrd_drop:
+            wr(os.path.join(initrd, p), d, 0o755 if p == "init" or p.startswith(("scripts/", "usr/")) else 0o644)
     names = subprocess.run("find . | LC_ALL=C sort", shell=True, cwd=initrd, check=True, capture_output=True).stdout
     archive = subprocess.run(["cpio", "-o", "-H", "newc", "-R", "0:0", "--quiet"], input=names, cwd=initrd,
                              check=True, capture_output=True).stdout
@@ -1234,6 +1256,9 @@ def fake_inputs(tmp, arch, holt_runs=True, api_file=None):
        ("#!/bin/sh\necho '%s'\n" % holt_api(arch)) if holt_runs else "#!/nonexistent/aarch64-only\n", 0o755)
     wr(os.path.join(tree, "usr/local/bin/rustic-bko"), "#!/bin/sh\n", 0o755)
     wr(os.path.join(tree, "usr/share/zfs/compatibility.d/openzfs-2.4"), "# features\nasync_destroy\nzilsaxattr\n")
+    for n, d in THEME_FILES.items():
+        if n not in theme_drop:
+            wr(os.path.join(tree, PLYMOUTH_THEME, n), d)
     os.makedirs(layer)
     subprocess.run(["mksquashfs", tree, os.path.join(layer, f"{base}.backotter.squashfs"), "-quiet",
                     "-noappend", "-no-progress"], check=True, capture_output=True)
@@ -1426,9 +1451,16 @@ class MakeImgMenu(unittest.TestCase):
         self.assertIn("fwsetup", t["other>bko-fwsetup"]["body"])
         self.assertEqual(t["other>bko-reboot"]["body"], ["reboot"])
         self.assertIsNone(t["other>bko-reboot"]["linux"])
-        # Each entry: its twin's kernel words and its own (order aside).
-        base = t["other>bko-rescue"]["linux"]
-        self.assertEqual(base[-1], "---")
+        # Each entry: its twin's kernel words and its own (order aside), and SCREEN's
+        # (docs/design/plymouth.md, "Kernel line per entry") exactly when it has no
+        # console= and no nomodeset, right before "---" (amd64; arm64 none, OQ13): on a
+        # --test image not the top two, whose console is the serial line.
+        screen_words = SCREEN if arch == "amd64" else []
+        rescue = t["other>bko-rescue"]["linux"]
+        self.assertEqual(rescue[-1], "---")
+        self.assertEqual(rescue[len(rescue) - 1 - len(screen_words):-1], screen_words)
+        base = rescue[:len(rescue) - 1 - len(screen_words)] + ["---"]
+        self.assertFalse([w for w in base if w in SCREEN], base)
         sc = ["console=tty0", f"console={serial},115200n8"]
         top = sc if test else []
         own = {"other>bko-rescue-nomodeset": ["nomodeset"], "other>bko-rescue-serial": sc,
@@ -1439,8 +1471,20 @@ class MakeImgMenu(unittest.TestCase):
                "bko-backup-ram": top + ["toram", "bko.lowmem=auto", "bko.stick-backup"],
                "bko-restore-ram": top + ["toram", "bko.lowmem=auto", "bko.restore"]}
         for p, extra in own.items():
-            self.assertEqual(sorted(t[p]["linux"]), sorted(base + extra), p)
-            self.assertEqual(t[p]["linux"][-1], "---", p)
+            screen = not any(w.startswith("console=") or w == "nomodeset" for w in extra)
+            words = t[p]["linux"]
+            self.assertEqual(sorted(words), sorted(base + extra + (screen_words if screen else [])), p)
+            self.assertEqual(words[-1], "---", p)
+            if screen:
+                self.assertEqual(words[len(words) - 1 - len(screen_words):-1], screen_words, p)
+        on = sorted(p for p, i in t.items() if i["linux"] and "splash" in i["linux"])
+        if arch == "amd64":
+            self.assertEqual(on, sorted(["other>bko-rescue", "other>bko-rescue-toram", "other>bko-rescue-dry-run"]
+                                        + ([] if test else ["bko-restore-ram", "bko-backup-ram"])))
+        else:
+            self.assertEqual(on, [])
+        self.assertFalse([p for p, i in t.items() if i["linux"] and "splash" in i["linux"]
+                          and any(w.startswith("console=") or w == "nomodeset" for w in i["linux"])])
         # bko.lowmem (whatever the RAM) is on no entry: a kernel argument only.
         self.assertFalse([p for p, i in t.items() if "bko.lowmem" in (i["linux"] or [])])
         live = [ln for ln in grub.splitlines() if not ln.strip().startswith("#")]
@@ -1699,6 +1743,146 @@ class MakeImgMenu(unittest.TestCase):
                 self.assertIn("rc=0", got)
                 self.assertTrue(os.path.isdir(medium + "_swap"), got)
                 self.assertFalse(os.path.exists(mark))
+
+    def appended(self, tmp, out):
+        """The image's initrd's appended archive (make-img.sh pads the slim's to 512)."""
+        (img,) = os.listdir(out)
+        initrd = os.path.join(tmp, "got-initrd")
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", os.path.join(out, img),
+                        "-extract", "/casper/initrd", initrd], check=True, capture_output=True)
+        with open(os.path.join(tmp, "slim", "initrd"), "rb") as f:
+            at = -(-len(f.read()) // 512) * 512
+        with open(initrd, "rb") as f:
+            f.seek(at)
+            return f.read()
+
+    def test_amd64_splash_theme_in_the_initrd(self):
+        # docs/design/plymouth.md, "Where everything goes": the layer's theme bko, every
+        # file, in the appended archive (plymouth.splash=bko picks only a theme the
+        # initrd has), mode 644, the same bytes.
+        tmp, out, r = self.make("amd64", "--test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        extra = self.appended(tmp, out)
+        listing = subprocess.run(["cpio", "-t", "-v", "--quiet"], input=extra, check=True,
+                                 capture_output=True).stdout.decode().splitlines()
+        got = {ln.split()[-1]: ln.split()[0] for ln in listing if ln.split()[-1].startswith(PLYMOUTH_THEME + "/")}
+        self.assertEqual(sorted(got), sorted(f"{PLYMOUTH_THEME}/{n}" for n in THEME_FILES))
+        self.assertEqual(set(got.values()), {"-rw-r--r--"}, got)
+        for d in ("usr", "usr/share", "usr/share/plymouth", "usr/share/plymouth/themes", PLYMOUTH_THEME):
+            self.assertTrue([ln for ln in listing if ln.split()[-1] == d and ln.startswith("drwxr-xr-x")], d)
+        body = subprocess.run(["cpio", "-i", "--to-stdout", "--quiet", f"{PLYMOUTH_THEME}/bko.plymouth"],
+                              input=extra, check=True, capture_output=True).stdout.decode()
+        self.assertEqual(body, THEME_FILES["bko.plymouth"])
+
+    def test_amd64_without_plymouth_stops(self):
+        # docs/design/plymouth.md, "Make-img.sh's checks": a slim initrd without plymouthd,
+        # two-step or the pango label, or a layer theme two-step would refuse (no lock,
+        # entry or bullet, no throbber frames), or none at all: the build stops, where the
+        # image would have shown bgrt without a word.
+        plugins = "usr/lib/x86_64-linux-gnu/plymouth/"
+        for drop, why in (({"initrd_drop": ("usr/sbin/plymouthd",)}, "plymouthd"),
+                          ({"initrd_drop": (plugins + "two-step.so",)}, "two-step.so"),
+                          ({"initrd_drop": (plugins + "label-pango.so",)}, "label-pango.so"),
+                          ({"theme_drop": ("lock.png",)}, "lock.png"),
+                          ({"theme_drop": ("entry.png",)}, "entry.png"),
+                          ({"theme_drop": ("bullet.png",)}, "bullet.png"),
+                          ({"theme_drop": ("throbber-0001.png",)}, "throbber-0001.png"),
+                          ({"theme_drop": tuple(THEME_FILES)}, "bko.plymouth")):
+            with self.subTest(why=why):
+                tmp, out, r = self.make("amd64", **drop)
+                self.assertNotEqual(r.returncode, 0, why)
+                self.assertIn(why, r.stderr)
+                self.assertEqual(os.listdir(out), [])
+
+    def test_arm64_needs_no_plymouth(self):
+        # arm64 has no SCREEN words yet (OQ13, PL1c): an arm64 slim and layer without
+        # plymouth build, and the appended archive has no theme.
+        tmp, out, r = self.make("arm64", "--test", initrd_drop=tuple(k for k in SLIM_INITRD if "plymouth" in k),
+                                theme_drop=tuple(THEME_FILES))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        listing = subprocess.run(["cpio", "-t", "--quiet"], input=self.appended(tmp, out), check=True,
+                                 capture_output=True).stdout.decode().split()
+        self.assertFalse([n for n in listing if "plymouth" in n], listing)
+
+    @unittest.skipUnless(shutil.which("busybox"), "needs busybox, whose ash is the initrd's shell")
+    def test_toram_progress_on_the_splash(self):
+        # docs/design/plymouth.md, "Run from RAM": with plymouth up, the system-upgrade mode, a
+        # du of the copy each second as the bar (at most 99 until done) and a line "UPTIME KIB
+        # TOTAL_KIB PERCENT" for each in /run/backotter-toram-progress, then 100 and the
+        # boot-up mode again.  Without a daemon (a serial boot): no loop, no file, nothing
+        # more on the console.  And in low-RAM mode the line casper's quiet would hide, on
+        # the splash.
+        tmp, out, r = self.make("amd64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ours = subprocess.run(["cpio", "-i", "--to-stdout", "--quiet", "scripts/casper"],
+                              input=self.appended(tmp, out), check=True, capture_output=True).stdout.decode()
+        progress, calls = os.path.join(tmp, "progress"), os.path.join(tmp, "calls")
+        self.assertEqual(ours.count(">>/run/backotter-toram-progress"), 2)
+        ours = ours.replace("/run/backotter-toram-progress", progress)
+        ours = ours.replace("/run/backotter-lowmem", os.path.join(tmp, "lowmem-mark"))
+        base = "ubuntu-server-minimal"
+        medium = os.path.join(tmp, "cdrom")
+        for p, kib in ((f"casper/{base}.squashfs", 600), (f"casper/{base}.backotter.squashfs", 200),
+                       ("casper/initrd", 64), (".disk/info", 1)):
+            wr(os.path.join(medium, p), os.urandom(kib * 1024))
+        # The copy takes about 2.5 s (cp waits before and after), so the loop runs 2 or 3
+        # times; plymouth is a stand-in that logs its words, its --ping answered by $PING.
+        stubs = ('fs_size() { echo 99999999; }\nlog_warning_msg() { echo "WARN $*"; }\n'
+                 'mount() { :; }\numount() { :; }\n'
+                 'cat() { case "$1" in /proc/cmdline) echo "$CMDLINE" ;; *) command cat "$@" ;; esac; }\n'
+                 'awk() { case "$*" in *MemTotal*) echo "$TOTAL" ;; *meminfo*) echo 99999999 ;; '
+                 '*) command awk "$@" ;; esac; }\n'
+                 'cp() { sleep 1.2; command cp "$@"; sleep 1.3; }\n'
+                 'plymouth() { echo "$*" >>"$CALLS"; [ "$1" != --ping ] || [ "$PING" = yes ]; }\n'
+                 'LIVE_MEDIA_PATH=casper\ncopy_live_to "$MEDIUM" ram\necho "rc=$?"\n')
+
+        def run(ping, cmdline="toram", total=8388608):
+            shutil.rmtree(medium + "_swap", ignore_errors=True)
+            for f in (progress, calls):
+                if os.path.exists(f):
+                    os.remove(f)
+            r = subprocess.run(["busybox", "sh", "-c", ours + stubs], capture_output=True, text=True,
+                               env=dict(os.environ, MEDIUM=medium, PING=ping, CALLS=calls, CMDLINE=cmdline,
+                                        TOTAL=str(total)))
+            log = pathlib.Path(calls).read_text().splitlines() if os.path.exists(calls) else []
+            lines = pathlib.Path(progress).read_text().splitlines() if os.path.exists(progress) else None
+            return r.stdout + r.stderr, log, lines
+        got, log, lines = run("yes")
+        self.assertIn("rc=0", got)
+        self.assertEqual(log[:2], ["--ping", "change-mode --system-upgrade"], log)
+        self.assertEqual(log[-2:], ["system-update --progress=100", "change-mode --boot-up"], log)
+        bar = log[2:-2]
+        self.assertTrue(2 <= len(bar) <= 4, log)
+        self.assertTrue(all(re.fullmatch(r"system-update --progress=\d+", c) for c in bar), log)
+        rows = [ln.split() for ln in lines]
+        self.assertTrue(all(len(w) == 4 for w in rows), lines)
+        self.assertEqual([f"system-update --progress={w[3]}" for w in rows[:-1]], bar)
+        pct = [int(w[3]) for w in rows]
+        self.assertEqual(pct, sorted(pct), lines)
+        self.assertEqual(pct[0], 0, lines)
+        self.assertEqual(pct[-1], 100, lines)
+        self.assertTrue(all(p <= 99 for p in pct[:-1]), lines)
+        total = int(rows[0][2])
+        self.assertTrue(800 <= total <= 820, lines)   # the two squashfs files and .disk, no 5%
+        self.assertEqual(int(rows[-1][2]), total)
+        self.assertTrue(abs(int(rows[-1][1]) - 800) <= 16, lines)
+        self.assertEqual(sorted(os.listdir(os.path.join(medium + "_swap", "casper"))),
+                         [f"{base}.backotter.squashfs", f"{base}.squashfs"])
+        # No daemon: only the ping, no file, and the same console text.
+        plain, log, lines = run("no")
+        self.assertEqual(log, ["--ping"])
+        self.assertIsNone(lines)
+        self.assertEqual(plain, got)
+        # Low-RAM mode: the warning on the splash too, no copy and no bar.
+        got, log, lines = run("yes", "toram bko.lowmem=auto bko.restore", 2936013)
+        self.assertIn("rc=1", got)
+        self.assertEqual(log, ["--ping", "display-message --text=Low-RAM mode: 2867 MiB of RAM, under 3.0 GiB: "
+                                         "running from the stick"])
+        self.assertIsNone(lines)
+        got, log, lines = run("yes", "toram bko.lowmem")
+        self.assertEqual(log, ["--ping", "display-message --text=Low-RAM mode (bko.lowmem): running from the stick"])
+        got, log, lines = run("no", "toram bko.lowmem")
+        self.assertEqual(log, ["--ping"])
 
     def test_amd64_test_menu(self):
         grub = self.build("amd64", "--test")[1]

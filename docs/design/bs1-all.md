@@ -113,7 +113,7 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 51 library rows and 11
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 52 library rows and 11
 bootstrap rows, 11 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
@@ -123,7 +123,7 @@ FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library (1034) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS | 3 library, 9 bootstrap (635) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Nobara (btrfs) | 4 library, 9 bootstrap (665) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -282,7 +282,10 @@ testbed has sets it aside with `waiting`:
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
-  points).
+  points). Nobara has a library row as well, `lib-nobara-g3` (2026-12-20,
+  the installer's btrfs layout, on the REST server); `bs-nobara` stays, as
+  it installs the default layout (LVM with the raw volume), never run on
+  hardware.
 - 11 wait: linuxlite, lubuntu, mocaccino, openmandriva,
   parrot, q4os, sparky and xubuntu have their support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
@@ -358,8 +361,9 @@ many rows of each lane need a person.
   NixOS LUKS, Debian 13,
   CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
 - **g3:** AlmaLinux, CentOS, Ultramarine, Nobara (each typed at its first boot
-  only), Peppermint (every boot); then TUXEDO and Obarun (their own runs,
-  drive unlock), AnduinOS, PCLinuxOS, EasyOS, Puppy.
+  only), Peppermint (every boot); then TUXEDO, Obarun, Debian 14 and
+  Nobara's btrfs layout (their own runs, drive unlock), AnduinOS,
+  PCLinuxOS, EasyOS, Puppy.
 
 The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first

@@ -15,8 +15,10 @@ fields; the user approved the comparison), not yet run on the A100.
 G1 is fixed (bs1-luks makes Nobara family S) and G2 is fixed (bko-holt
 supports Nobara 44, adversarially reviewed). The restore keeps the LVM
 tags (1fc5aaa3), and the rollback reserve's raw bytes are staged by
-ht1.sh and BackShot1 (02d490e4, db2c5831). Next in the gate
-(docs/os-branches.md): the A100 run once the user says so.
+ht1.sh and BackShot1 (02d490e4, db2c5831). The gate's hardware run is
+done: BackShot1 PASS on g3 on 2026-12-20, with the installer's btrfs
+layout ("Real run (g3, btrfs)"; any testbed counts, user 2026-12-14). The
+default (LVM) layout has still never run on hardware.
 
 ## Release and checksum
 
@@ -186,7 +188,8 @@ initramfs-freebsd.img, `/etc/timezone` and `/etc/default/locale`.
 
 ## The btrfs layout (`--fs btrfs`)
 
-Added 2026-12-20; unit-tested only (no rehearsal, no hardware run yet).
+Added 2026-12-20; no QEMU rehearsal. Installed on g3 and passed
+BackShot1 there the same day ("Real run (g3, btrfs)").
 `nobara-bootstrap.sh --fs btrfs [--swap suspend|file] SERIAL ISO KEYS_DIR HOST`
 replays what a person gets from "Erase disk" with "Encrypt system" on and
 btrfs picked in the file-system drop-down, the only other choice
@@ -656,3 +659,72 @@ bash /mnt/bs1-backup/backshot1/nobara/nobara-bootstrap.sh S7XMNF0Y787118 \
 It prints the plan, then ends with `BKO-NOBARA-INSTALL-OK`. Unplug mybig512
 for the first boot and type the passphrase. Then plug the drive back in and
 run `backshot1 stage` and adopt. A hands-free cycle waits on G2.
+
+## Real run (g3, btrfs)
+
+### The install (2026-12-20)
+
+`nobara-bootstrap.sh --fs btrfs --swap file` (09085a2d) on g3's disk
+(SATA `TTSMA259LX00914`), from the rescue stick: the Calamares 3.3.14
+replay of the installer's btrfs choice. 600 MiB ESP, 2 GiB ext4 `/boot`
+(not encrypted), LUKS2 with 4 KiB sectors -> btrfs (`compress=zstd:1`)
+with the subvolumes `@` (`/`), `@home` and `@swap` (`/swap`, holding a
+512 MiB swap file, `chattr +C +m`); no LVM, no `nobara_reserve`. The
+user typed the passphrase at the first boot, the only time it was typed.
+Then `backshot1 stage` and adopt: family S (dracut + systemd-cryptsetup),
+unlocking from the stick's drive (`LABEL=bs1-g3`, `UNLOCK=drive`); an
+unattended reboot came up without a prompt. Tools staged: bko-holt
+d43958bc (built from os/nobara 09085a2d, whose `holt/` is main
+a2ac113f's) and rustic-bko 7098bc27.
+
+### BackShot1: PASS (2026-12-20)
+
+Backup `nobara-44-20261220-183442`, by `backshot1 --on g3 cycle
+--phase1 1`: phase 1 and `check --read-data` OK.
+
+Its first round stopped at to-stick (18:43), before anything was wiped:
+the drive's staged copy of `bs1-to-stick` had bit flips (`fi` read
+`bi`, `/dev/null ||` read `/dev/nunl l|`, mostly in its last KiB), so
+bash stopped at an unexpected EOF. They were still there after
+`drop_caches`, so they were on the stick's flash, not in the page cache.
+The other 22 staged scripts and the bko-holt and rustic-bko binaries
+matched their sources, and the kernel log had no MCE, EDAC, USB or ext4
+error. Cause unknown: the stick's flash, or the copy at stage time
+(16:44). The drive was staged again and every staged file checked by
+sha256 against its source (below), then the round retried with `cycle
+nobara-44-20261220-183442 1 --erase-serial TTSMA259LX00914`.
+
+Round 1 passed in 16 min: to-stick, the plan (PASS 18:58), phase 2
+(18:58 to 19:08, restore `20261220-185828`, PASS), reboot, wait-host and
+verify (RESULT PASS 19:11:32). Verify:
+
+- LUKS `luks-2a0b1f09-...` was opened by the drive's key, not typed.
+- The btrfs subvolumes are the baseline's three, by path and read-only
+  flag (`btrfs-subvolumes-compare.txt`).
+- The same swap is in use (the swap file in `@swap`).
+- The package list is unchanged; firmware booted the restored ESP's
+  entry; the restore's log is on the restored system.
+- bs1-manifest compared 414514 files: 20 missing, 23 added, 25 changed,
+  1 xattr difference, none unexpected.
+- The only failed unit is `tessel-login.service`. It failed before the
+  backup too (the baseline's `failed-units.txt`), so it isn't a restore
+  finding.
+
+The run's record is on Bigfoot in
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/nobara-44-20261220-183442/`,
+the logs in `~/backotter-work/nobara-g3/` (`cycle.log`, `cycle2.log`). bs1-all's row
+for it is `lib-nobara-g3` (a library row, drive unlock, no reinstall);
+`bs-nobara` stays for the default layout.
+
+### Worth watching
+
+- **Bit flips on g3's stick.** A staged script changed on the drive
+  between stage (16:44) and to-stick (18:43), with nothing in the kernel
+  log. Until the cause is known, a run on g3 should check the drive's
+  staged files against their sources before it wipes anything. Whether to
+  test g3's stick or RAM is the user's call.
+- **stage doesn't refresh everything on the drive.** After the re-stage
+  only `bs1-lane` and `bs1-common-freebsd` differed from the sources:
+  older copies that `backshot1 stage` doesn't replace. The Linux restore
+  doesn't use the drive's `bs1-lane`, so this run isn't affected. Noted
+  only; stage is unchanged.

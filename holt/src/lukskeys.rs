@@ -22,7 +22,9 @@
 //! crypttab line names a key for (its key field `none`, `-` or empty, or
 //! no line).  A crypttab key file is load's already.  The candidates are
 //! `/crypto_keyfile.bin`, mkinitcpio's encrypt-hook file
-//! (`boot.initramfs.encrypt_key`), and the key files crypttab names for
+//! (`boot.initramfs.encrypt_key`), dracut's `install_items` key file
+//! (`boot.initramfs.dracut_key`: `rd.luks.key=`'s path, which needn't be
+//! /crypto_keyfile.bin), and the key files crypttab names for
 //! other containers: each an absolute path in the system's tree (not under
 //! /dev, /proc, /sys or /run, not systemd's path:device form), a regular
 //! file of at most 8 MiB (cryptsetup's default key-file limit), with no
@@ -141,9 +143,11 @@ fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
 /// Records `content.key_files` in each LUKS device of SECTIONS (the dump's
 /// disks with their partitions, md and dm devices) that no CRYPTTAB line
 /// (the dump's `storage.crypttab`) gives a key for: the candidates
-/// (`/crypto_keyfile.bin`, HOOK_FILE, crypttab's other key files) that
-/// open it, each with the key slot it opened.
-pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, hook_file: Option<&str>) {
+/// (`/crypto_keyfile.bin`, INITRAMFS_KEYS (mkinitcpio's encrypt-hook file
+/// and dracut's `install_items` one, `rd.luks.key=`'s path among them),
+/// crypttab's other key files) that open it, each with the key slot it
+/// opened.
+pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, initramfs_keys: &[String]) {
     if !sys.privileged || !sys.runs_commands() {
         return;
     }
@@ -159,7 +163,7 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
         })
         .collect();
     let mut candidates: Vec<String> = std::iter::once(CALAMARES_KEY_FILE.to_string())
-        .chain(hook_file.map(str::to_string))
+        .chain(initramfs_keys.iter().cloned())
         .chain(tab.iter().filter_map(|(_, k)| k.clone()))
         .filter(|k| plain_file(sys, k))
         .collect();
@@ -310,7 +314,7 @@ mod tests {
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut disks = vec![disk(vec![luks("vda2", "2", "[]"), luks("vda3", "2", "[]")])];
-        record(&sys, &mut [&mut disks], &tab(&[("vda2", None), ("vda3", None)]), None);
+        record(&sys, &mut [&mut disks], &tab(&[("vda2", None), ("vda3", None)]), &[]);
         for i in ["0", "1"] {
             assert_eq!(
                 disks[0].at(&["partitions", i, "content", "key_files"]).map(Value::compact).as_deref(),
@@ -328,7 +332,7 @@ mod tests {
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
         let opens = "Key slot 0 unlocked.\n";
         let run = |sys: &Sys, d: &mut Vec<Value>, crypttab: &Value| {
-            record(sys, &mut [d], crypttab, None);
+            record(sys, &mut [d], crypttab, &[]);
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact)
         };
         // crypttab names the key file for it: load's crypttab path; not tried.
@@ -419,7 +423,7 @@ mod tests {
         );
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
-        record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some("/etc/keys/home.key"))]), None);
+        record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some("/etc/keys/home.key"))]), &[]);
         assert_eq!(
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
             Some(r#"[{"key_file":"/etc/keys/home.key","slot":null}]"#)
@@ -431,7 +435,7 @@ mod tests {
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
-            record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some(k))]), None);
+            record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some(k))]), &[]);
             assert_eq!(d[0].at(&["partitions", "0", "content", "key_files"]), None, "{k}");
             assert!(calls.borrow().is_empty(), "{k}: {:?}", calls.borrow());
         }

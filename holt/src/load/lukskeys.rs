@@ -10,8 +10,12 @@
 //!
 //! Only from the dump's record: no record (an older dump, or a file that
 //! opened nothing), no slot added, the hook's file as before.  With a
-//! record, only a file it names (the hook's when it does), and only when
-//! the source had a keyslot beside the key file's.  The record's slot
+//! record, only a file it names (the initramfs's when it does: the hook's,
+//! or dracut's), and only when the source had a keyslot beside the key
+//! file's: for mkinitcpio's hook file and a file the record alone names,
+//! two keyslots or more no token holds; for dracut's file, the dump's
+//! `dracut_key.opens` instead (`Builder::encrypt_hook_key`), never a
+//! keyslot count, as below.  The record's slot
 //! number is kept: the key file goes back in the source's slot
 //! (`--key-slot`), the passphrase in the lowest other one (the temporary
 //! key in the highest, out of their way; so too when the slot is
@@ -28,7 +32,12 @@
 //! with a record naming it, its slot goes back with the recorded number
 //! and cost; without one (an older dump), as `dracut_key.opens` says, in
 //! the lowest free slot at `key_file_keyslot_cost`'s cost (LUKS1:
-//! cryptsetup's benchmark).  One luksAddKey either way.
+//! cryptsetup's benchmark).  One luksAddKey either way.  The dump tries
+//! dracut's file for the record too (`crate::lukskeys::record`), so an
+//! `rd.luks.key=` file other than /crypto_keyfile.bin is in it with its
+//! slot, and is the one that gets it back: a /crypto_keyfile.bin that
+//! opens the container as well gets a note (add it by hand), not the
+//! initramfs's slot.
 
 use super::commands::{Builder, HookKey, restorable_key_file};
 use super::shell_quote;
@@ -335,10 +344,13 @@ impl Builder<'_> {
     /// crypttab gives no key, gets a key slot of.  With no record
     /// (`content.key_files`: an older dump, or nothing opened), mkinitcpio's
     /// encrypt hook's (`encrypt_hook_key`), as before the record existed.
-    /// With one, only a file it names: the hook's, when it does, else the
-    /// first, each with its recorded slot and cost; and only when the
-    /// source had another keyslot no token holds beside it (the
-    /// passphrase's), as the hook's needs too.  A `Note` when one says why
+    /// With one, only a file it names: the hook's (mkinitcpio's, or
+    /// dracut's `install_items` one), when it does, else the first, each
+    /// with its recorded slot and cost; and only when the source had
+    /// another keyslot no token holds beside it (the passphrase's), as the
+    /// hook's needs too (dracut's: `dracut_key.opens`, not a count).  The
+    /// first is the initramfs's file when the record has it though the
+    /// hook gives a note.  A `Note` when one says why
     /// not; None when nothing applies.  The format and the boot stage ask
     /// the same, so they agree.  The caller has checked crypttab gives it
     /// no key.
@@ -363,7 +375,15 @@ impl Builder<'_> {
             Some(HookKey::Add(k)) if rec.is_empty() || rec.iter().any(|r| r.path == k) => {
                 Some(Untabbed::Add(with(k, true)))
             }
-            other => match rec.first() {
+            // The record without the hook's file as an `Add` (none, or a
+            // note): the initramfs's own file first when the record has it
+            // (dracut's `rd.luks.key=` one), else the first.
+            other => match self
+                .layout
+                .encrypt_hook_key()
+                .and_then(|(f, ..)| rec.iter().find(|r| r.path == f))
+                .or_else(|| rec.first())
+            {
                 Some(r) => match self.source_open_keyslots(name) {
                     Some(n) if n >= 2 => Some(Untabbed::Add(with(r.path.clone(), false))),
                     n => Some(Untabbed::Note(format!(

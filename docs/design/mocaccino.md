@@ -700,7 +700,13 @@ adversarial review (see "Review fixes"). Unit tests only so far
   LUKS device the dump finds (the one device under its open dm-crypt
   mapping, else `/dev/disk/by-uuid/UUID`), whether `cryptsetup open
   --test-passphrase --key-file FILE DEVICE` opened it. That is run only
-  as root, with the file there, stdin null, nothing printed.
+  as root, with the file there, stdin null, nothing printed. A token must
+  not be the evidence: the dump reads the device's LUKS header first. A
+  header it can't read leaves that container out (unknown). LUKS1 (as
+  MocaccinoOS has) and LUKS2 with no token are tried as above. LUKS2 with
+  a token (systemd-tpm2) is tried with `--verbose
+  --disable-external-tokens`: true only on exit 0 with a key slot no
+  token holds, false on exit 2, else unknown (a dump warning).
   `install_items` is read as dracut reads its configuration:
   /etc/dracut.conf, then the `*.conf` of /etc/dracut.conf.d and
   /usr/lib/dracut/dracut.conf.d sorted together by name (dracut's
@@ -736,6 +742,17 @@ adversarial review (see "Review fixes"). Unit tests only so far
     above: slots 1 and 2. A record that names another file, or a
     `dracut_key` without `opens`, falls to the record's own rules
     (load/lukskeys.rs).
+  - The record's candidates include dracut's file (fix after the merge,
+    2026-12-20). With `rd.luks.key=/etc/keys/root.key` in `install_items`
+    and a `/crypto_keyfile.bin` that opens the container too, the record
+    has both, each with its slot. `untabbed_key` takes dracut's file (the
+    one the initramfs uses) with its recorded slot and cost.
+    `/crypto_keyfile.bin` gets a note (add it by hand). Before the fix,
+    dracut's file was not tried, so the record had only
+    `/crypto_keyfile.bin`, it took the initramfs's slot, and a note said
+    wrongly that dracut's file was not among the files that opened it.
+    MocaccinoOS's own case (no `rd.luks.key=`) is unchanged: the file is
+    `/crypto_keyfile.bin` either way.
   - It applies to any dracut system with this layout, not only MocaccinoOS
     (a Calamares + dracut install with crypttab `none` and
     `/crypto_keyfile.bin` in `install_items`, such as EndeavourOS or

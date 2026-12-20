@@ -1778,7 +1778,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   (dracut opens them all: no one-container rule), and only where the dump
   found that the key file opens it (`dracut_key.opens`, `cryptsetup open
   --test-passphrase`), never by a keyslot count.  A dump without `opens`
-  (older, or not as root) gets a note and no keyslot.  Whether that
+  (older, or not as root) gets a note and no keyslot.  A token is never
+  that evidence: the dump reads the device's header first and leaves a
+  container out of `opens` (unknown: a note, no keyslot, a dump warning)
+  when the header isn't one it reads, and on a LUKS2 header with a token
+  (systemd-tpm2's) tries with `--verbose --disable-external-tokens`,
+  true only on exit 0 with a key slot no token holds, false on exit 2,
+  else unknown.  LUKS1 (MocaccinoOS's) and LUKS2 with no token are tried
+  as before.  Whether that
   initramfs opens it with the file by itself (crypttab says `none`, no
   `rd.luks.key=`) doesn't matter: the keyslot was the source's.  Where
   the dump's `content.key_files` names that file too (below), it is the
@@ -1793,7 +1800,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   known only by trying it, so dump tries (`crate::lukskeys`, as root, not
   under --sysroot): on each LUKS device no crypttab line gives a key, each
   candidate (`/crypto_keyfile.bin`, `boot.initramfs.encrypt_key`'s file,
-  and the key files crypttab names for other containers; an absolute path
+  `boot.initramfs.dracut_key`'s file (an `rd.luks.key=` path need not be
+  /crypto_keyfile.bin), and the key files crypttab names for other
+  containers; an absolute path
   written plainly (no `//`, `/./`, `..` or trailing `/`), not under /dev,
   /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic link
   on its path) with `cryptsetup open --test-passphrase --verbose
@@ -1816,10 +1825,15 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   mkinitcpio's hook file (or dracut's `install_items` one, above) when
   the record names it (when two recorded files
   hold the same key, one slot, the hook's is kept), else the first
-  recorded file; a hook file the record doesn't name gets no slot (a
-  note).  Only when the source's header had two keyslots or more no token
-  holds, as the hook's needs: with one (the key file's alone), a note, and
-  the container gets the new passphrase alone.  It makes the container as
+  recorded file (the initramfs's own file first, when the record has it
+  though the hook gives a note); a hook file the record doesn't name gets
+  no slot (a note).  With an `rd.luks.key=` file and a
+  `/crypto_keyfile.bin` that both open the container, dracut's file gets
+  its recorded slot and `/crypto_keyfile.bin` a note (add it by hand).
+  Only when the source's header had two keyslots or more no token holds,
+  as the hook's needs (dracut's file: `dracut_key.opens` instead, above,
+  never a count): with one (the key file's alone), a note, and the
+  container gets the new passphrase alone.  It makes the container as
   the hook's above: the temporary key and a new passphrase (assemble's,
   or `--key-file`'s), and `boot` adds the restored file and removes the
   temporary key.  The slots are the source's: the key file goes back in

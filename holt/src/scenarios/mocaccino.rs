@@ -684,6 +684,32 @@ fn mocaccino_two_containers() {
         assert!(asm.contains(&format!("# {n}: the source had a keyslot of the key file /crypto_keyfile.bin, which dracut's install_items carries into the initramfs; until that's restored, a temporary key, and a new passphrase beside it\n")), "{n}\n{asm}");
         assert!(bt.contains(&format!("# {n}: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside the new passphrase")), "{n}\n{bt}");
     }
+    // The mixed case: the root's container (vdb2) has Linux Lite's record
+    // too (`content.key_files`: slot 1 at 1000000 iterations), TWO's
+    // (vdb3) only `dracut_key` (the record's test of vda3 had no answer, a
+    // warning).  vdb2: the temporary key in slot 7, the passphrase in 0 at
+    // slot 0's cost, the key file back in slot 1 at its iterations.
+    // vdb3: no slot named (luksFormat's own for the temporary key), the
+    // passphrase at the source's slot 0 cost, and the key file in the
+    // lowest free slot at cryptsetup's own cost.  One boot luksAddKey each.
+    assert!(v.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).is_some());
+    assert!(v.at(&["storage", "disks", "0", "partitions", "2", "content", "key_files"]).is_none());
+    let r = "/mnt/bko-target/crypto_keyfile.bin";
+    let (tmp, tmp2) = (format!("{RUN_DIR}/keys/{m}"), format!("{RUN_DIR}/keys/{m2}"));
+    assert!(asm.contains(&format!(" --uuid={LUKS} --key-slot=7 --key-file={tmp} /dev/vdb2\n")), "{asm}");
+    assert!(asm.contains(&format!("\ncryptsetup luksAddKey --key-file={tmp} --key-slot=0 --pbkdf-force-iterations=7598376 /dev/vdb2\n")), "{asm}");
+    assert!(asm.contains(&format!(" --uuid={TWO} --key-file={tmp2} /dev/vdb3\n")), "{asm}");
+    assert!(asm.contains(&format!("\ncryptsetup luksAddKey --key-file={tmp2} --pbkdf-force-iterations=7598376 /dev/vdb3\n")), "{asm}");
+    assert_eq!(asm.matches("luksAddKey").count(), 2, "{asm}");
+    let adds: Vec<&str> = bt.lines().filter(|l| !l.starts_with('#') && l.contains("luksAddKey")).collect();
+    assert_eq!(adds.iter().filter(|l| l.contains("/dev/vdb2")).count(), 1, "{bt}");
+    assert_eq!(adds.iter().filter(|l| l.contains("/dev/vdb3")).count(), 1, "{bt}");
+    assert_eq!(adds.len(), 2, "{bt}");
+    assert!(
+        bt.contains(&format!("then cryptsetup luksAddKey --key-file={tmp} --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb2 {r}; else cryptsetup luksAddKey --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb2 {r}; fi")),
+        "{bt}"
+    );
+    assert!(bt.contains(&format!("then cryptsetup luksAddKey --key-file={tmp2} /dev/vdb3 {r}; else cryptsetup luksAddKey /dev/vdb3 {r}; fi")), "{bt}");
     assert!(!b.notes.iter().any(|n| n.contains("more than one container")), "{:?}", b.notes);
     // The key file opens the root's container only: TWO gets a note.
     let t = mocaccino_with(true, true);
@@ -878,4 +904,97 @@ fn luet_writes_private() {
     assert!(!Path::new(&at).exists());
     // /run/bko-holt itself is bko-holt's: nothing else left in it.
     assert_eq!(std::fs::read_dir(&skip).unwrap().count(), 0);
+}
+
+/// Writes BYTES at OFF of the root's LUKS1 device in T, as both the
+/// partition (/dev/vda2) and the disk (/dev/vda) show it.
+fn patch_root(t: &Tree, off: usize, bytes: &[u8]) {
+    for (dev, base) in [("/dev/vda2", 0usize), ("/dev/vda", 73728 * 512)] {
+        let p = t.p(dev);
+        let mut b = std::fs::read(&p).unwrap();
+        b[base + off..base + off + bytes.len()].copy_from_slice(bytes);
+        std::fs::write(&p, b).unwrap();
+    }
+}
+
+/// An `rd.luks.key=` file (/etc/keys/root.key, in `install_items`, key
+/// slot 2 at 2000000 iterations) beside a /crypto_keyfile.bin that opens
+/// the root's container too (slot 1): the dump's record tries dracut's
+/// file as well and holds both with their slots, and load gives dracut's
+/// file (the one the initramfs opens it with) its recorded slot and cost,
+/// once; /crypto_keyfile.bin gets a note, never the initramfs's slot, and
+/// no note says dracut's file didn't open it (review of the merge,
+/// 2026-12-20).
+#[test]
+fn mocaccino_rd_luks_key_file_gets_its_slot() {
+    let m = mapper();
+    let tmp = format!("{RUN_DIR}/keys/{m}");
+    let kf = "/etc/keys/root.key";
+    let t = mocaccino(true);
+    t.file(kf, vec![9u8; 512])
+        .file("/etc/dracut.conf.d/90-root-key.conf", format!("install_items+=\" {kf} \"\n"))
+        .file("/etc/default/grub.d/key.cfg", format!("GRUB_CMDLINE_LINUX=\"rd.luks.key={kf}\"\n"));
+    let slot2: Vec<u8> = 0x00ac_71f3u32.to_be_bytes().into_iter().chain(2_000_000u32.to_be_bytes()).collect();
+    patch_root(&t, 208 + 48 * 2, &slot2);
+    let r = runner(&t)
+        .with(&format!("cryptsetup open --test-passphrase --key-file {} /dev/vda2", t.p(kf).display()), "")
+        .with(&format!("cryptsetup open --test-passphrase --verbose --key-file={kf} /dev/vda2"), "Key slot 2 unlocked.\nCommand successful.\n");
+    let v = run(&t, true, r);
+    assert_eq!(
+        v.at(&["boot", "initramfs", "dracut_key"]).map(Value::compact),
+        Some(format!(r#"{{"file":"{kf}","present":true,"luks_uuid":["{LUKS}"],"opens":{{"{LUKS}":true}}}}"#))
+    );
+    assert_eq!(
+        v.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).map(Value::compact).as_deref(),
+        Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1,"iterations":1000000},{"key_file":"/etc/keys/root.key","slot":2,"iterations":2000000}]"#)
+    );
+    assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert!(asm.contains(&format!(" --uuid={LUKS} --key-slot=7 --key-file={tmp} /dev/vdb2\n")), "{asm}");
+    assert!(asm.contains(&format!("\ncryptsetup luksAddKey --key-file={tmp} --key-slot=0 --pbkdf-force-iterations=7598376 /dev/vdb2\n")), "{asm}");
+    assert!(asm.contains(&format!("the key file {kf}, which dracut's install_items carries")), "{asm}");
+    let rk = format!("/mnt/bko-target{kf}");
+    let adds: Vec<&str> = bt.lines().filter(|l| !l.starts_with('#') && l.contains("luksAddKey")).collect();
+    assert_eq!(adds.len(), 1, "{bt}");
+    assert!(
+        adds[0].contains(&format!("then cryptsetup luksAddKey --key-file={tmp} --key-slot=2 --pbkdf-force-iterations=2000000 /dev/vdb2 {rk}; else cryptsetup luksAddKey --key-slot=2 --pbkdf-force-iterations=2000000 /dev/vdb2 {rk}; fi")),
+        "{bt}"
+    );
+    assert!(!adds[0].contains("crypto_keyfile.bin"), "{bt}");
+    let want = format!("{m}: the dump found /crypto_keyfile.bin opening it too, and load gives one key file per container its slot back: add it by hand if it's wanted (cryptsetup luksAddKey DEVICE /crypto_keyfile.bin)");
+    assert!(b.notes.contains(&want), "{:?}", b.notes);
+    assert!(!b.notes.iter().any(|n| n.contains("isn't among the key files")), "{:?}", b.notes);
+}
+
+/// A LUKS2 root with a token (systemd-tpm2's, holding key slot 0) that
+/// opens it by itself: neither the record nor `dracut_key.opens` takes
+/// that for the key file's.  The plain test (which said true before) isn't
+/// run; `opens` leaves the container out, `content.key_files` has nothing,
+/// and the plan adds no keyslot of the key file (a note says why).
+#[test]
+fn mocaccino_token_is_no_evidence() {
+    let m = mapper();
+    let t = mocaccino(true);
+    patch_root(&t, 0, &crate::probe::luks::sample::luks2(LUKS, ""));
+    let key = t.p("/crypto_keyfile.bin").display().to_string();
+    let guarded = format!("cryptsetup open --test-passphrase --verbose --disable-external-tokens --key-file {key} /dev/vda2");
+    let rec = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin --disable-external-tokens /dev/vda2";
+    let r = runner(&t).with(&guarded, "Key slot 0 unlocked.\nCommand successful.\n").with(rec, "Key slot 0 unlocked.\nCommand successful.\n");
+    let calls = r.calls.clone();
+    let v = run(&t, true, r);
+    let luks = v.at(&LUKS_CONTENT).unwrap();
+    assert_eq!(s(luks, &["version"]), "2");
+    assert!(luks.get("key_files").is_none(), "{}", luks.compact());
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact).as_deref(), Some("{}"));
+    let c = calls.borrow().clone();
+    assert!(!c.contains(&test_key(&t, "/dev/vda2")), "{c:?}");
+    assert!(c.contains(&guarded) && c.iter().any(|x| x == rec), "{c:?}");
+    assert!(arr(&v, &["warnings"]).iter().any(|w| w.as_str().is_some_and(|w| w.contains("opened key slot 0, which a token holds"))), "{:?}", v.get("warnings"));
+    let b = plan(&v, &[]);
+    let all: String = b.stages.iter().map(|(_, c)| plan_text_of(c)).collect();
+    assert!(!all.lines().any(|l| !l.starts_with('#') && l.contains("luksAddKey") && l.contains("crypto_keyfile.bin")), "{all}");
+    let want = format!("{m}: dracut's install_items carries /crypto_keyfile.bin, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none");
+    assert!(b.notes.contains(&want), "{:?}", b.notes);
 }

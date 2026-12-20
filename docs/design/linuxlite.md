@@ -845,8 +845,8 @@ prompt wasn't met.
 
 The six extra fields are NEW's `key_files` records, equal on both sides.
 Records: `chopin:/bkoscratch/holttest1d/ll2-new/linuxlite82/`; ledger row
-chopin-20261220T111011Z-9fbcb1c2. Awaiting the user's approval (Linux
-Lite's restore output only; pearOS and MocaccinoOS are not covered by
+chopin-20261220T111011Z-9fbcb1c2. **Approved by the user 2026-12-20**
+(Linux Lite's restore output only; pearOS and MocaccinoOS are not covered by
 this run).
 
 ## Real run (the testbed the user names; g3's steps)

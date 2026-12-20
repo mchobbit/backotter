@@ -149,7 +149,9 @@ HTML plan above for the Linux stick's graphical UI:
 #### bko-rescue-gui: the pipe protocol and the skin (2026-12-19)
 
 Status: spec for the first slice, started at the user's word 2026-12-19
-on branch `bko-rescue-gui`.  Nothing here is built.  It defines
+on branch `bko-rescue-gui`; built there 2026-12-19 (rescue/src/pipe/,
+rescue-gui/) and brought in line with the two reviews' findings
+2026-12-20, this text with it.  It defines
 `bko-rescue --ui=pipe`, the JSON protocol on it, and `bko-rescue-gui`, the
 QtQuick skin that speaks it.  The boot entry, the launcher and the cage
 layer wait for RT13 (see "Out of scope").
@@ -257,7 +259,7 @@ bko-rescue's other messages:
 | `refused` | an answer the dialog doesn't take; the dialog stays | `id`, `notice` |
 | `error` | an answer no person could have given | `id` (or null), `why` |
 | `shell` | the app asked for a shell (see "Shell and plain mode") | `id` |
-| `bye` | just before bko-rescue exits | `why` (`done`, `quit`, `signal`, `version`, `faults`), `code` |
+| `bye` | just before bko-rescue exits: after its mounts are released and its session's files wiped | `why` (`done`, `quit`, `signal`, `version`, `faults`), `code` |
 
 ##### Answers: what the GUI sends
 
@@ -277,7 +279,7 @@ There is no `plain`: pipe.rs never returns `Answer::Plain`.
 |---|---|
 | `menu` | `pick` (the row) |
 | `radio` | `pick` (the row, or null when nothing is chosen) |
-| `choose` | `pick`, or `typed` (the field's text) |
+| `choose` | `pick` (the row, or null), and `typed` (the field's text) when the field holds text and was the last of list and field to have the focus; bko-rescue takes `typed` unless it is blank, else `pick` |
 | `input` | `text` |
 | `password` | `secret` |
 | `words` | `secrets`: the twelve words as typed, letters only |
@@ -302,6 +304,8 @@ does the same, with the same words, and sends `refused`:
 | `radio`, `choose` | `pick` null and nothing typed | the dialog's `none` |
 | `radio` | `pick` is a `blocked` row | its why |
 | `words` | a word empty, or not on the list | widgets/words.rs's own line ("Word 3 isn't one of the recovery words.") |
+| `words` | a word part-typed (the start of more than one word) | "Word 11: type more of it.": never the TUI's "(tha: thank, that)", which would send a key's letters back |
+| `password`, `passphrase`, `words` | a secret past `secret::CAP` (a paste) | "That is too long: at most 1024 bytes.", as the TUI's field stops taking characters there |
 | `review` | a row not `matches()`, or `blocked` | the first such row's `wrong`, or `blocked` |
 
 Control characters in `text` or `typed` are dropped, as field.rs drops
@@ -329,8 +333,9 @@ refusal.
 
 So the GUI may send Stop, Cancel or `l` (the log) at any moment, and
 bko-rescue sees it within one tick.  `tick()` is never called after `Done`.
-A caught signal wakes the poll and ends the dialog with `Quit`, as plain
-mode's reads do.  Writes block: a GUI that stops reading stalls
+A caught signal ends the dialog with `Quit`, as plain mode's reads do,
+within one poll slice (the poll waits at most 1 s at a time and looks at
+the signal flag between slices; no self-pipe).  Writes block: a GUI that stops reading stalls
 bko-rescue, as a frozen terminal would.
 
 ##### Shell and plain mode under the GUI
@@ -381,8 +386,14 @@ command.  It exits 1 on its own failure (QML that won't load, PySide6
 missing) and 0 when its window is closed in development.
 
 **Quitting.**  The GUI sends `quit`, closes bko-rescue's stdin, waits 10 s,
-then sends SIGTERM to its child's pid (and only that pid), and SIGKILL 5 s
-later.  A `quit` sent between dialogs is read at the next dialog; until
+then sends SIGTERM to its child's pid (and only that pid), and SIGKILL 50 s
+later.  bko-rescue catches SIGTERM and still finishes its cleanup (a
+restore's jobs reaped, up to 5 s each, the mounts released, the session's
+files wiped) before its bye; SIGKILL would cut that off, so it is only
+for one that is truly stuck.  Restart pressed meanwhile waits for the end
+("Restarting once bko-rescue has ended"); so do Reboot and Text console.
+When the GUI's own event loop ends, it quits bko-rescue the same way,
+waiting.  A `quit` sent between dialogs is read at the next dialog; until
 then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
 "Working".
 
@@ -395,7 +406,8 @@ then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
   `flat.rs` decodes the strings of the keys `secret` and `secrets`
   straight from the buffer into `Secret`s, byte by byte with
   `push_byte`, unescaping as it goes; no `String` holds them.  A secret
-  over `secret::CAP` is an `error` (`bad field secret`), its bytes wiped.
+  over `secret::CAP` is read to its end and wiped, the key's value
+  `Over`, and the dialog refuses it (above): a person can paste one.
 - Nothing logs a line's content: not pipe.rs's stderr, not an `error`,
   not a panic message (pipe.rs's `Debug` impls show a secret's length
   only, as `Reply` does).
@@ -403,9 +415,14 @@ then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
   `inputMethodHints` with `Qt.ImhSensitiveData | Qt.ImhNoPredictiveText`.
   A secret goes from the field to the answer line and to the child's
   stdin at once; the field is cleared after.  The bridge object never
-  holds it in a property.  `--debug` logs messages to stderr with every
-  `secret` and `secrets` value as `<N chars>`.  The GUI sets RLIMIT_CORE
-  to 0.
+  holds it in a property.  A secret field keeps at most 1024 bytes of
+  UTF-8 (`maximumLength` counts UTF-16 units, so the field trims by
+  bytes itself).  `--debug` logs messages to stderr with every `secret`
+  and `secrets` value as `<N chars>`, and a `refused` notice that follows
+  a password, passphrase or words dialog as its length too.  The Words
+  fields, in clear, allow no mouse selection (no copy of a word).
+  Lone surrogates from a field are dropped before encoding.  The GUI sets
+  RLIMIT_CORE to 0.
 - The limit, said plainly: Python strings and Qt's buffers can't be
   wiped, so copies of a typed secret may stay in the GUI's freed memory
   until it exits.  The stick runs from RAM and the GUI ends with the
@@ -421,19 +438,21 @@ then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
 - **`main.rs`**: `--ui tui|pipe` (default `tui`).  `pipe` with `--plain`,
   `--lines`, `--colour` or any mode but the app is a usage error.
   `--ui=pipe` is Linux only for now (elsewhere: "--ui=pipe: Linux only for
-  now"); macOS builds it for development.  A USAGE line, and cases in the
-  options tests.
-- **`app/mod.rs`**: `pub fn run_pipe(opts: Opts) -> i32` beside `run`,
-  sharing the session setup through a helper split out of `run` with no
-  change to what `run` does.  main.rs calls no `Facts::gather` (it reads
-  the terminal); `Where` is this OS with `ssh` and `serial` false.  The
-  loop: `Shell` as above; `Done` and `Quit` send `bye`, then the same
-  release and wipe as `run`.
+  now"); macOS builds and takes it for development.  A USAGE line, and
+  cases in the options tests.
+- **`pipe/run.rs`** (built there, not in app/mod.rs, so the terminal's
+  path is untouched): `run_pipe(opts) -> i32` repeats `run`'s few lines
+  of session setup rather than share a helper split out of `run`.  It
+  calls no `Facts::gather` (it reads the terminal); `Where` is this OS
+  with `ssh` and `serial` false.  The loop: `Shell` as above; `Done` and
+  `Quit` end it, then the same release and wipe as `run`, and only then
+  the `bye`.  A signal that comes as the app finishes gives bye `signal`
+  and 128 + N.
 - **The fds.**  At start `run_pipe` moves the protocol to private fds
-  (`fcntl(F_DUPFD_CLOEXEC)`), then puts `/dev/null` on fd 0 and fd 2's
-  file on fd 1, so no child and no stray print can write into the
-  protocol.  `ffi.rs` gains `fcntl`, `dup2` and `open` with their
-  header-test facts, for Linux and macOS.
+  (std's `try_clone_to_owned`, which is `fcntl(F_DUPFD_CLOEXEC)`), then
+  puts `/dev/null` on fd 0 and fd 2's file on fd 1 (`dup2`, ffi.rs's
+  `dup_onto`, with its header-test symbol), so no child and no stray
+  print can write into the protocol.
 - **Exit 3**: the handshake failed, or 8 faults in a row.  Other codes as
   today.
 
@@ -456,6 +475,13 @@ Tests, all `cargo test`, no crates:
   zero after, and it is in no stderr line and no `error`.
 - Parity: one existing app test run under `Scripted` and under `Pipe`
   with a peer giving the same replies asks the same `(kind, title)` list.
+- The real fds: `FdWire` on a socket pair (data, a timeout within its
+  wait, a write, EOF, a failed write); and `rescue/tests/pipe_binary.rs`,
+  the binary with `--ui=pipe` on testvm/rescue's fakes (Linux and macOS):
+  another version is bye `version` and exit 3, a closed stdin bye `quit`
+  129 with the session's files already gone when it is read, SIGTERM to
+  its own pid bye `signal` 143, `quit` 0, and every stdout line a JSON
+  object.
 - Fuzz-style, in the house way (`testkit::Rng`, `fuzz_cases`): random
   bytes, truncated and mutated good answers, huge numbers, invalid UTF-8,
   NULs, over-long lines and nesting, against every dialog type.  It never
@@ -469,22 +495,25 @@ rescue-gui/
   README.md            what it is, how to run and test it
   requirements.txt     PySide6-Essentials, pinned with its hashes
   check.sh             every test below, on a farm host
+  flow-test.sh         from the Mac: bko-rescue built on a farm host, then check.sh's steps there
   bko_rescue_gui/
     __main__.py        python3 -m bko_rescue_gui
     main.py            options, environment, QGuiApplication, the engine
     protocol.py        framing, hello, decode and encode, caps, redaction (no Qt)
     child.py           bko-rescue as a QProcess: start, restart, stderr ring, quit
-    bridge.py          the QObject QML sees: the dialog, answer(), moved()
+    bridge.py          the QObject QML sees: the dialog, answer(), press(), moved()
     qml/
-      Main.qml  Theme.qml (singleton)  Frame.qml  ButtonRow.qml  Notice.qml
+      qmldir  Main.qml  Theme.qml (singleton)  Frame.qml  ButtonRow.qml
+      BkoButton.qml  BkoField.qml  ListBox.qml  PText.qml (a Text, PlainText)
+      Paragraphs.qml (text split into paragraphs, each sans or mono)  Notice.qml
       MenuDialog.qml  RadioDialog.qml  ChooseDialog.qml  InputDialog.qml
       PasswordDialog.qml  WordsDialog.qml  PassphraseDialog.qml
       QuestionDialog.qml  MessageDialog.qml  ViewDialog.qml
       ProgressDialog.qml  ReviewDialog.qml  CycleDialog.qml
       ShellNotice.qml  Working.qml  Fatal.qml
   tests/
-    test_protocol.py   fake_rescue.py   test_dialogs.py
-    shots.py           test_real_rescue.py   scripts/*.jsonl
+    test_protocol.py   test_dialogs.py   test_real_rescue.py   shots.py
+    fake_rescue.py     harness.py        samples.jsonl
 ```
 
 - Python 3.11 or newer, stdlib only besides PySide6.  `protocol.py` has
@@ -520,7 +549,9 @@ Every pair passes WCAG AA for its text size.
   then DejaVu Sans Mono.  Body 15 px at 768 rows, titles 22 px.
 - **Monospace where the TUI lines things up with spaces**: list items,
   Cycle labels, Review rows, the view, and any paragraph of `text` whose
-  lines hold a run of two spaces after a character (the Done screen's
+  lines hold a run of three spaces after a character, or two after one
+  that doesn't end a sentence (`.` `?` `!` `:`), so prose's two spaces
+  between sentences stay sans (the Done screen's
   rows).  Everything else in the sans.
 - **Spacing** on an 8 px grid; the card at most 960 px wide, centred.
   Buttons right-aligned in the struct's order, the `ok` one filled with
@@ -550,7 +581,9 @@ Every pair passes WCAG AA for its text size.
   letters only, the completion on a line under them; Passphrase's Enter
   moves to the next field, on the last one it is OK; Review's rows each
   with a field `width` cells wide and a tick once it matches; the view
-  without wrapping, scrolled by arrows, PgUp, PgDn, Home and End; the
+  without wrapping, scrolled by arrows, PgUp, PgDn, Home and End, drawn
+  as a ListView of its lines (a log may be ~50k lines, near the 4 MiB
+  cap: only the rows on screen are made); the
   keyboard's `try_it` field under its list.
 
 ##### Development and tests
@@ -576,16 +609,20 @@ never with system Python packages:
 1. **Protocol** (`test_protocol.py`, no Qt): every line of
    `rescue/tests/pipe-samples.jsonl` decodes; answers encode to the
    shapes above; the caps; the hello's three cases; redaction (a canary
-   never in a `--debug` line).
+   never in a `--debug` line).  A missing golden fails, and the skin's
+   hand-written `tests/samples.jsonl` (the dialog tests' and the shots')
+   must have the golden's shapes: each message's keys, its chrome's and
+   its buttons'.
 2. **Dialogs** (`test_dialogs.py`, offscreen): `fake_rescue.py` plays
-   bko-rescue's side from `tests/scripts/*.jsonl` (the messages to send,
+   bko-rescue's side from a script each test writes (the messages to send,
    the answers expected).  For each type: the focus starts right; keys
    (Tab, Enter, Esc, arrows, Space, letters) and clicks give the expected
    answer; a `refused` notice shows and the fields keep their values; a
-   live radio sends `moved` per arrow; 200 ticks keep the event loop
-   responsive (a timer still fires); the child's death shows the fatal
-   screen and Restart starts a new one; a password field is empty after
-   OK.
+   live radio sends `moved` per arrow; 200 ticks and a 50k-line view keep
+   the event loop responsive (a timer still fires); the child's death
+   shows the fatal screen and Restart starts a new one, at once or once a
+   stopping child has ended; a password field is empty after OK, and a
+   paste past 1024 bytes is cut there.
 3. **Screenshots** (`shots.py`): each sample at 1024x768, 800x600 and
    1920x1080, as PNGs with an `index.html`, from the fake peer only (a
    real run's Words would be in them, so main.py has no such option).
@@ -597,8 +634,11 @@ never with system Python packages:
    (scenario `app-dry`, rustic `lovelace`, its own `BKO_RESCUE_RUN_DIR`,
    `BKO_RESCUE_ASSUME_REACHABLE=1`, fake-ssh first on PATH).  First
    driven by `protocol.py` alone, then through the offscreen GUI by keys:
-   Machine (pick row 1), the password (`correct horse`), on to "Which
-   backup?", then `quit`.  It checks the handshake; the dry-run banner in
+   Machine (pick row 1), the password (`correct horse`), the backup, the
+   disks, the passphrase, Review's serials, the dry run's progress and
+   its commands, to Done and out, a screenshot of each screen.
+   `flow-test.sh` builds bko-rescue on the host in RAM first (a build
+   failure stops it) and fetches the shots.  It checks the handshake; the dry-run banner in
    every dialog's chrome; the fake's log (`BKO_HOLT_NO_COMMIT=1` on every
    bko-holt call, the password file 0600 in a 0700 dir, not in argv or
    the environment, gone at the end); the password in neither process's

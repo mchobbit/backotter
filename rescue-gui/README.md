@@ -57,7 +57,8 @@ memory only) and offers Restart, Reboot or Text console.
 
 `test_protocol.py` also decodes the shared golden
 `rescue/tests/pipe-samples.jsonl`, the one pipe.rs's cargo tests write, so
-the two sides can't drift apart unnoticed (skipped while it doesn't exist).
+the two sides can't drift apart unnoticed: a missing golden fails, and the
+hand-written `samples.jsonl` must have its shapes (keys, chrome, buttons).
 
 ## Test it
 

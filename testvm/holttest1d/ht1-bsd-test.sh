@@ -23,7 +23,7 @@ BSD=$HERE/ht1-bsd.sh
 
 # The functions under test, by name: each from its "name() {" to the next
 # line that is a "}" of its own (none of their heredocs has one).
-want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma)
+want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma rescue_status_exported)
 src=""
 for f in "${want[@]}"; do
     one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
@@ -892,6 +892,26 @@ chk "HT_BE_MODE: nothing else is run in the guest" eval '[[ ! -e $T/unexpected ]
 chk "ht1-bsd.sh: sources ht1-illumos-be.sh for illumos only" eval '[[ $(grep -cF ". \"\$HERE/ht1-illumos-be.sh\"" "$T/bsd-code") == 1 ]] && grep -B1 -F ". \"\$HERE/ht1-illumos-be.sh\"" "$T/bsd-code" | grep -qxF "if [[ \$PLAT == illumos ]]; then"'
 chk "ht1-bsd.sh: every call is illumos'" eval '! grep -E "\bbe_[a-z_]+( |\$|\))" "$T/bsd-code" | grep -vE "PLAT (!=|==) illumos|^ +be_tree_judge\$"'
 chk "ht1-bsd.sh: be_tree_judge right after the illumos comparison, before the count" eval 'grep -A1 -F "> \"\$R/logs/fsmeta-compare.txt\"" "$T/bsd-code" | grep -qx " *be_tree_judge" && before "$T/bsd-code" "^ *be_tree_judge\$" "local diffs; diffs="'
+
+# ---- HT_VARIANT=rescue: load status after bko-rescue's restore ---------
+# Close exports the pools: format's "not made yet" is a note only when every dataset it names
+# is of a pool assemble finds missing (rt14x's freebsd15); anything else is held to it.
+st() {  # ASSEMBLE FORMAT: a status text with those rows (status's own spacing)
+    printf '# bko-holt load status for /root/layout.json (target tree /mnt/bko-target)\npartition  done          \nassemble   %s\nformat     %s\nclose      done          \nnext: nothing; every stage is done\n' "$1" "$2" > "$T/st.txt"
+}
+st "not done       (missing: pool zroot)" "not done       (not made yet: zroot/ROOT, zroot/ROOT/default, zroot/var/log)"
+chk "rescue_status_exported: an exported pool's datasets alone: a note" rescue_status_exported "$T/st.txt"
+st "not done       (missing: pool zroot, pool data)" "not done       (not made yet: data/x, zroot/ROOT)"
+chk "rescue_status_exported: two exported pools' datasets: a note" rescue_status_exported "$T/st.txt"
+st "not done       (missing: pool zroot)" "not done       (not made yet: zroot/ROOT, tank/home)"
+chk "rescue_status_exported: a dataset of a pool assemble doesn't miss: held to it" eval '! rescue_status_exported "$T/st.txt"'
+st "nothing to do " "not done       (not made yet: zroot/ROOT)"
+chk "rescue_status_exported: no pool missing: held to it" eval '! rescue_status_exported "$T/st.txt"'
+st "not done       (missing: pool zroot)" "not done       (failed: /dev/vtbd1p2)"
+chk "rescue_status_exported: format not done for another reason: held to it" eval '! rescue_status_exported "$T/st.txt"'
+st "not done       (missing: md0, pool zroot)" "not done       (not made yet: zroot/ROOT)"
+chk "rescue_status_exported: an array missing beside the pool, its dataset only: a note" rescue_status_exported "$T/st.txt"
+chk "ht1-bsd.sh: the rescue status check calls it for format alone" eval 'grep -qF "if [[ \$st == format ]] && rescue_status_exported \"\$sf\"; then" "$BSD"'
 
 if ((nfail == 0)); then echo "ht1-bsd-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-bsd-test: $nfail of $ncase cases FAIL"

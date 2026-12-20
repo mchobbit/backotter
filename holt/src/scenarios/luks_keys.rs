@@ -1022,6 +1022,67 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         assert_eq!((&a.1, &a.2, &a.3, &a.4), (&b.1, &b.2, &b.3, &b.4));
         assert!(!a.3.contains("mkinitcpio's FILES="), "{}", a.3);
     }
+    // A new dump's record (`content.key_files`, load/lukskeys.rs) beside
+    // the hook's file.  The hook's file recorded: its recorded slot (1) and
+    // cost, the temporary key in 7, the passphrase in 0, and the boot step's
+    // file check.  Another file with the same bytes sorted first (one key,
+    // slot 1 for both): the hook's file is the one kept, the other a note.
+    let rec = |kf: &str| {
+        let mut v = v.clone();
+        v.at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+            .unwrap()
+            .put("key_files", crate::json::parse(kf).unwrap());
+        v
+    };
+    for kf in [
+        r#"[{"key_file":"/crypto_keyfile.bin","slot":1,"iterations":1000000}]"#,
+        r#"[{"key_file":"/boot/k.bin","slot":1,"iterations":1000000},{"key_file":"/crypto_keyfile.bin","slot":1,"iterations":1000000}]"#,
+    ] {
+        let (p, _, asm, bt, notes) = plan(&rec(kf), &[]);
+        assert!(p.is_empty(), "{p:?}");
+        assert!(asm.contains(" --key-slot=7 --key-file=") && asm.contains(&format!("luksAddKey --key-file={tmp} --key-slot=0 ")), "{kf}: {asm}");
+        assert!(
+            bt.contains(&format!("then cryptsetup luksAddKey --key-file={tmp} --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin;")),
+            "{kf}: {bt}"
+        );
+        assert!(bt.contains("(mkinitcpio's FILES=, which its encrypt hook opens it with)") && !bt.contains("/mnt/bko-target/boot/k.bin"), "{kf}: {bt}");
+        if kf.contains("/boot/k.bin") {
+            assert!(notes.iter().any(|n| n == "cryptdata: the dump found /boot/k.bin opening key slot 1, the same key as /crypto_keyfile.bin: it gets no slot of its own"), "{notes:?}");
+        }
+    }
+    // The record names another file and not the hook's (the dump's test of
+    // the hook's file failed): the recorded file gets its slot, the hook's
+    // none, and a note says so.
+    let (_, _, _, bt, notes) = plan(&rec(r#"[{"key_file":"/etc/other.key","slot":1}]"#), &[]);
+    assert!(bt.contains(&format!("--key-file={tmp} --key-slot=1 /dev/vdb3 /mnt/bko-target/etc/other.key;")), "{bt}");
+    assert!(!bt.contains("/mnt/bko-target/crypto_keyfile.bin"), "{bt}");
+    assert!(notes.iter().any(|n| n == "cryptdata: mkinitcpio's encrypt hook names /crypto_keyfile.bin (FILES=), but it isn't among the key files the dump found opening it: no keyslot of it is added"), "{notes:?}");
+    // crypttab's key-slot=N (crypto-5) beside the record: the new
+    // passphrase crypttab asks for in N, the recorded key file in its own
+    // slot (1), the temporary key in neither.  key-slot= naming the
+    // recorded file's own slot: the dump's slots stand, and a note.
+    let pinned = |n: u64| {
+        let mut v = rec(r#"[{"key_file":"/crypto_keyfile.bin","slot":1,"iterations":1000000}]"#);
+        let e = v.at_mut(&["storage", "crypttab", "0"]).unwrap();
+        let mut opts: Vec<Value> = match e.get("options") {
+            Some(Value::Arr(a)) => a.clone(),
+            Some(Value::Str(o)) => o.split(',').map(Value::from).collect(),
+            _ => Vec::new(),
+        };
+        opts.push(format!("key-slot={n}").into());
+        e.put("options", Value::Arr(opts));
+        v
+    };
+    let (p, _, asm, bt, _) = plan(&pinned(0), &[]);
+    assert!(p.is_empty(), "{p:?}");
+    assert!(asm.contains(" --key-slot=2 --key-file=") && asm.contains(&format!("luksAddKey --key-file={tmp} --key-slot=0 ")), "{asm}");
+    assert_eq!(asm.matches("--key-slot=").count(), 2, "{asm}");
+    assert!(bt.contains(&format!("then cryptsetup luksAddKey --key-file={tmp} --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin;")), "{bt}");
+    let (p, _, asm, bt, notes) = plan(&pinned(1), &[]);
+    assert!(p.is_empty(), "{p:?}");
+    assert!(asm.contains(" --key-slot=7 --key-file=") && asm.contains(&format!("luksAddKey --key-file={tmp} --key-slot=0 ")), "{asm}");
+    assert!(bt.contains(&format!("then cryptsetup luksAddKey --key-file={tmp} --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin;")), "{bt}");
+    assert!(notes.iter().any(|n| n == "cryptdata: crypttab's key-slot=1 names the keyslot the dump found /crypto_keyfile.bin opening: the key file goes back in it, and the other keys take the keyslots they'd take without key-slot="), "{notes:?}");
 }
 
 /// A LUKS name bko-holt can't keep a temporary key under (`..`) and a

@@ -45,7 +45,9 @@
 #     graphics (bko-rescue-nomodeset), on the serial console
 #     (bko-rescue-serial), run from RAM (bko-rescue-toram, no
 #     bko.lowmem=auto: run from RAM whatever the RAM) and both
-#     (bko-rescue-toram-serial), GRUB's reboot (bko-reboot), GRUB's fwsetup
+#     (bko-rescue-toram-serial), bko-rescue's dry run (bko-rescue-dry-run:
+#     bko.dry-run, on which the console runs bko-rescue --dry-run;
+#     docs/design/rescue-tui.md, D14), GRUB's reboot (bko-reboot), GRUB's fwsetup
 #     under UEFI (bko-fwsetup) and the stock menu's firmware entries (the
 #     old Advanced and Something else submenus, folded in).  bko.lowmem,
 #     low-RAM mode whatever the RAM (from the stick: the initrd skips the
@@ -615,6 +617,9 @@ EOF
         entry "BackOtter menu (run from RAM)" bko-rescue-toram "toram" screen
         entry "BackOtter menu (run from RAM, serial console $serial)" bko-rescue-toram-serial \
             "console=tty0 console=$serial,115200n8 toram" text
+        # bko-rescue --dry-run on every console (docs/design/rescue-tui.md,
+        # "Dry run", D14): the console sees bko.dry-run.
+        entry "BackOtter rescue (dry run)" bko-rescue-dry-run "bko.dry-run" screen
         cat <<'EOF'
 menuentry "Reboot" --id bko-reboot {
     reboot

@@ -16,6 +16,7 @@ pub mod json;
 pub mod app;
 pub mod bip39;
 pub mod demo;
+pub mod pipe;
 pub mod plain;
 pub mod screen;
 pub mod secret;

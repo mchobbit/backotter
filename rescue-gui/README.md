@@ -1,0 +1,103 @@
+# bko-rescue-gui
+
+A graphical skin over `bko-rescue --ui=pipe`, for the Linux stick only
+(docs/design/ui.md, "bko-rescue-gui: the pipe protocol and the skin").
+The terminal UI stays the default; this is an optional face chosen from
+its own boot entry once RT13 lands.
+
+It holds no restore logic.  It starts `bko-rescue --ui=pipe ARGS` as its
+child, draws each dialog bko-rescue sends (one JSON line a dialog), and
+sends back one answer line.  bko-rescue decides everything: the flow,
+the checks, bko-holt, the secrets' files.  The GUI never reads a disk and
+never calls bko-holt.
+
+Python 3.11 or newer, stdlib plus PySide6 (QtQuick/QML), drawn by Qt's
+software renderer (`QT_QUICK_BACKEND=software`): no GPU driver, no
+shader effects.
+
+## Run it
+
+    python3 -m bko_rescue_gui [--rescue PATH] [--size WxH] [--debug] [-- ARGS]
+
+- `--rescue`: the bko-rescue to start (default: the one on PATH).
+- `--size`: a window of that size instead of full screen (development).
+- `--debug`: every message on stderr, each secret shown as its length.
+- `ARGS` go to bko-rescue after `--ui=pipe`.
+
+Exit codes: 20 Reboot and 21 Text console (RT13's launcher acts on them;
+the GUI runs no system command), 1 its own failure (PySide6 missing, QML
+that won't load), 0 its window closed.
+
+If bko-rescue ends or says something the GUI doesn't understand, the end
+screen says what happened, shows the last 40 lines of its stderr (kept in
+memory only) and offers Restart, Reboot or Text console.  Reboot asks
+first (Reboot or Cancel, the focus on Cancel, Esc is Cancel).
+
+## Layout
+
+    bko_rescue_gui/
+      protocol.py   framing, the hello, decode and encode, caps, redaction (no Qt)
+      child.py      bko-rescue as a QProcess: start, restart, stderr ring, quit
+      bridge.py     the one QObject QML sees: the dialog, answer(), press(), moved()
+      main.py       options, environment, the engine
+      qml/          Main.qml, Theme.qml, Frame.qml (every dialog's card), one
+                    *Dialog.qml per dialog type, ShellNotice, Working, Fatal
+    tests/
+      test_protocol.py   no Qt: every sample decodes, answers, caps, the hello, redaction
+      test_dialogs.py    offscreen, against fake_rescue.py: keys, clicks, refusals,
+                         ticks, the end screen, secrets cleared and never logged
+      fake_rescue.py     bko-rescue's side, played from a script of steps
+      harness.py         the GUI under test: keys, clicks, waits, grabs
+      shots.py           a PNG of every dialog type at 1024x768, 800x600, 1920x1080
+      samples.jsonl      one message of each type, the skin's own examples
+      test_real_rescue.py  the two halves together: a real bko-rescue --ui=pipe
+                         --dry-run on testvm/rescue's fakes (app-rec-dry), driven
+                         from Machine to Done and out, by protocol.py alone and
+                         by the offscreen GUI's keys, a screenshot of each screen
+    flow-test.sh         from the Mac: bko-rescue built on a farm host, check.sh real there
+
+`test_protocol.py` also decodes the shared golden
+`rescue/tests/pipe-samples.jsonl`, the one pipe.rs's cargo tests write, so
+the two sides can't drift apart unnoticed: a missing golden fails, and the
+hand-written `samples.jsonl` must have its shapes (keys, chrome, buttons).
+
+## Test it
+
+On a Linux farm host, never on the Mac and never with system Python
+packages:
+
+    H=$(testvm/pick-host --reserve 2 3)
+    rsync -a --exclude __pycache__ rescue-gui/ $H:backotter-work/rescue-gui-wt/rescue-gui/
+    ssh $H 'cd ~/backotter-work &&
+        python3 -m venv --without-pip rescue-gui-venv &&
+        python3 -m pip --python rescue-gui-venv/bin/python install --require-hashes \
+            -r rescue-gui-wt/rescue-gui/requirements.txt'      # once; kept between runs
+    ssh $H 'cd ~/backotter-work && WEAR_TAG=rescue-gui:RUN ./cmp-run.sh --reserve 2 3 \
+        env WORK=/mnt/bko-ram/rescue-gui-RUN ~/backotter-work/rescue-gui-wt/rescue-gui/check.sh'
+
+`check.sh [protocol] [dialogs] [shots]` runs the named steps (all three by
+default) offscreen (`QT_QPA_PLATFORM=offscreen`).  The shots land in
+`$WORK/shots` with an `index.html`; copy them to
+`~/backotter-work/rescue-gui-shots/STAMP/` on the Mac to look at, then
+delete `$WORK`.  There are no pixel goldens: fonts differ by host.
+
+The two halves together: `rescue-gui/flow-test.sh [HOST] [STEP ...]`
+from the repo's top on the Mac builds bko-rescue from this tree on HOST
+(default: `testvm/pick-host --reserve 6 4`) in `/mnt/bko-ram`, runs
+`check.sh real` (or the STEPs named) with `BKO_RESCUE` set to it, deletes
+the RAM dir and brings the flow's screenshots back to
+`~/backotter-work/rescue-gui-shots/flow/` (with `check.log` on a failure).
+`check.sh real` alone needs `BKO_RESCUE`; with it set, a bare `check.sh`
+runs `real` after the other three.
+
+The venv's row in testvm/janitor-rules.tsv is
+`{HOME}/backotter-work/rescue-gui-venv`.
+
+## Secrets
+
+Secrets go one way, from a password field to bko-rescue's stdin, at once,
+and the field is cleared after.  Nothing writes one to a file, argv, the
+environment or a log; `--debug` shows `<N chars>`.  Core dumps are off.
+Python strings and Qt's buffers can't be wiped, so copies of a typed
+secret may stay in the GUI's freed memory until it exits; the stick runs
+from RAM and the GUI ends with the session.

@@ -333,7 +333,8 @@ class TestDryRun(Base):
         p = self.bs1all("dry-run", check=0)
         for l in ("x13", "a100", "g3"):
             self.assertIn(f"== lane {l}", p.stdout)
-        self.assertIn("== skipped (11)", p.stdout)
+        waiting = sum("waiting" in r for r in json.loads(REAL_ROWS.read_text())["rows"])
+        self.assertIn(f"== skipped ({waiting})", p.stdout)
         self.assertFalse((self.fake / "calls.jsonl").exists())
         self.assertFalse(self.home.exists())
 

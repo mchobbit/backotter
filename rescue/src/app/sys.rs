@@ -1288,21 +1288,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "haiku", ignore = "Haiku's ps has no -o: no session id to read")]
     fn a_dry_runs_load_is_a_child_in_a_session_of_its_own() {
         let base = scratch("load");
         let mut sys = RealSys::new(base.clone(), base.clone());
-        // Its session id (/proc/self/stat's field 6) is its own pid.  No
-        // /proc on macOS (development only), whose ps gives no session id
-        // (sess= is 0): its process group there, and ps's "s" (session
-        // leader) flag, which setpgid alone would not give.  The BSDs and
-        // illumos: ps's sid (no /proc/self/stat; FreeBSD has no /proc
-        // mounted), one -o each, as FreeBSD's ps takes all after the first
-        // `=` as that column's header.
-        let macos = cfg!(target_os = "macos");
-        let script = if macos {
-            "set -- $(ps -o pgid=,stat= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$,\\\"stat\\\":\\\"$2\\\"}\"; echo oops >&2; exit 3"
+        // Its session id is its own pid.  Linux: /proc/self/stat's field
+        // 6.  FreeBSD, NetBSD and illumos: ps's `sid` (no /proc/self/stat;
+        // FreeBSD mounts no /proc).  OpenBSD and DragonFly: ps's `sess`
+        // (their keyword.c: p_sid, and kinfo_proc's sid; neither has a
+        // `sid` keyword; NetBSD's `sess` is a pointer).  macOS (development
+        // only), whose ps gives no session id (sess= is 0): its process
+        // group, and ps's "s" (session leader) flag, which setpgid alone
+        // would not give.  One -o per column: FreeBSD's ps takes all after
+        // the first `=` as that column's header.
+        let leader = cfg!(target_os = "macos");
+        let script = if leader {
+            "set -- $(ps -o pgid= -o stat= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$,\\\"stat\\\":\\\"$2\\\"}\"; echo oops >&2; exit 3"
         } else if cfg!(target_os = "linux") {
             "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        } else if cfg!(any(target_os = "openbsd", target_os = "dragonfly")) {
+            "set -- $(ps -o sess= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
         } else {
             "set -- $(ps -o sid= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
         };
@@ -1323,7 +1328,7 @@ mod tests {
         let line = String::from_utf8_lossy(&buf).to_string();
         let v = crate::json::parse(line.trim()).unwrap();
         assert_eq!(v.get_u64("sid"), v.get_u64("pid"), "{line}");
-        assert!(!macos || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
+        assert!(!leader || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
         assert_eq!(j.stderr(), b"oops\n");
         assert_eq!(fs::metadata(&ev).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");

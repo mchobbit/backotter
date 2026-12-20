@@ -35,6 +35,9 @@ def scenes():
                 for t in all_:
                     if t["type"] == "tick" and t["id"] == m["id"]:
                         g.bridge.on_message(t)
+                # Past the bar's 150 ms width animation, so a shot doesn't
+                # catch it at a different frame each run.
+                harness.pump(250)
         out.append((name, put))
 
     def refused(g):

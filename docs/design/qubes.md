@@ -717,7 +717,7 @@ references are to files and functions.
   first into the pool: none is a btrfs's device or holds what an fstab
   or crypttab tag names, and load drops them from an older dump's
   storage.btrfs (audit b1 U2, D2). Load still refuses a pool on RAID or
-  cache (below).
+  cache (`thin_of`, above).
 - **Refused too** (`unread_problems`; 2026-12-02): any other thin LV, and
   any linear or striped one, that `inactive_lvs` finds in the dump, so
   nothing read it. Load made the first empty and the second

@@ -394,6 +394,18 @@ Not made:
     `none`, so holt's keyfile re-add (which follows crypttab or the
     initramfs config) may not see it. The restored volume would then lack
     the slot the installer made. That is a fidelity gap.
+    **Made on os/linuxlite (2026-12-20), not approved for MocaccinoOS
+    yet:** Linux Lite's fix (docs/design/linuxlite.md, "The key file's key
+    slot"; layload.md, "Keys follow the original system") covers this
+    shape.  A dump from that bko-holt tries `/crypto_keyfile.bin`
+    read-only and records the slot it opens (`key_files`), and load then
+    makes the container with a temporary key and the new passphrase
+    (asked by `cryptsetup luksAddKey`, "Enter new passphrase for key
+    slot:", not luksFormat; or `--key-file`'s) and adds the restored key
+    file in its source slot in the boot stage.  That changes MocaccinoOS's
+    restore output (one more slot, a new prompt): it needs the user's
+    approval and its own fsmeta/judge comparison (both dumps from the new
+    bko-holt, live, as root) before os/linuxlite merges.
   - The initramfs remake. holt's dracut path names its output by dracut's
     default. MocaccinoOS's is `/boot/initramfs-vanilla-x86_64-<V>-mocaccino`,
     made by `mocaccino-dracut` (dracut with `-o systemd -o systemd-initrd

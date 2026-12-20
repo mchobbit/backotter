@@ -26,8 +26,11 @@
 //! other containers: each an absolute path in the system's tree (not under
 //! /dev, /proc, /sys or /run, not systemd's path:device form), a regular
 //! file of at most 8 MiB (cryptsetup's default key-file limit), with no
-//! symbolic link on its way.  Nothing is tried under --sysroot (no command
-//! runs) or without root.
+//! symbolic link on its way, written plainly (no `//` or `/./`).  Nothing
+//! is tried under --sysroot (no command runs) or without root, nor on a
+//! LUKS2 device whose tokens the dump hasn't.  A test that fails other
+//! than with cryptsetup's exit 2 ("No key available"), or runs out of
+//! time, is a dump warning: unknown, and nothing recorded.
 
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
@@ -57,9 +60,19 @@ pub(crate) fn slots_of(version: &str) -> u64 {
 
 /// Whether K names a file a restore brings back: an absolute path, no
 /// `..`, not systemd's path:device form, not under /dev, /proc, /sys or
-/// /run (load's `restorable_key_file`, the same rule).
+/// /run (load's `restorable_key_file`, the same rule), written in its
+/// one plain form (`normal_path`).
 fn restorable(k: &str) -> bool {
-    crate::load::commands::restorable_key_file(k)
+    crate::load::commands::restorable_key_file(k) && normal_path(k)
+}
+
+/// Whether the absolute path K is written in its one plain form: no empty
+/// component (`//`, a trailing `/`), no `.` or `..`.  The boot stage's
+/// check of the restored file compares the path as text with what
+/// `readlink -f` gives, so `/./crypto_keyfile.bin` would never match.
+pub(crate) fn normal_path(k: &str) -> bool {
+    k.strip_prefix('/')
+        .is_some_and(|r| r.split('/').all(|c| !matches!(c, "" | "." | "..")))
 }
 
 /// Whether K, in SYS's tree, is a regular file of 1 byte to `KEY_FILE_MAX`
@@ -95,7 +108,7 @@ pub(crate) fn unlocked_slot(out: &str) -> Option<u64> {
 
 /// The LUKS2 key slots a token holds (systemd-tpm2's, -fido2's, clevis's):
 /// a file opening one would be a token's key, never a key file's.
-fn token_slots(c: &Value) -> Vec<u64> {
+pub(crate) fn token_slots(c: &Value) -> Vec<u64> {
     c.get("tokens")
         .and_then(Value::as_array)
         .into_iter()
@@ -174,6 +187,12 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             return;
         }
         let version = c.get("version").and_then(Value::as_str).unwrap_or("2").to_string();
+        // LUKS2 without its tokens in the dump: which slots a token
+        // holds isn't known, and a token could open a slot by itself
+        // (systemd-tpm2's) while the test reads as the file's.  Not tried.
+        if version != "1" && c.get("tokens").and_then(Value::as_array).is_none() {
+            return;
+        }
         let held = token_slots(c);
         let node = d
             .get("path")
@@ -189,8 +208,21 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
                 args.push("--disable-external-tokens");
             }
             args.push(node.as_str());
-            let Some(out) = sys.run("cryptsetup", &args) else {
-                continue;
+            // Exit 2 is cryptsetup's "No key available with this
+            // passphrase": not a key of it.  Any other failure (no memory
+            // for an argon2 slot, a cryptsetup without
+            // --disable-external-tokens, the time limit) leaves it
+            // unknown, and the restore then gives it no slot: said.
+            let out = match sys.run_code("cryptsetup", &args) {
+                Some((out, 0)) => out,
+                Some((_, 2)) => continue,
+                r => {
+                    sys.warn(format!(
+                        "{node}: cryptsetup's read-only test of the key file {k} {}: whether it is a key of the container isn't known, and a restore gives it no key slot",
+                        r.map_or_else(|| "didn't finish".to_string(), |(_, c)| format!("failed (exit {c})"))
+                    ));
+                    continue;
+                }
             };
             let slot = unlocked_slot(&out).filter(|&n| n < slots_of(&version));
             if slot.is_some_and(|n| held.contains(&n)) {
@@ -225,6 +257,14 @@ mod tests {
     use super::*;
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
+
+    #[test]
+    fn normal_path_is_the_plain_form() {
+        assert!(normal_path("/crypto_keyfile.bin") && normal_path("/etc/keys/x.key"));
+        for k in ["//crypto_keyfile.bin", "/./crypto_keyfile.bin", "/etc/keys/", "/etc/../x", "crypto_keyfile.bin", "/"] {
+            assert!(!normal_path(k), "{k}");
+        }
+    }
 
     #[test]
     fn unlocked_slot_reads_verbose_output() {
@@ -298,10 +338,32 @@ mod tests {
         let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
         assert_eq!(run(&sys, &mut d, &tab(&[("vda2", Some("/crypto_keyfile.bin"))])), None);
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
-        // The key file doesn't open it (cryptsetup exits 2: no output kept).
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        // The key file doesn't open it (cryptsetup exits 2): nothing, and
+        // no warning.
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default().exits(&format!("{TEST} /dev/vda2"), 2)), true);
         let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
         assert_eq!(run(&sys, &mut d, &Value::Null), None);
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+        // The test fails otherwise (exit 1: no memory for argon2, an old
+        // cryptsetup) or doesn't finish: nothing recorded, and a warning.
+        for r in [FakeRunner::default().exits(&format!("{TEST} /dev/vda2"), 1), FakeRunner::default()] {
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
+            assert_eq!(run(&sys, &mut d, &Value::Null), None);
+            assert!(
+                sys.warnings().iter().any(|w| w.starts_with("/dev/vda2: cryptsetup's read-only test of the key file /crypto_keyfile.bin ")),
+                "{:?}",
+                sys.warnings()
+            );
+        }
+        // LUKS2 whose tokens the dump hasn't: not tried (a token could
+        // open it by itself).
+        let r = FakeRunner::default().with(&format!("{TEST} /dev/vda2"), opens);
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let mut d = vec![disk(vec![luks("vda2", "2", "null")])];
+        assert_eq!(run(&sys, &mut d, &Value::Null), None);
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
         // Not root, or --sysroot: nothing runs.
         for sys in [
             Sys::new(t.root(), Box::new(FakeRunner::default().with(&format!("{TEST} /dev/vda2"), opens)), false),
@@ -362,5 +424,16 @@ mod tests {
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
             Some(r#"[{"key_file":"/etc/keys/home.key","slot":null}]"#)
         );
+        // The same file written otherwise (`//`, `/./`): not tried, since
+        // the boot stage's check compares the path as text.
+        for k in ["//etc/keys/home.key", "/etc/./keys/home.key"] {
+            let r = FakeRunner::default().with(&format!("cryptsetup open --test-passphrase --verbose --key-file={k} /dev/vda2"), "Key slot 1 unlocked.\n");
+            let calls = r.calls.clone();
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
+            record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some(k))]), None);
+            assert_eq!(d[0].at(&["partitions", "0", "content", "key_files"]), None, "{k}");
+            assert!(calls.borrow().is_empty(), "{k}: {:?}", calls.borrow());
+        }
     }
 }

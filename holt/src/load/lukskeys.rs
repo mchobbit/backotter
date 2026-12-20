@@ -9,12 +9,18 @@
 //! restored file's key slot and removes the temporary key.
 //!
 //! Only from the dump's record: no record (an older dump, or a file that
-//! opened nothing), no slot added.  The record's slot number is kept: the
-//! key file goes back in the source's slot (`--key-slot`), the passphrase
-//! in the lowest other one (the temporary key in the highest, out of
-//! their way), and the key file's slot gets the source's PBKDF cost (LUKS1:
+//! opened nothing), no slot added, the hook's file as before.  With a
+//! record, only a file it names (the hook's when it does), and only when
+//! the source had a keyslot beside the key file's.  The record's slot
+//! number is kept: the key file goes back in the source's slot
+//! (`--key-slot`), the passphrase in the lowest other one (the temporary
+//! key in the highest, out of their way; so too when the slot is
+//! unknown), and the key file's slot gets the source's PBKDF cost (LUKS1:
 //! its iterations, which the dump read from the header; LUKS2: its
-//! keyslot's KDF, memory, threads and time), as the passphrase's does.
+//! keyslot's KDF, memory, threads and time), as the passphrase's does,
+//! whose LUKS2 cost never comes from a key file's slot.  A restored file
+//! that isn't a plain file in the tree gets no slot: the boot step warns
+//! and goes on.
 
 use super::commands::{Builder, HookKey, restorable_key_file};
 use super::shell_quote;
@@ -87,14 +93,23 @@ fn slots_of(version: &str) -> u64 {
 /// N (said only when it isn't 0, luksFormat's own choice).  Made with the
 /// temporary key: it takes the highest but N, and the passphrase the
 /// lowest of the rest, so that once the temporary key is gone the slots
-/// are the source's.
-pub(crate) fn slots_around(n: u64, max: u64, given: bool) -> (Option<u64>, Option<u64>) {
+/// are the source's.  N unknown (the dump's cryptsetup didn't say): with
+/// --key-file's key, cryptsetup's own choice; with the temporary key, it
+/// in the highest slot and the passphrase in the lowest still, and the
+/// key file then takes the lowest free one, as luksAddKey did there.
+pub(crate) fn slots_around(n: Option<u64>, max: u64, given: bool) -> (Option<u64>, Option<u64>) {
     let lowest = |not: &[u64]| (0..max).find(|i| !not.contains(i));
-    if given {
-        (lowest(&[n]).filter(|&p| p != 0), None)
-    } else {
-        let t = (0..max).rev().find(|&i| i != n);
-        (t, t.and_then(|t| lowest(&[n, t])))
+    match (n, given) {
+        (Some(n), true) => (lowest(&[n]).filter(|&p| p != 0), None),
+        (None, true) => (None, None),
+        (Some(n), false) => {
+            let t = (0..max).rev().find(|&i| i != n);
+            (t, t.and_then(|t| lowest(&[n, t])))
+        }
+        (None, false) => {
+            let t = max.checked_sub(1);
+            (t, t.and_then(|t| lowest(&[t])))
+        }
     }
 }
 
@@ -108,10 +123,12 @@ impl Builder<'_> {
     }
 
     /// The container NAME's `content.key_files`, checked: those whose key
-    /// file is a path the restore brings back and whose slot the LUKS
-    /// version has, the first per slot; and a note (OPEN_AS's) for each
-    /// left out.  Empty for a dump without the field.
-    fn recorded_key_files(&self, name: &str, open_as: &str) -> (Vec<Recorded>, Vec<String>) {
+    /// file is a path the restore brings back (written plainly) and whose
+    /// slot the LUKS version has and no token holds, one per slot (PREFER's,
+    /// mkinitcpio's encrypt-hook file, when two files hold the same key,
+    /// else the first); and a note (OPEN_AS's) for each left out.  Empty
+    /// for a dump without the field.
+    fn recorded_key_files(&self, name: &str, open_as: &str, prefer: Option<&str>) -> (Vec<Recorded>, Vec<String>) {
         let mut out: Vec<Recorded> = Vec::new();
         let mut notes = Vec::new();
         let Some(c) = self.luks_content(name) else {
@@ -126,13 +143,14 @@ impl Builder<'_> {
         };
         let version = c.get("version").and_then(Value::as_str).unwrap_or("2");
         let max = slots_of(version);
+        let held = crate::lukskeys::token_slots(c);
         for e in list {
             let Some(k) = e.get("key_file").and_then(Value::as_str) else {
                 notes.push(format!("{open_as}: an entry of the dump's key_files for it names no key file (a damaged dump): left out"));
                 continue;
             };
-            if !restorable_key_file(k) {
-                notes.push(format!("{open_as}: the dump found {k:?} opening it, which isn't a file the restore brings back (an absolute path in the restored tree): no keyslot of it is added"));
+            if !restorable_key_file(k) || !crate::lukskeys::normal_path(k) {
+                notes.push(format!("{open_as}: the dump found {k:?} opening it, which isn't a file the restore brings back (an absolute path in the restored tree, written plainly): no keyslot of it is added"));
                 continue;
             }
             let slot = match e.get("slot") {
@@ -145,24 +163,67 @@ impl Builder<'_> {
                     }
                 },
             };
-            if out.iter().any(|r| r.path == k) {
+            if let Some(n) = slot.filter(|n| held.contains(n)) {
+                notes.push(format!("{open_as}: the dump found {k} opening its key slot {n}, which a token holds (a damaged dump): no keyslot of it is added"));
                 continue;
             }
-            if slot.is_some() && out.iter().any(|r| r.slot == slot) {
-                notes.push(format!("{open_as}: the dump found {k} opening key slot {}, which another key file it names opened (a damaged dump): no keyslot of it is added", slot.unwrap_or_default()));
+            if out.iter().any(|r| r.path == k) {
                 continue;
             }
             let iterations = e
                 .get("iterations")
                 .and_then(Value::as_u64)
                 .filter(|&i| (1000..=u64::from(u32::MAX)).contains(&i));
-            out.push(Recorded {
+            let r = Recorded {
                 path: k.to_string(),
                 slot,
                 iterations,
-            });
+            };
+            if let Some(at) = slot.and_then(|_| out.iter().position(|o| o.slot == slot)) {
+                // Two files with the same bytes (a copy of one) open the
+                // same slot: one key, given its slot once.
+                let n = slot.unwrap_or_default();
+                if prefer == Some(k) {
+                    notes.push(format!("{open_as}: the dump found {} opening key slot {n}, the same key as {k}: it gets no slot of its own", out[at].path));
+                    out[at] = r;
+                } else {
+                    notes.push(format!("{open_as}: the dump found {k} opening key slot {n}, the same key as {}: it gets no slot of its own", out[at].path));
+                }
+                continue;
+            }
+            out.push(r);
         }
         (out, notes)
+    }
+
+    /// The source's LUKS content C as the new passphrase's PBKDF cost is
+    /// read from it (`luks_passphrase_keyslot`): without the keyslots
+    /// the dump found a key file opening (`content.key_files`), when
+    /// another keyslot no token holds is left, so a key file's slot never
+    /// lends its cost to the passphrase.  C itself for a dump without the
+    /// field.
+    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value) -> Value {
+        let (rec, _) = self.recorded_key_files(name, "", None);
+        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).collect();
+        if files.is_empty() {
+            return c.clone();
+        }
+        let held = crate::lukskeys::token_slots(c);
+        let id = |k: &Value| k.get_u64_lenient("id");
+        let Some(slots) = c.get("keyslots").and_then(Value::as_array) else {
+            return c.clone();
+        };
+        let kept: Vec<Value> = slots
+            .iter()
+            .filter(|k| !id(k).is_some_and(|i| files.contains(&i)))
+            .cloned()
+            .collect();
+        if !kept.iter().any(|k| id(k).is_some_and(|i| !held.contains(&i))) {
+            return c.clone();
+        }
+        let mut v = c.clone();
+        v.put("keyslots", Value::Arr(kept));
+        v
     }
 
     /// luksAddKey's options for the source's PBKDF cost of R's key slot:
@@ -227,25 +288,42 @@ impl Builder<'_> {
     }
 
     /// The notes on the container NAME's `content.key_files` (the entries
-    /// left out, and those beyond the one load adds), for the plan.
+    /// left out, and those beyond the one load adds, ADDED), for the plan;
+    /// and on mkinitcpio's encrypt-hook file when the dump recorded others
+    /// opening it but not that one.
     pub(crate) fn recorded_key_notes(&self, name: &str, open_as: &str, added: Option<&str>) -> Vec<String> {
-        let (rec, mut notes) = self.recorded_key_files(name, open_as);
-        for r in rec.iter().filter(|r| Some(r.path.as_str()) != added) {
+        let hook = match self.encrypt_hook_key(name, open_as) {
+            Some(HookKey::Add(k)) => Some(k),
+            _ => None,
+        };
+        let (rec, mut notes) = self.recorded_key_files(name, open_as, hook.as_deref());
+        for r in rec.iter().filter(|r| added.is_some_and(|a| a != r.path)) {
             notes.push(format!("{open_as}: the dump found {} opening it too, and load gives one key file per container its slot back: add it by hand if it's wanted (cryptsetup luksAddKey DEVICE {})", r.path, r.path));
+        }
+        if let Some(k) = hook.filter(|k| !rec.is_empty() && !rec.iter().any(|r| &r.path == k)) {
+            notes.push(format!("{open_as}: mkinitcpio's encrypt hook names {k} (FILES=), but it isn't among the key files the dump found opening it: no keyslot of it is added"));
         }
         notes
     }
 
     /// The key file the LUKS container NAME (opened as OPEN_AS), which
-    /// crypttab gives no key, gets a key slot of: mkinitcpio's encrypt
-    /// hook's (`encrypt_hook_key`), else the first the dump recorded
-    /// opening it (`content.key_files`), with the recorded slot and cost
-    /// (either way, when the dump recorded that file).  A `Note` when the
-    /// hook's says why not and nothing is recorded; None when neither
-    /// applies.  The format and the boot stage ask the same, so they
-    /// agree.  The caller has checked crypttab gives it no key.
+    /// crypttab gives no key, gets a key slot of.  With no record
+    /// (`content.key_files`: an older dump, or nothing opened), mkinitcpio's
+    /// encrypt hook's (`encrypt_hook_key`), as before the record existed.
+    /// With one, only a file it names: the hook's, when it does, else the
+    /// first, each with its recorded slot and cost; and only when the
+    /// source had another keyslot no token holds beside it (the
+    /// passphrase's), as the hook's needs too.  A `Note` when one says why
+    /// not; None when nothing applies.  The format and the boot stage ask
+    /// the same, so they agree.  The caller has checked crypttab gives it
+    /// no key.
     pub(crate) fn untabbed_key(&self, name: &str, open_as: &str) -> Option<Untabbed> {
-        let (rec, _) = self.recorded_key_files(name, open_as);
+        let hook = self.encrypt_hook_key(name, open_as);
+        let hook_file = match &hook {
+            Some(HookKey::Add(k)) => Some(k.as_str()),
+            _ => None,
+        };
+        let (rec, _) = self.recorded_key_files(name, open_as, hook_file);
         let with = |path: String, hook: bool| {
             let r = rec.iter().find(|r| r.path == path);
             UntabbedKey {
@@ -256,16 +334,34 @@ impl Builder<'_> {
                 path,
             }
         };
-        match self.encrypt_hook_key(name, open_as) {
-            Some(HookKey::Add(k)) => Some(Untabbed::Add(with(k, true))),
+        match hook {
+            Some(HookKey::Add(k)) if rec.is_empty() || rec.iter().any(|r| r.path == k) => {
+                Some(Untabbed::Add(with(k, true)))
+            }
             other => match rec.first() {
-                Some(r) => Some(Untabbed::Add(with(r.path.clone(), false))),
+                Some(r) => match self.source_open_keyslots(name) {
+                    Some(n) if n >= 2 => Some(Untabbed::Add(with(r.path.clone(), false))),
+                    n => Some(Untabbed::Note(format!(
+                        "{open_as}: the dump found {} opening it, but the source's LUKS header had {} keyslot{} no token holds, so no passphrase's slot was beside the key file's: no keyslot of it is added, and the container gets the new passphrase alone, one keyslot as the source had",
+                        r.path,
+                        n.map_or_else(|| "no record of the".to_string(), |n| n.to_string()),
+                        if n == Some(1) { "" } else { "s" },
+                    ))),
+                },
                 None => match other {
                     Some(HookKey::Note(n)) => Some(Untabbed::Note(n)),
                     _ => None,
                 },
             },
         }
+    }
+
+    /// Whether the dump recorded a key file opening the container NAME.
+    pub(crate) fn has_recorded_key_files(&self, name: &str) -> bool {
+        self.luks_content(name)
+            .and_then(|c| c.get("key_files"))
+            .and_then(Value::as_array)
+            .is_some_and(|l| !l.is_empty())
     }
 }
 
@@ -278,14 +374,18 @@ mod tests {
         // Linux Lite: the key file in slot 1.  --key-file's key in 0
         // (luksFormat's own choice, not said); the temporary key in 7
         // (LUKS1) or 31 (LUKS2), the passphrase in 0.
-        assert_eq!(slots_around(1, 8, true), (None, None));
-        assert_eq!(slots_around(1, 8, false), (Some(7), Some(0)));
-        assert_eq!(slots_around(1, 32, false), (Some(31), Some(0)));
+        assert_eq!(slots_around(Some(1), 8, true), (None, None));
+        assert_eq!(slots_around(Some(1), 8, false), (Some(7), Some(0)));
+        assert_eq!(slots_around(Some(1), 32, false), (Some(31), Some(0)));
         // The key file in slot 0: the passphrase goes to 1.
-        assert_eq!(slots_around(0, 8, true), (Some(1), None));
-        assert_eq!(slots_around(0, 8, false), (Some(7), Some(1)));
+        assert_eq!(slots_around(Some(0), 8, true), (Some(1), None));
+        assert_eq!(slots_around(Some(0), 8, false), (Some(7), Some(1)));
         // The key file in the last slot: the temporary key below it.
-        assert_eq!(slots_around(7, 8, false), (Some(6), Some(0)));
+        assert_eq!(slots_around(Some(7), 8, false), (Some(6), Some(0)));
+        // Its slot unknown: the temporary key out of the way still, the
+        // passphrase in 0 (the key file then takes 1, the lowest free).
+        assert_eq!(slots_around(None, 8, false), (Some(7), Some(0)));
+        assert_eq!(slots_around(None, 32, true), (None, None));
     }
 
     #[test]

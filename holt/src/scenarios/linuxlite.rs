@@ -13,7 +13,7 @@ const KEY_FILES: [&str; 5] = ["storage", "disks", "0", "partitions", "2"];
 
 /// The source: crypttab's key field `none` (Linux Lite's Calamares), the
 /// key file on the disk when KEYFILE, the dump's cryptsetup test opening
-/// slot 1 with it when OPENS (its answer for no other command).  LUKS1
+/// slot 1 with it when OPENS (else it exits 2, cryptsetup's "no key").  LUKS1
 /// (the fixture's header) when LUKS1, else LUKS2 (`luks::sample::luks2`).
 fn dump(luks1: bool, keyfile: bool, opens: bool) -> Value {
     let t = elementary_with(true, luks1);
@@ -24,7 +24,7 @@ fn dump(luks1: bool, keyfile: bool, opens: bool) -> Value {
     let r = if opens {
         FakeRunner::default().with(TEST, "Key slot 1 unlocked.\nCommand successful.\n")
     } else {
-        FakeRunner::default()
+        FakeRunner::default().exits(TEST, 2)
     };
     run(&t, true, r)
 }
@@ -102,7 +102,8 @@ fn linuxlite_key_file_slot_back() {
     );
     let tmp = format!("{RUN_DIR}/keys/cryptdata");
     let r = "/mnt/bko-target/crypto_keyfile.bin";
-    let plain = format!("[ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f /mnt/bko-target)\"/crypto_keyfile.bin ] || {{ echo 'cryptdata: the restored /crypto_keyfile.bin isn'\\''t a regular file in the restored tree (a link, or missing): no key slot of it is added' >&2; exit 1; }}; ");
+    let plain = format!("if [ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f /mnt/bko-target)\"/crypto_keyfile.bin ]; then ");
+    let warn = "; else echo 'warning: cryptdata: the restored /crypto_keyfile.bin isn'\\''t a regular file in the restored tree (a link, or missing): no key slot of it is added' >&2; fi";
 
     // Without --key-file.
     let p = plan(&v, &[]);
@@ -126,8 +127,11 @@ fn linuxlite_key_file_slot_back() {
         plain.replace('\'', "'\\''")
     );
     let at = p.boot.find(&add).expect(&p.boot);
+    // The file check failing warns and goes on: the temporary key is
+    // still removed after it.
+    let w = p.boot.find(&format!("esac{}; [ ! -e {tmp} ] || {{ ", warn.replace('\'', "'\\''"))).expect(&p.boot);
     let rm = p.boot.find(&format!("case $s in 0) cryptsetup luksRemoveKey /dev/vdb3 {tmp} ;;")).expect(&p.boot);
-    assert!(at < rm, "{}", p.boot);
+    assert!(at < w && w < rm, "{}", p.boot);
     assert!(
         p.boot.contains("# cryptdata: the restored key file /crypto_keyfile.bin (which opened the source's key slot 1 though crypttab doesn't name it, as the dump found), a keyslot beside the new passphrase"),
         "{}",
@@ -153,7 +157,7 @@ fn linuxlite_key_file_slot_back() {
             "{}",
             p.boot
         );
-        assert!(p.boot.contains(&plain.replace('\'', "'\\''")), "{}", p.boot);
+        assert!(p.boot.contains(&plain.replace('\'', "'\\''")) && p.boot.contains(&format!("esac{}'\n", warn.replace('\'', "'\\''"))), "{}", p.boot);
         assert!(!p.boot.contains("luksRemoveKey"), "{}", p.boot);
     }
 
@@ -184,6 +188,8 @@ fn linuxlite_key_file_record_checked() {
     for (kf, says) in [
         (r#"[{"key_file":"../crypto_keyfile.bin","slot":1}]"#, "isn't a file the restore brings back"),
         (r#"[{"key_file":"/dev/sdb","slot":1}]"#, "isn't a file the restore brings back"),
+        (r#"[{"key_file":"/./crypto_keyfile.bin","slot":1}]"#, "written plainly"),
+        (r#"[{"key_file":"//crypto_keyfile.bin","slot":1}]"#, "written plainly"),
         (r#"[{"key_file":"/crypto_keyfile.bin","slot":8}]"#, "which LUKS1 hasn't"),
         (r#"[{"slot":1}]"#, "names no key file"),
         (r#"{"key_file":"/crypto_keyfile.bin"}"#, "isn't a list"),
@@ -201,30 +207,72 @@ fn linuxlite_key_file_record_checked() {
     assert!(p.boot.contains("--key-slot=0 --pbkdf-force-iterations=1000000 /dev/vdb3"), "{}", p.boot);
     let p = plan(&zero, &["--key-file", "cryptdata=/root/k"]);
     assert!(p.asm.contains(" --key-slot=1 --key-file=/root/k /dev/vdb3\n"), "{}", p.asm);
-    // No slot recorded: added without --key-slot or a forced cost.
-    let p = plan(&with_key_files(&v, Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":null}]"#)), &[]);
-    assert!(!p.asm.contains("--key-slot"), "{}", p.asm);
+    // No slot recorded: the temporary key in 7 and the passphrase in 0
+    // still, the key file added without --key-slot (cryptsetup's lowest
+    // free, 1) or a forced cost; with --key-file, cryptsetup's own choices.
+    let null = with_key_files(&v, Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":null}]"#));
+    let p = plan(&null, &[]);
+    assert!(p.asm.contains(" --key-slot=7 --key-file=") && p.asm.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=0 "), "{}", p.asm);
     assert!(p.boot.contains("then cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptdata /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin;"), "{}", p.boot);
+    let p = plan(&null, &["--key-file", "cryptdata=/root/k"]);
+    assert!(!p.asm.contains("--key-slot"), "{}", p.asm);
     // Two recorded: the first gets its slot back, the other a note.
     let p = plan(&with_key_files(&v, Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1},{"key_file":"/etc/other.key","slot":2}]"#)), &[]);
     assert_eq!(p.boot.matches("luksAddKey --key-file=/run/bko-holt/keys/cryptdata").count(), 1, "{}", p.boot);
     assert!(p.notes.iter().any(|n| n.contains("/etc/other.key opening it too")), "{:?}", p.notes);
+    // The source had one keyslot (the key file's alone): no passphrase's
+    // beside it, so none is added, and a note; the plan the passphrase's
+    // alone, as an older dump's.
+    let mut one = v.clone();
+    let mut c = KEY_FILES.to_vec();
+    c.push("content");
+    one.at_mut(&c).unwrap().put("keyslots_active", 1u64);
+    let p = plan(&one, &[]);
+    assert_eq!(p.problems, 0);
+    assert!(!p.asm.contains("luksAddKey") && !p.boot.contains("luksAddKey") && !p.asm.contains("--key-slot"), "{}{}", p.asm, p.boot);
+    assert!(p.notes.iter().any(|n| n == "cryptdata: the dump found /crypto_keyfile.bin opening it, but the source's LUKS header had 1 keyslot no token holds, so no passphrase's slot was beside the key file's: no keyslot of it is added, and the container gets the new passphrase alone, one keyslot as the source had"), "{:?}", p.notes);
+    assert!(!p.notes.iter().any(|n| n.contains("opening it too")), "{:?}", p.notes);
 }
 
-/// LUKS2: the key file's slot at the source keyslot's own KDF (argon2id,
-/// its memory, threads and time, from the header's record), the temporary
-/// key in slot 31, the passphrase in slot 1 (the sample's one keyslot is
-/// a systemd-tpm2 token's, so the passphrase gets cryptsetup's own PBKDF).
+/// LUKS2: the key file's slot at the source keyslot's own KDF (PBKDF2,
+/// its hash and iterations, from the header's record), the temporary key
+/// in slot 31, the passphrase in slot 1 at its own keyslot's cost (argon2id),
+/// never the key file's though that slot comes first.  A slot a token
+/// holds (the sample's systemd-tpm2) is refused: a note, nothing added.
 #[test]
 fn linuxlite_key_file_slot_luks2_cost() {
-    let v = with_key_files(&dump(false, false, false), Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":0}]"#));
+    // The sample's one keyslot is systemd-tpm2's: refused.
+    let tpm = with_key_files(&dump(false, false, false), Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":0}]"#));
+    let p = plan(&tpm, &[]);
+    assert!(!p.asm.contains("--key-slot") && !p.boot.contains("luksAddKey"), "{}{}", p.asm, p.boot);
+    assert!(p.notes.iter().any(|n| n == "cryptdata: the dump found /crypto_keyfile.bin opening its key slot 0, which a token holds (a damaged dump): no keyslot of it is added"), "{:?}", p.notes);
+    // No token; slot 0 the key file's (PBKDF2), slot 1 the passphrase's
+    // (argon2id).
+    let mut v = tpm;
+    let mut c = KEY_FILES.to_vec();
+    c.push("content");
+    let content = v.at_mut(&c).unwrap();
+    let k1 = content.at(&["keyslots", "0"]).cloned().unwrap();
+    let mut k0 = k1.clone();
+    for (f, x) in [("kdf", Value::from("pbkdf2")), ("kdf_hash", Value::from("sha512")), ("kdf_iterations", Value::from(1_000_000u64)), ("kdf_time", Value::Null), ("kdf_memory", Value::Null), ("kdf_cpus", Value::Null)] {
+        k0.put(f, x);
+    }
+    let mut k1 = k1;
+    k1.put("id", "1");
+    content.put("keyslots", Value::Arr(vec![k0, k1]));
+    content.put("tokens", Value::Arr(vec![]));
     let p = plan(&v, &[]);
     assert_eq!(p.problems, 0);
+    assert!(p.asm.contains(" --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=4 ") && !p.asm.contains("sha512"), "{}", p.asm);
     assert!(p.asm.contains(" --key-slot=31 --key-file="), "{}", p.asm);
-    assert!(p.asm.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=1 --hash=sha256 /dev/vdb3\n"), "{}", p.asm);
+    assert!(p.asm.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=1 --pbkdf=argon2id "), "{}", p.asm);
     assert!(
-        p.boot.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=0 --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=4 /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin"),
+        p.boot.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptdata --key-slot=0 --pbkdf=pbkdf2 --hash=sha512 --pbkdf-force-iterations=1000000 /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin"),
         "{}",
         p.boot
     );
+    // An older dump of the same: the passphrase's cost from the first
+    // keyslot, as before.
+    let old = plan(&with_key_files(&v, None), &[]);
+    assert!(old.asm.contains(" --pbkdf=pbkdf2 ") && old.asm.contains("--hash=sha512"), "{}", old.asm);
 }

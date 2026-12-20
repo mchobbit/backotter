@@ -3092,7 +3092,7 @@ impl Builder<'_> {
     /// that a passphrase or key file opens: LUKS1's active ones, LUKS2's
     /// that no token holds (systemd-tpm2's, -fido2's, -recovery's are
     /// another key).  None when the dump doesn't say.
-    fn source_open_keyslots(&self, name: &str) -> Option<u64> {
+    pub(crate) fn source_open_keyslots(&self, name: &str) -> Option<u64> {
         let c = self.layout.slaves(name).first().and_then(|u| self.layout.content(u))?;
         if s(c, "version").as_deref() == Some("1") {
             return num(c, "keyslots_active");
@@ -3606,7 +3606,10 @@ impl Builder<'_> {
             // usec-full-crypt token marks its typed passphrase's slot, so
             // that slot's is copied, before any other's (the user's
             // decision, 2026-12-14).
-            let ks = luks_passphrase_keyslot(&c);
+            // A keyslot the dump found a key file opening
+            // (`content.key_files`) isn't the passphrase's: left out of
+            // the choice while another is left (load/lukskeys.rs).
+            let ks = luks_passphrase_keyslot(&self.passphrase_cost_view(&name, &c));
             if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -3731,6 +3734,18 @@ impl Builder<'_> {
             self.notes.extend(notes);
             u
         } else {
+            // The dump found a key file opening it, which load can't give
+            // its slot back here: said, not skipped silently.
+            if tab_key.is_none() && self.has_recorded_key_files(&name) {
+                self.notes.push(format!(
+                    "{open_as}: the dump found a key file opening it (content.key_files), but {}: no keyslot of it is added",
+                    if keyctl {
+                        "its passphrase is a key group's (crypttab's keyscript)"
+                    } else {
+                        "its name is one bko-holt can't keep a temporary key under"
+                    }
+                ));
+            }
             None
         };
         let hook_key = untabbed.as_ref().map(|u| u.path.clone());
@@ -3837,9 +3852,12 @@ impl Builder<'_> {
         // The recorded key file's slot is the source's: luksFormat's key
         // and the new passphrase keep out of it (load/lukskeys.rs,
         // `slots_around`).
-        let (format_slot, ask_slot) = match untabbed.as_ref().and_then(|u| u.slot) {
-            Some(n) if key.is_some() => super::lukskeys::slots_around(
-                n,
+        // A recorded one whose slot the dump's cryptsetup didn't say: the
+        // temporary key out of the way still, so the passphrase and the
+        // key file take the lowest slots, as they did there.
+        let (format_slot, ask_slot) = match untabbed.as_ref().filter(|u| u.recorded) {
+            Some(u) if key.is_some() => super::lukskeys::slots_around(
+                u.slot,
                 crate::lukskeys::slots_of(&version),
                 given,
             ),
@@ -9700,16 +9718,21 @@ impl Builder<'_> {
             // A recorded key file is the one the dump tried: a regular
             // file in the restored tree, reached through no link (else
             // cryptsetup would read another file, maybe the rescue
-            // system's).  Anything else fails the step, before any key
-            // slot changes.
-            let plain = untabbed.as_ref().filter(|u| u.recorded).map(|_| {
-                let (r, tq) = (shell_quote(&format!("{t}{k}")), shell_quote(t));
-                format!(
-                    "[ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f {tq})\"{} ] || {{ echo {} >&2; exit 1; }}; ",
-                    shell_quote(&k),
-                    shell_quote(&format!("{open_as}: the restored {k} isn't a regular file in the restored tree (a link, or missing): no key slot of it is added")),
-                )
-            }).unwrap_or_default();
+            // system's).  Anything else gets no key slot, and a warning;
+            // the step goes on (the temporary key is still removed, the
+            // new passphrase's slot stays): crypttab doesn't name the
+            // file, and nothing at boot needs it.
+            let plain = |body: String| match untabbed.as_ref().filter(|u| u.recorded) {
+                Some(_) => {
+                    let (r, tq) = (shell_quote(&format!("{t}{k}")), shell_quote(t));
+                    format!(
+                        "if [ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f {tq})\"{} ]; then {body}; else echo {} >&2; fi",
+                        shell_quote(&k),
+                        shell_quote(&format!("warning: {open_as}: the restored {k} isn't a regular file in the restored tree (a link, or missing): no key slot of it is added")),
+                    )
+                }
+                None => body,
+            };
             let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
             // its key file's among them: nothing to add.
@@ -9785,7 +9808,7 @@ impl Builder<'_> {
                     shell_quote(&under),
                 );
                 out.push(
-                    Cmd::new(&["sh", "-c", &format!("{plain}{}", luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}")))])
+                    Cmd::new(&["sh", "-c", &plain(luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}")))])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
                         .key_step(),
                 );
@@ -9825,8 +9848,8 @@ impl Builder<'_> {
                 // and removes the temporary one only while it still opens.
                 out.push(
                     Cmd::new(&["sh", "-c", &format!(
-                        "{plain}{}; [ ! -e {x} ] || {{ {}; }}",
-                        luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit")),
+                        "{}; [ ! -e {x} ] || {{ {}; }}",
+                        plain(luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"))),
                         luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
                     )])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))

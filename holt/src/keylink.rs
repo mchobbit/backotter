@@ -51,7 +51,8 @@ pub struct Link {
     /// its root would (absolute links from the root, relative ones from
     /// their directory, `..` at the root staying there); for a dangling
     /// link, the path that isn't there; for one through /dev, /proc, /sys
-    /// or /run, the path below it, left unfollowed.  None: a loop.
+    /// or /run, the path below it; in both, the rest after it as the link
+    /// wrote it, `..` included, unfollowed (`walk`).  None: a loop.
     pub resolved: Option<String>,
     /// Whether that is a regular file.
     pub regular: bool,
@@ -61,23 +62,55 @@ pub struct Link {
 pub const RESOLVED: &str = "key_file_resolved";
 pub const REGULAR: &str = "key_file_regular";
 
-/// K's link, in SYS's tree (the running system's, or --sysroot's, /etc
-/// read through its overlay as `Sys::readlink` reads it): None when K isn't
-/// a file the restore brings back (`restorable_key_file`) or no link is on
-/// its path, so a dump without one is as before.
-pub fn of(sys: &Sys, k: &str) -> Option<Link> {
-    if !crate::load::commands::restorable_key_file(k) {
-        return None;
-    }
-    let mut todo: Vec<String> = k
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .rev()
-        .map(str::to_string)
-        .collect();
+/// Where `walk` of a key file's path ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum End {
+    /// The path it names, every link on the way followed.
+    At(String),
+    /// A link led below /dev, /proc, /sys or /run: the path there, the
+    /// rest of the path after it as it was (`..` included), unfollowed.
+    Through(String),
+    /// Not there, or a part on the way isn't a directory: that part's
+    /// path, the rest after it as it was (`..` included).
+    Missing(String),
+    /// More than `MAX_LINKS` links.
+    Loop,
+}
+
+/// K's path (absolute, no `..`: `restorable_key_file`) followed as a
+/// chroot at the root follows it: an absolute link from the root, a
+/// relative one from its directory, `..` at the root staying there.  Each
+/// absolute path on the way is asked of the tree in turn: READLINK (a
+/// link's target, None for anything else), EXISTS and IS_DIR (of a path
+/// that isn't a link).  A link that leads below /dev, /proc, /sys or /run,
+/// even one that ends elsewhere, stops the walk there: the restore doesn't
+/// bring back what is below them (boot mounts its own), so the restored
+/// boot finds nothing there, whatever the tree asked has.  The dump's side
+/// (`of`) and the boot stage's (`resolve`) walk alike.  The links
+/// followed, and where it ends.
+fn walk(
+    k: &str,
+    readlink: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+    is_dir: impl Fn(&str) -> bool,
+) -> (u32, End) {
+    let parts = |p: &str| -> Vec<String> {
+        p.split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .rev()
+            .map(str::to_string)
+            .collect()
+    };
+    let mut todo = parts(k);
     let mut cur: Vec<String> = Vec::new();
     let mut links = 0;
     let at = |cur: &[String]| format!("/{}", cur.join("/"));
+    // NEXT, then what is still to walk as it is (`..` kept: unfollowed, it
+    // names no other path than the one the link wrote).
+    let rest = |mut next: Vec<String>, todo: Vec<String>| {
+        next.extend(todo.into_iter().rev());
+        at(&next)
+    };
     while let Some(c) = todo.pop() {
         if c == ".." {
             cur.pop();
@@ -86,58 +119,58 @@ pub fn of(sys: &Sys, k: &str) -> Option<Link> {
         let mut next = cur.clone();
         next.push(c);
         let here = at(&next);
-        // A link that leads through /dev, /proc, /sys or /run, even one
-        // that ends elsewhere: the restore doesn't bring back what is
-        // below them (boot mounts its own), so the restored boot finds
-        // nothing there.  Recorded as the path under it, which
-        // `Link::refusal` refuses; never read on the dump's own system,
-        // whose /run (say) has what the restored one's won't.
+        // Never read on the tree asked, whose /run (the dump's live one,
+        // say) has what the restored boot's won't.
         if links > 0 && strictly_under_unrestored(&here) {
-            next.extend(todo.into_iter().rev().filter(|c| c != ".."));
-            return Some(Link {
-                resolved: Some(at(&next)),
-                regular: false,
-            });
+            return (links, End::Through(rest(next, todo)));
         }
-        if let Some(to) = sys.readlink(&here) {
+        if let Some(to) = readlink(&here) {
             links += 1;
             if links > MAX_LINKS {
-                return Some(Link {
-                    resolved: None,
-                    regular: false,
-                });
+                return (links, End::Loop);
             }
             if to.starts_with('/') {
                 cur.clear();
             }
-            todo.extend(
-                to.split('/')
-                    .filter(|c| !c.is_empty() && *c != ".")
-                    .rev()
-                    .map(str::to_string),
-            );
+            todo.extend(parts(&to));
             continue;
         }
-        if !sys.exists(&here) || (!todo.is_empty() && !sys.is_dir(&here)) {
-            if links == 0 {
-                return None;
-            }
-            // Dangling: the path it names, the rest unfollowed.
-            next.extend(todo.into_iter().rev().filter(|c| c != ".."));
-            return Some(Link {
-                resolved: Some(at(&next)),
-                regular: false,
-            });
+        if !exists(&here) || (!todo.is_empty() && !is_dir(&here)) {
+            return (links, End::Missing(rest(next, todo)));
         }
         cur = next;
     }
+    (links, End::At(at(&cur)))
+}
+
+/// K's link, in SYS's tree (the running system's, or --sysroot's, /etc
+/// read through its overlay as `Sys::readlink` reads it): None when K isn't
+/// a file the restore brings back (`restorable_key_file`) or no link is on
+/// its path, so a dump without one is as before.
+pub fn of(sys: &Sys, k: &str) -> Option<Link> {
+    if !crate::load::commands::restorable_key_file(k) {
+        return None;
+    }
+    let (links, end) = walk(k, |p| sys.readlink(p), |p| sys.exists(p), |p| sys.is_dir(p));
     if links == 0 {
         return None;
     }
-    let p = at(&cur);
-    Some(Link {
-        regular: sys.is_file(&p),
-        resolved: Some(p),
+    Some(match end {
+        End::Loop => Link {
+            resolved: None,
+            regular: false,
+        },
+        // Recorded as the path under /dev, /proc, /sys or /run, which
+        // `Link::refusal` refuses; a dangling one as the path that isn't
+        // there.
+        End::Through(p) | End::Missing(p) => Link {
+            resolved: Some(p),
+            regular: false,
+        },
+        End::At(p) => Link {
+            regular: sys.is_file(&p),
+            resolved: Some(p),
+        },
     })
 }
 
@@ -162,8 +195,11 @@ impl Link {
         })
     }
 
-    /// Why the restored system's boot can't read K through it, or None: it
-    /// leads to a regular file the restore brings back.
+    /// Why the restore can't make a keyslot of K through it, or None: it
+    /// leads to a regular file the restore brings back.  (A link into /dev
+    /// the restored boot may read as the source's did, a raw key device:
+    /// still nothing in the restored tree, as a key file under /dev is
+    /// not, `restorable_key_file`.)
     pub(crate) fn refusal(&self, k: &str) -> Option<String> {
         match &self.resolved {
             None => Some(format!("{k} is a symbolic link that loops")),
@@ -178,41 +214,91 @@ impl Link {
     }
 }
 
-/// The exit status of `key-path`'s refusal (2 is bad usage).
+/// The exit status of `key-path`'s refusal of a key file with no symbolic
+/// link on its path in the restored tree (2 is bad usage): missing there,
+/// most likely, as a missing key file always failed the key step.
 pub const REFUSED: u8 = 3;
+
+/// The exit status of `key-path`'s refusal of a key file with a symbolic
+/// link on its path in the restored tree (`--expect`'s refusal is one): the
+/// key step with --key-file goes on without its keyslot, as the plan does
+/// for a link the dump found (`or_fail`, `Kept::Given`).
+pub const REFUSED_LINK: u8 = 4;
+
+/// Why `resolve` refused a key file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refused {
+    pub text: String,
+    /// A symbolic link is on its path in the restored tree.
+    pub linked: bool,
+}
 
 /// K (a key file's absolute path on the restored system) as the restored
 /// system reads it from the restored tree TARGET: every link followed
-/// inside TARGET (`rewrite::resolve_in_target`).  Refused: K not a path the
-/// restore brings back, a loop, a target that isn't there, isn't a regular
-/// file (a directory, FIFO, device) or lies under /dev, /proc, /sys or
-/// /run, one other than EXPECT (the path on the restored system, when
-/// given), and a name with a newline (the shell's `$(...)` would cut it).
-pub(crate) fn resolve(target: &str, k: &str, expect: Option<&str>) -> Result<PathBuf, String> {
+/// inside TARGET, as the dump follows them in the source's (`walk`).
+/// Refused: K not a path the restore brings back, a loop, a target that
+/// isn't there, isn't a regular file (a directory, FIFO, device), lies
+/// under /dev, /proc, /sys or /run or is reached through one of them, one
+/// other than EXPECT (the path on the restored system, when given), and a
+/// name with a newline (the shell's `$(...)` would cut it).
+pub(crate) fn resolve(target: &str, k: &str, expect: Option<&str>) -> Result<PathBuf, Refused> {
     use std::os::unix::ffi::OsStrExt;
     if !crate::load::commands::restorable_key_file(k) {
-        return Err(format!(
-            "{k}: not a file in the restored tree (on another device, under /dev, /proc, /sys or /run, or not an absolute path without `..`)"
-        ));
+        return Err(Refused {
+            text: format!(
+                "{k}: not a file in the restored tree (on another device, under /dev, /proc, /sys or /run, or not an absolute path without `..`)"
+            ),
+            linked: false,
+        });
     }
     let root = Path::new(target);
-    let full = root.join(k.trim_start_matches('/'));
-    let real = match crate::load::rewrite::resolve_in_target(target, &full) {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            return Err(format!(
-                "{k}: not in the restored tree {target} (missing, a dangling link, or a link through something that isn't a directory)"
-            ));
-        }
-        Err(e) => return Err(format!("{k}: {e}")),
+    let inside = |p: &str| root.join(p.trim_start_matches('/'));
+    let (links, end) = walk(
+        k,
+        |p| {
+            let f = inside(p);
+            std::fs::symlink_metadata(&f)
+                .is_ok_and(|m| m.file_type().is_symlink())
+                .then(|| std::fs::read_link(&f).ok())
+                .flatten()
+                .map(|to| to.to_string_lossy().into_owned())
+        },
+        |p| std::fs::symlink_metadata(inside(p)).is_ok(),
+        |p| std::fs::metadata(inside(p)).is_ok_and(|m| m.is_dir()),
+    );
+    let refused = |text: String| Refused {
+        text,
+        linked: links > 0,
     };
-    let rel = real.strip_prefix(root).unwrap_or(&real);
-    let on = format!("/{}", rel.to_string_lossy());
+    let on = match end {
+        End::At(p) => p,
+        End::Loop => {
+            return Err(refused(format!(
+                "{k}: a symbolic link that loops (too many symlinks)"
+            )));
+        }
+        End::Through(p) => {
+            return Err(refused(format!(
+                "{k}: a symbolic link on its path leads through {p}, under /dev, /proc, /sys or /run, which the restore doesn't bring back"
+            )));
+        }
+        End::Missing(p) if links > 0 => {
+            return Err(refused(format!(
+                "{k}: leads to {p}, not in the restored tree {target} (a dangling link, or a link through something that isn't a directory)"
+            )));
+        }
+        End::Missing(_) => {
+            return Err(refused(format!(
+                "{k}: not in the restored tree {target} (missing, or a part of its path isn't a directory)"
+            )));
+        }
+    };
     if under_unrestored(&on) {
-        return Err(format!(
+        return Err(refused(format!(
             "{k}: leads to {on}, under /dev, /proc, /sys or /run, which the restore doesn't bring back"
-        ));
+        )));
     }
+    let real = inside(&on);
     match std::fs::symlink_metadata(&real) {
         Ok(m) if m.file_type().is_file() => {}
         Ok(m) => {
@@ -221,17 +307,27 @@ pub(crate) fn resolve(target: &str, k: &str, expect: Option<&str>) -> Result<Pat
             } else {
                 "not a regular file (a FIFO, socket or device)"
             };
-            return Err(format!("{k}: leads to {on}, {what}"));
+            return Err(refused(format!("{k}: leads to {on}, {what}")));
         }
-        Err(e) => return Err(format!("{k}: {}: {e}", real.display())),
+        Err(e) => return Err(refused(format!("{k}: {}: {e}", real.display()))),
     }
-    if let Some(e) = expect.filter(|e| *e != on) {
-        return Err(format!(
+    // EXPECT as `walk` writes a path (`//` and `.` left out).
+    let plain = |e: &str| {
+        let v: Vec<&str> = e
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        format!("/{}", v.join("/"))
+    };
+    if let Some(e) = expect.filter(|e| plain(e) != on) {
+        return Err(refused(format!(
             "{k}: leads to {on}, not {e} (a symbolic link on its path)"
-        ));
+        )));
     }
     if real.as_os_str().as_bytes().contains(&b'\n') {
-        return Err(format!("{k}: leads to a name with a newline in it"));
+        return Err(refused(format!(
+            "{k}: leads to a name with a newline in it"
+        )));
     }
     Ok(real)
 }
@@ -241,8 +337,9 @@ const USAGE: &str = "usage: bko-holt key-path TARGET KEY_FILE [--expect PATH] [-
 /// `bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn]`: the boot
 /// stage's key steps (load's `restored_key_files`).  Prints `KEY_FILE` as
 /// the restored system in TARGET reads it (`resolve`), else says why not
-/// on standard error (`warning: ` first with --warn) and exits `REFUSED`.
-/// Reads only; writes nothing.
+/// on standard error (`warning: ` first with --warn) and exits `REFUSED`,
+/// or `REFUSED_LINK` when a symbolic link is on its path in TARGET.  Reads
+/// only; writes nothing.
 pub fn main(args: &[String]) -> u8 {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -287,10 +384,11 @@ pub fn main(args: &[String]) -> u8 {
         }
         Err(e) => {
             eprintln!(
-                "{}bko-holt key-path: {e}",
-                if warn { "warning: " } else { "" }
+                "{}bko-holt key-path: {}",
+                if warn { "warning: " } else { "" },
+                e.text
             );
-            REFUSED
+            if e.linked { REFUSED_LINK } else { REFUSED }
         }
     }
 }
@@ -333,31 +431,55 @@ pub(crate) enum Kept<'a> {
     /// key after adding the key file's keyslot, and a run of it again may
     /// find the temporary key gone already (a reboot cleared `RUN_DIR`).
     TempOr(&'a str),
-    /// --key-file was given to this stage: the container may have been
-    /// made with it, or (at the format stage, without it) with a temporary
-    /// key, which nothing removes after a failed step.
-    Given,
+    /// --key-file was given to this stage (the file, shell-quoted): the
+    /// container may have been made with it, or (at the format stage,
+    /// without it) with a temporary key, which nothing removes after a
+    /// failed step, and with GRUB's cryptodisk or mkinitcpio's encrypt hook
+    /// the new passphrase beside it.  A key file refused with a symbolic
+    /// link on its path (`REFUSED_LINK`) gets no keyslot, and the step a
+    /// warning, once --key-file's key is shown to open the container: as
+    /// the plan does for such a link the dump found (luks's note), the link
+    /// left as restored.
+    Given(&'a str),
 }
 
-/// The text of `or_fail`'s refusal for OPEN_AS's key file K on UNDER.
-fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>) -> String {
+/// The text of `or_fail`'s refusal for OPEN_AS's key file K on UNDER;
+/// LINKED: refused with a symbolic link on its path (`REFUSED_LINK`; with
+/// `Kept::Given`, --key-file's key opening nothing either).
+fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: bool) -> String {
     let start = format!(
-        "{open_as}: no keyslot of the restored key file {k} (above): the restored system would not read it at boot either."
+        "{open_as}: no keyslot of the restored key file {k}: bko-holt key-path refused it (above)."
     );
-    let restart = format!(
-        "To go on, start again from the format stage with --key-file {open_as}=FILE (FILE: the key the source read at boot); --key-file given to the boot stage alone cannot add it"
-    );
-    match kept {
-        Kept::Temp => {
-            format!("{start} The temporary key is kept, and {under} still opens with it. {restart}")
-        }
+    let also =
+        "beside the passphrase asked for with GRUB's cryptodisk or mkinitcpio's encrypt hook";
+    let opens = match kept {
+        Kept::Temp => format!("The temporary key is kept, and {under} still opens with it."),
         Kept::TempOr(beside) => format!(
-            "{start} No keyslot was changed: {under} still opens with the temporary key while this run has it, else with {beside}. {restart}"
+            "No keyslot was changed: {under} still opens with the temporary key while this run has it, else with {beside}."
         ),
-        Kept::Given => format!(
-            "{start} No keyslot was changed: {under} opens as it did (with --key-file's key if the format stage was given it, else with the temporary key, which is kept). To go on, make {k} in the restored tree a regular file holding the key the source read at boot, reached only through what the restore brings back, and run the boot stage again; or, if the format stage wasn't given --key-file {open_as}=FILE, start again from it with that"
+        Kept::Given(_) if linked => format!(
+            "Nor does --key-file's key open {under}: the format stage made it with another key, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
         ),
-    }
+        Kept::Given(_) => format!(
+            "No keyslot was changed: {under} opens as it did, with --key-file's key if the format stage was given it, else with the temporary key (kept, {also})."
+        ),
+    };
+    let go_on = if linked {
+        let again = match kept {
+            Kept::Given(_) => {
+                "run the boot stage again with the format stage's --key-file, if it had one; else "
+            }
+            _ => "",
+        };
+        format!(
+            "To go on, {again}start again from the format stage with --key-file {open_as}=FILE, and the same at the boot stage (FILE: the key the source read at boot, or a passphrase): that boot stage adds no keyslot of {k}, which stays as restored, and {open_as} opens with FILE's key; or, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again"
+        )
+    } else {
+        format!(
+            "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again"
+        )
+    };
+    format!("{start} {opens} {go_on}")
 }
 
 /// The text a key step prints when its `key-path` call fails other than by
@@ -373,7 +495,11 @@ fn call_failed(open_as: &str) -> String {
 /// resolved in T into `$k`, else the step fails there, before any keyslot
 /// is added or the temporary key removed (it stays, so the boot stage can
 /// run again), saying (KEPT) what still opens UNDER and how to go on, or,
-/// when `key-path` itself couldn't run, that.  Then BODY.
+/// when `key-path` itself couldn't run, that.  With --key-file
+/// (`Kept::Given`), a key file refused with a link on its path instead
+/// gets no keyslot and a `warning:` (the step `warns`), once --key-file's
+/// key opens UNDER (`luks_key_test`): nothing then is locked out, nor any
+/// keyslot changed.  Then BODY.
 pub(crate) fn or_fail(
     t: &str,
     k: &str,
@@ -383,32 +509,50 @@ pub(crate) fn or_fail(
     body: &str,
 ) -> String {
     use crate::load::shell_quote;
+    let say = |linked| shell_quote(&refused_text(k, open_as, under, kept, linked));
+    let fail_link = format!("echo {} >&2; exit {REFUSED_LINK}", say(true));
+    let (on_link, warn) = match kept {
+        Kept::Given(g) => {
+            let skipped = format!(
+                "warning: {open_as}: the restored key file {k} has a symbolic link on its path that bko-holt key-path refused (above): no keyslot of it is added, and it stays as restored; {open_as} opens with --key-file's key, as the plan does for such a link the dump found"
+            );
+            (
+                crate::load::commands::luks_key_test(
+                    g,
+                    &shell_quote(under),
+                    &format!("echo {} >&2; exit 0", shell_quote(&skipped)),
+                    &fail_link,
+                ),
+                true,
+            )
+        }
+        _ => (fail_link, false),
+    };
     format!(
-        "k=$({}) || {{ s=$?; if [ $s = {REFUSED} ]; then echo {} >&2; else echo {} \"$s\" >&2; fi; exit $s; }}; {body}",
-        call(t, k, false, false),
-        shell_quote(&refused_text(k, open_as, under, kept)),
+        "k=$({}) || {{ s=$?; case $s in {REFUSED}) echo {} >&2; exit $s ;; {REFUSED_LINK}) {on_link} ;; *) echo {} \"$s\" >&2; exit $s ;; esac; }}; {body}",
+        call(t, k, false, warn),
+        say(false),
         shell_quote(&call_failed(open_as)),
     )
 }
 
 /// A key step's script whose keyslot can be left out (a recorded key file
 /// crypttab doesn't name: another keyslot opens the container): K resolved
-/// in T into `$k`, then BODY; else GUARD (a check that may end the step,
-/// or nothing) and a `warning:` (the step `warns`, so the terminal has
-/// it), and no keyslot of K.  Any other failure of the call (bko-holt not
-/// found) fails the step.  EXPECT: K's path must have no link (`call`).
+/// in T into `$k`, then BODY; else a `warning:` (the step `warns`, so the
+/// terminal has it), and no keyslot of K.  Any other failure of the call
+/// (bko-holt not found) fails the step.  EXPECT: K's path must have no
+/// link (`call`).
 pub(crate) fn or_warn(
     t: &str,
     k: &str,
     open_as: &str,
     expect: bool,
-    guard: &str,
     warning: &str,
     body: &str,
 ) -> String {
     use crate::load::shell_quote;
     format!(
-        "if k=$({}); then {body}; else s=$?; [ $s = {REFUSED} ] || {{ echo {} \"$s\" >&2; exit $s; }}; {guard}echo {} >&2; fi",
+        "if k=$({}); then {body}; else s=$?; case $s in {REFUSED}|{REFUSED_LINK}) ;; *) echo {} \"$s\" >&2; exit $s ;; esac; echo {} >&2; fi",
         call(t, k, expect, true),
         shell_quote(&call_failed(open_as)),
         shell_quote(&format!("warning: {warning}"))
@@ -439,7 +583,7 @@ mod tests {
         symlink(to, p).unwrap();
     }
 
-    fn on(t: &str, r: &Result<PathBuf, String>) -> String {
+    fn on(t: &str, r: &Result<PathBuf, Refused>) -> String {
         format!(
             "/{}",
             r.as_ref().unwrap().strip_prefix(t).unwrap().display()
@@ -491,32 +635,53 @@ mod tests {
         // no link on its way).
         let e = resolve(&t, "/etc/keys/root.key", Some("/etc/keys/root.key")).unwrap_err();
         assert!(
-            e.contains("leads to /root/k, not /etc/keys/root.key"),
-            "{e}"
+            e.linked && e.text.contains("leads to /root/k, not /etc/keys/root.key"),
+            "{e:?}"
         );
         let e = resolve(&t, "/etc/hk/home.key", Some("/etc/hk/home.key")).unwrap_err();
-        assert!(e.contains("not /etc/hk/home.key"), "{e}");
+        assert!(e.linked && e.text.contains("not /etc/hk/home.key"), "{e:?}");
+        // EXPECT as written in crypttab, `//` or `.` in it: the same path.
+        assert_eq!(
+            resolve(&t, "/crypto_keyfile.bin", Some("//./crypto_keyfile.bin")),
+            r
+        );
     }
 
     #[test]
     fn resolve_refuses() {
         let (_d, t) = dir("keylink-refuse");
-        // Missing, and dangling.
-        let e = resolve(&t, "/crypto_keyfile.bin", None).unwrap_err();
-        assert!(e.contains("not in the restored tree"), "{e}");
+        let refused = |k: &str| resolve(&t, k, None).unwrap_err();
+        // Missing (no link on its path: `REFUSED`), and dangling (`REFUSED_LINK`).
+        let e = refused("/crypto_keyfile.bin");
+        assert!(
+            !e.linked && e.text.contains("not in the restored tree"),
+            "{e:?}"
+        );
         link(&t, "/etc/keys/gone.key", "/root/gone");
-        let e = resolve(&t, "/etc/keys/gone.key", None).unwrap_err();
-        assert!(e.contains("dangling"), "{e}");
+        let e = refused("/etc/keys/gone.key");
+        assert!(
+            e.linked && e.text.contains("leads to /root/gone") && e.text.contains("dangling"),
+            "{e:?}"
+        );
+        // A `..` after the part that isn't there is named as the link wrote it.
+        link(&t, "/etc/keys/up-gone.key", "../nowhere/../k");
+        let e = refused("/etc/keys/up-gone.key");
+        assert!(e.text.contains("leads to /etc/nowhere/../k,"), "{e:?}");
         // A loop.
         link(&t, "/etc/keys/a", "b");
         link(&t, "/etc/keys/b", "a");
-        let e = resolve(&t, "/etc/keys/a", None).unwrap_err();
-        assert!(e.contains("too many symlinks"), "{e}");
-        // A directory, and a FIFO.
+        let e = refused("/etc/keys/a");
+        assert!(e.linked && e.text.contains("too many symlinks"), "{e:?}");
+        // A directory, and a FIFO; a plain directory where the file was.
         std::fs::create_dir_all(Path::new(&t).join("var/keydir")).unwrap();
         link(&t, "/etc/keys/dir.key", "/var/keydir");
-        let e = resolve(&t, "/etc/keys/dir.key", None).unwrap_err();
-        assert!(e.contains("leads to /var/keydir, a directory"), "{e}");
+        let e = refused("/etc/keys/dir.key");
+        assert!(
+            e.linked && e.text.contains("leads to /var/keydir, a directory"),
+            "{e:?}"
+        );
+        let e = refused("/var/keydir");
+        assert!(!e.linked && e.text.contains("a directory"), "{e:?}");
         let fifo = Path::new(&t).join("var/fifo");
         assert!(
             std::process::Command::new("mkfifo")
@@ -526,20 +691,51 @@ mod tests {
                 .success()
         );
         link(&t, "/etc/keys/fifo.key", "../../var/fifo");
-        let e = resolve(&t, "/etc/keys/fifo.key", None).unwrap_err();
-        assert!(e.contains("leads to /var/fifo, not a regular file"), "{e}");
+        let e = refused("/etc/keys/fifo.key");
+        assert!(
+            e.text.contains("leads to /var/fifo, not a regular file"),
+            "{e:?}"
+        );
         // Into /run or /dev (empty in the tree at that point, or not).
         write(&t, "/run/keys/k", b"x");
         link(&t, "/etc/keys/run.key", "/run/keys/k");
-        let e = resolve(&t, "/etc/keys/run.key", None).unwrap_err();
-        assert!(e.contains("leads to /run/keys/k, under /dev"), "{e}");
+        let e = refused("/etc/keys/run.key");
+        assert!(
+            e.linked && e.text.contains("leads through /run/keys/k, under /dev"),
+            "{e:?}"
+        );
         write(&t, "/dev/sdz", b"x");
         link(&t, "/etc/keys/dev.key", "../../dev/sdz");
-        let e = resolve(&t, "/etc/keys/dev.key", None).unwrap_err();
-        assert!(e.contains("leads to /dev/sdz"), "{e}");
+        let e = refused("/etc/keys/dev.key");
+        assert!(e.text.contains("leads through /dev/sdz"), "{e:?}");
+        link(&t, "/etc/keys/devdir.key", "/dev");
+        let e = refused("/etc/keys/devdir.key");
+        assert!(e.text.contains("leads to /dev, under /dev"), "{e:?}");
+        // Through /run on the way, though it ends in a regular file the
+        // tree has (a /run the backup kept, or one still bound into it):
+        // the restored boot's /run has nothing there, as the dump refuses
+        // it (`of`).  Its rest named as written, `..` and all.
+        write(&t, "/root/k", b"x");
+        link(&t, "/run/x", "/root/k");
+        link(&t, "/etc/keys/via-run.key", "/run/x");
+        let e = refused("/etc/keys/via-run.key");
+        assert!(
+            e.linked && e.text.contains("leads through /run/x, under /dev"),
+            "{e:?}"
+        );
+        std::fs::create_dir_all(Path::new(&t).join("run/a")).unwrap();
+        link(&t, "/etc/keys/run-up.key", "/run/a/../../root/k");
+        let e = refused("/etc/keys/run-up.key");
+        assert!(
+            e.text.contains("leads through /run/a/../../root/k,"),
+            "{e:?}"
+        );
+        // `..` out of /dev itself is followed (boot has /dev too).
+        link(&t, "/etc/keys/devup.key", "/dev/../root/k");
+        assert_eq!(on(&t, &resolve(&t, "/etc/keys/devup.key", None)), "/root/k");
         // Not a path the restore brings back at all.
         for k in ["/run/k", "/a/../k", "k", "/k:LABEL=X"] {
-            assert!(resolve(&t, k, None).is_err(), "{k}");
+            assert!(!refused(k).linked, "{k}");
         }
     }
 
@@ -547,9 +743,11 @@ mod tests {
     fn main_prints_or_refuses() {
         let (_d, t) = dir("keylink-main");
         write(&t, "/k", b"x");
+        link(&t, "/l", "/gone");
         let a = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(main(&a(&[&t, "/k"])), 0);
         assert_eq!(main(&a(&[&t, "/nope", "--warn"])), REFUSED);
+        assert_eq!(main(&a(&[&t, "/l"])), REFUSED_LINK);
         assert_eq!(main(&a(&[&t])), 2);
         assert_eq!(main(&a(&[&t, "/k", "--expect"])), 2);
     }
@@ -563,16 +761,16 @@ mod tests {
         let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Temp, "B");
         assert!(
             s.starts_with(
-                "k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k) || { s=$?; if [ $s = 3 ]; then echo 'root: no keyslot"
+                "k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k) || { s=$?; case $s in 3) echo 'root: no keyslot"
             ),
             "{s}"
         );
         assert!(
-            s.contains("The temporary key is kept, and /dev/vdb3 still opens with it.")
-                && s.contains("--key-file root=FILE"),
+            s.contains("The temporary key is kept, and /dev/vdb3 still opens with it. To go on, put /k back in the restored tree as the source had it")
+                && s.contains("with --key-file root=FILE, and the same at the boot stage"),
             "{s}"
         );
-        assert!(s.ends_with("fi; exit $s; }; B"), "{s}");
+        assert!(s.ends_with("exit $s ;; esac; }; B"), "{s}");
         let s = or_fail(
             "/t",
             "/k",
@@ -582,23 +780,31 @@ mod tests {
             "B",
         );
         assert!(s.contains("/dev/vdb3 still opens with the temporary key while this run has it, else with the new passphrase."), "{s}");
-        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given, "B");
+        // --key-file: the call warns (its reason reaches the terminal when
+        // the step goes on), and the link's case tests --key-file's key.
+        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g"), "B");
         assert!(
-            s.contains("make /k in the restored tree a regular file")
+            s.starts_with("k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k --warn) || {")
+                && s.contains("4) cryptsetup open --test-passphrase --key-file=/g /dev/vdb3 2>/dev/null;")
+                && s.contains("beside the passphrase asked for with GRUB'\\''s cryptodisk or mkinitcpio'\\''s encrypt hook")
+                && !s.contains("regular file holding")
                 && !s.contains("The temporary key is kept"),
             "{s}"
         );
-        let s = or_warn("/t", "/k", "root", false, "G; ", "root: w", "B");
+        let s = or_warn("/t", "/k", "root", false, "root: w", "B");
         assert_eq!(
             s,
-            "if k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k --warn); then B; else s=$?; [ $s = 3 ] || { echo 'root: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so no keyslot was changed; exit status' \"$s\" >&2; exit $s; }; G; echo 'warning: root: w' >&2; fi"
+            "if k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k --warn); then B; else s=$?; case $s in 3|4) ;; *) echo 'root: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so no keyslot was changed; exit status' \"$s\" >&2; exit $s ;; esac; echo 'warning: root: w' >&2; fi"
         );
     }
 
-    /// The scripts under sh: a refusal (3) says why and how to go on; any
-    /// other failure of the call (127: no bko-holt) says that instead, never
-    /// that the key file is unreadable; or_warn's refusal runs the guard,
-    /// whose failure ends the step before the warning.
+    /// The scripts under sh: a refusal says why and how to go on, by
+    /// whether a link was on the key file's path (3 or 4); any other
+    /// failure of the call (127: no bko-holt) says that instead, never
+    /// that the key file was refused.  With --key-file, a link's refusal
+    /// warns and goes on, BODY not run, once --key-file's key opens the
+    /// container, and fails the step when it doesn't.  `or_warn`'s refusal
+    /// warns, whichever it was.
     #[test]
     fn scripts_under_sh() {
         let (_d, t) = dir("keylink-sh");
@@ -609,74 +815,137 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
             f
         };
-        let sh = |script: &str, holt: &Path| {
+        // cryptsetup: logs its words; exits $OPENS (0: opens, 2: no key).
+        let bin = Path::new(&t).join("bin");
+        let log = Path::new(&t).join("log");
+        std::fs::create_dir_all(&bin).unwrap();
+        fake(
+            "bin/cryptsetup",
+            &format!(
+                "echo \"cryptsetup $*\" >> {}; exit \"$OPENS\"",
+                log.display()
+            ),
+        );
+        let sh = |script: &str, holt: &Path, opens: u8| {
+            let _ = std::fs::remove_file(&log);
             let o = std::process::Command::new("sh")
                 .args(["-c", script])
                 .env("BKO_HOLT", holt)
+                .env("OPENS", opens.to_string())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                 .output()
                 .unwrap();
+            let ran = std::fs::read_to_string(&log).unwrap_or_default();
             (
                 o.status.code(),
                 String::from_utf8_lossy(&o.stdout).into_owned(),
-                String::from_utf8_lossy(&o.stderr).into_owned(),
+                format!("{}{ran}", String::from_utf8_lossy(&o.stderr)),
             )
         };
         let refuse = fake(
             "refuses",
-            "echo 'bko-holt key-path: /k: dangling' >&2; exit 3",
+            "echo 'bko-holt key-path: /k: not in the restored tree' >&2; exit 3",
+        );
+        let refuse_link = fake(
+            "refuses-link",
+            "echo 'bko-holt key-path: /k: leads to /gone, dangling' >&2; exit 4",
         );
         let gone = Path::new(&t).join("no-such-bko-holt");
         let ok = fake("resolves", "echo /t/root/k");
+        let body = "echo \"body $k\"";
         let f = or_fail(
             "/t",
             "/k",
             "root",
             "/dev/vdb3",
             Kept::TempOr("GRUB's"),
-            "echo \"body $k\"",
+            body,
         );
-        let (code, out, err) = sh(&f, &refuse);
+        let (code, out, err) = sh(&f, &refuse, 0);
         assert_eq!(code, Some(3));
         assert!(
-            out.is_empty() && err.contains("dangling") && err.contains("else with GRUB's"),
+            out.is_empty()
+                && err.contains("not in the restored tree")
+                && err.contains("else with GRUB's")
+                && err.contains("To go on, put /k back")
+                && !err.contains("--key-file root=FILE")
+                && !err.contains("cryptsetup"),
             "{err}"
         );
-        let (code, out, err) = sh(&f, &gone);
+        let (code, out, err) = sh(&f, &refuse_link, 0);
+        assert_eq!(code, Some(4));
+        assert!(
+            out.is_empty()
+                && err.contains("dangling")
+                && err.contains("else with GRUB's")
+                && err.contains("start again from the format stage with --key-file root=FILE")
+                && !err.contains("cryptsetup"),
+            "{err}"
+        );
+        let (code, out, err) = sh(&f, &gone, 0);
         assert_eq!(code, Some(127));
         assert!(
             out.is_empty()
                 && err.contains("could not be run, so no keyslot was changed; exit status 127")
-                && !err.contains("would not read it"),
+                && !err.contains("refused"),
             "{err}"
         );
-        let (code, out, _) = sh(&f, &ok);
+        let (code, out, _) = sh(&f, &ok, 0);
         assert_eq!((code, out.as_str()), (Some(0), "body /t/root/k\n"));
-        // or_warn: refused, the guard passing: a warning, exit 0; the
-        // guard failing: its exit, no warning; no bko-holt: 127.
-        let w = |guard: &str| {
-            or_warn(
-                "/t",
-                "/k",
-                "root",
-                true,
-                guard,
-                "root: skipped",
-                "echo \"body $k\"",
-            )
-        };
-        let (code, out, err) = sh(&w("true; "), &refuse);
+        // --key-file.
+        let g = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g"), body);
+        // No link: fails as a missing key file did, no key tested.
+        let (code, out, err) = sh(&g, &refuse, 0);
+        assert_eq!(code, Some(3));
+        assert!(
+            out.is_empty() && err.contains("opens as it did") && !err.contains("cryptsetup"),
+            "{err}"
+        );
+        // A link, --key-file's key opening it: a warning, BODY not run.
+        let (code, out, err) = sh(&g, &refuse_link, 0);
         assert_eq!(code, Some(0));
         assert!(
-            out.is_empty() && err.contains("warning: root: skipped"),
+            out.is_empty()
+                && err.contains("cryptsetup open --test-passphrase --key-file=/g /dev/vdb3")
+                && err.contains(
+                    "warning: root: the restored key file /k has a symbolic link on its path"
+                )
+                && !err.contains("luksAddKey"),
             "{err}"
         );
-        let (code, _, err) = sh(&w("echo no >&2; exit 1; "), &refuse);
-        assert_eq!(code, Some(1));
-        assert!(err.contains("no") && !err.contains("warning:"), "{err}");
-        let (code, _, err) = sh(&w(""), &gone);
+        // ... not opening it: the step fails, saying so.
+        let (code, out, err) = sh(&g, &refuse_link, 2);
+        assert_eq!(code, Some(4));
+        assert!(
+            out.is_empty()
+                && err.contains("Nor does --key-file's key open /dev/vdb3")
+                && err.contains("run the boot stage again with the format stage's --key-file")
+                && !err.contains("warning: root"),
+            "{err}"
+        );
+        // ... cryptsetup failing otherwise: its exit.
+        let (code, _, err) = sh(&g, &refuse_link, 5);
+        assert_eq!(code, Some(5));
+        assert!(
+            err.contains("exit 5") && !err.contains("warning: root"),
+            "{err}"
+        );
+        let (code, out, _) = sh(&g, &ok, 0);
+        assert_eq!((code, out.as_str()), (Some(0), "body /t/root/k\n"));
+        // or_warn: refused either way: a warning, exit 0; no bko-holt: 127.
+        let w = or_warn("/t", "/k", "root", true, "root: skipped", body);
+        for holt in [&refuse, &refuse_link] {
+            let (code, out, err) = sh(&w, holt, 0);
+            assert_eq!(code, Some(0));
+            assert!(
+                out.is_empty() && err.contains("warning: root: skipped"),
+                "{err}"
+            );
+        }
+        let (code, _, err) = sh(&w, &gone, 0);
         assert_eq!(code, Some(127));
         assert!(!err.contains("warning:"), "{err}");
-        let (code, out, _) = sh(&w("exit 9; "), &ok);
+        let (code, out, _) = sh(&w, &ok, 0);
         assert_eq!((code, out.as_str()), (Some(0), "body /t/root/k\n"));
     }
 
@@ -715,12 +984,24 @@ mod tests {
         assert_eq!(of(&sys, "/etc/keys/via-run.key"), l("/run/x", false));
         symlink("/run/d", t.p("/etc/keys/rd")).unwrap();
         assert_eq!(of(&sys, "/etc/keys/rd/k"), l("/run/d/k", false));
+        // The rest after it as the link wrote it, `..` and all: the path
+        // the restored boot would look for, not one it never names.
+        symlink("/run/a/../../root/k", t.p("/etc/keys/run-up.key")).unwrap();
+        assert_eq!(
+            of(&sys, "/etc/keys/run-up.key"),
+            l("/run/a/../../root/k", false)
+        );
         // `..` out of /dev itself is followed (boot has /dev too).
         std::fs::create_dir_all(t.p("/dev")).unwrap();
         symlink("/dev/../root/k", t.p("/etc/keys/devup.key")).unwrap();
         assert_eq!(of(&sys, "/etc/keys/devup.key"), l("/root/k", true));
         symlink("/root/gone/x", t.p("/etc/keys/gone.key")).unwrap();
         assert_eq!(of(&sys, "/etc/keys/gone.key"), l("/root/gone/x", false));
+        symlink("/root/gone/../k", t.p("/etc/keys/gone-up.key")).unwrap();
+        assert_eq!(
+            of(&sys, "/etc/keys/gone-up.key"),
+            l("/root/gone/../k", false)
+        );
         symlink("/root", t.p("/etc/keys/dir.key")).unwrap();
         assert_eq!(of(&sys, "/etc/keys/dir.key"), l("/root", false));
         symlink("b", t.p("/etc/keys/a")).unwrap();

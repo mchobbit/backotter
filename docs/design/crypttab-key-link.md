@@ -37,12 +37,18 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
 
 - **Boot stage** (`restored_key_files`, all three branches):
   - Each key step starts with `bko-holt key-path T KEY`
-    (holt/src/keylink.rs). It resolves KEY inside T with
-    `rewrite::resolve_in_target`: absolute links from T, relative ones from
-    their directory, `..` clamped at T, at most 40 links.
+    (holt/src/keylink.rs). It resolves KEY inside T as the dump resolves
+    it in the source's tree (`keylink::walk`, one walk for both):
+    absolute links from T, relative ones from their directory, `..`
+    clamped at T, at most 40 links.
   - cryptsetup gets the path it prints (`"$k"`).
-  - It refuses (exit 3) a loop, a missing or dangling path, a directory,
-    FIFO or device, and a path leading under /dev, /proc, /sys or /run.
+  - It refuses a loop, a missing or dangling path, a directory, FIFO or
+    device, and a path leading under /dev, /proc, /sys or /run, or
+    through them on the way (`/etc/keys/k -> /run/x -> /root/k`), as the
+    dump does: a T that has `/run/x` (a backup that kept /run, or /run
+    still bound into T) must not get a keyslot the restored boot's empty
+    /run can't feed. Exit 3 with no link on KEY's path in T, 4
+    (`REFUSED_LINK`) with one.
   - The step names bko-holt as `"${BKO_HOLT:-bko-holt}"`. exec gives every
     key step `BKO_HOLT=current_exe`, so the plan text (and `plan_sha256`,
     the goldens) names no machine's path. HoltTest1's /mnt/share/bko-holt
@@ -55,20 +61,30 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
   - The temporary key's removal never runs, nor the wipe of RUN_DIR/keys,
     so the temporary key (if the container was made with one) still opens
     it and the boot stage can run again.
-  - The failure text says what still opens the container and what to do
-    next (`keylink::Kept`). Made with a temporary key: start again from
-    the format stage with `--key-file NAME=FILE`; the boot-stage
-    `--key-file` branch runs `luksAddKey --key-file=GIVEN`, which works
-    only on a container made with that key. GRUB's cryptodisk and the
-    hook's file: the temporary key while the run has it, else the
-    passphrase asked for beside it (a retry after a reboot). With
-    `--key-file`: put the key file right in the restored tree and run the
-    boot stage again, or start again from the format stage.
-  - With `--key-file` the step must not only warn: the format stage may
-    have made the container with the temporary key (no `--key-file`
+  - The failure text says what still opens the container (`keylink::Kept`):
+    the temporary key; for GRUB's cryptodisk and the hook's file the
+    temporary key while the run has it, else the passphrase asked for
+    beside it (a retry after a reboot); with `--key-file`, its key if the
+    format stage had it, else the temporary key and that passphrase.
+  - And what to do next. No link on the path (3: the file is missing, or
+    a directory): put it back in the restored tree as the source had it
+    and run the boot stage again. Nothing else works: a `--key-file`
+    boot stage fails on it the same way. A link (4): start again from the
+    format stage with `--key-file NAME=FILE`, and the same at the boot
+    stage, whose step then goes on without a keyslot of KEY (below); or,
+    if the backup lacks the file the link leads to, put that back and run
+    the boot stage again. It never says to make KEY a regular file: the
+    source had a link there, and restore output keeps it.
+  - With `--key-file`, a refusal with a link (4) is what the plan does for
+    a link the dump found: no keyslot of KEY, a `warning:` (the step
+    `warns`), and the link left as restored. But only once `--key-file`'s
+    key is shown to open the container (`luks_key_test`): the format
+    stage may have made it with the temporary key (no `--key-file`
     there), and then the wipe after the key steps would leave no keyslot
-    anyone has. Nothing else checks that `--key-file`'s key opens the
-    container before the wipe.
+    anyone has. Otherwise the step fails, nothing changed, its text
+    naming the format stage's `--key-file`. Without a link (3) it fails,
+    as a missing key file always failed it (cryptsetup's
+    `--test-passphrase` on it), so plain key files behave as before.
   - A `key-path` call that fails other than by refusing (exit 127: no
     bko-holt on PATH and `BKO_HOLT` unset, the plan run by hand) says that,
     with its exit status, not that the key file is unreadable.
@@ -76,9 +92,12 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
   in for the old guard): a refusal prints a `warning:` and adds no keyslot
   (`keylink::or_warn`); the new passphrase's keyslot stays. The step
   `warns`, so the terminal sees it; the old warning reached only load.log.
-  With `--key-file`, the step first checks that `--key-file`'s key opens
-  the container (`luks_key_test`), and fails, nothing changed, when it
-  doesn't, for the same reason as above.
+  The same with `--key-file`, as before this branch: no lockout is
+  possible there. A format stage without `--key-file` asked for a new
+  passphrase beside the temporary key (luks's `ask`; under `--json` that
+  is a `key_needed` problem, so no plan), and one with it made the
+  container with `--key-file`'s key, neither of which the key steps
+  touch.
 - **Dump**: for a crypttab key file that passes `restorable_key_file` and
   has a link on its path, the entry records:
   - `key_file_resolved`: where the link leads, read through `Sys`'s
@@ -100,7 +119,9 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     system) is refused too: the dump stops at the first path below one of
     them and records it (`key_file_resolved: /run/x`, `key_file_regular:
     false`), never reading the dump system's /run, which the restored
-    boot's won't have.
+    boot's won't have. The rest of the path after it is recorded as
+    written, `..` included (`/run/a/../../etc/k`, not `/run/a/etc/k`,
+    which no link names), as is the rest after a part that isn't there.
   - The dump reads the path one part at a time through `Sys::readlink`,
     so on a dump whose /etc is read through an overlay (ABRoot), a
     directory link in the upper layer is the last part of one question and
@@ -108,6 +129,11 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     (a test: `dump_records_links_through_the_etc_overlay`).
   - The boot stage resolves the key file every time, whatever the dump
     recorded, because the backup is taken apart from the dump.
+  - The problem's and the note's text say only that the restore can't add
+    a keyslot of the file, not that the restored boot couldn't read it: a
+    link into /dev (a raw key device) the restored boot may read as the
+    source's did. It is refused as a key path under /dev is
+    (`needs_key_file`).
 
 ## Restore output
 
@@ -119,11 +145,13 @@ Of the corpus' golden plans, four changed, each in exactly its key step's
 line (plan.txt, and plan.json's argv and text): chimera-uefi,
 debian13-hostile, gentoo-systemd and pearos2611. Their `arch` field stays
 x86_64 (bless ran on an arm64 host, and its `arch` was put back by hand).
-The review round after it (`or_fail`'s text per case, `keylink::Kept`, and
-its separate message for a `key-path` that could not run) changed the same
-four lines again, and nothing else; the goldens were rewritten by a script
-that rebuilt each step's refusal text and checked against
-`golden_plans`. No corpus plan has a `--key-file` key step.
+The review rounds after it (`or_fail`'s text per case, `keylink::Kept`,
+its separate message for a `key-path` that could not run, then exit 3 and
+4 told apart) changed the same four lines again, and nothing else: the
+first time by a script that rebuilt each step's refusal text, checked
+against `golden_plans`; the second by bless, with `arch` put back. In
+each, the cryptsetup commands after the `key-path` call are unchanged. No
+corpus plan has a `--key-file` key step.
 The scenarios' expected key-step text was updated the same way
 (luks_keys, linuxlite, sparky, peppermint, dmcrypt, debian14, the keyslot
 cost test).

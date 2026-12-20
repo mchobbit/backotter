@@ -1845,20 +1845,23 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   far) is itself: the same keyslot, at the same cost, as before; only the
   plan's text gained the call.  It refuses a loop, a missing or dangling
   path, a directory, FIFO or device, and a path that leads under /dev,
-  /proc, /sys or /run.  Then, where the temporary key would be removed
-  next (crypttab's key file, GRUB's cryptodisk, the hook's file the dump
-  didn't record), the step fails before any keyslot is added, so the
-  temporary key stays, still opens the container, and the boot stage can
-  run again once the tree is put right; its text says to start again from
-  the format stage with `--key-file NAME=FILE` otherwise, since a
-  `--key-file` given to the boot stage alone can't add a keyslot to a
-  container the temporary key made.  With `--key-file` the step fails the
-  same way, as a missing key file always failed it: the format stage may
-  have made the container with the temporary key, which the wipe after
-  the key steps would otherwise leave as its only keyslot.  A recorded
-  key file crypttab doesn't name warns and adds none (another keyslot
-  opens it; with `--key-file`, once `--key-file`'s key is shown to open
-  the container).  The dump records where a crypttab key file behind a
+  /proc, /sys or /run or through them (the dump's rule, below): exit 3
+  with no link on the path, 4 with one.  Then, where the temporary key
+  would be removed next (crypttab's key file, GRUB's cryptodisk, the
+  hook's file the dump didn't record), the step fails before any keyslot
+  is added, so the temporary key stays, still opens the container, and
+  the boot stage can run again once the file is put back as the source
+  had it; for a link, its text says to start again from the format stage
+  with `--key-file NAME=FILE` (and the same at the boot stage) otherwise,
+  since a `--key-file` given to the boot stage alone can't add a keyslot
+  to a container the temporary key made.  With `--key-file` a key file
+  with no link on its path fails the step the same way, as a missing key
+  file always failed it; one refused with a link gets no keyslot and a
+  `warning:` once `--key-file`'s key is shown to open the container (as
+  the plan's note for a link the dump found), else fails, nothing changed.
+  A recorded key file crypttab doesn't name warns and adds none, with
+  `--key-file` or without (another keyslot opens it: `--key-file`'s, or
+  the new passphrase asked for beside the temporary key).  The dump records where a crypttab key file behind a
   link leads (`key_file_resolved`, `key_file_regular`, holt-json.md "A
   crypttab key file behind a link"): one leading under /dev, /proc, /sys
   or /run (or through them), dangling, a loop or not a regular file is

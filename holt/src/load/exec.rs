@@ -5781,9 +5781,9 @@ mod tests {
                 .unwrap();
             (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), std::fs::read_to_string(&log).unwrap_or_default())
         };
-        let refuse = fake("holt-refuses", "echo 'bko-holt key-path: /etc/keys/root.key: leads to /run/keys/k' >&2; exit 3");
+        let refuse = fake("holt-refuses", "echo 'bko-holt key-path: /etc/keys/root.key: leads to /run/keys/k' >&2; exit 4");
         let (code, err, calls) = sh(&refuse);
-        assert_eq!(code, Some(3), "{err}");
+        assert_eq!(code, Some(4), "{err}");
         assert!(err.contains("leads to /run/keys/k") && err.contains("start again from the format stage with --key-file cryptroot=FILE"), "{err}");
         assert_eq!(calls, "", "no cryptsetup at all");
         let resolve = fake("holt-resolves", "echo /mnt/bko-target/root/k");

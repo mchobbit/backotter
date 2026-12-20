@@ -464,11 +464,11 @@ fn needs_key_file(open_as: &str, k: &str) -> Problem {
 }
 
 /// The plan problem for a LUKS container whose crypttab key file K the dump
-/// found behind a link the restored system's boot can't read (WHY:
+/// found behind a link the restore can't make a keyslot of (WHY:
 /// `keylink::Link::refusal`) and no --key-file covers.
 fn needs_key_file_link(open_as: &str, k: &str, why: &str) -> Problem {
     let text = format!(
-        "{open_as}: crypttab's key file {why}: the restored system's boot couldn't read it, and the restore can't add a keyslot of it: give --key-file {open_as}=FILE"
+        "{open_as}: crypttab's key file {why}: the restore can't add a keyslot of it: give --key-file {open_as}=FILE"
     );
     Problem::new(ProblemCode::KeyFileUnrestorable, text)
         .with("name", open_as)
@@ -476,11 +476,10 @@ fn needs_key_file_link(open_as: &str, k: &str, why: &str) -> Problem {
 }
 
 /// Why crypttab's entry E's key file K, a path the restore brings back,
-/// still can't be read by the restored system's boot: the dump found a
-/// link on its path to something that isn't a regular file it restores
-/// (crate::keylink).  None for any other entry, and for a dump made
-/// before the record existed (2026-12-20): the boot stage's step checks
-/// it then.
+/// still can't get a keyslot: the dump found a link on its path to
+/// something that isn't a regular file it restores (crate::keylink).
+/// None for any other entry, and for a dump made before the record
+/// existed (2026-12-20): the boot stage's step checks it then.
 pub(crate) fn key_file_link_refusal(e: &Value, k: &str) -> Option<String> {
     if !restorable_key_file(k) {
         return None;
@@ -4503,7 +4502,7 @@ impl Builder<'_> {
         }
         if let (Some(why), true) = (&tab_link, given) {
             self.notes.push(format!(
-                "{open_as}: crypttab's key file {why}: the restored system's boot couldn't read it, so no keyslot of it is added; {open_as} opens with --key-file's key"
+                "{open_as}: crypttab's key file {why}: the restore can't add a keyslot of it, so none is added; {open_as} opens with --key-file's key"
             ));
         }
         let key = match (self.opts.key_file(&open_as), &tab_key) {
@@ -11268,7 +11267,9 @@ impl Builder<'_> {
             // system, whose own file cryptsetup would otherwise make a
             // keyslot of.  `$k` is the file that names.  One it can't read
             // fails the step before any keyslot changes (keylink::or_fail),
-            // as a missing key file always did.
+            // as a missing key file always did; with --key-file, one
+            // refused with a link on its path gets no keyslot instead, once
+            // --key-file's key opens the container (`Kept::Given`).
             // A recorded key file is the one the dump tried: a regular
             // file in the restored tree, reached through no link
             // (`--expect` itself).  Anything else gets no key slot, and a
@@ -11382,18 +11383,19 @@ impl Builder<'_> {
                 }
                 let (r, g, u) = (keylink::VAR, shell_quote(given), shell_quote(&under));
                 let add = key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}"));
+                // A recorded key file it can't read: no keyslot, a
+                // warning (another keyslot opens it: --key-file's, or with
+                // the temporary key the new passphrase the format stage
+                // asked for beside it, luks's `ask`).  Crypttab's or the
+                // hook's: the step fails, as a missing key file always
+                // did, before any keyslot changes; one behind a link
+                // instead warns and adds none, once --key-file's key opens
+                // it (keylink::Kept::Given), as the plan's note does for a
+                // link the dump found.
                 let step = if recorded {
-                    // Left out only while --key-file's key opens it: made
-                    // with the temporary key (no --key-file at the format
-                    // stage), the wipe after the key steps would leave no
-                    // keyslot anyone has.
-                    let guard = format!(
-                        "{}; ",
-                        luks_key_test(&g, &u, ":", &format!("echo {} >&2; exit 1", shell_quote(&format!("{open_as}: --key-file's key doesn't open {under} either: nothing is changed; give the boot stage the --key-file the format stage had"))))
-                    );
-                    Cmd::new(&["sh", "-c", &keylink::or_warn(t, &k, &open_as, true, &guard, &skipped, &add)]).warns()
+                    Cmd::new(&["sh", "-c", &keylink::or_warn(t, &k, &open_as, true, &skipped, &add)]).warns()
                 } else {
-                    Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Given, &add)])
+                    Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Given(&g), &add)]).warns()
                 };
                 out.push(
                     step.why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
@@ -11443,7 +11445,7 @@ impl Builder<'_> {
                 // (GRUB's cryptodisk) or the hook's: the step fails before
                 // the temporary key is removed.
                 let script = if recorded {
-                    format!("{}; {remove}", keylink::or_warn(t, &k, &open_as, true, "", &skipped, &add))
+                    format!("{}; {remove}", keylink::or_warn(t, &k, &open_as, true, &skipped, &add))
                 } else {
                     keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::TempOr(beside), &format!("{add}; {remove}"))
                 };

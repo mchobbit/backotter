@@ -915,9 +915,9 @@ fn key_or_fail_kept(k: &str, name: &str, under: &str, kept: crate::keylink::Kept
 
 /// A boot key step's start and end around its body, inside its `sh -c
 /// '...'`, for NAME's recorded key file K whose keyslot can be left out
-/// (crate::keylink::or_warn) with WARNING, after GUARD.
-fn key_or_warn(k: &str, name: &str, guard: &str, warning: &str) -> (String, String) {
-    let s = in_sh(&crate::keylink::or_warn("/mnt/bko-target", k, name, true, guard, warning, "@BODY@"));
+/// (crate::keylink::or_warn) with WARNING.
+fn key_or_warn(k: &str, name: &str, warning: &str) -> (String, String) {
+    let s = in_sh(&crate::keylink::or_warn("/mnt/bko-target", k, name, true, warning, "@BODY@"));
     let (a, b) = s.split_once("@BODY@").unwrap();
     (a.to_string(), b.to_string())
 }

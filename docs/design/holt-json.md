@@ -2729,10 +2729,10 @@ leads to in the source's tree, every link followed as a chroot at the
 root would follow it (an absolute link from the root, a relative one from
 its directory, `..` at the root staying there; the running system's /, or
 --sysroot's, /etc read through its overlay as `Sys` reads it); for a
-dangling link, the path that isn't there; for one that passes through
-/dev, /proc, /sys or /run, the first path below one of them (`false`
-beside it), the rest left unfollowed; null for a loop (more than 40
-links).  `key_file_regular`: whether that is a regular file.  Both are
+dangling link, the part that isn't there, the rest of the path after it
+as written (`..` included); for one that passes through /dev, /proc, /sys
+or /run, the first path below one of them (`false` beside it), the rest
+after it as written, unfollowed; null for a loop (more than 40 links).  `key_file_regular`: whether that is a regular file.  Both are
 absent when no link is on the path (every dump so far), and in a dump made
 before they existed: load then plans as before.  load refuses at plan time
 (`key_file_unrestorable`, `name` and `key_file` as ever, the text naming

@@ -105,20 +105,10 @@ fn linuxlite_key_file_slot_back() {
     // (`bko-holt key-path --expect`, crate::keylink), into $k.
     let r = "\"$k\"";
     let skipped = "cryptdata: the restored /crypto_keyfile.bin is not a regular file in the restored tree reached through no link (above): no key slot of it is added";
-    let (plain, warn) = super::key_or_warn("/crypto_keyfile.bin", "cryptdata", "", skipped);
-    // With --key-file, left out only while --key-file's key opens it (made
-    // with the temporary key, the wipe would leave no keyslot anyone has).
-    let guard = format!(
-        "{}; ",
-        crate::load::commands::luks_key_test(
-            "/root/disk-passphrase",
-            "/dev/vdb3",
-            ":",
-            "echo 'cryptdata: --key-file'\\''s key doesn'\\''t open /dev/vdb3 either: nothing is changed; give the boot stage the --key-file the format stage had' >&2; exit 1"
-        )
-    );
-    let (plain_g, warn_g) = super::key_or_warn("/crypto_keyfile.bin", "cryptdata", &guard, skipped);
-    assert_eq!(plain_g, plain);
+    // With --key-file or without: another keyslot opens it (--key-file's,
+    // or the new passphrase asked for beside the temporary key), so it is
+    // left out with a warning either way, as before the link check.
+    let (plain, warn) = super::key_or_warn("/crypto_keyfile.bin", "cryptdata", skipped);
 
     // Without --key-file.
     let p = plan(&v, &[]);
@@ -172,7 +162,7 @@ fn linuxlite_key_file_slot_back() {
             "{}",
             p.boot
         );
-        assert!(p.boot.contains(&plain) && p.boot.contains(&format!("esac{warn_g}'\n")), "{}", p.boot);
+        assert!(p.boot.contains(&plain) && p.boot.contains(&format!("esac{warn}'\n")), "{}", p.boot);
         assert!(!p.boot.contains("luksRemoveKey"), "{}", p.boot);
     }
 

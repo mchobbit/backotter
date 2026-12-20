@@ -1050,6 +1050,75 @@ keepconf 0
 """
 
 
+# LUKS_KEYS's output on a LUKS1 container as MocaccinoOS's installer makes
+# it (run 7's slots: the passphrase's 0, the key file's 1).
+LUKS1_RAW = """== passphrase
+Key slot 0 unlocked.
+Command successful.
+rc 0
+== keyfile
+Key slot 1 unlocked.
+Command successful.
+rc 0
+== luksDump
+LUKS header information for /dev/nvme0n1p2
+
+Version:       \t1
+Cipher name:   \taes
+Cipher mode:   \txts-plain64
+Hash spec:     \tsha256
+Payload offset:\t4096
+MK bits:       \t512
+MK digest:     \t1a 2b 3c 4d 5e 6f 70 81 92 a3 b4 c5 d6 e7 f8 09 1a 2b 3c 4d
+MK salt:       \t11 22 33 44 55 66 77 88 99 00 aa bb cc dd ee ff
+               \t11 22 33 44 55 66 77 88 99 00 aa bb cc dd ee ff
+MK iterations: \t123456
+UUID:          \te142fb5b-2c2a-4969-80dd-8ea729c1b683
+
+Key Slot 0: ENABLED
+\tIterations:         \t2007843
+\tSalt:               \t3c 4d 5e 6f 70 81 92 a3 b4 c5 d6 e7 f8 09 1a 2b
+\t                      \t3c 4d 5e 6f 70 81 92 a3 b4 c5 d6 e7 f8 09 1a 2b
+\tKey material offset:\t8
+\tAF stripes:            \t4000
+Key Slot 1: ENABLED
+\tIterations:         \t1000
+\tSalt:               \t01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10
+\t                      \t01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10
+\tKey material offset:\t512
+\tAF stripes:            \t4000
+""" + "".join(f"Key Slot {n}: DISABLED\n" for n in range(2, 8)) + "rc 0\n"
+
+LUKS2_RAW = """== passphrase
+Key slot 0 unlocked.
+rc 0
+== keyfile
+Key slot 1 unlocked.
+rc 0
+== luksDump
+LUKS header information
+Version:       \t2
+UUID:          \te142fb5b-2c2a-4969-80dd-8ea729c1b683
+
+Data segments:
+  0: crypt
+\toffset: 16777216 [bytes]
+Keyslots:
+  0: luks2
+\tKey:        512 bits
+\tPBKDF:      argon2id
+\tTime cost:  4
+  1: luks2
+\tPBKDF:      pbkdf2
+\tIterations: 1000
+Tokens:
+Digests:
+  0: pbkdf2
+\tIterations: 99999
+rc 0
+"""
+
+
 class RehearsalRestoreRound(unittest.TestCase):
     """The restore round (TOOLS_DIR): its arguments, bs1-qemu.py's flags it
     needs, and its checks' helpers, run from the script's text on samples."""
@@ -1229,6 +1298,89 @@ class RehearsalRestoreRound(unittest.TestCase):
         # Only the boot stage counts: the same lines in another stage don't.
         moved = PLAN.replace("# ---- boot ----", "# ---- mount ----")
         self.assertNotEqual(run(moved).returncode, 0)
+
+    def luks_keys_text(self):
+        return re.search(r"^LUKS_KEYS='(.*?)'$", QTEXT, re.M | re.S).group(1)
+
+    def test_luks_summary_luks1(self):
+        r = self.bash(self.helpers("luks_summary") + "luks_summary", input=LUKS1_RAW)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "version 1\n"
+                         "slot 0: enabled iterations=2007843 opens=passphrase\n"
+                         "slot 1: enabled iterations=1000 opens=keyfile\n"
+                         + "".join(f"slot {n}: disabled iterations=- opens=-\n" for n in range(2, 8))
+                         + "passphrase: rc=0 slot=0\nkeyfile: rc=0 slot=1\n")
+        # Both keys in one slot; the passphrase refused.
+        both = LUKS1_RAW.replace("Key slot 1 unlocked.", "Key slot 0 unlocked.")
+        refused = LUKS1_RAW.replace("Key slot 0 unlocked.\nCommand successful.\nrc 0",
+                                    "No key available with this passphrase.\nrc 2")
+        out = self.bash(self.helpers("luks_summary") + "luks_summary", input=both).stdout
+        self.assertIn("slot 0: enabled iterations=2007843 opens=passphrase+keyfile\n", out)
+        self.assertIn("slot 1: enabled iterations=1000 opens=-\n", out)
+        out = self.bash(self.helpers("luks_summary") + "luks_summary", input=refused).stdout
+        self.assertIn("slot 0: enabled iterations=2007843 opens=-\n", out)
+        self.assertIn("passphrase: rc=2 slot=-\n", out)
+
+    def test_luks_summary_luks2_and_nothing(self):
+        r = self.bash(self.helpers("luks_summary") + "luks_summary", input=LUKS2_RAW)
+        self.assertEqual(r.stdout, "version 2\n"
+                         "slot 0: enabled iterations=- opens=passphrase\n"
+                         "slot 1: enabled iterations=1000 opens=keyfile\n"
+                         "passphrase: rc=0 slot=0\nkeyfile: rc=0 slot=1\n", "a digest's Iterations is no slot's")
+        r = self.bash(self.helpers("luks_summary") + "luks_summary", input="ssh: connect refused\n")
+        self.assertEqual(r.stdout, "version -\npassphrase: rc=- slot=-\nkeyfile: rc=- slot=-\n")
+
+    def test_luks_keys_is_plain_sh_passphrase_on_stdin(self):
+        code = self.luks_keys_text()
+        r = subprocess.run(["sh", "-n"], input=code, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(re.findall(r"--key-file=\S+", code), ["--key-file=-", "--key-file=/crypto_keyfile.bin"])
+        self.assertEqual(code.count("</dev/null"), 2, "only the passphrase's open reads stdin")
+        self.assertLess(code.index("--key-file=-"), code.index("luksDump"))
+        self.assertIn('luks_keys "$W/luks-source.txt" /dev/nvme0n1p2 source\n', QTEXT)
+        self.assertIn('luks_keys "$W/luks-restored.txt" "$dev" restored\n', QTEXT)
+        self.assertIn('raw=$(on root "d=\'$2\'; $LUKS_KEYS" <"$PASS" 2>&1 || true)', QTEXT)
+        # The source's, before bs1-adopt; the restored, after dev= is read.
+        self.assertLess(QTEXT.index('luks_keys "$W/luks-source.txt"'), QTEXT.index("adopt mocaccino\n"))
+        self.assertLess(QTEXT.index("dev=$(sed -n 's/^dev //p'"), QTEXT.index('luks_keys "$W/luks-restored.txt"'))
+
+    def test_luks_keys_writes_the_file(self):
+        """luks_keys with ssh replaced by a local sh and a fake cryptsetup:
+        the file's form, the passphrase only on stdin and in no file."""
+        pw = "abc123def456ghi789jkl012"
+        d = self.files(PASS=pw, dump=LUKS1_RAW.split("== luksDump\n")[1].rsplit("rc 0", 1)[0])
+        b = Path(d, "bin")
+        b.mkdir()
+        exe(b / "cryptsetup", f"""#!/bin/sh
+echo "$*" >>{d}/argv
+case "$*" in
+*luksDump*) cat {d}/dump ;;
+*--key-file=-*) if [ "$(cat)" = "$(cat {d}/PASS)" ]; then echo "Key slot 0 unlocked."; echo "Command successful."; exit 0; fi
+                echo "No key available with this passphrase."; exit 2 ;;
+*--key-file=/crypto_keyfile.bin*) echo "Key slot 1 unlocked."; echo "Command successful." ;;
+esac
+""")
+        body = (f'fails=()\nPASS={d}/PASS\nLUKS_KEYS=\'{self.luks_keys_text()}\'\n'
+                'on() { shift; sh -c "$1"; }\n'
+                + self.helpers("check", "luks_summary", "luks_keys")
+                + f'luks_keys {d}/luks-source.txt /dev/nvme0n1p2 source\necho "fails=${{#fails[@]}}"\n')
+        r = self.bash(body, env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("  ok    the passphrase is not in luks-source.txt\n", r.stdout)
+        self.assertIn("        slot 0: enabled iterations=2007843 opens=passphrase\n", r.stdout)
+        self.assertTrue(r.stdout.endswith("fails=0\n"), r.stdout)
+        text = Path(d, "luks-source.txt").read_text()
+        head, raw = text.split("\n\n", 1)
+        self.assertEqual(head.splitlines()[0], "# source: /dev/nvme0n1p2, cryptsetup luksDump and the slot each key opens"
+                         " (open --test-passphrase --verbose)")
+        self.assertEqual(head.splitlines()[1:4], ["version 1", "slot 0: enabled iterations=2007843 opens=passphrase",
+                                                  "slot 1: enabled iterations=1000 opens=keyfile"])
+        self.assertEqual(head.splitlines()[-2:], ["passphrase: rc=0 slot=0", "keyfile: rc=0 slot=1"])
+        self.assertTrue(raw.startswith("== passphrase\nKey slot 0 unlocked.\n"), raw)
+        self.assertIn("Key Slot 7: DISABLED\n", raw)
+        self.assertNotIn(pw, text)
+        self.assertNotIn(pw, Path(d, "argv").read_text())
+        self.assertIn("--key-file=- /dev/nvme0n1p2", Path(d, "argv").read_text())
 
 
 if __name__ == "__main__":

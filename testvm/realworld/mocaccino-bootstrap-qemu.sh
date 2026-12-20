@@ -52,7 +52,9 @@
 #              GRUB_DISTRIBUTOR 'Mocaccino Linux'; EFI/Mocaccino_Linux's GRUB
 #              and EFI/boot/bootx64.efi the same; no installer left; the user
 #              tester; sshd and avahi enabled.  Whether the initramfs asked
-#              too is written down (mocaccino-facts.txt), not checked.  Then
+#              too is written down (mocaccino-facts.txt), not checked, and
+#              the root container's key slots (luks-source.txt: luksDump,
+#              the slot the passphrase and the key file each open).  Then
 #              BackShot1's scripts staged on the drive as `backshot1 stage`
 #              does (bs1.conf: moctest, BKOMOCTEST, mybig512); bs1-adopt
 #              (sshd -T lets root in by key; the record family A, dracut, GRUB's reason;
@@ -102,7 +104,8 @@
 #              GRUB answered on the console and nothing typed on the
 #              keyboard: if root's SSH doesn't answer within 420 s of GRUB's
 #              "Slot N opened", the screen is dumped and the keyboard types,
-#              and whether the initramfs asked is written down (not checked).
+#              and whether the initramfs asked is written down (not checked),
+#              and the key slots as for the source (luks-restored.txt).
 #              Then: / on luks-<the source's UUID>, LUKS1, two key slots,
 #              the passphrase and /crypto_keyfile.bin each open it; /boot's
 #              initramfs-* the source's names, each remade (newer), with
@@ -253,6 +256,36 @@ plan_boot_in_order() {
         END {
             printf "luksAddKey %d, mocaccino-dracut %d, grub-install %d, cp %d, grub-mkconfig %d, efibootmgr %d%s\n", a, m, g, c, k, e, f ? ", --force" : ""
             exit !(a && a < m && m < g && g < c && c < k && k < e && !f)
+        }'
+}
+# The root container's key slots, for luks_keys (plain sh, $d the device):
+# which slot the passphrase opens (on stdin, never a command line), which
+# /crypto_keyfile.bin opens, then the whole luksDump (salts, no key
+# material).  Each part after a "== NAME" line, then "rc N".
+LUKS_KEYS='echo "== passphrase"; cryptsetup open --test-passphrase --verbose --key-file=- "$d" 2>&1; echo "rc $?"
+echo "== keyfile"; cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin "$d" </dev/null 2>&1; echo "rc $?"
+echo "== luksDump"; cryptsetup luksDump "$d" </dev/null 2>&1; echo "rc $?"'
+# luks_summary: LUKS_KEYS's output (stdin) as "version V", one "slot N:
+# enabled|disabled iterations=I|- opens=passphrase|keyfile|passphrase+keyfile|-"
+# per slot (LUKS1's eight; LUKS2's used ones), then "passphrase: rc=R
+# slot=N|-" and "keyfile: rc=R slot=N|-".
+luks_summary() {
+    awk '
+        function add(s, st) { if (!(s in state)) order[++n] = s; state[s] = st; it[s] = "-" }
+        /^== / { sec = $2; cur = ""; k2 = 0; next }
+        sec == "luksDump" && /^Version:/ { ver = $2 }
+        sec == "luksDump" && /^Keyslots:/ { k2 = 1; cur = ""; next }
+        sec == "luksDump" && /^[A-Za-z]/ && !/^Key Slot / { cur = ""; k2 = 0 }
+        sec == "luksDump" && /^Key Slot [0-9]+: / { s = $3; sub(/:$/, "", s); add(s, tolower($4)); cur = s; next }
+        sec == "luksDump" && k2 && /^  [0-9]+: / { s = $1; sub(/:$/, "", s); add(s, "enabled"); cur = s; next }
+        sec == "luksDump" && cur != "" && $1 == "Iterations:" { it[cur] = $2 }
+        (sec == "passphrase" || sec == "keyfile") && /^Key slot [0-9]+ unlocked/ { slot[sec] = $3; op[$3] = (op[$3] == "" ? "" : op[$3] "+") sec }
+        (sec == "passphrase" || sec == "keyfile") && /^rc [0-9]+$/ { rc[sec] = $2 }
+        END {
+            print "version " (ver == "" ? "-" : ver)
+            for (i = 1; i <= n; i++) { s = order[i]; printf "slot %s: %s iterations=%s opens=%s\n", s, state[s], it[s], (op[s] == "" ? "-" : op[s]) }
+            printf "passphrase: rc=%s slot=%s\n", (("passphrase" in rc) ? rc["passphrase"] : "-"), (("passphrase" in slot) ? slot["passphrase"] : "-")
+            printf "keyfile: rc=%s slot=%s\n", (("keyfile" in rc) ? rc["keyfile"] : "-"), (("keyfile" in slot) ? slot["keyfile"] : "-")
         }'
 }
 
@@ -438,6 +471,21 @@ no_leak() {
     [[ -z $out ]] || echo "        in: $out"
     [[ -z $out ]]
 }
+# luks_keys FILE DEV WHAT: DEV's key slots written down in FILE, not checked
+# (an OLD and a NEW round's slots may differ): a "# WHAT: ..." line,
+# luks_summary's block, a blank line, then LUKS_KEYS's output as it came.
+# The passphrase goes on ssh's stdin; only that it is not in FILE is checked.
+luks_keys() {
+    local raw sum lines
+    raw=$(on root "d='$2'; $LUKS_KEYS" <"$PASS" 2>&1 || true)
+    sum=$(luks_summary <<<"$raw")
+    printf '# %s: %s, cryptsetup luksDump and the slot each key opens (open --test-passphrase --verbose)\n%s\n\n%s\n' \
+        "$3" "$2" "$sum" "$raw" >"$1"
+    echo "  $3's LUKS key slots (written down, not checked; $(basename "$1")):"
+    mapfile -t lines <<<"$sum"
+    printf '        %s\n' "${lines[@]}"
+    check "the passphrase is not in $(basename "$1")" sh -c "! grep -qaF -f '$PASS' '$1'"
+}
 # unpass: the passphrase out of the console logs (console-boot.py doesn't
 # echo it, but a stray echo would put it there).
 # The passphrase is read from its file, never put on a command line.
@@ -567,6 +615,7 @@ if ((${#fails[@]} == 0)); then
                  find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub; grep -E "^\s*(menuentry|submenu|cryptomount) " /boot/grub/grub.cfg;
                  cat /proc/cmdline; lsinitrd -m /boot/initramfs-*-mocaccino | tail -n 40; id tester' >"$W/mocaccino-facts-2.txt" 2>&1 || true
         cat "$W/mocaccino-facts-2.txt" >>"$W/mocaccino-facts.txt"
+        luks_keys "$W/luks-source.txt" /dev/nvme0n1p2 source
         check "os-release says MocaccinoOS" grep -qx 'ID=mocaccinoos' "$W/mocaccino-facts.txt"
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "sshd and avahi are enabled" on root 'systemctl is-enabled -q sshd.service && systemctl is-enabled -q avahi-daemon.service'
@@ -721,6 +770,7 @@ if [[ -n $TOOLS && ${bs1_rc:-1} == 0 ]]; then
                  for i in /boot/initramfs-*; do echo "== $i"; lsinitrd -m "$i" | tail -n 30; done; ls -la --time-style=full-iso /etc/dracut.conf.d;
                  journalctl -b -o cat | grep -iE "passphrase|cryptsetup|crypto_keyfile|crypt" | head -n 20' >>"$W/restored-check-facts.txt" 2>&1 || true
         dev=$(sed -n 's/^dev //p' "$W/restored-check-facts.txt")
+        luks_keys "$W/luks-restored.txt" "$dev" restored
         check "/ is on luks-$uuid, the source's UUID, with rd.luks.uuid=$uuid on the command line" \
             sh -c "test -n '$uuid' && grep -qx 'uuid $uuid' '$W/restored-check-facts.txt' && grep -qw 'rd.luks.uuid=$uuid' '$W/restored-check-facts.txt'"
         check "luksDump: LUKS1, two key slots enabled (the passphrase's and the key file's)" \

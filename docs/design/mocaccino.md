@@ -448,6 +448,18 @@ in `restored-check-facts.txt` and the log. It is recorded, not checked
   --bootloader-id=Mocaccino_Linux`, the fallback's `cp`, `grub-mkconfig`,
   and efibootmgr's `Mocaccino_Linux` entry. No command has `--force`.
 
+The key slots are written down, not checked, so that an old round and a
+new one can be compared (`diff` the summary blocks): `luks-source.txt`
+(the mocaccino boot, before bs1-adopt; family A changes no key slot) and
+`luks-restored.txt` (restored-check), in WORK_DIR. Each has a `#` line,
+then `version V`, one `slot N: enabled|disabled iterations=I|-
+opens=passphrase|keyfile|passphrase+keyfile|-` line per slot, and
+`passphrase: rc=R slot=N|-`, `keyfile: rc=R slot=N|-`. After a blank
+line comes the raw output: `cryptsetup open --test-passphrase --verbose`
+for the passphrase (`--key-file=-`, on ssh's stdin) and for
+`/crypto_keyfile.bin`, then the whole `luksDump` (salts, no key
+material). The passphrase must not be in either file (checked).
+
 This covers the plan, keyslot, initramfs and boot items of "What HoltTest
 and the judge comparison must show", on a real MocaccinoOS install. It
 replaces neither the fsmeta/judge comparison on the other guests nor the

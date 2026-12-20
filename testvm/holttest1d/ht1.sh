@@ -4780,11 +4780,25 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
 : > "$R/report.txt"
 say "HoltTest1 $G, run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ht_manifest "$RESCUER_IMG" "$BIN/bcachefs" "$BIN"/*.deb "$S/bko-holt"
+# t2-only: rescue
+# (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
+rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
+# t2-only-end
 # Each phase needs the one before it: stop at the first that fails.
 for p in "${PHASES[@]}"; do
     ht_phase_start "$p"; "phase_$p"; [[ $VARIANT != bs2 ]] || bs2_phase_after "$p"; ht_phase_end "$p"
     [[ $fails == 0 ]] || { say "stopped after $p"; break; }
 done
+# t2-only: rescue
+# A shell error in a phase (bash's "bad substitution", say) ends the whole loop above, and
+# the script goes on from here with no FAIL said: a PASS (as ht1-bsd.sh's rt14u run had it).
+# With no FAIL, every phase asked for has its phases.tsv row.
+if [[ -n $RESCUE && $fails == 0 ]]; then
+    ran=$(($(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .) - rows0))
+    ((ran == ${#PHASES[@]})) ||
+        harness "the run ended after $ran of its ${#PHASES[@]} phases (${PHASES[*]}), with no FAIL said: a shell error in the ${PHASES[ran]:-next} phase (the run's log)"
+fi
+# t2-only-end
 # t2-only: json
 [[ -z $JSON_RUN ]] || json_done
 # t2-only-end

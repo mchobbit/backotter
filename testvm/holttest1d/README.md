@@ -1613,7 +1613,8 @@ are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
   must draw whole.  `logs/rescue/` has the transcript, the profile and
   `result.json`.
 - Then `load --only status` must say partition, format and close done and
-  nothing next, and the decoy must keep its filesystem.
+  nothing next (on the BSDs format's datasets of a pool close exported, which
+  status can't see, are a note), and the decoy must keep its filesystem.
 
 No refusals, dry run or stage-by-stage load: bko-rescue's one `load
 --through close` is the rebuild.  It writes no Test2 ledger row (no cell is
@@ -1637,12 +1638,19 @@ verify.  The ok line names the bko-rescue it drove (its version, which has
 no commit, its sha256's head, the pin's or `HT_RESCUE_BIN`'s): a PASS
 without `HT_RESCUE_BIN` tests the pin's bko-rescue, not this copy's.  Every
 file put on the image (launcher, bko-rescue, bko-store) is checked by its
-sha256 before it is renamed into place.  On FreeBSD the harness loads zfs.ko
-before bko-rescue when the image hasn't (its version lines would land on
-the screen): the ok line carries that as a known finding.
-`HT_RESCUE_BIN=FILE`
-(ht1.sh only) puts FILE on the image as its bko-rescue, for one newer than
-the pin's.  It needs the pin and the RAM disk, as `+img` does, and mtools
+sha256 before it is renamed into place.  On FreeBSD and NetBSD the harness
+loads the zfs module before bko-rescue when the image hasn't (bko-holt's
+plan loads it, a source without ZFS too, and its version line would land on
+the screen): the ok line carries that as a known finding.  A run whose
+phases didn't all run (a shell error in one ends the phase loop) is a
+harness FAIL, not a PASS.
+`HT_RESCUE_BIN=FILE` puts FILE on the image as its bko-rescue, for one newer
+than the pin's (ht1.sh with this copy's bko-store beside it; ht1-bsd.sh onto
+the root with the launcher, before the reboot).  On the BSDs
+`HT_RESCUE_HOLT=FILE` puts FILE there as the image's bko-holt too, the one
+bko-rescue's plan and load run (source, backup and verify keep the pin's):
+build both natively with `build-holt.sh` (`HOLT_CRATE=rescue` for
+bko-rescue) into a directory of the run's own.  It needs the pin and the RAM disk, as `+img` does, and mtools
 and qemu-io on the host:
 
     cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \

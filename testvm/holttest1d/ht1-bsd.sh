@@ -76,11 +76,17 @@ ESPFMT=""
 # console's service (which would take the run's sshd with it) and Haiku's paths differ, not
 # built yet; nor GELI or softraid sources (bko-rescue asks for their passphrases).  Its
 # directory is GUEST-rescue (GUEST-rescue-full), and it writes no Test2 ledger row.
+# HT_RESCUE_BIN=FILE puts FILE on the image as its bko-rescue (as ht1.sh's), and
+# HT_RESCUE_HOLT=FILE puts FILE there as the image's bko-holt (the one bko-rescue runs: its
+# plan and its load), for builds newer than the pin's; both go onto the root with the
+# launcher, before the reboot.  Source, backup and verify keep the pin's bko-holt.
 RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
 if [[ $VARIANT == rescue ]]; then
     RESCUE_UI=${HT_RESCUE_UI:-plain}
     [[ $RESCUE_UI == plain || $RESCUE_UI == full ]] || { echo "HT_RESCUE_UI: plain or full, not $RESCUE_UI" >&2; exit 2; }
-    [[ -z ${HT_RESCUE_BIN:-} ]] || { echo "ht1-bsd: HT_RESCUE_BIN is ht1.sh's (Linux) only" >&2; exit 2; }
+    for v in HT_RESCUE_BIN HT_RESCUE_HOLT; do
+        [[ -z ${!v:-} || ( -f ${!v} && -x ${!v} ) ]] || { echo "ht1-bsd: $v: no executable ${!v}" >&2; exit 2; }
+    done
     for f in "$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py" \
              "$(dirname "$T")/stick/bsd/console"; do
         [[ -r $f ]] || { echo "ht1-bsd: HT_VARIANT=rescue: no $f in this copy" >&2; exit 2; }
@@ -1708,18 +1714,35 @@ rescue_rebuild() {
     # label on NetBSD's image, rt14k, where tr's words do, rt14m.)
     local words="tr -cs 'A-Za-z0-9' '\\n'"
     isdecoy=${isdecoy//strings/$words}
-    local sums="for f in /usr/local/bin/bko-rescue $con; do echo \"\$f \$( (sha256 -q \$f || cksum -a sha256 \$f | awk '{ print \$NF }') 2>/dev/null)\"; done"
-    sshk "$rkey" "echo \"image: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; $sums" > "$R/logs/rescue-image.txt" 2>&1
-    # (sshk's stdin is its script: the file goes by put.)
-    { sshk "$rkey" "mount -uw /" && put "$rkey" "$(dirname "$T")/stick/bsd/console" "$con.rt14" &&
-        sshk "$rkey" "h=\$( (sha256 -q $con.rt14 || cksum -a sha256 $con.rt14 | awk '{ print \$NF }') 2>/dev/null); [ \"\$h\" = $(sha256sum < "$(dirname "$T")/stick/bsd/console" | cut -d' ' -f1) ] || { echo \"$con.rt14: sha256 \$h\"; exit 1; }; mv -f $con.rt14 $con && sync"; } >> "$R/logs/rescuer-setup.log" 2>&1 ||
+    local sums="for f in /usr/local/bin/bko-rescue $con $RHOLT; do echo \"\$f \$( (sha256 -q \$f || cksum -a sha256 \$f | awk '{ print \$NF }') 2>/dev/null)\"; done"
+    sshk "$rkey" "echo \"image: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; echo \"holt: \$($RHOLT --version 2>&1)\"; $sums" > "$R/logs/rescue-image.txt" 2>&1
+    # bput FILE PATH MODE: FILE onto the image's root at PATH by PATH.rt14, renamed over it
+    # once its sha256 is FILE's.  (sshk's stdin is its script: the file goes by put.)
+    bput() {
+        put "$rkey" "$1" "$2.rt14" &&
+            sshk "$rkey" "h=\$( (sha256 -q $2.rt14 || cksum -a sha256 $2.rt14 | awk '{ print \$NF }') 2>/dev/null); [ \"\$h\" = $(sha256sum < "$1" | cut -d' ' -f1) ] || { echo \"$2.rt14: sha256 \$h\"; exit 1; }; chmod $3 $2.rt14 && mv -f $2.rt14 $2 && sync"
+    }
+    { sshk "$rkey" "mount -uw /" && bput "$(dirname "$T")/stick/bsd/console" "$con" 755; } >> "$R/logs/rescuer-setup.log" 2>&1 ||
         { harness "rescue image: this copy's launcher couldn't be put in place of its console (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
-    sshk "$rkey" "echo \"now: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; $sums" >> "$R/logs/rescue-image.txt" 2>&1
-    say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console, the image rebooted into it"
+    if [[ -n ${HT_RESCUE_BIN:-} ]]; then
+        bput "$HT_RESCUE_BIN" /usr/local/bin/bko-rescue 755 >> "$R/logs/rescuer-setup.log" 2>&1 ||
+            { harness "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    fi
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then
+        bput "$HT_RESCUE_HOLT" "$RHOLT" 755 >> "$R/logs/rescuer-setup.log" 2>&1 ||
+            { harness "rescue image: HT_RESCUE_HOLT's bko-holt couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    fi
+    sshk "$rkey" "echo \"now: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; echo \"holt now: \$($RHOLT --version 2>&1)\"; $sums" >> "$R/logs/rescue-image.txt" 2>&1
+    # (Not in ${V:+...}: an apostrophe there opens a quote, "bad substitution", rt14u.)
+    local put_note=""
+    [[ -z ${HT_RESCUE_BIN:-} ]] || put_note+=", HT_RESCUE_BIN's bko-rescue ($HT_RESCUE_BIN)"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || put_note+=", HT_RESCUE_HOLT's bko-holt ($HT_RESCUE_HOLT: $(sed -n 's/^holt now: //p' "$R/logs/rescue-image.txt" | head -n 1))"
+    say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console$put_note, the image rebooted into it"
     # (The bko-rescue the run drove, in the ok line: its version (no commit in it), its
-    # sha256's head, the pin's.)
+    # sha256's head, the pin's unless HT_RESCUE_BIN's; and HT_RESCUE_HOLT's bko-holt.)
     local ver
-    ver="$(sed -n 's/^now: //p' "$R/logs/rescue-image.txt" | head -n 1), sha256 $(awk '$1 == "/usr/local/bin/bko-rescue" { h = substr($2, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), the pin's"
+    ver="$(sed -n 's/^now: //p' "$R/logs/rescue-image.txt" | head -n 1), sha256 $(awk '$1 == "/usr/local/bin/bko-rescue" { h = substr($2, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), $( [[ -n ${HT_RESCUE_BIN:-} ]] && echo "HT_RESCUE_BIN's" || echo "the pin's")"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || ver+="; bko-holt sha256 $(awk -v f="$RHOLT" '$1 == f { h = substr($2, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), HT_RESCUE_HOLT's"
     # (The same QEMU: its console still goes to rescuer-serial.log, through img-boot.py.)
     TMO=20 sshk "$rkey" "sync; reboot" >/dev/null 2>&1
     sleep 20
@@ -1728,21 +1751,27 @@ rescue_rebuild() {
     rescuer_ready $((n + 2 + IMG)) || { harness "the rescue image's reboot (its disks: $RR_WHY)"; vm_down "$rkey"; return; }
     img_setup || { harness "the rescue image's reboot (the repository's disk: $(tail -n 1 "$R/logs/rescuer-img-setup.log"))"; vm_down "$rkey"; return; }
     put "$rkey" "$R/dumps/src.json" $RH/layout.json
-    # FreeBSD: zfs.ko, when bko-holt's plan first loads it, prints its version lines on the
-    # kernel's console, the serial line, over bko-rescue's screen (bko-rescue's repaint mends
-    # it a minute later; the driver's interpreter calls it a fault).  Loaded before, as an
-    # image that preloads it would be: a finding of RT14's for the image, not bko-rescue's.
-    # When the image hasn't loaded it itself, the result's ok line carries that as a known
-    # finding (zfs_known), so a PASS doesn't hide what the image's console would show.
-    local zfs_known=""
-    if [[ $PLAT == freebsd ]]; then
+    # FreeBSD and NetBSD: the zfs module, when bko-holt's plan first loads it (its zpool and
+    # zfs calls, a source with no pool too), prints its version line on the kernel's console,
+    # the serial line, over bko-rescue's screen (bko-rescue's repaint mends it a minute later;
+    # the driver's interpreter calls it a fault: NetBSD's "ZFS filesystem version: 5" in the
+    # screen's last cell, rt14w).  Loaded before, as an image that preloads it would be: a
+    # finding of RT14's for the image, not bko-rescue's.  When the image hasn't loaded it
+    # itself, the result's ok line carries that as a known finding (zfs_known), so a PASS
+    # doesn't hide what the image's console would show.
+    local zfs_known="" zload=""
+    case $PLAT in
+        freebsd) zload="if kldstat -q -m zfs; then echo zfs-preloaded; elif kldload zfs; then echo zfs-loaded-here; fi" ;;
+        netbsd)  zload="if modstat | awk '\$1 == \"zfs\" { f = 1 } END { exit !f }'; then echo zfs-preloaded; elif modload zfs; then echo zfs-loaded-here; fi" ;;
+    esac
+    if [[ -n $zload ]]; then
         local zk
-        zk=$(sshk "$rkey" "if kldstat -q -m zfs; then echo zfs-preloaded; elif kldload zfs; then echo zfs-loaded-here; fi" 2>>"$R/logs/rescuer-setup.log")
+        zk=$(sshk "$rkey" "$zload" 2>>"$R/logs/rescuer-setup.log")
         case $zk in
-            *zfs-loaded-here*) zfs_known="; known finding: the image doesn't preload zfs.ko, loaded here before bko-rescue (on the image its version lines land on the serial console's screen)"
-                say "note: zfs.ko loaded before bko-rescue: the image doesn't preload it (its version lines would land on the serial console's screen)" ;;
-            *zfs-preloaded*) say "note: zfs.ko was loaded already (the image preloads it)" ;;
-            *) say "note: zfs.ko couldn't be loaded before bko-rescue (logs/rescuer-setup.log)" ;;
+            *zfs-loaded-here*) zfs_known="; known finding: the image doesn't preload the zfs module, loaded here before bko-rescue (on the image its version lines land on the serial console's screen)"
+                say "note: the zfs module loaded before bko-rescue: the image doesn't preload it (its version lines would land on the serial console's screen)" ;;
+            *zfs-preloaded*) say "note: the zfs module was loaded already (the image preloads it)" ;;
+            *) say "note: the zfs module couldn't be loaded before bko-rescue (logs/rescuer-setup.log)" ;;
         esac
     fi
     for ((i = 0; i < n; i++)); do pairs+=("${srcn[i]}=${RN[i + 1]}"); smap+=(--map "${srcn[i]}=${RN[i + 1]}"); done
@@ -1769,11 +1798,27 @@ rescue_rebuild() {
     fi
     if ((rc == 0)); then
         if ht_status_read "$R/logs/rebuild-status-after-rescue.txt" sshk "$rkey" "$RHOLT load $RH/layout.json ${smap[*]} --only status"; then
-            local st
+            local st sf=$R/logs/rebuild-status-after-rescue.txt
             for st in partition format close; do
-                grep -q "^$st  *done" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep "^$st " "$R/logs/rebuild-status-after-rescue.txt")"
+                grep -q "^$st  *done" "$sf" && continue
+                # Close exports the ZFS pools, and status can't see an exported pool's
+                # datasets: format's row says "not made yet" for them, assemble's "missing:
+                # pool P" (rt14x's freebsd15, its root pool zroot).  So only a dataset of a pool
+                # that assemble finds is held to it there.
+                if [[ $st == format ]] && python3 -c '
+import re, sys
+t = open(sys.argv[1]).read()
+a = re.search(r"^assemble .*\(missing: (.*)\)\s*$", t, re.M)
+f = re.search(r"^format .*\(not made yet: (.*)\)\s*$", t, re.M)
+pools = [w[5:] for w in (a.group(1).split(", ") if a else []) if w.startswith("pool ")]
+names = f.group(1).split(", ") if f else []
+sys.exit(not (pools and names and all(n.split("/")[0] in pools for n in names)))' "$sf"; then
+                    say "note: status after bko-rescue's restore: format's row can't see the exported pools' datasets ($(grep '^assemble ' "$sf" | sed 's/.*(missing: //; s/)[[:space:]]*$//'), exported by close)"
+                    continue
+                fi
+                bad "status after bko-rescue's restore: $(grep "^$st " "$sf")"
             done
-            grep -q "^next: nothing" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep '^next' "$R/logs/rebuild-status-after-rescue.txt")"
+            grep -q "^next: nothing" "$sf" || bad "status after bko-rescue's restore: $(grep '^next' "$sf")"
         else
             harness "the load status after bko-rescue's restore couldn't be read (logs/rebuild-status-after-rescue.txt)"
         fi
@@ -2336,7 +2381,21 @@ say "HoltTest1 $G ($PLAT), run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 be_sh=(); [[ $PLAT != illumos ]] || be_sh=("$HERE/ht1-illumos-be.sh")
 if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" "$HERE/img-boot.d/$PLAT.json" "$T/../stick/boot-test.py" "${be_sh[@]}"
 else ht_manifest "$rimg" "${be_sh[@]}"; fi
+# t2-only: rescue
+# (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
+rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
+# t2-only-end
 for p in "${PHASES[@]}"; do ht_phase_start "$p"; "phase_$p"; ht_phase_end "$p"; done
+# t2-only: rescue
+# A shell error in a phase (bash's "bad substitution", say) ends the whole loop above, and
+# the script goes on from here: with no FAIL said, that was a PASS (rt14u's first freebsd15
+# run: no rebuild, no verify, RESULT: PASS).  Every phase asked for has its phases.tsv row.
+if [[ -n $RESCUE ]]; then
+    ran=$(($(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .) - rows0))
+    ((ran == ${#PHASES[@]})) ||
+        harness "the run ended after $ran of its ${#PHASES[@]} phases (${PHASES[*]}), with no FAIL said: a shell error in the ${PHASES[ran]:-next} phase (the run's log)"
+fi
+# t2-only-end
 # t2-only: json
 [[ -z $JSON_RUN ]] || json_done
 # t2-only-end

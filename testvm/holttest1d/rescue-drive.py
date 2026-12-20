@@ -301,8 +301,13 @@ class Flow:
         if i != 0:
             raise Stop("the password wasn't taken: %s" % d.screen.text())
         self.step("snapshot")
-        if not re.search(r"\(\*\) .*newest", d.screen.text()):
-            raise Stop("Which backup? doesn't have the newest chosen")
+        # The title comes in the redraw's first reads and the list after it (at 115200 baud
+        # rt14v's netbsd11 and openbsd8 had the title over the last screen's "Reading
+        # backups"): the list is waited for, not read at the title.
+        try:
+            wait_any(d, [re.compile(r"\(\*\) .*newest")], 30)
+        except Stop:
+            raise Stop("Which backup? doesn't have the newest chosen: %s" % d.screen.text())
         d.keys("Enter")
         i = wait_any(d, ["Where each disk goes", "Problem:"], 900)
         if i != 0:
@@ -330,8 +335,10 @@ class Flow:
 
     def disks_full(self):
         d = self.d
-        # (Every old disk's row drawn, the last one's too, before they're read.)
+        # (Every old disk's row drawn, the last one's too, and the redraw read to its end, the
+        # rows' targets under them too, before they're read.)
         d.wait("Old disk %d: " % len(self.map), secs=60)
+        d.quiet(0.5, 5)
         order = by_row(d.screen.text(), self.map)
         self.log("disks: %s" % ", ".join("old disk %d %s -> %s" % o for o in order))
         for k, src, tgt in order:
@@ -362,12 +369,15 @@ class Flow:
             if i == 1:
                 d.keys("Enter")
                 d.wait("Where each disk goes", secs=120)
+            d.quiet(0.5, 5)
         self.step("disks")
         self.focus_to(lambda f: f[0].strip("<> ") == "OK", keys=("Tab",), most=8, what="OK")
         d.keys("Enter")
 
     def review_full(self):
         d = self.d
+        # (Its title first: the rows under it are read once the redraw has ended.)
+        d.quiet(0.5, 5)
         self.step("review")
         rows = [r for r in d.screen.text().split("\n") if "no serial: type " in r]
         typed = [re.sub(r"[│|]", "", r.split("no serial: type ", 1)[1]).strip() for r in rows]
@@ -462,8 +472,11 @@ class Flow:
         self.step("disks")
         m = d.mark()
         d.type("o", line=True)
+        # (Review's "a) Advanced" only where a reformat is possible (review.rs): not on the
+        # BSDs, rt14v, where the choice is "Choose [r, c, b]: ".)
+        review = re.compile(r"Choose \[r, c(?:, a)?, b\]: ")
         while True:
-            i = wait_any(d, ["Passphrase: ", "or b to go back: ", "Choose [r, c, a, b]: ", "Problem:"], 600, since=m)
+            i = wait_any(d, ["Passphrase: ", "or b to go back: ", review, "Problem:"], 600, since=m)
             text = d.text[m:].decode(errors="replace").replace("\r", "")
             if i == 0:
                 self.step("passphrase")

@@ -4,7 +4,11 @@ After=local-fs.target network.target
 # The consoles (and so bko-rescue) start only once the copy of the stick's
 # settings in RAM is made (docs/design/rescue-ram.md, L3).
 # ttyAMA0: the arm64 image's serial console (make-img.sh).
-Before=getty@tty1.service serial-getty@ttyS0.service serial-getty@ttyAMA0.service
+# plymouth-quit.service: on a splash boot the splash stays up while the copy
+# runs, rather than a dark text VT (docs/design/plymouth.md, "Hand-off to the
+# console on tty1"); on a boot without "splash" that unit is skipped, and the
+# order is harmless.  backotter-splash-guard.timer allows for the 180 s below.
+Before=getty@tty1.service serial-getty@ttyS0.service serial-getty@ttyAMA0.service plymouth-quit.service
 ConditionPathIsMountPoint=/cdrom
 
 [Service]

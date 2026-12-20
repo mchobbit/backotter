@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """BackOtter's placeholder boot artwork (docs/design/plymouth.md, "The look", OQ1, OQ2).
 
-Usage: make-art.py            write stick/art/logo.svg, stick/art/watermark.png and the
-                              GRUB theme's PNGs in stick/grub/themes/bko/
+Usage: make-art.py            write stick/art/logo.svg, stick/art/watermark.png, the
+                              GRUB theme's PNGs in stick/grub/themes/bko/ and the
+                              plymouth theme's watermark in stick/layer/
        make-art.py --check    regenerate into a temp dir and compare byte for byte with
                               the committed files (exit 1 and name them if any differ)
 
@@ -17,7 +18,9 @@ The files:
   stick/art/logo.svg                      the logo, 480x120: a plain otter mark and the
                                           wordmark "BackOtter" as outlines
   stick/art/watermark.png                 the logo as a 480x120 RGBA PNG: the splash's
-                                          watermark (PL4 puts a copy in the plymouth theme)
+                                          watermark
+  stick/layer/usr/share/plymouth/themes/bko/watermark.png  the same bytes, in the
+                                          plymouth theme (the layer's copy, an image input)
   stick/grub/themes/bko/logo.png          the same bytes, for GRUB's theme
   stick/grub/themes/bko/select_{w,c,e}.png  the selected item's bar, 8x32 each: a left
                                           cap, the middle, a right cap (no n/s/corner
@@ -282,6 +285,7 @@ def outputs():
     return {
         "art/logo.svg": svg_text(480, 120, items).encode(),
         "art/watermark.png": wm,
+        "layer/usr/share/plymouth/themes/bko/watermark.png": wm,
         "grub/themes/bko/logo.png": wm,
         "grub/themes/bko/select_w.png": bar_piece("w"),
         "grub/themes/bko/select_c.png": bar_piece("c"),

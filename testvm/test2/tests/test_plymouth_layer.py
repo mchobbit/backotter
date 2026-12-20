@@ -1,0 +1,365 @@
+"""The boot splash's part of the BackOtter layer (docs/design/plymouth.md, PL4): the theme
+bko (stick/layer's bko.plymouth and watermark.png, and build-backotter-layer.sh's
+plymouth_theme, which copies the base's spinner PNGs in), the splash guard (its timer,
+service and script), and key-access's order before plymouth-quit.service.
+
+plymouth_theme runs alone in bash on a fake root that has the file set of Ubuntu 26.10's
+plymouth-theme-spinner 24.004.60+git20250831.4a3c171d-0ubuntu10.1 (dpkg-deb -c, 2026-12-20:
+36 animation and 60 throbber frames, lock, entry, bullet, capslock, keyboard,
+keymap-render, bgrt-fallback, a watermark.png that links to Ubuntu's logo, no
+emblem-warning.png), with install(1) made to drop -o and -g.  The splash guard runs on
+Linux only (it reads /proc/PID/comm), against a fake plymouthd (a copy of sleep(1)) and a
+fake plymouth client, with its pid file moved to the test's own directory.  Runs with
+bash 3.2 too."""
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+REPO = TESTS.parent.parent.parent
+STICK = REPO / "stick"
+LAYER = STICK / "layer"
+BUILD = STICK / "build-backotter-layer.sh"
+THEME = LAYER / "usr" / "share" / "plymouth" / "themes" / "bko"
+UNITS = LAYER / "etc" / "systemd" / "system"
+TIMER = UNITS / "backotter-splash-guard.timer"
+SERVICE = UNITS / "backotter-splash-guard.service"
+KEY_ACCESS = UNITS / "backotter-key-access.service"
+GUARD = LAYER / "usr" / "lib" / "backotter" / "splash-guard"
+BASH = shutil.which("bash")
+SH = shutil.which("sh")
+SPINNER_PNGS = (["animation-%04d.png" % i for i in range(1, 37)]
+                + ["throbber-%04d.png" % i for i in range(1, 61)]
+                + ["bgrt-fallback.png", "bullet.png", "capslock.png", "entry.png", "keyboard.png",
+                   "keymap-render.png", "lock.png"])
+PNG = b"\x89PNG\r\n\x1a\n"
+
+
+def function(text, name):
+    m = re.search(rf"^{name}\(\) \{{.*?^\}}\n", text, re.M | re.S)
+    assert m, f"no {name}()"
+    return m.group(0)
+
+
+def assignment(text, name):
+    m = re.search(rf"^{name}=.*\n", text, re.M)
+    assert m, f"no {name}="
+    return m.group(0)
+
+
+def ini(path):
+    """{section: {key: value}} of a systemd unit or plymouth theme (last value wins)."""
+    out, sec = {}, None
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            sec = line.strip("[]")
+            out.setdefault(sec, {})
+            continue
+        k, _, v = line.partition("=")
+        out[sec][k] = v
+    return out
+
+
+class Theme(unittest.TestCase):
+    def test_the_theme_file_has_the_look(self):
+        t = ini(THEME / "bko.plymouth")
+        self.assertEqual(t["Plymouth Theme"]["ModuleName"], "two-step")
+        s = t["two-step"]
+        self.assertEqual(s["ImageDir"], "/usr/share/plymouth/themes/bko")
+        self.assertEqual((s["BackgroundStartColor"], s["BackgroundEndColor"]), ("0x1F2937", "0x1F2937"))
+        self.assertEqual((s["ProgressBarForegroundColor"], s["ProgressBarBackgroundColor"]),
+                         ("0x2563EB", "0x374151"))
+        self.assertTrue(s["TitleFont"].startswith("Ubuntu Light "))
+        self.assertTrue(s["MonospaceFont"].startswith("Ubuntu Mono "))
+        self.assertTrue(s["Font"].startswith("Ubuntu "))
+        self.assertEqual(s["WatermarkVerticalAlignment"], ".40")
+        self.assertEqual(s["VerticalAlignment"], ".7")
+        # Design change 8: the bar clear of the title (and its percentage line under it).
+        self.assertEqual(s["ProgressBarVerticalAlignment"], ".66")
+        self.assertLess(float(s["ProgressBarVerticalAlignment"]), float(s["TitleVerticalAlignment"]))
+        self.assertEqual(s["MessageBelowAnimation"], "true")
+        for mode in ("boot-up", "shutdown", "reboot", "system-upgrade"):
+            self.assertEqual(t[mode]["UseEndAnimation"], "false", mode)
+        self.assertEqual(t["boot-up"]["SubTitle"], "Esc: boot messages")
+        self.assertNotIn("UseProgressBar", t["boot-up"])
+        u = t["system-upgrade"]
+        self.assertEqual((u["Title"], u["SubTitle"]), ("Run from RAM", "Copying BackOtter into memory"))
+        self.assertEqual((u["UseProgressBar"], u["ProgressBarShowPercentComplete"], u["SuppressMessages"]),
+                         ("true", "true", "false"))
+        self.assertEqual((t["shutdown"]["Title"], t["reboot"]["Title"]), ("Shutting down", "Restarting"))
+        # No colour key for the labels exists in two-step, so none is written; nor the
+        # firmware background.
+        self.assertNotIn("UseFirmwareBackground", s)
+
+    def test_the_layer_has_only_its_own_two_files_in_the_theme(self):
+        self.assertEqual(sorted(p.name for p in THEME.iterdir()), ["bko.plymouth", "watermark.png"])
+        self.assertFalse((THEME / "emblem-warning.png").exists())
+
+    def test_the_watermark_is_the_art_one(self):
+        self.assertEqual((THEME / "watermark.png").read_bytes(), (STICK / "art" / "watermark.png").read_bytes())
+        self.assertIn('"layer/usr/share/plymouth/themes/bko/watermark.png": wm,',
+                      (STICK / "art" / "make-art.py").read_text())
+
+
+@unittest.skipUnless(BASH, "no bash")
+class CopyPngs(unittest.TestCase):
+    """build-backotter-layer.sh's plymouth_theme on a fake root."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="t2-pl4-theme-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.root = self.t / "root"
+        self.src = self.root / "usr/share/plymouth/themes/spinner"
+        self.dst = self.root / "usr/share/plymouth/themes/bko"
+        self.src.mkdir(parents=True)
+        self.dst.mkdir(parents=True)
+        for n in SPINNER_PNGS:
+            (self.src / n).write_bytes(PNG + n.encode())
+        (self.src / "spinner.plymouth").write_text("[Plymouth Theme]\n")
+        (self.src / "throbber.svg").write_text("<svg/>\n")
+        pix = self.root / "usr/share/pixmaps"
+        pix.mkdir(parents=True)
+        (pix / "ubuntu-logo-text-dark.png").write_bytes(PNG + b"ubuntu")
+        os.symlink("../../../pixmaps/ubuntu-logo-text-dark.png", self.src / "watermark.png")
+        for n in ("bko.plymouth", "watermark.png"):
+            shutil.copyfile(THEME / n, self.dst / n)
+        text = BUILD.read_text()
+        self.script = (
+            'set -euo pipefail\n'
+            'die() { echo "build-backotter-layer: $*" >&2; exit 1; }\n'
+            'log() { echo "$*"; }\n'
+            # install(1) as the build runs it, less the owner (the test isn't root).
+            'install() { local a=(); while (($#)); do case $1 in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done;'
+            ' command install "${a[@]}"; }\n'
+            + assignment(text, "SPINNER_THEME") + assignment(text, "BKO_THEME")
+            + function(text, "plymouth_theme") + f'plymouth_theme "{self.root}"\necho done\n')
+
+    def run_it(self):
+        return subprocess.run([BASH, "-c", self.script], capture_output=True, text=True)
+
+    def test_every_spinner_png_but_the_emblem_is_copied_and_ours_win(self):
+        (self.src / "emblem-warning.png").write_bytes(PNG + b"emblem")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("== Plymouth theme bko: 103 PNGs from the base's spinner theme (60 throbber frames)", r.stdout)
+        self.assertTrue(r.stdout.endswith("done\n"))
+        names = sorted(p.name for p in self.dst.iterdir())
+        self.assertEqual(names, sorted(SPINNER_PNGS + ["bko.plymouth", "watermark.png"]))
+        for n in SPINNER_PNGS:
+            p = self.dst / n
+            self.assertFalse(p.is_symlink(), n)
+            self.assertEqual(p.read_bytes(), PNG + n.encode(), n)
+            self.assertEqual(p.stat().st_mode & 0o777, 0o644, n)
+        self.assertEqual((self.dst / "watermark.png").read_bytes(), (THEME / "watermark.png").read_bytes())
+        self.assertEqual((self.dst / "bko.plymouth").read_bytes(), (THEME / "bko.plymouth").read_bytes())
+
+    def test_a_relative_link_is_followed(self):
+        (self.src / "lock.png").unlink()
+        (self.root / "usr/share/plymouth/themes/lock-real.png").write_bytes(PNG + b"real lock")
+        os.symlink("../lock-real.png", self.src / "lock.png")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.dst / "lock.png").is_symlink())
+        self.assertEqual((self.dst / "lock.png").read_bytes(), PNG + b"real lock")
+
+    def test_an_absolute_link_is_refused(self):
+        (self.src / "entry.png").unlink()
+        os.symlink("/usr/share/pixmaps/ubuntu-logo-text-dark.png", self.src / "entry.png")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("usr/share/plymouth/themes/spinner/entry.png is a link to "
+                      "/usr/share/pixmaps/ubuntu-logo-text-dark.png", r.stderr)
+
+    def test_a_dangling_link_is_refused(self):
+        (self.src / "bullet.png").unlink()
+        os.symlink("nowhere.png", self.src / "bullet.png")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("usr/share/plymouth/themes/spinner/bullet.png is no file", r.stderr)
+
+    def test_each_must_have_missing_fails_the_build(self):
+        for n in ("lock.png", "entry.png", "bullet.png", "throbber-0001.png"):
+            with self.subTest(n=n):
+                for p in self.dst.iterdir():
+                    if p.name not in ("bko.plymouth", "watermark.png"):
+                        p.unlink()
+                (self.src / n).rename(self.t / n)
+                try:
+                    r = self.run_it()
+                finally:
+                    (self.t / n).rename(self.src / n)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"usr/share/plymouth/themes/bko has no {n} (the base's "
+                              "usr/share/plymouth/themes/spinner has none): two-step would show no splash",
+                              r.stderr)
+
+    def test_no_throbber_frames_fails_the_build(self):
+        for p in self.src.glob("throbber-*.png"):
+            p.unlink()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("has no throbber-0001.png", r.stderr)
+
+    def test_a_base_without_plymouth_fails_the_build(self):
+        shutil.rmtree(self.root / "usr/share/plymouth/themes/spinner")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("the base has no usr/share/plymouth/themes/spinner: build the slim with plymouth", r.stderr)
+
+    def test_a_layer_without_its_theme_files_fails_the_build(self):
+        (self.dst / "bko.plymouth").unlink()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("no usr/share/plymouth/themes/bko/bko.plymouth or watermark.png", r.stderr)
+
+
+class BuildScript(unittest.TestCase):
+    def test_the_theme_is_made_after_the_layer_files_and_the_guard_is_enabled_and_checked(self):
+        text = BUILD.read_text()
+        loop = text.index('done < <(find "$here/layer" -type f -print0)\n')
+        self.assertLess(loop, text.index('\nplymouth_theme "$root"\n'))
+        self.assertLess(text.index('\nplymouth_theme "$root"\n'), text.index("\n# --- Checks"))
+        self.assertIn("ENABLE_UNITS=(backotter-key-access.service backotter-splash-guard.timer)\n", text)
+        self.assertIn("in_root sh -n /usr/lib/backotter/splash-guard\n", text)
+        # Only additions: the theme's files are new, no base file is edited.
+        self.assertIn("ALLOWED_WHITEOUTS=(/etc/apt/sources.list.d/cdrom.sources)\n", text)
+
+
+class Units(unittest.TestCase):
+    def test_the_guard_runs_without_sysinit_and_on_splash_boots_only(self):
+        tm, sv = ini(TIMER), ini(SERVICE)
+        for u in (tm, sv):
+            self.assertEqual(u["Unit"]["DefaultDependencies"], "no")
+            self.assertEqual(u["Unit"]["Conflicts"], "shutdown.target")
+            self.assertEqual(u["Unit"]["Before"], "shutdown.target")
+            self.assertEqual(u["Unit"]["ConditionKernelCommandLine"], "splash")
+            self.assertNotIn("After", u["Unit"])
+        self.assertEqual(tm["Timer"]["OnStartupSec"], "240")
+        self.assertEqual(tm["Timer"]["AccuracySec"], "1s")
+        self.assertEqual(tm["Install"]["WantedBy"], "sysinit.target")
+        self.assertNotIn("Unit", tm["Timer"])  # the default: backotter-splash-guard.service
+        self.assertEqual(sv["Service"]["Type"], "oneshot")
+        self.assertEqual(sv["Service"]["ExecStart"], "/usr/lib/backotter/splash-guard")
+        self.assertTrue(os.access(GUARD, os.X_OK))
+
+    def test_key_access_holds_the_splash_and_the_guard_waits_longer(self):
+        ka = ini(KEY_ACCESS)
+        self.assertIn("plymouth-quit.service", ka["Unit"]["Before"].split())
+        for u in ("getty@tty1.service", "serial-getty@ttyS0.service", "serial-getty@ttyAMA0.service"):
+            self.assertIn(u, ka["Unit"]["Before"].split())
+        self.assertLess(int(ka["Service"]["TimeoutStartSec"]), int(ini(TIMER)["Timer"]["OnStartupSec"]))
+
+
+@unittest.skipUnless(SH and os.path.exists("/proc/self/comm"), "needs sh and Linux's /proc/PID/comm")
+class Guard(unittest.TestCase):
+    """splash-guard against a fake plymouthd (a copy of sleep(1), so its comm is plymouthd)."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="t2-pl4-guard-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.pidfile = self.t / "pid"
+        text = GUARD.read_text()
+        self.assertIn("\nPIDFILE=/run/plymouth/pid\n", text)
+        (self.t / "guard").write_text(text.replace("\nPIDFILE=/run/plymouth/pid\n", f"\nPIDFILE={self.pidfile}\n"))
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        shutil.copy(shutil.which("sleep"), self.bin / "plymouthd")
+        self.pids = []
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        for pid in self.pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def daemon(self):
+        # Started by an sh that exits at once, so init reaps it when it dies, as systemd
+        # would (a zombie child of this test would still read as plymouthd).
+        out = subprocess.run([SH, "-c", f'"{self.bin}/plymouthd" 300 >/dev/null 2>&1 & echo $!'],
+                             capture_output=True, text=True, check=True).stdout
+        pid = int(out)
+        self.pids.append(pid)
+        self.pidfile.write_text(f"{pid}\n")
+        return pid
+
+    def client(self, body):
+        p = self.bin / "plymouth"
+        p.write_text("#!/bin/sh\n" + body + "\n")
+        p.chmod(0o755)
+
+    def run_guard(self):
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
+        t0 = time.monotonic()
+        r = subprocess.run([SH, str(self.t / "guard")], capture_output=True, text=True, env=env, timeout=60)
+        return r, time.monotonic() - t0
+
+    def alive(self, pid):
+        try:
+            return Path(f"/proc/{pid}/comm").read_text().strip() == "plymouthd"
+        except OSError:
+            return False
+
+    def test_no_pid_file_does_nothing(self):
+        self.client(f"touch {self.t}/called")
+        r, _ = self.run_guard()
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertFalse((self.t / "called").exists())
+
+    def test_a_pid_that_is_no_plymouthd_is_left_alone(self):
+        other = subprocess.Popen([shutil.which("sleep"), "300"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.pidfile.write_text(f"{other.pid}\n")
+        self.client(f"touch {self.t}/called")
+        r, _ = self.run_guard()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIsNone(other.poll())
+        self.assertFalse((self.t / "called").exists())
+
+    def test_garbage_in_the_pid_file_does_nothing(self):
+        self.pidfile.write_text("12ab\n")
+        r, _ = self.run_guard()
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("holds no pid (12ab)", r.stderr)
+
+    def test_a_daemon_that_answers_is_asked_to_quit(self):
+        pid = self.daemon()
+        self.client(f'[ "$1" = quit ] && kill "$(cat {self.pidfile})"')
+        r, _ = self.run_guard()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"plymouthd (pid {pid}) is still running", r.stderr)
+        self.assertIn("plymouthd has quit", r.stderr)
+        self.assertNotIn("SIGKILL", r.stderr)
+        self.assertFalse(self.alive(pid))
+
+    def test_a_stopped_daemon_is_killed_and_the_client_times_out(self):
+        pid = self.daemon()
+        os.kill(pid, signal.SIGSTOP)
+        self.client("sleep 60")     # as `plymouth quit` blocks on a stopped daemon (PL1b)
+        r, took = self.run_guard()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("plymouth quit did not succeed (exit 124)", r.stderr)
+        self.assertIn(f"plymouthd (pid {pid}) is still there 10 s later: killing it (SIGKILL)", r.stderr)
+        for _ in range(50):
+            if not self.alive(pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.alive(pid))
+        # 5 s for the client, 10 s of waiting; not the client's 60.
+        self.assertLess(took, 25)
+
+
+if __name__ == "__main__":
+    unittest.main()

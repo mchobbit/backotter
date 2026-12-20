@@ -602,23 +602,9 @@ impl Layout {
     /// as crypttab's is; else ugrd's container for it
     /// (`boot.initramfs.ugrd.cryptsetup`, GF7), likewise.
     pub fn crypttab_entry(&self, dm_name: &str, luks_uuid: Option<&str>) -> Option<&Value> {
-        let names_it = |e: &&Value| {
-            e.get("name").and_then(Value::as_str) == Some(dm_name)
-                || luks_uuid.is_some_and(|u| {
-                    e.get("device")
-                        .and_then(Value::as_str)
-                        .is_some_and(|d| d.eq_ignore_ascii_case(&format!("UUID={u}")))
-                })
-        };
-        self.arr(&["storage", "crypttab"])
-            .iter()
-            .find(names_it)
-            .or_else(|| self.arr(&["storage", "dmcrypt", "entries"]).iter().find(names_it))
-            .or_else(|| {
-                self.arr(&["boot", "initramfs", "ugrd", "cryptsetup"])
-                    .iter()
-                    .find(names_it)
-            })
+        crypttab_line(self.arr(&["storage", "crypttab"]), dm_name, luks_uuid)
+            .or_else(|| crypttab_line(self.arr(&["storage", "dmcrypt", "entries"]), dm_name, luks_uuid))
+            .or_else(|| crypttab_line(self.arr(&["boot", "initramfs", "ugrd", "cryptsetup"]), dm_name, luks_uuid))
     }
 
     /// A plain dm-crypt device that crypttab makes afresh at every boot,
@@ -722,6 +708,32 @@ impl Layout {
             _ => None,
         }
     }
+}
+
+/// The first of `entries` (crypttab's lines in the dump's shape) for the
+/// LUKS container opened as `dm_name`, or whose LUKS UUID is `luks_uuid`:
+/// the line's name is `dm_name`, or its device is `UUID=` that UUID as
+/// written (case aside).
+/// `Layout::crypttab_entry`'s one rule, and the dump's for
+/// `boot.initramfs.dracut_key.opens` (`crate::keyboard::dracut_key`): a
+/// container load finds a crypttab key for is the one the dump leaves out
+/// there, so the two never disagree on which line is the container's.
+pub(crate) fn crypttab_line<'a>(entries: &'a [Value], dm_name: &str, luks_uuid: Option<&str>) -> Option<&'a Value> {
+    entries.iter().find(|e| {
+        e.get("name").and_then(Value::as_str) == Some(dm_name)
+            || luks_uuid.is_some_and(|u| {
+                e.get("device")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&format!("UUID={u}")))
+            })
+    })
+}
+
+/// Whether the crypttab line E gives its container a key: its key field
+/// neither `none`, `-` nor empty (a key file, or keyscript's key name), as
+/// load's key steps read it (`crate::load::commands`' `tab_key`).
+pub(crate) fn crypttab_gives_key(e: &Value) -> bool {
+    s(e, "key_file").is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""))
 }
 
 /// What `--pools` makes of a layout (`Layout::only_pools`).

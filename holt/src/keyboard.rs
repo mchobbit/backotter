@@ -338,7 +338,8 @@ fn dracut_install_items(conf: &str) -> Vec<String> {
 /// `rd.luks.name=UUID=`, as `boot_cmdlines` gives them], "opens"}`, the
 /// last with the file there, as root: for each UUID, whether the key file
 /// opens that container (`dracut_key_opens`: true, false, or null where
-/// the dump tried and the answer isn't known).  The configuration is read
+/// the answer isn't known: the dump tried and couldn't tell, or the file
+/// isn't a plain one it tries).  The configuration is read
 /// as dracut reads it (`dracut_conf`).  The file:
 /// `rd.luks.key=`'s path when it names one in the initramfs (no key
 /// device), else /crypto_keyfile.bin; either must be in `install_items`.
@@ -453,26 +454,60 @@ fn dracut_conf(sys: &Sys) -> String {
 /// a key slot no token holds (LUKS1, or LUKS2 where no token holds a key
 /// slot: where it opened it at all), false on its exit 2 (no key
 /// available), null where it isn't known (a token's slot, no slot said
-/// beside a token's, another failure, the time limit, or a LUKS header the
-/// dump can't read: a dump warning says why, and load adds no keyslot).
+/// beside a token's, another failure, the time limit, a LUKS header the
+/// dump can't read, or a key file that isn't plain, below: a dump warning
+/// says why, and load adds no keyslot).
 /// A UUID whose device the dump doesn't find is left out, and so is one
-/// whose device a crypttab line gives a key: the record tried nothing
-/// there (`crate::lukskeys::crypttab_keyed`), nor does this, and load's
-/// own key steps cover it.  None (no field) under --sysroot (no command
-/// runs), without root (the key file is root's), or without cryptsetup:
-/// load then adds no keyslot.
+/// crypttab gives a key by load's own rule (`crypttab_keys_it`: the line
+/// named as its open mapping, or `UUID=` it): load's crypttab key steps
+/// cover that one and never read `opens`, so nothing is tried.  A line
+/// that names the device another way (`/dev/vda2`) isn't load's line for
+/// it, and the container is tried as any other: load gives it the key
+/// file's keyslot from this answer.  A FILE that isn't a plain file
+/// (`crate::lukskeys::plain_file`: a symbolic link on its path, empty, or
+/// over 8 MiB, the rule the record tries files by) is tried nowhere: each
+/// container's answer is null, and a dump warning says why (load adds no
+/// keyslot).  None (no field) under --sysroot (no command runs), without
+/// root (the key file is root's), or without cryptsetup: load then adds no
+/// keyslot.
 fn dracut_key_opens(sys: &Sys, file: &str, uuids: &[String]) -> Option<Value> {
     if !sys.privileged || !sys.runs_commands() || !sys.installed("cryptsetup") {
         return None;
     }
+    let tab: Vec<Value> = sys
+        .read("/etc/crypttab")
+        .map(|t| crate::mounts::parse_crypttab(&t).iter().map(|e| e.to_json(None)).collect())
+        .unwrap_or_default();
+    let plain = crate::lukskeys::plain_file(sys, file);
     let mut o = Obj::new();
     for u in uuids {
-        let Some(dev) = luks_device_of(sys, u).filter(|d| !crate::lukskeys::crypttab_keyed(sys, d)) else {
+        let Some((dev, mapping)) = luks_device_of(sys, u) else {
             continue;
         };
-        o.put(u, dracut_key_opens_one(sys, file, &dev));
+        if crypttab_keys_it(&tab, mapping.as_deref(), u) {
+            continue;
+        }
+        o.put(u, if plain { dracut_key_opens_one(sys, file, &dev) } else { None });
     }
-    Some(o.build())
+    let o = o.build();
+    if !plain && o.as_object().is_some_and(|x| !x.is_empty()) {
+        sys.warn(format!(
+            "dracut's key file {file} isn't a plain file (a symbolic link on its path, empty, or over 8 MiB): whether it opens the containers rd.luks.uuid= names wasn't tried, and a restore gives it no keyslot"
+        ));
+    }
+    Some(o)
+}
+
+/// Whether a line of TAB (/etc/crypttab, in the dump's shape) gives a key
+/// to the container of LUKS UUID U, open as MAPPING: the line load takes
+/// for it (`crate::load::layout::crypttab_line`, by MAPPING or `UUID=U`)
+/// gives a key (`crypttab_gives_key`).  load's open name is the dump's
+/// mapping name (`dm.dm_name`); with no open mapping, only `UUID=U`.
+fn crypttab_keys_it(tab: &[Value], mapping: Option<&str>, u: &str) -> bool {
+    use crate::load::layout::{crypttab_gives_key, crypttab_line};
+    // No mapping: a name no line can have (crypttab's first field is one
+    // word, never empty).
+    crypttab_line(tab, mapping.unwrap_or(""), Some(u)).is_some_and(crypttab_gives_key)
 }
 
 /// Whether the key file FILE opens the LUKS device DEV, as
@@ -498,12 +533,14 @@ fn dracut_key_opens_one(sys: &Sys, file: &str, dev: &str) -> Option<bool> {
     answer(crate::lukskeys::test_key(sys, file, dev, &version, &head.details.build()))
 }
 
-/// The LUKS device (/dev/NAME) of the container whose LUKS UUID is UUID:
-/// the one device under the open dm-crypt mapping whose dm uuid
-/// (`CRYPT-LUKS1-HEX-NAME`, `CRYPT-LUKS2-...`) carries it, else udev's
-/// /dev/disk/by-uuid/UUID.  None for a UUID that isn't one (hex digits and
-/// dashes only), or no such device.
-fn luks_device_of(sys: &Sys, uuid: &str) -> Option<String> {
+/// The LUKS device (/dev/NAME) of the container whose LUKS UUID is UUID,
+/// and its open mapping's name: the one device under the open dm-crypt
+/// mapping whose dm uuid (`CRYPT-LUKS1-HEX-NAME`, `CRYPT-LUKS2-...`)
+/// carries it, with that mapping's name (/sys/block/DM/dm/name, the
+/// dump's `dm.dm_name`), else udev's /dev/disk/by-uuid/UUID, with none.
+/// None for a UUID that isn't one (hex digits and dashes only), or no such
+/// device.
+fn luks_device_of(sys: &Sys, uuid: &str) -> Option<(String, Option<String>)> {
     if uuid.is_empty() || !uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return None;
     }
@@ -520,12 +557,12 @@ fn luks_device_of(sys: &Sys, uuid: &str) -> Option<String> {
         }
         if let [one] = sys.list(&format!("/sys/block/{d}/slaves")).as_slice() {
             if crate::sys::safe_dev_name(one) {
-                return Some(format!("/dev/{one}"));
+                return Some((format!("/dev/{one}"), sys.read_trim(&format!("/sys/block/{d}/dm/name"))));
             }
         }
     }
     let by = format!("/dev/disk/by-uuid/{uuid}");
-    sys.exists(&by).then_some(by)
+    sys.exists(&by).then_some((by, None))
 }
 
 fn linux_console(sys: &Sys) -> Console {
@@ -2512,10 +2549,17 @@ mod tests {
         let sys = Sys::new(t.root(), Box::new(r), true);
         assert_eq!(crate::lukskeys::test_key(&sys, "/crypto_keyfile.bin", "/dev/vda2", "1", &Value::Null), crate::lukskeys::KeyTest::Opens(Some(1)));
         assert_eq!(opens(&sys, &calls), (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]));
-        // A crypttab line gives the device a key (the record, made first,
-        // found so and tried nothing there): nothing tried here either,
-        // the container left out.  A line with no key: tried.
-        let record = |tab: &str| {
+        // crypttab, read by load's rule (`crate::load::layout::crypttab_line`):
+        // a line load takes for the container (its open mapping's name, or
+        // `UUID=` it) that gives a key leaves the container out, nothing
+        // tried (load's crypttab key steps cover it, never `opens`).  A
+        // line naming the device another way (`/dev/vda2`, which the
+        // record, made first, resolves and tries nothing on) isn't load's:
+        // tried here, load's evidence for the key file's keyslot.  A line
+        // with no key, or a keyless line load finds first: tried.
+        t.file("/sys/block/dm-0/dm/name", format!("luks-{u}\n"));
+        let record = |crypttab: &str, tab: &str| {
+            t.file("/etc/crypttab", crypttab);
             let r = crate::sys::FakeRunner::default().with(&try_it, "");
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
@@ -2523,11 +2567,100 @@ mod tests {
             crate::lukskeys::record(&sys, &mut [&mut none], &crate::json::parse(tab).unwrap(), &[]);
             opens(&sys, &calls)
         };
-        assert_eq!(record(r#"[{"resolves_to":"vda2","key_file":"/etc/keys/root.key"}]"#), (Some("{}".to_string()), vec![]));
-        assert_eq!(record(r#"[{"resolves_to":"vda2","key_file":null}]"#), (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]));
+        let keyed = r#"[{"resolves_to":"vda2","key_file":"/etc/keys/root.key"}]"#;
+        let left_out = (Some("{}".to_string()), vec![]);
+        let tried = (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]);
+        assert_eq!(record(&format!("luks-{u} /dev/vda2 /etc/keys/root.key luks\n"), keyed), left_out);
+        assert_eq!(record(&format!("cryptroot UUID={} /etc/keys/root.key luks\n", u.to_ascii_uppercase()), keyed), left_out);
+        assert_eq!(record(&format!("luks-{u} UUID={u} keyname luks,keyscript=decrypt_keyctl\n"), keyed), left_out);
+        assert_eq!(record("cryptroot /dev/vda2 /etc/keys/root.key luks\n", keyed), tried);
+        assert_eq!(record(&format!("cryptroot PARTUUID=40c0ffee-0000-4000-8000-000000000002 /etc/keys/root.key luks\nother UUID={u}-x /k luks\n"), keyed), tried);
+        assert_eq!(record(&format!("luks-{u} UUID={u} none luks\n"), r#"[{"resolves_to":"vda2","key_file":null}]"#), tried);
+        assert_eq!(record(&format!("luks-{u} UUID={u} -\nagain UUID={u} /etc/keys/root.key\n"), keyed), tried);
+        std::fs::remove_file(t.p("/etc/crypttab")).unwrap();
         // Not a UUID (a path, say): no device looked for.
         assert_eq!(luks_device_of(&sys_of(&t), "../../vda2"), None);
-        assert_eq!(luks_device_of(&sys_of(&t), &u.to_ascii_uppercase()).as_deref(), Some("/dev/vda2"));
+        assert_eq!(luks_device_of(&sys_of(&t), &u.to_ascii_uppercase()), Some(("/dev/vda2".to_string(), Some(format!("luks-{u}")))));
+        // Not open: udev's link, no mapping (only `UUID=` finds its line).
+        let closed = crate::testutil::Tree::new("kb-dracut-key-closed");
+        closed.file("/dev/vda2", "").symlink(&format!("/dev/disk/by-uuid/{u}"), "../../vda2");
+        assert_eq!(luks_device_of(&sys_of(&closed), u), Some((format!("/dev/disk/by-uuid/{u}"), None)));
+        assert!(crypttab_keys_it(&crate::json::parse(&format!(r#"[{{"name":"x","device":"UUID={u}","key_file":"/k"}}]"#)).unwrap().as_array().unwrap().clone(), None, u));
+        assert!(!crypttab_keys_it(&crate::json::parse(r#"[{"name":"cryptroot","device":"/dev/vda2","key_file":"/k"}]"#).unwrap().as_array().unwrap().clone(), None, u));
+    }
+
+    /// dracut's key file is tried only as the record tries files
+    /// (`crate::lukskeys::plain_file`): a symbolic link (to the system's
+    /// own file, or absolute), a link above it, an empty file or one over
+    /// 8 MiB is tried nowhere (no cryptsetup run): each container's answer
+    /// is null, a warning says why, and load adds no keyslot.
+    #[test]
+    fn dracut_key_opens_plain_file_only() {
+        let u = "40c0ffee-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+        let t = crate::testutil::Tree::new("kb-dracut-key-plain");
+        t.file("/etc/default/grub", format!("GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid={u}'\n"))
+            .file("/etc/dracut.conf.d/calamares-luks.conf", "install_items+=\" /crypto_keyfile.bin /etc/keys/k.bin \"\n")
+            .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS1-{}-luks-{u}\n", u.replace('-', "")))
+            .file("/sys/block/dm-0/slaves/vda2", "")
+            .file("/dev/vda2", luks1_head())
+            .file("/etc/keys/real.bin", vec![7u8; 2048]);
+        let try_it = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin /dev/vda2".to_string();
+        let opens = || {
+            let r = crate::sys::FakeRunner::default().with(&try_it, "Key slot 1 unlocked.\n");
+            let calls = r.calls.clone();
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = dracut_key(&sys).unwrap();
+            let c = calls.borrow().clone();
+            (v.get("present").cloned(), v.get("opens").map(Value::compact), c, sys.warnings())
+        };
+        let null = Some(format!(r#"{{"{u}":null}}"#));
+        let refused = |what: &str| {
+            let (present, o, c, w) = opens();
+            assert_eq!(present, Some(Value::Bool(true)), "{what}");
+            assert_eq!(o, null, "{what}");
+            assert!(c.is_empty(), "{what}: {c:?}");
+            assert!(w.iter().any(|w| w.contains("dracut's key file /crypto_keyfile.bin isn't a plain file")), "{what}: {w:?}");
+        };
+        t.symlink("/crypto_keyfile.bin", "etc/keys/real.bin");
+        refused("a relative link");
+        // (An absolute link, here to the tree's own file: the dump reads
+        // the tree at /, where /etc/keys/real.bin is that.)
+        t.symlink("/crypto_keyfile.bin", &t.p("/etc/keys/real.bin").display().to_string());
+        refused("an absolute link");
+        std::fs::remove_file(t.p("/crypto_keyfile.bin")).unwrap();
+        t.file("/crypto_keyfile.bin", vec![7u8; 9 << 20]);
+        refused("over 8 MiB");
+        std::fs::remove_file(t.p("/crypto_keyfile.bin")).unwrap();
+        t.file("/crypto_keyfile.bin", "");
+        let (present, o, c, _) = opens();
+        // An empty file: dracut_key's `present` is is_file's (true), the
+        // test isn't made.
+        assert_eq!((present, o, c.is_empty()), (Some(Value::Bool(true)), null.clone(), true));
+        // A plain file: tried, true.
+        std::fs::remove_file(t.p("/crypto_keyfile.bin")).unwrap();
+        t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
+        let (_, o, c, w) = opens();
+        assert_eq!(o, Some(format!(r#"{{"{u}":true}}"#)));
+        assert_eq!(c, std::slice::from_ref(&try_it));
+        assert!(w.is_empty(), "{w:?}");
+        // A link above it (rd.luks.key= naming /etc/keys/k.bin, /etc/keys
+        // a link): not plain either.
+        t.file("/etc/default/grub", format!("GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid={u} rd.luks.key=/etc/keys/k.bin'\n"))
+            .file("/srv/keys/k.bin", vec![7u8; 64]);
+        std::fs::rename(t.p("/etc/keys"), t.p("/etc/keys.old")).unwrap();
+        t.symlink("/etc/keys", "../srv/keys");
+        let r = crate::sys::FakeRunner::default();
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let v = dracut_key(&sys).unwrap();
+        assert_eq!(v.get("file").and_then(Value::as_str), Some("/etc/keys/k.bin"));
+        assert_eq!(v.get("opens").map(Value::compact), null);
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        // No container found: no answer, and no warning about one.
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        std::fs::remove_dir_all(t.p("/sys/block/dm-0")).unwrap();
+        assert_eq!(dracut_key(&sys).unwrap().get("opens").map(Value::compact).as_deref(), Some("{}"));
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
     }
 
     /// A LUKS1 header with nothing but its magic and version: what

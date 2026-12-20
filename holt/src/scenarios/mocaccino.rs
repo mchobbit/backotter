@@ -590,6 +590,86 @@ fn mocaccino_key_slot_and_image_cases() {
     assert!(!bt.contains("mocaccino-dracut"), "{bt}");
 }
 
+/// crypttab naming the root by its device path, with a key file
+/// (`cryptroot /dev/vda2 /etc/keys/root.key luks`), while it runs as
+/// `luks-UUID`: not the line load takes for it (`Layout::crypttab_entry`:
+/// the open name or `UUID=`), so load gives it no crypttab key and the
+/// key file's keyslot comes from `dracut_key.opens`.  The dump reads
+/// crypttab by load's rule there (`crate::load::layout::crypttab_line`):
+/// the record (by the line's resolved device) tries nothing on vda2, but
+/// `opens` does, once, and says true; the plan adds the key file's
+/// keyslot in assemble (beside the new passphrase) and boot (the restored
+/// file guarded as a recorded one is), with no note that the dump didn't
+/// try.
+#[test]
+fn mocaccino_crypttab_by_path() {
+    let m = mapper();
+    let tmp = format!("{RUN_DIR}/keys/{m}");
+    let r = "/mnt/bko-target/crypto_keyfile.bin";
+    let t = mocaccino(true);
+    t.file("/etc/crypttab", "cryptroot /dev/vda2 /etc/keys/root.key luks\n");
+    let fake = runner(&t);
+    let calls = fake.calls.clone();
+    let v = run(&t, true, fake);
+    assert_eq!(cryptsetup_calls(&calls), [KEY_FILES_TEST]);
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":true}}"#)));
+    assert!(v.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).is_none());
+    let b = plan(&v, &[]);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert!(asm.contains(&format!(" --uuid={LUKS} --key-file={tmp} /dev/vdb2\n")), "{asm}");
+    assert!(
+        asm.contains(&format!("# {m}: crypttab gives it no key file, and dracut's install_items carries /crypto_keyfile.bin, whose keyslot the source had: asks for the new passphrase, a keyslot beside the key file's, as the source had\ncryptsetup luksAddKey --key-file={tmp} ")),
+        "{asm}"
+    );
+    let adds: Vec<&str> = bt.lines().filter(|l| !l.starts_with('#') && l.contains("luksAddKey")).collect();
+    assert_eq!(adds.len(), 1, "{bt}");
+    assert!(adds[0].contains(&format!("then cryptsetup luksAddKey --key-file={tmp} /dev/vdb2 {r}; else cryptsetup luksAddKey /dev/vdb2 {r}; fi")), "{bt}");
+    // Not recorded, but guarded all the same: added only as a regular
+    // file of the restored tree, reached through no link.
+    assert!(adds[0].contains(&format!("if [ -f {r} ] && [ ! -L {r} ] && ")), "{bt}");
+    assert!(!b.notes.iter().any(|n| n.contains("didn't try")), "{:?}", b.notes);
+}
+
+/// dracut's key file not a plain file (a link, here an absolute one to
+/// another file of the system): the dump tries it nowhere, as its record
+/// doesn't (`crate::lukskeys::plain_file`): no cryptsetup run, `opens`
+/// null with a warning saying why, no `content.key_files`; the plan adds
+/// no keyslot of it and says the dump's answer isn't known.  And an
+/// `opens` without the container (the dump didn't find its device): a
+/// note saying so, not that the dump was older or without root.
+#[test]
+fn mocaccino_key_file_not_plain() {
+    let m = mapper();
+    let t = mocaccino(true);
+    std::fs::remove_file(t.p("/crypto_keyfile.bin")).unwrap();
+    t.file("/etc/keys/real.bin", vec![7u8; 2048])
+        .symlink("/crypto_keyfile.bin", &t.p("/etc/keys/real.bin").display().to_string());
+    let fake = runner(&t);
+    let calls = fake.calls.clone();
+    let v = run(&t, true, fake);
+    assert!(cryptsetup_calls(&calls).is_empty(), "{:?}", calls.borrow());
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "present"]), Some(&Value::Bool(true)));
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":null}}"#)));
+    assert!(arr(&v, &["warnings"]).iter().filter_map(Value::as_str).any(|w| w.contains("dracut's key file /crypto_keyfile.bin isn't a plain file")), "{:?}", v.at(&["warnings"]));
+    assert!(v.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).is_none());
+    let b = plan(&v, &[]);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    let want = format!("{m}: dracut's install_items carries /crypto_keyfile.bin, and the dump tried whether it opens the source's container (cryptsetup open --test-passphrase), but the answer isn't known (the dump's warnings say why): no keyslot of it is added, as the source may have had none");
+    assert!(b.notes.contains(&want), "{:?}", b.notes);
+
+    // `opens` without this container: its device wasn't found.
+    let t = mocaccino(true);
+    let mut v = run(&t, true, runner(&t));
+    v = without_key_files(&v);
+    v.at_mut(&["boot", "initramfs", "dracut_key"]).unwrap().put("opens", Value::Obj(Vec::new()));
+    let b = plan(&v, &[]);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    let want = format!("{m}: dracut's install_items carries /crypto_keyfile.bin, but the dump didn't try whether it opens the source's container (it didn't find the container's device): no keyslot of it is added, as the source may have had none");
+    assert!(b.notes.contains(&want), "{:?}", b.notes);
+}
+
 /// A second kernel in /boot without an image: the dump lists it with no
 /// initrd, and the plan remakes only the image there is (mocaccino-dracut
 /// without `--force`, which would make one for it: the script's check

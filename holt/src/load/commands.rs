@@ -3509,10 +3509,9 @@ impl Builder<'_> {
             .layout
             .crypttab_entry(dm_name, uuid.as_deref())
             .or_else(|| self.layout.crypttab_entry(open_as, uuid.as_deref()));
-        if tab
-            .and_then(|e| s(e, "key_file"))
-            .is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""))
-        {
+        // The dump's `dracut_key.opens` leaves out the container this
+        // finds a key for, by the same rule (`layout::crypttab_line`).
+        if tab.is_some_and(crate::load::layout::crypttab_gives_key) {
             return None;
         }
         let (file, present, values, dracut) = self.layout.encrypt_hook_key()?;
@@ -3565,6 +3564,10 @@ impl Builder<'_> {
                     let note = format!("{open_as}: dracut's install_items carries {file}, and the dump tried whether it opens the source's container (cryptsetup open --test-passphrase), but the answer isn't known (the dump's warnings say why): no keyslot of it is added, as the source may have had none");
                     HookKey::Refused(file, note)
                 }
+                // Tried elsewhere, not here: the dump didn't find the
+                // container's device (it leaves out only that, and one
+                // crypttab gives a key, which returned above).
+                None if self.layout.v.at(&["boot", "initramfs", "dracut_key", "opens"]).is_some() => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (it didn't find the container's device): no keyslot of it is added, as the source may have had none")),
                 None => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none")),
             });
         }
@@ -11336,14 +11339,21 @@ impl Builder<'_> {
             // The recorded slot and cost (none for crypttab's key file, or
             // a hook's the dump didn't record: as before).
             let slot_opts = untabbed.as_ref().map(UntabbedKey::add_options).unwrap_or_default();
-            // A recorded key file is the one the dump tried: a regular
-            // file in the restored tree, reached through no link (else
-            // cryptsetup would read another file, maybe the rescue
-            // system's).  Anything else gets no key slot, and a warning;
-            // the step goes on (the temporary key is still removed, the
-            // new passphrase's slot stays): crypttab doesn't name the
-            // file, and nothing at boot needs it.
-            let plain = |body: String| match untabbed.as_ref().filter(|u| u.recorded) {
+            // A key file crypttab doesn't name that the dump tried
+            // (recorded, or dracut's install_items one, whose keyslot only
+            // the dump's test gives: `dracut_key.opens`) is added only as
+            // a regular file in the restored tree, reached through no link
+            // (else cryptsetup would read another file, maybe the rescue
+            // system's: an absolute link resolves in it), as the dump
+            // tried it (`crate::lukskeys::plain_file`).  Anything else
+            // gets no key slot, and a warning; the step goes on (the
+            // temporary key is still removed, the new passphrase's slot
+            // stays): crypttab doesn't name the file, and an initramfs
+            // that carries it asks for the passphrase instead.
+            // mkinitcpio's FILES= file the dump didn't record (pearOS's,
+            // by the keyslot count) is added as on main.
+            let dracut_hook = self.hook_by_dracut();
+            let plain = |body: String| match untabbed.as_ref().filter(|u| u.recorded || (u.hook && dracut_hook)) {
                 Some(_) => {
                     let (r, tq) = (shell_quote(&format!("{t}{k}")), shell_quote(t));
                     format!(

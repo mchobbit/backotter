@@ -40,11 +40,18 @@
 //! unknown, only where no token holds a key slot).  Exit 2 ("No key
 //! available"): not a key of it.  Anything else (a token's slot, no slot
 //! said where a token holds one, another exit, the time limit) is a dump
-//! warning: unknown, and nothing recorded.  Each key file is tried on a device once: dracut's key file's
-//! `boot.initramfs.dracut_key.opens` takes the record's answer for it
-//! (`crate::keyboard::dracut_key`), never a test of its own beside it,
-//! and tries nothing on a container crypttab gives a key, as the record
-//! doesn't (`crypttab_keyed`).
+//! warning: unknown, and nothing recorded.  Each key file is tried on a
+//! device once: `boot.initramfs.dracut_key.opens`
+//! (`crate::keyboard::dracut_key`)
+//! takes the record's answer where the record tried dracut's key file on
+//! the container, and tries it itself only where the record didn't, by
+//! the same test and on the same terms: a plain file (`plain_file`, else
+//! null and a warning, nothing run), root, commands run.  Which
+//! containers it leaves out for a crypttab key is load's rule
+//! (`crate::load::layout::crypttab_line`: the line named as the open
+//! mapping, or `UUID=`), not the record's (the line's device, resolved):
+//! a container a line names by its path (`/dev/vda2`) has no key from
+//! crypttab as load reads it, and `opens` answers for it.
 
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
@@ -92,7 +99,7 @@ pub(crate) fn normal_path(k: &str) -> bool {
 /// Whether K, in SYS's tree, is a regular file of 1 byte to `KEY_FILE_MAX`
 /// with no symbolic link anywhere on its path (neither it nor a directory
 /// above it): what cryptsetup reads is then the file the backup has.
-fn plain_file(sys: &Sys, k: &str) -> bool {
+pub(crate) fn plain_file(sys: &Sys, k: &str) -> bool {
     if !restorable(k) {
         return false;
     }
@@ -195,15 +202,6 @@ pub(crate) fn kept_test(sys: &Sys, k: &str, node: &str) -> Option<KeyTest> {
     sys.key_test(&(k.to_string(), device_id(sys, node)))
 }
 
-/// Whether `record` found a crypttab line giving the device NODE a key
-/// (its kernel name, links followed, the line's `resolves_to`): it tried
-/// no key file there, and `crate::keyboard::dracut_key` tries none.  The
-/// record is made first (`crate::report::build`).
-pub(crate) fn crypttab_keyed(sys: &Sys, node: &str) -> bool {
-    let id = device_id(sys, node);
-    id.rsplit('/').next().is_some_and(|n| sys.crypttab_keyed(n))
-}
-
 /// `test_key`'s one cryptsetup run.
 fn test_key_once(sys: &Sys, k: &str, node: &str, version: &str, header: &Value) -> KeyTest {
     let unknown = |why: String| {
@@ -269,14 +267,6 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             )
         })
         .collect();
-    // Kept for `dracut_key`'s `opens`, made after this: it tries nothing
-    // where this doesn't (`crypttab_keyed`).
-    sys.keep_crypttab_keyed(
-        tab.iter()
-            .filter(|(_, k)| k.is_some())
-            .filter_map(|(to, _)| to.clone())
-            .collect(),
-    );
     let mut candidates: Vec<String> = std::iter::once(CALAMARES_KEY_FILE.to_string())
         .chain(initramfs_keys.iter().cloned())
         .chain(tab.iter().filter_map(|(_, k)| k.clone()))
@@ -528,28 +518,18 @@ mod tests {
         assert!(sys.warnings().iter().any(|w| w.contains("a token of the header holds a key slot")), "{:?}", sys.warnings());
     }
 
-    /// A crypttab line giving a device a key: the record tries nothing
-    /// there and keeps it (`crypttab_keyed`, by kernel name, links
-    /// followed) for `dracut_key`'s `opens`; a line with no key isn't kept.
+    /// A crypttab line giving a device a key (by its device, resolved):
+    /// the record tries nothing there; a line with no key: tried.
     #[test]
-    fn crypttab_keyed_devices_are_kept() {
+    fn crypttab_keyed_devices_are_not_tried() {
         let t = Tree::new("lukskeys-keyed");
-        t.file("/crypto_keyfile.bin", vec![7u8; 2048])
-            .file("/dev/vda2", "")
-            .symlink("/dev/disk/by-uuid/40c0ffee-0000-4000-8000-000000000002", "../../vda2");
+        t.file("/crypto_keyfile.bin", vec![7u8; 2048]).file("/dev/vda2", "");
         let r = FakeRunner::default().with(&format!("{TEST} /dev/vda3"), "Key slot 1 unlocked.\n");
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "1", "[]"), luks("vda3", "1", "[]")])];
         record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/root.key")), ("vda3", None)]), &[]);
         assert_eq!(*calls.borrow(), [format!("{TEST} /dev/vda3")]);
-        assert!(crypttab_keyed(&sys, "/dev/vda2"));
-        assert!(crypttab_keyed(&sys, "/dev/disk/by-uuid/40c0ffee-0000-4000-8000-000000000002"));
-        assert!(!crypttab_keyed(&sys, "/dev/vda3"));
-        // Not root: nothing kept (and nothing tried).
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/root.key"))]), &[]);
-        assert!(!crypttab_keyed(&sys, "/dev/vda2"));
     }
 
     /// Another container's crypttab key file is a candidate too; with no

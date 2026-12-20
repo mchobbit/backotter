@@ -724,10 +724,19 @@ adversarial review (see "Review fixes"). Unit tests only so far
   named), whether it was there, the `rd.luks.uuid=` UUIDs of the boot
   entries' command lines, and `opens`: for each of those containers whose
   LUKS device the dump finds (the one device under its open dm-crypt
-  mapping, else `/dev/disk/by-uuid/UUID`) and no crypttab line gives a
-  key, whether the key file opened it. A container crypttab gives a key
-  is left out and nothing is tried there, as the record of key files
-  tries nothing there (load's crypttab steps cover it). That is the answer of the dump's one `cryptsetup open
+  mapping, else `/dev/disk/by-uuid/UUID`) and crypttab gives no key as
+  load reads it, whether the key file opened it. A container crypttab
+  gives a key by load's rule (the line named as its open mapping, or
+  `UUID=` it: `load::layout::crypttab_line`, which load's
+  `Layout::crypttab_entry` uses too) is left out and nothing is tried
+  there (load's crypttab steps cover it). A line naming the device
+  another way (`cryptroot /dev/vda2 KEY`) isn't load's line for it: the
+  container is tried, though the record of key files (which reads
+  crypttab by the line's resolved device) tried nothing there, and load
+  adds the key file's keyslot from that answer. A key file that isn't
+  plain (`lukskeys::plain_file`, the record's rule: a symbolic link on
+  its path, empty, over 8 MiB) is tried nowhere: null for each container,
+  a dump warning saying why, and no keyslot. That is the answer of the dump's one `cryptsetup open
   --test-passphrase --verbose --key-file=FILE DEVICE` of that file on
   that device (`lukskeys::test_key`), which the record of key files
   (`content.key_files`, below) asked first: one cryptsetup run, one
@@ -939,6 +948,18 @@ approval of the restore-output change. **Approved by the user,
   on main; with `opens` false or null and another recorded file added,
   the refusal's note is in the plan, and no note asks to add dracut's
   file by hand.
+- Third re-review (2026-12-20): `opens` leaves out a container for a
+  crypttab key by load's rule (`load::layout::crypttab_line`: open name
+  or `UUID=`), not the record's (resolved device): with crypttab
+  `cryptroot /dev/vda2 KEY` and the root open as `luks-UUID`, the dump
+  tries the key file again and load adds its keyslot (as e7dfe175 did),
+  instead of a note saying the dump didn't try. A dracut key file that
+  isn't plain (`lukskeys::plain_file`) runs no cryptsetup: null, a
+  warning, no keyslot. The boot step's regular-file guard covers
+  dracut's key file recorded or not (before: recorded files only), so
+  MocaccinoOS's plans from a dump without `content.key_files` differ
+  from 31f00d77's by that guard alone. An `opens` without
+  the container (device not found) gets its own note.
 - `untabbed_key` prefers dracut's `install_items` file only; mkinitcpio's
   plans take the record's first file, as on main.
 - MocaccinoOS's own plans (LUKS1, no token, /crypto_keyfile.bin, no

@@ -1778,18 +1778,26 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   (dracut opens them all: no one-container rule), and only where the dump
   found that the key file opens it (`dracut_key.opens`, `cryptsetup open
   --test-passphrase`), never by a keyslot count.  A dump without `opens`
-  (older, or not as root, or under --sysroot) gets a note and no keyslot.
+  (older, or not as root, or under --sysroot) gets a note and no keyslot;
+  so does one whose `opens` leaves the container out (its device not
+  found), its note saying that.
   `opens` is the answer of the dump's one test of that file on that
   device, the same one its `content.key_files` record (below) reads
   (`crate::lukskeys::test_key`, run once per key file and device; a
-  container crypttab gives a key is left out, nothing tried, as the
-  record tries nothing there): true
+  container crypttab gives a key by load's own rule is left out, nothing
+  tried: the line `Layout::crypttab_entry` takes for it, named as its
+  open mapping or `UUID=` it, the one rule both use,
+  `load::layout::crypttab_line`; a line naming its device another way,
+  `/dev/vda2`, isn't load's line, and that container is tried; a key
+  file that isn't a plain file, the record's rule `plain_file`, is tried
+  nowhere: null and a warning): true
   where cryptsetup's exit 0 named a key slot no token holds (on a header
   where no token holds a key slot, LUKS1 as MocaccinoOS's, exit 0
   alone), false on exit 2,
   and null (tried, the answer unknown) for anything else: a token's slot,
   no slot named beside a token, another exit (no memory for argon2), the
-  time limit, a header the dump can't read; a dump warning says why.  A
+  time limit, a header the dump can't read, a key file that isn't a
+  plain one; a dump warning says why.  A
   LUKS2 header where a token (systemd-tpm2's) holds a key slot is tried
   with `--disable-external-tokens`, so a token is never that evidence.  A
   null gets a note saying the dump tried and the answer isn't known, and
@@ -1871,8 +1879,13 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   restored file is a regular file in the restored tree reached through no
   link (`readlink -f`); if not, it adds no slot of it, prints a
   `warning:`, and goes on (the temporary key is still removed, the new
-  passphrase's slot stays: crypttab doesn't name the file, so nothing at
-  boot needs it).  A recorded path the restore doesn't bring back or not
+  passphrase's slot stays: crypttab doesn't name the file, and an
+  initramfs that carries it asks for the passphrase instead).  The same
+  check guards dracut's `install_items` key file, recorded or not (its
+  keyslot comes from the dump's test, `dracut_key.opens`): an absolute
+  link would resolve in the rescue system.  mkinitcpio's FILES= file the
+  dump didn't record (pearOS's, by the keyslot count) is added as
+  before, unchecked.  A recorded path the restore doesn't bring back or not
   written plainly, a slot the LUKS version hasn't or a token holds, a
   `key_files` that isn't a list, a container whose name can't keep a
   temporary key or whose passphrase is a key group's: a note each, no

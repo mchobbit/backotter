@@ -2013,6 +2013,10 @@ phase_rebuild() {
     for ((i = 0; i < n; i++)); do
         qemu-img create -q -f qcow2 "${dst[i]}" "$(($(size_of "${imgs[i]}") + grow))"
     done
+    # t2-only: bs2
+    # (A case mode whose targets grow its disks by different amounts makes them again here.)
+    [[ -z $BS2_RUN ]] || ! declare -F bs2_targets >/dev/null || bs2_targets || return
+    # t2-only-end
     qemu-img create -q -f qcow2 "$R/decoy.qcow2" "$(size_of "$gimg")"
     # t2-only: rescue
     # (bko-rescue names a disk by its model, size and serial.  illumos' scan reports no

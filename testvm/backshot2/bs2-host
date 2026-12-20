@@ -15,6 +15,10 @@ never the shared ~/backotter-work/testvm.
                                          (ht1-bs2.sh) what a case may take from the preparation, as shell
   bs2-host rescuer-key --image IMG --memory M --rfw=... --extra=... [--debs=...]
                                          (ht1-bs2.sh) the key of the rescuer's saved state
+  bs2-host bsd-scripts CASE LAYOUT OUT [--root MP] [--payload-dir DIR]
+                                         (bs2-bsd.sh) a BSD case's content drift as sh scripts and
+                                         payloads for its rescuer (bs2lib/bsd.py), its settings as shell
+                                         lines
   bs2-host tier0 SOURCE N [--from SEED] [--run RUN] [--keep-passes K]
                                          N new cases from SOURCE, through tier 0
   bs2-host tier0-cases CASE... [--run RUN]   given cases, through tier 0
@@ -1295,6 +1299,18 @@ def cmd_deep(a):
     sys.exit({"agrees": 0, "differs": 1, "none": 3, "missing": 4}[verdict])
 
 
+def cmd_bsd_scripts(a):
+    """(bs2-bsd.sh) a BSD case's plant and change scripts and their payloads in OUT
+    (bs2lib/bsd.py scripts()), for the source whose dump is LAYOUT, and the settings it
+    reads, as shell."""
+    from bs2lib import bsd as B
+    try:
+        for line in B.scripts(C.read(a.case), dumpx.load(a.layout), a.out, a.root, a.payload_dir):
+            print(line)
+    except ValueError as e:
+        die(f"bsd-scripts: {e}", 1)
+
+
 def cmd_change(a):
     from bs2lib import content as CT
     c = C.read(a.case)
@@ -2077,6 +2093,12 @@ def main():
     x.add_argument("case")
     x.add_argument("root")
     x.add_argument("--layout", help="the drifted layout (bs2-host apply's): what the restore makes, for the limits it sets")
+    x = s.add_parser("bsd-scripts")
+    x.add_argument("case")
+    x.add_argument("layout", help="the source's dump: where /srv/bs2 is, on what")
+    x.add_argument("out", help="the directory the scripts and payloads go in")
+    x.add_argument("--root", default="/mnt/src", help="the source's mount point in the rescuer")
+    x.add_argument("--payload-dir", default="/root", help="where the rescuer keeps a payload while its script runs")
     x = s.add_parser("change")
     x.add_argument("case")
     x.add_argument("root")
@@ -2139,7 +2161,7 @@ def main():
     x.add_argument("source", nargs="?", default="alpine324")
     a = p.parse_args()
     {"source": cmd_source, "room": cmd_room, "prepared": cmd_prepared, "rescuer-key": cmd_rescuer_key, "tier0": cmd_tier0, "tier0-cases": cmd_tier0_cases, "gen": cmd_gen, "caps": cmd_caps,
-     "tier1": cmd_tier1, "leftovers": cmd_leftovers, "apply": cmd_apply, "plant": cmd_plant, "change": cmd_change, "deep": cmd_deep, "enqueue": cmd_enqueue, "queue": cmd_queue, "shrink": cmd_shrink, "reserve": cmd_reserve, "shared": cmd_shared, "lane": cmd_lane}[a.cmd](a)
+     "tier1": cmd_tier1, "leftovers": cmd_leftovers, "apply": cmd_apply, "plant": cmd_plant, "bsd-scripts": cmd_bsd_scripts, "change": cmd_change, "deep": cmd_deep, "enqueue": cmd_enqueue, "queue": cmd_queue, "shrink": cmd_shrink, "reserve": cmd_reserve, "shared": cmd_shared, "lane": cmd_lane}[a.cmd](a)
 
 
 if __name__ == "__main__":

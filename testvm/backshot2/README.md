@@ -367,8 +367,9 @@ load itself.
 | A2 every built Linux source at tiers 1 and 2 | `bs2lib/sources.py` (the source table), `bs2lib/room.py` (`scratch()`: RAM or SSD), bs2-host's queue (the SSD lane), `tests/test_bs2_sources.py`, `tests/test_bs2_placement.py` |
 | A3 ZFS, md, more than one disk (Linux) | `bs2lib/sources.py` (built since 2026-12-17: ht1.sh and `ht1-bs2.sh` take every dumped disk), `bs2lib/case.py` `touches_esp` (an ESP on md), `bs2lib/slim.py` `A3_WHOLE` |
 | A4-A6 the BSDs, illumos, Haiku, Redox (tier 0) | `bs2lib/families/` `freebsd.py`, `netbsd.py`, `openbsd.py`, `dragonfly.py`, `illumos.py`, `haiku.py`, `redox.py` and `_other.py` (what they share); tier 0 from the corpus dump (bs2-host `source_from_corpus()`); `tests/test_family_other.py`, `tests/test_bs2_tier0only.py` |
-| A6 Haiku at tier 1 | `ht1-bsd-bs2-haiku.sh` (ht1-bsd.sh's `HT_VARIANT=bs2` hooks for Haiku, called from its `# t2-only: bs2` blocks), family `tier1` "ht1-bsd" (`bs2lib/sources.py` `no_prep()`, `platform()`: no preparation, the corpus dump to draw from, Haiku's own bko-holt and rustic-bko), `tests/test_bs2_haiku.py`; docs/design/bs2-all.md "Haiku's tier 1, built" |
+| A4 the BSDs' tiers 1 and 2 | `bs2lib/bsd.py` (sources, bins, content on UFS/FFS: the plant and change scripts), `bs2-bsd.sh` (the case mode ht1-bsd.sh sources for `HT_VARIANT=bs2` through `ht1-bsd-bs2-{freebsd,netbsd,openbsd,dragonfly}.sh`: Haiku's hooks), bs2-host `bsd-scripts`; `tests/test_family_bsd_tier1.py` |
 | A5 illumos at tiers 1 and 2 (HoltTest2's four guests; tier 2 oi2610) | `ht1-bsd-bs2-illumos.sh` (ht1-bsd.sh's case mode for illumos, its `# t2-only: bs2` hooks), `bs2lib/illumos_t1.py` (tier 2's PCI slots), `tests/test_bs2_illumos.py`; docs/design/bs2-all.md "illumos at tiers 1 and 2" |
+| A6 Haiku at tier 1 | `ht1-bsd-bs2-haiku.sh` (ht1-bsd.sh's `HT_VARIANT=bs2` hooks for Haiku, called from its `# t2-only: bs2` blocks), family `tier1` "ht1-bsd" (`bs2lib/sources.py` `no_prep()`, `platform()`: no preparation, the corpus dump to draw from, Haiku's own bko-holt and rustic-bko), `tests/test_bs2_haiku.py`; docs/design/bs2-all.md "Haiku's tier 1, built" |
 | A6 Sculpt OS | `bs2lib/families/sculpt.py`, `bs2-offline.sh` (its preparation and tier 1), `tests/test_family_sculpt.py` |
 | A7 content recipes per filesystem | `bs2lib/content.py`, `bs2lib/families/linux.py` `choose()`, `tests/test_family_content.py` |
 | A9 the BackShot2All word | `bs2` (`BackShot2All`), `bs2lib/allrun.py` (counts, SKIPPED, report, verdict), `tests/test_bs2_all.py` |
@@ -408,10 +409,12 @@ the sweep, the steer around known findings (`fail-003`'s for Alpine and
 every upstream UEFI GRUB, which runs only while `generate.KNOWN` names it:
 fixed since GENERATOR 5), tier 0's mode (`chroot`; NixOS, Sculpt OS and the
 systems other than Linux `plan`) and tier 1's driver (`tier1`: `ht1` ht1.sh,
-`offline` bs2-offline.sh, or None: none yet, so the source runs tier 0
+`offline` bs2-offline.sh, `ht1-bsd` ht1-bsd.sh's case mode (the BSDs, since
+2026-12-20: `bs2lib/bsd.py`), or None: none yet, so the source runs tier 0
 only).  Every OS bko-holt supports has a family since 2026-12-17 (the BSDs,
 illumos, Haiku and Redox, `_other.py`: grow_only, tier 0 `plan`, no tier 1
-driver, no content drift); a dump of an OS with none is
+driver, no content drift; the BSDs since take tier 1 `ht1-bsd` and content
+on UFS and FFS); a dump of an OS with none is
 `families.skipped()` "unplanned" (`PLANNED` is empty).  Through
 `GENERATOR` 2, Alpine's cases were byte-identical to those drawn before the
 interface (`tests/golden/alpine.json`); each family's golden is rewritten
@@ -507,20 +510,20 @@ the boots behind the pins.
 
 `docs/design/bs2-all.md` is the plan; A2, A7 and A9 (the Linux lane),
 A6's Sculpt OS, A3 for Linux and the families and tier 0 of A4-A6 (the
-BSDs, illumos, Haiku, Redox) are built (2026-12-17); their tiers 1 and 2
-(no driver: ht1-bsd.sh takes no BackShot2 case, bs2-offline.sh takes Sculpt
-OS only) and A8 not.
+BSDs, illumos, Haiku, Redox) are built (2026-12-17), and the BSDs' tiers 1
+and 2 (2026-12-20: ht1-bsd.sh's `HT_VARIANT=bs2`, `bs2-bsd.sh`; no farm
+proof yet); illumos's, Haiku's and Redox's tiers 1 and 2 and A8 not.
 
 **Sources** (`bs2lib/sources.py`, read at run time): every guest of
 `holt/tests/corpus/index.tsv` with a `src.json`, amd64 only.  `classify()`
-says "built" (bs2 runs it: today 73, every Linux source with a family, ZFS,
-md and more than one disk too since 2026-12-17, and Sculpt OS), "tier0"
-(its family has no tier 1 driver: the BSDs, illumos, Haiku, Redox, 21
+says "built" (bs2 runs it: today 87, every Linux source with a family, ZFS,
+md and more than one disk too since 2026-12-17, Sculpt OS, and the 14 BSD
+sources since 2026-12-20), "tier0"
+(its family has no tier 1 driver: illumos, Haiku, Redox, 8
 today; bs2-host prepares it from its corpus dump, no boot, generation
 `corpus:HASH`; its lead runs its tier 0 sweep, it draws no tier 1 or 2
 case, and the word lists its tiers 1 and 2 as SKIPPED) or SKIPPED with the
-piece that builds it: A4 (freebsd15-geli-ufs: load wants its GELI
-passphrase, `--key-file`, which no case carries yet), A8 (BackShot1's real machines),
+piece that builds it: A8 (BackShot1's real machines),
 "later" (`EXCLUDE`: guix15-luks, LUKS1; pclinuxos and pclinuxos-bios, nothing
 of BackShot2 written for PCLinuxOS yet; mageia10, nor for Mageia; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; uc24-fde, not a HoltTest2 source).
 `uefi()` comes from the dump (tier 2 for those only, on the cases that
@@ -564,7 +567,7 @@ corpus RUN` (RUN-corpus), then `bs2 BackShot2All leftovers RUN` (RUN-lo).
 FAIL (any FAIL, the corpus's and leftovers' too), INCOMPLETE (rows short of
 the plan, a host that didn't answer, HARNESS, INVALID or UNSUPPORTED rows,
 the corpus or leftovers not run), PARTIAL PASS (all passed, something
-SKIPPED: every run until A4-A6's tiers 1 and 2 and A8 are in) or PASS.  Its rows in Test2's
+SKIPPED: every run until A5-A6's tiers 1 and 2 and A8 are in) or PASS.  Its rows in Test2's
 ledger say word `BackShot2All` (`BS2_WORD`, passed on like `BS2_HOLT`);
 BackShot2's say `BackShot2`.
 

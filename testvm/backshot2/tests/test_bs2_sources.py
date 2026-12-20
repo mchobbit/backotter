@@ -49,15 +49,12 @@ class Table(unittest.TestCase):
                 self.assertIn(g, S.tier0_only())
                 self.assertNotIn(g, S.skipped())
                 self.assertIn("tier 0 only; tiers 1 and 2 skipped", c.phrase())
-        self.assertIn("ht1-bsd.sh", S.classify("freebsd15").why)
+        self.assertIn("ht1-bsd.sh", S.classify("omnios60").why)
         self.assertIn("bs2-offline.sh takes Sculpt OS only", S.classify("redox").why)
         self.assertEqual(set(S.tier0_only()) & set(S.built()), set())
         self.assertTrue(S.corpus_gen("freebsd15").startswith("corpus:"))
         self.assertEqual(len(S.corpus_gen("freebsd15")), len("corpus:") + 16)
         self.assertIsNone(S.corpus_gen("nosuch"))
-        c = S.classify("freebsd15-geli-ufs")   # (load wants its GELI passphrase: EXCLUDE)
-        self.assertEqual((c.status, c.piece), (S.SKIPPED, "A4"))
-        self.assertIn("--key-file", c.why)
 
     def test_the_rest_skipped_with_a_lane(self):
         c = S.classify("guix15-luks")
@@ -95,7 +92,7 @@ class Table(unittest.TestCase):
                   "fedora44-uefi", "nixos2605", "solus49", "ubuntu26-luks"):
             self.assertIn(g, b)
         for g in b:
-            if g not in S.ALPINE_SOURCES:
+            if g not in S.ALPINE_SOURCES and S.platform(g) == "linux":   # (multi() is Linux's: the BSDs' ZFS roots too)
                 d = S.dump(g)
                 self.assertEqual(S.multi(d) is None, len(dumpx.disks(d)) == 1 and g not in A3 + ["guix15-zfs", "truenas25",
                                  "ubuntu24", "void-zbm", "void-zbm-enc", "proxmox9"] + ILLUMOS_BUILT, g)

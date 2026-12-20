@@ -34,7 +34,8 @@ class Host(unittest.TestCase):
         shutil.rmtree(self.tmp)
 
     def test_generation_is_the_corpus_dumps(self):
-        self.assertEqual(self.H.generation("freebsd15"), S.corpus_gen("freebsd15"))
+        for s in S.tier0_only()[:1]:   # (the BSDs', Haiku's and illumos' built ones are no_prep(): their guests' generation)
+            self.assertEqual(self.H.generation(s), S.corpus_gen(s))
         self.assertTrue(self.H.generation("omnios58").startswith("corpus:"))   # (omnios60 is built: illumos' case mode)
 
     def test_ready_from_the_corpus_dump(self):
@@ -62,8 +63,8 @@ class Bs2(unittest.TestCase):
         out = mock.Mock(returncode=0, stdout="@ceiling 9.0 10.1\ndebian13\n")
         with mock.patch.object(B, "ssh", return_value=out), mock.patch.object(B, "RUN_HOSTS", {"cage": "cage"}), \
                 mock.patch.object(B, "disk_ok", return_value=False):
-            have = B.held(["debian13", "freebsd15", "redox"])
-        self.assertEqual(have["cage"], {"debian13", "freebsd15", "redox"})
+            have = B.held(["debian13", "omnios58", "redox"])   # (freebsd15: built since the BSDs' tier 1)
+        self.assertEqual(have["cage"], {"debian13", "omnios58", "redox"})
         bad = mock.Mock(returncode=255, stdout="")
         with mock.patch.object(B, "ssh", return_value=bad), mock.patch.object(B, "RUN_HOSTS", {"cage": "cage"}):
             self.assertEqual(B.held(["freebsd15"])["cage"], set())
@@ -74,7 +75,7 @@ class Bs2(unittest.TestCase):
             self.assertIn(s, B.HOME)
             self.assertEqual(B.n_of(20, s), 0)
             self.assertEqual(B.tier2_of(s, list(B.SOURCES)), 0)
-        self.assertNotIn("freebsd15-geli-ufs", B.SOURCES)
+        self.assertNotIn("guix15-luks", B.SOURCES)
 
 
 if __name__ == "__main__":

@@ -194,8 +194,6 @@ def answer(dialog, kind, payload=None, n=None):
         for k in keys:
             if k in payload:
                 a[k] = payload[k]
-        if dialog["type"] == "choose" and "typed" in a:
-            a.pop("pick", None)
     elif kind == "button":
         if not _is_int(n):
             raise ProtocolError("bad field n")
@@ -242,9 +240,13 @@ def redact(obj):
     return obj
 
 
-def debug_line(direction, obj):
-    """What --debug prints for one message: redacted, the words list cut."""
+def debug_line(direction, obj, hide_notice=False):
+    """What --debug prints for one message: redacted, the words list cut;
+    with hide_notice (a refusal of a password, passphrase or the words,
+    which may name what was typed) its notice as its length only."""
     r = redact(obj)
+    if hide_notice and isinstance(r, dict) and isinstance(r.get("notice"), str):
+        r["notice"] = "<%d chars>" % len(r["notice"])
     if isinstance(r, dict) and isinstance(r.get("list"), list) and len(r["list"]) > 4:
         r["list"] = r["list"][:3] + ["... %d words" % len(r["list"])]
     return "%s %s" % (direction, json.dumps(r, ensure_ascii=False, separators=(",", ":")))
@@ -277,6 +279,8 @@ def describe_end(code, signal=None, bye=None, start_error=None):
         return "the handshake failed or too many bad answers (exit 3)"
     if code is not None and code > 128:
         return "stopped by signal %d (exit %d)" % (code - 128, code)
+    if code is None:
+        return "ended abnormally"
     return "exited with code %s" % code
 
 

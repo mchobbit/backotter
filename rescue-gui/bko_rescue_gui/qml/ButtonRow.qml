@@ -35,6 +35,7 @@ Item {
             onItemRemoved: row.recalc()
             BkoButton {
                 spec: modelData
+                objectName: "button:" + (modelData.act || "")
                 compactSize: row.compactSize
                 onClicked: row.pressed(modelData)
             }

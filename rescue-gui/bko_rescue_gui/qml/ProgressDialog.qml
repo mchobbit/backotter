@@ -37,6 +37,9 @@ Frame {
         font.family: Theme.mono
         text: d.prog.line || ""
     }
+    // Once bko-rescue said done, a press would answer a dialog that has
+    // ended: the buttons and letters rest until the next dialog.
+    enabled: !d.prog.done
     ButtonRow {
         visible: (d.msg.hidden || []).length > 0
         width: parent.width

@@ -15,7 +15,9 @@ ApplicationWindow {
     Component.onCompleted: { Theme.winHeight = height; win.load() }
     onClosing: (close) => { close.accepted = false; bridge.close() }
 
-    readonly property var chrome: (bridge.view === "dialog" && bridge.dialog.chrome) ? bridge.dialog.chrome : ({})
+    // Set by load(): each read of bridge.dialog converts the whole message
+    // again (a view's may be megabytes), so it is read once there.
+    property var chrome: ({})
     property string loadedFor: ""
 
     readonly property var files: ({
@@ -28,16 +30,18 @@ ApplicationWindow {
 
     function load() {
         const v = bridge.view
-        let key = v, file = "", props = ({})
+        let key = v, file = "", props = ({}), dlg = null
         if (v === "dialog") {
-            key = "dialog:" + bridge.dialog.id
-            file = files[bridge.dialog.type] || ""
-            props = { msg: bridge.dialog }
+            dlg = bridge.dialog
+            key = "dialog:" + dlg.id
+            file = files[dlg.type] || ""
+            props = { msg: dlg }
         } else if (v === "shell") {
             file = "ShellNotice.qml"
         } else if (v === "fatal") {
             file = "Fatal.qml"
         }
+        chrome = (dlg && dlg.chrome) ? dlg.chrome : ({})
         if (key === loadedFor) return
         loadedFor = key
         loader.source = ""

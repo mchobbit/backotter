@@ -94,9 +94,8 @@ def main(argv=None):
     show(window, o.size)
     child.start()
     code = app.exec()
-    if child.running():
-        child.proc.kill()
-        child.proc.waitForFinished(2000)
+    # Not a SIGKILL at once: bko-rescue wipes its session's files on quit.
+    child.stop_now()
     del engine
     return code
 

@@ -9,6 +9,7 @@ import io
 import re
 import signal
 import sys
+import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -16,7 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 from harness import CANARY, Gui, hello, sample  # noqa: E402
-from PySide6.QtCore import Qt, QTimer  # noqa: E402
+from PySide6.QtCore import QPointF, Qt, QTimer  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
 K = Qt.Key
 SHIFT = Qt.KeyboardModifier.ShiftModifier
@@ -200,6 +202,32 @@ class Choose(Case):
         g.key(K.Key_Return)
         self.done(g)
 
+    def test_click_a_row_then_ok_picks_it_over_the_old_text(self):
+        # The found-stores screen: the last address typed is in the field
+        # and has the focus; a click on a found store, then on OK.
+        m = dict(sample("choose"), focus_field=True, value="sftp://bad")
+        g = self.gui([send(m), expect(id=4, answer="ok", pick=1)])
+        g.wait_dialog(4)
+        self.assertEqual(g.focus().objectName(), "field")
+        box = g.find("chooseList")
+        rows = box.property("rows")
+        self.assertEqual(len(rows), 2)
+        # The second of two rows: three quarters of the way down.
+        p = box.mapToScene(QPointF(box.width() / 2, box.height() * 0.75)).toPoint()
+        QTest.mouseClick(g.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+        harness.pump(20)
+        self.assertEqual(box.property("current"), 1)
+        g.click(g.find("button:ok"))
+        self.done(g)
+        self.assertNotIn("typed", g.answers()[0])
+
+    def test_spaces_typed_still_send_the_row(self):
+        m = dict(sample("choose"), focus_field=True, value="  ")
+        g = self.gui([send(m), expect(id=4, answer="ok", pick=0, typed="  ")])
+        g.wait_dialog(4)
+        g.key(K.Key_Return)
+        self.done(g)
+
 
 class Input(Case):
     def test_text_and_max(self):
@@ -228,6 +256,18 @@ class Password(Case):
         self.assertNotIn(CANARY, err.getvalue())
         self.assertIn('"secret":"<7 chars>"', err.getvalue())
         self.assertNotIn(CANARY, str(g.bridge.sent))
+
+    def test_a_paste_past_1024_bytes_is_cut_there(self):
+        # bko-rescue's secret::CAP; the field counts UTF-8 bytes, not
+        # characters (maximumLength counts UTF-16 units).
+        g = self.gui([send(sample("password")), expect(id=6, answer="ok", secret="\u00e9" * 512)])
+        g.wait_dialog(6)
+        field = g.focus()
+        field.setProperty("text", "\u00e9" * 600)
+        harness.pump(20)
+        self.assertEqual(len(field.property("text")), 512)
+        g.key(K.Key_Return)
+        self.done(g)
 
     def test_other_button(self):
         g = self.gui([send(sample("password")), expect(id=6, answer="button", n=1)])
@@ -360,7 +400,7 @@ class View(Case):
         g.wait_dialog(12)
         view = g.find("view")
         self.assertEqual(g.focus().objectName(), "view")
-        flick = [c for c in view.childItems() if c.metaObject().className().startswith("QQuickFlickable")][0]
+        flick = g.find("viewLines")
         g.key(K.Key_End)
         self.assertGreater(flick.property("contentY"), 0)
         g.key(K.Key_Home)
@@ -371,7 +411,42 @@ class View(Case):
         self.done(g)
 
 
+class BigView(Case):
+    def test_fifty_thousand_lines_keep_the_loop(self):
+        # About 3.3 MB: under the 4 MiB a line from bko-rescue may take.
+        lines = ["%06d  restore: wrote /usr/lib/x86_64-linux-gnu/libfoo.so.%d" % (i, i) for i in range(50_000)]
+        lines[7] += "  " + "x" * 300   # one wide line: the view scrolls sideways
+        m = dict(sample("view"), lines=lines)
+        g = self.gui([send(m), expect(id=12, answer="ok")])
+        fired = []
+        t = QTimer()
+        t.timeout.connect(lambda: fired.append(time.monotonic()))
+        t.start(50)
+        g.wait_dialog(12, 20000)
+        t.stop()
+        gaps = [b - a for a, b in zip(fired, fired[1:])]
+        print("50k-line view: %d timer ticks, longest gap %.2f s" % (len(fired), max(gaps or [0])), file=sys.stderr)
+        self.assertGreater(len(fired), 1)
+        self.assertLess(max(gaps), 3.0)
+        lv = g.find("viewLines")
+        g.key(K.Key_End)
+        self.assertGreater(lv.property("contentY"), 0)
+        g.key(K.Key_Right)
+        self.assertGreater(lv.property("contentX"), 0)
+        g.key(K.Key_Return)
+        self.done(g)
+
+
 class Progress(Case):
+    def test_no_press_after_done(self):
+        g = self.gui([send(sample("progress")), send({"type": "tick", "id": 13, "done": True}),
+                      {"sleep": 400}, send(sample("message"))], end=False)
+        g.wait_dialog(13)
+        harness.wait(lambda: g.bridge.progress.get("done"), what="done")
+        g.key(K.Key_L, "l")
+        g.wait_dialog(11)
+        self.assertEqual(g.answers(), [])
+
     def test_ticks_keep_the_loop_and_hidden_key(self):
         g = self.gui([send(sample("progress")), {"ticks": {"id": 13, "count": 200, "every_ms": 3}},
                       {"sleep": 100}, expect(id=13, answer="button", n=2)])
@@ -502,6 +577,38 @@ class Ending(Case):
         harness.wait(lambda: g.bridge.fatal.get("ended"), what="ended")
         self.assertEqual(g.bridge.fatal["words"], "finished")
         self.assertEqual(g.bridge.fatal["bye"]["why"], "done")
+
+    def test_restart_while_stopping_waits_for_the_end(self):
+        # An `error` makes the GUI quit bko-rescue, which takes its time
+        # (here 1.5 s); Restart pressed meanwhile starts the new one after.
+        g = self.gui([send(sample("menu")), send({"type": "error", "id": 1, "why": "bad field pick"}),
+                      {"sleep": 1500}, {"exit": 0}], end=False)
+        g.wait_view("fatal")
+        self.assertFalse(g.bridge.fatal.get("ended"))
+        self.assertEqual(g.focus().property("text"), "Restart")
+        g.key(K.Key_Return)
+        harness.wait(lambda: g.bridge.fatal.get("restarting"), 2000, "restarting")
+        self.assertIn("Restarting once", g.find("endWords").property("text"))
+        # A new bko-rescue (the same script: it errs again at once).
+        harness.wait(lambda: len([m for m in g.received() if m.get("type") == "hello"]) == 2, 8000, "a second hello")
+
+    def test_the_end_of_a_long_stderr_shows(self):
+        err = "".join("line %d of the log\n" % i for i in range(1, 81)) + "thread 'main' panicked at the end\n"
+        g = self.gui([{"stderr": err}, {"exit": 101}])
+        g.wait_view("fatal")
+        harness.wait(lambda: g.bridge.fatal.get("ended"), what="ended")
+        harness.pump(60)
+        f = g.find("stderrView")
+        bottom = f.property("contentHeight") - f.property("height")
+        self.assertGreater(bottom, 0)
+        self.assertAlmostEqual(f.property("contentY"), bottom, delta=1)
+        self.assertIn("panicked at the end", g.bridge.fatal["stderr"])
+
+    def test_dialogs_after_the_end_screen_are_ignored(self):
+        g = self.gui([send({"type": "error", "id": 0, "why": "x"}), send(sample("menu"))], end=False)
+        g.wait_view("fatal")
+        harness.pump(300)
+        self.assertEqual(g.bridge.view, "fatal")
 
     def test_version_mismatch(self):
         g = Gui([send({"bko_rescue_ui": 2, "type": "hello", "program": "bko-rescue", "version": "9"}),

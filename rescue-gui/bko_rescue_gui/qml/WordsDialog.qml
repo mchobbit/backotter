@@ -67,6 +67,8 @@ Frame {
                     objectName: "word" + index
                     cells: d.wordMax
                     maximumLength: d.wordMax
+                    // In clear: no mouse selection, so no copy of a word.
+                    selectByMouse: false
                     validator: RegularExpressionValidator { regularExpression: /[A-Za-z]*/ }
                     onActiveFocusChanged: if (activeFocus) d.focusWord = index
                     onTextEdited: if (text !== text.toLowerCase()) text = text.toLowerCase()

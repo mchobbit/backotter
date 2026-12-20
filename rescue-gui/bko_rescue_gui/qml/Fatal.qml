@@ -25,7 +25,9 @@ Frame {
     PText {
         width: parent.width
         objectName: "endWords"
-        text: d.f.ended ? "bko-rescue " + d.f.words + "." : "Waiting for bko-rescue to end."
+        text: d.f.ended ? "bko-rescue " + d.f.words + "."
+                        : (d.f.restarting ? "Restarting once bko-rescue has ended (it wipes its files first)."
+                                          : "Waiting for bko-rescue to end (it wipes its files first).")
     }
     PText {
         width: parent.width
@@ -40,23 +42,49 @@ Frame {
         font.pixelSize: Theme.small
         text: "The last lines bko-rescue wrote:"
     }
+    // The end of stderr is what matters (a panic's message): shown first,
+    // the rest above it by arrows, PgUp, PgDn, Home, End or the mouse.
     Rectangle {
         visible: (d.f.stderr || "").length > 0
         width: parent.width
         height: Math.min(errText.implicitHeight + 2 * Theme.gap, Theme.px(260))
         radius: Theme.px(6)
         color: "#F9FAFB"
-        border.width: 1
-        border.color: Theme.border
-        clip: true
-        PText {
-            id: errText
-            x: Theme.gap; y: Theme.gap
-            width: parent.width - 2 * Theme.gap
-            wrapMode: Text.WrapAnywhere
-            font.family: Theme.mono
-            font.pixelSize: Theme.small
-            text: d.f.stderr || ""
+        border.width: errFlick.activeFocus ? Theme.ring : 1
+        border.color: errFlick.activeFocus ? Theme.accent : Theme.border
+        Flickable {
+            id: errFlick
+            objectName: "stderrView"
+            anchors.fill: parent
+            anchors.margins: Theme.gap
+            clip: true
+            contentWidth: width
+            contentHeight: errText.implicitHeight
+            readonly property real endY: Math.max(0, contentHeight - height)
+            boundsBehavior: Flickable.StopAtBounds
+            activeFocusOnTab: true
+            onEndYChanged: contentY = endY
+            Component.onCompleted: contentY = endY
+            function by(dy) { contentY = Math.max(0, Math.min(endY, contentY + dy)) }
+            Keys.onPressed: (e) => {
+                const line = errText.font.pixelSize * 1.4, page = height - line
+                if (e.key === Qt.Key_Up) by(-line)
+                else if (e.key === Qt.Key_Down) by(line)
+                else if (e.key === Qt.Key_PageUp) by(-page)
+                else if (e.key === Qt.Key_PageDown) by(page)
+                else if (e.key === Qt.Key_Home) contentY = 0
+                else if (e.key === Qt.Key_End) contentY = endY
+                else return
+                e.accepted = true
+            }
+            PText {
+                id: errText
+                width: errFlick.width
+                wrapMode: Text.WrapAnywhere
+                font.family: Theme.mono
+                font.pixelSize: Theme.small
+                text: d.f.stderr || ""
+            }
         }
     }
 }

@@ -1,7 +1,8 @@
 """The protocol, no Qt (docs/design/ui.md, "Development and tests", 1).
 
-Every line of the samples decodes: tests/samples.jsonl here and, once
-pipe.rs writes it, the shared golden rescue/tests/pipe-samples.jsonl.
+Every line of the samples decodes: tests/samples.jsonl here and the shared
+golden rescue/tests/pipe-samples.jsonl, which pipe.rs's tests write; and
+the samples the dialog tests and shots use have the golden's shape.
 """
 
 import json
@@ -42,12 +43,33 @@ class Samples(unittest.TestCase):
         self.assertEqual(set(P.DIALOGS) | set(P.OTHERS), seen)
 
     def test_shared_golden(self):
-        if not GOLDEN.exists():
-            self.skipTest("rescue/tests/pipe-samples.jsonl isn't written yet (pipe.rs)")
+        # Not a skip: a golden moved or renamed must not pass unnoticed.
+        self.assertTrue(GOLDEN.exists(), "%s is missing" % GOLDEN)
         seen = set()
         for l in lines(GOLDEN):
             seen.add(P.decode(l)["type"])
         self.assertEqual(set(P.DIALOGS) | set(P.OTHERS), seen)
+
+    def test_samples_have_the_goldens_shape(self):
+        """samples.jsonl (the dialog tests' and the shots') is written by
+        hand: each message has the keys of one of the golden's messages of
+        its type, its chrome the golden's chrome keys, and each button the
+        keys of a golden button of its act."""
+        gold = [P.decode(l) for l in lines(GOLDEN)]
+        shapes, chrome, buttons = {}, set(), {}
+        for m in gold:
+            shapes.setdefault(m["type"], set()).add(frozenset(m))
+            if isinstance(m.get("chrome"), dict):
+                chrome.add(frozenset(m["chrome"]))
+            for b in (m.get("buttons") or []) + (m.get("hidden") or []):
+                buttons.setdefault(b.get("act"), set()).add(frozenset(b))
+        for m in samples():
+            with self.subTest(type=m["type"], id=m.get("id")):
+                self.assertIn(frozenset(m), shapes[m["type"]], sorted(m))
+                if "chrome" in m:
+                    self.assertIn(frozenset(m["chrome"]), chrome)
+                for b in (m.get("buttons") or []) + (m.get("hidden") or []):
+                    self.assertIn(frozenset(b), buttons.get(b.get("act"), {frozenset(b)}), b)
 
     def test_hello_first(self):
         self.assertEqual(P.check_hello(samples()[0])["program"], "bko-rescue")
@@ -167,7 +189,8 @@ class Answers(unittest.TestCase):
     def test_choose(self):
         m = dialog("choose")
         self.assertEqual(P.answer(m, "ok", {"pick": 1}), {"id": 4, "answer": "ok", "pick": 1})
-        self.assertEqual(P.answer(m, "ok", {"pick": 1, "typed": "/mnt"}), {"id": 4, "answer": "ok", "typed": "/mnt"})
+        # Both go: bko-rescue takes the row when what was typed is blank.
+        self.assertEqual(P.answer(m, "ok", {"pick": 1, "typed": "/mnt"}), {"id": 4, "answer": "ok", "pick": 1, "typed": "/mnt"})
 
     def test_buttons(self):
         m = dialog("password")
@@ -211,6 +234,13 @@ class Redaction(unittest.TestCase):
         P.redact(a)
         self.assertEqual(a["secret"], CANARY)
 
+    def test_a_secret_dialogs_refusal_is_hidden(self):
+        r = {"type": "refused", "id": 7, "notice": "Word 11: type more of it (tha: thank, that)."}
+        line = P.debug_line("<", r, hide_notice=True)
+        self.assertNotIn("tha", line)
+        self.assertIn('"notice":"<%d chars>"' % len(r["notice"]), line)
+        self.assertIn("tha", P.debug_line("<", r))
+
     def test_words_list_cut(self):
         self.assertLess(len(P.debug_line("<", dialog("words"))), 2000)
 
@@ -224,6 +254,7 @@ class Words(unittest.TestCase):
         self.assertIn("versions", P.describe_end(3, bye={"why": "version"}))
         self.assertIn("bad answers", P.describe_end(3, bye={"why": "faults"}))
         self.assertEqual(P.describe_end(7), "exited with code 7")
+        self.assertEqual(P.describe_end(None, None), "ended abnormally")
         self.assertIn("signal 15", P.describe_end(143))
         self.assertIn("could not be started", P.describe_end(None, start_error="No such file"))
 

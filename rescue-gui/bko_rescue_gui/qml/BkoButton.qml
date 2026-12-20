@@ -31,7 +31,8 @@ Button {
             anchors.verticalCenter: parent.verticalCenter
             text: b.spec.key || ""
             wrapMode: Text.NoWrap
-            color: b.primary ? Theme.chosen : Theme.muted
+            // White on the accent (#DBEAFE was about 4.25:1 at 13 px).
+            color: b.primary ? "#FFFFFF" : Theme.muted
             font.family: Theme.mono
             font.pixelSize: Theme.small
         }

@@ -35,6 +35,9 @@ def plain(v):
         return [plain(x) for x in v]
     if isinstance(v, float) and v.is_integer():
         return int(v)
+    if isinstance(v, str):
+        # A lone surrogate (a paste) can't be UTF-8: dropped, as a control is.
+        return "".join(c for c in v if not 0xD800 <= ord(c) <= 0xDFFF)
     return v
 
 
@@ -102,6 +105,9 @@ class Bridge(QObject):
     @Slot(object)
     def on_message(self, msg):
         t = msg.get("type")
+        if self._fatal:
+            # The end screen stays: a dialog sent while quitting is moot.
+            return
         if t in protocol.DIALOGS:
             self._dialog = msg
             self._notice = ""
@@ -213,8 +219,21 @@ class Bridge(QObject):
 
     @Slot()
     def restart(self):
-        if self.child is None or self.child.running():
+        """A new bko-rescue from the first screen; while the old one is
+        still ending (wiping its files), once it has ended."""
+        if self.child is None:
             return
+        if self.child.running():
+            self._after_end = self._really_restart
+            f = dict(self._fatal)
+            f["restarting"] = True
+            self._fatal = f
+            self.fatalChanged.emit()
+            self.child.quit()
+            return
+        self._really_restart()
+
+    def _really_restart(self):
         self._fatal = {}
         self.fatalChanged.emit()
         self._dialog = {}

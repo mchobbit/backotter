@@ -8,6 +8,13 @@ Frame {
     scrollBody: false
     keyLine: "Arrows, PgUp, PgDn, Home, End: scroll | Tab: next | Enter: close"
     focusItem: view
+    // Read once: each `msg.lines` would convert the whole list again.
+    readonly property var lines: msg.lines || []
+    readonly property int longest: {
+        let n = 0
+        for (let i = 0; i < lines.length; i++) n = Math.max(n, lines[i].length)
+        return n
+    }
     Item {
         id: view
         objectName: "view"
@@ -40,21 +47,30 @@ Frame {
             border.width: view.activeFocus ? Theme.ring : 1
             border.color: view.activeFocus ? Theme.accent : Theme.border
         }
-        Flickable {
+        // A ListView, not one Text: the log may be ~50k lines, and only
+        // the rows on screen are made and drawn.  Its width is the
+        // longest line's, measured once.
+        ListView {
             id: flick
+            objectName: "viewLines"
             anchors.fill: parent
             anchors.margins: Theme.gap
             clip: true
-            contentWidth: lines.implicitWidth
-            contentHeight: lines.implicitHeight
+            model: d.lines
+            readonly property real rowH: Math.ceil(fm.height)
+            contentWidth: Math.max(width, d.longest * fm.advanceWidth("M") + Theme.gap)
+            flickableDirection: Flickable.HorizontalAndVerticalFlick
             boundsBehavior: Flickable.StopAtBounds
+            reuseItems: true
             C.ScrollBar.vertical: C.ScrollBar { policy: flick.contentHeight > flick.height + 1 ? C.ScrollBar.AlwaysOn : C.ScrollBar.AlwaysOff }
             C.ScrollBar.horizontal: C.ScrollBar { policy: flick.contentWidth > flick.width + 1 ? C.ScrollBar.AlwaysOn : C.ScrollBar.AlwaysOff }
-            PText {
-                id: lines
+            delegate: PText {
+                required property string modelData
+                width: flick.contentWidth
+                height: flick.rowH
                 wrapMode: Text.NoWrap
                 font.family: Theme.mono
-                text: (d.msg.lines || []).join("\n")
+                text: modelData
             }
         }
     }

@@ -12,7 +12,13 @@ from . import protocol
 
 STDERR_KEEP = 64 * 1024
 QUIT_WAIT_MS = 10_000
-KILL_WAIT_MS = 5_000
+# After SIGTERM, which bko-rescue catches: it still releases its mounts and
+# wipes its session's files (a restore's job reaped, up to 5 s each), and
+# says bye only then.  SIGKILL would cut that off, so it comes late, for a
+# bko-rescue that is truly stuck.
+KILL_WAIT_MS = 50_000
+# The last dialogs whose refusals may quote what was typed.
+SECRET_DIALOGS = ("password", "passphrase", "words")
 
 
 class Child(QObject):
@@ -37,6 +43,7 @@ class Child(QObject):
         self.last_id = 0
         self.quitting = False
         self.faulted = False
+        self.last_type = None
         self._timers = []
 
     # ---- life
@@ -49,8 +56,11 @@ class Child(QObject):
         self.bye = None
         self.start_error = None
         self.last_id = 0
+        self.last_type = None
         self.quitting = False
         self.faulted = False
+        if self.proc is not None and not self.running():
+            self.proc.deleteLater()
         p = QProcess(self)
         p.setProgram(self.program)
         p.setArguments(["--ui=pipe"] + self.args)
@@ -75,7 +85,7 @@ class Child(QObject):
 
     def quit(self):
         """Send `quit`, close its stdin, then SIGTERM its pid after 10 s and
-        SIGKILL 5 s after that (only this child's pid, never by name)."""
+        SIGKILL 50 s after that (only this child's pid, never by name)."""
         if not self.running() or self.quitting:
             return
         self.quitting = True
@@ -94,6 +104,25 @@ class Child(QObject):
     def _kill(self):
         if self.running():
             self.proc.kill()
+
+    def stop_now(self):
+        """quit, waiting here (the event loop has ended): `quit` and EOF,
+        then SIGTERM, then SIGKILL, as `quit` spaces them."""
+        if not self.running():
+            return
+        self._cancel_timers()
+        try:
+            self.send(protocol.quit_answer(self.last_id))
+        except protocol.ProtocolError:
+            pass
+        self.proc.closeWriteChannel()
+        if self.proc.waitForFinished(QUIT_WAIT_MS):
+            return
+        self.proc.terminate()
+        if self.proc.waitForFinished(KILL_WAIT_MS):
+            return
+        self.proc.kill()
+        self.proc.waitForFinished(2000)
 
     def _later(self, ms, fn):
         t = QTimer(self)
@@ -143,7 +172,8 @@ class Child(QObject):
                 self._fault(str(e))
                 return
             if self.debug:
-                print(protocol.debug_line("<", msg), file=sys.stderr, flush=True)
+                hide = msg.get("type") == "refused" and self.last_type in SECRET_DIALOGS
+                print(protocol.debug_line("<", msg, hide_notice=hide), file=sys.stderr, flush=True)
             if not self.greeted:
                 try:
                     protocol.check_hello(msg)
@@ -162,6 +192,7 @@ class Child(QObject):
                 self.bye = msg
             if isinstance(msg.get("id"), int) and msg.get("type") in protocol.DIALOGS + ("shell",):
                 self.last_id = msg["id"]
+                self.last_type = msg.get("type")
             self.message.emit(msg)
             if self.faulted:
                 return

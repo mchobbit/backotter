@@ -13,7 +13,7 @@ FocusScope {
     property var buttons: msg.buttons || []
     property var hidden: msg.hidden || []
     property string notice: bridge.notice !== "" ? bridge.notice : (msg.notice || "")
-    property string keyLine: "Tab: next | Enter: OK | Esc: back"
+    property string keyLine: "Tab: next | Enter: OK" + (findAct("back") ? " | Esc: back" : "")
     property var payload: function () { return ({}) }
     property var escapeHook: null      // function() -> true when it handled Esc
     property var pressHook: null   // function(button) -> true when it handled it

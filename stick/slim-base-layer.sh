@@ -347,7 +347,8 @@ for p in "${plymouth_added[@]}"; do
     [[ $p != casper* && $p != initramfs-tools* ]] ||
         die "installing ${PLYMOUTH_PACKAGES[*]} pulled $p into the base"
 done
-mv -f "$OUT/boot-initrd.saved" "$boot_initrd"
+# A copy stays until tier 1's purge is done, which can fire the trigger again.
+cp -a "$OUT/boot-initrd.saved" "$boot_initrd"
 [[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] || die "putting the old /boot/initrd.img-$kver back failed"
 [[ $(ls -A "$ROOT/boot") == "$boot_names" ]] ||
     die "installing plymouth changed /boot's names:"$'\n'"$(diff <(echo "$boot_names") <(ls -A "$ROOT/boot"))"
@@ -403,6 +404,15 @@ if has_tier 1; then
     sort -rn <<<"$removed" | sed 's/^/  /' | tee -a "$REPORT"
     log "Total: $(awk '{ s += $1 } END { printf "%.1f MB", s / 1024 }' <<<"$removed")"
 fi
+# On arm64's base (26.04.1) the purge fires dracut's trigger too, and plymouth
+# is in by then, so that rebuild has it: the file from before the plymouth
+# install goes back once more.  No later step runs dpkg in the base.
+if [[ $(sha256sum <"$boot_initrd") != "$boot_initrd_sum" ]]; then
+    cp -a "$OUT/boot-initrd.saved" "$boot_initrd"
+    [[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] || die "putting the old /boot/initrd.img-$kver back failed"
+    log "Tier 1's purge rebuilt /boot/initrd.img-$kver; the one from before plymouth went back"
+fi
+rm -f "$OUT/boot-initrd.saved"
 
 # --- TIERS 2 and 3 -----------------------------------------------------------------
 # '*' must match '/' too, as in dpkg's path-exclude; bash's [[ == ]] does that.

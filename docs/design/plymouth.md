@@ -420,8 +420,20 @@ so that the 73 package updates since slim-20261120 don't count against the
 budget. The user chose (2026-12-20) to read the budget against that control:
 the squashfs is +5.73 MiB (792.9 MB against 787.2 MB) and the casper
 initrd, at `COMPRESSLEVEL=19`, +0.92 MiB, both within. The old
-`/boot/initrd.img` is kept, in the slim and so in the image. The arm64 slim
-(OQ13) is measured the same way on Bigfoot.
+`/boot/initrd.img` is kept, in the slim and so in the image.
+
+The arm64 slim (OQ13) was measured the same way on Bigfoot, 2026-12-20,
+from Bigfoot's `ubuntu-26.04.1-live-server-arm64.iso` (it has no 26.10
+arm64 ISO), as root in `bko.slice`:
+`/bkoscratch/imgbuild/plymouth/slim-20261220-arm64` against a same-day
+`control-20261220-arm64` built with the pre-plymouth script. The squashfs is
++6.04 MiB (955,518,976 B against 949,182,464 B; 480 packages against 444:
+plymouth's 30 and six X11 client libraries that tier 1 orphans without it)
+and the casper initrd, at `COMPRESSLEVEL=19`, +1.00 MiB (83,133,372 B
+against 82,089,392 B), both within. plymouth there is 0ubuntu8, not 26.10's
+0ubuntu10.1. Tier 1's purge fires dracut's trigger on arm64's base (not on
+amd64's), so slim-base-layer.sh puts the pre-plymouth `/boot/initrd.img`
+back a second time after tier 1.
 
 **The base's `/boot/initrd.img`.** PL1b, 2026-12-20: installing plymouth
 fires the trigger, and dracut rebuilds the base's `/boot/initrd.img` (34.0 to

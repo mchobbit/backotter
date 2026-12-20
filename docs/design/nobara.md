@@ -718,11 +718,29 @@ for it is `lib-nobara-g3` (a library row, drive unlock, no reinstall);
 
 ### Worth watching
 
-- **Bit flips on g3's stick.** A staged script changed on the drive
-  between stage (16:44) and to-stick (18:43), with nothing in the kernel
-  log. Until the cause is known, a run on g3 should check the drive's
-  staged files against their sources before it wipes anything. Whether to
-  test g3's stick or RAM is the user's call.
+- **Bit flips on g3's stick.** A staged script was found corrupt on the
+  drive at to-stick (18:43), with nothing in the kernel log; whether it was
+  written so at stage (16:44) or changed later is unknown. Until the cause
+  is known, a run on g3 should check the drive's staged files against
+  their sources before it wipes anything.
+  Hardware test, 2026-12-20 21:52-23:13 (user's request), from the
+  restored Nobara; all passed, nothing in the kernel log:
+  - the 79 staged files re-hashed (caches dropped) 3 h after the re-stage:
+    unchanged;
+  - 48 GiB of an AES-128-CTR stream written to the drive (26.5 min, about
+    32 MB/s), read back twice with caches dropped (5.7 min each, about
+    150 MB/s): both equal to the hash g3 took of what it wrote and to the
+    hash Bigfoot took of the same stream on its own;
+  - the stick's partitions 1-3 read raw twice: equal;
+  - 2 GiB in `/dev/shm` hashed 30 times: equal;
+  - `memtester 12G 1` (mlocked, 40 min; installed for the test, removed
+    after): every test ok, exit 0.
+
+  So the flip didn't reproduce: no sign of failing flash or bad RAM. Left
+  open: a one-off (a write at stage time, or the USB link), or a fault
+  that a full memtest86+ boot would catch (memtester can't reach the
+  kernel's and the page cache's memory). Hashing the drive's staged files
+  before each g3 wipe stays the guard.
 - **stage doesn't refresh everything on the drive.** After the re-stage
   only `bs1-lane` and `bs1-common-freebsd` differed from the sources:
   older copies that `backshot1 stage` doesn't replace. The Linux restore

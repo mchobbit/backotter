@@ -64,6 +64,7 @@
 {HOME}/backotter-work/tmp	infra	-	keep	-
 /bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
 /bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
+/bkoscratch/og2/host-check	record	days=14	archive-then-delete	results	*	host-check fault-guest's results and logs, one unit
 /bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
 /bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
 /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile

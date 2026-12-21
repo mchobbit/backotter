@@ -472,8 +472,9 @@ An OG2-11a unit test (fixed in 8f505d04) started a real job twice on
 2026-12-17, about 09:52Z and 10:02Z: run `og2-20261217-c1`, job
 `replay-replay.host-001`, on chopin under `cmp-run.sh --reserve 3 2`. The
 dispatchers were killed by pid. Its dir
-`chopin:~/backotter-work/og2/runs/og2-20261217-c1/` (job.json, launcher.*)
-is still there. Check that nothing of it runs, then remove the dir with the
+`chopin:/bkoscratch/og2/runs/og2-20261217-c1/replay-replay.host-001`
+(job.json, launcher.{pid,exit,log}; launcher pid 1545265, not running as of
+2026-12-21) is still there. Check that nothing of it runs, then remove the dir with the
 user's OK. Never reuse that run name. Do this before any og2 job runs on
 chopin.
 

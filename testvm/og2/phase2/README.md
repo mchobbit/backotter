@@ -21,7 +21,8 @@ Before Phase 2 og2 held its ledger rows in `OG2_ROOT/runs/RUN/ledger-held.jsonl`
 ## Applied
 
 - Steps 1-2 (FAMILIES, UNIT_DIRS, gate:selftest's harness lines): eb492abf
-- Steps 3-4 (janitor rows, the janitor's `fails` for og2): 0a4aea80. `janitor-fails.diff`'s
+- Steps 3-4 (janitor rows, the janitor's `fails` for og2): 0a4aea80 (the `host-check` row came
+  later; see step 3). `janitor-fails.diff`'s
   second hunk applied with fuzz 1 (offset 39): main's `faildays` branch (48129d21) now sits
   between its context lines; the change itself is as written (checked by hand).
 - Step 5 (preflight `--og2`): 9b001bfd, clean.
@@ -59,20 +60,28 @@ and in `testvm/test2/gate/layers.json`, gate `selftest`'s `harness`, after
 
 ## 3. Janitor rows (testvm/janitor-rules.tsv)
 
-Insert these seven lines (tab-separated, exactly as in `janitor-rules.og2.tsv` beside this file,
+Insert these eight lines (tab-separated, exactly as in `janitor-rules.og2.tsv` beside this file,
 which og2lib/janitor.py ROWS generates and test_og2_janitor checks) right after the line
 `{HOME}/backotter-work/tmp	infra	-	keep	-` (the top infra block), above every general rule
 (`{HOME}/backotter-work/*-wt` at :91 would otherwise take og2-wt as a 21-day leftover):
 
     /bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
     /bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
+    /bkoscratch/og2/host-check	record	days=14	archive-then-delete	results	*	host-check fault-guest's results and logs, one unit
     /bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
     /bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
     /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
     /bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
     {HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy
 
-Note: row 3 is kind `cache`, not §5.1's `leftover`: the janitor's own loader refuses
+Row 3 (`/bkoscratch/og2/host-check`) was added after Phase 2 (Phase 2's 0a4aea80 applied the
+other seven): `host-check fault-guest` (2a74dda4) leaves `fault-guest-STAMP.{json,exit,log}` flat in
+that dir on the host it ran on, and no row reached it. The janitor's units are dirs, so the dir is
+one unit, aged by its newest file: it stays while any result is under 14 days old (the controller's
+fault-guest.json names its log and preflight trusts that record for 7 days), then all of it is
+archived to Bigfoot's results set and deleted; the next check makes the dir again (mkdir -p).
+
+Note: row 4 is kind `cache`, not §5.1's `leftover`: the janitor's own loader refuses
 `leftover ... delete` ("delete is for rebuildable caches (kind cache) only", janitor
 load_rules). See "Contradictions" below.
 

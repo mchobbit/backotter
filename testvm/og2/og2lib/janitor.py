@@ -22,6 +22,12 @@ ROWS = (
     ("/bkoscratch/og2/corpus", "infra", "-", "keep", "-", "*", "og2's merged fuzz corpora"),
     ("/bkoscratch/og2/runs/*/*", "record", "days=7,fails", "archive-then-delete", "results", "*",
      "an og2 job's kept dir"),
+    # Added after Phase 2: host-check fault-guest's flat fault-guest-STAMP.{json,exit,log} (hostcheck.py
+    # HOST_DIR_REMOTE).  The janitor's units are dirs, so the dir is one unit, aged by its newest file:
+    # it stays while any result is under 14 days old (the controller's fault-guest.json names its log
+    # and preflight trusts that for 7), then all of it goes to Bigfoot's results set.
+    ("/bkoscratch/og2/host-check", "record", "days=14", "archive-then-delete", "results", "*",
+     "host-check fault-guest's results and logs, one unit"),
     # §5.1 says kind leftover; the janitor's loader allows delete for kind cache only (a plant copy
     # is og2-wt rsynced plus a patch: rebuildable), so cache (phase2/README.md, "Contradictions").
     ("/bkoscratch/og2/plant-*", "cache", "hours=12", "delete", "-", "*", "og2 prove's throwaway copies"),

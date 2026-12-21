@@ -944,13 +944,54 @@ class FatGeometry(Op):
         raise Invalid("fat_geometry is tier 3's, not drawn in milestone 1")
 
 
+def openbsd_label_grown(text, by_sectors):
+    """OpenBSD's disklabel TEXT (disklabel(8)'s, as bko-holt dumps it) on a
+    target BY_SECTORS bigger: what the restored disk's label reads.  OpenBSD
+    keeps c (the raw partition) and "total sectors" at the disk's own size,
+    and disklabel prints cylinders as total / sectors/cylinder; every other
+    line stays the source's (boundend too: load writes the source's).  bko-holt
+    057b38a0's openbsd_whole_disk(): bs2's replay-20261221-obsd
+    openbsd8-495b8c69e4020c85, +751828992 bytes, restored total sectors
+    35022848, cylinders 2180 (16065 a cylinder), c 35022848.  On a target
+    whose total is no more than the label's c, TEXT as it is (load leaves
+    the prototype alone there)."""
+    def num(key):
+        m = re.search(rf"(?m)^{re.escape(key)}:\s*(\d+)\s*$", text)
+        return int(m.group(1)) if m else None
+    total, spc = num("total sectors"), num("sectors/cylinder")
+    mc = re.search(r"(?m)^(\s*c:)(\s+)(\d+)", text)
+    if total is None or mc is None:
+        return text
+    new = total + by_sectors
+    if new <= int(mc.group(3)):
+        return text
+    field = mc.group(2) + mc.group(3)
+    out = text[:mc.start()] + mc.group(1) + (str(new).rjust(len(field)) if len(str(new)) < len(field) else " " + str(new)) + text[mc.end():]
+    out = re.sub(r"(?m)^total sectors:.*$", f"total sectors: {new}", out)
+    if spc:
+        out = re.sub(r"(?m)^cylinders:.*$", f"cylinders: {new // spc}", out)
+    return out
+
+
 class TargetSize(Op):
-    """target_size DISK: the target disk is SIZE_BYTES; the layout itself is unchanged."""
+    """target_size DISK: the target disk is SIZE_BYTES; the layout itself is unchanged,
+    but for what the target's own size rewrites in the restored dump: OpenBSD's
+    disklabel text on a bigger target (openbsd_label_grown).  A case draws one
+    target_size a disk (generate.py); a second one grows the label from where the
+    first left it."""
     name = "target_size"
     numeric = ("by_bytes",)
 
     def apply(self, d, e):
-        pass
+        if ((d.get("os") or {}).get("family")) != "openbsd":
+            return
+        dk = dumpx.disk(d, e.get("disk"))
+        if not dk or not isinstance(dk.get("disklabel"), str):
+            return
+        m = re.search(r"(?m)^bytes/sector:\s*(\d+)", dk["disklabel"])
+        bps = int(m.group(1)) if m else dumpx.sector(dk)
+        if e["by_bytes"] > 0 and e["by_bytes"] % bps == 0:
+            dk["disklabel"] = openbsd_label_grown(dk["disklabel"], e["by_bytes"] // bps)
 
     def build(self, d, params):
         dk = dumpx.disk(d, params.get("disk"))

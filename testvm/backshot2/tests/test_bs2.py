@@ -140,6 +140,31 @@ class TestApply(unittest.TestCase):
             self.assertEqual(d["storage"].get("swaps"), src["storage"].get("swaps"), name)
         self.assertEqual(seen, {"freebsd", "netbsd", "openbsd", "dragonfly"})
 
+    def test_openbsd_label_follows_a_bigger_target(self):
+        # replay-20261221-obsd's openbsd8-495b8c69e4020c85 (bko-holt 057b38a0): on a
+        # target 751828992 bytes bigger the restored label reads the disk's own total
+        # sectors and c, and cylinders = total / sectors/cylinder; nothing else moves.
+        o = corpus("openbsd8")
+        src = dumpx.disk(o)["disklabel"]
+        d = E.apply(o, [E.build(o, "target_size", {"disk": "sd0", "by_bytes": 751828992})])
+        got = dumpx.disk(d)["disklabel"]
+        changed = [(a, b) for a, b in zip(src.splitlines(), got.splitlines()) if a != b]
+        self.assertEqual(len(src.splitlines()), len(got.splitlines()))
+        self.assertEqual([b for _, b in changed], [
+            "cylinders: 2180", "total sectors: 35022848",
+            "  c:         35022848                0  unused                    "])
+        self.assertIn("boundend: 33554432", got)
+        self.assertEqual(json.dumps(E.apply(o, []), sort_keys=True), json.dumps(o, sort_keys=True))
+        # A smaller or equal target: the label as it was.
+        for by in (-1048576, 0):
+            d = E.apply(o, [{"op": "target_size", "disk": "sd0", "by_bytes": by}])
+            self.assertEqual(dumpx.disk(d)["disklabel"], src)
+        self.assertEqual(E.openbsd_label_grown(src, 0), src)
+        # Another family's target_size changes nothing in the dump.
+        f = corpus("freebsd15")
+        self.assertEqual(json.dumps(E.apply(f, [E.build(f, "target_size", {"disk": "vtbd0", "by_bytes": 512})]), sort_keys=True),
+                         json.dumps(f, sort_keys=True))
+
     def test_gap_and_swap_order(self):
         e = E.build(ALPINE, "resize", {"disk": "vda", "partition": 3, "by_sectors": -4096})
         d = E.apply(ALPINE, [e])

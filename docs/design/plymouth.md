@@ -601,7 +601,12 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
 - **Low RAM:** casper's warnings vanish under `quiet`, but
   `/run/backotter-lowmem` already makes the console say "low-RAM mode"
   (the launcher's RAM line), and the copy patch also sends a `plymouth
-  display-message`.
+  display-message`. That holds for both ways a boot runs from the stick:
+  the low-RAM mode (`bko.lowmem`, `bko.lowmem=auto` under 3.0 GiB) and a
+  run-from-RAM entry whose copy does not fit (casper's own MemFree + Cached
+  test, whose "Not enough free memory" warning `quiet` hides). PL10 found
+  the second sent nothing (F3); the patch now shows the console's own line,
+  "Not enough RAM to copy the stick: running from it; leave it plugged in".
 - **key-access** writes its notes to stderr, so to the journal
   (key-access:81, :178, :230, :237), and the remote-access text to
   `/run/backotter/remote-access`, which the console shows (its first notes).
@@ -960,7 +965,7 @@ with boot-test.py directly, and none has a checks file of its own.
 | `uefi-splash-slow` | `other>bko-rescue`, the stick throttled (QEMU `throttling.bps-total`) so kernel to console takes over 2 minutes | `failed-units` 0, `splash-quit`, the console up | by hand |
 | `uefi-splash-emergency` | `--test-args emergency`: `bko_test_args` adds systemd's short form `emergency`, since `systemd.unit=emergency.target` does not fit the 67 bytes next to the transport (PL8) | after 60 s the screendump is a text screen, not #1F2937; whether the serial getty still comes up (`systemd.wants=` adds to the boot's first unit) is PL10's to see | by hand |
 | `uefi-splash-panic` | `bko_test_args` adds a second, bogus `layerfs-path=` (casper takes the last: `parse_cmdline`, scripts/casper:32-69; PL1b) | the panic shell's text screen | by hand |
-| `uefi-splash-lowmem` | `other>bko-rescue-toram` in 2 GiB | no copy, the display-message, the console's low-RAM line | by hand |
+| `uefi-splash-lowmem` | `other>bko-rescue-toram` in a guest the copy does not fit, boot-test.py's `low_memory_mib` (896 MiB for PL10's image; PL10, for the user's OK: the spec said 2 GiB, where the 831 MiB copy fits and runs to 100%) | no copy, the display-message ("Not enough RAM to copy the stick ..."), the console's low-RAM line | by hand |
 | `uefi-release-top-splash` | a release image's "Back up this PC" (`SCREEN`, toram, `bko.lowmem=auto`, the boot's run), with the transport | the splash, `toram-progress`, then the existing `--backup-ram` checks | by hand |
 | `uefi-dryrun-splash` | `other>bko-rescue-dry-run` | `splash-shown`, `splash-quit`, bko-rescue in dry run | by hand |
 | `uefi-com2-menu` | OVMF with its terminal on COM2 only, the release image's menu | the menu is absent on COM2 (OQ16's loss, recorded), and present with `bko_menu=text` in boot.env (PL1a saw both, with the variable set in grub.cfg; `load_env` from boot.env is still open) | by hand |

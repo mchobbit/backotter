@@ -474,6 +474,49 @@ class InitrdAuto(Tmp):
 
 
 @unittest.skipUnless(SH, "needs sh")
+class InitrdNoFit(unittest.TestCase):
+    """make-img.sh's copy_live_to patch (ours_nofit): when the RAM copy doesn't fit, casper's
+    warning (which quiet hides) and, on a splash boot, the same news on the splash in the
+    console's words (docs/design/plymouth.md, "Failure visibility"; PL10's F3).  Run in sh
+    with a plymouth of the test's own."""
+
+    TEXT = "Not enough RAM to copy the stick: running from it; leave it plugged in"
+
+    def ours_nofit(self):
+        m = re.search(r"^    IFS= read -r -d '' ours_nofit <<'EOF' \|\| true\n(.*?)^EOF\n", MAKE_IMG.read_text(), re.S | re.M)
+        self.assertTrue(m, "no ours_nofit in make-img.sh")
+        return m.group(1)
+
+    def run_it(self, quiet, dev, ping=0):
+        stubs = (f'plymouth() {{ case "$1" in --ping) return {ping} ;; esac; echo "PLY $*"; }}\n'
+                 'log_warning_msg() { echo "WARN $*"; }\n'
+                 f'quiet={quiet}\ncopytodev={dev}\nfree_string=memory\nfreespace=600000\nsize=900000\n')
+        script = (stubs + 'f() {\n    if [ "${freespace}" -lt "${size}" ] ; then\n' + self.ours_nofit()
+                  + '        return 1\n    fi\n    echo copied\n}\nf; echo "rc=$?"\n')
+        r = subprocess.run([SH, "-c", script], capture_output=True, text=True, timeout=30)
+        return r.stdout
+
+    def test_splash_boot_says_it_on_the_splash(self):
+        self.assertEqual(self.run_it("y", "ram"), f"PLY display-message --text={self.TEXT}\nrc=1\n")
+
+    def test_without_quiet_the_warning_too(self):
+        out = self.run_it("n", "ram")
+        self.assertEqual(out, "WARN Not enough free memory (600000k < 900000k) to copy live media in ram.\n"
+                              f"PLY display-message --text={self.TEXT}\nrc=1\n")
+
+    def test_no_daemon_or_not_ram_no_message(self):
+        self.assertEqual(self.run_it("y", "ram", ping=1), "rc=1\n")
+        self.assertEqual(self.run_it("y", "/dev/sdb1"), "rc=1\n")
+
+    def test_the_console_says_the_same_and_the_build_checks_it(self):
+        console = (REPO / "stick" / "layer" / "usr" / "lib" / "backotter" / "console").read_text()
+        self.assertIn(f'echo "{self.TEXT}"', console)
+        t = MAKE_IMG.read_text()
+        self.assertIn('ours_copy=${ours_copy/$\'\\n\'"$stock_nofit"$\'\\n\'/$\'\\n\'"$ours_nofit"}', t)
+        self.assertIn('''$(grep -cF 'display-message --text="Not enough RAM to copy the stick' "$stage/scripts/casper") -eq 1''', t)
+
+
+@unittest.skipUnless(SH, "needs sh")
 class ChecksZram(Tmp):
     """checks.sh's zram0 check: half of RAM, all of it with bko.lowmem, at most 8 GiB."""
 

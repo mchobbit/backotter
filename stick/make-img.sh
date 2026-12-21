@@ -798,7 +798,8 @@ mapfile -t init_script < <(find "$work/initrd.x" -maxdepth 2 -name init -type f)
 # layerfs-path= chain and reads nothing beside it), and .disk/ (the marker,
 # the casper UUID, and .disk/info, which casper-bottom reads), and sizes the
 # tmpfs, and its test of MemFree + Cached (too little, and it warns and stays
-# on the stick), to that, with fs_size's 5% on top.  And before the copy, the
+# on the stick; on a splash boot, where quiet hides the warning, plymouth
+# says it too), to that, with fs_size's 5% on top.  And before the copy, the
 # automatic low-RAM mode (docs/design/boot-menu.md): with bko.lowmem=auto (the
 # top entries) on a PC with under 3.0 GiB (3,145,728 KiB) of MemTotal it
 # copies nothing, leaves /run/backotter-lowmem (MemTotal in KiB), and returns
@@ -945,8 +946,22 @@ EOF
         cp -a ${copyfrom}/* ${copyto}
     fi
 EOF
+    IFS= read -r -d '' stock_nofit <<'EOF' || true
+        [ "$quiet" != "y" ] && log_warning_msg "Not enough free ${free_string} (${freespace}k < ${size}k) to copy live media in ${copytodev}."
+EOF
+    stock_nofit=${stock_nofit%$'\n'}
+    IFS= read -r -d '' ours_nofit <<'EOF' || true
+        [ "$quiet" != "y" ] && log_warning_msg "Not enough free ${free_string} (${freespace}k < ${size}k) to copy live media in ${copytodev}."
+        # BackOtter (docs/design/plymouth.md, "Failure visibility"): a splash
+        # boot's quiet hides that warning, so the splash says it, in the
+        # console's own words (the launcher's RAM line), when plymouth runs.
+        if [ "${copytodev}" = "ram" ] && command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+            plymouth display-message --text="Not enough RAM to copy the stick: running from it; leave it plugged in" 2>/dev/null
+        fi
+EOF
     ours_copy=${stock_copy/$'\n'"$stock_size"$'\n'/$'\n'"$ours_size"}
     ours_copy=${ours_copy/$'\n'"$stock_cp"$'\n'/$'\n'"$ours_cp"}
+    ours_copy=${ours_copy/$'\n'"$stock_nofit"$'\n'/$'\n'"$ours_nofit"}
     copy_text=$(cat "$casper_script"; echo .)
     copy_text=${copy_text%.}
     copy_rest=${copy_text//"$stock_copy"/}
@@ -970,6 +985,7 @@ printf '%s' "${casper_text/"$stock_copy"/"$ours_copy"}" >"$stage/scripts/casper"
     $(grep -cF 'cp -a "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF '[ "${bko_kib}" -lt 3145728 ]' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF 'BackOtter: bko.lowmem: low-RAM mode' "$stage/scripts/casper") -eq 1 &&
+    $(grep -cF 'display-message --text="Not enough RAM to copy the stick' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF 'plymouth change-mode --system-upgrade' "$stage/scripts/casper") -eq 1 &&
     $(grep -cF '>>/run/backotter-toram-progress' "$stage/scripts/casper") -eq 2 ]] ||
     die "couldn't patch scripts/casper's copy_live_to"

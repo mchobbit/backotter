@@ -762,6 +762,8 @@ class SplashHarness(unittest.TestCase):
     TEXT = [(0, 0, 160, 100, (0, 0, 0))] + [(2, y, 120, y + 3, (200, 200, 200)) for y in range(2, 98, 6)]
     # The viewer early in the initrd (PL10, F5): black but for the subtitle.
     EMPTY_VIEWER = [(0, 0, 160, 100, (0, 0, 0)), (70, 90, 72, 91, (200, 200, 200))]
+    # systemd's emergency prompt (PL10's PNG 29): a few lines at the top of a black tty1.
+    EMERGENCY = [(0, 0, 160, 100, (0, 0, 0))] + [(0, y, 60, y + 1, (200, 200, 200)) for y in (1, 3, 5, 7)]
 
     def write_img(self, text, at=(4096, 70000)):
         tmp = tempfile.mkdtemp(prefix="pl8-img-")
@@ -1091,6 +1093,160 @@ class SplashHarness(unittest.TestCase):
         self.assertEqual(s.last_grub(5), -1.0)
         self.assertEqual(s.last_grub(), 5)
 
+    def test_frame_kind_lit(self):
+        kind = lambda boxes: BT.frame_kind(160, 100, ppm(160, 100, (0, 0, 0), boxes)[15:])
+        f = kind(self.EMERGENCY)
+        self.assertEqual(f["kind"], "black")
+        self.assertAlmostEqual(f["lit"], 240 / 16000)
+        self.assertAlmostEqual(f["lit_end"], 0.08)
+        self.assertEqual((kind([(0, 0, 160, 100, (0, 0, 0))])["lit"], kind([(0, 0, 160, 100, (0, 0, 0))])["lit_end"]),
+                         (0.0, 0.0))
+        self.assertAlmostEqual(kind(self.EMPTY_VIEWER)["lit_end"], 0.91)
+        # The theme's background is not lit; the splash's logo is.
+        self.assertGreater(kind(self.SPLASH)["lit"], 0.0)
+        self.assertAlmostEqual(kind([(0, 0, 160, 100, BT.THEME_RGB)])["lit"], 0.0)
+
+    def test_emergency_screen(self):
+        kind = lambda boxes: BT.frame_kind(160, 100, ppm(160, 100, (0, 0, 0), boxes)[15:])
+        self.assertTrue(BT.emergency_screen(kind(self.EMERGENCY)))
+        for name, boxes in (("empty viewer", self.EMPTY_VIEWER), ("a console's text", self.TEXT),
+                            ("splash", self.SPLASH), ("grub", self.GRUB), ("black", [(0, 0, 160, 100, (0, 0, 0))]),
+                            ("blue", [(0, 0, 160, 100, (0, 0, 170))]),
+                            ("a line too low", self.EMERGENCY + [(0, 40, 30, 41, (200, 200, 200))])):
+            with self.subTest(name):
+                self.assertFalse(BT.emergency_screen(kind(boxes)))
+        # PL10's frames (frames.txt and its PNGs): the prompt at 30.6 and 60 s; the empty viewer; the
+        # viewer with the boot messages.
+        self.assertTrue(BT.emergency_screen({"bg": 0.0, "lit": 0.00217, "lit_end": 0.091}))
+        self.assertTrue(BT.emergency_screen({"bg": 0.0, "lit": 0.00131, "lit_end": 0.096}))
+        self.assertFalse(BT.emergency_screen({"bg": 0.0, "lit": 0.00064, "lit_end": 0.831}))
+        self.assertFalse(BT.emergency_screen({"bg": 0.0, "lit": 0.0723, "lit_end": 0.971}))
+
+    def test_emergency_run(self):
+        e = {"kind": "black", "bg": 0.0, "lit": 0.002, "lit_end": 0.09}
+        f = lambda t, kind, **kw: dict({"t": t, "kind": kind, "bg": 0.0, "lit": 0.0, "lit_end": 0.0}, **kw)
+        em = lambda t: dict(e, t=t)
+        # OVMF's lines at the top before GRUB: no splash yet, so no run.
+        self.assertEqual(BT.emergency_run([em(1), em(2), em(3)]), [])
+        frames = [em(1), f(4, "grub", bg=0.97), f(9, "splash", bg=0.98), f(20, "black"), em(30), em(31), em(32)]
+        self.assertEqual([x["t"] for x in BT.emergency_run(frames)], [30, 31, 32])
+        # Something else after the prompt ends the run; the splash again ends it too.
+        self.assertEqual(BT.emergency_run(frames + [f(33, "other", bg=0.0, lit=0.9, lit_end=1.0)]), [])
+        self.assertEqual(BT.emergency_run(frames + [f(33, "splash", bg=0.98)]), [])
+        self.assertEqual([x["t"] for x in BT.emergency_run(frames[:5] + [f(31, "black"), em(32)])], [32])
+
+    def emergency_pass(self, seq, by_s):
+        """emergency_wait and emergency_checks over a mocked QMP (frame N of the thread's is SEQ[N],
+        the last repeated) and a serial line with GRUB's countdown and nothing after; BY_S for
+        EMERGENCY_BY_S.  The checks and the Screens."""
+        tmp = tempfile.mkdtemp(prefix="pl10-emergency-")
+        self.addCleanup(shutil.rmtree, tmp)
+        state = {"n": 0}
+
+        def qmp(sock, command, arguments=None, timeout=30):
+            self.assertEqual(command, "screendump")
+            frame = ppm(160, 100, (0, 0, 0), seq[min(state["n"], len(seq) - 1)])
+            state["n"] += 1
+            with open(arguments["filename"], "wb") as fh:
+                fh.write(frame)
+            return {}
+
+        def expect(*pats, timeout, nudge=None):
+            if pats[0] is not BT.NEVER:
+                return 0
+            BT.time.sleep(min(timeout, 0.01))
+            raise TimeoutError("nothing")
+        con = mock.Mock()
+        con.expect.side_effect = expect
+        with mock.patch.object(BT, "qmp", qmp), mock.patch.object(BT, "SCREEN_STEP", 0.01), \
+                mock.patch.object(BT, "EMERGENCY_BY_S", by_s):
+            s = BT.Screens(os.path.join(tmp, "q"), tmp, os.path.join(tmp, "out"), BT.time.monotonic())
+            try:
+                grub_t = BT.emergency_wait(con, s)
+                checks = BT.emergency_checks(s, grub_t)
+            finally:
+                s.stop()
+        return dict((n, (ok, d)) for n, ok, d in checks), s
+
+    def test_emergency_pass(self):
+        # PL10's run: GRUB, the splash, a black gap, then the prompt: done as soon as it holds.
+        seq = [[(0, 0, 160, 100, (0, 0, 0))]] + [self.GRUB] * 2 + [self.SPLASH] * 4 + \
+              [[(0, 0, 160, 100, (0, 0, 0))]] * 2 + [self.EMERGENCY]
+        got, s = self.emergency_pass(seq, 30.0)
+        self.assertEqual(list(got), ["grub-theme", "splash-shown", "emergency-screen"])
+        self.assertTrue(all(ok for ok, _ in got.values()), got)
+        self.assertLess(s.frames[-1]["t"], 10.0)
+        self.assertEqual(s.frames[-1]["tag"], "emergency")
+        self.assertTrue(s.frames[-1]["png"])
+        self.assertIn("the emergency prompt from", got["emergency-screen"][1])
+        self.assertIn("the splash's last frame at", got["emergency-screen"][1])
+        self.assertIn("the end of the emergency pass at", got["splash-shown"][1])
+        self.assertIn("GRUB's countdown on the serial line", got["grub-theme"][1])
+
+    def test_emergency_pass_fails_when_the_splash_stays(self):
+        got, s = self.emergency_pass([self.GRUB] * 2 + [self.SPLASH], 0.3)
+        self.assertFalse(got["emergency-screen"][0])
+        self.assertIn("no emergency prompt by", got["emergency-screen"][1])
+        self.assertIn("the last frame splash", got["emergency-screen"][1])
+        self.assertGreaterEqual(s.frames[-1]["t"], 0.3)
+        # A console's text after the splash (a boot that went on) is no emergency prompt either.
+        got, _ = self.emergency_pass([self.GRUB] * 2 + [self.SPLASH] * 2 + [self.TEXT], 0.3)
+        self.assertFalse(got["emergency-screen"][0])
+        self.assertTrue(got["splash-shown"][0])
+        # The prompt, but never the splash before it.
+        got, _ = self.emergency_pass([self.GRUB] * 2 + [self.EMERGENCY], 0.3)
+        self.assertEqual((got["splash-shown"][0], got["emergency-screen"][0]), (False, False))
+
+    def test_boot_emergency_words_and_no_shell(self):
+        # boot()'s --emergency: the word after the transport's in the menu, the screendumps' checks
+        # and the host's, no shell typed, and QEMU left to boot()'s finally.
+        tmp = tempfile.mkdtemp(prefix="pl10-boot-em-")
+        self.addCleanup(shutil.rmtree, tmp)
+        words, proc = [], mock.Mock()
+        proc.poll.return_value = None
+        screens = mock.Mock(frames=[{"png": "a.png"}, {"png": ""}], out=os.path.join(tmp, "out"))
+
+        def tap(img, tmp_, w, text=None):
+            words.append(w)
+            return []
+        with mock.patch.object(BT, "menu_cfg", return_value=b"menu"), \
+                mock.patch.object(BT, "menu_shape_checks", return_value=[("menu-top", True, "m")]), \
+                mock.patch.object(BT, "default_patches", return_value=[]) as dp, \
+                mock.patch.object(BT, "test_args_patches", tap), \
+                mock.patch.object(BT, "qemu_command", return_value=["qemu", "-m", "4096"]), \
+                mock.patch.object(BT.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(BT, "Screens", return_value=screens), \
+                mock.patch.object(BT, "emergency_wait", return_value=7.0) as wait, \
+                mock.patch.object(BT, "emergency_checks", return_value=[("emergency-screen", True, "e")]) as em, \
+                mock.patch.object(BT, "grub_serial_check", return_value=("grub-serial", True, "g")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            ok = BT.boot("i.img", "linux", "uefi", "usb", os.path.join(tmp, "b.log"), 300, "u",
+                         screen="splash", emergency=True)
+        self.assertTrue(ok, out.getvalue())
+        self.assertEqual(words, [BT.TRANSPORT_ARGS + " emergency"])
+        self.assertEqual(dp.call_args.args[2], BT.SCREEN_ENTRY["splash"])
+        em.assert_called_once_with(screens, 7.0)
+        self.assertEqual(wait.call_count, 1)
+        proc.stdin.write.assert_not_called()
+        proc.kill.assert_called_once()
+        for name in ("menu-top", "grub-serial", "emergency-screen"):
+            self.assertRegex(out.getvalue(), r"ok +" + name)
+        # A FAIL among them fails the boot.
+        with mock.patch.object(BT, "menu_cfg", return_value=b"menu"), \
+                mock.patch.object(BT, "menu_shape_checks", return_value=[]), \
+                mock.patch.object(BT, "default_patches", return_value=[]), \
+                mock.patch.object(BT, "test_args_patches", tap), \
+                mock.patch.object(BT, "qemu_command", return_value=["qemu", "-m", "4096"]), \
+                mock.patch.object(BT.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(BT, "Screens", return_value=screens), \
+                mock.patch.object(BT, "emergency_wait", return_value=None), \
+                mock.patch.object(BT, "emergency_checks", return_value=[("emergency-screen", False, "e")]), \
+                mock.patch.object(BT, "grub_serial_check", return_value=("grub-serial", True, "g")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertFalse(BT.boot("i.img", "linux", "uefi", "usb", os.path.join(tmp, "b.log"), 300, "u",
+                                     screen="splash", emergency=True, test_args="x=1"))
+        self.assertEqual(words[-1], BT.TRANSPORT_ARGS + " emergency x=1")
+
     def run_check(self, line, stubs, cd=None):
         """LINE (a check, its tag gone) under sh with CHECK_FUNCTION, STUBS (name: script) first
         on PATH: (its result, what it said)."""
@@ -1215,16 +1371,22 @@ class SplashHarness(unittest.TestCase):
         for argv, want in ((["uefi", "--screen", "splash", "--esc"], ("splash", True, None, None)),
                            (["uefi", "--screen", "splash", "--toram"], ("splash", False, None, "toram")),
                            (["bios", "--screen", "safe", "--zoo", "/z"], ("safe", False, None, None)),
-                           (["uefi", "--screen", "splash", "--test-args", "emergency"], ("splash", False, "emergency", None))):
+                           (["uefi", "--screen", "splash", "--test-args", "emergency"], ("splash", False, "emergency", None)),
+                           (["uefi", "--screen", "splash", "--emergency"], ("splash", False, None, None, True))):
             with mock.patch.object(sys, "argv", ["boot-test.py", "i.img"] + argv + ["--arch", "amd64"]), \
                     mock.patch.object(BT, "run", return_value=True) as run:
                 self.assertEqual(BT.main(), 0, argv)
             kw = run.call_args.kwargs
-            self.assertEqual((kw["screen"], kw["esc"], kw["test_args"], kw["ram"]), want, argv)
+            self.assertEqual((kw["screen"], kw["esc"], kw["test_args"], kw["ram"], kw["emergency"]),
+                             want if len(want) == 5 else want + (False,), argv)
         for argv in (["uefi", "--esc"], ["uefi", "--test-args", "x"], ["uefi", "--screen", "safe", "--toram"],
                      ["uefi", "--screen", "splash", "--boot-env"], ["uefi", "--screen", "splash", "--low-memory"],
                      ["uefi", "--screen", "splash", "--media", "cdrom"], ["uefi", "--screen", "splash", "--arch", "arm64"],
-                     ["uefi", "--screen", "splash", "--default-restore", "2048"], ["uefi", "--screen", "nope"]):
+                     ["uefi", "--screen", "splash", "--default-restore", "2048"], ["uefi", "--screen", "nope"],
+                     ["uefi", "--emergency"], ["uefi", "--screen", "safe", "--emergency"],
+                     ["uefi", "--screen", "splash", "--emergency", "--esc"],
+                     ["uefi", "--screen", "splash", "--emergency", "--toram"],
+                     ["uefi", "--screen", "splash", "--emergency", "--manifest", "m.json"]):
             arch = [] if "--arch" in argv else ["--arch", "amd64"]
             with mock.patch.object(sys, "argv", ["boot-test.py", "i.img"] + argv + arch), \
                     mock.patch.object(BT, "run") as run, mock.patch("sys.stderr"), self.assertRaises(SystemExit) as e:

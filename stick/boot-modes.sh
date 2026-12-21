@@ -49,13 +49,14 @@
 # By hand only (plymouth.md's table; boot-test.py directly, its screendumps to look at):
 # uefi-safe (boot-test.py IMG uefi --screen safe); uefi-splash-slow (--screen splash, with
 # the stick throttled by hand in boot-test.py's QEMU line: throttling.bps-total, kernel to
-# console over 2 minutes); uefi-splash-emergency (--screen splash --test-args emergency, systemd's
-# short word for the spec's systemd.unit=emergency.target, which doesn't fit: a text screen,
-# not the splash, after 60 s; whether the serial getty still comes, as systemd.wants= adds to
-# the boot's first unit, is PL10's to see); uefi-splash-panic (--test-args layerfs-path=x, a second, bogus one: the panic
-# shell's text screen); uefi-splash-lowmem (--screen splash --toram, the guest's -m set by
-# hand to boot-test.py's low_memory_mib, 896 MiB for PL10's image, so the copy doesn't fit:
-# 2 GiB holds it; no copy, plymouth's "Not enough RAM to copy the stick" message, the
+# console over 2 minutes); uefi-splash-emergency (--screen splash --emergency: the word
+# emergency, systemd's short one for the spec's systemd.unit=emergency.target, which doesn't
+# fit; checked by screendumps alone, since emergency.target leaves the transport's serial getty
+# out (PL10): GRUB's theme, the splash, then systemd's prompt on tty1 by 60 s); uefi-splash-panic
+# (--test-args layerfs-path=x, a second, bogus one: the panic shell's text screen);
+# uefi-splash-lowmem (--screen splash --toram, the guest's -m set by hand to boot-test.py's
+# low_memory_mib, 896 MiB for PL10's image, so the copy doesn't fit: 2 GiB holds it; no copy,
+# plymouth's "Not enough RAM to copy the stick: running from it; leave it plugged in", the
 # console's low-RAM line); uefi-release-top-splash
 # (a release image's "Back up this PC" made the default by hand, the transport as above);
 # uefi-dryrun-splash (other>bko-rescue-dry-run, likewise); uefi-com2-menu (OVMF's terminal on

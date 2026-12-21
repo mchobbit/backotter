@@ -6,7 +6,7 @@ Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]] [--zoo DIR]
                      [--toram [--repo-disk] | --low-memory] [--swap-disk]
                      [--backup-ram | --restore-otherdisk GUEST_DIR | --boot-env | --default-restore MIB]
-                     [--screen {splash,safe} [--esc] [--test-args WORDS]]
+                     [--screen {splash,safe} [--esc | --emergency] [--test-args WORDS]]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -202,8 +202,13 @@ console-font; toram-progress with --toram; bios-simpledrm under BIOS; safe-plain
 safe-vgacon), and none of checks.sh's serial-plain for "splash"; a frame "console" is taken
 before them, console-font's screen size (@SCREEN_PX@).  --test-args WORDS: more kernel
 words after the transport's, for the by-hand modes (boot-modes.sh), as long as they fit that
-comment line.  The serial boots instead get host check serial-stream (amd64): GRUB's countdown
-and the kernel's first line on the serial line, before the console, as the regexes above read them.
+comment line.  --emergency (with --screen splash; plymouth.md's uefi-splash-emergency, by hand)
+adds the word emergency there, and checks the boot by its screendumps alone, since
+emergency.target leaves the transport's serial getty out (PL10): grub-theme, splash-shown, and
+emergency-screen (EMERGENCY_STABLE frames in a row after the splash's last show systemd's prompt,
+a few lines of text at the top of a black tty1, by EMERGENCY_BY_S s), then QEMU is stopped.
+The serial boots instead get host check serial-stream (amd64): GRUB's countdown and the
+kernel's first line on the serial line, before the console, as the regexes above read them.
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -429,6 +434,22 @@ ESC_RETRY_S = 1.0
 ESC_TRY_S = 20.0
 ESC_WAIT_S = 10.0
 VIEWER_TEXT_SHARE = 0.01
+# --emergency (plymouth.md's uefi-splash-emergency, by hand): EMERGENCY_WORD after the transport's,
+# and a pass by screendumps alone, since emergency.target's transaction leaves out the transport's
+# serial getty (PL10).  systemd's emergency prompt is a few lines at the top of tty1, on black
+# (PL10's PNG 29: 0.13% of the screen lit, nothing below 10% of its height): a frame shows it
+# when under EMERGENCY_BG_SHARE of it is the theme's background, at least EMERGENCY_MIN_LIT of it
+# is neither black nor background, and nothing lit lies below EMERGENCY_TOP of its height (the
+# empty viewer's subtitle lies at .82, a console's text fills the screen).  EMERGENCY_STABLE such
+# frames in a row, after the splash's last, by EMERGENCY_BY_S s after QEMU's start.
+EMERGENCY_WORD = "emergency"
+EMERGENCY_BG_SHARE = 0.05
+EMERGENCY_MIN_LIT = 0.0005
+EMERGENCY_TOP = 0.25
+EMERGENCY_STABLE = 3
+EMERGENCY_BY_S = 60.0
+# A pattern that matches nothing: Console.expect with it reads the serial line for a while.
+NEVER = re.compile(rb"(?!)")
 # The tags of linux/screen-checks.sh's lines: each typed (without its tag) only on such a boot
 # (screen_tags): [splash], [splash-toram] (with --toram), [splash-bios], [safe], [safe-bios].
 SCREEN_TAG = re.compile(r"\[(splash|splash-toram|splash-bios|safe|safe-bios)\] ")
@@ -1417,11 +1438,13 @@ def write_png(path: str, w: int, h: int, px: bytes) -> None:
 
 def frame_kind(w: int, h: int, px: bytes) -> dict:
     """What a screendump shows (THEME_RGB and LOGO_RGB's comment): {"kind", "bg" (the share of
-    THEME_RGB), "black", "logo_top" (the share of LOGO_RGB in the top band)}, from a grid of about
-    200 points on the short side."""
+    THEME_RGB), "black", "logo_top" (the share of LOGO_RGB in the top band), "lit" (the share
+    neither THEME_RGB nor black), "lit_end" (the lowest lit point's row as a share of the height,
+    0.0 when none is lit)}, from a grid of about 200 points on the short side."""
     step = max(1, min(w, h) // 200)
     top_end = int(h * TOP_BAND)
     n = bg = black = top = logo = 0
+    lit_y = -1
     tr, tg, tb = THEME_RGB
     lr, lg, lb = LOGO_RGB
     for y in range(0, h, step):
@@ -1434,12 +1457,15 @@ def frame_kind(w: int, h: int, px: bytes) -> dict:
                 bg += 1
             elif r <= 16 and g <= 16 and b <= 16:
                 black += 1
+            else:
+                lit_y = y
             if in_top:
                 top += 1
                 if abs(r - lr) <= 24 and abs(g - lg) <= 24 and abs(b - lb) <= 24:
                     logo += 1
     share = lambda k, of: k / of if of else 0.0
-    out = {"bg": share(bg, n), "black": share(black, n), "logo_top": share(logo, top)}
+    out = {"bg": share(bg, n), "black": share(black, n), "logo_top": share(logo, top),
+           "lit": share(n - bg - black, n), "lit_end": share(lit_y + 1, h) if lit_y >= 0 else 0.0}
     if out["bg"] >= SCREEN_BG_SHARE:
         out["kind"] = "grub" if out["logo_top"] >= LOGO_TOP_SHARE else "splash"
     elif out["black"] >= 0.9:
@@ -1561,7 +1587,8 @@ class Screens:
             self.frames.append(f)
             with open(os.path.join(self.out, "frames.txt"), "a", encoding="utf-8") as lst:
                 lst.write(f"{t:8.2f} {f['size']:>9} {f['kind']:6} bg={f['bg']:.3f} black={f['black']:.3f} "
-                          f"logo_top={f['logo_top']:.3f} {f['tag'] or '-'} {f['png'] or '-'}\n")
+                          f"logo_top={f['logo_top']:.3f} lit={f['lit']:.4f} lit_end={f['lit_end']:.3f} "
+                          f"{f['tag'] or '-'} {f['png'] or '-'}\n")
             return f
 
     def pause(self) -> None:
@@ -1596,16 +1623,17 @@ class Screens:
 
 
 def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | None,
-                  esc: bool) -> list[tuple[str, bool, str]]:
+                  esc: bool, end: str = "the console's menu on the serial line") -> list[tuple[str, bool, str]]:
     """The host's checks of a --screen boot, from its screendumps, up to the console's menu on the
-    serial line (MENU_T s after QEMU started; GRUB_T: GRUB's countdown on it, or None).  "splash":
+    serial line (MENU_T s after QEMU started, what END names; GRUB_T: GRUB's countdown on it, or
+    None).  "splash":
     grub-theme (a frame of GRUB's theme), splash-shown (a frame of the splash after GRUB's last
     and before the console), with ESC splash-esc (the frame after Esc shows the boot messages,
     viewer_text, the one after the second Esc the splash again).  "safe": safe-no-splash (no frame
     of the splash after GRUB's last and before the console)."""
     g = screens.kinds("grub", before=menu_t)
     s = screens.kinds("splash", after=screens.last_grub(menu_t), before=menu_t)
-    at = f"; the console's menu on the serial line at {menu_t:.1f} s ({len(screens.frames)} screendumps)"
+    at = f"; {end} at {menu_t:.1f} s ({len(screens.frames)} screendumps)"
     if screen == "safe":
         return [("safe-no-splash", not s, ("no frame of the splash" if not s else
                                            f"the splash at {s[0]['t']:.1f} s ({s[0]['png'] or 'no png'})") + at)]
@@ -1632,6 +1660,81 @@ def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | 
                         + (f"; a second Esc: {b['kind']}, background {b['bg']:.0%} ({b['png']})" if b
                            else "; no frame after a second Esc")
                         + (f"; {screens.esc_error}" if screens.esc_error else "")))
+    return out
+
+
+def emergency_screen(f: dict) -> bool:
+    """Frame F (frame_kind's) shows systemd's emergency prompt (EMERGENCY_WORD's comment): text at
+    the top of a black screen, not the theme's background."""
+    return (f["bg"] < EMERGENCY_BG_SHARE and f.get("lit", 0.0) >= EMERGENCY_MIN_LIT
+            and f.get("lit_end", 1.0) <= EMERGENCY_TOP)
+
+
+def emergency_run(frames: list[dict]) -> list[dict]:
+    """The frames at the end of FRAMES that show the emergency prompt (emergency_screen), all after
+    the last frame of the splash, in order; none when no frame is the splash (OVMF's lines at the
+    top of a black screen, before GRUB, are no emergency prompt)."""
+    last = max((i for i, f in enumerate(frames) if f["kind"] == "splash"), default=None)
+    if last is None:
+        return []
+    run: list[dict] = []
+    for f in reversed(frames[last + 1:]):
+        if not emergency_screen(f):
+            break
+        run.append(f)
+    return run[::-1]
+
+
+def emergency_wait(con: "Console", screens: "Screens") -> float | None:
+    """--emergency's boot up to its verdict: GRUB's countdown on the serial line (a frame "grub"
+    then, as on the other screen boots), then screendumps until EMERGENCY_STABLE frames in a row
+    show the emergency prompt (emergency_run) or EMERGENCY_BY_S s have passed since QEMU's start,
+    the serial line read meanwhile (no login comes on it: emergency.target leaves the transport's
+    getty out); then a frame "emergency".  GRUB's countdown's time, None when it never showed."""
+    grub_t = None
+    try:
+        con.expect(countdown_tick(), timeout=max(1.0, EMERGENCY_BY_S - screens.now()), nudge="")
+        grub_t = screens.now()
+        screens.shoot("grub")
+    except TimeoutError:
+        pass
+    while screens.now() < EMERGENCY_BY_S and len(emergency_run(screens.frames)) < EMERGENCY_STABLE:
+        try:
+            con.expect(NEVER, timeout=max(0.05, min(SCREEN_STEP, EMERGENCY_BY_S - screens.now())), nudge="")
+        except TimeoutError:
+            pass
+    screens.pause()
+    screens.shoot("emergency")
+    return grub_t
+
+
+def emergency_checks(screens: "Screens", grub_t: float | None) -> list[tuple[str, bool, str]]:
+    """--emergency's host checks, from its screendumps alone (plymouth.md's uefi-splash-emergency):
+    grub-theme and splash-shown as screen_checks has them, up to the frame "emergency", and
+    emergency-screen: the last EMERGENCY_STABLE frames or more show the emergency prompt
+    (emergency_run), the first of them by EMERGENCY_BY_S s, and the splash before them, gone."""
+    end_t = screens.frames[-1]["t"] if screens.frames else screens.now()
+    out = screen_checks(screens, "splash", end_t + 0.001, grub_t, False, end="the end of the emergency pass")
+    run = emergency_run(screens.frames)
+    s = screens.kinds("splash", after=screens.last_grub())
+    gone = f"the splash's last frame at {s[-1]['t']:.1f} s" if s else "no frame of the splash"
+    ok = len(run) >= EMERGENCY_STABLE and run[0]["t"] <= EMERGENCY_BY_S and bool(s)
+    if run:
+        detail = (f"the emergency prompt from {run[0]['t']:.1f} s ({run[0]['png'] or 'no png'}) to "
+                  f"{run[-1]['t']:.1f} s ({run[-1]['png'] or 'no png'}), {len(run)} frames, "
+                  f"{run[-1]['lit']:.2%} lit, down to {run[-1]['lit_end']:.0%} of the screen; {gone}")
+    elif screens.frames:
+        f = screens.frames[-1]
+        detail = (f"no emergency prompt by {f['t']:.1f} s: the last frame {f['kind']}, background {f['bg']:.0%}, "
+                  f"{f.get('lit', 0.0):.2%} lit down to {f.get('lit_end', 0.0):.0%} of the screen "
+                  f"({f['png'] or 'no png'}); {gone}")
+    else:
+        detail = "no screendump"
+    if run and len(run) < EMERGENCY_STABLE:
+        detail += f"; {EMERGENCY_STABLE} frames in a row wanted"
+    elif run and run[0]["t"] > EMERGENCY_BY_S:
+        detail += f"; wanted by {EMERGENCY_BY_S:g} s"
+    out.append(("emergency-screen", ok, detail))
     return out
 
 
@@ -1744,18 +1847,20 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
         other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
         zoo: str | None = None, ram: str | None = None, swap: bool = False, repo: bool = False,
         job: str | None = None, guest: str | None = None, auto_mib: int | None = None,
-        screen: str | None = None, esc: bool = False, test_args: str | None = None) -> bool:
+        screen: str | None = None, esc: bool = False, test_args: str | None = None,
+        emergency: bool = False) -> bool:
     """boot(), with --zoo's disks (stick/zoo_guard.py) attached, each behind its own overlay
     in a TMPDIR folder of their own; once QEMU has exited, their verdict.  JOB: "backup"
     (--backup-ram), "restore" (--restore-otherdisk, GUEST its folder) or "boot-env"
     (--boot-env): run_job's boots instead.  AUTO_MIB: --default-restore's guest, booting
-    bko-restore-ram.  SCREEN, ESC, TEST_ARGS: --screen's boot (boot()'s)."""
+    bko-restore-ram.  SCREEN, ESC, TEST_ARGS, EMERGENCY: --screen's boot (boot()'s)."""
     def boots(extra: list[str]) -> bool:
         if job:
             return run_job(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra, job, guest)
         return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
                     extra, ram=ram, swap=swap, repo=repo, auto_mib=auto_mib,
-                    default="bko-restore-ram" if auto_mib else None, screen=screen, esc=esc, test_args=test_args)
+                    default="bko-restore-ram" if auto_mib else None, screen=screen, esc=esc, test_args=test_args,
+                    emergency=emergency)
     if not zoo:
         return boots([])
     with tempfile.TemporaryDirectory() as ztmp:
@@ -1992,7 +2097,7 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
          keep_stick: str | None = None, other_disk: str | None = None,
          countdown: tuple[str, int] | None = None, auto_mib: int | None = None,
          noise: str | None = None, screen: str | None = None, esc: bool = False,
-         test_args: str | None = None) -> bool:
+         test_args: str | None = None, emergency: bool = False) -> bool:
     """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
     exited when it returns.  RAM: "toram" (--toram) or "lowmem" (--low-memory); SWAP:
     --swap-disk; REPO: --repo-disk (with "toram").  DEFAULT: an id path made the menu's
@@ -2014,7 +2119,9 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
     in $bko_test_args, TEST_ARGS after it), QMP screendumps (Screens) from QEMU's start to the
     console's menu on the serial line and again through the power-off; screen_checks, and
     linux/screen-checks.sh's lines for the boot (screen_tags).  ESC (with "splash"): splash-esc.
-    A "splash" boot powers off before its verdicts are printed: splash-shutdown is one."""
+    A "splash" boot powers off before its verdicts are printed: splash-shutdown is one.
+    EMERGENCY (with "splash"): EMERGENCY_WORD after the transport's, and the screendumps alone
+    (emergency_wait, emergency_checks), no shell; QEMU is stopped, not powered off."""
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
         try:
@@ -2048,7 +2155,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             if want:
                 patches = default_patches(img, tmp, want, cfg)
             if screen:
-                patches += test_args_patches(img, tmp, " ".join(w for w in (TRANSPORT_ARGS, test_args) if w), cfg)
+                words = (TRANSPORT_ARGS, EMERGENCY_WORD if emergency else None, test_args)
+                patches += test_args_patches(img, tmp, " ".join(w for w in words if w), cfg)
             if files:
                 patches += config_patches(img, tmp, files)
             if repo:
@@ -2078,6 +2186,21 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
         try:
             if screen:
                 screens = Screens(sock, tmp, os.path.splitext(log_path)[0] + ".screens", start, esc)
+            if screens and emergency:
+                grub_t = emergency_wait(con, screens)
+                results = host + ([grub_serial_check(log_contents(log_path))] if shape else [])
+                results += emergency_checks(screens, grub_t)
+                print(f"{mode} ({media}): emergency mode, by screendumps alone ({EMERGENCY_BY_S:g} s at most)")
+                all_ok = bool(results)
+                for name, ok, detail in results:
+                    all_ok &= ok
+                    print(f"  {'ok' if ok else 'FAIL':4} {name:20} {detail}")
+                for note in con.notes:
+                    print(f"  note: {note}")
+                print(f"  screens: {len(screens.frames)} screendumps, "
+                      f"{sum(1 for f in screens.frames if f['png'])} kept as PNGs in {screens.out}")
+                print("  note: QEMU stopped, not powered off: emergency mode has no shell on the serial line")
+                return all_ok
             noisy, got, grub_t = None, None, None
             if noise:
                 noisy, got = serial_noise(con, log_path, host, noise, timeout)
@@ -2462,6 +2585,10 @@ def main() -> int:
     ap.add_argument("--test-args", metavar="WORDS",
                     help="with --screen: more kernel words after the transport's (by-hand modes: emergency, a "
                          "second layerfs-path=), as long as they fit the menu's comment line (test_args_patches)")
+    ap.add_argument("--emergency", action="store_true",
+                    help="with --screen splash: boot to emergency mode (the kernel word emergency after the "
+                         "transport's) and check it by screendumps alone: GRUB's theme, the splash, then "
+                         f"systemd's emergency prompt on tty1 by {EMERGENCY_BY_S:g} s (no login on the serial line)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
                     help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
                          "of G GiB, else fail the mode before QEMU starts")
@@ -2525,6 +2652,8 @@ def main() -> int:
         ap.error("--esc goes with --screen splash")
     if args.test_args is not None and not args.screen:
         ap.error("--test-args goes with --screen")
+    if args.emergency and (args.screen != "splash" or args.esc or args.toram or args.manifest):
+        ap.error("--emergency goes with --screen splash, without --esc, --toram or --manifest")
     if job == "restore" and not os.path.isdir(args.restore_otherdisk):
         ap.error(f"--restore-otherdisk: no folder {args.restore_otherdisk}")
     ok = run(args.img, args.platform, args.mode, args.media,
@@ -2533,7 +2662,7 @@ def main() -> int:
              tmp_gib=args.tmp_gib, zoo=args.zoo,
              ram="toram" if args.toram else "lowmem" if args.low_memory else None, swap=args.swap_disk,
              repo=args.repo_disk, job=job, guest=args.restore_otherdisk, auto_mib=args.default_restore,
-             screen=args.screen, esc=args.esc, test_args=args.test_args)
+             screen=args.screen, esc=args.esc, test_args=args.test_args, emergency=args.emergency)
     return 0 if ok else 1
 
 

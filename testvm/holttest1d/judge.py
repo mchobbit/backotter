@@ -3350,19 +3350,44 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     sys.exit(1 if n else 0)
 
 
-# With --grow: the fields a bigger disk moves, and the unit of each.
+# With --grow: the fields a bigger disk moves, and the unit of each (GPT's
+# last usable LBA: gpt_new_last's).
 GROWN = [
     (r"^storage\.disks\.\d+\.size_bytes$", "bytes"),
-    (r"^storage\.disks\.\d+\.partition_table\.(last_usable_lba|backup_lba)$", "sectors"),
+    (r"^storage\.disks\.\d+\.partition_table\.backup_lba$", "sectors"),
     (r"^storage\.disks\.\d+\.partition_table\.protective_mbr\.entries\.0\.sectors$", "sectors"),
     (r"^storage\.disks\.\d+\.partition_table\.protective_mbr\.entries\.0\.size_bytes$", "bytes"),
 ]
+
+
+def gpt_new_last(table, ss, total):
+    """bko-holt load's last usable LBA on a GPT target of TOTAL sectors other
+    than the source's: as far as the backup entries allow, TOTAL less the
+    backup header and the source's entry array (holt/src/load/writetable.rs
+    "bigger: as far as the new backup allows", fit.rs's new_last).  Not the
+    source's room before its entries moved along: FreeBSD's gpart ends the
+    usable range on a 4 KiB boundary (last_usable_lba 7 short of the backup
+    entries on a 16 GiB disk), which load doesn't redo on the target
+    (bs2a-20261221-1312's ghostbsd26-af1ea92d38c793c9 and
+    freebsd15-1401ca62724b2d49)."""
+    n = _int(table.get("entry_count")) or 128
+    esz = _int(table.get("entry_size")) or 128
+    return total - 2 - -(-n * esz // ss)
 
 
 def grown(k, va, vb, grow, flat):
     """Why field K may differ by GROW, or None."""
     if re.search(r"^storage\.disks\.\d+\.size$", k):
         return "the disk's size, in words"
+    m = re.search(r"^(storage\.disks\.\d+\.)partition_table\.last_usable_lba$", k)
+    if m and isinstance(va, int) and isinstance(vb, int):
+        at = m.group(1)
+        ss = flat.get(at + "logical_sector_size", 512)
+        size = flat.get(at + "size_bytes")
+        table = {f: flat.get(at + "partition_table." + f) for f in ("entry_count", "entry_size")}
+        if isinstance(size, int) and grow > 0 and vb == gpt_new_last(table, ss, (size + grow) // ss):
+            return "the target disk is bigger by --grow: GPT's last usable LBA moves to where its backup entries start"
+        return None
     for pat, unit in GROWN:
         if re.search(pat, k) and isinstance(va, int) and isinstance(vb, int):
             ss = flat.get(re.sub(r"\.partition_table\..*|\.size_bytes$", "", k) + ".logical_sector_size", 512)
@@ -3447,13 +3472,13 @@ def fit_plan(src, delta, pct, lv=False):
                                 "name": None, "moved": set(), "table": False}
             continue
         # new_last: the target's last usable LBA, with the source's table
-        # length kept (GPT's tail of entries and backup header), else its last
-        # sector.
+        # length kept (GPT's backup header and entries, gpt_new_last), else
+        # its last sector.
         table = disk.get("partition_table") or {}
-        tail = 0
         if table.get("type") == "gpt":
-            tail = size // ss - 1 - (_int(table.get("last_usable_lba")) or size // ss - 1)
-        new_last = (size + delta) // ss - 1 - tail
+            new_last = gpt_new_last(table, ss, (size + delta) // ss)
+        else:
+            new_last = (size + delta) // ss - 1
         big = max(parts, key=lambda jp: _int(jp[1].get("sectors")) or 0)
         sectors = _int(big[1].get("sectors")) or 0
         tied = [p.get("name") for _, p in parts if (_int(p.get("sectors")) or 0) == sectors]
@@ -3896,9 +3921,13 @@ def fit_expect(plan, flat):
         at, ss, amount = f"storage.disks.{i}.", d["ss"], d["amount"]
         if delta and d["table"]:
             step(at + "size_bytes", delta)
-            for f in ("partition_table.last_usable_lba", "partition_table.backup_lba",
-                      "partition_table.protective_mbr.entries.0.sectors"):
+            for f in ("partition_table.backup_lba", "partition_table.protective_mbr.entries.0.sectors"):
                 step(at + f, delta // ss)
+            size = _int(flat.get(at + "size_bytes"))
+            if _int(flat.get(at + "partition_table.last_usable_lba")) is not None and size is not None:
+                want[at + "partition_table.last_usable_lba"] = gpt_new_last(
+                    {f: flat.get(at + "partition_table." + f) for f in ("entry_count", "entry_size")},
+                    ss, (size + delta) // ss)
             step(at + "partition_table.protective_mbr.entries.0.size_bytes", delta)
         if not amount:
             continue

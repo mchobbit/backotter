@@ -948,6 +948,48 @@ class Fit(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("two modes", out)
 
+    @staticmethod
+    def aligned_gpt():
+        """Gpt_guest's dump as FreeBSD's gpart makes the table: the last usable
+        LBA on a 4 KiB boundary, 7 sectors short of the backup entries."""
+        src = gpt_guest()
+        src["storage"]["disks"][0]["partition_table"]["last_usable_lba"] -= 7
+        return src
+
+    def test_grow_gpt_last_usable_where_load_puts_it(self):
+        # bs2a-20261221-1312's ghostbsd26-af1ea92d38c793c9: 642 sectors bigger,
+        # load's last usable LBA is the target's backup entries' start, not
+        # the source's 7-sector room before them moved along.
+        g = 642 * 512
+        src = self.aligned_gpt()
+        dst = copy.deepcopy(src)
+        x = shrink_disk(dst, 0, g)
+        x["partition_table"]["last_usable_lba"] += 7
+        self.good(src, dst, "--grow", str(g))
+        # The source's room kept is not what load does: a DIFF.
+        dst = copy.deepcopy(src)
+        shrink_disk(dst, 0, g)
+        out = self.bad(src, dst, "--grow", str(g))
+        self.assertIn("DIFF storage.disks.0.partition_table.last_usable_lba", out)
+        # A plain GPT's (the room is the entries') is as before.
+        src = gpt_guest()
+        dst = copy.deepcopy(src)
+        shrink_disk(dst, 0, g)
+        self.good(src, dst, "--grow", str(g))
+
+    def test_fit_gpt_last_usable_where_load_puts_it(self):
+        src = self.aligned_gpt()
+        dst = copy.deepcopy(src)
+        x = shrink_disk(dst, 0, -GIB)
+        x["partition_table"]["last_usable_lba"] += 7
+        refit_fs(fit_part(x, 1, -GIB)["content"], -GIB)
+        self.good(src, dst, "--fit", str(-GIB))
+        dst = copy.deepcopy(src)
+        x = shrink_disk(dst, 0, -GIB)
+        refit_fs(fit_part(x, 1, -GIB)["content"], -GIB)
+        out = self.bad(src, dst, "--fit", str(-GIB))
+        self.assertIn("last_usable_lba", out)
+
 
 class Rig(unittest.TestCase):
     """What ht1.sh makes of a --fit-plan: the stacks it checks the refuse and

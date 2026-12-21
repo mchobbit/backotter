@@ -5498,6 +5498,8 @@ fn timeshift_snapshots_are_not_made() {
         "{n}"
     );
     assert!(!n.contains("snapshot of a subvolume that's gone"), "{n}");
+    // Arch's @snapshots, mounted nowhere, is made empty, and the plan says so.
+    assert!(n.contains("btrfs b7b7b7b7-0000-4000-8000-000000000003: 1 subvolume (@snapshots) is made empty: not in the backup (mounted nowhere, below no mount of the backup's)"), "{n}");
     // No shared snapshot for them, and no read-only flag.
     let r = text(b.stage(Stage::Restore));
     assert!(!r.contains("--exact") && !r.contains("timeshift"), "{r}");
@@ -5506,6 +5508,248 @@ fn timeshift_snapshots_are_not_made() {
     // The default subvolume being one of them is a problem.
     let b = built_from(&timeshift_layout(258), &[]);
     assert_eq!(b.problems, vec!["btrfs b7b7b7b7-0000-4000-8000-000000000003: the default subvolume (ID 258) is a Timeshift snapshot, which isn't in the backup".to_string()]);
+}
+
+#[test]
+fn nobara_updater_snapshots_are_told_apart() {
+    use crate::load::shared::Mount;
+    let m = |t: &str, s: &str| Mount {
+        target: t.into(),
+        subvol: s.into(),
+    };
+    let ms = [m("/", "@"), m("/home", "@home")];
+    let job = "0123456789abcdef0123456789abcdef";
+    for name in ["saved", "root", "displaced"] {
+        let p = format!(".nobara-updater/{job}/{name}");
+        assert_eq!(nobara_updater_snapshot(&p, &ms, &[]), Some(job), "{p}");
+        assert_eq!(
+            NotMade::of(&p, &ms, &[]),
+            Some((NotMade::NobaraUpdater, job))
+        );
+    }
+    for p in [
+        ".nobara-updater/1/root",
+        ".nobara-updater/0123456789ABCDEF0123456789ABCDEF/root",
+        ".nobara-updater/0123456789abcdef0123456789abcdef0/root",
+        ".nobara-updater/0123456789abcdef0123456789abcdef/other",
+        ".nobara-updater/0123456789abcdef0123456789abcdef/root/var",
+        ".nobara-updater/0123456789abcdef0123456789abcdef",
+        "@/.nobara-updater/0123456789abcdef0123456789abcdef/root",
+        "nobara-updater/0123456789abcdef0123456789abcdef/root",
+    ] {
+        assert_eq!(nobara_updater_snapshot(p, &ms, &[]), None, "{p}");
+    }
+    // The recovery boot's / (update_recovery.py's rootflags=subvol=), or in
+    // the backup through a mount of the top level: not left out.
+    let p = format!(".nobara-updater/{job}/root");
+    assert_eq!(nobara_updater_snapshot(&p, &[m("/", &p)], &[]), None);
+    assert_eq!(
+        nobara_updater_snapshot(&p, &[m("/", "@"), m("/mnt/top", "")], &[]),
+        None
+    );
+    // Timeshift's are still Timeshift's.
+    assert_eq!(
+        NotMade::of("timeshift-btrfs/snapshots/X/@", &ms, &[]),
+        Some((NotMade::Timeshift, "X"))
+    );
+}
+
+/// Nobara 44's btrfs after two updates with nobara-updater's recovery
+/// (docs/design/nobara.md, gap (a)): each job's `saved` (read-only, a
+/// snapshot of /, with a qgroup) and `root` (a snapshot of `saved`) under
+/// `.nobara-updater/JOB/`, mounted nowhere; a subvolume under
+/// `.nobara-updater` that isn't a job's; @var made after them all.  `ROOT`:
+/// the subvolume fstab mounts at /.
+fn nobara_updater_layout(default_id: u64, root: &str) -> String {
+    let fs = "b7b7b7b7-0000-4000-8000-000000000003";
+    let sub = |id: u64, p: &str, parent: &str, ro: bool| {
+        format!(
+            r#"{{"id": {id}, "gen": {id}, "top_level": 5, "path": "<FS_TREE>/{p}", "uuid": "u{id}", "parent_uuid": {parent}, "readonly": {ro}, "properties": null}}"#
+        )
+    };
+    let (j1, j2) = (NOBARA_JOB1, NOBARA_JOB2);
+    let subs = [
+        sub(256, "@rootfs", "null", false),
+        sub(
+            258,
+            &format!(".nobara-updater/{j1}/saved"),
+            "\"u256\"",
+            true,
+        ),
+        sub(
+            259,
+            &format!(".nobara-updater/{j1}/root"),
+            "\"u258\"",
+            false,
+        ),
+        sub(
+            260,
+            &format!(".nobara-updater/{j2}/saved"),
+            "\"u256\"",
+            true,
+        ),
+        sub(
+            261,
+            &format!(".nobara-updater/{j2}/root"),
+            "\"u260\"",
+            false,
+        ),
+        sub(262, ".nobara-updater/manual/root", "\"u256\"", false),
+        sub(263, "@var", "null", false),
+    ];
+    sample::bios_mbr()
+        .replace(
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
+            &format!(r#""subvolumes": [{}],"#, subs.join(", ")),
+        )
+        .replace(r#""default_subvolume": {"id": 5}, "quota_enabled": false, "qgroups": null"#, &format!(
+            r#""default_subvolume": {{"id": {default_id}}}, "quota_enabled": true, "qgroups": [{{"qgroupid": "0/256", "parents": ["1/0"]}}, {{"qgroupid": "0/258", "parents": ["1/0"]}}, {{"qgroupid": "1/0", "parents": []}}]"#
+        ))
+        .replace(
+            r#""options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"},"#,
+            &format!(
+                r#""options": "defaults,subvol={root}", "freq": 0, "passno": 0, "resolves_to": "vda3"}},
+      {{"spec": "UUID={fs}", "file": "/var", "type": "btrfs", "options": "subvol=@var", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#
+            ),
+        )
+}
+
+const NOBARA_JOB1: &str = "0123456789abcdef0123456789abcdef";
+const NOBARA_JOB2: &str = "fedcba9876543210fedcba9876543210";
+
+/// nobara-updater's recovery snapshots (docs/design/nobara.md, gap (a)):
+/// not in the backup, so, as Timeshift's, neither their subvolumes nor
+/// their JOB directories are made, nor their qgroups, IDs or read-only
+/// flags; one note names the jobs.  Another subvolume under
+/// `.nobara-updater`, mounted nowhere, is made empty as before, and a note
+/// says so.  Booted into a recovery root, that one is made (it's /), as a
+/// plain subvolume: its `saved` isn't made.
+#[test]
+fn nobara_updater_snapshots_are_not_made() {
+    let (j1, j2) = (NOBARA_JOB1, NOBARA_JOB2);
+    let fsu = "b7b7b7b7-0000-4000-8000-000000000003";
+    let j = nobara_updater_layout(5, "@rootfs");
+    assert_eq!(j.matches(".nobara-updater/").count(), 5, "{j}");
+    let b = built_from(&j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let f = text(b.stage(Stage::Format));
+    let top = format!("{RUN_DIR}/btrfs/{fsu}");
+    assert!(
+        f.contains(&format!("btrfs subvolume create {top}/@rootfs\n")),
+        "{f}"
+    );
+    assert!(
+        f.contains(&format!("btrfs subvolume create {top}/@var\n")),
+        "{f}"
+    );
+    assert!(
+        f.contains(&format!(
+            "btrfs subvolume snapshot {top}/@rootfs {top}/.nobara-updater/manual/root\n"
+        )),
+        "{f}"
+    );
+    // Neither the jobs' subvolumes nor their directories.
+    assert!(!f.contains(j1) && !f.contains(j2), "{f}");
+    // Their IDs burnt, so that the others keep theirs.
+    for n in 258..=261 {
+        assert!(
+            f.contains(&format!(
+                "btrfs subvolume create {top}/.bko-holt-placeholder-{n}\n"
+            )),
+            "{n} in\n{f}"
+        );
+    }
+    assert!(!f.contains("placeholder-262"), "{f}");
+    assert!(
+        f.contains(&format!(
+            "btrfs qgroup assign --no-rescan 0/256 1/0 {top}\n"
+        )) && !f.contains("0/258"),
+        "{f}"
+    );
+    let n = b.notes.join("\n");
+    assert!(
+        n.contains(&format!(
+            "btrfs {fsu}: 2 Nobara updater snapshots ({j1}, {j2}) are not in the backup; not made"
+        )),
+        "{n}"
+    );
+    assert_eq!(
+        b.notes
+            .iter()
+            .filter(|x| x.contains("Nobara updater"))
+            .count(),
+        1,
+        "{n}"
+    );
+    assert!(n.contains(&format!("btrfs {fsu}: 1 subvolume (.nobara-updater/manual/root) is made empty: not in the backup (mounted nowhere, below no mount of the backup's)")), "{n}");
+    assert!(
+        !n.contains("snapshot of a subvolume that's gone") && !n.contains("isn't made"),
+        "{n}"
+    );
+    // No shared snapshot for them, and no read-only flag.
+    let r = text(b.stage(Stage::Restore));
+    assert!(
+        !r.contains("--exact") && !r.contains(j1) && !r.contains(j2),
+        "{r}"
+    );
+    let bt = text(b.stage(Stage::Boot));
+    assert!(
+        !bt.contains(j1) && !bt.contains(j2) && !bt.contains("ro true"),
+        "{bt}"
+    );
+    // One job alone: "snapshot ... is".
+    let one = j.replace(&format!("{j2}/"), "manual2/");
+    let b1 = built_from(&one, &[]);
+    assert!(
+        b1.notes.iter().any(|x| x
+            == &format!(
+                "btrfs {fsu}: 1 Nobara updater snapshot ({j1}) is not in the backup; not made"
+            )),
+        "{:?}",
+        b1.notes
+    );
+    // The default subvolume being one of them is a problem.
+    let b = built_from(&nobara_updater_layout(259, "@rootfs"), &[]);
+    assert_eq!(
+        b.problems,
+        vec![format!(
+            "btrfs {fsu}: the default subvolume (ID 259) is a Nobara updater snapshot, which isn't in the backup"
+        )]
+    );
+    // Booted into job 1's recovery root: that one is made, as a plain
+    // subvolume (its `saved` isn't); @rootfs, mounted nowhere now, empty.
+    let rec = format!("/.nobara-updater/{j1}/root");
+    let b = built_from(&nobara_updater_layout(5, &rec), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let f = text(b.stage(Stage::Format));
+    assert!(
+        f.contains(&format!("mkdir -p {top}/.nobara-updater/{j1}\n")),
+        "{f}"
+    );
+    assert!(
+        f.contains(&format!(
+            "btrfs subvolume create {top}/.nobara-updater/{j1}/root\n"
+        )),
+        "{f}"
+    );
+    assert!(
+        !f.contains(&format!("{j1}/saved")) && !f.contains(j2),
+        "{f}"
+    );
+    let n = b.notes.join("\n");
+    assert!(n.contains(&format!("btrfs {fsu}: .nobara-updater/{j1}/root was a snapshot of .nobara-updater/{j1}/saved, which isn't made (not in the backup); it's made as a plain subvolume")), "{n}");
+    assert!(
+        n.contains(&format!(
+            "btrfs {fsu}: 2 Nobara updater snapshots ({j1}, {j2}) are not in the backup; not made"
+        )),
+        "{n}"
+    );
+    assert!(
+        n.contains(&format!(
+            "btrfs {fsu}: 2 subvolumes (@rootfs, .nobara-updater/manual/root) are made empty"
+        )),
+        "{n}"
+    );
 }
 
 /// `BigLinux`'s btrfs-fix: on a btrfs /boot, /boot and /usr/share/grub
@@ -6284,7 +6528,7 @@ fn leap16_uefi_grub_through_shim() {
         mount_points: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
-        timeshift: BTreeMap::new(),
+        not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],
@@ -8914,7 +9158,7 @@ fn zfs_create_time_properties() {
         mount_points: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
-        timeshift: BTreeMap::new(),
+        not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],
@@ -9591,6 +9835,14 @@ fn helpers() {
     assert_eq!(mount_options("ro,noatime"), "noatime");
     assert_eq!(mount_options("ro"), "defaults");
     assert_eq!(mount_options("errors=remount-ro"), "errors=remount-ro");
+    // libmount's X-* are userspace-only too (Nobara's btrfs lines).
+    assert_eq!(
+        mount_options(
+            "subvol=/@,defaults,relatime,compress=zstd:1,discard=async,X-fstrim.notrim,x-systemd.device-timeout=0"
+        ),
+        "subvol=/@,relatime,compress=zstd:1,discard=async"
+    );
+    assert_eq!(mount_options("X-mount.mkdir"), "defaults");
     let c = Cmd::write_file("/run/x", "a\n".into());
     assert_eq!(c.shell(), "cat > /run/x <<'EOF'\na\nEOF\n");
 }
@@ -9634,7 +9886,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         mount_points: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
-        timeshift: BTreeMap::new(),
+        not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],

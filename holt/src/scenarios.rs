@@ -45,6 +45,7 @@ mod luks_keys;
 mod mageia;
 mod mountviews;
 mod neon;
+mod nobara;
 mod obarun;
 mod openindiana;
 mod ostree;

@@ -27,7 +27,8 @@
 #            which is the disk's name on illumos), the decoy in the first free
 #            slot from 4, after one BIOS boot of that rescuer for a boot script
 #            that brings its network up on q35's NIC (bs2_net_any)
-#   verify   the restored files against the listing of that snapshot, and
+#   verify   the restored files against the listing of that snapshot (every
+#            listing a device node's size left out: bs2_list_tree), and
 #            judge.py --expect against the drifted layout, with the flags
 #            bs2-host apply works out (bs2_judge_args); tier 2's restored boot
 #            keeps the rescuer's NVRAM (--uefi-vars R/vars.fd) at the source's
@@ -394,6 +395,23 @@ bs2_load_args() {
     say "note: load takes the drifted layout, the case's options (${BS2_FLAGS[*]:-none}) and the snapshot $snap"
 }
 
+# list_tree's illumos listing (the source's, at the backup and each snapshot, and the
+# restored tree's), a block or character device's size "-" (bs2_wrap puts it in
+# list_tree's place).  The size stat gives a device node is the size of the device its
+# dev_t names in the rescuer's running kernel (specfs), not anything the node holds or a
+# restore writes: the source root's /devices keeps devfs's shadow nodes, and a --grow
+# case's bigger target, in the same slot, made every whole-disk node of that disk
+# "differ" (bs2a-20261221-1036, omnios60-mirror: blkdev@0,0:h,raw and :wd,raw, 17179869184
+# -> 17193500672, their mode, owner and mtime the same).  Every other field and every
+# other type's line stay list_tree's.  (HoltTest2's illumos cells restore onto disks of
+# the source's sizes, so ht1-bsd.sh's own list_tree, which keys them, is left as it is.)
+BS2_LIST_ANY="find . ! -type d ! -type s -printf '%y %m %U %G %s %T@ %l %p\\n';"
+BS2_LIST_DEV="find . ! -type d ! -type s ! -type b ! -type c -printf '%y %m %U %G %s %T@ %l %p\\n'; find . \\( -type b -o -type c \\) -printf '%y %m %U %G - %T@ %l %p\\n';"
+bs2_list_tree() { # DIR
+    local c; c=$(bs2_plain_list_tree "$1")
+    printf '%s\n' "${c/"$BS2_LIST_ANY"/"$BS2_LIST_DEV"}"
+}
+
 # phase_verify, before its judge: judge.py's flags (grow, the caller's) are
 # the case's: --expect, against dumps/src.json, the drifted layout here.
 bs2_judge_args() {
@@ -431,6 +449,13 @@ bs2_wrap() {
         if ! bs2_dump_as drifted; then say "== verify"; bad "bs2: the case's layout for the verify: $BS2_WHY"; return; fi
         bs2_plain_verify
     }
+    # The listing, a device node's size left out (bs2_list_tree); ht1-bsd.sh's must be the
+    # one it knows, or a listing would compare sizes after all.
+    declare -F list_tree >/dev/null || ht_die "bs2: no list_tree to wrap"
+    eval "bs2_plain_list_tree() $(declare -f list_tree | tail -n +2)"
+    [[ $(bs2_list_tree /mnt/src) == *"$BS2_LIST_DEV"* ]] ||
+        ht_die "bs2: ht1-bsd.sh's list_tree for illumos isn't the one bs2_list_tree knows (no \"$BS2_LIST_ANY\")"
+    list_tree() { bs2_list_tree "$@"; }
     {
         echo "sha256 $(sha256sum < "$BS2_FILE" | cut -c1-64) $BS2_FILE"
         echo "sha256 $(sha256sum < "$BS2_PY/bs2lib/illumos_t1.py" | cut -c1-64) $BS2_PY/bs2lib/illumos_t1.py"

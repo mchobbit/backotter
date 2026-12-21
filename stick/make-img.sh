@@ -898,11 +898,15 @@ EOF
         # on top, so the bar would stall at 95%), at most 99 until the copy is
         # done, and a line "UPTIME KIB TOTAL_KIB PERCENT" for each in
         # /run/backotter-toram-progress (moved into the system's /run), for the
-        # tests; then 100 and the boot-up mode again.  100 only when cp says the
-        # copy is whole: a failed copy (a full tmpfs) ends on its real percent,
-        # though casper goes on as stock casper does.  The last line's KIB stays
-        # a few KiB short of TOTAL_KIB, as .disk is copied after this block.  No
-        # plymouth (a serial boot): no loop, no file, nothing more on the console.
+        # tests; then 100, an empty message and the boot-up mode again.  100 only
+        # when cp says the copy is whole: a failed copy (a full tmpfs) ends on
+        # its real percent, though casper goes on as stock casper does.  The
+        # empty message clears the bar's "N% complete": two-step draws it as
+        # the message line and keeps it through a mode change (it has no
+        # hide-message), so it would stay over the spinner (PL10 F2).  The last
+        # line's KIB stays a few KiB short of TOTAL_KIB, as .disk is copied
+        # after this block.  No plymouth (a serial boot): no loop, no file,
+        # nothing more on the console.
         bko_loop=
         if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
             bko_total=$(du -ks "${copyfrom}/${LIVE_MEDIA_PATH}"/*.squashfs "${copyfrom}/.disk" | awk '{ s += $1 } END { print s + 0 }')
@@ -927,6 +931,7 @@ EOF
                 { p = t > 0 ? int($1 * 100 / t) : 0; if (p > 99) p = 99; if (ok == 0) p = 100; print u, $1, t, p; exit }')
             echo "${bko_line}" >>/run/backotter-toram-progress
             plymouth system-update --progress="${bko_line##* }" 2>/dev/null
+            plymouth display-message --text="" 2>/dev/null
             plymouth change-mode --boot-up 2>/dev/null
         fi
     else

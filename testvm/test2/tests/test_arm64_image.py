@@ -2302,8 +2302,11 @@ class MakeImgMenu(unittest.TestCase):
         got, log, lines = run("yes")
         self.assertIn("rc=0", got)
         self.assertEqual(log[:2], ["--ping", "change-mode --system-upgrade"], log)
-        self.assertEqual(log[-2:], ["system-update --progress=100", "change-mode --boot-up"], log)
-        bar = log[2:-2]
+        # The empty message clears two-step's "100% complete" before the boot-up mode,
+        # where it would stay over the spinner (PL10 F2).
+        self.assertEqual(log[-3:], ["system-update --progress=100", "display-message --text=",
+                                    "change-mode --boot-up"], log)
+        bar = log[2:-3]
         self.assertTrue(2 <= len(bar) <= 4, log)
         self.assertTrue(all(re.fullmatch(r"system-update --progress=\d+", c) for c in bar), log)
         rows = [ln.split() for ln in lines]
@@ -2329,7 +2332,8 @@ class MakeImgMenu(unittest.TestCase):
         self.assertTrue(abs(kib - 200) <= 16, lines)
         self.assertEqual(last, kib * 100 // tot, lines)
         self.assertNotIn("100", [w[3] for w in rows], lines)
-        self.assertEqual(log[-2:], [f"system-update --progress={last}", "change-mode --boot-up"], log)
+        self.assertEqual(log[-3:], [f"system-update --progress={last}", "display-message --text=",
+                                    "change-mode --boot-up"], log)
         # No daemon: only the ping, no file, and the same console text.
         plain, log, lines = run("no")
         self.assertEqual(log, ["--ping"])

@@ -12253,7 +12253,8 @@ impl Builder<'_> {
             .v
             .at(&["boot", "cmdline", "storage", "resume_offset"])
             .filter(|x| !x.is_null())
-            .map(|x| x.as_str().map_or_else(|| x.compact(), str::to_string))
+            // Older holt kept /proc/cmdline's newline on the last word.
+            .map(|x| x.as_str().map_or_else(|| x.compact(), |v| v.trim().to_string()))
         else {
             return;
         };

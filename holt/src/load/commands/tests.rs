@@ -13757,6 +13757,37 @@ fn no_hibernation_note_without_resume_offset() {
     assert!(b.problems.is_empty(), "{:?}", b.problems);
 }
 
+/// A dump by older holt kept /proc/cmdline's trailing newline on its last
+/// word, so `storage.resume_offset` could read "1625636\n": the hibernation
+/// note trims it and reads as it does for a fresh dump, with no line break.
+#[test]
+fn hibernation_note_trims_an_old_dumps_resume_offset_newline() {
+    let omarchy = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/omarchy/src.json"
+    ))
+    .unwrap();
+    let fresh = r#""resume_offset": "1625636""#;
+    assert!(omarchy.contains(fresh));
+    let old = omarchy.replace(fresh, r#""resume_offset": "1625636\n""#);
+    assert_ne!(old, omarchy);
+    let note = |j: &str| {
+        let b = built_from(j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.notes
+            .into_iter()
+            .find(|n| n.starts_with("hibernation:"))
+            .expect("a hibernation note")
+    };
+    let (old_note, fresh_note) = (note(&old), note(&omarchy));
+    assert!(!old_note.contains('\n'), "{old_note:?}");
+    assert!(
+        old_note.contains("(/swap/swapfile; resume_offset=1625636 on its kernel command line)"),
+        "{old_note:?}"
+    );
+    assert_eq!(old_note, fresh_note);
+}
+
 /// Audit rewrite-5: the restore writes the swap file anew, so it is at
 /// another offset, and the restored command line's `resume_offset`= (omarchy
 /// hibernates into /swap/swapfile) points at the old one.  Load must write

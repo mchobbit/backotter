@@ -4263,6 +4263,68 @@ class FsAbroot(unittest.TestCase):
         self.assertIn("grub-install writes the ESPs' loaders", out)
 
 
+class CmdlineNewline(unittest.TestCase):
+    """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline on the
+    last word, its picked storage value and boot.ostree.karg: an older
+    source dump against a fresh restored one is the same boot.  Its twins,
+    a real change, still count."""
+
+    judge = Geli.judge
+    DEP = "/ostree/deploy/default/deploy/abc.0"
+    KARG = "/ostree/boot.1/default/abc/0"
+
+    def guest(self, words, storage, ostree=None):
+        d = dump([disk("vda", 16 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB), gpt=True)], gpt=True)])
+        d["boot"] = {"cmdline": {"raw": " ".join(words).strip(), "words": list(words), "storage": dict(storage)}}
+        if ostree is not None:
+            d["boot"]["ostree"] = ostree
+        return d
+
+    def ostree(self, karg, booted):
+        return {"booted": True, "karg": karg, "stateroot": "default" if booted else None,
+                "booted_deployment": self.DEP if booted else None,
+                "deployments": [{"stateroot": "default", "path": self.DEP, "booted": booted}]}
+
+    def test_last_words_value(self):
+        st = {"root": "UUID=x", "resume_offset": "1625636"}
+        old = self.guest(["root=UUID=x", "rw", "resume_offset=1625636\n"], dict(st, resume_offset="1625636\n"))
+        new = self.guest(["root=UUID=x", "rw", "resume_offset=1625636"], st)
+        rc, out = self.judge(old, new)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/proc/cmdline's trailing newline (older bko-holt's dump) dropped from the source boot.cmdline", out)
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "rw", "resume_offset=99"], dict(st, resume_offset="99")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.cmdline.storage.resume_offset", out)
+
+    def test_bare_last_word_picked_now(self):
+        old = self.guest(["root=UUID=x", "ro\n"], {"root": "UUID=x"})
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "ro"], {"root": "UUID=x", "ro": ""}))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("filled in from the other dump: source boot.cmdline.storage.ro", out)
+        # The restored boot's own word is rw: both its word and its storage count.
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "rw"], {"root": "UUID=x", "rw": ""}))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.cmdline.words.1", out)
+        self.assertIn("DIFF boot.cmdline.storage.rw", out)
+        # ro picked into storage with no ro among the words: not filled in.
+        rc, out = self.judge(old, self.guest(["root=UUID=x", "ro"], {"root": "UUID=x", "ro": "", "rw": ""}))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.cmdline.storage.rw", out)
+
+    def test_ostree_karg_unresolved(self):
+        words, st = ["root=UUID=x", "rw", f"ostree={self.KARG}"], {"root": "UUID=x", "rw": ""}
+        old = self.guest(words[:-1] + [words[-1] + "\n"], st, self.ostree(self.KARG + "\n", False))
+        rc, out = self.judge(old, self.guest(words, st, self.ostree(self.KARG, True)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("source boot.ostree's booted deployment", out)
+        # Another deployment booted: its karg differs, and nothing is filled in.
+        other = self.ostree("/ostree/boot.1/default/def/0", True)
+        rc, out = self.judge(old, self.guest(words[:-1] + ["ostree=/ostree/boot.1/default/def/0"], st, other))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF boot.ostree.karg", out)
+        self.assertIn("DIFF boot.ostree.booted_deployment", out)
+
+
 def btrfs_root_guest():
     """/boot, swap, and a btrfs root with @ on / and @home on /home (Fedora's
     layout), booted with rootflags=subvol=@: the source of a --reformat."""

@@ -5141,6 +5141,63 @@ def judge_qubes_check(src_path, dst_path):
     sys.exit(1 if bad else 0)
 
 
+def cmdline_newline(src, dst):
+    """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline: on
+    boot.cmdline.words's last word, the storage value picked from it
+    (resume_offset "N\\n") and boot.ostree.karg.  Trailing blanks under
+    boot.cmdline and boot.ostree are dropped on both sides.  What the
+    newline hid is filled in from the other side, only where it agrees: a
+    bare last word (`ro\\n`) older holt couldn't pick into storage, when the
+    other side's words have it and its storage holds it as ""; and an
+    ostree= karg older holt couldn't resolve (stateroot, booted_deployment
+    and that deployment's booted null or false), when the other side's
+    karg is the same.  The note, or None when neither dump had a newline."""
+    def rstrip(v):
+        if isinstance(v, str):
+            return v.rstrip()
+        if isinstance(v, list):
+            return [rstrip(x) for x in v]
+        if isinstance(v, dict):
+            return {k: rstrip(x) for k, x in v.items()}
+        return v
+    old = {}
+    for side, d in (("source", src), ("restored", dst)):
+        boot = d.get("boot")
+        for k in ("cmdline", "ostree") if isinstance(boot, dict) else ():
+            new = rstrip(boot.get(k))
+            if new != boot.get(k):
+                old[side, k] = boot[k]
+                boot[k] = new
+    if not old:
+        return None
+    filled = []
+    for (side, k), was in old.items():
+        mine, theirs = (src, dst) if side == "source" else (dst, src)
+        me, them = mine["boot"][k], (theirs.get("boot") or {}).get(k)
+        if not (isinstance(me, dict) and isinstance(them, dict)):
+            continue
+        if k == "cmdline":
+            words = was.get("words")
+            last = words[-1] if isinstance(words, list) and words and isinstance(words[-1], str) else ""
+            st, ts = me.get("storage"), them.get("storage")
+            w = last.rstrip()
+            if (w and w != last and "=" not in w and isinstance(st, dict) and w not in st
+                    and isinstance(ts, dict) and ts.get(w) == "" and w in (them.get("words") or [])):
+                st[w] = ""
+                filled.append(f"{side} boot.cmdline.storage.{w}")
+        elif (isinstance(was.get("karg"), str) and was["karg"] != me.get("karg") and me.get("karg") == them.get("karg")
+              and me.get("stateroot") is None and me.get("booted_deployment") is None
+              and them.get("stateroot") is not None and them.get("booted_deployment") is not None):
+            me["stateroot"], me["booted_deployment"] = them["stateroot"], them["booted_deployment"]
+            for dep in me.get("deployments") or []:
+                if isinstance(dep, dict) and dep.get("path") == them["booted_deployment"] and dep.get("booted") is False:
+                    dep["booted"] = True
+            filled.append(f"{side} boot.ostree's booted deployment")
+    return ("/proc/cmdline's trailing newline (older bko-holt's dump) dropped from the "
+            + " and ".join(sorted({f"{side} boot.{k}" for side, k in old}))
+            + (f"; filled in from the other dump: {', '.join(filled)}" if filled else ""))
+
+
 def main():
     if sys.argv[1] == "esp":
         judge_esp(sys.argv[2])
@@ -5216,6 +5273,9 @@ def main():
     src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
     dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
     illumos_clones(src, dst)
+    nl = cmdline_newline(src, dst)
+    if nl:
+        print(nl)
     # The same device-mapper devices numbered in another order: by name.
     ns, nd = dm_names(src), dm_names(dst)
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):

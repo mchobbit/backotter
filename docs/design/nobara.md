@@ -886,14 +886,16 @@ cinqcent `/bkoscratch/holttest1d/nobb1/nobara44btrfsfile/report.txt`.
 
 The commands, on one KVM host `H` (picked with `testvm/pick-host`), from
 the branch's copy. cmp-run.sh drops `TMPDIR`, so it goes in with `env`
-after cmp-run's arguments. The test image is the rehearsal's, in the
-host's `~/backotter-work/images/linux/test/` (check with `ls` first; it
-must be from before 2026-12-11, "Rehearsal"):
+after cmp-run's arguments. The test image is the rehearsal's (it must be
+from before 2026-12-11, "Rehearsal"). On cinqcent on 2026-12-21 it was a
+copy in `~/backotter-work/nobara-wt/inputs/`, taken from
+`/bkoscratch/tuxedo-wt/inputs/` (no `images/linux/test/` there); check
+with `ls` first:
 
 ```
 # The branch's copy, on H (as for nobara44; never sync-hosts from an OS branch):
 rsync -a --delete --exclude .git --exclude target ~/git/backotter-os-nobara/ "$H":backotter-work/nobara-wt/
-IMG=/home/m/backotter-work/images/linux/test/backotter-live-linux-dev.20261209.f5c0310-amd64.img
+IMG=/home/m/backotter-work/nobara-wt/inputs/backotter-live-linux-dev.20261209.f5c0310-amd64.img
 ssh "$H" "ls -l $IMG"
 # The guest (a QEMU run, ~31 GiB: on /bkoscratch), then the link:
 ssh "$H" "mkdir -p /bkoscratch/nobara-wt/tmp && cd ~/backotter-work && WEAR_TAG=guest:nobara44btrfsfile \

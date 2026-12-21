@@ -123,7 +123,8 @@ pub(crate) fn unfinished_here(
 
 /// What partition.unfinished says: `restore_mark_text`, then a `disk`
 /// line for each target in SYSTEM, with its size and kernel identity as
-/// its partition record names them (`target::kernel_identity`).  The
+/// its partition record names them (`target::kernel_size`,
+/// `target::kernel_identity`).  The
 /// kernel name alone could be another disk's by the rerun (one unplugged
 /// and another, used, come up under its name), which would be wiped
 /// without --erase (audit exec-3, Batch 6 concern 2).
@@ -147,7 +148,8 @@ fn unfinished_disk_line(t: &target::TargetDisk, sys: &Sys) -> String {
     let (serial, wwid) = target::kernel_identity(sys, t);
     format!(
         "disk {} size={} serial={serial} wwid={wwid}",
-        t.b.name, t.b.size_bytes
+        t.b.name,
+        target::kernel_size(sys, t)
     )
 }
 

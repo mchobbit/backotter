@@ -1202,9 +1202,45 @@ pub fn table_record(tgt: &str) -> String {
 /// target load wrote, and a hot-swap mid-restore isn't one load supports.
 /// Off Linux, which has no sysfs, the serial and WWID are the scan's
 /// (`kernel_identity`), so a disk swapped in under the same node and size
-/// there is told apart by them too.
+/// there is told apart by them too.  The size is the kernel's
+/// (`kernel_size`), not one the partition stage itself rewrites.
 pub fn table_record_text(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> String {
-    record_text(layout, d, t, &kernel_identity(sys, t))
+    record_text(layout, d, t, kernel_size(sys, t), &kernel_identity(sys, t))
+}
+
+/// Target T's size as its partition record (`table_record_text`) and the
+/// partition stage's unfinished mark name it: the scan's, but on NetBSD the
+/// kernel's own sector count (drvctl's disk-info geometry).  NetBSD's scan
+/// sizes a disk by its disklabel's total sectors (other/load.rs
+/// `labelled_size`), and the partition stage writes the source's disklabel
+/// as it was, total sectors and all: on a bigger target the size read back
+/// after the stage was the source's, never the one the record was written
+/// with, so the stage it had just finished read "not done" (BackShot2
+/// netbsd11-a19cf419eb0b1d37, bs2a-20261221-1829: `target_size` +435 MiB,
+/// "the source's table, but no record that load wrote it").  As the DUID
+/// (`identity_on`).  Where drvctl gives no answer (not root, a driver
+/// without disk-info), the scan's, as before.
+pub fn kernel_size(sys: &Sys, t: &TargetDisk) -> u64 {
+    size_on(crate::other::Family::current(), sys, t)
+}
+
+/// `kernel_size` as it is on FAM (None: Linux).
+fn size_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> u64 {
+    if fam != Some(crate::other::Family::NetBsd) {
+        return t.b.size_bytes;
+    }
+    let geo = |k: &str| {
+        sys.run(
+            "drvctl",
+            &["-p", &t.b.name, &format!("disk-info/geometry/{k}")],
+        )
+        .and_then(|o| o.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+    };
+    geo("sectors-per-unit")
+        .zip(geo("sector-size"))
+        .and_then(|(n, b)| n.checked_mul(b))
+        .unwrap_or(t.b.size_bytes)
 }
 
 /// What target T's kernel identity is, as its partition record
@@ -1247,20 +1283,21 @@ fn identity_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> 
     (attr("serial"), attr("wwid"))
 }
 
-/// The record of D on T, T's kernel identity being (SERIAL, WWID).
+/// The record of D on T, T's size being SIZE (`kernel_size`) and its
+/// kernel identity (SERIAL, WWID).
 fn record_text(
     layout: &Layout,
     d: &Disk,
     t: &TargetDisk,
+    size: u64,
     (serial, wwid): &(String, String),
 ) -> String {
     let mut s = format!(
-        "layout {} {}\nsource {}\ntarget {} size={} serial={serial} wwid={wwid}\n",
+        "layout {} {}\nsource {}\ntarget {} size={size} serial={serial} wwid={wwid}\n",
         layout.hostname(),
         layout.str_at(&["generated"]).unwrap_or("-"),
         d.name,
         t.b.name,
-        t.b.size_bytes,
     );
     match &d.table {
         Some(tb) => s += &format!("table {}\n", tb.id.as_deref().unwrap_or("-")),
@@ -3831,7 +3868,8 @@ mod tests {
             identity_on(bsd, &s, &new),
             ("NEW-2".to_string(), "naa.5000c500a1b2c3d4".to_string())
         );
-        let rec = |x: &TargetDisk| record_text(&l, d, x, &identity_on(bsd, &s, x));
+        let rec =
+            |x: &TargetDisk| record_text(&l, d, x, size_on(bsd, &s, x), &identity_on(bsd, &s, x));
         assert!(
             rec(&old).contains(&format!(
                 "\ntarget vdb size={} serial=OLD-1 wwid=\n",
@@ -3848,7 +3886,13 @@ mod tests {
         );
         assert_eq!(
             table_record_text(&l, d, &old, &s),
-            record_text(&l, d, &old, &kernel_identity(&s, &old))
+            record_text(
+                &l,
+                d,
+                &old,
+                kernel_size(&s, &old),
+                &kernel_identity(&s, &old)
+            )
         );
         if crate::other::Family::current().is_none() {
             assert_eq!(
@@ -3872,7 +3916,15 @@ mod tests {
                 (String::new(), "naa.5000c500a1b2c3d4".to_string()),
                 "{fam:?}"
             );
-            let rec = |x: &TargetDisk| record_text(&l, d, x, &identity_on(Some(fam), &s, x));
+            let rec = |x: &TargetDisk| {
+                record_text(
+                    &l,
+                    d,
+                    x,
+                    size_on(Some(fam), &s, x),
+                    &identity_on(Some(fam), &s, x),
+                )
+            };
             assert_eq!(
                 rec(&duid("0000000000000000")),
                 rec(&duid("52fcb0b7cd1d05e5")),
@@ -3885,6 +3937,92 @@ mod tests {
                 )),
                 "{}",
                 rec(&old)
+            );
+        }
+    }
+
+    /// BackShot2 netbsd11-a19cf419eb0b1d37 (bs2a-20261221-1829): NetBSD's
+    /// scan sizes a disk by its disklabel's total sectors, and the
+    /// partition stage writes the source's disklabel, total sectors and
+    /// all.  On a bigger target the size read back after the stage was the
+    /// source's, so the record written before it never matched and the
+    /// stage read "not done".  The record names the kernel's size
+    /// (drvctl's geometry) there; elsewhere, and where drvctl gives none,
+    /// the scan's, as before.
+    #[test]
+    fn a_netbsd_record_keeps_the_kernels_size_over_a_rewritten_label() {
+        let t = tree();
+        let l = layout();
+        let d = l.disk("vda").unwrap();
+        let base = scan(&sys(&t), &opts(&["--map", "vda=vdb"]), &[])
+            .disks
+            .into_iter()
+            .find(|d| d.b.name == "vdb")
+            .unwrap();
+        // The target as the scan read it before the stage (its real size,
+        // 34445185 sectors) and after (the source's label: 33554432).
+        let sized = |bytes: u64| TargetDisk {
+            b: crate::blockdev::BlockDev {
+                size_bytes: bytes,
+                ..base.b.clone()
+            },
+            parts: base.parts.clone(),
+            table: None,
+            signatures: vec![],
+            uuids: vec![],
+            in_use: vec![],
+            hard_use: vec![],
+            boot_medium: false,
+            holds_root: false,
+            mounted: vec![],
+        };
+        let (before, after) = (sized(34_445_185 * 512), sized(33_554_432 * 512));
+        let drvctl = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with(
+                        "drvctl -p vdb disk-info/geometry/sectors-per-unit",
+                        "34445185\n",
+                    )
+                    .with("drvctl -p vdb disk-info/geometry/sector-size", "512\n"),
+            ),
+            false,
+        );
+        let nbsd = Some(crate::other::Family::NetBsd);
+        let rec = |s: &Sys, fam, x: &TargetDisk| {
+            record_text(&l, d, x, size_on(fam, s, x), &identity_on(fam, s, x))
+        };
+        assert_eq!(size_on(nbsd, &drvctl, &after), 34_445_185 * 512);
+        assert_eq!(rec(&drvctl, nbsd, &before), rec(&drvctl, nbsd, &after));
+        assert!(
+            rec(&drvctl, nbsd, &after).contains("\ntarget vdb size=17635934720 serial= wwid=\n"),
+            "{}",
+            rec(&drvctl, nbsd, &after)
+        );
+        // No drvctl answer (or a broken one): the scan's size, as before.
+        let half = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "drvctl -p vdb disk-info/geometry/sectors-per-unit",
+                "34445185\n",
+            )),
+            false,
+        );
+        for s in [&sys(&t), &half] {
+            assert_eq!(size_on(nbsd, s, &after), 33_554_432 * 512);
+        }
+        // Other systems: the scan's, drvctl or not.
+        for fam in [
+            None,
+            Some(crate::other::Family::OpenBsd),
+            Some(crate::other::Family::FreeBsd),
+        ] {
+            assert_eq!(size_on(fam, &drvctl, &after), 33_554_432 * 512, "{fam:?}");
+            assert_ne!(
+                rec(&drvctl, fam, &before),
+                rec(&drvctl, fam, &after),
+                "{fam:?}"
             );
         }
     }

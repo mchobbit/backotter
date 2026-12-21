@@ -88,6 +88,19 @@
 #     masked by empty files in /etc/udev/rules.d (make-img.sh puts the same
 #     files in the initrd), and so are e2scrub, fstrim, xfs_scrub, and the
 #     services that delete firmware crash records and the hibernation variable
+#   - the boot splash's theme, bko (docs/design/plymouth.md): stick/layer's
+#     bko.plymouth and watermark.png, and every PNG of the base's spinner
+#     theme (plymouth-theme-spinner, which the slim installs) but
+#     emblem-warning.png, copied in; the build fails if the base has no
+#     spinner theme, or lacks lock.png, entry.png, bullet.png or the throbber
+#     frames, without which two-step silently shows no splash.  And
+#     drop-ins that put plymouth-start's, plymouth-quit's and
+#     plymouth-read-write's client calls under timeout(1), so a stuck daemon
+#     leaves none of them failed; the daemon itself is killed at 240 s of
+#     uptime by the initrd's splash watchdog (make-img.sh, stick/initrd),
+#     since a stuck daemon blocks PID 1 and no unit could
+#   - the base's /boot/initrd.img-KVER, not the packages' triggers' rebuild of
+#     it, which the layer drops (keep_base_initrd; plymouth.md)
 #   - cloud-init disabled; the ISO's package repository source removed
 #     (make-img.sh drops pool/ and dists/), and so are the build's own
 #     sources for Ubuntu's archive and apt.bcachefs.org
@@ -160,6 +173,11 @@ MASK_UNITS=(
 MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules)
 DISABLE_UNITS=(ssh.service ssh.socket)     # remote-access and key-access start ssh.service
 ENABLE_UNITS=(backotter-key-access.service)
+# The boot splash's theme (docs/design/plymouth.md, "Where everything goes"):
+# bko.plymouth and watermark.png are stick/layer's; the rest is copied from
+# the base's spinner theme at build time (plymouth_theme).
+SPINNER_THEME=usr/share/plymouth/themes/spinner
+BKO_THEME=usr/share/plymouth/themes/bko
 # The only base files the layer may hide (as overlay whiteouts).
 ALLOWED_WHITEOUTS=(/etc/apt/sources.list.d/cdrom.sources)
 # Same settings as slim-base-layer.sh; see the comment there.
@@ -206,6 +224,10 @@ OUT=$3
 [[ $EUID -eq 0 ]] || die "must run as root"
 [[ -f $SOURCE_ISO ]] || die "no such ISO: $SOURCE_ISO"
 [[ -d $SLIM/rootfs ]] || die "$SLIM has no rootfs/ (run slim-base-layer.sh first)"
+# A full build needs the base's spinner theme (plymouth_theme): refused here,
+# not after the apt install and the DKMS build.  (plymouth_theme checks again.)
+[[ -n $REFRESH_FROM || -d $SLIM/rootfs/$SPINNER_THEME ]] ||
+    die "the base has no $SPINNER_THEME: build the slim with plymouth (slim-base-layer.sh; docs/design/plymouth.md, PL3)"
 [[ -d $here/layer ]] || die "missing $here/layer"
 [[ -f $here/$BCACHEFS_KEY ]] || die "missing $here/$BCACHEFS_KEY"
 command -v mksquashfs >/dev/null || die "missing mksquashfs"
@@ -341,6 +363,98 @@ holt_api() {
     # restore (open question 15).
     grep -q '"features":\[[^]]*"snapshot_layout"' "$OUT/$LAYER.holt-api.json" ||
         die "the layer's bko-holt lists no snapshot_layout in its features: refresh holt-bin (img-refresh-holt.sh) to a bko-holt at or after 134286f"
+}
+# plymouth_theme ROOT: the bko theme's PNGs into ROOT/$BKO_THEME, which
+# stick/layer's files are in already, from the base's spinner theme
+# (ROOT/$SPINNER_THEME: the slim's plymouth-theme-spinner).  Copied, not
+# linked: Ubuntu's initramfs hook and make-img.sh's cpio take only the chosen
+# theme's own directory.  Every PNG but emblem-warning.png (two-step draws
+# its Secure-Boot-off badge only when the file is there; the look has none)
+# and the names stick/layer has (the spinner's watermark.png is a link to
+# Ubuntu's logo; ours wins).  A link is followed, but only a relative one: an
+# absolute one would name a file on the build host (ROOT is an overlay mount,
+# not a chroot).  So is a relative one, or a link in the spinner directory's
+# own path, that leads out of ROOT: each PNG and the directory must resolve
+# inside it.  Then two-step's must-haves: without lock.png, entry.png or
+# bullet.png, or with no throbber frames, it fails with no error and plymouth
+# shows bgrt (PL1b).
+plymouth_theme() {
+    local src=$1/$SPINNER_THEME dst=$1/$BKO_THEME p n r top copied=0 frames
+    [[ -f $dst/bko.plymouth && -f $dst/watermark.png ]] ||
+        die "no $BKO_THEME/bko.plymouth or watermark.png: stick/layer's files are missing"
+    [[ -d $src ]] ||
+        die "the base has no $SPINNER_THEME: build the slim with plymouth (slim-base-layer.sh; docs/design/plymouth.md, PL3)"
+    top=$(realpath "$1")
+    r=$(realpath "$src")
+    [[ $r == "$top"/* ]] || die "$SPINNER_THEME resolves to $r, outside the base's tree here"
+    for p in "$src"/*.png; do
+        [[ -e $p || -L $p ]] || continue
+        n=${p##*/}
+        [[ $n == emblem-warning.png || -e $dst/$n ]] && continue
+        if [[ -L $p && $(readlink "$p") == /* ]]; then
+            die "$SPINNER_THEME/$n is a link to $(readlink "$p"), outside the base's tree here"
+        fi
+        # (realpath fails on a dangling link on macOS, where the unit test runs too.)
+        r=$(realpath "$p" 2>/dev/null) || r=""
+        [[ -n $r && -f $r ]] || die "$SPINNER_THEME/$n is no file"
+        [[ $r == "$top"/* ]] || die "$SPINNER_THEME/$n resolves to $r, outside the base's tree here"
+        install -o root -g root -m 644 "$r" "$dst/$n"
+        copied=$((copied + 1))
+    done
+    for n in lock.png entry.png bullet.png throbber-0001.png; do
+        [[ -f $dst/$n ]] || die "$BKO_THEME has no $n (the base's $SPINNER_THEME has none): two-step would show no splash"
+    done
+    frames=("$dst"/throbber-[0-9]*.png)
+    log ""
+    log "== Plymouth theme bko: $copied PNGs from the base's spinner theme (${#frames[@]} throbber frames)"
+}
+# overlay_opaque DIR: true if DIR, in an overlay's upper, hides the lower's
+# directory (trusted.overlay.opaque y; x only marks xwhiteouts inside).  Read
+# with Python, which needs no attr package; a host whose Python has no
+# getxattr (not Linux) has no overlay xattrs to read.
+overlay_opaque() {
+    local v
+    v=$(python3 -c 'import os, sys
+try:
+    print(os.getxattr(sys.argv[1], "trusted.overlay.opaque").decode())
+except (AttributeError, OSError):
+    pass' "$1") || die "cannot read $1's overlay xattrs"
+    [[ $v == y ]]
+}
+# keep_base_initrd UPPER BASE: the base's /boot/initrd.img* show through, not
+# the layer's.  The packages' initramfs triggers make dracut rebuild the base's
+# /boot/initrd.img-KVER in the merged root, and the rebuild lands in the upper
+# (39 MB in the image of 2026-12-17; more with plymouth in the base).  Nothing
+# in the image boots or reads it (the image boots casper's initrd), so the
+# layer keeps the base's, as slim-base-layer.sh keeps its own old one
+# (docs/design/plymouth.md, "The base's /boot/initrd.img").  Here that means
+# dropping the upper's copy, with the overlay unmounted: putting the old file
+# back through the overlay would leave a full copy of it in the upper.  Only
+# files and links go (a whiteout is check_whiteouts' to refuse), and /boot
+# with them if nothing else of the layer's is in it, so the base's /boot shows
+# through whole.  A /boot that stays must not be opaque (trusted.overlay.opaque
+# y, from a delete and re-create): the base's initrd would not show through it.
+keep_base_initrd() {
+    local up=$1/boot base=$2/boot p n dropped=()
+    [[ -f $base/initrd.img-$KVER ]] || die "the base has no /boot/initrd.img-$KVER"
+    if [[ -d $up ]]; then
+        for p in "$up"/initrd.img*; do
+            [[ -f $p || -L $p ]] || continue
+            n=${p##*/}
+            if [[ -L $p ]]; then dropped+=("$n"); else dropped+=("$n ($(du -k "$p" | cut -f1) KB)"); fi
+            rm -f "$p"
+        done
+        rmdir "$up" 2>/dev/null || true
+        if [[ -d $up ]] && overlay_opaque "$up"; then
+            die "the layer's /boot is opaque: the base's initrd.img-$KVER would not show through"
+        fi
+    fi
+    log ""
+    if ((${#dropped[@]})); then
+        log "== /boot: the base's initrd.img-$KVER; the layer's rebuild dropped: ${dropped[*]}"
+    else
+        log "== /boot: the base's initrd.img-$KVER; the layer had none of its own"
+    fi
 }
 # Everything in the layer must be additions; overlay whiteouts are character devices.
 check_whiteouts() {
@@ -554,6 +668,7 @@ while IFS= read -r -d '' f; do
     [[ -x $f ]] && mode=755
     install -D -o root -g root -m "$mode" "$f" "$root/$rel"
 done < <(find "$here/layer" -type f -print0)
+plymouth_theme "$root"
 install_bins "$root"
 chmod 600 "$root/etc/netplan/50-backotter-wired.yaml"   # netplan warns otherwise
 chmod 440 "$root/etc/sudoers.d/backotter"
@@ -585,6 +700,29 @@ grep -qE '^ExecStart=.*/zram-generator --setup-device' \
 grep -qx 'ExecStartPre=-/usr/lib/backotter/lowmem-zram' \
     "$root/etc/systemd/system/systemd-zram-setup@zram0.service.d/60-backotter-lowmem.conf" 2>/dev/null ||
     die "systemd-zram-setup@zram0.service's lowmem-zram drop-in is missing, or isn't stick/layer's"
+# A stuck plymouthd must leave no failed unit (docs/design/plymouth.md,
+# "Failure visibility"; PL10): stick/layer's 60-backotter-stuck-splash.conf
+# drop-ins run the base's own plymouth-quit, plymouth-read-write and
+# plymouth-start (its ExecStartPost) commands under "timeout -k 2 15", which
+# must end (17 s) before the unit's start timeout.  A base whose command or
+# timeout differs gets them looked at again.
+for spec in "plymouth-quit:ExecStart:/usr/bin/plymouth quit" \
+            "plymouth-read-write:ExecStart:/usr/bin/plymouth update-root-fs --read-write" \
+            "plymouth-start:ExecStartPost:/usr/bin/plymouth show-splash"; do
+    u=${spec%%:*}.service key=${spec#*:} cmd=${spec#*:*:}
+    key=${key%%:*}
+    grep -qx "$key=-$cmd" "$root/usr/lib/systemd/system/$u" 2>/dev/null ||
+        die "$u's $key is not \"-$cmd\": its stuck-splash drop-in replaces that command"
+    # The drop-in's empty "$key=" clears every $key= of the base: one is all it may drop.
+    [[ $(grep -c "^$key=" "$root/usr/lib/systemd/system/$u") -eq 1 ]] ||
+        die "$u has more than one $key=: its stuck-splash drop-in would drop the others"
+    grep -qx "$key=-/usr/bin/timeout -k 2 15 $cmd" \
+        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf" 2>/dev/null ||
+        die "$u's stuck-splash drop-in is missing, or isn't stick/layer's"
+    t=$(sed -n 's/^Timeout\(Start\)\{0,1\}Sec=//p' "$root/usr/lib/systemd/system/$u" | tail -n 1)
+    [[ -z $t || $t == 0 || $t == infinity || ( $t =~ ^[0-9]+s?$ && ${t%s} -gt 17 ) ]] ||
+        die "$u's start timeout ($t) is not over 17 s: its stuck-splash drop-in's client would outlast it"
+done
 vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs module for $KVER"
 [[ $vermagic == "$KVER "* ]] || die "the bcachefs module is for ${vermagic%% *}, not $KVER"
 for u in "${MASK_UNITS[@]}"; do
@@ -620,6 +758,7 @@ trap - EXIT
 # apt's caches, package lists and AppStream's catalog are just caches: drop
 # the layer's copies so the base's show through unchanged.
 rm -rf "$upper/var/cache/apt" "$upper/var/lib/apt/lists" "$upper/var/lib/swcatalog"
+keep_base_initrd "$upper" "$SLIM/rootfs"
 check_whiteouts
 
 # --- Pack the layer -------------------------------------------------------------------

@@ -1766,7 +1766,7 @@
     "check-boot"
    ],
    "est_min": 0,
-   "notes": "Row 52 of the old table on os/openkylin (main's row 52 is Peppermint; 54 would be the next free number, but rows.json's bootstrap rows carry no table_row). QEMU rehearsal PASS 2026-12-13 (UNLOCK=drive; docs/design/openkylin.md). Typed once, at the first boot before adopt. ostree: steps mode (cycle refuses ostree). No A100 run yet; not estimated.",
+   "notes": "Row 52 of the old table on os/openkylin (main's row 52 is Peppermint; 54 would be the next free number, but rows.json's bootstrap rows carry no table_row). QEMU rehearsal PASS 2026-12-13 (UNLOCK=drive; docs/design/openkylin.md). Typed once, at the first boot before adopt. ostree: steps mode (cycle refuses ostree). A100 run PASS 2026-12-21 (RUN openkylin-3.0-20261221-073253, by hand in steps mode; UNLOCK=drive; xcheck luks-uuid PASS); not estimated.",
    "mode": "steps",
    "halves": [
     "I",

@@ -2044,6 +2044,34 @@ Results (2026-12-20):
   gives the rollback SSH (restore fidelity).  The rollback of an install
   made so has no SSH, so its boot is checked at the console (the GRUB
   menu at the machine) or skipped.
+- Restore output approved by the user (2026-12-21): HoltTest1 okc1 and the
+  A100 run above. The gate is met with the custom layout.
+
+## Default layout (LUKS) on the A100 (2026-12-21)
+
+The user asked for BackShot1 on the A100 with the installer's default
+layout too (row `bs-openkylin`: LUKS2 sm4-xts-plain64, LVM kylin-vg,
+family D), after the custom run, on disk S7XMNF0Y787118.
+
+- `bootstrap bs-openkylin` from the stick: BKO-OPENKYLIN-INSTALL-OK
+  (Boot0032). The first boot's passphrase typed at the A100 (the user);
+  `adopt` with `UNLOCK=drive` (the key on the stick's `bs1-a100`
+  partition); `restart` then booted with nothing typed.
+- bko-holt built from the branch head after the 2026-12-21 merge
+  (static, on Chopin: /bkoscratch/openkylin-wt/holt-bin-luks); tools
+  ~/backotter-work/openkylin-a100-luks/tools.
+- `preflight` first STOPPED: bs1-luks records `generator=initramfs-tools`
+  for family D on openKylin (af8b550b), and bko-holt's dump says
+  `prebuilt`; bs1-backup's `unlock_check` wanted them equal. Fixed in
+  c0c3997a: that pairing passes on openKylin's ostree-aware
+  update-initramfs with family D only; every other system keeps the exact
+  check. Then preflight OK (`UNLOCK=drive`).
+- RUN openkylin-3.0-20261221-073253: phase1 OK, plan PASS, phase2 PASS;
+  the restored system booted with nothing typed (the drive's key);
+  verify PASS (missing 45, added 116, changed 268, xattrs 1; none
+  unexpected); `check-boot`: BOOT: default: PASS; `xcheck luks-uuid`
+  PASS (one LUKS2 device, its UUID the source's). The rollback has no
+  SSH here either (above): not booted.
 
 ## Rehearsal (QEMU, on a KVM host)
 

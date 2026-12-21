@@ -5844,6 +5844,8 @@ impl Builder<'_> {
     /// (libzutil's `update_vdev_config_dev_strs`), and so its labels and
     /// the cache carry them, as the source's did.  Only for a pool whose
     /// source records them (`records_dev_strs`; docs/design/zfs-vdev-devid.md).
+    /// Only the export fails the first step: udev's trigger and settle
+    /// after it are warnings, so an exported pool always reaches the import.
     fn pool_rescan(
         &mut self,
         name: &str,
@@ -5863,7 +5865,7 @@ impl Builder<'_> {
                 "sh",
                 "-c",
                 &format!(
-                    "{}; udevadm trigger --action=change {devs} || echo \"warning: udevadm trigger failed, so the pool's vdevs may get no devid or phys_path\" >&2; udevadm settle",
+                    "{}; udevadm trigger --action=change {devs} || echo \"warning: udevadm trigger failed, so the pool's vdevs may get no devid or phys_path\" >&2; udevadm settle || echo \"warning: udevadm settle failed, so the pool's vdevs may get no devid or phys_path\" >&2",
                     settled_loop(&["zpool", "export", here])
                 ),
             ])

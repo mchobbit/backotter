@@ -40,9 +40,12 @@ anywhere in its labels' vdev tree or in `zpool status -j`'s:
 dataset:
 
 1. `zpool export` (in the settled loop close uses), then `udevadm trigger
-   --action=change` on the pool's devices (a warning if that fails) and
-   `udevadm settle`, so udev has their ids and the by-uuid link of the new
-   GUID;
+   --action=change` on the pool's devices and `udevadm settle`, so udev has
+   their ids and the by-uuid link of the new GUID.  Only the export fails
+   this step (busy after the loop's tries: the pool stays imported); the
+   trigger and the settle after it are warnings (udevadm missing, or its
+   queue busy past settle's timeout), so an exported pool always goes on
+   to the import, at worst without the by-uuid phys_path;
 2. the import open uses (`Builder::pool_import`, shared): `zpool import -f
    -N -o cachefile=none -R TARGET -d DEV... GUID` (`-t GUID HERE` for a
    pool under another name), under the source's hostid (F6's wrapper),
@@ -60,15 +63,34 @@ pool is decided on its own.  A pool whose source vdevs have none (a
 virtio partition with no serial and no path, say) is planned as before;
 FreeBSD, illumos and the other systems too.  The open stage (`--only
 open`) is unchanged (its import already is a scan), and status finds the
-pool imported, as before.  Assemble isn't run again on a resume (open
-is); a run stopped between the export and the import leaves the pool
-exported, which open imports.
+pool imported, as before.
+
+A run stopped (or failed) between the export and the import leaves the
+pool exported.  What can come next copes with that (read from status.rs,
+exec and close's closers; no test stops a run there):
+
+- Go on after a reboot runs open, never assemble
+  (`resume_stages_opening`), and open's import is this one.
+- Go on in the same session: status reads assemble as partly done
+  (`missing: pool HERE`), so it starts at assemble (or partition, after a
+  close: `closed_after_a_stop_in_making`), and assemble's `zpool create
+  -f` makes the pool again over the exported one's labels.
+- bko-rescue's Start again runs `--only close` first, whose export finds
+  the pool not imported, says `HERE: not imported, nothing to export` and
+  ends 0 (`settled_unless_gone`), and then partition and the rest.
 
 No golden plan changed: no Linux dump in the corpus records them (only
 the illumos guests', whose load doesn't run this).  Unit tests:
 `zfs_records_dev_strs_decides_from_the_dump`,
 `zfs_pool_with_source_devids_is_imported_again_by_a_scan`,
-`zfs_rescan_is_per_pool_and_loads_the_roots_key`.
+`zfs_rescan_is_per_pool_and_loads_the_roots_key`,
+`zfs_rescan_export_step_fails_only_on_the_export` (the step's script run
+with fake udevadm and zpool), `zfs_rescan_import_renamed_no_guid_no_hostid`
+(a pool renamed here: `-t GUID HERE`, the key under HERE, both before
+`zfs set mountpoint=/NAME`; no GUID: by name; no hostid: no F6 wrapper),
+`zfs_rescan_names_spare_and_cache_devices` and `zfs_rescan_not_on_illumos`
+(omnios58, whose dump has devid: no export or import in assemble).  A file
+vdev is refused at plan time (`leaf`), so it never reaches the rescan.
 
 ## Owed
 

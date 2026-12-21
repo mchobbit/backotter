@@ -2,7 +2,8 @@
 //! §4.1) as plain functions, `fn(&[u8]) -> Verdict`, with their oracles,
 //! and what the fuzz jobs around them share:
 //!
-//! - `registry`: the 20 holt and 5 rescue targets, by name;
+//! - `registry`: the 20 holt and 5 rescue targets, by name, and S2's
+//!   property targets (`prop`: P1-P6, docs/design/ottergrind2.md §4.2);
 //! - `known`: `known.tsv`, and the panic hook stacked over libFuzzer's that
 //!   lets a known panic unwind (counted in `JOB/known-hits.tsv`) and aborts
 //!   on any other;
@@ -27,6 +28,7 @@ pub mod holt;
 pub mod inventory;
 pub mod jsonmut;
 pub mod known;
+pub mod prop;
 pub mod registry;
 pub mod rescue;
 pub mod seeds;

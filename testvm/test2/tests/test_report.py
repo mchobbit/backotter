@@ -858,8 +858,12 @@ class Derived(unittest.TestCase):
         self.saved = (run.runner, run.copies.make, os.environ.get("T2_MAC_ROOT"))
         self.mac = tempfile.mkdtemp(prefix="mac-", dir=self.tmp)
         os.environ["T2_MAC_ROOT"] = self.mac
+        # the end-of-run wear probe (run.finish) asks the world's hosts: an ssh that answers nothing
+        self.no_ssh = mock.patch.dict(os.environ, {"T2_SSH": "false"})
+        self.no_ssh.start()
 
     def tearDown(self):
+        self.no_ssh.stop()
         run.runner, run.copies.make, old = self.saved
         if old is None:
             os.environ.pop("T2_MAC_ROOT", None)

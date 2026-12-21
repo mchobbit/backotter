@@ -15,6 +15,10 @@
 #                             (size, model); --yes: WIPE it and make it the
 #                             lane drive, one GPT partition, UFS2 with SU+J
 #                             labelled BACKUP_LABEL
+#   bs1-lane rescue-entry     on the stick, as `backshot1 reboot` leaves it
+#                             for the restored system: delete bs1-to-stick's
+#                             "BKO rescue" boot entries that name this
+#                             stick's ESP (rescue_entry, below)
 #
 # The settings come from bs1.conf beside it, or ahead of it on stdin: the
 # driver runs it as `{ cat CONF; cat bs1-lane; } | sh -s -- ...` on a machine
@@ -40,6 +44,24 @@ ident() {
     diskinfo -v "/dev/$1" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]#][^[:space:]]*\)[[:space:]]*# Disk ident\..*/\1/p' | head -n 1
 }
 
+# no_medium DISK: a da(4) with no medium in it, as a USB card reader's empty
+# slot (same serial as the full one; "Medium not present" in dmesg): diskinfo
+# can't read its media size, so there is nothing on it to touch or to take
+# for mybig512.  Any other failure (no root, no such disk) is not this.
+no_medium() {
+    case $1 in da[0-9]*) ;; *) return 1 ;; esac
+    if e=$(diskinfo "/dev/$1" 2>&1 >/dev/null); then return 1; fi
+    case $e in *DIOCGMEDIASIZE*) return 0 ;; esac
+    return 1
+}
+
+# disks: kern.disks less the medium-less ones (no_medium).
+disks() {
+    for d in $(sysctl -n kern.disks); do
+        no_medium "$d" || echo "$d"
+    done
+}
+
 # The disk and every partition, slice and BSD partition of it, by /dev name.
 providers() {
     # shellcheck disable=SC2010
@@ -61,7 +83,7 @@ disk_of() {
     case $p in
     */*) p=$(glabel status -s 2>/dev/null | awk -v l="$p" '$1 == l { print $3; exit }'); p=${p%.eli} ;;
     esac
-    for d in $(sysctl -n kern.disks); do
+    for d in $(disks); do
         if [ "$p" = "$d" ] || echo "$p" | grep -Eq "^$d((p|s)[0-9]+[a-h]?)\$"; then echo "$d"; return 0; fi
     done
 }
@@ -75,6 +97,10 @@ guard() {
     for d in $(sysctl -n kern.disks); do
         # An optical drive (QEMU's, or a laptop's) is no disk to write to.
         case $d in cd[0-9]*) continue ;; esac
+        if no_medium "$d"; then
+            echo "bs1-lane: $d: no medium (an empty card-reader slot?), skipped"
+            continue
+        fi
         id=$(ident "$d")
         case $id in
         '') bad="$bad
@@ -118,7 +144,7 @@ format() {
     if [ "$serial" = "$INTERNAL_SERIAL" ] || [ "$serial" = "$STICK_SERIAL" ]; then die "$serial is the internal disk's or the stick's"; fi
     guard
     disk='' n=0 others=0
-    for d in $(sysctl -n kern.disks); do
+    for d in $(disks); do
         id=$(ident "$d")
         if [ "$id" = "$serial" ]; then disk=$d; n=$((n + 1)); fi
         if umass "$d" && [ "$id" != "$STICK_SERIAL" ]; then others=$((others + 1)); fi
@@ -162,8 +188,58 @@ format() {
     echo "LANE-FORMATTED /dev/ufs/$BACKUP_LABEL on $disk ($serial)"
 }
 
+# rescue_entry: as bs1-rescue-entry on the Linux stick (where it says why):
+# every entry described exactly "BKO rescue" whose HD() node names the ESP
+# bs1-to-stick made it for, slice 1 of the disk holding
+# /dev/msdosfs/BACKOTTER (STICK_SERIAL's, where bs1.conf names it), goes, by
+# base efibootmgr -B (which takes its number out of BootOrder too).  The
+# node is compared as gpart's efimedia for the slice has it, "HD(1,MBR,SIG,
+# START," in lower case with no leading zeros in the hex, as boot_entry_for
+# (bs1-common-freebsd) compares; efibootmgr -v puts the device path after
+# the description, on the entry's line, BootOrder's or not.  Another entry
+# of that description is kept, and said.  No disk is written, so no guard.
+rescue_entry() {
+    label="BKO rescue"
+    disk=$(disk_of /dev/msdosfs/BACKOTTER)
+    [ -n "$disk" ] || die "no disk here holds /dev/msdosfs/BACKOTTER (glabel status): no stick, no entry deleted"
+    if [ -n "$STICK_SERIAL" ] && [ "$(ident "$disk")" != "$STICK_SERIAL" ]; then
+        die "BACKOTTER is on $disk, whose ident $(ident "$disk") isn't the stick's, $STICK_SERIAL: no entry deleted"
+    fi
+    key=$(gpart list "$disk" 2>/dev/null | awk -v p="${disk}s1" '
+        /^[0-9]+\. Name: / { n = $3; next }
+        n == p && $1 == "efimedia:" {
+            m = tolower($2)
+            while (match(m, /0x0[0-9a-f]/)) m = substr(m, 1, RSTART + 1) substr(m, RSTART + 3)
+            if (split(m, f, ",") >= 5) print f[1] "," f[2] "," f[3] "," f[4] ","
+            exit
+        }')
+    case $key in
+    hd\(1,*) ;;
+    *) die "gpart names no efimedia for ${disk}s1, the stick's ESP: no entry deleted" ;;
+    esac
+    all=$(efibootmgr -v) || die "can't read the firmware's boot entries (efibootmgr -v)"
+    ours=$(printf '%s\n' "$all" | awk -v l="$label" -v k="$key" '
+        match($0, /^[+ ]?Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][* ] /) {
+            n = toupper(substr($0, RSTART + RLENGTH - 6, 4))
+            d = substr($0, RSTART + RLENGTH); sub(/[ \t]+$/, "", d)
+            if (d != l && !(index(d, l " ") == 1 && substr(d, length(l) + 2) ~ /^[A-Za-z]+\(/)) next
+            p = tolower(substr(d, length(l) + 2))
+            while (match(p, /0x0[0-9a-f]/)) p = substr(p, 1, RSTART + 1) substr(p, RSTART + 3)
+            print (index(p, k) ? "delete " : "keep ") n
+        }')
+    for n in $(printf '%s\n' "$ours" | sed -n 's/^keep //p'); do
+        echo "kept Boot$n ($label): it names another partition than ${disk}s1"
+    done
+    for n in $(printf '%s\n' "$ours" | sed -n 's/^delete //p'); do
+        efibootmgr -B -b "$n" >/dev/null || die "can't delete Boot$n ($label)"
+        echo "deleted Boot$n ($label)"
+    done
+    echo "no \"$label\" entry for the stick's ESP (${disk}s1) is left in the firmware"
+}
+
 case ${1:-} in
 guard) guard "${2:-}" ;;
 format) format "${2:-}" "${3:-}" ;;
-*) sed -n '2,20p' "$0" >&2; exit 2 ;;
+rescue-entry) rescue_entry ;;
+*) sed -n '2,24p' "$0" >&2; exit 2 ;;
 esac

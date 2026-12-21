@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 if os.geteuid() == 0:
@@ -34,6 +35,14 @@ TESTS = Path(__file__).resolve().parent
 TESTVM = TESTS.parent.parent
 REPO = TESTVM.parent
 BS1 = TESTVM / "realworld" / "backshot1"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# The scripts resolve device names with GNU's readlink -f and realpath -e,
+# which the fakes' /dev nodes (not there) need: Homebrew's on a Mac.
+shtools.gnu_first("readlink", "realpath")
+
 JUDGE = TESTVM / "holttest1d" / "judge.py"
 CORPUS = REPO / "holt" / "tests" / "corpus" / "kdelinux" / "src.json"
 BASH44 = subprocess.run(["bash", "-c", "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))"]).returncode == 0
@@ -137,11 +146,22 @@ class TestPreflight(Tmp):
     def test_main_prints_warnings_on_stderr(self):
         d = corpus()
         d["boot"]["sysupdate"]["kdelinux"]["refusals"] = ["no"]
-        r = subprocess.run([sys.executable, "-I", str(BS1 / "bs1-sysupdate"), "preflight", self.layout(d)],
-                           capture_output=True, text=True, env={**self.env, "PATH": str(self.bin) + ":/usr/bin:/bin"})
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.splitlines()[0], "bko-holt dump refuses: no")
-        self.assertNotIn("WARNING", r.stdout)
+        if os.path.isdir("/proc"):
+            r = subprocess.run([sys.executable, "-I", str(BS1 / "bs1-sysupdate"), "preflight", self.layout(d)],
+                               capture_output=True, text=True, env={**self.env, "PATH": str(self.bin) + ":/usr/bin:/bin"})
+            rc, so, se = r.returncode, r.stdout, r.stderr
+        else:
+            # No /proc (macOS): the same main in-process, with no sysupdate
+            # workers to find; workers() itself is Linux's.
+            so, se = io.StringIO(), io.StringIO()
+            with unittest.mock.patch.object(S, "workers", lambda proc="/proc": []), \
+                    unittest.mock.patch.dict(os.environ, {"PATH": str(self.bin) + ":/usr/bin:/bin"}), \
+                    contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                rc = S.main(["preflight", self.layout(d)])
+            so, se = so.getvalue(), se.getvalue()
+        self.assertEqual(rc, 1, so + se)
+        self.assertEqual(so.splitlines()[0], "bko-holt dump refuses: no")
+        self.assertNotIn("WARNING", so)
 
 
 LIVE = {"os": {"IMAGE_ID": "kde-linux", "IMAGE_VERSION": V2}, "cmdline": "rw rootflags=subvol=@system quiet",
@@ -1097,6 +1117,61 @@ class TestMountDrive(unittest.TestCase):
         self.assertIn("    mount_drive = mount_drive_cmd()\n", q)
         # The only retrying mount is mount_drive_cmd's.
         self.assertEqual(q.count("do mount -t ext4 LABEL="), 1)
+
+
+class LkSecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """bs1-luks's lk_secure_boot (bs1-adopt on KDE Linux): true on, false
+    (1) off, and 2, saying why, for a variable it can't read, never off: off
+    would make family U's unsigned addon, which systemd-stub won't load under
+    Secure Boot.  Read whole, as uutils' od can."""
+
+    def sb_body(self):
+        return bash_functions(BS1 / "bs1-luks", "lk_secure_boot")
+
+    def sb_run(self, v, first):
+        script = ('set -uo pipefail\nlk_err() { echo "bs1-adopt: $*" >&2; }\n' + self.sb_body()
+                  + f"\nLK_SECUREBOOT='{v}'\n" + (f"PATH='{first}':$PATH\n" if first else "")
+                  + 'rc=0; lk_secure_boot || rc=$?\n'
+                  + 'case $rc in 0) echo on ;; 1) echo off ;; 2) exit 3 ;; *) echo "rc $rc"; exit 4 ;; esac\n')
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+
+    def test_sb_wired(self):
+        t = (BS1 / "bs1-luks").read_text()
+        self.assertIn(f"\nLK_SECUREBOOT=/sys/firmware/efi/efivars/{shtools.SB_NAME}\n", t)
+        self.assertEqual(t.count("SecureBoot-"), 1)
+
+
+class LkSecureBootFamily(TestLuks):
+    """lk_kdelinux with the Secure Boot variable read as uutils' od can, and
+    refusing, nothing changed, when it can't be read."""
+    # TestLuks's own tests aren't run again here.
+    for _n in [n for n in vars(TestLuks) if n.startswith("test_")]:
+        locals()[_n] = None
+    del _n
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_uutils_od(self):
+        # (Only the variable: lk_pe_section skips in the addon, a regular file.)
+        shtools.uutils_od(self.bin, only=str(self.t / "SecureBoot"))
+        r, rec, addon = self.run_u(secure=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("family=A", rec)
+        self.assertIn("Secure Boot is on", rec)
+        self.assertFalse(addon.exists())
+        (self.t / "SecureBoot").write_bytes(shtools.SB_OFF)
+        r, rec, addon = self.run_u()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("family=U", rec)
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_unreadable_refused(self):
+        (self.t / "SecureBoot").mkdir()
+        r, rec, addon = self.run_u()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ERR: can't read", r.stdout)
+        self.assertEqual(rec, "")
+        self.assertFalse(addon.exists())
+        self.assertFalse((self.t / "luks").exists())
 
 
 if __name__ == "__main__":

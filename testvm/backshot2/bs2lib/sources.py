@@ -9,23 +9,39 @@ aarch64 machine, is arm64: BackShot2's rescuer and bko-holt are amd64), so a
 guest added to the corpus joins without an edit here.  Alpine's four
 (BackShot2Alpine's) are sources too; three of them are not corpus guests.
 
-  classify(name) -> Class   "built" (bs2 runs it now), or "skipped" with
-                            the piece that builds it and why:
-      - no family: families.skipped()'s piece (A4 BSD, A5 illumos, A6 Haiku
-        and Redox);
+  classify(name) -> Class   "built" (bs2 runs it now), "tier0" (bs2 runs its
+                            tier 0 only, from its corpus dump: its family has
+                            no tier 1 driver in BackShot2 yet, the piece and
+                            why naming what's missing), or "skipped" with the
+                            piece that builds it and why:
+      - no family: families.skipped()'s piece ("unplanned": every OS
+        bko-holt supports has a family since 2026-12-17);
       - a real machine's dump (index.tsv's host "realworld": BackShot1's
         Thinkpad): no QEMU guest; A8's tier 3 takes BackShot1 library runs;
+      - a family whose tier1 is None (the BSDs, illumos, Redox): "tier0";
+        (Haiku's tier1 is "ht1-bsd" since its A6 case mode: built, below)
       - not a HoltTest2 source (testvm/test2/classes.json holt.families
         and no_family): ht1.sh, which runs a case's tiers 1 and 2, doesn't
         take it ("later");
-      - ZFS, md or more than one dumped disk: A3;
       - EXCLUDE's, then any LUKS1 source: bs2's LUKS model is LUKS2's only.
+      ZFS, md and more than one disk (A3) are built since 2026-12-17: ht1.sh
+      and ht1-bs2.sh take every dumped disk (src-I, dst-I), and the generic
+      edits refuse what they can't follow on a pool's or an array's member.
   table()          {name: Class} for Alpine's four and every candidate
   built()          the built names, sorted (Alpine's and Guix's among them)
+  tier0_only()     the "tier0" names, sorted: their tier 0 runs, from the corpus
+                   dump (corpus_gen()), their tiers 1 and 2 are SKIPPED
   others()         built() less Alpine's and Guix's: what bs2 deals after them
   uefi(name)       its dump's firmware is UEFI
   offline(name)    bko-holt reads it off its disks (Sculpt OS): its cases run
                    through bs2-offline.sh, not ht1.sh
+  no_prep(name)    its family's tier1 is "ht1-bsd" (Haiku's): ht1.sh hands its
+                   cases to ht1-bsd.sh, whose case mode (testvm/backshot2/
+                   ht1-bsd-bs2-PLATFORM.sh) boots and backs up each case's
+                   source itself, so bs2-host source prepares nothing and takes
+                   its corpus dump to draw from, as a tier-0-only source's
+  platform(name)   the bko-holt and rustic-bko build a case of it runs: "linux",
+                   or a no_prep() source's family's name (ht1-bsd.sh's PLAT)
   secs(name, tier) -> (seconds a case, "measured" | "est."; a slimmed source's
                    tier 1 from its slim-sizes.tsv row when measured)
 """
@@ -73,9 +89,18 @@ EXCLUDE = {
     "debian13-4kn": ("later", "a disk of 4096-byte sectors (OtterGrind1 r4 C-GUESTS, 2026-12-04): nothing of BackShot2 "
                               "is run on one yet, its geometry edits and saved rescuer states are 512-byte disks': "
                               "a later lane"),
+    "gnomeos51": ("later", "GNOME OS (HoltTest2 sources since 2026-12-12): its /usr slots are raw erofs and dm-verity "
+                           "partitions written back by raw-write and its boots are systemd-sysupdate's UKIs, which no "
+                           "bs2 family models yet (docs/design/gnome-os.md, \"BackShot2\": a sysupdate trait module, "
+                           "with KDE Linux's guest); a later lane"),
+    "gnomeos51-tpm": ("later", "as gnomeos51; and its root is LUKS2 sealed to its own TPM by pcrlock, whose restored "
+                               "boots need ht1.sh's same-TPM and new-TPM cells, which bs2's saved rescuer states don't "
+                               "carry"),
 }
 
-BUILT, SKIPPED = "built", "skipped"
+BUILT, SKIPPED, TIER0 = "built", "skipped", "tier0"
+# A family's tier1 whose cases run through ht1-bsd.sh's case mode (no_prep()).
+HT1_BSD = "ht1-bsd"
 
 
 @dataclass(frozen=True)
@@ -92,10 +117,17 @@ class Class:
     def built(self):
         return self.status == BUILT
 
+    @property
+    def tier0(self):
+        """Its tier 0 runs (from its corpus dump); its tiers 1 and 2 are SKIPPED."""
+        return self.status == TIER0
+
     def phrase(self):
         """A refusal's words: "NAME: skipped (PIECE): WHY"."""
         if self.built:
             return f"{self.name}: built"
+        if self.tier0:
+            return f"{self.name}: tier 0 only; tiers 1 and 2 skipped ({self.piece}): {self.why}"
         return f"{self.name}: {'skipped (' + self.piece + ')' if self.piece else 'not a source'}: {self.why}"
 
 
@@ -210,12 +242,18 @@ def classify(name):
     if piece:
         o = d.get("os") or {}
         return Class(name, SKIPPED, piece, f"{o.get('family') or o.get('id') or 'its OS'}: no bs2 family yet ({piece})")
+    fam = F.family_of(name, d)
+    if fam.tier1 is None:
+        if name in EXCLUDE:
+            piece, why = EXCLUDE[name]
+            return Class(name, SKIPPED, piece, why)
+        return Class(name, TIER0, fam.piece, f"{fam.name}: {fam.tier1_why}")
     if name not in holt_sources():
+        if fam.tier1 == HT1_BSD:   # (omnios58's two: ht1-bsd.sh's case mode is HoltTest2's guests')
+            return Class(name, TIER0, fam.piece, f"{fam.name}: not a HoltTest2 source (testvm/test2/classes.json "
+                                                 "holt.families): ht1-bsd.sh's case mode runs HoltTest2's guests only")
         return Class(name, SKIPPED, "later", "not a HoltTest2 source (testvm/test2/classes.json holt.families): "
                                              "ht1.sh, which runs tiers 1 and 2, doesn't take it; a later lane")
-    m = multi(d)
-    if m:
-        return Class(name, SKIPPED, "A3", f"{m}: ZFS, md and multi-disk drift is A3's")
     if name in EXCLUDE:
         piece, why = EXCLUDE[name]
         return Class(name, SKIPPED, piece, why)
@@ -223,8 +261,12 @@ def classify(name):
     if l1:
         return Class(name, SKIPPED, "later", f"LUKS{luks_versions(d)[l1[0]]} on {', '.join(l1)}: bs2's LUKS model is "
                                              "LUKS2's only (edits.LuksGeometry, geometry.luks2); a later lane")
-    fam = F.family_of(name, d).name
-    return Class(name, BUILT, why=f"one disk, read off it ({fam})" if offline(name) else f"one disk, Linux ({fam})")
+    m = multi(d)
+    disks = f"{m}, " if m else "one disk, "
+    if fam.tier1 == HT1_BSD:
+        return Class(name, BUILT, why=f"{disks}{fam.name} through ht1-bsd.sh's case mode (testvm/backshot2/"
+                                      f"ht1-bsd-bs2-{fam.name}.sh): no preparation, its cases drawn from its corpus dump")
+    return Class(name, BUILT, why=f"{disks}read off it ({fam.name})" if offline(name) else f"{disks}Linux ({fam.name})")
 
 
 @functools.lru_cache(maxsize=None)
@@ -240,9 +282,26 @@ def built():
     return sorted(n for n, c in table().items() if c.built)
 
 
+def tier0_only():
+    """The "tier0" names, sorted: tier 0 from the corpus dump, tiers 1 and 2 SKIPPED."""
+    return sorted(n for n, c in table().items() if c.tier0)
+
+
 def skipped():
-    """{name: Class} of the skipped candidates."""
-    return {n: c for n, c in table().items() if not c.built}
+    """{name: Class} of the skipped candidates (not built, not tier 0 only)."""
+    return {n: c for n, c in table().items() if not c.built and not c.tier0}
+
+
+def corpus_gen(name, corpus=CORPUS):
+    """A tier-0-only source's generation: "corpus:" and the first 16 hex digits of its
+    corpus dump's sha256 (its cases are drawn from that dump; a refreshed dump is a new
+    generation), or None (no dump)."""
+    import hashlib
+    try:
+        with open(os.path.join(corpus, name, "src.json"), "rb") as f:
+            return "corpus:" + hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return None
 
 
 def others():
@@ -256,6 +315,28 @@ def uefi(name):
         return ALPINE_UEFI[name]
     d = dump(name)
     return d is not None and dumpx.firmware(d) == "uefi"
+
+
+@functools.lru_cache(maxsize=None)
+def _family(name):
+    """NAME's family (families.family_of on its corpus dump), or None."""
+    from . import families as F
+    d = dump(name)
+    return F.family_of(name, d) if d is not None else None
+
+
+def no_prep(name):
+    """Whether NAME's cases run through ht1-bsd.sh's case mode (its family's tier1 HT1_BSD):
+    each boots and backs up its own source, so nothing is prepared (bs2-host source takes its
+    corpus dump to draw cases from) and nothing of a preparation is reused."""
+    fam = _family(name)
+    return fam is not None and fam.tier1 == HT1_BSD
+
+
+def platform(name):
+    """The build of bko-holt and rustic-bko a case of NAME runs: "linux", or for a no_prep()
+    source its family's name, ht1-bsd.sh's PLAT (holt-bin/PLAT/bko-holt, bko-bin/PLAT/rustic-bko)."""
+    return _family(name).name if no_prep(name) else "linux"
 
 
 def offline(name):
@@ -329,7 +410,9 @@ def secs(name, tier):
     if row and row.get("t1_s"):
         return int(row["t1_s"]), "measured" if tier == 1 else "est."
     wall = (holt_rows().get(name) or (NO_ROW_S, None))[0]
-    return max(FLOOR_S, int(round(REUSE * wall))), "est."
+    # (A no_prep() source's case reuses nothing: HoltTest1's whole run, and a rescuer boot more
+    # for a --snapshot case's other snapshots, which the estimate leaves out.)
+    return max(FLOOR_S, int(round((1.0 if no_prep(name) else REUSE) * wall))), "est."
 
 
 def disk_gb(name):

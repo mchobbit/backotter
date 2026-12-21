@@ -678,7 +678,12 @@ class TestManifest(unittest.TestCase):
             os.symlink(target, p)
             os.utime(p, (when, when), follow_symlinks=False)
 
-        names = {"home/deck/.steampath": "/home/deck/.steam/sdk32/steam", "home/deck/.steampid": "/home/deck/.steam/steam.pid"}
+        # Absolute targets as steam.sh makes them, but inside the test's own
+        # root: os.walk stats each link's target, and the Mac's /home is
+        # autofs, so "/home/deck/..." went to automountd and hung for good
+        # in stat once automount wedged (self-test, 2026-12-19).
+        steam = self.root / "home/deck/.steam"
+        names = {"home/deck/.steampath": str(steam / "sdk32/steam"), "home/deck/.steampid": str(steam / "steam.pid")}
         # Others with a new mtime alone: every one still a difference.
         others = {"home/deck/.steamroot": "x", "home/deck/sub/.steampath": "x", "home/.steampath": "x"}
         for rel, target in {**names, **others}.items():
@@ -1936,6 +1941,23 @@ update_wait 60 && echo "rc=$update_rc" || echo FAILED
         self.assertRegex(r.stderr, r"must run as root|isn't the BackOtter rescue stick")
         r = subprocess.run(["bash", str(REALWORLD / "steamos-bootstrap.sh"), "bad serial!"], capture_output=True, text=True)
         self.assertIn("isn't a plain serial number", r.stderr)
+
+
+class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """steamos-bootstrap.sh's Secure Boot refusal (secure_boot_on, run on the
+    rescue stick, whose od is uutils'): fails closed, as steamcl isn't
+    signed; checked once efivarfs is mounted, before the disk is wiped."""
+    SB_TEXT = (REALWORLD / "steamos-bootstrap.sh").read_text()
+    SB_ASSIGN = "SB_VAR="
+    SB_CALL = 'if secure_boot_on "$SB_VAR"; then\n    die "Secure Boot is on'
+    SB_AFTER = ("findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs",)
+    SB_BEFORE = ('wipefs -a "${nodes[@]}"',)
+
+    def sb_body(self):
+        return shtools.bash_function(self.SB_TEXT, "secure_boot_on")
+
+    def sb_run(self, v, first):
+        return shtools.sb_check(shtools.bash_function(self.SB_TEXT, "die") + self.sb_body(), v, first)
 
 
 if __name__ == "__main__":

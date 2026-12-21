@@ -107,7 +107,7 @@ fn frugal_files(t: &Tree, base: &str) {
 /// folder's upper, the ext4 at /initrd/mnt/dev_save, the ESP mounted
 /// nowhere, /etc/fstab empty, os-release bdrv's (ID=debian); /run a
 /// directory of the overlay (of the save layer), no tmpfs.
-fn live_tree(mode: u32, more: bool) -> Tree {
+pub(super) fn live_tree(mode: u32, more: bool) -> Tree {
     live_tree_on(mode, more, &disk(more))
 }
 
@@ -152,7 +152,7 @@ fn live_tree_on(mode: u32, more: bool, img: &[u8]) -> Tree {
 /// The dump as `bko-holt dump` makes it of the tree (`crate::dump_with`'s
 /// steps: Puppy's os-release first, then the report), with the refusal lib
 /// would make of it.
-fn live_run(t: &Tree) -> (Value, Option<String>) {
+pub(super) fn live_run(t: &Tree) -> (Value, Option<String>) {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let os = crate::puppy::live_os(&sys);
     assert_eq!(os.as_ref().and_then(|o| o.get("ID")), Some("puppy"));
@@ -665,4 +665,88 @@ fn puppy_no_shim_refused() {
         );
         assert!(!stage_text(&b, Stage::Boot).contains("efibootmgr"), "{extra:?}");
     }
+}
+
+/// niche-2 (audit 2026-12-14): a Puppy booted by legacy BIOS through code in
+/// the MBR (no /sys/firmware/efi): load must write boot code BIOS can start,
+/// or the dump or load must refuse; not succeed with neither that nor an
+/// NVRAM entry.
+#[test]
+#[ignore = "niche-2: a BIOS-booted Puppy gets no boot code"]
+fn audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code() {
+    use crate::load::Stage;
+    // Stand-in for syslinux's gptmbr.bin in the protective MBR's code area.
+    let mut img = disk(false);
+    img[..440].fill(0x90);
+    img[..3].copy_from_slice(&[0x33, 0xc0, 0xfa]);
+    let t = live_tree_on(12, false, &img);
+    std::fs::remove_dir_all(t.p("/sys/firmware")).unwrap();
+    let (v, refused) = live_run(&t);
+    assert_eq!(s(&v, &["firmware", "mode"]), "bios");
+    let b = plan_of(&v, &[]);
+    let run: String = [Stage::Partition, Stage::Format, Stage::Restore, Stage::Boot]
+        .iter()
+        .map(|st| stage_text(&b, *st))
+        .collect::<String>()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let writes_boot_code = [
+        "boot-areas",
+        "grub-install",
+        "extlinux",
+        "syslinux",
+        "gptmbr",
+    ]
+    .iter()
+    .any(|w| run.contains(w));
+    assert!(
+        refused.is_some() || !b.problems.is_empty() || writes_boot_code,
+        "BIOS-booted source: no refusal, no plan problem, no boot code written, efibootmgr {}; notes: {:#?}",
+        if run.contains("efibootmgr --quiet --create") {
+            "entry made"
+        } else {
+            "entry not made"
+        },
+        b.notes
+    );
+}
+
+/// niche-2, B5 (option 3): a Puppy booted by legacy BIOS is warned of at
+/// dump and in the plan (a WARNING note with the NVRAM entry to make by
+/// hand); the UEFI one is warned of by neither.  The boot stage is the
+/// same: no boot code written, no NVRAM entry made.
+#[test]
+fn b5_bios_booted_puppy_is_warned_of() {
+    use crate::load::Stage;
+    let mut img = disk(false);
+    img[..440].fill(0x90);
+    img[..3].copy_from_slice(&[0x33, 0xc0, 0xfa]);
+    let t = live_tree_on(12, false, &img);
+    std::fs::remove_dir_all(t.p("/sys/firmware")).unwrap();
+    let (v, refused) = live_run(&t);
+    assert_eq!(refused, None);
+    let w: Vec<&str> = arr(&v, &["warnings"]).iter().filter_map(Value::as_str).collect();
+    assert!(
+        w.iter().any(|x| x.starts_with("Puppy booted by BIOS: bko-holt load restores Puppy's UEFI boot only")),
+        "{w:#?}"
+    );
+    let b = plan_of(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let warned: Vec<&String> = b.notes.iter().filter(|n| n.contains("booted by BIOS")).collect();
+    assert_eq!(warned.len(), 1, "{:#?}", b.notes);
+    assert!(
+        warned[0].starts_with("WARNING: Puppy: the dump says the source booted by BIOS (the dump found unrecognised boot code in vda's MBR), but bko-holt load restores only Puppy's UEFI boot")
+            && warned[0].contains("`efibootmgr --create --disk /dev/vdb --part 1 --label \"Puppy Linux - Grub2\" --loader '\\EFI\\Puppy\\bootx64.efi'`"),
+        "{}",
+        warned[0]
+    );
+    let bt = stage_text(&b, Stage::Boot);
+    assert!(!bt.contains("efibootmgr --quiet --create"), "{bt}");
+    // The UEFI one: no such warning at dump or in the plan.
+    let (v, _) = live_run(&live_tree(12, false));
+    assert!(!arr(&v, &["warnings"]).iter().any(|x| x.as_str().is_some_and(|x| x.contains("booted by BIOS"))));
+    let b = plan_of(&v, &[]);
+    assert!(!b.notes.iter().any(|n| n.contains("booted by BIOS")), "{:#?}", b.notes);
 }

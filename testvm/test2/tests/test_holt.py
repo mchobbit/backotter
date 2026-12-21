@@ -22,6 +22,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 WT = os.path.dirname(os.path.dirname(T2))
 sys.path.insert(0, T2)
+sys.path.insert(0, HERE)
+
+import shtools  # noqa: E402
+
+# build-holt.sh runs on the Linux hosts with GNU's realpath: its in_shared takes
+# realpath -m (BSD's has no -m: an empty path, whose dirname is ".", never "/", so it
+# loops for ever).  On a Mac, Homebrew's grealpath first.
+shtools.gnu_first("realpath")
 
 import t2lib  # noqa: E402
 from t2lib import holt, keys, rows_holt  # noqa: E402
@@ -719,7 +727,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 115)   # 110 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14), and A6's five arm64 sources
+        self.assertEqual(len(names), 117)   # 112 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -2433,9 +2441,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
           "boot@system:hwclock": "enabled, done since 4s by boot", "boot@system": "enabled, done since 4s by boot",
           "old": "disabled, down"}
 
-    def run_it(self, status, first=None, comm="66-scandir", shell="/bin/sh"):
+    def run_it(self, status, first=None, comm="66-scandir", shell=None):
         """BOOTSTATE's (stdout lines, stderr): PID 1 COMM, `66 status NAME`'s Status STATUS[NAME]
-        (FIRST[NAME] on the first call), under SHELL."""
+        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default)."""
+        shell = shell or self.shells()[0]
         text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
         with tempfile.TemporaryDirectory() as d:
             d = os.path.realpath(d)
@@ -2468,8 +2477,18 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout.splitlines(), r.stderr
 
+    @staticmethod
+    def old_bash(sh):
+        """Whether SH is a bash before 4: the Mac's /bin/sh (3.2) brace-expands the { ..., ... }
+        of an awk program in "..." within a "$(...)" (BOOTSTATE's `66 status NAME` line), as
+        bash 4 and every other shell don't; no guest's shell is one."""
+        r = subprocess.run([sh, "-c", 'echo "${BASH_VERSION-}"'], capture_output=True, text=True, timeout=10)
+        v = r.stdout.strip().split(".")[0]
+        return v.isdigit() and int(v) < 4
+
     def shells(self):
-        return [s for s in (shutil.which("sh"), shutil.which("bash"), shutil.which("dash"), shutil.which("zsh")) if s]
+        return [s for s in (shutil.which("sh"), shutil.which("bash"), shutil.which("dash"), shutil.which("zsh"))
+                if s and not self.old_bash(s)]
 
     def test_settled(self):
         for sh in self.shells():

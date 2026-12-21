@@ -1001,7 +1001,7 @@ esac
 echo "sleep $*" >>{t}/sleeps
 [ "$(wc -l <{t}/ages)" -lt 1 ] || sed -i.b 1d {t}/ages
 [ -z "{appear}" ] || {{ printf '%s\\n' "{appear}" >>{t}/mounts; echo "{appear.split(' ')[0]}" >{t}/devs; }}
-[ "{devs_after}" != "$(wc -l <{t}/sleeps)" ] || : >{t}/devs
+[ "{devs_after}" != "$(($(wc -l <{t}/sleeps)))" ] || : >{t}/devs    # BSD wc pads the count
 """)
         # WHY: find_stick's word where there is a stick, and it stops.
         find = (f"disk={stick}" if stick and not why else f'die "{why or "no stick here: nothing is labelled BACKOTTER"}"')
@@ -1658,6 +1658,8 @@ case $l in
 # has_disk's: whose disk WHO has (T/WHO-disk: another machine's).
 *'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-disk" ] || exit 96; exit 0 ;;
 true|*"test ! -e"*) [ ! -e "$T/$w-down" ] || exit 255; exit 0 ;;
+# reboot's rescue_entry on a stick without the switch (bs1-rescue-entry).
+*'bs1-rescue-entry"'*) cat >/dev/null; echo "$w entry" >>"$T/log"; exit "${FAKE_ENTRY_RC:-0}" ;;
 *mktemp*) echo "$w mktemp" >>"$T/log"; echo /run/bs1-nodrive.Ab12Cd; exit 0 ;;
 *"bs1-zimaos' live"*) echo "$w live" >>"$T/log"; cat "$T/live-out" 2>/dev/null; exit "${FAKE_LIVE_RC:-0}" ;;
 *"bs1-zimaos' drive-guard"*) echo "$w drive-guard" >>"$T/log"; exit "${FAKE_GUARD_RC:-0}" ;;
@@ -1712,7 +1714,10 @@ class Faked(unittest.TestCase):
         r = subprocess.run([BASH, str(DRIVER), *args], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                            env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "BS1_CONF": str(self.conf),
                                 "BS1_KEYS": str(self.t / "keys"), "BS1_STATE": str(self.t / "state"), "HOME": str(self.t),
-                                "TMPDIR": str(self.t), "BS1_PREFIX": "192.0.2", **env})
+                                "TMPDIR": str(self.t), "BS1_PREFIX": "192.0.2",
+                                # Byte order for the driver's globs (zimaos_flush's files): with no
+                                # locale set, Homebrew's bash 5.3 on macOS sorts boot-check-*.log first.
+                                "LC_ALL": "C", **env})
         log = self.t / "log"
         return r, [x for x in (log.read_text().splitlines() if log.exists() else []) if x != "host other"]
 
@@ -2082,7 +2087,7 @@ class Restarts(Faked):
                 self.assertEqual(self.steps(log),
                                  ["host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys {self.D}", "host live", *self.to_stick(switch),
                                   "rescue flush RESULT", "rescue backup | LIVE format 1", "rescue save-run",
-                                  *(["rescue switch internal"] if switch else []), "rescue reboot", "sleep 30", *self.GUARD])
+                                  *(["rescue switch internal"] if switch else ["rescue entry"]), "rescue reboot", "sleep 30", *self.GUARD])
                 # The repository on the drive: no copy, and no word of it.
                 self.assertNotIn("record", r.stderr)
                 self.assertEqual(r.stdout.splitlines()[-1], f"RUN={RUN}")
@@ -2162,6 +2167,15 @@ class Restarts(Faked):
         self.assertIn(f"the backup {RUN} passed, but the stick wasn't restarted", r.stderr)
         self.assertEqual(log[-1], "rescue switch internal")
 
+    def test_phase1_offline_restarted_whatever_the_entry_says(self):
+        """Without the switch, a "BKO rescue" entry that isn't deleted is a
+        warning: ZimaOS comes back all the same."""
+        self.switch("")
+        r, log = self.run_it("phase1-offline", FAKE_ENTRY_RC="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.steps(log)[-7:], ["rescue save-run", "rescue entry", "rescue reboot", "sleep 30", *self.GUARD])
+        self.assertIn("warning: to-stick's \"BKO rescue\" boot entry may still be in thinkpad's firmware", r.stderr)
+
     def test_cycle_offline_rounds(self):
         for switch in ("", "yes"):
             with self.subTest(STICK_SWITCH=switch):
@@ -2176,7 +2190,7 @@ class Restarts(Faked):
                 for first, flush in ((["rescue bs1-list", "rescue info"], []), ([], ["rescue flush"] * 2)):
                     want += [*self.to_stick(switch), *first, "rescue bs1-list", "rescue plan", "rescue bs1-list", "rescue phase2",
                              "rescue bs1-list", *flush, "rescue verify-disk", "rescue cat zimaos.txt", "rescue cat live.txt",
-                             *(["rescue switch internal"] if switch else []), "rescue reboot", "sleep 30",
+                             *(["rescue switch internal"] if switch else ["rescue entry"]), "rescue reboot", "sleep 30",
                              *self.GUARD, "host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys in {self.D}", "host boot-check"]
                 self.assertEqual(got, want)
                 shutil.rmtree(self.z)

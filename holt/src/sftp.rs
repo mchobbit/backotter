@@ -416,6 +416,28 @@ pub fn archiver_message(err: &str) -> Option<String> {
     })
 }
 
+/// The files rustic-bko could not restore the contents of, from its standard
+/// error ERR: each `[ERROR] restore PATH: contents not restored: ...` line
+/// (its exit 1, "the contents of N files could not be restored"), PATH as
+/// written there, in the order given and without a repeat.  Empty when ERR
+/// has none.
+pub fn archiver_lost_files(err: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in err.lines() {
+        let Some(rest) = l.trim().strip_prefix("[ERROR] restore ") else {
+            continue;
+        };
+        let Some((path, _)) = rest.split_once(": contents not restored") else {
+            continue;
+        };
+        let path = path.trim();
+        if !path.is_empty() && !out.iter().any(|p| p == path) {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
 /// The checks of `--ssh-key KEY` with `--repo REPO` and ARCHIVER, shared by
 /// load, luks-headers and snapshot-layout: why they don't go together, or
 /// None.  An `sftp://` address rustic-bko reads must be one `parse` takes;

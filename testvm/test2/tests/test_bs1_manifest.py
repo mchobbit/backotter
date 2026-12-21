@@ -13,9 +13,11 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -662,6 +664,96 @@ class Boot66Churn(unittest.TestCase):
         self.assertIn("\nchanged: etc/localtime\n", out)
 
 
+class LinuxLiteChurn(unittest.TestCase):
+    """Linux Lite 8.2 (g3, ubuntu-26.04-20261219-194009): prettypatchll's
+    sed -i writes usr/lib/os-release anew with the same bytes at every boot,
+    and the hourly logo job removes and links the hicolor
+    ubuntu-logo-icon.png again with the same target; new mtimes only, each
+    only with its writer, and only on a Linux Lite baseline (etc/llver)."""
+
+    PRETTY = "usr/lib/systemd/system/prettypatchll.service"
+    LOGO = "etc/cron.hourly/logo"
+    OS_RELEASE = "usr/lib/os-release"
+    ICON = "usr/share/icons/hicolor/256x256/apps/ubuntu-logo-icon.png"
+    TARGET = "/usr/share/icons/ubuntu-logo-icon.png"
+    TEXT = 'NAME="Ubuntu"\nPRETTY_NAME="Linux Lite 8.2"\n'
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/llver", "Linux Lite 8.2\n")
+        put(self.root, self.PRETTY, "[Service]\nExecStart=/etc/llpretty/patchpretty\n")
+        put(self.root, self.LOGO, "#!/bin/sh\n")
+        put(self.root, self.OS_RELEASE, self.TEXT)
+        put(self.root, self.TARGET.lstrip("/"), "PNG").chmod(0o777)
+        (self.root / self.ICON).parent.mkdir(parents=True)
+        os.symlink(self.TARGET, self.root / self.ICON)
+        os.utime(self.root / self.ICON, (1, 1), follow_symlinks=False)
+
+    compare = SlackwareChurn.compare
+
+    def sed(self, text=None):
+        """sed -i: a new file with the (edited) bytes over the old one."""
+        p = self.root / self.OS_RELEASE
+        tmp = p.with_name("sedXYZ")
+        tmp.write_text(self.TEXT if text is None else text)
+        tmp.chmod(0o644)
+        t = time.time() + 100
+        os.utime(tmp, (t, t))
+        os.replace(tmp, p)
+
+    def relink(self, target=TARGET):
+        link = self.root / self.ICON
+        link.unlink()
+        os.symlink(target, link)
+        t = time.time() + 100
+        os.utime(link, (t, t), follow_symlinks=False)
+        (self.root / self.TARGET.lstrip("/")).chmod(0o777)
+
+    def boot(self):
+        self.sed()
+        self.relink()
+
+    def test_a_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Linux Lite: written again at every boot or hour, so with new mtimes, but the same otherwise: "
+                      f"{self.OS_RELEASE} {self.ICON}", out)
+        self.assertIn("changed: 0, of which unexpected: 0", out)
+
+    def test_other_bytes_are_held(self):
+        rc, out = self.compare(lambda: self.sed(self.TEXT.replace("8.2", "8.4")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+
+    def test_another_target_is_held(self):
+        rc, out = self.compare(lambda: self.relink("/usr/share/icons/other-logo.png"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.ICON}\n", out)
+
+    def test_another_mode_is_held(self):
+        rc, out = self.compare(lambda: (self.boot(), os.chmod(self.root / self.OS_RELEASE, 0o600)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertNotIn(f"changed: {self.ICON}", out)
+
+    def test_each_by_its_writer(self):
+        (self.root / self.PRETTY).unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertNotIn(f"changed: {self.ICON}", out)
+
+    def test_not_linux_lite(self):
+        (self.root / "etc/llver").unlink()
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("Linux Lite", out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertIn(f"\nchanged: {self.ICON}\n", out)
+
+
 class PearosChurn(unittest.TestCase):
     """pearOS NiceC0re 2026.11's restored boot (the A100, 2026-12-11 and -12):
     its first-login setup cp's usr/local/bin/post_setup again (a new mtime
@@ -825,7 +917,11 @@ class FreeBsdChurn(unittest.TestCase):
     difference, with what changed."""
 
     BOOT = ["var/run/dmesg.boot", "var/run/ld-elf.so.hints", "boot/entropy", "var/db/entropy/saved-entropy.1",
-            "var/db/dhclient.leases.vtnet0", "root/.sh_history", "entropy", "var/db/pkg/local.sqlite-shm"]
+            "var/db/dhclient.leases.vtnet0", "root/.sh_history", "entropy", "var/db/pkg/local.sqlite-shm",
+            # GhostBSD's (F13): ntpd's PID file, pkg_triggers' writes to the package database.
+            "var/db/ntp/ntpd.pid", "var/db/pkg/local.sqlite", "var/db/pkg/local.sqlite-wal",
+            # FreeBSD 15's ntpd drift file (the stock-ESP A100 run, 2026-12-18).
+            "var/db/ntp/ntpd.drift"]
 
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -862,6 +958,13 @@ class FreeBsdChurn(unittest.TestCase):
         rc, out = self.compare(lambda: put(self.root, "etc/rc.conf", "other\n"))
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: etc/rc.conf", out)
+
+    def test_ntp_drift_alone_in_its_dir(self):
+        rc, out = self.compare(lambda: put(self.root, "var/db/ntp/ntpd.drift", "-12.345\n"))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(lambda: put(self.root, "var/db/ntp/other", "x\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("var/db/ntp/other", out)
 
     def test_zfs_exports_new_mtime_alone(self):
         put(self.root, "etc/zfs/exports", "/d\n")
@@ -1027,6 +1130,356 @@ class GcovChurn(unittest.TestCase):
         self.assertIn(f"changed: {self.DIR}/fu-cpu-helper-cet.c.gcno", out)
         self.assertIn("changed: usr/libexec/fwupd/fwupd-detect-cet", out)
         self.assertNotIn("gcov:", out)
+
+
+class FwupdConfMode(unittest.TestCase):
+    """fwupd makes its config 0640 at its first start, which
+    fwupd-refresh.timer, overdue, brought on at the restored system's boot
+    (Xubuntu 26.04.1 on x13, ubuntu-26.04-20261219-073928, R4): that mode
+    change alone is expected; any other change of the file is not."""
+
+    CONF = "etc/fwupd/fwupd.conf"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        p = put(self.root, self.CONF, "# use 'man 5 fwupd.conf' for documentation\n[fwupd]\n")
+        os.chmod(p, 0o644)
+        put(self.root, "etc/fwupd/remotes.d/lvfs.conf", "[fwupd Remote]\n")
+
+    def compare(self, change, xattrs=lambda p: "-"):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+        with mock.patch.object(M, "xattrs", xattrs):
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def chmod(self, mode, rel=None):
+        return lambda: os.chmod(self.root / (rel or self.CONF), mode)
+
+    def test_0640_at_fwupds_start(self):
+        rc, out = self.compare(self.chmod(0o640))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 1, of which unexpected: 0", out)
+        self.assertIn("fwupd: its start made etc/fwupd/fwupd.conf 0640", out)
+
+    def test_another_mode_is_a_change(self):
+        for mode in (0o600, 0o644 | 0o002, 0o440, 0o4640):
+            with self.subTest(mode=oct(mode)):
+                rc, out = self.compare(self.chmod(mode))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"changed: {self.CONF}", out)
+                self.assertNotIn("fwupd:", out)
+                os.chmod(self.root / self.CONF, 0o644)
+
+    def test_from_another_mode_is_a_change(self):
+        os.chmod(self.root / self.CONF, 0o664)
+        rc, out = self.compare(self.chmod(0o640))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.CONF}", out)
+
+    def test_other_bytes_too_is_a_change(self):
+        def change():
+            p = self.root / self.CONF
+            st = p.stat()
+            p.write_text("# use 'man 5 fwupd.conf' for documentation\n[fwupd]\nX\n")
+            os.chmod(p, 0o640)
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.CONF}", out)
+
+    def test_a_new_mtime_too_is_a_change(self):
+        def change():
+            p = self.root / self.CONF
+            os.chmod(p, 0o640)
+            t = time.time() + 100
+            os.utime(p, (t, t))
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.CONF}", out)
+
+    def test_another_xattr_too_is_unexpected(self):
+        label = "security.selinux=" + base64.b64encode(b"system_u:object_r:etc_t:s0\x00").decode()
+        rc, out = self.compare(self.chmod(0o640), xattrs=lambda p: label if p.endswith("fwupd.conf") else "-")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"xattrs: {self.CONF}", out)
+
+    def test_only_fwupd_conf(self):
+        rc, out = self.compare(self.chmod(0o640, "etc/fwupd/remotes.d/lvfs.conf"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/fwupd/remotes.d/lvfs.conf", out)
+
+    def test_rows(self):
+        a = ["0o100644", "0", "0", "51", "1773310113000000000", "a25bd457", "-"]
+        ok = lambda b: M.fwupd_conf_ok("changed", self.CONF, {self.CONF: a}, {self.CONF: b})
+        self.assertTrue(ok(["0o100640", *a[1:]]))
+        self.assertFalse(ok(["0o100640", "0", "1", *a[3:]]))
+        self.assertFalse(ok(["0o120777", *a[1:]]))
+        self.assertFalse(M.fwupd_conf_ok("added", self.CONF, {self.CONF: a}, {self.CONF: ["0o100640", *a[1:]]}))
+
+
+class AptListchangesTimer(unittest.TestCase):
+    """apt-listchanges.timer, hourly, ran apt-listchanges.service at the
+    restored system's boot, which populates its database and disables the
+    timer (SparkyLinux 8.4 on a100, sparky-8.4-20261220-050955): the link
+    gone and new bytecode of the package's modules are expected, only with
+    a sign that the service ran."""
+
+    LINK = "etc/systemd/system/timers.target.wants/apt-listchanges.timer"
+    PKG = "usr/lib/python3/dist-packages/apt_listchanges"
+    PYC = f"{PKG}/__pycache__/populate_database.cpython-313.pyc"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "usr/lib/systemd/system/apt-listchanges.service", "[Service]\nType=oneshot\n")
+        put(self.root, "usr/lib/systemd/system/apt-listchanges.timer", "[Timer]\nOnCalendar=hourly\n")
+        for m in ("populate_database", "ALCConfig", "ALCSeenDb"):
+            put(self.root, f"{self.PKG}/{m}.py", "#\n")
+        put(self.root, f"{self.PKG}/__pycache__/ALCConfig.cpython-313.pyc", "pyc")
+        (self.root / self.LINK).parent.mkdir(parents=True)
+        os.symlink("/usr/lib/systemd/system/apt-listchanges.timer", self.root / self.LINK)
+        put(self.root, "etc/systemd/system/timers.target.wants/fstrim.timer", "")
+        (self.root / "var/lib/apt").mkdir(parents=True)
+
+    def compare(self, change):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def fired(self, *pycs, db=False, unlink=True):
+        def change():
+            if unlink:
+                (self.root / self.LINK).unlink()
+            for p in pycs:
+                put(self.root, p, "pyc")
+            if db:
+                put(self.root, "var/lib/apt/listchanges", "db")
+        return change
+
+    def test_sparky(self):
+        rc, out = self.compare(self.fired(self.PYC))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("missing: 1, of which unexpected: 0", out)
+        self.assertIn("added: 1, of which unexpected: 0", out)
+        self.assertIn("apt-listchanges: its hourly timer ran apt-listchanges.service since the backup "
+                      f"({self.PYC} is new), which disabled the timer: {self.LINK} gone and 1 new bytecode files in "
+                      f"{self.PKG}/__pycache__ (their .py in the baseline): expected", out)
+
+    def test_by_its_database(self):
+        other = f"{self.PKG}/__pycache__/ALCSeenDb.cpython-313.pyc"
+        rc, out = self.compare(self.fired(other, db=True))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(its database var/lib/apt/listchanges was written)", out)
+
+    def test_link_gone_with_no_sign_of_the_run(self):
+        rc, out = self.compare(self.fired())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {self.LINK}", out)
+        self.assertNotIn("apt-listchanges:", out)
+
+    def test_pyc_with_the_link_still_there(self):
+        rc, out = self.compare(self.fired(self.PYC, unlink=False))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PYC}", out)
+
+    def test_pyc_with_no_source(self):
+        stray = f"{self.PKG}/__pycache__/other.cpython-313.pyc"
+        rc, out = self.compare(self.fired(self.PYC, stray))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {stray}", out)
+        self.assertNotIn(f"added: {self.PYC}", out)
+
+    def test_a_changed_pyc(self):
+        def change():
+            self.fired(self.PYC)()
+            put(self.root, f"{self.PKG}/__pycache__/ALCConfig.cpython-313.pyc", "other")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.PKG}/__pycache__/ALCConfig.cpython-313.pyc", out)
+
+    def test_another_timer_gone(self):
+        def change():
+            self.fired(self.PYC)()
+            (self.root / "etc/systemd/system/timers.target.wants/fstrim.timer").unlink()
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing: etc/systemd/system/timers.target.wants/fstrim.timer", out)
+        self.assertNotIn(f"missing: {self.LINK}", out)
+
+    def test_no_service_in_the_baseline(self):
+        (self.root / "usr/lib/systemd/system/apt-listchanges.service").unlink()
+        rc, out = self.compare(self.fired(self.PYC))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {self.LINK}", out)
+
+    def test_a_pyc_directory_made(self):
+        shutil.rmtree(self.root / self.PKG / "__pycache__")
+        rc, out = self.compare(self.fired(self.PYC))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PKG}/__pycache__", out)
+        self.assertNotIn(f"added: {self.PYC}", out)
+
+
+def acl(uid, user=7, named=5, group=5, mask=5, other=0, *more):
+    """A system.posix_acl_access value: USER_OBJ, USER uid, GROUP_OBJ, MASK,
+    OTHER (and MORE (tag, perm, id))."""
+    u = 0xFFFFFFFF
+    ents = [(0x01, user, u), (0x02, named, uid), (0x04, group, u), (0x10, mask, u), (0x20, other, u), *more]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in sorted(ents))
+
+
+class UdisksMedia(unittest.TestCase):
+    """udisksd's automount left /media/root, empty, root's, drwxr-x---+ with
+    an ACL granting uid 0 r-x (SparkyLinux 8.4 on a100,
+    sparky-8.4-20261220-050955): a new media/USER like that is expected for
+    a user of the restored passwd, or root."""
+
+    # The restored SparkyLinux 8.4's media/root, its manifest row's ACL:
+    # user::rwx, user:0:r-x, group::r-x, mask::r-x, other::---.
+    SPARKY_ACL = "AgAAAAEABwD/////AgAFAAAAAAAEAAUA/////xAABQD/////IAAAAP////8="
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/passwd", "root:x:0:0:root:/root:/bin/bash\nm:x:1000:1000:m:/home/m:/bin/bash\n")
+        (self.root / "media").mkdir()
+        self.acls = {}
+
+    def xattrs(self, p):
+        rel = os.path.relpath(p, self.root)
+        v = self.acls.get(rel)
+        return "-" if v is None else f"system.posix_acl_access={base64.b64encode(v).decode()}"
+
+    def compare(self, change, owner="0\t0", passwd=True):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", self.xattrs):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        # Made by root, as udisksd makes it: the tests run as a user.
+        lines = b.read_text().splitlines(keepends=True)
+        out = []
+        for ln in lines:
+            f = ln.split("\t")
+            if f[0].startswith("media/") and len(f) > 3:
+                f[2:4] = owner.split("\t")
+            if f[0] == M.PASSWD_USERS and not passwd:
+                continue
+            out.append("\t".join(f))
+        b.write_text("".join(out))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def made(self, name, uid, mode=0o750, value=None):
+        def change():
+            d = self.root / "media" / name
+            d.mkdir()
+            os.chmod(d, mode)
+            self.acls[f"media/{name}"] = acl(uid) if value is None else value
+        return change
+
+    def test_sparky_root(self):
+        rc, out = self.compare(self.made("root", 0))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("added: 1, of which unexpected: 0", out)
+        self.assertIn("udisks: media/root, empty, root's, 0750 with an ACL granting uid 0 r-x, is the directory "
+                      "udisksd made for root's automounts: expected", out)
+
+    def test_sparky_bytes(self):
+        v = base64.b64decode(self.SPARKY_ACL, validate=True)
+        self.assertEqual(M.acl_entries(v), [(0x01, 7, 0xFFFFFFFF), (0x02, 5, 0), (0x04, 5, 0xFFFFFFFF),
+                                            (0x10, 5, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+        self.assertEqual(v, acl(0))
+        row = ["0o40750", "0", "0", "4096", "1797748208209194670", "-", f"system.posix_acl_access={self.SPARKY_ACL}"]
+        self.assertEqual(M.udisks_media("media/root", {"media/root": row}, {}), ("root", 0))
+        rc, out = self.compare(self.made("root", 0, value=v))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("udisks: media/root, empty, root's, 0750 with an ACL granting uid 0 r-x", out)
+
+    def test_a_user_of_the_passwd(self):
+        rc, out = self.compare(self.made("m", 1000))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("udisks: media/m, empty, root's, 0750 with an ACL granting uid 1000 r-x", out)
+
+    def test_root_with_no_passwd_row(self):
+        rc, out = self.compare(self.made("root", 0), passwd=False)
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(self.made("m", 1000), passwd=False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added: media/m", out)
+
+    def test_not_a_user_or_not_theirs(self):
+        for name, uid in (("x", 1000), ("m", 1001), ("root", 1000), ("m", 0)):
+            with self.subTest(name=name, uid=uid):
+                rc, out = self.compare(self.made(name, uid))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"added: media/{name}", out)
+                self.assertNotIn("udisks:", out)
+                (self.root / "media" / name).rmdir()
+
+    def test_with_contents(self):
+        def change():
+            self.made("root", 0)()
+            (self.root / "media/root/ESP").mkdir()
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added: media/root", out)
+        self.assertNotIn("udisks:", out)
+
+    def test_in_the_baseline(self):
+        self.made("root", 0)()
+        rc, out = self.compare(lambda: os.chmod(self.root / "media/root", 0o755), owner="0\t0")
+        self.assertNotIn("udisks:", out)
+
+    def test_other_mode_owner_or_acl(self):
+        cases = [("mode", {"mode": 0o700}, "0\t0"), ("owner", {}, "1000\t0"), ("group", {}, "0\t1000"),
+                 ("rwx", {"value": acl(0, 7, 7, 0, 7)}, "0\t0"), ("group ---", {"value": acl(0, 7, 5, 0)}, "0\t0"),
+                 ("group rwx", {"value": acl(0, 7, 5, 7, 7)}, "0\t0"), ("mask rwx", {"value": acl(0, 7, 5, 5, 7)}, "0\t0"),
+                 ("other r-x", {"value": acl(0, 7, 5, 5, 5, 5)}, "0\t0"), ("named rwx", {"value": acl(0, 7, 7)}, "0\t0"),
+                 ("two users", {"value": acl(0, 7, 5, 5, 5, 0, (0x02, 5, 1000))}, "0\t0"),
+                 ("bad value", {"value": b"\x02\x00\x00\x00\x01"}, "0\t0"), ("no acl", {"value": b""}, "0\t0")]
+        for why, kw, owner in cases:
+            with self.subTest(why=why):
+                rc, out = self.compare(self.made("root", 0, **kw), owner=owner)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("added: media/root", out)
+                (self.root / "media/root").rmdir()
+
+    def test_not_under_media(self):
+        rows = {"mnt/root": ["0o40750", "0", "0", "4096", "1", "-", "system.posix_acl_access=" + base64.b64encode(acl(0)).decode()]}
+        self.assertIsNone(M.udisks_media("mnt/root", rows, {}))
+        rows = {"media/a/root": rows["mnt/root"]}
+        self.assertIsNone(M.udisks_media("media/a/root", rows, {}))
+
+    def test_passwd_row(self):
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(b))
+        self.assertEqual(M.read_passwd(str(b)), {"root": 0, "m": 1000})
+        rows, _ = M.read(str(b))
+        self.assertNotIn(M.PASSWD_USERS, rows)
+        self.assertIn("etc/passwd", rows)
 
 
 class SnapperFilelist(unittest.TestCase):
@@ -1664,6 +2117,157 @@ class FirstBoot(unittest.TestCase):
         rc, out = self.compare(change)
         self.assertEqual(rc, 0, out)
 
+
+
+class LvmBackup(unittest.TestCase):
+    """LVM's metadata backup and archive (lvm_ok, lvm_groups).  bko-holt before
+    fix/lvm-pv-used restored every group one above the source's seqno, and
+    the first LVM command at boot archived /etc/lvm/backup/VG and wrote it
+    anew (Xubuntu 26.04 on x13, ubuntu-26.04-20261219-073928: "added:
+    etc/lvm/archive"; AlmaLinux, Gentoo, Tumbleweed and Rocky on the A100
+    the same, hidden by EXPECTED's etc/lvm/archive/* and etc/lvm/backup/*).
+    Now a group's files may differ only where the baseline has no backup of
+    it, or the dumps (--lvm) name it: a thin pool, a fit, a seqno too small."""
+
+    ARCHIVED = ("etc/lvm/archive/vg0_00000-1611826341.vg", "etc/lvm/archive/vg0_00001-2042281237.vg")
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/lvm/lvm.conf", "config {}\n")
+        put(self.root, "etc/hostname", "x13\n")
+
+    def rewrite(self, rel, content="seqno = 4\n"):
+        p = put(self.root, rel, content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def drift(self, vg="vg0"):
+        """What LVM's check_current_backup does to a group at another seqno."""
+        for rel in self.ARCHIVED:
+            put(self.root, rel.replace("vg0", vg), "archived\n")
+        self.rewrite(f"etc/lvm/backup/{vg}")
+
+    @staticmethod
+    def group(name, seqno, thin=False, pv=21474836480, ro=False):
+        lvs = [{"name": "root", "size_bytes": pv // 2, "status": ["READ", "VISIBLE"] if ro else ["READ", "WRITE", "VISIBLE"],
+                "segments": [{"type": "striped", "extent_count": 10}]}]
+        if thin:
+            lvs.append({"name": "pool", "size_bytes": pv // 4, "segments": [{"type": "thin-pool", "metadata": "pool_tmeta"}]})
+        return {"name": name, "seqno": seqno, "physical_volumes": [{"id": f"pv-{name}", "dev_size_bytes": pv, "pe_count": pv // 4194304}],
+                "logical_volumes": lvs}
+
+    def dumps(self, src, dst):
+        paths = []
+        for n, groups in (("layout.json", src), ("after.json", dst)):
+            p = self.t / n
+            p.write_text(json.dumps({"storage": {"lvm": {"volume_groups": groups}}}))
+            paths.append(str(p))
+        return tuple(paths)
+
+    def compare(self, change, lvm=None):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b), lvm=lvm)
+        return rc, buf.getvalue()
+
+    def test_drift_fails(self):
+        """main's bko-holt on x13: the backup the source had, archived and written anew."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(self.drift, self.dumps([self.group("vg0", 3)], [self.group("vg0", 4)]))
+        self.assertEqual(rc, 1, out)
+        for line in ("added: etc/lvm/archive", "changed: etc/lvm/backup/vg0", *(f"added: {p}" for p in self.ARCHIVED)):
+            self.assertIn(line + "\n", out)
+        self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored\n", out)
+
+    def test_drift_fails_without_dumps(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(self.drift)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/lvm/backup/vg0\n", out)
+
+    def test_kept_seqno_passes(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(lambda: None, self.dumps([self.group("vg0", 3)], [self.group("vg0", 3)]))
+        self.assertEqual(rc, 0, out)
+
+    def test_backup_gone_fails(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(lambda: (self.root / "etc/lvm/backup/vg0").unlink(),
+                               self.dumps([self.group("vg0", 3, thin=True)], [self.group("vg0", 9, thin=True)]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing: etc/lvm/backup/vg0\n", out)
+
+    def test_thin_group(self):
+        """vanilla3's vos-root: lvcreate's commits leave it above the source's (10 -> 18)."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 10\n")
+        put(self.root, "etc/lvm/archive/vg0_00000-1.vg", "old\n")
+        rc, out = self.compare(lambda: (self.drift(), (self.root / "etc/lvm/archive/vg0_00000-1.vg").unlink()),
+                               self.dumps([self.group("vg0", 10, thin=True)], [self.group("vg0", 18, thin=True)]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LVM: vg0: seqno 10 in the source's dump, 18 restored; a thin pool, so LVM may write", out)
+
+    def test_fitted_group_and_a_held_one(self):
+        """--fit-largest grew vg0's PV: its backup may be written anew; data's may not."""
+        for vg in ("vg0", "data"):
+            put(self.root, f"etc/lvm/backup/{vg}", "seqno = 3\n")
+        lvm = self.dumps([self.group("vg0", 3), self.group("data", 5)], [self.group("vg0", 4, pv=22548578304), self.group("data", 6)])
+        rc, out = self.compare(self.drift, lvm)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored; fitted", out)
+        rc, out = self.compare(lambda: self.drift("data"), lvm)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/lvm/backup/data\n", out)
+        self.assertNotIn("etc/lvm/backup/vg0\n", out)
+
+    def test_small_seqno(self):
+        """A read-only LV's lvchange and vgcfgrestore's commit: seqno 1 lands at 2."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 1\n")
+        rc, out = self.compare(self.drift, self.dumps([self.group("vg0", 1, ro=True)], [self.group("vg0", 2, ro=True)]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("seqno 1 below load's 2", out)
+
+    def test_no_backup_in_the_baseline(self):
+        """An installer's disk whose system never wrote a backup: LVM's first is its own."""
+        rc, out = self.compare(lambda: (put(self.root, "etc/lvm/backup/vg0", "seqno = 4\n"), self.drift()))
+        self.assertEqual(rc, 0, out)
+
+    def test_one_group_without_a_backup(self):
+        """vg0's backup in the baseline, data's not: data's first backup is expected, vg0's rewrite isn't."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(lambda: (put(self.root, "etc/lvm/backup/data", "seqno = 2\n"),
+                                        put(self.root, "etc/lvm/archive/data_00000-7.vg", "x\n")))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(self.drift)
+        self.assertEqual(rc, 1, out)
+
+    def test_unreadable_dumps_excuse_nothing(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        rc, out = self.compare(self.drift, (str(self.t / "nope.json"), str(self.t / "nope2.json")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("unreadable, so no group is excused", out)
+
+    def test_command_line(self):
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 10\n")
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        lvm = self.dumps([self.group("vg0", 10, thin=True)], [self.group("vg0", 18, thin=True)])
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            self.drift()
+            M.write(str(self.root), str(b))
+        for args, want in (([], 1), (["--lvm", *lvm], 0), (["--reformatted", "--lvm", *lvm], 0), (["--lvm", *lvm, "--reformatted"], 0)):
+            with mock.patch.object(sys, "argv", ["bs1-manifest", "--compare", str(a), str(b), *args]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(M.main(), want, args)
+        with mock.patch.object(sys, "argv", ["bs1-manifest", "--compare", str(a), str(b), "--lvm", lvm[0]]), \
+                self.assertRaises(SystemExit):
+            M.main()
 
 
 class KaosLimine(unittest.TestCase):

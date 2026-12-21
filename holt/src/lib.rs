@@ -27,6 +27,7 @@ pub(crate) mod keyboard;
 pub mod load;
 pub mod luksfetch;
 pub mod luksheader;
+pub(crate) mod lukskeys;
 pub mod lzma;
 pub mod mdsb;
 pub mod mounts;
@@ -199,6 +200,7 @@ pub fn dump_with(
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| deepin::refusal(&v))
         .or_else(|| report::refusal(&v))
+        .or_else(|| sys.source().and_then(|s| report::tree_bes_refusal(s, &v)))
     {
         Some(e) => Err(e),
         None => Ok(v),

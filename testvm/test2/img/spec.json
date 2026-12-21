@@ -7,7 +7,8 @@
     "img.py's parsing of boot-*.out is the runner, not an input of the cell: a check's own wording is keyed by the checks.sh that prints it.",
     "Linux's uefi-toram and uefi-toram-repo (docs/design/rescue-ram.md, L5) boot the run-from-RAM entry; their check scripts, and uefi's and theirs swapdisk-checks.sh, are the linux entry's own harness inputs.",
     "Linux's uefi-backup-ram (docs/design/boot-menu.md) backs a small disk up to the stick from RAM; its checks are boot-test.py's own.",
-    "Linux's uefi-restore-ram-otherdisk (docs/design/boot-menu.md) backs the host's vms/ubuntu26-uefi up to a first stick, then restores it from RAM off that stick plugged in as another disk; its checks are boot-test.py's own, and the guest's disks aren't an input of the key (as the zoo's aren't). Its room in the RAM disk is img.py's MODE_TMP_GIB."
+    "Linux's uefi-restore-ram-otherdisk (docs/design/boot-menu.md) backs the host's vms/ubuntu26-uefi up to a first stick, then restores it from RAM off that stick plugged in as another disk; its checks are boot-test.py's own, and the guest's disks aren't an input of the key (as the zoo's aren't). Its room in the RAM disk is img.py's MODE_TMP_GIB.",
+    "Linux's bios-boot-env (docs/design/boot-menu.md, \"Headless boxes\"; since 2026-12-16) boots a boot.env default with noise on the serial line during GRUB's countdown, which must go on (boot-env-serial-noise), then a boot.env GRUB must ignore; its checks are boot-test.py's own. Its UEFI twin uefi-boot-env (OVMF kept off COM1 by its variables) is by hand only."
   ],
   "plumbing": ["shared:cmp-run.sh", "shared:testvm/compare/iolog.sh"],
   "soft": ["qemu", "ovmf"],
@@ -30,7 +31,7 @@
   "entries": {
     "linux": {"kind": "image", "plat": "linux", "bins": ["{plat}/restic-bko"],
               "modes": ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo", "uefi-backup-ram",
-                        "uefi-restore-ram-otherdisk"],
+                        "uefi-restore-ram-otherdisk", "bios-boot-env"],
               "harness": ["stick/linux/swapdisk-checks.sh", "stick/linux/toram-checks.sh", "stick/linux/toram-pulled-checks.sh",
                           "stick/linux/ramcopy-checks.sh", "stick/linux/toram-repo-checks.sh", "stick/linux/replug-checks.sh"]},
     "freebsd": {"kind": "image", "plat": "freebsd", "bins": ["{plat}/restic-bko"], "modes": ["bios", "uefi"]},

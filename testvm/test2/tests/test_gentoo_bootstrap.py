@@ -34,6 +34,9 @@ README = TESTVM / "realworld" / "backshot1" / "README.md"
 BASH = shutil.which("bash")
 TEXT = SCRIPT.read_text()
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
 
 def function(name, text=TEXT):
     """NAME's text from a bash file: one line `NAME() { ...; }`, or from
@@ -1045,6 +1048,24 @@ class Lifecycle(unittest.TestCase):
             r = subprocess.run([BASH, "-c", f"STATE={d}\n{body}take_lock\necho took"],
                                capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """The Secure Boot refusal (secure_boot_on, run on the rescue stick, whose
+    od is uutils'): fails closed, as Gentoo's GRUB here is unsigned; the
+    variable under EFI_GLOBAL_VARIABLE's GUID (a wrong one hid it before);
+    checked once efivarfs is mounted, before the disk is erased."""
+    SB_TEXT = TEXT
+    SB_ASSIGN = "SECURE_BOOT_VAR="
+    SB_CALL = 'if secure_boot_on "$SECURE_BOOT_VAR"; then\n    die "Secure Boot is on'
+    SB_AFTER = ("findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs",)
+    SB_BEFORE = ('say "erasing $DISK"',)
+
+    def sb_body(self):
+        return function("secure_boot_on")
+
+    def sb_run(self, v, first):
+        return shtools.sb_check(function("die") + self.sb_body(), v, first, bash=BASH)
 
 
 if __name__ == "__main__":

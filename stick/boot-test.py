@@ -66,7 +66,7 @@ boot-test makes another path the default by writing it into that field in the
 stick's overlay, the image untouched (default_patches; an older image's
 "set default=N" gets the entry's number, as before).  Every Linux boot also has
 checks made here, printed beside the guest's: menu-top, menu-timeout,
-menu-restore, menu-lowmem and menu-paths (the image's /boot/grub/grub.cfg, read with
+menu-restore, menu-lowmem, menu-dry-run and menu-paths (the image's /boot/grub/grub.cfg, read with
 xorriso: the top items Restore this PC and Back up this PC, both run from RAM, and
 Other Options...; set timeout=-1 and no default on a release image, 3 and
 other>bko-rescue-serial on a --test one, whose top two also put the console on the
@@ -145,15 +145,16 @@ written in the stick's overlay).  First it names advanced>more>bko-rescue-serial
 path of other>bko-rescue-serial (an alias since Other Options), with
 bko_timeout=5, over a default made other>bko-rescue (no serial console):
 GRUB must take the alias, count down from 5 and the console come up on the serial
-line, and the usual checks run.  Under BIOS that boot also gets noise on the serial
+line, and the usual checks run.  On amd64 that boot also gets noise on the serial
 line once GRUB's countdown shows there (SERIAL_NOISE: a NUL and a space, as a COM port
 with nothing on it may bring), and host check boot-env-serial-noise wants the countdown
 to go on (a tick of fewer seconds, or the kernel's start) and the system to come up by itself: a default taken
 from boot.env reads no keys from the serial line (boot-menu.md, "Headless boxes"; the
 A100, 2026-12-16).  On an image from before that, GRUB reads the space, its countdown
 stops and the menu waits: the check FAILs NOISE_WAIT_S s after the noise, and the boot
-ends there.  Not under UEFI: OVMF reads COM1 too and hands its keys to GRUB's console,
-so the noise would stop any image's countdown.  Then it names bko-restore-ram, which
+ends there.  Under UEFI that boot's OVMF is kept off COM1 (QUIET_COM1_VARS in its
+variables): as it ships, OVMF reads COM1 too and hands its keys to GRUB's console, so the
+noise would stop any image's countdown.  Then it names bko-restore-ram, which
 isn't harmless, with bko_timeout=1: GRUB must ignore both, count down from the menu's
 own timeout and boot its own default (the serial entry), which starts no restore; no
 noise there (a boot.env ignored keeps serial keys).  That boot's serial log is LOG
@@ -266,10 +267,25 @@ POWEROFF = {"linux": "poweroff", "illumos": "poweroff", "haiku": "shutdown -q"}
 # /etc/casper.conf says "ubuntu", but that copy isn't the one casper reads).
 LIVE_USER = "ubuntu-server"
 PROMPT = re.compile(rb"[$#] $")
-# Linux's console has [1-6] (item 5, the backup: stick-backup-boot.md; item 6, "Restore this
-# PC", always shown since boot-menu.md's OQ3; [1-5] on an older stick with no backup); the
-# others [1-4].
-MENU = re.compile(rb"Choose \[1-[456]\]: ")
+# The console's menu: Linux's has [1-6] (item 5, the backup: stick-backup-boot.md; item 6,
+# "Restore this PC", always shown since boot-menu.md's OQ3; [1-5] on an older stick with no
+# backup); the others [1-4].
+OLD_MENU = re.compile(rb"Choose \[1-[456]\]: ")
+# Since RT13 the console runs bko-rescue (docs/design/rescue-tui.md, D7), and its menu is a
+# command in bko-rescue's shell.  bko-rescue's first screen is told by its key line, which
+# only a first screen ends with L, C and P, and which a new dialog writes whole, as one run in
+# one attribute (a full frame): group 1 is the line up to its Shell key, back to the escape
+# before it ("Arrows" in it: a list has the focus, so s is a key there, not typed).  Plain
+# mode's first question offers s) shell.
+RESCUE_FIRST = rb"([^\x1b\r\n]*)\| s: shell \|(?:[^\x1b\r\n]*\|)? L: lines \| C: colour \| P: plain"
+PLAIN_FIRST = rb"Choose \[[^\]\r\n]*, s\]: "
+# Either.  Console.expect takes a MENU on bko-rescue's screen on to the console's menu
+# (Console.to_menu), so a caller sees the menu as before; img-boot.py and key-login-test.py
+# take MENU from here.
+MENU = re.compile(OLD_MENU.pattern + rb"|" + RESCUE_FIRST + rb"|" + PLAIN_FIRST)
+# What bko-rescue's shell runs to show the console's menu (the console exports BKO_MENU,
+# "console --menu"): exec, so that leaving the menu (Enter alone) goes back to bko-rescue.
+TO_MENU = "exec $BKO_MENU"
 LOGIN = re.compile(rb"login: ")
 # Linux, then the BSDs' panics (at a line's start, or after NetBSD's
 # timestamp: not NetBSD's "ddb.onpanic: 1 -> 0"), debugger and root-device
@@ -328,6 +344,14 @@ BOOT_ENV_ALIASES = {"advanced>bko-rescue": "other>bko-rescue",
                     "other>advanced>bko-rescue-toram": "other>bko-rescue-toram",
                     "other>advanced>bko-rescue-toram-serial": "other>bko-rescue-toram-serial"}
 AUTO_LOWMEM = {"bko-restore-ram": "bko.restore", "bko-backup-ram": "bko.stick-backup"}
+# The dry run's entry (docs/design/rescue-tui.md, "Dry run", D14; RT13): the console runs
+# bko-rescue --dry-run on DRY_RUN_ARG.
+DRY_RUN_PATH = "other>bko-rescue-dry-run"
+DRY_RUN_TITLE = "BackOtter rescue (dry run)"
+DRY_RUN_ARG = "bko.dry-run"
+# The status line of the console before RT13 (its old menu first, no bko-rescue): such an image
+# has no dry run's entry, and still works (D7), so menu-dry-run doesn't want one there.
+PRE_RT13_STATUS = b"BackOtter rescue stick (placeholder console) on "
 HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore-serial",
                  "other>bko-backup-serial") + HARMLESS
 # The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 3.0 GiB, in KiB.
@@ -343,16 +367,37 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
 COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
-# --boot-env's first boot, under BIOS (NOISE_MODES): what a COM port with nothing on it may bring
-# while GRUB counts down (a break read as a NUL, a stray space).  Never a key that does anything
-# in GRUB's menu (e, c, Enter, digits, arrows), but a key all the same: any key stops a countdown
-# that reads it (GRUB's NUL is no key, the space is).  Not under UEFI: OVMF's TerminalDxe reads
-# COM1 too and puts its keys on GRUB's console (testvm/holttest1d/ht1.sh, guix15), whatever
-# terminal_input says; SeaBIOS reads nothing there.  NOISE_WAIT_S: how long after the noise
-# the countdown's next tick (or the kernel's start) may take.
+# --boot-env's first boot, under BIOS and UEFI (NOISE_MODES; amd64): what a COM port with nothing
+# on it may bring while GRUB counts down (a break read as a NUL, a stray space).  Never a key that
+# does anything in GRUB's menu (e, c, Enter, digits, arrows), but a key all the same: any key stops
+# a countdown that reads it (GRUB's NUL is no key, the space is).  SeaBIOS reads nothing there.
+# OVMF does: it makes COM1 a console of its own (its PlatformBootManagerLib adds the ISA bridge's
+# COM1 to ConIn, ConOut and ErrOut at every boot), and its TerminalDxe puts the port's keys on
+# GRUB's console (testvm/holttest1d/ht1.sh, guix15), whatever terminal_input says, so the noise
+# would stop any image's countdown.  A PC like the A100 has no such console, and UEFI's noise
+# boot gets OVMF's variables made so (QUIET_COM1_VARS).  NOISE_WAIT_S: how long after the
+# noise the countdown's next tick (or the kernel's start) may take.
 SERIAL_NOISE = "\x00 "
-NOISE_MODES = ("bios",)
+NOISE_MODES = ("bios", "uefi")
 NOISE_WAIT_S = 15
+# UEFI's noise boot (quiet_com1): ConIn, ConOut and ErrOut written into the copy of OVMF's
+# variables before it starts, with attributes OVMF never gives them (non-volatile and boot
+# service, not runtime: NV_BS).  edk2's variable driver refuses to rewrite a variable with other
+# attributes, so OVMF's own update at boot fails and they stay these: ConIn the PS/2 keyboard
+# alone (q35's LPC at 00:1f.0), ConOut and ErrOut empty.  OVMF then never makes COM1 a console
+# nor reads it, while GRUB's `serial --unit=0` still finds the UART at 0x3f8 and reads it when
+# terminal_input says so.  ConIn alone isn't enough: OVMF's terminal on COM1 for ConOut still
+# reads the port, and takes the noise before GRUB does on an image that reads serial keys
+# (boot-menu.md, "Headless boxes": tried on Clementi, 2026-12-16).  virt-fw-vars
+# (python3-virt-firmware, on every farm host: testvm/HOSTS.md) writes them.
+GLOBAL_VARIABLE = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+NV_BS = 0x3
+DP_END = "7fff0400"
+PS2_KEYBOARD = ("02010c00d041030a00000000"     # PciRoot(0x0): ACPI PNP0A03, UID 0
+                "01010600" "00" "1f"           # Pci(0x1F,0x0): function 0, device 0x1f
+                "02010c00d041030300000000"     # Acpi(PNP0303,0x0): the PS/2 keyboard
+                + DP_END)
+QUIET_COM1_VARS = (("ConIn", PS2_KEYBOARD), ("ConOut", DP_END), ("ErrOut", DP_END))
 # --backup-ram's internal disk and --restore-otherdisk's run (boot-menu.md): the
 # machine's install-id and hostname, the backup's password, and the console's screens.
 SRC_SERIAL = "BKOSRC"
@@ -412,6 +457,7 @@ class Console:
         self.rate = rate
         self.nudge = nudge    # NUDGE's: sent after QUIET_S s of silence
         self.notes: list[str] = []
+        self.rescue_screens = 0   # bko-rescue's first screens taken on to the menu (to_menu)
 
     def expect(self, *patterns: re.Pattern[bytes], timeout: float, nudge: str | None = None) -> int:
         """Wait until one of the patterns matches; return its index.  On a console with a
@@ -445,6 +491,8 @@ class Console:
                             self.notes.append(f"stall woken: {what}, and it answered within {WOKEN_S:g} s")
                         else:
                             self.notes.append(f"slow, no stall: {what}; nothing held back came at once")
+                    if pat is MENU and not OLD_MENU.fullmatch(m[0]):
+                        self.to_menu(m)
                     return i
             now = time.monotonic()
             if window is not None and now > window_end:
@@ -481,6 +529,20 @@ class Console:
                 answered = True
                 if window is not None and last <= window_end:
                     window += chunk
+
+    def to_menu(self, m: re.Match[bytes]) -> None:
+        """MENU matched bko-rescue's first screen, M: its shell, then there TO_MENU, so that the
+        console's menu is up, as on an image before RT13.  Full screen: s, after a Tab when no
+        list has the focus (a text field's, such as Type a location's, would take the s as
+        typed: Tab moves it to a button); plain mode: s and Enter."""
+        self.rescue_screens += 1
+        if m[1] is not None:
+            self.send("s" if b"Arrows" in m[1] else "\ts")
+        else:
+            self.send("s\n")
+        self.expect(PROMPT, timeout=60, nudge="\r")
+        self.send(TO_MENU + "\n")
+        self.expect(OLD_MENU, timeout=60, nudge="")
 
     def send(self, text: str) -> None:
         assert self.proc.stdin is not None
@@ -760,8 +822,9 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
     menu-timeout (-1 and no default on a release image; 3 and TEST_DEFAULT on a --test one, its
     field wide enough for any of HARNESS_PATHS), menu-restore (the restore entries bko.restore,
     never inside a restorable.json test), menu-lowmem (AUTO_LOWMEM's entries toram,
-    bko.lowmem=auto and their own word; no other entry bko.lowmem=auto, and none bko.lowmem)
-    and menu-paths (every one of HARNESS_PATHS there)."""
+    bko.lowmem=auto and their own word; no other entry bko.lowmem=auto, and none bko.lowmem),
+    menu-dry-run (DRY_RUN_PATH, titled DRY_RUN_TITLE, the one entry with DRY_RUN_ARG:
+    docs/design/rescue-tui.md, D14) and menu-paths (every one of HARNESS_PATHS there)."""
     t = text.decode(errors="replace")
     items = menu_items(t)
     by = {i["path"]: i for i in items}
@@ -812,10 +875,25 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
                    else "toram bko.lowmem=auto")
                 + (f"; bko.lowmem=auto on others too: {', '.join(others)}" if others else "; on no other entry")
                 + (f"; bko.lowmem on {', '.join(forced)}" if forced else "; bko.lowmem on none")))
+    dry = [i["path"] for i in items if DRY_RUN_ARG in (i["linux"] or [])]
+    out.append(("menu-dry-run", dry == [DRY_RUN_PATH] and by[DRY_RUN_PATH]["title"] == DRY_RUN_TITLE,
+                f"{DRY_RUN_ARG} on: {', '.join(dry) or 'none'}"
+                + (f"; {DRY_RUN_PATH}: {by[DRY_RUN_PATH]['title']!r}" if DRY_RUN_PATH in by else f"; no {DRY_RUN_PATH}")))
     missing = [p for p in HARNESS_PATHS if p not in by]
     out.append(("menu-paths", not missing, "missing: " + ", ".join(missing) if missing
                 else f"all {len(HARNESS_PATHS)} the harness boots"))
     return out
+
+
+def dry_run_gate(checks: list[tuple[str, bool, str]], log: bytes) -> list[tuple[str, bool, str]]:
+    """CHECKS with menu-dry-run passed, saying why, when LOG (the serial line's) shows the
+    console from before RT13: its status line, and neither bko-rescue's first screen nor plain
+    mode's first question.  An image built before RT13 has no dry run's entry (D7: older images
+    still work); an image since has one, and its console shows bko-rescue first."""
+    if PRE_RT13_STATUS not in log or re.search(RESCUE_FIRST, log) or re.search(PLAIN_FIRST, log):
+        return checks
+    return [(n, True, d + "; not wanted: the console is from before RT13 (its old menu, no bko-rescue)")
+            if n == "menu-dry-run" and not ok else (n, ok, d) for n, ok, d in checks]
 
 
 def grub_text(log: bytes) -> bytes:
@@ -1165,8 +1243,21 @@ def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
     ]
 
 
+def quiet_com1(vars_copy: str, tmp: str) -> None:
+    """QUIET_COM1_VARS into VARS_COPY, a copy of OVMF's variables (virt-fw-vars --set-json)."""
+    if not shutil.which("virt-fw-vars"):
+        raise RuntimeError("no virt-fw-vars (python3-virt-firmware) to keep OVMF off COM1")
+    spec = os.path.join(tmp, "quiet-com1.json")
+    with open(spec, "w", encoding="utf-8") as f:
+        json.dump({"version": 2, "variables": [{"name": n, "guid": GLOBAL_VARIABLE, "attr": NV_BS, "data": d}
+                                               for n, d in QUIET_COM1_VARS]}, f)
+    subprocess.run(["virt-fw-vars", "--inplace", vars_copy, "--set-json", spec], check=True, capture_output=True)
+
+
 def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
-                 arch: str = "amd64", other: str | None = None, patches: list[tuple[int, bytes]] = ()) -> list[str]:
+                 arch: str = "amd64", other: str | None = None, patches: list[tuple[int, bytes]] = (),
+                 quiet: bool = False) -> list[str]:
+    """QUIET (amd64 UEFI only): OVMF keeps off COM1 (quiet_com1), as --boot-env's noise boot wants."""
     if arch == "arm64":
         if platform != "linux":
             raise ValueError(f"arm64 has no {platform} image: linux only")
@@ -1189,6 +1280,8 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
     code, vars_template = FIRMWARE[mode]
     vars_copy = os.path.join(tmp, "OVMF_VARS.fd")
     shutil.copy(os.path.join(OVMF, vars_template), vars_copy)
+    if quiet:
+        quiet_com1(vars_copy, tmp)
     # SMM, and flash only SMM may write, for Secure Boot's firmware alone:
     # OVMF_CODE_4M.fd has no SMM, and given them it keeps its variables in RAM.
     if mode == "uefi-secureboot":
@@ -1274,12 +1367,12 @@ def run_job(img: str, platform: str, mode: str, media: str, log_path: str, timeo
                 env = "backotter/boot.env"
                 # The old path of TEST_DEFAULT: the alias must boot the same entry.
                 alias = next(a for a, p in BOOT_ENV_ALIASES.items() if p == TEST_DEFAULT)
-                # Under BIOS, noise on the serial line during the countdown (SERIAL_NOISE): the
-                # default must boot all the same.
+                # Noise on the serial line during the countdown (SERIAL_NOISE; under UEFI, OVMF
+                # kept off COM1): the default must boot all the same.
                 ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra=extra,
                           default="other>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
                           files={env: grub_env_block({"bko_default": alias, "bko_timeout": "5"})},
-                          noise="boot-env-serial-noise" if mode in NOISE_MODES else None)
+                          noise="boot-env-serial-noise" if mode in NOISE_MODES and arch == "amd64" else None)
                 print(f"{mode}: boot.env naming bko-restore-ram, a second boot "
                       f"(serial log {side_log(log_path, 'ignored')})")
                 ignored = boot(img, platform, mode, media, side_log(log_path, "ignored"), timeout, user, None, arch,
@@ -1528,7 +1621,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 more += ["-qmp", f"unix:{sock},server=on,wait=off"]
             if swap:
                 more = swap_disk(tmp) + more
-            cmd = qemu_command(img, platform, mode, media, tmp, arch, other, patches) + more
+            cmd = qemu_command(img, platform, mode, media, tmp, arch, other, patches,
+                               quiet=bool(noise) and mode != "bios") + more
             if ram == "lowmem":
                 mib = low_memory_mib(img)
                 cmd[cmd.index("-m") + 1] = str(mib)
@@ -1572,8 +1666,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             if got == 1:
                 # Either agetty's "login: root (automatic login)" on the way
                 # to BackOtter's menu or a root shell, or a real login prompt.
+                # (bko-rescue's first screen, since RT13, comes once it has asked bko-holt about
+                # the stick and looked at the disks: longer than the old menu took.)
                 try:
-                    got = con.expect(MENU, PROMPT, timeout=20, nudge="")
+                    got = con.expect(MENU, PROMPT, timeout=90, nudge="")
                 except TimeoutError:
                     got = None
             as_root = True
@@ -1658,7 +1754,7 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 type_script(repo_vars(named_script(platform, "replug-checks.sh")) + DONE_LINE)
             results = [(n.decode(), s == b"ok", d.decode(errors="replace").strip()) for n, s, d in
                        re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n", log_contents(log_path))]
-            results += host
+            results += dry_run_gate(host, log_contents(log_path))
             print(f"{mode} ({media}): reached login in {boot_s:.0f} s")
             all_ok = bool(results)
             for name, ok, detail in results:

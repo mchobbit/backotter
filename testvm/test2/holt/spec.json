@@ -5,6 +5,7 @@
   "notes": [
     "json: ht1.sh's and ht1-bsd.sh's HT_VARIANT=json (docs/design/holt-json.md, Testing; RT10j), a plain run whose rebuild and verify run again with --json (ht1-json.sh), in GUEST-json. HoltTest1's only, no Test2 cell (not in variants_run or classes.json holt.variants): its lines are '# t2-only: json' blocks, which key no cell, and its files are this variant's harness only, so they key nothing either.",
     "rolog: ht1.sh's HT_ROLOG=1 (docs/design/rolog.md, R2 and R3), a plain vanilla3 run whose source's other root and init LV are left with dirty logs (testvm/rolog/make-dirty, dirty-guest.sh). HoltTest1's only, no Test2 cell (not in variants_run or classes.json holt.variants), and such a run writes no ledger row: its lines are a '# t2-only: rolog' block, which keys no cell, and its files are this variant's harness only, so they key nothing either.",
+    "rescue: ht1.sh's and ht1-bsd.sh's HT_VARIANT=rescue (docs/design/rescue-tui.md, RT14), an +img run whose rebuild is bko-rescue's, driven over the image's serial console (rescue-drive.py through img-boot.py's relay), in GUEST-rescue or GUEST-rescue-full. HoltTest1's only, no Test2 cell (not in variants_run or classes.json holt.variants), and such a run writes no ledger row: its lines are '# t2-only: rescue' blocks, which key no cell, and its files are this variant's harness only, so they key nothing either.",
     "img: boot-test.py imports stick/zoo_guard.py (the ro-boot-zoo regression guard, docs/design/ro-boot-other.md), so the img variants key it too.",
     "reformat-TYPE: ht1.sh's HT_VARIANT=reformat-TYPE, a plain run with HT_REFORMAT=/=TYPE (load --reformat /=TYPE, judge.py --reformat) in GUEST-reformat-TYPE; it has no inputs of its own but ht1.sh's '# t2-only: reformat-*' blocks, which only these cells key (keys.py only_text), so adding or changing them re-keys no other cell. classes.json holt.variants names the cells.",
     "harness: what runs the round trip or makes its records. ht1.sh is in every kind's: the queue runs ht1.sh GUEST RUN, which hands BSD, illumos, Haiku, Redox and Sculpt guests to ht1-bsd.sh or ht1-offline.sh (ht1.sh:70-76). compare/fsmeta.py records the files, so it is harness, not judge (R5 (d)).",
@@ -39,7 +40,9 @@
                 "rescuer": ["@image"],
                 "harness": ["testvm/holttest1d/img-boot.py", "testvm/holttest1d/img-boot.d/{plat}.json", "stick/boot-test.py", "stick/zoo_guard.py"]},
         "json": {"harness": ["testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"]},
-        "rolog": {"harness": ["testvm/rolog/make-dirty", "testvm/rolog/dirty-guest.sh", "testvm/vm-lib.sh"]}
+        "rolog": {"harness": ["testvm/rolog/make-dirty", "testvm/rolog/dirty-guest.sh", "testvm/vm-lib.sh"]},
+        "rescue": {"harness": ["testvm/holttest1d/config-part.py", "testvm/holttest1d/rescue-drive.py", "testvm/rescue/drive.py", "testvm/rescue/screen.py",
+                               "stick/layer/usr/lib/backotter/console", "stick/layer/usr/local/bin/bko-store"]}
       },
       "per_guest": {
         "testvm/console-boot.py": "guests whose first passphrase file is console-passphrase or zfs-passphrase",
@@ -66,7 +69,9 @@
         "img": {"replace": ["bins"], "bins_from_image": true, "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                 "rescuer": ["@image"],
                 "harness": ["testvm/holttest1d/img-boot.py", "testvm/holttest1d/img-boot.d/{plat}.json", "stick/boot-test.py", "stick/zoo_guard.py"]},
-        "json": {"harness": ["testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"]}
+        "json": {"harness": ["testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"]},
+        "rescue": {"harness": ["testvm/holttest1d/config-part.py", "testvm/holttest1d/rescue-drive.py", "testvm/rescue/drive.py", "testvm/rescue/screen.py",
+                               "stick/bsd/console", "stick/haiku/console", "stick/haiku/on-serial.py"]}
       }
     },
     "offline": {
@@ -198,6 +203,10 @@
                  "notes": "SteamOS 3 (docs/design/steamos.md S7, S8), UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-bus nvme --memory 4096): steamcl picks one of two slots (efi, read-only btrfs rootfs and var each), /etc an overlay on /var; load runs no chroot, mkinitcpio or grub-install. ht1.sh's steamos3 block boots both slots of the source and of the restored disk (--reboot-other) and judge.py holds each boot to the source's (steamos-*; it imports bs1-manifest for this guest alone, hence the entry's judge). D 16 fits a RAM disk: HoltTest1 s7b (chopin) and s7c (cinqcent) PASS 2026-12-14, peaks 13.9 GiB of disk and 2.6 GiB of memory. The guest is only in Chopin's and Cinqcent's vms/ and is never put in the vm-store (Valve's EULA, Decision 13): placement reads each host's guests, so the other hosts never get the cell"},
     "tinyhat64": {"kind": "linux", "firmware": "uefi",
                   "notes": "Tiny Hat 1 (x86_64): an 8 GiB disk (BIOS and UEFI by the same GRUB, THDATA's XFS an overlay upper for the squashfs root), no package manager worth restoring; ht1.sh's tinyhat block records the source (TINYHAT_PROBE), holds the restored boots to it (tinyhat_compare), the MBR code and gap byte for byte (tinyhat_verify) and the boot's writes to p2's superblock and log; UEFI, cell b's SeaBIOS boot is inside the plain cell; +bigger is HoltTest1's cell c (+4 GiB, THDATA grown at first boot) and +smaller its cell d (-2 GiB, FIT_PCT 30); judge.py --tinyhat-booted/--tinyhat-grow (docs/design/tinyhat.md TH6, TH7)"},
+    "gnomeos51": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"],
+                  "notes": "GNOME OS 51.1 (make-gnomeos.sh), UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot): shim and systemd-boot in EFI/org.gnome.os with a UKI per version, the ESP at /boot by gpt-auto, two /usr slots of erofs on dm-verity as raw GPT partitions (staged for the backup by bko-holt rawpart-stage, written back by raw-write), / the btrfs top level; ht1.sh boots each version of the restored disk (the older by bootctl set-oneshot) and holds it to the source's (judge.py gnomeos-boot, fs --gnomeos); HoltTest1 cells a and b (docs/design/gnome-os.md GN7, GN8)"},
+    "gnomeos51-tpm": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/console-boot.py"],
+                      "notes": "gnomeos51's layout under Secure Boot (vm-run-options --guest-vars uefi-vars.fd --guest-tpm tpm) with / in LUKS2 sealed to its swtpm by pcrlock, dumped with the LUKS2 header kept: cell c, the restored disk on a copy of the source's TPM and uefi-vars.fd, must unlock unattended; cell d, an empty TPM and a setup-mode store, where systemd-boot enrolls the ESP's keys, console-boot.py types vms/gnomeos51-tpm/recovery-key, GNOME's re-seal runs and the next boot unlocks unattended (docs/design/gnome-os.md GN7, GN8)"},
     "microos": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/holttest1d/prep/microos-tu.sh", "testvm/holttest1d/grub-menu.py"],
                 "notes": "openSUSE MicroOS, transactional-update: prep/microos-tu.sh (ht1.sh's default HT_SOURCE_PREP) leaves slots 1-7 with a rollback and an update pending; ht1-tu.sh checks the restored first boot, boots older slots from GRUB's snapshot submenu by grub-menu.py and forces a health-checker rollback (docs/design/aeon.md M5)"},
     "solus49": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"],

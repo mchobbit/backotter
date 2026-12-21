@@ -276,7 +276,7 @@ fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
     })
 }
 
-/// DISKS with no `esp_image` (nor `esp_image_too_big`) on the partitions
+/// DISKS with no `esp_image` (nor `esp_image_too_big`, `esp_image_format`) on the partitions
 /// named in DEVICES (kernel names): those of a Puppy frugal install
 /// `crate::puppy::offline` found, whose ESP is in the backup tree as files.
 /// Every other disk's ESP keeps its image, for load to write back.
@@ -293,7 +293,9 @@ fn drop_esp_images(mut disks: Vec<Value>, devices: &[String]) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .is_some_and(|n| devices.iter().any(|x| x == n));
             if let (true, Value::Obj(kv)) = (ours, p) {
-                kv.retain(|(k, _)| k != "esp_image" && k != "esp_image_too_big");
+                kv.retain(|(k, _)| {
+                    !matches!(k.as_str(), "esp_image" | "esp_image_too_big" | "esp_image_format")
+                });
             }
         }
     }

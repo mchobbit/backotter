@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+                                                                                
+  ┌────────────────────────── Erase its only copy? ──────────────────────────┐  
+  │                                                                          │  
+  │ sdb2 (ext4, listed in fstab for /srv/archive) is on the WDC              │  
+  │ WD20EFRX-68EUZN0 (sdb) right now, and that is its only copy: it was      │  
+  │ mounted nowhere when the backup was made, so the backup has none of its  │  
+  │ files.                                                                   │  
+  │                                                                          │  
+  │ If you go on, the restore erases sdb2 and makes it anew, EMPTY.  Nothing │  
+  │ can give its files back after that.  To keep them, say No, mount it and  │  
+  │ back up again, or copy off what it holds.                                │  
+  │                                                                          │  
+  │ Erase sdb2 and restore it empty?                                         │  
+  │                                                                          │  
+  │                      < Yes, erase it >    <  No  >                       │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddDDDDDDDDddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+                                                                                
+  +-------------------------- Erase its only copy? --------------------------+  
+  |                                                                          |  
+  | sdb2 (ext4, listed in fstab for /srv/archive) is on the WDC              |  
+  | WD20EFRX-68EUZN0 (sdb) right now, and that is its only copy: it was      |  
+  | mounted nowhere when the backup was made, so the backup has none of its  |  
+  | files.                                                                   |  
+  |                                                                          |  
+  | If you go on, the restore erases sdb2 and makes it anew, EMPTY.  Nothing |  
+  | can give its files back after that.  To keep them, say No, mount it and  |  
+  | back up again, or copy off what it holds.                                |  
+  |                                                                          |  
+  | Erase sdb2 and restore it empty?                                         |  
+  |                                                                          |  
+  |                      < Yes, erase it >    <  No  >                       |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           

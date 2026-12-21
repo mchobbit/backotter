@@ -20,13 +20,18 @@ holt/src/boot/packages.rs	parse_debconf	text
 holt/src/boot/packages.rs	parse_dpkg_status	text	
 holt/src/boot/packages.rs	parse_xbps_pkgdb	text	
 holt/src/boot/slackware.rs	parse	text	
+holt/src/boot/ugrd.rs	parse_cryptsetup	text	config.toml's cryptsetup tables (text arm boot::ugrd*, overlay shim in boot.rs)
 holt/src/bugreport.rs	parse_args	waiver	a command line's arguments, not untrusted bytes
 holt/src/bugreport.rs	read_any	waiver	a bounded file reader; its text goes to the dump/redact parsers
+holt/src/bugreport.rs	read_tail_lines	waiver	a bounded file reader (a log's tail); its text goes to the dump/redact parsers
 holt/src/bytes.rs	read_at	probe	the ByteSource readers: MemSource/FileSource/OffsetSource (probe's Mem/File differential; D9)
 holt/src/bytes.rs	read_bounded	waiver	a bounded file reader; no parsing
 holt/src/bytes.rs	read_exact_at	probe	ByteSource's read_exact_at over read_at
 holt/src/bytes.rs	read_tail	waiver	a bounded file reader; no parsing
 holt/src/bytes.rs	read_to_string_bounded	waiver	a bounded file reader; no parsing
+holt/src/easyos.rs	parse_cmdline	text	
+holt/src/easyos.rs	parse_pupstate	text	
+holt/src/easyos.rs	parse_specs	text	
 holt/src/efi.rs	parse_device_paths	efi	
 holt/src/efi.rs	parse_load_option	efi	
 holt/src/fatfs.rs	read_chain	fatfs	
@@ -34,6 +39,7 @@ holt/src/fatfs.rs	read_dir	fatfs
 holt/src/fatfs.rs	read_file	fatfs	
 holt/src/json.rs	parse	json	
 holt/src/keyboard.rs	read_off	text	GVariant offsets of dconf's database (text arm keyboard::dconf+cosmic*, overlay shim)
+holt/src/load/archcap.rs	parse	text	text arm load::archcap+rootmeta
 holt/src/load/atimesback.rs	parse_record	atimes	
 holt/src/load/atimesback.rs	parse_time	atimes	
 holt/src/load/codes.rs	from_json	jsonin	arm 4: Problem/Note::from_json, round trip
@@ -51,12 +57,15 @@ holt/src/load/mod.rs	parse_args	waiver	load's command line
 holt/src/load/rawlist.rs	parse	text	the archiver's ls output (text arm load::rawlist*, overlay shim)
 holt/src/load/rewrite.rs	read_confined	waiver	reads a restored file inside the target during a writing run; no parsing here
 holt/src/load/rewrite.rs	read_dir	waiver	a directory listing during a writing run
+holt/src/load/rootmeta.rs	parse	text	Ts::parse (text arm load::archcap+rootmeta)
 holt/src/load/status.rs	read_path	waiver	a device path through Sys (sysfs); no parsing
 holt/src/load/target.rs	parse_zpool_status	text	
+holt/src/load/unlisted.rs	read_only	waiver	a predicate on a mount's options (parsed by parse_mountinfo, text); reads nothing
 holt/src/load/zfsmount.rs	parse_args	waiver	a command line's arguments
 holt/src/luksfetch.rs	read_capped	waiver	the archiver's pipe, capped; its bytes go to check_bytes (luksfetch)
 holt/src/lzma.rs	decode	lzma	
 holt/src/mounts.rs	parse_crypttab	text	
+holt/src/mounts.rs	parse_dmcrypt	text	
 holt/src/mounts.rs	parse_fstab	text	
 holt/src/mounts.rs	parse_mdadm_conf	text	
 holt/src/mounts.rs	parse_mountinfo	text	
@@ -81,6 +90,13 @@ holt/src/other/labelled.rs	parse_wedges	text
 holt/src/other/mod.rs	parse_diskinfo_v	text	
 holt/src/other/mod.rs	read_disk	parttable	read_table on a BSD's disk, then probe_all per partition (probe)
 holt/src/other/softraid.rs	parse_bioctl	text	
+holt/src/ovlorigin.rs	decode	waiver	FFI-bound: open_by_handle_at(2) on a mounted lower; its handle comes from parse (text arm ovlorigin)
+holt/src/ovlorigin.rs	from_json	text	Paired::from_json (text arm ovlorigin)
+holt/src/ovlorigin.rs	parse	text	the trusted.overlay.origin bytes (text arm ovlorigin)
+holt/src/ovlorigin.rs	parse_args	waiver	a command line's arguments
+holt/src/ovlorigin.rs	parse_text	text	Handle::parse_text (text arm ovlorigin)
+holt/src/ovlorigin.rs	read_pairs	text	the dump's pairs (text arm ovlorigin::read_pairs*, overlay shim)
+holt/src/ovlorigin.rs	read_upper	waiver	walks an upper dir through the file system; each origin xattr's bytes go to parse (text)
 holt/src/parttable.rs	parse_header	parttable	
 holt/src/parttable.rs	parse_mbr	parttable	
 holt/src/parttable.rs	read_entries	parttable	
@@ -92,6 +108,9 @@ holt/src/probe/geli.rs	from_json	geli
 holt/src/probe/lvm.rs	parse_config	lvmtext	
 holt/src/probe/lvm.rs	read_metadata	probe	an LVM PV's metadata area (probe_all; D9)
 holt/src/probe/zfs.rs	unpack	nvlist	
+holt/src/puppy.rs	parse_distro_specs	text	
+holt/src/puppy.rs	parse_pupstate	text	
+holt/src/puppy.rs	parse_savespec	text	
 holt/src/qubes.rs	parse_all_status	text	dmsetup status (text arm qubes::parse_all_status*, overlay shim)
 holt/src/qubes.rs	parse_pool_status	text	
 holt/src/qubes.rs	parse_thin_status	text	
@@ -107,20 +126,31 @@ holt/src/report/zfs.rs	parse_zpool_status_text	text
 holt/src/rolog.rs	parse_args	waiver	a command line's arguments
 holt/src/rolog.rs	parse_dump_super	text	
 holt/src/rolog.rs	parse_dumpe2fs	text	
+holt/src/sftp.rs	parse	text	
+holt/src/sftp.rs	parse_rest	text	under sftp::parse (text arm sftp::parse)
 holt/src/snapcore.rs	parse	text	
 holt/src/snapcore.rs	parse_grubenv	grubenv	
 holt/src/snapcore.rs	parse_model	text	
+holt/src/source/host.rs	read_dev	waiver	FFI-bound: the Host trait's device reader; its bytes go to probe
+holt/src/source/open.rs	read_in	waiver	a file reader through the Host; its text goes to the mounts parsers (text)
+holt/src/source/open.rs	read_names	waiver	reads mdadm.conf and crypttab through read_in; their text to mounts::parse_mdadm_conf/parse_crypttab (text)
+holt/src/source/state.rs	from_json	text	Step::from_json (text arm source::state::Step::from_json)
 holt/src/steamos.rs	parse_compsize	text	
 holt/src/steamos.rs	parse_conf	text	
 holt/src/steamos.rs	parse_grub_cfg	text	
 holt/src/steamos.rs	parse_partsets	text	
 holt/src/steamos.rs	read_slot	waiver	reads a slot's files through Sys; their text goes to the steamos parsers (text)
 holt/src/stick.rs	parse_marker	jsonin	arm 0
+holt/src/stick.rs	parse_settings	text	settings.json's bytes (text arm stick::parse_settings*, overlay shim)
 holt/src/stick.rs	read_config	waiver	stick's reader over its FAT store: the FAT to fatfs, the JSON to json and jsonin
 holt/src/stick.rs	read_dir	waiver	stick's Store trait over fatfs (fatfs) or a directory
 holt/src/stick.rs	read_file	waiver	stick's Store trait over fatfs (fatfs) or a directory
+holt/src/stick.rs	read_marker	waiver	reads the marker through Sys; its JSON to parse_marker (jsonin)
 holt/src/stick.rs	read_ram_copy	waiver	reads the stick's RAM copy through Sys; its JSON to json and jsonin
+holt/src/stick.rs	read_settings	waiver	reads settings.json through Sys; its bytes to parse_settings (text)
 holt/src/stick.rs	read_stick	waiver	opens the stick through Sys; its FAT to fatfs
+holt/src/stick/boot.rs	parse_choice	text	
+holt/src/stick/boot.rs	read_back	waiver	reads back the files it has just written during a writing run; no parsing
 holt/src/store.rs	parse_manifest	text	
 holt/src/store.rs	parse_sexps	text	
 holt/src/sys.rs	parse_df_pk	text	df -Pk output (text arm sys::parse_df_pk*, overlay shim)
@@ -144,6 +174,14 @@ holt/src/xfslog.rs	parse_args	waiver	a command line's arguments
 holt/src/xfslog.rs	parse_logprint	text	
 holt/src/zfsbootmenu.rs	read_at	waiver	a positioned file read; the PE head goes to pe_sections (text, zfsbootmenu*)
 holt/src/zfsbootmenu.rs	read_uki	waiver	reads a UKI through Sys; its PE head to pe_sections (text, zfsbootmenu*)
+holt/src/zimaos.rs	parse_answer	text	
+holt/src/zimaos.rs	parse_cmdline	text	
+holt/src/zimaos.rs	read_at	waiver	ShortReads' ByteSource read_at, a wrapper capping table reads; no parsing
+holt/src/zimaos.rs	read_command	waiver	builds the zimaos-read-gpt child's Command; reads nothing
+holt/src/zimaos.rs	read_gpt_main	waiver	the zimaos-read-gpt subcommand's main over its arguments; the disk's bytes go to parttable's read_table (parttable)
+rescue/src/app/hostkey.rs	parse	waiver	Added::parse reads bko-rescue's own record files (record() writes them, mode 0600, in its own dir); not outside input
+rescue/src/app/hostkey.rs	scan_cmd	waiver	builds ssh-keyscan's command; reads nothing
+rescue/src/app/pending.rs	read_fat_id	plan_stick	a stick's FAT boot sector and root directory, from a file (arm 3)
 rescue/src/app/plan.rs	read_plan	plan_stick	
 rescue/src/app/plan.rs	read_status	plan_stick	
 rescue/src/app/restore.rs	read_lock	repo_restore	

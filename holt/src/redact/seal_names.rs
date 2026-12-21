@@ -251,6 +251,12 @@ impl Sealer {
                     };
                     if let (Some(f), Some(t)) = (node(orig), node(&pseudo)) {
                         if f != format!("{pre}{orig}") || t != format!("{pre}{pseudo}") {
+                            // A GELI metadata backup's name of a gpt/
+                            // node (geli init -B's gpt_NODE.eli), as load's
+                            // boot stage names it.
+                            if pre == "gpt/" {
+                                self.nodes.push((f.replace('/', "_"), t.replace('/', "_"), orig.to_string()));
+                            }
                             self.nodes.push((f, t, orig.to_string()));
                         }
                     }

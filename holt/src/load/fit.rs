@@ -515,6 +515,36 @@ pub fn fit(v: &Value, targets: &[Target], pct: u64) -> Fit {
     fit_each(v, &each)
 }
 
+impl Fit {
+    /// The names, in dump V, of the volume groups an edit of this fit
+    /// changes: a PV's size or extent count, an LV's segments (fill-lv), a
+    /// thin pool's.
+    pub fn vgs(&self, v: &Value) -> Vec<String> {
+        let groups = v
+            .at(&["storage", "lvm", "volume_groups"])
+            .and_then(Value::as_array);
+        let mut out: Vec<String> = Vec::new();
+        for (p, _) in self.disks.iter().flat_map(|d| d.edits.iter()) {
+            let [a, b, c, i, ..] = p.as_slice() else {
+                continue;
+            };
+            if (a.as_str(), b.as_str(), c.as_str()) != ("storage", "lvm", "volume_groups") {
+                continue;
+            }
+            let name = i
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| groups?.get(i))
+                .and_then(|g| g.get("name"))
+                .and_then(Value::as_str);
+            if let Some(n) = name.filter(|n| !out.iter().any(|o| o == n)) {
+                out.push(n.to_string());
+            }
+        }
+        out
+    }
+}
+
 /// The dump rewritten for TARGETS, each disk's largest partition fitted as
 /// its own flag asks.
 pub fn fit_each(v: &Value, targets: &[(Target, By)]) -> Fit {
@@ -1735,6 +1765,112 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     let delta = shrink as i64 - grow as i64;
     let new_sectors = (big.sectors as i64 - delta) as u64;
 
+    // A hybrid MBR's entries (beside a GPT's 0xEE one) follow the partition
+    // each names: the largest's its new length, a moved one's its new
+    // start.  One over bytes the fit moves or cuts that names no partition
+    // exactly can't follow, and an MBR entry's 32 bits may not reach: the
+    // fit is refused rather than the entry pointed at other data (audit
+    // fit-1).  Bytes before the largest's new or old end, whichever comes
+    // first, stay where they were, and so do the entries over them.  The
+    // 0xEE entry (gdisk puts it in the biggest gap the others leave): one
+    // from there on to the disk's end is stretched to the new end
+    // (`disk_edits`); otherwise each of its ends moves as the bytes there.
+    // FOLLOW: (entry, its new start, its new length).
+    let mut follow: Vec<(usize, u64, u64)> = Vec::new();
+    let stays_below = big.start + big.sectors.min(new_sectors);
+    let big_end = big.start + big.sectors;
+    let old_total = old_size / sector;
+    let entries = table
+        .at(&["protective_mbr", "entries"])
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (ei, e) in entries.iter().enumerate().filter(|_| gpt) {
+        let ty = s(e, "type").unwrap_or_default();
+        let (Some(es), Some(en)) = (u(e, "start_lba"), u(e, "sectors")) else {
+            continue;
+        };
+        let cant = |what: String| {
+            no(why(
+                "other",
+                format!(
+                    "--fit-largest: the hybrid MBR beside {}'s GPT lists sectors {es}+{en} (type {ty}){what}",
+                    t.disk
+                ),
+            ))
+        };
+        let past32 = |start: u64, n: u64| start.saturating_add(n) > u64::from(u32::MAX) + 1;
+        if ty == "0xee" {
+            let reached = es.saturating_add(en) >= old_total.min(1 << 32);
+            if es < big_end && es <= stays_below && (reached || entries.len() == 1) {
+                continue;
+            }
+            // Each of its ends: before the largest's end it stays; from
+            // the largest's old end on it moves with what follows (an end
+            // at the largest's end follows the largest's new end).  One
+            // inside the bytes the fit cuts has nowhere to go.
+            let map = |x: u64| {
+                if x >= big_end {
+                    Some((x as i64 - delta) as u64)
+                } else if x <= stays_below {
+                    Some(x)
+                } else {
+                    None
+                }
+            };
+            let to = map(es);
+            let n = match to {
+                Some(to) if reached => Some(total.saturating_sub(to).min(u64::from(u32::MAX))),
+                Some(to) => map(es.saturating_add(en)).and_then(|end| end.checked_sub(to)),
+                None => None,
+            };
+            match (to, n) {
+                (Some(to), Some(n)) if (to, n) == (es, en) => {}
+                // One to the end is capped as sfdisk caps it; any other
+                // must end where an MBR entry reaches.
+                (Some(to), Some(n))
+                    if n > 0
+                        && to <= u64::from(u32::MAX)
+                        && to.saturating_add(n) <= total
+                        && (reached || !past32(to, n)) =>
+                {
+                    follow.push((ei, to, n));
+                }
+                _ => {
+                    return cant(
+                        ": the fit would cut into what it covers, or move it past what an MBR entry reaches, so the entry can't follow".into(),
+                    );
+                }
+            }
+            continue;
+        }
+        // The largest's own entry first: growing, it ends at STAYS_BELOW.
+        if es == big.start && en == big.sectors {
+            if new_sectors > u64::from(u32::MAX) {
+                return cant(format!(
+                    ", {}, which would grow past the 2^32 sectors an MBR entry holds",
+                    big.name
+                ));
+            }
+            follow.push((ei, es, new_sectors));
+        } else if es.saturating_add(en) <= stays_below {
+            continue;
+        } else if let Some(m) = moved.iter().find(|m| m.start == es && m.sectors == en) {
+            let to = (m.start as i64 - delta) as u64;
+            if past32(to, en) {
+                return cant(format!(
+                    ", {}, which would move past the 2^32 sectors an MBR entry reaches",
+                    m.name
+                ));
+            }
+            follow.push((ei, to, en));
+        } else {
+            return cant(
+                ": the fit would move or cut what they hold, and they aren't one partition's, so the entry can't follow".into(),
+            );
+        }
+    }
+
     // fill-lv: LVM on the largest, or inside LUKS on it, or nothing.
     if by.grows_lv() {
         let h = holds(v, &big.name).unwrap_or_else(|| "nothing the dump knows".into());
@@ -1779,6 +1915,25 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
         }
         shifted.push((m.number, -delta));
     }
+    for (ei, to, n) in follow {
+        let p = under(&o.at, &["partition_table", "protective_mbr", "entries", &ei.to_string()]);
+        let e = &entries[ei];
+        let (es, en) = (u(e, "start_lba").unwrap_or(0), u(e, "sectors").unwrap_or(0));
+        o.put(e, &p, "start_lba", to);
+        o.put(e, &p, "start_bytes", to * sector);
+        o.put(e, &p, "sectors", n);
+        o.put(e, &p, "size_bytes", n * sector);
+        // Its CHS bytes are computed again, as fdisk would (load's
+        // writetable::pmbr_area), but where the sector stays or both are
+        // past CHS's reach.
+        let last = |s: u64, n: u64| s.saturating_add(n.saturating_sub(1));
+        if !super::writetable::chs_still(es, to) {
+            o.put(e, &p, "chs_start", Value::Null);
+        }
+        if !super::writetable::chs_still(last(es, en), last(to, n)) {
+            o.put(e, &p, "chs_end", Value::Null);
+        }
+    }
     let part = PartFit {
         number: big.number,
         name: big.name.clone(),
@@ -1818,23 +1973,36 @@ impl One<'_> {
         let (tv, new_last) = (table.clone(), self.new_last);
         self.put(&tv, &tp, "last_usable_lba", new_last);
         self.put(&tv, &tp, "backup_lba", total - 1);
-        // The protective MBR's own entry reaches the new end too.
-        for (i, e) in table
+        // The protective MBR's own entry reaches the new end too, where it
+        // reached the source's (a hybrid MBR's 0xEE entry may cover only
+        // the sectors before its other entries).
+        // A lone 0xEE entry (a plain protective MBR) is stretched whatever
+        // it covered, as before the hybrid MBR was written back.
+        let old_total = self.old_size / self.sector.max(1);
+        let entries = table
             .at(&["protective_mbr", "entries"])
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-        {
+            .unwrap_or_default();
+        let lone = entries.len() == 1;
+        for (i, e) in entries.iter().enumerate() {
             let start = u(e, "start_lba").unwrap_or(1);
-            if s(e, "type").as_deref() != Some("0xee") || start >= total {
+            let reached = u(e, "sectors")
+                .is_none_or(|n| start.saturating_add(n) >= old_total.min(1 << 32));
+            if s(e, "type").as_deref() != Some("0xee") || start >= total || !(reached || lone) {
                 continue;
             }
             let ep = under(&tp, &["protective_mbr", "entries", &i.to_string()]);
             let len = (total - start).min(u64::from(u32::MAX));
             self.put(e, &ep, "sectors", len);
             self.put(e, &ep, "size_bytes", len * self.sector);
+            // Its CHS end too, but where both ends are past CHS's reach:
+            // the source's bytes for it.
+            let last = |n: u64| start.saturating_add(n.saturating_sub(1));
+            let old_end = last(u(e, "sectors").unwrap_or(old_total.saturating_sub(start)));
+            if !super::writetable::chs_still(old_end, last(len)) {
+                self.put(e, &ep, "chs_end", Value::Null);
+            }
         }
     }
 
@@ -2155,8 +2323,42 @@ impl One<'_> {
                         least
                     };
                     let rem = blocks % ag;
+                    let mut ag = ag;
                     if blocks > ag && rem != 0 && rem < least {
-                        blocks -= rem;
+                        // That leaves one group, which mkfs.xfs refuses
+                        // ("at least 2 superblocks") unless it runs under
+                        // fstests' variables (`mkfs_xfs`: a filesystem under
+                        // 300 MiB or an internal log under 64 MiB).  Where
+                        // it doesn't, the whole size is kept as two groups
+                        // of about half each (a whole number of stripe
+                        // units), the last still holding the log; where it
+                        // does, the one group is made as before.
+                        let bytes = |k: &str| u(c, k).map(|n| n * bs);
+                        let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
+                        let env = (blocks - rem) * bs < crate::load::commands::XFS_FS_MIN
+                            || (internal
+                                && bytes("log_blocks")
+                                    .is_some_and(|l| l < crate::load::commands::XFS_LOG_MIN));
+                        let su = u(c, "stripe_unit").filter(|&s| s > 0).unwrap_or(1);
+                        let half = blocks.div_ceil(2).div_ceil(su) * su;
+                        let min = (XFS_AG_MIN_BYTES / bs).max(1);
+                        if blocks - rem == ag
+                            && !env
+                            && half >= min
+                            && half < blocks
+                            && blocks - half >= least
+                        {
+                            self.notes.push(format!(
+                                "{dev}: the XFS's allocation groups are made {} each (the source's are {}), so that its {} is two groups: one alone mkfs.xfs refuses",
+                                human(half * bs),
+                                human(ag * bs),
+                                human(blocks * bs)
+                            ));
+                            ag = half;
+                            self.put(c, at, "ag_blocks", ag);
+                        } else {
+                            blocks -= rem;
+                        }
                     }
                     self.put(c, at, "ag_count", blocks.div_ceil(ag));
                 }
@@ -4790,6 +4992,74 @@ mod tests {
         assert_eq!((blocks(&out), groups(&out)), (ag + 10240, 2));
     }
 
+    /// mut-5's fix: an XFS whose stub would leave it one group, which
+    /// mkfs.xfs makes only under fstests' variables (a log under 64 MiB, as
+    /// above), keeps its whole size as two groups of half each instead.
+    /// Every other size is fitted as before.
+    #[test]
+    fn a_one_group_xfs_with_a_full_log_is_two_half_groups() {
+        let ag = 4 * GIB / 4096;
+        let root = 16 * G;
+        let total = 2048 + root + 34;
+        let src = |su: u64| {
+            D::gpt(total)
+                .part(
+                    1,
+                    2048,
+                    root,
+                    &xfs(4 * ag, ag)
+                        .replace(r#""log_blocks": 2560"#, r#""log_blocks": 16384"#)
+                        .replace(
+                            r#""features""#,
+                            &format!(r#""stripe_unit": {su}, "stripe_width": {}, "features""#, su * 2),
+                        ),
+                    "",
+                )
+                .mount("vda1", 16 * GIB, GIB)
+                .build()
+        };
+        let c = |out: &Value, k: &str| {
+            at(
+                out,
+                &["storage", "disks", "0", "partitions", "0", "content", k],
+            )
+        };
+        // One group and 40 MiB: short of the 16 MiB minimum plus the 64 MiB
+        // log, so that stub would go (mut-5's x5).
+        let (out, f) = fitted(&src(0), (total - (root - 4 * G - 40 * M)) * 512, 90);
+        let blocks = c(&out, "blocks");
+        assert!(blocks > ag && blocks < ag + 80 * M / 8, "{blocks}");
+        assert_eq!(
+            (c(&out, "ag_blocks"), c(&out, "ag_count")),
+            (blocks.div_ceil(2), 2)
+        );
+        assert!(
+            f.disks[0].notes.iter().any(|n| n.contains("allocation groups are made")),
+            "{:?}",
+            f.disks[0].notes
+        );
+        let cmd = crate::load::commands::mkfs_xfs("/dev/vdb1", out.at(&["storage", "disks", "0", "partitions", "0", "content"]).unwrap(), None).join(" ");
+        assert!(
+            cmd.starts_with("mkfs.xfs ")
+                && cmd.contains(&format!(
+                    "-d size={},agsize={}",
+                    blocks * 4096,
+                    blocks.div_ceil(2) * 4096
+                )),
+            "{cmd}"
+        );
+        // With a stripe unit, the group is a whole number of them.
+        let (out, _) = fitted(&src(64), (total - (root - 4 * G - 40 * M)) * 512, 90);
+        let (b, a) = (c(&out, "blocks"), c(&out, "ag_blocks"));
+        assert!(a % 64 == 0 && a >= b.div_ceil(2) && a < b, "{a} {b}");
+        assert_eq!(c(&out, "ag_count"), 2);
+        // Control (x5c): one group and 400 MiB is two groups of the source's
+        // size, as before.
+        let (out, f) = fitted(&src(0), (total - (root - 4 * G - 400 * M)) * 512, 90);
+        assert_eq!((c(&out, "ag_blocks"), c(&out, "ag_count")), (ag, 2));
+        assert!(!f.disks[0].notes.iter().any(|n| n.contains("allocation groups are made")));
+    }
+
     #[test]
     fn a_filesystem_smaller_than_its_partition_keeps_its_slack() {
         // An installer's XFS a GiB smaller than the partition it was made in.
@@ -4843,6 +5113,56 @@ mod tests {
             f.disks[0].notes
         );
         assert!(f.disks[0].stays.as_deref().is_some_and(|x| x.contains("keeps that size")));
+    }
+
+    /// Audit 2026-12-14 fit-2: a filesystem that did fill its device, but for
+    /// what its mkfs can't use, grows with it (layload.md: "one that filled its
+    /// container fills it again"): short of the partition's end by part of a
+    /// block (a cloud image's root after growpart), or by the last block group
+    /// mke2fs leaves out.  The block counts are mke2fs 1.47.2's own for those
+    /// sizes.
+    #[test]
+    #[ignore = "fit-2: --fit does not regrow a filesystem that filled its device to whole blocks"]
+    fn a_filesystem_that_filled_its_device_to_whole_blocks_grows() {
+        // A group of 32768 blocks of 4 KiB: more than that left over after
+        // a fill is a filesystem that didn't grow.
+        const GROUP: u64 = 128 << 20;
+        let mut wrong = vec![];
+        let e = |blocks: u64| ext4(blocks, Some(blocks / 2));
+        // (what, the partition's start and sectors, the filesystem, its blocks)
+        for (what, start, sectors, content, blocks) in [
+            ("ext4, aligned (control)", 227_328, 41_715_672, e(5_214_459), 5_214_459),
+            ("ext4, 3584 bytes short (growpart)", 227_328, 41_715_679, e(5_214_459), 5_214_459),
+            ("XFS, 3584 bytes short (growpart)", 227_328, 41_715_679, xfs(5_214_459, 1_303_615), 5_214_459),
+            ("ext4, 1 MiB short (8193 MiB)", 2048, 8193 * M, e(2_097_152), 2_097_152),
+        ] {
+            let total = start + sectors + 33;
+            let v = D::gpt(total)
+                .part(1, start, sectors, &content, "")
+                .mount("vda1", blocks * 4096, blocks * 2048)
+                .build();
+            let f = fit_by(&v, (total + 30 * G) * 512, By::Fill);
+            assert!(f.problems.is_empty(), "{what}: {:?}", f.problems);
+            let out = f.v.as_ref().unwrap();
+            let grown = geom(out)[0].2;
+            assert_eq!(grown, sectors + 30 * G, "{what}");
+            let got = at(out, &["storage", "disks", "0", "partitions", "0", "content", "blocks"]);
+            if grown * 512 - got * 4096 >= GROUP {
+                wrong.push(format!(
+                    "{what}: the partition grows to {grown} sectors, the filesystem stays at {got} blocks: {:?}",
+                    f.disks[0].notes
+                ));
+            }
+        }
+        // The same for fill-lv: a 10372 MiB LV holds a 10368 MiB ext4.
+        let fs = |bytes: u64| ext4(bytes / 4096 - 1024, Some(bytes / 8192));
+        let (d, n) = lv_disk(&fs, "root", "/", false, 2270);
+        assert_eq!(n * EXT, 10372 << 20);
+        let f = fit_by(&d.build(), LV_BIGGER, By::FillLv);
+        if !f.problems.is_empty() {
+            wrong.push(format!("fill-lv, 4 MiB short (10372 MiB LV): {:?}", f.problems));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -5195,6 +5515,9 @@ mod tests {
             f.disks[0].notes
         );
         assert!(f.disks[0].fits.is_empty());
+        // A shrink that changes the PV alone names the group too (load's
+        // seqno, `Mapping::fitted_vgs`).
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
     }
 
     #[test]
@@ -5204,6 +5527,7 @@ mod tests {
         let v = lvm_disk(0).build();
         let root = 5119 - 256;
         let (out, f) = fitted(&v, (LVM_TOTAL - G) * 512, 10);
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
         assert_eq!(
             vg_at(&out, &["physical_volumes", "0", "pe_count"]),
             5119 - 256
@@ -5402,6 +5726,15 @@ mod tests {
         assert!(g.mount_stays.as_deref().is_some_and(|x| x.contains("no logical volume changes")), "{g:?}");
         assert!(z.mount.is_some(), "the root LV's mount names it: {z:?}");
         assert!(z.to_json().at(&["grow", "mount_stays"]).and_then(Value::as_str).is_some());
+        // The group the fit changed, by name, for load's seqno
+        // (`Mapping::fitted_vgs`); a fit that leaves it alone names none.
+        let name = v
+            .at(&["storage", "lvm", "volume_groups", "0", "name"])
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        assert_eq!(f.vgs(&v), vec![name]);
+        assert!(Fit::default().vgs(&v).is_empty());
     }
 
     // ---- --fit SRC=fill-lv (holt-json.md's open question 37) ------------
@@ -5686,6 +6019,11 @@ mod tests {
         // The screen's "inside LUKS on vda1".
         let g = verdict(&v, "vda", "sdb", LV_BIGGER).grow.unwrap().lv.unwrap();
         assert!(g.possible && g.luks, "{g:?}");
+        // The group on the PV inside LUKS, by name; and by fill alone.
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
+        let f = fit_by(&v, LV_BIGGER, By::Fill);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        assert_eq!(f.vgs(&v), vec!["vg0".to_string()]);
     }
 
     /// A linear root beside a thin pool: the root takes the new extents,
@@ -6555,5 +6893,505 @@ mod tests {
         assert_eq!(used_beyond_mounts(&v, "vbd0s1"), Some(4_000_009));
         assert_eq!(used_beyond_mounts(&v, "vbd0s10"), Some(5_000_000));
         assert_eq!(used_beyond_mounts(&v, "vbd0s2"), None);
+    }
+
+    // ---- Mutation audit 2026-12-14 -------------------------------------
+
+    /// V with the first FROM in its compact JSON replaced by TO.
+    fn edited(v: &Value, from: &str, to: &str) -> Value {
+        let text = v.compact();
+        assert!(text.contains(from), "{from} not in {text}");
+        crate::json::parse(&text.replacen(from, to, 1)).unwrap()
+    }
+
+    /// A moving partition whose boot code load puts back byte for byte is
+    /// refused, as one with an ESP image is.
+    #[test]
+    fn a_moving_partition_with_held_boot_code_is_refused() {
+        let root = 20 * G;
+        let total = 2048 + root + 2 * M + 34;
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, 16 * GIB), "")
+            .part(2, 2048 + root, 2 * M, &swap(), r#""boot_code": {"image_b64": "AAA="}"#)
+            .mount("vda1", 20 * GIB, GIB)
+            .build();
+        assert!(
+            refused(&v, (total - M) * 512, 50)
+                .is("moves_bytes")
+                .contains("vda2 would have to move")
+        );
+    }
+
+    /// Every partition a fit writes ends inside the new table's usable
+    /// sectors, at each target size around a whole MiB, on GPT and MBR,
+    /// whether its last partition runs to the source's end or short of it.
+    #[test]
+    fn no_partition_ends_past_the_new_tables_end() {
+        let root = 20 * G;
+        for gpt in [true, false] {
+            // The GPT's last usable sector is 34 from the end, counting from 0.
+            let tail = if gpt { 33 } else { 0 };
+            let total = 2048 + root + tail;
+            let d = if gpt { D::gpt(total) } else { D::mbr(total) };
+            let v = d
+                .part(1, 2048, root, &ext4_on(root, 16 * GIB), "")
+                .mount("vda1", 20 * GIB, GIB)
+                .build();
+            for less in (0..4).chain(M - 2..M + 3).chain(2 * M - 2..2 * M + 3) {
+                let new_total = total - less;
+                let f = fit(&v, &one_target(new_total * 512), 50);
+                assert!(f.problems.is_empty(), "gpt {gpt}, {less} less: {:?}", f.problems);
+                let out = f.v.as_ref().unwrap_or(&v);
+                let (_, start, sectors) = geom(out)[0];
+                assert!(
+                    start + sectors <= new_total - tail,
+                    "gpt {gpt}, {less} less: ends before sector {}, the table's end is {}",
+                    start + sectors,
+                    new_total - tail
+                );
+            }
+        }
+    }
+
+    /// An MBR growth stops where the entry of a partition that moves does,
+    /// not just the largest's own.
+    #[test]
+    fn mbr_growth_keeps_a_moved_partition_in_reach() {
+        let root = 3_774_873_600;
+        let after = 2 * G;
+        let total = 2048 + root + after;
+        let v = D::mbr(total)
+            .part(1, 2048, root, &ext4_on(root, 512 * GIB), "")
+            .part(2, 2048 + root, after, &swap(), "")
+            .mount("vda1", root * 512, 256 * GIB)
+            .build();
+        let (out, _) = fitted(&v, 4 << 40, 50);
+        let (_, start, sectors) = geom(&out)[1];
+        assert!(
+            start + sectors - 1 <= MBR_LAST,
+            "vda2 ends at {}, past what an MBR entry reaches",
+            start + sectors - 1
+        );
+        assert!(geom(&out)[0].2 > root, "the largest still grows");
+    }
+
+    /// A partition that moves has every form of its start and end moved with
+    /// it (boot stages read `start_bytes`).
+    #[test]
+    fn a_moved_partitions_bytes_and_end_follow_its_start() {
+        let root = 20 * G;
+        let total = 2048 + root + 2 * G + 34;
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, 16 * GIB), "")
+            .part(2, 2048 + root, 2 * G, &swap(), "")
+            .mount("vda1", 20 * GIB, GIB)
+            .build();
+        for size in [(total - G) * 512, (total + G) * 512] {
+            let (out, _) = fitted(&v, size, 50);
+            for i in ["0", "1"] {
+                let n = |k: &str| at(&out, &["storage", "disks", "0", "partitions", i, k]);
+                let start = n("start_lba");
+                assert_eq!(n("start_bytes"), start * 512, "partition {i}");
+                assert_eq!(n("end_lba"), start + n("sectors") - 1, "partition {i}");
+                assert_eq!(n("size_bytes"), n("sectors") * 512, "partition {i}");
+            }
+        }
+    }
+
+    /// The GPT's tail is as long as the source's entry table, so a longer
+    /// one than the usual 128 entries still has its room at the new end.
+    #[test]
+    fn a_long_gpt_entry_table_keeps_its_room_at_the_end() {
+        let root = 20 * G;
+        // 256 entries of 128 bytes: 64 sectors, and the header's two.
+        let total = 2048 + root + 66;
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, 16 * GIB), "")
+            .mount("vda1", 20 * GIB, GIB)
+            .build();
+        let v = edited(&v, r#""entry_count":128"#, r#""entry_count":256"#);
+        let new_total = total - G;
+        let (out, _) = fitted(&v, new_total * 512, 50);
+        let last = at(
+            &out,
+            &["storage", "disks", "0", "partition_table", "last_usable_lba"],
+        );
+        assert_eq!(last, new_total - 66);
+        let (_, start, sectors) = geom(&out)[0];
+        assert!(start + sectors - 1 <= last);
+    }
+
+    /// Only the protective entry reaches the new end: a hybrid MBR's other
+    /// entries keep the source's figures.
+    #[test]
+    fn a_hybrid_mbrs_other_entries_are_left_alone() {
+        let (total, d) = one_root(16 * GIB);
+        let other = r#"{"number":2,"start_lba":2048,"sectors":4096,"size_bytes":2097152,"type":"0x0c","bootable":true}"#;
+        let v = edited(
+            &d.build(),
+            r#""type":"0xee","bootable":false}"#,
+            &format!(r#""type":"0xee","bootable":false}},{other}"#),
+        );
+        let (out, _) = fitted(&v, (total - G) * 512, 10);
+        let entry = |x: &Value, i: &str| {
+            x.at(&["storage", "disks", "0", "partition_table", "protective_mbr", "entries", i])
+                .map(Value::compact)
+        };
+        assert_eq!(entry(&out, "1"), entry(&v, "1"));
+        assert_ne!(entry(&out, "0"), entry(&v, "0"));
+    }
+
+    /// A hybrid MBR's entries follow the partitions they name (audit
+    /// fit-1): the largest's its new length, a moved one's its new start,
+    /// their CHS bytes left for load to compute; an 0xEE entry that didn't
+    /// reach the source's end stays as it was; one over bytes the fit moves
+    /// that names no partition exactly refuses the fit.
+    #[test]
+    fn a_hybrid_mbrs_entries_follow_their_partitions() {
+        let root = 20 * G;
+        let total = 2048 + root + 2 * M + 34;
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, 16 * GIB), "")
+            .part(2, 2048 + root, 2 * M, &swap(), "")
+            .mount("vda1", 20 * GIB, GIB)
+            .build();
+        let entry = |n: u32, start: u64, sectors: u64, ty: &str| {
+            format!(
+                r#"{{"number":{n},"start_lba":{start},"sectors":{sectors},"start_bytes":{},"size_bytes":{},"type":"{ty}","bootable":false,"chs_start":"aabbcc","chs_end":"ddeeff"}}"#,
+                start * 512,
+                sectors * 512
+            )
+        };
+        let hybrid = |entries: &[String]| {
+            let mut x = edited(
+                &v,
+                &format!(r#""sectors":{},"size_bytes":{},"type":"0xee","bootable":false}}"#, total - 1, (total - 1) * 512),
+                &format!(r#""sectors":2047,"size_bytes":{},"type":"0xee","bootable":false}},{}"#, 2047 * 512, entries.join(",")),
+            );
+            x = edited(&x, r#""hybrid":false"#, r#""hybrid":true"#);
+            x
+        };
+        let v1 = hybrid(&[entry(2, 2048, root, "0x83"), entry(3, 2048 + root, 2 * M, "0x82")]);
+        let (out, _) = fitted(&v1, (total - M) * 512, 10);
+        let e = |x: &Value, i: &str, k: &str| {
+            x.at(&["storage", "disks", "0", "partition_table", "protective_mbr", "entries", i, k])
+                .map(Value::compact)
+                .unwrap_or_default()
+        };
+        // The 0xEE entry covered sectors 1-2047 only: it still does.
+        assert_eq!(e(&out, "0", "sectors"), (2047u64).to_string());
+        assert_eq!(e(&out, "1", "start_lba"), (2048u64).to_string());
+        assert_eq!(e(&out, "1", "sectors"), (root - M).to_string());
+        // Both ends past CHS's reach before and after: the source's bytes.
+        assert_eq!(e(&out, "1", "chs_start"), "\"aabbcc\"");
+        assert_eq!(e(&out, "1", "chs_end"), "\"ddeeff\"");
+        assert_eq!(e(&out, "2", "start_lba"), (2048 + root - M).to_string());
+        assert_eq!(e(&out, "2", "start_bytes"), ((2048 + root - M) * 512).to_string());
+        assert_eq!(e(&out, "2", "sectors"), (2 * M).to_string());
+        assert_eq!(e(&out, "2", "chs_start"), "\"aabbcc\"");
+        assert_eq!(geom(&out)[1].1, 2048 + root - M);
+        // An entry over half of the moved swap partition can't follow it.
+        let v2 = hybrid(&[entry(2, 2048 + root, M, "0x82")]);
+        assert!(
+            refused(&v2, (total - M) * 512, 10)
+                .is("other")
+                .contains("lists sectors 41945088+2048 (type 0x82): the fit would move or cut what they hold")
+        );
+        // Nor one past the largest's new end, inside it.
+        let v3 = hybrid(&[entry(2, 2048 + root - M, M, "0x0c")]);
+        assert!(refused(&v3, (total - M) * 512, 10).is("other").contains("can't follow"));
+        // One wholly before it stays.
+        let v4 = hybrid(&[entry(2, 2048, M, "0x0c")]);
+        let (out, _) = fitted(&v4, (total - M) * 512, 10);
+        assert_eq!(e(&out, "1", "chs_end"), "\"ddeeff\"");
+        assert_eq!(e(&out, "1", "sectors"), (M).to_string());
+
+        // Within CHS's reach, a sector that moves gets its CHS computed
+        // again (load's writetable::pmbr_area): null here.
+        let small = 2 * G;
+        let st = 2048 + small + 2 * M + 34;
+        let w = D::gpt(st)
+            .part(1, 2048, small, &ext4_on(small, GIB), "")
+            .part(2, 2048 + small, 2 * M, &swap(), "")
+            .mount("vda1", 2 * GIB, GIB / 2)
+            .build();
+        let ee = |x: &Value, start: u64, n: u64, more: &[String]| {
+            let mut x = edited(
+                x,
+                &format!(r#""start_lba":1,"sectors":{},"size_bytes":{},"type":"0xee","bootable":false}}"#, st - 1, (st - 1) * 512),
+                &format!(r#""start_lba":{start},"sectors":{n},"size_bytes":{},"type":"0xee","bootable":false,"chs_start":"aabbcc","chs_end":"ddeeff"}}{}"#, n * 512, more.iter().map(|m| format!(",{m}")).collect::<String>()),
+            );
+            x = edited(&x, r#""hybrid":false"#, r#""hybrid":true"#);
+            x
+        };
+        let w1 = ee(&w, 1, 2047, &[entry(2, 2048, small, "0x83"), entry(3, 2048 + small, 2 * M, "0x82")]);
+        let (out, _) = fitted(&w1, (st - M) * 512, 10);
+        assert_eq!(e(&out, "1", "sectors"), (small - M).to_string());
+        assert_eq!(e(&out, "1", "chs_start"), "\"aabbcc\"");
+        assert_eq!(e(&out, "1", "chs_end"), "null");
+        assert_eq!(e(&out, "2", "chs_start"), "null");
+        assert_eq!(e(&out, "2", "chs_end"), "null");
+        // The 0xEE entry after the largest, to the disk's end (gdisk's
+        // biggest gap): it moves with what follows the largest and reaches
+        // the new end, so it neither overlaps the largest's entry nor
+        // passes the disk.
+        let w2 = ee(&w, 2048 + small, st - 2048 - small, &[entry(2, 2048, small, "0x07")]);
+        for (size, to) in [(st - M, 2048 + small - M), (st + 4 * M, 2048 + small + 4 * M)] {
+            let (out, _) = fitted(&w2, size * 512, 100);
+            assert_eq!(e(&out, "0", "start_lba"), to.to_string(), "{size}");
+            assert_eq!(e(&out, "0", "sectors"), (size - to).to_string(), "{size}");
+            assert_eq!(e(&out, "0", "chs_start"), "null");
+            assert_eq!(e(&out, "1", "sectors"), (to - 2048).to_string(), "{size}");
+        }
+        // One that ends where the largest does (the gap before a hybrid
+        // entry after it) ends where the largest now does.
+        let w3 = ee(&w, 1, 2048 + small - 1, &[entry(2, 2048 + small, 2 * M, "0x82")]);
+        let (out, _) = fitted(&w3, (st - M) * 512, 10);
+        assert_eq!(e(&out, "0", "start_lba"), "1");
+        assert_eq!(e(&out, "0", "sectors"), (2048 + small - M - 1).to_string());
+        assert_eq!(e(&out, "0", "chs_start"), "\"aabbcc\"");
+        assert_eq!(e(&out, "0", "chs_end"), "null");
+        assert_eq!(e(&out, "1", "start_lba"), (2048 + small - M).to_string());
+        let (out, _) = fitted(&w3, (st + 4 * M) * 512, 100);
+        assert_eq!(e(&out, "0", "sectors"), (2048 + small + 4 * M - 1).to_string());
+        assert_eq!(e(&out, "1", "start_lba"), (2048 + small + 4 * M).to_string());
+        // One that ends in the bytes the fit cuts can't follow.
+        let w5 = ee(&w, 1, 2048 + small - M / 2, &[entry(2, 2048 + small, 2 * M, "0x82")]);
+        assert!(refused(&w5, (st - M) * 512, 10).is("other").contains("the entry can't follow"));
+        // A lone 0xEE entry short of the end (a plain protective MBR) is
+        // stretched to the new end, as before.
+        let w4 = edited(
+            &w,
+            &format!(r#""sectors":{},"size_bytes":{},"type":"0xee""#, st - 1, (st - 1) * 512),
+            &format!(r#""sectors":{},"size_bytes":{},"type":"0xee""#, st - 40, (st - 40) * 512),
+        );
+        let (out, _) = fitted(&w4, (st - M) * 512, 10);
+        assert_eq!(e(&out, "0", "sectors"), (st - M - 1).to_string());
+    }
+
+    /// A kept LUKS2 header (`--luks-header`'s) records its segment's size:
+    /// only a `dynamic` one opens on a device of another size.
+    #[test]
+    fn a_kept_luks_header_with_a_fixed_segment_is_refused() {
+        let root = 20 * G;
+        let total = 2048 + root + 34;
+        let off = 16 * MIB;
+        let inner = root * 512 - off;
+        let disk = D::gpt(total)
+            .part(1, 2048, root, &luks(off), "")
+            .dm(crypt_dm("dm-0", "vda1", inner, &ext4(inner / 4096, Some(inner / 8192))))
+            .mount("dm-0", inner, 4 * GIB)
+            .build();
+        let kept = edited(
+            &disk,
+            r#""mounts":"#,
+            r#""luks_headers":[{"device":"vda1","file":"vda1.luks"}],"mounts":"#,
+        );
+        let sized = |v: &Value, size: &str| {
+            edited(v, r#""sector_size":512}}"#, &format!(r#""sector_size":512,"size":"{size}"}}}}"#))
+        };
+        for size in [(total - G) * 512, (total + G) * 512] {
+            let fixed = sized(&kept, &inner.to_string());
+            assert!(
+                refused(&fixed, size, 50)
+                    .is("kept_luks_header")
+                    .contains("fixed segment size")
+            );
+            let (out, _) = fitted(&sized(&kept, "dynamic"), size, 50);
+            assert_ne!(geom(&out), geom(&disk));
+        }
+    }
+
+    /// A shrunk ext must keep 5% more inodes than it has in use, not merely
+    /// enough for them.
+    #[test]
+    fn a_shrunk_ext_keeps_inodes_to_spare() {
+        let blocks = 3_538_432;
+        let root = blocks * 8;
+        let total = 2048 + root + 34;
+        // 108 groups' 3466368 inodes, 3.3 M in use: the 105 groups' 3370080
+        // hold them, with less than 5% over.
+        let ext = ext4_full(blocks, 2_000_000)
+            .replace(r#""free_inodes": 3426368"#, r#""free_inodes": 166368"#);
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext, "")
+            .mount("vda1", blocks * 4096, 6 * GIB)
+            .build();
+        let e = refused(&v, (total - 464_835_584 / 512) * 512, 9).is("inodes");
+        assert!(e.contains("3300000 inodes in use"), "{e}");
+    }
+
+    /// A shrinking linear LV of two segments gives up its last logical
+    /// extents: the second segment goes, empty ones aren't left in the group,
+    /// and the first is trimmed from its end.
+    #[test]
+    fn a_shrunk_lv_loses_its_last_segment_first() {
+        let part = 20 * G;
+        // root: 4000 extents, then 100 more past swap; 763 free at the end.
+        // A shrink of 4 GiB (1024 extents) takes those and 261 of root's.
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, part, &pv(), "")
+            .vg(vg(
+                "vda1",
+                part * 512,
+                5119,
+                &[("root", 4100, vec![0]), ("swap_1", 256, vec![4000])],
+            ))
+            .dm(lv_dm("dm-0", "root", "vda1", 4100 * EXT, &ext4_of(4100 * EXT)))
+            .dm(lv_dm("dm-1", "swap_1", "vda1", 256 * EXT, &swap()))
+            .mount("dm-0", 4100 * EXT, 2 * GIB)
+            .build();
+        let v = edited(
+            &v,
+            r#""segments":[{"start_extent":0,"extent_count":4100,"type":"striped","stripe_count":1,"stripes":["pv0",0]}]"#,
+            r#""segments":[{"start_extent":0,"extent_count":4000,"type":"striped","stripe_count":1,"stripes":["pv0",0]},{"start_extent":4000,"extent_count":100,"type":"striped","stripe_count":1,"stripes":["pv0",4256]}]"#,
+        );
+        let (out, f) = fitted(&v, (LVM_TOTAL - 4 * G) * 512, 50);
+        assert_eq!(vg_at(&out, &["physical_volumes", "0", "pe_count"]), 5119 - 1024);
+        // 763 free, so root gives up 261: its 100 and 161 of the first.
+        assert_eq!(
+            out.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes", "0", "segments"])
+                .map(Value::compact),
+            Some(
+                r#"[{"start_extent":0,"extent_count":3839,"type":"striped","stripe_count":1,"stripes":["pv0",0]}]"#
+                    .to_string()
+            ),
+            "{:?}",
+            f.disks[0].notes
+        );
+        assert_eq!(vg_at(&out, &["logical_volumes", "0", "size_bytes"]), 3839 * EXT);
+        assert_eq!(at(&out, &["storage", "dm_devices", "0", "size_bytes"]), 3839 * EXT);
+    }
+
+    /// A resized ext keeps the share of its blocks reserved, not the count
+    /// (load sets it with tune2fs -r, which refuses more than half).
+    #[test]
+    fn a_resized_ext_keeps_its_reserved_share() {
+        let blocks = 3_538_432;
+        let root = blocks * 8;
+        let total = 2048 + root + 34;
+        let v = D::gpt(total)
+            .part(1, 2048, root, &ext4_full(blocks, 2_000_000), "")
+            .mount("vda1", blocks * 4096, 2 * GIB)
+            .build();
+        for size in [(total - 8 * G) * 512, (total + 8 * G) * 512] {
+            let f = fit_by(&v, size, By::Fill);
+            assert!(f.problems.is_empty(), "{:?}", f.problems);
+            let c = ["storage", "disks", "0", "partitions", "0", "content"];
+            let c = f.v.as_ref().unwrap().at(&c).unwrap();
+            let (got, n) = (at(c, &["reserved_blocks"]), at(c, &["blocks"]));
+            assert_ne!(n, blocks);
+            // 176921 of 3538432: 5%, as resize2fs rounds it.
+            assert!(
+                got.abs_diff(n * 176_921 / blocks) <= 1,
+                "{got} of {n} blocks reserved"
+            );
+        }
+    }
+
+    /// A table with a partition more than the fit wrote is someone's own
+    /// (`wrote`), even though every partition of the fit's is in it.
+    #[test]
+    fn a_fitted_table_with_a_partition_added_is_not_recognised() {
+        let (total, d) = one_root(16 * GIB);
+        let v = d.build();
+        let size = (total + 30 * G) * 512;
+        let f = fit_by(&v, size, By::Fill);
+        let mut have: Vec<(u32, u64, u64)> = geom(f.v.as_ref().unwrap())
+            .into_iter()
+            .map(|(n, s, l)| (n as u32, s, l))
+            .collect();
+        let t = one_target(size).remove(0);
+        assert!(wrote(&v, &t, &have).is_some());
+        have.push((2, total + 30 * G, G));
+        assert_eq!(wrote(&v, &t, &have), None);
+    }
+
+    /// Audit mut-4: thin volumes and their pool hold no extents of their
+    /// own.  A volume group with them that shrinks by less than its free
+    /// extents resizes no volume, so nothing on a thin one is refitted or
+    /// refused.  The pool has its `-pool` device-mapper layer, as an active
+    /// one does.
+    #[test]
+    #[ignore = "mut-4: --fit counts thin volumes in a shrinking group"]
+    fn a_shrinking_group_leaves_thin_volumes_alone() {
+        let g = vg(
+            "vda1",
+            20 * G * 512,
+            5119,
+            &[("pool_tdata", 4000, vec![0]), ("pool_tmeta", 16, vec![4000])],
+        );
+        let thin = format!(
+            r#", {{"name": "pool", "id": "bkoLVM-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 4000, "type": "thin-pool", "pool": "pool_tdata", "metadata": "pool_tmeta"}}], "data_used_bytes": 0}},
+                {{"name": "root", "id": "bkoLVM-0000-0000-0000-0000-0000-00000a", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 2000, "type": "thin", "thin_pool": "pool"}}]}}]}}"#,
+            4000 * EXT,
+            2000 * EXT
+        );
+        let vgj = format!("{}{thin}", g.strip_suffix("]}").unwrap());
+        let bytes = 2000 * EXT;
+        let mut wrong = Vec::new();
+        for (what, content) in [
+            ("ext4", ext4(bytes / 4096, Some(bytes / 8192))),
+            ("btrfs", btrfs(bytes)),
+        ] {
+            let v = D::gpt(LVM_TOTAL)
+                .part(1, 2048, 20 * G, &pv(), "")
+                .vg(vgj.clone())
+                .dm(lv_dm("dm-0", "root", "vda1", bytes, &content))
+                .dm(lv_dm("dm-1", "pool", "vda1", 4000 * EXT, "null"))
+                .mount_on("dm-0", "/", bytes, GIB)
+                .build();
+            let f = fit(&v, &one_target((LVM_TOTAL - G) * 512), 50);
+            if !f.problems.is_empty() {
+                let p: Vec<String> = f.problems.iter().map(|p| p.text.clone()).collect();
+                wrong.push(format!("{what}: refused: {p:?}"));
+            } else if let Some(x) = f.disks[0].stays.as_deref().filter(|x| x.contains("0 B")) {
+                wrong.push(format!("{what}: {x}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Audit mut-5: an XFS shrunk to within a stub of one allocation group
+    /// is left with that group alone, and mkfs.xfs refuses it ("Filesystem
+    /// must have at least 2 superblocks for redundancy!", 6.13.0, -N) once
+    /// the partition stage has wiped the disk, unless it runs under the
+    /// test variables, which load adds only for a small filesystem or log.
+    #[test]
+    fn a_shrunk_xfs_is_one_mkfs_xfs_makes() {
+        let ag = 4 * GIB / 4096;
+        let root = 16 * G;
+        let total = 2048 + root + 34;
+        let content = xfs(4 * ag, ag).replace(r#""log_blocks": 2560"#, r#""log_blocks": 16384"#);
+        let v = D::gpt(total)
+            .part(1, 2048, root, &content, "")
+            .mount("vda1", 16 * GIB, GIB)
+            .build();
+        // The whole disk loses all but one group and 8 MiB of the next.
+        let left = 4 * G + 8 * M;
+        let f = fit_by(&v, (total - (root - left)) * 512, By::Pct(90));
+        let Some(out) = f.v else {
+            return; // refused before anything is written
+        };
+        let c = out
+            .at(&["storage", "disks", "0", "partitions", "0", "content"])
+            .unwrap();
+        let cmd = crate::load::commands::mkfs_xfs("/dev/vdb1", c, None);
+        if cmd[0] == "env" {
+            return;
+        }
+        let data = cmd.iter().position(|a| a == "-d").map(|i| cmd[i + 1].clone());
+        let data = data.expect("-d");
+        let n = |k: &str| {
+            data.split(',')
+                .find_map(|x| x.strip_prefix(k))
+                .map(|x| x.parse::<u64>().unwrap())
+        };
+        let groups = n("agcount=").unwrap_or_else(|| {
+            n("size=").unwrap().div_ceil(n("agsize=").unwrap())
+        });
+        assert!(groups >= 2, "one allocation group: {}", cmd.join(" "));
     }
 }

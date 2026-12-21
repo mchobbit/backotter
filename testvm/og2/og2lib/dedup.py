@@ -7,7 +7,7 @@ Against the store (findings.py state(), with known.tsv):
   known          a known.tsv or store "known" SIG: counted, not reported
   fork-reported  a fork SIG written up already: counted, replayed, not re-filed
   fixed-seen     a fixed SIG again: its minimized case is replayed on the head (`og2 replay`,
-                 OG2-11), and resolve_fixed() records the answer: fails -> regressed; passes ->
+                 rm.fixed_seen()), and resolve_fixed() records the answer: fails -> regressed; passes ->
                  a new SIG (SIG.2)
 A plant job's finding is left out (it goes to the prove store, OG2-3), and so is a raw finding
 whose signature can't be made (a harness problem: listed, never a SIG).

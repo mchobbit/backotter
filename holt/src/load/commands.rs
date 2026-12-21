@@ -9,6 +9,7 @@
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
 use super::layout::{Disk, Layout, Part, TableKind};
+use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
@@ -56,12 +57,30 @@ const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 /// os-release says debian, so EFI/MX can be such a "debian"'s own.
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
 
-/// A closer for a device just let go of (an LV, a LUKS mapping, an md
-/// array): udev probes a device when the last writer closes it, and while
-/// its worker has it open the device can't be stopped.  So udev is waited
-/// for first, and the command is tried up to five times, a second apart.
-fn settled(argv: &[&str]) -> Cmd {
+/// A closer's script, for a device just let go of (an LV, a LUKS mapping,
+/// an md array, a pool): udev probes a device when the last writer closes
+/// it, and while its worker has it open the device can't be stopped.  So
+/// udev is waited for first, and ARGV is tried up to five times, a second
+/// apart.
+fn settled_loop(argv: &[&str]) -> String {
     let cmd = argv
+        .iter()
+        .map(|a| shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "i=0; until udevadm settle; {cmd}; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
+    )
+}
+
+/// A closer of close's (`settled_loop`) that asks first whether what it
+/// closes is there: CHECK fails once it's gone (closed by an earlier close, or
+/// never made or opened: assemble or format stopped or failed first), and
+/// then it ends 0 and says GONE.  So close can run again, and after an
+/// early failure (audit r2rerun-1, open-findings-A 2).  What's there and
+/// won't close (busy) still fails it, after the same tries.
+fn settled_unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
+    let check = check
         .iter()
         .map(|a| shell_quote(a))
         .collect::<Vec<_>>()
@@ -70,9 +89,114 @@ fn settled(argv: &[&str]) -> Cmd {
         "sh",
         "-c",
         &format!(
-            "i=0; until udevadm settle; {cmd}; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
+            "{check} >/dev/null 2>&1 || {{ echo {}; exit 0; }}; {}",
+            shell_quote(gone),
+            settled_loop(argv)
         ),
     ])
+}
+
+/// spl's hostid (OpenZFS on Linux), which a pool takes when it is created
+/// or imported: `spa_add` keeps `zone_get_hostid()` in the pool, and every
+/// label it writes after carries it, its export's too.
+const SPL_HOSTID: &str = "/sys/module/spl/parameters/spl_hostid";
+
+/// The lock the loads in one kernel take turns at spl's hostid under
+/// (`under_hostid`): two at once would each keep the other's value.
+const SPL_HOSTID_LOCK: &str = "/run/bko-holt-spl-hostid.lock";
+
+/// A `sh -c` script that runs CMD (shell words: the `zpool create` or
+/// `zpool import`) with spl's hostid set to HOSTID, PRE (more settings)
+/// after that and POST (theirs put back) after CMD: the restored pool's
+/// labels then carry the source's hostid, not this system's (F6, the user's
+/// decision of 2026-12-16).  Where it can't be set, a warning, and the pool
+/// takes this system's, as before.  The script exits with CMD's status.
+///
+/// - The value before is put back however the shell ends: by CMD's end, or
+///   by SIGHUP, SIGINT or SIGTERM (load passes its own SIGTERM and SIGHUP to
+///   the shell alone, `exec::wait_passing_term`; a Ctrl-C reaches its whole
+///   process group).  A trapped signal is taken when CMD has ended; the
+///   shell then exits 128 + its number.  The put-back runs once (it clears
+///   the traps first and ignores the signals while it runs), and a failed
+///   write of it is a warning.
+/// - One load at a time, between saving the value and putting it back:
+///   `flock` on `SPL_HOSTID_LOCK` (the stick's util-linux has it; without
+///   it, or without a /run to hold the lock, none), CMD not holding it.
+/// - spl loaded first (`modprobe zfs`, as zpool would load it): before it is,
+///   there is no spl_hostid to read or set, and the first pool made would
+///   carry this system's hostid with a warning.
+pub(crate) fn under_hostid(hostid: u64, pre: &[String], cmd: &str, post: &[String]) -> String {
+    hostid_script(SPL_HOSTID, SPL_HOSTID_LOCK, hostid, pre, cmd, post)
+}
+
+/// `under_hostid` with the parameter file PARAM and the lock LOCK (a test's).
+fn hostid_script(
+    param: &str,
+    lock: &str,
+    hostid: u64,
+    pre: &[String],
+    cmd: &str,
+    post: &[String],
+) -> String {
+    let (p, l) = (shell_quote(param), shell_quote(lock));
+    let mut back = format!(
+        "[ -z \"$ho\" ] || {{ echo \"$ho\" > {p}; }} 2>/dev/null || echo \"warning: spl_hostid can not be put back to $ho, so a pool made or imported here before a reboot carries the source hostid 0x{hostid:08x}\" >&2"
+    );
+    for c in post {
+        back = format!("{back}; {c}");
+    }
+    let mut s = format!(
+        "ho=; pb() {{ trap \"\" HUP INT TERM; trap - EXIT; {back}; }}; trap pb EXIT; trap \"pb; exit 129\" HUP; trap \"pb; exit 130\" INT; trap \"pb; exit 143\" TERM; \
+         if command -v flock >/dev/null 2>&1 && (exec 9>>{l}) 2>/dev/null; then exec 9>>{l}; flock 9; fi; \
+         [ -e {p} ] || modprobe -q zfs 2>/dev/null; \
+         ho=$(cat {p} 2>/dev/null) && {{ echo {hostid} > {p}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}; "
+    );
+    for c in pre {
+        s = format!("{s}{c}; ");
+    }
+    format!("{s}{cmd} 9>&-; s=$?; pb; exit $s")
+}
+
+/// What a pool made or imported under the source's HOSTID is, in a plan's
+/// words.
+pub(crate) fn hostid_words(hostid: u64) -> String {
+    format!("under the source's hostid 0x{hostid:08x} (its pool label's), so that the labels carry it, as the source's did, not this system's")
+}
+
+/// A step of close's after its closers that asks first whether what it
+/// sets is there: CHECK fails when it isn't (never made, assemble or the
+/// restore stopped or failed first; or its group closed by an earlier
+/// close), and then it says GONE and ends 0.  Else ARGV runs once, and its
+/// failure is close's, as before (audit review I-1, I-2: LA2's guard for
+/// md-lbs and for the LVs' flags).
+pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
+    let q = |v: &[&str]| v.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "{} >/dev/null 2>&1 || {{ echo {}; exit 0; }}; {}",
+            q(check),
+            shell_quote(gone),
+            q(argv)
+        ),
+    ])
+}
+
+/// Close's `lvchange --devices DEVICES ... VG/LV` (C: an LV's
+/// ACTIVATION_SKIP or read-only flag, set back at close), run only when
+/// `lvs` finds VG/LV (`unless_gone`): close run again after its group was
+/// closed, or after a stop or failure before the LV was made, ends 0.
+pub(crate) fn lv_flag_closer(c: Cmd, devices: &str) -> Cmd {
+    let full = c.argv.last().cloned().unwrap_or_default();
+    let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+    let mut g = unless_gone(
+        &lvm_argv("lvs", devices, &[&full]),
+        &format!("{full}: not found, no flag to set"),
+        &argv,
+    );
+    g.why = c.why;
+    g
 }
 
 /// A wait for a zvol's /dev/zvol/NAME, which udev's 60-zvol.rules links
@@ -351,6 +475,49 @@ pub(crate) fn luks_key_test(key: &str, u: &str, opens: &str, not: &str) -> Strin
     )
 }
 
+/// `luks_key_test` asking keyslot SLOT alone (crypttab's `key-slot=`):
+/// cryptsetup exits 1 ("No usable keyslot is available") when that keyslot
+/// is empty and 2 when it holds another key, and either runs NOT: a key
+/// that opens only another keyslot still gets one in SLOT.
+pub(crate) fn luks_key_test_slot(key: &str, slot: u64, u: &str, opens: &str, not: &str) -> String {
+    format!(
+        "cryptsetup open --test-passphrase --key-slot={slot} --key-file={key} {u} 2>/dev/null; s=$?; case $s in 0) {opens} ;; 1|2) {not} ;; *) echo \"cryptsetup open --test-passphrase --key-slot={slot} on {}: exit $s\" >&2; exit $s ;; esac",
+        u.replace(['"', '\\', '`', '$', '\''], "")
+    )
+}
+
+/// crypttab's `key-slot=N` (or Debian's spelling, `keyslot=N`) in the line
+/// E: cryptsetup then tries keyslot N alone at boot, so the key crypttab
+/// opens the container with must be made in that keyslot (crypto-5).
+/// Ok(None) when E has none; Err(N) when N isn't a keyslot a LUKS VERSION
+/// header has (8 in LUKS1, 32 in LUKS2), which load leaves as it was.
+pub(crate) fn crypttab_key_slot(e: &Value, version: &str) -> Result<Option<u64>, String> {
+    let opts: Vec<&str> = match e.get("options") {
+        Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Str(o)) => o.split(',').collect(),
+        _ => Vec::new(),
+    };
+    let Some(v) = opts.iter().find_map(|o| {
+        o.trim()
+            .split_once('=')
+            .filter(|(n, _)| matches!(*n, "key-slot" | "keyslot"))
+            .map(|(_, v)| v)
+    }) else {
+        return Ok(None);
+    };
+    let max = if version == "1" { 8 } else { 32 };
+    match v.parse::<u64>() {
+        Ok(n) if n < max => Ok(Some(n)),
+        _ => Err(v.to_string()),
+    }
+}
+
+/// The keyslots other than PINNED, lowest first: where the keys go that
+/// aren't the one crypttab's `key-slot=` names.
+fn other_keyslots(pinned: u64) -> impl Iterator<Item = u64> {
+    (0..).filter(move |&s| s != pinned)
+}
+
 /// What load does with the key file mkinitcpio's encrypt hook opens a
 /// container with (`Builder::encrypt_hook_key`).
 pub(crate) enum HookKey {
@@ -513,6 +680,27 @@ pub struct Built {
     /// The containers assemble clears before it writes their kept headers
     /// back (load/keptwipe.rs).
     pub kept: Vec<super::keptwipe::KeptWipe>,
+    /// Source devices of a ZFS pool's replacing or spare vdev that aren't
+    /// made as they were (`one_of`): a replace's old device (nothing made),
+    /// a spare that was in use (a spare again).  Close's check of the
+    /// labels doesn't look for the pool's GUID on them.
+    pub zfs_set_aside: Vec<String>,
+    /// The devices among those of an exported pool that has an imported
+    /// pool's name but another GUID (an earlier install's rpool, or a
+    /// real pool of that name): nothing restores it.  The plan refuses
+    /// where a target this run wipes holds its label right now
+    /// (load/unbacked.rs `stale_pool_problems`, audit list A entry 6).
+    pub zfs_stale: Vec<super::unbacked::StalePool>,
+    /// Source devices of md arrays' members the kernel had marked faulty
+    /// and out of the array: left out of the create (`md`), so nothing is
+    /// made on them.  Close's md-lbs and its check of the signatures skip
+    /// them (audit cmds-1).
+    pub md_left_out: Vec<String>,
+    /// The filesystems (source names) format makes anew that were mounted
+    /// nowhere when the dump was made, so that no backup has their files
+    /// (load/unbacked.rs `unbacked_note`).  The plan checks whether a
+    /// target holds one as the dump found it (`only_copy_problems`).
+    pub unbacked: Vec<String>,
 }
 
 impl Built {
@@ -752,7 +940,11 @@ impl Names<'_> {
 /// top level, mounted nowhere and in no backup path (shared.rs), so the
 /// backup has none of it.  Its NAME (Timeshift's date), or None.  Made, it
 /// would be an empty restore point: restoring it would empty `/`.
-fn timeshift_snapshot<'a>(path: &'a str, mounts: &[crate::load::shared::Mount]) -> Option<&'a str> {
+fn timeshift_snapshot<'a>(
+    path: &'a str,
+    mounts: &[crate::load::shared::Mount],
+    others: &[String],
+) -> Option<&'a str> {
     let (name, sub) = path
         .strip_prefix("timeshift-btrfs/snapshots/")?
         .split_once('/')?;
@@ -760,7 +952,7 @@ fn timeshift_snapshot<'a>(path: &'a str, mounts: &[crate::load::shared::Mount]) 
         return None;
     }
     let mounted = mounts.iter().any(|m| m.subvol == path);
-    (!mounted && crate::load::shared::backup_path(mounts, path).is_none()).then_some(name)
+    (!mounted && crate::load::shared::backup_path(mounts, others, path).is_none()).then_some(name)
 }
 
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
@@ -797,6 +989,12 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unlisted_btrfs_ways: vec![],
         unlisted_globs: vec![],
         grub_efi_written: None,
+        zfs_set_aside: vec![],
+        zfs_stale: vec![],
+        md_left_out: vec![],
+        unbacked: vec![],
+        noauto_btrfs: BTreeMap::new(),
+        left_empty_paths: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -824,6 +1022,10 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.thin_problems();
     b.rawpart_problems();
     b.dmcrypt_problems();
+    if b.fam.is_none() {
+        b.resume_offset_note();
+        b.partition_grub_note();
+    }
     // --reformat's findings (reformat.rs), carried in the edited layout
     // with their codes.
     for p in layout
@@ -858,6 +1060,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
             .push("--no-inactive-bes is for an illumos layout's boot environments; this layout isn't illumos'".into());
     }
     b.steamos_unrecognised();
+    b.other_disk_problems();
     let partition = b.partition();
     let assemble = b.assemble();
     b.unrecognised_problems();
@@ -899,6 +1102,10 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         keys: b.key_asks,
         open: b.openers,
         kept: b.kept,
+        zfs_set_aside: b.zfs_set_aside,
+        zfs_stale: b.zfs_stale,
+        md_left_out: b.md_left_out,
+        unbacked: b.unbacked,
     }
 }
 
@@ -962,6 +1169,23 @@ pub(crate) struct Builder<'a> {
     /// `--bootloader-id`; whether shim goes there with GRUB).  For
     /// `efi_entries`' entries of a lost disk's ESP (`lost_esp_entry`).
     pub(crate) grub_efi_written: Option<(String, String, bool)>,
+    /// Built's `zfs_set_aside`.
+    pub(crate) zfs_set_aside: Vec<String>,
+    /// Built's `zfs_stale`.
+    pub(crate) zfs_stale: Vec<super::unbacked::StalePool>,
+    /// Built's `md_left_out`.
+    pub(crate) md_left_out: Vec<String>,
+    /// Built's `unbacked`.
+    pub(crate) unbacked: Vec<String>,
+    /// btrfs subvolumes on a noauto fstab line the source hadn't mounted,
+    /// by that line's mount point: the subvolume and where the backup has
+    /// its files, through another mount of the same btrfs (`btrfs_plans`,
+    /// for load/unlisted.rs's note).
+    pub(crate) noauto_btrfs: BTreeMap<String, (String, String)>,
+    /// The fstab mount points (as in the restored system) on an NTFS or
+    /// exFAT the format stage leaves empty, not mounted: the restore leaves
+    /// out what the backup has under them (`left_empty_globs`).
+    pub(crate) left_empty_paths: Vec<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -1063,6 +1287,7 @@ impl Builder<'_> {
             &mut words,
             &mut leaves,
             &mut probs,
+            &mut vec![],
         );
         let mut out: Vec<String> = Vec::new();
         for l in leaves {
@@ -1586,12 +1811,21 @@ pub(crate) const DRACUT_ONE_IMAGE_TAB: &str = dracut_one_image!(tab, "", "");
 /// exit 129, 130 and 143, as dash runs no EXIT trap on a fatal signal).
 /// The cleanup ignores those three from its start, so that one arriving
 /// while it runs can't cut it short.
-pub(crate) const DRACUT_REBUILD_RESUME: &str = "c=/etc/dracut.conf.d/zz-bko-holt-resume.conf; a=; w=; g=; \
-u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\"; }; \
+///
+/// A SIGKILL (bko-holt's, `TERM_GRACE` after a stop) or a power cut runs no
+/// trap (audit mut-7): so dracut.conf.d's mtime is kept in a file there,
+/// `.bko-holt-resume` (dracut reads only `*.conf`), made before the drop-in
+/// (in /tmp, then renamed in) and removed after it.  While it is there the
+/// drop-in is this script's: a run again removes it first, keeps the mtime
+/// the first run kept, and makes the drop-in again only if it is wanted.
+pub(crate) const DRACUT_REBUILD_RESUME: &str = "c=/etc/dracut.conf.d/zz-bko-holt-resume.conf; k=${c%/*}/.bko-holt-resume; a=; w=; g=; \
+u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" && mv -f \"$k\" \"$w\" && touch -r \"$w\" \"${c%/*}\"; }; \
 trap 'u; [ -z \"$w\" ] || rm -f \"$w\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; \
+if [ -e \"$k\" ]; then w=$(mktemp) && g=1 && rm -f \"$c\" || exit; fi; \
 for i in /boot/initramfs-*.img; do case $i in *-fallback.img) continue ;; esac; \
 if lsinitrd \"$i\" 2>/dev/null | sed -n '/^dracut modules:$/,/^=/p' | grep -qx resume; then a=1; fi; done; \
-if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && g=1 && printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
+if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then if [ -z \"$g\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && mv -f \"$w\" \"$k\" && w=$(mktemp) && g=1 || exit; fi; \
+printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
 u || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
 /// KaOS (docs/design/kaos.md): the images Limine's two entries boot,
@@ -1671,11 +1905,85 @@ pub(crate) const KAOS_DRACUT: &str = concat!(
 /// as the restored tree is the source's (in t2h-20261118T2305-edbb,
 /// mint22's and pop24's conf.d mtime differed).  A RESUME in the
 /// environment wouldn't do: what the image gets is conf.d's files.
-pub(crate) const UPDATE_INITRAMFS_RESUME: &str = "c=/etc/initramfs-tools/conf.d/zz-resume-auto; r=; w=; \
+///
+/// A stop while update-initramfs runs (no trap here) or a power cut leaves
+/// that file (audit mut-6): so conf.d's mtime is kept in a file there,
+/// `.bko-holt-resume` (conf.d/* skips it, so it is neither read nor copied
+/// into an image), made before the conf (in /tmp, then renamed in) and
+/// removed after it.  While it is there the conf is this script's: a run
+/// again removes it first, keeps the mtime the first run kept, and writes
+/// the conf again from a restored image's as a first run does.
+pub(crate) const UPDATE_INITRAMFS_RESUME: &str = "c=/etc/initramfs-tools/conf.d/zz-resume-auto; k=${c%/*}/.bko-holt-resume; r=; w=; g=; \
+if [ -e \"$k\" ]; then rm -f \"$c\" || exit; g=1; fi; \
 if [ ! -e \"$c\" ] && command -v unmkinitramfs >/dev/null; then for i in /boot/initrd.img-*; do [ -f \"$i\" ] || continue; d=$(mktemp -d) || exit; \
 unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto\" \"$d/main/conf/conf.d/zz-resume-auto\" 2>/dev/null | sed -n 's/^RESUME=//p' | head -n 1); rm -rf \"$d\"; [ -z \"$r\" ] || break; done; fi; \
-[ -z \"$r\" ] || { w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && printf 'RESUME=%s\\n' \"$r\" > \"$c\"; } || exit; update-initramfs -u -k all; s=$?; \
-[ -z \"$w\" ] || { rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
+[ -z \"$r\" ] || { { [ -n \"$g\" ] || { w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && mv -f \"$w\" \"$k\" && g=1; }; } && printf 'RESUME=%s\\n' \"$r\" > \"$c\"; } || exit; update-initramfs -u -k all; s=$?; \
+[ -z \"$g\" ] || { rm -f \"$c\" && w=$(mktemp) && mv -f \"$k\" \"$w\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
+
+/// initramfs-tools' update-initramfs, with the LUKS swaps a restored image
+/// unlocked kept in the image it remakes: `sh -c CRYPT_SWAPS_VIEW sh T
+/// NAME... -- COMMAND...` runs COMMAND (the chroot's update-initramfs, or
+/// `UPDATE_INITRAMFS_RESUME`'s script) with the target's /proc/swaps showing
+/// those of NAME's mappings whose line the restored images'
+/// cryptroot/crypttab has.
+///
+/// cryptsetup-initramfs's cryptroot hook writes cryptroot/crypttab: the
+/// lines for / and /usr's devices, crypttab's `initramfs` ones, and the
+/// resume device's (its `get_resume_devno`).  That last one is RESUME when
+/// it is set (conf.d, `UPDATE_INITRAMFS_RESUME`'s zz-resume-auto), else
+/// /proc/swaps' biggest /dev entry: on the source, update-initramfs ran with
+/// the encrypted swap on (Calamares's installs do; so does a running
+/// system), so the image unlocks it; in the chroot no swap is on, the line
+/// is gone, and the restored system never opens its swap (Linux Lite 8.2
+/// on g3, 2026-12-19: swap.target failed, verify's "the same swap is in
+/// use" with it).  So for each NAME (load: a LUKS container in crypttab
+/// that holds a swap) whose line a restored /boot/initrd.img-* has
+/// (unmkinitramfs, in the chroot), its open mapping (`/dev/dm-N`, opened by
+/// assemble and still open: its key isn't needed) goes in a file of the
+/// rescue system's that is bound over T/proc/swaps while COMMAND runs,
+/// its line as the kernel's swap_show writes it: the path padded with
+/// spaces to column 40 (at least one), then `partition` and tabs.  The
+/// hook reads the device with `grep ^/dev/ /proc/swaps | sort -rnk3 |
+/// head -n 1 | cut -d " " -f 1` (initramfs-tools' resume hook too), so a
+/// tab right after the path would give it the whole line, no device.
+/// Nothing is turned on or written on the target, and the hook sees what
+/// it saw at the source's build: the mapping by its /dev path.  T/proc is
+/// an rbind made rslave, so the rescue's own /proc/swaps is untouched.  No
+/// such line (or no unmkinitramfs): COMMAND as it is, no mount.  The view
+/// and the file go on every exit, a signal's too (an EXIT trap; HUP, INT
+/// and TERM exit 129, 130 and 143, ignored while the bind is made and
+/// while it is taken away, and caught again for the check after); a view
+/// not taken away fails the step.  unmkinitramfs unpacks into the
+/// target's /tmp (the rescue's /run may be too small for an image's
+/// firmware); its dir goes on the chroot shell's every exit, and
+/// T/tmp's atime and mtime, kept in a rescue-side file first, are put
+/// back on every exit (not put back: the step fails).  After a COMMAND
+/// that succeeded, a remade image set without a NAME's line is a
+/// `warning:` (the restored system wouldn't unlock it, but boots).
+pub(crate) const CRYPT_SWAPS_VIEW: &str = concat!(
+    "set -f; t=$1; shift; n=; while [ $# -gt 0 ] && [ \"$1\" != -- ]; do n=\"$n $1\"; shift; done; [ $# -gt 1 ] || exit 2; shift; ",
+    "v=$t/proc/swaps; f=; g=; k=; m=; h=; ",
+    "a() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }; ",
+    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; umount \"$v\" || { echo \"$v: the view of the swaps not taken away\" >&2; return 1; }; }; ",
+    "b() { [ -z \"$h\" ] || { h=; touch -r \"$m\" \"$t/tmp\" || { echo \"$t/tmp: its times not put back\" >&2; return 1; }; }; [ -z \"$m\" ] || rm -f \"$m\"; m=; }; ",
+    "trap 'u; rm -f \"$f\"; b' EXIT; a; ",
+    "if [ -d \"$t/tmp\" ] && [ ! -L \"$t/tmp\" ]; then m=$(mktemp) && touch -r \"$t/tmp\" \"$m\" && h=1 || exit; fi; ",
+    "r() { chroot \"$t\" sh -c 'command -v unmkinitramfs >/dev/null || exit 0; d=; c() { [ -z \"$d\" ] || rm -rf \"$d\"; }; trap c EXIT; trap \"exit 1\" HUP INT TERM; ",
+    "for i in /boot/initrd.img-*; do [ -f \"$i\" ] || continue; d=$(mktemp -d) || exit; ",
+    "unmkinitramfs \"$i\" \"$d\" 2>/dev/null; cat \"$d/cryptroot/crypttab\" \"$d/main/cryptroot/crypttab\" 2>/dev/null; rm -rf \"$d\"; d=; done' | awk '$1 !~ /^#/ { print $1 }'; }; ",
+    "o=$(r); for x in $n; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || continue; ",
+    "if d=$(readlink -f \"/dev/mapper/$x\") && z=$(blockdev --getsize64 \"$d\"); then ",
+    "if [ -z \"$f\" ]; then f=$(mktemp) && printf 'Filename\\t\\t\\t\\tType\\t\\tSize\\t\\tUsed\\t\\tPriority\\n' > \"$f\" || exit; fi; ",
+    "z=$((z / 1024)); { printf '%-39s partition\\t%s\\t' \"$d\" \"$z\"; [ \"$z\" -ge 10000000 ] || printf '\\t'; printf '0\\t\\t-2\\n'; } >> \"$f\" || exit; k=\"$k $x\"; ",
+    "echo \"$x: a restored initramfs unlocks it (its cryptroot/crypttab has its line): the chroot's /proc/swaps shows $d while the initramfs is remade\"; ",
+    "else echo \"warning: $x: a restored initramfs unlocks it, but /dev/mapper/$x isn't open: the remade one won't\" >&2; fi; done; ",
+    "if [ -n \"$f\" ]; then [ -f \"$v\" ] || { echo \"$v: not there (the target's /proc isn't mounted)\" >&2; exit 1; }; ",
+    "trap '' HUP INT TERM; mount --bind \"$f\" \"$v\" && g=1 || exit; a; fi; ",
+    "\"$@\"; s=$?; u || { [ \"$s\" -ne 0 ] || s=1; }; a; ",
+    "if [ \"$s\" -eq 0 ] && [ -n \"$k\" ]; then o=$(r); for x in $k; do printf '%s\\n' \"$o\" | grep -qxF -e \"$x\" || ",
+    "echo \"warning: $x: no remade initramfs's cryptroot/crypttab has its line, which the restored one had: the restored system won't unlock it at boot\" >&2; done; fi; ",
+    "b || { [ \"$s\" -ne 0 ] || s=1; }; exit \"$s\""
+);
 
 /// BIOS grub-install onto a disk that may end in a NILFS2 partition: `sh -c
 /// GRUB_BIOS_NILFS2 sh DISK COMMAND...` runs COMMAND with the disk's last
@@ -2034,7 +2342,12 @@ impl Builder<'_> {
                 })
                 .and_then(Value::as_bool)
                 == Some(true);
-            if pmbr_active {
+            // A hybrid MBR (or an 0xEE entry in another slot): the source's
+            // four entries over sfdisk's (load/biosboot.rs), its active flags
+            // with them.
+            if let Some(c) = self.hybrid_mbr(&src, &dev) {
+                out.push(c);
+            } else if pmbr_active {
                 out.push(Cmd::new(&["sh", "-c", &format!("printf '\\200' | dd of={qdev} bs=1 seek=446 count=1 conv=notrunc status=none")]).why("the protective MBR's entry active, as the source's"));
             }
             // A protective MBR with a disk signature (KIWI's images, MicroOS's:
@@ -2102,26 +2415,47 @@ pub fn md_layout_name(level: &str, n: u64) -> Option<String> {
     }
 }
 
-/// The devices a pool's vdev tree names, and its `zpool create` vdev words.
+/// The devices a pool's vdev tree names, and its vdev words: the first
+/// run for `zpool create`, each later one for a `zpool add` after it.  A
+/// single disk that follows a mirror or raidz (`zpool add -f` onto such a
+/// pool) starts a new run: zpool reads a bare path after `mirror a b` as a
+/// third member of that mirror (audit cmds-2), so the source's vdevs, in
+/// its order, need the add.
 fn vdev_words(
     names: &Names<'_>,
     tree: &Value,
     class: &str,
-    words: &mut Vec<String>,
+    runs: &mut Vec<Vec<String>>,
     leaves: &mut Vec<String>,
     problems: &mut Vec<String>,
+    aside: &mut Vec<Aside>,
 ) {
     let Some(kids) = tree.as_object() else { return };
+    if runs.is_empty() {
+        runs.push(Vec::new());
+    }
     let mut first = true;
+    let mut after_group = false;
     for (name, v) in kids {
         let ty = v.get("vdev_type").and_then(Value::as_str).unwrap_or("disk");
         if first && !class.is_empty() {
-            words.push(class.to_string());
+            runs.last_mut().unwrap().push(class.to_string());
         }
         first = false;
+        if after_group && matches!(ty, "disk" | "file" | "replacing" | "spare") {
+            runs.push(if class.is_empty() {
+                Vec::new()
+            } else {
+                vec![class.to_string()]
+            });
+            after_group = false;
+        }
+        let words = runs.last_mut().unwrap();
         match ty {
             "disk" | "file" => leaf(names, v, name, words, leaves, problems),
-            "mirror" | "raidz" | "replacing" | "spare" => {
+            "replacing" | "spare" => one_of(names, v, name, ty, words, leaves, problems, aside),
+            "mirror" | "raidz" => {
+                after_group = true;
                 let word = name.split('-').next().unwrap_or(ty);
                 words.push(if word == "raidz" {
                     "raidz1".to_string()
@@ -2134,7 +2468,12 @@ fn vdev_words(
                     .into_iter()
                     .flatten()
                 {
-                    leaf(names, c, cn, words, leaves, problems);
+                    match c.get("vdev_type").and_then(Value::as_str) {
+                        Some(cty @ ("replacing" | "spare")) => {
+                            one_of(names, c, cn, cty, words, leaves, problems, aside);
+                        }
+                        _ => leaf(names, c, cn, words, leaves, problems),
+                    }
                 }
             }
             other => problems.push(format!(
@@ -2142,6 +2481,120 @@ fn vdev_words(
             )),
         }
     }
+}
+
+/// A replacing-N or spare-N vdev, of a pool dumped during `zpool replace`
+/// or with a hot spare in use (audit lead-2): `zpool create` takes neither
+/// word, so it is made as the one device the pool has once that is over.
+pub(crate) struct Aside {
+    /// The vdev's name (replacing-0) and kind (replacing, spare).
+    pub vdev: String,
+    pub kind: String,
+    /// The source device made in its place, and the others (source names).
+    pub kept: Option<String>,
+    pub left: Vec<String>,
+    /// Of a spare in use whose original device was gone when the dump was
+    /// made (audit lead-2's usual case): that device's path.  The spare is
+    /// made in its place, and taken out of the pool's spares.
+    pub gone: Option<String>,
+}
+
+/// Whether vdev V (`zpool status -j`) was gone when the dump was made: its
+/// `not_present`, or a path the layout doesn't know on a vdev that wasn't
+/// open.  Its path is the one it had; another device may have that name now.
+fn vdev_gone(names: &Names<'_>, v: &Value, name: &str) -> bool {
+    let flag = v.get("not_present").is_some_and(|x| {
+        x.as_u64().is_some_and(|n| n != 0)
+            || x.as_bool() == Some(true)
+            || x.as_str().is_some_and(|t| t != "0" && !t.is_empty())
+    });
+    let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
+    // `zpool status`'s text names a missing device by its GUID
+    // (`parse_zpool_status_text`), with no state.
+    let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
+    flag || (names.src_of_path(path).is_none()
+        && (guid_only
+            || matches!(
+                v.get("state").and_then(Value::as_str),
+                Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED")
+            )))
+}
+
+/// The device of replacing or spare vdev V (named NAME, of kind TY) that
+/// is made (`Aside`): of a replace, the new device (the last that the
+/// layout knows), as the pool is once its resilver is done; of a spare in
+/// use, the device it stands in for (the first), the spare staying the
+/// pool's spare (its `spares` list has it).  When the device a spare
+/// stands in for was gone (`vdev_gone`), the spare is made in its place,
+/// as `zpool detach` of the gone device leaves the pool.  A gone device is
+/// never made, nor set aside: its old name may be another device's now.
+#[allow(clippy::too_many_arguments)]
+fn one_of(
+    names: &Names<'_>,
+    v: &Value,
+    name: &str,
+    ty: &str,
+    words: &mut Vec<String>,
+    leaves: &mut Vec<String>,
+    problems: &mut Vec<String>,
+    aside: &mut Vec<Aside>,
+) {
+    let kids: Vec<(&String, &Value)> = v
+        .get("vdevs")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(n, c)| (n, c))
+        .collect();
+    let src = |(n, c): &(&String, &Value)| {
+        names.src_of_path(c.get("path").and_then(Value::as_str).unwrap_or(n))
+    };
+    let gone = |(n, c): &(&String, &Value)| vdev_gone(names, c, n);
+    let usable = |k: &(&String, &Value)| !gone(k) && src(k).is_some();
+    let mut instead = None;
+    let pick = if ty == "replacing" {
+        kids.iter()
+            .rposition(usable)
+            .unwrap_or(kids.len().saturating_sub(1))
+    } else {
+        match kids.first() {
+            Some(k0) if gone(k0) => match kids.iter().skip(1).position(usable) {
+                Some(i) => {
+                    instead = Some(
+                        k0.1.get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or(k0.0)
+                            .to_string(),
+                    );
+                    i + 1
+                }
+                None => 0,
+            },
+            _ => 0,
+        }
+    };
+    let Some((kn, k)) = kids.get(pick) else {
+        problems.push(format!("ZFS vdev {name} has no devices in the dump"));
+        return;
+    };
+    leaf(names, k, kn, words, leaves, problems);
+    let kept = src(&kids[pick]);
+    let mut left: Vec<String> = Vec::new();
+    for (i, k) in kids.iter().enumerate() {
+        if i == pick || gone(k) {
+            continue;
+        }
+        if let Some(d) = src(k).filter(|d| Some(d) != kept.as_ref() && !left.contains(d)) {
+            left.push(d);
+        }
+    }
+    aside.push(Aside {
+        vdev: name.to_string(),
+        kind: ty.to_string(),
+        kept,
+        left,
+        gone: instead,
+    });
 }
 
 fn leaf(
@@ -2190,6 +2643,31 @@ fn legacy_pool_version(p: &Value) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
     (n != 5000).then_some(n)
 }
+/// A pool GUID as the dump has it (a string, or a number in older dumps),
+/// as decimal text; None when it is missing, empty or `-`.
+fn guid_text(g: Option<&Value>) -> Option<String> {
+    let g = g?;
+    g.as_str()
+        .map(str::to_string)
+        .or_else(|| g.as_u64().map(|n| n.to_string()))
+        .filter(|t| !t.is_empty() && t != "-")
+}
+
+/// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
+fn imported_guid(p: &Value) -> Option<String> {
+    guid_text(p.at(&["properties", "guid"]))
+}
+
+/// Whether label record L (`pools_from_labels`) is a hot spare's or a cache
+/// device's: OpenZFS's `vdev_aux_label_generate` gives them no pool name
+/// or GUID, only their own, and the state spare (3) or l2cache (4).  They
+/// are a pool's `spares` and `l2cache` vdevs, not a pool (audit zfs-6).
+fn aux_label(l: &Value) -> bool {
+    s(l, "name").is_none_or(|n| n.is_empty())
+        && guid_text(l.get("pool_guid")).is_none()
+        && matches!(l.get("state").and_then(Value::as_u64), Some(3 | 4))
+}
+
 /// Dataset properties `zfs create -o` can't take.
 const DS_PROPS_SKIP: [&str; 7] = [
     "pbkdf2salt",
@@ -2656,7 +3134,58 @@ fn tags_of(v: &Value) -> Option<Value> {
 /// vgcfgrestore puts them back.  Err when the group's, a PV's or an LV's name
 /// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
 /// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
+/// At the dump's seqno; load writes `vg_metadata_at` (`restore_seqno`).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
+    vg_metadata_at(vg, num(vg, "seqno").unwrap_or(1))
+}
+
+/// The seqno of the metadata file vgcfgrestore reads, so that the group
+/// comes out at the source's own SOURCE after vgcfgrestore and the WRITES
+/// metadata changes that follow it: each commits once more (vgcfgrestore
+/// writes the file's seqno + 1, an lvchange of a flag + 1; LVM 2.03.31).
+/// Not one more: the restored root's /etc/lvm/backup/VG is the source's, at
+/// SOURCE, and the first LVM command on the restored system that sees the
+/// group at another seqno (its boot's `vgchange -aay --autoactivation
+/// event`, even a `vgs`) archives that file and the group into
+/// /etc/lvm/archive, which it makes, and writes the backup anew (LVM's
+/// check_current_backup; BackShot1, Xubuntu 26.04 on x13).  0 at the least.
+pub(crate) fn restore_seqno(source: Option<u64>, writes: u64) -> u64 {
+    source.unwrap_or(1).saturating_sub(1 + writes)
+}
+
+/// Close's check that volume group NAME (its PVs DEVICES) ends at the
+/// source's seqno WANT, the last of its metadata commits done: a warning
+/// (on the terminal too: `warns`) where it doesn't, or where vgs fails,
+/// never a failure.  The commits `restore_seqno` counts are lvm2 2.03.31's;
+/// the rescue system's LVM may commit otherwise, and a resumed load's open
+/// and close run the lvchanges again, which it doesn't count.
+pub(crate) fn seqno_check(name: &str, devices: &str, want: u64) -> Cmd {
+    let vgs = lvm_argv("vgs", devices, &["--noheadings", "-o", "vg_seqno", name])
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let failed = shell_quote(&format!(
+        "warning: volume group {name}: vgs failed, so its seqno isn't checked against the source's {want}"
+    ));
+    let differs = shell_quote(&format!(
+        "warning: volume group {name} is at seqno %s, not the source's {want} (a resumed load's open and close add to it, or this LVM commits otherwise than bko-holt counts): the restored /etc/lvm/backup/{name} is at {want}, so the restored system's first LVM command writes that file anew and archives it in /etc/lvm/archive\\n"
+    ));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "n=$({vgs}) || {{ echo {failed} >&2; exit 0; }}; n=$(echo $n); [ \"$n\" = {want} ] || printf {differs} \"$n\" >&2; true"
+        ),
+    ])
+    .warns()
+    .why(format!(
+        "volume group {name}: at the source's seqno {want}, as its restored /etc/lvm/backup has it"
+    ))
+}
+
+/// `vg_metadata` with SEQNO for the group's seqno.
+pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
     use crate::json::Obj;
     let lvm_name = |what: &str, n: String| {
         if crate::sys::safe_lvm_name(&n) {
@@ -2768,7 +3297,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
     }
     let body = Obj::new()
         .set("id", vg.get("id").cloned().unwrap_or(Value::Null))
-        .set("seqno", num(vg, "seqno").unwrap_or(1))
+        .set("seqno", seqno)
         .set("format", s(vg, "format").unwrap_or("lvm2".into()))
         .set(
             "status",
@@ -2959,7 +3488,7 @@ impl Builder<'_> {
     /// that a passphrase or key file opens: LUKS1's active ones, LUKS2's
     /// that no token holds (systemd-tpm2's, -fido2's, -recovery's are
     /// another key).  None when the dump doesn't say.
-    fn source_open_keyslots(&self, name: &str) -> Option<u64> {
+    pub(crate) fn source_open_keyslots(&self, name: &str) -> Option<u64> {
         let c = self.layout.slaves(name).first().and_then(|u| self.layout.content(u))?;
         if s(c, "version").as_deref() == Some("1") {
             return num(c, "keyslots_active");
@@ -3176,11 +3705,66 @@ impl Builder<'_> {
             if self.pool_in_raw_volumes(p) {
                 continue;
             }
-            if !pools
-                .iter()
-                .any(|q| s(q, "name").as_deref() == Some(n.as_str()))
-            {
-                self.problems.push(format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded"));
+            if aux_label(p) {
+                self.aux_note(p, &pools);
+                continue;
+            }
+            // By GUID where both have one: a stale exported pool of the
+            // same name (an earlier install's rpool) isn't the imported one
+            // (audit zfs-3).
+            let g = guid_text(p.get("pool_guid"));
+            let is = |q: &Value| match (&g, imported_guid(q)) {
+                (Some(g), Some(qg)) => *g == qg,
+                _ => s(q, "name").as_deref() == Some(n.as_str()),
+            };
+            if !pools.iter().any(is) {
+                let t = format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded");
+                let Some(q) = pools
+                    .iter()
+                    .find(|q| s(q, "name").as_deref() == Some(n.as_str()))
+                else {
+                    self.problems.push(t);
+                    continue;
+                };
+                // Another pool of an imported pool's name (an earlier
+                // install's rpool): the imported one is made from its own
+                // labels (`pool_labels`, by GUID), and this one isn't made,
+                // as before the GUIDs were compared; said loudly.  Its
+                // devices are left as the partition stage makes them, and
+                // status's close check doesn't look for its label there
+                // (`Built::zfs_set_aside`).
+                let on: Vec<String> = p
+                    .get("member_devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                for d in &on {
+                    let stale = self.layout.content(d).is_some_and(|c| {
+                        s(c, "type").as_deref() == Some("zfs_member")
+                            && guid_text(c.get("uuid")).is_some_and(|u| Some(&u) == g.as_ref())
+                    });
+                    if stale && !self.zfs_set_aside.contains(d) {
+                        self.zfs_set_aside.push(d.clone());
+                    }
+                    if stale && !self.zfs_stale.iter().any(|z| z.dev == *d) {
+                        self.zfs_stale.push(super::unbacked::StalePool {
+                            dev: d.clone(),
+                            pool: n.clone(),
+                            guid: g.clone().unwrap_or_default(),
+                            live_guid: imported_guid(q).unwrap_or_default(),
+                        });
+                    }
+                }
+                self.notes.push(format!(
+                    "WARNING: {t}: it isn't the imported {n} (GUID {}) but another pool of that name (GUID {}, on {}), an earlier install's, say: nothing restores it, and nothing is made on {}; if it holds data, import it (under another name) and dump and back up again; else clear its labels (`zpool labelclear`), or dump again with --exclude-disk naming its disks",
+                    imported_guid(q).unwrap_or_default(),
+                    g.clone().unwrap_or_default(),
+                    if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
+                    if on.is_empty() { "its disks".to_string() } else { on.join(", ") }
+                ));
             }
         }
         for p in pools {
@@ -3198,6 +3782,7 @@ impl Builder<'_> {
                 &mut words,
                 &mut leaves,
                 &mut probs,
+                &mut vec![],
             );
             let outs = self
                 .zvols_of(&s(&p, "name").unwrap_or_default())
@@ -3224,10 +3809,7 @@ impl Builder<'_> {
         let mut out = self.geli_assemble(&mut have);
         // So too OpenBSD's softraid volumes, on their DUIDs.
         out.extend(self.softraid_assemble());
-        while let Some(i) = left
-            .iter()
-            .position(|(_, ins, _)| ins.iter().all(|x| have.contains(x)))
-        {
+        while let Some(i) = self.next_ready(&left, &have) {
             let (item, ins, outs) = left.remove(i);
             let mut on = OnMark::at(out.len());
             ins.iter().for_each(|x| on.add(self.disks_under(x)));
@@ -3273,14 +3855,191 @@ impl Builder<'_> {
         out
     }
 
+    /// The next item assemble makes: the first whose devices all exist.
+    /// But a ZFS pool whose own dataset `zpool create` mounts waits for
+    /// each pool still to be made whose mountpoint lies above that
+    /// dataset's (audit b4, zfs-pool-name-order): the mount leaves its
+    /// directory in the target after the unmount, and `zpool create`
+    /// refuses a mountpoint that "exists and is not empty", canmount=off
+    /// or not (Debian's rpool at /, made after a data pool `dpool`).  When
+    /// every ready item waits so (the other pool sits on this one), the
+    /// first goes, as before.
+    fn next_ready(&self, left: &[Planned], have: &[String]) -> Option<usize> {
+        let ready: Vec<usize> = (0..left.len())
+            .filter(|&i| left[i].1.iter().all(|x| have.contains(x)))
+            .collect();
+        let pool_dir = |item: &Item, mounted: bool| -> Option<String> {
+            let Item::Pool(v) = item else { return None };
+            let ds = self.dataset(&s(v, "name")?)?;
+            let mp = s(&ds, "mountpoint").filter(|m| m.starts_with('/'))?;
+            if mounted && s(&ds, "canmount").as_deref() == Some("off") {
+                return None;
+            }
+            Some(mp.trim_end_matches('/').to_string())
+        };
+        let waits = |i: usize| {
+            let Some(mine) = pool_dir(&left[i].0, true) else {
+                return false;
+            };
+            left.iter().enumerate().any(|(j, (other, _, _))| {
+                j != i
+                    && pool_dir(other, false).is_some_and(|above| {
+                        mine != above && mine.starts_with(&format!("{above}/"))
+                    })
+            })
+        };
+        ready
+            .iter()
+            .copied()
+            .find(|&i| !waits(i))
+            .or_else(|| ready.first().copied())
+    }
+
+    /// An md array's own partitions (a table on md0, md0p1 ...): nothing
+    /// here makes them (`probe-2`), so the array comes back without them.
+    /// One that the boot waits for (an fstab line without nofail or
+    /// noauto), a crypttab line or a stack on it needs is a problem: its
+    /// files would land on the filesystem above and the boot would stop.
+    /// One that only nofail or noauto fstab lines, a mount or the backup
+    /// name is a WARNING note: the restored system boots as it did before
+    /// this was checked, with those files in the filesystem above.  The
+    /// dump reads no systemd .mount units, so one of those is not told
+    /// apart from a mount by hand: its restored unit waits for the device
+    /// at boot (90 s), and one local-fs.target requires stops the boot, as
+    /// on origin/main; the WARNING says so (audit b5
+    /// mount-unit-warning-wording).  One that only swap or nothing uses is
+    /// a note.
+    fn md_partitions(&mut self, v: &Value, name: &str) {
+        let parts: Vec<(String, String)> = v
+            .get("partitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let n = s(p, "name")?;
+                let ty = p
+                    .at(&["content", "type"])
+                    .and_then(Value::as_str)
+                    .unwrap_or("nothing recognised")
+                    .to_string();
+                Some((n, ty))
+            })
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let l = self.layout;
+        let named = |list: &str, key: &str, dev: &str, skip_swap: bool| {
+            l.arr(&["storage", list]).iter().any(|e| {
+                e.get(key).and_then(Value::as_str) == Some(dev)
+                    && !(skip_swap && s(e, "type").as_deref() == Some("swap"))
+            })
+        };
+        let under = |dev: &str| {
+            l.arr(&["storage", "dm_devices"]).iter().any(|d| {
+                d.get("slaves")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(dev)))
+                    && s(d, "name").is_none_or(|n| l.random_key_crypt(&n).is_none())
+            }) || l.arr(&["storage", "md_arrays"]).iter().any(|a| {
+                a.at(&["md", "members"])
+                    .and_then(Value::as_array)
+                    .is_some_and(|m| m.iter().any(|x| s(x, "device").as_deref() == Some(dev)))
+            }) || l
+                .arr(&["storage", "lvm", "volume_groups"])
+                .iter()
+                .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
+                .flatten()
+                .any(|p| s(p, "device").as_deref() == Some(dev))
+        };
+        // An fstab line the restored system's boot waits for (not swap; no
+        // nofail, noauto or automount).
+        let waited = |dev: &str| {
+            l.arr(&["storage", "fstab"]).iter().any(|e| {
+                s(e, "resolves_to").as_deref() == Some(dev)
+                    && s(e, "type").as_deref() != Some("swap")
+                    && !s(e, "options").unwrap_or_default().split(',').any(|o| {
+                        matches!(o, "nofail" | "noauto" | "x-systemd.automount")
+                    })
+            })
+        };
+        let mut used = Vec::new();
+        let mut soft = Vec::new();
+        let mut rest = Vec::new();
+        for (p, ty) in &parts {
+            let at: Vec<String> = l
+                .arr(&["storage", "fstab"])
+                .iter()
+                .filter(|e| s(e, "resolves_to").as_deref() == Some(p.as_str()))
+                .filter_map(|e| s(e, "file"))
+                .filter(|f| f.starts_with('/'))
+                .collect();
+            let what = if at.is_empty() {
+                format!("{p} ({ty})")
+            } else {
+                format!("{p} ({ty}, {})", at.join(", "))
+            };
+            if waited(p)
+                || l.arr(&["storage", "crypttab"]).iter().any(|e| {
+                    // Swap or /tmp crypttab makes afresh at each boot.
+                    s(e, "resolves_to").as_deref() == Some(p.as_str())
+                        && !e.get("options").and_then(Value::as_array).is_some_and(|o| {
+                            o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp")))
+                        })
+                })
+                || under(p)
+            {
+                used.push(what);
+            } else if named("fstab", "resolves_to", p, true)
+                || named("mounts", "device", p, false)
+                || named("backup_sources", "device", p, false)
+            {
+                // Only nofail or noauto fstab lines, a mount or the backup:
+                // the restored system boots without it, as before this was
+                // checked (audit b3, probe-2-nofail).
+                soft.push(what);
+            } else {
+                rest.push(what);
+            }
+        }
+        if !used.is_empty() {
+            self.problems.push(format!(
+                "md array {name} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, so they would not come back, their files restored into the filesystem above and their fstab lines failing at boot; put the filesystems on the array itself (or on partitions under it), then dump and back up again",
+                used.join(", ")
+            ));
+        }
+        if !soft.is_empty() {
+            self.notes.push(format!(
+                "WARNING: md array {name} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, so they won't come back; the array is made without them, what the backup has under their mount points is restored into the filesystem above, and no fstab line the boot waits for names them (theirs, if any, are nofail or noauto); but whatever else mounts them at boot, such as a systemd .mount unit, finds no device: the boot waits for it (90 s by default), and stops in emergency mode if local-fs.target requires that unit, so disable it on the restored system; to keep them, put the filesystems on the array itself (or on partitions under it), then dump and back up again",
+                soft.join(", ")
+            ));
+        }
+        if !rest.is_empty() {
+            self.notes.push(format!(
+                "md array {name} has a partition table: bko-holt load makes no partitions inside an md array, so {} won't come back (nothing mounts a filesystem from them, and the backup doesn't have them)",
+                rest.join(", ")
+            ));
+        }
+    }
+
     fn md(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
         let name = s(v, "name").unwrap_or_default();
+        self.md_partitions(v, &name);
         let md = v.get("md").cloned().unwrap_or(Value::Null);
         let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
         let level = s(&md, "level").unwrap_or_default();
         let n = num(&md, "raid_disks").unwrap_or(0) as usize;
         let mut slots: Vec<String> = vec!["missing".into(); n];
+        // Members outside the array's slots (sysfs slot `none` or
+        // `journal`): hot spares, counted with --spare-devices, and the
+        // RAID4/5/6 write journal, given with --write-journal; mdadm
+        // refuses more devices than --raid-devices without them.  A member
+        // the kernel had marked faulty and taken out of its slot is left
+        // out, with a note: it held nothing of the array's.
+        let mut spares: Vec<String> = Vec::new();
+        let mut journals: Vec<String> = Vec::new();
         let mut first_member = None;
+        let mut first_active = None;
         // (source device, node here) of each member, for open.
         let mut members: Vec<(String, String)> = Vec::new();
         for m in md
@@ -3290,20 +4049,56 @@ impl Builder<'_> {
             .flatten()
         {
             let dev = s(m, "device").unwrap_or_default();
-            first_member.get_or_insert(dev.clone());
             let node = self.names.dev(&dev).unwrap_or_else(|| format!("<{dev}>"));
-            members.push((dev.clone(), node.clone()));
-            match s(m, "slot").and_then(|x| x.parse::<usize>().ok()) {
-                Some(i) if i < n => slots[i] = node,
-                _ => slots.push(node), // a spare
+            let slot = s(m, "slot").unwrap_or_default();
+            let state = s(m, "state").unwrap_or_default();
+            let has = |w: &str| state.split(',').any(|x| x.trim() == w);
+            match slot.parse::<usize>().ok() {
+                Some(i) if i < n => {
+                    first_active.get_or_insert(dev.clone());
+                    slots[i] = node.clone();
+                }
+                _ if slot == "journal" || has("journal") => journals.push(node.clone()),
+                _ if has("faulty") => {
+                    if !self.md_left_out.contains(&dev) {
+                        self.md_left_out.push(dev.clone());
+                    }
+                    self.notes.push(format!(
+                        "md array {name}: its member {dev} was marked faulty and out of the array (slot {}): it is left out, as the source's array ran without it; {node} gets only its partition",
+                        if slot.is_empty() { "not recorded" } else { slot.as_str() }
+                    ));
+                    continue;
+                }
+                _ => spares.push(node.clone()), // a hot spare
             }
+            first_member.get_or_insert(dev.clone());
+            members.push((dev, node));
         }
-        let sb = first_member
+        if journals.len() > 1 {
+            self.problems.push(format!(
+                "md array {name}: the dump gives it {} write journals ({}); md takes one",
+                journals.len(),
+                journals.join(", ")
+            ));
+        }
+        // The superblock's figures (version, data offset, bitmap) from a
+        // member in a slot: a spare's or journal's may differ.
+        let sb = first_active
+            .or(first_member)
             .and_then(|m| self.layout.content(&m).cloned())
             .unwrap_or(Value::Null);
         let meta = s(&md, "metadata_version")
             .or_else(|| s(&sb, "version"))
             .unwrap_or("1.2".into());
+        // Firmware RAID (audit probe-4): Intel Matrix Storage (IMSM) or
+        // SNIA DDF, the metadata the machine's firmware (its "RAID" mode)
+        // keeps: md records it as `external:` (`external:imsm`, a
+        // container; `external:/md127/0`, a volume in it).  `mdadm
+        // --create --metadata=external:...` refuses that, after the
+        // partition stage has wiped the targets.
+        if meta.starts_with("external:") {
+            self.coded(Problem::new(ProblemCode::Unsupported, format!("md array {name}: firmware RAID (metadata {meta}: Intel Matrix Storage/IMSM or DDF, which the machine's firmware sets up), not a native md array: bko-holt load can't make it, so it can't restore this layout")).with("what", "md_external_metadata"));
+        }
         let mut a = vec![
             "mdadm".to_string(),
             "--create".into(),
@@ -3312,8 +4107,20 @@ impl Builder<'_> {
             "--assume-clean".into(),
             format!("--metadata={meta}"),
             format!("--level={level}"),
-            format!("--raid-devices={n}"),
         ];
+        // An array of one device (a mirror shrunk to one disk, or made to
+        // be grown later): mdadm creates it only with --force, given
+        // before the number ("'1' is an unusual number of drives").
+        if n == 1 {
+            a.push("--force".into());
+        }
+        a.push(format!("--raid-devices={n}"));
+        if !spares.is_empty() {
+            a.push(format!("--spare-devices={}", spares.len()));
+        }
+        if let Some(j) = journals.first() {
+            a.push(format!("--write-journal={j}"));
+        }
         if let Some(c) = num(&md, "chunk_size").filter(|&c| c > 0 && level != "raid1") {
             a.push(format!("--chunk={}K", c / 1024));
         }
@@ -3348,12 +4155,17 @@ impl Builder<'_> {
             if bitmap { "internal" } else { "none" }
         ));
         a.extend(slots);
+        a.extend(spares);
         out.push(Cmd {
             argv: a,
             why: Some(format!("md array {name} ({level})")),
             ..Cmd::default()
         });
-        self.closers.push(settled(&["mdadm", "--stop", &node]));
+        self.closers.push(settled_unless_gone(
+            &["test", "-e", &node],
+            &format!("{node}: not there, nothing to stop"),
+            &["mdadm", "--stop", &node],
+        ));
         self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
     }
 
@@ -3473,7 +4285,10 @@ impl Builder<'_> {
             // usec-full-crypt token marks its typed passphrase's slot, so
             // that slot's is copied, before any other's (the user's
             // decision, 2026-12-14).
-            let ks = luks_passphrase_keyslot(&c);
+            // A keyslot the dump found a key file opening
+            // (`content.key_files`) isn't the passphrase's: left out of
+            // the choice while another is left (load/lukskeys.rs).
+            let ks = luks_passphrase_keyslot(&self.passphrase_cost_view(&name, &c));
             if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -3495,31 +4310,7 @@ impl Builder<'_> {
             if let Some(o) = num(&seg, "offset") {
                 a.push(format!("--offset={}", o / 512));
             }
-            if let Some(k) = s(&ks, "kdf") {
-                a.push(format!("--pbkdf={k}"));
-            }
-            // The keyslot's cost, as the source's (no benchmark): an
-            // unlock takes what it took there.
-            if let Some(m) = num(&ks, "kdf_memory") {
-                a.push(format!("--pbkdf-memory={m}"));
-            }
-            if let Some(c) = num(&ks, "kdf_cpus") {
-                a.push(format!("--pbkdf-parallel={c}"));
-            }
-            if let Some(t) = num(&ks, "kdf_time").or_else(|| num(&ks, "kdf_iterations")) {
-                a.push(format!("--pbkdf-force-iterations={t}"));
-            }
-            // PBKDF2's hash, or else (argon2) the volume key digest's: one
-            // --hash sets both.
-            let digest = c
-                .get("digest_hashes")
-                .and_then(Value::as_array)
-                .and_then(|d| d.first())
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if let Some(h) = s(&ks, "kdf_hash").or(digest) {
-                a.push(format!("--hash={h}"));
-            }
+            a.extend(luks2_keyslot_cost(&c, &ks));
             if let Some(h) = num(&c, "header_size") {
                 a.push(format!("--luks2-metadata-size={h}"));
             }
@@ -3581,18 +4372,38 @@ impl Builder<'_> {
         // boot stage adds the restored key file (restored_key_files).  The
         // key is a passphrase still (plan.json's `unlock`), as crypttab
         // says.
-        let hook_key = if tab_key.is_none() && !keyctl && temp_key_name(&open_as).is_some() {
-            match self.encrypt_hook_key(&name, &open_as) {
-                Some(HookKey::Add(k)) => Some(k),
-                Some(HookKey::Note(n)) => {
+        // Likewise a key file the source's dump found opening it though
+        // crypttab doesn't name it (`content.key_files`: Calamares's
+        // luksbootkeyfile, Linux Lite's /crypto_keyfile.bin in slot 1;
+        // load/lukskeys.rs), put back in the source's slot.
+        let untabbed = if tab_key.is_none() && !keyctl && temp_key_name(&open_as).is_some() {
+            let u = match self.untabbed_key(&name, &open_as) {
+                Some(Untabbed::Add(u)) => Some(u),
+                Some(Untabbed::Note(n)) => {
                     self.notes.push(n);
                     None
                 }
                 None => None,
-            }
+            };
+            let notes = self.recorded_key_notes(&name, &open_as, u.as_ref().map(|u| u.path.as_str()));
+            self.notes.extend(notes);
+            u
         } else {
+            // The dump found a key file opening it, which load can't give
+            // its slot back here: said, not skipped silently.
+            if tab_key.is_none() && self.has_recorded_key_files(&name) {
+                self.notes.push(format!(
+                    "{open_as}: the dump found a key file opening it (content.key_files), but {}: no keyslot of it is added",
+                    if keyctl {
+                        "its passphrase is a key group's (crypttab's keyscript)"
+                    } else {
+                        "its name is one bko-holt can't keep a temporary key under"
+                    }
+                ));
+            }
             None
         };
+        let hook_key = untabbed.as_ref().map(|u| u.path.clone());
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
@@ -3603,6 +4414,19 @@ impl Builder<'_> {
             Some(_) => "temporary",
         };
         let given = self.opts.key_file(&open_as).is_some();
+        // Made with the temporary key, which the boot stage swaps for the
+        // restored key file: that is the one keyslot it gets.  The
+        // source's header had more (the install's passphrase beside the
+        // key file, the usual way): said, with the way to keep one
+        // (crypto-2).
+        if unlock == "temporary" && !given {
+            if let Some(n) = self.source_open_keyslots(&name).filter(|&n| n >= 2) {
+                self.notes.push(format!(
+                    "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only crypttab's key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
+                    tab_key.as_deref().unwrap_or_default()
+                ));
+            }
+        }
         self.key_asks.push(KeyAsk {
             kind: "luks",
             group: group.clone(),
@@ -3671,7 +4495,8 @@ impl Builder<'_> {
                 )));
                 Some(tmp)
             }
-            (None, None) => hook_key.as_ref().map(|k| {
+            (None, None) => untabbed.as_ref().map(|u| {
+                let k = &u.path;
                 let tmp = format!(
                     "{RUN_DIR}/keys/{}",
                     temp_key_name(&open_as).unwrap_or_default()
@@ -3683,17 +4508,83 @@ impl Builder<'_> {
                     "700",
                     &format!("{RUN_DIR}/keys"),
                 ]));
-                out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={tmp}"), "bs=64", "count=1", "status=none"]).why(format!(
-                    "{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it"
-                )));
+                let why = if u.hook {
+                    format!("{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it")
+                } else {
+                    format!("{open_as}: the key file {k} ({}) gets its key slot back once it's restored; until then a temporary key, and a new passphrase beside it", u.origin())
+                };
+                out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={tmp}"), "bs=64", "count=1", "status=none"]).why(why));
                 tmp
             }),
         };
-        let why = if key.is_none() {
+        // The recorded key file's slot is the source's: luksFormat's key
+        // and the new passphrase keep out of it (load/lukskeys.rs,
+        // `slots_around`).
+        // A recorded one whose slot the dump's cryptsetup didn't say: the
+        // temporary key out of the way still, so the passphrase and the
+        // key file take the lowest slots, as they did there.
+        let recorded_slot = untabbed.as_ref().filter(|u| u.recorded).and_then(|u| u.slot);
+        let (mut format_slot, mut ask_slot) = match untabbed.as_ref().filter(|u| u.recorded) {
+            Some(u) if key.is_some() => super::lukskeys::slots_around(
+                u.slot,
+                crate::lukskeys::slots_of(&version),
+                given,
+            ),
+            _ => (None, None),
+        };
+        let mut why = if key.is_none() {
             format!("LUKS{version} on {dev}: asks for the new passphrase")
         } else {
             format!("LUKS{version} on {dev}")
         };
+        // crypttab's key-slot=N (crypto-5): cryptsetup tries keyslot N
+        // alone at boot, so crypttab's key is made in it.  The restored key
+        // file's is added in boot (restored_key_files, luksAddKey's
+        // --key-slot, which names the new key's keyslot when there is no
+        // --new-key-slot: cryptsetup before 2.5 has none):
+        // luksFormat's key (the temporary one, or --key-file's) and a new
+        // passphrase take other keyslots, so N is free for it.  Else the
+        // passphrase crypttab asks for is luksFormat's (typed, or
+        // --key-file's), or with mkinitcpio's encrypt hook the new one
+        // asked for beside the temporary key.  A key file the dump found
+        // in a keyslot crypttab doesn't name (`recorded_slot`) keeps it:
+        // the other keys keep out of it, and should crypttab's key-slot=
+        // name that same keyslot (which the source's key file held, so the
+        // passphrase never opened it there), the dump's keyslots stand and
+        // a note says so.
+        let tab_entry = self
+            .layout
+            .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
+            .cloned();
+        match tab_entry.as_ref().map(|e| crypttab_key_slot(e, &version)) {
+            Some(Ok(Some(n))) if recorded_slot == Some(n) => self.notes.push(format!(
+                "{open_as}: crypttab's key-slot={n} names the keyslot the dump found {} opening: the key file goes back in it, and the other keys take the keyslots they'd take without key-slot=",
+                untabbed.as_ref().map(|u| u.path.as_str()).unwrap_or_default()
+            )),
+            Some(Ok(Some(n))) => {
+                let file_added = tab_key.as_deref().is_some_and(restorable_key_file)
+                    && (given || temp_key_name(&open_as).is_some());
+                let mut others = other_keyslots(n).filter(|&i| Some(i) != recorded_slot);
+                if file_added {
+                    format_slot = others.next();
+                    ask_slot = others.next();
+                    why = format!(
+                        "{why}; keyslot {n} is left for the restored key file {}, as crypttab's key-slot={n} asks",
+                        tab_key.as_deref().unwrap_or_default()
+                    );
+                } else if hook_key.is_some() && !given {
+                    format_slot = others.next();
+                    ask_slot = Some(n);
+                } else {
+                    format_slot = Some(n);
+                    why = format!("{why}, in keyslot {n}, as crypttab's key-slot={n} asks");
+                }
+            }
+            Some(Err(v)) => self.notes.push(format!(
+                "{open_as}: crypttab's key-slot={v} isn't a keyslot a LUKS{version} header has: left as it is, and keys take the keyslots cryptsetup gives them"
+            )),
+            _ => {}
+        }
         // The new passphrase's keyslot, at the cost luksFormat gave the
         // temporary key's (the source's first keyslot's): cryptsetup asks
         // for it on the terminal, twice.  The temporary key opens the
@@ -3707,6 +4598,7 @@ impl Builder<'_> {
                     "luksAddKey".into(),
                     format!("--key-file={tmp}"),
                 ];
+                add.extend(ask_slot.map(|p| format!("--key-slot={p}")));
                 add.extend(
                     a.iter()
                         .filter(|x| {
@@ -3716,9 +4608,15 @@ impl Builder<'_> {
                         .cloned(),
                 );
                 add.push(dev.clone());
-                let why = match &hook_key {
-                    Some(k) => format!(
-                        "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {k} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had"
+                let why = match &untabbed {
+                    Some(u) if u.hook => format!(
+                        "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had",
+                        u.path
+                    ),
+                    Some(u) => format!(
+                        "{open_as}: crypttab gives it no key file, and {} ({}) has a key slot of its own: asks for the new passphrase, a keyslot beside the key file's, as the source had",
+                        u.path,
+                        u.origin()
                     ),
                     None => format!(
                         "{open_as}: GRUB reads /boot from it (GRUB_ENABLE_CRYPTODISK=y) and asks for a passphrase before crypttab's key file {} can be read: asks for the new passphrase, a keyslot beside the key file's, as the source had",
@@ -3731,6 +4629,9 @@ impl Builder<'_> {
                     ..Cmd::default()
                 }
             });
+        if let Some(n) = format_slot {
+            a.push(format!("--key-slot={n}"));
+        }
         if let Some(k) = &key {
             a.push(format!("--key-file={k}"));
         }
@@ -3789,8 +4690,11 @@ impl Builder<'_> {
                 "LUKS2 on {dev}: cryptsetup open exits 0 even when it can't make the flags persistent"
             )));
         }
-        self.closers
-            .push(settled(&["cryptsetup", "close", &open_as]));
+        self.closers.push(settled_unless_gone(
+            &["cryptsetup", "status", &open_as],
+            &format!("{open_as}: not open, nothing to close"),
+            &["cryptsetup", "close", &open_as],
+        ));
         self.open_luks(&under, &dev, &open_as, key.as_deref());
     }
 
@@ -3970,8 +4874,11 @@ impl Builder<'_> {
             dev,
             open_as,
         ]));
-        self.closers
-            .push(settled(&["cryptsetup", "close", open_as]));
+        self.closers.push(settled_unless_gone(
+            &["cryptsetup", "status", open_as],
+            &format!("{open_as}: not open, nothing to close"),
+            &["cryptsetup", "close", open_as],
+        ));
         self.open_luks(under, dev, open_as, Some(&key));
     }
 
@@ -4089,6 +4996,8 @@ impl Builder<'_> {
             "700",
             &format!("{RUN_DIR}/lvm"),
         ]));
+        // (Its seqno is set below, once the plan's later writes are known.)
+        let text_at = out.len();
         out.push(Cmd::write_file(&file, text).why(format!(
             "volume group {name}: its metadata, for pvcreate and vgcfgrestore"
         )));
@@ -4318,11 +5227,45 @@ impl Builder<'_> {
                 out.extend(auto_off(&l.name));
             }
         }
-        self.closers.push(settled(&lvm_argv(
-            "vgchange",
-            &devices,
-            &["--activate", "n", &name],
-        )));
+        // The group's seqno after this plan, the source's (`restore_seqno`):
+        // the file's is one short of it for vgcfgrestore's commit and one
+        // more for each of close's lvchanges (a read-only LV's, an
+        // ACTIVATION_SKIP LV's), at least 0, so a source seqno too small
+        // for them leaves the group above it.  (Close runs each only where
+        // `lvs` finds its LV, `lv_flag_closer`: on a load that got this far
+        // all of them, since vgcfgrestore made every LV they name; one that
+        // stopped earlier has no group to check.)  Not with thin pools:
+        // lvcreate commits a pool or a thin LV two or three times (a new
+        // spare), as the LVM version has it.  Nor where the fit changed the group
+        // (`Mapping::fitted_vgs`): there the restored /etc/lvm/backup
+        // describes the group before the fit, and a seqno other than its
+        // own is what makes LVM write it anew.  Both keep the dump's seqno
+        // in the file and come out above the source's.  Not counted: the
+        // restore stage's thin snapshots (rawvol.rs), and a resumed load's
+        // open and close, which run a read-only LV's and an ACTIVATION_SKIP
+        // LV's lvchanges again.
+        let source = num(vg, "seqno");
+        let exact = thin.pools.is_empty() && !self.names.mapping.fitted_vgs.contains(&name);
+        if exact {
+            let writes = later
+                .iter()
+                .filter(|c| c.argv.first().is_some_and(|a| a == "lvchange"))
+                .count() as u64;
+            match vg_metadata_at(vg, restore_seqno(source, writes)) {
+                Ok(t) => out[text_at].stdin = Some(t),
+                Err(e) => self.problems.push(format!("volume group {name:?}: {e}")),
+            }
+        }
+        self.closers.push(settled_unless_gone(
+            &lvm_argv("vgs", &devices, &[&name]),
+            &format!("volume group {name}: not found, nothing to deactivate"),
+            &lvm_argv("vgchange", &devices, &["--activate", "n", &name]),
+        ));
+        // (Closers run last first: this after close's lvchanges, before the
+        // group's vgchange -an.)
+        if let Some(want) = source.filter(|_| exact) {
+            self.closers.push(seqno_check(&name, &devices, want));
+        }
         // open: the PVs read back, close's read-only LVs writable again,
         // the group active (load/open.rs).
         let read_only: Vec<String> = later
@@ -4339,7 +5282,122 @@ impl Builder<'_> {
             .zip(pvs.iter().map(|(d, _)| d.clone()))
             .collect();
         self.open_vg(&name, &devices, &pv_srcs, &read_only);
-        self.closers.extend(later);
+        self.closers
+            .extend(later.into_iter().map(|c| lv_flag_closer(c, &devices)));
+    }
+
+    /// The `pools_from_labels` record of imported pool P: the one of P's own
+    /// GUID (`properties.guid`), as a stale exported pool (an earlier
+    /// install's rpool on another disk) may have the same name and sort
+    /// first (audit zfs-3, `fit::one_pool`); by name where the dump has no
+    /// GUID for P.
+    fn pool_labels(&self, p: &Value) -> Option<Value> {
+        let labels = self.layout.arr(&["storage", "zfs", "pools_from_labels"]);
+        let found = match imported_guid(p) {
+            Some(g) => labels
+                .iter()
+                .find(|l| guid_text(l.get("pool_guid")).as_deref() == Some(g.as_str())),
+            None => {
+                let name = s(p, "name");
+                labels.iter().find(|l| s(l, "name").is_some() && s(l, "name") == name)
+            }
+        };
+        found.cloned()
+    }
+
+    /// A hot spare's or cache device's labels (`aux_label`, label record L)
+    /// are made with the pool that has the device as its spare or cache; on
+    /// a device no imported pool of POOLS has so, they are said, and nothing
+    /// is made there.
+    fn aux_note(&mut self, l: &Value, pools: &[Value]) {
+        let mut theirs: Vec<String> = Vec::new();
+        for p in pools {
+            for k in ["spares", "l2cache"] {
+                for (n, v) in p
+                    .at(&["vdevs", k])
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    let path = v.get("path").and_then(Value::as_str).unwrap_or(n);
+                    theirs.extend(self.names.src_of_path(path));
+                }
+            }
+        }
+        let left: Vec<String> = l
+            .get("member_devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|d| !theirs.iter().any(|t| t == d))
+            .map(str::to_string)
+            .collect();
+        if !left.is_empty() {
+            self.notes.push(format!(
+                "{}: a ZFS hot spare's or cache device's label, of no pool the dump has imported: nothing is made there",
+                left.join(", ")
+            ));
+        }
+    }
+
+    /// What `one_of` made of pool NAME's replacing and spare vdevs, said;
+    /// the devices it leaves out, or makes a spare not in use, kept for
+    /// status, whose close check doesn't look for the pool's label there
+    /// (`Built::zfs_set_aside`).
+    fn aside_notes(&mut self, name: &str, aside: Vec<Aside>) {
+        for a in aside {
+            let kept = a.kept.clone().unwrap_or_else(|| "?".into());
+            let left = a.left.join(", ");
+            self.notes.push(if a.kind == "replacing" {
+                format!(
+                    "ZFS pool {name}: {} was a replace in progress when the dump was made; the pool is made with {kept} in its place, as it is once the replace is done{}",
+                    a.vdev,
+                    if left.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", and nothing is made on {left}")
+                    }
+                )
+            } else if let Some(g) = &a.gone {
+                format!(
+                    "ZFS pool {name}: hot spare {kept} stood in for {g} ({}), which was gone when the dump was made; the pool is made with {kept} in its place, as `zpool detach` of the gone device leaves it, and {kept} is no longer a spare{}",
+                    a.vdev,
+                    if left.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; nothing is made on {left}")
+                    }
+                )
+            } else {
+                format!(
+                    "ZFS pool {name}: hot spare {} stood in for {kept} ({}) when the dump was made; the pool is made with {kept}, and the spare is its spare again, not in use",
+                    if left.is_empty() { "?" } else { left.as_str() },
+                    a.vdev
+                )
+            });
+            for d in a.left {
+                if !self.zfs_set_aside.contains(&d) {
+                    self.zfs_set_aside.push(d);
+                }
+            }
+        }
+    }
+
+    /// The hostid in the source's labels of pool NAME (the dump's
+    /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
+    /// hostid, `under_hostid`): what the restored pool is made and imported
+    /// under (F6).  None without one, or with one of more than 32 bits.
+    pub(crate) fn source_hostid(&self, name: &str) -> Option<u64> {
+        if !self.fam.is_none_or(crate::other::Family::on_linux) {
+            return None;
+        }
+        self.layout
+            .arr(&["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .find(|l| s(l, "name").as_deref() == Some(name))
+            .and_then(|l| num(l, "hostid"))
+            .filter(|&h| h > 0 && h <= u64::from(u32::MAX))
     }
 
     fn pool(&mut self, p: &Value, out: &mut Vec<Cmd>) {
@@ -4357,11 +5415,50 @@ impl Builder<'_> {
             self.problems.push(format!("ZFS pool {name}: its vdev tree isn't in the dump (zpool status -j failed when it was made)"));
             return;
         };
-        vdev_words(&self.names, &root, "", &mut words, &mut leaves, &mut probs);
+        let mut aside = vec![];
+        vdev_words(&self.names, &root, "", &mut words, &mut leaves, &mut probs, &mut aside);
+        // A spare made in a gone device's place (`one_of`) is the pool's
+        // device now, no longer one of its spares.
+        let promoted: Vec<String> = aside
+            .iter()
+            .filter(|a| a.gone.is_some())
+            .filter_map(|a| a.kept.clone())
+            .collect();
         for (k, class) in [("logs", "log"), ("l2cache", "cache"), ("spares", "spare")] {
             if let Some(t) = p.at(&["vdevs", k]).filter(|v| !v.is_null()) {
-                vdev_words(&self.names, t, class, &mut words, &mut leaves, &mut probs);
+                let t = match t {
+                    Value::Obj(o) if k == "spares" && !promoted.is_empty() => Value::Obj(
+                        o.iter()
+                            .filter(|(n, v)| {
+                                let path = v.get("path").and_then(Value::as_str).unwrap_or(n);
+                                !self
+                                    .names
+                                    .src_of_path(path)
+                                    .is_some_and(|d| promoted.contains(&d))
+                            })
+                            .cloned()
+                            .collect(),
+                    ),
+                    _ => t.clone(),
+                };
+                vdev_words(&self.names, &t, class, &mut words, &mut leaves, &mut probs, &mut aside);
             }
+        }
+        self.aside_notes(&name, aside);
+        // zpool refuses a device named twice ("one or more vdevs refer to
+        // the same device"), at assemble, after the wipe: a gone device's
+        // old name that another device has now, say (audit lead-2).
+        let mut twice: Vec<&String> = Vec::new();
+        for (i, d) in leaves.iter().enumerate() {
+            if leaves[..i].contains(d) && !twice.contains(&d) {
+                twice.push(d);
+            }
+        }
+        if !twice.is_empty() {
+            probs.push(format!(
+                "ZFS pool {name}: its vdev tree names {} more than once (a device gone when the dump was made, whose old name another device has now?), and zpool refuses that; dump again with the pool whole, or with the gone device detached (`zpool detach`)",
+                twice.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", ")
+            ));
         }
         for k in ["special", "dedup"] {
             if p.at(&["vdevs", k]).is_some_and(|v| !v.is_null()) {
@@ -4420,10 +5517,7 @@ impl Builder<'_> {
             )
         {
             let label_ashift = self
-                .layout
-                .arr(&["storage", "zfs", "pools_from_labels"])
-                .iter()
-                .find(|l| s(l, "name").as_deref() == Some(name.as_str()))
+                .pool_labels(p)
                 .and_then(|l| {
                     l.get("top_level_vdevs")
                         .and_then(Value::as_array)
@@ -4467,51 +5561,102 @@ impl Builder<'_> {
         a.push("-R".into());
         a.push(self.opts.target.clone());
         a.push(name.clone());
-        a.extend(words);
+        let mut runs = words.into_iter();
+        a.extend(runs.next().unwrap_or_default());
+        // A single disk after a mirror or raidz (vdev_words): added after
+        // the create, in the source's order, -f as zpool create's (zpool
+        // add refuses a mismatched replication level without it).
+        let adds: Vec<Vec<String>> = runs
+            .map(|r| {
+                let mut add = vec!["zpool".to_string(), "add".into(), "-f".into(), here.clone()];
+                add.extend(r);
+                add
+            })
+            .collect();
         let why = match legacy {
             Some(v) => format!("ZFS pool {name}, at the source's version {v} (no feature flags)"),
             None => format!("ZFS pool {name}, with the source's feature flags only"),
         };
-        match min_ashift {
-            Some(n) => {
-                let create = a
-                    .iter()
-                    .map(|w| shell_quote(w))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
-                let script = if self.fam == Some(crate::other::Family::FreeBsd) {
-                    format!(
-                        "old=$(sysctl -n vfs.zfs.min_auto_ashift); sysctl vfs.zfs.min_auto_ashift={n} >/dev/null; {create}; s=$?; sysctl vfs.zfs.min_auto_ashift=$old >/dev/null; exit $s"
-                    )
-                } else {
-                    format!(
-                        "old=$(cat {p}); echo {n} > {p}; {create}; s=$?; echo $old > {p}; exit $s"
-                    )
-                };
-                out.push(
-                    Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{why}; its vdevs' ashift {n}, as the source's")),
-                );
+        let add_why = format!(
+            "ZFS pool {name}: a single-disk vdev after a mirror or raidz, as the source's (in zpool create it would join that group)"
+        );
+        // What the create runs under, set before it and put back after:
+        // the vdevs' minimum ashift, and the source's hostid (F6).
+        let hostid = self.source_hostid(&name);
+        let (mut pre, mut post, mut said) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(n) = min_ashift {
+            let p = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
+            match self.fam {
+                // FreeBSD: OpenZFS's vfs.zfs.vdev.min_auto_ashift (FreeBSD 13 on);
+                // the old vfs.zfs.min_auto_ashift only where it isn't, as its
+                // every use prints "WARNING: sysctl vfs.zfs.min_auto_ashift is
+                // deprecated" on the kernel's console (FreeBSD 15), which is the
+                // serial line bko-rescue draws on (RT14, rt14v).
+                Some(crate::other::Family::FreeBsd) => {
+                    pre.push(format!("ak=vfs.zfs.vdev.min_auto_ashift; sysctl -n $ak >/dev/null 2>&1 || ak=vfs.zfs.min_auto_ashift; old=$(sysctl -n $ak); sysctl $ak={n} >/dev/null"));
+                    post.push("[ -z \"$ak\" ] || sysctl $ak=$old >/dev/null".to_string());
+                    said.push(format!("its vdevs' ashift {n}, as the source's"));
+                }
+                f if f.is_none_or(crate::other::Family::on_linux) => {
+                    pre.push(format!("old=$(cat {p}); echo {n} > {p}"));
+                    post.push(format!("echo $old > {p}"));
+                    said.push(format!("its vdevs' ashift {n}, as the source's"));
+                }
+                // illumos' ZFS (and NetBSD's) has no least ashift to set: a
+                // vdev takes its disk's.  9, the least there is, needs
+                // nothing; more is the pool's `ashift` property, which
+                // would no longer be 0, as the source's: a note.
+                Some(_) if n > 9 => self.notes.push(format!(
+                    "ZFS pool {name}: the source's vdevs have ashift {n}, its pool property 0 (automatic); this system's ZFS has no least ashift to set, so each vdev takes its disk's ({n} where its sectors are {} bytes or more, less on a disk with smaller ones)",
+                    1u64 << n.min(16)
+                )),
+                _ => {}
             }
-            None => out.push(Cmd {
+        }
+        if let Some(h) = hostid {
+            said.push(hostid_words(h));
+        }
+        if pre.is_empty() && hostid.is_none() {
+            out.push(Cmd {
                 argv: a,
                 why: Some(why),
                 ..Cmd::default()
-            }),
+            });
+            for add in adds {
+                out.push(Cmd {
+                    argv: add,
+                    why: Some(add_why.clone()),
+                    ..Cmd::default()
+                });
+            }
+        } else {
+            // The single-disk vdevs' `zpool add`s in the same script, after
+            // the create: under the same least ashift and hostid.
+            let mut create = std::iter::once(&a)
+                .chain(&adds)
+                .map(|c| c.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            if !adds.is_empty() {
+                said.push(add_why);
+                // One command, for `under_hostid`'s `9>&-`.
+                if hostid.is_some() {
+                    create = format!("{{ {create}; }}");
+                }
+            }
+            let script = match hostid {
+                Some(h) => under_hostid(h, &pre, &create, &post),
+                None => format!("{}; {create}; s=$?; {}; exit $s", pre.join("; "), post.join("; ")),
+            };
+            let mut c = Cmd::new(&["sh", "-c", &script]).why(format!("{why}; {}", said.join("; ")));
+            if hostid.is_some() {
+                c = c.warns();
+            }
+            out.push(c);
         }
         let guid = self
-            .layout
-            .arr(&["storage", "zfs", "pools_from_labels"])
-            .iter()
-            .find(|l| s(l, "name").as_deref() == Some(name.as_str()))
-            .and_then(|l| {
-                l.get("pool_guid").and_then(|g| {
-                    g.as_str()
-                        .map(str::to_string)
-                        .or_else(|| g.as_u64().map(|n| n.to_string()))
-                })
-            });
+            .pool_labels(p)
+            .and_then(|l| guid_text(l.get("pool_guid")));
         match &guid {
             // illumos' zpool reguid has no -g.
             Some(_) if self.fam == Some(crate::other::Family::Illumos) => self.notes.push(format!(
@@ -4543,7 +5688,11 @@ impl Builder<'_> {
         let export = ["zpool", "export", here.as_str()];
         self.closers.push(
             if self.fam.map_or(true, super::super::other::Family::on_linux) {
-                settled(&export)
+                settled_unless_gone(
+                    &["zpool", "list", "-H", "-o", "name", &here],
+                    &format!("{here}: not imported, nothing to export"),
+                    &export,
+                )
             } else {
                 Cmd::new(&export)
             },
@@ -4568,8 +5717,16 @@ impl Builder<'_> {
                     Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), &here])
                         .why(format!("{here} mounts where {name} does")),
                 );
-                self.closers
-                    .push(Cmd::new(&["zfs", "inherit", "mountpoint", &here]));
+                // Not imported (close run again, or after a stop before
+                // the export): nothing to set back.
+                let q = shell_quote(&here);
+                self.closers.push(Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "zpool list -H -o name {q} >/dev/null 2>&1 || exit 0; zfs inherit mountpoint {q}"
+                    ),
+                ]));
             }
         }
         self.pools.push(here.clone());
@@ -4692,6 +5849,26 @@ impl Builder<'_> {
             .cloned()
     }
 
+    /// What dataset NAME, made with no word of the create-time property K
+    /// (normalization, utf8only, casesensitivity), takes from its parent as
+    /// load makes it: the nearest ancestor's own value in the dump, which
+    /// `ds_props` gives each it makes.  None for a pool's own dataset, or
+    /// when no ancestor has the field.
+    fn zpl_inherited(&self, name: &str, k: &str) -> Option<String> {
+        let mut p = name;
+        while let Some((parent, _)) = p.rsplit_once('/') {
+            if let Some(v) = self
+                .dataset(parent)
+                .and_then(|d| s(&d, k))
+                .filter(|v| v != "-")
+            {
+                return Some(v);
+            }
+            p = parent;
+        }
+        None
+    }
+
     /// A dataset's own properties for `zfs create -o` / `zpool create -O`.
     /// Encryption keys come from --key-file or a temporary key file.
     fn ds_props(&mut self, ds: &Value, _root: bool) -> Vec<(String, String)> {
@@ -4747,7 +5924,14 @@ impl Builder<'_> {
                 ("utf8only", "off"),
                 ("casesensitivity", "sensitive"),
             ] {
-                if let Some(v) = s(ds, k).filter(|v| v != default && v != "-") {
+                // A new dataset takes these from its parent, not from the
+                // default (audit zfs-7): `normalization=none utf8only=off`
+                // under Ubuntu's formD rpool, for names that aren't UTF-8.
+                // So also said where the parent's, as made, differ.
+                let from_parent = self.zpl_inherited(&name, k);
+                if let Some(v) = s(ds, k).filter(|v| {
+                    v != "-" && (v != default || from_parent.as_ref().is_some_and(|p| p != v))
+                }) {
                     if !out.iter().any(|(x, _)| x == k) {
                         out.push((k.into(), v));
                     }
@@ -4805,7 +5989,10 @@ impl Builder<'_> {
 
 /// e2fsprogs feature names mke2fs can set; anything else in a superblock
 /// (`needs_recovery`, `orphan_present`, ...) is state, not a choice.
-pub(crate) const EXT_SETTABLE: [&str; 30] = [
+/// `uninit_bg` (`gdt_csum`; e2fsprogs 1.42's default, RHEL 7 and Ubuntu
+/// 16.04) is one, though not beside `metadata_csum`, which supersedes it
+/// (`ext_superseded`).
+pub(crate) const EXT_SETTABLE: [&str; 31] = [
     "has_journal",
     "ext_attr",
     "resize_inode",
@@ -4836,6 +6023,7 @@ pub(crate) const EXT_SETTABLE: [&str; 30] = [
     "metadata_csum",
     "project",
     "verity",
+    "uninit_bg",
 ];
 
 /// The -E resize=BLOCKS that has mke2fs reserve exactly the content's
@@ -4862,6 +6050,8 @@ pub(crate) fn resize_for(c: &Value) -> Option<u64> {
         num(c, "blocks")?,
         num(c, "blocks_per_group")?,
     );
+    // mke2fs works it out from its -g, which with bigalloc counts clusters.
+    let bpg = bpg / ext_cluster_ratio(c);
     let desc = num(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(32);
     let gdpb = bs / desc;
     if r == 0 || gdpb == 0 || bpg == 0 {
@@ -4869,6 +6059,67 @@ pub(crate) fn resize_for(c: &Value) -> Option<u64> {
     }
     let d = n.div_ceil(bpg).div_ceil(gdpb);
     d.checked_add(r)?.checked_mul(gdpb)?.checked_mul(bpg)
+}
+
+/// Blocks a cluster of the ext content C: its cluster size over its block
+/// size with bigalloc (each a power of two, the cluster no smaller), else 1.
+/// A bigalloc dump without both is refused by the plan (`ext_bigalloc_problem`).
+pub(crate) fn ext_cluster_ratio(c: &Value) -> u64 {
+    let bigalloc = c
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("bigalloc")));
+    match (num(c, "cluster_size"), num(c, "block_size")) {
+        (Some(cs), Some(bs)) if bigalloc && bs > 0 && cs >= bs && cs % bs == 0 => cs / bs,
+        _ => 1,
+    }
+}
+
+/// Why load can't make the bigalloc ext content C again: mke2fs needs its
+/// cluster size (-C), and -g in clusters, which the dump gives only as its
+/// cluster and block sizes.  None for one it can make, and for no bigalloc.
+pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
+    let bigalloc = c
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("bigalloc")));
+    if !bigalloc {
+        return None;
+    }
+    match (num(c, "cluster_size"), num(c, "block_size")) {
+        (Some(cs), Some(bs)) if bs > 0 && cs >= bs && cs % bs == 0 => {
+            let ratio = cs / bs;
+            match num(c, "blocks_per_group") {
+                Some(g) if g % ratio != 0 => Some(format!(
+                    "its bigalloc ext's {g} blocks a group aren't a whole number of its {cs}-byte clusters"
+                )),
+                _ => None,
+            }
+        }
+        (cs, bs) => Some(format!(
+            "its ext has bigalloc, but the dump gives its cluster size as {} and its block size as {}: mke2fs needs both (-C, and -g in clusters)",
+            cs.map_or_else(|| "nothing".to_string(), |x| x.to_string()),
+            bs.map_or_else(|| "nothing".to_string(), |x| x.to_string())
+        )),
+    }
+}
+
+/// Whether the ext feature F is one the content C's other features
+/// supersede: `uninit_bg` beside `metadata_csum`.  mke2fs and tune2fs clear
+/// it then, and e2fsck takes the pair for damage and clears it too
+/// (e2fsprogs `PR_0_META_AND_GDT_CSUM_SET`), so no e2fsprogs makes it again:
+/// the group descriptors' checksums are `metadata_csum`'s either way.
+pub(crate) fn ext_superseded(c: &Value, f: &str) -> bool {
+    f == "uninit_bg"
+        && c.get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("metadata_csum")))
+}
+
+/// The errors behaviour (`tune2fs -e`, the superblock's `s_errors`) of the
+/// ext content C, as mke2fs's -e takes it: one the probe named.
+fn ext_errors(c: &Value) -> Option<String> {
+    s(c, "errors_behavior").filter(|e| matches!(e.as_str(), "continue" | "remount-ro" | "panic"))
 }
 
 pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
@@ -4879,7 +6130,7 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|f| f.as_str())
-        .filter(|f| EXT_SETTABLE.contains(f))
+        .filter(|f| EXT_SETTABLE.contains(f) && !ext_superseded(c, f))
         .map(str::to_string)
         .collect();
     let mut a = vec![
@@ -4906,11 +6157,26 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     if let Some(n) = num(c, "inodes") {
         a.extend(["-N".into(), n.to_string()]);
     }
+    // bigalloc: the cluster size, and -g in clusters a group, not blocks
+    // (layload.md, "Feature sets"); mke2fs refuses the blocks' count.
+    let ratio = ext_cluster_ratio(c);
+    if feats.iter().any(|f| f == "bigalloc") {
+        if let Some(cs) = num(c, "cluster_size") {
+            a.extend(["-C".into(), cs.to_string()]);
+        }
+    }
     if let Some(g) = num(c, "blocks_per_group") {
-        a.extend(["-g".into(), g.to_string()]);
+        a.extend(["-g".into(), (g / ratio).to_string()]);
     }
     if let Some(g) = num(c, "flex_bg_size") {
         a.extend(["-G".into(), g.to_string()]);
+    }
+    // The errors behaviour the source's superblock holds (tune2fs -e; not
+    // fstab's errors=, which the restored fstab keeps).  continue is
+    // mke2fs's own (ext2fs_initialize's EXT2_ERRORS_DEFAULT), so it goes
+    // unsaid; the read-back holds every one to the source's.
+    if let Some(e) = ext_errors(c).filter(|e| e != "continue") {
+        a.extend(["-e".into(), e]);
     }
     let mut ext = vec![];
     if let Some(h) = s(c, "hash_seed") {
@@ -5200,13 +6466,17 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// mkfs.fat with the source's geometry.  It rounds the FAT up to whole
 /// clusters and the sectors down to whole tracks by itself, so a FAT the
 /// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
-/// multiple of a cluster, takes `-a`: the same FAT, sectors and clusters.
-/// A FAT whose sector count isn't whole 63-sector tracks takes `-g`
-/// (`fat_geometry`), or it comes out short.
+/// multiple of a cluster, takes `-a` (`fat_unaligned`): the same FAT,
+/// sectors and clusters, and no rounding to whole tracks.
+/// Its `-g` is the source's geometry where the dump has it, on every
+/// target (`fat_geometry`): the source's sector count and boot sector.  In
+/// an older dump, a FAT whose sector count isn't whole 63-sector tracks
+/// takes one, or it comes out short; one that is takes it on an NVMe
+/// target, or it fills its partition (F5).
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
-    let spc = num(c, "sectors_per_cluster").unwrap_or(0);
-    if spc > 1 && num(c, "fat_sectors").is_some_and(|n| n % spc != 0) {
+    let unaligned = fat_unaligned(c);
+    if unaligned {
         a.push("-a".into());
     }
     if let Some(b) = num(c, "fat_bits") {
@@ -5230,7 +6500,7 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
             a.extend([f.into(), n.to_string()]);
         }
     }
-    if let Some((heads, spt)) = fat_geometry(c) {
+    if let Some((heads, spt)) = fat_geometry(c, dev, unaligned) {
         a.extend(["-g".into(), format!("{heads}/{spt}")]);
     }
     if let Some(m) = num(c, "media") {
@@ -5240,30 +6510,80 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     a
 }
 
-/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C, if any.
-/// mkfs.fat (dosfstools 4.x) rounds the filesystem's sector count down to
-/// whole tracks of the disk's geometry (its man page, `-g`), which the
-/// target reports: QEMU's disks and the BIOS translation have 63 sectors to
-/// a track.  A source FAT of whole 63-sector tracks keeps its size there
-/// and is told nothing, as before, its geometry the target's.  Any other is
-/// told a geometry whose sectors per track divide its count, the one its
-/// source most likely had: mkfs.fat's own for a disk without one, where
+/// Whether mkfs.fat is given `-a` for the FAT C: the source's FAT (its
+/// size in sectors) is no multiple of a cluster, so its mkfs didn't align
+/// its structures.  `mkfs_fat` and `fat_geometry` both go by it.
+fn fat_unaligned(c: &Value) -> bool {
+    let spc = num(c, "sectors_per_cluster").unwrap_or(0);
+    spc > 1 && num(c, "fat_sectors").is_some_and(|n| n % spc != 0)
+}
+
+/// The `-g HEADS/SECTORS` mkfs.fat is told for the FAT C on DEV, if any;
+/// UNALIGNED is whether it is also told `-a` (`fat_unaligned`).
+/// mkfs.fat (dosfstools 4.2) writes the geometry into the boot sector, and
+/// unless told `-a` rounds the filesystem's sector count down to whole
+/// tracks of it (its `setup_tables`, under `align_structures` only), which
+/// the target reports where it isn't told one.
+///
+/// The source's own, from its boot sector (`heads` and `sectors_per_track`,
+/// dumps since the review of F5, 2026-12-16), on every target: the FAT
+/// then has the source's sector count and the source's BPB, whatever the
+/// target reports (an NVMe namespace's 64/32, an eMMC's or a virtio disk's
+/// own).  With `-a` it always is, as nothing is rounded (PCLinuxOS's ESP,
+/// 16/63 and 585728 sectors, no whole tracks: 2026-12-17).  Without, as
+/// long as its count is whole tracks of it, as an aligned mkfs.fat makes
+/// it; one that isn't (made by another tool) keeps its count: the source's
+/// heads, with the sectors per track the rest picks.
+///
+/// Without them (an older dump), as before: QEMU's disks and the BIOS
+/// translation have 63 sectors to a track.  A source FAT of whole 63-sector
+/// tracks keeps its size there
+/// and is told nothing, as before, its geometry the target's; on an NVMe
+/// target (`reports_64_32`), which reports 32 sectors to a track, it is
+/// told 63 (F5, the user's decision of 2026-12-16): left to the device's
+/// 64/32, mkfs.fat made it whole 32-sector tracks, which in a partition of
+/// whole MiB is the whole partition, more than the source's.  Its heads are
+/// mkfs.fat's own for a FAT of that size where those have 63-sector tracks,
+/// else 255 (LBA-Assist's): the dump doesn't hold the source's.  Any other
+/// FAT is told a geometry whose sectors per track divide its count, the one
+/// its source most likely had: mkfs.fat's own for a disk without one, where
 /// that divides it (`mkfs_fat_default_geometry`: an image file's, as Tiny
 /// Hat's 16 MiB ESP of 32768 sectors has, 2/32, which a 63-sector disk made
 /// 32760); else Linux's 64/32 for a disk that reports none (NVMe's, a
 /// virtio disk's without one), where 32 divides it; else the largest
 /// sectors per track up to 63 that do.
-fn fat_geometry(c: &Value) -> Option<(u64, u64)> {
-    let total = num(c, "total_sectors").filter(|&t| t > 0 && t % 63 != 0)?;
+fn fat_geometry(c: &Value, dev: &str, unaligned: bool) -> Option<(u64, u64)> {
+    let total = num(c, "total_sectors").filter(|&t| t > 0)?;
+    // mkfs.fat takes 1 to 65535 of each, as the boot sector holds them.
+    let word = |k: &str| num(c, k).filter(|n| (1..=65535).contains(n));
+    let source = (word("heads"), word("sectors_per_track"));
+    if let (Some(h), Some(spt)) = source {
+        if unaligned || total % spt == 0 {
+            return Some((h, spt));
+        }
+    }
     let bps = num(c, "bytes_per_sector").filter(|&b| b > 0).unwrap_or(512);
     let (heads, spt) = mkfs_fat_default_geometry(total.saturating_mul(bps));
-    Some(if total % spt == 0 {
+    let (heads, spt) = if total % 63 == 0 {
+        let heads = if spt == 63 { heads } else { 255 };
+        if source.0.is_none() && !reports_64_32(dev) {
+            return None;
+        }
+        (heads, 63)
+    } else if total % spt == 0 {
         (heads, spt)
     } else if total % 32 == 0 {
         (64, 32)
     } else {
         (heads, (1..=63).rev().find(|s| total % s == 0).unwrap_or(1))
-    })
+    };
+    Some((source.0.unwrap_or(heads), spt))
+}
+
+/// Whether DEV is on a disk Linux gives 64 heads and 32 sectors to a track
+/// whatever its size: an NVMe namespace (the nvme driver's `getgeo`).
+fn reports_64_32(dev: &str) -> bool {
+    dev.strip_prefix("/dev/nvme").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The heads and sectors per track mkfs.fat 4.2 gives a disk of BYTES that
@@ -5519,7 +6839,7 @@ impl Builder<'_> {
             if self.names.mapping.target_of(&d.name).is_none() {
                 continue;
             }
-            if !d.content.is_null() {
+            if !d.content.is_null() && !self.leftover_under_table(d) {
                 out.push((d.name.clone(), d.content.clone()));
                 out.extend(crate::other::geli::inner_leaf(self.layout, &d.name));
             }
@@ -5572,9 +6892,56 @@ impl Builder<'_> {
         out
     }
 
+    /// Whether disk D's own content is a leftover under its partition table
+    /// (`probe-1`): a filesystem made on the whole disk before an MBR table
+    /// was written over it by a tool that didn't wipe (a scripted sfdisk),
+    /// whose superblock past sector 0 is still there.  The kernel made
+    /// partitions from the table, and nothing mounts or reads the whole
+    /// disk, so the table is what the disk holds: making that filesystem
+    /// on the whole target would wipe the table the partition stage has
+    /// just written.  (A FAT on the whole disk reads as a table with no
+    /// partitions, and stays.)  Members and containers, which assemble
+    /// judges, are left as they are.
+    fn leftover_under_table(&self, d: &Disk) -> bool {
+        if d.content.is_null()
+            || MADE_BY_ASSEMBLE.contains(&s(&d.content, "type").unwrap_or_default().as_str())
+            || d.parts.is_empty()
+            || d.table.as_ref().is_none_or(|t| t.kind != TableKind::Mbr)
+        {
+            return false;
+        }
+        let names = |list: &str, key: &str| {
+            self.layout
+                .arr(&["storage", list])
+                .iter()
+                .any(|e| e.get(key).and_then(Value::as_str) == Some(d.name.as_str()))
+        };
+        ![
+            ("fstab", "resolves_to"),
+            ("crypttab", "resolves_to"),
+            ("mounts", "device"),
+            ("swaps", "device"),
+            ("backup_sources", "device"),
+        ]
+        .iter()
+        .any(|(list, key)| names(list, key))
+    }
+
     fn format(&mut self) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut btrfs_done: Vec<String> = Vec::new();
+        for d in &self.layout.disks {
+            if self.names.mapping.target_of(&d.name).is_some() && self.leftover_under_table(d) {
+                self.notes.push(format!(
+                    "{}: the {}{} signature on the whole disk is a leftover under its partition table (nothing mounts the whole disk): it isn't made; its partitions are",
+                    d.name,
+                    s(&d.content, "type").unwrap_or_default(),
+                    s(&d.content, "label")
+                        .map(|l| format!(" \"{l}\""))
+                        .unwrap_or_default()
+                ));
+            }
+        }
         let mut on = OnMark::at(out.len());
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
@@ -5617,6 +6984,7 @@ impl Builder<'_> {
                 continue;
             };
             self.unmounted_lv_note(&src, &c);
+            self.unbacked_note(&src, &c);
             let why = format!(
                 "{src}: {ty}{}",
                 s(&c, "label")
@@ -5635,7 +7003,7 @@ impl Builder<'_> {
             let non_linux_swap = ty == "swap" && self.fam.is_some_and(|f| !f.on_linux());
             let bad_fs = (ty == "bcachefs"
                 && (c.get("encrypted").and_then(Value::as_bool) == Some(true)
-                    || num(&c, "nr_devices").unwrap_or(1) > 1))
+                    || num(&c, "nr_devices").unwrap_or(1) != 1))
                 || (ty == "jfs" && c.get("external_log").and_then(Value::as_bool) == Some(true));
             if !imaged
                 && !non_linux_swap
@@ -5667,6 +7035,9 @@ impl Builder<'_> {
             }
             match ty.as_str() {
                 "ext2" | "ext3" | "ext4" => {
+                    if let Some(p) = ext_bigalloc_problem(&c) {
+                        self.problems.push(format!("{src}: {p}"));
+                    }
                     out.push(Cmd {
                         argv: mke2fs(&dev, &c),
                         why: Some(why),
@@ -5691,6 +7062,11 @@ impl Builder<'_> {
                         on.add(self.disks_under(ld));
                     }
                     let logdev = logsrc.and_then(|ld| self.names.dev(&ld));
+                    // A realtime section (audit probe-5): mkfs.xfs would get
+                    // no -r rtdev=, and the mount the source's rtdev=.
+                    if let Some(rt) = num(&c, "realtime_blocks").filter(|&n| n > 0) {
+                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: its XFS has a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, so it can't restore this filesystem")).with("what", "xfs_realtime"));
+                    }
                     out.push(Cmd {
                         argv: mkfs_xfs(&dev, &c, logdev.as_deref()),
                         why: Some(why),
@@ -5785,6 +7161,13 @@ impl Builder<'_> {
                             )
                             .with("what", "bcachefs_encrypted"),
                         );
+                        continue;
+                    }
+                    // No devices: no bcachefs writes that.  An older dump
+                    // took a bcache superblock (whose magic bcachefs's first
+                    // versions kept) for bcachefs (audit r2stacks-4).
+                    if num(&c, "nr_devices") == Some(0) {
+                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: the dump records bcachefs with no devices (nr_devices 0), which is most likely a bcache device (the block-layer cache, not bcachefs) that this dump's bko-holt took for bcachefs: bko-holt load can't make bcache, and won't format it as bcachefs; dump again with this bko-holt to see what it is")).with("what", "bcache"));
                         continue;
                     }
                     if num(&c, "nr_devices").unwrap_or(1) > 1 {
@@ -5882,6 +7265,18 @@ impl Builder<'_> {
                     let c = self.other_newfs(&src, &dev);
                     out.extend(c);
                 }
+                // The block-layer cache (audit r2stacks-4): its backing
+                // and cache devices, and what is on bcache0.
+                "bcache" => self.coded(
+                    Problem::new(
+                        ProblemCode::Unsupported,
+                        format!(
+                            "{src}: a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, so it can't restore this layout",
+                            s(&c, "role").unwrap_or_else(|| "member".into())
+                        ),
+                    )
+                    .with("what", "bcache"),
+                ),
                 other => self.coded(
                     Problem::new(
                         ProblemCode::Unsupported,
@@ -6079,7 +7474,8 @@ impl Builder<'_> {
             {
                 continue;
             }
-            let o = s(e, "options").unwrap_or_default();
+            // fstab's \040 decoded, as libmount does (audit records-2).
+            let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
             names.extend(
                 o.split(',')
                     .filter_map(|x| x.strip_prefix("subvol="))
@@ -6393,6 +7789,26 @@ impl Builder<'_> {
     ) {
         let top = top.to_string();
         let squota = self.btrfs_squota(fs);
+        // In the restore stage (AFTER), a qgroup or a membership an
+        // earlier attempt made is there already, and btrfs refuses it
+        // again with EEXIST: that one is taken as made (Try again, Go on
+        // after a reboot: audit meta-3).  Any other failure fails.
+        let made_once = |argv: &[&str]| -> Cmd {
+            if !after {
+                return Cmd::new(argv);
+            }
+            let mut a: Vec<String> = vec![
+                "sh".into(),
+                "-c".into(),
+                "o=$(LC_ALL=C \"$@\" 2>&1) && exit 0; case $o in *'File exists'*) exit 0 ;; esac; printf '%s\\n' \"$o\" >&2; exit 1".into(),
+                "sh".into(),
+            ];
+            a.extend(argv.iter().map(|w| (*w).to_string()));
+            Cmd {
+                argv: a,
+                ..Cmd::default()
+            }
+        };
         let here = |id: &str| -> String {
             id.strip_prefix("0/")
                 .and_then(|n| n.parse::<u64>().ok())
@@ -6426,7 +7842,7 @@ impl Builder<'_> {
             for q in &qgroups {
                 let Some(id) = s(q, "qgroupid") else { continue };
                 if !id.starts_with("0/") && !(squota && after) {
-                    out.push(Cmd::new(&["btrfs", "qgroup", "create", &id, &top]));
+                    out.push(made_once(&["btrfs", "qgroup", "create", &id, &top]));
                 }
             }
             for q in &qgroups {
@@ -6443,7 +7859,7 @@ impl Builder<'_> {
                     .flatten()
                     .filter_map(Value::as_str)
                 {
-                    out.push(Cmd::new(&[
+                    out.push(made_once(&[
                         "btrfs",
                         "qgroup",
                         "assign",
@@ -6487,6 +7903,10 @@ impl Builder<'_> {
             return;
         }
         let share = !self.opts.btrfs_copy;
+        // Every mount point the backup read: one of another filesystem at
+        // or above a path where a subvolume would show again means the
+        // backup holds that filesystem's files there, not an alias's.
+        let others = crate::load::shared::backup_mount_points(&self.layout.v);
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let Some(uuid) = s(&fs, "uuid") else { continue };
             let strip = |p: &str| {
@@ -6531,6 +7951,12 @@ impl Builder<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(5);
             let mut mounts = Vec::new();
+            // The noauto lines the source hadn't mounted, which the mount
+            // stage doesn't mount either (load/unlisted.rs): no mount
+            // point of the backup's.  Their subvolumes are planned where
+            // another mount shows them (the top level's at /mnt/pool), as
+            // any unmounted subvolume is (audit, btrfs noauto subvolume).
+            let mut unmounted = Vec::new();
             for e in self.layout.arr(&["storage", "fstab"]) {
                 if s(e, "type").as_deref() != Some("btrfs")
                     || !s(e, "resolves_to").is_some_and(|r| devs.contains(&r))
@@ -6540,7 +7966,11 @@ impl Builder<'_> {
                 let Some(target) = s(e, "file").filter(|f| f.starts_with('/')) else {
                     continue;
                 };
-                let o = s(e, "options").unwrap_or_default();
+                let skip = s(e, "resolves_to").is_some_and(|r| {
+                    self.noauto_unmounted_kind(e, &target, &r) == Some(false)
+                });
+                // fstab's \040 decoded, as libmount does (audit records-2).
+                let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
                 let opt = |k: &str| {
                     o.split(',')
                         .find_map(|x| x.strip_prefix(k).map(str::to_string))
@@ -6561,7 +7991,11 @@ impl Builder<'_> {
                     },
                 };
                 if let Some(subvol) = subvol {
-                    mounts.push(Mount { target, subvol });
+                    if skip {
+                        unmounted.push(Mount { target, subvol });
+                    } else {
+                        mounts.push(Mount { target, subvol });
+                    }
                 }
             }
             // The source's mounts of it that no fstab line made (a mount by
@@ -6590,7 +8024,8 @@ impl Builder<'_> {
             let ts: Vec<(String, String)> = subs
                 .iter()
                 .filter_map(|x| {
-                    timeshift_snapshot(&x.path, &mounts).map(|n| (x.path.clone(), n.to_string()))
+                    timeshift_snapshot(&x.path, &mounts, &others)
+                        .map(|n| (x.path.clone(), n.to_string()))
                 })
                 .collect();
             if !ts.is_empty() {
@@ -6612,7 +8047,23 @@ impl Builder<'_> {
                 self.timeshift
                     .insert(uuid.clone(), ts.into_iter().map(|(p, _)| p).collect());
             }
-            let mut plan = crate::load::shared::plan(&subs, &mounts);
+            for u in unmounted {
+                let at = u.target.trim_end_matches('/');
+                let at = if at.is_empty() { "/" } else { at };
+                // One a mount stage's mount shows at its own target (an
+                // fstab line's, or a mount by no fstab line that
+                // `unlisted_btrfs` added: @data by hand at /data): its
+                // files come back there.
+                if let Some(m) = mounts.iter().find(|m| m.subvol == u.subvol) {
+                    let via = m.target.clone();
+                    self.noauto_btrfs.insert(at.to_string(), (u.subvol, via));
+                    continue;
+                }
+                if let Some(via) = crate::load::shared::backup_path(&mounts, &others, &u.subvol) {
+                    self.noauto_btrfs.insert(at.to_string(), (u.subvol, via));
+                }
+            }
+            let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
             if share {
                 self.notes
                     .extend(plan.notes.iter().map(|n| format!("btrfs {uuid}: {n}")));
@@ -6761,6 +8212,56 @@ impl Builder<'_> {
         }
         self.clone_notes();
         self.illumos_be_notes();
+        self.unmounted_note();
+    }
+
+    /// The datasets the dump found unmounted, so a backup has no source for
+    /// them, that held more than 1 MiB (freebsd-bs1's `check_coverage`
+    /// threshold, which empty containers stay under): made empty, said
+    /// (audit zfs-8), as a locked boot environment is by the dump.  Only
+    /// where the dump lists its backup sources (older ones don't) and has
+    /// none for the dataset.
+    fn unmounted_note(&mut self) {
+        let Some(sources) = self
+            .layout
+            .v
+            .at(&["storage", "backup_sources"])
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let backed: Vec<String> = sources.iter().filter_map(|b| s(b, "source")).collect();
+        let empty: Vec<String> = self
+            .layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter(|d| {
+                s(d, "type").as_deref() == Some("filesystem")
+                    && s(d, "mounted").as_deref() == Some("no")
+                    && num(d, "referenced").is_some_and(|r| r > 1 << 20)
+                    && s(d, "name").is_some_and(|n| !backed.contains(&n))
+            })
+            .filter_map(|d| {
+                Some(format!(
+                    "{} ({})",
+                    s(d, "name")?,
+                    crate::report::human(num(d, "referenced")?)
+                ))
+            })
+            .collect();
+        if empty.is_empty() {
+            return;
+        }
+        let (shown, more) = empty.split_at(empty.len().min(10));
+        self.notes.push(format!(
+            "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}{}; they are made empty (mount them, or load their keys, and dump and back up again to have them)",
+            shown.join(", "),
+            if more.is_empty() {
+                String::new()
+            } else {
+                format!(" and {} more", more.len())
+            }
+        ));
     }
 
     fn make_dataset(&mut self, ds: &Value, out: &mut Vec<Cmd>) {
@@ -7054,7 +8555,7 @@ impl Builder<'_> {
         }) {
             return None;
         }
-        let opts = s(e, "options").unwrap_or_default();
+        let opts = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
         let subvol = opts.split(',').find_map(|o| o.strip_prefix("subvol="));
         let root = match subvol {
             Some(v) => format!("/{}", v.trim_start_matches('/')),
@@ -7073,6 +8574,69 @@ impl Builder<'_> {
             // The last one mounted there is the one seen.
             .rfind(|m| s(m, "root").as_deref() == Some(root.as_str()))
             .and_then(|m| s(m, "device"))
+    }
+
+    /// SRC's filesystem type when the format stage leaves it empty
+    /// (`format`'s ntfs and exfat arm: BackOtter makes neither).
+    fn left_empty(&self, src: &str) -> Option<String> {
+        self.layout
+            .content(src)
+            .and_then(|c| s(c, "type"))
+            .filter(|t| matches!(t.as_str(), "ntfs" | "exfat"))
+    }
+
+    /// The mount stage's note for fstab line E (at FILE, of type TY) on
+    /// SRC, whose FS `left_empty` gives: not mounted, and what the backup
+    /// has under FILE left out of the restore (`left_empty_globs`): put into
+    /// the filesystem below, it would be hidden there once the partition
+    /// holds a filesystem again, and took that filesystem's space, a Windows
+    /// volume bigger than its free space ending the restore on ENOSPC (the
+    /// VM's W2); a WARNING when the line would make the restored system's
+    /// boot wait for it.  BELOW: a mount point of the restore under FILE,
+    /// whose files the backup holds there too: then nothing is left out,
+    /// and the files go into the filesystem below, as before.
+    fn left_empty_note(
+        &mut self,
+        e: &Value,
+        file: &str,
+        ty: &str,
+        src: &str,
+        fs: &str,
+        below: bool,
+    ) {
+        let opts = s(e, "options").unwrap_or_default();
+        let waits = !opts
+            .split(',')
+            .any(|o| matches!(o, "nofail" | "noauto" | "x-systemd.automount"));
+        let mut n = if below {
+            format!(
+                "fstab's {file} ({ty}) is on {src}, whose {fs} the format stage leaves empty: not mounted for the restore, so what the backup has under {file} is restored into the filesystem below, under that directory, and takes its space"
+            )
+        } else {
+            format!(
+                "fstab's {file} ({ty}) is on {src}, whose {fs} the format stage leaves empty: not mounted for the restore, and what the backup has under {file} is left out of the restore (the directory itself restored), so that it neither fills the filesystem below nor lies hidden there; the snapshot keeps it, for a restore by hand once {src} holds a filesystem again"
+            )
+        };
+        if waits {
+            n = format!(
+                "WARNING: {n}; the line has no nofail, so the restored system's boot can wait for that {fs} and stop (systemd's emergency mode) until the partition is formatted or the line gets nofail"
+            );
+        }
+        self.notes.push(n);
+    }
+
+    /// The restore's exclusions for `left_empty_paths`: what the backup has
+    /// under each, its directory kept.
+    fn left_empty_globs(&self) -> Vec<String> {
+        self.left_empty_paths
+            .iter()
+            .map(|p| {
+                format!(
+                    "!{}/**",
+                    super::shared::glob_literal(p.trim_end_matches('/'))
+                )
+            })
+            .collect()
     }
 
     fn mount(&mut self) -> Vec<Cmd> {
@@ -7127,6 +8691,9 @@ impl Builder<'_> {
         } else {
             self.layout.arr(&["storage", "fstab"])
         };
+        // (fstab line, file, type, source, filesystem) of the lines on an
+        // NTFS or exFAT left empty (`left_empty`), not mounted.
+        let mut left_empty: Vec<(Value, String, String, String, String)> = Vec::new();
         for e in fstab {
             let file = s(e, "file").unwrap_or_default();
             let ty = s(e, "type").unwrap_or_default();
@@ -7193,6 +8760,25 @@ impl Builder<'_> {
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));
                 continue;
             };
+            // NTFS and exFAT: format leaves the partition empty, so there is
+            // nothing to mount, and a mount of it would fail after the
+            // disks were written, before the restore (audit r2stacks-2).
+            // On a disk this run doesn't partition, a node that holds that
+            // filesystem now (the source's own disk in place: a resume, an
+            // `--only mount`) is mounted as found, as it always was, and the
+            // backup's files under it go back into it
+            // (`Mapping::windows_found`).
+            if let Some(fs) = self.left_empty(&src) {
+                if self.names.mapping.windows_found.contains(&src) {
+                    self.notes.push(format!(
+                        "fstab's {file} ({ty}) is on {src}, whose {fs} is on {dev} already, which this run doesn't partition: mounted for the restore as found, so what the backup has under {file} is restored into it"
+                    ));
+                } else {
+                    // Said once the tree's mount points are all known.
+                    left_empty.push((e.clone(), file.clone(), ty.clone(), src.clone(), fs));
+                    continue;
+                }
+            }
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
@@ -7207,13 +8793,25 @@ impl Builder<'_> {
                 ));
                 continue;
             }
+            // A noauto line the source hadn't mounted: not in the backup
+            // (load/unlisted.rs).
+            if self.noauto_unmounted(e, &file, &src) {
+                continue;
+            }
             if fell_back {
                 self.notes.push(format!(
                     "fstab's {file} ({}, {ty}) names no device the dump could resolve; mounted from {src}, which the source had mounted there when it was dumped, so that the backup's files under {file} go back on it",
                     s(e, "spec").unwrap_or_default()
                 ));
             }
-            let mut opts = mount_options(&s(e, "options").unwrap_or_default());
+            // The options as libmount gives them to the kernel on the
+            // source: fstab(5)'s octal escapes decoded (`subvol=@VirtualBox\040VMs`
+            // is the subvolume `@VirtualBox VMs`); `mount -o` on a command
+            // line decodes nothing (audit records-2).  The dump keeps
+            // fstab's spelling, which --reformat writes back.
+            let mut opts = mount_options(&crate::mounts::unescape(
+                &s(e, "options").unwrap_or_default(),
+            ));
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /
             // holds (load/transactional.rs).
@@ -7269,11 +8867,34 @@ impl Builder<'_> {
                     format!("{opts},compress-force=zstd")
                 };
             }
+            // An ext whose superblock says panic (tune2fs -e panic, which
+            // format keeps) and whose fstab names no errors=: mounted for
+            // the restore with errors=remount-ro, so that an error there (a
+            // failing or full target) fails the stage, settle seeing the
+            // read-only superblock, instead of panicking the rescue system
+            // mid-restore.  A mount option only: the superblock keeps the
+            // source's.
+            let calm = matches!(ty.as_str(), "ext2" | "ext3" | "ext4")
+                && !opts.split(',').any(|o| o.starts_with("errors="))
+                && self
+                    .layout
+                    .content(&src)
+                    .and_then(|c| s(c, "errors_behavior"))
+                    .is_some_and(|e| e == "panic");
+            if calm {
+                opts = if opts == "defaults" {
+                    "errors=remount-ro".to_string()
+                } else {
+                    format!("{opts},errors=remount-ro")
+                };
+            }
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
                 file.clone(),
                 if force {
                     c.why("compress-force=zstd: the source's btrfs is zstd-compressed, and no property or fstab option says so")
+                } else if calm {
+                    c.why("errors=remount-ro for the restore only: the source's ext superblock says panic on an error (kept), which here would panic the rescue system instead of failing the stage")
                 } else {
                     c
                 },
@@ -7483,6 +9104,17 @@ impl Builder<'_> {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
+        // The NTFS and exFAT lines not mounted: what the backup has under
+        // them left out of the restore, unless a mount point of the tree is
+        // below one (its files are there in the backup too).
+        for (e, file, ty, src, fs) in left_empty {
+            let under = format!("{}/", file.trim_end_matches('/'));
+            let below = ms.iter().any(|(p, _)| p.starts_with(&under));
+            self.left_empty_note(&e, &file, &ty, &src, &fs, below);
+            if !below {
+                self.left_empty_paths.push(file);
+            }
+        }
         if !ms.iter().any(|(p, _)| p == "/")
             && snapcore.is_none()
             && tinyhat.is_none()
@@ -7615,9 +9247,25 @@ impl Builder<'_> {
         // What the aliases' and shared snapshots' exclusions leave out below
         // those directories stays out, and a directory below that comes
         // through again: each glob after those of the paths above it.
+        // Mount points below an alias let through again (Plan::globs), and
+        // --reformat's likewise: positive globs too (audit meta-1).
+        let mounts_let_through = self.btrfs.values().any(super::shared::Plan::lets_through)
+            || self
+                .layout
+                .arr(&["load_reformat", "restore_globs"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|g| !g.starts_with('!'));
         let ordered = super::shared::let_through_in_order(&globs, alias_mps);
         globs.extend(ordered);
-        let pool_globs = self.left_out_pool_globs();
+        let mut pool_globs = self.left_out_pool_globs();
+        let pools_left_out = !pool_globs.is_empty();
+        // What the backup has under an NTFS or exFAT left empty and not
+        // mounted (`left_empty_note`): with the pools' exclusions, which it
+        // is like (a path whose filesystem isn't restored).
+        let empty_globs = self.left_empty_globs();
+        let windows_left_out = !empty_globs.is_empty();
+        pool_globs.extend(empty_globs);
         let reformat_globs: Vec<String> = self
             .layout
             .arr(&["load_reformat", "restore_globs"])
@@ -7705,7 +9353,7 @@ impl Builder<'_> {
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
         // first, once (illumos' BE globs may have it already).
-        if alias_mps_any && globs.first().is_none_or(|g| g != "**") {
+        if (alias_mps_any || mounts_let_through) && globs.first().is_none_or(|g| g != "**") {
             globs.insert(0, "**".into());
         }
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
@@ -7807,8 +9455,12 @@ impl Builder<'_> {
                             "left out of the restore: the raw partitions' images, written to their partitions after it"
                         }
                     }
-                } else if only_pools {
+                } else if only_pools && !windows_left_out {
                     "left out of the restore: the files of the pools --pools leaves untouched"
+                } else if only_pools && !pools_left_out {
+                    "left out of the restore: the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
+                } else if only_pools {
+                    "left out of the restore: the files of the pools --pools leaves untouched, and those under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
                 } else if only_reformat {
                     "left out of the restore (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
                 } else if alias_mps_any {
@@ -7816,10 +9468,20 @@ impl Builder<'_> {
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };
-                if twice_any && !only_twice {
-                    format!("{base}; and {twice_why}; and {bko_why}")
+                let below = if mounts_let_through {
+                    "; what is mounted below an alias (another filesystem, another subvolume) restored all the same, the backup holding it there"
                 } else {
-                    format!("{base}; and {bko_why}")
+                    ""
+                };
+                let windows = if windows_left_out && !only_pools {
+                    "; the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
+                } else {
+                    ""
+                };
+                if twice_any && !only_twice {
+                    format!("{base}{below}{windows}; and {twice_why}; and {bko_why}")
+                } else {
+                    format!("{base}{below}{windows}; and {bko_why}")
                 }
             };
             let why = if zimaos_any {
@@ -7863,6 +9525,7 @@ impl Builder<'_> {
             return with_repo_env(out, &repo_env);
         }
         let mut out = pre;
+        out.extend(self.shared_ro_off());
         out.push(Cmd {
             argv: a,
             why,
@@ -7982,6 +9645,65 @@ impl Builder<'_> {
         None
     }
 
+    /// The read-only flags an earlier attempt of this stage set on the
+    /// shared snapshots (and their children) it made, taken off before the
+    /// main restore: that sets the owner, mode and times of each snapshot's
+    /// own directory (only what is in it is left out), which a read-only
+    /// subvolume refuses (EROFS), and the snapshot's exact restore writes in
+    /// it.  The stage sets them again at its end.  Nothing is there on a
+    /// first run; this is for Try again and Go on after a reboot (audit
+    /// meta-3).  The top level is mounted for it, and unmounted again
+    /// whatever happens.
+    fn shared_ro_off(&mut self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
+            let uuid = s(&fs, "uuid").unwrap_or_default();
+            let Some(plan) = self
+                .btrfs
+                .get(&uuid)
+                .cloned()
+                .filter(|p| !p.shared.is_empty())
+            else {
+                continue;
+            };
+            let top = btrfs_top(&uuid);
+            let ro: Vec<String> = plan
+                .shared
+                .iter()
+                .flat_map(|x| {
+                    x.children
+                        .iter()
+                        .filter(|c| c.readonly)
+                        .map(|c| c.path.clone())
+                        .chain(x.readonly.then(|| x.path.clone()))
+                })
+                .map(|p| shell_quote(&format!("{top}/{p}")))
+                .collect();
+            if ro.is_empty() {
+                continue;
+            }
+            let Some(dev) = self.btrfs_dev(&uuid, Some(&fs)) else {
+                continue;
+            };
+            let qt = shell_quote(&top);
+            out.push(
+                Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "mkdir -p {qt} && mount -t btrfs -o subvolid=5,noatime {} {qt} || exit; s=0; for d in {}; do if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then btrfs property set -ts \"$d\" ro false || s=1; fi; done; umount {qt} || exit; exit $s",
+                        shell_quote(&dev),
+                        ro.join(" ")
+                    ),
+                ])
+                .why(format!(
+                    "btrfs {uuid}: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)"
+                )),
+            );
+        }
+        out
+    }
+
     /// Each btrfs's shared snapshots, once the main restore is done: in the
     /// source's ID order, each a snapshot of its base, then made exact from
     /// the backup (rustic-bko restore --exact); then the read-only flags,
@@ -8020,15 +9742,25 @@ impl Builder<'_> {
                 .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
             let mut placeholders = Vec::new();
             for x in &plan.shared {
+                let d = format!("{top}/{}", x.path);
+                // Made only where neither it nor the snapshot it comes
+                // before is there: an earlier attempt's are kept, as are
+                // the IDs they burnt (Try again, Go on: audit meta-3).
                 for n in &x.placeholders {
                     let ph = format!("{top}/.bko-holt-placeholder-{n}");
+                    let (qph, qd) = (shell_quote(&ph), shell_quote(&d));
                     out.push(
-                        Cmd::new(&["btrfs", "subvolume", "create", &ph])
-                            .why(format!("burns ID {n}, unused on the source")),
+                        Cmd::new(&[
+                            "sh",
+                            "-c",
+                            &format!(
+                                "[ -e {qph} ] || {{ [ -d {qd} ] && [ \"$(stat -c %i {qd})\" = 256 ]; }} || btrfs subvolume create {qph}"
+                            ),
+                        ])
+                        .why(format!("burns ID {n}, unused on the source")),
                     );
                     placeholders.push(ph);
                 }
-                let d = format!("{top}/{}", x.path);
                 let parent = d
                     .rsplit_once('/')
                     .map_or(top.clone(), |(p, _)| p.to_string());
@@ -8067,11 +9799,18 @@ impl Builder<'_> {
                 let unflag = format!("{} clear-restricting-flags", shell_quote(&exe));
                 let (mut kids_snap, mut kids_empty, mut kids_ids) =
                     (String::new(), String::new(), String::new());
+                // The same, run again over what an earlier attempt made
+                // (audit meta-3): a child that is there is kept (its ID
+                // the plan's), one that isn't made as above, its
+                // placeholders only where they aren't there.
+                let (mut kids_again, mut kids_empty_again) = (String::new(), String::new());
                 for c in &x.children {
-                    let mut ph = String::new();
+                    let (mut ph, mut ph_again) = (String::new(), String::new());
                     for n in &c.placeholders {
                         let p = format!("{top}/.bko-holt-placeholder-{n}");
-                        ph += &format!("btrfs subvolume create {} && ", shell_quote(&p));
+                        let qp = shell_quote(&p);
+                        ph += &format!("btrfs subvolume create {qp} && ");
+                        ph_again += &format!("{{ [ -e {qp} ] || btrfs subvolume create {qp}; }} && ");
                         placeholders.push(p);
                     }
                     let qc = format!("\"$d\"/{}", shell_quote(&c.rest));
@@ -8093,6 +9832,23 @@ impl Builder<'_> {
                     kids_empty += &format!(
                         "{ph}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc} && "
                     );
+                    let have = format!("[ -d {qc} ] && [ \"$(stat -c %i {qc})\" = 256 ]");
+                    let kept = if c.base.is_some() {
+                        format!("{unflag} {qc}")
+                    } else {
+                        ":".to_string()
+                    };
+                    kids_again += &format!(
+                        "if {have}; then {kept}; else {ph_again}rm -rf -- {qc} && mkdir -p \"$(dirname {qc})\" && {make}{}; fi && ",
+                        if c.base.is_some() {
+                            format!(" && {unflag} {qc}")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    kids_empty_again += &format!(
+                        "if {have}; then :; else {ph_again}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc}; fi && "
+                    );
                     let (cp, cid) = (dq_escape(&c.path), c.new_id);
                     kids_ids += &format!(
                         "; cid=$(btrfs inspect-internal rootid {qc}) && [ \"$cid\" = {cid} ] || echo \"{cp}: ID $cid here, {cid} in the plan\""
@@ -8100,9 +9856,15 @@ impl Builder<'_> {
                 }
                 // The directory it's in keeps its times (snapper's N/, with
                 // info.xml), which rmdir and the snapshot would change.
+                // Run again (Try again, Go on after a reboot: audit
+                // meta-3), it finds the subvolume an earlier attempt made,
+                // kept with its ID: a snapshot (it has a parent UUID) is
+                // made exact from the backup again, one made empty stays.
                 let script = format!(
                     "d={qd}; p={qp}; mkdir -p \"$p\" && touch -r \"$p\" {RUN_DIR}/times.ref || exit; \
                      if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" != 256 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\" && btrfs subvolume snapshot {qb} \"$d\" && {unflag} \"$d\" && {kids_snap}RUSTIC_STRICT_EXIT=true {r}; \
+                     elif [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ] && btrfs subvolume show \"$d\" | grep -q 'Parent UUID:[[:space:]]*[0-9a-fA-F]'; then echo \"{qpath}: an earlier attempt's snapshot, made exact again\" && {unflag} \"$d\" && {kids_again}RUSTIC_STRICT_EXIT=true {r}; \
+                     elif [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then {kids_empty_again}echo \"{qpath}: not in the backup; made empty (an earlier attempt's, kept)\"; \
                      else btrfs subvolume create \"$d\" && {kids_empty}echo \"{qpath}: not in the backup; made empty\"; fi || exit; \
                      touch -r {RUN_DIR}/times.ref \"$p\" || exit; \
                      id=$(btrfs inspect-internal rootid \"$d\") && [ \"$id\" = {id} ] || echo \"{qpath}: ID $id here, {id} in the plan\"{kids_ids}"
@@ -8143,17 +9905,17 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["sh", "-c", &script]).why(why).archiver());
             }
             if !placeholders.is_empty() {
-                let mut a = vec![
-                    "btrfs".to_string(),
-                    "subvolume".into(),
-                    "delete".into(),
-                    "--commit-after".into(),
-                ];
-                a.extend(placeholders);
-                out.push(Cmd {
-                    argv: a,
-                    ..Cmd::default()
-                });
+                // Those there: a run again after an attempt that deleted
+                // them, or made a snapshot without them, has fewer.
+                let list: Vec<String> = placeholders.iter().map(|p| shell_quote(p)).collect();
+                out.push(Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "set --; for p in {}; do [ ! -e \"$p\" ] || set -- \"$@\" \"$p\"; done; [ $# -eq 0 ] || btrfs subvolume delete --commit-after \"$@\"",
+                        list.join(" ")
+                    ),
+                ]));
                 out.push(
                     Cmd::new(&["btrfs", "subvolume", "sync", &top])
                         .why("the placeholders gone before quotas are on (no qgroups for them)"),
@@ -8474,8 +10236,14 @@ impl Builder<'_> {
     /// file is gone before anything from the restored system runs
     /// (holt-json.md's open question 25, approved 2026-12-10 by the user).
     fn boot(&mut self) -> Vec<Cmd> {
+        let stage = self.boot_stage();
+        // A disk that boots by BIOS too, whose BIOS boot code this stage
+        // doesn't write (load/biosboot.rs): a WARNING.
+        if self.fam.is_none() {
+            self.bios_core_note(&stage);
+        }
         let (keys, mut out): (Vec<Cmd>, Vec<Cmd>) =
-            self.boot_stage().into_iter().partition(|c| c.key_step);
+            stage.into_iter().partition(|c| c.key_step);
         let at = usize::from(out.first().is_some_and(Cmd::is_note));
         let mut first = keys;
         first.push(Cmd::keys_wipe());
@@ -8600,12 +10368,19 @@ impl Builder<'_> {
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
-        // put back as restored when the chroot's work is done.
+        // put back as restored when the chroot's work is done.  Kept only
+        // when no copy is kept yet (audit cmds2-5): a boot stage that
+        // stopped or failed between the two leaves the chroot's rewrite in
+        // the tree, and a run again keeps the first run's copy, not that.
+        // The copy is made under .new names and renamed, the parent's
+        // mtime last (it says the copy is whole); the put-back removes it,
+        // and so do the restore and partition stages (exec.rs: a new tree).
         let devdir = format!("{t}/etc/lvm/devices");
         let (qdevdir, qlvm) = (shell_quote(&devdir), shell_quote(&format!("{t}/etc/lvm")));
-        out.push(Cmd::new(&["sh", "-c", &format!("rm -rf {RUN_DIR}/lvm-devices; [ ! -d {qdevdir} ] || {{ cp -a {qdevdir} {RUN_DIR}/lvm-devices && touch -r {qlvm} {RUN_DIR}/lvm-devices.parent; }}")]).why("the restored LVM devices file, kept"));
+        let kept = format!("{RUN_DIR}/lvm-devices");
+        out.push(Cmd::new(&["sh", "-c", &format!("[ ! -e {kept}.parent ] || exit 0; rm -rf {kept} {kept}.new {kept}.parent.new; [ ! -d {qdevdir} ] || {{ cp -a {qdevdir} {kept}.new && touch -r {qlvm} {kept}.parent.new && mv {kept}.new {kept} && mv {kept}.parent.new {kept}.parent; }}")]).why("the restored LVM devices file, kept (unless a boot stage that didn't end kept it)"));
         let lvm_devices_back =
-            Cmd::new(&["sh", "-c", &format!("[ ! -d {RUN_DIR}/lvm-devices ] || {{ rm -rf {qdevdir} && cp -a {RUN_DIR}/lvm-devices {qdevdir} && touch -r {RUN_DIR}/lvm-devices.parent {qlvm}; }}")]).why("the restored LVM devices file, put back");
+            Cmd::new(&["sh", "-c", &format!("[ ! -d {kept} ] || {{ rm -rf {qdevdir} && cp -a {kept} {qdevdir} && touch -r {kept}.parent {qlvm} && rm -rf {kept} {kept}.parent; }}")]).why("the restored LVM devices file, put back");
         for d in ["dev", "proc", "sys", "run"] {
             out.push(Cmd::new(&[
                 "mount",
@@ -9414,21 +11189,45 @@ impl Builder<'_> {
             // crypttab's key field `none`), as the format stage found it
             // (luks: there when the dump was made, a file in the restored
             // tree, a name a temporary key can be kept under).
-            let (k, hook) = match tab
+            // Or one the source's dump found opening it though crypttab
+            // doesn't name it (`content.key_files`, load/lukskeys.rs), back
+            // in the source's key slot at its cost.
+            let (k, hook, untabbed): (String, bool, Option<UntabbedKey>) = match tab
                 .as_ref()
                 .and_then(|e| s(e, "key_file"))
                 .filter(|k| !matches!(k.as_str(), "none" | "-" | ""))
             {
-                Some(k) => (k, false),
+                Some(k) => (k, false, None),
                 None if tab.as_ref().is_some_and(|e| Self::keyctl_key(e).is_some())
                     || temp_key_name(&open_as).is_none() =>
                 {
                     continue;
                 }
-                None => match self.encrypt_hook_key(&name, &open_as) {
-                    Some(HookKey::Add(k)) => (k, true),
+                None => match self.untabbed_key(&name, &open_as) {
+                    Some(Untabbed::Add(u)) => (u.path.clone(), true, Some(u)),
                     _ => continue,
                 },
+            };
+            // The recorded slot and cost (none for crypttab's key file, or
+            // a hook's the dump didn't record: as before).
+            let slot_opts = untabbed.as_ref().map(UntabbedKey::add_options).unwrap_or_default();
+            // A recorded key file is the one the dump tried: a regular
+            // file in the restored tree, reached through no link (else
+            // cryptsetup would read another file, maybe the rescue
+            // system's).  Anything else gets no key slot, and a warning;
+            // the step goes on (the temporary key is still removed, the
+            // new passphrase's slot stays): crypttab doesn't name the
+            // file, and nothing at boot needs it.
+            let plain = |body: String| match untabbed.as_ref().filter(|u| u.recorded) {
+                Some(_) => {
+                    let (r, tq) = (shell_quote(&format!("{t}{k}")), shell_quote(t));
+                    format!(
+                        "if [ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f {tq})\"{} ]; then {body}; else echo {} >&2; fi",
+                        shell_quote(&k),
+                        shell_quote(&format!("warning: {open_as}: the restored {k} isn't a regular file in the restored tree (a link, or missing): no key slot of it is added")),
+                    )
+                }
+                None => body,
             };
             let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
@@ -9469,18 +11268,51 @@ impl Builder<'_> {
                 .filter(|(n, _)| matches!(*n, "keyfile-offset" | "keyfile-size"))
                 .map(|(n, v)| (n, v.to_string()))
                 .collect();
-            let new_slice: String = slice
+            // crypttab's key-slot=N names the key file's keyslot (luks left
+            // it free): made there, and tested there alone, since one in
+            // another keyslot doesn't open it at boot.  Not the encrypt
+            // hook's file, which crypttab doesn't name.
+            let header = self
+                .layout
+                .slaves(&name)
+                .first()
+                .and_then(|u| self.layout.content(u))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let version = s(&header, "version").unwrap_or_else(|| "2".into());
+            let pin = crypttab_key_slot(&e, &version).ok().flatten().filter(|_| !hook);
+            // The keyslot costs what the source's did (key_file_keyslot_cost),
+            // not what cryptsetup benchmarks here.  A key file the dump
+            // found in its own keyslot has that keyslot's cost already
+            // (`slot_opts`, load/lukskeys.rs): that one, not a guess.
+            let recorded_cost = untabbed.as_ref().is_some_and(|u| !u.cost.is_empty());
+            let mut new_slice: String = (if recorded_cost {
+                Vec::new()
+            } else {
+                key_file_keyslot_cost(&header, &version, pin)
+            })
                 .iter()
-                .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v)))
+                .map(|a| format!(" {}", shell_quote(a)))
                 .collect();
+            new_slice.extend(
+                slice
+                    .iter()
+                    .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v))),
+            );
+            if let Some(n) = pin {
+                new_slice.push_str(&format!(" --key-slot={n}"));
+            }
+            let key_test = |key: &str, u: &str, opens: &str, not: &str| match pin {
+                Some(n) => luks_key_test_slot(key, n, u, opens, not),
+                None => luks_key_test(key, u, opens, not),
+            };
             let test_slice: String = slice
                 .iter()
                 .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
                 .collect();
-            let of_hook = if hook {
-                " (mkinitcpio's FILES=, which its encrypt hook opens it with)"
-            } else {
-                ""
+            let of_hook = match &untabbed {
+                Some(u) => format!(" ({})", u.origin()),
+                None => String::new(),
             };
             if let Some(given) = self.opts.key_file(&open_as) {
                 // Not a file in the restored tree (Debian's keyscript=
@@ -9506,7 +11338,7 @@ impl Builder<'_> {
                     shell_quote(&under),
                 );
                 out.push(
-                    Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}"))])
+                    Cmd::new(&["sh", "-c", &plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}")))])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
                         .key_step(),
                 );
@@ -9547,7 +11379,7 @@ impl Builder<'_> {
                 out.push(
                     Cmd::new(&["sh", "-c", &format!(
                         "{}; [ ! -e {x} ] || {{ {}; }}",
-                        luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit")),
+                        plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"))),
                         luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
                     )])
                         .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
@@ -9564,7 +11396,7 @@ impl Builder<'_> {
                 shell_quote(&under),
             );
             out.push(
-                Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
+                Cmd::new(&["sh", "-c", &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );
@@ -10152,7 +11984,7 @@ impl Builder<'_> {
     }
 
     /// grub-install / grub-mkconfig, or Fedora's grub2-*.
-    fn grub_tool(&self, what: &str) -> &'static str {
+    pub(crate) fn grub_tool(&self, what: &str) -> &'static str {
         match (self.grub_dir() == "/boot/grub2", what) {
             (true, "install") => "grub2-install",
             (true, _) => "grub2-mkconfig",
@@ -10299,11 +12131,87 @@ impl Builder<'_> {
                             .str_at(&["boot", "initramfs", "resume"])
                             .is_none_or(|r| r == "auto") =>
                 {
-                    Cmd::new(&["chroot", t, "sh", "-c", UPDATE_INITRAMFS_RESUME])
+                    self.crypt_swaps_view(
+                        t,
+                        Cmd::new(&["chroot", t, "sh", "-c", UPDATE_INITRAMFS_RESUME]),
+                    )
                 }
+                // A LUKS swap in crypttab: its line in the images kept too
+                // (CRYPT_SWAPS_VIEW); none, update-initramfs as it is.
+                Some("initramfs-tools") => self.crypt_swaps_view(
+                    t,
+                    Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
+                ),
                 _ => Cmd::new(&["chroot", t, "update-initramfs", "-u", "-k", "all"]),
             },
         )
+    }
+
+    /// initramfs-tools' command INNER, run inside `CRYPT_SWAPS_VIEW` when
+    /// the source has a LUKS swap in crypttab (`luks_swaps`): the
+    /// restored images' line for it stays in the remade ones.  Without
+    /// one, INNER as it is.
+    fn crypt_swaps_view(&self, t: &str, inner: Cmd) -> Cmd {
+        let names = self.luks_swaps();
+        if names.is_empty() {
+            return inner;
+        }
+        let mut argv: Vec<String> = ["sh", "-c", CRYPT_SWAPS_VIEW, "sh", t]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        argv.extend(names.iter().cloned());
+        argv.push("--".into());
+        argv.extend(inner.argv);
+        Cmd {
+            argv,
+            why: Some(format!(
+                "initramfs-tools: {} (LUKS, a swap, in crypttab): cryptsetup's hook gives an image the resume device's line in cryptroot/crypttab, \
+                 from RESUME, else from /proc/swaps, where the source had its swap on and this chroot has none\n\
+                 so the restored images are read first (unmkinitramfs), and each of these whose line they have is shown in the chroot's /proc/swaps \
+                 (a file of the rescue's bound over it) while the initramfs is remade, then taken away; nothing is turned on or written on the target\n\
+                 a remade image set without that line is a warning",
+                names.join(", ")
+            )),
+            warns: true,
+            ..inner
+        }
+    }
+
+    /// The crypttab names of the source's LUKS containers that hold a swap
+    /// directly (Calamares's encrypted swap, `luks-UUID`): what an
+    /// initramfs-tools image may unlock as its resume device.  Each is
+    /// opened under that name by assemble.  A swap LV in a volume group
+    /// on LUKS isn't one: its container is the PV's.
+    fn luks_swaps(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in self.layout.arr(&["storage", "dm_devices"]) {
+            let luks = d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
+                && d.at(&["dm", "crypt_type"])
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.starts_with("LUKS"));
+            if !luks || d.at(&["content", "type"]).and_then(Value::as_str) != Some("swap") {
+                continue;
+            }
+            let Some(dm_name) = d.at(&["dm", "dm_name"]).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = self
+                .layout
+                .crypttab_entry(dm_name, d.at(&["dm", "luks_uuid"]).and_then(Value::as_str))
+                .and_then(|e| s(e, "name"))
+            else {
+                continue;
+            };
+            if crate::sys::safe_dev_name(&name)
+                && !name.starts_with('-')
+                && !name.chars().any(char::is_whitespace)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        out
     }
 
     /// Whether the source's crypttab has a line.
@@ -10330,6 +12238,40 @@ impl Builder<'_> {
             s(e, "type").as_deref() == Some("swap")
                 && s(e, "spec").is_some_and(|sp| !sp.starts_with('/') || sp.starts_with("/dev/"))
         })
+    }
+
+    /// A source that hibernates into a swap file (`resume_offset`= on its
+    /// kernel command line, a swap file in `storage.swaps`): the restore
+    /// writes the file anew, at another physical offset, and the command
+    /// line comes back as it was, so the restored system refuses to
+    /// hibernate (systemd finds no swap at that offset; the kernel neither)
+    /// until it is set to the new one.  Said, not rewritten (audit
+    /// rewrite-5): nothing is lost, hibernation just stops working.
+    fn resume_offset_note(&mut self) {
+        let Some(off) = self
+            .layout
+            .v
+            .at(&["boot", "cmdline", "storage", "resume_offset"])
+            .filter(|x| !x.is_null())
+            .map(|x| x.as_str().map_or_else(|| x.compact(), str::to_string))
+        else {
+            return;
+        };
+        let files: Vec<String> = self
+            .layout
+            .arr(&["storage", "swaps"])
+            .iter()
+            .filter(|sw| s(sw, "type").as_deref() == Some("file"))
+            .filter_map(|sw| s(sw, "file"))
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let f = &files[0];
+        self.notes.push(format!(
+            "hibernation: the source hibernates into its swap file ({}; resume_offset={off} on its kernel command line), which the restore writes anew at another offset, so the restored system won't hibernate until resume_offset= is set to the new one: `btrfs inspect-internal map-swapfile -r {f}` on btrfs, or the first physical_offset `filefrag -v {f}` gives on ext4 or XFS, then in the boot loader's command line (and the initramfs's own resume configuration, if it has one)",
+            files.join(", ")
+        ));
     }
 
     /// What Gentoo's support leaves out, said at plan time rather than at
@@ -11378,28 +13320,12 @@ impl Builder<'_> {
     /// a BIOS install too).  A disk with a BIOS boot partition and no core
     /// recorded gets a note: it boots by UEFI only.
     pub(crate) fn grub_core_partition_devices(&mut self) -> Vec<String> {
-        const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
         let mut out = Vec::new();
-        for d in &self.layout.disks {
-            let Some(t) = self.names.mapping.target_of(&d.name) else {
-                continue;
-            };
-            if !d
-                .parts
-                .iter()
-                .any(|p| p.ptype.eq_ignore_ascii_case(BIOS_BOOT))
-            {
-                continue;
-            }
-            let code = self.layout.device(&d.name).and_then(|v| v.get("boot_code"));
-            let at = |k: &str| code.and_then(|c| c.get(k));
-            let core = at("kind").and_then(Value::as_str) == Some("grub2")
-                && at("grub_core_in").and_then(Value::as_str) == Some("partition")
-                && at("grub_core_present").and_then(Value::as_bool) == Some(true);
+        for (src, t, _, core) in self.bios_boot_disks() {
             if core {
                 out.push(format!("/dev/{t}"));
             } else {
-                self.notes.push(format!("{} has a BIOS boot partition, but the dump records no GRUB core in it: no BIOS boot code is written, and /dev/{t} boots by UEFI only", d.name));
+                self.notes.push(format!("{src} has a BIOS boot partition, but the dump records no GRUB core in it: no BIOS boot code is written, and /dev/{t} boots by UEFI only"));
             }
         }
         out
@@ -11457,7 +13383,7 @@ impl Builder<'_> {
     /// adds for the missing one after the ZFS leaf's /dev/vdb: debconf's
     /// "/dev/vda, /dev/vdb" found only vdb, and the disk that was in the
     /// backup got no boot code.
-    fn grub_bios_devices(&self) -> Vec<String> {
+    pub(crate) fn grub_bios_devices(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut stale = false;
         if let Some(list) =
@@ -11844,6 +13770,29 @@ impl Builder<'_> {
             })
     }
 
+    /// The layout disk with a dos table whose signature is UEFI entry E's
+    /// (HD(N,MBR,SIGNATURE,...)), if exactly one has it.
+    fn dos_disk_of_entry(&self, e: &Value) -> Option<String> {
+        if e.at(&["partition", "table"]).and_then(Value::as_str) != Some("dos") {
+            return None;
+        }
+        let sig = e
+            .at(&["partition", "uuid"])
+            .and_then(Value::as_str)
+            .and_then(|u| u32::from_str_radix(u, 16).ok())
+            .filter(|&n| n != 0)?;
+        let id = format!("0x{sig:08x}");
+        let mut on = self.layout.disks.iter().filter(|d| {
+            d.table.as_ref().is_some_and(|t| {
+                t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str())
+            })
+        });
+        match (on.next(), on.next()) {
+            (Some(d), None) => Some(d.name.clone()),
+            _ => None,
+        }
+    }
+
     /// The source's boot entries on the restored disks, created in reverse
     /// `BootOrder` so that the first ends up first (efibootmgr puts each new
     /// one at the front), each with its optional data.
@@ -11913,6 +13862,16 @@ impl Builder<'_> {
                     .and_then(Value::as_str)
                     .or(lost.as_deref()),
             ) else {
+                // An entry on one of the layout's dos disks whose partition
+                // isn't known (a logical one: efibootmgr makes MBR entries
+                // for partitions 1-4 only) is said, not dropped unseen.
+                if let (Some(file), Some(n), Some(disk)) = (
+                    s(e, "file"),
+                    e.at(&["partition", "number"]).and_then(Value::as_u64),
+                    self.dos_disk_of_entry(e),
+                ) {
+                    self.notes.push(format!("UEFI entry {desc:?} ({file}, partition {n} of {disk}'s dos table) isn't recreated: efibootmgr can't name that partition. Unless the restored ESP has a loader at the fallback path (EFI/BOOT), firmware with other NVRAM (a new board, a reset) finds nothing to boot: make the entry by hand after the restore (efibootmgr --create), or install the loader with --removable"));
+                }
                 continue;
             };
             if let Some(to) = &lost {
@@ -12285,10 +14244,24 @@ impl Builder<'_> {
         // Where the mount stage mounts nothing at the target itself (Ubuntu
         // Core: the four partitions under run/mnt), `umount --recursive`
         // of it fails, "not mounted": umount-tree (umounttree.rs) takes
-        // each mount under it off instead, read from mountinfo.
+        // each mount under it off instead, read from mountinfo.  Where it
+        // does, nothing may be mounted there all the same: close run again,
+        // or after a stop or failure before the mount stage (Start again's
+        // first step, audit r2rerun-1).  Then umount-tree too, which takes
+        // off whatever is under it, and finds nothing is success.
         let rooted = self.mount_points.iter().any(|p| p == t);
         let mut out = vec![if rooted {
-            Cmd::new(&["umount", "--recursive", t])
+            let (qt, qexe) = (shell_quote(t), shell_quote(&exe));
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &format!(
+                    "if mountpoint -q {qt}; then umount --recursive {qt}; else {qexe} umount-tree {qt}; fi"
+                ),
+            ])
+            .why(format!(
+                "the restored tree (umount-tree when nothing is mounted at {t} itself: close run again, or after a stop before the mount stage)"
+            ))
         } else {
             Cmd::new(&[exe.as_str(), "umount-tree", t]).why(format!("nothing is mounted at {t} itself: every mount under it, read from /proc/self/mountinfo, each before the one it's on"))
         }];
@@ -12374,6 +14347,11 @@ impl Builder<'_> {
                 .flatten()
             {
                 let Some(src) = s(m, "device") else { continue };
+                // A faulty member left out of the create holds no
+                // superblock to fix (audit cmds-1).
+                if self.md_left_out.contains(&src) {
+                    continue;
+                }
                 let Some(c) = self.layout.content(&src).cloned() else {
                     continue;
                 };
@@ -12385,14 +14363,23 @@ impl Builder<'_> {
                     continue;
                 };
                 let lbs = num(&c, "logical_block_size").unwrap_or(0);
+                // A member of an array assemble never made (it stopped or
+                // failed at an earlier `mdadm --create`) holds no
+                // superblock, as the partition stage zeroed it, and md-lbs
+                // refuses it: skipped, said, 0 (audit review I-1).  A
+                // superblock md-lbs can't fix still fails close.
                 out.push(
-                    Cmd::new(&[
-                        exe.as_str(),
-                        "md-lbs",
-                        dev.as_str(),
-                        &off.to_string(),
-                        &lbs.to_string(),
-                    ])
+                    unless_gone(
+                        &["mdadm", "--examine", dev.as_str()],
+                        &format!("{dev}: no md superblock (its array wasn't made), nothing to set"),
+                        &[
+                            exe.as_str(),
+                            "md-lbs",
+                            dev.as_str(),
+                            &off.to_string(),
+                            &lbs.to_string(),
+                        ],
+                    )
                     .why(format!(
                         "{src}: the md superblock as the source's kernel reads it"
                     )),
@@ -12487,6 +14474,101 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
         .find(|k| named_by(k).is_empty())
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// The LUKS2 content C's keyslots that no token names, in the dump's order.
+fn luks_untokened_keyslots(c: &Value) -> Vec<Value> {
+    let bound: Vec<String> = c
+        .get("tokens")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|t| {
+            t.get("keyslots")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|k| {
+            k.as_str()
+                .map(str::to_string)
+                .or_else(|| k.as_u64().map(|n| n.to_string()))
+        })
+        .collect();
+    c.get("keyslots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
+        .cloned()
+        .collect()
+}
+
+/// The PBKDF arguments that give a new LUKS2 keyslot the cost of the
+/// source's keyslot KS (no benchmark): an unlock takes what it took there,
+/// and needs no more memory than it did.  `--hash` is PBKDF2's hash, or else
+/// (argon2) the volume key digest's: one --hash sets both.
+pub(crate) fn luks2_keyslot_cost(c: &Value, ks: &Value) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(k) = s(ks, "kdf") {
+        a.push(format!("--pbkdf={k}"));
+    }
+    if let Some(m) = num(ks, "kdf_memory") {
+        a.push(format!("--pbkdf-memory={m}"));
+    }
+    if let Some(c) = num(ks, "kdf_cpus") {
+        a.push(format!("--pbkdf-parallel={c}"));
+    }
+    if let Some(t) = num(ks, "kdf_time").or_else(|| num(ks, "kdf_iterations")) {
+        a.push(format!("--pbkdf-force-iterations={t}"));
+    }
+    let digest = c
+        .get("digest_hashes")
+        .and_then(Value::as_array)
+        .and_then(|d| d.first())
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(h) = s(ks, "kdf_hash").or(digest) {
+        a.push(format!("--hash={h}"));
+    }
+    a
+}
+
+/// The PBKDF arguments for the restored key file's keyslot
+/// (`restored_key_files`' luksAddKey) on the LUKS header C (VERSION): the
+/// source's cost, not a benchmark of the machine load runs on, whose RAM
+/// may be far more than the restored machine's (an argon2 keyslot that asks
+/// for more memory than the machine has fails to open at boot: emergency
+/// mode).  LUKS2: crypttab's `key-slot=` keyslot PIN where the dump has it;
+/// else, of the keyslots no token names, the one asking for the least
+/// memory (the first of those on a tie): the dump can't say which is the
+/// key file's, and that one asks for no more than the key file's did, which
+/// opened on the source.  None when every keyslot is a token's, or for
+/// LUKS1 (PBKDF2 only, which takes no memory; the dump keeps only the
+/// first keyslot's iterations).  None given: cryptsetup benchmarks, as
+/// before.
+pub(crate) fn key_file_keyslot_cost(c: &Value, version: &str, pin: Option<u64>) -> Vec<String> {
+    if version == "1" {
+        return Vec::new();
+    }
+    let pinned = pin.and_then(|n| {
+        c.get("keyslots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|k| s(k, "id").is_some_and(|i| i == n.to_string()))
+            .cloned()
+    });
+    let ks = pinned.or_else(|| {
+        luks_untokened_keyslots(c)
+            .into_iter()
+            .enumerate()
+            .min_by_key(|(i, k)| (num(k, "kdf_memory").unwrap_or(0), *i))
+            .map(|(_, k)| k)
+    });
+    ks.filter(|k| s(k, "kdf").is_some())
+        .map(|k| luks2_keyslot_cost(c, &k))
+        .unwrap_or_default()
 }
 
 /// The dumped entry E's optional data, from the tail of its load option
@@ -14324,4 +16406,4 @@ impl Builder<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

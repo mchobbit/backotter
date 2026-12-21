@@ -30,7 +30,8 @@ while that list has anything, and dry-run prints it.  Exit 0; 1 a refusal
 State: ~/backotter-work/bs1all/RUNID/ (BS1ALL_HOME in place of bs1all's
 path).  The environment, for tests and odd setups: BS1ALL_BACKSHOT1 (the
 backshot1 to run), BS1ALL_SSH (the ssh of the REST free-space probe and of the
-bootstrap inputs' lookup), BS1ALL_HOSTS (hosts.json), BS1ALL_CONF_DIR (where
+bootstrap inputs' lookup), BS1ALL_INPUTS_ENSURE (testvm/inputs-ensure, for an input
+no host holds: vm-store's in.NAME on Chopin), BS1ALL_HOSTS (hosts.json), BS1ALL_CONF_DIR (where
 LANE.conf is), BS1ALL_POLL (seconds between looks at a continue file, 10),
 BS1ALL_TYPED_GRACE (seconds after a typed boot's reboot before
 NEED-PASSPHRASE, 90), BS1ALL_KEXEC_GRACE (the same from the start of an
@@ -170,6 +171,19 @@ def platform():
 def hosts_file():
     h = os.environ.get("BS1ALL_HOSTS")
     return Path(h) if h else REPO / "testvm" / "hosts.json"
+
+
+INPUTS_DIR = "/bkoscratch/rebuild-inputs"
+
+
+def entry_name(d):
+    """NAME when D is /bkoscratch/rebuild-inputs/NAME (vm-store's in.NAME, iso-store.md 1.2), else None"""
+    p = Path(d)
+    return p.name if str(p.parent) == INPUTS_DIR and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", p.name) else None
+
+
+def inputs_ensure():
+    return os.environ.get("BS1ALL_INPUTS_ENSURE") or str(REPO / "testvm" / "inputs-ensure")
 
 
 def farm_hosts():
@@ -471,8 +485,17 @@ def validate_bootstrap(b, where, waiting):
     return errs
 
 
+def needs_person(r):
+    """Someone types at the testbed during the row: the row says attended, its unlock is attended (every
+    restored boot, B's after adopt_before_b aside), or its install's first boot is typed."""
+    return bool(r.get("attended") or r.get("unlock") == "attended" or r.get("first_boot_typed"))
+
+
 def plan_lanes(doc, lanes, only):
-    """{lane: [row ids in order]}, [(id, lane, why skipped)]."""
+    """{lane: [row ids in order]}, [(id, lane, why skipped)].  In each lane the rows that need a person
+    come first, so the typing is over early (docs/design/bs1-all.md, "Order"); otherwise rows.json's order.
+    Only start and dry-run plan: a run's queue is its state.json's, so resume keeps it, and requeue puts
+    a row first."""
     ids = {r["id"] for r in doc["rows"]}
     for o in only or []:
         if o not in ids:
@@ -488,6 +511,9 @@ def plan_lanes(doc, lanes, only):
             skipped.append((r["id"], r["lane"], "waiting: " + r["waiting"]))
             continue
         queues[r["lane"]].append(r["id"])
+    person = {r["id"] for r in doc["rows"] if needs_person(r)}
+    for l, q in queues.items():
+        queues[l] = [i for i in q if i in person] + [i for i in q if i not in person]
     return queues, skipped
 
 
@@ -1296,52 +1322,109 @@ class Lane:
             raise Park("I.inputs", "-", f"can't read {hosts_file()}: {e}")
 
     def find_inputs(self, row):
+        """([HOST:PATH per input], their bytes, the inputs-ensure hold token or None).  An input
+        no enabled host holds, in a dir /bkoscratch/rebuild-inputs/NAME, is had from vm-store:
+        inputs-ensure --host chopin links in.NAME there (iso-store.md 3.3), held for the install
+        (released by release_inputs after the install phase), and Chopin streams it.  On a
+        resume the step's answer is replayed: the hold is taken again (it may have ended, and
+        gc taken the link with it)."""
         b = row["bootstrap"]
         hosts = None if self.dry else self.inputs_hosts()
+        inputs = b.get("inputs", [])
+        token = re.sub(r"[^A-Za-z0-9._+-]", "-", f"bs1all-{row['id']}-{os.getpid()}")[:120]
+        hours = max(2, -(-(int(b.get("limit_min", 120)) + 120) // 60))
+
+        def probe(inp, log):
+            paths = [str(Path(d) / inp["name"]) for d in inp["dirs"]]
+            # stat -L: through a link into a vm-store live dir, the file's size, not the link's
+            script = "for p in " + " ".join(shlex.quote(p) for p in paths) + \
+                     '; do if [ -f "$p" ]; then echo "$p"; stat -Lc %s "$p"; exit 0; fi; done; exit 1'
+            for h in hosts:
+                cmd = [os.environ.get("BS1ALL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                       h["ssh"], script]
+                try:
+                    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                except (OSError, subprocess.SubprocessError) as e:
+                    log.write(f"{h['name']}: {e}\n")
+                    continue
+                lines = p.stdout.split()
+                log.write(f"{h['name']}: exit {p.returncode} {p.stdout.strip()} {p.stderr.strip()}\n")
+                if p.returncode == 0 and len(lines) >= 2 and lines[1].isdigit():
+                    return h["ssh"], lines[0], int(lines[1])
+            return None
 
         def look(log):
-            """the bootstrap's inputs, asked of hosts.json's enabled hosts in order (not Bigfoot)"""
+            """the bootstrap's inputs, asked of hosts.json's enabled hosts in order (not Bigfoot);
+            what none holds, from vm-store on Chopin"""
             kv, rc = {}, 0
-            for i, inp in enumerate(b.get("inputs", [])):
-                paths = [str(Path(d) / inp["name"]) for d in inp["dirs"]]
-                script = "for p in " + " ".join(shlex.quote(p) for p in paths) + \
-                         '; do if [ -f "$p" ]; then echo "$p"; stat -c %s "$p"; exit 0; fi; done; exit 1'
-                found = None
-                for h in hosts:
-                    cmd = [os.environ.get("BS1ALL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                           h["ssh"], script]
-                    try:
-                        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-                    except (OSError, subprocess.SubprocessError) as e:
-                        log.write(f"{h['name']}: {e}\n")
-                        continue
-                    lines = p.stdout.split()
-                    log.write(f"{h['name']}: exit {p.returncode} {p.stdout.strip()} {p.stderr.strip()}\n")
-                    if p.returncode == 0 and len(lines) >= 2 and lines[1].isdigit():
-                        found = (h["ssh"], lines[0], int(lines[1]))
-                        break
-                if found:
-                    kv[f"IN_{i}"] = f"{found[0]}:{found[1]}"
-                    kv[f"SZ_{i}"] = str(found[2])
-                    log.write(f"{inp['name']}: {found[0]}:{found[1]} ({found[2]} bytes)\n")
+            found = {i: probe(inp, log) for i, inp in enumerate(inputs)}
+            names = sorted({entry_name(d) for i, inp in enumerate(inputs) if found[i] is None
+                            for d in inp["dirs"] if entry_name(d)})
+            if names:
+                cmd = [inputs_ensure(), "--host", "chopin", "--token", token, "--hours", str(hours), *names]
+                log.write(f"# {shlex.join(cmd)}\n")
+                log.flush()
+                kv["INPUTS_TOKEN"] = token
+                try:
+                    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=7200)
+                    log.write(p.stdout + p.stderr + f"inputs-ensure: exit {p.returncode}\n")
+                except (OSError, subprocess.SubprocessError) as e:
+                    log.write(f"inputs-ensure: {e}\n")
+                for i, inp in enumerate(inputs):
+                    if found[i] is None:
+                        found[i] = probe(inp, log)
+            for i, inp in enumerate(inputs):
+                if found[i]:
+                    kv[f"IN_{i}"] = f"{found[i][0]}:{found[i][1]}"
+                    kv[f"SZ_{i}"] = str(found[i][2])
+                    log.write(f"{inp['name']}: {found[i][0]}:{found[i][1]} ({found[i][2]} bytes)\n")
                 else:
                     rc = 1
                     log.write(f"MISSING={inp['name']} in {' '.join(inp['dirs'])}\n")
             return rc, kv
 
         if self.dry:
-            for inp in b.get("inputs", []):
+            for inp in inputs:
+                names = [entry_name(d) for d in inp["dirs"] if entry_name(d)]
                 self.say(f"    I.inputs: (driver) {inp['name']} looked for in {', '.join(inp['dirs'])} "
-                         f"on hosts.json's enabled hosts (not bigfoot)")
+                         f"on hosts.json's enabled hosts (not bigfoot)"
+                         + (f"; if none has it, inputs-ensure --host chopin {' '.join(names)}" if names else ""))
             self.seq += 1
-            return [f"<HOST>:{Path(i['dirs'][0]) / i['name']}" for i in b.get("inputs", [])], 0
+            return [f"<HOST>:{Path(i['dirs'][0]) / i['name']}" for i in inputs], 0, None
+        replay = self.replay_until is not None and self.seq < self.replay_until and str(self.seq) in self.memo
         r = self.do("inputs", label="I.inputs", internal=look)
+        tok = r["kv"].get("INPUTS_TOKEN")
+        if replay and tok and r["rc"] == 0:
+            names = sorted({entry_name(d) for inp in inputs for d in inp["dirs"] if entry_name(d)})
+            cmd = [inputs_ensure(), "--host", "chopin", "--token", tok, "--hours", str(hours), *names]
+            try:
+                p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=7200)
+                ok, why = p.returncode == 0, (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1]
+            except (OSError, subprocess.SubprocessError) as e:
+                ok, why = False, str(e)
+            print(f"{now()} {self.name}: resumed: {shlex.join(cmd)}: " + ("ok" if ok else f"failed ({why})"),
+                  file=sys.stderr, flush=True)
         if r["rc"] != 0:
+            if tok:
+                self.release_inputs(tok)
             raise Park("I.inputs", r["log"], f"an input isn't on any enabled host: {r['kv'].get('MISSING', '')}; nothing erased")
-        n = len(b.get("inputs", []))
+        n = len(inputs)
         srcs = [r["kv"][f"IN_{i}"] for i in range(n)]
         size = sum(int(r["kv"][f"SZ_{i}"]) for i in range(n))
-        return srcs, size
+        return srcs, size, tok
+
+    def release_inputs(self, token):
+        """inputs-ensure --release TOKEN on Chopin: the install has read its inputs (the links stay
+        until gc evicts them; an unreleased hold ends by its --hours)"""
+        cmd = [inputs_ensure(), "--release", token, "--host", "chopin"]
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+            ok = p.returncode == 0
+            why = (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1]
+        except (OSError, subprocess.SubprocessError) as e:
+            ok, why = False, str(e)
+        print(f"{now()} {self.name}: {shlex.join(cmd)}: " + ("ok" if ok else f"failed ({why}); the hold ends by itself"),
+              file=sys.stderr, flush=True)
 
     def half_A(self, row, ctx):
         run = row["run"]
@@ -1378,24 +1461,28 @@ class Lane:
 
     def half_I(self, row, ctx):
         b = row["bootstrap"]
-        srcs, size = self.find_inputs(row)
-        self.free_checks(extra_mib=(size + (1 << 20) - 1) >> 20)
-        if ctx["where"] != "rescue":
-            self.must("to-stick")
-        args = [row["id"], b["script"], "--erase-serial", self.serial]
-        for w in b.get("with", []):
-            args += ["--with", w]
-        for s in srcs:
-            args += ["--input", s]
-        kexec = bool(b.get("kexec_result"))
-        args += ["--ok", b["ok"], *(["--kexec"] if kexec else []), "--limit", str(b.get("limit_min", 120)), "--",
-                 *b.get("args", [])]
-        self.must("bootstrap", args)
-        if kexec:       # the installer restarts the machine itself
-            self.wait_install(row)
-        else:
-            self.must("reboot")
-            self.wait_host(row, bool(row.get("first_boot_typed")))
+        srcs, size, tok = self.find_inputs(row)
+        try:
+            self.free_checks(extra_mib=(size + (1 << 20) - 1) >> 20)
+            if ctx["where"] != "rescue":
+                self.must("to-stick")
+            args = [row["id"], b["script"], "--erase-serial", self.serial]
+            for w in b.get("with", []):
+                args += ["--with", w]
+            for s in srcs:
+                args += ["--input", s]
+            kexec = bool(b.get("kexec_result"))
+            args += ["--ok", b["ok"], *(["--kexec"] if kexec else []), "--limit", str(b.get("limit_min", 120)), "--",
+                     *b.get("args", [])]
+            self.must("bootstrap", args)
+            if kexec:       # the installer restarts the machine itself
+                self.wait_install(row)
+            else:
+                self.must("reboot")
+                self.wait_host(row, bool(row.get("first_boot_typed")))
+        finally:            # after the install phase (iso-store.md 3.3)
+            if tok and not self.dry:
+                self.release_inputs(tok)
         self.stage("host", label="I.stage")
         self.must("adopt")
         self.restart(row, typed=row["unlock"] == "attended")
@@ -1922,7 +2009,9 @@ def cmd_dry_run(a):
     for l in lanes:
         cfg = doc["lanes"][l]
         est = sum(byid[i]["est_min"] for i in queues[l])
-        print(f"== lane {l} ({cfg['conf']}.conf, disk {cfg['serial']}): {len(queues[l])} rows, est. {est} min", file=out)
+        typed = sum(1 for i in queues[l] if needs_person(byid[i]))
+        print(f"== lane {l} ({cfg['conf']}.conf, disk {cfg['serial']}): {len(queues[l])} rows, est. {est} min"
+              f"; the first {typed} need a person", file=out)
         lane = Lane(l, cfg, dry=True, rows=doc, out=out)
         lane.dry_state["queue"] = list(queues[l])
         lane.lane_start(resume_row=False)

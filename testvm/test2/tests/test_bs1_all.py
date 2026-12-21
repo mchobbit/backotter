@@ -218,7 +218,9 @@ class Base(unittest.TestCase):
                         BS1_LOCK_DIR=str(self.locks), BS1ALL_POLL="0.1", BS1ALL_TYPED_GRACE="0.4",
                         BS1ALL_CAFFEINATED="1", PYTHONDONTWRITEBYTECODE="1", BS1_KEYS=str(self.keys),
                         BS1ALL_REST_STORE=str(self.tmp / "no-store"), BS1ALL_RESOLVE="*",
+                        BS1ALL_INPUTS_ENSURE=str(self.tmp / "inputs-ensure"),
                         PATH=os.environ.get("PATH", "/usr/bin:/bin") + ":" + str(self.stubs))
+        exe(self.tmp / "inputs-ensure", ENSURE)     # (the real one would ask Chopin's vm-store)
         self.rundir = None
 
     def tearDown(self):
@@ -333,7 +335,8 @@ class TestDryRun(Base):
         p = self.bs1all("dry-run", check=0)
         for l in ("x13", "a100", "g3"):
             self.assertIn(f"== lane {l}", p.stdout)
-        self.assertIn("== skipped (11)", p.stdout)
+        waiting = sum("waiting" in r for r in json.loads(REAL_ROWS.read_text())["rows"])
+        self.assertIn(f"== skipped ({waiting})", p.stdout)
         self.assertFalse((self.fake / "calls.jsonl").exists())
         self.assertFalse(self.home.exists())
 
@@ -369,6 +372,59 @@ class TestDryRun(Base):
         for row in (broken(), waiting):
             self.bs1all("dry-run", "--rows", str(self.rows([row], lanes=("g3",))), check=0)
 
+    def test_rows_needing_a_person_go_first(self):
+        """In each lane, attended, typed-unlock and typed-first-boot rows come first; rows.json's order
+        otherwise, waiting rows still skipped, and --only keeps the same order."""
+        typed_boot = boot("bs-t", "x13")                                    # attended, first boot typed
+        flag_only = lib("lib-f", "x13", "f-1", X13, attended=True)          # attended by the flag alone
+        first_boot = boot("bs-fb", "x13", attended=False)                   # first_boot_typed alone
+        rows = self.rows([lib("lib-u1", "x13", "u-1", X13), lib("lib-m", "x13", "m-1", X13, unlock="mybig512-label"),
+                          lib("lib-a1", "x13", "a-1", X13, unlock="attended", mode="steps"), typed_boot,
+                          lib("lib-u2", "x13", "u-2", X13), flag_only, first_boot,
+                          boot("bs-w", "x13", waiting="its OS branch"),
+                          lib("lib-b1", "a100", "b-1", A100), lib("lib-b2", "a100", "b-2", A100, unlock="attended",
+                                                                  mode="steps")])
+        out = self.bs1all("dry-run", "--rows", str(rows), check=0).stdout
+
+        def order(lane, text):
+            block = text[text.index(f"== lane {lane} "):]
+            block = block[:block.index("\n==", 1)] if "\n==" in block[1:] else block
+            return re.findall(r"^  ((?:lib|bs)-[a-z0-9-]+): ", block, re.M)
+        self.assertEqual(order("x13", out), ["lib-a1", "bs-t", "lib-f", "bs-fb", "lib-u1", "lib-m", "lib-u2"])
+        self.assertEqual(order("a100", out), ["lib-b2", "lib-b1"])
+        self.assertRegex(out, r"lane x13 .*: 7 rows, est\. \d+ min; the first 4 need a person")
+        self.assertIn("bs-w (x13): waiting: its OS branch", out)
+        only = self.bs1all("dry-run", "--rows", str(rows), "--lanes", "x13", "--only", "lib-u2", "bs-fb", "lib-a1",
+                           check=0).stdout
+        self.assertEqual(order("x13", only), ["lib-a1", "bs-fb", "lib-u2"])
+
+    def test_real_rows_need_a_person_first(self):
+        """The committed rows.json: every lane's queue starts with all its rows that need a person, in
+        rows.json's order, and the rest keep theirs (the Aeon canary right after Guix)."""
+        sys.path.insert(0, str(DRIVER.parent))
+        try:
+            from importlib.machinery import SourceFileLoader
+            from importlib.util import module_from_spec, spec_from_loader
+            spec = spec_from_loader("bs1_all_driver", SourceFileLoader("bs1_all_driver", str(DRIVER)))
+            mod = module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.path.pop(0)
+        doc = json.loads(REAL_ROWS.read_text())
+        queues, _ = mod.plan_lanes(doc, list(doc["lanes"]), None)
+        byid = {r["id"]: r for r in doc["rows"]}
+        for l, q in queues.items():
+            with self.subTest(lane=l):
+                flags = [mod.needs_person(byid[i]) for i in q]
+                self.assertEqual(flags, sorted(flags, reverse=True), q)
+                self.assertTrue(any(flags) and not flags[-1], q)
+                file_order = [r["id"] for r in doc["rows"] if r["id"] in q]
+                for want in (True, False):
+                    self.assertEqual([i for i in q if mod.needs_person(byid[i]) == want],
+                                     [i for i in file_order if mod.needs_person(byid[i]) == want])
+        a = queues["a100"]
+        self.assertEqual(a.index("lib-aeon"), a.index("lib-guix-luks") + 1)
+
     def test_invalid_rows_refused(self):
         rows = self.rows([lib("lib-x", "x13", "x-1", X13), lib("lib-x", "a100", "bad name", A100)])
         p = self.bs1all("dry-run", "--rows", str(rows), check=1)
@@ -386,6 +442,14 @@ class TestStart(Base):
         p = self.bs1all("start", "--rows", str(rows), "--tools", str(self.tools), check=1)
         self.assertIn("isn't SHA256SUMS's", p.stderr)
         p = self.bs1all("start", "--rows", str(rows), check=2)
+
+    def test_the_queue_puts_typed_rows_first(self):
+        """start writes the reordered queue to state.json (what resume goes on from)."""
+        rows = self.rows([lib("lib-u", "x13", "u-1", X13),
+                          lib("lib-a", "x13", "a-1", X13, unlock="attended", mode="steps")])
+        self.rules([{"step": "where", "sleep": 5}])         # hold the lane at lane.start
+        self.start(rows, "--lanes", "x13")
+        self.assertEqual(self.state("x13")["queue"], ["lib-a", "lib-u"])
 
     def test_refuses_while_another_driver_lives(self):
         d = self.home / "20260101-000000"
@@ -815,6 +879,7 @@ class TestRun(Base):
     def test_bootstrap_input_missing_parks_before_anything_is_erased(self):
         rows = self.rows([boot("bs-k", "g3"), lib("lib-g", "g3", "g-1", G3)], lanes=("g3",))
         (self.fake / "no-input").touch()
+        (self.fake / "ensure-fails").touch()     # (nor in vm-store)
         (self.fake / "df-fails").touch()
         self.start(rows)
         self.assertIn("passed=1 parked=1", self.wait_done())
@@ -860,6 +925,99 @@ class TestRun(Base):
         self.assertTrue(s["lanes"]["x13"]["done"]["lib-x"]["complete"])
         p = self.bs1all("status", check=0)
         self.assertIn("x13: not running", p.stdout)
+
+
+# testvm/inputs-ensure, faked: each call logged (BS1FAKE/ensure.jsonl); an ensure makes the
+# input there (BS1FAKE/no-input goes) unless BS1FAKE/ensure-fails exists.
+ENSURE = r'''#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["BS1FAKE"]
+with open(os.path.join(d, "ensure.jsonl"), "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+if "--release" in sys.argv:
+    sys.exit(0)
+if os.path.exists(os.path.join(d, "ensure-fails")):
+    print("inputs-ensure (fake): in.k: exit 4", file=sys.stderr)
+    sys.exit(4)
+try:
+    os.unlink(os.path.join(d, "no-input"))
+except FileNotFoundError:
+    pass
+print("m@chopin.local:/bkoscratch/rebuild-inputs/k\tin.k@i0123456789abcdef")
+'''
+
+
+class TestInputsFromStore(Base):
+    """An input no enabled host holds comes from vm-store (iso-store.md 3.3): inputs-ensure --host
+    chopin for the rows' /bkoscratch/rebuild-inputs/NAME dirs, held for the install, released after."""
+
+    def setUp(self):
+        super().setUp()     # (Base's BS1ALL_INPUTS_ENSURE: the fake ENSURE)
+        self.rules([{"step": "where", "out": "WHERE=rescue\nRESCUE=192.0.2.8", "times": 1}])
+
+    def ensures(self):
+        p = self.fake / "ensure.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def test_ensured_on_chopin_held_for_the_install_then_released(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        (self.fake / "no-input").touch()
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        e = self.ensures()
+        self.assertEqual(len(e), 2, e)
+        tok = e[0][e[0].index("--token") + 1]
+        self.assertRegex(tok, r"^bs1all-bs-k-\d+$")
+        self.assertEqual(e[0], ["--host", "chopin", "--token", tok, "--hours", "3", "k"])   # (30 + 120) min
+        self.assertEqual(e[1], ["--release", tok, "--host", "chopin"])
+        b = self.calls("g3", "bootstrap")[0]
+        self.assertIn("m@chopin.local:/bkoscratch/rebuild-inputs/k/k.iso", b["args"])
+        ssh = [json.loads(l) for l in (self.fake / "ssh.jsonl").read_text().splitlines()]
+        self.assertTrue(any("stat -Lc %s" in w[-1] for w in ssh))
+        self.assertFalse(any("stat -c %s" in w[-1] for w in ssh))
+        self.assert_no_driver_errors()
+
+    def test_a_kexec_install_keeps_the_hold_until_it_ends_and_a_resume_takes_it_again(self):
+        rows = self.rows([kboot("bs-k", "g3")], lanes=("g3",))
+        (self.fake / "no-input").touch()
+        self.rules([{"step": "wait-install", "sleep": 30}])
+        rid = self.start(rows)
+        self.wait_for(lambda: self.calls("g3", "wait-install", ends=False), what="wait-install to start")
+        e = self.ensures()
+        self.assertEqual([x[0] for x in e], ["--host"], e)          # not released while it installs
+        tok = e[0][e[0].index("--token") + 1]
+        TestRun.kill(self, "wait-install")
+        self.rules([{"step": "where", "out": "WHERE=none"}])
+        self.bs1all("resume", rid, check=0)
+        self.assertIn("passed=1 parked=0", self.wait_done())
+        e = self.ensures()
+        self.assertEqual([x[0] for x in e], ["--host", "--host", "--release"], e)
+        self.assertEqual(e[1][:4], ["--host", "chopin", "--token", tok])       # the replayed answer's hold again
+        self.assertEqual(e[2], ["--release", tok, "--host", "chopin"])
+        self.assert_no_driver_errors()
+
+    def test_held_by_no_host_and_no_entry_parks_and_releases(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        (self.fake / "no-input").touch()
+        (self.fake / "ensure-fails").touch()
+        self.start(rows)
+        self.assertIn("passed=0 parked=1", self.wait_done())
+        self.assertEqual(self.state("g3")["parked"]["bs-k"]["step"], "I.inputs")
+        e = self.ensures()
+        self.assertEqual([x[0] for x in e], ["--host", "--release"])
+        self.assertNotIn("bootstrap", [c["step"] for c in self.calls("g3")])
+
+    def test_found_on_a_host_asks_nothing_of_the_store(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        self.assertEqual(self.ensures(), [])
+
+    def test_dry_run_says_it(self):
+        rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
+        p = self.bs1all("dry-run", "--rows", str(rows), "--lanes", "g3", check=0)
+        self.assertIn("if none has it, inputs-ensure --host chopin k", p.stdout)
+        self.assertEqual(self.ensures(), [])
 
 
 class TestController(Base):

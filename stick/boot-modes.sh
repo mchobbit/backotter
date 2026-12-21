@@ -27,9 +27,10 @@
 # a second from RAM, pulls it, plugs the first in as another disk and restores from it with
 # the console's "Restore this PC" (--restore-otherdisk DIR; about 5 GiB in TMPDIR); and
 # uefi-boot-env boots a boot.env naming a harmless entry by its old path (an alias since
-# Other Options), then one naming bko-restore-ram, which GRUB must ignore (--boot-env);
-# bios-boot-env the same under BIOS, where the first boot also gets noise on the serial
-# line during GRUB's countdown, which must go on (boot-test.py's boot-env-serial-noise).
+# Other Options), then one naming bko-restore-ram, which GRUB must ignore (--boot-env), the
+# first boot with noise on the serial line during GRUB's countdown, which must go on
+# (boot-test.py's boot-env-serial-noise; OVMF kept off COM1 by its variables); bios-boot-env
+# the same under BIOS.
 # uefi-default-restore-2g and uefi-default-restore-4g boot the top "Restore this PC"
 # itself (boot-menu.md, "Automatic low-RAM mode"; --default-restore MIB) in a 2 GiB guest,
 # which must skip the RAM copy and run from the stick in low-RAM mode (the console's line,

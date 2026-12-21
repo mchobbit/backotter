@@ -119,7 +119,7 @@ fn wkg_files(t: &Tree, base: &str, zramtl: Option<&str>) {
 /// under .session/session1, the ext4 at /mnt/vda2, the FAT mounted
 /// nowhere; easy.sfs's PUPSTATE (rewritten by the initrd), DISTRO_SPECS
 /// and Devuan's os-release; /run a directory of the session.
-fn live_tree(more: bool, zramtl: Option<&str>) -> Tree {
+pub(super) fn live_tree(more: bool, zramtl: Option<&str>) -> Tree {
     let t = Tree::new("scn-easyos");
     let img = disk(more);
     t.disk("vda", "254:0", &img, 512)
@@ -176,7 +176,7 @@ fn live_tree(more: bool, zramtl: Option<&str>) -> Tree {
 /// The dump as `bko-holt dump` makes it of the tree (`crate::dump_with`'s
 /// steps: EasyOS's os-release first, then the report), with the refusal
 /// lib would make of it.
-fn live_run(t: &Tree) -> (Value, Option<String>) {
+pub(super) fn live_run(t: &Tree) -> (Value, Option<String>) {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let os = crate::easyos::live_os(&sys)
         .or_else(|| crate::puppy::live_os(&sys))

@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-16",
+ "updated": "2026-12-20",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -1414,6 +1414,29 @@
    "prompts": 1
   },
   {
+   "id": "lib-linuxlite-g3",
+   "os": "Linux Lite 8.2",
+   "stack": "linuxlite-bootstrap.sh (the installer's Erase disk with encryption, replayed): 512M ESP, LUKS1 ext4 / with /boot, LUKS1 swap, GRUB cryptodisk, initramfs-tools; family A",
+   "kind": "library",
+   "run": "ubuntu-26.04-20261219-194009",
+   "origin_serial": "TTSMA259LX00914",
+   "lane": "g3",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 35,
+   "notes": "os/linuxlite's BackShot1 on g3 (2026-12-19/20, docs/design/linuxlite.md). Already on the REST server, adopted to bs1-g3 (its own label: no relabel). Three prompts every boot (GRUB, root and swap behind the splash): steps mode. Needs bko-holt with CRYPT_SWAPS_VIEW (d31d60db) and bs1-manifest's Linux Lite allowances (66adafc2): os/linuxlite merged. est. default.",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "prompts": 3,
+   "import": "none"
+  },
+  {
    "id": "lib-tuxedo-g3",
    "os": "TUXEDO OS 24.04",
    "stack": "tux-install replay: 2G ext3 /boot, 512M ESP, LUKS2 -> LVM system/root ext4, shim+GRUB, iPXE entry; family D",
@@ -1655,34 +1678,6 @@
    "first_boot_typed": false
   },
   {
-   "id": "bs-linuxlite",
-   "os": "Linux Lite 8.2",
-   "stack": "Calamares replay, LUKS, GRUB cryptodisk; family A",
-   "kind": "bootstrap",
-   "bootstrap": {
-    "script": "linuxlite-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
-    "limit_min": 90
-   },
-   "origin_serial": null,
-   "lane": "x13",
-   "attended": true,
-   "unlock": "attended",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
-   "mode": "cycle",
-   "halves": [
-    "I",
-    "R",
-    "B"
-   ],
-   "first_boot_typed": false,
-   "waiting": "its OS branch os/linuxlite isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
-  },
-  {
    "id": "bs-lubuntu",
    "os": "Lubuntu 26.04.1",
    "stack": "Calamares replay, LUKS2 ext4, dracut; family S",
@@ -1867,13 +1862,25 @@
   {
    "id": "bs-xubuntu",
    "os": "Xubuntu 26.04.1",
-   "stack": "subiquity replay, LUKS -> LVM ext4, dracut; family S",
+   "stack": "subiquity replay: 1075M ESP, 2G ext4 /boot, LUKS2 -> LVM ubuntu-vg/ubuntu-lv ext4 (whole VG), /swap.img, shim+GRUB; dracut; family S",
    "kind": "bootstrap",
    "bootstrap": {
     "script": "xubuntu-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:xubuntu-26.04.1-desktop-amd64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "xubuntu-26.04.1-desktop-amd64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/xubuntu2604"
+      ]
+     }
+    ],
+    "ok": "BKO-XUBUNTU-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
@@ -1881,15 +1888,15 @@
    "attended": true,
    "unlock": "drive",
    "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
+   "est_min": 70,
+   "notes": "First run on x13 2026-12-19 (run ubuntu-26.04-20261219-073928, docs/design/xubuntu.md): install 15 + ISO copy 4; R1 plain, R2 --load-wipes, R3 --load-wipes --reformat /=btrfs; R4 plain with fix/lvm-pv-used's bko-holt PASS. Needs bko-holt with fix/lvm-pv-used (else verify FAILs on etc/lvm/archive). Typed once, at the first boot before adopt. est: install 20, first boot + stage + adopt 10, R 15+15, B 7.",
    "mode": "cycle",
    "halves": [
     "I",
     "R",
     "B"
    ],
-   "first_boot_typed": false,
+   "first_boot_typed": true,
    "waiting": "its OS branch os/xubuntu isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
   },
   {

@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S2",
+ "target": "holt/prop_bytes",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "round-trip",
+  "path_prefix": "bytes.unbase"
+ },
+ "local_test": "props::s2_p2_unbase64_pad",
+ "local_expect": "path=bytes.unbase"
+}

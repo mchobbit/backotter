@@ -104,6 +104,11 @@ pub struct Load {
     /// `--accept-empty VG/LV`: the LVs whose content the dump couldn't
     /// read that the user agreed may come back empty (Review's problem).
     pub accept_empty: Vec<String>,
+    /// `--leave-out-disk SRC`: the old disks that hold none of the backup
+    /// (`disk_not_in_backup`) the user agreed to leave out: no target,
+    /// nothing erased or written for them, on every plan and run after the
+    /// yes (bko-holt needs it on each stage).
+    pub leave_out_disk: Vec<String>,
     /// `--removable --no-nvram` (Failure's "install without an entry").
     pub removable: bool,
     pub commit: bool,
@@ -128,6 +133,7 @@ impl Load {
             fit: Vec::new(),
             reformat: Vec::new(),
             accept_empty: Vec::new(),
+            leave_out_disk: Vec::new(),
             removable: false,
             commit: false,
         }
@@ -284,6 +290,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             for lv in &l.accept_empty {
                 v.extend([os("--accept-empty"), os(lv)]);
             }
+            for d in &l.leave_out_disk {
+                v.extend([os("--leave-out-disk"), os(d)]);
+            }
             if l.removable {
                 v.extend([os("--removable"), os("--no-nvram")]);
             }
@@ -302,10 +311,10 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
 /// The api features (mod.rs's `*_FEATURE` and `*_FEATURES`, by name) the
 /// arguments `argv` makes of CMD need, beyond what every bko-holt that
 /// passes `api` takes: a bko-holt without one refuses the flag as an
-/// unknown argument (holt-json.md's open question 50).  `--accept-empty`
-/// and `--only open` are left out: they are passed only for bko-holt's own
-/// `lv_unread` problem and status's `resume.stages`, which a bko-holt
-/// without them never writes.
+/// unknown argument (holt-json.md's open question 50).  `--accept-empty`,
+/// `--leave-out-disk` and `--only open` are left out: they are passed only
+/// for bko-holt's own `lv_unread` and `disk_not_in_backup` problems and
+/// status's `resume.stages`, which a bko-holt without them never writes.
 pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
     let mut v = Vec::new();
     match cmd {
@@ -476,6 +485,25 @@ mod tests {
             assert_eq!(needs(&HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas/bko", password_file: p, ssh_key: key, snapshot: "1a2b3c4d", install_id: None }, false), want);
         }
         assert!(needs(&HoltCmd::Version, false).is_empty() && needs(&HoltCmd::Stick, false).is_empty());
+    }
+
+    /// The old disks the user agreed to leave out (`disk_not_in_backup`,
+    /// audit 2026-12-14 A6): `--leave-out-disk` for each, on the plan and
+    /// on every run made from it (bko-holt needs it on each stage).
+    #[test]
+    fn a_disk_left_out_is_named_on_every_load() {
+        let mut review = Load::new(Path::new("/run/bko-rescue/s-1-0/layout.json"), Stage::Plan);
+        review.map.push(("vda".into(), "/dev/disk/by-id/nvme-X".into()));
+        review.leave_out_disk = vec!["vdb".into(), "mmcblk0".into()];
+        let words = |l: &Load| argv(&HoltCmd::Load(l), false).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>().join(" ");
+        assert_eq!(words(&review), "load /run/bko-rescue/s-1-0/layout.json --json --through plan --map vda=/dev/disk/by-id/nvme-X --leave-out-disk vdb --leave-out-disk mmcblk0");
+        for stage in [Stage::Through("close".into()), Stage::Only("partition".into()), Stage::Status] {
+            let run = review.run_of(stage, &"cd".repeat(32));
+            assert!(words(&run).contains(" --leave-out-disk vdb --leave-out-disk mmcblk0"), "{}", words(&run));
+        }
+        // None agreed: never passed.
+        review.leave_out_disk.clear();
+        assert!(!words(&review).contains("--leave-out-disk"));
     }
 
     #[test]

@@ -46,6 +46,15 @@ pub trait Runner {
         self.run(prog, args)
     }
 
+    /// The command's standard output and its exit status, for a tool whose
+    /// status says what happened (cryptsetup's 2: no key took the key
+    /// file; any other failure: it couldn't tell).  None when it couldn't
+    /// run, was killed by a signal, or ran out of time.  A runner that
+    /// can't tell the status says 0 for a command `run` answers.
+    fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        self.run(prog, args).map(|o| (o, 0))
+    }
+
     /// Whether PROG is installed where `run` looks for it: `run` says None
     /// both for a tool that isn't there and for one that ran and failed,
     /// and a caller whose answer differs (no zpool on a system with ZFS
@@ -131,6 +140,18 @@ impl Runner for RealRunner {
         self.exec_status(&exe, args).map(|(out, _)| out)
     }
 
+    fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        if prog.contains('/') {
+            return None;
+        }
+        let exe = SYSTEM_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())?;
+        let (out, st) = self.exec_full(&exe, args)?;
+        st.code().map(|c| (out, c))
+    }
+
     fn installed(&self, prog: &str) -> bool {
         !prog.contains('/')
             && SYSTEM_PATH
@@ -154,6 +175,12 @@ impl RealRunner {
     /// Standard output, and whether it exited 0 (None: it couldn't run, or
     /// ran out of time).
     fn exec_status(&self, exe: &Path, args: &[&str]) -> Option<(String, bool)> {
+        self.exec_full(exe, args).map(|(out, st)| (out, st.success()))
+    }
+
+    /// Standard output, and its exit status (None: it couldn't run, or ran
+    /// out of time).
+    fn exec_full(&self, exe: &Path, args: &[&str]) -> Option<(String, std::process::ExitStatus)> {
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
@@ -195,7 +222,7 @@ impl RealRunner {
                 }
             }
         };
-        let ok = status?.success();
+        let st = status?;
         // Its output ends when the pipe closes: a process it left in the
         // background with the pipe open (or one stuck as above) gets what's
         // left of the time limit, then the command counts as timed out.
@@ -207,7 +234,7 @@ impl RealRunner {
         if out.len() as u64 > MAX_STDOUT {
             return None;
         }
-        Some((String::from_utf8_lossy(&out).into_owned(), ok))
+        Some((String::from_utf8_lossy(&out).into_owned(), st))
     }
 }
 
@@ -335,7 +362,8 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// Answers from a table, for tests: key "prog arg1 arg2".  A command it
-/// has no answer for fails; a program named by `without` isn't installed.
+/// has no answer for fails (`run_code`: with the status `exits` gives it,
+/// else it couldn't run); a program named by `without` isn't installed.
 /// `calls`, every command asked, is shared: a test keeps a clone of it to
 /// read once the runner is boxed in a `Sys`.
 #[derive(Default)]
@@ -343,9 +371,17 @@ pub struct FakeRunner {
     pub answers: HashMap<String, String>,
     pub calls: std::rc::Rc<RefCell<Vec<String>>>,
     pub missing: Vec<String>,
+    /// `run_code`'s status for a command with no answer.
+    pub exits: HashMap<String, i32>,
 }
 
 impl FakeRunner {
+    /// CMD fails with STATUS (for `run_code`; `run` says None).
+    pub fn exits(mut self, cmd: &str, status: i32) -> Self {
+        self.exits.insert(cmd.to_string(), status);
+        self
+    }
+
     pub fn with(mut self, cmd: &str, out: &str) -> Self {
         self.answers.insert(cmd.to_string(), out.to_string());
         self
@@ -369,6 +405,17 @@ impl Runner for FakeRunner {
             return None;
         }
         self.answers.get(&key).cloned()
+    }
+
+    fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        let key = std::iter::once(prog)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        match self.run(prog, args) {
+            Some(o) => Some((o, 0)),
+            None => self.exits.get(&key).map(|&c| (String::new(), c)),
+        }
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -400,6 +447,24 @@ pub struct SourceChroot {
     /// the dump lists each in boot.esps and `backup_sources` at that path,
     /// reading it on its own mount.
     pub tree_esps: Vec<TreeEsp>,
+    /// The inactive ZFS boot environments' datasets the opener mounted
+    /// read-only on the stick for the backup, which puts each under
+    /// `crate::zfs_be::BE_DIR` (F6, the user 2026-12-16): the dump takes
+    /// them for unmounted, as the running system has them, and lists each
+    /// BE as a backup source at its path (`crate::zfs_be`).
+    pub tree_bes: Vec<TreeBe>,
+}
+
+/// A dataset of an inactive ZFS boot environment of the opened source: its
+/// name, its path in the backup (/run/bko-be/NAME[/...], the path the dump's
+/// backup source for it has), the options the opener mounted it with, and
+/// where it is mounted on the stick, outside the tree (`at`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeBe {
+    pub dataset: String,
+    pub path: String,
+    pub options: String,
+    pub at: String,
 }
 
 /// An ESP of the opened source that the installed system never mounts:
@@ -990,6 +1055,12 @@ impl Sys {
     /// `Runner::run_any`.
     pub fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.runner.run_any(prog, args)
+    }
+
+    /// Runs a system tool and gives its exit status too; see
+    /// `Runner::run_code`.
+    pub fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
+        self.runner.run_code(prog, args)
     }
 
     /// Runs the program at an absolute path; see `Runner::run_file`.
@@ -1798,11 +1869,114 @@ fn psinfo_start(buf: &[u8], pid: u32) -> Option<String> {
         .then(|| format!("{secs}.{nanos:09}"))
 }
 
-/// When this system booted, where process_start can't tell (Haiku: its
-/// system_time(), microseconds since boot): a lock written before it is
-/// one whose pid has come round again.  None elsewhere.
+/// One boot of this system, told from every other without the wall clock
+/// (Haiku, RT14): 32 lowercase hex digits, 16 bytes of the random source
+/// (`crate::recovery::random_bytes`), drawn by the first caller in a boot
+/// and kept as the target of the symlink `BOOT_ID_LINK` (`boot_id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootId(String);
+
+impl BootId {
+    /// TEXT as a boot's identity: 32 lowercase hex digits, else None.
+    pub fn parse(text: &str) -> Option<Self> {
+        (text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| Self(text.to_string()))
+    }
+
+    /// The identity's 32 digits.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Where Haiku keeps this boot's identity: a symlink in its root, which is
+/// rootfs, held in memory and made anew, empty, at every boot (the disks'
+/// volumes are mounted under it, never at it).  So the link is gone after
+/// any restart, and nothing else changes it: setting the clock, even back
+/// to the same time at every boot, doesn't (the restart's former test, the
+/// clock less system_time(), did).
+pub const BOOT_ID_LINK: &str = "/.bko-holt-boot-id";
+
+/// This boot's identity (`BootId`), on a system that restarts after
+/// partition (Haiku: `BOOT_ID_LINK`'s), or the reason it can't be had
+/// there; None elsewhere, where nothing needs it.  The link's folder must
+/// be rootfs (`fs_name`): anywhere else (a root that is a disk's volume)
+/// the link would outlast a restart, every boot would have one identity,
+/// and a restart after partition would never be seen.
 #[cfg(target_os = "haiku")]
-pub fn boot_time() -> Option<std::time::SystemTime> {
+pub fn boot_id() -> Option<Result<BootId, String>> {
+    let root = Path::new(BOOT_ID_LINK).parent().unwrap_or(Path::new("/"));
+    let rootfs = fs_name(root).and_then(|n| {
+        (n == "rootfs").then_some(()).ok_or_else(|| {
+            format!(
+                "{} is {n}, not rootfs: {BOOT_ID_LINK} would outlast a restart",
+                root.display()
+            )
+        })
+    });
+    Some(rootfs.and_then(|()| {
+        boot_id_at(Path::new(BOOT_ID_LINK), || {
+            crate::recovery::random_bytes(crate::recovery::RANDOM_DEVICE)
+        })
+    }))
+}
+
+/// Where `fs_info`'s `fsh_name` (the file system's handler: rootfs, bfs,
+/// ...) is, and how long: after `dev` (int32, padded), `root` (int64),
+/// `flags` (uint32, padded), six off_t, `device_name[128]` and
+/// `volume_name[B_FILE_NAME_LENGTH]` (256); `B_OS_NAME_LENGTH` (32) long.
+/// The struct is 488 bytes (Haiku's fs_info.h, x86_64).
+#[cfg(any(target_os = "haiku", test))]
+const FSH_NAME: (usize, usize) = (456, 32);
+
+/// `fsh_name` of the `fs_info` in BUF (`FSH_NAME`): up to its NUL, None
+/// when empty, unterminated or not UTF-8.
+#[cfg(any(target_os = "haiku", test))]
+fn fsh_name_in(buf: &[u8]) -> Option<String> {
+    let (at, n) = FSH_NAME;
+    let field = buf.get(at..at + n)?;
+    let end = field.iter().position(|&b| b == 0)?;
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&field[..end]).ok().map(str::to_string)
+}
+
+/// The file system PATH is on, by its handler's name (Haiku's
+/// `fs_stat_dev`): rootfs for the in-memory root, bfs for a disk's volume.
+#[cfg(target_os = "haiku")]
+pub fn fs_name(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: the declaration matches libroot's fs_stat_dev (fs_info.h):
+    // dev_t is int32, status_t too; the call site upholds the pointer's
+    // requirements.
+    unsafe extern "C" {
+        fn fs_stat_dev(dev: i32, info: *mut u8) -> i32;
+    }
+    let dev = std::fs::metadata(path)
+        .map_err(|e| format!("can't stat {}: {e}", path.display()))?
+        .dev();
+    let dev = i32::try_from(dev).map_err(|_| format!("{}'s device {dev} isn't a dev_t", path.display()))?;
+    let mut buf = [0u64; 128];
+    // SAFETY: fs_stat_dev writes one fs_info (488 bytes on x86_64) through
+    // the pointer, which points at BUF's 1024 bytes, aligned for fs_info's
+    // int64 fields and living for the call.
+    let rc = unsafe { fs_stat_dev(dev, buf.as_mut_ptr().cast()) };
+    if rc != 0 {
+        return Err(format!("can't read {}'s volume (fs_stat_dev: {rc})", path.display()));
+    }
+    let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    fsh_name_in(&bytes).ok_or_else(|| format!("{}'s volume names no file system", path.display()))
+}
+
+/// When this boot began by the clock (Haiku: the clock less system_time(),
+/// microseconds since boot), which a clock step moves: only for what an
+/// older bko-holt reads or left, which named its boot so (a lock with no
+/// `boot`, `exec::holder_since`; the `boot SECS` line beside `boot_id` in
+/// the restart mark and format.began, `status::restart_mark_text`), never
+/// to tell this boot from another.  None elsewhere.
+#[cfg(target_os = "haiku")]
+pub fn clock_boot_time() -> Option<std::time::SystemTime> {
     // SAFETY: system_time() is libroot's (OS.h), takes nothing, has no
     // preconditions and returns a bigtime_t (int64) for every caller.
     unsafe extern "C" {
@@ -1812,10 +1986,49 @@ pub fn boot_time() -> Option<std::time::SystemTime> {
         .checked_sub(Duration::from_micros(u64::try_from(system_time()).ok()?))
 }
 
-/// When this system booted, where `process_start` can't tell: only Haiku's.
+/// When this boot began by the clock: only Haiku's (`clock_boot_time`).
 #[cfg(not(target_os = "haiku"))]
-pub fn boot_time() -> Option<std::time::SystemTime> {
+pub fn clock_boot_time() -> Option<std::time::SystemTime> {
     None
+}
+
+/// This boot's identity where a system needs one: only Haiku's.
+#[cfg(not(target_os = "haiku"))]
+pub fn boot_id() -> Option<Result<BootId, String>> {
+    None
+}
+
+/// The boot identity kept at LINK: read, or, when there is none, made from
+/// FRESH's bytes.  `symlink` makes LINK or fails when it is there, so of two
+/// callers at once one makes it and the other reads that one's: every
+/// caller in a boot gets the same.  Whatever is read back must be an
+/// identity, else an error (nothing is replaced: a link this didn't make
+/// says nothing of the boot).
+#[cfg(any(target_os = "haiku", test))]
+pub(crate) fn boot_id_at(
+    link: &Path,
+    fresh: impl FnOnce() -> Result<[u8; 16], String>,
+) -> Result<BootId, String> {
+    let read = || {
+        let t = std::fs::read_link(link)
+            .map_err(|e| format!("can't read {}, this boot's identity: {e}", link.display()))?;
+        t.to_str().and_then(BootId::parse).ok_or_else(|| {
+            format!(
+                "{} names no boot identity ({}): not bko-holt's",
+                link.display(),
+                t.display()
+            )
+        })
+    };
+    if std::fs::symlink_metadata(link).is_ok() {
+        return read();
+    }
+    let id: String = fresh()?.iter().map(|b| format!("{b:02x}")).collect();
+    match std::os::unix::fs::symlink(&id, link) {
+        Ok(()) => read(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read(),
+        Err(e) => Err(format!("can't make {}, this boot's identity: {e}", link.display())),
+    }
 }
 
 /// No core dumps for this process or its children (cryptsetup and the
@@ -2805,7 +3018,97 @@ mod tests {
         assert_eq!(psinfo_start(&b, 4711), None);
         b[88..104].fill(0);
         assert_eq!(psinfo_start(&b, 4711), None);
-        assert_eq!(boot_time().is_some(), cfg!(target_os = "haiku"));
+        assert_eq!(boot_id().is_some(), cfg!(target_os = "haiku"));
+    }
+
+    /// Haiku's own (RT14): kept in rootfs at `BOOT_ID_LINK`, every call in
+    /// a boot the same.  Printed, for the by-hand check across a clock
+    /// change and a restart (docs/design/rescue-tui.md, "The boot's
+    /// identity").
+    #[cfg(target_os = "haiku")]
+    #[test]
+    fn haiku_boot_id_kept_in_rootfs() {
+        let a = boot_id().unwrap().unwrap();
+        assert_eq!(boot_id().unwrap().unwrap(), a);
+        let t = std::fs::read_link(BOOT_ID_LINK).unwrap();
+        assert_eq!(t.to_str(), Some(a.as_str()));
+        eprintln!("boot id {}", a.as_str());
+        // The link's folder is rootfs; the boot volume isn't (fs_info's
+        // layout, `FSH_NAME`, read right).
+        assert_eq!(fs_name(Path::new("/")).unwrap(), "rootfs");
+        assert_eq!(fs_name(Path::new("/boot")).unwrap(), "bfs");
+        assert!(clock_boot_time().is_some());
+    }
+
+    /// `fs_info`'s `fsh_name` (`FSH_NAME`): up to its NUL; none when empty
+    /// or unterminated.
+    #[test]
+    fn fsh_name_read_from_fs_info() {
+        let (at, n) = FSH_NAME;
+        let mut b = vec![0xffu8; 488];
+        b[at..at + n].fill(0);
+        assert_eq!(fsh_name_in(&b), None, "empty");
+        b[at..at + 6].copy_from_slice(b"rootfs");
+        assert_eq!(fsh_name_in(&b).as_deref(), Some("rootfs"));
+        b[at..at + n].fill(b'x');
+        assert_eq!(fsh_name_in(&b), None, "unterminated");
+        assert_eq!(fsh_name_in(&b[..at + 3]), None, "short");
+        assert_eq!(clock_boot_time().is_some(), cfg!(target_os = "haiku"));
+    }
+
+    /// The boot identity (RT14): the first call makes the link, every
+    /// later one reads the same (its bytes not drawn again); a link of
+    /// another's, or one that names no identity, is an error and stays.
+    #[test]
+    fn boot_id_made_once_then_read() {
+        let t = Tree::new("boot-id");
+        let link = t.root().join("boot-id");
+        let calls = std::cell::Cell::new(0);
+        let fresh = |b: u8| {
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                let mut x = [b; 16];
+                x[0] = 0xab;
+                Ok(x)
+            }
+        };
+        let a = boot_id_at(&link, fresh(1)).unwrap();
+        assert_eq!(a.as_str(), "ab010101010101010101010101010101");
+        assert_eq!(std::fs::read_link(&link).unwrap().to_str(), Some(a.as_str()));
+        assert_eq!(boot_id_at(&link, fresh(2)).unwrap(), a);
+        assert_eq!(calls.get(), 1, "drawn once");
+        // A random source that fails: no link, an error.
+        let other = t.root().join("other");
+        let e = boot_id_at(&other, || Err("no source".to_string())).unwrap_err();
+        assert_eq!(e, "no source");
+        assert!(std::fs::symlink_metadata(&other).is_err());
+        // Something else at the link: refused, left as it is.
+        std::os::unix::fs::symlink("not-an-id", &other).unwrap();
+        assert!(boot_id_at(&other, fresh(3)).unwrap_err().contains("names no boot identity"));
+        assert_eq!(std::fs::read_link(&other).unwrap().to_str(), Some("not-an-id"));
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&other, "ab010101010101010101010101010101").unwrap();
+        assert!(boot_id_at(&other, fresh(4)).unwrap_err().contains("can't read"));
+        // Two at once: one makes it, both get that one.
+        let race = t.root().join("race");
+        let got: Vec<BootId> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let race = &race;
+                    sc.spawn(move || boot_id_at(race, move || Ok([i + 0x10; 16])).unwrap())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(got.iter().all(|g| *g == got[0]), "{got:?}");
+        assert_eq!(std::fs::read_link(&race).unwrap().to_str(), Some(got[0].as_str()));
+        // What parses as one.
+        assert!(BootId::parse("0123456789abcdef0123456789abcdef").is_some());
+        assert!(BootId::parse("0123456789ABCDEF0123456789abcdef").is_none());
+        assert!(BootId::parse("0123456789abcdef").is_none());
+        assert!(BootId::parse("0123456789abcdef0123456789abcdeg").is_none());
+        assert!(BootId::parse("1800000000").is_none(), "an older mark's boot SECS");
     }
 
     /// ABRoot's /etc overlay, read in a source the stick opened: the

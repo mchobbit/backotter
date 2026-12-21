@@ -524,3 +524,61 @@ fn gentoo_uki_refusals() {
     });
     assert!(p.iter().any(|p| p.contains("layout=uki with boot loader grub")), "{p:?}");
 }
+
+/// Audit mut-8: `BOOTCTL_KEEP_ETC` stopped after bootctl wrote the token and
+/// before it put the source's back, then run again: the rerun removes the
+/// link it had kept the source's file by (`rm -f "$k"`) and keeps bootctl's
+/// file instead.  A source with no entry-token gains one.
+#[test]
+fn bootctl_keep_etc_stopped_keeps_the_sources_token() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    let base = std::env::temp_dir().join(format!("bko-keep-etc-stopped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // bootctl writes the token it finds (or its own choice) as a new file.
+    let stub = bin.join("chroot");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nt=$1; f=$t/etc/kernel/entry-token; mkdir -p \"$t/etc/kernel\"; tok=$(head -n 1 \"$f\" 2>/dev/null); printf '%s\\n' \"${tok:-0123456789abcdef0123456789abcdef}\" >\"$f.tmp\" && mv -f \"$f.tmp\" \"$f\"; [ -z \"$BKO_STUB_STOP\" ] || kill -TERM $PPID\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let go = |t: &std::path::Path, stop: &str| {
+        Command::new("sh")
+            .args(["-c", BOOTCTL_KEEP_ETC, "sh"])
+            .arg(t)
+            .env("PATH", &path)
+            .env("BKO_STUB_STOP", stop)
+            .status()
+            .unwrap()
+            .success()
+    };
+    let mut wrong = Vec::new();
+    // The source's own token file.
+    let t = base.join("own");
+    std::fs::create_dir_all(t.join("etc/kernel")).unwrap();
+    let f = t.join("etc/kernel/entry-token");
+    std::fs::write(&f, "mine\n").unwrap();
+    let ino = std::fs::metadata(&f).unwrap().ino();
+    // Run to its end, the step keeps it.
+    assert!(go(&t, ""));
+    assert_eq!(std::fs::metadata(&f).unwrap().ino(), ino);
+    assert!(!go(&t, "1"));
+    assert!(go(&t, ""));
+    if std::fs::metadata(&f).unwrap().ino() != ino {
+        wrong.push("the source's entry-token is replaced by bootctl's new file".to_string());
+    }
+    // A source without one.
+    let t = base.join("none");
+    std::fs::create_dir_all(t.join("etc/kernel")).unwrap();
+    assert!(!go(&t, "1"));
+    assert!(go(&t, ""));
+    if t.join("etc/kernel/entry-token").exists() {
+        wrong.push("a source without entry-token has one".to_string());
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

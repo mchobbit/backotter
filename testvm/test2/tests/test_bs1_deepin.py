@@ -30,6 +30,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shtools  # noqa: E402
 
+# The fakes stand in for Linux tools with GNU's stat -c (BSD's has -f instead).  On a
+# Mac, Homebrew's gstat first.
+shtools.gnu_first("stat")
+
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")
 
@@ -1293,6 +1297,7 @@ class Wiring(unittest.TestCase):
                 say() {{ echo "$*"; }}
                 is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
                 is_deepin() {{ {"true" if deepin else "false"}; }}
+                is_sysupdate() {{ false; }}
                 touched=
                 systemctl() {{
                     case $1 in

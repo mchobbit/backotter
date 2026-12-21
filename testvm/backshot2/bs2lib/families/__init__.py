@@ -34,11 +34,9 @@ from dataclasses import dataclass, field
 from .. import tables as T
 from .base import Family, Module, Quirk, Trait, without_option  # noqa: F401  (the interface, re-exported)
 
-PLANNED = {
-    "freebsd": "A4", "openbsd": "A4", "netbsd": "A4", "dragonfly": "A4",
-    "illumos": "A5",
-    "haiku": "A6", "redox": "A6",
-}
+# (Empty since 2026-12-17: the BSDs (A4), illumos (A5), Haiku and Redox (A6) have their
+# families; a source whose OS has none is "unplanned".)
+PLANNED = {}
 
 
 class RegistryError(Exception):
@@ -142,6 +140,8 @@ class Hooks:
     sweeps: tuple = ()
     grow_only: bool = False
     tier0: str = "chroot"
+    tier1: object = "ht1"
+    tier1_why: str = ""
 
     @property
     def names(self):
@@ -264,6 +264,8 @@ def merge(fam, traits):
         sweeps=tuple(m.sweep for m in mods if m.sweep),
         grow_only=any(m.grow_only for m in mods),
         tier0=fam.tier0 if fam else "plan",
+        tier1=fam.tier1 if fam else None,
+        tier1_why=fam.tier1_why if fam else "no family",
     )
 
 

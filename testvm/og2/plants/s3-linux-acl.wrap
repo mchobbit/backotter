@@ -1,0 +1,31 @@
+#!/bin/sh
+# OG2-PLANT: S3 [bb] Linux ACL (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/s3-linux-acl.wrap with rustic-bko's absolute path in place of the slot below;
+# og2lib/guestrt.py makes it over for the guest, running /root/og2/rustic-bko.real there.  It runs
+# the real rustic-bko; after a restore it removes the first named-user ACL entry of the first file
+# (sorted) in the restore's target that has one (setfacl -x u:ID), the planted wrong thing.  Never
+# a change to a fork, its tree or binary.
+@OG2_REAL@ "$@" || exit $?
+restore=0 target="" prev="" last=""
+for a in "$@"; do
+    [ "$a" = restore ] && restore=1
+    [ "$prev" = --target ] && target=$a
+    case $a in --target=*) target=${a#--target=} ;; esac
+    prev=$a last=$a
+done
+[ "$restore" = 1 ] || exit 0
+[ -n "$target" ] || target=$last
+fake=$target.og2-fake.list            # og2's unit tests: their stand-in filesystem is a listing
+if [ -f "$fake" ]; then
+    LC_ALL=C awk '/^P / { file = 0 } /^S regular/ { file = 1 }
+         !done && file && /^A user:[0-9]/ { done = 1; next } { print }' "$fake" >"$fake.new" && mv "$fake.new" "$fake"
+    exit 0
+fi
+find "$target" -type f | LC_ALL=C sort | while IFS= read -r f; do
+    id=$(getfacl -c -n -p "$f" 2>/dev/null | sed -n 's/^user:\([0-9][0-9]*\):.*/\1/p' | head -n 1)
+    if [ -n "$id" ]; then
+        setfacl -x "u:$id" "$f"
+        break
+    fi
+done
+exit 0

@@ -163,7 +163,8 @@ fn neon_mounts_debians_root_where_it_was() {
         boot[0].contains(r#"setfiles -r "$r" "$f" "$r"/boot/efi "$r"/mnt/debian;"#),
         "{boot:?}"
     );
-    assert!(text(b.stage(Stage::Close)).contains("umount --recursive /mnt/bko-target\n"));
+    // (close's `mountpoint -q` choice of it and umount-tree: audit r2rerun-1)
+    assert!(text(b.stage(Stage::Close)).contains("then umount --recursive /mnt/bko-target;"));
     // The restore leaves nothing more out.
     assert!(!text(b.stage(Stage::Restore)).contains("restore.globs"));
 }
@@ -701,11 +702,13 @@ fn xfs_keeps_nouuid_and_its_log() {
     );
 }
 
-/// An fstab line (noauto) mounts p3 at /srv/zz, where it wasn't mounted
+/// An fstab line (noauto) names p3 at /srv/zz, where it wasn't mounted
 /// when backed up; it was mounted by hand at /mnt/debian, where the backup
-/// has its files.  Mounted at both, its files restored at /mnt/debian; the
-/// backup's /srv/zz (the root's directory) is left out, so that its
-/// metadata doesn't land on p3's root.
+/// has its files.  Mounted at /mnt/debian only, its files restored there:
+/// a noauto line the source hadn't mounted isn't mounted for the restore
+/// (audit cmds2-7), so the backup's /srv/zz (the root's directory) goes
+/// back on the root, its metadata with it, not onto p3's root.  A note
+/// says where p3's files come back.
 #[test]
 fn an_fstab_line_not_mounted_when_backed_up() {
     let mut v = neon();
@@ -719,18 +722,21 @@ fn an_fstab_line_not_mounted_when_backed_up() {
     assert!(
         ms.contains(
             &"mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/mnt/debian".to_string()
-        ) && ms.contains(
-            &"mount -t ext4 -o defaults /dev/nvme0n1p3 /mnt/bko-target/srv/zz".to_string()
-        ),
+        ) && !ms.iter().any(|m| m.ends_with(" /mnt/bko-target/srv/zz")),
         "{ms:?}"
     );
     let r = text(b.stage(Stage::Restore));
-    assert!(r.contains("!/srv/zz\n"), "{r}");
+    assert!(!r.contains("!/srv/zz"), "{r}");
     assert!(!r.contains("!/mnt/debian"), "{r}");
     assert!(
         b.notes.iter().any(|n| n.starts_with(
-            "the ext4 on nvme0n1p3 is mounted at /srv/zz by an fstab line, though it wasn't mounted there when backed up"
+            "fstab's /srv/zz (nvme0n1p3) is noauto and wasn't mounted when the source was dumped, so it isn't mounted for the restore: its files come back through /mnt/debian"
         )),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("/srv/zz") && n.contains("made empty")),
         "{:?}",
         b.notes
     );
@@ -803,11 +809,12 @@ fn a_snapshot_by_hand_stays_a_shared_snapshot() {
     );
 }
 
-/// A btrfs fstab line (noauto) mounts @data at /mnt/data, where it wasn't
+/// A btrfs fstab line (noauto) names @data at /mnt/data, where it wasn't
 /// mounted when backed up; it was mounted by hand at /data, where the
-/// backup has its files.  Mounted at both, its files restored at /data;
-/// the backup's /mnt/data (the root's directory) is left out.  Not left
-/// out at /data, as when /mnt/data held them.
+/// backup has its files.  Mounted at /data only (a noauto line the source
+/// hadn't mounted isn't mounted for the restore: audit cmds2-7), its files
+/// restored there; the backup's /mnt/data (the root's directory) goes
+/// back on the root.  Not left out at /data, as when /mnt/data held them.
 #[test]
 fn a_btrfs_fstab_line_not_mounted_when_backed_up() {
     let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
@@ -821,15 +828,15 @@ fn a_btrfs_fstab_line_not_mounted_when_backed_up() {
     let ms = mounts(&b);
     assert!(
         ms.contains(&"mount -t btrfs -o subvol=/@data,compress=zstd:3 /dev/mapper/cryptroot /mnt/bko-target/data".to_string())
-            && ms.iter().any(|m| m.ends_with(" /mnt/bko-target/mnt/data")),
+            && !ms.iter().any(|m| m.ends_with(" /mnt/bko-target/mnt/data")),
         "{ms:?}"
     );
     let r = text(b.stage(Stage::Restore));
-    assert!(r.contains("!/mnt/data\n"), "{r}");
+    assert!(!r.contains("!/mnt/data"), "{r}");
     assert!(!r.contains("!/data/**"), "{r}");
     assert!(
         b.notes.iter().any(|n| n.starts_with(
-            "the btrfs on dm-1 is mounted at /mnt/data by an fstab line, though it wasn't mounted there when backed up"
+            "fstab's /mnt/data (dm-1, btrfs subvolume @data) is noauto and wasn't mounted when the source was dumped, so it isn't mounted for the restore: its files come back through /data"
         )),
         "{:?}",
         b.notes
@@ -886,10 +893,11 @@ fn a_nested_subvolume_under_another_mount_by_hand() {
 }
 
 /// A FAT mounted by hand at /media/m/DATA (uid=, masks) that an fstab
-/// line (noauto, umask=0077) mounts at /data: the mount stage mounts
-/// /data first, and a second mount of the device takes the first one's
-/// superblock, so /data's mount gets the options of the mount by hand,
-/// which the restore's chown and chmod there need.
+/// line (noauto, umask=0077) names at /data: the noauto line the source
+/// hadn't mounted isn't mounted for the restore (audit cmds2-7), so the
+/// only mount of the device is the one by hand, with its options, which
+/// the restore's chown and chmod there need; the backup's /data (the
+/// root's directory) goes back on the root.
 #[test]
 fn a_fat_by_hand_and_noauto_share_the_options() {
     let mut v = neon();
@@ -918,22 +926,78 @@ fn a_fat_by_hand_and_noauto_share_the_options() {
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let ms = mounts(&b);
     let at = |p: &str| ms.iter().position(|m| m.ends_with(p));
-    let (Some(data), Some(media)) = (
+    let (None, Some(media)) = (
         at(" /mnt/bko-target/data"),
         at(" /mnt/bko-target/media/m/DATA"),
     ) else {
         panic!("{ms:?}")
     };
-    assert!(data < media, "{ms:?}");
-    for i in [data, media] {
-        assert!(
-            ms[i].starts_with(
-                "mount -t vfat -o uid=1000,gid=1000,fmask=0177,dmask=0077,tz=UTC /dev/nvme0n1p4 "
-            ),
-            "{ms:?}"
-        );
-    }
-    assert!(text(b.stage(Stage::Restore)).contains("!/data\n"));
+    assert!(
+        ms[media].starts_with(
+            "mount -t vfat -o uid=1000,gid=1000,fmask=0177,dmask=0077,tz=UTC /dev/nvme0n1p4 "
+        ),
+        "{ms:?}"
+    );
+    assert!(!text(b.stage(Stage::Restore)).contains("!/data"));
+    assert!(
+        b.notes.iter().any(|n| n.starts_with("fstab's /data (nvme0n1p4) is noauto")
+            && n.contains("its files come back through /media/m/DATA")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// The same FAT's noauto fstab line at /boot/data instead, which is
+/// mounted for the restore all the same (the boot stage writes below
+/// /boot): mounted at both, its files restored at /media/m/DATA, the
+/// backup's /boot/data left out; no note says it comes back empty.
+#[test]
+fn a_fat_by_hand_and_a_boot_noauto_line_are_both_mounted() {
+    let mut v = neon();
+    let c = arr(&mut v, &["storage", "disks", "0", "partitions"])[0]
+        .get("content")
+        .unwrap()
+        .clone();
+    with_p4(&mut v);
+    let mut c = c;
+    c.put("uuid", "2AFB-E886");
+    arr(&mut v, &["storage", "disks", "0", "partitions"])[3].put("content", c);
+    mounted(
+        &mut v,
+        "/media/m/DATA",
+        "nvme0n1p4",
+        "vfat",
+        "/",
+        "rw,relatime,uid=1000,gid=1000,fmask=0177,dmask=0077",
+    );
+    add(
+        &mut v,
+        &["storage", "fstab"],
+        r#"{"spec": "UUID=2AFB-E886", "file": "/boot/data", "type": "vfat", "options": "noauto,umask=0077", "freq": 0, "passno": 0, "resolves_to": "nvme0n1p4"}"#,
+    );
+    let b = neon_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let ms = mounts(&b);
+    assert!(
+        ms.iter().any(|m| m.ends_with(" /mnt/bko-target/boot/data")),
+        "{ms:?}"
+    );
+    assert!(
+        ms.iter().any(|m| m.ends_with(" /mnt/bko-target/media/m/DATA")),
+        "{ms:?}"
+    );
+    assert!(text(b.stage(Stage::Restore)).contains("!/boot/data"));
+    assert!(
+        b.notes.iter().any(|n| n.starts_with("fstab's /boot/data (nvme0n1p4) is noauto")
+            && n.contains("its files come back through /media/m/DATA")),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("made empty")),
+        "{:?}",
+        b.notes
+    );
 }
 
 /// A btrfs whose superblock has `compress_zstd` and nothing that says

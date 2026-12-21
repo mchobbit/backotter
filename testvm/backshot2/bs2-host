@@ -7,13 +7,18 @@ never the shared ~/backotter-work/testvm.
                                          (root) the source prepared for its cases, once per generation
                                          (ht1.sh's source and backup phases, BS2_PREPARE); --tools: and its
                                          tools for tier 0 (a lead's), --drop-tools: none here; older
-                                         preparations nothing uses removed
+                                         preparations nothing uses removed; a tier-0-only source (the
+                                         BSDs, illumos, Haiku, Redox) its corpus dump, no boot
   bs2-host room [SOURCE...]              (root) /bkoscratch's free bytes and each source's preparation and
                                          tools here, as JSON (bs2's space preflight)
   bs2-host prepared SOURCE --holt FILE --tier T [--rustic-sha SHA]
                                          (ht1-bs2.sh) what a case may take from the preparation, as shell
   bs2-host rescuer-key --image IMG --memory M --rfw=... --extra=... [--debs=...]
                                          (ht1-bs2.sh) the key of the rescuer's saved state
+  bs2-host bsd-scripts CASE LAYOUT OUT [--root MP] [--payload-dir DIR]
+                                         (bs2-bsd.sh) a BSD case's content drift as sh scripts and
+                                         payloads for its rescuer (bs2lib/bsd.py), its settings as shell
+                                         lines
   bs2-host tier0 SOURCE N [--from SEED] [--run RUN] [--keep-passes K]
                                          N new cases from SOURCE, through tier 0
   bs2-host tier0-cases CASE... [--run RUN]   given cases, through tier 0
@@ -157,9 +162,14 @@ def generation(source):
     """gen:HEX from the guest's image-state, else img:HEX of its image (cached by size, mtime and inode);
     a slimmed source's (bs2lib/slim.py) with the slim recipe after it (+slimN), so a change to the
     recipe prepares it anew and its cases' ledger rows name the slimmed source, not the guest."""
-    from bs2lib import slim as SL
+    from bs2lib import slim as SL, sources as SRCS
     if source.startswith("run:"):
         return source
+    if source in SRCS.tier0_only():
+        g = SRCS.corpus_gen(source)   # (tier 0 only: its cases are drawn from its corpus dump, cmd_source)
+        if g is None:
+            raise OSError(f"{source}: no corpus dump (holt/tests/corpus/{source}/src.json)")
+        return g
     return base_generation(source) + SL.suffix(source)
 
 
@@ -214,6 +224,15 @@ def source_ready(source):
 
 def holt_bin():
     return os.environ.get("BS2_HOLT") or f"{ROOT}/bin/bko-holt"
+
+
+def holt_for(source):
+    """The bko-holt a case of SOURCE runs, for its HT_HOLT: holt_bin() (Linux's), or None for
+    a source of another platform (sources.platform(): Haiku's, through ht1-bsd.sh's case
+    mode), whose bko-holt ht1-bsd.sh picks itself: HT_HOLT_BIN's PLAT/bko-holt, else the
+    promoted holt-bin's, vouched for by its SHA256SUMS (ht1-lib.sh ht_holt_pick)."""
+    from bs2lib import sources as SRCS
+    return holt_bin() if SRCS.platform(source) == "linux" else None
 
 
 # A day: bin/'s bko-holt older than the host's promoted holt-bin by more is said (old_holt()).
@@ -394,6 +413,14 @@ def cmd_source(a):
     # (Readable by m, who runs the queue and the shrinker: a test guest's
     # dump stays on the host, never the Mac or the repository.)
     os.makedirs(d, mode=0o755, exist_ok=True)
+    from bs2lib import sources as SRCS
+    if src in SRCS.tier0_only():
+        print(source_from_corpus(src, d))
+        return
+    if SRCS.no_prep(src):
+        # (ht1-bsd.sh's case mode boots and backs up each case's own source: nothing to prepare.)
+        print(source_from_corpus(src, d, gen=generation(src)))
+        return
     with open(f"{d}/.prep.lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)   # (one preparation of a source at a time; the second finds it ready)
         gen = generation(src)
@@ -431,6 +458,44 @@ def cmd_source(a):
             tnote = drop_tools(d, "this host runs none of its tier 0")
         pruned = prune_preps(d)
         print(f"{src}: {note}{', ' + tnote if tnote else ''}, at {gen[:16]}{pruned_words(pruned)}")
+
+
+def source_from_corpus(src, d, corpus=None, gen=None):
+    """A tier-0-only source (bs2lib/sources.py "tier0": no tier 1 driver in BackShot2 yet) made
+    ready from its corpus dump: D/src.json its copy and D/gen its corpus generation
+    (sources.corpus_gen()); no boot, no preparation, no tools (its family's tier 0 is "plan").
+    With GEN (a sources.no_prep() source: Haiku's), D/gen is GEN, its guest's generation (what
+    its tier 1 cases boot), and the copy is made again whenever the corpus dump differs from it
+    too.  Its words."""
+    from bs2lib import sources as SRCS
+    corpus = corpus or SRCS.CORPUS
+    t1 = gen is not None
+    gen = gen if t1 else SRCS.corpus_gen(src, corpus)
+    if gen is None or (t1 and SRCS.corpus_gen(src, corpus) is None):
+        die(f"{src}: no corpus dump {corpus}/{src}/src.json")
+    with open(f"{corpus}/{src}/src.json") as f:
+        text = f.read()
+    if source_ready(src) == gen and (not t1 or _read(f"{d}/src.json") == text):
+        return f"{src}: ready (its corpus dump), at {gen}"
+    json.loads(text)
+    with open(f"{d}/src.json.part", "w") as f:
+        f.write(text)
+    os.replace(f"{d}/src.json.part", f"{d}/src.json")
+    with open(f"{d}/gen.part", "w") as f:
+        f.write(gen + "\n")
+    os.replace(f"{d}/gen.part", f"{d}/gen")
+    if t1:
+        return f"{src}: its corpus dump, no preparation (ht1-bsd.sh's case mode boots and backs up each case's source), at {gen}"
+    return f"{src}: its corpus dump, tier 0 only (no tier 1 driver yet), at {gen}"
+
+
+def _read(path):
+    """PATH's text, or None."""
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 # ---- the tools: a copy of the source's root for tier 0's dry runs (bs2lib/tier0.py) -----
@@ -1022,10 +1087,21 @@ def tier0_cases(source, gen, dump, cases, run, keep_passes=0):
     return results
 
 
-def bins():
+def bins(source=None):
+    """The binaries a row is keyed to, by their sha256: bs2's Linux bko-holt, bs2_plan and
+    rustic-bko; for a SOURCE of another platform (sources.platform(): Haiku's), also the
+    PLAT/bko-holt and PLAT/rustic-bko its case runs (ht1-bsd.sh's picks: HT_HOLT_BIN's or
+    holt-bin's, HT_BKO_BIN's or bko-bin's; ht1-lib.sh ht_holt_pick, ht_rustic_take)."""
+    from bs2lib import sources as SRCS
     out = {}
+    more = ()
+    plat = SRCS.platform(source) if source else "linux"
+    if plat != "linux":
+        hb = os.environ.get("HT_HOLT_BIN") or f"{WORK}/holt-bin"
+        bb = os.environ.get("HT_BKO_BIN") or f"{WORK}/bko-bin"
+        more = ((f"{plat}/bko-holt", f"{hb}/{plat}/bko-holt"), (f"{plat}/rustic-bko", f"{bb}/{plat}/rustic-bko"))
     for name, p in (("linux/bko-holt", holt_bin()), ("bs2_plan", os.environ.get("BS2_PLANNER") or f"{ROOT}/bin/bs2_plan"),
-                    ("linux/rustic-bko", f"{WORK}/bko-bin/linux/rustic-bko")):
+                    ("linux/rustic-bko", f"{WORK}/bko-bin/linux/rustic-bko")) + more:
         try:
             with open(p, "rb") as f:
                 out[name] = "sha256:" + hashlib.sha256(f.read()).hexdigest()
@@ -1223,6 +1299,18 @@ def cmd_deep(a):
     sys.exit({"agrees": 0, "differs": 1, "none": 3, "missing": 4}[verdict])
 
 
+def cmd_bsd_scripts(a):
+    """(bs2-bsd.sh) a BSD case's plant and change scripts and their payloads in OUT
+    (bs2lib/bsd.py scripts()), for the source whose dump is LAYOUT, and the settings it
+    reads, as shell."""
+    from bs2lib import bsd as B
+    try:
+        for line in B.scripts(C.read(a.case), dumpx.load(a.layout), a.out, a.root, a.payload_dir):
+            print(line)
+    except ValueError as e:
+        die(f"bsd-scripts: {e}", 1)
+
+
 def cmd_change(a):
     from bs2lib import content as CT
     c = C.read(a.case)
@@ -1252,7 +1340,7 @@ def cmd_tier1(a):
     slim_own_boot(src, a.tier, a.run)
     repo_room_env(a.case, c, src, dump, a.tier, scratch)
     port = port_claim(a)   # (held until this exits: the case's every boot, and its retry, on it)
-    rc = T1.run(c, name, src, gen, dump, a.tier, a.run, port.port, HERE, TESTVM, ROOT, holt_bin(), bins(), scratch=scratch)
+    rc = T1.run(c, name, src, gen, dump, a.tier, a.run, port.port, HERE, TESTVM, ROOT, holt_for(src), bins(src), scratch=scratch)
     sys.exit(rc)
 
 
@@ -2005,6 +2093,12 @@ def main():
     x.add_argument("case")
     x.add_argument("root")
     x.add_argument("--layout", help="the drifted layout (bs2-host apply's): what the restore makes, for the limits it sets")
+    x = s.add_parser("bsd-scripts")
+    x.add_argument("case")
+    x.add_argument("layout", help="the source's dump: where /srv/bs2 is, on what")
+    x.add_argument("out", help="the directory the scripts and payloads go in")
+    x.add_argument("--root", default="/mnt/src", help="the source's mount point in the rescuer")
+    x.add_argument("--payload-dir", default="/root", help="where the rescuer keeps a payload while its script runs")
     x = s.add_parser("change")
     x.add_argument("case")
     x.add_argument("root")
@@ -2067,7 +2161,7 @@ def main():
     x.add_argument("source", nargs="?", default="alpine324")
     a = p.parse_args()
     {"source": cmd_source, "room": cmd_room, "prepared": cmd_prepared, "rescuer-key": cmd_rescuer_key, "tier0": cmd_tier0, "tier0-cases": cmd_tier0_cases, "gen": cmd_gen, "caps": cmd_caps,
-     "tier1": cmd_tier1, "leftovers": cmd_leftovers, "apply": cmd_apply, "plant": cmd_plant, "change": cmd_change, "deep": cmd_deep, "enqueue": cmd_enqueue, "queue": cmd_queue, "shrink": cmd_shrink, "reserve": cmd_reserve, "shared": cmd_shared, "lane": cmd_lane}[a.cmd](a)
+     "tier1": cmd_tier1, "leftovers": cmd_leftovers, "apply": cmd_apply, "plant": cmd_plant, "bsd-scripts": cmd_bsd_scripts, "change": cmd_change, "deep": cmd_deep, "enqueue": cmd_enqueue, "queue": cmd_queue, "shrink": cmd_shrink, "reserve": cmd_reserve, "shared": cmd_shared, "lane": cmd_lane}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -133,6 +133,43 @@ containers once more before any is cleared: each closed, and with no LUKS
 header unless `RUN_DIR/emptied` is there (the partition stage zeroes each
 partition's first 4 MiB).
 
+What the disks show isn't all a stage does: `partition`, `assemble` and
+`format` go on after their structure is there (the protective MBR's
+active flag, `zpool reguid`, tune2fs, the features' read-back, btrfs's
+subvolumes, default and quotas, keystores).  So each writes
+`RUN_DIR/STAGE.unfinished` (the layout and targets, as the copy marks) as
+it begins and removes it after its last command: while it's there, its
+row is "partly" whatever the disks show, and `--through` or Try again
+runs it again (audit exec-1, exec-3); status's `next` names it even
+once close's row reads done.  Run again, `partition` needs no
+`--erase` for the table its own first attempt wrote: its mark also names
+each target's size and kernel serial and WWID (device/serial or the
+block device's own serial, as virtio-blk gives it; device/wwid or its
+own wwid), which must be the same now, and a target with neither must be
+blank or as that stage leaves a disk (the layout's table, nothing on it
+or its partitions, and zeros where the stage zeroes each partition
+before its sfdisk: the first 4 MiB and the last 1 MiB), so another used
+disk that came up under the kernel name is still refused, a copy of the
+table over data no probe names too.  `format` first unmounts the btrfs top levels and
+keystore that attempt left mounted.
+The boot stage likewise removes `boot.done` as it begins (audit
+rewrite-6), and writes `boot.started` with the copy marks' text.  Once
+the tree is closed close's row reads done, and the rows of mount, restore
+and boot can't see the tree, so status's `next` reads the marks too: while
+this session's restore stage began and didn't end (`restore.started`
+without `restore.done`), its boot stage did (`boot.started` without
+`boot.done`), the open stage took the disks and no boot stage ended since,
+or its partition stage wrote them and the copy and the boot stage haven't
+both ended since, `next` is mount, not "nothing" (audit list A, entry 1);
+in text mode `open` when what assemble made is there, closed (audit review
+P-2).  With the copy complete (`restore.done`), Go on's stages from there
+are mount, boot, close, not the copy again (audit review P-1).  An assemble
+or format stage removes `restore.done` as it begins: it makes anew what
+the copy is in (a text `--only format` over a finished restore; under
+`--json` that is refused, `remake_after_restore`).
+A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
+kept and made exact again (audit meta-3).
+
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
 
@@ -197,11 +234,32 @@ the table:
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
   partitions at their recorded sectors, types and boot flags.
-- Hybrid MBRs: recreated from `protective_mbr.entries`.
+- Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
+  fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot
+  1); after it, the partition stage writes the source's four entries over
+  it (load/biosboot.rs, `hybrid_mbr`; the bytes from
+  `writetable::pmbr_area`): each in its slot (`number`), with its type,
+  active flag, start, length and CHS bytes (dump's `chs_start` and
+  `chs_end`; computed as fdisk does for a dump without them).  The MBR's
+  boot code area is left as before, and so is the disk signature, put back
+  on its own.  On a bigger target an 0xEE entry that reached the source's
+  end reaches the target's (its CHS end too, unless both are past CHS's
+  reach); one that covered less (gdisk's hybrids) stays as it was.  A
+  plain protective MBR (one 0xEE entry in slot 1) gets only its active
+  byte, as before.  `--fit-largest` moves each hybrid entry with the
+  partition it names exactly, and refuses the fit when an entry covers
+  bytes the fit moves or cuts without naming one partition, or would pass
+  32 bits.  What isn't written back, and is said in a WARNING (plan and
+  dump): an extended entry and its logical partitions in that MBR, whose
+  EBRs load doesn't make.  The write-table path for the other systems,
+  load/writetable.rs, writes the same entries.
 
 Partitions keep their exact sectors, so alignment and every offset recorded
 inside them stay valid.  The BIOS boot partition and the gap after the MBR
-are left empty: `boot` writes GRUB there.
+are left empty: `boot` writes GRUB there where its arm installs GRUB for
+BIOS.  A Linux dump doesn't record the MBR's 440 bytes of code, so no other
+BIOS boot code comes back; the plan's WARNING notes name each shape that
+loses it (`boot`, "BIOS boot code that isn't written back").
 
 Raw GPT partitions (`raw_partition` in the dump, `src/rawpart.rs` and
 `load/rawvol.rs`; docs/design/gnome-os.md, GN3: a DPS usr or usr-verity
@@ -242,6 +300,25 @@ live on.
   runs sees the group's own PVs only (`--devicesfile "" --devices PV,...`),
   so a group elsewhere on the machine, or a PV with one of the group's
   UUIDs on another disk, is never what it acts on.
+  The seqno: vgcfgrestore commits the file's seqno + 1, and each of close's
+  `lvchange`s (read-only, activation skip) one more (lvm2 2.03.31).  The
+  restored root's `/etc/lvm/backup/VG` is the source's, at the source's
+  seqno, and the first LVM command on the restored system that sees the
+  group at another (its boot's `vgchange -aay --autoactivation event`, even
+  a `vgs`) archives that file and the group in `/etc/lvm/archive`, making
+  the directory, and writes the backup anew (LVM's `check_current_backup`;
+  BackShot1, Xubuntu 26.04 on x13).  So the file's seqno is the source's
+  less one and less close's lvchanges, at least 0, and close checks the group's
+  seqno after them, before `vgchange -an`: a warning, on the terminal and
+  in the log, where it isn't the source's (the rescue system's LVM may
+  commit otherwise; a resumed load's open and close add to it) or where
+  `vgs` fails, never a failure.  Two kinds of group keep the dump's seqno in the file, and come
+  out above the source's, unchecked: one with thin pools (`lvcreate`
+  commits a pool or a thin LV two or three times), and one the fit changed
+  (its PVs' sizes, a fill-lv's LV: the restored backup describes the group
+  before the fit, and a seqno other than its own is what makes LVM write it
+  anew).  Not counted either: the restore stage's thin snapshots, and a
+  resumed load's open and close, which runs close's lvchanges again.
   Thin pools (Vanilla OS's `vos-root`, Proxmox's `pve/data`:
   docs/design/vanillaos.md, Decision 3) are left out of that metadata
   file: the pool, its `_tdata`/`_tmeta`, `lvol0_pmspare` and its thin LVs.
@@ -373,6 +450,28 @@ there resolves: the backup's files under it are that file system's, and
 restored into the one below they'd be hidden by the restored system's own
 mount.  A Note says so.  Otherwise the line isn't mounted, with a Note.
 
+The tree is the backup's (`storage.backup_sources`), which fstab need not
+cover (audit cmds2-1, cmds2-7; load/unlisted.rs):
+
+- A filesystem the source had mounted with no fstab line (a systemd
+  `.mount` unit, Proxmox VE's directory storage, gpt-auto's /home, one
+  mounted by hand) is mounted at its backup source's path, as the source
+  had it (its root, or the btrfs subvolume; vfat with the source's
+  options, btrfs with its `subvol=` and compression), on generic Linux
+  (not the systems with a tree of their own, `ABRoot` or the BSDs).  A
+  Note says so.  One load can't mount so (not a filesystem load makes, a
+  directory of one bound there, not restored, an ostree system's) is said
+  in a Note: its files go into the filesystem below.  The ESP a running
+  system's dump has at /efi or /boot with no fstab line (gpt-auto's) is
+  left as before, with a Note (stick-stacks.md D9).
+- A `noauto` line (without `x-systemd.automount`) that the source hadn't
+  mounted when it was dumped (no mount and no backup source at its path)
+  has none of its files in the backup: what the backup has there is the
+  filesystem below's.  It isn't mounted, with a Note.  /boot, what is
+  below it, /efi and an ESP are mounted all the same, since the boot stage
+  writes there, with a Note that the backup has none of their files.  A
+  dump without backup sources can't tell, and mounts it.
+
 A btrfs whose superblock has `compress_zstd` while no compression property
 and no fstab `compress` option says so is mounted with
 `compress-force=zstd` added, so its files come back compressed as they
@@ -412,7 +511,24 @@ efivarfs bound in):
    image embeds: crypttab, mdadm.conf, the zpool cache, LVM and md UUIDs):
    - Debian's family (and Chimera): `update-initramfs -u -k all`.  A dump
      with no generator load knows gets it only where the source has it
-     (`boot.initramfs.update_initramfs`), otherwise the plan has a problem;
+     (`boot.initramfs.update_initramfs`), otherwise the plan has a problem.
+     With RESUME unset or `auto` and a swap device, the resume device a
+     restored image's resume hook had picked (its `zz-resume-auto`) goes
+     in conf.d while it runs (`UPDATE_INITRAMFS_RESUME`).  With a swap in
+     a LUKS container of its own in crypttab (Calamares's encrypted swap),
+     it runs inside `CRYPT_SWAPS_VIEW`: cryptsetup's cryptroot hook gives
+     an image the resume device's line in cryptroot/crypttab, from RESUME
+     or else from /proc/swaps, where the source had that swap on and the
+     chroot has none.  So when a restored `/boot/initrd.img-*`'s
+     cryptroot/crypttab has the container's line, the target's
+     /proc/swaps shows its open mapping (`/dev/dm-N`; a file of the
+     rescue's bound over it, nothing turned on or written on the target;
+     its line as the kernel writes it, the path padded with spaces, since
+     the hook takes the device with `cut -d " " -f 1`) while the
+     initramfs is remade, and a remade set without the line is a
+     warning.  unmkinitramfs unpacks into the target's /tmp, whose times
+     are put back.  No such line: the command as it was (Linux Lite 8.2
+     on g3, 2026-12-19);
    - dracut (Fedora, Rocky, Mageia, Void, EndeavourOS, Garuda, openSUSE):
      `dracut --force --kver K` for each kernel in `/lib/modules` (Mageia's
      dracut writes `/boot/initrd-K.img` by default; EndeavourOS with
@@ -557,7 +673,9 @@ efivarfs bound in):
      Secure Boot on must enroll the MOK again (`mokutil --import`).
    - GRUB's core in a BIOS boot partition (AnduinOS installs both): a
      `grub-install --target=i386-pc` on each disk whose BIOS boot partition
-     held GRUB's core in the dump, before `update-grub`.
+     held GRUB's core in the dump, before `update-grub`.  The other UEFI
+     arms (the generic one, GRUB 2 through shim, the rest) write no BIOS
+     GRUB: see "BIOS boot code that isn't written back" below.
    - systemd-boot: `bootctl install`.  For Gentoo's `bls` and `uki`
      layouts it runs in `BOOTCTL_KEEP_ETC`, which puts
      `/etc/kernel/entry-token` back as the source had it (bootctl would
@@ -757,6 +875,37 @@ Detailed in docs/design/kde-linux.md; `load/kdelinux.rs` is the code.
   `VARIANT_ID` other than `testing`, BIOS, `--new-uuids`, `--fit-largest`,
   an active systemd-homed home, and an image file too big for the target.
 
+### BIOS boot code that isn't written back
+
+Audit B5 (2026-12-19, option 3): each shape below is found from the dump
+alone and gets a WARNING note in the plan (text mode's `# Notes (the
+plan's):` block, repeated on stderr at the end of a run; `--json`'s
+`notes`, code `other`).  Nothing is refused, and no stage writes anything
+else because of them; notes aren't in `plan_sha256`.
+
+- A UEFI source whose disk boots by BIOS too (GRUB's core in its BIOS boot
+  partition: cloud images, "both firmwares" installs), restored by a boot
+  stage that writes no BIOS GRUB to that disk (`bios_core_note`, audit
+  cmds2-3): the disk boots by UEFI only; the note gives the
+  `grub-install --target=i386-pc` (Fedora's `grub2-install`) to run by
+  hand.  The arms that write it (AnduinOS's, the transactional one,
+  TrueNAS's) get no note; a BIOS boot partition with no core in the dump
+  gets none either (`grub_core_partition_devices`' plain note, where those
+  arms call it).
+- A BIOS source whose MBR holds boot code that isn't GRUB's (syslinux's
+  mbr.bin, install-mbr, a Windows MBR) and starts GRUB installed to a
+  partition (`partition_grub_note`, audit r2fields-8): the restored MBR
+  has no code; the note says how to put a generic MBR or GRUB back, and
+  that the boot stage's `grub-install` to the partition has no `--force`.
+- A hybrid MBR (`hybrid_mbr_note`, audit fit-1 and cmds-4): see
+  `partition`.
+- A Puppy that booted by BIOS (load/puppy.rs, `puppy_bios_note`, audit
+  niche-2): only Puppy's UEFI boot is restored and no NVRAM entry is made;
+  the note gives the `efibootmgr` line to make one by hand.
+
+dump warns of the last three (report.rs, `warn_boot_code`); the first
+depends on which boot arm load picks, so only the plan says it.
+
 ### UEFI boot entries
 
 On the same machine with the original partition GUIDs, the firmware's old
@@ -786,6 +935,31 @@ Unmounts the target tree, exports the pools (setting `cachefile` back to its
 recorded value first), deactivates the VGs, closes the LUKS containers, and
 stops the md arrays.  The disks are then ready for a reboot into the
 restored system.
+
+`close` takes what is already closed as closed, so it can run again, and
+after a stop or a failure in an earlier stage (bko-rescue's Start again runs
+`--only close` first): with nothing mounted at the target itself it runs
+`bko-holt umount-tree` there instead of `umount --recursive`, and each
+closer asks first whether its pool is imported (`zpool list`), its mapping
+open (`cryptsetup status`), its group there (`vgs`) or its array's node
+there, and says so and goes on when it isn't.  What is there and won't let
+go (a busy tree, a pool still in use) fails the stage as before.  A pool
+assemble made and left imported is load's own, as a mount under the target
+is: `--only partition --erase` refuses its disk until `--only close` has
+exported it, and a failed assemble's hint says so.  Close's read-back
+wants everything made as well as nothing open; when format's row was not
+done as close began (a stop before format), close that leaves nothing open
+ends 0 with a note naming `--only partition --erase`, while a "not made"
+after a format that read done, or after a copy began (`restore.started`),
+is still close's failure; status then names partition next, not
+assemble (after a stop marked unfinished, or after an assemble that ended
+when its md, LUKS, LVM or ZFS labels are on the targets' raw devices and
+no copy began: audit review P-3 and its residual).  Close's other steps ask first too: each md member's `bko-holt
+md-lbs` runs only when `mdadm --examine` finds a superblock on it (a member
+of an array assemble never made has none, and is skipped, said, 0), and an
+LV's ACTIVATION_SKIP or read-only flag is set only when `lvs` finds the LV
+(skipped, said, when its group is closed or it was never made); where
+they find it, a failure still fails close.
 
 `close` runs only when asked: `--through close` (the normal full run) or
 `--only close`.  `--through boot` stops after `boot` and leaves everything
@@ -844,7 +1018,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
   to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).
 - `--erase DEV` allows a target disk that isn't blank to be wiped.  It names
-  the whole disk, once per disk.  There's no "erase everything" flag.
+  the whole disk, once per disk, in any form `--map` takes (`/dev/sdb`,
+  `sdb`, or a `/dev/disk/by-id` link).  There's no "erase everything" flag.
 - `--fit-largest PCT`: a target disk a little smaller or bigger than its
   source may be used, by contracting or expanding each disk's largest
   partition by at most PCT percent (1 to 50).  Linux layouts only; `plan`
@@ -873,10 +1048,13 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   (inactive then, and not activated for the dump) comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
   time; a name that isn't such an LV is a problem.
-- `--leave-out-disk SRC`: SteamOS only (steamos.md): the source disk SRC,
-  not the system's and not in the backup (an SD card), gets no target and
-  isn't made; a target that is that disk is refused.  Without it such a disk
-  is a plan problem, which names the flag.  Each stage needs the same.
+- `--leave-out-disk SRC`: a backup that is the system's own tree only:
+  SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
+  load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core.
+  The source disk SRC, which holds none of the tree and so is not in the
+  backup (an SD card, a data disk), gets no target and isn't made; a target
+  that is that disk is refused.  Without it such a disk is a plan problem,
+  which names the flag.  Each stage needs the same.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone
@@ -981,7 +1159,15 @@ The tool erases disks.  So:
    partition stage runs: --erase and no record that load wrote this table",
    or "wiped this disk"), and status shows the stage not done (or partly,
    for some of the disks).  A rerun after the stage, in the same session,
-   finds the records, so it lets go of nothing and refuses nothing.
+   finds the records, so it lets go of nothing and refuses nothing.  A
+   record of a target with neither serial nor WWID names it by kernel
+   name and size alone: the erase gate takes it only while that target
+   still carries the table the record says (each partition at its
+   sectors), or, for a source disk with no table, while it has no table
+   and no partitions and holds nothing but that disk's content (its type
+   and UUID; a ZFS member's pool by its name) or nothing at all
+   (review-today P-8), so another disk of that size that came up under the
+   name is refused without `--erase`.
    RUN_DIR is a tmpfs: a reboot forgets the records along with the
    session's mounts, imports and activations, so after one the disks count
    as found again and `--erase` starts over; so does a disk that comes back
@@ -989,16 +1175,37 @@ The tool erases disks.  So:
    `--erase`, `--through` skips no stage after it as done (a stage the
    layout needs nothing from is still skipped): before the wipe (and in a
    dry run), status would read the old system's filesystems, `/etc/fstab`
-   and `/etc/os-release` as done.  Without `--erase`, `--through` skips as
-   it always did.  Load's own is anything in the disk's stack mounted
-   under `--target`, or a pool of the layout's imported there, from an
+   and `/etc/os-release` as done.  Without `--erase`, a run that would
+   wipe such a target with no record, or make something anew on it (the
+   partition stage, or assemble's or format's creating commands, runs) is
+   refused (`erase_required`, the gate holt-json.md's J19 describes, in
+   text mode too since audit mut-1): taken as found, it was wiped whenever
+   the partition stage ran.  A run that wipes nothing (later stages, as a
+   resume after a reboot runs them) takes it as found, as before, unless
+   this session's records (a partition record, `restore.started`) put the
+   same source disk on another disk: then the run is still refused,
+   naming that disk and `--map SRC=DISK` (without `--map` the mapping takes
+   the source's own disk by its identity, and `--only restore` would write
+   the backup's older files over the old system in place).  The same
+   after a reboot, which clears those records: with no `--map` for the
+   source disk, when another attached disk (known by its WWID or serial to
+   be another disk) carries that source disk's identifiers, as an earlier
+   restore onto it leaves them, the run is refused, naming that disk; give
+   `--map SRC=DISK` to go on there, or `--map SRC=OWN` to mean the source's
+   own disk in place.  A `--through`
+   run that skips partition, format and restore as done on such a disk
+   (the source's own disk unchanged, with no `--erase`) still ends 0, but
+   with a WARNING that nothing was restored and that `--erase` wipes and
+   restores.  Load's
+   own is anything in the disk's stack mounted under `--target`, or a pool of the layout's imported there, from an
    earlier partial run: never let go of; when the partition stage won't
    run, nothing is refused either, and when it will (`--only partition`,
    say), the plan refuses a disk named with `--erase` that has it ("load's
    own is on it ... `--only close` first lets go of it"), rather than
    wipefs failing on it.  Without `--erase` such a target is taken as it
-   is, with or without a record.  `plan` works the chain out from
-   `/sys/block/*/holders` and `slaves`, the mount table, the swaps, the PVs
+   is when it has a record or the run wipes nothing, and refused
+   otherwise.  `plan` works the
+   chain out from `/sys/block/*/holders` and `slaves`, the mount table, the swaps, the PVs
    and `zpool status`, and prints each step; nothing runs without
    `--commit`.  The whole plan is refused, naming the device and the other
    disk, if any device in the chain (every LV of a volume group in it, too):
@@ -1127,7 +1334,7 @@ except that the "target is smaller" problem now names the flag.
   extended partition, are refused with the reason.  So is moving a partition
   whose bytes the dump holds to put back where they were (an unmounted ESP, a
   boot area): a BIOS boot partition is not one of those, since `grub-install`
-  in the `boot` stage makes it again.  A FAT that moves is the one other
+  in the `boot` stage makes it again (where its arm installs GRUB for BIOS).  A FAT that moves is the one other
   thing that knows where it is: its BPB records its partition's first
   sector, which `mkfs.fat` is given as `-h`, so the fit writes the new one
   down, and refuses the move if what's recorded was never the partition's
@@ -1236,7 +1443,8 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **ext2/3/4**: `mke2fs -t TYPE -O none,F1,F2,...` from dump's
   `features`, minus the ones that record state rather than design
   (`needs_recovery`, `orphan_present`).  Plus block size (`-b`), inode size
-  (`-I`), inode count (`-N`), cluster size (`-C`, with bigalloc), flex group
+  (`-I`), inode count (`-N`), cluster size (`-C`, with bigalloc, whose `-g`
+  and `-E resize=` then count clusters a group), flex group
   size (`-G`), reserved blocks (`-m`/`-r`), casefold encoding (`-E
   encoding=`), and the hash seed and default hash (`-E hash_seed=`, through
   `tune2fs` if mke2fs can't).
@@ -1561,6 +1769,69 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   crypttab.initramfs and `rd.luks.key=`, not FILES's file by itself), a
   `cryptkey=` on a device, or another FILES entry no `cryptkey=rootfs:`
   names; nor for a dump made before the field existed (2026-12-12).
+- A container crypttab gives no key (`none`, `-`, empty, or no line) that
+  a key file opened on the source though nothing at boot reads it
+  (Calamares's luksbootkeyfile with crypttab's `none`: Linux Lite 8.2's
+  `/crypto_keyfile.bin` in key slot 1 of each LUKS1 volume,
+  docs/design/linuxlite.md "The key file's key slot"; MocaccinoOS's and
+  pearOS's the same file).  Which file is a key of which container is
+  known only by trying it, so dump tries (`crate::lukskeys`, as root, not
+  under --sysroot): on each LUKS device no crypttab line gives a key, each
+  candidate (`/crypto_keyfile.bin`, `boot.initramfs.encrypt_key`'s file,
+  and the key files crypttab names for other containers; an absolute path
+  written plainly (no `//`, `/./`, `..` or trailing `/`), not under /dev,
+  /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic link
+  on its path) with `cryptsetup open --test-passphrase --verbose
+  --key-file=FILE DEV` (read-only: no mapping, nothing written;
+  `--disable-external-tokens` on a LUKS2 header with tokens, and a slot a
+  token holds is never a key file's; a LUKS2 device whose tokens the dump
+  hasn't isn't tried).  Exit 2 ("No key available") is "not a key"; any
+  other failure or the time limit (no memory for an argon2 slot, a
+  cryptsetup older than 2.4 on a LUKS2 header with tokens) is a dump
+  warning naming the device and file, and nothing is recorded of it.
+  What opened is recorded in the device's content: `key_files`, each
+  `{"key_file", "slot", "iterations"}` (the slot from cryptsetup's "Key
+  slot N unlocked.", null when it doesn't say; `iterations`, LUKS1 only,
+  that slot's PBKDF2 count read from the header).  No field when nothing
+  opened, when nothing was tried (--sysroot, not root), and in a dump made
+  before it existed (2026-12-20): load then adds nothing new, the plan
+  exactly as before (the hook's file above as it was).  So a judge
+  comparison needs both dumps live and as root.
+  load (`load/lukskeys.rs`) acts on the record only.  It takes
+  mkinitcpio's hook file when the record names it (when two recorded files
+  hold the same key, one slot, the hook's is kept), else the first
+  recorded file; a hook file the record doesn't name gets no slot (a
+  note).  Only when the source's header had two keyslots or more no token
+  holds, as the hook's needs: with one (the key file's alone), a note, and
+  the container gets the new passphrase alone.  It makes the container as
+  the hook's above: the temporary key and a new passphrase (assemble's,
+  or `--key-file`'s), and `boot` adds the restored file and removes the
+  temporary key.  The slots are the source's: the key file goes back in
+  its recorded slot (`luksAddKey --key-slot=N`); made with the temporary
+  key, that key takes the highest other slot (LUKS1 7, LUKS2 31) and the
+  new passphrase the lowest other one (slot 0 for Linux Lite); made with
+  `--key-file`, its key takes the lowest other slot (`--key-slot` said to
+  luksFormat only when that isn't 0).  A null slot: the temporary key in
+  the highest slot and the passphrase in slot 0 still (with `--key-file`,
+  cryptsetup's own choice), and the key file takes the lowest free one.
+  The key file's slot gets the source's cost: LUKS1 the recorded
+  iterations (`--pbkdf-force-iterations`), LUKS2 that keyslot's KDF,
+  memory, threads and time (or PBKDF2 hash and iterations) from the
+  header's record.  The new passphrase's LUKS2 cost comes from the first
+  keyslot no token holds and no recorded key file opened (LUKS1: still
+  `keyslot_iterations`, the first active slot's, which is the key file's
+  should it come first: the dump has no other slot's count; Calamares
+  puts the passphrase in slot 0).  The boot step first checks the
+  restored file is a regular file in the restored tree reached through no
+  link (`readlink -f`); if not, it adds no slot of it, prints a
+  `warning:`, and goes on (the temporary key is still removed, the new
+  passphrase's slot stays: crypttab doesn't name the file, so nothing at
+  boot needs it).  A recorded path the restore doesn't bring back or not
+  written plainly, a slot the LUKS version hasn't or a token holds, a
+  `key_files` that isn't a list, a container whose name can't keep a
+  temporary key or whose passphrase is a key group's: a note each, no
+  slot of it added.  A second recorded file on another slot: a note, no
+  slot (one key file per container).
 - Volumes OpenRC's dmcrypt opens (`/etc/conf.d/dmcrypt`, the dump's
   `storage.dmcrypt`) and ugrd's containers (`config.toml`'s
   `[cryptsetup.NAME]`, `boot.initramfs.ugrd`) are crypttab's when
@@ -1570,7 +1841,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   whose key file wasn't there or isn't in the backup, and a detached
   header or loop file.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
-  path) aren't the source's slot for slot: without `--key-file`, slot 0 is
+  path, and the hook's without a recorded slot) aren't the source's slot
+  for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase at
   the source's first keyslot's cost (LUKS1: its PBKDF2 iterations), and
   slot 2 the key file at cryptsetup's default PBKDF; with `--key-file`,

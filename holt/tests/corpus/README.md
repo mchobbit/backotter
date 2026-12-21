@@ -799,8 +799,13 @@ and inode the same before and after; their provenance.tsv written by hand,
 generation `-`).  They are the first with `boot.sysupdate` and with raw
 partitions in `storage.backup_sources` (`/.bko-holt/rawpart/UUID.img`, not
 mounts: golden_plans.rs checks that the restore stage writes each back).
-They are not HoltTest2 sources until GN7's HoltTest1 PASS (gnome-os.md,
-"What GN8 built"), so golden_plans.rs notes them until they are.  Their
+On 2026-12-12 they became HoltTest2 sources (gnome-os.md, "What
+registration did"), and their dumps were replaced by GN7's HoltTest1 PASS
+runs' source dumps: gnomeos51 from run `gn7b` on chopin, gnomeos51-tpm from
+`gn7e` on chopin (PASS, the bko-holt 0.2.6 built from 472ebb56's holt/,
+the images the same as the runs recorded; `collect-dumps.sh --sources`,
+generation `-`).  Their plans changed only in the header's dump time
+(plan.json also in the ESP's `used_bytes`).  Their
 golden plans make the GPT exact with the empty slot's entry kept, write the
 four slot partitions back from the snapshot's images with `bko-holt
 raw-write`, mount the btrfs top level at / (on gnomeos51-tpm, the header
@@ -1209,6 +1214,15 @@ of one kind: sysupdate's match patterns (`gnomeos_@v` with an `.efi` suffix and 
 taken for e-mail addresses; leakscan.py and corpus_build's step 3 now
 leave a match pattern whose every `@` is a sysupdate specifier alone, at
 that JSON path only (`boot.sysupdate.transfers[].{source,target}.match_pattern[]`).
+Their GN7 PASS dumps (2026-12-12) were collected and built twice the same
+way, from a private directory on cinqcent (/bkoscratch/linux-og-gnreg, the
+warm holt build at /bkoscratch/holt-warm/linux-og-gnreg): chopin with 140
+of its 145 strings, cinqcent with 142 of its 147 and the raw dumps'
+identifiers, copland with 127 of its 132, cage and czerny with 129 of
+their 134, choubox with 108 of its 112, Bigfoot with the git e-mail, 0
+findings (their plans scanned too), and the recovery-key check on cinqcent
+again: none; the same sha256 from both builds (src.json `f2d2618f...` and
+`b313bbfa...`, the rows' index.tsv `f8dc35b5...`).
 So did kdelinux (2026-12-12), collected and built twice from a private
 directory on Bigfoot (the linux-og controller, a farm host: the raw dump
 never left the farm, and was deleted after the build): Bigfoot with 32 of its

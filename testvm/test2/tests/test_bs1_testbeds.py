@@ -63,6 +63,8 @@ esac
 case $l in
 # stick_switch's, for real, up to the bs1-stick-switch here (Switch's fake).
 *'bs1-stick-switch" internal'*) echo "$who switch" >>"$T/log"; PATH=$T/drivebin:$PATH bash -c "$l"; exit ;;
+# rescue_entry's on the Linux stick, the same way, up to Case's fake bs1-rescue-entry.
+*'bs1-rescue-entry"'*) echo "$who entry" >>"$T/log"; PATH=$T/drivebin:$PATH bash -c "$l"; exit ;;
 # save_run's and put_run's, for real, the drive at $T/drive (the fake findmnt).
 *'runs/.put.'*) echo "$who put" >>"$T/log"; [ ! -e "$T/broken" ] || exit 5
     # The connection lost after so many bytes: the machine sees the end.
@@ -75,6 +77,7 @@ case $l in
 *"bs1-list\" --resolve"*) echo "$RUN" ;;
 *'bs1-list"'*) cat "$T/list"; [ ! -e "$T/list-fails" ] || exit 4 ;;
 *'bs1-backup" --detach') [ ! -e "$T/start-rc" ] || exit "$(cat "$T/start-rc")" ;;
+*'sh -s -- rescue-entry') cat >"$T/entry-stdin"; [ ! -e "$T/entry-fails" ] || exit 1 ;;
 *guard*|*'sh -s -- '*) cat >/dev/null ;;
 *' -s') cat >/dev/null; printf 'unlock none\nfirmware uefi\n' ;;
 *'phase1.exit 2>'*) [ ! -e "$T/polls-fail" ] || exit 255; echo 0 ;;
@@ -136,6 +139,13 @@ class Case(unittest.TestCase):
                 (self.here / f.name).symlink_to(f)
         shutil.copy(BS1 / "backshot1", self.here)
         exe(self.here / "bs1-rustic", "#!/bin/sh\n")
+        # The Linux stick's: what came with it, and whether bs1.conf did.
+        (self.here / "bs1-rescue-entry").unlink()
+        exe(self.here / "bs1-rescue-entry", """#!/bin/bash
+d=$(dirname "$0")
+echo "entry $* with $(cd "$d" && echo *) $(grep -c '^INTERNAL_SERIAL=' "$d/bs1.conf")" >>"$T/log"
+[ ! -e "$T/entry-fails" ] || { echo "STOPPED: no stick here"; exit 1; }
+""")
 
     def machine(self, name, *serials):
         (self.t / "m" / name).mkdir()
@@ -184,7 +194,7 @@ class Confs(unittest.TestCase):
     def read(self, name):
         """The conf as plain sh reads it."""
         keys = ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS", "BACKUP_LABEL", "BACKUP_FSTYPE", "BACKUP_REPO", "TESTBED_READY",
-                "LANE_OS", "STICK_SWITCH", "STICK_SERIAL")
+                "LANE_OS", "STICK_SWITCH", "STICK_SERIAL", "USB_MACS_NONE")
         r = subprocess.run(["sh", "-euc", f'. "{BS1 / name}"\n' + "".join(f'echo "{k}=${{{k}:-}}"\n' for k in keys)],
                            capture_output=True, text=True, timeout=10, env={"PATH": os.environ["PATH"]})
         self.assertEqual((r.returncode, r.stderr), (0, ""))
@@ -206,13 +216,21 @@ class Confs(unittest.TestCase):
     def test_the_switch_is_g3s(self):
         """Its stick's serial with it, as the switch writes to that stick."""
         self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "g3") for c in [self.read(f"{n}.conf")]},
-                         {"a100": ("", ""), "a100-bsd": ("", ""), "x13": ("", ""), "g3": ("yes", "FC012A3B5455B")})
+                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""), "g3": ("yes", "FC012A3B5455B")})
 
     def test_the_freebsd_lane_is_the_a100(self):
         a, b = self.read("a100.conf"), self.read("a100-bsd.conf")
         self.assertEqual(b["LANE_OS"], "freebsd")
         for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
             self.assertEqual(a[k], b[k], k)
+
+
+    def test_every_conf_sweeps_the_shared_adapters(self):
+        """USB_MACS_NONE is bs1-d7's g3-d7.conf's alone: the repo's confs
+        keep the shared USB adapters in their sweeps."""
+        for f in sorted(BS1.glob("*.conf")):
+            with self.subTest(conf=f.name):
+                self.assertEqual(self.read(f.name)["USB_MACS_NONE"], "")
 
 
 class Selection(Case):
@@ -610,7 +628,8 @@ class State(Case):
         (self.t / "restored-as").write_text("gone")
         for c, ip in ((None, "192.0.2.54"), (other, "192.0.2.60")):
             _, log = self.go("reboot", conf=c)
-            self.assertEqual({ln.split()[0] for ln in log}, {f"backotter@{ip}"})
+            # (The fake bs1-rescue-entry's own line, "entry ...", ran there.)
+            self.assertEqual({ln.split()[0] for ln in log if not ln.startswith("entry ")}, {f"backotter@{ip}"})
             shutil.rmtree(self.t / "m/gone")
 
     def test_a_failed_find_rescue_keeps_the_address(self):
@@ -651,6 +670,36 @@ class State(Case):
                 r, _ = self.go("find-rescue", conf=c)
                 tried = re.findall(r"(\S+) \(not an unlocked", r.stderr.replace(":", " "))
                 self.assertEqual(tried, [usb, *own], r.stderr)
+        # USB_MACS_NONE=yes (bs1-d7's g3-d7.conf): the conf's own port alone.
+        g3 = (BS1 / "g3.conf").read_text()
+        (self.t / "g3-d7.conf").write_text(g3 + "USB_MACS_NONE=yes\n")
+        r, _ = self.go("find-rescue", conf=str(self.t / "g3-d7.conf"))
+        tried = re.findall(r"(\S+) \(not an unlocked", r.stderr.replace(":", " "))
+        self.assertEqual(tried, ["192.0.2.80"], r.stderr)
+
+    USB = "00:e0:4c:68:23:c3 c8:a3:62:50:99:10"
+
+    def test_macs_word(self):
+        """backshot1 macs: the sweeps' list, as each conf makes it; only
+        USB_MACS_NONE=yes drops the shared adapters, and only from the conf."""
+        g3 = (BS1 / "g3.conf").read_text()
+        (self.t / "g3-d7.conf").write_text(g3 + "USB_MACS_NONE=yes\n")
+        for c, want in ((None, f"{self.USB} 1c:83:41:e8:f7:38"), ("x13", f"{self.USB} 84:a9:38:9f:66:52"),
+                        ("g3", f"{self.USB} e0:51:d8:20:b1:d5"), ("a100-bsd", f"{self.USB} 1c:83:41:e8:f7:38"),
+                        (self.conf(SOURCE_HOST="thinkpad"), f"{self.USB} 84:a9:38:9f:66:52 1c:83:41:e8:f7:38"),
+                        (str(self.t / "g3-d7.conf"), "e0:51:d8:20:b1:d5")):
+            for env in ({}, {"USB_MACS_NONE": "yes"}):
+                with self.subTest(conf=c, env=env):
+                    r, log = self.go("macs", conf=c, **env)
+                    self.assertEqual((r.returncode, r.stdout, log), (0, f"MACS={want}\n", []), r.stderr)
+
+    def test_usb_macs_none_checked(self):
+        for kv, why in (({"USB_MACS_NONE": "no"}, "USB_MACS_NONE is yes or unset"),
+                        ({"USB_MACS_NONE": "yes"}, "no ONBOARD_MACS")):
+            with self.subTest(kv=kv):
+                r, log = self.go("macs", conf=self.conf(**kv))
+                self.assertEqual((r.returncode, r.stdout, log), (1, "", []))
+                self.assertIn(why, r.stderr)
 
 
 class WrongMachine(Case):
@@ -875,6 +924,83 @@ echo "switched $* with $(cd "$d" && echo *) $(grep -c '^STICK_SWITCH=yes' "$d/bs
                 self.assertEqual((r.returncode, log), (1, []))
                 self.assertIn(why, r.stderr)
         self.assertEqual(self.go("release-drive", conf=self.conf(STICK_SWITCH=""))[0].returncode, 0)
+
+
+class RescueEntry(Case):
+    """`reboot` deletes to-stick's "BKO rescue" entry on a testbed without
+    the switch, from the stick (bs1-rescue-entry, or on the FreeBSD stick
+    bs1-lane rescue-entry), and restarts whether that worked or not; on g3
+    the switch does it (Switch)."""
+
+    ENTRY = "entry  with bs1-common bs1-efi bs1-rescue-entry bs1.conf 1"
+    LINUX = (("a100", A100, "1c:83:41:e8:f7:38"), ("x13", X13, "84:a9:38:9f:66:52"))
+
+    def on_stick(self, serial, ip="192.0.2.54"):
+        for m in (self.t / "m").iterdir():
+            shutil.rmtree(m)
+        self.machine(ip, serial)
+        (self.state(serial) / "rescue-ip").write_text(ip + "\n")
+        (self.t / "restored-as").write_text("gone")
+
+    def test_reboot(self):
+        for conf, serial, _ in self.LINUX:
+            with self.subTest(conf=conf):
+                self.on_stick(serial)
+                r, log = self.go("reboot", conf=conf)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("warning", r.stderr)
+                self.assertEqual(log[-3:], ["backotter@192.0.2.54 entry", self.ENTRY, "backotter@192.0.2.54 sudo -n systemctl reboot"])
+                self.assertEqual(list((self.t / "tmp").glob("bs1-entry.*")), [])
+
+    def test_a_failure_is_a_warning(self):
+        (self.t / "entry-fails").touch()
+        for conf, serial, _ in self.LINUX:
+            with self.subTest(conf=conf):
+                self.on_stick(serial)
+                r, log = self.go("reboot", conf=conf)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("STOPPED: no stick here", r.stdout)
+                self.assertIn(f"warning: to-stick's \"BKO rescue\" boot entry may still be in {conf}'s firmware (above): restarting anyway", r.stderr)
+                self.assertEqual(log[-2:], [self.ENTRY, "backotter@192.0.2.54 sudo -n systemctl reboot"])
+                self.assertTrue((self.state(serial) / "rescue-gone").exists())
+
+    def test_not_on_g3(self):
+        """Its switch does it (bs1-stick-switch internal), as before."""
+        self.on_stick(G3)
+        (self.here / "bs1-stick-switch").unlink()     # the link, not the script
+        exe(self.here / "bs1-stick-switch", '#!/bin/bash\necho "switched $*" >>"$T/log"\n')
+        r, log = self.go("reboot", conf="g3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log[-2:], ["switched internal", "backotter@192.0.2.54 sudo -n systemctl reboot"])
+        self.assertFalse([ln for ln in log if "entry" in ln], log)
+
+    def test_the_freebsd_lane(self):
+        """By bs1-lane, the conf ahead of it, as lane sends it; then the restart."""
+        lane = self.conf(LANE_OS="freebsd", LANE_SERIAL="L", STICK_SERIAL="T")
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                self.on_stick(A100, "192.0.2.9")
+                if fails:
+                    (self.t / "entry-fails").touch()
+                r, log = self.go("reboot", conf=lane)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                # main's FreeBSD stick restart (STICK_RESTART, 7b88e8ac)
+                self.assertEqual(log[-2:], ["backotter@192.0.2.9 mdo sh -s -- rescue-entry",
+                                            "backotter@192.0.2.9 mdo sh -c 'sync; (sleep 2; shutdown -r now) </dev/null >/dev/null 2>&1 &'"])
+                self.assertEqual((self.t / "entry-stdin").read_text(), Path(lane).read_text() + (BS1 / "bs1-lane").read_text())
+                self.assertEqual("warning: to-stick's" in r.stderr, fails, r.stderr)
+                self.assertFalse([ln for ln in log if "bs1-rescue-entry" in ln], log)
+
+    def test_a_whole_cycle(self):
+        """Once a round, after the restore, before the restart."""
+        self.saved_copy(A100)
+        self.machine("a100.local", A100)
+        (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        (self.t / "restored-as").write_text("a100.local")
+        r, log = self.go("cycle", RUN, "2", "--erase-serial", A100, conf="a100")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        what = [w for ln in log for w in ("bs1-to-stick", "restore.out", "entry  with", "systemctl reboot") if w in ln]
+        self.assertEqual(what, ["bs1-to-stick", "restore.out", "entry  with", "systemctl reboot"] * 2)
 
 
 class NotReady(Case):

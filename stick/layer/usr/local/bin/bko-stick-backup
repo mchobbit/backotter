@@ -105,6 +105,10 @@ KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0   # st
 # (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
 # options besides bko-unchecked, which its merge gives again.
 ESP_COPIES='' SNAPOPTS=()
+# BE_COPIES: where source open mounted the inactive ZFS boot environments,
+# on the stick (backed up as /run/bko-be, F6).  BE_UNREADABLE: what of them
+# rustic-bko couldn't read.
+BE_COPIES='' BE_UNREADABLE=no
 # A switched-off deepin 25 (deepin_root), and what it mounts over its own root
 # (source_view's JSON; empty for every other system): resolve_in_src.
 DEEPIN=no SRC_VIEW=
@@ -837,6 +841,7 @@ open_stacked() {
         say "also backed up: $dev at $tgt ($kind): the installed system doesn't mount it, but boots from it"
     done < <(source_doc "$SRC_DOC" extra)
     esp_copies_dir
+    be_copies_dir
     while IFS= read -r line; do say "not backed up: $line"; done < <(source_doc "$SRC_DOC" unmounted)
     while IFS= read -r line; do say "note: $line"; done < <(source_doc "$SRC_DOC" notes)
 }
@@ -1478,43 +1483,56 @@ else
     fi
 fi
 save_rustic_log backup
-if [[ -n $ESP_COPIES ]]; then
-    # The ESPs nothing mounts (D9, E2): bko-holt source open mounted them
-    # read-only on the stick, outside the tree, under $ESP_COPIES; backed up
-    # as /run/bko-esp, then merged with the tree's snapshot into one, whose
-    # /run is the root's own (the tree's node has its metadata, the ESP
-    # snapshot's /run has none and loses the merge), so nothing hides the
-    # root's /run and nothing is copied onto it.
+if [[ -n $ESP_COPIES || -n $BE_COPIES ]]; then
+    # The ESPs nothing mounts (D9, E2) and the inactive ZFS boot environments
+    # (F6): bko-holt source open mounted them read-only on the stick, outside
+    # the tree, under $ESP_COPIES and $BE_COPIES; each backed up as
+    # /run/bko-esp and /run/bko-be, then merged with the tree's snapshot into
+    # one, whose /run is the root's own (the tree's node has its metadata,
+    # theirs have none and lose the merge), so nothing hides the root's /run
+    # and nothing is copied onto it.
     "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-tree.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup"
     mapfile -t tree_snap < <(comm -13 <(snapshot_ids "$WORK/snapshots-before.json" 2>/dev/null | sort) \
         <(snapshot_ids "$WORK/snapshots-tree.json" | sort))
     [[ ${#tree_snap[@]} -eq 1 && ${tree_snap[0]} =~ ^[0-9a-f]{64}$ ]] ||
         die "can't tell the tree's snapshot: ${#tree_snap[@]} new snapshot IDs (${tree_snap[*]})"
-    # shellcheck disable=SC2046,SC2207  # rlog's words, as bk's
-    eb=("${RUSTIC[@]}" $(rlog backup-esp) backup --set-atime yes --group-by "host,label" --as-path /run/bko-esp
-        --tag bko-unchecked "${SNAPOPTS[@]}" "$ESP_COPIES")
-    if [[ $STACKED == no ]]; then
-        must "${eb[@]}"
-    else
-        run "${eb[@]}"
-        rc=$?
-        if [[ $rc -eq 3 ]]; then
-            UNREADABLE=yes ESP_UNREADABLE=yes
-            say "rustic-bko couldn't read everything on the ESP copies (exit 3): the backup goes on, and ends PARTIAL"
-        elif [[ $rc -ne 0 ]]; then
-            die "$STEP: this failed: ${eb[*]}"
+    merged=("${tree_snap[0]}") prev_json=$WORK/snapshots-tree.json
+    for part in esp be; do
+        if [[ $part == esp ]]; then
+            from=$ESP_COPIES as=/run/bko-esp what="the ESP copies"
+        else
+            from=$BE_COPIES as=/run/bko-be what="the inactive boot environments"
         fi
-    fi
-    save_rustic_log backup-esp
-    "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-esp.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the ESP copies' backup"
-    mapfile -t esp_snap < <(comm -13 <(snapshot_ids "$WORK/snapshots-tree.json" | sort) \
-        <(snapshot_ids "$WORK/snapshots-esp.json" | sort))
-    [[ ${#esp_snap[@]} -eq 1 && ${esp_snap[0]} =~ ^[0-9a-f]{64}$ ]] ||
-        die "can't tell the ESP copies' snapshot: ${#esp_snap[@]} new snapshot IDs (${esp_snap[*]})"
+        [[ -n $from ]] || continue
+        # shellcheck disable=SC2046,SC2207  # rlog's words, as bk's
+        eb=("${RUSTIC[@]}" $(rlog "backup-$part") backup --set-atime yes --group-by "host,label" --as-path "$as"
+            --tag bko-unchecked "${SNAPOPTS[@]}" "$from")
+        if [[ $STACKED == no ]]; then
+            must "${eb[@]}"
+        else
+            run "${eb[@]}"
+            rc=$?
+            if [[ $rc -eq 3 ]]; then
+                UNREADABLE=yes
+                if [[ $part == esp ]]; then ESP_UNREADABLE=yes; else BE_UNREADABLE=yes; fi
+                say "rustic-bko couldn't read everything of $what (exit 3): the backup goes on, and ends PARTIAL"
+            elif [[ $rc -ne 0 ]]; then
+                die "$STEP: this failed: ${eb[*]}"
+            fi
+        fi
+        save_rustic_log "backup-$part"
+        "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-$part.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup of $what"
+        mapfile -t part_snap < <(comm -13 <(snapshot_ids "$prev_json" | sort) \
+            <(snapshot_ids "$WORK/snapshots-$part.json" | sort))
+        [[ ${#part_snap[@]} -eq 1 && ${part_snap[0]} =~ ^[0-9a-f]{64}$ ]] ||
+            die "can't tell the snapshot of $what: ${#part_snap[@]} new snapshot IDs (${part_snap[*]})"
+        merged+=("${part_snap[0]}") prev_json=$WORK/snapshots-$part.json
+        say "$what: snapshot ${part_snap[0]:0:8}, at $as"
+    done
     # shellcheck disable=SC2046  # rlog's words
-    must "${RUSTIC[@]}" $(rlog merge) merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${tree_snap[0]}" "${esp_snap[0]}"
+    must "${RUSTIC[@]}" $(rlog merge) merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${merged[@]}"
     save_rustic_log merge
-    say "the ESP copies are in the snapshot at /run/bko-esp (the tree's snapshot ${tree_snap[0]:0:8} and theirs ${esp_snap[0]:0:8}, merged)"
+    say "merged into one snapshot with the tree's (${tree_snap[0]:0:8}): /run/bko-esp and /run/bko-be are in it as backed up"
 fi
 must "${RUSTIC[@]}" snapshots
 # This run's snapshot: the one ID that wasn't there before.
@@ -1531,6 +1549,8 @@ if [[ $UNREADABLE == yes ]]; then
     unreadable_list "$RUN/log/backup.log" "$SNAP_ID" >"$WORK/unreadable.txt" 2>>"$LOG"
     [[ $ESP_UNREADABLE == no ]] ||
         unreadable_list "$RUN/log/backup-esp.log" "$SNAP_ID" "$ESP_COPIES" /run/bko-esp >>"$WORK/unreadable.txt" 2>>"$LOG"
+    [[ $BE_UNREADABLE == no ]] ||
+        unreadable_list "$RUN/log/backup-be.log" "$SNAP_ID" "$BE_COPIES" /run/bko-be >>"$WORK/unreadable.txt" 2>>"$LOG"
     say "$(wc -l <"$WORK/unreadable.txt") path(s) left out or saved without their metadata"
     cat "$WORK/unreadable.txt" >>"$LOG"
     PARTIAL=$(wc -l <"$WORK/unreadable.txt")

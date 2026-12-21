@@ -56,9 +56,14 @@ references still resolve.  Sizes, offsets, feature flags, types and the
 device topology stay as they are.  It prints what it redacted, what it
 kept, and the file's path.  Read the file before you attach it: it is
 plain text, and a user name that is in no home directory's path (the
-\"by USER\" of restic's lock message) stays as it is.  A password= item's
-value (LILO's lilo.conf can hold one) is <password> everywhere in the
-file, --no-redact or not.
+\"by USER\" of restic's lock message) stays as it is.  The value of a
+password=, password2=, pass=, pass2=, passwd=, passphrase= or secret=
+item (LILO's lilo.conf, a mount's options; also as --KEY VALUE and
+\"KEY\": \"VALUE\") and a URL's password are <password> or REDACTED
+everywhere in the file, and a network mount's options (cifs, smb3, smbfs,
+ceph, davfs, sshfs, curlftpfs, ncpfs) are <mount-options> in fstab's,
+mountinfo's and findmnt's lines and a mount command's -o, --no-redact or
+not.  load's output and log hide the same.
 
   --output FILE   write the report here (default: bko-report-DATE.txt in
                   the current directory)
@@ -2780,6 +2785,123 @@ mod tests {
             if no_redact {
                 assert!(b.text.contains("https://zelda:REDACTED@nas.example.org:8000/zelda/config"), "{}", b.text);
             }
+        }
+    }
+
+    /// r2bugreport-3 (audit 2026-12-14): the secrets of fstab's mount
+    /// options reach no redacted report: CIFS's pass= and password2=, Ceph's
+    /// secret=, and the whole of a password= value that has a quote or a
+    /// backslash in it.  A network mount's line (cifs, ceph, ...) keeps its
+    /// type, source and mount point, its options field `<mount-options>`;
+    /// another mount's options lose only the values of pass=, secret= and
+    /// the like, each to its `,`.  The same in mountinfo, and in an attached
+    /// file's fstab and mountinfo lines, --no-redact or not.
+    #[test]
+    fn r2bugreport_3_mount_option_secrets_reach_no_report() {
+        let t = Tree::new("report-bug-mount-secrets");
+        t.debian13();
+        let fstab = "//nas/s0 /mnt/a cifs username=alice,password=PlainControl0,uid=1000 0 0\n\
+                 //nas/s1 /mnt/b cifs username=alice,pass=SecretOfPass1,uid=1000 0 0\n\
+                 //nas/s2 /mnt/c cifs username=alice,password2=SecretOfPassTwo2,uid=1000 0 0\n\
+                 10.0.0.5:6789:/ /mnt/d ceph name=admin,secret=AQBsecretOfCeph3==,noatime 0 0\n\
+                 //nas/s4 /mnt/e cifs username=alice,password=Ab'TailAfterQuote4,uid=1000 0 0\n\
+                 //nas/s5 /mnt/f cifs username=alice,password=Cd\\TailAfterBackslash5,uid=1000 0 0\n\
+                 /srv/enc /mnt/g fuse.gocryptfs pass=Ef'TailInFuse6,secret=GhFuse7\\x,,y,allow_other 0 0\n\
+                 #//nas/s8 /mnt/h cifs pass2=CommentedOut8 0 0\n";
+        let mountinfo = "40 1 0:50 / /mnt/a rw,relatime - cifs //nas/s0 rw,vers=3.1.1,username=alice,password=MountinfoPw9,uid=1000\n\
+                 41 1 0:51 / /mnt/d rw,relatime shared:9 - ceph 10.0.0.5:6789:/ rw,name=admin,secret=MountinfoCeph10==\n";
+        t.file("/proc/self/mountinfo", mountinfo)
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file("/etc/fstab", fstab)
+            .file("/root/fstab.txt", format!("{fstab}{mountinfo}"));
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let secrets = [
+            "PlainControl0",
+            "SecretOfPass1",
+            "SecretOfPassTwo2",
+            "AQBsecretOfCeph3",
+            "TailAfterQuote4",
+            "TailAfterBackslash5",
+            "TailInFuse6",
+            "GhFuse7",
+            "CommentedOut8",
+            "MountinfoPw9",
+            "MountinfoCeph10",
+        ];
+        for no_redact in [false, true] {
+            let a = Args {
+                no_redact,
+                attach: vec![t.root().join("root/fstab.txt").display().to_string()],
+                ..Args::default()
+            };
+            let b = build(&sys, &a, "2026-12-14T12:00:00Z");
+            // The control: fstab's lines are in the report, a network mount's
+            // type, source and mount point kept, its options left out.
+            for (spec, file, ty) in [
+                ("//nas/s0", "/mnt/a", "cifs"),
+                ("10.0.0.5:6789:/", "/mnt/d", "ceph"),
+            ] {
+                let entry = format!(
+                    "\"spec\": \"{spec}\",\n        \"file\": \"{file}\",\n        \"type\": \"{ty}\",\n        \"options\": \"<mount-options>\""
+                );
+                assert!(
+                    b.text.contains(&entry),
+                    "--no-redact {no_redact}: {entry}\n{}",
+                    b.text
+                );
+            }
+            // fstab's six network lines (the commented-out one isn't an
+            // entry) and mountinfo's two, whose super_options go too.
+            assert_eq!(
+                b.text
+                    .matches("\"super_options\": \"<mount-options>\"")
+                    .count(),
+                2,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            assert_eq!(
+                b.text.matches("\"options\": \"<mount-options>\"").count(),
+                8,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // Another mount's options: only the values go, each to its `,`.
+            assert!(
+                b.text
+                    .contains("\"options\": \"pass=<password>,secret=<password>,allow_other\""),
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // The attached file's lines, as text.
+            for line in [
+                "//nas/s0 /mnt/a cifs <mount-options> 0 0\n",
+                "10.0.0.5:6789:/ /mnt/d ceph <mount-options> 0 0\n",
+                "#//nas/s8 /mnt/h cifs <mount-options> 0 0\n",
+                "40 1 0:50 / /mnt/a <mount-options> - cifs //nas/s0 <mount-options>\n",
+                "41 1 0:51 / /mnt/d <mount-options> shared:9 - ceph 10.0.0.5:6789:/ <mount-options>\n",
+                "/srv/enc /mnt/g fuse.gocryptfs pass=<password>,secret=<password>,allow_other 0 0\n",
+            ] {
+                assert!(
+                    b.text.contains(line),
+                    "--no-redact {no_redact}: {line}\n{}",
+                    b.text
+                );
+            }
+            let leaked: Vec<&str> = secrets
+                .into_iter()
+                .filter(|x| b.text.contains(x) || b.terminal.contains(x))
+                .collect();
+            let lines: Vec<&str> = b
+                .text
+                .lines()
+                .filter(|l| leaked.iter().any(|x| l.contains(x)))
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "--no-redact {no_redact}: in the report: {leaked:?}\n{}",
+                lines.join("\n")
+            );
         }
     }
 

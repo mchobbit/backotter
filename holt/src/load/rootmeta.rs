@@ -580,6 +580,16 @@ pub fn apply(t: &Path, m: &RootMeta, sys: &mut impl Sys) -> Report {
                     compression = Some(v);
                 }
             }
+            // btrfs's own properties (`btrfs.compression`) on a root that
+            // isn't btrfs now (--reformat /=ext4): ext4, XFS and F2FS refuse
+            // the namespace as unsupported (EOPNOTSUPP only), which warns,
+            // as rustic-bko's restore of every other node does, and as
+            // docs/design/reformat.md says (audit meta-2).
+            Err(e) if n.starts_with("btrfs.") && e.raw_os_error() == Some(95) => {
+                r.warnings.push(format!(
+                    "xattr {n}: the target's file system doesn't take btrfs's properties ({e}), so it isn't set"
+                ));
+            }
             Err(e) => fail(&mut r, &format!("xattr {n}"), e),
         }
     }
@@ -1346,6 +1356,10 @@ mod tests {
         /// compression flag gives the mount's default, zlib here; none
         /// removes it), and setting the property sets the flag.
         btrfs: bool,
+        /// ext4 or XFS: every `btrfs.` xattr refused (EOPNOTSUPP).
+        no_btrfs_xattrs: bool,
+        /// xattrs whose names start so refused as unsupported (EOPNOTSUPP).
+        no_xattrs: Vec<&'static str>,
     }
 
     impl Fake {
@@ -1374,6 +1388,11 @@ mod tests {
         }
         fn set_xattr(&mut self, _p: &Path, n: &str, v: &[u8]) -> io::Result<()> {
             self.call(&format!("set_xattr {n}"))?;
+            if (self.no_btrfs_xattrs && n.starts_with("btrfs."))
+                || self.no_xattrs.iter().any(|x| n.starts_with(x))
+            {
+                return Err(io::Error::from_raw_os_error(95));
+            }
             self.xattrs.insert(n.into(), v.to_vec());
             if self.btrfs && n == BTRFS_COMPRESSION {
                 self.flags = self.flags.map(|f| f | 0x4);
@@ -1924,17 +1943,121 @@ mod tests {
         );
     }
 
+    /// `--reformat /=ext4` (or xfs) of a btrfs / whose root directory has
+    /// the compression property (`btrfs property set / compression zstd`,
+    /// chattr +c): the new file system refuses every `btrfs.` xattr, which
+    /// only warns (docs/design/reformat.md: `btrfs.*` xattrs don't come
+    /// along).  The root-meta step load plans, run on such a root.
+    #[test]
+    fn a_reformatted_roots_btrfs_compression_does_not_fail_the_restore() {
+        use crate::load::{
+            Parsed, commands, layout::Layout, layout::sample, reformat, target::Mapping,
+        };
+        let mut m = meta();
+        m.flags = Some(0x4);
+        m.xattrs.push((BTRFS_COMPRESSION.into(), b"zstd".to_vec()));
+        let mut broken = Vec::new();
+        for to in ["ext4", "xfs"] {
+            let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+            if let Value::Obj(o) = &mut v {
+                o.push((KEY.into(), m.to_value()));
+            }
+            let a: Vec<String> = [
+                "l.json",
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--snapshot",
+                "1a2b3c4d",
+                "--reformat",
+                &format!("/={to}"),
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+            let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+                unreachable!()
+            };
+            // As load::run does before building (load/mod.rs).
+            let v = reformat::apply(v.clone(), &reformat::work_out(&v, &o.reformats));
+            let b = commands::build(
+                &Layout::from_json(v).unwrap(),
+                &o,
+                &Mapping {
+                    pairs: vec![("vda".into(), "vdb".into())],
+                    ..Mapping::default()
+                },
+            );
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let step = restore_stage(&b)
+                .into_iter()
+                .find(|c| c.argv.get(1).map(String::as_str) == Some("root-meta"))
+                .expect("a root-meta step");
+            // bko-holt root-meta TARGET ARGS...
+            let given = RootMeta::from_args(&step.argv[3..]).unwrap();
+            let mut f = restored();
+            f.no_btrfs_xattrs = true;
+            let r = apply(Path::new("/t"), &given, &mut f);
+            // `main` exits 1 on any of these, which fails the stage.
+            if !r.failed.is_empty() {
+                broken.push(format!(
+                    "--reformat /={to}: root-meta fails: {:?}",
+                    r.failed
+                ));
+            }
+            assert_eq!(f.times, Some((m.atime, m.mtime)), "{r:?}");
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+
+    /// Only a `btrfs.` xattr refused as unsupported (EOPNOTSUPP) warns: one
+    /// refused otherwise, or another namespace's refused as unsupported,
+    /// still fails (audit meta-2).
+    #[test]
+    fn only_btrfs_properties_refused_as_unsupported_warn() {
+        let mut m = meta();
+        m.xattrs.push((BTRFS_COMPRESSION.into(), b"zstd".to_vec()));
+        let mut f = restored();
+        f.no_btrfs_xattrs = true;
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(
+            r.warnings,
+            ["xattr btrfs.compression: the target's file system doesn't take btrfs's properties (Operation not supported (os error 95)), so it isn't set"],
+            "{r:?}"
+        );
+        assert!(!f.xattrs.contains_key(BTRFS_COMPRESSION));
+        // EPERM for it: a failure, as before.
+        let mut f = restored();
+        f.refuse = vec!["set_xattr btrfs.compression"];
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        // EOPNOTSUPP for a user. xattr: a failure too.
+        let mut m = meta();
+        m.xattrs.push(("user.mark".into(), b"x".to_vec()));
+        let mut f = restored();
+        f.no_xattrs = vec!["user.mark"];
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert!(r.failed[0].starts_with("xattr user.mark: "), "{r:?}");
+    }
+
     /// A fake archiver restores a tree into a real directory, leaving its
     /// root as `--as-path /`'s restore does (the mode and times the restore
     /// gave it); root-meta then gives it the source's, as load's restore
     /// stage runs them.  Linux only (user.* xattrs, utimensat).
+    ///
+    /// The tree is `Tree::hidden`: another reader of the target meanwhile
+    /// (the du -sk that HoltTest2's gate:holt runs over its RAM directory
+    /// every 0.2 s) moved its atime between root-meta and the check
+    /// (relatime: the 1600000000 set is older than its ctime).
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn after_a_fake_archivers_restore_the_root_is_the_sources() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let base = std::env::temp_dir().join(format!("bko-rootmeta-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let t = crate::testutil::Tree::hidden("rootmeta");
+        let base = t.root();
         let tgt = base.join("target");
         std::fs::create_dir(&tgt).unwrap();
         std::fs::set_permissions(&tgt, std::fs::Permissions::from_mode(0o775)).unwrap();
@@ -2005,6 +2128,65 @@ mod tests {
         // Bad arguments: 2.
         assert_eq!(main(&[tgt.to_string_lossy().into_owned()]), 2);
         assert_eq!(main(&[]), 2);
-        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mutation_a_group_alone_is_put_back() {
+        let mut f = restored();
+        f.stat.as_mut().unwrap().gid = 1000;
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.stat.unwrap().gid, 0);
+    }
+
+    /// Append-only alone refuses the later steps as immutable does.
+    #[test]
+    fn mutation_an_append_only_target_is_unlocked_first() {
+        let mut f = restored();
+        f.flags = Some(0x0008_0020);
+        let m = meta();
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.stat.unwrap().mode, 0o040_751);
+        assert_eq!(f.times, Some((m.atime, m.mtime)));
+        assert_eq!(f.flags, Some(0x0008_0090));
+    }
+
+    /// A flag the source's root hadn't (nodump, here) goes.
+    #[test]
+    fn mutation_a_flag_the_source_hadnt_is_cleared() {
+        let mut f = restored();
+        f.flags = Some(0x0008_0040);
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.flags, Some(0x0008_0090));
+    }
+
+    /// The source's project ID 0 takes a target's other one off.
+    #[test]
+    fn mutation_a_project_id_goes_back_to_0() {
+        let mut f = restored();
+        f.projid = Some(42);
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.projid, Some(0));
+    }
+
+    /// Casefolding is kept from the layout, so that a root which differs is
+    /// warned about rather than silently left.
+    #[test]
+    fn mutation_casefolding_is_kept_and_warned_about() {
+        let mut m = meta();
+        m.flags = Some(CASEFOLD | 0x80);
+        let lay = Obj::new().set(KEY, m.to_value()).build();
+        let back = RootMeta::of_layout(&lay).unwrap().unwrap();
+        assert_eq!(back.flags, Some(CASEFOLD | 0x80));
+        let r = apply(Path::new("/t"), &back, &mut restored());
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.starts_with("casefolding is on on the source's root and off here")),
+            "{r:?}"
+        );
     }
 }

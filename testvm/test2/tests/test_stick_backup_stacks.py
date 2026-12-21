@@ -364,16 +364,84 @@ class EspCopies(LibBase):
     def test_backed_up_then_merged_into_one_snapshot(self):
         t = SCRIPT.read_text()
         self.assertIn('--group-by "host,label" --as-path / --tag bko-unchecked', t)
-        self.assertIn('--group-by "host,label" --as-path /run/bko-esp', t)
-        self.assertIn('merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${tree_snap[0]}" "${esp_snap[0]}"', t)
+        self.assertIn('--group-by "host,label" --as-path "$as"', t)
+        self.assertIn('from=$ESP_COPIES as=/run/bko-esp', t)
+        self.assertIn('from=$BE_COPIES as=/run/bko-be', t)
+        self.assertIn('merged=("${tree_snap[0]}")', t)
+        self.assertIn('merged+=("${part_snap[0]}")', t)
+        self.assertIn('merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${merged[@]}"', t)
         # The tree first, then the copies, merged before the run's snapshot
         # is looked up; the snapshot keeps the tree's tags and host.
-        self.assertLess(t.index("save_rustic_log backup\n"), t.index("$(rlog backup-esp)"))
+        self.assertLess(t.index("save_rustic_log backup\n"), t.index('$(rlog "backup-$part")'))
         self.assertLess(t.index("merge --delete"), t.index("SNAP_ID=${NEW_SNAPS[0]}"))
         self.assertIn('opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg")', t)
         self.assertIn('SNAPOPTS+=(--tag "excluded:$p")', t)
         self.assertIn('SNAPOPTS+=(--host "$SNAPHOST")', t)
         self.assertIn("esp_copies_dir", function(t, "open_stacked"))
+        self.assertIn("be_copies_dir", function(t, "open_stacked"))
+        self.assertIn('unreadable_list "$RUN/log/backup-be.log" "$SNAP_ID" "$BE_COPIES" /run/bko-be', t)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class BeCopies(LibBase):
+    """F6 (the user 2026-12-16): source open mounts each inactive ZFS boot
+    environment's datasets on the stick, outside the tree (each extra entry
+    of kind zfs_be's `at`); the backup takes their one directory as
+    /run/bko-be and merges it with the tree's snapshot."""
+
+    AT = "/run/bko-holt/source/be"
+
+    def be(self, ds, rel, at=None):
+        return {"kind": "zfs_be", "dev": ds, "target": f"/run/bko-be/{rel}",
+                "at": at if at is not None else f"{self.AT}/{rel}", "fstype": "zfs"}
+
+    def copies(self, *extra):
+        p = self.t / "doc.json"
+        p.write_text(json.dumps(doc(extra=list(extra))))
+        return self.run_bash(f'SRC_DOC={p}; be_copies_dir; echo "BE_COPIES=[$BE_COPIES]"')
+
+    def test_doc_part(self):
+        d = doc(extra=[self.be("rpool/ROOT/old", "old"),
+                       {"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": "/x/0b0b"}])
+        p = self.t / "doc.json"
+        p.write_text(json.dumps(d))
+        r = self.run_bash(f"source_doc {p} be_copies")
+        self.assertEqual(r.stdout.split("REASON=")[0].strip(), f"/run/bko-be/old\t{self.AT}/old")
+
+    def test_one_directory_on_the_stick(self):
+        r = self.copies(self.be("rpool/ROOT/old", "old"), self.be("rpool/ROOT/old/var", "old/var"),
+                        self.be("zroot/ROOT/b", "zroot/ROOT/b"))
+        self.assertIn(f"BE_COPIES=[{self.AT}]", r.stdout, r.stdout + r.stderr)
+        # Names with dots in them, .. too, are names like any other (the
+        # review of F6, 2026-12-16).
+        r = self.copies(self.be("zroot/ROOT/void..old", "void..old"), self.be("zroot/ROOT/void..old/v", "void..old/..v"),
+                        self.be("zroot/ROOT/.x", ".x"), self.be("zroot/ROOT/x..", "x../..."))
+        self.assertIn(f"BE_COPIES=[{self.AT}]", r.stdout, r.stdout + r.stderr)
+        r = self.copies({"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": "/x/0b0b"})
+        self.assertIn("BE_COPIES=[]", r.stdout, r.stdout + r.stderr)
+
+    def test_refused_when_not_so(self):
+        # No `at`, two directories, a place that isn't the target's, one in
+        # the tree, a target outside /run/bko-be.
+        bad = [
+            [self.be("rpool/ROOT/old", "old", "")],
+            [self.be("rpool/ROOT/old", "old"), self.be("rpool/ROOT/new", "new", "/run/other/new")],
+            [self.be("rpool/ROOT/old", "old", f"{self.AT}/new")],
+            [self.be("rpool/ROOT/old", "old", f"{self.t}/src/run/old")],
+            [dict(self.be("rpool/ROOT/old", "old"), target="/run/elsewhere/old")],
+            [self.be("rpool/ROOT/old", "../old")],
+            [self.be("rpool/ROOT/old", "old/..")],
+            [self.be("rpool/ROOT/old", "old/../new")],
+            [self.be("rpool/ROOT/old", "./old")],
+            [self.be("rpool/ROOT/old", "old//var")],
+            [self.be("rpool/ROOT/old", "..")],
+            [self.be("rpool/ROOT/old", "old", f"{self.AT}/../be/old")],
+        ]
+        for extra in bad:
+            r = self.copies(*extra)
+            self.assertNotIn("BE_COPIES=[", r.stdout, extra)
+            self.assertIn("REASON=", r.stdout)
+            self.assertNotEqual(r.stdout.split("REASON=")[1].strip(), "", extra)
 
 
 class RestoreFinds(unittest.TestCase):

@@ -1,0 +1,17 @@
+{
+ "kind": "patch",
+ "harness": "S5",
+ "target": "layout.outside-rules",
+ "budget_slot_min": 20,
+ "params": {
+  "breaks": [
+   "name"
+  ]
+ },
+ "expect": {
+  "kind": "layout",
+  "tier": 0,
+  "check": "label-exec:"
+ },
+ "note": "\u00a710 S5 outside the rules, an accepted class (user, 2026-12-20): load sets an ext label again by an sh -c line with the label in double quotes (commands.rs, after mke2fs), so a name break's $(og2c), `og2c` or \";og2c;\" runs the canary when the plan's words are run as sh reads them (og2lib/plansh.py, nothing real run): label-exec:VARIANT. Local proof: tests/test_og2_layouts_cargo.py (OG2_CARGO=1)."
+}

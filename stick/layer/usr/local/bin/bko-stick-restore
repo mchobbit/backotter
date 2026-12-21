@@ -3,7 +3,8 @@
 #
 # Usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID]
 #                          [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]...
-#                          [--passphrase-file FILE]... [--dry-run]
+#                          [--passphrase-file FILE]... [--accept-empty DEV]...
+#                          [--dry-run]
 #        (as root: from the stick's shell, menu item 6 or the GRUB entries;
 #        docs/design/stick-restore-boot.md, docs/design/boot-menu.md)
 #
@@ -44,6 +45,21 @@
 #   --passphrase-file FILE  a passphrase, from a file in RAM (no final
 #                         newline), tried for every encrypted volume before
 #                         asking: for test benches.  One or more, in order
+#   --accept-empty DEV    as bko-holt load's: DEV (its name in the backup's
+#                         layout, sda3, or an LV as VG/LV) comes back EMPTY
+#                         instead of the plan refusing it.  For the refusals
+#                         that name it: a filesystem mounted nowhere when the
+#                         backup was made, whose only copy is on a disk this
+#                         restore erases (only_copy); one bko-holt recognises
+#                         nothing on (fs_unrecognised, never /); an LV that
+#                         wasn't active (lv_unread); an old exported ZFS pool
+#                         with the backup's pool's name but another GUID, on
+#                         a disk this restore erases, or in a LUKS container
+#                         or md array there (zfs_stale_pool).  Its
+#                         files are not in the backup and are lost.  The
+#                         confirm screen says so in plain words, and asks y
+#                         before ERASE (Enter: no).
+#                         One for each
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
 #
@@ -52,8 +68,11 @@
 # PC's disks; with --any-disk always, Enter taking the only one or the only
 # one made on this PC's disks); the password; the newest backup or an older one (o);
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
-# to make it whole; for each disk of the backup that isn't here, which disk
-# takes it; each encrypted volume's passphrase; ERASE.
+# to make it whole; y to leave out a disk of the backup that holds none of it
+# (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
+# EasyOS, Ubuntu Core, SteamOS; bko-holt refuses it otherwise); for each disk
+# of the backup that isn't here, which disk takes it; each encrypted volume's
+# passphrase; with --accept-empty, y to restore with it empty; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
 # stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
@@ -127,10 +146,10 @@ ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=()
 declare -A OPT_MAP=()
 
-usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--dry-run]" >&2; exit 1; }
+usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--dry-run]" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --any-disk) ANY=yes; shift ;;
@@ -144,6 +163,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
+        --accept-empty)
+            # As bko-holt load takes it: a layout name, or VG/LV.
+            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
+            shift 2
+            ;;
         --dry-run) DRY=yes; shift ;;
         -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) usage ;;
@@ -485,6 +510,135 @@ mkinitfs_words() {
     [[ ! -f $WORK/run.log ]] ||
         sed -n 's/^[^$]*bko-holt: warning: \([^$]*\)$/\1/p' "$WORK/run.log" |
             awk '/\/etc\/mkinitfs\/mkinitfs\.conf/ && /the disk restored onto needs/ && !seen[$0]++'
+}
+
+# leave_out_offer: on a system whose backup is its own tree only (KDE Linux,
+# Tiny Hat, Puppy, EasyOS, Ubuntu Core, SteamOS), a disk of the layout that
+# holds none of that tree makes bko-holt refuse the restore
+# (disk_not_in_backup, holt-json.md; audit 2026-12-14 A6): it would erase the
+# disk it goes to and leave it empty.  load's JSON plan, with nothing mapped
+# yet (it only reads), names those disks; asked once, before any disk is
+# chosen, No the default.  y puts them in LEAVE_OUT, which load gets as
+# --leave-out-disk on every run: no target, nothing erased or written for
+# them.  A bko-holt without --leave-out-disk, or a plan that can't be read,
+# asks nothing: the plan below says what it refuses.
+leave_out_offer() {
+    local doc=$WORK/plan-leave-out.json rc line os names words="" n a
+    [[ $("$BIN/bko-holt" load --help 2>&1) == *"--leave-out-disk"* ]] || return 0
+    "$BIN/bko-holt" load "$LAYOUT" --target "$TGT" --json >"$doc" 2>>"$LOG"
+    rc=$?
+    if [[ ! ($rc -eq 0 || $rc -eq 4) || ! -s $doc ]]; then
+        say "can't read which of the backup's disks hold none of it (bko-holt load --json, exit $rc); the plan below says what it refuses"
+        return 0
+    fi
+    line=$(python3 -c 'import json, re, sys
+d = json.load(open(sys.argv[1]))
+for p in d.get("problems") or []:
+    if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
+        continue
+    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", x)]
+    os = p.get("os") if isinstance(p.get("os"), str) else ""
+    os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
+    if ds:
+        print(os + "\t" + " ".join(ds))
+    break' "$doc" 2>>"$LOG") || return 0
+    [[ -n $line ]] || return 0
+    IFS=$'\t' read -r os names <<<"$line"
+    for n in $names; do
+        local name bytes serial model x
+        for x in "${DISKS[@]}"; do
+            IFS=$'\t' read -r name bytes serial model <<<"$x"
+            [[ $name == "$n" ]] && words+="${words:+, }$(src_words "$name" "$bytes" "$serial" "$model")"
+        done
+    done
+    [[ -n $words ]] || words=$names
+    {
+        echo
+        echo "The backup of this ${os:-system} holds the system's own files only.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
+        echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore."
+    } | tee -p -a "$LOG"
+    read -r -p "Leave it out of the restore?  y: leave it out   Enter: no " a || die "no answer"
+    say "answer: $a"
+    case $a in
+        y | Y | yes | YES)
+            for n in $names; do LEAVE_OUT+=("$n"); done
+            say "left out (--leave-out-disk): $names"
+            ;;
+        *) say "not left out: $names" ;;
+    esac
+}
+
+# accept_empty_words: for each --accept-empty DEV, what it holds and what the
+# restore does to it, in plain words, from the refusal that names it in
+# load's JSON plan (holt-json.md, "Plan problems": only_copy's and
+# fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
+# target, pool, guid and live_guid, and container and container_at for a pool
+# on LUKS or md; lv_unread's lv), asked
+# of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
+# the confirm screen shows, and LOAD gets --accept-empty DEV.  A plan that
+# can't be read, or no refusal for DEV, gives plainer words.
+accept_empty_words() {
+    [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
+    local doc=$WORK/plan-accept-empty.json rc line d
+    "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+    rc=$?
+    [[ ($rc -eq 0 || $rc -eq 4) && -s $doc ]] ||
+        say "can't read what the plan says of ${ACCEPT[*]} (bko-holt load --json, exit $rc)"
+    while IFS= read -r line; do ACC_WORDS+=("$line"); done < <(python3 -c 'import json, sys
+want = sys.argv[2:]
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    d = {}
+def c(v, n=64):
+    v = v if isinstance(v, str) else ""
+    return "".join(x for x in v if x.isprintable() and x != "	")[:n]
+said = {}
+for p in (d.get("problems") if isinstance(d, dict) else None) or []:
+    if not isinstance(p, dict):
+        continue
+    code = p.get("code")
+    dev = p.get("lv") if code == "lv_unread" else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool") else None
+    if dev not in want or dev in said:
+        continue
+    ty, mount = c(p.get("type"), 32), c(p.get("mount"))
+    if code == "only_copy":
+        what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
+        on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
+        said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
+    elif code == "fs_unrecognised":
+        if mount == "/":
+            continue
+        what = " (%s%s)" % (ty or "a filesystem", ", mounted at " + mount if mount else "") if ty or mount else ""
+        fstab = "  The restored fstab still names it: make its filesystem, or take that line out, before starting the restored system." if p.get("by") == "fstab" else ""
+        said[dev] = "%s%s holds something bko-holt doesn'"'"'t recognise, so none of its files are in the backup.  It comes back EMPTY and is not mounted: what it holds now is erased if its disk is restored here, and what the backup has %s goes into the filesystem above it.%s" % (dev, what, "under " + mount if mount else "under it", fstab)
+    elif code == "zfs_stale_pool":
+        pool, guid, live = c(p.get("pool")), c(p.get("guid"), 32), c(p.get("live_guid"), 32)
+        on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else ""
+        box = {"crypto_LUKS": "a LUKS container", "linux_raid_member": "an md (software RAID) array"}.get(c(p.get("container"), 32), "a container" if c(p.get("container"), 32) else "")
+        if box:
+            on = " (in %s%s)%s" % (box, " on /dev/" + c(p.get("container_at"), 32) if c(p.get("container_at"), 32) else "", on)
+        said[dev] = "%s%s holds an old ZFS pool%s%s.  It is not %s that the backup has%s: it wasn'"'"'t imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost." % (dev, on, " named " + pool if pool else "", " (GUID %s)" % guid if guid else "", "the " + pool if pool else "the pool", " (GUID %s)" % live if live else "")
+    else:
+        said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
+for dev in want:
+    print(said.get(dev, "%s comes back EMPTY: what it holds isn'"'"'t in the backup (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
+    for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
+}
+
+# accept_empty_confirm: with --accept-empty, after the confirm screen and
+# before ERASE: y restores with them empty; anything else (Enter) stops,
+# nothing changed.
+accept_empty_confirm() {
+    [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
+    local a
+    read -r -p "Restore with ${ACCEPT[*]} EMPTY, the files on them lost?  y: yes   Enter: no " a || die "no answer"
+    say "answer: $a"
+    case $a in
+        y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} come back empty" ;;
+        *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
+    esac
 }
 
 # machine_layout DIR: the layout a machine folder's disks are told by before
@@ -1635,6 +1789,22 @@ fi
 step "the disks to restore onto"
 mapfile -t DISKS < <(layout_info "$LAYOUT" | tail -n +2)
 [[ ${#DISKS[@]} -ge 1 ]] || die "the backup's layout names no disk"
+# A disk that holds none of the backup: asked first, and a disk left out
+# gets no disk here (load's --leave-out-disk).
+leave_out_offer
+if [[ ${#LEAVE_OUT[@]} -gt 0 ]]; then
+    kept=()
+    for line in "${DISKS[@]}"; do
+        name=${line%%$'\t'*}
+        if [[ " ${LEAVE_OUT[*]} " == *" $name "* ]]; then
+            [[ -z ${OPT_MAP[$name]+x} ]] || die "--map $name=${OPT_MAP[$name]}: $name is left out, so it gets no disk; nothing was changed"
+            continue
+        fi
+        kept+=("$line")
+    done
+    DISKS=(${kept[@]+"${kept[@]}"})
+    [[ ${#DISKS[@]} -ge 1 ]] || die "every disk of the backup is left out; nothing was changed"
+fi
 for k in "${!OPT_MAP[@]}"; do
     printf '%s\n' "${DISKS[@]}" | cut -f1 | grep -qxF -- "$k" ||
         die "--map $k=${OPT_MAP[$k]}: the backup has no disk $k (it has: $(printf '%s\n' "${DISKS[@]}" | cut -f1 | tr '\n' ' '))"
@@ -1691,6 +1861,8 @@ done
 
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --target "$TGT")
 for i in "${!SRCS[@]}"; do LOAD+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done
+# Each stage needs it again (holt-json.md, --leave-out-disk).
+for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do LOAD+=(--leave-out-disk "$d"); done
 # A bko-holt whose load has --only-disk leaves every other disk (this stick
 # among them) alone.  Without it, the check of the plan below is all.
 if holt_has_only_disk; then
@@ -1723,6 +1895,9 @@ sys.exit(0 if isinstance(json.load(open(sys.argv[1])).get("snapshot_root"), dict
         say "WARNING: this backup keeps the root directory's own metadata (owner, mode, times, SELinux label), and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't put it back: the restored root keeps what the restore gave it, and the check after the restore fails on it; write a newer image to the stick"
 fi
 for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
+# --accept-empty: what each holds, from the plan's refusal, and the flag on
+# every load (as --map).
+accept_empty_words
 
 # ---- 4b. The encrypted volumes' keys, before the confirm screen ---------------------------
 
@@ -1878,6 +2053,14 @@ STEP="waiting for confirmation"
             esac
         done
     done
+    for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do
+        echo
+        echo "Left out: the backup's disk $d.  It holds none of the backup: no disk here is erased or written for it, and the restored system comes back without its files."
+    done
+    for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
+        echo
+        echo "Comes back EMPTY (--accept-empty): $x"
+    done
     echo
     echo "What goes onto them (bko-holt load's plan):"
     awk '/^# Disks:/ { f = 1; next } f && /^#   / { print "  " substr($0, 5); next } f { exit }' "$WORK/plan.txt"
@@ -1899,6 +2082,7 @@ if [[ $DRY == yes ]]; then
     exit 0
 fi
 echo
+accept_empty_confirm
 confirm_word "Everything on the disks above will be erased.  Type ERASE to go on: " ERASE
 
 # ---- 6. The restore ------------------------------------------------------------------

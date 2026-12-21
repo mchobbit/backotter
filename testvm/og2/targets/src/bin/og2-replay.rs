@@ -9,6 +9,13 @@
 //!   og2-replay sig [LOG]               a crash's or finding's SIG, as JSON (LOG or stdin)
 //!   og2-replay inventory [--draft]     inventory.tsv's check (--draft: rows to add)
 //!   og2-replay mutate FILE SEED        layout's mutator once, to stdout
+//!   og2-replay prop cases NAME SEED COUNT [DIR]
+//!                                      S2's host-check cases (bytes, quote,
+//!                                      time, tables: images into DIR), JSONL
+//!   og2-replay prop probe FILE         P7: probe_all over FILE, as JSON
+//!   og2-replay prop search TARGET SEED COUNT [LEN]
+//!                                      a property over COUNT seeded inputs:
+//!                                      the first finding's input in hex
 //!
 //! Exit: 0 every input passed (sig: one parsed), 1 a finding, a crash
 //! caught in replay, or a check failed, 2 bad arguments; a panic in `run`
@@ -32,6 +39,9 @@ usage: og2-replay list
        og2-replay sig [LOG]
        og2-replay inventory [--draft]
        og2-replay mutate FILE SEED
+       og2-replay prop cases NAME SEED COUNT [DIR]
+       og2-replay prop probe FILE
+       og2-replay prop search TARGET SEED COUNT [LEN]
 ";
 
 fn main() -> ExitCode {
@@ -39,7 +49,7 @@ fn main() -> ExitCode {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["list"] => {
-            for t in registry::TARGETS {
+            for t in registry::all() {
                 println!("{}\t{}\t{}\t{}\t{}", t.name, t.krate, t.max_len.map_or("-".into(), |m| m.to_string()), t.overlay, t.mutator);
             }
             ExitCode::SUCCESS
@@ -68,6 +78,7 @@ fn main() -> ExitCode {
             if failed { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
         ["replay", dir] => replay(Path::new(dir)),
+        ["prop", rest @ ..] => prop(rest),
         ["seeds", target, dir] => {
             if registry::find(target).is_none() {
                 eprintln!("og2-replay: no target {target}");
@@ -208,4 +219,64 @@ fn replay(dir: &Path) -> ExitCode {
     report_known();
     println!("og2-replay: {n} inputs, {bad} failed");
     if bad == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+/// `og2-replay prop ...` (S2, docs/design/ottergrind2.md §4.2).
+fn prop(a: &[&str]) -> ExitCode {
+    use og2_targets::prop;
+    let num = |s: &str| s.parse::<u64>().ok();
+    match a {
+        ["cases", name, seed, count, dir @ ..] if dir.len() <= 1 => {
+            let (Some(seed), Some(count)) = (num(seed), num(count)) else { return usage() };
+            let d = dir.first().map(PathBuf::from);
+            if let Some(d) = &d {
+                if std::fs::create_dir_all(d).is_err() {
+                    eprintln!("og2-replay: can't make {}", d.display());
+                    return ExitCode::from(1);
+                }
+            }
+            match prop::cases(name, seed, usize::try_from(count).unwrap_or(0), d.as_deref()) {
+                Ok(v) => {
+                    for l in v {
+                        println!("{l}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("og2-replay: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ["probe", file] => match prop::probe_json(Path::new(file)) {
+            Ok(j) => {
+                println!("{j}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("og2-replay: {e}");
+                ExitCode::from(1)
+            }
+        },
+        ["search", target, seed, count, len @ ..] if len.len() <= 1 => {
+            let (Some(seed), Some(count)) = (num(seed), num(count)) else { return usage() };
+            let len = len.first().and_then(|l| num(l)).unwrap_or(512);
+            if registry::find(target).is_none() {
+                eprintln!("og2-replay: no target {target}");
+                return ExitCode::from(2);
+            }
+            match prop::search(target, seed, usize::try_from(count).unwrap_or(0), usize::try_from(len).unwrap_or(512)) {
+                Some((data, f)) => {
+                    println!("FINDING {target} {}", prop::hex(&data));
+                    eprintln!("{f}");
+                    ExitCode::from(1)
+                }
+                None => {
+                    println!("PASS {target} {count} inputs");
+                    ExitCode::SUCCESS
+                }
+            }
+        }
+        _ => usage(),
+    }
 }

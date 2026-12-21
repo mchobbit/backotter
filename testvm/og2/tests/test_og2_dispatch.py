@@ -4,6 +4,7 @@
 import json
 import os
 import unittest
+from unittest import mock
 
 import og2test
 from og2lib import Og2Error, budgets as B, dispatch as DP, jobs as J, lanes as L, parse_utc, read_json
@@ -111,7 +112,8 @@ class DryCli(og2test.Og2Case):
         self.assertIn("not in the lane table", err)
 
     def test_live_dispatch_refuses_with_nothing_built(self):
-        rc, out, err = og2test.run_cli(["dispatch", "1", "--no-sync"])
+        with mock.patch("og2lib.jobs.BUILT", ("noop",)):
+            rc, out, err = og2test.run_cli(["dispatch", "1", "--no-sync"])
         self.assertEqual(rc, 2)
         self.assertIn("no grind class is built yet", err)
 

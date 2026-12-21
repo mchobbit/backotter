@@ -1339,8 +1339,10 @@ mount what it makes (metadir needs Linux 6.13; since fixed, layload.md);
 the planner didn't keep
 `pclinuxos-bios` off a host with no rescuer-uefi.qcow2 (since fixed:
 `Planner.holt_files`, and ht1-queue.sh's `cant_why`); the graphical boot
-splash isn't remade; and a killed mkinitrd can leave `delete.map.bko-holt`,
-or the tmpfs until `close`'s recursive umount.
+splash isn't remade; and a killed mkinitrd can leave `delete.map.bko-holt`
+(with `.delete.map.bko-holt`, the directory's mtime: the boot stage run
+again puts both back, audit mut-9b), or the tmpfs until `close`'s
+recursive umount.
 
 **Left on the hosts, to delete by hand:** `/bkoscratch/pclos-pc3/aside`
 (Cinqcent); `/bkoscratch/holttest1d/pc6a/pclinuxos.1` (Chopin), and

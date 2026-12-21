@@ -76,7 +76,9 @@
 # the mirror the live session picked: UNVERIFIED); the live session's own
 # state (its machine-id: a fresh one here; its NetworkManager connections and
 # Bluetooth pairings, which two postinst.d hooks copy; its logs in
-# /var/log/installer) is stood in for as noted where each happens; a machine
+# /var/log/installer; its running kernel, which apt and unattended-upgrades
+# keep as the booted one: given to them by APT_CONFIG) is stood in for as
+# noted where each happens; a machine
 # for which ubuntu-drivers lists OEM metapackages is refused, not replayed.
 
 # shellcheck disable=SC2016  # dpkg-query formats, apt.conf and sh -c bodies, by design
@@ -324,6 +326,29 @@ linux_images() {
     awk -F/ '$2 == "ii " { n = split($3, p, ", "); for (i = 1; i <= n; i++) if (p[i] == "linux-image") { print $1; break } }'
 }
 
+# bzimage_release FILE: the release of an x86 bzImage (its setup header's
+# kernel_version string), as uname -r reports it once booted.
+bzimage_release() {
+    local off
+    [[ $(od -An -c -j 514 -N 4 "$1" | tr -d ' ') == HdrS ]] || return 1
+    off=$(od -An -tu2 -j 526 -N 2 "$1" | tr -d ' ')
+    [[ $off =~ ^[0-9]+$ ]] && ((off > 0)) || return 1
+    dd if="$1" bs=1 skip=$((off + 512)) count=128 2>/dev/null | tr '\0' '\n' | awk 'NR == 1 && NF { print $1; f = 1 } END { exit !f }'
+}
+
+# booted_kernel_conf RELEASE PATTERN...: an apt.conf that protects RELEASE's
+# packages from auto-removal as apt protects the booted kernel's (libapt's
+# GetProtectedKernelsFilter: "^PATTERN-RELEASE$", RELEASE regex-escaped, for
+# each of APT::VersionedKernelPackages).
+booted_kernel_conf() {
+    local rel p
+    rel=$(printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+    shift
+    echo 'APT::NeverAutoRemove {'
+    for p in "$@"; do printf '  "^%s-%s$";\n' "$p" "$rel"; done
+    echo '};'
+}
+
 # uu_conf_text security|all: the temporary apt.conf.d file subiquity runs
 # unattended-upgrades with.
 uu_conf_text() {
@@ -408,7 +433,7 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 done
 KEY=$KEYS/disk-passphrase
 check_passphrase "$KEY"
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup cryptsetup vgchange pvs vgs find realpath cmp od getent stat; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup cryptsetup vgchange pvs vgs find realpath cmp od dd getent stat; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 grep -qw squashfs /proc/filesystems || modprobe squashfs 2>/dev/null || true
@@ -534,6 +559,10 @@ grep -qx 'flavor: xubuntu' "$L/usr/share/desktop-provision/whitelabel.yaml" 2>/d
 [[ -f $L/var/lib/snapd/seed/snaps/ubuntu-desktop-bootstrap_589.snap ]] || die "the live root's installer isn't ubuntu-desktop-bootstrap revision 589"
 # shellcheck disable=SC1091  # the ISO's
 echo "image: $(. "$L/usr/lib/os-release" && echo "$PRETTY_NAME"), $(cat "$W/iso/.disk/info")"
+# The kernel the live session runs (casper/vmlinuz): the installer's apt and
+# unattended-upgrades see it as the booted kernel.
+LIVE_KREL=$(bzimage_release "$C/vmlinuz") || die "the ISO's casper/vmlinuz isn't a bzImage"
+echo "live kernel: $LIVE_KREL (this system runs $(uname -r))"
 mount --rbind /dev "$L/dev"; mount --make-rslave "$L/dev"
 mount -t proc proc "$L/proc"
 mount --rbind /sys "$L/sys"; mount --make-rslave "$L/sys"
@@ -635,7 +664,9 @@ for f in etc/fstab etc/crypttab etc/hostname etc/hosts etc/machine-id etc/defaul
 done
 # The installer's chroot (curtin's ChrootableTarget): /dev, /proc, /run and
 # /sys with efivars; /run here a tmpfs of its own with the rescue's udev
-# database and its resolver.
+# database and its resolver.  /dev is bound as curtin binds it (`mount
+# --bind`, not recursive), so there is no /dev/pts in the target and apt
+# says "E: Can not write log (Is /dev/pts mounted?)", as it does under curtin.
 mount --bind /dev "$T/dev"
 mount -t proc proc "$T/proc"
 mount -t tmpfs tmpfs "$T/run"
@@ -644,8 +675,23 @@ cp -L /etc/resolv.conf "$T/run/systemd/resolve/resolv.conf"
 if [[ -d /run/udev ]]; then mkdir -p "$T/run/udev"; mount --bind /run/udev "$T/run/udev"; fi
 mount -t sysfs sysfs "$T/sys"
 mount -t efivarfs efivarfs "$T/sys/firmware/efi/efivars"
+# apt (and unattended-upgrades, through python-apt) keeps the booted
+# kernel's packages from auto-removal, and "booted" is uname -r: here the
+# rescue's kernel, in the installer the live one.  So every apt in the target
+# reads, through APT_CONFIG, the protection apt itself would add for the live
+# kernel (the file is in the target's /run, a tmpfs: nothing on the disk).
+# Without it the installer's unattended-upgrades run removes the image's
+# kernel packages that curtin's purge leaves (below), which the installer's
+# does not.
+APT_LIVE_KERNEL=/run/bko-live-kernel.conf
+: >"$T$APT_LIVE_KERNEL"
 in_root() { chroot "$T" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    HOME=/root LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive "$@"; }
+    HOME=/root LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive APT_CONFIG="$APT_LIVE_KERNEL" "$@"; }
+kpats=()
+while read -r p; do [[ -z $p ]] || kpats+=("$p"); done < <(in_root apt-config dump --format '%v%n' APT::VersionedKernelPackages)
+((${#kpats[@]})) || die "the target's apt has no APT::VersionedKernelPackages"
+booted_kernel_conf "$LIVE_KREL" "${kpats[@]}" >"$T$APT_LIVE_KERNEL"
+echo "apt in the target keeps $LIVE_KREL's packages as the booted kernel's (APT_CONFIG=$APT_LIVE_KERNEL)"
 APT_OPTS=(--quiet --assume-yes --option=Dpkg::options::=--force-unsafe-io --option=Dpkg::Options::=--force-confold)
 # curtin's apt_install: the download first, then the install from the cache.
 apt_install() {
@@ -742,16 +788,33 @@ echo "installing ${need[*]:-nothing}"
 for p in cryptsetup lvm2 grub-efi-amd64 grub-efi-amd64-signed shim-signed; do
     installed "$p" || die "$p isn't installed"
 done
-# install_kernel in ensure_one_kernel: linux-generic (the image has
-# 7.0.0-30; the archive may have newer), and every kernel there was before
-# purged if that brought a new one (none when there was none).
+# install_kernel in ensure_one_kernel (subiquity's kernel model: package
+# linux-generic, remove "existing"): linux-generic (the image has 7.0.0-30;
+# the archive may have newer), and if that brought a new kernel, every kernel
+# there was before purged (none when there was none) by distro.purge_packages:
+# run_apt_command("autopurge", assume_downloaded=True), i.e. no apt-get
+# update, eatmydata when the target has it, the same options, nothing else.
+# apt then purges linux-image-7.0.0-30-generic but installs
+# linux-image-unsigned-7.0.0-30-generic in its place, the other half of
+# linux-main-modules-zfs-7.0.0-30-generic's "Depends: linux-image-... |
+# linux-image-unsigned-..." (dpkg's "removing anyway" warning comes first):
+# the old kernel stays, unsigned, with its modules, zfs, headers and tools,
+# under the installer as here (docs/design/xubuntu.md).
 before=$(kernels)
 apt_install linux-generic
 after=$(kernels)
 if [[ -n $before && -n $(comm -13 <(sort <<<"$before") <(sort <<<"$after")) ]]; then
     echo "linux-generic brought $(comm -13 <(sort <<<"$before") <(sort <<<"$after") | paste -sd ' ' -); purging $(paste -sd ' ' - <<<"$before")"
+    emd=()
+    if in_root sh -c 'command -v eatmydata' >/dev/null; then emd=(eatmydata); fi
     # shellcheck disable=SC2086
-    in_root apt-get "${APT_OPTS[@]}" autopurge $before >/dev/null
+    in_root "${emd[@]}" apt-get "${APT_OPTS[@]}" autopurge $before
+    for k in $before; do
+        r=${k#linux-image-}
+        r=${r#unsigned-}
+        echo "left of $r:"
+        in_root dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version}\n' "linux-*-$r" "linux-*-${r%-*}" 2>/dev/null | sed 's/^/    /' || true
+    done
 fi
 
 step "the swap file, fstab, crypttab"

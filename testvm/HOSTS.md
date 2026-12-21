@@ -557,6 +557,12 @@ other sessions' runs.
    - User `m` in `kvm`, with the same passwordless sudo as on Cage and Copland
      (run-all.sh and ht1-queue.sh call `sudo -n`).
    - `/mnt/bko-ram`, a 10G RAM disk on a small host.
+   - No desktop (user, 2026-12-20): `sudo systemctl set-default
+     multi-user.target`; `sudo systemctl disable --now cups.socket cups.path
+     cups.service cups-browsed.service ModemManager.service`; `sudo systemctl
+     mask --now colord.service`; `sudo systemctl --global mask
+     pulseaudio.service pulseaudio.socket`. All six hosts were set this way
+     2026-12-20 (25-120 MiB each).
    - `/bkoscratch` owned `m:m`, mode 755, with at least 80 GB free.
    - python3 3.9 or newer, rsync, flock, sha256sum, QEMU and OVMF.
    - The storage tools every host has (all four alike since 2026-11-14), for

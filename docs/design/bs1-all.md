@@ -113,8 +113,9 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 51 library rows and 11
-bootstrap rows, 11 more set aside (rows.json `waiting`, below).
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 52 library rows and 11
+bootstrap rows, 10 more set aside (rows.json `waiting`, below). The
+FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 ## Testbeds and lanes
 
@@ -122,7 +123,7 @@ bootstrap rows, 11 more set aside (rows.json `waiting`, below).
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library (1034) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS | 3 library, 9 bootstrap (635) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite | 4 library, 9 bootstrap (670) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -273,22 +274,24 @@ one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
 testbed has sets it aside with `waiting`:
 
-- 14 are covered by a library row (no reinstall): debian14, deepin, gentoo
-  (two runs), guix, kaos, kdelinux, mageia, neon, obarun, pika, slackware,
-  steamos, tuxedo, void-zbm.
+- 15 are covered by a library row (no reinstall): debian14, deepin, gentoo
+  (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, obarun, pika,
+  slackware, steamos, tuxedo, void-zbm.
 - 11 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, nobara, pclinuxos,
   pearos, peppermint, puppy, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 11 wait: linuxlite, lubuntu, mocaccino, openmandriva,
+- 10 wait: lubuntu, mocaccino, openmandriva,
   parrot, q4os, sparky and xubuntu have their support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
   its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and
-  the user's DVD; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
-  and driver path, not trivially in.
+  the user's DVD; FreeBSD (`bs-freebsd`) stays `waiting` in rows.json, as
+  bs1-all doesn't drive the a100-bsd lane (its own stick, UFS drive and
+  driver path): its four rows run by hand in a sitting of their own ("The
+  FreeBSD block", below; since 2026-12-17).
 
 Each waiting row names a lane for when it joins.
 
@@ -321,9 +324,21 @@ verify; verify's own checks, the unlock check among them, aren't repeated):
 
 ## Order
 
-Within a lane, rows.json's order. Each lane puts its attended rows first, so
-the typing happens at the start, on three machines at once; then the biggest
-layouts, then the rest; and ends on a row that needs nobody.
+Within a lane, the rows that need a person come first, and rows.json's order
+otherwise (the driver's `plan_lanes`, since 2026-12-19; before, only rows.json's
+hand order did it, and a waiting row that joins sat after the unattended
+ones). A row needs a person when its `attended` is true, its `unlock` is
+`attended` (typed at each restored boot, B's after `adopt_before_b` aside), or
+its `first_boot_typed` is (a bootstrap's install's first boot). The sort is
+stable, so the order among those rows, and among the rest (Guix LUKS, then
+the Aeon canary), is rows.json's. So the typing happens at the start, on three
+machines at once; then the biggest layouts, then the rest; and each lane ends
+on a row that needs nobody. `start` writes the order to the run's state:
+`resume` keeps it, `requeue` puts its row first. Two cases it can't move: a
+`mybig512-label` row turned "typed once" after it parked, which is requeued
+when the fixer is done; and Guix LUKS (GRUB may ask), a `mybig512-label` row,
+which rows.json keeps right after the attended block. `dry-run` prints how
+many rows of each lane need a person.
 
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
@@ -348,7 +363,55 @@ layouts, then the rest; and ends on a row that needs nobody.
 
 The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first
-boot comes after an install of about 20 min (est.).
+boot comes after an install of about 20 min (est.). By est_min (typed waits
+not counted): a100's five typed boots fall in the first 80 min, about 15 min
+apart (Guix's GRUB, if it asks, near 95); x13's eight in the first 215 min,
+15 to 25 min apart but about 75 between Kubuntu's first boot and pearOS's;
+g3's seven over about 345 min: one at each bootstrap's first boot, 50 to 90
+min apart (each install, then its hands-free R and B), and Peppermint's three
+(first boot, the restart after adopt, R's boot) at the end.
+
+## The FreeBSD block
+
+2026-12-17, F12 of docs/design/freebsd-bs1.md (D10). FreeBSD 15.1's four
+layouts joined once each fresh install passed on the A100 (F8-F11,
+2026-12-17; D10: a row joins once its fresh install passes). They are
+**not in rows.json** (`bs-freebsd` stays `waiting`, its digest unchanged)
+and **bs1-all doesn't drive them**: they run by hand with `backshot1 --on
+a100-bsd` (README, "FreeBSD: the a100-bsd lane").
+
+A sitting of their own, on the A100 after its lane's last row (or before its
+first). At the start the user unplugs the Linux stick, plugs in the FreeBSD
+stick (`STICK_SERIAL` 20240418000000) and the lane drive `BS1BSD`
+(`LANE_SERIAL` 0719940DA82A3D44, a root USB port, no hub) and boots the
+FreeBSD stick by F12; the first row's bootstrap erases what the a100 lane
+left. At the end: `release-drive` (the drive takes no SYNCHRONIZE CACHE),
+the FreeBSD stick and the drive out, the Linux stick in and booted by F12.
+Attended rows first (README, "Attended runs go first"), step by step; the
+block ends on a row that needs nobody. The driver's sort ("Order") doesn't
+reach these rows (not in rows.json): the table's order does it, rows 1 and 2
+(the typed ones) first.
+
+| # | row | layout | unlock | typed | mode | est. min | basis |
+|---|---|---|---|---|---|---|---|
+| 1 | `bsd-zfs-geli` | `zfs-geli` (GELIBOOT, onetime swap) | attended | 3: the install's first boot, the stick's loader, the restored system's | steps: to-stick, plan, phase2, reboot, wait-host, verify | 35 | F10: bootstrap to PHASE 1 OK 18 min; the round's steps about 10 min without the waits; `find-rescue` and `wait-host` again after each typed boot |
+| 2 | `bsd-zfs-bootpool-geli` | `zfs-bootpool-geli` | drive (family F) | 1: the install's first boot (before adopt), F11's record; maybe a 2nd at the stick's loader, which may probe row 1's GELIBOOT disk (inferred from F10; F11's to-stick from F10's disk found the stick in about 2 min, no prompt recorded): stay for row 2's to-stick | `restart` after adopt (the typed boot isn't `drive`), then `cycle 1` | 25 | F11: bootstrap to adopt 5 min, the restart about 2 (up in 81 s), phase 1 5 min, the cycle 6 min; the three-boot check (drive present, absent: typed once, present) about 15 more, if repeated |
+| 3 | `bsd-zfs` | `zfs` | none | 0 | `cycle 1` | 25 | F8: bootstrap to PHASE 1 OK 20 min with the tool root's first build (181 s), the cycle 6 min |
+| 4 | `bsd-ufs` | `ufs` | none | 0 | `cycle 1` | 25 | F9: to-stick to RESULT PASS 26 min (install about 2, adopt 3, phase 1 5, the cycle 6) |
+
+About 110 min, plus the two swaps and typing waits (est.). Row ids are this
+table's, not rows.json's. Each row is: to-stick from the last row's system
+(the first row: F12 and `find-rescue`), `list` (mounts the drive), the
+bootstrap on the stick, reboot, wait-host, adopt, (row 2: `restart`, then
+`kenv bs1.unlock` shows `drive:disk1p1`), stage, preflight, phase1, then
+the round. Row 1 needs `keys/disk-passphrase` on the drive (there since
+F10; rows 1 and 2 read it): before row 1, `mdo test -s
+/mnt/bs1-backup/backshot1/keys/disk-passphrase` on the stick after `list`;
+if it is missing, run row 3 or 4 first and write it from that installed
+system (README, "FreeBSD: the a100-bsd lane", GELI). PASS as F8-F11's:
+RESULT PASS, 0 unexpected, the restored system booted by its own NVRAM
+entry, BootOrder as before to-stick, no BootNext left; row 1 `UNLOCK=attended`, row 2 `kenv
+bs1.unlock=drive:diskNpM` on the restored system.
 
 ## Tooling to build
 

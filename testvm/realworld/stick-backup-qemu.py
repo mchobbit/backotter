@@ -304,8 +304,12 @@ ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27",
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
 # [1-6]: item 6, "Restore this PC", is always shown since docs/design/boot-menu.md (OQ3; [1-5]
-# on a stick from before, when it held no backup); group 1 is the last item.
-MENU = r"Choose \[1-([56])\]: "
+# on a stick from before, when it held no backup); group 1 is the last item.  Since RT13 the
+# console runs bko-rescue, and the menu is a command in its shell: MENU matches bko-rescue's
+# first screen too (stick/boot-test.py's RESCUE_FIRST: group 2 its key line up to Shell), and
+# VM.expect takes that on to the menu (VM.to_menu), so group 1 is the last item again.
+OLD_MENU = r"Choose \[1-([56])\]: "
+MENU = OLD_MENU + r"|([^\x1b\r\n]*)\| s: shell \|(?:[^\x1b\r\n]*\|)? L: lines \| C: colour \| P: plain"
 ITEM6 = re.compile(r"6\) Restore this PC\b")
 # The GRUB entries the cases boot, by their id paths (docs/design/boot-menu.md, "Entry ids").
 ENTRY_BACKUP_SERIAL = "other>bko-backup-serial"
@@ -651,13 +655,25 @@ class VM:
                 if found:
                     _, i, m = min(found, key=lambda f: (f[0], f[1]))
                     self.seen = m.end()
-                    return i, m
+                    break
                 if self.eof:
                     raise EOFError(f"{self.name}: QEMU exited waiting for {patterns}")
                 left = end - time.monotonic()
                 if left <= 0:
                     raise TimeoutError(f"{self.name}: no {patterns} in {timeout:g} s")
                 self.cond.wait(min(left, 5))
+        if patterns[i] == MENU and m[1] is None:
+            m = self.to_menu(m, max(60.0, end - time.monotonic()))
+        return i, m
+
+    def to_menu(self, m: re.Match[bytes], timeout: float) -> re.Match[bytes]:
+        """MENU matched bko-rescue's first screen, M: its shell (s, after a Tab when no list has
+        the focus, as boot-test.py's Console.to_menu), and there the console's menu
+        (exec $BKO_MENU); that menu's match, OLD_MENU's."""
+        self.type("s" if b"Arrows" in m[2] else "\ts")
+        self.expect(r"[$#] $", timeout=60)
+        self.type("exec $BKO_MENU\n")
+        return self.expect(OLD_MENU, timeout=timeout)[1]
 
     def qmp(self, command: str, **arguments) -> dict:
         """One QMP command; its answer (events before it skipped)."""
@@ -2848,9 +2864,11 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
 GPTAUTO_GUEST = "arch-gptauto"
 # Each guest and the D9 filesystems source open must mount for it (Q35, Q40).  solus49 (the
 # farm's Solus 4.9) is on plain disks: its ESP nothing mounts is backed up all the same (E6).
+# void-zbm-enc's inactive boot environment (zroot/ROOT/void-6.18) is mounted on the stick and
+# backed up as /run/bko-be (F6, the user 2026-12-16).
 STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("alpine324-lvm", ()),
           ("fedora44", ()), ("leap16", ()), ("ubuntu26-raid", ("esp_copy",)), ("rocky10-raid5", ()),
-          ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ()),
+          ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ("zfs_be",)),
           ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
           (GPTAUTO_GUEST, ("esp_gpt_auto",)))
 STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42")

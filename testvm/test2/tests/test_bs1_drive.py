@@ -320,7 +320,9 @@ LANE_FAKES = {
     "id": "#!/bin/sh\necho 0\n",
     "sysctl": '#!/bin/sh\necho "$FAKE_DISKS"\n',
     "diskinfo": """#!/bin/sh
-d=${2#/dev/}
+for d; do :; done
+d=${d#/dev/}
+for x in $FAKE_NOMEDIA; do [ "$x" = "$d" ] && { echo "diskinfo: /dev/$d: ioctl(DIOCGMEDIASIZE) failed, probably not a disk." >&2; exit 1; }; done
 eval "i=\\${FAKE_IDENT_$d-}"
 printf '\\t512\\t# sectorsize\\n\\t1000\\t# mediasize in bytes (1.0K)\\n\\t%s\\t# Disk descr.\\n\\t%s\\t# Disk ident.\\n' "Fake $d" "$i"
 """,
@@ -332,7 +334,10 @@ printf 'FAKE\\000\\000'
 """,
     "gpart": """#!/bin/sh
 case $1 in
-list) eval "u=\\${FAKE_UUID_$2-}"; for x in $u; do printf '1. Name: %sp1\\n   rawuuid: %s\\n' "$2" "$x"; done ;;
+list) eval "u=\\${FAKE_UUID_$2-}"; for x in $u; do printf '1. Name: %sp1\\n   rawuuid: %s\\n' "$2" "$x"; done
+    # The stick's slices, as gpart list has them: efimedia FAKE_EFIMEDIA_DISK for slice 1.
+    eval "m=\\${FAKE_EFIMEDIA_$2-}"
+    [ -z "$m" ] || printf 'Geom name: %s\\nProviders:\\n1. Name: %ss1\\n   efimedia: %s\\n2. Name: %ss2\\n   efimedia: HD(2,MBR,0x1,0x2,0x3)\\n' "$2" "$2" "$m" "$2" ;;
 show) echo "=>  40  1000  $2  GPT  (1.0K)" ;;
 *) echo "gpart $*" >>"$FAKE_LOG" ;;
 esac
@@ -343,7 +348,16 @@ echo "<Samsung PM9C1a>  at scbus0 target 0 lun 1 (pass0,nda0)"
 n=1
 for d in $FAKE_UMASS; do echo "scbus$n on umass-sim$n bus 0:"; echo "<USB Disk 1.00>  at scbus$n target 0 lun 0 ($d,pass$n)"; n=$((n + 1)); done
 """,
-    "glabel": "#!/bin/sh\nexit 0\n",
+    "glabel": '#!/bin/sh\n[ -z "${FAKE_GLABEL:-}" ] || printf "%s\\n" "$FAKE_GLABEL"\n',
+    # FreeBSD's efibootmgr -v as FAKE_EFI_V has it; -B -b N logged, or refused
+    # (FAKE_EFI_B_FAILS).
+    "efibootmgr": """#!/bin/sh
+case "$*" in
+-v) printf '%s\\n' "$FAKE_EFI_V" ;;
+"-B -b "*) echo "efibootmgr $*" >>"$FAKE_LOG"; [ -z "${FAKE_EFI_B_FAILS:-}" ] || exit 1; echo "Removing boot variable 'Boot$3'" ;;
+*) exit 2 ;;
+esac
+""",
     "mount": "#!/bin/sh\nexit 0\n",
     "swapctl": "#!/bin/sh\necho 'Device:       1024-blocks     Used:'\n",
     "zpool": "#!/bin/sh\nexit 0\n",
@@ -410,6 +424,29 @@ class Lane(unittest.TestCase):
                 self.assertIn(why, err)
                 self.assertIn("unplug it (D3)", err)
 
+    def test_empty_card_reader_slot_is_skipped(self):
+        """The A100's reader: da1 the card, da2 its empty slot (same serial, no
+        medium, diskinfo fails as not a disk).  Skipped, in one line; the
+        dry format still finds one USB disk besides the stick."""
+        env = {"FAKE_DISKS": "nda0 da0 da1 da2", "FAKE_UMASS": "da0 da1 da2", "FAKE_NOMEDIA": "da2"}
+        rc, out, err, _ = self.lane("guard", **env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("bs1-lane: da2: no medium", out)
+        self.assertEqual(sum("no medium" in l for l in out.splitlines()), 1)
+        self.assertIn("every disk here is", out)
+        rc, out, err, calls = self.lane("format", "LANE0001", **env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("the lane drive to format: /dev/da1", out)
+        self.assertEqual(calls, [])
+
+    def test_medium_present_without_ident_still_refused(self):
+        """Only a missing medium is skipped: a readable disk with no ident stops it."""
+        rc, out, err, _ = self.lane("guard", FAKE_DISKS="nda0 da0 da1 da2", FAKE_UMASS="da0 da1 da2",
+                                    FAKE_IDENT_da2="", FAKE_NOMEDIA="")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("da2: no ident", err)
+        self.assertNotIn("no medium", out)
+
     def test_unset_stick_serial_refuses_the_stick(self):
         rc, _, err, _ = self.lane("guard", conf=CONF.replace("STICK_SERIAL=STICK001", "STICK_SERIAL="))
         self.assertEqual(rc, 1)
@@ -442,6 +479,64 @@ class Lane(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn(why, err)
                 self.assertEqual(calls, [], "nothing may be written")
+
+    # rescue-entry: the stick da0 (glabel's msdosfs/BACKOTTER is da0s2), its
+    # ESP da0s1, and entries as FreeBSD's efibootmgr -v lists them.
+    EFI_V = "\n".join((
+        "BootCurrent: 0001",
+        "BootNext : 0004",
+        "BootOrder  : 0001, 0000",
+        "+Boot0001* FreeBSD HD(1,GPT,6b9d1b2c-0000-4000-8000-000000000001,0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)",
+        "                       nda0p1:/efi/freebsd/loader.efi /boot/efi//efi/freebsd/loader.efi",
+        " Boot0000* UiApp Fv(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)",
+        "",
+        "",
+        "Unreferenced Variables:",
+        # The stick's, as bs1-to-stick made it: efidp_format's 0x%08x signature.
+        " Boot0003* BKO rescue HD(1,MBR,0x00c0ffee,0x3f,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)",
+        "                       da0s1:/EFI/BOOT/BOOTX64.EFI (null)",
+        # A firmware's full path to it.
+        " Boot0005* BKO rescue PciRoot(0x0)/Pci(0x14,0x0)/USB(1,0)/HD(1,MBR,0xC0FFEE,0x3F,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)",
+        # Another stick's (another signature), another slice, another start.
+        " Boot0006* BKO rescue HD(1,MBR,0x0badcafe,0x3f,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)",
+        " Boot0007* BKO rescue HD(2,MBR,0x00c0ffee,0x3f,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)",
+        " Boot0008  BKO rescue HD(1,MBR,0x00c0ffee,0x800,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)",
+        # Not exactly the description; another's.
+        " Boot0009* BKO rescue 2 HD(1,MBR,0x00c0ffee,0x3f,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)",
+        " Boot000A* BKO restored HD(1,MBR,0x00c0ffee,0x3f,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)",
+    ))
+    STICK = {"FAKE_GLABEL": "msdosfs/BACKOTTER     N/A  da0s2", "FAKE_EFIMEDIA_da0": "HD(1,MBR,0xc0ffee,0x3f,0x10000)"}
+
+    def test_rescue_entry(self):
+        rc, out, err, calls = self.lane("rescue-entry", FAKE_EFI_V=self.EFI_V, **self.STICK)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls, ["efibootmgr -B -b 0003", "efibootmgr -B -b 0005"])
+        self.assertIn("deleted Boot0003 (BKO rescue)\ndeleted Boot0005 (BKO rescue)\n", out)
+        for n in ("0006", "0007", "0008"):
+            self.assertIn(f"kept Boot{n} (BKO rescue): it names another partition than da0s1", out)
+        self.assertNotIn("0009", out)
+        self.assertIn('no "BKO rescue" entry for the stick\'s ESP (da0s1) is left in the firmware', out)
+
+    def test_rescue_entry_of_none(self):
+        rc, out, err, calls = self.lane("rescue-entry", FAKE_EFI_V="BootOrder  : 0001\n+Boot0001* FreeBSD HD(1,GPT,x,0x28,0x1)", **self.STICK)
+        self.assertEqual((rc, calls), (0, []), err)
+        self.assertIn("is left in the firmware", out)
+
+    def test_rescue_entry_refuses(self):
+        """Nothing deleted: no stick, another stick than STICK_SERIAL's, no
+        efimedia for its ESP, efibootmgr that can't read or delete."""
+        cases = [
+            ({**self.STICK, "FAKE_GLABEL": ""}, "no disk here holds /dev/msdosfs/BACKOTTER", []),
+            ({**self.STICK, "FAKE_IDENT_da0": "OTHER"}, "BACKOTTER is on da0, whose ident OTHER isn't the stick's, STICK001", []),
+            ({**self.STICK, "FAKE_EFIMEDIA_da0": ""}, "gpart names no efimedia for da0s1", []),
+            ({**self.STICK, "FAKE_EFI_B_FAILS": "1"}, "can't delete Boot0003 (BKO rescue)", ["efibootmgr -B -b 0003"]),
+        ]
+        for env, why, want in cases:
+            with self.subTest(why=why):
+                self.log.write_text("")
+                rc, out, err, calls = self.lane("rescue-entry", FAKE_EFI_V=self.EFI_V, **env)
+                self.assertEqual((rc, calls), (1, want), out)
+                self.assertIn(why, err)
 
     def test_format_needs_conf_serials_apart(self):
         rc, _, err, calls = self.lane("format", "STICK001", conf=CONF.replace("LANE_SERIAL=LANE0001", "LANE_SERIAL=STICK001"))

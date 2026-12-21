@@ -20,6 +20,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# zimaos-restore-qemu.sh runs on Linux with GNU's stat -c (BSD's has -f instead).  On a
+# Mac, Homebrew's gstat first.
+shtools.gnu_first("stat")
+
 TESTVM = Path(__file__).resolve().parents[2]
 QEMU = TESTVM / "realworld" / "zimaos-restore-qemu.sh"
 BOOTSTRAP = TESTVM / "realworld" / "zimaos-bootstrap-qemu.sh"
@@ -811,9 +818,10 @@ class Bs1(unittest.TestCase):
                                    text=True, timeout=30)
                 self.assertEqual(r.stdout.strip(), f"REAL-{n} -o Port=2973 -o BatchMode=yes root@127.0.0.1 true")
             # find-rescue's sweep: ping answers at once; the driver's own
-            # neigh_table reads the ARP shim as the stick at its first MAC.
+            # neigh_table (with arp_an, its macOS reader) reads the ARP shim
+            # as the stick at its first MAC.
             self.assertEqual(subprocess.run([str(b / "bin/ping"), "-c", "1", "127.0.0.9"], timeout=30).returncode, 0)
-            r = subprocess.run([BASH, "-c", qfn("neigh_table", drv) + "\nneigh_table"], capture_output=True, text=True, timeout=30,
+            r = subprocess.run([BASH, "-c", qfn("arp_an", drv) + "\n" + qfn("neigh_table", drv) + "\nneigh_table"], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, PATH=f"{b}/bin{os.pathsep}{os.environ['PATH']}"))
             self.assertEqual(r.stdout, f"127.0.0.1 {macs[0]}\n", r.stderr)
             # What stage --rescue sends: this branch's bko-holt.

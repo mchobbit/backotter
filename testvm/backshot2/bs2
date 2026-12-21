@@ -9,9 +9,12 @@ names another, so two sessions' runs never share a copy).
                                     sources' cases that touch an ESP or the NVRAM (30 in all),
                                     then the corpus
   bs2 BackShot2 [SOURCE...] [N] [plan]   the same over the named sources (Alpine's four, Guix's
-                                    two, and every built source of bs2lib/sources.py: the one-disk
-                                    Linux corpus guests without ZFS or md; a skipped one is refused,
-                                    naming the piece that builds it); --sweep N: N tier 0 cases a
+                                    two, and every built source of bs2lib/sources.py: the Linux
+                                    corpus guests, ZFS, md and more than one disk too (A3), the BSDs,
+                                    illumos' HoltTest2 guests, Haiku and Redox; and the tier-0-only
+                                    ones, omnios58's two, which draw their tier 0 sweep only; a
+                                    skipped one is refused, naming the
+                                    piece that builds it); --sweep N: N tier 0 cases a
                                     source (default 5 x N), --tier2 N: N tier 2 cases a UEFI source
                                     (default 5, Alpine's 30 in all)
   bs2 BackShot2 corpus [plan]       the corpus alone, at tier 0 (tier 1 with --tier 1)
@@ -19,7 +22,8 @@ names another, so two sessions' runs never share a copy).
                                     holds, fresh (no ledger row excuses a case: the draws never read
                                     it), as bs2all-YYYYMMDD-HHMMSS: 1,000 tier 0, 20 tier 1 and 5 tier 2
                                     (UEFI) a source, Alpine's four as BackShot2Alpine (200 tier 1
-                                    each, its 30 tier 2); every unbuilt source and tier 3 SKIPPED,
+                                    each, its 30 tier 2), a tier-0-only source its 1,000 tier 0 and
+                                    its tiers 1 and 2 SKIPPED; every unbuilt source and tier 3 SKIPPED,
                                     naming the piece that builds it (bs2lib/allrun.py), and a built
                                     source no host holds SKIPPED "not on any host in this run"; a
                                     manifest (RUN/bs2all.json) on each host; then prints the rest:
@@ -128,7 +132,14 @@ from bs2lib import allrun as AR, allwait as AW, case as C, reach as REACH, room 
 ALPINE_SOURCES = SRC.ALPINE_SOURCES
 GUIX_SOURCES = SRC.GUIX_SOURCES
 OTHER_SOURCES = SRC.others()
-SOURCES = ALPINE_SOURCES + GUIX_SOURCES + OTHER_SOURCES
+# The tier-0-only sources (sources.py "tier0": since 2026-12-20 omnios58 and omnios58-mirror,
+# whose family's tier 1 driver, ht1-bsd.sh's case mode, runs HoltTest2's guests only; the BSDs,
+# illumos' four HoltTest2 guests, Haiku and Redox are built): their lead runs their tier 0 sweep from their corpus
+# dump (bs2-host source writes it, no boot), and they draw no tier 1 or 2 case (n_of(),
+# tier2_of()); BackShot2All lists their tiers 1 and 2 as SKIPPED (allrun.skipped()).  Every
+# host holds them (held(): the dump is in the tree bs2 syncs).
+TIER0_SOURCES = tuple(SRC.tier0_only())
+SOURCES = ALPINE_SOURCES + GUIX_SOURCES + OTHER_SOURCES + TIER0_SOURCES
 # The UEFI sources (their corpus dumps' firmware), whose cases that touch an ESP or the
 # NVRAM go to tier 2 too.
 UEFI = {s for s in SOURCES if SRC.uefi(s)}
@@ -171,7 +182,8 @@ def deal(sources, hosts):
     return {s: hosts[min(i // share, len(hosts) - 1)] for i, s in enumerate(sources)}
 
 
-HOME = dict(deal(ALPINE_SOURCES, HOME_HOSTS), **deal(GUIX_SOURCES, HOME_HOSTS), **deal(OTHER_SOURCES, HOME_HOSTS))
+HOME = dict(deal(ALPINE_SOURCES, HOME_HOSTS), **deal(GUIX_SOURCES, HOME_HOSTS), **deal(OTHER_SOURCES, HOME_HOSTS),
+            **deal(TIER0_SOURCES, HOME_HOSTS))
 CHOSEN = False   # --hosts given (its hosts are RUN_HOSTS; the leftovers set takes the first of them that holds it)
 ALPINE = list(ALPINE_SOURCES)
 ROOT = "/bkoscratch/backshot2"
@@ -297,9 +309,13 @@ def held(sources, hosts=None):
         here, ceil = x
         CEILINGS[h] = ceil
         ok = disk_ok(h)
-        out[h], dropped = roomy(here, ceil, ok)
+        out[h], dropped = roomy(set(here) - set(TIER0_SOURCES), ceil, ok)
         for s in out[h]:
             SCRATCH[(h, s)] = RM.scratch(s, ceil, ok)
+        for s in sources:   # (a tier-0-only source: its corpus dump, in the tree; tier 0 works in RAM)
+            if s in TIER0_SOURCES:
+                out[h].add(s)
+                SCRATCH[(h, s)] = RM.RAM
         SHARED_ONLY[h] = {s for s in dropped if shared_placement() and RM.scratch(s, ceil, ok, shared=True)}
         for s in sorted(SHARED_ONLY[h]):
             SCRATCH[(h, s)] = RM.RAM
@@ -407,7 +423,7 @@ def tier2_of(source, sources):
     """Tier 2 cases SOURCE draws in a run of SOURCES: none for a BIOS one (UEFI); --tier2's;
     else for Alpine's, TIER2 shared by the run's Alpine UEFI sources (BackShot2Alpine's 10
     each), and TIER2_EACH for every other."""
-    if source not in UEFI:
+    if source not in UEFI or source in TIER0_SOURCES:
         return 0
     if COUNTS.get("tier2") is not None:
         return COUNTS["tier2"]
@@ -418,13 +434,21 @@ def tier2_of(source, sources):
 
 def n_of(n, source):
     """Tier 1 cases SOURCE draws: N, or N[SOURCE] when N is {source: count} (BackShot2All's,
-    bs2lib/allrun.py counts(): 200 an Alpine source, 20 the rest)."""
+    bs2lib/allrun.py counts(): 200 an Alpine source, 20 the rest); none for a tier-0-only one
+    (TIER0_SOURCES)."""
+    if source in TIER0_SOURCES:
+        return 0
     return n.get(source, 0) if isinstance(n, dict) else n
 
 
 def sweep_n(n, source=None):
-    """Tier 0 cases a source's sweep draws: --sweep's, else its tier 1 count (n_of()) * SWEEP."""
-    return COUNTS["sweep"] if COUNTS.get("sweep") is not None else n_of(n, source) * SWEEP
+    """Tier 0 cases a source's sweep draws: --sweep's, else its tier 1 count (n_of()) * SWEEP
+    (a tier-0-only source's: N * SWEEP, the tier 1 count it would have drawn)."""
+    if COUNTS.get("sweep") is not None:
+        return COUNTS["sweep"]
+    if source in TIER0_SOURCES:
+        return (n.get(source, 0) if isinstance(n, dict) else n) * SWEEP
+    return n_of(n, source) * SWEEP
 
 
 def jobs_of(sources, n):
@@ -1051,6 +1075,8 @@ def draw_cmd(lead_host, ss, sources, n, run, classify=()):
     rd = f"{ROOT}/runs/{run}"
     c = []
     for s in ss:
+        if s in TIER0_SOURCES:
+            continue   # (its tier 0 sweep only: no tier 1 or 2 case to draw)
         c.append(light(lead_host, f"{HOST_BS2} enqueue {s} {n_of(n, s)} --tier 1 --run {run} --to {rd}/pick-{s}-t1.txt",
                        f"bs2:{run}:pick"))
         if tier2_of(s, sources):
@@ -1511,7 +1537,7 @@ def all_counts(run):
     """{source: tier 1 cases} of an All run of RUN (allrun.counts(): 200 an Alpine source,
     20 the rest); its tier 0 is COUNTS["sweep"] (main(): 1,000 unless --sweep) and tier 2
     tier2_of()'s."""
-    return {s: c[1] for s, c in AR.counts(run, tier2_of, ALPINE_SOURCES).items()}
+    return {s: c[1] for s, c in AR.counts(run, tier2_of, ALPINE_SOURCES, TIER0_SOURCES).items()}
 
 
 def all_later(have):

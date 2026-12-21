@@ -1050,7 +1050,13 @@ class Ht1Refuses(unittest.TestCase):
         self.bin, self.resc = os.path.join(self.t, "bin"), os.path.join(self.t, "rescuer", "rescuer.qcow2")
         self.resc_arm = os.path.join(self.t, "rescuer", "rescuer-arm64.qcow2")
         text = rd(os.path.join(HT, "ht1.sh"))
-        for old, new in (("BIN=/bkoscratch/holttest1d/bin\n", f"BIN={self.bin}\n"),
+        # W too: ht1.sh reads $W/vms/$G/vm-run-options before its checks end, and the real
+        # /home/m/backotter-work is a farm host's guests (pop24's options) or, on the Mac, an
+        # autofs lookup that hangs in the kernel when automountd wedges (state U: no timeout
+        # can kill it; self-test 2026-12-19 hung 8 h on pop24 there).
+        self.w = os.path.join(self.t, "work")
+        for old, new in (("W=/home/m/backotter-work\n", f"W={self.w}\n"),
+                         ("BIN=/bkoscratch/holttest1d/bin\n", f"BIN={self.bin}\n"),
                          ("/bkoscratch/holttest1d/rescuer/rescuer.qcow2}", self.resc + "}"),
                          ("/bkoscratch/holttest1d/rescuer/rescuer-arm64.qcow2}", self.resc_arm + "}")):
             self.assertEqual(text.count(old), 1, old)
@@ -1093,7 +1099,7 @@ class Ht1Refuses(unittest.TestCase):
         p = self.run_ht1()
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertIn(f"ht1: no rescuer {self.resc} on ", p.stderr)
-        self.assertIn("HT_RESCUER_IMG=/home/m/backotter-work/vms/debian13/debian13.qcow2 takes the plain guest", p.stderr)
+        self.assertIn(f"HT_RESCUER_IMG={self.w}/vms/debian13/debian13.qcow2 takes the plain guest", p.stderr)
         self.assertNotIn("PASSED", p.stdout)
         self.assertEqual(self.run_ht1("rebuild").returncode, 2)
         self.assertEqual(self.run_ht1("source", "backup").stdout.strip(), "PASSED")   # no rebuild: no rescuer needed
@@ -1156,7 +1162,8 @@ class HoltPick(unittest.TestCase):
     W/holt-bin/PLAT/bko-holt, which its SHA256SUMS must vouch for; never bin/'s by default."""
 
     def setUp(self):
-        self.t = tempfile.mkdtemp(prefix="t2-holt-pick-")
+        # realpath: on macOS /var is a link to /private/var, and the scripts see the latter.
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-holt-pick-"))
         self.addCleanup(shutil.rmtree, self.t, True)
         self.w = os.path.join(self.t, "w")
         self.hb = os.path.join(self.w, "holt-bin")

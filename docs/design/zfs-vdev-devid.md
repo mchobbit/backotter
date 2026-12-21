@@ -92,10 +92,19 @@ with fake udevadm and zpool), `zfs_rescan_import_renamed_no_guid_no_hostid`
 (omnios58, whose dump has devid: no export or import in assemble).  A file
 vdev is refused at plan time (`leaf`), so it never reaches the rescan.
 
+## Result (2026-12-21)
+
+HoltTest1 debian14 on chopin, run zvd1, bko-holt 05f48bce (4ed9969e):
+RESULT PASS, judge 0 differences. The labels' and `zpool status`'s
+vdev `devid` (dm-uuid-CRYPT-LUKS2-...-vda5_crypt) and `phys_path`
+(/dev/disk/by-uuid/<pool guid>) match the source again; the restored
+zpool.cache differs only in the vdev guid, ignored as before. The same
+guest failed with 4 differences on main a108bd06 (run ckl1-old). The
+assemble stage ran the export/udev step and the scan import under F6's
+hostid. No corpus golden plan changed (their vdevs record no devid or
+phys_path).
+
 ## Owed
 
-- HoltTest1 debian14 rerun with this bko-holt, and the fsmeta/judge
-  comparison against the source (devid and phys_path back; nothing else
-  changed).
 - The user's approval of the restore output (CLAUDE.md: a fix that
   changes restore output).

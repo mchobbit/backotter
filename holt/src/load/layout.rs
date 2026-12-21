@@ -37,6 +37,9 @@ pub struct Table {
     pub id: Option<String>,
     pub first_usable_lba: Option<u64>,
     pub last_usable_lba: Option<u64>,
+    /// GPT's backup header, where the source had it (its last sector, but
+    /// on a disk grown without moving the table).
+    pub backup_lba: Option<u64>,
     pub entry_count: Option<u64>,
 }
 
@@ -157,6 +160,7 @@ fn table(v: &Value) -> Option<Table> {
         id,
         first_usable_lba: v.get_u64_lenient("first_usable_lba"),
         last_usable_lba: v.get_u64_lenient("last_usable_lba"),
+        backup_lba: v.get_u64_lenient("backup_lba"),
         entry_count: v.get_u64_lenient("entry_count"),
     })
 }

@@ -148,8 +148,11 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(t2.unit_summary([t for _, _, t, _ in res]), "FAILED (failures=2, errors=2, skipped=3)")
 
     def test_the_real_dirs(self):
-        """t2 self-test runs test2's unit tests and backshot2's (BS2's own README runs them so too)."""
-        self.assertEqual(t2.UNIT_DIRS, (TESTS, os.path.join(os.path.dirname(os.path.dirname(T2)), "testvm", "backshot2", "tests")))
+        """t2 self-test runs test2's unit tests, backshot2's (BS2's own README runs them so too) and
+        og2's (OtterGrind2 Phase 2, ottergrind2.md §6 decision 4)."""
+        top = os.path.dirname(os.path.dirname(T2))
+        self.assertEqual(t2.UNIT_DIRS, (TESTS, os.path.join(top, "testvm", "backshot2", "tests"),
+                                        os.path.join(top, "testvm", "og2", "tests")))
         self.assertTrue(all(os.path.isdir(d) for d in t2.UNIT_DIRS))
 
     def test_jobs_from_the_environment(self):

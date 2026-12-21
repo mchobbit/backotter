@@ -454,6 +454,20 @@ else
     boot_build_guest
 fi
 env="PATH=$GUEST_PATH; export PATH"
+# illumos: libgcc linked statically, so that the binaries need no gcc runtime.  std's unwind
+# crate names -lgcc_s, and omnios60's gcc 15 links it from /usr/gcc/15/lib/amd64 (its runpath),
+# which OpenIndiana 2026.10 lacks, as it lacks /usr/lib/amd64/libgcc_s.so.1 (holt:oi2610:
+# "libgcc_s.so.1: open failed", t2h-20261221T1524-1430).  A wrapper links gcc's libgcc_eh.a
+# for it (-lgcc_eh: there is no libgcc_eh.so), as holt-cross.sh's link does (E2 step 0
+# compares the two); -static-libgcc would do nothing, rustc links with -nodefaultlibs.
+# bko-rescue (HOLT_CRATE=rescue) is linked so too.  gcc, as OmniOS's rustc links (omnios60
+# has no cc).
+if [[ $PLATFORM == illumos ]]; then
+    printf '%s\n' '#!/bin/sh' \
+        'for a do shift; if [ "$a" = -lgcc_s ]; then set -- "$@" -lgcc_eh; else set -- "$@" "$a"; fi; done' \
+        'exec gcc "$@"' | vm_ssh 'cat >/tmp/bko-cc && chmod 755 /tmp/bko-cc'
+    env+="; CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER=/tmp/bko-cc; export CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER"
+fi
 if ! vm_ssh "$env; command -v cargo && command -v cc" >/dev/null 2>&1; then
     echo "Installing Rust"
     # One more try after a failed install: a package fetch fails now and then

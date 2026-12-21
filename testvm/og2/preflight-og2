@@ -6,9 +6,9 @@ syncs and starts nothing, and asks no host.
     testvm/og2/preflight-og2 [--hosts H,H,...] [--checkout DIR] [--json]
     testvm/og2/og2 preflight ...          (the same)
 
-testvm/ottergrind/preflight is shared with OtterGrind1 and synced to the farm: §18 holds its
-edits for Phase 2.  Until then these checks live here; in Phase 2 `preflight --og2` runs this
-script and adds its lines (testvm/og2/phase2/preflight-og2.diff).
+testvm/ottergrind/preflight is shared with OtterGrind1 and synced to the farm: §18 held its
+edit for Phase 2, which applied it (testvm/og2/phase2/preflight-og2.diff): `preflight --og2`
+runs this script and adds its lines.  The checks live here.
 
 Prints one line per check, PASS, WARN or FAIL (preflight's format), exits 1 when any FAILs.
 

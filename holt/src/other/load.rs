@@ -232,6 +232,34 @@ fn label64_name(slice: &dyn crate::bytes::ByteSource) -> Option<String> {
     })
 }
 
+/// OpenBSD's disklabel prototype PROTO (the source's disklabel, SRC_C
+/// sectors in its raw partition c) made to fit a bigger TGT before
+/// `disklabel -R`: where TGT's own sector count (disklabel's, read at run
+/// time) is more than SRC_C, the prototype's "total sectors" and c's size
+/// become that count, every other line as the source's; otherwise it stays
+/// as it is.  OpenBSD's setdisklabel() refuses (EBUSY, "DIOCWDINFO: Device
+/// busy") a label that moves or shrinks an open partition, and disklabel
+/// itself holds c open (/dev/rsdNc), which covers the whole disk: on a
+/// bigger target the source's c shrank it, and every such write failed.
+/// The kernel writes the disk's own total sectors whatever the prototype
+/// says (tried on openbsd8 8.0, 2026-12-21: a prototype with the source's
+/// total and the target's c left 35022848, the target's, on the disk).  A
+/// target no bigger than SRC_C gets the prototype it always got, so what a
+/// restore writes there is unchanged.
+fn openbsd_whole_disk(tgt: &str, proto: &str, src_c: u64) -> Cmd {
+    let (qtgt, qp, qn) = (q(tgt), q(proto), q(&format!("{proto}.fit")));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "n=$(disklabel {qtgt} | awk '/^total sectors:/ {{ print $3 }}'); \
+             case $n in ''|*[!0-9]*) echo \"disklabel {tgt}: no total sectors\" >&2; exit 1;; esac; \
+             [ \"$n\" -gt {src_c} ] || exit 0; \
+             sed -e \"s/^total sectors:.*/total sectors: $n/\" -e \"s/^\\( *c: *\\)[0-9][0-9]*/\\1$n/\" {qp} > {qn} && mv {qn} {qp}"
+        ),
+    ])
+}
+
 /// A partition's MBR type ("0xa5"), when it is an MBR's.
 fn mbr_type(f: &Found) -> Option<&str> {
     f.field("type")
@@ -1020,7 +1048,13 @@ impl Builder<'_> {
                             // The source's disklabel, as disklabel printed
                             // it (OpenBSD's DUID line included).
                             let proto = format!("{RUN_DIR}/{}.disklabel", super::safe_run_token(&src, "disk"));
+                            // (OpenBSD's raw partition c, as the source had it.)
+                            let l = super::bsdlabel::parse(&text);
+                            let raw_c = l.parts.iter().find(|p| p.letter == 'c').map_or(l.total_sectors, |p| p.size);
                             out.push(Cmd::write_file(&proto, text));
+                            if fam == Family::OpenBsd {
+                                out.push(openbsd_whole_disk(&tgt, &proto, raw_c).why(format!("{src}'s disklabel: on a bigger target, its c and total sectors the disk's own (OpenBSD's kernel won't shrink c, which disklabel holds open)")));
+                            }
                             out.push(Cmd::new(&["disklabel", "-R", &tgt, &proto]).why(format!("{src}'s disklabel")));
                             // disklabel -R makes a DUID of its own; fstab names the source's.
                             if let Some(duid) = self.layout.device(&src).and_then(|v| s(v, "duid")) {
@@ -3635,5 +3669,74 @@ mod tests {
             ),
             ["/dev/wd0e", "/dev/wd2e"]
         );
+    }
+
+    /// BackShot2 openbsd8-495b8c69e4020c85 (cinqcent, tier 1, a target
+    /// 750 MB bigger): "disklabel: DIOCWDINFO: Device busy".  The source's
+    /// prototype gets the target's own sector count in c and total sectors
+    /// before `disklabel -R`; its other lines stay the source's, and on a
+    /// target of the source's size the prototype is unchanged.  The script
+    /// runs under sh with a stand-in disklabel.
+    #[test]
+    fn openbsd_label_takes_the_target_s_whole_disk() {
+        let t = Tree::new("openbsd-whole-disk");
+        let proto = t.p("/run/sd0.disklabel").to_string_lossy().into_owned();
+        let src = "# /dev/rsd0c:\ntype: SCSI\nduid: 1a4a1728e6a303a2\nbytes/sector: 512\ntotal sectors: 33554432\nboundstart: 64\nboundend: 33554432\n\n16 partitions:\n#                size           offset  fstype [fsize bsize   cpg]\n  a:         29360064               64  4.2BSD   2048 16384 12960 # /\n  b:          4194304         29360128    swap                    # none\n  c:         33554432                0  unused                    \n";
+        let bin = t.p("/bin").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&bin).unwrap();
+        let run = |total: u64| -> (bool, String) {
+            std::fs::create_dir_all(std::path::Path::new(&proto).parent().unwrap()).unwrap();
+            std::fs::write(&proto, src).unwrap();
+            let fake = format!("{bin}/disklabel");
+            std::fs::write(
+                &fake,
+                format!("#!/bin/sh\n[ \"$1\" = sd1 ] || exit 1\nprintf 'bytes/sector: 512\\ntotal sectors: {total}\\nboundstart: 64\\n'\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
+            assert_eq!(c.argv[..2], ["sh", "-c"]);
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&c.argv[2])
+                .env("PATH", format!("{bin}:/usr/bin:/bin"))
+                .status()
+                .unwrap()
+                .success();
+            (ok, std::fs::read_to_string(&proto).unwrap())
+        };
+        // The bigger target: c and total sectors are its own, the rest the source's.
+        let (ok, got) = run(35_022_848);
+        assert!(ok, "{got}");
+        let want = src
+            .replace("total sectors: 33554432", "total sectors: 35022848")
+            .replace("  c:         33554432", "  c:         35022848");
+        assert_eq!(got, want);
+        assert!(got.contains("boundend: 33554432\n"), "{got}");
+        assert!(
+            got.contains("  a:         29360064               64  4.2BSD"),
+            "{got}"
+        );
+        // The source's size: unchanged.
+        let (ok, got) = run(33_554_432);
+        assert!(ok);
+        assert_eq!(got, src);
+        // A smaller target: the prototype it always got.
+        let (ok, got) = run(30_000_000);
+        assert!(ok);
+        assert_eq!(got, src);
+        // No count read: it stops, the prototype as it was.
+        std::fs::write(format!("{bin}/disklabel"), "#!/bin/sh\nexit 1\n").unwrap();
+        let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&c.argv[2])
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(!ok);
+        assert_eq!(std::fs::read_to_string(&proto).unwrap(), src);
     }
 }

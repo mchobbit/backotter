@@ -35,7 +35,8 @@
   t2 guest-fingerprints [GUEST...] [--reproject | --sync]
                                          probe guests with no fingerprint at their generation
                                          (--sync: copy Chopin's to the vm-store caches, no boot)
-  t2 self-test                           tests/test_*.py and testvm/backshot2/tests/test_*.py (a process each, 6 at once),
+  t2 self-test                           tests/test_*.py, testvm/backshot2/tests/test_*.py and
+                                         testvm/og2/tests/test_*.py (a process each, 6 at once),
                                          drive.py --self-test, the specs' checker,
                                          the fixtures' leak scan and the class table's check
   t2 ledger seed-current --family gate|stic|holt|guest|img [--perturb GROUP] [--cells C,...] [--age CELL=HOURS,...]
@@ -690,9 +691,11 @@ UNIT_COUNTS = ("failures", "errors", "skipped", "expected failures", "unexpected
 # that passes again is a FLAKY-FAIL (docs/design/test2.md), so a failure in the pool or
 # alone fails the self-test.
 UNIT_SERIAL = ("test_plan.Performance",)
-# The dirs whose test_*.py the self-test runs, in one pool: test2's own, and BackShot2's
-# (testvm/backshot2/README.md's unittest discover; gate:selftest keys testvm/backshot2/**).
-UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "backshot2", "tests"))
+# The dirs whose test_*.py the self-test runs, in one pool: test2's own, BackShot2's
+# (testvm/backshot2/README.md's unittest discover; gate:selftest keys testvm/backshot2/**) and
+# OtterGrind2's (ottergrind2.md §6 decision 4; gate:selftest keys testvm/og2/tests/*.py, og2lib).
+UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "backshot2", "tests"),
+             os.path.join(CHECKOUT, "testvm", "og2", "tests"))
 # One test file, by unittest's loader: "pool" leaves out the ids given (and what is under
 # them), "alone" runs only those, and fails when one names no test.  It prints what
 # python -m unittest prints.
@@ -835,7 +838,7 @@ def cmd_self_test(argv):
     res = unit_tests(py, env)
     good = bool(res) and all(rc == 0 for _, rc, _, _ in res)
     ok = ok and good
-    say(f"{'ok  ' if good else 'FAIL'} unit tests (tests/test_*.py, testvm/backshot2/tests/test_*.py) ({time.time() - t0:.1f} s): "
+    say(f"{'ok  ' if good else 'FAIL'} unit tests (tests/test_*.py, testvm/backshot2/tests/test_*.py, testvm/og2/tests/test_*.py) ({time.time() - t0:.1f} s): "
         + (unit_summary([t for _, _, t, _ in res]) if res else "no tests/test_*.py"))
     for name, rc, text, _ in res:
         if rc != 0:

@@ -93,8 +93,7 @@ figures). There is no `fork_fixes` arg: the script refuses one.
    `testvm/og2/preflight-og2`; until then run `testvm/og2/preflight-og2
    --hosts GRIND_HOSTS` after it). Fix every FAIL first. `og2:host-check`
    FAILs when a grind host's `host-check` result is missing or older than 7
-   days: run `testvm/og2/host-check` (OG2-1 writes it; it is not in the
-   tree yet, see "Farm proofs" 1).
+   days: run `testvm/og2/host-check` (see "Farm proofs" 1).
 4. `mkdir -p ~/backotter-work/og2-LABEL/out` and start its `NOTES.md` with
    the inputs.
 5. Launch the Workflow with `scriptPath: testvm/ottergrind/ottergrind2.js`:
@@ -421,13 +420,36 @@ claim. One host at a time, no t2 run live on it.
    GOMODCACHE=/bkoscratch/og2/cache/gomod GOFLAGS=-mod=mod go mod download
    golang.org/x/sys && GOMODCACHE=/bkoscratch/og2/cache/gomod go mod tidy`.
    Commit `go.sum` on the branch.
-4. The fault-guest check (debian13-stack under `--snapshot`): dm modules,
-   `dmsetup targets`, mdadm, lvm, python3, a `snapshot=off` scratch disk
-   across a QMP quit, QEMU's temp file and the overlay allowance. The pinned
-   vm-store object is unchanged. Ports 3600-3619 are free on every grind
-   host.
-5. `testvm/og2/host-check` (OG2-1 writes it; not in the tree yet) on every
-   grind host.
+4. The fault-guest check, once, on cinqcent or a small host (never
+   chopin), the branch head synced there first: `testvm/og2/host-check
+   fault-guest HOST [--holt BIN]`. It starts `host-check fault-guest-here`
+   on HOST detached under `cmp-run.sh --reserve 5 3`
+   (`WEAR_TAG=og2:og2-1:faultguest`, as m) and polls it (`--wait`, 2 h). In
+   `/mnt/bko-ram/og2-og2-1-faultguest` it boots debian13-stack `vm-run
+   --snapshot` through console-boot.py (og2-fault-guest's own path): dm
+   modules, `dmsetup targets` (error and linear missing: FAIL; flakey, dust
+   or delay missing: WARN, their rows dropped), `lvm version`, `mdadm
+   --version`, `python3 --version`; a 16 MiB pattern on a `snapshot=off`
+   scratch disk, QMP quit, a second boot reads it back; QEMU's temp file
+   (O_TMPFILE, unlinked or linked) and its bytes after a boot, and after
+   one `dump.failing-disk` case when `--holt BIN` names a bko-holt on HOST
+   (without it: after the second boot only; past 1.5 GiB: WARN, raise the
+   allowance); the pinned vm-store object and the cache image's size and
+   mtime unchanged. It always takes the guest down and removes its RAM dir.
+   Result: `~/backotter-work/og2/host-check/fault-guest.json` on the
+   controller (the host's log: `/bkoscratch/og2/host-check/fault-guest-*`).
+5. `testvm/og2/host-check [--hosts H,...] [--json]` (default: the six grind
+   hosts), read-only: per host a PASS, WARN or FAIL line for the nightly
+   with llvm-tools (Miri and rust-src on chopin and cinqcent), 1.94.1,
+   `cargo fuzz --version`, `cargo mutants --version`, the fuzz vendor dir
+   (non-empty), Go go1.26.10, og2-plant's GOMODCACHE (WARN only: S3
+   withheld), ports 3600-3619, `sudo -n true`, `/mnt/bko-ram`, the kernel,
+   and on fault-guest hosts step 4's `fault-guest.json` (missing, red or
+   older than 7 days: WARN, the fault-guest units withheld). Writes
+   `~/backotter-work/og2/host-check/HOST.json` (`ok`, `fails`, `warns`,
+   `sources`: the §8.5 items it passed, `withheld`, `versions`). Exit 0 all
+   green, 1 a FAIL, 2 bad usage, 3 an ssh or harness error. Run step 4
+   first so the fault-guest hosts get their S4 sources.
 
 Done when: `~/backotter-work/og2/host-check/HOST.json` says `ok` for each
 grind host; `cargo +nightly-2026-10-31 fuzz --version` works; `cargo miri
@@ -450,10 +472,12 @@ An OG2-11a unit test (fixed in 8f505d04) started a real job twice on
 2026-12-17, about 09:52Z and 10:02Z: run `og2-20261217-c1`, job
 `replay-replay.host-001`, on chopin under `cmp-run.sh --reserve 3 2`. The
 dispatchers were killed by pid. Its dir
-`chopin:~/backotter-work/og2/runs/og2-20261217-c1/` (job.json, launcher.*)
-is still there. Check that nothing of it runs, then remove the dir with the
+`chopin:/bkoscratch/og2/runs/og2-20261217-c1/replay-replay.host-001`
+(job.json, launcher.{pid,exit,log}; launcher pid 1545265, not running as of
+2026-12-21). Check that nothing of it runs, then remove the dir with the
 user's OK. Never reuse that run name. Do this before any og2 job runs on
-chopin.
+chopin. **Done 2026-12-21** (the user's OK): the pid was not running;
+`/bkoscratch/og2/runs/og2-20261217-c1` removed.
 
 ### 4. Milestone 0: S1, the loop, the first run
 

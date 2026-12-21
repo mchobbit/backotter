@@ -1419,7 +1419,10 @@ fn gpt_guid<'a>(g: &'a str, what: &str) -> Result<&'a str, String> {
 }
 
 /// The sfdisk script that makes `d`'s table on `target` (a kernel name).
-pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, String> {
+/// NEW_END: None where the table stays the source's length (a target the
+/// same size); the target's bytes where its end moves there (a bigger
+/// target, or one --fit-largest sized the table to).
+pub fn sfdisk_script(d: &Disk, target: &str, new_end: Option<u64>) -> Result<String, String> {
     let t = d.table.as_ref().ok_or("no partition table")?;
     let mut out = String::new();
     match t.kind {
@@ -1445,11 +1448,44 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
         if let Some(f) = t.first_usable_lba {
             out += &format!("first-lba: {f}\n");
         }
-        // On a bigger disk the backup header and last usable LBA move to its
-        // end (sfdisk's default); on one the same size they stay put.
-        if same_size {
-            if let Some(l) = t.last_usable_lba {
-                out += &format!("last-lba: {l}\n");
+        // On one the same size the last usable LBA stays put.  On a bigger
+        // disk the backup header goes to its end (sfdisk's default), and the
+        // last usable LBA keeps the source's tail before it, moved by the
+        // growth (writetable::gpt_last_kept: FreeBSD's 4 KiB-aligned end,
+        // illumos' entry reserve).  Given only where that tail is longer
+        // than sfdisk's own (the backup entries and header), so a table
+        // with the usual tail is scripted as before.
+        match new_end {
+            None => {
+                if let Some(l) = t.last_usable_lba {
+                    out += &format!("last-lba: {l}\n");
+                }
+            }
+            Some(bytes) => {
+                // sfdisk writes 128-byte entries.
+                let ss = d.sector_size.max(1);
+                let entry_sectors = t.entry_count.unwrap_or(128).saturating_mul(128).div_ceil(ss);
+                let total = bytes / ss;
+                let last = super::writetable::gpt_last_kept(
+                    d.size_bytes / ss,
+                    t.last_usable_lba,
+                    t.backup_lba,
+                    total,
+                    entry_sectors,
+                )
+                // A partition the source ran into its own tail (a table out
+                // of spec) still ends inside the usable range: sfdisk refuses
+                // one past last-lba, and took it before the tail was kept.
+                .max(
+                    d.parts
+                        .iter()
+                        .map(|p| (p.start_lba + p.sectors).saturating_sub(1))
+                        .max()
+                        .unwrap_or(0),
+                );
+                if last < total.saturating_sub(2 + entry_sectors) {
+                    out += &format!("last-lba: {last}\n");
+                }
             }
         }
     }
@@ -2307,8 +2343,17 @@ impl Builder<'_> {
                 Cmd::new(&["udevadm", "settle"])
                     .why(format!("udev done with {dev} before sfdisk takes it")),
             );
-            let same_size = !self.names.mapping.bigger.contains(&src);
-            match sfdisk_script(d, &tgt, same_size) {
+            // Where the table's end moves: the target's size, as found (the
+            // dump's own where the scan gave none).
+            let new_end = self.names.mapping.bigger.contains(&src).then(|| {
+                self.names
+                    .mapping
+                    .target_bytes
+                    .iter()
+                    .find(|(s, _)| *s == src)
+                    .map_or(d.size_bytes, |&(_, b)| b)
+            });
+            match sfdisk_script(d, &tgt, new_end) {
                 Ok(script) => out.push(
                     Cmd::new(&[
                         "sfdisk",

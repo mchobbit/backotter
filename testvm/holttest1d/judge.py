@@ -470,6 +470,45 @@ def blank_nvram(src, dst):
     return (f"--no-nvram: the restored boot's NVRAM had no entry of the machine's, and no restored ESP holds shim's "
             f"fallback at EFI/BOOT to make one: the source's {what} left out, the entries and the boot order compared "
             "without their numbers" + (", BootCurrent and the loader's \"firmware booted\" not compared" if booted else ""))
+
+
+# FreeBSD's dump keeps `efibootmgr -v`'s text (boot.efibootmgr, holt/src/other/freebsd.rs),
+# no boot.efi: an entry's line ("+Boot0001* DESCRIPTION PATH"; + the current one), with
+# indented lines after it (the device the path maps to), and the BootCurrent, BootNext
+# and BootOrder lines.
+EFIBOOTMGR_ENTRY = re.compile(r"^[ +]Boot[0-9A-Fa-f]{4}(?=[* ])")
+EFIBOOTMGR_SESSION = re.compile(r"^Boot(Current|Next|Order)\s*:")
+
+
+def nvram_kept_text(d):
+    """--nvram-kept on FreeBSD's boot.efibootmgr text (BackShot2's tier 2 on
+    freebsd15-geli and freebsd15-geli-ufs): nvram_kept()'s rule on the text.
+    The firmware's own entries (no HD() path: its disks, network, shell) and
+    BootCurrent, BootNext and BootOrder are the rescue session's, so they go;
+    the entries with an HD() path are compared, as a set, without their
+    numbers and the current entry's +.  The rest (Boot to FW, Timeout, the
+    Unreferenced Variables heading) as it is.  OVMF names the disk it boots
+    by its PCI path, which --disk-ports puts behind a root port:
+    bs2a-20261221-1707's freebsd15-geli-f51e8d6e9d60aeb2 and
+    freebsd15-geli-ufs-f4caff3570481537, the source's "UEFI Misc Device
+    PciRoot(0x0)/Pci(0x3,0x0)" restored as ".../Pci(0x3,0x0)/Pci(0x0,0x0)"
+    (load wrote no entry: --no-nvram)."""
+    b = d.get("boot")
+    if not isinstance(b, dict) or not isinstance(b.get("efibootmgr"), str):
+        return
+    keep, ents, cur = [], [], None
+    for line in b["efibootmgr"].splitlines():
+        if EFIBOOTMGR_ENTRY.match(line):
+            cur = [line[9:]]
+            ents.append(cur)
+        elif cur is not None and line[:1].isspace() and line.strip():
+            cur.append(line.strip())
+        else:
+            cur = None
+            if not EFIBOOTMGR_SESSION.match(line):
+                keep.append(line)
+    on_disk = sorted({"\n".join(e) for e in ents if any("HD(" in x for x in e)})
+    b["efibootmgr"] = "\n".join(keep + ["(--nvram-kept: the entries on the machine's disks, as a set)"] + on_disk)
 # t2-only-end
 
 
@@ -5249,6 +5288,9 @@ def main():
             drop_removable(d)
         if "--nvram-kept" in flags:
             nvram_kept(d)
+# t2-only: bs2
+            nvram_kept_text(d)
+# t2-only-end
     fl = floppy_one_side(src, dst)
     if fl:
         print(fl)

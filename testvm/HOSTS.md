@@ -612,6 +612,16 @@ other sessions' runs.
      (`for t in $(rustup toolchain list | cut -d' ' -f1); do rustup
      component add rustfmt clippy --toolchain $t; done`). Only Chopin had
      rustfmt until 2026-11-30, when all five hosts got it.
+   - For OtterGrind2 (docs/design/ottergrind2.md §7.3; OG2-1, 2026-12-21,
+     on all six grind hosts): `nightly-2026-10-31` with llvm-tools (and
+     miri, rust-src on Chopin and Cinqcent); `cargo +1.94.1 install --locked
+     cargo-fuzz@0.13.2 cargo-mutants@27.1.0`; the fuzz workspace's vendored
+     crates in `/bkoscratch/og2/vendor/fuzz-LOCKSHA` and og2-plant's Go
+     modules in `/bkoscratch/og2/cache/gomod`, fetched once on Chopin and
+     copied host to host. Go is `~/sdk/go1.26.10/bin/go` (not on PATH). A
+     new grind host gets the same, then `testvm/og2/host-check --hosts NAME`
+     must be green (`~/backotter-work/og2/host-check/NAME.json` on the
+     controller).
    - `hostname -s` must print the row's name.
 2. **SSH.**
    - The Mac to `m@NAME.local`, with BatchMode.

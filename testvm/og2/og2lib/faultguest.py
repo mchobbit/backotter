@@ -347,8 +347,9 @@ class Runner:
         self.sock = os.path.join(self.ram, "qmp.sock")
         if len(self.sock) > 100:
             self.sock = os.path.join("/tmp", f"og2-{F.short(self.run_id, self.job_id)}.sock")
-        self.scratch = F.make_scratch(self.ram, int(self.p.get("scratch_n", F.SCRATCH_N)),
-                                      int(self.p.get("scratch_bytes", F.SCRATCH_BYTES)))
+        if not self.scratch:                  # a second boot keeps them (host-check's fault-guest, OG2-1)
+            self.scratch = F.make_scratch(self.ram, int(self.p.get("scratch_n", F.SCRATCH_N)),
+                                          int(self.p.get("scratch_bytes", F.SCRATCH_BYTES)))
         port, self.release = self.layer.claim_port()
         os.makedirs(os.path.join(self.ram, "artifacts"), exist_ok=True)
         serial = os.path.join(self.ram, "artifacts", "serial.log")

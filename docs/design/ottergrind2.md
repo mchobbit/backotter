@@ -26,16 +26,37 @@ e0780f4e, 001bec35), S1's `fuzz` job class (d217ab11), OG2-5 (6a987251,
 OG2-11b's fault-guest and rescuer kinds (43bbbf5e), OG2-9 (c33872fe),
 OG2-6 (e8368642), OG2-8 (c514b61a), and follow-ups (893d4ffd rebalance
 wired, a36247b9 freeze VM replays, 1c636545, da5d2763). Each is
-unit-tested on fakes (og2 suite: 414 tests; only 4 Mac-only failures:
+unit-tested on fakes (og2 suite: 414 tests then; 4 failures on the Mac:
 `/proc`, a timing test, `phase2_preflight_diff`, the `sudo` wrapper
 plant), og2-targets' `cargo test --offline` passes, `og2 dispatch --dry`
 plans every source, and ottergrind2.js passes its fake-world tests.
 Built but never run for real: the fuzz workspace (no nightly compile),
 the Go planter `og2-plant` (no Go on the Mac; go.sum from §7.3's fetch),
-every guest, loop-image, `sudo -n` and dm path. Not built: OG2-1's
-`testvm/og2/host-check` (written in OG2-1); Phase 2's held commits.
+every guest, loop-image, `sudo -n` and dm path. Not built: Phase 2's held commits.
+**OG2-1 done (2026-12-21, Bigfoot as `linux-og`, under its claim).**
+Installs on all six grind hosts: llvm-tools on `nightly-2026-10-31`
+(already there), Miri on Cinqcent (Chopin had it), cargo-fuzz 0.13.2 and
+cargo-mutants 27.1.0. The fetch (2a44a5c4): the fuzz workspace's
+Cargo.lock (libfuzzer-sys 0.4.13) vendored into
+`/bkoscratch/og2/vendor/fuzz-15651f239053188c`, og2-plant's go.sum
+(golang.org/x/sys v0.30.0), both copied to every grind host; `og2-fuzz
+build` of both crates passes offline on Chopin, and og2-plant cross-builds
+for all six OSes. Checks: cargo-fuzz passes no `-C panic=abort`
+(libfuzzer-sys aborts from its panic hook), so the known-panic hook needs
+no `OG2_FORK`; `fuzz_mutator!` is `|data: &mut [u8], size: usize,
+max_size: usize, seed: u32|`. `testvm/og2/host-check` (2a74dda4)
+`fault-guest cinqcent` green: dm error, linear, flakey, delay (also crypt,
+striped); **dm-dust is not in the guest's kernel, so its rows are dropped
+(§4.4)**; lvm 2.03.31, mdadm 4.4, python 3.13.5; a `snapshot=off` scratch
+disk read back after a QMP quit; QEMU's temp files are unlinked (the
+overlay: 56 MB after a boot and one `dump.failing-disk` case); the pinned
+object unchanged. `host-check` green on all six: Chopin S1, S2, S6, RM;
+Cinqcent and the four small hosts every source. Fixed on the way:
+`og2 fork-item` printed its problem lines on stdout (177f3d6d; the
+"sudo wrapper plant" failure was this, on any OS); the og2 suite passes
+on Linux (456 tests).
 **Waits for Bigfoot** (`linux-og`, under its farm claim, in the order
-docs/ottergrind2.md "Farm proofs that wait for Bigfoot" lists): OG2-1;
+docs/ottergrind2.md "Farm proofs that wait for Bigfoot" lists):
 Phase 2; OG2-13 (every plant via `og2 prove`, S1's first); OG2-11a's host
 jobs and the Linux-only holt lib-test proof; smoke 0; OG2-15a; OG2-16;
 milestone 1's and 2's proofs (S2, S4a, S3, S4b, S5, S6, the 100-job
@@ -517,6 +538,7 @@ janitor rows (OG2-2, Phase 2), above the general rules:
 ```
 /bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
 /bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
+/bkoscratch/og2/host-check	record	days=14	archive-then-delete	results	*	host-check fault-guest's results and logs, one unit
 /bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
 /bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
 /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
@@ -525,6 +547,10 @@ janitor rows (OG2-2, Phase 2), above the general rules:
 ```
 
 `plant-*` is kind `cache`: the janitor refuses `delete` on any other kind.
+`host-check` (added after Phase 2) is one unit, the dir itself (the
+janitor's units are dirs; `host-check fault-guest` leaves its
+`fault-guest-STAMP.{json,exit,log}` flat in it): kept while any result is
+under 14 days old, past preflight's 7-day window, then archived.
 `fails` is BackShot2's today (janitor-rules.tsv:7-9, :65); og2's (an og2
 job dir's `verdict.json`: FAIL kept 14 days) is held as
 `testvm/og2/phase2/janitor-fails.diff`, applied with these rows in Phase 2

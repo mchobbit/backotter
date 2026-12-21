@@ -1,10 +1,13 @@
-# OtterGrind2: the Phase 2 commits, written now, committed then
+# OtterGrind2: the Phase 2 commits (applied 2026-12-21)
 
 docs/design/ottergrind2.md §18: files OtterGrind1 syncs and uses (t2lib FAMILIES, preflight,
-janitor-rules.tsv) wait for Phase 2 (after OtterGrind1 releases the farm claim, with the user's
-OK). They must be on `main` (merged by the Mac) before any sync of main reaches hosts holding og2
-dirs, else the janitor finds those /bkoscratch dirs unclassified. OG2-2 wrote them here; nothing
-below is in the tree's live files yet. Each is a digest input or a synced file:
+janitor-rules.tsv) waited for Phase 2 (after OtterGrind1 released the farm claim, with the user's
+OK). OG2-2 wrote them here; **Phase 2 applied steps 1-5 below on Bigfoot's `og2/20261221`
+(user's OK, 2026-12-21; commits listed under "Applied")**. They must be on `main` (merged by the
+Mac) before any sync of main reaches hosts holding og2 dirs, else the janitor finds those
+/bkoscratch dirs unclassified. This dir keeps the rows and diffs as applied: og2's tests check
+the live files against them (test_og2_janitor, test_og2_plants' test_phase2_preflight_og2,
+test_og2_ledger's test_t2_takes_og2_after_phase2). Each is a digest input or a synced file:
 
 - `testvm/test2/t2lib/__init__.py` is keyed by gate:selftest (`testvm/test2/t2lib/*.py`,
   layers.json "selftest" harness): the FAMILIES edit re-keys gate:selftest once (§6, decision 4).
@@ -12,8 +15,19 @@ below is in the tree's live files yet. Each is a digest input or a synced file:
   gate:selftest inputs too.
 - `testvm/janitor-rules.tsv` and `testvm/janitor` are synced to every host and run nightly there.
 
-Until then og2 holds its ledger rows in `OG2_ROOT/runs/RUN/ledger-held.jsonl` (og2lib/ledger.py)
-and `og2 ledger-flush RUN` writes them after.
+Before Phase 2 og2 held its ledger rows in `OG2_ROOT/runs/RUN/ledger-held.jsonl` (og2lib/ledger.py);
+`og2 ledger-flush RUN` writes them now (it still holds them on a checkout whose t2lib lacks og2).
+
+## Applied
+
+- Steps 1-2 (FAMILIES, UNIT_DIRS, gate:selftest's harness lines): eb492abf
+- Steps 3-4 (janitor rows, the janitor's `fails` for og2): 0a4aea80 (the `host-check` row came
+  later; see step 3). `janitor-fails.diff`'s
+  second hunk applied with fuzz 1 (offset 39): main's `faildays` branch (48129d21) now sits
+  between its context lines; the change itself is as written (checked by hand).
+- Step 5 (preflight `--og2`): 9b001bfd, clean.
+- Contradiction 1: kind `cache` for plant-*; contradiction 2: the selftest harness lines went
+  with step 2, OG2-16 stays the only place new gate layers appear (resolved so for Phase 2, 2026-12-21).
 
 ## 1. FAMILIES (testvm/test2/t2lib/__init__.py:40)
 
@@ -26,11 +40,11 @@ with
     FAMILIES = ("gate", "stic", "holt", "guest", "img", "bs2", "og2")   # guest and img: reserved for later pieces; bs2: BackShot2 (docs/design/backshot2.md); og2: OtterGrind2's sidecar rows (docs/design/ottergrind2.md §6)
 
 Check after: `testvm/test2/t2 self-test` green; `testvm/og2/og2 self-test` green (test_og2_ledger's
-`test_t2_refuses_og2_until_phase2` then takes its other branch).
+`test_t2_takes_og2_after_phase2`; `test_hold_without_og2_family` keeps the hold tested).
 
 ## 2. og2's tests in t2's self-test (decision 4)
 
-`testvm/test2/t2:696`:
+`testvm/test2/t2` (UNIT_DIRS, :696 when written):
 
     UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "backshot2", "tests"),
                  os.path.join(CHECKOUT, "testvm", "og2", "tests"))
@@ -46,20 +60,28 @@ and in `testvm/test2/gate/layers.json`, gate `selftest`'s `harness`, after
 
 ## 3. Janitor rows (testvm/janitor-rules.tsv)
 
-Insert these seven lines (tab-separated, exactly as in `janitor-rules.og2.tsv` beside this file,
+Insert these eight lines (tab-separated, exactly as in `janitor-rules.og2.tsv` beside this file,
 which og2lib/janitor.py ROWS generates and test_og2_janitor checks) right after the line
 `{HOME}/backotter-work/tmp	infra	-	keep	-` (the top infra block), above every general rule
 (`{HOME}/backotter-work/*-wt` at :91 would otherwise take og2-wt as a 21-day leftover):
 
     /bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
     /bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
+    /bkoscratch/og2/host-check	record	days=14	archive-then-delete	results	*	host-check fault-guest's results and logs, one unit
     /bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
     /bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
     /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
     /bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
     {HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy
 
-Note: row 3 is kind `cache`, not §5.1's `leftover`: the janitor's own loader refuses
+Row 3 (`/bkoscratch/og2/host-check`) was added after Phase 2 (Phase 2's 0a4aea80 applied the
+other seven): `host-check fault-guest` (2a74dda4) leaves `fault-guest-STAMP.{json,exit,log}` flat in
+that dir on the host it ran on, and no row reached it. The janitor's units are dirs, so the dir is
+one unit, aged by its newest file: it stays while any result is under 14 days old (the controller's
+fault-guest.json names its log and preflight trusts that record for 7 days), then all of it is
+archived to Bigfoot's results set and deleted; the next check makes the dir again (mkdir -p).
+
+Note: row 4 is kind `cache`, not §5.1's `leftover`: the janitor's own loader refuses
 `leftover ... delete` ("delete is for rebuildable caches (kind cache) only", janitor
 load_rules). See "Contradictions" below.
 
@@ -68,8 +90,8 @@ load_rules). See "Contradictions" below.
 `janitor-fails.diff` beside this file (`patch -p1` from the repo root): `og2_verdict()` reads
 an og2 job dir's `verdict.json` (og2-host writes it): PASS, HARNESS, STOPPED release it after
 days=7; FAIL (a finding) holds it until the file is 14 days old (§5.1 "7 days; 14 if a
-finding"), then EXPIRED releases it. og2lib/janitor.py has the same rule; test_og2_janitor applies
-the diff to a scratch copy of the janitor and checks both agree.
+finding"), then EXPIRED releases it. og2lib/janitor.py has the same rule; test_og2_janitor checks
+the live janitor agrees and that the diff, reversed, still applies to it.
 
 ## 5. preflight `--og2` (testvm/ottergrind/preflight)
 
@@ -80,8 +102,8 @@ OtterGrind1's, synced to the farm and in use, so §18 holds its edit for Phase 2
 `preflight-og2.diff` beside this file (`patch -p1` from the repo root) adds `--og2`, which runs
 preflight-og2 and adds its lines; without `--og2` preflight runs exactly the checks it runs today.
 preflight is no Test2 digest input (layers.json names no testvm/ottergrind path), so the edit
-re-keys nothing.  test_og2_plants' test_phase2_preflight_diff applies it to a scratch copy.
-OG2-12 (`ottergrind2.js`, docs) calls `preflight --og2` once it is in.
+re-keys nothing.  test_og2_plants' test_phase2_preflight_og2 checks the live preflight (and
+that the diff, reversed, still applies).  OG2-12 (`ottergrind2.js`, docs) calls `preflight --og2`.
 
 ## Contradictions found while building OG2-2 (the spec is not edited)
 

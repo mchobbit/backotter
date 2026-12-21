@@ -1507,11 +1507,26 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
             ),
         ));
     }
-    let new_last = total - tail;
     let old_last = if gpt {
         u(table, "last_usable_lba").unwrap_or(old_size / sector - tail)
     } else {
         old_size / sector - 1
+    };
+    // A bigger GPT target keeps the source's tail past its last usable LBA
+    // (write-table's and the sfdisk script's rule, writetable::gpt_last_kept):
+    // FreeBSD's 4 KiB-aligned end, illumos' 16 KiB entry reserve.  A smaller
+    // one ends where its backup entries start, as before: a source whose
+    // table ends short of its own end says nothing about the target.
+    let new_last = if gpt && bigger {
+        super::writetable::gpt_last_kept(
+            old_size / sector,
+            u(table, "last_usable_lba"),
+            u(table, "backup_lba"),
+            total,
+            entry_sectors,
+        )
+    } else {
+        total - tail
     };
     let mut parts = Vec::new();
     for (i, p) in disk
@@ -4575,6 +4590,47 @@ mod tests {
             "{:?}",
             f.disks[0].notes
         );
+    }
+
+    /// A GPT whose tail past its last usable LBA is FreeBSD's 40 sectors,
+    /// not 33 (ghostbsd26-af1ea92d38c793c9, freebsd15-1401ca62724b2d49): a
+    /// bigger target keeps it (writetable::gpt_last_kept), so the last
+    /// usable LBA moves by the growth and the largest grows no further; a
+    /// smaller one ends at its backup entries, as before.
+    #[test]
+    fn a_bigger_gpt_keeps_the_sources_tail() {
+        let root = 20 * G;
+        let total = 2048 + root + 41;
+        let mut v = D::gpt(total)
+            .part(1, 2048, root, &ext4_on(root, 4 * GIB), "")
+            .mount("vda1", 20 * GIB, 16 * GIB)
+            .build();
+        let lu: Vec<String> = ["storage", "disks", "0", "partition_table", "last_usable_lba"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        set_path(&mut v, &lu, (total - 41).into()).unwrap();
+        let last = |out: &Value| {
+            at(out, &["storage", "disks", "0", "partition_table", "last_usable_lba"])
+        };
+        // 16 GiB less 4 sectors more: 40 sectors of tail leave 16 GiB less
+        // 3 sectors past the root, so it grows by 16 GiB less a MiB; with
+        // 33 it would have grown by 16 GiB, into the kept tail.
+        let grow = 16 * G - 4;
+        let (out, f) = fitted(&v, (total + grow) * 512, 100);
+        assert_eq!(f.disks[0].old_last, total - 41);
+        assert_eq!(f.disks[0].new_last, total - 41 + grow);
+        assert_eq!(last(&out), total - 41 + grow);
+        assert_eq!(geom(&out)[0], (1, 2048, root + 16 * G - 2048));
+        assert!(2048 + root + 16 * G - 2048 - 1 <= f.disks[0].new_last);
+        // The usual 33: as before, the backup entries' start.
+        let (total33, d) = one_root(4 * GIB);
+        let (out, f) = fitted(&d.build(), (total33 + grow) * 512, 100);
+        assert_eq!(f.disks[0].new_last, total33 + grow - 34);
+        assert_eq!(last(&out), total33 + grow - 34);
+        // Smaller: the backup entries' start, as before this rule.
+        let (_, f) = fitted(&v, (total - G) * 512, 100);
+        assert_eq!(f.disks[0].new_last, total - G - 34);
     }
 
     /// The fit of V onto a target of SIZE bytes as BY asks (`--fit`).

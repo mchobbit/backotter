@@ -601,6 +601,12 @@ class HoltCrossTier3(unittest.TestCase):
             self.assertIn(w, cc, "as omnios60's gcc 15 links")
         self.assertNotIn("gcc/14", cc)
         self.assertTrue(os.path.exists(os.path.join(tmp, "holt-cross-ld")), "Solaris ld's arguments, for lld")
+        # libgcc linked statically: -lgcc_s is gcc's libgcc_eh.a (holt:oi2610, 2026-12-21).
+        r = subprocess.run([os.path.join(tmp, "holt-cross-ld"), "-C", "-z", "ignore", "-lgcc_s", "-z", "record", "-lc"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["--eh-frame-hdr", "--dynamic-linker=/usr/lib/amd64/ld.so.1", "--as-needed",
+                                            "-l:libgcc_eh.a", "--no-as-needed", "-lc"])
 
 
 def jload_file(path):

@@ -98,6 +98,16 @@ class TestApply(unittest.TestCase):
         d = E.apply(f, [E.build(f, "renumber", {"disk": "vtbd0", "from": 3, "to": 4})])
         self.assertNotIn("vtbd0p3", json.dumps(d["storage"]))
         self.assertIn("/dev/vtbd0p4", json.dumps(d["storage"]["zfs"]))
+        # A GELI provider follows its partition (bs2a-20261221-1707's
+        # freebsd15-geli-7fa39886b34424a6): vtbd0p3.eli becomes vtbd0p16.eli.
+        g = corpus("freebsd15-geli")
+        d = E.apply(g, [E.build(g, "renumber", {"disk": "vtbd0", "from": 3, "to": 16})])
+        self.assertEqual(dumpx.part(dumpx.disk(d), 16)["geli"]["provider"], "vtbd0p16.eli")
+        z = json.dumps(d["storage"]["zfs"])
+        self.assertNotIn("vtbd0p3", z)
+        self.assertIn('"/dev/vtbd0p16.eli"', z)
+        self.assertEqual(E._rename_strings(["vtbd0p3.elix", "/dev/vtbd0p3.eli"], "vtbd0p3", "vtbd0p16"),
+                         ["vtbd0p3.elix", "/dev/vtbd0p16.eli"])
         # A word, not a prefix: vtbd0p1 in vtbd0p10 stays.
         self.assertEqual(E._rename_words("vtbd0p10 holds gptboot", "vtbd0p1", "vtbd0p6"), "vtbd0p10 holds gptboot")
 
@@ -107,18 +117,53 @@ class TestApply(unittest.TestCase):
         f = corpus("freebsd15")
         d = E.apply(f, [E.build(f, "resize", {"disk": "vtbd0", "partition": 2, "by_sectors": -891, "grow_fs": True})])
         self.assertEqual(d["storage"]["swaps"][0]["size_bytes"], 2147024896)
-        # Every FreeBSD source's own swaps are what the rule gives (ghostbsd26's
+        # NetBSD (bs2a-20261221-1707's alpinebsd-38ac6cbf8f54c829 and -1952d2a6e2cb3d70):
+        # swapctl -l's blocks, the wedge's whole size, not cut to pages.
+        a = corpus("alpinebsd")
+        for by, want in ((-868140, 1702995968), (-927, 2147009024)):
+            d = E.apply(a, [E.build(a, "resize", {"disk": "ld0", "partition": 2, "by_sectors": by, "grow_fs": True})])
+            self.assertEqual(d["storage"]["swaps"][0]["size_bytes"], want)
+        # Every BSD source's own swaps are what the rules give (ghostbsd26's
         # glabel'd one a page short of its partition): an untouched dump is unchanged.
+        seen = set()
         for name in sorted(os.listdir(CORPUS)):
             p = os.path.join(CORPUS, name, "src.json")
             if not os.path.exists(p):
                 continue
             src = dumpx.load(p)
-            if (src.get("os") or {}).get("family") != "freebsd":
+            fam = (src.get("os") or {}).get("family")
+            if fam not in ("freebsd", "netbsd", "openbsd", "dragonfly"):
                 continue
+            seen.add(fam)
             d = copy.deepcopy(src)
-            E.follow_freebsd_swaps(d)
+            E.follow_bsd_swaps(d)
             self.assertEqual(d["storage"].get("swaps"), src["storage"].get("swaps"), name)
+        self.assertEqual(seen, {"freebsd", "netbsd", "openbsd", "dragonfly"})
+
+    def test_openbsd_label_follows_a_bigger_target(self):
+        # replay-20261221-obsd's openbsd8-495b8c69e4020c85 (bko-holt 057b38a0): on a
+        # target 751828992 bytes bigger the restored label reads the disk's own total
+        # sectors and c, and cylinders = total / sectors/cylinder; nothing else moves.
+        o = corpus("openbsd8")
+        src = dumpx.disk(o)["disklabel"]
+        d = E.apply(o, [E.build(o, "target_size", {"disk": "sd0", "by_bytes": 751828992})])
+        got = dumpx.disk(d)["disklabel"]
+        changed = [(a, b) for a, b in zip(src.splitlines(), got.splitlines()) if a != b]
+        self.assertEqual(len(src.splitlines()), len(got.splitlines()))
+        self.assertEqual([b for _, b in changed], [
+            "cylinders: 2180", "total sectors: 35022848",
+            "  c:         35022848                0  unused                    "])
+        self.assertIn("boundend: 33554432", got)
+        self.assertEqual(json.dumps(E.apply(o, []), sort_keys=True), json.dumps(o, sort_keys=True))
+        # A smaller or equal target: the label as it was.
+        for by in (-1048576, 0):
+            d = E.apply(o, [{"op": "target_size", "disk": "sd0", "by_bytes": by}])
+            self.assertEqual(dumpx.disk(d)["disklabel"], src)
+        self.assertEqual(E.openbsd_label_grown(src, 0), src)
+        # Another family's target_size changes nothing in the dump.
+        f = corpus("freebsd15")
+        self.assertEqual(json.dumps(E.apply(f, [E.build(f, "target_size", {"disk": "vtbd0", "by_bytes": 512})]), sort_keys=True),
+                         json.dumps(f, sort_keys=True))
 
     def test_gap_and_swap_order(self):
         e = E.build(ALPINE, "resize", {"disk": "vda", "partition": 3, "by_sectors": -4096})
@@ -302,6 +347,18 @@ class TestApply(unittest.TestCase):
         at = f"storage.disks.{i}.partitions.{j}."
         self.assertEqual(want[at + "content.hidden_sectors"], want[at + "start_lba"])
         self.assertLess(want[at + "start_lba"], esp["start_lba"])
+
+    def test_moved_fat_with_no_hidden_sectors_keeps_0(self):
+        # FreeBSD's newfs_msdos writes 0 on a GPT partition, and load makes it
+        # so where the ESP now starts (bs2a-20261221-1707's
+        # freebsd15-geli-ufs-75f784a174e02564: 2161 expected, 0 restored).
+        for src in ("freebsd15-geli-ufs", "freebsd15-geli"):
+            d = corpus(src)
+            e = E.build(d, "gap_before", {"disk": "vtbd0", "partition": 1, "sectors": 113})
+            self.assertNotIn("sets", e)
+            esp = dumpx.part(dumpx.disk(E.apply(d, [e])), 1)
+            self.assertEqual(esp["content"]["hidden_sectors"], 0)
+            self.assertEqual(esp["start_lba"], dumpx.part(dumpx.disk(d), 1)["start_lba"] + 113)
 
 
 class TestModels(unittest.TestCase):
@@ -1053,6 +1110,35 @@ class TestJudgeExpect(unittest.TestCase):
             dump(src, a)
             dump(dst, b)
             return self.judge("--expect", "--nvram-kept", *flags, a, b)
+
+    def test_nvram_kept_on_freebsds_efibootmgr_text(self):
+        # bs2a-20261221-1707's freebsd15-geli-f51e8d6e9d60aeb2 and freebsd15-geli-ufs-f4caff3570481537
+        # (tier 2): OVMF's own entry for the disk, behind a root port (--disk-ports).
+        src = corpus("freebsd15-geli")
+        dst = copy.deepcopy(src)
+        t = dst["boot"]["efibootmgr"]
+        self.assertIn("+Boot0001* UEFI Misc Device PciRoot(0x0)/Pci(0x3,0x0)\n", t)
+        t = t.replace("PciRoot(0x0)/Pci(0x3,0x0)\n", "PciRoot(0x0)/Pci(0x3,0x0)/Pci(0x0,0x0)\n")
+        t = t.replace("BootOrder  : 0000, 0001", "BootOrder  : 0001, 0000").replace("BootCurrent: 0001", "BootCurrent: 0000")
+        dst["boot"]["efibootmgr"] = t
+        self.assertEqual(self.judge_dumps(src, dst, "--disk-ports", "--no-nvram").returncode, 0)
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.json"), os.path.join(d, "b.json")
+            dump(src, a)
+            dump(dst, b)
+            r = self.judge("--expect", "--disk-ports", "--no-nvram", a, b)   # without --nvram-kept it counts
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("DIFF boot.efibootmgr", r.stdout)
+        # An entry on the machine's disks counts, as a set: without its number or the +.
+        hd = " Boot0007* FreeBSD HD(1,GPT,bc000000-0000-4000-8000-000000000002,0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n" \
+             "                      vtbd0p1:/efi/freebsd/loader.efi (null)\n"
+        src["boot"]["efibootmgr"] = src["boot"]["efibootmgr"].replace(" Boot0000*", hd + " Boot0000*")
+        dst["boot"]["efibootmgr"] = t.replace(" Boot0006*", hd.replace(" Boot0007*", "+Boot0009*") + " Boot0006*")
+        self.assertEqual(self.judge_dumps(src, dst, "--disk-ports", "--no-nvram").returncode, 0)
+        dst["boot"]["efibootmgr"] = t
+        r = self.judge_dumps(src, dst, "--disk-ports", "--no-nvram")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("DIFF boot.efibootmgr", r.stdout)
 
     def test_disk_ports_move_by_path_links(self):
         # bs2a-20261124-1738: fedora44-uefi (cage) and aerynos (czerny), dumped on pcie.0 slot 3

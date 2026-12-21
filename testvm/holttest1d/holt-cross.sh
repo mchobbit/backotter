@@ -362,7 +362,8 @@ case $PLATFORM in
     netbsd) cc_extra=-Wl,--dynamic-linker=/usr/libexec/ld.elf_so ;;
     # gcc is in /opt/gcc-15, which clang's search for one (/usr/gcc/N) doesn't look in.
     # gcc's runtime (libgcc_s, libssp) is /usr/gcc/15/lib/amd64, which the VM build's gcc
-    # names with -L and -R (omnios60's ooce/developer/rust brings developer/gcc15).
+    # names with -L and -R (omnios60's ooce/developer/rust brings developer/gcc15).  libgcc
+    # itself is linked statically (the ld wrapper below), as the VM build's is.
     illumos) g=$(ls -d "$sysroot"/opt/gcc-15/lib/gcc/x86_64-pc-solaris2.11/* | head -n 1)
         cc_extra="--gcc-install-dir=$g -L$sysroot/usr/gcc/15/lib/amd64 -Wl,-rpath,/usr/gcc/15/lib/amd64" ;;
 esac
@@ -400,7 +401,12 @@ LDW
     chmod 755 "$ld"
 elif [[ $PLATFORM == illumos ]]; then
     # clang's Solaris driver speaks Solaris ld (-C, -z ignore and record, the
-    # interpreter left to ld's default): lld gets those in its own words.
+    # interpreter left to ld's default): lld gets those in its own words.  -lgcc_s
+    # (std's unwind crate names it, and clang's libgcc) becomes gcc's libgcc_eh.a: libgcc
+    # linked statically, as build-holt.sh's VM build links it (-lgcc_eh), so that
+    # bko-holt needs no gcc runtime: OpenIndiana 2026.10 has gcc 10's and 14's alone, and no
+    # /usr/lib/amd64/libgcc_s.so.1 (holt:oi2610 FAILed "libgcc_s.so.1: open failed",
+    # t2h-20261221T1524-1430).
     ld=$TMPDIR/holt-cross-ld
     cat >"$ld" <<LDW
 #!/usr/bin/env bash
@@ -413,7 +419,7 @@ for x in "\$@"; do
         case \$x in ignore) a+=(--as-needed) ;; record) a+=(--no-as-needed) ;; *) a+=(-z "\$x") ;; esac
         continue
     fi
-    case \$x in -C) ;; -z) z=1 ;; *) a+=("\$x") ;; esac
+    case \$x in -C) ;; -z) z=1 ;; -lgcc_s) a+=(-l:libgcc_eh.a) ;; *) a+=("\$x") ;; esac
 done
 exec $lld --eh-frame-hdr --dynamic-linker=/usr/lib/amd64/ld.so.1 "\${a[@]}"
 LDW
@@ -489,6 +495,11 @@ cp "$b" "$OUT/bko-holt.part"
 # code segment is marked so here, once it is known to hold code alone (holt_e2.py xonly).
 if [[ $PLATFORM == openbsd ]] && ! python3 -I "$HERE/holt_e2.py" xonly "$OUT/bko-holt.part" >>"$LOGS/build.log"; then
     rm -f "$OUT/bko-holt.part"; tail -n 1 "$LOGS/build.log" >&2; exit 1
+fi
+# illumos: no gcc runtime needed (the ld wrapper's libgcc_eh.a, above).
+if [[ $PLATFORM == illumos ]] && ! python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import holt_e2
+sys.exit("libgcc_s" in " ".join(holt_e2.shape(sys.argv[2]).get("needed") or ()))' "$HERE" "$OUT/bko-holt.part"; then
+    rm -f "$OUT/bko-holt.part"; die "the illumos bko-holt still needs libgcc_s (DT_NEEDED): libgcc wasn't linked statically"
 fi
 chmod 755 "$OUT/bko-holt.part"
 mv "$OUT/bko-holt.part" "$OUT/bko-holt"

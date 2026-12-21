@@ -1218,7 +1218,7 @@ fn fit_disk(v: &Value, bytes: u64, pct: u64) -> (Value, bko_holt::load::layout::
 /// load's partition stage would run, and reads it back with sfdisk.
 fn apply_table(dir: &TempDir, d: &bko_holt::load::layout::Disk) -> PathBuf {
     let img = image_bytes(dir, "disk", d.size_bytes);
-    let script = bko_holt::load::commands::sfdisk_script(d, "bkofit", false)
+    let script = bko_holt::load::commands::sfdisk_script(d, "bkofit", Some(d.size_bytes))
         .unwrap()
         .replace("/dev/bkofit", s(&img));
     run_stdin(

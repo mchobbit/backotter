@@ -489,7 +489,8 @@ tier 2; tier 0 the plan and its invariants).  Haiku and Redox stay PLANNED.
 Built on the Mac with no farm, host or testbed: unit tests, the self-tests,
 tier 0's plan run locally (the bs2_plan test binary built on the Mac) and
 a dry run of `BackShot2All plan` with the hosts stood in.  **All of it
-waits for Bigfoot's farm proofs** (below).
+waits for Bigfoot's farm proofs** (below); A4's BSD proofs PASS on
+2026-12-21 ("A4's tiers 1 and 2, built").
 
 - **A3, Linux.**  The ZFS, md and multi-disk Linux sources are built (16:
   cachyos-zfs, chimera-zfs, debian13-stack, debian13-zfs, fedora44-raid,
@@ -718,7 +719,9 @@ farm proof** (below): no illumos case has run on a host.
 
 **Its farm proof** (Bigfoot, under its claim, from `BS2_WT=bs2all-wt`,
 after step 1 of "Farm proofs Bigfoot runs first"; holt-bin's and bko-bin's illumos builds current on
-every host):
+every host, bko-holt's with libgcc linked statically, d9ffa22c: the cross
+build on the omnios60 sysroot needed gcc 15's `libgcc_s`, which oi2610
+lacks; built, not yet retested in the farm):
 1. `bs2 BackShot2 omnios60 omnios60-mirror oi2610 oi2610-bios 2 --tier2 1`
    (2 tier 1 cases each and oi2610's tier 2 case); every FAIL gets a fixer.
 2. `bs2 BackShot2 oi2610 omnios60-mirror 5 --tier2 2`, for the
@@ -729,8 +732,8 @@ every host):
 
 Built on the Mac on branch `claude/bs2-bsd-20b10b` with no farm, host or
 testbed: unit tests, tier 0's plan run locally and a dry run of ht1-bsd.sh's
-case mode with the VMs and hosts stood in.  **It waits for Bigfoot's farm
-proofs** (below).
+case mode with the VMs and hosts stood in.  **Bigfoot's farm proofs PASS
+(2026-12-21, below)**: 10 of 10, 9 of 9 and 76 of 76 cases.
 
 - **The case mode.**  ht1-bsd.sh takes `HT_VARIANT=bs2` (a plain run, GV
   the case's name) in `# t2-only: bs2` blocks, which no Test2 cell's text
@@ -765,8 +768,8 @@ proofs** (below).
 - **Content** (`bs2lib/bsd.py`): recipes `ufs-1` (FreeBSD's family) and
   `ffs-1` (NetBSD's, AlpineBSD's, OpenBSD's) on a UFS or FFS `/srv`:
   `content.plan()`'s entries (dirs, files with holes, hard links, symlinks
-  up to 1,020 bytes, FIFOs, raw byte names) with no deep tree, xattrs,
-  flags or device nodes, made by POSIX sh with `printf %b` and `dd`
+  up to 1,018 bytes since 08e15f13, FIFOs, raw byte names) with no deep
+  tree, xattrs, flags or device nodes, made by POSIX sh with `printf %b` and `dd`
   (`plant_script()`, `change_script()`, run here under sh and compared with
   `content.plan()` and `content.change()`).  ZFS and HAMMER2 sources draw
   no content; their `--snapshot` cases back the same tree up N times.  The
@@ -794,13 +797,28 @@ proofs** (below).
   corpus dump), `sources.platform()` (the family's name, ht1-bsd.sh's PLAT),
   bs2-host `holt_for()` (no HT_HOLT: ht1-bsd.sh picks HT_HOLT_BIN's or
   holt-bin's PLAT/bko-holt) and `bins(SOURCE)` (the ledger keyed to
-  PLAT/bko-holt and PLAT/rustic-bko), `secs()` at 1.0 of HoltTest1's wall.
+  PLAT/bko-holt and PLAT/rustic-bko), `secs()` at 1.0 of HoltTest1's wall
+  (measured since 2026-12-21: `sources.MEASURED`).
   The BSDs add bs2-host `bsd-scripts` and tier 0's slot 1 key file.
-- **Unproven without a farm run:** everything at tiers 1 and 2: the plant
-  scripts under the BSDs' own sh, `printf` and `dd`, the read-write mount
-  scripts, rustic-bko's snapshots and the pick, load with the drifted layouts
-  and the case options, tier 2's two boots on one NVRAM, judge.py `--expect`
-  on BSD dumps, and the time estimates.
+- **What the dry run couldn't show, the farm proofs did** (2026-12-21): the
+  plant scripts under FreeBSD's sh (`ufs-1` on ghostbsd26, hardenedbsd15,
+  freebsd15-geli-ufs), NetBSD's (`ffs-1` on netbsd11, alpinebsd) and
+  OpenBSD's (openbsd8), mtree agreeing (long symlinks since 08e15f13); the
+  read-write mount scripts, `geli attach` included (freebsd15-geli-ufs's
+  content cases), and the read-only mount before each backup;
+  `--snapshot` on 11 of the 14 (ZFS and HAMMER2 too): rustic-bko's 2 or 3
+  snapshots, load given the pick by ID (`@0`, `@1`); freebsd15-geli-ufs's
+  load given `--key-file vtbd0p3:1=` from `console-passphrase-slot1` (and
+  refusing without it); tier 2's 9 cases (alpinebsd 3, freebsd15-geli 3,
+  -geli-ufs 3), two boots on one kept `vars.fd`, judge.py `--nvram-kept
+  --disk-ports`, alpinebsd's ESP found by type; DragonFly's HAMMER2 rescuer
+  prep on bigger targets (3 cases, up to 1.6 GB more); judge.py `--expect`
+  on BSD dumps; the seconds.  freebsd15-mirror's uneven targets and OpenBSD's
+  bigger target were not drawn by the proofs' own cases; two tier 0 draws
+  were run by hand on 2026-12-21: freebsd15-mirror-2f7888be0a957157 (disks
+  of 16 and 17 GiB) PASSed, and openbsd8-495b8c69e4020c85 (+751,828,992
+  bytes) FAILed at load partition (bko-holt 057b38a0 fixes it), then at the
+  dump (96a04170: the expected label follows the target) and PASSed.
 
 **Farm proofs Bigfoot runs** (as above: its branch head with `origin/main`
 and this branch merged in, under its farm claim, from `BS2_WT=bs2all-wt`,
@@ -814,6 +832,40 @@ and dragonfly6 held on the hosts that run them):
    freebsd15-geli freebsd15-geli-bios freebsd15-geli-ufs ghostbsd26
    ghostbsd26-zfs hardenedbsd15 hardenedbsd15-zfs alpinebsd netbsd11
    openbsd8 dragonfly6 5 --sweep 200 --tier2 2`; every FAIL gets a fixer.
+
+**Farm proofs, run (Bigfoot, 2026-12-21; bs2a-20261221-1312 to -1829):**
+1. 10 of 10 PASS (bs2a-20261221-1312, its FAILs rerun in -1350; the last two
+   passed in -1829, which drew them again).
+2. 9 of 9 PASS (bs2a-20261221-1707, its FAILs rerun in -1816).
+3. 76 of 76 PASS (bs2a-20261221-1829): 69 the first time; 6 ZFS
+   `--snapshot` cases' HARNESS (the source's read-only mount) and netbsd11's
+   FAIL (load partition) passed when replayed by hand.
+- **Harness fixes:** 68f50399 (its judge.py part reverted by 5f696971),
+  08e15f13 (`mtree -c` cuts a link at 1,018 bytes), 7296a77c, af732a4a
+  (freebsd's golden rewritten; `--nvram-kept` on efibootmgr's text),
+  2e6f15fa (each pool's export retried between a `--snapshot` case's
+  backups), cbd81eb5 (`HT_HOLT_BIN` forwarded), 96a04170 (an OpenBSD label
+  follows a bigger target).  **bko-holt:** 64b473f7 (a bigger GPT target
+  keeps the source's tail; the user approved it), 91fbd721 (NetBSD's
+  partition record names the kernel's size; no restore output changes),
+  057b38a0 (OpenBSD's label gets the target's own `c` and total sectors on a
+  bigger target, which always failed before with EBUSY; a restore that
+  worked is written as before; reviewed; the user approved it, 2026-12-21).
+- **Seconds a case** (`sources.MEASURED`, the PASS cases' mean `wall_s`,
+  contended): tier 1 freebsd14 294, freebsd15 261, -mirror 262, -geli 324,
+  -geli-bios 311, -geli-ufs 338, ghostbsd26 283, -zfs 269, hardenedbsd15
+  318, -zfs 330, alpinebsd 225, netbsd11 258, openbsd8 272, dragonfly6 919;
+  tier 2 alpinebsd 252, freebsd15-geli 330, -geli-ufs 328.
+- **Limits:** proof 1's dragonfly6 and first-pass cases ran the promoted
+  bko-holt of 23441311; proofs 2 and 3 and the reruns ran builds passed by
+  `HT_HOLT_BIN` (90641d8a; netbsd11's replay 1c163648; openbsd8's
+  ded92e6e): the promoted holt-bin was not replaced.  The replays by hand
+  wrote no ledger rows.  The illumos build of 90641d8a needed gcc 15's
+  `libgcc_s` (not on OpenIndiana; fixed by d9ffa22c, not run in the farm).
+- **Open:** the BSDs' `newfs_msdos` is never given the source's hidden
+  sectors (untested: no corpus source records one); NetBSD's scan reads a
+  bigger target at the source's label size (no `--fit` there); fit.rs's
+  `check_sound` still asserts the old tail formula.
 
 ### Redox's tier 1, built (2026-12-20)
 

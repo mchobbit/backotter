@@ -271,33 +271,32 @@ class Preflight(PlantCase):
         rc, r = self.run_pf(d)
         self.assertEqual(r["og2:wt"]["status"], "FAIL")
 
-    def test_phase2_preflight_diff(self):
-        """phase2/preflight-og2.diff applies to testvm/ottergrind/preflight, adds --og2 only, and its
-        check_og2 takes preflight-og2's lines (preflight itself is not run: it asks the hosts)."""
-        d = os.path.join(self.tmp, "pf")
-        os.makedirs(os.path.join(d, "testvm", "ottergrind"))
-        orig = os.path.join(og2test.TESTVM, "ottergrind", "preflight")
-        shutil.copy2(orig, os.path.join(d, "testvm", "ottergrind", "preflight"))
-        with open(os.path.join(og2test.OG2_DIR, "phase2", "preflight-og2.diff"), "rb") as f:
-            r = subprocess.run(["patch", "-p1", "-s", "--forward", "-d", d], stdin=f, capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    def test_phase2_preflight_og2(self):
+        """Phase 2 applied phase2/preflight-og2.diff: testvm/ottergrind/preflight has --og2, runs the
+        same eight checks without it, and its check_og2 takes preflight-og2's lines (preflight itself
+        is not run: it asks the hosts)."""
+        import argparse
         import importlib.machinery
         import importlib.util
-        import argparse
-        loader = importlib.machinery.SourceFileLoader("pf_og2", os.path.join(d, "testvm", "ottergrind", "preflight"))
+        live = os.path.join(og2test.TESTVM, "ottergrind", "preflight")
+        loader = importlib.machinery.SourceFileLoader("pf_og2", live)
         m = importlib.util.module_from_spec(importlib.util.spec_from_loader("pf_og2", loader))
         loader.exec_module(m)
         m.REPO = og2test.REPO
         m.check_og2(argparse.Namespace())
         self.assertIn("og2:leaks", [x["check"] for x in m.results])
-        with open(orig) as f:
-            before = f.read()
-        with open(os.path.join(d, "testvm", "ottergrind", "preflight")) as f:
-            after = f.read()
-        self.assertIn("check_git, check_tracked, check_tools, check_work, check_forks, check_notify, check_hosts, "
-                      "check_claim", before)
+        with open(live) as f:
+            text = f.read()
         self.assertIn("checks = [check_git, check_tracked, check_tools, check_work, check_forks, check_notify, "
-                      "check_hosts, check_claim]\n    if a.og2:\n        checks.append(check_og2)", after)
+                      "check_hosts, check_claim]\n    if a.og2:\n        checks.append(check_og2)", text)
+        self.assertIn('ap.add_argument("--og2", action="store_true"', text)
+        # what Phase 2 applied is the reviewed diff: reversed, it still applies
+        d = os.path.join(self.tmp, "pf")
+        os.makedirs(os.path.join(d, "testvm", "ottergrind"))
+        shutil.copy2(live, os.path.join(d, "testvm", "ottergrind", "preflight"))
+        with open(os.path.join(og2test.OG2_DIR, "phase2", "preflight-og2.diff"), "rb") as f:
+            r = subprocess.run(["patch", "-p1", "-R", "--dry-run", "-d", d], stdin=f, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_og2_preflight_word(self):
         rc, _, _ = og2test.run_cli(["preflight", "--checkout", self.checkout(), "--hosts", "chopin"])

@@ -1,0 +1,12 @@
+{
+ "name": "fail-010-netbsd-bigger-target-record",
+ "source": "netbsd11@gen:a2f5a13b7b31e1c9259332abf171646f7d734a14151c8405d8eef46d7633688a",
+ "seed": 100004,
+ "generator": "13",
+ "edits": [
+   {"by_bytes": 456065536, "disk": "ld0", "op": "target_size"}],
+ "target": {"ld0": {"size_bytes": 17635934720}},
+ "load_options": [],
+ "failed": {"check": "load partition", "excerpt": ["FAIL load partition: exit 1, want 0: bko-holt load: partition ran, but the disks don't show it done: not done (/dev/ld1: the source's table, but no record that load wrote it, and --erase wipes it)", "NetBSD's scan sizes a disk by its disklabel's total sectors (other/load.rs labelled_size); the partition stage writes the source's disklabel as it was (total sectors 33554432 on the 34445185-sector target), so the target read back after the stage had the source's size, not the size=17635934720 its partition record was written with (target.rs record_text), and load_wrote missed"], "tier": 1},
+ "from": "netbsd11-a19cf419eb0b1d37 (tier 1, chopin, bs2a-20261221-1829, proof 3; reproduced by hand in a throwaway netbsd11 VM with a blank 17635934720-byte second disk); shrunk by hand: its --snapshot @0 and 2 snapshots left out (any bigger NetBSD target fails the same way)",
+ "finding": "bko-holt"}

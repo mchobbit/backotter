@@ -268,8 +268,8 @@ const setup = await runCmd('setup', setupLines.join(' && '))
 if (!setup || setup.exit_code !== 0) return { stopped: 'setup', setup, deadlines }
 
 if (PRE) {
-  // preflight --og2 runs OG2-3's testvm/og2/preflight-og2 (Phase 2 applies testvm/og2/phase2/preflight-og2.diff);
-  // until then the two run side by side.
+  // preflight --og2 runs OG2-3's testvm/og2/preflight-og2 (Phase 2 applied testvm/og2/phase2/preflight-og2.diff);
+  // a checkout from before Phase 2 runs the two side by side.
   const base = `${OG}/preflight --owner ${OWNER} --branch ${BRANCH} --hosts ${HOSTS} --no-forks${ROUND ? ' --round ' + ROUND : ''}${PRE_ARGS ? ' ' + PRE_ARGS : ''}`
   const pf = await runCmd('preflight', `cd ${REPO} && if grep -q -- '--og2' ${OG}/preflight; then ${base} --og2 && ${OG2_ENV} ${REPO}/testvm/og2/preflight-og2 --hosts ${GRIND_HOSTS}; else ${base} && ${OG2_ENV} ${REPO}/testvm/og2/preflight-og2 --hosts ${GRIND_HOSTS}; fi`, 'Guard', 300000)
   if (!pf || pf.exit_code !== 0) {

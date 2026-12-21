@@ -12,11 +12,14 @@ system for BackShot1. bs1-adopt adds family S's unlock afterwards.
 unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_lubuntu_bootstrap.py`.
 
-**Status: the QEMU rehearsal passed on 2026-12-11 (all four boots, below).
-The farm guest lubuntu2604 was built on 2026-12-13 (`testvm/make-lubuntu.sh`,
+**Status: the QEMU rehearsal passed on 2026-12-11 (all four boots, below),
+and again on 2026-12-21 on Chopin after the merge of origin/main (rehearsal
+2: 54 ok, 0 FAIL; logs in `chopin:/bkoscratch/lubuntu-wt/reh2-logs`). The
+farm guest lubuntu2604 was built on 2026-12-13 (`testvm/make-lubuntu.sh`,
 below), and HoltTest1 lub1 passed on Chopin, with fsmeta differences from
-the boot stage only; the user approved that result on 2026-12-13. No real run on
-the A100 has happened yet.**
+the boot stage only; the user approved that result on 2026-12-13.
+BackShot1 on the a100 passed on 2026-12-21, all three halves (install, R
+and B; "Real run on the a100", below).**
 
 The script follows `kubuntu-bootstrap.sh` (docs/design/kubuntu.md) and keeps
 its disk-serial checks, its KEYS_DIR contract and its BackShot1 additions.
@@ -182,11 +185,14 @@ bs1-luks detects family S, and it needs no change.
   `/boot/initrd.img-$(uname -r)`, so the family is S.
 - **Command line:** it has only `rd.luks.uuid=`, which doesn't override
   crypttab, so bs1-adopt does not fall back to attended.
-- **crypttab after adopt:** the line becomes
-  `luks-<UUID>	UUID=<UUID>	/backshot1/keys/disk-passphrase:LABEL=mybig512	keyfile-timeout=30s`
-  (tab-separated). The installer's file is kept for `--luks-off`.
+- **crypttab after adopt:** on the a100 the line becomes
+  `luks-<UUID>	UUID=<UUID>	/backshot1/keys/disk-passphrase:LABEL=bs1-a100	keyfile-timeout=30s`
+  (tab-separated; the label is the testbed's drive, a100.conf's
+  BACKUP_LABEL). The installer's file is kept for `--luks-off`.
 - **dracut drop-in:** `/etc/dracut.conf.d/90-backshot1.conf` adds the USB
-  drivers and `filesystems+=" xfs "`. Calamares's install_items line is
+  drivers and `filesystems+=" FS "`, FS being the drive's own file system:
+  ext4 on the a100's bs1-a100, xfs only in the rehearsal, whose fake
+  mybig512 is XFS. Calamares's install_items line is
   already in `calamares-luks.conf`, so the crypttab goes into the image even
   if dracut were not host-only.
 - **Remake:** `lk_remake` runs `dracut --force --kver K`, which writes
@@ -222,7 +228,8 @@ rehearsal, or run the rehearsal there. There are four boots:
    - the user tester, and no passphrase leaks
 
    Then bs1-adopt runs twice. The first run must give the family S record,
-   the crypttab line above, the drop-in with xfs, and a remade initrd whose
+   the crypttab line above (with the fake drive's `LABEL=mybig512`), the
+   drop-in with xfs (that drive's file system), and a remade initrd whose
    crypttab has the key spec. The second run must change nothing.
 3. **lubuntu-drive.** Nothing typed. `bs1-verify --unlock` must say
    `UNLOCK=drive`.
@@ -255,6 +262,13 @@ The postinst open point: the install log shows a single `grub-install`
 (`Installing for x86_64-efi platform. Installation finished. No error
 reported.`), just after shim-signed's setup. The debconf answer
 `grub-efi/install_devices` names the NVMe ESP.
+
+### Rehearsal 2, 2026-12-21: PASS
+
+Run again on Chopin before the a100 run, from the `-wt` copy of os/lubuntu
+after its merge of origin/main: all four boots passed, 54 checks ok and 0
+FAIL. The logs are in `chopin:/bkoscratch/lubuntu-wt/reh2-logs`. The drive
+was still the fake XFS mybig512.
 
 ## The farm guest (lubuntu2604)
 
@@ -484,11 +498,80 @@ nothing):
   and `testvm/test2/holds.json` until its corpus dump is added
   (`holt/tests/corpus/README.md`).
 
-## Real run (the A100): not run yet
+## Real run on the a100: PASS (2026-12-21)
 
-Put `lubuntu-bootstrap.sh` and the ISO in `backshot1/lubuntu/` on mybig512,
-beside the existing `keys/` (with `disk-passphrase`). Boot the A100 from the
-rescue system (one BackOtter disk plugged in) and run, as root:
+BackShot1 on the a100 (internal disk serial S7XMNF0Y787118, the user's OK
+to erase it for this run; its drive is `bs1-a100`, ext4), Secure Boot off,
+driven from Bigfoot. Every step was `backshot1/backshot1 --on a100 WORD`,
+run from `~/git/backotter-os-lubuntu/testvm/realworld` with
+`TMPDIR=~/backotter-work/lubuntu-a100/tmp`. Run records:
+`~/backotter-work/backshot1-runs/S7XMNF0Y787118/` on Bigfoot.
+
+- **Tools** (`~/backotter-work/lubuntu-a100/tools`): bko-holt 0.2.6,
+  built on Chopin from os/lubuntu 0d99c405 (`build-holt.sh linux` with
+  `HOLT_SRC`, `HOLT_OUT=/bkoscratch/lubuntu-wt/holt-bin` and `HOLT_LOGS`,
+  TMPDIR in `/mnt/bko-ram` under `cmp-run.sh --reserve 3 4`, `~/.cargo/bin`
+  on PATH), sha256 `92dd76e9f2ffe31ea626e6aa2a023000fc4dd7cf3abbdcd1c28294f7d42dda6a`;
+  rustic-bko 0.12.0+backotter.8, the promoted bko-bin (sha256 7098bc27ea65…).
+
+### Half I: install, first boot, adopt
+
+1. `where`: the a100 was on the restored openKylin LUKS install.
+   `to-stick`: BootNext to the BKO rescue entry; the rescue system came up
+   at 192.168.68.65. The drive's `keys/disk-passphrase` was checked by hash
+   against the fixed BackShot passphrase: it matched.
+2. `stage --rescue TOOLS`, then:
+
+   ```
+   backshot1 --on a100 bootstrap bs-lubuntu lubuntu-bootstrap.sh \
+       --erase-serial S7XMNF0Y787118 \
+       --input czerny:/bkoscratch/rebuild-inputs/lubuntu2604/lubuntu-26.04.1-desktop-amd64.iso \
+       --ok BKO-LUBUNTU-INSTALL-OK --limit 90 -- \
+       '{SERIAL}' '{INPUT:lubuntu-26.04.1-desktop-amd64.iso}' '{KEYS}' '{HOST}'
+   ```
+
+   It ended with `BKO-LUBUNTU-INSTALL-OK`. The script itself ran from
+   09:59:40 to 10:17:31 UTC, about 18 min on the stick with the ISO's
+   check. The result: the LUKS2 root `luks-e3a52dd8-506b-4bb6-a5cf-2a25cbd0a631`
+   (465G), /boot 3.9G ext4, the ESP 300M.
+3. `reboot` (it deleted the one-shot BKO rescue entry), then
+   `BS1_ATTENDED=yes wait-host`: up in under 2 min, the user typing the
+   passphrase at the a100's screen. BootCurrent was 0033, the installer's
+   `ubuntu` entry (shim).
+4. `stage TOOLS`, `adopt`: family S, as above. It wrote
+   `/etc/dracut.conf.d/90-backshot1.conf` (ext4, the drive's file system)
+   and dracut remade `/boot/initrd.img-7.0.0-30-generic`.
+5. `restart` with nothing typed, `unlock`: `UNLOCK=drive`. `preflight`:
+   PREFLIGHT OK.
+
+### Half R: backup, erase, restore
+
+`hold on`, `preflight`, `phase1 --detach`: RUN=ubuntu-26.04-20261221-143613,
+PHASE 1 OK in about 3 min, the repository on Bigfoot's REST store. Then
+`cycle ubuntu-26.04-20261221-143613 1 --erase-serial S7XMNF0Y787118 --hold`:
+round 1 PASS in 6 min. Verify compared 288,575 files: missing 18, added
+23, changed 348, xattrs 1, unexpected 0 in each; RESULT: PASS. `entries`:
+50, unchanged by the round. `xcheck ubuntu-26.04-20261221-143613 --half R
+luks-uuid`: PASS (one LUKS2 device, e3a52dd8…, its UUID kept).
+
+### Half B: backup, restore with load's wipes
+
+`drive-info`, `preflight`, `phase1 --detach`: RUN=ubuntu-26.04-20261221-144627.
+`cycle ubuntu-26.04-20261221-144627 1 --erase-serial S7XMNF0Y787118 --hold
+--load-wipes` (the script's release and wipe skipped; `bko-holt load
+--erase` does them): the round passed in 6 min. Verify compared 288,580
+files: missing 18, added 20, changed 351, xattrs 1, unexpected 0; RESULT:
+PASS. `entries`: 50. `xcheck ubuntu-26.04-20261221-144627 --half B
+luks-uuid`: PASS.
+
+### After the run
+
+The a100 is left on the B-restored Lubuntu install: adopted,
+`UNLOCK=drive`, hold on. The firmware has 50 boot entries, most of them
+from earlier testbed installs; this run left the count unchanged.
+
+The by-hand form of the install, from a rescue system with the a100's
+drive (`bs1-a100`) plugged in, is the same script with the drive's paths:
 
 ```
 mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
@@ -497,14 +580,9 @@ bash /mnt/bs1-backup/backshot1/lubuntu/lubuntu-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/keys a100
 ```
 
-It ends with `BKO-LUBUNTU-INSTALL-OK`. The first boot asks for the
-passphrase on the screen. Then:
-
-1. Run `backshot1 stage` and BackShot1's adopt step. It is family S: the
-   key comes from the drive through crypttab.
-2. Reboot once with the drive plugged in and nothing typed.
-3. Run the cycle, as for the other Ubuntu-family runs
-   (testvm/realworld/backshot1/README.md).
+with the script and the ISO put in `backshot1/lubuntu/` on that drive,
+beside its `keys/`. `backshot1 bootstrap` above does the same from the
+controller.
 
 ## Open points
 

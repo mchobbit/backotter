@@ -1716,8 +1716,7 @@
     "R",
     "B"
    ],
-   "first_boot_typed": true,
-   "waiting": "its OS branch os/lubuntu isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "first_boot_typed": true
   },
   {
    "id": "bs-mocaccino",

@@ -283,7 +283,7 @@ testbed has sets it aside with `waiting`:
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 10 wait: lubuntu, mocaccino, openmandriva,
+- 9 wait: mocaccino, openmandriva,
   parrot, q4os, sparky and xubuntu have their support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and

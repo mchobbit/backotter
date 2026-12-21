@@ -338,6 +338,38 @@ The live session `swapon`s p4 (`:347-353`); the script leaves that out.
 - nobara-updater's recovery (`update_recovery.py:1-4`, `:25`, `:31-115`,
   `:339`) supports "Btrfs or ext4/XFS on LVM". On btrfs it makes recovery
   snapshots at the top level, `.nobara-updater/<job>/root`, outside `@`.
+  What lives there, from the ISO's `nobara_updater` package (read
+  2026-12-21; the squashfs read in place in the ISO on Chopin, nothing
+  kept):
+  - `create_recovery` (`update_recovery.py:578-637`) takes a job ID of 32
+    lowercase hex digits (`:585`), mounts the top level (`subvolid=5`) at
+    `/run/nobara-updater-btrfs` (`:609-611`) and makes
+    `.nobara-updater/<job>/` (a plain directory, mode 700, `:614-615`)
+    holding two files, `owner.json` and `origin.json` (`:616-620`), and two
+    subvolumes: `saved`, a read-only snapshot of the running root
+    (`:621`, `:625`), and `root`, a writable snapshot of `saved` (`:622`,
+    `:626`). In `root` it rewrites `etc/fstab` to `subvol=` that path and
+    writes the marker `etc/nobara-updater-recovery.json` (`:627-629`).
+  - The rollback is a boot entry, `nobara-recovery-<job>` with
+    `rootflags=subvol=.nobara-updater/<job>/root` (`:278-284`, `:339`), its
+    kernel and initramfs copied to `/boot/nobara-updater/<job>/`; GRUB's
+    `nobara_fallback` arms it (`select_recovery`, `:640-662`).
+  - Recovery finds a snapshot only by that exact path: `validate_saved_recovery`
+    (`:438-494`) wants `owner.json`, `origin.json`, the marker, and `root`
+    a writable subvolume. After a rollback `update_btrfs.py`
+    (`MANAGED`, `:25`; `restore_root_layout`, `:334-430`) renames the
+    recovered `root` to the original name and the old root to
+    `.nobara-updater/<job>/displaced` (`:383`, `:414-416`), with
+    `root-layout.json` beside it.
+  - Once the updated (or recovered) system's boot is confirmed,
+    `prune_recovery` (`:725-863`) deletes each owned job's `root`, `saved`
+    and `displaced` (`:817`), its entry and its /boot directory, then the
+    job directory. It returns at once when `.nobara-updater` doesn't exist
+    (`:760-761`); a job directory without `owner.json` is skipped. So the
+    snapshots last only from an update to its confirmed boot, or while a
+    cleanup waits (a subvolume still mounted or referenced).
+  - Nothing needs `.nobara-updater` to exist: `create_recovery` makes it
+    with `mkdir(parents=True)`, and the cleanup does nothing without it.
 - It refuses a snapshot while a swap file sits in the root subvolume. The
   installer's `@swap` layout is the one it accepts.
 - Timeshift is installed, but its config has `btrfs_mode: false` and
@@ -362,22 +394,60 @@ hibernation images are unencrypted.
 **bko-holt** (read-only check, 2026-12-20): nothing refuses this layout.
 - Dump records the subvolumes, their properties and mounts. Load recreates
   the btrfs with its UUID and the subvolumes in ID order, mounts them with
-  fstab's options minus `x-*`, keeps the LUKS UUID (so `luks-<UUID>`
+  fstab's options minus `x-*` and `X-*`, keeps the LUKS UUID (so `luks-<UUID>`
   stays valid), and remakes p4 with its UUID and label. A btrfs-to-btrfs
   restore keeps the NOCOW swap file through rustic-bko. grub2-mkconfig
   then reproduces `rootflags=subvol=@`.
-- Gaps:
-  - (a) Top-level `.nobara-updater/<job>/root` snapshots (after an update)
-    are reached by no mount. Load makes them as empty snapshots of `@`
-    with no plan note (`holt/src/load/commands.rs:7528-7551`,
-    `shared.rs:571-573`).
-  - (b) The mount-option filter drops only lowercase `x-`
-    (`commands.rs:8252`). `X-fstrim.notrim` reaches `mount -o`, which
-    util-linux ignores.
-  - (c) No holt scenario covers this exact layout: btrfs fstab by
-    `/dev/mapper/luks-U` with `subvol=/@`, `@swap` with a swap file, a plain
-    swap partition beside LUKS, and LUKS sector size 4096 with btrfs.
-    `scenarios/ultramarine.rs` is the nearest.
+- Gaps, all fixed on os/nobara 2026-12-21 (the user's choice for (a):
+  "skip + note"). The restore-output change of (a) awaits the user's
+  approval with an fsmeta/judge comparison (HoltTest of the btrfs
+  guest, coming).
+  - (a) **Fixed: not made.** Top-level `.nobara-updater/<job>/…`
+    snapshots (after an update) are reached by no mount, so the backup
+    has none of them. Load used to make them as empty snapshots of `@`
+    (`root` as one of the empty `saved`), set `saved` read-only, and say
+    nothing (`shared.rs`'s `plan_among` skipped them with no backup path).
+    Restored, the recovery entry would have booted an empty root, and
+    without `owner.json` (a top-level file, not in the backup) nobara-updater
+    would never have pruned them. Now Timeshift's "not made" rule covers
+    them (`NotMade` in `holt/src/load/commands.rs`):
+    - matched exactly as nobara-updater names them:
+      `.nobara-updater/<32 lowercase hex>/{saved,root,displaced}` in the
+      top level, mounted nowhere and in no backup path
+      (`nobara_updater_snapshot`). A recovery boot's `root`, mounted at /,
+      is made as before (as a plain subvolume, with a note, since its
+      `saved` isn't);
+    - not made, nor their `.nobara-updater/<job>` directories (nothing
+      needs them, see above); their IDs burnt by placeholders when a later
+      subvolume needs its own; their qgroups and read-only flags left out;
+    - one note: `btrfs U: N Nobara updater snapshot(s) (JOBS) are not in
+      the backup; not made`;
+    - a problem if one was the default subvolume.
+    Any other subvolume load still makes empty (mounted nowhere, below no
+    mount of the backup's) now gets a note too: `btrfs U: N subvolume(s)
+    (PATHS) are made empty: not in the backup (…)`. Not one the backup read
+    through a mount of its own (by hand at its own path, load/unlisted.rs),
+    nor one holding subvolumes the backup has (openSUSE's `@`, so the
+    golden plans are unchanged). Its restore output is unchanged. Unit tests: `nobara_updater_snapshots_are_told_apart`,
+    `nobara_updater_snapshots_are_not_made`, and the general note in
+    `timeshift_snapshots_are_not_made` (`load/commands/tests.rs`).
+  - (b) **Fixed.** The mount-option filter (`mount_options`) dropped only
+    lowercase `x-`, so `X-fstrim.notrim` reached the mount stage's
+    `mount -o` (util-linux ignored it). It drops `X-*` too now: libmount
+    treats both as userspace-only. Unit test in `helpers`. (`--reformat`'s
+    `generic_options` still keeps only `x-*` in the restored fstab:
+    `X-fstrim.notrim` is dropped there and reported, as before.)
+  - (c) **Fixed.** `holt/src/scenarios/nobara.rs` covers the layout:
+    GPT `EFI`, `boot`, `root`; LUKS2 with 4096-byte sectors (no token, no
+    persistent flag) holding the unlabelled btrfs; fstab by
+    `/dev/mapper/luks-U` with `subvol=/@` and the installer's
+    `compress=zstd:1,discard=async,X-fstrim.notrim,x-systemd.device-timeout=0`;
+    `@swap` at /swap with `/swap/swapfile` (`nobara44_btrfs_swap_file`) or
+    the plain swap partition p4 labelled `swap` with `resume=`
+    (`nobara44_btrfs_swap_partition`); and one updater job's read-only
+    `saved` and its `root`. It checks the dump, `--sector-size=4096`, the
+    subvolumes made (not the job's), the note, the mount options without
+    `x-*`/`X-*`, mkswap's UUID and label, and no read-only flag.
 
 **Unverified (no run yet):**
 - The live tools' actual output (mkfs.btrfs's defaults, `btrfs check` on

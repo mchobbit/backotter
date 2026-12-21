@@ -407,7 +407,7 @@ fn sparky_guest() {
     );
     let bt = plan_text_of(b.stage(Stage::Boot));
     assert!(
-        bt.contains(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\" ;; ")
+        bt.contains(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\" || exit ;; ")
             // --key-file's keyslot stays: only a temporary key a format
             // stage without --key-file left is removed.
             && super::removes_only_temp(&bt)

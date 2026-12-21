@@ -657,7 +657,7 @@ pub(crate) fn or_fail(
             let keep_test = format!("cryptsetup open --test-passphrase{slot} --key-file={given} {dev}");
             format!(
                 "{}; ",
-                crate::load::commands::given_temp_key_removal(x, given, under, open_as, "--key-file's key", &keep_test, false)
+                crate::load::commands::given_temp_key_removal(x, given, under, open_as, "--key-file's key", &keep_test, false, true)
             )
         })
         .unwrap_or_default();
@@ -684,9 +684,30 @@ pub(crate) fn or_warn(
     warning: &str,
     body: &str,
 ) -> String {
+    or_warn_else(t, k, open_as, expect, warning, body, "")
+}
+
+/// `or_warn`, with REFUSED run after the warning when K is refused (none
+/// when empty: `or_warn`'s script).  The --key-file key step's: the
+/// temporary key a format stage without --key-file left goes then, once
+/// --key-file's key opens the container (`commands::given_temp_key_removal`).
+pub(crate) fn or_warn_else(
+    t: &str,
+    k: &str,
+    open_as: &str,
+    expect: bool,
+    warning: &str,
+    body: &str,
+    refused: &str,
+) -> String {
     use crate::load::shell_quote;
+    let refused = if refused.is_empty() {
+        String::new()
+    } else {
+        format!(" {refused};")
+    };
     format!(
-        "if k=$({}); then {body}; else s=$?; case $s in {REFUSED}|{REFUSED_LINK}) ;; *) echo {} \"$s\" >&2; exit $s ;; esac; echo {} >&2; fi",
+        "if k=$({}); then {body}; else s=$?; case $s in {REFUSED}|{REFUSED_LINK}) ;; *) echo {} \"$s\" >&2; exit $s ;; esac; echo {} >&2;{refused} fi",
         call(t, k, expect, Why::Warn),
         shell_quote(&call_failed(open_as)),
         shell_quote(&format!("warning: {warning}"))

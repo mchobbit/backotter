@@ -14702,15 +14702,22 @@ fn a_key_file_key_step_under_sh() {
 /// `RUN_DIR/keys/data`), run by sh with a fake bko-holt and a fake
 /// cryptsetup that keeps which keys open the device
 /// (commands::given_temp_key_removal).  The temporary key there: once the
-/// restored key file's keyslot is in place its keyslot is removed, and the
-/// key file (in keyslot 0 with crypttab's key-slot=0) and --key-file's key
+/// restored key file's keyslot is in place, and the key file (in keyslot
+/// 0 with crypttab's key-slot=0) is shown to open the device right
+/// before, its keyslot is removed, and the key file and --key-file's key
 /// are then shown to open the device.  Gone (a format stage with
 /// --key-file, or a reboot): nothing removed, no word, the cryptsetup
 /// commands as before.  Holding --key-file's bytes, or no longer opening
 /// the device (a run again): nothing removed.  A key that no longer opens
 /// after the removal fails the step, saying so.  The key file refused
 /// for a link: the temporary key goes once --key-file's key opens the
-/// device, which it must still do after.
+/// device, which it must still do after.  Never a removal after a
+/// luksAddKey that failed (--key-file's key opening no keyslot, the plain
+/// mixed case; crypttab's keyslot N taken): the step ends with its
+/// status, the temporary key's keyslot kept.  The key file not opening
+/// the device right before: nothing removed, the step fails.  A
+/// luksRemoveKey that fails, or a test of the temporary key that fails
+/// other than by not opening: the step fails there, nothing after.
 #[test]
 fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
     let key = Some("/etc/keys/data.key");
@@ -14720,15 +14727,17 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
     let (tmp, given) = (format!("{dir}/tmp"), format!("{dir}/pass"));
     // State: `added` once luksAddKey ran, `removed` once luksRemoveKey did.
     // The temporary key opens until removed; --key-file's key always,
-    // unless BREAK=g after the removal; the key file once added, unless
-    // BREAK=k after the removal.
+    // unless BREAK=g after the removal, or BREAK=G (never); the key file
+    // once added, unless BREAK=k after the removal, or BREAK=K (never).
+    // FAILADD=N: luksAddKey exits N, adding nothing; FAILRM: luksRemoveKey
+    // exits 1, removing nothing; TMPERR=N: the temporary key's test exits N.
     let bin = fakes(
         d.path(),
         &[
             (
                 "cryptsetup",
                 format!(
-                    "echo \"cryptsetup $*\" >> {log}; case \"$*\" in *luksAddKey*) touch {dir}/added ;; *luksRemoveKey*) touch {dir}/removed ;; *--test-passphrase*--key-file={tmp}\\ *) [ -e {dir}/removed ] && exit 2; exit 0 ;; *--test-passphrase*--key-file={given}\\ *) [ -e {dir}/removed ] && [ \"$BREAK\" = g ] && exit 2; exit 0 ;; *--test-passphrase*) [ -e {dir}/added ] || exit 2; [ -e {dir}/removed ] && [ \"$BREAK\" = k ] && exit 2; exit 0 ;; esac; exit 0"
+                    "echo \"cryptsetup $*\" >> {log}; case \"$*\" in *luksAddKey*) [ -n \"$FAILADD\" ] && exit \"$FAILADD\"; touch {dir}/added ;; *luksRemoveKey*) [ -n \"$FAILRM\" ] && exit 1; touch {dir}/removed ;; *--test-passphrase*--key-file={tmp}\\ *) [ -n \"$TMPERR\" ] && exit \"$TMPERR\"; [ -e {dir}/removed ] && exit 2; exit 0 ;; *--test-passphrase*--key-file={given}\\ *) [ \"$BREAK\" = G ] && exit 2; [ -e {dir}/removed ] && [ \"$BREAK\" = g ] && exit 2; exit 0 ;; *--test-passphrase*) [ -e {dir}/added ] || exit 2; [ \"$BREAK\" = K ] && exit 2; [ -e {dir}/removed ] && [ \"$BREAK\" = k ] && exit 2; exit 0 ;; esac; exit 0"
                 ),
             ),
             (
@@ -14757,8 +14766,9 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
             .replace(&format!("{RUN_DIR}/keys/data"), &tmp)
             .replace("/root/pass", &given)
     };
-    // TMP: the temporary key's bytes, or none.
-    let sh = |script: &str, code: u8, tmp_key: Option<&str>, brk: &str| {
+    // TMP: the temporary key's bytes, or none; ENV: the fake's switches
+    // (FAILADD, FAILRM, TMPERR).
+    let sh_env = |script: &str, code: u8, tmp_key: Option<&str>, brk: &str, env: &[(&str, &str)]| {
         for f in ["log", "added", "removed", "tmp"] {
             let _ = std::fs::remove_file(format!("{dir}/{f}"));
         }
@@ -14766,24 +14776,31 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
         if let Some(b) = tmp_key {
             std::fs::write(&tmp, b).unwrap();
         }
-        let o = std::process::Command::new("/bin/sh")
-            .args(["-c", script])
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", script])
             .env("BKO_HOLT", &holt)
             .env("CODE", code.to_string())
             .env("BREAK", brk)
-            .env("PATH", format!("{bin}:/usr/bin:/bin"))
-            .output()
-            .unwrap();
+            .env("PATH", format!("{bin}:/usr/bin:/bin"));
+        for v in ["FAILADD", "FAILRM", "TMPERR"] {
+            c.env_remove(v);
+        }
+        for (n, v) in env {
+            c.env(n, v);
+        }
+        let o = c.output().unwrap();
         (
             o.status.code(),
             String::from_utf8_lossy(&o.stderr).into_owned(),
             std::fs::read_to_string(&log).unwrap_or_default(),
         )
     };
+    let sh = |script: &str, code: u8, tmp_key: Option<&str>, brk: &str| sh_env(script, code, tmp_key, brk, &[]);
     for (opts, slot) in [(&["luks"][..], ""), (&["luks", "key-slot=0"][..], " --key-slot=0")] {
         let script = step(opts);
         let tag = format!("{opts:?}");
-        // The temporary key there: added, removed, both keys still open.
+        // The temporary key there: added, the key file tested, removed,
+        // both keys still open.
         let (code, err, calls) = sh(&script, 0, Some("random"), "");
         assert_eq!(code, Some(0), "{tag}: {err}");
         assert!(err.is_empty(), "{tag}: {err}");
@@ -14792,6 +14809,7 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
             format!("cryptsetup luksAddKey --key-file={given} "),
             format!("cryptsetup open --test-passphrase --key-file={tmp} /dev/vdb2"),
             format!("cryptsetup open --test-passphrase --key-file={given} /dev/vdb2"),
+            format!("cryptsetup open --test-passphrase{slot} --key-file=/t/root/k /dev/vdb2"),
             format!("cryptsetup luksRemoveKey /dev/vdb2 {tmp}"),
             format!("cryptsetup open --test-passphrase{slot} --key-file=/t/root/k /dev/vdb2"),
             format!("cryptsetup open --test-passphrase --key-file={given} /dev/vdb2"),
@@ -14829,19 +14847,55 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
         let (code, err, _) = sh(&script, 0, Some("random"), "g");
         assert_eq!(code, Some(1), "{tag}: {err}");
         assert!(err.contains("but then --key-file's key no longer opened /dev/vdb2"), "{tag}: {err}");
+        // luksAddKey failing: --key-file's key opening no keyslot (the
+        // plain mixed case: the temporary key the only keyslot, exit 2),
+        // or crypttab's keyslot N taken (exit 1).  The step ends there,
+        // with its status: no luksRemoveKey, nothing after the luksAddKey,
+        // the temporary key's keyslot kept.
+        for (fail, brk) in [("2", "G"), ("1", "")] {
+            let (code, err, calls) = sh_env(&script, 0, Some("random"), brk, &[("FAILADD", fail)]);
+            assert_eq!(code.map(|c| c.to_string()).as_deref(), Some(fail), "{tag}, FAILADD={fail}: {err}");
+            assert!(!calls.contains("luksRemoveKey"), "{tag}, FAILADD={fail}: {calls}");
+            assert!(calls.trim_end().lines().last().is_some_and(|l| l.contains("luksAddKey")), "{tag}, FAILADD={fail}: {calls}");
+            assert!(!std::path::Path::new(&format!("{dir}/removed")).exists(), "{tag}");
+        }
+        // The key file not opening the device right before the removal
+        // (its keyslot "added", or found, but it doesn't open): nothing
+        // removed, the step fails, saying so.
+        let (code, err, calls) = sh(&script, 0, Some("random"), "K");
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(!calls.contains("luksRemoveKey"), "{tag}: {calls}");
+        assert!(
+            err.contains("data: the restored key file /etc/keys/data.key does not open /dev/vdb2, so no keyslot was removed: the temporary key")
+                && err.contains("on /dev/vdb2 (a format stage without --key-file made /dev/vdb2 with it) stays."),
+            "{tag}: {err}"
+        );
+        // luksRemoveKey failing: the step fails with its status, no test
+        // after it.
+        let (code, err, calls) = sh_env(&script, 0, Some("random"), "", &[("FAILRM", "1")]);
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(calls.trim_end().lines().last().is_some_and(|l| l.contains("luksRemoveKey")), "{tag}: {calls}");
+        // The temporary key's test failing other than by not opening (no
+        // memory for argon2): the step fails with that status, nothing
+        // removed.
+        let (code, err, calls) = sh_env(&script, 0, Some("random"), "", &[("TMPERR", "5")]);
+        assert_eq!(code, Some(5), "{tag}: {err}");
+        assert!(!calls.contains("luksRemoveKey") && err.contains("exit 5"), "{tag}: {calls}\n{err}");
         // The key file refused for a link, --key-file's key opening it
         // (keyslot 0 with key-slot=0): a warning, no keyslot of the key
-        // file, the temporary key removed, --key-file's key still opening.
+        // file, the temporary key removed once --key-file's key opens it
+        // right before, --key-file's key still opening after.
         let (code, err, calls) = sh(&script, 4, Some("random"), "");
         assert_eq!(code, Some(0), "{tag}: {err}");
         assert!(err.contains("warning: data: the restored key file /etc/keys/data.key has a symbolic link"), "{tag}: {err}");
         assert!(!calls.contains("luksAddKey"), "{tag}: {calls}");
-        let last: Vec<&str> = calls.lines().rev().take(3).collect();
+        let last: Vec<&str> = calls.lines().rev().take(4).collect();
         assert_eq!(
             last,
             [
                 format!("cryptsetup open --test-passphrase{slot} --key-file={given} /dev/vdb2"),
                 format!("cryptsetup luksRemoveKey /dev/vdb2 {tmp}"),
+                format!("cryptsetup open --test-passphrase{slot} --key-file={given} /dev/vdb2"),
                 format!("cryptsetup open --test-passphrase --key-file={tmp} /dev/vdb2"),
             ],
             "{tag}: {calls}"
@@ -14850,6 +14904,15 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
         let (code, err, _) = sh(&script, 4, Some("random"), "g");
         assert_eq!(code, Some(1), "{tag}: {err}");
         assert!(err.contains("but then --key-file's key no longer opened /dev/vdb2"), "{tag}: {err}");
+        // ... --key-file's key opening nothing: the refusal, nothing
+        // removed.
+        let (code, _, calls) = sh(&script, 4, Some("random"), "G");
+        assert_eq!(code, Some(4), "{tag}");
+        assert!(!calls.contains("luksRemoveKey"), "{tag}: {calls}");
+        // ... luksRemoveKey failing: the step fails.
+        let (code, _, calls) = sh_env(&script, 4, Some("random"), "", &[("FAILRM", "1")]);
+        assert_eq!(code, Some(1), "{tag}");
+        assert!(calls.trim_end().lines().last().is_some_and(|l| l.contains("luksRemoveKey")), "{tag}: {calls}");
         // ... no temporary key: the warning, nothing removed.
         let (code, _, calls) = sh(&script, 4, None, "");
         assert_eq!(code, Some(0), "{tag}");

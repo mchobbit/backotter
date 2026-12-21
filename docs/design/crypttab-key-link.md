@@ -163,7 +163,15 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     container: the restored key file, its keyslot just added or found
     there (in keyslot N with crypttab's `key-slot=N`); or, the key file
     refused with a link on its path, `--key-file`'s key (in keyslot N
-    with a pin), the warning path above;
+    with a pin), the warning path above. The luksAddKey ends the step
+    on failure (`|| exit`, its status), and that key is tested again
+    right before luksRemoveKey: not opening the container then, no
+    keyslot is removed and the step fails (exit 1), saying so. (Review,
+    2026-12-21: without both, a luksAddKey that failed, as it does when
+    `--key-file`'s key opens no keyslot or crypttab's keyslot N is taken,
+    went on to remove the temporary key, the container's only keyslot in
+    the plain mixed case: a lockout. A sh test with a failing luksAddKey
+    pins it.);
   - only while TMP is there (`[ -e TMP ]`), differs from FILE (`cmp -s`:
     the temporary key given back as `--key-file` keeps its keyslot,
     which is FILE's too) and still opens the container (`cryptsetup open
@@ -184,10 +192,19 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     cleared RUN_DIR cleared every mark of the format stage with it, so
     nothing knowable at the boot stage says one was made. After a reboot
     the leftover keyslot stays, as before; the key-slot refusal text
-    still gives the luksKillSlot for that case.
-  - A recorded key file refused (`or_warn`'s warning path: no keyslot of
-    it, no key tested) keeps the temporary key, as before: no key the
-    user keeps has been shown to open the container there.
+    still gives the luksKillSlot for that case, and the step's plan text
+    (`why`) says to check `cryptsetup luksDump` after a reboot since the
+    format stage. (A marker of the temporary key outside RUN_DIR would
+    have to live on the target, which restore output must not gain, or
+    in the rescue system, which a reboot clears too.)
+  - A recorded key file refused (`or_warn`'s warning path, now
+    `keylink::or_warn_else`: no keyslot of it): the temporary key goes
+    once `--key-file`'s key opens the container (any keyslot: a recorded
+    key's is the dump's, not crypttab's N), as with crypttab's key file
+    refused for a link, and `--key-file`'s key must still open it after.
+    `--key-file`'s key not opening it: a `warning:` that the temporary
+    key's keyslot stays, how to remove it, and the step goes on, as
+    before. With no temporary key, no cryptsetup command runs.
   - Crypttab's key-slot=N: the format stage without `--key-file` put the
     temporary key in `other_keyslots(N).next()` (M) and left N free; the
     key file's keyslot goes in N, the removal empties M, and the refusal
@@ -276,8 +293,9 @@ stages (HoltTest1 always) or at neither runs the same cryptsetup commands
 as before: the removal there is `[ -e TMP ]` failing, no cryptsetup run.
 The plan text of every `--key-file` key step changed (the step's `why`
 gained "; a temporary key a format stage without --key-file left is then
-removed", its script the guarded removal at its end and in the link
-warning path). No corpus golden plan has a `--key-file` key step, so none
+removed while this run has it (after a reboot ...)", its script
+`|| exit` after the luksAddKey and the guarded removal at its end, in
+the link warning path and in a recorded key file's warning path). No corpus golden plan has a `--key-file` key step, so none
 changed. Scenarios updated: luks_keys, linuxlite, sparky (their `--key-file`
 plans' expected step text, and "no luksRemoveKey" became "only a
 temporary key's", `removes_only_temp`). Owed: an fsmeta/judge comparison

@@ -924,23 +924,60 @@ fn given_temp_removal(tmp: &str, given: &str, name: &str, under: &str, k: &str, 
     let k = format!("the restored key file {k}");
     in_sh(&format!(
         "; {}",
-        crate::load::commands::given_temp_key_removal(tmp, given, under, name, &k, &keep_test, true)
+        crate::load::commands::given_temp_key_removal(tmp, given, under, name, &k, &keep_test, true, true)
     ))
+}
+
+/// The removal of the temporary key TMP after a recorded key file was
+/// refused, in a boot key step with --key-file GIVEN (`or_warn_else`'s
+/// REFUSED, not yet inside `sh -c '...'`): once GIVEN opens UNDER (any
+/// keyslot), else a warning, for NAME.
+fn given_refused_removal(tmp: &str, given: &str, name: &str, under: &str) -> String {
+    let keep_test = format!("cryptsetup open --test-passphrase --key-file={given} {under}");
+    crate::load::commands::given_temp_key_removal(tmp, given, under, name, "--key-file's key", &keep_test, false, false)
 }
 
 /// Whether every keyslot the plan text BT removes (`luksRemoveKey DEV
 /// KEY`) is a temporary key's (`RUN_DIR/keys/NAME`), and BT removes one:
 /// with --key-file, its keyslot stays, and a temporary key a format stage
-/// without --key-file left goes (given_temp_removal).
+/// without --key-file left goes (given_temp_removal).  Each removal is
+/// gated in its own line (one step's script): right after a key test
+/// (`if cryptsetup open --test-passphrase ... 2>/dev/null; then`, the
+/// key kept shown to open the device just before), and every luksAddKey
+/// before it in that script ends the script on failure (`|| exit`), so
+/// no removal runs after a luksAddKey that failed.
 fn removes_only_temp(bt: &str) -> bool {
     let keys = format!("{}/keys/", crate::load::RUN_DIR);
+    // Where a command starts (not a word in a text a step prints: "remove
+    // it: cryptsetup luksRemoveKey ...", "(cryptsetup luksAddKey ...)").
+    let runs = |before: &str| {
+        before.strip_suffix("cryptsetup ").is_some_and(|b| {
+            [") ", "then ", "else ", "; ", "{ "].iter().any(|e| b.ends_with(e))
+        })
+    };
     let mut n = 0;
-    bt.match_indices("luksRemoveKey ").all(|(i, w)| {
+    bt.match_indices("luksRemoveKey ").filter(|(i, _)| runs(&bt[..*i])).all(|(i, w)| {
         n += 1;
-        bt[i + w.len()..]
-            .split_whitespace()
-            .nth(1)
-            .is_some_and(|k| k.starts_with(&keys))
+        let line = &bt[bt[..i].rfind('\n').map_or(0, |l| l + 1)..i];
+        let gated = line.ends_with(" 2>/dev/null; then cryptsetup ")
+            && line
+                .rfind("if cryptsetup open --test-passphrase")
+                .is_some_and(|g| !line[g..].contains(";;") && !line[g..].contains("; fi"));
+        let adds_guarded = line
+            .match_indices("luksAddKey ")
+            .filter(|(a, _)| runs(&line[..*a]))
+            .all(|(a, _)| {
+                line[a..]
+                    .split(";;")
+                    .next()
+                    .is_some_and(|seg| seg.trim_end().ends_with("|| exit"))
+            });
+        gated
+            && adds_guarded
+            && bt[i + w.len()..]
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|k| k.starts_with(&keys))
     }) && n > 0
 }
 
@@ -955,7 +992,13 @@ fn temp_key_gone(tmp: &str, name: &str, under: &str, k: &str, slice: &str) -> St
 /// '...'`, for NAME's recorded key file K whose keyslot can be left out
 /// (crate::keylink::or_warn) with WARNING.
 fn key_or_warn(k: &str, name: &str, warning: &str) -> (String, String) {
-    let s = in_sh(&crate::keylink::or_warn("/mnt/bko-target", k, name, true, warning, "@BODY@"));
+    key_or_warn_else(k, name, warning, "")
+}
+
+/// `key_or_warn` with REFUSED run after the warning
+/// (crate::keylink::or_warn_else).
+fn key_or_warn_else(k: &str, name: &str, warning: &str, refused: &str) -> (String, String) {
+    let s = in_sh(&crate::keylink::or_warn_else("/mnt/bko-target", k, name, true, warning, "@BODY@", refused));
     let (a, b) = s.split_once("@BODY@").unwrap();
     (a.to_string(), b.to_string())
 }

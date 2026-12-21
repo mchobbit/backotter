@@ -4064,8 +4064,9 @@ mod tests {
         );
         assert_eq!(v[1].1, "com.sun:auto-snapshot");
         assert_eq!(v[1].3, "received");
-        // A tab in the value isn't possible; one in the source is kept whole.
-        assert_eq!(v[2].3, "b c\tlocal");
+        // A tab in a value is the value's (audit r2names-2).
+        assert_eq!(v[2].2, "a\tb c");
+        assert_eq!(v[2].3, "local");
     }
 
     #[test]

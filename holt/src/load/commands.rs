@@ -8303,11 +8303,42 @@ impl Builder<'_> {
     fn make_dataset(&mut self, ds: &Value, out: &mut Vec<Cmd>) {
         let ds = ds.clone();
         let name = s(&ds, "name").unwrap_or_default();
+        // A clone keeps its origin's key, so its encryption root can be a
+        // dataset that is neither it nor a parent of it (audit zfs-2).
+        // Made as it is made here, it would be unencrypted and its files
+        // restored in clear: refused.
+        if let Some(root) = s(&ds, "encryptionroot").filter(|r| {
+            !r.is_empty()
+                && r != "-"
+                && *r != name
+                && !name.starts_with(&format!("{r}/"))
+                && s(&ds, "encryption").map_or(true, |e| e != "off")
+        }) {
+            let origin = s(&ds, "origin")
+                .filter(|o| o != "-")
+                .map(|o| format!(" (a clone of {o})"))
+                .unwrap_or_default();
+            self.problem_once(format!("ZFS dataset {name}{origin} is encrypted with the key of {root}, which is neither it nor one of its parents: load can't make it so, and made otherwise it would be unencrypted, its files restored in clear; on the source, copy its files into a dataset that isn't a clone, under an encryption root that is it or one of its parents, then dump and back up again"));
+        }
         self.new_key(&ds, out);
         {
             // -u (don't mount) is for filesystems; zfs refuses it for a volume.
             let mut a = vec!["zfs".to_string(), "create".into()];
             if s(&ds, "type").as_deref() == Some("volume") {
+                // Sparse on the source (`zfs create -s`): no refreservation
+                // set or received, where a thick one has it (audit cmds-6,
+                // zfs-4).  Without -s, zfs reserves the whole volume, which
+                // a pool that held it sparse may not have room for.
+                if ds
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| {
+                        // (None at all: `zfs get` failed at dump, so unknown.)
+                        !p.is_empty() && !p.iter().any(|(k, _)| k == "refreservation")
+                    })
+                {
+                    a.push("-s".into());
+                }
                 a.extend(["-V".into(), num(&ds, "volsize").unwrap_or(0).to_string()]);
                 let pve = if self
                     .layout
@@ -10681,6 +10712,7 @@ impl Builder<'_> {
                         self.problems
                             .push("BIOS GRUB: no disk's MBR holds GRUB".into());
                     }
+                    self.grub_mbr_left_out(&devs);
                     let qt = shell_quote(&t);
                     match st.grub_install {
                         Some(install) => {
@@ -10738,6 +10770,7 @@ impl Builder<'_> {
                 if devs.is_empty() {
                     self.problems.push("BIOS GRUB: no install device in debconf's grub-pc/install_devices or in any MBR".into());
                 }
+                self.grub_mbr_left_out(&devs);
                 for d in devs {
                     out.push(self.grub_bios_install(&t, &d));
                 }
@@ -13586,6 +13619,36 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// A note for each disk whose MBR held GRUB on the source but which
+    /// isn't among DEVS, the disks BIOS GRUB goes on, because debconf's
+    /// grub-pc/install_devices leaves it out (grub-install run on it by
+    /// hand: a mirror's second disk).  Its MBR is written anew without boot
+    /// code (audit cmds2-6).
+    fn grub_mbr_left_out(&mut self, devs: &[String]) {
+        if self
+            .layout
+            .str_at(&["boot", "grub", "debconf", "grub-pc/install_devices"])
+            .is_none()
+        {
+            return;
+        }
+        for d in &self.layout.disks {
+            let grub = self
+                .layout
+                .device(&d.name)
+                .and_then(|v| v.at(&["boot_code", "kind"]))
+                .and_then(Value::as_str)
+                == Some("grub2");
+            let Some(tg) = self.names.mapping.target_of(&d.name).filter(|_| grub) else {
+                continue;
+            };
+            let dev = format!("/dev/{tg}");
+            if !devs.contains(&dev) {
+                self.notes.push(format!("BIOS GRUB: {}'s MBR held GRUB's boot code on the source, but debconf's grub-pc/install_devices doesn't name it, so {dev} gets none; `grub-install {dev}` on the restored system gives it boot code again", d.name));
+            }
+        }
     }
 
     /// The target disks BIOS GRUB goes on: those debconf's

@@ -303,7 +303,7 @@ for the mixed case (a HoltTest1-style run with no `--key-file` at the
 format stage and one at the boot stage: the restored container's
 keyslots against the source's), and the user's approval of it.
 
-## Comparison and rehearsal (2026-12-21, awaiting the user's approval)
+## Comparison and rehearsal (2026-12-21)
 
 HoltTest1 on chopin, OLD = main a108bd06 (bko-holt 92dd76e9), NEW =
 63ee95e1 (bko-holt 41350b89), run dirs /bkoscratch/holttest1d/ckl1-old,
@@ -352,9 +352,18 @@ loud stop, not a lockout. d1/d2: the dump records `key_file_resolved`
 with NEW notes that no keyslot of it is added and vda2_crypt opens with
 `--key-file`'s key.
 
-Owed: the user's approval of this comparison and of the `--key-file`
-exit-4 behaviour (warn and go on when `--key-file`'s key opens the
-container).
+**Approved by the user, 2026-12-21**: this comparison and the
+`--key-file` exit-4 behaviour (warn and go on when `--key-file`'s key
+opens the container).
+
+Recheck from 5db5767a (bko-holt 418d3ae7, after the temporary-key
+removal and its two reviews), runs ckl2 and ckl2-a on chopin:
+debian13-hostile, linuxlite82, sparky and pearos2611 PASS, debian14
+FAIL (1) with the same 4 ZFS differences (fixed on fix/zfs-vdev-devid),
+rehearsal variant a PASS. Against ckl1-new: the same judge differences
+and the same restored key files on every guest, and no `luksRemoveKey`
+ran (HoltTest1 gives `--key-file` at every stage, so there is no
+temporary key to remove).
 
 ## Follow-ups (not fixed here)
 

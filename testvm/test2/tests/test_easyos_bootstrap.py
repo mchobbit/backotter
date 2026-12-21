@@ -637,7 +637,8 @@ class DriveTyped(unittest.TestCase):
         out = subprocess.run([BASH, "-c", f'BIG=mybig512; HERE={QEMU.parent}\n{m.group(1)}\nprintf %s "$drive_line"'],
                              capture_output=True, text=True, timeout=10)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("modprobe -q xfs 2>/dev/null; mount -t xfs LABEL=mybig512 $d", out.stdout)
+        self.assertIn("modprobe -q xfs 2>/dev/null; n=0; until mount -t xfs LABEL=mybig512 $d 2>/dev/null;", out.stdout)
+        self.assertIn("then mount -t xfs LABEL=mybig512 $d && break;", out.stdout)
         self.assertNotIn("mount LABEL=", out.stdout)
 
     def test_no_untyped_label_mount(self):

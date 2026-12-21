@@ -4,7 +4,7 @@ find the backup drive on the machine, or mount it: at /mnt/bs1-backup, or at
 read-only root, and every step stopped at "mkdir: cannot create directory
 '/mnt/bs1-backup': Read-only file system" (2026-11-23).  No root, no drive:
 the text runs under sh with only fakes on its PATH (findmnt, mkdir,
-modprobe, mount), which make and mount nothing."""
+modprobe, mount, udevadm, sleep), which make, mount and wait for nothing."""
 
 import os
 import re
@@ -40,7 +40,21 @@ for a; do
 done
 """,
     "modprobe": '#!/bin/sh\necho "modprobe $*" >>"$FAKE_LOG"\n',
-    "mount": '#!/bin/sh\necho "mount $*" >>"$FAKE_LOG"\nexit "${FAKE_MOUNT_RC:-0}"\n',
+    # FAKE_MOUNT_FAILS: that many mounts fail (32, "can't find LABEL=") first,
+    # counted in FAKE_LOG.n; then FAKE_MOUNT_RC.
+    "mount": """#!/bin/sh
+echo "mount $*" >>"$FAKE_LOG"
+if [ -n "$FAKE_MOUNT_FAILS" ]; then
+    n=0
+    [ ! -e "$FAKE_LOG.n" ] || read -r n <"$FAKE_LOG.n"
+    echo $((n + 1)) >"$FAKE_LOG.n"
+    [ "$n" -ge "$FAKE_MOUNT_FAILS" ] || { echo "mount: /mnt/bs1-backup: can't find LABEL=x." >&2; exit 32; }
+fi
+[ "${FAKE_MOUNT_RC:-0}" = 0 ] || echo "mount: failed $*" >&2
+exit "${FAKE_MOUNT_RC:-0}"
+""",
+    "udevadm": '#!/bin/sh\necho "udevadm $*" >>"$FAKE_LOG"\n',
+    "sleep": '#!/bin/sh\necho "sleep $*" >>"$FAKE_LOG"\n',
 }
 
 
@@ -141,7 +155,8 @@ class Drive(unittest.TestCase):
         next; the mount is tried all the same, and its status counts."""
         rc, out, _, calls = self.drive(FAKE_MOUNTED="\n".join(self.KEY), FAKE_MOUNT_RC="32")
         self.assertEqual((rc, out), (1, ""))
-        self.assertEqual(calls[2:], [f"mount -o remount,rw {k}" for k in self.KEY] + ["modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
+        self.assertEqual(calls[2:6], [f"mount -o remount,rw {k}" for k in self.KEY] + ["modprobe -q xfs", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
+        self.assertEqual(calls[-1], f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup")
 
     def test_reboot_other_lets_go_of_every_mount(self):
         """A key mount listed first must not keep the drive's own mounted: by
@@ -163,13 +178,47 @@ class Drive(unittest.TestCase):
             self.assertEqual((rc, out), (1, ""))
             self.assertEqual(calls[-1], f"mount -t xfs LABEL={LABEL} {at}")
 
+    def test_late_drive_is_waited_for(self):
+        """x13, 2026-12-21: sshd answered before the USB drive came up (12.9 s
+        into the boot), and hold's mount found no LABEL=.  Each failed mount
+        waits for udev and 2 s, then tries again; none of those tries' words
+        are shown."""
+        rc, out, err, calls = self.drive(FAKE_MOUNT_FAILS="3")
+        self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+        mnt = f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"
+        self.assertEqual(calls[2:], ["modprobe -q xfs"] + [mnt, "udevadm settle -t 5", "sleep 2"] * 3 + [mnt])
+
+    def test_late_drive_without_udevadm(self):
+        """BusyBox systems (mdev): no udevadm, still waited for, nothing said."""
+        os.unlink(self.bin / "udevadm")
+        rc, out, err, calls = self.drive(FAKE_MOUNT_FAILS="2")
+        self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+        self.assertEqual(calls.count("sleep 2"), 2)
+        self.assertNotIn("udevadm settle -t 5", calls)
+
+    def test_drive_that_never_comes(self):
+        """A minute at most (30 waits of 2 s or more), then the last mount's
+        own complaint and what to look at."""
+        rc, out, err, calls = self.drive(FAKE_MOUNT_RC="32")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertEqual(calls.count(f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"), 32)
+        self.assertEqual(calls.count("sleep 2"), 30)
+        self.assertEqual(err.count("mount: failed"), 1, err)
+        self.assertIn(f"no LABEL={LABEL} (xfs) to mount after a minute: is the drive plugged in", err)
+
+    def test_a_late_drive_on_the_last_try(self):
+        rc, out, err, calls = self.drive(FAKE_MOUNT_FAILS="31")
+        self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
+        self.assertEqual(calls.count("sleep 2"), 30)
+
     def test_typed(self):
         """The Linux lane's drive is mounted by type, its conf's: BusyBox's
         mount (EasyOS) took the A100's hybrid-ISO drive for iso9660
         (2026-12-12)."""
         for fs in ("xfs", "ext4"):
             text = drive_text(fs)
-            self.assertIn(f"modprobe -q {fs} 2>/dev/null; mount -t {fs} LABEL={LABEL} $d", text)
+            self.assertIn(f"modprobe -q {fs} 2>/dev/null; n=0; until mount -t {fs} LABEL={LABEL} $d 2>/dev/null;", text)
+            self.assertIn(f"then mount -t {fs} LABEL={LABEL} $d && break;", text)
             self.assertNotRegex(text, r"mount LABEL=")
 
     def test_never_on_zimaos(self):
@@ -310,6 +359,12 @@ class BsdDrive(Drive):
 
     def test_neither_can_be_made(self):
         self.skipTest("FreeBSD has no /run fallback")
+
+    def _no_wait(self):
+        self.skipTest("FreeBSD's DRIVE waits for no late drive (its fsck says so)")
+
+    test_late_drive_is_waited_for = test_late_drive_without_udevadm = _no_wait
+    test_drive_that_never_comes = test_a_late_drive_on_the_last_try = _no_wait
 
 
 # bs1-lane, D3's guard and format-lane, against fake FreeBSD tools: the

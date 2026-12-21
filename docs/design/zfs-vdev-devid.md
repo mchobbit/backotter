@@ -104,7 +104,6 @@ assemble stage ran the export/udev step and the scan import under F6's
 hostid. No corpus golden plan changed (their vdevs record no devid or
 phys_path).
 
-## Owed
+## Approval
 
-- The user's approval of the restore output (CLAUDE.md: a fix that
-  changes restore output).
+**Approved by the user, 2026-12-21.**

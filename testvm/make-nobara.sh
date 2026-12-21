@@ -12,20 +12,37 @@
 # through realworld/nobara-bootstrap-qemu.sh's NOBARA_GUEST mode, onto the
 # farm's virtio disk; then made a farm guest.
 #
-# Usage: ./make-nobara.sh NAME ISO TEST_IMG WORK_DIR
+# Usage: ./make-nobara.sh [--fs ext4|btrfs] [--swap suspend|file] NAME ISO TEST_IMG WORK_DIR
 #   e.g. ./make-nobara.sh nobara44 /bkoscratch/rebuild-inputs/nobara44/Nobara-44-Desktop-2026-12-04.iso \
 #            /bkoscratch/rebuild-inputs/nobara44-rescue/rescue-test.img /bkoscratch/nobara-wt/nobara44
 #
-# NAME is the guest, nobara44.  ISO is Nobara-44-Desktop-2026-12-04.iso
-# (nobara-bootstrap.sh checks its pinned sha256).  TEST_IMG is a rescue
-# image from "make-img.sh --test" (copied, never written).
+# --fs and --swap are nobara-bootstrap.sh's (the installer's file system and
+# swap drop-downs; --swap file only with --fs btrfs), passed through to
+# nobara-bootstrap-qemu.sh.  Without them (or with --fs ext4) the guest is
+# the default layout above and the build runs what it ran before --fs (the
+# rehearsal is told no option).  With --fs btrfs the guest has the
+# installer's btrfs layout (docs/design/nobara.md, "The btrfs layout"): no
+# LVM, LUKS2 holding a btrfs with the subvolumes @ (/) and @home, and the
+# swap a fourth partition vda4 (--swap suspend, the default) or
+# /swap/swapfile in the subvolume @swap (--swap file, g3's layout); the
+# check boot checks that layout in the LVM one's place.
+#
+# NAME is the guest, fixed by the layout so a btrfs build never overwrites
+# nobara44: nobara44 (ext4), nobara44btrfs (--fs btrfs, --swap suspend) or
+# nobara44btrfsfile (--fs btrfs --swap file).  It is the guest's host name
+# too.  The btrfs guests are for a by-hand HoltTest1 from an OS branch
+# (docs/design/nobara.md, "The farm guest"): not in Test2.
+# ISO is Nobara-44-Desktop-2026-12-04.iso (nobara-bootstrap.sh checks its
+# pinned sha256).  TEST_IMG is a rescue image from "make-img.sh --test"
+# (copied, never written).
 # stick/add-ssh-key.sh is taken from ADD_SSH_KEY, else ../stick, else
 # ~/backotter-work/stick (a rebuild's fixed copy of testvm/ has no stick/
 # beside it).  The scratch (the stick's copy, the fake backup drive with the
 # ISO: ~9 GiB) is in TMPDIR, the disk in WORK_DIR: 128 GiB sparse (the
 # installer's plan refuses a disk under about 98 GiB), ~22 GiB written; the
-# install VM has 8 GiB of RAM (so the swap volume is 8.8 GiB, root 52.4 GiB,
-# home 9.0 GiB, nobara_reserve 105% of root, as the rehearsal's).
+# install VM has 8 GiB of RAM (so, for ext4, the swap volume is 8.8 GiB,
+# root 52.4 GiB, home 9.0 GiB, nobara_reserve 105% of root, as the
+# rehearsal's; for btrfs the plan line in bootstrap.log has the sizes).
 #
 # The installer's first boot (the passphrase typed behind Plymouth through
 # QEMU's monitor, as the rehearsal types it) runs the farm's setup: root and
@@ -142,9 +159,96 @@ id "$USERNAME"; hostname
 SH
 }
 
-[[ $# -eq 4 ]] || die "usage: $0 NAME ISO TEST_IMG WORK_DIR"
+# check_script: the check boot's commands, one argument to root's SSH on
+# the guest (NAME its host name).  For ext4 (nobara44) they are the bytes
+# they were before --fs: the LVM checks.  For --fs btrfs the layout's
+# checks take their place, as the rehearsal's layout_btrfs makes them on
+# its nobara boot: / and /home the subvolumes /@ and /@home of the btrfs on
+# luks-<UUID> (compress=zstd:1), no LVM, the top level's subvolumes exactly
+# SUBVOLS, root=UUID= and rootflags=subvol=@ on /proc/cmdline, the swap in
+# use vda4 (with resume=) or /swap/swapfile in @swap (no vda4, no
+# resume=), and crypttab's padded line; the rest is the same for both.
+# (The heredocs' lines start with spaces: no "}" alone on a line.)
+check_script() {
+    # shellcheck disable=SC2016  # run in the guest
+    printf '%s\n' 'exec 2>&1; fail=0
+    t() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi; }
+    s=$(systemctl is-system-running --wait); f=$(systemctl --failed --no-legend --plain)
+    echo "state: $s"; echo "failed: $f"; uname -r; cat /proc/cmdline; efibootmgr -v | grep -Ev "^ +(dp|data):"
+    findmnt -R /; swapon --show; grep -v "^#" /etc/fstab; grep -v "^#" /etc/crypttab; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL'
+    if [[ $FS == btrfs ]]; then
+        printf '%s\n' '    btrfs subvolume list /; findmnt -no TARGET,SOURCE,FSROOT,OPTIONS -t btrfs'
+    else
+        printf '%s\n' '    lvs -o lv_name,lv_size,lv_attr --units b'
+    fi
+    # shellcheck disable=SC2016
+    printf '%s\n' '    t "the boot finished, no unit failed" "[ \"\$s\" = running ] && [ -z \"\$f\" ]"
+    t "hostname '"$name"'" "[ \"\$(hostname)\" = '"$name"' ]"
+    t "os-release says Nobara 44" "grep -qx ID=nobara /etc/os-release && grep -qx VERSION_ID=44 /etc/os-release"
+    t "multi-user.target is the default" "[ \"\$(systemctl get-default)\" = multi-user.target ]"
+    t "the command line: the installer'"'"'s, then the serial console" "tr -s \" \" </proc/cmdline | sed \"s/ *\$//\" | grep -qE \"rd.luks.uuid=[0-9a-f-]{36} .* console=tty0 console=ttyS0,115200n8 plymouth.enable=0\$\""'
+    if [[ $FS == btrfs ]]; then
+        printf "    subvols='%s'\n" "$SUBVOLS"
+        cat <<'SH'
+    t "/ and /home: /@ and /@home of the btrfs on /dev/mapper/luks-<UUID> (crypt), compress=zstd:1" 'm=$(findmnt -nvo SOURCE /); [ "$(findmnt -no FSTYPE /)" = btrfs ] && [ "$(findmnt -no FSROOT /)" = /@ ] && [ "$(findmnt -nvo SOURCE /home)" = "$m" ] && [ "$(findmnt -no FSROOT /home)" = /@home ] && echo "$m" | grep -qxE "/dev/mapper/luks-[0-9a-f-]{36}" && [ "$(lsblk -dnro TYPE "$m")" = crypt ] && findmnt -no OPTIONS / | tr , "\n" | grep -qx compress=zstd:1'
+    t "no LVM: no PV, no LV, no 90-nobara-lvm.conf" '[ -z "$(pvs --noheadings 2>/dev/null)" ] && [ -z "$(lvs --noheadings 2>/dev/null)" ] && [ ! -e /etc/dracut.conf.d/90-nobara-lvm.conf ]'
+    t "the top level's subvolumes: $subvols" '[ "$(btrfs subvolume list / | sed "s/.* path //" | sort | tr "\n" " ")" = "$subvols " ]'
+    t "/proc/cmdline: root=UUID=<the btrfs> rootflags=subvol=@" 'tr " " "\n" </proc/cmdline | grep -qx "root=UUID=$(findmnt -no UUID /)" && tr " " "\n" </proc/cmdline | grep -qx rootflags=subvol=@'
+SH
+        if [[ $SWAP == file ]]; then
+            cat <<'SH'
+    t "the swap in use: /swap/swapfile (mode 600, chattr C) on /swap, /@swap of the same btrfs; no vda4, no resume=" '[ "$(findmnt -no FSROOT /swap)" = /@swap ] && [ "$(findmnt -nvo SOURCE /swap)" = "$(findmnt -nvo SOURCE /)" ] && [ "$(stat -c %a /swap/swapfile)" = 600 ] && lsattr /swap/swapfile | cut -d" " -f1 | grep -q C && swapon --show=NAME --noheadings --raw | grep -qx /swap/swapfile && [ ! -e /dev/vda4 ] && ! grep -q "resume=" /proc/cmdline'
+SH
+        else
+            cat <<'SH'
+    t "the swap in use: vda4, labelled swap, resume= names it" '[ "$(blkid -s LABEL -o value /dev/vda4)" = swap ] && swapon --show=NAME --noheadings --raw | xargs -r -n1 readlink -f | grep -qxF "$(readlink -f /dev/vda4)" && tr " " "\n" </proc/cmdline | grep -qx "resume=UUID=$(blkid -s UUID -o value /dev/vda4)"'
+SH
+        fi
+        cat <<'SH'
+    t "crypttab: the installer's padded line, its only one" '[ "$(grep -cv "^#" /etc/crypttab)" = 1 ] && grep -v "^#" /etc/crypttab | grep -qxE "luks-([0-9a-f-]{36}) +UUID=\1 +none +luks,discard,x-initrd.attach"'
+SH
+    else
+        # shellcheck disable=SC2016
+        printf '%s\n' '    t "/ is ext4 nobara_root on LVM on /dev/mapper/luks-<UUID>, /home nobara_home" "[ \"\$(findmnt -no FSTYPE /)\" = ext4 ] && [ \"\$(blkid -s LABEL -o value \"\$(findmnt -no SOURCE /)\")\" = nobara_root ] && [ \"\$(blkid -s LABEL -o value \"\$(findmnt -no SOURCE /home)\")\" = nobara_home ] && lsblk -snrpo NAME,TYPE \"\$(findmnt -no SOURCE /)\" | grep -qE \"^/dev/mapper/luks-[0-9a-f-]{36} crypt\$\""
+    t "the swap is the VG'"'"'s swap volume" "vg=\$(lvs --noheadings -o vg_name \"\$(findmnt -no SOURCE /)\" | tr -d \" \"); swapon --show=NAME --noheadings --raw | xargs -r -n1 readlink -f | grep -qxF \"\$(readlink -f /dev/\$vg/swap)\""
+    t "crypttab: the installer'"'"'s line" "grep -v \"^#\" /etc/crypttab | grep -qxE \"luks-([0-9a-f-]{36}) UUID=\\1 none luks,discard,x-initrd.attach\""'
+    fi
+    # shellcheck disable=SC2016
+    printf '%s' '    t "the firmware booted \\EFI\\fedora\\shimx64.efi" "efibootmgr -v | grep -E \"^Boot\$(efibootmgr | sed -n \"s/^BootCurrent: //p\")\" | grep -qi EFI.fedora.shimx64.efi"
+    t "sshd is enabled; root and tester have one password" "systemctl is-enabled -q sshd.service && r=\$(getent shadow root | cut -d: -f2) && case \$r in [\$]6[\$]*) true ;; *) false ;; esac && [ \"\$r\" = \"\$(getent shadow tester | cut -d: -f2)\" ]"
+    t "no /root/tester-password or /root/root-password" "[ ! -e /root/tester-password ] && [ ! -e /root/root-password ]"
+    exit $fail'
+}
+
+USAGE="usage: $0 [--fs ext4|btrfs] [--swap suspend|file] NAME ISO TEST_IMG WORK_DIR"
+# The layout options, as nobara-bootstrap-qemu.sh takes them (and refuses
+# them); LAYOUT_ARGS, what it is told: nothing for ext4 (its command line
+# as before --fs), "--fs btrfs --swap SWAP" for btrfs.  SUBVOLS: the btrfs
+# top level's subvolumes (mount.conf's btrfsSubvolumes, as the rehearsal's).
+FS=ext4 SWAP=suspend
+while [[ $# -gt 0 && $1 == --* ]]; do
+    case $1 in
+    --fs) [[ $# -ge 2 ]] || die "$USAGE"; FS=$2; shift 2 ;;
+    --swap) [[ $# -ge 2 ]] || die "$USAGE"; SWAP=$2; shift 2 ;;
+    *) die "$USAGE" ;;
+    esac
+done
+[[ $FS == ext4 || $FS == btrfs ]] || die "--fs takes ext4 or btrfs, not \"$FS\""
+[[ $SWAP == suspend || $SWAP == file ]] || die "--swap takes suspend or file, not \"$SWAP\""
+[[ $FS == btrfs || $SWAP == suspend ]] || die "--swap $SWAP is for --fs btrfs"
+LAYOUT_ARGS=() SUBVOLS="" want=nobara44
+if [[ $FS == btrfs ]]; then
+    LAYOUT_ARGS=(--fs btrfs --swap "$SWAP")
+    SUBVOLS="@ @home" want=nobara44btrfs
+    [[ $SWAP != file ]] || SUBVOLS="@ @home @swap" want=nobara44btrfsfile
+fi
+[[ $# -eq 4 ]] || die "$USAGE"
 name=$1
-[[ $name == nobara44 ]] || die "NAME is nobara44, not '$name'"
+if [[ $FS == btrfs ]]; then
+    [[ $name == "$want" ]] || die "NAME is $want for --fs btrfs --swap $SWAP, not '$name'"
+else
+    [[ $name == "$want" ]] || die "NAME is $want, not '$name'"
+fi
 [[ -f $2 ]] || die "no such ISO: $2"
 [[ ${2##*/} == "$ISO_NAME" ]] || die "the ISO should be $ISO_NAME, not ${2##*/}"
 [[ -f $3 ]] || die "no such rescue image: $3"
@@ -208,7 +312,7 @@ echo "Installing through the rescue stick; its output goes to $wdir/install.log"
 t0=$(date +%s)
 rc=0
 NOBARA_GUEST=$name NOBARA_GUEST_SETUP=$work/setup.sh DISK_DIR=$wdir ADD_SSH_KEY=$add_key \
-    bash "$here/realworld/nobara-bootstrap-qemu.sh" "$img" "$iso" "$work/nq" "$(free_port)" \
+    bash "$here/realworld/nobara-bootstrap-qemu.sh" ${LAYOUT_ARGS[@]+"${LAYOUT_ARGS[@]}"} "$img" "$iso" "$work/nq" "$(free_port)" \
     </dev/null >install.log 2>&1 || rc=$?
 echo "The install took $(( $(date +%s) - t0 )) s (exit $rc)"
 cp "$work/nq/bootstrap.log" bootstrap.log 2>/dev/null || :
@@ -246,25 +350,7 @@ done
 [[ $up == yes ]] || { cat "$work/vm-run.log" >&2; die "the guest never answered on SSH; see $wdir/check-boot-serial.log"; }
 grep -aqi 'enter passphrase for disk' check-boot-serial.log ||
     die "systemd-cryptsetup's passphrase prompt never showed on the serial console; see $wdir/check-boot-serial.log"
-# shellcheck disable=SC2016  # run in the guest
-timeout 600 "${ssh_root[@]}" 'exec 2>&1; fail=0
-    t() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi; }
-    s=$(systemctl is-system-running --wait); f=$(systemctl --failed --no-legend --plain)
-    echo "state: $s"; echo "failed: $f"; uname -r; cat /proc/cmdline; efibootmgr -v | grep -Ev "^ +(dp|data):"
-    findmnt -R /; swapon --show; grep -v "^#" /etc/fstab; grep -v "^#" /etc/crypttab; lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL
-    lvs -o lv_name,lv_size,lv_attr --units b
-    t "the boot finished, no unit failed" "[ \"\$s\" = running ] && [ -z \"\$f\" ]"
-    t "hostname nobara44" "[ \"\$(hostname)\" = nobara44 ]"
-    t "os-release says Nobara 44" "grep -qx ID=nobara /etc/os-release && grep -qx VERSION_ID=44 /etc/os-release"
-    t "multi-user.target is the default" "[ \"\$(systemctl get-default)\" = multi-user.target ]"
-    t "the command line: the installer'"'"'s, then the serial console" "tr -s \" \" </proc/cmdline | sed \"s/ *\$//\" | grep -qE \"rd.luks.uuid=[0-9a-f-]{36} .* console=tty0 console=ttyS0,115200n8 plymouth.enable=0\$\""
-    t "/ is ext4 nobara_root on LVM on /dev/mapper/luks-<UUID>, /home nobara_home" "[ \"\$(findmnt -no FSTYPE /)\" = ext4 ] && [ \"\$(blkid -s LABEL -o value \"\$(findmnt -no SOURCE /)\")\" = nobara_root ] && [ \"\$(blkid -s LABEL -o value \"\$(findmnt -no SOURCE /home)\")\" = nobara_home ] && lsblk -snrpo NAME,TYPE \"\$(findmnt -no SOURCE /)\" | grep -qE \"^/dev/mapper/luks-[0-9a-f-]{36} crypt\$\""
-    t "the swap is the VG'"'"'s swap volume" "vg=\$(lvs --noheadings -o vg_name \"\$(findmnt -no SOURCE /)\" | tr -d \" \"); swapon --show=NAME --noheadings --raw | xargs -r -n1 readlink -f | grep -qxF \"\$(readlink -f /dev/\$vg/swap)\""
-    t "crypttab: the installer'"'"'s line" "grep -v \"^#\" /etc/crypttab | grep -qxE \"luks-([0-9a-f-]{36}) UUID=\\1 none luks,discard,x-initrd.attach\""
-    t "the firmware booted \\EFI\\fedora\\shimx64.efi" "efibootmgr -v | grep -E \"^Boot\$(efibootmgr | sed -n \"s/^BootCurrent: //p\")\" | grep -qi EFI.fedora.shimx64.efi"
-    t "sshd is enabled; root and tester have one password" "systemctl is-enabled -q sshd.service && r=\$(getent shadow root | cut -d: -f2) && case \$r in [\$]6[\$]*) true ;; *) false ;; esac && [ \"\$r\" = \"\$(getent shadow tester | cut -d: -f2)\" ]"
-    t "no /root/tester-password or /root/root-password" "[ ! -e /root/tester-password ] && [ ! -e /root/root-password ]"
-    exit $fail' </dev/null >check-boot.txt || { cat check-boot.txt >&2; die "the check boot isn't right; see check-boot.txt"; }
+timeout 600 "${ssh_root[@]}" "$(check_script)" </dev/null >check-boot.txt || { cat check-boot.txt >&2; die "the check boot isn't right; see check-boot.txt"; }
 grep -E '^(ok|FAIL)  ' check-boot.txt
 timeout 60 "${ssh_root[@]}" 'sync; systemctl poweroff' </dev/null 2>/dev/null || :
 for _ in $(seq 60); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 2; done

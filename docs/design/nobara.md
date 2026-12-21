@@ -636,12 +636,43 @@ ISO about 9 GiB), more than a 30 GiB RAM disk holds.
 
 ## The farm guest (nobara44)
 
-`testvm/make-nobara.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU test
-guest nobara44 for HoltTest. It runs the rehearsal above in its guest mode:
-`NOBARA_GUEST=NAME` and `NOBARA_GUEST_SETUP=FILE` (the farm's setup
-script). Without them the rehearsal is unchanged. The guest mode takes
-`--fs btrfs [--swap ...]` too, but make-nobara.sh doesn't pass it (its
-check boot expects the LVM layout), so nobara44 stays the default layout.
+`testvm/make-nobara.sh [--fs ext4|btrfs] [--swap suspend|file] NAME ISO TEST_IMG WORK_DIR`
+builds the QEMU test guest nobara44 for HoltTest. It runs the rehearsal
+above in its guest mode: `NOBARA_GUEST=NAME` and `NOBARA_GUEST_SETUP=FILE`
+(the farm's setup script). Without them the rehearsal is unchanged.
+
+**`--fs` and `--swap`** (2026-12-21) are the rehearsal's, passed through
+to it. NAME is fixed by the layout, so a btrfs build never overwrites
+nobara44, and it is also the guest's host name:
+
+| Options | NAME | Layout |
+|---|---|---|
+| none, or `--fs ext4` | `nobara44` | the default (LVM in LUKS2) |
+| `--fs btrfs` (`--swap suspend`) | `nobara44btrfs` | btrfs @ and @home, swap partition vda4 |
+| `--fs btrfs --swap file` | `nobara44btrfsfile` | btrfs @, @home and @swap with `/swap/swapfile`: g3's layout |
+
+For ext4 the rehearsal is told no option, and the check boot sends the
+same bytes as before (a unit test pins their sha256). For btrfs the check
+boot's LVM checks are replaced by the layout's, as the rehearsal's
+layout_btrfs makes them:
+
+- / and /home are `/@` and `/@home` of the btrfs on `luks-<UUID>` (crypt,
+  compress=zstd:1).
+- There is no LVM: no PV, no LV, no 90-nobara-lvm.conf.
+- The top level's subvolumes are exactly `@ @home`, plus `@swap` with
+  `file`.
+- `/proc/cmdline` has `root=UUID=<the btrfs>` and `rootflags=subvol=@`.
+- The swap in use is vda4 (labelled swap, named by `resume=`), or
+  `/swap/swapfile` on `/@swap` (mode 600, chattr C, with no vda4 and no
+  `resume=`).
+- crypttab holds the installer's padded line, its only one.
+
+The rest of the check boot is the same for every layout. The rehearsal's
+nobara boot checks the layout in full first (partition sizes, fstab, GRUB
+defaults). Unit tests: `GuestLayout` (the arguments and names, the
+pass-through, the ext4 bytes, the btrfs checks run against a faked
+guest). **No btrfs guest has been built yet**: a build is a QEMU run and
+needs the user's OK.
 
 - The install goes onto the same 128 GiB disk (sparse, about 22 GiB
   written; the plan refuses under about 98 GiB), on virtio this time (vda,
@@ -662,10 +693,10 @@ check boot expects the LVM layout), so nobara44 stays the default layout.
   `--snapshot`, and checks it over SSH (`check-boot.txt`). Then the qcow2
   snapshot `fresh-install` is taken.
 
-The guest dir holds `nobara44.qcow2`, `console-passphrase`,
+The guest dir holds `NAME.qcow2`, `console-passphrase`,
 `root-password`, `id_ed25519`, `uefi-vars.fd` and `vm-run-options`:
 `--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKONOBTEST --memory 4096`.
-Unit tests: `Guest` in `test_nobara_bootstrap.py`.
+Unit tests: `Guest` and `GuestLayout` in `test_nobara_bootstrap.py`.
 
 **HoltTest from this branch.** The guest is not registered in Test2 and
 has no holds.json line: holds.json only holds back a guest that classes.json
@@ -677,10 +708,45 @@ gate's HoltTest is a by-hand HoltTest1 run (`ht1.sh`, as kali's K5), from
 `~/backotter-work/nobara-wt`, with a bko-holt built from this branch
 (`build-holt.sh linux`, `HT_HOLT`), on /bkoscratch (`HT_RAM=0` under
 `cmp-run.sh --reserve-ssd`). ht1.sh reads the guest only from
-`~/backotter-work/vms/nobara44`, so the run needs a link there to the
+`~/backotter-work/vms/NAME`, so the run needs a link there to the
 build, on that one host, made with the user's OK and removed after. Its
 verify phase is the fsmeta/judge comparison. Registration, a vm-store
 publish and the corpus dump go to the main machine after the merge.
+
+**HoltTest1 of a btrfs guest** goes the same way. It has not been run:
+building the guest, the link and the run each need the user's OK. A
+btrfs guest's name is its own (`nobara44btrfsfile` below; `nobara44btrfs`
+alike), so its link `~/backotter-work/vms/nobara44btrfsfile` never
+touches nobara44's. On one KVM host `H` (picked with `testvm/pick-host`),
+from the branch's copy:
+
+```
+# The branch's copy, on H (as for nobara44; never sync-hosts from an OS branch):
+rsync -a --delete --exclude .git --exclude target ~/git/backotter-os-nobara/ "$H":backotter-work/nobara-wt/
+# The guest (a QEMU run, ~31 GiB: on /bkoscratch), then the link:
+ssh "$H" 'mkdir -p /bkoscratch/nobara-wt/tmp && cd ~/backotter-work && WEAR_TAG=guest:nobara44btrfsfile TMPDIR=/bkoscratch/nobara-wt/tmp \
+    ./cmp-run.sh --reserve-ssd 40 9 /home/m/backotter-work/nobara-wt/testvm/make-nobara.sh --fs btrfs --swap file \
+    nobara44btrfsfile /bkoscratch/rebuild-inputs/nobara44/Nobara-44-Desktop-2026-12-04.iso \
+    /bkoscratch/rebuild-inputs/nobara44-rescue/rescue-test.img /bkoscratch/nobara-wt/nobara44btrfsfile'
+ssh "$H" 'ln -sfn /bkoscratch/nobara-wt/nobara44btrfsfile ~/backotter-work/vms/nobara44btrfsfile'
+# bko-holt from this branch (build-holt.sh linux into /bkoscratch/nobara-wt/holt-bin, as alma.md's), then the run:
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:nobb1:nobara44btrfsfile HT_PORT=2695 HT_RAM=0 \
+    HT_HOLT=/bkoscratch/nobara-wt/holt-bin/bko-holt setsid -f ./cmp-run.sh --reserve-ssd 40 5 \
+    sudo -E /home/m/backotter-work/nobara-wt/testvm/holttest1d/ht1.sh nobara44btrfsfile nobb1 \
+    >/bkoscratch/nobara-wt/ht1-nobb1.log 2>&1 </dev/null'
+# After: the report, then the link goes.
+ssh "$H" 'tail -n 1 /bkoscratch/holttest1d/nobb1/nobara44btrfsfile/report.txt; rm ~/backotter-work/vms/nobara44btrfsfile'
+```
+
+The `--reserve-ssd` sizes are guesses. ram-sizes.tsv has no row for the
+guest, and the btrfs disk writes about what the ext4 one does. The run
+writes a HoltTest1 row to H's Test2 ledger, but no Test2 cell plans it:
+the guest is in no classes.json, spec or holds.json, and it is not
+published. Its verify phase is the fsmeta/judge comparison, which needs
+the user's approval as nob3's did. bko-holt's btrfs-in-LUKS restore
+(subvolumes, the swap file's NOCOW, `rootflags=subvol=@`) is what this
+run would check for Nobara in QEMU. g3's BackShot1 PASS (below) is the
+same layout on hardware.
 
 ## Real run (the A100)
 

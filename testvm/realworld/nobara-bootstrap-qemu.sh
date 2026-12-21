@@ -127,7 +127,8 @@
 # NOBARA_GUEST_SETUP=FILE run as root on it (bash -s, its output in
 # WORK_DIR/guest-setup.log), which makes the later boots ask for the
 # passphrase on the serial console.  No drive or nodrive boot.  --fs and
-# --swap work here as in a rehearsal (make-nobara.sh passes neither).  Prints
+# --swap work here as in a rehearsal (make-nobara.sh passes them for its
+# btrfs guests nobara44btrfs and nobara44btrfsfile, none for nobara44).  Prints
 # INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519, disk-passphrase),
 # WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then the guest's.
 #

@@ -925,11 +925,15 @@ checks).*  How it came out, where this section left it open:
   (each run's capture line, from result.json) and the last line get the
   table as step 10 found it.
 - Step 6 in order: the "before" listings (a boot file system that can't
-  be listed fails the run, nothing saved), the busy check, the package
-  databases' marks, the snapshots (stamp: the run's log folder name), the
-  busy check again (held: exit 4, the snapshots removed on the way out),
-  the second dump (no header kept) compared with the first: any
-  difference exits 1, `layout_changed`, nothing saved.  The comparison
+  be listed fails the run, nothing saved), the busy check, the snapshots
+  (stamp: the run's log folder name), the busy check again (held: exit
+  4, the snapshots removed on the way out), the second dump (no header
+  kept) compared with the first: any difference exits 1,
+  `layout_changed`, nothing saved; then the package databases' marks
+  (after the run's own second dump: bko-holt's package list runs `rpm
+  -qa`, which rewrites `rpmdb.sqlite-shm` and `-wal`, so marks taken
+  before it failed every live-read root on Fedora; the BB8 QEMU proof,
+  fedora44).  The comparison
   (shape.rs) keys partition tables and partitions, each device's
   signature (type, UUID, label, version), md arrays and members, VGs and
   LVs, each btrfs's devices, default subvolume and subvolumes (path,
@@ -944,8 +948,9 @@ checks).*  How it came out, where this section left it open:
   btrfs, pool or VG read live, a third dump compared within their scopes
   only; for a package database (dpkg, rpm in both places, pacman, apk,
   xbps, Portage's counter, eopkg, pkgtools) whose deepest entry is read
-  live, its marks again.  A boot file system changed, a third-dump
-  difference or a moved database tags the saved snapshot
+  live, its marks again, taken before the third dump.  A boot file
+  system changed, a third-dump difference or a moved database tags the
+  saved snapshot
   `inconsistent:boot`, `:layout` or `:packages` (open question 14; it
   stays `bko-unchecked`, the read-back skipped) and exits 1,
   `inconsistent`.  A small file system that changed is `live`, said.
@@ -1017,10 +1022,34 @@ checks).*  How it came out, where this section left it open:
   `.bko-backup-snap`) or holds a `.bko-backup-snap` that isn't a run's
   (`Swept::btrfs_live`, put in `btrfs::Facts::held`); a folder under a
   run's `.bko-backup-snap` that isn't a run's is said and left.
-- Not yet run: the per-kind fidelity proof (fsmeta/judge on a QEMU guest:
-  btrfs with root at a subvolume and at subvolid 5, snapper's read-only
-  snapshots, a nested subvolume, a swap file) and F1, F5, F6, F12, F13.
-  The root test compares every node of a snapshot-built tree with the
+- QEMU proof (2026-12-21, chopin; throwaway overlays; static bko-backup
+  63ed770b and a bko-holt built from this branch in the bundle,
+  rustic-bko .10).  fedora44 (btrfs root at subvolume `root`, `home`, a
+  nested one, ext4 /boot): a run by snapshot (/, /home `snapshot`,
+  /boot `live-unchanged`), then a run of the same quiet guest read live
+  (`room.btrfs_free_pct` 99): each restored by `bko-holt load` and judged
+  against the source recorded offline after both (0 differences, the
+  boot stage's 468; boots, SELinux 0 AVC, dumps agree), and the two
+  restores against each other: 0 differences once the snapshot run's
+  takes the live run's state for what the window since its start
+  explains (42 paths changed, 2 removed, 59 atimes read).  It found the
+  rpm marks taken before the run's own second dump (step 6 above).  A
+  third disk: a btrfs at /srv mounted at its top level (subvolid 5) with
+  `sub`, `sub/inner`, a read-only `sub-ro` and `swap` holding an active
+  swap file, and an ext4 /data: /srv `snapshot`, /srv/swap read live and
+  said; the restores of a run by live read (first) and one by snapshot
+  identical (fsmeta, 13 paths), no `.bko-backup-snap` in either, both
+  roots with the mode, owner and mtime from before the snapshot run
+  (whose mkdir and rmdir of `.bko-backup-snap` move the live root's mtime
+  and ctime).  F1 (a writer of checksummed records): / by snapshot and
+  /data (ext4) read live and said, every restored record valid, no torn
+  tail.  F12 on leap16 (btrfs, snapper, SELinux, Secure Boot): a snapper
+  timeline snapshot made while rustic-bko read the tree; the run checked,
+  its layout's subvolumes the dump's (21, the new one not among them),
+  the restore 0 differences (the boot stage's 17), boots under Secure
+  Boot, 0 AVC, snapper's read-only snapshots kept read-only, dumps agree.
+  Nothing left mounted, no snapshot, dm or loop device after any run.
+- The root test compares every node of a snapshot-built tree with the
   live file system's (type, mode, owner, size, mtime, inode, links,
   contents; the top level's root times), not xattrs, ACLs or labels.
 
@@ -1112,10 +1141,16 @@ pool of its own on a loop device).*  How it came out:
   said and left; the next run's sweep says it again and reads that pool
   live (`Swept::zfs_live`, `zfs::Facts::held`) instead of failing every
   run until it is gone.
-- Not yet run: the ZFS fidelity proof (fsmeta/judge on `ubuntu26-zfs`,
-  `void-zbm-enc`: a backup by snapshot and one by live read of the same
-  quiet guest), F1 on ZFS, F13's quota case on a guest.  LVM: part 3,
-  below.
+- QEMU proof (2026-12-21, chopin, as btrfs's above): `ubuntu26-zfs`
+  (rpool's 16 mounted datasets and bpool's /boot `snapshot`, the ESP
+  `live-unchanged`), then the same quiet guest read live
+  (`room.zfs_free_pct` 99): each restore judged against the source (0
+  differences, the boot stage's 337; boots, zpool healthy, dumps agree),
+  the two restores against each other 0 differences after the window
+  patch (37 changed, 2 removed, 5 atimes).  F1 on /root by snapshot:
+  every record valid.  F13's quota case: a dataset at 90% of a 64 MiB
+  quota read live and said, a writer in it during the backup took no
+  error.  Not run: `void-zbm-enc`.  LVM: part 3, below.
 
 *Built (BB8, part 3: LVM: backup/src/snap/lvm.rs the planner,
 snap/lvm_live.rs its maker, the watch and the facts; state's `lvm-live`;
@@ -1223,9 +1258,26 @@ came out:
   ro-mount`'s throwaway first (it would hold an LV snapshot open), checks
   each LV's tag again before `lvremove`, and the ceiling note says what
   it couldn't remove; the sweep removes the throwaways before the LVs.
-- Not yet run: the LVM fidelity proof (fsmeta/judge on `rocky10-lvm` and
-  a thin-LVM guest, BB8a, which needs the user: a backup by snapshot and
-  one by live read of the same quiet guest), F1 and F12 on guests.
+- QEMU proof (2026-12-21, cinqcent, as btrfs's above): `ubuntu26-luks`
+  (ext4 on a classic LV over LUKS2; 892 free extents): / `snapshot`, then
+  the same quiet guest with / held in `lvm-live`: each restore judged
+  against the source (0 differences, the boot stage's 332; boots, LUKS
+  open, the kept header fetched); the live run's dump differs from the
+  source's first one only in the VG's seqno (2, then 6: the snapshot
+  run's lvcreate and lvremove), which its restore keeps as its own
+  layout says; the two restores 0 differences after the window patch
+  (40 changed, 2 removed, 1 made, 7 atimes).  A third disk (VG `bb8t`, a
+  1 GiB thin pool, a 3 GiB thin LV at /srv): F1 on / (classic) and /srv
+  (thin) by snapshot, every record valid; F5 (an LV made at the facts'
+  `lvs`) exit 1 `layout_changed` naming it, nothing saved; F6 (1.6 GiB
+  written to / against a 1 GiB copy-on-write store, LVM's autoextend at
+  100) exit 1 `snapshot_overflow` naming ubuntu-lv, nothing saved; F13
+  (a writer taking the pool to 95%) exit 1 `thin_ceiling`, nothing
+  saved, the writer took no error, bb8t/srv held in `lvm-live`, the next
+  run reads it live and says so, setup again says what it held and ends
+  it.  `rocky10-lvm` can't take a classic snapshot (its VG has no free
+  extent); a thin-root guest is BB8a's, which needs the user.  Nothing
+  left mounted, no snapshot, dm or loop device after any run.
 
 ## Hooks
 

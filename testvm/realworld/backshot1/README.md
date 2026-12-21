@@ -64,7 +64,8 @@ says "leaving the stick for the internal disk", waits 5 s and leaves; renamed
 to `bs1-internal.off`, the stick starts its rescue system.  Tested there the
 same day, four times each way: `bs1-to-stick` (run on g3 through sudo, as its
 Debian isn't adopted, so not by the driver's own `to-stick`), `find-rescue` and
-`reboot`.  **A full BackShot1 run on g3 has not been done yet.**
+`reboot`.  The first full BackShot1 run on g3 passed on 2026-12-13: TUXEDO OS
+24.04, `tuxedo-24.04-20261213-191827` (docs/design/tuxedo.md).
 
 `STICK_SWITCH=yes` in `g3.conf` turns it on; the X13 and the A100 follow
 BootNext and have none.  `bs1-stick-switch` sets it:

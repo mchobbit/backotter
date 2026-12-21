@@ -25,8 +25,9 @@
 #            in slot 16 (first to boot), each target in the PCI slot its source
 #            disk has (bs2lib/illumos_t1.py slots: the dump's vdev phys_path,
 #            which is the disk's name on illumos), the decoy in the first free
-#            slot from 4
-#   verify   the restored files against the listing of that snapshot, and
+#            slot from 4, after one BIOS boot of that rescuer for a boot script
+#            that brings its network up on q35's NIC (bs2_net_any)
+#   verify  the restored files against the listing of that snapshot, and
 #            judge.py --expect against the drifted layout, with the flags
 #            bs2-host apply works out (bs2_judge_args); tier 2's restored boot
 #            keeps the rescuer's NVRAM (--uefi-vars R/vars.fd) at the source's
@@ -257,6 +258,51 @@ bs2_restore() {
     fi
 }
 
+# Tier 2's rebuild rescuer has no network as it is.  The rescuer guest (omnios60)
+# was installed on QEMU's PC machine, its NIC in slot 3: vioif0 in its
+# path_to_inst, the instance its network config names.  Under OVMF the machine is
+# q35, whose NIC takes slot 2: illumos makes it a new instance with no IP
+# interface, vioif0's config fails ("vioif0: DL_ATTACH_REQ failed: DL_SYSERR
+# (errno 22)" on the console) and SSH never answers (bs2a-20261221-0705, oi2610's
+# tier 2 case on cinqcent: "FAIL rescuer boots" after vm_wait's 26 minutes, then a
+# blank target).  Slot 3 can't be the NIC's there: it is oi2610's disk's, which
+# its target takes.  So the rebuild's throwaway rescuer (rescuer-try.qcow2, over
+# R/rescuer.qcow2) boots once first as the backup's did (BIOS, its disk alone,
+# the NIC where its config has it) and gets bs2_net_script's boot script, which
+# gives each NIC that has no IP interface a temporary DHCP address.
+# R/rescuer.qcow2 itself (the backup's, the rounds' and the verify's rescuers)
+# stays as it was.  1 (bad or harness said): the rebuild doesn't run.
+bs2_net_any() {
+    local try=$R/rescuer-try.qcow2 log=$R/logs/bs2-net.log
+    [[ -f $try ]] || { harness "rescuer setup (tier 2: no rescuer-try.qcow2 for the rescuer's network)"; return 1; }
+    resc_up "$rkey" "$try" "$R/logs/bs2-net-serial.log" ${rfw[@]+"${rfw[@]}"} --memory 3072 --disk-serials bkoresc ||
+        { bad "rescuer boots (tier 2: its BIOS boot first, for its network under OVMF: logs/bs2-net-serial.log)"; vm_down "$rkey"; return 1; }
+    bs2_net_script | shk "$rkey" > "$log" 2>&1
+    grep -qx BS2-NET-OK "$log" ||
+        { harness "rescuer setup (tier 2: the boot script for the rescuer's network under OVMF: logs/bs2-net.log)"; vm_down "$rkey"; return 1; }
+    vm_down "$rkey"
+    say "note: rebuild (tier 2): the rescuer booted once under BIOS first for a boot script that gives a NIC with no IP interface a DHCP address (q35's NIC, in slot 2, is a new vioif instance to it)"
+}
+
+# What bs2_net_any runs in the rescuer: /etc/rc2.d/S99bkonet, run at each boot
+# (milestone/multi-user's /sbin/rc2), and BS2-NET-OK once it is in place.
+bs2_net_script() {
+    cat <<'SH'
+mkdir -p /etc/rc2.d && cat > /etc/rc2.d/S99bkonet <<'RC' && chmod 744 /etc/rc2.d/S99bkonet && sync && echo BS2-NET-OK
+#!/sbin/sh
+# BackShot2's tier 2 rebuild rescuer (testvm/backshot2/ht1-bsd-bs2-illumos.sh,
+# bs2_net_any): each NIC with no IP interface gets a temporary DHCP address.
+case "$1" in start) ;; *) exit 0 ;; esac
+ifs=" `/usr/sbin/ipadm show-if -p -o ifname | /usr/bin/tr '\n' ' '`"
+for l in `/usr/sbin/dladm show-phys -p -o link`; do
+    case "$ifs" in *" $l "*) continue ;; esac
+    /usr/sbin/ipadm create-if -t "$l" && /usr/sbin/ipadm create-addr -t -T dhcp "$l/bkonet"
+done
+exit 0
+RC
+SH
+}
+
 # phase_rebuild, after its grow: each target the case's size (size_of of a
 # source disk, which the targets, the decoy and the size check after the
 # rescuer's boot read, says that disk's target; grow, the caller's, 0), and on
@@ -285,6 +331,7 @@ bs2_grow() {
                 *) o+=("${rfw[i]}") ;;
             esac
         done
+        bs2_net_any || return 1
         BS2_RFW0=(${rfw[@]+"${rfw[@]}"}) BS2_DECOY0=("${s_decoy[@]}") BS2_SAVED=1
         rfw=(${o[@]+"${o[@]}"} --uefi --no-secure-boot --uefi-vars "$R/vars.fd")
         s_decoy=(--disk-serials "${s_decoy[1]}" --disk-slots "16,$sl,$d")

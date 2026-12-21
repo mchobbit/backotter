@@ -701,6 +701,13 @@ farm proof** (below): no illumos case has run on a host.
   writes into the imported pool; real seconds and room (`ram-sizes.tsv`
   D: omnios60 7, -mirror 8, oi2610 17, oi2610-bios 11; oi2610's two are
   `slim.WHOLE`: never slimmed, so they stay off the small hosts' RAM).
+- **Farm proof, first try (bs2a-20261221-0705):** the omnios60 rescuer
+  booted under OVMF but had no network: installed on the PC machine, its
+  NIC (vioif0) is slot 3's, and q35's NIC in slot 2 is a new instance with
+  no IP interface (slot 3 is oi2610's disk's, its target's).  Since then
+  the rebuild's throwaway rescuer boots once under BIOS first and gets a
+  boot script (`/etc/rc2.d/S99bkonet`, `bs2_net_any`) that gives each NIC
+  with no IP interface a DHCP address.
 
 **Its farm proof** (Bigfoot, under its claim, from `BS2_WT=bs2all-wt`,
 after step 1 of "Farm proofs Bigfoot runs first"; holt-bin's and bko-bin's illumos builds current on

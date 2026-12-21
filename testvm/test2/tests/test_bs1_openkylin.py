@@ -740,5 +740,56 @@ class IsOpenKylin(Base):
             self.assertEqual((r.returncode, r.stdout), (0, want + "\n"), (text, ostree, r.stderr))
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class UnlockCheckGenerator(Base):
+    """bs1-backup's unlock_check on openKylin's ostree (the A100's
+    2026-12-21 preflight): bs1-adopt records family D with the generator
+    initramfs-tools (bs1-luks's lk_generator, af8b550b), and bko-holt dump
+    calls it prebuilt.  That pairing passes only through openkylin_ith
+    (openKylin, and update-initramfs ostree-aware); everything else keeps the
+    exact comparison."""
+
+    def check(self, family="D", gen="initramfs-tools", dumped="prebuilt", kylin=True, ostree_ith=True):
+        rec = self.t / "luks-unlock"
+        rec.write_text(f"family={family} generator={gen} label=bs1-a100 path=/backshot1/keys/disk-passphrase "
+                       f"fstype=ext4 wait=30 volumes='nvme0n1p3_crypt:x:{family}'\n")
+        (self.t / "layout.json").write_text(
+            '{"boot": {"initramfs": {"generator": "%s"}}}\n' % dumped if dumped else '{"boot": {}}\n')
+        exe(self.bin / "update-initramfs",
+            "#!/bin/sh\n" + ('# writes /boot/ostree/$osname-$csum/initramfs-$k.img\n' if ostree_ith else "") + "exit 0\n")
+        script = (f'HERE="{self.t}"\nLUKS_REC="{rec}"\ndisk=/dev/nvme0n1\n'
+                  'luks_devices() { :; }\n'
+                  f'is_openkylin() {{ {"true" if kylin else "false"}; }}\n'
+                  'unlock_mode() { echo "unlock_mode $*"; }\n'
+                  + function(COMMON, "luks_rec")
+                  + function(BACKUP, "openkylin_ith")
+                  + function(BACKUP, "unlock_check")
+                  + f'unlock_check "{self.t}/layout.json" || echo "refused"\n')
+        return self.bash(script)
+
+    def test_openkylins_pairing_passes(self):
+        r = self.check()
+        self.assertEqual((r.returncode, r.stdout), (0, f"unlock_mode /dev/nvme0n1 {self.t}/layout.json\n"), r.stderr)
+
+    def test_same_generator_passes(self):
+        for gen in ("initramfs-tools", "dracut"):
+            r = self.check(gen=gen, dumped=gen, kylin=False, ostree_ith=False)
+            self.assertEqual((r.returncode, r.stdout), (0, f"unlock_mode /dev/nvme0n1 {self.t}/layout.json\n"), (gen, r.stderr))
+
+    def test_strict_everywhere_else(self):
+        for kw in ({"kylin": False},                          # not openKylin
+                   {"ostree_ith": False},                     # stock initramfs-tools
+                   {"family": "S"},                           # not family D
+                   {"gen": "dracut"},                         # not initramfs-tools
+                   {"dumped": "dracut"},                      # the dump says neither
+                   {"dumped": None},                          # the dump says none
+                   {"gen": "prebuilt", "dumped": "initramfs-tools"}):   # the other way round
+            r = self.check(**kw)
+            self.assertEqual(r.returncode, 0, (kw, r.stderr))
+            self.assertIn("was written for", r.stdout, kw)
+            self.assertTrue(r.stdout.endswith("bs1-adopt again\nrefused\n"), (kw, r.stdout))
+            self.assertNotIn("unlock_mode", r.stdout, kw)
+
+
 if __name__ == "__main__":
     unittest.main()

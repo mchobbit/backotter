@@ -456,10 +456,23 @@ if is_ostree || is_abroot || is_steamos || is_sysupdate; then
         ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
     done
 fi
+# openkylin_ith: openKylin with its ostree-aware initramfs-tools (bs1-luks's
+# lk_ostree_ith: update-initramfs writes under /boot/ostree/).  bs1-adopt
+# records family D with the generator initramfs-tools there (lk_generator,
+# af8b550b), which bko-holt dump calls prebuilt (its load refuses ostree
+# with LUKS: the restore remakes nothing there), so unlock_check takes that
+# pairing here and nowhere else.
+openkylin_ith() {
+    local u
+    is_openkylin || return 1
+    u=$(command -v update-initramfs) || return 1
+    grep -qF /boot/ostree "$u" 2>/dev/null
+}
 # unlock_check LAYOUT: unlock_mode's lines, after checking the drive's key
 # against every LUKS volume and the record's initramfs generator against
 # the dump's (not for family N: bko-holt's dump names no generator on
-# NixOS); false with the reason if one fails.
+# NixOS; openKylin's initramfs-tools record against the dump's prebuilt:
+# openkylin_ith); false with the reason if one fails.
 unlock_check() {
     local key=$HERE/keys/disk-passphrase gen dumped
     if [[ -n $(luks_devices "$disk") ]]; then
@@ -475,7 +488,10 @@ unlock_check() {
     gen=$(luks_rec generator) || gen=
     if [[ -n $gen && $(luks_rec family) =~ ^[SDEBPR]$ ]]; then
         dumped=$(python3 -c 'import json, sys; print(((json.load(open(sys.argv[1])).get("boot") or {}).get("initramfs") or {}).get("generator") or "")' "$1")
-        [[ $dumped == "$gen" ]] || { echo "$LUKS_REC was written for $gen's initramfs, but bko-holt dump says ${dumped:-none}: bs1-adopt again"; return 1; }
+        if [[ $dumped != "$gen" ]] && ! { [[ $gen == initramfs-tools && $dumped == prebuilt && $(luks_rec family) == D ]] && openkylin_ith; }; then
+            echo "$LUKS_REC was written for $gen's initramfs, but bko-holt dump says ${dumped:-none}: bs1-adopt again"
+            return 1
+        fi
     fi
     # Family U (KDE Linux): its addon on the ESP, which the backup takes.
     if [[ $(luks_rec family) == U && ! -f $(luks_rec esp)/$(luks_rec image) ]]; then

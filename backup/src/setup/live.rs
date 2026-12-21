@@ -121,15 +121,21 @@ impl SetupHost for System {
         if systemd_runs() {
             return Ok(Scheduler::Systemd);
         }
-        if let Some(c) = schedule::cron_reader(&processes()) {
+        if let Some((daemon, exe)) = schedule::cron_reader(&processes()) {
             if Path::new("/etc/cron.d").is_dir() {
-                return Ok(Scheduler::Cron(c));
+                // dcron's /etc/cron.d lines have no user field: told by
+                // its program (an unreadable one is taken as cronie's).
+                let dcron = std::fs::read(&exe).is_ok_and(|b| schedule::is_dcron(&b));
+                return Ok(Scheduler::Cron {
+                    daemon,
+                    user_field: !dcron,
+                });
             }
         }
         Err(Stop::new(
             Exit::Refused,
             "no_scheduler",
-            "nothing here would start the daily runs: systemd isn't the init, and no cron daemon that reads /etc/cron.d (cron, cronie's or dcron's crond) is running; start one (busybox's crond reads only its crontabs), then run setup again",
+            "nothing here would start the daily runs: systemd isn't the init, and no cron daemon that reads /etc/cron.d (cron, cronie's or dcron's crond, with /etc/cron.d there) is running; start one (busybox's crond reads only its crontabs), then run setup again",
         ))
     }
 
@@ -191,13 +197,24 @@ impl SetupHost for System {
                         .map_or_else(|| "next: not known yet".into(), |n| format!("next {n}"))
                 ));
             }
-            Scheduler::Cron(daemon) => {
+            Scheduler::Cron { daemon, user_field } => {
                 let (m, h) = schedule::cron_time(seed);
+                let logger = ["/usr/bin/logger", "/bin/logger"]
+                    .into_iter()
+                    .find(|p| Path::new(p).is_file());
                 put(
                     Path::new(schedule::CRON_FILE),
-                    &schedule::cron_file(&exe_s, m, h),
+                    &schedule::cron_file(&exe_s, m, h, *user_field, logger),
                 )
                 .map_err(|e| failed("schedule", e))?;
+                if logger.is_none() {
+                    said.push("no logger here: the cron job's own output goes nowhere (each run's log is in /var/log/backotter)".into());
+                }
+                if !user_field {
+                    said.push(format!(
+                        "{daemon} is dcron: its /etc/cron.d line has no user field (root's); dcron isn't checked by a run of the job here"
+                    ));
+                }
                 if schedule::cron_reader(&processes()).is_none() {
                     return Err(failed(
                         "schedule",
@@ -233,11 +250,7 @@ impl SetupHost for System {
             return o.ok().then(|| schedule::next_elapse(&o.stdout)).flatten();
         }
         let text = std::fs::read_to_string(schedule::CRON_FILE).ok()?;
-        let line = text
-            .lines()
-            .find(|l| l.contains(" root ") && !l.starts_with('#'))?;
-        let mut words = line.split_whitespace();
-        let (minute, hour) = (words.next()?, words.next()?);
+        let (minute, hour) = schedule::cron_line_time(&text)?;
         Some(format!("daily at {hour:0>2}:{minute:0>2} (cron)"))
     }
 

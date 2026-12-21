@@ -11,7 +11,9 @@
 //! - `sequence`: one line, the last system.json's `sequence`;
 //! - `layouts-since`: `{"repository_id", "layouts_since"}`, the time for
 //!   that repository alone;
-//! - `sticks.json`: each stick written (`stick_id`, `written`, `sequence`).
+//! - `sticks.json`: each stick written (`stick_id`, `written`, `sequence`);
+//! - `setup-made`: only between a setup that made a repository and stopped
+//!   and the next setup (`SETUP_MADE`).
 //!
 //! These are the tool's own files: the directory and each file must be
 //! the tool's user's and closed to everyone else (0700, 0600); every write
@@ -41,6 +43,12 @@ pub const READ_ALL: &str = "read-all";
 /// The packs a prune or a repair wrote, one whole ID a line, while their
 /// read in full is owed (Run step 14, 5).
 pub const READ_PACKS: &str = "read-packs";
+
+/// Written by a setup that made a new repository and stopped before its
+/// state was written: `{"install_id", "repository_id"}`, so setup run
+/// again takes that repository (empty, its own) as this machine's without
+/// asking, under the same install ID.  Removed once setup writes the state.
+pub const SETUP_MADE: &str = "setup-made";
 
 pub const STICKS_FORMAT: &str = "bko-backup-sticks";
 
@@ -469,6 +477,135 @@ pub fn read_state_file(dir: &Path, name: &str) -> Result<Option<String>, String>
     read_own(dir, name, 64 << 20)
 }
 
+/// One change of `replace_all`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// NAME written with these bytes.
+    Write(Vec<u8>),
+    /// NAME removed (nothing when it isn't there).
+    Remove,
+}
+
+/// The file a change of NAME is staged in, and the one its earlier copy
+/// is held in until every change is made.
+fn staged(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    (
+        dir.join(format!("{name}.staged")),
+        dir.join(format!("{name}.old")),
+    )
+}
+
+/// P zeroed (when SECRET) and removed; nothing when it isn't there.
+fn drop_file(p: &Path, secret: bool) {
+    if let Ok(m) = std::fs::symlink_metadata(p) {
+        if secret && m.is_file() {
+            crate::run::zero_file(p, m.len());
+        }
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// CHANGES made in DIR (made when missing) as one: every new file written
+/// first (`NAME.staged`, 0600, synced), each earlier file held as
+/// `NAME.old` (a hard link), then the renames and removals in the order
+/// given, one after another, the directory synced.  One that fails undoes
+/// those before it (the earlier files back).  The held copies go last,
+/// zeroed first when NAME is in SECRETS (an earlier password's blocks
+/// aren't left as they were).  Put the file that makes the others count
+/// (config.json) last.
+///
+/// # Errors
+///
+/// Why not; the files are then as they were.
+pub fn replace_all(dir: &Path, changes: &[(&str, Change)], secrets: &[&str]) -> Result<(), String> {
+    ensure_dir(dir)?;
+    let secret = |n: &str| secrets.contains(&n);
+    // Leftovers of a setup that was killed between its renames: a held
+    // copy that is still the file itself (killed before its rename) is
+    // only unlinked, never zeroed.
+    for (name, _) in changes {
+        let (st, old) = staged(dir, name);
+        drop_file(&st, true);
+        let live = std::fs::symlink_metadata(dir.join(name)).ok();
+        let same = std::fs::symlink_metadata(&old)
+            .ok()
+            .zip(live)
+            .is_some_and(|(a, b)| a.ino() == b.ino() && a.dev() == b.dev());
+        drop_file(&old, !same);
+    }
+    let clean = |upto: usize| {
+        for (name, _) in &changes[..upto] {
+            let (st, old) = staged(dir, name);
+            drop_file(&st, secret(name));
+            let _ = std::fs::remove_file(&old);
+        }
+    };
+    for (i, (name, c)) in changes.iter().enumerate() {
+        let (st, old) = staged(dir, name);
+        let p = dir.join(name);
+        let r = (|| -> std::io::Result<()> {
+            if let Change::Write(bytes) = c {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&st)?;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+            }
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.is_file() => std::fs::hard_link(&p, &old),
+                Ok(_) => Err(std::io::Error::other("not a plain file")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        })();
+        if let Err(e) = r {
+            clean(i + 1);
+            return Err(format!("can't write {}: {e}", p.display()));
+        }
+    }
+    let sync = || std::fs::File::open(dir).and_then(|d| d.sync_all());
+    sync().map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (i, (name, c)) in changes.iter().enumerate() {
+        let (st, _) = staged(dir, name);
+        let p = dir.join(name);
+        let r = match c {
+            Change::Write(_) => std::fs::rename(&st, &p),
+            Change::Remove => match std::fs::remove_file(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                r => r,
+            },
+        };
+        if let Err(e) = r {
+            // Back as they were: each earlier file, or none where there
+            // was none.
+            for (name, _) in &changes[..i] {
+                let (_, old) = staged(dir, name);
+                let p = dir.join(name);
+                if old.exists() {
+                    let _ = std::fs::rename(&old, &p);
+                } else {
+                    drop_file(&p, secret(name));
+                }
+            }
+            clean(changes.len());
+            let _ = sync();
+            return Err(format!(
+                "can't put {} in place: {e}; the earlier files are back",
+                p.display()
+            ));
+        }
+    }
+    sync().map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, _) in changes {
+        let (_, old) = staged(dir, name);
+        drop_file(&old, secret(name));
+    }
+    sync().map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// Removes NAME from DIR, then syncs DIR; nothing when it isn't there.
 ///
 /// # Errors
@@ -506,6 +643,72 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn replaced_as_one() {
+        let t = bko_holt::testutil::TempDir::new("bkob-state-all");
+        let d = set_up(&t);
+        write_file(&d, REST_URL, b"rest:http://u:p@h/x").unwrap();
+        // The earlier password, held open: its inode is zeroed after.
+        let old_pw = std::fs::File::open(d.join(PASSWORD)).unwrap();
+        replace_all(
+            &d,
+            &[
+                (PASSWORD, Change::Write(b"new horse".to_vec())),
+                (REST_URL, Change::Remove),
+                (CONFIG, Change::Write(minimal().into_bytes())),
+            ],
+            &[PASSWORD, REST_URL],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(d.join(PASSWORD)).unwrap(), b"new horse");
+        assert_eq!(mode(&d.join(PASSWORD)), 0o600);
+        assert!(!d.join(REST_URL).exists());
+        let mut was = Vec::new();
+        std::io::Read::read_to_end(&mut &old_pw, &mut was).unwrap();
+        assert!(was.iter().all(|b| *b == 0), "the earlier password zeroed");
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| Path::new(n)
+                .extension()
+                .is_none_or(|e| e != "old" && e != "staged")),
+            "{names:?}"
+        );
+        // A rename that fails (CONFIG's place a folder): the earlier files
+        // back, the password with them.
+        std::fs::remove_file(d.join(CONFIG)).unwrap();
+        std::fs::create_dir(d.join(CONFIG)).unwrap();
+        std::fs::write(d.join(CONFIG).join("x"), b"x").unwrap();
+        let e = replace_all(
+            &d,
+            &[
+                (INSTALL_ID, Change::Write(b"x\n".to_vec())),
+                (PASSWORD, Change::Write(b"third horse".to_vec())),
+                (CONFIG, Change::Write(b"{}".to_vec())),
+            ],
+            &[PASSWORD],
+        )
+        .unwrap_err();
+        assert!(e.contains(CONFIG), "{e}");
+        assert_eq!(std::fs::read(d.join(PASSWORD)).unwrap(), b"new horse");
+        assert_eq!(
+            std::fs::read_to_string(d.join(INSTALL_ID)).unwrap(),
+            "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0\n"
+        );
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| Path::new(n)
+                .extension()
+                .is_none_or(|e| e != "old" && e != "staged")),
+            "{names:?}"
+        );
     }
 
     #[test]

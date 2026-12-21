@@ -3,6 +3,8 @@
 //! checked live before setup says it is set up.  The texts and the checks'
 //! readings are here; the host writes the files and runs the commands.
 
+use std::fmt::Write as _;
+
 /// Where the units and the cron file go.
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 pub const TIMER: &str = "bko-backup.timer";
@@ -14,8 +16,10 @@ pub const CRON_FILE: &str = "/etc/cron.d/bko-backup";
 pub enum Scheduler {
     /// systemd is the init (`/run/systemd/system`): the timer.
     Systemd,
-    /// A cron daemon that reads `/etc/cron.d` is running (its name).
-    Cron(String),
+    /// A cron daemon that reads `/etc/cron.d` is running: how it is shown,
+    /// and whether its lines there name the user (cronie's, Debian's and
+    /// Vixie's do; dcron's run as root and have no such field).
+    Cron { daemon: String, user_field: bool },
 }
 
 /// The service: one run, never prompting, at low priority.  Exit 4 (a
@@ -60,18 +64,52 @@ WantedBy=timers.target
 }
 
 /// The cron file: daily at MINUTE past HOUR (chosen at random by setup,
-/// as the timer's delay spreads runs), as root, its output to the
-/// journal's or syslog's `logger` when there is one (the run keeps its
-/// own log either way).
-pub fn cron_file(exe: &str, minute: u32, hour: u32) -> String {
-    format!(
-        "\
-# Written by bko-backup setup; setup writes it again (docs/design/bko-backup.md).
-SHELL=/bin/sh
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-{minute} {hour} * * * root {exe} run >/dev/null 2>&1
-"
-    )
+/// as the timer's delay spreads runs), as root (`USER_FIELD`: the line
+/// names it, as cronie's and Debian's cron read /etc/cron.d; dcron's
+/// lines have no user field and set no variables), its output to LOGGER
+/// (`logger -t bko-backup`, the journal's or syslog's) when there is one,
+/// else nowhere (the run keeps its own log either way).
+pub fn cron_file(
+    exe: &str,
+    minute: u32,
+    hour: u32,
+    user_field: bool,
+    logger: Option<&str>,
+) -> String {
+    let out = logger.map_or_else(
+        || ">/dev/null 2>&1".to_string(),
+        |l| format!("2>&1 | {l} -t bko-backup"),
+    );
+    let mut s = String::from(
+        "# Written by bko-backup setup; setup writes it again (docs/design/bko-backup.md).\n",
+    );
+    if user_field {
+        s.push_str(
+            "SHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+        );
+        let _ = writeln!(s, "{minute} {hour} * * * root {exe} run {out}");
+    } else {
+        let _ = writeln!(s, "{minute} {hour} * * * {exe} run {out}");
+    }
+    s
+}
+
+/// The minute and hour of the cron file TEXT's line, as `cron_file`
+/// writes it (with a user field or without).
+pub fn cron_line_time(text: &str) -> Option<(String, String)> {
+    let line = text
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains(" run ") && l.contains("bko-backup"))?;
+    let mut words = line.split_whitespace();
+    Some((words.next()?.to_string(), words.next()?.to_string()))
+}
+
+/// Whether PROGRAM (a cron daemon's file) is dcron's crond, whose
+/// /etc/cron.d lines have no user field: its log line names it ("dillon's
+/// cron daemon"), and only it signals itself through `cron.update`.
+pub fn is_dcron(program: &[u8]) -> bool {
+    let has = |n: &[u8]| program.windows(n.len()).any(|w| w == n);
+    has(b"dillon's cron daemon") || has(b"cron.update")
 }
 
 /// The time of day a cron file's line runs at, from SEED (random bytes):
@@ -83,15 +121,15 @@ pub fn cron_time(seed: u32) -> (u32, u32) {
 /// The cron daemon that reads `/etc/cron.d`, among PROCS (each process's
 /// name, `comm`, and the file it runs, `/proc/PID/exe`): Debian's and
 /// Vixie's `cron`, cronie's and dcron's `crond`; busybox's crond reads only
-/// its crontabs folder, so not it.
-pub fn cron_reader(procs: &[(String, String)]) -> Option<String> {
+/// its crontabs folder, so not it.  How it is shown, and its program.
+pub fn cron_reader(procs: &[(String, String)]) -> Option<(String, String)> {
     procs
         .iter()
         .find(|(comm, exe)| {
             matches!(comm.as_str(), "cron" | "crond")
                 && !exe.rsplit('/').next().unwrap_or("").starts_with("busybox")
         })
-        .map(|(comm, exe)| format!("{comm} ({exe})"))
+        .map(|(comm, exe)| (format!("{comm} ({exe})"), exe.clone()))
 }
 
 /// Whether `systemctl list-timers --all --no-legend bko-backup.timer`'s
@@ -137,8 +175,26 @@ mod tests {
 
     #[test]
     fn cron() {
-        let c = cron_file("/usr/local/sbin/bko-backup", 7, 3);
-        assert!(c.contains("\n7 3 * * * root /usr/local/sbin/bko-backup run >/dev/null 2>&1\n"));
+        let exe = "/usr/local/lib/backotter/bko-backup";
+        let c = cron_file(exe, 7, 3, true, None);
+        assert!(
+            c.contains(&format!("\n7 3 * * * root {exe} run >/dev/null 2>&1\n")),
+            "{c}"
+        );
+        assert!(c.contains("\nSHELL=/bin/sh\n"));
+        assert_eq!(cron_line_time(&c), Some(("7".into(), "3".into())));
+        let c = cron_file(exe, 59, 23, false, Some("/usr/bin/logger"));
+        assert!(
+            c.contains(&format!(
+                "\n59 23 * * * {exe} run 2>&1 | /usr/bin/logger -t bko-backup\n"
+            )),
+            "{c}"
+        );
+        assert!(!c.contains("SHELL=") && !c.contains(" root "), "{c}");
+        assert_eq!(cron_line_time(&c), Some(("59".into(), "23".into())));
+        assert!(is_dcron(b"..crond 4.5 dillon's cron daemon, started.."));
+        assert!(is_dcron(b"..cron.update.."));
+        assert!(!is_dcron(b"..cronie /etc/cron.d SYSCRONTAB.."));
         assert_eq!(cron_time(0), (0, 0));
         assert_eq!(cron_time(61), (1, 1));
         let (m, h) = cron_time(u32::MAX);
@@ -146,11 +202,11 @@ mod tests {
         let p = |c: &str, e: &str| (c.to_string(), e.to_string());
         assert_eq!(
             cron_reader(&[p("sshd", "/usr/sbin/sshd"), p("crond", "/usr/sbin/crond")]),
-            Some("crond (/usr/sbin/crond)".into())
+            Some(("crond (/usr/sbin/crond)".into(), "/usr/sbin/crond".into()))
         );
         assert_eq!(
-            cron_reader(&[p("cron", "/usr/sbin/cron")]).as_deref(),
-            Some("cron (/usr/sbin/cron)")
+            cron_reader(&[p("cron", "/usr/sbin/cron")]).map(|c| c.0),
+            Some("cron (/usr/sbin/cron)".into())
         );
         assert_eq!(cron_reader(&[p("crond", "/bin/busybox")]), None);
         assert_eq!(cron_reader(&[p("crond", "/bin/busybox.static")]), None);

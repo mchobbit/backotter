@@ -371,19 +371,40 @@ install.rs, schedule.rs, live.rs the machine's), backup/src/status.rs;
 `bko-backup setup [--answers FILE] [--new-id]`, `status [--json]`;
 whole-setup test tests/setup_whole.rs with rustic-bko .10 and bko-holt, no
 root).*  Where this section left it open:
-- Order: refusals, the bundle found and checked, then the target (step
-  4) before the disks (step 3), so the target's file system is never offered to be left out
-  and a disk holding it can't be recorded (a target on a disk the system
-  needs is refused, exit 3).  The dry run's checks (`tree::plan`, the
-  other disks) run on the layout as runs will dump it (`--only-disk` per
+- Order: refusals, the bundle found and checked (and `/usr/local/lib`,
+  `/usr/local/sbin` and the folders above them closed to other users),
+  then the target (step 4) before the disks (step 3), so the target's
+  file system is never offered to be left out and a disk holding it
+  can't be recorded (a target on a disk the system needs is refused,
+  exit 3).  Each offer shows where the file system is mounted; one whose
+  own files runs would otherwise back up (mounted from an internal disk,
+  or named in fstab without `nofail`) is said to be then in no backup
+  and taken only when confirmed (an answers file's
+  `target.holds_data_ok`).  The dry run's checks (`tree::plan`, the other
+  disks) run on the layout as runs will dump it (`--only-disk` per
   recorded disk), and its capture table is shown; only then is the
-  bundle installed and the target touched.  An existing repository is
-  opened and judged right after its password; every other question
-  (keyboard, hint, recovery key yes or no, excludes) is answered before a
-  new repository is made, so a setup that stops leaves none behind.  The
-  state is written only at the end: a setup that stops leaves the
-  earlier one as it was (the installed bundle, or a repository made
-  before a recovery key failed, is said).
+  target touched.  An existing repository is opened and judged right
+  after its password; every other question (keyboard, hint, recovery key
+  yes or no, excludes) is answered, and the recovery words shown and
+  typed back (or their file written), before a new repository is made;
+  the machine's folder on a store is made with it.  The bundle is
+  written and checked beside the installed one once the dry run's checks
+  pass (setup runs that copy's rustic-bko), put in place only after the
+  repository is judged and made (a setup that stops before removes it,
+  the earlier bundle untouched), and the state
+  written last, as one change (every file staged, then renamed in turn,
+  config.json last; one that fails puts the earlier files back; an
+  earlier password or REST URL zeroed once replaced).  A setup that stops
+  before a new repository is made leaves none, nor a words file (one it
+  wrote is zeroed and removed); one that stops after says so and leaves
+  `setup-made` (`{"install_id", "repository_id", "recovery_key"}`) in
+  `/var/lib/backotter`, so setup again takes that repository, empty, as
+  this machine's without asking, under its install ID.
+- Signals: SIGINT, SIGTERM or SIGHUP at a prompt ends setup at once
+  (the terminal's echo put back; nothing is written while a prompt
+  waits).  Between prompts it stops setup before the next step that
+  writes (exit 1, `interrupted`), stops rustic-bko as in a run, and no
+  first run starts after it.
 - Refusals before anything is written: not root; a container and the
   rest of "Refused in v1" (`special::check`); what the dump refuses; a
   token-only LUKS volume on a recorded disk (exit 3, decision 11, judged
@@ -395,21 +416,29 @@ root).*  Where this section left it open:
   (names can change between boots).  Removable and USB disks are said,
   never offered.  A ZFS pool is left out by its name (`left_out`'s
   dataset form); a file system without a UUID can't be left out (record
-  its disk).  An answers file must answer every such disk, and each of
-  its entries must name one (exit 2 otherwise).
-- The install ID: the earlier setup's; `--new-id` a new one; a first
-  setup a new UUID, or `root-<uuid>` (the root file system's UUID, as
-  bko-stick-backup names it) when the chosen local store already has that
-  folder.  A plugged-in stick's `root-<uuid>` isn't looked for (BB10,
-  said).
+  its disk), nor one that is also on a disk the system needs (a pool, LV
+  or md array across both).  An answers file must answer every such
+  disk, and each of its entries must name one (exit 2 otherwise).
+- The install ID: the earlier setup's; `--new-id` a new one; that of
+  `setup-made`'s repository; a first setup a new UUID, or `root-<uuid>`
+  (the root file system's UUID, as bko-stick-backup names it) when the
+  chosen local store already has that folder.  Root file system UUIDs
+  repeat on machines cloned from one image, so a `root-<uuid>` folder
+  whose newest snapshot's system.json names another DMI system UUID than
+  this machine's is refused (exit 3, `another_machine`, "`setup
+  --new-id`"); one with no snapshot is adopted only when confirmed, as
+  every empty repository.  A plugged-in stick's `root-<uuid>` isn't looked
+  for (BB10, said).
 - Adoption (step 5): the repository there is probed with a password no
   one types (wrong password: there; no config: none).  An existing one
   is opened with the password typed (three tries; an answers file's
   one), then its newest snapshot's system.json is read as Run step 1
   reads it: this install ID adopts; no snapshot adopts only when the
-  person (`adopt_empty`) says it is this machine's (else exit 3,
-  `not_adopted`); another install ID, or a newest snapshot with no
-  readable system.json, is exit 3 (`another_machine`), as every run.
+  person (`adopt_empty`) says it is this machine's, or `setup-made` names
+  it (else exit 3, `not_adopted`); another install ID, or a newest
+  snapshot with no readable system.json (one whose tree is no longer in
+  the index counts as such when nothing newer is readable, never as "no
+  snapshot"), is exit 3 (`another_machine`), as every run.
 - The keyboard (step 6): offered from the dump's `canonical`, its xkb,
   boot prompt and desktop layouts (XKB names, deduplicated), or "over
   SSH", or typed (`de`, `de(nodeadkeys)`).  A console map reaches setup
@@ -419,28 +448,41 @@ root).*  Where this section left it open:
   when it holds the password or is most of it.
 - Keys (step 8): `config.json` gains `recovery_key` (true once a key was
   added and opened the repository), which README.txt says.  Setup again
-  on the same repository keeps it true when no new key is made.  With an
-  answers file, `recovery_words_file` (a new 0600 file) gets the words
-  and the type-back is skipped; at a terminal, the words go off the
-  screen (scroll-back too) before two are typed back, three tries.
+  on the same repository keeps it true when no new key is made; at a
+  terminal another one is then offered with the default no (setup can't
+  take an earlier key away: `key remove` isn't driven).  With an answers
+  file, `recovery_words_file` (a new 0600 file, in a folder that is
+  there, neither under `/run/bko-backup` nor on the target's file
+  system) gets the words and the type-back is skipped; at a terminal,
+  the words go off the screen (scroll-back too) before two are typed
+  back, three tries, and the words typed back go off it after.
 - Hooks (step 10): an answers file with any is refused (BB9); hooks in
   an earlier `config.json` are kept, said (runs refuse them).
-- Step 11: the service runs `/usr/local/sbin/bko-backup run`
-  (`Type=oneshot`, `Nice=10`, idle I/O, exit 4 counted a success: the
-  timer tries again), the timer daily, `Persistent=true`, spread over an
-  hour; it must be active and listed after `enable --now`.  Without
-  systemd, `/etc/cron.d/bko-backup` at a random minute and hour; an
-  earlier setup's cron file goes when the timer takes over.  The first
-  run, when asked for, starts after setup's lock is released.
+- Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`,
+  the file `bundle::verify` checks, never the `/usr/local/sbin` link
+  (that is for people to type) (`Type=oneshot`, `Nice=10`, idle I/O,
+  exit 4 counted a success: the timer tries again), the timer daily,
+  `Persistent=true`, spread over an hour; it must be active and listed
+  after `enable --now`.  Without systemd, `/etc/cron.d/bko-backup` at a
+  random minute and hour, the job's output to `logger -t bko-backup`
+  where there is one; dcron (told by its program: "dillon's cron daemon",
+  `cron.update`) reads that folder's lines without a user field and
+  without variable lines, so its line has neither (not checked on a
+  dcron machine yet).  "Live" for cron is only that the daemon still
+  runs; a job isn't run to prove it.  An earlier setup's cron file goes
+  when the timer takes over.  The first run, when asked for, starts
+  after setup's lock is released.
 - The bundle (step 2, open question 2): from the running bko-backup's
   folder (or the answers' `bundle`), its SHA256SUMS there or one folder
   up (`linux-<arch>/NAME` lines; other architectures' passed over).
   Every file is checked against the sums, and the running program must
   be the bundle's bko-backup, before anything is copied; then
-  `/usr/local/lib/backotter/` (each file written new, synced, renamed;
-  SHA256SUMS flat) and the link `/usr/local/sbin/bko-backup`.  A file
-  there that isn't a link is refused.  An identical bundle is left as
-  it is.
+  `/usr/local/lib/backotter/` (the new bundle written whole into
+  `.backotter.new` beside it, synced and checked as a run checks it,
+  then exchanged with the old one in one step, `renameat2
+  RENAME_EXCHANGE`, or moved in where the file system can't; SHA256SUMS
+  flat) and the link `/usr/local/sbin/bko-backup`.  A file there that
+  isn't a link is refused.  An identical bundle is left as it is.
 - `status`: no lock, nothing written (the repository opened as a dry
   run opens it); the last 5 runs' result.json, the newest checked
   snapshot (and its system.json's `sequence`), the `bko-unchecked` ones,

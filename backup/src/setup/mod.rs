@@ -6,18 +6,31 @@
 //!
 //! In order: refused early (not root, not Linux, a container, a system
 //! the dump or "Refused in v1" refuses, nothing to start runs with); the
-//! bundle found and checked; the target asked (before the disks, so the
-//! target's file system is never offered to be left out nor its disk to be
-//! recorded); the disks recorded and the left-out list; the dry run's
-//! checks on the layout as runs will dump it (a token-only LUKS volume
-//! refused), and its capture table; the bundle installed; the target
-//! mounted and the store opened, the install ID chosen;
-//! the repository made, or adopted when its newest snapshot names this
-//! install ID (an empty one only when the person says it is this
-//! machine's; another machine's refused, exit 3); the keyboard as XKB
-//! names; the hint; the recovery key; the LUKS listing; the excludes;
-//! then `/var/lib/backotter/` written and the timer or cron file checked
-//! live.  Each answer is checked here, whoever gave it (`ask.rs`).
+//! bundle found and checked, and where it goes closed to other users; the
+//! target asked (before the disks, so the target's file system is never
+//! offered to be left out nor its disk to be recorded; one whose own files
+//! would otherwise be backed up only when confirmed); the disks recorded
+//! and the left-out list; the dry run's checks on the layout as runs will
+//! dump it (a token-only LUKS volume refused), and its capture table; the
+//! target mounted and the store opened, the install ID chosen; an
+//! existing repository opened and judged: adopted when its newest snapshot
+//! names this install ID (an empty one only when the person says it is
+//! this machine's, or an earlier setup made it; another machine's
+//! refused, exit 3); the keyboard as XKB names; the hint; the recovery key
+//! asked; the excludes; the recovery words shown and typed back (or
+//! written); only then a new repository made (and the machine's folder on
+//! a store) and the recovery key added; the LUKS listing; the bundle
+//! (written and checked beside the installed one before the target is
+//! touched, its rustic-bko the one setup runs) put in place;
+//! `/var/lib/backotter/` written as one change; the timer or
+//! cron file checked live.  Each answer is checked here, whoever gave it
+//! (`ask.rs`).
+//!
+//! A signal (SIGINT, SIGTERM, SIGHUP) at a prompt ends setup at once,
+//! the terminal's echo put back: nothing is written while a prompt waits.
+//! Elsewhere it stops setup at the next step that would write, and stops
+//! rustic-bko as in a run.  A setup that stops after making a repository
+//! says so and leaves `state::SETUP_MADE`, so setup again takes it.
 //!
 //! Left to later build steps, said or refused, never silent: database
 //! hooks (BB9: an answers file with any is refused; config.json's own are
@@ -51,6 +64,7 @@ use bko_holt::json::Value;
 use disks::{Choice, Role};
 use schedule::Scheduler;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What setup says of a password hint (rescue-screens.md: two wrong
 /// passwords show it to whoever has the stick).
@@ -170,10 +184,42 @@ pub fn setup(
     done
 }
 
-/// What setup finds from an earlier setup: the install ID and config.
+/// What setup finds from an earlier setup: the install ID and config,
+/// and the repository a setup made and didn't finish (`state::SETUP_MADE`).
 struct Previous {
     id: Option<InstallId>,
     config: Option<Config>,
+    made: Option<Made>,
+}
+
+/// `state::SETUP_MADE`'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Made {
+    install_id: InstallId,
+    repository_id: String,
+    /// The recovery key was added to it.
+    recovery_key: bool,
+}
+
+fn made_json(m: &Made) -> String {
+    bko_holt::json::Obj::new()
+        .set("install_id", m.install_id.as_str())
+        .set("repository_id", m.repository_id.as_str())
+        .set("recovery_key", m.recovery_key)
+        .build()
+        .pretty()
+}
+
+fn parse_made(t: &str) -> Option<Made> {
+    let v = bko_holt::json::parse(t).ok()?;
+    Some(Made {
+        install_id: InstallId::parse(v.get_str("install_id")?).ok()?,
+        repository_id: v
+            .get_str("repository_id")
+            .filter(|r| crate::rustic::parse::is_id(r))?
+            .to_string(),
+        recovery_key: matches!(v.get("recovery_key"), Some(Value::Bool(true))),
+    })
 }
 
 fn previous(dir: &Path, rep: &mut Report) -> Result<Previous, Stop> {
@@ -182,6 +228,7 @@ fn previous(dir: &Path, rep: &mut Report) -> Result<Previous, Stop> {
         return Ok(Previous {
             id: None,
             config: None,
+            made: None,
         });
     }
     let id = match state::read_state_file(dir, state::INSTALL_ID).map_err(bad)? {
@@ -203,7 +250,20 @@ fn previous(dir: &Path, rep: &mut Report) -> Result<Previous, Stop> {
             }
         },
     };
-    Ok(Previous { id, config })
+    let made = match state::read_state_file(dir, state::SETUP_MADE).map_err(bad)? {
+        None => None,
+        Some(t) => {
+            let m = parse_made(&t);
+            if m.is_none() {
+                rep.say(&format!(
+                    "{} isn't read: setup passes over it",
+                    dir.join(state::SETUP_MADE).display()
+                ));
+            }
+            m
+        }
+    };
+    Ok(Previous { id, config, made })
 }
 
 /// The dump, as runs make it (step 3's request), of the disks ONLY (all
@@ -221,8 +281,62 @@ fn dump(h: &mut dyn SetupHost, only: &[String]) -> Result<Value, Stop> {
     bko_holt::json::parse(&text).map_err(|e| failed("dump_failed", format!("the dump: {e:?}")))
 }
 
+/// URL as setup quotes it in a message: any login cut down to its user
+/// name (everything between `://` and the last `@`, a password with a raw
+/// '/', '?', '#' or '@' in it included).
+pub fn url_shown(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match rest.rsplit_once('@') {
+        Some((login, after)) => {
+            let user = login.split([':', '/', '?', '#']).next().unwrap_or("");
+            format!("{scheme}://{user}@{after}")
+        }
+        None => url.to_string(),
+    }
+}
+
+/// Where the system mounts file system DEV (its kernel name, on DISKS),
+/// or fstab names it to be mounted at boot, when its own contents would
+/// otherwise be in the backup (mounted from an internal disk, or named in
+/// fstab without `nofail`): as the target they are in none.  None: not so.
+fn holds_data(facts: &Facts, dev: &str, disks: &[String]) -> Option<String> {
+    let internal = disks.iter().any(|d| {
+        facts
+            .disks
+            .get(d)
+            .is_some_and(|x| !(x.removable || x.usb || x.sd))
+    });
+    let own = |t: &str| {
+        t == tree::others::OWN_MOUNTS || t.starts_with(&format!("{}/", tree::others::OWN_MOUNTS))
+    };
+    let mut at: Vec<String> = Vec::new();
+    if internal {
+        for m in &facts.mounts {
+            let here = facts.resolve.get(&m.source).map(String::as_str) == Some(dev)
+                || (!m.devno.starts_with("0:")
+                    && facts.resolve.get(&m.devno).map(String::as_str) == Some(dev));
+            if here && !own(&m.target) && !at.contains(&m.target) {
+                at.push(m.target.clone());
+            }
+        }
+    }
+    for e in &facts.fstab {
+        if tree::others::waited_for(e)
+            && facts.resolve.get(&e.spec).map(String::as_str) == Some(dev)
+        {
+            let l = format!("fstab's {}", e.file);
+            if !at.contains(&e.file) && !at.contains(&l) {
+                at.push(l);
+            }
+        }
+    }
+    (!at.is_empty()).then(|| at.join(", "))
+}
+
 /// The file systems setup offers as a local target: every one with a UUID
-/// that isn't on a disk the system needs.
+/// that isn't on a disk the system needs, each with where it is mounted.
 fn target_offers(facts: &Facts, needed: &[(String, String)]) -> Vec<TargetOffer> {
     let mut out = Vec::new();
     for (dev, uuid) in &facts.uuid_of {
@@ -231,8 +345,24 @@ fn target_offers(facts: &Facts, needed: &[(String, String)]) -> Vec<TargetOffer>
             continue;
         }
         let on: Vec<String> = disks.iter().map(|d| disks::shown(facts, d)).collect();
+        let mut mounted: Vec<&str> = facts
+            .mounts
+            .iter()
+            .filter(|m| facts.resolve.get(&m.source) == Some(dev))
+            .map(|m| m.target.as_str())
+            .filter(|t| !t.starts_with(tree::others::OWN_MOUNTS))
+            .collect();
+        mounted.dedup();
+        let at = if mounted.is_empty() {
+            String::new()
+        } else {
+            format!(", mounted at {}", mounted.join(", "))
+        };
+        let data = holds_data(facts, dev, &disks).map_or_else(String::new, |_| {
+            ": its own files are then in no backup".to_string()
+        });
         out.push(TargetOffer {
-            shown: format!("{dev}, UUID {uuid}, on {}", on.join(", ")),
+            shown: format!("{dev}, UUID {uuid}, on {}{at}{data}", on.join(", ")),
             uuid: uuid.clone(),
         });
     }
@@ -247,6 +377,9 @@ enum Chosen {
         uuid: String,
         dev: String,
         disks: Vec<String>,
+        /// `holds_data`'s.
+        holds: Option<String>,
+        holds_data_ok: bool,
     },
     Rest {
         url: String,
@@ -259,7 +392,10 @@ fn check_target(
     needed: &[(String, String)],
 ) -> Result<Chosen, Stop> {
     match t {
-        TargetAnswer::Local { uuid } => {
+        TargetAnswer::Local {
+            uuid,
+            holds_data_ok,
+        } => {
             let Some((dev, u)) = facts
                 .uuid_of
                 .iter()
@@ -283,11 +419,15 @@ fn check_target(
             Ok(Chosen::Local {
                 uuid: u.clone(),
                 dev: dev.clone(),
+                holds: holds_data(facts, dev, &disks),
+                holds_data_ok: *holds_data_ok,
                 disks,
             })
         }
         TargetAnswer::Rest { url } => {
-            config::rest_url_ok(url, false).map_err(|e| bad_answer(format!("{url}: {e}")))?;
+            // Never the URL as given: a refused one may hold a password.
+            config::rest_url_ok(url, false)
+                .map_err(|e| bad_answer(format!("{}: {e}", url_shown(url))))?;
             if state::has_login(url) {
                 return Err(Stop::not_built("a REST target with a login", "BB12"));
             }
@@ -300,6 +440,22 @@ fn check_target(
 struct Recorded {
     ids: Vec<String>,
     left_out: Vec<LeftOut>,
+}
+
+/// A left-out entry of LO that is also on a disk the system needs, among
+/// DISKS (a pool, an LV or an md array across both): why it can't be.
+fn left_out_needed(lo: &[LeftOut], disks: &[disks::Disk], from: &disks::Disk) -> Option<String> {
+    for l in lo {
+        for d in disks.iter().filter(|d| matches!(d.role, Role::Needed(_))) {
+            if let Some(f) = d.fss.iter().find(|f| f.id.as_ref() == Some(&l.id)) {
+                return Some(format!(
+                    "{} is on {} too, which the system needs: it can't be left out; record {}",
+                    f.what, d.shown, from.shown
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn choose_disks(
@@ -337,17 +493,11 @@ fn choose_disks(
             Role::Ask => loop {
                 let choice = ask.disk(d)?;
                 let holds_target = target_disks.contains(&d.name);
-                match choice {
-                    Choice::Record if holds_target => {
-                        let e = bad_answer(format!(
-                            "{} holds the backup's target: it can't be recorded (it would be in its own backup); leave its file systems out",
-                            d.shown
-                        ));
-                        if !ask.interactive() {
-                            return Err(e);
-                        }
-                        ask.show(&e.text);
-                    }
+                let refused = match choice {
+                    Choice::Record if holds_target => format!(
+                        "{} holds the backup's target: it can't be recorded (it would be in its own backup); leave its file systems out",
+                        d.shown
+                    ),
                     Choice::Record => {
                         rep.say(&format!("recorded: {}", d.shown));
                         record(d, rep, &mut ids);
@@ -355,16 +505,23 @@ fn choose_disks(
                     }
                     Choice::LeaveOut => match disks::leave_out(d) {
                         Ok((lo, said)) => {
-                            for l in said {
-                                rep.note(l);
+                            if let Some(e) = left_out_needed(&lo, disks, d) {
+                                e
+                            } else {
+                                for l in said {
+                                    rep.note(l);
+                                }
+                                left_out.extend(lo);
+                                break;
                             }
-                            left_out.extend(lo);
-                            break;
                         }
-                        Err(e) if ask.interactive() => ask.show(&e),
-                        Err(e) => return Err(bad_answer(e)),
+                        Err(e) => e,
                     },
+                };
+                if !ask.interactive() {
+                    return Err(bad_answer(refused));
                 }
+                ask.show(&refused);
             },
         }
     }
@@ -391,7 +548,10 @@ fn root_uuid(layout: &Value) -> Option<String> {
 
 /// The newest snapshot's system.json, as Run step 1 reads it: of the
 /// newest not tagged `bko-damaged`, a `bko-unchecked` one whose system.json
-/// is missing or unreadable passed over.
+/// is missing or unreadable passed over.  One whose tree is no longer in
+/// the index is passed over too, but when nothing else is found the first
+/// such is the answer (`Missing`), never "no snapshot": the repository
+/// holds snapshots, possibly another machine's.
 fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem, Stop> {
     let order: Vec<&Snapshot> = snaps
         .iter()
@@ -405,6 +565,7 @@ fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem,
         )
         .collect();
     let mut passed = None;
+    let mut lost: Option<String> = None;
     for s in order.into_iter().take(64) {
         let read = match r.dump(
             &s.id,
@@ -418,7 +579,10 @@ fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem,
                     .map_err(|_| "not UTF-8".to_string())
                     .and_then(|t| bko_holt::json::parse(&t).map_err(|e| format!("{e:?}"))),
             ),
-            Err(e) if crate::run::parse_lost_from_index(&e) => continue,
+            Err(e) if crate::run::parse_lost_from_index(&e) => {
+                lost.get_or_insert_with(|| s.id.clone());
+                continue;
+            }
             Err(e) => return Err(failed("snapshot_read", e)),
         };
         if decide::passes_over(s, &read) {
@@ -427,7 +591,16 @@ fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem,
         }
         return Ok(read);
     }
-    Ok(passed.unwrap_or(decide::NewestSystem::NoSnapshot))
+    Ok(passed
+        .or_else(|| {
+            lost.map(|id| {
+                decide::NewestSystem::Doc(
+                    id,
+                    Err("its tree is no longer in the repository's index".into()),
+                )
+            })
+        })
+        .unwrap_or(decide::NewestSystem::NoSnapshot))
 }
 
 /// REPO again, for another driver (setup never holds a REST login's).
@@ -439,10 +612,18 @@ fn again(repo: &Repo) -> Repo {
     }
 }
 
-/// The password in the work folder's NAME (0600, in RAM), for rustic-bko.
+/// The password in the work folder's NAME (0600, in RAM), for rustic-bko;
+/// the one an earlier try left there zeroed first (it is often the
+/// password but for a letter).
 fn password_file(work: &Path, name: &str, pw: &str) -> Result<PathBuf, Stop> {
+    let p = work.join(name);
+    if let Ok(m) = p.symlink_metadata() {
+        if m.is_file() {
+            crate::run::zero_file(&p, m.len());
+        }
+    }
     state::write_file(work, name, pw.as_bytes()).map_err(|e| failed("work", e))?;
-    Ok(work.join(name))
+    Ok(p)
 }
 
 /// A password no one types, for the probe before one is asked: a
@@ -455,6 +636,91 @@ fn probe_password(h: &dyn SetupHost) -> String {
         u32::from_le_bytes(r),
         h.now()
     )
+}
+
+/// Exit 1 when STOP (SIGTERM, SIGINT or SIGHUP) came while setup worked
+/// (at a prompt it ends setup at once: `ask::interrupted_at_prompt`).
+fn stopped(stop: Option<&'static AtomicBool>) -> Result<(), Stop> {
+    match stop {
+        Some(f) if f.load(Ordering::SeqCst) => Err(Stop::new(
+            Exit::Failed,
+            "interrupted",
+            "stopped by a signal",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// E, with what a setup that made a new repository leaves: the repository,
+/// and that setup again takes it (`state::SETUP_MADE`).
+fn with_made(mut e: Stop, made: Option<(&str, &str)>) -> Stop {
+    if let Some((shown, id)) = made {
+        e.text = format!(
+            "{}; a new repository was made at {shown} ({id}): setup again takes it as this machine's",
+            e.text
+        );
+    }
+    e
+}
+
+/// The recovery words file WORDS as checked against where setup is: not
+/// in setup's own folder (RUN, a tmpfs gone when setup ends), nor on the
+/// target's file system (TOP, a local target's mount; the words would sit
+/// in the clear beside the repository they open).
+///
+/// # Errors
+///
+/// Exit 2, naming the file.
+fn check_words_file(words: &Path, run: Option<&Path>, top: Option<&Path>) -> Result<(), Stop> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = words.parent().unwrap_or(Path::new("/"));
+    let real = std::fs::canonicalize(dir).map_err(|e| {
+        bad_answer(format!(
+            "recovery_words_file {}: {}: {e}",
+            words.display(),
+            dir.display()
+        ))
+    })?;
+    let under = |base: &Path| std::fs::canonicalize(base).is_ok_and(|b| real.starts_with(b));
+    if run.is_some_and(under) {
+        return Err(bad_answer(format!(
+            "recovery_words_file {} is in setup's own folder, which is gone when setup ends: name a file elsewhere",
+            words.display()
+        )));
+    }
+    if let Some(top) = top {
+        // A mount's root: its file system by device; else (a test's
+        // folder) by path.
+        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        let mount_root = dev(top).is_some() && top.parent().and_then(dev) != dev(top);
+        let on_target = if mount_root {
+            dev(&real) == dev(top)
+        } else {
+            under(top)
+        };
+        if on_target {
+            return Err(bad_answer(format!(
+                "recovery_words_file {} is on the backup drive: the words would lie in the clear beside the repository they open; name a file elsewhere",
+                words.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// This machine's DMI system UUID and the one the newest snapshot's
+/// system.json NEWEST names, when both are known and differ.
+fn other_dmi(full: &Value, newest: &decide::NewestSystem) -> Option<(String, String)> {
+    let decide::NewestSystem::Doc(_, Ok(v)) = newest else {
+        return None;
+    };
+    let ours = full
+        .str_at(&["host", "dmi", "product_uuid"])
+        .filter(|s| !s.is_empty())?;
+    let theirs = v
+        .str_at(&["machine", "dmi", "system_uuid"])
+        .filter(|s| !s.is_empty())?;
+    (!ours.eq_ignore_ascii_case(theirs)).then(|| (theirs.to_string(), ours.to_string()))
 }
 
 #[allow(
@@ -471,6 +737,7 @@ fn steps(
     // 1. Refused early, before anything is written.
     h.start(Start::Setup, &mut |l| rep.say(l))?;
     *started = true;
+    let stop = h.stop_flag();
     // A container, among the rest "Refused in v1" names: special::check.
     let sched = h.scheduler()?;
     let paths = h.paths().clone();
@@ -478,32 +745,46 @@ fn steps(
     rep.say("reading the layout (bko-holt dump)");
     let full = dump(h, &[])?;
     crate::special::check(&full, &h.special())?;
-    // 2. The bundle: found and checked now, installed once nothing
-    // refuses.
+    // 2. The bundle: found, checked, and where it goes closed to others,
+    // now; installed once the repository is judged.
     let (exe, bytes) = h.running()?;
     let folder = ask
         .bundle()
         .or_else(|| exe.parent().map(Path::to_path_buf))
         .ok_or_else(|| failed("bundle", "the running program has no folder"))?;
     let src = install::find(&folder, install::arch())?;
-    // The install ID: the earlier one, unless --new-id; else one made
+    install::check_places(&paths.bundle, h.sbin().as_deref())?;
+    // The install ID: the earlier one, unless --new-id; that of the
+    // repository an earlier setup made and didn't finish; else one made
     // now (a local store's `root-<uuid>` folder may yet be adopted).
-    let mut install_id = match (&prev.id, o.new_id) {
-        (Some(id), false) => {
+    let made = prev
+        .made
+        .as_ref()
+        .filter(|m| o.new_id || prev.id.as_ref().is_none_or(|p| *p == m.install_id));
+    let mut install_id = match (&prev.id, o.new_id, made) {
+        (p, _, Some(m)) if p.as_ref() != Some(&m.install_id) => {
+            rep.note(format!(
+                "install ID {}: that of the repository ({}) an earlier setup made and didn't finish",
+                m.install_id, m.repository_id
+            ));
+            m.install_id.clone()
+        }
+        (Some(id), false, _) => {
             rep.say(&format!("install ID {id} (setup's earlier one)"));
             id.clone()
         }
-        (Some(old), true) => {
+        (Some(old), true, _) => {
             let id = InstallId::new_random().map_err(|e| failed("install_id", e))?;
             rep.note(format!("--new-id: install ID {id} replaces {old}"));
             id
         }
-        (None, _) => InstallId::new_random().map_err(|e| failed("install_id", e))?,
+        (None, _, _) => InstallId::new_random().map_err(|e| failed("install_id", e))?,
     };
     // A machine set up for the first time may be one a stick backed up:
     // its folder on the store is `root-<uuid>` (open question 18).
     // --new-id is a machine that isn't the one backed up.
-    let fresh_id = prev.id.is_none() && !o.new_id;
+    let fresh_id = prev.id.is_none() && !o.new_id && made.is_none();
+    let mut from_root = false;
     // 4 (asked first). The target.
     let facts = h.facts()?;
     let all: Vec<String> = facts.disks.keys().cloned().collect();
@@ -511,17 +792,52 @@ fn steps(
     let offers = target_offers(&facts, &needed);
     let suggest = format!("/{install_id}");
     let chosen = loop {
-        let t = ask.target(&offers, &suggest)?;
-        match check_target(&t, &facts, &needed) {
-            Ok(c) => break c,
-            Err(e) if ask.interactive() && e.exit != Exit::Failed => ask.show(&e.text),
-            Err(e) => return Err(e),
+        let answer = ask.target(&offers, &suggest)?;
+        let e = match check_target(&answer, &facts, &needed) {
+            Ok(picked) => {
+                let held = match &picked {
+                    Chosen::Local {
+                        holds: Some(at),
+                        holds_data_ok: false,
+                        ..
+                    } => Some(at.clone()),
+                    _ => None,
+                };
+                let Some(at) = held else {
+                    break picked;
+                };
+                if !ask.interactive() {
+                    return Err(bad_answer(format!(
+                        "the target's file system is {at}: its own files would be in no backup; target.holds_data_ok true takes it all the same"
+                    )));
+                }
+                if ask.confirm(&format!(
+                    "That file system is {at}: as the backup's target, its own files are in no backup. Take it all the same?"
+                ))? {
+                    break picked;
+                }
+                continue;
+            }
+            Err(e) => e,
+        };
+        if ask.interactive() && e.exit != Exit::Failed {
+            ask.show(&e.text);
+        } else {
+            return Err(e);
         }
     };
     let (target_uuid, target_disks) = match &chosen {
         Chosen::Local { uuid, disks, .. } => (Some(uuid.clone()), disks.clone()),
         Chosen::Rest { .. } => (None, Vec::new()),
     };
+    if let Chosen::Local {
+        holds: Some(at), ..
+    } = &chosen
+    {
+        rep.note(format!(
+            "the target's file system is {at}: its own files are in no backup"
+        ));
+    }
     // 3. What is backed up.
     let survey = disks::survey(&facts, &needed, target_uuid.as_deref());
     let rec = choose_disks(&survey, &target_disks, ask, rep)?;
@@ -554,22 +870,26 @@ fn steps(
         "rustic-bko's cache, {}, is left out of the backup (the folder kept)",
         paths.cache.display()
     ));
-    // 2, now that nothing above refused.
-    for l in install::install(&src, &paths.bundle, h.sbin().as_deref(), &bytes)? {
-        rep.say(&l);
-    }
-    // 4. The target reached, the store opened.
+    // 2. The bundle written beside the installed one and checked: setup
+    // runs its rustic-bko; it goes in place once the repository is judged
+    // and made (dropped before then: removed).
+    let staged = install::stage(&src, &paths.bundle, h.sbin().as_deref(), &bytes)?;
+    let rustic_exe = staged.dir().join(crate::run::bundle::RUSTIC);
+    // 4. The target reached, the store opened.  This machine's folder on a
+    // store is made only when its repository is.
     state::ensure_dir(&paths.work).map_err(|e| failed("work", e))?;
-    let repo = match &chosen {
+    let mut store: Option<Store> = None;
+    let mut top: Option<PathBuf> = None;
+    let mut repo: Option<Repo> = match &chosen {
         Chosen::Local { uuid, dev, .. } => {
-            let Some(top) = h.mount_target(uuid, false, &mut |l| rep.say(l))? else {
+            let Some(at) = h.mount_target(uuid, false, &mut |l| rep.say(l))? else {
                 return Err(Stop::new(
                     Exit::Deferred,
                     "target_absent",
                     format!("the backup drive (file system UUID {uuid}) isn't plugged in"),
                 ));
             };
-            match h.fs_type(&top) {
+            match h.fs_type(&at) {
                 Some(t) if TARGET_TYPES.contains(&t.as_str()) => {}
                 t => {
                     return Err(Stop::new(
@@ -599,14 +919,13 @@ fn steps(
                 ));
             }
             let now = bko_holt::report::rfc3339(u64::try_from(h.now()).unwrap_or(0));
-            let store = Store::open(&top, &now).map_err(|e| failed("store", e))?;
+            let s = Store::open(&at, &now).map_err(|e| failed("store", e))?;
             if fresh_id {
                 match root_uuid(&layout) {
                     Some(u) => {
                         let rid = InstallId::parse(&format!("root-{u}"))
                             .map_err(|e| failed("install_id", e))?;
-                        if store
-                            .machine_existing(&rid)
+                        if s.machine_existing(&rid)
                             .map_err(|e| failed("store", e))?
                             .is_some()
                         {
@@ -614,60 +933,81 @@ fn steps(
                                 "the store has a folder for this root file system ({rid}, a stick backup's): taken as this machine's install ID"
                             ));
                             install_id = rid;
+                            from_root = true;
                         }
                     }
                     None => rep.say("the root file system has no UUID to look for a stick backup's root-<uuid> folder by"),
                 }
                 rep.say("a plugged-in stick's root-<uuid> folder isn't looked for: sticks are build step BB10");
             }
-            let m = store.machine(&install_id).map_err(|e| failed("store", e))?;
-            rep.say(&format!(
-                "the repository goes in {}",
-                m.path().join(crate::store::REPO).display()
-            ));
-            let pinned = h.pin(&m).map_err(|e| failed("store", e))?;
-            Repo::local(pinned).map_err(|e| failed("store", e))?
+            let existing = s
+                .machine_existing(&install_id)
+                .map_err(|e| failed("store", e))?;
+            let r = if let Some(m) = existing {
+                rep.say(&format!(
+                    "the repository goes in {}",
+                    m.path().join(crate::store::REPO).display()
+                ));
+                let pinned = h.pin(&m).map_err(|e| failed("store", e))?;
+                Some(Repo::local(pinned).map_err(|e| failed("store", e))?)
+            } else {
+                rep.say(&format!(
+                    "the store has no folder for {install_id} yet: a new repository goes in it"
+                ));
+                None
+            };
+            store = Some(s);
+            top = Some(at);
+            r
         }
-        Chosen::Rest { url } => Repo::rest(url).map_err(|e| failed("target", e))?,
+        Chosen::Rest { url } => Some(Repo::rest(url).map_err(|e| failed("target", e))?),
     };
-    let shown = repo.shown();
+    let mut shown = repo.as_ref().map(Repo::shown).unwrap_or_default();
     let rest = matches!(chosen, Chosen::Rest { .. });
     rep.say(&format!("install ID {install_id}"));
     // 5. The repository.
     let rustic = |pwf: PathBuf, repo: Repo| -> Result<Rustic, Stop> {
-        Rustic::new(paths.rustic(), &paths.work, pwf, repo, Cache::None)
-            .map_err(|e| failed("rustic", e))
+        let mut r = Rustic::new(rustic_exe.clone(), &paths.work, pwf, repo, Cache::None)
+            .map_err(|e| failed("rustic", e))?;
+        if let Some(f) = stop {
+            r.stop_on(f);
+        }
+        Ok(r)
     };
     let probe_pw = probe_password(h);
     let probe = rustic(
         password_file(&paths.work, "probe-password", &probe_pw)?,
-        again(&repo),
+        repo.as_ref().map_or_else(
+            || Repo::local(paths.work.join("no-repository")).map_err(|e| failed("rustic", e)),
+            |r| Ok(again(r)),
+        )?,
     )?;
     let version = probe.gate().map_err(|e| failed("rustic_version", e))?;
     rep.say(&format!("rustic-bko: {version}"));
-    let there = match probe.probe() {
-        Probe::WrongPassword | Probe::Opens(_) => true,
-        Probe::NoConfig => false,
-        Probe::Unreachable(why) => {
-            return Err(Stop::new(
-                Exit::Deferred,
-                "target_absent",
-                format!("the server at {shown} can't be reached ({why})"),
-            ));
-        }
-        Probe::Failed(f) => return Err(failed("repository_failed", f)),
-    };
+    let there = repo.is_some()
+        && match probe.probe() {
+            Probe::WrongPassword | Probe::Opens(_) => true,
+            Probe::NoConfig => false,
+            Probe::Unreachable(why) => {
+                return Err(Stop::new(
+                    Exit::Deferred,
+                    "target_absent",
+                    format!("the server at {shown} can't be reached ({why})"),
+                ));
+            }
+            Probe::Failed(f) => return Err(failed("repository_failed", f)),
+        };
     drop(probe);
     // The password, and an existing repository opened and judged, before
     // anything else is asked; a new one is made only once every question
-    // is answered, so a setup that stops leaves none behind.
-    let (opened, pw) = if there {
+    // is answered and the recovery words are written down.
+    let (opened, pw) = if let (true, Some(rp)) = (there, repo.as_ref()) {
         let mut attempt = 0;
         let (r, pw, id) = loop {
             let pw = ask.password(attempt)?;
             let r = rustic(
                 password_file(&paths.work, "setup-password", pw.as_str())?,
-                again(&repo),
+                again(rp),
             )?;
             match r.probe() {
                 Probe::Opens(c) => break (r, pw, c.id),
@@ -678,12 +1018,29 @@ fn steps(
                         .unwrap_or_else(|| failed("repository_failed", "the repository")));
                 }
             }
+            stopped(stop)?;
         };
+        stopped(stop)?;
         let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
         let newest = newest_system(&r, &snaps)?;
         decide::install_id_check(&newest, &install_id)?;
+        if from_root {
+            if let Some((theirs, ours)) = other_dmi(&full, &newest) {
+                return Err(Stop::new(
+                    Exit::Refused,
+                    "another_machine",
+                    format!(
+                        "the store's folder {install_id} (this root file system's UUID) holds backups of a machine whose DMI system UUID is {theirs}; this one's is {ours}: a copy of that machine (a clone or one VM image)? `bko-backup setup --new-id` gives this one a folder of its own"
+                    ),
+                ));
+            }
+        }
         if newest == decide::NewestSystem::NoSnapshot {
-            if !ask.adopt_empty(&shown)? {
+            if made.is_some_and(|m| m.install_id == install_id && m.repository_id == id) {
+                rep.note(format!(
+                    "the empty repository at {shown} ({id}) is the one an earlier setup made and didn't finish: taken"
+                ));
+            } else if !ask.adopt_empty(&shown)? {
                 return Err(Stop::new(
                     Exit::Refused,
                     "not_adopted",
@@ -691,8 +1048,9 @@ fn steps(
                         "the repository at {shown} has no backup yet and wasn't taken as this machine's: choose another target"
                     ),
                 ));
+            } else {
+                rep.note(format!("adopted the empty repository at {shown} ({id})"));
             }
-            rep.note(format!("adopted the empty repository at {shown} ({id})"));
         } else {
             rep.note(format!(
                 "adopted the repository at {shown} ({id}): its newest backup is this machine's"
@@ -721,8 +1079,20 @@ fn steps(
     if hint.is_some() {
         rep.say(HINT_WARNING);
     }
-    // 8 (asked). A recovery key.
-    let make_key = ask.recovery()?;
+    // 8 (asked). A recovery key; setup's earlier one on this repository
+    // makes another one no longer the default.
+    let has_key = opened.as_ref().is_some_and(|(_, id)| {
+        prev.config
+            .as_ref()
+            .is_some_and(|c| c.repository_id == *id && c.recovery_key)
+            || made.is_some_and(|m| m.repository_id == *id && m.recovery_key)
+    });
+    let make_key = ask.recovery(has_key)?;
+    if make_key {
+        if let Some(w) = ask.words_file() {
+            check_words_file(&w, paths.work.parent(), top.as_deref())?;
+        }
+    }
     // 9. Excludes.
     let excludes = ask.excludes()?;
     for e in &excludes {
@@ -731,18 +1101,84 @@ fn steps(
             "{e}'s contents are left out: a restore brings the folder back empty"
         ));
     }
-    // 5, a new repository: made now.
-    let (r, cfg_id) = if let Some(o) = opened {
-        o
+    // 8. The recovery words, shown and typed back (or written to their
+    // file), before a new repository is made: one that fails here leaves
+    // none behind.
+    let words = if make_key {
+        let w = bko_holt::recovery::generate().map_err(|e| failed("recovery_key", e))?;
+        ask.words(&w)?;
+        Some(w)
     } else {
-        let r = rustic(
-            password_file(&paths.work, "setup-password", pw.as_str())?,
-            again(&repo),
-        )?;
-        let c = r.init().map_err(|e| failed("init_failed", e))?;
-        rep.say(&format!("made a new repository at {shown} ({})", c.id));
-        (r, c.id)
+        None
     };
+    // 5, a new repository: made now; then the recovery key added.
+    let keyed = (|| -> Result<(Rustic, String, bool), Stop> {
+        stopped(stop)?;
+        let (r, cfg_id, made_new) = if let Some((r, id)) = opened {
+            (r, id, false)
+        } else {
+            let rp = if let Some(rp) = repo.take() {
+                rp
+            } else {
+                let s = store.as_ref().ok_or_else(|| failed("store", "no store"))?;
+                let m = s.machine(&install_id).map_err(|e| failed("store", e))?;
+                rep.say(&format!(
+                    "the repository goes in {}",
+                    m.path().join(crate::store::REPO).display()
+                ));
+                let pinned = h.pin(&m).map_err(|e| failed("store", e))?;
+                Repo::local(pinned).map_err(|e| failed("store", e))?
+            };
+            shown = rp.shown();
+            let r = rustic(
+                password_file(&paths.work, "setup-password", pw.as_str())?,
+                again(&rp),
+            )?;
+            repo = Some(rp);
+            let c = r.init().map_err(|e| failed("init_failed", e))?;
+            // Setup again takes it, should anything below stop this one.
+            let mark = Made {
+                install_id: install_id.clone(),
+                repository_id: c.id.clone(),
+                recovery_key: false,
+            };
+            state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
+                .map_err(|e| {
+                    failed(
+                        "state",
+                        format!("{e}; a new repository was made at {shown} ({})", c.id),
+                    )
+                })?;
+            rep.say(&format!("made a new repository at {shown} ({})", c.id));
+            (r, c.id, true)
+        };
+        let made_now = made_new.then_some((shown.as_str(), cfg_id.as_str()));
+        if let (Some(w), Some(rp)) = (&words, repo.as_ref()) {
+            add_recovery_key(&r, &rustic_exe, &paths.work, stop, w, &cfg_id, rp, rep)
+                .map_err(|e| with_made(e, made_now))?;
+            if made_new {
+                // Setup again knows the key is there.
+                let mark = Made {
+                    install_id: install_id.clone(),
+                    repository_id: cfg_id.clone(),
+                    recovery_key: true,
+                };
+                let _ =
+                    state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes());
+            }
+        }
+        Ok((r, cfg_id, made_new))
+    })();
+    let (_r, cfg_id, made_new) = match keyed {
+        Ok(k) => k,
+        Err(e) => {
+            ask.words_unused();
+            return Err(e);
+        }
+    };
+    drop(words);
+    let made_here = made_new.then(|| (shown.clone(), cfg_id.clone()));
+    let made_ref = made_here.as_ref().map(|(s, i)| (s.as_str(), i.as_str()));
     let same_repo = prev
         .config
         .as_ref()
@@ -754,9 +1190,8 @@ fn steps(
         ));
     }
     // 8. Keys.
-    let mut recovery_key = same_repo && prev.config.as_ref().is_some_and(|c| c.recovery_key);
+    let mut recovery_key = has_key;
     if make_key {
-        add_recovery_key(&r, &paths, ask, &cfg_id, &repo, rep)?;
         if recovery_key {
             rep.note(
                 "a new recovery key was added; the earlier one's words open the repository too",
@@ -803,27 +1238,64 @@ fn steps(
         room: prev.config.as_ref().map_or_else(Room::default, |c| c.room),
     };
     // The config as a run reads it.
-    Config::parse(&cfg.to_json().pretty()).map_err(|e| failed("config", e))?;
-    let sdir = &paths.state;
-    state::ensure_dir(sdir).map_err(|e| failed("state", e))?;
-    if prev.id.as_ref() != Some(&install_id) {
-        state::write_install_id(sdir, &install_id).map_err(|e| failed("state", e))?;
+    Config::parse(&cfg.to_json().pretty()).map_err(|e| with_made(failed("config", e), made_ref))?;
+    // 2. The bundle in place, now that the repository is judged and made.
+    stopped(stop).map_err(|e| with_made(e, made_ref))?;
+    for l in staged
+        .commit(h.sbin().as_deref())
+        .map_err(|e| with_made(e, made_ref))?
+    {
+        rep.say(&l);
     }
-    state::write_file(sdir, state::PASSWORD, pw.as_str().as_bytes())
-        .map_err(|e| failed("state", e))?;
-    state::remove_file(sdir, state::REST_URL).map_err(|e| failed("state", e))?;
-    state::write_config(sdir, &cfg).map_err(|e| failed("state", e))?;
+    // The state as one change: config.json last, an earlier password and
+    // REST URL zeroed once replaced.
+    stopped(stop).map_err(|e| with_made(e, made_ref))?;
+    let sdir = &paths.state;
+    let mut changes: Vec<(&str, state::Change)> = Vec::new();
+    if prev.id.as_ref() != Some(&install_id) {
+        changes.push((
+            state::INSTALL_ID,
+            state::Change::Write(format!("{install_id}\n").into_bytes()),
+        ));
+    }
+    changes.push((
+        state::PASSWORD,
+        state::Change::Write(pw.as_str().as_bytes().to_vec()),
+    ));
+    changes.push((state::REST_URL, state::Change::Remove));
+    changes.push((
+        state::CONFIG,
+        state::Change::Write(cfg.to_json().pretty().into_bytes()),
+    ));
+    let written = state::replace_all(sdir, &changes, &[state::PASSWORD, state::REST_URL]);
+    for (_, c) in &mut changes {
+        if let state::Change::Write(b) = c {
+            b.fill(0);
+        }
+    }
+    written.map_err(|e| with_made(failed("state", e), made_ref))?;
+    // The mark of a repository made and not finished: this one is.
+    if let Err(e) = state::remove_file(sdir, state::SETUP_MADE) {
+        rep.note(format!("{e} (setup again passes over it)"));
+    }
     state::load(sdir)?;
     rep.say(&format!("wrote {}", sdir.display()));
-    let run_exe = h.sbin().map_or_else(
-        || paths.bundle.join(install::BACKUP),
-        |s| s.join(install::BACKUP),
-    );
+    // The timer and the cron line run the bundle's own bko-backup, the
+    // file `bundle::verify` checks; the sbin link is for people to type.
+    let run_exe = paths.bundle.join(install::BACKUP);
     let seed = u32::from_le_bytes(h.random());
+    stopped(stop)?;
     for l in h.schedule(&sched, &run_exe, seed)? {
         rep.say(&l);
     }
-    let first_run = ask.first_run()?;
+    // A signal that came since is no reason to undo setup, but no first
+    // run starts after it.
+    let first_run = if stopped(stop).is_err() {
+        rep.note("a signal came: no first run now");
+        false
+    } else {
+        ask.first_run()?
+    };
     Ok(Done {
         install_id,
         repository_id: cfg_id,
@@ -852,34 +1324,41 @@ pub fn check_hint(hint: Option<&str>, pw: &str) -> Result<Option<String>, String
     Ok(Some(h.to_string()))
 }
 
-/// Setup step 8: a recovery key, its words shown and typed back, its
-/// password a second repository key (`key add`, from a 0600 file in the
-/// work folder, zeroed and removed after), then the repository opened
-/// with it.
+/// Setup step 8: the recovery words W's password (already written down,
+/// or in their file) a second repository key (`key add`, from a 0600 file
+/// in the work folder, zeroed and removed after), then the repository
+/// opened with it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the driver, the program, the work folder, the stop flag, the words, the repository's ID and place, the report"
+)]
 fn add_recovery_key(
     r: &Rustic,
-    paths: &crate::run::Paths,
-    ask: &mut dyn Ask,
+    rustic_exe: &Path,
+    work: &Path,
+    stop: Option<&'static AtomicBool>,
+    w: &bko_holt::recovery::Words,
     repository_id: &str,
     repo: &Repo,
     rep: &mut Report,
 ) -> Result<(), Stop> {
-    let w = bko_holt::recovery::generate().map_err(|e| failed("recovery_key", e))?;
-    ask.words(&w)?;
-    let mut pw = bko_holt::recovery::password(&w);
-    let written = password_file(&paths.work, "recovery-password", &pw);
+    let mut pw = bko_holt::recovery::password(w);
+    let written = password_file(work, "recovery-password", &pw);
     bko_holt::recovery::zeroize_string(&mut pw);
     let file = written?;
     let done = (|| {
         r.key_add(&file).map_err(|e| failed("key_add", e))?;
-        let check = Rustic::new(
-            paths.rustic(),
-            &paths.work,
+        let mut check = Rustic::new(
+            rustic_exe.to_path_buf(),
+            work,
             file.clone(),
             again(repo),
             Cache::None,
         )
         .map_err(|e| failed("rustic", e))?;
+        if let Some(f) = stop {
+            check.stop_on(f);
+        }
         match check.probe() {
             Probe::Opens(c) if c.id == repository_id => Ok(()),
             p => Err(failed(
@@ -962,13 +1441,40 @@ mod tests {
         let o = target_offers(&f, &needed);
         assert!(o.iter().all(|x| !x.uuid.starts_with("u-vda")), "{o:?}");
         assert!(o.iter().any(|x| x.uuid == "u-sdc1"));
-        let local = |u: &str| TargetAnswer::Local { uuid: u.into() };
-        let Ok(Chosen::Local { uuid, dev, disks }) = check_target(&local("U-SDC1"), &f, &needed)
+        let local = |u: &str| TargetAnswer::Local {
+            uuid: u.into(),
+            holds_data_ok: false,
+        };
+        let Ok(Chosen::Local {
+            uuid,
+            dev,
+            disks,
+            holds,
+            ..
+        }) = check_target(&local("U-SDC1"), &f, &needed)
         else {
             panic!("U-SDC1 is the USB drive's file system")
         };
         assert_eq!((uuid.as_str(), dev.as_str()), ("u-sdc1", "sdc1"));
         assert_eq!(disks, ["sdc"]);
+        assert_eq!(holds, None, "a USB drive's files are in no backup anyway");
+        // An internal disk's file system mounted at /srv (fstab names it):
+        // its files would be backed up, as the target they are in none.
+        let Ok(Chosen::Local { holds, .. }) = check_target(&local("u-vdb1"), &f, &needed) else {
+            panic!("u-vdb1")
+        };
+        assert_eq!(holds.as_deref(), Some("/srv"));
+        let Ok(Chosen::Local { holds, .. }) = check_target(&local("u-vdb2"), &f, &needed) else {
+            panic!("u-vdb2")
+        };
+        assert_eq!(holds.as_deref(), Some("fstab's /data"));
+        let vdb1 = o.iter().find(|x| x.uuid == "u-vdb1").unwrap();
+        assert!(
+            vdb1.shown.contains("mounted at /srv") && vdb1.shown.contains("in no backup"),
+            "{vdb1:?}"
+        );
+        let sdc1 = o.iter().find(|x| x.uuid == "u-sdc1").unwrap();
+        assert!(sdc1.shown.ends_with("mounted at /media/usb"), "{sdc1:?}");
         let e = check_target(&local("u-vda2"), &f, &needed).err().unwrap();
         assert_eq!((e.exit, e.code), (Exit::Refused, "target_on_recorded_disk"));
         let e = check_target(&local("nope"), &f, &needed).err().unwrap();
@@ -986,5 +1492,108 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(e.exit, Exit::Usage);
+        // A refused URL's password is never in the refusal.
+        for url in [
+            "rest:https://m:s3cret@nas/x",
+            "rest:https://m:s3/cret@nas/x",
+            "rest:https://m:s3?cret@nas/x",
+            "rest:https://m:s3#cret@nas/x",
+            "rest:https://m:s3\\cret@nas/x",
+            "rest:https://m:s3@cret@nas/x",
+        ] {
+            let e = check_target(&rest(url), &f, &needed).err().unwrap();
+            assert!(!e.text.contains("s3"), "{url}: {}", e.text);
+            assert!(e.text.contains("m@"), "{url}: {}", e.text);
+        }
+    }
+
+    #[test]
+    fn urls_shown() {
+        assert_eq!(
+            url_shown("rest:http://nas:8000/m1"),
+            "rest:http://nas:8000/m1"
+        );
+        assert_eq!(url_shown("rest:https://m:pw@nas/x"), "rest:https://m@nas/x");
+        assert_eq!(
+            url_shown("rest:https://m:p/w@nas/x"),
+            "rest:https://m@nas/x"
+        );
+        assert_eq!(url_shown("rest:https://m@nas/x"), "rest:https://m@nas/x");
+    }
+
+    #[test]
+    fn left_out_on_a_needed_disk() {
+        use crate::config::LeftOutId;
+        // A pool across vda (needed) and vdd.
+        let mut f = disks::tests::facts();
+        f.pools
+            .insert("tank".into(), vec!["vdd1".into(), "vda1".into()]);
+        let needed = vec![("vda".to_string(), "/".to_string())];
+        let survey = disks::survey(&f, &needed, Some("u-sdc1"));
+        let vdd = survey.iter().find(|d| d.name == "vdd").unwrap();
+        let (lo, _) = disks::leave_out(vdd).unwrap();
+        assert_eq!(lo[0].id, LeftOutId::Dataset("tank".into()));
+        let e = left_out_needed(&lo, &survey, vdd).unwrap();
+        assert!(
+            e.contains("which the system needs") && e.contains("record vdd"),
+            "{e}"
+        );
+        let vdb = survey.iter().find(|d| d.name == "vdb").unwrap();
+        let (lo, _) = disks::leave_out(vdb).unwrap();
+        assert_eq!(left_out_needed(&lo, &survey, vdb), None);
+    }
+
+    #[test]
+    fn words_files() {
+        let t = bko_holt::testutil::TempDir::new("bkob-words");
+        let tp = t.path();
+        let run = tp.join("run");
+        let drive = tp.join("drive");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&drive).unwrap();
+        check_words_file(&tp.join("words"), Some(&run), Some(&drive)).unwrap();
+        check_words_file(&tp.join("words"), Some(&run), None).unwrap();
+        let e = check_words_file(&run.join("words"), Some(&run), Some(&drive)).unwrap_err();
+        assert!(e.text.contains("setup's own folder"), "{e:?}");
+        let e = check_words_file(&drive.join("words"), Some(&run), Some(&drive)).unwrap_err();
+        assert!(e.text.contains("backup drive"), "{e:?}");
+        let e = check_words_file(&tp.join("none/words"), Some(&run), None).unwrap_err();
+        assert_eq!(e.exit, Exit::Usage);
+    }
+
+    #[test]
+    fn made_marks() {
+        let m = Made {
+            install_id: InstallId::parse("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0").unwrap(),
+            repository_id: "a".repeat(64),
+            recovery_key: true,
+        };
+        assert_eq!(parse_made(&made_json(&m)), Some(m));
+        assert_eq!(parse_made("{}"), None);
+        assert_eq!(
+            parse_made(r#"{"install_id": "x", "repository_id": "y"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn dmi_compared() {
+        let full = bko_holt::json::parse(r#"{"host": {"dmi": {"product_uuid": "AAAA"}}}"#).unwrap();
+        let doc = |u: &str| {
+            decide::NewestSystem::Doc(
+                "s".into(),
+                Ok(bko_holt::json::parse(&format!(
+                    r#"{{"machine": {{"dmi": {{"system_uuid": "{u}"}}}}}}"#
+                ))
+                .unwrap()),
+            )
+        };
+        assert_eq!(other_dmi(&full, &doc("aaaa")), None);
+        assert_eq!(
+            other_dmi(&full, &doc("BBBB")),
+            Some(("BBBB".into(), "AAAA".into()))
+        );
+        assert_eq!(other_dmi(&full, &doc("")), None);
+        assert_eq!(other_dmi(&full, &decide::NewestSystem::NoSnapshot), None);
     }
 }

@@ -14,7 +14,11 @@
 //! token-only LUKS volume (exit 3, before anything is written); a store
 //! whose `root-<uuid>` folder holds another machine's repository (exit 3);
 //! one whose `root-<uuid>` folder holds an empty repository (adopted, its
-//! install ID taken); an empty repository not confirmed (exit 3).
+//! install ID taken); an empty repository not confirmed (exit 3); recovery
+//! words files refused where they would be lost or lie beside the
+//! repository (exit 2, nothing made); a setup that stops after making a
+//! repository (the bundle's link refused), then setup again taking that
+//! repository without being asked.
 
 #![allow(
     clippy::too_many_lines,
@@ -429,6 +433,41 @@ fn whole_setup() {
     }
     assert!(!paths.state.join("config.json").exists());
 
+    // A recovery words file in setup's own folder, on the backup drive, or
+    // in a folder that isn't there: refused before any repository is made.
+    for (name, w) in [
+        ("words-run", tp.join("run/words")),
+        ("words-drive", drive.join("words")),
+        ("words-nofolder", tp.join("nofolder/words")),
+    ] {
+        let a = answers(
+            tp,
+            name,
+            &format!(r#", "recovery_words_file": "{}""#, w.display()),
+        );
+        let (d, _) = set_up(&mut t, &a, false);
+        let e = d.unwrap_err();
+        assert_eq!(
+            (e.exit, e.code),
+            (Exit::Usage, "bad_answers"),
+            "{name}: {e:?}"
+        );
+        assert!(!w.exists(), "{name}");
+        let folders: Vec<PathBuf> = std::fs::read_dir(&machines)
+            .unwrap()
+            .map(|m| m.unwrap().path())
+            .collect();
+        assert_eq!(
+            folders,
+            Vec::<PathBuf>::new(),
+            "{name}: a machine folder made"
+        );
+    }
+    assert!(
+        !paths.bundle.exists(),
+        "the bundle only once the repository is judged"
+    );
+
     // The first setup.
     let (d, rep) = set_up(&mut t, &first, false);
     let done = d.unwrap();
@@ -481,8 +520,10 @@ fn whole_setup() {
     );
     assert_eq!(
         t.scheduled,
-        [(Scheduler::Systemd, t.sbin.join("bko-backup"))]
+        [(Scheduler::Systemd, paths.bundle.join("bko-backup"))],
+        "the timer runs the bundle's own program"
     );
+    assert!(!paths.state.join("setup-made").exists());
     // The work folder holds no password.
     for n in ["setup-password", "probe-password", "recovery-password"] {
         assert!(!paths.work.join(n).exists(), "{n}");
@@ -657,4 +698,35 @@ fn whole_setup() {
     let done = d.unwrap();
     assert_ne!(done.install_id.as_str(), rid);
     assert_ne!(done.repository_id, empty_id);
+
+    // A new machine whose setup stops after making its repository (a file
+    // that isn't a link at the bundle's link): said, marked; setup again
+    // takes that repository, unasked, under the same install ID.
+    std::fs::remove_dir_all(machines.join(&rid)).unwrap();
+    std::fs::rename(&paths.state, tp.join("state-c")).unwrap();
+    std::fs::remove_file(t.sbin.join("bko-backup")).unwrap();
+    write(&t.sbin.join("bko-backup"), b"#!/bin/sh\n");
+    let (d, _) = set_up(&mut t, &again, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "bundle"), "{e:?}");
+    assert!(e.text.contains("a new repository was made at"), "{e:?}");
+    assert!(!paths.state.join("config.json").exists());
+    let mark = std::fs::read_to_string(paths.state.join("setup-made")).unwrap();
+    let mark = bko_holt::json::parse(&mark).unwrap();
+    let (made_id, made_repo) = (
+        mark.get_str("install_id").unwrap().to_string(),
+        mark.get_str("repository_id").unwrap().to_string(),
+    );
+    std::fs::remove_file(t.sbin.join("bko-backup")).unwrap();
+    let (d, rep) = set_up(&mut t, &again, false);
+    let done = d.unwrap();
+    assert_eq!(done.install_id.as_str(), made_id);
+    assert_eq!(done.repository_id, made_repo);
+    assert!(
+        rep.said.iter().any(|l| l.contains("didn't finish")),
+        "{:?}",
+        rep.said
+    );
+    assert!(!paths.state.join("setup-made").exists());
+    assert_eq!(config(&t).repository_id, made_repo);
 }

@@ -6,11 +6,14 @@
 //! bko-backup: the source is the folder it runs from, its `SHA256SUMS`
 //! there or one folder up (the tarball's top).  Every file is checked
 //! against the sums before anything is copied, and the running program
-//! must be the bundle's bko-backup.  The copy goes to
-//! `/usr/local/lib/backotter/` (each file new, synced, renamed over the
-//! old; the sums last, flat), and `/usr/local/sbin/bko-backup` is a link to
-//! the installed bko-backup.  Then `bundle::verify` checks it as every run
-//! does.
+//! must be the bundle's bko-backup.  `/usr/local/lib` and
+//! `/usr/local/sbin` (and the folders above) must be closed to other users
+//! before anything is written.  The copy goes to
+//! `/usr/local/lib/backotter/`, written whole beside it, checked, then
+//! swapped in at once (the sums flat), and `/usr/local/sbin/bko-backup` is
+//! a link to the installed bko-backup, for people to type (the timer and
+//! the cron line run the bundle's path).  Then `bundle::verify` checks it
+//! as every run does.
 
 use crate::exit::{Exit, Stop};
 use crate::run::bundle::{self, HOLT, RUSTIC, SUMS};
@@ -171,22 +174,195 @@ fn put(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
     })
 }
 
-/// Installs SRC into DEST (made 0755 when missing), the link
-/// `SBIN/bko-backup` to it (SBIN None: no link, for tests that can't
-/// write one), RUNNING the running program's bytes.  The lines said.
+/// The nearest of P and the folders above it that is there.
+fn nearest(p: &Path) -> &Path {
+    let mut at = p;
+    while std::fs::symlink_metadata(at).is_err() {
+        match at.parent() {
+            Some(up) => at = up,
+            None => break,
+        }
+    }
+    at
+}
+
+/// Whether DEST and SBIN can hold what root runs: each, or the nearest
+/// folder above it that is there, and every folder above that, belongs to
+/// root (or this user) and no one else can write it (`bundle::verify`'s
+/// rule).  Checked before anything is written: a group that could write
+/// /usr/local/sbin could replace the link root runs.
 ///
 /// # Errors
 ///
-/// Exit 1: a source file that isn't the one its sums name, a write that
-/// failed, something else at the link's place, or an installed bundle
-/// `bundle::verify` refuses.
-pub fn install(
+/// Exit 1, naming the folder and what to do.
+pub fn check_places(dest: &Path, sbin: Option<&Path>) -> Result<(), Stop> {
+    for p in std::iter::once(dest).chain(sbin) {
+        bundle::closed_dir(nearest(p)).map_err(|e| {
+            fail(format!(
+                "{e}: the bundle can't be installed there safely (chmod go-w, chown root, then run setup again)"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// FROM put at TO in one step: exchanged with what is at TO
+/// (`renameat2(RENAME_EXCHANGE)`, so TO is never missing nor mixed), the
+/// earlier one then at FROM; where the kernel or file system can't
+/// exchange, TO moved aside first, then FROM renamed (a moment without
+/// TO).  Ok(true): something was at TO and is now at FROM.
+fn swap_in(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if std::fs::symlink_metadata(to).is_err() {
+        std::fs::rename(from, to)?;
+        return Ok(false);
+    }
+    match exchange(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.raw_os_error(), Some(22 | 38 | 95)) => {
+            // EINVAL, ENOSYS, EOPNOTSUPP: no exchange here.
+            let aside = from.with_extension("old");
+            let _ = std::fs::remove_dir_all(&aside);
+            std::fs::rename(to, &aside)?;
+            if let Err(e) = std::fs::rename(from, to) {
+                let _ = std::fs::rename(&aside, to);
+                return Err(e);
+            }
+            std::fs::rename(&aside, from)?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: std::os::raw::c_long = 316;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_RENAMEAT2: std::os::raw::c_long = 276;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const SYS_RENAMEAT2: std::os::raw::c_long = -1;
+    const AT_FDCWD: std::os::raw::c_int = -100;
+    const RENAME_EXCHANGE: std::os::raw::c_uint = 2;
+    // SAFETY: syscall(2) is variadic in C; renameat2 takes two directory
+    // descriptors, two NUL-terminated paths and flags.
+    unsafe extern "C" {
+        fn syscall(n: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+    }
+    if SYS_RENAMEAT2 < 0 {
+        return Err(std::io::Error::from_raw_os_error(38));
+    }
+    let ca = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let cb = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: CA and CB are NUL-terminated and live through the call.
+    let r = unsafe {
+        syscall(
+            SYS_RENAMEAT2,
+            AT_FDCWD,
+            ca.as_ptr(),
+            AT_FDCWD,
+            cb.as_ptr(),
+            RENAME_EXCHANGE,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exchange(_a: &Path, _b: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(38))
+}
+
+/// A bundle written and checked, not yet in its place (`stage`): setup
+/// runs its rustic-bko meanwhile, and `commit` puts it in place once the
+/// repository is judged and made.  Dropped uncommitted, a new one is
+/// removed: the earlier bundle stays as it was.
+pub struct Staged {
+    /// Where its programs are now: DEST itself (the same bundle is
+    /// there), or `.NAME.new` beside it.
+    dir: PathBuf,
+    dest: PathBuf,
+    /// DIR is a new one, to be swapped in.
+    fresh: bool,
+    committed: bool,
+}
+
+impl Staged {
+    /// Where the bundle's programs are until `commit`.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The bundle put in DEST's place in one step (`swap_in`), the earlier
+    /// one removed after; then checked as runs check it, and the link
+    /// `SBIN/bko-backup` to it (SBIN None: no link, for tests that can't
+    /// write one).  The lines said.
+    ///
+    /// # Errors
+    ///
+    /// Exit 1: it couldn't be put in place, `bundle::verify` refuses it,
+    /// or something else is at the link's place.
+    pub fn commit(mut self, sbin: Option<&Path>) -> Result<Vec<String>, Stop> {
+        let mut said = Vec::new();
+        if self.fresh {
+            let parent = self.dest.parent().unwrap_or(Path::new("/"));
+            let had = swap_in(&self.dir, &self.dest)
+                .map_err(|e| fail(format!("can't put {} in place: {e}", self.dest.display())))?;
+            self.committed = true;
+            std::fs::File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| fail(format!("{}: {e}", parent.display())))?;
+            if had {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+            said.push(format!(
+                "installed the bundle (bko-backup, bko-holt, rustic-bko) in {}",
+                self.dest.display()
+            ));
+        } else {
+            self.committed = true;
+            said.push(format!("the bundle in {} is this one", self.dest.display()));
+        }
+        bundle::verify(&self.dest)?;
+        if let Some(sbin) = sbin {
+            said.extend(link(&self.dest.join(BACKUP), sbin)?);
+        }
+        Ok(said)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.fresh && !self.committed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// SRC, RUNNING the running program's bytes, made ready to go to DEST: a
+/// new bundle is written whole into a folder beside DEST (`.NAME.new`,
+/// 0755), synced and checked as runs check it; the same bundle there
+/// already is taken as it is.  Nothing at DEST changes until `commit`, so
+/// an install that stops leaves the earlier bundle or the new one, never a
+/// mix.
+///
+/// # Errors
+///
+/// Exit 1: a folder others could write (`check_places`, SBIN's too), a
+/// source file that isn't the one its sums name, a write that failed, or
+/// a bundle `bundle::verify` refuses.
+pub fn stage(
     src: &Source,
     dest: &Path,
     sbin: Option<&Path>,
     running: &[u8],
-) -> Result<Vec<String>, Stop> {
-    let mut said = Vec::new();
+) -> Result<Staged, Stop> {
+    check_places(dest, sbin)?;
     let files = read_checked(src, running)?;
     let same_place = src.files.iter().all(|(n, at, _)| {
         std::fs::canonicalize(at).ok() == std::fs::canonicalize(dest.join(n)).ok()
@@ -200,34 +376,70 @@ pub fn install(
             .all(|(n, _, h)| l.iter().any(|(m, g)| m == n && g == h))
     }) && bundle::verify(dest).is_ok();
     if same_place || same {
-        said.push(format!("the bundle in {} is this one", dest.display()));
-    } else {
-        if !dest.is_dir() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o755)
-                .create(dest)
-                .map_err(|e| fail(format!("can't make {}: {e}", dest.display())))?;
-        }
-        let mut sums = String::new();
-        for (name, bytes, hash) in &files {
-            put(dest, name, bytes, 0o755).map_err(fail)?;
-            let _ = writeln!(sums, "{hash}  {name}");
-        }
-        put(dest, SUMS, sums.as_bytes(), 0o644).map_err(fail)?;
-        std::fs::File::open(dest)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| fail(format!("{}: {e}", dest.display())))?;
-        said.push(format!(
-            "installed the bundle (bko-backup, bko-holt, rustic-bko) in {}",
-            dest.display()
-        ));
+        return Ok(Staged {
+            dir: dest.to_path_buf(),
+            dest: dest.to_path_buf(),
+            fresh: false,
+            committed: false,
+        });
     }
-    bundle::verify(dest)?;
-    if let Some(sbin) = sbin {
-        said.extend(link(&dest.join(BACKUP), sbin)?);
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return Err(fail(format!("{} names no folder", dest.display())));
+    };
+    if !parent.is_dir() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent)
+            .map_err(|e| fail(format!("can't make {}: {e}", parent.display())))?;
     }
-    Ok(said)
+    let new = parent.join(format!(".{}.new", name.to_string_lossy()));
+    // A stopped install's: never a link followed.
+    match std::fs::symlink_metadata(&new) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&new),
+        Ok(_) => std::fs::remove_file(&new),
+        Err(_) => Ok(()),
+    }
+    .map_err(|e| fail(format!("can't remove {}: {e}", new.display())))?;
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&new)
+        .map_err(|e| fail(format!("can't make {}: {e}", new.display())))?;
+    // From here on, dropped: removed.
+    let staged = Staged {
+        dir: new,
+        dest: dest.to_path_buf(),
+        fresh: true,
+        committed: false,
+    };
+    let new = &staged.dir;
+    std::fs::set_permissions(new, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .map_err(|e| fail(format!("{}: {e}", new.display())))?;
+    let mut sums = String::new();
+    for (name, bytes, hash) in &files {
+        put(new, name, bytes, 0o755).map_err(fail)?;
+        let _ = writeln!(sums, "{hash}  {name}");
+    }
+    put(new, SUMS, sums.as_bytes(), 0o644).map_err(fail)?;
+    std::fs::File::open(new)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| fail(format!("{}: {e}", new.display())))?;
+    bundle::verify(new)?;
+    Ok(staged)
+}
+
+/// `stage`, then `commit`: SRC installed into DEST, linked from SBIN.
+///
+/// # Errors
+///
+/// As theirs.
+pub fn install(
+    src: &Source,
+    dest: &Path,
+    sbin: Option<&Path>,
+    running: &[u8],
+) -> Result<Vec<String>, Stop> {
+    stage(src, dest, sbin, running)?.commit(sbin)
 }
 
 /// `SBIN/bko-backup` a link to TO: made, or one to elsewhere replaced; a
@@ -327,6 +539,59 @@ mod tests {
         // From the installed folder itself (setup run again from it).
         let inst = find(&dest, "amd64").unwrap();
         install(&inst, &dest, Some(&sbin), b"bko-backup program").unwrap();
+        // Another bundle: swapped in whole, nothing left beside it.
+        let sub2 = tp.join("tar2/linux-amd64");
+        std::fs::create_dir_all(&sub2).unwrap();
+        let mut sums = String::new();
+        for n in FILES {
+            let b = format!("{n} program, version 2");
+            std::fs::write(sub2.join(n), &b).unwrap();
+            let _ = writeln!(
+                sums,
+                "{}  linux-amd64/{n}",
+                bko_holt::bytes::sha256_hex(b.as_bytes())
+            );
+        }
+        std::fs::write(tp.join("tar2").join(SUMS), sums).unwrap();
+        let src2 = find(&sub2, "amd64").unwrap();
+        let said = install(&src2, &dest, Some(&sbin), b"bko-backup program, version 2").unwrap();
+        assert!(said[0].starts_with("installed the bundle"), "{said:?}");
+        assert_eq!(
+            std::fs::read(dest.join(HOLT)).unwrap(),
+            b"bko-holt program, version 2"
+        );
+        bundle::verify(&dest).unwrap();
+        let left: Vec<String> = std::fs::read_dir(tp.join("lib"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["backotter"], "{left:?}");
+    }
+
+    #[test]
+    fn open_folders_refused_first() {
+        let t = bko_holt::testutil::TempDir::new("bkob-install-open");
+        let tp = t.path();
+        std::fs::set_permissions(tp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sub = set(&tp.join("tar"), "amd64");
+        let src = find(&sub, "amd64").unwrap();
+        // A group could write the sbin folder: nothing written anywhere.
+        let sbin = tp.join("sbin");
+        std::fs::create_dir(&sbin).unwrap();
+        std::fs::set_permissions(&sbin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let dest = tp.join("lib/backotter");
+        let e = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap_err();
+        assert!(e.text.contains("can be written by other users"), "{e:?}");
+        assert!(!tp.join("lib").exists());
+        // The lib folder's parent open: the same.
+        std::fs::set_permissions(&sbin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let open = tp.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let dest = open.join("lib/backotter");
+        let e = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap_err();
+        assert!(e.text.contains("can be written by other users"), "{e:?}");
+        assert!(!open.join("lib").exists());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::exit::{Exit, Stop};
 use bko_holt::recovery::{self, Words};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A password, wiped when dropped; never shown by Debug.
 pub struct Pw(String);
@@ -115,12 +115,29 @@ pub trait Ask {
     ///
     /// No answer.
     fn hint(&mut self) -> Result<Option<String>, Stop>;
-    /// Step 8: whether to make a recovery key.
+    /// Step 8: whether to make a recovery key.  `HAS_ONE`: setup's earlier
+    /// one is on this repository already (its words still open it).
     ///
     /// # Errors
     ///
     /// No answer.
-    fn recovery(&mut self) -> Result<bool, Stop>;
+    fn recovery(&mut self, has_one: bool) -> Result<bool, Stop>;
+    /// Where the words are written, when they go to a file (an answers
+    /// file's `recovery_words_file`), for setup to check before it is.
+    fn words_file(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The words written by `words` open nothing after all (setup stopped
+    /// before the key was added): the file setup made is zeroed and
+    /// removed.
+    fn words_unused(&mut self) {}
+    /// A yes-or-no question whose answer from a file is no (the answers
+    /// say yes by a key of their own, checked by the caller).
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn confirm(&mut self, question: &str) -> Result<bool, Stop>;
     /// Step 8: the words shown once, and two of them typed back.
     ///
     /// # Errors
@@ -150,6 +167,8 @@ pub struct FromFile {
     pub a: Answers,
     used_record: Vec<bool>,
     used_leave: Vec<bool>,
+    /// The words file `words` made.
+    written: Option<PathBuf>,
 }
 
 impl FromFile {
@@ -157,6 +176,7 @@ impl FromFile {
         FromFile {
             used_record: vec![false; a.record.len()],
             used_leave: vec![false; a.leave_out.len()],
+            written: None,
             a,
         }
     }
@@ -280,8 +300,9 @@ impl Ask for FromFile {
         Ok(self.a.password_hint.clone())
     }
 
-    fn recovery(&mut self) -> Result<bool, Stop> {
-        // The words' file must be new: said before any repository is made.
+    fn recovery(&mut self, _has_one: bool) -> Result<bool, Stop> {
+        // The words' file must be new, in a folder that is there: said
+        // before any repository is made.
         if let Some(p) = self
             .a
             .recovery_words_file
@@ -294,8 +315,38 @@ impl Ask for FromFile {
                     p.display()
                 )));
             }
+            let dir = p.parent().unwrap_or(Path::new("/"));
+            if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+                return Err(bad_answers(format!(
+                    "recovery_words_file {}: its folder {} isn't there",
+                    p.display(),
+                    dir.display()
+                )));
+            }
         }
         Ok(self.a.recovery_key)
+    }
+
+    fn words_file(&self) -> Option<PathBuf> {
+        self.a
+            .recovery_words_file
+            .clone()
+            .filter(|_| self.a.recovery_key)
+    }
+
+    fn words_unused(&mut self) {
+        if let Some(p) = self.written.take() {
+            if let Ok(m) = p.symlink_metadata() {
+                if m.is_file() {
+                    crate::run::zero_file(&p, m.len());
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    fn confirm(&mut self, _question: &str) -> Result<bool, Stop> {
+        Ok(false)
     }
 
     fn words(&mut self, w: &Words) -> Result<(), Stop> {
@@ -313,16 +364,26 @@ impl Ask for FromFile {
             .open(p)
             .and_then(|mut f| f.write_all(line.as_bytes()).and_then(|()| f.sync_all()));
         recovery::zeroize_string(&mut line);
-        r.map_err(|e| {
-            Stop::new(
-                Exit::Failed,
-                "recovery_words",
-                format!(
-                    "recovery_words_file {} (a new file): {e}; no recovery key was added",
-                    p.display()
-                ),
-            )
-        })
+        match r {
+            Ok(()) => {
+                self.written = Some(p.clone());
+                Ok(())
+            }
+            Err(e) => {
+                // A file made but not written in full holds no words.
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(p);
+                }
+                Err(Stop::new(
+                    Exit::Failed,
+                    "recovery_words",
+                    format!(
+                        "recovery_words_file {} (a new file): {e}; no recovery key was added",
+                        p.display()
+                    ),
+                ))
+            }
+        }
     }
 
     fn excludes(&mut self) -> Result<Vec<String>, Stop> {
@@ -413,7 +474,11 @@ impl Terminal {
     fn line(&mut self, prompt: &str) -> Result<String, Stop> {
         self.put(prompt);
         let mut l = String::new();
-        match self.input.read_line(&mut l) {
+        let r = {
+            let _at = tty::Prompt::start();
+            self.input.read_line(&mut l)
+        };
+        match r {
             Ok(0) | Err(_) => Err(no_answer()),
             Ok(_) => Ok(l.trim_end_matches(['\n', '\r']).to_string()),
         }
@@ -439,7 +504,10 @@ impl Terminal {
         self.put(prompt);
         let echo = tty::Echo::off(&self.out);
         let mut l = String::new();
-        let r = self.input.read_line(&mut l);
+        let r = {
+            let _at = tty::Prompt::start();
+            self.input.read_line(&mut l)
+        };
         drop(echo);
         self.put("\n");
         if matches!(r, Ok(0) | Err(_)) {
@@ -503,13 +571,22 @@ impl Ask for Terminal {
                 if let Some(o) = n.checked_sub(1).and_then(|i| offers.get(i)) {
                     return Ok(TargetAnswer::Local {
                         uuid: o.uuid.clone(),
+                        holds_data_ok: false,
                     });
                 }
             } else if a.starts_with("rest:") {
+                if crate::state::has_login(a)
+                    && a.split_once("://").is_some_and(|(_, r)| r.contains(':'))
+                {
+                    // A login's password, echoed as it was typed: off the
+                    // screen (the line above, and the prompt's).
+                    self.put("\x1b[1A\x1b[2K\r");
+                }
                 return Ok(TargetAnswer::Rest { url: a.to_string() });
             } else if !a.is_empty() {
                 return Ok(TargetAnswer::Local {
                     uuid: a.to_string(),
+                    holds_data_ok: false,
                 });
             }
             self.show("That isn't one of them.");
@@ -592,9 +669,17 @@ impl Ask for Terminal {
         Ok(Some(a.trim().to_string()).filter(|h| !h.is_empty()))
     }
 
-    fn recovery(&mut self) -> Result<bool, Stop> {
+    fn recovery(&mut self, has_one: bool) -> Result<bool, Stop> {
         self.show("\nA recovery key: 12 words that open the repository without the password.");
+        if has_one {
+            self.show("This repository has one from setup's earlier run: its words still open it. A new one is added beside it (setup can't take the earlier one away).");
+            return self.yes("Make another?", false);
+        }
         self.yes("Make one?", true)
+    }
+
+    fn confirm(&mut self, question: &str) -> Result<bool, Stop> {
+        self.yes(question, false)
     }
 
     fn words(&mut self, w: &Words) -> Result<(), Stop> {
@@ -612,10 +697,17 @@ impl Ask for Terminal {
             let places = two_places(seed);
             let mut ok = true;
             for p in places {
-                let mut t = self.line(&format!("Word {}: ", p + 1))?;
+                let t = self.line(&format!("Word {}: ", p + 1));
+                let Ok(mut t) = t else {
+                    self.put("\x1b[H\x1b[2J\x1b[3J");
+                    recovery::zeroize_string(&mut rows);
+                    return t.map(drop);
+                };
                 ok &= typed_word_ok(&t, words[p]);
                 recovery::zeroize_string(&mut t);
             }
+            // The words typed back (echoed) off the screen too.
+            self.put("\x1b[H\x1b[2J\x1b[3J");
             if ok {
                 recovery::zeroize_string(&mut rows);
                 return Ok(());
@@ -674,8 +766,87 @@ pub fn parse_xkb(a: &str) -> Option<Keyboard> {
     })
 }
 
-/// Echo off on a terminal while a password is typed (Linux's termios).
+/// Whether a person is at one of setup's prompts now, for the signal
+/// handler (async-signal-safe: atomics and `tcsetattr` only).  When one
+/// is, the terminal's echo is put back if a password prompt had it off,
+/// and true is returned: the handler then ends setup as the signal's
+/// default would (nothing is written while a prompt waits; the work
+/// folder is the namespace's own tmpfs, gone with it).
+pub fn interrupted_at_prompt() -> bool {
+    tty::interrupted()
+}
+
+/// Echo off on a terminal while a password is typed (Linux's termios),
+/// and which prompt waits, for the signal handler.
 mod tty {
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::AtomicI32;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A prompt waits for the person.
+    static AT_PROMPT: AtomicBool = AtomicBool::new(false);
+    /// The terminal whose echo is off (-1: none), its settings in SAVED.
+    #[cfg(target_os = "linux")]
+    static ECHO_FD: AtomicI32 = AtomicI32::new(-1);
+
+    /// While held, a prompt waits.
+    pub(super) struct Prompt;
+
+    impl Prompt {
+        pub(super) fn start() -> Prompt {
+            AT_PROMPT.store(true, Ordering::SeqCst);
+            Prompt
+        }
+    }
+
+    impl Drop for Prompt {
+        fn drop(&mut self) {
+            AT_PROMPT.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn interrupted() -> bool {
+        if !AT_PROMPT.load(Ordering::SeqCst) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let fd = ECHO_FD.load(Ordering::SeqCst);
+            if fd >= 0 {
+                // SAFETY: SAVED holds the settings tcgetattr gave for FD,
+                // written before FD was stored (and not again while it
+                // is); tcsetattr is async-signal-safe.
+                unsafe {
+                    sys::tcsetattr(fd, sys::TCSANOW, SAVED.0.get());
+                }
+            }
+        }
+        true
+    }
+
+    /// The settings of the terminal in `ECHO_FD`, from before echo went
+    /// off.
+    #[cfg(target_os = "linux")]
+    struct Saved(std::cell::UnsafeCell<sys::Termios>);
+
+    #[cfg(target_os = "linux")]
+    // SAFETY: written only while ECHO_FD is -1 (no reader), read only
+    // while it isn't.
+    unsafe impl Sync for Saved {}
+
+    #[cfg(target_os = "linux")]
+    static SAVED: Saved = Saved(std::cell::UnsafeCell::new(sys::Termios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_line: 0,
+        c_cc: [0; 32],
+        c_ispeed: 0,
+        c_ospeed: 0,
+        spare: [0; 64],
+    }));
+
     #[cfg(target_os = "linux")]
     mod sys {
         use std::os::raw::c_int;
@@ -731,6 +902,13 @@ mod tty {
             if unsafe { sys::tcgetattr(fd, &raw mut t) } != 0 {
                 return Echo { saved: None };
             }
+            // SAFETY: ECHO_FD is -1 (no Echo is held: setup is one
+            // thread, one prompt at a time), so the handler doesn't read
+            // SAVED while it is written.
+            unsafe {
+                *SAVED.0.get() = t;
+            }
+            ECHO_FD.store(fd, Ordering::SeqCst);
             let mut quiet = t;
             quiet.c_lflag &= !sys::ECHO;
             // SAFETY: QUIET is the terminal's own settings, echo off.
@@ -752,6 +930,7 @@ mod tty {
         fn drop(&mut self) {
             #[cfg(target_os = "linux")]
             if let Some((fd, t)) = &self.saved {
+                ECHO_FD.store(-1, Ordering::SeqCst);
                 // SAFETY: T is the settings tcgetattr gave for FD.
                 unsafe {
                     sys::tcsetattr(*fd, sys::TCSANOW, t);
@@ -791,6 +970,17 @@ mod tests {
             let [x, y] = two_places([a, a.wrapping_mul(7)]);
             assert!(x < 12 && y < 12 && x != y);
         }
+    }
+
+    #[test]
+    fn prompts_marked() {
+        // Only while a prompt waits does a signal end setup at once.
+        assert!(!interrupted_at_prompt());
+        {
+            let _at = tty::Prompt::start();
+            assert!(interrupted_at_prompt());
+        }
+        assert!(!interrupted_at_prompt());
     }
 
     #[test]

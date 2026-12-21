@@ -7,7 +7,8 @@
 //! {"format": "bko-backup-answers", "schema": 1,
 //!  "disks": {"record": ["SERIAL" | "vdb" | "/dev/disk/by-id/..."],
 //!            "leave_out": ["/srv" | "UUID" | "pool"]},
-//!  "target": {"kind": "local", "uuid": "..."} | {"kind": "rest", "url": "..."},
+//!  "target": {"kind": "local", "uuid": "...", "holds_data_ok": false}
+//!            | {"kind": "rest", "url": "..."},
 //!  "password_file": "/root/pw",
 //!  "adopt_empty": false,
 //!  "keyboard": {"layout": "de", "variant": "nodeadkeys"} | "ssh",
@@ -23,6 +24,9 @@
 //!   link), `leave_out` file systems (mount point, file system UUID, ZFS
 //!   pool).  Every such disk must be recorded or have every file system
 //!   left out; every entry must name something (exit 2 otherwise).
+//! - `target.holds_data_ok`: a local target on an internal disk that the
+//!   system mounts or fstab names (its own contents then in no backup) is
+//!   taken only when true.
 //! - `password_file`: the repository password, its first line.  Read once
 //!   and never written anywhere but `/var/lib/backotter/password`.
 //! - `adopt_empty`: an existing repository with no snapshot yet is taken as
@@ -49,8 +53,16 @@ const MAX: u64 = 1 << 20;
 /// Where the repository goes, as answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAnswer {
-    Local { uuid: String },
-    Rest { url: String },
+    /// `HOLDS_DATA_OK`: a file system of an internal disk, mounted or in
+    /// fstab, is taken as the target although its own contents are then
+    /// in no backup.
+    Local {
+        uuid: String,
+        holds_data_ok: bool,
+    },
+    Rest {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,9 +218,11 @@ impl Answers {
         let kind = text(t.get("kind").unwrap_or(&Value::Null), "target.kind")?;
         let target = match kind.as_str() {
             "local" => {
-                keys(t, "target", &["kind", "uuid"])?;
+                keys(t, "target", &["kind", "uuid", "holds_data_ok"])?;
                 TargetAnswer::Local {
                     uuid: text(t.get("uuid").unwrap_or(&Value::Null), "target.uuid")?,
+                    holds_data_ok: flag(t, "holds_data_ok", false)
+                        .map_err(|e| format!("target.{e}"))?,
                 }
             }
             "rest" => {

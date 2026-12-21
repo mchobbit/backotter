@@ -80,7 +80,7 @@ fn closed(p: &Path, m: &std::fs::Metadata, sticky_ok: bool) -> Result<(), String
 
 /// The bundle's folder DIR and every folder above it (links resolved,
 /// each folder they lead through checked): `closed`.
-fn closed_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn closed_dir(dir: &Path) -> Result<(), String> {
     let real = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut p = Some(real.as_path());
     let mut first = true;

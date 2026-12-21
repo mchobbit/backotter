@@ -27,16 +27,36 @@ const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
 // SAFETY: signal(2) has this signature on Linux: a handler is
-// pointer-sized (SIG_DFL 0, SIG_ERR all ones).  kill(2) and syncfs(2)
-// take integers and no pointer.
+// pointer-sized (SIG_DFL 0, SIG_ERR all ones).  kill(2), syncfs(2) and
+// getpid(2) take integers and no pointer; write(2) a buffer and its length.
 unsafe extern "C" {
     fn signal(sig: std::os::raw::c_int, handler: usize) -> usize;
     safe fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
     safe fn syncfs(fd: std::os::raw::c_int) -> std::os::raw::c_int;
+    safe fn getpid() -> std::os::raw::c_int;
+    fn write(fd: std::os::raw::c_int, buf: *const u8, n: usize) -> isize;
 }
 
 extern "C" fn on_stop(sig: std::os::raw::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    // Setup waiting at a prompt (a read of the terminal, which SA_RESTART
+    // would only start again): ended now, as the signal's default ends a
+    // program, the terminal's echo put back first.  Nothing is written
+    // while a prompt waits.
+    if crate::setup::ask::interrupted_at_prompt() {
+        const MSG: &[u8] = b"\nbko-backup: setup stopped\n";
+        // SAFETY: write(2), signal(2), getpid(2) and kill(2) are
+        // async-signal-safe; MSG is a static buffer.  SIG is blocked while
+        // this handler runs, so it is delivered, with its default action,
+        // once the handler returns.
+        let _ = unsafe { write(2, MSG.as_ptr(), MSG.len()) };
+        // SAFETY: as above.
+        unsafe {
+            signal(sig, 0);
+        }
+        kill(getpid(), sig);
+        return;
+    }
     // SAFETY: signal(2) is async-signal-safe; on_stop lives as long as the
     // program.
     unsafe {

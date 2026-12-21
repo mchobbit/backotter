@@ -101,6 +101,8 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      boot with --removable --no-nvram, and close
   app-rec-notdry     app-rec-dry, its dry run answered by a stream that commits
                      (wrong on purpose: bko-rescue stops it at once)
+  app-rec-restart    the same, the run stopping after partition for a restart
+                     (Haiku's: restart_needed, end 6, exit 6; RT14)
   app-rec-stop       the same, the copy waiting 30 s, for Cancel and Stop;
                      stopped.events is the stream fake-bko-holt then ends
   app-rec-moved      app-rec-fail, its Try again's and Install without an
@@ -118,6 +120,8 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      Done, nothing run
   app-rec-goon       app-rec-debian13 gone on with: each stage from status's
                      next (assemble) to close alone, to Done
+  app-rec-goon-restart app-rec-goon in Haiku's boot that partitioned (RT14):
+                     Go on's first run stops for a restart (exit 6)
   app-rec-reboot     app-rec-debian13 after a reboot mid-copy (RT10o): Go on
                      runs status's resume.stages, open (built) then mount to
                      close, each alone; Review's plan's erase_required passed
@@ -600,9 +604,24 @@ def restores():
     write(scen, "33-plan", load("plan", KEY, MAPS, 0, only=True, wiped=True), raw=plan)
     write(scen, "34-boot", load("only-boot", KEY, MAPS, 0, commit=True, wiped=True),
           events=stream(with_wipe(one_stage("boot")), "Built: the recorded boot stage alone, its wipe and keys_done."))
-    write(scen, "35-close", load("only-close", KEY, MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    # Boot's keys_done wiped the passphrase again: close's run is made
+    # from a new plan with no key (RT14 haiku6 rt17e: a wiped file named).
+    write(scen, "35-plan", load("plan", (), MAPS, 0, only=True, wiped=True), raw=plan)
+    write(scen, "36-close", load("only-close", (), MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
     open(os.path.join(SC, scen, "README"), "w").write(readme + "Open question 25: as app-rec-wiped, but Try again's plan asks for md1_crypt's passphrase\n"
-                                                      "again (bko-holt's keys.done gone): typed once, then boot and close with it.\n")
+                                                      "again (bko-holt's keys.done gone): typed once, then boot with it; its keys_done wipes it\n"
+                                                      "again, so close's run comes from a new plan with no key.\n")
+    # Haiku's stop after partitioning (RT14): it sees new partitions only at
+    # boot, so bko-holt ends there with restart_needed, end 6, exit 6.
+    scen = "app-rec-restart"
+    restore_base(scen)
+    why = "this system sees the new partitions only once restarted: restart it, then run the same load again; it goes on from assemble"
+    ev = [start_of(STAGES)] + stage_body("partition") + [
+        {"event": "restart_needed", "stage": "partition", "next": "assemble", "why": why}, end(6, secs=2.5)]
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=6,
+          events=stream(ev, "Built: the recorded partition stage, then bko-holt's stop for a restart (Haiku's, RT14), end 6."),
+          stderr="bko-holt load: %s\n" % why)
+    open(os.path.join(SC, scen, "README"), "w").write(readme + "RT14: the run stops after partitioning for a restart (Haiku's restart_needed, exit 6).\n")
     scen = "app-rec-stop"
     restore_base(scen)
     slow = whole_run(slow=True)
@@ -796,6 +815,29 @@ def goon():
     open(os.path.join(SC, scen, "README"), "w").write(
         "Built by ../../make-disk-fixtures.py: app-rec-debian13's recorded documents, and Go on's\n"
         "runs, each recorded stage from assemble to close alone, to Done.\n")
+
+
+def goon_restart():
+    """app-rec-goon on Haiku in the boot that partitioned (RT14, the review
+    of 602cbef6): Go on's first run, --only assemble, is refused by
+    bko-holt's restart mark (restart_needed, end 6, exit 6) as a --through
+    run after partition is, so Restart to go on comes, naming assemble.
+    After the restart, Go on is app-rec-goon's own."""
+    scen = "app-rec-goon-restart"
+    fresh(scen)
+    src = os.path.join(SC, "app-rec-goon")
+    for c in sorted(os.listdir(src)):
+        # (Up to Review's plan: nothing runs after the stop.)
+        if os.path.isdir(os.path.join(src, c)) and c < "20":
+            copy_call("app-rec-goon", c, scen, c)
+    why = "this system sees the new partitions only once restarted: restart it, then run the same load again; it goes on from assemble"
+    ev = [start_of(["assemble"]), {"event": "restart_needed", "stage": "partition", "next": "assemble", "why": why}, end(6, secs=0.2)]
+    write(scen, "21-assemble", load("only-assemble", KEY, MAPS, 0, commit=True), exit=6,
+          events=stream(ev, "Built: Go on's first run in the boot that partitioned: bko-holt's stop for a restart (Haiku's, RT14), end 6."),
+          stderr="bko-holt load: %s\n" % why)
+    open(os.path.join(SC, scen, "README"), "w").write(
+        "Built by ../../make-disk-fixtures.py: app-rec-goon on Haiku before the restart (RT14): Go on's\n"
+        "first run (--only assemble) stops for a restart (restart_needed, end 6, exit 6).\n")
 
 
 def open_cmds():
@@ -1823,6 +1865,7 @@ if __name__ == "__main__":
     nonext_done()
     unmounted()
     goon()
+    goon_restart()
     reboot()
     closed()
     fit_feature()

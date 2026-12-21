@@ -5,11 +5,17 @@ Revised the same day: parallel lanes, and the word runs early.
 **Status (2026-12-17):** A0, A1, the Linux lane (A2, A7, A9), Sculpt OS of
 A6 (2026-12-03), A3 for Linux, and A4-A6's families with their tier 0 are
 built ("A3-A6, built" below); A4-A6's tiers 1 and 2 and A8 are not.
-`bs2 BackShot2All` runs 73 sources at every tier (every Linux source with a
-family, ZFS, md and more than one disk too, and Sculpt OS) and 21 at tier 0
-only (the BSDs, illumos, Haiku, Redox: no tier 1 driver yet), and lists
-their tiers 1 and 2, 17 other sources (freebsd15-geli-ufs, A8's 2, "later"'s
-14) and tier 3 as SKIPPED: PARTIAL PASS at best.  **Nothing built
+**2026-12-20:** tiers 1 and 2 of A4-A6 are built, unproven on the farm:
+the 14 BSD sources ("A4's tiers 1 and 2, built"), illumos' four HoltTest2
+guests ("illumos at tiers 1 and 2, built"), Haiku's tier 1 ("Haiku's tier
+1, built") and Redox's ("Redox's tier 1, built"; haiku6 and redox are BIOS:
+no tier 2).  `bs2 BackShot2All` runs 93 sources at tiers 0 and 1 (every
+Linux source with a family, ZFS, md and more than one disk too, Sculpt OS,
+the BSDs, illumos' four, Haiku and Redox; tier 2 for the UEFI ones) and 2
+at tier 0 only (omnios58 and omnios58-mirror: not HoltTest2 sources, so
+ht1-bsd.sh's case mode doesn't take them), and lists
+their tiers 1 and 2, 16 other sources (A8's 2, "later"'s 14) and tier 3
+as SKIPPED: PARTIAL PASS at best.  **Nothing built
 2026-12-17 has run on the farm: it waits for Bigfoot** (the farm proofs in
 "A3-A6, built", then a full run).  How Bigfoot (`linux-og`) starts it:
 "Starting it from Bigfoot" below.
@@ -217,9 +223,9 @@ as everywhere.
 | A1 | B11, grown: rule 2 tables and source quirks for the other Linux sources: dracut, mkinitcpio, booster, systemd-boot, shim, Limine, snapper, ostree (kinoite44), ABRoot and LVM thin pools (vanilla3: `abroot`, `lvm-thin`, built 2026-11-15), NixOS generations, Gentoo, Chimera. Plus rule 3's loader paths (Limine, systemd-boot entries, NixOS's generated GRUB) | 3 d |
 | A2 | B12: tier 1 and 2 for those sources: source map, `SECS` per source, which cases go to tier 2; a `/bkoscratch` mode for sources over the RAM disk (vanilla3, D 30 GiB) | 1 d |
 | A3 | ZFS, md and multi-disk drift, shared by Linux, BSD and illumos: ashift, vdev partitions placed and sized, md metadata version and offsets, per-disk targets, member placement. Rule 3 for pool and array names (Linux sources built 2026-12-17 with the generic drift; A3's own drift not: a new GENERATOR) | 2 d |
-| A4 | BSD: rule 2 tables (gpart, newfs, bsdlabel and disklabel for OpenBSD and NetBSD, HAMMER2), tier 0 dry runs in a source guest, rule 3 (`/dev/ada0p2` in fstab, `vfs.root.mountfrom`, boot code) (families and tier 0 "plan" built 2026-12-17; tiers 1-2, dry runs and own drift not) | 4 d |
-| A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3. OmniOS's guests and OpenIndiana's, whose `oi2610` adds UEFI (an ESP nothing mounts), a boot environment with a `/var` child and the dump volume; and inactive boot environments, which come back as full copies since FO3 (openindiana.md), so a case's target must hold them (family and tier 0 "plan" built 2026-12-17; tiers 1-2 not) | 1.75 d |
-| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku's and Redox's families and tier 0 2026-12-17, their tiers 1-2 not) | 1.5 d |
+| A4 | BSD: rule 2 tables (gpart, newfs, bsdlabel and disklabel for OpenBSD and NetBSD, HAMMER2), tier 0 dry runs in a source guest, rule 3 (`/dev/ada0p2` in fstab, `vfs.root.mountfrom`, boot code) (families and tier 0 "plan" built 2026-12-17; tiers 1-2 with UFS/FFS content 2026-12-20; dry runs and own drift not) | 4 d |
+| A5 | illumos: EFI and VTOC labels, ZFS root, the loader and bootadm, rule 3. OmniOS's guests and OpenIndiana's, whose `oi2610` adds UEFI (an ESP nothing mounts), a boot environment with a `/var` child and the dump volume; and inactive boot environments, which come back as full copies since FO3 (openindiana.md), so a case's target must hold them (family and tier 0 "plan" built 2026-12-17; tiers 1-2 for HoltTest2's four guests 2026-12-20, omnios58's two not) | 1.75 d |
+| A6 | Haiku, Redox, Sculpt OS: partition drift, BFS block size, their rule 3 (Sculpt OS built 2026-12-03; Haiku's and Redox's families and tier 0 2026-12-17; Haiku's and Redox's tier 1 2026-12-20, no tier 2: both BIOS) | 1.5 d |
 | A7 | Content recipes per filesystem | 1 d |
 | A8 | B10: tier 3 glue, a case onto the Thinkpad through backshot1. Copy the library runs' `layout.json` and repositories from mybig512 to a host | 0.75 d |
 | A9 | The `BackShot2All` word, its `plan`, SKIPPED families (naming the unbuilt piece) and PARTIAL PASS, its report | 0.5 d |
@@ -558,10 +564,306 @@ waits for Bigfoot's farm proofs** (below).
    proxmox9-mirror void-zbm truenas25 2 --sweep 50 --tier2 1`; every FAIL
    gets a fixer (a bko-holt finding is shrunk into `cases/`, a harness one
    fixed in bs2).
-3. The tier-0-only path: `bs2 BackShot2 freebsd15 alpinebsd openbsd8
-   omnios60 oi2610 haiku6 redox 1 --sweep 200` (no tier 1 case; each
-   source made ready from its corpus dump, no boot).
+3. The tier-0-only path: `bs2 BackShot2 omnios58 omnios58-mirror 1 --sweep
+   200` (no tier 1 case; each source made ready from its corpus dump, no
+   boot).  Since 2026-12-20 the BSDs, illumos' four HoltTest2 guests,
+   haiku6 and redox have tiers 1 (and 2) of their own, each with its own
+   proof: "Haiku's tier 1, built", "illumos at tiers 1 and 2, built",
+   "A4's tiers 1 and 2, built", "Redox's tier 1, built" below.
 4. Then the full `bs2all run` (or `bs2all start` and `bs2all finish`).
+
+### Haiku's tier 1, built (2026-12-20)
+
+Built on the Mac on branch `claude/bs2-haiku-547b7b`, with no farm, host or
+testbed: unit tests (`tests/test_bs2_haiku.py`, the hooks in bash with ssh
+and QEMU stood in, ht1-bsd.sh's own phase_rebuild among them) and a dry run
+of `bs2 BackShot2All plan` with the hosts stood in (haiku6: 1,000 tier 0,
+20 tier 1, 0 tier 2, ~201 s a case est.; no longer SKIPPED).  **It waits for
+Bigfoot's farm proof** (below): no Haiku case has run on a host.
+
+- **How.**  The family's `tier1` is `"ht1-bsd"` (`families/haiku.py`;
+  `sources.no_prep()`, `platform()`), so haiku6 is a built source.  A case
+  runs through ht1.sh, which hands haiku* to ht1-bsd.sh; with
+  `HT_VARIANT=bs2` ht1-bsd.sh sources `testvm/backshot2/ht1-bsd-bs2-PLAT.sh`
+  (`ht1-bsd-bs2-haiku.sh`; a PLAT with no such file is refused, exit 2) and
+  calls its hooks: `bs2_grow` (the targets' sizes), `bs2_load_args` (load's
+  options, the snapshot), `bs2_judge_args` (judge.py's flags), `bs2_wrap`
+  (the four phases wrapped).  Every one of those lines sits in a `# t2-only:
+  bs2` block of ht1-bsd.sh, so no Test2 holt cell re-keys (each plain,
+  bigger, oneshot, img, json and espfmt key is the one before).
+- **What a case does.**  source: ht1-bsd.sh's, then `bs2-host apply` on the
+  fresh dump (`dumps/live.json`; the drifted layout `dumps/drifted.json`).
+  backup: ht1-bsd.sh's, by the source's own dump; a --snapshot case (Haiku
+  draws `{count 2|3, restore I}`) then boots the backup's rescuer again, and
+  before each other snapshot writes the round's seeded change (`bs2-host
+  change` into a mirror on the host, `/srv/bs2/rounds`) into the source's BFS
+  mounted read-write, backs it up read-only, and lists the files again at the
+  snapshot load restores.  rebuild: targets of the case's sizes, load given
+  the drifted layout, the case's options and `--snapshot ID:/mnt/src`.
+  verify: the restored files against that listing, `judge.py --expect` (and
+  `--grow`) against the drifted layout.  `dumps/src.json` is the source's dump
+  in backup and the drifted layout in rebuild and verify (the hooks copy it).
+- **No preparation.**  `bs2-host source haiku6` takes the corpus dump to
+  draw from (generation: the guest's), and each case boots its own source and
+  backs it up: no boot, backup, rescuer state or zram target is reused, so a
+  case is HoltTest1's whole run (~201 s, `sources.secs`).  Its bko-holt and
+  rustic-bko are Haiku's (`holt-bin/haiku`, `bko-bin/haiku`: bs2-host passes
+  no `HT_HOLT`); its rows are keyed to them too (`bins(source)`).
+- **Not built, each a refusal or a FAIL, never a PASS:** content drift (no
+  BFS recipe; Linux can't write BFS; the family draws none); `--reformat`;
+  tier 2 (haiku6 is BIOS, so none is drawn; `BS2_TIER=2` exits 2); a target
+  smaller than its disk, or disks grown by different amounts (grow_only:
+  never drawn).  Its cases are drawn from the corpus dump: if haiku6's disk
+  ever differs in size from that dump's, `bs2-host apply` refuses (HARNESS)
+  until the corpus is refreshed.
+- **Keys.**  ht1-bsd.sh's hunks key no holt cell.  Every bs2 ledger row
+  re-keys (bs2lib/*.py and bs2-host are its harness), and gate:selftest
+  (`tree:testvm/backshot2/**`).  `ht1-bsd-bs2-haiku.sh` and ht1-bsd.sh are
+  not in the bs2 harness (`ledger.HARNESS_FILES`), as ht1-bs2.sh isn't.
+
+**Bigfoot's farm proof** (under its farm claim, from its branch head with
+this merged and `origin/main` merged in, `BS2_WT=bs2all-wt`, as "Starting it
+from Bigfoot" says):
+1. Haiku's binaries on every host that holds haiku6: `ls
+   ~/backotter-work/holt-bin/haiku/bko-holt ~/backotter-work/bko-bin/haiku/rustic-bko`
+   and their `SHA256SUMS` lines (ht1-bsd.sh refuses otherwise, exit 2).
+2. `testvm/backshot2/bs2 BackShot2 haiku6 4 --sweep 20` (tier 0 and four
+   tier 1 cases on whichever hosts hold haiku6; no tier 2).
+3. After 2, on the hosts it prepared: a --snapshot case by hand (seed 45: target +512 bytes, three snapshots,
+   the second restored), from the checkout:
+   `python3 -c 'import sys; sys.path.insert(0, "testvm/backshot2/tests"); sys.path.insert(0, "testvm/backshot2"); import corpus_cases as K; from bs2lib import case as C; C.write("testvm/backshot2/haiku6-snap.case", next(c for c in K.cases("haiku6") if c["seed"] == 45))'`,
+   then `testvm/backshot2/bs2 replay testvm/backshot2/haiku6-snap.case --tier 1`
+   (and delete the file after).  Its report must show `PASS rustic-bko backup
+   3 of 3`, `PASS 3 snapshots in the repository`, and load's restore of the
+   second snapshot's ID.
+4. Every FAIL or HARNESS gets a fixer, as the proofs above; then haiku6 joins
+   the full `bs2all run`.
+
+### illumos at tiers 1 and 2, built (2026-12-20)
+
+Built on the Mac on branch `claude/bs2-illumos-aacf86`, with no farm, host
+or testbed: unit tests (`tests/test_bs2_illumos.py`: ht1-bsd.sh's own four
+phases with the hooks, in bash, every host tool stood in) and a dry run of
+`bs2 BackShot2All plan` with the hosts stood in.  **It waits for Bigfoot's
+farm proof** (below): no illumos case has run on a host.
+
+- **Which.**  HoltTest2's illumos guests: omnios60, omnios60-mirror,
+  oi2610, oi2610-bios (`families/illumos.py` tier1 `"ht1-bsd"`, as
+  Haiku's: `sources.no_prep()`, `platform()` "illumos").  omnios58 and
+  omnios58-mirror stay tier 0 only, their tiers 1 and 2 SKIPPED (A5): they
+  aren't HoltTest2 sources (`testvm/test2/classes.json` holt.families), so
+  no HoltTest2 PASS vouches for ht1-bsd.sh on them.  Tier 2 is UEFI's:
+  oi2610 only (the others boot BIOS).  `BackShot2All` draws 20 tier 1
+  cases for each of the four and 5 tier 2 cases for oi2610; ~337-360 s a
+  case est. (HoltTest1's whole run: nothing reused).
+- **How.**  ht1.sh hands an illumos guest to ht1-bsd.sh, which with
+  `HT_VARIANT=bs2` sources `testvm/backshot2/ht1-bsd-bs2-illumos.sh` and
+  calls its hooks (the shared `# t2-only: bs2` blocks: no Test2 holt cell
+  re-keys).  No preparation: each case boots and backs up its own source
+  (`bs2-host source` takes the corpus dump to draw from); bko-holt and
+  rustic-bko are illumos' (holt-bin's and bko-bin's, `HT_HOLT_BIN` and
+  `HT_BKO_BIN` to name others; tier1.py passes no `HT_HOLT`).
+  - source: as ever, then `bs2-host apply` (`HT_NVRAM=1`: the case's
+    `--no-nvram` stays its own): `dumps/live.json` the source's dump,
+    `dumps/drifted.json` the case's layout.  The family draws only
+    `target_size` edits and `--snapshot`, `--no-nvram`, `--removable`
+    (oi2610); content drift and `--reformat` FAIL (none is drawn).
+  - backup: ht1-bsd.sh's; a `--snapshot` case then boots that rescuer again
+    for the other snapshots: the pool imported by the backup's own mount
+    script (illumos' imports it read-write; the root boot environment,
+    where `srv/bs2` is, mounts writable), before each backup the round's
+    seeded changes (`bs2-host change`, the bytes a Linux source gets) put
+    under `/srv/bs2/rounds`, the listing taken again at the snapshot load
+    restores.
+  - rebuild: each target the case's size (`bs2_grow` makes ht1-bsd.sh's
+    `size_of` say a disk's target until load has its arguments: a mirror's
+    disks may grow by different amounts); load gets the drifted layout,
+    the case's options and its snapshot by index (oldest first).  Tier 2
+    boots the rebuild's rescuer under OVMF, Secure Boot off, with the case's
+    own NVRAM file (`R/vars.fd`), its disk in slot 16 (first to boot), each
+    target in the PCI slot its source disk has (`bs2lib/illumos_t1.py
+    slots`: the dump's vdev `phys_path`, which is the disk's name on
+    illumos: oi2610 3, omnios60 and oi2610-bios 4, the mirror 4 and 5), the
+    decoy in the first free slot from 4.  The backup's, the rounds' and the
+    verify's rescuers stay BIOS.
+  - verify: the restored boot at the source's own slots, on tier 2 with the
+    rescuer's NVRAM (`--uefi-vars`) and Secure Boot off; judge.py with
+    `bs2-host apply`'s flags against the drifted layout (checked on the four
+    corpus dumps).  illumos' load writes no NVRAM entry (installboot, or the
+    ESP's image back byte for byte), so `--no-nvram` and `--removable`
+    change nothing load does.
+- **Re-keys.**  No Test2 holt or stic cell (ht1-bsd.sh's lines are the
+  shared `bs2` blocks, byte for byte Haiku's); gate:selftest (its tree
+  input `testvm/backshot2/**`) and every bs2 ledger row (`bs2lib/*.py`).
+- **What only the farm can prove:** the omnios60 rescuer booting under
+  OVMF from slot 16 on q35 with the targets at their source slots; the
+  restored oi2610 booting from the NVRAM the rescuer left; the rounds'
+  writes into the imported pool; real seconds and room (`ram-sizes.tsv`
+  D: omnios60 7, -mirror 8, oi2610 17, oi2610-bios 11; oi2610's two are
+  `slim.WHOLE`: never slimmed, so they stay off the small hosts' RAM).
+
+**Its farm proof** (Bigfoot, under its claim, from `BS2_WT=bs2all-wt`,
+after step 1 of "Farm proofs Bigfoot runs first"; holt-bin's and bko-bin's illumos builds current on
+every host):
+1. `bs2 BackShot2 omnios60 omnios60-mirror oi2610 oi2610-bios 2 --tier2 1`
+   (2 tier 1 cases each and oi2610's tier 2 case); every FAIL gets a fixer.
+2. `bs2 BackShot2 oi2610 omnios60-mirror 5 --tier2 2`, for the
+   `--snapshot` cases' rounds and a second tier 2 case.
+3. Then they join the full run (step 4 above) with no flag.
+
+### A4's tiers 1 and 2, built (2026-12-20)
+
+Built on the Mac on branch `claude/bs2-bsd-20b10b` with no farm, host or
+testbed: unit tests, tier 0's plan run locally and a dry run of ht1-bsd.sh's
+case mode with the VMs and hosts stood in.  **It waits for Bigfoot's farm
+proofs** (below).
+
+- **The case mode.**  ht1-bsd.sh takes `HT_VARIANT=bs2` (a plain run, GV
+  the case's name) in `# t2-only: bs2` blocks, which no Test2 cell's text
+  keeps (`t2lib/keys.only_text`): no holt cell re-keys.  The blocks are
+  Haiku's (38eb7dfc on `claude/bs2-haiku-547b7b`, byte for byte) plus one:
+  an optional `bs2_targets` after the targets are made (`declare -F`
+  guarded, so Haiku's file needn't define it).  They source
+  `testvm/backshot2/ht1-bsd-bs2-PLAT.sh` (the four BSDs' each source the
+  shared `bs2-bsd.sh`) and call its hooks: `bs2_wrap` (before the phases),
+  `bs2_grow` (the targets' sizes), `bs2_targets` (a target grown by another
+  amount than the others: freebsd15-mirror's cases), `bs2_load_args` (the
+  case's load options after the map, its snapshot) and `bs2_judge_args`
+  (judge.py's flags).  Content planting, tier 2's first boot and GELI's
+  slot 1 key need no hook of their own: the first two are in the wrapped
+  phases, the third is ht1-bsd.sh's own.  illumos' case mode
+  (`claude/bs2-illumos-aacf86`) uses the same blocks with no block of its
+  own (merged 2026-12-20): `ht1-bsd-bs2-illumos.sh` defines no
+  `bs2_targets`.
+- **What a case does** (`bs2-bsd.sh`): the source phase as
+  HoltTest1's, then `bs2-host apply` (with `--uefi 0`: ht1-bsd.sh gives load
+  no `--no-nvram` of its own) and `bs2-host bsd-scripts`; `dumps/src.json`
+  is the source's dump (`live.json`) in the source and backup phases and the
+  drifted layout in the rebuild and verify, as Haiku's; the backup, for a
+  case with content or more than one snapshot, in one rescuer boot: the
+  source mounted read-write by the mount script without `-r` (`geli attach`
+  too), the content planted or changed by a sh script and a payload, then
+  mounted read-only and backed up, the mtree listing and the key-file GELI
+  provider's file list at the backup the case restores; the rebuild under
+  `HT_QUICK=1` with the case's targets, options and snapshot; the verify's
+  mtree against that listing and `judge.py --expect` with bs2-host apply's
+  flags.
+- **Content** (`bs2lib/bsd.py`): recipes `ufs-1` (FreeBSD's family) and
+  `ffs-1` (NetBSD's, AlpineBSD's, OpenBSD's) on a UFS or FFS `/srv`:
+  `content.plan()`'s entries (dirs, files with holes, hard links, symlinks
+  up to 1,020 bytes, FIFOs, raw byte names) with no deep tree, xattrs,
+  flags or device nodes, made by POSIX sh with `printf %b` and `dd`
+  (`plant_script()`, `change_script()`, run here under sh and compared with
+  `content.plan()` and `content.change()`).  ZFS and HAMMER2 sources draw
+  no content; their `--snapshot` cases back the same tree up N times.  The
+  recipes change the draws of the UFS and FFS sources: the goldens of
+  freebsd, netbsd and openbsd were rewritten (GENERATOR stays 13;
+  dragonfly's and every ZFS source's cases are unchanged).
+- **Tier 2** on the UEFI ones (alpinebsd, freebsd15-geli,
+  freebsd15-geli-ufs): the BSDs' rescuers are BIOS guests and load writes
+  no NVRAM entry there, so the restored disks boot twice on one NVRAM
+  (`vm-run --uefi-vars R/vars.fd --disk-ports`, Secure Boot off): first at
+  the rebuild's end on a throwaway overlay, then the verify's own boot;
+  judge.py takes `--nvram-kept --disk-ports`.  alpinebsd's dump lists no ESP (NetBSD
+  mounts none): `case._esp_parts()` takes a UEFI dump's GPT ESP-typed
+  partitions when its boot lists none, so its cases that move dk0 go to
+  tier 2 too (no Linux source's dump lacks the list: unchanged there).
+- **freebsd15-geli-ufs** is built: tier 0 gives load `--key-file
+  vtbd0p3:1=/bs2-tier0/geli-slot1` (a stand-in path: the plan reads no key;
+  60 of 60 cases PASS locally, none without it), and tier 1 takes
+  ht1-bsd.sh's own `--key-file vtbd0p3:1=` from the guest's
+  `console-passphrase-slot1` (random per guest build, make-freebsd.sh, not
+  a repo fixture).
+- **The plumbing is Haiku's** (tier1 `ht1-bsd`, 38eb7dfc's bs2-host,
+  sources.py, space.py and tier1.py hunks, applied here as they are):
+  `sources.no_prep()` (nothing prepared: `bs2-host source` takes the
+  corpus dump), `sources.platform()` (the family's name, ht1-bsd.sh's PLAT),
+  bs2-host `holt_for()` (no HT_HOLT: ht1-bsd.sh picks HT_HOLT_BIN's or
+  holt-bin's PLAT/bko-holt) and `bins(SOURCE)` (the ledger keyed to
+  PLAT/bko-holt and PLAT/rustic-bko), `secs()` at 1.0 of HoltTest1's wall.
+  The BSDs add bs2-host `bsd-scripts` and tier 0's slot 1 key file.
+- **Unproven without a farm run:** everything at tiers 1 and 2: the plant
+  scripts under the BSDs' own sh, `printf` and `dd`, the read-write mount
+  scripts, rustic-bko's snapshots and the pick, load with the drifted layouts
+  and the case options, tier 2's two boots on one NVRAM, judge.py `--expect`
+  on BSD dumps, and the time estimates.
+
+**Farm proofs Bigfoot runs** (as above: its branch head with `origin/main`
+and this branch merged in, under its farm claim, from `BS2_WT=bs2all-wt`,
+after `bs2all build`; the rescuer guests freebsd15-ufs, netbsd11, openbsd8
+and dragonfly6 held on the hosts that run them):
+1. One source of each family at tier 1, small: `bs2 BackShot2 ghostbsd26
+   netbsd11 openbsd8 freebsd15 dragonfly6 2 --sweep 50`.
+2. The UEFI ones at tiers 1 and 2: `bs2 BackShot2 alpinebsd freebsd15-geli
+   freebsd15-geli-ufs 2 --sweep 50 --tier2 1`.
+3. Then all 14: `bs2 BackShot2 freebsd14 freebsd15 freebsd15-mirror
+   freebsd15-geli freebsd15-geli-bios freebsd15-geli-ufs ghostbsd26
+   ghostbsd26-zfs hardenedbsd15 hardenedbsd15-zfs alpinebsd netbsd11
+   openbsd8 dragonfly6 5 --sweep 200 --tier2 2`; every FAIL gets a fixer.
+
+### Redox's tier 1, built (2026-12-20)
+
+Built on the Mac with no farm, host or testbed (unit tests, `bs2-host
+apply` on its cases, `BackShot2All plan` with the hosts stood in, and
+bs2-offline.sh's refusals run locally); **none of it has run on the farm:
+it waits for Bigfoot's proof** (below).  `families/redox.py` has `tier1`
+"offline", so `sources.classify()` makes redox built (a HoltTest2 source,
+`os.read_offline` in its dump) and `bs2` draws its 20 tier 1 cases; its
+draws are unchanged (`tests/golden/redox.json`).
+- **The driver** is `bs2-offline.sh`, Sculpt OS's, with a Redox path that
+  is ht1-offline.sh's round trip on a case: the source's check boot (root's
+  login on its serial console and `uname -s`, `redox/console.py`, under
+  SeaBIOS: `vm-run-options`) and its `bko-holt dump --disk` in the rescuer,
+  made once per generation (the preparation, `bs2-host source`); the case's
+  own backup from a raw throwaway copy, RedoxFS mounted by redoxfs (FUSE,
+  `~/backotter-work/tools/redox/bin`, run in the foreground of a job of its
+  own and waited for after the unmount, as make-redox.sh does), the
+  `--snapshot` case's changes between its backups under umask 022; load
+  stage by stage in the rescuer with redoxfs and redoxfs-mkfs installed;
+  then fsmeta (`--no-atime`, as ht1-offline.sh: the FUSE driver sets atimes
+  on every read), the restored disk's boot to the same login, and its dump
+  against the drifted layout (`judge.py --expect`).
+- **No tier 2**: the guest is BIOS (its dump's firmware), with no NVRAM to
+  keep (`tier2_of()` 0, as Sculpt OS).  The restored disk isn't booted
+  under OVMF either: HoltTest1 never booted Redox that way, so it is
+  unproven, not a check to add before a by-hand try.
+- **No content drift**: content.plan() plants owners, modes (set-uid too),
+  hard links, a FIFO and holes on every filesystem, and redoxfs's FUSE side
+  lets no chmod through and writes uid 0 (make-redox.sh); a RedoxFS recipe
+  needs what that driver keeps found out on a host first (A7's).
+- **Room and time (est.)**: `cmp-run.sh --reserve 2 4` a case
+  (holttest1d/ram-sizes.tsv's row: the rescuer's overlay, the restored
+  disk, the repository and a sparse raw copy, ~1.6 GiB at peak); 120 s a
+  case (`sources.secs()`: 0.7 of HoltTest1's 150 s, the floor), 20 cases
+  ~40 slot-minutes; tier 0 unchanged (1,000 at ~0.3 s); its preparation on
+  /bkoscratch ~0.4 GiB (the backup and records; `space.estimate()` says 0,
+  as for sculpt2610: their dumps record no mounts, so no used bytes, until a
+  `space-sizes.tsv` row is measured).
+- **Not keyed**: a Redox preparation is keyed by `reuse.OFFLINE_DRIVERS`
+  (Sculpt OS's: sculpt-check.sh, not redox/console.py or redoxfs), left so
+  to re-key no PASS cell (an edit of bs2lib/*.py is in every bs2 cell's
+  harness, `ledger.HARNESS_FILES`); a change of console.py doesn't re-make
+  a Redox preparation.
+- **Needs on a host**: vms/redox (with `root-password` and
+  `vm-run-options`), and redoxfs and redoxfs-mkfs in
+  `~/backotter-work/tools/redox/bin` (on every host since img-speed.md
+  F11); without them bs2-offline.sh refuses (exit 2), a HARNESS row.
+
+**The farm proof** (Bigfoot, as "Farm proofs" above: its branch head with
+`origin/main` merged in, under its claim, `BS2_WT=bs2all-wt`):
+1. `testvm/backshot2/bs2all build`, then `testvm/backshot2/bs2 BackShot2All
+   plan`: redox at 1000 20 0 on the hosts that hold vms/redox, not in the
+   SKIPPED lines;
+2. `testvm/backshot2/bs2 BackShot2 redox 20 --sweep 200`: its preparation
+   (a boot, a dump, a backup), then 20 cases (about 3 of them `--snapshot`);
+   every FAIL or HARNESS gets a fixer (a bko-holt finding shrunk into
+   `cases/`, a harness one fixed in bs2-offline.sh);
+3. `testvm/backshot2/bs2 BackShot2 sculpt2610 5 --sweep 50`: Sculpt OS
+   through the edited bs2-offline.sh (its preparation is made again once:
+   the script is one of its keys);
+4. then the measured figures: the cases' `wall_s` (tier1.jsonl) into
+   `sources.MEASURED`, and its preparation's bytes (`bs2-host room`) as a
+   `space-sizes.tsv` row.
 
 ### Starting it from Bigfoot
 
@@ -636,7 +938,7 @@ the table: there is no list to edit.
 | `sweep(dump, opts)` | load's options this source can take (`--removable` where its loader has it) | in turn |
 | `grow_only` | load refuses `--fit-largest` for the layout whole: a drawn target is never smaller, the flag never drawn (Sculpt OS) | any |
 | `tier0` | `chroot` (dry runs in a chroot of the source's root), `guest` (in one booted source guest, batched: A4-A6), `plan` (load plan and invariants only) | the family's |
-| `tier1`, `tier1_why` | tiers 1 and 2's driver: `ht1` (ht1.sh with ht1-bs2.sh), `offline` (bs2-offline.sh), None (none yet: the source runs tier 0 only, its tiers 1 and 2 SKIPPED; `tier1_why` says what's missing) (2026-12-17) | the family's |
+| `tier1`, `tier1_why` | tiers 1 and 2's driver: `ht1` (ht1.sh with ht1-bs2.sh), `offline` (bs2-offline.sh), `ht1-bsd` (ht1-bsd.sh's case mode, `ht1-bsd-bs2-PLAT.sh`, no preparation: the BSDs', illumos' and Haiku's since 2026-12-20), None (none yet: the source runs tier 0 only, its tiers 1 and 2 SKIPPED; `tier1_why` says what's missing) (2026-12-17) | the family's |
 
 **Rules for lanes.**
 - A lane owns its modules and their tests (`tests/test_family_NAME.py`). The
@@ -709,4 +1011,12 @@ the table: there is no list to edit.
   BackShot2 case in ht1-bsd.sh, outside BackShot2's files; Redox in
   bs2-offline.sh); A3's own drift (a new GENERATOR); content recipes for
   ZFS, UFS/FFS, HAMMER2, BFS, RedoxFS; tier 0 dry runs in a booted guest;
-  freebsd15-geli-ufs's GELI key file; A8.
+  freebsd15-geli-ufs's GELI key file; A8.  2026-12-20 built, each with its
+  farm proof waiting: Haiku's tier 1 ("Haiku's tier 1, built"), illumos'
+  tiers 1 and 2 for HoltTest2's four guests ("illumos at tiers 1 and 2,
+  built"), A4's tiers 1 and 2 with UFS/FFS content and the GELI key file
+  ("A4's tiers 1 and 2, built") and Redox's tier 1 in bs2-offline.sh
+  ("Redox's tier 1, built").  Still left: omnios58's two at tiers 1 and 2
+  (not HoltTest2 sources); HAMMER2, ZFS, BFS and RedoxFS content; the BSD
+  families' own drift (disklabel, newfs and HAMMER2 geometry); tier 0 in a
+  booted guest; A8.

@@ -10,9 +10,10 @@ names another, so two sessions' runs never share a copy).
                                     then the corpus
   bs2 BackShot2 [SOURCE...] [N] [plan]   the same over the named sources (Alpine's four, Guix's
                                     two, and every built source of bs2lib/sources.py: the Linux
-                                    corpus guests, ZFS, md and more than one disk too (A3); and the
-                                    tier-0-only ones, the BSDs, illumos, Haiku and Redox, which draw
-                                    their tier 0 sweep only; a skipped one is refused, naming the
+                                    corpus guests, ZFS, md and more than one disk too (A3), the BSDs,
+                                    illumos' HoltTest2 guests, Haiku and Redox; and the tier-0-only
+                                    ones, omnios58's two, which draw their tier 0 sweep only; a
+                                    skipped one is refused, naming the
                                     piece that builds it); --sweep N: N tier 0 cases a
                                     source (default 5 x N), --tier2 N: N tier 2 cases a UEFI source
                                     (default 5, Alpine's 30 in all)
@@ -131,8 +132,9 @@ from bs2lib import allrun as AR, allwait as AW, case as C, reach as REACH, room 
 ALPINE_SOURCES = SRC.ALPINE_SOURCES
 GUIX_SOURCES = SRC.GUIX_SOURCES
 OTHER_SOURCES = SRC.others()
-# The tier-0-only sources (sources.py "tier0": the BSDs, illumos, Haiku, Redox; their family
-# has no tier 1 driver in BackShot2 yet): their lead runs their tier 0 sweep from their corpus
+# The tier-0-only sources (sources.py "tier0": since 2026-12-20 omnios58 and omnios58-mirror,
+# whose family's tier 1 driver, ht1-bsd.sh's case mode, runs HoltTest2's guests only; the BSDs,
+# illumos' four HoltTest2 guests, Haiku and Redox are built): their lead runs their tier 0 sweep from their corpus
 # dump (bs2-host source writes it, no boot), and they draw no tier 1 or 2 case (n_of(),
 # tier2_of()); BackShot2All lists their tiers 1 and 2 as SKIPPED (allrun.skipped()).  Every
 # host holds them (held(): the dump is in the tree bs2 syncs).

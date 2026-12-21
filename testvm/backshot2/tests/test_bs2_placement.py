@@ -68,7 +68,7 @@ class Bs2Sources(unittest.TestCase):
         self.assertEqual(list(B.OTHER_SOURCES), [s for s in S.built() if s not in B.SOURCES[:6]])
 
     def test_a_skipped_source_is_refused_naming_its_piece(self):
-        for src, piece in (("bs1-slackware-current", "skipped (A8)"), ("freebsd15-geli-ufs", "skipped (A4)"),
+        for src, piece in (("bs1-slackware-current", "skipped (A8)"), ("pclinuxos", "skipped (later)"),
                            ("guix15-luks", "skipped (later)"), ("nosuch", "not a source")):
             r = subprocess.run([sys.executable, os.path.join(BS2_DIR, "bs2"), "BackShot2", src, "20", "plan"],
                                capture_output=True, text=True)
@@ -106,6 +106,13 @@ class TierTwo(unittest.TestCase):
             if s in S.ALPINE_SOURCES or not S.uefi(s):
                 continue
             d = S.dump(s)
+            if s == "oi2610":
+                # (illumos: its EFI label's s0 has no GPT type in the dump and nothing mounts
+                # it; slices never renumber (families/illumos.py), so only --no-nvram and
+                # --removable send a case to tier 2: test_bs2_illumos.py.)
+                self.assertTrue(C.touches_esp({"edits": [], "load_options": ["--no-nvram"]}, d), s)
+                self.assertFalse(C.touches_esp({"edits": [], "load_options": []}, d), s)
+                continue
             esps = C._esp_parts(d)   # (fedora44-raid's ESP is md126 on vda2 and vdb2: its members)
             self.assertTrue(esps, s)
             dk = next(x for x in dumpx.disks(d) if any(p["name"] in esps for p in x["partitions"]))
@@ -114,7 +121,7 @@ class TierTwo(unittest.TestCase):
             self.assertTrue(C.touches_esp({"edits": [{"op": "renumber", "disk": dk["name"], "from": p["number"], "to": to}]}, d), s)
             self.assertTrue(C.touches_esp({"edits": [], "load_options": ["--no-nvram"]}, d), s)
             self.assertFalse(C.touches_esp({"edits": [], "load_options": []}, d), s)
-            seen |= {e.get("mounted_at") for e in d["boot"]["esps"]}
+            seen |= {e.get("mounted_at") for e in (d["boot"] or {}).get("esps") or []}   # (alpinebsd mounts none)
         self.assertTrue({"/boot", "/efi", "/boot/efi"} <= seen, seen)
 
 

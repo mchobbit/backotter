@@ -14,6 +14,8 @@ from bs2lib import dumpx, room as RM, sources as S
 # The Linux sources with ZFS, md or more than one disk (docs/design/bs2-all.md "Sources").
 A3 = ["cachyos-zfs", "chimera-zfs", "debian13-zfs", "debian13-stack", "fedora44-raid", "proxmox9", "proxmox9-mirror",
       "rocky10-raid5", "ubuntu26-raid", "ubuntu26-zfs", "ubuntu26-zfsmirror"]
+# The illumos sources built through ht1-bsd.sh (2026-12-20; ZFS roots): test_bs2_illumos.py.
+ILLUMOS_BUILT = ["oi2610", "oi2610-bios", "omnios60", "omnios60-mirror"]
 
 
 class Table(unittest.TestCase):
@@ -39,23 +41,22 @@ class Table(unittest.TestCase):
         self.assertIn("one disk, Linux", S.classify("debian13").why)
 
     def test_non_linux_run_tier_0_only(self):
+        # (Built since 2026-12-20: the BSDs', illumos' HoltTest2 guests' and Haiku's through
+        # ht1-bsd.sh's case mode, Redox's through bs2-offline.sh: only omnios58's two are left.)
+        self.assertEqual(sorted(S.tier0_only()), ["omnios58", "omnios58-mirror"])
         for g, piece in TF.PLANNED_GUESTS.items():
-            if g in K.guests():
+            if g in K.guests() and g in S.tier0_only():
                 c = S.classify(g)
                 self.assertEqual((c.status, c.piece), (S.TIER0, piece), g)
                 self.assertTrue(c.tier0 and not c.built, g)
                 self.assertIn(g, S.tier0_only())
                 self.assertNotIn(g, S.skipped())
                 self.assertIn("tier 0 only; tiers 1 and 2 skipped", c.phrase())
-        self.assertIn("ht1-bsd.sh", S.classify("freebsd15").why)
-        self.assertIn("bs2-offline.sh takes Sculpt OS only", S.classify("redox").why)
+        self.assertIn("ht1-bsd.sh's case mode runs HoltTest2's guests only", S.classify("omnios58").why)
         self.assertEqual(set(S.tier0_only()) & set(S.built()), set())
         self.assertTrue(S.corpus_gen("freebsd15").startswith("corpus:"))
         self.assertEqual(len(S.corpus_gen("freebsd15")), len("corpus:") + 16)
         self.assertIsNone(S.corpus_gen("nosuch"))
-        c = S.classify("freebsd15-geli-ufs")   # (load wants its GELI passphrase: EXCLUDE)
-        self.assertEqual((c.status, c.piece), (S.SKIPPED, "A4"))
-        self.assertIn("--key-file", c.why)
 
     def test_the_rest_skipped_with_a_lane(self):
         c = S.classify("guix15-luks")
@@ -93,10 +94,10 @@ class Table(unittest.TestCase):
                   "fedora44-uefi", "nixos2605", "solus49", "ubuntu26-luks"):
             self.assertIn(g, b)
         for g in b:
-            if g not in S.ALPINE_SOURCES:
+            if g not in S.ALPINE_SOURCES and S.platform(g) == "linux":   # (multi() is Linux's: the BSDs' ZFS roots too)
                 d = S.dump(g)
                 self.assertEqual(S.multi(d) is None, len(dumpx.disks(d)) == 1 and g not in A3 + ["guix15-zfs", "truenas25",
-                                 "ubuntu24", "void-zbm", "void-zbm-enc", "proxmox9"], g)
+                                 "ubuntu24", "void-zbm", "void-zbm-enc", "proxmox9"] + ILLUMOS_BUILT, g)
         self.assertGreaterEqual(len(b), 45)
         self.assertEqual(set(S.others()) & set(S.ALPINE_SOURCES + S.GUIX_SOURCES), set())
         self.assertEqual(list(S.others()), sorted(S.others()))
@@ -108,7 +109,7 @@ class Table(unittest.TestCase):
         self.assertIn("sculpt2610", S.others())
         self.assertFalse(S.uefi("sculpt2610"))             # BIOS: no tier 2
         self.assertTrue(S.offline("sculpt2610"))
-        self.assertEqual([g for g in S.built() if S.offline(g)], ["sculpt2610"])
+        self.assertEqual([g for g in S.built() if S.offline(g)], ["redox", "sculpt2610"])
         self.assertFalse(S.offline("alpine324-lvm"))       # (no corpus dump of its own)
 
     def test_uefi_as_before_for_alpine_and_guix(self):

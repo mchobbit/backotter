@@ -382,9 +382,9 @@ def cmd_fork_item(a):
     if a.json:
         print(json.dumps({"sig": a.sig, "dir": d, "problems": probs}, sort_keys=True))
     else:
-        say(d)
+        say(d)                                    # stdout: the item dir alone (callers take it as the path)
         for p in probs:
-            say(f"og2: fork item: {p}")
+            print(f"og2: fork item: {p}", file=sys.stderr)
     return 0
 
 

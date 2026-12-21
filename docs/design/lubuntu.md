@@ -503,7 +503,7 @@ above, and `testvm/rescuegrind/img-wide.tsv`'s wide row, the p2 test world
 and its goldens. ram-sizes.tsv has D 15, M 4 from lub1's peak;
 estimates.tsv has kubuntu2604's figures until lubuntu2604's own runs.
 holds.json holds it until its first HoltTest2 PASS gives the corpus its
-dump. The vm-store publish through Chopin ran apart from this commit.
+dump. The vm-store publish through Chopin (version ib07a58df3f1233b1, 2026-12-21) ran apart from this commit; the five cache hosts are linked.
 
 ## Real run on the a100: PASS (2026-12-21)
 

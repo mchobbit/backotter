@@ -4,8 +4,9 @@
 //! logged.  The names are this module's (BB8 makes them with `snap_name`):
 //!
 //! - ZFS: `DS@bko-backup-<stamp>` (`zfs destroy`, never `-r`);
-//! - LVM: an LV named `bko-backup-<stamp>`, tagged `bko-backup`, a snapshot
-//!   (it has an origin) (`lvremove -y`);
+//! - LVM: an LV named `bko-backup-<stamp>.<n>` (`lv_name`; or
+//!   `bko-backup-<stamp>`), tagged `bko-backup`, a snapshot (it has an
+//!   origin) (`lvremove -y`);
 //! - btrfs: `/.bko-backup-snap/<stamp>/<subvolid>` at a file system's top
 //!   level (subvolid 5, mounted read-only in the namespace for the sweep,
 //!   writable only where there is something to sweep), each a
@@ -48,6 +49,27 @@ pub fn is_ours(name: &str) -> bool {
     name.strip_prefix(PREFIX).is_some_and(is_log_name)
 }
 
+/// The name of a run's Nth LVM snapshot (LV names are per volume group,
+/// and one VG may hold several of the run's snapshots).
+pub fn lv_name(stamp: &str, n: usize) -> String {
+    format!("{PREFIX}{stamp}.{n}")
+}
+
+/// Whether NAME is a run's LVM snapshot name: `lv_name`'s, or a plain
+/// `snap_name`.
+pub fn is_our_lv(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((stem, n)) => {
+            is_ours(stem)
+                && !n.is_empty()
+                && n.len() <= 4
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))
+        }
+        None => is_ours(name),
+    }
+}
+
 /// The run's ZFS snapshots in `zfs list -H -t snapshot -o name`'s OUT.
 pub fn zfs_leftovers(out: &str) -> Vec<String> {
     out.lines()
@@ -78,7 +100,7 @@ pub fn lv_leftovers(out: &str) -> Vec<String> {
                 return None;
             };
             (!vg.is_empty()
-                && is_ours(lv)
+                && is_our_lv(lv)
                 && tags.split(',').any(|t| t == LV_TAG)
                 && !origin.is_empty())
             .then(|| format!("{vg}/{lv}"))
@@ -559,7 +581,29 @@ mod tests {
                    \x20 vg|bko-backup-20261216-101500|bko-backup|root\n\
                    \x20 vg|bko-backup-20261216-101501|other|root\n\
                    \x20 vg|bko-backup-20261216-101502|bko-backup,x|\n\
-                   \x20 vg|snap1|bko-backup|root\n";
-        assert_eq!(lv_leftovers(out), ["vg/bko-backup-20261216-101500"]);
+                   \x20 vg|snap1|bko-backup|root\n\
+                   \x20 vg|bko-backup-20261216-101500.3|bko-backup|home\n\
+                   \x20 vg|bko-backup-20261216-101500.03|bko-backup|home\n";
+        assert_eq!(
+            lv_leftovers(out),
+            [
+                "vg/bko-backup-20261216-101500",
+                "vg/bko-backup-20261216-101500.3"
+            ]
+        );
+        assert_eq!(
+            lv_name("20261216-101500", 2),
+            "bko-backup-20261216-101500.2"
+        );
+        assert!(is_our_lv("bko-backup-20261216-101500-2.0"));
+        for n in [
+            "bko-backup-20261216-101500.",
+            "bko-backup-20261216-101500.x",
+            "bko-backup-20261216-101500.12345",
+            "bko-backup-x.1",
+            "home.1",
+        ] {
+            assert!(!is_our_lv(n), "{n}");
+        }
     }
 }

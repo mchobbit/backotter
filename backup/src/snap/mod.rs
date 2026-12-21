@@ -11,8 +11,8 @@
 //! - Each kind is a `Group` with a planner (pure, from the dump and
 //!   `Facts`) and a maker (Linux) giving back `View`s for `apply`: `btrfs`
 //!   (btrfs.rs, made by `btrfs_live.rs`; BB8's first part) and `ZFS`
-//!   (zfs.rs, made by `zfs_live.rs`; its second).  LVM is read live and
-//!   said; it slots in as `Group::Lvm`.
+//!   (zfs.rs, made by `zfs_live.rs`; its second) and LVM (lvm.rs, made
+//!   and watched by `lvm_live.rs`; its third).
 //! - `apply`: the tree's plan with each snapshotted entry bound from its
 //!   view, and each nested subvolume's view bound at its path.
 //! - `capture`: the capture table, as system.json says it (written before
@@ -24,11 +24,14 @@
 
 pub mod btrfs;
 pub mod listing;
+pub mod lvm;
 pub mod shape;
 pub mod zfs;
 
 #[cfg(target_os = "linux")]
 pub mod btrfs_live;
+#[cfg(target_os = "linux")]
+pub mod lvm_live;
 #[cfg(target_os = "linux")]
 pub mod zfs_live;
 
@@ -49,7 +52,6 @@ pub const BOOT_PATHS: &[&str] = &["/boot", "/efi", "/boot/efi"];
 pub enum Kind {
     Btrfs,
     Zfs,
-    /// The rest of BB8, not built yet: read live.
     Lvm,
 }
 
@@ -107,6 +109,8 @@ pub enum Group {
     Btrfs(btrfs::FsPlan),
     /// One pool's datasets, in one `zfs snapshot`.
     Zfs(zfs::PoolPlan),
+    /// One volume group's LVs, one `lvcreate` each.
+    Lvm(lvm::VgPlan),
 }
 
 impl Group {
@@ -114,6 +118,7 @@ impl Group {
         match self {
             Group::Btrfs(_) => Kind::Btrfs,
             Group::Zfs(_) => Kind::Zfs,
+            Group::Lvm(_) => Kind::Lvm,
         }
     }
 
@@ -134,6 +139,33 @@ impl Group {
                 p.names().len(),
                 if p.names().len() == 1 { "" } else { "s" }
             ),
+            Group::Lvm(p) => {
+                let thin = p
+                    .snaps
+                    .iter()
+                    .filter(|s| matches!(s.how, lvm::How::Thin { .. }))
+                    .count();
+                let classic = p.snaps.len() - thin;
+                let mut kinds = Vec::new();
+                if classic > 0 {
+                    kinds.push(format!(
+                        "{classic} snapshot{}",
+                        if classic == 1 { "" } else { "s" }
+                    ));
+                }
+                if thin > 0 {
+                    kinds.push(format!(
+                        "{thin} thin snapshot{}",
+                        if thin == 1 { "" } else { "s" }
+                    ));
+                }
+                format!(
+                    "LVM volume group {} ({}): {}",
+                    p.vg,
+                    zfs::shown(&p.paths()),
+                    kinds.join(" and ")
+                )
+            }
         }
     }
 }
@@ -146,6 +178,9 @@ pub struct SnapPlan {
     pub groups: Vec<Group>,
     /// Said in every result: what is read live and why.
     pub said: Vec<String>,
+    /// The thin pools' ceiling the run's watch stops the backup at
+    /// (`room.thin_stop_pct`).
+    pub thin_stop_pct: u64,
 }
 
 /// What the machine tells that the plan needs.
@@ -157,6 +192,9 @@ pub struct Facts {
     pub swap_files: Vec<String>,
     /// The pools' and datasets' room and keys.
     pub zfs: zfs::Facts,
+    /// The volume groups' and LVs' room, and the LVs held live (state's
+    /// `lvm-live`, put in by the run).
+    pub lvm: lvm::Facts,
 }
 
 /// What the snapshots made gave the tree: each snapshotted entry's view,
@@ -195,17 +233,49 @@ fn ro_super(layout: &Value, from: &str) -> bool {
         .is_some_and(|o| o.split(',').next() == Some("ro"))
 }
 
-/// The LVM volume group of the entry's device, when it is an LV.
-fn vg_of(layout: &Value, e: &Entry) -> Option<String> {
+/// The LVM volume group and LV of the entry's device, when it is an LV.
+fn lv_of(layout: &Value, e: &Entry) -> Option<(String, String)> {
     let dev = e.device.as_deref()?;
     layout
         .arr_at(&["storage", "dm_devices"])
         .iter()
         .find(|d| d.get_str("name") == Some(dev))
         .and_then(|d| {
-            d.str_at(&["dm", "lv"])?;
-            d.str_at(&["dm", "vg"]).map(str::to_string)
+            Some((
+                d.str_at(&["dm", "vg"])?.to_string(),
+                d.str_at(&["dm", "lv"])?.to_string(),
+            ))
         })
+}
+
+/// The tree's entries an LVM snapshot could be made of: on an LV
+/// directly, not btrfs, mounted read-write by the system.
+fn lvm_candidates<'a>(layout: &Value, entries: &'a [Entry]) -> Vec<lvm::Candidate<'a>> {
+    entries
+        .iter()
+        .filter(|e| e.fstype != "btrfs" && e.fstype != "zfs")
+        .filter_map(|e| {
+            let Origin::Live { from } = &e.origin else {
+                return None;
+            };
+            if ro_super(layout, from) {
+                return None;
+            }
+            let (vg, lv) = lv_of(layout, e)?;
+            Some(lvm::Candidate { entry: e, vg, lv })
+        })
+        .collect()
+}
+
+/// The volume groups whose facts a plan of the tree's ENTRIES needs.
+pub fn lvm_vgs(layout: &Value, entries: &[Entry]) -> Vec<String> {
+    let mut out: Vec<String> = lvm_candidates(layout, entries)
+        .into_iter()
+        .map(|c| c.vg)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The run's snapshots for the tree's PLAN: each entry's reading, each
@@ -300,7 +370,17 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
             },
         })
     };
-    let mut lvm_said = Vec::new();
+    // LVM: the LVs holding a file system directly.
+    let cands = lvm_candidates(layout, &tree.entries);
+    let lp = lvm::plan(&cands, &facts.lvm, room.thin_start_pct);
+    let lvm_base = sp.groups.len();
+    sp.said.extend(lp.said.iter().cloned());
+    sp.groups.extend(lp.groups.iter().cloned().map(Group::Lvm));
+    sp.thin_stop_pct = room.thin_stop_pct;
+    let lvm_vg: BTreeMap<&str, &str> = cands
+        .iter()
+        .map(|c| (c.entry.path.as_str(), c.vg.as_str()))
+        .collect();
     for e in &tree.entries {
         let from = match &e.origin {
             Origin::Live { from } => Some(from.clone()),
@@ -325,12 +405,18 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
                     Read::Quiescent
                 } else if let Some(r) = zfs_read(e) {
                     r
-                } else if let Some(vg) = vg_of(layout, e).filter(|_| e.fstype != "btrfs") {
-                    scope = Some(shape::vg_scope(&vg));
-                    lvm_said.push(e.path.clone());
-                    Read::Live {
-                        kind: Some(Kind::Lvm),
-                        why: Some("LVM snapshots are a later part of build step BB8".into()),
+                } else if let Some(d) = lp.reads.get(&e.path) {
+                    if let Some(vg) = lvm_vg.get(e.path.as_str()) {
+                        scope = Some(shape::vg_scope(vg));
+                    }
+                    match d {
+                        lvm::Decision::Snapshot(k) => Read::Snapshot {
+                            group: lvm_base + k,
+                        },
+                        lvm::Decision::Live(why) => Read::Live {
+                            kind: Some(Kind::Lvm),
+                            why: Some(why.clone()),
+                        },
                     }
                 } else {
                     Read::Live {
@@ -364,12 +450,6 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
             scope,
         });
     }
-    if !lvm_said.is_empty() {
-        sp.said.push(format!(
-            "on LVM ({}): read live (LVM snapshots are a later part of build step BB8)",
-            lvm_said.join(", ")
-        ));
-    }
     sp
 }
 
@@ -386,7 +466,7 @@ impl SnapPlan {
             .iter()
             .flat_map(|g| match g {
                 Group::Btrfs(p) => p.top_sources.clone(),
-                Group::Zfs(_) => Vec::new(),
+                Group::Zfs(_) | Group::Lvm(_) => Vec::new(),
             })
             .collect()
     }
@@ -539,6 +619,7 @@ mod tests {
                 .collect(),
             swap_files: Vec::new(),
             zfs: zfs_facts(&tree(l), 50, 0),
+            lvm: lvm::Facts::default(),
         }
     }
 
@@ -668,7 +749,8 @@ mod tests {
         let l = corpus("elementary8");
         let sp = plan(&l, &tree(&l), &Facts::default(), &Room::default());
         assert!(
-            sp.said.iter().any(|s| s.starts_with("on LVM (/")),
+            sp.said.iter().any(|s| s.starts_with("LVM data/")
+                && s.ends_with("read live: its room couldn't be read")),
             "{:?}",
             sp.said
         );
@@ -794,6 +876,68 @@ mod tests {
             ..Room::default()
         };
         assert_eq!(plan(&l, &t, &f, &room).groups.len(), 1);
+    }
+
+    /// Gentoo: ext4 / and XFS /home on LVs, a classic snapshot each when
+    /// the VG has room (10% of each LV's extents, in the tree's order),
+    /// else read live, said; their scope the VG.
+    #[test]
+    fn lvm_capture() {
+        let l = corpus("gentoo");
+        let t = tree(&l);
+        assert_eq!(lvm_vgs(&l, &t.entries), ["vg0"]);
+        let lvs = |free: u64| {
+            format!(
+                "  vg0|root|10737418240|linear||-wi-ao----|||4194304|{free}\n\
+                 \x20 vg0|home|3221225472|linear||-wi-ao----|||4194304|{free}\n"
+            )
+        };
+        let mut f = Facts::default();
+        (f.lvm.vgs, f.lvm.lvs) = lvm::parse_lvs(&lvs(0));
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert!(sp.groups.is_empty());
+        assert_eq!(
+            sp.said[0],
+            "LVM vg0/root (/): read live: its volume group vg0 has 0 free extents, less than the 256 (10% of the LV) its snapshot needs"
+        );
+        assert_eq!(table(&capture(&sp, None))[0], "/ ext4 live");
+        assert_eq!(sp.live_scopes().into_iter().collect::<Vec<_>>(), ["vg:vg0"]);
+        assert!(!sp.package_paths().is_empty());
+        // Room for root's 256 extents, not then for home's 77.
+        (f.lvm.vgs, f.lvm.lvs) = lvm::parse_lvs(&lvs(300));
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert_eq!(sp.said.len(), 1, "{:?}", sp.said);
+        assert!(sp.said[0].starts_with(
+            "LVM vg0/home (/home): read live: its volume group vg0 has 44 free extents left"
+        ));
+        (f.lvm.vgs, f.lvm.lvs) = lvm::parse_lvs(&lvs(400));
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert!(sp.said.is_empty(), "{:?}", sp.said);
+        assert_eq!(sp.groups.len(), 1);
+        assert_eq!(
+            sp.groups[0].shown(),
+            "LVM volume group vg0 (/, /home): 2 snapshots"
+        );
+        let Group::Lvm(g) = &sp.groups[0] else {
+            panic!("{:?}", sp.groups)
+        };
+        assert_eq!(g.snaps[0].how, lvm::How::Classic { extents: 256 });
+        assert_eq!(g.snaps[1].how, lvm::How::Classic { extents: 77 });
+        let tb = table(&capture(&sp, None));
+        assert!(
+            tb.contains(&"/ ext4 snapshot".to_string())
+                && tb.contains(&"/home xfs snapshot".to_string()),
+            "{tb:?}"
+        );
+        assert!(sp.live_scopes().is_empty() && sp.package_paths().is_empty());
+        assert_eq!(sp.thin_stop_pct, 90);
+        // Held live since a run stopped at a thin pool's ceiling.
+        f.lvm
+            .held
+            .insert("vg0/home".into(), "20261221-101500".into());
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert_eq!(sp.groups.len(), 1);
+        assert!(sp.said[0].contains("until `bko-backup setup` is run again"));
     }
 
     #[test]

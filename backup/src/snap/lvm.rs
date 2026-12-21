@@ -1,0 +1,601 @@
+//! LVM snapshots (docs/design/bko-backup.md, "Consistency model"): which
+//! LVs a run snapshots, listed from the tree and the machine's facts before
+//! anything is made.  Pure; `lvm_live.rs` makes them and watches them.
+//!
+//! - An LV holding the file system directly (the entry's device is the LV:
+//!   not LUKS on it; not btrfs, whose copy would carry the same fsid), of a
+//!   type `bko-holt ro-mount` mounts without writing (ext3, ext4, XFS:
+//!   `FS_TYPES`), that the system mounts read-write.
+//! - Classic (a linear, striped, mirror or RAID LV): a snapshot of
+//!   `COW_PCT` of the LV's extents, when the volume group still has them
+//!   free (the snapshots of one VG taken from its free extents in the
+//!   tree's order); its overflow invalidates only the snapshot, which the
+//!   run then fails, named (F6).
+//! - Thin: when the pool's data and metadata are both under
+//!   `room.thin_start_pct` (open question 17); the run watches the pool
+//!   while the snapshot lasts (`lvm_live.rs`, F13).  An LV a run stopped
+//!   at its pool's ceiling (state's `lvm-live`, `Facts::held`) is read
+//!   live until setup is run again.
+//! - Else read live, said ("LVM VG/LV (PATH): read live: WHY").
+
+use crate::tree::Entry;
+use std::collections::BTreeMap;
+
+/// The share of an LV's extents its classic snapshot gets, and that its
+/// volume group must have free.
+pub const COW_PCT: u64 = 10;
+
+/// The file systems an LV snapshot is made of: those `bko-holt ro-mount`
+/// mounts read-only without writing to the snapshot (XFS with `nouuid`,
+/// the origin being mounted), less btrfs.
+pub const FS_TYPES: &[&str] = &["ext3", "ext4", "xfs"];
+
+/// The most LVM snapshots a run makes (their names' numbers).
+pub const SNAPSHOTS_MAX: usize = 1000;
+
+/// How an LV is snapshotted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum How {
+    /// A classic snapshot of this many extents.
+    Classic { extents: u64 },
+    /// A thin snapshot in the LV's pool (`VG/POOL`).
+    Thin { pool: String },
+}
+
+/// One LV's snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snap {
+    /// Its path in the tree.
+    pub path: String,
+    /// The LV's name in its volume group.
+    pub lv: String,
+    pub fstype: String,
+    pub how: How,
+}
+
+/// One volume group's snapshots, made one after another (each atomic for
+/// its LV alone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VgPlan {
+    pub vg: String,
+    /// In the tree's order.
+    pub snaps: Vec<Snap>,
+}
+
+impl VgPlan {
+    /// The tree's paths it gives.
+    pub fn paths(&self) -> Vec<String> {
+        self.snaps.iter().map(|s| s.path.clone()).collect()
+    }
+
+    /// The thin pools (`VG/POOL`) its snapshots are in, each once.
+    pub fn pools(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in &self.snaps {
+            if let How::Thin { pool } = &s.how {
+                if !out.contains(pool) {
+                    out.push(pool.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A volume group's extents (`lvs`' `vg_extent_size`, `vg_free_count`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgFacts {
+    /// Bytes.
+    pub extent: u64,
+    /// Free extents.
+    pub free: u64,
+}
+
+/// What `lvs` tells of one LV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LvFacts {
+    /// Bytes.
+    pub size: u64,
+    pub segtype: String,
+    /// A thin LV's pool's name (empty otherwise).
+    pub pool: String,
+    pub attr: String,
+    /// `data_percent` in hundredths of a percent: a thin pool's data, a
+    /// thin LV's mapped share, a classic snapshot's copy-on-write store.
+    pub data: Option<u32>,
+    /// `metadata_percent`, a thin pool's, in hundredths.
+    pub meta: Option<u32>,
+}
+
+impl LvFacts {
+    /// A classic snapshot that overflowed (invalid: `lv_attr`'s state
+    /// `I`, its type `S`, or its store full).
+    pub fn overflowed(&self) -> bool {
+        let a: Vec<char> = self.attr.chars().collect();
+        a.first() == Some(&'S') || a.get(4) == Some(&'I') || self.data.is_some_and(|d| d >= 10_000)
+    }
+
+    /// An LV that is itself a classic snapshot.
+    pub fn is_snapshot(&self) -> bool {
+        matches!(self.attr.chars().next(), Some('s' | 'S'))
+    }
+}
+
+/// The LVM facts a plan needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// By VG name.
+    pub vgs: BTreeMap<String, VgFacts>,
+    /// By `VG/LV`.
+    pub lvs: BTreeMap<String, LvFacts>,
+    /// The LVs (`VG/LV`) a run stopped at their thin pool's ceiling, each
+    /// with that run's stamp: read live until setup is run again (state's
+    /// `lvm-live`).
+    pub held: BTreeMap<String, String>,
+}
+
+/// `VG/LV`.
+pub fn key(vg: &str, lv: &str) -> String {
+    format!("{vg}/{lv}")
+}
+
+/// `lvs`' fields for `parse_lvs`, in its order.
+pub const LVS_FIELDS: &str = "vg_name,lv_name,lv_size,segtype,pool_lv,lv_attr,data_percent,metadata_percent,vg_extent_size,vg_free_count";
+
+/// `lvs`' arguments before the VG names: one line an LV, sizes in bytes.
+pub const LVS_ARGS: &[&str] = &[
+    "--noheadings",
+    "--nosuffix",
+    "--units",
+    "b",
+    "--separator",
+    "|",
+    "-o",
+    LVS_FIELDS,
+];
+
+/// A percentage `lvs` gives (`8.31`, `100.00`) in hundredths; empty: None.
+pub fn pct(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || frac.len() > 2 {
+        return None;
+    }
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let w: u32 = whole.parse().ok()?;
+    let f: u32 = format!("{frac:0<2}").parse().ok()?;
+    w.checked_mul(100)?.checked_add(f)
+}
+
+/// Hundredths of a percent as `lvs` says them (`8.31`).
+pub fn shown_pct(h: u32) -> String {
+    format!("{}.{:02}%", h / 100, h % 100)
+}
+
+/// `lvs LVS_ARGS`'s OUT: each VG's extents and each LV's facts.
+pub fn parse_lvs(out: &str) -> (BTreeMap<String, VgFacts>, BTreeMap<String, LvFacts>) {
+    let mut vgs = BTreeMap::new();
+    let mut lvs = BTreeMap::new();
+    for l in out.lines() {
+        let f: Vec<&str> = l.trim().split('|').map(str::trim).collect();
+        let [vg, lv, size, segtype, pool, attr, data, meta, extent, free] = f.as_slice() else {
+            continue;
+        };
+        if vg.is_empty() || lv.is_empty() {
+            continue;
+        }
+        if let (Ok(extent), Ok(free)) = (extent.parse::<u64>(), free.parse::<u64>()) {
+            if extent > 0 {
+                vgs.insert((*vg).to_string(), VgFacts { extent, free });
+            }
+        }
+        let Ok(size) = size.parse::<u64>() else {
+            continue;
+        };
+        lvs.insert(
+            key(vg, lv),
+            LvFacts {
+                size,
+                segtype: (*segtype).to_string(),
+                pool: (*pool).to_string(),
+                attr: (*attr).to_string(),
+                data: pct(data),
+                meta: pct(meta),
+            },
+        );
+    }
+    (vgs, lvs)
+}
+
+/// A classic snapshot's extents for an LV of SIZE bytes in extents of
+/// EXTENT bytes: PCT percent of its extents, rounded up, at least one.
+pub fn cow_extents(size: u64, extent: u64, pct: u64) -> u64 {
+    let extents = size.div_ceil(extent.max(1));
+    (u128::from(extents) * u128::from(pct))
+        .div_ceil(100)
+        .try_into()
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// A tree entry on an LV: the entry, its VG and LV.
+#[derive(Debug, Clone)]
+pub struct Candidate<'a> {
+    pub entry: &'a Entry,
+    pub vg: String,
+    pub lv: String,
+}
+
+/// How one entry is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// In VG group K's snapshots (K: its index in `Planned::groups`).
+    Snapshot(usize),
+    /// Read live, why.
+    Live(String),
+}
+
+/// The LVM part of a run's plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Planned {
+    pub groups: Vec<VgPlan>,
+    /// Per tree path.
+    pub reads: BTreeMap<String, Decision>,
+    pub said: Vec<String>,
+}
+
+/// Why the thin LV C, in pool POOL, isn't snapshotted, or None.
+fn thin_blocked(vg: &str, pool: &str, facts: &Facts, start_pct: u64) -> Option<String> {
+    let at = key(vg, pool);
+    let Some(p) = facts.lvs.get(&at) else {
+        return Some(format!("the room of its thin pool {at} couldn't be read"));
+    };
+    let (Some(d), Some(m)) = (p.data, p.meta) else {
+        return Some(format!("the room of its thin pool {at} couldn't be read"));
+    };
+    let start = u32::try_from(start_pct.saturating_mul(100)).unwrap_or(u32::MAX);
+    (d >= start || m >= start).then(|| {
+        format!(
+            "its thin pool {at} is {} full (data) and {} (metadata): a thin snapshot is made only when both are under {start_pct}%",
+            shown_pct(d),
+            shown_pct(m)
+        )
+    })
+}
+
+/// The LVM reading of CANDS (the tree's entries on an LV that the system
+/// mounts read-write, in the tree's order), from FACTS and the margin.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "each LV's decision, in turn"
+)]
+pub fn plan(cands: &[Candidate<'_>], facts: &Facts, thin_start_pct: u64) -> Planned {
+    let mut out = Planned::default();
+    let mut order: Vec<String> = Vec::new();
+    for c in cands {
+        if !order.contains(&c.vg) {
+            order.push(c.vg.clone());
+        }
+    }
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut count = 0usize;
+    for vg in order {
+        let mut group = VgPlan {
+            vg: vg.clone(),
+            snaps: Vec::new(),
+        };
+        let k = out.groups.len();
+        let mut free = facts.vgs.get(&vg).map(|v| v.free);
+        for c in cands.iter().filter(|c| c.vg == vg) {
+            let e = c.entry;
+            let at = key(&c.vg, &c.lv);
+            let how: Result<How, String> = if let Some(p) = seen.get(&at) {
+                Err(format!("its LV is in the tree at {p} too"))
+            } else if let Some(run) = facts.held.get(&at) {
+                Err(format!(
+                    "a run ({run}) stopped its backup at its thin pool's ceiling: read live until `bko-backup setup` is run again"
+                ))
+            } else if !FS_TYPES.contains(&e.fstype.as_str()) {
+                Err(format!(
+                    "{} on LVM isn't snapshotted (bko-holt ro-mount mounts ext3, ext4 and XFS)",
+                    e.fstype
+                ))
+            } else if count >= SNAPSHOTS_MAX {
+                Err(format!(
+                    "the run makes {SNAPSHOTS_MAX} LVM snapshots at most"
+                ))
+            } else {
+                match facts.lvs.get(&at) {
+                    None => Err("its room couldn't be read".to_string()),
+                    Some(l) if l.is_snapshot() => Err("it is an LVM snapshot itself".to_string()),
+                    Some(l) if l.segtype == "thin" => {
+                        if l.pool.is_empty() {
+                            Err("its thin pool isn't known".to_string())
+                        } else {
+                            match thin_blocked(&vg, &l.pool, facts, thin_start_pct) {
+                                Some(w) => Err(w),
+                                None => Ok(How::Thin {
+                                    pool: key(&vg, &l.pool),
+                                }),
+                            }
+                        }
+                    }
+                    Some(l)
+                        if matches!(l.segtype.as_str(), "linear" | "striped" | "mirror")
+                            || l.segtype.starts_with("raid") =>
+                    {
+                        match (facts.vgs.get(&vg), free) {
+                            (Some(v), Some(f)) => {
+                                let need = cow_extents(l.size, v.extent, COW_PCT);
+                                if f >= need {
+                                    free = Some(f - need);
+                                    Ok(How::Classic { extents: need })
+                                } else {
+                                    Err(format!(
+                                        "its volume group {vg} has {f} free extent{}{}, less than the {need} ({COW_PCT}% of the LV) its snapshot needs",
+                                        if f == 1 { "" } else { "s" },
+                                        if f == v.free { "" } else { " left" }
+                                    ))
+                                }
+                            }
+                            _ => Err(format!(
+                                "the room of its volume group {vg} couldn't be read"
+                            )),
+                        }
+                    }
+                    Some(l) => Err(format!(
+                        "its segment type {} isn't snapshotted",
+                        if l.segtype.is_empty() {
+                            "?"
+                        } else {
+                            &l.segtype
+                        }
+                    )),
+                }
+            };
+            seen.entry(at.clone()).or_insert_with(|| e.path.clone());
+            match how {
+                Ok(how) => {
+                    count += 1;
+                    group.snaps.push(Snap {
+                        path: e.path.clone(),
+                        lv: c.lv.clone(),
+                        fstype: e.fstype.clone(),
+                        how,
+                    });
+                    out.reads.insert(e.path.clone(), Decision::Snapshot(k));
+                }
+                Err(why) => {
+                    out.said
+                        .push(format!("LVM {at} ({}): read live: {why}", e.path));
+                    out.reads.insert(e.path.clone(), Decision::Live(why));
+                }
+            }
+        }
+        if !group.snaps.is_empty() {
+            out.groups.push(group);
+        }
+    }
+    out
+}
+
+/// What the run's watch and the check before the removal found
+/// (`lvm_live.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Faults {
+    /// Thin pools at the ceiling: each LV snapshotted in one.
+    pub ceiling: Vec<Ceiling>,
+    /// Classic snapshots that overflowed, each said (`VG/NAME of VG/LV
+    /// (PATH)`).
+    pub overflowed: Vec<String>,
+    /// Said besides (a watch that couldn't read the room).
+    pub said: Vec<String>,
+}
+
+impl Faults {
+    pub fn is_empty(&self) -> bool {
+        self.ceiling.is_empty() && self.overflowed.is_empty()
+    }
+}
+
+/// A thin LV whose pool reached the ceiling while its snapshot lasted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ceiling {
+    /// `VG/LV`.
+    pub lv: String,
+    pub path: String,
+    /// `VG/POOL`.
+    pub pool: String,
+    /// E.g. "data 91.20%".
+    pub why: String,
+}
+
+/// Why a thin pool's DATA or META (hundredths) has reached `STOP_PCT`.
+pub fn at_ceiling(data: Option<u32>, meta: Option<u32>, stop_pct: u64) -> Option<String> {
+    let stop = u32::try_from(stop_pct.saturating_mul(100)).unwrap_or(u32::MAX);
+    match (data, meta) {
+        (Some(d), _) if d >= stop => Some(format!("its data is {} full", shown_pct(d))),
+        (_, Some(m)) if m >= stop => Some(format!("its metadata is {} full", shown_pct(m))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::Origin;
+
+    fn entry(path: &str, fstype: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            fstype: fstype.into(),
+            source: format!("/dev/mapper/vg-{}", path.trim_start_matches('/')),
+            device: Some("dm-0".into()),
+            subvol: None,
+            origin: Origin::Live { from: path.into() },
+        }
+    }
+
+    const LVS: &str = "  vg|root|10737418240|linear||-wi-ao----|||4194304|300\n\
+                       \x20 vg|home|21474836480|striped||-wi-ao----|||4194304|300\n\
+                       \x20 vg|pool|42949672960|thin-pool||twi-aotz--|12.50|8.00|4194304|300\n\
+                       \x20 vg|srv|10737418240|thin|pool|Vwi-aotz--|20.00||4194304|300\n\
+                       \x20 vg|var|1073741824|linear||-wi-ao----|||4194304|300\n\
+                       \x20 vg|old|1073741824|linear||swi-a-s---|0.50||4194304|300\n\
+                       \x20 vg|vdo|1073741824|vdo||vwi-a-v---|||4194304|300\n\
+                       \x20 t2|data|1073741824|thin|full|Vwi-aotz--|90.00||4194304|0\n\
+                       \x20 t2|full|1073741824|thin-pool||twi-aotz--|70.00|10.00|4194304|0\n\
+                       garbage\n";
+
+    fn facts() -> Facts {
+        let (vgs, lvs) = parse_lvs(LVS);
+        Facts {
+            vgs,
+            lvs,
+            held: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn parsed() {
+        let f = facts();
+        assert_eq!(
+            f.vgs["vg"],
+            VgFacts {
+                extent: 4 << 20,
+                free: 300
+            }
+        );
+        assert_eq!(f.vgs["t2"].free, 0);
+        assert_eq!(f.lvs["vg/pool"].data, Some(1250));
+        assert_eq!(f.lvs["vg/pool"].meta, Some(800));
+        assert_eq!(f.lvs["vg/srv"].pool, "pool");
+        assert_eq!(f.lvs["vg/root"].data, None);
+        assert!(f.lvs["vg/old"].is_snapshot());
+        assert_eq!(f.lvs.len(), 9);
+        assert_eq!(pct("100.00"), Some(10_000));
+        assert_eq!(pct("8.3"), Some(830));
+        assert_eq!(pct("7"), Some(700));
+        for s in ["", "x", "1.234", "-1", ".5"] {
+            assert_eq!(pct(s), None, "{s:?}");
+        }
+        assert_eq!(shown_pct(912), "9.12%");
+        let over = LvFacts {
+            attr: "sri-Ios--k".into(),
+            ..f.lvs["vg/old"].clone()
+        };
+        assert!(over.overflowed() && !f.lvs["vg/old"].overflowed());
+        let full = LvFacts {
+            data: Some(10_000),
+            ..f.lvs["vg/old"].clone()
+        };
+        assert!(full.overflowed());
+        assert_eq!(cow_extents(10 << 30, 4 << 20, 10), 256);
+        assert_eq!(cow_extents(1, 4 << 20, 10), 1);
+        assert_eq!(cow_extents((4 << 20) * 11, 4 << 20, 10), 2);
+        assert_eq!(at_ceiling(Some(8999), Some(100), 90), None);
+        assert_eq!(
+            at_ceiling(Some(9000), Some(100), 90).as_deref(),
+            Some("its data is 90.00% full")
+        );
+        assert_eq!(
+            at_ceiling(Some(10), Some(9500), 90).as_deref(),
+            Some("its metadata is 95.00% full")
+        );
+    }
+
+    #[test]
+    fn planned() {
+        let es = [
+            entry("/", "ext4"),
+            entry("/home", "xfs"),
+            entry("/srv", "ext4"),
+            entry("/var", "ext4"),
+            entry("/old", "ext4"),
+            entry("/vdo", "xfs"),
+            entry("/data", "ext4"),
+            entry("/f2", "f2fs"),
+            entry("/gone", "ext4"),
+        ];
+        let lv = |i: usize, vg: &str, lv: &str| Candidate {
+            entry: &es[i],
+            vg: vg.into(),
+            lv: lv.into(),
+        };
+        let cands = [
+            lv(0, "vg", "root"),
+            lv(1, "vg", "home"),
+            lv(2, "vg", "srv"),
+            lv(3, "vg", "var"),
+            lv(4, "vg", "old"),
+            lv(5, "vg", "vdo"),
+            lv(6, "t2", "data"),
+            lv(7, "vg", "f2"),
+            lv(8, "vg", "gone"),
+        ];
+        let f = facts();
+        let p = plan(&cands, &f, 70);
+        assert_eq!(p.groups.len(), 1, "{:?}", p.said);
+        let g = &p.groups[0];
+        assert_eq!(g.vg, "vg");
+        // 300 free: root takes 256, home's 512 doesn't fit in the 44
+        // left, var's 26 does.
+        assert_eq!(g.paths(), ["/", "/srv", "/var"]);
+        assert_eq!(g.snaps[0].how, How::Classic { extents: 256 });
+        assert_eq!(
+            g.snaps[1].how,
+            How::Thin {
+                pool: "vg/pool".into()
+            }
+        );
+        assert_eq!(g.snaps[2].how, How::Classic { extents: 26 });
+        assert_eq!(g.pools(), ["vg/pool"]);
+        let said = |path: &str| {
+            p.said
+                .iter()
+                .find(|s| s.contains(&format!("({path}): read live")))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            said("/home"),
+            "LVM vg/home (/home): read live: its volume group vg has 44 free extents left, less than the 512 (10% of the LV) its snapshot needs"
+        );
+        assert!(said("/old").ends_with("it is an LVM snapshot itself"));
+        assert!(said("/vdo").ends_with("its segment type vdo isn't snapshotted"));
+        assert!(said("/data").contains(
+            "its thin pool t2/full is 70.00% full (data) and 10.00% (metadata): a thin snapshot is made only when both are under 70%"
+        ));
+        assert!(said("/f2").ends_with(
+            "f2fs on LVM isn't snapshotted (bko-holt ro-mount mounts ext3, ext4 and XFS)"
+        ));
+        assert!(said("/gone").ends_with("its room couldn't be read"));
+        assert_eq!(p.reads["/"], Decision::Snapshot(0));
+        assert!(matches!(p.reads["/home"], Decision::Live(_)));
+        // A margin of 75% lets t2's pool through; a held LV stays live.
+        let mut f2 = facts();
+        f2.held.insert("vg/srv".into(), "20261221-101500".into());
+        let p = plan(&cands, &f2, 75);
+        assert_eq!(p.groups.len(), 2);
+        assert_eq!(p.groups[1].paths(), ["/data"]);
+        assert!(!p.groups[0].paths().contains(&"/srv".to_string()));
+        assert!(p.said.iter().any(|s| s
+            == "LVM vg/srv (/srv): read live: a run (20261221-101500) stopped its backup at its thin pool's ceiling: read live until `bko-backup setup` is run again"));
+        // The VG's room unknown: its classic LVs read live.
+        let mut f3 = facts();
+        f3.vgs.clear();
+        let p = plan(&cands[..1], &f3, 70);
+        assert!(p.groups.is_empty());
+        assert!(p.said[0].ends_with("the room of its volume group vg couldn't be read"));
+        // The first free count said without "left".
+        let mut f4 = facts();
+        f4.vgs.get_mut("vg").unwrap().free = 3;
+        let p = plan(&cands[..1], &f4, 70);
+        assert!(p.said[0].ends_with(
+            "its volume group vg has 3 free extents, less than the 256 (10% of the LV) its snapshot needs"
+        ), "{:?}", p.said);
+    }
+}

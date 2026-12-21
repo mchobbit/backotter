@@ -51,6 +51,10 @@ harness = false
 name = "zfs_root"
 harness = false
 
+[[test]]
+name = "lvm_root"
+harness = false
+
 [profile.release]
 lto = true
 strip = true

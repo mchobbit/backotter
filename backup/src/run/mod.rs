@@ -231,6 +231,18 @@ pub trait Host {
     fn release_snapshots(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Step 9: the flag the watch of the run's LVM snapshots sets to stop
+    /// rustic-bko (a thin pool at its ceiling, a classic snapshot
+    /// overflowed); None: nothing watched.
+    fn watch_flag(&self) -> Option<&'static AtomicBool> {
+        None
+    }
+    /// Step 10, the tree released and before the snapshots are removed:
+    /// the watch ended, what it found, and each classic LVM snapshot
+    /// checked for its overflow.
+    fn snapshot_faults(&mut self) -> snap::lvm::Faults {
+        snap::lvm::Faults::default()
+    }
     /// The listing (names, sizes, mtimes, ctimes) of the file system the
     /// system mounts at FROM, read live (steps 6 and 10).
     ///
@@ -736,7 +748,12 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     // 5, 7: hooks (BB9: refused above when the config has any).
     // 6. The snapshots, listed before anything is made.
-    let facts = h.snap_facts(&layout, &plan);
+    let mut facts = h.snap_facts(&layout, &plan);
+    facts.lvm.held = st
+        .lvm_live
+        .iter()
+        .map(|l| (l.lv.clone(), l.run.clone()))
+        .collect();
     let sp = snap::plan(&layout, &plan, &facts, &st.config.room);
     for l in &sp.said {
         rep.note(l.clone());
@@ -774,15 +791,19 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         &hdr_dir,
         rep,
     );
-    // 10. Release.
+    // 10. Release: the tree, the watch's findings and the LVM snapshots'
+    // overflow checked, then the snapshots.
     for l in h.release_tree() {
         rep.say(&format!("release: {l}"));
     }
+    let faults = h.snapshot_faults();
     for l in h.release_snapshots() {
         rep.say(&format!("release: {l}"));
     }
+    let stamp = ctx.logs.as_ref().map(|(_, n)| n.clone());
+    let saved = lvm_faults(&st, &faults, stamp.as_deref(), saved, rep);
     let (doc_text, since) = saved?;
-    after_step(h, &sp, &window, &req, &mut opened, rep)?;
+    after_step(h, &sp, &window, &req, &faults, &mut opened, rep)?;
     stopped(h)?;
     // 11. Read-back.
     let host = host_of(&layout, &st.install_id);
@@ -950,11 +971,21 @@ fn after_step(
     sp: &snap::SnapPlan,
     w: &Window,
     req: &bko_holt::DumpRequest,
+    faults: &snap::lvm::Faults,
     opened: &mut Opened,
     rep: &mut Report,
 ) -> Result<(), Stop> {
     let mut what: Vec<&str> = Vec::new();
     let mut why: Vec<String> = Vec::new();
+    // A classic snapshot that overflowed after the backup read what it
+    // needed from it (or the watch missed it): its reads may have failed.
+    if !faults.overflowed.is_empty() {
+        what.push("overflow");
+        why.push(format!(
+            "{} overflowed during the backup (its copy-on-write store filled up: its reads failed from then on)",
+            faults.overflowed.join(", ")
+        ));
+    }
     let mut unchanged = std::collections::BTreeSet::new();
     for e in sp.listed() {
         let Some(b) = w.before.get(&e.path) else {
@@ -1308,6 +1339,100 @@ pub fn excludes(
 
 type SavedDoc = (String, Option<String>);
 
+/// Run step 10's LVM part, once the snapshots are removed: a thin pool
+/// that reached its ceiling holds its LVs live until setup (state's
+/// `lvm-live`, the run's STAMP named), and with SAVED failed (the watch
+/// stopped rustic-bko, nothing saved) the run fails naming it; a classic
+/// snapshot that overflowed fails it naming that (F6).  A backup that was
+/// saved goes on (an overflow tags it in `after_step`).
+fn lvm_faults(
+    st: &State,
+    f: &snap::lvm::Faults,
+    stamp: Option<&str>,
+    saved: Result<SavedDoc, Stop>,
+    rep: &mut Report,
+) -> Result<SavedDoc, Stop> {
+    for l in &f.said {
+        rep.note(l.clone());
+    }
+    let mut held_note = String::new();
+    if !f.ceiling.is_empty() {
+        let mut held = st.lvm_live.clone();
+        for c in &f.ceiling {
+            if !held.iter().any(|h| h.lv == c.lv) {
+                held.push(state::HeldLv {
+                    lv: c.lv.clone(),
+                    path: c.path.clone(),
+                    pool: c.pool.clone(),
+                    run: stamp.map_or_else(|| "00000000-000000".to_string(), str::to_string),
+                    why: c.why.clone(),
+                });
+            }
+        }
+        let lvs: Vec<String> = f
+            .ceiling
+            .iter()
+            .map(|c| format!("{} ({})", c.lv, c.path))
+            .collect();
+        held_note = match state::write_lvm_live(&st.dir, &held) {
+            Ok(()) => format!(
+                "{} {} read live from now on, until `bko-backup setup` is run again",
+                lvs.join(", "),
+                if lvs.len() == 1 { "is" } else { "are" }
+            ),
+            Err(e) => format!(
+                "{} couldn't be held live for the next runs ({e}): their snapshots are tried again",
+                lvs.join(", ")
+            ),
+        };
+        let pools: Vec<String> = f
+            .ceiling
+            .iter()
+            .map(|c| format!("the thin pool {} ({})", c.pool, c.why))
+            .fold(Vec::new(), |mut v, p| {
+                if !v.contains(&p) {
+                    v.push(p);
+                }
+                v
+            });
+        rep.note(format!(
+            "{} reached the ceiling ({}%) while the run's snapshot held blocks in it: the snapshot was removed; {held_note}",
+            pools.join(", "),
+            st.config.room.thin_stop_pct
+        ));
+    }
+    match saved {
+        Ok(s) => Ok(s),
+        Err(e) if !f.ceiling.is_empty() => Err(Stop::new(
+            Exit::Failed,
+            "thin_ceiling",
+            format!(
+                "the backup was stopped: {} reached {}% while the run's snapshot held blocks in it (a full pool would fail the system's own writes); nothing saved; {held_note} ({})",
+                f.ceiling
+                    .iter()
+                    .map(|c| format!(
+                        "the thin pool {} of {} ({}: {})",
+                        c.pool, c.lv, c.path, c.why
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                st.config.room.thin_stop_pct,
+                e.text
+            ),
+        )),
+        Err(e) if !f.overflowed.is_empty() => Err(Stop::new(
+            Exit::Failed,
+            "snapshot_overflow",
+            format!(
+                "{} overflowed during the backup (its copy-on-write store filled up); nothing saved ({})",
+                f.overflowed.join(", "),
+                e.text
+            ),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// Steps 8 (system.json) and 9 (the backup), the tree built.  The doc's
 /// text and the `layouts_since` it carries.
 #[allow(
@@ -1392,25 +1517,34 @@ fn backup_step(
         "backing up into {} (sequence {sequence})",
         o.r.repo().shown()
     ));
-    let saved =
-        o.r.backup(&Backup {
-            tree: tree_dir.to_path_buf(),
-            host,
-            tags,
-            globs,
-            add_files,
-        })
-        .map_err(|e| {
-            if e.interrupted() {
-                Stop::new(
-                    Exit::Failed,
-                    "interrupted",
-                    format!("stopped during the backup: nothing saved ({e})"),
-                )
-            } else {
-                Stop::new(Exit::Failed, "backup_failed", format!("{e}: nothing saved"))
-            }
-        })?;
+    o.r.halt_on(h.watch_flag());
+    let saved = o.r.backup(&Backup {
+        tree: tree_dir.to_path_buf(),
+        host,
+        tags,
+        globs,
+        add_files,
+    });
+    o.r.halt_on(None);
+    let saved = saved.map_err(|e| {
+        if e.halted() {
+            Stop::new(
+                Exit::Failed,
+                "halted",
+                format!(
+                    "stopped during the backup by the watch of its snapshots: nothing saved ({e})"
+                ),
+            )
+        } else if e.interrupted() {
+            Stop::new(
+                Exit::Failed,
+                "interrupted",
+                format!("stopped during the backup: nothing saved ({e})"),
+            )
+        } else {
+            Stop::new(Exit::Failed, "backup_failed", format!("{e}: nothing saved"))
+        }
+    })?;
     rep.first_id = Some(saved.snapshot.id.clone());
     rep.id = Some(saved.snapshot.id.clone());
     rep.say(&format!(

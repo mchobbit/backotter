@@ -40,6 +40,9 @@ pub enum End {
     TooMuch,
     /// The caller's stop flag was set: it was stopped, or not started.
     Stopped,
+    /// The caller's halt flag was set (the run's watch of its snapshots):
+    /// it was stopped, or not started.
+    Halted,
 }
 
 impl std::fmt::Display for End {
@@ -50,6 +53,7 @@ impl std::fmt::Display for End {
             End::TimedOut => write!(f, "took too long and was stopped"),
             End::TooMuch => write!(f, "wrote more than it may and was stopped"),
             End::Stopped => write!(f, "was stopped (bko-backup is stopping)"),
+            End::Halted => write!(f, "was stopped by the run's watch of its snapshots"),
         }
     }
 }
@@ -76,6 +80,8 @@ pub struct Call<'a> {
     pub redactor: &'a Redactor,
     /// Set by the caller to stop the call (as a timeout stops it).
     pub stop: Option<&'a AtomicBool>,
+    /// The same, set by something else than a signal (`End::Halted`).
+    pub halt: Option<&'a AtomicBool>,
     /// Where each filtered standard error line goes, with the command
     /// line and its end.
     pub log: Option<&'a std::fs::File>,
@@ -186,13 +192,13 @@ fn read_stderr(
 }
 
 /// Waits for CHILD (PID), stopping it (SIGTERM, then SIGKILL after
-/// `GRACE`) once OVER or STOP is set or TIMEOUT has passed: why it was
-/// stopped, if it was, and its status.
+/// `GRACE`) once OVER, STOP or HALT is set or TIMEOUT has passed: why it
+/// was stopped, if it was, and its status.
 fn wait(
     child: &mut std::process::Child,
     pid: i32,
     over: &AtomicBool,
-    stop: Option<&AtomicBool>,
+    (stop, halt): (Option<&AtomicBool>, Option<&AtomicBool>),
     timeout: Option<Duration>,
 ) -> (Option<End>, std::io::Result<std::process::ExitStatus>) {
     let start = Instant::now();
@@ -211,6 +217,8 @@ fn wait(
                     Some(End::TooMuch)
                 } else if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                     Some(End::Stopped)
+                } else if halt.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    Some(End::Halted)
                 } else if timeout.is_some_and(|t| now.duration_since(start) >= t) {
                     Some(End::TimedOut)
                 } else {
@@ -271,10 +279,17 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
             .redactor
             .line(&format!("$ {} {}", call.exe.display(), call.argv.join(" "))),
     );
-    if call.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-        log_line(log.as_mut(), &format!("rustic-bko {}", End::Stopped));
+    let unstarted = if call.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        Some(End::Stopped)
+    } else if call.halt.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        Some(End::Halted)
+    } else {
+        None
+    };
+    if let Some(end) = unstarted {
+        log_line(log.as_mut(), &format!("rustic-bko {end}"));
         return Ok(Ran {
-            end: End::Stopped,
+            end,
             stdout: Vec::new(),
             stderr: Vec::new(),
             stderr_dropped: 0,
@@ -298,7 +313,7 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
             let log = log.as_ref().and_then(|f| f.try_clone().ok());
             s.spawn(move || read_stderr(e, red, log, each))
         });
-        let (stopped, status) = wait(&mut child, pid, &over, call.stop, call.timeout);
+        let (stopped, status) = wait(&mut child, pid, &over, (call.stop, call.halt), call.timeout);
         let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
         let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
         (stopped, status, stdout, stderr)
@@ -360,6 +375,7 @@ mod tests {
                 timeout,
                 redactor: red,
                 stop,
+                halt: None,
                 log: None,
             },
             &mut |_| {},
@@ -459,6 +475,36 @@ mod tests {
     }
 
     #[test]
+    fn halt_flag_stops_it() {
+        let halt = AtomicBool::new(false);
+        let argv = vec!["-c".to_string(), "exec sleep 30".to_string()];
+        let red = Redactor::new();
+        let call = Call {
+            exe: Path::new("/bin/sh"),
+            argv: &argv,
+            env: &[],
+            stdout_max: 10,
+            timeout: None,
+            redactor: &red,
+            stop: None,
+            halt: Some(&halt),
+            log: None,
+        };
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                halt.store(true, Ordering::SeqCst);
+            });
+            run(&call, &mut |_| {}).unwrap()
+        });
+        assert_eq!(r.end, End::Halted);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Set already: not started.
+        assert_eq!(run(&call, &mut |_| {}).unwrap().end, End::Halted);
+    }
+
+    #[test]
     fn each_line_seen_past_the_tail() {
         let argv = vec![
             "-c".to_string(),
@@ -477,6 +523,7 @@ mod tests {
                 timeout: None,
                 redactor: &Redactor::new(),
                 stop: None,
+                halt: None,
                 log: None,
             },
             &mut |l| {
@@ -514,6 +561,7 @@ mod tests {
                 timeout: None,
                 redactor: &red,
                 stop: None,
+                halt: None,
                 log: Some(&f),
             },
             &mut |_| {},
@@ -533,6 +581,7 @@ mod tests {
                 timeout: None,
                 redactor: &red,
                 stop: None,
+                halt: None,
                 log: None,
             },
             &mut |_| {},

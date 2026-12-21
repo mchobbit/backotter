@@ -86,6 +86,7 @@ pub fn run_stoppable(
             timeout: Some(timeout),
             redactor: &redactor,
             stop,
+            halt: None,
             log: None,
         },
         &mut |_| {},

@@ -190,6 +190,9 @@ struct Previous {
     id: Option<InstallId>,
     config: Option<Config>,
     made: Option<Made>,
+    /// The thin LVs runs read live since one stopped at their pool's
+    /// ceiling (`state::LVM_LIVE`): setup removes the file.
+    lvm_live: Vec<state::HeldLv>,
 }
 
 /// `state::SETUP_MADE`'s.
@@ -229,6 +232,7 @@ fn previous(dir: &Path, rep: &mut Report) -> Result<Previous, Stop> {
             id: None,
             config: None,
             made: None,
+            lvm_live: Vec::new(),
         });
     }
     let id = match state::read_state_file(dir, state::INSTALL_ID).map_err(bad)? {
@@ -263,7 +267,28 @@ fn previous(dir: &Path, rep: &mut Report) -> Result<Previous, Stop> {
             m
         }
     };
-    Ok(Previous { id, config, made })
+    let lvm_live = match state::read_state_file(dir, state::LVM_LIVE).map_err(bad)? {
+        None => Vec::new(),
+        Some(t) => state::parse_lvm_live(&t).unwrap_or_else(|e| {
+            rep.say(&format!(
+                "{} isn't read ({e}): setup removes it",
+                dir.join(state::LVM_LIVE).display()
+            ));
+            Vec::new()
+        }),
+    };
+    for l in &lvm_live {
+        rep.note(format!(
+            "LVM {} ({}) has been read live since run {} stopped at its thin pool {}'s ceiling ({}): setup ends that, and the next runs snapshot it again while the pool has room",
+            l.lv, l.path, l.run, l.pool, l.why
+        ));
+    }
+    Ok(Previous {
+        id,
+        config,
+        made,
+        lvm_live,
+    })
 }
 
 /// The dump, as runs make it (step 3's request), of the disks ONLY (all
@@ -1269,6 +1294,8 @@ fn steps(
         state::Change::Write(pw.as_str().as_bytes().to_vec()),
     ));
     changes.push((state::REST_URL, state::Change::Remove));
+    // Setup again is the word that a thin pool a run stopped at has room.
+    changes.push((state::LVM_LIVE, state::Change::Remove));
     changes.push((
         state::CONFIG,
         state::Change::Write(cfg.to_json().pretty().into_bytes()),
@@ -1286,6 +1313,17 @@ fn steps(
     }
     state::load(sdir)?;
     rep.say(&format!("wrote {}", sdir.display()));
+    if !prev.lvm_live.is_empty() {
+        rep.say(&format!(
+            "removed {}: {} snapshotted again from the next run",
+            sdir.join(state::LVM_LIVE).display(),
+            prev.lvm_live
+                .iter()
+                .map(|l| format!("{} ({})", l.lv, l.path))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     // The timer and the cron line run the bundle's own bko-backup, the
     // file `bundle::verify` checks; the sbin link is for people to type.
     let run_exe = paths.bundle.join(install::BACKUP);

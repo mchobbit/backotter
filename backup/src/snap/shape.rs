@@ -5,8 +5,12 @@
 //! EFI boot entries), not on sizes in use, times, counters or generation
 //! numbers, and without the run's own snapshots (btrfs
 //! `/.bko-backup-snap/...`, LVs and ZFS snapshots named `bko-backup-...`,
-//! device-mapper's `-real` and `-cow` of a classic LVM snapshot) or its own
-//! mounts under `/run/bko-backup`.  A difference at step 6 means the layout
+//! a classic LVM snapshot's `snapshotN` (its `cow_store` one of the run's),
+//! device-mapper's `-real` and `-cow` of a classic LVM snapshot, the
+//! throwaway `bko-holt-<pid>-<tag>` snapshot `bko-holt ro-mount` makes to
+//! replay a log into, a thin pool's `transaction_id`, which every thin
+//! snapshot made or removed moves) or its own mounts under
+//! `/run/bko-backup`.  A difference at step 6 means the layout
 //! changed between the dump and the snapshots; at step 10, for a file
 //! system read live, during the read.
 //!
@@ -77,10 +81,36 @@ fn own_dm(d: &Value) -> bool {
         .or_else(|| d.get_str("name"))
         .unwrap_or("");
     let lv = d.str_at(&["dm", "lv"]).unwrap_or("");
-    crate::sweep::is_ours(lv)
+    crate::sweep::is_our_lv(lv)
+        || crate::sweep::holt_pid(name).is_some()
         || name.ends_with("-real")
         || name.ends_with("-cow")
         || name.contains("bko--backup--")
+}
+
+/// Whether an LV of the metadata is a classic snapshot's own `snapshotN`
+/// whose copy-on-write store is one of the run's LVs.
+fn own_snapshot_lv(lv: &Value) -> bool {
+    lv.arr_at(&["segments"]).iter().any(|s| {
+        s.get_str("type") == Some("snapshot")
+            && s.get_str("cow_store").is_some_and(crate::sweep::is_our_lv)
+    })
+}
+
+/// LV without its thin pool segments' `transaction_id` (a counter: every
+/// thin snapshot made or removed moves it).
+fn lv_without_counters(lv: &Value) -> Value {
+    let mut lv = lv.clone();
+    if let Some(segs) = lv.get_mut("segments").and_then(Value::as_array_mut) {
+        for s in segs {
+            if s.get_str("type") == Some("thin-pool") {
+                if let Value::Obj(o) = s {
+                    o.retain(|(k, _)| k != "transaction_id");
+                }
+            }
+        }
+    }
+    lv
 }
 
 /// LAYOUT's shape.
@@ -222,14 +252,14 @@ pub fn shape(layout: &Value) -> Shape {
             let Some(ln) = lv.get_str("name") else {
                 continue;
             };
-            if crate::sweep::is_ours(ln) {
+            if crate::sweep::is_our_lv(ln) || own_snapshot_lv(lv) {
                 continue;
             }
             add(
                 &mut s,
                 format!("lv {vn}/{ln}"),
                 &scope,
-                pick(lv, &["id", "size_bytes", "segments"]),
+                pick(&lv_without_counters(lv), &["id", "size_bytes", "segments"]),
             );
         }
     }
@@ -484,6 +514,40 @@ mod tests {
             r#""logical_volumes":[{"name":"bko-backup-20261221-101500","id":"n","size_bytes":4194304,"segments":[]},{"name":"swap""#,
         );
         assert!(differences(&shape(&l), &shape(&own), None).is_empty());
+        // A classic snapshot of the run's: its COW store, its `snapshotN`
+        // (VISIBLE in the metadata), the device-mapper devices it adds and
+        // a throwaway replay snapshot of bko-holt ro-mount's.
+        let own = edit(
+            &l,
+            r#""logical_volumes":[{"name":"swap""#,
+            r#""logical_volumes":[{"name":"bko-backup-20261221-101500.0","id":"c","status":["READ"],"flags":["ACTIVATION_SKIP"],"tags":["bko-backup"],"size_bytes":4194304,"segments":[{"type":"striped"}]},{"name":"snapshot0","id":"s","status":["READ","WRITE","VISIBLE"],"segments":[{"type":"snapshot","origin":"root","cow_store":"bko-backup-20261221-101500.0"}]},{"name":"swap""#,
+        );
+        let own = edit(
+            &own,
+            r#""dm_devices":["#,
+            r#""dm_devices":[{"name":"dm-7","dm":{"dm_name":"rl_host--1-root-real","lv":"root-real","target":"lvm"},"content":{"type":"xfs","uuid":"u"}},{"name":"dm-8","dm":{"dm_name":"rl_host--1-bko--backup--20261221--101500.0-cow","lv":"bko-backup-20261221-101500.0-cow","target":"lvm"}},{"name":"dm-9","dm":{"dm_name":"rl_host--1-bko--backup--20261221--101500.0","lv":"bko-backup-20261221-101500.0","target":"lvm"},"content":{"type":"xfs","uuid":"u"}},{"name":"dm-10","dm":{"dm_name":"bko-holt-4242-mount","target":"unknown"},"content":{"type":"xfs","uuid":"u"}},"#,
+        );
+        assert!(differences(&shape(&l), &shape(&own), None).is_empty());
+        // Someone else's snapshot is a difference.
+        let theirs = edit(
+            &l,
+            r#""logical_volumes":[{"name":"swap""#,
+            r#""logical_volumes":[{"name":"snap","id":"c","size_bytes":4194304,"segments":[{"type":"striped"}]},{"name":"snapshot0","id":"s","segments":[{"type":"snapshot","origin":"root","cow_store":"snap"}]},{"name":"swap""#,
+        );
+        assert_eq!(differences(&shape(&l), &shape(&theirs), None).len(), 2);
+        // A thin snapshot moves the pool's transaction_id: not a
+        // difference; a thin LV's own fields are.
+        let l = corpus("vanilla3");
+        let t = l.compact();
+        let moved = t.replacen(r#""transaction_id":2"#, r#""transaction_id":3"#, 1);
+        assert_ne!(moved, t);
+        assert!(differences(&shape(&l), &shape(&json(&moved).unwrap()), None).is_empty());
+        let grown = t.replacen(r#""device_id":1"#, r#""device_id":9"#, 1);
+        assert_ne!(grown, t);
+        assert_eq!(
+            differences(&shape(&l), &shape(&json(&grown).unwrap()), None).len(),
+            1
+        );
 
         let l = corpus("ubuntu26-zfs");
         let t = l.compact();

@@ -87,6 +87,7 @@ pub struct System {
     /// The snapshots made (step 6), until step 10 takes them away.
     snaps: snap::btrfs_live::Made,
     zfs_snaps: snap::zfs_live::Made,
+    lvm_snaps: snap::lvm_live::Made,
     /// The inhibitor (step 2), in a process group of its own, and the
     /// write end of its standard input: it ends at EOF, however this
     /// process ends (the end is close-on-exec, so no other child holds it).
@@ -104,6 +105,7 @@ impl Default for System {
             tree: None,
             snaps: snap::btrfs_live::Made::default(),
             zfs_snaps: snap::zfs_live::Made::default(),
+            lvm_snaps: snap::lvm_live::Made::default(),
             awake: None,
             target: None,
         }
@@ -448,6 +450,7 @@ impl Host for System {
                 .collect(),
             swap_files: swap_files(),
             zfs: snap::zfs_live::facts(&snap::zfs::wanted(&tree.entries)),
+            lvm: snap::lvm_live::facts(&snap::lvm_vgs(layout, &tree.entries)),
         }
     }
 
@@ -458,10 +461,12 @@ impl Host for System {
         say: &mut dyn FnMut(&str),
     ) -> Result<snap::Taken, Stop> {
         let mut taken = snap::Taken::default();
+        let holt = self.paths.holt();
         for (k, g) in sp.groups.iter().enumerate() {
             match g {
                 snap::Group::Btrfs(p) => self.snaps.take(k, p, stamp, &mut taken, say),
                 snap::Group::Zfs(p) => self.zfs_snaps.take(p, stamp, &mut taken, say),
+                snap::Group::Lvm(p) => self.lvm_snaps.take(p, stamp, &holt, &mut taken, say),
             }
             .map_err(|e| {
                 Stop::new(
@@ -471,13 +476,24 @@ impl Host for System {
                 )
             })?;
         }
+        self.lvm_snaps
+            .watch(sp.thin_stop_pct, snap::lvm_live::WATCH_EVERY);
         Ok(taken)
     }
 
     fn release_snapshots(&mut self) -> Vec<String> {
-        let mut out = self.zfs_snaps.release();
+        let mut out = self.lvm_snaps.release();
+        out.extend(self.zfs_snaps.release());
         out.extend(self.snaps.release());
         out
+    }
+
+    fn watch_flag(&self) -> Option<&'static AtomicBool> {
+        Some(&snap::lvm_live::HALT)
+    }
+
+    fn snapshot_faults(&mut self) -> snap::lvm::Faults {
+        self.lvm_snaps.faults()
     }
 
     fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {

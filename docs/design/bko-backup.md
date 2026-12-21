@@ -981,7 +981,7 @@ checks).*  How it came out, where this section left it open:
 - ZFS and LVM (BB8's second part) are read live and said in every result
   ("ZFS (/, /home): read live (ZFS snapshots are build step BB8's second
   part)", the same for an LV), their pools and VGs in the third dump's
-  scope (ZFS since built: part 2, below).  Left for that part: ZFS's one `zfs snapshot` per pool naming
+  scope (ZFS since built: part 2, LVM: part 3, below).  Left for that part: ZFS's one `zfs snapshot` per pool naming
   its datasets, the pool and `quota` room rules, read-only snapshot
   mounts and binds, unmounted `canmount=on` datasets read from their
   snapshot; LVM's classic snapshot (VG free extents, the overflow check
@@ -1072,8 +1072,96 @@ pool of its own on a loop device).*  How it came out:
   run's name made by someone else is refused and left alone.
 - Not yet run: the ZFS fidelity proof (fsmeta/judge on `ubuntu26-zfs`,
   `void-zbm-enc`: a backup by snapshot and one by live read of the same
-  quiet guest), F1 on ZFS, F13's quota case on a guest.  LVM (classic,
-  thin) is still read live and said: the rest of BB8.
+  quiet guest), F1 on ZFS, F13's quota case on a guest.  LVM: part 3,
+  below.
+
+*Built (BB8, part 3: LVM: backup/src/snap/lvm.rs the planner,
+snap/lvm_live.rs its maker, the watch and the facts; state's `lvm-live`;
+root test tests/lvm_root.rs on a VG of its own on a loop device).*  How it
+came out:
+- The candidates are the tree's live entries (not `ro`, not btrfs or ZFS)
+  whose device the dump has as an LV.  Per VG, in the tree's order, one
+  group.  Read live, said ("LVM VG/LV (PATH): read live: WHY"): a type
+  other than ext3, ext4 or XFS (what `bko-holt ro-mount` mounts); an LV
+  that is a snapshot itself; one already in the tree; more than 1000; its
+  room unreadable (`lvs` failed: a host that tells none reads every LV
+  live); a segment type other than linear, striped, mirror, raid* or thin;
+  an LV held live (below).  The facts are one `lvs --units b` of the
+  tree's VGs (size, segment type, pool, attributes, data and metadata
+  percent, extent size, free extents).
+- Classic: a COW store of 10% of the LV's extents (rounded up, at least
+  one), taken from the VG's free extents in the tree's order: an LV the
+  rest can't cover is read live, said ("its volume group VG has N free
+  extents left, less than the M (10% of the LV) its snapshot needs").
+  Thin: a thin snapshot in the origin's pool, only when its data and
+  metadata are both under `room.thin_start_pct` (70).
+- The maker, per LV: its name `bko-backup-<stamp>.<n>` (`n` counts the
+  run's LVs; the sweep knows both forms) not in the VG yet, else refused
+  and left alone (exit 1, `snapshot_failed`, nothing saved); `lvcreate
+  --snapshot [--extents N] --name NAME --addtag bko-backup
+  --setactivationskip y --ignoreactivationskip --permission r VG/LV` (the
+  origin's file system frozen by lvcreate); an LV of that name and tag
+  there after it (also after a failure) is the run's to remove; its
+  device `/dev/mapper/VG-NAME` waited for and checked by its
+  device-mapper name; mounted at `/run/bko-backup/lvm/N` (0700) by
+  `bko-holt ro-mount -t TYPE` (a clean log: `noload`/`norecovery`, XFS
+  `nouuid`; a dirty one, as XFS after the freeze and an ext4 with an open
+  unlinked file were on the test host, replayed into a throwaway device-mapper
+  snapshot `bko-holt-<pid>-mount` that goes with the unmount), made
+  private, checked in mountinfo (type, root `/`, `ro`, source the device
+  or the throwaway).  The tree says it "bound from its snapshot
+  (/dev/mapper/...)".
+- The watch: a thread from the snapshots to step 10, every 10 s, one
+  `lvs` of their VGs: a thin pool at `room.thin_stop_pct` (90) of its
+  data or metadata, a classic snapshot overflowed (`lv_attr` invalid, or
+  its data at 100%), or the room unreadable 3 times in a row with a thin
+  snapshot held sets a halt flag that ends rustic-bko as a stop does
+  (`End::Halted`).  A classic snapshot overflowed stops the backup too:
+  its reads fail from then on.  Step 10, the tree released: the watch
+  ended, each classic snapshot read once more, then the snapshots
+  removed (views unmounted plainly, then lazily; `lvremove -y VG/NAME`,
+  only a name of the run's, retried while in use, 20 x 0.5 s).
+- F13: a pool at its ceiling and the backup stopped: exit 1,
+  `thin_ceiling`, nothing saved, the snapshot removed, and each of its LVs
+  written to state's `lvm-live` (`bko-backup-lvm-live`: the LV, its path,
+  pool, the run's stamp, why); later runs read them live, said, until
+  setup is run again (setup says what it held and removes the file;
+  `status` lists them).  The ceiling reached after the backup was saved:
+  the snapshot read back and checked as any other, the LVs held all the
+  same.
+  F6: a classic snapshot overflowed and the backup stopped: exit 1,
+  `snapshot_overflow`, naming it, nothing saved; found only after the
+  backup was saved: tagged `inconsistent:overflow` (open question 14),
+  exit 1, `inconsistent`.
+- F5: the second dump is compared as before; the comparison leaves out
+  the run's LVs and their hidden `snapshotN` (a segment `snapshot` whose
+  COW store is the run's), `-real`/`-cow`, the throwaway replay devices,
+  and the thin pool's `transaction_id` (each thin snapshot raises it); a
+  thin LV's `device_id` still counts.  An LV made between the dumps is a
+  difference.
+- An ext4 mounted `errors=panic` would panic on a read error of an
+  overflowed snapshot: `bko-holt ro-mount` passes no `errors=continue`.
+  The watch stops the backup at the overflow; a holt option to pass it is
+  left to the user.
+- Root test (tests/lvm_root.rs, as root, a VG `bkobb8l<pid>` on a loop
+  device in the namespace's tmpfs, removed after): ext4 `/`, XFS `/home`,
+  a small ext4 `/small` and a thin ext4 `/srv` in a thin pool, xattrs and
+  ACLs on three files, a sparse file, an open unlinked file on `/`; the
+  real dump and the machine's facts; one group of four; the second dump
+  the same; an LV made since the dump a difference (F5); every node of the
+  tree the same as the live file systems' when the snapshots were made
+  (type, mode, owner, size, blocks, mtime, inode, links, contents), xattrs
+  and ACLs too; the writes after them not in the tree; the small LV's
+  snapshot overflowed by writes and named (F6); the pool written past 90%,
+  the live writes all taken, the halt flag set, a call it watches stopped,
+  the ceiling named (F13); the release leaves no snapshot, view or
+  throwaway device; the pool then over 70% read live; a name of the run's
+  there already refused and left alone.  tests/run_whole.rs: the ceiling
+  (nothing saved, held live, the next run passes, a ceiling after the save
+  saved), the overflow before and after the save.
+- Not yet run: the LVM fidelity proof (fsmeta/judge on `rocky10-lvm` and
+  a thin-LVM guest, BB8a, which needs the user: a backup by snapshot and
+  one by live read of the same quiet guest), F1 and F12 on guests.
 
 ## Hooks
 

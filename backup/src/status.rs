@@ -144,6 +144,8 @@ pub struct Status {
     pub damaged_mark: bool,
     pub sticks: Vec<(state::StickWrite, bool)>,
     pub next_run: Option<String>,
+    /// The thin LVs read live until setup (state's `lvm-live`).
+    pub lvm_live: Vec<state::HeldLv>,
 }
 
 /// Gathers the status over H.
@@ -211,6 +213,7 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
         damaged_mark,
         sticks: sticks_behind(&st, seq),
         next_run: h.next_run(),
+        lvm_live: st.lvm_live.clone(),
     })
 }
 
@@ -279,6 +282,12 @@ pub fn human(s: &Status) -> String {
         o.push(
             "the repository is marked damaged: runs stop until `bko-backup check --repair`".into(),
         );
+    }
+    for l in &s.lvm_live {
+        o.push(format!(
+            "LVM {} ({}) is read live since run {} stopped at its thin pool {}'s ceiling ({}): `bko-backup setup` again once the pool has room",
+            l.lv, l.path, l.run, l.pool, l.why
+        ));
     }
     if s.sticks.is_empty() {
         o.push("no stick written yet (writing the stick is build step BB10)".into());
@@ -361,6 +370,19 @@ pub fn doc(s: &Status) -> Value {
             .set("text", e.text.as_str())
             .build(),
     };
+    let lvm_live: Vec<Value> = s
+        .lvm_live
+        .iter()
+        .map(|l| {
+            Obj::new()
+                .set("lv", l.lv.as_str())
+                .set("path", l.path.as_str())
+                .set("pool", l.pool.as_str())
+                .set("run", l.run.as_str())
+                .set("why", l.why.as_str())
+                .build()
+        })
+        .collect();
     let sticks: Vec<Value> = s
         .sticks
         .iter()
@@ -380,6 +402,7 @@ pub fn doc(s: &Status) -> Value {
         .set("repository", repo)
         .set("damaged", s.damaged_mark)
         .set("sticks", Value::Arr(sticks))
+        .set("lvm_live", Value::Arr(lvm_live))
         .set("next_run", opt(&s.next_run))
         .build()
 }
@@ -449,6 +472,13 @@ mod tests {
             damaged_mark: true,
             sticks: Vec::new(),
             next_run: None,
+            lvm_live: vec![state::HeldLv {
+                lv: "vg/srv".into(),
+                path: "/srv".into(),
+                pool: "vg/pool".into(),
+                run: "20261221-101500".into(),
+                why: "its data is 90.12% full".into(),
+            }],
         };
         let h = human(&s);
         assert!(
@@ -458,6 +488,14 @@ mod tests {
         assert!(h.contains("can't be read now (target_absent)"), "{h}");
         assert!(h.contains("check --repair"), "{h}");
         assert!(h.contains("BB10"), "{h}");
+        assert!(
+            h.contains("LVM vg/srv (/srv) is read live since run 20261221-101500"),
+            "{h}"
+        );
+        assert_eq!(
+            doc(&s).at(&["lvm_live", "0", "lv"]).and_then(Value::as_str),
+            Some("vg/srv")
+        );
         let d = doc(&s);
         assert_eq!(d.get_str("format"), Some("bko-backup-status"));
         assert_eq!(d.get("damaged"), Some(&Value::Bool(true)));

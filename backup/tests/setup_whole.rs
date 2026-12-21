@@ -623,10 +623,38 @@ fn whole_setup() {
     let doc = bko_backup::status::doc(&s);
     assert_eq!(doc.get_str("format"), Some("bko-backup-status"));
 
+    // A thin LV a run stopped at its pool's ceiling (state's lvm-live):
+    // status says it; setup again removes it (BB8).
+    let held = bko_backup::state::HeldLv {
+        lv: "vg/srv".into(),
+        path: "/srv".into(),
+        pool: "vg/pool".into(),
+        run: "20261221-101500".into(),
+        why: "its data is 90.40% full".into(),
+    };
+    bko_backup::state::write_lvm_live(&t.paths.state, std::slice::from_ref(&held)).unwrap();
+    let s = bko_backup::status::gather(&mut t).unwrap();
+    assert_eq!(s.lvm_live, [held]);
+    assert!(
+        bko_backup::status::human(&s)
+            .contains("LVM vg/srv (/srv) is read live since run 20261221-101500")
+    );
+
     // Setup again: the repository adopted, the recovery key kept.
     let again = answers(tp, "again", r#", "recovery_key": false"#);
     let (d, rep) = set_up(&mut t, &again, false);
     let done = d.unwrap();
+    assert!(
+        !t.paths.state.join(bko_backup::state::LVM_LIVE).exists(),
+        "setup removes lvm-live"
+    );
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.contains("has been read live since run 20261221-101500")),
+        "{:?}",
+        rep.said
+    );
     assert_eq!(done.install_id, id);
     let c2 = config(&t);
     assert_eq!(c2.repository_id, c.repository_id);

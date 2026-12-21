@@ -11,7 +11,10 @@
 //! capture table); the snapshot step's checks (BB8: busy right before and
 //! right after the snapshots, exit 4; the layout changed before them,
 //! exit 1 with nothing saved; the ESP and a package database moved during
-//! the read, exit 1 and tagged `inconsistent:WHAT`); the busy system and
+//! the read, exit 1 and tagged `inconsistent:WHAT`; LVM's watch: a thin
+//! pool at its ceiling, rustic-bko stopped, nothing saved, the LV held
+//! live in state's lvm-live, and a classic snapshot overflowed, before
+//! and after the backup was saved); the busy system and
 //! the absent drive (exit 4); a second run (its read the new
 //! packs); a partial run (exit 5, `partial:N`); damage found by `check
 //! --full` (exit 6, the mark), the next run stopped by it (6), `check
@@ -97,7 +100,14 @@ struct Test {
     /// a boot file system or a package database that moved during the
     /// read.
     after_read: Vec<(PathBuf, Vec<u8>)>,
+    /// What the watch of the run's LVM snapshots finds (BB8: a thin pool
+    /// at its ceiling, a classic snapshot overflowed), and whether it has
+    /// stopped rustic-bko (`HALT` set before the backup).
+    faults: Option<snap::lvm::Faults>,
+    halt: bool,
 }
+
+static HALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Host for Test {
     fn paths(&self) -> &Paths {
@@ -196,6 +206,15 @@ impl Host for Test {
             write(&p, &b);
         }
         Vec::new()
+    }
+
+    fn watch_flag(&self) -> Option<&'static std::sync::atomic::AtomicBool> {
+        HALT.store(self.halt, std::sync::atomic::Ordering::SeqCst);
+        Some(&HALT)
+    }
+
+    fn snapshot_faults(&mut self) -> snap::lvm::Faults {
+        self.faults.take().unwrap_or_default()
     }
 
     fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {
@@ -415,6 +434,8 @@ fn whole_runs() {
         swap_header: None,
         layout_again: None,
         busy_at: None,
+        faults: None,
+        halt: false,
         busy_calls: 0,
         after_read: Vec::new(),
     };
@@ -565,6 +586,100 @@ fn whole_runs() {
     let last = r.snapshots().unwrap().pop().unwrap();
     assert!(last.has_tag("inconsistent:packages"), "{:?}", last.tags);
     // Unchanged again: checked.
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+
+    // LVM (BB8): a thin pool reached the ceiling during the backup and
+    // the watch stopped rustic-bko (F13): nothing saved, exit 1, the LV
+    // held live in state's lvm-live until setup.
+    let n = r.snapshots().unwrap().len();
+    let ceiling = snap::lvm::Faults {
+        ceiling: vec![snap::lvm::Ceiling {
+            lv: "vg/srv".into(),
+            path: "/srv".into(),
+            pool: "vg/pool".into(),
+            why: "its data is 90.40% full".into(),
+        }],
+        ..Default::default()
+    };
+    t.faults = Some(ceiling.clone());
+    t.halt = true;
+    let (d, rep) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "thin_ceiling"), "{e:?}");
+    assert!(
+        e.text
+            .contains("the thin pool vg/pool of vg/srv (/srv: its data is 90.40% full)")
+            && e.text.contains("nothing saved")
+            && e.text.contains("until `bko-backup setup` is run again"),
+        "{e:?}"
+    );
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.contains("reached the ceiling (90%)")),
+        "{:?}",
+        rep.said
+    );
+    assert_eq!(r.snapshots().unwrap().len(), n, "nothing saved");
+    let held = bko_backup::state::load(&t.paths.state).unwrap().lvm_live;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(
+        (held[0].lv.as_str(), held[0].pool.as_str()),
+        ("vg/srv", "vg/pool")
+    );
+    assert!(bko_backup::store::is_log_name(&held[0].run), "{held:?}");
+    // The next run, the pool's room no matter: still held, and passes.
+    t.halt = false;
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    assert_eq!(
+        bko_backup::state::load(&t.paths.state).unwrap().lvm_live,
+        held
+    );
+    // The ceiling reached once rustic-bko was done: saved and checked,
+    // the LV held all the same.
+    t.faults = Some(ceiling);
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    bko_backup::state::write_lvm_live(&t.paths.state, &[]).unwrap();
+    // A classic snapshot overflowed, the watch stopped rustic-bko (F6):
+    // nothing saved, exit 1, named.
+    let n = r.snapshots().unwrap().len();
+    let overflow = snap::lvm::Faults {
+        overflowed: vec!["LVM snapshot vg/bko-backup-20261221-101500.0 of vg/root (/)".into()],
+        ..Default::default()
+    };
+    t.faults = Some(overflow.clone());
+    t.halt = true;
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!(
+        (e.exit, e.code),
+        (Exit::Failed, "snapshot_overflow"),
+        "{e:?}"
+    );
+    assert!(
+        e.text
+            .contains("vg/bko-backup-20261221-101500.0 of vg/root (/) overflowed")
+            && e.text.contains("nothing saved"),
+        "{e:?}"
+    );
+    assert_eq!(r.snapshots().unwrap().len(), n);
+    t.halt = false;
+    // Overflowed after the backup was saved (found before the removal):
+    // tagged inconsistent:overflow, unchecked, exit 1.
+    t.faults = Some(overflow);
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "inconsistent"), "{e:?}");
+    assert!(e.text.contains("overflowed during the backup"), "{e:?}");
+    let last = r.snapshots().unwrap().pop().unwrap();
+    assert!(
+        last.has_tag("inconsistent:overflow") && last.has_tag("bko-unchecked"),
+        "{:?}",
+        last.tags
+    );
     let (d, rep) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
 

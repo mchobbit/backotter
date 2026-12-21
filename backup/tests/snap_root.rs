@@ -238,6 +238,7 @@ mod linux {
             .into(),
             swap_files: Vec::new(),
             zfs: snap::zfs::Facts::default(),
+            lvm: snap::lvm::Facts::default(),
         };
         let sp = snap::plan(&layout, &plan, &facts, &Room::default());
         check(

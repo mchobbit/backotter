@@ -13,7 +13,9 @@
 //!   that repository alone;
 //! - `sticks.json`: each stick written (`stick_id`, `written`, `sequence`);
 //! - `setup-made`: only between a setup that made a repository and stopped
-//!   and the next setup (`SETUP_MADE`).
+//!   and the next setup (`SETUP_MADE`);
+//! - `lvm-live`: the thin LVs a run stopped at their pool's ceiling, read
+//!   live by every run until setup (which removes it) (`LVM_LIVE`).
 //!
 //! These are the tool's own files: the directory and each file must be
 //! the tool's user's and closed to everyone else (0700, 0600); every write
@@ -52,6 +54,29 @@ pub const SETUP_MADE: &str = "setup-made";
 
 pub const STICKS_FORMAT: &str = "bko-backup-sticks";
 
+/// Written by a run whose watch stopped its backup at a thin pool's
+/// ceiling (`room.thin_stop_pct`, F13): `{"format", "schema", "lvs":
+/// [{"lv": "VG/LV", "path", "pool": "VG/POOL", "run", "why"}]}`.  Every
+/// run reads those LVs live; setup removes the file (setup again is the
+/// user's word that the pool has room).
+pub const LVM_LIVE: &str = "lvm-live";
+pub const LVM_LIVE_FORMAT: &str = "bko-backup-lvm-live";
+
+/// One thin LV read live until setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLv {
+    /// `VG/LV`.
+    pub lv: String,
+    /// Its path in the tree.
+    pub path: String,
+    /// `VG/POOL`.
+    pub pool: String,
+    /// The stamp of the run that stopped (its log folder's name).
+    pub run: String,
+    /// What the watch found (`its data is 90.12% full`).
+    pub why: String,
+}
+
 /// The largest config.json read; the other files are far smaller.
 const CONFIG_MAX: u64 = 1 << 20;
 const SMALL_MAX: u64 = 64 << 10;
@@ -78,6 +103,8 @@ pub struct State {
     pub sticks: Vec<StickWrite>,
     /// Whether `rest-url` (a REST login) is there.
     pub rest_login: bool,
+    /// `lvm-live`'s LVs.
+    pub lvm_live: Vec<HeldLv>,
 }
 
 impl State {
@@ -169,6 +196,15 @@ pub fn load(dir: &Path) -> Result<State, Stop> {
             parse_sticks(&t).map_err(|e| bad(format!("{}: {e}", dir.join(STICKS).display())))?
         }
     };
+    let lvm_live = match read_own(dir, LVM_LIVE, SMALL_MAX).map_err(bad)? {
+        None => Vec::new(),
+        Some(t) => parse_lvm_live(&t).map_err(|e| {
+            bad(format!(
+                "{}: {e} (setup again removes it)",
+                dir.join(LVM_LIVE).display()
+            ))
+        })?,
+    };
     Ok(State {
         dir: dir.to_path_buf(),
         install_id,
@@ -177,6 +213,7 @@ pub fn load(dir: &Path) -> Result<State, Stop> {
         layouts_since,
         sticks,
         rest_login,
+        lvm_live,
     })
 }
 
@@ -276,6 +313,77 @@ fn parse_sticks(text: &str) -> Result<Vec<StickWrite>, String> {
         });
     }
     Ok(out)
+}
+
+/// `lvm-live`'s TEXT.
+///
+/// # Errors
+///
+/// It isn't such a file.
+pub fn parse_lvm_live(text: &str) -> Result<Vec<HeldLv>, String> {
+    let v = bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e}"))?;
+    if v.get_str("format") != Some(LVM_LIVE_FORMAT) || v.get_u64("schema") != Some(1) {
+        return Err(format!("not a {LVM_LIVE_FORMAT} schema 1 file"));
+    }
+    let Some(list) = v.get_arr("lvs") else {
+        return Err("no lvs list".into());
+    };
+    let mut out: Vec<HeldLv> = Vec::new();
+    for (i, l) in list.iter().enumerate() {
+        let f = |k: &str| l.get_str(k).map(str::to_string);
+        let (Some(lv), Some(path), Some(pool), Some(run), Some(why)) =
+            (f("lv"), f("path"), f("pool"), f("run"), f("why"))
+        else {
+            return Err(format!("lvs[{i}]: lv, path, pool, run and why"));
+        };
+        let vg_lv = |s: &str| {
+            s.split_once('/')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+        };
+        if !vg_lv(&lv) || !vg_lv(&pool) || !crate::store::is_log_name(&run) {
+            return Err(format!("lvs[{i}]: lv and pool VG/NAME, run a run's stamp"));
+        }
+        if out.iter().any(|o| o.lv == lv) {
+            return Err(format!("lvs[{i}]: {lv} twice"));
+        }
+        out.push(HeldLv {
+            lv,
+            path,
+            pool,
+            run,
+            why,
+        });
+    }
+    Ok(out)
+}
+
+/// `lvm-live` with LVS (none: removed).
+///
+/// # Errors
+///
+/// As `write_file`, `remove_file`.
+pub fn write_lvm_live(dir: &Path, lvs: &[HeldLv]) -> Result<(), String> {
+    if lvs.is_empty() {
+        return remove_file(dir, LVM_LIVE);
+    }
+    let list: Vec<Value> = lvs
+        .iter()
+        .map(|l| {
+            Obj::new()
+                .set("lv", l.lv.as_str())
+                .set("path", l.path.as_str())
+                .set("pool", l.pool.as_str())
+                .set("run", l.run.as_str())
+                .set("why", l.why.as_str())
+                .build()
+        })
+        .collect();
+    let v = Obj::new()
+        .set("format", LVM_LIVE_FORMAT)
+        .set("schema", 1u64)
+        .set("lvs", list)
+        .build();
+    write_file(dir, LVM_LIVE, v.pretty().as_bytes())
 }
 
 // ---- the directory and its files ------------------------------------------
@@ -643,6 +751,41 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn lvm_live() {
+        let t = bko_holt::testutil::TempDir::new("bkob-state-lvm");
+        let d = set_up(&t);
+        assert!(load(&d).unwrap().lvm_live.is_empty());
+        let held = HeldLv {
+            lv: "vg/srv".into(),
+            path: "/srv".into(),
+            pool: "vg/pool".into(),
+            run: "20261221-101500".into(),
+            why: "its data is 90.12% full".into(),
+        };
+        write_lvm_live(&d, std::slice::from_ref(&held)).unwrap();
+        assert_eq!(mode(&d.join(LVM_LIVE)), 0o600);
+        assert_eq!(load(&d).unwrap().lvm_live, std::slice::from_ref(&held));
+        // Damaged: the run stops, naming it and setup.
+        write_file(&d, LVM_LIVE, b"{}").unwrap();
+        let e = load(&d).unwrap_err();
+        assert!(
+            e.text.contains("lvm-live") && e.text.contains("setup again"),
+            "{}",
+            e.text
+        );
+        for bad in [
+            r#"{"format":"bko-backup-lvm-live","schema":1,"lvs":[{"lv":"srv","path":"/srv","pool":"vg/pool","run":"20261221-101500","why":"w"}]}"#,
+            r#"{"format":"bko-backup-lvm-live","schema":1,"lvs":[{"lv":"vg/srv","path":"/srv","pool":"vg/pool","run":"yesterday","why":"w"}]}"#,
+            r#"{"format":"bko-backup-lvm-live","schema":1,"lvs":[{"lv":"vg/srv","path":"/srv","pool":"vg/pool","run":"20261221-101500","why":"w"},{"lv":"vg/srv","path":"/srv","pool":"vg/pool","run":"20261221-101500","why":"w"}]}"#,
+        ] {
+            assert!(parse_lvm_live(bad).is_err(), "{bad}");
+        }
+        write_lvm_live(&d, &[]).unwrap();
+        assert!(!d.join(LVM_LIVE).exists());
+        assert!(load(&d).unwrap().lvm_live.is_empty());
     }
 
     #[test]

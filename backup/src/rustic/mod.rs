@@ -193,6 +193,11 @@ impl Failed {
             Some(End::Exit(130) | End::Signal(2 | 15) | End::Stopped)
         )
     }
+
+    /// Whether the run's watch of its snapshots stopped rustic-bko.
+    pub fn halted(&self) -> bool {
+        self.end == Some(End::Halted)
+    }
 }
 
 /// A backup that saved its snapshot.
@@ -267,6 +272,7 @@ pub struct Rustic {
     redactor: Redactor,
     log: Option<std::fs::File>,
     stop: Option<&'static AtomicBool>,
+    halt: Option<&'static AtomicBool>,
 }
 
 impl std::fmt::Debug for Rustic {
@@ -322,6 +328,7 @@ impl Rustic {
             redactor: red,
             log: None,
             stop: None,
+            halt: None,
         })
     }
 
@@ -338,6 +345,13 @@ impl Rustic {
     /// call then fails `interrupted`.
     pub fn stop_on(&mut self, flag: &'static AtomicBool) {
         self.stop = Some(flag);
+    }
+
+    /// Every call from now on is stopped as by `stop_on`, or not started,
+    /// once FLAG is set (the run's watch of its LVM snapshots, during the
+    /// backup alone; None: no longer).  The call then fails `halted`.
+    pub fn halt_on(&mut self, flag: Option<&'static AtomicBool>) {
+        self.halt = flag;
     }
 
     pub fn repo(&self) -> &Repo {
@@ -414,6 +428,7 @@ impl Rustic {
                 timeout,
                 redactor: &self.redactor,
                 stop: self.stop,
+                halt: self.halt,
                 log: self.log.as_ref(),
             },
             each,

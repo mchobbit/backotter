@@ -989,7 +989,9 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
     assert!(p.is_empty(), "{p:?}");
     assert_eq!(keys, [("cryptdata".to_string(), "passphrase", false)]);
     assert_eq!(asm.matches("luksAddKey --key-file=").count(), 1, "{asm}");
-    assert!(asm.contains("--type=luks2") && asm.contains("--pbkdf=argon2id"), "{asm}");
+    // GRUB reads /boot through it, and neither keyslot is PBKDF2: the new
+    // passphrase's is PBKDF2 still, which GRUB opens (crypto-3), and a note.
+    assert!(asm.contains("--type=luks2") && asm.contains("--pbkdf=pbkdf2") && !asm.contains("argon2"), "{asm}");
     assert!(bt.contains("# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside the new passphrase"), "{bt}");
     // Another container's cryptdevice=: not this one's key file.
     let other = dump(true, "none", pear_conf, "UUID=0ddc0ffe-0000-4000-8000-000000000001:other", true);

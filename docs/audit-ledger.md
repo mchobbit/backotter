@@ -2,16 +2,16 @@
 
 The 2026-12-14 restore-fidelity audit left audit tests that fail because the finding they test is not fixed. Each is marked `#[ignore = "FINDING-ID: reason"]`, so a new failure in the suite stands out. They are listed, not hidden: `cargo test -- --ignored` runs them (all still fail), and `cargo test -- --ignored --list` names them. When a finding is fixed, remove its `#[ignore]` and its row here. Finding ids refer to the audit's lists (`open-findings-A.md`, `open-findings-B.md`, `FIXES.md`, kept with the audit notes), cluster ids B1 to B28 and list A item numbers (A10, A18) likewise.
 
-Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
+Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC; crypto-3's rest, kept as it is); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 64 ignored tests. By status: held 3, needs-BSD 15, needs-owner 3, open 35; the other 8 ignored tests are not audit findings. Seven rows are fixed on main and no longer ignored.
+Totals: 64 ignored tests. By status: held 4, needs-BSD 15, needs-owner 2, open 35; the other 8 ignored tests are not audit findings. Seven rows are fixed on main and no longer ignored.
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
 | immutable-2 | `scenarios::vanilla_future_root_mounted_elsewhere` | data-loss | B3 | open | approval; Vanilla guest |
 | niche-1 | `scenarios::tinyhat::audit_niche1_fourth_partition_is_not_made_again_empty` | data-loss | B3 | open | approval; Tiny Hat guest |
 | cmds2-2 | `load::commands::tests::an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one` | unbootable | B12 | open | approval; OVMF VM with custom keys |
-| crypto-3 | `load::commands::tests::a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use` | unbootable | B9 | needs-owner | owner policy on A29 (PBKDF2 vs argon2id); approval; VM with a typed passphrase |
+| crypto-3 (rest) | `load::commands::tests::a_typed_passphrase_doesnt_take_a_cheap_first_keyslots_cost` | fidelity | B9 | held | the GRUB half is fixed; the owner kept the first untokened keyslot's cost for containers GRUB doesn't read (rank 10, 2026-12-21) |
 | cmds-4 | `realtools::load_recreates_a_hybrid_mbr` | unbootable | B5 | fixed on main | a170f8a5, review fixes 4c60ce2a; passes, no longer ignored; fsmeta/judge comparison 2026-12-19 (Notes); the B5 BIOS-PC run must still prove it (Notes) |
 | fit-1 | `realtools::partition_stage_keeps_a_hybrid_mbr` | unbootable | B5 | fixed on main | a170f8a5, review fixes 4c60ce2a (`--fit-largest`); passes, no longer ignored; the B5 BIOS-PC run must still prove it (Notes) |
 | niche-2 | `scenarios::puppy::audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code` | unbootable | B5 | held | waits with B5 for a BIOS PC; no Puppy guest |

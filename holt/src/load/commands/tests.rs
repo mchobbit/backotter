@@ -14420,70 +14420,106 @@ fn a_passphrase_keyslot_beside_a_crypttab_key_file_is_not_dropped_silently() {
     );
 }
 
-/// crypto-3: the keyslot a new passphrase gets.  GRUB reading / through the
-/// container needs a PBKDF2 one (the source's GRUB opened it by its second,
-/// argon2id first); and a cheap PBKDF2 key-file slot listed first mustn't
-/// set a typed passphrase's cost.
-#[test]
-#[ignore = "crypto-3: GRUB-opened LUKS2 gets a keyslot GRUB cannot open"]
-fn a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use() {
-    const PBKDF2: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000}"#;
-    let layout = |slots: &str, key: Option<&str>, grub: bool| {
-        let t = swapped(
-            &sample::luks_keyfile(),
-            r#""label": null, "version": "2"}, "x""#,
-            &format!(r#""label": null, "version": "2", "keyslots": [{slots}], "tokens": []}}, "x""#),
-        );
-        // / holds /boot: no file system of its own for it.
-        let t = swapped(
-            &t,
-            r#",
+/// A LUKS2 root (holding /boot) with keyslots SLOTS, crypttab's key file
+/// KEY (or none: a typed passphrase), GRUB_ENABLE_CRYPTODISK=y when GRUB.
+fn grub_luks_layout(slots: &str, key: Option<&str>, grub: bool) -> String {
+    let t = swapped(
+        &sample::luks_keyfile(),
+        r#""label": null, "version": "2"}, "x""#,
+        &format!(r#""label": null, "version": "2", "keyslots": [{slots}], "tokens": []}}, "x""#),
+    );
+    // / holds /boot: no file system of its own for it.
+    let t = swapped(
+        &t,
+        r#",
       {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
-            "",
-        );
-        let t = swapped(
+        "",
+    );
+    let t = swapped(
+        &t,
+        r#""mounts": []"#,
+        r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
+    );
+    let t = match key {
+        Some(_) => t,
+        None => swapped(&t, r#""key_file": "/etc/keys/root.key""#, r#""key_file": null"#),
+    };
+    if grub {
+        swapped(
             &t,
-            r#""mounts": []"#,
-            r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
-        );
-        let t = match key {
-            Some(_) => t,
-            None => swapped(&t, r#""key_file": "/etc/keys/root.key""#, r#""key_file": null"#),
-        };
-        if grub {
-            swapped(
-                &t,
-                r#""grub": {"debconf""#,
-                r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
-            )
-        } else {
-            t
-        }
-    };
-    let passphrase = |b: &Built| {
-        let c = typed_keyslots(b, "/dev/vdb3");
-        assert_eq!(c.len(), 1, "{}", every_command(b));
-        c[0].shell()
-    };
+            r#""grub": {"debconf""#,
+            r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
+        )
+    } else {
+        t
+    }
+}
+
+const PBKDF2_SLOT1: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000}"#;
+
+/// The one command that sets a typed passphrase on the test root's
+/// container (`typed_keyslots`).
+fn root_passphrase(b: &Built) -> String {
+    let c = typed_keyslots(b, "/dev/vdb3");
+    assert_eq!(c.len(), 1, "{}", every_command(b));
+    c[0].shell()
+}
+
+/// crypto-3: GRUB reading /boot through the container needs a PBKDF2
+/// keyslot for the new passphrase (the source's GRUB opened it by its
+/// second, argon2id first): the cost of the strongest untokened PBKDF2 one
+/// (the user's decision, 2026-12-21); with none, PBKDF2 benchmarked, and a
+/// note.  Without GRUB, the first untokened keyslot's, as before (A29).
+#[test]
+fn a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use() {
     let mut wrong = Vec::new();
-    let grub_slots = format!("{ARGON2_SLOT0}, {PBKDF2}");
+    let weak = PBKDF2_SLOT1
+        .replace(r#""id": "1""#, r#""id": "2""#)
+        .replace("2000000", "500000");
+    let grub_slots = format!("{ARGON2_SLOT0}, {weak}, {PBKDF2_SLOT1}");
     for (what, key) in [("key file", Some("/etc/keys/root.key")), ("typed", None)] {
-        let b = built_from(&layout(&grub_slots, key, true), &[]);
-        let c = passphrase(&b);
-        if !c.contains("--pbkdf=pbkdf2") && b.problems.is_empty() {
+        let b = built_from(&grub_luks_layout(&grub_slots, key, true), &[]);
+        let c = root_passphrase(&b);
+        let strongest = ["--pbkdf=pbkdf2 ", "--pbkdf-force-iterations=2000000 ", "--hash=sha256 "];
+        if !strongest.iter().all(|x| c.contains(x)) && b.problems.is_empty() {
             wrong.push(format!("GRUB's passphrase ({what}), no problem: {c}"));
         }
     }
-    let cheap = PBKDF2
+    // No PBKDF2 keyslot: PBKDF2 still, benchmarked, and a note.
+    let b = built_from(&grub_luks_layout(ARGON2_SLOT0, None, true), &[]);
+    let c = root_passphrase(&b);
+    if !c.contains("--pbkdf=pbkdf2 ") || c.contains("--pbkdf-force-iterations") || c.contains("argon2") {
+        wrong.push(format!("GRUB's passphrase, no PBKDF2 keyslot: {c}"));
+    }
+    if !b.notes.iter().any(|n| n.contains("no PBKDF2 keyslot")) {
+        wrong.push(format!("no note: {:?}", b.notes));
+    }
+    // GRUB not reading it: the first untokened keyslot's, as before.
+    let b = built_from(&grub_luks_layout(&grub_slots, None, false), &[]);
+    let c = root_passphrase(&b);
+    if !c.contains("--pbkdf=argon2id ") {
+        wrong.push(format!("not GRUB's: {c}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// crypto-3's other half (rank 10, A29 concern 3): a cheap PBKDF2 key-file
+/// keyslot listed first sets a typed passphrase's cost when GRUB doesn't
+/// read the container.  The user kept the first untokened keyslot's cost
+/// for those (2026-12-21).
+#[test]
+#[ignore = "crypto-3 rank 10 narrowing not taken: the user kept the first untokened keyslot for containers GRUB doesn't read"]
+fn a_typed_passphrase_doesnt_take_a_cheap_first_keyslots_cost() {
+    let cheap = PBKDF2_SLOT1
         .replace(r#""id": "1""#, r#""id": "0""#)
         .replace("2000000", "1000");
     let slow = ARGON2_SLOT0.replace(r#""id": "0""#, r#""id": "1""#);
-    let b = built_from(&layout(&format!("{cheap}, {slow}"), None, false), &[]);
-    let c = passphrase(&b);
-    if c.contains("--pbkdf-force-iterations=1000 ") {
-        wrong.push(format!("a typed passphrase at 1000 PBKDF2 iterations: {c}"));
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    let b = built_from(&grub_luks_layout(&format!("{cheap}, {slow}"), None, false), &[]);
+    let c = root_passphrase(&b);
+    assert!(
+        !c.contains("--pbkdf-force-iterations=1000 "),
+        "a typed passphrase at 1000 PBKDF2 iterations: {c}"
+    );
 }
 
 /// crypto-5: crypttab's `key-slot=` has cryptsetup try that slot alone, so

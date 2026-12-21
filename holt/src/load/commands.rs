@@ -4300,8 +4300,23 @@ impl Builder<'_> {
             // A keyslot the dump found a key file opening
             // (`content.key_files`) isn't the passphrase's: left out of
             // the choice while another is left (load/lukskeys.rs).
-            let ks = luks_passphrase_keyslot(&self.passphrase_cost_view(&name, &c));
-            if ks.is_null()
+            // When GRUB reads /boot through it, GRUB's cryptomount asks for
+            // the passphrase first, and GRUB 2.12 opens PBKDF2 keyslots
+            // only: the keyslot takes the cost of the source's strongest
+            // PBKDF2 one (crypto-3, the user's decision, 2026-12-21), which
+            // its GRUB opened, though an argon2id keyslot comes first.
+            // With none, PBKDF2 still, benchmarked here, and a note says so.
+            let view = self.passphrase_cost_view(&name, &c);
+            let grub = self.grub_reads_boot_through(&name);
+            let ks = if grub {
+                luks_grub_passphrase_keyslot(&view)
+            } else {
+                luks_passphrase_keyslot(&view)
+            };
+            if grub && ks.is_null() {
+                a.push("--pbkdf=pbkdf2".into());
+                self.coded_note(Note::new(NoteCode::LuksPbkdf, format!("LUKS2 on {dev}: GRUB reads /boot through it (GRUB_ENABLE_CRYPTODISK=y), and the source has no PBKDF2 keyslot no token names to take the cost of: the new passphrase's keyslot gets PBKDF2, which GRUB opens, with cryptsetup's iterations benchmarked here (GRUB may take longer to open it than the source's did)")).with("dev", dev.as_str()));
+            } else if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
                     .is_some_and(|k| !k.is_empty())
@@ -14690,6 +14705,21 @@ pub(crate) fn luks_passphrase_keyslot(c: &Value) -> Value {
         .find(|k| named_by(k).is_empty())
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// The keyslot a new passphrase that GRUB asks for copies the cost of
+/// (crypto-3): of the LUKS2 content C's luks2 keyslots no token names, the
+/// PBKDF2 one with the most iterations (the first of those on a tie).
+/// GRUB 2.12's cryptomount opens no argon2 keyslot.  Null when there is
+/// none.
+pub(crate) fn luks_grub_passphrase_keyslot(c: &Value) -> Value {
+    luks_untokened_keyslots(c)
+        .into_iter()
+        .filter(|k| s(k, "type").is_none_or(|t| t == "luks2"))
+        .filter(|k| s(k, "kdf").as_deref() == Some("pbkdf2"))
+        .enumerate()
+        .max_by_key(|(i, k)| (num(k, "kdf_iterations").unwrap_or(0), std::cmp::Reverse(*i)))
+        .map_or(Value::Null, |(_, k)| k)
 }
 
 /// The LUKS2 content C's keyslots that no token names, in the dump's order.

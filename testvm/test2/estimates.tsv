@@ -109,6 +109,7 @@ holt	holt:pop24	9.17	550	0.00	20.66	ht_rows.json r3all chopin PASS; r3all_files.
 holt	holt:redox	2.50	150	0.00	0.43	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 0.34 GiB
 holt	holt:rocky10	4.23	254	0.00	3.57	ht_rows.json r3all chopin PASS; r3all_files.tsv left 2.81 GiB
 holt	holt:rocky10-lvm	3.53	212	0.00	3.18	ht_rows.json r3all chopin PASS; r3all_files.tsv left 2.51 GiB
+holt	holt:rocky10-thinlvm	3.53	212	0.00	-	as holt:rocky10-lvm (the same install with / on a thin LV), until its first run (est.)
 holt	holt:sculpt2610	2.92	175	0.00	0.18	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 0.15 GiB
 holt	holt:tumbleweed	3.23	194	0.00	4.72	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 3.73 GiB
 holt	holt:ubuntu24	3.82	229	0.00	5.69	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 4.49 GiB
@@ -296,6 +297,7 @@ guest	guest:redox	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for chec
 guest	guest:rocky10	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:rocky10-lvm	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:rocky10-raid5	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
+guest	guest:rocky10-thinlvm	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:qubes43	4.50	270	0.00	-	qubes.md Q1: the check boot ~3 min on Cage (2026-11-14) + ~1.5 for dom0's login, shutdown and --check (no GuestTest2 run yet, est.)
 guest	guest:sculpt2610	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:solus49	2.00	120	0.00	-	solus.md S1: vm-update --try 51 s on chopin (0.85, nothing to upgrade) + 0.5 for checks + ~0.65 toward a new guest's smoke backup, until measured (est.)

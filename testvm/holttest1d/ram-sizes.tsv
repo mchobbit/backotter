@@ -69,6 +69,7 @@ pop24	-	chopin	17497141248	20	4	chopin:/bkoscratch/holttest1d/r3all/pop24 du -s 
 redox	-	cinqcent	355819520	2	4	cinqcent:/bkoscratch/holttest1d/r3all/redox du -s -B1 (RESULT: PASS); D: left 0.33 + 1.0 rescuer + 0.18 raw copy (ht1-offline.sh host_mount), x1.1
 rocky10	-	chopin	3014549504	5	4	chopin:/bkoscratch/holttest1d/r3all/rocky10 du -s -B1 (RESULT: PASS); D: left 2.81 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 rocky10-lvm	-	chopin	2687938560	4	4	chopin:/bkoscratch/holttest1d/r3all/rocky10-lvm du -s -B1 (RESULT: PASS); D: left 2.50 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
+rocky10-thinlvm	-	chopin	-	4	4	est. (no run yet): as rocky10-lvm (left 2.50 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1), the same install with / on a thin LV; its first runs replace it with their peaks
 sculpt2610	-	cinqcent	146644992	2	4	cinqcent:/bkoscratch/holttest1d/r3all/sculpt2610 du -s -B1 (RESULT: PASS); D: left 0.14 + 1.0 rescuer + 0.09 raw copy (ht1-offline.sh host_mount), x1.1
 tumbleweed	-	cinqcent	3997097984	6	4	cinqcent:/bkoscratch/holttest1d/r3all/tumbleweed du -s -B1 (RESULT: PASS); D: left 3.72 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1
 ubuntu24	-	cinqcent	4810940416	7	4	cinqcent:/bkoscratch/holttest1d/r3all/ubuntu24 du -s -B1 (RESULT: PASS); D: left 4.48 GiB + 1.0 GiB rescuer/snapshot allowance, x1.1

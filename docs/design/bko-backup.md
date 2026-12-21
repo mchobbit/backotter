@@ -111,10 +111,10 @@ by name, rather than make a backup that would restore wrong.
   into that password.  No setup side exists.
 - Keyboard: the dump's `keyboard.canonical` is in XKB names, from XKB or
   from the console map through kbd-model-map's rows (keyboard.rs).
-  bko-rescue's keyboard offer reads only `keyboard.canonical`
-  (rescue/src/app/keyboard.rs); nothing reads `at_setup` yet
-  (rescue-tui.md, holt-json.md), though rescue-screens.md says the offer
-  takes it first.
+  bko-rescue's keyboard offer read only `keyboard.canonical`
+  (rescue/src/app/keyboard.rs); nothing read `at_setup` (rescue-tui.md,
+  holt-json.md), though rescue-screens.md says the offer takes it first.
+  BB7b made it so (below).
 - rustic_core: `check --read-data-subset n/m` keeps only packs whose id
   mod m is n (check.rs `id_matches_n_m`), applied after the snapshot's own
   packs are chosen.  `forget`'s keep-daily/weekly/monthly slots are taken

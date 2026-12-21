@@ -1748,8 +1748,10 @@ holt_schema.py over the scenarios.  No holt change.
   says the backup doesn't say.  The keyboard at start-up reads each
   passphrase's entries in `prompts` (holt-json.md's open question 34),
   else `boot_prompt.xkb`, the prompt's layout in XKB's names, first.
-  `at_setup` isn't read: it is null until the backup tool's set-up hook
-  (rescue-screens.md's open question 12).  Linux
+  The password's offer, its keyboard line and the Keyboard screen's
+  "the machine's own" rows take `keyboard.at_setup` first (the layout
+  `bko-backup setup` recorded the password was typed on, XKB names;
+  bko-backup.md, BB7b), then `canonical`; `"ssh"` or null names none.  Linux
   changes the layout with `ckbcomp | loadkeys` (by a file in the
   session's directory); the other platforms' mapping table is open
   question 11 (`keyboard::NATIVE`, empty), so there, as on Haiku, the

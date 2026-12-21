@@ -1553,6 +1553,102 @@ fn the_keyboard_offer_and_the_keyboard_screen() {
     assert!(ui.flat("The backup password", 0).contains("lovelace's backup names German (de, nodeadkeys): set it by hand"));
 }
 
+/// lovelace's backup with `keyboard` as `json` (BB7b: `at_setup` is the
+/// layout `bko-backup setup` recorded the password was typed on).
+fn keyboard_stick(json: &str) -> String {
+    stick_with(r#""keyboard":null"#, &format!(r#""keyboard":{json}"#))
+}
+
+/// Where `row` starts on the Keyboard screen's text.
+fn row_at(kb: &str, row: &str) -> usize {
+    kb.find(row).unwrap_or_else(|| panic!("no row {row:?}:\n{kb}"))
+}
+
+#[test]
+fn the_offer_takes_setups_keyboard_first_then_the_machines() {
+    // Setup's French first, though the machine's own and its desktop are
+    // German: the password was typed on French.
+    let stick = keyboard_stick(
+        r#"{"at_setup":{"layout":"fr","variant":null},"canonical":{"layout":"de","variant":"nodeadkeys","from":"xkb"},"desktop":[{"source":"kxkbrc","layouts":[{"layout":"de","variant":"nodeadkeys"},{"layout":"us","variant":null}]}]}"#,
+    );
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let offer = ui.flat("Keyboard for the password", 0);
+    assert!(offer.contains("lovelace used a French (AZERTY) keyboard (fr) when it was backed up.") && offer.contains("< Switch to French (AZERTY) >"), "{offer}");
+    assert!(offer.contains("Its desktop also had German (de, nodeadkeys), English (US)."), "{offer}");
+    let pw = ui.flat("The backup password", 0);
+    assert!(pw.contains("Keyboard: French (AZERTY) (fr), from lovelace's backup."), "{pw}");
+    // The Keyboard screen: set now (setup's), then the machine's own, then
+    // its desktop's, each lovelace's; then the rest.
+    let kb = ui.text("Keyboard layout", 0);
+    let fr = row_at(&kb, "(*) fr ");
+    let de = row_at(&kb, "( ) de nodeadkeys ");
+    let us = row_at(&kb, "( ) us ");
+    let gb = row_at(&kb, "( ) gb ");
+    assert!(fr < de && de < us && us < gb, "{kb}");
+    for row in ["(*) fr ", "( ) de nodeadkeys ", "( ) us "] {
+        assert!(kb[row_at(&kb, row)..].lines().next().unwrap().contains("lovelace's"), "{row}: {kb}");
+    }
+    assert_eq!(t.seen.borrow().layouts, ["-layout fr", "-layout gb"]);
+    ui.golden("Keyboard for the password", 0, "keyboard-offer-at-setup");
+    ui.golden("Keyboard layout", 0, "keyboard-at-setup");
+
+    // The other order: setup's German, the machine's own French.
+    let stick = keyboard_stick(r#"{"at_setup":{"layout":"de","variant":"nodeadkeys"},"canonical":{"layout":"fr","variant":null,"from":"xkb"}}"#);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let offer = ui.flat("Keyboard for the password", 0);
+    assert!(offer.contains("lovelace used a German keyboard (de, nodeadkeys) when it was backed up.") && offer.contains("< Switch to German >"), "{offer}");
+    assert!(!offer.contains("Its desktop also had"), "{offer}");
+    assert!(ui.flat("The backup password", 0).contains("Keyboard: German (de, nodeadkeys), from lovelace's backup."));
+    let kb = ui.text("Keyboard layout", 0);
+    let de = row_at(&kb, "(*) de nodeadkeys ");
+    let fr = row_at(&kb, "( ) fr ");
+    let us = row_at(&kb, "( ) us ");
+    assert!(de < fr && fr < us, "{kb}");
+    assert!(kb[fr..].lines().next().unwrap().contains("lovelace's"), "{kb}");
+    assert!(!kb[us..].lines().next().unwrap().contains("lovelace's"), "{kb}");
+    assert_eq!(t.seen.borrow().layouts, ["-layout de -variant nodeadkeys", "-layout gb"]);
+
+    // Where the stick can't change it, the line names setup's layout.
+    let stick = keyboard_stick(r#"{"at_setup":{"layout":"fr","variant":null},"canonical":{"layout":"de","variant":null,"from":"xkb"}}"#);
+    let bsd = Where { os: Os::FreeBsd, ssh: false, serial: false };
+    let mut t = t_with("stick-three", "lovelace", bsd, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(ui.flat("The backup password", 0).contains("lovelace's backup names French (AZERTY) (fr): set it by hand"));
+}
+
+#[test]
+fn no_setup_keyboard_offers_the_machines_own() {
+    // No `at_setup` (a backup bko-store or an older tool wrote), null, or
+    // "ssh" (typed on another computer's keyboard): the machine's German.
+    for at in ["", r#""at_setup":null,"#, r#""at_setup":"ssh","#, r#""at_setup":{"layout":"F R","variant":null},"#] {
+        let stick = keyboard_stick(&format!(r#"{{{at}"canonical":{{"layout":"de","variant":null,"from":"xkb"}},"desktop":[{{"source":"kxkbrc","layouts":[{{"layout":"fr","variant":null}}]}}]}}"#));
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+        let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit, "{at}");
+        ui.done();
+        let offer = ui.flat("Keyboard for the password", 0);
+        assert!(offer.contains("lovelace used a German keyboard (de) when it was backed up.") && offer.contains("< Switch to German >"), "{at}: {offer}");
+        assert!(offer.contains("Its desktop also had French (AZERTY) (fr)."), "{at}: {offer}");
+        assert!(ui.flat("The backup password", 0).contains("Keyboard: German (de), from lovelace's backup."), "{at}");
+        let kb = ui.text("Keyboard layout", 0);
+        assert!(row_at(&kb, "(*) de ") < row_at(&kb, "( ) fr "), "{at}: {kb}");
+        assert_eq!(t.seen.borrow().layouts[0], "-layout de", "{at}");
+    }
+    // Neither: no offer, and the line says the backup doesn't say.
+    let stick = keyboard_stick(r#"{"at_setup":"ssh","canonical":null}"#);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert_eq!(ui.titles(), ["Which machine is this?", "The backup password"]);
+}
+
 #[test]
 fn plain_mode_transcripts() {
     for (name, typed) in [

@@ -506,8 +506,14 @@ pub(crate) enum Kept<'a> {
     /// left as restored.  The keyslot crypttab's `key-slot=N` names, if
     /// any: then --key-file's key must open that keyslot, the only one the
     /// restored boot tries (the format stage, which saw no link, left it
-    /// free for the key file and put --key-file's key in another).
-    Given(&'a str, Option<u64>),
+    /// free for the key file and put --key-file's key in another).  Last,
+    /// the temporary key's file (`RUN_DIR/keys/NAME`; None when OPEN_AS
+    /// can't name one, so no format stage made one): once --key-file's
+    /// key is shown to open the container there, the temporary key's
+    /// keyslot is removed while the run has it
+    /// (`commands::given_temp_key_removal`), as the step's body does after
+    /// the key file's keyslot.
+    Given(&'a str, Option<u64>, Option<&'a str>),
 }
 
 /// The text of `or_fail`'s refusal for OPEN_AS's key file K on UNDER;
@@ -525,10 +531,10 @@ fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: boo
         Kept::TempOr(beside, _) => format!(
             "No keyslot was changed: {under} still opens with the temporary key while this run has it, else with {beside}."
         ),
-        Kept::Given(_, Some(n)) if linked => format!(
+        Kept::Given(_, Some(n), _) if linked => format!(
             "Nor does --key-file's key open keyslot {n} of {under}, the only keyslot the restored boot tries (crypttab's key-slot={n}): the format stage left it free for {k} and made {under} with another key in another keyslot, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
         ),
-        Kept::Given(_, None) if linked => format!(
+        Kept::Given(_, None, _) if linked => format!(
             "Nor does --key-file's key open {under}: the format stage made it with another key, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
         ),
         Kept::Given(..) => format!(
@@ -541,7 +547,7 @@ fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: boo
     // starting again from there can't help, so the key goes in N by hand,
     // with a key that opens UNDER now (OLD).
     let pin = match kept {
-        Kept::Temp(p) | Kept::TempOr(_, p) | Kept::Given(_, p) => p,
+        Kept::Temp(p) | Kept::TempOr(_, p) | Kept::Given(_, p, _) => p,
     };
     let go_on = match pin {
         Some(n) if linked => {
@@ -557,9 +563,11 @@ fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: boo
             // The format stage's key is in the first other keyslot M
             // (luks's `format_slot`, `other_keyslots`; the plan-level test
             // `a_key_slot_refusal_names_the_format_stage_keyslot` ties the
-            // two).  A temporary key there stays: a boot stage with
-            // --key-file removes none.  It is removed by number (the run
-            // may have lost the key file) with FILE's key, which
+            // two).  That boot stage, with --key-file, removes a
+            // temporary key there once FILE's key is shown to open keyslot
+            // N, but only while the run still has the key's file
+            // (`Kept::Given`'s last field: a reboot clears it).  Else the
+            // key stays, and is removed by number with FILE's key, which
             // luksKillSlot asks for and the boot stage has just shown
             // opens keyslot N, so M is never the last keyslot that opens
             // UNDER.  A format stage's own --key-file in M stays, as it
@@ -570,7 +578,7 @@ fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: boo
             // stage had no --key-file.
             let m = crate::load::commands::other_keyslots(n).next().unwrap_or_default();
             let left = format!(
-                "; if the format stage had no --key-file, the temporary key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {under} {m})"
+                "; if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot {m} while this run still has the key, else (a reboot since) the key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {under} {m})"
             );
             format!(
                 "To go on, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again; else put a key you have in keyslot {n} (cryptsetup luksAddKey --key-slot={n} --key-file=OLD {under} FILE, OLD: {old}; starting again from the format stage leaves keyslot {n} free for {k} again) and run the boot stage again with --key-file {open_as}=FILE: it then adds no keyslot of {k}, which stays as restored, and the restored boot opens {under} with FILE's key in keyslot {n}{left}"
@@ -611,11 +619,14 @@ fn call_failed(open_as: &str) -> String {
 /// (`Kept::Given`), a key file refused with a link on its path instead
 /// gets no keyslot and a `warning:` (the step `warns`), once --key-file's
 /// key opens UNDER (`luks_key_test`; with crypttab's `key-slot=N`, opens
-/// keyslot N: `luks_key_test_slot`): nothing then is locked out, nor any
-/// keyslot changed.  `key-path` gives its reason on standard output there
-/// (`Why::Stdout`), which the script prints as a warning only on that
-/// path, so a refusal that fails the step is never labelled one.  Then
-/// BODY.
+/// keyslot N: `luks_key_test_slot`): nothing then is locked out, and no
+/// keyslot is changed but the temporary key's, which a format stage
+/// without --key-file made and which then goes, while the run has it
+/// (`commands::given_temp_key_removal`, after which --key-file's key
+/// must still open UNDER, keyslot N with a pin).  `key-path` gives its
+/// reason on standard output there (`Why::Stdout`), which the script
+/// prints as a warning only on that path, so a refusal that fails the
+/// step is never labelled one.  Then BODY.
 pub(crate) fn or_fail(
     t: &str,
     k: &str,
@@ -628,7 +639,7 @@ pub(crate) fn or_fail(
     use crate::load::shell_quote;
     let say = |linked| shell_quote(&refused_text(k, open_as, under, kept, linked));
     let failed = shell_quote(&call_failed(open_as));
-    let Kept::Given(given, pin) = kept else {
+    let Kept::Given(given, pin, tmp) = kept else {
         return format!(
             "k=$({}) || {{ s=$?; case $s in {REFUSED}) echo {} >&2; exit $s ;; {REFUSED_LINK}) echo {} >&2; exit {REFUSED_LINK} ;; *) echo {failed} \"$s\" >&2; exit $s ;; esac; }}; {body}",
             call(t, k, false, Why::Stderr),
@@ -659,9 +670,20 @@ pub(crate) fn or_fail(
         ),
         None => luks_key_test(given, &dev, "exit 0", "exit 2"),
     };
+    // Then the temporary key, if the format stage made one.
+    let drop_temp = tmp
+        .map(|x| {
+            let slot = pin.map(|n| format!(" --key-slot={n}")).unwrap_or_default();
+            let keep_test = format!("cryptsetup open --test-passphrase{slot} --key-file={given} {dev}");
+            format!(
+                "{}; ",
+                crate::load::commands::given_temp_key_removal(x, given, under, open_as, "--key-file's key", &keep_test, false, true)
+            )
+        })
+        .unwrap_or_default();
     let why = "printf '%s\\n' \"$k\" >&2";
     format!(
-        "k=$({}) || {{ s=$?; case $s in {REFUSED}) {why}; echo {} >&2; exit $s ;; {REFUSED_LINK}) ( {test} ); o=$?; case $o in 0) printf 'warning: %s\\n' \"$k\" >&2; echo {skipped} >&2; exit 0 ;; 2) {why}; echo {} >&2; exit {REFUSED_LINK} ;; *) {why}; exit $o ;; esac ;; *) echo {failed} \"$s\" >&2; exit $s ;; esac; }}; {body}",
+        "k=$({}) || {{ s=$?; case $s in {REFUSED}) {why}; echo {} >&2; exit $s ;; {REFUSED_LINK}) ( {test} ); o=$?; case $o in 0) printf 'warning: %s\\n' \"$k\" >&2; echo {skipped} >&2; {drop_temp}exit 0 ;; 2) {why}; echo {} >&2; exit {REFUSED_LINK} ;; *) {why}; exit $o ;; esac ;; *) echo {failed} \"$s\" >&2; exit $s ;; esac; }}; {body}",
         call(t, k, false, Why::Stdout),
         say(false),
         say(true),
@@ -682,9 +704,30 @@ pub(crate) fn or_warn(
     warning: &str,
     body: &str,
 ) -> String {
+    or_warn_else(t, k, open_as, expect, warning, body, "")
+}
+
+/// `or_warn`, with REFUSED run after the warning when K is refused (none
+/// when empty: `or_warn`'s script).  The --key-file key step's: the
+/// temporary key a format stage without --key-file left goes then, once
+/// --key-file's key opens the container (`commands::given_temp_key_removal`).
+pub(crate) fn or_warn_else(
+    t: &str,
+    k: &str,
+    open_as: &str,
+    expect: bool,
+    warning: &str,
+    body: &str,
+    refused: &str,
+) -> String {
     use crate::load::shell_quote;
+    let refused = if refused.is_empty() {
+        String::new()
+    } else {
+        format!(" {refused};")
+    };
     format!(
-        "if k=$({}); then {body}; else s=$?; case $s in {REFUSED}|{REFUSED_LINK}) ;; *) echo {} \"$s\" >&2; exit $s ;; esac; echo {} >&2; fi",
+        "if k=$({}); then {body}; else s=$?; case $s in {REFUSED}|{REFUSED_LINK}) ;; *) echo {} \"$s\" >&2; exit $s ;; esac; echo {} >&2;{refused} fi",
         call(t, k, expect, Why::Warn),
         shell_quote(&call_failed(open_as)),
         shell_quote(&format!("warning: {warning}"))
@@ -963,7 +1006,7 @@ mod tests {
         // label a warning only when the step goes on; the link's case
         // tests --key-file's key (keyslot N alone with crypttab's
         // key-slot=N).
-        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", None), "B");
+        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", None, None), "B");
         assert!(
             s.starts_with("k=$(\"${BKO_HOLT:-bko-holt}\" key-path /t /k --why-on-stdout) || {")
                 && s.contains("4) ( cryptsetup open --test-passphrase --key-file=/g /dev/vdb3 2>/dev/null;")
@@ -972,7 +1015,7 @@ mod tests {
                 && !s.contains("The temporary key is kept"),
             "{s}"
         );
-        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", Some(2)), "B");
+        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", Some(2), None), "B");
         assert!(
             s.contains("4) ( cryptsetup open --test-passphrase --key-file=/g /dev/vdb3 2>/dev/null; s=$?; case $s in 0) cryptsetup open --test-passphrase --key-slot=2 --key-file=/g /dev/vdb3 2>/dev/null;")
                 && s.contains("Nor does --key-file'\\''s key open keyslot 2 of /dev/vdb3")
@@ -980,19 +1023,20 @@ mod tests {
                 && s.contains("opens with --key-file'\\''s key in keyslot 2, as crypttab'\\''s key-slot=2 asks"),
             "{s}"
         );
-        // The temporary key's keyslot, which a boot stage with --key-file
-        // leaves: the format stage's, the first one key-slot= doesn't
-        // name; only with key-slot= (the by-hand keyslot), never without.
-        assert!(s.contains("the temporary key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)"), "{s}");
+        // The temporary key's keyslot: the format stage's, the first one
+        // key-slot= doesn't name, which a boot stage with --key-file
+        // removes while the run has the key, else it stays; only with
+        // key-slot= (the by-hand keyslot), never without.
+        assert!(s.contains("if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot 0 while this run still has the key, else (a reboot since) the key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)"), "{s}");
         // Only if the format stage had no --key-file, with each kind:
         // a boot stage without --key-file may follow one with it, whose
         // key keyslot 1 then holds, not a temporary key.
-        for kept in [Kept::Temp(Some(0)), Kept::TempOr("GRUB's", Some(0)), Kept::Given("/g", Some(0))] {
+        for kept in [Kept::Temp(Some(0)), Kept::TempOr("GRUB's", Some(0)), Kept::Given("/g", Some(0), None)] {
             let s = or_fail("/t", "/k", "root", "/dev/vdb3", kept, "B");
-            assert!(s.contains("; if the format stage had no --key-file, the temporary key stays in keyslot 1: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 1)"), "{s}");
+            assert!(s.contains("; if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot 1 while this run still has the key, else (a reboot since) the key stays in keyslot 1: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 1)"), "{s}");
             assert_eq!(s.matches("luksKillSlot").count(), 1, "{s}");
         }
-        for kept in [Kept::Temp(None), Kept::TempOr("GRUB's", None), Kept::Given("/g", None)] {
+        for kept in [Kept::Temp(None), Kept::TempOr("GRUB's", None), Kept::Given("/g", None, None)] {
             let s = or_fail("/t", "/k", "root", "/dev/vdb3", kept, "B");
             assert!(!s.contains("luksKillSlot"), "{s}");
         }
@@ -1105,7 +1149,7 @@ mod tests {
         let (code, out, _) = sh(&f, &ok, "0");
         assert_eq!((code, out.as_str()), (Some(0), "body /t/root/k\n"));
         // --key-file.
-        let g = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", None), body);
+        let g = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", None, None), body);
         // No link: fails as a missing key file did, no key tested, the
         // refusal never labelled a warning.
         let (code, out, err) = sh(&g, &refuse, "0");
@@ -1162,7 +1206,7 @@ mod tests {
         // keyslot 1 being empty (exit 1, the format stage left it for the
         // key file) or holding another key (2), or it opening none, fails
         // the step, nothing changed; opening it, a warning.
-        let p = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", Some(1)), body);
+        let p = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Given("/g", Some(1), None), body);
         for opens in ["0:1", "0:2", "2"] {
             let (code, out, err) = sh(&p, &refuse_link, opens);
             assert_eq!(code, Some(4), "{err}");
@@ -1172,7 +1216,7 @@ mod tests {
                     && err.contains("cryptsetup open --test-passphrase --key-slot=1 --key-file=/g /dev/vdb3") == (opens != "2")
                     && err.contains("Nor does --key-file's key open keyslot 1 of /dev/vdb3")
                     && err.contains("luksAddKey --key-slot=1")
-                    && err.contains("if the format stage had no --key-file, the temporary key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)")
+                    && err.contains("if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot 0 while this run still has the key, else (a reboot since) the key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)")
                     && !err.contains("warning"),
                 "{opens}: {err}"
             );
@@ -1214,7 +1258,7 @@ mod tests {
                     && err.contains("put a key you have in keyslot 1 (cryptsetup luksAddKey --key-slot=1 --key-file=OLD /dev/vdb3 FILE, OLD: the temporary key")
                     && err.contains("starting again from the format stage leaves keyslot 1 free for /k again")
                     && err.contains("run the boot stage again with --key-file root=FILE")
-                    && err.ends_with("in keyslot 1; if the format stage had no --key-file, the temporary key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)\n")
+                    && err.ends_with("in keyslot 1; if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot 0 while this run still has the key, else (a reboot since) the key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)\n")
                     && !err.contains("start again from the format stage with")
                     && !err.contains("cryptsetup open"),
                 "{err}"

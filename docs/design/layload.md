@@ -1864,7 +1864,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   `warning:` once `--key-file`'s key is shown to open the container (with
   crypttab's `key-slot=N`, to open keyslot N, the only one the restored
   boot tries), as the plan's note for a link the dump found, else fails,
-  nothing changed.
+  nothing changed.  After a format stage without `--key-file` (the
+  container made with the temporary key), that `--key-file` step also
+  removes the temporary key's keyslot, once the key file's keyslot is in
+  place (or, for a link or a refused recorded key file, `--key-file`'s
+  key opens the container), while the run still has the key; that key
+  is tested again right before the removal (a failed luksAddKey ends the
+  step first) and must still open it after, else the step fails
+  (2026-12-21, crypttab-key-link.md).
   A recorded key file crypttab doesn't name warns and adds none, with
   `--key-file` or without (another keyslot opens it: `--key-file`'s, or
   the new passphrase asked for beside the temporary key).  The dump records where a crypttab key file behind a

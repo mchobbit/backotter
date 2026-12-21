@@ -1391,10 +1391,44 @@ What was decided where the text above left it open:
   a hook of its own).  None for a server in a container.  None for SQLite (said with the warning).  The hooks kept
   are shown at a terminal, each kept by default; the warnings a run would
   give are said.
-- Left out: a QEMU proof with a PostgreSQL guest (the BB9 row's guest
-  proof; the no-root whole run covers F9 and F17 with real hook
-  scripts); `status` showing `hooks-pending`; nothing in holt/ or the
+- Left out: `status` showing `hooks-pending`; nothing in holt/ or the
   forks was needed.
+- QEMU proof (2026-12-21, cinqcent and chopin; throwaway overlays;
+  static bko-backup 1ec0e116 and a bko-holt built from this branch in
+  the bundle, rustic-bko .10; hook scripts root's own in the guest).
+  debian12 (ext4, all read live), PostgreSQL 15 installed by
+  `apt-get -y` in the overlay only, a database of 60 000 rows: setup
+  by answers file without hooks said `postgresql@15-main.service`, the
+  run's warning and its example (`pg_dumpall --clean --if-exists -p
+  5432 -h /var/run/postgresql`), and added none; a run then said the
+  warning; setup again with the example as the answers file's hooks
+  (`TimeoutStopSec=100`): the run checked, no warning, the dump (0600
+  root) in `/var/backups/bko-backup` in the snapshot as on disk; that
+  snapshot restored by `bko-holt load` from its own layout and judged
+  against the source recorded offline (0 differences but the boot
+  stage's, boots, dumps agree); the restored disk's dump loaded into a
+  fresh cluster gave the source's rows, owner, comment and role (2
+  expected errors: `postgres` can't be dropped or made again).  Then
+  under `--snapshot`: F9 (pres a, b exiting 1, c: exit 1
+  `hook_failed`, calls a pre, b pre, b post, a post, nothing saved, no
+  snapshot step; also on fedora44, btrfs); a pre ignoring SIGTERM past
+  `timeout_s` 5 (SIGKILL at 15 s, its post ran); `on_fail: warn` (a pre
+  exiting 2, one timing out, both said, the run checked, the database
+  warning naming the hook whose pre failed; a failing post said, status
+  unchanged); SIGTERM during a pre (`interrupted`, the pre's group
+  stopped, both posts ran; fedora44 too); F17 (SIGTERM while a
+  lock-style pre's holder held the lock during the backup: `interrupted`,
+  its post released it; SIGKILL there: `hooks-pending` root 0600, the
+  holder alive; the next run ran the killed run's post first with that
+  run's stamp, then its own pre and post, `pending: true` in result.json);
+  SIGKILL during a pre ignoring SIGTERM (the next run killed the
+  recorded group, then ran the post; fedora44 too).  fedora44: a lock
+  hook's post ran right after the snapshots, the lock free when the
+  backup began.  Both guests: the call has no terminal, umask 022, the
+  hooks' `PATH`, `BKO_BACKUP_STAMP` the log folder's name, descriptors
+  0-2 only (bko-backup started with fd 7 open); its output in `run.log`.
+  After every run that ended: nothing mounted, no snapshot, no
+  `hooks-pending`, no hook process.
 
 *BB9's review (2026-12-21) changed:*
 - The call: a session of its own (`setsid`, not only a process group):

@@ -11,8 +11,10 @@
 //! systems refused in v1 and the sweep of a killed run's snapshots (BB5,
 //! tree/, special.rs, sweep.rs, tool.rs); the run sequence, `check` and
 //! `check --repair` (BB6, run/); `setup` and `status` (BB7, setup/,
-//! status.rs).  `stick` (BB10) exits 1 "not built yet", and setup and runs
-//! refuse what later steps build (hooks, a REST login) rather than pretend.
+//! status.rs); btrfs snapshots, the listings and layout comparisons
+//! around them and the capture table (BB8's first part, snap/).  `stick`
+//! (BB10) exits 1 "not built yet", and setup and runs refuse what later
+//! steps build (hooks, a REST login) rather than pretend.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -27,6 +29,7 @@ pub mod rootmeta;
 pub mod run;
 pub mod rustic;
 pub mod setup;
+pub mod snap;
 pub mod special;
 pub mod state;
 pub mod status;

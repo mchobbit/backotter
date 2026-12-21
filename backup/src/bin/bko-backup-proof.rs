@@ -283,7 +283,8 @@ mod linux {
                 path: e.path.clone(),
                 fstype: e.fstype.clone(),
                 how: match e.origin {
-                    Origin::Live { .. } => How::Live,
+                    Origin::Live { .. } | Origin::Nested(_) => How::Live,
+                    Origin::View(_) => How::Snapshot,
                     Origin::Hint(_) | Origin::Unmounted(_) => How::Quiescent,
                 },
             })

@@ -36,6 +36,7 @@ use bko_backup::setup::answers::Answers;
 use bko_backup::setup::ask::FromFile;
 use bko_backup::setup::schedule::Scheduler;
 use bko_backup::setup::{self, Done, SetupHost};
+use bko_backup::snap;
 use bko_backup::store::Machine;
 use bko_backup::tree::others::{Disk, Facts};
 use bko_backup::tree::{Plan, Setup};
@@ -204,6 +205,14 @@ impl Host for Test {
 
     fn release_tree(&mut self) -> Vec<String> {
         Vec::new()
+    }
+
+    // A run's step 6 and 10 listings of the ESP (read live), in the tree.
+    fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {
+        snap::listing::list(
+            &self.tree.join(from.trim_start_matches('/')),
+            snap::listing::LISTING_MAX,
+        )
     }
 }
 
@@ -382,6 +391,10 @@ fn whole_setup() {
     write(&t.tree.join("etc/hostname"), b"debian13\n");
     write(&t.tree.join("srv/data/a"), &noise(1, 200_000));
     write(&t.tree.join("srv/skip/big"), &noise(2, 50_000));
+    write(
+        &t.tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"),
+        &noise(3, 4096),
+    );
     private_dir(&paths.work);
 
     // A token-only LUKS volume: refused before anything is written.
@@ -472,8 +485,13 @@ fn whole_setup() {
     let (d, rep) = set_up(&mut t, &first, false);
     let done = d.unwrap();
     assert!(!done.first_run);
-    // What later build steps do is said.
-    assert!(rep.said.iter().any(|l| l.contains("BB8")), "{:?}", rep.said);
+    // ext4 and the ESP: no snapshot to make, nothing of BB8 said (its
+    // capture table is the run's).
+    assert!(
+        !rep.said.iter().any(|l| l.contains("BB8")),
+        "{:?}",
+        rep.said
+    );
     assert!(
         rep.said.iter().any(|l| l.contains("contents are left out")),
         "{:?}",

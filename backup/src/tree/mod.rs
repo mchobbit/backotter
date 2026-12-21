@@ -65,6 +65,26 @@ pub enum Origin {
     /// A ZFS dataset nothing mounts (`canmount=on`, its key loaded),
     /// mounted read-only for the run (coverage.rs).
     Unmounted(Hint),
+    /// A source read from a read-only mount the run made of its snapshot
+    /// (or of a live subvolume): snap.rs's, put in by `snap::apply`.
+    View(View),
+    /// Not a source: a nested btrfs subvolume, which a snapshot of its
+    /// parent shows as an empty directory, bound at its path from its own
+    /// snapshot's view (or its live subvolume's).
+    Nested(View),
+}
+
+/// A read-only mount in the run's namespace that an entry is bound from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    /// Its mount point (`/run/bko-backup/snap/N`).
+    pub at: String,
+    /// The mount's root as the mount table gives it: the snapshot's path
+    /// from its file system's top (`/.bko-backup-snap/STAMP/ID`), or a
+    /// live subvolume's.
+    pub root: String,
+    /// A snapshot's (else a live subvolume's).
+    pub snapshot: bool,
 }
 
 /// One file system in the tree, at PATH.
@@ -238,7 +258,7 @@ fn drop_left_out(
         } else {
             let dev = e.device.as_deref().or(match &e.origin {
                 Origin::Hint(h) | Origin::Unmounted(h) => Some(h.device.as_str()),
-                Origin::Live { .. } => None,
+                Origin::Live { .. } | Origin::View(_) | Origin::Nested(_) => None,
             });
             dev.and_then(|n| {
                 devs.iter().find(|d| {
@@ -350,6 +370,8 @@ mod tests {
                     Origin::Live { .. } => "moved",
                     Origin::Hint(_) => "hint",
                     Origin::Unmounted(_) => "unmounted",
+                    Origin::View(_) => "view",
+                    Origin::Nested(_) => "nested",
                 };
                 format!("{} {} {how}", e.path, e.source)
             })

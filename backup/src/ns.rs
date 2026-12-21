@@ -247,8 +247,8 @@ pub fn nearest_existing(path: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> 
     Err(format!("none of {} is there", path.display()))
 }
 
-/// mount(2), umount2(2), unshare(2), and the ioctl that deletes a btrfs
-/// subvolume.
+/// mount(2), umount2(2), unshare(2), and btrfs's subvolume ioctls (delete,
+/// snapshot, its ID, the file system's UUID, the read-only flag).
 #[cfg(target_os = "linux")]
 pub(crate) mod sys {
     use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
@@ -259,6 +259,7 @@ pub(crate) mod sys {
     pub(crate) const MS_NODEV: c_ulong = 4;
     pub(crate) const MS_NOEXEC: c_ulong = 8;
     pub(crate) const MS_REMOUNT: c_ulong = 32;
+    pub(crate) const MS_NOATIME: c_ulong = 1024;
     pub(crate) const MS_BIND: c_ulong = 4096;
     pub(crate) const MS_REC: c_ulong = 16384;
     pub(crate) const MS_PRIVATE: c_ulong = 1 << 18;
@@ -298,10 +299,7 @@ pub(crate) mod sys {
     /// (a name in it, never a path: nothing on the way is followed), as
     /// `btrfs subvolume delete` does once it has found its parent.
     pub(crate) fn snap_destroy(parent: c_int, name: &str) -> Result<(), Error> {
-        let b = name.as_bytes();
-        if b.is_empty() || b.len() >= 4088 || b.contains(&0) || b.contains(&b'/') {
-            return Err(Error::other(format!("{name:?}: not a name in a directory")));
-        }
+        let b = name_ok(name, 4088)?;
         let mut a = VolArgs {
             fd: 0,
             name: [0; 4088],
@@ -311,6 +309,149 @@ pub(crate) mod sys {
         // which A is (repr(C), its size the kernel's 4096 bytes), alive to
         // the end of this function; its name is NUL-terminated.
         let rc = unsafe { ioctl(parent, BTRFS_IOC_SNAP_DESTROY, std::ptr::from_mut(&mut a)) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
+
+    /// `BTRFS_IOC_SNAP_CREATE_V2`: `_IOW(0x94, 23, struct
+    /// btrfs_ioctl_vol_args_v2)`, the struct 4096 bytes.
+    const BTRFS_IOC_SNAP_CREATE_V2: c_ulong = 0x5000_9417;
+    /// `BTRFS_IOC_INO_LOOKUP`: `_IOWR(0x94, 18, struct
+    /// btrfs_ioctl_ino_lookup_args)`, 4096 bytes.
+    const BTRFS_IOC_INO_LOOKUP: c_ulong = 0xd000_9412;
+    /// `BTRFS_IOC_FS_INFO`: `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)`,
+    /// 1024 bytes.
+    const BTRFS_IOC_FS_INFO: c_ulong = 0x8400_941f;
+    /// `BTRFS_IOC_SUBVOL_GETFLAGS` and `SETFLAGS`: `_IOR`/`_IOW(0x94, 25/26,
+    /// __u64)`.
+    const BTRFS_IOC_SUBVOL_GETFLAGS: c_ulong = 0x8008_9419;
+    const BTRFS_IOC_SUBVOL_SETFLAGS: c_ulong = 0x4008_941a;
+    /// `BTRFS_SUBVOL_RDONLY`.
+    const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
+    /// `BTRFS_FIRST_FREE_OBJECTID`: a subvolume's root directory's inode.
+    pub(crate) const BTRFS_SUBVOL_ROOT_INO: u64 = 256;
+
+    /// `struct btrfs_ioctl_vol_args_v2`.
+    #[repr(C)]
+    struct VolArgsV2 {
+        fd: i64,
+        transid: u64,
+        flags: u64,
+        unused: [u64; 4],
+        name: [u8; 4040],
+    }
+
+    /// `struct btrfs_ioctl_ino_lookup_args`.
+    #[repr(C)]
+    struct InoLookup {
+        treeid: u64,
+        objectid: u64,
+        name: [u8; 4080],
+    }
+
+    fn name_ok(name: &str, max: usize) -> Result<&[u8], Error> {
+        let b = name.as_bytes();
+        if b.is_empty() || b.len() >= max || b.contains(&0) || b.contains(&b'/') {
+            return Err(Error::other(format!("{name:?}: not a name in a directory")));
+        }
+        Ok(b)
+    }
+
+    /// A snapshot of the subvolume whose root directory SOURCE holds, made
+    /// as NAME in the directory DEST holds (a name in it, never a path),
+    /// read-only when READONLY: `btrfs subvolume snapshot [-r]`.
+    pub(crate) fn snap_create(
+        dest: c_int,
+        name: &str,
+        source: c_int,
+        readonly: bool,
+    ) -> Result<(), Error> {
+        let b = name_ok(name, 4040)?;
+        let mut a = VolArgsV2 {
+            fd: i64::from(source),
+            transid: 0,
+            flags: if readonly { BTRFS_SUBVOL_RDONLY } else { 0 },
+            unused: [0; 4],
+            name: [0; 4040],
+        };
+        a.name[..b.len()].copy_from_slice(b);
+        // SAFETY: the request takes a pointer to a btrfs_ioctl_vol_args_v2,
+        // which A is (repr(C), 4096 bytes as the kernel's), alive to the
+        // end of this function; its name is NUL-terminated.
+        let rc = unsafe { ioctl(dest, BTRFS_IOC_SNAP_CREATE_V2, std::ptr::from_mut(&mut a)) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
+
+    /// The ID of the subvolume the inode FD holds is in (`btrfs inspect
+    /// rootid`).
+    pub(crate) fn subvol_id(fd: c_int) -> Result<u64, Error> {
+        let mut a = InoLookup {
+            treeid: 0,
+            objectid: BTRFS_SUBVOL_ROOT_INO,
+            name: [0; 4080],
+        };
+        // SAFETY: the request takes a pointer to a
+        // btrfs_ioctl_ino_lookup_args, which A is (repr(C), 4096 bytes),
+        // alive to the end of this function.
+        let rc = unsafe { ioctl(fd, BTRFS_IOC_INO_LOOKUP, std::ptr::from_mut(&mut a)) };
+        if rc == 0 {
+            Ok(a.treeid)
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
+
+    /// The btrfs file system's UUID (its fsid) that FD is on, as text.
+    pub(crate) fn fs_uuid(fd: c_int) -> Result<String, Error> {
+        let mut a = [0u8; 1024];
+        // SAFETY: the request takes a pointer to a 1024-byte
+        // btrfs_ioctl_fs_info_args, which A is, alive to the end of this
+        // function.
+        let rc = unsafe { ioctl(fd, BTRFS_IOC_FS_INFO, a.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(Error::last_os_error());
+        }
+        let h = a[16..32].iter().fold(String::new(), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        Ok(format!(
+            "{}-{}-{}-{}-{}",
+            &h[..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..]
+        ))
+    }
+
+    /// The subvolume whose root directory FD holds made read-only (`btrfs
+    /// property set ro true`).
+    pub(crate) fn set_readonly(fd: c_int) -> Result<(), Error> {
+        let mut flags: u64 = 0;
+        // SAFETY: the request takes a pointer to a u64, alive to the end of
+        // this function.
+        let rc = unsafe {
+            ioctl(
+                fd,
+                BTRFS_IOC_SUBVOL_GETFLAGS,
+                std::ptr::from_mut(&mut flags),
+            )
+        };
+        if rc != 0 {
+            return Err(Error::last_os_error());
+        }
+        flags |= BTRFS_SUBVOL_RDONLY;
+        // SAFETY: as above.
+        let rc = unsafe { ioctl(fd, BTRFS_IOC_SUBVOL_SETFLAGS, std::ptr::from_ref(&flags)) };
         if rc == 0 {
             Ok(())
         } else {

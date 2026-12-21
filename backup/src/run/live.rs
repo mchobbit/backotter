@@ -3,13 +3,15 @@
 //! and Solus's ESP (step 1), the target drive found by its file system's
 //! UUID and mounted in the namespace when the system hasn't, the busy
 //! checks, logind's inhibitor (step 2), the dump in-process (step 3), the
-//! other disks (step 4) and the live tree (steps 8, 10).
+//! other disks (step 4), the snapshots' facts, the btrfs snapshots, the
+//! listings and package marks (steps 6, 10: snap/) and the live tree
+//! (steps 8, 10).
 
 use super::{Host, Paths, Start, busy};
 use crate::exit::{Exit, Stop};
 use crate::store::Machine;
 use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
-use crate::{lock, ns, rootmeta, special, sweep, tool};
+use crate::{lock, ns, rootmeta, snap, special, sweep, tool};
 use bko_holt::json::Value;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -82,6 +84,8 @@ pub struct System {
     lock: Option<lock::Lock>,
     namespace: Option<ns::Namespace>,
     tree: Option<build::Tree>,
+    /// The snapshots made (step 6), until step 10 takes them away.
+    snaps: snap::btrfs_live::Made,
     /// The inhibitor (step 2), in a process group of its own, and the
     /// write end of its standard input: it ends at EOF, however this
     /// process ends (the end is close-on-exec, so no other child holds it).
@@ -97,6 +101,7 @@ impl Default for System {
             lock: None,
             namespace: None,
             tree: None,
+            snaps: snap::btrfs_live::Made::default(),
             awake: None,
             target: None,
         }
@@ -108,6 +113,7 @@ impl Drop for System {
         if let Some(t) = &mut self.tree {
             t.release();
         }
+        let _ = self.snaps.release();
         if let Some((mut c, stdin)) = self.awake.take() {
             drop(stdin);
             // The whole group: systemd-inhibit and the shell it runs.
@@ -425,6 +431,57 @@ impl Host for System {
             .unwrap_or_default()
     }
 
+    fn snap_facts(&mut self, layout: &Value) -> snap::Facts {
+        snap::Facts {
+            btrfs: snap::btrfs::filesystems(layout)
+                .into_iter()
+                .map(|f| {
+                    let facts = snap::btrfs::Facts {
+                        usage: btrfs_usage(&f.uuid),
+                        carriers: carriers(&f.uuid),
+                    };
+                    (f.uuid, facts)
+                })
+                .collect(),
+            swap_files: swap_files(),
+        }
+    }
+
+    fn take_snapshots(
+        &mut self,
+        sp: &snap::SnapPlan,
+        stamp: &str,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<snap::Taken, Stop> {
+        let mut taken = snap::Taken::default();
+        for (k, g) in sp.groups.iter().enumerate() {
+            match g {
+                snap::Group::Btrfs(p) => {
+                    self.snaps.take(k, p, stamp, &mut taken, say).map_err(|e| {
+                        Stop::new(
+                            Exit::Failed,
+                            "snapshot_failed",
+                            format!("{e}: nothing saved"),
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    fn release_snapshots(&mut self) -> Vec<String> {
+        self.snaps.release()
+    }
+
+    fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {
+        snap::listing::list(Path::new(from), snap::listing::LISTING_MAX)
+    }
+
+    fn package_marks(&mut self, paths: &[String]) -> std::collections::BTreeMap<String, String> {
+        snap::listing::package_marks(Path::new("/"), paths)
+    }
+
     fn sync_target(&self) -> Option<String> {
         use std::os::fd::AsRawFd;
         let at = self.target.as_ref()?;
@@ -442,6 +499,85 @@ impl Host for System {
             )
         })
     }
+}
+
+/// A sysfs number.
+fn sys_u64(p: &Path) -> Option<u64> {
+    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+/// A mounted btrfs's room from `/sys/fs/btrfs/UUID` (raw bytes): its
+/// devices' sizes, less what its chunks hold, and its data chunks' free
+/// space.  None: something couldn't be read.
+fn btrfs_usage(uuid: &str) -> Option<snap::btrfs::Usage> {
+    let base = Path::new("/sys/fs/btrfs").join(uuid);
+    let mut size = 0u64;
+    for d in std::fs::read_dir(base.join("devices")).ok()? {
+        let d = d.ok()?;
+        size = size.checked_add(sys_u64(&d.path().join("size"))?.checked_mul(512)?)?;
+    }
+    let mut allocated = 0u64;
+    for k in ["data", "metadata", "system"] {
+        allocated = allocated.checked_add(sys_u64(
+            &base.join("allocation").join(k).join("disk_total"),
+        )?)?;
+    }
+    let data = base.join("allocation/data");
+    let data_free =
+        sys_u64(&data.join("disk_total"))?.saturating_sub(sys_u64(&data.join("disk_used"))?);
+    (size > 0).then_some(snap::btrfs::Usage {
+        size,
+        unallocated: size.saturating_sub(allocated),
+        data_free,
+    })
+}
+
+/// The block devices (kernel names) that carry UUID, probed (`blkid -c
+/// /dev/null`: the devices themselves, not a cache).  None: blkid
+/// couldn't tell.
+fn carriers(uuid: &str) -> Option<Vec<String>> {
+    let blkid = tool::which("blkid")?;
+    let o = tool::run(
+        &blkid,
+        &[
+            "-c".into(),
+            "/dev/null".into(),
+            "-o".into(),
+            "device".into(),
+            "-t".into(),
+            format!("UUID={uuid}"),
+        ],
+        Duration::from_secs(60),
+    )
+    .ok()?;
+    match o.end {
+        // 2: none found.
+        crate::rustic::exec::End::Exit(0 | 2) => {}
+        _ => return None,
+    }
+    o.stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let p = std::fs::canonicalize(l).ok()?;
+            p.file_name().map(|n| n.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// The active swap files (`/proc/swaps`'s `file` lines).
+fn swap_files() -> Vec<String> {
+    std::fs::read_to_string("/proc/swaps")
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let name = w.next()?;
+            (w.next() == Some("file")).then(|| name.replace("\\040", " "))
+        })
+        .collect()
 }
 
 #[cfg(test)]

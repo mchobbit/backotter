@@ -7,8 +7,12 @@
 //!
 //! In order: a dry run (nothing written); a run that passes (checked,
 //! system.json and a LUKS2 header in the snapshot and read back by
-//! bko-holt, the store's files, the logs, the state's sequence); the busy
-//! system and the absent drive (exit 4); a second run (its read the new
+//! bko-holt, the store's files, the logs, the state's sequence, the
+//! capture table); the snapshot step's checks (BB8: busy right before and
+//! right after the snapshots, exit 4; the layout changed before them,
+//! exit 1 with nothing saved; the ESP and a package database moved during
+//! the read, exit 1 and tagged `inconsistent:WHAT`); the busy system and
+//! the absent drive (exit 4); a second run (its read the new
 //! packs); a partial run (exit 5, `partial:N`); damage found by `check
 //! --full` (exit 6, the mark), the next run stopped by it (6), `check
 //! --repair` (the pack moved out, the snapshots that lost blobs tagged
@@ -30,6 +34,7 @@ use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start, check};
 use bko_backup::rustic::{AddFile, Backup, Cache, Repo, Rustic, TagChange};
+use bko_backup::snap;
 use bko_backup::store::{Machine, Store};
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
@@ -81,6 +86,17 @@ struct Test {
     /// Run steps 3 and 9): what rustic-bko then reads isn't the header
     /// the dump kept.
     swap_header: Option<Vec<u8>>,
+    /// The layout the dumps after a run's first give (step 6's second
+    /// dump): one made between the dump and the snapshots.
+    layout_again: Option<String>,
+    /// The busy check (of a run's, counted from 1) that finds the system
+    /// busy: 2 right before the snapshots, 3 right after.
+    busy_at: Option<usize>,
+    busy_calls: usize,
+    /// Written in the tree once the backup read it (the tree released):
+    /// a boot file system or a package database that moved during the
+    /// read.
+    after_read: Vec<(PathBuf, Vec<u8>)>,
 }
 
 impl Host for Test {
@@ -89,6 +105,7 @@ impl Host for Test {
     }
 
     fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        self.busy_calls = 0;
         Ok(())
     }
 
@@ -117,6 +134,10 @@ impl Host for Test {
     }
 
     fn busy(&mut self) -> Vec<String> {
+        self.busy_calls += 1;
+        if self.busy_at == Some(self.busy_calls) {
+            return vec!["apt-get holds /var/lib/dpkg/lock-frontend".into()];
+        }
         self.busy.clone()
     }
 
@@ -124,10 +145,16 @@ impl Host for Test {
 
     fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
         // As dump --keep-luks-header=all: one header kept in the run's
-        // folder, named in storage.luks_headers.
-        let dir = PathBuf::from(req.luks.dir.clone().unwrap());
-        std::fs::write(dir.join("luks-vdb1.img"), &self.header).unwrap();
-        let mut v = bko_holt::json::parse(&self.layout).unwrap();
+        // folder, named in storage.luks_headers.  The dumps after it (Run
+        // steps 6 and 10) keep none.
+        let text = match &req.luks.dir {
+            Some(dir) => {
+                std::fs::write(Path::new(dir).join("luks-vdb1.img"), &self.header).unwrap();
+                &self.layout
+            }
+            None => self.layout_again.as_ref().unwrap_or(&self.layout),
+        };
+        let mut v = bko_holt::json::parse(text).unwrap();
         let entry = bko_holt::json::parse(&format!(
             r#"{{"device": "/dev/vdb1", "file": "luks-vdb1.img", "bytes": {}, "sha256": "{}"}}"#,
             self.header.len(),
@@ -165,7 +192,21 @@ impl Host for Test {
     }
 
     fn release_tree(&mut self) -> Vec<String> {
+        for (p, b) in self.after_read.drain(..) {
+            write(&p, &b);
+        }
         Vec::new()
+    }
+
+    fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {
+        snap::listing::list(
+            &self.tree.join(from.trim_start_matches('/')),
+            snap::listing::LISTING_MAX,
+        )
+    }
+
+    fn package_marks(&mut self, paths: &[String]) -> std::collections::BTreeMap<String, String> {
+        snap::listing::package_marks(&self.tree, paths)
     }
 }
 
@@ -372,6 +413,10 @@ fn whole_runs() {
         },
         tree: tp.join("tree"),
         swap_header: None,
+        layout_again: None,
+        busy_at: None,
+        busy_calls: 0,
+        after_read: Vec::new(),
     };
     private_dir(&paths.work);
     let r = rustic(&t);
@@ -387,6 +432,8 @@ fn whole_runs() {
     write(&tree.join("srv/data/a"), &noise(1, 300_000));
     write(&tree.join("srv/skip/big"), &noise(2, 100_000));
     write(&tree.join(".bko-backup-snap/1/x"), b"a snapshot's\n");
+    write(&tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"), &noise(6, 4096));
+    write(&tree.join("var/lib/dpkg/status"), b"Package: base-files\n");
 
     // A dry run: nothing written.
     let (d, rep) = run(&mut t, true);
@@ -449,6 +496,77 @@ fn whole_runs() {
         "{:?}",
         rep.said
     );
+    // The capture table: ext4 / read live, the ESP listed and unchanged.
+    assert_eq!(
+        run::report::capture_line(&rep.capture),
+        "0 of 2 file systems captured at one moment; /boot/efi was read live and did not change; / was read live (files read at different moments)"
+    );
+    assert!(result.contains("\"capture_line\""), "{result}");
+    let sj = match r.dump(&s.id, "/.bko-holt/system.json", 1 << 20).unwrap() {
+        bko_backup::rustic::Dumped::Bytes(b) => String::from_utf8(b).unwrap(),
+        bko_backup::rustic::Dumped::NotInTree => panic!("no system.json"),
+    };
+    assert!(sj.contains("live-unchanged"), "{sj}");
+
+    // Snapshots (Run steps 6 and 10).  The system busy right before them,
+    // then right after: deferred, nothing saved.
+    let n = r.snapshots().unwrap().len();
+    for (at, when) in [(2, "right before"), (3, "right after")] {
+        t.busy_at = Some(at);
+        let (d, _) = run(&mut t, false);
+        let e = d.unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Deferred, "busy"), "{e:?}");
+        assert!(e.text.contains(when), "{e:?}");
+    }
+    t.busy_at = None;
+    // The layout changed between the dump and the snapshots (a partition
+    // made, say): nothing saved.
+    t.layout_again = Some(
+        bko_holt::json::parse(&t.layout)
+            .unwrap()
+            .compact()
+            .replacen(
+                "bc000000-0000-4000-8000-000000000005",
+                "bc000000-0000-4000-8000-0000000000ff",
+                1,
+            ),
+    );
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "layout_changed"), "{e:?}");
+    assert!(e.text.contains("partition vda3 changed"), "{e:?}");
+    t.layout_again = None;
+    assert_eq!(r.snapshots().unwrap().len(), n);
+    // The ESP changed while it was read (a kernel update's hook): saved,
+    // tagged inconsistent:boot, unchecked, exit 1.
+    t.after_read = vec![(tree.join("boot/efi/EFI/BOOT/new.efi"), b"x".to_vec())];
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "inconsistent"), "{e:?}");
+    assert!(
+        e.text.contains("the boot file system /boot/efi changed"),
+        "{e:?}"
+    );
+    let last = r.snapshots().unwrap().pop().unwrap();
+    assert!(
+        last.has_tag("inconsistent:boot") && last.has_tag("bko-unchecked"),
+        "{:?}",
+        last.tags
+    );
+    // The live root's package database moved during the read.
+    t.after_read = vec![(
+        tree.join("var/lib/dpkg/status"),
+        b"Package: base-files\nVersion: 14\n".to_vec(),
+    )];
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "inconsistent"), "{e:?}");
+    assert!(e.text.contains("/var/lib/dpkg/status changed"), "{e:?}");
+    let last = r.snapshots().unwrap().pop().unwrap();
+    assert!(last.has_tag("inconsistent:packages"), "{:?}", last.tags);
+    // Unchanged again: checked.
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
 
     // Busy, and the drive away: deferred.
     t.busy = vec!["dpkg holds /var/lib/dpkg/lock".into()];
@@ -462,15 +580,18 @@ fn whole_runs() {
     t.plugged = true;
 
     // A second run: new data, checked against the first.
+    let seq = |p: &Path| -> u64 {
+        std::fs::read_to_string(p.join("sequence"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let before = seq(&paths.state);
     write(&tree.join("srv/data/b"), &noise(3, 200_000));
     let (d, rep) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
-    assert_eq!(
-        std::fs::read_to_string(paths.state.join("sequence"))
-            .unwrap()
-            .trim(),
-        "2"
-    );
+    assert_eq!(seq(&paths.state), before + 1);
 
     // Partial: a file it can't read (not as root).
     if bko_holt::sys::euid() != 0 {

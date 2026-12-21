@@ -1,0 +1,652 @@
+//! Snapshots (docs/design/bko-backup.md, "Consistency model", Run steps 6
+//! and 10; build step BB8): how each file system of the tree is read,
+//! decided before anything is made, and the capture table it comes to.
+//!
+//! - `plan`: per tree entry, `snapshot` (its kind's group), `quiescent` (a
+//!   hint's, a dataset nothing mounts, a file system whose superblock is
+//!   read-only) or `live` (why, when it is a kind that snapshots); and
+//!   whether it is listed before and after (a boot file system or one
+//!   under `SMALL_MAX`, read live: `live-unchanged` when its listing
+//!   didn't change, and a boot file system must not change).
+//! - Each kind is a `Group`: `btrfs` (btrfs.rs, made by `btrfs_live.rs`) in
+//!   BB8's first part.  ZFS and LVM, its second part, are read live and
+//!   said; they slot in as `Group::Zfs` and `Group::Lvm` with a planner
+//!   (pure, from the dump and `Facts`) and a maker (Linux) each, the maker
+//!   giving back `View`s for `apply`.
+//! - `apply`: the tree's plan with each snapshotted entry bound from its
+//!   view, and each nested subvolume's view bound at its path.
+//! - `capture`: the capture table, as system.json says it (written before
+//!   the backup: a boot file system listed is `live-unchanged`, since the
+//!   run fails otherwise; any other listed one `live` until its second
+//!   listing), and as the result says it once step 10 has compared.
+//! - shape.rs: the layout comparisons; listing.rs: the listings and the
+//!   package databases.
+
+pub mod btrfs;
+pub mod listing;
+pub mod shape;
+
+#[cfg(target_os = "linux")]
+pub mod btrfs_live;
+
+use crate::config::Room;
+use crate::system::{Capture, How};
+use crate::tree::{Entry, Origin, Plan, View};
+use bko_holt::json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A file system under this size read live is listed (`live-unchanged`).
+pub const SMALL_MAX: u64 = 2 << 30;
+
+/// The paths that are boot file systems whatever the dump's ESP list says.
+pub const BOOT_PATHS: &[&str] = &["/boot", "/efi", "/boot/efi"];
+
+/// The kinds of snapshot (Consistency model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Btrfs,
+    /// BB8's second part.
+    Zfs,
+    /// BB8's second part.
+    Lvm,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Btrfs => "btrfs",
+            Kind::Zfs => "ZFS",
+            Kind::Lvm => "LVM",
+        }
+    }
+}
+
+/// How an entry is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Read {
+    /// From its group's snapshot.
+    Snapshot { group: usize },
+    /// Nothing writes it during the run.
+    Quiescent,
+    /// Live; a kind that could have been snapshotted says why it wasn't.
+    Live {
+        kind: Option<Kind>,
+        why: Option<String>,
+    },
+}
+
+/// Whether an entry read live is listed before and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    No,
+    /// A boot file system: it must come out `live-unchanged`.
+    Boot,
+    /// Under `SMALL_MAX`: `live-unchanged` when it did.
+    Small,
+}
+
+/// One tree entry's reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryRead {
+    pub path: String,
+    pub fstype: String,
+    /// Where the running system mounts it (a live entry's `from`).
+    pub from: Option<String>,
+    pub read: Read,
+    pub listed: Listed,
+    /// What the third dump compares for it when it is read live
+    /// (`shape`'s scope: its btrfs, pool or volume group).
+    pub scope: Option<String>,
+}
+
+/// A group of snapshots made together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Group {
+    Btrfs(btrfs::FsPlan),
+}
+
+impl Group {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Group::Btrfs(_) => Kind::Btrfs,
+        }
+    }
+
+    /// What is said when it is made.
+    pub fn shown(&self) -> String {
+        match self {
+            Group::Btrfs(p) => format!(
+                "btrfs {} ({}): {} subvolume snapshot{}",
+                p.uuid,
+                p.entries.join(", "),
+                p.snapshots.len(),
+                if p.snapshots.len() == 1 { "" } else { "s" }
+            ),
+        }
+    }
+}
+
+/// The run's snapshots, listed before anything is made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapPlan {
+    /// The tree's entries, in its order.
+    pub entries: Vec<EntryRead>,
+    pub groups: Vec<Group>,
+    /// Said in every result: what is read live and why.
+    pub said: Vec<String>,
+}
+
+/// What the machine tells that the plan needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// Each btrfs's, by UUID (lower case).
+    pub btrfs: BTreeMap<String, btrfs::Facts>,
+    /// The active swap files' paths (`/proc/swaps`).
+    pub swap_files: Vec<String>,
+}
+
+/// What the snapshots made gave the tree: each snapshotted entry's view,
+/// and each nested subvolume's, by its path in the tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Taken {
+    pub entries: BTreeMap<String, View>,
+    pub nested: Vec<(String, View)>,
+}
+
+/// The layout's mount at TARGET (the last, the one on top).
+fn mount_at<'a>(layout: &'a Value, target: &str) -> Option<&'a Value> {
+    layout
+        .arr_at(&["storage", "mounts"])
+        .iter()
+        .rev()
+        .find(|m| m.get_str("target") == Some(target))
+}
+
+/// Whether the entry at PATH is a boot file system: `/boot`, `/efi`,
+/// `/boot/efi`, or an ESP the dump found mounted there.
+pub fn is_boot(layout: &Value, path: &str) -> bool {
+    BOOT_PATHS.contains(&path)
+        || layout.arr_at(&["boot", "esps"]).iter().any(|e| {
+            e.get_str("mounted_at") == Some(path)
+                || e.arr_at(&["mounted_at"])
+                    .iter()
+                    .any(|m| m.as_str() == Some(path))
+        })
+}
+
+/// The LVM volume group of the entry's device, when it is an LV.
+fn vg_of(layout: &Value, e: &Entry) -> Option<String> {
+    let dev = e.device.as_deref()?;
+    layout
+        .arr_at(&["storage", "dm_devices"])
+        .iter()
+        .find(|d| d.get_str("name") == Some(dev))
+        .and_then(|d| {
+            d.str_at(&["dm", "lv"])?;
+            d.str_at(&["dm", "vg"]).map(str::to_string)
+        })
+}
+
+/// The run's snapshots for the tree's PLAN: each entry's reading, each
+/// group to make, what is said.  Pure: FACTS are the machine's.
+#[allow(
+    clippy::too_many_lines,
+    reason = "each kind's decision, then each entry's reading"
+)]
+pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan {
+    let mut sp = SnapPlan::default();
+    let decisions = btrfs::plan(
+        layout,
+        &tree.entries,
+        &facts.btrfs,
+        &facts.swap_files,
+        room.btrfs_free_pct,
+    );
+    let mut btrfs_read: BTreeMap<String, Read> = BTreeMap::new();
+    let mut btrfs_scope: BTreeMap<String, String> = BTreeMap::new();
+    for d in decisions {
+        match d {
+            btrfs::Decision::Snapshot(p) => {
+                let g = sp.groups.len();
+                for path in &p.entries {
+                    btrfs_scope.insert(path.clone(), shape::btrfs_scope(&p.uuid));
+                    let read = if p.snapshots_entry(path) {
+                        Read::Snapshot { group: g }
+                    } else {
+                        Read::Live {
+                            kind: Some(Kind::Btrfs),
+                            why: Some("it holds an active swap file".into()),
+                        }
+                    };
+                    btrfs_read.insert(path.clone(), read);
+                }
+                sp.said.extend(p.said.iter().cloned());
+                sp.groups.push(Group::Btrfs(p));
+            }
+            btrfs::Decision::Live { uuid, entries, why } => {
+                sp.said.push(format!(
+                    "btrfs{} ({}): read live: {why}",
+                    uuid.as_ref().map_or_else(String::new, |u| format!(" {u}")),
+                    entries.join(", ")
+                ));
+                for path in entries {
+                    if let Some(u) = &uuid {
+                        btrfs_scope.insert(path.clone(), shape::btrfs_scope(u));
+                    }
+                    btrfs_read.insert(
+                        path,
+                        Read::Live {
+                            kind: Some(Kind::Btrfs),
+                            why: Some(why.clone()),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let mut zfs_said = Vec::new();
+    let mut lvm_said = Vec::new();
+    for e in &tree.entries {
+        let from = match &e.origin {
+            Origin::Live { from } => Some(from.clone()),
+            _ => None,
+        };
+        let mut scope = None;
+        let read = match &e.origin {
+            Origin::Hint(_) | Origin::Unmounted(_) => Read::Quiescent,
+            Origin::View(_) | Origin::Nested(_) => Read::Live {
+                kind: None,
+                why: None,
+            },
+            Origin::Live { from } => {
+                if let Some(r) = btrfs_read.get(&e.path) {
+                    scope = btrfs_scope.get(&e.path).cloned();
+                    r.clone()
+                } else if mount_at(layout, from)
+                    .and_then(|m| m.get_str("super_options"))
+                    .is_some_and(|o| o.split(',').next() == Some("ro"))
+                {
+                    Read::Quiescent
+                } else if e.fstype == "zfs" {
+                    scope = Some(shape::zfs_scope(crate::tree::sources::pool_of(&e.source)));
+                    zfs_said.push(e.path.clone());
+                    Read::Live {
+                        kind: Some(Kind::Zfs),
+                        why: Some("ZFS snapshots are build step BB8's second part".into()),
+                    }
+                } else if let Some(vg) = vg_of(layout, e).filter(|_| e.fstype != "btrfs") {
+                    scope = Some(shape::vg_scope(&vg));
+                    lvm_said.push(e.path.clone());
+                    Read::Live {
+                        kind: Some(Kind::Lvm),
+                        why: Some("LVM snapshots are build step BB8's second part".into()),
+                    }
+                } else {
+                    Read::Live {
+                        kind: None,
+                        why: None,
+                    }
+                }
+            }
+        };
+        let listed = match (&read, &from) {
+            (Read::Live { .. }, Some(f)) => {
+                if is_boot(layout, &e.path) {
+                    Listed::Boot
+                } else if mount_at(layout, f)
+                    .and_then(|m| m.get_u64("size_bytes"))
+                    .is_some_and(|s| s < SMALL_MAX)
+                {
+                    Listed::Small
+                } else {
+                    Listed::No
+                }
+            }
+            _ => Listed::No,
+        };
+        sp.entries.push(EntryRead {
+            path: e.path.clone(),
+            fstype: e.fstype.clone(),
+            from,
+            read,
+            listed,
+            scope,
+        });
+    }
+    if !zfs_said.is_empty() {
+        sp.said.push(format!(
+            "ZFS ({}): read live (ZFS snapshots are build step BB8's second part)",
+            zfs_said.join(", ")
+        ));
+    }
+    if !lvm_said.is_empty() {
+        sp.said.push(format!(
+            "on LVM ({}): read live (LVM snapshots are build step BB8's second part)",
+            lvm_said.join(", ")
+        ));
+    }
+    sp
+}
+
+impl SnapPlan {
+    /// The entries listed before the snapshots and after the backup.
+    pub fn listed(&self) -> impl Iterator<Item = &EntryRead> {
+        self.entries.iter().filter(|e| e.listed != Listed::No)
+    }
+
+    /// The tree's paths that are a btrfs's top level, snapshotted: its
+    /// snapshot holds the run's `.bko-backup-snap` folder (excluded).
+    pub fn top_level_paths(&self) -> Vec<String> {
+        self.groups
+            .iter()
+            .flat_map(|g| match g {
+                Group::Btrfs(p) => p.top_sources.clone(),
+            })
+            .collect()
+    }
+
+    /// The third dump's scopes: the btrfs, pools and volume groups of a
+    /// kind that snapshots, read live.  Empty: no third dump.
+    pub fn live_scopes(&self) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.read, Read::Live { kind: Some(_), .. }))
+            .filter_map(|e| e.scope.clone())
+            .collect()
+    }
+
+    /// The package databases (`listing::PACKAGE_DBS`) on an entry read
+    /// live (the deepest entry each is under).
+    pub fn package_paths(&self) -> Vec<String> {
+        listing::PACKAGE_DBS
+            .iter()
+            .filter(|p| {
+                self.entries
+                    .iter()
+                    .filter(|e| btrfs::under(p, &e.path))
+                    .max_by_key(|e| crate::tree::components(&e.path).len())
+                    .is_some_and(|e| matches!(e.read, Read::Live { .. }))
+            })
+            .map(|p| (*p).to_string())
+            .collect()
+    }
+}
+
+/// The tree's PLAN with what TAKEN gave: each snapshotted entry bound from
+/// its view, each nested subvolume's view an entry of its own (not a file
+/// system of the capture table), parents first.
+pub fn apply(plan: &Plan, taken: &Taken) -> Plan {
+    let mut entries: Vec<Entry> = plan
+        .entries
+        .iter()
+        .map(|e| match (&e.origin, taken.entries.get(&e.path)) {
+            (Origin::Live { .. }, Some(v)) => Entry {
+                origin: Origin::View(v.clone()),
+                ..e.clone()
+            },
+            _ => e.clone(),
+        })
+        .collect();
+    for (path, v) in &taken.nested {
+        let parent = plan
+            .entries
+            .iter()
+            .filter(|e| btrfs::under(path, &e.path))
+            .max_by_key(|e| crate::tree::components(&e.path).len());
+        entries.push(Entry {
+            path: path.clone(),
+            fstype: "btrfs".into(),
+            source: parent.map_or_else(String::new, |p| p.source.clone()),
+            device: parent.and_then(|p| p.device.clone()),
+            subvol: None,
+            origin: Origin::Nested(v.clone()),
+        });
+    }
+    entries.sort_by(|a, b| crate::tree::components(&a.path).cmp(&crate::tree::components(&b.path)));
+    Plan {
+        entries,
+        said: plan.said.clone(),
+    }
+}
+
+/// The capture table: each entry's row, then a row for each nested
+/// subvolume read live.  UNCHANGED: the entries whose listings matched
+/// (None: system.json's table, written before the second listing).
+pub fn capture(sp: &SnapPlan, unchanged: Option<&BTreeSet<String>>) -> Vec<Capture> {
+    let mut rows: Vec<Capture> = sp
+        .entries
+        .iter()
+        .map(|e| Capture {
+            path: e.path.clone(),
+            fstype: e.fstype.clone(),
+            how: match (&e.read, e.listed, unchanged) {
+                (Read::Snapshot { .. }, _, _) => How::Snapshot,
+                (Read::Quiescent, _, _) => How::Quiescent,
+                (Read::Live { .. }, Listed::Boot, None) => How::LiveUnchanged,
+                (Read::Live { .. }, Listed::Boot | Listed::Small, Some(u))
+                    if u.contains(&e.path) =>
+                {
+                    How::LiveUnchanged
+                }
+                (Read::Live { .. }, _, _) => How::Live,
+            },
+        })
+        .collect();
+    for g in &sp.groups {
+        let Group::Btrfs(p) = g;
+        for b in p.live() {
+            rows.push(Capture {
+                path: b.path.clone(),
+                fstype: "btrfs".into(),
+                how: How::Live,
+            });
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+#[allow(clippy::many_single_char_names, reason = "short-lived test values")]
+mod tests {
+    use super::*;
+    use bko_holt::json::parse as json;
+
+    fn corpus(name: &str) -> Value {
+        let p = format!(
+            "{}/../holt/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        json(&std::fs::read_to_string(&p).unwrap()).unwrap()
+    }
+
+    fn tree(l: &Value) -> Plan {
+        crate::tree::plan(
+            l,
+            &crate::tree::Setup {
+                left_out: &[],
+                target_uuid: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn facts(l: &Value) -> Facts {
+        Facts {
+            btrfs: btrfs::filesystems(l)
+                .into_iter()
+                .map(|f| {
+                    (
+                        f.uuid,
+                        btrfs::Facts {
+                            usage: Some(btrfs::Usage {
+                                size: 100,
+                                unallocated: 90,
+                                data_free: 0,
+                            }),
+                            carriers: Some(Vec::new()),
+                        },
+                    )
+                })
+                .collect(),
+            swap_files: Vec::new(),
+        }
+    }
+
+    fn table(rows: &[Capture]) -> Vec<String> {
+        rows.iter()
+            .map(|c| format!("{} {} {}", c.path, c.fstype, c.how.as_str()))
+            .collect()
+    }
+
+    /// Fedora: btrfs / snapshotted (its nested subvolume with it), xfs
+    /// /boot and the ESP listed (boot); the capture table before and
+    /// after.
+    #[test]
+    fn fedora_capture() {
+        let l = corpus("fedora44-arm64");
+        let t = tree(&l);
+        let sp = plan(&l, &t, &facts(&l), &Room::default());
+        assert_eq!(sp.groups.len(), 1);
+        assert_eq!(
+            table(&capture(&sp, None)),
+            [
+                "/ btrfs snapshot",
+                "/boot xfs live-unchanged",
+                "/boot/efi vfat live-unchanged"
+            ]
+        );
+        let listed: Vec<&str> = sp.listed().map(|e| e.path.as_str()).collect();
+        assert_eq!(listed, ["/boot", "/boot/efi"]);
+        let un: BTreeSet<String> = ["/boot".to_string(), "/boot/efi".to_string()].into();
+        assert_eq!(
+            table(&capture(&sp, Some(&un)))[1],
+            "/boot xfs live-unchanged"
+        );
+        let none = BTreeSet::new();
+        assert_eq!(table(&capture(&sp, Some(&none)))[1], "/boot xfs live");
+        // A snapshotted root: no package database to watch, no third dump.
+        assert!(sp.package_paths().is_empty());
+        assert!(sp.live_scopes().is_empty());
+        assert_eq!(sp.top_level_paths(), Vec::<String>::new());
+        let rows = capture(&sp, Some(&un));
+        assert_eq!(
+            crate::run::report::capture_line(&rows),
+            "1 of 3 file systems captured at one moment; /boot, /boot/efi were read live and did not change"
+        );
+    }
+
+    /// No room: the btrfs read live, said; its root's package databases
+    /// watched and a third dump for its scope.
+    #[test]
+    fn read_live_btrfs() {
+        let l = corpus("fedora44-arm64");
+        let t = tree(&l);
+        let mut f = facts(&l);
+        for v in f.btrfs.values_mut() {
+            v.usage = Some(btrfs::Usage {
+                size: 100,
+                unallocated: 1,
+                data_free: 1,
+            });
+        }
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert!(sp.groups.is_empty());
+        assert_eq!(sp.said.len(), 1, "{:?}", sp.said);
+        assert!(
+            sp.said[0].contains("read live: less than 10%"),
+            "{:?}",
+            sp.said
+        );
+        assert_eq!(table(&capture(&sp, None))[0], "/ btrfs live");
+        assert!(sp.package_paths().contains(&"/var/lib/rpm".to_string()));
+        let scopes = sp.live_scopes();
+        assert_eq!(scopes.len(), 1);
+        assert!(scopes.iter().next().unwrap().starts_with("btrfs:"));
+    }
+
+    /// ext4 everywhere: nothing to snapshot, the ESP listed, the root's
+    /// package databases watched, no third dump; ZFS and LVM said.
+    #[test]
+    fn other_kinds() {
+        let l = corpus("debian13-4kn");
+        let sp = plan(&l, &tree(&l), &Facts::default(), &Room::default());
+        assert!(sp.groups.is_empty() && sp.said.is_empty());
+        assert_eq!(
+            table(&capture(&sp, None)),
+            ["/ ext4 live", "/boot/efi vfat live-unchanged"]
+        );
+        assert!(
+            sp.package_paths()
+                .contains(&"/var/lib/dpkg/status".to_string())
+        );
+        assert!(sp.live_scopes().is_empty());
+        let l = corpus("chimera-zfs");
+        let sp = plan(&l, &tree(&l), &Facts::default(), &Room::default());
+        assert!(
+            sp.said.iter().any(|s| s.starts_with("ZFS (/")),
+            "{:?}",
+            sp.said
+        );
+        assert_eq!(sp.live_scopes().len(), 1, "{:?}", sp.live_scopes());
+        assert!(sp.live_scopes().iter().all(|s| s.starts_with("zfs:")));
+        let l = corpus("elementary8");
+        let sp = plan(&l, &tree(&l), &Facts::default(), &Room::default());
+        assert!(
+            sp.said.iter().any(|s| s.starts_with("on LVM (/")),
+            "{:?}",
+            sp.said
+        );
+        assert!(
+            sp.live_scopes().contains("vg:data"),
+            "{:?}",
+            sp.live_scopes()
+        );
+    }
+
+    #[test]
+    fn views_applied() {
+        let l = corpus("leap16");
+        let t = tree(&l);
+        let mut taken = Taken::default();
+        let v = |n: u32| View {
+            at: format!("/run/bko-backup/snap/{n}"),
+            root: format!("/.bko-backup-snap/20261221-101500/{n}"),
+            snapshot: true,
+        };
+        taken.entries.insert("/".into(), v(266));
+        taken.entries.insert("/home".into(), v(264));
+        taken.nested.push(("/.snapshots/1/snapshot".into(), v(266)));
+        let a = apply(&t, &taken);
+        assert_eq!(a.entries.len(), t.entries.len() + 1);
+        assert_eq!(a.entries[0].path, "/");
+        assert!(matches!(&a.entries[0].origin, Origin::View(x) if x.root.ends_with("/266")));
+        let n = a
+            .entries
+            .iter()
+            .position(|e| e.path == "/.snapshots/1/snapshot")
+            .unwrap();
+        let p = a
+            .entries
+            .iter()
+            .position(|e| e.path == "/.snapshots")
+            .unwrap();
+        assert!(p < n);
+        assert!(matches!(&a.entries[n].origin, Origin::Nested(_)));
+        assert_eq!(a.entries[n].source, "/dev/vda2");
+        // The ESP stays live.
+        assert!(
+            a.entries
+                .iter()
+                .any(|e| e.path == "/boot/efi" && matches!(e.origin, Origin::Live { .. }))
+        );
+    }
+
+    #[test]
+    fn boot_file_systems() {
+        let l = json(r#"{"boot": {"esps": [{"device": "vda1", "mounted_at": "/boot/firmware"}]}}"#)
+            .unwrap();
+        assert!(is_boot(&l, "/boot") && is_boot(&l, "/efi") && is_boot(&l, "/boot/efi"));
+        assert!(is_boot(&l, "/boot/firmware"));
+        assert!(!is_boot(&l, "/srv"));
+    }
+}

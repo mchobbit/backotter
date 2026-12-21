@@ -36,8 +36,8 @@
 //! hooks (BB9: an answers file with any is refused; config.json's own are
 //! kept as they are, and runs refuse them); a plugged-in stick's
 //! `root-<uuid>` folder (BB10: not looked for, said); a REST login (BB12:
-//! refused); the snapshots' capture kinds (BB8: the capture table shows
-//! every file system read live).
+//! refused).  The capture table is the one a run would list now (BB8's
+//! snapshots: btrfs; ZFS and LVM read live until BB8's second part).
 
 pub mod answers;
 pub mod ask;
@@ -859,13 +859,19 @@ fn steps(
     for l in h.others(&layout, &setup_view)? {
         rep.note(l);
     }
-    let capture = crate::run::capture(&plan);
+    // As a run would list its snapshots now (a listed file system read
+    // live shown as it must come out).
+    let snap_facts = h.snap_facts(&layout);
+    let sp = crate::snap::plan(&layout, &plan, &snap_facts, &Room::default());
+    for l in &sp.said {
+        rep.note(l.clone());
+    }
+    let capture = crate::snap::capture(&sp, None);
     rep.say("what a backup captures, and how:");
     for c in &capture {
         rep.say(&format!("  {} ({}): {}", c.path, c.fstype, c.how.as_str()));
     }
     rep.say(&crate::run::report::capture_line(&capture));
-    rep.note("snapshots are build step BB8: every file system is read live for now");
     rep.say(&format!(
         "rustic-bko's cache, {}, is left out of the backup (the folder kept)",
         paths.cache.display()

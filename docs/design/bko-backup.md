@@ -746,7 +746,8 @@ this spec left it open, and what later steps fill in:
   `/run/backotter/hooks-pending` stops a run (exit 1); snapshots and the
   layout comparisons (6, 10: BB8): every file system is read live, said
   in every result and in system.json's capture table (`live`, a hint's
-  or an unmounted dataset `quiescent`); forget and prune (14: BB11):
+  or an unmounted dataset `quiescent`; built since for btrfs, see
+  "Consistency model", BB8 part 1); forget and prune (14: BB11):
   none run, said in every result; the stick (16: BB10): none written,
   said unless `--no-stick`; a REST login (BB12): refused (exit 1);
   open question 14's inconsistent tag: BB8.  Setup (BB7) records
@@ -902,6 +903,98 @@ Busy and changed, in place of BackShot1's holds:
   warned about at setup and in every run's result, unless a hook names
   that unit in its `covers`.  On a `snapshot` file system its files are
   crash-consistent, which those engines recover from.
+
+*Built (BB8, part 1: backup/src/snap/ (mod.rs the plan and the capture
+table, btrfs.rs the btrfs planner, btrfs_live.rs its maker, shape.rs the
+layout comparisons, listing.rs the listings and package databases),
+run/mod.rs steps 6 and 10, run/live.rs the machine's facts; root test
+tests/snap_root.rs on a loop-device btrfs; tests/run_whole.rs the step's
+checks).*  How it came out, where this section left it open:
+- One plan before anything is made (`snap::plan`, pure over the dump and
+  the machine's facts): per tree entry `snapshot` (its kind's group),
+  `quiescent` (a hint's, an unmounted dataset, a file system whose
+  superblock is mounted `ro`) or `live` with why; and whether it is
+  listed: a boot file system (`/boot`, `/efi`, `/boot/efi`, or where the
+  dump found an ESP mounted) or one whose mount is under 2 GiB, read
+  live.  Each kind is a `snap::Group` with a planner and a maker; btrfs
+  is the only one now.  system.json's table is written before step 10:
+  a listed boot file system is `live-unchanged` there (the run fails
+  otherwise), any other listed one `live`; the result, the log, `status`
+  (each run's capture line, from result.json) and the last line get the
+  table as step 10 found it.
+- Step 6 in order: the "before" listings (a boot file system that can't
+  be listed fails the run, nothing saved), the busy check, the package
+  databases' marks, the snapshots (stamp: the run's log folder name), the
+  busy check again (held: exit 4, the snapshots removed on the way out),
+  the second dump (no header kept) compared with the first: any
+  difference exits 1, `layout_changed`, nothing saved.  The comparison
+  (shape.rs) keys partition tables and partitions, each device's
+  signature (type, UUID, label, version), md arrays and members, VGs and
+  LVs, each btrfs's devices, default subvolume and subvolumes (path,
+  read-only, UUIDs), ZFS datasets (not snapshots, not unmounted legacy
+  ones), the sources on the recorded disks and the EFI boot entries and
+  order; never sizes in use, generations, txgs or times; never the run's
+  own (`/.bko-backup-snap/...`, `bko-backup-*` LVs and ZFS snapshots,
+  device-mapper `-real`/`-cow`, `/run/bko-backup`).  Each item carries a
+  scope (its btrfs, pool or VG) for the third dump.
+- Step 10: the tree, then the snapshots released (also on every exit
+  path, whatever step the run stopped at); the "after" listings; for any
+  btrfs, pool or VG read live, a third dump compared within their scopes
+  only; for a package database (dpkg, rpm in both places, pacman, apk,
+  xbps, Portage's counter, eopkg, pkgtools) whose deepest entry is read
+  live, its marks again.  A boot file system changed, a third-dump
+  difference or a moved database tags the saved snapshot
+  `inconsistent:boot`, `:layout` or `:packages` (open question 14; it
+  stays `bko-unchecked`, the read-back skipped) and exits 1,
+  `inconsistent`.  A small file system that changed is `live`, said.
+- btrfs: grouped by UUID (an entry's device, else its mount's); the
+  subvolumes are each entry's own and every subvolume reachable under it
+  that no deeper entry covers, the run's and the top level's left out,
+  parents first.  Read live, said: more than 1000 subvolumes; its UUID
+  on any device but its own (the dump's devices and a `blkid -c
+  /dev/null -t UUID=` probe: an LVM snapshot or a copy; no probe: live);
+  free space unknown or under `room.btrfs_free_pct` (sysfs: the devices'
+  sizes less every chunk allocated, plus the data chunks' free bytes,
+  raw); an entry whose mount shows a directory of a subvolume, or a
+  subvolume the dump doesn't list.  An active swap file: its subvolume
+  (and what is under it) read live, through a read-only view of the live
+  subvolume when nested; on an entry, that entry live.  The top level is
+  mounted at `/run/bko-backup/btrfs/N` (`subvolid=5`, nodev, nosuid,
+  noexec, noatime), checked by UUID (`FS_INFO`) and subvolume ID; a
+  top-level source's root stat taken first; `/.bko-backup-snap` (made, or
+  an earlier one only if root's and closed to others) and its `<stamp>`
+  (new) are 0700, root's; each subvolume reached from the top level one
+  component at a time without following a link, checked by inode 256 and
+  ID, snapshotted read-only (`SNAP_CREATE_V2`), the top level's writable
+  first, its root's atime and mtime put back, then made read-only; each
+  view bound read-only, private, at `/run/bko-backup/snap/N` and checked
+  in mountinfo (btrfs, the snapshot's path as its root).  The tree binds
+  each entry from its view (`Origin::View`) and each nested subvolume's
+  view at its path (`Origin::Nested`), checking each bind's root.
+  `/.bko-backup-snap` is excluded under `/` and under every top-level
+  source's path.  A failure while making exits 1, `snapshot_failed`,
+  nothing saved.  Release: views unmounted, each snapshot deleted by name
+  in its held folder (`SNAP_DESTROY`, retried while busy), the folders
+  removed, the top level unmounted; what is left is the next sweep's.
+  The sweep's own mount folders are 0700 and checked root's (the BB5
+  review).
+- ZFS and LVM (BB8's second part) are read live and said in every result
+  ("ZFS (/, /home): read live (ZFS snapshots are build step BB8's second
+  part)", the same for an LV), their pools and VGs in the third dump's
+  scope.  Left for that part: ZFS's one `zfs snapshot` per pool naming
+  its datasets, the pool and `quota` room rules, read-only snapshot
+  mounts and binds, unmounted `canmount=on` datasets read from their
+  snapshot; LVM's classic snapshot (VG free extents, the overflow check
+  before removal, F6), thin (the 70% start rule and the 10 s watch at
+  90%, F13), `bko-holt ro-mount` of each and its `bko-backup` tag and
+  activation skip; each as a `snap::Group` with its planner and maker,
+  and the dump-shape filter for any device names they add.
+- Not yet run: the per-kind fidelity proof (fsmeta/judge on a QEMU guest:
+  btrfs with root at a subvolume and at subvolid 5, snapper's read-only
+  snapshots, a nested subvolume, a swap file) and F1, F5, F6, F12, F13.
+  The root test compares every node of a snapshot-built tree with the
+  live file system's (type, mode, owner, size, mtime, inode, links,
+  contents; the top level's root times), not xattrs, ACLs or labels.
 
 ## Hooks
 

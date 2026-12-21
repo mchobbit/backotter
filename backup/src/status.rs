@@ -33,6 +33,8 @@ pub struct RunResult {
     pub text: String,
     pub dry_run: bool,
     pub snapshot: Option<String>,
+    /// The capture table's last line (how its file systems were read).
+    pub capture_line: Option<String>,
 }
 
 /// RUNS (`Logs::runs`), the newest `RUNS_SHOWN`, newest first.
@@ -54,6 +56,10 @@ pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
                     text: v.get_str("text").unwrap_or("").to_string(),
                     dry_run: v.get("dry_run") == Some(&Value::Bool(true)),
                     snapshot: v.get_str("snapshot").map(str::to_string),
+                    capture_line: v
+                        .get_str("capture_line")
+                        .filter(|l| !l.is_empty() && !l.starts_with("0 of 0 "))
+                        .map(str::to_string),
                 },
                 None => RunResult {
                     name: name.clone(),
@@ -62,6 +68,7 @@ pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
                     text: "no result.json: the run was stopped before its end".into(),
                     dry_run: false,
                     snapshot: None,
+                    capture_line: None,
                 },
             }
         })
@@ -236,6 +243,9 @@ pub fn human(s: &Status) -> String {
                 let _ = write!(l, ": {}", r.text.lines().next().unwrap_or(""));
             }
             o.push(l);
+            if let Some(c) = &r.capture_line {
+                o.push(format!("    {c}"));
+            }
         }
     }
     match &s.backups {
@@ -307,6 +317,7 @@ pub fn doc(s: &Status) -> Value {
                 .set("text", r.text.as_str())
                 .set("dry_run", r.dry_run)
                 .set("snapshot", opt(&r.snapshot))
+                .set("capture_line", opt(&r.capture_line))
                 .build()
         })
         .collect();
@@ -400,7 +411,7 @@ mod tests {
 
     #[test]
     fn runs_read() {
-        let ok = br#"{"format": "bko-backup-run", "exit": 0, "code": "checked", "text": "", "dry_run": false, "snapshot": "abc"}"#;
+        let ok = br#"{"format": "bko-backup-run", "exit": 0, "code": "checked", "text": "", "dry_run": false, "snapshot": "abc", "capture_line": "2 of 3 file systems captured at one moment; /boot was read live and did not change"}"#;
         let bad = br#"{"format": "bko-backup-run", "exit": 4, "code": "target_absent", "text": "the backup drive isn't plugged in\nmore", "dry_run": true, "snapshot": null}"#;
         let runs: Vec<store::RunFolder> = (1..=7)
             .map(|i| {
@@ -420,6 +431,12 @@ mod tests {
         assert_eq!((r[1].exit, r[1].dry_run), (Some(4), true));
         assert_eq!(r[2].code, "no_result");
         assert_eq!(r[3].snapshot.as_deref(), Some("abc"));
+        assert!(
+            r[3].capture_line
+                .as_deref()
+                .is_some_and(|c| c.starts_with("2 of 3 "))
+        );
+        assert_eq!(r[1].capture_line, None);
         let s = Status {
             install_id: "i".into(),
             repository_id: "r".into(),

@@ -43,6 +43,10 @@ harness = false
 name = "tree_root"
 harness = false
 
+[[test]]
+name = "snap_root"
+harness = false
+
 [profile.release]
 lto = true
 strip = true

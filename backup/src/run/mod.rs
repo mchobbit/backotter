@@ -17,12 +17,20 @@
 //! (10); the read-back, an owed read first (11); the tag changes (12);
 //! damage (13); the store's files and the logs (15).
 //!
+//! The snapshots (6, 10: BB8's first part, snap/): listed before anything
+//! is made, the boot file systems' and small ones' listings, the locks
+//! checked right before and after, btrfs snapshots, the second dump
+//! compared; after the backup the snapshots removed, the listings again,
+//! a third dump for what was read live, the package databases; a check
+//! failed after the save tags the snapshot `inconsistent:WHAT` (open
+//! question 14).
+//!
 //! Left to later build steps, each said in every result or refused loudly:
 //! database hooks (5, 7: BB9) refuse a run whose config has any, and a
-//! pending post hook stops it; snapshots and the layout comparisons (6,
-//! 10: BB8) are not made, so every file system is read live and said so;
-//! forget and prune (14: BB11) are not run, said; the stick (16: BB10) is
-//! not written, said; a REST login (BB12) is refused.
+//! pending post hook stops it; ZFS and LVM snapshots (BB8's second part)
+//! are not made, those file systems read live and said so; forget and
+//! prune (14: BB11) are not run, said; the stick (16: BB10) is not
+//! written, said; a REST login (BB12) is refused.
 
 pub mod bundle;
 pub mod busy;
@@ -37,11 +45,12 @@ pub mod live;
 use crate::config::Target;
 use crate::exit::{Exit, Stop};
 use crate::installid::{self, InstallId};
-use crate::rustic::{AddFile, Backup, Cache, Dumped, Glob, Repo, Rustic, Snapshot};
+use crate::rustic::{AddFile, Backup, Cache, Dumped, Glob, Repo, Rustic, Snapshot, TagChange};
+use crate::snap;
 use crate::state::{self, State};
 use crate::store::{self, Machine, Store};
-use crate::system::{self, Capture, How};
-use crate::tree::{self, Origin, Plan, Setup};
+use crate::system;
+use crate::tree::{self, Plan, Setup};
 use bko_holt::json::Value;
 use decide::{NewestSystem, Verdict};
 use report::Report;
@@ -188,6 +197,53 @@ pub trait Host {
     fn build_tree(&mut self, plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop>;
     /// Step 10: the tree taken away; what is said.
     fn release_tree(&mut self) -> Vec<String>;
+    /// Step 6's facts for the snapshot list (each btrfs's room and the
+    /// devices that carry its UUID, the active swap files).  A host that
+    /// tells none: every btrfs is read live, said.
+    fn snap_facts(&mut self, layout: &Value) -> snap::Facts {
+        let _ = layout;
+        snap::Facts::default()
+    }
+    /// Step 6: the snapshots of SP made for the run STAMP, one group after
+    /// another, each said; what the tree binds from them.
+    ///
+    /// # Errors
+    ///
+    /// A snapshot or a view couldn't be made (exit 1); what was made is
+    /// taken away by `release_snapshots`.
+    fn take_snapshots(
+        &mut self,
+        sp: &snap::SnapPlan,
+        stamp: &str,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<snap::Taken, Stop> {
+        let _ = (stamp, say);
+        if sp.groups.is_empty() {
+            Ok(snap::Taken::default())
+        } else {
+            Err(failed("snapshot_failed", "this host makes no snapshots"))
+        }
+    }
+    /// Step 10 and every exit path: the snapshots and their views taken
+    /// away (the tree first); what is said.  Again: nothing.
+    fn release_snapshots(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The listing (names, sizes, mtimes, ctimes) of the file system the
+    /// system mounts at FROM, read live (steps 6 and 10).
+    ///
+    /// # Errors
+    ///
+    /// It can't be listed.
+    fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {
+        Err(format!("{from}: this host lists nothing"))
+    }
+    /// The package databases' marks (`listing::package_marks` of the live
+    /// `/`) for PATHS.
+    fn package_marks(&mut self, paths: &[String]) -> std::collections::BTreeMap<String, String> {
+        let _ = paths;
+        std::collections::BTreeMap::new()
+    }
     /// The exit path: the local target's file system synced (`syncfs`),
     /// so a drive pulled once the run says it is done keeps what it
     /// wrote; why not, when that failed.  Nothing for a REST target or
@@ -260,6 +316,16 @@ pub fn run(h: &mut dyn Host, o: &Options, rep: &mut Report) -> Result<usize, Sto
                     .unwrap_or_else(|| "?".into());
                 Err(failed("panic", format!("bko-backup panicked: {why}")))
             });
+    // Whatever step the run stopped at: the tree, then the snapshots,
+    // taken away (none left: nothing said).
+    if ctx.started {
+        for l in h.release_tree() {
+            rep.say(&format!("release: {l}"));
+        }
+        for l in h.release_snapshots() {
+            rep.say(&format!("release: {l}"));
+        }
+    }
     finish(h, rep, &mut ctx, &done);
     done
 }
@@ -666,12 +732,19 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     for l in h.others(&layout, &setup)? {
         rep.note(l);
     }
-    rep.capture = capture(&plan);
-    // 5-7: hooks (BB9: refused above when the config has any) and
-    // snapshots (BB8).
-    rep.note("snapshots are build step BB8: every file system is read live");
+    // 5, 7: hooks (BB9: refused above when the config has any).
+    // 6. The snapshots, listed before anything is made.
+    let facts = h.snap_facts(&layout);
+    let sp = snap::plan(&layout, &plan, &facts, &st.config.room);
+    for l in &sp.said {
+        rep.note(l.clone());
+    }
+    rep.capture = snap::capture(&sp, None);
     stopped(h)?;
     if dry {
+        for g in &sp.groups {
+            rep.say(&format!("would snapshot {}", g.shown()));
+        }
         for c in rep.capture.clone() {
             rep.say(&format!(
                 "would back up {} ({}): {}",
@@ -683,6 +756,8 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         rep.say(&format!("would back up into {}", opened.r.repo().shown()));
         return Ok(0);
     }
+    let window = snapshot_step(h, &sp, &req, &layout, ctx, rep)?;
+    let plan = snap::apply(&plan, &window.taken);
     // 8. The tree, and system.json in RAM.
     let tree_dir = h.build_tree(&plan, &mut |l| rep.say(l))?;
     let saved = backup_step(
@@ -692,6 +767,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         &layout,
         snapshot_root,
         &tree_dir,
+        &sp.top_level_paths(),
         &headers,
         &hdr_dir,
         rep,
@@ -700,7 +776,11 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     for l in h.release_tree() {
         rep.say(&format!("release: {l}"));
     }
+    for l in h.release_snapshots() {
+        rep.say(&format!("release: {l}"));
+    }
     let (doc_text, since) = saved?;
+    after_step(h, &sp, &window, &req, &mut opened, rep)?;
     stopped(h)?;
     // 11. Read-back.
     let host = host_of(&layout, &st.install_id);
@@ -744,6 +824,209 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         rep.note("the stick is build step BB10: no stick was written");
     }
     Ok(rep.partial)
+}
+
+/// What step 6 leaves for step 10: the snapshots' views, the first dump's
+/// shape, the "before" listings and package marks.
+struct Window {
+    taken: snap::Taken,
+    shape: snap::shape::Shape,
+    before: std::collections::BTreeMap<String, snap::listing::Listing>,
+    packages: Vec<String>,
+    marks: std::collections::BTreeMap<String, String>,
+}
+
+/// The dumps of steps 6 and 10: the first's disks, no header kept.
+fn dump_again(req: &bko_holt::DumpRequest) -> bko_holt::DumpRequest {
+    bko_holt::DumpRequest {
+        compact: true,
+        only: req.only.clone(),
+        keyboard_desktop: req.keyboard_desktop,
+        ..Default::default()
+    }
+}
+
+/// The package-manager locks checked again (step 6): held, exit 4 (what
+/// was made is removed on the way out).
+fn busy_again(h: &mut dyn Host, when: &str) -> Result<(), Stop> {
+    let busy = h.busy();
+    if busy.is_empty() {
+        return Ok(());
+    }
+    Err(Stop::new(
+        Exit::Deferred,
+        "busy",
+        format!(
+            "the system is busy {when}: {}; the timer tries again",
+            busy.join("; ")
+        ),
+    ))
+}
+
+/// A dump's layout, for a comparison.
+fn dump_shape(h: &mut dyn Host, req: &bko_holt::DumpRequest) -> Result<snap::shape::Shape, Stop> {
+    let text = h
+        .dump(req)
+        .map_err(|e| decide::dump_stop(e.code, &e.message))?;
+    let v = bko_holt::json::parse(&text)
+        .map_err(|e| failed("dump_failed", format!("the dump: {e:?}")))?;
+    Ok(snap::shape::shape(&v))
+}
+
+/// Run step 6: the "before" listings, the locks checked, the snapshots,
+/// the locks checked again, the second dump compared.
+fn snapshot_step(
+    h: &mut dyn Host,
+    sp: &snap::SnapPlan,
+    req: &bko_holt::DumpRequest,
+    layout: &Value,
+    ctx: &Ctx,
+    rep: &mut Report,
+) -> Result<Window, Stop> {
+    let mut before = std::collections::BTreeMap::new();
+    for e in sp.listed() {
+        let from = e.from.as_deref().unwrap_or(&e.path);
+        match h.listing(from) {
+            Ok(l) => {
+                before.insert(e.path.clone(), l);
+            }
+            Err(why) if e.listed == snap::Listed::Boot => {
+                return Err(failed(
+                    "boot_unlisted",
+                    format!(
+                        "the boot file system {} is read live and can't be listed ({why}): nothing saved",
+                        e.path
+                    ),
+                ));
+            }
+            Err(why) => rep.say(&format!("{} isn't listed ({why}): read live", e.path)),
+        }
+    }
+    busy_again(h, "right before the snapshots")?;
+    let packages = sp.package_paths();
+    let marks = h.package_marks(&packages);
+    let stamp = ctx
+        .logs
+        .as_ref()
+        .map_or_else(|| store::log_stamp(h.now()), |(_, n)| n.clone());
+    let taken = if sp.groups.is_empty() {
+        snap::Taken::default()
+    } else {
+        rep.say(&format!("snapshots for run {stamp}:"));
+        h.take_snapshots(sp, &stamp, &mut |l| rep.say(l))?
+    };
+    busy_again(h, "right after the snapshots (they are removed)")?;
+    stopped(h)?;
+    rep.say("reading the layout again (bko-holt dump)");
+    let shape = snap::shape::shape(layout);
+    let again = dump_shape(h, &dump_again(req))?;
+    let d = snap::shape::differences(&shape, &again, None);
+    if !d.is_empty() {
+        return Err(failed(
+            "layout_changed",
+            format!(
+                "the layout changed between the dump and the snapshots ({}): nothing saved; the timer tries again",
+                d.join("; ")
+            ),
+        ));
+    }
+    Ok(Window {
+        taken,
+        shape,
+        before,
+        packages,
+        marks,
+    })
+}
+
+/// Run step 10's checks, the tree and the snapshots released: the "after"
+/// listings, the third dump for what was read live, the package
+/// databases.  A failure tags the saved snapshot `inconsistent:WHAT`
+/// (open question 14; it stays `bko-unchecked`) and fails the run.
+fn after_step(
+    h: &mut dyn Host,
+    sp: &snap::SnapPlan,
+    w: &Window,
+    req: &bko_holt::DumpRequest,
+    opened: &mut Opened,
+    rep: &mut Report,
+) -> Result<(), Stop> {
+    let mut what: Vec<&str> = Vec::new();
+    let mut why: Vec<String> = Vec::new();
+    let mut unchanged = std::collections::BTreeSet::new();
+    for e in sp.listed() {
+        let Some(b) = w.before.get(&e.path) else {
+            continue;
+        };
+        let from = e.from.as_deref().unwrap_or(&e.path);
+        let c = match h.listing(from) {
+            Ok(a) => snap::listing::changes(b, &a),
+            Err(x) => vec![format!("can't be listed again: {x}")],
+        };
+        if c.is_empty() {
+            unchanged.insert(e.path.clone());
+        } else if e.listed == snap::Listed::Boot {
+            what.push("boot");
+            why.push(format!(
+                "the boot file system {} changed while it was read ({})",
+                e.path,
+                c.join("; ")
+            ));
+        } else {
+            rep.say(&format!(
+                "{} changed while it was read ({}): captured live",
+                e.path,
+                c.join("; ")
+            ));
+        }
+    }
+    rep.capture = snap::capture(sp, Some(&unchanged));
+    let scopes = sp.live_scopes();
+    if !scopes.is_empty() {
+        rep.say("reading the layout a third time (bko-holt dump), for what was read live");
+        let d =
+            snap::shape::differences(&w.shape, &dump_shape(h, &dump_again(req))?, Some(&scopes));
+        if !d.is_empty() {
+            what.push("layout");
+            why.push(format!(
+                "the layout of what was read live changed during the read ({})",
+                d.join("; ")
+            ));
+        }
+    }
+    if !w.packages.is_empty() {
+        let m = snap::listing::moved(&w.marks, &h.package_marks(&w.packages));
+        if !m.is_empty() {
+            what.push("packages");
+            why.push(format!(
+                "a package database moved while the root was read live ({})",
+                m.join("; ")
+            ));
+        }
+    }
+    what.dedup();
+    if what.is_empty() {
+        return Ok(());
+    }
+    let mut msg = why.join("; ");
+    if let Some(id) = rep.id.clone() {
+        let tags: Vec<String> = what.iter().map(|w| format!("inconsistent:{w}")).collect();
+        match opened.r.tag(&id, &TagChange::Add(tags.clone())) {
+            Ok(s) => {
+                rep.say(&format!(
+                    "{}: snapshot {id} is now {}",
+                    tags.join(", "),
+                    s.id
+                ));
+                rep.id = Some(s.id);
+            }
+            Err(e) => msg = format!("{msg}; it couldn't be tagged {}: {e}", tags.join(", ")),
+        }
+    }
+    Err(failed(
+        "inconsistent",
+        format!("{msg}; {} stays bko-unchecked", rep.snapshot_words()),
+    ))
 }
 
 /// Bytes zeroed when dropped (LUKS2 headers read for a comparison: no
@@ -978,22 +1261,6 @@ fn hardware_check(o: &Opened, layout: &Value, now: i64, rep: &mut Report) -> Res
     }
 }
 
-/// Step 4's capture table, until BB8's snapshots: a live source `live`, a
-/// hint's or a dataset nothing mounts `quiescent`.
-pub fn capture(plan: &Plan) -> Vec<Capture> {
-    plan.entries
-        .iter()
-        .map(|e| Capture {
-            path: e.path.clone(),
-            fstype: e.fstype.clone(),
-            how: match e.origin {
-                Origin::Live { .. } => How::Live,
-                Origin::Hint(_) | Origin::Unmounted(_) => How::Quiescent,
-            },
-        })
-        .collect()
-}
-
 /// The snapshots' host (`--host`): the dump's host name, else the install
 /// ID.
 pub fn host_of(layout: &Value, id: &InstallId) -> String {
@@ -1004,11 +1271,17 @@ pub fn host_of(layout: &Value, id: &InstallId) -> String {
 }
 
 /// Run step 9's excludes and tags: setup's folders (their contents, each
-/// tagged `excluded:PATH`), the cache's contents, `/.bko-backup-snap`, and
-/// an existing `/.bko-holt` whole (the B6 rule: the layout has no raw
-/// volumes, which special.rs refuses; its own files go in by
-/// `--add-file`).
-pub fn excludes(cfg_excludes: &[String], cache: &Path, tree: &Path) -> (Vec<Glob>, Vec<String>) {
+/// tagged `excluded:PATH`), the cache's contents, `/.bko-backup-snap` and
+/// the one in each btrfs top level the tree has at TOPS (its snapshot,
+/// made after the run's folder, holds the folder), and an existing
+/// `/.bko-holt` whole (the B6 rule: the layout has no raw volumes, which
+/// special.rs refuses; its own files go in by `--add-file`).
+pub fn excludes(
+    cfg_excludes: &[String],
+    cache: &Path,
+    tree: &Path,
+    tops: &[String],
+) -> (Vec<Glob>, Vec<String>) {
     let mut globs = Vec::new();
     let mut tags = Vec::new();
     for e in cfg_excludes {
@@ -1019,6 +1292,12 @@ pub fn excludes(cfg_excludes: &[String], cache: &Path, tree: &Path) -> (Vec<Glob
         globs.push(Glob::Contents(c.to_string()));
     }
     globs.push(Glob::Whole(BTRFS_SNAP.into()));
+    for t in tops {
+        let g = format!("{}{BTRFS_SNAP}", t.trim_end_matches('/'));
+        if g != BTRFS_SNAP {
+            globs.push(Glob::Whole(g));
+        }
+    }
     if tree.join(".bko-holt").symlink_metadata().is_ok() {
         globs.push(Glob::Whole("/.bko-holt".into()));
     }
@@ -1041,6 +1320,7 @@ fn backup_step(
     layout: &Value,
     snapshot_root: Value,
     tree_dir: &Path,
+    tops: &[String],
     headers: &[KeptHeader],
     hdr_dir: &Path,
     rep: &mut Report,
@@ -1095,7 +1375,7 @@ fn backup_step(
     let text = system::render(&doc).map_err(|e| failed("system_json", e))?;
     state::write_file(&paths.work, "system.json", text.as_bytes())
         .map_err(|e| failed("work", e))?;
-    let (globs, tags) = excludes(&st.config.excludes, &paths.cache, tree_dir);
+    let (globs, tags) = excludes(&st.config.excludes, &paths.cache, tree_dir, tops);
     let mut add_files = vec![AddFile {
         at: SYSTEM_JSON_AT.into(),
         file: paths.work.join("system.json"),

@@ -261,7 +261,7 @@ mod linux {
         let base = Path::new("/run/bko-backup/sweep");
         for (n, m) in mounts.iter().enumerate() {
             let dir = base.join(n.to_string());
-            if let Err(e) = std::fs::create_dir_all(&dir) {
+            if let Err(e) = private_dirs(&dir) {
                 s.failed.push(format!("{}: {e}", dir.display()));
                 continue;
             }
@@ -292,6 +292,32 @@ mod linux {
 
     fn fd_path(f: &File) -> String {
         format!("/proc/self/fd/{}", f.as_raw_fd())
+    }
+
+    /// DIR and the folders above it up to `/run/bko-backup` made 0700
+    /// (the BB5 review: where the sweep mounts a top level is root's and
+    /// closed to every other user), each checked so, never through a link.
+    fn private_dirs(dir: &Path) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| e.to_string())?;
+        let mut at = Some(dir);
+        while let Some(d) = at.filter(|d| d.starts_with("/run/bko-backup/sweep")) {
+            let m = std::fs::symlink_metadata(d).map_err(|e| e.to_string())?;
+            if !m.is_dir() || m.uid() != 0 || m.mode() & 0o077 != 0 {
+                return Err(format!(
+                    "{} isn't a folder of root's closed to others (owner {}, mode {:o})",
+                    d.display(),
+                    m.uid(),
+                    m.mode() & 0o7777
+                ));
+            }
+            at = d.parent();
+        }
+        Ok(())
     }
 
     /// NAME in the folder DIR holds, opened as a directory, never through a

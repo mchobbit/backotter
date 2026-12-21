@@ -86,7 +86,8 @@ pub struct Built {
     pub path: String,
     pub fstype: String,
     pub source: String,
-    /// `live`, `hint` or `unmounted`.
+    /// `live`, `hint`, `unmounted`, `snapshot` (a btrfs snapshot's view),
+    /// `view` (a live subvolume's view) or `nested` (a nested subvolume's).
     pub how: &'static str,
 }
 
@@ -292,6 +293,8 @@ impl Tree {
         for (n, e) in plan.entries.iter().enumerate() {
             let (from, how) = match &e.origin {
                 Origin::Live { from } => (from.clone(), "live"),
+                Origin::View(v) => (v.at.clone(), if v.snapshot { "snapshot" } else { "view" }),
+                Origin::Nested(v) => (v.at.clone(), "nested"),
                 Origin::Hint(h) | Origin::Unmounted(h) => {
                     let dir = o.hint_dir.join(n.to_string());
                     make_dir_700(&dir)?;
@@ -331,6 +334,17 @@ impl Tree {
                 e.source,
                 match how {
                     "live" => format!("bound from {from}"),
+                    "snapshot" => format!("bound from its snapshot ({})", src.root),
+                    "view" => format!("bound from its live subvolume ({})", src.root),
+                    "nested" => format!(
+                        "bound from {} ({}), a nested subvolume's",
+                        if matches!(&e.origin, Origin::Nested(v) if v.snapshot) {
+                            "its snapshot"
+                        } else {
+                            "the live subvolume"
+                        },
+                        src.root
+                    ),
                     "hint" => "mounted read-only as the dump's hint says".to_string(),
                     _ => "mounted read-only (nothing mounts it)".to_string(),
                 }
@@ -367,7 +381,9 @@ impl Tree {
             hidden = std::fs::read_dir(fd_path(&at))
                 .map_err(|x| failed(format!("{}: {x}", e.path)))?
                 .count();
-            if hidden > 0 && !matches!(e.origin, Origin::Live { .. }) {
+            // A snapshot's view or a nested subvolume's stands where the
+            // running system's mount is: what it hides, the system's hides.
+            if hidden > 0 && matches!(e.origin, Origin::Hint(_) | Origin::Unmounted(_)) {
                 return Err(refused(
                     "tree_hidden",
                     format!(
@@ -688,6 +704,17 @@ fn make_dir_700(d: &Path) -> Result<(), Stop> {
 /// subvolume's own root (the dump's `subvol`), a ZFS dataset's root.  Its type and
 /// source are the dump's.
 fn check_source(e: &Entry, src: &Mount, how: &str) -> Result<(), Stop> {
+    // A view the run made: its file system's type, and exactly the root
+    // (the snapshot, or the live subvolume) it was made of.
+    if let Origin::View(v) | Origin::Nested(v) = &e.origin {
+        if src.fstype != e.fstype || src.root != v.root {
+            return Err(failed(format!(
+                "{}: {} is a {} mount of {} now, not the {} view of {} the run made",
+                e.path, v.at, src.fstype, src.root, e.fstype, v.root
+            )));
+        }
+        return Ok(());
+    }
     if src.fstype != e.fstype {
         return Err(failed(format!(
             "{}: {} is a {} mount now, not the dump's {}",

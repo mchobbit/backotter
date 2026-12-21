@@ -706,7 +706,59 @@ in each; section 8.2 of openkylin-custom.md):
   btrfs space and grubenv's `boot_counter`.
 - **check-boot** wants that same `/`, and `ostree admin status`'s
   deployments (stateroot, checksum and serial, in order) to be the
-  baseline's, none staged.
+  baseline's, none staged, with the booted one (from the kernel's
+  `ostree=`) marked `*`.  The command line is the booted BLS entry's
+  `options` followed by the words GRUB adds after them (kylin's
+  `15_ostree` writes `/etc/default/grub`'s `GRUB_CMDLINE_LINUX` and
+  `_DEFAULT` there: `quiet splash loglevel=0 ... resume=UUID=...` on the
+  A100), the same words as at the baseline's boot (its `cmdline` less its
+  entry's options; a baseline whose command line doesn't start with them is
+  compared exactly, as elsewhere).  And `/boot/grub` must hold nothing of
+  `reboot-other`'s (below): no `custom.cfg` whose first line is
+  `# bko-bs1: `, no `next_entry` in grubenv the baseline's record lacks.
+- **The rollback boots too**, unattended (`bs1-kylin-other`, sent over SSH
+  on stdin as `bs1-release` is; the design is ht1.sh's for the HoltTest
+  guests, docs/design/openkylin.md, "How openKylin's GRUB picks the entry").
+  openKylin has no tool that boots the other deployment once, and its
+  grub.cfg has no plain entry for the rollback (only "Factory Restore", whose
+  `factory-restore` would wipe the system back to the factory state after a
+  y/n on Plymouth), so after `verify` passes:
+
+      backshot1 --on a100 reboot-other          the rollback, once
+      backshot1 --on a100 check-boot NAME       BOOT: rollback: PASS
+      backshot1 --on a100 restart               the default again
+      backshot1 --on a100 check-boot NAME       BOOT: default: PASS
+
+  `reboot-other` checks it is openKylin, then (`set`) writes
+  `/boot/grub/custom.cfg`, first line `# bko-bs1: one boot of DEPLOYMENT`,
+  with one entry, `--id bko-bs1-rollback`: the body of grub.cfg's entry
+  for the rollback, less kybackup's mode words (refused if `backup` or
+  `restore` is still on its `linux` line); then `grub-editenv
+  /boot/grub/grubenv set next_entry=bko-bs1-rollback`.  It refuses, and
+  changes nothing, unless this boot is the default (`ostree admin
+  status`'s first, booted), the entry leads to the deployment listed second
+  (the rollback) and to no third, grubenv is there and not empty, and there
+  is no `custom.cfg` and no `next_entry` yet.  Then the drive is let go and
+  the next boot waited for, as `restart` does.  GRUB boots the entry once
+  and empties `next_entry`; in that boot `reboot-other` deletes its
+  `custom.cfg` and unsets `next_entry` (`undo`: `/boot/grub` byte for byte
+  as before, the install's empty 1024-byte grubenv), and fails unless the
+  deployment booted is the one it set.  So the way back needs nothing of
+  its own: `next_entry` is one-shot, and a plain `restart` (or any reboot,
+  by hand too) starts the default.  Only the restored system's
+  `/boot/grub/custom.cfg` and grubenv are written, for one boot, after
+  `verify` passed.
+
+  Should `reboot-other` stop before the rollback boot is up (the drive not
+  let go, the boot not answering, its SSH refused: then the console, and a
+  reboot by hand starts the default), `backshot1 --on a100 reboot-other
+  --undo` takes out what is left, in any boot: `custom.cfg` only if its
+  first line is ours, `next_entry` only if it is ours or the empty one GRUB
+  leaves (another's is left alone, and `--undo` fails).  Run it before any
+  later `verify`: until then the manifest sees `custom.cfg` added and
+  grubenv changed, and `check-boot` fails on them.  `stage` again first
+  where the drive's `bs1-ostree` is older than this (2026-12-21): the
+  command-line and leftover checks are in it.
 - `/backup` (KYLIN-BACKUP) is fstab's `noauto`: `bko-holt dump` lists it
   with a read-only mount hint, and the tree mounts it so
   (`kylin_backup_hinted`); before the dump, `check_coverage` names it and

@@ -106,6 +106,12 @@
 #                                 --reboot-other: its flag is sticky, so a
 #                                 second one comes back): the drive let go and
 #                                 the next boot waited for, as restart does
+#                                 openKylin: boot the rollback deployment once
+#                                 (bs1-kylin-other: custom.cfg and next_entry,
+#                                 taken out again in that boot); restart comes
+#                                 back to the default
+#   backshot1 reboot-other --undo openKylin: take out what reboot-other left in
+#                                 /boot/grub, should it have stopped half-way
 #
 # Hands-free (README.md, "The hands-free cycle"):
 #
@@ -1078,6 +1084,40 @@ reboot_host() {
     "$0" wait-host
     now=$(on_host "$idcmd" </dev/null) && [[ -n $now ]] || die "$HOST answers, but not with its boot id: can't tell whether it restarted"
     [[ $now != "$boot" ]] || die "$HOST is still in the same boot: it never restarted"
+}
+# kylin_other [--undo]: reboot-other on openKylin (README.md, "openKylin 3.0
+# SP1"), by bs1-kylin-other, sent on SSH's stdin as bs1-release is (the
+# drive is let go before the reboot).  openKylin has no tool that boots its
+# rollback deployment once, and no GRUB entry boots it plainly, so: probe
+# (dies on anything but openKylin), lane_guard, set (/boot/grub/custom.cfg
+# with one entry for the rollback, grubenv's next_entry set to it; it
+# refuses, changing nothing, unless this boot is the default and nothing of
+# the kind is there yet), then restart's reboot (reboot_host, RESTART); in
+# that boot, undo (custom.cfg deleted, the next_entry GRUB emptied unset:
+# /boot/grub as it was), and the deployment booted must be the one set
+# named.  next_entry is one-shot, so a plain restart comes back to the
+# default.  --undo alone: undo, for a reboot-other that stopped before the
+# rollback boot was up (any boot, the default's too).
+kylin_other() {
+    local dep now
+    on_host "sh -s -- probe" <"$here/bs1-kylin-other" ||
+        die "$HOST isn't SteamOS (with holo-reboot or steamos-reboot) or openKylin (with grub-editenv)"
+    lane_guard host
+    if [[ $1 == --undo ]]; then
+        on_host "sh -s -- undo" <"$here/bs1-kylin-other" || die "openKylin: not all of reboot-other's is out of /boot/grub (above)"
+        return
+    fi
+    if ! dep=$(on_host "sh -s -- set" <"$here/bs1-kylin-other") || [[ -z $dep ]]; then
+        die "openKylin: the rollback's boot isn't set up (above), not restarted (a refusal changes nothing; after a lost connection: backshot1 reboot-other --undo)"
+    fi
+    echo "openKylin: the next boot starts the rollback deployment $dep, once (/boot/grub/custom.cfg and grubenv's next_entry); should this stop before that boot is up: backshot1 reboot-other --undo"
+    reboot_host "$RESTART"
+    on_host "sh -s -- undo" <"$here/bs1-kylin-other" ||
+        die "openKylin: this boot couldn't take reboot-other's custom.cfg and next_entry out of /boot/grub (above): backshot1 reboot-other --undo"
+    now=$(on_host "sh -s -- booted" <"$here/bs1-kylin-other") || die "can't read which deployment $HOST booted"
+    [[ $now == "$dep" ]] ||
+        die "openKylin: this boot started ${now:-nothing}, not the rollback $dep: GRUB didn't take the entry; /boot/grub is as it was (look at the console)"
+    echo "openKylin: this boot is the rollback $dep, /boot/grub as it was: backshot1 check-boot NAME, then backshot1 restart for the default"
 }
 # RESTART: the installed system's reboot, for reboot_host (restart, and
 # reboot when the installed system is what is up).  FreeBSD's and GhostBSD's
@@ -2085,13 +2125,17 @@ check-boot)
     on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
     ;;
 reboot-other)
+    [[ $# -eq 1 || ( $# -eq 2 && $2 == --undo ) ]] || usage_err "usage: backshot1 reboot-other [--undo]"
     # SteamOS's own tool (docs/design/steamos.md, Decision 7): it sets
     # boot-other on this slot's boot record and asks for the other one, on
     # the ESP only.  3.8.14 has only steamos-reboot.  The drive is let go
-    # first, and the next boot waited for, as restart does.
+    # first, and the next boot waited for, as restart does.  Anything but
+    # SteamOS: openKylin's arm (kylin_other), which refuses any other system.
     # shellcheck disable=SC2016  # expanded on the host
-    on_host 'grep -qx "ID=steamos" /etc/os-release && { command -v holo-reboot || command -v steamos-reboot; } >/dev/null' </dev/null ||
-        die "$HOST isn't SteamOS, or has neither holo-reboot nor steamos-reboot"
+    if [[ $# -eq 2 ]] || ! on_host 'grep -qx "ID=steamos" /etc/os-release && { command -v holo-reboot || command -v steamos-reboot; } >/dev/null' </dev/null; then
+        kylin_other "${2:-}"
+        exit
+    fi
     lane_guard host
     # shellcheck disable=SC2016  # expanded on the host
     reboot_host 'r=$(command -v holo-reboot || command -v steamos-reboot); sync; "$r" --reboot-other || echo "$r --reboot-other: exit $?" >&2'

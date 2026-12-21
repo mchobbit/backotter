@@ -2008,8 +2008,19 @@ Results (2026-12-20):
   dumps agree (0 differences, 26 ignored, of 1090 fields). Report:
   chopin:/bkoscratch/holttest1d/okc1/openkylin-custom/report.txt; Test2
   ledger row chopin-20261220T214724Z-c4edad32.
-- Not done: the A100 rollback deployment's boot (`check-boot`, needs the
-  console).
+- The A100 rollback deployment's boot no longer needs the console
+  (2026-12-21): `backshot1 reboot-other` has an openKylin arm,
+  `bs1-kylin-other`, ht1.sh's custom.cfg and `next_entry` design with its
+  own id `bko-bs1-rollback` and first line `# bko-bs1: `, taken out again
+  in the rollback boot (`reboot-other --undo` for one that stopped
+  half-way); the way back is a plain `restart`.  `bs1-ostree boot-check`
+  on openKylin now takes the words GRUB adds after the BLS entry's options
+  (the A100's `quiet splash loglevel=0 ...`, which its exact comparison
+  would have failed on, default boot included), checks that `ostree admin
+  status` marks the booted deployment, and fails on a leftover of
+  reboot-other's (README.md, "openKylin 3.0 SP1").  Not run on the A100
+  yet: `stage`, then reboot-other, check-boot NAME, restart, check-boot
+  NAME.
 
 ## Rehearsal (QEMU, on a KVM host)
 

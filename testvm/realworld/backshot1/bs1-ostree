@@ -28,8 +28,11 @@ reads `ostree admin status` (nothing staged, the first deployment the booted
 one); the record's grubenv is `grub-editenv /boot/grub/grubenv list` when
 that file is there, and it has one more key, `rootfs TYPE` (the physical
 root's file system type); boot-check wants / to be the booted deployment's
-directory on a file system of that type, not composefs, and `ostree admin
-status`'s deployments to be the baseline's, none staged.
+directory on a file system of that type, not composefs, `ostree admin
+status`'s deployments to be the baseline's, none staged, with the booted
+one marked, the command line the entry's options followed by the words
+GRUB added at the baseline's boot (grub_words), and nothing of backshot1
+reboot-other's left in /boot/grub (kylin_other_left).
 
 TREE is BackShot1's fstab tree (bs1-common's make_tree): the physical root,
 with /boot, /home and /var as fstab mounts them.  BASELINE is a run's
@@ -372,12 +375,63 @@ def parse(path):
     return keyed
 
 
+# openKylin's GRUB directory, and the first line of the custom.cfg that
+# backshot1 reboot-other writes there (bs1-kylin-other).
+KYLIN_GRUB = "/boot/grub"
+KYLIN_OTHER_MARK = "# bko-bs1: "
+
+
+def grub_words(base):
+    """openKylin: the words GRUB adds after a BLS entry's options (kylin's
+    15_ostree writes /etc/default/grub's GRUB_CMDLINE_LINUX and _DEFAULT
+    after them), as the baseline's boot shows them: its command line less
+    its booted entry's options, which start it.  None where they don't."""
+    b = (base.get("booted") or ["-"])[0]
+    opts = entry_options(base, b)
+    cmd = (base.get("cmdline") or [None])[0]
+    if cmd is None or len(opts) != 1:
+        return None
+    o, c = opts[0].split(), cmd.split()
+    return c[len(o):] if c[:len(o)] == o else None
+
+
+def entry_options(base, dep):
+    """The options lines of the baseline's BLS entries that lead to DEP."""
+    return [v.split(" ", 2)[2][len("options="):] for v in base.get("entry", [])
+            if len(v.split(" ", 2)) == 3 and v.split(" ", 2)[1] == dep]
+
+
+def kylin_other_left(base, grub=KYLIN_GRUB):
+    """What backshot1 reboot-other left in openKylin's GRUB directory, each a
+    line: its custom.cfg (by the first line), or a next_entry line in
+    grubenv that the baseline's record hasn't (reboot-other's, or the empty
+    one GRUB leaves after booting it).  grubenv is read as GRUB writes it,
+    KEY=VALUE lines and # padding."""
+    left = []
+    try:
+        with open(os.path.join(grub, "custom.cfg"), encoding="utf-8", errors="replace") as f:
+            if f.readline().startswith(KYLIN_OTHER_MARK):
+                left.append(f"{grub}/custom.cfg (reboot-other's)")
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(grub, "grubenv"), encoding="utf-8", errors="replace") as f:
+            now = [ln for ln in f.read().splitlines() if ln.startswith("next_entry=")]
+    except OSError:
+        now = []
+    before = [v for v in base.get("grubenv", []) if v.startswith("next_entry=")]
+    if now != before:
+        left.append(f"{grub}/grubenv's {' '.join(now) or 'no next_entry'} (the baseline's: {' '.join(before) or 'none'})")
+    return left
+
+
 def boot_check(baseline, now_booted=None, cmdline=None, hostname=None, selinux=None, rpm=None, root_fs=None,
-               openkylin=None, admin=None):
+               openkylin=None, admin=None, grub=KYLIN_GRUB):
     """(kind, lines, ok): which of the baseline's deployments this boot
     started, and the checks of it against the baseline's record.  On
-    openKylin ROOT_FS is / 's [FSTYPE, FSROOT] and ADMIN `ostree admin
-    status`'s text (for tests); elsewhere ROOT_FS is [FSTYPE, SOURCE]."""
+    openKylin ROOT_FS is / 's [FSTYPE, FSROOT], ADMIN `ostree admin
+    status`'s text and GRUB its GRUB directory (for tests); elsewhere ROOT_FS
+    is [FSTYPE, SOURCE]."""
     if openkylin is None:
         openkylin = is_openkylin()
     base = parse(baseline)
@@ -405,9 +459,18 @@ def boot_check(baseline, now_booted=None, cmdline=None, hostname=None, selinux=N
 
     check(now_booted in deps, f"the booted deployment {now_booted} is one of the baseline's")
     host = dict(w.split("=", 1) for w in deps.get(now_booted, "").split()[1:] if "=" in w).get("hostname", "-")
-    opts = [v.split(" ", 2)[2][len("options="):] for v in base.get("entry", []) if len(v.split(" ", 2)) == 3 and v.split(" ", 2)[1] == now_booted]
+    opts = entry_options(base, now_booted)
     karg_line = kargs(cmdline)
-    check(len(opts) == 1 and karg_line == opts[0], f"the kernel command line is its BLS entry's from the baseline: {karg_line}")
+    extra = grub_words(base) if openkylin else None
+    if extra:
+        # openKylin's GRUB adds its own words after the entry's options: the
+        # same as at the baseline's boot (reboot-other's entry for the
+        # rollback is grub.cfg's, less kybackup's mode word).
+        check(len(opts) == 1 and karg_line.split() == opts[0].split() + extra,
+              f"the kernel command line is its BLS entry's from the baseline, then GRUB's words as at the baseline's boot "
+              f"({' '.join(extra)}): {karg_line}")
+    else:
+        check(len(opts) == 1 and karg_line == opts[0], f"the kernel command line is its BLS entry's from the baseline: {karg_line}")
     if host != "-":
         check(hostname == host, f"the hostname is its etc/hostname's from the baseline ({host}): {hostname}")
     check(selinux == (base.get("selinux") or ["-"])[0], f"SELinux is as before: {selinux}")
@@ -421,6 +484,12 @@ def boot_check(baseline, now_booted=None, cmdline=None, hostname=None, selinux=N
         ids = lambda deps: [(d["stateroot"], d["id"]) for d in deps]
         check(bool(now) and ids(now) == ids(before) and not any(d["note"] == "staged" for d in now),
               "ostree's deployments are the baseline's: none staged or new")
+        marked = [d["id"] for d in now if d["booted"]]
+        check(marked == [os.path.basename(now_booted or "-")],
+              f"ostree admin status marks the same deployment booted: {' '.join(marked) or 'none'}")
+        left = kylin_other_left(base, grub)
+        check(not left, "/boot/grub has nothing of backshot1 reboot-other's left"
+              + (f": {'; '.join(left)} (backshot1 reboot-other --undo)" if left else ""))
     else:
         check(root_fs == ["overlay", "composefs"], f"/ is a composefs overlay: {' '.join(root_fs) or 'nothing'}")
         check(rpm == base.get("rpm-ostree", []), "rpm-ostree's deployments are the baseline's: none staged or new")

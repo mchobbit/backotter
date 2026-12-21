@@ -454,12 +454,17 @@ class TestOpenKylinBootCheck(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.t)
         self.base = self.t / "deployments.txt"
         self.base.write_text(OKY_BASELINE)
+        # /boot/grub as the install leaves it: an empty grubenv, no custom.cfg.
+        self.grub = self.t / "grub"
+        self.grub.mkdir()
+        (self.grub / "grubenv").write_text("# GRUB Environment Block\n" + "#" * 999)
 
-    def check(self, booted, n, root_fs=None, admin=ADMIN, **kw):
-        args = dict(hostname="openkylin", selinux="-", openkylin=True, admin=admin,
+    def check(self, booted, n, root_fs=None, admin=ADMIN, extra="", **kw):
+        args = dict(hostname="openkylin", selinux="-", openkylin=True, admin=admin, grub=str(self.grub),
                     root_fs=root_fs if root_fs is not None else ["xfs", f"/{booted}"])
         args.update(kw)
-        return T.boot_check(str(self.base), booted, f"BOOT_IMAGE=/ostree/x/vmlinuz root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/{n}", **args)
+        return T.boot_check(str(self.base), booted,
+                            f"BOOT_IMAGE=/ostree/x/vmlinuz root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/{n}{extra}", **args)
 
     def test_default_and_rollback_on_xfs(self):
         kind, lines, ok = self.check(OKY1, 0)
@@ -505,10 +510,88 @@ class TestOpenKylinBootCheck(unittest.TestCase):
         run = fake_run({"findmnt": f"xfs /{OKY1}\n", "ostree": ADMIN}, calls)
         with mock.patch.object(T.subprocess, "run", run), mock.patch.object(T, "is_openkylin", lambda: True):
             _, lines, ok = T.boot_check(str(self.base), OKY1, "root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/0",
-                                        hostname="openkylin")
+                                        hostname="openkylin", grub=str(self.grub))
         self.assertTrue(ok, lines)
         self.assertEqual(sorted(c[0] for c in calls), ["findmnt", "getenforce", "ostree"])
         self.assertIn(["findmnt", "-rno", "FSTYPE,FSROOT", "/"], calls)
+
+    # The A100's baseline (openkylin-3.0-20261220-183353): GRUB's own words
+    # after the BLS entry's options.
+    GRUB_WORDS = " quiet splash loglevel=0 psi=1 resume=UUID=e9e5"
+
+    def with_cmdline(self):
+        self.base.write_text(OKY_BASELINE + f"cmdline root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/0{self.GRUB_WORDS}\n")
+
+    def test_grubs_words_after_the_entrys_options(self):
+        """The default's and the rollback's command lines are each entry's
+        options, then the words GRUB added at the baseline's boot."""
+        self.with_cmdline()
+        kind, lines, ok = self.check(OKY1, 0, extra=self.GRUB_WORDS)
+        self.assertEqual((kind, ok), ("default", True), lines)
+        self.assertIn("  ok    the kernel command line is its BLS entry's from the baseline, then GRUB's words as at the "
+                      "baseline's boot (quiet splash loglevel=0 psi=1 resume=UUID=e9e5): root=UUID=r rw "
+                      f"ostree=/ostree/boot.0/openkylin/b/0{self.GRUB_WORDS}", lines)
+        kind, lines, ok = self.check(OKY0, 1, admin=ADMIN_ROLLBACK_BOOTED, extra=self.GRUB_WORDS)
+        self.assertEqual((kind, ok), ("rollback", True), lines)
+        self.assertIn(f"  ok    ostree admin status marks the same deployment booted: {CSUM}.0", lines)
+        # Without them, with others, in another order, or kybackup's mode word kept.
+        for extra in ("", " quiet splash", self.GRUB_WORDS + " factory-restore", " splash quiet loglevel=0 psi=1 resume=UUID=e9e5"):
+            _, lines, ok = self.check(OKY0, 1, admin=ADMIN_ROLLBACK_BOOTED, extra=extra)
+            self.assertFalse(ok, extra)
+            self.assertEqual([ln for ln in lines if ln.startswith("  FAIL")][0][:39], "  FAIL  the kernel command line is its ", lines)
+
+    def test_baseline_cmdline_not_the_entrys(self):
+        # A baseline whose command line doesn't start with its entry's
+        # options: the exact comparison, as before.
+        self.base.write_text(OKY_BASELINE + "cmdline quiet root=UUID=r rw ostree=/ostree/boot.0/openkylin/b/0\n")
+        _, lines, ok = self.check(OKY1, 0)
+        self.assertTrue(ok, lines)
+        _, lines, ok = self.check(OKY1, 0, extra=" quiet")
+        self.assertFalse(ok)
+        self.assertIn("  FAIL  the kernel command line is its BLS entry's from the baseline: root=UUID=r rw "
+                      "ostree=/ostree/boot.0/openkylin/b/0 quiet", lines)
+
+    def test_not_elsewhere(self):
+        # Fedora's ostree: the exact comparison still, whatever the baseline's cmdline.
+        base = BASELINE + "cmdline ostree=/ostree/boot.1/default/b/0 root=UUID=x rw bko.rollback=1 quiet\n"
+        self.base.write_text(base)
+        _, lines, ok = T.boot_check(str(self.base), DEP0, "ostree=/ostree/boot.1/default/b/1 root=UUID=x rw quiet",
+                                    hostname="kinoite44", selinux="Enforcing", rpm=RPM, root_fs=["overlay", "composefs"],
+                                    openkylin=False)
+        self.assertFalse(ok)
+        self.assertFalse(any("GRUB's words" in ln or "reboot-other" in ln or "marks the same" in ln for ln in lines), lines)
+
+    def test_admin_status_marks_another(self):
+        _, lines, ok = self.check(OKY1, 0, admin=ADMIN_ROLLBACK_BOOTED)
+        self.assertFalse(ok)
+        self.assertIn(f"  FAIL  ostree admin status marks the same deployment booted: {CSUM}.0", lines)
+        _, lines, ok = self.check(OKY1, 0, admin=ADMIN.replace("* ", "  "))
+        self.assertIn("  FAIL  ostree admin status marks the same deployment booted: none", lines)
+
+    def test_reboot_others_leftovers(self):
+        """Its custom.cfg, or a next_entry the baseline lacked (reboot-other's,
+        or the empty one GRUB leaves), fail; another's custom.cfg doesn't."""
+        ok_line = "  ok    /boot/grub has nothing of backshot1 reboot-other's left"
+        _, lines, ok = self.check(OKY1, 0)
+        self.assertIn(ok_line, lines)
+        (self.grub / "custom.cfg").write_text("# bko-bs1: one boot of /sysroot/x.0 (backshot1 reboot-other)\nmenuentry x {\n}\n")
+        _, lines, ok = self.check(OKY1, 0)
+        self.assertFalse(ok)
+        self.assertIn(f"  FAIL  /boot/grub has nothing of backshot1 reboot-other's left: {self.grub}/custom.cfg "
+                      "(reboot-other's) (backshot1 reboot-other --undo)", lines)
+        (self.grub / "custom.cfg").write_text("menuentry mine {\n}\n")
+        _, lines, ok = self.check(OKY1, 0)
+        self.assertTrue(ok, lines)
+        for env in ("next_entry=\n", "next_entry=bko-bs1-rollback\n"):
+            (self.grub / "grubenv").write_text("# GRUB Environment Block\n" + env + "#" * (999 - len(env)))
+            _, lines, ok = self.check(OKY1, 0)
+            self.assertFalse(ok, env)
+            self.assertIn(f"  FAIL  /boot/grub has nothing of backshot1 reboot-other's left: {self.grub}/grubenv's "
+                          f"{env.strip()} (the baseline's: none) (backshot1 reboot-other --undo)", lines)
+        # One the baseline had too.
+        self.base.write_text(OKY_BASELINE + "grubenv next_entry=bko-bs1-rollback\n")
+        _, lines, ok = self.check(OKY1, 0)
+        self.assertTrue(ok, lines)
 
 
 if __name__ == "__main__":

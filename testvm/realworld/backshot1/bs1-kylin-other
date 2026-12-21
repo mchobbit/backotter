@@ -1,0 +1,173 @@
+#!/bin/sh
+# BackShot1: one boot of openKylin's rollback deployment, for `backshot1
+# reboot-other` (README.md, "openKylin 3.0 SP1"; the design is ht1.sh's
+# OSTREE_OTHER and OSTREE_UNSET, docs/design/openkylin.md, "How openKylin's
+# GRUB picks the entry").  As root, on the installed openKylin.  backshot1
+# sends it over SSH (sh -s -- WORD), never from the drive, which
+# reboot-other lets go before the reboot.
+#
+# Usage: bs1-kylin-other probe|set|undo|booted
+#
+#   probe   exit 0 on a booted openKylin (os-release ID=openkylin and
+#           /run/ostree-booted) that has grub-editenv, 1 elsewhere; quiet
+#   set     the next boot, once, starts the rollback deployment: writes
+#           /boot/grub/custom.cfg (first line "# bko-bs1: ") with one entry,
+#           --id bko-bs1-rollback, and sets grubenv's next_entry to it;
+#           prints the rollback deployment (its path, links followed)
+#   undo    takes out what set left: custom.cfg, only if its first line is
+#           set's, and grubenv's next_entry, only if it is set's or the
+#           empty one GRUB leaves after booting it; prints what it did.
+#           Exit 1 if a next_entry of another's is there (left alone)
+#   booted  the deployment this boot started (the kernel's ostree=, its
+#           links followed)
+#
+# Why so: openKylin's GRUB is Debian's (grub.cfg by grub-mkconfig, at
+# /boot/grub, linked to ostree's /boot/loader/grub.cfg), whose header boots
+# next_entry once and empties it (save_env), and whose 41_custom sources
+# /boot/grub/custom.cfg last.  Kylin's 15_ostree writes one plain entry, the
+# default deployment's; the rollback has only "Factory Restore" (in the
+# submenu "System Restore Mode"), whose factory-restore argument has kylin's
+# initramfs ask y/n and then wipe the system back to the factory state.  So
+# no next_entry alone boots the rollback plainly.  set takes the body of the
+# grub.cfg entry whose ostree= leads to the rollback (a plain one if there is
+# one, else the restore one), drops kybackup's mode words from its linux
+# line, and refuses if "backup" or "restore" is still in it.
+#
+# set refuses, and changes nothing, unless: this is openKylin; this boot is
+# the default deployment (ostree admin status lists it first, booted), the
+# entry's deployment is the one listed second (the rollback), and it is the
+# only other one grub.cfg leads to; grubenv is there and not empty (else
+# GRUB loads none); there is no custom.cfg and no next_entry yet.  It
+# deletes custom.cfg again if grub-editenv fails.
+#
+# Because next_entry is one-shot, any later reboot starts the default
+# again; undo leaves /boot/grub as it was before set (grub-editenv's unset
+# writes the same 1024-byte block back).  Nothing else is written: this is
+# the restored system, checked already (bs1-verify), and only its
+# /boot/grub/custom.cfg and grubenv are touched, for one boot.
+
+G=/boot/grub
+U=$G/custom.cfg
+EID=bko-bs1-rollback
+MARK='# bko-bs1: '
+
+say() { echo "bs1-kylin-other: $*" >&2; }
+
+probe() {
+    [ -e /run/ostree-booted ] || return 1
+    # shellcheck disable=SC1091  # the host's
+    [ "$(. /etc/os-release 2>/dev/null; echo "${ID:-}")" = openkylin ] || return 1
+    command -v grub-editenv >/dev/null 2>&1
+}
+
+booted() {
+    o=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^ostree=//p' | head -n 1)
+    [ -n "$o" ] || { say "the kernel's command line has no ostree="; return 1; }
+    readlink -f "$o"
+}
+
+ours() { [ -f "$U" ] && head -n 1 "$U" | grep -q "^$MARK"; }
+
+# env_read: grubenv's keys, into E (exit 1 if grub-editenv can't read it);
+# has_next: E has a next_entry line; next_value: its value.
+env_read() { E=$(grub-editenv "$G/grubenv" list) || { say "grub-editenv can't read $G/grubenv"; exit 1; }; }
+has_next() { printf '%s\n' "$E" | grep -q '^next_entry='; }
+next_value() { printf '%s\n' "$E" | sed -n 's/^next_entry=//p' | head -n 1; }
+
+do_set() {
+    set -f
+    probe || { say "this isn't a booted openKylin with grub-editenv"; exit 1; }
+    b=$(booted) || exit 1
+    [ -f "$G/grub.cfg" ] || { say "no $G/grub.cfg"; exit 1; }
+    [ -s "$G/grubenv" ] || { say "no $G/grubenv: GRUB would load none"; exit 1; }
+    if ours; then say "$U is there already, from an earlier reboot-other: backshot1 reboot-other --undo"; exit 1; fi
+    [ ! -e "$U" ] || { say "$U is there already, and isn't backshot1's: left alone, nothing done"; exit 1; }
+    env_read
+    if has_next; then say "$G/grubenv has a next_entry already (\"$(next_value)\"): nothing done"; exit 1; fi
+    # ostree admin status: the booted deployment first (the default), the
+    # rollback second.
+    st=$(ostree admin status) || { say "ostree admin status failed"; exit 1; }
+    ids=$(printf '%s\n' "$st" | sed -n 's/^\([* ]\) [^ ][^ ]* \([0-9a-f]\{64\}\.[0-9][0-9]*\)\( .*\)*$/\1\2/p')
+    first=$(printf '%s\n' "$ids" | sed -n 1p) second=$(printf '%s\n' "$ids" | sed -n 2p)
+    case $first in
+    "*${b##*/}") ;;
+    *) say "this boot ($b) isn't the default deployment, ostree admin status's first (${first:-none}): the way back is a plain reboot"; exit 1 ;;
+    esac
+    [ -n "$second" ] || { say "ostree admin status lists no rollback deployment"; exit 1; }
+    second=${second# }
+    in=0; d=""; plain=""; kept=""; body=""; o=""; mode=""
+    while IFS= read -r l; do
+        t=${l#"${l%%[![:space:]]*}"}
+        case $t in
+        "menuentry "*) in=1; body=""; o=""; mode=""; continue ;;
+        "}"*) [ "$in" = 1 ] || continue; in=0 ;;
+        *)  [ "$in" = 1 ] || continue
+            case $t in
+            linux[[:space:]]*)
+                s=""
+                for w in $t; do
+                    case $w in
+                    ostree=*) o=${w#ostree=} ;;
+                    backup|restore|restore-retain-userdata|rollback-backup|factory-restore|ostree-factory-restore) mode="$mode $w"; continue ;;
+                    esac
+                    s="${s:+$s }$w"
+                done
+                t=$s ;;
+            esac
+            body="$body$t
+"
+            continue ;;
+        esac
+        [ -n "$o" ] || continue
+        r=$(readlink -f "$o"); [ "$r" != "$b" ] || continue
+        [ -z "$d" ] || [ "$d" = "$r" ] || { say "GRUB entries of $G/grub.cfg lead to $d and $r, besides the booted $b"; exit 1; }
+        d=$r
+        if [ -z "$mode" ]; then [ -n "$plain" ] || plain=$body; else [ -n "$kept" ] || kept=$body; fi
+    done < "$G/grub.cfg"
+    [ -n "$d" ] || { say "0 GRUB entries of $G/grub.cfg lead to a deployment other than the booted $b"; exit 1; }
+    [ "${d##*/}" = "$second" ] || { say "grub.cfg's other entry leads to $d, not the rollback ostree admin status lists ($second)"; exit 1; }
+    body=${plain:-$kept}
+    ! printf '%s' "$body" | grep -E '^linux[[:space:]]' | grep -qE 'backup|restore' || { say "the entry for $d keeps a restore-mode argument"; exit 1; }
+    if ! { echo "${MARK}one boot of $d (backshot1 reboot-other); backshot1 reboot-other --undo deletes this file"
+            echo "menuentry \"bko-bs1: ${d##*/}\" --id $EID {"
+            printf '%s' "$body"
+            echo "}"; } > "$U" || ! sync || ! grub-editenv "$G/grubenv" set "next_entry=$EID"; then
+        rm -f "$U"; sync; say "custom.cfg or next_entry not written: nothing left"; exit 1
+    fi
+    sync
+    say "the next boot, once: $EID, $(printf '%s' "$body" | grep -E '^linux[[:space:]]' | head -n 1)"
+    echo "$d"
+}
+
+do_undo() {
+    probe || { say "this isn't a booted openKylin with grub-editenv"; exit 1; }
+    did="" rc=0
+    env_read
+    if ours; then
+        rm -f "$U" || { say "can't delete $U"; exit 1; }
+        did="deleted $U"
+    elif [ -e "$U" ]; then
+        say "$U isn't backshot1's (its first line): left alone"
+    fi
+    if has_next; then
+        v=$(next_value)
+        if [ -z "$v" ] || [ "$v" = "$EID" ]; then
+            grub-editenv "$G/grubenv" unset next_entry || { say "grub-editenv can't unset next_entry"; exit 1; }
+            did="${did:+$did; }unset next_entry (\"$v\")"
+        else
+            say "$G/grubenv's next_entry is \"$v\", not reboot-other's: left alone"; rc=1
+        fi
+    fi
+    sync
+    [ -n "$did" ] || did="nothing of reboot-other's in $G"
+    echo "undo: $did"
+    exit $rc
+}
+
+case ${1:-} in
+probe) probe ;;
+set) do_set ;;
+undo) do_undo ;;
+booted) booted ;;
+*) echo "usage: bs1-kylin-other probe|set|undo|booted" >&2; exit 2 ;;
+esac

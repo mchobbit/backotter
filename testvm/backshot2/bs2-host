@@ -7,8 +7,9 @@ never the shared ~/backotter-work/testvm.
                                          (root) the source prepared for its cases, once per generation
                                          (ht1.sh's source and backup phases, BS2_PREPARE); --tools: and its
                                          tools for tier 0 (a lead's), --drop-tools: none here; older
-                                         preparations nothing uses removed; a tier-0-only source (the
-                                         BSDs, illumos, Haiku, Redox) its corpus dump, no boot
+                                         preparations nothing uses removed; a tier-0-only source
+                                         (omnios58's two) or one of ht1-bsd.sh's case mode (no_prep(): the
+                                         BSDs, illumos' HoltTest2 guests, Haiku) its corpus dump, no boot
   bs2-host room [SOURCE...]              (root) /bkoscratch's free bytes and each source's preparation and
                                          tools here, as JSON (bs2's space preflight)
   bs2-host prepared SOURCE --holt FILE --tier T [--rustic-sha SHA]

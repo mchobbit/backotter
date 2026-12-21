@@ -533,10 +533,11 @@ waits for Bigfoot's farm proofs** (below).
   freebsd15-geli-ufs: load refuses every case without `--key-file
   vtbd0p3:1=FILE` (its GELI key slot 1 holds a passphrase), so it stays
   SKIPPED (A4, `sources.EXCLUDE`) until a case can carry one.
-- **Tier-0-only sources** (`sources.py` "tier0", 21): a family whose `tier1`
-  is None.  bs2-host makes one ready from its corpus dump (`source
-  SOURCE`: `source_from_corpus()`, no boot, no preparation, generation
-  `corpus:` and the dump's sha256), every host of a run holds it (`held()`),
+- **Tier-0-only sources** (`sources.py` "tier0", 21; since 2026-12-20 2,
+  omnios58 and omnios58-mirror, whose family's driver runs HoltTest2's
+  guests only): a family whose `tier1` is None.  bs2-host makes one ready
+  from its corpus dump (`source SOURCE`: `source_from_corpus()`, no boot,
+  no preparation, generation `corpus:` and the dump's sha256), every host of a run holds it (`held()`),
   its lead runs its 1,000 tier 0 cases, it draws no tier 1 or 2 case
   (`n_of()`, `tier2_of()`), and the word lists its tiers 1 and 2 SKIPPED
   under its piece (`allrun.skipped()`: entries with `"tiers": "1-2"`).
@@ -544,7 +545,9 @@ waits for Bigfoot's farm proofs** (below).
 - **What tiers 1 and 2 need** (not built): BackShot2's case in
   testvm/holttest1d/ht1-bsd.sh (`HT_VARIANT=bs2`: the drifted layout
   written before load, the case's targets and options, content planted
-  through the rescuer), which BSD, illumos and Haiku guests run under; for
+  through the rescuer), which BSD, illumos and Haiku guests run under
+  (built 2026-12-20 but for omnios58's two, as is Redox's path and UFS/FFS
+  content: "Haiku's tier 1, built" and the sections after it); for
   Redox, bs2-offline.sh's Redox path (redoxfs on a raw copy, the serial
   console's boot check); then per filesystem the content recipes (UFS/FFS,
   HAMMER2, BFS, RedoxFS, ZFS), tier 0's dry runs in a booted source guest

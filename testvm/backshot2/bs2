@@ -643,7 +643,13 @@ REUSE_VARS = ("BS2_REUSE_SOURCE", "BS2_REUSE_BACKUP", "BS2_REPO_BIND", "BS2_RESC
 # planner of 2026-12-01 refused deepin25's every tier 0 case.  SSD_FLOOR_GIB too (ssd_floor():
 # the plan's floor), so the cmp-run.sh that admits a case's --reserve-ssd (bs2-host queue's,
 # lane's, shrink's: their environment) keeps the same floor; for one run live with the user only.
-PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER", "SSD_FLOOR_GIB")
+# HT_HOLT_BIN as well: a holt-bin set on the hosts (DIR/PLATFORM/bko-holt, DIR/SHA256SUMS), the
+# bko-holt the cases of a source of another platform run in place of the promoted
+# ~/backotter-work/holt-bin's: ht1-bsd.sh's ht_holt_pick (bs2-host holt_for() gives those cases
+# no HT_HOLT) and bs2-host bins(), the rows' PLAT/bko-holt key, read it on the host (through
+# cmp-run.sh and sudo -E, checked on clementi 2026-12-21).  Linux sources' cases are not
+# steered by it: theirs is BS2_HOLT (tier 1's HT_HOLT; a preparation drops HT_HOLT_BIN).
+PASS_VARS = REUSE_VARS + ("BS2_HOLT", "BS2_PLANNER", "BS2_WORD", "BS2_LEDGER", "SSD_FLOOR_GIB", "HT_HOLT_BIN")
 
 
 def reuse_env():

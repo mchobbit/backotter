@@ -18,6 +18,36 @@ rules); no other policy change. No host touched (OtterGrind1 holds the farm);
 facts come from the tree and the controller's host facts; *unverified*
 ones get a check in OG2-1.
 
+**Build status (2026-12-17, on `main`, unpushed).** Phase 1 (no farm) is
+built for every step that needs no farm: OG2-2/3/4 (earlier), OG2-11a
+(a12478ee, 00a9f931, 13273432, 8f505d04), OG2-12 (9c972d85, 6eb54695,
+e0780f4e, 001bec35), S1's `fuzz` job class (d217ab11), OG2-5 (6a987251,
+808cbe68, 1d148d0b, 4771fd6d), OG2-10 (1ac9f4d2, bbc63e41), OG2-7 with
+OG2-11b's fault-guest and rescuer kinds (43bbbf5e), OG2-9 (c33872fe),
+OG2-6 (e8368642), OG2-8 (c514b61a), and follow-ups (893d4ffd rebalance
+wired, a36247b9 freeze VM replays, 1c636545, da5d2763). Each is
+unit-tested on fakes (og2 suite: 414 tests; only 4 Mac-only failures:
+`/proc`, a timing test, `phase2_preflight_diff`, the `sudo` wrapper
+plant), og2-targets' `cargo test --offline` passes, `og2 dispatch --dry`
+plans every source, and ottergrind2.js passes its fake-world tests.
+Built but never run for real: the fuzz workspace (no nightly compile),
+the Go planter `og2-plant` (no Go on the Mac; go.sum from §7.3's fetch),
+every guest, loop-image, `sudo -n` and dm path. Not built: OG2-1's
+`testvm/og2/host-check` (written in OG2-1); Phase 2's held commits.
+**Waits for Bigfoot** (`linux-og`, under its farm claim, in the order
+docs/ottergrind2.md "Farm proofs that wait for Bigfoot" lists): OG2-1;
+Phase 2; OG2-13 (every plant via `og2 prove`, S1's first); OG2-11a's host
+jobs and the Linux-only holt lib-test proof; smoke 0; OG2-15a; OG2-16;
+milestone 1's and 2's proofs (S2, S4a, S3, S4b, S5, S6, the 100-job
+leftover checks); smokes 1 and 2; OG2-15. S5's outside-rules classes are
+decided (user, 2026-12-20; decision 20): a wrong sector size and an LV
+bigger than its PVs stay findings on exit 0; duplicate UUIDs and odd
+labels are accepted and held to the dump (§4.5 item 3). The first S5 run
+should file about 2 outside-rules SIGs (`accepted:sector`,
+`accepted:lvbig`), down from 10-12: 400 accepted-class draws (155
+dupuuid, 245 name) planned by the head's bs2_plan on the Mac 2026-12-20
+gave no finding (no canary run, no label changed, no plan-uuid).
+
 ## 0. Goal
 
 OtterGrind2 is OtterGrind1's successor: it hammers bko-holt and rescue for
@@ -404,9 +434,33 @@ them at tier 0 (plan only) and tiers 1-2 (VM restores). OG2 uses it as is:
 2. **Every other corpus dump** plan-only through `holt/tests/bs2_plan.rs`
    jobs: a coded exit 3 or 4, or an exit-0 plan with the invariants.
 3. **Outside the rules**: one rule broken on purpose (data does not fit, a
-   sector size the tools cannot make, names with `"`, `'`, `$(`, newline or
-   0xFF, a duplicate UUID, an LV larger than its VG): exit 0 or 101 is a
-   finding.
+   sector size the tools cannot make, names with `"`, `'`, `$(`, a
+   backquote, newline or 0xFF, a duplicate UUID, an LV larger than its
+   VG). A panic (101) is a crash, a refusal passes. Exit 0 by class
+   (user, 2026-12-20; decision 20):
+   - data over its target, a wrong sector size, an LV larger than its
+     PVs/VG: a finding (`accepted:OP[:VARIANT]`; a `nofit` one confirmed
+     by the plan's own mkfs size).
+   - a duplicate UUID: accepted. The case is a valid case's restore-fidelity
+     check: the invariants, og2's plan-text checks, and both filesystems'
+     mke2fs/mkfs.xfs giving the dump's (duplicated) UUID (`plan-uuid`). Only
+     a plan that differs from the dump is a finding.
+   - an odd label (a filesystem label on ext, xfs, btrfs or vfat, or a GPT
+     name): accepted only if the label is restored byte for byte and no
+     label text is ever run as a command. The quote, `$(`, backquote and
+     newline variants carry a canary command (`og2c`: `";og2c;"`,
+     `';og2c;'`, `$(og2c)`, `` `og2c` ``, a newline before and after it).
+     The plan's text is run as sh reads it, with nothing real run
+     (og2lib/plansh.py: each command eval'd in a restricted bash >= 4,
+     PATH only a recorder and the canary, `sh -c` scripts run the same way
+     in the next round): the canary's marker file is `label-exec:VARIANT`;
+     the device's label commands present but none giving the value byte for
+     byte (a raw 0xFF is U+DCFF both sides) is `label-changed:VARIANT`; then
+     the valid case's checks. No bash 4 on the machine: HARNESS. A device
+     no command of the plan names is unseen, no finding: so far the BSD
+     and illumos targets (gpart, newfs) and md arrays, about a fifth of
+     the name draws (2026-12-20); the lone-surrogate `xff-raw` dump is
+     refused before the plan (bko-holt's JSON reader).
 4. **Tier 1 on the Alpine sources** (~20 cases per guest-hour).
 
 Cases are BackShot2 cases (`"generator": "og2-N"`) in `testvm/og2/cases/`,
@@ -978,6 +1032,8 @@ not the round's. Each plant is dry-run in its build step before OG2-13.
 | S4b rule 5 `[bb]` | wrap: rustic-bko's restore over leftovers, then the first leftover partial file put back over its restored copy | rule 5: fsmeta diff |
 | S5 tier 0 | `load`'s plan rounds an unaligned partition start down to 1 MiB | tier-0 dry-run read-back mismatch |
 | S5 outside the rules | `load/fit.rs` passes data that exceeds its target by under 1 MiB (the rule-breaking set has such cases) | exit 0 on a case outside the rules |
+| S5 label run (`s5-label-exec`) | `load` sets an ext label again by an `sh -c 'e2label DEV "LABEL"'` line: the label in double quotes, not `shell_quote` | the canary runs: `label-exec:VARIANT` |
+| S5 label changed (`s5-label-changed`) | mke2fs's `-L` label has `"` `'` `$` backquote and newline made `_` | `label-changed:VARIANT` |
 | S5 tier 1 | the format stage leaves out the planned ext4 `-b` block size (Alpine sources' ext4 geometry edits) | `readback_failed` or `judge.py --expect` diff |
 | S6 ASan, Miri | `lzma::decode` reads one element past its boxed dictionary with `get_unchecked` when a match ends at the buffer's end (reached by its tests and fixtures) | ASan heap-buffer-overflow (lzma target); Miri out-of-bounds (lzma tests) |
 | S6 TSan | a `static` counter in an `UnsafeCell` wrapper with `unsafe impl Sync`, bumped by load/exec.rs's pipe-reader threads without sync | TSan data race |
@@ -1031,6 +1087,7 @@ Mirrors docs/ottergrind1.md:66-103, narrower for the forks.
 | 17 | Fork-item hand-off | **decided (user, 2026-12-08):** `PROMPT.md` written at Report for the user to paste to the forks' team's Claude (§5.5); the loop sends nothing | — |
 | 18 | Fixing "at once" (CLAUDE.md, Testing) under bundles | **decided (user, 2026-12-09):** every bundle starts in the cycle its SIGs were found, up to a runaway guard of `max_bundles` (12) a cycle; the rest wait one cycle, ordered, listed in NOTES.md, and all start before the cutoff (§5.6) | a hold: a bundle for a file whose target is still producing new SIGs (in each of the last 2 windows) waits up to 2 cycles, with the known-panic hook surviving its SIGs, so one fixer sees all of them. Fewer fixers still, but it breaks "at once" |
 | 19 | Which run is "OtterGrind2's first run" for the `rescue` and `og2:replay` gate layers (CLAUDE.md:147-149, OG2-16) | **decided (user, 2026-12-09):** OG2-15a, the S1-only run, so the layers guard S1's fixtures and the first fixes from then on | OG2-15, the first run with every source |
+| 20 | S5's outside-rules classes: which exit 0s count (§4.5 item 3) | **decided (user, 2026-12-20):** a wrong sector size and an LV larger than its PVs/VG stay findings; duplicate UUIDs are accepted (only a plan that differs from the dump is a finding); odd labels are accepted only if restored byte for byte with no label text ever run (a canary proves it: a marker or a changed label is a finding). Built: layouts.py `ACCEPTED`, `Name.check`, `DupUuid.check`, og2lib/plansh.py; plants `s5-label-exec`, `s5-label-changed` | every class a finding (10-12 SIGs on the first run) |
 
 ## 14. Open
 
@@ -1080,7 +1137,7 @@ code, CLAUDE.md:21-23). "Plant": §10's plant found within budget.
 | **OG2-6** | S3 `[bb]`: `og2-guest-rt.sh`, port claims, `og2-plant` per OS, per-OS capability tables and listing oracles | plants: FreeBSD extattr, omnios ACL, Linux ACL wrappers (one per listing oracle) | 3 d |
 | **OG2-7** | S4a: faults.py's dm and guest parts; `og2-fault-guest` (debian13-stack `--snapshot`, pinned object, console-boot.py, binaries copied in, scratch disks, dm tables, fail-only stack cases, resyncs on scratch arrays, the `du`+fd+`df` watch, cleanup), the dump oracle, P7's md/LVM, S4a's plain bko-holt build; `og2-loadkill` (power cut, archiver kill, damaged repo, failing target by blkdebug or zram) with judge and fsmeta; the rescuer case time measured | plants: EIO zero-fill, md `raid_disks`, LVM extent size, restore marked done early, any-exit-is-success, failed mkfs ignored; a forced overlay past D ends the guest by QMP `quit`; no dm device, og2 QEMU or scratch disk left after 100 jobs | 5 d |
 | **OG2-8** | S4b `[bb]`: faults.py's host parts (kill, ENOSPC, torn); the tools in the fault guest (EIO, flaky, power cut) on OG2-7's runner; rules 1-6, fault-accept.tsv, exit-code tables; fork items for the cases | plants: pack-truncating, exit-swallowing and exit-3 wrappers (kill, ENOSPC, EIO, power cut), flaky errors, flaky drops (pack substitution), rule 5 (leftover put back); no loop device or mount left after 100 jobs | 2.5 d |
-| **OG2-9** | S5: tier 0 over bs2's built sources, plan-only runs of the other dumps, rule-breaking edit set, tier 1 on Alpine sources, og2 cases and shrink through bs2lib | plants: unaligned start, ext4 `-b` dropped, fit by under 1 MiB | 1.5 d |
+| **OG2-9** | S5: tier 0 over bs2's built sources, plan-only runs of the other dumps, rule-breaking edit set, tier 1 on Alpine sources, og2 cases and shrink through bs2lib | plants: unaligned start, ext4 `-b` dropped, fit by under 1 MiB, label run, label changed | 1.5 d |
 | **OG2-10** | S6: TSan and Miri runners for holt, report parsers into findings, cargo-mutants slices and shards (mutants counted per slice), `check-weak`, mutants-skip.tsv | plants: lzma `get_unchecked`, racy counter, luksfetch weak test, weak-commit | 2 d |
 | **OG2-11a** | for S1's kinds (fuzz fixture, holt pub and `pub(crate)` tests, rescue tests): `og2 regress`, `og2 replay`, minimize and replay host jobs; `og2 bundle`, HANDOFF.md and the sweep replay (§5.6); `og2 fork-item` (self-contained dirs, t2-row items) and `og2 fork-prompt` (§5.5: t2 fork rows need them from the first run) | on two plant findings in plant copies: the written test fails with the plant and passes without; two plants in one file, found as 3 or more SIGs, make one bundle, and the sweep closes the rest after one fix; a fake t2 fork row's item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each S1 kind once | 2 d |
 | **OG2-11b** | `og2 regress` and `og2 replay` for milestone 1's other kinds (property cases, fault-guest and rescuer cases, S4a's in-process test, fork cases), with the per-window VM sub-budget and the freeze's | a wrapper plant's fork item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each of these kinds once; OG2-6, 9 and 10 prove their own kinds' replay | 1 d |

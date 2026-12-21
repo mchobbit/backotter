@@ -1,5 +1,5 @@
-"""alma-bootstrap.sh (testvm/realworld: AlmaLinux 10.3 on the Thinkpad, the
-Lenovo A100, from the rescue system, by Anaconda itself: its installer
+"""alma-bootstrap.sh (testvm/realworld: AlmaLinux 10.3 on the
+A100, from the rescue system, by Anaconda itself: its installer
 kexec'd with a kickstart, the "Encrypt my data" LVM layout made
 automatically) and its QEMU rehearsal: the arguments, the pinned ISO, the
 installer's command line, the udev rule for a hybrid-ISO drive, the
@@ -83,7 +83,7 @@ class Base(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         return out
 
-    def kickstart(self, serial="S7XMNF0Y787118", host="thinkpad", keys="/backshot1/keys",
+    def kickstart(self, serial="S7XMNF0Y787118", host="a100", keys="/backshot1/keys",
                   out="/backshot1/alma/install-20261211-070000", key=""):
         return self.out(f"kickstart_text {serial} {host} {keys} {out} '{key}'")
 
@@ -98,7 +98,7 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/alma/AlmaLinux-10.3-x86_64-dvd.iso"
-        for args in (("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad"),
+        for args in (("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100"),
                      ("BKOALMATEST", iso, "/mnt/bs1-backup/backshot1/keys", "almatest")):
             rc, out = self.run_script(*args)
             self.assertEqual(rc, 1, out)
@@ -107,13 +107,13 @@ class Arguments(unittest.TestCase):
     def test_bad_command_lines(self):
         iso, keys = "/x/a.iso", "/x/keys"
         for want, args in (("usage:", ()), ("usage:", ("S7XMNF0Y787118", iso, keys)),
-                           ("usage:", ("S7XMNF0Y787118", iso, keys, "thinkpad", "extra")),
-                           ("isn't a plain serial number", ("S7X MNF", iso, keys, "thinkpad")),
-                           ("isn't a plain serial number", ("S7X;rm", iso, keys, "thinkpad")),
-                           ("isn't a plain host name", ("S7XMNF0Y787118", iso, keys, "Thinkpad")),
+                           ("usage:", ("S7XMNF0Y787118", iso, keys, "a100", "extra")),
+                           ("isn't a plain serial number", ("S7X MNF", iso, keys, "a100")),
+                           ("isn't a plain serial number", ("S7X;rm", iso, keys, "a100")),
+                           ("isn't a plain host name", ("S7XMNF0Y787118", iso, keys, "A100")),
                            ("isn't a plain host name", ("S7XMNF0Y787118", iso, keys, "think.pad")),
-                           ("absolute paths", ("S7XMNF0Y787118", "a.iso", keys, "thinkpad")),
-                           ("absolute paths", ("S7XMNF0Y787118", iso, "keys", "thinkpad"))):
+                           ("absolute paths", ("S7XMNF0Y787118", "a.iso", keys, "a100")),
+                           ("absolute paths", ("S7XMNF0Y787118", iso, "keys", "a100"))):
             rc, out = self.run_script(*args)
             self.assertEqual(rc, 1, out)
             self.assertNotIn("run it as root", out)
@@ -284,7 +284,7 @@ class Kickstart(Base):
             "lang en_US.UTF-8",
             "keyboard --vckeymap=us --xlayouts='us'",
             "timezone Europe/Paris --utc",
-            "network --bootproto=dhcp --device=link --onboot=on --activate --hostname=thinkpad",
+            "network --bootproto=dhcp --device=link --onboot=on --activate --hostname=a100",
             "rootpw --lock",
             'user --name=tester --gecos="tester" --groups=wheel --lock',
             "%include /tmp/bko-alma-storage.ks",

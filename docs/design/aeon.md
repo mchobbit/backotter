@@ -870,6 +870,9 @@ Cinqcent's `vms/` on /bkoscratch/fast by rsync).
   running system: `var/cache`, `var/lib/zypp`, ... 11 paths in slot 3) are
   not in a backup of the running system, so they don't come back.
   `judge.py fs` names them; nothing reads them while `@/var` is mounted.
+  (Corrected 2026-12-15: the backup holds them through the slot's alias,
+  `/.snapshots/N/snapshot/var`; load now restores them from there with the
+  mount-point directory, and `/usr/local`'s likewise: btrfs-snapshots.md.)
 - **The ID rewrite** wasn't exercised: load made slot 3 with the source's
   ID (273), so `LAST_WORKING_BTRFS_ID` was kept as it was. The rollback test
   still passed through it (the default after health-checker's rollback is

@@ -1,0 +1,20 @@
+--- a/holt/src/json.rs
++++ b/holt/src/json.rs
+@@ -335,7 +335,7 @@
+             '\t' => out.push_str("\\t"),
+             '\u{8}' => out.push_str("\\b"),
+             '\u{c}' => out.push_str("\\f"),
+-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
++            c if (c as u32) < 0x20 => { // OG2-PLANT: U+007F printed raw
+                 let _ = write!(out, "\\u{:04x}", c as u32);
+             }
+             c => out.push(c),
+@@ -660,7 +660,7 @@
+                     let mut buf = [0u8; 4];
+                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                 }
+-                c if c < 0x20 => return Err(self.err("control character in string")),
++                c if c < 0x20 || c == 0x7f => return Err(self.err("control character in string")), // OG2-PLANT
+                 c => out.push(c),
+             }
+         }

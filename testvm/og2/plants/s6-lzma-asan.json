@@ -1,0 +1,15 @@
+{
+ "kind": "patch",
+ "harness": "S1",
+ "target": "holt/lzma",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "crash",
+  "class": "asan-heap-buffer-overflow",
+  "frames": [
+   "holt/src/lzma.rs::decode"
+  ]
+ },
+ "canary": false,
+ "note": "§10 S6 ASan: lzma::decode reads one element past its dictionary (out[size], unchecked) when a match ends at the buffer's end; the holt.lzma fuzz job's ASan finds it. Same patch as s6-lzma-miri."
+}

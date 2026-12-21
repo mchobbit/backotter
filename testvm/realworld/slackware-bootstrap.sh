@@ -15,7 +15,7 @@
 #   SERIAL     the one disk to ERASE, by serial number (lsblk -dno SERIAL)
 #   KEYS_DIR   authorized_keys (root's login) and ssh_host_ed25519_key{,.pub}
 #              (the fixed host key), BackShot1's keys/ on the backup drive
-#   HOSTNAME   the installed system's host name (BackShot1's: thinkpad)
+#   HOSTNAME   the installed system's host name (BackShot1's: a100)
 #   CACHE_DIR  where the trees are kept (slackware64-15.0/, the pins
 #              current-DATE/, and the key), on a disk other than SERIAL's: on
 #              the backup drive, /mnt/bs1-backup/slackware-cache

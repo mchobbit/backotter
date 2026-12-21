@@ -9,9 +9,9 @@
 #   holt-cross.sh --kind PLATFORM            the build kind (cross:TOOLCHAIN:GUEST@SYSROOT12), built nothing
 #
 # PLATFORM: freebsd (the sysroot of freebsd14, so that it runs on 14 and 15,
-# HardenedBSD and GhostBSD, as the VM build does), netbsd (netbsd11) or
-# illumos (omnios58), openbsd (openbsd8) or dragonfly (dragonfly6).  haiku
-# stays a VM build (D9): refused, exit 2.
+# HardenedBSD and GhostBSD, as the VM build does), netbsd (netbsd11),
+# illumos (omnios60, the VM build's guest, gcc 15), openbsd (openbsd8) or
+# dragonfly (dragonfly6).  haiku stays a VM build (D9): refused, exit 2.
 #
 # Rust, never the guest's packaged Rust nor the host's default (D10): for the
 # tier-2 three, rustup's pinned HOLT_RUST_TOOLCHAIN (default 1.94.1, the Linux
@@ -39,15 +39,18 @@
 # clang and ld.lld if it has them, else Debian's clang-N and lld-N (N the
 # host's newest libllvmN), downloaded with apt-get download and unpacked into
 # the cache, not installed.  Paths are remapped (--remap-path-prefix: the
-# tree is /holt in the binary).  holt/ has no dependencies, so nothing is
+# tree is /holt in the binary; tier 2: std's sources are /rustc/HASH whether
+# or not the toolchain has rust-src, so that every host gives the same
+# bytes).  holt/ has no dependencies, so nothing is
 # fetched for the build itself (cargo --offline --locked).
 #
 # The sysroot: /lib and /usr/lib (illumos: their amd64/ and gcc's runtime
 # and crt objects; dragonfly: and /usr/lib/gcc80, gcc's crt objects and libgcc) copied once from a throwaway (-snapshot) boot of the
 # image the VM build builds in: stick/build-rustic-native.sh's build image
 # WORK/vms-bko-build/VM-rust.qcow2 when the host has one (build-holt.sh boots
-# it too; the test guests of NetBSD and OmniOS lack the comp set and the C
-# runtime objects a link needs), else WORK/vms/VM.  It is cached in
+# it too; the test guest of NetBSD lacks the comp set and the C runtime
+# objects a link needs, as omnios58's did), else WORK/vms/VM (omnios60's,
+# which has Rust and gcc 15, and in which the VM build builds).  It is cached in
 # CACHE/sysroot/VM, made again by itself when that image changes (its size
 # and mtime, and the guest's image-state generation), and named by
 # SYSROOT, the sha256 over its sorted "path<TAB>sha256" lines: the same files
@@ -80,7 +83,7 @@
 # PATH), DIR/tree the path the tests' CARGO_MANIFEST_DIR names: the tree is built
 # at TMPDIR/e2/holt, beside a docs/design/holt-json.md (a test reads it), into
 # TMPDIR/e2-target, and a guest must see all of them at those same paths (the
-# tests run bko-holt by its CARGO_BIN_EXE path).  No remapping here.
+# tests run bko-holt by its CARGO_BIN_EXE path).  The tree is not remapped here (std is).
 #
 # Exit 0 built; 1 a build or sysroot failure; 2 refused.
 set -euo pipefail
@@ -95,7 +98,7 @@ plat_vars() {  # PLATFORM: TARGET CTARGET VM TIER TC, or exit 2
     case $1 in
         freebsd) TARGET=x86_64-unknown-freebsd CTARGET=x86_64-unknown-freebsd14.0 VM=freebsd14 ;;
         netbsd) TARGET=x86_64-unknown-netbsd CTARGET=x86_64-unknown-netbsd11.0 VM=netbsd11 ;;
-        illumos) TARGET=x86_64-unknown-illumos CTARGET=x86_64-pc-solaris2.11 VM=omnios58 ;;
+        illumos) TARGET=x86_64-unknown-illumos CTARGET=x86_64-pc-solaris2.11 VM=omnios60 ;;
         openbsd) TARGET=x86_64-unknown-openbsd CTARGET=x86_64-unknown-openbsd VM=openbsd8 TIER=3 ;;
         dragonfly) TARGET=x86_64-unknown-dragonfly CTARGET=x86_64-unknown-dragonfly VM=dragonfly6 TIER=3 ;;
         haiku) die "haiku stays a VM build (docs/design/img-speed.md D9)" 2 ;;
@@ -226,18 +229,19 @@ sysroot_digest() {  # sha256 over the sysroot's sorted "path<TAB>sha256" lines (
 # not needed, these guests' root shell is sh), into pax's ustar on stdout.
 case $PLATFORM in
     freebsd|netbsd) LIST='cd / && for f in lib/* usr/lib/*; do [ -d "$f" ] || echo "$f"; done' ;;
-    illumos) LIST='cd / && { for f in lib/amd64/* usr/lib/amd64/* usr/gcc/14/lib/amd64/*; do [ -d "$f" ] || echo "$f"; done; find opt/gcc-14/lib/gcc \( -name "*.o" -o -name "*.a" -o -name "*.so*" \) ! -path "*plugin*"; }' ;;
+    illumos) LIST='cd / && { for f in lib/amd64/* usr/lib/amd64/* usr/gcc/15/lib/amd64/*; do [ -d "$f" ] || echo "$f"; done; find opt/gcc-15/lib/gcc \( -name "*.o" -o -name "*.a" -o -name "*.so*" \) ! -path "*plugin*"; }' ;;
     # OpenBSD has no /lib.  DragonFly's root shell is csh, which runs this line (no "!" in it):
     # gcc80/ holds the crtbegin objects and libgcc_pic.a that clang's DragonFly driver links.
     openbsd) LIST='cd / && for f in usr/lib/*; do if [ -f "$f" ]; then echo "$f"; fi; done' ;;
     dragonfly) LIST='cd / && for f in lib/* usr/lib/* usr/lib/gcc80/*; do if [ -f "$f" ]; then echo "$f"; fi; done' ;;
 esac
 # What the throwaway guest needs first: illumos's crtbegin.o, crtend.o and libgcc.a are gcc's
-# (developer/gcc14 in /opt/gcc-14, which the VM build links with; the build image has it, and
-# pkg's exit 4 is "nothing to do").  Its runtime, libgcc_s, is the base's /usr/gcc/14/lib/amd64.
+# (developer/gcc15 in /opt/gcc-15, which the VM build links with: omnios60's ooce/developer/rust
+# depends on it, so the test guest omnios60, which has no build image, already has it, and
+# pkg's exit 4 is "nothing to do").  Its runtime, libgcc_s, is /usr/gcc/15/lib/amd64.
 PREP=true
 [[ $PLATFORM != illumos ]] ||
-    PREP='PATH=/usr/bin:/usr/sbin:/sbin:/bin; export PATH; pkg install -q developer/gcc14; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]'
+    PREP='PATH=/usr/bin:/usr/sbin:/sbin:/bin; export PATH; pkg install -q developer/gcc15; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]'
 sysroot_current() { [[ -f $sysroot/.image && $(cat "$sysroot/.image") == "$(image_id)" && -f $sysroot/.digest ]]; }
 # CACHE/.lock-VM: a build holds it shared from here to its end (it links against the sysroot,
 # and its kind names the sysroot's digest), a maker exclusive, so that a sysroot is never
@@ -282,8 +286,8 @@ make_sysroot() {
             done ;;
         dragonfly) need=(usr/lib/crt1.o usr/lib/crti.o usr/lib/gcc80/crtbeginS.o usr/lib/gcc80/libgcc_pic.a lib/libc.so.8 usr/lib/libc.so usr/lib/libpthread.so) ;;
         illumos) need=(usr/lib/amd64/crt1.o usr/lib/amd64/crti.o usr/lib/amd64/values-Xa.o lib/amd64/libc.so.1)
-            p=$(ls -d "$sysroot.part"/opt/gcc-14/lib/gcc/x86_64-pc-solaris2.11/*/crtbegin.o 2>/dev/null | head -n 1)
-            [[ -n $p ]] || die "the sysroot from $VM has no gcc 14 crtbegin.o (/opt/gcc-14)"
+            p=$(ls -d "$sysroot.part"/opt/gcc-15/lib/gcc/x86_64-pc-solaris2.11/*/crtbegin.o 2>/dev/null | head -n 1)
+            [[ -n $p ]] || die "the sysroot from $VM has no gcc 15 crtbegin.o (/opt/gcc-15)"
             need+=("${p#"$sysroot.part"/}") ;;
     esac
     for p in "${need[@]}"; do [[ -e $sysroot.part/$p || -L $sysroot.part/$p ]] || die "the sysroot from $VM has no /$p"; done
@@ -356,11 +360,11 @@ case $PLATFORM in
     dragonfly) cc_extra="-Wl,-pie -Wl,--dynamic-linker=/libexec/ld-elf.so.2 -Wl,-rpath,/usr/lib/gcc80 -Wl,--no-rosegment" ;;
     # NetBSD's gcc names /usr/libexec/ld.elf_so (the VM build's), clang /libexec's.
     netbsd) cc_extra=-Wl,--dynamic-linker=/usr/libexec/ld.elf_so ;;
-    # gcc is in /opt/gcc-14, which clang's search for one (/usr/gcc/N) doesn't look in.
-    # gcc's runtime (libgcc_s, libssp) is the base's /usr/gcc/14/lib/amd64, which the VM build's
-    # gcc names with -L and -R.
-    illumos) g=$(ls -d "$sysroot"/opt/gcc-14/lib/gcc/x86_64-pc-solaris2.11/* | head -n 1)
-        cc_extra="--gcc-install-dir=$g -L$sysroot/usr/gcc/14/lib/amd64 -Wl,-rpath,/usr/gcc/14/lib/amd64" ;;
+    # gcc is in /opt/gcc-15, which clang's search for one (/usr/gcc/N) doesn't look in.
+    # gcc's runtime (libgcc_s, libssp) is /usr/gcc/15/lib/amd64, which the VM build's gcc
+    # names with -L and -R (omnios60's ooce/developer/rust brings developer/gcc15).
+    illumos) g=$(ls -d "$sysroot"/opt/gcc-15/lib/gcc/x86_64-pc-solaris2.11/* | head -n 1)
+        cc_extra="--gcc-install-dir=$g -L$sysroot/usr/gcc/15/lib/amd64 -Wl,-rpath,/usr/gcc/15/lib/amd64" ;;
 esac
 libs_line=
 [[ -z $llvm_libs ]] || libs_line="LD_LIBRARY_PATH=$llvm_libs\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}; export LD_LIBRARY_PATH"
@@ -430,11 +434,19 @@ t=${TARGET//-/_}
 export "CARGO_TARGET_${t^^}_LINKER=$ccw" "CC_$t=$ccw"
 # Tier 3: std built here, for the target, with the program (rust-src's Cargo.lock: --locked).
 zstd=() offline=--offline flags=()
+rsrc=$("$rustup" run "$TC" rustc --print sysroot)/lib/rustlib/src/rust
 if [[ $TIER == 3 ]]; then
     zstd=(-Zbuild-std=std,panic_unwind) offline=""
     [[ $TC == nightly* ]] || export RUSTC_BOOTSTRAP=1   # (-Z on a stable toolchain)
-    rsrc=$("$rustup" run "$TC" rustc --print sysroot)/lib/rustlib/src/rust
     flags+=("--remap-path-prefix=$rsrc=/rustc/src" "--remap-path-prefix=$HOME/.cargo/registry/src=/cargo/registry/src")
+else
+    # rustup's std names its sources /rustc/HASH/library/..., but where the toolchain has
+    # rust-src (a host that has built tier 3 has), rustc names them by that local copy in
+    # what it compiles from std into the program (panic locations), so the bytes would
+    # differ by host (clementi's 0d289612 against 0da0d9a1, 2026-12-19): named back here.
+    hash=$("$rustup" run "$TC" rustc -vV | sed -n 's/^commit-hash: \([0-9a-f]\{40\}\)$/\1/p')
+    [[ -n $hash ]] || die "Rust $TC's rustc -vV names no commit-hash (std's /rustc/HASH)"
+    flags+=("--remap-path-prefix=$rsrc=/rustc/$hash")
 fi
 [[ $PLATFORM != openbsd ]] || flags+=(-Zcf-protection=branch)
 if [[ $mode == tests ]]; then

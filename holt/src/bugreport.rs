@@ -49,15 +49,21 @@ an issue at https://github.com/mchobbit/backotter/issues :
 GitHub issues are public, so by default every hostname, machine-id, UUID,
 serial number, label, user name (from /home paths and Ubuntu's USERDATA
 datasets, in the dump, the logs and the error output alike), key-file path,
-MAC address, repository and password-file path gets a pseudonym (host-1,
+MAC address, repository (an sftp one's server, login name and folder too),
+password-file and ssh-key path gets a pseudonym (host-1,
 label2, bc000000-...-0003), the same one everywhere in the file, so
 references still resolve.  Sizes, offsets, feature flags, types and the
 device topology stay as they are.  It prints what it redacted, what it
 kept, and the file's path.  Read the file before you attach it: it is
 plain text, and a user name that is in no home directory's path (the
-\"by USER\" of restic's lock message) stays as it is.  A password= item's
-value (LILO's lilo.conf can hold one) is <password> everywhere in the
-file, --no-redact or not.
+\"by USER\" of restic's lock message) stays as it is.  The value of a
+password=, password2=, pass=, pass2=, passwd=, passphrase= or secret=
+item (LILO's lilo.conf, a mount's options; also as --KEY VALUE and
+\"KEY\": \"VALUE\") and a URL's password are <password> or REDACTED
+everywhere in the file, and a network mount's options (cifs, smb3, smbfs,
+ceph, davfs, sshfs, curlftpfs, ncpfs) are <mount-options> in fstab's,
+mountinfo's and findmnt's lines and a mount command's -o, --no-redact or
+not.  load's output and log hide the same.
 
   --output FILE   write the report here (default: bko-report-DATE.txt in
                   the current directory)
@@ -177,7 +183,7 @@ pub fn main(args: &[String]) -> ExitCode {
             eprintln!("bko-holt report-bug: --sysroot {d}: not a directory");
             return ExitCode::from(2);
         }
-        Some(d) => Sys::new(d, Box::new(FakeRunner::default()), crate::sys::euid() == 0),
+        Some(d) => Sys::sysroot(d, crate::sys::euid() == 0),
         None => Sys::host(),
     };
     let now = crate::timestamp();
@@ -262,6 +268,10 @@ struct Run {
     exit: Option<u64>,
     stderr: Option<String>,
     time: Option<String>,
+    /// The archiver thread cap the run's own environment named
+    /// (`BKO_ARCHIVER_THREADS`, load/archcap.rs): its plan has it unless
+    /// its arguments give `--archiver-threads`.
+    env_cap: Option<u32>,
 }
 
 /// The layout at PATH: under SYS's root when it's absolute, else from here.
@@ -278,6 +288,22 @@ fn read_any(sys: &Sys, path: &str) -> std::io::Result<String> {
 /// How much of the end of a --stderr file is read: far more than its last
 /// `LOG_LINES` lines, which are what the report keeps.
 const STDERR_TAIL_MAX: u64 = 16 << 20;
+
+/// The end of the file at PATH, its last `STDERR_TAIL_MAX` bytes at most,
+/// whole lines only: a line the cut split is left out, as its rest could
+/// be a repository URL's password without the `SCHEME://` the report's
+/// redaction looks for (ext-audit 006).
+fn read_tail_lines(path: &str) -> std::io::Result<Vec<u8>> {
+    let p = std::path::Path::new(path);
+    let len = std::fs::metadata(p)?.len();
+    // One byte more: the one before the cut, a newline when it split none.
+    let mut b = crate::bytes::read_tail(p, STDERR_TAIL_MAX + 1)?;
+    if len > STDERR_TAIL_MAX {
+        let start = b.iter().position(|&x| x == b'\n').map_or(b.len(), |i| i + 1);
+        b.drain(..start);
+    }
+    Ok(b)
+}
 
 fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -300,6 +326,7 @@ fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
             exit: None,
             stderr: None,
             time: None,
+            env_cap: None,
         });
     }
     let path = format!("{RUN_DIR}/{LAST_RUN}");
@@ -317,6 +344,11 @@ fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
         exit: v.get("exit").and_then(Value::as_u64),
         stderr: v.get("stderr").and_then(Value::as_str).map(str::to_string),
         time: v.get("time").and_then(Value::as_str).map(str::to_string),
+        env_cap: v
+            .get("archiver_threads_env")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=load::archcap::MAX).contains(n)),
     })
 }
 
@@ -342,19 +374,10 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let err = tail_bytes(stderr, 65536);
-    let v = Obj::new()
-        .set("format", "bko-holt-last-load")
-        .set("time", crate::timestamp())
-        .set("version", env!("CARGO_PKG_VERSION"))
-        .set("cwd", cwd)
-        .set(
-            "args",
-            Value::Arr(args.iter().map(|a| Value::Str(a.clone())).collect()),
-        )
-        .set("exit", u64::from(exit))
-        .set("stderr", err)
-        .build();
+    // The cap the run took from its environment, if any (an invalid one
+    // ended it with exit 2 before it ran anything).
+    let env_cap = load::archcap::from_env().ok().flatten();
+    let v = load_run_record(args, exit, stderr, &cwd, env_cap);
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let _ = std::fs::DirBuilder::new()
@@ -364,6 +387,44 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
         let _ = std::fs::set_permissions(RUN_DIR, std::fs::Permissions::from_mode(0o700));
     }
     let _ = write_private_file(&format!("{RUN_DIR}/{LAST_RUN}"), &v.pretty());
+}
+
+/// `record_load_run`'s document for a run of ARGS in CWD that exited EXIT
+/// and wrote STDERR: the password of every repository URL in ARGS and
+/// STDERR as `REDACTED` (`load::plan::text_repo_redacted`: text mode takes
+/// `--repo rest:https://user:pass@host/`, and its failure may quote the
+/// archiver's words); STDERR's before it is cut to its last 64 KiB, as a
+/// cut could leave a password's start the redaction no longer sees.  An
+/// argument that is a URL is redacted whole first (`repo_redacted`, as
+/// --json's refusal reads it), as an unquoted word's redaction would stop
+/// at a space or a `"` typed in its password.  ENV_CAP: the archiver
+/// thread cap `BKO_ARCHIVER_THREADS` named in the run's environment
+/// (load/archcap.rs), as `archiver_threads_env`, so that report-bug's plan
+/// of the run has it whatever report-bug's own environment says.
+fn load_run_record(
+    args: &[String],
+    exit: u8,
+    stderr: &str,
+    cwd: &str,
+    env_cap: Option<u32>,
+) -> Value {
+    let red = |s: &str| load::plan::text_repo_redacted(s).into_owned();
+    let red_arg = |a: &String| red(&load::plan::repo_redacted(a));
+    let err = red(stderr);
+    let err = tail_bytes(&err, 65536);
+    Obj::new()
+        .set("format", "bko-holt-last-load")
+        .set("time", crate::timestamp())
+        .set("version", env!("CARGO_PKG_VERSION"))
+        .set("cwd", cwd)
+        .set(
+            "args",
+            Value::Arr(args.iter().map(|a| Value::Str(red_arg(a))).collect()),
+        )
+        .set("exit", u64::from(exit))
+        .set("stderr", err)
+        .set_some("archiver_threads_env", env_cap.map(u64::from))
+        .build()
 }
 
 /// TEXT in the file at PATH, 0600; a PATH that isn't a regular file (a
@@ -678,20 +739,71 @@ fn attached_values(text: &str) -> Vec<Value> {
 /// stages, in `cmd` and `failed` events, in a log's command lines).
 const SECRET_FLAGS: [&str; 3] = ["--repo", "--repository", "--password-file"];
 
+/// The flags whose value is a key file's path: --wipe-secret's (the
+/// caller's own key and password files), --ssh-key's and opendal's
+/// `OPENDAL_KEY` (an sftp repository's key, crate::sftp).
+const KEY_PATH_FLAGS: [&str; 3] = ["--wipe-secret", "--ssh-key", "OPENDAL_KEY"];
+
+/// The variables an sftp repository's archiver steps run with whose value
+/// says where the repository is (crate::sftp, `env`).
+const SFTP_VARS: [&str; 3] = ["OPENDAL_ENDPOINT", "OPENDAL_ROOT", "OPENDAL_USER"];
+
+/// An sftp repository's folder, learned as a secret (replaced wherever it
+/// appears) when it is this long at least: a shorter one (`/bko`) would
+/// take bko-holt's own paths with it, so it is replaced only where it is
+/// said to be the folder (`short_root`).
+const SFTP_ROOT_MIN: usize = 8;
+
+/// A short sftp folder R, replaced only as opendal's `OPENDAL_ROOT`: in a
+/// log's command line (`OPENDAL_ROOT=R`, shell-quoted as `Cmd::shell`
+/// writes it) and in a plan's or an event's `env` pair (`["OPENDAL_ROOT",
+/// "R"]`, compact or pretty).  A log line or plan step that names it so
+/// would otherwise keep a folder named after a person or a machine.
+fn short_root(c: &mut Collector, r: &str) {
+    let j = Value::Str(r.to_string()).compact();
+    let j = j[1..j.len() - 1].to_string();
+    let mut forms = vec![["OPENDAL_ROOT=".to_string(), load::shell_quote(r), String::new()]];
+    for sep in [",", ", "] {
+        forms.push([format!("\"OPENDAL_ROOT\"{sep}\""), j.clone(), "\"".to_string()]);
+    }
+    c.learn_keyed(r, forms);
+}
+
 /// What FLAG's VALUE teaches the Collector: a repository or a password
-/// file (`Kind::Secret`), or --key-file NAME=FILE's FILE (and
-/// --wipe-secret's FILE, the same files).  A value that is itself a flag is
-/// a flag with its value missing.
+/// file (`Kind::Secret`), an sftp repository's server, login name and
+/// folder too (crate::sftp: its archiver steps' `OPENDAL_*` variables say
+/// them apart), or a key file's path: --key-file NAME=FILE's FILE and
+/// `KEY_PATH_FLAGS`'.  A value that is itself a flag is a flag with its
+/// value missing.
 fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
     if value.starts_with("--") {
         return;
     }
+    let root = |c: &mut Collector, r: &str| {
+        if r.len() >= SFTP_ROOT_MIN {
+            c.learn_secret(r);
+        } else {
+            short_root(c, r);
+        }
+    };
     if SECRET_FLAGS.contains(&flag) {
         c.learn_secret(value);
+        if let Some(Ok(s)) = crate::sftp::parse(value) {
+            c.learn_login(Some(&s.user), Some(&s.host));
+            root(c, &s.root);
+        }
     } else if flag == "--key-file" {
         c.learn_key_file(value.split_once('=').map_or(value, |(_, f)| f));
-    } else if flag == "--wipe-secret" {
+    } else if KEY_PATH_FLAGS.contains(&flag) {
         c.learn_key_file(value);
+    } else if flag == "OPENDAL_ENDPOINT" {
+        let hp = value.strip_prefix("ssh://").unwrap_or(value);
+        let host = hp.rsplit_once(':').map_or(hp, |(h, _)| h);
+        c.learn_login(None, Some(host.trim_start_matches('[').trim_end_matches(']')));
+    } else if flag == "OPENDAL_USER" {
+        c.learn_login(Some(value), None);
+    } else if flag == "OPENDAL_ROOT" {
+        root(c, value);
     }
 }
 
@@ -725,9 +837,21 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-.=".contains(&b))
     };
     let words: Vec<&str> = text.split_whitespace().collect();
+    // A step's variables as `Cmd::shell` writes them: VAR=VALUE.
+    for w in &words {
+        let w = w.trim_start_matches(['\'', '"']);
+        if let Some((k, v)) = w.split_once('=') {
+            if k == "OPENDAL_KEY" || SFTP_VARS.contains(&k) {
+                let v = v.trim_matches(['\'', '"', ',', ';', ')', '`']);
+                if !v.is_empty() && !placeholder(v) {
+                    learn_flag(c, k, v);
+                }
+            }
+        }
+    }
     for w in words.windows(2) {
         let f = w[0].trim_start_matches(['\'', '"']);
-        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || f == "--wipe-secret") {
+        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || KEY_PATH_FLAGS.contains(&f)) {
             continue;
         }
         let v = w[1]
@@ -811,6 +935,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                 t += &format!("in: {cwd}\n");
                 run_text.push(cwd.clone());
             }
+            if let Some(n) = r.env_cap {
+                t += &format!("environment: {}={n}\n", load::archcap::ENV);
+            }
             if let Some(e) = r.exit {
                 t += &format!("exit status: {e}\n");
             }
@@ -824,6 +951,11 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                     // The report's plan and status read as text mode's,
                     // whatever the run was.
                     o.json = false;
+                    // The run's thread cap from its own environment, not
+                    // report-bug's (parse_args reads none).
+                    if !o.archiver_threads_given {
+                        o.archiver_threads = r.env_cap;
+                    }
                     if !o.layout.starts_with('/') {
                         if let Some(cwd) = &r.cwd {
                             o.layout = format!("{}/{}", cwd.trim_end_matches('/'), o.layout);
@@ -885,7 +1017,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     }
     let mut saved: Vec<(String, String)> = Vec::new();
     for p in &a.stderr {
-        match crate::bytes::read_tail(std::path::Path::new(p), STDERR_TAIL_MAX) {
+        match read_tail_lines(p) {
             Ok(b) => {
                 let t = String::from_utf8_lossy(&b).into_owned();
                 c.learn_text(p);
@@ -898,7 +1030,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     }
     let mut attached: Vec<(String, String)> = Vec::new();
     for p in &a.attach {
-        match crate::bytes::read_tail(std::path::Path::new(p), STDERR_TAIL_MAX) {
+        match read_tail_lines(p) {
             Ok(b) => {
                 let t = String::from_utf8_lossy(&b).into_owned();
                 c.learn_text(p);
@@ -1084,7 +1216,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     let terminal = if a.no_redact {
         "Not redacted (--no-redact): don't post this file publicly.\n".to_string()
     } else {
-        r.summary(true)
+        // The originals, for the terminal only: still never a repository
+        // URL's password (ext-audit 006).
+        load::plan::text_repo_redacted(&r.summary(true)).into_owned()
     };
     Bundle {
         text,
@@ -1285,23 +1419,57 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
     // A pseudonym maps back to the name as it is, so a line that holds a
     // name in an escaped form (sfdisk's name="a \"b\"", a shell-quoted
     // 'it'\''s') maps back to another line: that line is the same when the
-    // original's, redacted, is the redacted dump's.
+    // original's, redacted, is the redacted dump's.  A load option's
+    // optional data as load writes it (printf's octal escapes, or bytes as
+    // --unicode text) holds a name's stand-in in that form: the line is
+    // the same when its stand-ins map back there.  A stand-in can change
+    // which of the two load writes (`efi_optional_data_as_bytes`): the
+    // plans are the same when they are with both as bytes.
+    let line_ok =
+        |x: &str, b: &str, o: &str| b == o || r.text(o) == x || r.unredact_optional_data(b) == o;
+    let lines_ok = |red: &str, back: &str, orig: &str| {
+        red.lines().count() == orig.lines().count()
+            && back.lines().count() == orig.lines().count()
+            && red
+                .lines()
+                .zip(back.lines())
+                .zip(orig.lines())
+                .all(|((x, b), o)| line_ok(x, b, o))
+    };
     let same = |red: &str, back: &str, orig: &str| {
         back == orig
-            || (red.lines().count() == orig.lines().count()
-                && red
-                    .lines()
-                    .zip(back.lines())
-                    .zip(orig.lines())
-                    .all(|((x, b), o)| b == o || r.text(o) == x))
+            || lines_ok(red, back, orig)
+            || lines_ok(
+                &efi_optional_data_as_bytes(red),
+                &efi_optional_data_as_bytes(back),
+                &efi_optional_data_as_bytes(orig),
+            )
+    };
+    // The first line none of that makes the same (not the first that
+    // differs: an escaped name's line differs and is the same).
+    let what = |red: &str, back: &str, orig: &str| {
+        red.lines()
+            .zip(back.lines())
+            .zip(orig.lines())
+            .enumerate()
+            .find(|(_, ((x, b), o))| !line_ok(x, b, o))
+            .map_or_else(
+                || first_diff(back, orig),
+                |(i, ((_, b), o))| {
+                    format!(
+                        "line {}: {b:?} (redacted, mapped back) vs {o:?} (original)",
+                        i + 1
+                    )
+                },
+            )
     };
     if back.0 != orig.0 || !same(&red.1, &back.1, &orig.1) || !same(&red.2, &back.2, &orig.2) {
         let what = if back.0 != orig.0 {
             format!("exit {} vs {}", back.0, orig.0)
-        } else if back.1 != orig.1 {
-            first_diff(&back.1, &orig.1)
+        } else if !same(&red.1, &back.1, &orig.1) {
+            what(&red.1, &back.1, &orig.1)
         } else {
-            first_diff(&back.2, &orig.2)
+            what(&red.2, &back.2, &orig.2)
         };
         return fail(
             F::PlanDiffers,
@@ -1368,6 +1536,99 @@ fn sorted_lines(s: &str) -> Vec<&str> {
     let mut v: Vec<&str> = s.lines().collect();
     v.sort_unstable();
     v
+}
+
+/// PLAN with each UEFI entry's optional data as bytes, whichever way
+/// load writes it (`load::commands`, the UEFI entries): efibootmgr's
+/// `--unicode TEXT` (TEXT's UTF-16LE), or `--append-binary-args FILE`
+/// with the comment and the printf line that write FILE before it, each
+/// as `--optional-data 'OCTAL'` on the efibootmgr line (printf's octal
+/// escapes, which `Redactor::unredact_optional_data` maps back).  For
+/// `check_plan`: a name's stand-in (ASCII) can make the redacted dump's
+/// data UTF-16 text where the original's isn't (an Arabic name's UTF-8
+/// puts a lone surrogate in a pair), so load writes it the other way.
+/// --unicode text has no final NUL, so bytes go without their trailing
+/// NUL pairs.
+fn efi_optional_data_as_bytes(plan: &str) -> String {
+    let octal = |mut b: Vec<u8>| -> String {
+        if b.len() % 2 == 0 {
+            while b.len() >= 2 && b[b.len() - 2..] == [0, 0] {
+                b.truncate(b.len() - 2);
+            }
+        }
+        let o: String = b.iter().map(|c| format!("\\{c:03o}")).collect();
+        format!("--optional-data '{o}'")
+    };
+    let lines: Vec<&str> = plan.lines().collect();
+    // (file, its bytes) of each printf line, and the lines to leave out.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut drop = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        let Some(cmd) = l.strip_prefix("sh -c ") else {
+            continue;
+        };
+        let (cmd, _) = load::shell_word(cmd);
+        let Some((data, file)) = cmd
+            .strip_prefix("printf '")
+            .and_then(|c| c.split_once("' > "))
+            .filter(|(_, f)| f.contains("efi-optional-data-"))
+        else {
+            continue;
+        };
+        let d = data.as_bytes();
+        if d.len() % 4 != 0 {
+            continue;
+        }
+        let byte = |c: &[u8]| {
+            if c[0] != b'\\' || !c[1..].iter().all(|x| (b'0'..=b'7').contains(x)) {
+                return None;
+            }
+            u8::try_from(c[1..].iter().fold(0u32, |n, x| n * 8 + u32::from(x - b'0'))).ok()
+        };
+        let bytes: Option<Vec<u8>> = d.chunks(4).map(byte).collect();
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        files.push((file.trim_matches('\'').to_string(), bytes));
+        drop[i] = true;
+        if i > 0 && lines[i - 1].starts_with("# UEFI entry ") {
+            drop[i - 1] = true;
+        }
+    }
+    let mut out = String::with_capacity(plan.len());
+    for (i, l) in lines.iter().enumerate() {
+        if drop[i] {
+            continue;
+        }
+        let mut line = l.to_string();
+        if l.starts_with("efibootmgr ") {
+            for flag in [" --unicode ", " --append-binary-args "] {
+                let Some(at) = line.find(flag) else {
+                    continue;
+                };
+                let (word, len) = load::shell_word(&line[at + flag.len()..]);
+                let bytes = if flag == " --unicode " {
+                    Some(word.encode_utf16().flat_map(u16::to_le_bytes).collect())
+                } else {
+                    files
+                        .iter()
+                        .find(|(f, _)| *f == word)
+                        .map(|(_, b)| b.clone())
+                };
+                if let Some(b) = bytes {
+                    line = format!(
+                        "{} {}{}",
+                        &line[..at],
+                        octal(b),
+                        &line[at + flag.len() + len..]
+                    );
+                }
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 fn first_diff(a: &str, b: &str) -> String {
@@ -1673,6 +1934,46 @@ mod tests {
         let b = build(&sys, &a, "2026-11-07T03:42:00Z");
         assert!(b.text.contains("alice-pc") && b.text.contains("NOT redacted"));
         assert!(!b.text.contains("==== redaction"));
+    }
+
+    /// The archiver thread cap the last run took from its own environment
+    /// (last-load.json's `archiver_threads_env`) is in the report's plan
+    /// of it, report-bug's own environment aside; an `--archiver-threads`
+    /// in its arguments wins.
+    #[test]
+    fn the_runs_env_cap_is_in_its_plan() {
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", Some(2));
+        assert_eq!(v.get("archiver_threads_env").and_then(Value::as_u64), Some(2));
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", None);
+        assert!(v.get("archiver_threads_env").is_none());
+        for (extra, capped) in [(&[][..], true), (&["--archiver-threads", "0"][..], false)] {
+            let t = Tree::new("report-bug-env-cap");
+            t.debian13();
+            t.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t.disk("vdb", "253:16", &[], 512)
+                .file("/sys/block/vdb/size", "33554432\n");
+            t.file("/srv/l/layout.json", load::layout::sample::bios_mbr());
+            let mut args = s(&["layout.json", "--map", "vda=vdb", "--repo", "/srv/bko-repo"]);
+            args.extend(s(extra));
+            let last = Obj::new()
+                .set("cwd", "/srv/l")
+                .set("args", Value::Arr(args.into_iter().map(Value::Str).collect()))
+                .set("exit", 1u64)
+                .set("stderr", "")
+                .set("archiver_threads_env", 2u64)
+                .build();
+            t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let txt = build(&sys, &Args::default(), "2026-12-15T12:00:00Z").text;
+            assert!(txt.contains("environment: BKO_ARCHIVER_THREADS=2\n"), "{txt}");
+            assert!(txt.contains("==== plan for that run"), "{txt}");
+            assert_eq!(
+                txt.contains("GOMAXPROCS=2 RAYON_NUM_THREADS=2"),
+                capped,
+                "{extra:?}:\n{txt}"
+            );
+        }
     }
 
     /// Free text is scanned as the dump is: a user name, a UUID and a MAC
@@ -2049,6 +2350,182 @@ mod tests {
         );
     }
 
+    /// An sftp repository (crate::sftp): its server, login name, folder
+    /// and key, from --repo and --ssh-key in a plan's `args`, and from the
+    /// `OPENDAL_*` variables alone in a log's command line and a `cmd`
+    /// event's `env`.
+    #[test]
+    fn an_sftp_repositorys_parts_are_learned() {
+        let t = Tree::new("report-bug-sftp");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "args",
+                strs(&["load", "l.json", "--repo", "sftp://zelda@zeldas-nas.example.org/srv/bko/zelda", "--ssh-key", "/run/bko-rescue/k/ssh-key", "--json"]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("argv", strs(&["rustic-bko", "--repository", "opendal:sftp", "restore"]))
+            .set(
+                "env",
+                Value::Arr(vec![
+                    strs(&["OPENDAL_ENDPOINT", "ssh://[fd00::77]:2222"]),
+                    strs(&["OPENDAL_ROOT", "/tank/backups/hyrule"]),
+                    strs(&["OPENDAL_USER", "ganon"]),
+                    strs(&["OPENDAL_KEY", "/run/bko-rescue/k2/id_hyrule"]),
+                ]),
+            )
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://linknas.example.org:22 OPENDAL_ROOT=/volume1/bko/link OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=linkbk OPENDAL_KEY=/run/bko-rescue/k3/id_link rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in [
+            "zeldas-nas",
+            "zelda",
+            "/srv/bko/zelda",
+            "/k/ssh-key",
+            "fd00::77",
+            "/tank/backups/hyrule",
+            "ganon",
+            "id_hyrule",
+            "linknas",
+            "/volume1/bko/link",
+            "linkbk",
+            "id_link",
+        ] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_KNOWN_HOSTS_STRATEGY=strict"), "{txt}");
+        assert!(txt.contains("/run/bko-rescue/k/keyfile"), "{txt}");
+    }
+
+    /// A short sftp folder (under `SFTP_ROOT_MIN`) is replaced where it is
+    /// named as `OPENDAL_ROOT`: a log's `OPENDAL_ROOT=/zelda`, a pretty
+    /// plan's and a compact event's env pair; the same letters elsewhere
+    /// (bko-holt's own `/bko...` paths) stay.
+    #[test]
+    fn a_short_sftp_folder_is_replaced_as_opendal_root() {
+        let t = Tree::new("report-bug-sftp-short");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "env",
+                Value::Arr(vec![strs(&["OPENDAL_ROOT", "/epona"]), strs(&["OPENDAL_USER", "root"])]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("env", Value::Arr(vec![strs(&["OPENDAL_ROOT", "/navi"])]))
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "OPENDAL_ENDPOINT=ssh://nas.example.org:22 OPENDAL_ROOT=/zelda OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=root rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\nOPENDAL_ROOT=/bko rustic-bko -P /run/bko-holt/archiver-profile.toml snapshots\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in ["zelda", "/epona", "/navi", "OPENDAL_ROOT=/bko "] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_ROOT=REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\", \"REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\",\"REDACTED"), "{txt}");
+        for kept in ["/mnt/bko-target", "/run/bko-holt/archiver-profile.toml"] {
+            assert!(txt.contains(kept), "{kept} not in:\n{txt}");
+        }
+    }
+
+    /// A text-mode run's record holds no repository URL's password: not in
+    /// its args, not in its error output, even where the 64 KiB cut falls
+    /// inside the URL (ext-audit 006).
+    #[test]
+    fn a_load_run_record_redacts_url_passwords() {
+        let repo = "rest:https://zelda:s3cret@nas.example.org:8000/zelda";
+        let args = s(&["l.json", "--repo", repo, "--commit"]);
+        let said = format!("bko-holt load: restore: rustic-bko failed (exit status: 1):\n    error: {repo} said 401\n");
+        let v = load_run_record(&args, 1, &said, "/root", None);
+        let text = v.pretty();
+        assert!(!text.contains("s3cret"), "{text}");
+        assert_eq!(
+            v.arr_at(&["args"])[2].as_str(),
+            Some("rest:https://zelda:REDACTED@nas.example.org:8000/zelda")
+        );
+        assert!(v.get("stderr").and_then(Value::as_str).unwrap().contains("zelda:REDACTED@nas"));
+        // The cut 64 KiB before the end falls inside the URL's user name.
+        let at = "error: rest:https://ze".len();
+        let long = format!("x\nerror: {repo}\n{}", "y".repeat(65536 - (repo.len() + "error: \n".len() - at)));
+        assert!(tail_bytes(&long, 65536).starts_with("lda:s3cret@"), "the case is the cut's");
+        let v = load_run_record(&args, 1, &long, "/root", None);
+        let err = v.get("stderr").and_then(Value::as_str).unwrap();
+        assert!(!err.contains("s3cret") && err.len() <= 65536, "{}", &err[..80]);
+    }
+
+    /// A password typed with a space or a `"` in it: the argument still
+    /// recorded with it `REDACTED` (as before ext-audit 006's redaction of
+    /// text mode's record, --json's was `repo_redacted`), and the plan's
+    /// shell-quoted command and Go's quoting of the URL in the error output
+    /// alike.
+    #[test]
+    fn a_load_run_record_redacts_passwords_with_spaces_and_quotes() {
+        for pw in ["s3 cret", "s3\"cret", "s3'cret x"] {
+            let repo = format!("rest:https://zelda:{pw}@nas/r");
+            let args = s(&["l.json", "--repo", &repo, "--json"]);
+            let said = format!(
+                "rustic-bko --repository {} restore latest /mnt/bko-target\nFatal: parse {:?}: net/url: invalid userinfo\n",
+                load::shell_quote(&repo),
+                repo.strip_prefix("rest:").unwrap()
+            );
+            let v = load_run_record(&args, 1, &said, "/root", None);
+            let text = v.pretty();
+            assert!(!text.contains("cret"), "{pw:?}: {text}");
+            assert_eq!(v.arr_at(&["args"])[2].as_str(), Some("rest:https://zelda:REDACTED@nas/r"));
+            assert_eq!(text.matches("zelda:REDACTED@nas").count(), 3, "{text}");
+        }
+    }
+
     #[test]
     fn plan_args_are_a_text_runs() {
         let sha = "b".repeat(64);
@@ -2268,6 +2745,186 @@ mod tests {
             );
         assert!(l.contains("s3cret") && l.contains("my img pass"));
         l
+    }
+
+    /// A repository URL's password reaches no report, --no-redact or not:
+    /// in a record written before load redacted its own (its args), and in
+    /// the archiver's words in a form that isn't the repository learned
+    /// whole (no `rest:`), as the error output and a --stderr file hold
+    /// them (ext-audit 006).
+    #[test]
+    fn url_passwords_reach_no_report() {
+        let t = Tree::new("report-bug-url-password");
+        t.debian13();
+        let repo = "rest:https://zelda:s3cret@nas.example.org:8000/zelda";
+        let said = "error: https://zelda:s3cret@nas.example.org:8000/zelda/config: 401 Unauthorized\n";
+        let last = Obj::new()
+            .set("cwd", "/root")
+            .set(
+                "args",
+                Value::Arr(s(&["layout.json", "--repo", repo]).into_iter().map(Value::Str).collect()),
+            )
+            .set("exit", 1u64)
+            .set("stderr", said)
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        t.file("/root/err.txt", said);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        for no_redact in [false, true] {
+            let b = build(
+                &sys,
+                &Args {
+                    no_redact,
+                    stderr: vec![t.root().join("root/err.txt").display().to_string()],
+                    ..Args::default()
+                },
+                "2026-12-14T12:00:00Z",
+            );
+            assert!(!b.text.contains("s3cret"), "--no-redact {no_redact}:\n{}", b.text);
+            assert!(!b.terminal.contains("s3cret"), "{}", b.terminal);
+            if no_redact {
+                assert!(b.text.contains("https://zelda:REDACTED@nas.example.org:8000/zelda/config"), "{}", b.text);
+            }
+        }
+    }
+
+    /// r2bugreport-3 (audit 2026-12-14): the secrets of fstab's mount
+    /// options reach no redacted report: CIFS's pass= and password2=, Ceph's
+    /// secret=, and the whole of a password= value that has a quote or a
+    /// backslash in it.  A network mount's line (cifs, ceph, ...) keeps its
+    /// type, source and mount point, its options field `<mount-options>`;
+    /// another mount's options lose only the values of pass=, secret= and
+    /// the like, each to its `,`.  The same in mountinfo, and in an attached
+    /// file's fstab and mountinfo lines, --no-redact or not.
+    #[test]
+    fn r2bugreport_3_mount_option_secrets_reach_no_report() {
+        let t = Tree::new("report-bug-mount-secrets");
+        t.debian13();
+        let fstab = "//nas/s0 /mnt/a cifs username=alice,password=PlainControl0,uid=1000 0 0\n\
+                 //nas/s1 /mnt/b cifs username=alice,pass=SecretOfPass1,uid=1000 0 0\n\
+                 //nas/s2 /mnt/c cifs username=alice,password2=SecretOfPassTwo2,uid=1000 0 0\n\
+                 10.0.0.5:6789:/ /mnt/d ceph name=admin,secret=AQBsecretOfCeph3==,noatime 0 0\n\
+                 //nas/s4 /mnt/e cifs username=alice,password=Ab'TailAfterQuote4,uid=1000 0 0\n\
+                 //nas/s5 /mnt/f cifs username=alice,password=Cd\\TailAfterBackslash5,uid=1000 0 0\n\
+                 /srv/enc /mnt/g fuse.gocryptfs pass=Ef'TailInFuse6,secret=GhFuse7\\x,,y,allow_other 0 0\n\
+                 #//nas/s8 /mnt/h cifs pass2=CommentedOut8 0 0\n";
+        let mountinfo = "40 1 0:50 / /mnt/a rw,relatime - cifs //nas/s0 rw,vers=3.1.1,username=alice,password=MountinfoPw9,uid=1000\n\
+                 41 1 0:51 / /mnt/d rw,relatime shared:9 - ceph 10.0.0.5:6789:/ rw,name=admin,secret=MountinfoCeph10==\n";
+        t.file("/proc/self/mountinfo", mountinfo)
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file("/etc/fstab", fstab)
+            .file("/root/fstab.txt", format!("{fstab}{mountinfo}"));
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let secrets = [
+            "PlainControl0",
+            "SecretOfPass1",
+            "SecretOfPassTwo2",
+            "AQBsecretOfCeph3",
+            "TailAfterQuote4",
+            "TailAfterBackslash5",
+            "TailInFuse6",
+            "GhFuse7",
+            "CommentedOut8",
+            "MountinfoPw9",
+            "MountinfoCeph10",
+        ];
+        for no_redact in [false, true] {
+            let a = Args {
+                no_redact,
+                attach: vec![t.root().join("root/fstab.txt").display().to_string()],
+                ..Args::default()
+            };
+            let b = build(&sys, &a, "2026-12-14T12:00:00Z");
+            // The control: fstab's lines are in the report, a network mount's
+            // type, source and mount point kept, its options left out.
+            for (spec, file, ty) in [
+                ("//nas/s0", "/mnt/a", "cifs"),
+                ("10.0.0.5:6789:/", "/mnt/d", "ceph"),
+            ] {
+                let entry = format!(
+                    "\"spec\": \"{spec}\",\n        \"file\": \"{file}\",\n        \"type\": \"{ty}\",\n        \"options\": \"<mount-options>\""
+                );
+                assert!(
+                    b.text.contains(&entry),
+                    "--no-redact {no_redact}: {entry}\n{}",
+                    b.text
+                );
+            }
+            // fstab's six network lines (the commented-out one isn't an
+            // entry) and mountinfo's two, whose super_options go too.
+            assert_eq!(
+                b.text
+                    .matches("\"super_options\": \"<mount-options>\"")
+                    .count(),
+                2,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            assert_eq!(
+                b.text.matches("\"options\": \"<mount-options>\"").count(),
+                8,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // Another mount's options: only the values go, each to its `,`.
+            assert!(
+                b.text
+                    .contains("\"options\": \"pass=<password>,secret=<password>,allow_other\""),
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // The attached file's lines, as text.
+            for line in [
+                "//nas/s0 /mnt/a cifs <mount-options> 0 0\n",
+                "10.0.0.5:6789:/ /mnt/d ceph <mount-options> 0 0\n",
+                "#//nas/s8 /mnt/h cifs <mount-options> 0 0\n",
+                "40 1 0:50 / /mnt/a <mount-options> - cifs //nas/s0 <mount-options>\n",
+                "41 1 0:51 / /mnt/d <mount-options> shared:9 - ceph 10.0.0.5:6789:/ <mount-options>\n",
+                "/srv/enc /mnt/g fuse.gocryptfs pass=<password>,secret=<password>,allow_other 0 0\n",
+            ] {
+                assert!(
+                    b.text.contains(line),
+                    "--no-redact {no_redact}: {line}\n{}",
+                    b.text
+                );
+            }
+            let leaked: Vec<&str> = secrets
+                .into_iter()
+                .filter(|x| b.text.contains(x) || b.terminal.contains(x))
+                .collect();
+            let lines: Vec<&str> = b
+                .text
+                .lines()
+                .filter(|l| leaked.iter().any(|x| l.contains(x)))
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "--no-redact {no_redact}: in the report: {leaked:?}\n{}",
+                lines.join("\n")
+            );
+        }
+    }
+
+    /// A --stderr or --attach file over `STDERR_TAIL_MAX`: the line its cut
+    /// split is left out (its rest, `lda:s3cret@nas/r`, has no `://`), a
+    /// line the cut didn't split kept.
+    #[test]
+    fn a_long_file_s_split_line_is_left_out() {
+        let t = Tree::new("report-bug-tail-lines");
+        let max = usize::try_from(STDERR_TAIL_MAX).unwrap();
+        let line = "error: rest:https://zelda:s3cret@nas/r\n";
+        let k = line.find("lda:").unwrap();
+        let rest = max - (line.len() - k);
+        let body = [vec![b'x'; 10], line.as_bytes().to_vec(), vec![b'\n'; rest]].concat();
+        t.file("/split", String::from_utf8(body).unwrap());
+        let p = t.root().join("split").display().to_string();
+        let b = read_tail_lines(&p).unwrap();
+        assert!(b.len() == rest && b.iter().all(|&x| x == b'\n'));
+        // The cut right after a newline: the line after it is whole.
+        let body = [vec![b'x'; 9], b"\n".to_vec(), vec![b'y'; max - 1], b"\n".to_vec()].concat();
+        t.file("/whole", String::from_utf8(body).unwrap());
+        let b = read_tail_lines(&t.root().join("whole").display().to_string()).unwrap();
+        assert_eq!(b.len(), max);
     }
 
     /// A LILO password reaches no report: not by the layout's boot.lilo

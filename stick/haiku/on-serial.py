@@ -10,13 +10,34 @@ has all of that (and is its controlling terminal, so ^C and job control
 work), and this copies bytes between the pseudo-terminal and TTY, opened
 once.  COMMAND starts again a second after it exits, as getty would start
 the console again.  haiku/boot runs this at every boot.
+
+The pseudo-terminal says 80x24 (it starts at 80x25), the size bko-rescue
+draws and a terminal at the far end likely has (docs/design/rescue-tui.md,
+RT13), where Python's termios knows TIOCSWINSZ; the console sets it with stty
+in any case.
 """
 
+import fcntl
 import os
 import pty
 import select
+import struct
 import sys
+import termios
 import time
+
+ROWS, COLS = 24, 80
+
+
+def set_size(fd: int) -> None:
+    """The pseudo-terminal's window size, ROWS x COLS (TIOCSWINSZ), where termios has it."""
+    req = getattr(termios, "TIOCSWINSZ", None)
+    if req is None:
+        return
+    try:
+        fcntl.ioctl(fd, req, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    except OSError:
+        pass
 
 
 def serve(port: int, argv: list[str]) -> None:
@@ -24,6 +45,7 @@ def serve(port: int, argv: list[str]) -> None:
     pid, master = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "vt100"
+        set_size(0)
         os.execv(argv[0], argv)
     try:
         while True:

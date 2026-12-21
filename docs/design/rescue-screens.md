@@ -1990,6 +1990,42 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   back empty?", the focus on No).  A yes passes `--accept-empty VG/LV` from
   then on, Review plans again and lists it under Changes; another such LV
   is asked about in its turn.  Another snapshot or machine asks again.
+- `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
+  A, entry 4): plan problems, a filesystem whose files aren't in the
+  backup.  `only_copy`: it was mounted nowhere when the backup was made,
+  and its only copy is on a disk this restore wipes.  `fs_unrecognised`:
+  bko-holt recognises nothing on it.  Fix: < It may be erased > or < It
+  may come back empty >, which asks about that `dev` alone ("Erase its
+  only copy?" or "Come back empty?", the focus on No, Esc no), naming the
+  device, its type and mount point, and for `only_copy` the disk it is on,
+  as the problem carries them, and saying that its files are lost.  A yes
+  passes `--accept-empty DEV` from then on; Review plans again and lists
+  it under Changes.  No fix for an `fs_unrecognised` whose `mount` is
+  `/`, which bko-holt can't leave out, nor for a `dev` already accepted.
+- `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): a plan
+  problem, an exported ZFS pool with the backed-up pool's name but another
+  GUID, which no backup has, on a disk this restore wipes (an old
+  install's leftover pool on a reused disk, say).  Fix: < It may be erased
+  >, which asks about that `dev` alone ("Erase an old pool?", the focus on
+  No, Esc no), naming the device, the disk it is on, the pool's name and
+  both GUIDs, and saying that the backup has none of its data and the
+  restore erases it.  For a pool on LUKS or md (review-today P-5), it also
+  says what the pool is in and where ("dm-3, in a LUKS container on sdb2,
+  on ..."), from the problem's `container` and `container_at`.  A yes
+  passes `--accept-empty DEV` from then on; Review plans again and lists
+  it under Changes.  Not for a `dev` already accepted.
+- `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
+  problem, an old disk that holds none of the backup of a system whose
+  backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu
+  Core, SteamOS); restoring it would erase its new disk and leave it
+  empty.  Disks asks once, when its first plan has it and before a disk
+  is chosen for it ("Leave a disk out?", the focus on No, Esc no): a yes
+  passes `--leave-out-disk SRC` for each of the problem's `disks` from
+  then on, drops their `--map`, and the overview shows the disk "left
+  out"; Enter on that row asks again, and No takes it back in.  Review's
+  problem has the same fix, < Leave the disk out >, asking the same;
+  Review then plans again and lists it under Changes.  Another snapshot
+  or machine asks again.
 - `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
   needs.  No fix: another snapshot.
 - The reformat refusals: plan problems with `--reformat`.  No fix: shown
@@ -2027,6 +2063,12 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   Type a location, Shell, Report; never a silent switch.
 - `repo_error`: anything else rustic-bko reports (a damaged repository, a
   crash).  Try again, Shell, Report.
+- `holt_no_sftp` (holt-json.md's open question 50, 2026-12-14): an sftp
+  address, and the stick's bko-holt has no `ssh_key` in its api (it is
+  from before `--ssh-key`, so every restore from the server would fail at
+  its first plan).  Shown on Repository before the host key or a
+  password.  Fix: Type a location (a copy on a disk or a REST server),
+  Another machine; Shell, Report, Back.  No Try again.
 
 ### With a fix: the disk is a little smaller
 

@@ -1,0 +1,11 @@
+--- a/holt/src/bytes.rs
++++ b/holt/src/bytes.rs
+@@ -273,7 +273,7 @@
+                 Ok(0) => break,
+                 Ok(n) => got += n,
+                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+-                Err(_) => break,
++                Err(_) => { got = len; break } // OG2-PLANT: a read error zero-filled, no short read
+             }
+         }
+         buf.truncate(pad + got);

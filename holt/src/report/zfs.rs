@@ -238,6 +238,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         .collect();
     if let Some(src) = sys.source() {
         offline_pools(&mut pools, &mut datasets, &src.altroot);
+        unmounted_bes(&mut datasets, &src.tree_bes);
     }
     Obj::new()
         .set("imported_pools", pools)
@@ -319,6 +320,23 @@ fn offline_pools(pools: &mut [Value], datasets: &mut [Value], altroot: &str) {
         if let (Some(used), Some(size)) = (used, p.get("size").and_then(Value::as_u64)) {
             p.put("allocated", used);
             p.put("free", size.saturating_sub(used));
+        }
+    }
+}
+
+/// In a source the rescue stick opened, the inactive boot environments'
+/// datasets the opener mounted on the stick for the backup (BES, the
+/// state's `tree_bes`; F6) are given back as the running system has them,
+/// `mounted` no: so the dump lists them as the inactive BEs they are
+/// (`crate::zfs_be::list`), with their backup sources, which the backup
+/// has.
+fn unmounted_bes(datasets: &mut [Value], bes: &[crate::sys::TreeBe]) {
+    for d in datasets.iter_mut() {
+        let ours = d
+            .get_str("name")
+            .is_some_and(|n| bes.iter().any(|b| b.dataset == n));
+        if ours && d.get("mounted").is_some() {
+            d.put("mounted", "no");
         }
     }
 }
@@ -572,11 +590,74 @@ pub fn zfs_section(
             Err(e) => Obj::new().set("error", e).build(),
         }
     });
+    let tools = zfs_tools_json(sys, zfs_mounted);
+    stale_pool_warnings(sys, &label_pools, &tools);
     Obj::new()
         .set("pools_from_labels", label_pools)
         .set("zpool_cache", cache)
-        .set("tools", zfs_tools_json(sys, zfs_mounted))
+        .set("tools", tools)
         .build()
+}
+
+/// A warning for each pool of the labels (LABEL_POOLS) that has an
+/// imported pool's name (TOOLS' `imported_pools`) but another GUID: an
+/// exported pool, an earlier install's rpool or a real one, that nothing
+/// reads, so the backup doesn't have it, and load makes nothing on it
+/// (load/commands.rs's WARNING note) and refuses to wipe it in place
+/// (load/unbacked.rs `stale_pool_problems`; audit list A entry 6).  Said
+/// now, while saving it is cheapest.
+fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
+    let text = |v: Option<&Value>| {
+        v.and_then(|g| {
+            g.as_str()
+                .map(str::to_string)
+                .or_else(|| g.as_u64().map(|n| n.to_string()))
+        })
+        .filter(|t| !t.is_empty() && t != "-")
+    };
+    let imported: Vec<(String, Option<String>)> = tools
+        .get("imported_pools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let n = p.get("name").and_then(Value::as_str)?.to_string();
+            Some((n, text(p.at(&["properties", "guid"]))))
+        })
+        .collect();
+    for l in label_pools {
+        let (Some(name), Some(guid)) = (
+            l.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()),
+            text(l.get("pool_guid")),
+        ) else {
+            continue;
+        };
+        if imported.iter().any(|(_, g)| g.as_deref() == Some(guid.as_str())) {
+            continue;
+        }
+        let Some(live) = imported
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, g)| g.clone())
+        else {
+            continue;
+        };
+        let on: Vec<&str> = l
+            .get("member_devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let on = if on.is_empty() {
+            "a disk".to_string()
+        } else {
+            on.join(", ")
+        };
+        sys.warn(format!(
+            "ZFS: an exported ZFS pool {name} (GUID {guid}, on {on}) has the imported {name}'s name but isn't it (GUID {live}): it isn't imported, so nothing reads it and it isn't in the backup; load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device; if it holds data, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again; if it is an old install's leftover, clear its labels (`zpool labelclear`)"
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -697,5 +778,87 @@ mod tests {
         let other = tools(runner(Some("/mnt/x"), true), src());
         assert_eq!(mountpoints(&other)[3].1, "/mnt/x/var");
         assert_eq!(pool(&other, "allocated"), Some(0));
+    }
+
+    /// F6 (the user, 2026-12-16): the datasets of an inactive boot
+    /// environment the opener mounted on the stick for the backup (the
+    /// state's `tree_bes`) read as the running system has them, not
+    /// mounted, so the BE is an inactive one with its backup sources; every
+    /// other dataset, and the dump of a running system, as `zfs` says.
+    #[test]
+    fn the_openers_boot_environment_mounts_read_as_unmounted() {
+        let be = |ds: &str, path: &str| crate::sys::TreeBe {
+            dataset: ds.into(),
+            path: path.into(),
+            options: "ro,zfsutil,nodev,nosuid,noexec".into(),
+            at: format!("/run/bko-holt/source/be{}", path.trim_start_matches("/run/bko-be")),
+        };
+        let with_bes = Some(SourceChroot {
+            tree_bes: vec![
+                be("rpool/ROOT/ubuntu", "/run/bko-be/ubuntu"),
+                be("rpool/ROOT/ubuntu/var", "/run/bko-be/ubuntu/var"),
+            ],
+            ..src().unwrap()
+        });
+        let mounted = |v: &Value| -> Vec<(String, String)> {
+            v.get("datasets")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .map(|d| (d.get_str("name").unwrap().into(), d.get_str("mounted").unwrap().into()))
+                .collect()
+        };
+        let off = tools(runner(Some("/mnt/bko-src"), true), with_bes.clone());
+        let m = mounted(&off);
+        assert_eq!(
+            m.iter().map(|(n, y)| format!("{n}={y}")).collect::<Vec<_>>(),
+            ["rpool=yes", "rpool/ROOT=yes", "rpool/ROOT/ubuntu=no", "rpool/ROOT/ubuntu/var=no", "rpool/data=yes"]
+        );
+        let bes = crate::zfs_be::list(&off);
+        assert!(bes.len() == 1 && bes[0].inactive() && bes[0].path == "/run/bko-be/ubuntu", "{bes:?}");
+        assert!(mounted(&tools(runner(Some("/mnt/bko-src"), true), src())).iter().all(|(_, y)| y == "yes"));
+        // Not on the running system, whatever a state file says.
+        let t = crate::testutil::Tree::new("zfs-offline-running");
+        let s = Sys::new(t.root(), Box::new(runner(None, false)), true);
+        assert!(mounted(&zfs_tools_json(&s, true)).iter().all(|(_, y)| y == "yes"));
+    }
+
+    /// Audit r2names-2: `zfs get -H` prints a value as it is, so a user
+    /// property holding a newline or a tab spans lines or fields.  The dump
+    /// records the whole value and its source, or the restored dataset
+    /// lacks what the source had.
+    #[test]
+    #[ignore = "r2names-2: a ZFS property holding a newline or tab is recorded cut"]
+    fn audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole() {
+        let r = runner(None, false).with(
+            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+            "rpool/data\tcom.example:notes\tline 1\nline 2\tlocal\n\
+             rpool/data\tcom.example:tabbed\ta\tb\tlocal\n\
+             rpool/data\tmountpoint\tlegacy\tlocal\n",
+        );
+        let v = tools(r, None);
+        let data = v
+            .get("datasets")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .find(|d| d.get_str("name") == Some("rpool/data"))
+            .unwrap();
+        let prop = |p: &str| {
+            let at = |k: &str| data.at(&["properties", p, k]).and_then(Value::as_str);
+            (at("value"), at("source"))
+        };
+        assert_eq!(
+            [
+                prop("com.example:notes"),
+                prop("com.example:tabbed"),
+                prop("mountpoint"),
+            ],
+            [
+                (Some("line 1\nline 2"), Some("local")),
+                (Some("a\tb"), Some("local")),
+                (Some("legacy"), Some("local")),
+            ]
+        );
     }
 }

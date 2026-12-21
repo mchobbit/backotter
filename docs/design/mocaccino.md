@@ -345,10 +345,10 @@ There is no drive-only boot: family A unlocks nothing from the drive.
 On the stick:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/mocaccino/mocaccino-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/mocaccino/MocaccinoOS-KDE-0.20261201.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 Then the Thinkpad boots it, with the passphrase typed at GRUB and possibly
@@ -394,6 +394,26 @@ Not made:
     `none`, so holt's keyfile re-add (which follows crypttab or the
     initramfs config) may not see it. The restored volume would then lack
     the slot the installer made. That is a fidelity gap.
+    **Made on os/linuxlite (2026-12-20), not approved for MocaccinoOS
+    yet:** Linux Lite's fix (docs/design/linuxlite.md, "The key file's key
+    slot"; layload.md, "Keys follow the original system") covers this
+    shape.  A dump from that bko-holt tries `/crypto_keyfile.bin`
+    read-only and records the slot it opens (`key_files`), and load then
+    makes the container with a temporary key and the new passphrase
+    (asked by `cryptsetup luksAddKey`, "Enter new passphrase for key
+    slot:", not luksFormat; or `--key-file`'s) and adds the restored key
+    file in its source slot in the boot stage.
+    **Correction (2026-12-20):** os/mocaccino's own bko-holt already puts
+    the slot back (its "The key file's keyslot": the dump's
+    `boot.initramfs.dracut_key`, and load's `luksAddKey` in the boot
+    stage; run7's restored header has slots 0 and 1). So the difference
+    is not a missing slot but which code adds it, its `--key-slot` and
+    its cost. The two branches' changes conflict (commands.rs, report.rs,
+    load/mod.rs, scenarios.rs, sys.rs and the docs): whichever merges
+    second must combine them so one container gets one key-file slot,
+    and MocaccinoOS's comparison (its QEMU restore round, with the
+    restored and source `luksDump` compared) runs on that combination.
+    Not run on os/linuxlite, which has no MocaccinoOS support.
   - The initramfs remake. holt's dracut path names its output by dracut's
     default. MocaccinoOS's is `/boot/initramfs-vanilla-x86_64-<V>-mocaccino`,
     made by `mocaccino-dracut` (dracut with `-o systemd -o systemd-initrd

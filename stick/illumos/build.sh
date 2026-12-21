@@ -53,7 +53,7 @@ DATASET=rpool/bko-build
 CONFIG_SECTORS=524288           # marker.py's config.img, 256 MiB
 ESP_SECTORS=69632               # mkgpt.py's 34 MiB
 BA_ROOM_KB=49152                # free space in the RAM disk's file system
-BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin, in the boot archive; bko-rescue optional until RT13
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin, in the boot archive; every image has bko-rescue (make-img-bsd.sh)
 HEADROOM_MIN_KIB=65536          # free in the archive and on s2: at least this (img-speed.md §4.2)
 console_dir=usr/local/lib/backotter
 here=$(pwd)
@@ -376,11 +376,8 @@ make_disk() {
 # Make the system in the current directory (kayak's miniroot) BackOtter's.
 configure() {
     mkdir -p usr/local/bin
-    cp "$here/in/restic-bko" "$here/in/rustic-bko" "$here/in/bko-holt" usr/local/bin/
-    chmod 755 usr/local/bin/restic-bko usr/local/bin/rustic-bko usr/local/bin/bko-holt
-    if [ -f "$here/in/bko-rescue" ]; then
-        cp "$here/in/bko-rescue" usr/local/bin/ && chmod 755 usr/local/bin/bko-rescue
-    fi
+    cp "$here/in/restic-bko" "$here/in/rustic-bko" "$here/in/bko-holt" "$here/in/bko-rescue" usr/local/bin/
+    chmod 755 usr/local/bin/restic-bko usr/local/bin/rustic-bko usr/local/bin/bko-holt usr/local/bin/bko-rescue
     mkdir -p .disk home
     cp "$here/in/backotter.json" .disk/
     chmod 444 .disk/backotter.json

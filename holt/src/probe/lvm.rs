@@ -383,8 +383,8 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
                         "creation_time",
                         lv.get("creation_time").cloned().unwrap_or(Value::Null),
                     )
-                    // Only where the LV has tags (load's lvcreate of a thin
-                    // LV adds them).
+                    // Only where the LV has tags (load's vgcfgrestore puts
+                    // them back; its lvcreate of a thin LV adds them).
                     .set_some(
                         "tags",
                         lv.get("tags")
@@ -409,6 +409,14 @@ pub fn vg_summary(cfg: &Value) -> Option<Value> {
             .set(
                 "flags",
                 vg.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
+            )
+            // Only where the group has tags (load's vgcfgrestore puts them
+            // back, as the LVs').
+            .set_some(
+                "tags",
+                vg.get("tags")
+                    .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+                    .cloned(),
             )
             .set("extent_size_bytes", extent_sectors * 512)
             .set("max_lv", u(vg, "max_lv"))

@@ -115,7 +115,9 @@ const LOCK_MAX: usize = 4096;
 pub fn restart_argv(os: Os) -> &'static [&'static str] {
     match os {
         Os::Linux | Os::Illumos => &["reboot"],
-        Os::Haiku => &["shutdown", "-r"],
+        // (-q: no asking the running programs first, as the launcher's
+        // menu restarts: no desktop here to answer them.)
+        Os::Haiku => &["shutdown", "-r", "-q"],
         _ => &["shutdown", "-r", "now"],
     }
 }
@@ -123,7 +125,7 @@ pub fn restart_argv(os: Os) -> &'static [&'static str] {
 pub fn power_off_argv(os: Os) -> &'static [&'static str] {
     match os {
         Os::Linux | Os::Illumos => &["poweroff"],
-        Os::Haiku => &["shutdown"],
+        Os::Haiku => &["shutdown", "-q"],
         Os::OpenBsd => &["shutdown", "-hp", "now"],
         Os::MacOs => &["shutdown", "-h", "now"],
         _ => &["shutdown", "-p", "now"],
@@ -174,6 +176,10 @@ pub enum End {
     Done,
     Stopped { stage: Option<String> },
     Failed { stage: Option<String>, code: String, what: String, failure: Option<Box<Failure>> },
+    /// The run stopped after partitioning for a restart (bko-holt's
+    /// `restart_needed`, exit 6: Haiku sees new partitions only at boot);
+    /// after it, Go on carries on from NEXT.
+    Restart { next: String },
 }
 
 /// Where the restore log went.
@@ -670,6 +676,9 @@ impl App {
                 return self.end_screen(ui);
             }
             if self.restore.as_ref().is_some_and(|r| r.run.is_none()) {
+                if let Some(g) = self.replan_after_wipe(ui) {
+                    return g;
+                }
                 self.start_next();
                 continue;
             }
@@ -678,6 +687,47 @@ impl App {
                 None => self.run_ended(),
             }
         }
+    }
+
+    /// Go on's stages run one by one, each with the secrets Review had:
+    /// once boot's `keys_done` wiped them, close's run would still name
+    /// the password file gone (bko-holt: "--password-file ...: isn't
+    /// there", RT14 haiku6 rt17e).  The runs left, if any carries a secret,
+    /// are made again from a new plan with none (`full_load` after the
+    /// wipe), as Try again does: the same disks (`same_disks`), else
+    /// Disks; the keys a plan still asks for, typed again.  None: on.
+    fn replan_after_wipe(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        if !self.secrets_wiped {
+            return None;
+        }
+        let r = self.restore.as_ref()?;
+        let left = r.runs.get(r.next..).unwrap_or_default();
+        let secret = |l: &Load| l.repo.is_some() || l.password_file.is_some() || l.ssh_key.is_some() || !l.key_files.is_empty();
+        if !left.iter().any(secret) {
+            return None;
+        }
+        let stages: Vec<Stage> = left.iter().map(|l| l.stage.clone()).collect();
+        let erase = left.iter().any(|l| !l.erase.is_empty());
+        let removable = left.iter().any(|l| l.removable);
+        let mut pl = self.review_load(Stage::Plan, erase)?;
+        pl.removable = removable;
+        let p = match self.plan_run(ui, &pl, s::PLANNING_REVIEW) {
+            Ok(p) => p,
+            Err(g) => return Some(if g == Go::Back { Go::Stay } else { g }),
+        };
+        let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd);
+        if let Err(what) = same_disks(&self.confirmed, &p, duid) {
+            return Some(self.disks_moved(ui, what));
+        }
+        if let Some(g) = self.keys_again(&p, Retry::Again) {
+            return Some(g);
+        }
+        let runs: Vec<Load> = stages.into_iter().map(|x| pl.run_of(x, &p.plan_sha256)).collect();
+        self.plan = Some(p);
+        let r = self.restore.as_mut()?;
+        r.runs.truncate(r.next);
+        r.runs.extend(runs);
+        None
     }
 
     /// Start the next run, or, with none left, end Done.
@@ -694,6 +744,10 @@ impl App {
         r.stop_asked = false;
         let dry = self.opts.dry_run;
         let n = r.next;
+        if let Some(f) = self.holt_lack(&HoltCmd::Load(&l)) {
+            self.fail_now(s::NOT_STARTED, s::holt_lacks_what(s::lacks_words(f)));
+            return;
+        }
         let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(&l)) else {
             self.fail_now(s::NOT_STARTED, s::holt_missing("bko-holt"));
             return;
@@ -989,6 +1043,7 @@ impl App {
                 let stage = stage.or_else(|| r.stage_at());
                 r.end = Some(End::Failed { stage, code, what, failure });
             }
+            Some(End::Restart { next }) => r.end = Some(End::Restart { next }),
             Some(End::Done) => {}
         }
         if r.end.is_some() {
@@ -1101,6 +1156,7 @@ impl App {
         match self.restore.as_ref().and_then(|r| r.end.clone()) {
             Some(End::Done) if self.opts.dry_run => self.dry_done(ui),
             Some(End::Done) => self.done(ui),
+            Some(End::Restart { next }) => self.restart_to_go_on(ui, &next),
             Some(e) => self.failure(ui, e),
             None => Go::Stay,
         }
@@ -1225,6 +1281,57 @@ impl App {
         }
     }
 
+    /// 10c. Restart to go on (RT14): the run stopped after partitioning,
+    /// as bko-holt does on Haiku, which sees new partitions only at boot.
+    /// Nothing failed: the stages so far, what to do, the stage Go on
+    /// carries on from (NEXT, bko-holt's), and Restart (the stick stays
+    /// in: it starts bko-rescue again, whose Resume offers Go on), Shell
+    /// and Power off.  The session's secrets are wiped and forgotten
+    /// first, as at any end: on Haiku they are in RAM (`session_base`), so
+    /// the restart would lose them anyway, and Go on asks for what it
+    /// still needs.  (bko-holt's own files in its `RUN_DIR`, its partition
+    /// records and marks, are on the boot volume and last.)
+    fn restart_to_go_on(&mut self, ui: &mut dyn Ui, next: &str) -> Go {
+        let full = ui.full_screen();
+        let r = self.restore.as_ref().expect("a restore ended");
+        let assemble = self.assemble();
+        let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
+        text.push('\n');
+        text.push_str(s::RESTART_TEXT);
+        text.push_str(&s::restart_goes_on(&label(next, &assemble)));
+        let mut m = Message::new(Chrome::ours(s::SCR_RESTART, s::RESTART_TITLE), Clean::text(&text, cap::PROBLEM * 2));
+        m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
+        m.chrome.keys = Some(o(s::RESTART_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_RESTART) => {
+                    self.forget_secrets();
+                    if let Some(g) = self.off(ui, restart_argv(self.wh.os), s::BTN_RESTART) {
+                        return g;
+                    }
+                }
+                Answer::Button(B_POWER) => {
+                    self.forget_secrets();
+                    if let Some(g) = self.power_off(ui) {
+                        return g;
+                    }
+                }
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Go::of(a),
+            }
+        }
+    }
+
+    /// The session's secret files wiped and forgotten, before a restart
+    /// or a power off from Restart to go on.
+    fn forget_secrets(&mut self) {
+        sys::wipe_secrets(&self.session.dir);
+        self.secrets_wiped = true;
+        self.keys.clear();
+        self.password = None;
+        self.ssh_key = None;
+    }
+
     /// Restart: the stick still in is said first, with Restart anyway.
     fn restart(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         let dev = self.stick.as_ref().and_then(|st| st.dev.clone());
@@ -1271,7 +1378,7 @@ impl App {
         let (stage, body, stopped) = match &end {
             End::Stopped { stage } => (stage.clone(), s::STOPPED_BY_YOU.to_string(), true),
             End::Failed { stage, what, failure, .. } => (stage.clone(), failure_text(what, failure.as_deref()), false),
-            End::Done => (None, String::new(), false),
+            End::Done | End::Restart { .. } => (None, String::new(), false),
         };
         let title = match &stage {
             Some(st) => s::stopped_at(&label(st, &assemble)),
@@ -1351,10 +1458,12 @@ impl App {
     }
 
     /// Try again (rescue-screens.md, 10b): `status --json`, then each stage
-    /// from its `next` to `close` (when Go on opens first after a reboot,
-    /// J14: its `resume.stages`), `--only STAGE --commit`, under a new
-    /// plan's hash (the plan may change after partition: holt-json.md,
-    /// "What RT10j found").  `--erase` only when partition runs again.
+    /// of its `resume.stages` when Go on is offered (open first after a
+    /// reboot, J14; mount, boot, close when the copy is complete and only
+    /// the boot stage failed: audit review P-1), else from its `next` to
+    /// `close`, `--only STAGE --commit`, under a new plan's hash (the plan
+    /// may change after partition: holt-json.md, "What RT10j found").
+    /// `--erase` only when partition runs again.
     ///
     /// The new plan must write only the disks confirmed on Review, each
     /// the same disk (`same_disks`): else Disks, never a run.  `--erase`
@@ -1365,12 +1474,20 @@ impl App {
             Ok(st) => st,
             Err(g) => return if g == Go::Back { Go::Stay } else { g },
         };
-        // After a reboot Go on opens first (J14): status's own stages.
-        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if st.opens() && st.go_on {
-            (st.resume_stages.clone(), before_go_on(&st), false)
+        // Status's own stages when it offers Go on: after a reboot it
+        // opens first (J14); with this session's copy complete it leaves
+        // the copy out (audit review P-1).  Else from next to close.
+        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if st.go_on && !st.resume_stages.is_empty() {
+            let erase = !st.opens() && st.resume_stages.first().is_some_and(|x| x == "partition") && self.confirmed_erase;
+            (st.resume_stages.clone(), before_go_on(&st), erase)
         } else {
             let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str())) else {
-                if st.all_done && st.earlier.is_empty() {
+                // Done only when bko-holt also gives no reason Go on can't
+                // run: after a reboot, a target it can't tell from the
+                // source's own disk leaves nothing open could take, so
+                // `all_done` is true though the copy may not have ended
+                // (audit list A, entry 1); its reasons are shown below.
+                if st.all_done && st.earlier.is_empty() && st.why_not.is_empty() {
                     let before: Vec<(String, Mark)> = STAGES.iter().map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect();
                     let mut r = Restore::new(Vec::new(), &before);
                     let now = self.sys.now();
@@ -1400,10 +1517,12 @@ impl App {
             let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
             (STAGES[from..].iter().map(|x| x.to_string()).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
         };
-        // After the wipe only boot and close are left: anything earlier
-        // would read the backup or make the containers again, with
-        // secrets this session no longer has.
-        if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "boot" | "close")) {
+        // After the wipe only mount, boot and close are left: anything
+        // else would read the backup, or make or open the containers
+        // again, with secrets this session no longer has.  Mount needs
+        // none (bko-holt asks for no key once the copy is complete and the
+        // key steps ran: audit review P-1).
+        if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "mount" | "boot" | "close")) {
             let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(&s::wiped_no_next(&stages.join(", ")), cap::PROBLEM));
             return match ui.message(&m) {
                 Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
@@ -1536,7 +1655,8 @@ impl App {
                 }
                 "readback_failed" | "not_done_after" | "write_failed" | "internal" | "commit_refused" => {
                     let what = failure.as_ref().map(|f| f.text.as_str().to_string()).unwrap_or_default();
-                    (s::GENERAL_TITLE.into(), what, s::GENERAL_WHY.into(), s::REPORT_TODO.into(), None, false)
+                    let todo = if code == "commit_refused" { s::REFUSED_TODO } else { s::REPORT_TODO };
+                    (s::GENERAL_TITLE.into(), what, s::GENERAL_WHY.into(), todo.into(), None, false)
                 }
                 _ => {
                     let what = match end {
@@ -1853,6 +1973,13 @@ fn judge(run: &Run, version: Option<&str>) -> Option<End> {
         let text: Vec<String> = ps.iter().map(|(c, t)| format!("{} ({})", t.as_str(), c.as_str())).collect();
         return failed("problems", s::checks_stopped(&text.join("; ")), None);
     }
+    // Haiku's stop for a restart after partitioning (RT14): its event, end
+    // 6 and exit 6, nothing failed.  Anything less is no restart.
+    if let Some(next) = &f.restart_next {
+        if f.ended == Some(6) && run.exit == Some(Some(6)) && f.failed.is_none() {
+            return Some(End::Restart { next: next.as_str().to_string() });
+        }
+    }
     if let Some(x) = &f.failed {
         let code = x.code.as_str().to_string();
         return Some(End::Failed { stage: Some(x.stage.as_str().to_string()), code, what: String::new(), failure: Some(Box::new(x.clone())) });
@@ -2008,6 +2135,37 @@ mod tests {
         // A stage start named that never came: not Done, end 0 or not.
         let short: Vec<(&str, u64)> = l.iter().filter(|(x, _)| !x.contains("\"close\"")).copied().collect();
         assert!(matches!(judge(&run_of(&short, Some(0), 0), None), Some(End::Failed { .. })));
+    }
+
+    /// RT14 (Haiku): bko-holt's stop after partitioning for a restart is
+    /// Restart to go on only with its event, end 6 and exit 6, and nothing
+    /// failed; end 6 without the event, or the event with another exit, is
+    /// a Failure, as any end bko-rescue can't account for.
+    #[test]
+    fn a_restart_after_partitioning_is_no_failure() {
+        let mut lines: Vec<(String, u64)> = vec![(START.to_string(), 0)];
+        lines.extend(stage("partition", 0, 1));
+        let restart = r#"{"event":"restart_needed","stage":"partition","next":"assemble","why":"this system sees the new partitions only once restarted"}"#;
+        let end6 = r#"{"event":"end","exit":6,"stopped":false,"secs":1.0}"#;
+        let with = |extra: &[&str]| -> Vec<(String, u64)> {
+            let mut v = lines.clone();
+            v.extend(extra.iter().map(|x| (x.to_string(), 2000)));
+            v
+        };
+        let judged = |l: &[(String, u64)], exit: i32| {
+            let l: Vec<(&str, u64)> = l.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+            judge(&run_of(&l, Some(exit), 0), None)
+        };
+        match judged(&with(&[restart, end6]), 6) {
+            Some(End::Restart { next }) => assert_eq!(next, "assemble"),
+            e => panic!("{e:?}"),
+        }
+        for (l, exit) in [(with(&[end6]), 6), (with(&[restart, end6]), 1), (with(&[restart, r#"{"event":"end","exit":1,"stopped":false}"#]), 1)] {
+            assert!(matches!(judged(&l, exit), Some(End::Failed { .. })), "{l:?} {exit}");
+        }
+        // Haiku's restart and power off ask nothing of the programs running.
+        assert_eq!(restart_argv(Os::Haiku), ["shutdown", "-r", "-q"]);
+        assert_eq!(power_off_argv(Os::Haiku), ["shutdown", "-q"]);
     }
 
     #[test]

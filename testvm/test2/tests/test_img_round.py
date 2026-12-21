@@ -53,7 +53,15 @@ BUILDERS = ["chopin", "cinqcent", "copland", "cage", "czerny"]
 CLASSES = {"chopin": "big", "cinqcent": "big", "copland": "small", "cage": "small", "czerny": "small"}
 TABLE = {"hosts": [{"name": h, "class": CLASSES[h], "roles": ["build"] + (["fleet"] if h == "chopin" else [])}
                    for h in BUILDERS]}
-SETS = {"bko-bin": "b" * 64, "holt-bin": "h" * 64}
+SETS = {"bko-bin": "b" * 64, "holt-bin": "h" * 64, "rescue-bin": "r" * 64}
+C40 = "c" * 40   # (holt-bin's and rescue-bin's COMMIT: the same, so rescue_check asks no git)
+
+
+def commits(rescue_bin=True):
+    """img_round_facts.py's commits: each platform's bko-holt and bko-rescue, from one commit (every
+    image carries both since 2026-12-14)."""
+    return {p: {"holt": C40, "holt_bin": True, "rescue": C40 if rescue_bin else None, "rescue_bin": rescue_bin}
+            for p in PLATS}
 
 
 def sha(s):
@@ -95,7 +103,8 @@ def provenance(p, d, epoch="2026-11-26", when="2026-11-26T10:00:00Z", tag="x", r
             "release": {"file": f"rel-{tag}.img", "sha256": sha(f"rel {p} {tag}"), "image_id": f"id-{tag}"},
             "test": {"file": f"test/test-{tag}.img", "sha256": sha(f"test {p} {tag}")},
             "base": {"digest": d["base"]["digest"], "inputs": d["base"]["inputs"], "os_epoch": epoch},
-            "bins": {"digest": d["bins"]["digest"]}, "tests": {"digest": d["tests"]["digest"]}, "parent": None}
+            "bins": {"digest": d["bins"]["digest"], "bko-rescue": sha("rescue " + p), "rescue_commit": C40},
+            "tests": {"digest": d["tests"]["digest"]}, "parent": None}
 
 
 def image(pv, done=0, reserve=6.0):
@@ -116,6 +125,7 @@ def host(digests=None, images=None, sets=None, pr=None, refresh=None, errors=Non
             "facts": {"digests": digests if digests is not None else {p: dig(p) for p in PLATS},
                       "bin_sizes": sizes if sizes is not None else {p: dict(SIZES) for p in PLATS},
                       "images": images or {}, "sets": dict(sets or SETS), "errors": errors or [],
+                      "commits": commits(),
                       "refresh": refresh if refresh is not None else {p: True for p in PLATS}}}
 
 
@@ -548,6 +558,22 @@ class ReserveGib(unittest.TestCase):
         TI.wr(os.path.join(d, "peak-kib"), str(4 << 20) + "\n")   # the copies measured: the peak's larger
         self.assertEqual(self.F.reserve_gib(d, "linux", modes), 4.7)
 
+    def test_the_otherdisk_restore_adds_its_guest(self):
+        # uefi-restore-ram-otherdisk: its backup and the restored disks in TMPDIR (OTHERDISK_TMP_GIB).
+        d = os.path.join(self.t, "linux")
+        os.makedirs(os.path.join(d, "test"))
+        modes = ["bios", "uefi", "uefi-2stick", "bios-2stick", "uefi-restore-ram-otherdisk"]
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 10.5)        # 3 x 1.49 + 0.5 + 5.5 = 10.47
+        self.assertEqual(self.F.reserve_gib(d, "linux", ["bios", "uefi-restore-ram-otherdisk"]), 6.0)  # no image
+        with open(os.path.join(d, "test", "t.img"), "wb") as f:
+            f.truncate(1278279680)
+        TI.wr(os.path.join(d, "peak-kib"), "1021400\n")
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 9.6)         # 3 x 1.19 + 0.5 + 5.5 = 9.57
+        TI.wr(os.path.join(d, "peak-kib"), "12000000\n")  # a round that measured it: 1.1 x 11.44 + 0.25 = 12.84
+        self.assertEqual(self.F.reserve_gib(d, "linux", modes), 12.8)
+        # The round's own list (img-one.sh's MODES_linux) has it.
+        self.assertIn("uefi-restore-ram-otherdisk", TI.II.modes_of(os.path.dirname(STICK))["linux"])
+
 
 class FactsScript(TI.EnvCase):
     """img_round_facts.py on a fixture host: what the planner reads, and it reads only."""
@@ -584,7 +610,9 @@ class FactsScript(TI.EnvCase):
         # No images/linux: its first build's figure, from img-one.sh's modes (two 2-stick ones).
         self.assertNotIn("linux", f["images"])
         two = sum("-2stick" in m for m in TI.II.modes_of(w)["linux"])
-        self.assertEqual(f["reserve_gib"]["linux"], {0: 1.0, 1: 3.5}.get(two, 5.0))
+        # (and uefi-restore-ram-otherdisk's guest, 5.5 GiB, when they have it)
+        x = 5.5 if "uefi-restore-ram-otherdisk" in TI.II.modes_of(w)["linux"] else 0
+        self.assertEqual(f["reserve_gib"]["linux"], {0: 1.0 if not x else 6.0, 1: 3.5 + x}.get(two, 5.0 + x))
         self.assertNotIn("trees", nb["provenance"]["base"])
         self.assertEqual(f["images"]["haiku"]["why"], "no test image (a build moved it away)")
         self.assertEqual(f["sets"]["bko-bin"], sha("sums\n"))
@@ -594,7 +622,7 @@ class FactsScript(TI.EnvCase):
                for p in PLATS if p != "linux"}
         self.assertEqual(f["refresh"], dict(has, linux=True))
         self.assertTrue(f["refresh"]["netbsd"])
-        self.assertEqual(f["bin_sizes"]["netbsd"], {"restic-bko": 14, "rustic-bko": 14, "bko-holt": 12})
+        self.assertEqual(f["bin_sizes"]["netbsd"], {"restic-bko": 14, "rustic-bko": 14, "bko-holt": 12, "bko-rescue": 14})
         self.assertEqual(before, sorted(os.path.join(a, x) for a, _, fs in os.walk(imgs) for x in fs))
 
     def test_no_img_inputs_is_said(self):

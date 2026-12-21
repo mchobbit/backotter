@@ -589,7 +589,7 @@ fn mageia_luks_plain_boot() {
     assert!(
         bt.contains("chroot /mnt/bko-target grub2-install --target=x86_64-efi --efi-directory=/boot/EFI --bootloader-id=mageia --no-nvram\n")
             && bt.contains("grub2-mkconfig -o /boot/grub2/grub.cfg\n")
-            && bt.contains(&shell_quote(crate::load::commands::DRACUT_EACH_KERNEL)),
+            && bt.contains(&shell_quote(crate::load::commands::DRACUT_EACH_KERNEL_TAB)),
         "{bt}"
     );
     // The whole plan names no Fedora-style image and no shim.

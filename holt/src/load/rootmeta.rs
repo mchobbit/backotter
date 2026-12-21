@@ -17,9 +17,10 @@
 //! where the source's file system has none.  Load's restore stage puts them
 //! back once the archiver has run, before it lists the atimes for the boot
 //! stage to put back (so a boot stage's read of `/` moves its atime back
-//! too).  Only for a snapshot named by its ID alone: one named `ID:PATH`
-//! (the old layout's `ID:/mnt/bko-src`) has its root's node, which
-//! `--target-metadata` restores.
+//! too).  Only for a snapshot named by its ID alone, or as `ID:/` (its
+//! root has no node either; approved 2026-12-10): one named `ID:PATH` (the
+//! old layout's `ID:/mnt/bko-src`) has its root's node, which
+//! `--target-metadata` restores (`whole_snapshot`).
 //!
 //! What `root-meta` does, in this order, to TARGET (a directory, not
 //! followed if a symlink: then it fails):
@@ -37,7 +38,19 @@
 //!   7. the inode flags last, as rustic-bko sets them: the source's
 //!      `INODE_FLAGS` but casefolding, the target's file-system-owned ones
 //!      kept; casefolding only warns where it differs (ext4 and f2fs change
-//!      it only on an empty directory).
+//!      it only on an empty directory).  In three steps (stick-backup.md,
+//!      "Review answers", approved 2026-12-10), since on btrfs the
+//!      compression flags and the `btrfs.compression` property are one
+//!      setting, which `FS_IOC_SETFLAGS` sets from the flags word (its
+//!      compression flag gives the mount's default algorithm, none removes
+//!      the property):
+//!      a. the flags but the restricting ones (`FS_IOC_SETFLAGS`);
+//!      b. `btrfs.compression` set again to the source's value, where step
+//!         3 set it and step a ran;
+//!      c. immutable and append-only last, through `FS_IOC_FSSETXATTR`
+//!         (`FS_XFLAG_IMMUTABLE`, `FS_XFLAG_APPEND`), which leaves the
+//!         other flags and btrfs's property as they are; where the file
+//!         system refuses that as unsupported, `FS_IOC_SETFLAGS`.
 //!
 //! A project ID or inode flag the target's file system can't hold (none
 //! there, or EINVAL, ENOTTY, EOPNOTSUPP) only warns, as rustic-bko's
@@ -58,6 +71,19 @@
 use crate::json::{Obj, Value};
 use std::io;
 use std::path::Path;
+
+/// btrfs's compression property, an xattr that `FS_IOC_SETFLAGS` on btrfs
+/// rewrites (step 7b).
+pub const BTRFS_COMPRESSION: &str = "btrfs.compression";
+
+/// Whether SNAPSHOT names a whole snapshot, whose root has no node: an ID
+/// alone (or `latest`), or `ID:/` (approved 2026-12-10, stick-backup.md
+/// "Review answers"); not `ID:PATH`, a snapshot of a path, whose node in
+/// the backup gives the root its metadata.
+#[must_use]
+pub fn whole_snapshot(snapshot: &str) -> bool {
+    snapshot.split_once(':').is_none_or(|(_, p)| p == "/")
+}
 
 /// The layout's key (bko-store's `system-json --root`).
 pub const KEY: &str = "snapshot_root";
@@ -420,6 +446,11 @@ pub trait Sys {
     /// Its inode flags; None where its file system keeps none.
     fn flags(&mut self, p: &Path) -> io::Result<Option<u32>>;
     fn set_flags(&mut self, p: &Path, flags: u32) -> io::Result<()>;
+    /// Its immutable and append-only flags made FLAGS's (`FS_IMMUTABLE_FL`,
+    /// `FS_APPEND_FL`; its other bits ignored), through
+    /// `FS_IOC_FSGETXATTR` and `FS_IOC_FSSETXATTR`: the kernel keeps every
+    /// other flag, and btrfs its compression property.
+    fn set_restricting(&mut self, p: &Path, flags: u32) -> io::Result<()>;
     /// Its project ID; None where its file system has none.
     fn projid(&mut self, p: &Path) -> io::Result<Option<u32>>;
     fn set_projid(&mut self, p: &Path, id: u32) -> io::Result<()>;
@@ -442,11 +473,11 @@ fn unsupported(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(22 | 25 | 95))
 }
 
-/// Step 7 when the file system refused WANT as a whole as unsupported:
+/// Step 7a when the file system refused WANT as a whole as unsupported:
 /// each flag that differs from C alone (the restricting ones last), as
 /// rustic-bko's `set_flags_best_effort`; those it refuses as unsupported
-/// warn, any other refusal fails.
-fn flags_one_by_one(t: &Path, c: u32, want: u32, sys: &mut impl Sys, r: &mut Report) {
+/// warn, any other refusal fails.  The flags it leaves.
+fn flags_one_by_one(t: &Path, c: u32, want: u32, sys: &mut impl Sys, r: &mut Report) -> u32 {
     let mut cur = c;
     let mut refused = 0;
     let bits = (0..32).map(|i| 1u32 << i).filter(|b| (want ^ c) & b != 0);
@@ -468,6 +499,24 @@ fn flags_one_by_one(t: &Path, c: u32, want: u32, sys: &mut impl Sys, r: &mut Rep
             "inode flags 0x{refused:08x}: the target's file system doesn't take them, so they stay as the restore left them"
         ));
     }
+    cur
+}
+
+/// `struct fsxattr`'s xflags XF with `FS_XFLAG_IMMUTABLE` (0x8) and
+/// `FS_XFLAG_APPEND` (0x10) as FLAGS's `FS_IMMUTABLE_FL` and
+/// `FS_APPEND_FL` have them, the rest of XF kept.
+#[must_use]
+pub fn fsx_restricting(xf: u32, flags: u32) -> u32 {
+    const XFLAG_IMMUTABLE: u32 = 0x8;
+    const XFLAG_APPEND: u32 = 0x10;
+    let mut x = xf & !(XFLAG_IMMUTABLE | XFLAG_APPEND);
+    if flags & super::unflag::IMMUTABLE != 0 {
+        x |= XFLAG_IMMUTABLE;
+    }
+    if flags & super::unflag::APPEND != 0 {
+        x |= XFLAG_APPEND;
+    }
+    x
 }
 
 /// M onto the directory T, through SYS (the module's steps 1-7).
@@ -521,9 +570,26 @@ pub fn apply(t: &Path, m: &RootMeta, sys: &mut impl Sys) -> Report {
             Vec::new()
         }
     };
+    // btrfs's compression property, once set here: step 7b sets it again.
+    let mut compression: Option<&[u8]> = None;
     for (n, v) in &m.xattrs {
         match sys.set_xattr(t, n, v) {
-            Ok(()) => r.done.push(format!("xattr {n} ({} bytes)", v.len())),
+            Ok(()) => {
+                r.done.push(format!("xattr {n} ({} bytes)", v.len()));
+                if n == BTRFS_COMPRESSION {
+                    compression = Some(v);
+                }
+            }
+            // btrfs's own properties (`btrfs.compression`) on a root that
+            // isn't btrfs now (--reformat /=ext4): ext4, XFS and F2FS refuse
+            // the namespace as unsupported (EOPNOTSUPP only), which warns,
+            // as rustic-bko's restore of every other node does, and as
+            // docs/design/reformat.md says (audit meta-2).
+            Err(e) if n.starts_with("btrfs.") && e.raw_os_error() == Some(95) => {
+                r.warnings.push(format!(
+                    "xattr {n}: the target's file system doesn't take btrfs's properties ({e}), so it isn't set"
+                ));
+            }
             Err(e) => fail(&mut r, &format!("xattr {n}"), e),
         }
     }
@@ -586,13 +652,63 @@ pub fn apply(t: &Path, m: &RootMeta, sys: &mut impl Sys) -> Report {
                 ));
             }
             let want = (c & !KEPT_LATE) | (src & KEPT_LATE);
-            if want != c {
-                match sys.set_flags(t, want) {
-                    Ok(()) => r
-                        .done
-                        .push(format!("inode flags 0x{want:08x} (were 0x{c:08x})")),
-                    Err(e) if unsupported(&e) => flags_one_by_one(t, c, want, sys, &mut r),
-                    Err(e) => fail(&mut r, &format!("inode flags 0x{want:08x}"), e),
+            // 7a. All but immutable and append-only.
+            let open = want & !RESTRICTING;
+            let mut now = c;
+            let set = open != c;
+            if set {
+                match sys.set_flags(t, open) {
+                    Ok(()) => {
+                        now = open;
+                        r.done
+                            .push(format!("inode flags 0x{open:08x} (were 0x{c:08x})"));
+                    }
+                    Err(e) if unsupported(&e) => now = flags_one_by_one(t, c, open, sys, &mut r),
+                    Err(e) => fail(&mut r, &format!("inode flags 0x{open:08x}"), e),
+                }
+            }
+            // 7b. On btrfs, 7a's FS_IOC_SETFLAGS rewrote the property
+            // step 3 set.
+            if let Some(v) = compression.filter(|_| set) {
+                match sys.set_xattr(t, BTRFS_COMPRESSION, v) {
+                    Ok(()) => r.done.push(format!(
+                        "xattr {BTRFS_COMPRESSION} ({} bytes) again, after the inode flags",
+                        v.len()
+                    )),
+                    Err(e) => fail(
+                        &mut r,
+                        &format!("xattr {BTRFS_COMPRESSION} again, after the inode flags"),
+                        e,
+                    ),
+                }
+            }
+            // 7c. Immutable and append-only last, through
+            // FS_IOC_FSSETXATTR, which keeps 7a's flags and 7b's property.
+            let lock = want & RESTRICTING;
+            let had = now & RESTRICTING;
+            if lock != had {
+                match sys.set_restricting(t, lock) {
+                    Ok(()) => r.done.push(format!(
+                        "inode flags 0x{lock:08x} (immutable, append-only; were 0x{had:08x}), through FS_IOC_FSSETXATTR"
+                    )),
+                    Err(e) if unsupported(&e) => {
+                        let next = (now & !RESTRICTING) | lock;
+                        match sys.set_flags(t, next) {
+                            Ok(()) => r
+                                .done
+                                .push(format!("inode flags 0x{next:08x} (were 0x{now:08x})")),
+                            Err(e) if unsupported(&e) => r.warnings.push(format!(
+                                "inode flags 0x{:08x}: the target's file system doesn't take them, so they stay as the restore left them",
+                                lock ^ had
+                            )),
+                            Err(e) => fail(&mut r, &format!("inode flags 0x{next:08x}"), e),
+                        }
+                    }
+                    Err(e) => fail(
+                        &mut r,
+                        &format!("inode flags 0x{lock:08x} (immutable, append-only)"),
+                        e,
+                    ),
                 }
             }
         }
@@ -610,7 +726,7 @@ impl super::commands::Builder<'_> {
     /// the backup is restored, where the layout keeps it.
     pub(crate) fn root_meta_by_hand_note(&mut self) -> Vec<super::commands::Cmd> {
         match RootMeta::of_layout(&self.layout.v) {
-            Ok(Some(m)) if !self.opts.snapshot.contains(':') => {
+            Ok(Some(m)) if whole_snapshot(&self.opts.snapshot) => {
                 let mut argv = vec![
                     "bko-holt".to_string(),
                     "root-meta".into(),
@@ -637,8 +753,8 @@ impl super::commands::Builder<'_> {
     /// snapshots, thin volumes and raw partitions): the layout's
     /// `snapshot_root` put back on the target's root by `bko-holt
     /// root-meta`.  None without one; a note for a snapshot named
-    /// `ID:PATH` (its root has its node) or a system that isn't Linux; a
-    /// problem for one this can't read.
+    /// `ID:PATH` (its root has its node; `ID:/` is a whole snapshot) or a
+    /// system that isn't Linux; a problem for one this can't read.
     pub(crate) fn root_meta_cmds(&mut self) -> Vec<super::commands::Cmd> {
         use super::commands::Cmd;
         let m = match RootMeta::of_layout(&self.layout.v) {
@@ -649,7 +765,7 @@ impl super::commands::Builder<'_> {
                 return Vec::new();
             }
         };
-        if self.opts.snapshot.contains(':') {
+        if !whole_snapshot(&self.opts.snapshot) {
             return vec![Cmd::note(format!(
                 "the layout keeps the root directory's own metadata ({KEY}) for a snapshot of / alone; snapshot {} is of a path, whose node in the backup gave the root its metadata (--target-metadata)",
                 self.opts.snapshot
@@ -905,6 +1021,18 @@ impl Sys for Real {
         // through the pointer, from x, which outlives the call.
         rc(unsafe { sys::ioctl(f.as_raw_fd(), sys::FSSETXATTR, &raw const x) })
     }
+
+    fn set_restricting(&mut self, p: &Path, flags: u32) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let f = open_dir(p)?;
+        let mut x = sys::FsXattr::default();
+        // SAFETY: as in projid: the kernel fills x.
+        rc(unsafe { sys::ioctl(f.as_raw_fd(), sys::FSGETXATTR, &raw mut x) })?;
+        x.xflags = fsx_restricting(x.xflags, flags);
+        // SAFETY: f is open; FS_IOC_FSSETXATTR reads one struct fsxattr
+        // through the pointer, from x, which outlives the call.
+        rc(unsafe { sys::ioctl(f.as_raw_fd(), sys::FSSETXATTR, &raw const x) })
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -942,6 +1070,9 @@ impl Sys for Real {
         Ok(None)
     }
     fn set_projid(&mut self, _p: &Path, _i: u32) -> io::Result<()> {
+        Err(io::Error::other("not on this system"))
+    }
+    fn set_restricting(&mut self, _p: &Path, _f: u32) -> io::Result<()> {
         Err(io::Error::other("not on this system"))
     }
 }
@@ -1219,6 +1350,16 @@ mod tests {
         no_flags: u32,
         /// Project IDs refused as unsupported (ENOTTY).
         no_projid: bool,
+        /// FS_IOC_FSSETXATTR refused as unsupported (ENOTTY).
+        no_fsx: bool,
+        /// btrfs: FS_IOC_SETFLAGS rewrites `btrfs.compression` (its
+        /// compression flag gives the mount's default, zlib here; none
+        /// removes it), and setting the property sets the flag.
+        btrfs: bool,
+        /// ext4 or XFS: every `btrfs.` xattr refused (EOPNOTSUPP).
+        no_btrfs_xattrs: bool,
+        /// xattrs whose names start so refused as unsupported (EOPNOTSUPP).
+        no_xattrs: Vec<&'static str>,
     }
 
     impl Fake {
@@ -1228,7 +1369,10 @@ mod tests {
                 return Err(io::Error::from_raw_os_error(1));
             }
             // An immutable directory refuses every change but its flags.
-            if self.flags.is_some_and(|f| f & RESTRICTING != 0) && !c.starts_with("set_flags") {
+            if self.flags.is_some_and(|f| f & RESTRICTING != 0)
+                && !c.starts_with("set_flags")
+                && !c.starts_with("set_fsx")
+            {
                 return Err(io::Error::from_raw_os_error(1));
             }
             Ok(())
@@ -1244,7 +1388,15 @@ mod tests {
         }
         fn set_xattr(&mut self, _p: &Path, n: &str, v: &[u8]) -> io::Result<()> {
             self.call(&format!("set_xattr {n}"))?;
+            if (self.no_btrfs_xattrs && n.starts_with("btrfs."))
+                || self.no_xattrs.iter().any(|x| n.starts_with(x))
+            {
+                return Err(io::Error::from_raw_os_error(95));
+            }
             self.xattrs.insert(n.into(), v.to_vec());
+            if self.btrfs && n == BTRFS_COMPRESSION {
+                self.flags = self.flags.map(|f| f | 0x4);
+            }
             Ok(())
         }
         fn remove_xattr(&mut self, _p: &Path, n: &str) -> io::Result<()> {
@@ -1278,6 +1430,21 @@ mod tests {
                 return Err(io::Error::from_raw_os_error(95));
             }
             self.flags = Some(f);
+            if self.btrfs {
+                if f & 0x4 != 0 {
+                    self.xattrs.insert(BTRFS_COMPRESSION.into(), b"zlib".to_vec());
+                } else {
+                    self.xattrs.remove(BTRFS_COMPRESSION);
+                }
+            }
+            Ok(())
+        }
+        fn set_restricting(&mut self, _p: &Path, f: u32) -> io::Result<()> {
+            self.call(&format!("set_fsx {f:x}"))?;
+            if self.no_fsx {
+                return Err(io::Error::from_raw_os_error(25));
+            }
+            self.flags = Some((self.flags.unwrap_or(0) & !RESTRICTING) | (f & RESTRICTING));
             Ok(())
         }
         fn projid(&mut self, _p: &Path) -> io::Result<Option<u32>> {
@@ -1330,7 +1497,8 @@ mod tests {
                 "remove_xattr user.stale",
                 "chmod 751",
                 "set_times",
-                "set_flags 80090",
+                "set_flags 80080",
+                "set_fsx 10",
             ]
         );
         assert_eq!(f.stat.unwrap().mode, 0o040_751);
@@ -1360,7 +1528,7 @@ mod tests {
             f.calls
         );
         assert_eq!(f.calls.first().map(String::as_str), Some("set_flags 80080"));
-        assert_eq!(f.calls.last().map(String::as_str), Some("set_flags 80090"));
+        assert_eq!(f.calls.last().map(String::as_str), Some("set_fsx 10"));
         assert_eq!(f.flags, Some(0x0008_0090));
     }
 
@@ -1474,20 +1642,165 @@ mod tests {
             r.warnings,
             ["inode flags 0x00800000: the target's file system doesn't take them, so they stay as the restore left them"]
         );
-        // Immutable last: set once the others are.
+        // Immutable last: set once the others are, through
+        // FS_IOC_FSSETXATTR.
         m.flags = Some(0x0080_0090);
         let mut f = restored();
         f.flags = Some(0);
         f.no_flags = 0x0080_0000;
         let r = apply(Path::new("/t"), &m, &mut f);
         assert_eq!(f.flags, Some(0x90), "{r:?}");
-        let sets: Vec<&String> = f.calls.iter().filter(|c| c.starts_with("set_flags")).collect();
-        assert_eq!(sets.last().map(|c| c.as_str()), Some("set_flags 90"), "{sets:?}");
+        assert_eq!(
+            f.calls[f.calls.len() - 4..],
+            ["set_flags 800080", "set_flags 80", "set_flags 800080", "set_fsx 10"],
+            "{:?}",
+            f.calls
+        );
         // Any other refusal still fails.
         let mut f = restored();
         f.flags = Some(0);
         f.refuse = vec!["set_flags"];
         assert_eq!(apply(Path::new("/t"), &m, &mut f).failed.len(), 1);
+    }
+
+    /// A btrfs root compressed with zstd and immutable (stick-backup.md,
+    /// "Review answers"): the property put back with the other xattrs,
+    /// the flags but immutable after the times (FS_IOC_SETFLAGS, which on
+    /// btrfs makes the property the mount's default), the property again,
+    /// then immutable alone through FS_IOC_FSSETXATTR, which leaves it.
+    #[test]
+    fn btrfs_compression_is_set_again_between_the_flags_and_immutable() {
+        let mut m = meta();
+        m.xattrs.push((BTRFS_COMPRESSION.into(), b"zstd".to_vec()));
+        m.flags = Some(0x4 | 0x10 | 0x80);
+        let mut f = restored();
+        f.btrfs = true;
+        f.flags = Some(0);
+        f.xattrs.remove("system.data");
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty() && r.warnings.is_empty(), "{r:?}");
+        assert_eq!(
+            f.calls,
+            [
+                "set_xattr security.selinux",
+                "set_xattr system.posix_acl_default",
+                "set_xattr user.a=b",
+                "set_xattr btrfs.compression",
+                "remove_xattr user.stale",
+                "chmod 751",
+                "set_times",
+                "set_flags 84",
+                "set_xattr btrfs.compression",
+                "set_fsx 10",
+            ]
+        );
+        assert_eq!(f.xattrs[BTRFS_COMPRESSION], b"zstd");
+        assert_eq!(f.flags, Some(0x94));
+        assert!(
+            r.done
+                .iter()
+                .any(|d| d == "xattr btrfs.compression (4 bytes) again, after the inode flags"),
+            "{r:?}"
+        );
+        assert!(
+            r.done.iter().any(|d| d
+                == "inode flags 0x00000010 (immutable, append-only; were 0x00000000), through FS_IOC_FSSETXATTR"),
+            "{r:?}"
+        );
+        // Run again: immutable off first (FS_IOC_SETFLAGS, as every
+        // restricting flag a target has), the property back in step 3;
+        // nothing else to set but immutable, and the property stays.
+        f.calls.clear();
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.calls.first().map(String::as_str), Some("set_flags 84"));
+        assert_eq!(f.calls.last().map(String::as_str), Some("set_fsx 10"));
+        assert_eq!(f.xattrs[BTRFS_COMPRESSION], b"zstd");
+        assert_eq!(f.flags, Some(0x94));
+        // Without the third step the property would be the default's.
+        // Where step 3 couldn't set it (a target that isn't btrfs), it
+        // isn't tried again.
+        let mut f = restored();
+        f.flags = Some(0);
+        f.refuse = vec!["set_xattr btrfs.compression"];
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(
+            f.calls
+                .iter()
+                .filter(|c| *c == "set_xattr btrfs.compression")
+                .count(),
+            1,
+            "{:?}",
+            f.calls
+        );
+        // No flag to change before immutable: no FS_IOC_SETFLAGS, so the
+        // property isn't set again.
+        let mut f = restored();
+        f.btrfs = true;
+        f.flags = Some(0x84);
+        f.xattrs.insert(BTRFS_COMPRESSION.into(), b"zstd".to_vec());
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(
+            f.calls[f.calls.len() - 2..],
+            ["set_times", "set_fsx 10"],
+            "{:?}",
+            f.calls
+        );
+        assert_eq!(f.xattrs[BTRFS_COMPRESSION], b"zstd");
+    }
+
+    /// FS_IOC_FSSETXATTR refused as unsupported: immutable through
+    /// FS_IOC_SETFLAGS, as before; that refused too, a warning.
+    #[test]
+    fn immutable_without_fssetxattr() {
+        let mut f = restored();
+        f.flags = Some(0);
+        f.no_fsx = true;
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty() && r.warnings.is_empty(), "{r:?}");
+        assert_eq!(
+            f.calls[f.calls.len() - 3..],
+            ["set_flags 80", "set_fsx 10", "set_flags 90"],
+            "{:?}",
+            f.calls
+        );
+        assert_eq!(f.flags, Some(0x90));
+        let mut f = restored();
+        f.flags = Some(0);
+        f.no_fsx = true;
+        f.no_flags = 0x10;
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(
+            r.warnings,
+            ["inode flags 0x00000010: the target's file system doesn't take them, so they stay as the restore left them"]
+        );
+        assert_eq!(f.flags, Some(0x80));
+    }
+
+    /// The fsxattr bits step 7c sets: FS_XFLAG_IMMUTABLE (0x8) and
+    /// FS_XFLAG_APPEND (0x10) from FS_IMMUTABLE_FL (0x10) and
+    /// FS_APPEND_FL (0x20), every other xflag as the kernel gave it.
+    #[test]
+    fn fsx_restricting_sets_only_immutable_and_append() {
+        assert_eq!(fsx_restricting(0, 0x10), 0x8);
+        assert_eq!(fsx_restricting(0, 0x20), 0x10);
+        assert_eq!(fsx_restricting(0x0000_0200, 0x10 | 0x20 | 0x80), 0x0000_0218);
+        assert_eq!(fsx_restricting(0x0000_0218, 0), 0x0000_0200);
+        assert_eq!(fsx_restricting(0x8000_0018, 0x20), 0x8000_0010);
+    }
+
+    /// `ID:/` names the whole snapshot as a bare ID does; a path doesn't.
+    #[test]
+    fn whole_snapshots() {
+        for s in ["1a2b3c4d", "latest", "1a2b3c4d:/", "latest:/"] {
+            assert!(whole_snapshot(s), "{s}");
+        }
+        for s in ["1a2b3c4d:/mnt/bko-src", "1a2b3c4d:", "1a2b3c4d://", "1a2b3c4d:/etc"] {
+            assert!(!whole_snapshot(s), "{s}");
+        }
     }
 
     /// The namespaces it makes exact, and those it leaves alone.
@@ -1577,6 +1890,17 @@ mod tests {
                 .any(|c| c.argv.get(1).map(String::as_str) == Some("root-meta"))
         );
         assert_eq!(none.len(), cmds.len() - 1);
+        // `ID:/` is the whole snapshot: the same step.
+        let slash = restore_stage(&plan(
+            Some(m.to_value()),
+            &["--repo", "/srv/r", "--snapshot", "1a2b3c4d:/"],
+        ));
+        let sr = slash
+            .iter()
+            .find(|c| c.argv.get(1).map(String::as_str) == Some("root-meta"))
+            .expect("root-meta for ID:/");
+        assert_eq!(sr.argv[1..], want[..]);
+        assert!(!slash.iter().any(|c| c.is_note() && c.why.as_deref().is_some_and(|w| w.contains("is of a path"))));
         // A snapshot of a path keeps its root's node: a note, no step.
         let old = plan(
             Some(m.to_value()),
@@ -1619,17 +1943,121 @@ mod tests {
         );
     }
 
+    /// `--reformat /=ext4` (or xfs) of a btrfs / whose root directory has
+    /// the compression property (`btrfs property set / compression zstd`,
+    /// chattr +c): the new file system refuses every `btrfs.` xattr, which
+    /// only warns (docs/design/reformat.md: `btrfs.*` xattrs don't come
+    /// along).  The root-meta step load plans, run on such a root.
+    #[test]
+    fn a_reformatted_roots_btrfs_compression_does_not_fail_the_restore() {
+        use crate::load::{
+            Parsed, commands, layout::Layout, layout::sample, reformat, target::Mapping,
+        };
+        let mut m = meta();
+        m.flags = Some(0x4);
+        m.xattrs.push((BTRFS_COMPRESSION.into(), b"zstd".to_vec()));
+        let mut broken = Vec::new();
+        for to in ["ext4", "xfs"] {
+            let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+            if let Value::Obj(o) = &mut v {
+                o.push((KEY.into(), m.to_value()));
+            }
+            let a: Vec<String> = [
+                "l.json",
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--snapshot",
+                "1a2b3c4d",
+                "--reformat",
+                &format!("/={to}"),
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+            let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+                unreachable!()
+            };
+            // As load::run does before building (load/mod.rs).
+            let v = reformat::apply(v.clone(), &reformat::work_out(&v, &o.reformats));
+            let b = commands::build(
+                &Layout::from_json(v).unwrap(),
+                &o,
+                &Mapping {
+                    pairs: vec![("vda".into(), "vdb".into())],
+                    ..Mapping::default()
+                },
+            );
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let step = restore_stage(&b)
+                .into_iter()
+                .find(|c| c.argv.get(1).map(String::as_str) == Some("root-meta"))
+                .expect("a root-meta step");
+            // bko-holt root-meta TARGET ARGS...
+            let given = RootMeta::from_args(&step.argv[3..]).unwrap();
+            let mut f = restored();
+            f.no_btrfs_xattrs = true;
+            let r = apply(Path::new("/t"), &given, &mut f);
+            // `main` exits 1 on any of these, which fails the stage.
+            if !r.failed.is_empty() {
+                broken.push(format!(
+                    "--reformat /={to}: root-meta fails: {:?}",
+                    r.failed
+                ));
+            }
+            assert_eq!(f.times, Some((m.atime, m.mtime)), "{r:?}");
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+
+    /// Only a `btrfs.` xattr refused as unsupported (EOPNOTSUPP) warns: one
+    /// refused otherwise, or another namespace's refused as unsupported,
+    /// still fails (audit meta-2).
+    #[test]
+    fn only_btrfs_properties_refused_as_unsupported_warn() {
+        let mut m = meta();
+        m.xattrs.push((BTRFS_COMPRESSION.into(), b"zstd".to_vec()));
+        let mut f = restored();
+        f.no_btrfs_xattrs = true;
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(
+            r.warnings,
+            ["xattr btrfs.compression: the target's file system doesn't take btrfs's properties (Operation not supported (os error 95)), so it isn't set"],
+            "{r:?}"
+        );
+        assert!(!f.xattrs.contains_key(BTRFS_COMPRESSION));
+        // EPERM for it: a failure, as before.
+        let mut f = restored();
+        f.refuse = vec!["set_xattr btrfs.compression"];
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        // EOPNOTSUPP for a user. xattr: a failure too.
+        let mut m = meta();
+        m.xattrs.push(("user.mark".into(), b"x".to_vec()));
+        let mut f = restored();
+        f.no_xattrs = vec!["user.mark"];
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert!(r.failed[0].starts_with("xattr user.mark: "), "{r:?}");
+    }
+
     /// A fake archiver restores a tree into a real directory, leaving its
     /// root as `--as-path /`'s restore does (the mode and times the restore
     /// gave it); root-meta then gives it the source's, as load's restore
     /// stage runs them.  Linux only (user.* xattrs, utimensat).
+    ///
+    /// The tree is `Tree::hidden`: another reader of the target meanwhile
+    /// (the du -sk that HoltTest2's gate:holt runs over its RAM directory
+    /// every 0.2 s) moved its atime between root-meta and the check
+    /// (relatime: the 1600000000 set is older than its ctime).
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn after_a_fake_archivers_restore_the_root_is_the_sources() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let base = std::env::temp_dir().join(format!("bko-rootmeta-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let t = crate::testutil::Tree::hidden("rootmeta");
+        let base = t.root();
         let tgt = base.join("target");
         std::fs::create_dir(&tgt).unwrap();
         std::fs::set_permissions(&tgt, std::fs::Permissions::from_mode(0o775)).unwrap();
@@ -1639,8 +2067,10 @@ mod tests {
             "#!/bin/sh\n# restore SNAP TARGET: the tree, its root as the restore leaves it\nt=$3\nmkdir -p \"$t/etc\" && echo x > \"$t/etc/hostname\" && chmod 0775 \"$t\"\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let st = std::process::Command::new(&fake)
+        // Read by sh, not executed: another test's fork can hold the file
+        // open for writing for a moment, and execve then says ETXTBSY.
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&fake)
             .args(["restore", "1a2b3c4d", tgt.to_str().unwrap()])
             .status()
             .unwrap();
@@ -1698,6 +2128,65 @@ mod tests {
         // Bad arguments: 2.
         assert_eq!(main(&[tgt.to_string_lossy().into_owned()]), 2);
         assert_eq!(main(&[]), 2);
-        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mutation_a_group_alone_is_put_back() {
+        let mut f = restored();
+        f.stat.as_mut().unwrap().gid = 1000;
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.stat.unwrap().gid, 0);
+    }
+
+    /// Append-only alone refuses the later steps as immutable does.
+    #[test]
+    fn mutation_an_append_only_target_is_unlocked_first() {
+        let mut f = restored();
+        f.flags = Some(0x0008_0020);
+        let m = meta();
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.stat.unwrap().mode, 0o040_751);
+        assert_eq!(f.times, Some((m.atime, m.mtime)));
+        assert_eq!(f.flags, Some(0x0008_0090));
+    }
+
+    /// A flag the source's root hadn't (nodump, here) goes.
+    #[test]
+    fn mutation_a_flag_the_source_hadnt_is_cleared() {
+        let mut f = restored();
+        f.flags = Some(0x0008_0040);
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.flags, Some(0x0008_0090));
+    }
+
+    /// The source's project ID 0 takes a target's other one off.
+    #[test]
+    fn mutation_a_project_id_goes_back_to_0() {
+        let mut f = restored();
+        f.projid = Some(42);
+        let r = apply(Path::new("/t"), &meta(), &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.projid, Some(0));
+    }
+
+    /// Casefolding is kept from the layout, so that a root which differs is
+    /// warned about rather than silently left.
+    #[test]
+    fn mutation_casefolding_is_kept_and_warned_about() {
+        let mut m = meta();
+        m.flags = Some(CASEFOLD | 0x80);
+        let lay = Obj::new().set(KEY, m.to_value()).build();
+        let back = RootMeta::of_layout(&lay).unwrap().unwrap();
+        assert_eq!(back.flags, Some(CASEFOLD | 0x80));
+        let r = apply(Path::new("/t"), &back, &mut restored());
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.starts_with("casefolding is on on the source's root and off here")),
+            "{r:?}"
+        );
     }
 }

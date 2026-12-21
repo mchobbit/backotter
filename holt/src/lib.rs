@@ -17,6 +17,7 @@ pub mod bytes;
 // D9 (RustAudit1): the parsers fed truncated and bit-flipped samples.
 #[cfg(test)]
 mod d9;
+pub(crate) mod deepin;
 pub mod disksel;
 pub mod easyos;
 pub(crate) mod efi;
@@ -26,6 +27,7 @@ pub(crate) mod keyboard;
 pub mod load;
 pub mod luksfetch;
 pub mod luksheader;
+pub(crate) mod lukskeys;
 pub mod lzma;
 pub mod mdsb;
 pub mod mounts;
@@ -48,6 +50,7 @@ mod scenarios;
 pub mod snapcore;
 pub mod snaplayout;
 pub mod source;
+pub mod sftp;
 pub(crate) mod steamos;
 pub mod stick;
 pub(crate) mod store;
@@ -62,6 +65,7 @@ pub(crate) mod tz;
 pub mod xfslog;
 pub(crate) mod zfs_be;
 pub(crate) mod zfsbootmenu;
+pub mod zimaos;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -191,9 +195,12 @@ pub fn dump_with(
     match snapcore::refusal(&v)
         .or_else(|| tinyhat::refusal(&v))
         .or_else(|| puppy::refusal(&v))
+        .or_else(|| zimaos::refusal(&v))
         .or_else(|| easyos::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
+        .or_else(|| deepin::refusal(&v))
         .or_else(|| report::refusal(&v))
+        .or_else(|| sys.source().and_then(|s| report::tree_bes_refusal(s, &v)))
     {
         Some(e) => Err(e),
         None => Ok(v),

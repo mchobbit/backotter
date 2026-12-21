@@ -229,8 +229,10 @@ class Driver(unittest.TestCase):
         self.assertLess(loop.index("iostat -En"), loop.index("(( ${#RN[@]} >= want )) && break"))
         self.assertIn("return 1", ready)
         calls = re.findall(r"^.*\brescuer_ready \$\(\(.*$", ht, re.M)
-        # (the fifth: the rescuer's reboot after the rebuild, RT10o c69a7240)
-        self.assertEqual(len(calls), 5)
+        # (the fifth: the rescuer's reboot after the rebuild, RT10o c69a7240; the sixth:
+        # HT_VARIANT=rescue's reboot into this copy's launcher, RT14; the seventh: the
+        # restart bko-rescue asks for after partitioning on Haiku, RT14 602cbef6)
+        self.assertEqual(len(calls), 7)
         for c in calls:
             self.assertRegex(c, r"rescuer_ready \$\(\([^)]*\)\) \|\| \{ harness .*\$RR_WHY|if ! rescuer_ready ", c)
         # ht_end: a run cut short says so in a FAIL line, counted in its RESULT's.
@@ -363,6 +365,47 @@ class Driver(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(log) as f:
                 self.assertEqual(f.read().count("Choose [1-4]: "), 2)
+
+    def test_bko_rescues_first_screen_leads_to_the_menu(self):
+        # Since RT13 the console runs bko-rescue (rescue-tui.md, D7): its first screen's key line,
+        # then s (after a Tab when no list has the focus) to its shell, there exec $BKO_MENU to
+        # the console's menu, and 1 as before.  A Machine screen (a list) and a Type a location
+        # (a text field), each once.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("img_boot", os.path.join(HT, "img-boot.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        lines = (" Arrows | Tab: next | Enter: OK | s: shell | L: lines | C: colour | P: plain",
+                 " Tab: next | Enter: OK | s: shell | L: lines | C: colour | P: plain")
+        script = ("import os, sys\n"
+                  "def key():\n return os.read(0, 1)\n"
+                  "def line():\n b = b''\n while not b.endswith(b'\\n'):\n  c = key()\n  if not c: sys.exit(4)\n  b += c\n return b.decode()\n"
+                  f"for i, kl in enumerate({lines!r}):\n"
+                  " sys.stdout.write('\\x1b[24;1H' + kl + '\\x1b[0m'); sys.stdout.flush()\n"
+                  " got = key()\n"
+                  " if i == 1:\n"
+                  "  if got != b'\\t': print('NOT-TAB', got, flush=True); sys.exit(3)\n"
+                  "  got = key()\n"
+                  " if got != b's': print('NOT-S', got, flush=True); sys.exit(3)\n"
+                  " print('A shell.', flush=True); print('# ', end='', flush=True)\n"
+                  " if line().strip() != 'exec $BKO_MENU': print('NOT-EXEC', flush=True); sys.exit(3)\n"
+                  " print('Choose [1-4]: ', end='', flush=True)\n"
+                  " if line() != '1\\n': sys.exit(3)\n"
+                  " print('# ', end='', flush=True)\n"
+                  " while 'BKO-IMG-SSHD' not in line(): pass\n"
+                  " print('rebooted', flush=True)\n")
+        with tempfile.TemporaryDirectory() as t:
+            key = os.path.join(t, "k.pub")
+            with open(key, "w") as f:
+                f.write("ssh-" + "ed25519 AAAA t2\n")
+            log = os.path.join(t, "console.log")
+            r = subprocess.run([sys.executable, os.path.join(HT, "img-boot.py"), log, "linux", key, "--", sys.executable, "-c", script],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(log) as f:
+                out = f.read()
+            self.assertEqual(out.count("Choose [1-4]: "), 2, out)
+            self.assertNotIn("NOT-", out)
 
 
 if __name__ == "__main__":

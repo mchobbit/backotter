@@ -69,6 +69,60 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
     out
 }
 
+/// Whether M, one of ALL (/proc/self/mountinfo's list), can't be reached at
+/// its mount point: another mount is stacked on it there, or the mount it is
+/// on is hidden, or another mount on that one covers a directory on the way
+/// to M (proc_pid_mountinfo(5): the topmost of the mounts stacked at a place
+/// is the one that is no other's parent there, reachable only if the mount
+/// above its place is).  Another restore's tree mounted over the targets'
+/// hides all of theirs (audit exec-2-only).  False where the list has no
+/// mount IDs (0: the BSDs' and illumos' lists), and for a mount whose
+/// parent isn't listed (the namespace's root).
+pub fn hidden(all: &[Mount], m: &Mount) -> bool {
+    // PATH strictly below DIR.
+    let below = |dir: &str, path: &str| {
+        (dir == "/" && path != "/")
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut m = m;
+    for _ in 0..=all.len() {
+        if m.id == 0 {
+            return false;
+        }
+        if all
+            .iter()
+            .any(|n| n.id != m.id && n.parent == m.id && n.target == m.target)
+        {
+            return true;
+        }
+        // The bottom of the stack at M's place, and the mount it is on.
+        let mut base = m;
+        let mut on = None;
+        for _ in 0..=all.len() {
+            match all.iter().find(|p| p.id == base.parent && p.id != base.id) {
+                Some(p) if p.target == m.target => base = p,
+                p => {
+                    on = p;
+                    break;
+                }
+            }
+        }
+        let Some(on) = on else {
+            return false;
+        };
+        if all
+            .iter()
+            .any(|n| n.parent == on.id && n.target != on.target && below(&n.target, &m.target))
+        {
+            return true;
+        }
+        m = on;
+    }
+    false
+}
+
 /// Virtual filesystems that say nothing about the disk layout.
 pub(crate) const PSEUDO: &[&str] = &[
     "proc",
@@ -195,14 +249,17 @@ pub struct FstabEntry {
 }
 
 /// fstab(5): six white-space-separated fields, the last two optional.
+/// White space is ASCII's, as for libmount and getmntent (spaces and tabs;
+/// a CR is taken too): a no-break or ideographic space is a character of
+/// the label or mount point it is in (audit r2names-1).
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
         if f.len() < 3 {
             continue;
         }
@@ -240,15 +297,16 @@ pub struct CrypttabEntry {
     pub options: String,
 }
 
-/// crypttab(5): name, device, key file ("none" or "-": ask), options.
+/// crypttab(5): name, device, key file ("none" or "-": ask), options;
+/// separated by ASCII white space, as fstab's (`parse_fstab`).
 pub fn parse_crypttab(text: &str) -> Vec<CrypttabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
         if f.len() < 2 {
             continue;
         }
@@ -297,6 +355,181 @@ pub struct Swap {
     pub size_kib: u64,
     pub used_kib: u64,
     pub priority: i64,
+}
+
+/// One entry of OpenRC's /etc/conf.d/dmcrypt (sys-fs/cryptsetup's
+/// `dmcrypt` service, Gentoo's and Alpine's): a `target=` (or `swap=`)
+/// line and the settings after it, up to the next one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DmcryptEntry {
+    /// The mapping's name (`target=` or `swap=`).
+    pub name: String,
+    /// `swap=`: dmcrypt runs mkswap on it at every start.
+    pub swap: bool,
+    /// `source=`: a device, or a blkid tag (`UUID=`, `LABEL=`, ...).
+    pub source: Option<String>,
+    /// `key=` as written: `PATH`, or `PATH:MODE` (`reg` or `gpg`; dmcrypt
+    /// refuses any other).
+    pub key: Option<String>,
+    /// `header=`: a detached LUKS header file.
+    pub header: Option<String>,
+    /// `loop_file=`: a file opened through a loop device.
+    pub loop_file: Option<String>,
+    /// `remdev=`: the removable device `key=`'s path is on (relative to
+    /// its root), mounted read-only while the volume opens.
+    pub remdev: Option<String>,
+    /// `options=`: cryptsetup's own command-line options.
+    pub options: Option<String>,
+}
+
+/// The settings dmcrypt reads that change nothing about the volumes
+/// (timeouts, gpg's options, mount hooks, OpenRC's own `rc_` ones).
+const DMCRYPT_OTHER: &[&str] = &[
+    "dmcrypt_key_timeout",
+    "dmcrypt_max_timeout",
+    "dmcrypt_retries",
+    "gpg_options",
+    "pre_mount",
+    "post_mount",
+    "wait",
+];
+
+/// A shell word's value: quotes taken off, a trailing comment after an
+/// unquoted value dropped.  None for what isn't one plain word (`$`,
+/// backquotes, an unclosed quote): dmcrypt evals each line, and that is
+/// shell this reader won't guess at.
+fn shell_value(v: &str) -> Option<String> {
+    let v = v.trim();
+    let (body, rest) = match v.chars().next() {
+        Some(q @ ('\'' | '"')) => {
+            let end = v[1..].find(q)? + 1;
+            (&v[1..end], v[end + 1..].trim())
+        }
+        _ => match v.find(char::is_whitespace) {
+            Some(i) => (&v[..i], v[i..].trim()),
+            None => (v, ""),
+        },
+    };
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    if v.starts_with('\'') {
+        return Some(body.to_string());
+    }
+    (!body.contains(['$', '`', '\\'])).then(|| body.to_string())
+}
+
+/// /etc/conf.d/dmcrypt, read as dmcrypt reads it (one line at a time, a
+/// `target=` or `swap=` line starting an entry) but never run: the
+/// entries, and the lines that are neither blank, a comment, nor one of
+/// the plain settings dmcrypt knows (said, not guessed at).
+pub fn parse_dmcrypt(text: &str) -> (Vec<DmcryptEntry>, Vec<String>) {
+    let mut out: Vec<DmcryptEntry> = Vec::new();
+    let mut other = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let parsed = l
+            .split_once('=')
+            .filter(|(k, _)| !k.is_empty() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+            .and_then(|(k, v)| shell_value(v).map(|v| (k, v)));
+        let Some((k, v)) = parsed else {
+            other.push(l.to_string());
+            continue;
+        };
+        let v = (!v.is_empty()).then_some(v);
+        match k {
+            "target" | "swap" => out.push(DmcryptEntry {
+                name: v.unwrap_or_default(),
+                swap: k == "swap",
+                ..DmcryptEntry::default()
+            }),
+            "source" | "key" | "header" | "loop_file" | "remdev" | "options" => {
+                let Some(e) = out.last_mut() else {
+                    other.push(l.to_string());
+                    continue;
+                };
+                let slot = match k {
+                    "source" => &mut e.source,
+                    "key" => &mut e.key,
+                    "header" => &mut e.header,
+                    "loop_file" => &mut e.loop_file,
+                    "remdev" => &mut e.remdev,
+                    _ => &mut e.options,
+                };
+                *slot = v;
+            }
+            _ if DMCRYPT_OTHER.contains(&k) || k.starts_with("rc_") => {}
+            _ => other.push(l.to_string()),
+        }
+    }
+    (out, other)
+}
+
+impl DmcryptEntry {
+    /// The key file's path and dmcrypt's mode for it, split as dmcrypt
+    /// splits `key=` (`mode=${key##*:}`, `key=${key%:*}`): what follows
+    /// the last `:` is the mode, `reg` when there's no `:` or nothing
+    /// after it.  dmcrypt knows only `reg` and `gpg` (`key_mode_known`);
+    /// a key on a removable device is `remdev=`'s, not a mode.
+    pub fn key_path_mode(&self) -> Option<(&str, &str)> {
+        let k = self.key.as_deref()?;
+        Some(match k.rsplit_once(':') {
+            Some((p, "")) => (p, "reg"),
+            Some((p, m)) => (p, m),
+            None => (k, "reg"),
+        })
+    }
+
+    /// Whether dmcrypt knows `key=`'s mode (no key: nothing to know).
+    pub fn key_mode_known(&self) -> bool {
+        self.key_path_mode()
+            .is_none_or(|(_, m)| matches!(m, "reg" | "gpg"))
+    }
+
+    /// `key_file` in crypttab's shape: the path of a `reg` key on the
+    /// system itself; a gpg key as written (`PATH:gpg`); a key on the
+    /// removable device as crypttab's `path:device` (`PATH:REMDEV`); a
+    /// mode dmcrypt refuses as written.  Only the first is a file the
+    /// restore makes a keyslot of: the others hold a `:`.
+    fn crypttab_key(&self) -> Option<String> {
+        let k = self.key.as_deref()?;
+        let (p, m) = self.key_path_mode()?;
+        Some(match (m, self.remdev.as_deref()) {
+            ("reg" | "gpg", Some(r)) => format!("{p}:{r}"),
+            ("reg", None) => p.to_string(),
+            _ => k.to_string(),
+        })
+    }
+
+    /// The entry as crypttab's are (`name`, `device`, `key_file`,
+    /// `options`, `resolves_to`), so load finds it where it finds those
+    /// (`Layout::crypttab_entry`), plus dmcrypt's own: `type` (`target` or
+    /// `swap`), `key_path` and `key_mode` (`key=` split as dmcrypt splits
+    /// it), `key_present` (the key file was there when the dump was made;
+    /// none for a removable device's or a mode dmcrypt refuses),
+    /// `header`, `loop_file`, `remdev` and `cryptsetup_options`.
+    /// `key_file` is `crypttab_key`'s.  `options` is `swap` for a `swap=`
+    /// entry, as crypttab's would say.
+    pub fn to_json(&self, resolves_to: Option<&str>, key_present: Option<bool>) -> Value {
+        Obj::new()
+            .set("name", self.name.as_str())
+            .set("type", if self.swap { "swap" } else { "target" })
+            .set("device", self.source.as_deref())
+            .set("key_file", self.crypttab_key())
+            .set("key_path", self.key_path_mode().map(|(p, _)| p))
+            .set("key_mode", self.key_path_mode().map(|(_, m)| m))
+            .set("key_present", key_present)
+            .set("header", self.header.as_deref())
+            .set("loop_file", self.loop_file.as_deref())
+            .set("remdev", self.remdev.as_deref())
+            .set("cryptsetup_options", self.options.as_deref())
+            .set("options", if self.swap { vec!["swap"] } else { vec![] })
+            .set("resolves_to", resolves_to)
+            .build()
+    }
 }
 
 pub fn parse_swaps(text: &str) -> Vec<Swap> {
@@ -402,6 +635,48 @@ bogus line
         assert!(m[0].to_json(None, None).get("size_bytes").is_none());
     }
 
+    /// Which mounts can be reached (audit exec-2-only): B's tree (40, 41)
+    /// with A's root mounted over it (50) and A's ESP on that (51); a disk
+    /// over A's /data (61 on 60); a /srv mount (71) that a later mount at
+    /// /srv's parent covers (72, on the same parent).
+    #[test]
+    fn hidden_mounts() {
+        let m = parse_mountinfo(
+            "22 22 0:1 / / rw - ext4 /dev/sda1 rw
+30 22 0:30 / /mnt rw - tmpfs tmpfs rw
+40 30 253:34 / /mnt/bko-target rw - ext4 /dev/vdc2 rw
+41 40 253:33 / /mnt/bko-target/boot/efi rw - vfat /dev/vdc1 rw
+50 40 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw
+51 50 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw
+60 50 253:19 / /mnt/bko-target/data rw - ext4 /dev/vdb3 rw
+61 60 253:49 / /mnt/bko-target/data rw - ext4 /dev/vdd1 rw
+71 50 253:50 / /mnt/bko-target/srv/www rw - ext4 /dev/vde1 rw
+72 50 253:51 / /mnt/bko-target/srv rw - ext4 /dev/vde2 rw
+",
+        );
+        let hid: Vec<u32> = m.iter().filter(|x| hidden(&m, x)).map(|x| x.id).collect();
+        assert_eq!(hid, [40, 41, 60, 71]);
+        // The kernel's order isn't needed: the same list backwards.
+        let r: Vec<Mount> = m.iter().rev().cloned().collect();
+        let hid: Vec<u32> = r.iter().filter(|x| hidden(&r, x)).map(|x| x.id).collect();
+        assert_eq!(hid, [71, 60, 41, 40]);
+        // A list with no mount IDs (the BSDs') hides nothing; nor does an
+        // ordinary system's.
+        let bsd: Vec<Mount> = m
+            .iter()
+            .map(|x| Mount {
+                id: 0,
+                parent: 0,
+                ..x.clone()
+            })
+            .collect();
+        assert!(!bsd.iter().any(|x| hidden(&bsd, x)));
+        let plain = parse_mountinfo(MOUNTINFO);
+        assert!(!plain.iter().any(|x| hidden(&plain, x)));
+        let ostree = parse_mountinfo(OSTREE);
+        assert!(!ostree.iter().any(|x| hidden(&ostree, x)));
+    }
+
     /// kinoite44's mountinfo (B1): the /etc bind comes before /sysroot.
     const OSTREE: &str = "51 1 0:42 / / ro,relatime shared:1 - overlay composefs ro,seclabel,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on
 48 51 0:37 /root/ostree/deploy/default/deploy/10e6a37f.1/etc /etc rw,relatime shared:2 - btrfs /dev/vda3 rw,seclabel,discard=async,space_cache=v2,subvolid=258,subvol=/root
@@ -500,6 +775,38 @@ short line
         assert_eq!(j.get("type").and_then(Value::as_str), Some("ext4"));
     }
 
+    /// Audit r2names-1: fstab(5)'s fields are separated by spaces and tabs
+    /// only (libmount, getmntent); a no-break or ideographic space is a
+    /// character of the label or mount point it's in.
+    #[test]
+    fn audit_r2names1_fstab_splits_on_space_and_tab_only() {
+        let f = parse_fstab(
+            "LABEL=Mes\u{a0}photos /data ext4 defaults 0 2\nUUID=x\t/mnt/a\u{3000}b\text4 defaults 0 2\n",
+        );
+        let got: Vec<(&str, &str, &str)> = f
+            .iter()
+            .map(|e| (e.spec.as_str(), e.file.as_str(), e.vfstype.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("LABEL=Mes\u{a0}photos", "/data", "ext4"),
+                ("UUID=x", "/mnt/a\u{3000}b", "ext4"),
+            ]
+        );
+    }
+
+    /// crypttab's fields too: a no-break space is the name's.
+    #[test]
+    fn crypttab_splits_on_ascii_white_space_only() {
+        let c = parse_crypttab("data\u{a0}2 UUID=abcd none luks\r\n");
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].device.as_str(), c[0].options.as_str()),
+            ("data\u{a0}2", "UUID=abcd", "luks")
+        );
+    }
+
     #[test]
     fn crypttab() {
         let c = parse_crypttab(
@@ -518,6 +825,77 @@ short line
         );
         assert_eq!(c[3].key, "none");
         assert_eq!(c[3].to_json(None).get("options"), Some(&Value::Arr(vec![])));
+    }
+
+    #[test]
+    fn dmcrypt() {
+        let (e, other) = parse_dmcrypt(
+            "# /etc/conf.d/dmcrypt\n#dmcrypt_retries=5\ndmcrypt_key_timeout=1\nsource='/dev/sdz9'\n\n\
+             target=crypthome\nsource='UUID=1111-2222'\nkey='/etc/keys/home.key'\n\
+             target=\"cryptdata\"  # the data volume\nsource=/dev/sdb1\nkey='/root/k.gpg:gpg'\noptions='--readonly'\n\
+             swap=crypt-swap\nsource='/dev/sda2'\nkey=/dev/urandom\nwait=5\n\
+             target=usb\nsource='LABEL=data'\nkey='/keys/usb.key'\nremdev='LABEL=KEYS'\n\
+             target=bad\nsource=/dev/sdc1\nkey='/keys/usb.key:remdev'\n\
+             target=plain\nsource=/dev/sdc2\nkey='/k:reg'\n\
+             swap=s2\nsource=/dev/sdc3\n\
+             if [ -e /x ]; then target=y; fi\nkey=\"$HOME/k\"\nfoo=bar\n",
+        );
+        assert_eq!(e.len(), 7, "{e:?}");
+        assert_eq!(
+            e[0],
+            DmcryptEntry {
+                name: "crypthome".into(),
+                source: Some("UUID=1111-2222".into()),
+                key: Some("/etc/keys/home.key".into()),
+                ..DmcryptEntry::default()
+            }
+        );
+        assert_eq!(e[0].key_path_mode(), Some(("/etc/keys/home.key", "reg")));
+        assert_eq!(e[1].name, "cryptdata");
+        assert_eq!(e[1].key_path_mode(), Some(("/root/k.gpg", "gpg")));
+        assert_eq!(e[1].options.as_deref(), Some("--readonly"));
+        assert!(e[2].swap);
+        // remdev= is where key='s path is, not a mode: a reg key there,
+        // written as crypttab's path:device.
+        assert_eq!(e[3].key_path_mode(), Some(("/keys/usb.key", "reg")));
+        assert_eq!(e[3].remdev.as_deref(), Some("LABEL=KEYS"));
+        assert!(e[3].key_mode_known());
+        let j = e[3].to_json(None, None);
+        assert_eq!(j.get("key_file").and_then(Value::as_str), Some("/keys/usb.key:LABEL=KEYS"));
+        assert_eq!(j.get("key_path").and_then(Value::as_str), Some("/keys/usb.key"));
+        assert_eq!(j.get("key_mode").and_then(Value::as_str), Some("reg"));
+        // `:remdev` is a mode dmcrypt refuses; `:reg` is the plain path.
+        assert_eq!(e[4].key_path_mode(), Some(("/keys/usb.key", "remdev")));
+        assert!(!e[4].key_mode_known());
+        assert_eq!(
+            e[4].to_json(None, None).get("key_file").and_then(Value::as_str),
+            Some("/keys/usb.key:remdev")
+        );
+        assert_eq!(
+            e[5].to_json(None, None).get("key_file").and_then(Value::as_str),
+            Some("/k")
+        );
+        assert!(e[6].swap && e[6].key.is_none() && e[6].key_mode_known());
+        assert!(e[6].to_json(None, None).get("key_file").is_some_and(Value::is_null));
+        // A source= before any target=, shell, a $ value, an unknown name.
+        assert_eq!(
+            other,
+            vec![
+                "source='/dev/sdz9'",
+                "if [ -e /x ]; then target=y; fi",
+                "key=\"$HOME/k\"",
+                "foo=bar"
+            ]
+        );
+        let j = e[0].to_json(Some("vda2"), Some(true));
+        assert_eq!(j.get("device").and_then(Value::as_str), Some("UUID=1111-2222"));
+        assert_eq!(j.get("key_file").and_then(Value::as_str), Some("/etc/keys/home.key"));
+        assert_eq!(j.get("options"), Some(&Value::Arr(vec![])));
+        assert_eq!(j.get("key_present").and_then(Value::as_bool), Some(true));
+        let j = e[2].to_json(None, None);
+        assert_eq!(j.get("type").and_then(Value::as_str), Some("swap"));
+        assert_eq!(j.get("options"), Some(&Value::from(vec!["swap"])));
+        assert!(j.get("resolves_to").unwrap().is_null());
     }
 
     #[test]

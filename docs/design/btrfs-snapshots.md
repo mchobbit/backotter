@@ -89,7 +89,10 @@ time.
   `/.snapshots/1/snapshot`, which is `/`.  The same rule as `compare.py`'s
   `btrfs_aliases()`, computed from the mounts `load` itself makes (fstab, with
   a mount that names no `subvol=` or `subvolid=` resolved to the default
-  subvolume).
+  subvolume).  "No mount" means none of any filesystem the backup read
+  (`shared::backup_mount_points`: `storage.backup_sources`' paths, else
+  fstab's but for swap, `noauto` and bind lines): the backup holds another
+  filesystem's files where it was mounted (audit meta-1).
 - **Backup path** of an unmounted subvolume: where the backup holds its
   contents.  That is the mount point of the deepest mounted subvolume of the
   same filesystem that contains it, plus the rest of its path, provided no
@@ -172,7 +175,10 @@ and VM images, which snapper's default configs leave out of `/`.
 `restore`:
 1. Writes `RUN_DIR/restore.globs`: `!ALIAS` and `!ALIAS/**` per alias, and
    `!BACKUP_PATH/**` per shared snapshot (a glob excludes only what it
-   matches, not what is below it).  The main restore then leaves
+   matches, not what is below it).  A mount point below an alias (another
+   filesystem, or another subvolume, mounted there) is let through again
+   right after the alias's line, `MP/**` and `MP`, with `**` first in the
+   file (`shared::alias_globs`, audit meta-1).  The main restore then leaves
    each shared snapshot's directory empty if the backup has it, and absent
    if the backup doesn't.
 2. Runs the main restore as today, with `--glob-file RUN_DIR/restore.globs`.
@@ -292,11 +298,16 @@ expected differences, not failures:
   … under their mounts) get their times from the mount stage's `mkdir`, as
   on every system without such an alias.~~  Since stick-stacks.md E4
   (2026-12-10) the restore lets those directories through again from the
-  alias (`Plan::alias_mount_point_globs`: the node alone, `**` first in the
-  glob file), so they get the source's mode, owner, times and extended
-  attributes; on a system without such an alias the backup has no record
-  of them and they keep the mount stage's `mkdir`'s.  compare.py's backups
-  leave the aliases out.
+  alias (`Plan::alias_mount_point_globs`, `**` first in the glob file),
+  so they get the source's mode, owner, times and extended attributes; on
+  a system without such an alias the backup has no record of them and they
+  keep the mount stage's `mkdir`'s.  compare.py's backups leave the aliases
+  out.  Since 2026-12-15 their contents come with them (`DIR/**`, and after
+  it any exclusion below DIR again, `shared::excluded_again`): what the
+  subvolume itself holds under the mount, which only the alias shows
+  (MicroOS's booted slot's own `/var` and `/usr/local`, written by
+  transactional-update before `@/var` and `@/usr/local` covered them;
+  HoltTest2 microos lost 19 `/usr/local` directories without it).
 
 ## Onto another filesystem
 

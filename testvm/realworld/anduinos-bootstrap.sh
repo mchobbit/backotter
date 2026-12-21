@@ -18,7 +18,7 @@
 #             (the fixed host key), BackShot1's keys/ on the backup drive;
 #             the desktop user's password is kept there too, in
 #             anduinos-password (made on the first run, 0600)
-#   HOSTNAME  default thinkpad; TIMEZONE default Europe/Paris
+#   HOSTNAME  default a100; TIMEZONE default Europe/Paris
 #
 # What the installer makes (its erase-disk defaults, "What A1 found"): GPT,
 # a 2 MiB BIOS boot partition (it runs grub-install --target=i386-pc too), a
@@ -46,7 +46,7 @@ set -euo pipefail
 SERIAL=${1:?usage: anduinos-bootstrap.sh SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]}
 ISO=${2:?}
 KEYS=${3:?}
-HOST=${4:-thinkpad}
+HOST=${4:-a100}
 TZONE=${5:-Europe/Paris}
 ISO_SHA256=4b5c1778bbf54be7fc41202af576072ebf0931e776c35ce1b5795deb7169e810
 USERNAME=bko

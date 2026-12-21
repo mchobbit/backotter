@@ -113,7 +113,56 @@ pub struct State {
     /// `crate::boot::TREE_ESP_DIR` (D9, E2): what a dump chrooted into the
     /// altroot lists there (`crate::sys::SourceChroot::tree_esps`).
     pub tree_esps: Vec<crate::sys::TreeEsp>,
+    /// The inactive ZFS boot environments' datasets, mounted on the stick
+    /// outside the tree (`at`) for the backup to put under
+    /// `crate::zfs_be::BE_DIR` (F6, the user 2026-12-16): what a dump
+    /// chrooted into the altroot takes for unmounted
+    /// (`crate::sys::SourceChroot::tree_bes`).
+    pub tree_bes: Vec<crate::sys::TreeBe>,
+    /// What the installed system mounts over its own root from directories
+    /// of it (deepin 25's layers, `open`'s `deepin`): a dump chrooted into
+    /// the altroot mounts them for itself (`super::view::enter`).  Empty on
+    /// every other system.
+    pub view: Vec<View>,
     pub steps: Vec<Step>,
+}
+
+/// One mount the installed system makes over its root from directories
+/// already in it: at AT, DIRS as an overlay's read-only layers, the upper
+/// first, or a bind mount when there is one.  Paths are from its root, with
+/// no `/` at either end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub at: String,
+    pub dirs: Vec<String>,
+}
+
+/// A state document's `view`; empty when there is none, or when any path in
+/// it isn't a plain one of the bytes deepin's names have (an overlay's
+/// options are a list by `,` and `:`).
+pub fn view_of(v: &Value) -> Vec<View> {
+    let ok = |p: &str| {
+        p.split('/').all(|c| {
+            !matches!(c, "" | "." | "..")
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+    };
+    v.get_arr("view")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|x| {
+            let at = x.get_str("at").filter(|p| ok(p))?.to_string();
+            let dirs = x
+                .get_arr("dirs")?
+                .iter()
+                .map(|d| d.as_str().filter(|p| ok(p)).map(str::to_string))
+                .collect::<Option<Vec<String>>>()?;
+            (!dirs.is_empty()).then_some(View { at, dirs })
+        })
+        .collect::<Option<Vec<View>>>()
+        .unwrap_or_default()
 }
 
 /// The state's `tree_esps` as JSON.
@@ -126,6 +175,65 @@ pub fn tree_esps_json(e: &[crate::sys::TreeEsp]) -> Vec<Value> {
                 .set("options", x.options.as_str())
                 .set("at", x.at.as_str())
                 .build()
+        })
+        .collect()
+}
+
+/// The state's `tree_bes` as JSON.
+pub fn tree_bes_json(e: &[crate::sys::TreeBe]) -> Vec<Value> {
+    e.iter()
+        .map(|x| {
+            Obj::new()
+                .set("dataset", x.dataset.as_str())
+                .set("path", x.path.as_str())
+                .set("options", x.options.as_str())
+                .set("at", x.at.as_str())
+                .build()
+        })
+        .collect()
+}
+
+/// Whether a `tree_bes` entry, dataset DATASET backed up as PATH from AT,
+/// is one the state keeps: each of them a path of components that are
+/// printable ASCII without a comma or backslash, none empty, `.` or `..`,
+/// PATH right under `crate::zfs_be::BE_DIR` and AT absolute.  Source open
+/// mounts no other (`Opener::inactive_bes`), so its dump and its state
+/// agree.
+pub fn tree_be_kept(dataset: &str, path: &str, at: &str) -> bool {
+    let plain = |p: &str| {
+        !p.is_empty()
+            && p.split('/').all(|c| {
+                !matches!(c, "" | "." | "..")
+                    && c.bytes().all(|b| b.is_ascii_graphic() && b != b',' && b != b'\\')
+            })
+    };
+    plain(dataset)
+        && path
+            .strip_prefix(crate::zfs_be::BE_DIR)
+            .and_then(|p| p.strip_prefix('/'))
+            .is_some_and(plain)
+        && at.strip_prefix('/').is_some_and(plain)
+}
+
+/// A state document's `tree_bes`: the entries with a dataset name of
+/// plain components, a path under `crate::zfs_be::BE_DIR` and an `at` that
+/// are absolute paths of plain components (no `.` or `..`); anything else
+/// is left out.
+pub fn tree_bes_of(v: &Value) -> Vec<crate::sys::TreeBe> {
+    v.get_arr("tree_bes")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| {
+            let dataset = x.get_str("dataset")?;
+            let path = x.get_str("path")?;
+            let at = x.get_str("at")?;
+            tree_be_kept(dataset, path, at).then(|| crate::sys::TreeBe {
+                dataset: dataset.to_string(),
+                path: path.to_string(),
+                options: x.get_str("options").unwrap_or("ro").to_string(),
+                at: at.to_string(),
+            })
         })
         .collect()
 }
@@ -176,6 +284,24 @@ impl State {
                 "tree_esps",
                 (!self.tree_esps.is_empty()).then(|| tree_esps_json(&self.tree_esps)),
             )
+            .set_some(
+                "tree_bes",
+                (!self.tree_bes.is_empty()).then(|| tree_bes_json(&self.tree_bes)),
+            )
+            .set_some(
+                "view",
+                (!self.view.is_empty()).then(|| {
+                    self.view
+                        .iter()
+                        .map(|v| {
+                            Obj::new()
+                                .set("at", v.at.as_str())
+                                .set("dirs", v.dirs.clone())
+                                .build()
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
             .set(
                 "steps",
                 self.steps.iter().map(Step::to_json).collect::<Vec<_>>(),
@@ -218,6 +344,8 @@ impl State {
             altroot,
             etc_upper: v.get_str("etc_upper").map(str::to_string),
             tree_esps: tree_esps_of(&v),
+            tree_bes: tree_bes_of(&v),
+            view: view_of(&v),
             steps,
         }))
     }

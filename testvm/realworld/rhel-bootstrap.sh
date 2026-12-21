@@ -1,6 +1,6 @@
 #!/bin/bash
-# Install Red Hat Enterprise Linux 10.3 on a real machine (the Thinkpad, the
-# A100) for BackShot1, by Anaconda itself: the DVD's own installer, booted
+# Install Red Hat Enterprise Linux 10.3 on a real machine (the A100)
+# for BackShot1, by Anaconda itself: the DVD's own installer, booted
 # once from the internal disk, runs a kickstart that asks for Anaconda's
 # automatic layout with "Encrypt my data", offline from the DVD on the backup
 # drive (docs/design/rhel.md).  As root, on the rescue system:

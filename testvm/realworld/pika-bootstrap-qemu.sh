@@ -14,7 +14,7 @@
 # NVMe disk (serial BKOPIKATEST), a USB drive (ext4, label BKOPIKADRIVE)
 # holding the ISO, the scripts and the keys in backshot1/'s places (as
 # mybig512 does), OVMF's variables, keys, console logs.  OVMF without Secure
-# Boot (PikaOS wants it off).  8 GiB of RAM, as the Thinkpad has (zram is
+# Boot (PikaOS wants it off).  8 GiB of RAM, as the A100 has (zram is
 # sized from it).  Two boots:
 #
 #   rescue  the stick, the blank disk and the drive: pika-bootstrap.sh; then
@@ -34,7 +34,7 @@
 #
 # --luks rehearses pika-bootstrap.sh --luks (LUKS2 crypt_root, Btrfs @ and
 # @home) and then BackShot1's family P (bs1-luks: booster's key file a FIFO
-# BackShot1's preinit fills from the backup drive), as the Thinkpad will
+# BackShot1's preinit fills from the backup drive), as the A100 will
 # run it.  The passphrase is a fresh one in keys/disk-passphrase, lower-case
 # letters and digits with no final newline (as BackShot1 keeps it), on the
 # drive for pika-bootstrap.sh; while it runs, a watcher on the stick looks
@@ -73,7 +73,7 @@ PORT=${4:-2987}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOPIKATEST LABEL=BKOPIKADRIVE
-# --luks: the fake backup drive, by bs1.conf's BACKUP_LABEL, as the Thinkpad's.
+# --luks: the fake backup drive, by bs1.conf's BACKUP_LABEL, as the A100's.
 BIG=mybig512
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
@@ -318,7 +318,7 @@ if ((${#fails[@]} == 0)) && [[ $LUKS == no ]]; then
     qemu_pid=
 fi
 
-# --luks: BackShot1's family P, as on the Thinkpad.
+# --luks: BackShot1's family P, as on the A100.
 BS1=/mnt/bs1-backup/backshot1
 MOUNT_BIG="mkdir -p /mnt/bs1-backup; for i in \$(seq 15); do mount LABEL=$BIG /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 LUKS_FILES='sha256sum /boot/refind_linux.conf /etc/booster.yaml /boot/booster.img-* /etc/backshot1/luks-unlock /usr/local/lib/backshot1/* 2>&1'

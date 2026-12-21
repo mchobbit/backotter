@@ -75,7 +75,7 @@
      ]
     }
    ],
-   "kind": "cross:1.94.1:omnios58@06184f98220a",
+   "kind": "cross:1.94.1:omnios60@ee9f33ccdd06",
    "since": "2026-11-27"
   },
   "netbsd": {

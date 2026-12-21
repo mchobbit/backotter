@@ -1,7 +1,7 @@
 # Farm monitor on Bigfoot
 
 Bigfoot watches the build and test hosts (chopin, cinqcent, cage, copland,
-czerny) live, so the next freeze leaves a record from outside the machine
+czerny, clementi) live, so the next freeze leaves a record from outside the machine
 that froze. Three pieces:
 
 - **netconsole**: each host's kernel sends its console messages over UDP to
@@ -32,7 +32,7 @@ the last seconds.
 
 | piece | on each host | on Bigfoot |
 |---|---|---|
-| journal | `systemd-journal-upload.service` (package `systemd-journal-remote`), `/etc/systemd/journal-upload.conf.d/bko-farm.conf` | `systemd-journal-remote.socket` on TCP 19532, plain HTTP; `/var/log/journal/remote/remote-IP.journal` |
+| journal | `systemd-journal-upload.service` (package `systemd-journal-remote`), `/etc/systemd/journal-upload.conf.d/bko-farm.conf` | `systemd-journal-remote.socket` on TCP 19532, plain HTTP; `/home/journal-remote/remote-IP.journal` |
 | netconsole | `/usr/local/sbin/bko-netconsole`, `bko-netconsole.service` (boot) and `.timer` (every 10 min), `/etc/default/bko-netconsole` | `bko-farm-netconsole.service` on UDP 6666; `/var/log/bko-farm/netconsole/IP.log`, `by-name/NAME.log` |
 | heartbeat | nothing | `bko-farm-heartbeat.service`; `/var/log/bko-farm/heartbeat.log`, `/var/log/bko-farm/status` |
 | panic sysctls | `/etc/sysctl.d/91-bko-farm-panic.conf`, only where nothing else sets them | |
@@ -44,9 +44,12 @@ per line, re-read every cycle), the journal-remote drop-ins
 `/etc/logrotate.d/bko-farm`. The two services run as the system user
 `bko-farm`, at nice 10, with at most 128 MB each.
 
-Disk on Bigfoot (55G root, 40G free on 2026-11-17): journal-remote keeps
-at most 6G and leaves 10G free (`MaxUse=6G`, `KeepFree=10G`, files of
-128M); the logs under `/var/log/bko-farm` rotate weekly or at 50M, 8 kept;
+Disk on Bigfoot: journal-remote writes to `/home/journal-remote` (since
+2026-12-14; `/var` is 22G with ~7G free, and `KeepFree=10G` there had cut
+the journals to ~2 days), keeps at most 30G and leaves 20G free on `/home`
+(`MaxUse=30G`, `KeepFree=20G`, files of 128M); `bko-log-prune`
+(testvm/telemetry) vacuums them to 30 days. Re-running the installer moves
+what an older install left in `/var/log/journal/remote`. The logs under `/var/log/bko-farm` rotate weekly or at 50M, 8 kept;
 a netconsole file over 256 MiB takes no more lines until it is rotated.
 
 ## Not encrypted, not authenticated
@@ -167,9 +170,9 @@ On Bigfoot. The journal files belong to `systemd-journal-remote`, so
   frozen userspace still completes the TCP handshake).
 - A host's last log lines before a freeze:
 
-      sudo journalctl -D /var/log/journal/remote _HOSTNAME=cage --until '2026-11-16 22:14' -n 100
-      sudo journalctl -D /var/log/journal/remote _HOSTNAME=cage -k -n 50     # kernel only
-      sudo journalctl --file '/var/log/journal/remote/remote-192.168.68.199*' -f
+      sudo journalctl -D /home/journal-remote _HOSTNAME=cage --until '2026-11-16 22:14' -n 100
+      sudo journalctl -D /home/journal-remote _HOSTNAME=cage -k -n 50     # kernel only
+      sudo journalctl --file '/home/journal-remote/remote-192.168.68.199*' -f
 
   One file per sending IP: after a DHCP move a host has two; `_HOSTNAME=`
   finds both.
@@ -193,7 +196,7 @@ From a host, after its install:
 
 On Bigfoot, within a few seconds:
 
-    sudo journalctl -D /var/log/journal/remote -t bko-farm-test -n 5
+    sudo journalctl -D /home/journal-remote -t bko-farm-test -n 5
     grep 'bko-farm netconsole test' /var/log/bko-farm/netconsole/by-name/cage.log
 
 The `<4>` message is a warning: it reaches netconsole only because the

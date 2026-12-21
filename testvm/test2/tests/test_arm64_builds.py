@@ -504,6 +504,9 @@ class PromoteArm64(unittest.TestCase):
         w.put("chopin", f"{W}/holt-bin/linux-arm64/bko-holt", "holt arm64\n", 0o755)
         w.put("chopin", f"{W}/holt-bin/linux-arm64/COMMIT", "c" * 40 + "\n")
         w.put("chopin", f"{W}/holt-bin/linux-arm64/SHA256SUMS", w.sums("chopin", f"{W}/holt-bin/linux-arm64"))
+        w.put("chopin", f"{W}/rescue-bin/linux/bko-rescue", "rescue linux\n", 0o755)   # (every image carries one)
+        w.put("chopin", f"{W}/rescue-bin/linux/COMMIT", "c" * 40 + "\n")
+        w.put("chopin", f"{W}/rescue-bin/SHA256SUMS", hashlib.sha256(b"rescue linux\n").hexdigest() + "  linux/bko-rescue\n")
         for h in ("cage", "bigfoot"):
             os.makedirs(os.path.join(w.home(h), W))
 

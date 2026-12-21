@@ -67,6 +67,26 @@ pub const ERASE_CODES: &[&str] = &["held", "not_blank", "erase_required"];
 /// (approved 2026-12-09 by the user).
 pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", "erase_bystander"];
 
+/// A system whose backup is its own tree only (KDE Linux, Tiny Hat, Puppy,
+/// EasyOS, Ubuntu Core, SteamOS) and an old disk that holds none of it: a
+/// restore would erase its new disk and leave it empty (holt-json.md,
+/// "Plan problems"; audit 2026-12-14 A6).  Its `disks` may be left out
+/// (`--leave-out-disk`), on an explicit yes: Disks asks once, and
+/// Review's problem offers it.
+pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
+
+/// A filesystem whose files aren't in the backup, that the restore would
+/// erase or leave empty (holt-json.md, "Plan problems"; audit 2026-12-14
+/// A27 and A18): `only_copy` (mounted nowhere when the dump was made, its
+/// only copy on a target this run wipes) and `fs_unrecognised` (nothing
+/// bko-holt recognises on it).  Their `dev` may come back empty
+/// (`--accept-empty`), on an explicit yes: Review's problem asks, the
+/// focus on No.  Never `/`, which bko-holt can't leave out.  Also
+/// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
+/// pool with the imported pool's name but another GUID, not in the backup,
+/// on a target this run's partition stage wipes; a yes lets it be erased.
+pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool"];
+
 /// The keys' problems, the Passphrases screen's.
 pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
 
@@ -283,6 +303,60 @@ pub struct Problem {
     /// The key it is about (`key_needed`, `kept_header_key_needed`): a
     /// NAME `--key-file` takes.
     pub name: Option<String>,
+    /// `disk_not_in_backup`'s: the old disks, as `--leave-out-disk` takes
+    /// them (a `bystanders` note's: the disks left alone).
+    pub disks: Vec<String>,
+    /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
+    /// Core`, `SteamOS`).
+    pub os: Option<String>,
+    /// `only_copy`'s, `fs_unrecognised`'s and `zfs_stale_pool`'s
+    /// (`ACCEPT_EMPTY_CODES`): the device, as `--accept-empty` takes it
+    /// (`sda3`, `VG/LV`).
+    pub dev: Option<String>,
+    /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
+    /// `fs_unrecognised`: the first it is named for).
+    pub mount: Option<String>,
+    /// Theirs too: the filesystem's type (json `type`).
+    pub fstype: Option<String>,
+    /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
+    /// `backup_sources`).
+    pub by: Option<String>,
+    /// `zfs_stale_pool`'s: the pool's name (the imported pool's too).
+    pub pool: Option<String>,
+    /// `zfs_stale_pool`'s: the stale pool's GUID.
+    pub guid: Option<String>,
+    /// `zfs_stale_pool`'s: the imported pool's GUID, the one the backup has.
+    pub live_guid: Option<String>,
+    /// `zfs_stale_pool`'s, for a pool on LUKS or md (review-today P-5):
+    /// the container under it whose wipe erases it (`crypto_LUKS`,
+    /// `linux_raid_member`) ...
+    pub container: Option<String>,
+    /// ... and the device of the target disk that holds it now (kernel
+    /// name).
+    pub container_at: Option<String>,
+}
+
+/// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
+fn problem(p: &Value) -> Problem {
+    Problem {
+        code: st(p, "code").unwrap_or_else(|| "other".into()),
+        text: st(p, "text").unwrap_or_default(),
+        disk: st(p, "disk"),
+        lv: st(p, "lv"),
+        target: st(p, "target"),
+        name: st(p, "name"),
+        disks: strs(p, "disks"),
+        os: st(p, "os"),
+        dev: st(p, "dev"),
+        mount: st(p, "mount"),
+        fstype: st(p, "type"),
+        by: st(p, "by"),
+        pool: st(p, "pool"),
+        guid: st(p, "guid"),
+        live_guid: st(p, "live_guid"),
+        container: st(p, "container"),
+        container_at: st(p, "container_at"),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -328,6 +402,11 @@ impl Plan {
     pub fn target_of(&self, source: &str) -> Option<&Disk> {
         let node = self.disks.iter().find(|p| p.source.name == source)?.target.as_ref()?.node.clone();
         self.candidate(&node)
+    }
+
+    /// `NOT_IN_BACKUP`'s problem, when it names a disk.
+    pub fn not_in_backup(&self) -> Option<&Problem> {
+        self.problems.iter().find(|p| p.code == NOT_IN_BACKUP && !p.disks.is_empty())
     }
 
     /// The problems of these codes.
@@ -480,7 +559,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         })
         .collect();
     let coded = |k: &str| -> Vec<Problem> {
-        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name") }).collect()
+        v.arr_at(&[k]).iter().map(problem).collect()
     };
     let source = v.get("source");
     Ok(Plan {
@@ -676,7 +755,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
             .collect(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
-        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name") }).collect(),
+        problems: v.arr_at(&["problems"]).iter().map(problem).collect(),
     })
 }
 

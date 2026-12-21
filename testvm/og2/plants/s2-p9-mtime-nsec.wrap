@@ -1,0 +1,33 @@
+#!/bin/sh
+# OG2-PLANT: S2 P9 [bb] (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/s2-p9-mtime-nsec.wrap with restic-bko's absolute path in place of the slot below (no
+# PATH lookup: it works under `sudo -n sh -c`).  It runs the real restic-bko; after a restore it
+# sign-flips the nanoseconds of every negative mtime in the restore's target (`--target DEST`,
+# else the last argument): -1.25 s becomes -0.75 s, -1 ns +1 ns (os.utime(ns=)), the planted
+# wrong thing.  Never a change to a fork, its tree or binary.
+@OG2_REAL@ "$@" || exit $?
+restore=0 target="" prev="" last=""
+for a in "$@"; do
+    [ "$a" = restore ] && restore=1
+    [ "$prev" = --target ] && target=$a
+    case $a in --target=*) target=${a#--target=} ;; esac
+    prev=$a last=$a
+done
+[ "$restore" = 1 ] || exit 0
+[ -n "$target" ] || target=$last
+python3 - "$target" <<'PY'
+import os, sys
+t = sys.argv[1]
+for dp, dns, fns in os.walk(t):
+    for p in [os.path.join(dp, x) for x in dns + fns]:
+        try:
+            st = os.lstat(p)
+            m = st.st_mtime_ns
+            if m >= 0 or not m % 10**9:
+                continue
+            s = -((-m) // 10**9)               # the seconds, toward zero
+            frac = m - s * 10**9               # the nanoseconds, negative
+            os.utime(p, ns=(st.st_atime_ns, s * 10**9 - frac), follow_symlinks=False)
+        except OSError:
+            pass
+PY

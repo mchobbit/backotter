@@ -1,6 +1,7 @@
 # One disk for rescue and backups (`mybig512` as the rescue disk)
 
-Status: built 2026-12-06 (R0-R6, R8 PASS); R7 and R9 not built.  The user's decisions, the same day:
+Status: built 2026-12-06 (R0-R6, R8 PASS); **reverted 2026-12-13** at the
+user's request: mybig512 is a plain backup drive again (see "Reverted").
 
 - Rework **mybig512 itself** (not a new drive): back it up (to Chopin; see below), make
   it a copy of the 64 GB rescue stick, add an XFS partition in the space
@@ -236,3 +237,28 @@ before 16 GiB.  Built when the next image round needs it.
 ## Open
 
 - Whether R7's rescue disk gets its own bko-rescue TUI entry. Not planned.
+
+## Reverted (2026-12-13)
+
+The user asked to take the boot setup off mybig512; the Thinkpad now boots
+a separate 117 GB BackOtter stick.  Done from that stick's rescue system,
+with nothing on mybig512 mounted (another session's Peppermint install had
+just finished from it):
+
+- Saved first: the GPT (`sgdisk --backup`) and the first 2 MiB, in
+  `~/backotter-work/mybig512-20261213/` on the Mac.
+- `wipefs -a` on partitions 1-3 (their ISO 9660 and FAT signatures) and
+  `wipefs -t iso9660` on the whole disk; `sgdisk -d 1 -d 2 -d 3`; the boot
+  code (bytes 0-439 of sector 0) zeroed.  `sgdisk -v`: no problems; MBR
+  protective; the whole disk now probes as GPT only.
+- Partition 4 unchanged: same start (sector 33,554,432), same GUID, GPT name
+  bko-backups, XFS label mybig512.  `xfs_repair -n` exit 0; it mounts, 77
+  runs, 269 GB used.  The first 16 GiB are free space.
+- The firmware's dead `UEFI OS` entry for mybig512's old ESP (Boot0029,
+  `8f22adcf-...`) deleted; "BKO rescue" points at the 117 GB stick.
+
+The tool changes stay: bs1-restore's stick_role still accepts a stick that
+is the backup drive, and works as before with a separate stick.  To make
+mybig512 a rescue disk again, rerun R4 (the image is on Chopin as
+stick-head.img, or use a current image).
+

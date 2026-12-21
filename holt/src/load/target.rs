@@ -38,6 +38,12 @@ pub struct TargetDisk {
     pub hard_use: Vec<String>,
     pub boot_medium: bool,
     pub holds_root: bool,
+    /// The mount points of what is on it, through what's stacked on it, as
+    /// the scan of the other systems finds them (other/load.rs: softraid,
+    /// cgd, RAIDframe, GEOM, a pool's datasets): there no device numbers or
+    /// device tree say so, for `holds_mount`.  Empty on Linux, whose
+    /// `holds` reads its device tree.
+    pub mounted: Vec<String>,
 }
 
 /// A partition table's identifier as the dump writes it: the disk GUID, or
@@ -268,6 +274,20 @@ fn signatures_of(sys: &Sys, d: &BlockDev, out: &mut Vec<String>, uuids: &mut Vec
 
 /// The kernel name a /dev path (or a by-id/by-path link) stands for.
 pub fn resolve_name(sys: &Sys, spec: &str) -> String {
+    resolve_name_on(crate::other::Family::current(), sys, spec)
+}
+
+/// `resolve_name` on the system FAM (None: Linux).  Haiku's /dev/disk
+/// nodes are no links, so a path's last component ("0" of
+/// /dev/disk/scsi/2/3/0/0) is no name: there the scan's own names are
+/// given (`haiku::dev_name`: `scsi_2_3_0_0`), so the backup's disk is
+/// told by its partition's mount (RT14: the disk holding the repository
+/// was offered as a target).  Every other system's paths go as before.
+pub(crate) fn resolve_name_on(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    spec: &str,
+) -> String {
     if !spec.starts_with('/') {
         return spec.to_string();
     }
@@ -277,6 +297,11 @@ pub fn resolve_name(sys: &Sys, spec: &str) -> String {
         .or_else(|| spec.strip_prefix("/dev/rdsk/"))
     {
         return n.to_string();
+    }
+    if fam == Some(crate::other::Family::Haiku) {
+        if let Some(n) = crate::other::haiku::dev_name(spec) {
+            return n;
+        }
     }
     std::fs::canonicalize(sys.p(spec))
         .ok()
@@ -452,6 +477,7 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
             hard_use,
             boot_medium,
             holds_root,
+            mounted: Vec::new(),
         });
     }
     let pvs = host_pvs(sys, &all);
@@ -501,6 +527,20 @@ pub struct Mapping {
     /// run with --erase tell the table load wrote from the source's own
     /// disk as found.
     pub records: Vec<(String, String)>,
+    /// The layout's NTFS and exFAT devices (which the format stage leaves
+    /// empty) whose target node holds that filesystem now, on a disk this
+    /// run doesn't partition: the source's own disk in place (a resume, an
+    /// `--only mount`), where the mount stage mounts it as found, so the
+    /// backup's files under it go back into it (`windows_found`; audit
+    /// r2stacks-2).
+    pub windows_found: Vec<String>,
+    /// The volume groups whose metadata the fit changed (`fit::Fit::vgs`):
+    /// load writes them at the dump's seqno, not the source's.
+    pub fitted_vgs: Vec<String>,
+    /// (source disk name, its target's size in bytes), as found: where a
+    /// GPT's protective MBR entry reaches the end of a bigger target
+    /// (`hybrid_mbr`, load/biosboot.rs).
+    pub target_bytes: Vec<(String, u64)>,
 }
 
 /// The in-core name a layout's pool takes when the name is taken here.
@@ -572,6 +612,7 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         }
     }
     let ours = layout_uuids(layout);
+    let pools = layout_pools(layout);
     let left_alone: Vec<&TargetDisk> = system
         .disks
         .iter()
@@ -705,8 +746,19 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             );
             continue;
         }
-        check_target(d, t, opts, &ours, &mut m);
+        let own = loads_own(sys, system, opts, &pools, &t.b.name);
+        let boot = crate::sys::boot_id().and_then(Result::ok);
+        let recorded = recorded_ours(
+            crate::other::Family::current(),
+            boot.as_ref(),
+            layout,
+            d,
+            t,
+            sys,
+        );
+        check_target(d, t, opts, &ours, own, recorded, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
+        m.target_bytes.push((d.name.clone(), t.b.size_bytes));
     }
     // A pool of the layout's name imported here, but not from the targets
     // (the rescue system's own): the layout's goes by another name here.
@@ -1123,7 +1175,11 @@ pub fn partition_done(d: &Disk, t: &TargetDisk) -> bool {
 /// kernel name): the table it wrote, or, for a source disk with no table,
 /// the wipe its content goes on.  `RUN_DIR` is the rescue system's tmpfs: a
 /// reboot forgets the record along with the session's mounts, imports and
-/// activations, so a record always speaks of what this session did.
+/// activations, so a record always speaks of what this session did.  Not
+/// on Haiku, whose `RUN_DIR` is on the boot volume (/var is the boot
+/// volume's): there records last across boots, as the restart between
+/// partition and format needs (RT14), until a partition stage onto the
+/// disk writes it anew; `recorded_ours` says what they count for there.
 pub fn table_record(tgt: &str) -> String {
     format!("{RUN_DIR}/partitioned/{tgt}")
 }
@@ -1134,9 +1190,10 @@ pub fn table_record(tgt: &str) -> String {
 ///
 /// The target is named by what the kernel says of it in sysfs, which holds
 /// for as long as the disk stays attached: its name, its size, and the
-/// serial and WWID its driver gives (device/serial, device/wwid), empty
-/// when it gives none.  Not by udev's `ID_SERIAL_SHORT` or `ID_WWN`, which
-/// `BlockDev` falls back to for virtio and `NVMe` disks: udev rewrites its
+/// serial and WWID its driver or block device gives (device/serial or
+/// NAME/serial, device/wwid or NAME/wwid), empty when it gives none.  Not
+/// by udev's `ID_SERIAL_SHORT` or `ID_WWN`, which `BlockDev` also falls
+/// back to (a USB disk's serial, say): udev rewrites its
 /// database on every change event, and a field that came or went between
 /// two runs would make the record miss, so a --through rerun would wipe a
 /// disk load had already restored.  A disk swapped in under the same name,
@@ -1152,8 +1209,9 @@ pub fn table_record_text(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -
 
 /// What target T's kernel identity is, as its partition record
 /// (`table_record_text`) names it: (serial, WWID).  On Linux, what its
-/// driver gives in sysfs (device/serial, device/wwid), empty when it gives
-/// none; off Linux, the scan's (other/load.rs), empty when it found none.
+/// driver or its block device gives in sysfs (device/serial, else
+/// NAME/serial; device/wwid, else NAME/wwid), empty when neither gives
+/// one; off Linux, the scan's (other/load.rs), empty when it found none.
 pub fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
     identity_on(crate::other::Family::current(), sys, t)
 }
@@ -1173,8 +1231,17 @@ fn identity_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> 
         };
         return (serial, t.b.wwid.clone().unwrap_or_default());
     }
+    // The driver's (device/serial: NVMe's controller, eMMC; device/wwid:
+    // SCSI and SATA with VPD page 0x83), else the block device's own
+    // (/sys/block/NAME/serial: virtio-blk, which has no device/serial;
+    // /sys/block/NAME/wwid: an NVMe namespace's), as `BlockDev`'s serial
+    // reads them (holt-json.md open question 43).  Reading device/ alone
+    // left every virtio disk with neither, so the partition stage's
+    // unfinished mark matched any disk of the same size under the name
+    // (audit Batch 6 re-check, exec-3 X4).
     let attr = |a: &str| {
         sys.read_trim(&format!("/sys/block/{}/device/{a}", t.b.name))
+            .or_else(|| sys.read_trim(&format!("/sys/block/{}/{a}", t.b.name)))
             .unwrap_or_default()
     };
     (attr("serial"), attr("wwid"))
@@ -1274,6 +1341,9 @@ pub fn load_wrote(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool 
 /// check, but the stage is the one that wipes and zeroes its target: named
 /// with --erase, it's done only by the record too, or the old filesystem
 /// there (the source's own, its UUID the layout's) would pass for format's.
+/// While this session's partition stage on T stopped or failed before its
+/// end (`status::partition_unfinished_on`), it isn't done: the protective
+/// MBR's bytes and the late GPT names come after the table (audit exec-3).
 pub fn partition_counts_done(
     layout: &Layout,
     d: &Disk,
@@ -1281,14 +1351,16 @@ pub fn partition_counts_done(
     opts: &Options,
     sys: &Sys,
 ) -> bool {
-    partition_done(d, t) && (!is_erased(opts, t) || load_wrote(layout, d, t, sys))
+    partition_done(d, t)
+        && (!is_erased(opts, t, sys) || load_wrote(layout, d, t, sys))
+        && !super::status::partition_unfinished_on(layout, &d.name, t, sys)
 }
 
 /// A target named with --erase that passes `partition_done` (the source's
 /// table there, or the source disk has none), with no record that load
 /// wrote it: the partition stage runs.
 pub fn unrecorded(layout: &Layout, d: &Disk, t: &TargetDisk, opts: &Options, sys: &Sys) -> bool {
-    partition_done(d, t) && is_erased(opts, t) && !load_wrote(layout, d, t, sys)
+    partition_done(d, t) && is_erased(opts, t, sys) && !load_wrote(layout, d, t, sys)
 }
 
 /// Whether this run's partition stage wipes the targets: --only partition
@@ -1437,7 +1509,7 @@ fn release_holders(layout: &Layout, opts: &Options, system: &System, sys: &Sys, 
             .pairs
             .iter()
             .filter_map(|(_, t)| system.disk(t))
-            .filter(|t| is_erased(opts, t) && !t.boot_medium && !t.holds_root)
+            .filter(|t| is_erased(opts, t, sys) && !t.boot_medium && !t.holds_root)
             .map(|t| t.b.name.clone())
             .collect();
         let r = super::release::plan(sys, system, &m.held, &erased);
@@ -1477,10 +1549,19 @@ fn release_holders(layout: &Layout, opts: &Options, system: &System, sys: &Sys, 
     }
 }
 
-pub fn is_erased(opts: &Options, t: &TargetDisk) -> bool {
-    opts.erase
-        .iter()
-        .any(|e| e == &t.path() || e == &t.b.name || resolve_tail(e) == t.b.name)
+/// Whether --erase names T: by its kernel name or /dev path, or by any
+/// other path to it (a /dev/disk/by-id link, as bko-rescue names every
+/// target: holt-json.md "by_id"), resolved as --map's and the
+/// `erase_not_target` check's are (`resolve_name`).  Matching fewer forms
+/// than those do left a disk --map took and --erase named unerased: a used
+/// target refused, and the source's own disk taken as found (audit mut-10).
+pub fn is_erased(opts: &Options, t: &TargetDisk, sys: &Sys) -> bool {
+    opts.erase.iter().any(|e| {
+        e == &t.path()
+            || e == &t.b.name
+            || resolve_tail(e) == t.b.name
+            || resolve_name(sys, e) == t.b.name
+    })
 }
 
 /// A disk's most stable /dev/disk/by-id link (holt-json.md, the plan's
@@ -1566,7 +1647,7 @@ pub fn contents(sys: &Sys, t: &TargetDisk) -> Vec<crate::json::Value> {
 /// and XFS's blocks less free blocks, times the block size; btrfs's
 /// `bytes_used`.  None for another type, or a superblock whose figures
 /// overflow a u64 (a damaged one: no real filesystem holds 2^64 bytes).
-fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
+pub(crate) fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
     let u = |k: &str| j.get(k).and_then(crate::json::Value::as_u64);
     match kind {
         "ext2" | "ext3" | "ext4" | "xfs" => u("blocks")?
@@ -1578,38 +1659,252 @@ fn used_bytes(kind: &str, j: &crate::json::Value) -> Option<u64> {
 }
 
 /// Whether the mount at `MOUNT_POINT` is of something on T: one of its
-/// devices or what's stacked on them (LUKS, LVM, md), as scan reads mounts.
-fn holds_mount(sys: &Sys, system: &System, t: &TargetDisk, mount_point: &str) -> bool {
-    let Some(m) = system.mounts.iter().find(|m| m.target == mount_point) else {
-        return false;
-    };
+/// devices or what's stacked on them (LUKS, LVM, md), as scan reads mounts;
+/// on the other systems, as their scan found it (`TargetDisk::mounted`).
+fn holds_mount(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    system: &System,
+    t: &TargetDisk,
+    mount_point: &str,
+) -> bool {
+    t.mounted.iter().any(|m| m == mount_point)
+        || system
+            .mounts
+            .iter()
+            .find(|m| m.target == mount_point)
+            .is_some_and(|m| holds_on(fam, sys, system, t, m))
+}
+
+/// Whether the mount M is of something on T (`holds_mount`'s test).  An
+/// empty device number (the BSDs' and illumos' scans fill in none, for
+/// mounts or devices) never matches: only the names do there (RT14: every
+/// disk "held" the repository's mount, so a plan refused them all), and
+/// what's stacked on a disk there is the scan's (`TargetDisk::mounted`).
+fn holds(sys: &Sys, system: &System, t: &TargetDisk, m: &Mount) -> bool {
+    holds_on(crate::other::Family::current(), sys, system, t, m)
+}
+
+/// `holds` on the system FAM (None: Linux): M's source named as
+/// `resolve_name_on` names it there.
+fn holds_on(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    system: &System,
+    t: &TargetDisk,
+    m: &Mount,
+) -> bool {
     let mut names: Vec<String> = std::iter::once(t.b.name.clone())
         .chain(t.parts.iter().map(|p| p.name.clone()))
         .collect();
     names.extend(super::release::stack(&system.devs, &t.b.name));
-    let src = resolve_name(sys, &m.source);
+    let src = resolve_name_on(fam, sys, &m.source);
+    let devno = |d: &str| !m.devno.is_empty() && d == m.devno;
     names.iter().any(|n| {
         let b = system.devs.iter().find(|b| b.name == *n);
         *n == src
-            || b.is_some_and(|b| b.devno == m.devno || b.dm_name.as_deref() == Some(src.as_str()))
+            || b.is_some_and(|b| devno(&b.devno) || b.dm_name.as_deref() == Some(src.as_str()))
     }) || std::iter::once(&t.b)
         .chain(t.parts.iter())
-        .any(|b| b.devno == m.devno)
+        .any(|b| devno(&b.devno))
+        || (fam == Some(crate::other::Family::Haiku) && haiku_node_of(&t.b.name, &m.source))
+}
+
+/// Whether SPEC is a /dev/disk node of Haiku disk DISK (`haiku::name_of`'s
+/// name): its raw device, or any node in its directory (a partition's,
+/// whatever its index: a logical one's 0_1 or 1_0, or after a gap in the
+/// table), as df names a mount's device.  The scan names partitions by the
+/// table's numbers (`haiku::part_name`), which Haiku's own indices need not
+/// follow, so the disk's directory, not the partition's name, tells it.
+fn haiku_node_of(disk: &str, spec: &str) -> bool {
+    let dir = crate::other::haiku::dir_of(disk);
+    spec.strip_prefix(dir.as_str())
+        .and_then(|r| r.strip_prefix('/'))
+        .is_some_and(|r| {
+            !r.is_empty() && !r.contains('/') && (r == "raw" || r.split('_').all(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())))
+        })
+}
+
+/// The disk scanned here that the mount M is on, when none of TARGETS (the
+/// run's target disks, by kernel name) holds it: another restore's tree
+/// left mounted under --target, a disk mounted there by hand (audit
+/// exec-2).  None when a target holds it, when there are no targets, and
+/// when nothing here can be named for it (a ZFS dataset, a device that
+/// isn't here, a tmpfs): taken as the run's own, as before.  Linux only
+/// (`devs` is empty elsewhere).
+pub(crate) fn foreign_disk(
+    sys: &Sys,
+    system: &System,
+    targets: &[String],
+    m: &Mount,
+) -> Option<String> {
+    if targets.is_empty() || crate::other::Family::current().is_some() {
+        return None;
+    }
+    let (ours, others): (Vec<&TargetDisk>, Vec<&TargetDisk>) = system
+        .disks
+        .iter()
+        .partition(|d| targets.contains(&d.b.name));
+    if ours.iter().any(|t| holds(sys, system, t, m)) {
+        return None;
+    }
+    others
+        .into_iter()
+        .find(|t| holds(sys, system, t, m))
+        .map(|t| t.b.name.clone())
+}
+
+/// The disk scanned here that the ZFS dataset M's pool sits on, when none
+/// of TARGETS holds any of its vdevs: another restore's pool imported with
+/// its datasets mounted under --target (audit exec-2-only, A25's gaps).
+/// None for a mount that isn't ZFS, a pool not imported here (`zpool
+/// status` unread), one with a vdev on a target (the run's own: a ZFS
+/// layout's pool, whatever its name or altroot), and one whose vdevs are
+/// on no disk here.  Linux only, as `foreign_disk`.
+fn foreign_pool(system: &System, targets: &[String], m: &Mount) -> Option<String> {
+    if m.fstype != "zfs" || targets.is_empty() || crate::other::Family::current().is_some() {
+        return None;
+    }
+    let name = m.source.split('/').next()?;
+    let pool = system.pools.iter().find(|p| p.name == name)?;
+    // A vdev is on T: its kernel name is in T's stack (partitions, LUKS,
+    // md, dm), or the dm_name of one there.
+    let on = |t: &TargetDisk| {
+        let stack = super::release::stack(&system.devs, &t.b.name);
+        pool.devices.iter().any(|d| {
+            *d == t.b.name
+                || t.parts.iter().any(|p| p.name == *d)
+                || stack.iter().any(|n| {
+                    n == d
+                        || system
+                            .devs
+                            .iter()
+                            .any(|b| b.name == *n && b.dm_name.as_deref() == Some(d.as_str()))
+                })
+        })
+    };
+    let (ours, others): (Vec<&TargetDisk>, Vec<&TargetDisk>) = system
+        .disks
+        .iter()
+        .partition(|d| targets.contains(&d.b.name));
+    if ours.iter().any(|t| on(t)) {
+        return None;
+    }
+    others.into_iter().find(|t| on(t)).map(|t| t.b.name.clone())
+}
+
+/// The places among PLACES (--target and the tree's mount points) where
+/// the mount a write there goes to is on a disk here that none of TARGETS
+/// is: (place, that disk).  That mount is the deepest reachable one (not
+/// `mounts::hidden`) at the place or above it, within TREE (--target): a
+/// mount above --target (the rescue system's own /) isn't the tree's.  It
+/// is another restore's tree mounted there, over the targets' or with none
+/// of theirs mounted (audit exec-2-only): on a disk (`foreign_disk`), or
+/// its ZFS pool on one (`foreign_pool`), or a mount of it above a place
+/// with nothing of the targets' reachable at the place itself (A25's
+/// gaps).  A place with nothing of the tree's mounted at it or above it,
+/// or whose mount nothing here can name (a tmpfs), isn't listed.
+pub(crate) fn foreign_tree(
+    sys: &Sys,
+    system: &System,
+    targets: &[String],
+    tree: &str,
+    places: &[String],
+) -> Vec<(String, String)> {
+    // PATH at DIR or below it.
+    let at_or_below = |dir: &str, path: &str| {
+        path == dir
+            || path
+                .strip_prefix(dir.trim_end_matches('/'))
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for p in places {
+        if out.iter().any(|(q, _)| q == p) {
+            continue;
+        }
+        // The deepest; of two there (a list without mount IDs), the last.
+        let top = system
+            .mounts
+            .iter()
+            .filter(|m| {
+                at_or_below(tree, &m.target)
+                    && at_or_below(&m.target, p)
+                    && !mounts::hidden(&system.mounts, m)
+            })
+            .fold(None::<&Mount>, |best, m| match best {
+                Some(b) if b.target.len() > m.target.len() => Some(b),
+                _ => Some(m),
+            });
+        if let Some(d) = top.and_then(|m| {
+            foreign_disk(sys, system, targets, m).or_else(|| foreign_pool(system, targets, m))
+        }) {
+            out.push((p.clone(), d));
+        }
+    }
+    out
 }
 
 /// The mount point a local --repo is under: the longest mount here that
-/// holds it.  None for a repository that isn't a local path.
-fn repo_mount(system: &System, opts: &Options) -> Option<String> {
+/// holds it.  None for a repository that isn't a local path.  On Haiku
+/// the repository's real path too (`real_path`): its /tmp is a link to
+/// /boot/system/cache/tmp, and df names a volume mounted at /tmp/bko-repo
+/// by the real path (RT14 rt17a); elsewhere the path as given, as before.
+fn repo_mount(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    system: &System,
+    opts: &Options,
+) -> Option<String> {
     let repo = opts.repo.as_deref().filter(|r| r.starts_with('/'))?;
+    let mut paths = vec![repo.to_string()];
+    if fam == Some(crate::other::Family::Haiku) {
+        paths.extend(real_path(sys, repo).filter(|r| r != repo));
+    }
     system
         .mounts
         .iter()
         .map(|m| m.target.as_str())
         .filter(|t| {
-            *t == "/" || repo == *t || repo.starts_with(&format!("{}/", t.trim_end_matches('/')))
+            paths.iter().any(|repo| {
+                *t == "/"
+                    || repo == *t
+                    || repo.starts_with(&format!("{}/", t.trim_end_matches('/')))
+            })
         })
         .max_by_key(|t| t.len())
         .map(str::to_string)
+}
+
+/// PATH with its links resolved, as an absolute path on SYS (its root
+/// taken off): its nearest ancestor that exists, canonicalized, and the
+/// rest as given.  None when not even / resolves.
+fn real_path(sys: &Sys, path: &str) -> Option<String> {
+    let mut head = path.trim_end_matches('/').to_string();
+    let mut tail: Vec<String> = Vec::new();
+    // (The root canonicalized too: a test's under a link, macOS's /var.)
+    let root = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
+    loop {
+        if let Ok(c) = std::fs::canonicalize(sys.p(if head.is_empty() { "/" } else { &head })) {
+            let rel = c
+                .strip_prefix(&root)
+                .or_else(|_| c.strip_prefix(sys.root()))
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
+            let mut out = format!("/{}", rel.trim_start_matches('/'));
+            for t in tail.iter().rev() {
+                if !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(t);
+            }
+            return Some(out);
+        }
+        let (h, t) = head.rsplit_once('/')?;
+        tail.push(t.to_string());
+        head = h.to_string();
+    }
 }
 
 /// Why T can never be a target of LAYOUT here, or None (holt-json.md, the
@@ -1618,6 +1913,19 @@ fn repo_mount(system: &System, opts: &Options) -> Option<String> {
 /// read-only one, one whose sector size no source disk has.  A held disk,
 /// one that isn't blank and one of another size aren't refused.
 pub fn refusal(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    t: &TargetDisk,
+) -> Option<(super::codes::RefusalCode, String)> {
+    refusal_on(crate::other::Family::current(), layout, opts, system, sys, t)
+}
+
+/// `refusal` on the system FAM (None: Linux), whose device paths
+/// `resolve_name_on` reads.
+pub(crate) fn refusal_on(
+    fam: Option<crate::other::Family>,
     layout: &Layout,
     opts: &Options,
     system: &System,
@@ -1648,7 +1956,7 @@ pub fn refusal(
         ));
     }
     if let Some(mp) =
-        repo_mount(system, opts).filter(|mp| mp != "/" && holds_mount(sys, system, t, mp))
+        repo_mount(fam, sys, system, opts).filter(|mp| mp != "/" && holds_mount(fam, sys, system, t, mp))
     {
         return Some((
             R::BackupDrive,
@@ -1681,6 +1989,151 @@ pub fn refusal(
     None
 }
 
+/// Whether target T has a serial or WWID its kernel gives
+/// (`kernel_identity`) to tell it from another disk by.
+fn has_kernel_identity(sys: &Sys, t: &TargetDisk) -> bool {
+    let (serial, wwid) = kernel_identity(sys, t);
+    !serial.is_empty() || !wwid.is_empty()
+}
+
+/// Whether T is as a partition stage for D that stopped part way leaves
+/// a disk: D's table (`carries_layout_table`) and nothing else, no
+/// filesystem, container or pool label on it or its partitions, and
+/// nothing holding it.  The stage zeroes each partition's first and last
+/// MiB and has sfdisk wipe them as it writes the table, and writes
+/// nothing on them after it (the late GPT names and the protective MBR's
+/// bytes are the table's), so a stop anywhere leaves this, or a blank
+/// disk.  A disk that holds anything (an earlier restore's, a clone of
+/// the source, the source's own) isn't this, whatever its table: with no
+/// serial or WWID to tell it from the disk the stage began on, the erase
+/// gate then wants --erase (audit Batch 6 re-check, exec-3 X4).  Nor is
+/// a disk with the table and content no probe recognises (raw data, a
+/// plain dm-crypt): where the stage zeroed each partition before its
+/// sfdisk, it must read zero (`zeroed_as_partition_left_it`; audit
+/// open-findings-A entry 5, a clone of the table on a disk with no
+/// identity).
+fn as_partition_left_it(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    carries_layout_table(d, t)
+        && t.signatures.is_empty()
+        && t.in_use.is_empty()
+        && zeroed_as_partition_left_it(layout, d, t, sys)
+}
+
+/// Whether each of D's partitions reads zero on T where Linux's
+/// partition stage zeroes it before its sfdisk writes the table: its first
+/// `ZERO_HEAD` bytes (all of it when it's smaller) and its last
+/// `ZERO_TAIL` (`commands::zero_parts`; one inside the disk's first 4 MiB
+/// is `commands::zero_disk`'s, the same bytes).  An extended partition
+/// holds the EBRs sfdisk writes, and is left out, as there.  Nothing the
+/// stage writes after its sfdisk lands there (the late GPT names and the
+/// protective MBR's bytes are the table's), so a stop after the table
+/// leaves zeros, and a disk with data there isn't the one the stage began
+/// on.  A layout of another system's (`other::Family`) has its own
+/// partition stage, which zeroes no partition: not read, as before.
+/// Bytes past the device's end (a sparse image's) read as zero; a device
+/// that can't be opened, or a read that comes back short, doesn't.
+fn zeroed_as_partition_left_it(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    use super::commands::{ZERO_HEAD, ZERO_TAIL};
+    use crate::bytes::ByteSource;
+    if crate::other::Family::of_layout(&layout.v).is_some() {
+        return true;
+    }
+    let Some(dev) = sys.open_dev(&t.path()) else {
+        return false;
+    };
+    let ss = d.sector_size.max(1);
+    let (head, tail) = (ZERO_HEAD / ss, ZERO_TAIL / ss);
+    let zero = |start: u64, sectors: u64| {
+        let (Some(from), Some(len)) = (start.checked_mul(ss), sectors.checked_mul(ss)) else {
+            return false;
+        };
+        let end = from.saturating_add(len).min(dev.size());
+        let mut at = from;
+        while at < end {
+            let n = (end - at).min(1 << 20);
+            let b = dev.read_at(at, n as usize);
+            if b.len() as u64 != n || b.iter().any(|&x| x != 0) {
+                return false;
+            }
+            at += n;
+        }
+        true
+    };
+    d.parts
+        .iter()
+        .filter(|p| !p.extended && p.sectors > 0)
+        .all(|p| {
+            let h = p.sectors.min(head);
+            let t = (p.sectors - h).min(tail);
+            zero(p.start_lba, h) && zero(p.start_lba.saturating_add(p.sectors) - t, t)
+        })
+}
+
+/// Whether T, a disk with no serial or WWID that this session's partition
+/// record names (by kernel name and size alone), still is the disk that
+/// record speaks of: it carries D's table (`partition_done`), or, for a
+/// source disk with no table, `as_load_left_tableless`.
+fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    if d.table.is_some() {
+        partition_done(d, t)
+    } else {
+        as_load_left_tableless(d, t, sys)
+    }
+}
+
+/// Whether T holds nothing but what load puts on the target of D, a source
+/// disk with no table: no table and no partitions, and every signature on
+/// it D's content as the dump has it (its type, and its UUID where the dump
+/// gives one; a ZFS member's pool by its name, since a pool made anew gets
+/// a new GUID), or none at all.  The partition stage wipes such a target
+/// and zeroes its first 4 MiB and last 1 MiB, and format (or assemble)
+/// makes D's content there under the source's UUID, so a disk the record
+/// names holds that or nothing; another disk of that size that came up
+/// under the name with something else on it (a filesystem of another UUID,
+/// a table) isn't it (review-today P-8, LA5's residual for source disks
+/// with no table).  A disk that can't be read counts only when the scan
+/// found no signature on it.
+fn as_load_left_tableless(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    use crate::json::Value;
+    if t.table.is_some() || !t.parts.is_empty() {
+        return false;
+    }
+    let want = |k: &str| d.content.get(k).and_then(Value::as_str);
+    let Some(f) = sys.open_dev(&t.path()) else {
+        return t.signatures.is_empty();
+    };
+    crate::probe::probe_all(&f).iter().all(|x| {
+        Some(x.kind.as_str()) == want("type")
+            && match want("uuid") {
+                None => true,
+                Some(_) if x.kind == "zfs_member" => {
+                    want("label").is_some() && x.label.as_deref() == want("label")
+                }
+                Some(u) => x.uuid.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(u)),
+            }
+    })
+}
+
+/// Whether T carries D's partition table as the partition stage's sfdisk
+/// writes it: its identifier (when it has one other than an MBR's 0) and
+/// each partition at its sectors.  Not the late GPT names
+/// (`partition_done` reads those), which a stop after sfdisk leaves blank.
+/// A source disk with no table: never (its stage only wipes).
+fn carries_layout_table(d: &Disk, t: &TargetDisk) -> bool {
+    let (Some(want), Some(have)) = (&d.table, &t.table) else {
+        return false;
+    };
+    let ext = have.extents();
+    want.id
+        .as_ref()
+        .filter(|id| id.as_str() != "0x00000000")
+        .is_none_or(|id| table_id(have).eq_ignore_ascii_case(id))
+        && d.parts.iter().all(|p| {
+            ext.iter()
+                .any(|&(n, s, len)| n == p.number && s == p.start_lba && len == p.sectors)
+        })
+}
+
 /// Whether this session's partition stage wrote T for one of LAYOUT's used
 /// disks (`load_wrote`, for any of them): a candidate that isn't a target
 /// has no source of its own.
@@ -1692,9 +2145,9 @@ pub fn recorded_for_any(layout: &Layout, t: &TargetDisk, sys: &Sys) -> bool {
         .any(|d| load_wrote(layout, d, t, sys))
 }
 
-/// Never over the old system (holt-json.md, J19; under --json only): every
-/// target that isn't blank must be named with --erase, or have this
-/// session's partition record.  `TargetDisk::is_ours` is no exception: the
+/// Never over the old system (holt-json.md, J19; in text mode too since
+/// audit mut-1): every target that isn't blank must be named with --erase,
+/// or have this session's partition record.  `TargetDisk::is_ours` is no exception: the
 /// source machine's own disk as found carries the layout's identifiers
 /// too.  A target the mapping refused already (`not_blank`, held, `in_use`)
 /// isn't refused twice.
@@ -1711,7 +2164,32 @@ pub fn erase_gate(
         let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
             continue;
         };
-        if t.blank() || is_erased(opts, t) || load_wrote(layout, d, t, sys) {
+        // This session's partition stage began on it (this gate let it
+        // through then) and stopped or failed before its end: run again,
+        // it wipes nothing the first one hadn't the leave to (audit exec-3).
+        // The same disk: its mark names its size and kernel identity as
+        // they are now, and, where it has no serial or WWID to tell it by,
+        // it is as that stage leaves a disk, its table and nothing on it (a
+        // blank one passes above), so another used disk that came up under
+        // its kernel name isn't wiped without --erase (Batch 6 concern 2;
+        // the table alone let an earlier restore's disk through: Batch 6
+        // re-check, exec-3 X4), nor one carrying a copy of the table over
+        // data the stage would have zeroed (open-findings-A entry 5).
+        // This session's record of T: a disk with no serial or WWID is
+        // named by it by kernel name and size alone, so it must also carry
+        // the table the record says load wrote (`partition_done`): another
+        // disk of that size that came up under the name, with this
+        // layout's identifiers but not its table, isn't wiped without
+        // --erase (open-findings-A entry 5; regression fixes, residual 5).
+        // A source disk with no table: the disk must hold nothing but what
+        // load puts there (`as_load_left_tableless`; review-today P-8).
+        let known = has_kernel_identity(sys, t);
+        if t.blank()
+            || is_erased(opts, t, sys)
+            || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(d, t, sys)))
+            || (super::status::partition_unfinished_on(layout, src, t, sys)
+                && (known || as_partition_left_it(layout, d, t, sys)))
+        {
             continue;
         }
         let refused = m.problems.iter().any(|p| {
@@ -1747,6 +2225,186 @@ pub fn erase_gate(
         );
     }
     out
+}
+
+/// The disks other than TGT this session's records put LAYOUT's disk D on,
+/// each with the record that says so: a partition record of D (one in
+/// `RUN_DIR/partitioned` whose layout and source lines are this layout's
+/// and D's), and restore.started of this layout naming D's target.  Text
+/// mode's erase gate keeps refusing a run that wipes nothing on a target
+/// with no record when they name another disk: without --map, the mapping
+/// takes the source's own disk (`same_identity`), so a resume would go on
+/// over the old system in place (audit mut-1, residual 1).  A reboot
+/// clears both, and then nothing is found.
+pub fn recorded_elsewhere(
+    layout: &Layout,
+    d: &Disk,
+    tgt: &str,
+    sys: &Sys,
+) -> Vec<(String, &'static str)> {
+    let head = format!(
+        "layout {} {}",
+        layout.hostname(),
+        layout.str_at(&["generated"]).unwrap_or("-")
+    );
+    let source = format!("source {}", d.name);
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for name in sys.list(&format!("{RUN_DIR}/partitioned")) {
+        if name == tgt {
+            continue;
+        }
+        let Some(r) = sys.read(&table_record(&name)) else {
+            continue;
+        };
+        let mut lines = r.lines();
+        if lines.next() == Some(head.as_str()) && lines.next() == Some(source.as_str()) {
+            out.push((name, "its partition record"));
+        }
+    }
+    if let Some(r) = sys.read(&super::status::restore_started_marker()) {
+        let mut lines = r.lines();
+        if lines.next() == Some(head.as_str()) {
+            for l in lines {
+                let mut w = l.split_whitespace();
+                if let (Some("target"), Some(s), Some(t)) = (w.next(), w.next(), w.next()) {
+                    if s == d.name && t != tgt {
+                        out.push((t.to_string(), "restore.started"));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The erase gate's refusal P (`erase_required`) of SRC's target T,
+/// reworded for when this session's records put SRC on other disks
+/// (`recorded_elsewhere`, ELSEWHERE): which disks, and what to pass
+/// (BY_MAP: --map named T).  Its fields stay, with `recorded_on` (those disks) added.
+pub fn elsewhere_problem(
+    mut p: Problem,
+    src: &str,
+    t: &TargetDisk,
+    elsewhere: &[(String, &'static str)],
+    system: &System,
+    by_map: bool,
+) -> Problem {
+    let path_of = |n: &str| system.disk(n).map_or_else(|| format!("/dev/{n}"), TargetDisk::path);
+    let mut disks: Vec<&str> = Vec::new();
+    for (n, _) in elsewhere {
+        if !disks.contains(&n.as_str()) {
+            disks.push(n);
+        }
+    }
+    let named = disks
+        .iter()
+        .map(|n| {
+            let what: Vec<&str> = elsewhere
+                .iter()
+                .filter(|(m, _)| m == n)
+                .map(|(_, w)| *w)
+                .collect();
+            format!("{} ({})", path_of(n), what.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let first = disks.first().copied().unwrap_or_default();
+    let here = t.path();
+    let why = if by_map {
+        ""
+    } else {
+        " (with no --map, it is the disk with the dump's identity: the source's own)"
+    };
+    p.text = format!(
+        "{src} -> {here}: this session's records put {src} on {named}, not on {here}, which isn't blank and has no record that load wrote it{why}; give --map {src}={first} to go on with the restore there, or, to restore onto {here} instead, give --erase {here} (the partition stage then wipes it)"
+    );
+    p.with(
+        "recorded_on",
+        disks.iter().map(|n| (*n).to_string()).collect::<Vec<_>>(),
+    )
+}
+
+/// The attached disks, other than this run's targets (M) and the
+/// bystanders, that carry LAYOUT's disk D's own identifiers (its table's
+/// identifier, or only the layout's filesystem and container UUIDs, one of
+/// them D's: `TargetDisk::is_ours`, narrowed to D) and are known to be
+/// other disks than D's own (`other_disk`: their WWID or serial differs
+/// from the dump's; a second path to the same disk is not one).  The
+/// partition and format stages give a restore's disk the source's
+/// identifiers, so such a disk is an earlier restore's from this dump.
+/// Text mode's erase gate keeps refusing a run that wipes nothing, with no
+/// --map for D, on D's own disk with no record when one is found: a resume
+/// after a reboot (which clears the records `recorded_elsewhere` reads) of
+/// a restore onto that disk would otherwise go on over the old system in
+/// place (audit resume-no-map-in-place, the cross-reboot half of mut-1's
+/// residual 1).  An in-place resume on the own disks with no such disk
+/// attached finds none, and goes on as before.
+pub fn carried_elsewhere(
+    layout: &Layout,
+    d: &Disk,
+    opts: &Options,
+    system: &System,
+    m: &Mapping,
+) -> Vec<String> {
+    let ours = layout_uuids(layout);
+    let mut own: Vec<String> = Vec::new();
+    for c in std::iter::once(&d.content).chain(d.parts.iter().map(|p| &p.content)) {
+        if let Some(u) = c.get("uuid").and_then(crate::json::Value::as_str) {
+            own.push(u.to_ascii_lowercase());
+        }
+    }
+    let want = d
+        .table
+        .as_ref()
+        .and_then(|t| t.id.as_ref())
+        .filter(|id| id.as_str() != "0x00000000");
+    system
+        .disks
+        .iter()
+        .filter(|c| !m.pairs.iter().any(|(_, t)| *t == c.b.name))
+        .filter(|c| opts.bystander(&c.b.name).is_none())
+        .filter(|c| other_disk(d, &c.b))
+        .filter(|c| {
+            let table = match (&c.table, want) {
+                (Some(t), Some(id)) => table_id(t).eq_ignore_ascii_case(id),
+                _ => false,
+            };
+            table || (c.is_ours(d, &ours) && c.uuids.iter().any(|u| own.contains(u)))
+        })
+        .map(|c| c.b.name.clone())
+        .collect()
+}
+
+/// The erase gate's refusal P (`erase_required`) of SRC's target T, the
+/// source's own disk (no --map named SRC), reworded for when other attached
+/// disks carry SRC's identifiers (`carried_elsewhere`, OTHERS): an earlier
+/// restore's disks, which a resume after a reboot may mean.  Its fields
+/// stay, with `carried_on` (those disks) added.
+pub fn carried_problem(
+    mut p: Problem,
+    src: &str,
+    t: &TargetDisk,
+    others: &[String],
+    system: &System,
+) -> Problem {
+    let path_of = |n: &str| system.disk(n).map_or_else(|| format!("/dev/{n}"), TargetDisk::describe);
+    let named = others
+        .iter()
+        .map(|n| path_of(n))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let first = others.first().map(String::as_str).unwrap_or_default();
+    let here = t.path();
+    let tn = &t.b.name;
+    let (carry, that) = if others.len() > 1 {
+        ("carry", "those disks")
+    } else {
+        ("carries", "that disk")
+    };
+    p.text = format!(
+        "{src} -> {here}: with no --map, {src} goes to the disk with the dump's identity, the source's own, which isn't blank and has no record that load wrote it (a reboot clears the records); but {named} {carry} {src}'s identifiers too (an earlier restore's from this dump), so this run may be the resume of a restore onto {that}, and would go on over the old system in place; give --map {src}={first} to go on with the restore there, or --map {src}={tn} if the restore is meant for the source's own disk in place (or --erase {here} to wipe it and restore it anew)"
+    );
+    p.with("carried_on", others.to_vec())
 }
 
 /// Why a target with no record of this session can't be opened and taken
@@ -1868,7 +2526,119 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
     out
 }
 
-fn check_target(src: &Disk, t: &TargetDisk, opts: &Options, ours: &[String], m: &mut Mapping) {
+/// Whether T counts as an earlier stage's of this layout by load's own
+/// records on FAM (None: Linux), not by the layout's identifiers: on Haiku
+/// only, where a table carries none (its MBRs' disk signature is 0, which
+/// `TargetDisk::is_ours` takes for no identity), so after the restart
+/// Haiku needs between partition and format (RT14) Go on's stages were
+/// refused as "not blank" without --erase.  Haiku's scan gives a disk no
+/// serial or WWID, so a partition record names T by its node and size
+/// alone, and the source's own disk (or a clone of it) carries exactly
+/// the layout's table: a restart that brought another disk of that size
+/// up under T's node would make it pass for T.  So the record must say
+/// load wrote D's table on T, T must carry that table (`partition_done`),
+/// and T must still be the disk the partition stage left: the latest
+/// partition stage's restart mark (`status::restart_marker`, this layout's,
+/// D on T) gives what its partitions began with at the stage's end, and
+/// they begin with that now (`partition_heads`).  Once a format stage of
+/// this layout onto T has begun (`status::format_began_marker`) what's
+/// there is format's, and T is still that disk while format.began names
+/// the boot BOOT by its identity (`crate::sys::boot_id`: no restart since,
+/// so T's node can't name another disk; an older format.began, which named
+/// its boot by the clock, never does), or while T begins with what
+/// format.began says format made at its end.  After a restart that came
+/// once format began, past format's end heads (a stop or failure part way,
+/// or a later stage's writes) nothing on T tells it from another disk with
+/// the layout's table: not ours, so refused without --erase as before.
+/// Haiku's `RUN_DIR` is on the boot volume, so these last across boots; a
+/// partition stage that runs writes the restart mark and the records anew
+/// and removes format.began, so only the latest partition stage's speak.
+/// Elsewhere false: refusals there are as before.
+fn recorded_ours(
+    fam: Option<crate::other::Family>,
+    boot: Option<&crate::sys::BootId>,
+    layout: &Layout,
+    d: &Disk,
+    t: &TargetDisk,
+    sys: &Sys,
+) -> bool {
+    use super::status::{format_began_this_boot, format_made_heads, recorded_heads};
+    if fam != Some(crate::other::Family::Haiku)
+        || d.table.is_none()
+        || !partition_done(d, t)
+        || !load_wrote(layout, d, t, sys)
+    {
+        return false;
+    }
+    let (src, tgt) = (d.name.as_str(), t.b.name.as_str());
+    if format_began_this_boot(layout, src, tgt, sys, boot) {
+        return true;
+    }
+    let want: Vec<String> = [
+        recorded_heads(layout, src, tgt, sys),
+        format_made_heads(layout, src, tgt, sys),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if want.is_empty() {
+        return false;
+    }
+    sys.read(&table_record(tgt))
+        .and_then(|r| partition_heads(&r, tgt, d.sector_size, sys))
+        .is_some_and(|h| want.contains(&h))
+}
+
+/// How much of each partition `partition_heads` reads: a BFS's superblock
+/// and the first of its log and bitmap, a FAT's boot sector and tables.
+const HEAD_BYTES: u64 = 64 << 10;
+
+/// What target TGT's partitions begin with (Haiku, RT14): the SHA-256 of
+/// the first `HEAD_BYTES` of each partition its partition record RECORD
+/// names (`partition N START SECTORS`, in sectors of SS bytes), read from
+/// its raw node (`haiku::dir_of`), each after its number.  Haiku's
+/// partition stage writes the table and nothing in the partitions, so
+/// until format runs these are what they were at the stage's end; another
+/// disk of the size under TGT's node gives other bytes unless it is a
+/// copy of this one.  None when it can't be read whole.
+pub(crate) fn partition_heads(record: &str, tgt: &str, ss: u64, sys: &Sys) -> Option<String> {
+    use crate::bytes::ByteSource;
+    let dev = sys.open_dev(&format!("{}/raw", crate::other::haiku::dir_of(tgt)))?;
+    let ss = ss.max(1);
+    let mut all = Vec::new();
+    for l in record.lines() {
+        let mut w = l.split_whitespace();
+        let (Some("partition"), Some(n), Some(start), Some(sectors)) =
+            (w.next(), w.next(), w.next(), w.next())
+        else {
+            continue;
+        };
+        let (start, sectors): (u64, u64) = (start.parse().ok()?, sectors.parse().ok()?);
+        let from = start.checked_mul(ss)?;
+        let len = sectors.checked_mul(ss)?.min(HEAD_BYTES);
+        let b = dev.read_exact_at(from, usize::try_from(len).ok()?)?;
+        all.extend(format!("partition {n}\n").bytes());
+        all.extend(b);
+    }
+    Some(crate::bytes::sha256_hex(&all))
+}
+
+/// OWN: load's own is on T (`loads_own`), from an earlier stage of this
+/// layout: a mount under --target, or one of the layout's pools imported
+/// there.  Neither need be in `in_use` (load's own mounts aren't, and a
+/// pool takes no holders), and wipefs can't have the disk while it's there.
+/// RECORDED: T is this layout's by this session's record (`recorded_ours`).
+#[allow(clippy::too_many_arguments)]
+fn check_target(
+    src: &Disk,
+    t: &TargetDisk,
+    opts: &Options,
+    ours: &[String],
+    own: bool,
+    recorded: bool,
+    m: &mut Mapping,
+    sys: &Sys,
+) {
     let who = format!("{} -> {}", src.name, t.path());
     // A problem about this pair: its source disk and target node.
     let about = |code: ProblemCode, text: String| {
@@ -1927,11 +2697,14 @@ fn check_target(src: &Disk, t: &TargetDisk, opts: &Options, ours: &[String], m: 
     }
     // Busy or written on by an earlier stage of this same layout is fine:
     // that's what status and the later stages expect to find.
-    let is_ours = t.is_ours(src, ours);
-    let erase = is_erased(opts, t);
-    if !t.in_use.is_empty() && is_ours && erase {
+    let is_ours = t.is_ours(src, ours) || recorded;
+    let erase = is_erased(opts, t, sys);
+    if (!t.in_use.is_empty() || own) && is_ours && erase {
         // An earlier stage's, or the old system's on the source's own disk:
-        // release_holders says which.
+        // release_holders says which.  Load's own pool, imported after a
+        // stop in assemble, holds nothing in sysfs: without OWN the plan
+        // passed and wipefs failed, "busy" (audit exec-3's reguid stop,
+        // open-findings-A 2).
         m.ours_busy.push(t.b.name.clone());
     }
     if !t.in_use.is_empty() && !is_ours {
@@ -2086,6 +2859,7 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             })
             .collect();
         fit = fit::fit_each(&src.v, &targets);
+        mapping.fitted_vgs = fit.vgs(&src.v);
         mapping.problems.extend(fit.problems.iter().cloned());
         mapping.notes.extend(fit.notes.iter().cloned());
         for d in &fit.new_end {
@@ -2113,12 +2887,72 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     }
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
+    mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,
         mapping,
         layout: out,
         fit,
     }
+}
+
+/// `Mapping::windows_found`: the layout's NTFS and exFAT partitions (and
+/// table-less disks) whose target node holds the same filesystem type now,
+/// when this run's partition stage doesn't run (it zeroes every partition's
+/// start).  The source's own disks in place, an `--only mount` or a
+/// `--through` resume over them: the mount stage mounts what is there, as it
+/// always did, rather than leave it out.  On a target the partition stage
+/// writes, or one with nothing there (a blank target, the format stage's
+/// empty partition), none.
+fn windows_found(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    m: &Mapping,
+) -> Vec<String> {
+    let windows = |name: &str| {
+        layout
+            .content(name)
+            .and_then(|c| c.get("type"))
+            .and_then(crate::json::Value::as_str)
+            .filter(|t| matches!(*t, "ntfs" | "exfat"))
+            .map(str::to_string)
+    };
+    let any = m.pairs.iter().any(|(s, _)| {
+        layout.disk(s).is_some_and(|d| {
+            windows(&d.name).is_some() || d.parts.iter().any(|p| windows(&p.name).is_some())
+        })
+    });
+    if !any || partition_runs(layout, opts, system, sys, m) {
+        return Vec::new();
+    }
+    let fam = crate::other::Family::of_layout(&layout.v);
+    let illumos = fam == Some(crate::other::Family::Illumos);
+    let mut out = Vec::new();
+    for (src, tgt) in &m.pairs {
+        let Some(d) = layout.disk(src) else { continue };
+        let mut nodes = Vec::new();
+        if d.table.is_none() {
+            let node = if illumos {
+                format!("/dev/dsk/{tgt}")
+            } else {
+                format!("/dev/{tgt}")
+            };
+            nodes.push((d.name.clone(), node));
+        }
+        for p in &d.parts {
+            let node = super::commands::part_node(layout, d, tgt, p.number);
+            nodes.push((p.name.clone(), node));
+        }
+        for (name, node) in nodes {
+            let Some(want) = windows(&name) else { continue };
+            if super::status::kind_at(sys, fam, &node).as_deref() == Some(want.as_str()) {
+                out.push(name);
+            }
+        }
+    }
+    out
 }
 
 /// --pools' refusals: a --map of a disk of a pool it leaves untouched, and
@@ -2248,7 +3082,7 @@ fn fitted_already(
             continue;
         };
         // --erase wipes the table, which is what the message below asks for.
-        if is_erased(opts, t) {
+        if is_erased(opts, t, sys) {
             continue;
         }
         let (Some(want), Some(have)) = (
@@ -2726,6 +3560,74 @@ mod tests {
         assert!(p[0].text.contains("/dev/vdc (8 GiB"), "{}", p[0].text);
     }
 
+    /// The two shapes Batch 4's concern 1 found past `tree_not_targets`
+    /// (audit exec-2-only, A25's gaps), and their neighbours.  vdc is the
+    /// target, vdb an earlier restore's disk: (a) vdb's ZFS root (rpool on
+    /// vdb2) mounted at --target, over vdc's or alone; (b) vdb's /var over
+    /// vdc's root, where vdc's tree has /var/lib/data but no /var.
+    #[test]
+    fn another_disks_tree_a_zfs_one_or_one_over_a_place() {
+        let tr = tree();
+        tr.partition("vdb", "vdb1", "253:17", 1, 2048, 65536, &[])
+            .partition("vdb", "vdb2", "253:18", 2, 67584, 65536, &[])
+            .partition("vdc", "vdc1", "253:33", 1, 2048, 65536, &[])
+            .partition("vdc", "vdc2", "253:34", 2, 67584, 65536, &[])
+            .partition("vdc", "vdc3", "253:35", 3, 133_120, 65536, &[]);
+        let sy = sys(&tr);
+        let o = opts(&["--map", "vda=vdc"]);
+        let t = "/mnt/bko-target";
+        let data = format!("{t}/var/lib/data");
+        let places = [t.to_string(), format!("{t}/boot"), data.clone()];
+        let on = |mounts: &str, pool_on: &str| {
+            let mut system = scan(&sy, &o, &[]);
+            system.mounts = mounts::parse_mountinfo(mounts);
+            system.pools = vec![ImportedPool {
+                name: "rpool".into(),
+                altroot: t.into(),
+                devices: vec![pool_on.into()],
+            }];
+            foreign_tree(&sy, &system, &["vdc".to_string()], t, &places)
+        };
+        let root = "22 1 8:3 / / rw - ext4 /dev/sda3 rw\n30 22 0:30 / /mnt rw - tmpfs tmpfs rw\n";
+        let vdc = format!("40 30 253:34 / {t} rw - ext4 /dev/vdc2 rw\n41 40 253:33 / {t}/boot rw - ext4 /dev/vdc1 rw\n");
+        let vdc_data = format!("42 40 253:35 / {data} rw - ext4 /dev/vdc3 rw\n");
+        let zfs = |under: u32| {
+            format!("50 {under} 0:50 / {t} rw - zfs rpool/ROOT/debian rw\n51 50 0:51 / {t}/var rw - zfs rpool/var rw\n")
+        };
+        let var = |under: u32| format!("60 {under} 253:17 / {t}/var rw - ext4 /dev/vdb1 rw\n");
+        let named = |f: Vec<(String, String)>| -> Vec<String> {
+            f.into_iter().map(|(p, d)| format!("{p}={d}")).collect()
+        };
+        let all = |d: &str| -> Vec<String> { places.iter().map(|p| format!("{p}={d}")).collect() };
+        // (a) vdb's pool at --target, over vdc's tree or alone: every place
+        // is in vdb's datasets.
+        assert_eq!(named(on(&format!("{root}{vdc}{}", zfs(40)), "vdb2")), all("vdb"), "zfs over");
+        assert_eq!(named(on(&format!("{root}{}", zfs(30)), "vdb2")), all("vdb"), "zfs alone");
+        // Its neighbours: the targets' own pool (a ZFS layout, a resume or
+        // loader repair), and a pool nothing here holds.
+        assert!(on(&format!("{root}{}", zfs(30)), "vdc2").is_empty(), "own zfs");
+        assert!(on(&format!("{root}{}", zfs(30)), "sdz9").is_empty(), "unknown zfs");
+        // (b) vdb's /var over vdc's root, vdc's /var/lib/data hidden by it
+        // or never mounted: that place is vdb's.
+        let want = vec![format!("{data}=vdb")];
+        assert_eq!(named(on(&format!("{root}{vdc}{vdc_data}{}", var(40)), "-")), want, "covered");
+        assert_eq!(named(on(&format!("{root}{vdc}{}", var(40)), "-")), want, "nothing at it");
+        // vdc's own /var/lib/data mounted on vdb's /var reads as vdc's.
+        let own_on_top = format!("{root}{vdc}{}43 60 253:35 / {data} rw - ext4 /dev/vdc3 rw\n", var(40));
+        assert!(on(&own_on_top, "-").is_empty(), "own on top");
+        // Neighbours: vdc's own tree, the same mounted twice (a stacked
+        // rerun), nothing mounted (a resume after a reboot), and the rescue
+        // system's own disks above --target (sda's /) counted for nothing.
+        assert!(on(&format!("{root}{vdc}{vdc_data}"), "-").is_empty(), "own");
+        let twice = format!("{root}{vdc}{vdc_data}70 40 253:34 / {t} rw - ext4 /dev/vdc2 rw\n71 70 253:33 / {t}/boot rw - ext4 /dev/vdc1 rw\n");
+        assert!(on(&twice, "-").is_empty(), "stacked");
+        assert!(on(root, "-").is_empty(), "nothing mounted");
+        assert!(on("22 1 253:18 / / rw - ext4 /dev/vdb2 rw\n", "-").is_empty(), "rescuer on vdb");
+        // The shapes Batch 4 refused already still are.
+        let vdb = format!("50 40 253:18 / {t} rw - ext4 /dev/vdb2 rw\n");
+        assert_eq!(named(on(&format!("{root}{vdc}{vdb}"), "-")), all("vdb"), "ext4 over");
+    }
+
     /// N2 (stick-stacks.md): a ZFS volume the layout makes, and what it
     /// holds (Ubuntu's LUKS keystore on rpool/keystore), are there already
     /// when a later run of load (the boot stage after `--through restore`)
@@ -2806,6 +3708,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let system = |duid0: &str, duid2: &str| System {
             disks: vec![disk("sd0", duid0), disk("sd1", "1111111111111111"), disk("sd2", duid2)],
@@ -2913,6 +3816,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let (old, new) = (
             with("OLD-1", None),
@@ -3017,6 +3921,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let (sda, sdaa) = (disk("sda", "sda2"), disk("sdaa", "sdaa1"));
         let dm = |n: &str, dm: &str, slaves: &[&str]| BlockDev {
@@ -3109,6 +4014,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         let system = System {
             disks: vec![disk("c3t0d0"), disk("c3t0d01")],
@@ -3250,6 +4156,367 @@ mod tests {
         assert!(p(&["--map", "vdz=vdb"]).contains("no disk vdz"));
         assert!(p(&["--map", "vda=vdq"]).contains("no whole disk vdq"));
         assert!(p(&["--map", "vda=vdb", "--erase", "vdc"]).contains("isn't a target"));
+    }
+
+    /// RT14: a scan that fills in no device numbers (the BSDs', illumos')
+    /// leaves them empty on the mounts and the disks alike, and two empty
+    /// ones are no match: the disk the repository's mount is on is still
+    /// known by its name, and no other disk holds it.
+    #[test]
+    fn an_empty_device_number_holds_nothing() {
+        let t = tree();
+        let s = sys(&t);
+        let o = opts(&[]);
+        let mut sy = scan(&s, &o, &[]);
+        for d in &mut sy.disks {
+            d.b.devno.clear();
+            d.parts.iter_mut().for_each(|p| p.devno.clear());
+        }
+        sy.devs.clear();
+        let at = |source: &str| Mount {
+            source: source.into(),
+            target: "/mnt/share".into(),
+            ..Default::default()
+        };
+        let held = |m: &Mount| -> Vec<String> {
+            sy.disks
+                .iter()
+                .filter(|d| holds(&s, &sy, d, m))
+                .map(|d| d.b.name.clone())
+                .collect()
+        };
+        assert!(held(&at("/dev/da1p1")).is_empty());
+        assert_eq!(held(&at("/dev/sda3")), ["sda"]);
+        // Linux's own, with its numbers, as before.
+        let linux = scan(&s, &o, &[]);
+        let m = Mount {
+            devno: "253:16".into(),
+            ..at("/dev/mapper/x")
+        };
+        assert!(linux.disks.iter().any(|d| d.b.name == "vdb" && holds(&s, &linux, d, &m)));
+        assert!(!linux.disks.iter().any(|d| d.b.name != "vdb" && holds(&s, &linux, d, &m)));
+    }
+
+    /// RT14 (haiku6, rt15b/rt16a): Haiku's mounts name a partition by its
+    /// /dev/disk node, /dev/disk/scsi/2/3/0/0, which isn't a link, so its
+    /// last component ("0") named no disk and the disk holding the
+    /// repository was offered as a target.  On Haiku every node form names
+    /// the scan's disk or partition; on Linux the same paths are read as
+    /// ever (canonicalized), and its by-id links still resolve.
+    #[test]
+    fn haiku_device_paths_name_the_scans_disks() {
+        use crate::other::Family::Haiku;
+        let t = tree();
+        let s = sys(&t);
+        let haiku = |p: &str| resolve_name_on(Some(Haiku), &s, p);
+        for (path, name) in [
+            ("/dev/disk/scsi/2/3/0/0", "scsi_2_3_0_0"),
+            ("/dev/disk/scsi/2/3/0/1", "scsi_2_3_0_1"),
+            ("/dev/disk/scsi/2/3/0/raw", "scsi_2_3_0"),
+            ("/dev/disk/scsi/2/3/0", "scsi_2_3_0"),
+            ("/dev/disk/scsi/2/3/0/0_1", "scsi_2_3_0_0_1"),
+            ("/dev/disk/ata/0/master/raw", "ata_0_master"),
+            ("/dev/disk/ata/0/master/2", "ata_0_master_2"),
+            ("/dev/disk/usb/0/0/raw", "usb_0_0"),
+            ("/dev/disk/usb/0/0/0", "usb_0_0_0"),
+            ("/dev/disk/nvme/0/n1/raw", "nvme_0_n1"),
+            ("/dev/disk/nvme/0/n1/0", "nvme_0_n1_0"),
+            ("/dev/disk/virtual/virtio_block/0/raw", "virtual_virtio_block_0"),
+            ("/dev/disk/virtual/virtio_block/0/0", "virtual_virtio_block_0_0"),
+            ("/dev/disk/mmc/0/0/raw", "mmc_0_0"),
+        ] {
+            assert_eq!(haiku(path), name, "{path}");
+        }
+        // Each partition's name is the scan's (`part_name`), and each
+        // disk's directory and raw node the scan's disk (`name_of`).
+        assert_eq!(haiku(&crate::other::haiku::part_path("scsi_2_3_0", 1)), crate::other::haiku::part_name("scsi_2_3_0", 1));
+        assert_eq!(haiku(&crate::other::haiku::part_path("virtual_virtio_block_1", 2)), crate::other::haiku::part_name("virtual_virtio_block_1", 2));
+        assert_eq!(haiku(&format!("{}/raw", crate::other::haiku::dir_of("ata_0_master"))), "ata_0_master");
+        // What isn't a /dev/disk node goes as before.
+        assert_eq!(haiku("scsi_2_3_0_0"), "scsi_2_3_0_0");
+        assert_eq!(haiku("/dev/dsk/c1t0d0s0"), "c1t0d0s0");
+        for odd in ["/dev/disk/", "/dev/disk/raw", "/dev/disk/scsi//0/raw", "/dev/disk/../sda"] {
+            assert_eq!(crate::other::haiku::dev_name(odd), None, "{odd}");
+        }
+        // Linux, the same tree: a by-id link to its disk, and Haiku's form
+        // read as Linux always read it (its last component), unchanged.
+        assert_eq!(resolve_name_on(None, &s, "/dev/disk/by-id/virtio-tgt"), "vdb");
+        assert_eq!(resolve_name_on(None, &s, "/dev/disk/scsi/2/3/0/0"), "disk/scsi/2/3/0/0");
+        assert_eq!(resolve_name_on(None, &s, "/dev/disk/by-id/virtio-tgt"), resolve_name(&s, "/dev/disk/by-id/virtio-tgt"));
+    }
+
+    /// RT14 (haiku6, rt17c): Haiku's MBRs carry no disk signature (0), so
+    /// a target can't be told the layout's by its table (`is_ours`), and
+    /// after the restart between partition and format Go on's plan said
+    /// "the target isn't blank (a partition table); give --erase".  On
+    /// Haiku load's partition record makes it ours while it carries the
+    /// table the record names and is still the disk the partition stage
+    /// left: its partitions begin as the restart mark says (another disk
+    /// of the size under the name, the source's own with its data, isn't
+    /// ours: the review of 602cbef6).  Once a format stage onto it has
+    /// begun, it is ours in that boot, or after a restart while it begins
+    /// with what format made by its end; not after a restart otherwise (the
+    /// review of e83e39e6).  With no record, no restart mark or another
+    /// layout's, on another system, or with another table on it, it is
+    /// refused as before.
+    #[test]
+    fn haiku_a_table_this_session_wrote_is_ours_by_its_record() {
+        use crate::load::codes::ProblemCode as C;
+        use crate::other::Family::Haiku;
+        let t = tree();
+        let text = sample::bios_mbr().replacen(r#""disk_signature": "1f2e3d4c""#, r#""disk_signature": "00000000""#, 1);
+        assert!(text.contains(r#""disk_signature": "00000000""#));
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let d = l.disk("vda").unwrap();
+        // The table the partition stage writes, as the kernel shows it.
+        let write = |shift: u64| {
+            let mut mbr = vec![0u8; 512];
+            for (slot, p) in d.parts.iter().enumerate() {
+                let (start, n) = ((p.start_lba + shift) as u32, p.sectors as u32);
+                parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+            }
+            mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+            t.file("/dev/vdb", &mbr);
+            // (Haiku's raw node, the disk's size, for the heads.)
+            t.file("/dev/disk/vdb/raw", &mbr);
+            std::fs::OpenOptions::new().write(true).open(t.p("/dev/disk/vdb/raw")).unwrap().set_len(d.size_bytes).unwrap();
+            for p in &d.parts {
+                let b = format!("/sys/block/vdb/vdb{}", p.number);
+                t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                    .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                    .file(&format!("{b}/start"), format!("{}\n", p.start_lba + shift))
+                    .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                    .dir(&format!("{b}/holders"))
+                    .file(&format!("/dev/vdb{}", p.number), "");
+            }
+        };
+        write(0);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let o = opts(&["--map", "vda=vdb"]);
+        let sy = scan(&s, &o, &[]);
+        let tg = sy.disk("vdb").unwrap();
+        let ours = layout_uuids(&l);
+        assert!(partition_done(d, tg), "{:?} {:?}", tg.table, tg.parts);
+        assert!(!tg.is_ours(d, &ours), "a signature of 0 is no identity");
+        let codes = |recorded: bool| {
+            let mut m = Mapping::default();
+            check_target(d, tg, &o, &ours, false, recorded, &mut m, &s);
+            m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
+        };
+        assert!(codes(false).contains(&C::NotBlank));
+        assert!(!codes(true).contains(&C::NotBlank), "{:?}", codes(true));
+        let id = |c: &str| crate::sys::BootId::parse(&c.repeat(32)).unwrap();
+        let (boot, after) = (id("a"), id("b"));
+        let later = Some(&after);
+        let ours_at = |b: Option<&crate::sys::BootId>| recorded_ours(Some(Haiku), b, &l, d, tg, &s);
+        // No record yet: not ours, on Haiku too.
+        assert!(!ours_at(later));
+        // The record the partition stage writes: not enough alone.
+        let m = map(&l, &o, &sy, &s);
+        let (path, rec) = m.records.iter().find(|(p, _)| p.ends_with("/vdb")).unwrap();
+        t.file(path, rec.as_str());
+        assert!(!ours_at(later), "no restart mark");
+        // The restart mark the stage ends with: what the partitions began
+        // with then, as now.
+        let heads = partition_heads(rec, "vdb", d.sector_size, &s).unwrap();
+        let mark = |l: &Layout, b: &crate::sys::BootId, h: &str| {
+            let hs: Vec<(String, String)> = (!h.is_empty()).then(|| ("vdb".to_string(), h.to_string())).into_iter().collect();
+            crate::load::status::restart_mark_text(l, &m, b, None, &hs)
+        };
+        let began = crate::load::status::format_began_marker();
+        t.file(&crate::load::status::restart_marker(), mark(&l, &boot, &heads));
+        assert!(ours_at(later));
+        // A format stage that began after the restart and wrote nothing
+        // yet (a failure at its first step), then another restart: the
+        // partitions begin as the partition stage left them, ours.
+        t.file(&began, mark(&l, &boot, ""));
+        assert!(ours_at(later));
+        std::fs::remove_file(t.p(&began)).unwrap();
+        // Another disk of the size under vdb, with the same table and
+        // something in a partition (the source's own, its data): not ours.
+        let p1 = d.parts[0].start_lba * d.sector_size;
+        let raw = t.p("/dev/disk/vdb/raw");
+        let patch = |b: &[u8]| {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&raw).unwrap();
+            f.seek(SeekFrom::Start(p1 + 1024)).unwrap();
+            f.write_all(b).unwrap();
+        };
+        patch(b"BFS1 the old system's");
+        let old = partition_heads(rec, "vdb", d.sector_size, &s).unwrap();
+        assert_ne!(old, heads);
+        assert!(!ours_at(later));
+        // Once a format stage onto it began, what's there is format's: ours
+        // in the boot format began in (T's node can't have moved since)...
+        t.file(&began, mark(&l, &boot, ""));
+        assert!(ours_at(Some(&boot)));
+        // ...but not after a restart (another boot), nor where the boot is
+        // unknown: the format.began of a format that didn't end says
+        // nothing of the disk now under vdb (review of e83e39e6, high).
+        assert!(!ours_at(later));
+        assert!(!ours_at(None));
+        // An older bko-holt's format.began, its boot by the clock (`boot
+        // SECS`): it names no boot, so not ours in any (a clock set back
+        // to the same time each boot made a restart look like none).
+        let old_began = mark(&l, &boot, "").replace(&format!("boot_id {}", boot.as_str()), "boot 1800000000");
+        assert!(old_began.contains("\nboot 1800000000\n"), "{old_began}");
+        t.file(&began, old_began.as_str());
+        assert!(!ours_at(Some(&boot)));
+        assert!(!ours_at(later));
+        t.file(&began, mark(&l, &boot, ""));
+        // Another layout's format.began: not ours in that boot either.
+        let other = {
+            assert!(text.contains(r#""hostname": "deb13""#));
+            Layout::from_json(crate::json::parse(&text.replacen(r#""hostname": "deb13""#, r#""hostname": "other""#, 1)).unwrap()).unwrap()
+        };
+        t.file(&began, mark(&other, &boot, ""));
+        assert!(!ours_at(Some(&boot)));
+        // A format that ended: what it made on vdb (here the patched bytes)
+        // ties it to the disk after a restart, while vdb begins with that.
+        t.file(&began, mark(&l, &boot, &old));
+        assert!(ours_at(later));
+        patch(b"BFS1 another system's");
+        assert!(!ours_at(later), "not what format made, nor what partition left");
+        assert!(ours_at(Some(&boot)));
+        t.file(&began, mark(&other, &boot, &old));
+        patch(b"BFS1 the old system's");
+        assert!(!ours_at(later), "another layout's heads");
+        std::fs::remove_file(t.p(&began)).unwrap();
+        patch(&[0u8; 21]);
+        assert!(ours_at(later));
+        // The restart mark another layout's (an earlier restore's): not ours.
+        t.file(&crate::load::status::restart_marker(), mark(&other, &boot, &heads));
+        assert!(!ours_at(later));
+        t.file(&crate::load::status::restart_marker(), mark(&l, &boot, &heads));
+        assert!(ours_at(later));
+        // Linux and the BSDs: refusals as before.
+        assert!(!recorded_ours(None, later, &l, d, tg, &s));
+        assert!(!recorded_ours(Some(crate::other::Family::FreeBsd), later, &l, d, tg, &s));
+        // Another table on it (the partitions moved): the record isn't it.
+        write(2048);
+        let sy = scan(&s, &o, &[]);
+        let tg = sy.disk("vdb").unwrap();
+        assert!(!partition_done(d, tg));
+        assert!(!recorded_ours(Some(Haiku), later, &l, d, tg, &s));
+    }
+
+    /// The disk holding the repository on Haiku (RT14, haiku6): its
+    /// partition mounted at /tmp/bko-repo, as df names it, is refused as
+    /// `backup_drive`; the blank target beside it isn't, and nor is the
+    /// disk under the stick's /boot as the backup's.  Read as Linux reads
+    /// paths (the bug), nothing names it: Linux's refusals are as before.
+    #[test]
+    fn haiku_the_disk_holding_the_repository_is_refused() {
+        use crate::load::codes::RefusalCode as R;
+        use crate::other::Family::Haiku;
+        let t = tree();
+        let s = sys(&t);
+        let disk = |name: &str, parts: &[&str]| TargetDisk {
+            b: BlockDev {
+                name: name.into(),
+                size_bytes: 17_179_869_184,
+                logical_block_size: 512,
+                physical_block_size: 512,
+                ..BlockDev::default()
+            },
+            parts: parts
+                .iter()
+                .map(|p| BlockDev {
+                    name: (*p).into(),
+                    kind: Kind::Partition,
+                    parent: Some(name.into()),
+                    ..BlockDev::default()
+                })
+                .collect(),
+            table: None,
+            signatures: vec![],
+            uuids: vec![],
+            in_use: vec![],
+            hard_use: vec![],
+            boot_medium: false,
+            holds_root: false,
+            mounted: vec![],
+        };
+        let mount = |source: &str, target: &str| Mount {
+            source: source.into(),
+            target: target.into(),
+            fstype: "bfs".into(),
+            ..Default::default()
+        };
+        let with_repo = |dev: &str| System {
+            disks: vec![disk("scsi_2_1_0", &[]), disk("scsi_2_3_0", &["scsi_2_3_0_0"]), disk("virtual_virtio_block_0", &["virtual_virtio_block_0_0"])],
+            mounts: vec![mount("/dev/disk/scsi/2/0/0/0", "/boot"), mount(dev, "/tmp/bko-repo")],
+            pools: vec![],
+            pvs: vec![],
+            devs: vec![],
+            swaps: vec![],
+        };
+        let system = with_repo("/dev/disk/scsi/2/3/0/0");
+        let l = layout();
+        let o = opts(&["--repo", "/tmp/bko-repo/home/repo"]);
+        let code = |fam: Option<crate::other::Family>, sy: &System, name: &str| {
+            refusal_on(fam, &l, &o, sy, &s, sy.disk(name).unwrap()).map(|(c, _)| c)
+        };
+        assert_eq!(code(Some(Haiku), &system, "scsi_2_3_0"), Some(R::BackupDrive));
+        let (_, why) = refusal_on(Some(Haiku), &l, &o, &system, &s, system.disk("scsi_2_3_0").unwrap()).unwrap();
+        assert!(why.contains("holds /tmp/bko-repo, where the repository /tmp/bko-repo/home/repo is"), "{why}");
+        assert_eq!(code(Some(Haiku), &system, "scsi_2_1_0"), None);
+        // The same repository on a virtio-blk disk, and on a disk with no
+        // table (its BFS on the raw device).
+        let sy = with_repo("/dev/disk/virtual/virtio_block/0/0");
+        assert_eq!(code(Some(Haiku), &sy, "virtual_virtio_block_0"), Some(R::BackupDrive));
+        assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), None);
+        let sy = with_repo("/dev/disk/scsi/2/1/0/raw");
+        assert_eq!(code(Some(Haiku), &sy, "scsi_2_1_0"), Some(R::BackupDrive));
+        assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), None);
+        // A logical partition's node (1_0, 0_1) and one after an empty
+        // slot (2, the table's partition 4 with 2 and 3 empty): the scan
+        // names partitions by the table's numbers, which Haiku's indices
+        // needn't follow, so the disk's directory tells it (the review of
+        // 602cbef6).  Linux's reading as before.
+        for dev in ["/dev/disk/scsi/2/3/0/1_0", "/dev/disk/scsi/2/3/0/0_1", "/dev/disk/scsi/2/3/0/2"] {
+            let sy = with_repo(dev);
+            assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), Some(R::BackupDrive), "{dev}");
+            assert_eq!(code(Some(Haiku), &sy, "scsi_2_1_0"), None, "{dev}");
+            assert_eq!(code(Some(Haiku), &sy, "virtual_virtio_block_0"), None, "{dev}");
+            assert_eq!(code(None, &sy, "scsi_2_3_0"), None, "{dev}");
+        }
+        assert!(haiku_node_of("virtual_virtio_block_0", "/dev/disk/virtual/virtio_block/0/raw"));
+        assert!(haiku_node_of("virtual_virtio_block_0", "/dev/disk/virtual/virtio_block/0/3"));
+        for (disk, spec) in [
+            ("scsi_2_3", "/dev/disk/scsi/2/3/0/0"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/01/0"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/0"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/0/"),
+            ("scsi_2_3_0", "/dev/disk/scsi/2/3/0/0_"),
+            ("virtual_virtio_block_0", "/dev/disk/virtual/virtio_block/0/x"),
+        ] {
+            assert!(!haiku_node_of(disk, spec), "{disk} {spec}");
+        }
+        // A repository on the stick's /boot (where the scan says / is) is
+        // no other disk's.
+        let o2 = opts(&["--repo", "/boot/home/repo"]);
+        assert_eq!(refusal_on(Some(Haiku), &l, &o2, &system, &s, system.disk("scsi_2_3_0").unwrap()).map(|(c, _)| c), None);
+        // Linux's reading of the same paths names no disk: as before.
+        assert_eq!(code(None, &system, "scsi_2_3_0"), None);
+        // haiku6 (rt17a): /tmp is a link to /boot/system/cache/tmp, and df
+        // names the volume mounted at /tmp/bko-repo by that real path.
+        t.file("/boot/system/cache/tmp/bko-repo/home/repo/config", "")
+            .symlink("/tmp", "boot/system/cache/tmp");
+        let s = sys(&t);
+        let real = with_repo("/dev/disk/scsi/2/3/0/0");
+        let real = System {
+            mounts: vec![real.mounts[0].clone(), mount("/dev/disk/scsi/2/3/0/0", "/boot/system/cache/tmp/bko-repo")],
+            ..real
+        };
+        assert_eq!(real_path(&s, "/tmp/bko-repo/home/repo").as_deref(), Some("/boot/system/cache/tmp/bko-repo/home/repo"));
+        assert_eq!(real_path(&s, "/tmp/bko-repo/not/made").as_deref(), Some("/boot/system/cache/tmp/bko-repo/not/made"));
+        let got = refusal_on(Some(Haiku), &l, &o, &real, &s, real.disk("scsi_2_3_0").unwrap());
+        assert_eq!(got.as_ref().map(|g| g.0), Some(R::BackupDrive), "{got:?}");
+        assert!(got.unwrap().1.contains("holds /boot/system/cache/tmp/bko-repo, where the repository /tmp/bko-repo/home/repo is"));
+        assert_eq!(refusal_on(Some(Haiku), &l, &o, &real, &s, real.disk("scsi_2_1_0").unwrap()).map(|g| g.0), None);
+        // Elsewhere the path is taken as given, as before.
+        assert_eq!(refusal_on(None, &l, &o, &real, &s, real.disk("scsi_2_3_0").unwrap()).map(|g| g.0), None);
     }
 
     /// OG4 C-LOAD (4Kn): a source of 4096-byte logical sectors goes onto a
@@ -4073,6 +5340,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            mounted: vec![],
         };
         assert!(partition_done(&d, &target(["root", "da\\ta \"x"])));
         // The script's name isn't compared (the script wrote it with the table).
@@ -4499,5 +5767,605 @@ mod tests {
         );
         assert_eq!(row(&l, &through, &s, Stage::Partition).0, State::Done);
         assert!(runs(&through).is_empty() && runs(&erase).is_empty());
+    }
+
+    // Mutation audit (load's target checks): each test below passes on the
+    // code as it is and fails on one small, dangerous change to a refusal.
+
+    /// An MBR whose signature is SIG with PARTS as (slot, start, sectors).
+    fn mbr_signed(sig: u32, parts: &[(usize, u32, u32)]) -> Vec<u8> {
+        let mut s = mbr(parts);
+        s[440..444].copy_from_slice(&sig.to_le_bytes());
+        s
+    }
+
+    /// vdb2 on the blank vdb, with no filesystem signature.
+    fn with_vdb2(t: &Tree) {
+        t.partition("vdb", "vdb2", "253:18", 2, 4096, 65536, &[]);
+    }
+
+    /// vdb as `check_target` sees it, mapped from the sample's vda.
+    fn mapped_to_vdb(t: &Tree, l: &Layout, erase: bool) -> Mapping {
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let mut a = vec!["--map", "vda=vdb"];
+        if erase {
+            a.extend(["--erase", "/dev/vdb"]);
+        }
+        prepare(l, &opts(&a), &s).mapping
+    }
+
+    /// Only mounts at or under --target are load's own: a path that merely
+    /// starts with its name (/mnt/bko-target-old) is somebody else's, and
+    /// the disk under it is refused even with --erase.
+    #[test]
+    fn a_mount_beside_the_target_dir_is_not_loads_own() {
+        let t = tree();
+        with_vdb2(&t);
+        let at = |dir: &str| {
+            t.file(
+                "/proc/self/mountinfo",
+                format!("30 1 253:18 / {dir} rw - ext4 /dev/vdb2 rw\n"),
+            );
+            mapped_to_vdb(&t, &layout(), true)
+        };
+        for dir in ["/mnt/bko-target-old", "/mnt/bko-target2/boot"] {
+            let m = at(dir);
+            assert_eq!(codes(&m), [ProblemCode::InUse], "{dir}: {:?}", m.problems);
+        }
+        for dir in ["/mnt/bko-target", "/mnt/bko-target/boot"] {
+            let m = at(dir);
+            assert!(m.problems.is_empty(), "{dir}: {:?}", m.problems);
+        }
+    }
+
+    /// Swap on a partition of the target (not the whole disk, which is
+    /// what a rescue system's `swapon -a` takes) is refused even with
+    /// --erase.
+    #[test]
+    fn swap_on_a_target_partition_is_refused_even_with_erase() {
+        let t = tree();
+        with_vdb2(&t);
+        t.file(
+            "/proc/swaps",
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/vdb2 partition 32764 0 -2\n",
+        );
+        for erase in [false, true] {
+            let m = mapped_to_vdb(&t, &layout(), erase);
+            let p = m
+                .problems
+                .iter()
+                .find(|p| p.code == ProblemCode::InUse)
+                .unwrap_or_else(|| panic!("erase={erase}: {:?}", m.problems));
+            assert!(p.text.contains("vdb2 is in use as swap"), "{p}");
+        }
+    }
+
+    /// The running system's / on an LV of the source's own disk: its table
+    /// is the layout's, so nothing else (not `held`, not `not_blank`)
+    /// stops the plan.  Only seeing / through the LVM stack does.
+    #[test]
+    fn root_stacked_on_the_sources_own_disk_is_never_a_target() {
+        let t = tree();
+        old_vg0(&t);
+        t.file("/dev/vdb", own_table());
+        t.file(
+            "/proc/self/mountinfo",
+            "30 1 252:0 / / rw - ext4 /dev/mapper/vg0-root rw\n",
+        );
+        for erase in [false, true] {
+            let m = mapped_to_vdb(&t, &layout(), erase);
+            assert!(
+                m.problems
+                    .iter()
+                    .any(|p| p.code == ProblemCode::RunningRoot),
+                "erase={erase}: {:?}",
+                m.problems
+            );
+        }
+    }
+
+    /// A pool that only shares a layout pool's name (imported by the system
+    /// load runs on, not under --target) holds its disk: not load's own.
+    #[test]
+    fn a_same_named_pool_not_under_the_target_dir_holds_its_disk() {
+        let t = tree();
+        with_vdb2(&t);
+        let s = |altroot: &str| {
+            Sys::new(
+                t.root(),
+                Box::new(
+                    FakeRunner::default()
+                        .with("zpool list -H -o name,altroot", &format!("rpool\t{altroot}\n"))
+                        .with(
+                            "zpool status -P",
+                            "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\trpool       ONLINE       0     0     0\n\t  /dev/vdb2 ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                        ),
+                ),
+                true,
+            )
+        };
+        let held = |altroot: &str| {
+            let sys = s(altroot);
+            scan(&sys, &opts(&["--map", "vda=vdb"]), &["rpool".into()])
+                .disk("vdb")
+                .unwrap()
+                .in_use
+                .clone()
+        };
+        assert_eq!(held("-"), ["vdb2 is a vdev of the imported pool rpool"]);
+        assert_eq!(
+            held("/mnt/other"),
+            ["vdb2 is a vdev of the imported pool rpool"]
+        );
+        assert!(held("/mnt/bko-target").is_empty());
+    }
+
+    /// Audit exec-3's reguid stop (open-findings-A 2): assemble made the
+    /// layout's pool on vdb2, imported under --target, and stopped.  A pool
+    /// takes no holders, so the disk never counted as busy: `--only
+    /// partition --erase` planned clean, and wipefs then failed, "Device or
+    /// resource busy".  It's load's own, as a mount under --target is: with
+    /// --erase, when the partition stage runs, refused, naming `--only
+    /// close`; once close has exported it, planned clean.  Neighbours: no
+    /// --erase; the stage done (this session's record) under --through; a
+    /// pool of that name imported elsewhere, the system's, let go of.
+    #[test]
+    fn loads_own_pool_on_a_target_named_with_erase_is_ours_busy() {
+        let t = tree();
+        t.file("/dev/vdb", own_table());
+        for (n, start, size) in [
+            (1u32, 2048u64, 1_953_792u64),
+            (2, 1_955_840, 3_905_536),
+            (3, 5_861_376, 27_693_056),
+        ] {
+            t.partition(
+                "vdb",
+                &format!("vdb{n}"),
+                &format!("253:{}", 16 + n),
+                n,
+                start,
+                size,
+                &[],
+            );
+        }
+        let j = sample::bios_mbr().replace(
+            "\"zfs\": {\"pools_from_labels\": [], \"tools\": null}",
+            "\"zfs\": {\"pools_from_labels\": [], \"tools\": {\"imported_pools\": [{\"name\": \"rpool\", \"vdevs\": {}}], \"datasets\": []}}",
+        );
+        assert_ne!(j, sample::bios_mbr());
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        // rpool imported with ALTROOT, or (None) not imported.
+        let sys = |altroot: Option<&str>| {
+            let r = FakeRunner::default();
+            let r = match altroot {
+                Some(a) => r
+                    .with("zpool list -H -o name,altroot", &format!("rpool\t{a}\n"))
+                    .with(
+                        "zpool status -P",
+                        "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\trpool       ONLINE       0     0     0\n\t  /dev/vdb2 ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                    ),
+                None => r,
+            };
+            Sys::new(t.root(), Box::new(r), true)
+        };
+        let run = |s: &Sys, a: &[&str]| prepare(&l, &opts(a), s).mapping;
+        let only = ["--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "partition"];
+        let erase = ["--map", "vda=vdb", "--erase", "/dev/vdb"];
+        let through = [
+            "--map",
+            "vda=vdb",
+            "--erase",
+            "/dev/vdb",
+            "--through",
+            "mount",
+        ];
+        let refusal = "vda -> /dev/vdb: the partition stage would wipe it, but load's own is on it, from an earlier stage (mounted under /mnt/bko-target, or a pool of the layout's imported there); `--only close` first lets go of it";
+
+        // Load's own pool: refused where the partition stage runs, nothing
+        // let go of (close exports it).
+        let own = sys(Some("/mnt/bko-target"));
+        for a in [&only[..], &erase] {
+            let m = run(&own, a);
+            assert_eq!(codes(&m), [ProblemCode::OursBusy], "{a:?}: {:?}", m.problems);
+            assert!(m.problems.join("\n").contains(refusal), "{a:?}: {:?}", m.problems);
+            assert!(m.release.is_empty(), "{a:?}: {:?}", m.release);
+        }
+        // Without --erase: no ours_busy, as before.
+        let m = run(&own, &["--map", "vda=vdb", "--only", "partition"]);
+        assert!(!codes(&m).contains(&ProblemCode::OursBusy), "{:?}", m.problems);
+        assert!(m.release.is_empty(), "{:?}", m.release);
+        // The stage done in this session: --through goes on from the pool,
+        // nothing refused or let go of.
+        let (d, system) = (l.disk("vda").unwrap(), scan(&own, &opts(&erase), &[]));
+        let vdb = system.disk("vdb").unwrap();
+        t.file(&table_record("vdb"), table_record_text(&l, d, vdb, &own));
+        let m = run(&own, &through);
+        assert!(
+            m.problems.is_empty() && m.release.is_empty(),
+            "{:?} {:?}",
+            m.problems,
+            m.release
+        );
+        // --only partition still runs it, so still refused.
+        assert_eq!(codes(&run(&own, &only)), [ProblemCode::OursBusy]);
+
+        // After --only close: the pool exported, nothing in the way.
+        let none = sys(None);
+        let m = run(&none, &only);
+        assert!(
+            m.problems.is_empty() && m.release.is_empty(),
+            "{:?} {:?}",
+            m.problems,
+            m.release
+        );
+
+        // The same name imported elsewhere: the system's, exported first.
+        let other = sys(Some("-"));
+        let m = run(&other, &only);
+        assert!(m.problems.is_empty(), "{:?}", m.problems);
+        assert_eq!(
+            m.release.iter().map(|x| &x.action).collect::<Vec<_>>(),
+            vec![&super::super::release::Action::Pool("rpool".into())]
+        );
+    }
+
+    /// One of the layout's UUIDs on a disk doesn't make the disk this
+    /// layout's: with anything else there too, it isn't blank.
+    #[test]
+    fn one_of_the_layouts_uuids_beside_other_data_is_not_ours() {
+        let t = tree();
+        let s = sys(&t);
+        let l = layout();
+        let o = opts(&["--map", "vda=vdb"]);
+        let problems = |uuids: &[&str]| {
+            let mut system = scan(&s, &o, &[]);
+            let d = system.disks.iter_mut().find(|d| d.b.name == "vdb").unwrap();
+            d.uuids = uuids.iter().map(ToString::to_string).collect();
+            d.signatures = uuids
+                .iter()
+                .map(|u| format!("vdb1: ext4 UUID={u}"))
+                .collect();
+            codes(&map(&l, &o, &system, &s))
+        };
+        let ours = "0b0e2c6e-1111-4222-8333-444455556666";
+        let other = "99999999-9999-4999-8999-999999999999";
+        assert!(problems(&[ours]).is_empty());
+        assert_eq!(problems(&[ours, other]), [ProblemCode::NotBlank]);
+        assert_eq!(problems(&[other, ours]), [ProblemCode::NotBlank]);
+    }
+
+    /// An MBR signature of 0 is no identity: a disk that shares it with the
+    /// source (any FAT boot sector does) is not this layout's.
+    #[test]
+    fn a_zero_mbr_signature_does_not_make_a_disk_ours() {
+        let t = tree();
+        t.file("/dev/vdb", mbr_signed(0, &[(0, 2048, 4096)]));
+        let zero = sample::bios_mbr().replace("1f2e3d4c", "00000000");
+        let l = Layout::from_json(crate::json::parse(&zero).unwrap()).unwrap();
+        assert_eq!(
+            l.disks[0].table.as_ref().and_then(|t| t.id.as_deref()),
+            Some("0x00000000")
+        );
+        let m = mapped_to_vdb(&t, &l, false);
+        assert_eq!(codes(&m), [ProblemCode::NotBlank], "{:?}", m.problems);
+    }
+
+    /// Identity is the WWID when both sides have one, else serial and model
+    /// together: a differing WWID or model is another disk, whatever else
+    /// matches, and it is never picked by identity.
+    #[test]
+    fn identity_needs_the_wwid_or_serial_and_model() {
+        let disk = |wwid: Option<&str>, serial: &str, model: &str| {
+            let mut d = layout().disks[0].clone();
+            d.wwid = wwid.map(str::to_string);
+            d.serial = Some(serial.into());
+            d.model = Some(model.into());
+            d
+        };
+        let dev = |wwid: Option<&str>, serial: &str, model: &str| BlockDev {
+            wwid: wwid.map(str::to_string),
+            serial: Some(serial.into()),
+            model: Some(model.into()),
+            ..BlockDev::default()
+        };
+        let src = disk(Some("naa.1"), "S1", "M1");
+        assert!(same_identity(&src, &dev(Some("naa.1"), "S9", "M9")));
+        assert!(!same_identity(&src, &dev(Some("naa.2"), "S1", "M1")));
+        assert!(same_identity(&src, &dev(None, "S1", "M1")));
+        assert!(!same_identity(&src, &dev(None, "S1", "M2")));
+        assert!(!same_identity(&src, &dev(None, "S2", "M1")));
+        // One WWID on both is one disk, whatever the serials say.
+        assert!(!other_disk(&src, &dev(Some("naa.1"), "S9", "M9")));
+        assert!(other_disk(&src, &dev(Some("naa.2"), "S1", "M1")));
+    }
+
+    /// A volume group of the layout's name on an md array with one member
+    /// on the target and one off it is not the target's: the member left
+    /// attached carries it into the restored system.
+    #[test]
+    fn a_volume_group_only_partly_on_the_targets_is_refused() {
+        let t = tree();
+        let s = sys(&t);
+        let o = opts(&["--map", "vda=vdb"]);
+        let j = sample::bios_mbr().replace(
+            r#""lvm": {"volume_groups": []}"#,
+            r#""lvm": {"volume_groups": [{"name": "vg0"}]}"#,
+        );
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let dup = |disks: &[&str]| {
+            let mut system = scan(&s, &o, &[]);
+            system.pvs = vec![HostPv {
+                dev: "md0".into(),
+                uuid: "u".into(),
+                vg: "vg0".into(),
+                vg_uuid: "v".into(),
+                disks: disks.iter().map(ToString::to_string).collect(),
+            }];
+            codes(&map(&l, &o, &system, &s))
+        };
+        assert!(dup(&["vdb"]).is_empty());
+        for disks in [&["vdb", "vdc"][..], &["vdc", "vdb"], &["vdc"]] {
+            assert_eq!(dup(disks), [ProblemCode::DuplicateVg], "{disks:?}");
+        }
+    }
+
+    /// A record of another table on the same disk (another fit's, or an
+    /// earlier layout's partitions) doesn't say load wrote this one: with
+    /// --erase the partition stage runs again.
+    #[test]
+    fn a_record_of_other_partitions_is_not_this_tables() {
+        let t = tree();
+        t.file("/dev/vdb", own_table());
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = layout();
+        let o = opts(&["--map", "vda=vdb", "--erase", "/dev/vdb"]);
+        let system = scan(&s, &o, &[]);
+        let (d, vdb) = (l.disk("vda").unwrap(), system.disk("vdb").unwrap());
+        let record = table_record_text(&l, d, vdb, &s);
+        assert!(
+            record.contains("\npartition 3 5861376 27693056\n"),
+            "{record}"
+        );
+        for (text, wrote) in [
+            (record.clone(), true),
+            (record.replace("27693056", "20000000"), false),
+            (
+                record.replace("table 0x1f2e3d4c", "table 0x00000001"),
+                false,
+            ),
+            (record.replace("partition 3 5861376 27693056\n", ""), false),
+        ] {
+            t.file(&table_record("vdb"), text);
+            assert_eq!(load_wrote(&l, d, vdb, &s), wrote);
+            assert_eq!(partition_counts_done(&l, d, vdb, &o, &s), wrote);
+        }
+    }
+
+    /// --fit of one disk leaves the others at the source's size: a smaller
+    /// target for one of those is still refused.
+    #[test]
+    fn a_fit_of_one_disk_does_not_excuse_anothers_small_target() {
+        let t = tree();
+        let s = sys(&t);
+        let two = sample::bios_mbr().replacen(
+            r#""disks": ["#,
+            r#""disks": [{"name": "vdy", "kind": "disk", "size_bytes": 1048576, "logical_sector_size": 512, "partition_table": null, "partitions": [], "content": {"type": "ext4", "usage": "filesystem", "uuid": "77777777-0000-4000-8000-000000000007"}},"#,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&two).unwrap()).unwrap();
+        let o = opts(&["--map", "vda=vdc", "--map", "vdy=vdb", "--fit", "vdy=fill"]);
+        assert!(o.fitting() && o.fit_by("vda").is_none());
+        let m = map(&l, &o, &scan(&s, &o, &[]), &s);
+        assert_eq!(codes(&m), [ProblemCode::TargetTooSmall], "{:?}", m.problems);
+        assert_eq!(m.problems.0[0].str_field("disk"), Some("vda"));
+    }
+
+    /// --leave-out-disk: a target here that is the disk left out, by its
+    /// identity, its table's identifier or (alone) a filesystem of it, is
+    /// refused.
+    #[test]
+    fn a_left_out_disk_is_known_by_identity_table_or_filesystem() {
+        let t = tree();
+        t.file("/dev/vdb", own_table());
+        t.file("/sys/block/vdb/device/serial", "LEFT1\n")
+            .file("/sys/block/vdb/device/model", "M\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let kept = layout();
+        let o = opts(&["--map", "vda=vdb"]);
+        let system = scan(&s, &o, &[]);
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let uuid = "88888888-0000-4000-8000-000000000008";
+        let other = |f: &dyn Fn(&mut Disk)| {
+            let mut d = kept.disks[0].clone();
+            d.name = "vdx".into();
+            d.table = None;
+            d.parts.clear();
+            d.content = crate::json::Value::Null;
+            f(&mut d);
+            let left = crate::load::layout::LeftOut {
+                layout: kept.clone(),
+                notes: vec![],
+                problems: vec![],
+                disks: vec![d],
+            };
+            left_out_disk_problems(&o, &left, &m, &system).len()
+        };
+        assert_eq!(other(&|_| {}), 0);
+        let fs = |d: &mut Disk| {
+            d.content =
+                crate::json::parse(&format!(r#"{{"type": "ext4", "uuid": "{uuid}"}}"#)).unwrap();
+        };
+        assert_eq!(other(&fs), 0, "not on this target");
+        assert_eq!(
+            other(&|d| {
+                d.serial = Some("LEFT1".into());
+                d.model = Some("M".into());
+            }),
+            1
+        );
+        let mut with_fs = scan(&s, &o, &[]);
+        with_fs
+            .disks
+            .iter_mut()
+            .find(|d| d.b.name == "vdb")
+            .unwrap()
+            .uuids = vec![uuid.into()];
+        let mut d = kept.disks[0].clone();
+        d.name = "vdx".into();
+        d.table = None;
+        d.parts.clear();
+        fs(&mut d);
+        let left = crate::load::layout::LeftOut {
+            layout: kept.clone(),
+            notes: vec![],
+            problems: vec![],
+            disks: vec![d],
+        };
+        let p = left_out_disk_problems(&o, &left, &m, &with_fs);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0].str_field("target"), Some("vdb"));
+    }
+
+    /// --pools: a target holding a left-out pool's label anywhere on it is
+    /// refused, whatever else its partitions hold before it (a pool's data
+    /// partition usually follows an ESP).
+    #[test]
+    fn a_left_out_pool_is_found_after_other_filesystems() {
+        let t = tree();
+        let s = sys(&t);
+        let o = opts(&["--map", "vda=vdb"]);
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let only = crate::load::layout::OnlyPools {
+            layout: layout(),
+            notes: vec![],
+            problems: vec![],
+            disks: vec![],
+            guids: vec![("data".into(), "1234567890".into())],
+        };
+        for uuids in [&["1234567890"][..], &["abcd-ef01", "1234567890"]] {
+            let mut system = scan(&s, &o, &[]);
+            system
+                .disks
+                .iter_mut()
+                .find(|d| d.b.name == "vdb")
+                .unwrap()
+                .uuids = uuids.iter().map(ToString::to_string).collect();
+            let p = left_out_pool_problems(&o, &only, &m, &system);
+            assert_eq!(p.len(), 1, "{uuids:?}: {p:?}");
+            assert_eq!(p[0].code, ProblemCode::PoolLeftOut);
+        }
+    }
+
+    /// --erase of one target says nothing about another: a fitted table on a
+    /// disk not named with --erase still needs its fit again.
+    #[test]
+    fn erasing_one_target_keeps_the_fitted_check_on_the_others() {
+        let t = tree();
+        t.file(
+            "/sys/block/vdb/size",
+            format!("{}\n", 33_554_432 - 2_097_152),
+        )
+        .file(
+            "/dev/vdb",
+            mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056 - 2_097_152),
+            ]),
+        );
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let two = sample::fittable().replacen(
+            r#""disks": ["#,
+            r#""disks": [{"name": "vdy", "kind": "disk", "size_bytes": 1048576, "logical_sector_size": 512, "partition_table": null, "partitions": [], "content": {"type": "ext4", "usage": "filesystem", "uuid": "77777777-0000-4000-8000-000000000007"}},"#,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&two).unwrap()).unwrap();
+        for erase in [&[][..], &["--erase", "/dev/vdc"]] {
+            let mut a = vec!["--map", "vda=vdb", "--map", "vdy=vdc"];
+            a.extend(erase);
+            let p = prepare(&l, &opts(&a), &s).mapping.problems;
+            assert!(
+                p.iter().any(|p| p.code == ProblemCode::FittedOtherPct
+                    && p.str_field("target") == Some("vdb")),
+                "{erase:?}: {p:?}"
+            );
+        }
+    }
+
+    /// Audit mut-10: a used target named to --erase by its
+    /// /dev/disk/by-id link (as bko-rescue names every target,
+    /// holt-json.md "by_id"; --map takes it) is the disk that may be
+    /// wiped, as named by its /dev path: not "isn't blank".
+    #[test]
+    fn erase_takes_the_by_id_link_map_takes() {
+        let t = tree();
+        let mut other = mbr(&[(1, 2048, 65536)]);
+        other[440..444].copy_from_slice(&0x0bad_cafeu32.to_le_bytes());
+        t.file("/dev/vdb", other);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = layout();
+        // Used, and not by this layout.
+        let system = scan(&s, &opts(&["--map", "vda=vdb"]), &[]);
+        let vdb = system.disk("vdb").unwrap();
+        assert!(!vdb.blank() && !vdb.is_ours(l.disk("vda").unwrap(), &layout_uuids(&l)));
+        let link = "/dev/disk/by-id/virtio-tgt";
+        let map = format!("vda={link}");
+        for erase in ["/dev/vdb", link] {
+            for json in [false, true] {
+                let mut a = vec!["--map", map.as_str(), "--erase", erase];
+                if json {
+                    a.push("--json");
+                }
+                let m = prepare(&l, &opts(&a), &s).mapping;
+                assert_eq!(m.pairs, [("vda".to_string(), "vdb".to_string())]);
+                assert!(m.problems.is_empty(), "{a:?}: {:?}", m.problems);
+            }
+        }
+    }
+
+    /// Audit mut-10, the source's own disk as found: --erase by a link is
+    /// the whole disk the link resolves to, as --map's is, so the partition
+    /// stage doesn't count done there without this session's record (it
+    /// did, and `--through` then skipped partition, format and restore over
+    /// the old system).  A link to one of its partitions, or to another
+    /// disk, names nothing to erase.
+    #[test]
+    fn erase_by_a_link_is_the_disk_it_resolves_to() {
+        let t = tree();
+        t.file(
+            "/dev/vdb",
+            mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        t.partition("vdb", "vdb1", "253:17", 1, 2048, 1_953_792, &[])
+            .symlink("/dev/disk/by-id/virtio-tgt-part1", "../../vdb1")
+            .symlink("/dev/disk/by-id/virtio-other", "../../vdc");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = layout();
+        let d = l.disk("vda").unwrap();
+        let system = scan(&s, &opts(&["--map", "vda=vdb"]), &[]);
+        let vdb = system.disk("vdb").unwrap();
+        assert!(partition_done(d, vdb) && vdb.is_ours(d, &layout_uuids(&l)));
+        for (erase, named) in [
+            ("/dev/vdb", true),
+            ("vdb", true),
+            ("/dev/disk/by-id/virtio-tgt", true),
+            ("/dev/disk/by-id/virtio-tgt-part1", false),
+            ("/dev/disk/by-id/virtio-other", false),
+        ] {
+            let o = opts(&["--map", "vda=vdb", "--erase", erase]);
+            assert_eq!(is_erased(&o, vdb, &s), named, "{erase}");
+            assert_eq!(partition_counts_done(&l, d, vdb, &o, &s), !named, "{erase}");
+            assert_eq!(unrecorded(&l, d, vdb, &o, &s), named, "{erase}");
+        }
     }
 }

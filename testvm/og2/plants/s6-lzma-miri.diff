@@ -1,0 +1,16 @@
+--- a/holt/src/lzma.rs
++++ b/holt/src/lzma.rs
+@@ -286,6 +286,13 @@
+             let c = out[from + i];
+             out.push(c);
+         }
++        // OG2-PLANT: a match that ends at the buffer's end reads one element past the dictionary
++        if out.len() == size {
++            // SAFETY: none: OG2-PLANT reads out[size], past the allocation (ASan, Miri find it);
++            // an unchecked read through the pointer (get_unchecked's debug precondition check
++            // would turn it into a plain abort that every test sees).
++            let _ = std::hint::black_box(unsafe { out.as_ptr().add(out.len()).read() });
++        }
+     }
+     if out.len() < size {
+         return Err(format!(

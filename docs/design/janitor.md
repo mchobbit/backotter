@@ -23,6 +23,15 @@ happens to it.
 - **keep**: the unit stays while any of these holds:
   - `days=N`: something in the unit changed in the last N days (its mtime or ctime: a copy
     made with rsync -a keeps the source's old mtimes, its ctime says when it arrived)
+  - `faildays=N`: as `days=N`, but only while the unit is not a passed run's record
+    (`run_verdict`). A BackShot2 case (its parent a `RUN-tN` dir) passed when its verdict,
+    as `fails` reads it, is PASS; FIXED (a FAIL a later replay fixed) or no row is not. Any
+    other unit is read as a HoltTest1 run dir (`holttest1d/RUN`, one dir per guest, an
+    earlier attempt's moved to `GUEST.N`): it passed when it has a guest dir and every one,
+    earlier attempts too, has a `report.txt` whose last `RESULT:` line is `RESULT: PASS` and
+    no `logs/kept.txt` saying `swept:` (rows_holt's PASS, but for the exit code, which is not
+    on the host). A missing report or RESULT line (an interrupted guest) is not a pass.
+    `days=2,faildays=7` keeps a passed run 2 days and any other 7.
   - `hours=N`
   - `newest=N`: the unit is one of the N most recently changed units of this rule
   - `fails`: the unit is a BackShot2 case whose newest row in its run, in
@@ -43,13 +52,26 @@ The defaults, as asked:
 
 | What | Rule |
 |---|---|
-| Records | Kept 7 days. BackShot2 cases also stay while they FAIL. |
+| BackShot2 cases, holttest1d runs (t2h-* and hand runs) | Kept 2 days when they PASSED, else 7 (`days=2,faildays=7`). BackShot2 cases also stay while they FAIL (`fails`). |
+| Other records (`test2/guest-dumps`, `diag`, `h1-raw-*`, stickstacks, …) | Kept 7 days (or their row's days): they carry no pass/fail of their own |
 | `test2/failed` | Kept 14 days |
 | Named leftovers (imgspeed, bs2fix, prepog-*, imgspeed*-wt) | Kept 3 days |
 | Leftovers known by their name's shape (`*-wt`, rel-*, *-holt, …) | Kept 14 to 21 days |
-| holt-warm tags | Deleted after 14 idle days (a cold build brings them back) |
+| holt-warm tags | Deleted after 3 idle days (a cold build brings them back) |
 | bko-audit's target and gocache | Deleted after 14 idle days |
 | kdl-k1 (KDE Linux, paused to 2027-01-11) | Archived after 2 idle days, then deleted |
+
+On 2026-12-16 the user cut holt-warm to 3 days and passed runs' records to 2, because chopin
+filled up (65 holt-warm tags of 3-5 GiB each there).
+
+**holt-warm.** A unit is one tag, `/bkoscratch/holt-warm/TAG`; the root itself is no unit and
+stays (on chopin it is a bind mount of `/mnt/chopin-cold/holt-warm`, btrfs: the units are
+plain dirs on it, so neither the mount guard, which looks for a mount *inside* a unit, nor
+the symlink guard, nor `rm --one-file-system` treats them otherwise). Idle means nothing in
+the tag changed (the newest mtime or ctime in it): every `holt-warm test TAG` touches
+`TAG/.last-used` before its rsync and its build writes `target/`. A test that is running is
+kept by the guards: its cmp-run.sh and `.holt-warm-host.sh test` command lines name the tag's
+path, cargo has its cwd and files in it, and it changed in the last 6 hours.
 
 ## Guards (in the script, whatever the rules say)
 

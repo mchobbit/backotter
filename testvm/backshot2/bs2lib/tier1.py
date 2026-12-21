@@ -31,7 +31,7 @@ import time
 from . import case as C, ledger as L, sources as SRC
 
 HARNESS = [r"^FAIL source boots", r"^FAIL rescuer boots", r"^FAIL rescuer setup", r"rescue image:", r"over its reservation",
-           r"^FAIL mount the source", r"^FAIL rustic-bko init", r"the pin changed", r"^FAIL fsmeta record", r"bs2-host apply",
+           r"^FAIL mount the source", r"^FAIL rustic-bko init", r"the pin changed", r"^FAIL fsmeta record", r"bs2-host apply", r"bs2-host bsd-scripts",
            r"^FAIL the rescuer's QEMU didn't quit",
            # (ht1-bs2.sh's bs2_repo_copy: the preparation's repository neither bound nor, in a reservation
            # that left it out, a copy that provably fits: refused before copying, the rig's.)
@@ -131,6 +131,9 @@ def run_once(case, name, source, tier, run, port, here, testvm, root, holt, scra
     env = dict(os.environ, HT_VARIANT="bs2", BS2_CASE=cpath, BS2_NAME=name, BS2_TIER=str(tier),
                BS2_HOST=os.path.join(here, "bs2-host"), HT_RECORDS=root,
                HT_HOLT=holt, HT_PORT=str(port), HT_QUICK="1", **env_of(scratch, root))
+    if not holt:
+        # (A source of another platform: ht1-bsd.sh picks that platform's bko-holt itself, bs2-host holt_for().)
+        env.pop("HT_HOLT", None)
     log = f"{root}/runs/{run}/logs/{name}.t{tier}.log"
     os.makedirs(os.path.dirname(log), exist_ok=True)
     t0 = time.time()

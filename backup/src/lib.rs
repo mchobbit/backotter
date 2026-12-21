@@ -13,9 +13,10 @@
 //! `check --repair` (BB6, run/); `setup` and `status` (BB7, setup/,
 //! status.rs); the snapshots (btrfs, ZFS, LVM), the listings and layout
 //! comparisons around them and the capture table (BB8, snap/); database
-//! hooks and the warning for a database no hook covers (BB9, hook/).
-//! `stick` (BB10) exits 1 "not built yet", and setup and runs refuse what
-//! later steps build (a REST login) rather than pretend.
+//! hooks and the warning for a database no hook covers (BB9, hook/); the
+//! rescue stick: finding it, writing it after each pass, `stick` and
+//! `stick repair` (BB10, stick/).  Setup and runs refuse what later steps
+//! build (a REST login) rather than pretend.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -35,6 +36,7 @@ pub mod snap;
 pub mod special;
 pub mod state;
 pub mod status;
+pub mod stick;
 pub mod store;
 pub mod sweep;
 pub mod system;
@@ -117,11 +119,24 @@ pub fn main(args: &[String]) -> u8 {
             }
             Err(e) => (json, Err(e)),
         },
-        Command::Stick { .. } => (false, Err(Stop::not_built("bko-backup stick", "BB10"))),
-        Command::StickRepair { .. } => (
-            false,
-            Err(Stop::not_built("bko-backup stick repair", "BB10")),
-        ),
+        Command::Stick {
+            stick,
+            allow_fixed_disk,
+        } => {
+            let mut rep = run::report::Report::default();
+            let ask = stick::find::Ask {
+                stick,
+                allow_fixed: allow_fixed_disk,
+            };
+            (false, stick::cmd::stick_this_machine(&ask, &mut rep))
+        }
+        Command::StickRepair { stick } => {
+            let mut rep = run::report::Report::default();
+            (
+                false,
+                stick::cmd::repair_this_machine(stick.as_deref(), &mut rep),
+            )
+        }
         Command::Check { full, repair } => {
             let mut rep = run::report::Report::default();
             let done = run::check_this_machine(full, repair, &mut rep);
@@ -146,13 +161,6 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()
-    }
-
-    #[test]
-    fn unbuilt_commands_fail() {
-        for line in ["stick", "stick repair"] {
-            assert_eq!(main(&args(line)), 1, "{line}");
-        }
     }
 
     #[test]
@@ -190,6 +198,8 @@ mod tests {
         assert_eq!(main(&args("check --repair")), 3);
         assert_eq!(main(&args("status")), 3);
         assert_eq!(main(&args("status --json")), 3);
+        assert_eq!(main(&args("stick")), 3);
+        assert_eq!(main(&args("stick repair")), 3);
         // An answers file is read first: a missing one is a usage error.
         let want = if cfg!(target_os = "linux") { 2 } else { 3 };
         assert_eq!(

@@ -23,7 +23,9 @@ pub const DOCUMENTS: &[(&str, &[u64])] = &[
 /// The commands that do their job in this build.  Every other command
 /// exits 1, "not built yet", so a caller (`BackShot1`, a test) can tell
 /// before it runs one.
-pub const BUILT: &[&str] = &["version", "help", "setup", "run", "status", "check"];
+pub const BUILT: &[&str] = &[
+    "version", "help", "setup", "run", "status", "check", "stick",
+];
 
 /// Whether A is `--json` or `--json=N`.
 pub fn is_json_flag(a: &str) -> bool {

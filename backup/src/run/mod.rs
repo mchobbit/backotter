@@ -33,9 +33,17 @@
 //! released); the databases found running said when their data is read
 //! live and no hook covers them.
 //!
+//! The stick (16, BB10, stick/): after a pass, the system.json just
+//! backed up written to the one rescue stick that passes stick-config.md's
+//! checks (none plugged in: one line; anything else wrong: said, the
+//! run's result unchanged); before the backup (8), each passing stick's
+//! copy of this machine's system.json read for `layouts_since` and
+//! `sequence`; a dry run says which stick it would write.  `--no-stick`
+//! skips all three.
+//!
 //! Left to later build steps, each said in every result or refused loudly:
-//! forget and prune (14: BB11) are not run, said; the stick (16: BB10) is
-//! not written, said; a REST login (BB12) is refused.
+//! forget and prune (14: BB11) are not run, said; a REST login (BB12) is
+//! refused.
 
 pub mod bundle;
 pub mod busy;
@@ -315,6 +323,11 @@ pub trait Host {
     /// wrote; why not, when that failed.  Nothing for a REST target or
     /// when no drive was found.
     fn sync_target(&self) -> Option<String> {
+        None
+    }
+    /// The rescue sticks' machinery (stick/): none on a host that has no
+    /// sticks to look for (a test's, unless it gives one).
+    fn stick_media(&mut self) -> Option<&mut dyn crate::stick::Media> {
         None
     }
 }
@@ -931,6 +944,9 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
             ));
         }
         rep.say(&format!("would back up into {}", opened.r.repo().shown()));
+        if !o.no_stick {
+            crate::stick::cmd::dry_run(h, rep);
+        }
         return Ok(0);
     }
     let window = snapshot_step(h, &sp, &req, &layout, ctx, rep)?;
@@ -956,7 +972,13 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         }
     }
     let plan = snap::apply(&plan, &window.taken);
-    // 8. The tree, and system.json in RAM.
+    // 8. The tree, and system.json in RAM (the sticks' copies read for
+    // its `layouts_since` and `sequence`).
+    let sticks = if o.no_stick {
+        Vec::new()
+    } else {
+        crate::stick::cmd::copies(h, &st)
+    };
     let tree_dir = h.build_tree(&plan, &mut |l| rep.say(l))?;
     let saved = backup_step(
         h,
@@ -968,6 +990,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         &sp.top_level_paths(),
         &headers,
         &hdr_dir,
+        &sticks,
         rep,
     );
     // 7, after the backup: the hooks' posts still owed.
@@ -1026,9 +1049,16 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     if let Some(m) = &ctx.machine {
         store_files(m, &opened, &layout, &st, &setup, &headers, rep);
     }
-    // 16. Stick: BB10.
-    if !o.no_stick {
-        rep.note("the stick is build step BB10: no stick was written");
+    // 16. Stick, only after a pass; its result never the run's.
+    if o.no_stick {
+        rep.say("--no-stick: no stick looked for");
+    } else {
+        match bko_holt::json::parse(&doc_text) {
+            Ok(doc) => crate::stick::cmd::after_pass(h, &st, &doc_text, &doc, rep),
+            Err(e) => rep.note(format!(
+                "no stick written: system.json doesn't parse again ({e:?})"
+            )),
+        }
     }
     Ok(rep.partial)
 }
@@ -1683,6 +1713,7 @@ fn backup_step(
     tops: &[String],
     headers: &[KeptHeader],
     hdr_dir: &Path,
+    sticks: &[Value],
     rep: &mut Report,
 ) -> Result<SavedDoc, Stop> {
     let paths = h.paths();
@@ -1705,12 +1736,21 @@ fn backup_step(
     let seen = [o.newest_doc.as_ref(), checked_doc.as_ref()]
         .into_iter()
         .flatten()
+        .chain(sticks)
         .filter_map(system::sequence_of);
     let sequence = system::next_sequence(st.sequence, seen).map_err(|e| failed("sequence", e))?;
-    let since = system::earliest([
-        st.layouts_since.clone(),
-        system::snapshot_since(checked_doc.as_ref(), checked.as_ref()),
-    ]);
+    let since = system::earliest(
+        [
+            st.layouts_since.clone(),
+            system::snapshot_since(checked_doc.as_ref(), checked.as_ref()),
+        ]
+        .into_iter()
+        .chain(
+            sticks
+                .iter()
+                .map(|v| system::stick_since(v, &o.repository_id)),
+        ),
+    );
     let repository = match &st.config.target {
         Target::Local { .. } => system::Repository::Local {
             url: o.system_url.clone(),

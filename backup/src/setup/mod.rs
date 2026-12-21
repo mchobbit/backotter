@@ -40,7 +40,7 @@
 //! database read live that none covers is warned of, as runs warn.
 //!
 //! Left to later build steps, said or refused, never silent: a plugged-in
-//! stick's `root-<uuid>` folder (BB10: not looked for, said); a REST
+//! stick's `root-<uuid>` folder (open question 18: not looked for, said); a REST
 //! login (BB12: refused).  The capture table is the one a run would list
 //! now.
 
@@ -996,7 +996,7 @@ fn steps(
                     }
                     None => rep.say("the root file system has no UUID to look for a stick backup's root-<uuid> folder by"),
                 }
-                rep.say("a plugged-in stick's root-<uuid> folder isn't looked for: sticks are build step BB10");
+                rep.say("a plugged-in stick's root-<uuid> folder isn't looked for (bko-backup.md's open question 18: not built)");
             }
             let existing = s
                 .machine_existing(&install_id)

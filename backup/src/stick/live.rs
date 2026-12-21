@@ -1,0 +1,216 @@
+//! The machine's `Media`: its own `/sys`, `/dev` and `/proc` as bko-holt
+//! reads them (as root, so that a partition is read as a device), `mount`
+//! and `umount` at the tool's own folders in its namespace
+//! (`/run/bko-backup/stick-iso` for partition 1's ISO 9660, read-only;
+//! `/run/bko-backup/stick` for the config partition), statvfs, `fsck.vfat`
+//! and `mkfs.vfat` (dosfstools), and the terminal for `stick repair`'s
+//! YES.
+
+use super::{Media, SMALL_MAX};
+use crate::tool;
+use bko_holt::sys::Sys;
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Where partition 1's ISO 9660 is mounted to read the marker.
+pub const ISO_DIR: &str = "/run/bko-backup/stick-iso";
+/// Where the config partition is mounted.
+pub const CONFIG_DIR: &str = "/run/bko-backup/stick";
+/// The marker's path on the ISO 9660.
+pub const MARKER: &str = ".disk/backotter.json";
+
+/// bko-holt's options for the config partition (holt/src/stick/boot.rs).
+pub const RW_OPTIONS: &str = "flush,nosuid,nodev,noexec";
+pub const RO_OPTIONS: &str = "ro,nosuid,nodev,noexec";
+
+const MOUNT_TIME: Duration = Duration::from_secs(60);
+const FSCK_TIME: Duration = Duration::from_secs(600);
+
+pub struct Live {
+    sys: Sys,
+    mounted: Option<PathBuf>,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self {
+            sys: Sys::host(),
+            mounted: None,
+        }
+    }
+}
+
+/// A device path as given to a tool: `/dev/` and a kernel name, no more.
+fn dev_ok(dev: &str) -> Result<(), String> {
+    let name = dev.strip_prefix("/dev/").unwrap_or("");
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("{dev:?} isn't a device's path"));
+    }
+    Ok(())
+}
+
+fn mount(dev: &str, fstype: &str, opts: &str, at: &str) -> Result<(), String> {
+    dev_ok(dev)?;
+    crate::state::ensure_dir(Path::new(at))?;
+    let o = tool::system(
+        "mount",
+        &["-t", fstype, "-o", opts, "--", dev, at],
+        MOUNT_TIME,
+    )?;
+    if o.ok() {
+        Ok(())
+    } else {
+        Err(o.why(&format!("mount -t {fstype} -o {opts} -- {dev} {at}")))
+    }
+}
+
+fn umount(at: &str) -> Result<(), String> {
+    let o = tool::system("umount", &["--", at], MOUNT_TIME)?;
+    if o.ok() {
+        return Ok(());
+    }
+    // Detached, so that the folder is free for the next: the mount is in
+    // the tool's namespace and goes with it.
+    let _ = tool::system("umount", &["-l", "--", at], MOUNT_TIME);
+    Err(o.why(&format!("umount -- {at}")))
+}
+
+/// The first of NAMES installed.
+fn first_of(names: &[&'static str]) -> Result<&'static str, String> {
+    names
+        .iter()
+        .copied()
+        .find(|n| tool::which(n).is_some())
+        .ok_or_else(|| format!("{} isn't installed (dosfstools)", names.join(" or ")))
+}
+
+impl Media for Live {
+    fn sys(&self) -> &Sys {
+        &self.sys
+    }
+
+    fn marker(&mut self, dev: &str) -> Result<Option<String>, String> {
+        mount(dev, "iso9660", RO_OPTIONS, ISO_DIR)?;
+        let p = Path::new(ISO_DIR).join(MARKER);
+        let read = match std::fs::metadata(&p) {
+            Err(_) => Ok(None),
+            Ok(m) if m.len() > SMALL_MAX => Err(format!("/{MARKER} is {} bytes", m.len())),
+            Ok(_) => std::fs::read_to_string(&p)
+                .map(Some)
+                .map_err(|e| format!("/{MARKER}: {e}")),
+        };
+        let off = umount(ISO_DIR);
+        let read = read?;
+        off?;
+        Ok(read)
+    }
+
+    fn mount(&mut self, dev: &str, rw: bool) -> Result<PathBuf, String> {
+        if let Some(p) = &self.mounted {
+            return Err(format!("{} is mounted already", p.display()));
+        }
+        mount(
+            dev,
+            "vfat",
+            if rw { RW_OPTIONS } else { RO_OPTIONS },
+            CONFIG_DIR,
+        )?;
+        self.mounted = Some(PathBuf::from(CONFIG_DIR));
+        Ok(PathBuf::from(CONFIG_DIR))
+    }
+
+    fn unmount(&mut self) -> Result<(), String> {
+        match self.mounted.take() {
+            Some(_) => umount(CONFIG_DIR),
+            None => Ok(()),
+        }
+    }
+
+    fn free(&self, at: &Path) -> Option<u64> {
+        self.sys
+            .statvfs(&at.to_string_lossy())
+            .map(|(_, _, avail)| avail)
+    }
+
+    fn resolve(&self, dev: &str) -> String {
+        std::fs::canonicalize(dev).map_or_else(|_| dev.to_string(), |p| p.display().to_string())
+    }
+
+    fn fsck(&mut self, dev: &str, fix: bool) -> Result<i32, String> {
+        dev_ok(dev)?;
+        let exe = first_of(&["fsck.vfat", "fsck.fat", "dosfsck"])?;
+        let o = tool::system(exe, &[if fix { "-a" } else { "-n" }, dev], FSCK_TIME)?;
+        match o.end {
+            crate::rustic::exec::End::Exit(n) => Ok(n),
+            _ => Err(o.why(&format!("{exe} {dev}"))),
+        }
+    }
+
+    fn mkfs(&mut self, dev: &str, label: &str, serial: &str) -> Result<(), String> {
+        dev_ok(dev)?;
+        let exe = first_of(&["mkfs.vfat", "mkfs.fat", "mkdosfs"])?;
+        let o = tool::system(
+            exe,
+            &["-F", "16", "-n", label, "-i", serial, dev],
+            FSCK_TIME,
+        )?;
+        if o.ok() {
+            Ok(())
+        } else {
+            Err(o.why(&format!("{exe} -F 16 -n {label} -i {serial} {dev}")))
+        }
+    }
+
+    fn confirm(&mut self, prompt: &str) -> bool {
+        if !std::io::stdin().is_terminal() {
+            return false;
+        }
+        let mut err = std::io::stderr();
+        let _ = write!(err, "{prompt}");
+        let _ = err.flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).is_ok() && line.trim_end() == "YES"
+    }
+
+    fn new_uuid(&mut self) -> Result<String, String> {
+        crate::installid::InstallId::new_random().map(|i| i.as_str().to_string())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.unmount();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_paths() {
+        for ok in [
+            "/dev/sdc3",
+            "/dev/nvme1n1p3",
+            "/dev/mmcblk0p3",
+            "/dev/loop7p3",
+        ] {
+            assert!(dev_ok(ok).is_ok(), "{ok}");
+        }
+        for no in [
+            "sdc3",
+            "/dev/",
+            "/dev/../sda",
+            "/dev/sd c",
+            "-o/dev/sdc",
+            "/dev/disk/by-id/x",
+        ] {
+            assert!(dev_ok(no).is_err(), "{no}");
+        }
+    }
+}

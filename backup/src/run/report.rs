@@ -35,6 +35,8 @@ pub struct Report {
     pub dry_run: bool,
     /// Each hook command run (BB9), in order.
     pub hooks: Vec<crate::hook::Ran>,
+    /// Step 16's stick write (`stick::Outcome::to_json`), when one was made.
+    pub stick: Option<Value>,
     log_file: Option<std::fs::File>,
 }
 
@@ -185,6 +187,7 @@ pub fn run_doc(r: &Report, done: &Result<usize, Stop>) -> Value {
             "hooks",
             Value::Arr(r.hooks.iter().map(crate::hook::Ran::to_json).collect()),
         )
+        .set("stick", r.stick.clone().unwrap_or(Value::Null))
         .set(
             "log",
             r.log

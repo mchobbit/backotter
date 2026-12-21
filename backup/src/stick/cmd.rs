@@ -1,0 +1,579 @@
+//! The stick's commands and the run's steps that read and write it
+//! (bko-backup.md, "CLI", "Stick update", Run step 16):
+//!
+//! - `bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]`: the
+//!   newest checked snapshot's own system.json, read from the repository
+//!   (nothing backed up), written to the stick found (`update`), and
+//!   `sticks.json` updated.  Exits 0 written (or up to date, or nothing
+//!   fit and the older copies were removed: said), 4 no stick plugged in,
+//!   2 several and none named (they are listed), 3 refused (in use, a
+//!   fixed disk, written by a file-copying tool, repartitioned or
+//!   reformatted, another machine's copy there), 1 failed.
+//! - `bko-backup stick repair [--stick ID]`: the same checks as a write,
+//!   but of the config partition's number and size only; `fsck.vfat -a`,
+//!   then `-n` to see it is clean, and the label, serial and `stick.json`
+//!   checked.  Only when that fails, and only after `YES` typed at the
+//!   terminal, the partition is made again (`mkfs.vfat -F 16` with the
+//!   recorded label and serial; `stick.json` with the `stick_id` kept when
+//!   it could be read; the shipped `settings.json` and `README.txt`).
+//!   It never touches the rest of the stick.
+//! - Run step 8 (`copies`): each stick that passes, its copy of this
+//!   machine's system.json read off the partition (nothing mounted), for
+//!   `layouts_since` and `sequence`.
+//! - Run step 16 (`after_pass`): the system.json just backed up and
+//!   checked, written to the one stick that passes; any failure is said,
+//!   and the run's result stays as it was.
+
+use super::find::{self, Ask, Choice, Level, Stick};
+use super::{Media, Outcome, ToWrite, update};
+use crate::exit::{Exit, Stop};
+use crate::run::report::Report;
+use crate::run::{Host, Start};
+use crate::state::{self, State};
+use bko_holt::json::Value;
+
+/// The shipped files a repaired partition gets again
+/// (stick/config-partition/).
+pub const SETTINGS: &str = include_str!("../../../stick/config-partition/settings.json");
+pub const README: &str = include_str!("../../../stick/config-partition/README.txt");
+
+fn failed(code: &'static str, why: impl std::fmt::Display) -> Stop {
+    Stop::new(Exit::Failed, code, why.to_string())
+}
+
+fn no_media() -> Stop {
+    failed("internal", "this host has no sticks to look for")
+}
+
+/// The one stick ASK leads to at LEVEL, or why none.
+///
+/// # Errors
+///
+/// None plugged in (4); several and none named, or a name that matches
+/// none (2); the one found refused (3).
+pub fn pick(
+    m: &mut dyn Media,
+    ask: &Ask,
+    level: Level,
+    say: &mut dyn FnMut(&str),
+) -> Result<Stick, Stop> {
+    let f = find::find(m, ask, level);
+    for l in &f.unreadable {
+        say(l);
+    }
+    match find::choose(&f, ask.stick.as_deref()) {
+        Choice::One(s) => match &s.refused {
+            None => Ok(s.clone()),
+            Some(r) => Err(Stop::new(Exit::Refused, r.code, r.why.clone())),
+        },
+        Choice::Several(v) => Err(Stop::new(
+            Exit::Usage,
+            "several_sticks",
+            format!(
+                "{} rescue sticks are plugged in: {}; choose one with --stick ID",
+                v.len(),
+                find::listed(&v)
+            ),
+        )),
+        Choice::Unnamed => Err(Stop::new(
+            Exit::Usage,
+            "no_such_stick",
+            format!(
+                "no rescue stick plugged in is {}; plugged in: {}",
+                ask.stick.as_deref().unwrap_or(""),
+                if f.sticks.is_empty() {
+                    "none".to_string()
+                } else {
+                    find::listed(&f.sticks.iter().collect::<Vec<_>>())
+                }
+            ),
+        )),
+        Choice::None => match f.sticks.as_slice() {
+            [] => Err(Stop::new(
+                Exit::Deferred,
+                "no_stick",
+                "no BackOtter rescue stick is plugged in",
+            )),
+            [s] => {
+                let r = s.refused.clone().unwrap_or_else(|| find::Refusal {
+                    code: "internal",
+                    why: String::new(),
+                });
+                Err(Stop::new(Exit::Refused, r.code, r.why))
+            }
+            many => Err(Stop::new(
+                Exit::Refused,
+                "stick_refused",
+                many.iter()
+                    .filter_map(|s| s.refused.as_ref().map(|r| r.why.clone()))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )),
+        },
+    }
+}
+
+/// This machine's folder on the stick: system.json's `machine.install_id`.
+pub fn folder(st: &State) -> String {
+    crate::system::system_id(&st.install_id)
+}
+
+/// O said, and `sticks.json` updated for it at NOW (seconds).
+fn record(st: &State, o: &Outcome, now: i64, rep: &mut Report) -> Result<(), String> {
+    for l in &o.lines {
+        rep.note(format!("stick: {l}"));
+    }
+    rep.note(o.line());
+    let now = bko_holt::report::rfc3339(u64::try_from(now).unwrap_or(0));
+    let list = super::recorded(&st.sticks, o, &now);
+    if list != st.sticks {
+        state::write_sticks(&st.dir, &list)?;
+    }
+    Ok(())
+}
+
+/// Run step 8: the copies of this machine's system.json on the sticks
+/// that pass (each sum-checked), for `layouts_since` and `sequence`.
+pub fn copies(h: &mut dyn Host, st: &State) -> Vec<Value> {
+    let id = folder(st);
+    let Some(m) = h.stick_media() else {
+        return Vec::new();
+    };
+    let f = find::find(m, &Ask::default(), Level::Write);
+    f.sticks
+        .iter()
+        .filter(|s| s.refused.is_none())
+        .filter_map(|s| super::copy_of(m.sys(), s, &id))
+        .filter(|v| {
+            v.str_at(&["machine", "install_id"])
+                .is_some_and(|x| x.eq_ignore_ascii_case(&id))
+        })
+        .collect()
+}
+
+/// A dry run's word on the stick: which it would write, or why none.
+pub fn dry_run(h: &mut dyn Host, rep: &mut Report) {
+    let Some(m) = h.stick_media() else {
+        return;
+    };
+    match pick(m, &Ask::default(), Level::Write, &mut |l| rep.say(l)) {
+        Ok(s) => rep.say(&format!(
+            "would write this machine's system.json to the stick {}",
+            s.words()
+        )),
+        Err(e) if e.code == "no_stick" => {
+            rep.say("no rescue stick is plugged in: none would be written");
+        }
+        Err(e) => rep.say(&format!("no stick would be written: {}", e.text)),
+    }
+}
+
+/// Run step 16, after a pass: TEXT (DOC parsed), the system.json just
+/// backed up, written to the one stick that passes.  Never changes the
+/// run's result: what went wrong is said.
+pub fn after_pass(h: &mut dyn Host, st: &State, text: &str, doc: &Value, rep: &mut Report) {
+    let stop = h.stop_flag();
+    let now = h.now();
+    let Some(media) = h.stick_media() else {
+        return;
+    };
+    let mut say = |line: &str| rep.say(line);
+    let found = match pick(media, &Ask::default(), Level::Write, &mut say) {
+        Ok(found) => found,
+        Err(e) if e.code == "no_stick" => {
+            rep.say("no rescue stick is plugged in: none written");
+            return;
+        }
+        Err(e) if e.code == "several_sticks" => {
+            rep.note(format!(
+                "no stick written: {} (`bko-backup stick --stick ID`)",
+                e.text.trim_end_matches("; choose one with --stick ID")
+            ));
+            return;
+        }
+        Err(e) => {
+            rep.note(format!("no stick written: {}", e.text));
+            return;
+        }
+    };
+    let id = folder(st);
+    let what = ToWrite {
+        text,
+        doc,
+        folder: &id,
+    };
+    match update(media, &found, &what, stop) {
+        Ok(done) => {
+            rep.stick = Some(done.to_json());
+            if let Err(e) = record(st, &done, now, rep) {
+                rep.note(format!("the stick was written, but {}: {e}", state::STICKS));
+            }
+        }
+        Err(e) => rep.note(format!(
+            "the stick wasn't written ({}): {}; `bko-backup stick` writes it later",
+            e.code, e.text
+        )),
+    }
+}
+
+/// `bko-backup stick`: as the module says.
+///
+/// # Errors
+///
+/// As the module says.
+pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> {
+    h.start(Start::Check, &mut |l| rep.say(l))?;
+    let paths = h.paths().clone();
+    let st = state::load(&paths.state)?;
+    crate::run::not_built(&st)?;
+    crate::run::bundle::verify(&paths.bundle)?;
+    let id = folder(&st);
+    // The stick first: no reason to reach the repository for none.
+    let s = {
+        let m = h.stick_media().ok_or_else(no_media)?;
+        pick(m, ask, Level::Write, &mut |l| rep.say(l))?
+    };
+    rep.say(&format!("stick {}", s.words()));
+    let mut machine = None;
+    let o = crate::run::open_repository(h, &st, true, &mut machine, None, &mut |l| rep.say(l))?;
+    let newest = o
+        .snaps
+        .iter()
+        .filter(|x| x.label.is_empty())
+        .filter(|x| {
+            !x.has_tag(crate::rustic::UNCHECKED) && !x.has_tag(crate::run::decide::DAMAGED_TAG)
+        })
+        .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)))
+        .ok_or_else(|| {
+            failed(
+                "no_checked_backup",
+                "the repository has no checked backup: run `bko-backup run` first",
+            )
+        })?;
+    let text = match o.r.dump(
+        &newest.id,
+        crate::run::SYSTEM_JSON_AT,
+        bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
+    ) {
+        Ok(crate::rustic::Dumped::Bytes(b)) => String::from_utf8(b).map_err(|_| {
+            failed(
+                "snapshot_read",
+                format!("snapshot {}'s system.json isn't UTF-8", newest.id),
+            )
+        })?,
+        Ok(crate::rustic::Dumped::NotInTree) => {
+            return Err(failed(
+                "no_system_json",
+                format!("snapshot {} holds no system.json", newest.id),
+            ));
+        }
+        Err(e) => return Err(failed("snapshot_read", e)),
+    };
+    let doc = bko_holt::json::parse(&text).map_err(|e| {
+        failed(
+            "snapshot_read",
+            format!("snapshot {}'s system.json: {e:?}", newest.id),
+        )
+    })?;
+    let named = doc.str_at(&["machine", "install_id"]).unwrap_or("");
+    if !named.eq_ignore_ascii_case(&id) {
+        return Err(Stop::new(
+            Exit::Refused,
+            "install_id_mismatch",
+            format!(
+                "snapshot {}'s system.json is of machine {named:?}, and this one is {id}",
+                newest.id
+            ),
+        ));
+    }
+    rep.say(&format!(
+        "writing snapshot {}'s system.json (sequence {})",
+        newest.id,
+        doc.get_u64("sequence")
+            .map_or_else(|| "none".to_string(), |n| n.to_string())
+    ));
+    let stop = h.stop_flag();
+    let now = h.now();
+    let m = h.stick_media().ok_or_else(no_media)?;
+    let out = update(
+        m,
+        &s,
+        &ToWrite {
+            text: &text,
+            doc: &doc,
+            folder: &id,
+        },
+        stop,
+    )?;
+    rep.stick = Some(out.to_json());
+    record(&st, &out, now, rep).map_err(|e| failed("state", e))
+}
+
+/// `bko-backup stick` on this machine.
+///
+/// # Errors
+///
+/// As `stick`; off Linux, refused.
+pub fn stick_this_machine(ask: &Ask, rep: &mut Report) -> Result<(), Stop> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut h = crate::run::live::System::default();
+        stick(&mut h, ask, rep)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ask, rep);
+        Err(Stop::new(
+            Exit::Refused,
+            "not_linux",
+            "writes a running Linux system's stick only",
+        ))
+    }
+}
+
+/// `bko-backup stick repair` on this machine.
+///
+/// # Errors
+///
+/// As `repair`; off Linux, refused.
+pub fn repair_this_machine(want: Option<&str>, rep: &mut Report) -> Result<(), Stop> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut h = crate::run::live::System::default();
+        repair(&mut h, want, rep)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (want, rep);
+        Err(Stop::new(
+            Exit::Refused,
+            "not_linux",
+            "repairs a stick on Linux only",
+        ))
+    }
+}
+
+/// `bko-backup stick repair`: as the module says.
+///
+/// # Errors
+///
+/// As `pick`; not confirmed (3); fsck, mkfs or the writes failed (1).
+pub fn repair(h: &mut dyn Host, want: Option<&str>, rep: &mut Report) -> Result<(), Stop> {
+    h.start(Start::Check, &mut |l| rep.say(l))?;
+    let m = h.stick_media().ok_or_else(no_media)?;
+    repair_with(m, want, rep)
+}
+
+/// `repair`'s work, the host started, over M.
+///
+/// # Errors
+///
+/// As `repair`.
+pub fn repair_with(m: &mut dyn Media, want: Option<&str>, rep: &mut Report) -> Result<(), Stop> {
+    let ask = Ask {
+        stick: want.map(str::to_string),
+        allow_fixed: None,
+    };
+    let s = pick(m, &ask, Level::Repair, &mut |l| rep.say(l))?;
+    let dev = s.config_dev.clone();
+    rep.say(&format!("stick {}: checking {dev}", s.words()));
+    let fixed = m.fsck(&dev, true).map_err(|e| failed("fsck_failed", e))?;
+    let clean = m.fsck(&dev, false).map_err(|e| failed("fsck_failed", e))?;
+    let ours = find::read_config(m.sys(), &dev, &s.marker);
+    match (&ours, clean) {
+        (Ok(_), 0) => {
+            rep.say(&if fixed == 0 {
+                format!("{dev}: no errors found")
+            } else {
+                format!("{dev}: repaired by fsck.vfat -a (it exited {fixed})")
+            });
+            return Ok(());
+        }
+        (Ok(_), n) => rep.say(&format!(
+            "{dev}: fsck.vfat -a didn't leave it clean (-n exits {n})"
+        )),
+        (Err(why), _) => rep.say(&format!("{dev} {why}")),
+    }
+    let label = s.marker.label.clone();
+    let serial: String = s.marker.fat_serial.chars().filter(|c| *c != '-').collect();
+    let prompt = format!(
+        "{dev} of {} is made again: every file on it goes (the machines' system.json copies, their restore logs, bko-rescue's reports, settings.json, bin/), and it gets label {label}, serial {}, the stick ID {}. The rest of the stick isn't touched. Type YES to go on: ",
+        s.disk.words(),
+        s.marker.fat_serial,
+        s.stick_id
+            .as_deref()
+            .unwrap_or("(a new one at the next write)")
+    );
+    if !m.confirm(&prompt) {
+        return Err(Stop::new(
+            Exit::Refused,
+            "not_confirmed",
+            format!("{dev} wasn't made again: YES wasn't typed (at a terminal)"),
+        ));
+    }
+    m.mkfs(&dev, &label, &serial)
+        .map_err(|e| failed("mkfs_failed", e))?;
+    let at = m.mount(&dev, true).map_err(|e| failed("mount_failed", e))?;
+    let wrote = fill(&at, &s);
+    let off = m.unmount();
+    wrote.map_err(|e| failed("repair_failed", format!("{dev}: {e}")))?;
+    off.map_err(|e| failed("repair_failed", format!("{dev}: {e}")))?;
+    find::read_config(m.sys(), &dev, &s.marker)
+        .map_err(|e| failed("repair_failed", format!("{dev}, made again, {e}")))?;
+    rep.say(&format!(
+        "{dev} made again: {} with stick_id {}; the next backup writes this machine's system.json to it (other machines' and the stick backup's bin/ are gone)",
+        super::STICK_JSON,
+        s.stick_id.as_deref().unwrap_or("null")
+    ));
+    Ok(())
+}
+
+/// A partition just made, mounted at AT: `backotter/machines/`,
+/// `stick.json` (image S's, its `stick_id` kept), the shipped
+/// `settings.json` and `README.txt`.
+fn fill(at: &std::path::Path, s: &Stick) -> std::io::Result<()> {
+    let sj = bko_holt::json::Obj::new()
+        .set("format", "backotter-stick")
+        .set("schema", 1u64)
+        .set("image_id", s.marker.image_id.as_str())
+        .set(
+            "stick_id",
+            s.stick_id.clone().map_or(Value::Null, Value::Str),
+        )
+        .build();
+    std::fs::create_dir_all(at.join(super::MACHINES))?;
+    for (p, b) in [
+        (super::STICK_JSON, sj.pretty()),
+        ("backotter/settings.json", SETTINGS.to_string()),
+        ("README.txt", README.to_string()),
+    ] {
+        let mut f = std::fs::File::create(at.join(p))?;
+        std::io::Write::write_all(&mut f, b.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::File::open(at.join(super::DIR))?.sync_all()?;
+    std::fs::File::open(at)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stick::fixture::{self, BadFat, Fixture, StickKind};
+
+    fn say() -> impl FnMut(&str) {
+        |_: &str| {}
+    }
+
+    #[test]
+    fn pick_says_why_none() {
+        let mut fx = Fixture::with_stick("sdc", StickKind::Fixed);
+        let e = pick(&mut fx, &Ask::default(), Level::Write, &mut say()).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "fixed_disk"));
+        fx.add_stick("sdd", StickKind::Usb, None);
+        fx.add_stick("sde", StickKind::Usb, None);
+        let e = pick(&mut fx, &Ask::default(), Level::Write, &mut say()).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Usage, "several_sticks"));
+        assert!(
+            e.text.contains("/dev/sdd")
+                && e.text.contains("/dev/sde")
+                && !e.text.contains("/dev/sdc "),
+            "{}",
+            e.text
+        );
+        let e = pick(
+            &mut fx,
+            &Ask {
+                stick: Some("nope".into()),
+                allow_fixed: None,
+            },
+            Level::Write,
+            &mut say(),
+        )
+        .unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Usage, "no_such_stick"));
+        let s = pick(
+            &mut fx,
+            &Ask {
+                stick: Some("/dev/sde".into()),
+                allow_fixed: None,
+            },
+            Level::Write,
+            &mut say(),
+        )
+        .unwrap();
+        assert_eq!(s.disk.name, "sde");
+
+        let mut fx = Fixture::with_stick("loop7", StickKind::Loop);
+        let e = pick(&mut fx, &Ask::default(), Level::Write, &mut say()).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Deferred, "no_stick"));
+    }
+
+    fn repair_on(fx: &mut Fixture) -> Result<(), Stop> {
+        repair_with(fx, None, &mut Report::default())
+    }
+
+    #[test]
+    fn repair_clean_or_fixed_by_fsck() {
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        repair_on(&mut fx).unwrap();
+        assert_eq!(fx.fsck_log, ["-a /dev/sdc3", "-n /dev/sdc3"]);
+        assert!(fx.mkfs_log.is_empty() && fx.asked.is_empty());
+        fx.fsck = (1, 0);
+        repair_on(&mut fx).unwrap();
+        assert!(fx.mkfs_log.is_empty());
+    }
+
+    #[test]
+    fn repair_reformats_only_when_confirmed() {
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.add_stick("sdd", StickKind::Usb, Some(fixture::STICK_B));
+        fx.busy("sdc", fixture::Busy::Mounted);
+        fx.bad_fat("sdd", BadFat::Label);
+        fx.put("sdd", "backotter/machines/x/system.json", b"{}");
+        fx.fsck = (1, 1);
+        let e = repair_on(&mut fx).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "not_confirmed"));
+        assert_eq!(fx.asked.len(), 1);
+        assert!(fx.asked[0].contains("Type YES"), "{}", fx.asked[0]);
+        assert!(fx.mkfs_log.is_empty());
+        fx.yes = true;
+        repair_on(&mut fx).unwrap();
+        assert_eq!(fx.mkfs_log, ["/dev/sdd3 BACKOTTER 3F2A9C71"]);
+        let f = fx.files("sdd");
+        let sj = bko_holt::json::parse(std::str::from_utf8(&f["backotter/stick.json"]).unwrap())
+            .unwrap();
+        assert_eq!(sj.get_str("stick_id"), Some(fixture::STICK_B));
+        assert_eq!(sj.get_str("image_id"), Some(fixture::IMAGE_ID));
+        assert_eq!(f["backotter/settings.json"], SETTINGS.as_bytes());
+        assert_eq!(f["README.txt"], README.as_bytes());
+        assert!(!f.contains_key("backotter/machines/x/system.json"));
+        // And it passes a write's checks again.
+        assert_eq!(fx.the_stick().disk.name, "sdd");
+    }
+
+    #[test]
+    fn repair_of_an_unreadable_one_gets_a_null_id() {
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.bad_fat("sdc", BadFat::NotFat);
+        fx.fsck = (4, 4);
+        fx.yes = true;
+        repair_on(&mut fx).unwrap();
+        let f = fx.files("sdc");
+        let sj = bko_holt::json::parse(std::str::from_utf8(&f["backotter/stick.json"]).unwrap())
+            .unwrap();
+        assert!(sj.get("stick_id").unwrap().is_null());
+        // A repartitioned one is never formatted.
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.resize_config_partition("sdc", 100);
+        fx.yes = true;
+        let e = repair_on(&mut fx).unwrap_err();
+        assert_eq!(e.code, "repartitioned");
+        assert!(fx.fsck_log.is_empty() && fx.mkfs_log.is_empty());
+    }
+
+    #[test]
+    fn shipped_files() {
+        assert!(SETTINGS.contains("\"backotter-settings\""));
+        assert!(README.len() > 1000);
+    }
+}

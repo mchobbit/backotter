@@ -1,0 +1,524 @@
+//! A test's machine with rescue sticks plugged in (not cfg(test): the
+//! integration tests use it too).  Its sysfs, `/dev`, mountinfo, swaps and
+//! udev records are a `Tree` that bko-holt's `Sys` reads (privileged, so
+//! that `/dev` files are read as devices); each stick's config partition
+//! is a real FAT16 image there (bko-holt's `testimg`), made again from a
+//! folder of the partition's files whenever they change.  A mount hands
+//! out that folder, and its unmount packs it into the image again: what
+//! find.rs, `copy_of` and bko-holt's `stick` document then read is what
+//! the write left, through the FAT reader.
+//!
+//! The system's own disk is an NVMe with no ISO 9660.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "test fixtures: a setup failure fails the test"
+)]
+
+use super::Media;
+use super::find::{Ask, Level, Stick};
+use bko_holt::bytes::MemSource;
+use bko_holt::fatfs::testimg::{Node, dir, fat16, file};
+use bko_holt::fatfs::{Entry, Volume};
+use bko_holt::sys::Sys;
+use bko_holt::testutil::{TempDir, Tree};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const IMAGE_ID: &str = bko_holt::stick::sample::IMAGE_ID;
+pub const LOVELACE: &str = bko_holt::stick::sample::LOVELACE;
+pub const BABBAGE: &str = bko_holt::stick::sample::BABBAGE;
+/// The `stick_id` the fixture's random source gives.
+pub const NEW_ID: &str = "5e1f7a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b";
+/// A second stick's `stick_id`.
+pub const STICK_B: &str = "9d8c7b6a-0000-4000-8000-000000000002";
+/// The config partition's sectors, label and serial (the marker's).
+pub const SECTORS: u64 = 32768;
+pub const SERIAL: u32 = 0x3f2a_9c71;
+pub const LABEL: &str = "BACKOTTER";
+
+/// The marker, as `sample::marker(3)` with a kernel and an `OpenZFS`.
+pub fn marker() -> String {
+    bko_holt::stick::sample::marker(3).replace(
+        "\"platform\": \"linux\",",
+        "\"platform\": \"linux\",\n  \"kernel\": \"7.0.0-30-generic\",\n  \"zfs\": {\"version\": \"2.4.1\", \"features\": [\"encryption\", \"draid\"]},",
+    )
+}
+
+/// lovelace's system.json (bko-holt's sample) as backup SEQ, EXTRA at
+/// its end (a `layout`, say).
+pub fn system(seq: u64, extra: &str) -> String {
+    bko_holt::stick::sample::system(LOVELACE, "lovelace", "", extra)
+        .replace("\"sequence\": 42", &format!("\"sequence\": {seq}"))
+}
+
+/// system.json's tail carrying a dump of about N bytes as its `layout`.
+pub fn layout_of(n: usize) -> String {
+    format!(
+        ", \"layout\": {{\"format\": \"bko-holt\", \"schema\": 1, \"pad\": \"{}\"}}",
+        "x".repeat(n)
+    )
+}
+
+/// How a stick is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickKind {
+    /// On USB (its sysfs path through a USB host), not removable; udev
+    /// says its partition 1 is an ISO 9660.
+    Usb,
+    /// A card reader's: removable, not on USB; its partition 1's ISO 9660
+    /// found by the volume descriptor.
+    Removable,
+    /// A fixed disk (SATA): neither.
+    Fixed,
+    /// A loop device: no hardware behind it.
+    Loop,
+}
+
+/// How a disk is in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    Mounted,
+    Holder,
+    Swap,
+    Zfs,
+    /// Mounted by the tool itself, under /run/bko-backup.
+    Own,
+}
+
+/// How a config partition differs from the image's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadFat {
+    Serial,
+    Label,
+    NoStickJson,
+    OtherImage,
+    NotFat,
+}
+
+struct Part {
+    files: TempDir,
+    serial: u32,
+    label: String,
+    /// Not a FAT at all (zeros).
+    broken: bool,
+}
+
+pub struct Fixture {
+    pub tree: Tree,
+    sys: Sys,
+    markers: BTreeMap<String, Option<String>>,
+    read: Vec<String>,
+    parts: BTreeMap<String, Part>,
+    mounted: Option<String>,
+    log: Vec<String>,
+    /// statvfs's free bytes on a mounted config partition.
+    pub free: u64,
+    /// What `fsck` exits with: with `-a`, then with `-n`.
+    pub fsck: (i32, i32),
+    pub fsck_log: Vec<String>,
+    pub mkfs_log: Vec<String>,
+    /// What `confirm` answers, and the prompts asked.
+    pub yes: bool,
+    pub asked: Vec<String>,
+    uuids: usize,
+    next_devno: u32,
+}
+
+fn part_name(disk: &str, n: u32) -> String {
+    if disk.ends_with(|c: char| c.is_ascii_digit()) {
+        format!("{disk}p{n}")
+    } else {
+        format!("{disk}{n}")
+    }
+}
+
+fn nodes(p: &Path) -> Vec<Node> {
+    let mut v: Vec<_> = std::fs::read_dir(p).unwrap().flatten().collect();
+    v.sort_by_key(std::fs::DirEntry::file_name);
+    v.into_iter()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() {
+                dir(&name, nodes(&e.path()))
+            } else {
+                file(&name, std::fs::read(e.path()).unwrap())
+            }
+        })
+        .collect()
+}
+
+fn walk(vol: &Volume<'_>, at: Option<&Entry>, path: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+    for e in vol.read_dir(at).unwrap() {
+        let p = if path.is_empty() {
+            e.name.clone()
+        } else {
+            format!("{path}/{}", e.name)
+        };
+        if e.dir {
+            walk(vol, Some(&e), &p, out);
+        } else {
+            out.insert(p, vol.read_file(&e, 1 << 30).unwrap());
+        }
+    }
+}
+
+impl Fixture {
+    /// A machine with one stick, DISK, attached as KIND, its `stick.json`'s
+    /// `stick_id` null (never written).
+    pub fn with_stick(disk: &str, kind: StickKind) -> Self {
+        let tree = Tree::new("bko-backup-stick");
+        let sys = Sys::sysroot(tree.root(), true);
+        let mut fx = Fixture {
+            tree,
+            sys,
+            markers: BTreeMap::new(),
+            read: Vec::new(),
+            parts: BTreeMap::new(),
+            mounted: None,
+            log: Vec::new(),
+            free: 200 << 20,
+            fsck: (0, 0),
+            fsck_log: Vec::new(),
+            mkfs_log: Vec::new(),
+            yes: false,
+            asked: Vec::new(),
+            uuids: 0,
+            next_devno: 32,
+        };
+        fx.tree
+            .disk("nvme0n1", "259:0", &[0u8; 4096], 512)
+            .dir("/sys/block/nvme0n1/device")
+            .file(
+                "/sys/block/nvme0n1/device/model",
+                "Samsung SSD 990 PRO 1TB\n",
+            )
+            .file("/sys/block/nvme0n1/nvme0n1p1/dev", "259:1\n")
+            .file("/sys/block/nvme0n1/nvme0n1p1/partition", "1\n")
+            .file("/sys/block/nvme0n1/nvme0n1p1/size", "4\n")
+            .dir("/sys/block/nvme0n1/nvme0n1p1/holders")
+            .file("/dev/nvme0n1p1", [0u8; 2048])
+            .file(
+                "/proc/self/mountinfo",
+                "22 1 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n",
+            )
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        fx.add_stick(disk, kind, None);
+        fx
+    }
+
+    /// Another stick, DISK, attached as KIND, with `stick_id` ID.
+    pub fn add_stick(&mut self, disk: &str, kind: StickKind, id: Option<&str>) {
+        let (major, minor) = if kind == StickKind::Loop {
+            (7, self.next_devno)
+        } else {
+            (8, self.next_devno)
+        };
+        self.next_devno += 16;
+        let base = format!("/sys/block/{disk}");
+        if kind == StickKind::Usb {
+            let real = format!(
+                "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-{minor}/2-{minor}:1.0/host6/target6:0:0/6:0:0:0/block/{disk}"
+            );
+            self.tree.dir(&real).symlink(
+                &base,
+                &format!(
+                    "../devices/pci0000:00/0000:00:14.0/usb2/2-{minor}/2-{minor}:1.0/host6/target6:0:0/6:0:0:0/block/{disk}"
+                ),
+            );
+        }
+        let total = 64 + 2048 + SECTORS + 2048;
+        self.tree
+            .file(&format!("{base}/dev"), format!("{major}:{minor}\n"))
+            .file(&format!("{base}/size"), format!("{total}\n"))
+            .file(
+                &format!("{base}/removable"),
+                if kind == StickKind::Removable {
+                    "1\n"
+                } else {
+                    "0\n"
+                },
+            )
+            .dir(&format!("{base}/holders"))
+            .file(&format!("/dev/{disk}"), "");
+        if kind != StickKind::Loop {
+            let serial = if self.next_devno == 48 {
+                "AA0001"
+            } else {
+                "BB0001"
+            };
+            self.tree
+                .dir(&format!("{base}/device"))
+                .file(&format!("{base}/device/model"), "Cruzer Blade    \n")
+                .file(
+                    &format!("/run/udev/data/b{major}:{minor}"),
+                    format!("E:ID_SERIAL_SHORT={serial}\n"),
+                );
+        }
+        for (n, sectors) in [(1u32, 2048u64), (2, 1024), (3, SECTORS)] {
+            let p = part_name(disk, n);
+            let devno = format!("{major}:{}", minor + n);
+            self.tree
+                .file(&format!("{base}/{p}/dev"), format!("{devno}\n"))
+                .file(&format!("{base}/{p}/partition"), format!("{n}\n"))
+                .file(&format!("{base}/{p}/size"), format!("{sectors}\n"))
+                .dir(&format!("{base}/{p}/holders"));
+            if n == 1 {
+                let mut iso = vec![0u8; 34816];
+                if kind == StickKind::Usb {
+                    self.tree.file(
+                        &format!("/run/udev/data/b{devno}"),
+                        "E:ID_FS_TYPE=iso9660\n",
+                    );
+                } else {
+                    iso[32769..32774].copy_from_slice(b"CD001");
+                }
+                self.tree.file(&format!("/dev/{p}"), &iso);
+                self.markers.insert(format!("/dev/{p}"), Some(marker()));
+            }
+        }
+        let files = TempDir::new("bko-backup-stick-config");
+        let sj = bko_holt::stick::sample::stick_json().replace(
+            "\"9d8c7b6a-0000-4000-8000-000000000001\"",
+            &id.map_or_else(|| "null".to_string(), |i| format!("\"{i}\"")),
+        );
+        for (p, b) in [
+            ("backotter/stick.json", sj.as_str()),
+            (
+                "backotter/settings.json",
+                bko_holt::stick::sample::SETTINGS_SHIPPED,
+            ),
+            ("README.txt", "BackOtter\n"),
+        ] {
+            let p = files.path().join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        }
+        std::fs::create_dir_all(files.path().join("backotter/machines")).unwrap();
+        let dev = format!("/dev/{}", part_name(disk, 3));
+        self.parts.insert(
+            dev.clone(),
+            Part {
+                files,
+                serial: SERIAL,
+                label: LABEL.into(),
+                broken: false,
+            },
+        );
+        self.pack(&dev);
+    }
+
+    fn config_dev(disk: &str) -> String {
+        format!("/dev/{}", part_name(disk, 3))
+    }
+
+    /// The config partition's image made again from its folder.
+    fn pack(&self, dev: &str) {
+        let p = &self.parts[dev];
+        let img = if p.broken {
+            vec![0u8; 4096]
+        } else {
+            fat16(
+                u16::try_from(SECTORS).unwrap(),
+                p.serial,
+                &p.label,
+                &nodes(p.files.path()),
+            )
+        };
+        self.tree.file(dev, img);
+    }
+
+    /// The files on DISK's config partition, read through bko-holt's FAT
+    /// reader: path, bytes.
+    pub fn files(&self, disk: &str) -> BTreeMap<String, Vec<u8>> {
+        let b = std::fs::read(self.tree.p(&Self::config_dev(disk))).unwrap();
+        let src = MemSource(b);
+        let vol = Volume::open(&src).unwrap();
+        let mut out = BTreeMap::new();
+        walk(&vol, None, "", &mut out);
+        out
+    }
+
+    /// A file put on DISK's config partition.
+    pub fn put(&mut self, disk: &str, path: &str, b: &[u8]) {
+        let dev = Self::config_dev(disk);
+        let p = self.parts[&dev].files.path().join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b).unwrap();
+        self.pack(&dev);
+    }
+
+    /// The stick find.rs takes, alone and passing.
+    pub fn the_stick(&mut self) -> Stick {
+        let f = super::find::find(self, &Ask::default(), Level::Write);
+        match super::find::choose(&f, None) {
+            super::find::Choice::One(s) => s.clone(),
+            other => panic!("no one stick: {other:?} {f:?}"),
+        }
+    }
+
+    pub fn busy(&mut self, disk: &str, how: Busy) {
+        let base = format!("/sys/block/{disk}");
+        let p3 = part_name(disk, 3);
+        let p2 = part_name(disk, 2);
+        let devno = self.sys.read_trim(&format!("{base}/{p3}/dev")).unwrap();
+        let devno2 = self.sys.read_trim(&format!("{base}/{p2}/dev")).unwrap();
+        let mi = self.sys.read("/proc/self/mountinfo").unwrap();
+        match how {
+            Busy::Mounted => {
+                self.tree.file(
+                    "/proc/self/mountinfo",
+                    format!("{mi}40 22 {devno} / /media/m/BACKOTTER rw - vfat /dev/{p3} rw\n"),
+                );
+            }
+            Busy::Own => {
+                self.tree.file(
+                    "/proc/self/mountinfo",
+                    format!("{mi}40 22 {devno} / /run/bko-backup/stick rw - vfat /dev/{p3} rw\n"),
+                );
+            }
+            Busy::Holder => {
+                self.tree.dir(&format!("{base}/{p3}/holders/dm-3"));
+            }
+            Busy::Swap => {
+                let s = self.sys.read("/proc/swaps").unwrap();
+                self.tree.file(
+                    "/proc/swaps",
+                    format!("{s}/dev/{p2}\tpartition\t524284\t0\t-2\n"),
+                );
+            }
+            Busy::Zfs => {
+                self.tree.file(
+                    &format!("/run/udev/data/b{devno2}"),
+                    "E:ID_FS_TYPE=zfs_member\n",
+                );
+            }
+        }
+    }
+
+    pub fn drop_config_partition(&mut self, disk: &str) {
+        let p = self
+            .tree
+            .p(&format!("/sys/block/{disk}/{}", part_name(disk, 3)));
+        std::fs::remove_dir_all(p).unwrap();
+    }
+
+    pub fn resize_config_partition(&mut self, disk: &str, sectors: u64) {
+        self.tree.file(
+            &format!("/sys/block/{disk}/{}/size", part_name(disk, 3)),
+            format!("{sectors}\n"),
+        );
+    }
+
+    pub fn bad_fat(&mut self, disk: &str, bad: BadFat) {
+        let dev = Self::config_dev(disk);
+        {
+            let p = self.parts.get_mut(&dev).unwrap();
+            let sj = p.files.path().join("backotter/stick.json");
+            match bad {
+                BadFat::Serial => p.serial = 0x1234_5678,
+                BadFat::Label => p.label = "NO NAME".into(),
+                BadFat::NoStickJson => std::fs::remove_file(sj).unwrap(),
+                BadFat::OtherImage => {
+                    let t = std::fs::read_to_string(&sj).unwrap();
+                    std::fs::write(&sj, t.replace(IMAGE_ID, BABBAGE)).unwrap();
+                }
+                BadFat::NotFat => p.broken = true,
+            }
+        }
+        self.pack(&dev);
+    }
+
+    pub fn marker_text(&mut self, dev: &str, text: &str) {
+        self.markers.insert(dev.into(), Some(text.into()));
+    }
+
+    pub fn no_marker(&mut self, dev: &str) {
+        self.markers.insert(dev.into(), None);
+    }
+
+    /// The partitions whose marker was read.
+    pub fn markers_read(&self) -> &[String] {
+        &self.read
+    }
+
+    /// Each mount made: "DEV rw" or "DEV ro".
+    pub fn mounts(&self) -> &[String] {
+        &self.log
+    }
+
+    /// The partition mounted now.
+    pub fn mounted(&self) -> Option<&str> {
+        self.mounted.as_deref()
+    }
+
+    pub fn uuids_made(&self) -> usize {
+        self.uuids
+    }
+}
+
+impl Media for Fixture {
+    fn sys(&self) -> &Sys {
+        &self.sys
+    }
+
+    fn marker(&mut self, dev: &str) -> Result<Option<String>, String> {
+        self.read.push(dev.into());
+        Ok(self.markers.get(dev).cloned().flatten())
+    }
+
+    fn mount(&mut self, dev: &str, rw: bool) -> Result<PathBuf, String> {
+        assert!(self.mounted.is_none(), "one mount at a time");
+        let p = self
+            .parts
+            .get(dev)
+            .ok_or_else(|| format!("{dev}: no such partition"))?;
+        if p.broken {
+            return Err(format!("{dev}: wrong fs type, bad superblock"));
+        }
+        self.log
+            .push(format!("{dev} {}", if rw { "rw" } else { "ro" }));
+        self.mounted = Some(dev.into());
+        Ok(p.files.path().to_path_buf())
+    }
+
+    fn unmount(&mut self) -> Result<(), String> {
+        let dev = self.mounted.take().ok_or("nothing mounted")?;
+        self.pack(&dev);
+        Ok(())
+    }
+
+    fn free(&self, _at: &Path) -> Option<u64> {
+        Some(self.free)
+    }
+
+    fn fsck(&mut self, dev: &str, fix: bool) -> Result<i32, String> {
+        self.fsck_log
+            .push(format!("{} {dev}", if fix { "-a" } else { "-n" }));
+        Ok(if fix { self.fsck.0 } else { self.fsck.1 })
+    }
+
+    fn mkfs(&mut self, dev: &str, label: &str, serial: &str) -> Result<(), String> {
+        self.mkfs_log.push(format!("{dev} {label} {serial}"));
+        let p = self.parts.get_mut(dev).ok_or("no such partition")?;
+        let files = TempDir::new("bko-backup-stick-config");
+        p.files = files;
+        p.serial = u32::from_str_radix(serial, 16).map_err(|e| e.to_string())?;
+        p.label = label.into();
+        p.broken = false;
+        self.pack(dev);
+        Ok(())
+    }
+
+    fn confirm(&mut self, prompt: &str) -> bool {
+        self.asked.push(prompt.into());
+        self.yes
+    }
+
+    fn new_uuid(&mut self) -> Result<String, String> {
+        self.uuids += 1;
+        Ok(NEW_ID.into())
+    }
+}

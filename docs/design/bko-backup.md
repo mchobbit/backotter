@@ -429,7 +429,7 @@ root).*  Where this section left it open:
   this machine's is refused (exit 3, `another_machine`, "`setup
   --new-id`"); one with no snapshot is adopted only when confirmed, as
   every empty repository.  A plugged-in stick's `root-<uuid>` isn't looked
-  for (BB10, said).
+  for (open question 18; not built in BB10 either, said).
 - Adoption (step 5): the repository there is probed with a password no
   one types (wrong password: there; no config: none).  An existing one
   is opened with the password typed (three tries; an answers file's
@@ -489,7 +489,7 @@ root).*  Where this section left it open:
   run opens it); the last 5 runs' result.json, the newest checked
   snapshot (and its system.json's `sequence`), the `bko-unchecked` ones,
   `bko-damaged` tags, the damage mark, each stick against that sequence
-  (none until BB10), the timer's next elapse or the cron file's time.  A
+  (`sticks.json`, written since BB10), the timer's next elapse or the cron file's time.  A
   repository it can't open is said with its code; exit 0 whenever it
   could tell, 2 when not set up.  `status --json` is `bko-backup-status`.
   A local target's repository is shown as `backotter/machines/ID/repo
@@ -750,8 +750,8 @@ this spec left it open, and what later steps fill in:
   in every result and in system.json's capture table (`live`, a hint's
   or an unmounted dataset `quiescent`; built since for btrfs, see
   "Consistency model", BB8 part 1); forget and prune (14: BB11):
-  none run, said in every result; the stick (16: BB10): none written,
-  said unless `--no-stick`; a REST login (BB12): refused (exit 1);
+  none run, said in every result; the stick (16): built in BB10 ("Stick
+  update"); a REST login (BB12): refused (exit 1);
   open question 14's inconsistent tag: BB8.  Setup (BB7) records
   whether recovery words exist: README.txt says none until then.
 - After `check --repair` takes a pack out, the next backup's parent
@@ -1725,6 +1725,100 @@ After a pass, if a stick is plugged in (`--no-stick` skips it):
 
 A failed stick write doesn't change the backup's result; `status` says the
 stick is behind.  `bko-backup stick` writes it later.
+
+*Built (BB10: backup/src/stick/ (find.rs the five conditions, write.rs
+`Room`, `stick_write` and `write_steps` carried out, good.rs the
+warnings past `schema_warnings`, cmd.rs `bko-backup stick`, `stick
+repair` and the run's steps, live.rs the machine's mounts and tools,
+fixture.rs a test machine's sticks), wired into run/mod.rs steps 6, 8
+and 16; tests/stick_whole.rs, and tests/run_whole.rs's second run with
+a stick plugged in.)*  Where this spec left it open:
+- Finding: every whole disk in `/sys/block` with a `device` (loop, zram
+  and the like only when `--allow-fixed-disk` names them); partition 1
+  an ISO 9660 by udev's `ID_FS_TYPE` or its `CD001` at byte 32769, then
+  mounted read-only at `/run/bko-backup/stick-iso` for the marker; a
+  marker whose `platform` isn't `linux` refused (`not_linux`).  The
+  config partition is read by bko-holt's FAT reader off its device,
+  nothing mounted: serial (case aside), the boot sector's or the root
+  directory's label, `stick.json` a `backotter-stick` of the marker's
+  `image_id`; `stick_id` read only when it is a UUID.  In use: a
+  partition or the disk in mountinfo (by device number or source)
+  except under `/run/bko-backup` (the run's own target on a stick
+  stays fine), a holder, swap, udev's `zfs_member`.  USB: the sysfs
+  path through `/usb`, or udev's `ID_BUS=usb`; removable: sysfs's
+  `removable`.  `--stick ID` matches a `stick_id`, the disk's name,
+  `/dev/NAME` or its serial (udev's `ID_SERIAL_SHORT`, else sysfs's);
+  a refused stick named is said with its refusal.  Refusal codes:
+  `not_linux`, `file_copied`, `repartitioned`, `reformatted`,
+  `unreadable`, `in_use`, `fixed_disk` (exit 3); none plugged in
+  `no_stick` (4); several `several_sticks`, a name that matches none
+  `no_such_stick` (2).
+- Writing: refused, nothing written, when the machine's folder holds a
+  system.json naming another `machine.install_id`
+  (`stick_other_machine`), or one of the same `repository_id` with a
+  later `sequence` (`stick_newer`: another copy of the machine wrote
+  it).  The stick holding these very bytes with a matching `.sha256`
+  (and no copy to remove) is `up_to_date`: nothing written.  `Room`'s
+  cluster is the boot sector's (bytes per sector times sectors per
+  cluster), its free bytes statvfs's; `others` any other folder in
+  `machines/` (case aside), `reports` the files named as bko-rescue
+  names them (`bko-report-YYYYMMDD-HHMMSS[-UNREDACTED].txt`).
+  `stick.json`'s `stick_id` is written (`.new`, fsynced, renamed, the
+  folder fsynced) after every check and before the first step; a stop
+  (the signal flag) is heeded only until then: once the steps begin
+  they run to their end (`write_steps`' order is what makes a cut-off
+  write safe).  `WriteSum` is written in place and fsynced (a cut-off
+  one fails its check on the stick, as bko-rescue says).  Then
+  unmounted, mounted again read-only, the bytes, the `.sha256` and
+  `stick_id` checked, unmounted.  Mount options are bko-holt's
+  (`flush,nosuid,nodev,noexec`; read-only `ro,nosuid,nodev,noexec`),
+  at `/run/bko-backup/stick`.
+- Warnings, said and the stick still written: `schema_warnings` (of
+  the file written), `stick_room_short`, `zfs_features_unknown` (an
+  entry of `requirements.zfs_features` not in the marker's
+  `zfs.features`, every one when `zfs` is null), `kernel_newer` (a
+  newer major.minor than the marker's `kernel`), `bcachefs_secure_boot`
+  (a `type`/`fstype` of `bcachefs` anywhere in `layout`, and
+  `os.secure_boot` true; a copy without its layout can't tell).
+- The run: step 8 reads each passing stick's copy of this machine's
+  system.json (sum-checked, its `machine.install_id` this machine's)
+  for `layouts_since` (`stick_since`) and for `sequence` (an own
+  system.json the run reads); a dry run says which stick it would
+  write, or why none; step 16 writes after a pass (a partial one too:
+  the snapshot is checked), to the one stick that passes, and never
+  changes the result; its line is a note, and result.json's `stick` is
+  the write's `{stick, stick_id, answer, sequence, warnings}` (null
+  when none).  `--no-stick` skips all three.  Several sticks: none
+  written, listed, `bko-backup stick --stick ID` named.
+- `sticks.json`: one entry per `stick_id`, replaced at each write that
+  leaves this machine's copy on it (`whole`, `without_layout`,
+  `up_to_date`); `removed_old` leaves it as it was, so `status` keeps
+  saying the stick is behind.
+- `bko-backup stick`: the lock and the namespace as `check`; the stick
+  found first (no stick: exit 4 before the repository is reached), then
+  the repository opened as a dry run opens it, and the newest snapshot
+  with no label and neither `bko-unchecked` nor `bko-damaged` (any
+  host name: one repository per machine) has its system.json dumped;
+  its `machine.install_id` must be this machine's (exit 3
+  `install_id_mismatch`).
+- `stick repair`: the lock and the namespace; the stick's checks are
+  the marker, partition N's size, not in use and removable or USB (a
+  fixed disk is never repaired); `fsck.vfat -a`, then `fsck.vfat -n`
+  (`fsck.fat`, `dosfsck` when that is missing); clean and the
+  partition's identity right: done.  Else, at a terminal only, after
+  `YES`: `mkfs.vfat -F 16 -n LABEL -i SERIAL` (the marker's), then
+  `backotter/machines/`, `stick.json` (its `stick_id` kept when the old
+  `stick.json` could still be read, whatever else was wrong, else
+  null), and the shipped `settings.json` and `README.txt`
+  (stick/config-partition/, built in), then checked as a write checks
+  it.  Every other file on the partition goes, said (bin/ too:
+  bko-stick-backup's).  No terminal or no `YES`: exit 3
+  `not_confirmed`, nothing formatted.
+- Left out: setup's adoption of a stick's `root-<uuid>` (open question
+  18); the QEMU stick cases of "Testing" (a stick image attached to a
+  guest as USB): the tests here are a test machine's sysfs, udev and
+  mount table over real FAT16 images, read back by bko-holt's
+  `stick` document and `copy_layout` as bko-rescue reads them.
 
 ## Restore path
 

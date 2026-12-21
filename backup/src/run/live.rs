@@ -81,6 +81,10 @@ pub const TARGET_DIR: &str = "/run/bko-backup/target";
 /// The machine.
 pub struct System {
     paths: Paths,
+    /// The rescue sticks' machinery, made at its first use (after `start`:
+    /// in the namespace).  Before the lock and the namespace, so that its
+    /// mount goes first.
+    stick: Option<crate::stick::live::Live>,
     lock: Option<lock::Lock>,
     namespace: Option<ns::Namespace>,
     tree: Option<build::Tree>,
@@ -102,6 +106,7 @@ impl Default for System {
     fn default() -> Self {
         System {
             paths: Paths::system(),
+            stick: None,
             lock: None,
             namespace: None,
             tree: None,
@@ -545,6 +550,13 @@ impl Host for System {
 
     fn package_marks(&mut self, paths: &[String]) -> std::collections::BTreeMap<String, String> {
         snap::listing::package_marks(Path::new("/"), paths)
+    }
+
+    fn stick_media(&mut self) -> Option<&mut dyn crate::stick::Media> {
+        Some(
+            self.stick
+                .get_or_insert_with(crate::stick::live::Live::default),
+        )
     }
 
     fn sync_target(&self) -> Option<String> {

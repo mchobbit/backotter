@@ -1,0 +1,793 @@
+//! Finding the rescue stick plugged into the running system
+//! (stick-config.md, "Finding the stick at backup time"; bko-backup.md,
+//! "Stick update" step 1).  A stick is a whole disk that passes all of:
+//!
+//! 1. its partition 1 is an ISO 9660 (udev's `ID_FS_TYPE`, or the volume
+//!    descriptor's `CD001`) holding a readable `/.disk/backotter.json`,
+//!    the image marker (mounted read-only, `nosuid,nodev,noexec`, in the
+//!    tool's namespace: `Media::marker`);
+//! 2. partition `config_partition.number` is there with exactly the
+//!    recorded size, is FAT with the recorded label and serial, and holds
+//!    `backotter/stick.json` whose `image_id` is the marker's (read off its
+//!    device by bko-holt's FAT reader: nothing is mounted for it);
+//! 3. nothing on the disk is in use: no partition mounted (but by the tool
+//!    itself, under `/run/bko-backup`), no holders in sysfs (md, LVM,
+//!    LUKS, device-mapper), no swap, no ZFS member;
+//! 4. it is removable or on USB, else `--allow-fixed-disk /dev/X` names
+//!    exactly that disk;
+//! 5. exactly one disk passes, else they are listed and `--stick ID`
+//!    chooses (`choose`).  None is ever picked by its kernel name alone.
+//!
+//! A marker with no partition of its number: "written with a file-copying
+//! tool, write the image raw"; a partition that's there but different:
+//! "repartitioned or reformatted since writing".  Only Linux images are
+//! looked for (their partition 1 is the ISO 9660); one whose marker names
+//! another platform is refused (it can't restore this machine).
+//!
+//! `stick repair` (`Level::Repair`) takes a stick whose config partition
+//! has the marker's number and size, whatever its file system holds.
+
+use super::{Media, SMALL_MAX, STICK_JSON};
+use bko_holt::bytes::ByteSource;
+use bko_holt::json::Value;
+use bko_holt::stick::Marker;
+use bko_holt::sys::Sys;
+
+/// The command line's choice of stick.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ask {
+    /// `--stick ID`: a stick's `stick_id`, its disk's kernel name (`sdc`,
+    /// `/dev/sdc`), or its serial.
+    pub stick: Option<String>,
+    /// `--allow-fixed-disk /dev/X`.
+    pub allow_fixed: Option<String>,
+}
+
+/// What a stick must pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// All five conditions: a stick to write.
+    Write,
+    /// The config partition's number and size only, not its file system
+    /// (`stick repair`, stick-config.md "Repairing the config partition").
+    Repair,
+}
+
+/// A partition of a disk, as sysfs has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub number: u32,
+    pub name: String,
+    pub devno: String,
+    pub bytes: u64,
+}
+
+/// A whole disk, as sysfs, udev and the mount table have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disk {
+    pub name: String,
+    pub devno: String,
+    pub bytes: u64,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub removable: bool,
+    pub usb: bool,
+    pub parts: Vec<Part>,
+    /// Why it is in use (condition 3), one phrase each; none: it isn't.
+    pub in_use: Vec<String>,
+}
+
+impl Disk {
+    /// How a person tells it apart: `/dev/sdc (SanDisk Cruzer, 16.0 GB,
+    /// serial 4C53...)`.
+    pub fn words(&self) -> String {
+        #[allow(clippy::cast_precision_loss, reason = "a size to one decimal")]
+        let gb = self.bytes as f64 / 1e9;
+        let mut w = vec![self.model.clone().unwrap_or_else(|| "no model".into())];
+        w.push(format!("{gb:.1} GB"));
+        if let Some(s) = &self.serial {
+            w.push(format!("serial {s}"));
+        }
+        format!("/dev/{} ({})", self.name, w.join(", "))
+    }
+}
+
+/// Why a stick isn't written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// `not_linux`, `file_copied`, `repartitioned`, `reformatted`,
+    /// `unreadable`, `in_use` or `fixed_disk`.
+    pub code: &'static str,
+    pub why: String,
+}
+
+fn no(code: &'static str, why: impl Into<String>) -> Refusal {
+    Refusal {
+        code,
+        why: why.into(),
+    }
+}
+
+/// A disk carrying a `BackOtter` image marker, and whether it passes.
+#[derive(Debug, Clone)]
+pub struct Stick {
+    pub disk: Disk,
+    pub marker: Marker,
+    /// The marker as a document (its `kernel` and `zfs`, for good.rs).
+    pub marker_doc: Value,
+    /// The config partition's device (`/dev/sdc3`); empty when the disk
+    /// has no partition of the marker's number.
+    pub config_dev: String,
+    /// `stick.json`'s `stick_id`, when it could be read and is a UUID.
+    pub stick_id: Option<String>,
+    /// None: it passes.
+    pub refused: Option<Refusal>,
+}
+
+impl Stick {
+    /// The disk's words, and its `stick_id` when it has one.
+    pub fn words(&self) -> String {
+        match &self.stick_id {
+            Some(id) => format!("{}, stick {id}", self.disk.words()),
+            None => self.disk.words(),
+        }
+    }
+}
+
+/// Every disk carrying a marker, and the lines about disks whose
+/// partition 1 or marker couldn't be read.
+#[derive(Debug, Clone, Default)]
+pub struct Finding {
+    pub sticks: Vec<Stick>,
+    pub unreadable: Vec<String>,
+}
+
+/// KEY in udev's record of the block device DEVNO (`/run/udev/data/bM:N`,
+/// its `E:KEY=VALUE` lines, as lsblk reads them).
+fn udev(sys: &Sys, devno: &str, key: &str) -> Option<String> {
+    let t = sys.read(&format!("/run/udev/data/b{devno}"))?;
+    let want = format!("E:{key}=");
+    t.lines()
+        .find_map(|l| l.strip_prefix(&want))
+        .map(str::to_string)
+        .filter(|v| !v.is_empty())
+}
+
+fn trimmed(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// The tool's own mounts (`Media`'s, the run's target): under its
+/// namespace's folder.
+fn own_mount(target: &str) -> bool {
+    target == crate::ns::RUN_DIR
+        || target
+            .strip_prefix(crate::ns::RUN_DIR)
+            .is_some_and(|r| r.starts_with('/'))
+}
+
+/// Every whole disk with hardware behind it (`/sys/block/NAME/device`),
+/// and ALSO (a kernel name, `loop0`) whatever it is: the disk
+/// `--allow-fixed-disk` names, a loop device in a test.
+pub fn disks(sys: &Sys, also: Option<&str>) -> Vec<Disk> {
+    let mounts =
+        bko_holt::mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap_or_default());
+    let swaps: Vec<String> = sys
+        .read("/proc/swaps")
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect();
+    let mut out = Vec::new();
+    let mut names = sys.list("/sys/block");
+    names.sort();
+    for name in names {
+        let base = format!("/sys/block/{name}");
+        if !sys.exists(&format!("{base}/device")) && also != Some(name.as_str()) {
+            continue;
+        }
+        let Some(devno) = sys.read_trim(&format!("{base}/dev")) else {
+            continue;
+        };
+        let mut parts: Vec<Part> = sys
+            .list(&base)
+            .into_iter()
+            .filter_map(|c| {
+                let p = format!("{base}/{c}");
+                let number = u32::try_from(sys.read_u64(&format!("{p}/partition"))?).ok()?;
+                Some(Part {
+                    number,
+                    devno: sys.read_trim(&format!("{p}/dev"))?,
+                    bytes: sys.read_u64(&format!("{p}/size"))? * 512,
+                    name: c,
+                })
+            })
+            .collect();
+        parts.sort_by_key(|p| p.number);
+        let mut in_use = Vec::new();
+        let devs: Vec<(String, String)> = std::iter::once((name.clone(), devno.clone()))
+            .chain(parts.iter().map(|p| (p.name.clone(), p.devno.clone())))
+            .collect();
+        for m in &mounts {
+            if own_mount(&m.target) {
+                continue;
+            }
+            if let Some((n, _)) = devs
+                .iter()
+                .find(|(n, d)| m.devno == *d || m.source == format!("/dev/{n}"))
+            {
+                in_use.push(format!("/dev/{n} is mounted at {}", m.target));
+            }
+        }
+        for (n, _) in &devs {
+            let holders = if *n == name {
+                format!("{base}/holders")
+            } else {
+                format!("{base}/{n}/holders")
+            };
+            for h in sys.list(&holders) {
+                in_use.push(format!("/dev/{n} is held by {h}"));
+            }
+            if swaps.iter().any(|s| *s == format!("/dev/{n}")) {
+                in_use.push(format!("/dev/{n} is swap in use"));
+            }
+        }
+        for (n, d) in &devs {
+            if udev(sys, d, "ID_FS_TYPE").as_deref() == Some("zfs_member") {
+                in_use.push(format!("/dev/{n} is part of a ZFS pool"));
+            }
+        }
+        in_use.dedup();
+        let usb = sys.readlink(&base).is_some_and(|t| t.contains("/usb"))
+            || udev(sys, &devno, "ID_BUS").as_deref() == Some("usb");
+        out.push(Disk {
+            bytes: sys.read_u64(&format!("{base}/size")).unwrap_or(0) * 512,
+            model: trimmed(sys.read(&format!("{base}/device/model")))
+                .or_else(|| trimmed(udev(sys, &devno, "ID_MODEL"))),
+            serial: trimmed(udev(sys, &devno, "ID_SERIAL_SHORT"))
+                .or_else(|| trimmed(sys.read(&format!("{base}/device/serial")))),
+            removable: sys.read_u64(&format!("{base}/removable")) == Some(1),
+            usb,
+            parts,
+            in_use,
+            devno,
+            name,
+        });
+    }
+    out
+}
+
+/// The ISO 9660 primary volume descriptor's signature, 32769 bytes in.
+const ISO_MAGIC: &[u8] = b"CD001";
+
+/// D's partition 1 when it is an ISO 9660: its device.
+fn iso_partition(sys: &Sys, d: &Disk) -> Option<String> {
+    let p = d.parts.iter().find(|p| p.number == 1)?;
+    let dev = format!("/dev/{}", p.name);
+    if udev(sys, &p.devno, "ID_FS_TYPE").as_deref() == Some("iso9660") {
+        return Some(dev);
+    }
+    let src = sys.open_dev(&dev)?;
+    (src.read_exact_at(32769, ISO_MAGIC.len()).as_deref() == Some(ISO_MAGIC)).then_some(dev)
+}
+
+/// The sticks plugged in, each judged at LEVEL; ASK's `allow_fixed`
+/// (resolved by the media) is the one fixed disk that may pass.
+pub fn find(m: &mut dyn Media, ask: &Ask, level: Level) -> Finding {
+    let allow = ask.allow_fixed.as_deref().map(|d| m.resolve(d));
+    let also = allow
+        .as_deref()
+        .and_then(|a| a.strip_prefix("/dev/"))
+        .map(str::to_string);
+    let found: Vec<(Disk, String)> = disks(m.sys(), also.as_deref())
+        .into_iter()
+        .filter_map(|d| iso_partition(m.sys(), &d).map(|p| (d, p)))
+        .collect();
+    let mut f = Finding::default();
+    for (d, p1) in found {
+        let text = match m.marker(&p1) {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(e) => {
+                f.unreadable
+                    .push(format!("{}: its partition 1 can't be read: {e}", d.words()));
+                continue;
+            }
+        };
+        let parsed = bko_holt::json::parse(&text)
+            .map_err(|e| format!("isn't JSON ({e:?})"))
+            .and_then(|v| bko_holt::stick::parse_marker(&text).map(|mk| (mk, v)));
+        let (marker, doc) = match parsed {
+            Ok(x) => x,
+            Err(e) => {
+                f.unreadable.push(format!(
+                    "{}: its image marker (/.disk/backotter.json) {e}",
+                    d.words()
+                ));
+                continue;
+            }
+        };
+        f.sticks
+            .push(judge(m.sys(), d, marker, doc, allow.as_deref(), level));
+    }
+    f
+}
+
+/// Conditions 2 to 4 for the disk D whose marker is MARKER.
+pub fn judge(
+    sys: &Sys,
+    d: Disk,
+    marker: Marker,
+    doc: Value,
+    allow: Option<&str>,
+    level: Level,
+) -> Stick {
+    let mut s = Stick {
+        disk: d,
+        marker,
+        marker_doc: doc,
+        config_dev: String::new(),
+        stick_id: None,
+        refused: None,
+    };
+    s.refused = refusal(sys, &mut s, allow, level);
+    s
+}
+
+fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Option<Refusal> {
+    let n = s.marker.number;
+    let w = s.disk.words();
+    if let Some(p) = s.marker.platform.as_deref().filter(|p| *p != "linux") {
+        return Some(no(
+            "not_linux",
+            format!("{w}: its image restores {p} systems, not this Linux one"),
+        ));
+    }
+    let Some(part) = s.disk.parts.iter().find(|p| p.number == n) else {
+        return Some(no(
+            "file_copied",
+            format!(
+                "{w} has the image's files but no partition {n}: it was written with a file-copying tool (Rufus in ISO mode, Ventoy); write the image raw (dd, Etcher, GNOME Disks)"
+            ),
+        ));
+    };
+    s.config_dev = format!("/dev/{}", part.name);
+    let want = s.marker.sectors.saturating_mul(512);
+    if part.bytes != want {
+        return Some(no(
+            "repartitioned",
+            format!(
+                "{w}: partition {n} is {} bytes and the image made it {want}: the stick was repartitioned or reformatted since writing; write the image again",
+                part.bytes
+            ),
+        ));
+    }
+    let fat = read_config(sys, &s.config_dev, &s.marker);
+    s.stick_id = match &fat {
+        Ok(id) => id.clone(),
+        // For `stick repair`, which keeps it when it can still be read.
+        Err(_) => any_stick_id(sys, &s.config_dev),
+    };
+    if level == Level::Write {
+        if let Err(why) = fat {
+            return Some(no(
+                if why.starts_with("can't") {
+                    "unreadable"
+                } else {
+                    "reformatted"
+                },
+                format!("{w}: {} {why}", s.config_dev),
+            ));
+        }
+    }
+    let w = s.words();
+    if !s.disk.in_use.is_empty() {
+        return Some(no(
+            "in_use",
+            format!(
+                "{w} is in use ({}): unmount its partitions (or close what holds them) first",
+                s.disk.in_use.join("; ")
+            ),
+        ));
+    }
+    let named = allow == Some(format!("/dev/{}", s.disk.name).as_str());
+    if !(s.disk.removable || s.disk.usb || named) {
+        return Some(no(
+            "fixed_disk",
+            format!(
+                "{w} is neither removable nor on USB: to write it, name it, `bko-backup stick --allow-fixed-disk /dev/{}`",
+                s.disk.name
+            ),
+        ));
+    }
+    None
+}
+
+/// The config partition DEV read by bko-holt's FAT reader: its serial and
+/// label the marker's, its `stick.json` a `backotter-stick` for the
+/// marker's image.  Its `stick_id` when it is a UUID (null until the first
+/// write).
+///
+/// # Errors
+///
+/// Why it isn't the image's partition, in words ("can't ..." when it
+/// couldn't be read at all).
+pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, String> {
+    let again =
+        "repartitioned or reformatted since writing (`bko-backup stick repair` makes it again)";
+    let src = sys
+        .open_dev(dev)
+        .ok_or_else(|| "can't be opened for reading".to_string())?;
+    let vol = bko_holt::fatfs::Volume::open(&src)
+        .map_err(|e| format!("isn't a FAT file system this can read ({e}): {again}"))?;
+    let serial = vol.serial_text();
+    if !serial
+        .as_deref()
+        .is_some_and(|x| x.eq_ignore_ascii_case(&m.fat_serial))
+    {
+        return Err(format!(
+            "has FAT serial {}, not the image's {}: {again}",
+            serial.as_deref().unwrap_or("(none)"),
+            m.fat_serial
+        ));
+    }
+    let labels = [vol.boot_label.clone(), vol.dir_label()];
+    if !labels
+        .iter()
+        .flatten()
+        .any(|l| l.eq_ignore_ascii_case(&m.label))
+    {
+        return Err(format!("isn't labelled {}: {again}", m.label));
+    }
+    let e = vol
+        .find(STICK_JSON)
+        .map_err(|e| format!("can't be read ({e}): {again}"))?
+        .filter(|e| !e.dir)
+        .ok_or_else(|| format!("has no {STICK_JSON}: {again}"))?;
+    let b = vol
+        .read_file(&e, SMALL_MAX)
+        .map_err(|e| format!("{STICK_JSON} can't be read ({e}): {again}"))?;
+    let v = std::str::from_utf8(&b)
+        .ok()
+        .and_then(|t| bko_holt::json::parse(t).ok())
+        .filter(|v| v.get_str("format") == Some("backotter-stick"))
+        .ok_or_else(|| {
+            format!("has a {STICK_JSON} that isn't a backotter-stick document: {again}")
+        })?;
+    if v.get_str("image_id") != Some(m.image_id.as_str()) {
+        return Err(format!(
+            "has a {STICK_JSON} of image {}, and the marker's is {}: {again}",
+            v.get_str("image_id").unwrap_or("(none)"),
+            m.image_id
+        ));
+    }
+    Ok(v.get_str("stick_id")
+        .filter(|i| crate::installid::is_uuid(i))
+        .map(str::to_ascii_lowercase))
+}
+
+/// The `stick_id` in DEV's `backotter/stick.json`, whatever the rest of
+/// the partition is like: a FAT this can read, a `backotter-stick`
+/// document, a UUID.
+pub fn any_stick_id(sys: &Sys, dev: &str) -> Option<String> {
+    let src = sys.open_dev(dev)?;
+    let vol = bko_holt::fatfs::Volume::open(&src).ok()?;
+    let e = vol.find(STICK_JSON).ok()??;
+    let b = vol.read_file(&e, SMALL_MAX).ok()?;
+    let v = bko_holt::json::parse(std::str::from_utf8(&b).ok()?).ok()?;
+    (v.get_str("format") == Some("backotter-stick"))
+        .then(|| v.get_str("stick_id"))
+        .flatten()
+        .filter(|i| crate::installid::is_uuid(i))
+        .map(str::to_ascii_lowercase)
+}
+
+/// Which stick to use.
+#[derive(Debug)]
+pub enum Choice<'a> {
+    /// None passes (each refused one is in the finding).
+    None,
+    /// This one: it passes, or `--stick` named it and its refusal is said.
+    One(&'a Stick),
+    /// Several pass, and `--stick` named none of them, or named several.
+    Several(Vec<&'a Stick>),
+    /// `--stick` named no stick plugged in.
+    Unnamed,
+}
+
+/// Whether WANT (`--stick`) names S: its `stick_id`, its disk's kernel
+/// name or `/dev` path, or its serial.
+fn names(s: &Stick, want: &str) -> bool {
+    let w = want.trim();
+    s.stick_id
+        .as_deref()
+        .is_some_and(|i| i.eq_ignore_ascii_case(w))
+        || w == s.disk.name
+        || w.strip_prefix("/dev/") == Some(s.disk.name.as_str())
+        || s.disk.serial.as_deref() == Some(w)
+}
+
+/// Condition 5: the stick F leaves, WANT (`--stick`) choosing among them
+/// all (a refused one named is One, its refusal said by the caller).
+pub fn choose<'a>(f: &'a Finding, want: Option<&str>) -> Choice<'a> {
+    if let Some(w) = want {
+        let named: Vec<&Stick> = f.sticks.iter().filter(|s| names(s, w)).collect();
+        return match named.as_slice() {
+            [] => Choice::Unnamed,
+            [one] => Choice::One(one),
+            _ => Choice::Several(named),
+        };
+    }
+    let ok: Vec<&Stick> = f.sticks.iter().filter(|s| s.refused.is_none()).collect();
+    match ok.as_slice() {
+        [] => Choice::None,
+        [one] => Choice::One(one),
+        _ => Choice::Several(ok),
+    }
+}
+
+/// The list of SEVERAL said when `--stick` must choose (condition 5):
+/// each stick's `stick_id` (or "no stick ID yet"), disk, size and serial.
+pub fn listed(several: &[&Stick]) -> String {
+    several
+        .iter()
+        .map(|s| {
+            format!(
+                "{} [{}]",
+                s.disk.words(),
+                s.stick_id.as_deref().unwrap_or("no stick ID yet")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stick::fixture::{self, Fixture};
+
+    fn found(fx: &mut Fixture, ask: &Ask, level: Level) -> Finding {
+        find(fx, ask, level)
+    }
+
+    fn refused(f: &Finding) -> Vec<(&str, &'static str)> {
+        f.sticks
+            .iter()
+            .map(|s| {
+                (
+                    s.disk.name.as_str(),
+                    s.refused.as_ref().map_or("ok", |r| r.code),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_usb_stick_passes() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert_eq!(refused(&f), [("sdc", "ok")]);
+        let s = &f.sticks[0];
+        assert_eq!(s.config_dev, "/dev/sdc3");
+        assert_eq!(s.stick_id, None);
+        assert!(s.disk.usb && !s.disk.removable);
+        assert_eq!(s.disk.serial.as_deref(), Some("AA0001"));
+        assert!(matches!(choose(&f, None), Choice::One(_)));
+        // The system's own disk has no ISO 9660: never looked at further.
+        assert_eq!(fx.markers_read(), ["/dev/sdc1"]);
+    }
+
+    #[test]
+    fn removable_passes_fixed_needs_naming() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Removable);
+        assert_eq!(
+            refused(&found(&mut fx, &Ask::default(), Level::Write)),
+            [("sdc", "ok")]
+        );
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Fixed);
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert_eq!(refused(&f), [("sdc", "fixed_disk")]);
+        assert!(
+            f.sticks[0]
+                .refused
+                .as_ref()
+                .unwrap()
+                .why
+                .contains("--allow-fixed-disk /dev/sdc")
+        );
+        assert!(matches!(choose(&f, None), Choice::None));
+        let ask = Ask {
+            stick: None,
+            allow_fixed: Some("/dev/sdc".into()),
+        };
+        assert_eq!(
+            refused(&found(&mut fx, &ask, Level::Write)),
+            [("sdc", "ok")]
+        );
+        // Another disk named: still refused.
+        let ask = Ask {
+            stick: None,
+            allow_fixed: Some("/dev/sdd".into()),
+        };
+        assert_eq!(
+            refused(&found(&mut fx, &ask, Level::Write)),
+            [("sdc", "fixed_disk")]
+        );
+    }
+
+    #[test]
+    fn a_loop_device_only_when_named() {
+        let mut fx = Fixture::with_stick("loop7", fixture::StickKind::Loop);
+        assert!(
+            found(&mut fx, &Ask::default(), Level::Write)
+                .sticks
+                .is_empty()
+        );
+        let ask = Ask {
+            stick: None,
+            allow_fixed: Some("/dev/loop7".into()),
+        };
+        assert_eq!(
+            refused(&found(&mut fx, &ask, Level::Write)),
+            [("loop7", "ok")]
+        );
+    }
+
+    #[test]
+    fn in_use_refused() {
+        for (how, said) in [
+            (fixture::Busy::Mounted, "is mounted at /media/m/BACKOTTER"),
+            (fixture::Busy::Holder, "is held by dm-3"),
+            (fixture::Busy::Swap, "is swap in use"),
+            (fixture::Busy::Zfs, "part of a ZFS pool"),
+        ] {
+            let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+            fx.busy("sdc", how);
+            let f = found(&mut fx, &Ask::default(), Level::Write);
+            assert_eq!(refused(&f), [("sdc", "in_use")], "{how:?}");
+            let why = &f.sticks[0].refused.as_ref().unwrap().why;
+            assert!(why.contains(said), "{why}");
+            // Repair needs it unused too.
+            let f = found(&mut fx, &Ask::default(), Level::Repair);
+            assert_eq!(refused(&f), [("sdc", "in_use")], "{how:?}");
+        }
+        // The tool's own mount (the run's target on the stick) is no use.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.busy("sdc", fixture::Busy::Own);
+        assert_eq!(
+            refused(&found(&mut fx, &Ask::default(), Level::Write)),
+            [("sdc", "ok")]
+        );
+    }
+
+    #[test]
+    fn copied_repartitioned_reformatted() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.drop_config_partition("sdc");
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert_eq!(refused(&f), [("sdc", "file_copied")]);
+        assert!(
+            f.sticks[0]
+                .refused
+                .as_ref()
+                .unwrap()
+                .why
+                .contains("write the image raw")
+        );
+
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.resize_config_partition("sdc", 16384);
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert_eq!(refused(&f), [("sdc", "repartitioned")]);
+        assert_eq!(
+            refused(&found(&mut fx, &Ask::default(), Level::Repair)),
+            [("sdc", "repartitioned")]
+        );
+
+        for bad in [
+            fixture::BadFat::Serial,
+            fixture::BadFat::Label,
+            fixture::BadFat::NoStickJson,
+            fixture::BadFat::OtherImage,
+            fixture::BadFat::NotFat,
+        ] {
+            let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+            fx.bad_fat("sdc", bad);
+            let f = found(&mut fx, &Ask::default(), Level::Write);
+            assert_eq!(refused(&f), [("sdc", "reformatted")], "{bad:?}");
+            assert!(
+                f.sticks[0]
+                    .refused
+                    .as_ref()
+                    .unwrap()
+                    .why
+                    .contains("reformatted since writing"),
+                "{bad:?}"
+            );
+            // Repair takes it: the number and size are the image's.
+            assert_eq!(
+                refused(&found(&mut fx, &Ask::default(), Level::Repair)),
+                [("sdc", "ok")],
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markers_of_other_platforms_and_broken_ones() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.marker_text(
+            "/dev/sdc1",
+            &fixture::marker().replace("\"linux\"", "\"freebsd\""),
+        );
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert_eq!(refused(&f), [("sdc", "not_linux")]);
+
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.marker_text("/dev/sdc1", "{\"format\": \"backotter-image\"}");
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert!(f.sticks.is_empty());
+        assert!(
+            f.unreadable[0].contains("config_partition"),
+            "{:?}",
+            f.unreadable
+        );
+
+        // An ISO 9660 stick without a marker (an installer): not a stick.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.no_marker("/dev/sdc1");
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert!(f.sticks.is_empty() && f.unreadable.is_empty());
+    }
+
+    #[test]
+    fn two_sticks_need_naming() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.add_stick("sdd", fixture::StickKind::Removable, Some(fixture::STICK_B));
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert_eq!(refused(&f), [("sdc", "ok"), ("sdd", "ok")]);
+        let Choice::Several(s) = choose(&f, None) else {
+            panic!("several");
+        };
+        let l = listed(&s);
+        assert!(
+            l.contains("/dev/sdc") && l.contains(fixture::STICK_B),
+            "{l}"
+        );
+        assert!(l.contains("no stick ID yet"), "{l}");
+        for want in [fixture::STICK_B, "sdd", "/dev/sdd", "BB0001"] {
+            let Choice::One(one) = choose(&f, Some(want)) else {
+                panic!("{want}");
+            };
+            assert_eq!(one.disk.name, "sdd");
+        }
+        assert!(matches!(choose(&f, Some("sdz")), Choice::Unnamed));
+        // One of the two refused: the other is the one.
+        fx.busy("sdd", fixture::Busy::Mounted);
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        let Choice::One(one) = choose(&f, None) else {
+            panic!("one");
+        };
+        assert_eq!(one.disk.name, "sdc");
+        // Named, a refused one is still the one (its refusal said).
+        let Choice::One(one) = choose(&f, Some("sdd")) else {
+            panic!("named");
+        };
+        assert_eq!(one.refused.as_ref().unwrap().code, "in_use");
+    }
+
+    #[test]
+    fn the_stick_id_is_read() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.add_stick("sdd", fixture::StickKind::Usb, Some(fixture::STICK_B));
+        let f = found(&mut fx, &Ask::default(), Level::Write);
+        assert_eq!(f.sticks[1].stick_id.as_deref(), Some(fixture::STICK_B));
+        assert!(
+            f.sticks[1]
+                .words()
+                .ends_with(&format!("stick {}", fixture::STICK_B))
+        );
+    }
+}

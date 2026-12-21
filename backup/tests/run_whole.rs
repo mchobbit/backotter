@@ -110,6 +110,8 @@ struct Test {
     /// stopped rustic-bko (`HALT` set before the backup).
     faults: Option<snap::lvm::Faults>,
     halt: bool,
+    /// A rescue stick plugged in (BB10): a fixture's.
+    stick: Option<bko_backup::stick::fixture::Fixture>,
 }
 
 static HALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -117,6 +119,12 @@ static HALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 impl Host for Test {
     fn paths(&self) -> &Paths {
         &self.paths
+    }
+
+    fn stick_media(&mut self) -> Option<&mut dyn bko_backup::stick::Media> {
+        self.stick
+            .as_mut()
+            .map(|f| f as &mut dyn bko_backup::stick::Media)
     }
 
     fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
@@ -234,6 +242,65 @@ impl Host for Test {
     fn package_marks(&mut self, paths: &[String]) -> std::collections::BTreeMap<String, String> {
         snap::listing::package_marks(&self.tree, paths)
     }
+}
+
+fn stick_fixture() -> bko_backup::stick::fixture::Fixture {
+    bko_backup::stick::fixture::Fixture::with_stick(
+        "sdc",
+        bko_backup::stick::fixture::StickKind::Usb,
+    )
+}
+
+/// The run REP wrote the stick with the newest snapshot's own system.json
+/// (sequence SEQ), sticks.json says so, bko-holt's reader (bko-rescue's)
+/// takes it, and `bko-backup stick` then finds it up to date.
+fn stick_written(t: &mut Test, r: &Rustic, rep: &Report, seq: u64) {
+    use bko_backup::stick::{MACHINES, find};
+    let out = rep
+        .stick
+        .clone()
+        .unwrap_or_else(|| panic!("no stick: {:?}", rep.said));
+    assert_eq!(out.get_str("answer"), Some("whole"), "{}", out.compact());
+    assert_eq!(out.get_u64("sequence"), Some(seq));
+    let snap = r.snapshots().unwrap().into_iter().last().unwrap();
+    let bko_backup::rustic::Dumped::Bytes(own) =
+        r.dump(&snap.id, run::SYSTEM_JSON_AT, 64 << 20).unwrap()
+    else {
+        panic!("no system.json in {}", snap.id);
+    };
+    let files = t.stick.as_ref().unwrap().files("sdc");
+    let at = format!("{MACHINES}/{ID_A}/system.json");
+    assert_eq!(
+        files.get(&at),
+        Some(&own),
+        "the stick's copy is the snapshot's"
+    );
+    let sticks = std::fs::read_to_string(t.paths.state.join("sticks.json")).unwrap();
+    assert!(
+        sticks.contains(bko_backup::stick::fixture::NEW_ID),
+        "{sticks}"
+    );
+    // bko-rescue reads it as bko-holt's `stick` document.
+    let img = std::fs::read(t.stick.as_ref().unwrap().tree.p("/dev/sdc3")).unwrap();
+    let tree = bko_holt::stick::sample::linux_tree(&img, None);
+    let sys = bko_holt::sys::Sys::sysroot(tree.root(), true);
+    let (doc, code) = bko_holt::stick::document(&sys, None);
+    assert_eq!(code, 0, "{}", doc.compact());
+    let row = doc
+        .arr_at(&["machines"])
+        .iter()
+        .find(|m| m.get_str("install_id") == Some(ID_A))
+        .unwrap_or_else(|| panic!("{}", doc.compact()))
+        .clone();
+    assert_eq!(row.get_str("state"), Some("ok"), "{}", row.compact());
+    // `bko-backup stick`: the newest checked snapshot's, already there.
+    let mut rep2 = Report::default();
+    bko_backup::stick::cmd::stick(t, &find::Ask::default(), &mut rep2)
+        .unwrap_or_else(|e| panic!("{e:?} {:?}", rep2.said));
+    assert_eq!(
+        rep2.stick.as_ref().and_then(|v| v.get_str("answer")),
+        Some("up_to_date")
+    );
 }
 
 fn run(t: &mut Test, dry: bool) -> (Result<usize, Stop>, Report) {
@@ -447,6 +514,7 @@ fn whole_runs() {
         busy_calls: 0,
         after_read: Vec::new(),
         dump_writes: Vec::new(),
+        stick: None,
     };
     private_dir(&paths.work);
     let r = rustic(&t);
@@ -521,11 +589,8 @@ fn whole_runs() {
         "{:?}",
         rep.said
     );
-    assert!(
-        rep.said.iter().any(|l| l.contains("BB10")),
-        "{:?}",
-        rep.said
-    );
+    // A host with no sticks to look for: none written, nothing said.
+    assert!(rep.stick.is_none());
     // The capture table: ext4 / read live, the ESP listed and unchanged.
     assert_eq!(
         run::report::capture_line(&rep.capture),
@@ -732,9 +797,14 @@ fn whole_runs() {
     };
     let before = seq(&paths.state);
     write(&tree.join("srv/data/b"), &noise(3, 200_000));
+    // A rescue stick plugged in (BB10, Run step 16): written after the
+    // pass with the snapshot's own system.json.
+    t.stick = Some(stick_fixture());
     let (d, rep) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
     assert_eq!(seq(&paths.state), before + 1);
+    stick_written(&mut t, &r, &rep, before + 1);
+    t.stick = None;
 
     // Partial: a file it can't read (not as root).
     if bko_holt::sys::euid() != 0 {

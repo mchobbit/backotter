@@ -290,7 +290,7 @@ pub fn human(s: &Status) -> String {
         ));
     }
     if s.sticks.is_empty() {
-        o.push("no stick written yet (writing the stick is build step BB10)".into());
+        o.push("no stick written yet: a run writes a plugged-in rescue stick after each pass, `bko-backup stick` at any time".into());
     }
     for (w, behind) in &s.sticks {
         o.push(format!(
@@ -487,7 +487,7 @@ mod tests {
         );
         assert!(h.contains("can't be read now (target_absent)"), "{h}");
         assert!(h.contains("check --repair"), "{h}");
-        assert!(h.contains("BB10"), "{h}");
+        assert!(h.contains("no stick written yet"), "{h}");
         assert!(
             h.contains("LVM vg/srv (/srv) is read live since run 20261221-101500"),
             "{h}"

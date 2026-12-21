@@ -52,6 +52,17 @@ impl Redactor {
         }
     }
 
+    /// Learns a password as it is (the repository's, for what hooks
+    /// write: docs/design/bko-backup.md, "Hooks"), and percent-encoded.
+    pub fn learn_password(&mut self, pw: &str) {
+        self.learn(pw);
+        let mut enc = percent_encode(pw.as_bytes());
+        if enc != pw {
+            self.learn(&enc);
+        }
+        bko_holt::recovery::zeroize_string(&mut enc);
+    }
+
     fn learn(&mut self, s: &str) {
         if s.is_empty() || self.secrets.iter().any(|k| k == s) {
             return;

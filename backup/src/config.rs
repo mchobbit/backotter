@@ -97,6 +97,26 @@ pub struct Hook {
     pub on_fail: OnFail,
 }
 
+impl Hook {
+    /// As config.json holds it: every key written.
+    pub fn to_json(&self) -> Value {
+        Obj::new()
+            .set("name", self.name.as_str())
+            .set_some("pre", self.pre.clone())
+            .set_some("post", self.post.clone())
+            .set("covers", self.covers.clone())
+            .set("timeout_s", self.timeout_s)
+            .set(
+                "on_fail",
+                match self.on_fail {
+                    OnFail::Fail => "fail",
+                    OnFail::Warn => "warn",
+                },
+            )
+            .build()
+    }
+}
+
 /// A hook's timeout when the config gives none.
 pub const HOOK_TIMEOUT_DEFAULT: u64 = 3600;
 
@@ -285,26 +305,7 @@ impl Config {
                 o.set_some("path", l.path.as_deref()).build()
             })
             .collect();
-        let hooks: Vec<Value> = self
-            .hooks
-            .iter()
-            .map(|h| {
-                Obj::new()
-                    .set("name", h.name.as_str())
-                    .set_some("pre", h.pre.clone())
-                    .set_some("post", h.post.clone())
-                    .set("covers", h.covers.clone())
-                    .set("timeout_s", h.timeout_s)
-                    .set(
-                        "on_fail",
-                        match h.on_fail {
-                            OnFail::Fail => "fail",
-                            OnFail::Warn => "warn",
-                        },
-                    )
-                    .build()
-            })
-            .collect();
+        let hooks: Vec<Value> = self.hooks.iter().map(Hook::to_json).collect();
         let keyboard = self.keyboard_at_setup.as_ref().map(|k| match k {
             Keyboard::Ssh => Value::from("ssh"),
             Keyboard::Xkb { layout, variant } => Obj::new()
@@ -604,7 +605,22 @@ pub fn exclude_ok(e: &str) -> Result<(), String> {
     }
 }
 
-fn hook(v: &Value, at: &str) -> Result<Hook, String> {
+/// Whether U is a unit's name as `covers` holds it (`postgresql.service`,
+/// `postgresql@16-main.service`, `mariadb`): what systemd allows in one.
+pub fn unit_ok(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 256
+        && !u.starts_with(['.', '-'])
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":_.@\\-".contains(&b))
+}
+
+/// One hook as config.json (and an answers file) holds it, at AT.
+///
+/// # Errors
+///
+/// Why it isn't one.
+pub fn hook(v: &Value, at: &str) -> Result<Hook, String> {
     keys(
         v,
         at,
@@ -635,10 +651,29 @@ fn hook(v: &Value, at: &str) -> Result<Hook, String> {
     if pre.is_none() && post.is_none() {
         return Err(format!("{at}: neither pre nor post"));
     }
+    for (key, a) in [("pre", &pre), ("post", &post)] {
+        if let Some(exe) = a.as_ref().and_then(|a| a.first()) {
+            if !exe.starts_with('/') && exe.contains('/') {
+                return Err(format!(
+                    "{}[0] {exe:?}: an absolute path, or a bare name looked for in the hooks' PATH",
+                    path(at, key)
+                ));
+            }
+        }
+    }
     let covers = match v.get("covers") {
         None => Vec::new(),
         Some(c) => strings(c, &path(at, "covers"))?,
     };
+    for u in &covers {
+        if !unit_ok(u) {
+            return Err(format!(
+                "{} {u:?}: a unit's name, up to 256 of [A-Za-z0-9:_.@\\-]",
+                path(at, "covers")
+            ));
+        }
+    }
+    unique(&covers, &path(at, "covers"))?;
     let timeout_s = match v.get("timeout_s") {
         None => HOOK_TIMEOUT_DEFAULT,
         Some(_) => number(v, "timeout_s", at, 1..=86400)?,
@@ -924,6 +959,26 @@ pub(crate) mod tests {
                 with(
                     r#""hooks": [{"name": "x", "pre": ["true"]}, {"name": "x", "post": ["true"]}]"#,
                 ),
+                "twice",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "pre": ["bin/dump"]}]"#),
+                "an absolute path, or a bare name",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "post": ["./undo"]}]"#),
+                "hooks[0].post[0]",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "pre": ["true"], "covers": ["pg sql"]}]"#),
+                "a unit's name",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "pre": ["true"], "covers": ["-x"]}]"#),
+                "a unit's name",
+            ),
+            (
+                with(r#""hooks": [{"name": "x", "pre": ["true"], "covers": ["a", "a"]}]"#),
                 "twice",
             ),
             (with(r#""keyboard_at_setup": "console""#), "\"ssh\" or"),

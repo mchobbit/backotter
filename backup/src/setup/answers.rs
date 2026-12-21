@@ -34,7 +34,9 @@
 //! - `recovery_key` (default true) needs `recovery_words_file`: a new file
 //!   (0600) the 12 words are written to, since no one is there to read and
 //!   type them back.  It is the caller's to keep or wipe.
-//! - `hooks`: refused when not empty (build step BB9).
+//! - `hooks`: the hooks, each as config.json holds it (Hooks); the key
+//!   left out keeps config.json's earlier ones, an empty list has none.
+//!   Setup's examples are only shown, never taken without this.
 //! - `bundle`: where the bundle is installed from; by default the folder of
 //!   the running bko-backup.
 //! - `first_run` (default false): run a backup when setup is done.
@@ -77,6 +79,9 @@ pub struct Answers {
     pub recovery_key: bool,
     pub recovery_words_file: Option<PathBuf>,
     pub excludes: Vec<String>,
+    /// The hooks, as config.json holds them; None (no key): config.json's
+    /// earlier ones are kept.
+    pub hooks: Option<Vec<config::Hook>>,
     pub bundle: Option<PathBuf>,
     pub first_run: bool,
 }
@@ -175,6 +180,7 @@ impl Answers {
         Self::parse(&t).map_err(|s| bad(format!("{}: {}", file.display(), s.text)))
     }
 
+    #[allow(clippy::too_many_lines, reason = "the answers, key by key")]
     fn from_json(v: &Value) -> Result<Self, String> {
         keys(
             v,
@@ -255,11 +261,23 @@ impl Answers {
         for e in &excludes {
             config::exclude_ok(e)?;
         }
-        if let Some(h) = v.get("hooks") {
-            if h.as_array().is_none_or(|a| !a.is_empty()) {
-                return Err("hooks: database hooks are build step BB9 of docs/design/bko-backup.md: none can be set up yet".into());
+        let hooks = match v.get("hooks") {
+            None => None,
+            Some(h) => {
+                let list = h.as_array().ok_or("hooks: not a list")?;
+                let hooks = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| config::hook(k, &format!("hooks[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (i, k) in hooks.iter().enumerate() {
+                    if hooks[..i].iter().any(|x| x.name == k.name) {
+                        return Err(format!("hooks' names: {:?} twice", k.name));
+                    }
+                }
+                Some(hooks)
             }
-        }
+        };
         Ok(Answers {
             record,
             leave_out,
@@ -271,6 +289,7 @@ impl Answers {
             recovery_key,
             recovery_words_file,
             excludes,
+            hooks,
             bundle: path(v, "bundle")?,
             first_run: flag(v, "first_run", false)?,
         })
@@ -295,6 +314,30 @@ mod tests {
         assert!(!a.recovery_key && !a.first_run && !a.adopt_empty);
         assert_eq!(a.password_file, PathBuf::from("/root/pw"));
         assert_eq!(a.bundle, None);
+        assert_eq!(a.hooks, None);
+    }
+
+    #[test]
+    fn hooks_given() {
+        let a = Answers::parse(&minimal().replace(
+            r#""keyboard""#,
+            r#""hooks": [{"name": "pg", "pre": ["sh", "-c", "pg_dumpall > /var/backups/pg.sql"],
+                           "covers": ["postgresql.service"]},
+                          {"name": "lock", "pre": ["/usr/local/sbin/hold"], "post": ["/usr/local/sbin/release"],
+                           "timeout_s": 60, "on_fail": "warn"}],
+                "keyboard""#,
+        ))
+        .unwrap();
+        let h = a.hooks.unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].covers, ["postgresql.service"]);
+        assert_eq!(h[1].on_fail, config::OnFail::Warn);
+        assert_eq!(
+            Answers::parse(&minimal().replace(r#""keyboard""#, r#""hooks": [], "keyboard""#))
+                .unwrap()
+                .hooks,
+            Some(Vec::new())
+        );
     }
 
     #[test]
@@ -367,7 +410,18 @@ mod tests {
             ),
             (
                 m.replace(r#""keyboard""#, r#""hooks": [{"name": "pg"}], "keyboard""#),
-                "BB9",
+                "neither pre nor post",
+            ),
+            (
+                m.replace(r#""keyboard""#, r#""hooks": {"name": "pg"}, "keyboard""#),
+                "hooks: not a list",
+            ),
+            (
+                m.replace(
+                    r#""keyboard""#,
+                    r#""hooks": [{"name": "a", "pre": ["true"]}, {"name": "a", "pre": ["false"]}], "keyboard""#,
+                ),
+                "twice",
             ),
             (
                 m.replace(r#""kind": "local""#, r#""kind": "sftp""#),

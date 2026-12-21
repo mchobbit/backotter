@@ -25,12 +25,17 @@
 //! failed after the save tags the snapshot `inconsistent:WHAT` (open
 //! question 14).
 //!
+//! The hooks (5, 7: BB9, hook/): the `post`s a killed run left run first
+//! of all (before the sweep and the state are read); the `pre`s after
+//! coverage, the `post`s right after the snapshots when nothing but a
+//! boot file system is read live, else after the backup, and on every way
+//! out of the run (`run`'s end, before the tree and the snapshots are
+//! released); the databases found running said when their data is read
+//! live and no hook covers them.
+//!
 //! Left to later build steps, each said in every result or refused loudly:
-//! database hooks (5, 7: BB9) refuse a run whose config has any, and a
-//! pending post hook stops it; LVM snapshots (the rest of BB8) are not
-//! made, those file systems read live and said so; forget and
-//! prune (14: BB11) are not run, said; the stick (16: BB10) is not
-//! written, said; a REST login (BB12) is refused.
+//! forget and prune (14: BB11) are not run, said; the stick (16: BB10) is
+//! not written, said; a REST login (BB12) is refused.
 
 pub mod bundle;
 pub mod busy;
@@ -62,7 +67,7 @@ pub const BUNDLE: &str = "/usr/local/lib/backotter";
 /// rustic-bko's cache (Targets): its contents left out of the backup.
 pub const CACHE: &str = "/var/cache/backotter/rustic";
 /// The post hooks a killed run left (Hooks; build step BB9).
-pub const HOOKS_PENDING: &str = "/run/backotter/hooks-pending";
+pub const HOOKS_PENDING: &str = crate::hook::PENDING;
 /// Where each snapshot holds its own system.json.
 pub const SYSTEM_JSON_AT: &str = bko_holt::snaplayout::SYSTEM_PATH;
 /// Where each snapshot holds its kept LUKS2 headers.
@@ -85,6 +90,8 @@ pub struct Paths {
     /// Where the machine's folder on a local store is pinned for
     /// rustic-bko (`Machine::pin`).
     pub pin: PathBuf,
+    /// The `post` hooks owed (`/run/backotter/hooks-pending`).
+    pub hooks_pending: PathBuf,
 }
 
 impl Paths {
@@ -97,6 +104,7 @@ impl Paths {
             cache: CACHE.into(),
             work: Path::new(crate::ns::RUN_DIR).join("work"),
             pin: Path::new(crate::ns::RUN_DIR).join("machine"),
+            hooks_pending: HOOKS_PENDING.into(),
         }
     }
 
@@ -142,6 +150,21 @@ pub trait Host {
     ///
     /// Why it couldn't start.
     fn start(&mut self, how: Start, say: &mut dyn FnMut(&str)) -> Result<(), Stop>;
+    /// Step 1, once the `post` hooks a killed run left have run: a killed
+    /// run's snapshots swept (not in a dry run), Solus's ESP mounted.
+    ///
+    /// # Errors
+    ///
+    /// A leftover couldn't be removed.
+    fn sweep(&mut self, dry: bool, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        let _ = (dry, say);
+        Ok(())
+    }
+    /// Step 5: the databases running (Consistency model, Databases), for
+    /// the warning of those no hook covers.
+    fn databases(&mut self) -> Vec<crate::hook::db::Db> {
+        Vec::new()
+    }
     /// The flag SIGTERM, SIGINT and SIGHUP set (rustic-bko is stopped by
     /// it; the sequence stops at its next step).
     fn stop_flag(&self) -> Option<&'static AtomicBool>;
@@ -305,6 +328,19 @@ struct Ctx {
     /// `Host::start` returned: the run is in its own namespace, so the
     /// work folder is the run's own (none to clean up otherwise).
     started: bool,
+    /// The hooks' `post`s owed, and what their `pre`s covered.
+    hooks: Option<crate::hook::Session>,
+    /// The databases found running (step 5), for their warning.
+    dbs: Option<Dbs>,
+}
+
+/// What the databases' warning needs.
+struct Dbs {
+    found: Vec<crate::hook::db::Db>,
+    excludes: Vec<String>,
+    left_out: Vec<crate::config::LeftOut>,
+    /// A dry run's: the units every hook would cover (none ran).
+    would_cover: Option<Vec<String>>,
 }
 
 fn stopped(h: &dyn Host) -> Result<(), Stop> {
@@ -359,8 +395,16 @@ pub fn run(h: &mut dyn Host, o: &Options, rep: &mut Report) -> Result<usize, Sto
                     .unwrap_or_else(|| "?".into());
                 Err(failed("panic", format!("bko-backup panicked: {why}")))
             });
-    // Whatever step the run stopped at: the tree, then the snapshots,
+    // Whatever step the run stopped at: the hooks' posts owed first (the
+    // read is over, rustic-bko stopped), then the tree and the snapshots
     // taken away (none left: nothing said).
+    if let Some(s) = ctx.hooks.as_mut() {
+        if !s.owed.is_empty() {
+            rep.say("the way out: the post hooks owed run now");
+            s.posts(rep);
+        }
+    }
+    db_warnings(&ctx, rep);
     if ctx.started {
         for l in h.release_tree() {
             rep.say(&format!("release: {l}"));
@@ -373,6 +417,52 @@ pub fn run(h: &mut dyn Host, o: &Options, rep: &mut Report) -> Result<usize, Sto
     done
 }
 
+/// The databases' warning (Consistency model, Databases), once the
+/// capture table is known: each found running whose data was read live
+/// and that no hook covers (a dry run: would cover).
+fn db_warnings(ctx: &Ctx, rep: &mut Report) {
+    let Some(d) = &ctx.dbs else { return };
+    if rep.capture.is_empty() {
+        return;
+    }
+    let (covered, failed) = match (&d.would_cover, &ctx.hooks) {
+        (Some(c), _) => (c.clone(), Vec::new()),
+        (None, Some(s)) => (s.covered.clone(), s.failed.clone()),
+        (None, None) => (Vec::new(), Vec::new()),
+    };
+    let capture = rep.capture.clone();
+    for w in crate::hook::warnings(
+        &d.found,
+        &capture,
+        &covered,
+        &failed,
+        &d.excludes,
+        &d.left_out,
+    ) {
+        rep.note(w);
+    }
+}
+
+/// The run's hooks, made once: its `post`s recorded in the paths' file,
+/// its stamp the log folder's name, what they write filtered of the
+/// repository's password.
+fn hook_session<'c>(h: &dyn Host, rep: &Report, ctx: &'c mut Ctx) -> &'c mut crate::hook::Session {
+    let paths = h.paths();
+    let stamp = ctx
+        .logs
+        .as_ref()
+        .map_or_else(|| store::log_stamp(h.now()), |(_, n)| n.clone());
+    ctx.hooks.get_or_insert_with(|| {
+        crate::hook::Session::new(
+            paths.hooks_pending.clone(),
+            stamp,
+            h.stop_flag(),
+            crate::hook::redactor(&paths.state),
+            rep.log_file(),
+        )
+    })
+}
+
 /// The checks that refuse what later build steps make (each loudly,
 /// before anything changes).
 ///
@@ -380,29 +470,6 @@ pub fn run(h: &mut dyn Host, o: &Options, rep: &mut Report) -> Result<usize, Sto
 ///
 /// The config asks for one.
 pub fn not_built(st: &State) -> Result<(), Stop> {
-    if !st.config.hooks.is_empty() {
-        return Err(Stop::not_built(
-            &format!(
-                "config.json's database hooks ({})",
-                st.config
-                    .hooks
-                    .iter()
-                    .map(|k| k.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            "BB9",
-        ));
-    }
-    if Path::new(HOOKS_PENDING).exists() {
-        return Err(Stop::new(
-            Exit::Failed,
-            "hooks_pending",
-            format!(
-                "{HOOKS_PENDING}: post hooks a killed run left; running them is build step BB9 of docs/design/bko-backup.md: run them by hand, remove the file, and run again"
-            ),
-        ));
-    }
     if st.rest_login {
         return Err(Stop::not_built("a REST target with a login", "BB12"));
     }
@@ -681,13 +748,25 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     h.start(Start::Run { dry_run: dry }, &mut |l| rep.say(l))?;
     ctx.started = true;
     let paths = h.paths().clone();
-    // 1. Preflight.
+    // 1. Preflight, first of all the post hooks a killed run left (its
+    // log folder opened for them).
+    let mut rlog = None;
+    if paths.hooks_pending.symlink_metadata().is_ok() {
+        if dry {
+            rep.note(format!(
+                "{} holds post hooks a killed run left: a dry run doesn't run them; the next run runs them first",
+                paths.hooks_pending.display()
+            ));
+        } else {
+            rlog = Some(open_logs(h, rep, ctx)?);
+            hook_session(h, rep, ctx).run_pending(rep)?;
+        }
+    }
+    h.sweep(dry, &mut |l| rep.say(l))?;
     let st = state::load(&paths.state)?;
-    let rlog = if dry {
-        None
-    } else {
-        Some(open_logs(h, rep, ctx)?)
-    };
+    if !dry && rlog.is_none() {
+        rlog = Some(open_logs(h, rep, ctx)?);
+    }
     rep.say(&format!(
         "machine {}, {} recorded disk(s){}",
         st.install_id,
@@ -775,7 +854,44 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     for l in h.others(&layout, &setup)? {
         rep.note(l);
     }
-    // 5, 7: hooks (BB9: refused above when the config has any).
+    // 5. The databases running, then the hooks' pres (none in a dry run).
+    ctx.dbs = Some(Dbs {
+        found: h.databases(),
+        excludes: st.config.excludes.clone(),
+        left_out: st.config.left_out.clone(),
+        would_cover: dry.then(|| {
+            st.config
+                .hooks
+                .iter()
+                .flat_map(|k| k.covers.iter().cloned())
+                .collect()
+        }),
+    });
+    if dry {
+        for k in &st.config.hooks {
+            rep.say(&format!(
+                "would run hook {}{}",
+                k.name,
+                match (&k.pre, &k.post) {
+                    (Some(_), Some(_)) => "'s pre, and its post after the snapshots or the backup",
+                    (Some(_), None) => "'s pre",
+                    _ => "'s post after the snapshots or the backup",
+                }
+            ));
+        }
+    } else if !st.config.hooks.is_empty() {
+        rep.say(&format!(
+            "the hooks' pres: {}",
+            st.config
+                .hooks
+                .iter()
+                .map(|k| k.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        hook_session(h, rep, ctx).pres(&st.config.hooks, rep)?;
+    }
+    stopped(h)?;
     // 6. The snapshots, listed before anything is made.
     let mut facts = h.snap_facts(&layout, &plan);
     facts.lvm.held = st
@@ -805,6 +921,27 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         return Ok(0);
     }
     let window = snapshot_step(h, &sp, &req, &layout, ctx, rep)?;
+    // 7. The hooks' posts, now when nothing but a boot file system (which
+    // must come out unchanged) is read live; else after the backup.
+    let boot: Vec<String> = sp
+        .entries
+        .iter()
+        .filter(|e| e.listed == snap::Listed::Boot)
+        .map(|e| e.path.clone())
+        .collect();
+    let early = crate::hook::posts_after_snapshots(
+        &snap::capture(&sp, None, &std::collections::BTreeSet::new()),
+        &boot,
+        &window.remounted,
+    );
+    if let Some(s) = ctx.hooks.as_mut().filter(|s| !s.owed.is_empty()) {
+        if early {
+            rep.say("every file system is captured at one moment: the post hooks run now");
+            s.posts(rep);
+        } else {
+            rep.say("file systems are read live: the post hooks run after the backup");
+        }
+    }
     let plan = snap::apply(&plan, &window.taken);
     // 8. The tree, and system.json in RAM.
     let tree_dir = h.build_tree(&plan, &mut |l| rep.say(l))?;
@@ -820,6 +957,10 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         &hdr_dir,
         rep,
     );
+    // 7, after the backup: the hooks' posts still owed.
+    if let Some(s) = ctx.hooks.as_mut().filter(|s| !s.owed.is_empty()) {
+        s.posts(rep);
+    }
     // 10. Release: the tree, the watch's findings and the LVM snapshots'
     // overflow checked, then the snapshots.
     for l in h.release_tree() {

@@ -11,10 +11,11 @@
 //! systems refused in v1 and the sweep of a killed run's snapshots (BB5,
 //! tree/, special.rs, sweep.rs, tool.rs); the run sequence, `check` and
 //! `check --repair` (BB6, run/); `setup` and `status` (BB7, setup/,
-//! status.rs); btrfs snapshots, the listings and layout comparisons
-//! around them and the capture table (BB8's first part, snap/).  `stick`
-//! (BB10) exits 1 "not built yet", and setup and runs refuse what later
-//! steps build (hooks, a REST login) rather than pretend.
+//! status.rs); the snapshots (btrfs, ZFS, LVM), the listings and layout
+//! comparisons around them and the capture table (BB8, snap/); database
+//! hooks and the warning for a database no hook covers (BB9, hook/).
+//! `stick` (BB10) exits 1 "not built yet", and setup and runs refuse what
+//! later steps build (a REST login) rather than pretend.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -22,6 +23,7 @@ pub mod api;
 pub mod cli;
 pub mod config;
 pub mod exit;
+pub mod hook;
 pub mod installid;
 pub mod lock;
 pub mod ns;

@@ -23,8 +23,8 @@
 //! again: not partial); a pack deleted from the drive, a repair stopped
 //! between its take-out and `repair index`, and a damaged tree pack (the
 //! newest snapshot's root tree), each repaired and a run after it
-//! checked; another machine's repository (exit 3); config the later build
-//! steps make (hooks: refused loudly).
+//! checked; another machine's repository (exit 3).  The hooks (BB9):
+//! `tests/hooks_whole.rs`.
 
 #![allow(
     clippy::too_many_lines,
@@ -388,6 +388,7 @@ fn whole_runs() {
         cache: tp.join("cache/rustic"),
         work: tp.join("run/work"),
         pin: tp.join("run/machine"),
+        hooks_pending: tp.join("run/backotter/hooks-pending"),
     };
     private_dir(&tp.join("run"));
     // The bundle, with its sums.
@@ -1019,18 +1020,4 @@ fn whole_runs() {
         &paths.state.join("install-id"),
         format!("{ID_A}\n").as_bytes(),
     );
-
-    // What later build steps make: refused loudly.
-    private(
-        &paths.state.join("config.json"),
-        config(
-            &cfg.id,
-            r#", "hooks": [{"name": "pg", "pre": ["/usr/bin/pg_dumpall"], "on_fail": "warn"}]"#,
-        )
-        .as_bytes(),
-    );
-    let (d, _) = run(&mut t, false);
-    let e = d.unwrap_err();
-    assert_eq!(e.exit, Exit::Failed);
-    assert!(e.text.contains("BB9"), "{e:?}");
 }

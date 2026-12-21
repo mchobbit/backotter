@@ -456,8 +456,7 @@ root).*  Where this section left it open:
   system) gets the words and the type-back is skipped; at a terminal,
   the words go off the screen (scroll-back too) before two are typed
   back, three tries, and the words typed back go off it after.
-- Hooks (step 10): an answers file with any is refused (BB9); hooks in
-  an earlier `config.json` are kept, said (runs refuse them).
+- Hooks (step 10): built in BB9 (see "Hooks", Built (BB9)).
 - Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`,
   the file `bundle::verify` checks, never the `/usr/local/sbin` link
   (that is for people to type) (`Type=oneshot`, `Nice=10`, idle I/O,
@@ -742,9 +741,8 @@ bundle.rs, report.rs the result); `bko-backup run [--dry-run] [--json]
 [--no-stick]`, `check [--full] [--repair]`; whole-run test
 tests/run_whole.rs with rustic-bko .10 and bko-holt, no root).*  Where
 this spec left it open, and what later steps fill in:
-- Not built, said or refused, never silent: hooks (5, 7: BB9) refuse a
-  config that has any (exit 1, "not built yet"), and
-  `/run/backotter/hooks-pending` stops a run (exit 1); snapshots and the
+- Not built, said or refused, never silent: hooks (5, 7: built since,
+  see "Hooks", BB9); snapshots and the
   layout comparisons (6, 10: BB8): every file system is read live, said
   in every result and in system.json's capture table (`live`, a hint's
   or an unmounted dataset `quiescent`; built since for btrfs, see
@@ -1295,6 +1293,93 @@ after a SIGKILL, crash or power cut, the next run's preflight runs the
 pending ones first (a reboot clears `/run`, and the services with it).
 Setup offers examples for PostgreSQL (`pg_dumpall` into a folder that is
 backed up) and MySQL; it writes none by itself.
+
+*Built (BB9: backup/src/hook/ (mod.rs the session, the rules, the
+warning and setup's examples; exec.rs the runner; pending.rs
+`hooks-pending`; db.rs the databases found), wired into run/mod.rs steps
+1, 5 and 7 and every way out, setup/ step 10; tests/hooks_whole.rs.)*
+What was decided where the text above left it open:
+- `config.json`: `pre`/`post` argv[0] an absolute path or a bare name
+  (looked for in the hooks' PATH, never the caller's); `covers` entries
+  are unit names (`[A-Za-z0-9:_.@-]`, at most 256 bytes, no leading `.`
+  or `-`), each once; a hook needs a `pre` or a `post`; names unique.
+  A `cover` without a suffix means `.service`; `postgresql@.service` and
+  `postgresql.service` both cover `postgresql@16-main.service`.
+- The call: no shell; the environment cleared, then `PATH=/usr/local/sbin:
+  /usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME=/root`,
+  `BKO_BACKUP_STAGE` (`pre`/`post`), `BKO_BACKUP_STAMP` (the run's log
+  folder's name; a killed run's for its pending posts); folder `/`;
+  stdin `/dev/null`; no other descriptor; its own process group, and on
+  Linux SIGTERM when bko-backup dies (`PR_SET_PDEATHSIG`).  It runs in
+  the run's namespace, so a mount it makes isn't the system's.
+- Output: each line to `run.log` only (`hook NAME STAGE: LINE`), filtered
+  by the repository password (raw and URL-encoded) and bko-holt's scrubs,
+  a longer line split at 4 KiB, 10 000 lines a call; the last 3 lines go
+  in a failed call's line in the result (filtered too).  result.json's
+  `hooks` lists every call: name, stage, pending, ok, end, seconds.  A process the
+  hook leaves holding its output (a lock's holder) doesn't hold the call:
+  2 s after the hook exits its output is let go.
+- Timeout (`timeout_s`, default 3600 as before): SIGTERM to the hook's
+  process group, SIGKILL 10 s later; a stopped hook's group is killed
+  whole once it exits (a timed-out lock holder isn't left behind).
+- Step 5: the databases are looked for (below), then each hook in order:
+  its `post` is recorded in `hooks-pending` (written as every state
+  file: `.new`, synced, renamed, the folder synced, 0600, in the root-only
+  `/run/backotter`) before its `pre` starts, so the `post` of a `pre`
+  that ran, or was killed while running, is never lost; a record that
+  can't be written stops the run (exit 1 `hooks_pending`) with that `pre`
+  not started.  A `pre` that fails (an exit status, a signal, its
+  timeout, not started): exit 1 `hook_failed`, nothing saved, the later
+  hooks not run, the `post`s owed (its own included: a half-taken lock is
+  released) run on the way out; with `on_fail: warn` it is said and the
+  run goes on.  The run's SIGTERM/SIGINT/SIGHUP stops a `pre` (SIGTERM to
+  its group, as its timeout does) and the run (exit 1 `interrupted`)
+  whatever `on_fail` says.  A hook with no `pre` covers its units and
+  has its `post` run as any other.  A dry run runs no hook (said).
+- Step 7: the `post`s run in reverse order right after the snapshots
+  when every file system is snapshotted or quiescent, a boot file system
+  read live allowed (a small one that must come out unchanged, so a lock
+  doesn't guard it) and nothing remounted for the run; else after the
+  backup, before step 10.  On every way out (a failure, exit 4 busy, the
+  signal, a panic) the `post`s still owed run in `run`'s end, before the
+  tree and the snapshots are released; the signal never stops a `post`
+  (only its timeout does).  A `post` that fails is said in the result;
+  the run's status is unchanged.  Each is struck from `hooks-pending`
+  when it ended; the file is removed when none is owed.
+- Step 1: when `hooks-pending` is there, a run opens its log folder and
+  runs its `post`s first of all (once the lock and the namespace are
+  taken; reverse order, before the sweep and the state; said with the
+  killed run's stamp);
+  each struck once it ended, failed or not (said: run it by hand).  A file
+  that isn't root's own and 0600 in a root-only folder, or doesn't parse,
+  is never run: exit 1 `hooks_pending`, run them by hand and remove it.
+  A dry run runs none, said.  `status` doesn't show it (left).
+- The databases (Consistency model, Databases): found from `/proc`:
+  `postgres`/`postmaster` (its children skipped), `mysqld` and `mariadbd`,
+  their data folder their working folder; a system service's process
+  holding a SQLite `-wal` file open (the RPM database skipped); the unit
+  from the process's cgroup (systemd's `.service`, OpenRC's
+  `openrc.NAME`; a user's session ignored), else the program's name.
+  Warned of (result.json `said`, setup's result) when its data folder's
+  capture row is `live`, it is backed up (not excluded or left out) and
+  no hook whose `pre` passed (a dry run, setup: would run) names its unit;
+  a hook naming it whose `pre` failed is said.
+- Setup step 10: the databases found are said; for each PostgreSQL,
+  MySQL or MariaDB server no hook covers, an example hook (at a terminal
+  shown and asked, default no; with an answers file, whose `hooks` key
+  decides, absent keeping `config.json`'s earlier ones, said in the
+  result for each server the hooks still don't cover): `sh -c 'umask 077 && mkdir -p
+  /var/backups/bko-backup && DUMP > FILE.new && mv -f FILE.new FILE'`,
+  DUMP `runuser -u postgres -- pg_dumpall --clean --if-exists`,
+  `mysqldump --all-databases --single-transaction ...` or
+  `mariadb-dump ...`, `on_fail: fail`; said when that folder is left out
+  or excluded.  None for SQLite (said with the warning).  The hooks kept
+  are shown at a terminal, each kept by default; the warnings a run would
+  give are said.
+- Left out: a QEMU proof with a PostgreSQL guest (the BB9 row's guest
+  proof; the no-root whole run covers F9 and F17 with real hook
+  scripts); `status` showing `hooks-pending`; nothing in holt/ or the
+  forks was needed.
 
 ## system.json
 

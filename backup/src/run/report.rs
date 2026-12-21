@@ -33,6 +33,8 @@ pub struct Report {
     /// The run's log folder.
     pub log: Option<PathBuf>,
     pub dry_run: bool,
+    /// Each hook command run (BB9), in order.
+    pub hooks: Vec<crate::hook::Ran>,
     log_file: Option<std::fs::File>,
 }
 
@@ -41,6 +43,11 @@ impl Report {
     pub fn log_to(&mut self, file: std::fs::File, dir: PathBuf) {
         self.log_file = Some(file);
         self.log = Some(dir);
+    }
+
+    /// Another handle on the run's log (hooks write their output to it).
+    pub fn log_file(&self) -> Option<std::fs::File> {
+        self.log_file.as_ref().and_then(|f| f.try_clone().ok())
     }
 
     /// Says LINE on standard error and in the log.
@@ -172,6 +179,10 @@ pub fn run_doc(r: &Report, done: &Result<usize, Stop>) -> Value {
         .set("capture", Value::Arr(capture))
         .set("capture_line", capture_line(&r.capture))
         .set("said", strs(&r.said))
+        .set(
+            "hooks",
+            Value::Arr(r.hooks.iter().map(crate::hook::Ran::to_json).collect()),
+        )
         .set(
             "log",
             r.log

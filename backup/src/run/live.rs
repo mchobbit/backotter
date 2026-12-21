@@ -230,32 +230,37 @@ impl Host for System {
         ));
         self.namespace = Some(n);
         catch_signals();
-        if let Start::Run { dry_run } = how {
-            if dry_run {
-                say("dry run: a killed run's snapshots aren't swept");
-            } else {
-                let swept = sweep::sweep();
-                for s in &swept.removed {
-                    say(&format!("swept a killed run's leftover: {s}"));
-                }
-                for s in &swept.left {
-                    say(&format!("sweep: {s}"));
-                }
-                if !swept.failed.is_empty() {
-                    return Err(Stop::new(
-                        Exit::Failed,
-                        "sweep_failed",
-                        format!(
-                            "a killed run's leftovers couldn't be removed: {}",
-                            swept.failed.join("; ")
-                        ),
-                    ));
-                }
-                self.swept = swept;
-            }
-            prepare::solus_esp(say)?;
-        }
         Ok(())
+    }
+
+    fn sweep(&mut self, dry: bool, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        if dry {
+            say("dry run: a killed run's snapshots aren't swept");
+        } else {
+            let swept = sweep::sweep();
+            for s in &swept.removed {
+                say(&format!("swept a killed run's leftover: {s}"));
+            }
+            for s in &swept.left {
+                say(&format!("sweep: {s}"));
+            }
+            if !swept.failed.is_empty() {
+                return Err(Stop::new(
+                    Exit::Failed,
+                    "sweep_failed",
+                    format!(
+                        "a killed run's leftovers couldn't be removed: {}",
+                        swept.failed.join("; ")
+                    ),
+                ));
+            }
+            self.swept = swept;
+        }
+        prepare::solus_esp(say).map(|_| ())
+    }
+
+    fn databases(&mut self) -> Vec<crate::hook::db::Db> {
+        crate::hook::db::scan()
     }
 
     fn stop_flag(&self) -> Option<&'static AtomicBool> {

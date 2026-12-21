@@ -124,6 +124,7 @@ struct Test {
     running: PathBuf,
     sbin: PathBuf,
     scheduled: Vec<(Scheduler, PathBuf)>,
+    dbs: Vec<bko_backup::hook::db::Db>,
 }
 
 impl Host for Test {
@@ -137,6 +138,10 @@ impl Host for Test {
 
     fn stop_flag(&self) -> Option<&'static std::sync::atomic::AtomicBool> {
         None
+    }
+
+    fn databases(&mut self) -> Vec<bko_backup::hook::db::Db> {
+        self.dbs.clone()
     }
 
     fn now(&self) -> i64 {
@@ -343,6 +348,7 @@ fn whole_setup() {
         cache: tp.join("cache/rustic"),
         work: tp.join("run/work"),
         pin: tp.join("run/machine"),
+        hooks_pending: tp.join("run/backotter/hooks-pending"),
     };
     private_dir(&tp.join("run"));
     std::fs::create_dir_all(&paths.logs).unwrap();
@@ -387,6 +393,11 @@ fn whole_setup() {
         running: sub.join("bko-backup"),
         sbin: tp.join("sbin"),
         scheduled: Vec::new(),
+        dbs: vec![bko_backup::hook::db::Db {
+            kind: bko_backup::hook::db::Kind::PostgreSql,
+            unit: "postgresql@16-main.service".into(),
+            path: "/var/lib/postgresql/16/main".into(),
+        }],
     };
     write(&t.tree.join("etc/hostname"), b"debian13\n");
     write(&t.tree.join("srv/data/a"), &noise(1, 200_000));
@@ -494,6 +505,23 @@ fn whole_setup() {
     );
     assert!(
         rep.said.iter().any(|l| l.contains("contents are left out")),
+        "{:?}",
+        rep.said
+    );
+    // The database running: its example shown, none added, the warning.
+    assert!(
+        rep.said.iter().any(
+            |l| l.starts_with("an example hook for postgresql@16-main.service")
+                && l.contains("pg_dumpall")
+        ),
+        "{:?}",
+        rep.said
+    );
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.starts_with("database: postgresql@16-main.service")
+                && l.contains("read live")),
         "{:?}",
         rep.said
     );
@@ -641,9 +669,24 @@ fn whole_setup() {
     );
 
     // Setup again: the repository adopted, the recovery key kept.
-    let again = answers(tp, "again", r#", "recovery_key": false"#);
+    let again = answers(
+        tp,
+        "again",
+        r#", "recovery_key": false,
+            "hooks": [{"name": "pg", "pre": ["sh", "-c", "pg_dumpall > /var/backups/pg.sql"],
+                       "covers": ["postgresql@.service"]}]"#,
+    );
     let (d, rep) = set_up(&mut t, &again, false);
     let done = d.unwrap();
+    // A hook covers the database: no example, no warning.
+    assert!(
+        !rep.said
+            .iter()
+            .any(|l| l.starts_with("an example hook") || l.starts_with("database:")),
+        "{:?}",
+        rep.said
+    );
+    assert_eq!(config(&t).hooks.len(), 1);
     assert!(
         !t.paths.state.join(bko_backup::state::LVM_LIVE).exists(),
         "setup removes lvm-live"

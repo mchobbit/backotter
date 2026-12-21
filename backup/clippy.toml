@@ -4,3 +4,6 @@ msrv = "1.85"
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-indexing-slicing-in-tests = true
+# The databases' names (BB9's hooks), as their projects write them; ".."
+# keeps clippy's own list.
+doc-valid-idents = ["PostgreSQL", "MySQL", "MariaDB", "SQLite", ".."]

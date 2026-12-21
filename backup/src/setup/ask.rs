@@ -6,8 +6,9 @@
 use super::answers::{Answers, TargetAnswer};
 use super::disks::{Choice, Disk, Role, names_disk, names_fs};
 use super::offers::{KeyboardOffer, keyboard_shown};
-use crate::config::Keyboard;
+use crate::config::{Hook, Keyboard};
 use crate::exit::{Exit, Stop};
+use crate::hook::Offer;
 use bko_holt::recovery::{self, Words};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -150,6 +151,14 @@ pub trait Ask {
     ///
     /// No answer.
     fn excludes(&mut self) -> Result<Vec<String>, Stop>;
+    /// Step 10: the hooks, from config.json's earlier ones (KEPT) and
+    /// setup's examples (OFFERS) for the databases it found running; none
+    /// is added that the person (or the answers file) didn't ask for.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn hooks(&mut self, kept: &[Hook], offers: &[Offer]) -> Result<Vec<Hook>, Stop>;
     /// Step 11: a first run now.
     ///
     /// # Errors
@@ -388,6 +397,12 @@ impl Ask for FromFile {
 
     fn excludes(&mut self) -> Result<Vec<String>, Stop> {
         Ok(self.a.excludes.clone())
+    }
+
+    /// The answers' `hooks` when they have the key (an empty list: none),
+    /// else config.json's earlier ones; never an example.
+    fn hooks(&mut self, kept: &[Hook], _offers: &[Offer]) -> Result<Vec<Hook>, Stop> {
+        Ok(self.a.hooks.clone().unwrap_or_else(|| kept.to_vec()))
     }
 
     fn first_run(&mut self) -> Result<bool, Stop> {
@@ -739,6 +754,38 @@ impl Ask for Terminal {
                 Err(e) => self.show(&e),
             }
         }
+    }
+
+    fn hooks(&mut self, kept: &[Hook], offers: &[Offer]) -> Result<Vec<Hook>, Stop> {
+        let mut out = Vec::new();
+        for k in kept {
+            self.show(&format!(
+                "\nconfig.json has the hook {}:\n{}",
+                k.name,
+                k.to_json().pretty()
+            ));
+            if self.yes("Keep it?", true)? {
+                out.push(k.clone());
+            }
+        }
+        for o in offers {
+            self.show(&format!(
+                "\n{} ({}) is running, its data in {}: read while it writes, a restore may not start it cleanly. This hook dumps every database into {} before each backup (the dump is backed up; restore it with {}):\n{}",
+                o.db.unit,
+                o.db.kind.as_str(),
+                o.db.path,
+                crate::hook::DUMP_DIR,
+                match o.db.kind {
+                    crate::hook::db::Kind::PostgreSql => "psql -f",
+                    _ => "mysql <",
+                },
+                o.hook.to_json().pretty()
+            ));
+            if self.yes("Add this hook?", false)? {
+                out.push(o.hook.clone());
+            }
+        }
+        Ok(out)
     }
 
     fn first_run(&mut self) -> Result<bool, Stop> {

@@ -32,12 +32,17 @@
 //! rustic-bko as in a run.  A setup that stops after making a repository
 //! says so and leaves `state::SETUP_MADE`, so setup again takes it.
 //!
-//! Left to later build steps, said or refused, never silent: database
-//! hooks (BB9: an answers file with any is refused; config.json's own are
-//! kept as they are, and runs refuse them); a plugged-in stick's
-//! `root-<uuid>` folder (BB10: not looked for, said); a REST login (BB12:
-//! refused).  The capture table is the one a run would list now (BB8's
-//! snapshots: btrfs and ZFS; LVM read live until the rest of BB8).
+//! The hooks (step 10, BB9): the databases running are said, with an
+//! example hook for each PostgreSQL, MySQL or MariaDB server no hook
+//! covers (`pg_dumpall` or the dump into `hook::DUMP_DIR`); the hooks are
+//! config.json's earlier ones and those the person adds (at a terminal,
+//! each asked; an answers file's `hooks`), never an example by itself; a
+//! database read live that none covers is warned of, as runs warn.
+//!
+//! Left to later build steps, said or refused, never silent: a plugged-in
+//! stick's `root-<uuid>` folder (BB10: not looked for, said); a REST
+//! login (BB12: refused).  The capture table is the one a run would list
+//! now.
 
 pub mod answers;
 pub mod ask;
@@ -1237,19 +1242,76 @@ fn steps(
     for l in offers::luks_lines(&offers::luks(&layout)) {
         rep.say(&l);
     }
-    // 10. Hooks: BB9.
-    let hooks = prev
+    // 10. Hooks: the databases running, an example for each server no
+    // hook covers, the hooks kept and added (none by setup itself).
+    let kept = prev
         .config
         .as_ref()
         .map(|c| c.hooks.clone())
         .unwrap_or_default();
-    if hooks.is_empty() {
-        rep.say("database hooks are build step BB9: none are set up");
-    } else {
-        rep.note(format!(
-            "config.json's {} database hook(s) are kept as they are: runs refuse them until build step BB9",
-            hooks.len()
+    let dbs = h.databases();
+    for d in &dbs {
+        rep.say(&format!(
+            "database running: {} ({}, {})",
+            d.unit,
+            d.kind.as_str(),
+            d.path
         ));
+    }
+    let hook_offers = crate::hook::offers(&dbs, &kept);
+    let dump_kept =
+        crate::hook::backed_up(crate::hook::DUMP_DIR, &capture, &excludes, &rec.left_out);
+    if !hook_offers.is_empty() && !dump_kept {
+        rep.note(format!(
+            "{} isn't backed up on this machine (left out or excluded): the examples' dumps would be in no backup; give them another folder",
+            crate::hook::DUMP_DIR
+        ));
+    }
+    let hooks = ask.hooks(&kept, &hook_offers)?;
+    // Without a terminal, the examples for what the hooks still don't
+    // cover go in the result (an answers file's `hooks` takes them).
+    if !ask.interactive() {
+        for o in crate::hook::offers(&dbs, &hooks) {
+            rep.note(format!(
+                "an example hook for {} ({}): it dumps every database into {} before each backup; setup adds none by itself (an answers file's hooks):\n{}",
+                o.db.unit,
+                o.db.kind.as_str(),
+                crate::hook::DUMP_DIR,
+                o.hook.to_json().pretty()
+            ));
+        }
+    }
+    for k in &hooks {
+        rep.say(&format!(
+            "hook {}: pre {}, post {}, covers {} (timeout {} s, on_fail {})",
+            k.name,
+            k.pre
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |a| a.join(" ")),
+            k.post
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |a| a.join(" ")),
+            if k.covers.is_empty() {
+                "nothing".to_string()
+            } else {
+                k.covers.join(", ")
+            },
+            k.timeout_s,
+            match k.on_fail {
+                config::OnFail::Fail => "fail",
+                config::OnFail::Warn => "warn",
+            }
+        ));
+    }
+    for k in kept.iter().filter(|k| !hooks.contains(k)) {
+        rep.note(format!("config.json's hook {} is no longer kept", k.name));
+    }
+    if hooks.is_empty() {
+        rep.say("no hooks");
+    }
+    let would_cover: Vec<String> = hooks.iter().flat_map(|k| k.covers.clone()).collect();
+    for w in crate::hook::warnings(&dbs, &capture, &would_cover, &[], &excludes, &rec.left_out) {
+        rep.note(w);
     }
     // 11. The state, then what starts runs.
     let cfg = Config {

@@ -193,19 +193,58 @@ The scenarios' expected key-step text was updated the same way
 (luks_keys, linuxlite, sparky, peppermint, dmcrypt, debian14, the keyslot
 cost test).
 
-## Still owed (the user's approval)
+## Comparison and rehearsal (2026-12-21, awaiting the user's approval)
 
-- **fsmeta/judge comparison.** HoltTest1 on the key-file guests should show
-  no change in files, keyslot count or keyslot cost, and ht1.sh's
-  restored-keyfiles check should pass:
-  - debian13-stack, ubuntu26-luks, endeavouros;
-  - pearOS (the hook's key), Linux Lite (recorded), Debian 14
-    (/etc/cryptsetup-keys.d) and Sparky (`keyscript=/bin/cat`).
-- **A rehearsal guest with a linked key file.** It needs an absolute link,
-  a relative link, a directory link on the path, and a link to /run that
-  the plan refuses. It must show the restored system unlocking at boot from
-  the restored key file. ht1.sh's KEYFILES check reads only
-  /etc/crypttab, so it would need its own check for a linked hook file.
+HoltTest1 on chopin, OLD = main a108bd06 (bko-holt 92dd76e9), NEW =
+63ee95e1 (bko-holt 41350b89), run dirs /bkoscratch/holttest1d/ckl1-old,
+ckl1-new and ckl-*-{old,new}. ht1.sh gives load `--key-file` for every
+LUKS container, so the boot stage takes the `--key-file` branch.
+
+| Guest | key file | OLD | NEW |
+|---|---|---|---|
+| pearos2611 | encrypt hook's | PASS | PASS |
+| linuxlite82 | recorded | PASS | PASS |
+| sparky | crypttab, `keyscript=/bin/cat` | PASS | PASS |
+| ubuntu26-luks | none (control) | PASS | PASS |
+| debian13-hostile | crypttab /crypto_keyfile.bin, LUKS1 | PASS | PASS |
+| debian14 | /etc/cryptsetup-keys.d, ZFS | FAIL (1) | FAIL (1) |
+| debian13-stack | none (control) | PASS | PASS |
+
+(endeavouros, listed here before, has no LUKS and was dropped.)
+Judge: 0 differences, except debian14's 4, identical in OLD and NEW
+(ZFS vdev `devid`/`phys_path` absent after the restore; a regression on
+main, not from this fix). Restored key files and fsmeta comparisons are
+the same in OLD and NEW. Report differences are noise only: backup sizes,
+loop-device order (ubuntu26-luks, 4 more ignored fields), md resync state
+(debian13-stack). NEW's boot stage runs `key-path` before `luksAddKey`.
+
+Rehearsal: debian13-hostile with HT_SOURCE_PREP moving
+/crypto_keyfile.bin to /root/keys/root.key behind /etc/keys/root.key
+(prep scripts keylink-*.sh, crypttab and the initramfs hook changed to
+match):
+
+| Variant | link | OLD | NEW |
+|---|---|---|---|
+| a | absolute `/etc/keys/root.key -> /root/keys/root.key` | FAIL at boot | PASS |
+| b | relative with extra `..` (climbs past /) | FAIL at boot | PASS |
+| c | directory link `/etc/keys -> /var/keys` | FAIL at boot | PASS |
+| e | directory link plus relative link onto /srv/a | FAIL at boot | PASS |
+| b0 | plain relative `../../root/keys/root.key` | (not run) | PASS |
+| d1 | into /run/keys (source phase only) | | plan: refused |
+| d2 | chain through /run/bko-x (source phase only) | | plan: refused |
+
+NEW: KEYFILES passes (the restored key file and the passphrase each open
+vda2_crypt; the initramfs asks nothing), judge 0 differences. OLD: the
+boot stage's `--key-file` branch passed `T/etc/keys/root.key` to
+cryptsetup, which followed the link in the rescue system and failed: a
+loud stop, not a lockout. d1/d2: the dump records `key_file_resolved`
+(/run/keys/root.key, /run/bko-x) and `key_file_regular: false`; a plan
+with NEW notes that no keyslot of it is added and vda2_crypt opens with
+`--key-file`'s key.
+
+Owed: the user's approval of this comparison and of the `--key-file`
+exit-4 behaviour (warn and go on when `--key-file`'s key opens the
+container).
 
 ## Follow-ups (not fixed here)
 

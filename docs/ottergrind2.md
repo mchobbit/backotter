@@ -474,9 +474,10 @@ An OG2-11a unit test (fixed in 8f505d04) started a real job twice on
 dispatchers were killed by pid. Its dir
 `chopin:/bkoscratch/og2/runs/og2-20261217-c1/replay-replay.host-001`
 (job.json, launcher.{pid,exit,log}; launcher pid 1545265, not running as of
-2026-12-21) is still there. Check that nothing of it runs, then remove the dir with the
+2026-12-21). Check that nothing of it runs, then remove the dir with the
 user's OK. Never reuse that run name. Do this before any og2 job runs on
-chopin.
+chopin. **Done 2026-12-21** (the user's OK): the pid was not running;
+`/bkoscratch/og2/runs/og2-20261217-c1` removed.
 
 ### 4. Milestone 0: S1, the loop, the first run
 

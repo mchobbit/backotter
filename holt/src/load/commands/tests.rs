@@ -14744,6 +14744,8 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
                 "holt",
                 "[ \"$CODE\" = 0 ] && { echo /t/root/k; exit 0; }; echo 'bko-holt key-path: /etc/keys/data.key: leads to /gone, dangling'; exit \"$CODE\"".into(),
             ),
+            // CMPERR=N: cmp exits N (127: no cmp, 2: a file it can't read).
+            ("cmp", "[ -n \"$CMPERR\" ] && exit \"$CMPERR\"; exec /usr/bin/cmp \"$@\"".into()),
         ],
     );
     let holt = format!("{bin}/holt");
@@ -14782,7 +14784,7 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
             .env("CODE", code.to_string())
             .env("BREAK", brk)
             .env("PATH", format!("{bin}:/usr/bin:/bin"));
-        for v in ["FAILADD", "FAILRM", "TMPERR"] {
+        for v in ["FAILADD", "FAILRM", "TMPERR", "CMPERR"] {
             c.env_remove(v);
         }
         for (n, v) in env {
@@ -14832,6 +14834,21 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
         let (code, err, calls) = sh(&script, 0, Some("the passphrase"), "");
         assert_eq!(code, Some(0), "{tag}: {err}");
         assert!(!calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}: {calls}");
+        // cmp failing (none on PATH, a file it can't read): nothing
+        // proves --key-file's key isn't the temporary key, so its keyslot
+        // stays, with a warning, the step going on.  With the temporary
+        // key the only keyslot --key-file's key opens, a removal would
+        // leave none of its own.
+        for (cmp_err, bytes) in [("127", "the passphrase"), ("2", "random")] {
+            let (code, err, calls) = sh_env(&script, 0, Some(bytes), "", &[("CMPERR", cmp_err)]);
+            assert_eq!(code, Some(0), "{tag}, CMPERR={cmp_err}: {err}");
+            assert!(!calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}, CMPERR={cmp_err}: {calls}");
+            assert!(
+                err.starts_with(&format!("warning: data: cmp could not compare --key-file's key with the temporary key {tmp} (exit {cmp_err}), so the temporary key's keyslot on /dev/vdb2"))
+                    && err.contains("Never remove the last keyslot a key you have opens."),
+                "{tag}, CMPERR={cmp_err}: {err}"
+            );
+        }
         // The key file no longer opening it after the removal: the step
         // fails, saying so.
         let (code, err, calls) = sh(&script, 0, Some("random"), "k");
@@ -14913,6 +14930,13 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
         let (code, _, calls) = sh_env(&script, 4, Some("random"), "", &[("FAILRM", "1")]);
         assert_eq!(code, Some(1), "{tag}");
         assert!(calls.trim_end().lines().last().is_some_and(|l| l.contains("luksRemoveKey")), "{tag}: {calls}");
+        // ... cmp failing, --key-file's key a copy of the temporary key
+        // (its only keyslot): nothing removed, a warning, the step going
+        // on.
+        let (code, err, calls) = sh_env(&script, 4, Some("the passphrase"), "", &[("CMPERR", "127")]);
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert!(!calls.contains("luksRemoveKey") && !calls.contains(&tmp), "{tag}: {calls}");
+        assert!(err.contains(&format!("warning: data: cmp could not compare --key-file's key with the temporary key {tmp} (exit 127)")), "{tag}: {err}");
         // ... no temporary key: the warning, nothing removed.
         let (code, _, calls) = sh(&script, 4, None, "");
         assert_eq!(code, Some(0), "{tag}");

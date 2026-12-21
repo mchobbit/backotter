@@ -519,9 +519,13 @@ fn temp_key_removal(tmp: &str, open_as: &str, under: &str, t: &str, k: &str, sli
 /// reboot cleared `RUN_DIR`, and every mark of the format stage with it)
 /// nothing knowable says one was made, so a missing TMP is silent, unlike
 /// `temp_key_removal`'s, and no cryptsetup command runs then (the step's
-/// plan text says to check luksDump after a reboot).  Never when GIVEN
-/// (--key-file, shell-quoted) holds TMP's bytes (`cmp -s`: the temporary
-/// key given back as --key-file): that keyslot is --key-file's key's too.
+/// plan text says to check luksDump after a reboot).  Only when GIVEN
+/// (--key-file, shell-quoted) does not hold TMP's bytes, as `cmp -s` says
+/// by its exit 1: with TMP's bytes (the temporary key given back as
+/// --key-file) that keyslot is --key-file's key's too, and KEEP_TEST
+/// (--key-file's key, when it is KEEP) would pass through that very
+/// keyslot.  Any other cmp status (no cmp, a file it can't read) proves
+/// nothing: the keyslot stays, and a `warning:` says so.
 /// KEEP_TEST runs right before luksRemoveKey, so the removal never
 /// rests on a step before it having worked (a luksAddKey that failed):
 /// with KEEP not opening UNDER then, TMP's keyslot stays and, with
@@ -579,8 +583,18 @@ pub(crate) fn given_temp_key_removal(
         "{before}if {keep_test} 2>/dev/null; then cryptsetup luksRemoveKey {u} {x} || exit; {keep_test} 2>/dev/null || {{ echo {} >&2; exit 1; }}{after}; else {unproven}; fi",
         lost(keep)
     );
+    // cmp's 1 alone says the two differ: 0 is the temporary key given back,
+    // and any other status (no cmp, a file it can't read) proves nothing,
+    // so the keyslot stays, with a `warning:` (KEEP_TEST would pass
+    // through that very keyslot, and luksRemoveKey remove it).
+    let (no_cmp, no_cmp_end) = (
+        shell_quote(&format!("warning: {open_as}: cmp could not compare --key-file's key with the temporary key {tmp} (exit ")),
+        shell_quote(&format!(
+            "), so the temporary key's keyslot on {under} (a format stage without --key-file made {under} with it) stays: it may be --key-file's key's keyslot too. If --key-file's key is not a copy of {tmp}, remove it: cryptsetup luksRemoveKey {under} {tmp} while this run has the key, else (a reboot since) find its keyslot with cryptsetup luksDump {under} and remove it with cryptsetup luksKillSlot {under} N. Never remove the last keyslot a key you have opens."
+        )),
+    );
     format!(
-        "if [ -e {x} ] && ! cmp -s {given} {x}; then {}; fi",
+        "if [ -e {x} ]; then cmp -s {given} {x}; cs=$?; if [ \"$cs\" -eq 1 ]; then {}; elif [ \"$cs\" -ne 0 ]; then echo {no_cmp}\"$cs\"{no_cmp_end} >&2; fi; fi",
         luks_key_test(&x, &u, &remove, ":")
     )
 }

@@ -175,8 +175,9 @@ if ((${#fails[@]} == 0)); then
         check "no Shepherd service is stopped or failed" herd_clean "$W/guix-facts.txt"
         check "/gnu is the @gnu subvolume" on root 'findmnt -no FSROOT /gnu | grep -qx /@gnu'
         # BootCurrent's number, then that entry's path, from efivarfs: Guix has no efibootmgr until bs1-adopt.
-        cur=$(on root 'od -An -tx1 -j4 /sys/firmware/efi/efivars/BootCurrent-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d " \n"' || true)
-        [[ ${#cur} -eq 4 ]] || cur=XXXX
+        # Read whole (4 attribute bytes, then the value), no od -j: uutils' od can't skip in efivarfs.
+        cur=$(on root 'od -An -tx1 -v /sys/firmware/efi/efivars/BootCurrent-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d " \n"' || true)
+        if [[ ${#cur} -eq 12 ]]; then cur=${cur:8}; else cur=XXXX; fi
         n=$(printf %s "${cur:2:2}${cur:0:2}" | tr a-f A-F)
         check "the firmware booted Boot$n, \\EFI\\Guix\\grubx64.efi" sh -c "grep -E '^Boot$n' '$W/efibootmgr-rescue.txt' | grep -qi 'EFI.Guix.grubx64.efi'"
         if [[ $LUKS == yes ]]; then

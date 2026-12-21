@@ -809,10 +809,12 @@ case mode with the VMs and hosts stood in.  **Bigfoot's farm proofs PASS
   -geli-ufs 3), two boots on one kept `vars.fd`, judge.py `--nvram-kept
   --disk-ports`, alpinebsd's ESP found by type; DragonFly's HAMMER2 rescuer
   prep on bigger targets (3 cases, up to 1.6 GB more); judge.py `--expect`
-  on BSD dumps; the seconds.  **Not shown, none drawn:** freebsd15-mirror's
-  uneven targets (its 5 cases kept both disks at the source's size, so
-  `bs2_targets` made none again) and OpenBSD's DUID prep on a bigger target
-  (no openbsd8 case drew `target_size`).
+  on BSD dumps; the seconds.  freebsd15-mirror's uneven targets and OpenBSD's
+  bigger target were not drawn by the proofs' own cases; two tier 0 draws
+  were run by hand on 2026-12-21: freebsd15-mirror-2f7888be0a957157 (disks
+  of 16 and 17 GiB) PASSed, and openbsd8-495b8c69e4020c85 (+751,828,992
+  bytes) FAILed at load partition (bko-holt 057b38a0 fixes it), then at the
+  dump (96a04170: the expected label follows the target) and PASSed.
 
 **Farm proofs Bigfoot runs** (as above: its branch head with `origin/main`
 and this branch merged in, under its farm claim, from `BS2_WT=bs2all-wt`,
@@ -838,9 +840,13 @@ and dragonfly6 held on the hosts that run them):
   08e15f13 (`mtree -c` cuts a link at 1,018 bytes), 7296a77c, af732a4a
   (freebsd's golden rewritten; `--nvram-kept` on efibootmgr's text),
   2e6f15fa (each pool's export retried between a `--snapshot` case's
-  backups), cbd81eb5 (`HT_HOLT_BIN` forwarded).  **bko-holt:** 64b473f7 (a
-  bigger GPT target keeps the source's tail; the user approved it), 91fbd721
-  (NetBSD's partition record names the kernel's size).
+  backups), cbd81eb5 (`HT_HOLT_BIN` forwarded), 96a04170 (an OpenBSD label
+  follows a bigger target).  **bko-holt:** 64b473f7 (a bigger GPT target
+  keeps the source's tail; the user approved it), 91fbd721 (NetBSD's
+  partition record names the kernel's size; no restore output changes),
+  057b38a0 (OpenBSD's label gets the target's own `c` and total sectors on a
+  bigger target, which always failed before with EBUSY; a restore that
+  worked is written as before; reviewed, **the user has not seen it**).
 - **Seconds a case** (`sources.MEASURED`, the PASS cases' mean `wall_s`,
   contended): tier 1 freebsd14 294, freebsd15 261, -mirror 262, -geli 324,
   -geli-bios 311, -geli-ufs 338, ghostbsd26 283, -zfs 269, hardenedbsd15
@@ -848,8 +854,10 @@ and dragonfly6 held on the hosts that run them):
   tier 2 alpinebsd 252, freebsd15-geli 330, -geli-ufs 328.
 - **Limits:** proof 1's dragonfly6 and first-pass cases ran the promoted
   bko-holt of 23441311; proofs 2 and 3 and the reruns ran builds passed by
-  `HT_HOLT_BIN` (90641d8a; netbsd11's replay 1c163648): the promoted
-  holt-bin was not replaced.  The replays by hand wrote no ledger rows.
+  `HT_HOLT_BIN` (90641d8a; netbsd11's replay 1c163648; openbsd8's
+  ded92e6e): the promoted holt-bin was not replaced.  The replays by hand
+  wrote no ledger rows.  The illumos build of 90641d8a needed gcc 15's
+  `libgcc_s` (not on OpenIndiana; fixed by d9ffa22c, not run in the farm).
 - **Open:** the BSDs' `newfs_msdos` is never given the source's hidden
   sectors (untested: no corpus source records one); NetBSD's scan reads a
   bigger target at the source's label size (no `--fit` there); fit.rs's

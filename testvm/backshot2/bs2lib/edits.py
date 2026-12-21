@@ -54,24 +54,35 @@ def apply_one(d, e):
     op.apply(d, e)
     apply_sets(d, e.get("sets") or {})
     follow_snapcore(d)
-    follow_freebsd_swaps(d)
+    follow_bsd_swaps(d)
 
 
 FREEBSD_PAGE = 4096
 
 
-def follow_freebsd_swaps(d):
-    """FreeBSD's swap partitions hold nothing the dump records (no content), so
-    a resize's sets can't follow storage.swaps' size_bytes; it follows here,
-    as FreeBSD's swap pager sizes a device (swaponsomething(): the provider's
-    size cut to whole pages), the provider being the partition, less its
-    last sector when the swap is a glabel's (/dev/label/: the label is
-    there).  That gives every FreeBSD corpus dump's own swaps back
-    (ghostbsd26's /dev/label/swap0 is a page short of its partition), so an
-    untouched dump is unchanged.  bs2a-20261221-1312's
-    freebsd15-1401ca62724b2d49: vtbd0p2 891 sectors smaller, its swap
-    2147024896 bytes, not the source's 2147483648."""
-    if ((d.get("os") or {}).get("family")) != "freebsd":
+def follow_bsd_swaps(d):
+    """A BSD's swap partitions hold nothing the dump records (no content), so a
+    resize's sets can't follow storage.swaps' size_bytes; it follows here,
+    from the partition, as each system reports a swap device's size (an
+    untouched dump is unchanged: every corpus dump's own swaps are what
+    these rules give).
+    - FreeBSD: as its swap pager sizes the provider (swaponsomething(): cut
+      to whole pages), the provider being the partition, less its last
+      sector when the swap is a glabel's (/dev/label/: the label is there;
+      ghostbsd26's swap0 is a page short of its partition).
+      bs2a-20261221-1312's freebsd15-1401ca62724b2d49: vtbd0p2 891 sectors
+      smaller, its swap 2147024896 bytes.
+    - NetBSD (alpinebsd's dk wedges): the wedge's whole size.  bko-holt's
+      dump reads `swapctl -l`'s 512-blocks (holt/src/other/mod.rs
+      swapctl_list), the device's block count as swap_on() took it
+      (swd_nblks), not cut to pages: bs2a-20261221-1707's restored
+      alpinebsd-38ac6cbf8f54c829 and -1952d2a6e2cb3d70 swap 1702995968
+      and 2147009024 bytes on dk1s of exactly those sizes, neither whole
+      pages.
+    OpenBSD's and DragonFly's swaps are disklabel partitions inside a
+    slice, no dumped partition of their own: left as they are."""
+    fam = (d.get("os") or {}).get("family")
+    if fam not in ("freebsd", "netbsd"):
         return
     parts = {}
     for dk in dumpx.disks(d):
@@ -82,6 +93,9 @@ def follow_freebsd_swaps(d):
             continue
         p, ss = parts.get(w.get("device"), (None, 512))
         if p is None or p.get("content") is not None or not isinstance(p.get("size_bytes"), int):
+            continue
+        if fam == "netbsd":
+            w["size_bytes"] = p["size_bytes"]
             continue
         b = p["size_bytes"] - (ss if str(w.get("file") or "").startswith("/dev/label/") else 0)
         w["size_bytes"] = b - b % FREEBSD_PAGE
@@ -204,15 +218,23 @@ def part_name(dk, number):
     return f"{n}p{number}" if n[-1].isdigit() else f"{n}{number}"
 
 
+# What a provider on a partition is called by its partition's name: FreeBSD's GELI
+# provider OLD.eli (bs2a-20261221-1707's freebsd15-geli-7fa39886b34424a6: vtbd0p3.eli
+# renumbered, its geli.provider, the pool's member and vdev path and key vtbd0p16.eli).
+PROVIDER_SUFFIXES = (".eli",)
+
+
 def _rename_strings(v, old, new):
-    """V with every string equal to OLD or /dev/OLD renamed, recursively; a
-    dict's keys too (FreeBSD's `zpool status -j` keys a pool's vdevs by
-    /dev/vtbd0pN: bs2a-20261221-1312's freebsd15 cases)."""
+    """V with every string equal to OLD or /dev/OLD (or either with a
+    PROVIDER_SUFFIXES suffix) renamed, recursively; a dict's keys too
+    (FreeBSD's `zpool status -j` keys a pool's vdevs by /dev/vtbd0pN:
+    bs2a-20261221-1312's freebsd15 cases)."""
     if isinstance(v, str):
-        if v == old:
-            return new
-        if v == "/dev/" + old:
-            return "/dev/" + new
+        for sfx in ("",) + PROVIDER_SUFFIXES:
+            if v == old + sfx:
+                return new + sfx
+            if v == "/dev/" + old + sfx:
+                return "/dev/" + new + sfx
         return v
     if isinstance(v, list):
         return [_rename_strings(x, old, new) for x in v]

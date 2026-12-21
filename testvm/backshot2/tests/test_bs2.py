@@ -98,6 +98,16 @@ class TestApply(unittest.TestCase):
         d = E.apply(f, [E.build(f, "renumber", {"disk": "vtbd0", "from": 3, "to": 4})])
         self.assertNotIn("vtbd0p3", json.dumps(d["storage"]))
         self.assertIn("/dev/vtbd0p4", json.dumps(d["storage"]["zfs"]))
+        # A GELI provider follows its partition (bs2a-20261221-1707's
+        # freebsd15-geli-7fa39886b34424a6): vtbd0p3.eli becomes vtbd0p16.eli.
+        g = corpus("freebsd15-geli")
+        d = E.apply(g, [E.build(g, "renumber", {"disk": "vtbd0", "from": 3, "to": 16})])
+        self.assertEqual(dumpx.part(dumpx.disk(d), 16)["geli"]["provider"], "vtbd0p16.eli")
+        z = json.dumps(d["storage"]["zfs"])
+        self.assertNotIn("vtbd0p3", z)
+        self.assertIn('"/dev/vtbd0p16.eli"', z)
+        self.assertEqual(E._rename_strings(["vtbd0p3.elix", "/dev/vtbd0p3.eli"], "vtbd0p3", "vtbd0p16"),
+                         ["vtbd0p3.elix", "/dev/vtbd0p16.eli"])
         # A word, not a prefix: vtbd0p1 in vtbd0p10 stays.
         self.assertEqual(E._rename_words("vtbd0p10 holds gptboot", "vtbd0p1", "vtbd0p6"), "vtbd0p10 holds gptboot")
 
@@ -107,18 +117,28 @@ class TestApply(unittest.TestCase):
         f = corpus("freebsd15")
         d = E.apply(f, [E.build(f, "resize", {"disk": "vtbd0", "partition": 2, "by_sectors": -891, "grow_fs": True})])
         self.assertEqual(d["storage"]["swaps"][0]["size_bytes"], 2147024896)
-        # Every FreeBSD source's own swaps are what the rule gives (ghostbsd26's
+        # NetBSD (bs2a-20261221-1707's alpinebsd-38ac6cbf8f54c829 and -1952d2a6e2cb3d70):
+        # swapctl -l's blocks, the wedge's whole size, not cut to pages.
+        a = corpus("alpinebsd")
+        for by, want in ((-868140, 1702995968), (-927, 2147009024)):
+            d = E.apply(a, [E.build(a, "resize", {"disk": "ld0", "partition": 2, "by_sectors": by, "grow_fs": True})])
+            self.assertEqual(d["storage"]["swaps"][0]["size_bytes"], want)
+        # Every BSD source's own swaps are what the rules give (ghostbsd26's
         # glabel'd one a page short of its partition): an untouched dump is unchanged.
+        seen = set()
         for name in sorted(os.listdir(CORPUS)):
             p = os.path.join(CORPUS, name, "src.json")
             if not os.path.exists(p):
                 continue
             src = dumpx.load(p)
-            if (src.get("os") or {}).get("family") != "freebsd":
+            fam = (src.get("os") or {}).get("family")
+            if fam not in ("freebsd", "netbsd", "openbsd", "dragonfly"):
                 continue
+            seen.add(fam)
             d = copy.deepcopy(src)
-            E.follow_freebsd_swaps(d)
+            E.follow_bsd_swaps(d)
             self.assertEqual(d["storage"].get("swaps"), src["storage"].get("swaps"), name)
+        self.assertEqual(seen, {"freebsd", "netbsd", "openbsd", "dragonfly"})
 
     def test_gap_and_swap_order(self):
         e = E.build(ALPINE, "resize", {"disk": "vda", "partition": 3, "by_sectors": -4096})

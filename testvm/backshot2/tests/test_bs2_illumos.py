@@ -104,6 +104,47 @@ class Blocks(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class NetScript(unittest.TestCase):
+    """bs2_net_script: what tier 2's rebuild rescuer gets in its BIOS boot first.  Under
+    OVMF (q35) its NIC is a new vioif instance with no IP interface (bs2a-20261221-0705:
+    vioif0's config failed, SSH never answered); the boot script gives such a NIC a DHCP
+    address and leaves the ones that have an interface alone.  Run here with /etc/rc2.d
+    and /usr/sbin's dladm and ipadm stood in."""
+
+    def test_installs_a_boot_script_that_brings_up_the_new_nic(self):
+        wd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wd)
+        r = subprocess.run([BASH, "-c", 'eval "$(sed -n "/^bs2_net_script() {/,/^}\\$/p" "$HOOK")"; bs2_net_script'],
+                           capture_output=True, text=True, env=dict(os.environ, HOOK=HOOK))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        script = r.stdout.replace("/etc/rc2.d", f"{wd}/rc2.d")
+        self.assertIn("/usr/sbin/dladm", script)
+        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "BS2-NET-OK", r.stderr)
+        rc = f"{wd}/rc2.d/S99bkonet"
+        self.assertEqual(os.stat(rc).st_mode & 0o777, 0o744)
+        os.mkdir(f"{wd}/sbin")
+        stubs = {"dladm": 'echo "dladm $*" >> "$LOG"; printf "vioif0\\nvioif1\\n"',
+                 "ipadm": 'echo "ipadm $*" >> "$LOG"; case $1 in show-if) printf "lo0\\nvioif0\\n" ;; esac'}
+        for name, body in stubs.items():
+            with open(f"{wd}/sbin/{name}", "w") as f:
+                f.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(f"{wd}/sbin/{name}", 0o755)
+        with open(rc) as f:
+            body = f.read().replace("/usr/sbin/", f"{wd}/sbin/")
+        log = f"{wd}/log"
+        for arg in ("stop", "start"):
+            r = subprocess.run(["sh", "-c", body, "S99bkonet", arg], capture_output=True, text=True,
+                               env=dict(os.environ, LOG=log))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            if arg == "stop":
+                self.assertFalse(os.path.exists(log))   # (rc2's start only)
+        with open(log) as f:
+            ran = f.read().splitlines()
+        self.assertEqual(ran, ["ipadm show-if -p -o ifname", "dladm show-phys -p -o link",
+                               "ipadm create-if -t vioif1", "ipadm create-addr -t -T dhcp vioif1/bkonet"])
+
+
 # One case's phases: ht1-bsd.sh's own four (and the helpers they call that aren't stood
 # in), cut out of it, wrapped by the hook file's bs2_wrap, with every host tool stood in:
 # ssh's (sshk, shk, put), QEMU's (vm_up, resc_up, qemu-img, size_of) and the rescuer's
@@ -162,7 +203,7 @@ vm_up() { calls "vm_up $*"; }; vm_wait() { return 0; }; vm_down() { :; }
 resc_up() { calls "resc_up $*"; }
 rescuer_ready() { RN=(c1t0d0 c2t0d0 c3t0d0 c4t0d0 c5t0d0 c6t0d0); }
 put() { calls "put $2 $3"; }
-shk() { cat > /dev/null; calls "shk"; }
+shk() { local s; s=$(cat); [[ $s != *"echo BS2-NET-OK"* ]] || echo BS2-NET-OK; calls "shk"; }
 size_of() { echo 17179869184; }
 mount_script() { echo true; }; umount_script() { echo true; }
 list_tree_watched() { echo "d 755 0 0 ." > "$3"; calls "list $2"; }
@@ -274,9 +315,17 @@ class Phases(unittest.TestCase):
         self.assertIn("fails=0", r.stdout, rep + r.stderr[-1500:])
         self.assertIn(f"vm_up {R}/src-0.qcow2 {R}/logs/source-serial.log --uefi --no-secure-boot --disk-serials bkodisk-0", calls)
         reb = [ln for ln in calls.splitlines() if ln.startswith("resc_up") and "rescuer-try.qcow2" in ln]
-        self.assertEqual(len(reb), 1, calls)
+        self.assertEqual(len(reb), 2, calls)
+        # First a BIOS boot of the rebuild's rescuer alone, for its network on q35's NIC
+        # (bs2a-20261221-0705: under OVMF the rescuer's NIC is a new vioif instance, and
+        # SSH never answered); its boot script goes in over shk, then the OVMF boot.
+        self.assertEqual(reb[0], f"resc_up {self.wd}/rkey {R}/rescuer-try.qcow2 {R}/logs/bs2-net-serial.log "
+                                 "--memory 3072 --disk-serials bkoresc")
+        lines = calls.splitlines()
+        self.assertEqual(lines[lines.index(reb[0]) + 1], "shk", calls)
+        self.assertIn("note: rebuild (tier 2): the rescuer booted once under BIOS first", rep)
         self.assertIn(f"--uefi --no-secure-boot --uefi-vars {R}/vars.fd --memory 3072 --disk-serials bkoresc,bkodisk-0,bkodecoy "
-                      "--disk-slots 16,3,4 ", reb[0])
+                      "--disk-slots 16,3,4 ", reb[1])
         others = [ln for ln in calls.splitlines() if ln.startswith("resc_up") and "rescuer-try.qcow2" not in ln]
         self.assertEqual(len(others), 3, calls)   # (the backup's, the rounds', the verify's: BIOS)
         self.assertFalse([ln for ln in others if "--uefi" in ln], others)

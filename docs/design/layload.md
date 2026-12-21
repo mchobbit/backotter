@@ -1273,8 +1273,12 @@ or order: two same-size disks swapped would put the wrong data on each.
 QEMU guests' disks have QEMU's serials, so test restores always use `--map`.
 
 A bigger target keeps the source's partitions where they were and leaves the
-rest unused.  For GPT that means a new backup header and last usable LBA at
-the new disk's end.  For MBR nothing changes.  `--fit-largest PCT` or `--fit
+rest unused.  For GPT that means a new backup header at the new disk's end,
+and the last usable LBA moved by the growth: the source's tail (the sectors
+from its last usable LBA to its backup header: FreeBSD's 4 KiB-aligned end,
+illumos' 16 KiB entry reserve) is kept, never less than the backup's
+entries and header (`writetable::gpt_last_kept`; user, 2026-12-21).  For
+MBR nothing changes.  `--fit-largest PCT` or `--fit
 SRC=PCT|fill` will grow the largest partition into that space instead; growing a pool, an md array or
 anything else is version 2's job.
 

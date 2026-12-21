@@ -5321,6 +5321,7 @@ mod tests {
                 id: Some(guid.to_ascii_lowercase()),
                 first_usable_lba: None,
                 last_usable_lba: None,
+                backup_lba: None,
                 entry_count: None,
             }),
             parts: vec![

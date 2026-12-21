@@ -9135,6 +9135,7 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
             id: id.map(str::to_string),
             first_usable_lba: None,
             last_usable_lba: None,
+            backup_lba: None,
             entry_count: None,
         }),
         parts: vec![p],
@@ -9142,7 +9143,7 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
         used: true,
     };
     let id = Some("BC000000-0000-4000-8000-000000000001");
-    let ok = sfdisk_script(&disk(TableKind::Gpt, id, part(G)), "vda", true).unwrap();
+    let ok = sfdisk_script(&disk(TableKind::Gpt, id, part(G)), "vda", None).unwrap();
     // Its name has a double quote and a backslash: set after the script
     // (sfdisk_late_names; sfdisk_names_set_from_argv).
     assert_eq!(
@@ -9152,14 +9153,14 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
              uuid=5E5E5E5E-0000-4000-8000-000000000001\n"
     );
     let bad = "0fc63daf-8483-4772-8e79-3d69d8477de4\nlabel: dos";
-    assert!(sfdisk_script(&disk(TableKind::Gpt, Some(bad), part(G)), "vda", true).is_err());
-    assert!(sfdisk_script(&disk(TableKind::Gpt, id, part(bad)), "vda", true).is_err());
-    assert!(sfdisk_script(&disk(TableKind::Gpt, id, part("L")), "vda", true).is_err());
+    assert!(sfdisk_script(&disk(TableKind::Gpt, Some(bad), part(G)), "vda", None).is_err());
+    assert!(sfdisk_script(&disk(TableKind::Gpt, id, part(bad)), "vda", None).is_err());
+    assert!(sfdisk_script(&disk(TableKind::Gpt, id, part("L")), "vda", None).is_err());
     for guid in [bad, "5e5e5e5e-0000-4000-8000-00000000000", ""] {
         let mut p = part(G);
         p.uuid = Some(guid.into());
         assert!(
-            sfdisk_script(&disk(TableKind::Gpt, id, p), "vda", true).is_err(),
+            sfdisk_script(&disk(TableKind::Gpt, id, p), "vda", None).is_err(),
             "{guid:?}"
         );
     }
@@ -9167,13 +9168,13 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
         let mut p = part(G);
         p.label = Some(name.into());
         let d = disk(TableKind::Gpt, id, p);
-        let err = sfdisk_script(&d, "vda", true).unwrap_err();
+        let err = sfdisk_script(&d, "vda", None).unwrap_err();
         assert!(err.starts_with("partition 1's name "), "{err}");
         assert!(sfdisk_late_names(&d, "vda").is_empty(), "{name:?}");
     }
     // MBR: a type is a hex byte, with or without its 0x.
     for (ty, want) in [("0x83", "type=83"), ("0x0c", "type=0c"), ("ee", "type=ee")] {
-        let script = sfdisk_script(&disk(TableKind::Mbr, None, part(ty)), "vda", true).unwrap();
+        let script = sfdisk_script(&disk(TableKind::Mbr, None, part(ty)), "vda", None).unwrap();
         assert!(
             script.ends_with(&format!("/dev/vda1 : start=2048, size=2048, {want}\n")),
             "{script}"
@@ -9181,10 +9182,83 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
     }
     for ty in ["0x83\nlabel: gpt", "0x100", "0x", "+8", "0x-1", G] {
         assert!(
-            sfdisk_script(&disk(TableKind::Mbr, None, part(ty)), "vda", true).is_err(),
+            sfdisk_script(&disk(TableKind::Mbr, None, part(ty)), "vda", None).is_err(),
             "{ty:?}"
         );
     }
+}
+
+/// A GPT's tail past its last usable LBA, on a bigger target: kept, so the
+/// script gives last-lba where the tail is longer than sfdisk's own (the
+/// backup entries and header), and leaves sfdisk's default where it isn't
+/// (writetable::gpt_last_kept).  The same size: the source's, as before.
+#[test]
+fn sfdisk_script_keeps_a_gpts_tail_on_a_bigger_disk() {
+    let total: u64 = 2 << 21; // 2 GiB of 512-byte sectors
+    let disk = |last: Option<u64>, backup: Option<u64>| Disk {
+        name: "vdb".into(),
+        size_bytes: total * 512,
+        sector_size: 512,
+        model: None,
+        serial: None,
+        wwid: None,
+        table: Some(super::super::layout::Table {
+            kind: TableKind::Gpt,
+            id: None,
+            first_usable_lba: Some(40),
+            last_usable_lba: last,
+            backup_lba: backup,
+            entry_count: Some(128),
+        }),
+        parts: vec![Part {
+            number: 1,
+            name: "vdb1".into(),
+            start_lba: 2048,
+            sectors: 2048,
+            ptype: "0fc63daf-8483-4772-8e79-3d69d8477de4".into(),
+            uuid: None,
+            label: None,
+            attributes: 0,
+            bootable: false,
+            extended: false,
+            logical: false,
+            content: Value::Null,
+        }],
+        content: Value::Null,
+        used: true,
+    };
+    let last_lba = |s: &str| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("last-lba: "))
+            .map(|n| n.parse::<u64>().unwrap())
+    };
+    let big = (total + 4096) * 512;
+    // FreeBSD's 40: moved by the growth.
+    let s = sfdisk_script(&disk(Some(total - 41), Some(total - 1)), "vda", Some(big)).unwrap();
+    assert_eq!(last_lba(&s), Some(total - 41 + 4096), "{s}");
+    // The same size: the source's.
+    let s = sfdisk_script(&disk(Some(total - 41), Some(total - 1)), "vda", None).unwrap();
+    assert_eq!(last_lba(&s), Some(total - 41), "{s}");
+    // sfdisk's own 33, none, or one in the backup: sfdisk's default.
+    for (last, backup) in [
+        (Some(total - 34), Some(total - 1)),
+        (None, None),
+        (Some(total - 10), Some(total - 1)),
+    ] {
+        let s = sfdisk_script(&disk(last, backup), "vda", Some(big)).unwrap();
+        assert_eq!(last_lba(&s), None, "{last:?} {s}");
+    }
+    // A partition run into the source's tail (out of spec), one sector
+    // more: last-lba reaches its end, or sfdisk would refuse it.
+    let mut d = disk(Some(total - 41), Some(total - 1));
+    d.parts[0].start_lba = total - 38 - 2047;
+    let s = sfdisk_script(&d, "vda", Some((total + 1) * 512)).unwrap();
+    assert_eq!(last_lba(&s), Some(total - 38), "{s}");
+    // A backup header short of the disk's end (grown without moving the
+    // table): the tail to it, 33, so sfdisk's default, as before.
+    let s = sfdisk_script(&disk(Some(total / 2 - 34), Some(total / 2 - 1)), "vda", Some(big))
+        .unwrap();
+    assert_eq!(last_lba(&s), None, "{s}");
 }
 
 /// OG4 H-1 (debian13-hostile): sfdisk's script parser has no escapes, so a
@@ -9237,6 +9311,7 @@ fn sfdisk_names_set_from_argv() {
             id: None,
             first_usable_lba: None,
             last_usable_lba: None,
+            backup_lba: None,
             entry_count: None,
         }),
         parts,
@@ -9244,7 +9319,7 @@ fn sfdisk_names_set_from_argv() {
         used: true,
     };
     let d = disk(TableKind::Gpt, parts);
-    let script = sfdisk_script(&d, "vda", true).unwrap();
+    let script = sfdisk_script(&d, "vda", None).unwrap();
     let names_in: Vec<&str> = script
         .lines()
         .filter(|l| l.starts_with("/dev/"))

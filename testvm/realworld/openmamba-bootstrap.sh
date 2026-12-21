@@ -179,10 +179,35 @@ USERNAME=tester
 LIVE_USER=liveuser
 SESSION=plasma
 W=/run/bko-openmamba
+SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 umask 022    # the installer's: the files written below get its modes
 
 die() { echo "openmamba-bootstrap: $*" >&2; exit 1; }
 step() { echo "== $(date +%T) $*"; }
+
+# secure_boot_on VAR: whether efivarfs's SecureBoot variable VAR (the EFI
+# global variable GUID's) says on: its value, the byte after the four of
+# attributes, is 1.  No variable: off; 0: off.  Fails closed: a variable
+# that is there but can't be read, isn't four bytes of attributes and one
+# of value, or holds anything else dies rather than passing for off.  od
+# reads the whole variable, no -j or -N: the rescue's od (Ubuntu 26.10's
+# uutils 0.12) fails "cannot skip past end of combined input" on an
+# efivarfs file it is asked to skip in, where GNU od reads it.
+secure_boot_on() {
+    local out b=() x
+    [[ -e $1 || -L $1 ]] || return 1
+    out=$(od -An -t u1 -v "$1" 2>&1) || die "can't read $1 (${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    read -r -d '' -a b <<<"$out" || true
+    for x in ${b[@]+"${b[@]}"}; do
+        [[ $x =~ ^[0-9]+$ ]] || die "can't read $1 (od said: ${out//$'\n'/ }): whether Secure Boot is on can't be told"
+    done
+    (( ${#b[@]} == 5 )) || die "can't read $1: ${#b[@]} bytes, not four of attributes and one of value, so whether Secure Boot is on can't be told"
+    case ${b[4]} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) die "$1's value is ${b[4]}, not 0 or 1: whether Secure Boot is on can't be told" ;;
+    esac
+}
 
 # --- The installer's rules, as functions (the unit tests run them) -----------------------
 
@@ -748,11 +773,12 @@ SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4
 [[ $EUID -eq 0 ]] || die "run it as root"
 [[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI"
 [[ $(cat /sys/firmware/efi/fw_platform_size 2>/dev/null || echo 64) == 64 ]] || die "the firmware isn't 64-bit: the installer would install GRUB for ia32"
+findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars
 # openmamba-postinstall's sb-setup signs GRUB and the kernels with a new MOK
-# when Secure Boot is on (its xxd -p -l4 -s1 of SecureBoot-* is 00000001):
-# not what this script replays.
-sb=$(find /sys/firmware/efi/efivars -maxdepth 1 -name 'SecureBoot-*' 2>/dev/null | head -n 1)
-if [[ -n $sb && $(od -An -tx1 -j4 -N1 "$sb" 2>/dev/null | tr -d ' ') == 01 ]]; then
+# when Secure Boot is on (its xxd -p -l4 -s1 of the SecureBoot variable is
+# 00000001): not what this script replays.  On refuses, off goes on to an
+# install whose openmamba-postinstall doesn't sign; can't tell refuses.
+if secure_boot_on "$SB_VAR"; then
     die "Secure Boot is on: openmamba-postinstall's sb-setup would sign GRUB with a new MOK, which this script doesn't replay; turn it off in the firmware"
 fi
 [[ -s $ISO ]] || die "no $ISO"

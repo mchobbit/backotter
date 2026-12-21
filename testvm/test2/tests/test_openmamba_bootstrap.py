@@ -934,7 +934,7 @@ class Guards(unittest.TestCase):
         first_write = TEXT.index("lsblk -lnpo NAME \"$DISK\" | sort -r | xargs wipefs -aq")
         for g in ("is a USB disk", 'on_disk "$src" "$p"', 'on_disk "$src" "the stick"', "something on $DISK is mounted",
                   "requiredStorage ($REQUIRED_GIB GiB)\"", "the installer isn't the one this script replays",
-                  "Secure Boot is on", "isn't the one this script was written for"):
+                  "Secure Boot is on: openmamba", "isn't the one this script was written for"):
             self.assertLess(TEXT.index(g), first_write, g)
 
     def test_on_disk(self):
@@ -1765,6 +1765,129 @@ class AdoptFamilyA(unittest.TestCase):
         self.adopt()
         self.assertEqual((t / "etc/backshot1/luks-unlock").read_text(), rec)
         self.assertEqual((t / "crypttab").read_text(), self.tab)
+
+
+# Secure Boot's variable in efivarfs: EFI_GLOBAL_VARIABLE's GUID, four bytes
+# of attributes (NV|BS|RT: 6 or 7), then the value.  (Main's shtools has
+# these as uutils_od and SecureBootRead; this branch's doesn't yet.)
+SB_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+SB_BAD_GUID = "8be4df61-93ca-11d2-aa0d-e98c2b0e0b8c"
+SB_NAME = "SecureBoot-" + SB_GUID
+SB_ON, SB_OFF = b"\x06\x00\x00\x00\x01", b"\x06\x00\x00\x00\x00"
+UUTILS_OD_ERR = "od: cannot skip past end of combined input"
+
+
+def uutils_od(d):
+    """D/od (D a directory, for PATH; returned): an od that fails on a skip or
+    a count (-j, -N, --skip-bytes, --read-bytes) of a file named with the EFI
+    global variable GUID, as the rescue stick's (Ubuntu 26.10's uutils
+    coreutils 0.12) does on an efivarfs file, and is the real od otherwise."""
+    real = shutil.which("od")
+    exe(Path(d, "od"), "#!/bin/sh\nskip=no hit=no\nfor a in \"$@\"; do\n"
+        "    case $a in -j*|-N*|--skip-bytes*|--read-bytes*) skip=yes ;; esac\n"
+        f"    case $a in *'{SB_GUID}'*) hit=yes ;; esac\ndone\n"
+        f"if [ $skip = yes ] && [ $hit = yes ]; then echo '{UUTILS_OD_ERR}' >&2; exit 1; fi\n"
+        f"exec '{real}' \"$@\"\n")
+    return Path(d)
+
+
+class SecureBoot(unittest.TestCase):
+    """The Secure Boot refusal (secure_boot_on, run on the rescue stick, whose
+    od is uutils'): sb-setup would sign GRUB with a new MOK, which the script
+    doesn't replay.  No variable or 0: off; 1: on; the whole variable read,
+    no -j or -N; anything else fails closed with od's own words.  Checked
+    once efivarfs is mounted, before the disk is touched."""
+    CALL = 'if secure_boot_on "$SB_VAR"; then\n    die "Secure Boot is on'
+
+    def run_check(self, v, first=None):
+        script = ("set -euo pipefail\n" + function("die") + function("secure_boot_on") + f"SB_VAR='{v}'\n"
+                  + (f"PATH='{first}':$PATH\n" if first else "")
+                  + 'if secure_boot_on "$SB_VAR"; then echo on; else echo off; fi\n')
+        return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+
+    def try_(self, make=None, first=None):
+        with tempfile.TemporaryDirectory() as t:
+            v = Path(t, SB_NAME)
+            if make is not None:
+                make(v)
+            return self.run_check(v, first)
+
+    def state(self, data, first=None):
+        r = self.try_(None if data is None else lambda v: v.write_bytes(data), first)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.strip()
+
+    def refused(self, make, first=None):
+        r = self.try_(make, first)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip(), "", r.stderr)
+        self.assertIn("openmamba-bootstrap: ", r.stderr)
+        return r.stderr
+
+    def test_variable(self):
+        self.assertEqual(self.state(SB_ON), "on")
+        self.assertEqual(self.state(SB_OFF), "off")
+        self.assertEqual(self.state(b"\x07\x00\x00\x00\x01"), "on")
+        self.assertEqual(self.state(None), "off")
+
+    def test_fails_closed(self):
+        # Garbage od output, empty, attributes only, a value that isn't 0 or
+        # 1, more than SecureBoot's one byte, a directory, a dangling link:
+        # never "off".
+        with tempfile.TemporaryDirectory() as b:
+            exe(Path(b, "od"), "#!/bin/sh\necho ' 6 0 0 0 zz'\n")
+            err = self.refused(lambda v: v.write_bytes(SB_OFF), Path(b))
+        self.assertIn("can't read", err)
+        self.assertIn("od said:  6 0 0 0 zz", err)
+        self.assertIn("can't read", self.refused(lambda v: v.write_bytes(b"")))
+        self.assertIn("0 bytes", self.refused(lambda v: v.write_bytes(b"")))
+        self.assertIn("4 bytes", self.refused(lambda v: v.write_bytes(SB_OFF[:4])))
+        self.assertIn("6 bytes", self.refused(lambda v: v.write_bytes(SB_OFF + b"\x00")))
+        self.assertIn("value is 2, not 0 or 1", self.refused(lambda v: v.write_bytes(SB_OFF[:4] + b"\x02")))
+        self.assertIn("can't read", self.refused(lambda v: v.mkdir()))
+        self.assertIn("can't read", self.refused(lambda v: v.symlink_to(Path(v.parent, "gone"))))
+
+    def test_rescue_od(self):
+        # The rescue's od can't skip in an efivarfs file; read whole, it tells
+        # on from off.  (The fake does fail a skip, so the test means it.)
+        with tempfile.TemporaryDirectory() as b:
+            od = uutils_od(b)
+            with tempfile.TemporaryDirectory() as t:
+                v = Path(t, SB_NAME)
+                v.write_bytes(SB_ON)
+                r = subprocess.run([str(od / "od"), "-An", "-tx1", "-j4", "-N1", str(v)],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.returncode, r.stderr.strip()), (1, UUTILS_OD_ERR))
+            self.assertEqual(self.state(SB_OFF, od), "off")
+            self.assertEqual(self.state(SB_ON, od), "on")
+
+    def test_od_failure_shown(self):
+        with tempfile.TemporaryDirectory() as b:
+            exe(Path(b, "od"), "#!/bin/sh\necho 'od: some read error' >&2\nexit 1\n")
+            err = self.refused(lambda v: v.write_bytes(SB_OFF), Path(b))
+        self.assertIn("can't read", err)
+        self.assertIn("od: some read error", err)
+        self.assertIn("whether Secure Boot is on can't be told", err)
+
+    def test_no_skip(self):
+        body = function("secure_boot_on")
+        self.assertRegex(body, r"\bod -An -t ?u1 -v ")
+        self.assertNotRegex(body, r"\bod\b[^\n]* -[jN]")
+
+    def test_wired(self):
+        # EFI_GLOBAL_VARIABLE's GUID, the only SecureBoot variable named; no glob.
+        self.assertNotIn(SB_BAD_GUID, TEXT)
+        self.assertIn(f"\nSB_VAR=/sys/firmware/efi/efivars/{SB_NAME}\n", TEXT)
+        self.assertEqual(TEXT.count("SecureBoot-"), 1)
+        self.assertNotIn("SecureBoot-*", TEXT)
+        self.assertEqual(TEXT.count(self.CALL), 1)
+        self.assertIn('die "Secure Boot is on: openmamba-postinstall\'s sb-setup would sign GRUB with a new MOK', TEXT)
+        c = TEXT.index(self.CALL)
+        for before in ("[[ $EUID -eq 0 ]] || die \"run it as root\"",
+                       "findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars"):
+            self.assertLess(TEXT.index(before), c, before)
+        for after in ('lsblk -lnpo NAME "$DISK" | sort -r | xargs wipefs -aq', 'step "checking'):
+            self.assertLess(c, TEXT.index(after), after)
 
 
 if __name__ == "__main__":

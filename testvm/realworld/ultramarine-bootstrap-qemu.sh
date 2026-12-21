@@ -17,13 +17,13 @@
 # by ultramarine-bootstrap.sh).  Everything is written in WORK_DIR: the
 # stick's copy (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB
 # NVMe disk (serial BKOUMTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS
-# partition labelled mybig512, as the Thinkpad's), OVMF's variables, keys,
+# partition labelled mybig512, as the A100's), OVMF's variables, keys,
 # console logs.  The drive is staged over SSH as mybig512 is: the ISO and the
 # script in backshot1/ultramarine/, the keys in backshot1/keys/ with a fresh
 # disk-passphrase (24 lower-case letters and digits, which QEMU's sendkey
 # names as themselves; no final newline, as BackShot1 keeps it).  The
 # firmware is OVMF's Secure Boot build with an empty store, so Secure Boot is
-# off but supported, as on the Thinkpad.  8 GiB of RAM, as the Thinkpad has.
+# off but supported, as on the A100.  8 GiB of RAM, as the A100 has.
 # Four boots:
 #
 #   rescue        the stick, the blank disk and the drive:
@@ -75,7 +75,23 @@
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
-# isn't ../../stick's.
+# isn't ../../stick's (a rebuild's fixed copy of testvm/ has no stick/
+# beside it).
+#
+# ULTRAMARINE_GUEST=NAME, for testvm/make-ultramarine.sh (a rehearsal never
+# sets it), installs the test guest NAME: the rescue boot as above, its
+# checks made, with the host name NAME, a 32 GiB disk on virtio (vda, the
+# same serial: the farm's bus) and OVMF without Secure Boot (vm-run
+# --no-secure-boot's firmware, on the same variable store); then the
+# ultramarine boot alone (the disk only, with a bootindex, so that it comes
+# before the "EFI Internal Shell" this firmware has; the passphrase typed),
+# its checks made (the partitions are vda1 to vda3), and, in BackShot1's
+# adopt's place, the script ULTRAMARINE_GUEST_SETUP=FILE run as root on it
+# (bash -s, its output in WORK_DIR/guest-setup.log), which makes the later
+# boots ask for the passphrase on the serial console.  No drive or nodrive
+# boot.  Prints INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519,
+# disk-passphrase), WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then
+# the guest's.
 #
 # Prints PASS and exits 0 if all of that held.
 
@@ -88,8 +104,14 @@ PORT=${4:-2997}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOUMTEST HOST=umtest
-TDEV=nvme0n1 SIZE=40G           # the target disk
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+GUEST=${ULTRAMARINE_GUEST:-}    # a guest's install (above)
+TDEV=nvme0n1 PS=p SIZE=40G      # the target disk, and its partitions' infix (nvme0n1p1)
+if [[ -n $GUEST ]]; then
+    [[ -n ${ULTRAMARINE_GUEST_SETUP:-} && -s $ULTRAMARINE_GUEST_SETUP ]] ||
+        { echo "ultramarine-bootstrap-qemu: ULTRAMARINE_GUEST needs ULTRAMARINE_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda PS='' SIZE=32G
+fi
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/ultramarine
 KD=$B/backshot1/keys
@@ -99,7 +121,7 @@ die() { echo "ultramarine-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos"
 KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=$BIG
 # The record's fields as the rehearsal prints them (REC_FIELDS, run on the
 # guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
@@ -174,10 +196,21 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the A100); a guest's: virtio, and vm-run --no-secure-boot's.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+        # The installed disk first past the rescue boot (where the stick has
+        # bootindex 1): this build has an "EFI Internal Shell", which never
+        # boots on (nobara44's first build).  The installer's own entry
+        # Ultramarine is on that disk and first in BootOrder, so it is the
+        # one the firmware takes; the ultramarine boot's check holds it to
+        # that.
+        [[ ${2:-} == rescue ]] || d[3]+=,bootindex=1
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -263,6 +296,12 @@ shots() {
     shots_pid=$!
 }
 shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
+# firmware_boots NAME: what OVMF's boot manager loaded and started, and
+# what failed, from NAME's serial console (for a guest that never answered).
+firmware_boots() {
+    echo "        the firmware's boot options (console-$1.log):"
+    grep -aoE 'BdsDxe: [^[:cntrl:]]*' "$W/console-$1.log" 2>/dev/null | sed 's/^/          /' || echo "          none on the serial console"
+}
 # no_leak DIR...: the passphrase (sent on ssh's stdin, never a command
 # line) in no file under the installed system's DIRs.
 no_leak() {
@@ -318,7 +357,7 @@ uuid=
 # bs1-adopt twice.  Sets uuid, the root volume's LUKS UUID.
 adopt() {
     local n=$1 names=() rc x f0=${#fails[@]}
-    uuid=$(on root "cryptsetup luksUUID /dev/${TDEV}p3" || true)
+    uuid=$(on root "cryptsetup luksUUID /dev/${TDEV}${PS}3" || true)
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
     for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
@@ -400,10 +439,15 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== ultramarine: the disk and $BIG, from NVRAM, the passphrase typed"
-    vm ultramarine drive
+    if [[ -n $GUEST ]]; then
+        echo "== ultramarine: the guest's disk alone, the passphrase typed"
+        vm ultramarine
+    else
+        echo "== ultramarine: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm ultramarine drive
+    fi
     typer ultramarine 30 45 60 80 100 130 160 200 240
-    shots ultramarine 20 40 70
+    if [[ -n $GUEST ]]; then shots ultramarine 20 40 70 120 250 400; else shots ultramarine 20 40 70; fi
     if wait_ssh root 600; then
         typer_stop
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
@@ -411,7 +455,7 @@ if ((${#fails[@]} == 0)); then
         on root 'systemctl --failed --no-legend --plain' >"$W/failed.txt" 2>&1 || true
         on root 'cat /etc/os-release; hostname; efibootmgr -v | grep -Ev "^ +(dp|data):"; getenforce; findmnt -R /;
                  lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE,MOUNTPOINTS; swapon --show; cat /etc/fstab /etc/crypttab;
-                 cryptsetup luksDump /dev/nvme0n1p3 | grep -E "^(Version|Flags)|PBKDF|sector"; ls -la /boot /boot/loader/entries;
+                 cryptsetup luksDump /dev/'"$TDEV$PS"'3 | grep -E "^(Version|Flags)|PBKDF|sector"; ls -la /boot /boot/loader/entries;
                  cat /boot/loader/entries/*.conf; find /boot/efi -type f | sort; cat /proc/cmdline /etc/kernel/cmdline;
                  grep -E "^GRUB_" /etc/default/grub; btrfs subvolume list /; systemctl get-default; firewall-cmd --list-all;
                  id tester; getent passwd tester; mokutil --sb-state; ls -la /root; readlink /etc/systemd/system/display-manager.service;
@@ -424,24 +468,24 @@ if ((${#fails[@]} == 0)); then
         check "getenforce: Enforcing" test "$(on root getenforce)" = Enforcing
         check "no AVC, USER_AVC or SELINUX_ERR this boot ($(head -c 200 "$W/ultramarine-avc.txt" | tr '\n' ' '))" grep -q '<no matches>' "$W/ultramarine-avc.txt"
         check "GPT: p1 the ESP, 600 MiB, \"EFI System Partition\", vfat at /boot/efi; p2 ext4 2 GiB at /boot; p3 LUKS2; three partitions, the first at 1 MiB" \
-            on root 'd=/dev/nvme0n1; test "$(lsblk -dno PTTYPE $d)" = gpt && test "$(lsblk -nro TYPE $d | grep -c part)" = 3 &&
-                     test "$(findmnt -nro SOURCE /boot/efi)" = ${d}p1 && test "$(lsblk -dno FSTYPE ${d}p1)" = vfat &&
-                     test "$(lsblk -bdno SIZE ${d}p1)" = 629145600 && test "$(lsblk -dno PARTLABEL ${d}p1)" = "EFI System Partition" &&
-                     test "$(lsblk -dno PARTTYPE ${d}p1)" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b &&
-                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 2048 &&
-                     test "$(findmnt -nro SOURCE /boot)" = ${d}p2 && test "$(lsblk -dno FSTYPE ${d}p2)" = ext4 &&
-                     test "$(lsblk -bdno SIZE ${d}p2)" = 2147483648 && test -z "$(lsblk -dno PARTLABEL ${d}p2)" &&
-                     test "$(lsblk -dno FSTYPE ${d}p3)" = crypto_LUKS && test -z "$(lsblk -dno PARTLABEL ${d}p3)" &&
-                     test $(( ($(cat /sys/class/block/nvme0n1p3/start) + $(cat /sys/class/block/nvme0n1p3/size)) % 2048 )) = 0'
+            on root "d=/dev/$TDEV n=$TDEV$PS; "'test "$(lsblk -dno PTTYPE $d)" = gpt && test "$(lsblk -nro TYPE $d | grep -c part)" = 3 &&
+                     test "$(findmnt -nro SOURCE /boot/efi)" = /dev/${n}1 && test "$(lsblk -dno FSTYPE /dev/${n}1)" = vfat &&
+                     test "$(lsblk -bdno SIZE /dev/${n}1)" = 629145600 && test "$(lsblk -dno PARTLABEL /dev/${n}1)" = "EFI System Partition" &&
+                     test "$(lsblk -dno PARTTYPE /dev/${n}1)" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b &&
+                     test "$(cat /sys/class/block/${n}1/start)" = 2048 &&
+                     test "$(findmnt -nro SOURCE /boot)" = /dev/${n}2 && test "$(lsblk -dno FSTYPE /dev/${n}2)" = ext4 &&
+                     test "$(lsblk -bdno SIZE /dev/${n}2)" = 2147483648 && test -z "$(lsblk -dno PARTLABEL /dev/${n}2)" &&
+                     test "$(lsblk -dno FSTYPE /dev/${n}3)" = crypto_LUKS && test -z "$(lsblk -dno PARTLABEL /dev/${n}3)" &&
+                     test $(( ($(cat /sys/class/block/${n}3/start) + $(cat /sys/class/block/${n}3/size)) % 2048 )) = 0'
         check "/ and /home: the btrfs subvolumes root and home (label ultramarine, compress=zstd:1) on /dev/mapper/luks-<UUID>, LUKS2 with allow-discards" \
-            on root 'for m in /:root /home:home; do
+            on root "p=/dev/$TDEV${PS}3; "'for m in /:root /home:home; do
                          test "$(findmnt -no FSTYPE ${m%%:*})" = btrfs || exit 1
                          o=$(findmnt -no OPTIONS ${m%%:*} | tr , "\n"); grep -qx "subvol=/${m#*:}" <<<"$o" && grep -qx "compress=zstd:1" <<<"$o" || exit 1
                          findmnt -no SOURCE ${m%%:*} | grep -qE "^/dev/mapper/luks-[0-9a-f-]{36}\[" || exit 1
                      done
                      map=$(findmnt -no SOURCE / | sed "s/\[.*//"); test "$(blkid -s LABEL -o value "$map")" = ultramarine &&
-                     test "${map#/dev/mapper/luks-}" = "$(cryptsetup luksUUID /dev/nvme0n1p3)" &&
-                     d=$(cryptsetup luksDump /dev/nvme0n1p3) && grep -qE "^Version:\s+2$" <<<"$d" && grep -qE "^Flags:\s+allow-discards" <<<"$d" &&
+                     test "${map#/dev/mapper/luks-}" = "$(cryptsetup luksUUID $p)" &&
+                     d=$(cryptsetup luksDump $p) && grep -qE "^Version:\s+2$" <<<"$d" && grep -qE "^Flags:\s+allow-discards" <<<"$d" &&
                      grep -qE "cipher:\s+aes-xts-plain64" <<<"$d" && grep -qE "PBKDF:\s+argon2id" <<<"$d" &&
                      test "$(btrfs subvolume list / | awk "{ print \$NF }" | sort | paste -sd " " -)" = "home root"'
         check "the only swap is zram" on root 'test -n "$(swapon --show=NAME --noheadings)" && ! swapon --show=NAME --noheadings | grep -qv "^/dev/zram"'
@@ -456,7 +500,7 @@ if ((${#fails[@]} == 0)); then
             on root 'test "$(grep -cv "^#" /etc/crypttab)" = 1 && grep -qE "^luks-([0-9a-f-]{36}) UUID=\1 none discard,x-initrd.attach$" /etc/crypttab &&
                      test "$(stat -c %a /etc/crypttab)" = 600 && test ! -e /crypto_keyfile.bin'
         check "GRUB: /etc/default/grub's command line rd.luks.uuid=luks-<UUID> rhgb quiet; /etc/kernel/cmdline and every BLS entry's options root=UUID=<btrfs> ro rootflags=subvol=root ..." \
-            on root 'u=$(cryptsetup luksUUID /dev/nvme0n1p3) b=$(findmnt -no UUID /); w="root=UUID=$b ro rootflags=subvol=root rd.luks.uuid=luks-$u rhgb quiet";
+            on root "p=/dev/$TDEV${PS}3; "'u=$(cryptsetup luksUUID $p) b=$(findmnt -no UUID /); w="root=UUID=$b ro rootflags=subvol=root rd.luks.uuid=luks-$u rhgb quiet";
                      grep -qx "GRUB_CMDLINE_LINUX=\"rd.luks.uuid=luks-$u rhgb quiet\"" /etc/default/grub && grep -qx "GRUB_ENABLE_BLSCFG=true" /etc/default/grub &&
                      c=$(cat /etc/kernel/cmdline) && [[ $c == "$w" || $c == "$w " ]] &&
                      for e in /boot/loader/entries/*.conf; do o=$(sed -n "s/^options //p" $e); [[ $o == "$w" || $o == "$w " ]] || exit 1; done'
@@ -489,17 +533,37 @@ if ((${#fails[@]} == 0)); then
         check "the SELinux labels of root's keys, the host key, crypttab, fstab and tester's home are the policy's (restorecon-ultramarine.txt)" \
             labels ultramarine /root/.ssh /root/tester-password /etc/ssh /etc/crypttab /etc/fstab /etc/hostname /home/tester
         check "the passphrase is in no file of /etc, /root, /boot, /var/log, /home or /var/tmp" no_leak /etc /root /boot /var/log /home /var/tmp
-        echo "== ultramarine: BackShot1's bs1-adopt, twice"
-        # By design, not after a failed check: the run stops after this boot.
-        if ((${#fails[@]} == 0)); then adopt ultramarine; else echo "  (skipped: this boot's checks failed)"; fi
-        on root "! mountpoint -q $B || umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$ULTRAMARINE_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            else
+                echo "  (skipped: this boot's checks failed)"
+            fi
+        else
+            echo "== ultramarine: BackShot1's bs1-adopt, twice"
+            # By design, not after a failed check: the run stops after this boot.
+            if ((${#fails[@]} == 0)); then adopt ultramarine; else echo "  (skipped: this boot's checks failed)"; fi
+            on root "! mountpoint -q $B || umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         typer_stop
         echo "  FAIL  the installed disk never answered on SSH (screen-ultramarine-*.png, typer-ultramarine.log)"
+        [[ -z $GUEST ]] || firmware_boots ultramarine
         fails+=(ultramarine-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

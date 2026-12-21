@@ -13,6 +13,7 @@ use bko_rescue::text;
 const USAGE: &str = "\
 usage: bko-rescue [--plain] [--lines utf8|dec|ascii] [--colour on|off]
                   [--holt PATH] [--rustic PATH] [--dry-run]
+       bko-rescue --ui pipe [--holt PATH] [--rustic PATH] [--dry-run]
        bko-rescue --version | --help
 
   --plain          numbered questions, one line at a time
@@ -22,6 +23,9 @@ usage: bko-rescue [--plain] [--lines utf8|dec|ascii] [--colour on|off]
   --holt PATH      the bko-holt to run (default: bko-holt on PATH)
   --rustic PATH    the rustic-bko to run (default: rustic-bko on PATH)
   --dry-run        go through the restore without writing to any disk
+  --ui tui|pipe    tui: the screens on this terminal (the default); pipe:
+                   the dialogs as JSON lines on stdin and stdout, for
+                   bko-rescue-gui (docs/design/ui.md)
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +52,8 @@ struct Opts {
     holt: Option<String>,
     rustic: String,
     dry_run: bool,
+    /// `--ui=pipe`: the dialogs go to bko-rescue-gui.
+    pipe: bool,
 }
 
 /// The options that take no value: `--plain=no` is an error, not plain.
@@ -63,6 +69,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         holt: None,
         rustic: "rustic-bko".to_string(),
         dry_run: false,
+        pipe: false,
     };
     let mut modes = 0;
     let mut it = args.iter().peekable();
@@ -97,6 +104,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--holt" => o.holt = Some(value("a path")?),
             "--rustic" => o.rustic = value("a path")?,
+            "--ui" => {
+                let v = value("tui or pipe")?;
+                o.pipe = match v.as_str() {
+                    "tui" => false,
+                    "pipe" => true,
+                    _ => return Err(format!("--ui {v}: tui or pipe")),
+                };
+            }
             "--abi" => mode(Mode::Abi, &mut o),
             "--check-tty" => mode(Mode::CheckTty, &mut o),
             "--profile" => mode(Mode::Profile, &mut o),
@@ -121,6 +136,15 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     }
     if modes > 1 {
         return Err("give one of --abi, --check-tty, --profile, --spike, --demo".to_string());
+    }
+    if o.pipe {
+        if o.plain || o.lines.is_some() || o.colour.is_some() || o.mode != Mode::App {
+            return Err("--ui=pipe takes only --holt, --rustic and --dry-run".to_string());
+        }
+        // macOS builds it for development only.
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err("--ui=pipe: Linux only for now".to_string());
+        }
     }
     Ok(o)
 }
@@ -185,6 +209,7 @@ fn main() {
             demo::run(&profile::decide(&f), o.holt.as_deref())
         }
         Mode::SavePending => app::save_pending_now(),
+        Mode::App if o.pipe => bko_rescue::pipe::run_pipe(app::Opts { holt: o.holt.clone(), rustic: o.rustic.clone(), dry_run: o.dry_run }),
         Mode::App => {
             let f = Facts::gather(o.plain, o.lines, o.colour);
             let p = profile::decide(&f);
@@ -217,6 +242,27 @@ mod tests {
         assert!(p(&["--save-pending=yes"]).is_err());
         assert!(p(&["--save-pending", "--abi"]).is_err());
         assert_eq!(p(&["--rustic=/r"]).unwrap().rustic, "/r");
+        assert!(!p(&[]).unwrap().pipe);
+        assert!(!p(&["--ui", "tui", "--plain"]).unwrap().pipe);
+        let o = p(&["--ui=pipe", "--dry-run", "--holt", "/h", "--rustic", "/r"]).unwrap();
+        assert!(o.pipe && o.dry_run && o.mode == Mode::App);
+        assert_eq!((o.holt.as_deref(), o.rustic.as_str()), (Some("/h"), "/r"));
+    }
+
+    #[test]
+    fn the_pipe_takes_no_terminal_options() {
+        for args in [
+            &["--ui=pipe", "--plain"][..],
+            &["--ui=pipe", "--lines", "dec"],
+            &["--colour=off", "--ui", "pipe"],
+            &["--ui=pipe", "--demo"],
+            &["--ui=pipe", "--version"],
+            &["--ui=pipe", "--abi"],
+        ] {
+            assert_eq!(p(args), Err("--ui=pipe takes only --holt, --rustic and --dry-run".to_string()), "{args:?}");
+        }
+        assert_eq!(p(&["--ui=gui"]), Err("--ui gui: tui or pipe".to_string()));
+        assert_eq!(p(&["--ui"]), Err("--ui needs tui or pipe".to_string()));
     }
 
     #[test]

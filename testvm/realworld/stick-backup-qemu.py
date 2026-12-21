@@ -5,6 +5,7 @@ Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
                             [--work-max GIB]
                             [--vms DIR] [--stack-guests G1,G2,...] [--roundtrip-guests G1,G2,...]
+       stick-backup-qemu.py --room [--cases ...] [--roundtrip-guests ...] [--keep-failed [--keep-max GIB]]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
 guest (vms/ubuntu26-uefi), LUKS_GUEST_DIR one with LUKS or LVM
@@ -51,7 +52,7 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       copy-off command it prints, run as printed, copies the repository onto
       another disk, where it checks clean (--read-data); nothing written to the
       stick; --wipe-old-backups passes
-  Q21 the GRUB entry Advanced > "Back up this PC (serial console ttyS0)": the
+  Q21 the GRUB entry Other Options > "Back up this PC (serial console ttyS0)": the
       console starts bko-stick-backup at boot; a first run, the password typed
       twice and YES over the serial console, PASS, and Enter powers the VM off;
       Q1's checks, exactly one run (one log dir) though tty1 ran the console
@@ -81,7 +82,7 @@ copy of the image (r-stick0) and a first run's backup of the plain guest on it
       stick holds no backups"); and with restorable.json and README.txt's checked
       snapshot deleted (an older stick), where a --dry-run says the newest
       backup's check can't be confirmed
-  Q25 the GRUB entry Advanced > "Restore this PC (serial console ttyS0)" (bko.restore) onto a
+  Q25 the GRUB entry Other Options > "Restore this PC (serial console ttyS0)" (bko.restore) onto a
       blank disk of the guest's serial: started at boot, the backup named, the
       password and ERASE typed on the serial console, PASS; D8's compare and
       Q4's (bko-stick-restore stopped by SIGSTOP at its D8 step, the tree
@@ -154,8 +155,8 @@ stick (rt-stick0): boot A is stack_run's backup; boot B, under the guest's own f
 guest's disks' sizes and serials with bko-stick-restore --passphrase-file (the guest's
 first typable passphrase file, else its luks-keyfile, in the stick's RAM), after a
 --dry-run that leaves them hashing the same; boot C boots the restored disks (OVMF on B's
-variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't; the Alpine guests
-on their own bus, their initramfs having no NVMe driver: OWN_BUS_BOOT_PREFIXES), the passphrase
+variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't; on NVMe, as the stick
+sees them: the Alpine guests too, whose initramfs gets its nvme feature from load), the passphrase
 typed on the serial console by testvm/console-boot.py (a luks-keyfile guest's initramfs
 unlocks by itself: nothing typed), root over SSH with the guest's id_ed25519; boot D
 opens them read-only on the stick again:
@@ -175,7 +176,10 @@ opens them read-only on the stick again:
       onto all their disks ("degraded source" in the list; disk 1 asked for, menu 1):
       restored whole, booted with every member (/proc/mdstat, zpool status), a SeaBIOS
       guest (zfsmirror) with GRUB in every disk's MBR and booted again with the last disk
-      first; onto the disks the backup has: DEGRADED typed, built degraded, booted; each
+      first; onto the disks the backup has: DEGRADED typed, built degraded, booted; both
+      again with disk 0 left out, the one a UEFI guest's fstab has /boot/efi on (raid):
+      /boot/efi mounted each time, and no unit failed after the degraded one, whose
+      restore made a boot entry for the stand-in ESP, first in BootOrder; each
       restore's disks deleted when it ends, the backup's after its last restore (N5)
   Q42 LUKS_GUEST_DIR with a stand-in systemd-tpm2 token on a keyslot of its own beside
       the passphrase's (TPM_BESIDE): the backup passes; the restore names the TPM2
@@ -185,7 +189,7 @@ In Q21-Q26 the entry is picked by docs/design/stick-backup-boot.md's hook:
 'set bko_entry="PATH"' and "export bko_entry" at the top of the stick copy's EFI
 partition boot/grub/grub.cfg (partition 2, through qemu-img convert, mtools and
 qemu-io), PATH the entry's id path in the menu's submenus (docs/design/boot-menu.md:
-advanced>bko-backup-serial, advanced>more>bko-rescue-serial), in a base of the case's own under its boot's overlay, so that the
+other>bko-backup-serial, other>bko-rescue-serial), in a base of the case's own under its boot's overlay, so that the
 overlay still shows what the boot wrote.  What the person types goes in over
 the serial console (QEMU's -serial stdio), the password too: it is never
 written to any disk, the stick's included, nor to the logs.
@@ -224,18 +228,36 @@ cases (Q5, Q35-Q42) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
 backup's after its last restore (N5).  Each guest's peak is logged when it
 ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
-kept (2026-12-10, chopin and cinqcent): Q5/Q35 6.0 GiB, Q36-Q39 4.4 at most,
-Q42 10.0; Q40 solus49 16.3 (on both hosts), ubuntu26-zfsmirror 13.5,
-ubuntu26-raid 12.4, ubuntu26-luks 10.0, every other guest 8.3 at most; Q41
-ubuntu26-zfsmirror 13.5 and ubuntu26-raid 12.6 (19.2 and 18.4 with 5.8 GiB of
-an earlier failure kept).  So run the stacks cases under
-`cmp-run.sh --reserve 17 8` with `--work-max 17`.  --keep-max counts inside
---work-max: kept files stay in WORK_DIR while later guests run, so the largest
-later guest's peak plus what is kept must stay under it, and a STOP deletes
-what was kept too.  Keep --keep-max at 2-3 under 17 (3 fits Q41 and every Q40
-guest but solus49, whose 16.3 leaves under 1 GiB: with it in Q40, give
---keep-max 2 and expect a STOP if a failure was kept before it, or put
-solus49 first, or alone, in --roundtrip-guests), or leave --keep-failed out.
+kept (2026-12-10 to 12-14, chopin and cinqcent): Q5/Q35 6.0 GiB, Q36-Q39 4.4
+at most, Q42 10.0; Q40 solus49 16.3 (on both hosts), ubuntu26-zfsmirror 13.6,
+ubuntu26-raid 12.5, ubuntu26-luks 10.0, every other guest 8.3 at most; Q41
+13.8 (ubuntu26-zfsmirror, ubuntu26-raid 12.6; 15.4 with 1.7 GiB of an earlier
+failure kept).
+These figures are in Q40_PEAK_GIB and CASE_PEAK_GIB, and the run sizes its
+own room from them: `--room` prints the D M of the `cmp-run.sh --reserve` the
+chosen --cases need (with Q40, its --roundtrip-guests; with --keep-failed,
+--keep-max), and how on stderr, and needs no other argument.  D is the
+largest part's peak plus ~10%, up to a whole GiB (room_of: 15.3 -> 17, the
+full run's), with --keep-max GiB kept under every part but the run's first;
+M is 8.  Q40 runs its guests the largest first (q40_order), so a kept failure
+sits only under smaller guests: Q40 alone needs 18 (solus49's 16.3; the
+second, ubuntu26-zfsmirror, 13.6 + 2 kept, 18 too), without solus49 16 with
+--keep-max 2, 15 without --keep-failed; the stacks cases together with
+--keep-max 2 need 21 (solus49 after Q35-Q39, a failure kept before it).
+Give --work-max the same D: a --work-max under what the cases need is
+refused at once, rather than stopped hours in (a fixed `--reserve 17 8` held
+solus49's 16.3 with 0.7 to spare and no room for anything kept).  So:
+
+    R=$(python3 stick-backup-qemu.py --room --cases Q40 --keep-failed --keep-max 2)   # "18 8"
+    H=$(testvm/pick-host --reserve $R --guest solus49,ubuntu26-zfsmirror,...)
+    on H: cmp-run.sh --reserve $R python3 /abs/stick-backup-qemu.py ... --cases Q40
+          --work-max ${R% *} --keep-failed --keep-max 2       (one line)
+
+--keep-max counts inside --work-max: kept files stay in WORK_DIR while later
+guests run, and a STOP deletes what was kept too.  pick-host and cmp-run.sh
+keep the reservation within each host's ceiling (a whole Q40's is over the
+small hosts' 9 GiB RAM disks): a D no host holds is refused there, never
+routed around; choose fewer guests then.
 
 --work-max GIB bounds the run: give it the D of its `cmp-run.sh --reserve D M`
 (cmp-run.sh doesn't pass its figures on).  Once WORK_DIR holds more than that,
@@ -254,7 +276,9 @@ from __future__ import annotations
 
 import argparse
 import glob
+import gzip
 import json
+import math
 import os
 import re
 import shlex
@@ -280,13 +304,17 @@ ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27",
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
 # [1-6]: item 6, "Restore this PC", is always shown since docs/design/boot-menu.md (OQ3; [1-5]
-# on a stick from before, when it held no backup); group 1 is the last item.
-MENU = r"Choose \[1-([56])\]: "
+# on a stick from before, when it held no backup); group 1 is the last item.  Since RT13 the
+# console runs bko-rescue, and the menu is a command in its shell: MENU matches bko-rescue's
+# first screen too (stick/boot-test.py's RESCUE_FIRST: group 2 its key line up to Shell), and
+# VM.expect takes that on to the menu (VM.to_menu), so group 1 is the last item again.
+OLD_MENU = r"Choose \[1-([56])\]: "
+MENU = OLD_MENU + r"|([^\x1b\r\n]*)\| s: shell \|(?:[^\x1b\r\n]*\|)? L: lines \| C: colour \| P: plain"
 ITEM6 = re.compile(r"6\) Restore this PC\b")
 # The GRUB entries the cases boot, by their id paths (docs/design/boot-menu.md, "Entry ids").
-ENTRY_BACKUP_SERIAL = "advanced>bko-backup-serial"
-ENTRY_RESTORE_SERIAL = "advanced>bko-restore-serial"
-ENTRY_RESCUE_SERIAL = "advanced>more>bko-rescue-serial"
+ENTRY_BACKUP_SERIAL = "other>bko-backup-serial"
+ENTRY_RESTORE_SERIAL = "other>bko-restore-serial"
+ENTRY_RESCUE_SERIAL = "other>bko-rescue-serial"
 # bko-stick-restore --any-disk's (item 6, bko.restore) screens: no backup anywhere, and its list.
 NO_BACKUPS = "No backups found on this stick or any other disk."
 CHOOSER = r"Choose 1-\d+(?: \[\d+\])?: "
@@ -475,6 +503,81 @@ class Janitor:
 JANITOR: Janitor | None = None
 
 
+# ---- Room: the run's cmp-run.sh --reserve D M (--room) ------------------------------
+# Each Q40 guest's peak use of WORK_DIR in GiB, the stick's bases included and nothing kept:
+# the run.log line "WORK_DIR's peak since the mark" of a Q40 run that had kept nothing, the
+# larger of chopin's and cinqcent's (stickstacks 20261210b, 20261211h3, 20261211zm and
+# 20261214og1*: ubuntu26-zfsmirror 13.5 and 13.6, ubuntu26-raid 12.2-12.5, leap16 7.4-8.1).
+Q40_PEAK_GIB = {
+    "ubuntu26-luks": 10.0, "alpine324-luks": 3.7, "rocky10-lvm": 5.2, "alpine324-lvm": 3.5,
+    "fedora44": 7.0, "leap16": 8.1, "ubuntu26-raid": 12.5, "rocky10-raid5": 5.9,
+    "debian13-stack": 6.0, "ubuntu26-zfs": 8.3, "ubuntu26-zfsmirror": 13.6, "void-zbm-enc": 6.9,
+    "solus49": 16.3, "arch-gptauto": 4.8,
+}
+# The other cases' peaks, the same way (the docstring's figures): Q5 and Q35 6.0, Q36-Q39 4.4,
+# Q41 13.8 (chopin 20261214og1h, its largest part ubuntu26-zfsmirror), Q42 10.0; Q21,Q22 10.0
+# and Q23,Q24 2.9 (2026-12-06).  Any other case: a full run's 15.3 (in Q10, 2026-12-06), the
+# figure the full run's `--reserve 17 8` came from.
+CASE_PEAK_GIB = {"Q5": 6.0, "Q35": 6.0, "Q36": 4.4, "Q37": 4.4, "Q38": 4.4, "Q39": 4.4, "Q41": 13.8,
+                 "Q42": 10.0, "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
+OTHER_PEAK_GIB = 15.3
+# Cases of several parts (guests, or Q41's drops) that free each part as it ends: with
+# --keep-failed an earlier part's kept files sit under a later part's peak.
+MULTIPART = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q41")
+# M of the --reserve: a guest at -m 6144 and QEMU's own (every stacks run so far: 8).
+ROOM_MEM_GIB = 8
+
+
+def room_of(peak_gib: float) -> int:
+    """A --reserve's D for a peak: the peak plus ~10%, up to a whole GiB (stick-backup.md's
+    `--reserve 17 8` for the full run's 15.3).  Rounded to a millionth first, so that
+    1.10 x 10.0 is 11, not 12."""
+    return math.ceil(round(1.10 * peak_gib, 6))
+
+
+def q40_order(guests: list[str]) -> list[str]:
+    """Q40's guests, the largest peak first (Q40_PEAK_GIB; an unmeasured guest as the largest),
+    the given order kept among equals: a failure kept by --keep-failed then sits only under
+    smaller guests, so the run needs its largest guest's room, or the second's plus
+    --keep-max, not the largest's plus --keep-max."""
+    top = max(Q40_PEAK_GIB.values())
+    return sorted(guests, key=lambda g: -Q40_PEAK_GIB.get(g, top))
+
+
+def q40_guests(a: argparse.Namespace) -> list[str]:
+    """Q40's guests as it runs them: --roundtrip-guests (else ROUNDTRIP), q40_order's order."""
+    return q40_order(a.roundtrip_guests.split(",") if a.roundtrip_guests else list(ROUNDTRIP))
+
+
+def room_needed(a: argparse.Namespace, cases: list[str]) -> tuple[int, list[str]]:
+    """The D of the cmp-run.sh --reserve D ROOM_MEM_GIB that CASES (and Q40's guests, from A)
+    need, and how: one line per part, "PART: PEAK [+ KEPT] -> D".  Each case frees its own
+    files before the next (Q40 and Q41 each guest's), so D is the largest part's room, with
+    --keep-max GiB kept under every part but the run's first (and under a MULTIPART case's
+    parts).  --keep-failed without --keep-max keeps without a bound: counted as 0, said so.
+    An unmeasured Q40 guest counts as the largest measured one."""
+    keep = (a.keep_max or 0.0) if a.keep_failed else 0.0
+    top = max(Q40_PEAK_GIB.values())
+    parts: list[tuple[str, float, bool]] = []      # (name, peak, may sit over kept files)
+    order = [c for c in ALL if c in cases] + [c for c in cases if c not in ALL]
+    for c in order:
+        if c == "Q40":
+            for g in q40_guests(a):
+                parts.append((f"Q40 {g}" + ("" if g in Q40_PEAK_GIB else " (unmeasured)"),
+                              Q40_PEAK_GIB.get(g, top), bool(parts)))
+        else:
+            parts.append((c, CASE_PEAK_GIB.get(c, OTHER_PEAK_GIB), bool(parts) or c in MULTIPART))
+    d, how = 0, []
+    for name, peak, over_kept in parts:
+        k = keep if over_kept else 0.0
+        need = room_of(peak + k)
+        d = max(d, need)
+        how.append(f"{name}: {peak:g}" + (f" + {k:g} kept" if k else "") + f" -> {need}")
+    if a.keep_failed and a.keep_max is None and len(parts) > 1:
+        how.append("--keep-failed without --keep-max: what is kept has no bound, counted as 0")
+    return d, how
+
+
 class VM:
     running: list["VM"] = []
 
@@ -552,13 +655,25 @@ class VM:
                 if found:
                     _, i, m = min(found, key=lambda f: (f[0], f[1]))
                     self.seen = m.end()
-                    return i, m
+                    break
                 if self.eof:
                     raise EOFError(f"{self.name}: QEMU exited waiting for {patterns}")
                 left = end - time.monotonic()
                 if left <= 0:
                     raise TimeoutError(f"{self.name}: no {patterns} in {timeout:g} s")
                 self.cond.wait(min(left, 5))
+        if patterns[i] == MENU and m[1] is None:
+            m = self.to_menu(m, max(60.0, end - time.monotonic()))
+        return i, m
+
+    def to_menu(self, m: re.Match[bytes], timeout: float) -> re.Match[bytes]:
+        """MENU matched bko-rescue's first screen, M: its shell (s, after a Tab when no list has
+        the focus, as boot-test.py's Console.to_menu), and there the console's menu
+        (exec $BKO_MENU); that menu's match, OLD_MENU's."""
+        self.type("s" if b"Arrows" in m[2] else "\ts")
+        self.expect(r"[$#] $", timeout=60)
+        self.type("exec $BKO_MENU\n")
+        return self.expect(OLD_MENU, timeout=timeout)[1]
 
     def qmp(self, command: str, **arguments) -> dict:
         """One QMP command; its answer (events before it skipped)."""
@@ -717,7 +832,7 @@ def put_holt(raw: str, holt: str) -> None:
 
 def set_entry(a: argparse.Namespace, disk: str, entry: str | None) -> None:
     """Picks DISK's GRUB entry by its id path (docs/design/stick-backup-boot.md and boot-menu.md:
-    advanced>bko-backup-serial): 'set bko_entry="ENTRY"' and "export bko_entry" at the top of its EFI partition's
+    other>bko-backup-serial): 'set bko_entry="ENTRY"' and "export bko_entry" at the top of its EFI partition's
     boot/grub/grub.cfg (partition 2), which then sources the menu, whose hook makes ENTRY
     the default with a 1 s timeout.  UEFI only.  None: no bko_entry, the menu's own
     default.  DISK is a qcow2 (an overlay of the stick); partition 2 is where stick.raw
@@ -919,10 +1034,11 @@ def restored_boot(a: argparse.Namespace, res: Results, case: str, disk: str, ext
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("img")
-    ap.add_argument("guest_dir")
-    ap.add_argument("luks_dir")
-    ap.add_argument("work")
+    # Optional only for --room, which needs none of them.
+    ap.add_argument("img", nargs="?")
+    ap.add_argument("guest_dir", nargs="?")
+    ap.add_argument("luks_dir", nargs="?")
+    ap.add_argument("work", nargs="?")
     ap.add_argument("--port", type=int, default=2691)
     ap.add_argument("--cases")
     ap.add_argument("--other-img", help="another make-img.sh --test build, for Q18")
@@ -940,14 +1056,26 @@ def main() -> int:
     ap.add_argument("--keep-max", type=float, metavar="GIB",
                     help="with --keep-failed, keep no more than GIB of failed files in all (the rest are "
                     "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve; "
-                    "kept files count inside --work-max (2-3 under --work-max 17 for the stacks cases)")
+                    "kept files count inside --work-max, and in what --room prints")
     ap.add_argument("--work-max", type=float, metavar="GIB",
                     help="stop the run (every guest killed, every disk image deleted) once WORK_DIR holds "
-                    "more than GIB: the D of its cmp-run.sh --reserve D M")
+                    "more than GIB: the D of its cmp-run.sh --reserve D M; under what the cases "
+                    "need (--room) the run is refused at once")
+    ap.add_argument("--room", action="store_true",
+                    help="print the D M of the cmp-run.sh --reserve these --cases (and --roundtrip-guests, "
+                    "--keep-failed, --keep-max) need, and how on stderr, then exit: no other argument needed")
     a = ap.parse_args()
-    log(f"this checkout: {REPO}")
     if a.keep_max is not None and not a.keep_failed:
         ap.error("--keep-max needs --keep-failed")
+    if a.room:
+        d, how = room_needed(a, a.cases.split(",") if a.cases else list(ALL))
+        for line in how:
+            print(line, file=sys.stderr)
+        print(f"{d} {ROOM_MEM_GIB}")
+        return 0
+    if not a.work:
+        ap.error("TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR are needed (all but --room)")
+    log(f"this checkout: {REPO}")
     if a.work_max is not None and a.keep_max is not None and a.keep_max >= a.work_max:
         ap.error("--keep-max must be under --work-max")
     a.holt_only_disk = False
@@ -971,6 +1099,19 @@ def main() -> int:
             if c not in cases:
                 log(f"SKIP {c}: no {opt} given; {c} isn't run")
                 skipped.append(c)
+    # The room these cases need (--room's D): refused at once under --work-max, rather than a
+    # STOP hours in; logged without it.
+    need, how = room_needed(a, cases)
+    if "Q40" in cases:
+        log(f"Q40's guests, the largest first (room): {','.join(q40_guests(a))}")
+    if a.work_max is not None and a.work_max < need:
+        for line in how:
+            log(f"   room: {line}")
+        ap.error(f"--work-max {a.work_max:g} is under the {need} GiB these cases need: run under "
+                 f"cmp-run.sh --reserve {need} {ROOM_MEM_GIB} with --work-max {need} (--room prints it), "
+                 "or with fewer --cases or --roundtrip-guests, or a smaller --keep-max")
+    log(f"room: these cases need cmp-run.sh --reserve {need} {ROOM_MEM_GIB}"
+        + (f", --work-max {a.work_max:g}" if a.work_max is not None else ", no --work-max given"))
     a.work = os.path.abspath(a.work)
     os.makedirs(a.work, exist_ok=True)
 
@@ -1949,8 +2090,10 @@ ERASE_PROMPT = r"Type ERASE to go on: "
 IGNORED = "From here on Ctrl-C and hangups are ignored: a half-restored disk won't boot."
 NOTHING = "Nothing was changed: the disks are as they were."
 COMPARED = r"compared (\d+) entries: (\d+) unexpected differences, (\d+) expected"
-# GRUB's top level (docs/design/boot-menu.md): the restore and backup run from RAM, then the submenu.
-GRUB_TOP = ("Restore this PC", "Back up this PC", "Advanced...")
+# GRUB's top level (docs/design/boot-menu.md, LR3, "Automatic low-RAM mode"): the restore and
+# backup run from RAM, then the submenu "Other Options..." (GRUB draws only the top level before
+# the default's path enters the submenu with timeout 0).
+GRUB_TOP = ("Restore this PC", "Back up this PC", "Other Options...")
 # The restore runs of this boot: their log folders, by their UTC stamps.
 RUNS = "ls /run/backotter/stick-restore 2>/dev/null | grep -cE '^[0-9]{8}-[0-9]{6}$'"
 # The newest run's RESULT file.
@@ -2196,7 +2339,7 @@ echo "let go"
 
 
 def q25(a: argparse.Namespace, res: Results) -> None:
-    """The GRUB entry Advanced > "Restore this PC (serial console ttyS0)" (bko.restore, any disk:
+    """The GRUB entry Other Options > "Restore this PC (serial console ttyS0)" (bko.restore, any disk:
     docs/design/boot-menu.md): the restore starts at boot, its list of the backups found
     answered with Enter (this stick's, first), typed over the serial console, onto a blank
     disk with the guest's serial; PASS; Enter reboots; the restored guest boots."""
@@ -2721,9 +2864,11 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
 GPTAUTO_GUEST = "arch-gptauto"
 # Each guest and the D9 filesystems source open must mount for it (Q35, Q40).  solus49 (the
 # farm's Solus 4.9) is on plain disks: its ESP nothing mounts is backed up all the same (E6).
+# void-zbm-enc's inactive boot environment (zroot/ROOT/void-6.18) is mounted on the stick and
+# backed up as /run/bko-be (F6, the user 2026-12-16).
 STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("alpine324-lvm", ()),
           ("fedora44", ()), ("leap16", ()), ("ubuntu26-raid", ("esp_copy",)), ("rocky10-raid5", ()),
-          ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ()),
+          ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ("zfs_be",)),
           ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
           (GPTAUTO_GUEST, ("esp_gpt_auto",)))
 STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42")
@@ -2842,8 +2987,8 @@ ls -d /run/backotter/stick-backup/*/keys /run/backotter/stick-backup/*/luks-head
 # Partition 4's newest backup, as one JSON line FACTS={...}: its tags, the opener's
 # document in the snapshot, the kept LUKS2 headers (each against the bytes at the start of
 # the device of its UUID, where that device exists now), D9's filesystems in the snapshot,
-# the run's RESULT and unreadable.txt, restorable.json, backups.txt; ABSENT: whether that
-# path is missing from the snapshot.
+# the run's RESULT and unreadable.txt, its layout's NVRAM (boot.efi), restorable.json,
+# backups.txt; ABSENT: whether that path is missing from the snapshot.
 FACTS = r"""mkdir -p /mnt/pf && mount -o ro LABEL=BKOBACKUP /mnt/pf || { echo 'FACTS={}'; exit 0; }
 python3 - "$(ls -d /mnt/pf/backotter/machines/*/ | head -n 1)" $ABSENT <<'EOF'
 import glob, json, os, subprocess, sys
@@ -2902,6 +3047,7 @@ if logs:
     f["result"] = rd(logs[-1] + "RESULT")
     f["unreadable"] = rd(logs[-1] + "unreadable.txt")
     f["logfiles"] = sorted(os.listdir(logs[-1]))
+    f["efi"] = (json.loads(rd(logs[-1] + "layout.json") or "{}").get("boot") or {}).get("efi")
 f["restorable"] = json.loads(rd("/mnt/pf/restorable.json") or "null")
 f["backups"] = rd(m + "backups.txt")
 print("FACTS=" + json.dumps(f))
@@ -3024,6 +3170,17 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
         res.check(case, k in kinds, f"{who}: source open mounted a {k} (D9)")
 
 
+def nvram_check(res: Results, case: str, who: str, f: dict) -> None:
+    """After a boot A on the guest's own NVRAM: the backup's layout has a boot entry of the
+    guest's, its loader on one of the guest's partitions (what load makes again).  Without
+    it the VM's firmware dropped them before the backup ran, and the restore can't."""
+    es = (f.get("efi") or {}).get("entries") or []
+    own = [f"{e.get('description')} ({e['partition']['device']}, {e['file']})" for e in es
+           if e.get("file") and (e.get("partition") or {}).get("device")]
+    res.check(case, bool(own), f"{who}: the backup's layout has the guest's own boot entries "
+              f"({'; '.join(own) or 'none, only: ' + ', '.join(str(e.get('description')) for e in es)})")
+
+
 def prep_boot(a: argparse.Namespace, res: Results, case: str, who: str, base: dict[int, str], script: str,
               ok: str, cut: bool, keys_from: str | None = None, landed=None) -> bool:
     """A boot of a fresh stick with BASE (overlays of the guest's disks, written to here) and
@@ -3087,6 +3244,8 @@ def boot_a_vars(gdir: str, tag: str) -> str | None:
     (void-zbm-enc's ZFSBootMenu ones: it has no EFI/BOOT fallback, docs/design/
     zfsbootmenu.md Decision 7) and load makes them on the restored disks (HN3, Q2-F2,
     2026-12-10: on a fresh store there were none, and boot C ended in the UEFI Shell).
+    stack_run then gives the guest's disks a bootindex too: with the stick's alone, OVMF
+    deletes the guest's entries from this copy before the stick's system starts.
     None for any other guest (VM's default, a.vars).  Boot B stays on a fresh store, a new
     machine's (rt_restore), so the restored disks boot on the entries load made, never on
     the source's (compare.py's rule)."""
@@ -3133,8 +3292,11 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         return {}, ""
     run = {i: overlay(f"{tag}-d{i}-run.qcow2", p) for i, p in base.items()}
     stick = overlay(f"{tag}-stick.qcow2", stick_base or f"{w}/stick-base.qcow2")
-    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()] + (extra or []),
-            vars_file=boot_a_vars(gdir, tag))
+    own = boot_a_vars(gdir, tag)
+    # On the guest's own NVRAM each disk has a bootindex, after the stick's: at a boot with
+    # any bootindex, OVMF deletes the entries of the disks QEMU's boot order doesn't name.
+    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [(bkos_boot if own else bkos)(i, p) for i, p in run.items()]
+            + (extra or []), vars_file=own)
     facts, out = {}, ""
     try:
         if not res.check(case, vm.wait_ssh(), f"{who}: the stick boots and answers over SSH"):
@@ -3158,6 +3320,8 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         if expect != "REFUSED":
             facts = get_facts(vm, case, who, absent=absent)
             facts_checks(res, case, who, facts, expect, want_extra)
+            if own:
+                nvram_check(res, case, who, facts)
             save_repo(vm, who)
     finally:
         vm.stop()
@@ -3419,8 +3583,9 @@ def q38(a: argparse.Namespace, res: Results) -> None:
     res.check(case, spike().sha256(ext) == ext_before, f"{lg}-uncovered: the ext4 disk hashes the same on the host")
     JANITOR.done((case,), "q38-*.raw")
     # E2's fallback: the root's own /run/bko-esp, so the ESP copies (vfat) have nowhere to go.
+    # The refusal lists each of them (three here: one ESP is /boot/efi), and nothing else.
     stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-ownesp", expect="REFUSED",
-              refusal=r"the installed system doesn't mount /dev/\S+ \(vfat\), so it wouldn't be backed up; "
+              refusal=r"the installed system doesn't mount /dev/\S+ \(vfat\)(?:, /dev/\S+ \(vfat\))*, so it wouldn't be backed up; "
                       r"bko-stick-backup backs up only what the installed system mounts",
               prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-ownesp", b,
                                        ROOT_RUN_FILE.replace("$MORE", ROOT_RUN_ESP), "onrun", cut=False))
@@ -3536,6 +3701,30 @@ else
 fi
 bko-holt source close --json >/run/bs1m/close.json; echo "close=$?"
 """
+# The ESPs on the BKOS disks, a line each: "esp SERIAL UUID".  -r alone: it is a list
+# already, and lsblk refuses -l with it ("mutually exclusive"), which read no ESP at all.
+ESP_LINES = (r"""for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1"="$2}'); do """
+             r"""lsblk -nro FSTYPE,UUID "/dev/${n%%=*}" | awk -v s="${n#*=}" '$1 == "vfat" {print "esp", s, $2}'; done""")
+# Those, and the installed system's fstab (its hash, what it mounts at /boot/efi), opened
+# read-only as ROOTMETA opens it.
+ESPS = r"""set -u
+mkdir -p -m 700 /run/bs1m
+disks=; for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do disks="$disks --disk /dev/$n"; done
+keys=; for k in /run/sbk-keys/*; do [ -f "$k" ] && keys="$keys --key-file ${k##*/}=$k"; done
+bko-holt source open $disks $keys --altroot /mnt/bko-src --json >/run/bs1m/open.json; rc=$?
+echo "open=$rc"
+if [ $rc -eq 0 ]; then
+    echo "fstab $(sha256sum </mnt/bko-src/etc/fstab | cut -d' ' -f1)"
+    awk '$1 !~ /^#/ && $2 == "/boot/efi" {print "spec", $1}' /mnt/bko-src/etc/fstab
+else
+    head -c 3000 /run/bs1m/open.json
+fi
+bko-holt source close --json >/run/bs1m/close.json; echo "close=$?"
+""" + ESP_LINES + "\n"
+# The same of the booted guest, and the disk and UUID /boot/efi is mounted from.
+BOOTED_ESPS = ("; echo \"fstab $(sha256sum </etc/fstab | cut -d' ' -f1)\"; " + ESP_LINES
+               + "; d=$(findmnt -no SOURCE /boot/efi) && echo \"bootefi $(lsblk -dno SERIAL \"/dev/$(lsblk -dno PKNAME \"$d\")\") "
+               "$(lsblk -dno UUID \"$d\")\"; true")
 # What fsmeta.py compares for a directory, of / (its "." entry): all of it, the atime too
 # (load's boot stage puts the restore's back; the restored disks are read before they boot).
 ROOT_FIELDS = ("mode", "uid", "gid", "atime_ns", "mtime_ns", "xattrs", "flags", "projid")
@@ -3556,6 +3745,90 @@ def root_record(vm: VM, res: Results, case: str, who: str, dest: str) -> dict | 
         return None
     with open(dest) as f:
         return json.load(f)
+
+
+def esp_facts(text: str) -> dict:
+    """ESPS' and BOOTED_ESPS' lines: {"fstab": its hash, "spec": /boot/efi's, "bootefi":
+    [SERIAL, UUID], "esps": {SERIAL: UUID}}, only what TEXT has."""
+    out: dict = {"esps": {}}
+    for w in (ln.split() for ln in text.splitlines()):
+        if len(w) == 2 and w[0] in ("fstab", "spec"):
+            out.setdefault(w[0], w[1])
+        elif len(w) == 3 and w[0] == "esp":
+            out["esps"][w[1]] = w[2]
+        elif len(w) == 3 and w[0] == "bootefi":
+            out["bootefi"] = w[1:]
+    return out
+
+
+def esp_record(vm: VM, res: Results, case: str, who: str) -> dict:
+    """The BKOS disks' ESPs and the installed system's fstab (ESPS), everything closed again."""
+    r = vm.root(ESPS, 600)
+    save_out(vm.a, case, f"{who}: the ESPs and fstab", r.stdout + r.stderr)
+    got = esp_facts(r.stdout)
+    res.check(case, "open=0" in r.stdout and "close=0" in r.stdout and "fstab" in got and bool(got["esps"]),
+              f"{who}: its ESPs' UUIDs and its fstab read ({len(got['esps'])} ESPs)")
+    return got
+
+
+def esp_problems(src: dict, got: dict, stand_in: bool) -> list[str]:
+    """What differs in GOT, a degraded build's ESPs and fstab, from what it must have: SRC's,
+    but with STAND_IN the first disk's ESP, and only it, has the UUID fstab names for
+    /boot/efi (A1), and a booted guest's /boot/efi is mounted from it."""
+    want = dict(src.get("esps") or {})
+    first = min(want, default="")
+    uuid = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", src.get("spec", "")).strip('"')
+    out = [] if want and got["esps"] else ["no ESP read" + ("" if want else " from the source")]
+    if uuid in want.values():
+        out.append(f"the source has an ESP with fstab's UUID {uuid} (its disk isn't left out)")
+    if stand_in and want:
+        want[first] = uuid
+    if not src.get("fstab") or got.get("fstab") != src["fstab"]:
+        out.append(f"/etc/fstab's hash is {got.get('fstab')}, the source's {src.get('fstab')}")
+    out += [f"{s}'s ESP has the UUID {got['esps'].get(s)}, not {want.get(s)}"
+            for s in sorted(set(want) | set(got["esps"])) if got["esps"].get(s) != want.get(s)]
+    if stand_in and "bootefi" in got and got["bootefi"] != [first, uuid]:
+        out.append(f"/boot/efi is mounted from {' '.join(got['bootefi'])}, not {first} {uuid}")
+    return out
+
+
+# The NVRAM entries for the ESP with the vfat UUID @ESPUUID@ on a BKOS disk (A1's stand-in;
+# the user, 2026-12-16), read in the stick after the restore: "partuuid P", "order
+# BootOrder", and efibootmgr -v's lines that name P, each as "entry ...".
+NVRAM_ENTRY = r"""u=@ESPUUID@ p=
+for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do
+    [ -n "$p" ] || p=$(lsblk -nro FSTYPE,UUID,PARTUUID "/dev/$n" | awk -v u="$u" '$1 == "vfat" && $2 == u {print $3; exit}')
+done
+echo "partuuid $p"
+efibootmgr | sed -n 's/^BootOrder: */order /p'
+[ -z "$p" ] || efibootmgr -v | grep -i -- "$p" | sed 's/^/entry /'
+"""
+
+
+def nvram_entry_problems(text: str) -> list[str]:
+    """What is wrong with NVRAM_ENTRY's TEXT: the ESP's partition found, a boot entry naming
+    it and a loader (.efi), the first of BootOrder among them."""
+    pu = re.search(r"^partuuid (\S+)$", text, re.M)
+    if not pu:
+        return ["no vfat with fstab's UUID on the restored disks"]
+    entries = re.findall(r"^entry Boot([0-9A-Fa-f]{4})\*? (.*)$", text, re.M)
+    if not entries:
+        return [f"no NVRAM boot entry names its partition {pu.group(1)}"]
+    out = [f"Boot{n} names no loader: {rest}" for n, rest in entries if not re.search(r"\.efi\b", rest, re.I)]
+    order = re.search(r"^order (\S+)$", text, re.M)
+    first = order.group(1).split(",")[0].upper() if order else ""
+    if first not in [n.upper() for n, _ in entries]:
+        out.append(f"BootOrder ({order.group(1) if order else 'none'}) doesn't start with its entry "
+                   f"({', '.join('Boot' + n for n, _ in entries)})")
+    return out
+
+
+def keep_manifests(*paths: str) -> None:
+    """A gzip copy of each manifest beside it, PATH.gz: JANITOR's patterns take the .tsv
+    files with the case's disks, and a failed compare can't be looked into without them."""
+    for p in paths:
+        with open(p, "rb") as f, gzip.open(p + ".gz", "wb") as g:
+            shutil.copyfileobj(f, g)
 
 
 def root_differences(before: dict, after: dict) -> list[str]:
@@ -3581,6 +3854,74 @@ def root_differences(before: dict, after: dict) -> list[str]:
 # What the restored guest says about itself (boot C).
 BOOTED = ("findmnt -no SOURCE /; cat /proc/mdstat 2>/dev/null; zpool status 2>/dev/null; "
           "lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINT 2>/dev/null; systemctl is-system-running 2>/dev/null; true")
+# Appended to it for UNITS: the units that failed, once the boot has settled (a minute at
+# most), a line each, then UNITS_LISTED (so an empty list isn't a systemctl that didn't run).
+UNITS_LISTED = "failed units listed"
+FAILED_UNITS = ("; timeout 60 systemctl is-system-running --wait >/dev/null 2>&1; "
+                "f=$(systemctl list-units --failed --plain --no-legend --no-pager) && "
+                f"{{ [ -z \"$f\" ] || echo \"$f\" | sed 's/^/failed unit: /'; echo '{UNITS_LISTED}'; }}; true")
+
+
+EMERGENCY = "You are in emergency mode"
+
+
+def stopped_problems(text: str, spec: str) -> list[str]:
+    """What is wrong with TEXT, the console of a boot that must end in emergency mode for
+    want of /boot/efi alone (SPEC, its fstab line's): not in emergency mode, /boot/efi's mount
+    and device not among what failed, or another mount among it."""
+    # systemd's status lines: coloured, with a unit's "-" as \\x2d, the middle of a long one cut.
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text).replace("\\x2d", "-")
+    uuid = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", spec).strip('"')
+    ours = re.compile(r"/boot/efi(?![\w/-])|\bboot-efi\.mount" + (f"|{re.escape(uuid)}" if uuid else ""))
+    failed = [m.group(0).strip() for m in
+              re.finditer(r"(Timed out waiting for device|Dependency failed for|Failed to mount) [^\r\n]*", text)]
+    out = [] if EMERGENCY in text else ["no emergency mode"]
+    if not any(ours.search(x) for x in failed):
+        out.append("/boot/efi isn't among what failed")
+    out += [f"another mount failed: {x}" for x in failed if not ours.search(x)
+            and (x.startswith("Failed to mount") or re.search(r"\.mount\b| for /| - /(?!dev/)", x))]
+    return out
+
+
+# Test only, once every check of the restore is done: nofail on /boot/efi's line in the fstab
+# of the restored system (an ext4 root, on md, LUKS and LVM as they come), from the stick.
+ADD_NOFAIL = r"""set -u
+kf=; for f in /run/sbk-keys/console-passphrase /run/sbk-keys/luks-passphrase; do [ -s "$f" ] && { kf=$f; break; }; done
+disks=$(lsblk -dnpro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}')
+of() { lsblk -lnpo NAME,FSTYPE $disks | awk -v t="$1" '$2 == t {print $1}' | sort -u; }
+mdadm --assemble --scan --run --config=partitions
+for m in /sys/block/md*; do [ "$(cat "$m/md/array_state" 2>/dev/null)" != inactive ] || mdadm --run "/dev/${m##*/}"; done
+udevadm settle; n=0
+for d in $(of crypto_LUKS); do n=$((n + 1)); cryptsetup open --key-file "$kf" "$d" "q41nofail$n"; done
+udevadm settle; vgs=$(vgs --noheadings -o vg_name); vgchange -ay $vgs; udevadm settle
+mkdir -p /mnt/q41nofail
+for d in $(of ext4); do
+    mount -t ext4 "$d" /mnt/q41nofail || continue
+    f=/mnt/q41nofail/etc/fstab
+    if [ -f $f ]; then
+        sed -i -E 's#^([^\#[:space:]]+[[:space:]]+/boot/efi[[:space:]]+[^[:space:]]+[[:space:]]+)([^[:space:]]+)#\1\2,nofail#' $f
+        awk '$2 == "/boot/efi" && $4 ~ /,nofail$/ {print "nofail: " $0}' $f
+    fi
+    umount /mnt/q41nofail
+done
+vgchange -an $vgs
+while [ $n -gt 0 ]; do cryptsetup close "q41nofail$n"; n=$((n - 1)); done
+mdadm --stop --scan; sync
+"""
+
+
+def wait_console(vm: VM, path: str, word: str, timeout: int) -> str:
+    """The console log PATH once it has WORD, or after TIMEOUT s or the guest's end."""
+    end = time.time() + timeout
+    while True:
+        try:
+            with open(path, errors="replace") as f:
+                text = f.read()
+        except OSError:
+            text = ""
+        if word in text or time.time() > end or vm.proc.poll() is not None:
+            return text
+        time.sleep(2)
 
 
 def guest_uefi(gdir: str) -> bool:
@@ -3619,13 +3960,11 @@ def guest_disk_bus(gdir: str) -> str:
     return next((words[i + 1] for i, w in enumerate(words) if w == "--disk-bus" and i + 1 < len(words)), "virtio")
 
 
-# Guests whose initramfs has no NVMe driver: testvm/bootstrap/alpine.sh's mkinitfs features
-# ('ata base ide scsi usb virtio ext4' + lvm, cryptsetup, cryptkey) name no nvme, and load's
-# mkinitfs rebuild keeps the source's features.  Boot C boots these on their own bus (HN2,
-# 2026-12-10: on NVMe their initramfs found no root; the same restored disk boots over
-# virtio-blk); every other guest boots on NVMe, as the stick sees the disks.  Whether load
-# should add the target's disk driver to mkinitfs features is the user's call (restore output).
-OWN_BUS_BOOT_PREFIXES = ("alpine",)
+# Guests boot C boots on their own bus, not on NVMe, as the stick sees the disks: none.  The
+# Alpine guests were (HN2, 2026-12-10: their mkinitfs features name no nvme, so on NVMe their
+# initramfs found no root) until load adds that feature when a disk restored onto is NVMe
+# (holt/src/load/mkinitfs.rs; the user's decision, 2026-12-14): Q40 tests it.
+OWN_BUS_BOOT_PREFIXES: tuple[str, ...] = ()
 
 
 def boot_c_bus(gdir: str, g: str) -> str:
@@ -3680,7 +4019,8 @@ def manifest(vm: VM, res: Results, case: str, who: str, dest: str) -> bool:
 def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: tuple[int, ...] = (),
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
                booted=None, before_tsv: str | None = None, before_root: str | None = None,
-               both_orders: bool = False) -> str:
+               both_orders: bool = False, units: bool = False, esps: dict | None = None,
+               stand_in: bool = True, stops: bool = False, nvram: bool = False) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
@@ -3693,7 +4033,16 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     (stick-backup.md, B1).  BOTH_ORDERS (a SeaBIOS guest on several disks): every restored
     disk's MBR boot code is GRUB's (read on the host), and boot C runs again with the disks'
     boot order reversed, so the system boots whichever disk is first (Q41 zfsmirror,
-    2026-12-11: GRUB went only on the disk the heal added).  Returns the restore's output."""
+    2026-12-11: GRUB went only on the disk the heal added).  UNITS: the booted guest, a
+    systemd one, lists its failed units too (FAILED_UNITS).  ESPS: the source's esp_record;
+    the restored disks' ESPs and fstab are checked against it (esp_problems, STAND_IN) before
+    their first boot, and with STAND_IN in the booted guest too.  STOPS: the guest's fstab
+    waits for an ESP that isn't there, so boot C must start the system and end in emergency
+    mode for that mount alone (stopped_problems, on the serial console); then, a test-only
+    edit, that line gets nofail (ADD_NOFAIL), and the system must boot and answer over SSH.  NVRAM:
+    after the restore, B's NVRAM (the OVMF variables C boots on) has a boot entry for the ESP
+    with the UUID fstab names for /boot/efi (ESPS' spec), first in BootOrder (A1's stand-in
+    ESP; the user, 2026-12-16), read in the stick (NVRAM_ENTRY).  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3756,6 +4105,20 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                 save_out(a, case, f"{rwho}: / against the source's", "\n".join(diffs) or "the same")
                 res.check(case, not diffs, f"{rwho}: the restored / has the source's own metadata exactly "
                           f"({', '.join(ROOT_FIELDS)})" + (f": {'; '.join(diffs)}" if diffs else ""))
+        if rc == 0 and esps is not None:
+            bad = esp_problems(esps, esp_record(vm, res, case, f"{rwho} restored"), stand_in)
+            res.check(case, not bad, f"{rwho}: "
+                      + ("the first disk's ESP has the UUID fstab names for /boot/efi, each other ESP its own"
+                         if stand_in else "each ESP has its own UUID") + ", fstab is the source's" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
+        if rc == 0 and nvram:
+            u = re.sub(r"^(UUID=|/dev/disk/by-uuid/)", "", (esps or {}).get("spec", "")).strip('"')
+            r = vm.root(NVRAM_ENTRY.replace("@ESPUUID@", shlex.quote(u)), 120)
+            save_out(a, case, f"{rwho}: the boot entry for the stand-in ESP", r.stdout + r.stderr)
+            bad = nvram_entry_problems(r.stdout) if re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}", u) else [
+                f"fstab's /boot/efi spec {u!r} isn't a vfat UUID"]
+            res.check(case, not bad, f"{rwho}: NVRAM has a boot entry for the ESP with fstab's UUID {u}, its loader, "
+                      "first in BootOrder" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
+            res.check(case, "No UEFI boot entry is made" not in out, f"{rwho}: no \"No UEFI boot entry is made\" note")
     finally:
         vm.stop()
     if rc != 0:
@@ -3772,21 +4135,69 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                       f"{rwho}: restored disk {i}'s MBR boot code is GRUB's"
                       + ("" if any(code) else " (FOUND: zeros)"))
         orders.append(list(reversed(blanks)))
-    for n, order in enumerate(orders):
-        sfx = "" if n == 0 else "-rev"
-        owho = rwho if len(orders) == 1 else f"{rwho} (disk {order[0]} first)"
+
+    def booted_vm(sfx: str, order: list[int]) -> VM:
         wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted{sfx}-typed.log", os.path.join(gdir, typed[0]), "--"]
                 if typed else None)
-        vm = VM(a, f"{case}-{who}-booted{sfx}", [bkos_boot(i, blanks[i], bus, rank) for rank, i in enumerate(order)],
-                uefi=uefi, vars_file=vars_fd, wrap=wrap, memory=restored_memory(uefi), nic_addr=nic_addr)
+        return VM(a, f"{case}-{who}-booted{sfx}", [bkos_boot(i, blanks[i], bus, rank) for rank, i in enumerate(order)],
+                  uefi=uefi, vars_file=vars_fd, wrap=wrap, memory=restored_memory(uefi), nic_addr=nic_addr)
+
+    if stops:
+        vm = booted_vm("", orders[0])
+        try:
+            text = wait_console(vm, f"{w}/console-{case}-{who}-booted" + ("-typed.log" if typed else ".log"), EMERGENCY, 600)
+        finally:
+            vm.kill()
+            vm.console.close()
+        bad = stopped_problems(text, (esps or {}).get("spec", ""))
+        if not res.check(case, not bad, f"{rwho}: the restored system starts, and stops for the /boot/efi it hasn't and no "
+                         "other mount, as the restore said" + (f" (FOUND: {'; '.join(bad)})" if bad else "")):
+            return out
+        vm = VM(a, f"{case}-{who}-nofail", [usb("stick", overlay(f"{rtag}-nstick.qcow2", f"{tag}-stick.qcow2"))]
+                + [bkos(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, nic_addr=nic_addr)
+        try:
+            if not res.check(case, vm.wait_ssh(), f"{rwho}: the stick boots beside the restored disks"):
+                return out
+            put_keys(vm, gdir)
+            r = vm.root(ADD_NOFAIL, 600)
+            save_out(a, case, f"{rwho}: nofail added by the test", r.stdout + r.stderr)
+            if not res.check(case, len(re.findall(r"^nofail: ", r.stdout, re.M)) == 1,
+                             f"{rwho}: the test adds nofail to the restored fstab's /boot/efi"):
+                return out
+        finally:
+            vm.stop()
+        vm = booted_vm("-nofail", orders[0])
         try:
             up = vm.wait_ssh(900, "root", key)
             r = vm.ssh(BOOTED, 120, "root", key)
+            save_out(a, case, f"{rwho}: the restored guest, with nofail", r.stdout + r.stderr)
+            res.check(case, up and r.returncode == 0, f"{rwho}: with nofail there, the restored guest boots and answers over SSH")
+            vm.ssh("poweroff", 20, "root", key)
+            try:
+                vm.proc.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            vm.kill()
+            vm.console.close()
+        return out
+    for n, order in enumerate(orders):
+        sfx = "" if n == 0 else "-rev"
+        owho = rwho if len(orders) == 1 else f"{rwho} (disk {order[0]} first)"
+        vm = booted_vm(sfx, order)
+        try:
+            up = vm.wait_ssh(900, "root", key)
+            r = vm.ssh(BOOTED + (FAILED_UNITS if units else "") + (BOOTED_ESPS if esps is not None else ""), 120, "root", key)
             save_out(a, case, f"{owho}: the restored guest", r.stdout + r.stderr)
             if res.check(case, up and r.returncode == 0, f"{owho}: the restored guest boots"
                          + (" (its passphrase typed on the serial console)" if typed else "") + " and answers over SSH"):
                 if booted is not None:
                     booted(r.stdout)
+                if esps is not None:
+                    got = esp_facts(r.stdout)
+                    bad = esp_problems(esps, got, stand_in) + ([] if "bootefi" in got else ["nothing is mounted at /boot/efi"])
+                    res.check(case, not bad, f"{owho}: booted, /boot/efi is mounted from the first disk's ESP, and the ESPs' "
+                              "UUIDs and fstab are as restored" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
             vm.ssh("poweroff", 20, "root", key)
             try:
                 vm.proc.wait(timeout=180)
@@ -3814,15 +4225,16 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     if ok:
         r = subprocess.run(["python3", BS1_MANIFEST, "--compare", before_tsv, after_tsv], capture_output=True, text=True)
         save_out(a, case, f"{rwho}: bs1-manifest --compare", r.stdout + r.stderr)
-        res.check(case, r.returncode == 0, f"{rwho}: bs1-manifest --compare finds nothing unexpected (exit {r.returncode})")
+        if not res.check(case, r.returncode == 0, f"{rwho}: bs1-manifest --compare finds nothing unexpected (exit {r.returncode})"):
+            keep_manifests(before_tsv, after_tsv)
     return out
 
 
 def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tuple[int, ...] = (),
-              baseline: bool = False) -> tuple[dict, str]:
+              baseline: bool = False, esps: dict | None = None) -> tuple[dict, str]:
     """Boot A: stack_run's first backup of G (DROP left out) on a 64 GiB stick (rt-stick0:
     partition 4 hashes in minutes), BASELINE: the source's manifest first, to
-    WORK_DIR/<case>-<who>-before.tsv.  The D9 filesystems STACKS names for G are checked in
+    WORK_DIR/<case>-<who>-before.tsv.  ESPS: filled with the source's esp_record.  The D9 filesystems STACKS names for G are checked in
     the snapshot, as Q35 checks them."""
     w = a.work
     if not os.path.exists(f"{w}/rt-stick0.qcow2"):
@@ -3834,6 +4246,9 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
         def during(vm: VM, names: list[str]) -> None:
             manifest(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-before.tsv")
             root_record(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-root-before.json")
+    elif esps is not None:
+        def during(vm: VM, names: list[str]) -> None:
+            esps.update(esp_record(vm, res, case, f"{who} (the source)"))
     return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2",
                      want_extra=dict(STACKS).get(g, ()))
 
@@ -3847,7 +4262,7 @@ def q40(a: argparse.Namespace, res: Results) -> None:
     passphrase typed on the serial console) and their files compared with the source's
     (bs1-manifest --compare: nothing unexpected)."""
     case, w = "Q40", a.work
-    for g in (a.roundtrip_guests.split(",") if a.roundtrip_guests else ROUNDTRIP):
+    for g in q40_guests(a):
         if not res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
             continue
         m = JANITOR.mark(case)
@@ -3861,12 +4276,13 @@ def q40(a: argparse.Namespace, res: Results) -> None:
 
 
 def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tuple[str, ...],
-              part: tuple[str, ...]) -> None:
+              part: tuple[str, ...], part0: tuple[str, ...]) -> None:
     """Q41 for guest G: its backups and restores (q41's docstring).  Each restore's files go
     when it ends, and a backup's once its last restore has run (pass or fail, as JANITOR.done
     decides), so the guest holds one backup and one restore at most (N5, 2026-12-10:
     everything stayed until the guest ended, 30.0 GiB for ubuntu26-zfsmirror)."""
-    n = len(spike().guest_disks(os.path.join(a.vms, g), g))
+    gdir = os.path.join(a.vms, g)
+    n = len(spike().guest_disks(gdir, g))
 
     def restore(drop: tuple[int, ...], onto: tuple[int, ...] | None = None, **kw) -> str:
         m = JANITOR.mark(case)
@@ -3883,13 +4299,18 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
         stem = f"{case.lower()}-{stack_who(g, drop)}"
         JANITOR.done((case,), f"{stem}-*.qcow2", f"{stem}-*.fd", since=m)
 
-    def checks(pats: tuple[str, ...], degraded: bool, who: str):
+    def checks(pats: tuple[str, ...], degraded: bool, who: str, units: bool = False):
         def f(text: str) -> None:
             for p in pats:
                 res.check(case, re.search(p, text) is not None, f"{who}: the restored guest shows {p!r}")
             if not degraded:
                 res.check(case, "DEGRADED" not in text and "_" not in "".join(re.findall(r"\[[U_]+\]", text)),
                           f"{who}: nothing degraded in /proc/mdstat or zpool status")
+            if units:
+                # It answers over SSH, so it isn't in emergency mode.
+                bad = re.findall(r"^failed unit: (.*)", text, re.M)
+                res.check(case, UNITS_LISTED in text and not bad, f"{who}: no unit failed at its boot"
+                          + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
         return f
     m = JANITOR.mark(case)
     try:
@@ -3905,18 +4326,48 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
                 booted=checks(part, True, f"{g} degraded"))
     finally:
         backup_done((1,), m)
-    # Disk 0 left out, the one fstab's /boot/efi is on: restored whole, the added
-    # disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
-    # boots with /boot/efi mounted.
+    # Disk 0 left out, the one a UEFI guest's fstab has /boot/efi on: restored whole, the
+    # added disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
+    # boots with /boot/efi mounted.  Then onto the disks the backup has, built degraded: the
+    # ESP copy on the first of them takes that UUID, and load installs GRUB on it (A1, the
+    # user, 2026-12-14), and the restore makes a boot entry for it (2026-12-16).  A SeaBIOS
+    # guest (zfsmirror) has no ESP to mount.
+    esp = (r"/boot/efi",) if guest_uefi(gdir) else ()
     m = JANITOR.mark(case)
     try:
-        facts, _ = rt_backup(a, res, case, g, drop=(0,))
+        src: dict | None = {} if esp else None
+        facts, _ = rt_backup(a, res, case, g, drop=(0,), esps=src)
         if facts.get("id"):
             restore((0,), pre="1\n",
                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                    booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"), both_orders=True)
+                    booted=checks(whole + esp, False, f"{g} whole, disk 0 left out"), both_orders=True)
+            # The stand-in ESP gets a boot entry (the user, 2026-12-16), in B's NVRAM.
+            restore((0,), onto=tuple(range(1, n)), pre="DEGRADED\n",
+                    want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED")
+                    + (("Don't connect the old missing disk to this PC again", " made for it, on /dev/") if esp else ()),
+                    booted=checks(part0 + esp, True, f"{g} degraded, disk 0 left out", units=True), units=True,
+                    esps=src, nvram=bool(esp))
     finally:
         backup_done((0,), m)
+
+
+def q41_other_esp(a: argparse.Namespace, res: Results, case: str, g: str) -> None:
+    """Q41 for G, whose fstab mounts the second disk's ESP too, at /boot/efi2: disk 0 left
+    out, restored DEGRADED onto the other.  GRUB goes on /boot/efi2's, no ESP takes another's
+    UUID, and the restore says so and that the first boot may stop; it does (fstab's
+    /boot/efi has no nofail), and boots once the test has added that."""
+    m = JANITOR.mark(case)
+    src: dict = {}
+    try:
+        facts, _ = rt_backup(a, res, case, g, drop=(0,), esps=src)
+        if facts.get("id"):
+            out = rt_restore(a, res, case, g, drop=(0,), onto=(1,), pre="DEGRADED\n",
+                             want=("Built DEGRADED", "the boot loader is on the other one, /boot/efi2",
+                                   "Its first boot may stop there"), esps=src, stand_in=False, stops=True)
+            res.check(case, "Don't connect the old missing disk" not in out, f"{g} degraded: no ESP takes the missing one's UUID")
+    finally:
+        stem = f"{case.lower()}-{stack_who(g, (0,))}"
+        JANITOR.done((case,), f"{stem}*.qcow2", f"{stem}*.fd", since=m)
 
 
 def q41(a: argparse.Namespace, res: Results) -> None:
@@ -3924,17 +4375,24 @@ def q41(a: argparse.Namespace, res: Results) -> None:
     (degraded:NAME), then restored (1) onto blank disks for all of them: "degraded source"
     in its list, the healthy layout (disk 1 asked for: menu 1), restored whole, booted with
     a healthy array and pool; (2) onto the disks the backup has: DEGRADED typed, built
-    degraded, booted."""
+    degraded, booted.  Then both with disk 0 left out instead, the one fstab's /boot/efi is
+    on (raid): mounted after either, and after the degraded one no unit failed, the first
+    disk's ESP alone has the UUID fstab names, and fstab is the source's.  Last,
+    debian13-stack with disk 0 left out, built degraded (q41_other_esp)."""
     case = "Q41"
-    for g, whole, part in (
-            ("ubuntu26-raid", (r"\[4/4\] \[UUUU\]",), (r"\[4/3\] \[U_UU\]",)),
-            ("ubuntu26-zfsmirror", (r"\[2/2\] \[UU\]", r"mirror-0\s+ONLINE"), (r"\[2/1\] \[U_\]", r"state: ONLINE"))):
+    for g, whole, part, part0 in (
+            ("ubuntu26-raid", (r"\[4/4\] \[UUUU\]",), (r"\[4/3\] \[U_UU\]",), (r"\[4/3\] \[_UUU\]",)),
+            ("ubuntu26-zfsmirror", (r"\[2/2\] \[UU\]", r"mirror-0\s+ONLINE"),
+             (r"\[2/1\] \[U_\]", r"state: ONLINE"), (r"\[2/1\] \[_U\]", r"state: ONLINE"))):
         if not res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
             continue
         m = JANITOR.mark(case)
-        q41_guest(a, res, case, g, whole, part)
+        q41_guest(a, res, case, g, whole, part, part0)
         # (Its files go even when its first backup gave no id.)
         JANITOR.done((case,), f"q41-{g}-*.qcow2", f"q41-{g}-*.fd", since=m)
+    g = "debian13-stack"
+    if res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
+        q41_other_esp(a, res, case, g)
 
 
 # A systemd-tpm2 token on a keyslot of its own beside the passphrase's (a new random key

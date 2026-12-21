@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build steps RG1-1..RG1-4).
+"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build steps RG1-1..RG1-6).
 
 Unpromoted test images, built in a directory of their own, never in images/P.
 
@@ -27,6 +27,12 @@ Unpromoted test images, built in a directory of their own, never in images/P.
     rg l2 plan CELL...        --hosts H,H [--label L] [--tree T] [--notes DIR] [--json] [--pin] [--dry-run]
     rg l2 run CELL...         --hosts H,H [--label L] [--tree T] [--notes DIR] [--harness-stop N] [--no-pin]
                                [--dry-run]
+    rg [--host H] l3 linux    [--label L] [--tree T] [--real | --set DIR] [--parts stick,toram,cross]
+                               [--cases all|Q1,...] [--roundtrip-guests G,G] [--old-img IMG] [--no-other-img]
+                               [--width W] [--timeout S] [--run RUN] [--dry-run]
+    rg [--host H] l5 linux    [--label L] [--tree T] [--real | --set DIR] [--cases all|C,C]
+                               [--fixture PREP | --source BS2_SOURCE] [--seed N] [--plant any-exit-zero]
+                               [--passphrase FILE] [--port N] [--timeout S] [--run RUN] [--dry-run]
 
 The world, on each host that builds or tests (L: the farm-claim label, default
 FARM_CLAIM_OWNER; the -wt copy or synced tree T, default ~/backotter-work):
@@ -34,7 +40,8 @@ FARM_CLAIM_OWNER; the -wt copy or synced tree T, default ~/backotter-work):
     ~/backotter-work/rg-L/images/P/     the grind set (BKO_IMG_DIR); a real directory
     ~/backotter-work/rg-L/holt-bin/     the head's bko-holt (img-refresh-holt.sh, from
                                         HoltTest2's per-code build)
-    ~/backotter-work/rg-L/rescue-bin/   bko-rescue (img-refresh-rescue.sh), or empty
+    ~/backotter-work/rg-L/rescue-bin/   bko-rescue (img-refresh-rescue.sh; every image
+                                        needs it: empty, img-one.sh builds nothing)
     ~/backotter-work/rg-L/{bko-bin,vms,server,img-media} -> ~/backotter-work/...
                                         links to the read-only inputs img-one.sh reads
     ~/backotter-work/rg-L/out/builds.jsonl   one line per grind build
@@ -114,6 +121,21 @@ rg (the shell's T2_* dropped); a line in NOTES/out/l2.jsonl.  The run's rows and
 the isolated world's; its code copy goes to the hosts' t2 copy root under the clone's own id
 (COMMIT.dHASH: the overlay is a dirty file).
 
+`l3 linux` (rescuegrind1.md §4.3, L3: the stick flows; build step RG1-5) runs l3.py on a set's
+test image under `cmp-run.sh --reserve D M` (WEAR_TAG rg1:RUN:l3.linux): stick-backup-qemu.py's
+Q1-Q42 (D from its own --room; Q18's other image the farm's current Linux test image, read only,
+copied; Q17 only with --old-img), boot-modes.sh's six toram modes, and the cross-restores
+(rustic-bko to restic-bko and back, node values only).  Records in out/l3/RUN/linux, a line in
+out/l3.jsonl.
+
+`l5 linux` (rescuegrind1.md §4.5, L5: adverse cases; build step RG1-6) runs l5.py: the test
+image booted as the rescuer (img-boot.py over vm-run, as HoltTest2's +img), load of a BackShot2
+preparation's backup (--fixture, else RG_BS2_ROOT/sources/SOURCE/prep, SOURCE alpine324) with a
+fault per case: a wrong passphrase, a damaged repository, a target too small, the stick pulled
+and the power cut by QMP, the archiver killed, a failing target by blkdebug.  Exit 0 with a judge
+diff is SILENT-WRONG; --plant any-exit-zero is RG1-6's planted bko-holt.  Records in
+out/l5/RUN/linux, a line in out/l5.jsonl.
+
 --dry-run prints the guard's verdict, the environment and the command a build
 would use, and runs nothing.  --host H runs the subcommand on H (testvm/hosts.json's
 ssh target) from T there.  Exit 0 OK; 1 a build or a step failed; 2 refused or bad
@@ -128,6 +150,7 @@ Environment (tests set these; the defaults are the farm's):
   RG_RAM         the RAM disk (/mnt/bko-ram)
   RG_REAL_HOST_ROOT  t2's real host root, HoltTest2's per-code builds (/bkoscratch/test2)
   RG_CMP_RUN     cmp-run.sh (RG_REAL_WORK/cmp-run.sh)
+  RG_BS2_ROOT    BackShot2's root, L5's fixtures (/bkoscratch/backshot2)
 """
 
 import argparse
@@ -752,8 +775,8 @@ def world_init(w, commit=None, code=None, holt_src="auto", rescue_build=None, dr
                      RESCUE_BIN=w.rescue_bin)
             rc = run_cmd([os.path.join(w.stick, "img-refresh-rescue.sh"), commit] + list(PLATS), e, dry, out) or rc
         else:
-            out(f"rescue-bin: none ({w.rescue_bin} stays empty; the images go without bko-rescue, optional until "
-                f"RT13): --rescue-build DIR fills it")
+            out(f"rescue-bin: none ({w.rescue_bin} stays empty, and img-one.sh refuses to build an image without "
+                f"bko-rescue, which every image carries): --rescue-build DIR fills it")
     elif rescue_build:
         raise Refused("--rescue-build goes with --commit (the commit it was built from)")
     if not dry:
@@ -2372,6 +2395,216 @@ def do_l1(w, plan, dry=False, out=say):
     return 0 if verdict == "PASS" else 1
 
 
+# --- L3: the stick flows (RG1-5) and L5: adverse cases (RG1-6) ---------------------------------
+
+L3_PARTS = ("stick", "toram", "cross")
+# ht1.sh's passphrase files of a guest (gpass): what L5's wrong-passphrase case needs.
+GUEST_PASS = ("console-passphrase", "zfs-passphrase", "luks-passphrase", "luks-keyfile", "recovery-key")
+
+
+def l3_mod():
+    """testvm/rescuegrind/l3.py beside rg: L3's case list, runner and judge."""
+    return _load(os.path.join(HERE, "l3.py"), "rg_l3")
+
+
+def l5_mod():
+    """testvm/rescuegrind/l5.py beside rg: L5's cases, faults, oracle and runner."""
+    return _load(os.path.join(HERE, "l5.py"), "rg_l5")
+
+
+def _run_name(run):
+    if not re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z", run):
+        raise Refused(f"run {run!r}: letters, digits, '.', '_' and '-'")
+
+
+def _test_image(w, plat, source, setdir):
+    sdir = l6_set(w, plat, source, setdir)
+    imgs = set_images(sdir)
+    if not imgs["test"]:
+        raise Refused(f"{sdir}: no test image")
+    sha = (read_sums(os.path.join(sdir, "test", "SHA256SUMS")) or {}).get(os.path.basename(imgs["test"]))
+    return sdir, imgs, sha
+
+
+def l3_plan(w, plat, run, parts="stick,toram,cross", source="grind", setdir=None, cases="all", roundtrip=None,
+            old_img=None, other=True, width=2, timeout=900):
+    """rg l3's plan: the set, the reservation (D: the test image and Q18's other image in the RAM
+    dir, the stick part's own --room, the toram modes' 2-stick copies and overlays; M: the stick
+    part's (8) or WIDTH guests of 4.5 GiB) and l3.py run's command."""
+    _run_name(run)
+    want = [x for x in parts.split(",") if x]
+    if not want or any(x not in L3_PARTS for x in want):
+        raise Refused(f"--parts: a list of {', '.join(L3_PARTS)}, not {parts!r}")
+    if plat != "linux":
+        raise Refused("L3 is Linux's: the stick tools ship on the Linux image only (rescuegrind1.md §4.3, D2)")
+    if not 1 <= width <= 8:
+        raise Refused("--width: 1 to 8")
+    l3 = l3_mod()
+    try:
+        case_list = l3.want_cases(cases)
+    except ValueError as e:
+        raise Refused(str(e)) from e
+    sdir, imgs, sha = _test_image(w, plat, source, setdir)
+    tsize = os.path.getsize(imgs["test"]) / GIB
+    other_img = other_sha = None
+    if other and "stick" in want and "Q18" in case_list:
+        real = set_images(os.path.join(w.real_images, "linux"))["test"]
+        if real and not same_place(real, imgs["test"]):
+            other_img = real
+            other_sha = (read_sums(os.path.join(w.real_images, "linux", "test", "SHA256SUMS")) or {}).get(
+                os.path.basename(real))
+    d, m = tsize + 0.5, 4.5
+    stick_d = None
+    if "stick" in want:
+        try:
+            stick_d, stick_m = l3.stick_room(w.tree, case_list, roundtrip)
+        except (ValueError, OSError, subprocess.SubprocessError) as e:
+            raise Refused(f"the stick part's room: {e}") from e
+        d += stick_d + (os.path.getsize(other_img) / GIB if other_img else 0)
+        m = max(m, stick_m)
+    if "toram" in want:
+        d = max(d, tsize + 0.5 + (tsize + 0.5) * width)
+        m = max(m, 4.5 * width)
+    d, m = ceil_tenth(d), ceil_tenth(m)
+    ram_dir = os.path.join(w.ram, f"rg1-{run}-l3-{plat}")
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    env["WEAR_TAG"] = f"rg1:{run}:l3.{plat}"
+    inner = [sys.executable, "-B", os.path.join(HERE, "l3.py"), "run", "--platform", plat, "--img", imgs["test"],
+             "--sha256", sha or "", "--ram", ram_dir, "--tree", w.tree, "--parts", ",".join(want),
+             "--vms", os.path.join(w.real_work, "vms"), "--cases", ",".join(case_list), "--width", str(width),
+             "--timeout", str(int(timeout))]
+    if stick_d is not None:
+        inner += ["--work-max", f"{stick_d:g}"]
+    if other_img:
+        inner += ["--other-img", other_img, "--other-sha256", other_sha or ""]
+    if old_img:
+        inner += ["--old-img", expand(old_img)]
+    if roundtrip:
+        inner += ["--roundtrip-guests", roundtrip]
+    argv = [w.cmp_run, "--reserve", f"{d:.1f}", f"{m:g}", "env", f"TMPDIR={ram_dir}"] + inner
+    return {"layer": "l3", "platform": plat, "run": run, "source": source, "set": sdir, "images": imgs,
+            "test_sha256": sha, "parts": want, "cases": case_list, "other_img": other_img, "ram_gib": d,
+            "mem_gib": m, "ram_dir": ram_dir, "env": env, "argv": argv, "out": os.path.join(w.out, "l3", run, plat)}
+
+
+def l5_plan(w, plat, run, source="grind", setdir=None, cases="all", fixture=None, bs2_source=None, seed=None,
+            plant=None, passphrase=None, port=2671, timeout=3600):
+    """rg l5's plan: the set, the fixture (a BackShot2 preparation, read only), the reservation
+    (l5.py room(): the rescuer overlay's writes, the targets', a damaged-repo case's copy) and
+    l5.py run's command."""
+    _run_name(run)
+    l5 = l5_mod()
+    if plat != "linux":
+        raise Refused("L5 runs on the Linux image first: its fixtures are BackShot2 preparations of Linux sources "
+                      "(rescuegrind1.md §4.5; the other six wait for a fixture of their own)")
+    try:
+        case_list = l5.want_cases(cases)
+    except ValueError as e:
+        raise Refused(str(e)) from e
+    src = bs2_source or l5.DEFAULT_SOURCE
+    fx = expand(fixture) if fixture else l5.fixture_path(src, expand(w.env.get("RG_BS2_ROOT") or l5.BS2_ROOT))
+    sdir, imgs, sha = _test_image(w, plat, source, setdir)
+    miss = l5.check_fixture(fx)
+    if miss:
+        raise Refused(f"fixture {fx} lacks {', '.join(miss)} (bs2-host source {src} prepares it)")
+    facts = l5.fixture_facts(fx)
+    if not passphrase:
+        g = facts.get("source") or src
+        passphrase = next((os.path.join(w.real_work, "vms", g, f) for f in GUEST_PASS
+                           if os.path.isfile(os.path.join(w.real_work, "vms", g, f))), None)
+    d, m = l5.room(facts, case_list)
+    d = ceil_tenth(d + os.path.getsize(imgs["test"]) / GIB)
+    ram_dir = os.path.join(w.ram, f"rg1-{run}-l5-{plat}")
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    env["WEAR_TAG"] = f"rg1:{run}:l5.{plat}"
+    inner = [sys.executable, "-B", os.path.join(HERE, "l5.py"), "run", "--platform", plat, "--img", imgs["test"],
+             "--sha256", sha or "", "--ram", ram_dir, "--tree", w.tree, "--fixture", fx, "--cases",
+             ",".join(case_list), "--seed", str(seed or run), "--port", str(port), "--timeout", str(int(timeout))]
+    if passphrase:
+        inner += ["--passphrase", passphrase]
+    if plant:
+        inner += ["--plant", plant]
+    argv = [w.cmp_run, "--reserve", f"{d:.1f}", f"{m:g}", "env", f"TMPDIR={ram_dir}"] + inner
+    return {"layer": "l5", "platform": plat, "run": run, "source": source, "set": sdir, "images": imgs,
+            "test_sha256": sha, "cases": case_list, "fixture": fx, "facts": {k: v for k, v in facts.items()
+                                                                            if k != "meta"},
+            "passphrase": passphrase, "plant": plant, "ram_gib": d, "mem_gib": m, "ram_dir": ram_dir, "env": env,
+            "argv": argv, "out": os.path.join(w.out, "l5", run, plat)}
+
+
+def do_layer(w, plan, dry=False, out=say):
+    """Run an L3 or L5 plan: its runner under the reservation, its records copied out of the RAM
+    dir (no images or disks), the RAM dir removed, a line in out/LAYER.jsonl; the real images
+    snapshotted around it (any difference: exit 7)."""
+    guard_world(w)
+    layer, plat, sdir = plan["layer"], plan["platform"], plan["set"]
+    out(f"rg {layer} {plat} ({plan['source']}: {sdir}), run {plan['run']}, in {w.root}")
+    out(f"  reservation {plan['ram_gib']:.1f} GiB RAM disk, {plan['mem_gib']:g} GiB memory, TMPDIR "
+        f"{plan['ram_dir']}; WEAR_TAG={plan['env']['WEAR_TAG']}")
+    if layer == "l3":
+        out(f"  parts {','.join(plan['parts'])}; cases {','.join(plan['cases'])}"
+            + (f"; Q18's other image {plan['other_img']}" if plan.get("other_img") else ""))
+    else:
+        out(f"  fixture {plan['fixture']} ({plan['facts'].get('source')}: {len(plan['facts']['disks'])} disks, "
+            f"repository {plan['facts']['repo_bytes'] / GIB:.2f} GiB); cases {','.join(plan['cases'])}"
+            + (f"; PLANTED {plan['plant']}" if plan.get("plant") else ""))
+    out(f"  command: {' '.join(shlex.quote(a) for a in plan['argv'])}")
+    out(f"  records: {plan['out']}")
+    if dry:
+        return 0
+    if read_text(os.path.join(sdir, "done.exit"), 20) != "0":
+        raise Refused(f"{sdir}/done.exit isn't 0: no finished set to boot")
+    if plan["source"] == "real" and lock_holders(os.path.join(w.real_images, f".lock-{plat}")):
+        raise Busy(f"a real build of {plat} is under way on this host")
+    if os.path.lexists(plan["out"]):
+        raise Refused(f"{plan['out']} is there: this run's {plat} ran; name another --run")
+    if os.path.lexists(plan["ram_dir"]):
+        raise Busy(f"{plan['ram_dir']} is there: this run's {plat} is running, or was cut short")
+    os.makedirs(plan["out"])
+    t0 = time.time()
+    before = real_state(w.real_images, hash_plats=(plat,))
+    os.mkdir(plan["ram_dir"])
+    try:
+        with open(os.path.join(plan["out"], f"{layer}-run.log"), "w", encoding="utf-8") as log:
+            p = subprocess.Popen(plan["argv"], env=plan["env"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, text=True, errors="replace")
+            for line in p.stdout:
+                log.write(line)
+                log.flush()
+                if line.startswith(layer + " "):
+                    out(line.rstrip("\n"))
+            rc = p.wait()
+        src = os.path.join(plan["ram_dir"], "out")
+        if os.path.isdir(src):
+            shutil.copytree(src, plan["out"], dirs_exist_ok=True, symlinks=True,
+                            ignore=shutil.ignore_patterns("*.qcow2", "*.img", "*.raw", "img-key*"))
+    finally:
+        if rm_ram_dir(plan["ram_dir"]) != 0:
+            warn(f"rg: {plan['ram_dir']} not removed: remove it by hand")
+    after = real_state(w.real_images, hash_plats=(plat,))
+    changed = diff_state(before, after)
+    res = read_json_file(os.path.join(plan["out"], "results.json")) or {}
+    verdict = res.get("verdict") or "HARNESS"
+    rec = {"t": utc_now(), "label": w.label, "host": socket.gethostname(), "platform": plat, "run": plan["run"],
+           "layer": layer, "source": plan["source"], "set": sdir, "tree": w.tree, "commit": tree_commit(w.tree),
+           "test_sha256": plan["test_sha256"], "rc": rc, "minutes": round((time.time() - t0) / 60, 1),
+           "verdict": verdict, "findings": res.get("findings") or [], "real_unchanged": not changed,
+           "real_changes": changed[:20]}
+    if layer == "l3":
+        rec["cases"] = {k: v.get("verdict") for part in L3_PARTS for k, v in (res.get(part) or {}).items()
+                        if isinstance(v, dict)}
+    else:
+        rec["cases"] = {k: v.get("verdict") for k, v in (res.get("cases") or {}).items()}
+        rec["plant"] = plan.get("plant") or ""
+    with open(os.path.join(w.out, f"{layer}.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+    out(f"{layer} {plat}: {verdict} ({rec['minutes']} min; records in {plan['out']})")
+    if changed:
+        warn(f"rg: THE REAL IMAGES CHANGED around this run ({w.real_images}): " + "; ".join(changed[:8]))
+        return 7
+    return 0 if verdict == "PASS" else 1
+
+
 # --- main ------------------------------------------------------------------------------------
 
 def parser():
@@ -2487,6 +2720,35 @@ def parser():
         else:
             q.add_argument("--harness-stop", type=int, default=4)
             q.add_argument("--no-pin", action="store_true")
+    l3p = common(sub.add_parser("l3"))
+    l3p.add_argument("platform")
+    src3 = l3p.add_mutually_exclusive_group()
+    src3.add_argument("--real", action="store_true")
+    src3.add_argument("--set")
+    l3p.add_argument("--parts", default="stick,toram,cross")
+    l3p.add_argument("--cases", default="all")
+    l3p.add_argument("--roundtrip-guests")
+    l3p.add_argument("--old-img")
+    l3p.add_argument("--no-other-img", action="store_true")
+    l3p.add_argument("--width", type=int, default=2)
+    l3p.add_argument("--timeout", type=int, default=900)
+    l3p.add_argument("--run")
+    l3p.add_argument("--dry-run", action="store_true")
+    l5p = common(sub.add_parser("l5"))
+    l5p.add_argument("platform")
+    src5 = l5p.add_mutually_exclusive_group()
+    src5.add_argument("--real", action="store_true")
+    src5.add_argument("--set")
+    l5p.add_argument("--cases", default="all")
+    l5p.add_argument("--fixture")
+    l5p.add_argument("--source")
+    l5p.add_argument("--seed")
+    l5p.add_argument("--plant", choices=("any-exit-zero",))
+    l5p.add_argument("--passphrase")
+    l5p.add_argument("--port", type=int, default=2671)
+    l5p.add_argument("--timeout", type=int, default=3600)
+    l5p.add_argument("--run")
+    l5p.add_argument("--dry-run", action="store_true")
     lb = sub.add_parser("l6-boot")   # (rg l6's boot step, under its reservation: not for hands)
     lb.add_argument("platform", choices=PLATS)
     lb.add_argument("--img", required=True)
@@ -2499,7 +2761,7 @@ def parser():
     return ap
 
 
-REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy", "l6", "l1", "l2")
+REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy", "l6", "l1", "l2", "l3", "l5")
 
 
 def main(argv=None):
@@ -2519,7 +2781,7 @@ def main(argv=None):
                 commit, code = holt_code_of(a.commit)
                 rest += ["--commit", commit, "--holt-code", code]
             rc, _, _ = run_remote(a.host, rest, getattr(a, "tree", None),
-                                  12 * 3600 if a.cmd == "l1" else 4 * 3600 if a.cmd in ("build", "l6") else 3600)
+                                  12 * 3600 if a.cmd in ("l1", "l3", "l5") else 4 * 3600 if a.cmd in ("build", "l6") else 3600)
             return rc
         if a.cmd == "l6-boot":
             return l6_boot(a)
@@ -2596,6 +2858,17 @@ def main(argv=None):
             except ValueError as e:   # l1.py's ProfileError: profiles.tsv or ram-floors.tsv
                 raise Refused(str(e)) from e
             return do_l1(w, plan, a.dry_run)
+        if a.cmd in ("l3", "l5"):
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S')
+            run = a.run or f"{label}-{a.cmd}-{stamp}"
+            src = "real" if a.real else "set" if a.set else "grind"
+            if a.cmd == "l3":
+                plan = l3_plan(w, a.platform, run, a.parts, src, a.set, a.cases, a.roundtrip_guests, a.old_img,
+                               not a.no_other_img, a.width, a.timeout)
+            else:
+                plan = l5_plan(w, a.platform, run, src, a.set, a.cases, a.fixture, a.source, a.seed, a.plant,
+                               a.passphrase, a.port, a.timeout)
+            return do_layer(w, plan, a.dry_run)
     except Refused as e:
         warn(f"rg: refused: {e}")
         return 2

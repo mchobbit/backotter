@@ -45,7 +45,47 @@ fn rootflags_word(w: &str, c: &Change) -> Option<String> {
     if w.strip_prefix("rootfstype=") == Some(c.from.as_str()) {
         return Some(format!("rootfstype={}", c.to));
     }
+    if w.strip_prefix("root=")
+        .is_some_and(|v| names_cut_label(v, c))
+    {
+        return Some(format!("root=UUID={}", c.uuid));
+    }
     Some(w.to_string())
+}
+
+/// Whether SPEC (an fstab spec, fstab's octal escapes decoded, a `root=`
+/// value or a mount unit's `What=`) names change C's filesystem by the
+/// label --reformat cut short (`Change::label_was`): `LABEL=OLD`, quoted
+/// or not, or `/dev/disk/by-label/OLD`, as udev escapes it or not.  That
+/// label is gone at boot (audit rewrite-2).
+fn names_cut_label(spec: &str, c: &Change) -> bool {
+    let Some(old) = c.label_was.as_deref() else {
+        return false;
+    };
+    if let Some(l) = spec.strip_prefix("LABEL=") {
+        let l = l
+            .strip_prefix('"')
+            .and_then(|x| x.strip_suffix('"'))
+            .unwrap_or(l);
+        return l == old;
+    }
+    spec.strip_prefix("/dev/disk/by-label/")
+        .is_some_and(|l| l == old || l == udev_escape(old))
+}
+
+/// A label as udev names its /dev/disk/by-label link (libblkid's
+/// `blkid_encode_string`): ASCII letters, digits, `#+-.:=@_` and non-ASCII
+/// characters as they are, any other byte `\xNN`.
+fn udev_escape(label: &str) -> String {
+    let mut out = String::new();
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() || "#+-.:=@_".contains(ch) || !ch.is_ascii() {
+            out.push(ch);
+        } else {
+            out += &format!("\\x{:02x}", u32::from(ch));
+        }
+    }
+    out
 }
 
 /// A kernel command line with the root's old-type options taken out:
@@ -71,16 +111,25 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
     let (mut kept, mut gone) = (false, Vec::new());
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches('\n');
-        let f: Vec<&str> = body.split_whitespace().collect();
+        // Fields as mounts::parse_fstab splits them (ASCII white space).
+        let f: Vec<&str> = body.split_ascii_whitespace().collect();
         if f.len() >= 3 && !f[0].starts_with('#') && f[2] == c.from {
             // fstab(5)'s octal escapes (\040, \011, \012, \134, any \NNN)
             // decoded for the match; the line keeps its own spelling.
             let file = mounts::unescape(f[1]);
             if file == c.mount {
                 let dump = f.get(4).copied().unwrap_or("0");
+                // By its UUID, which stays, where it named the label that
+                // is cut (not by the cut one: two can be cut alike).
+                let uuid = format!("UUID={}", c.uuid);
+                let spec = if names_cut_label(&mounts::unescape(f[0]), c) {
+                    uuid.as_str()
+                } else {
+                    f[0]
+                };
                 out += &format!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
-                    f[0], f[1], c.to, c.options, dump, c.passno
+                    spec, f[1], c.to, c.options, dump, c.passno
                 );
                 out += if line.ends_with('\n') { "\n" } else { "" };
                 kept = true;
@@ -98,7 +147,7 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
         // it stopped): this fstab was rewritten the first time, so its
         // mount has the new type's line and none of the old type's is left.
         let done = text.lines().any(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
+            let f: Vec<&str> = l.split_ascii_whitespace().collect();
             f.len() >= 3
                 && !f[0].starts_with('#')
                 && mounts::unescape(f[1]) == c.mount
@@ -126,6 +175,39 @@ pub fn bls_entry(text: &str, c: &Change) -> String {
                 }
                 _ => l.to_string(),
             }
+        })
+        .collect()
+}
+
+/// A BLS entry on change C's btrfs (Fedora's with /boot inside its root
+/// subvolume: kernel-install's 20-grub.install gives `linux` and `initrd`
+/// grub2-mkrelpath's `/root/boot/...`): each absolute path on its `linux`,
+/// `initrd` and `devicetree` lines through MAP (`reformat::grub_path`), so
+/// a path inside a subvolume names where the new filesystem has it; any
+/// other word (`$tuned_initrd`) and the spacing stay (audit rewrite-4).
+pub fn bls_paths(text: &str, map: impl Fn(&str) -> Option<String>) -> String {
+    text.split_inclusive('\n')
+        .map(|l| {
+            let body = l.trim_end_matches(['\n', '\r']);
+            let nl = &l[body.len()..];
+            let lead = body.len() - body.trim_start().len();
+            let t = &body[lead..];
+            let Some(key) = ["linux", "initrd", "devicetree", "devicetree-overlay"]
+                .into_iter()
+                .find(|k| {
+                    t.strip_prefix(k)
+                        .is_some_and(|r| r.starts_with([' ', '\t']))
+                })
+            else {
+                return l.to_string();
+            };
+            let mut out = format!("{}{key}", &body[..lead]);
+            for piece in t[key.len()..].split_inclusive([' ', '\t']) {
+                let w = piece.trim_end_matches([' ', '\t']);
+                out += &map(w).unwrap_or_else(|| w.to_string());
+                out += &piece[w.len()..];
+            }
+            out + nl
         })
         .collect()
 }
@@ -426,6 +508,12 @@ pub fn mount_unit(text: &str, c: &Change) -> String {
             let nl = if l.ends_with('\n') { "\n" } else { "" };
             if l.trim().starts_with("Type=") {
                 format!("Type={}{nl}", c.to)
+            } else if l
+                .trim()
+                .strip_prefix("What=")
+                .is_some_and(|w| names_cut_label(w.trim(), c))
+            {
+                format!("What=/dev/disk/by-uuid/{}{nl}", c.uuid)
             } else if let Some(o) = l.trim().strip_prefix("Options=") {
                 format!("Options={}{nl}", reformat::generic_options(o.trim()).0)
             } else {
@@ -549,7 +637,7 @@ pub(crate) fn resolve_in_target(target: &str, path: &Path) -> Result<Option<Path
 /// restore's) stay, whatever the umask.  The file opened must be the one
 /// PATH named before (not a symlink swapped in since): nothing is written
 /// otherwise.
-fn write_in_place(path: &Path, content: &str) -> std::io::Result<()> {
+fn write_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
     let before = std::fs::symlink_metadata(path)?;
@@ -567,7 +655,7 @@ fn write_in_place(path: &Path, content: &str) -> std::io::Result<()> {
             "changed while it was being edited",
         ));
     }
-    f.write_all(content.as_bytes())?;
+    f.write_all(content)?;
     f.set_len(content.len() as u64)?;
     f.sync_all()
 }
@@ -864,6 +952,94 @@ fn remake_swapfile(
     Ok(log)
 }
 
+/// A file's text as `Run::edit` gives it to an edit: its bytes, each byte
+/// that isn't UTF-8 (fstab's or /etc/default/grub's Latin-1 comment, which
+/// nothing that reads them minds) standing in as a character of plane 16's
+/// private use area, U+10FF80 to U+10FFFF, none of them white space, so the
+/// edits' splitting into words is as on the bytes.  A file that is UTF-8
+/// is its own text, as before (audit r2names-3).
+struct Raw {
+    text: String,
+    /// Whether any byte stands in.
+    mapped: bool,
+    /// Its size in bytes.
+    len: usize,
+}
+
+impl Raw {
+    /// Where the stand-ins start: byte B (0x80 to 0xFF) is U+10FF00 + B.
+    const BASE: u32 = 0x10_FF00;
+
+    fn is_stand_in(ch: char) -> bool {
+        (Self::BASE + 0x80..=Self::BASE + 0xFF).contains(&u32::from(ch))
+    }
+
+    /// BYTES as text.  Err: they aren't UTF-8 and have one of those
+    /// characters already, which couldn't be told from a stand-in.
+    fn decode(bytes: Vec<u8>) -> Result<Self, String> {
+        let len = bytes.len();
+        let bytes = match String::from_utf8(bytes) {
+            Ok(text) => {
+                return Ok(Self {
+                    text,
+                    mapped: false,
+                    len,
+                });
+            }
+            Err(e) => e.into_bytes(),
+        };
+        let mut text = String::with_capacity(len + len / 2);
+        for chunk in bytes.utf8_chunks() {
+            if chunk.valid().chars().any(Self::is_stand_in) {
+                return Err("it isn't UTF-8 and has characters U+10FF80 to U+10FFFF, so its other bytes can't be kept through the edit".into());
+            }
+            text += chunk.valid();
+            // Never ASCII: that is always UTF-8.
+            for b in chunk.invalid() {
+                text.extend(char::from_u32(Self::BASE + u32::from(*b)));
+            }
+        }
+        Ok(Self {
+            text,
+            mapped: true,
+            len,
+        })
+    }
+
+    /// TEXT (this file's, edited) as bytes, each stand-in its byte again.
+    fn encode(&self, text: &str) -> Vec<u8> {
+        if !self.mapped {
+            return text.as_bytes().to_vec();
+        }
+        let mut out = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            if Self::is_stand_in(ch) {
+                out.extend(u8::try_from(u32::from(ch) - Self::BASE));
+            } else {
+                out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+        out
+    }
+
+    /// TEXT for the log: each stand-in U+FFFD, as a lossy read shows it.
+    fn shown(&self, text: &str) -> String {
+        if self.mapped {
+            text.chars()
+                .map(|ch| {
+                    if Self::is_stand_in(ch) {
+                        '\u{fffd}'
+                    } else {
+                        ch
+                    }
+                })
+                .collect()
+        } else {
+            text.to_string()
+        }
+    }
+}
+
 /// The lines OLD has that NEW doesn't, then the reverse, for the log.
 fn changed_lines(old: &str, new: &str) -> String {
     let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
@@ -962,7 +1138,25 @@ impl Run<'_> {
     /// PATH through F, written back in place and logged when F changed it;
     /// whether it did.  A file that isn't there is left alone; a symlink is
     /// followed inside the target, and one leading out of it is refused.
+    /// Bytes that aren't UTF-8 (a Latin-1 comment) go through F as stand-ins
+    /// and are written back as they were (`Raw`).
     fn edit(&mut self, path: &Path, f: impl Fn(&str) -> Result<String, String>) -> bool {
+        self.edit_bytes(path, f, false)
+    }
+
+    /// `edit` for a file whose size in bytes must stay (GRUB's environment
+    /// block, which F pads back to its size): a stand-in F dropped would
+    /// change it, which stops the edit.
+    fn edit_sized(&mut self, path: &Path, f: impl Fn(&str) -> Result<String, String>) -> bool {
+        self.edit_bytes(path, f, true)
+    }
+
+    fn edit_bytes(
+        &mut self,
+        path: &Path,
+        f: impl Fn(&str) -> Result<String, String>,
+        sized: bool,
+    ) -> bool {
         let real = match resolve_in_target(self.t, path) {
             Ok(Some(p)) if is_file(&p) => p,
             Ok(_) => return false,
@@ -971,26 +1165,45 @@ impl Run<'_> {
                 return false;
             }
         };
-        let old = match crate::bytes::read_to_string_bounded(&real, EDIT_MAX) {
-            Ok(t) => t,
+        let bytes = match crate::bytes::read_bounded(&real, EDIT_MAX) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(e) => {
                 self.errors.push(format!("{}: {e}", path.display()));
                 return false;
             }
         };
-        match f(&old) {
-            Ok(new) if new != old => match write_in_place(&real, &new) {
-                Ok(()) => {
-                    self.log += &format!(
-                        "bko-holt rewrite: {}:\n{}",
+        let old = match Raw::decode(bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                self.errors.push(format!("{}: {e}", path.display()));
+                return false;
+            }
+        };
+        match f(&old.text) {
+            Ok(new) if new != old.text => {
+                let out = old.encode(&new);
+                if sized && out.len() != old.len {
+                    self.errors.push(format!(
+                        "{}: its bytes that aren't UTF-8 don't come back whole from the edit ({} bytes, the file's {})",
                         path.display(),
-                        changed_lines(&old, &new)
-                    );
-                    return true;
+                        out.len(),
+                        old.len
+                    ));
+                    return false;
                 }
-                Err(e) => self.errors.push(format!("{}: {e}", path.display())),
-            },
+                match write_in_place(&real, &out) {
+                    Ok(()) => {
+                        self.log += &format!(
+                            "bko-holt rewrite: {}:\n{}",
+                            path.display(),
+                            changed_lines(&old.shown(&old.text), &old.shown(&new))
+                        );
+                        return true;
+                    }
+                    Err(e) => self.errors.push(format!("{}: {e}", path.display())),
+                }
+            }
             Ok(_) => {}
             Err(e) => self.errors.push(format!("{}: {e}", path.display())),
         }
@@ -1064,7 +1277,7 @@ impl Run<'_> {
                     self.edit(&p, |t| Ok(limine(t, c)));
                 }
                 for e in envs {
-                    self.edit(&e, |t| grubenv(t, c));
+                    self.edit_sized(&e, |t| grubenv(t, c));
                 }
                 // rEFInd (PikaOS): refind_linux.conf beside the kernels, and
                 // refind.conf's manual stanzas on the ESP.
@@ -1077,6 +1290,15 @@ impl Run<'_> {
                 for p in refind_files {
                     self.edit(&p, |t| Ok(refind(t, c)));
                 }
+            }
+        }
+        // BLS entries on the old btrfs: their kernel and initramfs paths
+        // out of the subvolume.
+        if c.from == "btrfs" {
+            for e in self.bls_entries_on(c, layout) {
+                self.edit(&e, |t| {
+                    Ok(bls_paths(t, |x| reformat::grub_path(layout, c, x, false)))
+                });
             }
         }
         // GRUB's environment block, on a btrfs only: the grubenv files on
@@ -1092,7 +1314,7 @@ impl Run<'_> {
                     let p = format!("{d}/{g}");
                     if reformat::holds(layout, c, &p) {
                         let at = self.at(&p);
-                        if self.edit(&at, |t| grubenv_unblock(t, &vars)) && block.is_none() {
+                        if self.edit_sized(&at, |t| grubenv_unblock(t, &vars)) && block.is_none() {
                             self.log += &format!(
                                 "bko-holt rewrite: {p}: the dump doesn't have the variables of GRUB's environment block (a dump made before bko-holt read it); env_block= taken out without them\n"
                             );
@@ -1135,6 +1357,47 @@ impl Run<'_> {
             );
             for p in confs {
                 self.edit(&p, |t| Ok(mkinitcpio(t)));
+            }
+        }
+    }
+
+    /// The BLS entries (`loader/entries/*.conf` of a boot directory) on
+    /// change C's filesystem (`reformat::holds`): not the ESP's.
+    fn bls_entries_on(&self, c: &Change, layout: &Value) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = boot_dirs(layout)
+            .iter()
+            .map(|d| format!("{d}/loader/entries"))
+            .filter(|d| reformat::holds(layout, c, d))
+            .flat_map(|d| read_dir(&self.at(&d)))
+            .filter(|p| p.extension().is_some_and(|x| x == "conf") && is_file(p))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// A BLS entry on the old btrfs whose kernel or initramfs path is still
+    /// inside one of its subvolumes: GRUB wouldn't find the file.
+    fn check_bls_paths(&mut self, c: &Change, layout: &Value) {
+        if c.from != "btrfs" {
+            return;
+        }
+        for p in self.bls_entries_on(c, layout) {
+            let Some(t) = self.read_confined(&p) else {
+                continue;
+            };
+            let new = bls_paths(&t, |x| reformat::grub_path(layout, c, x, false));
+            if new != t {
+                let name = p.to_string_lossy().trim_start_matches(self.t).to_string();
+                let lines: Vec<&str> = t
+                    .lines()
+                    .filter(|l| !new.lines().any(|n| n == *l))
+                    .map(str::trim)
+                    .collect();
+                self.errors.push(format!(
+                    "{name}: a boot entry still reads from inside the old btrfs's subvolumes: {}",
+                    lines.join("; ")
+                ));
             }
         }
     }
@@ -1322,7 +1585,8 @@ impl Run<'_> {
 
     /// Whether the image INSIDE (its file list, TEXT) has the new type's
     /// module, or its kernel (the first lib/modules/K it lists) has it
-    /// built in; logged, or an error.
+    /// built in; logged, or an error.  An image whose kernel has no modules
+    /// in the restored tree (`kernel_gone`) is logged as not checked.
     fn module_in(&mut self, inside: &str, text: &str, c: &Change) {
         let module = format!("/kernel/fs/{0}/{0}.ko", c.to);
         if text.lines().any(|l| l.contains(&module)) {
@@ -1350,6 +1614,22 @@ impl Run<'_> {
                 c.to,
                 kver.unwrap_or_default()
             );
+        } else if let Some(k) = kver.as_deref().filter(|k| self.kernel_gone(k)) {
+            // Load remade only the images of kernels with modules
+            // (DRACUT_EACH_KERNEL's `[ -d "$k/kernel" ]`), and a kernel
+            // without them boots from nothing but this image: Fedora's
+            // install-time rescue image once that kernel is updated away, a
+            // removed kernel's image left behind.  The default entries'
+            // images are the ones checked (audit b6-reformat side finding).
+            let what = if inside.contains("0-rescue") {
+                "dracut's rescue image, for kernel"
+            } else {
+                "the image of kernel"
+            };
+            self.log += &format!(
+                "bko-holt rewrite: {inside}: {what} {k}, which has no modules in the restored system: load doesn't remake it, and whether it mounts {0} can't be told here (no {0} module in it, no modules.builtin for its kernel); as restored, not checked\n",
+                c.to
+            );
         } else {
             self.errors.push(format!(
                 "{inside} has no {} module, and its kernel{} doesn't have it built in",
@@ -1357,6 +1637,31 @@ impl Run<'_> {
                 kver.map(|k| format!(" ({k})")).unwrap_or_default()
             ));
         }
+    }
+
+    /// Whether kernel K has no modules in the restored tree: neither
+    /// /usr/lib/modules/K nor /lib/modules/K (looked up inside the target)
+    /// is there, or is a directory with no `kernel` and no
+    /// `modules.builtin` entry of any kind (depmod's indexes left behind).
+    /// A K that isn't one plain path component, a K that isn't a
+    /// directory, or a lookup that fails counts as having them.
+    fn kernel_gone(&self, k: &str) -> bool {
+        if k.is_empty() || k == "." || k == ".." || k.contains('/') {
+            return false;
+        }
+        ["/usr/lib/modules", "/lib/modules"].iter().all(|m| {
+            match resolve_in_target(self.t, &self.at(&format!("{m}/{k}"))) {
+                Ok(None) => true,
+                Ok(Some(d)) => {
+                    is_dir(&d)
+                        && ["kernel", "modules.builtin"].iter().all(|f| {
+                            std::fs::symlink_metadata(d.join(f))
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        })
+                }
+                Err(_) => false,
+            }
+        })
     }
 
     /// Red Hat's mkinitrd's images (`PCLinuxOS`, docs/design/pclinuxos.md),
@@ -1660,6 +1965,22 @@ impl Run<'_> {
                             i + 1,
                             t.trim()
                         ));
+                    } else if c.label_was.is_some()
+                        && t.split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+                            .map(mounts::unescape)
+                            .any(|w| {
+                                names_cut_label(&w, c)
+                                    || w.split_once('=')
+                                        .is_some_and(|(_, v)| names_cut_label(v, c))
+                            })
+                    {
+                        self.log += &format!(
+                            "bko-holt rewrite: left over: {name}:{}: names the label {:?}, which --reformat cut to {:?}: {}\n",
+                            i + 1,
+                            c.label_was.as_deref().unwrap_or_default(),
+                            c.label.as_deref().unwrap_or_default(),
+                            t.trim()
+                        );
                     } else if low.contains(&uuid)
                         && (low
                             .split(|ch: char| !ch.is_ascii_alphanumeric())
@@ -1769,6 +2090,7 @@ pub fn main(args: &[String]) -> u8 {
             run.check_initramfs(c, &layout);
             run.leftovers(c, &layout);
             run.check_grub_stubs(c, &layout);
+            run.check_bls_paths(c, &layout);
         } else {
             run.rewrite(c, &layout, btrfs_left);
         }
@@ -1792,8 +2114,10 @@ mod tests {
             from: "btrfs".into(),
             to: "xfs".into(),
             label: None,
+            label_was: None,
             folded: vec!["/home".into(), "/var/cache".into(), "/var/log".into()],
             unmounted: vec![],
+            hidden: vec![],
             nested: vec![],
             snapshots: vec![],
             aliases: vec![],
@@ -2866,7 +3190,8 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
     /// An image's file list has the new type's module, or names a kernel
     /// (its first lib/modules/K) whose modules.builtin in the target has it
     /// (/usr/lib/modules or /lib/modules); else it's an error naming the
-    /// kernel when the list gave one.
+    /// kernel when the list gave one, unless that kernel has no modules in
+    /// the target at all (a note).
     #[test]
     fn module_in_the_image_or_built_into_its_kernel() {
         let t = crate::testutil::TempDir::new("rewrite-module-in");
@@ -2927,7 +3252,6 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
                 " (6.12.9-arch1)",
             ),
             ("lib/modules/6.6.6/kernel/fs/xfs/xfs.ko\n", " (6.6.6)"),
-            ("lib/modules/9.9.9/kernel/fs/xfs/xfs.ko\n", " (9.9.9)"),
             ("etc/fstab\nlib/modules//x\n", ""),
         ] {
             let mut run = run_at(&root);
@@ -2937,6 +3261,118 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
                 run.errors,
                 [format!(
                     "/boot/initrd.img has no f2fs module, and its kernel{kernel} doesn't have it built in"
+                )]
+            );
+        }
+        // A kernel with no modules in the target at all is a note
+        // (`an_image_whose_kernel_has_no_modules_is_noted`).
+        let mut run = run_at(&root);
+        run.module_in(
+            "/boot/initrd.img",
+            "lib/modules/9.9.9/kernel/fs/xfs/xfs.ko\n",
+            &to_f2fs,
+        );
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert!(
+            run.log
+                .contains("the image of kernel 9.9.9, which has no modules in the restored system"),
+            "{}",
+            run.log
+        );
+    }
+
+    /// An image whose kernel has no modules in the restored tree (neither a
+    /// kernel/ tree nor a modules.builtin in /usr/lib/modules/K or
+    /// /lib/modules/K: gone, or depmod's indexes left behind) is noted, not
+    /// an error: load doesn't remake it, nothing but it boots that kernel,
+    /// and whether that kernel has the type built in can't be read.  Stock
+    /// Fedora's install-time rescue image is one once that kernel is updated
+    /// away (audit b6-reformat side finding, open-findings-A entry 3:
+    /// `--reformat /=ext4` stopped at the boot stage, the disks booting).
+    /// A kernel with modules or a modules.builtin keeps the error.
+    #[test]
+    fn an_image_whose_kernel_has_no_modules_is_noted() {
+        let t = crate::testutil::TempDir::new("rewrite-module-gone");
+        let root = t.path().to_string_lossy().into_owned();
+        // Fedora: /lib -> usr/lib; 7.3.8 installed, ext4 built in; 7.2.0's
+        // directory left with depmod's indexes only.
+        std::fs::create_dir_all(format!("{root}/usr/lib/modules/7.3.8-200.fc44.x86_64")).unwrap();
+        std::fs::write(
+            format!("{root}/usr/lib/modules/7.3.8-200.fc44.x86_64/modules.builtin"),
+            "kernel/fs/ext4/ext4.ko\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(format!("{root}/usr/lib/modules/7.2.0-100.fc44.x86_64")).unwrap();
+        std::fs::write(
+            format!("{root}/usr/lib/modules/7.2.0-100.fc44.x86_64/modules.dep"),
+            "",
+        )
+        .unwrap();
+        // 7.1.0: modules, but no modules.builtin.
+        std::fs::create_dir_all(format!(
+            "{root}/usr/lib/modules/7.1.0-100.fc44.x86_64/kernel/fs"
+        ))
+        .unwrap();
+        std::os::unix::fs::symlink("usr/lib", format!("{root}/lib")).unwrap();
+        let to_ext4 = Change {
+            to: "ext4".into(),
+            ..change()
+        };
+        let rescue = "/boot/initramfs-0-rescue-6b6e557af0ae43d5b802b3440e5510d1.img";
+        let list = "-rw-r--r--   1 root     root        12 Jan  1  2026 usr/lib/modules/6.19.10-300.fc44.x86_64/kernel/fs/xfs/xfs.ko.xz\n";
+        let mut run = run_at(&root);
+        run.module_in(rescue, list, &to_ext4);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            run.log,
+            format!(
+                "bko-holt rewrite: {rescue}: dracut's rescue image, for kernel 6.19.10-300.fc44.x86_64, which has no modules in the restored system: load doesn't remake it, and whether it mounts ext4 can't be told here (no ext4 module in it, no modules.builtin for its kernel); as restored, not checked\n"
+            )
+        );
+        // A removed kernel's image left behind, its directory gone or with
+        // depmod's indexes only: the same, in other words.
+        for k in ["6.17.1-300.fc44.x86_64", "7.2.0-100.fc44.x86_64"] {
+            let mut run = run_at(&root);
+            run.module_in(
+                &format!("/boot/initramfs-{k}.img"),
+                &format!("usr/lib/modules/{k}/modules.dep\n"),
+                &to_ext4,
+            );
+            assert!(run.errors.is_empty(), "{k}: {:?}", run.errors);
+            assert_eq!(
+                run.log,
+                format!(
+                    "bko-holt rewrite: /boot/initramfs-{k}.img: the image of kernel {k}, which has no modules in the restored system: load doesn't remake it, and whether it mounts ext4 can't be told here (no ext4 module in it, no modules.builtin for its kernel); as restored, not checked\n"
+                )
+            );
+        }
+        // The check's own case stays an error: the kernel has modules (load
+        // remade its image) or a modules.builtin, and neither the image nor
+        // that list has the type; or the list names no kernel.
+        for (list, kernel) in [
+            (
+                "usr/lib/modules/7.3.8-200.fc44.x86_64/kernel/fs/ext4/ext4.ko.xz\n",
+                " (7.3.8-200.fc44.x86_64)",
+            ),
+            (
+                "usr/lib/modules/7.1.0-100.fc44.x86_64/kernel/fs/xfs/xfs.ko.xz\n",
+                " (7.1.0-100.fc44.x86_64)",
+            ),
+            ("etc/fstab\n", ""),
+            // A version that isn't one path component isn't looked up.
+            ("usr/lib/modules/../x\n", " (..)"),
+        ] {
+            let to_f2fs = Change {
+                to: "f2fs".into(),
+                ..change()
+            };
+            let mut run = run_at(&root);
+            run.module_in(rescue, list, &to_f2fs);
+            assert!(run.log.is_empty(), "{}", run.log);
+            assert_eq!(
+                run.errors,
+                [format!(
+                    "{rescue} has no f2fs module, and its kernel{kernel} doesn't have it built in"
                 )]
             );
         }
@@ -3547,5 +3983,554 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         );
         assert_eq!(unix_time((0, 1_000_000_000)), None);
         assert_eq!(unix_time((0, -1)), None);
+    }
+
+    /// Audit rewrite-2: --reformat cuts a label to the new type's limit
+    /// (XFS's 12 bytes), so what names the filesystem by its old label
+    /// (fstab's LABEL= or by-label, root=LABEL=) finds nothing at boot.  It
+    /// must be refused, rewritten, or fail --check.
+    #[test]
+    fn audit_rewrite2_a_cut_label_leaves_no_reference_behind() {
+        const UUID: &str = "1b64a017-659b-4484-bf36-b97f639c3c35";
+        const OLD: &str = "home-partition";
+        let mut broken = Vec::new();
+        for (mount, spec) in [
+            ("/home", "LABEL=home-partition"),
+            ("/home", "/dev/disk/by-label/home-partition"),
+            ("/", "LABEL=home-partition"),
+        ] {
+            let root = mount == "/";
+            let subvol = if root { "@" } else { "@home" };
+            // The labelled btrfs is vda3; below /home, / is ext4 on vda2.
+            let ext_root = if root {
+                ""
+            } else {
+                r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/", "type": "ext4", "options": "defaults", "resolves_to": "vda2"},"#
+            };
+            let layout = crate::json::parse(&format!(
+                r#"{{"os": {{"id": "arch"}},
+  "storage": {{
+    "disks": [{{"name": "vda", "partitions": [
+      {{"name": "vda2", "number": 2, "content": {{"type": "ext4", "uuid": "0b0e2c6e-1111-4222-8333-444455556666"}}}},
+      {{"name": "vda3", "number": 3, "content": {{"type": "btrfs", "uuid": "{UUID}", "label": "{OLD}"}}}}]}}],
+    "btrfs": [{{"uuid": "{UUID}", "devices": ["vda3"], "default_subvolume": {{"id": 5}},
+               "subvolumes": [{{"id": 256, "path": "<FS_TREE>/{subvol}"}}]}}],
+    "fstab": [{ext_root}
+      {{"spec": "{spec}", "file": "{mount}", "type": "btrfs", "options": "subvol=/{subvol},noatime", "resolves_to": "vda3"}}]}},
+  "boot": {{"loader": {{"name": "systemd-boot", "firmware": "uefi"}},
+           "esps": [{{"mounted_at": "/efi"}}],
+           "kernels": {{"installed": [{{"version": "6.18.60-1-lts"}}]}},
+           "packages": {{"xfsprogs": "7.2.1-1"}}}}}}"#
+            ))
+            .unwrap();
+            let r = reformat::work_out(&layout, &[(mount.to_string(), "xfs".to_string())]);
+            // A refusal would do.
+            if !r.problems.is_empty() {
+                continue;
+            }
+            let c = &r.changes[0];
+            assert_eq!(c.label.as_deref(), Some("home-partiti"));
+
+            let t = crate::testutil::TempDir::new("audit-rewrite2");
+            let target = t.path().to_string_lossy().into_owned();
+            let w = |p: &str, s: &str| {
+                let f = format!("{target}{p}");
+                std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+                std::fs::write(f, s).unwrap();
+            };
+            w(
+                "/etc/fstab",
+                &format!("{spec} {mount} btrfs subvol=/{subvol},noatime 0 0\n"),
+            );
+            let mut files = vec!["/etc/fstab"];
+            if root {
+                w(
+                    "/efi/loader/entries/arch.conf",
+                    &format!("title Arch\noptions root={spec} rw rootflags=subvol=@\n"),
+                );
+                files.push("/efi/loader/entries/arch.conf");
+            }
+            let mut run = Run {
+                t: &target,
+                log: String::new(),
+                errors: vec![],
+            };
+            run.rewrite(c, &layout, false);
+            assert!(run.errors.is_empty(), "{mount} {spec}: {:?}", run.errors);
+            // --check's parts that run here (the initramfs's need a chroot).
+            run.leftovers(c, &layout);
+            run.check_grub_stubs(c, &layout);
+            if !run.errors.is_empty() {
+                continue;
+            }
+            for f in files {
+                let text = std::fs::read_to_string(format!("{target}{f}")).unwrap();
+                for l in text.lines().filter(|l| l.contains(OLD)) {
+                    broken.push(format!("--reformat {mount}=xfs, {f}: {l:?}"));
+                }
+            }
+        }
+        assert!(
+            broken.is_empty(),
+            "the new label is home-partiti, and --check passes with these still naming {OLD}:\n{}",
+            broken.join("\n")
+        );
+    }
+
+    /// Audit rewrite-4: Fedora with /boot inside its btrfs / (subvolume
+    /// root): kernel-install's BLS entries name the kernel and initramfs
+    /// under the subvolume (grub2-mkrelpath's /root/boot/...).  On ext4
+    /// they are at /boot/..., so the paths must be rewritten, the entries
+    /// made again, --check fail, or --reformat refuse.
+    #[test]
+    fn audit_rewrite4_bls_paths_leave_the_subvolume() {
+        use crate::load::commands::build;
+        use crate::load::target::Mapping;
+        const UUID: &str = "bc000000-0000-4000-8000-000000000006";
+        // fedora44-uefi's dump, without its own /boot.
+        let mut layout = crate::json::parse(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/corpus/fedora44-uefi/src.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        layout
+            .at_mut(&["storage", "fstab"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .retain(|e| e.get_str("file") != Some("/boot"));
+        layout
+            .at_mut(&["storage", "disks", "0", "partitions"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .retain(|p| p.get_str("name") != Some("vda2"));
+
+        let r = reformat::work_out(&layout, &[("/".to_string(), "ext4".to_string())]);
+        // A refusal would do.
+        if !r.problems.is_empty() {
+            return;
+        }
+        let edited = reformat::apply(layout.clone(), &r);
+        let args: Vec<String> = ["l.json", "--reformat", "/=ext4"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let crate::load::Parsed::Run(o) = crate::load::parse_args(&args).unwrap() else {
+            panic!()
+        };
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let b = build(
+            &crate::load::layout::Layout::from_json(edited).unwrap(),
+            &o,
+            &m,
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let boot: String = b
+            .stage(crate::load::Stage::Boot)
+            .iter()
+            .map(crate::load::commands::Cmd::shell)
+            .collect();
+        // Entries made again by the boot stage would do too.
+        if boot.contains("kernel-install") {
+            return;
+        }
+
+        let c = &r.changes[0];
+        assert_eq!((c.from.as_str(), c.to.as_str()), ("btrfs", "ext4"));
+        let t = crate::testutil::TempDir::new("audit-rewrite4");
+        let target = t.path().to_string_lossy().into_owned();
+        let w = |p: &str, s: &str| {
+            let f = format!("{target}{p}");
+            std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        w(
+            "/etc/fstab",
+            &format!(
+                "UUID={UUID} / btrfs subvol=root,compress=zstd:1 0 0\nUUID=BC00-0001 /boot/efi vfat umask=0077,shortname=winnt 0 2\n"
+            ),
+        );
+        let entry = "/boot/loader/entries/fedora-6.19.0.conf";
+        w(
+            entry,
+            &format!(
+                "title Fedora Linux 44\nversion 6.19.0\nlinux /root/boot/vmlinuz-6.19.0\ninitrd /root/boot/initramfs-6.19.0.img\noptions root=UUID={UUID} ro rootflags=subvol=root\n"
+            ),
+        );
+        let mut run = Run {
+            t: &target,
+            log: String::new(),
+            errors: vec![],
+        };
+        run.rewrite(c, &layout, false);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        let text = std::fs::read_to_string(format!("{target}{entry}")).unwrap();
+        // The entry was visited: its options lost the subvolume.
+        assert!(
+            text.contains(&format!("\noptions root=UUID={UUID} ro\n")),
+            "{text}"
+        );
+        // --check's parts that run here (the initramfs's need a chroot).
+        run.leftovers(c, &layout);
+        run.check_grub_stubs(c, &layout);
+        if !run.errors.is_empty() {
+            return;
+        }
+        assert!(
+            text.contains("\nlinux /boot/vmlinuz-6.19.0\n")
+                && text.contains("\ninitrd /boot/initramfs-6.19.0.img\n"),
+            "on ext4 these files are under /boot, --check passes and the boot stage makes no entry again:\n{text}\nboot stage:\n{boot}"
+        );
+    }
+
+    /// Audit r2names-3: nothing that reads fstab or /etc/default/grub wants
+    /// UTF-8, so a comment in Latin-1 doesn't stop --reformat's rewrite,
+    /// after the files are already restored, and is kept byte for byte.
+    #[test]
+    fn audit_r2names3_a_latin1_byte_does_not_stop_the_rewrite() {
+        let t = crate::testutil::TempDir::new("audit-r2names3");
+        let root = t.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(format!("{root}/etc/default")).unwrap();
+        let fstab_path = format!("{root}/etc/fstab");
+        let grub_path = format!("{root}/etc/default/grub");
+        std::fs::write(
+            &fstab_path,
+            b"# Datenpl\xe4tte\nUUID=1b64 / btrfs subvol=/@,noatime 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &grub_path,
+            b"# Men\xfc\nGRUB_CMDLINE_LINUX=\"rootflags=subvol=@ rhgb\"\n",
+        )
+        .unwrap();
+        let c = Change {
+            folded: vec![],
+            ..change()
+        };
+        let layout = crate::json::parse(r#"{"boot": {"esps": [{"mounted_at": "/efi"}]}}"#).unwrap();
+        let mut run = Run {
+            t: &root,
+            log: String::new(),
+            errors: vec![],
+        };
+        run.rewrite(&c, &layout, false);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            std::fs::read(&fstab_path).unwrap(),
+            b"# Datenpl\xe4tte\nUUID=1b64\t/\txfs\tnoatime\t0\t0\n"
+        );
+        assert_eq!(
+            std::fs::read(&grub_path).unwrap(),
+            b"# Men\xfc\nGRUB_CMDLINE_LINUX=\"rhgb\"\n"
+        );
+    }
+
+    /// Audit r2names-4: a quoted command line followed by a space or a
+    /// comment is still edited inside its quotes; what follows the closing
+    /// quote stays, and so does the quote.
+    #[test]
+    #[ignore = "r2names-4: text after a closing quote loses the quote when rewritten"]
+    fn audit_r2names4_text_after_the_closing_quote_keeps_the_quote() {
+        let c = change();
+        assert_eq!(
+            [
+                default_grub("GRUB_CMDLINE_LINUX=\"rhgb rootflags=subvol=root\" \n", &c),
+                default_grub(
+                    "GRUB_CMDLINE_LINUX=\"rhgb rootflags=subvol=root\" # btrfs\n",
+                    &c
+                ),
+                default_limine("KERNEL_CMDLINE[default]+=\"rw rootflags=subvol=@\" \n", &c),
+            ],
+            [
+                "GRUB_CMDLINE_LINUX=\"rhgb\" \n",
+                "GRUB_CMDLINE_LINUX=\"rhgb\" # btrfs\n",
+                "KERNEL_CMDLINE[default]+=\"rw\" \n",
+            ]
+        );
+    }
+
+    /// --reformat cut the label: what names it by the old one names it by
+    /// its UUID; a spec by the UUID, another label, PARTLABEL= or a label
+    /// --reformat kept whole stays as it was (audit rewrite-2).
+    #[test]
+    fn a_cut_label_is_named_by_uuid() {
+        const U: &str = "1b64a017-659b-4484-bf36-b97f639c3c35";
+        let by_uuid = format!("UUID={U}");
+        let cut = Change {
+            mount: "/data".into(),
+            folded: vec![],
+            label: Some("home part".into()),
+            label_was: Some("home part data".into()),
+            ..change()
+        };
+        for (spec, want) in [
+            ("LABEL=home\\040part\\040data", by_uuid.as_str()),
+            (
+                "/dev/disk/by-label/home\\x20part\\x20data",
+                by_uuid.as_str(),
+            ),
+            (
+                "/dev/disk/by-label/home\\040part\\040data",
+                by_uuid.as_str(),
+            ),
+            ("LABEL=home\\040part", "LABEL=home\\040part"),
+            (
+                "PARTLABEL=home\\040part\\040data",
+                "PARTLABEL=home\\040part\\040data",
+            ),
+            (by_uuid.as_str(), by_uuid.as_str()),
+        ] {
+            let out = fstab(&format!("{spec} /data btrfs subvol=@data 0 0\n"), &cut).unwrap();
+            assert_eq!(
+                out,
+                format!("{want}\t/data\txfs\tnoatime\t0\t0\n"),
+                "{spec}"
+            );
+            // Run again: as it is.
+            assert_eq!(fstab(&out, &cut).unwrap(), out, "{spec}");
+        }
+        // A label kept whole (it fits) stays LABEL=.
+        let whole = Change {
+            label: Some("shortdata".into()),
+            label_was: None,
+            ..cut.clone()
+        };
+        assert_eq!(
+            fstab("LABEL=shortdata /data btrfs subvol=@data 0 0\n", &whole).unwrap(),
+            "LABEL=shortdata\t/data\txfs\tnoatime\t0\t0\n"
+        );
+        // root= on a command line, quoted or by-label; root=PARTLABEL=,
+        // another label and a label kept whole stay.
+        let root = Change {
+            mount: "/".into(),
+            label: Some("home-partiti".into()),
+            label_was: Some("home-partition-data".into()),
+            ..cut.clone()
+        };
+        assert_eq!(
+            cmdline("rw root=LABEL=\"home-partition-data\" quiet", &root),
+            format!("rw root=UUID={U} quiet")
+        );
+        assert_eq!(
+            cmdline("root=/dev/disk/by-label/home-partition-data rw", &root),
+            format!("root=UUID={U} rw")
+        );
+        for l in [
+            "root=PARTLABEL=home-partition-data rw",
+            "root=LABEL=home-partiti rw",
+            "rw resume=LABEL=home-partition-data",
+        ] {
+            assert_eq!(cmdline(l, &root), l);
+        }
+        let kept = Change {
+            label_was: None,
+            ..root.clone()
+        };
+        assert_eq!(
+            cmdline("rw root=LABEL=home-partition-data", &kept),
+            "rw root=LABEL=home-partition-data"
+        );
+        // A mount unit's What=.
+        let unit = "[Mount]\nWhat=/dev/disk/by-label/home\\x20part\\x20data\nWhere=/data\nType=btrfs\nOptions=subvol=@data,noatime\n";
+        assert_eq!(
+            mount_unit(unit, &cut),
+            format!(
+                "[Mount]\nWhat=/dev/disk/by-uuid/{U}\nWhere=/data\nType=xfs\nOptions=noatime\n"
+            )
+        );
+        assert_eq!(
+            mount_unit(unit, &whole),
+            "[Mount]\nWhat=/dev/disk/by-label/home\\x20part\\x20data\nWhere=/data\nType=xfs\nOptions=noatime\n"
+        );
+        // Anything else still naming it is listed as left over, not an error.
+        let t = crate::testutil::TempDir::new("cut-label");
+        let target = t.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(format!("{target}/etc")).unwrap();
+        std::fs::write(
+            format!("{target}/etc/data.rc"),
+            "# mount LABEL=home\\040part\\040data /data\nmount LABEL=home\\040part\\040data /data\nmount PARTLABEL=home\\040part\\040data /p\nmount -o x,root=/dev/disk/by-label/home\\x20part\\x20data /q\n",
+        )
+        .unwrap();
+        let layout = crate::json::parse("{}").unwrap();
+        let mut run = run_at(&target);
+        run.leftovers(&cut, &layout);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            run.log.matches("left over: /etc/data.rc:").count(),
+            2,
+            "{}",
+            run.log
+        );
+        assert!(
+            run.log.contains("left over: /etc/data.rc:2: names the label \"home part data\", which --reformat cut to \"home part\""),
+            "{}",
+            run.log
+        );
+        assert!(
+            run.log.contains("left over: /etc/data.rc:4: "),
+            "{}",
+            run.log
+        );
+    }
+
+    /// udev's by-label names.
+    #[test]
+    fn udev_escapes_a_label() {
+        assert_eq!(udev_escape("home-partition_1.x"), "home-partition_1.x");
+        assert_eq!(udev_escape("My Data/2"), "My\\x20Data\\x2f2");
+        assert_eq!(udev_escape("Datenplätte"), "Datenplätte");
+    }
+
+    /// Only the paths of `linux`, `initrd` and `devicetree` lines, and of
+    /// those only what MAP changes; the spacing and anything else stay.
+    #[test]
+    fn bls_paths_through_the_map() {
+        let map = |p: &str| p.strip_prefix("/root/boot/").map(|r| format!("/boot/{r}"));
+        let entry = "title Fedora\nversion 6.19\nlinux /root/boot/vmlinuz-6.19\ninitrd\t/root/boot/initramfs-6.19.img  $tuned_initrd\ndevicetree /root/boot/dtb\nlinux16 /root/boot/x\noptions root=UUID=x linux /root/boot/y\n  linux /root/boot/indented\r\nlinux /boot/vmlinuz-old";
+        assert_eq!(
+            bls_paths(entry, map),
+            "title Fedora\nversion 6.19\nlinux /boot/vmlinuz-6.19\ninitrd\t/boot/initramfs-6.19.img  $tuned_initrd\ndevicetree /boot/dtb\nlinux16 /root/boot/x\noptions root=UUID=x linux /root/boot/y\n  linux /boot/indented\r\nlinux /boot/vmlinuz-old"
+        );
+    }
+
+    /// Fedora's BLS entries on its btrfs /, and systemd-boot's on the ESP:
+    /// only the first are the reformatted filesystem's, and --check fails
+    /// one left inside the subvolume (audit rewrite-4).
+    #[test]
+    fn bls_entries_on_the_btrfs_only() {
+        const U: &str = "bc000000-0000-4000-8000-000000000006";
+        let layout = crate::json::parse(&format!(
+            r#"{{"storage": {{
+    "disks": [{{"name": "vda", "partitions": [
+      {{"name": "vda1", "number": 1, "content": {{"type": "vfat", "uuid": "BC00-0001"}}}},
+      {{"name": "vda3", "number": 3, "content": {{"type": "btrfs", "uuid": "{U}"}}}}]}}],
+    "btrfs": [{{"uuid": "{U}", "devices": ["vda3"], "default_subvolume": {{"id": 5}},
+               "subvolumes": [{{"id": 256, "path": "<FS_TREE>/root"}}, {{"id": 257, "path": "<FS_TREE>/home"}}]}}],
+    "fstab": [{{"spec": "UUID={U}", "file": "/", "type": "btrfs", "options": "subvol=root", "resolves_to": "vda3"}},
+              {{"spec": "UUID={U}", "file": "/home", "type": "btrfs", "options": "subvol=home", "resolves_to": "vda3"}},
+              {{"spec": "UUID=BC00-0001", "file": "/boot/efi", "type": "vfat", "options": "umask=0077", "resolves_to": "vda1"}}]}},
+  "boot": {{"esps": [{{"mounted_at": "/boot/efi"}}]}}}}"#
+        ))
+        .unwrap();
+        let c = Change {
+            uuid: U.into(),
+            src: "vda3".into(),
+            to: "ext4".into(),
+            folded: vec!["/home".into()],
+            options: "defaults".into(),
+            passno: 1,
+            ..change()
+        };
+        let t = crate::testutil::TempDir::new("bls-on-btrfs");
+        let target = t.path().to_string_lossy().into_owned();
+        let w = |p: &str, s: &str| {
+            let f = format!("{target}{p}");
+            std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        let on_root = "linux /root/boot/vmlinuz-6.19\ninitrd /root/boot/initramfs-6.19.img\noptions root=UUID=x ro rootflags=subvol=root\n";
+        // On the ESP: a path that happens to look like the subvolume's.
+        let on_esp = "linux /root/vmlinuz\noptions root=UUID=x ro\n";
+        w("/boot/loader/entries/f.conf", on_root);
+        w("/boot/efi/loader/entries/e.conf", on_esp);
+        let mut run = run_at(&target);
+        run.check_bls_paths(&c, &layout);
+        assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+        assert!(
+            run.errors[0].starts_with("/boot/loader/entries/f.conf: a boot entry still reads from inside the old btrfs's subvolumes: linux /root/boot/vmlinuz-6.19; initrd /root/boot/initramfs-6.19.img"),
+            "{:?}",
+            run.errors
+        );
+        let mut run = run_at(&target);
+        w(
+            "/etc/fstab",
+            &format!("UUID={U} / btrfs subvol=root 0 0\nUUID={U} /home btrfs subvol=home 0 0\n"),
+        );
+        run.rewrite(&c, &layout, false);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        assert_eq!(
+            std::fs::read_to_string(format!("{target}/boot/loader/entries/f.conf")).unwrap(),
+            "linux /boot/vmlinuz-6.19\ninitrd /boot/initramfs-6.19.img\noptions root=UUID=x ro\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{target}/boot/efi/loader/entries/e.conf")).unwrap(),
+            on_esp
+        );
+        run.check_bls_paths(&c, &layout);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        // From ext4 (no subvolumes): nothing to take out.
+        let from_ext4 = Change {
+            from: "ext4".into(),
+            to: "xfs".into(),
+            ..c.clone()
+        };
+        w("/boot/loader/entries/f.conf", on_root);
+        let mut run = run_at(&target);
+        run.check_bls_paths(&from_ext4, &layout);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+    }
+
+    /// A file that isn't UTF-8 comes back byte for byte but for the edit;
+    /// GRUB's environment block keeps its size; a UTF-8 file with one of
+    /// the stand-in characters is edited as before (audit r2names-3).
+    #[test]
+    fn bytes_that_arent_utf8_are_kept() {
+        let raw = b"# Datenpl\xe4tte \xff\xfe\nUUID=1b64 / btrfs subvol=/@ 0 0\n".to_vec();
+        let r = Raw::decode(raw.clone()).unwrap();
+        assert!(r.mapped && r.len == raw.len());
+        assert_eq!(r.text.split_whitespace().count(), 9);
+        assert_eq!(r.encode(&r.text), raw);
+        assert_eq!(
+            r.shown(&r.text),
+            "# Datenpl\u{fffd}tte \u{fffd}\u{fffd}\nUUID=1b64 / btrfs subvol=/@ 0 0\n"
+        );
+        // UTF-8 as it is, stand-in characters and all.
+        let utf8 = "# \u{10ff9e}\n".as_bytes().to_vec();
+        let r = Raw::decode(utf8.clone()).unwrap();
+        assert!(!r.mapped);
+        assert_eq!(r.encode(&r.text), utf8);
+        // Not UTF-8 and one of them: refused, not guessed.
+        let mut both = utf8;
+        both.push(0xe4);
+        assert!(Raw::decode(both).is_err());
+
+        let t = crate::testutil::TempDir::new("raw-bytes");
+        let target = t.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(format!("{target}/boot/grub")).unwrap();
+        let mut env = b"# GRUB Environment Block\nsaved_entry=Men\xfc\nkernelopts=root=UUID=1b64 rootflags=subvol=@ rw\n".to_vec();
+        env.resize(1024, b'#');
+        let at = format!("{target}/boot/grub/grubenv");
+        std::fs::write(&at, &env).unwrap();
+        let c = Change {
+            folded: vec![],
+            ..change()
+        };
+        let mut run = run_at(&target);
+        assert!(run.edit_sized(Path::new(&at), |t| grubenv(t, &c)));
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        let got = std::fs::read(&at).unwrap();
+        assert_eq!(got.len(), 1024);
+        assert!(got.starts_with(
+            b"# GRUB Environment Block\nsaved_entry=Men\xfc\nkernelopts=root=UUID=1b64 rw\n#"
+        ));
+        assert!(
+            run.log.contains("    + kernelopts=root=UUID=1b64 rw\n"),
+            "{}",
+            run.log
+        );
+        // An edit that drops a stand-in would change the block's size: stopped.
+        std::fs::write(&at, &env).unwrap();
+        let mut run = run_at(&target);
+        assert!(!run.edit_sized(Path::new(&at), |t| grubenv(
+            &t.replace("Men\u{10fffc}", "Men"),
+            &c
+        )));
+        assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+        assert_eq!(std::fs::read(&at).unwrap(), env);
     }
 }

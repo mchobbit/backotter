@@ -678,6 +678,25 @@
     "entry:testvm/test2/stic/limits.json#gentoo"
    ]
   },
+  "gentoo-btrfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/gentoo-btrfs/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/gentoo-btrfs/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#gentoo-btrfs"
+   ]
+  },
   "gentoo-systemd": {
    "os": "linux",
    "bins": [
@@ -1456,6 +1475,29 @@
     "entry:testvm/test2/stic/limits.json#solus49"
    ],
    "notes": "kali's check with the ESP at /boot (out of fstab: clr-boot-manager mounts it); the FAT32s are made in the guest (its dosfstools) with the geometry read from the guest's ESP"
+  },
+  "steamos3": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/steamos3/**",
+    "testvm/stictest1/vanilla3/fatattr.py",
+    "testvm/stictest1/vanilla3/gpt.py",
+    "testvm/stictest1/vanilla3/nodecopy.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/steamos3/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#steamos3"
+   ],
+   "notes": "the guest is only in the caches of hosts it was copied to, never in the vm-store (Decision 13, EULA): the check is offered to those hosts only"
   },
   "tinyhat64": {
    "os": "linux",

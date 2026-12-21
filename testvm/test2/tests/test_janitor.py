@@ -212,6 +212,86 @@ class Janitor(unittest.TestCase):
         self.assertIn(f"{self.b}/mystery  [unclassified", out)
         self.assertNotIn(f"{self.b}/tools  [unclassified", out)
 
+    def holt_run(self, name, guests, days_old):
+        """holttest1d/NAME with a guest dir per {guest: report.txt text or None (no report)}."""
+        d = f"{self.b}/holttest1d/{name}"
+        for g, rep in guests.items():
+            os.makedirs(f"{d}/{g}/logs", exist_ok=True)
+            if rep is not None:
+                with open(f"{d}/{g}/report.txt", "w") as f:
+                    f.write(f"HoltTest1 {g} (linux), run {name}\nPASS source boots\n{rep}")
+        age(d, time.time() - days_old * 86400)
+        return d
+
+    def test_faildays_holt_runs(self):
+        self.write_rules([f"{self.b}/holttest1d/*\trecord\tdays=2,faildays=7\tarchive-then-delete\tresults"])
+        ok = "RESULT: PASS\n"
+        passed = self.holt_run("t2h-pass", {"debian12": ok, "freebsd15": ok}, 3)
+        young = self.holt_run("t2h-young", {"debian12": ok}, 1)
+        failed = self.holt_run("t2h-fail", {"debian12": ok, "steamos3": "FAIL x\nRESULT: FAIL (1)\n"}, 3)
+        retried = self.holt_run("bb5a", {"void": ok, "void.1": "RESULT: FAIL (1)\n"}, 3)
+        noresult = self.holt_run("t2h-cut", {"debian12": "PASS dump\n"}, 3)
+        noreport = self.holt_run("spk3", {"sparky": None}, 3)
+        swept = self.holt_run("t2h-swept", {"debian12": ok}, 3)
+        with open(f"{swept}/debian12/logs/kept.txt", "w") as f:
+            f.write("swept: the run died\n")
+        age(swept, time.time() - 3 * 86400)
+        empty = mk(f"{self.b}/holttest1d/t2h-empty")
+        age(empty, time.time() - 3 * 86400)
+        oldfail = self.holt_run("t2h-oldfail", {"debian12": "RESULT: FAIL (1)\n"}, 8)
+        p = self.plan()
+        self.assertIsNone(p[passed]["keep"], "a passed run goes after 2 days")
+        self.assertIn("younger than 2 days", p[young]["keep"])
+        self.assertIn("not a passed run (steamos3: RESULT: FAIL (1))", p[failed]["keep"])
+        self.assertIn("void.1: RESULT: FAIL", p[retried]["keep"], "an earlier attempt's FAIL counts")
+        self.assertIn("no RESULT line", p[noresult]["keep"])
+        self.assertIn("sparky: no report.txt", p[noreport]["keep"])
+        self.assertIn("debian12: swept", p[swept]["keep"])
+        self.assertIn("no guest dirs", p[empty]["keep"])
+        self.assertIsNone(p[oldfail]["keep"], "a failed run goes after 7 days")
+
+    def test_faildays_bs2(self):
+        self.write_rules([f"{self.b}/backshot2/*-t[0-9]/*\trecord\tdays=2,faildays=7,fails\tarchive-then-delete\tresults"])
+        run = self.bs2()
+        age(run, time.time() - 3 * 86400)
+        p = self.plan()
+        self.assertIsNone(p[f"{run}/caseA"]["keep"], "PASS: 2 days")
+        self.assertIn("not a passed run (FAIL)", p[f"{run}/caseB"]["keep"])
+        self.assertIn("not a passed run (FIXED)", p[f"{run}/caseC"]["keep"], "a fixed FAIL keeps 7 days")
+        age(run)
+        p = self.plan()
+        self.assertIn("verdict FAIL", p[f"{run}/caseB"]["keep"], "then fails holds it")
+        self.assertIsNone(p[f"{run}/caseC"]["keep"])
+
+    def test_shipped_holt_warm_and_record_rules(self):
+        """The shipped table, /bkoscratch moved under the test's tree: a holt-warm tag idle 4 days
+        goes (no rule above takes it), one idle 2 days stays, the bind-mounted holt-warm root is
+        no unit and stays; a passed holttest1d run goes after 2 days, a failed one stays."""
+        with open(RULES) as f:
+            self.write_rules([l.rstrip("\n").replace("/bkoscratch", self.b) for l in f])
+        warm = f"{self.b}/holt-warm"
+        stale = mk(f"{warm}/linux-og-audit", files=(".last-used",))
+        mk(f"{stale}/target/debug", files=("libx.rlib",))
+        age(stale, time.time() - 4 * 86400)
+        fresh = mk(f"{warm}/mac-main-fix", files=(".last-used",))
+        age(fresh, time.time() - 2 * 86400)
+        with open(self.mountf, "w") as fh:     # chopin: a bind mount of /mnt/chopin-cold/holt-warm
+            fh.write(f"/dev/nvme0n1p3 {warm} btrfs rw,noatime,compress=zstd:1 0 0\n")
+        passed = self.holt_run("t2h-pass", {"debian12": "RESULT: PASS\n"}, 3)
+        failed = self.holt_run("t2h-fail", {"debian12": "RESULT: FAIL (1)\n"}, 3)
+        p = self.plan()
+        self.assertNotIn(warm, p)
+        self.assertEqual((p[stale]["kind"], p[stale]["action"], p[stale]["keep"]), ("cache", "delete", None))
+        self.assertIn("younger than 3 days", p[fresh]["keep"])
+        self.assertIsNone(p[passed]["keep"])
+        self.assertIn("not a passed run", p[failed]["keep"])
+        for d in (passed, failed):      # no archive here (zstd may be missing): the delete alone
+            shutil.rmtree(d)
+        self.run_j("host", "run")
+        self.assertFalse(os.path.exists(stale))
+        self.assertTrue(os.path.isdir(fresh))
+        self.assertTrue(os.path.isdir(warm))
+
     # ---- actions
 
     def test_delete_cache(self):

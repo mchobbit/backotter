@@ -37,6 +37,8 @@ linux	stick/linux/swapdisk-checks.sh	tests
 linux	stick/linux/toram-checks.sh	tests
 linux	stick/linux/toram-pulled-checks.sh	tests
 -	stick/linux/lowmem-checks.sh	none	the toram-lowmem modes' checks (rescue-ram.md); those modes aren't in img-one.sh's list
+-	stick/linux/auto-lowmem-checks.sh	none	uefi-default-restore-2g's checks (boot-menu.md, "Automatic low-RAM mode"); that mode isn't in img-one.sh's list
+-	stick/linux/auto-toram-checks.sh	none	uefi-default-restore-4g's checks (boot-menu.md, "Automatic low-RAM mode"); that mode isn't in img-one.sh's list
 linux	stick/linux/ramcopy-checks.sh	tests
 linux	stick/linux/toram-repo-checks.sh	tests
 linux	stick/linux/replug-checks.sh	tests

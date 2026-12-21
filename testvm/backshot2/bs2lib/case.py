@@ -158,10 +158,28 @@ def name_of(case):
     return case.get("name") or f"{source_name(case).replace('run:', 'run-')}-{case_hash(case)}"
 
 
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"   # (GPT's EFI System partition)
+
+
+def _esp_parts(d):
+    """D's ESPs and what they sit on: an ESP on md (fedora44-raid's md126, metadata 1.0)
+    is moved or renumbered with its members' partitions."""
+    esps = set(dumpx.esp_devices(d))
+    if not esps and dumpx.firmware(d) == "uefi":
+        # (An ESP no system mounts, so the dump's boot lists none: alpinebsd's dk0, which
+        # NetBSD's efiboot reads by its type alone.  By its partition type.)
+        esps = {p["name"] for dk in dumpx.disks(d) for p in dk.get("partitions") or []
+                if str(p.get("type") or "").lower() == ESP_TYPE}
+    for x in list(esps):
+        esps |= dumpx.holders_down(d, x)
+    return esps
+
+
 def touches_esp(case, source_dump):
-    """Whether a case moves or renumbers an ESP, or asks for what only
-    tier 2 sees (NVRAM kept): --no-nvram or --removable on a UEFI source."""
-    esps = dumpx.esp_devices(source_dump)
+    """Whether a case moves or renumbers an ESP (or a partition an ESP's md array sits
+    on), or asks for what only tier 2 sees (NVRAM kept): --no-nvram or --removable on a
+    UEFI source."""
+    esps = _esp_parts(source_dump)
     if dumpx.firmware(source_dump) == "uefi" and {"--no-nvram", "--removable"} & set(case.get("load_options") or []):
         return True
     cur = source_dump
@@ -180,5 +198,5 @@ def touches_esp(case, source_dump):
             if moved & esps:
                 return True
         cur = E.apply(cur, [e])
-        esps = dumpx.esp_devices(cur)
+        esps = _esp_parts(cur)
     return False

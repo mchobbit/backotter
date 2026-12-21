@@ -10,8 +10,15 @@ six's findings in §15.6. RG1-4 (L2) is done: `rg l2`, `l2.py`,
 `img-wide.tsv` (Open 2 and 4 answered); a non-panel `+img` cell PASSes on
 linux, freebsd and illumos grind images, NetBSD's only non-panel source
 FAILs on a restore finding, and openbsd, dragonfly and haiku have none
-(§15.7, §15.8). D5's CLAUDE.md change (the `rg1/` branch) is the
-user's edit, needed before a second controller's first run.
+(§15.7, §15.8). D5's branch: the user approved `rg1/<YYYYMMDD>` on
+2026-12-20, and CLAUDE.md names it; a second controller's run uses it.
+RG1-5 (L3: `rg l3`, `l3.py`), RG1-6 (L5: `rg l5`, `l5.py`; Open 5
+answered), RG1-7 (`testvm/rescuegrind/rescuegrind1.js`,
+docs/rescuegrind1.md) and RG1-8's short run (the script's `short` preset)
+are built and unit-tested, with dry runs, on the Mac 2026-12-17 (§15.10 to
+§15.13); every farm proof of them **waits for Bigfoot**
+(docs/rescuegrind1.md "Farm proofs that wait for Bigfoot"). RG1-10 (L4) is
+not built: RT13 and RT14 are not in the repo (§15.13).
 
 Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
 No host was touched. Facts marked *unverified* get a check in a build step.
@@ -83,7 +90,7 @@ makes is judged by `judge.py` and `fsmeta.py`.
 | 2.29 | The release and `--test` Linux images must carry the same squashfs files | t2lib/tool_img.py:183-184 |
 | 2.30 | HoltTest2 builds bko-holt per code into `T2_HOST_ROOT/holt-bin/CODE`; `img-refresh-holt.sh` copies one into `BKO_WORK/holt-bin` and refuses a test host root writing the real set | stick/img-refresh-holt.sh:2-5, :16-18 |
 | 2.31 | Host ceilings (D / M GiB): chopin 29.0/23.2, cinqcent 29.0/23.1, copland, czerny, clementi 9.0/13.1, cage 9.0/12.1, choubox 3.0/7.0 | ottergrind2.md:102 (facts of 2026-12-08) |
-| 2.32 | Rules this run inherits: farm claim and preflight; branch names `og1/` and `og2/` only; holt-warm tags start with the claim label; janitor rules for bulky dirs; typed-passphrase runs go first | CLAUDE.md:14-16, :85-86, :107-108, :117-140 |
+| 2.32 | Rules this run inherits: farm claim and preflight; branch names `og1/` and `og2/` only (when written; `rg1/` approved 2026-12-20, D5); holt-warm tags start with the claim label; janitor rules for bulky dirs; typed-passphrase runs go first | CLAUDE.md:14-16, :85-86, :107-108, :117-140 |
 
 ## 3. Shape
 
@@ -471,7 +478,7 @@ All five approved by the user 2026-12-10 as recommended.
 | D2 | Platform weighting | Linux deepest (18 modes, every layer); the other six the full L1 profiles, L2 for their own sources, L5 and L6; L3 and L4 Linux first, others when their images carry the tools | equal depth: the BSDs' fewer sources make it cheap, but their hardware quirks would eat the run |
 | D3 | t2 family or sidecar | the sidecar with an isolated t2 world (§6) | a `rg` t2 family: lasting due-tracking, about a dozen modules |
 | D4 | Hardware phase | optional and attended only: after the report, with the user at the A100 or Thinkpad, the candidate Linux image booted, toram with the stick pulled, one stick backup and restore | none |
-| D5 | Sequencing and branch | after an OtterGrind1 freeze, on its frozen head, under the claim OtterGrind1 releases (taken by RG1 at once). Second controller: a branch `rg1/<YYYYMMDD>` cut from that frozen commit; CLAUDE.md:14-16, :52-53, :114-116, :130-135 then name `rg1/` too, and allow cutting it from that commit rather than `origin/main` (the user's edit) | keep working on the OtterGrind1 run's `og1/<date>` branch: no CLAUDE.md change, but two procedures' commits in one merge |
+| D5 | Sequencing and branch | after an OtterGrind1 freeze, on its frozen head, under the claim OtterGrind1 releases (taken by RG1 at once). Second controller: a branch `rg1/<YYYYMMDD>` cut from that frozen commit; CLAUDE.md:14-16, :52-53, :114-116, :130-135 then name `rg1/` too, and allow cutting it from that commit rather than `origin/main` (the user's edit). **The `rg1/<YYYYMMDD>` name approved (user, 2026-12-20)**; CLAUDE.md names it | keep working on the OtterGrind1 run's `og1/<date>` branch: no CLAUDE.md change, but two procedures' commits in one merge |
 
 ## 14. Open questions
 
@@ -481,7 +488,7 @@ All five approved by the user 2026-12-10 as recommended.
 | 2 | What does a `holt.img_wide` key in classes.json re-key? | **Answered from the code (RG1-4, 2026-12-10): no edit is needed, and none was made.** Per candidate: (a) a `holt.img_wide` key in classes.json re-keys exactly one cell, gate:selftest (its harness globs `testvm/test2/*.json`, gate/layers.json `selftest`). No holt cell keys on classes.json (keys.py: a holt cell is holt/spec.json's entry merged over its kind and variant), no img cell (img/spec.json), no stic cell, and guest cells only key `entry:testvm/test2/classes.json#policy.guest.judge`, which this key leaves alone; classes.json is under `policy.unmapped_ignore` (`testvm/test2/**`), so no `changed:unmapped` either. But the key alone does nothing: t2 names `+img` cells only from `holt.img_panel` (plan.py:2915 `known_names`, words.py:222-225 refuses others, plan.py:3005 `check_classes`). (b) The t2lib edit that would read it (words.py, plan.py) re-keys gate:selftest too (`testvm/test2/t2lib/*.py`), and nothing else as long as hosts.py (stic plumbing: the four stic canaries), gate_judge.py (every gate layer's judge) and guest_judge.py (every guest cell) stay untouched; it would also change the live OtterGrind1 run's own t2 between cycles. (c) Widening `holt.img_panel` itself re-keys gate:selftest and puts 77 new `holt:G+img` cells in the real universe (never run: due) and in each platform's ImgTest2 panel (img.py `panel_decision`; `img:panel-owed`, and `ImgTest2 release` requires the whole panel, plan.py:1641-1656): the panels grow from 19 cells to 96, hours a platform. (d) holt/spec.json needs no edit: `variants.img` is on kinds `linux` and `bsd`, so every such entry has a `+img` key already; an edit there re-keys all 19 panel cells. **Built instead:** the list in `testvm/rescuegrind/img-wide.tsv` and an overlay clone for the isolated world (§15.7): t2 reads classes.json from its own checkout only (plan.Ctx.classes: `CHECKOUT/testvm/test2/classes.json`; no env var), so `rg l2 tree` clones the commit privately with an uncommitted classes.json whose `img_panel` is widened, and `rg l2 run` runs that clone's t2 in the isolated world. A wide cell keys there exactly as it would in the real world (classes.json is no holt input). `testvm/rescuegrind/**` is in no spec and no family's watch list: nothing re-keys |
 | 3 | RAM floors of the six non-Linux images | **Answered (RG1-3, 2026-12-10): `testvm/rescuegrind/ram-floors.tsv`**, bisected in 32 MiB steps on default hardware, uefi then bios: linux 448, freebsd 224, netbsd 224, openbsd 192, dragonfly 160, illumos 1024, haiku 256 MiB (§15.6). A floor holds for the default 2 vCPUs: DragonFly at its floor fails with 1 or 16 |
 | 4 | Which sources each image can rescue (rescuer pins, offline kinds) | **Answered (RG1-4, 2026-12-10): `testvm/rescuegrind/img-wide.tsv`**, from the specs, then a dry plan (`rg l2 plan all`) in the isolated world on the grind images. Of 103 sources (98 and the arm64 block's 5): 19 panel, 77 wide, 7 out. Wide: linux 66, freebsd 8 (all but the panel's freebsd14 and freebsd15-geli), netbsd 1 (alpinebsd), illumos 2 (oi2610-bios, omnios60-mirror); openbsd, dragonfly and haiku have no source beyond their panel one. Out: redox and sculpt2610 (kind `offline`, ht1-offline.sh: read off their disks by the Linux rescuer VM, no `+img` variant), and the 5 arm64 sources (no linux-arm64 image; img_panel's keys are words.PLATS). No source needs a rescuer pin of its own under `+img` (the drivers have no per-guest `+img` branch; the image replaces the rescuer). The dry plan: all 11 non-Linux wide cells due; of the 66 Linux ones 63 plan on a big host (cinqcent, chopin: RAM-disk ceiling 29 GiB), 28 of them only there (D 10-27 GiB, over the small hosts' 9), kubuntu2604 and tinyhat64 held (holds.json, for now), and **vanilla3+img on no host at all**: D 30 GiB (ram-sizes.tsv) over every host's RAM-disk ceiling, and `+img` runs only in the RAM disk (ht1.sh:441: its key would be on disk) |
-| 5 | Can ht1.sh's `+img` rescuer take a `blkdebug` target and a QMP socket for L5? | RG1-6 checks; else a zram target capped to fill, as OG2 plans |
+| 5 | Can ht1.sh's `+img` rescuer take a `blkdebug` target and a QMP socket for L5? | **Answered from the code (RG1-6, 2026-12-17): not without an ht1.sh edit.** vm_up passes QEMU arguments through to vm-run (ht1.sh:863-872), but phase_rebuild fixes them (the share, the rescuer's kernel; ht1.sh:4045-4046) and has no hook; a hook would change ht1.sh, every holt cell's key input. So L5 boots the image itself as ht1.sh's `+img` does (img-boot.py over vm-run) with its own targets (raw files on `-blockdev`, blkdebug for the failing one, as l1.py's failing disk) and its own `-qmp` socket (§15.11). That blkdebug's write_aio fires on a raw target is the farm proof's *check* |
 | 6 | Release images by VGA: is QMP screendump plus a text match enough, or OCR? | **Answered (RG1-3): neither a pixel hash nor OCR.** The menu shows the address, disks and key fingerprints, so its hash differs each boot (recorded, not judged). Instead: the menu on the serial port (Linux: an SSH login by key), a screendump with something drawn, the screen still, then `1` and `echo MARK >SERIAL_DEV` typed by QMP `send-key`; the mark must come out of a serial port, which proves a shell on the screen's console. Then an SSH login by key where the image has key access (Linux, FreeBSD). PASS on all seven, bios and uefi (§15.6) |
 | 7 | The grind's wear and fan-out cost across seven hosts | fan out only to hosts that test; measure in RG1-8 |
 
@@ -496,12 +503,12 @@ proof, estimate (agent-days).
 | RG1-2 | L6 checks and `size-budget.tsv`; self-update and stock-restic checks on each image | the checks run on all seven current images; a planted bin swap fails `manifest:bins` | 1 d. **Done 2026-12-10: code (§15.3), farm proof PASS (§15.4)** |
 | RG1-3 | L1: boot-test.py hardware options, the profile set, the release-image VGA boot, RAM floors (Open 3), `profiles.tsv` | every profile boots on Linux; one deliberately bad profile FAILs with a clear line | 3 d. **Done 2026-12-10: code (§15.5), farm proof on Linux PASS and on the six others with findings (§15.6)** |
 | RG1-4 | L2: `holt.img_wide` (Open 2, 4) and the grind word | one non-panel `+img` cell per platform PASSes in the isolated world | 1.5 d. **Done 2026-12-10: code (§15.7, no `holt.img_wide`: Open 2), proof (§15.8): PASS on linux, freebsd, illumos; netbsd's one source FAILs (a restore finding); openbsd, dragonfly, haiku have no non-panel source** |
-| RG1-5 | L3: a runner over `stick-backup-qemu.py` and the stacks round trips, toram replug, cross-restores | Q1-Q42 run once on a grind image; the failures classified | 2 d |
-| RG1-6 | L5: the image-rescuer adverse runner (shared with OG2-7's `og2-loadkill` where built), Open 5 | a planted "any exit is success" bko-holt is caught as `silent-wrong` | 3 d |
-| RG1-7 | `testvm/ottergrind/rescuegrind1.js` and `docs/rescuegrind1.md` (the procedure) | a dry workflow run on a fake world, both branch settings; `node --check` | 2.5 d |
-| RG1-8 | A first short run: Linux and haiku, L1, L2, L6, two cycles, a freeze and a report | REPORT.md with a verdict; build and matrix times measured (§7.4, §8) | 0.5 d (+1 farm day) |
+| RG1-5 | L3: a runner over `stick-backup-qemu.py` and the stacks round trips, toram replug, cross-restores | Q1-Q42 run once on a grind image; the failures classified | 2 d. **Code built 2026-12-17 (§15.10); farm proof waits for Bigfoot** |
+| RG1-6 | L5: the image-rescuer adverse runner (shared with OG2-7's `og2-loadkill` where built), Open 5 | a planted "any exit is success" bko-holt is caught as `silent-wrong` | 3 d. **Code built 2026-12-17 (§15.11; Open 5 answered); farm proof waits for Bigfoot** |
+| RG1-7 | `testvm/rescuegrind/rescuegrind1.js` (beside rg, not in testvm/ottergrind/) and `docs/rescuegrind1.md` (the procedure) | a dry workflow run on a fake world, both branch settings; `node --check` | 2.5 d. **Done 2026-12-17 (§15.12): dry runs and `node --check` PASS; a real launch waits for Bigfoot** |
+| RG1-8 | A first short run: Linux and haiku, L1, L2, L6, two cycles, a freeze and a report | REPORT.md with a verdict; build and matrix times measured (§7.4, §8) | 0.5 d (+1 farm day). **The `short` preset and its dry run built 2026-12-17 (§15.12); the run waits for Bigfoot** |
 | RG1-9 | The first full RescueGrind1, after an OtterGrind1 freeze | the report's verdict | 0.5 d (+3 farm days) |
-| RG1-10 | L4, once RT13 and RT14 are built: the screen runner per platform console | every golden path compared on Linux; one planted screen change FAILs | 2 d |
+| RG1-10 | L4, once RT13 and RT14 are built: the screen runner per platform console | every golden path compared on Linux; one planted screen change FAILs | 2 d. **Not built: RT13 and RT14 are not in the repo (§15.13)** |
 
 Totals: about 19 agent-days for RG1-1..10, plus about 4 farm days. L4's
 step waits on RT13 and RT14 (about 3.5 agent-days of their own,
@@ -545,8 +552,9 @@ Not settled by the code, for the proof or later steps: the window between
 rg's builder wait and img-one's own `flock -n` (a real build that takes the
 builder in it fails the grind build, done.exit 1, and the grind's old set
 is in prev-STAMP); `fanout` needs ssh from host to host, as img-xcopy.sh
-always did; rescue-bin stays empty unless `--rescue-build` names a build
-(optional until RT13, as on the farm today).
+always did; rescue-bin stays empty unless `--rescue-build` names a build,
+and since 2026-12-14 (every image carries bko-rescue) img-one.sh then
+builds nothing: a grind world needs `--rescue-build`.
 
 **The deferred farm proof** (the user's; in a window with no farm-wide run,
 the claim free or its holder's OK, and no real image build, round or
@@ -1153,3 +1161,126 @@ The Haiku image is stale again. A farm rerun must confirm haiku p08 and p13
 `sshd-off-at-boot` (an sshd user), `remote-access` and `root-ssh-refused`
 PASS, every other Haiku row still PASSes, and, on a failure, the sshd lines
 in its detail.
+
+### 15.10 RG1-5 as built (2026-12-17, the Mac, `main`)
+
+`rg l3 linux` (plan `l3_plan`, run `do_layer`, shared with L5) and
+`testvm/rescuegrind/l3.py`, tests `tests/test_l3.py`. Built from the tree
+only; no host touched.
+
+- **Platforms.** Linux only: the stick tools ship on the Linux image (2.23);
+  `rg l3 P` refuses the other six (D2: when their images carry the tools).
+- **Parts** (`--parts`, default all three):
+  - `stick`: the tree's `stick-backup-qemu.py` on the grind test image,
+    cases Q1-Q42 (its `ALL` and `STACK_CASES`, held to the script's own lists
+    by a test; its order puts Q5, Q21-Q26 early, CLAUDE.md:107-108), guests
+    `vms/ubuntu26-uefi` and `vms/ubuntu26-luks`. Q18's other image is the
+    farm's current Linux test image, copied into the RAM dir (sha256
+    checked; `--no-other-img` drops it); Q17 runs only with `--old-img`,
+    else SKIP. The reservation's D adds the script's own `--room`, and its
+    `--work-max` is that D. Per case PASS, FAIL (its first failed check),
+    SKIP or NOT-RUN (the script died: its last lines are the why), read from
+    the log's `== results` block.
+  - `toram`: `boot-modes.sh` with the six toram modes (`bios-`, `uefi-`,
+    `uefi-secureboot-toram` and their `-repo`); replug-checks.sh and
+    toram-repo-checks.sh are those modes' own. L1's `modes` part runs them
+    too: the loop runs L3's toram only where L1's modes did not run on that
+    image.
+  - `cross`: one boot (boot-test.py, uefi) with L3's three check lines after
+    linux/checks.sh (a harness dir of links, as L6's: nothing of stick/ is
+    written). A tree with a 0640 file, a hard link, a symlink, a dangling
+    symlink, a fifo, a 0750 dir, a 1234:4321 file, nanosecond mtimes and a
+    `user.bko` xattr where setfattr is; rustic-bko backup then restic-bko
+    restore, restic-bko backup then rustic-bko restore; judged by a
+    `find -printf "%y %m %U %G %s %T@ %l %p"` listing and the xattr: node
+    values only (CLAUDE.md:35-36). Hard-link counts are printed, not judged.
+- **Records**: out/l3/RUN/linux (results.json with `findings`:
+  `case`, `harness`, `cross` (a fork item), `toram`), a line in
+  out/l3.jsonl; `l3.py classify RECORDS`.
+- **Checks**: 12 unit tests (the stand-ins: cmp-run.sh,
+  stick-backup-qemu.py, boot-modes.sh, boot-test.py); `rg l3 --dry-run`
+  through the CLI; the cross lines are one line each, have no single quote
+  and pass `sh -n`.
+- **Waits for Bigfoot**: Q1-Q42 once on a grind image, the failures
+  classified (the RG1-5 proof); the cross lines on the real image.
+
+### 15.11 RG1-6 as built (2026-12-17, the Mac, `main`)
+
+`rg l5 linux` (plan `l5_plan`) and `testvm/rescuegrind/l5.py`, tests
+`tests/test_l5.py`.
+
+- **Runner (Open 5).** The grind test image booted as the rescuer as
+  ht1.sh's `+img` boots it: a 16 GiB qcow2 overlay on a copy of the image,
+  img-boot.py over the tree's vm-run, a per-run key, the image's own sshd,
+  bko-holt and rustic-bko, `--uefi` when the source is UEFI (`--no-nvram`
+  to load then). Its own QEMU arguments: two read-only 9p exports (the
+  share: layout, repository password, passphrase; the repository), the
+  targets as sparse raw files on `-blockdev` and virtio-blk with serials
+  `bkotgtI` (found in the guest by /dev/disk/by-id), a `-qmp` socket.
+  Shaped so OG2-7's `og2-loadkill` can share it (not built there yet).
+- **Fixture.** A BackShot2 preparation (`bs2-host source`), read only:
+  `dumps/src.json`, `backup/repo`, `backup/repo-password`,
+  `src-meta.json.zst`, `prep.json` (snapshot path, firmware). Default
+  `RG_BS2_ROOT/sources/alpine324/prep` (`--source`, `--fixture`). The
+  passphrase: `vms/SOURCE/` as ht1.sh's gpass list finds it.
+- **Cases**: wrong-passphrase (three wrong `--key-file`s, then the right
+  one; LUKS sources only, else SKIP), repo-truncate, repo-flip (on a copy in
+  the RAM dir), too-small (targets half size), stick-pulled (QMP device_del
+  of the image's disk, drive_del as a fallback; a fresh boot and a rerun),
+  power-cut (QMP quit; a fresh boot, the status, a rerun), archiver-kill
+  (load runs detached under a shell whose pid is recorded; the archiver is
+  the descendant whose /proc exe is rustic-bko's, never found by name;
+  `kill -9`; a rerun in the same boot), failing-target (blkdebug write_aio
+  EIO at a drawn sector of target 0; a fresh boot without it, a rerun).
+  Times and sectors drawn from `--seed` and the case name.
+- **Oracle** (§4.5) as `oracle()`: a failure must be coded (a `failed`
+  event's FailureCode, or an exit 4's plan problem codes; `other`, a panic,
+  no code: FAIL); the status (`--only status --json`) must not mark the
+  restore done; the rerun refuses with a code or exits 0 with the judges
+  passing (vm-mount `--ro` of the targets, fsmeta.py record, judge.py fs
+  against the fixture's record, as ht1.sh's verify). Exit 0 with a judge
+  diff: SILENT-WRONG. Exit 0 with the judges passing on a case whose fault
+  should have stopped it: UNFIRED (passes, recorded).
+- **The plant** (`--plant any-exit-zero`): the detached load's exit written
+  as 0 whatever it was; a damaged-repo case must then be SILENT-WRONG. The
+  unit tests prove the oracle on it and run the detached line itself.
+- **Room** (*estimates*): D = 2 + 2.5 x the repository + its copy for a
+  damaged-repo case + the image; M = 4. The farm proof measures.
+- **Platforms**: Linux first; `rg l5 P` refuses the other six (their L5
+  needs a fixture of their own and their own target naming).
+- **Checks**: 17 unit tests; `rg l5 --dry-run` through the CLI.
+- **Waits for Bigfoot**: every case on a grind Linux image from a real
+  preparation; then the planted run, repo-flip and repo-truncate
+  SILENT-WRONG (the RG1-6 proof); Open 5's *checks* (blkdebug write_aio on
+  raw, device_del of the virtio boot disk on q35 and pc, `sudo -n vm-mount`
+  as m, the archiver found by /proc).
+
+### 15.12 RG1-7 and RG1-8 as built (2026-12-17, the Mac, `main`)
+
+`testvm/rescuegrind/rescuegrind1.js` (beside rg; not in testvm/ottergrind/,
+which other sessions work in) and docs/rescuegrind1.md, the procedure.
+Modelled on ottergrind1.js: the claim and usage guards, a Start, Build,
+Run, Wait, Classify and Triage cycle (§7.2), the freeze (§5.3) and the
+report (§12). Cycle 0 builds every platform and runs the whole matrix of
+the layers that are on; later cycles rebuild only the platforms the fixers
+named (`platforms`, `build` refresh or full in the fixer's schema; at most
+`max_builds`) and run their smoke (L1, L6) and the fixers' named cells.
+Branches `main`, `rg1/<YYYYMMDD>` (the second controller's, approved 2026-12-20), `og1/<YYYYMMDD>` (the stopgap from before); L4 refused; effort
+max, xhigh and ultra refused. `plan_only` returns the config with no agent.
+**RG1-8**: `short: true` is linux and haiku, L1 L2 L6, two cycles, a
+cutoff of report_by - 4 h. Checks: `tests/rg1-dryrun.mjs` runs the script
+on a fake world (agent() answers by label: nothing runs), and
+`tests/test_rescuegrind1_js.py` asserts it for main and a branch, the short
+run, plan_only, a refused claim and the refused args; `node --check` of the
+script as the runtime wraps it. **Waits for Bigfoot**: a real launch
+(`plan_only` first), then the short run, its REPORT.md and the measured
+times.
+
+### 15.13 RG1-10 not built (2026-12-17)
+
+L4 needs RT13 (bko-rescue's launchers and test hooks) and RT14 (HoltTest1
+`HT_VARIANT=rescue`). Neither is in the repo: rescue-tui.md's status says
+"RT13 on are not" built, no driver takes `HT_VARIANT=rescue`, and no
+launcher exists. So `layers` refuses `L4` and docs/rescuegrind1.md says so;
+RG1-10 starts when the user has RT13 and RT14 built.
+

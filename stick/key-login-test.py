@@ -50,7 +50,8 @@ boot_test = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(boot_test)
 
 ALIAS = "bko-key-login-test"
-MENU = re.compile(rb"Choose \[1-[456]\]: ")   # Linux's [1-5], [1-6] with a backup on the stick; the others' [1-4]
+# The console up: its menu, or bko-rescue's first screen since RT13 (boot-test.py's).
+MENU = boot_test.MENU
 
 
 def qemu(img: str, platform: str, mode: str, tmp: str, port: int, log: str) -> subprocess.Popen:

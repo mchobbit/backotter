@@ -248,6 +248,20 @@ class Rules(unittest.TestCase):
         # Within the cadence it publishes: 14 days is still in.
         self.assertEqual(len(self.choose(g, rows, today=TR.datetime.date(2026, 11, 15))[1]), 7)
 
+    def test_an_image_without_bko_rescue_is_refused_naming_the_platform(self):
+        # (Every image carries bko-rescue since 2026-12-14: one built before is not published.)
+        g, rows, pvs = publish_world()
+        for h in ("cinqcent", "copland"):
+            # (the two holders may share one provenance dict)
+            g[h]["facts"]["images"]["haiku"]["provenance"]["bins"].pop("bko-rescue", None)
+            g[h]["facts"]["images"]["netbsd"]["provenance"]["bins"].pop("rescue_commit", None)
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, rows)
+        self.assertIn("haiku (cinqcent: no bko-rescue in it (its provenance records none): every image carries "
+                      "bko-rescue: rebuild it", str(c.exception))
+        self.assertIn("netbsd (cinqcent: no bko-rescue in it (its provenance records no rescue_commit)", str(c.exception))
+        self.assertNotIn("linux (", str(c.exception))
+
     def test_no_host_with_every_platform_is_refused(self):
         g, rows, pvs = publish_world()
         del g["cinqcent"]["facts"]["images"]["linux"]
@@ -312,7 +326,9 @@ class HostSide(unittest.TestCase):
             wr(os.path.join(d, f"bko-rescue-{p}.img"), (p + " image\n") * 5000)
             wr(os.path.join(d, "done.exit"), "0\n")
             wr(os.path.join(d, "provenance.json"), '{"platform": "%s"}\n' % p)
-            wr(os.path.join(d, "bko-bin.sha256"), "x\n")
+            wr(os.path.join(d, "bko-bin.sha256"), "%s  ./bko-holt\n%s  ./bko-rescue\n" % ("1" * 64, "2" * 64))
+            wr(os.path.join(d, "bko-holt.commit"), "a" * 40 + "\n")
+            wr(os.path.join(d, "bko-rescue.commit"), "b" * 40 + "\n")
             self.sums[p] = sha_file(os.path.join(d, f"bko-rescue-{p}.img"))
         self.before = {p: os.stat(os.path.join(self.i, p, f"bko-rescue-{p}.img")) for p in self.sums}
 
@@ -332,7 +348,8 @@ class HostSide(unittest.TestCase):
         for p, h in self.sums.items():
             n = f"bko-rescue-{p}.img"
             o = os.path.join(out, p)
-            self.assertEqual(sorted(os.listdir(o)), sorted(["SHA256SUMS", n + ".xz", "provenance.json", "bko-bin.sha256"]))
+            self.assertEqual(sorted(os.listdir(o)), sorted(["SHA256SUMS", n + ".xz", "provenance.json", "bko-bin.sha256",
+                                                            "bko-holt.commit", "bko-rescue.commit"]))
             with lzma.open(os.path.join(o, n + ".xz")) as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), h)
             self.assertEqual(rd(os.path.join(o, "SHA256SUMS")),
@@ -342,13 +359,28 @@ class HostSide(unittest.TestCase):
             self.assertEqual((st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink),
                              (self.before[p].st_ino, self.before[p].st_size, self.before[p].st_mtime_ns, 1))
             self.assertEqual(sorted(os.listdir(os.path.join(self.i, p))),
-                             sorted([n, "done.exit", "provenance.json", "bko-bin.sha256"]))
+                             sorted([n, "done.exit", "provenance.json", "bko-bin.sha256", "bko-holt.commit",
+                                     "bko-rescue.commit"]))
         self.assertEqual(json.loads(rd(os.path.join(out, "PUBLISHED.json"))), {"set": "s1"})
         self.assertIn("publish:s1:netbsd --reserve 0 8", rd(os.path.join(self.t, "cmp.log")))
         # A set is published once.
         r = self.run_host()
         self.assertEqual(r.returncode, 3)
         self.assertIn("is there already", r.stderr)
+
+    def test_an_image_without_bko_rescue_is_refused(self):
+        # (Every image carries bko-rescue since 2026-12-14: img_publish.py refuses it first; this is the host's own.)
+        os.remove(os.path.join(self.i, "netbsd", "bko-rescue.commit"))
+        r = self.run_host()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("netbsd: no %s/netbsd/bko-rescue.commit (every image carries bko-holt and bko-rescue" % self.i,
+                      r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.i, "publish", ".s1.part")))
+        wr(os.path.join(self.i, "netbsd", "bko-rescue.commit"), "b" * 40 + "\n")
+        wr(os.path.join(self.i, "netbsd", "bko-bin.sha256"), "%s  ./bko-holt\n" % ("1" * 64))
+        r = self.run_host()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("netbsd: its bko-bin.sha256 has no ./bko-rescue (rebuild it)", r.stderr)
 
     def test_an_image_that_isnt_the_proven_one_is_refused(self):
         r = self.run_host(f"netbsd=bko-rescue-netbsd.img={'0' * 64}")

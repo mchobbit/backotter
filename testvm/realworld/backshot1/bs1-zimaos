@@ -1,0 +1,1210 @@
+#!/bin/bash
+# BackShot1 on ZimaOS 1.8 (docs/design/zimaos.md, "BackShot1, offline
+# only").  ZimaOS must not mount the drive: an XFS one it can't (no XFS in
+# its kernel), but an ext4 one (a testbed's, on its stick) it could, and its
+# services, which run as root, would read the drive's keys/ and run
+# passwords: its USB automounter mounts every partition it can.  So
+# zimaos-bootstrap.sh's seed has the kernel forget that partition, and
+# drive_guard, below, checks that at each boot.  The backup is taken
+# offline, from the rescue stick (bko-holt dump --disk), and what runs on
+# ZimaOS itself is pushed into /run by the controller (backshot1's
+# push_run), never run from the drive.  As root.
+#
+#   bs1-zimaos drive-guard       on ZimaOS (pushed): the drive is hidden
+#                                (on the stick, not in the kernel), and
+#                                nothing has or had it mounted, the
+#                                automounter's time given; one that is
+#                                mounted gets unmounted, and exit 1 even so,
+#                                for the rest of the boot
+#   bs1-zimaos live              on ZimaOS (pushed; no drive): the gate, and
+#                                the live record (LIVE lines) on stdout
+#   bs1-zimaos backup [--preflight]
+#                                on the stick, from the drive, live's record
+#                                on stdin: phase 1, offline; prints RUN=...
+#   bs1-zimaos verify-disk RUN   on the stick, after bs1-restore and before
+#                                the restored disk's first boot: the disk
+#                                against RUN's baseline; prints ATTEMPT= and
+#                                ENTRY=
+#   bs1-zimaos boot-check [DIR]  on the restored ZimaOS (pushed): this boot
+#                                against DIR's zimaos.txt, live.txt and entry
+#                                (default: in/ beside this script)
+#
+# live stops unless os-release says zimaos 1.8.x, the host name is
+# SOURCE_HOST, slot A booted (rauc.slot=A, root=PARTUUID= casaos-system0's),
+# this boot's mark-good is done (grubenv's A_OK=1 and A_TRY=0, waited for up
+# to BS1_ZIMAOS_WAIT seconds, 600), rauc is idle (its D-Bus Operation), no
+# other slot is pending (grubenv's ORDER starts with A), /DATA/.ota/offline
+# is empty, the controller's key is in root's /DATA/.ssh/authorized_keys,
+# and sshd's effective PermitRootLogin, PerSourceMaxStartups and
+# PerSourcePenalties (sshd -T's; sshd_config's first active lines only where
+# sshd -T fails) are the seed's (zimaos-bootstrap.sh's), and drive_guard
+# passes.  It changes nothing (efivarfs is mounted to read BootCurrent; a
+# mount of the drive is taken away, and stops it).  The record: the time,
+# host, os, slot, command line, grubenv's keys, BootCurrent, sshd's state,
+# how the drive is kept from ZimaOS (drive_guard's GUARD_STATE), the failed
+# units and `rauc status`.
+#
+# backup reads the record (whole, this host's, slot A, ZimaOS 1.8, at most
+# BS1_ZIMAOS_LIVE_AGE seconds old, 7200), then `bko-holt dump --disk` of the
+# internal disk, by serial.  It stops on any refusal (bko-holt's, with its
+# reasons), on a dump that names the drive, of another disk or not offline,
+# on grubenv keys that aren't the record's (A_TRY 0 above all: ZimaOS
+# booted again since), a fallback or rescue next boot, a slot other than
+# the record's, and a layout other than p1-p7 raw and p8 as files at
+# /var/lib/casaos_data.  The run is named from the layout's os
+# (zimaos-1.8.1-STAMP).  The tree is a private tmpfs (bs1-common's
+# puppy_scratch) with p8 at var/lib/casaos_data (bko-holt ro-mount); p7 is
+# ro-mounted aside under RO_MOUNTS for the record only.  The baseline:
+# live.txt (the record), manifest.tsv (bs1-manifest of the tree),
+# zimaos.txt (zimaos_baseline, below), efibootmgr.txt, lsblk.txt,
+# sfdisk.txt, packages.txt (the layout's os-release, the record's rauc
+# status), unlock.txt (none).  Then rawpart_stage (p1-p7, each checked
+# against its dump's SHA-256), rustic-bko backup and check --read-data, and
+# PHASE1_OK.  Then BootNext is ZimaOS's own entry (the one naming p1, its
+# label ZimaOS), so the next reboot is ZimaOS's.  Nothing on the internal
+# disk is written.  --preflight stops after the dump's checks.  The dump is
+# checked before the run dir is made, and zimaos.txt must be whole
+# (zimaos_facts_missing) before anything is staged; a stop after rustic's
+# init and before PHASE1_OK removes the run's half-made repo (the run dir
+# this backup made, nothing else) and keeps its log.
+# With bs1.conf's BACKUP_REPO (README.md, "Network repository") the
+# repository is BACKUP_REPO/RUN on the REST server, as bs1-backup's: the
+# server and its login are checked before anything else is done, again just
+# before init, where nothing may be at that URL yet, and the URL goes into
+# RUN/repo-url.  Such a half-made repository stays on the server: its URL is
+# said, and nothing deletes it.
+#
+# verify-disk holds the restored disk to the baseline before its first
+# boot: p1-p7 byte for byte (SHA-256 of each, the dump's sizes); the GPT's
+# eight entries and its disk GUID, p1's FAT serial and label, p7's and p8's
+# file system identity (blkid's UUID, LABEL, TYPE), p8's ext4 features and
+# grubenv's keys the baseline's, and none of them missing or empty; p8
+# ro-mounted and its manifest the baseline's, exactly (manifest_exact: only
+# .bko-holt/, load's log, may be added or change); BootNext ZimaOS's entry
+# for p1.  It logs to the newest attempt's verify-disk.log; a FAIL, or a
+# stop once the attempt is chosen, also writes its RESULT.
+#
+# boot-check, on the restored ZimaOS: slot A; no first boot (no
+# systemd.condition-first-boot; casaos-first-boot.service loaded, its
+# condition evaluated this boot, and false; the hostname helper's log as the
+# baseline's); the host name; sshd enabled and active; grubenv's MACHINE_ID
+# the baseline's; slot A marked good within BS1_ZIMAOS_WAIT seconds; B_OK the
+# baseline's; BootCurrent the entry verify-disk saw; .etc-state's
+# generations the baseline's (no /etc rebuild); no failed unit the live
+# record hadn't; `rauc status` the live record's, its colours and slot
+# markers apart (rauc_same); drive_guard.
+# Prints BOOT: PASS or BOOT: FAIL: N checks; exit 1 on a FAIL.
+#
+# drive-guard, live and boot-check run on ZimaOS, which has no diff (1.8.1;
+# awk, cmp, comm, python3, sed and sort it has): nothing there may take a
+# command's silence for "no difference" without its exit status.
+#
+# The paths move for the unit tests (test_bs1_zimaos.py).
+
+# shellcheck disable=SC1091
+. "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+# bs1-common's die, its reason kept (DIE_WHY) for verify-disk's RESULT.
+DIE_WHY=''
+die() { DIE_WHY=$*; say "STOPPED during \"$STEP\": $*"; exit 1; }
+
+ZIMAOS_KEYS="ORDER A_OK A_TRY B_OK B_TRY MACHINE_ID"
+# casaos-system0's fixed partition GUID (slot A's squashfs).
+ZIMAOS_SYSTEM0=8d3d53e3-6d49-4c38-8349-aff6859e82fd
+ZIMAOS_LABEL=ZimaOS
+ZIMAOS_DATA_AT=/var/lib/casaos_data
+ZIMAOS_GRUBENV=/mnt/boot/EFI/BOOT/grubenv
+ZIMAOS_OS_RELEASE=/etc/os-release
+ZIMAOS_CMDLINE=/proc/cmdline
+ZIMAOS_OTA=/DATA/.ota/offline
+ZIMAOS_ROOT_KEYS=/DATA/.ssh/authorized_keys
+ZIMAOS_SSHD_CONFIG=/etc/ssh/sshd_config
+ZIMAOS_SSHD=sshd
+ZIMAOS_GENERATIONS=/mnt/overlay/.etc-state/generations
+ZIMAOS_HELPER_LOG=/var/log/icewhale/first-boot-hostname.log
+ZIMAOS_HELPER_LINE='BackShot1: hostname set'
+STICK_MARKER=/cdrom/.disk/backotter.json
+EFIVARS=/sys/firmware/efi/efivars
+ZIMAOS_STORAGE=zimaos-local-storage.service
+ZIMAOS_UPTIME=/proc/uptime
+ZIMAOS_PROC=/proc
+# drive_guard's times, in seconds, and its mark that this boot failed it.
+GUARD_AGE=60 GUARD_WAIT=300
+GUARD_SEEN=/run/bs1-drive-seen
+ZIMAOS_WAIT=${BS1_ZIMAOS_WAIT:-600}
+ZIMAOS_LIVE_AGE=${BS1_ZIMAOS_LIVE_AGE:-7200}
+LIVE='' ZOUT=''
+
+# part DISK N: DISK's Nth partition's node (nvme0n1p1, sda1).
+part() { case $1 in *[0-9]) echo "/dev/${1}p$2" ;; *) echo "/dev/$1$2" ;; esac; }
+# zimaos_os: "ID VERSION_ID" of ZIMAOS_OS_RELEASE, read, not sourced ("-"
+# for one it hasn't).
+zimaos_os() {
+    local id ver
+    id=$(sed -n "s/^ID=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$ZIMAOS_OS_RELEASE" 2>/dev/null | tail -n 1)
+    ver=$(sed -n "s/^VERSION_ID=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$ZIMAOS_OS_RELEASE" 2>/dev/null | tail -n 1)
+    printf '%s %s\n' "${id:--}" "${ver:--}"
+}
+version_ok() { [[ $1 =~ ^1\.8(\.[0-9]+)*$ ]]; }
+# cmdline_arg NAME: NAME='s value on the kernel command line (the last).
+cmdline_arg() { tr -s '[:space:]' '\n' <"$ZIMAOS_CMDLINE" 2>/dev/null | tr -d '"' | sed -n "s/^$1=//p" | tail -n 1; }
+# slot_a_booted: rauc.slot=A, and root=PARTUUID= casaos-system0's.
+slot_a_booted() {
+    [[ $(cmdline_arg rauc.slot) == A && $(cmdline_arg root | tr '[:upper:]' '[:lower:]') == "partuuid=$ZIMAOS_SYSTEM0" ]]
+}
+# grubenv_keys FILE: the six keys GRUB.CFG reads, KEY=VALUE, in
+# ZIMAOS_KEYS' order; a key FILE hasn't is left out.
+grubenv_keys() {
+    local k
+    for k in $ZIMAOS_KEYS; do
+        grep -a -m 1 "^$k=" "$1" 2>/dev/null
+    done
+    return 0
+}
+# env_of KEY TEXT: KEY's value in TEXT's KEY=VALUE lines.
+env_of() { sed -n "s/^$1=//p" <<<"$2" | head -n 1; }
+# mark_good_wait FILE SLOT: until FILE (grubenv) says SLOT_OK=1 and
+# SLOT_TRY=0 (this boot's zimaos-mark-good is done), for up to ZIMAOS_WAIT
+# seconds; says why not and false.
+mark_good_wait() {
+    local env end=$((SECONDS + ZIMAOS_WAIT))
+    while :; do
+        env=$(grubenv_keys "$1")
+        [[ $(env_of "$2_OK" "$env") == 1 && $(env_of "$2_TRY" "$env") == 0 ]] && return 0
+        ((SECONDS < end)) || { echo "slot $2 isn't marked good after $ZIMAOS_WAIT s (grubenv: $(tr '\n' ' ' <<<"$env"))"; return 1; }
+        sleep 5
+    done
+}
+# rauc_operation: rauc's Operation ("idle" when nothing is installing), or
+# nothing when it can't be asked.
+rauc_operation() {
+    busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p'
+}
+# rauc_status: `rauc status`, always in the C locale: by the locale its slot
+# markers are x and o, or UTF-8 symbols.  Colour codes come with either.
+rauc_status() { LC_ALL=C rauc status 2>/dev/null; }
+# rauc_plain: stdin, `rauc status`'s text, without its colour codes, and with
+# each slot's marker (x, o, or a UTF-8 symbol) as *: the slot's state, on the
+# same line, says what the marker does.
+rauc_plain() { LC_ALL=C sed -E $'s/\033\\[[0-9;]*m//g; s/^([xo]|[^ -~]+) +\\[/* [/'; }
+# ota_pending: an offline update bundle waits in ZIMAOS_OTA, or what is in it
+# can't be told.
+ota_pending() {
+    local l
+    [[ -d $ZIMAOS_OTA ]] || return 1
+    l=$(ls -A "$ZIMAOS_OTA" 2>/dev/null) || return 0
+    [[ -n $l ]]
+}
+# key_pairs FILE: each key line's "TYPE BASE64", options before it dropped.
+key_pairs() {
+    tr -d '\r' <"$1" 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) if ($i ~ /^(ssh-(ed25519|rsa)|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9@.-]+)$/) { print $i, $(i + 1); break } }' |
+        LC_ALL=C sort -u
+}
+# root_has_key WANT: every key of WANT (the controller's) is in root's
+# ZIMAOS_ROOT_KEYS.
+root_has_key() {
+    local want have rc=0
+    want=$(key_pairs "$1")
+    [[ -n $want ]] || return 1
+    have=$(key_pairs "$ZIMAOS_ROOT_KEYS")
+    grep -qvxF -f <(printf '%s\n' "${have:-////}") <<<"$want" || rc=$?
+    # 1: no key is left over; anything above is grep's own failure.
+    [[ $rc -eq 1 ]]
+}
+# seed_missing FILE: each of the seed's three sshd settings that sshd
+# hasn't, as the seed has it; nothing when it has all three, and false when
+# they can't be read (awk fails).  sshd -T's effective values, as
+# zimaos-bootstrap-qemu.sh checks them: PermitRootLogin prohibit-password
+# (sshd -T says without-password), PerSourceMaxStartups none, and no
+# PerSourcePenalties with a "kind:duration" (an sshd without the keyword has
+# none).  Only where sshd -T fails (or says nothing): FILE's first active
+# line of each keyword before any Match block (sshd keeps the first).
+seed_missing() {
+    local t
+    if t=$("$ZIMAOS_SSHD" -T 2>/dev/null) && [[ -n $t ]]; then
+        tr '[:upper:]' '[:lower:]' <<<"$t" | awk '
+            $1 == "permitrootlogin" { prl = $2 }
+            $1 == "persourcemaxstartups" { pms = $2 }
+            $1 == "persourcepenalties" && /:/ { pp = 1 }
+            END {
+                if (prl != "prohibit-password" && prl != "without-password") print "PermitRootLogin prohibit-password"
+                if (pms != "none") print "PerSourceMaxStartups none"
+                if (pp) print "PerSourcePenalties no"
+            }'
+        return
+    fi
+    [[ -r $1 ]] || { printf '%s\n' "PermitRootLogin prohibit-password" "PerSourceMaxStartups none" "PerSourcePenalties no"; return 0; }
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        { line = $0; sub(/^[[:space:]]+/, "", line); n = split(line, w, /[[:space:]=]+/); k = tolower(w[1]) }
+        k == "match" { exit }
+        !(k in first) { first[k] = (n == 2 ? tolower(w[2]) : "") }
+        END {
+            if (first["permitrootlogin"] != "prohibit-password") print "PermitRootLogin prohibit-password"
+            if (first["persourcemaxstartups"] != "none") print "PerSourceMaxStartups none"
+            if (first["persourcepenalties"] != "no") print "PerSourcePenalties no"
+        }' "$1"
+}
+# boot_current: BootCurrent, efivarfs mounted first where it isn't (ZimaOS
+# doesn't mount it at boot).
+boot_current() {
+    findmnt -rn "$EFIVARS" >/dev/null 2>&1 || mount -t efivarfs efivarfs "$EFIVARS" >/dev/null 2>&1
+    efibootmgr 2>/dev/null | sed -n 's/^BootCurrent: *//p' | head -n 1
+}
+boot_next() { efibootmgr 2>/dev/null | sed -n 's/^BootNext: *//p' | head -n 1; }
+# helper_count LOG: the first-boot hostname helper's runs in LOG (0 without);
+# nothing, and false, when LOG can't be read.
+helper_count() {
+    local n
+    [[ -e $1 ]] || { echo 0; return 0; }
+    n=$(grep -c "$ZIMAOS_HELPER_LINE" "$1" 2>/dev/null) || [[ $? -eq 1 ]] || return 1
+    echo "$n"
+}
+
+# drive_devs: the partitions labelled BACKUP_LABEL, by node, probed anew.
+drive_devs() { blkid -c /dev/null -o device -t "LABEL=$BACKUP_LABEL" 2>/dev/null; }
+# drive_mounts: "DEV TARGET OPTIONS" of each mount of one of them (findmnt
+# -r's escapes kept), the deepest first.  Each device by itself: findmnt -S
+# LABEL= stops at the first.
+drive_mounts() {
+    local d
+    for d in $(drive_devs); do findmnt -rno SOURCE,TARGET,OPTIONS -S "$d" 2>/dev/null; done | LC_ALL=C sort -r -k 2,2
+}
+# drive_live: the kernel has one of them mounted somewhere, be it in another
+# mount namespace (a container's), where findmnt doesn't see it.
+drive_live() {
+    local d t
+    for d in $(drive_devs); do
+        for t in ext4 xfs; do [[ ! -e $DISK_SYS/fs/$t/${d##*/} ]] || return 0; done
+    done
+    return 1
+}
+# drive_is_sticks: the drive is a partition of the rescue stick, which the
+# seed's udev rule hides (bs1-*: a100, x13, g3), not a USB drive of its own (as
+# mybig512 was, and is in the older rehearsals).
+drive_is_sticks() { [[ -n ${STICK_SWITCH:-} || $BACKUP_LABEL == bs1-* ]]; }
+# drive_on_disk DISK: "N START UUID" of each partition in DISK's own table
+# (on disk, whatever the kernel has) whose file system is labelled
+# BACKUP_LABEL: its number, its first 512-byte sector, the file system's
+# UUID.  Reads only.  blkid for the two types a drive has alone: a partition
+# of any other kind says nothing.
+drive_on_disk() {
+    local t ss n start size o
+    t=$(sfdisk --dump "/dev/$1" 2>/dev/null) || return 1
+    ss=$(sed -n 's/^sector-size: *\([0-9][0-9]*\)$/\1/p' <<<"$t")
+    ss=${ss:-512}
+    while read -r n start size; do
+        [[ -n $size ]] || continue
+        o=$(blkid -p -n ext4,xfs -O $((start * ss)) -S $((size * ss)) -o export "/dev/$1" 2>/dev/null) || continue
+        [[ $(sed -n 's/^LABEL=//p' <<<"$o") == "$BACKUP_LABEL" ]] || continue
+        echo "$n $((start * ss / 512)) $(sed -n 's/^UUID=//p' <<<"$o")"
+    done < <(sed -n 's|^/dev/[a-z0-9]*[a-z]\([0-9][0-9]*\) : start= *\([0-9][0-9]*\), size= *\([0-9][0-9]*\),.*|\1 \2 \3|p' <<<"$t")
+}
+# drive_hidden: the drive is there and ZimaOS's kernel hasn't it: the stick
+# is plugged in (find_stick, by its serial where bs1.conf has it), its own
+# table has one partition labelled BACKUP_LABEL, the kernel has none of that
+# number or at that place, and no process's mount namespace has it mounted
+# (each mountinfo read).  Then HIDDEN_PART is its name (sdb4: what the kernel
+# called it, if it ever did), HIDDEN_UUID its file system's UUID and
+# HIDDEN_SCAN the mounts read.  Else false, and HIDDEN_WHY says why; HIDDEN_NOT
+# is "mounted" where a mount of it is left (its stick may be gone), "absent"
+# where the drive isn't plugged in: there is no BackOtter stick, or (a drive
+# of its own, not the stick's) the stick hasn't it.  Empty: it can't be told.
+HIDDEN_PART='' HIDDEN_UUID='' HIDDEN_SCAN=0 HIDDEN_WHY='' HIDDEN_NOT=''
+drive_hidden() {
+    local out d found n start p t
+    HIDDEN_PART='' HIDDEN_UUID='' HIDDEN_SCAN=0 HIDDEN_WHY='' HIDDEN_NOT=''
+    # The mounts first: they say something without the stick too.
+    t=$(cat "$ZIMAOS_PROC"/[0-9]*/mountinfo 2>/dev/null)
+    HIDDEN_SCAN=$(grep -c ' - ' <<<"$t")
+    [[ $HIDDEN_SCAN -gt 0 ]] || { HIDDEN_WHY="no process's mounts could be read"; return 1; }
+    if p=$(grep -m 1 -E "^([^ ]+ ){4}[^ ]*/$BACKUP_LABEL(//deleted)? " <<<"$t"); then
+        HIDDEN_WHY="a mount of it is left: $p" HIDDEN_NOT=mounted
+        return 1
+    fi
+    # find_stick ends in die, and sets disk.
+    # shellcheck disable=SC2154
+    if ! out=$(find_stick 2>&1 && echo "STICK $disk"); then
+        HIDDEN_WHY="the stick: $(tail -n 1 <<<"$out" | sed 's/^.*STOPPED during "[^"]*": //')"
+        [[ -n $(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null) ]] || HIDDEN_NOT=absent
+        return 1
+    fi
+    d=$(sed -n 's/^STICK //p' <<<"$out" | tail -n 1)
+    found=$(drive_on_disk "$d") || { HIDDEN_WHY="can't read the partition table of the stick (/dev/$d)"; return 1; }
+    if [[ -z $found ]]; then
+        HIDDEN_WHY="the stick (/dev/$d) has no partition labelled $BACKUP_LABEL in its own table"
+        drive_is_sticks || HIDDEN_NOT=absent
+        return 1
+    fi
+    [[ $found != *$'\n'* ]] || { HIDDEN_WHY="the stick (/dev/$d) has more than one partition labelled $BACKUP_LABEL"; return 1; }
+    read -r n start HIDDEN_UUID <<<"$found"
+    [[ -n $HIDDEN_UUID ]] || { HIDDEN_WHY="the drive's file system on /dev/$d has no UUID to look for"; return 1; }
+    for p in "$DISK_SYS/block/$d"/*/partition; do
+        [[ -e $p ]] || continue
+        p=${p%/partition}
+        if [[ $(cat "$p/partition" 2>/dev/null) == "$n" || $(cat "$p/start" 2>/dev/null) == "$start" ]]; then
+            HIDDEN_WHY="the kernel has it, as /dev/${p##*/}"
+            return 1
+        fi
+    done
+    if p=$(grep -m 1 -E " - [^ ]+ /dev/$d$n " <<<"$t"); then
+        HIDDEN_WHY="a mount of it is left: $p" HIDDEN_NOT=mounted
+        return 1
+    fi
+    HIDDEN_PART=$d$n
+}
+# drive_was_mounted DEV|UUID|any...: why this boot can't pass any more though
+# nothing has the drive (its nodes, its file system's UUID; any: not known, the
+# drive being away, so any sdX that isn't the internal disk's) mounted now, or
+# false: the guard found a mount before (GUARD_SEEN), or the kernel's log has
+# one, gone again before the guard looked.  That log (the journal's and
+# dmesg's) has the mounts of ZimaOS's own ext4 partitions, p7 and p8: without
+# any, it isn't this whole boot's, and says nothing.
+drive_was_mounted() {
+    local log d l own
+    [[ ! -e $GUARD_SEEN ]] || { echo "this boot has failed the guard already: ZimaOS had it mounted"; return 0; }
+    log=$({ journalctl -k -b -o cat --no-pager; dmesg; } 2>/dev/null)
+    grep -q 'EXT4-fs ([^)]*): mounted' <<<"$log" || { echo "the kernel's log has no ext4 mount, not even ZimaOS's own: whether the drive was mounted isn't known"; return 0; }
+    for d; do
+        case $d in
+        any)
+            own=$(internal_disk) || own=none
+            d="(EXT4-fs|XFS) \(sd[a-z]+[0-9]*\): (un)?mount"
+            if l=$(grep -iE "$d" <<<"$log" | grep -m 1 -vE "\(${own}[0-9]*\): "); then echo "this boot's kernel had a USB drive's file system mounted, which may have been it: $l"; return 0; fi
+            continue
+            ;;
+        /dev/*) d="(EXT4-fs|XFS) \(${d##*/}\): (un)?mount" ;;
+        *) d="(EXT4-fs|XFS) \([^)]*\): (un)?mount.*$d" ;;
+        esac
+        if l=$(grep -m 1 -iE "$d" <<<"$log"); then echo "this boot's kernel had it mounted: $l"; return 0; fi
+    done
+    return 1
+}
+# storage_age: how long ZIMAOS_STORAGE, the automounter, has been active, in
+# seconds, or nothing and false while it isn't.
+storage_age() {
+    local us up
+    [[ $(systemctl is-active "$ZIMAOS_STORAGE" 2>/dev/null) == active ]] || return 1
+    us=$(systemctl show -p ActiveEnterTimestampMonotonic --value "$ZIMAOS_STORAGE" 2>/dev/null)
+    read -r up _ <"$ZIMAOS_UPTIME" || return 1
+    [[ $us =~ ^[1-9][0-9]*$ && ${up%%.*} =~ ^[0-9]+$ ]] || return 1
+    echo $((${up%%.*} - us / 1000000))
+}
+# drive_guard: nothing on this ZimaOS has, or had in this boot, the testbed's
+# drive (BACKUP_LABEL) mounted, its automounter given the time to do it; else
+# false, having said loudly which mounts there were and unmounted what plain
+# umount would: a drive with keys that ZimaOS could read is a failure of the
+# seed's protection, not a warning, also once unmounted, and for the rest of
+# this boot (drive_was_mounted).
+# Where the drive is the stick's own (drive_is_sticks: a100, x13, g3) it must
+# be hidden (drive_hidden), shown by what is there: the partition on the stick,
+# and none in the kernel.  One the kernel has, mounted or not, is a failure
+# (the udev rule has a few looks' time to take it away).  A USB drive of its
+# own, whose whole disk or XFS the rule doesn't hide, passes there but not
+# mounted.  Either may be unplugged, but not a stick with a switch (g3's): not
+# there passes when there is no stick (or, for a drive of its own, not on it),
+# and nothing in the mounts or the kernel's log that may have been it.  What
+# can't be told is a failure.  GUARD_STATE says which: hidden, visible, absent.
+# The time: the check counts once ZIMAOS_STORAGE has been active GUARD_AGE
+# seconds, and a mount seen before that counts at once.  In the 2026-12-13
+# rehearsal (the drive not hidden) the stick's partitions were mounted already
+# in all five boots recorded, right after startup was done, and startup's
+# end (mark-good, which waits for this service) came about 15 s after the
+# kernel's start: a minute is several times that, for a slower machine and
+# stick.
+# The service must get there within GUARD_WAIT seconds (wait-host returns as
+# soon as sshd answers), or nothing is known, which is false too.  So is a
+# ZimaOS without the tools that look for the drive: without them it would
+# seem not to be plugged in.
+GUARD_STATE=''
+drive_guard() {
+    local age='' m w devs end=$((SECONDS + GUARD_WAIT + GUARD_AGE)) n seen=0
+    GUARD_STATE=''
+    for w in blkid lsblk sfdisk; do
+        command -v "$w" >/dev/null || { say "!!!! no $w here: whether ZimaOS has the drive $BACKUP_LABEL isn't known"; return 1; }
+    done
+    say "the drive ($BACKUP_LABEL) mustn't be mounted here: watching until $ZIMAOS_STORAGE has been active for $GUARD_AGE s"
+    while :; do
+        m=$(drive_mounts)
+        if [[ -n $m ]] || drive_live; then break; fi
+        if age=$(storage_age) && ((age >= GUARD_AGE)); then
+            devs=$(drive_devs | paste -sd ' ' -)
+            if [[ -n $devs ]]; then
+                # shellcheck disable=SC2086  # one word each
+                if w=$(drive_was_mounted $devs); then
+                    say "!!!! the drive $BACKUP_LABEL isn't mounted now, but: $w"
+                    return 1
+                fi
+                if ! drive_is_sticks; then
+                    say "nothing has the drive ($devs) mounted, $ZIMAOS_STORAGE active for $age s"
+                    GUARD_STATE=visible
+                    return 0
+                fi
+                seen=$((seen + 1))
+                if ((seen >= 4)); then
+                    say "!!!! the drive $BACKUP_LABEL isn't mounted, but ZimaOS's kernel has it ($devs) and could mount it: the seed's udev rule should have taken it away"
+                    return 1
+                fi
+            elif drive_hidden; then
+                if w=$(drive_was_mounted "/dev/$HIDDEN_PART" "$HIDDEN_UUID"); then
+                    say "!!!! the drive $BACKUP_LABEL isn't mounted now, but: $w"
+                    return 1
+                fi
+                say "the drive $BACKUP_LABEL is hidden: /dev/$HIDDEN_PART is on the stick, not in the kernel; nothing has it mounted ($HIDDEN_SCAN mounts read), and this boot's log has no mount of it; $ZIMAOS_STORAGE active for $age s"
+                GUARD_STATE=hidden
+                return 0
+            elif [[ $HIDDEN_NOT == mounted ]]; then
+                : >"$GUARD_SEEN" || true
+                say "!!!! ZimaOS had the drive $BACKUP_LABEL mounted: it isn't shown to be hidden: $HIDDEN_WHY"
+                return 1
+            elif [[ $HIDDEN_NOT == absent && -z ${STICK_SWITCH:-} ]]; then
+                if w=$(drive_was_mounted any); then
+                    say "!!!! the drive $BACKUP_LABEL isn't here now, but: $w"
+                    return 1
+                fi
+                say "the drive $BACKUP_LABEL isn't plugged in ($HIDDEN_WHY); no mount of it is left ($HIDDEN_SCAN mounts read), and this boot's log has none; $ZIMAOS_STORAGE active for $age s"
+                GUARD_STATE=absent
+                return 0
+            fi
+        fi
+        if ((SECONDS >= end)); then
+            if [[ -n $age ]] && ((age >= GUARD_AGE)); then
+                say "!!!! the drive $BACKUP_LABEL isn't shown to be hidden: ${HIDDEN_WHY:-the kernel has it}"
+                return 1
+            fi
+            say "$ZIMAOS_STORAGE hasn't been active for $GUARD_AGE s after $((GUARD_WAIT + GUARD_AGE)) s of waiting (active for: ${age:-not active}): whether ZimaOS mounts the drive isn't known.  The seed keeps it from starting when the drive can't be hidden: journalctl -t bs1-hide-drive"
+            return 1
+        fi
+        sleep 2
+    done
+    : >"$GUARD_SEEN" || true
+    say "!!!! ZimaOS HAS THE DRIVE $BACKUP_LABEL MOUNTED: its services can read the drive's keys/ and runs' passwords:"
+    if [[ -n $m ]]; then printf '%s\n' "$m" | sed 's/^/!!!!   /' | tee -a "$LOG"; else say "!!!!   in a mount namespace of its own (no mount of it here)"; fi
+    # Its mounts are shared and bound: taking one away may take others.
+    for n in 1 2 3; do
+        while read -r _ m _; do
+            [[ -n $m ]] || continue
+            m=$(printf '%b' "$m")
+            ! umount "$m" 2>/dev/null || say "!!!! unmounted $m"
+        done <<<"$(drive_mounts)"
+        [[ -n $(drive_mounts) ]] || drive_live || break
+        [[ $n == 3 ]] || sleep 2
+    done
+    m=$(drive_mounts)
+    if [[ -n $m ]] || drive_live; then
+        say "!!!! IT IS STILL MOUNTED, unmounting failed: ${m:-in a mount namespace of its own}"
+    else
+        say "!!!! it is unmounted now; that ZimaOS had it is a failure even so"
+    fi
+    return 1
+}
+word_drive_guard() {
+    step "the drive, on ZimaOS"
+    drive_guard || die "ZimaOS had the drive mounted, or may have (above): the seed (zimaos-bootstrap.sh) doesn't keep the drive from it"
+    say "DRIVE GUARD OK"
+}
+
+word_live() {
+    local id ver why=() env order op m w
+    step "ZimaOS's live gate"
+    read -r id ver < <(zimaos_os)
+    if [[ $id != zimaos ]] || ! version_ok "$ver"; then die "os-release says ID=$id VERSION_ID=$ver: bs1-zimaos is for ZimaOS 1.8"; fi
+    [[ $(this_host) == "$SOURCE_HOST" ]] || die "this is $(this_host), not $SOURCE_HOST"
+    slot_a_booted || die "slot A didn't boot this time (rauc.slot=$(cmdline_arg rauc.slot), root=$(cmdline_arg root)): BackShot1 backs up ZimaOS booted from slot A"
+    drive_guard || die "ZimaOS had the drive mounted, or may have (above): no backup"
+    say "waiting for this boot's mark-good (grubenv A_OK=1, A_TRY=0; up to $ZIMAOS_WAIT s)"
+    w=$(mark_good_wait "$ZIMAOS_GRUBENV" A) || die "$w"
+    env=$(grubenv_keys "$ZIMAOS_GRUBENV")
+    order=$(env_of ORDER "$env")
+    [[ ${order%% *} == A ]] || why+=("another slot is pending: grubenv's ORDER is \"$order\", not A first (an update waits for its reboot)")
+    op=$(rauc_operation)
+    [[ $op == idle ]] || why+=("rauc isn't idle (its Operation: ${op:-unknown}): an update may be under way; wait for it")
+    ! ota_pending || why+=("an offline update waits in $ZIMAOS_OTA (or it can't be listed): install or remove it first")
+    root_has_key "$HERE/keys/authorized_keys" || why+=("the controller's key (keys/authorized_keys) isn't in root's $ZIMAOS_ROOT_KEYS")
+    m=$(seed_missing "$ZIMAOS_SSHD_CONFIG") || why+=("sshd's effective settings can't be read (sshd -T, awk)")
+    [[ -z $m ]] || why+=("sshd's effective settings (sshd -T; else $ZIMAOS_SSHD_CONFIG's first active lines) haven't the seed's $(paste -sd ',' - <<<"$m" | sed 's/,/, /g') (zimaos-bootstrap.sh's)")
+    if [[ ${#why[@]} -gt 0 ]]; then
+        for w in "${why[@]}"; do say "refused: $w"; done
+        die "ZimaOS isn't ready for an offline backup (above): nothing changed"
+    fi
+    step "the live record"
+    w=$(system_settled) || true
+    say "the boot: $w"
+    echo "LIVE format 1"
+    echo "LIVE time $(date -u +%s)"
+    echo "LIVE host $(this_host)"
+    echo "LIVE os $id $ver"
+    echo "LIVE slot A"
+    echo "LIVE cmdline $(tr -d '\n' <"$ZIMAOS_CMDLINE")"
+    printf '%s\n' "$env" | sed 's/^/LIVE grubenv /'
+    echo "LIVE bootcurrent $(boot_current)"
+    echo "LIVE sshd $(systemctl is-active sshd 2>/dev/null) $(systemctl is-enabled sshd 2>/dev/null)"
+    echo "LIVE drive $GUARD_STATE"
+    failed_units | sed 's/^/LIVE failed /'
+    if ! w=$(rauc_status) || [[ -z $w ]]; then die "rauc status failed, or said nothing: boot-check would have no slots to compare"; fi
+    printf '%s\n' "$w" | sed 's/^/LIVE rauc /'
+    # Again, at the end: nothing to wait for now.
+    drive_guard || die "ZimaOS had the drive mounted, or may have (above): no backup"
+    echo "LIVE result OK"
+    say "LIVE OK: ZimaOS $ver, slot A marked good, nothing pending"
+}
+
+# live_get KEY: the live record's (LIVE) KEY value, the first;
+# live_get_all KEY: every one.
+live_get() { sed -n "s/^LIVE $1 //p" <<<"$LIVE" | head -n 1; }
+live_get_all() { sed -n "s/^LIVE $1 //p" <<<"$LIVE"; }
+# live_env: the record's grubenv lines (KEY=VALUE, a value may have spaces)
+# into ENV_ARGS, one word each.
+ENV_ARGS=()
+live_env() {
+    local l
+    ENV_ARGS=()
+    while IFS= read -r l; do [[ -z $l ]] || ENV_ARGS+=("$l"); done < <(live_get_all grubenv)
+}
+# live_check: what is wrong with LIVE, one a line; nothing when it will do.
+live_check() {
+    local t now id ver
+    [[ $(live_get result) == OK ]] || echo "no \"LIVE result OK\": not a whole record of bs1-zimaos live (backshot1 phase1-offline sends one)"
+    [[ $(live_get format) == 1 ]] || echo "its format isn't 1"
+    [[ $(live_get host) == "$SOURCE_HOST" ]] || echo "it is of $(live_get host), not $SOURCE_HOST"
+    [[ $(live_get slot) == A ]] || echo "its slot is $(live_get slot), not A"
+    read -r id ver <<<"$(live_get os)"
+    [[ ${id:-} == zimaos ]] && version_ok "${ver:-}" || echo "its os is \"$(live_get os)\", not ZimaOS 1.8"
+    t=$(live_get time)
+    now=$(date -u +%s)
+    if [[ ! $t =~ ^[0-9]+$ ]]; then echo "it has no time"
+    elif ((now - t > ZIMAOS_LIVE_AGE || t - now > 600)); then
+        echo "it is $(((now - t) / 60)) min old (BS1_ZIMAOS_LIVE_AGE: $ZIMAOS_LIVE_AGE s): take it again (backshot1 phase1-offline)"
+    fi
+}
+
+# layout_check LAYOUT DISK DRIVE SLOT [KEY=VALUE...]: bko-holt dump --disk's
+# layout against what the backup needs, KEY=VALUE grubenv's keys as the live
+# record had them: "problem: ..." and "warning: ..." lines; exit 1 if any
+# problem.
+layout_check() {
+    python3 - "$@" <<'PY'
+import json, re, sys
+layout, disk, drive, slot = sys.argv[1:5]
+live = dict(a.split("=", 1) for a in sys.argv[5:] if "=" in a)
+keys = ["ORDER", "A_OK", "A_TRY", "B_OK", "B_TRY", "MACHINE_ID"]
+text = open(layout).read()
+d = json.loads(text)
+bad = []
+z = (d.get("boot") or {}).get("zimaos")
+if not isinstance(z, dict):
+    print("problem: the layout has no boot.zimaos: not ZimaOS's disk, or a bko-holt without ZimaOS")
+    sys.exit(1)
+for w in z.get("warning_codes") or []:
+    print("warning: bko-holt dump warns: " + str(w))
+if z.get("live") is not False:
+    bad.append("the dump isn't offline (boot.zimaos.live is %r)" % z.get("live"))
+for r in z.get("refusals") or []:
+    bad.append("bko-holt refuses: " + str(r))
+if z.get("disk") != disk:
+    bad.append("the dump is of %s, not the internal disk %s" % (z.get("disk"), disk))
+o = d.get("os") or {}
+if o.get("id") != "zimaos" or not re.fullmatch(r"1\.8(\.[0-9]+)*", str(o.get("version_id") or "")):
+    bad.append("its os is %s %s, not ZimaOS 1.8" % (o.get("id"), o.get("version_id")))
+if (d.get("firmware") or {}).get("mode") != "uefi":
+    bad.append("its firmware mode is %s, not uefi" % (d.get("firmware") or {}).get("mode"))
+g = (z.get("boot") or {}).get("grubenv") or {}
+v = g.get("vars") or {}
+nb = g.get("next_boot") or {}
+if z.get("slot") != slot:
+    bad.append("GRUB boots slot %s next, and the live record's slot is %s" % (z.get("slot"), slot))
+if nb.get("fallback") or nb.get("rescue"):
+    bad.append("GRUB's next boot is a %s, not slot %s's normal boot" % ("fallback" if nb.get("fallback") else "rescue shell", slot))
+if v.get(slot + "_TRY") != "0":
+    bad.append("grubenv's %s_TRY is %s, not 0: ZimaOS booted again after the live record, or wasn't marked good" % (slot, v.get(slot + "_TRY")))
+for k in keys:
+    if v.get(k) != live.get(k):
+        bad.append("grubenv's %s is %s here and %s in the live record" % (k, v.get(k), live.get(k)))
+if re.search(r'"(/dev/)?%s(p?[0-9]+)?"' % re.escape(drive), text):
+    bad.append("the layout names the backup drive %s" % drive)
+raw, files = [], []
+for s in (d.get("storage") or {}).get("backup_sources") or []:
+    (raw if s.get("fstype") == "raw" else files).append(s)
+nums = sorted(p.get("number") for dk in (d.get("storage") or {}).get("disks") or []
+              for p in dk.get("partitions") or [] if isinstance(p.get("raw_partition"), dict))
+if nums != list(range(1, 8)) or len(raw) != 7:
+    bad.append("the raw partitions are %s (%d sources), not p1-p7" % (nums, len(raw)))
+p8 = "/dev/%sp8" % disk if disk[-1:].isdigit() else "/dev/%s8" % disk
+if [(s.get("path"), s.get("from"), s.get("source")) for s in files] != [("/var/lib/casaos_data", None, p8)]:
+    bad.append("the file sources are %s, not p8 (%s) alone at /var/lib/casaos_data, mounted by nothing" % ([s.get("path") for s in files], p8))
+for b in bad:
+    print("problem: " + b)
+sys.exit(1 if bad else 0)
+PY
+}
+# layout_name LAYOUT: the run's name from the layout's os: zimaos-1.8.1.
+layout_name() {
+    python3 -c 'import json, sys; o = json.load(open(sys.argv[1])).get("os") or {}; print("%s-%s" % (o.get("id") or "zimaos", o.get("version_id") or ""))' "$1" |
+        tr -c 'A-Za-z0-9._\n-' '_'
+}
+# raw_sums LAYOUT: "raw pN SIZE SHA256" for each raw partition the layout
+# lists, by number ("-" for a SHA-256 it hasn't).
+raw_sums() {
+    python3 - "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+rows = []
+for dk in (d.get("storage") or {}).get("disks") or []:
+    for p in dk.get("partitions") or []:
+        r = p.get("raw_partition")
+        if isinstance(r, dict):
+            rows.append((p.get("number") or 0, r.get("size_bytes"), str(r.get("sha256") or "-").lower()))
+for n, size, sha in sorted(rows):
+    print("raw p%s %s %s" % (n, size, sha))
+PY
+}
+# disk_facts DISK OUT: into OUT, the GPT's eight entries (sgdisk -i: type,
+# PARTUUID, first and last sector, name: "gpt pN ...") and its disk GUID
+# (sgdisk -p: "diskguid ..."), p1's FAT serial and label (blkid -p: "fat
+# uuid ...", "fat label ..."), p7's and p8's UUID, LABEL and TYPE (blkid -p:
+# "fs pN KEY=VALUE", the ones it has), p8's ext4 features (dumpe2fs -h,
+# sorted, the transient needs_recovery and orphan_present left out: "ext4
+# p8 features ...") and grubenv's keys (p1 mounted read-only: "grubenv
+# KEY=VALUE"; "nogrubenv ..." where p1 won't mount, which no grubenv line
+# matches).  Writes nothing on DISK.  zimaos_facts_missing says what of it
+# is missing or empty.
+disk_facts() {
+    local i p1 m
+    for i in 1 2 3 4 5 6 7 8; do
+        sgdisk -i "$i" "/dev/$1" 2>/dev/null |
+            grep -E '^(Partition GUID code|Partition unique GUID|First sector|Last sector|Partition name):' |
+            sed -e 's/ (.*//' -e "s/^/gpt p$i /"
+    done >>"$2"
+    echo "diskguid $(sgdisk -p "/dev/$1" 2>/dev/null | sed -n 's/^Disk identifier (GUID): *//p' | head -n 1)" >>"$2"
+    p1=$(part "$1" 1)
+    echo "fat uuid $(blkid -p -o value -s UUID "$p1" 2>/dev/null)" >>"$2"
+    echo "fat label $(blkid -p -o value -s LABEL "$p1" 2>/dev/null)" >>"$2"
+    for i in 7 8; do
+        { blkid -p -o export "$(part "$1" "$i")" 2>/dev/null || true; } | grep -E '^(UUID|LABEL|TYPE)=' | sed "s/^/fs p$i /" >>"$2"
+    done
+    echo "ext4 p8 features $({ dumpe2fs -h "$(part "$1" 8)" 2>/dev/null || true; } | sed -n 's/^Filesystem features: *//p' | head -n 1 |
+        tr -s ' ' '\n' | awk 'NF && $0 != "needs_recovery" && $0 != "orphan_present"' | LC_ALL=C sort | paste -sd ' ' -)" >>"$2"
+    m=$(mktemp -d "$SYS_RUN/bs1-zimaos-p1.XXXXXX") || return 1
+    if mount -t vfat -o ro,nodev,nosuid,noexec "$p1" "$m" 2>/dev/null; then
+        grubenv_keys "$m/EFI/BOOT/grubenv" | sed 's/^/grubenv /' >>"$2"
+        umount "$m"
+    else
+        echo "nogrubenv: p1 didn't mount" >>"$2"
+    fi
+    rmdir "$m"
+}
+# zimaos_facts_missing FILE: what FILE (backup's zimaos.txt, verify-disk's
+# zimaos-disk.txt) lacks, one a line; nothing when it is whole: the eight
+# GPT entries' five fields (40 gpt lines), the disk GUID, p1's FAT serial
+# and label (neither empty), grubenv read and its six keys (MACHINE_ID not
+# empty), p7's and p8's UUID and TYPE, p8's ext4 features, and p1-p7's raw
+# lines (7, each a size and a 64-hex SHA-256).  A compare of two empty
+# values would pass; this is what makes them fail.
+ZIMAOS_GPT_FIELDS=('Partition GUID code' 'Partition unique GUID' 'First sector' 'Last sector' 'Partition name')
+zimaos_facts_missing() {
+    local f=$1 i k n
+    n=$(grep -c '^gpt ' "$f" || true)
+    [[ $n == 40 ]] || echo "$n gpt lines, not 40 (sgdisk -i's five fields of each of the eight partitions)"
+    for i in 1 2 3 4 5 6 7 8; do
+        for k in "${ZIMAOS_GPT_FIELDS[@]}"; do
+            grep -q "^gpt p$i $k: [^ ]" "$f" || echo "no gpt p$i \"$k\""
+        done
+    done
+    grep -qiE '^diskguid [0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' "$f" || echo "no GPT disk GUID (sgdisk -p)"
+    for k in uuid label; do grep -q "^fat $k [^ ]" "$f" || echo "p1's FAT $k is empty"; done
+    ! grep -q '^nogrubenv' "$f" || echo "grubenv unread: p1 didn't mount"
+    for k in $ZIMAOS_KEYS; do grep -q "^grubenv $k=" "$f" || echo "grubenv has no $k"; done
+    grep -q '^grubenv MACHINE_ID=[^ ]' "$f" || echo "grubenv's MACHINE_ID is empty"
+    for i in 7 8; do
+        for k in UUID TYPE; do grep -q "^fs p$i $k=[^ ]" "$f" || echo "no $k of p$i (blkid -p)"; done
+    done
+    grep -q '^ext4 p8 features [^ ]' "$f" || echo "no ext4 features of p8 (dumpe2fs -h)"
+    for i in 1 2 3 4 5 6 7; do
+        grep -qE "^raw p$i [0-9]+ [0-9a-f]{64}\$" "$f" || echo "no raw p$i with a size and a SHA-256"
+    done
+    n=$(grep -c '^raw ' "$f" || true)
+    [[ $n == 7 ]] || echo "$n raw lines, not 7"
+    return 0
+}
+# same_lines PREFIX BASELINE NOW: NOW's PREFIX lines are BASELINE's, which
+# has some; the differences go to the log.  verify-disk's, on the stick: its
+# diff isn't on ZimaOS.  The verdict doesn't hang on it.
+same_lines() {
+    local a b
+    a=$(grep "^$1 " "$2")
+    b=$(grep "^$1 " "$3")
+    [[ -n $a && $a == "$b" ]] && return 0
+    diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | grep '^[<>]' | head -n 20 | sed 's/^/  /' | tee -a "$LOG"
+    return 1
+}
+# zimaos_tree DISK: the tree at TREE, a private tmpfs (puppy_scratch) with
+# p8 at var/lib/casaos_data, read-only by bko-holt ro-mount (a dirty
+# journal replayed into a throwaway snapshot, never into p8).  drop_tree
+# takes it away.
+zimaos_tree() {
+    local p8
+    p8=$(part "$1" 8)
+    findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
+    puppy_scratch "$TREE"
+    must mkdir -p "$TREE$ZIMAOS_DATA_AT"
+    must "$BIN/bko-holt" ro-mount -t ext4 "$p8" "$TREE$ZIMAOS_DATA_AT"
+    findmnt -rn "$TREE$ZIMAOS_DATA_AT" >/dev/null || die "$p8 isn't mounted at $TREE$ZIMAOS_DATA_AT"
+}
+# zimaos_baseline DISK LAYOUT OUT: zimaos.txt: disk_facts, raw_sums (the
+# dump's SHA-256s, which rawpart_stage holds the staged images to), and
+# from p7 (ro-mounted under RO_MOUNTS, then unmounted) .etc-state's
+# generations and upper_etc's host name, and from the tree's p8 the
+# hostname helper's runs.
+zimaos_baseline() {
+    local o=$RO_MOUNTS/overlay
+    echo "format 1" >"$3"
+    echo "disk $1" >>"$3"
+    disk_facts "$1" "$3" || return 1
+    raw_sums "$2" >>"$3" || return 1
+    puppy_scratch "$RO_MOUNTS"
+    must mkdir -p "$o"
+    must "$BIN/bko-holt" ro-mount -t ext4 "$(part "$1" 7)" "$o"
+    { ls -1A "$o/.etc-state/generations" 2>/dev/null || true; } | LC_ALL=C sort | sed 's/^/generation /' >>"$3"
+    echo "hostname $(head -n 1 "$o/upper_etc/hostname" 2>/dev/null)" >>"$3"
+    umount "$o" || say "couldn't unmount $o (drop_tree will)"
+    echo "helper $(helper_count "$TREE$ZIMAOS_DATA_AT/.log/icewhale/first-boot-hostname.log")" >>"$3"
+}
+# zimaos_entry DISK: the NVRAM entry for DISK's p1 (disk_esps,
+# boot_entry_for), labelled ZimaOS; says why not and false.  Firmware may
+# put an entry of its own for p1 first (g3's "UEFI OS", for
+# EFI/BOOT/BOOTX64.EFI): ZimaOS's is taken, wherever it is.
+zimaos_entry() {
+    local nv esp key entry
+    nv=$(efibootmgr -v 2>/dev/null) || { echo "efibootmgr -v failed"; return 1; }
+    read -r esp key < <(disk_esps "$1") || true
+    [[ -n ${key:-} ]] || { echo "$1 has no ESP-type partition (p1, casaos-boot)"; return 1; }
+    [[ $esp == "$(part "$1" 1)" ]] || { echo "$1's first ESP is $esp, not p1"; return 1; }
+    entry=$(grep -E "^BootOrder:|^Boot[0-9A-Fa-f]{4}\*? +$ZIMAOS_LABEL([[:space:]]|$)" <<<"$nv" | boot_entry_for "$key")
+    [[ -n $entry ]] || entry=$(boot_entry_for "$key" <<<"$nv")
+    [[ -n $entry ]] || { echo "no boot entry names $esp ($key)"; return 1; }
+    grep -qE "^Boot$entry\*? +$ZIMAOS_LABEL([[:space:]]|$)" <<<"$nv" ||
+        { echo "Boot$entry names $esp, but isn't labelled $ZIMAOS_LABEL: $(grep "^Boot$entry" <<<"$nv" | head -n 1)"; return 1; }
+    echo "$entry"
+}
+
+# backup_exit: backup's EXIT trap: the stage and the tree away, and, where
+# backup stopped after rustic's init (BK_RUN set) and before PHASE1_OK, the
+# half-made repo of the run dir it made (RUNS/zimaos-..., checked: never
+# another path); the run's log and baseline stay.  One on the REST server is
+# only named: nothing here deletes it.
+BK_RUN=''
+backup_exit() {
+    rawpart_unstage
+    drop_tree
+    [[ -n $BK_RUN && ! -e $BK_RUN/PHASE1_OK ]] || return 0
+    if [[ -s $BK_RUN/repo-url ]]; then
+        say "the backup stopped before PHASE1_OK: its half-made repository may be on the server, and stays there: $(head -n 1 "$BK_RUN/repo-url") (the log and baseline stay too)"
+        return 0
+    fi
+    [[ $BK_RUN == "$RUNS"/* && ${BK_RUN#"$RUNS"/} =~ ^zimaos-[A-Za-z0-9._-]+$ && -d $BK_RUN/repo && ! -L $BK_RUN/repo ]] || return 0
+    rm -rf -- "$BK_RUN/repo" && say "removed $BK_RUN/repo: the backup stopped before PHASE1_OK (the log and baseline stay)"
+}
+
+# zimaos_need RAW USED: the bytes the drive must have free, and what for: p8's
+# files (USED) and p1-p7 (RAW) twice, or, with a network repository, p1-p7's
+# stage alone (as bs1-common's room_need).
+zimaos_need() {
+    if [[ -n $BACKUP_REPO ]]; then
+        echo "$1 p1-p7, staged; the repository is on the network"
+    else
+        echo "$(($2 + 2 * $1)) p8's files, and p1-p7 twice: staged, then in the repository"
+    fi
+}
+# zimaos_server: with BACKUP_REPO, the REST server answers and takes the
+# login (as bs1-backup's preflight); else stops, with nothing made.
+zimaos_server() {
+    local why
+    [[ -n $BACKUP_REPO ]] || return 0
+    why=$(backup_repo_check "$BACKUP_REPO") || die "$why"
+    why=$(rest_check "${BACKUP_REPO%/}/bs1-preflight-probe") || die "$why"
+    say "the network repository: the REST server answers and takes the login (keys/rest-password); the run's repository goes to ${BACKUP_REPO%/}/RUN"
+}
+# zimaos_repo_url: with BACKUP_REPO, RUN's URL into RUN/repo-url (repo_of
+# reads it), checked first: nothing may be there yet.
+zimaos_repo_url() {
+    local url why
+    [[ -n $BACKUP_REPO ]] || return 0
+    url=$(repo_new "$RUN")
+    why=$(backup_repo_check "$url") || die "$why"
+    why=$(rest_check "$url") || die "$why"
+    [[ $why == absent ]] || die "the REST server has a repository at $url already"
+    printf '%s\n' "$url" >"$RUN/repo-url" || die "can't write $RUN/repo-url"
+    say "the repository: $url (the REST login's password from keys/rest-password, by bs1-rustic)"
+}
+
+word_backup() {
+    local pre=${1:-} disk drive why name rc need what in free raw entry B b missing
+    [[ -z $pre || $pre == --preflight ]] || { echo "usage: bs1-zimaos backup [--preflight]" >&2; exit 2; }
+    trap 'rawpart_unstage; drop_tree' EXIT
+    step "preflight"
+    [[ -f $STICK_MARKER ]] || die "this isn't the BackOtter rescue stick (no $STICK_MARKER): ZimaOS is backed up from the stick"
+    [[ ! -t 0 ]] || die "bs1-zimaos live's record goes on stdin (backshot1 phase1-offline sends it)"
+    LIVE=$(grep '^LIVE ' || true)
+    why=$(live_check)
+    [[ -z $why ]] || die "the live record: ${why//$'\n'/; }"
+    live_env
+    disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
+    drive=$(backup_disk "$disk") || die "LABEL=$BACKUP_LABEL isn't a USB drive apart from $disk"
+    ! lsblk -lnpo MOUNTPOINT "/dev/$disk" | grep -q . || die "something on $disk is mounted"
+    for b in bko-holt rustic-bko; do [[ -x $BIN/$b ]] || die "no $BIN/$b"; done
+    zimaos_server
+    say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive; the live record: ZimaOS $(live_get os), slot $(live_get slot), $(( ($(date -u +%s) - $(live_get time)) / 60 )) min old"
+    if [[ $pre == --preflight ]]; then
+        ZOUT=$(mktemp -d "$SYS_RUN/bs1-zimaos.XXXXXX") || die "can't make a directory in $SYS_RUN"
+        trap 'rm -rf "$ZOUT"; drop_tree' EXIT
+        rc=0
+        "$BIN/bko-holt" dump --disk "/dev/$disk" >"$ZOUT/layout.json" 2>"$ZOUT/dump.err" || rc=$?
+        [[ $rc -eq 0 ]] || die "bko-holt dump --disk /dev/$disk: exit $rc: $(tail -n 3 "$ZOUT/dump.err" | tr '\n' ' ')"
+        why=$(layout_check "$ZOUT/layout.json" "$disk" "$drive" A ${ENV_ARGS[@]+"${ENV_ARGS[@]}"}) || { printf '%s\n' "$why"; die "the dump won't do (above)"; }
+        [[ -z $why ]] || printf '%s\n' "$why"
+        raw=$(rawpart_bytes "$ZOUT/layout.json") || die "can't read the raw partitions in the layout"
+        say "phase 1 would back up $(part "$disk" 8) (p8) at $ZIMAOS_DATA_AT, read-only by bko-holt ro-mount, and stage p1-p7 ($((raw / 1048576)) MiB) on the drive as raw images; run name $(layout_name "$ZOUT/layout.json")-STAMP"
+        say "PREFLIGHT OK: nothing was changed"
+        exit 0
+    fi
+    # The dump first, into a directory of the stick's, and checked there:
+    # a dump that won't do makes no run dir.  The run is named from its os.
+    ZOUT=$(mktemp -d "$SYS_RUN/bs1-zimaos.XXXXXX") || die "can't make a directory in $SYS_RUN"
+    trap 'rm -rf "$ZOUT"; backup_exit' EXIT
+    rc=0
+    "$BIN/bko-holt" dump --disk "/dev/$disk" >"$ZOUT/layout.json" 2>"$ZOUT/dump.err" || rc=$?
+    [[ $rc -eq 0 ]] || die "bko-holt dump --disk /dev/$disk: exit $rc: $(tail -n 3 "$ZOUT/dump.err" | tr '\n' ' ')"
+    why=$(layout_check "$ZOUT/layout.json" "$disk" "$drive" A ${ENV_ARGS[@]+"${ENV_ARGS[@]}"}) || { printf '%s\n' "$why"; die "the dump won't do (above): no run made"; }
+    name=$(layout_name "$ZOUT/layout.json") || die "can't read the layout's os"
+    [[ $name =~ ^zimaos-[A-Za-z0-9._-]+$ ]] || die "the layout's os makes the run name \"$name\", not zimaos-VERSION"
+    RUN=$RUNS/$name-$(date -u +%Y%m%d-%H%M%S)
+    # mkdir, not -p: the run dir is this backup's own (backup_exit may
+    # remove its repo).
+    if ! { mkdir -p "$RUNS" && mkdir "$RUN" && mkdir "$RUN/baseline"; }; then die "can't make $RUN (or it is there already)"; fi
+    mv "$ZOUT/layout.json" "$ZOUT/dump.err" "$RUN/" || die "can't move the layout into $RUN"
+    LOG=$RUN/run.log
+    : >"$LOG"
+    B=$RUN/baseline
+    printf '%s\n' "$LIVE" >"$B/live.txt"
+    say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive, run: $RUN"
+    run "$BIN/bko-holt" --version
+    run "$BIN/rustic-bko" --version
+    run sha256sum "$BIN/bko-holt" "$BIN/rustic-bko"
+    run lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,MOUNTPOINTS
+
+    step "the layout"
+    say "layout.json: $(wc -c <"$RUN/layout.json") bytes (bko-holt dump --disk /dev/$disk)"
+    cat "$RUN/dump.err" >>"$LOG"
+    say "layout_check: no problem (checked before $RUN was made)"
+    [[ -z $why ]] || printf '%s\n' "$why" | tee -a "$LOG"
+
+    step "the tree to back up"
+    zimaos_tree "$disk"
+    run findmnt -R "$TREE"
+    raw=$(rawpart_bytes "$RUN/layout.json") || die "can't read the raw partitions in the layout"
+    need=$(df -Pk "$TREE$ZIMAOS_DATA_AT" | awk 'NR == 2 { print $3 * 1024 }')
+    need=$(zimaos_need "$raw" "${need:-0}")
+    what=${need#* } need=${need%% *}
+    free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
+    free=$((${free:-0} * 1024))
+    in="in use"
+    [[ -z $BACKUP_REPO ]] || in=needed
+    say "$in: $((need / 1048576)) MiB ($what); free on the drive: $((free / 1048576)) MiB"
+    [[ $free -gt $need ]] || die "the backup drive hasn't enough room"
+
+    step "the baseline"
+    must python3 "$HERE/bs1-manifest" "$TREE" "$B/manifest.tsv"
+    zimaos_baseline "$disk" "$RUN/layout.json" "$B/zimaos.txt" || die "can't record the disk (baseline/zimaos.txt)"
+    say "zimaos.txt: $(grep -c '^gpt ' "$B/zimaos.txt") GPT lines, $(grep -c '^raw ' "$B/zimaos.txt") raw partitions, $(grep -c '^generation ' "$B/zimaos.txt") /etc generations, host name $(sed -n 's/^hostname //p' "$B/zimaos.txt"), MACHINE_ID $(sed -n 's/^grubenv MACHINE_ID=//p' "$B/zimaos.txt")"
+    # verify-disk compares the restored disk with these lines: an empty or
+    # missing one would compare equal to the same nothing there.
+    missing=$(zimaos_facts_missing "$B/zimaos.txt")
+    if [[ -n $missing ]]; then
+        printf '%s\n' "$missing" | sed 's/^/  zimaos.txt: /' | tee -a "$LOG"
+        die "baseline/zimaos.txt isn't whole (above): verify-disk couldn't hold the restore to it; nothing staged"
+    fi
+    efibootmgr -v >"$B/efibootmgr.txt" 2>&1
+    lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,MODEL,SERIAL >"$B/lsblk.txt" 2>&1
+    sfdisk -d "/dev/$disk" >"$B/sfdisk.txt" 2>&1
+    {
+        python3 -c 'import json, sys; o = json.load(open(sys.argv[1])).get("os") or {}; print("os-release ID=%s VERSION_ID=%s PRETTY_NAME=%s" % (o.get("id"), o.get("version_id"), o.get("pretty_name")))' "$RUN/layout.json"
+        sed -n 's/^LIVE rauc /rauc /p' <<<"$LIVE"
+    } >"$B/packages.txt"
+    echo "none: ZimaOS has no encrypted volumes" >"$B/unlock.txt"
+
+    step "the raw partitions, staged on the drive"
+    must mkdir -p "$TREE/$RAWPART"
+    # Not in $(...): rawpart_unstage needs what it sets.
+    rawpart_stage "$RUN/layout.json" "$RUN/rawpart-stage" >"$RUN/rawpart-stage.txt" || die "$(cat "$RUN/rawpart-stage.txt")"
+    say "$(cat "$RUN/rawpart-stage.txt")"
+
+    step "backing up"
+    (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$RUN/repo-password") || die "can't write the password"
+    zimaos_repo_url
+    rustic_in "$RUN"
+    BK_RUN=$RUN
+    must "${RUSTIC[@]}" init
+    must "${RUSTIC[@]}" backup --set-atime yes --as-path "$SNAP" "$TREE"
+    must "${RUSTIC[@]}" snapshots
+    rawpart_unstage
+    say "the staged raw partitions are in the backup at /$RAWPART; the stage is gone again"
+
+    step "checking the backup (reading all of its data)"
+    must "${RUSTIC[@]}" check --read-data
+    sha256sum "$RUN/layout.json" | cut -d' ' -f1 >"$RUN/PHASE1_OK"
+    sync
+
+    step "booting ZimaOS next"
+    entry=$(zimaos_entry "$disk") || die "the backup passed (PHASE1_OK), but BootNext isn't set: $entry"
+    must efibootmgr --bootnext "$entry"
+    say "PHASE 1 OK: $RUN"
+    echo "UNLOCK=none"
+    echo "RUN=$(basename "$RUN")"
+}
+
+# manifest_exact OLD NEW: NEW (bs1-manifest's, of the restored p8 before its
+# first boot) is OLD (the baseline's), row for row: a file's mode, owner,
+# size, mtime, content (or link target, device) and extended attributes; a
+# directory's all but its size.  Not compared: under var/lib/casaos_data's
+# .bko-holt (load's log, added or changed), var/lib/casaos_data's own mtime
+# (that log's directory changes it), and the scratch's var and var/lib
+# (mode and owner only).  Sockets aren't backed up.  The differences on
+# stdout; exit 1 if any.
+manifest_exact() {
+    python3 - "$1" "$2" <<'PY'
+import stat, sys
+ROOT = "var/lib/casaos_data"
+LOGDIR = ROOT + "/.bko-holt"
+SCRATCH = ("var", "var/lib")
+def rd(path):
+    rows = {}
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            rel, *rest = line.rstrip("\n").split("\t")
+            if len(rest) < 7 or stat.S_ISSOCK(int(rest[0], 8)):
+                continue
+            rows[rel] = rest
+    return rows
+old, new = rd(sys.argv[1]), rd(sys.argv[2])
+bad, log = [], 0
+for rel in sorted(set(old) | set(new)):
+    if rel == LOGDIR or rel.startswith(LOGDIR + "/"):
+        log += 1
+        continue
+    a, b = old.get(rel), new.get(rel)
+    if a is None or b is None:
+        bad.append("%s %s" % ("added" if a is None else "gone", rel))
+        continue
+    if stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8)):
+        cols = (0, 1, 2) if rel in SCRATCH else (0, 1, 2, 6) if rel == ROOT else (0, 1, 2, 4, 6)
+    else:
+        cols = range(7)
+    names = ("mode", "uid", "gid", "size", "mtime", "content", "xattrs")
+    diff = [names[i] for i in cols if a[i] != b[i]]
+    if diff:
+        bad.append("changed %s: %s" % (rel, ", ".join("%s %s -> %s" % (n, a[names.index(n)][:80], b[names.index(n)][:80]) for n in diff)))
+print("rows compared: %d; under .bko-holt (load's log), not compared: %d; differing: %d" % (len(old), log, len(bad)))
+for line in bad[:50]:
+    print("  " + line)
+if len(bad) > 50:
+    print("  ... %d more" % (len(bad) - 50))
+sys.exit(1 if bad else 0)
+PY
+}
+
+fails=0
+check() {
+    local what=$1
+    shift
+    if "$@"; then say "ok    $what"; else say "FAIL  $what"; fails=$((fails + 1)); fi
+}
+# same A B: A isn't empty, and B is A.
+same() { [[ -n $1 && $1 == "$2" ]]; }
+# host_is NAME: this host is SOURCE_HOST, and so is NAME (up to a dot).
+host_is() { [[ $(this_host) == "$SOURCE_HOST" && ${1%%.*} == "$SOURCE_HOST" ]]; }
+# no_first_boot_arg: the command line, read, hasn't it.
+no_first_boot_arg() {
+    local c
+    c=$(cat "$ZIMAOS_CMDLINE" 2>/dev/null) && [[ -n $c && $c != *systemd.condition-first-boot* ]]
+}
+# condition_false STATE: STATE, `systemctl show`'s LoadState, ConditionResult
+# and ConditionTimestampMonotonic of a unit, is of one that is loaded, its
+# condition evaluated this boot, and false.  ConditionResult alone is "no"
+# too for a unit that doesn't exist or was never started (the time is 0).
+condition_false() {
+    local s=$'\n'$1$'\n'
+    [[ $s == *$'\nLoadState=loaded\n'* && $s == *$'\nConditionResult=no\n'* && $s =~ $'\nConditionTimestampMonotonic='[1-9][0-9]*$'\n' ]]
+}
+# same_generations WANT: .etc-state's generations, listed, are WANT's lines
+# (none where there is no such directory).
+same_generations() {
+    local g=''
+    if [[ -d $ZIMAOS_GENERATIONS ]]; then
+        g=$(ls -1A "$ZIMAOS_GENERATIONS" 2>/dev/null) && g=$(LC_ALL=C sort <<<"$g") || return 1
+    fi
+    [[ $g == "$1" ]]
+}
+# new_failed: the failed units the live record (LIVE) hadn't, one a line;
+# false when that can't be told.
+new_failed() {
+    local was now
+    command -v systemctl >/dev/null || return 1
+    was=$(live_get_all failed) && was=$(LC_ALL=C sort <<<"$was") || return 1
+    now=$(failed_units) && now=$(LC_ALL=C sort <<<"$now") || return 1
+    LC_ALL=C comm -13 <(printf '%s\n' "$was") <(printf '%s\n' "$now")
+}
+# rauc_same: `rauc status` is the live record's (LIVE), line for line: the
+# compatible, the booted and the activated slot, and each slot's name, device,
+# type, state, bootname and boot status; only what rauc_plain takes away may
+# differ.  Else false, having said which lines (the first 10) or why it can't
+# be told.  Bash compares them: ZimaOS has no diff.
+rauc_same() {
+    local was now a b n=0
+    if ! was=$(live_get_all rauc) || ! was=$(rauc_plain <<<"$was"); then say "  can't read the live record's rauc status (sed)"; return 1; fi
+    [[ $was == *[![:space:]]* ]] || { say "  the live record has no rauc status (no LIVE rauc lines)"; return 1; }
+    now=$(rauc_status) || { say "  rauc status failed"; return 1; }
+    now=$(rauc_plain <<<"$now") || { say "  can't read rauc status (sed)"; return 1; }
+    [[ $now == *[![:space:]]* ]] || { say "  rauc status said nothing"; return 1; }
+    [[ $was != "$now" ]] || return 0
+    while [[ -n $was || -n $now ]] && ((n < 10)); do
+        a=${was%%$'\n'*} b=${now%%$'\n'*}
+        if [[ $a != "$b" ]]; then
+            say "  rauc status: \"$b\", the live record: \"$a\""
+            n=$((n + 1))
+        fi
+        if [[ $was == *$'\n'* ]]; then was=${was#*$'\n'}; else was=; fi
+        if [[ $now == *$'\n'* ]]; then now=${now#*$'\n'}; else now=; fi
+    done
+    return 1
+}
+
+# verify_disk_exit RC: verify-disk's EXIT trap: the tree away, and where it
+# stopped (a die, a signal) after choosing the attempt and before its
+# verdict, that attempt's RESULT: FAIL with the reason.  Globals: bash 3
+# has dropped the function's locals by the time the trap runs.
+VD_ATTEMPT='' VD_DONE=''
+verify_disk_exit() {
+    drop_tree
+    [[ -n $VD_ATTEMPT && -z $VD_DONE ]] || return 0
+    echo "FAIL: verify-disk stopped during \"$STEP\": ${DIE_WHY:-exit $1}" >"$VD_ATTEMPT/RESULT"
+}
+
+word_verify_disk() {
+    local name=${1:-} B ATTEMPT disk F n size sha got entry next r missing
+    [[ -n $name && $name != */* && $name != .* ]] || { echo "usage: bs1-zimaos verify-disk RUN" >&2; exit 2; }
+    RUN=$RUNS/$name B=$RUNS/$name/baseline
+    [[ -f $STICK_MARKER ]] || die "this isn't the BackOtter rescue stick (no $STICK_MARKER): verify-disk runs there, before the restored ZimaOS boots"
+    [[ -s $B/zimaos.txt && -s $B/manifest.tsv && -s $RUN/layout.json ]] || { echo "$RUN has no ZimaOS baseline (bs1-zimaos backup's zimaos.txt, manifest.tsv)" >&2; exit 2; }
+    # shellcheck disable=SC2012  # STAMPs: digits and dashes
+    ATTEMPT=$(ls -d "$RUN"/restores/*[0-9] 2>/dev/null | tail -n 1)
+    [[ -n $ATTEMPT && -f $ATTEMPT/RESTORED ]] || { echo "$RUN's newest restore (${ATTEMPT:-none}) didn't finish" >&2; exit 2; }
+    LOG=$ATTEMPT/verify-disk.log
+    : >"$LOG"
+    VD_ATTEMPT=$ATTEMPT
+    trap 'verify_disk_exit $?' EXIT
+    say "checking restore $(basename "$ATTEMPT") of $name, before its first boot"
+    disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
+    ! lsblk -lnpo MOUNTPOINT "/dev/$disk" | grep -q . || die "something on $disk is mounted"
+
+    step "the disk against the baseline"
+    F=$ATTEMPT/zimaos-disk.txt
+    echo "disk $disk" >"$F"
+    disk_facts "$disk" "$F" || die "can't read $disk"
+    while read -r _ n size sha; do
+        [[ $size =~ ^[0-9]+$ ]] || { echo "raw $n - -" >>"$F"; continue; }
+        got=$(head -c "$size" "$(part "$disk" "${n#p}")" | sha256sum | cut -d' ' -f1)
+        echo "raw $n $size $got" >>"$F"
+        [[ $got == "$sha" ]] || say "  $n: SHA-256 $got, the baseline's $sha"
+    done < <(grep '^raw ' "$B/zimaos.txt")
+    missing=$(zimaos_facts_missing "$F")
+    [[ -z $missing ]] || printf '%s\n' "$missing" | sed 's/^/  zimaos-disk.txt: /' | tee -a "$LOG"
+    check "the disk's record is whole: no fact missing or empty (zimaos-disk.txt)" test -z "$missing"
+    check "p1-p7 byte for byte: each one's SHA-256 over the dump's size is the baseline's (zimaos-disk.txt)" same_lines raw "$B/zimaos.txt" "$F"
+    check "the GPT's eight entries (type, PARTUUID, first and last sector, name) are the baseline's" same_lines gpt "$B/zimaos.txt" "$F"
+    check "the GPT's disk GUID is the baseline's" same_lines diskguid "$B/zimaos.txt" "$F"
+    check "p1's FAT serial and label are the baseline's" same_lines fat "$B/zimaos.txt" "$F"
+    check "p7's and p8's file systems (blkid's UUID, LABEL, TYPE) are the baseline's" same_lines fs "$B/zimaos.txt" "$F"
+    check "p8's ext4 features are the baseline's" same_lines ext4 "$B/zimaos.txt" "$F"
+    check "grubenv's keys (ORDER, A/B_OK, A/B_TRY, MACHINE_ID) are the baseline's" same_lines grubenv "$B/zimaos.txt" "$F"
+
+    step "p8's files against the baseline's manifest"
+    zimaos_tree "$disk"
+    must python3 "$HERE/bs1-manifest" "$TREE" "$ATTEMPT/manifest-disk.tsv"
+    manifest_exact "$B/manifest.tsv" "$ATTEMPT/manifest-disk.tsv" >"$ATTEMPT/manifest-compare.txt"
+    r=$?
+    cat "$ATTEMPT/manifest-compare.txt" >>"$LOG"
+    head -n 12 "$ATTEMPT/manifest-compare.txt"
+    check "p8's files are the baseline's exactly, only .bko-holt/ (load's log) added (manifest-compare.txt)" test "$r" = 0
+    drop_tree
+
+    step "the next boot"
+    entry=$(zimaos_entry "$disk") || { say "$entry"; entry=; }
+    next=$(boot_next)
+    check "BootNext (${next:-none}) is ZimaOS's entry for p1 (${entry:-none}), which load made" same "$entry" "$next"
+    run efibootmgr -v
+
+    printf '\n' | tee -a "$LOG"
+    echo "ATTEMPT=$(basename "$ATTEMPT")"
+    VD_DONE=1
+    if [[ $fails -eq 0 ]]; then
+        echo "ENTRY=$entry"
+        say "VERIFY-DISK: PASS"
+        return 0
+    fi
+    echo "FAIL: verify-disk, $fails checks" >"$ATTEMPT/RESULT"
+    say "VERIFY-DISK: FAIL: $fails checks"
+    return 1
+}
+
+word_boot_check() {
+    local in=${1:-$HERE/in} B L entry env w now want
+    B=$in/zimaos.txt L=$in/live.txt
+    for w in "$B" "$L" "$in/entry"; do [[ -s $w ]] || { echo "no $w (backshot1 boot-check sends the run's, as verify-disk kept them)" >&2; exit 2; }; done
+    LIVE=$(grep '^LIVE ' "$L")
+    entry=$(head -n 1 "$in/entry")
+    step "this boot against the baseline"
+    w=$(system_settled) || true
+    say "the boot: $w"
+    check "slot A booted (rauc.slot=A, root=PARTUUID=$ZIMAOS_SYSTEM0)" slot_a_booted
+    check "no first boot: no systemd.condition-first-boot on the command line (grubenv's MACHINE_ID kept)" no_first_boot_arg
+    w=$(systemctl show -p LoadState -p ConditionResult -p ConditionTimestampMonotonic casaos-first-boot.service 2>/dev/null) || w="systemctl show failed"
+    w=${w:-systemctl show said nothing}
+    check "no first boot: casaos-first-boot.service's condition was evaluated, and false (${w//$'\n'/, })" condition_false "$w"
+    want=$(sed -n 's/^helper //p' "$B")
+    now=$(helper_count "$ZIMAOS_HELPER_LOG")
+    check "the first-boot hostname helper didn't run again (${now:-?} runs in its log, the baseline's ${want:-?})" test "$now" = "${want:--}"
+    want=$(sed -n 's/^hostname //p' "$B")
+    check "the host name is $SOURCE_HOST, upper_etc's in the baseline (${want:-none})" host_is "$want"
+    check "sshd is enabled and active" test "$(systemctl is-enabled sshd 2>/dev/null) $(systemctl is-active sshd 2>/dev/null)" = "enabled active"
+    env=$(grubenv_keys "$ZIMAOS_GRUBENV")
+    want=$(sed -n 's/^grubenv MACHINE_ID=//p' "$B")
+    check "grubenv's MACHINE_ID is the baseline's (${want:-none})" same "$want" "$(env_of MACHINE_ID "$env")"
+    say "waiting for this boot's mark-good (A_OK=1, A_TRY=0; up to $ZIMAOS_WAIT s)"
+    w=$(mark_good_wait "$ZIMAOS_GRUBENV" A) || say "$w"
+    check "slot A was marked good (A_OK=1, A_TRY=0)" test -z "$w"
+    env=$(grubenv_keys "$ZIMAOS_GRUBENV")
+    want=$(sed -n 's/^grubenv B_OK=//p' "$B")
+    check "B_OK is the baseline's (${want:-none})" same "$want" "$(env_of B_OK "$env")"
+    w=$(boot_current)
+    check "the firmware booted $entry, load's ZimaOS entry (BootCurrent ${w:-unread})" same "$(tr 'a-f' 'A-F' <<<"$entry")" "$(tr 'a-f' 'A-F' <<<"$w")"
+    want=$(sed -n 's/^generation //p' "$B")
+    check "no /etc rebuild: .etc-state's generations are the baseline's ($(grep -c . <<<"$want"))" same_generations "$want"
+    w=$(new_failed) || w=${w:-"not known: systemctl, awk, sort or comm failed"}
+    check "no failed unit the live record hadn't${w:+ (now failed: $(paste -sd ' ' - <<<"$w"))}" test -z "$w"
+    check "rauc's slots are as in the live record (rauc status)" rauc_same
+    check "ZimaOS hasn't the drive ($BACKUP_LABEL), and nothing has had it mounted" drive_guard
+    printf '\n' | tee -a "$LOG"
+    if [[ $fails -eq 0 ]]; then say "BOOT: PASS"; return 0; fi
+    say "BOOT: FAIL: $fails checks"
+    return 1
+}
+
+case ${1:-} in
+drive-guard) [[ $# -eq 1 ]] || { echo "usage: bs1-zimaos drive-guard" >&2; exit 2; }; word_drive_guard ;;
+live) [[ $# -eq 1 ]] || { echo "usage: bs1-zimaos live" >&2; exit 2; }; word_live ;;
+backup) word_backup "${@:2}" ;;
+verify-disk) word_verify_disk "${@:2}" ;;
+boot-check) word_boot_check "${@:2}" ;;
+*) sed -n '2,30p' "$0" >&2; exit 2 ;;
+esac

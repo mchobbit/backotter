@@ -1,7 +1,10 @@
 # Backing up to the stick itself (`bko-stick-backup`)
 
 Status: approved 2026-12-05 and built (v1, plain partitions); "Leaving a
-folder out" added by the user the same day.  Scope chosen by the user:
+folder out" added by the user the same day.  Stacked disks (LUKS, LVM, md,
+btrfs, ZFS) added by stick-stacks.md and run on the farm 2026-12-10 to
+2026-12-15: see "Stacked disks" below; step 2's "Plain ... only" is v1's
+plain path, which such disks no longer take.  Scope chosen by the user:
 plain partitions first ("Plain only, first").  The other three choices were
 left open; this takes the recommendations (password typed at the
 stick, a script before any bko-rescue screen, a restore to prove the backup).
@@ -91,8 +94,9 @@ machine leaves the stick and the disks byte-for-byte as they were.
    it can't be named exactly, stop.
 2. **Find the source**, as `bko-realworld-1a` does: internal disks are
    those that aren't the stick and aren't on USB or SD; other USB drives
-   are listed and left alone.  Plain ext2/3/4, XFS, vfat and swap only;
-   LUKS, LVM, md, btrfs, ZFS or anything else stops it, naming the
+   are listed and left alone.  Plain ext2/3/4, XFS, vfat and swap take
+   this path; LUKS, LVM, md, btrfs and ZFS go through `bko-holt source
+   open` ("Stacked disks" below), and anything else stops it, naming the
    partition.  Exactly one installed system.  An ext3/4 journal that needs
    replaying stops it ("boot it and shut it down properly first"); every
    ext3/4 is checked (`dumpe2fs -h`, `needs_recovery`) just before it is
@@ -282,7 +286,12 @@ rocky10-lvm, 2026-12-09, where D8 caught it); a system's own file of that name
 and the restore gives back the run's instead.  Otherwise (no raw volumes,
 or a `/.bko-holt` that isn't a directory, under which `--add-file` can't
 put files) it is left out whole, with a note in the log, as load leaves it
-out.  Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
+out.  Load's globs (approved 2026-12-10 by the user): always
+`!/.bko-holt/source-open.json` (built 2026-12-10, ad7a9fb7: the stacked
+run's document no longer comes back), and `!/.bko-holt/**` beside
+`!/.bko-holt` when the layout has no raw volumes, so nothing under it
+comes back either (built 2026-12-14; holt-json.md, "bko-holt-luks-headers").
+Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
 test_stick_backup_store.py `BkoHoltDir`, `test_raw_of_*`).  A stick
 backup takes no raw volume's image itself, so a layout with raw volumes
 (Qubes, an LV holding a partition table) doesn't restore from it yet.
@@ -334,6 +343,24 @@ Built 2026-12-09:
   on a system that isn't Linux (a note); without `--repo` the plan's note
   gives the command to run by hand.  A `snapshot_root` this bko-holt can't
   read (another schema, a bad value) refuses the plan.
+- **Review answers** (approved 2026-12-10 by the user; both built
+  2026-12-14):
+  - *btrfs compression on `/`.*  The source's `btrfs.compression` is put
+    back with the other xattrs (step 3), but setting the inode flags last
+    (step 7) can change it again: on btrfs the compression flags and the
+    property are one setting.  So step 7 becomes three: the inode flags
+    without the restricting bits (immutable, append-only), then
+    `btrfs.compression` set again to the source's value, then immutable
+    and append-only last through `FS_IOC_FSSETXATTR`, which keeps the
+    other flags and the property (`FS_IOC_SETFLAGS` where the file
+    system refuses it as unsupported).  Built 2026-12-14 (rootmeta.rs
+    `apply`, steps 7a-7c; the property set again only where step 3 set
+    it and 7a ran; tests pin the order of the calls).
+  - *A snapshot named `ID:/`* counts as a whole-snapshot ID: its root has
+    no node either, so root-meta runs for it as for a bare ID.  Built
+    2026-12-14 (rootmeta.rs `whole_snapshot`, used by `root_meta_cmds`
+    and `root_meta_by_hand_note`); `ID:PATH` with any other path keeps
+    the note.
 - **Check.**  bko-stick-restore, right after `--through restore`, runs
   `bko-store root-compare LAYOUT TARGET` beside D8's compare: mode, owner,
   mtime, xattrs, flags and project ID against `snapshot_root` (not the
@@ -362,7 +389,8 @@ Built 2026-12-09:
   SELinux label, flags, project ID).  Q40 still failed, not on the root:
   D8 found `/.bko-holt` and `/.bko-holt/source-open.json` restored (load
   leaves out `/.bko-holt` by its own path only, so a stacked run's
-  source-open.json comes back: a load change, waiting for the user), so
+  source-open.json comes back: a load change, approved 2026-12-10 by the
+  user and built 2026-12-10, ad7a9fb7, B6 above), so
   boot B's own record of `/` didn't run.  On the way it found two bugs,
   fixed: stacked_disks' `lsblk -lnro` (util-linux 2.41 refuses it, so every
   stacked disk was refused, 5ae226f1) and the read-back's `--password-file`
@@ -499,7 +527,8 @@ updated; in short:
 
 ## Stacked disks (2026-12-09, stick-stacks.md S4)
 
-Built on the Mac, unit-tested there; nothing has run on the farm yet.
+Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
+2026-12-15 (stick-stacks.md, "Finish (20261214og1)", has the results).
 
 - **Which path.** Disks holding LUKS, LVM, md RAID, btrfs or ZFS
   (`stacked_disks`, from lsblk's FSTYPEs) go through `bko-holt source
@@ -550,6 +579,33 @@ Built on the Mac, unit-tested there; nothing has run on the farm yet.
   close that fails says so and asks for a reboot of the stick.
 - The machine's folder: by install-id as before, else `root-UUID` of the
   root filesystem (a ZFS root: its dataset's GUID).
+- **md arrays (E1, 2026-12-10).** Each array `source open` assembles is
+  built from throwaway dm snapshots of its members, so md's bitmap writes
+  go to a COW file in RAM and the members are never written.
+- **ESP copies (E2, 2026-12-10).** ESPs the installed system doesn't mount
+  (a RAID's copies on the other disks) are mounted read-only on the stick
+  and backed up as `/run/bko-esp/<PARTUUID>`, merged into the snapshot.
+
+## deepin 25 (2026-12-14)
+
+deepin 25's root partition has no os-release: `/usr` and `/etc` are layers
+on it and on a second filesystem, `/persistent` (deepin.md).  Since
+`85841928`, `find_roots` tells such a root by its fstab, its deployments and
+`/persistent` (`DEEPIN_ROOTS`), and `bko-stick-backup` opens it with
+`bko-holt source open` even on plain partitions; the hostname, os-release and
+install-id are read through the layers.  `bko-stick-restore` names the deepin
+on a disk it is about to erase the same way, without `source open`: it mounts
+`/persistent`'s filesystem, looked for on that disk only, read-only and
+through a read-only loop device, and works the default deployment's layers
+out itself (`deepin_view`).  Anything missing or damaged there gives "deepin
+(version unreadable)", never a failed restore; an encrypted deepin shows as
+any locked LUKS partition does.  `bko-realworld-1a` still doesn't take a
+deepin, which would need `source open` and its close around the test's own
+mounts and wipe; it now says so instead of "no installed system".  The loop
+device is there because ext4's orphan cleanup writes to an uncleanly stopped
+filesystem even under `ro,noload` (seen 2026-12-14 on a test image); the first
+look at each partition, the same for every system, still mounts it that way.
+No stick has been booted with any of this.
 
 ## Tests
 

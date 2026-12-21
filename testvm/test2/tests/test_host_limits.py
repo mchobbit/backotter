@@ -122,7 +122,8 @@ class Limits(AltTable):
         with scratch off the RAM disk the holt jobs at once went from 3 to 4 on the big hosts and
         from 1 to 2 on the M900s; choubox keeps its 1, and bigfoot (not one of the test hosts)
         stays as it was: scratch_mode ram, 1 holt job, in its row.  Clementi (2026-12-04), an M900
-        like czerny, takes the small class's limits, none of its own.
+        like czerny, takes the small class's limits, none of its own.  choubox's row is a
+        reserved one since 2026-12-13 (out of the farm), its limits kept.
         Slots (the user's choice, 2026-11-23 evening): a big host has 2 RAM slots and 4 SSD
         slots (holt_jobs 4), a small one 1 and 2 (holt_jobs 2; the SSD slots equal holt_jobs since later that evening); choubox's holt_jobs 1 is one
         job, a RAM job or an SSD job (its class's slot of each); bigfoot's mode ram counts none.
@@ -146,7 +147,7 @@ class Limits(AltTable):
         self.assertEqual(H.LIMITS, DEFAULTS)
         self.assertEqual([h for h in H.names(all_=True, table=t) if H.limit(h, "scratch_mode", table=t) == "overflow"],
                          ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi"],
-                         "the seven test hosts' rows (clementi since 2026-12-04)")
+                         "every amd64 row, choubox's reserved one too")
         self.assertTrue(H.find("copland", table=t), "copland: back since 2026-12-02")
         self.assertEqual({h: H.limit(h, "holt_jobs", table=t) for h in H.names(all_=True, table=t)},
                          {"chopin": 4, "cinqcent": 4, "copland": 2, "cage": 2, "czerny": 2, "choubox": 1, "clementi": 2,
@@ -250,7 +251,10 @@ class Limits(AltTable):
 @unittest.skipUnless(BASH, "no bash")
 class CmpRunBase(AltTable):
     """ceiling()'s and budget()'s BASE_GIB: the environment's, else the host's base_gib, else 6.
-    (No /proc/meminfo here: ceiling()'s MEM is negative, but it moves with BASE_GIB all the same.)"""
+    The host's memory is pinned (test_runner_hosts.py's way): a MemTotal (CMP_MEMINFO), and an
+    ARC room so large the ARC counts as its c_max (a tunable), not its size, which moves between
+    two reads on a ZFS host (35.1 against 35.2 on Bigfoot).  ceiling()'s MEM may come out
+    negative; it moves with BASE_GIB all the same."""
 
     def setUp(self):
         super().setUp()
@@ -264,8 +268,12 @@ class CmpRunBase(AltTable):
             os.chmod(os.path.join(self.bin, name), 0o755)
         os.makedirs(os.path.join(self.t, "backotter-work"))
         os.makedirs(os.path.join(self.t, "ledger"))
+        meminfo = os.path.join(self.t, "meminfo")
+        with open(meminfo, "w") as f:
+            f.write("MemTotal: 28476964 kB\nMemAvailable: 26214400 kB\n")
         self.env = dict(os.environ, HOME=self.t, PATH=self.bin + os.pathsep + os.environ["PATH"],
-                        CMP_LEDGER_DIR=os.path.join(self.t, "ledger"))
+                        CMP_LEDGER_DIR=os.path.join(self.t, "ledger"), CMP_MEMINFO=meminfo,
+                        ARC_ROOM_GIB="1000000")
         self.env.pop("BASE_GIB", None)
         self.env.pop("BKO_HOSTS_PY", None)
 

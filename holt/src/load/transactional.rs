@@ -19,7 +19,7 @@
 //! `SELinux` label; and ends as every Linux boot stage does, the read-only
 //! flags last.
 
-use super::commands::{Builder, Cmd, atimes_cmd, btrfs_top, log_copy};
+use super::commands::{Builder, Cmd, btrfs_top, log_copy};
 use super::layout::all_devices;
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
@@ -767,7 +767,7 @@ impl Builder<'_> {
             "refuses to start unless {t}/etc/fstab is the restored system's (its / matches the layout's)"
         ))];
         out.extend(self.restored_key_files(&t));
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         out.push(Cmd::note("transactional-update: no initramfs, grub2-mkconfig, grub2-install, shim-install, sdbootutil or relabel of the root, and no chroot"));
         let fs = self
             .layout
@@ -1061,6 +1061,7 @@ mod tests {
         ] {
             assert!(!run.contains(no), "{no}: {bt}");
         }
+        crate::load::commands::assert_atimes_by_bash(&bt);
         let t = top();
         let listed = pos(&bt, "atimes.before");
         let mount = pos(
@@ -1089,7 +1090,7 @@ mod tests {
             &bt,
             "security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt /mnt/bko-target\n",
         );
-        let back = pos(&bt, "atimes.after");
+        let back = pos(&bt, "atimes-back");
         let ro = pos(
             &bt,
             &format!("btrfs property set -ts {t}/@/.snapshots/2/snapshot ro true\n"),
@@ -1337,7 +1338,7 @@ mod tests {
         // Read-only on both slots, last, in boot.
         let bt = text(b.stage(Stage::Boot));
         let r1 = pos(&bt, &format!("{t}/@/.snapshots/1/snapshot ro true"));
-        assert!(pos(&bt, "atimes.after") < r1, "{bt}");
+        assert!(pos(&bt, "atimes-back") < r1, "{bt}");
     }
 
     /// A pending update: slot 3 the default, 2 booted.  / is still 2 (what
@@ -2518,5 +2519,52 @@ mod tests {
                 "a-3+0-3.conf"
             ]
         );
+    }
+
+    /// MicroOS with slot 1 and its nested /etc as the source had them
+    /// read-only or not.
+    fn microos_ro(slot: bool, etc: bool) -> Value {
+        let mut v = microos();
+        for (path, ro) in [
+            ("@/.snapshots/1/snapshot", slot),
+            ("@/.snapshots/1/snapshot/etc", etc),
+        ] {
+            let i = v
+                .at(&["storage", "btrfs", "0", "subvolumes"])
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .position(|s| {
+                    s.get("path").and_then(Value::as_str) == Some(&format!("<FS_TREE>/{path}"))
+                })
+                .unwrap()
+                .to_string();
+            set_at(
+                &mut v,
+                &["storage", "btrfs", "0", "subvolumes", &i, "readonly"],
+                Value::Bool(ro),
+            );
+        }
+        v
+    }
+
+    /// A read-only subvolume nested in a shared snapshot is read-only again,
+    /// whether or not its slot is; and in a writable slot the atimes list
+    /// leaves it out.
+    #[test]
+    fn mutation_a_read_only_child_is_read_only_again() {
+        let t = top();
+        let set = format!("btrfs property set -ts {t}/@/.snapshots/1/snapshot/etc ro true\n");
+        for slot in [true, false] {
+            let b = plan(&microos_ro(slot, true), &["--repo", "/srv/repo"]);
+            let r = text(b.stage(Stage::Restore));
+            assert!(r.contains(&set), "slot read-only {slot}: {r}");
+            if !slot {
+                assert!(
+                    r.contains("-o -path /mnt/bko-target/.snapshots/1/snapshot/etc "),
+                    "{r}"
+                );
+            }
+        }
     }
 }

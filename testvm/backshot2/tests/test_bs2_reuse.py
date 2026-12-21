@@ -7,6 +7,7 @@ here boots anything:
     python3 -m unittest discover -s testvm/backshot2/tests
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,9 +23,15 @@ TESTVM = os.path.dirname(BS2)
 HOST = os.path.join(BS2, "bs2-host")
 sys.path.insert(0, BS2)
 sys.path.insert(0, HERE)
+sys.path.append(os.path.join(TESTVM, "test2", "tests"))
 
 from bs2lib import case as C, dumpx, reuse as RU  # noqa: E402
 from test_bs2_hosts import B  # noqa: E402  (bs2, loaded by path)
+import shtools  # noqa: E402
+
+# ht1-bs2.sh runs on the Linux hosts with GNU's rm --one-file-system (BSD's has none).
+# On a Mac, Homebrew's grm first.
+shtools.gnu_first("rm")
 
 ALPINE = dumpx.load(os.path.join(BS2, "..", "..", "holt", "tests", "corpus", "alpine324", "src.json"))
 
@@ -291,6 +298,50 @@ class TestHt1Bs2(unittest.TestCase):
             r = subprocess.run(["bash", "-n", f], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
+    def keep_room(self, free_kib, code="1", **env):
+        """bs2_keep_room on an R of a 4 MiB disk image and a log, K's file system FREE_KIB free (df stood in)."""
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        R, K = f"{t}/ram/R", f"{t}/scratch/run/case"
+        os.makedirs(f"{R}/logs")
+        os.makedirs(f"{t}/scratch/run")
+        with open(f"{R}/dst-0.qcow2", "wb") as f:
+            f.write(os.urandom(4 << 20))
+        with open(f"{R}/logs/run.log", "w") as f:
+            f.write("log\n")
+        os.makedirs(f"{t}/shim")
+        with open(f"{t}/shim/df", "w") as f:
+            f.write(f'#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "/dev/x 100 0 {free_kib} 1% $2" \n')
+        os.chmod(f"{t}/shim/df", 0o755)
+        r = bash(f'R={R}; K={K}; HT_BULK=(share "dst-*.qcow2" rescuer.qcow2); PHASES=(source backup rebuild verify); '
+                 f'code={code}; over=; bs2_keep_room; ls $R',
+                 PATH=f"{t}/shim:{os.environ['PATH']}", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r, R
+
+    def test_keep_room_short(self):
+        # bs2a-20261216-0758 (cinqcent): a failed tier 2 case's 22.7 GiB move filled /bkoscratch.
+        r, R = self.keep_room(10 << 20)   # 10 GiB free: R's 4 MiB would leave under 10
+        self.assertNotIn("dst-0.qcow2", r.stdout.split())
+        self.assertIn("logs", r.stdout.split())
+        self.assertIn("its bulk deleted before the move (dst-0.qcow2)", r.stderr)
+        with open(f"{R}/logs/kept-room.txt") as f:
+            self.assertIn("under BS2_KEEP_FREE_GIB 10", f.read())
+
+    def test_keep_room_enough(self):
+        r, R = self.keep_room(11 << 20)
+        self.assertIn("dst-0.qcow2", r.stdout.split())
+        self.assertEqual(r.stderr, "")
+        self.assertFalse(os.path.exists(f"{R}/logs/kept-room.txt"))
+        r, _ = self.keep_room(11 << 20, BS2_KEEP_FREE_GIB="12")
+        self.assertNotIn("dst-0.qcow2", r.stdout.split())
+
+    def test_keep_room_not_for_a_pass(self):
+        # A pass keeps its records only anyway (ht_end deletes HT_BULK itself).
+        r, _ = self.keep_room(1, code="0")
+        self.assertIn("dst-0.qcow2", r.stdout.split())
+        self.assertEqual(r.stderr, "")
+
     def test_extra_args_are_the_same_at_the_save_and_every_resume(self):
         r = bash('rfw=(--uefi --no-secure-boot --uefi-vars /r/vars.fd); bs2_rs_extra SHARE QMP; echo ==; '
                  'rfw=(); bs2_rs_extra /s/share /run/bs2/q.sock')
@@ -528,6 +579,57 @@ class TestReuseGlue(PrepFixture):
         r, R = self.run_hooks("bs2_source_reuse || echo BOOT")
         self.assertEqual(r.stdout.splitlines()[-1], "BOOT")
         self.assertIn("a boot of its own, not the prepared one (the preparation has no dumps/src.json)", r.stdout)
+
+
+class TestLuksHeaders(TestReuseGlue):
+    """The LUKS2 headers a preparation's dump kept (deepin25's: dump --keep-luks-header):
+    kept in PREP/luks-headers (bs2-host prepare_with_ht1), checked against the dump
+    (reuse.luks_headers_missing, so an older preparation is made anew), and put beside
+    the case's layout by bs2_source_reuse, where load looks for them.  bs2a-20261216-0535:
+    the preparation dropped them with its share, and its tier 1 and tier 2 cases' load
+    refused ("the LUKS2 header the dump kept: /mnt/share/luks2-header-...: No such file")."""
+
+    HEAD = b"LUKS\xba\xbe header"
+
+    def keep(self, name="luks2-header-u1.img", body=None, sha=None):
+        with open(f"{self.k}/dumps/src.json", "w") as f:
+            json.dump({"storage": {"luks_headers": [{"device": "nvme0n1p3", "file": name, "sha256": sha or
+                                                     hashlib.sha256(self.HEAD).hexdigest()}]}}, f)
+        if body is not None:
+            os.makedirs(f"{self.k}/luks-headers", exist_ok=True)
+            with open(f"{self.k}/luks-headers/{name}", "wb") as f:
+                f.write(body)
+
+    def test_beside_the_layout(self):
+        self.keep(body=self.HEAD)
+        self.assertEqual(RU.luks_headers_missing(self.k), [])
+        os.makedirs(f"{self.t}/R/share", exist_ok=True)
+        open(f"{self.t}/R/share/luks2-header-old.img", "w").close()
+        r, R = self.run_hooks("bs2_source_reuse && echo REUSED")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("REUSED", r.stdout.splitlines())
+        self.assertIn("PASS the source's kept LUKS2 headers copied beside the layout, from its preparation: "
+                      "luks2-header-u1.img", r.stdout)
+        self.assertEqual(sorted(x for x in os.listdir(f"{R}/share") if x.startswith("luks2-header-")), ["luks2-header-u1.img"])
+        with open(f"{R}/share/luks2-header-u1.img", "rb") as f:
+            self.assertEqual(f.read(), self.HEAD)
+
+    def test_none_kept_none_copied(self):
+        r, R = self.run_hooks("bs2_source_reuse && echo REUSED")
+        self.assertIn("REUSED", r.stdout.splitlines())
+        self.assertNotIn("LUKS2", r.stdout)
+
+    def test_a_preparation_without_them_is_stale(self):
+        self.keep()
+        self.assertEqual(RU.luks_headers_missing(self.k),
+                         ["the preparation has no luks-headers/luks2-header-u1.img (the LUKS2 header its dump kept)"])
+        r, R = self.run_hooks("bs2_source_reuse || echo BOOT")
+        self.assertEqual(r.stdout.splitlines()[-1], "BOOT")
+        self.assertIn("the preparation has no luks-headers/luks2-header-u1.img", r.stdout)
+        self.keep(body=b"another")
+        self.assertIn("isn't the LUKS2 header its dump kept", RU.luks_headers_missing(self.k)[0])
+        self.keep(name="../x.img")
+        self.assertIn("no file name", RU.luks_headers_missing(self.k)[0])
 
 
 class TestReuseGlueOldPrep(TestReuseGlue):

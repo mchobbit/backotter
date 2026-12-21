@@ -101,14 +101,15 @@ class Functions(unittest.TestCase):
         # net-tools' arp, in /usr/sbin, comes after anything already on PATH.
         self.assertEqual(path, self.path + ":/usr/sbin:/sbin")
 
-    def table(self, arp=None, neigh=None):
+    def table(self, arp=None, neigh=None, uname=""):
         if arp is not None:
             (self.t / "arp.out").write_text(arp)
             exe(self.t / "bin/arp", '#!/bin/sh\n[ "$*" = -an ] || exit 2\ncat "$T/arp.out"\n')
         if neigh is not None:
             (self.t / "neigh.out").write_text(neigh)
             exe(self.t / "bin/ip", '#!/bin/sh\n[ "$*" = "-4 neigh show" ] || exit 2\ncat "$T/neigh.out"\n')
-        return self.run_fn(function("neigh_table") + "neigh_table", T=str(self.t)).splitlines()
+        return self.run_fn(function("arp_an") + function("neigh_table") + "neigh_table", T=str(self.t),
+                           FAKE_UNAME=uname, TMPDIR=str(self.t)).splitlines()
 
     def test_macos_arp_gets_its_zeros_back(self):
         self.assertEqual(self.table(arp=MAC_ARP), TABLE + ["192.0.2.255 ff:ff:ff:ff:ff:ff"])
@@ -121,6 +122,41 @@ class Functions(unittest.TestCase):
 
     def test_arp_first_where_there_are_both(self):
         self.assertEqual(self.table(arp=LINUX_ARP, neigh="192.0.2.9 dev enp1s0 lladdr 00:e0:4c:68:23:c3 STALE\n"), TABLE)
+
+    def launchd(self, arp):
+        """launchctl: bootstrap writes arp.out in the job's directory (its last
+        argument) from $T/launchd.out, and logs what it was asked."""
+        (self.t / "launchd.out").write_text(arp)
+        exe(self.t / "bin/launchctl", r"""#!/bin/sh
+echo "$1 $2" >>"$T/launchctl"
+case $1 in bootstrap)
+    d=$(sed -n 's|.*<string>\(/[^<]*\)</string></array>.*|\1|p' "$3")
+    [ -s "$T/launchd.out" ] || exit 5
+    cp "$T/launchd.out" "$d/arp.out" ;;
+esac
+""")
+
+    def test_macos_hidden_cache_read_by_launchd(self):
+        # Homebrew bash under macOS's Local Network privacy: arp -an prints nothing.
+        self.launchd(MAC_ARP)
+        self.assertEqual(self.table(arp="", uname="Darwin"), TABLE + ["192.0.2.255 ff:ff:ff:ff:ff:ff"])
+        calls = (self.t / "launchctl").read_text().splitlines()
+        self.assertEqual([c.split()[0] for c in calls], ["bootstrap", "bootout"])
+        self.assertEqual(list(self.t.glob("bko-arp.*")), [])
+
+    def test_macos_launchd_only_when_the_cache_is_hidden(self):
+        self.launchd("")
+        self.assertEqual(self.table(arp=MAC_ARP, uname="Darwin"), TABLE + ["192.0.2.255 ff:ff:ff:ff:ff:ff"])
+        self.assertFalse((self.t / "launchctl").exists())
+
+    def test_macos_launchd_fails_too(self):
+        self.launchd("")
+        self.assertEqual(self.table(arp="", uname="Darwin"), [])
+
+    def test_linux_empty_cache_no_launchd(self):
+        self.launchd(MAC_ARP)
+        self.assertEqual(self.table(arp="", uname="Linux"), [])
+        self.assertFalse((self.t / "launchctl").exists())
 
     def test_upper_case(self):
         self.assertEqual(self.table(arp="? (192.0.2.54) at 1C:83:41:E8:F7:38 on en0 ifscope permanent [ethernet]\n"),
@@ -140,7 +176,7 @@ class FindRescue(unittest.TestCase):
             (self.t / "keys" / f).write_text(f + "\n")
         (self.t / "state").mkdir()
         self.conf = self.t / "c.conf"
-        self.conf.write_text("SOURCE_HOST=thinkpad\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\n")
+        self.conf.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\n")
         exe(self.t / "bin/uname", '#!/bin/sh\necho "$FAKE_UNAME"\n')
         # ping: logs its arguments for the sweep's first address.
         exe(self.t / "bin/ping", '#!/bin/sh\nfor a; do l=$a; done\ncase $l in *.1) echo "$*" >>"$T/ping" ;; esac\nexit 1\n')

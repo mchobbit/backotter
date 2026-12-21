@@ -46,9 +46,51 @@ pub fn version_name(v: u16) -> String {
     format!("{}.{}", v >> 10, v & 0x3ff)
 }
 
+/// bcache's superblock (`struct cache_sb_disk`, linux/bcache.h, at sector
+/// 8): `BCACHE_MAGIC` at byte 24, and at byte 8 `offset`, the sector it was
+/// written at, which is 8.  bcachefs's first versions kept that magic, but
+/// their byte 8 is in the 16-byte checksum (`struct bch_sb`'s `csum`), whose
+/// upper half is 0 for crc32c and crc64; bcachefs keeps its own `offset` at
+/// byte 104.
+fn is_bcache(b: &[u8]) -> bool {
+    sub(b, 24, 16) == MAGICS[0] && le64(b, 8) == 8
+}
+
+/// bcache, the block-layer cache (not bcachefs): a backing device (the
+/// data, `bcache0` on top) or a cache device (an SSD caching backing
+/// devices), as blkid calls it (TYPE bcache, USAGE other).  load can't make
+/// it (audit r2stacks-4): the dump warns, and load refuses the layout.
+pub fn bcache(src: &dyn ByteSource) -> Option<Content> {
+    let b = src.read_exact_at(4096, 512)?;
+    if !is_bcache(&b) {
+        return None;
+    }
+    // BCACHE_SB_VERSION_*: CDEV 0, BDEV 1, CDEV_WITH_UUID 3,
+    // BDEV_WITH_OFFSET 4, CDEV_WITH_FEATURES 5, BDEV_WITH_FEATURES 6.
+    let version = le64(&b, 16);
+    let role = match version {
+        1 | 4 | 6 => "backing",
+        0 | 3 | 5 => "cache",
+        _ => "unknown",
+    };
+    let d = Obj::new()
+        .set("sb_version", version)
+        .set("role", role)
+        .set("set_uuid", uuid(sub(&b, 56, 16)));
+    Some(Content {
+        kind: "bcache".into(),
+        usage: "other",
+        uuid: Some(uuid(sub(&b, 40, 16))),
+        label: label(sub(&b, 72, 32)),
+        version: Some(version.to_string()),
+        details: d,
+        extra: None,
+    })
+}
+
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let b = src.read_exact_at(4096, 512)?;
-    if !MAGICS.iter().any(|m| sub(&b, 24, 16) == m) {
+    if !MAGICS.iter().any(|m| sub(&b, 24, 16) == m) || is_bcache(&b) {
         return None;
     }
     let f0 = le64(&b, 144);
@@ -104,6 +146,21 @@ pub mod sample {
         s[152..160].copy_from_slice(&f1.to_le_bytes());
         img
     }
+
+    /// A bcache superblock (`struct cache_sb_disk`) at 4 KiB in a 64 KiB
+    /// image: VERSION 1 a backing device's, 3 a cache device's.  No
+    /// checksum: the probe doesn't read it.
+    pub fn bcache(version: u64) -> Vec<u8> {
+        let mut img = vec![0u8; 65536];
+        let s = &mut img[4096..4608];
+        s[8..16].copy_from_slice(&8u64.to_le_bytes());
+        s[16..24].copy_from_slice(&version.to_le_bytes());
+        s[24..40].copy_from_slice(&super::MAGICS[0]);
+        s[40..56].fill(0xb1);
+        s[56..72].fill(0x5e);
+        s[192..194].copy_from_slice(&8u16.to_le_bytes());
+        img
+    }
 }
 
 #[cfg(test)]
@@ -142,5 +199,40 @@ mod tests {
                 .is_none()
         );
         assert!(probe(&MemSource(vec![0u8; 65536])).is_none());
+    }
+
+    /// r2stacks-4: a bcache superblock is bcache's, not bcachefs's; a
+    /// bcachefs with bcache's magic (its first versions), whose byte 8 is
+    /// in its checksum, is still bcachefs.
+    #[test]
+    fn bcache_is_not_bcachefs() {
+        for (version, role) in [(1, "backing"), (3, "cache"), (4, "backing"), (5, "cache")] {
+            let img = sample::bcache(version);
+            assert!(probe(&MemSource(img.clone())).is_none(), "{version}");
+            let c = bcache(&MemSource(img)).unwrap();
+            assert_eq!((c.kind.as_str(), c.usage), ("bcache", "other"));
+            assert_eq!(
+                c.uuid.as_deref(),
+                Some("b1b1b1b1-b1b1-b1b1-b1b1-b1b1b1b1b1b1")
+            );
+            let d = c.details.build();
+            assert_eq!(d.get("role").and_then(Value::as_str), Some(role));
+            assert_eq!(
+                d.get("set_uuid").and_then(Value::as_str),
+                Some("5e5e5e5e-5e5e-5e5e-5e5e-5e5e5e5e5e5e")
+            );
+        }
+        // Real bcachefs: never bcache.
+        assert!(bcache(&MemSource(sample::image("nixroot", 0))).is_none());
+        // bcachefs under BCACHE_MAGIC (a crc32c checksum: byte 8 is 0).
+        let mut old = sample::image("old", 0);
+        old[4096 + 24..4096 + 40].copy_from_slice(&MAGICS[0]);
+        assert!(bcache(&MemSource(old.clone())).is_none());
+        assert_eq!(probe(&MemSource(old)).unwrap().kind, "bcachefs");
+        // bcache's magic with another offset isn't bcache.
+        let mut odd = sample::bcache(1);
+        odd[4096 + 8..4096 + 16].copy_from_slice(&16u64.to_le_bytes());
+        assert!(bcache(&MemSource(odd)).is_none());
+        assert!(bcache(&MemSource(vec![0u8; 65536])).is_none());
     }
 }

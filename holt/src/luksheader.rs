@@ -172,6 +172,13 @@ fn every_luks2(all: &[(String, String, Vec<String>, Value)], names: &mut Vec<Str
     }
 }
 
+/// The names of SECTIONS' devices (`capture`'s) that hold LUKS2.
+pub(crate) fn luks2_names(sections: &[&[Value]]) -> Vec<String> {
+    let mut names = Vec::new();
+    every_luks2(&luks_devices(sections), &mut names);
+    names
+}
+
 /// Saves the headers of WANT (device names; and those --keep-luks-header
 /// names) as files, and returns `storage.luks_headers`.  SECTIONS are the
 /// dump's disks, md and dm devices.
@@ -221,6 +228,13 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         }
         if !sys.privileged {
             sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: load can't keep it, and can't restore this layout"));
+            continue;
+        }
+        if !sys.runs_commands() {
+            // dump's --sysroot: cryptsetup isn't run, so nothing is made
+            // (or removed) in the tree it describes for its file; said as
+            // the command's failure is.
+            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout"));
             continue;
         }
         let file = file_name(uuid, &n);

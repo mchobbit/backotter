@@ -155,6 +155,91 @@ UEFI.add("pearos2611")
 NEW_GUESTS.add("pearos2611")
 PM["pacman"] += " pearos2611"
 PM_OF["pearos2611"] = "pacman"
+# kdelinux (2026-12-12, docs/design/kde-linux.md K8): SticTest2's (K6), GuestTest2's and a HoltTest2
+# source (1Obscure), UEFI; systemd-sysupdate (LINUX_PMS's sysupdate, above).
+GUESTS.append("kdelinux")
+UEFI.add("kdelinux")
+NEW_GUESTS.add("kdelinux")
+PM["sysupdate"] = "kdelinux"
+PM_OF["kdelinux"] = "sysupdate"
+# gentoo-btrfs (2026-12-13, docs/design/gentoo-finish.md GF4): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; SticTest2's too (testvm/stictest1/gentoo-btrfs).
+GUESTS.append("gentoo-btrfs")
+UEFI.add("gentoo-btrfs")
+NEW_GUESTS.add("gentoo-btrfs")
+PM["portage"] += " gentoo-btrfs"
+PM_OF["gentoo-btrfs"] = "portage"
+# gentoo-sdboot (2026-12-13, docs/design/gentoo-finish.md): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; no SticTest2 check (gentoo's and gentoo-systemd's file systems).
+GUESTS.append("gentoo-sdboot")
+UEFI.add("gentoo-sdboot")
+NEW_GUESTS.add("gentoo-sdboot")
+PM["portage"] += " gentoo-sdboot"
+PM_OF["gentoo-sdboot"] = "portage"
+# gentoo-uki (2026-12-13, docs/design/gentoo-finish.md): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; no SticTest2 check (gentoo's and gentoo-systemd's file systems).
+GUESTS.append("gentoo-uki")
+UEFI.add("gentoo-uki")
+NEW_GUESTS.add("gentoo-uki")
+PM["portage"] += " gentoo-uki"
+PM_OF["gentoo-uki"] = "portage"
+# gentoo-luks and gentoo-ugrd (2026-12-13, docs/design/gentoo-finish.md GF6a, GF7): GuestTest2's and
+# HoltTest2 sources (family G), UEFI, held until built; no SticTest2 check (gentoo's file systems,
+# and gentoo-btrfs's @ and @home).
+for _g in ("gentoo-luks", "gentoo-ugrd"):
+    GUESTS.append(_g)
+    UEFI.add(_g)
+    NEW_GUESTS.add(_g)
+    PM["portage"] += " " + _g
+    PM_OF[_g] = "portage"
+# tuxedo (2026-12-13, docs/design/tuxedo.md): GuestTest2's and a HoltTest2 source (family U), UEFI,
+# held until published; no SticTest2 check (no stictest1/tuxedo).
+GUESTS.append("tuxedo")
+UEFI.add("tuxedo")
+NEW_GUESTS.add("tuxedo")
+PM["apt"] += " tuxedo"
+PM_OF["tuxedo"] = "apt"
+# steamos3 (2026-12-14, docs/design/steamos.md S8): SticTest2's (S6), GuestTest2's and a HoltTest2
+# source (1Obscure), UEFI; steamos-update (in-guest.sh's Linux.steamos).
+GUESTS.append("steamos3")
+UEFI.add("steamos3")
+NEW_GUESTS.add("steamos3")
+LINUX_PMS += ("steamos",)
+PM["steamos"] = "steamos3"
+PM_OF["steamos3"] = "steamos"
+# deepin25 (2026-12-14, docs/design/deepin.md "The farm guest"): a HoltTest2 source only (family
+# Obscure; HOLT_ONLY: immutable deepin has no vm-update path, so no GuestTest2 cell), UEFI, held
+# until its corpus dump; no SticTest2 check.
+HOLT_ONLY += ("deepin25",)
+GUESTS.append("deepin25")
+UEFI.add("deepin25")
+NEW_GUESTS.add("deepin25")
+PM["apt"] += " deepin25"
+PM_OF["deepin25"] = "apt"
+# ultramarine45 (2026-12-15, docs/design/ultramarine.md "The farm guest (ultramarine45)"): GuestTest2's
+# and a HoltTest2 source (family F), UEFI, held until its corpus dump; no SticTest2 check.
+GUESTS.append("ultramarine45")
+UEFI.add("ultramarine45")
+NEW_GUESTS.add("ultramarine45")
+PM["dnf"] += " ultramarine45"
+PM_OF["ultramarine45"] = "dnf"
+# debian14 (2026-12-16, docs/design/debian14.md "The farm guest (debian14)"): GuestTest2's and a
+# HoltTest2 source (family D), UEFI, held until its corpus dump; no SticTest2 check.
+GUESTS.append("debian14")
+UEFI.add("debian14")
+NEW_GUESTS.add("debian14")
+PM["apt"] += " debian14"
+PM_OF["debian14"] = "apt"
+# gnomeos51 and gnomeos51-tpm (2026-12-12, docs/design/gnome-os.md "What registration did"):
+# HoltTest2 sources (family Obscure, UEFI) on GN7's HoltTest1 PASS; gnomeos51 is a SticTest2
+# check too.  Not GuestTest2's yet: guest/spec.json has no entry and excludes neither, so,
+# as kdelinux, the hosts' facts name them in no guest spec (NO_GUEST_SPEC).
+NO_GUEST_SPEC = ("gnomeos51", "gnomeos51-tpm")
+GUESTS += NO_GUEST_SPEC
+UEFI |= set(NO_GUEST_SPEC)
+NEW_GUESTS |= set(NO_GUEST_SPEC)
+PM["sysupdate"] += " " + " ".join(NO_GUEST_SPEC)
+PM_OF.update({g: "sysupdate" for g in NO_GUEST_SPEC})
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",
@@ -327,7 +412,7 @@ class World:
                            "judge": ["testvm/test2/t2lib/guest_judge.py"], "host": ["qemu", "ovmf"], "update": False}}
         entries = {}
         for g in GUESTS:
-            if g == "freebsd15-builder" or g in HOLT_ONLY:
+            if g == "freebsd15-builder" or g in HOLT_ONLY or g in NO_GUEST_SPEC:
                 continue
             pm = PM_OF[g]
             e = {"kind": "ssh", "plat": BSD_PLAT.get(g, "linux"), "checks": {"pm": pm, "fw": "uefi" if g in UEFI else "bios",

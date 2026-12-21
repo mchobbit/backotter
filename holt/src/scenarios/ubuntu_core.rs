@@ -26,7 +26,7 @@ const UC_SEED_PARTUUID: &str = "954a6c14-611b-4b9f-a025-0c0dcd9ac146";
 /// 20240603 on pc-kernel 1803, and bko-20261114 on 3908), one kernel,
 /// hello at two revisions.  FDE: ubuntu-save and ubuntu-data are LUKS2
 /// (ubuntu-save-enc, ubuntu-data-enc) opened as dm-1 and dm-0.
-fn snapcore_tree(fde: bool) -> Tree {
+pub(super) fn snapcore_tree(fde: bool) -> Tree {
     use crate::efi::GLOBAL;
     let t = Tree::new(if fde { "scn-uc24-fde" } else { "scn-uc24" });
     let mut img = vec![0u8; 96 * MIB];
@@ -347,7 +347,7 @@ impl crate::sys::Runner for SnapcoreRunner {
     }
 }
 
-fn snapcore_sys(t: &Tree, changes: &str) -> Sys {
+pub(super) fn snapcore_sys(t: &Tree, changes: &str) -> Sys {
     let base = "/run/mnt/data/system-data/var/lib/snapd/snaps/core24_2307.snap";
     let inner = FakeRunner::default()
         .with(&format!("unsquashfs -cat {base} usr/lib/os-release"), crate::osrel::tests::UBUNTU_CORE)
@@ -363,7 +363,7 @@ fn snapcore_sys(t: &Tree, changes: &str) -> Sys {
 }
 
 /// `run`, through SYS (its runner a `SnapcoreRunner`).
-fn snapcore_run(sys: &Sys) -> Value {
+pub(super) fn snapcore_run(sys: &Sys) -> Value {
     let os = crate::osrel::read(sys);
     crate::osrel::check_supported(os.as_ref()).unwrap();
     let v = crate::report::build(sys, os.as_ref(), "2026-11-14T00:00:00Z");
@@ -620,6 +620,7 @@ fn snapcore_guest() {
     }
     assert!(!m.contains("/mnt/bko-target\n"), "{m}");
     let bt = text(Stage::Boot);
+    crate::load::commands::assert_atimes_by_bash(&bt);
     // The atimes of the tree under run/mnt are listed, and put back.
     for st in [Stage::Restore, Stage::Boot] {
         let x = text(st);
@@ -654,7 +655,7 @@ fn snapcore_guest() {
     let log = pos(
         " log-copy /mnt/bko-target/run/mnt/data/system-data /mnt/bko-target/run/mnt/data/system-data/var/log/bko-holt\n",
     );
-    let back = pos("atimes.after");
+    let back = pos("atimes-back");
     assert!(check < areas && areas < log && log < back, "{bt}");
     // --new-machine is for FDE; --new-uuids isn't restored.
     assert!(
@@ -808,6 +809,17 @@ fn snapcore_fde_guest() {
         ),
     ] {
         assert!(asm.contains(&l), "{l}: {asm}");
+    }
+    // Each container's ends are zeroed before its header is written back
+    // (load/commands.rs, kept_wipe): nothing of the old contents is there at
+    // its first open.
+    for d in ["/dev/vdb4", "/dev/vdb5"] {
+        let at = |w: String| asm.find(&w).unwrap_or_else(|| panic!("no {w}: {asm}"));
+        let (w, z) = (at(format!("wipefs --all {d}\n")), at(format!("d={d}; o=")));
+        assert!(
+            w < z && z < at(format!("luksHeaderRestore --batch-mode {d} ")),
+            "{asm}"
+        );
     }
     let cmds: String = asm
         .lines()

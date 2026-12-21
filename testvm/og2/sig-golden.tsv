@@ -8,6 +8,7 @@
 #   oracle  ORACLE   PATH  CLASS  MODULE  SIG
 #   log     LOG      CANONICAL|-  SIG|-    a fuzz log parsed (- no crash, no finding)
 #   kind    KIND     JSON (fields, fork)  SIG    og2lib's other kinds (sig.py only)
+#   ck      KIND     JSON (fields, fork, crate)  CK|-  FILE|-   cause keys (§5.6; sig.py only)
 # A change here re-keys every SIG in known.tsv and the findings store: never casually.
 norm	index out of bounds: the len is 3 but the index is 70000	index out of bounds: the len is N but the index is N
 norm	u64 at 0x7ffe12ab sha256	u64 at N sha256
@@ -66,3 +67,15 @@ log	OG2-FINDING oracle=secret path=scrub_passwords class=at-end module=redact: f
 kind	layout	{"fields":{"check":"readback","ops":["b","a"],"tier":0}}	5229003b05a66489
 kind	fault	{"fields":{"error":"exit 1","fault":"kill","operation":"backup","outcome":"repo-broken","program":"rustic-bko"},"fork":{"tool":"rustic-bko","version":"0.10+backotter.3"}}	981cc3a1f8575de2
 kind	weak-test	{"fields":{"file":"holt/src/luksfetch.rs","function":"check_bytes","operator":"replace -> None"}}	7a99660392cdfa90
+ck	crash	{"fields":{"class":"panic","frames":["holt/src/mounts.rs::unescape","holt/src/mounts.rs::parse_fstab"],"message":"index out of bounds: the len is N but the index is N"}}	crash|panic|holt/src/mounts.rs::unescape	holt/src/mounts.rs
+ck	crash	{"fields":{"class":"panic","frames":["holt/src/mounts.rs::unescape","holt/src/mounts.rs::parse_swaps"],"message":"other text"}}	crash|panic|holt/src/mounts.rs::unescape	holt/src/mounts.rs
+ck	crash	{"fields":{"class":"stack-overflow","frames":[],"message":""}}	crash|stack-overflow|-	crash|stack-overflow|-
+ck	crash	{"fields":{"class":"panic","frames":["holt/src/probe::probe_all"],"message":"x"}}	crash|panic|holt/src/probe::probe_all	holt/src/probe
+ck	ub	{"fields":{"frames":["holt/src/load/exec.rs::reader","holt/src/load/exec.rs::run"],"report_kind":"data race","tool":"tsan"}}	ub|data race|holt/src/load/exec.rs::reader	holt/src/load/exec.rs
+ck	oracle	{"crate":"rescue","fields":{"class":"control","module":"text","oracle":"sanitise","path":"text.Clean.text"}}	oracle|sanitise|text	rescue/src/text.rs
+ck	oracle	{"crate":"rescue","fields":{"class":"pending","module":"term::keys","oracle":"state","path":"x"}}	oracle|state|term::keys	rescue/src/term/keys.rs
+ck	fault	{"fields":{"error":"exit 1","fault":"eio","operation":"dump","outcome":"silent-wrong","program":"bko-holt"}}	fault|bko-holt|dump|silent-wrong	fault|bko-holt|dump|silent-wrong
+ck	layout	{"fields":{"check":"readback","ops":["b"],"tier":0}}	layout|readback	layout|readback
+ck	weak-test	{"fields":{"file":"holt/src/luksfetch.rs","function":"check_bytes","operator":"replace -> None"}}	weak-test|holt/src/luksfetch.rs|check_bytes	holt/src/luksfetch.rs
+ck	guest	{"fields":{"attr":"user.*","direction":"restore","entry_kind":"file","fs":"xfs","fsmeta_kind":"xattr","os":"debian13","value_class":"empty"}}	-	-
+ck	fault	{"fields":{"error":"exit 1","fault":"kill","operation":"backup","outcome":"repo-broken","program":"rustic-bko"},"fork":{"tool":"rustic-bko","version":"0.10+backotter.3"}}	-	-

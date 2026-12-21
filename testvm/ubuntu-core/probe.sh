@@ -14,7 +14,9 @@ mode=$(sed -n 's/^mode=//p' /var/lib/snapd/modeenv 2>/dev/null)
 kv mode "$mode"
 kv boot_id "$(cat /proc/sys/kernel/random/boot_id)"
 kv running "$(systemctl is-system-running 2>/dev/null)"
-sb=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d ' ')
+# SecureBoot's value: the fifth byte, after 4 of attributes.  od reads the
+# whole variable, no -j or -N, which uutils' od fails on an efivarfs file.
+sb=$(od -An -tu1 -v /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | awk 'NR == 1 { print $5 }')
 kv secure_boot "${sb:-none}"
 kv tpm "$(ls /sys/class/tpm 2>/dev/null | tr '\n' ' ')"
 kv encrypted "$(ls /dev/mapper | grep -q '^ubuntu-data' && echo yes || echo no)"

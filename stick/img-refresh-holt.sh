@@ -23,6 +23,12 @@
 # that moved between two of its units would mix the round's set); a shared
 # flock on it is held to the end, so no round starts meanwhile.  Exit 0, 1 when a copy failed,
 # 2 on bad usage or a refusal.
+#
+# Every image carries bko-rescue too (since 2026-12-14): refresh rescue-bin from
+# the same COMMIT (stick/img-refresh-rescue.sh COMMIT [PLATFORM...], from
+# build-holt.sh's HOLT_CRATE=rescue builds), or the next image round refuses
+# the platforms whose holt-bin is newer than their rescue-bin (img_round.py's
+# rescue_check).
 set -uo pipefail
 die() { echo "img-refresh-holt: $*" >&2; exit 2; }
 ALL="linux freebsd netbsd openbsd dragonfly illumos haiku"

@@ -11,9 +11,11 @@
 # runs; img-one.sh holds it), IMAGES/P/done.exit must be 0, and IMAGES/P/NAME is
 # hard-linked (or, across file systems, copied) into OUT/.SET.part/P/ and must
 # have SHA256, the image the Mac proved (C4); its provenance.json, bko-bin.sha256,
-# bko-holt.commit and bko-rescue.commit (when there is one) go along.  Then, under `cmp-run.sh --reserve 0 MEM`
-# (BKO_PUBLISH_MEM, default 8 GiB; xz's memory limit is a GiB under it, which
-# lowers its thread count to fit), WEAR_TAG=publish:SET:P, it is compressed
+# bko-holt.commit and bko-rescue.commit go along, each required (every image
+# carries bko-rescue since 2026-12-14; img_publish.py refuses one without it
+# first).  Then, under `cmp-run.sh --reserve 0 MEM` (BKO_PUBLISH_MEM, default
+# 8 GiB; xz's memory limit is a GiB under it, which lowers its thread count to
+# fit), WEAR_TAG=publish:SET:P, it is compressed
 # there with xz -9 -T0; the .xz must decompress to SHA256 (C8), and
 # P/SHA256SUMS gets both lines ("SHA256  NAME", as compress-images.sh writes
 # them).  The raw copy goes, and once every platform is done INFO (the Mac's
@@ -61,8 +63,10 @@ for e in "$@"; do
     ln "$I/$p/$name" "$o/$name" 2>/dev/null || cp --reflink=auto "$I/$p/$name" "$o/$name" ||
         fail "$p: can't copy $I/$p/$name"
     for f in provenance.json bko-bin.sha256 bko-holt.commit bko-rescue.commit; do
-        [[ ! -f $I/$p/$f ]] || cp "$I/$p/$f" "$o/$f" || fail "$p: can't copy $f"
+        [[ -f $I/$p/$f ]] || fail "$p: no $I/$p/$f (every image carries bko-holt and bko-rescue: rebuild it)"
+        cp "$I/$p/$f" "$o/$f" || fail "$p: can't copy $f"
     done
+    grep -q '  \./bko-rescue$' "$o/bko-bin.sha256" || fail "$p: its bko-bin.sha256 has no ./bko-rescue (rebuild it)"
     exec 7>&-
     got=$(sum <"$o/$name")
     [[ $got == "$want" ]] || fail "$p: $I/$p/$name is ${got:0:12}, not the proven ${want:0:12}"

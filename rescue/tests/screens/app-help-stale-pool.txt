@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+  ┌──────────────────── Problem: the plan has a problem ─────────────────────┐  
+  │                                                                          │  
+  │ What happened: bko-holt found a problem with the plan, so the restore    │  
+  │ can't start: sdb2: the exported ZFS pool rpool (GUID                     │  
+  │ 9999999999999999999) is on /dev/sdb2 right now, and it is not the        │  
+  │ imported rpool (GUID 15105800815207446011) that the backup has: it       │  
+  │ wasn't imported when the dump was made, so no backup has it, and the     │  
+  │ restore would erase it (the partition stage wipes /dev/sdb); if it holds │  
+  │ data, import it under another name (`zpool import 9999999999999999999    │  
+  │ NEWNAME`) and dump and back up again, or restore onto another disk; if   │  
+  │ it is an old install's leftover, clear its labels (`zpool labelclear`)   │  
+  │ or give --accept-empty sdb2 to restore with it erased                    │  
+  │                                                                          │  
+  │ Why: bko-holt checks everything before it writes anything, and stops at  │  
+  │ the first thing it can't do as the backup was.                           │  
+  │                                                                          │  
+  │ What can be done: If the old pool holds nothing you need (an old         │  
+  │ install's leftover, say), let the restore erase it.  Else stop here:     │  
+  │ import it under another name and back up again, or restore onto anoth> > │  
+  │                                                                          │  
+  │ < It may be erased >   < Try again >   < Shell >   < Report >   < Back > │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+  +-------------------- Problem: the plan has a problem ---------------------+  
+  |                                                                          |  
+  | What happened: bko-holt found a problem with the plan, so the restore    |  
+  | can't start: sdb2: the exported ZFS pool rpool (GUID                     |  
+  | 9999999999999999999) is on /dev/sdb2 right now, and it is not the        |  
+  | imported rpool (GUID 15105800815207446011) that the backup has: it       |  
+  | wasn't imported when the dump was made, so no backup has it, and the     |  
+  | restore would erase it (the partition stage wipes /dev/sdb); if it holds |  
+  | data, import it under another name (`zpool import 9999999999999999999    |  
+  | NEWNAME`) and dump and back up again, or restore onto another disk; if   |  
+  | it is an old install's leftover, clear its labels (`zpool labelclear`)   |  
+  | or give --accept-empty sdb2 to restore with it erased                    |  
+  |                                                                          |  
+  | Why: bko-holt checks everything before it writes anything, and stops at  |  
+  | the first thing it can't do as the backup was.                           |  
+  |                                                                          |  
+  | What can be done: If the old pool holds nothing you need (an old         |  
+  | install's leftover, say), let the restore erase it.  Else stop here:     |  
+  | import it under another name and back up again, or restore onto anoth> > |  
+  |                                                                          |  
+  | < It may be erased >   < Try again >   < Shell >   < Report >   < Back > |  
+  +--------------------------------------------------------------------------+  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       

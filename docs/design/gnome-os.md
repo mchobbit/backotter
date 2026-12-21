@@ -8,7 +8,7 @@ sealed to the TPM2 whenever a TPM2 is present. It is written the way
 Vanilla OS (docs/design/vanillaos.md, A/B), Bazzite (docs/design/bazzite.md,
 immutable) and Ubuntu Core (docs/design/ubuntu-core.md, TPM-sealed FDE)
 were, and borrows Aeon's TPM notes (docs/design/aeon.md).
-**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02), GN2 (2026-12-08, "What GN2 found"), GN4 and GN5 (2026-12-09, "What GN4 built", "What GN5 built"), GN6, GN7 and GN8's corpus (2026-12-09, "What GN6 found", "What GN7 found", "What GN8 built"), GN9's docs (2026-12-09). Open: "Finishing plan", "Still open". The
+**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02), GN2 (2026-12-08, "What GN2 found"), GN4 and GN5 (2026-12-09, "What GN4 built", "What GN5 built"), GN6, GN7 and GN8's corpus (2026-12-09, "What GN6 found", "What GN7 found", "What GN8 built"), GN9's docs (2026-12-09), GN8's HoltTest2 registration (2026-12-12, "What registration did"). Open: "Finishing plan", "Still open". The
 recommendations (R1..R12) and the open questions (Q1..Q11) are at the end.
 Revised the same day after a code review and a fact review: the GNOME OS
 facts are now GNOME 51's own branch, not master's (below).
@@ -1398,8 +1398,8 @@ and Test2's own tests pass.
   boots, judge.py's rules), and `holds.json` would hold the guest's stic and
   guest cells too. GN5 and GN6 register the GuestTest2 and SticTest2 sides.
 
-**Waited for F7 (GN7's HoltTest1 PASS, done 2026-12-09); now waits on the
-sibling sessions' batched Test2 pass:** the HoltTest2 registration of
+**Waited for F7 (GN7's HoltTest1 PASS, done 2026-12-09); done 2026-12-12
+("What registration did", below):** the HoltTest2 registration of
 both guests in the batched pass: `classes.json` (holt family Obscure,
 `uefi`), holt/spec.json, `estimates.tsv` and `ram-sizes.tsv` from the PASS
 runs, holttest1all.batch's 1Obscure entry, plan.py counts, world.py
@@ -1409,6 +1409,38 @@ scans, `report` naming only the two), and the plans are compared with
 these. Also `holt/src/scenarios/gnomeos.rs` belongs in `holt.plan_visible`
 with the other scenario files (it isn't listed; left for the registration
 pass, which re-blesses gate-nothing-due anyway).
+
+**What registration did** (2026-12-12, branch `os/gnomeos`, Bigfoot as
+controller; no farm-wide run, no t2 batch).
+- **Test2:** `gnomeos51` and `gnomeos51-tpm` are HoltTest2 sources:
+  classes.json holt family Obscure and `uefi`, and
+  `holt/src/scenarios/gnomeos.rs` in `holt.plan_visible`; holt/spec.json
+  entries (kind linux, firmware uefi, harness `nvboot-efivars.sh`, and
+  `console-boot.py` for -tpm's recovery key in cell d); estimates.tsv from
+  GN7's PASS runs (`gn7b` 574 s, 9.57 gm; `gn7e` 671 s, 11.18 gm; gb_disk
+  13.53, the 12.6 GiB RAM-disk peak); ram-sizes.tsv's GN7 rows (15 and 9)
+  unchanged; holttest1all.batch's 1Obscure entry; plan.py's and the tests'
+  counts (98 -> 100 sources, 116 -> 118 holt cells, holt/spec.json 105
+  entries); world.py (`NO_GUEST_SPEC`: HoltTest2 sources, not GuestTest2's,
+  so the "not in any spec" note names them, as the real guest/spec.json
+  has neither); the p2 goldens re-blessed (`T2_GOLDEN=bless`). Not
+  GuestTest2 guests yet (guest/spec.json has no entry), and only chopin and
+  cinqcent hold the two guests, so their cells place there until vm-store
+  links them elsewhere. A HoltTest2 source is a BackShot2 source unless
+  excluded, so both are in `testvm/backshot2/bs2lib/sources.py` EXCLUDE
+  ("later": the sysupdate trait module below), else bs2 would take them
+  and slim them (their 15 GiB rooms are over the small hosts' ceiling).
+- **Re-keyed:** no existing stic, holt, guest or img cell (keys.measure
+  over every spec cell, HEAD against this tree); gate:holt (holt/**: the
+  corpus) and gate:selftest (testvm/test2/**). The two holt cells are new.
+- **The corpus swap:** the dumps are now GN7's PASS runs' source dumps
+  (`collect-dumps.sh --sources`: gnomeos51 `gn7b`, gnomeos51-tpm `gn7e`,
+  both chopin, image same), built twice on cinqcent with the same sha256
+  (src.json `f2d2618f...`, `b313bbfa...`; index.tsv `f8dc35b5...`), leak
+  scans 0 on the six default hosts and Bigfoot (plans too), no recovery
+  key. `report`: `differ` named only the two, the header's dump time alone
+  (plan.json also the ESP's `used_bytes`, 80 -> 100 MB), no invariant; no
+  other plan or plan.json changed.
 
 **BackShot2:** a `sysupdate` trait module in
 `testvm/backshot2/bs2lib/families/` (auto-collected), fixed partitions with
@@ -1433,7 +1465,10 @@ and `gnomeos51-tpm`:
    https://os.gnome.org/docs/manual-dual-boot.html) is possible but not
    proposed: it needs systemd-repart on the stick, which isn't in its
    `REQUIRED_COMMANDS` (`stick/slim-base-layer.sh:74`), and it gives the
-   literal recovery key, not the installer's (Q6).
+   literal recovery key, not the installer's (Q6). (Built since, for x13,
+   hands-free: "GN11 bootstrap: what was built/found", below. It runs
+   GNOME OS's own systemd-repart from the ISO, and replaces the literal
+   key.)
 2. **Adopt with no package manager.** `bs1-adopt` gets a GNOME OS guard
    beside the ostree one (`bs1-adopt:166`): nothing is installed; a missing
    tool is "not on GNOME OS" (or, for build tools, `updatectl enable devel
@@ -1614,7 +1649,128 @@ what a restore writes.
   second full run passed: a flake, cause not found; watch for it on the
   A100 (one-shot boot of the older slot right after a restore).
 
-## Shared lines (with the other new-distro sessions)
+### GN11 bootstrap: what was built/found
+
+2026-12-18, os/gnomeos. A hands-free install for BackShot1's x13 (or any
+testbed), with no GUI and no keyboard, from the rescue stick:
+`testvm/realworld/gnomeos-bootstrap.sh` and its rehearsal
+`gnomeos-bootstrap-qemu.sh`. The commands for x13 are in
+`testvm/realworld/backshot1/README.md`, "Installing GNOME OS from the stick".
+
+**How it installs.** R2's path 1, upstream's raw pre-install, in two stages.
+- **Stage 1** runs on the stick and ERASES the disk. It finds the disk by
+  serial, with the sibling bootstraps' guards. It checks the ISO's pinned
+  SHA-256, then runs `systemd-repart --image=ISO --definitions=repart.raw.d
+  --empty=force DISK`.
+  - The stick (Ubuntu 26.10, systemd 261) has no systemd-repart, and
+    Debian's 257 can't do `CopyBlocks=auto` (GN1). So repart is GNOME OS's
+    own 262, run in a chroot: `/` is a tmpfs mount, `/usr` is the ISO's
+    erofs (p3, loop, read-only, no verity), and `/dev`, `/proc` and `/sys`
+    are the stick's.
+  - `/` has to be a mount point: `repart --image` detaches a mount namespace
+    (MS_SLAVE|MS_REC on `/`), and a plain directory fails with "Failed to
+    detach mount namespace: Invalid argument".
+  - Result: p1 ESP (1 GiB), p2/p3 usr-verity/usr A. Their PARTUUIDs and
+    bytes are the ISO's (checked with `cmp`). repart discards the rest
+    (`--discard=yes` by default).
+- **The first boot** is the initrd's own repart. It makes B
+  (`gnomeos_usr{,_v}_empty`, p4/p5) and the root (p6). On a machine with a
+  TPM2 (`enable-encryption.service`), the root is LUKS2: keyslot 0 is the
+  literal `ihavenotsetarecoverykey`, plus one `systemd-tpm2` token without
+  pcrlock. The first boot also writes
+  `loader/credentials/pcrlock.<machine-id>.cred` by itself.
+- **Reaching the first boot: system credentials on the ESP.** The guests
+  get sshd from SMBIOS: `io.systemd.stub.kernel-cmdline-extra` and
+  credentials. A real machine has no SMBIOS strings to set, and a signed
+  UKI takes no extra command line. So stage 1 writes
+  `loader/credentials/NAME.cred`, which systemd-stub hands to the initrd
+  and PID 1 imports into `/run/credentials/@encrypted`. They are made with
+  the ISO's `systemd-creds encrypt --with-key=null`: plain text, a
+  testbed's keys only.
+  - `ssh.authorized_keys.root`: written by tmpfiles' `provision.conf`.
+  - `system.hostname`: "Initializing hostname from credential."
+  - `systemd.unit-dropin.multi-user.target` (`Wants=sshd.service`) and
+    `systemd.unit-dropin.systemd-sysupdate-update.service` (a condition
+    never met). systemd-debug-generator reads these, and 262's reads
+    encrypted credentials too (`get_encrypted_credentials_dir`,
+    `read_credential_with_decryption`, seen in the binary).
+  - `tmpfiles.extra`: the fixed host key (`f~`, base64), and two links
+    that last: sshd wanted, and the update timer masked.
+
+  systemd takes null-key credentials when a TPM2 is present only if
+  Secure Boot is off. So stage 1 refuses Secure Boot on, which GNOME's
+  shim (not Microsoft-signed) needs anyway.
+- **NVRAM.** Stage 1 writes the entry shim's fallback would make:
+  `EFI/org.gnome.os/BOOTX64.CSV`'s label `org.gnome.os`, for
+  `\EFI\org.gnome.os\shimx64.efi`, first in BootOrder.
+- **Stage 2** (`--stage2 KEYS_DIR HOSTNAME`) runs on the booted system as
+  root, over SSH, from the drive mounted there.
+  - It makes the key, host key, sshd, timer mask and host name last.
+  - It creates the user `tester` (wheel, `/bin/bash`, a random password in
+    `/root/tester-password`) and caches it with AccountsService's
+    `CacheUser`. Without that, gdm still runs gnome-initial-setup: in the
+    rehearsal's run 5, a user made by `useradd` wasn't in
+    `ListCachedUsers`, and `/usr/bin/bash` isn't in 51.1's `/etc/shells`.
+  - It writes `~tester/.config/gnome-initial-setup-done`.
+  - It deletes the five credentials from the ESP.
+  - It runs `systemd-cryptenroll --recovery-key --wipe-slot=password`,
+    unlocked by the literal key. The key goes to the drive's
+    `keys/disk-passphrase` (71 bytes, no newline, 600, never printed; an
+    older file is kept as `disk-passphrase.before-gnomeos-DATE`). That
+    follows R12 and GN10: the recovery key is the drive's key. (The memory
+    note about one fixed BackShot passphrase is for typed passphrases;
+    GNOME OS has no passphrase slot.)
+  - It runs GNOME's three commands with 51's PCRs (as make-gnomeos.sh).
+  - It is re-entrant: a second run changes nothing.
+  - If it fails after enrolling the recovery key but before the drive has
+    it, it keeps the key in `/run/bko-gnomeos-stage2` (tmpfs, 700) and
+    says so, and the next run refuses until that is dealt with (review fix,
+    not rehearsed: the PASS run never took that path).
+
+**Rehearsal: PASS** (run 6, 50 ok, 0 FAIL). It ran on Cinqcent, under
+`cmp-run.sh --reserve 24 12`, with stick `dev.20261217.2dd7d12` and the
+OVMF without Secure Boot plus an swtpm. Results:
+- Stage 1 took 39 s.
+- The first boot answered SSH as root with the fixed host key 43 s after
+  power-on: TPM-sealed LUKS2, host name `x13`, no update run, B empty.
+- Stage 2 then left one `systemd-tpm2` token with `tpm2-pcrlock: true`,
+  one `systemd-recovery` token, and no password keyslot. The recovery key
+  opens the root (`cryptsetup --test-passphrase --key-file`) and the
+  literal password doesn't.
+- Two more boots unlocked unattended ("TPM2 token unlocks volume", no
+  prompt) and showed gdm's greeter (`gdm-greeter` on seat0), not
+  gnome-initial-setup. Neither had a credential of stage 1's left.
+- The recovery key is in no log and in no file of `/etc`, `/root`,
+  `/var/log` or the ESP.
+- pcrlock's set was again PCR 3 alone. The log shows PCR 12's "Global
+  credentials initrd" measurement, which GNOME's set leaves out.
+
+Runs 1-5 found and fixed:
+- reading SecureBoot under `pipefail` on firmware without the variable;
+- the chroot's `/` not being a mount point;
+- `lsblk -d PKNAME` of a dm device (now `cryptsetup status`);
+- a trap's local variable;
+- the uncached user above.
+
+**UNCONFIRMED, only x13 settles these:**
+- that its firmware, with Secure Boot off, boots GNOME's shim from the
+  entry stage 1 makes;
+- that its systemd-stub passes the ESP credentials, and PID 1 takes the
+  null-key ones with a real TPM2 present (systemd's rule: refused only
+  with Secure Boot on);
+- that `systemd-analyze has-tpm2` passes there, so the root is encrypted at
+  all. If not, stage 2 says so and skips the LUKS steps;
+- which PCRs pcrlock keeps on x13's event log. On OVMF it kept PCR 3 alone.
+  PCR 5 (the GPT, which the first boot's repart changes) is the one to
+  watch;
+- that the network stays up for the 3.7 GB ISO copy onto the drive (see
+  SteamOS's note in the README);
+- that x13's stick kernel mounts the ISO's erofs. The same stick image did
+  in QEMU.
+
+If the first boot never answers SSH, the cause is likely the credentials.
+The fallback, not built: from the stick, open the root with the literal
+key and write the same links and keys into its `etc/` and `root/`.
 
 - **KDE Linux** (a sibling session's docs/design/kde-linux.md, an
   uncommitted draft written the same day; its "Shared lines" names the
@@ -1652,6 +1808,66 @@ what a restore writes.
 - `redact.rs` lists, `classes.json`, the holttest1d README row and
   check-manifests.py's count: one session at a time.
 
+### GN11 BackShot1 on x13 (2026-12-18): the real-hardware run
+
+x13 (ThinkPad X13, Micron NVMe `214532A60C34`, Lenovo UEFI 2.70, Secure Boot
+off, TPM2 present). Backup run `org.gnome.os-51-20261218-170345`. Installed
+two ways: the live ISO's installer daemon (D-Bus `org.gnome.Installer1.Install`
+with the bare device name `nvme0n1`; it needs an active local session, ssh is
+refused by polkit; the live desktop must not have mounted the ESP, else its own
+mount fails) and, after that install's password and recovery key were lost, the
+rescue stick's raw pre-install (`systemd-repart --image=ISO --definitions=
+testvm/gnomeos/repart.raw.d --empty=force`, needs the package `systemd-repart`
+on the Ubuntu 26.10 stick).
+
+Result: preflight OK, phase 1 OK (58 s), plan PASS, phase 2 PASS, verify PASS
+(14,941 files, nothing unexpected; the four raw `/usr` partitions by SHA-256;
+btrfs subvolumes; the UKIs' bytes), `check-boot` of the default slot PASS,
+`check-boot` of the older slot: every slot check ok, one FAIL (below).
+
+What the VMs could not answer:
+- **Unattended unlock after restore on real hardware: yes.** After phase 2 the
+  restored root opened by its TPM2 token ("Automatically discovered security
+  TPM2 token unlocks volume"), nobody typing. `backshot1 unlock` still prints
+  `UNLOCK=attended ... root typed` for it: that classifier doesn't know a
+  sysupdate image's TPM2 token (a driver reporting gap, not what happened).
+- **PCR 5 is not in the policy on x13's firmware.** `systemd-pcrlock
+  make-policy` drops PCRs 0, 1, 2, 4, 5, 7, 11, 14 and 15 ("event log contains
+  unrecognized measurements": the Lenovo config variable, the GPT measurement,
+  MokList ...) and keeps PCR 3 only; the installer's own run showed the same.
+  The token is still `tpm2_pcrlock: true` and unlocks across reboots, a
+  restore and two slots.
+- **The shim fallback makes the `org.gnome.os` boot entry on first boot**
+  (Boot0004 appeared after the first boot from the fallback path), as the
+  design guessed; the restore makes its own with `efibootmgr`.
+- **The PID 1 stall did not recur** in five boots (userspace 11 s).
+- **The older slot boots (51.1, usrhash 0c46e2ae...), but its systemd 262
+  fails four TPM units after 51.2-2 has booted on the same TPM:**
+  `systemd-pcrlogin@0`, `systemd-pcrlogin@60578`, `systemd-pcrproduct`,
+  `systemd-tpm2-setup-early` ("Esys_NV_DefineSpace ... 0x14c", the NvPCR NV
+  index already defined). 51.2-2 (systemd 262.2) boots clean before and after
+  the restore. Not caused by the restore (it touches no TPM state), but not
+  proved either: no 51.1 boot after 51.2-2 exists from before the backup.
+  `bs1-verify --boot` counted it as a FAIL. **Decided (user, 2026-12-18):
+  allow them, on the older slot only.** `bs1-sysupdate`'s
+  `OLDER_SLOT_ALLOWED` lists the four units (`systemd-pcrlogin@*`,
+  `systemd-pcrproduct`, `systemd-tpm2-setup-early`); `bs1-verify --boot` drops
+  them from the failed-unit check only when the boot is the baseline's other
+  slot, and logs "allowed on the older slot: ...". The default slot and every
+  other unit still fail. The code is `b760bf05` on `og1/20261216` (the
+  failed-unit check is not on this branch yet); it arrives here with the
+  `origin/main` merge. The x13 older-slot check-boot was not re-run.
+- A first-boot auto-update (CDN) that is cut short leaves a `pending` slot B
+  that bko-holt's dump refuses ("an update is under way"); `systemd-sysupdate
+  vacuum`, then `systemd-sysupdate update 51.2-2`, finished it (one download
+  hit "Timeout was reached" and was repeated).
+
+Recovery key: replaced the installer's literal first-boot password with a real
+key (systemd-cryptenroll --recovery-key --wipe-slot=password), the TPM2 slot
+re-enrolled with pcrlock; the key is the drive's `keys/disk-passphrase`
+(the old file kept as `disk-passphrase.x13-before-gnomeos`) and a copy on Bigfoot
+(`~/.ssh/backshot1/x13-gnomeos-recovery-key`, 0600).
+
 ## Finishing plan (2026-12-01)
 
 Where it stands:
@@ -1671,7 +1887,7 @@ Order (S = serial, P = runs in parallel with the line above):
 | F5 (P) | **Done 2026-12-09** ("What GN5 built"; KDE's K4 had built most shared pieces). GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
 | F6 (P) | **Done 2026-12-09** ("What GN6 found": Chopin and Cinqcent, 0 FAIL). GN6 SticTest1 `gnomeos51`, two hosts | F3 | 0.4 d |
 | F7 (S) | **Done 2026-12-09** ("What GN7 found"). GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
-| F8 (P) | **Corpus done 2026-12-09** ("What GN8 built"). GN8 golden plan, corpus, Test2 registration; the HoltTest2 registration and the PASS dumps wait for F7 (done) and now the batched Test2 pass | F4 | 0.4 d |
+| F8 (P) | **Done 2026-12-12** (corpus 2026-12-09, "What GN8 built"; HoltTest2 registration and the PASS dumps 2026-12-12, "What registration did"). GN8 golden plan, corpus, Test2 registration | F4 | 0.4 d |
 | F9 (S) | **Done 2026-12-09** ("What GN10 built": QEMU rehearsal PASS on `gnomeos51` and `gnomeos51-tpm`, Cinqcent; one PID 1 stall on the -tpm guest's first run, not reproduced). GN10 BackShot1 plumbing, including the shared `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename rule. QEMU rehearsal on both guests | F7 | 2 d |
 | F10 (P) | **Docs done 2026-12-09** (holt/README.md's GNOME OS entry, layload.md's raw partitions, GNOME OS boot arm and kept LUKS2 headers, this doc's status; HoltTest1's and SticTest1's READMEs already had theirs from GN7 and GN6). GN9 docs and memory | F7 | 0.2 d |
 | F11 | GN11 on the A100: the user's hand install (Secure Boot stays off), adopt, cycle, verify, older-slot boot. **Waits for the user** | F9 | 0.75 d + install |
@@ -1680,9 +1896,10 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 
 ### Still open (2026-12-09, after F10)
 
-- **HoltTest2 registration** of `gnomeos51` and `gnomeos51-tpm` (GN8, "Waited
-  for F7" above): waits on the sibling sessions' batched Test2 pass; until
-  then both are corpus dumps only, not HoltTest2 sources.
+- **HoltTest2 registration** of `gnomeos51` and `gnomeos51-tpm`: done
+  2026-12-12 ("What registration did" above), with GN7's PASS dumps in the
+  corpus. Left: their first HoltTest2 run (in the next batched Test2 pass),
+  and the GuestTest2 side (guest/spec.json).
 - **F9 / GN10** is done ("What GN10 built"). Left from it: the PID 1 stall
   seen once on the restored -tpm guest's one-shot boot of 51.1 (cause not
   found, not reproduced); `SYSUPDATE_EXPECTED` measured only on QEMU, so
@@ -1704,7 +1921,7 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 | GN5 | **Done 2026-12-09** ("What GN5 built"). Guest tools: vm-mount's GNOME OS mode, the `Linux.sysupdate` section (and its name in `test_vm_update.py`), fingerprint/pkgset, `K-uki`, the UKI-aware L rule, the pm in `LINUX_PMS`, compare.py's raw partition compare; tests | 1 d |
 | GN6 | **Done 2026-12-09** ("What GN6 found"). SticTest1 `gnomeos51`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | GN7 | **Done 2026-12-09** ("What GN7 found": both guests PASS on Chopin and Cinqcent; same-TPM unattended; PCR 5 not in the policy). HoltTest1 1Obscure: cells a-d, the same-TPM restored boot in ht1.sh, restored Secure Boot boots on the source's `uefi-vars.fd` (cell c) and a fresh setup-mode store with "auto" re-enrolled (cell d), the raw staging step in ht1.sh, the re-seal step, judge.py's rules, `ram-sizes.tsv`; runs on two hosts | 1.25 d |
-| GN8 | **Corpus done 2026-12-09** ("What GN8 built"; from live dumps, not yet HoltTest2 sources). Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass (waits for GN7) | 0.4 d |
+| GN8 | **Done 2026-12-12** (corpus 2026-12-09, "What GN8 built"; HoltTest2 sources with GN7's PASS dumps 2026-12-12, "What registration did"). Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass (waits for GN7) | 0.4 d |
 | GN9 | **Docs done 2026-12-09** (F10). Docs: holt/README.md's list, layload.md (raw partitions, the sysupdate boot stage), HoltTest1's row, SticTest1's README, memory | 0.2 d |
 | GN10 | **Done 2026-12-09.** BackShot1 fixes: the adopt guard (avahi skipped), the drive's key (the recovery key as `keys/disk-passphrase`, R12), "own via TPM token", the TPM evidence, `is_sysupdate` and its gates, `bs1-sysupdate`, `UPDATERS` (fwupd too), the raw staging step and `unhinted_check`'s exception in bs1-backup, the manifest rules, `package_list`; `bs1-qemu.py` swtpm and vars pass-through (from vm-run's `--guest-tpm`), the new own case; rehearsal on both guests, both PASS | 1.5 d |
 | GN11 | BackShot1 on the A100 (R9): the user's install, adopt, the cycle, verify, the older-slot boot | 0.75 d + the user's install |

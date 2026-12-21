@@ -9,7 +9,7 @@ use super::spans::{
 };
 use super::tables::{
     GENERIC_USERS, GUID_KEYS, HEX_KEYS, HOST_KEYS, LABEL_KEYS, SERIAL_KEYS, STRIP_MIN, TYPE_KEYS,
-    generic_qube, is_blob_key, is_mbr_partuuid,
+    generic_qube, is_b64_key, is_blob_key, is_mbr_partuuid,
 };
 use super::{Ident, Kind};
 
@@ -29,6 +29,9 @@ pub struct Collector {
     /// md's array names, "host:name": the labels whose colon is md's.
     pub(super) md_labels: BTreeSet<String>,
     pub(super) corpus: String,
+    /// Every blob's bytes (`_hex`, `_b64` values): a name's stand-in in
+    /// binary must not be in one already (`Sealer::standin`).
+    pub(super) blobs: Vec<Vec<u8>>,
 }
 
 impl Collector {
@@ -68,6 +71,42 @@ impl Collector {
             self.corpus.push_str(s);
             self.corpus.push('\n');
             self.add(Ident::Path(Kind::Secret, s.to_string()));
+        }
+    }
+
+    /// A VALUE replaced only in FORMS ([before, the value as written there,
+    /// after]), not wherever it appears: one too short for that (an sftp
+    /// folder such as `/zelda`, which as `/bko` would take bko-holt's own
+    /// paths with it), where its context says what it is.
+    pub fn learn_keyed(&mut self, value: &str, forms: Vec<[String; 3]>) {
+        if value.is_empty() || forms.is_empty() {
+            return;
+        }
+        for f in &forms {
+            self.see_text(&f.concat());
+        }
+        self.add(Ident::Keyed(Kind::Secret, value.to_string(), forms));
+    }
+
+    /// An sftp repository's server HOST and login name USER (crate::sftp:
+    /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
+    /// the address): a hostname and a user name, as a dump's are.  An IP
+    /// address is a secret (no short name); root is kept.
+    pub fn learn_login(&mut self, user: Option<&str>, host: Option<&str>) {
+        if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
+            if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                self.learn_secret(h);
+            } else {
+                self.see_text(h);
+                self.add(Ident::Name(Kind::Hostname, h.to_string()));
+                if let Some((short, _)) = h.split_once('.') {
+                    self.add(Ident::Name(Kind::Hostname, short.to_string()));
+                }
+            }
+        }
+        if let Some(u) = user.map(str::trim).filter(|u| !u.is_empty() && *u != "root") {
+            self.see_text(u);
+            self.add(Ident::Name(Kind::User, u.to_string()));
         }
     }
 
@@ -188,6 +227,7 @@ impl Collector {
             }
         }
         if is_blob_key(key) {
+            self.blob(key, s);
             return;
         }
         if TYPE_KEYS.contains(&key) {
@@ -273,6 +313,20 @@ impl Collector {
             {
                 self.hex(t, Kind::Id);
             }
+        }
+    }
+
+    /// A blob's bytes, decoded as `Redactor::value` decodes them.
+    fn blob(&mut self, key: &str, s: &str) {
+        let b = if is_b64_key(key) {
+            crate::bytes::unbase64(s)
+        } else if s.len() % 2 == 0 && s.bytes().all(is_hex) {
+            Some(hex_bytes(&s.to_ascii_lowercase()))
+        } else {
+            None
+        };
+        if let Some(b) = b.filter(|b| !b.is_empty()) {
+            self.blobs.push(b);
         }
     }
 

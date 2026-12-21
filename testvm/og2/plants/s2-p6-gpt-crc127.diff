@@ -1,0 +1,11 @@
+--- a/holt/src/load/writetable.rs
++++ b/holt/src/load/writetable.rs
+@@ -211,7 +211,7 @@
+                     e[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
+                 }
+             }
+-            let ecrc = crc32(&entries);
++            let ecrc = crc32(&entries[..entries.len().min(127 * esz)]); // OG2-PLANT: the entry CRC over 127 entries
+             let header = |my: u64, alt: u64, elba: u64| {
+                 let mut h = vec![0u8; ss as usize];
+                 h[0..8].copy_from_slice(b"EFI PART");

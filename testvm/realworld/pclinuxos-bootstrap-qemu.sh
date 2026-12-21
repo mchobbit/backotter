@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rehearse pclinuxos-bootstrap.sh end to end in QEMU, as the Thinkpad (the
+# Rehearse pclinuxos-bootstrap.sh end to end in QEMU, as the A100 (the
 # Lenovo A100) will run it: the rescue stick installs PCLinuxOS onto a blank
 # NVMe disk from a fake mybig512, then the disk boots alone from NVRAM, and
 # BackShot1's bs1-adopt runs on it.  On a KVM host; it fetches nothing:
@@ -27,7 +27,7 @@
 #              over SSH as mybig512 is (backshot1/pclinuxos/: the script,
 #              install.sh, the ISO and rpms/; backshot1/keys/).  An NVRAM
 #              entry (oldos) for a partition the run's wipe takes away must
-#              be deleted, its open LVM thin pool released.  Then, as root, the Thinkpad's command line with
+#              be deleted, its open LVM thin pool released.  Then, as root, the A100's command line with
 #              the rehearsal's serial and host name:
 #                pclinuxos-bootstrap.sh --detach BKOPCLTEST ISO KEYS pcltest
 #              stopped by TERM while install.sh copies: it must say exit 143
@@ -79,7 +79,7 @@ TDEV=nvme0n1 SIZE=120G
 MAC=1c:83:41:aa:bb:01
 ISO=pclinuxos64-kde-2026.11.iso
 RPM=openssh-server-9.8p1-2pclos2024.x86_64.rpm
-BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's
+BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the A100's
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/pclinuxos
 KD=$B/backshot1/keys
@@ -200,7 +200,7 @@ put "$INPUTS/$RPM" "$P/rpms/$RPM" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sync'
 echo "  staged in $((SECONDS - t0)) s"
-# The machine's earlier system, as the Thinkpad has one: an NVRAM entry
+# The machine's earlier system, as the A100 has one: an NVRAM entry
 # (oldos) for a partition of the disk, and an open LVM thin pool with LUKS on
 # one of its LVs.
 put /dev/stdin /run/bko-seed-oldos.sh 755 <<'SH'

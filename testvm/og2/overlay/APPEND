@@ -7,3 +7,6 @@ holt/src/keyboard.rs	#[doc(hidden)] pub(crate) fn og2_desktop_files(b: &[u8]) ->
 holt/src/qubes.rs	#[doc(hidden)] pub(crate) fn og2_parse_all_status(out: &str) -> String { let mut v: Vec<_> = parse_all_status(out).into_iter().collect(); v.sort(); format!("{v:?}") } // OG2-OVERLAY
 holt/src/sys.rs	#[doc(hidden)] pub(crate) fn og2_parse_df_pk(text: &str) -> Option<(u64, u64, u64)> { parse_df_pk(text) } // OG2-OVERLAY
 holt/src/load/rawlist.rs	#[doc(hidden)] pub(crate) fn og2_listing_parse(out: &str) -> String { format!("{:?}", Listing::parse(out)) } // OG2-OVERLAY
+holt/src/boot.rs	#[doc(hidden)] pub(crate) fn og2_ugrd_cryptsetup(text: &str) -> String { format!("{:?}", ugrd::parse_cryptsetup(text)) } // OG2-OVERLAY
+holt/src/stick.rs	#[doc(hidden)] pub(crate) fn og2_parse_settings(b: &[u8]) -> String { format!("{:?}", parse_settings(b)) } // OG2-OVERLAY
+holt/src/ovlorigin.rs	#[doc(hidden)] pub(crate) fn og2_read_pairs(text: &str) -> String { format!("{:?}", read_pairs(text)) } // OG2-OVERLAY

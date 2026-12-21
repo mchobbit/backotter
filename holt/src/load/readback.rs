@@ -9,7 +9,7 @@
 //! Also plan's check 4: a feature the probes can't name is one load can't
 //! ask mkfs for, so the plan refuses it.
 
-use super::commands::{BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version};
+use super::commands::{BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version, ext_superseded};
 use crate::json::Value;
 use crate::sys::Sys;
 
@@ -63,7 +63,9 @@ pub fn unnamed(c: &Value) -> Vec<String> {
 /// source's: one load asks mkfs for, or one mkfs could turn on by itself (a
 /// bit the probe can't name).  Not one that records state (ext's
 /// `needs_recovery` and `orphan_present`, XFS's needsrepair), nor one mkfs
-/// can't set (ext's `uninit_bg`, btrfs's `compress_zstd`, F2FS's `atomic_write`).
+/// can't set (btrfs's `compress_zstd`, F2FS's `atomic_write`).  ext's
+/// `uninit_bg` is held to the source's unless its `metadata_csum`
+/// supersedes it (`differences`, `ext_superseded`).
 /// XFS's `meta_uuid` records that the UUID was changed after mkfs; the UUID
 /// itself is compared.
 fn comparable(ty: &str, f: &str) -> bool {
@@ -79,9 +81,11 @@ fn comparable(ty: &str, f: &str) -> bool {
     }
 }
 
-/// The fields that hold each type's block size (and FAT's FAT size).
+/// The fields that hold each type's block size (and FAT's FAT size, ext's
+/// bigalloc cluster size).
 fn geometry(ty: &str) -> &'static [&'static str] {
     match ty {
+        "ext2" | "ext3" | "ext4" => &["block_size", "cluster_size"],
         "btrfs" => &["sector_size"],
         "vfat" | "msdos" => &["fat_bits", "bytes_per_sector", "sectors_per_cluster"],
         "swap" => &["page_size"],
@@ -333,11 +337,31 @@ pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
             }
         }
     }
+    let ext = matches!(ty, "ext2" | "ext3" | "ext4");
+    // The superblock's errors behaviour (tune2fs -e), one the probe named.
+    if ext {
+        let named = want
+            .get("errors_behavior")
+            .and_then(Value::as_str)
+            .filter(|e| matches!(*e, "continue" | "remount-ro" | "panic"));
+        if let Some(w) = named {
+            let g = got.get("errors_behavior").and_then(Value::as_str);
+            if g != Some(w) {
+                out.push(format!(
+                    "{dev}: its errors behaviour reads back as {}, not the source's {w}",
+                    g.unwrap_or("none")
+                ));
+            }
+        }
+    }
     let (w, g) = (features(want), features(got));
     for f in g.iter().filter(|f| comparable(ty, f) && !w.contains(f)) {
         out.push(format!("{dev}: made with {f}, which the source's {ty} didn't have: the rescue image's mkfs turned it on"));
     }
-    for f in w.iter().filter(|f| comparable(ty, f) && !g.contains(f)) {
+    for f in w
+        .iter()
+        .filter(|f| comparable(ty, f) && !g.contains(f) && !(ext && ext_superseded(want, f)))
+    {
         out.push(format!("{dev}: made without {f}, which the source's {ty} had: the rescue image's mkfs turned it off"));
     }
     out
@@ -447,21 +471,58 @@ mod tests {
             e,
             "/dev/vdb2: made with orphan_file, which the source's ext4 didn't have: the rescue image's mkfs turned it on"
         );
-        // A feature mke2fs can't set (uninit_bg) isn't held to the source's.
+        // cmds-5: uninit_bg (e2fsprogs 1.42's default) is held to the
+        // source's, unless its metadata_csum supersedes it.
         let src = content(ext::sample::image(
             T_COMPAT,
             T_INCOMPAT,
-            T_RO | 0x0010,
+            (T_RO & !0x0400) | 0x0010,
+            "root",
+        ));
+        let e = one(differences(
+            "/dev/vdb2",
+            &src,
+            &content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO & !0x0400, "root")),
+        ));
+        assert_eq!(
+            e,
+            "/dev/vdb2: made without uninit_bg, which the source's ext4 had: the rescue image's mkfs turned it off"
+        );
+        let e = one(differences(
+            "/dev/vdb2",
+            &content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO & !0x0400, "root")),
+            &src,
+        ));
+        assert_eq!(
+            e,
+            "/dev/vdb2: made with uninit_bg, which the source's ext4 didn't have: the rescue image's mkfs turned it on"
+        );
+        let both = content(ext::sample::image(
+            T_COMPAT,
+            T_INCOMPAT,
+            T_RO | 0x0400 | 0x0010,
             "root",
         ));
         assert!(
             differences(
                 "/dev/vdb2",
-                &src,
-                &content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root"))
+                &both,
+                &content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO | 0x0400, "root"))
             )
             .is_empty()
         );
+        // cmds-8: the superblock's errors behaviour is held to the source's.
+        let src = content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root"));
+        for e in ["remount-ro", "panic"] {
+            let want = with(&src, "errors_behavior", e.into());
+            assert_eq!(
+                one(differences("/dev/vdb2", &want, &src)),
+                format!("/dev/vdb2: its errors behaviour reads back as continue, not the source's {e}"),
+            );
+            assert!(differences("/dev/vdb2", &want, &want).is_empty());
+        }
+        // One the probe couldn't name isn't held.
+        assert!(differences("/dev/vdb2", &with(&src, "errors_behavior", "unknown".into()), &src).is_empty());
         // ext3 made as ext4 is another type.
         let src = content(ext::sample::image(0x0004, 0x0002, 0x0001, ""));
         let e = one(differences(
@@ -942,5 +1003,81 @@ mod tests {
             line("/dev/vda3", &content(misc::sample::swap(64, ""))),
             "# check: /dev/vda3 is swap with the source's UUID, label and page size (read back by bko-holt's own probe)\n"
         );
+    }
+
+    fn without(src: &Value, key: &str) -> Value {
+        let mut v = src.clone();
+        if let Value::Obj(o) = &mut v {
+            assert!(o.iter().any(|(k, _)| k == key), "{key}: not in {src:?}");
+            o.retain(|(k, _)| k != key);
+        }
+        v
+    }
+
+    /// A filesystem or container made without the source's UUID is a
+    /// difference, not a match: fstab, crypttab and the loader name it.
+    #[test]
+    fn mutation_a_missing_uuid_is_a_difference() {
+        let src = content(xfs::sample::image("data"));
+        let e = one(differences("/dev/vda2", &src, &without(&src, "uuid")));
+        assert!(e.contains("its UUID reads back as none"), "{e}");
+        let md = crate::json::parse(
+            r#"{"type":"linux_raid_member","uuid":"0a0b0c0d-1111-2222-3333-444455556666"}"#,
+        )
+        .unwrap();
+        let e = one(identity("/dev/sdq1", &md, &without(&md, "uuid")));
+        assert!(e.contains("without an identifier"), "{e}");
+    }
+
+    /// The source had no label; one mkfs gave is a difference.
+    #[test]
+    fn mutation_a_label_the_source_hadnt_is_a_difference() {
+        let e = one(differences(
+            "/dev/vda3",
+            &content(misc::sample::swap(256, "")),
+            &content(misc::sample::swap(256, "added")),
+        ));
+        assert_eq!(
+            e,
+            "/dev/vda3: its label reads back as \"added\", not the source's none"
+        );
+    }
+
+    /// Every geometry field is held: one that differs, and one the made
+    /// filesystem doesn't give; bcachefs's version_min likewise.
+    #[test]
+    fn mutation_each_geometry_field_is_held() {
+        let fat = content(fat::sample::fat32(1 << 20, 0x1234_abcd, "EFI"));
+        for k in ["fat_bits", "bytes_per_sector", "sectors_per_cluster"] {
+            let e = one(differences("/dev/vda1", &fat, &with(&fat, k, 64u64.into())));
+            assert!(e.contains(&format!("its {k} reads back as 64")), "{e}");
+            let e = one(differences("/dev/vda1", &fat, &without(&fat, k)));
+            assert!(e.contains(&format!("its {k} reads back as none")), "{e}");
+        }
+        let src = content(bcachefs::sample::image("nixroot", 0));
+        let e = one(differences(
+            "/dev/vda2",
+            &src,
+            &without(&src, "version_min"),
+        ));
+        assert!(e.contains("its version_min reads back as none"), "{e}");
+    }
+
+    /// A stale signature of another type that the probe ranks first doesn't
+    /// stand for the filesystem just made.
+    #[test]
+    fn mutation_check_reads_the_sources_type_beside_a_stale_signature() {
+        use crate::sys::FakeRunner;
+        let t = crate::testutil::Tree::new("load-readback-stale");
+        let made = ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root");
+        let mut img = made.clone();
+        img[..512].copy_from_slice(&xfs::sample::image("old")[..512]);
+        let found = probe::probe_all(&MemSource(img.clone()));
+        let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(kinds.first(), Some(&"xfs"), "{kinds:?}");
+        assert!(kinds.contains(&"ext4"), "{kinds:?}");
+        t.file("/dev/sdq3", &img);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(check(&s, "/dev/sdq3", &content(made)), Ok(()));
     }
 }

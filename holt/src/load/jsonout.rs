@@ -16,7 +16,7 @@
 //! variable.
 
 use super::Options;
-use super::commands::{Cmd, KeyAsk};
+use super::commands::{Cmd, GRUB_KEEP_FALLBACK, KeyAsk};
 use super::layout::{Disk, Layout};
 use super::plan::Planned;
 use super::target::{self, Mapping, System, TargetDisk};
@@ -38,7 +38,14 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// passes each machine's `layouts_since` on, holt-json.md's open questions
 /// 22 and 32; `fit_fill_lv`: `--fit SRC=fill-lv`, the verdicts' `grow.lv`
 /// and the plan's `fit[].lv`, open question 37; `stick_boot_default`:
-/// `stick --boot-default`, boot-menu.md's B4).
+/// `stick --boot-default`, boot-menu.md's B4).  And the flags bko-rescue
+/// passes that an older bko-holt refuses as unknown arguments, so a newer
+/// bko-rescue refuses early instead (holt-json.md's open question 50):
+/// `only_disk`: load's `--only-disk` (3997e3e5; any bko-holt listing
+/// `open_stage` or `fit_per_disk` has it too); `wipe_secret`: load's
+/// `--wipe-secret` (e6ad44ee; any listing `stick_boot_default` has it);
+/// `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and an
+/// sftp repository through rustic-bko's opendal:sftp (open question 49).
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -55,6 +62,9 @@ pub const FEATURES: &[&str] = &[
     "fit_fill_lv",
     "layouts_since",
     "stick_boot_default",
+    "only_disk",
+    "wipe_secret",
+    "ssh_key",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.
@@ -118,10 +128,14 @@ pub enum ErrorCode {
     /// written or removed, or what was read back isn't what was written
     /// (exit 1; boot-menu.md).
     BootWriteFailed,
+    /// `stick --boot-default ID`: the stick's image has a boot menu from
+    /// before it read `backotter/boot.env`, so nothing is written (exit 1;
+    /// boot-menu.md).
+    BootEnvUnread,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::BadArgs,
         Self::NoCommit,
         Self::LayoutUnreadable,
@@ -144,6 +158,7 @@ impl ErrorCode {
         Self::SystemRefused,
         Self::NotRoot,
         Self::BootWriteFailed,
+        Self::BootEnvUnread,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -170,6 +185,7 @@ impl ErrorCode {
             Self::SystemRefused => "system_refused",
             Self::NotRoot => "not_root",
             Self::BootWriteFailed => "boot_write_failed",
+            Self::BootEnvUnread => "boot_env_unread",
         }
     }
 }
@@ -293,10 +309,17 @@ pub fn header(format: &str) -> Obj {
 }
 
 /// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and password= items' values as text plans are.
+/// recovery keys and secrets as text plans are (`redact::scrub_value`
+/// over each string, so a heredoc's network mount line is seen as a line,
+/// then `scrub_passwords` over the line), and of every repository URL's
+/// password (`plan::text_repo_redacted`; each event's own text and tail
+/// are redacted before their cut already, so this is a last net, ext-audit
+/// 006).  `plan_sha256` is over the commands, not this text.
 pub fn line(v: &Value) -> String {
-    crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&v.compact())).into_owned()
-        + "\n"
+    let v = crate::redact::scrub_value(v);
+    let c = crate::redact::scrub_recovery_keys(&v.compact()).into_owned();
+    let c = super::plan::text_repo_redacted(&c);
+    crate::redact::scrub_passwords(&c).into_owned() + "\n"
 }
 
 /// The `bko-holt-error` document: the whole of standard output when a run
@@ -1102,7 +1125,7 @@ pub fn plan_doc(
                                 .set("contents", target::contents(sys, t))
                                 .set("ours", t.is_ours(d, &uuids))
                                 .set("recorded", recorded(node))
-                                .set("erase", target::is_erased(opts, t))
+                                .set("erase", target::is_erased(opts, t, sys))
                                 .set("will_erase", facts.is_some_and(|f| f.partition_runs))
                                 .set("writes", writes)
                                 .set(
@@ -1411,7 +1434,8 @@ pub fn failed_event(
 
 /// The program step C runs, by its file name: past a leading `chroot DIR`
 /// and `env NAME=VALUE...` (`chroot /mnt/bko-target grub-install ...` is
-/// grub-install's).  None for a step that runs nothing.
+/// grub-install's), and past `sh -c GRUB_KEEP_FALLBACK sh`, which runs
+/// grub-install as its arguments say.  None for a step that runs nothing.
 pub fn program_of(c: &Cmd) -> Option<String> {
     let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
     let mut i = 0;
@@ -1428,6 +1452,7 @@ pub fn program_of(c: &Cmd) -> Option<String> {
                     i += 1;
                 }
             }
+            "sh" if c.argv.get(i + 2).map(String::as_str) == Some(GRUB_KEEP_FALLBACK) => i += 4,
             p => return Some(p.to_string()),
         }
     }
@@ -1510,6 +1535,48 @@ mod tests {
 
     fn s(a: &[&str]) -> Vec<String> {
         a.iter().map(ToString::to_string).collect()
+    }
+
+    /// Every --json line is redacted once more: a repository URL's password
+    /// as `REDACTED` wherever it is in the document, the line still JSON.
+    #[test]
+    fn a_line_holds_no_url_password() {
+        let v = Obj::new()
+            .set("text", "x rest:https://u:s3cret@h/r y")
+            .set("tail", Value::Arr(vec![Value::from("\"sftp://a:b\\\"c@h/\" said")]))
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("s3cret"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(back.get_str("text"), Some("x rest:https://u:REDACTED@h/r y"));
+    }
+
+    /// A --json line hides what load.log and a bug report hide (audit
+    /// P-7): a heredoc's CIFS fstab line inside a string, a pass= item;
+    /// the line is still JSON, and a document with none is as it was.
+    #[test]
+    fn a_line_holds_no_mount_secret() {
+        let text = "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs username=u,pass=Pw'1,uid=1 0 0\nEOF\n";
+        let v = Obj::new()
+            .set("text", text)
+            .set(
+                "argv",
+                Value::Arr(vec![Value::from("--secret"), Value::from("Pw2")]),
+            )
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("Pw"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(
+            back.get_str("text"),
+            Some(
+                "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs <mount-options> 0 0\nEOF\n"
+            )
+        );
+        let plain = Obj::new()
+            .set("text", "mkfs.ext4 -L root /dev/sdq2")
+            .build();
+        assert_eq!(line(&plain), plain.compact() + "\n");
     }
 
     #[test]
@@ -1632,7 +1699,8 @@ mod tests {
                 "system_fetch_failed",
                 "system_refused",
                 "not_root",
-                "boot_write_failed"
+                "boot_write_failed",
+                "boot_env_unread"
             ]
         );
         let d = error_doc(
@@ -2085,6 +2153,8 @@ mod tests {
                 "--glob",
                 "!/.bko-holt/source-open.json",
                 "--glob",
+                "!/.bko-holt/**",
+                "--glob",
                 "!/.bko-holt",
                 "latest",
                 "/mnt/bko-target"
@@ -2460,6 +2530,23 @@ mod tests {
         assert_eq!(v.get("open").unwrap().compact(), "[]");
     }
 
+    /// Open question 50: each flag bko-rescue passes that an older bko-holt
+    /// refuses has its api feature, and load takes it (a value flag, so
+    /// `--json`'s first pass skips its value).
+    #[test]
+    fn the_flag_features_are_listed_and_taken() {
+        for (feature, flag) in [
+            ("only_disk", "--only-disk"),
+            ("wipe_secret", "--wipe-secret"),
+            ("ssh_key", "--ssh-key"),
+        ] {
+            assert!(FEATURES.contains(&feature), "{feature}");
+            assert!(crate::load::VALUE_FLAGS.contains(&flag), "{flag}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(FEATURES.iter().all(|f| seen.insert(*f)), "each feature once");
+    }
+
     /// `--fit SRC=fill-lv` (open question 37) in the plan document: `fit[].lv`
     /// (null for fill), `grow.lv` on the bigger candidate, the api's
     /// `fit_fill_lv`, and a `plan_sha256` of its own (the group's metadata
@@ -2561,9 +2648,9 @@ mod tests {
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
-    /// The erase gate (J19) under --json: the source's own disk as found
-    /// (its table the layout's, so `is_ours`) needs --erase or this
-    /// session's record; text mode takes it as before.
+    /// The erase gate (J19): the source's own disk as found (its table the
+    /// layout's, so `is_ours`) needs --erase or this session's record, under
+    /// --json and, since audit mut-1, in text mode too.
     #[test]
     fn erase_gate() {
         let t = rescue("json-plan-gate");
@@ -2629,11 +2716,12 @@ mod tests {
                 .and_then(|c| c.get_bool("erase_needed")),
             Some(true)
         );
-        // Text mode: no gate, as before.
-        let (tcode, out, _) = crate::load::run(&opts(&a[..6]), &l, &s);
+        // Text mode: the same gate (audit mut-1; it had none, and took the
+        // source's own disk as found for load's own).
+        let (tcode, out, err) = crate::load::run(&opts(&a[..6]), &l, &s);
         assert!(
-            !out.contains("--erase /dev/vdb to wipe it"),
-            "{tcode}: {out}"
+            tcode == 4 && format!("{out}{err}").contains("--erase /dev/vdb to wipe it"),
+            "{tcode}: {out}{err}"
         );
         // --erase passes it, and the plan wipes.
         let mut erase = a.to_vec();
@@ -2761,6 +2849,9 @@ mod tests {
             o.only = Some(early);
             assert!(!late(&o), "{early:?}");
         }
+        // A mount stage only with this copy complete (below).
+        o.only = Some(crate::load::Stage::Mount);
+        assert!(!late(&o));
         let all = opts(&["--map", "vda=vdb", "--repo", "/r", "--through", "close", "--json"]);
         assert!(!late(&all));
         // A plan: its run would make the disks again (no table there yet,
@@ -2780,6 +2871,24 @@ mod tests {
         t.file("/dev/vdb", &table);
         t.file(&crate::load::status::restore_done_marker(), &mark);
         assert_eq!(needed(&through), 0);
+        // Go on's mount, boot, close once the tree was closed after a
+        // failed boot stage (audit review P-1): its mount asks for none.
+        let mount = opts(&["--map", "vda=vdb", "--only", "mount", "--json"]);
+        let keys = |o: &Options| {
+            super::super::plan::check(&lay, o, &s)
+                .problems
+                .0
+                .iter()
+                .filter(|p| p.code == super::super::codes::ProblemCode::KeyNeeded)
+                .count()
+        };
+        assert_eq!(keys(&mount), 0);
+        assert!(late(&mount));
+        // Without this copy's restore.done, its mount asks for them.
+        let done = std::fs::read(t.p(&crate::load::status::restore_done_marker())).unwrap();
+        std::fs::remove_file(t.p(&crate::load::status::restore_done_marker())).unwrap();
+        assert_eq!(keys(&mount), 2);
+        t.file(&crate::load::status::restore_done_marker(), done);
         // Begun again with --erase: the partition stage runs, so it does.
         assert_eq!(needed(&["--map", "vda=vdb", "--erase", "/dev/vdb", "--json"]), 2);
         std::fs::remove_file(t.p(&marker)).unwrap();
@@ -2933,6 +3042,19 @@ mod tests {
             "cryptroot=k/0",
         ]);
         assert_eq!(unsafe_check(&plan(&l, &a, &s).1), ["regular", "absolute"]);
+        // An sftp repository's key file is checked as one (crate::sftp).
+        t.file("/k/ssh", "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        mode("/k/ssh", 0o644);
+        let mut a = base.to_vec();
+        a.extend(["--repo", "sftp://nas/bko", "--password-file", "/k/0", "--ssh-key", "/k/ssh"]);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["mode"]);
+        assert!(
+            v.arr_at(&["problems"])
+                .iter()
+                .any(|p| p.get_str("text").is_some_and(|t| t.starts_with("--ssh-key /k/ssh: "))),
+            "{v:?}"
+        );
         // A password in the repository's URL: refused, and nowhere in the
         // document (args, the commands, their reasons, text), nor on
         // standard error.

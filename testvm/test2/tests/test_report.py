@@ -631,7 +631,7 @@ class Runs(unittest.TestCase):
         rs.copy = {"chopin": {"id": "abc1234", "path": "/c/abc1234", "commit": "a" * 40, "dirty": {}}}
         doc = rs.cells_doc(p, "chopin")
         self.assertEqual(sorted(doc["cells"]), ["debian13", "debian13-4kn", "debian13-hostile", "debian13-oneshot", "debian13-stack",
-                                                "debian13-stack-bigger", "debian13-zfs", "proxmox9", "proxmox9-mirror", "truenas25"])
+                                                "debian13-stack-bigger", "debian13-zfs", "debian14", "proxmox9", "proxmox9-mirror", "truenas25"])
         e = doc["cells"]["debian13-stack-bigger"]
         self.assertEqual((e["cell"], e["attempt"], e["planned_key"], e["rule"]),
                          ("holt:debian13-stack+bigger", 1, p.cell("holt:debian13-stack+bigger").keys["chopin"],
@@ -858,8 +858,12 @@ class Derived(unittest.TestCase):
         self.saved = (run.runner, run.copies.make, os.environ.get("T2_MAC_ROOT"))
         self.mac = tempfile.mkdtemp(prefix="mac-", dir=self.tmp)
         os.environ["T2_MAC_ROOT"] = self.mac
+        # the end-of-run wear probe (run.finish) asks the world's hosts: an ssh that answers nothing
+        self.no_ssh = mock.patch.dict(os.environ, {"T2_SSH": "false"})
+        self.no_ssh.start()
 
     def tearDown(self):
+        self.no_ssh.stop()
         run.runner, run.copies.make, old = self.saved
         if old is None:
             os.environ.pop("T2_MAC_ROOT", None)

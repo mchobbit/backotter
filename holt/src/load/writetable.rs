@@ -5,8 +5,11 @@
 //! primary and backup headers and entries) or an MBR with up to four
 //! primary partitions.  The source's MBR boot code (`boot_code.code_b64`)
 //! and the boot areas its partitions held (`boot_code.image_b64`: FreeBSD's
-//! freebsd-boot) go back too.  SIZE is DEVICE's size in bytes: a BSD's raw
-//! disk device doesn't seek to its end.
+//! freebsd-boot) go back too, and so does each ESP the dump kept as its
+//! bytes (`esp_image`): its whole span is zeroed first (`zero_spans`), as
+//! the image holds only the source's non-zero runs (of a FAT, only in its
+//! metadata and allocated clusters: free ones come back zeros).  SIZE is DEVICE's size
+//! in bytes: a BSD's raw disk device doesn't seek to its end.
 
 use crate::bytes::{crc32, unbase64};
 use crate::json::Value;
@@ -68,6 +71,120 @@ fn mbr_entry(e: &mut [u8], boot: bool, ptype: u8, start: u64, sectors: u64) {
 
 fn mbr_type(t: &str) -> Option<u8> {
     u8::from_str_radix(t.trim_start_matches("0x"), 16).ok()
+}
+
+/// Six hex digits (dump's `chs_start`, `chs_end`) as the 3 CHS bytes.
+pub(crate) fn chs_bytes(v: &Value, k: &str) -> Option<[u8; 3]> {
+    let h = s(v, k)?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let b = |i: usize| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok();
+    Some([b(0)?, b(1)?, b(2)?])
+}
+
+/// The first LBA CHS can't address (1024 cylinders of 255 heads and 63
+/// sectors).
+pub(crate) const CHS_REACH: u64 = 1024 * 255 * 63;
+
+/// Whether an MBR entry's recorded CHS bytes for sector OLD still hold for
+/// sector NEW: the same sector, or both past CHS's reach, where each tool
+/// writes its own marker (fe ff ff, ff ff ff), which stays the source's.
+/// Otherwise they are computed again, as fdisk does.
+pub(crate) fn chs_still(old: u64, new: u64) -> bool {
+    old == new || (old >= CHS_REACH && new >= CHS_REACH)
+}
+
+/// A GPT's protective MBR's four entries, bytes 446..510 of sector 0, as
+/// the dump's `protective_mbr.entries` record them (a hybrid MBR's too:
+/// audit cmds-4, fit-1).  Each entry goes in its own slot (`number`, 1-4;
+/// one without a number takes the first free slot, in the dump's order),
+/// with its type, active flag, start, length and CHS bytes (`chs_start`,
+/// `chs_end`; where the dump has none, an older dump's or an entry
+/// `--fit-largest` moved, computed as fdisk does).  On a device of another
+/// size than the source's (`total` sectors, not `src_total`), an 0xEE entry
+/// that reached the source's end reaches the device's (as sfdisk makes it,
+/// up to 2^32 - 1 sectors), its CHS end along with it.
+pub(crate) struct PmbrArea {
+    pub bytes: [u8; 64],
+    /// The entries left out, as said to the user: a logical or extended
+    /// one (whose EBRs this doesn't write), a number past 4, a slot taken
+    /// twice.
+    pub left_out: Vec<String>,
+}
+
+pub(crate) fn pmbr_area(entries: &[Value], src_total: u64, total: u64) -> PmbrArea {
+    let mut bytes = [0u8; 64];
+    let mut used = [false; 4];
+    let mut left_out = Vec::new();
+    let mut placed: Vec<(usize, &Value)> = Vec::new();
+    // Numbered entries first, so one without a number takes a slot none of
+    // them names.
+    for e in entries.iter().filter(|e| u(e, "number").is_some()) {
+        let n = u(e, "number").unwrap_or(0);
+        let ty = s(e, "type").unwrap_or_else(|| "?".into());
+        let logical = e.get("logical").and_then(Value::as_bool) == Some(true);
+        let extended = e.get("extended").and_then(Value::as_bool) == Some(true)
+            || mbr_type(&ty).is_some_and(crate::parttable::is_extended);
+        if logical || extended {
+            left_out.push(format!(
+                "entry {n} (type {ty}, {})",
+                if logical { "a logical partition" } else { "an extended partition" }
+            ));
+            continue;
+        }
+        match usize::try_from(n).ok().filter(|n| (1..=4).contains(n)) {
+            Some(i) if !used[i - 1] => {
+                used[i - 1] = true;
+                placed.push((i - 1, e));
+            }
+            Some(_) => left_out.push(format!("a second entry {n} (type {ty})")),
+            None => left_out.push(format!("entry {n} (type {ty}), past the MBR's four")),
+        }
+    }
+    for e in entries.iter().filter(|e| u(e, "number").is_none()) {
+        match used.iter().position(|x| !x) {
+            Some(i) => {
+                used[i] = true;
+                placed.push((i, e));
+            }
+            None => left_out.push(format!(
+                "an entry of type {} with no room left",
+                s(e, "type").unwrap_or_else(|| "?".into())
+            )),
+        }
+    }
+    for (i, e) in placed {
+        let ty = s(e, "type").and_then(|t| mbr_type(&t)).unwrap_or(0xee);
+        let start = u(e, "start_lba").unwrap_or(1);
+        let mut len = u(e, "sectors").unwrap_or(total.saturating_sub(1));
+        let mut chs_end = chs_bytes(e, "chs_end");
+        if ty == 0xee && total != src_total && start.saturating_add(len) >= src_total.min(1 << 32)
+        {
+            let last = |n: u64| start.saturating_add(n.saturating_sub(1));
+            let old_end = last(len);
+            len = total.saturating_sub(start).min(u64::from(u32::MAX));
+            // Past CHS's reach on both disks: the source's own bytes for it.
+            if !chs_still(old_end, last(len)) {
+                chs_end = None;
+            }
+        }
+        let slot = &mut bytes[16 * i..16 * i + 16];
+        mbr_entry(
+            slot,
+            e.get("bootable").and_then(Value::as_bool) == Some(true),
+            ty,
+            start,
+            len,
+        );
+        if let Some(c) = chs_bytes(e, "chs_start") {
+            slot[1..4].copy_from_slice(&c);
+        }
+        if let Some(c) = chs_end {
+            slot[5..8].copy_from_slice(&c);
+        }
+    }
+    PmbrArea { bytes, left_out }
 }
 
 /// The writes, as (byte offset, bytes), that put `disk`'s table (its JSON
@@ -231,7 +348,7 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
                 h
             };
             // The protective MBR: the source's entries (a hybrid MBR's
-            // too), the 0xee one reaching the new end.
+            // too), each in its slot, the 0xee one reaching the new end.
             let pm = t
                 .at(&["protective_mbr", "entries"])
                 .and_then(Value::as_array)
@@ -245,21 +362,8 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
             mbr[440..444].copy_from_slice(&sig.to_le_bytes());
             if pm.is_empty() {
                 mbr_entry(&mut mbr[446..462], false, 0xee, 1, total - 1);
-            }
-            for (i, e) in pm.iter().take(4).enumerate() {
-                let ty = s(e, "type").and_then(|t| mbr_type(&t)).unwrap_or(0xee);
-                let start = u(e, "start_lba").unwrap_or(1);
-                let mut len = u(e, "sectors").unwrap_or(total - 1);
-                if ty == 0xee && start.saturating_add(len) >= src_total.min(1 << 32) {
-                    len = total.saturating_sub(start).min(u64::from(u32::MAX));
-                }
-                mbr_entry(
-                    &mut mbr[446 + 16 * i..462 + 16 * i],
-                    e.get("bootable").and_then(Value::as_bool) == Some(true),
-                    ty,
-                    start,
-                    len,
-                );
+            } else {
+                mbr[446..510].copy_from_slice(&pmbr_area(&pm, src_total, total).bytes);
             }
             // Whole sectors (illumos' EFI label has 9 entries, 1152 bytes, and
             // a raw disk device takes only whole sectors).
@@ -356,8 +460,17 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
         .and_then(unbase64)
         .filter(|b| !b.is_empty())
     {
+        // In whole sectors, as a raw disk device takes them: the source's
+        // gap is zero past its last non-zero 512-byte block
+        // (other::image_b64), and a partition starts on a sector.
+        let mut g = g;
+        let padded = (g.len() as u64)
+            .div_ceil(ss)
+            .checked_mul(ss)
+            .ok_or("MBR boot gap overflows offset")?;
+        g.resize(padded as usize, 0);
         let gap_end = ss
-            .checked_add(g.len() as u64)
+            .checked_add(padded)
             .ok_or("MBR boot gap overflows offset")?;
         if gap_end > size {
             return Err("MBR boot gap exceeds device size".into());
@@ -379,48 +492,11 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
         }
         out.push((ss, g));
     }
-    // An unmounted ESP's bytes (other/'s esp_image), where they were.
+    // An unmounted ESP's bytes (other/'s esp_image), where they were, in
+    // whole sectors (`esp_writes`).
     for p in &parts {
-        let start = u(p, "start_lba")
-            .unwrap_or(0)
-            .checked_mul(ss)
-            .ok_or("ESP start_lba overflows byte offset")?;
-        let part_bytes =
-            u(p, "size_bytes").or_else(|| u(p, "sectors").and_then(|n| n.checked_mul(ss)));
-        for c in p
-            .get("esp_image")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let (Some(off), Some(b)) = (
-                u(c, "offset"),
-                c.get("b64").and_then(Value::as_str).and_then(unbase64),
-            ) else {
-                continue;
-            };
-            let end_in_part = off
-                .checked_add(b.len() as u64)
-                .ok_or("ESP image chunk overflows offset")?;
-            if let Some(plen) = part_bytes {
-                if end_in_part > plen {
-                    return Err(format!(
-                        "partition {}'s esp_image exceeds partition size",
-                        u(p, "number").unwrap_or(0)
-                    ));
-                }
-            }
-            let abs_off = start.checked_add(off).ok_or("ESP image offset overflows")?;
-            if abs_off
-                .checked_add(b.len() as u64)
-                .is_none_or(|end| end > size)
-            {
-                return Err(format!(
-                    "partition {}'s esp_image exceeds device size",
-                    u(p, "number").unwrap_or(0)
-                ));
-            }
-            out.push((abs_off, b));
+        if let Some(img) = p.get("esp_image") {
+            out.extend(esp_writes(p, img, ss, size)?);
         }
     }
     // Boot areas the partitions held, back where they were.
@@ -460,6 +536,252 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
         }
     }
     Ok(out)
+}
+
+/// The writes that put back partition P's `esp_image` (IMG): the dump's
+/// chunks are the source's non-zero 512-byte runs (`other::esp_image`), and
+/// they go on in whole `ss`-byte sectors, as a BSD's raw disk device takes
+/// only those (EINVAL otherwise): the chunks are merged per sector, two
+/// runs sharing one 4096-byte sector included, with zeros between them, as
+/// the source had there; whole sectors with no chunk are left to
+/// `zero_spans`.  A chunk that can't be written as the source's (no
+/// offset, no or bad base64, bytes a bug report left out, an image that
+/// isn't a list) is refused: the span is zeroed first, so skipping one
+/// would leave the ESP empty or torn.  A dump since 2026-12-18 says what
+/// the image is (`esp_image_format`: `other::ESP_IMAGE_VERSION`, kind
+/// `fat` for a FAT's metadata and allocated clusters, `raw` for all of
+/// it) and gives its checksum (`other::esp_crc_update`): another version,
+/// or bytes that don't match it (damaged, or a redacted copy's), are
+/// refused.  One without (an older dump's whole-partition image) loads as
+/// it always has.
+fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let n = u(p, "number").unwrap_or(0);
+    let bad = |why: String| format!("partition {n}'s esp_image: {why}");
+    let chunks = img
+        .as_array()
+        .ok_or_else(|| bad("isn't a list of chunks".into()))?;
+    // (crc32, stored_bytes) the image must have, when it says.
+    let want = match p.get("esp_image_format") {
+        None => None,
+        Some(f) => {
+            let v = u(f, "version")
+                .ok_or_else(|| bad("its esp_image_format has no version".into()))?;
+            if v != crate::other::ESP_IMAGE_VERSION {
+                return Err(bad(format!(
+                    "its format is version {v}, and this bko-holt reads version {}",
+                    crate::other::ESP_IMAGE_VERSION
+                )));
+            }
+            match f.get("kind").and_then(Value::as_str) {
+                Some("fat" | "raw") => {}
+                k => return Err(bad(format!("its format's kind ({k:?}) isn't fat or raw"))),
+            }
+            let crc = u(f, "crc32")
+                .and_then(|c| u32::try_from(c).ok())
+                .ok_or_else(|| bad("its esp_image_format has no crc32".into()))?;
+            Some((crc, u(f, "stored_bytes")))
+        }
+    };
+    let start = u(p, "start_lba")
+        .unwrap_or(0)
+        .checked_mul(ss)
+        .ok_or("ESP start_lba overflows byte offset")?;
+    let plen = u(p, "size_bytes")
+        .or_else(|| u(p, "sectors").and_then(|x| x.checked_mul(ss)))
+        .ok_or_else(|| bad("the partition has no size".into()))?;
+    if plen % ss != 0 {
+        return Err(bad(format!(
+            "the partition ({plen} bytes) isn't whole {ss}-byte sectors"
+        )));
+    }
+    // Every chunk's offset and base64 text, checked before any is decoded.
+    let mut list: Vec<(u64, &str)> = Vec::with_capacity(chunks.len());
+    for (i, c) in chunks.iter().enumerate() {
+        if c.get("b64_omitted").is_some() {
+            return Err(bad(format!(
+                "chunk {i}'s bytes were left out (a bug report's layout), so the ESP can't be written back"
+            )));
+        }
+        let off = u(c, "offset").ok_or_else(|| bad(format!("chunk {i} has no offset")))?;
+        let b64 = c
+            .get("b64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(format!("chunk {i} has no b64")))?;
+        list.push((off, b64));
+    }
+    list.sort_by_key(|&(off, _)| off);
+    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut prev_end = 0u64;
+    let (mut crc, mut stored) = (0u32, 0u64);
+    for (off, b64) in list {
+        let b = unbase64(b64).ok_or_else(|| bad(format!("the chunk at {off} isn't base64")))?;
+        if b.is_empty() {
+            continue;
+        }
+        crc = crate::other::esp_crc_update(crc, off, &b);
+        stored += b.len() as u64;
+        let end = off
+            .checked_add(b.len() as u64)
+            .ok_or("ESP image chunk overflows offset")?;
+        if end > plen {
+            return Err(format!("partition {n}'s esp_image exceeds partition size"));
+        }
+        if off < prev_end {
+            return Err(bad(format!("the chunk at {off} overlaps the one before it")));
+        }
+        prev_end = end;
+        let abs = start.checked_add(off).ok_or("ESP image offset overflows")?;
+        let abs_end = start
+            .checked_add(end)
+            .ok_or("ESP image offset overflows")?;
+        if abs_end > size {
+            return Err(format!("partition {n}'s esp_image exceeds device size"));
+        }
+        // The chunk's sectors; the partition is whole sectors from a
+        // sector, so they stay inside it (and the device).
+        let lo = abs / ss * ss;
+        let hi = abs_end.div_ceil(ss) * ss;
+        match out.last_mut() {
+            // Sorted and apart, so this chunk starts in or right after the
+            // write before: that one grows.
+            Some((at, buf)) if lo <= *at + buf.len() as u64 => buf.resize((hi - *at) as usize, 0),
+            _ => out.push((lo, vec![0u8; (hi - lo) as usize])),
+        }
+        let Some((at, buf)) = out.last_mut() else {
+            unreachable!("a write was just pushed or grown")
+        };
+        let i = (abs - *at) as usize;
+        buf[i..i + b.len()].copy_from_slice(&b);
+    }
+    if let Some((want_crc, want_len)) = want {
+        if want_len.is_some_and(|l| l != stored) || crc != want_crc {
+            return Err(bad(format!(
+                "its {stored} bytes' CRC-32 is {crc:#010x}, and the dump's is {want_crc:#010x} ({} bytes): the image is damaged (or a redacted copy), so the ESP can't be written back",
+                want_len.map_or("?".to_string(), |l| l.to_string())
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// The most bytes write-table zeroes for one imaged ESP: the dump images
+/// none bigger (`other::esp_image`).
+pub const ESP_ZERO_MAX: u64 = 4 << 30;
+
+/// The zeros go on in writes of this many bytes, from one buffer.
+const ZERO_STEP: usize = 1 << 20;
+
+/// The spans, as (byte offset, length), write-table zeroes before its
+/// writes: each partition the dump kept as its bytes (`esp_image`), whole.
+/// The image holds only the source's non-zero 512-byte runs, so between
+/// them the source had zeros; without this the target's old bytes would
+/// stay there (stale FAT and directory sectors: lost clusters, fsck errors,
+/// an ESP that isn't the source's).
+pub fn zero_spans(disk: &Value, size: u64) -> Result<Vec<(u64, u64)>, String> {
+    let ss = disk
+        .get("partition_table")
+        .and_then(|t| u(t, "sector_size"))
+        .unwrap_or(512);
+    if !(512..=65536).contains(&ss) || !ss.is_power_of_two() {
+        return Err(format!("sector size {ss} isn't a power of two in 512..=65536"));
+    }
+    let mut out = Vec::new();
+    for p in disk
+        .get("partitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("esp_image").is_some())
+    {
+        let n = u(p, "number").unwrap_or(0);
+        let start = u(p, "start_lba")
+            .unwrap_or(0)
+            .checked_mul(ss)
+            .ok_or("ESP start_lba overflows byte offset")?;
+        let len = u(p, "size_bytes")
+            .or_else(|| u(p, "sectors").and_then(|x| x.checked_mul(ss)))
+            .ok_or(format!("partition {n}'s esp_image: the partition has no size"))?;
+        if len % ss != 0 {
+            return Err(format!(
+                "partition {n}'s esp_image: the partition ({len} bytes) isn't whole {ss}-byte sectors"
+            ));
+        }
+        if len > ESP_ZERO_MAX {
+            return Err(format!(
+                "partition {n}'s esp_image: the partition ({len} bytes) is bigger than an imaged ESP can be ({ESP_ZERO_MAX})"
+            ));
+        }
+        if start == 0 || start.checked_add(len).is_none_or(|end| end > size) {
+            return Err(format!(
+                "partition {n}'s esp_image: the partition ({start}+{len} bytes) overlaps the table or exceeds device size"
+            ));
+        }
+        out.push((start, len));
+    }
+    Ok(out)
+}
+
+/// Where `write_to` writes: the device, or a test's recorder.
+trait WriteAt {
+    fn write_all_at(&mut self, b: &[u8], off: u64) -> std::io::Result<()>;
+}
+
+impl WriteAt for &std::fs::File {
+    fn write_all_at(&mut self, b: &[u8], off: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(*self, b, off)
+    }
+}
+
+/// The sector size write-table writes DISK's table in (`plan` checks it).
+fn sector_size(disk: &Value) -> u64 {
+    disk.get("partition_table")
+        .and_then(|t| u(t, "sector_size"))
+        .unwrap_or(512)
+}
+
+/// Writes onto F (DEV) ZEROS (`zero_spans`, in `ZERO_STEP` writes from one
+/// buffer) and then WRITES (`plan`'s), so an imaged ESP ends as the
+/// source's byte for byte.  Every write is whole SS-byte sectors, as a
+/// BSD's raw disk device takes only those; one that isn't is refused
+/// before anything is written.
+fn write_to(
+    f: &mut impl WriteAt,
+    dev: &str,
+    ss: u64,
+    zeros: &[(u64, u64)],
+    writes: &[(u64, Vec<u8>)],
+) -> Result<(), String> {
+    if ss == 0 || ZERO_STEP as u64 % ss != 0 {
+        return Err(format!("{dev}: sector size {ss} doesn't divide a zeroing write"));
+    }
+    if let Some((off, len)) = zeros
+        .iter()
+        .copied()
+        .chain(writes.iter().map(|(o, b)| (*o, b.len() as u64)))
+        .find(|(o, l)| o % ss != 0 || l % ss != 0)
+    {
+        return Err(format!(
+            "{dev}: a write of {len} bytes at {off} isn't whole {ss}-byte sectors"
+        ));
+    }
+    if !zeros.is_empty() {
+        let buf = vec![0u8; ZERO_STEP];
+        for &(at, len) in zeros {
+            let mut off = 0u64;
+            while off < len {
+                let n = (len - off).min(ZERO_STEP as u64) as usize;
+                f.write_all_at(&buf[..n], at + off).map_err(|e| {
+                    format!("{dev}: zeroing {n} bytes at {} (an imaged ESP): {e}", at + off)
+                })?;
+                off += n as u64;
+            }
+        }
+    }
+    for (off, b) in writes {
+        f.write_all_at(b, *off)
+            .map_err(|e| format!("{dev}: writing {} bytes at {off}: {e}", b.len()))?;
+    }
+    Ok(())
 }
 
 /// Whether E, from fsync on the device, says only that the device takes no
@@ -503,16 +825,14 @@ pub fn main(args: &[String]) -> u8 {
             size.parse()
                 .map_err(|_| format!("SIZE_BYTES {size:?} isn't a number"))?
         };
+        // Planned and checked whole before the device is opened.
         let writes = plan(d, size)?;
+        let zeros = zero_spans(d, size)?;
         let f = std::fs::OpenOptions::new()
             .write(true)
             .open(dev)
             .map_err(|e| format!("{dev}: {e}"))?;
-        for (off, b) in writes {
-            use std::os::unix::fs::FileExt;
-            f.write_all_at(&b, off)
-                .map_err(|e| format!("{dev}: writing {} bytes at {off}: {e}", b.len()))?;
-        }
+        write_to(&mut &f, dev, sector_size(d), &zeros, &writes)?;
         // File's flush does nothing: sync_all is what puts the table on
         // the disk, so its error is the write's (the cache took the writes,
         // the disk failed them), and the partition stage mustn't go on.
@@ -536,12 +856,29 @@ mod tests {
     use crate::bytes::MemSource;
     use crate::parttable::{Table, read_table};
 
-    fn apply(writes: &[(u64, Vec<u8>)], size: usize) -> Vec<u8> {
-        let mut img = vec![0u8; size];
-        for (off, b) in writes {
-            img[*off as usize..*off as usize + b.len()].copy_from_slice(b);
+    /// A device in memory that records each write's (offset, length).
+    struct Recorder {
+        img: Vec<u8>,
+        log: Vec<(u64, usize)>,
+    }
+
+    impl WriteAt for Recorder {
+        fn write_all_at(&mut self, b: &[u8], off: u64) -> std::io::Result<()> {
+            self.log.push((off, b.len()));
+            self.img[off as usize..off as usize + b.len()].copy_from_slice(b);
+            Ok(())
         }
-        img
+    }
+
+    /// WRITES onto a zeroed device of SIZE bytes, through `write_to` (so
+    /// each is whole 512-byte sectors at least).
+    fn apply(writes: &[(u64, Vec<u8>)], size: usize) -> Vec<u8> {
+        let mut r = Recorder {
+            img: vec![0u8; size],
+            log: vec![],
+        };
+        write_to(&mut r, "mem", 512, &[], writes).unwrap();
+        r.img
     }
 
     const GPT: &str = r#"{"name": "vtbd0", "size_bytes": 16777216, "partition_table": {"type": "gpt", "sector_size": 512, "disk_guid": "d837c5f1-d686-11f1-83e1-03e680c1a8f0", "first_usable_lba": 40, "last_usable_lba": 32727, "entry_count": 128, "entry_size": 128,
@@ -591,6 +928,94 @@ mod tests {
             assert_eq!(&img[40 * 512..40 * 512 + 3], b"BTX");
         }
         assert!(plan(&d, 8 << 20).unwrap_err().contains("smaller"));
+    }
+
+    /// A hybrid MBR's entries go back slot for slot (audit cmds-4, fit-1):
+    /// type, active flag, start, length and the recorded CHS bytes, an
+    /// empty slot left empty, CHS computed where the dump has none; on a
+    /// bigger device only an 0xEE entry that reached the source's end
+    /// follows the device's; an extended entry is left out.
+    #[test]
+    fn a_hybrid_mbr_goes_back_slot_for_slot() {
+        let pm = crate::json::parse(
+            r#"[{"number": 1, "start_lba": 2048, "sectors": 20480, "type": "0x0c", "bootable": true, "chs_start": "202100", "chs_end": "fe3f05"},
+                {"number": 2, "start_lba": 1, "sectors": 2047, "type": "0xee", "bootable": false, "chs_start": "000200", "chs_end": "1f2000"},
+                {"number": 4, "start_lba": 22528, "sectors": 100, "type": "0x83", "bootable": false}]"#,
+        )
+        .unwrap();
+        let pm = pm.as_array().unwrap();
+        let le = |n: u32| n.to_le_bytes();
+        let entry = |boot: u8, c0: [u8; 3], ty: u8, c1: [u8; 3], start: u32, n: u32| {
+            let mut e = vec![boot];
+            e.extend(c0);
+            e.push(ty);
+            e.extend(c1);
+            e.extend(le(start));
+            e.extend(le(n));
+            e
+        };
+        let a = pmbr_area(pm, 32768, 32768);
+        assert!(a.left_out.is_empty(), "{:?}", a.left_out);
+        assert_eq!(a.bytes[0..16], entry(0x80, [0x20, 0x21, 0], 0x0c, [0xfe, 0x3f, 5], 2048, 20480)[..]);
+        assert_eq!(a.bytes[16..32], entry(0, [0, 2, 0], 0xee, [0x1f, 0x20, 0], 1, 2047)[..]);
+        assert_eq!(a.bytes[32..48], [0u8; 16]);
+        assert_eq!(a.bytes[48..64], entry(0, chs(22528), 0x83, chs(22627), 22528, 100)[..]);
+        // A bigger device: the 0xEE entry didn't reach the end, so stays.
+        assert_eq!(pmbr_area(pm, 32768, 65536).bytes, a.bytes);
+        // One that did reaches the new end, its CHS end with it.
+        let whole = crate::json::parse(
+            r#"[{"number": 1, "start_lba": 1, "sectors": 32767, "type": "0xee", "chs_start": "000200", "chs_end": "ffffff"},
+                {"number": 3, "start_lba": 2048, "sectors": 8, "type": "0x05", "extended": true}]"#,
+        )
+        .unwrap();
+        let b = pmbr_area(whole.as_array().unwrap(), 32768, 65536);
+        assert_eq!(b.bytes[0..16], entry(0, [0, 2, 0], 0xee, chs(65535), 1, 65535)[..]);
+        assert_eq!(b.bytes[32..48], [0u8; 16]);
+        assert_eq!(b.left_out, vec!["entry 3 (type 0x05, an extended partition)"]);
+        // The same size: the source's own figures, all of them.
+        let c = pmbr_area(whole.as_array().unwrap(), 32768, 32768);
+        assert_eq!(c.bytes[0..16], entry(0, [0, 2, 0], 0xee, [0xff; 3], 1, 32767)[..]);
+        // Past CHS's reach on both disks, the recorded CHS end stays.
+        let past = crate::json::parse(
+            r#"[{"number": 1, "start_lba": 1, "sectors": 19999999, "type": "0xee", "chs_start": "000200", "chs_end": "feffff"}]"#,
+        )
+        .unwrap();
+        let d = pmbr_area(past.as_array().unwrap(), 20_000_000, 40_000_000);
+        assert_eq!(d.bytes[5..8], [0xfe, 0xff, 0xff]);
+        assert_eq!(d.bytes[12..16], le(39_999_999));
+    }
+
+    /// write-table writes the hybrid MBR beside the GPT as the dump has it.
+    #[test]
+    fn write_table_keeps_a_hybrid_mbr() {
+        let hy = GPT.replace(
+            r#""entries": [{"number": 1, "start_lba": 1, "sectors": 32767, "type": "0xee", "bootable": true, "uuid": "00000000-01"}]"#,
+            r#""entries": [{"number": 1, "start_lba": 2048, "sectors": 30680, "type": "0xa5", "bootable": true, "uuid": "00000000-01", "chs_start": "012233", "chs_end": "445566"},
+                           {"number": 3, "start_lba": 1, "sectors": 32767, "type": "0xee", "bootable": false, "uuid": "00000000-03"}]"#,
+        );
+        assert_ne!(hy, GPT);
+        let d = crate::json::parse(&hy).unwrap();
+        let img = apply(&plan(&d, 16_777_216).unwrap(), 16_777_216);
+        let Some(Table::Gpt { pmbr, gpt }) = read_table(&MemSource(img.clone()), 512) else {
+            panic!("no GPT")
+        };
+        assert_eq!(gpt.parts.len(), 2);
+        let got: Vec<_> = pmbr
+            .parts
+            .iter()
+            .map(|p| (p.number, p.boot_flag, p.ptype, p.start, p.sectors, p.chs))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, 0x80, 0xa5, 2048, 30680, [1, 0x22, 0x33, 0x44, 0x55, 0x66]),
+                (3, 0, 0xee, 1, 32767, {
+                    let (a, b) = (chs(1), chs(32767));
+                    [a[0], a[1], a[2], b[0], b[1], b[2]]
+                }),
+            ]
+        );
+        assert_eq!(&img[462..478], &[0u8; 16]);
     }
 
     #[test]
@@ -848,6 +1273,280 @@ mod tests {
         }
     }
 
+    /// An imaged ESP (`esp_image`: only the source's non-zero 512-byte
+    /// runs) goes onto a target full of old bytes: write-table zeroes the
+    /// partition's whole span first, so the gaps between the runs come
+    /// back as the source's zeros, not as stale FAT sectors, and the
+    /// partition ends byte-identical to the source's; the bytes past its
+    /// end are left alone.  The chunks are the dump's own (other::esp_image
+    /// of the source), the span bigger than one zeroing write and not a
+    /// whole number of them, on 512- and 4096-byte sectors, through
+    /// write-table's own main.
+    #[test]
+    fn an_imaged_esp_over_junk_ends_as_the_source() {
+        use crate::json::Obj;
+        for ss in [512u64, 4096] {
+            let size = 16u64 << 20;
+            let start = (1 << 20) / ss;
+            let sectors = (3 << 20) / ss + 3;
+            let (at, len) = ((start * ss) as usize, (sectors * ss) as usize);
+            // The source disk: an ESP of a boot sector, a FAT, a directory
+            // and file data among zeros, and its last sector not zero.
+            let mut src = vec![0u8; size as usize];
+            let esp = &mut src[at..at + len];
+            esp[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
+            esp[3..11].copy_from_slice(b"BSD4.4  ");
+            esp[510] = 0x55;
+            esp[511] = 0xaa;
+            esp[1024..1028].copy_from_slice(&[0xf8, 0xff, 0xff, 0x0f]);
+            esp[5000..5100].fill(0x41);
+            esp[(1 << 20) + 7..(1 << 20) + 300].fill(0x42);
+            esp[len - 3] = 0x43;
+            let mut json = Obj::new();
+            json.put("type", crate::parttable::ESP);
+            let f = crate::other::Found {
+                name: "vtbd0p1".into(),
+                number: 1,
+                start: start * ss,
+                size: len as u64,
+                json,
+                contents: vec![],
+            };
+            let mut extra = Obj::new();
+            crate::other::esp_image(&MemSource(src.clone()), &f, &[], &mut extra);
+            let img = extra.build();
+            let chunks = img.get("esp_image").expect("an esp_image");
+            let d = crate::json::parse(&format!(
+                r#"{{"name": "vtbd0", "size_bytes": {size}, "partition_table": {{"type": "dos", "sector_size": {ss}}},
+                  "partitions": [{{"number": 1, "start_lba": {start}, "sectors": {sectors}, "size_bytes": {len}, "type": "0xef",
+                    "content": {{"type": "vfat"}}, "esp_image": {}}}]}}"#,
+                chunks.compact()
+            ))
+            .unwrap();
+            assert_eq!(zero_spans(&d, size).unwrap(), vec![(at as u64, len as u64)]);
+            let t = crate::testutil::TempDir::new("writetable-esp");
+            let dev = t.path().join("dev");
+            let junk: Vec<u8> = (0..size).map(|i| (i % 251) as u8 | 1).collect();
+            std::fs::write(&dev, &junk).unwrap();
+            let layout = t.path().join("layout.json");
+            std::fs::write(
+                &layout,
+                format!(r#"{{"storage": {{"disks": [{}]}}}}"#, d.compact()),
+            )
+            .unwrap();
+            let arg = |p: &std::path::Path| p.to_string_lossy().into_owned();
+            assert_eq!(
+                main(&[arg(&layout), "vtbd0".into(), arg(&dev), size.to_string()]),
+                0,
+                "{ss}"
+            );
+            let out = std::fs::read(&dev).unwrap();
+            assert!(out[at..at + len] == src[at..at + len], "{ss}: the ESP isn't the source's");
+            assert!(out[at + len..] == junk[at + len..], "{ss}: past the ESP");
+            assert!(out[ss as usize..at] == junk[ss as usize..at], "{ss}: before the ESP");
+        }
+    }
+
+    /// The spans write-table zeroes: only an imaged ESP's (an empty image,
+    /// an all-zero ESP, included), whole; one with no size, bigger than an
+    /// imaged ESP can be, or past the device's end is refused.
+    #[test]
+    fn zero_spans_are_the_imaged_esps_only() {
+        let disk = |parts: &str| {
+            crate::json::parse(&format!(
+                r#"{{"size_bytes": 8388608, "partition_table": {{"type": "gpt", "sector_size": 512}}, "partitions": [{parts}]}}"#
+            ))
+            .unwrap()
+        };
+        let d = disk(
+            r#"{"number": 1, "start_lba": 40, "sectors": 100, "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
+               {"number": 2, "start_lba": 140, "sectors": 200, "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "esp_image": []},
+               {"number": 3, "start_lba": 340, "size_bytes": 4096, "sectors": 8, "type": "0xef", "esp_image": [{"offset": 0, "b64": "QlRY"}]}"#,
+        );
+        assert_eq!(
+            zero_spans(&d, 8 << 20).unwrap(),
+            vec![(140 * 512, 200 * 512), (340 * 512, 4096)]
+        );
+        assert!(zero_spans(&disk(""), 8 << 20).unwrap().is_empty());
+        for (p, why) in [
+            (r#"{"number": 1, "start_lba": 40, "esp_image": []}"#, "no size"),
+            (
+                r#"{"number": 1, "start_lba": 40, "sectors": 8388609, "esp_image": []}"#,
+                "bigger than an imaged ESP",
+            ),
+            (
+                r#"{"number": 1, "start_lba": 16000, "sectors": 400, "esp_image": []}"#,
+                "exceeds device size",
+            ),
+            (r#"{"number": 1, "start_lba": 0, "sectors": 4, "esp_image": []}"#, "overlaps the table"),
+        ] {
+            let e = zero_spans(&disk(p), 8 << 20).unwrap_err();
+            assert!(e.contains(why), "{p}: {e}");
+        }
+    }
+
+    /// A FreeBSD raw disk device takes only whole sectors (EINVAL
+    /// otherwise): an imaged ESP's 512-byte runs go on in whole `ss`-byte
+    /// sectors, two runs sharing one 4096-byte sector merged into one write
+    /// with the source's zeros between them, never a chunk padded by
+    /// itself; so does a GRUB gap that ends inside a sector.  Every write
+    /// write_to issues (zeros, table, ESP, gap) is whole sectors, on 512-
+    /// and 4096-byte sectors, and over a target full of old bytes the ESP
+    /// ends byte-identical to the source's, the bytes past it untouched.
+    #[test]
+    fn an_imaged_esp_goes_on_in_whole_sectors() {
+        use crate::json::Obj;
+        for ss in [512u64, 4096] {
+            let size = 8u64 << 20;
+            let start = (1 << 20) / ss;
+            let len = 2u64 << 20;
+            let at = (start * ss) as usize;
+            // Runs: two sharing the first 4096-byte sector (a zero block
+            // between), one ending a sector and one starting the next,
+            // one alone deep in, one across the producer's 1 MiB step, and
+            // the partition's last block.
+            let mut src = vec![0u8; size as usize];
+            let esp = &mut src[at..at + len as usize];
+            for (o, n, v) in [
+                (0usize, 512usize, 0x11u8),
+                (1024, 1024, 0x22),
+                (2 * 4096 - 512, 512, 0x33),
+                (2 * 4096, 512, 0x44),
+                (40960 + 1536, 512, 0x55),
+                ((1 << 20) - 512, 1024, 0x66),
+                (len as usize - 512, 512, 0x77),
+            ] {
+                esp[o..o + n].fill(v);
+                esp[o + 7] = 0; // not all one byte
+            }
+            let mut json = Obj::new();
+            json.put("type", crate::parttable::ESP);
+            let f = crate::other::Found {
+                name: "da0p1".into(),
+                number: 1,
+                start: start * ss,
+                size: len,
+                json,
+                contents: vec![],
+            };
+            let mut extra = Obj::new();
+            crate::other::esp_image(&MemSource(src.clone()), &f, &[], &mut extra);
+            let img = extra.build();
+            let chunks = img.get("esp_image").expect("an esp_image");
+            assert!(chunks.as_array().unwrap().len() >= 7, "{ss}: the runs");
+            let gap = crate::bytes::base64(&[0x5au8; 600]);
+            let d = crate::json::parse(&format!(
+                r#"{{"name": "da0", "size_bytes": {size}, "partition_table": {{"type": "dos", "sector_size": {ss}}},
+                  "boot_code": {{"gap_b64": "{gap}"}},
+                  "partitions": [{{"number": 1, "start_lba": {start}, "sectors": {}, "type": "0xef", "esp_image": {}}}]}}"#,
+                len / ss,
+                chunks.compact()
+            ))
+            .unwrap();
+            let writes = plan(&d, size).unwrap();
+            let zeros = zero_spans(&d, size).unwrap();
+            let junk: Vec<u8> = (0..size).map(|i| (i % 253) as u8 | 0x80).collect();
+            let mut r = Recorder {
+                img: junk.clone(),
+                log: vec![],
+            };
+            write_to(&mut r, "mem", ss, &zeros, &writes).unwrap();
+            for &(o, l) in &r.log {
+                assert!(o % ss == 0 && l as u64 % ss == 0, "{ss}: a write of {l} at {o}");
+            }
+            let out = &r.img;
+            assert!(out[at..at + len as usize] == src[at..at + len as usize], "{ss}: the ESP");
+            assert!(out[at + len as usize..] == junk[at + len as usize..], "{ss}: past the ESP");
+            // The gap: its bytes, then zeros to the end of its sector.
+            let g = ss as usize;
+            assert_eq!(&out[g..g + 600], &[0x5au8; 600][..], "{ss}: the gap");
+            let gpad = 600usize.div_ceil(g) * g;
+            assert!(out[g + 600..g + gpad].iter().all(|&b| b == 0), "{ss}: the gap's sector");
+            assert!(out[g + gpad..at] == junk[g + gpad..at], "{ss}: between the gap and the ESP");
+            // The ESP's writes: the two runs in the first 4096-byte sector
+            // are one write at 4096, as are the runs either side of a
+            // sector boundary; no ESP write is bigger than its runs' sectors.
+            let esp_writes: Vec<(u64, usize)> = writes
+                .iter()
+                .filter(|(o, _)| *o >= at as u64)
+                .map(|(o, b)| (*o - at as u64, b.len()))
+                .collect();
+            if ss == 4096 {
+                assert_eq!(
+                    esp_writes,
+                    vec![
+                        (0, 3 * 4096),
+                        (40960, 4096),
+                        ((1 << 20) - 4096, 2 * 4096),
+                        (len - 4096, 4096)
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    esp_writes,
+                    vec![
+                        (0, 512),
+                        (1024, 1024),
+                        (2 * 4096 - 512, 1024),
+                        (40960 + 1536, 512),
+                        ((1 << 20) - 512, 1024),
+                        (len - 512, 512)
+                    ]
+                );
+            }
+            // The in-memory path ends the same over zeros.
+            assert!(apply(&writes, size as usize)[at..at + len as usize] == src[at..at + len as usize]);
+        }
+    }
+
+    /// write_to refuses a write that isn't whole sectors before it writes
+    /// anything.
+    #[test]
+    fn write_to_refuses_a_part_sector_before_writing() {
+        let mut r = Recorder {
+            img: vec![7u8; 16384],
+            log: vec![],
+        };
+        let e = write_to(&mut r, "mem", 4096, &[(4096, 4096)], &[(0, vec![1; 4096]), (8192, vec![1; 512])])
+            .unwrap_err();
+        assert!(e.contains("whole 4096-byte sectors"), "{e}");
+        assert!(r.log.is_empty());
+        let e = write_to(&mut r, "mem", 512, &[(100, 512)], &[]).unwrap_err();
+        assert!(e.contains("whole 512-byte sectors"), "{e}");
+        assert!(r.log.is_empty());
+    }
+
+    /// A chunk write-table can't write as the source's is refused, not
+    /// skipped (the span is zeroed first, so a skipped one would leave the
+    /// ESP empty or torn): no b64, b64 that isn't base64, bytes a bug
+    /// report left out, no offset, chunks that overlap, an image that is
+    /// null or not a list, a partition that isn't whole sectors.
+    #[test]
+    fn a_malformed_esp_image_is_refused() {
+        let d = |img: &str, extra: &str| {
+            crate::json::parse(&format!(
+                r#"{{"size_bytes": 8388608, "partition_table": {{"type": "dos", "sector_size": 512}},
+                  "partitions": [{{"number": 1, "start_lba": 2048, "sectors": 4096, {extra} "type": "0xef", "esp_image": {img}}}]}}"#
+            ))
+            .unwrap()
+        };
+        assert!(plan(&d(r#"[{"offset": 0, "b64": "QlRY"}]"#, ""), 8 << 20).is_ok());
+        assert!(plan(&d("[]", ""), 8 << 20).is_ok());
+        for (img, extra, why) in [
+            (r#"[{"offset": 0}]"#, "", "chunk 0 has no b64"),
+            (r#"[{"offset": 0, "b64": "QlRY"}, {"offset": 512, "b64": "!!not base64!!"}]"#, "", "the chunk at 512 isn't base64"),
+            (r#"[{"offset": 0, "b64_omitted": {"bytes": 6000}}]"#, "", "left out"),
+            (r#"[{"b64": "QlRY"}]"#, "", "chunk 0 has no offset"),
+            (r#"[{"offset": 0, "b64": "QlRYQlRY"}, {"offset": 4, "b64": "QlRY"}]"#, "", "overlaps"),
+            ("null", "", "isn't a list"),
+            (r#"{"offset": 0, "b64": "QlRY"}"#, "", "isn't a list"),
+            ("[]", r#""size_bytes": 1000,"#, "isn't whole 512-byte sectors"),
+        ] {
+            let e = plan(&d(img, extra), 8 << 20).unwrap_err();
+            assert!(e.contains(why) && e.contains("partition 1"), "{img}: {e}");
+        }
+    }
+
     /// `RustAudit1` H7-11: an fsync error is write-table's, except one that
     /// says the device takes no fsync.
     #[test]
@@ -887,4 +1586,135 @@ mod tests {
             "partition 1: a bad GUID"
         );
     }
+
+    // ---- Audit 2026-12-14, integer math and sizes (r2numbers) --------------
+
+    /// The layout of a 16 MiB GPT disk wd0 (SS-byte sectors) whose one
+    /// partition, at 1 MiB, is an unmounted ESP holding ESP: its `esp_image`
+    /// is what a dump keeps of that disk (`other::esp_image`).  With the
+    /// ESP's byte offset and the disk's size.
+    fn imaged_esp(ss: u64, esp: &[u8]) -> (Value, usize, usize) {
+        let (at, size) = (1usize << 20, 16usize << 20);
+        let mut src = vec![0u8; size];
+        src[at..at + esp.len()].copy_from_slice(esp);
+        let found = crate::other::Found {
+            name: "dk0".into(),
+            number: 1,
+            start: at as u64,
+            size: esp.len() as u64,
+            json: crate::json::Obj::new().set("type", crate::parttable::ESP),
+            contents: Vec::new(),
+        };
+        let mut extra = crate::json::Obj::new();
+        crate::other::esp_image(&MemSource(src), &found, &[], &mut extra);
+        let chunks = extra
+            .0
+            .into_iter()
+            .find(|(k, _)| k == "esp_image")
+            .unwrap()
+            .1;
+        let mut d = crate::json::parse(&format!(
+            r#"{{"name": "wd0", "size_bytes": {size}, "partition_table": {{"type": "gpt", "sector_size": {ss}, "disk_guid": "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f9"}},
+              "partitions": [{{"number": 1, "start_lba": {}, "sectors": {}, "size_bytes": {}, "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "uuid": "11111111-2222-4333-8444-555555555555"}}]}}"#,
+            at as u64 / ss,
+            esp.len() as u64 / ss,
+            esp.len()
+        ))
+        .unwrap();
+        d.at_mut(&["partitions", "0"])
+            .unwrap()
+            .put("esp_image", chunks);
+        (d, at, size)
+    }
+
+    /// Audit r2numbers-1: an imaged ESP is to come back byte for byte
+    /// (`esp_image`: "write back as they were"), also on a used disk, the
+    /// source's own after a bad upgrade say.  The dump keeps the non-zero
+    /// sectors, so what was zero on the source must be made zero again:
+    /// neither `--erase` (the disk's first MiB, or its signatures) nor a
+    /// format stage does it.
+    #[test]
+    fn audit_r2numbers1_an_imaged_esp_goes_back_whole_onto_a_used_disk() {
+        // 2 MiB: a boot sector, a zero sector, a FAT sector, a zeroed rest
+        // of the FAT, and at 1 MiB a loader with a zero-filled stretch.
+        let mut esp = vec![0u8; 4096 * 512];
+        esp[..512].fill(0x11);
+        esp[2 * 512..3 * 512].fill(0xf8);
+        esp[2048 * 512..2056 * 512].fill(0x22);
+        esp[2064 * 512..2072 * 512].fill(0x33);
+        let (d, at, size) = imaged_esp(512, &esp);
+        let t = crate::testutil::TempDir::new("audit-r2numbers1");
+        let layout = t.path().join("l.json");
+        let dev = t.path().join("dev");
+        std::fs::write(
+            &layout,
+            format!(r#"{{"storage": {{"disks": [{}]}}}}"#, d.compact()),
+        )
+        .unwrap();
+        // write-table as load runs it, onto a device that held OLD bytes:
+        // the ESP's 512-byte sectors that aren't the source's after it.
+        let restored_onto = |old: u8| -> Vec<usize> {
+            std::fs::write(&dev, vec![old; size]).unwrap();
+            let args = [
+                layout.display().to_string(),
+                "wd0".into(),
+                dev.display().to_string(),
+                size.to_string(),
+            ];
+            assert_eq!(main(&args), 0);
+            let img = std::fs::read(&dev).unwrap();
+            esp.chunks(512)
+                .zip(img[at..at + esp.len()].chunks(512))
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        // Control: a blank disk.
+        assert_eq!(restored_onto(0), Vec::<usize>::new());
+        let wrong = restored_onto(0xaa);
+        assert!(
+            wrong.is_empty(),
+            "{} of the ESP's 4096 sectors keep the used disk's bytes (all of them zero on the source: {}): sector 1 {}, the loader's zero stretch (2056..2064) {}",
+            wrong.len(),
+            wrong
+                .iter()
+                .all(|&i| crate::bytes::is_zero(&esp[i * 512..(i + 1) * 512])),
+            wrong.contains(&1),
+            (2056..2064).all(|i| wrong.contains(&i)),
+        );
+    }
+
+    /// Audit r2numbers-4: NetBSD's and OpenBSD's raw disk devices, which
+    /// write-table writes, take only whole sectors (EINVAL else), and
+    /// OpenBSD's only ones that start on a sector too.  On a 4Kn disk an
+    /// imaged ESP's writes must be so, as the table's are: a FAT's boot
+    /// sector and first FAT sector are zero past byte 512.
+    #[test]
+    fn audit_r2numbers4_a_4kn_esp_image_is_written_in_whole_sectors() {
+        const SS: usize = 4096;
+        let mut esp = vec![0u8; 512 * SS];
+        esp[..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
+        esp[11..13].copy_from_slice(&(SS as u16).to_le_bytes());
+        esp[510..512].copy_from_slice(&[0x55, 0xaa]);
+        esp[SS..SS + 4].copy_from_slice(&[0xf8, 0xff, 0xff, 0x0f]);
+        // A file's sector whose data starts 512 bytes in.
+        esp[3 * SS + 512..3 * SS + 1024].fill(0x22);
+        let (d, at, size) = imaged_esp(SS as u64, &esp);
+        let writes = plan(&d, size as u64).unwrap();
+        // Control: the writes make the source's ESP (on a blank disk).
+        assert_eq!(&apply(&writes, size)[at..at + esp.len()], &esp[..]);
+        let bad: Vec<(u64, usize)> = writes
+            .iter()
+            .filter(|(off, b)| off % SS as u64 != 0 || b.len() % SS != 0)
+            .map(|(off, b)| (*off, b.len()))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "writes (offset, length) that a 4096-byte-sector raw device refuses (the ESP is at {at}): {bad:?}"
+        );
+    }
 }
+
+#[cfg(test)]
+mod esp_tests;

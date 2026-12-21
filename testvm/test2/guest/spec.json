@@ -2649,6 +2649,33 @@
     "established": false
    }
   },
+  "rocky10-thinlvm": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-rocky.sh",
+    "testvm/rocky/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
   "sculpt2610": {
    "kind": "sculpt",
    "plat": "sculpt",

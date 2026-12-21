@@ -188,6 +188,7 @@ kinoite44)  cmd=(asm $T/make-fedora.sh --ostree quay.io/fedora/fedora-kinoite:44
 rocky10)    cmd=(asm $T/make-rocky.sh 10.0 "$W") ;;
 rocky10-lvm) cmd=(asm $T/make-rocky.sh --lvm 10.0 "$W") ;;
 rocky10-raid5) cmd=(asm $T/make-rocky.sh --raid5 10.0 "$W") ;;
+rocky10-thinlvm) cmd=(asm $T/make-rocky.sh --thinlvm 10.0 "$W") ;;
 tumbleweed) cmd=(asm $T/make-opensuse.sh 20261030 "$W") ;;
 # leap16: Agama from Leap 16.1's offline ISO (Build60.2, pinned in
 # make-opensuse.sh), its .sha512(.asc) in /bkoscratch/rebuild-inputs/leap16;

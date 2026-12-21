@@ -3,9 +3,10 @@
 # Enterprise Linux): an unattended Kickstart install from an official minimal
 # ISO into a qcow2 disk image, under QEMU with KVM.
 #
-# Usage: ./make-rocky.sh [--lvm | --raid5] VERSION WORK_DIR
+# Usage: ./make-rocky.sh [--lvm | --thinlvm | --raid5] VERSION WORK_DIR
 #   e.g. ./make-rocky.sh 10.0 vms/rocky10
 #        ./make-rocky.sh --lvm 10.0 vms/rocky10-lvm
+#        ./make-rocky.sh --thinlvm 10.0 vms/rocky10-thinlvm
 #        ./make-rocky.sh --raid5 10.0 vms/rocky10-raid5
 #
 # VERSION is a Rocky release in https://dl.rockylinux.org/vault/rocky/.
@@ -24,8 +25,13 @@
 # vault's copy of VERSION; see rocky/ks.cfg.  --lvm: rockyN-lvm instead (its
 # disk rockyN-lvm.qcow2), laid out as the installer does by itself
 # (autopart --type=lvm: on BIOS, GPT with a BIOS boot partition, /boot XFS,
-# and volume group rl_rockyN-lvm with / XFS and swap).  Rocky 10 needs an x86-64-v3 CPU
-# (AVX2 and friends).  --raid5: rockyN-raid5, on three 16 GiB disks
+# and volume group rl_rockyN-lvm with / XFS and swap).  --thinlvm:
+# rockyN-thinlvm, the installer's thin layout (autopart --type=thinp: the
+# same GPT, BIOS boot partition and /boot XFS, and volume group
+# rl_rockyN-thinlvm with a thin pool holding / XFS as a thin LV, and swap
+# beside it), with device-mapper-persistent-data so the initramfs can
+# check the pool (rocky/storage-thinlvm.ks).  Rocky 10 needs an x86-64-v3
+# CPU (AVX2 and friends).  --raid5: rockyN-raid5, on three 16 GiB disks
 # (rockyN-raid5.qcow2, -b and -c, each with the snapshot; vm-run-options
 # gives vm-run the other two): MBR on each, /boot (XFS) on md RAID1 across
 # all three, and md RAID5 across the rest of each holding volume group
@@ -50,11 +56,18 @@ INSTALL_TIMEOUT=1800
 here=$(dirname "$(realpath "$0")")
 die() { echo "make-rocky: $*" >&2; exit 1; }
 
-lvm=no raid5=no
-[[ ${1:-} == --lvm ]] && { lvm=yes; shift; }
-[[ ${1:-} == --raid5 ]] && { raid5=yes; shift; }
-[[ $# -eq 2 ]] || die "usage: $0 [--lvm | --raid5] VERSION WORK_DIR"
-[[ $lvm == yes && $raid5 == yes ]] && die "--lvm and --raid5 are two layouts"
+lvm=no thinlvm=no raid5=no
+while [[ ${1:-} == --* ]]; do
+    case $1 in
+        --lvm) lvm=yes ;;
+        --thinlvm) thinlvm=yes ;;
+        --raid5) raid5=yes ;;
+        *) die "unknown option $1" ;;
+    esac
+    shift
+done
+[[ $# -eq 2 ]] || die "usage: $0 [--lvm | --thinlvm | --raid5] VERSION WORK_DIR"
+[[ $lvm$thinlvm$raid5 == *yes*yes* ]] && die "--lvm, --thinlvm and --raid5 are three layouts; pick one"
 version=$1
 [[ $version =~ ^[0-9]+\.[0-9]+$ ]] || die "VERSION looks like 10.0, not '$version'"
 major=${version%%.*}
@@ -63,6 +76,7 @@ key_fpr=${RELEASE_KEYS[$major]:-}
 ISO=Rocky-$version-x86_64-minimal.iso
 guest_name=rocky$major
 [[ $lvm == yes ]] && guest_name=rocky$major-lvm
+[[ $thinlvm == yes ]] && guest_name=rocky$major-thinlvm
 [[ $raid5 == yes ]] && guest_name=rocky$major-raid5
 DISK=$guest_name.qcow2
 # --raid5: the two disks after the first.
@@ -124,6 +138,18 @@ if [[ $lvm == yes ]]; then
          skip && /^# PARTITIONING-END$/ { skip = 0; next }
          !skip' "$work/www/ks.cfg" >"$work/www/ks.lvm" && mv "$work/www/ks.lvm" "$work/www/ks.cfg"
     grep -q '^autopart --type=lvm$' "$work/www/ks.cfg" && ! grep -q '^part ' "$work/www/ks.cfg" ||
+        die "ks.cfg's partitioning not replaced"
+fi
+if [[ $thinlvm == yes ]]; then
+    # The lines from zerombr to PARTITIONING-END give way to
+    # storage-thinlvm.ks; thin_check and friends join the packages.
+    awk -v f="$here/rocky/storage-thinlvm.ks" '/^zerombr$/ { skip = 1; while ((getline l < f) > 0) print l; next }
+         skip && /^# PARTITIONING-END$/ { skip = 0; next }
+         !skip
+         /^@\^minimal-environment$/ { print "device-mapper-persistent-data" }' "$work/www/ks.cfg" >"$work/www/ks.thin" &&
+        mv "$work/www/ks.thin" "$work/www/ks.cfg"
+    grep -q '^autopart --type=thinp$' "$work/www/ks.cfg" && ! grep -q '^part ' "$work/www/ks.cfg" &&
+        grep -q '^device-mapper-persistent-data$' "$work/www/ks.cfg" ||
         die "ks.cfg's partitioning not replaced"
 fi
 if [[ $raid5 == yes ]]; then

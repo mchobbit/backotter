@@ -13,6 +13,14 @@
 # (scrollbar = true, for submenus longer than 11 rows) uses the "center" slice,
 # which takes its width from the menu; the default "east" slice draws in the menu
 # box's right border, which this theme does not have.
+#
+# The terminal window (gfxterm's, under gfxmenu) is everything below the logo, full
+# width, no border: GRUB shows it after Enter while it loads the kernel and initrd,
+# and for "c" and "e" (80 columns at 640x480).  GRUB's default is a box 70% of the
+# screen each way, centred, which cut into the logo.  It is drawn in gfxterm's
+# background colour, which the menu's head sets to #1F2937 with background_color
+# (make-img.sh, GFX_CFG; GRUB's default is black): so after Enter the menu goes
+# and the logo stays on the plain background until the kernel takes the screen.
 
 title-text: ""
 desktop-color: "#1F2937"
@@ -21,6 +29,11 @@ message-font: "GNU Unifont Regular 16"
 message-color: "#F3F4F6"
 message-bg-color: "#1F2937"
 terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "152"
+terminal-width: "100%"
+terminal-height: "100%-152"
+terminal-border: "0"
 
 + image {
     left = 50%-240

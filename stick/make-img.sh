@@ -446,17 +446,24 @@ BOOT_ENV_CFG=${BOOT_ENV_CFG//$'@SERIAL_KEYS@\n'/$SERIAL_KEYS}
 # missing or bad PNG is not silent (an error and a 10 s "Press any key" at
 # every menu level), hence the check below.  The theme is exported:
 # submenus see only exported variables, and Other Options... would be plain.
+# background_color (gfxterm_background: built into the signed grubx64.efi,
+# in the ISO's i386-pc) paints gfxterm's window in the theme's #1F2937, not
+# black: GRUB shows that window after Enter while it loads the kernel and
+# initrd (theme.txt puts it below the logo), and for "c" and "e".  It needs
+# gfxterm's video mode, so it comes after --append.  The colour is quoted:
+# a bare # starts a comment.
 GFX_CFG=
 theme_src=$(dirname "$0")/grub/themes/bko
 if [[ $arch == amd64 ]]; then
     IFS= read -r -d '' GFX_CFG <<'EOF' || true
 # BackOtter's theme (docs/design/plymouth.md, "GRUB theme"); bko_menu=text in boot.env keeps the plain menu.
-if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi
+if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; insmod gfxterm_background; fi
 set gfxmode=auto
 if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then
     if loadfont unicode; then
         if terminal_output --append gfxterm; then
             terminal_output --remove console
+            background_color "#1F2937"
             set theme=$prefix/themes/bko/theme.txt
             export theme
         fi

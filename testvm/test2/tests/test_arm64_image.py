@@ -222,11 +222,12 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
         return (f'{ind}menuentry "{title}" --id {eid} {{\n{ind}    {pc_text if text and amd64 else "set gfxpayload=keep"}\n'
                 f"{ind}    linux  /casper/vmlinuz layerfs-path=x.squashfs hostname=backotter nopersistent $bko_media "
                 f"$bko_test_args {words} ---\n{ind}    initrd /casper/initrd\n{ind}}}\n")
-    gfx = ('if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi\n'
+    gfx = ('if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; insmod gfxterm_background; fi\n'
            "set gfxmode=auto\n"
            'if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then\n'
            "    if loadfont unicode; then\n        if terminal_output --append gfxterm; then\n"
-           "            terminal_output --remove console\n            set theme=$prefix/themes/bko/theme.txt\n"
+           '            terminal_output --remove console\n            background_color "#1F2937"\n'
+           "            set theme=$prefix/themes/bko/theme.txt\n"
            "            export theme\n        fi\n    fi\nfi\n") if amd64 else ""
 
     def hidden(text):
@@ -1985,18 +1986,20 @@ class MakeImgMenu(unittest.TestCase):
                or "vbe" in ln]
         if arch == "amd64":
             block = [
-                'if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi',
+                'if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; insmod gfxterm_background; fi',
                 "set gfxmode=auto",
                 'if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then',
                 "if loadfont unicode; then",
                 "if terminal_output --append gfxterm; then",
                 "terminal_output --remove console",
+                # gfxterm's window (after Enter, "c", "e") in the theme's background, not black (PL10 F4).
+                'background_color "#1F2937"',
                 "set theme=$prefix/themes/bko/theme.txt",
                 "export theme",
                 "fi", "fi", "fi"]
             at = stripped.index(block[0])
             self.assertEqual(stripped[at:at + len(block)], block)
-            self.assertEqual(gfx, [at, at + 1, at + 2, at + 4, at + 6, at + 7], head)
+            self.assertEqual(gfx, [at, at + 1, at + 2, at + 4, at + 7, at + 8], head)
             self.assertGreater(at, max(n for n, ln in enumerate(head) if "load_env" in ln or "bko_default" in ln))
             self.assertGreater(hook[0], at + len(block) - 1)
         else:

@@ -732,12 +732,13 @@ PIN_CFG, the stock $cmdline
 BOOT_ENV_CFG                           (its load_env also reads bko_menu)
 
 amd64 only:
-if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; fi
+if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; insmod gfxterm_background; fi
 set gfxmode=auto
 if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then
     if loadfont unicode; then
         if terminal_output --append gfxterm; then
             terminal_output --remove console
+            background_color "#1F2937"
             set theme=$prefix/themes/bko/theme.txt
             export theme
         fi
@@ -760,6 +761,15 @@ the $bko_entry line                    (still last)
   (PL1a, 2026-12-20: seen on UEFI+SB, UEFI and BIOS).
 - Under Secure Boot only built-in modules are named, and the `insmod` lines
   run on BIOS only. `all_video` is never named on EFI.
+- **gfxterm's window** (PL10 F4): after Enter GRUB shows gfxterm's own window
+  for a second or two while it loads the kernel and initrd, and for `c` and
+  `e`. By default it is a box 70% of the screen each way, centred, in black,
+  so PL10 saw a black box over the theme. theme.txt puts the window below
+  the logo, full width, no border (`terminal-left`, `-top`, `-width`,
+  `-height`, `-border`), and `background_color` (gfxterm_background, built
+  into the signed grubx64.efi and in the ISO's `i386-pc`) paints it
+  #1F2937 once gfxterm has its mode. After Enter the menu goes and the logo
+  stays on the plain background, a frame boot-test.py still classes "grub".
 - The theme names only "GNU Unifont Regular 16", the memdisk font every boot
   has (PL1a). No `.pf2` of our own: under SB it would fail to load, and the
   build host has no `grub-mkfont` (grub-common is not installed there).

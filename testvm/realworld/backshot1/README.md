@@ -418,6 +418,36 @@ needs a UEFI system.  Where there's no `efibootmgr` (AerynOS packages none), `bs
 entry, byte for byte, and BootNext through efivarfs; `BS1_EFI=efivarfs`
 takes that way where `efibootmgr` is there too.
 
+### The drive's check
+
+On g3, 2026-12-20, the drive's staged `bs1-to-stick` had bit flips (`fi`
+read `bi`), found only because bash stopped on them at `to-stick`, after
+BootNext was set (docs/design/nobara.md, "Worth watching"); a flipped
+`bs1-restore` could wipe the wrong way.  So:
+
+- `stage` (each of its ways: over SSH, `--rescue`, the FreeBSD lane) writes
+  `backshot1/SHA256SUMS` on the drive, `sha256sum -c`'s format: the
+  controller's hashes, from the sources here, of every file it sent there
+  but `keys/` (no hash of a secret is kept), `runs/` and media: the
+  scripts, `bs1.conf`, `bin/`.  Then it reads them back on the machine,
+  after `sync` and with the page cache dropped (`drop_caches`, as root;
+  FreeBSD can't, and says so), and fails, naming the files, unless each is
+  what it sent.
+- `to-stick` (before `bs1-to-stick` runs, so before any boot variable
+  changes) and `phase2` (before `bs1-list` and `bs1-restore`), so each
+  `cycle` round, check the drive the same way, and `backshot1 drive-check`
+  does so on its own (it changes nothing).  A script must be this
+  checkout's; `bin/` and `bs1.conf` what `stage` sent (`bs1.conf` may be
+  another conf's: mybig512's, after `drive-label mybig512`, which keeps the
+  staged one as `bs1.conf.own`).  Only the files `SHA256SUMS` lists are
+  checked, so the FreeBSD lane's `bs1-lane`, which the Linux `stage` doesn't
+  send, isn't.  Otherwise they stop, nothing changed, and name each file:
+  changed on the drive (neither stage's nor the checkout's: a flip), as
+  staged but the checkout has changed since, missing, or not a file any
+  stage sends.  Then stage again (`stage --rescue` from the stick); a
+  drive staged before this check has no `SHA256SUMS` and must be staged
+  again too.
+
 ### Pulling the drive
 
 Before any step that says to unplug the backup drive, run

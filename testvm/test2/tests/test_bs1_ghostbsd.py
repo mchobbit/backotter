@@ -560,6 +560,7 @@ class StageRescue(unittest.TestCase):
 for a; do l=$a; done
 case $l in
 *guard*) cat >/dev/null ;;
+*'sh -s -- drive-check') cat >/dev/null; echo "DRIVE-CHECK OK 1" ;;     # backshot1's drive check: the drive matches
 *tar\\ -xpf*) cat >"$T/stage.tar" ;;
 *) ;;
 esac

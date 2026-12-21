@@ -252,6 +252,7 @@ class StageRescue(unittest.TestCase):
 for a; do l=$a; done
 case $l in
 *guard*) cat >/dev/null ;;
+*'sh -s -- drive-check') cat >/dev/null; echo "DRIVE-CHECK OK 1" ;;     # backshot1's drive check: the drive matches
 *tar\\ -xpf*) cat >"$T/stage.tar" ;;
 *) ;;
 esac
@@ -272,6 +273,14 @@ esac
         self.assertIn("freebsd/media/offline/packagesite.pkg", members)
         self.assertIn("bs1-lane", members)
         self.assertEqual(members["freebsd/freebsd-bootstrap.sh"].size, (RW / "freebsd-bootstrap.sh").stat().st_size)
+        # The drive's SHA256SUMS (backshot1's drive check): the FreeBSD
+        # lane's scripts and bootstrap, never keys/ or the media.
+        with tarfile.open(self.t / "stage.tar") as tf:
+            sums = {ln.split("  ", 1)[1] for ln in tf.extractfile("./SHA256SUMS").read().decode().splitlines()}
+        for n in ("freebsd/freebsd-bootstrap.sh", "freebsd/bsddialog-bs1", "ghostbsd/ghostbsd-bootstrap.sh", "bs1-lane",
+                  "bs1-common-freebsd", "bs1-tools-check", "bs1.conf", "bin/bko-holt"):
+            self.assertIn(n, sums)
+        self.assertFalse([n for n in sums if n.startswith(("keys/", "freebsd/media/"))], sums)
 
 
 if __name__ == "__main__":

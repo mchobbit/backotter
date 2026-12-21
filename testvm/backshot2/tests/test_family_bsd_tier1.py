@@ -68,6 +68,9 @@ class Classes(unittest.TestCase):
             self.assertFalse([e for e in es if len(bytes.fromhex(e["path"])) + len(C.DIR) + 9 > 1023])
             long = next(e for e in es if bytes.fromhex(e["path"]) == b"a/long")
             self.assertLessEqual(len(bytes.fromhex(long["to"])), BSD.SYMLINK_MAX)
+            # mtree -c's 1,024-byte keyword buffer: "link=", the target and its NUL fit.
+            self.assertLessEqual(len(b"link=" + bytes.fromhex(long["to"])), 1023)
+            self.assertGreater(len(bytes.fromhex(long["to"])), 1000)
             self.assertTrue(any(b"\xff" in bytes.fromhex(e["path"]) for e in es))   # (rawnames)
 
     def test_geli_slot1_at_tier_0(self):

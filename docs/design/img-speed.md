@@ -1190,6 +1190,23 @@ wrapper that turns the Solaris-ld arguments of clang's Solaris driver (`-C`,
 `--gcc-install-dir` at /opt/gcc-15 and `-rpath /usr/gcc/15/lib/amd64`, as the VM
 build's gcc does (gcc 14's until 2026-12-19).
 
+*illumos links libgcc statically (2026-12-21).* std's unwind crate names
+`-lgcc_s` on illumos, so both builds needed gcc 15's `libgcc_s.so.1` from the
+runpath `/usr/gcc/15/lib/amd64`. OpenIndiana 2026.10 has gcc 10's and 14's
+runtime alone and no `/usr/lib/amd64/libgcc_s.so.1` (OmniOS links it to gcc
+7's), so holt:oi2610 failed at load (`ld.so.1: bko-holt: fatal: libgcc_s.so.1:
+open failed`, t2h-20261221T1524-1430; the omnios58-built one before had gcc
+14's runpath). The cross link's wrapper turns `-lgcc_s` into gcc's
+`libgcc_eh.a` and holt-cross.sh refuses a build that still names libgcc_s; the
+VM build (build-holt.sh, bko-rescue too) links through a guest wrapper that
+turns `-lgcc_s` into `-lgcc_eh` (rustc links with `-nodefaultlibs`, so
+`-static-libgcc` alone does nothing). The runpath stays, unused. The kind
+is unchanged, so a CODE's existing illumos build is not rebuilt by itself.
+By hand on copland (b2ee33d's holt): both builds need librt, libpthread,
+libumem and libc alone; the cross build runs on oi2610, omnios58 and
+omnios60, the VM build on oi2610 and omnios60, a caught panic unwinds, and E2
+step 0 of the two passes.
+
 *illumos's sysroot moved to omnios60 (user, 2026-12-19).* The VM build has
 built on omnios60 since 2026-11-27, whose `ooce/developer/rust` on r151060
 depends on `developer/gcc15`, so its gcc links with gcc 15 and its runpath is

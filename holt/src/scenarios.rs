@@ -913,6 +913,13 @@ fn key_or_fail_kept(k: &str, name: &str, under: &str, kept: crate::keylink::Kept
     in_sh(&crate::keylink::or_fail("/mnt/bko-target", k, name, under, kept, ""))
 }
 
+/// The `echo`ed warning of a boot key step whose temporary key TMP is gone
+/// (crate::load::commands::temp_key_gone_text), for NAME on UNDER, inside
+/// its `sh -c '...'`.
+fn temp_key_gone(tmp: &str, name: &str, under: &str) -> String {
+    in_sh(&crate::load::shell_quote(&crate::load::commands::temp_key_gone_text(tmp, name, under)))
+}
+
 /// A boot key step's start and end around its body, inside its `sh -c
 /// '...'`, for NAME's recorded key file K whose keyslot can be left out
 /// (crate::keylink::or_warn) with WARNING.

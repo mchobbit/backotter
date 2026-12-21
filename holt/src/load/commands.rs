@@ -487,6 +487,31 @@ pub(crate) fn key_file_link_refusal(e: &Value, k: &str) -> Option<String> {
     keylink::Link::recorded(e).and_then(|l| l.refusal(k))
 }
 
+/// The boot stage's removal of OPEN_AS's temporary key TMP from UNDER,
+/// which can run again (a boot stage tried again before its key steps all
+/// ran): while TMP still opens UNDER, its keyslot is removed.  With TMP
+/// gone (a reboot cleared `RUN_DIR` before the stage ran again) nothing is
+/// removed, as before, and the exit status is still 0, but a `warning:`
+/// on stderr (the step `warns`, so the terminal has it) says a keyslot of
+/// a key nobody has may be left, and how to find and remove it by hand
+/// without removing the last keyslot a key the user has opens.
+fn temp_key_removal(tmp: &str, open_as: &str, under: &str) -> String {
+    let (x, u) = (shell_quote(tmp), shell_quote(under));
+    let gone = shell_quote(&temp_key_gone_text(tmp, open_as, under));
+    format!(
+        "if [ -e {x} ]; then {{ {}; }}; else echo {gone} >&2; fi",
+        luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
+    )
+}
+
+/// `temp_key_removal`'s warning when the temporary key TMP is gone: one
+/// line, so the terminal shows it whole.
+pub(crate) fn temp_key_gone_text(tmp: &str, open_as: &str, under: &str) -> String {
+    format!(
+        "warning: {open_as}: the temporary key {tmp} is gone (most likely a reboot cleared {RUN_DIR} before the boot stage ran again), so its keyslot on {under}, if one is left, was not removed, and holds a random key nobody has. To find it: cryptsetup luksDump {under} lists the keyslots, and cryptsetup open --test-passphrase --key-slot=N {under} (with --key-file=FILE for a key file) shows whether a key you have opens keyslot N. Remove a keyslot that no key you have opens with cryptsetup luksKillSlot {under} N, giving a key that opens another keyslot. Never remove the last keyslot a key you have opens."
+    )
+}
+
 /// A boot key step's test of KEY (a shell-quoted key file, its slice
 /// options after it) on the LUKS device U, then by cryptsetup's exit
 /// status: 0 (a keyslot takes KEY) runs OPENS, 2 (none does: "No key
@@ -11442,10 +11467,10 @@ impl Builder<'_> {
                 // steps all ran) it adds no second keyslot of the same key
                 // and removes the temporary one only while it still opens.
                 let add = key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"));
-                let remove = format!(
-                    "[ ! -e {x} ] || {{ {}; }}",
-                    luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
-                );
+                // With the temporary key gone, a `warning:` that a
+                // keyslot of it may be left (temp_key_removal): the step
+                // `warns` for it.
+                let remove = temp_key_removal(&tmp, &open_as, &under);
                 // A recorded key file it can't read: no keyslot, a
                 // warning, the temporary key removed still.  Crypttab's
                 // (GRUB's cryptodisk) or the hook's: the step fails before
@@ -11458,7 +11483,7 @@ impl Builder<'_> {
                 let step = Cmd::new(&["sh", "-c", &script])
                     .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
                     .key_step();
-                out.push(if recorded { step.warns() } else { step });
+                out.push(step.warns());
                 continue;
             }
             // Each step can run again (a boot stage tried again before its
@@ -11473,10 +11498,15 @@ impl Builder<'_> {
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );
+            // With the temporary key gone (the step before added no
+            // keyslot of it then: the restored key file opened UNDER
+            // already), a `warning:` that a keyslot of it may be left
+            // (temp_key_removal).
             out.push(
-                Cmd::new(&["sh", "-c", &format!("[ ! -e {x} ] || {{ {}; }}", luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"))])
+                Cmd::new(&["sh", "-c", &temp_key_removal(&tmp, &open_as, &under)])
                     .why(format!("{open_as}: the temporary key, removed while it still opens {under}"))
-                    .key_step(),
+                    .key_step()
+                    .warns(),
             );
         }
         out

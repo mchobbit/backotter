@@ -134,7 +134,7 @@ fn linuxlite_key_file_slot_back() {
     let at = p.boot.find(&add).expect(&p.boot);
     // The file check failing warns and goes on: the temporary key is
     // still removed after it.
-    let w = p.boot.find(&format!("esac{warn}; [ ! -e {tmp} ] || {{ ")).expect(&p.boot);
+    let w = p.boot.find(&format!("esac{warn}; if [ -e {tmp} ]; then {{ ")).expect(&p.boot);
     let rm = p.boot.find(&format!("case $s in 0) cryptsetup luksRemoveKey /dev/vdb3 {tmp} ;;")).expect(&p.boot);
     assert!(at < w && w < rm, "{}", p.boot);
     assert!(

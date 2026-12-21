@@ -125,6 +125,23 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
   - A `key-path` call that fails other than by refusing (exit 127: no
     bko-holt on PATH and `BKO_HOLT` unset, the plan run by hand) says that,
     with its exit status, not that the key file is unreadable.
+- **The temporary key gone** (`temp_key_removal`, both boot steps that
+  remove it: its own step after the key file's, and the end of the GRUB
+  cryptodisk / encrypt hook step): a reboot that cleared RUN_DIR before
+  the boot stage ran again leaves no temporary key file, so its keyslot
+  can't be tested or removed. The removal skipped it without a word; it
+  now prints one `warning:` line (the step `warns`, so the terminal has
+  it) naming the device: a keyslot of a random key nobody has may be
+  left; `cryptsetup luksDump DEVICE` lists the keyslots, `cryptsetup open
+  --test-passphrase --key-slot=N DEVICE` (with `--key-file=FILE` for a key
+  file) shows whether a key the user has opens keyslot N, and
+  `cryptsetup luksKillSlot DEVICE N`, given a key that opens another
+  keyslot, removes one none opens; never the last keyslot a key the user
+  has opens. "If one is left": an earlier run may have removed it before
+  the reboot. The exit status (0) and the cryptsetup commands run are as
+  before. With the plain temporary key, the step before fails on a
+  missing temporary key unless the key file opens the device already, so
+  the warning comes only then.
 - **A recorded key file crypttab doesn't name** (its `--expect KEY` stands
   in for the old guard): a refusal prints a `warning:` and adds no keyslot
   (`keylink::or_warn`); the new passphrase's keyslot stays. The step
@@ -192,6 +209,12 @@ corpus plan has a `--key-file` key step.
 The scenarios' expected key-step text was updated the same way
 (luks_keys, linuxlite, sparky, peppermint, dmcrypt, debian14, the keyslot
 cost test).
+The temporary key's removal (2026-12-21: its warning when the key is
+gone) changed the same four plans again, in the removal's line alone
+(plan.txt, and plan.json's argv and text; `arch` put back to x86_64
+after bless on arm64): `[ ! -e TMP ] || { ... }` became `if [ -e TMP ];
+then { ... }; else echo WARNING >&2; fi`, the commands inside unchanged.
+Scenarios updated: luks_keys, linuxlite.
 
 ## Comparison and rehearsal (2026-12-21, awaiting the user's approval)
 

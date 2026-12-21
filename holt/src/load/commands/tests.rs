@@ -14361,6 +14361,55 @@ fn boot_key_adds(b: &Built) -> Vec<String> {
         .collect()
 }
 
+/// The temporary key's removal (`temp_key_removal`, both kinds of boot
+/// key step that make it) under sh with a fake cryptsetup: with the key
+/// gone, no cryptsetup, exit 0 as before, and one `warning:` line naming
+/// the device and how to find and remove the leftover keyslot by hand;
+/// with the key there (and opening the device), luksRemoveKey and no
+/// warning.
+#[test]
+fn temp_key_removal_warns_when_the_temporary_key_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = crate::testutil::TempDir::new("temp-key-removal");
+    let log = d.path().join("log");
+    let fake = d.path().join("cryptsetup");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"cryptsetup $*\" >> {}\nexit 0\n", log.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = d.path().join("keys/cryptdata").to_string_lossy().into_owned();
+    let script = temp_key_removal(&tmp, "cryptdata", "/dev/vdb3");
+    let run = || {
+        std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", d.path().display()))
+            .output()
+            .unwrap()
+    };
+    let o = run();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(!log.exists(), "no cryptsetup: {}", std::fs::read_to_string(&log).unwrap_or_default());
+    let w: Vec<&str> = err.lines().filter(|l| l.contains("warning:")).collect();
+    assert_eq!(w, [temp_key_gone_text(&tmp, "cryptdata", "/dev/vdb3")], "{err}");
+    for part in [
+        "warning: cryptdata: the temporary key ",
+        "its keyslot on /dev/vdb3, if one is left, was not removed",
+        "cryptsetup luksDump /dev/vdb3",
+        "cryptsetup open --test-passphrase --key-slot=N /dev/vdb3",
+        "cryptsetup luksKillSlot /dev/vdb3 N, giving a key that opens another keyslot",
+        "Never remove the last keyslot a key you have opens.",
+    ] {
+        assert!(w[0].contains(part), "{part}: {}", w[0]);
+    }
+    std::fs::create_dir_all(d.path().join("keys")).unwrap();
+    std::fs::write(&tmp, b"k").unwrap();
+    let o = run();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.is_empty(), "{err}");
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert!(ran.ends_with(&format!("cryptsetup luksRemoveKey /dev/vdb3 {tmp}\n")), "{ran}");
+}
+
 /// crypto-5, what each key gets: with a key file, the key file's
 /// luksAddKey takes keyslot N (and its test asks that keyslot alone),
 /// while luksFormat's key, temporary or --key-file's, takes another; a
@@ -14413,7 +14462,10 @@ fn crypttab_key_slot_goes_to_the_key_crypttab_opens_with() {
     for (opts, noted) in [(&["luks"][..], false), (&["luks", "key-slot=32"][..], true)] {
         for k in [key, None] {
             let b = built_from(&data_luks("", k, opts), &[]);
-            let all = every_command(&b);
+            // The temporary key's removal says how to test a key against
+            // one keyslot (--key-slot=N) should that key be gone
+            // (temp_key_gone_text): no keyslot option on any cryptsetup.
+            let all = every_command(&b).replace("--key-slot=N ", "");
             assert!(!all.contains("key-slot"), "{opts:?} {k:?}: {all}");
             assert_eq!(
                 b.notes.iter().any(|n| n.contains("key-slot=32")),
@@ -14473,6 +14525,17 @@ fn a_key_slot_refusal_names_the_format_stage_keyslot() {
             assert_ne!(m, n.to_string(), "{tag}: {f:?}");
             let adds = boot_key_adds(&b);
             assert_eq!(adds.len(), 1, "{tag}: {adds:#?}");
+            // The temporary key's removal, its own step or the end of the
+            // one that adds the key file's keyslot (GRUB's cryptodisk):
+            // a key step that `warns`, so the terminal has its warning
+            // should the temporary key be gone (temp_key_removal).
+            let removals: Vec<&Cmd> = b
+                .stage(Stage::Boot)
+                .iter()
+                .filter(|c| c.argv.last().is_some_and(|s| s.contains("luksRemoveKey")))
+                .collect();
+            assert_eq!(removals.len(), 1, "{tag}: {removals:#?}");
+            assert!(removals[0].warns && removals[0].key_step, "{tag}: {:?}", removals[0]);
             assert_eq!(
                 adds[0].contains("else leave --key-file=OLD out and type the passphrase GRUB asks for"),
                 grub,
@@ -14482,7 +14545,7 @@ fn a_key_slot_refusal_names_the_format_stage_keyslot() {
             assert!(
                 adds[0].contains(&format!(
                     "; if the format stage had no --key-file, the temporary key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {dev} {m})"
-                )) && adds[0].matches("luksKillSlot").count() == 1,
+                )) && adds[0].matches("luksKillSlot --key-file=FILE").count() == 1,
                 "{tag}: {}",
                 adds[0]
             );

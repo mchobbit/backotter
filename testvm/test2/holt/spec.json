@@ -141,6 +141,7 @@
     "rocky10": {"kind": "linux"},
     "rocky10-lvm": {"kind": "linux"},
     "rocky10-raid5": {"kind": "linux"},
+    "rocky10-thinlvm": {"kind": "linux"},
     "tumbleweed": {"kind": "linux"},
     "leap16": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/holttest1d/prep/tumbleweed-snapper.sh"],
                "notes": "openSUSE Leap 16.1, UEFI with Secure Boot through SUSE's Microsoft-signed shim, btrfs with snapper, SELinux enforcing: prep/tumbleweed-snapper.sh (ht1.sh's default HT_SOURCE_PREP for leap16*) leaves snapper's chain, the old root and a rolled-back default; load keeps the ESP and remakes grub.cfg; the restored boot must be under Secure Boot (sb_check) and Enforcing with no relabel pending (selinux_check) (docs/design/leap16.md L5; l5-1 and l5-2 FAILED before the L5 plumbing, no PASS yet)"},

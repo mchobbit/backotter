@@ -41,9 +41,12 @@ TIER1 = "ht1-bsd"
 TIER1_WHY = ("ht1-bsd.sh with bs2-bsd.sh's hooks (HT_VARIANT=bs2): the drifted layout, the case's targets "
              "and options, content planted through the rescuer")
 
-# The BSDs' symlink(2) takes a target of up to PATH_MAX (1,024) bytes with its NUL: a/long
-# a little under it (plan()'s SYMLINK_MAX), as on every filesystem they have.
-SYMLINK_MAX = 1020
+# The BSDs' symlink(2) takes a target of up to PATH_MAX (1,024) bytes with its NUL, but the
+# verify's listing caps a/long lower (plan()'s SYMLINK_MAX): mtree -c (FreeBSD, NetBSD,
+# OpenBSD alike) formats each keyword in a 1,024-byte buffer, so "link=" and a target of
+# more than 1,018 bytes come out cut short, and mtree -f then reports the restored link,
+# whole, as differing (bs2a-20261221-1312: 1,019 bytes listed as 1,018).
+SYMLINK_MAX = 1018
 RECIPES = {
     "ufs-1": dict(C.SHAPE, deep=0, fs=["ufs"]),
     "ffs-1": dict(C.SHAPE, deep=0, fs=["ffs"]),

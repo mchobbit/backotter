@@ -54,6 +54,37 @@ def apply_one(d, e):
     op.apply(d, e)
     apply_sets(d, e.get("sets") or {})
     follow_snapcore(d)
+    follow_freebsd_swaps(d)
+
+
+FREEBSD_PAGE = 4096
+
+
+def follow_freebsd_swaps(d):
+    """FreeBSD's swap partitions hold nothing the dump records (no content), so
+    a resize's sets can't follow storage.swaps' size_bytes; it follows here,
+    as FreeBSD's swap pager sizes a device (swaponsomething(): the provider's
+    size cut to whole pages), the provider being the partition, less its
+    last sector when the swap is a glabel's (/dev/label/: the label is
+    there).  That gives every FreeBSD corpus dump's own swaps back
+    (ghostbsd26's /dev/label/swap0 is a page short of its partition), so an
+    untouched dump is unchanged.  bs2a-20261221-1312's
+    freebsd15-1401ca62724b2d49: vtbd0p2 891 sectors smaller, its swap
+    2147024896 bytes, not the source's 2147483648."""
+    if ((d.get("os") or {}).get("family")) != "freebsd":
+        return
+    parts = {}
+    for dk in dumpx.disks(d):
+        for p in dk.get("partitions") or []:
+            parts[p.get("name")] = (p, dumpx.sector(dk))
+    for w in dumpx.storage(d).get("swaps") or []:
+        if not isinstance(w, dict) or not isinstance(w.get("size_bytes"), int):
+            continue
+        p, ss = parts.get(w.get("device"), (None, 512))
+        if p is None or p.get("content") is not None or not isinstance(p.get("size_bytes"), int):
+            continue
+        b = p["size_bytes"] - (ss if str(w.get("file") or "").startswith("/dev/label/") else 0)
+        w["size_bytes"] = b - b % FREEBSD_PAGE
 
 
 def follow_snapcore(d):
@@ -174,7 +205,9 @@ def part_name(dk, number):
 
 
 def _rename_strings(v, old, new):
-    """V with every string equal to OLD or /dev/OLD renamed, recursively."""
+    """V with every string equal to OLD or /dev/OLD renamed, recursively; a
+    dict's keys too (FreeBSD's `zpool status -j` keys a pool's vdevs by
+    /dev/vtbd0pN: bs2a-20261221-1312's freebsd15 cases)."""
     if isinstance(v, str):
         if v == old:
             return new
@@ -184,8 +217,28 @@ def _rename_strings(v, old, new):
     if isinstance(v, list):
         return [_rename_strings(x, old, new) for x in v]
     if isinstance(v, dict):
-        return {k: _rename_strings(x, old, new) for k, x in v.items()}
+        return {_rename_strings(k, old, new): _rename_strings(x, old, new) for k, x in v.items()}
     return v
+
+
+def _rename_words(s, old, new):
+    """S with OLD renamed where it stands as a word (not vtbd0p1 in vtbd0p10)."""
+    return re.sub(rf"(?<![\w.]){re.escape(old)}(?![\w])", new, s) if isinstance(s, str) else s
+
+
+def _sort_glabels(d, dk):
+    """storage.glabels in the order bko-holt's FreeBSD dump lists them: a
+    disk's labels by its partitions' table order (holt/src/other/freebsd.rs
+    reads them partition by partition).  Only DK's own entries move, within
+    the slots they hold."""
+    gl = dumpx.storage(d).get("glabels")
+    if not isinstance(gl, list):
+        return
+    num = {p.get("name"): p.get("number") for p in dk.get("partitions") or []}
+    slots = [i for i, g in enumerate(gl) if isinstance(g, dict) and g.get("device") in num]
+    mine = sorted((gl[i] for i in slots), key=lambda g: num[g["device"]])
+    for i, g in zip(slots, mine):
+        gl[i] = g
 
 
 def renumber_part(d, dk, p, to):
@@ -216,6 +269,13 @@ def renumber_part(d, dk, p, to):
         if k != "topology":
             st[k] = _rename_strings(st[k], old, new)
     d["boot"] = _rename_strings(d.get("boot"), old, new)
+    # boot.loader.evidence's sentences name partitions ("vtbd0p1 holds
+    # gptboot", bko-holt's FreeBSD dump), and the glabels follow their
+    # partitions' new order (bs2a-20261221-1312's ghostbsd26 cases).
+    ld = (d.get("boot") or {}).get("loader")
+    if isinstance(ld, dict) and isinstance(ld.get("evidence"), list):
+        ld["evidence"] = [_rename_words(s, old, new) for s in ld["evidence"]]
+    _sort_glabels(d, dumpx.disk(d, dk["name"]) or dk)
     # keyboard.prompts names the partition a container sits on (and a
     # GELI provider by it): holt-json.md's open question 34.
     if d.get("keyboard") is not None:

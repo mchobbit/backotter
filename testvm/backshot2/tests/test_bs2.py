@@ -83,6 +83,43 @@ class TestApply(unittest.TestCase):
         # A dump without the section is left as it is.
         self.assertNotIn("keyboard", E.apply(copy.deepcopy(ALPINE), [E.build(ALPINE, "renumber", {"disk": "vda", "from": 3, "to": 4})]))
 
+    def test_renumber_follows_freebsd_records(self):
+        # bs2a-20261221-1312: boot.loader.evidence names the freebsd-boot
+        # partition, glabels list by partition order, and zpool status keys
+        # its vdevs by /dev path; the drifted dump follows all three.
+        g = corpus("ghostbsd26")
+        d = E.apply(g, [E.build(g, "renumber", {"disk": "vtbd0", "from": 2, "to": 11}),
+                        E.build(g, "renumber", {"disk": "vtbd0", "from": 1, "to": 4})])
+        d = E.apply(d, [E.build(d, "renumber", {"disk": "vtbd0", "from": 11, "to": 8})])
+        self.assertIn("vtbd0p4 holds gptboot", d["boot"]["loader"]["evidence"])
+        self.assertEqual([(x["device"], x["label"]) for x in d["storage"]["glabels"]],
+                         [("vtbd0p3", "swap0"), ("vtbd0p8", "rootfs0")])
+        f = corpus("freebsd15")
+        d = E.apply(f, [E.build(f, "renumber", {"disk": "vtbd0", "from": 3, "to": 4})])
+        self.assertNotIn("vtbd0p3", json.dumps(d["storage"]))
+        self.assertIn("/dev/vtbd0p4", json.dumps(d["storage"]["zfs"]))
+        # A word, not a prefix: vtbd0p1 in vtbd0p10 stays.
+        self.assertEqual(E._rename_words("vtbd0p10 holds gptboot", "vtbd0p1", "vtbd0p6"), "vtbd0p10 holds gptboot")
+
+    def test_freebsd_swap_follows_its_partition(self):
+        # bs2a-20261221-1312's freebsd15-1401ca62724b2d49: vtbd0p2 891 sectors
+        # smaller, FreeBSD's swap whole pages of it.
+        f = corpus("freebsd15")
+        d = E.apply(f, [E.build(f, "resize", {"disk": "vtbd0", "partition": 2, "by_sectors": -891, "grow_fs": True})])
+        self.assertEqual(d["storage"]["swaps"][0]["size_bytes"], 2147024896)
+        # Every FreeBSD source's own swaps are what the rule gives (ghostbsd26's
+        # glabel'd one a page short of its partition): an untouched dump is unchanged.
+        for name in sorted(os.listdir(CORPUS)):
+            p = os.path.join(CORPUS, name, "src.json")
+            if not os.path.exists(p):
+                continue
+            src = dumpx.load(p)
+            if (src.get("os") or {}).get("family") != "freebsd":
+                continue
+            d = copy.deepcopy(src)
+            E.follow_freebsd_swaps(d)
+            self.assertEqual(d["storage"].get("swaps"), src["storage"].get("swaps"), name)
+
     def test_gap_and_swap_order(self):
         e = E.build(ALPINE, "resize", {"disk": "vda", "partition": 3, "by_sectors": -4096})
         d = E.apply(ALPINE, [e])

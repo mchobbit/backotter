@@ -230,6 +230,12 @@ UEFI.add("debian14")
 NEW_GUESTS.add("debian14")
 PM["apt"] += " debian14"
 PM_OF["debian14"] = "apt"
+# rocky10-thinlvm (2026-12-21, make-rocky.sh --thinlvm): GuestTest2's and a HoltTest2 source
+# (family F), BIOS, held until built; no SticTest2 check (rocky10-lvm's file systems).
+GUESTS.append("rocky10-thinlvm")
+NEW_GUESTS.add("rocky10-thinlvm")
+PM["dnf"] += " rocky10-thinlvm"
+PM_OF["rocky10-thinlvm"] = "dnf"
 # gnomeos51 and gnomeos51-tpm (2026-12-12, docs/design/gnome-os.md "What registration did"):
 # HoltTest2 sources (family Obscure, UEFI) on GN7's HoltTest1 PASS; gnomeos51 is a SticTest2
 # check too.  Not GuestTest2's yet: guest/spec.json has no entry and excludes neither, so,

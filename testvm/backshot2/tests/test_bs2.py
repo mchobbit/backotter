@@ -323,6 +323,18 @@ class TestApply(unittest.TestCase):
         self.assertEqual(want[at + "content.hidden_sectors"], want[at + "start_lba"])
         self.assertLess(want[at + "start_lba"], esp["start_lba"])
 
+    def test_moved_fat_with_no_hidden_sectors_keeps_0(self):
+        # FreeBSD's newfs_msdos writes 0 on a GPT partition, and load makes it
+        # so where the ESP now starts (bs2a-20261221-1707's
+        # freebsd15-geli-ufs-75f784a174e02564: 2161 expected, 0 restored).
+        for src in ("freebsd15-geli-ufs", "freebsd15-geli"):
+            d = corpus(src)
+            e = E.build(d, "gap_before", {"disk": "vtbd0", "partition": 1, "sectors": 113})
+            self.assertNotIn("sets", e)
+            esp = dumpx.part(dumpx.disk(E.apply(d, [e])), 1)
+            self.assertEqual(esp["content"]["hidden_sectors"], 0)
+            self.assertEqual(esp["start_lba"], dumpx.part(dumpx.disk(d), 1)["start_lba"] + 113)
+
 
 class TestModels(unittest.TestCase):
     def test_ext4_matches_the_corpus(self):
@@ -1073,6 +1085,35 @@ class TestJudgeExpect(unittest.TestCase):
             dump(src, a)
             dump(dst, b)
             return self.judge("--expect", "--nvram-kept", *flags, a, b)
+
+    def test_nvram_kept_on_freebsds_efibootmgr_text(self):
+        # bs2a-20261221-1707's freebsd15-geli-f51e8d6e9d60aeb2 and freebsd15-geli-ufs-f4caff3570481537
+        # (tier 2): OVMF's own entry for the disk, behind a root port (--disk-ports).
+        src = corpus("freebsd15-geli")
+        dst = copy.deepcopy(src)
+        t = dst["boot"]["efibootmgr"]
+        self.assertIn("+Boot0001* UEFI Misc Device PciRoot(0x0)/Pci(0x3,0x0)\n", t)
+        t = t.replace("PciRoot(0x0)/Pci(0x3,0x0)\n", "PciRoot(0x0)/Pci(0x3,0x0)/Pci(0x0,0x0)\n")
+        t = t.replace("BootOrder  : 0000, 0001", "BootOrder  : 0001, 0000").replace("BootCurrent: 0001", "BootCurrent: 0000")
+        dst["boot"]["efibootmgr"] = t
+        self.assertEqual(self.judge_dumps(src, dst, "--disk-ports", "--no-nvram").returncode, 0)
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.json"), os.path.join(d, "b.json")
+            dump(src, a)
+            dump(dst, b)
+            r = self.judge("--expect", "--disk-ports", "--no-nvram", a, b)   # without --nvram-kept it counts
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("DIFF boot.efibootmgr", r.stdout)
+        # An entry on the machine's disks counts, as a set: without its number or the +.
+        hd = " Boot0007* FreeBSD HD(1,GPT,bc000000-0000-4000-8000-000000000002,0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n" \
+             "                      vtbd0p1:/efi/freebsd/loader.efi (null)\n"
+        src["boot"]["efibootmgr"] = src["boot"]["efibootmgr"].replace(" Boot0000*", hd + " Boot0000*")
+        dst["boot"]["efibootmgr"] = t.replace(" Boot0006*", hd.replace(" Boot0007*", "+Boot0009*") + " Boot0006*")
+        self.assertEqual(self.judge_dumps(src, dst, "--disk-ports", "--no-nvram").returncode, 0)
+        dst["boot"]["efibootmgr"] = t
+        r = self.judge_dumps(src, dst, "--disk-ports", "--no-nvram")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("DIFF boot.efibootmgr", r.stdout)
 
     def test_disk_ports_move_by_path_links(self):
         # bs2a-20261124-1738: fedora44-uefi (cage) and aerynos (czerny), dumped on pcie.0 slot 3

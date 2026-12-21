@@ -362,14 +362,18 @@ def movable(d, dk, p):
 
 def _moved(d, dk, moves):
     """The sets for partitions that moved (number -> new start): a FAT's
-    hidden sectors are its start, as mkfs.fat records.  (Not one the dump
-    keeps byte for byte, esp_image, Sculpt OS's: its boot sector goes back as
-    it was.)"""
+    hidden sectors are its start, as mkfs.fat records.  One recording 0
+    keeps 0, as load makes it (holt/src/load/fit.rs, judge.py's fit_expect:
+    "0 stays 0"; FreeBSD's newfs_msdos writes 0 on a GPT partition:
+    bs2a-20261221-1707's freebsd15-geli-ufs-75f784a174e02564, its ESP moved
+    from 2048 to 2161, 0 in the source and restored alike).
+    (Not one the dump keeps byte for byte, esp_image, Sculpt OS's: its boot
+    sector goes back as it was.)"""
     sets = {}
     for num, start in moves.items():
         p = dumpx.part(dk, num)
         c = p.get("content") or {}
-        if c.get("type") == "vfat" and "hidden_sectors" in c and "esp_image" not in p:
+        if c.get("type") == "vfat" and c.get("hidden_sectors") not in (None, 0) and "esp_image" not in p:
             sets[p["name"]] = {"content": {"hidden_sectors": start}}
     return sets
 

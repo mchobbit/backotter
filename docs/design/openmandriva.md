@@ -791,6 +791,9 @@ driver's logs in Bigfoot's `~/backotter-work/omv-cmp-logs/`. A by-hand
 so each run's `ht1-debug.sh … done` was run by hand afterwards. All three
 reservations are freed.
 
+**Approved by the user (2026-12-21)**, as the gate in docs/os-branches.md
+requires.
+
 ### OpenMandriva itself: the A100's BackShot1 restore
 
 There is no OpenMandriva farm guest, so the first real check is the

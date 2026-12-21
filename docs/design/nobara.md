@@ -9,16 +9,55 @@ else. With `--fs btrfs` it makes the installer's btrfs layout instead
 install and BackShot1's adopt and unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_nobara_bootstrap.py`.
 
-**Status:** rehearsed (QEMU PASS, 2026-12-11) and HoltTested (HoltTest1
-nob3 PASS on Chopin, 2026-12-13: fsmeta 0 differences, judge 0 of 1139
-fields; the user approved the comparison), not yet run on the A100.
+**Status:** both layouts rehearsed in QEMU (the default PASS 2026-12-11;
+btrfs with a swap file PASS 2026-12-21) and HoltTested (HoltTest1 nob3 of
+the default-layout guest PASS on Chopin, 2026-12-13: fsmeta 0
+differences, judge 0 of 1139 fields, the user approved the comparison;
+HoltTest1 nobb1 of the btrfs guest PASS on cinqcent, 2026-12-21: fsmeta
+0 differences, judge 0 of 922 fields). Not run on the A100.
 G1 is fixed (bs1-luks makes Nobara family S) and G2 is fixed (bko-holt
 supports Nobara 44, adversarially reviewed). The restore keeps the LVM
 tags (1fc5aaa3), and the rollback reserve's raw bytes are staged by
 ht1.sh and BackShot1 (02d490e4, db2c5831). The gate's hardware run is
-done: BackShot1 PASS on g3 on 2026-12-20, with the installer's btrfs
-layout ("Real run (g3, btrfs)"; any testbed counts, user 2026-12-14). The
-default (LVM) layout has still never run on hardware.
+done for both layouts, on g3 (any testbed counts, user 2026-12-14):
+BackShot1 PASS with the installer's btrfs layout on 2026-12-20 ("Real run
+(g3, btrfs)") and with the default layout, LVM with the 100.8 GiB
+`nobara_reserve` raw volume, on 2026-12-21 ("Real run (g3, LVM)"). What
+is left for the user: "Awaiting the user", next.
+
+## Awaiting the user
+
+1. **Approval of a restore-output change**: 7f14b913, reviewed in
+   fa88f3c6 ("The btrfs layout", gaps (a) to (c)). bko-holt load no
+   longer makes nobara-updater's recovery snapshots
+   (`.nobara-updater/<job>/{saved,root,displaced}` in the btrfs top
+   level, in no backup), which it used to make as empty snapshots of `@`;
+   it says so in a note instead. Any other subvolume it makes empty gets
+   a note too, `X-*` mount options no longer reach the mount stage, and
+   `X-mount.subdir=` and `X-mount.idmap=` are a problem. A change to
+   restore output needs the user's approval with an fsmeta/judge
+   comparison. The evidence:
+   - HoltTest1 nobb1 of the btrfs guest `nobara44btrfsfile` (cinqcent,
+     2026-12-21, bko-holt fff23427 built from fa88f3c6): fsmeta 0
+     differences (22 from the boot stage); judge: the dumps agree, 0
+     differences, 25 ignored, of 922 fields; the restored disk booted by
+     itself ("The farm guest", "HoltTest1 of a btrfs guest").
+   - BackShot1 on g3 with the default layout (2026-12-21, the same
+     bko-holt fff23427): PASS, 0 unexpected differences ("Real run (g3,
+     LVM)").
+   - BackShot1 on g3 with the btrfs layout (2026-12-20): PASS, but with
+     bko-holt d43958bc, built before the change.
+   - Not covered by any run: neither the guest nor g3's installs had
+     nobara-updater snapshots (no update ran), so the not-made path
+     itself is checked only by the unit tests and the scenarios
+     (`holt/src/scenarios/nobara.rs`).
+2. **A choice:** whether the boot stage should delete the recovery
+   entries that boot nothing after a restore
+   (`/boot/loader/entries/nobara-recovery-<job>.conf`,
+   `/boot/nobara-updater/<job>/`, and `nobara_fallback` in grubenv) for
+   the jobs whose `root` isn't made. Today load only says to delete them
+   in a note, and /boot's restore output is unchanged; deleting them
+   would change it.
 
 ## Release and checksum
 
@@ -188,10 +227,10 @@ initramfs-freebsd.img, `/etc/timezone` and `/etc/default/locale`.
 
 ## The btrfs layout (`--fs btrfs`)
 
-Added 2026-12-20. The QEMU rehearsal takes `--fs btrfs` since
-2026-12-21 but has NOT been run with it (a QEMU run needs the user's
-OK; "Rehearsal" below). Installed on g3 and passed
-BackShot1 there the same day ("Real run (g3, btrfs)").
+Added 2026-12-20. Installed on g3 and passed BackShot1 there the same
+day ("Real run (g3, btrfs)"). On 2026-12-21 the QEMU rehearsal of
+`--fs btrfs --swap file` passed ("Rehearsal" below), and so did
+HoltTest1 nobb1 of the guest built with it ("The farm guest").
 `nobara-bootstrap.sh --fs btrfs [--swap suspend|file] SERIAL ISO KEYS_DIR HOST`
 replays what a person gets from "Erase disk" with "Encrypt system" on and
 btrfs picked in the file-system drop-down, the only other choice
@@ -400,8 +439,8 @@ hibernation images are unencrypted.
   then reproduces `rootflags=subvol=@`.
 - Gaps, all fixed on os/nobara 2026-12-21 (the user's choice for (a):
   "skip + note"). The restore-output change of (a) awaits the user's
-  approval with an fsmeta/judge comparison (HoltTest of the btrfs
-  guest, coming).
+  approval; its fsmeta/judge comparison is HoltTest1 nobb1 of the btrfs
+  guest (judge 0 of 922 fields; "Awaiting the user").
   - (a) **Fixed: not made.** Top-level `.nobara-updater/<job>/…`
     snapshots (after an update) are reached by no mount, so the backup
     has none of them. Load used to make them as empty snapshots of `@`
@@ -476,21 +515,22 @@ hibernation images are unencrypted.
     subvolumes made (not the job's), the note, the mount options without
     `x-*`/`X-*`, mkswap's UUID and label, and no read-only flag.
 
-**Unverified (no run yet):**
-- The live tools' actual output (mkfs.btrfs's defaults, `btrfs check` on
-  the new file system).
-- That `chattr +m` succeeds on the live kernel's btrfs.
+**Checked by the runs** (g3 2026-12-20, the rehearsal 2026-12-21, both
+`--swap file`): the live tools made a layout that passed every layout
+check; `chattr +C +m` succeeded on the live kernel's btrfs (the script
+stops on a failure; the rehearsal checks chattr C); `rootflags=subvol=@`
+is on `/proc/cmdline` (the rehearsal checks it); the first boot opened
+the root, typed.
+
+**Still unverified:**
+- `btrfs check` on the new file system (no run ran it), and mkfs.btrfs's
+  defaults against what the installer's own run would give.
 - That the ISO's compiled partition module matches the patched source for
   the swap and btrfs paths. Only the Python modules were compared.
-- The rootflags spelling (`subvol=@`, from reading 10_linux).
-- That the first boot opens the root with `rd.luks.uuid` and resumes from
-  p4.
-- The QEMU rehearsal of this layout. `nobara-bootstrap-qemu.sh --fs btrfs
-  [--swap suspend|file]` passes the options through and checks the
-  btrfs layout ("Rehearsal" below), but that is unit-tested only: it has
-  NOT been run. A run needs the user's OK.
+- `--swap suspend`: no run has had the swap partition, so the resume from
+  p4 and the rehearsal's p4 checks have not run.
 
-A g3 run would be, from the rescue (g3's disk is SATA serial
+The g3 run (2026-12-20) was, from the rescue (g3's disk is SATA serial
 `TTSMA259LX00914`):
 
 ```
@@ -715,9 +755,7 @@ no 90-nobara-lvm.conf to clean, and no `etc/cmdline.d` file of the
 initramfs may carry `rd.luks.options`. The later boots check that / is
 `/@` on `luks-<UUID>`. The unit tests (`RehearsalLayout`) run these
 checks on nobara-bootstrap.sh's own fstab, crypttab, GRUB defaults and
-plan line. **The btrfs rehearsal has NOT been run**: it needs the
-user's OK, like any QEMU run. The 128 GiB disk has room for
-`suspend`'s swap partition.
+plan line. The 128 GiB disk has room for `suspend`'s swap partition.
 
 **Result, 2026-12-11: PASS** on Chopin (`cmp-run.sh --reserve 11 12`, the
 stick and drive in the RAM disk, the 128 GiB disk on `/bkoscratch` by
@@ -730,6 +768,23 @@ the 30 s timeout; each boot came from `\EFI\fedora\shimx64.efi` with no
 failed unit. Logs: Chopin `/bkoscratch/nobara-wt/logs/` (the bulk deleted).
 The run needs about 31 GiB (the install about 22 GiB, the drive with the
 ISO about 9 GiB), more than a 30 GiB RAM disk holds.
+
+**Result, 2026-12-21, `--fs btrfs --swap file`: PASS** on cinqcent
+(`cmp-run.sh --reserve 11 12`, the disk on `/bkoscratch` by `DISK_DIR`),
+from the committed scripts at 46b091bd and the same rescue test image
+(`backotter-live-linux-dev.20261209.f5c0310-amd64.img`). 57 checks ok
+over all four boots: bs1-adopt picked family S; the drive boot came up
+with `UNLOCK=drive` and nothing typed; the nodrive boot took the
+passphrase typed after 30 s; the passphrase is in no file. Logs: cinqcent
+`~/backotter-work/nobara-wt/logs/btrfs-20261221-0623c` (the bulk
+deleted). `--swap suspend` has not been rehearsed.
+
+**A limit of the rehearsal scripts:** they need a rescue image from
+before 2026-12-11, or one whose stick has a `boot.env` default. A first
+attempt on 2026-12-21 with the 20261217 test image never came up on SSH:
+images since the boot menu (docs/design/boot-menu.md) stop at the menu
+and wait for a key, which the rehearsal doesn't send. The scripts don't
+write `backotter/boot.env` on the stick they make.
 
 ## The farm guest (nobara44)
 
@@ -768,8 +823,10 @@ The rest of the check boot is the same for every layout. The rehearsal's
 nobara boot checks the layout in full first (partition sizes, fstab, GRUB
 defaults). Unit tests: `GuestLayout` (the arguments and names, the
 pass-through, the ext4 bytes, the btrfs checks run against a faked
-guest). **No btrfs guest has been built yet**: a build is a QEMU run and
-needs the user's OK.
+guest). **Built:** `nobara44btrfsfile` (`--fs btrfs --swap file`) on
+cinqcent on 2026-12-21, in 22 min, from fa88f3c6; it stays at cinqcent
+`/bkoscratch/nobara-wt/nobara44btrfsfile`, unregistered. `nobara44btrfs`
+(`--swap suspend`) has not been built.
 
 - The install goes onto the same 128 GiB disk (sparse, about 22 GiB
   written; the plan refuses under about 98 GiB), on virtio this time (vda,
@@ -810,23 +867,48 @@ build, on that one host, made with the user's OK and removed after. Its
 verify phase is the fsmeta/judge comparison. Registration, a vm-store
 publish and the corpus dump go to the main machine after the merge.
 
-**HoltTest1 of a btrfs guest** goes the same way. It has not been run:
-building the guest, the link and the run each need the user's OK. A
-btrfs guest's name is its own (`nobara44btrfsfile` below; `nobara44btrfs`
-alike), so its link `~/backotter-work/vms/nobara44btrfsfile` never
-touches nobara44's. On one KVM host `H` (picked with `testvm/pick-host`),
-from the branch's copy:
+**HoltTest1 of a btrfs guest** goes the same way; building the guest,
+the link and the run each need the user's OK. A btrfs guest's name is
+its own (`nobara44btrfsfile` below; `nobara44btrfs` alike), so its link
+`~/backotter-work/vms/nobara44btrfsfile` never touches nobara44's.
+
+**Result, 2026-12-21: HoltTest1 nobb1 of `nobara44btrfsfile` PASS** on
+cinqcent, with bko-holt fff23427 (`build-holt.sh linux` from fa88f3c6),
+ht1.sh by hand, the link made and removed as below. fsmeta: 0
+differences (22 from the boot stage). Judge: the dumps agree, 0
+differences, 25 ignored, of 922 fields. The restored disk booted by
+itself through the source's NVRAM entry; boot state running; health OK
+(`findmnt --verify`: 1 error and 1 warning, the same as on the source).
+The guest has no nobara-updater snapshots (no update ran), so the
+not-made path for them is covered only by the unit tests and the
+scenarios (`holt/src/scenarios/nobara.rs`), not by this run. Report:
+cinqcent `/bkoscratch/holttest1d/nobb1/nobara44btrfsfile/report.txt`.
+
+The commands, on one KVM host `H` (picked with `testvm/pick-host`), from
+the branch's copy. cmp-run.sh drops `TMPDIR`, so it goes in with `env`
+after cmp-run's arguments. The test image is the rehearsal's, in the
+host's `~/backotter-work/images/linux/test/` (check with `ls` first; it
+must be from before 2026-12-11, "Rehearsal"):
 
 ```
 # The branch's copy, on H (as for nobara44; never sync-hosts from an OS branch):
 rsync -a --delete --exclude .git --exclude target ~/git/backotter-os-nobara/ "$H":backotter-work/nobara-wt/
+IMG=/home/m/backotter-work/images/linux/test/backotter-live-linux-dev.20261209.f5c0310-amd64.img
+ssh "$H" "ls -l $IMG"
 # The guest (a QEMU run, ~31 GiB: on /bkoscratch), then the link:
-ssh "$H" 'mkdir -p /bkoscratch/nobara-wt/tmp && cd ~/backotter-work && WEAR_TAG=guest:nobara44btrfsfile TMPDIR=/bkoscratch/nobara-wt/tmp \
-    ./cmp-run.sh --reserve-ssd 40 9 /home/m/backotter-work/nobara-wt/testvm/make-nobara.sh --fs btrfs --swap file \
+ssh "$H" "mkdir -p /bkoscratch/nobara-wt/tmp && cd ~/backotter-work && WEAR_TAG=guest:nobara44btrfsfile \
+    ./cmp-run.sh --reserve-ssd 40 9 env TMPDIR=/bkoscratch/nobara-wt/tmp \
+    /home/m/backotter-work/nobara-wt/testvm/make-nobara.sh --fs btrfs --swap file \
     nobara44btrfsfile /bkoscratch/rebuild-inputs/nobara44/Nobara-44-Desktop-2026-12-04.iso \
-    /bkoscratch/rebuild-inputs/nobara44-rescue/rescue-test.img /bkoscratch/nobara-wt/nobara44btrfsfile'
+    $IMG /bkoscratch/nobara-wt/nobara44btrfsfile"
 ssh "$H" 'ln -sfn /bkoscratch/nobara-wt/nobara44btrfsfile ~/backotter-work/vms/nobara44btrfsfile'
-# bko-holt from this branch (build-holt.sh linux into /bkoscratch/nobara-wt/holt-bin, as alma.md's), then the run:
+# bko-holt from this branch, into /bkoscratch/nobara-wt/holt-bin:
+ssh "$H" 'mkdir -p /bkoscratch/nobara-wt/holt-tmp && cd ~/backotter-work && WEAR_TAG=ht1:nobb1:build-linux \
+    ./cmp-run.sh --reserve 3 4 env TMPDIR=/bkoscratch/nobara-wt/holt-tmp \
+    HOLT_SRC=/home/m/backotter-work/nobara-wt/holt HOLT_OUT=/bkoscratch/nobara-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/nobara-wt/holt-logs /home/m/backotter-work/nobara-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /bkoscratch/nobara-wt/holt-tmp'
+# The run:
 ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:nobb1:nobara44btrfsfile HT_PORT=2695 HT_RAM=0 \
     HT_HOLT=/bkoscratch/nobara-wt/holt-bin/bko-holt setsid -f ./cmp-run.sh --reserve-ssd 40 5 \
     sudo -E /home/m/backotter-work/nobara-wt/testvm/holttest1d/ht1.sh nobara44btrfsfile nobb1 \
@@ -840,14 +922,15 @@ guest, and the btrfs disk writes about what the ext4 one does. The run
 writes a HoltTest1 row to H's Test2 ledger, but no Test2 cell plans it:
 the guest is in no classes.json, spec or holds.json, and it is not
 published. Its verify phase is the fsmeta/judge comparison, which needs
-the user's approval as nob3's did. bko-holt's btrfs-in-LUKS restore
-(subvolumes, the swap file's NOCOW, `rootflags=subvol=@`) is what this
-run would check for Nobara in QEMU. g3's BackShot1 PASS (below) is the
-same layout on hardware.
+the user's approval as nob3's did ("Awaiting the user"). bko-holt's
+btrfs-in-LUKS restore (subvolumes, the swap file's NOCOW,
+`rootflags=subvol=@`) is what this run checks for Nobara in QEMU. g3's
+BackShot1 PASS (below) is the same layout on hardware.
 
 ## Real run (the A100)
 
-Not done yet. When the user says, put `nobara-bootstrap.sh` and the ISO in
+Not done yet, and not needed for the gate (g3's runs below count). When
+the user says, put `nobara-bootstrap.sh` and the ISO in
 `backshot1/nobara/` on mybig512, with `keys/disk-passphrase` beside the
 other keys. Boot the A100 from mybig512's rescue system (the other stick
 unplugged), then run as root:
@@ -861,7 +944,8 @@ bash /mnt/bs1-backup/backshot1/nobara/nobara-bootstrap.sh S7XMNF0Y787118 \
 
 It prints the plan, then ends with `BKO-NOBARA-INSTALL-OK`. Unplug mybig512
 for the first boot and type the passphrase. Then plug the drive back in and
-run `backshot1 stage` and adopt. A hands-free cycle waits on G2.
+run `backshot1 stage` and adopt; then the cycle runs hands-free (G2 is
+fixed), as on g3.
 
 ## Real run (g3, btrfs)
 
@@ -949,3 +1033,64 @@ for it is `lib-nobara-g3` (a library row, drive unlock, no reinstall);
   older copies that `backshot1 stage` doesn't replace. The Linux restore
   doesn't use the drive's `bs1-lane`, so this run isn't affected. Noted
   only; stage is unchanged.
+
+## Real run (g3, LVM)
+
+The default layout's hardware run, 2026-12-21. Times are the testbed
+log's, in UTC (CET is UTC+1).
+
+### The install (2026-12-21)
+
+`nobara-bootstrap.sh` with no `--fs` on g3's disk (SATA
+`TTSMA259LX00914`), from the rescue stick, 05:14 to 05:31 (17 min):
+600 MiB ESP, 2 GiB ext4 `/boot`, LUKS2 -> LVM, with the plan line
+`plan: root=103079215104 home=279638441984 reserve=108242403328
+swap=18303942656` (96 GiB root, 260.4 GiB home, 100.8 GiB
+`nobara_reserve`, 17 GiB swap; 15.5 GiB of RAM). The user typed the
+passphrase at the first boot, the only time it was typed. Then
+`backshot1 stage` and bs1-adopt twice: family S (dracut), the second
+run unchanged ("the initramfs isn't remade"); an unattended reboot came
+up with `UNLOCK=drive`. Tools staged: bko-holt fff23427 (built from
+os/nobara fa88f3c6 by `build-holt.sh linux` on cinqcent) and rustic-bko
+7098bc27.
+
+### BackShot1: PASS (2026-12-21)
+
+`backshot1 --on g3 cycle --phase1 1 --erase-serial TTSMA259LX00914`.
+Backup `nobara-44-20261221-070911`, phase 1 07:09 to 08:27, the
+repository on Bigfoot's REST server:
+
+- The reserve streamed from the LV straight into the repository,
+  07:11 to 08:01 (100.8 GiB in 50 min, about 35 MiB/s), read once to
+  its SHA-256; the file tree's backup took 4 min more, then the two
+  snapshots were merged.
+- `check --read-data` OK (21 min), `UNLOCK=drive`.
+
+The drive check (46b091bd: the drive's staged files hashed against
+their sources) passed before to-stick and before phase 2.
+
+Round 1 passed in 91 min: to-stick (08:27), the plan (PASS 08:49),
+phase 2 (restore `20261221-084916`, PASS 09:53), reboot, wait-host and
+verify (RESULT PASS 09:58). The reserve came back through `bko-holt
+raw-write`: 108242403328 bytes, 1651648 chunks written, its SHA-256
+checked against the backup's `.sha256`, read-only again, its LV tag
+`nobara.rollback.reserve` kept (the VG's seqno 5, as in the dump).
+Verify:
+
+- the hostname, / on the restored sda, boot state running, no unit
+  failing that didn't before the backup;
+- the same swap is in use;
+- firmware booted the restored ESP's entry; the package list is
+  unchanged; the restore's log is on the restored system;
+- LUKS `luks-10aa0064-...` was opened by the drive's key, not typed;
+- `bko-holt dump` works on the restored system;
+- bs1-manifest: 20 missing, 24 added, 29 changed, 1 xattr difference,
+  0 unexpected each.
+
+The run's record is on Bigfoot in
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/nobara-44-20261221-070911/`,
+the log in `~/backotter-work/nobara-g3/cycle-lvm.log`. bs1-all's row for
+it is `lib-nobara-lvm-g3` (a library row, drive unlock, no reinstall,
+the `raw-volume` check); `bs-nobara` stays as this layout's bootstrap.
+The round's 91 min and phase 1's 78 are mostly the reserve, sent once
+each way at the link's speed.

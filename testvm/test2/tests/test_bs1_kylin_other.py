@@ -250,7 +250,8 @@ class Script(unittest.TestCase):
 
 # The fake host's answers to bs1-kylin-other (T/kylin: it is openKylin, so
 # SteamOS's probe fails), each checking that the script came on stdin.
-KYLIN_SSH = r"""*'ID=steamos'*) [ ! -e "$T/kylin" ] && [ ! -e "$T/neither" ] || exit 1 ;;
+KYLIN_SSH = r""""sh -s -- 'bs1-a100' "*) cat >/dev/null; [ ! -e "$T/release-fails" ] || { echo "bs1-release: busy" >&2; exit 1; } ;;
+*'ID=steamos'*) [ ! -e "$T/kylin" ] && [ ! -e "$T/neither" ] || exit 1 ;;
 'sh -s -- probe'|'sh -s -- set'|'sh -s -- undo'|'sh -s -- booted')
     cmp -s - "$T/kylin-script" || { echo "not bs1-kylin-other on stdin" >&2; exit 7; }
     case $l in
@@ -327,6 +328,47 @@ class Driver(S.Case):
         self.assertEqual(r.returncode, 1)
         self.assertIn("backshot1 reboot-other --undo", r.stderr)
         self.assertEqual(self.kylin()[-1], "sh -s -- undo")
+
+    def test_drive_not_let_go(self):
+        """bs1-release fails after set: set is undone at once (no restart),
+        so a later plain restart can't boot the rollback unasked."""
+        (self.t / "kylin").touch()
+        (self.t / "release-fails").touch()
+        r = self.go_log("reboot-other")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the drive isn't let go (above): not restarted; the rollback's one boot is taken back (undo)",
+                      r.stderr)
+        self.assertEqual(self.kylin(), ["sh -s -- probe", "sh -s -- set", "sh -s -- undo"])
+        self.assertLess(self.at(self.log, "sh -s -- 'bs1-a100'"), self.at(self.log, "sh -s -- undo"))
+        self.assertFalse([ln for ln in self.log if "systemctl reboot" in ln])
+        self.assertEqual((self.t / "m/a100.local/boot_id").read_text(), "1\n")
+        # The undo failing too: --undo is named.
+        (self.t / "kylin-undo-fails").touch()
+        r = self.go_log("reboot-other")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the drive isn't let go (above): not restarted; and the rollback's one boot couldn't be taken back "
+                      "(above): backshot1 reboot-other --undo", r.stderr)
+        self.assertEqual(self.kylin(), ["sh -s -- probe", "sh -s -- set", "sh -s -- undo"])
+        self.assertFalse([ln for ln in self.log if "systemctl reboot" in ln])
+
+    def test_no_undo_once_the_reboot_is_asked(self):
+        """The reboot sent but the same boot still answering: no undo (the
+        host may be going down); the message is restart's."""
+        (self.t / "kylin").touch()
+        (self.t / "no-reboot").touch()
+        S.exe(self.t / "bin/date", '#!/bin/sh\necho x >>"$T/looks"; echo $(($(wc -l <"$T/looks") * 60))\n')
+        r = self.go_log("reboot-other")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("still in the same boot 5 min", r.stderr)
+        self.assertEqual(self.kylin(), ["sh -s -- probe", "sh -s -- set"])
+
+    def test_steamos_drive_not_let_go(self):
+        """SteamOS's arm as before: no bs1-kylin-other at all."""
+        (self.t / "release-fails").touch()
+        r = self.go_log("reboot-other")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip().splitlines()[-1], "backshot1: the drive isn't let go (above): not restarted")
+        self.assertEqual(self.kylin(), [])
 
     def test_undo_alone(self):
         (self.t / "kylin").touch()

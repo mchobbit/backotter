@@ -1062,19 +1062,29 @@ rest_password_check() {
         die "$KEYS/rest-password has a byte that isn't printable ASCII (a newline, a NUL, a control or non-ASCII character): it must be printf '%s' PASSWORD, printable ASCII"
 }
 
-# reboot_host CMD: the installed system restarted by CMD (restart,
+# unrestarted UNARM MSG: reboot_host's death before its reboot is asked for:
+# UNARM MSG if there is an UNARM (it dies), else die MSG.
+unrestarted() {
+    [[ -z $1 ]] || "$1" "$2"
+    die "$2"
+}
+# reboot_host CMD [UNARM]: the installed system restarted by CMD (restart,
 # reboot-other), after lane_guard: the drive let go (bs1-release), then CMD,
 # then its next boot waited for, by its boot id, as the old one may still
 # answer for a while.  Dies if the boot id can't be read, the drive isn't let
 # go, the same boot still answers 5 min later, or what wait-host then finds is
-# the same boot (SSH failed once, and nothing had restarted).
+# the same boot (SSH failed once, and nothing had restarted).  UNARM, a
+# function, is for a caller that armed something for the next boot before
+# (kylin_other): on a death before CMD is sent, it is called with the message
+# and dies itself, having taken that back; once CMD is sent, it isn't (the
+# host may be on its way down).
 reboot_host() {
     local idcmd boot now wait end
     idcmd='cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime'
-    boot=$(on_host "$idcmd" </dev/null) && [[ -n $boot ]] || die "can't read $HOST's boot id: not restarted"
+    boot=$(on_host "$idcmd" </dev/null) && [[ -n $boot ]] || unrestarted "${2:-}" "can't read $HOST's boot id: not restarted"
     wait=${BS1_RELEASE_WAIT:-60}
-    [[ $wait =~ ^[0-9]+$ ]] || die "BS1_RELEASE_WAIT is seconds, not \"$wait\""
-    on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release" || die "the drive isn't let go (above): not restarted"
+    [[ $wait =~ ^[0-9]+$ ]] || unrestarted "${2:-}" "BS1_RELEASE_WAIT is seconds, not \"$wait\""
+    on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release" || unrestarted "${2:-}" "the drive isn't let go (above): not restarted"
     on_host "$1" </dev/null || true
     end=$(( $(date +%s) + 300 ))
     while now=$(on_host "$idcmd" 2>/dev/null </dev/null) && [[ $now == "$boot" ]]; do
@@ -1092,12 +1102,14 @@ reboot_host() {
 # (dies on anything but openKylin), lane_guard, set (/boot/grub/custom.cfg
 # with one entry for the rollback, grubenv's next_entry set to it; it
 # refuses, changing nothing, unless this boot is the default and nothing of
-# the kind is there yet), then restart's reboot (reboot_host, RESTART); in
-# that boot, undo (custom.cfg deleted, the next_entry GRUB emptied unset:
-# /boot/grub as it was), and the deployment booted must be the one set
-# named.  next_entry is one-shot, so a plain restart comes back to the
-# default.  --undo alone: undo, for a reboot-other that stopped before the
-# rollback boot was up (any boot, the default's too).
+# the kind is there yet), then restart's reboot (reboot_host, RESTART;
+# should it stop before the reboot is asked for, the drive not let go say,
+# kylin_unarm undoes set at once, so no later restart boots the rollback
+# unasked); in that boot, undo (custom.cfg deleted, the next_entry GRUB
+# emptied unset: /boot/grub as it was), and the deployment booted must be
+# the one set named.  next_entry is one-shot, so a plain restart comes back
+# to the default.  --undo alone: undo, for a reboot-other that stopped
+# before the rollback boot was up (any boot, the default's too).
 kylin_other() {
     local dep now
     on_host "sh -s -- probe" <"$here/bs1-kylin-other" ||
@@ -1111,13 +1123,22 @@ kylin_other() {
         die "openKylin: the rollback's boot isn't set up (above), not restarted (a refusal changes nothing; after a lost connection: backshot1 reboot-other --undo)"
     fi
     echo "openKylin: the next boot starts the rollback deployment $dep, once (/boot/grub/custom.cfg and grubenv's next_entry); should this stop before that boot is up: backshot1 reboot-other --undo"
-    reboot_host "$RESTART"
+    reboot_host "$RESTART" kylin_unarm
     on_host "sh -s -- undo" <"$here/bs1-kylin-other" ||
         die "openKylin: this boot couldn't take reboot-other's custom.cfg and next_entry out of /boot/grub (above): backshot1 reboot-other --undo"
     now=$(on_host "sh -s -- booted" <"$here/bs1-kylin-other") || die "can't read which deployment $HOST booted"
     [[ $now == "$dep" ]] ||
         die "openKylin: this boot started ${now:-nothing}, not the rollback $dep: GRUB didn't take the entry; /boot/grub is as it was (look at the console)"
     echo "openKylin: this boot is the rollback $dep, /boot/grub as it was: backshot1 check-boot NAME, then backshot1 restart for the default"
+}
+# kylin_unarm MSG: kylin_other's set taken back (undo) when reboot_host
+# stops before the reboot is asked for (the drive not let go, say), so a
+# later plain restart doesn't boot the rollback unasked; dies with MSG and
+# what came of the undo.
+kylin_unarm() {
+    on_host "sh -s -- undo" <"$here/bs1-kylin-other" ||
+        die "$1; and the rollback's one boot couldn't be taken back (above): backshot1 reboot-other --undo before any restart"
+    die "$1; the rollback's one boot is taken back (undo): /boot/grub as it was"
 }
 # RESTART: the installed system's reboot, for reboot_host (restart, and
 # reboot when the installed system is what is up).  FreeBSD's and GhostBSD's

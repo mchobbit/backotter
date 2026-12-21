@@ -1194,7 +1194,7 @@ impl App {
     /// The keyboard line under a password, and why it is as it is.
     pub(crate) fn keyboard_line(&self) -> String {
         let name = self.chosen().map(|m| m.name().as_str().to_string()).unwrap_or_else(|| "this machine".to_string());
-        let backup = self.chosen().and_then(|m| keyboard::canonical(m.keyboard.as_ref()));
+        let backup = self.chosen().and_then(|m| keyboard::password(m.keyboard.as_ref()));
         if self.wh.ssh {
             return s::KEYBOARD_SSH.to_string();
         }
@@ -1233,7 +1233,9 @@ impl App {
         if !self.keyboard.can_change || self.keyboard.offered.contains(&key) {
             return None;
         }
-        let named = keyboard::canonical(m.keyboard.as_ref())?;
+        // The layout the password was typed on (setup's answer), else the
+        // machine's own.
+        let named = keyboard::password(m.keyboard.as_ref())?;
         // A variant this stick hasn't: its base layout, saying so.
         let (want, missing) = match (named.row(), &named.variant) {
             (Some(_), _) => (named.clone(), None),
@@ -2019,7 +2021,8 @@ impl App {
         let mut v: Vec<(Xkb, Option<String>)> = vec![(self.keyboard.set.clone(), None)];
         if let Some(m) = self.chosen() {
             let whose = s::whose(m.name().as_str());
-            let mut own: Vec<Xkb> = keyboard::canonical(m.keyboard.as_ref()).into_iter().collect();
+            let mut own: Vec<Xkb> = keyboard::password(m.keyboard.as_ref()).into_iter().collect();
+            own.extend(keyboard::canonical(m.keyboard.as_ref()));
             own.extend(keyboard::desktop(m.keyboard.as_ref()));
             for x in own.into_iter().filter(|x| x.row().is_some()) {
                 match v.iter_mut().find(|(y, _)| *y == x) {

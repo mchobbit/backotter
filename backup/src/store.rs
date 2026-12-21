@@ -754,6 +754,9 @@ pub struct Logs {
     dir: Dir,
 }
 
+/// A run's folder: its name, and its `result.json` when it has one.
+pub type RunFolder = (String, Option<Vec<u8>>);
+
 impl Logs {
     /// The folder at P (0700 when made; its parent must be there).
     ///
@@ -807,6 +810,32 @@ impl Logs {
             "{}: 99 runs' folders named {stamp} already",
             self.path().display()
         ))
+    }
+
+    /// This tool's runs' folders (named as a run's, holding `RUN_MARK`),
+    /// oldest first by name, each with its `result.json` when it has one
+    /// (at most 1 MiB; `bko-backup status`).
+    ///
+    /// # Errors
+    ///
+    /// The folder can't be listed.
+    pub fn runs(&self) -> Result<Vec<RunFolder>, String> {
+        let mut out = Vec::new();
+        for n in self.dir.names()? {
+            if !is_log_name(&n) {
+                continue;
+            }
+            let Ok(Some(d)) = self.dir.sub_existing(&n) else {
+                continue;
+            };
+            if !d.has_file(RUN_MARK) {
+                continue;
+            }
+            let result = d.read("result.json", 1 << 20).ok().flatten();
+            out.push((n, result));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
 
     /// The path of the run's folder NAME.

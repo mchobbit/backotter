@@ -172,7 +172,9 @@ mod tests {
             let out = r.line(line);
             assert!(!out.contains("p@ss/word"), "{out}");
             assert!(!out.contains("p%40ss"), "{out}");
-            assert!(out.contains("***"), "{out}");
+            // `***`, or REDACTED where bko-holt's scrub then takes a
+            // URL's password (`USER:***@` included).
+            assert!(out.contains("***") || out.contains(":REDACTED@"), "{out}");
         }
         assert_eq!(r.line("nothing secret"), "nothing secret");
         assert!(format!("{r:?}").contains("secret form"));

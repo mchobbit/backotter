@@ -413,7 +413,9 @@ mod tests {
             None,
             &red,
         );
-        assert_eq!(r.stderr, ["rest:http://u:***@h/r ***"]);
+        // Ours makes it `***`; bko-holt's last net then writes a URL's
+        // password as REDACTED.
+        assert_eq!(r.stderr, ["rest:http://u:REDACTED@h/r ***"]);
         assert_eq!(r.stdout, b"s@cret");
     }
 

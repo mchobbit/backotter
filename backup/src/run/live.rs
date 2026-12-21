@@ -162,6 +162,11 @@ impl Host for System {
         if bko_holt::sys::euid() != 0 {
             return Err(Stop::new(Exit::Refused, "not_root", "run it as root"));
         }
+        if how == Start::Status {
+            let n = ns::enter().map_err(|e| Stop::new(Exit::Failed, "namespace_failed", e))?;
+            self.namespace = Some(n);
+            return Ok(());
+        }
         let l = match lock::take(Path::new(lock::LOCK_DIR), lock::LOCK_FILE) {
             Ok(Some(l)) => l,
             Ok(None) => {

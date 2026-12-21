@@ -365,6 +365,99 @@ refuses: see setup step 11).
     bko-backup.timer`, or a cron daemon running that reads
     `/etc/cron.d`) before saying it is set up; and offers a first run now.
 
+*Built (BB7, backup/src/setup/ (mod.rs the sequence over a `SetupHost`,
+ask.rs the terminal and the answers file, answers.rs, disks.rs, offers.rs,
+install.rs, schedule.rs, live.rs the machine's), backup/src/status.rs;
+`bko-backup setup [--answers FILE] [--new-id]`, `status [--json]`;
+whole-setup test tests/setup_whole.rs with rustic-bko .10 and bko-holt, no
+root).*  Where this section left it open:
+- Order: refusals, the bundle found and checked, then the target (step
+  4) before the disks (step 3), so the target's file system is never offered to be left out
+  and a disk holding it can't be recorded (a target on a disk the system
+  needs is refused, exit 3).  The dry run's checks (`tree::plan`, the
+  other disks) run on the layout as runs will dump it (`--only-disk` per
+  recorded disk), and its capture table is shown; only then is the
+  bundle installed and the target touched.  An existing repository is
+  opened and judged right after its password; every other question
+  (keyboard, hint, recovery key yes or no, excludes) is answered before a
+  new repository is made, so a setup that stops leaves none behind.  The
+  state is written only at the end: a setup that stops leaves the
+  earlier one as it was (the installed bundle, or a repository made
+  before a recovery key failed, is said).
+- Refusals before anything is written: not root; a container and the
+  rest of "Refused in v1" (`special::check`); what the dump refuses; a
+  token-only LUKS volume on a recorded disk (exit 3, decision 11, judged
+  on the layout runs will dump: one on a disk left out isn't backed up);
+  no systemd and no cron
+  daemon that reads `/etc/cron.d` running (exit 3: busybox's crond reads
+  only its crontabs).
+- Disks: recorded by serial; one with none by its kernel name, said
+  (names can change between boots).  Removable and USB disks are said,
+  never offered.  A ZFS pool is left out by its name (`left_out`'s
+  dataset form); a file system without a UUID can't be left out (record
+  its disk).  An answers file must answer every such disk, and each of
+  its entries must name one (exit 2 otherwise).
+- The install ID: the earlier setup's; `--new-id` a new one; a first
+  setup a new UUID, or `root-<uuid>` (the root file system's UUID, as
+  bko-stick-backup names it) when the chosen local store already has that
+  folder.  A plugged-in stick's `root-<uuid>` isn't looked for (BB10,
+  said).
+- Adoption (step 5): the repository there is probed with a password no
+  one types (wrong password: there; no config: none).  An existing one
+  is opened with the password typed (three tries; an answers file's
+  one), then its newest snapshot's system.json is read as Run step 1
+  reads it: this install ID adopts; no snapshot adopts only when the
+  person (`adopt_empty`) says it is this machine's (else exit 3,
+  `not_adopted`); another install ID, or a newest snapshot with no
+  readable system.json, is exit 3 (`another_machine`), as every run.
+- The keyboard (step 6): offered from the dump's `canonical`, its xkb,
+  boot prompt and desktop layouts (XKB names, deduplicated), or "over
+  SSH", or typed (`de`, `de(nodeadkeys)`).  A console map reaches setup
+  only as the dump's `canonical` (bko-holt's `keyboard::to_xkb` is
+  crate-private; nothing more was needed).
+- The hint (step 7) is one line of at most `HINT_MAX` bytes, refused
+  when it holds the password or is most of it.
+- Keys (step 8): `config.json` gains `recovery_key` (true once a key was
+  added and opened the repository), which README.txt says.  Setup again
+  on the same repository keeps it true when no new key is made.  With an
+  answers file, `recovery_words_file` (a new 0600 file) gets the words
+  and the type-back is skipped; at a terminal, the words go off the
+  screen (scroll-back too) before two are typed back, three tries.
+- Hooks (step 10): an answers file with any is refused (BB9); hooks in
+  an earlier `config.json` are kept, said (runs refuse them).
+- Step 11: the service runs `/usr/local/sbin/bko-backup run`
+  (`Type=oneshot`, `Nice=10`, idle I/O, exit 4 counted a success: the
+  timer tries again), the timer daily, `Persistent=true`, spread over an
+  hour; it must be active and listed after `enable --now`.  Without
+  systemd, `/etc/cron.d/bko-backup` at a random minute and hour; an
+  earlier setup's cron file goes when the timer takes over.  The first
+  run, when asked for, starts after setup's lock is released.
+- The bundle (step 2, open question 2): from the running bko-backup's
+  folder (or the answers' `bundle`), its SHA256SUMS there or one folder
+  up (`linux-<arch>/NAME` lines; other architectures' passed over).
+  Every file is checked against the sums, and the running program must
+  be the bundle's bko-backup, before anything is copied; then
+  `/usr/local/lib/backotter/` (each file written new, synced, renamed;
+  SHA256SUMS flat) and the link `/usr/local/sbin/bko-backup`.  A file
+  there that isn't a link is refused.  An identical bundle is left as
+  it is.
+- `status`: no lock, nothing written (the repository opened as a dry
+  run opens it); the last 5 runs' result.json, the newest checked
+  snapshot (and its system.json's `sequence`), the `bko-unchecked` ones,
+  `bko-damaged` tags, the damage mark, each stick against that sequence
+  (none until BB10), the timer's next elapse or the cron file's time.  A
+  repository it can't open is said with its code; exit 0 whenever it
+  could tell, 2 when not set up.  `status --json` is `bko-backup-status`.
+- BB6's review point: the read-back compares each LUKS2 header with the
+  copy read right after the dump, held in memory (zeroed after), never
+  the file read again.
+
+*Built (BB7b, rescue/src/app/keyboard.rs `password`).*  The keyboard
+offer before the first password, the line under it and the Keyboard
+screen's "the machine's own" rows take `keyboard.at_setup` first (its
+XKB names), then `canonical`; `"ssh"` or null names none, so
+`canonical` is used.  The start-up prompt's offers keep `canonical`.
+
 ## Run sequence
 
 All of it under `flock /run/backotter/bko-backup.lock`; a second run exits

@@ -15,13 +15,15 @@
 //!             "timeout_s", "on_fail": "fail"|"warn"}],
 //!  "keyboard_at_setup": {"layout": L, "variant": V} | "ssh",
 //!  "password_hint": "...",
+//!  "recovery_key": true,
 //!  "keep": {"daily": 7, "weekly": 5, "monthly": 12, "prune_days": 7},
 //!  "room": {"thin_start_pct": 70, "thin_stop_pct": 90, "btrfs_free_pct": 10,
 //!           "zfs_free_pct": 10, "quota_left_pct": 10}}
 //! ```
 //!
-//! `keyboard_at_setup`, `password_hint`, `keep` and `room` may be left out
-//! (the last two then take the spec's defaults); the lists may be empty
+//! `keyboard_at_setup`, `password_hint`, `recovery_key`, `keep` and `room`
+//! may be left out (`recovery_key` is then false, the last two take the
+//! spec's defaults); the lists may be empty
 //! except `disks`.  A REST login's password is never here: it is in the
 //! 0600 file `rest-url` (state.rs).
 
@@ -45,6 +47,9 @@ pub struct Config {
     pub hooks: Vec<Hook>,
     pub keyboard_at_setup: Option<Keyboard>,
     pub password_hint: Option<String>,
+    /// Whether setup gave the repository a recovery key (Setup step 8):
+    /// the machine's README.txt says so.
+    pub recovery_key: bool,
     pub keep: Keep,
     pub room: Room,
 }
@@ -178,6 +183,7 @@ impl Config {
                 "hooks",
                 "keyboard_at_setup",
                 "password_hint",
+                "recovery_key",
                 "keep",
                 "room",
             ],
@@ -234,6 +240,11 @@ impl Config {
             None => None,
             Some(_) => Some(hint(&string(v, "password_hint", "")?)?),
         };
+        let recovery_key = match v.get("recovery_key") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("recovery_key: not true or false".into()),
+        };
         let keep = match v.get("keep") {
             None => Keep::default(),
             Some(k) => keep(k)?,
@@ -251,6 +262,7 @@ impl Config {
             hooks,
             keyboard_at_setup,
             password_hint,
+            recovery_key,
             keep,
             room,
         })
@@ -313,6 +325,7 @@ impl Config {
             .set("hooks", hooks)
             .set_some("keyboard_at_setup", keyboard)
             .set_some("password_hint", self.password_hint.as_deref())
+            .set("recovery_key", self.recovery_key)
             .set(
                 "keep",
                 Obj::new()
@@ -572,7 +585,11 @@ fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
 /// An exclude: an absolute folder, not `/`, in plain form (no `.`, `..`,
 /// empty component or trailing slash), so it reads the same with T before
 /// it (stick-config.md sub-step 7).
-fn exclude_ok(e: &str) -> Result<(), String> {
+///
+/// # Errors
+///
+/// It isn't, said.
+pub fn exclude_ok(e: &str) -> Result<(), String> {
     let plain = e.starts_with('/')
         && e.len() > 1
         && e[1..]
@@ -644,7 +661,13 @@ fn hook(v: &Value, at: &str) -> Result<Hook, String> {
     })
 }
 
-fn keyboard(v: &Value) -> Result<Keyboard, String> {
+/// `keyboard_at_setup`'s value: `"ssh"` or `{"layout", "variant"}` in XKB
+/// names.
+///
+/// # Errors
+///
+/// It isn't one, said.
+pub fn keyboard(v: &Value) -> Result<Keyboard, String> {
     const AT: &str = "keyboard_at_setup";
     if v.as_str() == Some("ssh") {
         return Ok(Keyboard::Ssh);
@@ -669,7 +692,12 @@ fn keyboard(v: &Value) -> Result<Keyboard, String> {
     Ok(Keyboard::Xkb { layout, variant })
 }
 
-fn hint(h: &str) -> Result<String, String> {
+/// A password hint as config.json keeps it: at most `HINT_MAX` bytes.
+///
+/// # Errors
+///
+/// It is longer.
+pub fn hint(h: &str) -> Result<String, String> {
     if h.len() > HINT_MAX {
         return Err(format!("password_hint: over {HINT_MAX} bytes"));
     }
@@ -742,6 +770,7 @@ pub(crate) mod tests {
                             "timeout_s": 60}}],
                 "keyboard_at_setup": {{"layout": "de", "variant": "nodeadkeys"}},
                 "password_hint": "the blue notebook",
+                "recovery_key": true,
                 "keep": {{"daily": 3, "weekly": 2, "monthly": 1, "prune_days": 30}},
                 "room": {{"thin_start_pct": 60, "thin_stop_pct": 80, "btrfs_free_pct": 15,
                           "zfs_free_pct": 12, "quota_left_pct": 20}}}}"#
@@ -784,6 +813,8 @@ pub(crate) mod tests {
         );
         assert_eq!(c.keep.prune_days, 30);
         assert_eq!(c.room.quota_left_pct, 20);
+        assert!(c.recovery_key);
+        assert!(!Config::parse(&minimal()).unwrap().recovery_key);
         let again = Config::parse(&c.to_json().pretty()).unwrap();
         assert_eq!(again, c);
         let m = Config::parse(&minimal()).unwrap();
@@ -911,6 +942,7 @@ pub(crate) mod tests {
                 )),
                 "over 1024",
             ),
+            (with(r#""recovery_key": "yes""#), "not true or false"),
             (with(r#""keep": {"daily": 7}"#), "no keep.weekly"),
             (
                 with(r#""keep": {"daily": -1, "weekly": 1, "monthly": 1, "prune_days": 7}"#),

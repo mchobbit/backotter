@@ -77,6 +77,10 @@ struct Test {
     layout: String,
     header: Vec<u8>,
     tree: PathBuf,
+    /// Bytes put in the kept header's place in D after the dump (between
+    /// Run steps 3 and 9): what rustic-bko then reads isn't the header
+    /// the dump kept.
+    swap_header: Option<Vec<u8>>,
 }
 
 impl Host for Test {
@@ -152,6 +156,11 @@ impl Host for Test {
     }
 
     fn build_tree(&mut self, _plan: &Plan, _say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
+        if let Some(b) = &self.swap_header {
+            let p = self.paths.work.join("luks-headers/luks-vdb1.img");
+            std::fs::remove_file(&p).unwrap();
+            std::fs::write(&p, b).unwrap();
+        }
         Ok(self.tree.clone())
     }
 
@@ -362,6 +371,7 @@ fn whole_runs() {
             h
         },
         tree: tp.join("tree"),
+        swap_header: None,
     };
     private_dir(&paths.work);
     let r = rustic(&t);
@@ -700,6 +710,33 @@ fn whole_runs() {
     );
     assert!(e.text.contains("can't be read"), "{e:?}");
     r.forget(&[marked.id]).unwrap();
+
+    // A header swapped in D between the dump and the backup: the snapshot
+    // holds the swapped file, which the read-back compares with the copy
+    // read right after the dump (and its sum checked), never with the
+    // file read again.  Fails, unchecked.
+    let mut other = t.header.clone();
+    let n = other.len();
+    other[n - 1] ^= 0xff;
+    t.swap_header = Some(other);
+    let before = r.snapshots().unwrap().len();
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "header_mismatch"), "{e:?}");
+    assert!(e.text.contains("stays bko-unchecked"), "{e:?}");
+    let snaps = r.snapshots().unwrap();
+    assert_eq!(snaps.len(), before + 1);
+    assert!(
+        snaps
+            .last()
+            .unwrap()
+            .tags
+            .iter()
+            .any(|t| t == "bko-unchecked")
+    );
+    t.swap_header = None;
+    let (d, _) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?}");
 
     // Another machine's repository: refused.
     private(

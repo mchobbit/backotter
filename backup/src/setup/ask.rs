@@ -1,0 +1,869 @@
+//! Who answers setup's questions: the person at the terminal (`Terminal`),
+//! or an answers file (`FromFile`, `setup --answers FILE`).  The sequence
+//! (setup/mod.rs) asks through `Ask` and checks every answer itself, so
+//! both are held to the same rules.
+
+use super::answers::{Answers, TargetAnswer};
+use super::disks::{Choice, Disk, Role, names_disk, names_fs};
+use super::offers::{KeyboardOffer, keyboard_shown};
+use crate::config::Keyboard;
+use crate::exit::{Exit, Stop};
+use bko_holt::recovery::{self, Words};
+use std::fmt::Write as _;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+/// A password, wiped when dropped; never shown by Debug.
+pub struct Pw(String);
+
+impl Pw {
+    /// # Errors
+    ///
+    /// It is empty or holds a line break (rustic-bko reads the password
+    /// file's first line).
+    pub fn new(s: String) -> Result<Self, String> {
+        let p = Pw(s);
+        if p.0.is_empty() {
+            return Err("an empty password".into());
+        }
+        if p.0.contains(['\n', '\r', '\0']) {
+            return Err("a password with a line break in it".into());
+        }
+        Ok(p)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Pw {
+    fn drop(&mut self) {
+        recovery::zeroize_string(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for Pw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pw(not shown)")
+    }
+}
+
+/// One file system offered as the target: how it is shown, its UUID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetOffer {
+    pub shown: String,
+    pub uuid: String,
+}
+
+/// Setup's questions.
+pub trait Ask {
+    /// Whether a person answers (a wrong answer is asked again; from a
+    /// file it stops setup).
+    fn interactive(&self) -> bool;
+    /// Shows LINE to the person (nothing from a file: the report says it).
+    fn show(&mut self, line: &str);
+    /// The bundle's folder, when the answers name one.
+    fn bundle(&mut self) -> Option<PathBuf>;
+    /// Setup step 3, for an internal disk the system doesn't need.
+    ///
+    /// # Errors
+    ///
+    /// No answer for it.
+    fn disk(&mut self, d: &Disk) -> Result<Choice, Stop>;
+    /// After every disk: an answer that named nothing setup listed.
+    ///
+    /// # Errors
+    ///
+    /// Such an answer.
+    fn disks_done(&mut self, disks: &[Disk]) -> Result<(), Stop>;
+    /// Step 4.  SUGGEST: a REST path to suggest (`/<install-id>`).
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn target(&mut self, offers: &[TargetOffer], suggest: &str) -> Result<TargetAnswer, Stop>;
+    /// Step 5, a new repository: the password, typed twice.
+    ///
+    /// # Errors
+    ///
+    /// No answer, or none that is a password.
+    fn new_password(&mut self) -> Result<Pw, Stop>;
+    /// Step 5, an existing repository: the password, typed once; ATTEMPT
+    /// counts from 0 (a password it didn't take asks again).
+    ///
+    /// # Errors
+    ///
+    /// No answer, or no more tries.
+    fn password(&mut self, attempt: u32) -> Result<Pw, Stop>;
+    /// Whether the existing repository SHOWN, with no backup yet, is this
+    /// machine's own.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn adopt_empty(&mut self, shown: &str) -> Result<bool, Stop>;
+    /// Step 6.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn keyboard(&mut self, offers: &[KeyboardOffer]) -> Result<Keyboard, Stop>;
+    /// Step 7 (None: no hint).
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn hint(&mut self) -> Result<Option<String>, Stop>;
+    /// Step 8: whether to make a recovery key.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn recovery(&mut self) -> Result<bool, Stop>;
+    /// Step 8: the words shown once, and two of them typed back.
+    ///
+    /// # Errors
+    ///
+    /// They weren't typed back, or couldn't be kept.
+    fn words(&mut self, w: &Words) -> Result<(), Stop>;
+    /// Step 9.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn excludes(&mut self) -> Result<Vec<String>, Stop>;
+    /// Step 11: a first run now.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn first_run(&mut self) -> Result<bool, Stop>;
+}
+
+fn bad_answers(text: impl Into<String>) -> Stop {
+    Stop::new(Exit::Usage, "bad_answers", text)
+}
+
+/// The answers file's.
+pub struct FromFile {
+    pub a: Answers,
+    used_record: Vec<bool>,
+    used_leave: Vec<bool>,
+}
+
+impl FromFile {
+    pub fn new(a: Answers) -> Self {
+        FromFile {
+            used_record: vec![false; a.record.len()],
+            used_leave: vec![false; a.leave_out.len()],
+            a,
+        }
+    }
+
+    fn read_password(&self) -> Result<Pw, Stop> {
+        use std::io::Read;
+        let p = &self.a.password_file;
+        let mut t = String::new();
+        std::fs::File::open(p)
+            .and_then(|f| f.take(4096).read_to_string(&mut t))
+            .map_err(|e| bad_answers(format!("password_file {}: {e}", p.display())))?;
+        let first = t.lines().next().unwrap_or("").to_string();
+        recovery::zeroize_string(&mut t);
+        Pw::new(first).map_err(|e| bad_answers(format!("password_file {}: {e}", p.display())))
+    }
+}
+
+impl Ask for FromFile {
+    fn interactive(&self) -> bool {
+        false
+    }
+
+    fn show(&mut self, _line: &str) {}
+
+    fn bundle(&mut self) -> Option<PathBuf> {
+        self.a.bundle.clone()
+    }
+
+    fn disk(&mut self, d: &Disk) -> Result<Choice, Stop> {
+        if let Some(i) = self.a.record.iter().position(|e| names_disk(e, d)) {
+            self.used_record[i] = true;
+            return Ok(Choice::Record);
+        }
+        let mut hits = Vec::new();
+        let mut missing = Vec::new();
+        for f in &d.fss {
+            match self.a.leave_out.iter().position(|e| names_fs(e, f)) {
+                Some(i) => hits.push(i),
+                None => missing.push(f.what.clone()),
+            }
+        }
+        if missing.is_empty() && !d.fss.is_empty() {
+            for i in hits {
+                self.used_leave[i] = true;
+            }
+            return Ok(Choice::LeaveOut);
+        }
+        Err(bad_answers(format!(
+            "the answers neither record {} (disks.record: its serial or name) nor leave out {} (disks.leave_out: a mount point, UUID or ZFS pool)",
+            d.shown,
+            missing.join(", ")
+        )))
+    }
+
+    fn disks_done(&mut self, disks: &[Disk]) -> Result<(), Stop> {
+        for (i, e) in self.a.record.iter().enumerate() {
+            if self.used_record[i] {
+                continue;
+            }
+            if disks
+                .iter()
+                .any(|d| matches!(d.role, Role::Needed(_)) && names_disk(e, d))
+            {
+                continue;
+            }
+            return Err(bad_answers(format!(
+                "disks.record {e:?} names no internal disk setup lists"
+            )));
+        }
+        for (i, e) in self.a.leave_out.iter().enumerate() {
+            if self.used_leave[i] {
+                continue;
+            }
+            if let Some(d) = disks
+                .iter()
+                .find(|d| matches!(d.role, Role::Needed(_)) && d.fss.iter().any(|f| names_fs(e, f)))
+            {
+                return Err(bad_answers(format!(
+                    "disks.leave_out {e:?} is on {}, which the system needs: it can't be left out",
+                    d.shown
+                )));
+            }
+            return Err(bad_answers(format!(
+                "disks.leave_out {e:?} names no file system of an internal disk setup lists"
+            )));
+        }
+        Ok(())
+    }
+
+    fn target(&mut self, _offers: &[TargetOffer], _suggest: &str) -> Result<TargetAnswer, Stop> {
+        Ok(self.a.target.clone())
+    }
+
+    fn new_password(&mut self) -> Result<Pw, Stop> {
+        self.read_password()
+    }
+
+    fn password(&mut self, attempt: u32) -> Result<Pw, Stop> {
+        if attempt > 0 {
+            return Err(Stop::new(
+                Exit::Failed,
+                "wrong_password",
+                format!(
+                    "the repository doesn't take the password in {}",
+                    self.a.password_file.display()
+                ),
+            ));
+        }
+        self.read_password()
+    }
+
+    fn adopt_empty(&mut self, _shown: &str) -> Result<bool, Stop> {
+        Ok(self.a.adopt_empty)
+    }
+
+    fn keyboard(&mut self, _offers: &[KeyboardOffer]) -> Result<Keyboard, Stop> {
+        Ok(self.a.keyboard.clone())
+    }
+
+    fn hint(&mut self) -> Result<Option<String>, Stop> {
+        Ok(self.a.password_hint.clone())
+    }
+
+    fn recovery(&mut self) -> Result<bool, Stop> {
+        // The words' file must be new: said before any repository is made.
+        if let Some(p) = self
+            .a
+            .recovery_words_file
+            .as_ref()
+            .filter(|_| self.a.recovery_key)
+        {
+            if p.symlink_metadata().is_ok() {
+                return Err(bad_answers(format!(
+                    "recovery_words_file {} is there already: name a new file",
+                    p.display()
+                )));
+            }
+        }
+        Ok(self.a.recovery_key)
+    }
+
+    fn words(&mut self, w: &Words) -> Result<(), Stop> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Some(p) = &self.a.recovery_words_file else {
+            return Err(bad_answers("recovery_key without recovery_words_file"));
+        };
+        // The words, as a person would have written them down.
+        let mut line = w.words().join(" ");
+        line.push('\n');
+        let r = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(p)
+            .and_then(|mut f| f.write_all(line.as_bytes()).and_then(|()| f.sync_all()));
+        recovery::zeroize_string(&mut line);
+        r.map_err(|e| {
+            Stop::new(
+                Exit::Failed,
+                "recovery_words",
+                format!(
+                    "recovery_words_file {} (a new file): {e}; no recovery key was added",
+                    p.display()
+                ),
+            )
+        })
+    }
+
+    fn excludes(&mut self) -> Result<Vec<String>, Stop> {
+        Ok(self.a.excludes.clone())
+    }
+
+    fn first_run(&mut self) -> Result<bool, Stop> {
+        Ok(self.a.first_run)
+    }
+}
+
+/// The words as setup shows them: numbered, three to a row.
+pub fn words_rows(w: &Words) -> String {
+    let mut s = String::new();
+    for (r, row) in w.words().chunks(3).enumerate() {
+        let mut line = String::new();
+        for (i, x) in row.iter().enumerate() {
+            let _ = write!(line, "{:>4}. {x:<10}", 3 * r + i + 1);
+        }
+        s.push_str(line.trim_end());
+        s.push('\n');
+        recovery::zeroize_string(&mut line);
+    }
+    s
+}
+
+/// Whether TYPED is word WANT as typed back: any case, in full or its
+/// first four letters or more (recovery.rs's rule).
+pub fn typed_word_ok(typed: &str, want: &str) -> bool {
+    let t = typed.trim().to_lowercase();
+    !t.is_empty() && (t == want || (t.len() >= 4 && want.starts_with(&t)))
+}
+
+/// Two different places among the 12 words, from SEED.
+pub fn two_places(seed: [u8; 2]) -> [usize; 2] {
+    let a = usize::from(seed[0]) % recovery::COUNT;
+    let mut b = usize::from(seed[1]) % (recovery::COUNT - 1);
+    if b >= a {
+        b += 1;
+    }
+    [a, b]
+}
+
+/// The person at the terminal: `/dev/tty`, read and written.
+pub struct Terminal {
+    out: std::fs::File,
+    input: std::io::BufReader<std::fs::File>,
+}
+
+fn no_answer() -> Stop {
+    Stop::new(
+        Exit::Failed,
+        "no_answer",
+        "setup stopped: the terminal gave no answer",
+    )
+}
+
+impl Terminal {
+    /// The controlling terminal.
+    ///
+    /// # Errors
+    ///
+    /// Exit 2: there is none (`--answers FILE` then).
+    pub fn open() -> Result<Self, Stop> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|e| {
+                Stop::new(
+                    Exit::Usage,
+                    "no_terminal",
+                    format!("setup needs a terminal (/dev/tty: {e}), or --answers FILE"),
+                )
+            })?;
+        let out = f.try_clone().map_err(|_| no_answer())?;
+        Ok(Terminal {
+            out,
+            input: std::io::BufReader::new(f),
+        })
+    }
+
+    fn put(&mut self, s: &str) {
+        let _ = self.out.write_all(s.as_bytes());
+        let _ = self.out.flush();
+    }
+
+    fn line(&mut self, prompt: &str) -> Result<String, Stop> {
+        self.put(prompt);
+        let mut l = String::new();
+        match self.input.read_line(&mut l) {
+            Ok(0) | Err(_) => Err(no_answer()),
+            Ok(_) => Ok(l.trim_end_matches(['\n', '\r']).to_string()),
+        }
+    }
+
+    fn yes(&mut self, prompt: &str, default: bool) -> Result<bool, Stop> {
+        loop {
+            let a = self.line(&format!(
+                "{prompt} [{}] ",
+                if default { "Y/n" } else { "y/N" }
+            ))?;
+            match a.trim().to_lowercase().as_str() {
+                "" => return Ok(default),
+                "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => self.put("Say y or n.\n"),
+            }
+        }
+    }
+
+    /// A line typed without echo.
+    fn secret(&mut self, prompt: &str) -> Result<Pw, Stop> {
+        self.put(prompt);
+        let echo = tty::Echo::off(&self.out);
+        let mut l = String::new();
+        let r = self.input.read_line(&mut l);
+        drop(echo);
+        self.put("\n");
+        if matches!(r, Ok(0) | Err(_)) {
+            recovery::zeroize_string(&mut l);
+            return Err(no_answer());
+        }
+        let s = l.trim_end_matches(['\n', '\r']).to_string();
+        recovery::zeroize_string(&mut l);
+        Pw::new(s).map_err(|e| Stop::new(Exit::Failed, "bad_password", e))
+    }
+}
+
+impl Ask for Terminal {
+    fn interactive(&self) -> bool {
+        true
+    }
+
+    fn show(&mut self, line: &str) {
+        self.put(&format!("{line}\n"));
+    }
+
+    fn bundle(&mut self) -> Option<PathBuf> {
+        None
+    }
+
+    fn disk(&mut self, d: &Disk) -> Result<Choice, Stop> {
+        self.show(&format!(
+            "\nDisk {}, an internal disk the system doesn't need:",
+            d.shown
+        ));
+        for f in &d.fss {
+            self.show(&format!("  {} ({} {})", f.what, f.fstype, f.source));
+        }
+        loop {
+            let a = self
+                .line("Record this disk (r), or leave its file systems out of the backup (l)? ")?;
+            match a.trim() {
+                "r" | "R" => return Ok(Choice::Record),
+                "l" | "L" => return Ok(Choice::LeaveOut),
+                _ => self.show("Say r or l."),
+            }
+        }
+    }
+
+    fn disks_done(&mut self, _disks: &[Disk]) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn target(&mut self, offers: &[TargetOffer], suggest: &str) -> Result<TargetAnswer, Stop> {
+        self.show("\nWhere do the backups go?");
+        for (i, o) in offers.iter().enumerate() {
+            self.show(&format!("  {}. {}", i + 1, o.shown));
+        }
+        self.show(&format!(
+            "  or a rest-server URL, rest:http[s]://HOST[:PORT]/PATH (PATH this machine's own; {suggest} suggested)"
+        ));
+        loop {
+            let a = self.line("A number, a file system UUID, or a URL: ")?;
+            let a = a.trim();
+            if let Ok(n) = a.parse::<usize>() {
+                if let Some(o) = n.checked_sub(1).and_then(|i| offers.get(i)) {
+                    return Ok(TargetAnswer::Local {
+                        uuid: o.uuid.clone(),
+                    });
+                }
+            } else if a.starts_with("rest:") {
+                return Ok(TargetAnswer::Rest { url: a.to_string() });
+            } else if !a.is_empty() {
+                return Ok(TargetAnswer::Local {
+                    uuid: a.to_string(),
+                });
+            }
+            self.show("That isn't one of them.");
+        }
+    }
+
+    fn new_password(&mut self) -> Result<Pw, Stop> {
+        self.show("\nThe repository's password: a restore asks for it, so keep it safe.");
+        loop {
+            let a = match self.secret("Password: ") {
+                Ok(p) => p,
+                Err(e) if e.code == "bad_password" => {
+                    self.show(&e.text);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let b = self.secret("The same again: ")?;
+            if a.as_str() == b.as_str() {
+                return Ok(a);
+            }
+            self.show("They differ; again.");
+        }
+    }
+
+    fn password(&mut self, attempt: u32) -> Result<Pw, Stop> {
+        if attempt >= 3 {
+            return Err(Stop::new(
+                Exit::Failed,
+                "wrong_password",
+                "the repository took none of the passwords typed",
+            ));
+        }
+        if attempt > 0 {
+            self.show("The repository doesn't take that password.");
+        } else {
+            self.show("\nThe repository is there: its password, to open it.");
+        }
+        self.secret("Password: ")
+    }
+
+    fn adopt_empty(&mut self, shown: &str) -> Result<bool, Stop> {
+        self.yes(
+            &format!("The repository at {shown} has no backup yet. Is it this machine's own?"),
+            false,
+        )
+    }
+
+    fn keyboard(&mut self, offers: &[KeyboardOffer]) -> Result<Keyboard, Stop> {
+        self.show("\nThe keyboard you typed the password on (a restore offers it first):");
+        for (i, o) in offers.iter().enumerate() {
+            self.show(&format!(
+                "  {}. {} ({})",
+                i + 1,
+                keyboard_shown(&o.keyboard),
+                o.from
+            ));
+        }
+        self.show("  s. over SSH (from another computer's keyboard)");
+        loop {
+            let a = self.line("A number, s, or an XKB layout (de, or de(nodeadkeys)): ")?;
+            let a = a.trim();
+            if a == "s" || a == "S" {
+                return Ok(Keyboard::Ssh);
+            }
+            if let Ok(n) = a.parse::<usize>() {
+                if let Some(o) = n.checked_sub(1).and_then(|i| offers.get(i)) {
+                    return Ok(o.keyboard.clone());
+                }
+            } else if let Some(k) = parse_xkb(a) {
+                return Ok(k);
+            }
+            self.show("That isn't one of them, nor an XKB layout.");
+        }
+    }
+
+    fn hint(&mut self) -> Result<Option<String>, Stop> {
+        self.show(&format!("\n{}", super::HINT_WARNING));
+        let a = self.line("Password hint (Enter for none): ")?;
+        Ok(Some(a.trim().to_string()).filter(|h| !h.is_empty()))
+    }
+
+    fn recovery(&mut self) -> Result<bool, Stop> {
+        self.show("\nA recovery key: 12 words that open the repository without the password.");
+        self.yes("Make one?", true)
+    }
+
+    fn words(&mut self, w: &Words) -> Result<(), Stop> {
+        let mut rows = words_rows(w);
+        let words = w.words();
+        for round in 0..3 {
+            self.show("\nWrite these 12 words down, in order, and keep them as safe as the password.\nThey are shown once and stored nowhere:\n");
+            self.put(&rows);
+            let _ = self.line("\nPress Enter once they are written down.")?;
+            // The words off the screen, scroll-back included.
+            self.put("\x1b[H\x1b[2J\x1b[3J");
+            let mut seed = [0u8; 2];
+            let _ = std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed));
+            let places = two_places(seed);
+            let mut ok = true;
+            for p in places {
+                let mut t = self.line(&format!("Word {}: ", p + 1))?;
+                ok &= typed_word_ok(&t, words[p]);
+                recovery::zeroize_string(&mut t);
+            }
+            if ok {
+                recovery::zeroize_string(&mut rows);
+                return Ok(());
+            }
+            if round < 2 {
+                self.show("That isn't what was shown; they are shown again.");
+            }
+        }
+        recovery::zeroize_string(&mut rows);
+        Err(Stop::new(
+            Exit::Failed,
+            "recovery_words",
+            "the recovery words weren't typed back: no recovery key was added; run setup again",
+        ))
+    }
+
+    fn excludes(&mut self) -> Result<Vec<String>, Stop> {
+        self.show("\nFolders whose contents to leave out (the folder itself is kept; a restore brings it back empty).");
+        let mut out = Vec::new();
+        loop {
+            let a = self.line("A folder (Enter when done): ")?;
+            let a = a.trim();
+            if a.is_empty() {
+                return Ok(out);
+            }
+            match crate::config::exclude_ok(a) {
+                Ok(()) if out.iter().any(|x| x == a) => self.show("Already given."),
+                Ok(()) => out.push(a.to_string()),
+                Err(e) => self.show(&e),
+            }
+        }
+    }
+
+    fn first_run(&mut self) -> Result<bool, Stop> {
+        self.yes("\nRun the first backup now?", true)
+    }
+}
+
+/// `de`, `de(nodeadkeys)` or `de nodeadkeys` as XKB names.
+pub fn parse_xkb(a: &str) -> Option<Keyboard> {
+    let (layout, variant) = match a.split_once('(') {
+        Some((l, v)) => (l.trim(), v.strip_suffix(')')?.trim()),
+        None => match a.split_once(' ') {
+            Some((l, v)) => (l.trim(), v.trim()),
+            None => (a.trim(), ""),
+        },
+    };
+    let ok = |s: &str| {
+        s.len() <= 32
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    };
+    (!layout.is_empty() && ok(layout) && ok(variant)).then(|| Keyboard::Xkb {
+        layout: layout.to_string(),
+        variant: variant.to_string(),
+    })
+}
+
+/// Echo off on a terminal while a password is typed (Linux's termios).
+mod tty {
+    #[cfg(target_os = "linux")]
+    mod sys {
+        use std::os::raw::c_int;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub(super) struct Termios {
+            pub(super) c_iflag: u32,
+            pub(super) c_oflag: u32,
+            pub(super) c_cflag: u32,
+            pub(super) c_lflag: u32,
+            pub(super) c_line: u8,
+            pub(super) c_cc: [u8; 32],
+            pub(super) c_ispeed: u32,
+            pub(super) c_ospeed: u32,
+            /// Room to spare, should the C struct be longer.
+            pub(super) spare: [u8; 64],
+        }
+        pub(super) const ECHO: u32 = 0o10;
+        pub(super) const TCSANOW: c_int = 0;
+        // SAFETY: glibc's and musl's prototypes; Termios is laid out as
+        // their struct termios (x86_64 and aarch64 alike), with spare
+        // bytes after it.
+        unsafe extern "C" {
+            pub(super) fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
+            pub(super) fn tcsetattr(fd: c_int, when: c_int, t: *const Termios) -> c_int;
+        }
+    }
+
+    /// The terminal's settings before echo went off, put back when
+    /// dropped.
+    pub(super) struct Echo {
+        #[cfg(target_os = "linux")]
+        saved: Option<(i32, sys::Termios)>,
+    }
+
+    impl Echo {
+        #[cfg(target_os = "linux")]
+        pub(super) fn off(f: &std::fs::File) -> Echo {
+            use std::os::fd::AsRawFd;
+            let fd = f.as_raw_fd();
+            let mut t = sys::Termios {
+                c_iflag: 0,
+                c_oflag: 0,
+                c_cflag: 0,
+                c_lflag: 0,
+                c_line: 0,
+                c_cc: [0; 32],
+                c_ispeed: 0,
+                c_ospeed: 0,
+                spare: [0; 64],
+            };
+            // SAFETY: T is a valid, writable termios (with spare room).
+            if unsafe { sys::tcgetattr(fd, &raw mut t) } != 0 {
+                return Echo { saved: None };
+            }
+            let mut quiet = t;
+            quiet.c_lflag &= !sys::ECHO;
+            // SAFETY: QUIET is the terminal's own settings, echo off.
+            unsafe {
+                sys::tcsetattr(fd, sys::TCSANOW, &raw const quiet);
+            }
+            Echo {
+                saved: Some((fd, t)),
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub(super) fn off(_f: &std::fs::File) -> Echo {
+            Echo {}
+        }
+    }
+
+    impl Drop for Echo {
+        fn drop(&mut self) {
+            #[cfg(target_os = "linux")]
+            if let Some((fd, t)) = &self.saved {
+                // SAFETY: T is the settings tcgetattr gave for FD.
+                unsafe {
+                    sys::tcsetattr(*fd, sys::TCSANOW, t);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords() {
+        assert!(Pw::new(String::new()).is_err());
+        assert!(Pw::new("a\nb".into()).is_err());
+        let p = Pw::new("correct horse".into()).unwrap();
+        assert_eq!(format!("{p:?}"), "Pw(not shown)");
+        assert_eq!(p.as_str(), "correct horse");
+    }
+
+    #[test]
+    fn words_shown_and_typed() {
+        let w = recovery::from_entropy(&[7u8; 16]);
+        let rows = words_rows(&w);
+        assert_eq!(rows.lines().count(), 4);
+        assert!(rows.starts_with("   1. "), "{rows}");
+        assert!(rows.contains("  12. "), "{rows}");
+        let first = w.words()[0];
+        assert!(typed_word_ok(first, first));
+        assert!(typed_word_ok(&first.to_uppercase(), first));
+        assert!(typed_word_ok(&format!(" {} ", &first[..4]), first) || first.len() < 4);
+        assert!(!typed_word_ok("", first));
+        assert!(!typed_word_ok("zzzz", first));
+        for a in 0..=255u8 {
+            let [x, y] = two_places([a, a.wrapping_mul(7)]);
+            assert!(x < 12 && y < 12 && x != y);
+        }
+    }
+
+    #[test]
+    fn xkb_typed() {
+        let k = |l: &str, v: &str| Keyboard::Xkb {
+            layout: l.into(),
+            variant: v.into(),
+        };
+        assert_eq!(parse_xkb("de"), Some(k("de", "")));
+        assert_eq!(parse_xkb("de(nodeadkeys)"), Some(k("de", "nodeadkeys")));
+        assert_eq!(parse_xkb("de nodeadkeys"), Some(k("de", "nodeadkeys")));
+        assert_eq!(parse_xkb("De"), None);
+        assert_eq!(parse_xkb("de(x"), None);
+        assert_eq!(parse_xkb(""), None);
+    }
+
+    fn file_answers(extra: &str) -> FromFile {
+        let a = Answers::parse(&format!(
+            r#"{{"format": "bko-backup-answers", "schema": 1, "keyboard": "ssh", "recovery_key": false,
+                "target": {{"kind": "local", "uuid": "u-sdc1"}}, "password_file": "/nonexistent/pw"{extra}}}"#
+        ))
+        .unwrap();
+        FromFile::new(a)
+    }
+
+    #[test]
+    fn disks_from_a_file() {
+        let facts = super::super::disks::tests::facts();
+        let needed = vec![("vda".to_string(), "/".to_string())];
+        let disks = super::super::disks::survey(&facts, &needed, Some("u-sdc1"));
+        let ask_disks = |f: &mut FromFile| -> Result<Vec<Choice>, Stop> {
+            let mut out = Vec::new();
+            for d in disks.iter().filter(|d| d.role == Role::Ask) {
+                out.push(f.disk(d)?);
+            }
+            f.disks_done(&disks)?;
+            Ok(out)
+        };
+        let mut f = file_answers(r#", "disks": {"record": ["SB", "vde"], "leave_out": ["tank"]}"#);
+        assert_eq!(
+            ask_disks(&mut f).unwrap(),
+            [Choice::Record, Choice::LeaveOut, Choice::Record]
+        );
+        let mut f = file_answers(
+            r#", "disks": {"record": ["vde"], "leave_out": ["/srv", "u-vdb2", "tank"]}"#,
+        );
+        assert_eq!(
+            ask_disks(&mut f).unwrap(),
+            [Choice::LeaveOut, Choice::LeaveOut, Choice::Record]
+        );
+        // /data not named: neither recorded nor left out.
+        let mut f =
+            file_answers(r#", "disks": {"record": ["vde"], "leave_out": ["/srv", "tank"]}"#);
+        let e = ask_disks(&mut f).unwrap_err();
+        assert!(e.text.contains("fstab's /data"), "{e:?}");
+        // An entry that names nothing, and one on a needed disk.
+        let mut f = file_answers(
+            r#", "disks": {"record": ["SB", "vde", "nvme9n1"], "leave_out": ["tank"]}"#,
+        );
+        assert!(
+            ask_disks(&mut f)
+                .unwrap_err()
+                .text
+                .contains("names no internal disk")
+        );
+        let mut f = file_answers(
+            r#", "disks": {"record": ["SB", "vde", "SA"], "leave_out": ["tank", "/boot/efi"]}"#,
+        );
+        let e = ask_disks(&mut f).unwrap_err();
+        assert!(e.text.contains("which the system needs"), "{e:?}");
+        // The password file missing: bad answers, named.
+        let e = f.new_password().unwrap_err();
+        assert_eq!(e.exit, Exit::Usage);
+        assert!(e.text.contains("/nonexistent/pw"));
+    }
+}

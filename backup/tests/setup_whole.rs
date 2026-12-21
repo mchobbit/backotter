@@ -1,0 +1,660 @@
+//! BB7's whole setup (docs/design/bko-backup.md, "Setup"): `setup
+//! --answers FILE` over a test `SetupHost` (a corpus dump, the facts of a
+//! machine with one internal disk and a USB drive, a tree in a temporary
+//! folder, a local store) with the real rustic-bko and bko-holt, named by
+//! `BKO_BACKUP_TEST_RUSTIC` and `BKO_BACKUP_TEST_HOLT`; without them the
+//! test says so and passes.  No root needed.
+//!
+//! In order: a first setup (the bundle installed from a backup-bin set,
+//! the repository made, a recovery key added, the state written, the timer
+//! asked for); its recovery words open the repository through `bko-holt
+//! recovery-words`; a run with what setup wrote passes; `status`; setup
+//! again (the repository adopted: its newest backup is this machine's;
+//! the recovery key kept); a wrong password (exit 1, nothing changed); a
+//! token-only LUKS volume (exit 3, before anything is written); a store
+//! whose `root-<uuid>` folder holds another machine's repository (exit 3);
+//! one whose `root-<uuid>` folder holds an empty repository (adopted, its
+//! install ID taken); an empty repository not confirmed (exit 3).
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    reason = "one setup after another, as a machine makes them"
+)]
+
+use bko_backup::config::{Config, Keyboard, Target};
+use bko_backup::exit::{Exit, Stop};
+use bko_backup::installid::InstallId;
+use bko_backup::run::report::Report;
+use bko_backup::run::{self, Host, Options, Paths, Start};
+use bko_backup::rustic::{Cache, Probe, Repo, Rustic};
+use bko_backup::setup::answers::Answers;
+use bko_backup::setup::ask::FromFile;
+use bko_backup::setup::schedule::Scheduler;
+use bko_backup::setup::{self, Done, SetupHost};
+use bko_backup::store::Machine;
+use bko_backup::tree::others::{Disk, Facts};
+use bko_backup::tree::{Plan, Setup};
+use bko_holt::json::Value;
+use bko_holt::mounts::Mount;
+use bko_holt::testutil::TempDir;
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const PW: &str = "correct horse battery";
+const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
+const ROOT_UUID: &str = "bc000000-0000-4000-8000-000000000006";
+const RUNNING: &[u8] = b"the bundle's bko-backup\n";
+
+fn tool(var: &str) -> Option<PathBuf> {
+    let p = std::env::var_os(var).map(PathBuf::from);
+    if p.is_none() {
+        eprintln!("{var} is not set: the whole setup isn't tested");
+    }
+    p
+}
+
+fn write(p: &Path, bytes: &[u8]) {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(p, bytes).unwrap();
+}
+
+fn private_dir(p: &Path) {
+    std::fs::create_dir_all(p).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn mount(target: &str, fstype: &str, source: &str, devno: &str) -> Mount {
+    Mount {
+        id: 1,
+        parent: 0,
+        devno: devno.into(),
+        root: "/".into(),
+        target: target.into(),
+        options: "rw".into(),
+        fstype: fstype.into(),
+        source: source.into(),
+        super_options: String::new(),
+    }
+}
+
+/// vda the system's (QM00001: /, /boot/efi), sdc the USB backup drive.
+fn facts() -> Facts {
+    let mut f = Facts::default();
+    let disk = |usb: bool, serial: &str| Disk {
+        usb,
+        model: Some("QEMU".into()),
+        serial: Some(serial.into()),
+        size_bytes: 8 << 30,
+        ..Disk::default()
+    };
+    f.disks.insert("vda".into(), disk(false, "QM00001"));
+    f.disks.insert("sdc".into(), disk(true, "USB0001"));
+    for (dev, d, u) in [
+        ("vda1", "vda", "BC00-0001"),
+        ("vda3", "vda", ROOT_UUID),
+        ("sdc1", "sdc", UUID),
+    ] {
+        f.disks_of.insert(dev.into(), vec![d.into()]);
+        f.resolve.insert(format!("/dev/{dev}"), dev.into());
+        f.uuid_of.insert(dev.into(), u.into());
+    }
+    f.mounts = vec![
+        mount("/", "ext4", "/dev/vda3", "254:3"),
+        mount("/boot/efi", "vfat", "/dev/vda1", "254:1"),
+        mount("/media/backup", "ext4", "/dev/sdc1", "8:33"),
+    ];
+    f
+}
+
+struct Test {
+    paths: Paths,
+    drive: PathBuf,
+    layout: String,
+    header: Vec<u8>,
+    tree: PathBuf,
+    running: PathBuf,
+    sbin: PathBuf,
+    scheduled: Vec<(Scheduler, PathBuf)>,
+}
+
+impl Host for Test {
+    fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn stop_flag(&self) -> Option<&'static std::sync::atomic::AtomicBool> {
+        None
+    }
+
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap())
+    }
+
+    fn mount_target(
+        &mut self,
+        uuid: &str,
+        _dry: bool,
+        _say: &mut dyn FnMut(&str),
+    ) -> Result<Option<PathBuf>, Stop> {
+        assert!(uuid.eq_ignore_ascii_case(UUID), "{uuid}");
+        Ok(Some(self.drive.clone()))
+    }
+
+    fn pin(&mut self, m: &Machine) -> Result<PathBuf, String> {
+        Ok(m.path().join("repo"))
+    }
+
+    fn busy(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
+
+    fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+        let mut v = bko_holt::json::parse(&self.layout).unwrap();
+        // A run's dump (--keep-luks-header=all) keeps one header.
+        if let Some(dir) = req.luks.dir.clone() {
+            std::fs::write(Path::new(&dir).join("luks-vdb1.img"), &self.header).unwrap();
+            let entry = bko_holt::json::parse(&format!(
+                r#"{{"device": "/dev/vdb1", "file": "luks-vdb1.img", "bytes": {}, "sha256": "{}"}}"#,
+                self.header.len(),
+                bko_holt::bytes::sha256_hex(&self.header)
+            ))
+            .unwrap();
+            if let Value::Obj(top) = &mut v {
+                if let Some((_, Value::Obj(storage))) = top.iter_mut().find(|(k, _)| k == "storage")
+                {
+                    storage.retain(|(k, _)| k != "luks_headers");
+                    storage.push(("luks_headers".into(), Value::Arr(vec![entry])));
+                }
+            }
+        }
+        Ok(v.compact())
+    }
+
+    fn special(&self) -> bko_backup::special::Live {
+        bko_backup::special::Live::default()
+    }
+
+    fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
+        Ok(Vec::new())
+    }
+
+    fn root_meta(&self) -> Result<Value, String> {
+        bko_backup::rootmeta::root_meta(&self.tree)
+    }
+
+    fn build_tree(&mut self, _plan: &Plan, _say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
+        Ok(self.tree.clone())
+    }
+
+    fn release_tree(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+impl SetupHost for Test {
+    fn host(&mut self) -> &mut dyn Host {
+        self
+    }
+
+    fn facts(&mut self) -> Result<Facts, Stop> {
+        Ok(facts())
+    }
+
+    fn needed(&self, disks: &[String]) -> Vec<(String, String)> {
+        disks
+            .iter()
+            .filter(|d| *d == "vda")
+            .map(|d| (d.clone(), "/ is on it".into()))
+            .collect()
+    }
+
+    fn running(&self) -> Result<(PathBuf, Vec<u8>), Stop> {
+        Ok((self.running.clone(), RUNNING.to_vec()))
+    }
+
+    fn sbin(&self) -> Option<PathBuf> {
+        Some(self.sbin.clone())
+    }
+
+    fn fs_type(&self, _p: &Path) -> Option<String> {
+        Some("ext4".into())
+    }
+
+    fn scheduler(&mut self) -> Result<Scheduler, Stop> {
+        Ok(Scheduler::Systemd)
+    }
+
+    fn schedule(&mut self, s: &Scheduler, exe: &Path, _seed: u32) -> Result<Vec<String>, Stop> {
+        self.scheduled.push((s.clone(), exe.to_path_buf()));
+        Ok(vec!["bko-backup.timer is active (a test's)".into()])
+    }
+
+    fn next_run(&self) -> Option<String> {
+        Some("tomorrow".into())
+    }
+
+    fn random(&self) -> [u8; 4] {
+        [1, 2, 3, 4]
+    }
+}
+
+fn answers(tp: &Path, name: &str, extra: &str) -> PathBuf {
+    let p = tp.join(format!("{name}.json"));
+    write(
+        &p,
+        format!(
+            r#"{{"format": "bko-backup-answers", "schema": 1,
+                "target": {{"kind": "local", "uuid": "{}"}},
+                "password_file": "{}", "keyboard": {{"layout": "de", "variant": "nodeadkeys"}}{extra}}}"#,
+            UUID.to_uppercase(),
+            tp.join("pw").display()
+        )
+        .as_bytes(),
+    );
+    p
+}
+
+fn set_up(t: &mut Test, file: &Path, new_id: bool) -> (Result<Done, Stop>, Report) {
+    let mut rep = Report::default();
+    let mut ask = FromFile::new(Answers::read(file).unwrap());
+    let done = setup::setup(t, &setup::Options { new_id }, &mut ask, &mut rep);
+    eprintln!(
+        "== setup {}: {:?}",
+        file.display(),
+        done.as_ref().map_err(|s| (s.exit, s.code, &s.text))
+    );
+    (done, rep)
+}
+
+fn opens(t: &Test, repo: &Path, pw_file: &Path) -> Option<String> {
+    let r = Rustic::new(
+        t.paths.rustic(),
+        &t.paths.work.join("t"),
+        pw_file.to_path_buf(),
+        Repo::local(repo).unwrap(),
+        Cache::None,
+    )
+    .unwrap();
+    match r.probe() {
+        Probe::Opens(c) => Some(c.id),
+        _ => None,
+    }
+}
+
+fn config(t: &Test) -> Config {
+    Config::parse(&std::fs::read_to_string(t.paths.state.join("config.json")).unwrap()).unwrap()
+}
+
+fn install_id(t: &Test) -> InstallId {
+    InstallId::parse(&std::fs::read_to_string(t.paths.state.join("install-id")).unwrap()).unwrap()
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[3]
+        })
+        .collect()
+}
+
+#[test]
+fn whole_setup() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-bb7");
+    let tp = tmp.path();
+    std::fs::set_permissions(tp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = Paths {
+        state: tp.join("state"),
+        logs: tp.join("logs"),
+        bundle: tp.join("lib/backotter"),
+        cache: tp.join("cache/rustic"),
+        work: tp.join("run/work"),
+        pin: tp.join("run/machine"),
+    };
+    private_dir(&tp.join("run"));
+    std::fs::create_dir_all(&paths.logs).unwrap();
+    // A backup-bin set: SHA256SUMS at its top naming linux-ARCH/NAME.
+    let arch = setup::install::arch();
+    let set = tp.join("backotter-backup");
+    let sub = set.join(format!("linux-{arch}"));
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut sums = String::new();
+    for (name, bytes) in [
+        ("bko-backup", RUNNING.to_vec()),
+        ("bko-holt", std::fs::read(&holt).unwrap()),
+        ("rustic-bko", std::fs::read(&rustic_bko).unwrap()),
+    ] {
+        write(&sub.join(name), &bytes);
+        std::fs::set_permissions(sub.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = writeln!(
+            sums,
+            "{}  linux-{arch}/{name}",
+            bko_holt::bytes::sha256_hex(&bytes)
+        );
+    }
+    write(&set.join("SHA256SUMS"), sums.as_bytes());
+    let drive = tp.join("drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    write(&tp.join("pw"), format!("{PW}\n").as_bytes());
+    let layout = std::fs::read_to_string(format!(
+        "{}/../holt/tests/corpus/debian13-4kn/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut t = Test {
+        paths: paths.clone(),
+        drive: drive.clone(),
+        layout: layout.clone(),
+        header: {
+            let mut h = b"LUKS\xba\xbe\x00\x02".to_vec();
+            h.extend(noise(7, 16384 - 8));
+            h
+        },
+        tree: tp.join("tree"),
+        running: sub.join("bko-backup"),
+        sbin: tp.join("sbin"),
+        scheduled: Vec::new(),
+    };
+    write(&t.tree.join("etc/hostname"), b"debian13\n");
+    write(&t.tree.join("srv/data/a"), &noise(1, 200_000));
+    write(&t.tree.join("srv/skip/big"), &noise(2, 50_000));
+    private_dir(&paths.work);
+
+    // A token-only LUKS volume: refused before anything is written.
+    let mut v = bko_holt::json::parse(&layout).unwrap();
+    if let Value::Obj(top) = &mut v {
+        let (_, Value::Obj(storage)) = top.iter_mut().find(|(k, _)| k == "storage").unwrap() else {
+            panic!()
+        };
+        let other = bko_holt::json::parse(
+            r#"[{"name": "vdc", "content": {"type": "crypto_LUKS", "version": "2", "uuid": "cc-1",
+                "keyslots": [{"id": "0"}], "tokens": [{"type": "systemd-tpm2", "keyslots": ["0"]}]}}]"#,
+        )
+        .unwrap();
+        storage.retain(|(k, _)| k != "other_devices");
+        storage.push(("other_devices".into(), other));
+    }
+    t.layout = v.compact();
+    let first = answers(
+        tp,
+        "first",
+        &format!(
+            r#", "recovery_words_file": "{}", "password_hint": "the blue notebook", "excludes": ["/srv/skip"]"#,
+            tp.join("words").display()
+        ),
+    );
+    let (d, _) = set_up(&mut t, &first, false);
+    let e = d.unwrap_err();
+    assert_eq!(
+        (e.exit, e.code),
+        (Exit::Refused, "luks_token_only"),
+        "{e:?}"
+    );
+    assert!(!paths.state.exists() && !paths.bundle.exists());
+    t.layout = layout.clone();
+
+    // A hint that gives the password away: stopped before any repository
+    // is made.
+    let bad = answers(
+        tp,
+        "bad-hint",
+        &format!(r#", "recovery_key": false, "password_hint": "it is {PW}""#),
+    );
+    let (d, _) = set_up(&mut t, &bad, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Usage, "bad_answers"), "{e:?}");
+    let machines = drive.join("backotter/machines");
+    for m in std::fs::read_dir(&machines).unwrap() {
+        assert!(!m.unwrap().path().join("repo/config").exists());
+    }
+    assert!(!paths.state.join("config.json").exists());
+
+    // The first setup.
+    let (d, rep) = set_up(&mut t, &first, false);
+    let done = d.unwrap();
+    assert!(!done.first_run);
+    // What later build steps do is said.
+    assert!(rep.said.iter().any(|l| l.contains("BB8")), "{:?}", rep.said);
+    assert!(
+        rep.said.iter().any(|l| l.contains("contents are left out")),
+        "{:?}",
+        rep.said
+    );
+    let id = install_id(&t);
+    assert_eq!(id, done.install_id);
+    assert!(
+        !id.as_str().starts_with("root-"),
+        "no root-<uuid> folder: a new ID"
+    );
+    let c = config(&t);
+    assert_eq!(c.repository_id, done.repository_id);
+    assert_eq!(c.target, Target::Local { uuid: UUID.into() });
+    assert_eq!(c.disks, ["QM00001"]);
+    assert!(c.left_out.is_empty());
+    assert_eq!(c.excludes, ["/srv/skip"]);
+    assert_eq!(
+        c.keyboard_at_setup,
+        Some(Keyboard::Xkb {
+            layout: "de".into(),
+            variant: "nodeadkeys".into()
+        })
+    );
+    assert_eq!(c.password_hint.as_deref(), Some("the blue notebook"));
+    assert!(c.recovery_key);
+    assert!(c.hooks.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(paths.state.join("password")).unwrap(),
+        PW
+    );
+    for f in ["password", "config.json", "install-id"] {
+        let m = std::fs::metadata(paths.state.join(f)).unwrap();
+        assert_eq!(m.permissions().mode() & 0o077, 0, "{f}");
+    }
+    // The bundle installed, flat, and the link to it.
+    for n in ["bko-backup", "bko-holt", "rustic-bko", "SHA256SUMS"] {
+        assert!(paths.bundle.join(n).is_file(), "{n}");
+    }
+    run::bundle::verify(&paths.bundle).unwrap();
+    assert_eq!(
+        std::fs::read_link(t.sbin.join("bko-backup")).unwrap(),
+        paths.bundle.join("bko-backup")
+    );
+    assert_eq!(
+        t.scheduled,
+        [(Scheduler::Systemd, t.sbin.join("bko-backup"))]
+    );
+    // The work folder holds no password.
+    for n in ["setup-password", "probe-password", "recovery-password"] {
+        assert!(!paths.work.join(n).exists(), "{n}");
+    }
+    let repo = drive
+        .join("backotter/machines")
+        .join(id.as_str())
+        .join("repo");
+    assert_eq!(
+        opens(&t, &repo, &paths.state.join("password")).as_deref(),
+        Some(c.repository_id.as_str())
+    );
+    // The recovery words open it, through bko-holt recovery-words.
+    let words = std::fs::read_to_string(tp.join("words")).unwrap();
+    assert_eq!(words.split_whitespace().count(), 12);
+    assert_eq!(
+        std::fs::metadata(tp.join("words"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let out_dir = tp.join("recovered");
+    private_dir(&out_dir);
+    let out = out_dir.join("pw");
+    let mut child = std::process::Command::new(&holt)
+        .args([
+            "recovery-words".as_ref(),
+            out.as_os_str(),
+            "--json".as_ref(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), words.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        opens(&t, &repo, &out).as_deref(),
+        Some(c.repository_id.as_str()),
+        "the recovery key opens the repository"
+    );
+
+    // A run with what setup wrote.
+    let mut rep = Report::default();
+    let r = run::run(
+        &mut t,
+        &Options {
+            dry_run: false,
+            no_stick: false,
+        },
+        &mut rep,
+    );
+    assert_eq!(
+        run::decide::exit_of(&r),
+        Exit::Checked,
+        "{r:?} {:?}",
+        rep.said
+    );
+
+    // status.
+    let s = bko_backup::status::gather(&mut t).unwrap();
+    assert_eq!(s.install_id, id.to_string());
+    assert_eq!(s.runs.len(), 1);
+    assert_eq!(s.runs[0].exit, Some(0));
+    let b = s.backups.as_ref().unwrap();
+    assert_eq!(b.snapshots, 1);
+    assert!(b.checked.is_some() && b.unchecked.is_empty());
+    assert_eq!(
+        b.checked.as_ref().unwrap().2,
+        Some(1),
+        "system.json's sequence"
+    );
+    assert_eq!(s.next_run.as_deref(), Some("tomorrow"));
+    let h = bko_backup::status::human(&s);
+    assert!(h.contains("newest checked backup:"), "{h}");
+    let doc = bko_backup::status::doc(&s);
+    assert_eq!(doc.get_str("format"), Some("bko-backup-status"));
+
+    // Setup again: the repository adopted, the recovery key kept.
+    let again = answers(tp, "again", r#", "recovery_key": false"#);
+    let (d, rep) = set_up(&mut t, &again, false);
+    let done = d.unwrap();
+    assert_eq!(done.install_id, id);
+    let c2 = config(&t);
+    assert_eq!(c2.repository_id, c.repository_id);
+    assert!(c2.recovery_key, "the earlier recovery key still opens it");
+    assert!(c2.excludes.is_empty() && c2.password_hint.is_none());
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.contains("adopted the repository")),
+        "{:?}",
+        rep.said
+    );
+
+    // A wrong password: stopped, nothing changed.
+    write(&tp.join("pw"), b"not the password\n");
+    let (d, _) = set_up(&mut t, &again, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "wrong_password"), "{e:?}");
+    assert_eq!(
+        std::fs::read_to_string(paths.state.join("password")).unwrap(),
+        PW
+    );
+    write(&tp.join("pw"), format!("{PW}\n").as_bytes());
+
+    // A new machine (no state) on a store whose root-<uuid> folder holds
+    // another machine's repository: refused.
+    let rid = format!("root-{ROOT_UUID}");
+    let st = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(machines.join(id.as_str()))
+        .arg(machines.join(&rid))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    std::fs::rename(&paths.state, tp.join("state-a")).unwrap();
+    let (d, _) = set_up(&mut t, &again, false);
+    let e = d.unwrap_err();
+    assert_eq!(
+        (e.exit, e.code),
+        (Exit::Refused, "another_machine"),
+        "{e:?}"
+    );
+    assert!(!paths.state.join("config.json").exists());
+
+    // Its root-<uuid> folder an empty repository: not taken unless the
+    // answers say it is this machine's; then its install ID is taken.
+    std::fs::remove_dir_all(machines.join(&rid)).unwrap();
+    std::fs::create_dir_all(machines.join(&rid)).unwrap();
+    std::fs::set_permissions(machines.join(&rid), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let empty_repo = machines.join(&rid).join("repo");
+    let r = Rustic::new(
+        paths.rustic(),
+        &paths.work.join("t"),
+        tp.join("pw"),
+        Repo::local(&empty_repo).unwrap(),
+        Cache::None,
+    )
+    .unwrap();
+    let empty_id = r.init().unwrap().id;
+    let (d, _) = set_up(&mut t, &again, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Refused, "not_adopted"), "{e:?}");
+    let adopt = answers(
+        tp,
+        "adopt",
+        r#", "recovery_key": false, "adopt_empty": true"#,
+    );
+    let (d, rep) = set_up(&mut t, &adopt, false);
+    let done = d.unwrap();
+    assert_eq!(done.install_id.as_str(), rid);
+    assert_eq!(done.repository_id, empty_id);
+    assert_eq!(install_id(&t).as_str(), rid);
+    let c3 = config(&t);
+    assert!(
+        !c3.recovery_key,
+        "another repository: no recovery key known"
+    );
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.contains("root-<uuid>") || l.contains("stick backup")),
+        "{:?}",
+        rep.said
+    );
+    // --new-id: a new install ID, its own new repository.
+    let (d, _) = set_up(&mut t, &adopt, true);
+    let done = d.unwrap();
+    assert_ne!(done.install_id.as_str(), rid);
+    assert_ne!(done.repository_id, empty_id);
+}

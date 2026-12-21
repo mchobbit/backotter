@@ -10,9 +10,9 @@
 //! folders (BB4, store.rs); the live tree, its coverage checks, the
 //! systems refused in v1 and the sweep of a killed run's snapshots (BB5,
 //! tree/, special.rs, sweep.rs, tool.rs); the run sequence, `check` and
-//! `check --repair` (BB6, run/).  Every other command (setup, status,
-//! stick: BB7, BB10) exits 1 "not built yet", and a run refuses what later
-//! steps build (hooks, a REST login) rather than pretend.
+//! `check --repair` (BB6, run/); `setup` and `status` (BB7, setup/,
+//! status.rs).  `stick` (BB10) exits 1 "not built yet", and setup and runs
+//! refuse what later steps build (hooks, a REST login) rather than pretend.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -26,8 +26,10 @@ pub mod ns;
 pub mod rootmeta;
 pub mod run;
 pub mod rustic;
+pub mod setup;
 pub mod special;
 pub mod state;
+pub mod status;
 pub mod store;
 pub mod sweep;
 pub mod system;
@@ -72,7 +74,21 @@ pub fn main(args: &[String]) -> u8 {
             api::write_stdout(&format!("bko-backup {}\n", api::VERSION));
             return 0;
         }
-        Command::Setup { .. } => (false, Err(Stop::not_built("bko-backup setup", "BB7"))),
+        Command::Setup { answers, new_id } => {
+            let mut rep = run::report::Report::default();
+            let done =
+                setup::on_this_machine(answers.as_deref(), &setup::Options { new_id }, &mut rep);
+            match done {
+                // The lock released with setup's host: the run takes its own.
+                Ok(d) if d.first_run => {
+                    let mut rep = run::report::Report::default();
+                    let done = run::on_this_machine(&run::Options::default(), &mut rep);
+                    return run::decide::exit_of(&done).code();
+                }
+                Ok(_) => (false, Ok(())),
+                Err(e) => (false, Err(e)),
+            }
+        }
         Command::Run {
             json,
             dry_run,
@@ -85,7 +101,17 @@ pub fn main(args: &[String]) -> u8 {
             }
             return run::decide::exit_of(&done).code();
         }
-        Command::Status { json } => (json, Err(Stop::not_built("bko-backup status", "BB7"))),
+        Command::Status { json } => match status::on_this_machine() {
+            Ok(s) => {
+                if json {
+                    api::write_stdout(&api::line(&status::doc(&s)));
+                } else {
+                    api::write_stdout(&status::human(&s));
+                }
+                return 0;
+            }
+            Err(e) => (json, Err(e)),
+        },
         Command::Stick { .. } => (false, Err(Stop::not_built("bko-backup stick", "BB10"))),
         Command::StickRepair { .. } => (
             false,
@@ -119,7 +145,7 @@ mod tests {
 
     #[test]
     fn unbuilt_commands_fail() {
-        for line in ["setup", "status", "stick", "stick repair"] {
+        for line in ["stick", "stick repair"] {
             assert_eq!(main(&args(line)), 1, "{line}");
         }
     }
@@ -157,5 +183,13 @@ mod tests {
         assert_eq!(main(&args("run --dry-run")), 3);
         assert_eq!(main(&args("run --json")), 3);
         assert_eq!(main(&args("check --repair")), 3);
+        assert_eq!(main(&args("status")), 3);
+        assert_eq!(main(&args("status --json")), 3);
+        // An answers file is read first: a missing one is a usage error.
+        let want = if cfg!(target_os = "linux") { 2 } else { 3 };
+        assert_eq!(
+            main(&args("setup --answers /nonexistent/answers.json")),
+            want
+        );
     }
 }

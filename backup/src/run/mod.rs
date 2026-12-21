@@ -114,6 +114,12 @@ pub enum Start {
     Run { dry_run: bool },
     /// `check` (`--repair` or not): the lock and the namespace only.
     Check,
+    /// `setup`: the lock (no run while setup changes what runs follow) and
+    /// the namespace (the target mounted, the machine's folder pinned).
+    Setup,
+    /// `status`: the namespace only, no lock, so a run going on is no
+    /// reason not to tell.
+    Status,
 }
 
 /// What the sequence asks of the system it backs up.
@@ -518,7 +524,7 @@ pub(crate) fn open_repository(
 
 /// Whether a failed `dump` says a tree or blob it needed is no longer in
 /// the index (`... not found in index`): a damaged pack taken out.
-fn parse_lost_from_index(e: &crate::rustic::Failed) -> bool {
+pub(crate) fn parse_lost_from_index(e: &crate::rustic::Failed) -> bool {
     e.said.contains("not found in index") || e.tail.iter().any(|l| l.contains("not found in index"))
 }
 
@@ -642,7 +648,10 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     let headers = kept_headers(&layout, &hdr_dir)?;
     if !headers.is_empty() {
-        rep.say(&format!("LUKS2 headers kept: {}", headers.join(", ")));
+        rep.say(&format!(
+            "LUKS2 headers kept: {}",
+            header_files(&headers).join(", ")
+        ));
     }
     hardware_check(&opened, &layout, h.now(), rep)?;
     // 4. Coverage.
@@ -695,16 +704,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     stopped(h)?;
     // 11. Read-back.
     let host = host_of(&layout, &st.install_id);
-    readback(
-        h,
-        &st,
-        &mut opened,
-        &host,
-        &doc_text,
-        &headers,
-        &hdr_dir,
-        rep,
-    )?;
+    readback(h, &st, &mut opened, &host, &doc_text, &headers, rep)?;
     // 12. Result.
     let id = rep
         .id
@@ -766,7 +766,7 @@ impl Drop for Zeroed {
 
 /// A new, empty folder P (0700): what was there removed (a killed run's
 /// leftovers in RAM), its files zeroed first.
-fn fresh_dir(p: &Path) -> Result<(), String> {
+pub(crate) fn fresh_dir(p: &Path) -> Result<(), String> {
     if p.exists() {
         zero_tree(p);
         std::fs::remove_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -776,7 +776,7 @@ fn fresh_dir(p: &Path) -> Result<(), String> {
 
 /// The plain files under P overwritten with zeros (secrets in RAM: LUKS2
 /// headers, a password's copy), never through a link.
-fn zero_tree(p: &Path) {
+pub(crate) fn zero_tree(p: &Path) {
     let Ok(rd) = std::fs::read_dir(p) else { return };
     for e in rd.flatten() {
         let Ok(m) = e.path().symlink_metadata() else {
@@ -790,7 +790,7 @@ fn zero_tree(p: &Path) {
     }
 }
 
-fn zero_file(p: &Path, len: u64) {
+pub(crate) fn zero_file(p: &Path, len: u64) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -811,15 +811,45 @@ fn zero_file(p: &Path, len: u64) {
     }
 }
 
+/// One LUKS2 header the dump kept: its file's name in the run's header
+/// folder D, and its bytes as read once, right after the dump, checked
+/// against the layout's size and SHA-256 and held in memory (zeroed when
+/// dropped).  The read-back (step 11) compares what the snapshot holds,
+/// and what `bko-holt luks-headers` gives, with these bytes, never with
+/// the file read again: a header swapped in D between the dump and
+/// rustic-bko's read would otherwise be compared with itself and pass.
+pub struct KeptHeader {
+    pub file: String,
+    bytes: Zeroed,
+}
+
+impl KeptHeader {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::fmt::Debug for KeptHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeptHeader({}, {} bytes)", self.file, self.bytes.len())
+    }
+}
+
+/// The names of HEADERS' files.
+pub fn header_files(headers: &[KeptHeader]) -> Vec<String> {
+    headers.iter().map(|h| h.file.clone()).collect()
+}
+
 /// The header files the dump kept (Run step 3, decision 11): each of
 /// `storage.luks_headers` in DIR, its size and SHA-256 the layout's; every
-/// LUKS2 volume of the layout among them.
+/// LUKS2 volume of the layout among them.  Each is read once and kept in
+/// memory (`KeptHeader`).
 ///
 /// # Errors
 ///
 /// Exit 1: a header the dump didn't keep, or a file that isn't the one
 /// it says.
-pub fn kept_headers(layout: &Value, dir: &Path) -> Result<Vec<String>, Stop> {
+pub fn kept_headers(layout: &Value, dir: &Path) -> Result<Vec<KeptHeader>, Stop> {
     let bad = |t: String| Stop::new(Exit::Failed, "luks_header", t);
     let list = layout.arr_at(&["storage", "luks_headers"]);
     let mut files = Vec::new();
@@ -846,7 +876,10 @@ pub fn kept_headers(layout: &Value, dir: &Path) -> Result<Vec<String>, Stop> {
                 p.display()
             )));
         }
-        files.push(file.to_string());
+        files.push(KeptHeader {
+            file: file.to_string(),
+            bytes,
+        });
         devices.extend(h.get_str("device").map(str::to_string));
     }
     for d in tree::coverage::devices(layout) {
@@ -1008,7 +1041,7 @@ fn backup_step(
     layout: &Value,
     snapshot_root: Value,
     tree_dir: &Path,
-    headers: &[String],
+    headers: &[KeptHeader],
     hdr_dir: &Path,
     rep: &mut Report,
 ) -> Result<SavedDoc, Stop> {
@@ -1067,10 +1100,10 @@ fn backup_step(
         at: SYSTEM_JSON_AT.into(),
         file: paths.work.join("system.json"),
     }];
-    for f in headers {
+    for h in headers {
         add_files.push(AddFile {
-            at: format!("{HEADERS_AT}/{f}"),
-            file: hdr_dir.join(f),
+            at: format!("{HEADERS_AT}/{}", h.file),
+            file: hdr_dir.join(&h.file),
         });
     }
     rep.say(&format!(
@@ -1151,8 +1184,7 @@ fn readback(
     o: &mut Opened,
     host: &str,
     doc_text: &str,
-    headers: &[String],
-    hdr_dir: &Path,
+    headers: &[KeptHeader],
     rep: &mut Report,
 ) -> Result<(), Stop> {
     let paths = h.paths().clone();
@@ -1212,14 +1244,14 @@ fn readback(
         }
         Err(e) => return Err(unchecked(rep, "readback_failed", e)),
     }
-    for f in headers {
-        let want = Zeroed(
-            std::fs::read(hdr_dir.join(f)).map_err(|e| unchecked(rep, "readback_failed", e))?,
-        );
+    // Against the copies read right after the dump, never the files
+    // again (`KeptHeader`).
+    for h in headers {
+        let f = &h.file;
         match o.r.dump(&id, &format!("{HEADERS_AT}/{f}"), HEADER_MAX) {
             Ok(Dumped::Bytes(b)) => {
                 let b = Zeroed(b);
-                let same = *b == *want;
+                let same = b.as_slice() == h.bytes();
                 if !same {
                     return Err(unchecked(
                         rep,
@@ -1281,14 +1313,12 @@ fn readback(
         ];
         args.extend(common());
         holt_call(&holt, &args, stop, rep)?;
-        for f in headers {
+        for h in headers {
+            let f = &h.file;
             let a = Zeroed(
                 std::fs::read(fetched.join(f)).map_err(|e| unchecked(rep, "header_mismatch", e))?,
             );
-            let b = Zeroed(
-                std::fs::read(hdr_dir.join(f)).map_err(|e| unchecked(rep, "header_mismatch", e))?,
-            );
-            if *a != *b {
+            if a.as_slice() != h.bytes() {
                 return Err(unchecked(
                     rep,
                     "header_mismatch",
@@ -1334,7 +1364,7 @@ fn store_files(
     layout: &Value,
     st: &State,
     setup: &Setup<'_>,
-    headers: &[String],
+    headers: &[KeptHeader],
     rep: &mut Report,
 ) {
     let snaps = match o.r.snapshots() {
@@ -1374,8 +1404,8 @@ fn store_files(
         disks: &disks,
         encrypted,
         luks_headers: !headers.is_empty(),
-        // Setup (BB7) records whether it made recovery words.
-        recovery_key: false,
+        // Setup records whether it made recovery words (Setup step 8).
+        recovery_key: st.config.recovery_key,
         left_out: &left_out,
     });
     if let Err(e) = m.write_readme(&text) {

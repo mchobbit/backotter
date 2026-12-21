@@ -16,14 +16,14 @@ BackOtter-themed Plymouth splash on Plymouth's built-in two-step plugin, plus a
 themed GRUB menu. A quiet kernel line and a large console font come with it.
 Work is on branch `plymouth` (worktree `~/git/backotter-plymouth`, cut from main
 a2ac113f), at the user's request; the main machine merges it when the user says.
-Built so far (2026-12-20, not yet in any image): PL1a, PL1b, PL2, PL3 (the
-amd64 slim `slim-20261220` and the arm64 slim `slim-20261220-arm64`, both in
-`/bkoscratch/imgbuild/plymouth/`), PL4 (with the layer `layer-20261220`;
+Built so far (2026-12-20, PL9 2026-12-21; not yet in any image): PL1a,
+PL1b, PL2, PL3 (the amd64 slim `slim-20261220` and the arm64 slim
+`slim-20261220-arm64`, both in `/bkoscratch/imgbuild/plymouth/`), PL4 (with the layer `layer-20261220`;
 `layer-20261220-pl8` beside it has PL7's launcher too), PL5 (the theme in the
 initrd, the RAM copy's bar, `SCREEN` on the screen entries), PL6 (the themed
 GRUB menu), PL7 (the failed-units line, the doubled font) and PL8 (the
 `--screen` harness and its five *round* modes; a scratch `--test` image
-passed all 16 of `MODES_linux` before PL8's review fixes, 0 failed,
+passed all 16 of `MODES_linux` before PL8's review fixes, 16/16 modes rc=0,
 `/Users/mchobbit/backotter-work/plymouth-PL8`), each with its review's
 fixes, and PL9 (these docs: boot-menu.md, ui.md, rescue-tui.md). PL1c
 (arm64 QEMU, Bigfoot) has not run, so arm64 gets no `SCREEN` words. Next:
@@ -163,7 +163,8 @@ draws on gfxterm and every other active output, the serial port included,
 still gets the text menu. But gfxterm and `console` both draw on the screen,
 so gfxterm takes `console`'s place: after that only GRUB's own `serial
 --unit=0` (0x3f8) carries the text menu. A firmware's own console redirection
-(OVMF's TerminalDxe, a BMC, COM2, a PCI 16550; boot-menu.md:119-122, :206-232)
+(OVMF's TerminalDxe, a BMC, COM2, a PCI 16550; boot-menu.md "Headless boxes"
+item 1 and "Serial noise under UEFI in QEMU")
 reads `ConOut`, which GRUB no longer writes, so on any port but COM1 such a
 box sees no menu (OQ16). PL1a, 2026-12-20: boot-test.py's `grub-serial`
 check (boot-test.py:850-856) passes in every themed run, and `COUNTDOWN`
@@ -513,8 +514,9 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
 | BackOtter rescue (dry run) (`bko-rescue` branch) | `bko-rescue-dry-run` | `SCREEN` | screen, on every image |
 
 - No `fbcon=font:TER16x32`: on a 1024x768 screen it leaves 64x24, under the
-  80x24 every bko-rescue screen needs (ui.md:320-326). The font is picked at
-  run time instead ("Console font").
+  80x24 every bko-rescue screen needs (rescue-tui.md, "What's settled
+  already", and the Fonts rule in "What RT13 built"). The font is picked
+  at run time instead ("Console font").
 - No `vt.global_cursor_default=0`: it would hide the cursor in tty2-6's root
   shells and at the console's prompt. Plymouth hides it while it draws.
 - No `noprompt`: there is no casper-stop prompt in the image (see "Today").
@@ -695,7 +697,7 @@ For whoever builds the cage entry (ui.md:134-147), the pattern GDM uses:
 - the GUI's "safe graphics only" rule (ui.md:138-140) is about the GUI; on a
   splash entry a native driver may have replaced simpledrm by then (OQ19).
 
-ui.md points here ("The 2026-12-06 decisions", PL9).
+ui.md points here ("The hand-off from the splash", PL9).
 
 ## Shutdown and reboot
 
@@ -760,9 +762,9 @@ the $bko_entry line                    (still last)
   run on BIOS only. `all_video` is never named on EFI.
 - The theme names only "GNU Unifont Regular 16", the memdisk font every boot
   has (PL1a). No `.pf2` of our own: under SB it would fail to load, and the
-  build has no `grub-mkfont` (grub-common is not installed). One look on
-  every boot. PL1a: a theme and its PNGs load from the ISO tree under SB,
-  with the same pixels on UEFI+SB, UEFI and BIOS.
+  build host has no `grub-mkfont` (grub-common is not installed there).
+  One look on every boot. PL1a: a theme and its PNGs load from the ISO
+  tree under SB, with the same pixels on UEFI+SB, UEFI and BIOS.
 - **Fallback:** if the font does not load, or `terminal_output --append
   gfxterm` fails, no theme is set and the plain menu shows as today. PL1a,
   2026-12-20: a failed `--append` returns an error (commands/terminal.c:
@@ -926,12 +928,13 @@ boots `other>bko-rescue-nomodeset`. Where it differs from the plan above:
   condition not met or the unit not found), which a `splash` boot leaves
   out.
 
-**boot-modes.sh and img-one.sh.** Each mode below is in boot-modes.sh. Those
-marked *round* join `MODES_linux` (img-one.sh:108); the others are by hand,
-run in PL10, and any checks file of their own gets a `none` row in
-img-inputs.tsv, as the low-RAM modes' have (img-inputs.tsv:39-41). As built
-(PL8): the five *round* modes are boot-modes.sh's `uefi-splash` (`--screen
-splash --esc`), `uefi-secureboot-splash`, `bios-splash`, `uefi-toram-splash`
+**boot-modes.sh and img-one.sh.** The modes marked *round* below are
+boot-modes.sh modes and join `MODES_linux` (img-one.sh:108); the others are
+by hand, run in PL10 with boot-test.py directly (boot-modes.sh's header).
+A by-hand mode that later gets a checks file of its own gets a `none` row
+in img-inputs.tsv, as the low-RAM modes' have (img-inputs.tsv:39-41).
+As built (PL8): the five *round* modes are boot-modes.sh's `uefi-splash`
+(`--screen splash --esc`), `uefi-secureboot-splash`, `bios-splash`, `uefi-toram-splash`
 (`--toram`) and `bios-safe` (`--screen safe`), all in `MODES_linux`. The
 by-hand ones are not boot-modes.sh modes: its header says how to run each
 with boot-test.py directly, and none has a checks file of its own.
@@ -976,7 +979,7 @@ in the image.
   amd64 only, like `initrd-plymouth`): `throbber-0001.png` too, each file
   checked on its own and non-empty, and `ModuleName=two-step` in
   bko.plymouth.
-- `failed-units` (checks.sh:83) must stay at 0 in every mode: plymouth's units
+- `failed-units` (checks.sh:89) must stay at 0 in every mode: plymouth's units
   on a serial boot are skipped by condition, not failed, and nothing has a
   short timeout.
 - `tty1-console`, `key-access-before-console`, `console-item5` and
@@ -1114,8 +1117,8 @@ img-publish.
   can't run, arm64 gets no `SCREEN` words in this round.
 - **OQ14. The console font: picked at run time, or `fbcon=font:TER16x32` on
   the kernel line?** Recommendation: at run time, by RT13's 80x24 rule
-  (ui.md:320-326), as built. The kernel line's font is too big below
-  1280x768.
+  (rescue-tui.md, the Fonts rule in "What RT13 built"), as built. The
+  kernel line's font is too big below 1280x768.
 - **OQ15. Plymouth in the base or the layer?** Recommendation: the base (a new
   slim). The initrd is built only from the base, and the root's client must
   match the initrd's daemon. The theme stays out of slim, so artwork changes
@@ -1185,9 +1188,9 @@ img-publish.
 | PL10 | A `--test` image and a release image from `~/backotter-work/plymouth-wt` with the PL3 slim: all Linux boot modes, the *round* splash modes and the by-hand ones; screendumps, sizes and boot times to the user | farm |
 | PL11 | The user: look and approve; the new slim seeded as `slim-YYYYMMDD` (img-seed) and `slim` repointed on the round's hosts; then the merge into main; the image round on Bigfoot, ImgTest2 (OQ17), one BackShot1 on a testbed the user names, img-publish; the A100 and X13 by hand (look, Esc, the RAM copy, safe graphics, BIOS if the A100 can, a stopwatch from Enter to the console) | the user, Bigfoot, A100, X13 |
 
-PL1a, PL1b and PL2-PL9 are done (2026-12-20; status at the top); PL1c has
-not run, and PL10 is next. PL6 changes how the menu looks and gives BIOS
-screen entries a framebuffer, but adds no `SCREEN` words; PL5 adds them,
+PL1a, PL1b and PL2-PL9 are done (2026-12-20, PL9 2026-12-21; status at
+the top); PL1c has not run, and PL10 is next. PL6 changes how the menu
+looks and gives BIOS screen entries a framebuffer, but adds no `SCREEN` words; PL5 adds them,
 and its build-time checks stop an image that would pair them with a slim
 or layer lacking two-step or the theme, so no image ships a silent boot.
 PL5, PL7 and PL8 waited for `bko-rescue` in main, merged into `plymouth`
@@ -1207,7 +1210,7 @@ adversarial review is needed.
 - **A full-screen background picture.** It must be cropped or stretched for
   every aspect; a flat colour needs neither.
 - **Our own GRUB fonts (.pf2).** Rejected under Secure Boot, and no
-  `grub-mkfont` on the build.
+  `grub-mkfont` on the build host.
 - **label-freetype with DejaVu.** two-step's package forces the pango label
   plugin, and Ubuntu's hook copies it whenever it is there (OQ4).
 - **A timeout on `plymouth-quit-wait.service`.** It would fail on any boot

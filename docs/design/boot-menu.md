@@ -105,8 +105,8 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    GRUB reads `/backotter/boot.env` on the config partition (p3, FAT) with
    `load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout`
    (since the plymouth branch's PL6 also `bko_menu`, item 4).
-   `load_env` with a variable list loads only those names, never code. It
-   is applied only when `bko_default` is one of the harmless ids:
+   `load_env` with a variable list loads only those names, never code. The
+   default is applied only when `bko_default` is one of the harmless ids:
    `advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
    `advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
    `advanced>more>bko-rescue-toram-serial` (since LR3 the same entries under

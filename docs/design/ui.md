@@ -146,8 +146,10 @@ HTML plan above for the Linux stick's graphical UI:
 - **Order:** it waits until bko-rescue works; the user will say when to
   start it.  Meanwhile `--ui=pipe`'s protocol is kept fit for the GUI.
 
-**The hand-off from the splash** (2026-12-20, branch `plymouth`; not a
-decision, a rule for whoever builds the cage entry).  The Linux screen
+#### The hand-off from the splash (2026-12-20)
+
+Branch `plymouth`; not a decision of the user's, a rule for whoever builds
+the cage entry.  The Linux screen
 entries now boot quiet behind a Plymouth splash in the GUI's own
 background colour (#1F2937).  The cage entry should take over from it the
 way GDM does.  Its unit conflicts with `plymouth-quit.service` and falls

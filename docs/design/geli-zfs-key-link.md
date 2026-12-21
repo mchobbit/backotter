@@ -132,7 +132,7 @@ host and rewrote it in every plan.json; those were put back).
   tree; a link into /dev or /run, a loop, a dangling link and a missing
   file refused before setkey or cmp; no bko-holt (127).
 
-## HoltTest1 (2026-12-21, awaiting the user's approval)
+## HoltTest1 (2026-12-21)
 
 On chopin, from 840f73a2 (bko-holt freebsd 79e731f2, linux 6c57ca3f),
 run gzk1:
@@ -147,3 +147,5 @@ Each boot stage ran `key-path /mnt/bko-target KEY` before `geli setkey`
 or the ZFS compare, and the restored systems attached their providers
 and unlocked their pool at boot. No farm guest has a linked GELI or ZFS
 key file; the link cases are covered by holt/tests/key_path_steps.rs.
+
+**Approved by the user, 2026-12-21.**

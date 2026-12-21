@@ -708,6 +708,15 @@ farm proof** (below): no illumos case has run on a host.
   the rebuild's throwaway rescuer boots once under BIOS first and gets a
   boot script (`/etc/rc2.d/S99bkonet`, `bs2_net_any`) that gives each NIC
   with no IP interface a DHCP address.
+- **Second try (bs2a-20261221-0946):** load and the file checks passed,
+  but the restored boot stopped at OVMF's `Shell>`. The rescuer's disk
+  has vm-run's bootindex (`--disk-slots`), so in the rescuer's boot OVMF
+  connected that disk alone (QEMU's bootorder) and left no option for
+  the target. In the restored boot the target's option is made anew, at
+  the end of BootOrder, after "EFI Internal Shell", which never returns.
+  Since then the restored boot runs with the shell off
+  (`opt/org.tianocore/EFIShellSupport=no` through `--qemu-options`,
+  `bs2_noshell`), as a real machine's firmware has none.
 
 **Its farm proof** (Bigfoot, under its claim, from `BS2_WT=bs2all-wt`,
 after step 1 of "Farm proofs Bigfoot runs first"; holt-bin's and bko-bin's illumos builds current on

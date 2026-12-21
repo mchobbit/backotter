@@ -27,11 +27,12 @@
 #            which is the disk's name on illumos), the decoy in the first free
 #            slot from 4, after one BIOS boot of that rescuer for a boot script
 #            that brings its network up on q35's NIC (bs2_net_any)
-#   verify  the restored files against the listing of that snapshot, and
+#   verify   the restored files against the listing of that snapshot, and
 #            judge.py --expect against the drifted layout, with the flags
 #            bs2-host apply works out (bs2_judge_args); tier 2's restored boot
 #            keeps the rescuer's NVRAM (--uefi-vars R/vars.fd) at the source's
-#            own slots, as every restored boot of ht1-bsd.sh
+#            own slots, as every restored boot of ht1-bsd.sh, with OVMF's EFI
+#            Internal Shell off (bs2_noshell)
 #
 # illumos' load writes no NVRAM entry (bootadm update-archive, installboot for
 # BIOS, the ESP's image back byte for byte), so the case's --no-nvram and
@@ -349,10 +350,33 @@ bs2_grow() {
     say "note: rebuild: targets of the case's sizes (${BS2_TARGETS[*]} bytes)"
 }
 
+# Tier 2's restored boot: OVMF with no "EFI Internal Shell" (fw_cfg
+# opt/org.tianocore/EFIShellSupport=no, by vm-run --qemu-options R/bs2-noshell.qopts,
+# which deletes the shell's boot option).  The rescuer's disk has vm-run's
+# bootindex (--disk-slots), so in its boot OVMF connects that disk alone
+# (QEMU's bootorder), makes no option for the targets and prunes every other
+# PCI one: the NVRAM it leaves has the rescuer's option, then the shell's.  In
+# the restored boot that option is gone, OVMF makes the target's anew and puts
+# it at the end of BootOrder, after the shell, which never returns
+# (bs2a-20261221-0946, oi2610's tier 2 case on clementi: "the restored disk
+# boots by itself" FAILed at the Shell> prompt, the restored ESP in its
+# mapping).  A real machine's firmware has no such shell: with it off, the
+# restored disk boots through the option OVMF makes for it (its ESP's
+# removable path: illumos' load writes no NVRAM entry), or doesn't boot.
+# (Linux's tier 2, ht1-bs2.sh, gives its rescuer no bootindex instead: its
+# disks behind root ports, --disk-ports, a layout illumos' restored boot at
+# the source's own slots doesn't have.)  1 (bad said): couldn't write the file.
+bs2_noshell() {
+    local f=$R/bs2-noshell.qopts
+    echo "-fw_cfg name=opt/org.tianocore/EFIShellSupport,string=no" > "$f" ||
+        { bad "bs2: tier 2's restored boot: couldn't write $f"; return 1; }
+    [[ " ${fw[*]} " == *" --qemu-options "* ]] || fw+=(--qemu-options "$f")
+}
+
 # phase_rebuild, after its repo: the case's options on every load (map, the
 # caller's), and its snapshot (repo's --snapshot); ht1-bsd.sh's size_of, rfw and
-# s_decoy again; on tier 2 the restored boot given the rescuer's NVRAM (fw).
-# 1 (bad said): not run.
+# s_decoy again; on tier 2 the restored boot given the rescuer's NVRAM (fw) and
+# OVMF's "EFI Internal Shell" off (bs2_noshell).  1 (bad said): not run.
 bs2_load_args() {
     bs2_restore
     bs2_info_load || { bad "bs2: the case's settings: $BS2_WHY"; return 1; }
@@ -363,7 +387,10 @@ bs2_load_args() {
         [[ ${repo[i]} == --snapshot ]] && repo[i + 1]=$snap
     done
     map+=(${BS2_FLAGS[@]+"${BS2_FLAGS[@]}"})
-    ((BS2_TIER != 2)) || [[ " ${fw[*]} " == *" --uefi-vars "* ]] || fw+=(--uefi-vars "$R/vars.fd")
+    if ((BS2_TIER == 2)); then
+        [[ " ${fw[*]} " == *" --uefi-vars "* ]] || fw+=(--uefi-vars "$R/vars.fd")
+        bs2_noshell || return 1
+    fi
     say "note: load takes the drifted layout, the case's options (${BS2_FLAGS[*]:-none}) and the snapshot $snap"
 }
 

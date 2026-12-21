@@ -286,6 +286,7 @@ class Phases(unittest.TestCase):
         self.assertEqual(len(reb), 1, calls)
         self.assertIn("--memory 3072 --disk-serials bkoresc,bkodisk-0,bkodisk-1,bkodecoy --disk-slots 16,4,5,6 ", reb[0])
         self.assertNotIn("--uefi", calls)
+        self.assertNotIn("--qemu-options", calls)   # (tier 2's restored boot only: bs2_noshell)
         # Two backups: ht1-bsd.sh's, then a rescuer of the rounds' own; round 1's change; the listing at 0.
         self.assertEqual(len([ln for ln in calls.splitlines() if ln.startswith("resc_up") and f"{R}/rescuer.qcow2 " in ln
                               and "--snapshot" not in ln]), 2, calls)
@@ -330,8 +331,12 @@ class Phases(unittest.TestCase):
         self.assertEqual(len(others), 3, calls)   # (the backup's, the rounds', the verify's: BIOS)
         self.assertFalse([ln for ln in others if "--uefi" in ln], others)
         self.assertEqual(read("rfw-after").strip(), "")   # (ht1-bsd.sh's rfw again)
+        # The restored boot: the rescuer's NVRAM, and OVMF's EFI Internal Shell off (bs2a-20261221-0946:
+        # the target's new boot option came after the shell's, which never returns).
         self.assertIn(f"vm_up {R}/dst-0.qcow2 {R}/logs/restored-serial.log --snapshot --uefi --no-secure-boot --uefi-vars {R}/vars.fd "
-                      "--disk-serials bkodisk-0", calls)
+                      f"--qemu-options {R}/bs2-noshell.qopts --disk-serials bkodisk-0", calls)
+        self.assertEqual(read("bs2-noshell.qopts").split(), ["-fw_cfg", "name=opt/org.tianocore/EFIShellSupport,string=no"])
+        self.assertNotIn("--qemu-options", "\n".join(ln for ln in calls.splitlines() if "restored-serial" not in ln))
         restore = [ln for ln in calls.splitlines() if ln.startswith("load ") and "--only restore" in ln]
         self.assertEqual(len(restore), 1, calls)
         self.assertIn("--no-nvram --removable", restore[0])

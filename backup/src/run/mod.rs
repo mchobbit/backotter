@@ -965,8 +965,6 @@ fn snapshot_step(
         }
     }
     busy_again(h, "right before the snapshots")?;
-    let packages = sp.package_paths();
-    let marks = h.package_marks(&packages);
     let stamp = ctx
         .logs
         .as_ref()
@@ -997,6 +995,13 @@ fn snapshot_step(
             ),
         ));
     }
+    // The package databases' marks after this run's own second dump, and
+    // step 10's before its third: a dump reads an rpm database through rpm
+    // (bko-holt's package list), which rewrites SQLite's rpmdb.sqlite-shm
+    // and -wal, and would fail every live-read root on Fedora (the BB8
+    // QEMU proof, fedora44).  The live read is still between them.
+    let packages = sp.package_paths();
+    let marks = h.package_marks(&packages);
     Ok(Window {
         taken,
         shape,
@@ -1070,6 +1075,12 @@ fn after_step(
         ));
     }
     rep.capture = snap::capture(sp, Some(&unchanged), &remounted);
+    // The package databases before the third dump (it runs rpm: above).
+    let packages_moved = if w.packages.is_empty() {
+        Vec::new()
+    } else {
+        snap::listing::moved(&w.marks, &h.package_marks(&w.packages))
+    };
     let scopes = sp.live_scopes();
     if !scopes.is_empty() {
         rep.say("reading the layout a third time (bko-holt dump), for what was read live");
@@ -1083,15 +1094,12 @@ fn after_step(
             ));
         }
     }
-    if !w.packages.is_empty() {
-        let m = snap::listing::moved(&w.marks, &h.package_marks(&w.packages));
-        if !m.is_empty() {
-            what.push("packages");
-            why.push(format!(
-                "a package database moved while the root was read live ({})",
-                m.join("; ")
-            ));
-        }
+    if !packages_moved.is_empty() {
+        what.push("packages");
+        why.push(format!(
+            "a package database moved while the root was read live ({})",
+            packages_moved.join("; ")
+        ));
     }
     what.dedup();
     if what.is_empty() {

@@ -100,6 +100,11 @@ struct Test {
     /// a boot file system or a package database that moved during the
     /// read.
     after_read: Vec<(PathBuf, Vec<u8>)>,
+    /// Written in the tree by every dump after a run's first (steps 6 and
+    /// 10), as bko-holt's `rpm -qa` rewrites `rpmdb.sqlite-shm`
+    /// and `-wal`: the run's own reads, which mustn't count as a package
+    /// manager.
+    dump_writes: Vec<(PathBuf, Vec<u8>)>,
     /// What the watch of the run's LVM snapshots finds (BB8: a thin pool
     /// at its ceiling, a classic snapshot overflowed), and whether it has
     /// stopped rustic-bko (`HALT` set before the backup).
@@ -157,12 +162,14 @@ impl Host for Test {
         // As dump --keep-luks-header=all: one header kept in the run's
         // folder, named in storage.luks_headers.  The dumps after it (Run
         // steps 6 and 10) keep none.
-        let text = match &req.luks.dir {
-            Some(dir) => {
-                std::fs::write(Path::new(dir).join("luks-vdb1.img"), &self.header).unwrap();
-                &self.layout
+        let text = if let Some(dir) = &req.luks.dir {
+            std::fs::write(Path::new(dir).join("luks-vdb1.img"), &self.header).unwrap();
+            &self.layout
+        } else {
+            for (p, b) in &self.dump_writes {
+                write(p, b);
             }
-            None => self.layout_again.as_ref().unwrap_or(&self.layout),
+            self.layout_again.as_ref().unwrap_or(&self.layout)
         };
         let mut v = bko_holt::json::parse(text).unwrap();
         let entry = bko_holt::json::parse(&format!(
@@ -438,6 +445,7 @@ fn whole_runs() {
         halt: false,
         busy_calls: 0,
         after_read: Vec::new(),
+        dump_writes: Vec::new(),
     };
     private_dir(&paths.work);
     let r = rustic(&t);
@@ -586,6 +594,25 @@ fn whole_runs() {
     let last = r.snapshots().unwrap().pop().unwrap();
     assert!(last.has_tag("inconsistent:packages"), "{:?}", last.tags);
     // Unchanged again: checked.
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    // The run's own second dump rewrites rpm's SQLite files (bko-holt reads
+    // the packages through rpm): no package manager ran, checked.
+    let shm = tree.join("usr/lib/sysimage/rpm/rpmdb.sqlite-shm");
+    write(&tree.join("usr/lib/sysimage/rpm/rpmdb.sqlite"), b"db");
+    write(&shm, b"0");
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    t.dump_writes = vec![(shm.clone(), b"1".to_vec())];
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    t.dump_writes.clear();
+    // Its database moved during the read, as an install moves it: failed.
+    t.after_read = vec![(shm, b"22".to_vec())];
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "inconsistent"), "{e:?}");
+    assert!(e.text.contains("rpmdb.sqlite-shm changed"), "{e:?}");
     let (d, rep) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
 

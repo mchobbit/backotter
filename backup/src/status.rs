@@ -81,6 +81,23 @@ pub struct Backups {
     pub damaged_tagged: usize,
 }
 
+/// Where the repository is, as status shows it.  A local target's
+/// repository is opened through the run's own mount of the drive
+/// (OPENED, a path under /run/bko-backup that is gone once status
+/// ends), so it is shown by the drive's file system UUID and the path
+/// on it instead; a REST target as OPENED shows it.
+pub fn shown(target: &crate::config::Target, install_id: &str, opened: &str) -> String {
+    match target {
+        crate::config::Target::Local { uuid } => format!(
+            "{}/{}/{install_id}/{} on the backup drive (file system UUID {uuid})",
+            store::STORE,
+            store::MACHINES,
+            store::REPO
+        ),
+        crate::config::Target::Rest { .. } => opened.to_string(),
+    }
+}
+
 /// The newest checked snapshot of SNAPS (no label, no `bko-unchecked` or
 /// `bko-damaged` tag) and the unchecked ones, newest first.
 pub fn sort_out(snaps: &[Snapshot]) -> (Option<&Snapshot>, Vec<&Snapshot>, usize) {
@@ -159,7 +176,11 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
                 (s.id.clone(), s.time.clone(), seq)
             });
             Backups {
-                repository: o.r.repo().shown(),
+                repository: shown(
+                    &st.config.target,
+                    st.install_id.as_str(),
+                    &o.r.repo().shown(),
+                ),
                 snapshots: o.snaps.len(),
                 checked,
                 unchecked: unchecked
@@ -438,6 +459,30 @@ mod tests {
             tags: tags.iter().map(|x| (*x).to_string()).collect(),
             error_count: 0,
         }
+    }
+
+    #[test]
+    fn a_local_repository_shown_by_its_drive() {
+        let local = crate::config::Target::Local {
+            uuid: "0b7c1d2e-aaaa-bbbb-cccc-0123456789ab".into(),
+        };
+        let s = shown(
+            &local,
+            "39e05763-96da-479f-b133-3254079cb995",
+            "/run/bko-backup/machine/repo",
+        );
+        assert_eq!(
+            s,
+            "backotter/machines/39e05763-96da-479f-b133-3254079cb995/repo on the backup drive (file system UUID 0b7c1d2e-aaaa-bbbb-cccc-0123456789ab)"
+        );
+        assert!(!s.contains("/run/"), "{s}");
+        let rest = crate::config::Target::Rest {
+            url: "rest:https://host:8000/m/".into(),
+        };
+        assert_eq!(
+            shown(&rest, "x", "rest:https://host:8000/m/"),
+            "rest:https://host:8000/m/"
+        );
     }
 
     #[test]

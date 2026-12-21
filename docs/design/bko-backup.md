@@ -490,9 +490,31 @@ root).*  Where this section left it open:
   (none until BB10), the timer's next elapse or the cron file's time.  A
   repository it can't open is said with its code; exit 0 whenever it
   could tell, 2 when not set up.  `status --json` is `bko-backup-status`.
+  A local target's repository is shown as `backotter/machines/ID/repo
+  on the backup drive (file system UUID U)`, never by the path of the
+  run's own mount (`/run/bko-backup/...`, gone once status ends).
 - BB6's review point: the read-back compares each LUKS2 header with the
   copy read right after the dump, held in memory (zeroed after), never
   the file read again.
+- QEMU proof (2026-12-21, chopin; debian12 and ubuntu26-luks, throwaway
+  overlays, a blank second disk formatted as the target; the release
+  static bko-backup, holt-bin's bko-holt in the bundle, rustic-bko .10):
+  `setup --answers FILE`, the timer enabled, active and listed, `status`,
+  `run`, setup again (every state, bundle and unit file the same, the
+  bundle's inodes too, the repository's keys), a run by `systemctl start
+  bko-backup.service`, `status`; the recovery words open the repository
+  through `bko-holt recovery-words`; F11 over both setups and runs (the
+  passwords, the passphrase, the words, the password they give: none in
+  any process's cmdline or environ, the logs or the journal); the service
+  run's snapshot restored by `bko-holt load` and judged (0 unexpected;
+  ubuntu26-luks with a bko-holt built from this branch: holt-bin's of
+  2026-12-17 restores the VG one seqno above the source's, which
+  judge.py compares since 2026-12-19).  Faults: another install ID (the
+  machine's folder, and a first setup's `root-<uuid>`) and a token-only
+  LUKS2 volume make setup exit 3, writing nothing; a kept header swapped
+  between the dump and rustic-bko's read fails the run
+  (`header_mismatch`, the snapshot left `bko-unchecked`).  Not run on
+  QEMU: cron, a REST target, the terminal's questions, excludes.
 
 *Built (BB7b, rescue/src/app/keyboard.rs `password`).*  The keyboard
 offer before the first password, the line under it and the Keyboard

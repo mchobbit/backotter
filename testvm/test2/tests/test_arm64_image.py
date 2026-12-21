@@ -1371,7 +1371,7 @@ class SplashHarness(unittest.TestCase):
         for argv, want in ((["uefi", "--screen", "splash", "--esc"], ("splash", True, None, None)),
                            (["uefi", "--screen", "splash", "--toram"], ("splash", False, None, "toram")),
                            (["bios", "--screen", "safe", "--zoo", "/z"], ("safe", False, None, None)),
-                           (["uefi", "--screen", "splash", "--test-args", "emergency"], ("splash", False, "emergency", None)),
+                           (["uefi", "--screen", "splash", "--test-args", "layerfs-path=x"], ("splash", False, "layerfs-path=x", None)),
                            (["uefi", "--screen", "splash", "--emergency"], ("splash", False, None, None, True))):
             with mock.patch.object(sys, "argv", ["boot-test.py", "i.img"] + argv + ["--arch", "amd64"]), \
                     mock.patch.object(BT, "run", return_value=True) as run:
@@ -1386,7 +1386,10 @@ class SplashHarness(unittest.TestCase):
                      ["uefi", "--emergency"], ["uefi", "--screen", "safe", "--emergency"],
                      ["uefi", "--screen", "splash", "--emergency", "--esc"],
                      ["uefi", "--screen", "splash", "--emergency", "--toram"],
-                     ["uefi", "--screen", "splash", "--emergency", "--manifest", "m.json"]):
+                     ["uefi", "--screen", "splash", "--emergency", "--manifest", "m.json"],
+                     ["uefi", "--screen", "splash", "--test-args", "emergency"],
+                     ["uefi", "--screen", "splash", "--test-args", "x=1 systemd.unit=emergency.target"],
+                     ["uefi", "--screen", "splash", "--emergency", "--test-args", "emergency"]):
             arch = [] if "--arch" in argv else ["--arch", "amd64"]
             with mock.patch.object(sys, "argv", ["boot-test.py", "i.img"] + argv + arch), \
                     mock.patch.object(BT, "run") as run, mock.patch("sys.stderr"), self.assertRaises(SystemExit) as e:

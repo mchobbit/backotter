@@ -443,6 +443,8 @@ VIEWER_TEXT_SHARE = 0.01
 # empty viewer's subtitle lies at .82, a console's text fills the screen).  EMERGENCY_STABLE such
 # frames in a row, after the splash's last, by EMERGENCY_BY_S s after QEMU's start.
 EMERGENCY_WORD = "emergency"
+# --test-args words that boot emergency.target: --emergency's, refused there.
+EMERGENCY_TEST_WORDS = {EMERGENCY_WORD, "systemd.unit=emergency.target"}
 EMERGENCY_BG_SHARE = 0.05
 EMERGENCY_MIN_LIT = 0.0005
 EMERGENCY_TOP = 0.25
@@ -2583,8 +2585,9 @@ def main() -> int:
     ap.add_argument("--esc", action="store_true",
                     help="with --screen splash: press Esc during the splash, which must then show the boot messages")
     ap.add_argument("--test-args", metavar="WORDS",
-                    help="with --screen: more kernel words after the transport's (by-hand modes: emergency, a "
-                         "second layerfs-path=), as long as they fit the menu's comment line (test_args_patches)")
+                    help="with --screen: more kernel words after the transport's (by-hand modes: a second "
+                         "layerfs-path=; emergency mode is --emergency), as long as they fit the menu's comment "
+                         "line (test_args_patches)")
     ap.add_argument("--emergency", action="store_true",
                     help="with --screen splash: boot to emergency mode (the kernel word emergency after the "
                          "transport's) and check it by screendumps alone: GRUB's theme, the splash, then "
@@ -2654,6 +2657,9 @@ def main() -> int:
         ap.error("--test-args goes with --screen")
     if args.emergency and (args.screen != "splash" or args.esc or args.toram or args.manifest):
         ap.error("--emergency goes with --screen splash, without --esc, --toram or --manifest")
+    if args.test_args is not None and EMERGENCY_TEST_WORDS & set(args.test_args.split()):
+        # The boot would wait for a serial login that emergency.target never starts (PL10).
+        ap.error("--test-args: emergency mode is --emergency, checked by its screendumps alone")
     if job == "restore" and not os.path.isdir(args.restore_otherdisk):
         ap.error(f"--restore-otherdisk: no folder {args.restore_otherdisk}")
     ok = run(args.img, args.platform, args.mode, args.media,

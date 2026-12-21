@@ -29,6 +29,8 @@ boundend: 33554432
   b:          4194304         29360128    swap                    # none
   c:         33554432                0  unused                    
 EOF
+# sd0's disklabel: on a bigger target, its c and total sectors the disk's own (OpenBSD's kernel won't shrink c, which disklabel holds open)
+sh -c 'n=$(disklabel sdq | awk '\''/^total sectors:/ { print $3 }'\''); case $n in '\'''\''|*[!0-9]*) echo "disklabel sdq: no total sectors" >&2; exit 1;; esac; [ "$n" -gt 33554432 ] || exit 0; sed -e "s/^total sectors:.*/total sectors: $n/" -e "s/^\( *c: *\)[0-9][0-9]*/\1$n/" /run/bko-holt/sd0.disklabel > /run/bko-holt/sd0.disklabel.fit && mv /run/bko-holt/sd0.disklabel.fit /run/bko-holt/sd0.disklabel'
 # sd0's disklabel
 disklabel -R sdq /run/bko-holt/sd0.disklabel
 # sd0's disklabel UID, bc00000000000001

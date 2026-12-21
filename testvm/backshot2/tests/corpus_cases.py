@@ -3,6 +3,15 @@ family tests (unittest runs them in one process: each dump's cases are
 drawn once).
 
 cases(guest) -> 300 cases, seeds 0-299, caps {}, source GUEST, no generation.
+
+Drawing them is most of the BackShot2 unit tests' time (every corpus dump's
+300 seeds: ~170 s on the Mac, ~500 s on Bigfoot), and t2 self-test runs each
+test file in a process of its own, so each file drew them all again.  With
+BS2_CASES_DIR set (t2 self-test: a dir of the run's own, filled first by
+`corpus_cases.py --warm DIR --jobs N`, removed after), cases() reads a
+dump's cases from there and writes them there when it draws them; unset,
+nothing is shared.  The file names hold the dump's sha256, so a dump changed
+mid-run is drawn again.
 """
 
 import functools
@@ -10,6 +19,7 @@ import glob
 import hashlib
 import json
 import os
+import pickle
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +29,7 @@ if BS2 not in sys.path:
 CORPUS = os.path.normpath(os.path.join(BS2, "..", "..", "holt", "tests", "corpus"))
 GOLDEN = os.path.join(HERE, "golden")
 SEEDS = 300
+CACHE_ENV = "BS2_CASES_DIR"
 
 from bs2lib import dumpx, families as F, generate as G  # noqa: E402
 
@@ -41,10 +52,34 @@ def of_family(name):
     return [g for g in guests() if (F.family_of(g, dump(g)) or F.Family("")).name == name]
 
 
+def _cached(guest):
+    """GUEST's file under BS2_CASES_DIR, or None (unset)."""
+    d = os.environ.get(CACHE_ENV)
+    return os.path.join(d, f"{guest}-{SEEDS}-{dump_sum(guest)[:16]}.pickle") if d else None
+
+
 @functools.lru_cache(maxsize=None)
 def cases(guest):
+    p = _cached(guest)
+    if p and os.path.exists(p):
+        with open(p, "rb") as f:
+            return pickle.load(f)
     d = dump(guest)
-    return tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
+    cs = tuple(G.generate(guest, None, d, seed, caps={}) for seed in range(SEEDS))
+    if p:
+        tmp = f"{p}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(cs, f, pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, p)
+    return cs
+
+
+def _warm(guest):
+    try:
+        cases(guest)
+        return guest, None
+    except Exception as e:   # noqa: BLE001 - left undrawn: the test that draws it reports it
+        return guest, f"{type(e).__name__}: {e}"
 
 
 def case_digest(case):
@@ -158,3 +193,21 @@ def with_type(d, name, fs_type):
 
 def reasons(found, rule=None):
     return [w for r, w in found if rule is None or r == rule]
+
+
+if __name__ == "__main__":
+    # corpus_cases.py --warm DIR [--jobs N]: draw every corpus dump's cases into DIR, N at once.
+    import argparse
+    from concurrent.futures import ProcessPoolExecutor
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--warm", required=True)
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    a = ap.parse_args()
+    os.makedirs(a.warm, exist_ok=True)
+    os.environ[CACHE_ENV] = a.warm
+    gs = guests()
+    with ProcessPoolExecutor(max(1, a.jobs)) as ex:
+        bad = [(g, e) for g, e in ex.map(_warm, gs) if e]
+    for g, e in bad:
+        print(f"note: {g}: not drawn ({e})")
+    print(f"corpus_cases: {len(gs) - len(bad)} of {len(gs)} dumps drawn into {a.warm}")

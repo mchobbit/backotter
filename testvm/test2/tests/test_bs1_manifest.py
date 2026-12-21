@@ -685,7 +685,9 @@ class LinuxLiteChurn(unittest.TestCase):
         put(self.root, "etc/llver", "Linux Lite 8.2\n")
         put(self.root, self.PRETTY, "[Service]\nExecStart=/etc/llpretty/patchpretty\n")
         put(self.root, self.LOGO, "#!/bin/sh\n")
-        put(self.root, self.OS_RELEASE, self.TEXT)
+        # 0644, as sed() writes it: put()'s mode is the umask's (0664 under umask 0002, as m's
+        # shell on Bigfoot has it), and a mode change is a change the churn rule does not forgive.
+        put(self.root, self.OS_RELEASE, self.TEXT).chmod(0o644)
         put(self.root, self.TARGET.lstrip("/"), "PNG").chmod(0o777)
         (self.root / self.ICON).parent.mkdir(parents=True)
         os.symlink(self.TARGET, self.root / self.ICON)

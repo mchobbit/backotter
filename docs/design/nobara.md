@@ -188,7 +188,9 @@ initramfs-freebsd.img, `/etc/timezone` and `/etc/default/locale`.
 
 ## The btrfs layout (`--fs btrfs`)
 
-Added 2026-12-20; no QEMU rehearsal. Installed on g3 and passed
+Added 2026-12-20. The QEMU rehearsal takes `--fs btrfs` since
+2026-12-21 but has NOT been run with it (a QEMU run needs the user's
+OK; "Rehearsal" below). Installed on g3 and passed
 BackShot1 there the same day ("Real run (g3, btrfs)").
 `nobara-bootstrap.sh --fs btrfs [--swap suspend|file] SERIAL ISO KEYS_DIR HOST`
 replays what a person gets from "Erase disk" with "Encrypt system" on and
@@ -386,8 +388,10 @@ hibernation images are unencrypted.
 - The rootflags spelling (`subvol=@`, from reading 10_linux).
 - That the first boot opens the root with `rd.luks.uuid` and resumes from
   p4.
-- The QEMU rehearsal (`nobara-bootstrap-qemu.sh`) still runs only the
-  default; it has no `--fs` pass-through yet.
+- The QEMU rehearsal of this layout. `nobara-bootstrap-qemu.sh --fs btrfs
+  [--swap suspend|file]` passes the options through and checks the
+  btrfs layout ("Rehearsal" below), but that is unit-tested only: it has
+  NOT been run. A run needs the user's OK.
 
 A g3 run would be, from the rescue (g3's disk is SATA serial
 `TTSMA259LX00914`):
@@ -559,7 +563,7 @@ review. ultramarine.md and zimaos.md record the same gap.
 ## Rehearsal (QEMU, on a KVM host)
 
 ```
-testvm/realworld/nobara-bootstrap-qemu.sh TEST_IMG \
+testvm/realworld/nobara-bootstrap-qemu.sh [--fs ext4|btrfs] [--swap suspend|file] TEST_IMG \
     /bkoscratch/rebuild-inputs/nobara44/Nobara-44-Desktop-2026-12-04.iso WORK_DIR [PORT]
 ```
 
@@ -584,6 +588,40 @@ GRUB's defaults, `/etc/kernel/cmdline`, every entry, 90-nobara-lvm.conf and
 the initramfs, and the drive boot checks `/proc/cmdline`. The rehearsal
 needs the user's approval before it is run.
 
+**`--fs btrfs [--swap suspend|file]`** (2026-12-21) are
+nobara-bootstrap.sh's options, passed through to it; without them, or
+with `--fs ext4`, the rehearsal runs exactly the commands it ran before.
+With `--fs btrfs` the nobara boot checks the btrfs layout instead of the
+LVM one:
+
+- The GPT: EFI and boot as for ext4, then `root` (LUKS2, type 0fc63daf,
+  4096-byte sectors). With `suspend` also p4 (no GPT name, type
+  0657fd6d, swap labelled `swap`); with `file` no p4.
+- Every partition's start and size, the root's and the swap's from
+  `bootstrap.log`'s `plan: btrfs` line.
+- No LVM: no PV, no LV, no nobara_reserve, no 90-nobara-lvm.conf.
+- / and /home are `/@` and `/@home` of the unlabelled btrfs on
+  `luks-<UUID>` (compress=zstd:1). The top level's subvolumes are
+  exactly `@ @home`, plus `@swap` with `file`.
+- The swap in use: p4, or `/swap/swapfile` on `/@swap` (512 MiB, mode
+  600, chattr C).
+- fstab, judged line by line: the `/dev/mapper/luks-<UUID>` subvol=
+  lines with pass 0, the swap's line, and `/tmp` on a tmpfs exactly when
+  the disk's `queue/rotational` is 0.
+- crypttab's padded line, calamares-luks.conf, GRUB's rd.luks words
+  (with `resume=` for p4 only), `root=UUID=` and `rootflags=subvol=@` on
+  `/proc/cmdline`, and storage.json `{"fs": "btrfs"}`.
+
+After adopt it expects the same record (family S, dracut). The
+installer's padded crypttab line must be kept for `--luks-off`. There is
+no 90-nobara-lvm.conf to clean, and no `etc/cmdline.d` file of the
+initramfs may carry `rd.luks.options`. The later boots check that / is
+`/@` on `luks-<UUID>`. The unit tests (`RehearsalLayout`) run these
+checks on nobara-bootstrap.sh's own fstab, crypttab, GRUB defaults and
+plan line. **The btrfs rehearsal has NOT been run**: it needs the
+user's OK, like any QEMU run. The 128 GiB disk has room for
+`suspend`'s swap partition.
+
 **Result, 2026-12-11: PASS** on Chopin (`cmp-run.sh --reserve 11 12`, the
 stick and drive in the RAM disk, the 128 GiB disk on `/bkoscratch` by
 `DISK_DIR`), from the committed scripts at d028b7e2 and the rescue test
@@ -601,7 +639,9 @@ ISO about 9 GiB), more than a 30 GiB RAM disk holds.
 `testvm/make-nobara.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU test
 guest nobara44 for HoltTest. It runs the rehearsal above in its guest mode:
 `NOBARA_GUEST=NAME` and `NOBARA_GUEST_SETUP=FILE` (the farm's setup
-script). Without them the rehearsal is unchanged.
+script). Without them the rehearsal is unchanged. The guest mode takes
+`--fs btrfs [--swap ...]` too, but make-nobara.sh doesn't pass it (its
+check boot expects the LVM layout), so nobara44 stays the default layout.
 
 - The install goes onto the same 128 GiB disk (sparse, about 22 GiB
   written; the plan refuses under about 98 GiB), on virtio this time (vda,

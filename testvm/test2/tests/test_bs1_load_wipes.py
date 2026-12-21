@@ -101,6 +101,8 @@ case " $* " in
       esac
       case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
     done
+    # The run stopped (TERM) while the --json plan runs.
+    if [ -f "$T/json-kill" ]; then kill -TERM "$PPID"; exit 0; fi
     cat "$T/plan.json"; exit "$(cat "$T/json.rc")" ;;
   *" --through restore --commit "*)
     mkdir -p "$T/holt-run/log"; cat "$T/load.log.add" >>"$T/holt-run/log/load.log"
@@ -330,6 +332,23 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         (self.t / "json.rc").write_text("4\n")
         r = self.restore("--load-wipes")
         self.assert_refused_unwiped(r, "load's --json plan failed (exit 4")
+        self.assertEqual([p.name for p in (self.t / "rundir").iterdir() if p.name.startswith("load-keys.")], [])
+
+    def test_json_plan_copies_go_when_the_run_is_stopped(self):
+        """TERM while the --json plan runs: finish (the EXIT trap) removes the
+        private copies of the key files, which the plan's own removal after it
+        never reaches."""
+        (self.t / "json-kill").write_text("")
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(": interrupted", self.log)
+        self.assertIn("the internal disk has not been wiped", self.log)
+        self.assertEqual(self.committed(), [], "load committed after an interrupt")
+        got = (self.t / "json-keys").read_text().splitlines()
+        self.assertTrue(got, "the --json plan read no key files")
+        priv = os.path.dirname(got[0].split()[1])
+        self.assertTrue(priv.startswith(str(self.t / "rundir" / "load-keys.")), priv)
+        self.assertFalse(os.path.exists(priv), "the private copies were left behind")
         self.assertEqual([p.name for p in (self.t / "rundir").iterdir() if p.name.startswith("load-keys.")], [])
 
     def test_without_load_wipes_the_script_wipes(self):

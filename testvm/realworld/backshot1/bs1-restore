@@ -181,9 +181,14 @@ ok = isinstance(ps, list) and len(ps) > 0 and all(
 sys.exit(0 if ok else 1)' "$1" "$2"
 }
 
+# PRIV: the --load-wipes --json plan's private directory of key-file copies
+# while it exists, so that a run interrupted or dying around that plan leaves
+# no copy of a passphrase behind in RUNDIR.
+PRIV=
 finish() {
     local rc=$?
     trap - EXIT
+    [[ -z $PRIV ]] || rm -rf -- "$PRIV"
     printf '\n' | tee -a "$LOG"
     if [[ $rc -eq 0 ]]; then
         say "RESULT: PASS"
@@ -508,22 +513,24 @@ if [[ $LOAD_WIPES == yes && $REDO == no ]]; then
     # filesystem has no modes shows them all as its mount says.  So the
     # --json plan reads copies, mode 600 in a 700 directory in RUNDIR (a
     # tmpfs), removed after it; the text plan and the restore keep the drive's.
-    priv=$(umask 077 && mkdir -p "$RUNDIR" && mktemp -d "$RUNDIR/load-keys.XXXXXX") || die "--load-wipes: no private directory for the --json plan's key files; nothing has been erased"
+    # PRIV names it meanwhile: finish removes it if the run stops before then.
+    PRIV=$(umask 077 && mkdir -p "$RUNDIR" && mktemp -d "$RUNDIR/load-keys.XXXXXX") || die "--load-wipes: no private directory for the --json plan's key files; nothing has been erased"
     JLOAD=() n=0 next=
     for w in "${LOAD[@]}"; do
         case $next in
-        pw) n=$((n + 1)); (umask 077 && cp -- "$w" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $w; nothing has been erased"; }
-            w=$priv/$n ;;
+        pw) n=$((n + 1)); (umask 077 && cp -- "$w" "$PRIV/$n") || die "--load-wipes: can't copy $w; nothing has been erased"
+            w=$PRIV/$n ;;
         key) n=$((n + 1)); f=${w#*=}    # NAME=FILE, or FILE alone
-            (umask 077 && cp -- "$f" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $f; nothing has been erased"; }
-            if [[ $w == *=* ]]; then w=${w%%=*}=$priv/$n; else w=$priv/$n; fi ;;
+            (umask 077 && cp -- "$f" "$PRIV/$n") || die "--load-wipes: can't copy $f; nothing has been erased"
+            if [[ $w == *=* ]]; then w=${w%%=*}=$PRIV/$n; else w=$PRIV/$n; fi ;;
         esac
         case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
         JLOAD+=("$w")
     done
     "${JLOAD[@]}" --json >"$ATTEMPT/plan.json" 2>>"$LOG"
     rc=$?
-    rm -rf -- "$priv"
+    rm -rf -- "$PRIV"
+    PRIV=
     # Over a restore that began on the disk earlier in this boot (it
     # finished, or the copy failed, and something after it brought this
     # run), the text plan passes, but the --json plan refuses to make the

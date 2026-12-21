@@ -846,7 +846,7 @@ and dragonfly6 held on the hosts that run them):
   partition record names the kernel's size; no restore output changes),
   057b38a0 (OpenBSD's label gets the target's own `c` and total sectors on a
   bigger target, which always failed before with EBUSY; a restore that
-  worked is written as before; reviewed, **the user has not seen it**).
+  worked is written as before; reviewed; the user approved it, 2026-12-21).
 - **Seconds a case** (`sources.MEASURED`, the PASS cases' mean `wall_s`,
   contended): tier 1 freebsd14 294, freebsd15 261, -mirror 262, -geli 324,
   -geli-bios 311, -geli-ufs 338, ghostbsd26 283, -zfs 269, hardenedbsd15

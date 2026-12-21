@@ -583,9 +583,10 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   if plymouthd is still running at 240 s of uptime (key-access's 180 s plus a
   margin), sends it SIGKILL (a SIGTERM stays pending on a stopped process),
   logs why and exits. It exits as well, within a second, once plymouthd is
-  gone, so a healthy boot keeps nothing. It kills nothing but the pid in
-  `/run/plymouth/pid` (following that file, should plymouth-start.service
-  have started a new daemon), and that only while its `/proc/PID/comm` is
+  gone, so a healthy boot keeps nothing. It kills nothing but a pid that
+  `/run/plymouth/pid` names or named (following that file, should
+  plymouth-start.service have started a new daemon, and keeping the last
+  daemon it named while it names none), and that only while its `/proc/PID/comm` is
   `plymouthd` and it is no zombie. How it outlives the switch to the real
   root, where busybox's run-init deletes the initrd's files and `/proc`,
   `/run` and `/dev` move: once started it runs shell builtins only (`read`,

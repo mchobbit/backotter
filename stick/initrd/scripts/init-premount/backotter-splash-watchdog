@@ -19,8 +19,9 @@
 # process).  Then PID 1 writes on, the plymouth units' clients end (their
 # commands are "-" ones, under timeout(1): the 60-backotter-stuck-splash.conf
 # drop-ins), and the consoles come up.  On a healthy boot it ends within a
-# second of plymouthd.  It kills nothing but the pid in /run/plymouth/pid, and
-# that only while /proc/PID/comm says plymouthd.
+# second of plymouthd.  It kills nothing but a pid that /run/plymouth/pid
+# names or named (the file's daemon, else the last one it had), and that only
+# while /proc/PID/comm says plymouthd.
 #
 # How it outlives the switch: busybox's run-init deletes the initrd's files,
 # and /proc, /run and /dev move to the real root.

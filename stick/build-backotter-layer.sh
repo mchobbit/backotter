@@ -713,6 +713,9 @@ for spec in "plymouth-quit:ExecStart:/usr/bin/plymouth quit" \
     key=${key%%:*}
     grep -qx "$key=-$cmd" "$root/usr/lib/systemd/system/$u" 2>/dev/null ||
         die "$u's $key is not \"-$cmd\": its stuck-splash drop-in replaces that command"
+    # The drop-in's empty "$key=" clears every $key= of the base: one is all it may drop.
+    [[ $(grep -c "^$key=" "$root/usr/lib/systemd/system/$u") -eq 1 ]] ||
+        die "$u has more than one $key=: its stuck-splash drop-in would drop the others"
     grep -qx "$key=-/usr/bin/timeout -k 2 15 $cmd" \
         "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf" 2>/dev/null ||
         die "$u's stuck-splash drop-in is missing, or isn't stick/layer's"

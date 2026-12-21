@@ -429,6 +429,8 @@ class Units(unittest.TestCase):
         for unit, (_, key, cmd) in self.STUCK_SPLASH.items():
             self.assertIn(f'"{unit.removesuffix(".service")}:{key}:{cmd}"', text)
         self.assertIn('grep -qx "$key=-$cmd" "$root/usr/lib/systemd/system/$u"', text)
+        # The drop-in's empty KEY= clears all of the base's: it must have only that one.
+        self.assertIn('[[ $(grep -c "^$key=" "$root/usr/lib/systemd/system/$u") -eq 1 ]] ||', text)
         self.assertIn('grep -qx "$key=-/usr/bin/timeout -k 2 15 $cmd" \\\n'
                       '        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf"', text)
         self.assertIn("${t%s} -gt 17", text)

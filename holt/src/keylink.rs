@@ -1,5 +1,7 @@
 //! A LUKS key file the restored system reads through a symbolic link
-//! (docs/design/crypttab-key-link.md).
+//! (docs/design/crypttab-key-link.md); GELI's key files and ZFS's
+//! `keylocation=file://` go through the same `key-path`
+//! (docs/design/geli-zfs-key-link.md).
 //!
 //! The boot stage's key steps run in the rescue system, before /dev, /proc,
 //! /sys and /run are bound into the restored tree T: given `T/K`,
@@ -173,6 +175,24 @@ pub fn of(sys: &Sys, k: &str) -> Option<Link> {
     if !crate::load::commands::restorable_key_file(k) {
         return None;
     }
+    of_path(sys, k)
+}
+
+/// Whether K is a path the restore brings back and `resolve` takes: an
+/// absolute path in the restored tree, no `..`, not under /dev, /proc,
+/// /sys or /run.  Unlike crypttab's `restorable_key_file`, a `:` is only a
+/// name's (GELI's key files, ZFS's keylocation have no `path:device`
+/// form): crypttab's are filtered by that before they reach `resolve`.
+pub(crate) fn in_restored_tree(k: &str) -> bool {
+    crate::load::commands::safe_target_subpath(k) && !under_unrestored(k)
+}
+
+/// `of` for a key file K that isn't crypttab's (GELI's): None when K isn't
+/// `in_restored_tree` or no link is on its path.
+pub fn of_path(sys: &Sys, k: &str) -> Option<Link> {
+    if !in_restored_tree(k) {
+        return None;
+    }
     let (links, end) = walk(k, |p| sys.readlink(p), |p| sys.exists(p), |p| sys.is_dir(p));
     if links == 0 {
         return None;
@@ -265,10 +285,10 @@ pub(crate) struct Refused {
 /// name with a newline (the shell's `$(...)` would cut it).
 pub(crate) fn resolve(target: &str, k: &str, expect: Option<&str>) -> Result<PathBuf, Refused> {
     use std::os::unix::ffi::OsStrExt;
-    if !crate::load::commands::restorable_key_file(k) {
+    if !in_restored_tree(k) {
         return Err(Refused {
             text: format!(
-                "{k}: not a file in the restored tree (on another device, under /dev, /proc, /sys or /run, or not an absolute path without `..`)"
+                "{k}: not a file in the restored tree (under /dev, /proc, /sys or /run, or not an absolute path without `..`)"
             ),
             linked: false,
         });

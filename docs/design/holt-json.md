@@ -862,7 +862,10 @@ Field by field:
   - `key_file_elsewhere`: the source's key file is on another device or
     outside the tree, or the dump found it behind a link the restored
     system can't read (`key_file_resolved`, "A crypttab key file behind a
-    link"); a key file must be given (`key_file_unrestorable`).
+    link"); a key file must be given (`key_file_unrestorable`).  For GELI
+    keyed by key files alone, also when the dump doesn't say which key
+    file, or one is under /dev, /proc, /sys or /run or behind such a link
+    ("A GELI key file behind a link").
 
   `given`: a `--key-file` covers it.  `min_bytes` and `max_bytes`: what the
   tool takes and what the restored system's start-up prompt can take back
@@ -2743,6 +2746,24 @@ no boot step of that key file, and its `unlock` is `key_file_elsewhere`).  Whate
 boot stage resolves the key file again in the restored tree
 (`bko-holt key-path`): the backup is taken apart from the dump.
 `key_file_resolved` is redacted as `key_file` is.
+
+### A GELI key file behind a link (2026-12-21)
+
+`keyfile_links` in a partition's `geli` record: for each of `keyfiles`
+that is an absolute path in the restored tree (no `..`, not under /dev,
+/proc, /sys or /run) with a symbolic link on its path, an object
+`{"key_file": PATH, "key_file_resolved": ..., "key_file_regular": ...}`,
+the last two as in a crypttab entry ("A crypttab key file behind a
+link"), in `keyfiles`' order (docs/design/geli-zfs-key-link.md).  Absent
+when no key file has a link (every dump so far), and in a dump made
+before it existed: load then plans as before, and the boot stage's
+`key-path` still refuses a bad link, after `geli init`.  load refuses at
+plan time, where the restored key files are used (keyed by `both`, or by
+`keyfile` without `--key-file`), a key file under /dev, /proc, /sys or
+/run and one whose recorded link `key_file_unrestorable`'s rules refuse;
+with `--key-file` for a provider keyed by key files alone, its `unlock`
+is `key_file_elsewhere` and nothing is refused.  `key_file` and
+`key_file_resolved` are redacted as crypttab's are.
 
 ### Schema
 

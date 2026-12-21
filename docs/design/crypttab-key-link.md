@@ -248,14 +248,11 @@ container).
 
 ## Follow-ups (not fixed here)
 
-- **ZFS** `keylocation=file://`: `zfs_key_file_checks`
-  (holt/src/load/zfsbootmenu.rs) runs `cmp -s GIVEN T/PATH` in the rescue
-  system, so a link there is followed in the rescue system. This is a
-  false refusal (the stage fails, nothing is damaged). `key_file_in_tree`
+- **ZFS** `keylocation=file://` and **FreeBSD GELI** `geli setkey -K`:
+  done on fix/geli-zfs-key-link, docs/design/geli-zfs-key-link.md (both
+  resolve the key file with `key-path`; GELI's dump records the link and
+  its plan refuses a bad one). Still open there: `key_file_in_tree`
   decides by the link path's mount, not its target's.
-- **FreeBSD GELI**: `geli_boot` (holt/src/other/geli.rs) runs
-  `geli setkey -K T/KEY` with no link check, so an absolute link keys the
-  rescue system's file.
 - **mkinitcpio's encrypt hook key file** (`FILES=`, pearOS'
   /crypto_keyfile.bin) **and recorded key files** (`content.key_files`,
   holt/src/lukskeys.rs) get no dump-side link record: `keylink::of` runs

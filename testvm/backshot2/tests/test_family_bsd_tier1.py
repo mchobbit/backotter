@@ -49,7 +49,10 @@ class Classes(unittest.TestCase):
 
     def test_seconds_reuse_nothing(self):
         wall = S.holt_rows()["openbsd8"][0]
-        self.assertEqual(S.secs("openbsd8", 1), (max(S.FLOOR_S, int(round(wall))), "est."))
+        self.assertEqual(S.secs("openbsd8", 1), (S.MEASURED["openbsd8"][1], "measured"))   # A4's farm proofs
+        with mock.patch.dict(S.MEASURED, clear=False):
+            del S.MEASURED["openbsd8"]
+            self.assertEqual(S.secs("openbsd8", 1), (max(S.FLOOR_S, int(round(wall))), "est."))
         self.assertEqual(S.secs("debian13", 1)[0] < S.holt_rows()["debian13"][0], True)   # (Linux: REUSE)
 
     def test_content_on_ufs_and_ffs_only(self):

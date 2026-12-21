@@ -437,7 +437,8 @@ claim. One host at a time, no t2 run live on it.
    allowance); the pinned vm-store object and the cache image's size and
    mtime unchanged. It always takes the guest down and removes its RAM dir.
    Result: `~/backotter-work/og2/host-check/fault-guest.json` on the
-   controller (the host's log: `/bkoscratch/og2/host-check/fault-guest-*`).
+   controller (the host's result, exit and log:
+   `/bkoscratch/og2/host-check/fault-guest-STAMP/`).
 5. `testvm/og2/host-check [--hosts H,...] [--json]` (default: the six grind
    hosts), read-only: per host a PASS, WARN or FAIL line for the nightly
    with llvm-tools (Miri and rust-src on chopin and cinqcent), 1.94.1,

@@ -73,8 +73,8 @@ class Rows(og2test.Og2Case):
         live = self.live()
         og2 = {self.jan.expand(r[0]) for r in J.ROWS}
         i = [n for n, r in enumerate(live) if r["glob"] in og2]
-        self.assertEqual(len(i), 8)
-        self.assertEqual(i, list(range(i[0], i[0] + 8)))         # one block
+        self.assertEqual(len(i), len(J.ROWS))
+        self.assertEqual(i, list(range(i[0], i[0] + len(J.ROWS))))   # one block
         general = [n for n, r in enumerate(live) if r["kind"] != "infra" and r["glob"] not in og2]
         self.assertLess(i[-1], min(general))                     # above every general rule
 
@@ -83,11 +83,17 @@ class Rows(og2test.Og2Case):
         with open(p) as f:
             self.assertEqual(f.read(), "\n".join(J.lines()) + "\n")
         rules = self.jan.load_rules(p)
-        self.assertEqual(len(rules), 8)
+        self.assertEqual(len(rules), len(J.ROWS))
         with open(os.path.join(PHASE2, "README.md")) as f:
             readme = f.read()
         for line in J.lines():
             self.assertIn("    " + line + "\n", readme)
+
+    def test_design_doc_shows_the_rows(self):   # (ottergrind2.md §5.1's copy)
+        with open(os.path.join(og2test.REPO, "docs", "design", "ottergrind2.md")) as f:
+            spec = f.read()
+        self.assertIn("janitor rows (OG2-2, Phase 2), above the general rules:\n\n```\n" + "\n".join(J.lines()) + "\n```\n",
+                      spec)
 
     def test_spec_row_as_written_is_refused(self):
         p = self.write("bad.tsv", "/bkoscratch/og2/plant-*\tleftover\thours=12\tdelete\t-\t*\tx\n")
@@ -99,10 +105,30 @@ class Rows(og2test.Og2Case):
         og2 = {self.jan.expand(r[0]) for r in J.ROWS}
         for path in ("/bkoscratch/og2/corpus", "/bkoscratch/og2/runs/og2-20261215-c1/fuzz-holt.json-001",
                      "/bkoscratch/og2/plant-gpt", "/bkoscratch/og2/warm/fuzz-nightly", "/bkoscratch/og2/vendor/fuzz-ab",
-                     "/bkoscratch/og2/cache/gomod", "/bkoscratch/og2/host-check", self.jan.expand("{HOME}/backotter-work/og2-wt")):
+                     "/bkoscratch/og2/cache/gomod", "/bkoscratch/og2/host-check/fault-guest-20261221T1700Z",
+                     self.jan.expand("{HOME}/backotter-work/og2-wt")):
             r = first(rules, path)
             self.assertIsNotNone(r, path)
             self.assertIn(r["glob"], og2, path)
+        for row in J.ROWS:   # each row takes its own paths: none shadowed by an earlier rule, og2's or not
+            g = self.jan.expand(row[0])
+            r = first(rules, sample(g))
+            self.assertIsNotNone(r, g)
+            self.assertEqual(r["glob"], g)
+
+    def test_og2_writers_dirs_have_rows(self):
+        """Dirs og2's own code writes on a host, by its constants, are units of og2 rows (the janitor
+        reports no un-ruled dir under /bkoscratch/og2: unclassified() looks at top-level dirs alone)."""
+        from og2lib import collect as CO, dispatch as DP, hostcheck as HC
+        rules = self.live()
+        og2 = {self.jan.expand(r[0]) for r in J.ROWS}
+        fg = os.path.dirname(HC.start_line("20261221T1700Z")[1])   # (a fault-guest run's log)
+        for path in (fg, HC.GOMODCACHE, f"{DP.HOST_ROOT_REMOTE}/runs/r/j", f"{CO.HOST_RUNS}/r/j"):
+            r = first(rules, path)
+            self.assertIsNotNone(r, path)
+            self.assertIn(r["glob"], og2, path)
+            # the janitor's own unit (glob.glob's * stays in one name, fnmatch's crosses "/"): not a dir below one
+            self.assertEqual(path.count("/"), r["glob"].count("/"), (path, r["glob"]))
 
     def test_og2_rows_steal_nothing(self):
         before = self.without_og2()

@@ -16,6 +16,9 @@
                                                 SONAME and DT_NEEDED, sorted (not their addresses)
   holt_e2.py xonly FILE                         (holt-cross.sh, openbsd) mark FILE's code segment
                                                 execute-only, as OpenBSD's own lld links it
+  holt_e2.py unneeded FILE LIB                  (build-holt.sh, holt-cross.sh; illumos) exit 1 when
+                                                FILE's DT_NEEDED names a library LIB*, or FILE can't
+                                                be read (libgcc_s: libgcc is linked statically)
   holt_e2.py fetch DEST RUN GUEST...            (on the Mac) step 3's records: each GUEST's K of
                                                 HoltTest2 run RUN (or its rerun RUN-r2, when that
                                                 is the one that passed), report.txt and dumps/, from
@@ -622,6 +625,19 @@ def cmd_xonly(path):
     return 0
 
 
+def cmd_unneeded(path, lib):
+    """Exit 0 when FILE's DT_NEEDED names no library starting LIB (none: no dynamic section); 1 when
+    one does, or FILE can't be read as an ELF file: a build refused either way."""
+    try:
+        need = shape(path)["needed"] or []
+    except (OSError, ValueError, LookupError, struct.error) as e:
+        print(f"unneeded {path}: can't read its DT_NEEDED: {e!r}")
+        return 1
+    bad = [n for n in need if n.startswith(lib)]
+    print(f"unneeded {path}: " + (f"DT_NEEDED names {', '.join(bad)}" if bad else f"no {lib}"))
+    return 1 if bad else 0
+
+
 def cmd_artifacts(path):
     """cargo's --message-format=json: NAME<TAB>TEST<TAB>PATH for each executable it made (NAME: the
     target's kind and name, lib-bko_holt, test-cli, bin-bko-holt; TEST 1 for a test binary)."""
@@ -654,6 +670,8 @@ def main(argv):
         return cmd_linkface(argv[1])
     if len(argv) == 2 and argv[0] == "xonly":
         return cmd_xonly(argv[1])
+    if len(argv) == 3 and argv[0] == "unneeded":
+        return cmd_unneeded(argv[1], argv[2])
     if len(argv) == 2 and argv[0] == "artifacts":
         return cmd_artifacts(argv[1])
     if len(argv) >= 4 and argv[0] == "fetch":

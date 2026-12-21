@@ -3,8 +3,9 @@
 ROWS are in testvm/janitor-rules.tsv above the general rules (first match wins:
 {HOME}/backotter-work/*-wt would take og2-wt, /bkoscratch/*-wt nothing of ours) since Phase 2
 (§18: a file OtterGrind1 syncs and uses waited for it; testvm/og2/phase2/ keeps the rows and
-the janitor diff as applied), and the tests check the live rules against ROWS, the janitor's
-own parser and the general rules' order, and the live janitor's og2_verdict() against ours.
+the janitor diff as applied, and the host-check row added since), and the tests check the live
+rules against ROWS, the janitor's own parser and the general rules' order, and the live
+janitor's og2_verdict() against ours.
 
 `fails` is BackShot2's (janitor bs2_verdict: a case's rows in runs/RUN/*.jsonl); og2's job
 dirs say theirs in KEEP/verdict.json (og2-host).  og2_verdict() is what the janitor's
@@ -22,12 +23,11 @@ ROWS = (
     ("/bkoscratch/og2/corpus", "infra", "-", "keep", "-", "*", "og2's merged fuzz corpora"),
     ("/bkoscratch/og2/runs/*/*", "record", "days=7,fails", "archive-then-delete", "results", "*",
      "an og2 job's kept dir"),
-    # Added after Phase 2: host-check fault-guest's flat fault-guest-STAMP.{json,exit,log} (hostcheck.py
-    # HOST_DIR_REMOTE).  The janitor's units are dirs, so the dir is one unit, aged by its newest file:
-    # it stays while any result is under 14 days old (the controller's fault-guest.json names its log
-    # and preflight trusts that for 7), then all of it goes to Bigfoot's results set.
-    ("/bkoscratch/og2/host-check", "record", "days=14", "archive-then-delete", "results", "*",
-     "host-check fault-guest's results and logs, one unit"),
+    # Added after Phase 2: host-check fault-guest's runs, one dir each (hostcheck.py start_line), each
+    # kept 14 days: the controller's fault-guest.json names its log, host-check trusts that for 7
+    # (MAX_AGE_S) and preflight the HOST.json that follows for 7 more; then to Bigfoot's results set.
+    ("/bkoscratch/og2/host-check/*", "record", "days=14", "archive-then-delete", "results", "*",
+     "one host-check fault-guest run's result and log"),
     # §5.1 says kind leftover; the janitor's loader allows delete for kind cache only (a plant copy
     # is og2-wt rsynced plus a patch: rebuildable), so cache (phase2/README.md, "Contradictions").
     ("/bkoscratch/og2/plant-*", "cache", "hours=12", "delete", "-", "*", "og2 prove's throwaway copies"),

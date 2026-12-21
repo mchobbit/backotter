@@ -538,7 +538,7 @@ janitor rows (OG2-2, Phase 2), above the general rules:
 ```
 /bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
 /bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
-/bkoscratch/og2/host-check	record	days=14	archive-then-delete	results	*	host-check fault-guest's results and logs, one unit
+/bkoscratch/og2/host-check/*	record	days=14	archive-then-delete	results	*	one host-check fault-guest run's result and log
 /bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
 /bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
 /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
@@ -547,10 +547,10 @@ janitor rows (OG2-2, Phase 2), above the general rules:
 ```
 
 `plant-*` is kind `cache`: the janitor refuses `delete` on any other kind.
-`host-check` (added after Phase 2) is one unit, the dir itself (the
-janitor's units are dirs; `host-check fault-guest` leaves its
-`fault-guest-STAMP.{json,exit,log}` flat in it): kept while any result is
-under 14 days old, past preflight's 7-day window, then archived.
+`host-check/*` (added after Phase 2): one `fault-guest-STAMP/` dir per
+`host-check fault-guest` run, kept 14 days (host-check trusts
+fault-guest.json, which names its log, for 7, preflight the HOST.json that
+follows for 7 more), then archived.
 `fails` is BackShot2's today (janitor-rules.tsv:7-9, :65); og2's (an og2
 job dir's `verdict.json`: FAIL kept 14 days) is held as
 `testvm/og2/phase2/janitor-fails.diff`, applied with these rows in Phase 2

@@ -184,6 +184,21 @@ class E2Judges(unittest.TestCase):
         with open(d, "rb") as f:
             self.assertEqual(f.read(), before)
 
+    def test_unneeded(self):   # (illumos's builds: libgcc linked statically, 2026-12-21)
+        ok = elf(self.p("ok"), needed=("libc.so.1", "libm.so.2"))
+        rc, out = self.run_cmd(["unneeded", ok, "libgcc_s"])
+        self.assertEqual((rc, out), (0, f"unneeded {ok}: no libgcc_s\n"))
+        rc, out = self.run_cmd(["unneeded", elf(self.p("dyn"), needed=("libgcc_s.so.1", "libc.so.1")), "libgcc_s"])
+        self.assertEqual((rc, out.split(": ", 1)[1]), (1, "DT_NEEDED names libgcc_s.so.1\n"))
+        with open(ok, "rb") as f:
+            head = f.read(80)   # (the ELF header and part of the program headers: cut short)
+        for name, data in (("junk", b"not an ELF file"), ("empty", b""), ("cut", head)):
+            with open(self.p(name), "wb") as f:
+                f.write(data)
+            rc, out = self.run_cmd(["unneeded", self.p(name), "libgcc_s"])
+            self.assertEqual(rc, 1, (name, out))
+            self.assertIn("can't read its DT_NEEDED", out, name)
+
     def test_linkface_reads_the_interface_not_the_layout(self):
         # (OpenBSD's reorder_libs: the same library relinked in another order, other bytes)
         a = elf(self.p("a"), needed=("libc.so.104.0",), code=b"\x90" * 64, **{k: v for k, v in self.OB.items() if k != "needed"})
@@ -497,7 +512,7 @@ class HoltCrossTier3(unittest.TestCase):
     ld does (a fake world: rustup, cargo, clang and ld.lld stubs, a current sysroot).  The same world builds
     illumos (tier 2, test_illumos)."""
 
-    def build(self, plat, vm, target, libs=(), dirs=(), boot="1"):
+    def build(self, plat, vm, target, libs=(), dirs=(), boot="1", needed=("libc.so.7",), refused=None):
         d = tempfile.mkdtemp(prefix="t2-i11-")
         self.addCleanup(shutil.rmtree, d, True)
         home, work, cache, bind = (os.path.join(d, x) for x in ("home", "work", "cache", "bin"))
@@ -538,9 +553,15 @@ class HoltCrossTier3(unittest.TestCase):
                    PATH=bind + os.pathsep + os.environ["PATH"], PROBE=probe,
                    # (the fake clang and ld.lld, not a /usr/lib/llvm-N's: Bigfoot has one)
                    HOLT_CROSS_LLVM_ROOT=os.path.join(d, "nollvm"),
-                   FAKE_ELF=elf(os.path.join(d, "fake-elf"), note_flags=6, interp="/usr/libexec/ld.so", osabi=12))
+                   FAKE_ELF=elf(os.path.join(d, "fake-elf"), needed=needed, note_flags=6, interp="/usr/libexec/ld.so",
+                                osabi=12))
         r = subprocess.run([BASH, os.path.join(H1D, "holt-cross.sh"), plat], capture_output=True, text=True,
                            env=env, timeout=120)
+        if refused:   # (nothing lands, no info)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn(refused, r.stderr)
+            self.assertEqual((os.listdir(out), os.path.exists(info)), ([], False))
+            return None
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(probe) as f:
             tc, flags, args, got_boot = f.read().split("\n")[:4]
@@ -607,6 +628,10 @@ class HoltCrossTier3(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.split(), ["--eh-frame-hdr", "--dynamic-linker=/usr/lib/amd64/ld.so.1", "--as-needed",
                                             "-l:libgcc_eh.a", "--no-as-needed", "-lc"])
+
+    def test_illumos_build_that_needs_libgcc_s_is_refused(self):
+        self.build("illumos", "omnios60", "x86_64-unknown-illumos", dirs=("opt/gcc-15/lib/gcc/x86_64-pc-solaris2.11/15.2.0",),
+                   boot="", needed=("libgcc_s.so.1", "libc.so.1"), refused="DT_NEEDED names libgcc_s.so.1")
 
 
 def jload_file(path):

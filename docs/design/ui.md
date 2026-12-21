@@ -146,6 +146,550 @@ HTML plan above for the Linux stick's graphical UI:
 - **Order:** it waits until bko-rescue works; the user will say when to
   start it.  Meanwhile `--ui=pipe`'s protocol is kept fit for the GUI.
 
+#### The hand-off from the splash (2026-12-20)
+
+Branch `plymouth`; not a decision of the user's, a rule for whoever builds
+the cage entry.  The Linux screen
+entries now boot quiet behind a Plymouth splash in the GUI's own
+background colour (#1F2937).  The cage entry should take over from it the
+way GDM does.  Its unit conflicts with `plymouth-quit.service` and falls
+back to it on failure.  It runs `plymouth deactivate` before cage starts,
+because cage needs DRM master on the simpledrm card.  Once the first frame
+is up it runs `plymouth quit --retain-splash`, with a 20 s timeout.  The
+splash then goes straight into the GUI, with no text console in between.
+docs/design/plymouth.md, "Hand-off to the GUI (later, not built here)",
+has the unit's lines.  On a splash entry a native driver may already have
+replaced simpledrm by then (plymouth.md, OQ19).  "Safe graphics only"
+above is the GUI's own rule and is unchanged.
+
+#### bko-rescue-gui: the pipe protocol and the skin (2026-12-19)
+
+Status: spec for the first slice, started at the user's word 2026-12-19
+on branch `bko-rescue-gui`; built there 2026-12-19 (rescue/src/pipe/,
+rescue-gui/) and brought in line with the two reviews' findings
+2026-12-20, this text with it.  It defines
+`bko-rescue --ui=pipe`, the JSON protocol on it, and `bko-rescue-gui`, the
+QtQuick skin that speaks it.  The boot entry, the launcher and the cage
+layer wait for RT13 (see "Out of scope").
+
+##### The shape
+
+- `bko-rescue-gui` starts `bko-rescue --ui=pipe ARGS` as its child, with
+  the child's stdin and stdout as two pipes and its stderr as a third.
+- Every `Ui` call (rescue/src/ui.rs) becomes one JSON message from
+  bko-rescue; the GUI draws it and sends back one answer.  bko-rescue keeps
+  all the logic: the flow, the checks, bko-holt, the secrets' files.
+- The GUI is a skin.  It never reads a disk, never calls bko-holt, never
+  decides where the flow goes.  Display-only help (a word's completion, a
+  tick when a serial matches) is allowed; bko-rescue checks again and its
+  word is final.
+- The terminal UI stays the default.  `--ui=pipe` changes nothing else.
+
+##### Framing
+
+- One JSON object per line, UTF-8, ended by `\n`.  No other bytes on
+  either pipe: no banner, no prompt, no blank lines.
+- bko-rescue to GUI: at most 4 MiB a line.  Only a TextView comes near
+  that (the log); pipe.rs keeps its last lines that fit, with a first line
+  saying how many were left out.  Every other dialog is far below by the
+  `cap::` limits.
+- GUI to bko-rescue: at most 64 KiB a line.  bko-rescue reads into one
+  fixed buffer of that size, allocated once, wiped after every line and on
+  drop.  A longer line is dropped up to its newline and answered with an
+  `error`.
+- Text bko-rescue sends is always a `Clean` (no controls, one cell a
+  character), so the only escapes it writes are `\"`, `\\` and `\n`.
+  json.rs's writer does the writing.
+- Answers are flat objects: strings, integers, booleans, null, and arrays
+  of strings or integers, nothing nested.  bko-rescue reads them with a
+  small reader of its own (`pipe/flat.rs`), not json.rs, so a secret
+  never passes through a `String` (see "Secrets").
+- Unknown fields are ignored both ways.  An unknown `type` or `answer` is
+  a fault (see "Errors").
+
+##### The handshake
+
+bko-rescue speaks first, as soon as it starts:
+
+```
+{"bko_rescue_ui":1,"type":"hello","program":"bko-rescue","version":"0.1.0","dry_run":false,"os":"linux"}
+```
+
+The GUI answers with its own:
+
+```
+{"bko_rescue_ui":1,"type":"hello","program":"bko-rescue-gui","version":"0.1.0"}
+```
+
+- `bko_rescue_ui` is the protocol's version, one integer.  A new optional
+  field keeps it; a new message type, a new answer or a changed meaning
+  bumps it.
+- bko-rescue waits 10 s for the GUI's hello.  No hello, a first line that
+  isn't one, or another version: it sends
+  `{"type":"bye","why":"version","want":1}`, says so on stderr, and exits
+  3.
+- A GUI that gets another version still sends its hello (so bko-rescue
+  ends at once), then shows "This bko-rescue-gui speaks version 1;
+  bko-rescue speaks N" on its fatal screen.
+
+##### Dialogs: what bko-rescue sends
+
+Every dialog message has `type`, `id`, `chrome` and `buttons`:
+
+- `id`: 1 for the first dialog, one more for each after (a `shell`
+  message takes one too).  Ticks carry their dialog's id.
+- `chrome`: `{"screen","title","keys","first","banner"}`, Chrome's fields.
+  `keys` is null when the TUI would make the key line itself; the GUI then
+  makes its own.  `first` is sent but the GUI offers no `L`, `C` or `P`
+  (no line styles, no colour switch, no plain mode under the GUI).
+  `banner` (the dry run's) is a ribbon across the top of every dialog.
+- `buttons`: `[{"label","key","act","n"}]`: `key` a lowercase letter or
+  null, `act` one of `ok`, `back`, `shell`, `other`, and `n` only for
+  `other`.  Order as given.
+
+| `type` | Ui method | Its fields, as the struct's | Not sent (plain mode's only) |
+|---|---|---|---|
+| `menu` | `menu` | `text`, `items` (`[[tag, desc]]`, a tag may hold `\n`), `start`, `focus_button`, `after`, `notice` | `plain_text`, `plain_items` |
+| `radio` | `radio`, `radio_live` | `text`, `items`, `chosen`, `none`, `after`, `try_it`, `blocked` (`[[row, why]]`), `live` (true from `radio_live`) | `plain_items`, `empty_takes` |
+| `choose` | `choose` | `text`, `items`, `chosen`, `none`, `between`, `value`, `focus_field`, `after` | |
+| `input` | `input` | `text`, `value`, `max` (at most INPUT_MAX), `label` (null or `[words, cells]`), `after`, `notice` | |
+| `password` | `password` | `text`, `after` | |
+| `words` | `words` | `text`, `after`, `count` (12), `unique` (4), `word_max` (8), `list` (BIP39's 2048 words) | `plain` |
+| `passphrase` | `passphrase` | `text`, `labels`, `after`, `notice` | |
+| `question` | `yes_no` | `text`, `yes`, `no`, `no_first`, `esc_no` | |
+| `message` | `message` | `text`, `focus`, `esc_back` | |
+| `view` | `view` | `lines` | |
+| `progress` | `progress` | `text`, `after`, `hidden` (buttons, as `buttons`) | |
+| `review` | `review` | `text`, `rows` (`[{"text","expect","width","wrong"}]`), `after`, `blocked`, `notice`, `typed` (the values in) | `plain`, each row's `ask` and `confirmed` |
+| `cycle` | `cycle` | `text`, `rows` (`[{"label","choices","start","note"}]`), `after`, `as_was`, `changed`, `cant` | |
+
+`expect` (a serial's last six) goes to the GUI: it is on the screen in the
+row already, and it lets the GUI tick a row as it matches.
+
+bko-rescue's other messages:
+
+| `type` | When | Fields |
+|---|---|---|
+| `hello` | first | above |
+| `tick` | while a progress dialog runs | `id`, `text` (null: keep), `pct` (null: no bar), `line`; or `id`, `done: true` |
+| `refused` | an answer the dialog doesn't take; the dialog stays | `id`, `notice` |
+| `error` | an answer no person could have given | `id` (or null), `why` |
+| `shell` | the app asked for a shell (see "Shell and plain mode") | `id` |
+| `bye` | just before bko-rescue exits: after its mounts are released and its session's files wiped | `why` (`done`, `quit`, `signal`, `version`, `faults`), `code` |
+
+##### Answers: what the GUI sends
+
+`{"id":N,"answer":A, ...}`, with `A` one of the `Answer` variants:
+
+| `answer` | Means | Extra fields |
+|---|---|---|
+| `ok` | OK, Enter on the body, or a button whose act is `ok` | the dialog's payload, below |
+| `back` | Back, or Esc where Back is | |
+| `shell` | Shell, or `s` | |
+| `button` | a button whose act is `other` | `n` |
+| `quit` | the GUI is going away | none; taken whatever its id |
+
+There is no `plain`: pipe.rs never returns `Answer::Plain`.
+
+| Dialog | `ok`'s payload |
+|---|---|
+| `menu` | `pick` (the row) |
+| `radio` | `pick` (the row, or null when nothing is chosen) |
+| `choose` | `pick` (the row, or null), and `typed` (the field's text) when the field holds text and was the last of list and field to have the focus; bko-rescue takes `typed` unless it is blank, else `pick` |
+| `input` | `text` |
+| `password` | `secret` |
+| `words` | `secrets`: the twelve words as typed, letters only |
+| `passphrase` | `secrets`, one per label |
+| `question` | `yes`: true or false (Esc with `esc_no` is false) |
+| `message`, `view`, `progress` | none |
+| `review` | none; but every answer to a review (`ok`, `back`, `button`, `shell`) carries `typed`, one string a row, so Commands and Back keep them |
+| `cycle` | `choices`, one index a row |
+
+The GUI also sends, without `answer`:
+
+- `{"id":N,"moved":ROW}` from a `live` radio each time the focus (so the
+  choice) moves to a row.  pipe.rs calls `moved(ROW)` and goes on waiting.
+
+##### What pipe.rs checks before an answer counts
+
+The full screen's widgets refuse some answers without returning; pipe.rs
+does the same, with the same words, and sends `refused`:
+
+| Dialog | Refused when | `notice` |
+|---|---|---|
+| `radio`, `choose` | `pick` null and nothing typed | the dialog's `none` |
+| `radio` | `pick` is a `blocked` row | its why |
+| `words` | a word empty, or not on the list | widgets/words.rs's own line ("Word 3 isn't one of the recovery words.") |
+| `words` | a word part-typed (the start of more than one word) | "Word 11: type more of it.": never the TUI's "(tha: thank, that)", which would send a key's letters back |
+| `password`, `passphrase`, `words` | a secret past `secret::CAP` (a paste) | "That is too long: at most 1024 bytes.", as the TUI's field stops taking characters there |
+| `review` | a row not `matches()`, or `blocked` | the first such row's `wrong`, or `blocked` |
+
+Control characters in `text` or `typed` are dropped, as field.rs drops
+them from the keyboard.  Words reuse `widgets::words::Words`: pipe.rs types each word's letters
+into one and takes its `Secret`, so the rules live in one place.
+
+Anything else wrong in shape (a pick past the list, a text over `max`, the
+wrong count of secrets or choices, a missing field) is an `error`, not a
+refusal.
+
+##### Progress without blocking
+
+`progress(d, tick)` under the pipe:
+
+1. Send the `progress` dialog.
+2. Call `tick()`.  `Done`: send `{"type":"tick","id":N,"done":true}` and
+   return `Ok`.  `At`: send a `tick` if `text`, `pct` or `line` differ
+   from the last one sent.
+3. Wait in `poll` on the protocol fd for at most `next_ms` (at least 10
+   ms).  Bytes that come are read into the line buffer; each whole line is
+   handled at once, a partial one kept for the next poll.
+4. An answer with this id (`button`, `back`, `shell`, `quit`, or `ok` for
+   a button whose act is `ok`) returns it.  A stale id is dropped.  Then
+   back to 2 when `next_ms` is up.
+
+So the GUI may send Stop, Cancel or `l` (the log) at any moment, and
+bko-rescue sees it within one tick.  `tick()` is never called after `Done`.
+A caught signal ends the dialog with `Quit`, as plain mode's reads do,
+within one poll slice (the poll waits at most 1 s at a time and looks at
+the signal flag between slices; no self-pipe).  Writes block: a GUI that stops reading stalls
+bko-rescue, as a frozen terminal would.
+
+##### Shell and plain mode under the GUI
+
+`full_screen()` is true for the pipe.  The app then picks the full
+screen's texts (the password prompt without "Enter alone for other
+choices", Review's rows, the Advanced screen without its plain line), and
+the keyboard's `radio_live`.  But there is no terminal to hand back:
+
+- **Shell.**  `run_pipe`'s loop never runs `sys.shell()` (its stdin is the
+  pipe).  On `Exit::Shell` it sends `{"type":"shell","id":N}` and waits
+  for any answer with that id; then the app runs again at the same step,
+  as after a shell.  The GUI shows its own notice: "The shell isn't in the
+  graphical screens.  Text console opens one; Back returns here."  Text
+  console ends the GUI with exit 21 (below); Back answers `ok`.
+- **Plain mode.**  Never: the GUI has no `P`, and pipe.rs never returns
+  `Answer::Plain`.  `Exit::Plain` is unreachable under `run_pipe`.
+
+##### Errors and endings
+
+| What | bko-rescue does | The GUI does |
+|---|---|---|
+| A line that isn't JSON, isn't UTF-8, or is too long | `error` (`not json`, `not utf-8`, `too long`); the dialog stays | treats it as its own bug: fatal screen, `quit` |
+| An unknown `answer`, a bad field, an id from the future | `error` (`unknown answer`, `bad field FIELD`, `wrong id`) | the same |
+| A stale id (an answer to a dialog already ended) | drops it; one stderr line with the id only | |
+| 8 errors in a row with no good answer | `bye` (`faults`), exit 3 | |
+| EOF on its stdin | `Quit`: the session's files wiped, exit as a hang-up would | |
+| EPIPE writing | `Quit` for this dialog and every later one | |
+| An unknown `type` from bko-rescue, or bad JSON | | fatal screen ("bko-rescue said something this GUI doesn't understand"), `quit` |
+| bko-rescue exits (EOF on its stdout, then its status) | | fatal screen, below |
+
+An `error` and a stderr line never quote the line they are about: it may
+hold a secret.  They name the fault and the field only.
+
+**The fatal screen** says what happened in words (`finished`, exit 0;
+`stopped by signal N`, 128 + N; `crashed`, 101, a Rust panic; `version` or
+`faults`, 3; any other code as a number), shows the last 40 lines of
+bko-rescue's stderr (the GUI keeps its last 64 KiB in memory, never in a
+file; controls shown as `?`), and offers:
+
+- **Restart** (the default): bko-rescue again with the same arguments, a
+  new session from the first screen.
+- **Reboot**: asks first ("Reboot this computer now?  Nothing has been
+  written to the disks by this screen.", Reboot or Cancel, the focus on
+  Cancel, Esc is Cancel; no letter there, so `b` twice is no yes); only
+  its Reboot makes the GUI exit 20 (once bko-rescue has ended, which the
+  question says while it hasn't).  Cancel goes back to the fatal screen.
+- **Text console**: the GUI exits 21.
+
+The launcher (RT13) acts on 20 and 21; the GUI itself runs no system
+command.  It exits 1 on its own failure (QML that won't load, PySide6
+missing) and 0 when its window is closed in development.
+
+**Quitting.**  The GUI sends `quit`, closes bko-rescue's stdin, waits 10 s,
+then sends SIGTERM to its child's pid (and only that pid), and SIGKILL 50 s
+later.  bko-rescue catches SIGTERM and still finishes its cleanup (a
+restore's jobs reaped, up to 5 s each, the mounts released, the session's
+files wiped) before its bye; SIGKILL would cut that off, so it is only
+for one that is truly stuck.  Restart pressed meanwhile waits for the end
+("Restarting once bko-rescue has ended"); so do Reboot and Text console.
+When the GUI's own event loop ends, it quits bko-rescue the same way,
+waiting.  A `quit` sent between dialogs is read at the next dialog; until
+then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
+"Working".
+
+##### Secrets
+
+- Secrets go one way only, GUI to bko-rescue, in `secret` and `secrets`.
+  bko-rescue never sends one.  Nothing is written to a file, argv or the
+  environment on either side.
+- In bko-rescue: the line buffer is fixed and wiped after each line.
+  `flat.rs` decodes the strings of the keys `secret` and `secrets`
+  straight from the buffer into `Secret`s, byte by byte with
+  `push_byte`, unescaping as it goes; no `String` holds them.  A secret
+  over `secret::CAP` is read to its end and wiped, the key's value
+  `Over`, and the dialog refuses it (above): a person can paste one.
+- Nothing logs a line's content: not pipe.rs's stderr, not an `error`,
+  not a panic message (pipe.rs's `Debug` impls show a secret's length
+  only, as `Reply` does).
+- In the GUI: password fields use `echoMode: TextInput.Password` and
+  `inputMethodHints` with `Qt.ImhSensitiveData | Qt.ImhNoPredictiveText`.
+  A secret goes from the field to the answer line and to the child's
+  stdin at once; the field is cleared after.  The bridge object never
+  holds it in a property.  A secret field keeps at most 1024 bytes of
+  UTF-8 (`maximumLength` counts UTF-16 units, so the field trims by
+  bytes itself).  `--debug` logs messages to stderr with every `secret`
+  and `secrets` value as `<N chars>`, and a `refused` notice that follows
+  a password, passphrase or words dialog as its length too.  The Words
+  fields, in clear, allow no mouse selection (no copy of a word).
+  Lone surrogates from a field are dropped before encoding.  The GUI sets
+  RLIMIT_CORE to 0.
+- The limit, said plainly: Python strings and Qt's buffers can't be
+  wiped, so copies of a typed secret may stay in the GUI's freed memory
+  until it exits.  The stick runs from RAM and the GUI ends with the
+  session; the TUI stays the choice where that matters.
+
+##### The Rust side
+
+- **`rescue/src/pipe/`**, new: `mod.rs` (`Pipe`, `impl Ui for Pipe`),
+  `wire.rs` (the fds, framing, the fixed buffer, the `Wire` trait:
+  read with a timeout, write a line, `now_ms`, so tests use a fake as
+  plain.rs's `Line` does), `flat.rs` (the answer reader, secrets into
+  `Secret`).  `lib.rs` gets `pub mod pipe;`.
+- **`main.rs`**: `--ui tui|pipe` (default `tui`).  `pipe` with `--plain`,
+  `--lines`, `--colour` or any mode but the app is a usage error.
+  `--ui=pipe` is Linux only for now (elsewhere: "--ui=pipe: Linux only for
+  now"); macOS builds and takes it for development.  A USAGE line, and
+  cases in the options tests.
+- **`pipe/run.rs`** (built there, not in app/mod.rs, so the terminal's
+  path is untouched): `run_pipe(opts) -> i32` repeats `run`'s few lines
+  of session setup rather than share a helper split out of `run`.  It
+  calls no `Facts::gather` (it reads the terminal); `Where` is this OS
+  with `ssh` and `serial` false.  The loop: `Shell` as above; `Done` and
+  `Quit` end it, then the same release and wipe as `run`, and only then
+  the `bye`.  A signal that comes as the app finishes gives bye `signal`
+  and 128 + N.
+- **The fds.**  At start `run_pipe` moves the protocol to private fds
+  (std's `try_clone_to_owned`, which is `fcntl(F_DUPFD_CLOEXEC)`), then
+  puts `/dev/null` on fd 0 and fd 2's file on fd 1 (`dup2`, ffi.rs's
+  `dup_onto`, with its header-test symbol), so no child and no stray
+  print can write into the protocol.
+- **Exit 3**: the handshake failed, or 8 faults in a row.  Other codes as
+  today.
+
+Tests, all `cargo test`, no crates:
+
+- A scripted peer (a fake `Wire` that answers what it is sent, by id):
+  each dialog type round-trips to the right `Answer`; each refusal keeps
+  the dialog and sends the right notice; stale ids are dropped; `moved`
+  is called in order; `quit` and EOF give `Quit`; EPIPE gives `Quit` from
+  then on; the handshake's good, wrong-version, timeout and junk cases.
+- Progress with a fake clock: ticks sent only on change; an answer
+  between ticks returns at once; the poll never waits past `next_ms`;
+  `tick()` never called after `Done`; a pending signal ends it.
+- A golden: one message of each type, as pipe.rs encodes it, in
+  `rescue/tests/pipe-samples.jsonl` (checked, reported or blessed by
+  `BKO_RESCUE_GOLDEN`, as the screens are).  The GUI's tests read the
+  same file, so the two sides can't drift apart unnoticed.
+- Secrets: a canary (`hunter2`) through every path, refusals and errors
+  included: it comes back as the `Secret`'s bytes, the line buffer is all
+  zero after, and it is in no stderr line and no `error`.
+- Parity: one existing app test run under `Scripted` and under `Pipe`
+  with a peer giving the same replies asks the same `(kind, title)` list.
+- The real fds: `FdWire` on a socket pair (data, a timeout within its
+  wait, a write, EOF, a failed write); and `rescue/tests/pipe_binary.rs`,
+  the binary with `--ui=pipe` on testvm/rescue's fakes (Linux and macOS):
+  another version is bye `version` and exit 3, a closed stdin bye `quit`
+  129 with the session's files already gone when it is read, SIGTERM to
+  its own pid bye `signal` 143, `quit` 0, and every stdout line a JSON
+  object.
+- Fuzz-style, in the house way (`testkit::Rng`, `fuzz_cases`): random
+  bytes, truncated and mutated good answers, huge numbers, invalid UTF-8,
+  NULs, over-long lines and nesting, against every dialog type.  It never
+  panics, every `Answer` it returns has a good shape (a pick in the list,
+  the right count of secrets), and the canary never shows.
+
+##### The skin: rescue-gui/
+
+```
+rescue-gui/
+  README.md            what it is, how to run and test it
+  requirements.txt     PySide6-Essentials, pinned with its hashes
+  check.sh             every test below, on a farm host
+  flow-test.sh         from the Mac: bko-rescue built on a farm host, then check.sh's steps there
+  bko_rescue_gui/
+    __main__.py        python3 -m bko_rescue_gui
+    main.py            options, environment, QGuiApplication, the engine
+    protocol.py        framing, hello, decode and encode, caps, redaction (no Qt)
+    child.py           bko-rescue as a QProcess: start, restart, stderr ring, quit
+    bridge.py          the QObject QML sees: the dialog, answer(), press(), moved()
+    qml/
+      qmldir  Main.qml  Theme.qml (singleton)  Frame.qml  ButtonRow.qml
+      BkoButton.qml  BkoField.qml  ListBox.qml  PText.qml (a Text, PlainText)
+      Paragraphs.qml (text split into paragraphs, each sans or mono)  Notice.qml
+      MenuDialog.qml  RadioDialog.qml  ChooseDialog.qml  InputDialog.qml
+      PasswordDialog.qml  WordsDialog.qml  PassphraseDialog.qml
+      QuestionDialog.qml  MessageDialog.qml  ViewDialog.qml
+      ProgressDialog.qml  ReviewDialog.qml  CycleDialog.qml
+      ShellNotice.qml  Working.qml  Fatal.qml
+  tests/
+    test_protocol.py   test_dialogs.py   test_real_rescue.py   shots.py
+    fake_rescue.py     harness.py        samples.jsonl
+```
+
+- Python 3.11 or newer, stdlib only besides PySide6.  `protocol.py` has
+  no Qt, so its tests run anywhere.
+- `main.py`: `bko-rescue-gui [--rescue PATH] [--size WxH] [--debug] [--
+  ARGS]`, ARGS passed to bko-rescue after `--ui=pipe`.  It sets
+  `QT_QUICK_BACKEND=software` when unset, and uses QtQuick.Controls'
+  Basic style (Material and Universal draw with effects the software
+  backend lacks).  Full-screen unless `--size`.
+- The child is a `QProcess`, read on `readyReadStandardOutput`, so the
+  event loop never blocks on bko-rescue.  Between an answer and the next
+  dialog the dialog is greyed and, after 400 ms, "Working" shows.
+
+##### The look
+
+Modern and calm: flat, light, generous spacing; no 1990s bevels.
+
+| Role | Colour |
+|---|---|
+| Window | `#F3F4F6` |
+| Card (the dialog) | `#FFFFFF`, 1 px border `#D1D5DB`, radius 8 |
+| Top bar | `#1F2937`, white text: "BackOtter rescue" left, `chrome.screen` right |
+| Text / muted text | `#111827` / `#4B5563` |
+| Accent (OK, focus ring, chosen row) | `#2563EB`, white text; chosen row `#DBEAFE` |
+| Danger (ERASED rows, a notice) | `#B91C1C` on `#FEE2E2` |
+| Dry-run ribbon | `#92400E` on `#FEF3C7` |
+| Matched (a Review row's tick) | `#15803D` |
+
+Every pair passes WCAG AA for its text size.
+
+- **Fonts**: Noto Sans (fonts-noto-core; Latin, Greek and Cyrillic, all
+  `Clean` lets through), DejaVu Sans as the fallback; Noto Sans Mono,
+  then DejaVu Sans Mono.  Body 15 px at 768 rows, titles 22 px.
+- **Monospace where the TUI lines things up with spaces**: list items,
+  Cycle labels, Review rows, the view, and any paragraph of `text` whose
+  lines hold a run of three spaces after a character, or two after one
+  that doesn't end a sentence (`.` `?` `!` `:`), so prose's two spaces
+  between sentences stay sans (the Done screen's
+  rows).  Everything else in the sans.
+- **Spacing** on an 8 px grid; the card at most 960 px wide, centred.
+  Buttons right-aligned in the struct's order, the `ok` one filled with
+  the accent, the others outlined.
+- **Every Text has `textFormat: Text.PlainText`.**  QML's default
+  (`AutoText`) would read `<b>` in a disk label as markup.
+- **No shader effects**: no shadows, blur, `MultiEffect`, `ShaderEffect`
+  or `layer.effect`; borders instead of shadows.  Rectangles, radius,
+  plain gradients and short property animations only, which the software
+  backend draws.
+- **Sizes**: designed at 1024x768; at 800x600 the margins shrink to
+  16 px, body to 13 px, lists scroll and a button row that can't fit
+  wraps.  Larger screens scale every size by `Screen.height / 768`, at
+  most 3, so a 4K firmware framebuffer isn't tiny.
+- **Keyboard alone works**, as on the TUI: Tab and Shift+Tab move the
+  focus, which always shows (a 2 px accent ring); Enter presses the
+  focused button or answers the list; Esc is Back, or No with `esc_no`,
+  or Back with `esc_back`; arrows move in lists; Space cycles a Cycle
+  row; a button's letter works when the focus isn't in a text field.
+  The focus starts where the struct says (`start`, `focus_button`,
+  `focus`, `no_first`, `focus_field`).
+- **The mouse**: a click focuses a row (in a radio, that chooses it);
+  a double-click on a menu row picks it; buttons click.  A progress
+  dialog's `hidden` buttons are drawn as small text buttons under the
+  gauge: with a mouse, a key that isn't drawn can't be found.
+- **Per dialog**: Words as four rows of three numbered fields, in clear,
+  letters only, the completion on a line under them; Passphrase's Enter
+  moves to the next field, on the last one it is OK; Review's rows each
+  with a field `width` cells wide and a tick once it matches; the view
+  without wrapping, scrolled by arrows, PgUp, PgDn, Home and End, drawn
+  as a ListView of its lines (a log may be ~50k lines, near the 4 MiB
+  cap: only the rows on screen are made); the
+  keyboard's `try_it` field under its list.
+
+##### Development and tests
+
+All on a Linux farm host picked with `testvm/pick-host --reserve D M`,
+never with system Python packages:
+
+- Copy: rsync the worktree (no `target/`, no venvs) to
+  `~/backotter-work/rescue-gui-wt` on the host.
+- Venv: `~/backotter-work/rescue-gui-venv`, made with `python3 -m venv`,
+  then `pip install --require-hashes -r rescue-gui/requirements.txt`.
+  Kept between runs; a row in `testvm/janitor-rules.tsv` covers it.  The
+  wheel needs a few system libraries (EGL, xkbcommon, fontconfig);
+  `check.sh` names any missing, and installing one on a farm host is the
+  user's OK (`apt-get install -y`).
+- Work: bko-rescue builds and its cargo tests run in `/mnt/bko-ram` under
+  `cmp-run.sh --reserve` as user m, `WEAR_TAG=rescue-gui:RUN`, as
+  bko-rescue's own tests do.
+- Headless: `QT_QPA_PLATFORM=offscreen`, `QT_QUICK_BACKEND=software`.
+
+`rescue-gui/check.sh` runs, in order, all with stdlib `unittest`:
+
+1. **Protocol** (`test_protocol.py`, no Qt): every line of
+   `rescue/tests/pipe-samples.jsonl` decodes; answers encode to the
+   shapes above; the caps; the hello's three cases; redaction (a canary
+   never in a `--debug` line).  A missing golden fails, and the skin's
+   hand-written `tests/samples.jsonl` (the dialog tests' and the shots')
+   must have the golden's shapes: each message's keys, its chrome's and
+   its buttons'.
+2. **Dialogs** (`test_dialogs.py`, offscreen): `fake_rescue.py` plays
+   bko-rescue's side from a script each test writes (the messages to send,
+   the answers expected).  For each type: the focus starts right; keys
+   (Tab, Enter, Esc, arrows, Space, letters) and clicks give the expected
+   answer; a `refused` notice shows and the fields keep their values; a
+   live radio sends `moved` per arrow; 200 ticks and a 50k-line view keep
+   the event loop responsive (a timer still fires); the child's death
+   shows the fatal screen and Restart starts a new one, at once or once a
+   stopping child has ended; Reboot (`b` or a click) only asks, and only
+   its confirm calls the hook, Cancel and Esc going back; a password
+   field is empty after OK, and a paste past 1024 bytes is cut there.
+3. **Screenshots** (`shots.py`): each sample at 1024x768, 800x600 and
+   1920x1080, as PNGs with an `index.html`, from the fake peer only (a
+   real run's Words would be in them, so main.py has no such option).
+   They come back to the Mac in `~/backotter-work/rescue-gui-shots/STAMP/`
+   for a person to look at; no pixel goldens (fonts differ by host).
+4. **The real thing** (`test_real_rescue.py`): `bko-rescue --ui=pipe
+   --dry-run --holt testvm/rescue/fake-bko-holt --rustic
+   testvm/rescue/fake-rustic-bko` with app-test.py's environment
+   (scenario `app-dry`, rustic `lovelace`, its own `BKO_RESCUE_RUN_DIR`,
+   `BKO_RESCUE_ASSUME_REACHABLE=1`, fake-ssh first on PATH).  First
+   driven by `protocol.py` alone, then through the offscreen GUI by keys:
+   Machine (pick row 1), the password (`correct horse`), the backup, the
+   disks, the passphrase, Review's serials, the dry run's progress and
+   its commands, to Done and out, a screenshot of each screen.
+   `flow-test.sh` builds bko-rescue on the host in RAM first (a build
+   failure stops it) and fetches the shots.  It checks the handshake; the dry-run banner in
+   every dialog's chrome; the fake's log (`BKO_HOLT_NO_COMMIT=1` on every
+   bko-holt call, the password file 0600 in a 0700 dir, not in argv or
+   the environment, gone at the end); the password in neither process's
+   stderr; and the exit code.
+
+The cargo tests run first, on the same host, as the rescue tests do.
+
+##### Out of scope for this slice
+
+- The boot entry, the launcher, cage, and the image layer with Python,
+  PySide6 and the fonts: they wait for RT13 (bko-rescue as the console).
+  The entry's hand-off from the splash is "The hand-off from the splash",
+  above.
+- Translations, and the network UI.
+- Any change to the TUI or plain mode, and any restore logic in the GUI.
+- `--demo --ui=pipe`: later, if cheap.
+
+##### Open questions
+
+1. **The keyboard under cage.**  `radio_live` makes bko-rescue load a
+   console keymap; cage's keyboard is XKB, set when cage starts, and a
+   Wayland client can't change it.  So "Try it here" tests nothing under
+   the GUI yet.  RT13 decides: restart cage with `XKB_DEFAULT_LAYOUT`, or
+   another way.
+2. **Monospace by a hint.**  The two-space rule above is a guess at which
+   text is lined up; a `mono` flag on Clean text would be exact but
+   touches the app.  Revisit after the first screenshots.
+3. **PySide6 on the image**: pip's wheel in the layer, or Ubuntu's
+   `python3-pyside6` packages.  With RT13's layer.
+
 ## bko-holt stays a CLI; the UI is a separate program
 
 The UI is a separate binary that runs `bko-holt` and `rustic-bko` the way

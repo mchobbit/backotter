@@ -76,21 +76,35 @@ class Counts(unittest.TestCase):
             self.assertIn("enqueue alpine324-uefi 10 --tier 2 ", c)
             self.assertIn("enqueue debian13 20 --tier 1 ", c)
             self.assertNotIn("enqueue debian13 5 --tier 2", c, "debian13 is BIOS: no tier 2")
-            c = B.draw_cmd("chopin", ["oi2610", "debian13"], list(B.SOURCES), n, "bs2all-x")
-            self.assertNotIn("enqueue oi2610", c)   # (UEFI, but tier 0 only: no tier 1 or 2 case)
-            self.assertEqual(B.tier2_of("oi2610", list(B.SOURCES)), 0)
+            # (The BSDs through ht1-bsd.sh since 2026-12-20: alpinebsd, UEFI, takes tier 2.)
+            c = B.draw_cmd("chopin", ["alpinebsd", "debian13"], list(B.SOURCES), n, "bs2all-x")
+            self.assertIn("enqueue alpinebsd 20 --tier 1 ", c)
+            self.assertIn("enqueue alpinebsd 5 --tier 2 ", c)
+            self.assertEqual(B.tier2_of("alpinebsd", list(B.SOURCES)), 5)
+            c = B.draw_cmd("chopin", ["omnios58", "debian13"], list(B.SOURCES), n, "bs2all-x")
+            self.assertNotIn("enqueue omnios58", c)   # (tier 0 only: no tier 1 or 2 case)
+            # (illumos through ht1-bsd.sh since 2026-12-20: oi2610, its one UEFI source, takes tier 2.)
+            c = B.draw_cmd("chopin", ["oi2610", "omnios60"], list(B.SOURCES), n, "bs2all-x")
+            self.assertIn("enqueue oi2610 20 --tier 1 ", c)
+            self.assertIn("enqueue oi2610 5 --tier 2 ", c)
+            self.assertIn("enqueue omnios60 20 --tier 1 ", c)
+            self.assertNotIn("enqueue omnios60 5 --tier 2", c, "omnios60 is BIOS: no tier 2")
         # (A plain int n is as before: BackShot2's N, 5 x N tier 0.)
         self.assertEqual(B.sweep_n(200), 1000)
         self.assertEqual(B.n_of(7, "debian13"), 7)
-        self.assertEqual((B.n_of(7, "freebsd15"), B.sweep_n(7, "freebsd15")), (0, 35))   # (BackShot2 freebsd15 7)
+        self.assertEqual((B.n_of(7, "omnios58"), B.sweep_n(7, "omnios58")), (0, 35))   # (BackShot2 omnios58 7)
+        self.assertEqual(B.n_of(7, "haiku6"), 7)   # (Haiku's tier 1 is built: ht1-bsd-bs2-haiku.sh)
+        self.assertEqual(B.n_of(7, "freebsd15"), 7)   # (the BSDs' tier 1 is built: bs2lib/bsd.py)
 
 
 class Skipped(unittest.TestCase):
     def test_grouped_by_piece_from_the_real_corpus(self):
         sk = AR.skipped(S.table())
         pieces = [p for p, _ in AR.groups(sk)]
-        for p in ("A4", "A5", "A6", "A8"):
+        for p in ("A5", "A8"):
             self.assertIn(p, pieces)
+        self.assertNotIn("A6", pieces)   # (Sculpt OS, Haiku's and Redox's tier 1 built)
+        self.assertNotIn("A4", pieces)   # (the BSDs' tiers 1 and 2 built 2026-12-20)
         self.assertNotIn("A3", pieces)   # (built 2026-12-17)
         self.assertEqual(pieces, sorted(pieces, key=list(AR.PIECES).index), "in PIECES' order")
         names = {x["name"] for x in sk if "tiers" not in x}
@@ -100,17 +114,16 @@ class Skipped(unittest.TestCase):
         self.assertIn({"name": "tier 3", "piece": "A8", "why": AR.TIER3["why"]}, sk)
         tiers = {p: [x["name"] for x in xs] for p, xs in AR.groups(sk) if "tiers" in xs[0]}
         whole = {p: [x["name"] for x in xs] for p, xs in AR.groups(sk) if "tiers" not in xs[0]}
-        self.assertIn("freebsd15", tiers["A4"])
-        self.assertEqual(whole["A4"], ["freebsd15-geli-ufs"])   # (its GELI passphrase: EXCLUDE)
+        self.assertNotIn("A4", tiers)
+        self.assertNotIn("A4", whole)   # (freebsd15-geli-ufs: its slot 1 key file at both tiers)
         self.assertIn("omnios58", tiers["A5"])
-        self.assertEqual(tiers["A6"], ["redox"])   # (Sculpt OS and Haiku are built)
+        self.assertNotIn("A6", tiers)   # (Sculpt OS, Haiku and Redox are built)
         self.assertIn("guix15-luks", whole["later"])
         text = "\n".join(AR.skipped_words(sk))
-        self.assertIn("SKIPPED (A4: the BSDs, tiers 1 and 2; their tier 0 runs): ", text)
-        self.assertIn("SKIPPED (A4: the BSDs): 1: freebsd15-geli-ufs", text)
+        self.assertNotIn("SKIPPED (A4", text)
         self.assertIn("tier 3: the Thinkpad tier", text)
-        self.assertTrue(AR.best(sk).startswith(f"PARTIAL PASS at best ({AR.sources_skipped(sk)} sources SKIPPED: A4 1, "))
-        self.assertIn(f"tiers 1 and 2 of {len(S.tier0_only())} tier-0-only sources SKIPPED: A4 ", AR.best(sk))
+        self.assertTrue(AR.best(sk).startswith(f"PARTIAL PASS at best ({AR.sources_skipped(sk)} sources SKIPPED: A8 2, "))
+        self.assertIn(f"tiers 1 and 2 of {len(S.tier0_only())} tier-0-only sources SKIPPED: A5 ", AR.best(sk))
         self.assertIn("tier 3 SKIPPED", AR.best(sk))
         self.assertEqual(AR.tiers_skipped(sk), len(S.tier0_only()))
         self.assertEqual(AR.counts(["freebsd15", "debian13"], lambda s, ss: 0, (), ("freebsd15",)),

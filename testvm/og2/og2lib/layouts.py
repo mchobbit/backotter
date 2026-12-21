@@ -20,8 +20,15 @@ by hostrun.handler_argv.
                         invariant or a plan-text check is a finding.
   layout.outside-rules  one rule broken on purpose (BREAKS: data over its target, a sector
                         size no tool makes, a name with ", ', $(, a newline or 0xFF, a duplicate
-                        UUID, an LV larger than its VG): exit 0 (the plan accepted it) or a panic
-                        is a finding.  A `nofit` exit 0 is confirmed by the plan's own numbers.
+                        UUID, an LV larger than its VG).  A panic is a crash; a refusal passes.
+                        The user's ruling of 2026-12-20 (ACCEPTED): nofit, sector and lvbig
+                        stay outside the rules, so their exit 0 is a finding (a `nofit` one
+                        confirmed by the plan's own numbers); dupuuid and name are accepted,
+                        so their exit 0 is judged as a valid case's (the invariants, og2's plan
+                        checks, the duplicated UUID on both filesystems: plan-uuid) and a name
+                        also by its own check (Name.check, og2lib/plansh.py): any label text
+                        run as a command (the canary) is label-exec:VARIANT, a label the plan
+                        does not give byte for byte is label-changed:VARIANT.
   layout.tier1          (class rescuer) a bs2 case on an Alpine source through ht1.sh (tier1.
                         run_once) in a root child on og2's guest ports 3600-3619; a FAIL is a
                         finding, shrunk in the job's remaining wall.  Its tier-0 plan goes first
@@ -59,6 +66,7 @@ if __name__ == "__main__" and not __package__:     # run as a script (the root c
 
 from . import OG2_DIR, REPO, Og2Error, host_root, read_json, write_json
 from . import local as LC
+from . import plansh as PSH
 from . import sig as SIG
 
 GENERATOR = "og2-9"
@@ -74,6 +82,15 @@ OG2_PORTS = "3600-3619"              # §3: og2's guests
 PORT_DIR = "/mnt/bko-ram/.og2-ports"
 CASES_DIR = os.path.join(OG2_DIR, "cases")
 EXT = ("ext2", "ext3", "ext4")
+# The outside-rules classes the user accepted (2026-12-20): an exit 0 is no finding by itself,
+# the case is held to what the dump says.  nofit, sector and lvbig stay outside the rules.
+ACCEPTED = ("dupuuid", "name")
+# Filesystems a name break labels: those whose label load gives on a command line, where tier 0
+# can read it back.
+LABEL_TYPES = EXT + ("xfs", "btrfs", "vfat")
+LABEL_SETTERS = frozenset(("mke2fs", "mkfs.ext2", "mkfs.ext3", "mkfs.ext4", "tune2fs", "e2label", "mkfs.xfs",
+                           "xfs_admin", "mkfs.btrfs", "btrfs", "mkfs.fat", "mkfs.vfat", "mkdosfs", "fatlabel",
+                           "dosfslabel", "mlabel", "mkswap", "swaplabel"))
 
 
 def bs2_root():
@@ -347,21 +364,42 @@ def plan_checks(b, plan_text, drifted, targets, case):
             if got["size"] != p["sectors"]:
                 out.append(("plan-size", f"partition {p['number']} of {disk}: layout size {p['sectors']}, load's "
                                          f"sfdisk script size={got['size']}"))
-    by_uuid = {c.get("uuid"): (dev, c) for dev, c in dx.filesystems(drifted) if c.get("uuid")}
+    by_uuid = {}                         # (a list: an accepted dupuuid case has two filesystems a UUID)
+    for dev, c in dx.filesystems(drifted):
+        if c.get("uuid"):
+            by_uuid.setdefault(c["uuid"], []).append((dev, c))
     for argv in T0.format_cmds(plan_text):
         if argv[0] != "mke2fs":
             continue
         u = T0.uuid_of(argv)
         if u not in by_uuid or u in reformats:
             continue
-        dev, c = by_uuid[u]
-        want = c.get("block_size")
-        if c.get("type") not in EXT or not want:
+        recs = [(dev, c) for dev, c in by_uuid[u] if c.get("type") in EXT and c.get("block_size")]
+        if not recs:
             continue
         got = argv[argv.index("-b") + 1] if "-b" in argv[:-1] else None
-        if str(want) != str(got):
-            out.append(("plan-ext-bs", f"{dev['name']} ext: layout block size {want}, load's mke2fs "
+        if str(got) not in {str(c["block_size"]) for _, c in recs}:
+            dev, c = recs[0]
+            out.append(("plan-ext-bs", f"{dev['name']} ext: layout block size {c['block_size']}, load's mke2fs "
                                        f"{'-b ' + got if got else 'gives no -b'}"))
+    return out
+
+
+def target_paths(b, d, name):
+    """The paths load's plan names dump device NAME by on tier 1's targets: a partition as
+    /dev/TARGET N (and TARGETpN), an LV as /dev/VG/LV and its mapper name, others as dumped."""
+    dk = b.dumpx.disk_of_part(d, name)
+    if dk is not None:
+        t = b.tier0.rescue_names(d).get(dk["name"]) or dk["name"]
+        n = next((p["number"] for p in dk.get("partitions") or [] if p["name"] == name), None)
+        return [f"/dev/{t}{n}", f"/dev/{t}p{n}"] if n is not None else []
+    dev = b.dumpx.devices(d).get(name) or {}
+    dm = dev.get("dm") or {}
+    out = [f"/dev/{name}"]
+    for p in (dev.get("path"), dm.get("mapper_path"), f"/dev/mapper/{dm['dm_name']}" if dm.get("dm_name") else None,
+              f"/dev/{dm['vg']}/{dm['lv']}" if dm.get("vg") and dm.get("lv") else None):
+        if p and p not in out:
+            out.append(p)
     return out
 
 
@@ -521,14 +559,19 @@ class Sector(Break):
 
 
 class Name(Break):
-    """A filesystem label or a GPT partition name with ", ', $(, a newline or 0xFF in it (0xFF as
-    U+00FF and as the lone surrogate U+DCFF, the nearest a JSON dump holds)."""
+    """A filesystem label or a GPT partition name with ", ', $(, a backquote, a newline or 0xFF in
+    it (0xFF as U+00FF and as the lone surrogate U+DCFF, the nearest a JSON dump holds).  The
+    pieces that can end a quote or start a command carry the canary (plansh.CANARY): it runs
+    only if the label's text is run as a command.  Accepted (user, 2026-12-20): an exit 0 is
+    judged by check()."""
     name = "name"
-    PIECES = {"dquote": '"', "squote": "'", "cmdsub": "$(id)", "newline": "\n", "xff": "ÿ", "xff-raw": "\udcff"}
+    C = PSH.CANARY
+    PIECES = {"dquote": f'";{C};"', "squote": f"';{C};'", "cmdsub": f"$({C})", "backquote": f"`{C}`",
+              "newline": f"\n{C}\n", "xff": "ÿ", "xff-raw": "\udcff"}
     variants = tuple(PIECES)
 
     def draw(self, rng, b, d, case):
-        places = [("label", dev["name"]) for dev, c in b.dumpx.filesystems(d) if c.get("type") != "swap"]
+        places = [("label", dev["name"]) for dev, c in b.dumpx.filesystems(d) if c.get("type") in LABEL_TYPES]
         for dk in b.dumpx.disks(d):
             if (b.dumpx.table(dk) or {}).get("type") == "gpt":
                 places += [("partlabel", p["name"]) for p in dk.get("partitions") or []]
@@ -549,6 +592,80 @@ class Name(Break):
                 dev["partlabel"] = br["value"]
         return d
 
+    def check(self, b, br, drifted, plan_text, work, bash=None):
+        """(verdict, check, why) of an exit-0 plan of a name case: the plan run as sh reads it
+        with nothing real run (plansh.run).  FINDING label-exec:VARIANT when the canary ran (some
+        label text was run as a command); FINDING label-changed:VARIANT when the device's label
+        commands are there but none gives the value byte for byte; HARNESS when the run could
+        not be made or ran out of time; else PASS (also when no command names the device:
+        unseen, said in why)."""
+        v = br.get("variant") or "?"
+        r = PSH.run(plan_text, work, bash=bash)
+        if r["canary"]:
+            return "FINDING", f"label-exec:{v}", (f"the canary {PSH.CANARY} ran {r['canary']} time(s): label text "
+                                                  f"was run as a command ({canonical(br)[:200]})")
+        if r["error"]:
+            return "HARNESS", None, f"plan words: {r['error']}"
+        if r["timeout"]:
+            return "HARNESS", None, f"plan words: a round ran out of its {PSH.TIMEOUT_S} s"
+        seen, ok, got = self.found(b, br, drifted, r["calls"], r["stdin"])
+        if not seen:
+            return "PASS", None, f"label: no command of the plan names {br['dev']} (unseen)"
+        if ok:
+            return "PASS", None, f"label: given byte for byte ({len(r['calls'])} call(s) read)"
+        return "FINDING", f"label-changed:{v}", (f"{br['where']} of {br['dev']}: the dump's {br['value']!r}, the "
+                                                 f"plan's {', '.join(repr(g) for g in got[:4]) or 'none'}")
+
+    def found(self, b, br, drifted, calls, stdins):
+        """(seen, ok, [what the plan gives]) of BR's label among the recorded CALLS: seen when a
+        command sets the device's label (a filesystem's: a LABEL_SETTERS call naming its path; a
+        GPT name: its sfdisk script line, `sfdisk --part-label`, `sgdisk -c`), ok when one
+        gives exactly the value and none gives another."""
+        want = br["value"]
+        got, seen = [], False
+        if br["where"] == "label":
+            paths = set(target_paths(b, drifted, br["dev"]))
+            exact = False
+            for argv in calls:
+                if not paths & set(argv) or not any(os.path.basename(a) in LABEL_SETTERS for a in argv):
+                    continue
+                seen = True
+                if want in argv:
+                    exact = True
+                    continue
+                for k, a in enumerate(argv[:-1]):
+                    if a in ("-L", "-n", "--label"):
+                        got.append(argv[k + 1])
+            return seen, exact and not got, got + ([want] if exact else [])
+        dk = b.dumpx.disk_of_part(drifted, br["dev"])
+        if dk is None:
+            return False, False, []
+        t = "/dev/" + (b.tier0.rescue_names(drifted).get(dk["name"]) or dk["name"])
+        n = str(next((p["number"] for p in dk.get("partitions") or [] if p["name"] == br["dev"]), ""))
+        parts = (f"{t}{n}", f"{t}p{n}")
+        for argv, stdin in zip(calls, stdins):
+            base = os.path.basename(argv[0]) if argv else ""
+            if base == "sfdisk" and "--part-label" in argv and t in argv:
+                k = argv.index(t)
+                if argv[k + 1:k + 2] == [n] and len(argv) > k + 2:
+                    seen = True
+                    got.append(argv[k + 2])
+            elif base == "sfdisk" and t in argv and stdin:
+                for line in stdin.decode("utf-8", "surrogateescape").splitlines():
+                    head = line.split(":", 1)[0].strip()
+                    if head not in parts:
+                        continue
+                    seen = True
+                    m = re.search(r'\bname="([^"]*)"', line) or re.search(r"\bname=([^,\s]*)", line)
+                    if m:
+                        got.append(m.group(1))
+            elif base == "sgdisk":
+                for k, a in enumerate(argv[:-1]):
+                    if a in ("-c", "--change-name") and argv[k + 1].startswith(n + ":") and t in argv:
+                        seen = True
+                        got.append(argv[k + 1][len(n) + 1:])
+        return seen, bool(got) and all(g == want for g in got), got
+
 
 class DupUuid(Break):
     """Two filesystems with one UUID: the second takes the first's."""
@@ -568,6 +685,27 @@ class DupUuid(Break):
         if src and dst and isinstance(dst.get("content"), dict):
             dst["content"]["uuid"] = (src.get("content") or {}).get("uuid")
         return d
+
+    def check(self, b, br, drifted, plan_text):
+        """[(check, why)] of an exit-0 plan of a dupuuid case (accepted, user 2026-12-20): each of
+        the two filesystems, where the plan's mke2fs or mkfs.xfs for its device gives a UUID,
+        must get the dump's (the duplicated one): plan-uuid."""
+        out = []
+        devs = b.dumpx.devices(drifted)
+        cmds = b.tier0.format_cmds(plan_text)
+        for name in (br.get("from"), br.get("to")):
+            c = (devs.get(name) or {}).get("content") or {}
+            want = c.get("uuid")
+            if not want or c.get("type") not in EXT + ("xfs",):
+                continue
+            paths = set(target_paths(b, drifted, name))
+            for argv in cmds:
+                if argv[0] not in ("mke2fs", "mkfs.xfs") or not paths & set(argv):
+                    continue
+                got = b.tier0.uuid_of(argv)
+                if got and got != want:
+                    out.append(("plan-uuid", f"{name} {c.get('type')}: the dump's UUID {want}, load's {argv[0]} {got}"))
+        return out
 
 
 class LvBig(Break):
@@ -635,8 +773,10 @@ def judge(b, target, name, case, drifted, targets, res, codes=None):
     reasons = [ln[6:] for ln in (res.get("out") or "").splitlines() if ln.startswith("#   - ")]
     why = "; ".join(reasons)[:600] or (res.get("err") or "").strip()[-300:]
     if target == "layout.outside-rules":
+        br = (case.get("breaks") or [{}])[0]
+        if code == 0 and br.get("op") in ACCEPTED:
+            return judge_accepted(b, br, res, drifted, targets, case)
         if code == 0:
-            br = (case.get("breaks") or [{}])[0]
             v = br.get("variant")
             return "FINDING", f"accepted:{br.get('op')}" + (f":{v}" if v else ""), \
                 f"load planned a case outside the rules ({canonical(br)[:200]})"
@@ -663,21 +803,43 @@ def judge(b, target, name, case, drifted, targets, res, codes=None):
     return "PASS", None, "planned; " + "; ".join(res.get("checked") or [])
 
 
+def judge_accepted(b, br, res, drifted, targets, case):
+    """(verdict, check, why) of an exit-0 plan of an accepted break (ACCEPTED): a valid case's
+    checks (the invariants, og2's plan-text checks) and the dupuuid's own (plan-uuid).  A name's
+    own check needs a run (Name.check): judge_all makes it."""
+    if res.get("violations"):
+        v = res["violations"][0]
+        return "FINDING", "inv:" + norm_check(v), "; ".join(res["violations"])[:600]
+    pc = plan_checks(b, res.get("out") or "", drifted, targets, case)
+    if br.get("op") == "dupuuid":
+        pc += BREAKS["dupuuid"].check(b, br, drifted, res.get("out") or "")
+    if pc:
+        return "FINDING", pc[0][0], "; ".join(w for _, w in pc)[:600]
+    return "PASS", None, f"accepted {br.get('op')} (user, 2026-12-20): planned as the dump says"
+
+
 def judge_all(b, target, prepared, work, planner, runner=None):
     """{name: (verdict, check, why, res)} of PREPARED: one plan, then the refused ones again with
-    --json for their problem codes; an outside-rules nofit exit 0 confirmed by its plan."""
+    --json for their problem codes; an outside-rules nofit exit 0 confirmed by its plan; an
+    outside-rules name exit 0 run through Name.check (its label-exec or label-changed comes
+    before a valid case's checks)."""
     res = plan(b, prepared, os.path.join(work, "p"), planner, runner)
     out, refused = {}, []
-    for n, c, d, t in prepared:
+    for i, (n, c, d, t) in enumerate(prepared):
         v, chk, why = judge(b, target, n, c, d, t, res.get(n))
         if v == "REFUSED":
             refused.append((n, c, d, t))
-        if v == "FINDING" and target == "layout.outside-rules":
-            br = (c.get("breaks") or [{}])[0]
-            if br.get("op") == "nofit":
-                ok, w = BREAKS["nofit"].confirm(b, br, d, res[n].get("out") or "")
-                v, why = ("FINDING", why + "; " + w) if ok else ("PASS", w)
-                chk = chk if ok else None
+        br = (c.get("breaks") or [{}])[0] if target == "layout.outside-rules" else {}
+        if v == "FINDING" and br.get("op") == "nofit":
+            ok, w = BREAKS["nofit"].confirm(b, br, d, res[n].get("out") or "")
+            v, why = ("FINDING", why + "; " + w) if ok else ("PASS", w)
+            chk = chk if ok else None
+        if v in ("PASS", "FINDING") and br.get("op") == "name" and (res.get(n) or {}).get("code") == 0:
+            v2, chk2, why2 = BREAKS["name"].check(b, br, d, res[n].get("out") or "", os.path.join(work, f"sh{i}"))
+            if v2 == "FINDING" or (v2 == "HARNESS" and v == "PASS"):
+                v, chk, why = v2, chk2, why2
+            elif v == "PASS":
+                why = f"{why}; {why2}"
         out[n] = (v, chk, why, res.get(n))
     if refused:
         rj = plan(b, refused, os.path.join(work, "j"), planner, runner, extra=("--json",))

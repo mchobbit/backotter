@@ -45,7 +45,7 @@ class Classes(unittest.TestCase):
         self.assertNotIn(G, S.tier0_only())
         self.assertTrue(S.no_prep(G))
         self.assertEqual(S.platform(G), "haiku")
-        for g in ("debian13", "alpine324", "freebsd15", "redox", "sculpt2610", "nosuch"):
+        for g in ("debian13", "alpine324", "redox", "sculpt2610", "nosuch"):   # (the BSDs' and illumos' are no_prep() too)
             self.assertFalse(S.no_prep(g), g)
             self.assertEqual(S.platform(g), "linux", g)
 
@@ -176,7 +176,9 @@ class Blocks(unittest.TestCase):
     def test_the_hooks_it_calls_are_defined(self):
         with open(HOOK) as f:
             hook = f.read()
-        for fn in set(re.findall(rb"\b(bs2_[a-z_]+)\b", self.data)):
+        # (A hook ht1-bsd.sh calls only when `declare -F` finds it, bs2_targets, is optional.)
+        optional = set(re.findall(rb"declare -F (bs2_[a-z_]+)", self.data))
+        for fn in set(re.findall(rb"\b(bs2_[a-z_]+)\b", self.data)) - optional:
             self.assertRegex(hook, rf"(?m)^{fn.decode()}\(\) \{{", fn)
 
     def test_syntax(self):
@@ -358,7 +360,7 @@ class Hooks(unittest.TestCase):
         with open(f"{self.R}/bs2-snapshots.json", "w") as f:
             f.write(js)
         more = r'''
-VARIANT="" BS2_RUN=1 PLAT=haiku IMG=0 JSON_RUN="" HT_QUICK=1 HT_STARTED=t0 HOLT=/h RUSTIC=/r
+VARIANT="" BS2_RUN=1 PLAT=haiku IMG=0 JSON_RUN="" RESCUE="" RESCUE_UI="" RESCUE_FAILED="" HT_QUICK=1 HT_STARTED=t0 HOLT=/h RUSTIC=/r
 RHOLT=$RH/bko-holt RARCH=$RH/rustic-bko RREPO=$RH gimg=${imgs[0]} dst=($R/dst-0.qcow2) all_dst=(--disk $R/dst-0.qcow2)
 s_decoy=() RN=(scsi_0_0_0 scsi_2_0_0 scsi_3_0_0)
 backup_failed() { return 1; }; ht_qemus() { :; }; sleep() { :; }; geli_provs() { :; }; sr_vols() { :; }

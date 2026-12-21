@@ -11,15 +11,17 @@ What all of them have in common, and why:
 - tier0 "plan": the dry runs would need the source's own gpart, newfs,
   zpool or mkbfs in a booted source guest ("guest", not built); load's plan
   of the drifted layout and its invariants run on any Linux host;
-- tier1 None: their HoltTest1 driver is testvm/holttest1d/ht1-bsd.sh (and
-  Redox's ht1-offline.sh), neither of which takes BackShot2's case (the
+- tier1: their HoltTest1 driver is testvm/holttest1d/ht1-bsd.sh, whose
+  HT_VARIANT=bs2 case mode (testvm/backshot2/ht1-bsd-bs2-PLAT.sh: the
   drifted layout, the case's targets and options, content planted in the
-  source): the word runs their tier 0 and lists their tiers 1 and 2 as
-  SKIPPED (Haiku's tier1 is "ht1-bsd" since ht1-bsd.sh's case mode for it:
-  families/haiku.py);
-- no content drift: their content recipes (UFS/FFS, HAMMER2, BFS, RedoxFS,
-  ZFS) plant through the tier 1 driver, which isn't there yet (Haiku's is,
-  but no BFS recipe yet).
+  source) takes BackShot2's case since 2026-12-20: the BSDs (bs2-bsd.sh),
+  illumos and Haiku have tier1 "ht1-bsd"; Redox's is bs2-offline.sh's
+  ("offline", families/redox.py).  omnios58's two stay tier 0 only (not
+  HoltTest2 sources: sources.classify()), and the word lists their tiers 1
+  and 2 as SKIPPED;
+- no content drift but the BSDs' UFS/FFS (bs2lib/bsd.py, planted through
+  the case mode): the other recipes (HAMMER2, BFS, RedoxFS, ZFS) aren't
+  built.
 
 What the generic draws already refuse here, so no family says it again:
 resizing or aligning a partition whose filesystem or container the draws
@@ -29,11 +31,6 @@ logical partition.
 
 from .. import dumpx
 
-TIER1_BSD = ("ht1-bsd.sh, its HoltTest1 driver, takes no BackShot2 case of this OS (its HT_VARIANT=bs2 "
-             "case mode is Haiku's only: the drifted layout, the case's targets and options, content "
-             "planted through the rescuer)")
-TIER1_OFFLINE = ("bs2-offline.sh takes Sculpt OS only: Redox's backup (redoxfs on a raw copy), its "
-                 "serial-console boot check and a RedoxFS content recipe aren't built")
 PARTITION_OPS = ("gap_before", "align", "renumber", "resize", "swap_order")
 
 

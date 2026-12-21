@@ -6,6 +6,7 @@ Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]] [--zoo DIR]
                      [--toram [--repo-disk] | --low-memory] [--swap-disk]
                      [--backup-ram | --restore-otherdisk GUEST_DIR | --boot-env | --default-restore MIB]
+                     [--screen {splash,safe} [--esc | --emergency] [--test-args WORDS]]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -66,7 +67,7 @@ boot-test makes another path the default by writing it into that field in the
 stick's overlay, the image untouched (default_patches; an older image's
 "set default=N" gets the entry's number, as before).  Every Linux boot also has
 checks made here, printed beside the guest's: menu-top, menu-timeout,
-menu-restore, menu-lowmem and menu-paths (the image's /boot/grub/grub.cfg, read with
+menu-restore, menu-lowmem, menu-dry-run and menu-paths (the image's /boot/grub/grub.cfg, read with
 xorriso: the top items Restore this PC and Back up this PC, both run from RAM, and
 Other Options...; set timeout=-1 and no default on a release image, 3 and
 other>bko-rescue-serial on a --test one, whose top two also put the console on the
@@ -176,6 +177,39 @@ MemTotal of 3.0 GiB or more (4096: a 4 GiB PC) the copy must happen as before: t
 line, no low-RAM line, and linux/toram-checks.sh and linux/auto-toram-checks.sh (no mark,
 no cap, zram0 half of RAM), less TORAM_DROPS.  The stick stays in.
 
+--screen (Linux, USB, amd64; docs/design/plymouth.md, "Tests") boots an entry whose console
+is the screen: "splash" BackOtter menu, other>bko-rescue (with --toram its run from RAM twin,
+other>bko-rescue-toram: the toram checks and the stick pulled, as above), "safe" BackOtter menu
+(safe graphics), other>bko-rescue-nomodeset, the plain text boot.  The screen transport: the
+entry made the default in the stick's overlay (above), and the menu's $bko_test_args set there to
+systemd.wants=serial-getty@ttyS0.service (test_args_patches: over the comment line before
+make-img.sh's "export bko_test_args", under BIOS and UEFI alike), so that ttyS0 is a getty, the
+BackOtter console's as on a serial entry, but not a kernel console: the splash stays graphical,
+and the harness takes the console's menu to the shell there as always.  Meanwhile QMP screendumps
+(a socket in TMPDIR), one a second from QEMU's start to the console's menu on the serial line and
+one each quarter second through the power-off, each classified by the theme's colours (frame_kind)
+and listed in LOG's name less its suffix plus ".screens/frames.txt"; every frame whose kind
+changes, and every frame taken by name, is kept there as a PNG.  Host checks for "splash":
+grub-theme (a frame of GRUB's theme, one taken when GRUB's countdown shows on the serial line),
+splash-shown (a frame of the splash after GRUB's last and before the console), with --esc
+splash-esc (QMP send-key esc during the splash, after GRUB's last frame: the next frame shows
+the boot messages, under half the theme's background and some text on it; then Esc again, and the
+next frame the splash; the pair tried again, while the splash comes back, until the boot
+messages show) and splash-shutdown (the power-off typed before the verdicts: QEMU gone within 90 s,
+and a frame of the shutdown splash meanwhile); for "safe": safe-no-splash.  The guest's
+linux/screen-checks.sh, its lines for the boot (screen_tags: splash-boot, splash-quit,
+console-font; toram-progress with --toram; bios-simpledrm under BIOS; safe-plain, and under BIOS
+safe-vgacon), and none of checks.sh's serial-plain for "splash"; a frame "console" is taken
+before them, console-font's screen size (@SCREEN_PX@).  --test-args WORDS: more kernel
+words after the transport's, for the by-hand modes (boot-modes.sh), as long as they fit that
+comment line.  --emergency (with --screen splash; plymouth.md's uefi-splash-emergency, by hand)
+adds the word emergency there, and checks the boot by its screendumps alone, since
+emergency.target leaves the transport's serial getty out (PL10): grub-theme, splash-shown, and
+emergency-screen (EMERGENCY_STABLE frames in a row after the splash's last show systemd's prompt,
+a few lines of text at the top of a black tty1, by EMERGENCY_BY_S s), then QEMU is stopped.
+The serial boots instead get host check serial-stream (amd64): GRUB's countdown and the
+kernel's first line on the serial line, before the console, as the regexes above read them.
+
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
 manifest: testvm/test2/t2lib/img.py compares them with the last one).
@@ -203,10 +237,13 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -267,10 +304,25 @@ POWEROFF = {"linux": "poweroff", "illumos": "poweroff", "haiku": "shutdown -q"}
 # /etc/casper.conf says "ubuntu", but that copy isn't the one casper reads).
 LIVE_USER = "ubuntu-server"
 PROMPT = re.compile(rb"[$#] $")
-# Linux's console has [1-6] (item 5, the backup: stick-backup-boot.md; item 6, "Restore this
-# PC", always shown since boot-menu.md's OQ3; [1-5] on an older stick with no backup); the
-# others [1-4].
-MENU = re.compile(rb"Choose \[1-[456]\]: ")
+# The console's menu: Linux's has [1-6] (item 5, the backup: stick-backup-boot.md; item 6,
+# "Restore this PC", always shown since boot-menu.md's OQ3; [1-5] on an older stick with no
+# backup); the others [1-4].
+OLD_MENU = re.compile(rb"Choose \[1-[456]\]: ")
+# Since RT13 the console runs bko-rescue (docs/design/rescue-tui.md, D7), and its menu is a
+# command in bko-rescue's shell.  bko-rescue's first screen is told by its key line, which
+# only a first screen ends with L, C and P, and which a new dialog writes whole, as one run in
+# one attribute (a full frame): group 1 is the line up to its Shell key, back to the escape
+# before it ("Arrows" in it: a list has the focus, so s is a key there, not typed).  Plain
+# mode's first question offers s) shell.
+RESCUE_FIRST = rb"([^\x1b\r\n]*)\| s: shell \|(?:[^\x1b\r\n]*\|)? L: lines \| C: colour \| P: plain"
+PLAIN_FIRST = rb"Choose \[[^\]\r\n]*, s\]: "
+# Either.  Console.expect takes a MENU on bko-rescue's screen on to the console's menu
+# (Console.to_menu), so a caller sees the menu as before; img-boot.py and key-login-test.py
+# take MENU from here.
+MENU = re.compile(OLD_MENU.pattern + rb"|" + RESCUE_FIRST + rb"|" + PLAIN_FIRST)
+# What bko-rescue's shell runs to show the console's menu (the console exports BKO_MENU,
+# "console --menu"): exec, so that leaving the menu (Enter alone) goes back to bko-rescue.
+TO_MENU = "exec $BKO_MENU"
 LOGIN = re.compile(rb"login: ")
 # Linux, then the BSDs' panics (at a line's start, or after NetBSD's
 # timestamp: not NetBSD's "ddb.onpanic: 1 -> 0"), debugger and root-device
@@ -299,7 +351,7 @@ DONE_LINE = "echo BKO-$((6 * 7))-DONE"
 # out: these read the stick's own /cdrom, which run from RAM is a copy of only its
 # squashfs files and .disk/ (docs/design/rescue-ram.md).
 TORAM_ENTRY = b"bko-rescue-toram-serial"
-TORAM_DROPS = {"ro-boot-initrd", "casper-identity", "marker", "live-media"}
+TORAM_DROPS = {"ro-boot-initrd", "initrd-plymouth", "casper-identity", "marker", "live-media"}
 # --default-restore's boot starts a restore (bko.restore): the checks that a normal boot
 # starts none (no bko.restore, no /run/backotter/boot-backup, the mark of any run the boot
 # starts) are left out; auto-*-checks.sh's auto-cmdline and auto-boot-run check that one.
@@ -329,10 +381,82 @@ BOOT_ENV_ALIASES = {"advanced>bko-rescue": "other>bko-rescue",
                     "other>advanced>bko-rescue-toram": "other>bko-rescue-toram",
                     "other>advanced>bko-rescue-toram-serial": "other>bko-rescue-toram-serial"}
 AUTO_LOWMEM = {"bko-restore-ram": "bko.restore", "bko-backup-ram": "bko.stick-backup"}
+# The dry run's entry (docs/design/rescue-tui.md, "Dry run", D14; RT13): the console runs
+# bko-rescue --dry-run on DRY_RUN_ARG.
+DRY_RUN_PATH = "other>bko-rescue-dry-run"
+DRY_RUN_TITLE = "BackOtter rescue (dry run)"
+DRY_RUN_ARG = "bko.dry-run"
+# The status line of the console before RT13 (its old menu first, no bko-rescue): such an image
+# has no dry run's entry, and still works (D7), so menu-dry-run doesn't want one there.
+PRE_RT13_STATUS = b"BackOtter rescue stick (placeholder console) on "
 HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore-serial",
                  "other>bko-backup-serial") + HARMLESS
 # The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 3.0 GiB, in KiB.
 AUTO_EDGE_KIB = 3145728
+# --screen (docs/design/plymouth.md, "Tests"): the entries whose console is the screen, booted
+# with the screen transport: TRANSPORT_ARGS in $bko_test_args (test_args_patches), so that ttyS0
+# is a getty (the BackOtter console's, as on a serial entry) but not a kernel console, and the
+# splash stays graphical (/sys/class/tty/console/active stays tty0).  "splash" boots BackOtter
+# menu (with --toram its run from RAM twin), "safe" the safe graphics entry, the plain text boot.
+SCREEN_ENTRY = {"splash": "other>bko-rescue", "safe": "other>bko-rescue-nomodeset"}
+SCREEN_TORAM_ENTRY = "other>bko-rescue-toram"
+TRANSPORT_ARGS = "systemd.wants=serial-getty@ttyS0.service"
+# make-img.sh's head exports bko_test_args after a comment line: test_args_patches writes
+# 'set bko_test_args="WORDS"' over that comment, padded with spaces (GRUB ignores them), so the
+# menu keeps its length, as default_patches keeps the default field's.
+TEST_ARGS_EXPORT = b"export bko_test_args"
+# The splash's and GRUB theme's colours (plymouth.md, "The look"): the background #1F2937 and
+# the logo's accent #2563EB, which GRUB's theme draws at the top of the screen, the splash a
+# little above the middle (two-step's vertical .40).  A screendump is "grub" or "splash" when
+# SCREEN_BG_SHARE of it is the background (spec: "mostly #1F2937"); "grub" when LOGO_TOP_SHARE
+# of its top band (TOP_BAND of its height) is the accent.  Else "black" (nothing drawn), "text"
+# (text on black: the console viewer, a text console) or "other" (bko-rescue's blue, a VT).
+THEME_RGB = (0x1F, 0x29, 0x37)
+LOGO_RGB = (0x25, 0x63, 0xEB)
+SCREEN_BG_SHARE = 0.80
+LOGO_TOP_SHARE = 0.005
+TOP_BAND = 0.22
+# A screendump every SCREEN_STEP s while the system comes up, every SHUTDOWN_STEP s while it
+# powers off (plymouth's shutdown splash is up for a few seconds), and QEMU given SHUTDOWN_WAIT_S
+# to end.  --esc: ESC_AFTER_S s into the splash QMP's send-key esc, then a screendump
+# ESC_SETTLE_S s later, then esc again (two-step's second Esc goes back to the splash), and a
+# screendump after it.  The viewer shows boot messages only once there are some: early in the
+# initrd (quiet) it is black but for the splash's subtitle (PL10, F5), so a frame after Esc shows
+# them when VIEWER_TEXT_SHARE of it is neither black nor the background; until one does, the pair
+# is tried again ESC_RETRY_S after the splash is back, while ESC_TRY_S has not passed since the
+# first Esc and the splash comes back each time.  pause() waits up to ESC_WAIT_S for a try.
+SCREEN_STEP = 1.0
+SHUTDOWN_STEP = 0.25
+SHUTDOWN_WAIT_S = 90
+ESC_AFTER_S = 2.0
+ESC_SETTLE_S = 1.5
+ESC_RETRY_S = 1.0
+ESC_TRY_S = 20.0
+ESC_WAIT_S = 10.0
+VIEWER_TEXT_SHARE = 0.01
+# --emergency (plymouth.md's uefi-splash-emergency, by hand): EMERGENCY_WORD after the transport's,
+# and a pass by screendumps alone, since emergency.target's transaction leaves out the transport's
+# serial getty (PL10).  systemd's emergency prompt is a few lines at the top of tty1, on black
+# (PL10's PNG 29: 0.13% of the screen lit, nothing below 10% of its height): a frame shows it
+# when under EMERGENCY_BG_SHARE of it is the theme's background, at least EMERGENCY_MIN_LIT of it
+# is neither black nor background, and nothing lit lies below EMERGENCY_TOP of its height (the
+# empty viewer's subtitle lies at .82, a console's text fills the screen).  EMERGENCY_STABLE such
+# frames in a row, after the splash's last, by EMERGENCY_BY_S s after QEMU's start.
+EMERGENCY_WORD = "emergency"
+# --test-args words that boot emergency.target: --emergency's, refused there.
+EMERGENCY_TEST_WORDS = {EMERGENCY_WORD, "systemd.unit=emergency.target"}
+EMERGENCY_BG_SHARE = 0.05
+EMERGENCY_MIN_LIT = 0.0005
+EMERGENCY_TOP = 0.25
+EMERGENCY_STABLE = 3
+EMERGENCY_BY_S = 60.0
+# A pattern that matches nothing: Console.expect with it reads the serial line for a while.
+NEVER = re.compile(rb"(?!)")
+# The tags of linux/screen-checks.sh's lines: each typed (without its tag) only on such a boot
+# (screen_tags): [splash], [splash-toram] (with --toram), [splash-bios], [safe], [safe-bios].
+SCREEN_TAG = re.compile(r"\[(splash|splash-toram|splash-bios|safe|safe-bios)\] ")
+# checks.sh's checks a screen boot leaves out: serial-plain is for the boots with no splash.
+SCREEN_DROPS = {"splash": {"serial-plain"}, "safe": set()}
 # make-img.sh's default line: a fixed-width field, the value padded with spaces after its
 # closing quote (GRUB ignores them); an older image's numbered default.
 DEFAULT_FIELD = re.compile(rb'^set default="([^"$]*)"( *)$', re.M)
@@ -434,6 +558,7 @@ class Console:
         self.rate = rate
         self.nudge = nudge    # NUDGE's: sent after QUIET_S s of silence
         self.notes: list[str] = []
+        self.rescue_screens = 0   # bko-rescue's first screens taken on to the menu (to_menu)
 
     def expect(self, *patterns: re.Pattern[bytes], timeout: float, nudge: str | None = None) -> int:
         """Wait until one of the patterns matches; return its index.  On a console with a
@@ -467,6 +592,8 @@ class Console:
                             self.notes.append(f"stall woken: {what}, and it answered within {WOKEN_S:g} s")
                         else:
                             self.notes.append(f"slow, no stall: {what}; nothing held back came at once")
+                    if pat is MENU and not OLD_MENU.fullmatch(m[0]):
+                        self.to_menu(m)
                     return i
             now = time.monotonic()
             if window is not None and now > window_end:
@@ -503,6 +630,20 @@ class Console:
                 answered = True
                 if window is not None and last <= window_end:
                     window += chunk
+
+    def to_menu(self, m: re.Match[bytes]) -> None:
+        """MENU matched bko-rescue's first screen, M: its shell, then there TO_MENU, so that the
+        console's menu is up, as on an image before RT13.  Full screen: s, after a Tab when no
+        list has the focus (a text field's, such as Type a location's, would take the s as
+        typed: Tab moves it to a button); plain mode: s and Enter."""
+        self.rescue_screens += 1
+        if m[1] is not None:
+            self.send("s" if b"Arrows" in m[1] else "\ts")
+        else:
+            self.send("s\n")
+        self.expect(PROMPT, timeout=60, nudge="\r")
+        self.send(TO_MENU + "\n")
+        self.expect(OLD_MENU, timeout=60, nudge="")
 
     def send(self, text: str) -> None:
         assert self.proc.stdin is not None
@@ -644,11 +785,36 @@ def usb_sticks(img: str, other: str | None, tmp: str, arch: str = "amd64", uefi:
         cmd += ["-device", "virtio-scsi-pci,id=oscsi,addr=0x3",
                 "-device", f"scsi-hd,bus=oscsi.0,drive=other,serial=BKOOTHER,bootindex={its}"]
     stick = overlay('stick', img)
-    for off, data in patches:
+    for off, data in sector_runs(img, patches):
         write_overlay(stick, img, off, data, tmp)
     return cmd + ["-drive", f"if=none,id=stick,format=qcow2,file={stick}",
                   "-device", f"usb-storage,bus=usb.0,drive=stick,bootindex={mine}"
                   + (",serial=BKOBOOT" if other is not None else "") + (",id=stickdev" if patches else "")]
+
+
+def sector_runs(backing: str, patches) -> list[tuple[int, bytes]]:
+    """PATCHES ((OFFSET, BYTES)) as whole 512-byte sectors of BACKING, with every patch in it:
+    the patches of one menu copy (the default's field, --screen's bko_test_args line) share
+    a sector, and write_overlay, writing one, would put the backing's bytes back over the
+    other.  In offset order, runs of touching sectors joined."""
+    sectors: dict[int, bytearray] = {}
+    if not patches:
+        return []
+    with open(backing, "rb") as f:
+        for off, data in patches:
+            for first in range(off // 512 * 512, off + len(data), 512):
+                if first not in sectors:
+                    f.seek(first)
+                    sectors[first] = bytearray(f.read(512).ljust(512, b"\0"))
+            for i, b in enumerate(data):
+                sectors[(off + i) // 512 * 512][(off + i) % 512] = b
+    runs: list[tuple[int, bytes]] = []
+    for first in sorted(sectors):
+        if runs and runs[-1][0] + len(runs[-1][1]) == first:
+            runs[-1] = (runs[-1][0], runs[-1][1] + bytes(sectors[first]))
+        else:
+            runs.append((first, bytes(sectors[first])))
+    return runs
 
 
 def write_overlay(qcow: str, backing: str, off: int, data: bytes, tmp: str) -> None:
@@ -749,6 +915,12 @@ def default_patches(img: str, tmp: str, path: str, text: bytes | None = None) ->
         if len(new) != len(old[1]):
             raise RuntimeError(f"{img}: default {old[1].decode()} and {last.decode()}'s {new.decode()} differ in length")
         at = old.start(1)
+    return menu_copies(img, text, at, new)
+
+
+def menu_copies(img: str, text: bytes, at: int, new: bytes) -> list[tuple[int, bytes]]:
+    """(offset, NEW) for byte AT of the menu TEXT in each copy of its bytes in IMG: a copy is
+    found by the menu's text up to the end of AT's line (at least its first 512 bytes)."""
     end = text.find(b"\n", at)
     head = text[:max(min(len(text), 512), len(text) if end < 0 else end)]
     found = []
@@ -760,6 +932,29 @@ def default_patches(img: str, tmp: str, path: str, text: bytes | None = None) ->
     if not found:
         raise RuntimeError(f"{img}: can't find its menu's bytes")
     return found
+
+
+def test_args_patches(img: str, tmp: str, words: str, text: bytes | None = None) -> list[tuple[int, bytes]]:
+    """The bytes that set $bko_test_args to WORDS in IMG's menu (TEXT, else menu_cfg's): make-img.sh
+    exports it in the menu's head, empty, after a comment line (docs/design/plymouth.md, "Kernel line
+    per entry"), and that comment line becomes 'set bko_test_args="WORDS"', padded with spaces to
+    its length, in each copy of the menu's bytes.  An image whose menu has no such export (before
+    the plymouth branch) or whose comment is too short for WORDS: RuntimeError."""
+    if text is None:
+        text = menu_cfg(img, tmp)
+    if '"' in words or "$" in words or "\n" in words:
+        raise ValueError(f"bko_test_args: no quote, $ or new line in {words!r}")
+    m = re.search(rb"^([^\n]*)\n" + re.escape(TEST_ARGS_EXPORT) + rb"[ \t]*$", text, re.M)
+    if not m:
+        raise RuntimeError(f"{img}: its menu exports no bko_test_args (an image from before the screen tests)")
+    comment = m[1]
+    if not comment.lstrip().startswith(b"#"):
+        raise RuntimeError(f"{img}: the line before its 'export bko_test_args' is no comment: {comment!r}")
+    new = f'set bko_test_args="{words}"'.encode()
+    if len(new) > len(comment):
+        raise RuntimeError(f"{img}: the comment before its 'export bko_test_args' ({len(comment)} bytes) is too "
+                           f"short for {new.decode()!r}")
+    return menu_copies(img, text, m.start(1), new.ljust(len(comment)))
 
 
 def toram_patches(img: str, tmp: str) -> list[tuple[int, bytes]]:
@@ -782,8 +977,9 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
     menu-timeout (-1 and no default on a release image; 3 and TEST_DEFAULT on a --test one, its
     field wide enough for any of HARNESS_PATHS), menu-restore (the restore entries bko.restore,
     never inside a restorable.json test), menu-lowmem (AUTO_LOWMEM's entries toram,
-    bko.lowmem=auto and their own word; no other entry bko.lowmem=auto, and none bko.lowmem)
-    and menu-paths (every one of HARNESS_PATHS there)."""
+    bko.lowmem=auto and their own word; no other entry bko.lowmem=auto, and none bko.lowmem),
+    menu-dry-run (DRY_RUN_PATH, titled DRY_RUN_TITLE, the one entry with DRY_RUN_ARG:
+    docs/design/rescue-tui.md, D14) and menu-paths (every one of HARNESS_PATHS there)."""
     t = text.decode(errors="replace")
     items = menu_items(t)
     by = {i["path"]: i for i in items}
@@ -834,10 +1030,25 @@ def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
                    else "toram bko.lowmem=auto")
                 + (f"; bko.lowmem=auto on others too: {', '.join(others)}" if others else "; on no other entry")
                 + (f"; bko.lowmem on {', '.join(forced)}" if forced else "; bko.lowmem on none")))
+    dry = [i["path"] for i in items if DRY_RUN_ARG in (i["linux"] or [])]
+    out.append(("menu-dry-run", dry == [DRY_RUN_PATH] and by[DRY_RUN_PATH]["title"] == DRY_RUN_TITLE,
+                f"{DRY_RUN_ARG} on: {', '.join(dry) or 'none'}"
+                + (f"; {DRY_RUN_PATH}: {by[DRY_RUN_PATH]['title']!r}" if DRY_RUN_PATH in by else f"; no {DRY_RUN_PATH}")))
     missing = [p for p in HARNESS_PATHS if p not in by]
     out.append(("menu-paths", not missing, "missing: " + ", ".join(missing) if missing
                 else f"all {len(HARNESS_PATHS)} the harness boots"))
     return out
+
+
+def dry_run_gate(checks: list[tuple[str, bool, str]], log: bytes) -> list[tuple[str, bool, str]]:
+    """CHECKS with menu-dry-run passed, saying why, when LOG (the serial line's) shows the
+    console from before RT13: its status line, and neither bko-rescue's first screen nor plain
+    mode's first question.  An image built before RT13 has no dry run's entry (D7: older images
+    still work); an image since has one, and its console shows bko-rescue first."""
+    if PRE_RT13_STATUS not in log or re.search(RESCUE_FIRST, log) or re.search(PLAIN_FIRST, log):
+        return checks
+    return [(n, True, d + "; not wanted: the console is from before RT13 (its old menu, no bko-rescue)")
+            if n == "menu-dry-run" and not ok else (n, ok, d) for n, ok, d in checks]
 
 
 def grub_text(log: bytes) -> bytes:
@@ -854,6 +1065,42 @@ def grub_serial_check(log: bytes) -> tuple[str, bool, str]:
     return ("grub-serial", not missing,
             "GRUB's menu on the serial line before the kernel" if not missing
             else "not on the serial line before the kernel: " + ", ".join(missing))
+
+
+def serial_stream_check(log: bytes) -> tuple[str, bool, str]:
+    """serial-stream (docs/design/plymouth.md, "Tests": the serial entries stay plain): GRUB's
+    countdown (COUNTDOWN) and then the kernel's first line (KERNEL_START) on the serial line, before
+    the console's menu or a login (MENU, LOGIN): the stream the harness's regexes read, as before
+    the splash."""
+    k = KERNEL_START.search(log)
+    m = MENU.search(log) or LOGIN.search(log)
+    n = grub_countdown(log)
+    ok = n is not None and k is not None and (m is None or k.start() < m.start())
+    return ("serial-stream", ok,
+            f"GRUB's countdown from {n if n is not None else '(none seen)'} s; the kernel's first line "
+            + ("not seen" if k is None else repr(k[0].decode(errors="replace")))
+            + ("" if m is None or k is None or k.start() < m.start() else ", after the console"))
+
+
+def splash_shutdown(con: "Console", proc: subprocess.Popen, screens: "Screens", platform: str) -> tuple[str, bool, str]:
+    """splash-shutdown (docs/design/plymouth.md, "Shutdown and reboot"): the power-off typed, a
+    screendump every SHUTDOWN_STEP s; QEMU must be gone within SHUTDOWN_WAIT_S s, and a frame taken
+    meanwhile be the splash (plymouth's shutdown splash)."""
+    screens.resume(SHUTDOWN_STEP)
+    off = screens.now()
+    con.send(POWEROFF.get(platform, "shutdown -p now") + "\n")
+    try:
+        proc.wait(timeout=SHUTDOWN_WAIT_S)
+        gone: float | None = screens.now() - off
+    except subprocess.TimeoutExpired:
+        gone = None
+    screens.stop()
+    s = screens.kinds("splash", after=off)
+    return ("splash-shutdown", gone is not None and bool(s),
+            (f"QEMU gone {gone:.1f} s after the power-off" if gone is not None
+             else f"QEMU still up {SHUTDOWN_WAIT_S} s after the power-off")
+            + (f"; the shutdown splash at {s[0]['t']:.1f} s, {len(s)} frame(s) ({s[0]['png'] or 'no png'})" if s
+               else f"; no frame of the splash after the power-off at {off:.1f} s"))
 
 
 def grub_countdown(log: bytes) -> int | None:
@@ -1117,8 +1364,18 @@ def repo_setup(img: str, tmp: str) -> tuple[list[tuple[int, bytes]], str, str]:
     return patches, disk, hashlib.sha256(blob).hexdigest()
 
 
+# QEMU's QMP socket takes one client at a time: --screen's screendumps (a thread) and the
+# boot's own commands take turns.
+QMP_LOCK = threading.Lock()
+
+
 def qmp(sock: str, command: str, arguments: dict | None = None, timeout: float = 30) -> dict:
     """One QMP command on QEMU's socket SOCK, a connection of its own; its return."""
+    with QMP_LOCK:
+        return _qmp(sock, command, arguments, timeout)
+
+
+def _qmp(sock: str, command: str, arguments: dict | None, timeout: float) -> dict:
     import socket
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
@@ -1154,6 +1411,333 @@ def replug_stick(sock: str, tmp: str) -> str:
                                    "file": {"driver": "file", "filename": os.path.join(tmp, "stick.qcow2")}})
     qmp(sock, "device_add", {"driver": "usb-storage", "id": "stickdev2", "bus": "usb.0", "drive": drive})
     return drive
+
+
+def read_ppm(path: str) -> tuple[int, int, bytes]:
+    """A binary PPM (P6, 8 bits), as QEMU's screendump writes one: width, height, RGB bytes."""
+    with open(path, "rb") as f:
+        data = f.read()
+    m = re.match(rb"P6\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+(\d+)\s", data)
+    if not m or m[3] != b"255":
+        raise ValueError(f"{path}: not an 8-bit P6 PPM")
+    w, h = int(m[1]), int(m[2])
+    px = data[m.end():m.end() + w * h * 3]
+    if len(px) != w * h * 3:
+        raise ValueError(f"{path}: {len(px)} bytes of pixels, not {w}x{h}x3")
+    return w, h, px
+
+
+def write_png(path: str, w: int, h: int, px: bytes) -> None:
+    """RGB bytes PX (W x H) as a PNG (8-bit RGB, no filter), with zlib alone."""
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    rows = b"".join(b"\0" + px[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    with open(path + ".part", "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+    os.replace(path + ".part", path)
+
+
+def frame_kind(w: int, h: int, px: bytes) -> dict:
+    """What a screendump shows (THEME_RGB and LOGO_RGB's comment): {"kind", "bg" (the share of
+    THEME_RGB), "black", "logo_top" (the share of LOGO_RGB in the top band), "lit" (the share
+    neither THEME_RGB nor black), "lit_end" (the lowest lit point's row as a share of the height,
+    0.0 when none is lit)}, from a grid of about 200 points on the short side."""
+    step = max(1, min(w, h) // 200)
+    top_end = int(h * TOP_BAND)
+    n = bg = black = top = logo = 0
+    lit_y = -1
+    tr, tg, tb = THEME_RGB
+    lr, lg, lb = LOGO_RGB
+    for y in range(0, h, step):
+        row = px[y * w * 3:(y + 1) * w * 3]
+        in_top = y < top_end
+        for x in range(0, w * 3, step * 3):
+            r, g, b = row[x], row[x + 1], row[x + 2]
+            n += 1
+            if abs(r - tr) <= 4 and abs(g - tg) <= 4 and abs(b - tb) <= 4:
+                bg += 1
+            elif r <= 16 and g <= 16 and b <= 16:
+                black += 1
+            else:
+                lit_y = y
+            if in_top:
+                top += 1
+                if abs(r - lr) <= 24 and abs(g - lg) <= 24 and abs(b - lb) <= 24:
+                    logo += 1
+    share = lambda k, of: k / of if of else 0.0
+    out = {"bg": share(bg, n), "black": share(black, n), "logo_top": share(logo, top),
+           "lit": share(n - bg - black, n), "lit_end": share(lit_y + 1, h) if lit_y >= 0 else 0.0}
+    if out["bg"] >= SCREEN_BG_SHARE:
+        out["kind"] = "grub" if out["logo_top"] >= LOGO_TOP_SHARE else "splash"
+    elif out["black"] >= 0.9:
+        out["kind"] = "black"
+    elif out["black"] >= 0.4:
+        out["kind"] = "text"
+    else:
+        out["kind"] = "other"
+    return out
+
+
+def viewer_text(f: dict) -> bool:
+    """Frame F (frame_kind's) shows text: under half THEME_RGB, and VIEWER_TEXT_SHARE of it neither
+    black nor THEME_RGB (the console viewer with the boot messages, not one that is empty)."""
+    return f["bg"] < 0.5 and 1.0 - f["bg"] - f.get("black", 1.0) >= VIEWER_TEXT_SHARE
+
+
+class Screens:
+    """--screen's screendumps (docs/design/plymouth.md, "Tests"): QMP screendump into a PPM in
+    TMP every SCREEN_STEP s from a thread, each classified (frame_kind) and listed in OUT/frames.txt
+    (seconds since QEMU started at START); a frame whose kind differs from the one before, and every
+    frame taken by name (shoot's TAG), is kept as OUT/NNN-SECONDSs-KIND[-TAG].png for the user to
+    look at.  ESC: once the splash has been up ESC_AFTER_S s, QMP send-key esc, a frame named "esc"
+    ESC_SETTLE_S s later, then esc again and a frame "esc-back"; tried again until a frame "esc"
+    shows the boot messages (ESC_TRY_S's comment), and the last pair kept (self.esc_frames, with
+    self.esc_tries)."""
+
+    def __init__(self, sock: str, tmp: str, out: str, start: float, esc: bool = False) -> None:
+        self.sock, self.ppm, self.out, self.start = sock, os.path.join(tmp, "screen.ppm"), out, start
+        self.want_esc = esc
+        self.esc_frames: dict[str, dict] = {}
+        self.esc_error = ""
+        self.esc_tries = 0
+        self.esc_idle = threading.Event()
+        self.esc_idle.set()
+        self.frames: list[dict] = []
+        self.errors = 0        # failed screendumps once QMP has answered one (not_up: those before)
+        self.not_up = 0
+        self.qmp_up = False
+        self.step = SCREEN_STEP
+        self.shot_lock = threading.Lock()
+        self.paused = threading.Event()
+        self.stopped = threading.Event()
+        os.makedirs(out, exist_ok=True)
+        for f in os.listdir(out):
+            if f.endswith(".png") or f == "frames.txt":
+                os.remove(os.path.join(out, f))
+        self.thread = threading.Thread(target=self._loop, name="screens", daemon=True)
+        self.thread.start()
+
+    def now(self) -> float:
+        return time.monotonic() - self.start
+
+    def _loop(self) -> None:
+        while not self.stopped.is_set():
+            if not self.paused.is_set():
+                f = self.shoot()
+                if f and self.want_esc and not self.esc_tries and f["kind"] == "splash":
+                    first = self.splash_since()
+                    if first is not None and f["t"] - first >= ESC_AFTER_S:
+                        self._esc()
+            self.stopped.wait(self.step)
+
+    def _esc(self) -> None:
+        """Esc and Esc again, each with a frame after it, until the first's frame shows the boot
+        messages (viewer_text), or the splash doesn't come back, or ESC_TRY_S is up; the last pair
+        in self.esc_frames once done."""
+        key = {"keys": [{"type": "qcode", "data": "esc"}]}
+        self.esc_idle.clear()
+        pair: dict[str, dict] = {}
+        try:
+            first = self.now()
+            while not self.stopped.is_set():
+                self.esc_tries += 1
+                pair = {}
+                for name in ("esc", "esc-back"):
+                    t = self.now()
+                    qmp(self.sock, "send-key", key)
+                    if self.stopped.wait(ESC_SETTLE_S):
+                        raise RuntimeError("stopped meanwhile")
+                    f = self.shoot(name)
+                    if f is None:
+                        raise RuntimeError("no screendump after it")
+                    pair[name] = dict(f, sent=t)
+                if (viewer_text(pair["esc"]) or pair["esc-back"]["kind"] != "splash"
+                        or self.now() - first + ESC_RETRY_S >= ESC_TRY_S):
+                    break
+                if self.stopped.wait(ESC_RETRY_S):
+                    break
+        except (OSError, RuntimeError, ValueError, EOFError) as e:
+            self.esc_error = f"send-key esc (try {self.esc_tries}): {e}"
+        finally:
+            self.esc_frames = pair
+            self.esc_idle.set()
+
+    def shoot(self, tag: str | None = None) -> dict | None:
+        """One screendump, classified and listed (a PNG kept as the class says); None when QEMU
+        gave none (not up yet, or gone)."""
+        with self.shot_lock:
+            t = self.now()
+            try:
+                qmp(self.sock, "screendump", {"filename": self.ppm}, timeout=10)
+                self.qmp_up = True
+                w, h, px = read_ppm(self.ppm)
+            except (OSError, RuntimeError, ValueError, EOFError):
+                # the first shot is taken as QEMU starts, before its QMP socket is up: not an error
+                if self.qmp_up:
+                    self.errors += 1
+                else:
+                    self.not_up += 1
+                return None
+            f = dict(frame_kind(w, h, px), t=t, size=f"{w}x{h}", tag=tag or "", png="")
+            if tag or not self.frames or self.frames[-1]["kind"] != f["kind"]:
+                f["png"] = f"{len(self.frames):03d}-{t:06.2f}s-{f['kind']}{'-' + tag if tag else ''}.png"
+                try:
+                    write_png(os.path.join(self.out, f["png"]), w, h, px)
+                except OSError:
+                    f["png"] = ""
+            self.frames.append(f)
+            with open(os.path.join(self.out, "frames.txt"), "a", encoding="utf-8") as lst:
+                lst.write(f"{t:8.2f} {f['size']:>9} {f['kind']:6} bg={f['bg']:.3f} black={f['black']:.3f} "
+                          f"logo_top={f['logo_top']:.3f} lit={f['lit']:.4f} lit_end={f['lit_end']:.3f} "
+                          f"{f['tag'] or '-'} {f['png'] or '-'}\n")
+            return f
+
+    def pause(self) -> None:
+        """No more screendumps from the thread; an Esc's try under way is given ESC_WAIT_S to end."""
+        self.paused.set()
+        self.esc_idle.wait(ESC_WAIT_S)
+
+    def resume(self, step: float) -> None:
+        self.step = step
+        self.paused.clear()
+
+    def stop(self) -> None:
+        self.stopped.set()
+        self.thread.join(timeout=30)
+
+    def kinds(self, kind: str, after: float = -1.0, before: float = float("inf")) -> list[dict]:
+        """The frames of KIND taken after AFTER and before BEFORE (seconds since QEMU started)."""
+        return [f for f in self.frames if f["kind"] == kind and after < f["t"] < before]
+
+    def last_grub(self, before: float = float("inf")) -> float:
+        """When the last frame of GRUB's theme before BEFORE was taken, -1.0 when none was: a
+        "splash" frame counts only after it (a frame of GRUB's whose logo the top band misses
+        classes "splash" too)."""
+        g = self.kinds("grub", before=before)
+        return g[-1]["t"] if g else -1.0
+
+    def splash_since(self) -> float | None:
+        """When the splash came up after GRUB's last frame so far (its first "splash" frame
+        since), None when it hasn't."""
+        s = self.kinds("splash", after=self.last_grub())
+        return s[0]["t"] if s else None
+
+
+def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | None,
+                  esc: bool, end: str = "the console's menu on the serial line") -> list[tuple[str, bool, str]]:
+    """The host's checks of a --screen boot, from its screendumps, up to the console's menu on the
+    serial line (MENU_T s after QEMU started, what END names; GRUB_T: GRUB's countdown on it, or
+    None).  "splash":
+    grub-theme (a frame of GRUB's theme), splash-shown (a frame of the splash after GRUB's last
+    and before the console), with ESC splash-esc (the frame after Esc shows the boot messages,
+    viewer_text, the one after the second Esc the splash again).  "safe": safe-no-splash (no frame
+    of the splash after GRUB's last and before the console)."""
+    g = screens.kinds("grub", before=menu_t)
+    s = screens.kinds("splash", after=screens.last_grub(menu_t), before=menu_t)
+    at = f"; {end} at {menu_t:.1f} s ({len(screens.frames)} screendumps)"
+    if screen == "safe":
+        return [("safe-no-splash", not s, ("no frame of the splash" if not s else
+                                           f"the splash at {s[0]['t']:.1f} s ({s[0]['png'] or 'no png'})") + at)]
+    named = [f for f in g if f["tag"] == "grub"]
+    out = [("grub-theme", bool(g),
+            (f"GRUB's theme at {g[0]['t']:.1f} s ({(named or g)[0]['png'] or 'no png'}, its background "
+             f"{(named or g)[0]['bg']:.0%})" if g else "no frame of GRUB's theme")
+            + (f"; GRUB's countdown on the serial line at {grub_t:.1f} s" if grub_t is not None
+               else "; no countdown on the serial line")),
+           ("splash-shown", bool(s),
+            (f"the splash from {s[0]['t']:.1f} to {s[-1]['t']:.1f} s ({s[0]['png'] or 'no png'})" if s
+             else "no frame of the splash") + at)]
+    if esc:
+        e, b = screens.esc_frames.get("esc"), screens.esc_frames.get("esc-back")
+        if e is None:
+            out.append(("splash-esc", False, screens.esc_error or "no Esc sent: the splash wasn't up long enough"))
+        else:
+            text = viewer_text(e)
+            lit = 1.0 - e["bg"] - e.get("black", 1.0)
+            out.append(("splash-esc", text and b is not None and b["kind"] == "splash",
+                        f"Esc at {e['sent']:.1f} s (try {screens.esc_tries}): then {e['kind']}, background "
+                        f"{e['bg']:.0%}, {lit:.1%} text ({'the boot messages' if text else 'no boot messages'}"
+                        f", {e['png']})"
+                        + (f"; a second Esc: {b['kind']}, background {b['bg']:.0%} ({b['png']})" if b
+                           else "; no frame after a second Esc")
+                        + (f"; {screens.esc_error}" if screens.esc_error else "")))
+    return out
+
+
+def emergency_screen(f: dict) -> bool:
+    """Frame F (frame_kind's) shows systemd's emergency prompt (EMERGENCY_WORD's comment): text at
+    the top of a black screen, not the theme's background."""
+    return (f["bg"] < EMERGENCY_BG_SHARE and f.get("lit", 0.0) >= EMERGENCY_MIN_LIT
+            and f.get("lit_end", 1.0) <= EMERGENCY_TOP)
+
+
+def emergency_run(frames: list[dict]) -> list[dict]:
+    """The frames at the end of FRAMES that show the emergency prompt (emergency_screen), all after
+    the last frame of the splash, in order; none when no frame is the splash (OVMF's lines at the
+    top of a black screen, before GRUB, are no emergency prompt)."""
+    last = max((i for i, f in enumerate(frames) if f["kind"] == "splash"), default=None)
+    if last is None:
+        return []
+    run: list[dict] = []
+    for f in reversed(frames[last + 1:]):
+        if not emergency_screen(f):
+            break
+        run.append(f)
+    return run[::-1]
+
+
+def emergency_wait(con: "Console", screens: "Screens") -> float | None:
+    """--emergency's boot up to its verdict: GRUB's countdown on the serial line (a frame "grub"
+    then, as on the other screen boots), then screendumps until EMERGENCY_STABLE frames in a row
+    show the emergency prompt (emergency_run) or EMERGENCY_BY_S s have passed since QEMU's start,
+    the serial line read meanwhile (no login comes on it: emergency.target leaves the transport's
+    getty out); then a frame "emergency".  GRUB's countdown's time, None when it never showed."""
+    grub_t = None
+    try:
+        con.expect(countdown_tick(), timeout=max(1.0, EMERGENCY_BY_S - screens.now()), nudge="")
+        grub_t = screens.now()
+        screens.shoot("grub")
+    except TimeoutError:
+        pass
+    while screens.now() < EMERGENCY_BY_S and len(emergency_run(screens.frames)) < EMERGENCY_STABLE:
+        try:
+            con.expect(NEVER, timeout=max(0.05, min(SCREEN_STEP, EMERGENCY_BY_S - screens.now())), nudge="")
+        except TimeoutError:
+            pass
+    screens.pause()
+    screens.shoot("emergency")
+    return grub_t
+
+
+def emergency_checks(screens: "Screens", grub_t: float | None) -> list[tuple[str, bool, str]]:
+    """--emergency's host checks, from its screendumps alone (plymouth.md's uefi-splash-emergency):
+    grub-theme and splash-shown as screen_checks has them, up to the frame "emergency", and
+    emergency-screen: the last EMERGENCY_STABLE frames or more show the emergency prompt
+    (emergency_run), the first of them by EMERGENCY_BY_S s, and the splash before them, gone."""
+    end_t = screens.frames[-1]["t"] if screens.frames else screens.now()
+    out = screen_checks(screens, "splash", end_t + 0.001, grub_t, False, end="the end of the emergency pass")
+    run = emergency_run(screens.frames)
+    s = screens.kinds("splash", after=screens.last_grub())
+    gone = f"the splash's last frame at {s[-1]['t']:.1f} s" if s else "no frame of the splash"
+    ok = len(run) >= EMERGENCY_STABLE and run[0]["t"] <= EMERGENCY_BY_S and bool(s)
+    if run:
+        detail = (f"the emergency prompt from {run[0]['t']:.1f} s ({run[0]['png'] or 'no png'}) to "
+                  f"{run[-1]['t']:.1f} s ({run[-1]['png'] or 'no png'}), {len(run)} frames, "
+                  f"{run[-1]['lit']:.2%} lit, down to {run[-1]['lit_end']:.0%} of the screen; {gone}")
+    elif screens.frames:
+        f = screens.frames[-1]
+        detail = (f"no emergency prompt by {f['t']:.1f} s: the last frame {f['kind']}, background {f['bg']:.0%}, "
+                  f"{f.get('lit', 0.0):.2%} lit down to {f.get('lit_end', 0.0):.0%} of the screen "
+                  f"({f['png'] or 'no png'}); {gone}")
+    else:
+        detail = "no screendump"
+    if run and len(run) < EMERGENCY_STABLE:
+        detail += f"; {EMERGENCY_STABLE} frames in a row wanted"
+    elif run and run[0]["t"] > EMERGENCY_BY_S:
+        detail += f"; wanted by {EMERGENCY_BY_S:g} s"
+    out.append(("emergency-screen", ok, detail))
+    return out
 
 
 def qemu_command_arm64(img: str, mode: str, media: str, tmp: str,
@@ -1264,18 +1848,21 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
         user: str, manifest: str | None = None, arch: str = "amd64",
         other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
         zoo: str | None = None, ram: str | None = None, swap: bool = False, repo: bool = False,
-        job: str | None = None, guest: str | None = None, auto_mib: int | None = None) -> bool:
+        job: str | None = None, guest: str | None = None, auto_mib: int | None = None,
+        screen: str | None = None, esc: bool = False, test_args: str | None = None,
+        emergency: bool = False) -> bool:
     """boot(), with --zoo's disks (stick/zoo_guard.py) attached, each behind its own overlay
     in a TMPDIR folder of their own; once QEMU has exited, their verdict.  JOB: "backup"
     (--backup-ram), "restore" (--restore-otherdisk, GUEST its folder) or "boot-env"
     (--boot-env): run_job's boots instead.  AUTO_MIB: --default-restore's guest, booting
-    bko-restore-ram."""
+    bko-restore-ram.  SCREEN, ESC, TEST_ARGS, EMERGENCY: --screen's boot (boot()'s)."""
     def boots(extra: list[str]) -> bool:
         if job:
             return run_job(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra, job, guest)
         return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
                     extra, ram=ram, swap=swap, repo=repo, auto_mib=auto_mib,
-                    default="bko-restore-ram" if auto_mib else None)
+                    default="bko-restore-ram" if auto_mib else None, screen=screen, esc=esc, test_args=test_args,
+                    emergency=emergency)
     if not zoo:
         return boots([])
     with tempfile.TemporaryDirectory() as ztmp:
@@ -1511,7 +2098,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
          default: str | None = None, files: dict[str, bytes] | None = None, job: str | None = None,
          keep_stick: str | None = None, other_disk: str | None = None,
          countdown: tuple[str, int] | None = None, auto_mib: int | None = None,
-         noise: str | None = None) -> bool:
+         noise: str | None = None, screen: str | None = None, esc: bool = False,
+         test_args: str | None = None, emergency: bool = False) -> bool:
     """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
     exited when it returns.  RAM: "toram" (--toram) or "lowmem" (--low-memory); SWAP:
     --swap-disk; REPO: --repo-disk (with "toram").  DEFAULT: an id path made the menu's
@@ -1526,7 +2114,16 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
     AUTO_MIB (--default-restore): the guest's MiB; DEFAULT is then bko-restore-ram, whose
     restore the console starts at boot (default_restore_screen), and the checks are
     auto_kind's.  A Linux boot also gets menu_shape_checks and grub_serial_check, but
-    "setup" and "env-ignored", which are a mode's second boots."""
+    "setup" and "env-ignored", which are a mode's second boots; on amd64 also serial_stream_check,
+    but a SCREEN boot (no kernel on the serial line).
+    SCREEN (docs/design/plymouth.md, "Tests"): "splash" or "safe", SCREEN_ENTRY's entry made the
+    default (with RAM "toram", SCREEN_TORAM_ENTRY), booted with the screen transport (TRANSPORT_ARGS
+    in $bko_test_args, TEST_ARGS after it), QMP screendumps (Screens) from QEMU's start to the
+    console's menu on the serial line and again through the power-off; screen_checks, and
+    linux/screen-checks.sh's lines for the boot (screen_tags).  ESC (with "splash"): splash-esc.
+    A "splash" boot powers off before its verdicts are printed: splash-shutdown is one.
+    EMERGENCY (with "splash"): EMERGENCY_WORD after the transport's, and the screendumps alone
+    (emergency_wait, emergency_checks), no shell; QEMU is stopped, not powered off."""
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
         try:
@@ -1542,7 +2139,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
         host: list[tuple[str, bool, str]] = []
         shape = platform == "linux" and job not in ("setup", "env-ignored")
         try:
-            want = TORAM_PATH if ram else default
+            if screen:
+                want = SCREEN_TORAM_ENTRY if ram == "toram" else SCREEN_ENTRY[screen]
+            else:
+                want = TORAM_PATH if ram else default
             cfg = None
             if platform == "linux" and (shape or want):
                 try:
@@ -1556,12 +2156,15 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 host += menu_shape_checks(cfg)
             if want:
                 patches = default_patches(img, tmp, want, cfg)
+            if screen:
+                words = (TRANSPORT_ARGS, EMERGENCY_WORD if emergency else None, test_args)
+                patches += test_args_patches(img, tmp, " ".join(w for w in words if w), cfg)
             if files:
                 patches += config_patches(img, tmp, files)
             if repo:
                 seed, repo_disk, repo_sha = repo_setup(img, tmp)
                 patches += seed
-            if ram == "toram":
+            if ram == "toram" or screen:
                 more += ["-qmp", f"unix:{sock},server=on,wait=off"]
             if swap:
                 more = swap_disk(tmp) + more
@@ -1581,10 +2184,36 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         con = Console(proc, log, TYPING_RATE.get(platform), NUDGE.get(platform))
         start = time.monotonic()
+        screens = None
         try:
-            noisy, got = None, None
+            if screen:
+                screens = Screens(sock, tmp, os.path.splitext(log_path)[0] + ".screens", start, esc)
+            if screens and emergency:
+                grub_t = emergency_wait(con, screens)
+                results = host + ([grub_serial_check(log_contents(log_path))] if shape else [])
+                results += emergency_checks(screens, grub_t)
+                print(f"{mode} ({media}): emergency mode, by screendumps alone ({EMERGENCY_BY_S:g} s at most)")
+                all_ok = bool(results)
+                for name, ok, detail in results:
+                    all_ok &= ok
+                    print(f"  {'ok' if ok else 'FAIL':4} {name:20} {detail}")
+                for note in con.notes:
+                    print(f"  note: {note}")
+                print(f"  screens: {len(screens.frames)} screendumps, "
+                      f"{sum(1 for f in screens.frames if f['png'])} kept as PNGs in {screens.out}")
+                print("  note: QEMU stopped, not powered off: emergency mode has no shell on the serial line")
+                return all_ok
+            noisy, got, grub_t = None, None, None
             if noise:
                 noisy, got = serial_noise(con, log_path, host, noise, timeout)
+            elif screens:
+                # GRUB waits while its countdown shows on the serial line: a screendump then.
+                got = con.expect(countdown_tick(), MENU, LOGIN, FAILURE, timeout=timeout, nudge="")
+                if got == 0:
+                    grub_t, got = screens.now(), None
+                    screens.shoot("grub")
+                else:
+                    got -= 1
             if got is None:
                 got = con.expect(MENU, LOGIN, FAILURE, timeout=max(1.0, timeout - (time.monotonic() - start)),
                                  nudge="")
@@ -1594,10 +2223,17 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 print(f"{mode}: boot FAILED (see {log_path})")
                 return False
             boot_s = time.monotonic() - start
+            if screens:
+                # The console is up on the serial line, so plymouth has quit: no more screendumps
+                # until the power-off.
+                screens.pause()
+                host += screen_checks(screens, screen, boot_s, grub_t, esc)
             # GRUB's part of the log is in by now: the console's menu or a login prompt is the
             # live system's.
             if shape:
                 host.append(grub_serial_check(log_contents(log_path)))
+            if shape and not screen and arch == "amd64":
+                host.append(serial_stream_check(log_contents(log_path)))
             if countdown:
                 n = grub_countdown(log_contents(log_path))
                 host.append((countdown[0], n == countdown[1],
@@ -1610,8 +2246,10 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             if got == 1:
                 # Either agetty's "login: root (automatic login)" on the way
                 # to BackOtter's menu or a root shell, or a real login prompt.
+                # (bko-rescue's first screen, since RT13, comes once it has asked bko-holt about
+                # the stick and looked at the disks: longer than the old menu took.)
                 try:
-                    got = con.expect(MENU, PROMPT, timeout=20, nudge="")
+                    got = con.expect(MENU, PROMPT, timeout=90, nudge="")
                 except TimeoutError:
                     got = None
             as_root = True
@@ -1649,10 +2287,14 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             elif job == "env-ignored":
                 script = CHECK_FUNCTION + ENV_IGNORED
             else:
+                # The console on the screen, for the user and for console-font's screen size.
+                shot = screens.shoot("console") if screens else None
                 script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
                                                        old_menu=no_esp_menu and mode != "bios", ram=ram,
                                                        swap=swap, repo=repo,
-                                                       auto=auto_kind(auto_mib) if auto_mib else None)
+                                                       auto=auto_kind(auto_mib) if auto_mib else None,
+                                                       screen=screen, firmware=mode,
+                                                       screen_px=shot["size"] if shot else "")
                 if job == "env-applied":
                     script += ENV_APPLIED
                 if manifest:
@@ -1696,7 +2338,12 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 type_script(repo_vars(named_script(platform, "replug-checks.sh")) + DONE_LINE)
             results = [(n.decode(), s == b"ok", d.decode(errors="replace").strip()) for n, s, d in
                        re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n", log_contents(log_path))]
-            results += host
+            results += dry_run_gate(host, log_contents(log_path))
+            off = False
+            if screens and screen == "splash":
+                # The shutdown splash (plymouth.md, "Shutdown and reboot"): powered off first.
+                results.append(splash_shutdown(con, proc, screens, platform))
+                off = True
             print(f"{mode} ({media}): reached login in {boot_s:.0f} s")
             all_ok = bool(results)
             for name, ok, detail in results:
@@ -1704,17 +2351,21 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 print(f"  {'ok' if ok else 'FAIL':4} {name:20} {detail}")
             for note in con.notes:
                 print(f"  note: {note}")
+            if screens:
+                print(f"  screens: {len(screens.frames)} screendumps, "
+                      f"{sum(1 for f in screens.frames if f['png'])} kept as PNGs in {screens.out}")
             if manifest:
                 fields = manifest_fields(log_contents(log_path))
                 write_manifest(manifest, fields)
                 print(f"manifest: {len(fields)} fields in {manifest}")
-            # OpenBSD has no poweroff; Linux's, illumos' and Haiku's shutdown
-            # have no -p (Haiku's -q: without asking the desktop's applications).
-            con.send(POWEROFF.get(platform, "shutdown -p now") + "\n")
-            try:
-                proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                pass
+            if not off:
+                # OpenBSD has no poweroff; Linux's, illumos' and Haiku's shutdown
+                # have no -p (Haiku's -q: without asking the desktop's applications).
+                con.send(POWEROFF.get(platform, "shutdown -p now") + "\n")
+                try:
+                    proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    pass
             return all_ok
         except (TimeoutError, EOFError) as e:
             for note in con.notes:
@@ -1722,9 +2373,15 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                     print(f"  note: {note}")
             for name, ok, detail in host:
                 print(f"  note: {name} {'ok' if ok else 'FAIL'}: {detail}")
+            if screens:
+                print(f"  note: screens: {len(screens.frames)} screendumps, last "
+                      f"{screens.frames[-1]['kind'] + ' at ' + format(screens.frames[-1]['t'], '.1f') + ' s' if screens.frames else 'none'}, "
+                      f"in {screens.out}")
             print(f"{mode}: {e} (see {log_path})")
             return False
         finally:
+            if screens:
+                screens.stop()
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
@@ -1754,9 +2411,23 @@ def repo_vars(text: str, sha: str = "") -> str:
     return text.replace("@REPO_ID@", REPO_ID).replace("@REPO_SHA@", sha)
 
 
+def screen_tags(screen: str | None, ram: str | None = None, firmware: str = "") -> set[str]:
+    """The tags of linux/screen-checks.sh's lines a --screen boot types (SCREEN_TAG): "splash"
+    (and "splash-toram" with RAM "toram", "splash-bios" under BIOS), or "safe" (and "safe-bios")."""
+    if not screen:
+        return set()
+    tags = {screen}
+    if screen == "splash" and ram == "toram":
+        tags.add("splash-toram")
+    if firmware == "bios":
+        tags.add(f"{screen}-bios")
+    return tags
+
+
 def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str | None = None,
                  old_menu: bool = False, ram: str | None = None, swap: bool = False, repo: bool = False,
-                 auto: str | None = None) -> str:
+                 auto: str | None = None, screen: str | None = None, firmware: str = "",
+                 screen_px: str = "") -> str:
     """PLATFORM/checks.sh, and PLATFORM/config-checks.sh on a USB stick,
     without their leading comments (not every shell takes typed comments).
     A line that starts "[ARCH] " is one architecture's: typed without that
@@ -1769,7 +2440,10 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
     PLATFORM/ramcopy-checks.sh after toram-checks.sh.  SWAP: PLATFORM/swapdisk-checks.sh
     too.  AUTO (--default-restore, auto_kind's): "lowmem", PLATFORM/auto-lowmem-checks.sh
     too; "toram", PLATFORM/toram-checks.sh and auto-toram-checks.sh too, and none of
-    TORAM_DROPS; either, none of AUTO_DROPS."""
+    TORAM_DROPS; either, none of AUTO_DROPS.  SCREEN (--screen, "splash" or "safe"; FIRMWARE the
+    mode, bios, uefi or uefi-secureboot): PLATFORM/screen-checks.sh too, its lines whose tag is one
+    of screen_tags' (typed without it) and no other, and none of SCREEN_DROPS[SCREEN]; @SCREEN_PX@
+    in them replaced by SCREEN_PX (the console's screendump, WIDTHxHEIGHT; empty when none came)."""
     names = ["checks.sh"] + (["config-checks.sh"] if media == "usb" else [])
     if old_menu:
         names += ["oldmenu-checks.sh"]
@@ -1783,6 +2457,9 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
         names += ["ramcopy-checks.sh"]
     if swap:
         names += ["swapdisk-checks.sh"]
+    if screen:
+        names += ["screen-checks.sh"]
+    tags = screen_tags(screen, ram, firmware)
     parts = []
     for name in names:
         with open(os.path.join(HERE, platform, name), encoding="utf-8") as f:
@@ -1791,6 +2468,11 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
             lines.pop(0)
         kept = []
         for line in lines:
+            if name == "screen-checks.sh":
+                t = SCREEN_TAG.match(line)
+                if not t or t[1] not in tags:
+                    continue
+                line = line[t.end():]
             m = ARCH_LINE.match(line)
             if m and m[1] != arch:
                 continue
@@ -1801,9 +2483,12 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
                 continue
             if auto and c and c[1] in AUTO_DROPS and name == "checks.sh":
                 continue
+            if screen and c and c[1] in SCREEN_DROPS[screen] and name == "checks.sh":
+                continue
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
-    return repo_vars("\n".join(parts).replace("@BOOTED_ID@", booted_id or "")) + "\n"
+    text = "\n".join(parts).replace("@BOOTED_ID@", booted_id or "").replace("@SCREEN_PX@", screen_px)
+    return repo_vars(text) + "\n"
 
 
 def manifest_script(platform: str) -> str:
@@ -1893,6 +2578,20 @@ def main() -> int:
                      help="boot the top \"Restore this PC\" (a --test image's: its console on the serial line) in "
                           "a guest of MIB MiB, and check the automatic low-RAM mode (under 3.0 GiB: from the stick, "
                           "the thread cap, zram, the console's line) or the run from RAM (Linux, USB)")
+    ap.add_argument("--screen", choices=sorted(SCREEN_ENTRY),
+                    help="boot an entry whose console is the screen (splash: BackOtter menu, with --toram its "
+                         "run from RAM twin; safe: safe graphics) with a getty on the serial line, screendumps "
+                         "and the splash's checks (Linux, USB, amd64)")
+    ap.add_argument("--esc", action="store_true",
+                    help="with --screen splash: press Esc during the splash, which must then show the boot messages")
+    ap.add_argument("--test-args", metavar="WORDS",
+                    help="with --screen: more kernel words after the transport's (by-hand modes: a second "
+                         "layerfs-path=; emergency mode is --emergency), as long as they fit the menu's comment "
+                         "line (test_args_patches)")
+    ap.add_argument("--emergency", action="store_true",
+                    help="with --screen splash: boot to emergency mode (the kernel word emergency after the "
+                         "transport's) and check it by screendumps alone: GRUB's theme, the splash, then "
+                         f"systemd's emergency prompt on tty1 by {EMERGENCY_BY_S:g} s (no login on the serial line)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
                     help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
                          "of G GiB, else fail the mode before QEMU starts")
@@ -1946,6 +2645,21 @@ def main() -> int:
         if not (512 <= args.default_restore <= 2816 or args.default_restore >= 3584):
             ap.error(f"--default-restore {args.default_restore}: 512 to 2816 MiB (low-RAM mode) or 3584 and more "
                      f"(run from RAM), not near the 3.0 GiB edge")
+    if args.screen and (args.platform != "linux" or args.media != "usb" or args.arch != "amd64" or args.other_stick
+                        or args.low_memory or args.repo_disk or job or args.default_restore is not None):
+        ap.error("--screen is for the amd64 Linux image as one USB stick, without --other-stick, --low-memory, "
+                 "--repo-disk, --backup-ram, --restore-otherdisk, --boot-env or --default-restore")
+    if args.screen == "safe" and args.toram:
+        ap.error("--screen safe boots safe graphics, which has no run from RAM twin")
+    if args.esc and args.screen != "splash":
+        ap.error("--esc goes with --screen splash")
+    if args.test_args is not None and not args.screen:
+        ap.error("--test-args goes with --screen")
+    if args.emergency and (args.screen != "splash" or args.esc or args.toram or args.manifest):
+        ap.error("--emergency goes with --screen splash, without --esc, --toram or --manifest")
+    if args.test_args is not None and EMERGENCY_TEST_WORDS & set(args.test_args.split()):
+        # The boot would wait for a serial login that emergency.target never starts (PL10).
+        ap.error("--test-args: emergency mode is --emergency, checked by its screendumps alone")
     if job == "restore" and not os.path.isdir(args.restore_otherdisk):
         ap.error(f"--restore-otherdisk: no folder {args.restore_otherdisk}")
     ok = run(args.img, args.platform, args.mode, args.media,
@@ -1953,7 +2667,8 @@ def main() -> int:
              args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu,
              tmp_gib=args.tmp_gib, zoo=args.zoo,
              ram="toram" if args.toram else "lowmem" if args.low_memory else None, swap=args.swap_disk,
-             repo=args.repo_disk, job=job, guest=args.restore_otherdisk, auto_mib=args.default_restore)
+             repo=args.repo_disk, job=job, guest=args.restore_otherdisk, auto_mib=args.default_restore,
+             screen=args.screen, esc=args.esc, test_args=args.test_args, emergency=args.emergency)
     return 0 if ok else 1
 
 

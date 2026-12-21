@@ -89,6 +89,10 @@ WHOLE = {
 # built").  Slimming one is then a step of its own, measured as the others were.
 A3_WHOLE = "an A3 source (ZFS, md or more than one disk), whole until its first BackShot2All run passes"
 WHOLE.update({s: A3_WHOLE for s in ("proxmox9-mirror", "truenas25", "ubuntu26-raid", "ubuntu26-zfsmirror")})
+# illumos' over the ceiling (tiers 1 and 2 through ht1-bsd.sh since 2026-12-20): the slim
+# step is a Linux source's; an illumos preparation is ht1-bsd.sh's, never slimmed.
+WHOLE.update({s: "an illumos source: the slim step is Linux's (ht1-bs2-illumos.sh never slims)"
+              for s in ("oi2610", "oi2610-bios")})
 # Read-only trees: a per-root step whose paths are all on read-only filesystems is skipped,
 # and a path rm can't remove because its filesystem is read-only is kept; each a SLIM note.
 READ_ONLY = ("a read-only filesystem is never remounted for the step (but ABRoot's root, put back at the "

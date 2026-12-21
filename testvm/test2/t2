@@ -810,12 +810,26 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
     return out
 
 
+NOHOST_DIR = os.path.join(HERE, "tests", "fixtures", "nohost")
+
+
+def nohost_env():
+    """What the self-test's unit tests and steps run under so none reaches a real host:
+    tests/fixtures/nohost first on PATH (its ssh, scp and sftp refuse, its rsync refuses
+    whatever would talk to a host), and T2_NOHOST=1 (hostrun.ssh_base puts that ssh in place
+    of a real one, a PATH without the dir too).  The ssh knobs (T2_SSH, BS1ALL_SSH...) are
+    left alone: unset, they name the ssh on PATH, and a test's own fake ssh ahead on PATH
+    stays its fake."""
+    path = os.environ.get("PATH", "")
+    return {"PATH": NOHOST_DIR + (os.pathsep + path if path else ""), "T2_NOHOST": "1"}
+
+
 def cmd_self_test(argv):
     if argv:
         raise Usage("t2 self-test")
     ok = True
     py = sys.executable
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **nohost_env())
     env.pop(HARNESS_STOP_ENV, None)     # (the tests read classes.json's own policy; theirs set it themselves)
     t0 = time.time()
     res = unit_tests(py, env)

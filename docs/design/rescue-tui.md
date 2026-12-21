@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console; RT13 on are not.  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  The `plymouth` branch's PL7 (2026-12-20; docs/design/plymouth.md) added to the Linux launcher the failed-units line in the first notes and on the status screen and the doubled 32x16 font with its step-down rule (see "What RT13 built").  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -143,6 +143,9 @@ console, that start stays first, before the TUI.  Item 6 and `bko.stick-restore`
 when the stick holds a finished backup, and the TUI's own restore screen,
 when it has one, follows the same rule: no restore is offered from a stick
 that holds no backup.
+
+Since RT13 (see "What RT13 built") each of the three runs bko-rescue
+first and keeps that menu behind it.
 
 Three findings that shape the plan:
 
@@ -929,6 +932,7 @@ filled and no image round):
 The user, 2026-12-14: "Ship bko-rescue from now on."  bko-rescue goes on
 every rescue image, as bko-holt does, ahead of RT13.  It is still a tool:
 the console is still the old menu, and RT13's launchers stay unbuilt.
+(RT13 built them 2026-12-19: see "What RT13 built".)
 
 - **Builders.** `build-backotter-layer.sh` (amd64 and arm64 alike) and
   `make-img-bsd.sh` refuse a build, before anything is made, when the
@@ -1062,10 +1066,13 @@ RT13, bko-rescue as the console:
 
 | File | Change |
 |---|---|
-| `stick/layer/usr/lib/backotter/console`, `stick/bsd/console`, `stick/haiku/console` | become launchers: on serial, `stty rows 24 columns 80` when the size is 0 0; run bko-rescue (not `exec`), then `stty sane`, in a loop; after three quick failures, today's menu, so a shell stays reachable; pick the largest font that leaves 80x24 where there is a tool for it (*Check* per platform) |
+| `stick/layer/usr/lib/backotter/console`, `stick/bsd/console`, `stick/haiku/console` | become launchers: on serial, `stty rows 24 columns 80` when the size is 0 0; run bko-rescue (not `exec`), then `stty sane`, in a loop; after three failures in a row, today's menu, so a shell stays reachable; pick the largest font that leaves 80x24 where there is a tool for it (*Check* per platform) |
 | `stick/illumos/on-tty` | the serial size (or left to the launcher) |
 | `stick/haiku/on-serial.py` | the pty's window size, 80x24 (`TIOCSWINSZ` from Python's own modules) |
 | `stick/boot-test.py`, `testvm/holttest1d/img-boot.py`, `testvm/test2/tests/test_holt_img.py` | the new first screen as a second `MENU` pattern beside the old one, so older images still work (D7).  The keys line is written as one run with one attribute, so its text is contiguous in the raw byte stream and a regex finds it |
+| `testvm/realworld/rw1a-qemu.py`, `testvm/rescuegrind/l1.py` | the first screen on to a shell: rw1a's `to_shell`, L1's `keyboard-shell` (`shell_keys`) |
+| `stick/layer/usr/local/bin/bko-store`, `rescue/src/app/scan.rs`, `rescue/src/app/sys.rs` | a scan's folder per console (`--base`, `BKO_STORE_BASE`), no other scan's mounts read; a killed job's child waited for 5 s at most |
+| `stick/config-partition/README.txt` | the shell for `--boot-default`: bko-rescue's `s` |
 
 The getty and SMF setups don't change: they still run `console`, which
 keeps OpenBSD's `console-screen` and `console-serial` checks true.
@@ -2786,6 +2793,836 @@ built"):
   (make-disk-fixtures.py's `closed()`).  Practice mode can't go on after
   a reboot: `--only open` adopts nothing there, so mount's dry run
   refuses (`erase_required`); it fails closed.
+
+## What RT13 built
+
+Built 2026-12-19 on the branch `bko-rescue` (the user's Mac), from
+`origin/main` at 1313847f.  No image has been built with it: the next image
+round's (Bigfoot's) are the first.
+
+**The launchers.**  The three consoles (`stick/layer/usr/lib/backotter/console`
+for Linux, `stick/bsd/console` for FreeBSD, NetBSD, OpenBSD, DragonFly and
+illumos, `stick/haiku/console`) are bko-rescue's launchers.  The gettys,
+SMF and Haiku's boot job don't change: they still start `console`, which
+runs bko-rescue as a child (never `exec`, so OpenBSD's `console-screen`
+and `console-serial` checks and illumos' find the script on the console),
+then `stty sane` (nothing else can after a SIGKILL), in a loop.  Ctrl-C
+while it runs is bko-rescue's: the launcher traps SIGINT with a handler,
+which a child doesn't inherit as ignored.  Each console first:
+
+- **Size.**  A line that says 0x0 gets `stty rows 24 columns 80`.  illumos'
+  stty has no `size`: the figures come from `stty -a` there.  Haiku's serial
+  pty starts at 80x25: `on-serial.py` sets 80x24 on it (`TIOCSWINSZ`), and
+  the console sets 80x24 again on any vt100 line that isn't.
+  `illumos/on-tty` leaves the size to the console.
+- **TERM** where getty gave none (NetBSD's getty with `lo=` passes an empty
+  environment, "What RT3 found"): `wsvt25` on `ttyE*`, else `vt100`.
+- **Fonts** where a tool exists.  Linux: on a framebuffer VT, the tallest
+  `Uni2-Terminus` font (console-setup's, with kbd's `setfont` and
+  `showconsolefont`, both on the image) taller than the one in use that
+  still leaves 80x24 (`pick_font`; nothing on VGA text or a serial line).
+  The size of the font in use comes from `showconsolefont -i`, which the
+  image's kbd (2.6 and later) prints as `8x16x512`, older kbd as `Font
+  width`/`Font height` lines; both are read.  The `plymouth` branch's PL7
+  (2026-12-20; plymouth.md, "Console font", OQ20) added two rules.  The
+  32x16 doubled (`setfont -d`, 64x32 cells) is the first pick when it still
+  leaves 80x24, with the plain pick after it for a kernel or setfont that
+  refuses it; `set_font` loads the first that loads.  So 3840x2160 gives
+  120x33 and 2560x1600 80x25, doubled, while 2560x1440 and 1920x1080 keep
+  the plain 32x16.  And the pick steps down: normally it only goes taller
+  than the font in use, but when that font already leaves less than 80x24
+  (the doubled one picked on a large screen, and the screen since come up
+  at 1920x1080: 60x16) it goes by the pixels alone, smaller fonts too.
+  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
+  `vidcontrol -f`, unless the loader picked a font already (`kenv
+  screen.font`: loader.efi picks one for the screen itself, and a pick from
+  cells alone could make it smaller).  None elsewhere: NetBSD's and
+  OpenBSD's rasops pick their own, DragonFly's syscons has none wider than
+  8 pixels, illumos' tem picks its own, Haiku's Terminal is a window.
+- **Kernel messages** (Linux): `dmesg -n 1` (Risks), so a USB disk going
+  away doesn't write over the screen; a panic still shows.  The BSDs are
+  left as they were.
+- **The shell's `$ENV`**: a file in RAM (`/run/backotter/shell-env`, on
+  the BSDs and illumos `/var/run/backotter/shell-env`, on Haiku
+  `/boot/system/var/run/backotter/shell-env`) that bko-rescue's shell
+  (`/bin/sh -i`) reads: the alias `menu` (the console's menu) and a line
+  saying so, in an interactive shell only.  NetBSD's sh reads `$ENV` when
+  it runs a script too, and the console run as `menu` then took its own
+  `menu() {` for the alias (found on the image, below); the BSD console
+  also unaliases `menu` first.  `$BKO_MENU` (`console --menu`) is the same
+  command, for scripts: the tests run `exec $BKO_MENU`.
+
+**The menu stays.**  bko-rescue restores from a repository; the old menu's
+other items are the stick's.  What the menu offers that bko-rescue doesn't:
+
+| The menu's | bko-rescue | Kept reachable by |
+|---|---|---|
+| The status screen: network addresses, the disks, the RAM line (run from RAM, low-RAM mode), the remote-access note, the failed-units line (since PL7 on the `plymouth` branch), a run on another console | none of it | the menu, as before |
+| 1) Shell (a login shell) | `s`: `/bin/sh -i` | both |
+| 2) Allow remote access (SSH) | none | the menu |
+| 3) Reboot, 4) Power off | only on Done (`restart_argv`, `power_off_argv`) | the menu |
+| Linux 5) Back up this PC to this stick (`bko-stick-backup`) | none | the menu, and the GRUB entries as before |
+| Linux 6) Restore this PC (`bko-stick-restore --any-disk`: a stick backup, on the stick or another disk) | none (its restore is bko-holt's, from a repository) | the menu, and the GRUB entries as before |
+| The boot's own run (`bko.stick-backup`, `bko.restore`, `bko.stick-restore`) on the primary console, once per boot, and its result screen | none | the launcher runs it first, before bko-rescue, as the menu did; its result screen's "menu" is the menu, then Enter starts bko-rescue |
+
+The menu comes up, its last line saying where Enter alone goes:
+
+- from bko-rescue's shell, as `menu` (or `$BKO_MENU`): Enter goes back
+  there, and `exit` in the shell back to bko-rescue's screen;
+- when bko-rescue ends with 0 (Leave bko-rescue, or the terminal hung up):
+  Enter starts it again;
+- after three failures in a row (bko-rescue ending non-zero, however long
+  it ran: one that fails on a key press long after its start counts too),
+  with the last status: Enter starts it again, and one more failure brings
+  the menu back.  An end with 0 resets the count.  So a shell stays
+  reachable whatever bko-rescue does;
+- instead of bko-rescue, on a Linux console other than the primary one
+  while the boot's run goes on there, or while a stick tool holds the stick
+  lock, asked again before each start (Enter there starts bko-rescue only
+  once the run has ended): the warning not to reboot is seen, and
+  bko-rescue's look for backups doesn't mount the disks a restore erases;
+- after the boot's own run (Linux), as its result screen's "menu" says;
+- for good, as before RT13, on an image without bko-rescue.
+
+**The first notes.**  Before a Linux console's first bko-rescue, what the
+menu's status screen says and bko-rescue doesn't, when there is any: the
+RAM line (run from RAM, or "leave it plugged in" after a toram boot short
+of RAM, or low-RAM mode) and the remote-access note (SSH open with the
+stick's keys), up for 8 s or until Enter.  Since the `plymouth` branch's PL7
+(2026-12-20; plymouth.md, "Failure visibility", OQ12) also the failed-units
+line, "Boot problems: N failed units (tty2: systemctl --failed)" ("1 failed
+unit" for one), when `systemctl --failed` lists any: a quiet splash boot's
+messages were under the splash.  That line alone is enough to show the
+notes, and the menu's status screen shows it too, since the notes' prompt
+says that "menu" in bko-rescue's shell shows them again.
+
+**Two consoles, two scans.**  Each Linux console's bko-rescue gets its own
+folder for the mounts of its look for backups: the console exports
+`BKO_STORE_BASE=/run/bko-store/<tty>` (`ttyS0`, `tty1`; `pts/N` as
+`pts-N`), bko-rescue passes it to `bko-store scan` and `release` as
+`--base` (only a folder of its own in `/run/bko-store`), and the scan
+reads no mount another scan made under `/run/bko-store` (that one's
+release may take it away at any time): it mounts that filesystem again
+(read-only, the same superblock) in its own folder.  So one console's
+release no longer unmounts the store the other kept, and two scans at boot
+don't rmdir each other's mount points.  bko-stick-backup's
+`release_store_mounts` still unmounts any of them on partition 4 before
+its own mount.  Still open: an idle bko-rescue on the other console keeps
+the stores it found mounted read-only until its disks are planned, so a
+restore on this console to a disk holding one says it is in use.
+
+**A job that won't die.**  bko-rescue's jobs had time limits (`bko-holt
+--version` and `stick` 60 s, `bko-store scan` 120 s), but after SIGKILL it
+waited for the child with no limit, and a child in uninterruptible sleep
+(a mount or read on a failing disk) never ends: the progress screen, which
+takes no key, stayed for good on both consoles.  Now it waits 5 s
+(`sys.rs`, `reap`), leaves the child behind, and the timed-out job's
+problem screen (with its shell key) comes up.
+
+**The dry run's entry (D14).**  `make-img.sh` writes "BackOtter rescue (dry
+run)" (`other>bko-rescue-dry-run`, `bko.dry-run` on its line) under Other
+Options..., after the serial and RAM entries; the Linux console runs
+`bko-rescue --dry-run` on every console of a boot whose command line has
+`bko.dry-run`.  It isn't one of `boot.env`'s harmless defaults (that list
+is `holt/src/stick/boot.rs`'s; adding it is a holt change, left out).
+boot-test.py's new `menu-dry-run` check (and `test_arm64_image.py`'s menu
+specs) want it there, titled so, and `bko.dry-run` on no other entry.
+Elsewhere `bko-rescue --dry-run` is typed in its shell.  On a dry run's
+boot the menu shows items 5 and 6 but won't start them (they write the
+stick or erase disks), and says so.  menu-dry-run doesn't want the entry
+on an image from before RT13 (`dry_run_gate`: the serial line shows the
+old console's status line and no bko-rescue first screen), so today's
+images still pass boot-test (D7).
+
+**The test hooks (D7).**  boot-test.py's `MENU` matches the old prompt
+(`OLD_MENU`), bko-rescue's first screen (`RESCUE_FIRST`: its key line, the
+only one that ends `s: shell | ... | L: lines | C: colour | P: plain`,
+written as one run in one attribute) and plain mode's first question
+(`PLAIN_FIRST`).  `Console.expect` takes a first screen on to the old menu
+itself (`Console.to_menu`: `s`, after a Tab when no list has the focus, so
+a text field doesn't take the `s`; then `exec $BKO_MENU` at the shell's
+prompt), so every caller sees the old menu as before and types `1`: an
+image from before RT13 works unchanged.  img-boot.py, key-login-test.py
+and ro-boot-zoo.py take `MENU` and the `Console` from boot-test.py;
+spike.py's `SerialLine` and stick-backup-qemu.py's `VM` do the same with
+their own `to_menu`, and so does bko-realworld-1a's QEMU test
+(`rw1a-qemu.py`'s `to_shell`).  RescueGrind's L1 types on the screen, not
+the serial line: its `keyboard-shell` check types the keys `shell_keys`
+picks from what the console shows (the serial line's first screen, or on
+Linux the screen itself, `/dev/vcs1` by SSH): the old menu's `1`, else
+bko-rescue's `s` (after a Tab off a text field), and the marker's `echo`
+in that shell.  The wait after agetty's autologin is 90 s (was 20):
+bko-rescue asks bko-holt about the stick before its first screen.
+
+**Tests.**  `testvm/test2/tests/test_console_launcher.py` (71 cases, no
+host): each console sourced with `BKO_CONSOLE_LIB=1` and driven with
+stubs (the loop and its fallback, the slow failure, the end with 0, no
+bko-rescue, `--menu`, getty's arguments, the dry run, the boot's run first,
+the busy menu, the menu's Enter, the size, `stty -a` for illumos, TERM, the
+fonts, the `$ENV` file in every sh here, interactive and not); then, where a
+bko-rescue is built, the real one with the fake bko-holt on a pty, through
+boot-test.py's `Console`: its first screen (a Machine list, a Type a
+location), the menu, a shell from it and back, Enter back to bko-rescue.
+test_holt_img.py drives img-boot.py through a scripted first screen.
+
+**On the images** (2026-12-19, without a rebuild): the 2026-12-17 `--test`
+images of all seven platforms (2dd7d12, with bko-rescue as a tool) booted
+under BIOS on clementi (and chopin), the old menu's shell given the new
+console in /tmp and `exec`ed: on every platform bko-rescue's first screen
+came up on the serial line, `to_menu` reached the menu, the menu's shell
+and back, Enter back to bko-rescue, `menu` in bko-rescue's shell and back,
+`exit` back to its screen, and the line said 24x80.  Two defects were
+found and fixed there: NetBSD's sh reading `$ENV` for a script (the menu
+failed with a syntax error), and illumos' line staying 0x0 (its xpg4 awk
+took the field "0" for an empty string).  Not tried on the images: the
+screen consoles (fonts), the quick-failure fallback, the dry-run entry and
+the Linux boot runs; a boot-test of a rebuilt image is the next round's.
+
+**On real boots** (2026-12-19, still without a rebuild): the same images,
+each behind a throwaway overlay, booted in QEMU under BIOS and under UEFI
+(boot-test.py's firmware, OVMF), the new console (and Haiku's
+`on-serial.py`, illumos' `on-tty`) written from the old menu's shell to its
+own path, and started as the image starts it: a reboot where the root keeps
+it (FreeBSD, NetBSD, OpenBSD, DragonFly, their root remounted read-write in
+the overlay; Haiku's BFS), else the gettys or SMF instances restarted
+(Linux's overlay root, illumos' boot archive in RAM).  On every platform
+the serial line showed bko-rescue's first screen (no old menu before it),
+`L` and `C` redrew it, its shell said 24x80, `menu` and back, the menu's
+shell and back, Enter back to bko-rescue's shell; a bko-rescue swapped for
+one that exits 7 at once brought the menu up after three quick failures
+("Enter: start bko-rescue again"), one more failure brought it back, and
+the real one came back with Enter; boot-test.py's `MENU` and `to_menu`
+took the first screen to the menu.  Linux also: `bko.dry-run` on the
+command line (a bind mount over `/proc/cmdline`) gave the DRY RUN banner
+and `bko-rescue --dry-run`.  The screen (QEMU's screendump and sendkey):
+bko-rescue's first screen on every platform, centred on a bigger console,
+and its shell, `menu` and back there (Haiku's Terminal window only seen,
+not typed in: it doesn't have the focus).  Then a full boot-test.py of the
+kept overlay (the injected image) passed for FreeBSD (BIOS and UEFI),
+NetBSD, OpenBSD, DragonFly and Haiku (BIOS), and of every unchanged image
+too (BIOS), Linux's failing
+only `menu-dry-run`, as expected before the next round.  Two defects found
+and fixed there: Linux's `set_font` read only the old kbd's
+`showconsolefont -i` lines and so never changed the font (now 80x25 in
+Terminus 32x16 on QEMU's 1280x800, BIOS and UEFI); FreeBSD's `pick_font`
+divided by zero, as FreeBSD's sh expands every word of `a=X b=${a}`
+before it assigns any (now `terminus-b32`, 80x25, under UEFI;
+test_console_launcher.py checks the consoles for such lines).  On a
+serial-console boot NetBSD's screen shows `ttyE1` (the root shell) and
+BackOtter's console is on `ttyE0`, Ctrl-Alt-F1, as before RT13.
+
+**The review's fixes, on a real boot** (2026-12-19, chopin, the 2026-12-17
+Linux `--test` image behind boot-test.py's overlay, BIOS, with a small ext4
+holding a store as a second disk): the new console and bko-store put in
+the RAM root over SSH and the gettys restarted: the remote-access note
+came first, then bko-rescue's first screen 8 s later; each console's
+bko-rescue had its own `BKO_STORE_BASE` (`/run/bko-store/tty1`,
+`/run/bko-store/ttyS0`); two scans with those bases mounted the store
+disk in each folder beside the image's own scan's mount, and tty1's
+release left ttyS0's; L1's `VCS_TEXT` read tty1's first screen and
+`shell_keys` gave `s`; on `bko.dry-run` (a bind mount over
+`/proc/cmdline`) the menu refused 5; a bko-rescue that failed after 12 s
+brought the menu after three ends, and Enter brought the real one back.
+Then a full boot-test.py of the unchanged image passed, `menu-dry-run`
+"not wanted: the console is from before RT13".  Not booted: an image
+built with the changed bko-rescue (its `--base` and the bounded wait are
+covered by its unit tests), rw1a-qemu.py, RescueGrind's L1.
+
+**Left for the user.**
+
+- **Merge order**, as "Required on every image" says for that change:
+  boot-test.py, the three consoles and make-img.sh are tests-digest and
+  image inputs, so every ImgTest2 cell is due from the merge, and
+  ImgTest2 cells re-key.  (`menu-dry-run` no longer FAILs an image built
+  before RT13: see "The dry run's entry".)  Merge before an image round,
+  and tell running loops.
+- **Both consoles run a bko-rescue.**  On Linux tty1 and the serial
+  console each start their own (as they each had a menu), and so does each
+  console on the others: two sessions on one machine, each with its own
+  scan of the disks (read-only, no replay) into its own folder (see "Two
+  consoles, two scans").  Whether the second should wait (a lock, or
+  "bko-rescue runs on tty1") is bko-rescue's to decide.
+- **The menu from the first screen.**  It is a word in bko-rescue's shell;
+  a key on the first screen (`m: menu`) would be a bko-rescue change, and
+  its key line is the tests' pattern (`RESCUE_FIRST` allows keys between
+  `s: shell` and `L: lines`).
+- `gate_judge.py` and `bincheck.sh` still say "optional until RT13"; their
+  rewording re-keys every gate layer, so it waits for the user's call.
+
+## What RT14 built
+
+Built 2026-12-19 on the branch `bko-rescue`, on top of RT13, and run from a
+copy on Chopin.  HoltTest1 `HT_VARIANT=rescue` (testvm/holttest1d/README.md,
+"bko-rescue on the serial console") is an `+img` run whose rebuild is
+bko-rescue's, answered over the image's serial console as a person would;
+source, backup and verify are HoltTest1's own (fsmeta, the boot, health,
+judge.py's dumps).
+
+**The pieces.**
+
+- `testvm/holttest1d/config-part.py` writes the source's `system.json`
+  (stick-config.md's document: its dump as the layout, the backup's hostname
+  and repository ID, the repository where the image sees it, a typed
+  password) and its `.sha256` into `backotter/machines/ID/` on the image's
+  BACKOTTER partition (GPT on Linux, the MBR's slice on the BSDs), in the
+  run's throwaway overlay: mtools on a copy of the partition, then only the
+  64 KiB chunks that changed written into the overlay with `qemu-io write
+  -s`, and read back through the overlay.  The pin is never written; an
+  overlay that already holds writes there is refused.  (add-ssh-key.sh's way,
+  a loop mount of the raw image, would write the pin.)
+- img-boot.py's relay (`IMG_BOOT_RELAY`, a `t2-only: rescue` block): a Unix
+  socket in R; while a client holds it, the console's bytes go both ways
+  (and still into the log), and img-boot.py answers no menu.
+- `testvm/holttest1d/rescue-drive.py` is the person: from img-boot.py's
+  shell to bko-rescue's first screen (Linux: the serial getty restarted;
+  elsewhere: out of the old menu, which BKO_MENU returns from), then
+  `bko-rescue --version` and `--profile` in bko-rescue's own shell, then the
+  machine, the password, the newest backup, each old disk onto its target,
+  Review (the typed serials, the confirmations), Restore, Done.  Plain mode
+  answers the numbered questions; `HT_RESCUE_UI=full` holds every byte after
+  the first screen to `testvm/rescue/screen.py` and the profile (a sequence
+  the console's rule doesn't allow is a FAIL), and the Done box must draw
+  whole, its Restart, Shell and Power off there.  A chooser with nothing to
+  offer stops it with the Not offered lines as its why.
+- ht1.sh and ht1-bsd.sh (`t2-only: rescue` blocks: no cell's key changes)
+  put this copy's launcher on the image (Linux: in place, the run's sshd moved
+  into a scope of its own first, as the getty's restart would take it; the
+  BSDs: the root remounted read-write and a reboot into it, img-boot.py's
+  sshd started again from the menu), run the driver, then check `load --only
+  status` (partition, format, close done; nothing next) and the decoy.  No
+  refusals, dry run or stages of their own: bko-rescue's one `load --through
+  close` is the rebuild.  No ledger row.
+- `testvm/test2/tests/test_rescue_drive.py`: the driver's three flows against
+  app-test's fake bko-holt (full screen on vt220 and on xterm, plain), the
+  secrets, the serial reader's raw-then-screen switch, config-part.py's
+  GPT and MBR parsing and its document, the relay.
+
+**The images are older than the branch.**  Every pin on the farm is
+2026-12-17's round (2dd7d12): its bko-rescue says 0.1.0 and is 8 rescue
+commits behind this branch, and its console is the old menu.  The runs put
+this branch's launcher on it (logs/rescue-image.txt has both hashes);
+bko-rescue itself is the pin's (ht1.sh's `HT_RESCUE_BIN=FILE` can put a
+newer one on Linux).
+
+**What ran** (Chopin, 2026-12-19):
+
+| Guest | UI | Result |
+|---|---|---|
+| debian13 (Linux, BIOS) | plain | PASS: restore, fsmeta 0 differences, boots, health, dumps agree (`rt14b`) |
+| debian13 | full (vt220, ASCII, no colour) | PASS, the same (`rt14c`); again with the Done box check (`rt14e`) |
+| freebsd15 (ZFS root) | plain | FAIL in bko-holt: machine, password, backup, then no disk offered (below; `rt14f`) |
+| freebsd15 | full (vt100, ASCII, no colour) | the same screens held to screen.py, the same stop (`rt14j`; `rt14i` before it: zfs.ko's lines, below) |
+| openbsd8 | plain | the same stop (`rt14h`) |
+| netbsd11 | plain | the same stop (`rt14m`; `rt14k` before it: the decoy test, below) |
+| dragonfly6 | plain | the same stop (`rt14o`; `rt14l` and `rt14n` before it: the typing rate and the plain head, below) |
+| debian13, after the review (2026-12-20) | plain, the pin's bko-rescue | PASS, the same (`rt14r`) |
+| debian13, after the review | full, this branch's bko-rescue (`HT_RESCUE_BIN`, ca63e24065ab) | PASS, the same (`rt14t`; `rt14s` before it: the Done race, below) |
+| freebsd15, after the review (2026-12-20; this branch's bko-rescue and bko-holt put on the image, `HT_RESCUE_BIN` and `HT_RESCUE_HOLT`, built natively from the `rt14-wt` copy just after f4191baf, FreeBSD's bko-holt again from it 63 s before 477afb75 was committed: "Provenance", below) | plain | PASS: restore, mtree, boots, health, dumps agree (`rt14z`, Chopin; `rt14x` before it: the status check, below) |
+| freebsd15 | full (vt100, ASCII, no colour) | PASS, the same (`rt14z`; `rt14v` before it: the ashift sysctl's warning, below; `rt14x`: the status check) |
+| openbsd8 | plain | PASS (`rt14x`, Cage; `rt14v` before it: Review's choices, below) |
+| openbsd8 | full | PASS (`rt14w`, Copland; `rt14v` before it: the Which backup? race, below) |
+| netbsd11 | plain | PASS (`rt14x`, Chopin; `rt14v` before it: Review's choices) |
+| netbsd11 | full | PASS (`rt14y`, Chopin; `rt14v`: the Which backup? race; `rt14w`: the zfs module's line, below) |
+| dragonfly6 | plain | PASS (`rt14w`, Clementi) |
+| dragonfly6 | full | PASS (`rt14w`, Czerny) |
+| omnios60 (illumos, ZFS root, two inactive boot environments; this branch's bko-rescue and bko-holt built natively from the copy after 17cda837, put on the image) | plain | PASS: restore, mtree (the boot environments too), boots, health, dumps agree (`rt15i`, Chopin; before it `rt15a`, `rt15c`, `rt15e`, `rt15g`: below) |
+| omnios60 | full (vt100, ASCII, no colour) | PASS, the same (`rt15j`, Chopin; `rt15d`, `rt15f`, `rt15h` before it) |
+| haiku6 (Haiku, BFS; the same) | plain | FAIL in bko-holt's load: machine, password, backup, Disks, Review, Restore, then Make filesystems failed (below; `rt15b`, Chopin, and again `rt15k` with the final harness; `rt15a` before it: bash's bracketed paste) |
+| haiku6 | full (vt100, ASCII, no colour) | the same stop at Make filesystems, every screen before it within the profile (`rt15c`, Chopin) |
+| freebsd15, netbsd11, openbsd8, dragonfly6, omnios60, after the second review (2026-12-20; the committed harness, 7f8f0462; the same binaries) | plain and full | PASS, each the same as before (`rt16a`: Cinqcent, Chopin, Cage, Copland, Clementi, Czerny; below) |
+| haiku6, the same | plain | the same stop at Make filesystems (`rt16a`, Chopin); full not run again |
+| haiku6, after the fixes of "Haiku: the restart after partitioning" (2026-12-20; this branch's bko-holt 110440c9a434 and bko-rescue 48bbd27124fb, built from the copy, put on the image) | plain | PASS: Review, Restore, Restart to go on after partitioning, Restart pressed, then after the restart the same machine, backup and disks, Resume's Go on, Done; the backup's disk scsi_2_3_0 refused ("holds the backup being restored") on both passes; mtree (the boot stage's 5 lines), boots by itself, health, 0 dump differences (`rt17f`, Chopin; `rt17a`-`rt17e` before it, below) |
+| haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt17f`, Chopin) |
+| haiku6, after the review of 602cbef6 (2026-12-20; the copy at e83e39e6, its bko-holt 86566aa14ac6 and bko-rescue c62e271aaff8 built natively from it on Chopin, put on the image) | plain | PASS: Restart to go on after partitioning (bko-holt's restart mark: `restart_needed` before format, "carries on from Make filesystems"), Restart, the disks under the same names after it, the mark and records read back, Resume's Go on (Review: "Nothing is erased: the restore goes on from Make filesystems"), format to close and nothing of partition's in bko-holt's log after the restart, Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt18a`, Chopin; kept in /bkoscratch/holttest1d/rt18a) |
+| haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt18a`, Chopin) |
+| haiku6, after the review of e83e39e6 (2026-12-20; the copy at 6e19efaa, its bko-holt a3c49bab4706 built natively from it on Chopin, bko-rescue c62e271aaff8 as `rt18a`'s (rescue/ unchanged), put on the image) | plain | PASS: Restart to go on after partitioning, Restart, Resume's Go on after the restart (format, mount, restore, boot, close in the resumed log, each stage after format ours by `format.began`'s boot), Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt19a`, Chopin; kept in /bkoscratch/holttest1d/rt19a) |
+| haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt19a`, Chopin) |
+| haiku6, the boot by its identity (2026-12-20, "Haiku: the boot's identity"; bko-holt 2c1c78f22083 built natively from the copy on Chopin, bko-rescue c62e271aaff8 as `rt19a`'s, put on the image) | plain | PASS: Restart to go on after partitioning (the restart mark's `boot_id`), Restart, Resume's Go on after the restart, Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt20a`, Chopin; kept in /bkoscratch/holttest1d/rt20a) |
+| haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt20a`, Chopin) |
+| haiku6, after the review of 440d50a1 (2026-12-20, "Haiku: the boot's identity, after the review of 440d50a1"; bko-holt ce67b1afb2d5 and bko-rescue d240adf4fa68 built natively from the copy on Cinqcent, put on the image) | plain | PASS: Restart to go on after partitioning (the restart mark's `boot_id` and, for an older bko-holt, `boot SECS`), Restart, Resume's Go on after the restart, Done; the backup's disk scsi_2_3_0 refused; mtree (the boot stage's 5 lines), boots by itself, boot state, health, 0 dump differences (`rt21a`, Cinqcent; kept in /bkoscratch/holttest1d/rt21a) |
+| haiku6, the same | full (vt100, ASCII, no colour) | PASS, the same (`rt21a`, Cinqcent) |
+
+**Found.**
+
+- *bko-holt, fixed after the review (holt/src, 2026-12-20; ac3f201d and
+  3516540a, reviewed after, below):* on FreeBSD (and every system
+  `other/load.rs` scans: NetBSD, OpenBSD, DragonFly, illumos), `plan --json`
+  without `--map` refuses every disk as `backup_drive` ("holds the backup
+  being restored") when the local repository is on any mount but `/`.
+  `holds()` (load/target.rs, the `t.b.devno == m.devno` test) compares
+  device numbers that the BSD scan never fills in (`Mount::default()`, an
+  empty `devno`, and the same on each disk), so every disk "holds" the
+  repository's mount.  Load with `--map` doesn't ask, which is why HoltTest1
+  `+img` never saw it; bko-rescue lists candidates from the plan, so with a
+  backup on a USB disk it can restore nothing on the BSDs.  Fixed: an empty
+  devno never matches, so only the names do there (the disk whose partition
+  the mount names still holds it); Linux's numbers are never empty, so
+  nothing changes there (`an_empty_device_number_holds_nothing`).  The BSD
+  runs pass the chooser with it put on the image (below).
+  Its review found the names too few: a repository on what's stacked on
+  the USB disk (OpenBSD softraid, NetBSD cgd or RAIDframe, FreeBSD ZFS on a
+  GPT or disk-id label, DragonFly's /dev/serno/ link) named no disk, so
+  that disk was offered.  Fixed: the BSD scan reads what's stacked
+  (`bioctl softraid0`, `cgdconfig -l`, `raidctl -s`, `kern.geom.conftxt`,
+  the pools' `zpool status -P` paths, devfs links), counts such a mount as
+  the disk's (in use), and records its mount points on the disk
+  (`TargetDisk::mounted`), so the backup's disk is `backup_drive` there as
+  on Linux, not `in_use`.  Refusals only; Linux's scan is unchanged
+  (other/load.rs tests: softraid, cgd and RAIDframe, a gpt-label pool,
+  serno).
+- *Console, fixed after the review:* a boot run whose console script died
+  before it wrote `ended` kept every other console on "menu busy" for good;
+  the script now leaves its pid in the mark, and a dead one ends the wait
+  (`boot_run_going`).
+- *Image, for the user (stick/freebsd):* the FreeBSD image doesn't preload
+  zfs.ko, so the first ZFS command (bko-holt's plan, at Disks) loads it and
+  the kernel prints `ZFS filesystem version: 5` and the pool version on its
+  console, the serial line, over bko-rescue's full screen (`rt14i`: the
+  interpreter's fault, the last cell written).  bko-rescue's 60 s repaint
+  mends it for a person; preloading it (`zfs_load="YES"`) would keep it off.
+  The harness loads it before driving, and says so, and when the image
+  hadn't loaded it the ok line carries it as a known finding: a full-mode
+  PASS on freebsd15 doesn't show what the image's console looks like.
+- *bko-holt, minor:* on NetBSD the plan lists the rescuer guest's disk (24
+  GiB to the kernel, grown by `qemu-img resize`) as 17.2 GB, the size its
+  stale disklabel records, not the drive's.
+- *Harness, fixed:* the serial getty's restart killed img-boot.py's sshd (it
+  was in the getty's unit); BSD's `sshk` takes its script on stdin, so the
+  launcher goes by `put`; the decoy check told an unanswered ssh from a
+  lost filesystem, and on the BSDs reads the label with tr(1), not
+  strings(1) (NetBSD's image failed the strings test, `rt14k`; tr passed, `rt14m`); the Done box was read at its title, before its body; a run
+  whose bko-rescue didn't reach Done skips verify (it would boot an empty
+  disk); on DragonFly the driver types at boot-test.py's 960 bytes a second,
+  as its sio drops faster input (`rt14l` lost the end of the profile line);
+  `testvm/rescue/drive.py` finds plain mode's head when it comes split
+  across reads, as a 9600-baud line gives it (`rt14n`: the screen got its
+  `\r`).
+- *The review's fixes (2026-12-20):* on Linux the decoy's blkid exit comes
+  back beside its output, so a decoy wiped (blkid's 2) is a FAIL and only an
+  unanswered ssh a HARNESS (as the BSDs' reachability test first); the
+  driver puts each `--map` pair on the old disk whose row names its source
+  (`by_row`: by position only where rows show models; a row count other
+  than the map's, a disk the map leaves out, stops it); ht1.sh refuses at
+  the start what the variant isn't built for (UEFI, arm64, `HT_FIT`,
+  `HT_REFORMAT`, `HT_POOLS` and truenas mirror's own, `HT_THROUGH`,
+  `HT_RESUME`, `HT_QUICK`), never runs with them dropped; every file put on
+  a Linux image is checked by its sha256 before the rename, as on the BSDs;
+  the ok and FAIL lines name the bko-rescue driven (its version, which has
+  no commit, its sha256's head, the pin's or `HT_RESCUE_BIN`'s).  The first
+  run with this branch's bko-rescue (`HT_RESCUE_BIN`, `rt14s`) stopped at
+  Done on a harness race: the keys line's head came in one read and the
+  blanks over Restoring's longer line in the next, and the driver looked
+  for Cancel between them; it now reads the redraw to its end first.
+
+- *The BSD runs after the review (2026-12-20):* one guest each of FreeBSD,
+  OpenBSD, NetBSD and DragonFly, plain and full, all PASS, with this
+  branch's bko-rescue and bko-holt put on the pin's image (ht1-bsd.sh's
+  `HT_RESCUE_BIN` and `HT_RESCUE_HOLT`; no image built, no bin refreshed).
+  On the way:
+  - *bko-holt, fixed (477afb75):* on FreeBSD 15 the pool's create set the
+    least ashift by `vfs.zfs.min_auto_ashift`, whose every use prints
+    "WARNING: sysctl vfs.zfs.min_auto_ashift is deprecated" on the kernel's
+    console, over bko-rescue's full screen (`rt14v`: screen.py's fault at
+    Make filesystems).  It sets `vfs.zfs.vdev.min_auto_ashift` now, the old
+    name only where that isn't; the same ashift, restore output unchanged.
+    Reviewed after (below).
+  - *Image, for the user (stick/netbsd):* NetBSD's image doesn't preload
+    the zfs module either, and bko-holt's plan loads it on a source with no
+    pool too: "ZFS filesystem version: 5" in the screen's last cell
+    (`rt14w`).  The harness loads it first, as on FreeBSD, and the ok line
+    carries it as a known finding.
+  - *bko-holt, minor:* after close has exported a pool, `load --only
+    status` says format "not done (not made yet: zroot/...)" and assemble
+    "missing: pool zroot" beside "next: nothing; every stage is done":
+    status can't see an exported pool's datasets, and says not done rather
+    than unknown.  The harness takes it as a note (`rt14x`).
+  - *Harness, fixed:* a `${V:+...}` holding an apostrophe in ht1-bsd.sh's
+    note line was a "bad substitution", which ends bash's phase loop with no
+    FAIL said: `rt14u`'s eight runs said RESULT PASS with no rebuild and no
+    verify.  ht1.sh and ht1-bsd.sh now count the run's phases.tsv rows, and
+    a run short of them is a harness FAIL.  The driver read Which backup? at
+    its title, before the list was drawn (`rt14v`, netbsd11 and openbsd8 at
+    115200 baud); it waits for the list now, and reads Disks, the chooser's
+    return and Review once the redraw has ended.  Plain Review has no
+    `a) Advanced` where no reformat is possible (the BSDs): "Choose [r, c,
+    b]" (`rt14v`).
+
+- *illumos and Haiku (2026-12-20, Chopin):* ht1-bsd.sh's rescue blocks
+  now take both.  Haiku's launcher is `stick/haiku/console` and
+  `on-serial.py` under `/boot/system/non-packaged/lib/backotter`, its
+  bko-rescue in `/boot/system/non-packaged/bin`, and the image reboots
+  into them (its BFS root is writable).  illumos' root is the boot archive
+  in RAM, so a reboot would lose the launcher: the run's sshd, which
+  img-boot.py started from the serial console's shell and so in that SMF
+  instance's contract, is started again under `ctrun` in a contract of its
+  own (img-boot.py's own sshd line: the image has no `pargs`, `rt15c`),
+  checked to be outside the instance's (`svcs -p`), and rescue-drive.py
+  restarts `backotter/console:serial` from that shell, as Linux's getty.
+  Each file put on the image is hashed by reading it back over SSH (the
+  illumos image has no sha256 tool, `rt15a`).  On the way:
+  - *bko-holt, for the user (Haiku; fixed 2026-12-20, "Haiku: the
+    restart after partitioning", below):* `load --through close` can't restore
+    Haiku in one go.  Its plan says, after partition, "Haiku publishes a new
+    table's partitions only at boot: restart this system before the format
+    stage", but the load goes on, and Make filesystems fails: "mkfs: Failed
+    to get disk device for path /dev/disk/scsi/2/1/0/0: No such file or
+    directory" (`rt15b` plain, `rt15c` full).  bko-rescue's Failure screen
+    then offers Help, Try again, Shell, Report and Power off: no restart,
+    and nothing tells the person one is needed.  HoltTest1's Haiku runs
+    pass because the harness reboots between partition and format.  Not
+    tried: a restart from bko-rescue's shell and Go on after it.  The fix
+    is a design choice (bko-holt stopping after partition on Haiku with a
+    "restart, then Go on" the screens can show, or bko-rescue running the
+    stages itself there).
+  - *bko-holt, for the user (Haiku; fixed 2026-12-20, below):* the disk holding the backup is offered
+    as a target: Disks lists the rescuer's disk mounted at the repository
+    (`scsi_2_3_0`) as "Not used ... befs Haiku", and the chooser offers it
+    ("3) scsi_2_3_0, 25.8 GB, no serial: bigger").  `holds()` can't name it:
+    Haiku's mounts come from df as `/dev/disk/scsi/2/3/0/0`, which
+    `resolve_name` takes down to its last component, `0`, while the
+    partition is named `scsi_2_3_0_0` (other/haiku.rs `part_name`).  illumos
+    refuses it ("holds the backup being restored").  Refusals only; not
+    fixed here (holt/src).
+  - *bko-holt and bko-rescue, for the user (illumos):* the plan reports no
+    serial for the virtio disks (illumos knows them: the harness names its
+    disks by them) and the same model for each, so the chooser's rows for
+    the target and the decoy, both 16 GiB, were the same, "Virtio Block
+    Device, 17.2 GB, no serial" (`rt15e`).  Full screen tells them apart
+    by the contents line under each row (blank, or the decoy's pool);
+    plain mode's rows have none, so a person there couldn't tell which
+    disk is erased, and Review's "type its size and name" is the same for
+    both.  The harness now makes the illumos decoy 2 GiB bigger, and
+    rescue-drive.py picks a target by its size (`--target-size`) where no
+    row names it: a person's way when only sizes differ.
+  - *Harness, fixed:* Haiku's /bin/sh is bash, whose bracketed paste sent
+    `ESC [ ?2004l` after the driver's exit line from bko-rescue's shell,
+    after `begin()`, which the profile doesn't allow (`rt15a`): the driver
+    turns it off in that shell first.  A rescue run that stops before Done
+    for the harness's own reasons now skips verify too, as one whose
+    bko-rescue didn't reach Done.  The target sizes come from the source
+    images (`rt15g`: `qemu-img info` on a target QEMU holds fails).
+
+- *The second review (2026-12-20):* the BSD PASS runs above had used
+  earlier, uncommitted harnesses (each run's `logs/manifest.txt` hashes the
+  ht1-bsd.sh it ran: only freebsd15's `rt14z` ran 579c8465's), and no
+  manifest said which rescue-drive.py ran.  Done after it:
+  - *Reviews of the holt/src commits* (High, read through, the 2309-test
+    holt suite run once after, 0 failed, cinqcent): 477afb75 (the ashift
+    sysctl) has no correctness fault.  Its post step's `[ -z "$ak" ]` is
+    dead on FreeBSD (FreeBSD never takes `under_hostid`, whose EXIT trap is
+    what such a guard is for, and `ak` is always set before the create),
+    and with neither sysctl there the create still fails with sysctl's own
+    error, as before; left as they are (a change re-keys seven golden plans
+    and needs FreeBSD's bko-holt built again, for no difference).
+    3516540a (the backup's disk under what's stacked on it, 460 lines of
+    other/load.rs) has none either: `TargetDisk::mounted` is filled only by
+    the BSD scan and read only by `holds_mount`, for `backup_drive`; the
+    stack walk (`Stacked::on`) can't loop (a seen list); a dataset of a
+    pool the load itself owns lands in `mounted` too, but only an exact
+    match with the repository's mount point refuses, so it refuses nothing
+    a target needs.  Refusals only; restore output unchanged.
+  - *Driver, fixed:* at the full-screen chooser the rows were read 0.5 s
+    after its title, and a target row not drawn yet fell through to the
+    size pick; with `--target-size` on every BSD and the decoy the target's
+    size there, a lone decoy row would have been its one match (a FAIL at
+    the decoy check, not a false PASS).  The chooser is read once its
+    redraw has ended, a size pick (`full_pick`, `plain_pick`) is made only
+    for a target that has a `--target-size`, and ht1-bsd.sh gives one on
+    illumos alone, where the decoy is 2 GiB bigger.
+  - *Harness:* a rescue run's `logs/manifest.txt` now hashes the
+    variant's own inputs too (rescue-drive.py, config-part.py, img-boot.py,
+    drive.py, screen.py, the launchers); the status check's exported-pool
+    test is a function (`rescue_status_exported`) with cases in
+    ht1-bsd-test.sh; test_rescue_drive.py checks `gb` against plan.rs's and
+    demo.rs's own Rust test values, and the size pick, the chooser rows,
+    Review's plain choice and Which backup?'s list.  Not unit-tested: the
+    phases.tsv count guard (exercised by every run below, its failure path
+    by none) and the illumos `ctrun`/`svcs` script.  The phase-count guard
+    stays in the rescue blocks only: in a plain, img or other cell it would
+    re-key that cell (a `t2-only` block keys only its variant).
+  - *Provenance:* the build records name the copy (`src`
+    ~/backotter-work/rt14-wt), not a commit.  bko-rescue for the four BSDs
+    was built on Chopin at 00:36-00:38Z and their bko-holt on Cinqcent at
+    00:39-00:41Z, after f4191baf (00:31Z); FreeBSD's bko-holt again at
+    01:07:53Z, 63 s before 477afb75 was committed (01:08:56Z), from its
+    tree; illumos' and Haiku's at 01:35-01:43Z, after 17cda837.  holt/ and
+    rescue/ haven't changed since 477afb75, and Chopin's copy matched the
+    branch head for them before it was refreshed; the build logs show
+    build-holt's port lock, not the cmp-run.sh reservation.  The runs below
+    use those same binaries (the sha256s in their ok lines).
+  - *Again from the committed harness* (`rt16a`, from the copy at
+    7f8f0462, its `COMMIT` in the manifest's tree line, ht1-bsd.sh
+    56e4b30e1d61, rescue-drive.py ad24020d6834): RESULT PASS with 4
+    phases.tsv rows, bko-rescue's PASS over the serial console, mtree,
+    boots by itself, health and 0 dump differences for freebsd15 plain and
+    full (Cinqcent; the zfs module and exported-pool notes as before),
+    netbsd11 plain and full (Chopin; the zfs note), openbsd8 plain (Cage)
+    and full (Copland), dragonfly6 plain (Clementi) and full (Czerny);
+    omnios60 plain (Cinqcent) and full (Chopin) PASS the same, both inactive
+    boot environments' mtree, the old one booted and judge.py bes too, the
+    target picked by its size (`--target-size`); haiku6 plain stops at
+    Make filesystems as `rt15k` did, its chooser passed by the disk's name
+    (no `--target-size` there now).  haiku6 full wasn't run again.
+
+**Haiku: the restart after partitioning (2026-12-20, the user's "Fix
+both").**  Haiku publishes a new table's partitions only at boot.
+
+- *bko-holt:* a writing run whose stages go past partition stops after
+  partition's `stage_done` on Haiku: a `restart_needed` event (`stage`,
+  `next`, `why`) and `end` with exit 6 (`EXIT_RESTART`; holt-json.md's exit
+  table and events), and in text mode the same words on stderr.
+  `--only partition` and a dry run don't stop.  Its partition records in
+  `RUN_DIR` (`/var/run/bko-holt`, on Haiku the boot volume's
+  `/boot/system/var/run`) last across the restart (`rt17d`: the record
+  read back after it).  Haiku's MBRs carry no disk signature (0, which
+  `TargetDisk::is_ours` takes for no identity), so after the restart Go
+  on's plan refused the target as "not blank (a partition table); give
+  --erase" (`rt17c`); on Haiku only, this session's record of the table
+  load wrote, with that table on the disk, now makes the target the
+  layout's (`recorded_ours`); elsewhere refusals are as before.
+- *bko-rescue:* `judge` takes `restart_needed` with end 6 and exit 6, and
+  nothing failed, as `End::Restart` (anything less is a Failure as
+  before).  Its screen, "Restart to go on" (10c): the stages (Make
+  partitions ticked), why (Haiku sees new partitions only after a restart;
+  nothing has failed), and what to do (leave the stick in, Restart, then
+  the same machine, backup and disks, and Go on carries on from Make
+  filesystems); Restart (at once: the stick is meant to stay in), Shell,
+  Power off.  The session's secret files are wiped first, as at any end
+  (on Haiku bko-rescue's session is in RAM, `session_base`, so the restart
+  loses them anyway; bko-holt's own `RUN_DIR` is the one on the boot
+  volume).  Haiku's restart and power off are `shutdown -r -q` and
+  `shutdown -q`, as the launcher's menu.
+- *Go on after the wipe:* Go on runs its stages one by one, each built at
+  Review with the session's secrets, so once boot's `keys_done` wiped
+  them, close's run still named the password file and bko-holt refused it
+  ("--password-file ...: isn't there", `rt17e`; on any platform, not only
+  Haiku).  Before a run built before the wipe that carries a secret, the
+  runs left are now made from a new plan with none, as Try again does
+  (the same disks, else Disks; a key the plan still asks for, typed
+  again).
+- *Runs:* `rt17a` (the backup's disk still offered: df's wrapped line,
+  `/tmp`'s link), `rt17b` (the driver read the launcher's reset after
+  Restart), `rt17c` (Go on refused: "the target isn't blank"), `rt17d`
+  (the records read after the restart), `rt17e` (close's run named the
+  wiped password file), then `rt17f` plain and full PASS.
+- *The backup's disk:* Haiku's mounts name a partition by its node,
+  `/dev/disk/scsi/2/3/0/0`, which isn't a link, so `resolve_name` took it
+  to its last component, `0`; on Haiku every `/dev/disk` node form now
+  names the scan's disk or partition (`haiku::dev_name`: `scsi_2_3_0_0`,
+  a raw node its disk, `virtual/virtio_block/...` and `ata/.../master`
+  the same).  On the image that alone wasn't enough (`rt17a`'s df and plan,
+  logs/rescue-plan.txt): `/tmp` there is a link to
+  `/boot/system/cache/tmp`, df names the repository's volume by that path,
+  too long for df's 17-character column, so it wraps (a padding line
+  before its type's line) and load's scan read no mount at all.  The scan
+  now reads df's wrapped lines (`parse_df_wrapped`; the report keeps
+  `parse_df`'s reading, as a change there would change the layout a backup
+  records: for the user), and on Haiku the repository's mount is found by
+  its real path too.  Refusals only; Linux's and the BSDs' paths go as
+  before.
+- *Harness:* rescue-drive.py answers Restart to go on by pressing Restart
+  (sent, not read back: the launcher's reset after it is no screen of
+  bko-rescue's, `rt17b`) and exits 3; ht1-bsd.sh then waits for the
+  restart, readies the disks and the repository again, saves status and
+  the records (logs/rescue-status-restarted.txt), and runs the driver
+  again with `--resume`, which requires Resume's Go on and goes on to
+  Done (the first pass in logs/rescue-1).  `--backup-disk` (the last
+  disk's name; not on illumos, whose rows show models) requires a "Not
+  offered: NAME ...: holds the backup being restored" line and fails a
+  chooser that offers it.
+
+**After the review of 602cbef6 (2026-12-20).**  Ten findings; what changed:
+
+- *The restart, by what the system can see, not the run's shape (found
+  high):* the stop after partition fired only in a `--through` run that
+  ran partition, so bko-rescue's Start again (`--only partition`, then
+  `--through close`, partition skipped as done), Try again and Go on
+  (`--only STAGE`) reached Make filesystems unrestarted.  Now a committed
+  partition stage on Haiku writes a restart mark, `RUN_DIR/partitioned.boot`
+  (`status::restart_marker`: the layout and targets, `boot SECS`, when this
+  boot began, by `sys::boot_time`; since "Haiku: the boot's identity",
+  below, `boot_id ID`, and at the stage's end `heads TGT SHA`),
+  as it begins and again at its end; any later stage of a committed run is
+  refused while the mark names this boot (within 5 s), whatever the run:
+  `restart_needed` (`next` the stage it would have run) and exit 6.
+  `--only partition` still ends 0 (HoltTest1's Haiku stages restart after
+  it, as before).  bko-rescue: Restart to go on names that stage
+  (`End::Restart { next }`, no fixed Make filesystems); fixture
+  `app-rec-goon-restart` (Go on's `--only assemble` refused for the
+  restart).
+- *recorded_ours (found high and medium):* a record (node and size only:
+  Haiku's scan gives no serial) and the layout's table were enough, so a
+  restart that brought the source's own disk up under the target's node
+  would have been formatted without --erase.  The reviewer's fix (no
+  signatures, as `as_partition_left_it`) would refuse every Go on after
+  format (BFS has no UUID) and every target whose old partitions survive
+  Haiku's partition stage, which zeroes nothing.  Instead the target must
+  still begin as the partition stage left it: the restart mark's heads
+  (SHA-256 of each recorded partition's first 64 KiB, read from the raw
+  node) match now; or a format stage of this layout onto it has begun
+  since (`RUN_DIR/format.began`, written as a committed format stage begins
+  on Haiku, removed by a partition stage).  Both marks are the latest
+  partition stage's (it rewrites them), which ties a record to that
+  stage, not to months-old leftovers of another; the docs no longer call
+  Haiku's records "this session's".  Left: a disk renamed onto the target's
+  node by a second reboot after format, holding a copy of the same
+  layout, is not told apart; a target whose old BFS Haiku mounts at boot
+  is refused after the restart (heads changed, or held), not formatted.
+- *The backup's disk on every node form (found medium):* `dev_name` names
+  a logical partition's node (0_1, 1_0) or one after an empty slot as no
+  scanned partition (the scan names partitions by the table's numbers).
+  `holds` on Haiku now also takes any node in the disk's own directory
+  (`haiku_node_of`), with tests for 1_0, 0_1 and a gap; the scan's own
+  `mounted` already matched them by its name prefix.  `dev_name`'s comment
+  says what it is.
+- *df's wrapped lines (found low):* load's scan sees every mount point
+  past 17 characters on Haiku now, the backup's and load's own under
+  --target (`/mnt/bko-target/boot/efi`), for every stage: documented at
+  `parse_df_wrapped`; nothing it writes changes.
+- *Harness (found medium):* after the restart ht1-bsd.sh refuses to go on
+  when the disks came up under other names (the driver's `--map` and
+  `--backup-disk` were worked out before), and fails a resumed pass whose
+  part of bko-holt's log partitions or erases (`logs/rescue-load-resumed.log`);
+  rescue-drive.py's resumed pass requires Go on's Review (nothing erased,
+  not from Make partitions; test in test_rescue_drive.py).  The post-restart
+  Go on in bko-rescue is `app-rec-goon`'s flow (Go on from assemble, each
+  stage alone, no --erase); the Haiku-only parts (the restart mark,
+  `recorded_ours`) are bko-holt's unit tests.
+- *Evidence (found medium):* `rt17a`-`rt17f` were deleted from Chopin by
+  the earlier cleanup (checked 2026-12-20: no `rt17*` there), so rt17f's
+  claims had no logs; `rt18a` (the table above, plain and full PASS with
+  these fixes) replaces them, and its run directories are kept.
+- *Not changed:* `replan_after_wipe` applies on every platform (the bug,
+  close's run naming the wiped password file, is any platform's), covered
+  by `app-rec-wiped-keys` (Linux's fixture); no farm Go on run on Linux,
+  the BSDs or illumos was made.  Restore output: nothing here writes into a
+  restored tree or changes a command's bytes; the marks are in `RUN_DIR`.
+
+**After the review of e83e39e6 (2026-12-20).**  One finding (high):
+`recorded_ours` took `format.began` (the layout and the pair, nothing of
+the disk) as enough for every run after format began, across boots.  A
+format, mount or restore that failed or stopped, a restart, and another
+disk of the size with the layout's table under the target's node (the
+source's own, its data) would have been ours: Go on's `--only format`
+would have run `mkfs -t bfs` on it without --erase, or mount and restore
+written into it.  Now (6e19efaa) `format.began` carries the boot it began
+in (`boot SECS`, as the restart mark), and once format's read-back shows
+it done, a `heads TGT SHA` line per target (what format made,
+`partition_heads`).  `recorded_ours` takes it only while it names this
+boot (no restart since, so the node is still that disk: Go on's later
+stages and Try again in the same boot), or while the target begins with
+format's end heads (a restart before anything else wrote there); else, as
+before, the restart mark's heads (a format that wrote nothing yet).  After
+a restart past those (a format that didn't end, a mount's or restore's
+writes) nothing on the target tells it from another disk with the
+layout's table, so it is refused without --erase: Start again, not Go on.
+This also closes the 602cbef6 review's "Left:" case (a disk renamed onto
+the target's node by a second reboot after format).  Unit tests: the
+finding's case refused, ours in format's boot, ours after a restart by
+format's end heads and not once they change, another layout's
+`format.began` not ours; format.began's boot line as format begins, and no
+heads after a format that didn't end.  haiku6 plain and full again with it
+(`rt19a`, the table above): PASS.  Restore output: unchanged.
+
+**Haiku: the boot's identity (2026-12-20, the user approved the fix).**
+Which boot a mark or the lock was written in was the clock less Haiku's
+system_time() (`sys::boot_time`), matched within 5 s.  A clock step of
+more than 5 s within one boot (a time sync, the user's `date`) made it
+look like a restart: format would run before Haiku had published the new
+table, and mkfs could write at the old partitions' extents; a clock reset
+to the same time at every boot (no RTC battery, a VM's fixed clock) made
+every restart look like none, so the restore was refused for a restart
+forever.  Now a boot is told by its identity (`sys::boot_id`, `BootId`):
+16 bytes of the random source (`recovery::random_bytes`), 32 hex digits,
+kept as the target of a symlink, `/.bko-holt-boot-id`, in Haiku's root.
+That root is rootfs, in memory, made anew at every boot (the volumes are
+mounted under it; checked on haiku6: `df /` says rootfs, its links dated
+at the boot, and a symlink can be made there), so the link is gone after
+any restart and nothing but a restart removes it.  The first caller in a
+boot makes it (`symlink` makes it or fails if it is there, so of two at
+once one makes it and the other reads that), every later one reads it; a
+link there that names no identity is an error and is left alone.  Its
+users: the restart mark and `format.began` carry `boot_id ID` in place of
+`boot SECS` (`status::restart_mark_text`); `partitioned_this_boot` says
+`ThisBoot::{Yes, No, CantTell}`; `format_began_this_boot` is true only for
+this boot's identity; the lock line carries `"boot"` and a lock of another
+boot is stale whatever its pid (`exec::holder_since`; the lock's mtime
+against the clock's boot is gone).  Fail safe, for what an older
+bko-holt left on the stick: a restart mark with no `boot_id` (`boot SECS`)
+can't say whether a restart came since, so a committed stage after
+partition writes nothing (`commit_refused`, exit 1, "run the partition
+stage again (it erases the targets), restart, then go on"; the partition
+stage itself still runs and writes the mark anew); an older
+`format.began` names no boot, so `recorded_ours` goes by the heads alone,
+as after a restart; a lock with no `boot` goes by its pid, as elsewhere.
+Where the identity can't be had on Haiku (rootfs refusing the link, no
+random source), a committed stage from partition on writes nothing
+(`commit_refused`); a dry run is unchanged.  holt-json.md's exit 6 and
+`commit_refused` rows say so.  Unit tests: `boot_id_made_once_then_read`
+(made once and read back, a failing source, a foreign link or file left
+alone, eight threads at once get one identity), the restart test's marks
+by identity, an older mark refused for assemble in this boot and another
+and the partition stage rewriting it, no identity refusing partition and
+assemble (a dry run not), the lock by its boot, `recorded_ours` with an
+older `format.began`; on Haiku itself `haiku_boot_id_kept_in_rootfs`.
+On haiku6 (a kept build guest on Chopin, the copy's bko-holt built in it):
+the link absent at first, then one identity for every call in the boot,
+the same after the clock was set a day ahead and then back to 2017, and a
+new one after `shutdown -r` (the link gone at boot, made anew).
+`boot_id_made_once_then_read` passes there too (three of the Linux
+fixtures' tests don't run on Haiku: its scan, a full disk; nothing of the
+boot's).  RT14 again with this bko-holt (2c1c78f22083) and `rt19a`'s
+bko-rescue (c62e271aaff8; rescue/ unchanged since) put on the image
+(`rt20a`, the table above): plain and full PASS, the restart mark naming
+its boot by `boot_id`.  Restore output: unchanged (the marks and the
+lock are in `RUN_DIR`, the identity in rootfs).
+
+**Haiku: the boot's identity, after the review of 440d50a1 (2026-12-20).**
+Five findings (a sixth entry found nothing), all fixed but one sub-claim.  (1) A lock with no `"boot"`
+(an older bko-holt's, or one written where the identity couldn't be had)
+went by its pid alone on Haiku, where no start time tells a reused pid and
+team ids come out much the same each boot: after a power-off mid-run every
+run could be refused with `lock_held` until the file was removed by hand.
+Now (`exec::holder_since`), where the lock's boot and this one can't be
+compared and the clock's boot is known (Haiku's alone,
+`sys::clock_boot_time`, the clock less system_time(), kept for this and
+nothing that tells a boot), such a lock is stale when it names the run's
+own pid (no lock is the run's yet: `holder` is asked only by a run that
+holds none) or is older than the clock's boot (the older bko-holt's own
+test, no worse than it was); else by its pid.  The finding's claim that
+bko-rescue's Stop would signal that unrelated pid is wrong: `stop_load`
+signals only the pid of the run it started, and only when the lock names
+it.  (2) The fail-safe for an older restart mark was a dead end in the
+TUI: Try again and Resume repeat the refusal, and Failure said to make a
+report.  bko-holt's text now says that again won't change it and how to
+go on from the shell (`--only partition --erase TARGET --commit`, restart,
+then Resume), and bko-rescue's Failure for `commit_refused` says nothing
+was written, that trying again is refused the same way, and that the way
+on is the shell's when what happened says so, else a report
+(`REFUSED_TODO`).  (3) An older bko-holt reads only `boot SECS`: the
+restart mark and `format.began` carry it again beside `boot_id`
+(`status::restart_mark_text`, from `Events::clock_boot`), which this
+bko-holt never reads, so an older one in the same boot stops for the
+restart as before.  (4) The link's folder is checked to be rootfs
+(`sys::fs_name`, Haiku's `fs_stat_dev` and `fs_info.fsh_name`, read at
+byte 456): a root that is a disk's volume would keep one identity for
+every boot, so there the identity is an error (`commit_refused` from
+partition on).  (5) A `boot_id` that is no identity (a torn or edited
+mark) is `ThisBoot::CantTell`, not another boot's.  Unit tests:
+`a_mark_names_its_boot_by_its_identity` (the legacy line beside the
+identity, an older mark and torn ones can't tell), `fsh_name_read_from_fs_info`,
+the lock's cases with a live child's pid and our own (`one_load_at_a_time`),
+format.began with the legacy line (`haiku_stops_after_partition_for_a_restart`);
+on Haiku `haiku_boot_id_kept_in_rootfs` also reads `/` as rootfs and
+`/boot` as bfs.  RT14 haiku6 plain and full again with it (`rt21a`, the
+table above): PASS.  Restore output: unchanged.
+
+**Not done.**  GELI and softraid sources (bko-rescue's passphrases; the driver has `--passphrase-file`),
+UEFI sources (bko-rescue's load writes NVRAM and verify boots a fresh one;
+the run has to carry the NVRAM over or the load has to be told).  The BSD
+and illumos runs' PASS is with this branch's binaries put on the 2026-12-17 images;
+an image round with them is still to come.  UEFI sources and arm64 guests
+are refused by ht1.sh until then.
 
 ## The app on top (later)
 

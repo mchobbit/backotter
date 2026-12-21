@@ -138,7 +138,7 @@ SECOND_SERIAL = {"haiku"}
 KEY_ACCESS = ("linux", "freebsd")
 # The US keyboard's QEMU qcodes for what the release boot types.
 QCODE = {" ": ["spc"], "\n": ["ret"], "-": ["minus"], "_": ["shift", "minus"], ">": ["shift", "dot"], ".": ["dot"],
-         "/": ["slash"], "=": ["equal"], "|": ["shift", "backslash"]}
+         "/": ["slash"], "=": ["equal"], "|": ["shift", "backslash"], "\t": ["tab"]}
 for _c in "abcdefghijklmnopqrstuvwxyz":
     QCODE[_c] = [_c]
     QCODE[_c.upper()] = ["shift", _c]
@@ -792,6 +792,32 @@ def screen_moved(a, b):
     return sum(x != y for x, y in zip(a["px"], b["px"])) / len(a["px"])
 
 
+def shell_keys(bt, text):
+    """The keys that give a shell on the screen's console, from what TEXT (bytes: the serial
+    line's log, or Linux's screen as /dev/vcs1 holds it) shows last of BT.MENU (boot-test.py's:
+    the old menu, bko-rescue's first screen or plain mode's first question).  The old menu (an image
+    from before RT13): item 1, Shell.  bko-rescue's first screen (rescue-tui.md, D7): its shell
+    key, s, after a Tab when no list has the focus (a text field, such as Type a location's,
+    takes the s as typed: Tab moves to a button), as boot-test.py's Console.to_menu; plain mode:
+    s and Enter.  Nothing seen: Tab and s (a list's focus moves to the field, so the next try's
+    Tab and s get the shell)."""
+    last = None
+    for last in bt.MENU.finditer(text):
+        pass
+    if last is None:
+        return "\ts"
+    if bt.OLD_MENU.fullmatch(last[0]):
+        return "1\n"
+    if last[1] is not None:
+        return "s" if b"Arrows" in last[1] else "\ts"
+    return "s\n"
+
+
+# Linux's screen as text (its default entry has no serial console to read the first screen
+# from), a row a line: /dev/vcs1 holds the rows unbroken.
+VCS_TEXT = "sudo -n sh -c 'c=$(stty -F /dev/tty1 size) && fold -w \"${c#* }\" /dev/vcs1'"
+
+
 def type_keys(qmp, sock, text):
     for ch in text:
         keys = QCODE.get(ch)
@@ -935,8 +961,9 @@ def release_boot(a, bt, img, firmware, d, zoo, say):
     Linux (whose default entry has no serial console), an SSH login by key (stick/add-ssh-key.sh
     on IMG, the caller's own copy in the RAM dir; the guest writes only to its overlay).  Then: a screendump must show something drawn (menu-screen); on a
     desktop (FOCUS_CLICK: Haiku) the console's window clicked until the screen shows it active
-    (focus_console, by a USB tablet; nothing typed if it never is); "1" and Enter
-    typed on the keyboard (the screen's console: Shell), then `echo MARK >SERIAL_DEV` with a
+    (focus_console, by a USB tablet; nothing typed if it never is); a shell's keys typed on the
+    keyboard (shell_keys: the old menu's "1" and Enter, or bko-rescue's s, since RT13), then
+    `echo MARK >SERIAL_DEV` with a
     fresh MARK, which must come out of the serial port (keyboard-shell: the shell runs on the
     screen's console); a second screendump must differ from the first (shell-screen).  Linux and
     FreeBSD: an SSH login by key (key-login) and, on Linux, no console=ttyS0 on the kernel's
@@ -1089,7 +1116,13 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
             if not ok:
                 break
         typed = True
-        type_keys(bt.qmp, sock, "1\n")
+        # What the screen's console shows: the serial line's console (the same first screen,
+        # the same stick), or Linux's screen itself, read by SSH.
+        seen_text = read_bytes(log)
+        if plat == "linux" and ssh:
+            r = ssh(VCS_TEXT, 20)
+            seen_text = r.stdout.encode() if r is not None and r.returncode == 0 else b""
+        type_keys(bt.qmp, sock, shell_keys(bt, seen_text))
         time.sleep(4)
         type_keys(bt.qmp, sock, f"echo {mark} >{SERIAL_DEV[plat]}\n")
         t1 = time.monotonic()

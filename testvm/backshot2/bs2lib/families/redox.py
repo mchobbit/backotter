@@ -10,8 +10,26 @@ ESP's neighbours (RedoxFS's partition the edits refuse to resize).  Its own
 rules, as Sculpt OS's: the BIOS boot partition stays where it is (the MBR
 names its sectors by LBA) and the ESP keeps its size.  Not drawn: renumber
 and swap_order (the bootloader looks for RedoxFS by the partition table's
-order; fstab names /dev/vdb3).  Its tier 1 is bs2-offline.sh's to grow
-(_other.TIER1_OFFLINE).
+order; fstab names /dev/vdb3).
+
+Tier 1 (2026-12-20) runs through bs2-offline.sh, as Sculpt OS's: HoltTest1's
+ht1-offline.sh round trip for Redox on a case.  The case backs up its own
+tree, RedoxFS mounted by redoxfs (FUSE, ~/backotter-work/tools/redox/bin)
+from a raw throwaway copy; load runs in the rescuer with redoxfs and
+redoxfs-mkfs installed; the restored disk is judged by fsmeta (no atimes:
+the FUSE driver sets them on every read), by a boot to root's login on its
+serial console (redox/console.py, under SeaBIOS: the guest's firmware) and
+by its dump against the drifted layout.
+- No tier 2: the guest boots by BIOS (its corpus dump's firmware), with no
+  NVRAM to keep.  Nothing boots the restored disk under OVMF either:
+  HoltTest1 never has (ht1-offline.sh boots Redox one way), so a Redox UEFI
+  boot is unproven, not a check to add here.
+- No content drift: content.plan() plants owners, modes (set-uid ones too),
+  hard links, a FIFO and holes on every filesystem, and redoxfs's FUSE side
+  lets no chmod through and writes uid 0 (make-redox.sh, "What was
+  installed"), so a RedoxFS recipe needs what that driver keeps found out on
+  a farm host first.  A --snapshot case's changes between its backups
+  (content.change(): two files and a directory) are made, under umask 022.
 """
 
 from . import _other as O, sculpt
@@ -37,6 +55,5 @@ FAMILY = Family(
     content=O.no_content,
     grow_only=True,
     tier0="plan",
-    tier1=None,
-    tier1_why=O.TIER1_OFFLINE,
+    tier1="offline",
 )

@@ -21,11 +21,12 @@ RescueGrind1 differs, and how to start it. The house rules are in CLAUDE.md.
   images (grind ones), and Bigfoot is the image controller (CLAUDE.md "Two
   controllers", the user, 2026-12-12). The Mac runs no RescueGrind1.
 - **Branch.** D5: a branch `rg1/<YYYYMMDD>` cut from the commit the run
-  starts from (the last OtterGrind1 freeze's frozen head). CLAUDE.md does not
-  name `rg1/` yet: that is the user's edit (D5), needed before the first
-  run. Until then the run uses the `og1/<YYYYMMDD>` branch of the OtterGrind1
-  run whose frozen head it starts from. The script takes `main`,
-  `rg1/<YYYYMMDD>` or `og1/<YYYYMMDD>` and refuses anything else.
+  starts from (the last OtterGrind1 freeze's frozen head). The user approved
+  the `rg1/<YYYYMMDD>` name on 2026-12-20, and CLAUDE.md names it with the
+  `og1/` and `og2/` branches. The run uses `rg1/<YYYYMMDD>`, not the
+  OtterGrind1 run's `og1/` branch. The script takes `main` or
+  `rg1/<YYYYMMDD>`, still also `og1/<YYYYMMDD>` (the stopgap from before
+  the name was approved; not to be used now), and refuses anything else.
 - **The farm claim.** One farm-wide run at a time: the script takes the claim
   as `claim_owner` before anything, refreshes it before every farm step and
   releases it after the report. Never `--force`.
@@ -54,7 +55,7 @@ Example: "until Sunday 16:00" (+0100) on Thu 2026-12-17: report_by
 | `claim_owner` (required) | | The controller's farm-claim label: `linux-og` on Bigfoot. Also the grind world's label on the hosts (`~/backotter-work/rg-<claim_owner>/`). |
 | `report_by` (required) | | ISO UTC; REPORT.md written by then. |
 | `cutoff`, `hard_stop` | report_by - 10 h, + 30 min | As above. |
-| `branch` | `main` | `rg1/<YYYYMMDD>` (or `og1/...`) on Bigfoot. |
+| `branch` | `main` | `rg1/<YYYYMMDD>` on Bigfoot (approved 2026-12-20). |
 | `head` | the branch head | The commit cycle 0 builds from (D5: the OtterGrind1 frozen commit). |
 | `platforms` | all seven | Comma list. |
 | `layers` | `L1,L2,L3,L5,L6` | L4 is refused until RT13 and RT14 are built (below). |

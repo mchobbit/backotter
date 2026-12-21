@@ -86,9 +86,6 @@ EXCLUDE = {
     "steamos3": ("later", "nothing of BackShot2 is written for or run on SteamOS yet: two slots of one disk, each with "
                           "a read-only btrfs root and its own efi and var partitions, and /etc an overlay on /var "
                           "(docs/design/steamos.md): a later lane"),
-    "freebsd15-geli-ufs": ("A4", "its GELI providers' key slot 1 holds a passphrase: load refuses the layout without "
-                                 "--key-file vtbd0p3:1=FILE (and vtbd0p4's), which no BackShot2 case carries yet "
-                                 "(tier 0 run locally 2026-12-17: 200 of 200 refused so): A4's next step"),
     "debian13-4kn": ("later", "a disk of 4096-byte sectors (OtterGrind1 r4 C-GUESTS, 2026-12-04): nothing of BackShot2 "
                               "is run on one yet, its geometry edits and saved rescuer states are 512-byte disks': "
                               "a later lane"),
@@ -252,6 +249,9 @@ def classify(name):
             return Class(name, SKIPPED, piece, why)
         return Class(name, TIER0, fam.piece, f"{fam.name}: {fam.tier1_why}")
     if name not in holt_sources():
+        if fam.tier1 == HT1_BSD:   # (omnios58's two: ht1-bsd.sh's case mode is HoltTest2's guests')
+            return Class(name, TIER0, fam.piece, f"{fam.name}: not a HoltTest2 source (testvm/test2/classes.json "
+                                                 "holt.families): ht1-bsd.sh's case mode runs HoltTest2's guests only")
         return Class(name, SKIPPED, "later", "not a HoltTest2 source (testvm/test2/classes.json holt.families): "
                                              "ht1.sh, which runs tiers 1 and 2, doesn't take it; a later lane")
     if name in EXCLUDE:

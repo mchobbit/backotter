@@ -63,6 +63,44 @@ JSON_RUN=""
 ESPFMT=""
 [[ $VARIANT != espfmt ]] || ESPFMT=1 VARIANT=img
 # t2-only-end
+# t2-only: rescue
+# "rescue" (docs/design/rescue-tui.md, RT14; ht1.sh's, which says more): an +img run whose
+# rebuild is bko-rescue's, driven over the image's serial console by rescue-drive.py through
+# img-boot.py's relay (IMG_BOOT_RELAY), plain mode or HT_RESCUE_UI=full.  The source's
+# system.json goes onto the image's config partition in the overlay (config-part.py), with
+# the backup's hostname and repository ID, read in the backup's rescuer (logs/rescue-snaps.json,
+# rescue-repo.json), and the repository where img_setup mounts it.  This copy's launcher
+# (stick/bsd/console; Haiku's stick/haiku/console and on-serial.py) goes onto the image's
+# root over SSH, and the image reboots into it, as RT13's live check did (the BSDs' root
+# remounted read-write first); img-boot.py gets its sshd again from the launcher's menu.
+# illumos, whose root is in RAM, restarts its serial console's SMF instance instead, the
+# run's sshd first started again in a contract of its own (rescue_rebuild).  Not built yet:
+# GELI or softraid sources (bko-rescue asks for their passphrases).  Its
+# directory is GUEST-rescue (GUEST-rescue-full), and it writes no Test2 ledger row.
+# HT_RESCUE_BIN=FILE puts FILE on the image as its bko-rescue (as ht1.sh's), and
+# HT_RESCUE_HOLT=FILE puts FILE there as the image's bko-holt (the one bko-rescue runs: its
+# plan and its load), for builds newer than the pin's; both go onto the root with the
+# launcher, before the reboot.  Source, backup and verify keep the pin's bko-holt.
+RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
+if [[ $VARIANT == rescue ]]; then
+    RESCUE_UI=${HT_RESCUE_UI:-plain}
+    [[ $RESCUE_UI == plain || $RESCUE_UI == full ]] || { echo "HT_RESCUE_UI: plain or full, not $RESCUE_UI" >&2; exit 2; }
+    for v in HT_RESCUE_BIN HT_RESCUE_HOLT; do
+        [[ -z ${!v:-} || ( -f ${!v} && -x ${!v} ) ]] || { echo "ht1-bsd: $v: no executable ${!v}" >&2; exit 2; }
+    done
+    # (The variant's own inputs: checked here, and their sha256s in logs/manifest.txt.)
+    RESCUE_INPUTS=("$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py"
+                   "$(dirname "$T")/stick/bsd/console" "$(dirname "$T")/stick/haiku/console" "$(dirname "$T")/stick/haiku/on-serial.py")
+    for f in "${RESCUE_INPUTS[@]}"; do
+        [[ -r $f ]] || { echo "ht1-bsd: HT_VARIANT=rescue: no $f in this copy" >&2; exit 2; }
+    done
+    for c in mmd mcopy mdir qemu-io; do
+        command -v "$c" >/dev/null || { echo "ht1-bsd: HT_VARIANT=rescue: no $c on $(hostname -s) (mtools, qemu-utils)" >&2; exit 2; }
+    done
+    RESCUE=1 VARIANT=img
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_VARIANT=rescue is not the +img cell's run)" >&2; }
+fi
+# t2-only-end
 # t2-only: bs2
 # "bs2" (docs/design/bs2-all.md, A6): a BackShot2 case, run as a plain run
 # with the hooks of testvm/backshot2/ht1-bsd-bs2-PLATFORM.sh (sourced below,
@@ -76,6 +114,9 @@ GV=$G${VARIANT:+-$VARIANT}
 # t2-only: json
 [[ -z $JSON_RUN ]] || GV=$G-json
 [[ -z $ESPFMT ]] || GV=$G-espfmt
+# t2-only-end
+# t2-only: rescue
+if [[ -n $RESCUE ]]; then GV=$G-rescue; [[ $RESCUE_UI == plain ]] || GV+=-$RESCUE_UI; fi
 # t2-only-end
 # t2-only: bs2
 if [[ -n $BS2_RUN ]]; then
@@ -97,6 +138,13 @@ bad() { say "FAIL $*"; fails=$((fails + 1)); }
 hfails=0 HARNESS_WHY=""
 harness() { bad "$*"; hfails=$((hfails + 1)); HARNESS_WHY=${HARNESS_WHY:-$*}; }
 ht_paths   # R, where the run works, and K, where it ends up (ht1-lib.sh)
+# t2-only: rescue
+if [[ -n $RESCUE ]]; then
+    # (A Unix socket's path: at most 103 bytes on the BSDs' sun_path, 107 here.)
+    export IMG_BOOT_RELAY=$R/console.sock
+    ((${#IMG_BOOT_RELAY} < 100)) || { echo "ht1-bsd: HT_VARIANT=rescue: $IMG_BOOT_RELAY is too long a path for the console's socket (a shorter RUN)" >&2; exit 2; }
+fi
+# t2-only-end
 
 # The guest's system, its rescuer guest, and the rescuer's disk names: its
 # own disk is the first (D0), the others follow in attachment order.
@@ -1543,6 +1591,13 @@ phase_backup() {
     if TMO=7200 sshk "$rkey" "R=\"$RH/rustic-bko -r $RH/repo --password-file $RH/repo-password --no-progress --no-cache\"; rm -rf $RH/repo; \$R init && \$R backup --set-atime yes /mnt/src" > "$R/logs/backup.log" 2>&1; then
         ok "rustic-bko backup ($(sshk "$rkey" "du -sh $RH/repo" | cut -f1))"
         BACKUP_STATE=ok
+        # t2-only: rescue
+        if [[ -n $RESCUE ]]; then
+            local rr="$RH/rustic-bko -r $RH/repo --password-file $RH/repo-password --no-progress --no-cache"
+            sshk "$rkey" "$rr snapshots --json" > "$R/logs/rescue-snaps.json" 2>> "$R/logs/rescue-config.log"
+            sshk "$rkey" "$rr cat config" > "$R/logs/rescue-repo.json" 2>> "$R/logs/rescue-config.log"
+        fi
+        # t2-only-end
     else
         bad "rustic-bko backup (logs/backup.log)"
     fi
@@ -1641,6 +1696,306 @@ load_step() { local want=$1 name=$2; shift 2
     return 1
 }
 
+# t2-only: rescue
+# Whether `load --only status`'s text in FILE (after bko-rescue's restore) has format "not
+# made yet" only for datasets of pools assemble finds missing: close exported them, and
+# status can't see an exported pool's datasets (rt14x's freebsd15, its root pool zroot).
+rescue_status_exported() {  # FILE
+    python3 -c '
+import re, sys
+t = open(sys.argv[1]).read()
+a = re.search(r"^assemble .*\(missing: (.*)\)\s*$", t, re.M)
+f = re.search(r"^format .*\(not made yet: (.*)\)\s*$", t, re.M)
+pools = [w[5:] for w in (a.group(1).split(", ") if a else []) if w.startswith("pool ")]
+names = f.group(1).split(", ") if f else []
+sys.exit(not (pools and names and all(n.split("/")[0] in pools for n in names)))' "$1"
+}
+# HT_VARIANT=rescue's config partition (RT14; ht1.sh's rescue_config): the backup's
+# hostname and repository ID (the backup's rescuer read them: logs/rescue-snaps.json,
+# rescue-repo.json), and the source's dump as the machine's system.json, the repository
+# where img_setup mounts it (RREPO), onto the image's BACKOTTER partition in the new
+# overlay (config-part.py; logs/rescue-config.log, logs/system.json).  RESCUE_HOST: the
+# hostname.  Exit 1 (a harness FAIL said) when it can't be.
+rescue_config() {
+    local log=$R/logs/rescue-config.log id iid
+    RESCUE_HOST=$(python3 -c '
+import json, sys
+flat = []
+for g in json.load(open(sys.argv[1])):
+    flat += g["snapshots"] if isinstance(g, dict) and isinstance(g.get("snapshots"), list) else [g]
+hosts = sorted({s.get("hostname") for s in flat if s.get("hostname")})
+if len(hosts) != 1:
+    sys.exit("the backup has %d hostnames (%s), not one" % (len(hosts), hosts))
+print(hosts[0])' "$R/logs/rescue-snaps.json" 2>>"$log")
+    id=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$R/logs/rescue-repo.json" 2>>"$log")
+    if [[ -z $RESCUE_HOST || -z $id ]]; then
+        harness "config partition: the backup's hostname and repository ID couldn't be read (logs/rescue-config.log: $(tail -n 1 "$log"))"; return 1
+    fi
+    iid=$(python3 -B "$HERE/config-part.py" "$R/img.qcow2" --layout "$R/dumps/src.json" --hostname "$RESCUE_HOST" \
+              --repo-url "$RREPO/repo" --repo-id "$id" --out "$R/logs/system.json" 2>>"$log") ||
+        { harness "config partition: config-part.py (logs/rescue-config.log: $(tail -n 1 "$log"))"; return 1; }
+    ok "config partition: $RESCUE_HOST's system.json (install ID $iid, the source's dump as its layout, the repository $id at $RREPO/repo) on the image's BACKOTTER partition, in the overlay"
+}
+# rescue_rebuild ISDECOY TRY (phase_rebuild's, the image up and img_setup done): this copy's
+# launcher onto the image's root and a restart into it, then rescue-drive.py through the
+# relay; then what load's status says, and the decoy.  (No refusals, dry run or stages:
+# bko-rescue's one load --through close is the rebuild.)  The restart: on the BSDs and
+# Haiku a reboot (the root remounted read-write first on the BSDs; Haiku's BFS root is),
+# img-boot.py starting sshd again from the launcher's menu and the repository mounted
+# again.  On illumos, whose root is the boot archive in RAM, a reboot would lose the
+# launcher: its serial console's SMF instance is restarted instead, by rescue-drive.py from
+# the shell img-boot.py left (as Linux's getty), after the run's sshd, started from that
+# shell and so in that instance's contract, which the restart kills, is started again in a
+# contract of its own (ctrun).
+rescue_rebuild() {
+    local isdecoy=$1 try=$2 con=/usr/local/lib/backotter/console rc pairs=() smap=() i why wrc
+    # (Until bko-rescue reaches Done: a return before it, a harness FAIL's, skips verify too,
+    # which would boot an empty disk.)
+    RESCUE_FAILED=1
+    [[ -z $geli$sr ]] || { bad "HT_VARIANT=rescue: not built for GELI or softraid sources yet"; vm_down "$rkey"; return; }
+    # (phase_rebuild's decoy test, which nothing but this runs: its strings(1) found no
+    # label on NetBSD's image, rt14k, where tr's words do, rt14m.)
+    local words="tr -cs 'A-Za-z0-9' '\\n'"
+    isdecoy=${isdecoy//strings/$words}
+    # The launcher's files (stick's FILE=PATH on the image) and bko-rescue's path.
+    local stick rbin=$IMG_BIN/bko-rescue lf launchers=() dests=()
+    stick=$(dirname "$T")/stick
+    case $PLAT in
+        haiku) con=/boot/system/non-packaged/lib/backotter/console
+               launchers=("$stick/haiku/console=$con" "$stick/haiku/on-serial.py=${con%/*}/on-serial.py") ;;
+        *)     launchers=("$stick/bsd/console=$con") ;;
+    esac
+    for lf in "${launchers[@]}"; do dests+=("${lf#*=}"); done
+    # img_h256 PATH: PATH's sha256 on the image, read back over SSH and hashed here (the
+    # illumos image has no sha256 tool: rt15a), or "none" when it isn't a file there.
+    img_h256() {
+        local f=$R/tmp/rt14-h256
+        mkdir -p "$R/tmp"
+        if TMO=300 sshk "$rkey" "[ -f $1 ] || exit 3; cat $1" > "$f" 2>/dev/null; then sha256sum < "$f" | cut -d' ' -f1; else echo none; fi
+        rm -f "$f"
+    }
+    sums() { local f; for f in "$rbin" "${dests[@]}" "$RHOLT"; do echo "$f $(img_h256 "$f")"; done; }
+    { sshk "$rkey" "echo \"image: \$($rbin --version 2>&1)\"; echo \"holt: \$($RHOLT --version 2>&1)\""; sums; } > "$R/logs/rescue-image.txt" 2>&1
+    # bput FILE PATH MODE: FILE onto the image's root at PATH by PATH.rt14, renamed over it
+    # once its sha256 is FILE's.  (sshk's stdin is its script: the file goes by put.)
+    bput() {
+        local h want
+        want=$(sha256sum < "$1" | cut -d' ' -f1)
+        put "$rkey" "$1" "$2.rt14" || return 1
+        h=$(img_h256 "$2.rt14")
+        [[ $h == "$want" ]] || { echo "$2.rt14: sha256 $h, not $want"; return 1; }
+        sshk "$rkey" "chmod $3 $2.rt14 && mv -f $2.rt14 $2 && sync"
+    }
+    case $PLAT in illumos|haiku) ;; *) sshk "$rkey" "mount -uw /" >> "$R/logs/rescuer-setup.log" 2>&1 ||
+        { harness "rescue image: its root couldn't be remounted read-write (logs/rescuer-setup.log)"; vm_down "$rkey"; return; } ;; esac
+    for lf in "${launchers[@]}"; do
+        bput "${lf%%=*}" "${lf#*=}" 755 >> "$R/logs/rescuer-setup.log" 2>&1 ||
+            { harness "rescue image: this copy's launcher couldn't be put in place of its console (${lf#*=}; logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    done
+    if [[ -n ${HT_RESCUE_BIN:-} ]]; then
+        bput "$HT_RESCUE_BIN" "$rbin" 755 >> "$R/logs/rescuer-setup.log" 2>&1 ||
+            { harness "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    fi
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then
+        bput "$HT_RESCUE_HOLT" "$RHOLT" 755 >> "$R/logs/rescuer-setup.log" 2>&1 ||
+            { harness "rescue image: HT_RESCUE_HOLT's bko-holt couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    fi
+    { sshk "$rkey" "echo \"now: \$($rbin --version 2>&1)\"; echo \"holt now: \$($RHOLT --version 2>&1)\""; sums; } >> "$R/logs/rescue-image.txt" 2>&1
+    # (Not in ${V:+...}: an apostrophe there opens a quote, "bad substitution", rt14u.)
+    local put_note="" how="the image rebooted into it"
+    [[ $PLAT == illumos ]] && how="its serial console's SMF instance restarted into it"
+    [[ -z ${HT_RESCUE_BIN:-} ]] || put_note+=", HT_RESCUE_BIN's bko-rescue ($HT_RESCUE_BIN)"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || put_note+=", HT_RESCUE_HOLT's bko-holt ($HT_RESCUE_HOLT: $(sed -n 's/^holt now: //p' "$R/logs/rescue-image.txt" | head -n 1))"
+    say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console$put_note, $how"
+    # (The bko-rescue the run drove, in the ok line: its version (no commit in it), its
+    # sha256's head, the pin's unless HT_RESCUE_BIN's; and HT_RESCUE_HOLT's bko-holt.)
+    local ver
+    ver="$(sed -n 's/^now: //p' "$R/logs/rescue-image.txt" | head -n 1), sha256 $(awk -v f="$rbin" '$1 == f { h = substr($2, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), $( [[ -n ${HT_RESCUE_BIN:-} ]] && echo "HT_RESCUE_BIN's" || echo "the pin's")"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || ver+="; bko-holt sha256 $(awk -v f="$RHOLT" '$1 == f { h = substr($2, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), HT_RESCUE_HOLT's"
+    local restart=()
+    if [[ $PLAT == illumos ]]; then
+        # The listener (the sshd whose parent is init, while this login is still its child)
+        # started again as img-boot.py started it (its own sshd line: the image has no pargs,
+        # rt15c) under ctrun, in a new contract, with a pid file of its own (once the old one
+        # is gone, this login's sshd has init as its parent too), then checked to be outside
+        # the console instance's (svcs -p) and to take a login; rescue-drive.py then restarts
+        # that instance.  An image without ctrun: the shell img-boot.py left execs this copy's
+        # launcher in its place instead, as on-tty would start it (stty sane, TERM vt100):
+        # the same tty and session, its sshd untouched, but no SMF restart.
+        local sline
+        sline=$(python3 -c 'import importlib.util, sys
+s = importlib.util.spec_from_file_location("img_boot", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+print(next(l for l in m.shell_lines("", m.config(sys.argv[2])) if " -o AuthorizedKeysFile=" in l))' "$HERE/img-boot.py" "$PLAT" 2>>"$R/logs/rescuer-setup.log")
+        [[ -n $sline && $sline != *"'"* ]] || { harness "rescue image: img-boot.py's sshd line couldn't be read (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+        { printf "sline='%s'\n" "$sline"; cat <<'EOF'
+PATH=$PATH:/usr/lib/ssh; export PATH
+command -v ctrun >/dev/null || { echo "rt14: no ctrun on the image"; echo RT14-NO-CTRUN; exit 0; }
+p=$(ps -e -o pid= -o ppid= -o comm= | awk '$2 == 1 && $3 ~ /sshd$/ { print $1 }')
+[ -n "$p" ] && [ "$(echo "$p" | wc -l | tr -d ' ')" = 1 ] || { echo "rt14: not one sshd listener: $p"; exit 1; }
+c0=$(ps -o ctid= -p "$p" | tr -d ' ')
+echo "rt14: sshd $p, contract $c0; started again as: $sline"
+pf=/tmp/bko-rt14-sshd.pid; rm -f $pf
+kill "$p"; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+eval "ctrun -l none $sline -o PidFile=$pf" || { echo "rt14: ctrun: exit $?"; exit 1; }
+i=0; while [ ! -s $pf ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+q=$(cat $pf 2>/dev/null); c1=$(ps -o ctid= -p "$q" 2>/dev/null | tr -d ' ')
+echo "rt14: sshd now $q, contract $c1"
+svcs -Hp application/backotter/console:serial
+[ -n "$q" ] && [ -n "$c1" ] && [ "$c1" != "$c0" ] || { echo "rt14: the new sshd isn't in a contract of its own"; exit 1; }
+svcs -Hp application/backotter/console:serial | awk -v q="$q" '$2 == q { f = 1 } END { exit f }' || { echo "rt14: the new sshd is still the console's"; exit 1; }
+echo RT14-SSHD-MOVED
+EOF
+        } | TMO=60 shk "$rkey" >> "$R/logs/rescuer-setup.log" 2>&1
+        if grep -q '^RT14-NO-CTRUN' "$R/logs/rescuer-setup.log"; then
+            restart=(--restart "stty sane 115200; TERM=vt100 HOME=/root; export TERM HOME; cd /root; exec $con")
+            say "note: the image has no ctrun: the shell img-boot.py left execs this copy's launcher, as on-tty starts it, instead of an SMF restart of its serial console"
+        elif ! grep -q '^RT14-SSHD-MOVED' "$R/logs/rescuer-setup.log" || ! TMO=30 sshk "$rkey" true >/dev/null 2>&1; then
+            harness "rescue image: the run's sshd couldn't be moved out of the serial console's contract (logs/rescuer-setup.log)"; vm_down "$rkey"; return
+        else
+            restart=(--restart "svcadm restart application/backotter/console:serial")
+        fi
+    else
+        # (The same QEMU: its console still goes to rescuer-serial.log, through img-boot.py.)
+        if [[ $PLAT == haiku ]]; then TMO=20 sshk "$rkey" "sync; shutdown -r -q" >/dev/null 2>&1
+        else TMO=20 sshk "$rkey" "sync; reboot" >/dev/null 2>&1; fi
+        sleep 20
+        vm_wait "$rkey" "$R/logs/rescuer-serial.log"; wrc=$?
+        ((wrc == 0)) || { harness "the rescue image's reboot into this copy's launcher ($(wait_why $wrc); logs/rescuer-serial.log)"; vm_down "$rkey"; return; }
+        rescuer_ready $((n + 2 + IMG)) || { harness "the rescue image's reboot (its disks: $RR_WHY)"; vm_down "$rkey"; return; }
+        img_setup || { harness "the rescue image's reboot (the repository's disk: $(tail -n 1 "$R/logs/rescuer-img-setup.log"))"; vm_down "$rkey"; return; }
+    fi
+    put "$rkey" "$R/dumps/src.json" $RH/layout.json
+    # FreeBSD and NetBSD: the zfs module, when bko-holt's plan first loads it (its zpool and
+    # zfs calls, a source with no pool too), prints its version line on the kernel's console,
+    # the serial line, over bko-rescue's screen (bko-rescue's repaint mends it a minute later;
+    # the driver's interpreter calls it a fault: NetBSD's "ZFS filesystem version: 5" in the
+    # screen's last cell, rt14w).  Loaded before, as an image that preloads it would be: a
+    # finding of RT14's for the image, not bko-rescue's.  When the image hasn't loaded it
+    # itself, the result's ok line carries that as a known finding (zfs_known), so a PASS
+    # doesn't hide what the image's console would show.
+    local zfs_known="" zload=""
+    case $PLAT in
+        freebsd) zload="if kldstat -q -m zfs; then echo zfs-preloaded; elif kldload zfs; then echo zfs-loaded-here; fi" ;;
+        netbsd)  zload="if modstat | awk '\$1 == \"zfs\" { f = 1 } END { exit !f }'; then echo zfs-preloaded; elif modload zfs; then echo zfs-loaded-here; fi" ;;
+    esac
+    if [[ -n $zload ]]; then
+        local zk
+        zk=$(sshk "$rkey" "$zload" 2>>"$R/logs/rescuer-setup.log")
+        case $zk in
+            *zfs-loaded-here*) zfs_known="; known finding: the image doesn't preload the zfs module, loaded here before bko-rescue (on the image its version lines land on the serial console's screen)"
+                say "note: the zfs module loaded before bko-rescue: the image doesn't preload it (its version lines would land on the serial console's screen)" ;;
+            *zfs-preloaded*) say "note: the zfs module was loaded already (the image preloads it)" ;;
+            *) say "note: the zfs module couldn't be loaded before bko-rescue (logs/rescuer-setup.log)" ;;
+        esac
+    fi
+    # (Each target's size too, for a chooser whose rows name no disk: illumos' models.  As
+    # phase_rebuild made it: the target itself is QEMU's now, locked to qemu-img info.)
+    local sizes=() sz
+    for ((i = 0; i < n; i++)); do
+        pairs+=("${srcn[i]}=${RN[i + 1]}"); smap+=(--map "${srcn[i]}=${RN[i + 1]}")
+        sz=$(size_of "${imgs[i]}") && [[ $sz =~ ^[0-9]+$ ]] ||
+            { harness "rescue image: the size of target ${RN[i + 1]} couldn't be read (qemu-img info ${imgs[i]})"; vm_down "$rkey"; return; }
+        sizes+=("${RN[i + 1]}=$((sz + grow))")
+    done
+    rm -rf "$R/logs/rescue"
+    # (DragonFly's sio drops input faster than boot-test.py's TYPING_RATE, as img-boot.py types.)
+    local rate=(); [[ $PLAT == dragonfly ]] && rate=(--rate 960)
+    # (The sizes only where the chooser's rows name no disk and the decoy is bigger: illumos.
+    # Elsewhere the decoy is the target's size, and a target picked by its size could be it.)
+    local tsize=(); [[ $PLAT != illumos ]] || tsize=(--target-size "$(IFS=,; echo "${sizes[*]}")")
+    # (What bko-rescue's Disks will be told, asked first the way it asks: the image's mounts and
+    # bko-holt's plan without --map, its candidates and their refusals.)
+    sshk "$rkey" "df; echo BKO-RT14-PLAN; $RHOLT load $RH/layout.json --repo $RREPO/repo --through plan --json" > "$R/logs/rescue-plan.txt" 2>&1
+    # (The repository's disk, the last: bko-rescue must say it holds the backup, and never
+    # offer it: rt16a's haiku6 offered it.  By its name, which the rows show everywhere but
+    # on illumos, whose rows show models.)
+    local restarted="" bdisk=()
+    [[ $PLAT == illumos ]] || bdisk=(--backup-disk "${RN[n + 2]}")
+    local drive=(--socket "$IMG_BOOT_RELAY" --ui "$RESCUE_UI" --hostname "$RESCUE_HOST" --password-file "$R/repo-password"
+                 --map "$(IFS=,; echo "${pairs[*]}")" --timeout 3600 "${rate[@]}" --rescue-bin "$rbin" "${tsize[@]}" "${bdisk[@]}")
+    timeout 4500 python3 -B "$HERE/rescue-drive.py" "${drive[@]}" --out "$R/logs/rescue" "${restart[@]}" > "$R/logs/rescue-drive.log" 2>&1
+    rc=$?
+    # Haiku sees new partitions only at boot: bko-rescue stops after partitioning (Restart to
+    # go on, bko-holt's exit 6) and the driver pressed its Restart (exit 3), as a person would.
+    # The image restarts into the launcher; img-boot.py starts sshd again at bko-rescue's first
+    # screen, the repository is mounted again, and the driver goes through the same flow to
+    # Resume's Go on and on to Done (--resume).  The first pass's files: logs/rescue-1,
+    # logs/rescue-drive-1.log; what status says after the restart: logs/rescue-status-restarted.txt.
+    if ((rc == 3)); then
+        rm -rf "$R/logs/rescue-1"; mv "$R/logs/rescue" "$R/logs/rescue-1"; mv "$R/logs/rescue-drive.log" "$R/logs/rescue-drive-1.log"
+        if [[ $PLAT != haiku ]]; then
+            bad "bko-rescue over the serial console ($ver; $RESCUE_UI): Restart to go on, which only Haiku needs (logs/rescue-1/transcript.txt)"
+            rc=1
+        else
+            say "note: bko-rescue stopped after partitioning for a restart (Restart to go on, Haiku); its Restart pressed, the run goes on after the restart"
+            restarted=", Restart to go on after partitioning, then Resume's Go on after the restart"
+            local rn_before=("${RN[@]}")
+            sleep 20
+            vm_wait "$rkey" "$R/logs/rescuer-serial.log"; wrc=$?
+            ((wrc == 0)) || { bad "the restart bko-rescue asked for after partitioning ($(wait_why $wrc); logs/rescuer-serial.log)"; vm_down "$rkey"; return; }
+            rescuer_ready $((n + 2 + IMG)) || { harness "the restart bko-rescue asked for (its disks: $RR_WHY)"; vm_down "$rkey"; return; }
+            # (The second pass reuses --map and --backup-disk as worked out before the restart:
+            # the disks must have come up under the same names, or it would drive the wrong ones.)
+            [[ "${RN[*]}" == "${rn_before[*]}" ]] ||
+                { harness "the restart bko-rescue asked for: the disks' names changed (${rn_before[*]} before, ${RN[*]} after), so the driver's --map and --backup-disk are stale"; vm_down "$rkey"; return; }
+            img_setup || { harness "the restart bko-rescue asked for (the repository's disk: $(tail -n 1 "$R/logs/rescuer-img-setup.log"))"; vm_down "$rkey"; return; }
+            # (And bko-holt's partition records, which Go on's plan reads: they must have lasted.)
+            sshk "$rkey" "$RHOLT load $RH/layout.json ${smap[*]} --only status; ls -la /var/run/bko-holt /var/run/bko-holt/partitioned; head -n 20 /var/run/bko-holt/partitioned/* /var/run/bko-holt/partitioned.boot" > "$R/logs/rescue-status-restarted.txt" 2>&1
+            # (bko-holt's log so far: the resumed pass must not partition or erase again.)
+            local logn; logn=$(sshk "$rkey" "wc -l < /var/run/bko-holt/log/load.log" 2>/dev/null | tr -dc 0-9)
+            timeout 4500 python3 -B "$HERE/rescue-drive.py" "${drive[@]}" --out "$R/logs/rescue" --resume > "$R/logs/rescue-drive.log" 2>&1
+            rc=$?
+            ((rc == 3)) && rc=1
+            if [[ -z $logn ]]; then
+                harness "bko-holt's log couldn't be read before the resumed pass: whether it partitioned again isn't known"
+            elif sshk "$rkey" "tail -n +$((logn + 1)) /var/run/bko-holt/log/load.log" > "$R/logs/rescue-load-resumed.log" 2>&1; then
+                if grep -Eq '==== stage partition$| write-table |dd if=/dev/zero ' "$R/logs/rescue-load-resumed.log"; then
+                    bad "the resumed restore after the restart partitioned or erased again (logs/rescue-load-resumed.log)"; rc=1
+                fi
+            else
+                harness "bko-holt's log couldn't be read after the resumed pass (logs/rescue-load-resumed.log)"
+            fi
+        fi
+    fi
+    why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \
+              "$R/logs/rescue/result.json" 2>/dev/null)
+    if ((rc == 0)); then
+        ok "bko-rescue ($ver; $RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console$restarted$( ((${#bdisk[@]})) && echo ", the backup's disk ${RN[n + 2]} refused") (logs/rescue/transcript.txt)$zfs_known"
+        RESCUE_FAILED=""
+    else
+        bad "bko-rescue over the serial console ($ver; $RESCUE_UI): ${why%% |*} (rc $rc; logs/rescue/transcript.txt, logs/rescue-drive.log)"
+    fi
+    sshk "$rkey" "cat /var/run/bko-holt/log/load.log" > "$R/logs/rebuild-load.log" 2>/dev/null
+    if sshk "$rkey" true >/dev/null 2>&1; then
+        sshk "$rkey" "$isdecoy" || bad "the decoy lost its filesystem"
+    else
+        harness "the decoy couldn't be read after bko-rescue's restore: ssh got no answer"
+    fi
+    if ((rc == 0)); then
+        if ht_status_read "$R/logs/rebuild-status-after-rescue.txt" sshk "$rkey" "$RHOLT load $RH/layout.json ${smap[*]} --only status"; then
+            local st sf=$R/logs/rebuild-status-after-rescue.txt
+            for st in partition format close; do
+                grep -q "^$st  *done" "$sf" && continue
+                # Close exports the ZFS pools, and status can't see an exported pool's
+                # datasets: format's row says "not made yet" for them, assemble's "missing:
+                # pool P" (rt14x's freebsd15, its root pool zroot).  So only a dataset of a pool
+                # that assemble finds is held to it there.
+                if [[ $st == format ]] && rescue_status_exported "$sf"; then
+                    say "note: status after bko-rescue's restore: format's row can't see the exported pools' datasets ($(grep '^assemble ' "$sf" | sed 's/.*(missing: //; s/)[[:space:]]*$//'), exported by close)"
+                    continue
+                fi
+                bad "status after bko-rescue's restore: $(grep "^$st " "$sf")"
+            done
+            grep -q "^next: nothing" "$sf" || bad "status after bko-rescue's restore: $(grep '^next' "$sf")"
+        else
+            harness "the load status after bko-rescue's restore couldn't be read (logs/rebuild-status-after-rescue.txt)"
+        fi
+    fi
+    rescuer_fma "$rkey"
+    vm_down "$rkey"
+    rm -f "$try" "$R/img.qcow2" "$R/img-key" "$R/img-key.pub" "$IMG_BOOT_RELAY"
+}
+# t2-only-end
 phase_rebuild() {
     say "== rebuild"
     backup_failed rebuild && return
@@ -1658,7 +2013,18 @@ phase_rebuild() {
     for ((i = 0; i < n; i++)); do
         qemu-img create -q -f qcow2 "${dst[i]}" "$(($(size_of "${imgs[i]}") + grow))"
     done
+    # t2-only: bs2
+    # (A case mode whose targets grow its disks by different amounts makes them again here.)
+    [[ -z $BS2_RUN ]] || ! declare -F bs2_targets >/dev/null || bs2_targets || return
+    # t2-only-end
     qemu-img create -q -f qcow2 "$R/decoy.qcow2" "$(size_of "$gimg")"
+    # t2-only: rescue
+    # (bko-rescue names a disk by its model, size and serial.  illumos' scan reports no
+    # serial, and every virtio disk there is a "Virtio Block Device": a decoy the target's
+    # size can't be told from it on the chooser, by a person or the driver (rt15e).  2 GiB
+    # more, so its size tells them apart; rescue-drive.py's --target-size picks by it.)
+    [[ -z $RESCUE || $PLAT != illumos ]] || qemu-img resize -q -f qcow2 "$R/decoy.qcow2" +2G
+    # t2-only-end
     # (+img: the rescuer is the image, reached with the run's key, from here
     # to the rebuild's end.)
     local rkey=$rkey
@@ -1667,6 +2033,9 @@ phase_rebuild() {
         rm -f "$R/img.qcow2" "$R/img-key" "$R/img-key.pub" "$R/logs/rescuer-img-setup.log"
         qemu-img create -q -f qcow2 -b "$IMG_PIN/rescuer.img" -F raw "$R/img.qcow2" 16G
         ssh-keygen -q -t ed25519 -N '' -C ht1-img -f "$R/img-key" || { bad "rescuer setup (the rescue image: no key for the run)"; return; }
+        # t2-only: rescue
+        [[ -z $RESCUE ]] || rescue_config || return
+        # t2-only-end
         IMG_BOOT=1 resc_up "$rkey" "$R/img.qcow2" "$R/logs/rescuer-serial.log" "${ifw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2" --disk "$try"
     else
         resc_up "$rkey" "$try" "$R/logs/rescuer-serial.log" "${rfw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2"
@@ -1740,6 +2109,9 @@ phase_rebuild() {
     # attached (the dump lists them so).
     local srcn; mapfile -t srcn < <(python3 -c 'import json,sys; [print(x["name"]) for x in json.load(open(sys.argv[1]))["storage"]["disks"]]' "$R/dumps/src.json")
     (( ${#srcn[@]} >= n )) || { bad "the layout lists ${#srcn[@]} disks, the guest has $n"; vm_down "$rkey"; return; }
+    # t2-only: rescue
+    if [[ -n $RESCUE ]]; then rescue_rebuild "$isdecoy" "$try"; return; fi
+    # t2-only-end
     # Each source disk but the first mapped to its own target: with them, a
     # refusal can only be for the first's mapping.
     local others=()
@@ -1995,6 +2367,9 @@ phase_verify() {
     [[ -z $(ht_qemus "$R") ]] || vm_down "$rkey"
     say "== verify"
     backup_failed verify && return
+    # t2-only: rescue
+    [[ -z $RESCUE_FAILED ]] || { say "note: verify not run: bko-rescue's restore didn't end in Done (its FAIL above)"; return; }
+    # t2-only-end
     # GELI, as the backup's: the rescuer boots through console-boot.py and
     # attaches the restored providers with the passphrase load gave them.
     # load rewrites /var/backups/PROVIDER.eli for the new provider and
@@ -2194,10 +2569,27 @@ say "HoltTest1 $G ($PLAT), run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 be_sh=(); [[ $PLAT != illumos ]] || be_sh=("$HERE/ht1-illumos-be.sh")
 if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" "$HERE/img-boot.d/$PLAT.json" "$T/../stick/boot-test.py" "${be_sh[@]}"
 else ht_manifest "$rimg" "${be_sh[@]}"; fi
+# t2-only: rescue
+# (The driver, its helpers and the launchers this copy puts on the image, by their sha256: the
+# manifest's own list has the harness, not them.)
+[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}"; do echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"; done >>"$R/logs/manifest.txt"
+# (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
+rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
+# t2-only-end
 # t2-only: bs2
 [[ -z $BS2_RUN ]] || bs2_wrap
 # t2-only-end
 for p in "${PHASES[@]}"; do ht_phase_start "$p"; "phase_$p"; ht_phase_end "$p"; done
+# t2-only: rescue
+# A shell error in a phase (bash's "bad substitution", say) ends the whole loop above, and
+# the script goes on from here: with no FAIL said, that was a PASS (rt14u's first freebsd15
+# run: no rebuild, no verify, RESULT: PASS).  Every phase asked for has its phases.tsv row.
+if [[ -n $RESCUE ]]; then
+    ran=$(($(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .) - rows0))
+    ((ran == ${#PHASES[@]})) ||
+        harness "the run ended after $ran of its ${#PHASES[@]} phases (${PHASES[*]}), with no FAIL said: a shell error in the ${PHASES[ran]:-next} phase (the run's log)"
+fi
+# t2-only-end
 # t2-only: json
 [[ -z $JSON_RUN ]] || json_done
 # t2-only-end

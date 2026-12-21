@@ -30,7 +30,7 @@ import re
 import shlex
 import subprocess
 
-from . import case as C, dumpx, geometry, sweep
+from . import bsd as B, case as C, dumpx, geometry, sweep
 
 EXT_FIELDS = {"Block count": "blocks", "Inode count": "inodes", "Block size": "block_size", "Inode size": "inode_size",
               "Reserved GDT blocks": "reserved_gdt_blocks", "Inodes per group": "inodes_per_group",
@@ -79,6 +79,9 @@ def plan_jobs(cases, work):
                 continue
             opts.append(o[i])
             i += 1
+        # (A GELI key slot 1 in use: its key file, a stand-in path the plan never reads,
+        # as tier 1's load gets the guest's own: bsd.geli_slot1_key_files.)
+        opts += B.geli_slot1_key_files(drifted)
         jobs.append(json.dumps({"id": name, "layout": path, "targets": targets, "options": opts, "names": rescue_names(drifted)}))
     p = f"{work}/jobs.jsonl"
     with open(p, "w") as f:

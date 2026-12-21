@@ -12,8 +12,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
   their branch `backotter` (main machine only).
 - Never push unless the user asks. Exception, once the user has agreed to the
-  branch flow: a second controller pushes its own `og1/<YYYYMMDD>` or
-  `og2/<YYYYMMDD>` branch (never `main`, never `--force`).
+  branch flow: a second controller pushes its own `og1/<YYYYMMDD>`,
+  `og2/<YYYYMMDD>` or `rg1/<YYYYMMDD>` branch (never `main`, never `--force`).
 - The checkout is shared with other sessions. Run `git status` first, stage only
   your own hunks (explicit pathspecs, `git add -p`, or `git apply --cached`),
   and never revert, stash, reset or commit another session's uncommitted work.
@@ -50,7 +50,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   must match. A `plan.json` listing your cell proves nothing. Never kill a run's
   host processes or `rm -rf` its dirs.
 - `testvm/sync-hosts.sh` runs only from the primary checkout on `main` (a
-  second controller: on its `og1/` or `og2/` branch), never from a worktree, never with
+  second controller: on its `og1/`, `og2/` or `rg1/` branch), never from a worktree, never with
   testvm/ or stick/ dirty, only while no t2 run of yours is live, and, while a
   farm claim is live, only by its holder: it asks the claim itself and refuses
   otherwise (`SYNC_HOSTS_IGNORE_CLAIM=1` is the user's override only). Always
@@ -117,8 +117,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   (`~/backotter-work/test2/runs`) are local to it, so two controllers cannot see
   each other's runs.
 - Controllers so far: the user's Mac (`mac-main`, commits on main) and Bigfoot
-  (`linux-og`, user m, works on `og1/<YYYYMMDD>` (OtterGrind1) or
-  `og2/<YYYYMMDD>` (OtterGrind2) branches).
+  (`linux-og`, user m, works on `og1/<YYYYMMDD>` (OtterGrind1),
+  `og2/<YYYYMMDD>` (OtterGrind2) or `rg1/<YYYYMMDD>` (RescueGrind1; user,
+  2026-12-20) branches).
 - Only one OtterGrind1 or OtterGrind2, or any other farm-wide run (BkoTest2All, SweepTest2,
   HoltTest2All, a `t2 batch`, a sync-hosts round), at a time, on either
   machine, scheduled tasks included. The farm claim enforces it:
@@ -133,7 +134,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   no farm-wide run or scheduled farm task in the window (the second account
   cannot see the main machine's schedule).
 - The main machine's sessions keep committing on `main`. The second machine
-  works on a branch `og1/<YYYYMMDD>` or `og2/<YYYYMMDD>` cut from `origin/main`, merges
+  works on a branch `og1/<YYYYMMDD>`, `og2/<YYYYMMDD>` or `rg1/<YYYYMMDD>` cut from `origin/main`, merges
   `origin/main` into it at each cycle start (clean merges only), pushes that
   branch to origin after each commit, and the main machine merges it back
   (docs/ottergrind1.md "Two controllers"). The second machine makes no fork
@@ -171,7 +172,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   `~/git/backotter-os-<name>`, on any machine, only when the user's prompt
   says so and names the base. Procedure, gate and the session prompt:
   docs/os-branches.md (user, 2026-12-12).
-- An OS branch commits only to itself (never `main`, `og1/*`, `og2/*`, never
+- An OS branch commits only to itself (never `main`, `og1/*`, `og2/*`, `rg1/*`, never
   the forks), merges `origin/main` in at each day's start (clean merges
   only), and is pushed only when the user asks. It never runs
   `testvm/sync-hosts.sh`, takes the farm claim, publishes images or adds

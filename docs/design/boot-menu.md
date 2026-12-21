@@ -1,6 +1,6 @@
 # A shorter boot menu for the Linux rescue image
 
-Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user. Later on 2026-12-15, "Automatic low-RAM mode" (the user): the top two switch to low-RAM mode by themselves under 2.5 GiB, the low-RAM entries, the hint and Advanced are gone, and Other Options holds Advanced's entries; built (AL1-AL4) and tested (AL5, "AL5 results": a `--test` image from main 0e8ceca3, at the 3.0 GiB edge, passed all 23 Linux boot modes, uefi-default-restore-2g and -4g among them, and Bazzite restored from the top "Restore this PC" at 2 GiB, which switched to low-RAM mode by itself). Later on 2026-12-15 the user moved the edge to 3.0 GiB of `MemTotal`, with the official minimum of 3.5 GiB installed (rescue-ram.md): "The edge" in that section.
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4); B2 built (f8bba166) and later steps since. 2026-12-15: "Other Options and the low-RAM entries" approved by the user with every recommendation (LO1-LO4); the user said "proceed" 2026-12-15: LR1-LR6 built and tested (LR6: a `--test` image from main 91b6ac3d passed all 21 Linux boot modes, and Bazzite restored in the low-RAM mode at 2 and 1.5 GiB); LR7 (the image round from Bigfoot, the A100) is left for the user. Later on 2026-12-15, "Automatic low-RAM mode" (the user): the top two switch to low-RAM mode by themselves under 2.5 GiB, the low-RAM entries, the hint and Advanced are gone, and Other Options holds Advanced's entries; built (AL1-AL4) and tested (AL5, "AL5 results": a `--test` image from main 0e8ceca3, at the 3.0 GiB edge, passed all 23 Linux boot modes, uefi-default-restore-2g and -4g among them, and Bazzite restored from the top "Restore this PC" at 2 GiB, which switched to low-RAM mode by itself). Later on 2026-12-15 the user moved the edge to 3.0 GiB of `MemTotal`, with the official minimum of 3.5 GiB installed (rescue-ram.md): "The edge" in that section. 2026-12-20, from the branch `plymouth` (plymouth.md, approved; built, in no image yet): on amd64 the menu is drawn with BackOtter's GRUB theme, the screen entries boot quiet with the Plymouth splash, and the other entries boot BIOS in VGA text ("Splash words and video mode per entry", after "The menu now"); `boot.env` may say `bko_menu=text` for the plain menu ("Headless boxes", item 4).
 The user proposed this on 2026-12-11 "for discussion"; their answers so far are
 under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
 The other six platforms keep their own loaders and menus.
@@ -65,7 +65,9 @@ the stock firmware entries      (as today: "Boot from next volume" and the like)
 ```
 
 "BackOtter menu" is today's console menu (Shell, Allow remote access, Reboot,
-Power off, Back up, Restore), and bko-rescue's TUI once RT13 lands. The shell
+Power off, Back up, Restore), and bko-rescue's TUI since RT13 (rescue-tui.md,
+"What RT13 built"; the menu stays reachable from it, and the titles are
+unchanged). The shell
 stays the console's item 1, not a GRUB entry. "Reboot" is GRUB's own `reboot`,
 with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
 
@@ -101,9 +103,10 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    except on a stick whose `boot.env` default is taken (item 2).
 2. **A per-stick boot default** for boxes reached only over the network.
    GRUB reads `/backotter/boot.env` on the config partition (p3, FAT) with
-   `load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout`.
-   `load_env` with a variable list loads only those two names, never code. It
-   is applied only when `bko_default` is one of the harmless ids:
+   `load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout`
+   (since the plymouth branch's PL6 also `bko_menu`, item 4).
+   `load_env` with a variable list loads only those names, never code. The
+   default is applied only when `bko_default` is one of the harmless ids:
    `advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
    `advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
    `advanced>more>bko-rescue-toram-serial` (since LR3 the same entries under
@@ -132,6 +135,41 @@ with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
    grub.cfg, its marker's `holt_features` lack `stick_boot_default`
    (holt/src/stick/boot.rs, `image_reads_boot_env`).
 3. The tests' `bko_entry` hook comes last and wins over both.
+4. **The themed menu and firmware redirection** (amd64; plymouth.md, "GRUB
+   theme" and OQ16, accepted 2026-12-20; built on branch `plymouth`, PL6).
+   On amd64 the menu is drawn by gfxterm with BackOtter's theme. gfxterm
+   takes the place of GRUB's `console` output, because both draw on the
+   screen. GRUB's own serial terminal (item 1, COM1 at 0x3f8) still gets
+   the text menu and countdown. A box that sees GRUB only through its
+   firmware's console redirection gets nothing: the firmware copies the EFI
+   text console (`ConOut`) to a BMC, COM2 or a PCI UART, and GRUB no longer
+   writes `ConOut`. A release image (`timeout=-1`) then waits at a menu
+   nobody sees, unless the stick's `boot.env` default boots by itself. QEMU
+   showed it with OVMF's copy on COM2 (plymouth.md, PL1a). Boxes on COM1
+   keep GRUB's own serial menu. arm64 has no theme, so its menu is as before
+   (its serial menu is the firmware's copy, OQ2).
+
+   The way back is `bko_menu=text` in the stick's `boot.env`. GRUB then
+   skips the theme and keeps today's outputs (`console`, and with item 1
+   `serial`), whatever the default. It is read like the default, only from
+   the stick GRUB pinned (`bko_pin`), and works with or without a
+   `bko_default`. To set it, mount
+   the stick's config partition (partition 3, FAT, label `BACKOTTER`) on a
+   Linux system with GRUB's tools and run
+   `grub-editenv /mnt/backotter/boot.env set bko_menu=text` (`/mnt` being
+   the mount point; `grub2-editenv` on Fedora and its kin). The rescue image
+   has `grub-editenv` too, so its own shell will do, on a box with a screen
+   or over SSH. That creates the file if it is missing and keeps any
+   `bko_default` and `bko_timeout` in it. `grub-editenv ... unset bko_menu`
+   puts the theme back. Without GRUB's tools: the file is GRUB's 1024-byte
+   environment block, the line `# GRUB Environment Block`, then
+   `bko_menu=text`, then `#` to fill 1024 bytes.
+   `bko-holt stick --boot-default ID` writes the file anew with only
+   `bko_default` and `bko_timeout`, and `--boot-default none` deletes it.
+   Either drops `bko_menu`, so set it again afterwards. A `bko-holt stick`
+   option for it is a later change (plymouth.md, "Out of scope").
+   plymouth.md's by-hand mode `uefi-com2-menu` ("Tests") records both
+   outcomes.
 
 ## Entry ids
 
@@ -571,14 +609,46 @@ Other Options...                    other
     BackOtter menu (serial console ttyS0)             other>bko-rescue-serial
     BackOtter menu (run from RAM)                     other>bko-rescue-toram          toram
     BackOtter menu (run from RAM, serial console)     other>bko-rescue-toram-serial   toram
+    BackOtter rescue (dry run)                        other>bko-rescue-dry-run        bko.dry-run
     Reboot                                            other>bko-reboot                (GRUB reboot)
     UEFI firmware settings                            other>bko-fwsetup               (UEFI only)
     the stock firmware entries
 ```
 
-(ttyAMA0 on arm64. On a `--test` image the top two also carry
+(The dry run's entry since RT13: the console runs `bko-rescue --dry-run`;
+rescue-tui.md, "Dry run" and "What RT13 built".  It isn't one of `boot.env`'s
+harmless defaults.  ttyAMA0 on arm64. On a `--test` image the top two also carry
 `console=tty0 console=ttyS0,115200n8` (ttyAMA0 on arm64), so boot-test can
 boot them; a release image's top two have no `console=`.)
+
+**Splash words and video mode per entry** (branch `plymouth`, PL5 and PL6;
+plymouth.md, "Kernel line per entry"). On amd64 each entry is either a
+screen entry or a text entry. A screen entry has no `console=` and no
+`nomodeset`. It keeps GRUB's video mode (`gfxpayload=keep`), so under BIOS
+too the kernel gets GRUB's VBE framebuffer, and it adds `SCREEN` after its
+own words: `quiet splash loglevel=3 systemd.show_status=true
+plymouth.splash=bko plymouth.use-simpledrm=2`, a quiet boot behind
+BackOtter's Plymouth splash. A text entry sets `gfxpayload=text` under BIOS
+(VGA text, as before the themed menu) and `keep` under UEFI, and adds no
+words. make-img.sh stops the build if an entry does not fit its kind. Every
+entry also has `$bko_test_args` after `$bko_media`; it is empty on every
+image and only the QEMU tests set it.
+
+| Entry | id | Kind | Added words |
+|---|---|---|---|
+| Restore this PC, Back up this PC (release image) | `bko-restore-ram`, `bko-backup-ram` | screen | `SCREEN` |
+| the same on a `--test` image (their console is the serial line) | the same | text | none |
+| Restore / Back up this PC (serial console) | `other>bko-restore-serial`, `other>bko-backup-serial` | text | none |
+| BackOtter menu | `other>bko-rescue` | screen | `SCREEN` |
+| BackOtter menu (safe graphics) | `other>bko-rescue-nomodeset` | text | none: the plain text boot |
+| BackOtter menu (serial console) | `other>bko-rescue-serial` | text | none |
+| BackOtter menu (run from RAM) | `other>bko-rescue-toram` | screen | `SCREEN` |
+| BackOtter menu (run from RAM, serial console) | `other>bko-rescue-toram-serial` | text | none |
+| BackOtter rescue (dry run) | `other>bko-rescue-dry-run` | screen | `SCREEN` |
+
+arm64 has no theme. All its entries keep `gfxpayload=keep` and get no
+`SCREEN` until an arm64 QEMU run shows the splash (plymouth.md, PL1c and
+OQ13), because its SPCR serial console would force plymouth to text.
 
 **Why not keep a from-the-stick entry.** One reason was weighed: a very large
 backup (about 3.2 M files) on a PC of 3.0-3.5 GiB of `MemTotal`, where the

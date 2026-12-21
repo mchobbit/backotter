@@ -1,0 +1,17 @@
+{
+ "kind": "patch",
+ "harness": "S5",
+ "target": "layout.outside-rules",
+ "budget_slot_min": 20,
+ "params": {
+  "breaks": [
+   "name"
+  ]
+ },
+ "expect": {
+  "kind": "layout",
+  "tier": 0,
+  "check": "label-changed:"
+ },
+ "note": "\u00a710 S5 outside the rules, an accepted class (user, 2026-12-20): mke2fs's -L label has \" ' $ ` and a newline made _ (commands.rs mke2fs), so a name break's label is not given byte for byte: label-changed:VARIANT. Local proof: tests/test_og2_layouts_cargo.py (OG2_CARGO=1)."
+}

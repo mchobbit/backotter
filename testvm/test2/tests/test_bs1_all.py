@@ -218,7 +218,9 @@ class Base(unittest.TestCase):
                         BS1_LOCK_DIR=str(self.locks), BS1ALL_POLL="0.1", BS1ALL_TYPED_GRACE="0.4",
                         BS1ALL_CAFFEINATED="1", PYTHONDONTWRITEBYTECODE="1", BS1_KEYS=str(self.keys),
                         BS1ALL_REST_STORE=str(self.tmp / "no-store"), BS1ALL_RESOLVE="*",
+                        BS1ALL_INPUTS_ENSURE=str(self.tmp / "inputs-ensure"),
                         PATH=os.environ.get("PATH", "/usr/bin:/bin") + ":" + str(self.stubs))
+        exe(self.tmp / "inputs-ensure", ENSURE)     # (the real one would ask Chopin's vm-store)
         self.rundir = None
 
     def tearDown(self):
@@ -333,7 +335,8 @@ class TestDryRun(Base):
         p = self.bs1all("dry-run", check=0)
         for l in ("x13", "a100", "g3"):
             self.assertIn(f"== lane {l}", p.stdout)
-        self.assertIn("== skipped (11)", p.stdout)
+        waiting = sum("waiting" in r for r in json.loads(REAL_ROWS.read_text())["rows"])
+        self.assertIn(f"== skipped ({waiting})", p.stdout)
         self.assertFalse((self.fake / "calls.jsonl").exists())
         self.assertFalse(self.home.exists())
 
@@ -876,6 +879,7 @@ class TestRun(Base):
     def test_bootstrap_input_missing_parks_before_anything_is_erased(self):
         rows = self.rows([boot("bs-k", "g3"), lib("lib-g", "g3", "g-1", G3)], lanes=("g3",))
         (self.fake / "no-input").touch()
+        (self.fake / "ensure-fails").touch()     # (nor in vm-store)
         (self.fake / "df-fails").touch()
         self.start(rows)
         self.assertIn("passed=1 parked=1", self.wait_done())
@@ -948,9 +952,7 @@ class TestInputsFromStore(Base):
     chopin for the rows' /bkoscratch/rebuild-inputs/NAME dirs, held for the install, released after."""
 
     def setUp(self):
-        super().setUp()
-        exe(self.tmp / "inputs-ensure", ENSURE)
-        self.env.update(BS1ALL_INPUTS_ENSURE=str(self.tmp / "inputs-ensure"))
+        super().setUp()     # (Base's BS1ALL_INPUTS_ENSURE: the fake ENSURE)
         self.rules([{"step": "where", "out": "WHERE=rescue\nRESCUE=192.0.2.8", "times": 1}])
 
     def ensures(self):

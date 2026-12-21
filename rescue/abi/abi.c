@@ -148,6 +148,7 @@ int main(int argc, char **argv)
 		(void)ttyname(0);
 		(void)setsid();
 		(void)statvfs("/", &sv);
+		(void)dup2(0, 0);
 	}
 	return 0;
 }

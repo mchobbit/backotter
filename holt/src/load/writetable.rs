@@ -190,7 +190,7 @@ pub(crate) fn pmbr_area(entries: &[Value], src_total: u64, total: u64) -> PmbrAr
 /// The writes, as (byte offset, bytes), that put `disk`'s table (its JSON
 /// in a dump) on a device of `size` bytes.  The GPT's backup goes at the
 /// device's end, and its last usable LBA follows it there when the device
-/// is bigger.
+/// is bigger, as far before it as the source's was.
 pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let t = disk
         .get("partition_table")
@@ -262,11 +262,16 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
             }
             let max_last = total - 2 - entry_sectors;
             let first = u(t, "first_usable_lba").unwrap_or(2 + entry_sectors);
-            // Same size: the source's last usable LBA; bigger: as far as
-            // the new backup allows.
+            // Same size: the source's last usable LBA; bigger: the source's
+            // tail past it (its backup entries and header) kept, moved to the
+            // device's end.  illumos' EFI label has 9 entries (3 sectors) yet
+            // reserves 16 KiB for them, 33 sectors in all, not 4: a tail
+            // worked out from the entry count would hand its reserve to the
+            // usable range.
             let src_last = u(t, "last_usable_lba").unwrap_or(src_total - 2 - entry_sectors);
             let last = if total > src_total {
-                max_last
+                let tail = src_total.saturating_sub(1).saturating_sub(src_last);
+                (total - 1).saturating_sub(tail).min(max_last)
             } else {
                 src_last
             };
@@ -900,13 +905,11 @@ mod tests {
             assert_eq!(gpt.backup, crate::parttable::GptBackup::Ok);
             assert_eq!(gpt.disk_guid, "d837c5f1-d686-11f1-83e1-03e680c1a8f0");
             assert_eq!(gpt.first_usable_lba, 40);
+            // The source's 40-sector tail kept: on the bigger device the
+            // last usable LBA moves by the growth.
             assert_eq!(
                 gpt.last_usable_lba,
-                if size == 16_777_216 {
-                    32727
-                } else {
-                    (size as u64 / 512) - 34
-                }
+                32727 + (size as u64 - 16_777_216) / 512
             );
             assert_eq!(gpt.backup_lba, size as u64 / 512 - 1);
             assert_eq!(gpt.parts.len(), 2);
@@ -928,6 +931,74 @@ mod tests {
             assert_eq!(&img[40 * 512..40 * 512 + 3], b"BTX");
         }
         assert!(plan(&d, 8 << 20).unwrap_err().contains("smaller"));
+    }
+
+    /// illumos' EFI label (oi2610's, BackShot2 case `oi2610-0ca64b880c84b351`):
+    /// 9 entries, yet 33 sectors between its last usable LBA and the backup
+    /// header.  On a bigger device the last usable LBA moves by exactly the
+    /// growth, that tail kept, not cut to the 9 entries' 3 sectors.
+    #[test]
+    fn an_illumos_label_keeps_its_tail_on_a_bigger_device() {
+        // A sparse image: the head and tail in place, zeros between.
+        struct Sparse(Vec<u8>, Vec<u8>, u64);
+        impl crate::bytes::ByteSource for Sparse {
+            fn size(&self) -> u64 {
+                self.2
+            }
+            fn read_at(&self, off: u64, len: usize) -> Vec<u8> {
+                let tail_at = self.2 - self.1.len() as u64;
+                (off..(off + len as u64).min(self.2))
+                    .map(|at| {
+                        if at < self.0.len() as u64 {
+                            self.0[at as usize]
+                        } else if at >= tail_at {
+                            self.1[(at - tail_at) as usize]
+                        } else {
+                            0
+                        }
+                    })
+                    .collect()
+            }
+        }
+        let src: u64 = 17_179_869_184; // 33554432 sectors
+        let d = crate::json::parse(&format!(
+            r#"{{"name": "c2t0d0", "size_bytes": {src}, "partition_table": {{"type": "gpt", "sector_size": 512, "disk_guid": "5de9e518-b474-6f45-8c55-dececc8817ec", "first_usable_lba": 34, "last_usable_lba": 33554398, "entry_count": 9, "entry_size": 128,
+              "protective_mbr": {{"entries": [{{"number": 1, "start_lba": 1, "sectors": 33554431, "type": "0xee", "uuid": "00000000-01"}}]}}}},
+              "partitions": [
+                {{"number": 1, "start_lba": 256, "end_lba": 524543, "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "uuid": "11111111-2222-4333-8444-555555555555", "partlabel": "loader"}},
+                {{"number": 2, "start_lba": 524544, "end_lba": 33538014, "type": "6a898cc3-1dd2-11b2-99a6-080020736631", "uuid": "66666666-7777-4888-9999-aaaaaaaaaaaa", "partlabel": "zfs"}},
+                {{"number": 9, "start_lba": 33538015, "end_lba": 33554398, "type": "6a945a3b-1dd2-11b2-99a6-080020736631", "uuid": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"}}]}}"#
+        ))
+        .unwrap();
+        let grow: u64 = 507_788_800; // the case's target_size edit
+        let read = |size: u64| {
+            // Only the head and the tail: the device is sparse in between.
+            let w = plan(&d, size).unwrap();
+            let mut head = vec![0u8; 64 << 10];
+            let mut tail = vec![0u8; 64 << 10];
+            let tail_at = size - tail.len() as u64;
+            for (off, b) in &w {
+                if *off < head.len() as u64 {
+                    head[*off as usize..*off as usize + b.len()].copy_from_slice(b);
+                } else {
+                    let o = (off - tail_at) as usize;
+                    tail[o..o + b.len()].copy_from_slice(b);
+                }
+            }
+            let Some(Table::Gpt { gpt, .. }) = read_table(&Sparse(head, tail, size), 512) else {
+                panic!("no GPT")
+            };
+            assert!(gpt.primary_ok);
+            assert_eq!(gpt.backup, crate::parttable::GptBackup::Ok);
+            (gpt.last_usable_lba, gpt.backup_lba)
+        };
+        assert_eq!(read(src), (33_554_398, 33_554_431));
+        assert_eq!(
+            read(src + grow),
+            (33_554_398 + grow / 512, 33_554_431 + grow / 512)
+        );
+        // One sector more (case oi2610-bios-a2b3d5fe76c6d6ad): one more.
+        assert_eq!(read(src + 512), (33_554_399, 33_554_432));
     }
 
     /// A hybrid MBR's entries go back slot for slot (audit cmds-4, fit-1):

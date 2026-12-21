@@ -5709,6 +5709,104 @@ mod tests {
         assert!(t.p("/s/dir/x").exists());
     }
 
+    /// GELI's setkey step (a FreeBSD provider keyed by a key file alone,
+    /// made with a temporary key: docs/design/geli-zfs-key-link.md), its
+    /// `bko-holt key-path` refusing the restored key file: exec stops at
+    /// that step, so the temporary key's removal after it never runs, nor
+    /// the wipe of `RUN_DIR/keys`, and no keys_done marker is written; the
+    /// temporary key still opens the provider and the boot stage can run
+    /// again.  The script's own texts are geli.rs's and key_path_steps.rs's.
+    #[test]
+    fn a_geli_key_file_key_path_refuses_keeps_the_temporary_key() {
+        use crate::other::geli::tests::{put, ufs_on_geli};
+        let t = rescue("load-exec-geli-keylink", &[0u8; 512]);
+        for p in ["geli", "gpart", "newfs", "diskinfo", "rm"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 253:19 / /mnt/bko-target rw,relatime - ufs /dev/vdb3.eli rw\n",
+        );
+        t.file("/mnt/bko-target/etc/fstab", "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n")
+            .file("/mnt/bko-target/etc/os-release", "ID=freebsd\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let lay = Layout::from_json(ufs_on_geli(|r| {
+            put(r, "keyed_by", Value::from("keyfile"));
+            put(r, "keyfiles", Value::from(vec!["/boot/keys/root.key"]));
+            put(r, "iterations", Value::from(-1i64));
+        }))
+        .unwrap();
+        let never = || false;
+        let commit = ["--map", "vtbd0=vdb", "--only", "boot", "--commit", "--json"];
+        let p = plan::check(&lay, &opts_of(&commit), &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let planned: Vec<Cmd> = p
+            .built
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .cloned()
+            .collect();
+        // The plan: setkey's step, the temporary key's removal, then the wipe.
+        let tmp = format!("{RUN_DIR}/keys/vtbd0p3.key");
+        let keys: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].key_step).collect();
+        let wipe = planned.iter().position(|c| c.wipes_keys).expect("the wipe");
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        assert!(planned[keys[0]].argv.join(" ").contains("key-path /mnt/bko-target /boot/keys/root.key")
+            && planned[keys[0]].argv.join(" ").contains("geli setkey -n 0"), "{planned:?}");
+        assert_eq!(planned[keys[1]].argv, ["rm", "-f", &tmp], "{planned:?}");
+        assert!(keys[1] < wipe, "{planned:?}");
+        // exec: key-path refuses (the step fails); nothing after it runs.
+        t.file(&tmp, "a temporary key");
+        let _ = std::fs::remove_file(t.p(&status::keys_done_marker()));
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                if c.key_step && c.argv.join(" ").contains("key-path") {
+                    return Err(StepFail::of_text(
+                        "bko-holt key-path: /boot/keys/root.key: leads to /dev/da1".into(),
+                    ));
+                }
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        assert_order(&evs);
+        let ran: Vec<Cmd> = ran.borrow().iter().filter(|c| !c.is_note()).cloned().collect();
+        assert_eq!(ran.len(), 1, "{ran:?}{err}");
+        assert!(ran[0].argv.join(" ").contains("geli setkey"), "{ran:?}");
+        let failed = of_kind(&evs, "failed");
+        assert_eq!(failed.len(), 1, "{evs:?}");
+        assert_eq!(failed[0].get_str("stage"), Some("boot"));
+        assert!(t.p(&tmp).exists(), "the temporary key stays");
+        assert!(t.p(&format!("{RUN_DIR}/keys")).is_dir(), "no wipe");
+        assert!(of_kind(&evs, "keys_done").is_empty(), "{evs:?}");
+        assert!(!t.p(&status::keys_done_marker()).exists());
+        // Resolved: both key steps run, then the wipe (bko-holt's own).
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert_eq!(ran.borrow().iter().filter(|c| c.key_step).count(), 2);
+        assert!(!t.p(&format!("{RUN_DIR}/keys")).exists());
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+    }
+
     /// crypttab's key file the restored system couldn't read (a link out of
     /// the restored tree, dangling: `crate::keylink`): the key step resolving
     /// it fails before any keyslot is added, saying how to go on; the

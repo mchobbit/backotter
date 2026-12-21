@@ -2760,9 +2760,15 @@ before it existed: load then plans as before, and the boot stage's
 `key-path` still refuses a bad link, after `geli init`.  load refuses at
 plan time, where the restored key files are used (keyed by `both`, or by
 `keyfile` without `--key-file`), a key file under /dev, /proc, /sys or
-/run and one whose recorded link `key_file_unrestorable`'s rules refuse;
-with `--key-file` for a provider keyed by key files alone, its `unlock`
-is `key_file_elsewhere` and nothing is refused.  `key_file` and
+/run and one whose recorded link the crypttab rules above refuse (the
+same links: under /dev, /proc, /sys or /run, dangling, a loop, not a
+regular file).  That problem has no code (as GELI's other refusals, the
+text names the provider, the key file and the link): not
+`key_file_unrestorable`, which a boot stage run again after the key
+steps drops (`keys_done`'s marker), while the refused provider isn't
+planned at all.  Keyed by key files alone, the
+provider's key ask says it (`unlock` `key_file_elsewhere`) and
+`--key-file` covers it: nothing is refused then.  `key_file` and
 `key_file_resolved` are redacted as crypttab's are.
 
 ### Schema

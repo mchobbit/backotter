@@ -38,7 +38,9 @@ relative one whose `..` climbs past T's root into T's parent.
   this run has it (it is in RAM: after a reboot nothing opens it and the
   restore starts again from the format stage), and how to go on:
   - no link (3): put KEY back in the restored tree and run the boot stage
-    again;
+    again; keyed by key files alone, also: start again from the format
+    stage with `--key-file PROV=FILE` (no setkey step then, so a key file
+    missing from the backup doesn't matter);
   - a link (4), keyed by key files alone: put the file the link leads to
     back, or start again from the format stage with `--key-file
     PROV=FILE`, which makes the provider with FILE's key and sets no key

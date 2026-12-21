@@ -732,8 +732,11 @@ fn setkey_key_path(t: &str, k: &str, var: &str, src: &str, keyed: KeyedBy) -> St
 fn setkey_refused(src: &str, k: &str, keyed: KeyedBy, linked: bool) -> String {
     let tmp = tmp_key(src);
     let go_on = match (linked, keyed) {
-        (false, _) => format!(
+        (false, KeyedBy::Both) => format!(
             "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again"
+        ),
+        (false, _) => format!(
+            "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again; or start again from the format stage with --key-file {src}=FILE (FILE: the key the source's key file held): the provider is then made with FILE's key, no key slot is set from {k}, and it stays as restored"
         ),
         (true, KeyedBy::Both) => format!(
             "To go on, put the file the link leads to back in the restored tree as the source had it (on a filesystem the restore brings back), and run the boot stage again: --key-file gives a provider keyed by a passphrase and key files only its passphrase, so nothing else can set its key slot 0"
@@ -1496,7 +1499,7 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `keyed_by`'s words, typed (`RustAudit1` H9-15): each the dump writes
@@ -2623,7 +2626,7 @@ mod tests {
         v
     }
 
-    fn put(v: &mut Value, key: &str, x: Value) {
+    pub(crate) fn put(v: &mut Value, key: &str, x: Value) {
         let Value::Obj(o) = v else {
             panic!("not an object")
         };
@@ -2675,7 +2678,7 @@ mod tests {
 
     /// The same disk with UFS as / on vtbd0p3.eli (no pool), and fstab's
     /// swap onetime on vtbd0p2.eli.
-    fn ufs_on_geli(change: impl Fn(&mut Value)) -> Value {
+    pub(crate) fn ufs_on_geli(change: impl Fn(&mut Value)) -> Value {
         let mut v = zfs_on_geli(|r| {
             put(
                 r,
@@ -3285,6 +3288,14 @@ mod tests {
                     _ => "or start again from the format stage with --key-file vtbd0p3=FILE",
                 };
                 assert!(err.contains(go_on), "{both} {code}: {err}");
+                // --key-file is a way on for a provider keyed by key files
+                // alone, missing key file or link; never for one keyed by
+                // both (it would give only the passphrase).
+                assert_eq!(
+                    err.contains("or start again from the format stage with --key-file vtbd0p3=FILE"),
+                    !both,
+                    "{both} {code}: {err}"
+                );
                 assert!(!err.contains("warning"), "{err}");
             }
             // key-path can't run (no bko-holt): that, with its status.

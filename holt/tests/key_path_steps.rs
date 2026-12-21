@@ -143,6 +143,7 @@ fn geli_setkey_reads_key_files_inside_the_target() {
     let t = tree(&d, "missing");
     refused(&t, 3, "To go on, put /etc/geli/keyfile1.key back");
     let link_go_on = "or start again from the format stage with --key-file vtbd0p4=FILE";
+    refused(&t, 3, link_go_on);
     let t = tree(&d, "dev");
     link(&t, k, "/dev/da1");
     refused(&t, 4, link_go_on);

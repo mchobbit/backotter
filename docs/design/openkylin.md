@@ -2018,9 +2018,32 @@ Results (2026-12-20):
   (the A100's `quiet splash loglevel=0 ...`, which its exact comparison
   would have failed on, default boot included), checks that `ostree admin
   status` marks the booted deployment, and fails on a leftover of
-  reboot-other's (README.md, "openKylin 3.0 SP1").  Not run on the A100
-  yet: `stage`, then reboot-other, check-boot NAME, restart, check-boot
-  NAME.
+  reboot-other's (README.md, "openKylin 3.0 SP1").
+- The A100 rollback deployment's boot, tried (2026-12-21): `reboot-other`
+  armed the rollback (.0) and the A100 booted it to the desktop (the user
+  saw it at the console: the screensaver, then hung and unresponsive; the
+  user rebooted), but it never answered SSH (no mDNS name either), so the
+  driver timed out after 600 s and a person power-cycled it.  Cause,
+  checked on the host: kylin keeps an /etc overlay per deployment
+  (`/sysroot/ostree/pkgs/ovl-CSUM.N/etc-ovl/{etc-lower,etc-tmpupper,
+  etc-upper,etc-work}` over `deploy/CSUM.N/etc`), and the installer's
+  chroot, where openkylin-bootstrap.sh's BackShot1 job installs
+  openssh-server, the fixed host key, `10-backshot1.conf` and ssh.service's
+  enablement, writes only the default deployment's layers:
+  `ovl-*.1/etc-ovl/etc-tmpupper` has `ssh/sshd_config.d` and
+  `ssh/ssh_host_ed25519_key`; `ovl-*.0` and `deploy/*.0/etc` have neither.
+  The restore was faithful: the source's rollback lacked SSH too.
+  `reboot-other --undo` cleaned up; `check-boot` on the default then said
+  `BOOT: default: PASS`.  Since then `bs1-kylin-other set` refuses, and
+  writes no `custom.cfg` and no `next_entry`, where the rollback's /etc
+  (the layers of `system-ovl.conf`'s Mode: maintain, etc-tmpupper over
+  etc-upper; normal, etc-upper; unknown, both) or /usr lacks the default's
+  SSH (the fixed host key, byte for byte; `sshd_config`; every file of
+  `sshd_config.d`; the ssh units enabled; fstab's /root and /data lines,
+  root's authorized_keys being `/data/root`'s; `sbin/sshd`).  It never
+  gives the rollback SSH (restore fidelity).  The rollback of an install
+  made so has no SSH, so its boot is checked at the console (the GRUB
+  menu at the machine) or skipped.
 
 ## Rehearsal (QEMU, on a KVM host)
 

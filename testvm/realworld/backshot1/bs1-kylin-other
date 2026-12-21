@@ -37,8 +37,32 @@
 # the default deployment (ostree admin status lists it first, booted), the
 # entry's deployment is the one listed second (the rollback), and it is the
 # only other one grub.cfg leads to; grubenv is there and not empty (else
-# GRUB loads none); there is no custom.cfg and no next_entry yet.  It
+# GRUB loads none); there is no custom.cfg and no next_entry yet; and the
+# rollback would answer backshot1 over SSH (rollback_ssh, below).  It
 # deletes custom.cfg again if grub-editenv fails.
+#
+# rollback_ssh: openKylin keeps an /etc overlay per deployment,
+# ostree/pkgs/ovl-CSUM.N/etc-ovl/{etc-tmpupper,etc-upper,etc-lower} over
+# ostree/deploy/STATEROOT/deploy/CSUM.N/etc (and the same for /usr), and
+# the installer's chroot, where openkylin-bootstrap.sh's BackShot1 job puts
+# openssh-server, the fixed host key, 10-backshot1.conf and ssh.service's
+# enablement, writes only into the default deployment's layers.  So the
+# rollback boots without them: the A100 (2026-12-21) came up to the desktop
+# and never answered SSH, and a person had to power-cycle it.  Which upper
+# is live is system-ovl.conf's [General] Mode (bs1-manifest's
+# openkylin_mode): maintain, etc-tmpupper over etc-upper; normal (user
+# mode), etc-upper, the tmpupper only pending data; any other, both views
+# must pass.  In each, the rollback's /etc must have: the default's
+# ssh/ssh_host_ed25519_key (the driver pins it, HostKeyAlias), byte for
+# byte; ssh/sshd_config; every file of the default's ssh/sshd_config.d,
+# byte for byte; every ssh unit the default enables
+# (multi-user.target.wants/ssh.service or sshd.service,
+# sockets.target.wants/ssh.socket); fstab's /root and /data lines as the
+# default's (root's authorized_keys is /data/root/.ssh's, by the /root
+# bind); and its /usr an sbin/sshd (any usr-ovl layer).  A whiteout (a
+# character device) of the file or a parent directory hides the layers
+# below; opaque directories (an xattr) aren't read.  The rollback is never
+# given SSH here: it is the restored system, as the source had it.
 #
 # Because next_entry is one-shot, any later reboot starts the default
 # again; undo leaves /boot/grub as it was before set (grub-editenv's unset
@@ -73,6 +97,138 @@ ours() { [ -f "$U" ] && head -n 1 "$U" | grep -q "^$MARK"; }
 env_read() { E=$(grub-editenv "$G/grubenv" list) || { say "grub-editenv can't read $G/grubenv"; exit 1; }; }
 has_next() { printf '%s\n' "$E" | grep -q '^next_entry='; }
 next_value() { printf '%s\n' "$E" | sed -n 's/^next_entry=//p' | head -n 1; }
+
+# hidden LAYER REL: LAYER has a whiteout (a character device) at REL or
+# at a parent directory of it, or a non-directory at a parent: the layers
+# below don't show REL.
+hidden() {
+    hd_x=$2 hd_top=1
+    while :; do
+        [ ! -c "$1/$hd_x" ] || return 0
+        if [ "$hd_top" = 0 ] && [ -e "$1/$hd_x" ] && [ ! -d "$1/$hd_x" ] && [ ! -L "$1/$hd_x" ]; then return 0; fi
+        hd_top=0
+        case $hd_x in */*) hd_x=${hd_x%/*} ;; *) return 1 ;; esac
+    done
+}
+
+# efind LAYERS REL: the topmost entry (file, link or directory) REL of the
+# merged view LAYERS (directories, topmost first, one a line); exit 1 if
+# none shows.
+efind() {
+    while IFS= read -r ef_l; do
+        [ -n "$ef_l" ] || continue
+        ! hidden "$ef_l" "$2" || return 1
+        if [ -e "$ef_l/$2" ] || [ -L "$ef_l/$2" ]; then echo "$ef_l/$2"; return 0; fi
+    done <<EOF
+$1
+EOF
+    return 1
+}
+
+# ldir LAYERS REL: the names in the merged directory REL, one a line.
+ldir() (
+    seen="
+"
+    while IFS= read -r l; do
+        [ -n "$l" ] || continue
+        ! hidden "$l" "$2" || break
+        [ -d "$l/$2" ] || { if [ -e "$l/$2" ] || [ -L "$l/$2" ]; then break; fi; continue; }
+        set +f
+        for p in "$l/$2"/* "$l/$2"/.*; do
+            [ -e "$p" ] || [ -L "$p" ] || continue
+            n=${p##*/}
+            case $n in .|..) continue ;; esac
+            case $seen in *"
+$n
+"*) continue ;; esac
+            seen="$seen$n
+"
+            [ -c "$p" ] || echo "$n"
+        done
+    done <<EOF
+$1
+EOF
+)
+
+# layers DEPLOY etc|usr MODE: DEPLOY's /etc or /usr, topmost first (MODE
+# maintain, normal, or any: every layer).
+layers() {
+    ly=${1%/deploy/*/deploy/*}/pkgs/ovl-${1##*/}/$2-ovl
+    case $3 in
+    maintain|any) echo "$ly/$2-tmpupper"; echo "$ly/$2-upper" ;;
+    normal) echo "$ly/$2-upper" ;;
+    esac
+    echo "$ly/$2-lower"
+    echo "$1/$2"
+}
+
+# ovl_mode OSTREE: system-ovl.conf's [General] Mode, "-" for none.
+ovl_mode() {
+    [ -f "$1/pkgs/system-ovl.conf" ] || { echo -; return; }
+    awk '/^[ \t]*\[/ { s = $0; gsub(/[][ \t]/, "", s); next }
+         s == "General" && index($0, "=") { k = substr($0, 1, index($0, "=") - 1); gsub(/[ \t]/, "", k)
+             if (k == "Mode") { m = substr($0, index($0, "=") + 1); gsub(/^[ \t]+|[ \t]+$/, "", m) } }
+         END { print (m == "" ? "-" : m) }' "$1/pkgs/system-ovl.conf"
+}
+
+# fsline FILE: fstab FILE's /root and /data lines, fields normalised.
+fsline() { awk '$1 !~ /^#/ && ($2 == "/root" || $2 == "/data") { $1 = $1; print }' "$1"; }
+
+# lacks DEFAULT ROLLBACK MODE: what the rollback's /etc (MODE's layers)
+# lacks of the default's SSH, "; "-separated (nothing: none).
+lacks() {
+    dl=$(layers "$1" etc "$3") rl=$(layers "$2" etc "$3") miss=""
+    k=ssh/ssh_host_ed25519_key
+    if ! dk=$(efind "$dl" "$k") || [ ! -f "$dk" ]; then
+        miss="$miss; the default's own $k (as read here: can't compare)"
+    elif ! rk=$(efind "$rl" "$k") || [ ! -f "$rk" ]; then
+        miss="$miss; $k"
+    elif ! cmp -s "$dk" "$rk"; then
+        miss="$miss; $k (not the default's: HostKeyAlias would refuse it)"
+    fi
+    rk=$(efind "$rl" ssh/sshd_config) && [ -f "$rk" ] || miss="$miss; ssh/sshd_config"
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        k=ssh/sshd_config.d/$n
+        dk=$(efind "$dl" "$k") || continue
+        [ -f "$dk" ] || continue
+        if ! rk=$(efind "$rl" "$k") || [ ! -f "$rk" ]; then miss="$miss; $k"
+        elif ! cmp -s "$dk" "$rk"; then miss="$miss; $k (not the default's)"; fi
+    done <<EOF
+$(ldir "$dl" ssh/sshd_config.d)
+EOF
+    units=0
+    for u in multi-user.target.wants/ssh.service multi-user.target.wants/sshd.service sockets.target.wants/ssh.socket; do
+        efind "$dl" "systemd/system/$u" >/dev/null || continue
+        units=$((units + 1))
+        efind "$rl" "systemd/system/$u" >/dev/null || miss="$miss; systemd/system/$u (sshd enabled)"
+    done
+    [ "$units" -gt 0 ] || miss="$miss; the default's own ssh unit enablement (as read here: can't compare)"
+    if dk=$(efind "$dl" fstab) && [ -f "$dk" ] && [ -n "$(fsline "$dk")" ]; then
+        if ! rk=$(efind "$rl" fstab) || [ ! -f "$rk" ] || [ "$(fsline "$rk")" != "$(fsline "$dk")" ]; then
+            miss="$miss; fstab's /root and /data lines as the default's (root's authorized_keys)"
+        fi
+    fi
+    printf '%s' "${miss#; }"
+}
+
+# rollback_ssh DEFAULT ROLLBACK: refuse (exit 1) unless the rollback's boot
+# would answer backshot1 over SSH (see the top).
+rollback_ssh() {
+    ost=${2%/deploy/*/deploy/*}
+    om=$(ovl_mode "$ost")
+    case $om in maintain|normal) views=$om ;; *) views="maintain normal" ;; esac
+    why=""
+    for v in $views; do
+        w=$(lacks "$1" "$2" "$v")
+        [ -z "$w" ] || why="${why:+$why; }($v) $w"
+    done
+    efind "$(layers "$2" usr any)" sbin/sshd >/dev/null || why="${why:+$why; }(usr) sbin/sshd"
+    [ -n "$why" ] || return 0
+    say "the rollback deployment $2 has no SSH from this driver: its /etc and /usr (system-ovl.conf's Mode: $om) lack what the default's have: $why"
+    say "nothing done (no custom.cfg, no next_entry); the rollback is the restored system as the source had it, and isn't given SSH here.  Booted, it couldn't answer, and backshot1 check-boot NAME couldn't reach it either: boot it at the console (the GRUB menu at the machine) and look, or skip it"
+    exit 1
+}
 
 do_set() {
     set -f
@@ -128,6 +284,7 @@ do_set() {
     [ "${d##*/}" = "$second" ] || { say "grub.cfg's other entry leads to $d, not the rollback ostree admin status lists ($second)"; exit 1; }
     body=${plain:-$kept}
     ! printf '%s' "$body" | grep -E '^linux[[:space:]]' | grep -qE 'backup|restore' || { say "the entry for $d keeps a restore-mode argument"; exit 1; }
+    rollback_ssh "$b" "$d"
     if ! { echo "${MARK}one boot of $d (backshot1 reboot-other); backshot1 reboot-other --undo deletes this file"
             echo "menuentry \"bko-bs1: ${d##*/}\" --id $EID {"
             printf '%s' "$body"

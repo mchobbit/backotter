@@ -10,10 +10,14 @@ grub.cfg shaped as the oky1 guest's and the A100's (kylin's grub2-generate:
 the default's plain entry, then the submenu "System Restore Mode" whose
 entries sit at column 0, the rollback's only one "Factory Restore" with
 factory-restore), with fakes for grub-editenv (keeping its keys in a file),
-ostree and sync.  The driver runs against test_bs1_steps's fake ssh."""
+ostree and sync; kylin's overlay layers (ostree/pkgs/ovl-CSUM.N/etc-ovl and
+usr-ovl, system-ovl.conf's Mode) for set's check that the rollback would
+answer over SSH (SshCheck).  The driver runs against test_bs1_steps's fake
+ssh."""
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,7 +51,9 @@ esac
 
 
 @unittest.skipUnless(shutil.which("sh"), "needs sh")
-class Script(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """The fake openKylin; no tests of its own."""
+
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="bs1-ko-"))
         self.addCleanup(shutil.rmtree, self.d, True)
@@ -70,6 +76,47 @@ class Script(unittest.TestCase):
         (self.d / "ostree-booted").write_text("")
         self.dep0 = str(self.d / f"sysroot/ostree/deploy/openkylin/deploy/{C}.0")
         self.dep1 = str(self.d / f"sysroot/ostree/deploy/openkylin/deploy/{C}.1")
+        # SSH as the BackShot1 job leaves it, in maintain mode: the default's
+        # in its etc-tmpupper; here the rollback's too (the A100's has none:
+        # SshCheck).
+        self.ovl_mode("maintain")
+        for n in (1, 0):
+            self.installed(n)
+            self.ssh(n, "etc-tmpupper")
+
+    def ovl_mode(self, mode):
+        """ostree/pkgs/system-ovl.conf, [General] Mode=MODE (None: no Mode)."""
+        pkgs = self.d / "sysroot/ostree/pkgs"
+        pkgs.mkdir(parents=True, exist_ok=True)
+        (pkgs / "system-ovl.conf").write_text("[etc-M]\nMode=x\n[General]\n" + (f"Mode = {mode}\n" if mode else "Other=1\n")
+                                               + "[usr-M]\nlowerdir=/x\n")
+
+    def ovl(self, n, kind="etc"):
+        return self.d / f"sysroot/ostree/pkgs/ovl-{C}.{n}/{kind}-ovl"
+
+    def installed(self, n):
+        """Deployment N as the installer leaves it: sshd_config and fstab in
+        etc-lower, openssh-server's sshd in the usr-lower."""
+        low = self.ovl(n) / "etc-lower"
+        (low / "ssh").mkdir(parents=True)
+        (low / "ssh/sshd_config").write_text("Include /etc/ssh/sshd_config.d/*.conf\n")
+        (low / "fstab").write_text("# fstab\nUUID=1 / xfs defaults 0 1\nUUID=2 /data btrfs defaults 0 0\n"
+                                   "/data/root /root none defaults,bind 0 0\n")
+        for k in ("etc-tmpupper", "etc-upper", "etc-work"):
+            (self.ovl(n) / k).mkdir()
+        (self.d / f"sysroot/ostree/deploy/openkylin/deploy/{C}.{n}/etc").mkdir()
+        sbin = self.ovl(n, "usr") / "usr-lower/sbin"
+        sbin.mkdir(parents=True)
+        (sbin / "sshd").write_text("ELF")
+
+    def ssh(self, n, layer, key="KEY-ed25519\n"):
+        """The BackShot1 job's /etc additions in deployment N's LAYER."""
+        up = self.ovl(n) / layer
+        (up / "ssh/sshd_config.d").mkdir(parents=True, exist_ok=True)
+        (up / "ssh/sshd_config.d/10-backshot1.conf").write_text("PermitRootLogin prohibit-password\n")
+        (up / "ssh/ssh_host_ed25519_key").write_text(key)
+        (up / "systemd/system/multi-user.target.wants").mkdir(parents=True, exist_ok=True)
+        (up / "systemd/system/multi-user.target.wants/ssh.service").symlink_to("/lib/systemd/system/ssh.service")
 
     def ostree(self, n):
         return f"{self.d}/sysroot/ostree/boot.0/openkylin/0c11/{n}"
@@ -117,6 +164,9 @@ class Script(unittest.TestCase):
         self.assertFalse((self.d / "grub/custom.cfg").exists())
         self.assertNotIn(" set ", (self.d / "editenv").read_text() if (self.d / "editenv").exists() else "")
 
+
+
+class Script(Fixture):
     def test_probe(self):
         self.assertEqual(self.run_word("probe")[:2], (0, ""))
         (self.d / "os-release").write_text('ID="openkylin"\n')
@@ -246,6 +296,126 @@ class Script(unittest.TestCase):
 
     def test_usage(self):
         self.assertEqual(self.run_word("rollback")[0], 2)
+
+
+class SshCheck(Fixture):
+    """set refuses, changing nothing, where the rollback's /etc (kylin's
+    overlay layers of system-ovl.conf's Mode over the deployment's etc) or
+    /usr lacks the default's SSH: the A100's (2026-12-21) booted to the
+    desktop and never answered."""
+
+    def refused(self, *says):
+        rc, out, err = self.run_word("set")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn(f"the rollback deployment {self.dep0} has no SSH from this driver", err)
+        self.assertIn("boot it at the console (the GRUB menu at the machine) and look, or skip it", err)
+        self.assertIn("backshot1 check-boot NAME couldn't reach it either", err)
+        for s in says:
+            self.assertIn(s, err)
+        self.unchanged()
+        return err
+
+    def drop0(self, layer="etc-tmpupper"):
+        shutil.rmtree(self.ovl(0) / layer)
+        (self.ovl(0) / layer).mkdir()
+
+    def test_the_a100s_rollback(self):
+        """SSH only in the default's tmpupper; the rollback's ovl and etc
+        have none of it."""
+        self.drop0()
+        err = self.refused("(maintain) ssh/ssh_host_ed25519_key; ssh/sshd_config.d/10-backshot1.conf; "
+                           "systemd/system/multi-user.target.wants/ssh.service (sshd enabled)",
+                           "system-ovl.conf's Mode: maintain")
+        self.assertNotIn("sbin/sshd", err)
+        self.assertNotIn("fstab", err)
+
+    def test_maintain_mode_reads_the_upper_under_the_tmpupper(self):
+        self.drop0()
+        self.ssh(0, "etc-upper")
+        self.assertEqual(self.run_word("set")[:2], (0, self.dep0 + "\n"))
+
+    def test_the_deployments_own_etc_counts(self):
+        self.drop0()
+        self.ssh(0, f"../../../deploy/openkylin/deploy/{C}.0/etc")
+        self.assertEqual(self.run_word("set")[0], 0)
+
+    def test_normal_mode(self):
+        """User mode: etc-upper is the live upper, the tmpupper only pending
+        data."""
+        self.ovl_mode("normal")
+        for n in (0, 1):
+            shutil.rmtree(self.ovl(n) / "etc-tmpupper")
+            (self.ovl(n) / "etc-tmpupper").mkdir()
+        self.ssh(1, "etc-upper")
+        self.ssh(0, "etc-tmpupper")
+        self.refused("(normal) ssh/ssh_host_ed25519_key", "Mode: normal")
+        self.ssh(0, "etc-upper")
+        self.assertEqual(self.run_word("set")[0], 0)
+
+    def test_no_mode_needs_both_views(self):
+        self.ovl_mode(None)
+        err = self.refused("(normal) the default's own ssh/ssh_host_ed25519_key (as read here: can't compare); "
+                           "the default's own ssh unit enablement (as read here: can't compare)", "Mode: -")
+        self.assertNotIn("(maintain)", err)
+        for n in (0, 1):
+            self.ssh(n, "etc-upper")
+        self.assertEqual(self.run_word("set")[0], 0)
+        (self.d / "sysroot/ostree/pkgs/system-ovl.conf").unlink()
+        self.assertEqual(self.run_word("set")[0], 1)    # custom.cfg is there now
+        self.assertEqual(self.run_word("undo")[0], 0)
+        self.assertEqual(self.run_word("set")[0], 0)
+
+    def test_another_host_key(self):
+        (self.ovl(0) / "etc-tmpupper/ssh/ssh_host_ed25519_key").write_text("ANOTHER\n")
+        self.refused("ssh/ssh_host_ed25519_key (not the default's: HostKeyAlias would refuse it)")
+
+    def test_a_drop_in_or_unit_or_config_missing(self):
+        cases = {"ssh/sshd_config.d/10-backshot1.conf": "etc-tmpupper/ssh/sshd_config.d/10-backshot1.conf",
+                 "multi-user.target.wants/ssh.service (sshd enabled)":
+                     "etc-tmpupper/systemd/system/multi-user.target.wants/ssh.service",
+                 "(maintain) ssh/sshd_config": "etc-lower/ssh/sshd_config"}
+        for says, rel in cases.items():
+            with self.subTest(says=says):
+                self.setUp()
+                (self.ovl(0) / rel).unlink()
+                self.refused(says)
+        self.setUp()
+        (self.ovl(0) / "etc-tmpupper/ssh/sshd_config.d/10-backshot1.conf").write_text("PermitRootLogin no\n")
+        self.refused("ssh/sshd_config.d/10-backshot1.conf (not the default's)")
+        # A drop-in only the rollback has is no matter.
+        self.setUp()
+        (self.ovl(0) / "etc-tmpupper/ssh/sshd_config.d/20-mine.conf").write_text("X11Forwarding no\n")
+        self.assertEqual(self.run_word("set")[0], 0)
+
+    def test_root_bind_and_sshd(self):
+        f = self.ovl(0) / "etc-lower/fstab"
+        f.write_text(f.read_text().replace("/data/root /root", "/data/r /root"))
+        self.refused("fstab's /root and /data lines as the default's (root's authorized_keys)")
+        self.setUp()
+        (self.ovl(0, "usr") / "usr-lower/sbin/sshd").unlink()
+        self.refused("(usr) sbin/sshd")
+        (self.d / f"sysroot/ostree/deploy/openkylin/deploy/{C}.0/usr/sbin").mkdir(parents=True)
+        (self.d / f"sysroot/ostree/deploy/openkylin/deploy/{C}.0/usr/sbin/sshd").write_text("ELF")
+        self.assertEqual(self.run_word("set")[0], 0)
+
+    def test_a_file_hides_a_lower_directory(self):
+        """A non-directory at ssh in an upper hides the lower layers' ssh/."""
+        self.drop0()
+        self.ssh(0, "etc-lower")
+        (self.ovl(0) / "etc-upper/ssh").write_text("")
+        self.refused("ssh/ssh_host_ed25519_key; ssh/sshd_config;")
+
+    def test_whiteouts(self):
+        wo = self.d / "probe-wo"
+        try:
+            os.mknod(wo, 0o600 | stat.S_IFCHR, os.makedev(0, 0))
+        except (PermissionError, OSError):
+            self.skipTest("can't make a whiteout (character device 0:0) here")
+        wo.unlink()
+        self.drop0()
+        self.ssh(0, "etc-lower")
+        os.mknod(self.ovl(0) / "etc-tmpupper/ssh", 0o600 | stat.S_IFCHR, os.makedev(0, 0))
+        self.refused("(maintain) ssh/ssh_host_ed25519_key")
 
 
 # The fake host's answers to bs1-kylin-other (T/kylin: it is openKylin, so

@@ -738,8 +738,26 @@ in each; section 8.2 of openkylin-custom.md):
   changes nothing, unless this boot is the default (`ostree admin
   status`'s first, booted), the entry leads to the deployment listed second
   (the rollback) and to no third, grubenv is there and not empty, and there
-  is no `custom.cfg` and no `next_entry` yet.  Then the drive is let go and
-  the next boot waited for, as `restart` does.  GRUB boots the entry once
+  is no `custom.cfg` and no `next_entry` yet, and unless the rollback would
+  answer over SSH: kylin keeps an /etc (and /usr) overlay per deployment
+  (`ostree/pkgs/ovl-CSUM.N/etc-ovl`, its live upper by `system-ovl.conf`'s
+  Mode, as bs1-manifest reads it), and openkylin-bootstrap.sh's SSH is only
+  in the default's, so the rollback's /etc must have the default's fixed
+  host key (byte for byte: the driver pins it), `sshd_config`, every
+  `sshd_config.d` file, the ssh units the default enables and fstab's
+  `/root` and `/data` lines (root's `authorized_keys`), and its /usr
+  `sbin/sshd`.  Else `set` says the rollback has no SSH from this driver:
+  booted, it couldn't answer, and `check-boot NAME` couldn't reach it
+  either, so boot it at the console (the GRUB menu at the machine) and
+  look, or skip it.  The rollback is never given SSH (it is the restored
+  system as the source had it).  On the A100 (2026-12-21) the rollback
+  (.0) of a bootstrap install, armed before this check, booted to the
+  desktop but never answered SSH (the driver timed out after 600 s; the
+  user rebooted it at the console); `reboot-other --undo` cleaned up and
+  `check-boot` on the default said `BOOT: default: PASS`.  So on such an
+  install the four lines above stop at `reboot-other`'s refusal.  When `set`
+  passes, the drive is let go and the next boot waited for, as `restart`
+  does.  GRUB boots the entry once
   and empties `next_entry`; in that boot `reboot-other` deletes its
   `custom.cfg` and unsets `next_entry` (`undo`: `/boot/grub` byte for byte
   as before, the install's empty 1024-byte grubenv), and fails unless the

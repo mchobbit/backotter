@@ -975,10 +975,17 @@ fn nobara_updater_snapshot<'a>(
     mounts: &[crate::load::shared::Mount],
     others: &[String],
 ) -> Option<&'a str> {
+    let (job, name) = nobara_job_path(path)?;
+    (matches!(name, "saved" | "root" | "displaced") && unbacked(path, mounts, others))
+        .then_some(job)
+}
+
+/// `.nobara-updater/JOB/NAME` split: JOB a nobara-updater job ID (32
+/// lowercase hex digits), NAME a single name.
+fn nobara_job_path(path: &str) -> Option<(&str, &str)> {
     let (job, name) = path.strip_prefix(".nobara-updater/")?.split_once('/')?;
     let hex = job.len() == 32 && job.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
-    (hex && matches!(name, "saved" | "root" | "displaced") && unbacked(path, mounts, others))
-        .then_some(job)
+    (hex && !name.contains('/')).then_some((job, name))
 }
 
 /// A subvolume load doesn't make, since the backup has none of it: a
@@ -8118,17 +8125,55 @@ impl Builder<'_> {
                 if names.is_empty() {
                     continue;
                 }
-                let (s_, verb) = if names.len() == 1 {
-                    ("", "is")
-                } else {
-                    ("s", "are")
-                };
-                self.notes.push(format!(
-                    "btrfs {uuid}: {} {}{s_} ({}) {verb} not in the backup; not made",
-                    names.len(),
-                    kind.what(),
-                    names.iter().copied().collect::<Vec<_>>().join(", ")
-                ));
+                let one = names.len() == 1;
+                let list = names.iter().copied().collect::<Vec<_>>().join(", ");
+                let n = names.len();
+                match kind {
+                    NotMade::Timeshift => {
+                        let (s_, verb) = if one { ("", "is") } else { ("s", "are") };
+                        self.notes.push(format!(
+                            "btrfs {uuid}: {n} Timeshift snapshot{s_} ({list}) {verb} not in the backup; not made"
+                        ));
+                    }
+                    // Each job holds two or three subvolumes (saved, root,
+                    // displaced): the note counts jobs.
+                    NotMade::NobaraUpdater => {
+                        let (s_, their) = if one { ("", "its") } else { ("s", "their") };
+                        self.notes.push(format!(
+                            "btrfs {uuid}: {n} nobara-updater recovery job{s_} ({list}): {their} snapshots are not in the backup; not made"
+                        ));
+                        // A job's recovery entry and its kernel, on /boot,
+                        // come back with /boot, and boot a root that isn't
+                        // made; prune_recovery, finding no .nobara-updater,
+                        // never removes them (docs/design/nobara.md).  The
+                        // job booted (its root at /) keeps its entry.
+                        let dead: Vec<&str> = names
+                            .iter()
+                            .copied()
+                            .filter(|j| {
+                                let root = format!(".nobara-updater/{j}/root");
+                                !mounts.iter().any(|m| m.subvol == root)
+                            })
+                            .collect();
+                        if !dead.is_empty() {
+                            let one = dead.len() == 1;
+                            let (s_, it, boot) = if one {
+                                ("y", "it", "boots")
+                            } else {
+                                ("ies", "them", "boot")
+                            };
+                            let files: Vec<String> = dead
+                                .iter()
+                                .map(|j| format!("/boot/loader/entries/nobara-recovery-{j}.conf and /boot/nobara-updater/{j}/"))
+                                .collect();
+                            self.notes.push(format!(
+                                "btrfs {uuid}: nobara-updater's recovery entr{s_} ({}), restored with /boot, {boot} nothing: {} root (.nobara-updater/JOB/root) isn't made, and nobara-updater, with no .nobara-updater to look in, won't remove {it}; delete {it}, and unset nobara_fallback in /boot/grub2/grubenv if it is set",
+                                files.join("; "),
+                                if one { "its" } else { "their" }
+                            ));
+                        }
+                    }
+                }
             }
             if !nm.is_empty() {
                 subs.retain(|x| !nm.iter().any(|(p, _, _)| *p == x.path));
@@ -8138,12 +8183,16 @@ impl Builder<'_> {
                 );
             }
             // Any other subvolume the backup has none of (mounted nowhere,
-            // below no mount that shows it): format makes it, empty, so
+            // and no mount shows it: below none, or covered there by
+            // another mount, `shared::hidden`): format makes it, empty, so
             // that the others keep their IDs and the tree its shape.  One
             // the backup read through a mount of its own isn't (by hand at
             // its own path inside /, which load mounts nowhere:
             // load/unlisted.rs), nor one that holds subvolumes the backup
-            // has (openSUSE's @, all of whose content is @/home, @/var...).
+            // has (openSUSE's @, all of whose content is @/home, @/var...;
+            // a container with files of its own besides is left out too,
+            // since the layout doesn't tell), nor a noauto line's, whose
+            // own note says it's made empty (`noauto_unmounted`).
             let read: BTreeSet<String> = self
                 .layout
                 .arr(&["storage", "backup_sources"])
@@ -8153,7 +8202,7 @@ impl Builder<'_> {
                 .map(|p| strip(&p))
                 .collect();
             let backed = |p: &str| !unbacked(p, &mounts, &others) || read.contains(p);
-            let empty: Vec<&str> = subs
+            let empty: Vec<String> = subs
                 .iter()
                 .filter(|x| !backed(&x.path))
                 .filter(|x| {
@@ -8162,18 +8211,47 @@ impl Builder<'_> {
                         .iter()
                         .any(|y| y.path.starts_with(&inner) && backed(&y.path))
                 })
-                .map(|x| x.path.as_str())
+                .filter(|x| !unmounted.iter().any(|u| u.subvol == x.path))
+                .map(
+                    |x| match crate::load::shared::hidden(&mounts, &others, &x.path) {
+                        Some(h) => format!(
+                            "{} (at {}, covered by the mount at {})",
+                            x.path, h.path, h.by
+                        ),
+                        None => x.path.clone(),
+                    },
+                )
                 .collect();
             if !empty.is_empty() {
-                let (s_, verb) = if empty.len() == 1 {
-                    ("", "is")
+                let (s_, verb, its, it) = if empty.len() == 1 {
+                    ("", "is", "its", "it")
                 } else {
-                    ("s", "are")
+                    ("s", "are", "their", "them")
                 };
                 self.notes.push(format!(
-                    "btrfs {uuid}: {} subvolume{s_} ({}) {verb} made empty: not in the backup (mounted nowhere, below no mount of the backup's)",
+                    "btrfs {uuid}: {} subvolume{s_} {verb} made empty, the backup having none of {its} files (mounted nowhere, and no mount of the backup's shows {it}): {}",
                     empty.len(),
                     empty.join(", ")
+                ));
+            }
+            // Booted into a nobara-updater recovery root: it is restored,
+            // and only its own entry boots it; the system's other entries
+            // name its usual root, which the backup has none of.
+            if let Some(job) = mounts.iter().filter(|m| m.target == "/").find_map(|m| {
+                nobara_job_path(&m.subvol)
+                    .filter(|(_, name)| *name == "root")
+                    .map(|(job, _)| job.to_string())
+            }) {
+                let others_empty = if empty.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; an entry whose root is one made empty ({}) boots an empty root",
+                        empty.join(", ")
+                    )
+                };
+                self.notes.push(format!(
+                    "btrfs {uuid}: the source ran from nobara-updater's recovery root .nobara-updater/{job}/root (at /), restored there: its entry nobara-recovery-{job} boots it{others_empty}"
                 ));
             }
             for u in unmounted {
@@ -8515,6 +8593,24 @@ pub(crate) fn mount_options(o: &str) -> String {
     } else {
         keep.join(",")
     }
+}
+
+/// The options of `o` that change what a mount shows (util-linux 2.39's
+/// `X-mount.subdir=`, a subdirectory of the filesystem, and
+/// `X-mount.idmap=`, an ID-mapped view; `x-` spelled too): libmount's own,
+/// which `mount_options` drops with every other `X-*`/`x-*`.  Mounted
+/// without them, the restore would put the files at the filesystem's
+/// root, or with the unmapped owners: a problem (`Builder::mount`).
+pub(crate) fn view_options(o: &str) -> Vec<&str> {
+    o.split(',')
+        .filter(|x| {
+            let k = x.split_once('=').map_or(*x, |(k, _)| k);
+            matches!(
+                k,
+                "X-mount.subdir" | "x-mount.subdir" | "X-mount.idmap" | "x-mount.idmap"
+            )
+        })
+        .collect()
 }
 
 /// The option a FAT filesystem's mount for the restore needs so that the
@@ -8943,9 +9039,15 @@ impl Builder<'_> {
             // is the subvolume `@VirtualBox VMs`); `mount -o` on a command
             // line decodes nothing (audit records-2).  The dump keeps
             // fstab's spelling, which --reformat writes back.
-            let mut opts = mount_options(&crate::mounts::unescape(
-                &s(e, "options").unwrap_or_default(),
-            ));
+            let raw = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
+            let view = view_options(&raw);
+            if !view.is_empty() {
+                self.problems.push(format!(
+                    "fstab's {file} mounts with {}: a subdirectory or an ID-mapped view of its filesystem, which the restore's mount doesn't make (mount_options drops libmount's X-* options); the backup's files under {file} would go back at the filesystem's root or with other owners",
+                    view.join(",")
+                ));
+            }
+            let mut opts = mount_options(&raw);
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /
             // holds (load/transactional.rs).

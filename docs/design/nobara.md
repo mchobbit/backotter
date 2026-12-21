@@ -420,21 +420,48 @@ hibernation images are unencrypted.
     - not made, nor their `.nobara-updater/<job>` directories (nothing
       needs them, see above); their IDs burnt by placeholders when a later
       subvolume needs its own; their qgroups and read-only flags left out;
-    - one note: `btrfs U: N Nobara updater snapshot(s) (JOBS) are not in
-      the backup; not made`;
+    - one note, counting jobs (each holds two or three subvolumes):
+      `btrfs U: N nobara-updater recovery job(s) (JOBS): their snapshots
+      are not in the backup; not made`;
+    - a second note for the jobs whose `root` isn't made: their entries
+      `/boot/loader/entries/nobara-recovery-<job>.conf` and
+      `/boot/nobara-updater/<job>/` come back with /boot and boot nothing,
+      and `prune_recovery` (no `.nobara-updater`) never removes them; the
+      note says to delete them and unset `nobara_fallback` in grubenv if
+      set. /boot's restore output is unchanged (deleting them there would
+      change it: the user's call);
+    - booted into a recovery `root` (at /), a note that its entry boots the
+      restored root and that an entry naming a subvolume made empty
+      (the usual `@`) boots an empty root;
     - a problem if one was the default subvolume.
-    Any other subvolume load still makes empty (mounted nowhere, below no
-    mount of the backup's) now gets a note too: `btrfs U: N subvolume(s)
-    (PATHS) are made empty: not in the backup (…)`. Not one the backup read
+    Any other subvolume load still makes empty (mounted nowhere, and no
+    mount of the backup's shows it: below none, or covered there by another
+    mount) now gets a note too: `btrfs U: N subvolume(s) are made empty,
+    the backup having none of their files (…): PATHS`, a covered one with
+    where it lies and the mount that covers it. Not one the backup read
     through a mount of its own (by hand at its own path, load/unlisted.rs),
-    nor one holding subvolumes the backup has (openSUSE's `@`, so the
-    golden plans are unchanged). Its restore output is unchanged. Unit tests: `nobara_updater_snapshots_are_told_apart`,
-    `nobara_updater_snapshots_are_not_made`, and the general note in
-    `timeshift_snapshots_are_not_made` (`load/commands/tests.rs`).
+    nor a noauto line's (its own note says so), nor one holding subvolumes
+    the backup has (openSUSE's `@`, so the golden plans are unchanged; one
+    that also holds files of its own is left out too, the layout can't
+    tell). Its restore output is unchanged. Unit tests:
+    `nobara_updater_snapshots_are_told_apart`,
+    `nobara_updater_snapshots_are_not_made`,
+    `nobara_updater_displaced_root_is_not_made` (after a rollback: the old
+    root, ID 256, is `displaced`, its ID burnt),
+    `a_hidden_subvolume_made_empty_says_what_covers_it`, and the general
+    note in `timeshift_snapshots_are_not_made` and
+    `a_noauto_btrfs_subvolume_shown_by_the_top_level_is_restored_from_there`
+    (`load/commands/tests.rs`).
   - (b) **Fixed.** The mount-option filter (`mount_options`) dropped only
     lowercase `x-`, so `X-fstrim.notrim` reached the mount stage's
     `mount -o` (util-linux ignored it). It drops `X-*` too now: libmount
-    treats both as userspace-only. Unit test in `helpers`. (`--reformat`'s
+    treats both as userspace-only. Except that util-linux 2.39's
+    `X-mount.subdir=` and `X-mount.idmap=` change what the mount shows:
+    without them the restore would write the files at the filesystem's root
+    or with unmapped owners, so an fstab line with either (`x-` too) is a
+    problem (`view_options`; before, the mount stage passed them on, and
+    the rescue's libmount acted on them, or ignored them if older). Unit
+    tests in `helpers` and `fstab_view_options_are_a_problem`. (`--reformat`'s
     `generic_options` still keeps only `x-*` in the restored fstab:
     `X-fstrim.notrim` is dropped there and reported, as before.)
   - (c) **Fixed.** `holt/src/scenarios/nobara.rs` covers the layout:

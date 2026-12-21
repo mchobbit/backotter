@@ -483,7 +483,14 @@ fn check_plan(b: &Built, swap_file: bool) {
     let n = b.notes.join("\n");
     assert!(
         n.contains(&format!(
-            "btrfs {ROOT_BTRFS}: 1 Nobara updater snapshot ({JOB}) is not in the backup; not made"
+            "btrfs {ROOT_BTRFS}: 1 nobara-updater recovery job ({JOB}): its snapshots are not in the backup; not made"
+        )),
+        "{n}"
+    );
+    // Its recovery entry, on /boot, boots nothing once restored.
+    assert!(
+        n.contains(&format!(
+            "btrfs {ROOT_BTRFS}: nobara-updater's recovery entry (/boot/loader/entries/nobara-recovery-{JOB}.conf and /boot/nobara-updater/{JOB}/), restored with /boot, boots nothing"
         )),
         "{n}"
     );

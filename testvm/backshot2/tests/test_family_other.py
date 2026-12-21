@@ -1,6 +1,7 @@
 """The families of systems other than Linux (A4-A6, 2026-12-17): the BSDs, illumos,
 Haiku and Redox (bs2lib/families/_other.py and one module each): what each may draw,
-their own rules, grow_only, tier 0 "plan" and no tier 1 driver; and the smoke: seeds
+their own rules, grow_only, tier 0 "plan" and their tier 1 drivers (ht1-bsd.sh's case mode,
+Redox's bs2-offline.sh: 2026-12-20); and the smoke: seeds
 0-299 of every such corpus dump draw the same twice and pass the rules.  Pure."""
 
 import unittest
@@ -21,9 +22,15 @@ class Families(unittest.TestCase):
     def test_hooks(self):
         for g in OTHERS:
             h = F.hooks(g, K.dump(g))
-            self.assertEqual((h.names, h.tier0, h.tier1, h.grow_only), ([TF.BUILT_GUESTS[g][0]], "plan", None, True), g)
-            self.assertTrue(h.tier1_why, g)
-            self.assertIsNone(h.recipe(K.dump(g)), g)   # (no content drift until a tier 1 driver plants it)
+            # (Haiku's tier 1 runs through ht1-bsd.sh's case mode since A6's: tests/test_bs2_haiku.py;
+            # illumos' tiers 1 and 2 since A5's: tests/test_bs2_illumos.py; the BSDs' since
+            # 2026-12-20: test_family_bsd_tier1.py; Redox's through bs2-offline.sh: test_family_redox.py.)
+            bsd = TF.BUILT_GUESTS[g][0] in ("freebsd", "netbsd", "openbsd", "dragonfly")
+            t1 = "ht1-bsd" if bsd or h.names in (["haiku"], ["illumos"]) else "offline" if g == "redox" else None
+            self.assertEqual((h.names, h.tier0, h.tier1, h.grow_only), ([TF.BUILT_GUESTS[g][0]], "plan", t1, True), g)
+            self.assertTrue(h.tier1_why or t1, g)
+            if not bsd:
+                self.assertIsNone(h.recipe(K.dump(g)), g)   # (no content drift until a tier 1 driver plants it)
         self.assertEqual(F.hooks("sculpt2610", K.dump("sculpt2610")).tier1, "offline")
         self.assertEqual(F.hooks("debian13", K.dump("debian13")).tier1, "ht1")
 

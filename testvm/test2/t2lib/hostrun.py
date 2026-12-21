@@ -74,9 +74,37 @@ def dest(host):
     return f"{USER}@{host}.local"
 
 
+NOHOST_SSH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "fixtures",
+                          "nohost", "ssh")
+
+
 def ssh_base():
     prog = os.environ.get("T2_SSH") or "ssh"
-    return shlex.split(prog) + list(SSH_OPTS)
+    base = shlex.split(prog) + list(SSH_OPTS)
+    if os.environ.get("T2_NOHOST") or "unittest" in sys.modules:
+        base[0] = _no_real_ssh(base[0])
+    return base
+
+
+def _no_real_ssh(prog):
+    """PROG, or the self-test's refusing ssh (tests/fixtures/nohost/ssh) in its place when PROG is
+    a real ssh (a binary named ssh, found as exec finds it): a unit test (unittest loaded, or t2
+    self-test's T2_NOHOST=1) never reaches a host, also run outside t2 self-test or with a PATH
+    that lacks the stand-ins.  A test's fake (a script, false) stays; a mocked Popen never runs it."""
+    if os.path.basename(prog) != "ssh":
+        return prog
+    import shutil
+    path = shutil.which(prog)
+    try:
+        with open(path or prog, "rb") as f:
+            script = f.read(2) == b"#!"
+    except (OSError, TypeError):
+        script = False
+    if script:
+        return prog
+    if not os.path.isfile(NOHOST_SSH):
+        raise AssertionError(f"a unit test reached for a real host ({path or prog}); give it a fake ssh (T2_SSH)")
+    return NOHOST_SSH
 
 
 def host_path(p):

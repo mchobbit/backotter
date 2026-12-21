@@ -587,6 +587,22 @@ VOID_CHANGED = ["etc/adjtime"]
 BOOT66_REMADE = {"usr/share/66/service/boot/frontend/local/local-sethostname": ["etc/hostname"],
                  "usr/share/66/service/boot/frontend/local/local-time": ["etc/localtime"]}
 
+# Linux Lite 8.2 (docs/design/linuxlite.md; a baseline with etc/llver), by
+# the boot after the restore (BackShot1 verify on g3, 2026-12-19,
+# ubuntu-26.04-20261219-194009: these two paths and nothing else failed;
+# the user approved them that day), by what writes each, at every boot or
+# hour.  prettypatchll.service runs etc/llpretty/patchpretty, whose sed -i
+# rewrites PRETTY_NAME in usr/lib/os-release: the same bytes again in a new
+# file, so a new mtime.  etc/cron.hourly/logo removes the hicolor
+# ubuntu-logo-icon.png link, links it again to
+# /usr/share/icons/ubuntu-logo-icon.png and chmods both 777: a new link
+# with the same target, so a new mtime (the file it points to is 777 in the
+# image already, and ctimes aren't recorded).  Only with the writer in both
+# manifests; other bytes or another target, mode or owner stay unexpected.
+LINUXLITE_SOURCE = "etc/llver"
+LINUXLITE_REMADE = {"usr/lib/systemd/system/prettypatchll.service": ["usr/lib/os-release"],
+                    "etc/cron.hourly/logo": ["usr/share/icons/hicolor/256x256/apps/ubuntu-logo-icon.png"]}
+
 # pearOS NiceC0re 2026.11 (docs/design/pearos.md, "Real run" and "Second
 # restore"; a baseline with its first-login setup's usr/local/bin/post_setup).
 # Until a person finishes that setup, each Plasma autologin of "default" runs
@@ -3710,6 +3726,10 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     b66 = [pat for src, pats in BOOT66_REMADE.items() if src in old for pat in pats]
     if b66:
         print(f"66 boot@system: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(b66)}")
+    ll = ([pat for src, pats in LINUXLITE_REMADE.items() if src in old and src in new for pat in pats]
+          if LINUXLITE_SOURCE in old else [])
+    if ll:
+        print(f"Linux Lite: written again at every boot or hour, so with new mtimes, but the same otherwise: {' '.join(ll)}")
     pear = PEAROS_SOURCE in old
     pear_remade, pear_expected = (PEAROS_REMADE, PEAROS_EXPECTED) if pear else ([], [])
     if pear:
@@ -3749,7 +3769,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
               f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
               f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + b66 + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + b66 + ll + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
                                                                 steamos, puppy=pup, deepin=dpre))
     if pear_remade:
         changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos, puppy=pup)]

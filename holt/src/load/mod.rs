@@ -37,6 +37,7 @@ pub mod keptwipe;
 pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
+pub(crate) mod lukskeys;
 pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub mod open;
@@ -107,6 +108,11 @@ pub const EXIT_PLAN_PROBLEMS: u8 = 4;
 /// Under --json only: a writing run stopped on request (SIGTERM, SIGHUP or
 /// SIGINT, J7).
 pub const EXIT_STOPPED: u8 = 5;
+/// A writing run that stopped after the partition stage because this
+/// system sees a new table's partitions only once restarted (Haiku): the
+/// `restart_needed` event says so; after the restart the same run goes on
+/// from its next stage (RT14).
+pub const EXIT_RESTART: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {

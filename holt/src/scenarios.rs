@@ -913,6 +913,37 @@ fn key_or_fail_kept(k: &str, name: &str, under: &str, kept: crate::keylink::Kept
     in_sh(&crate::keylink::or_fail("/mnt/bko-target", k, name, under, kept, ""))
 }
 
+/// The end of a boot key step with --key-file GIVEN (`Kept::Given`) after
+/// the restored key file K's keyslot, inside its `sh -c '...'`: `; ` and
+/// the removal of the temporary key TMP a format stage without --key-file
+/// left (crate::load::commands::given_temp_key_removal), K tested (with
+/// SLOT, crypttab's ` --key-slot=N`, and SLICE, its keyfile options) for
+/// NAME on UNDER.
+fn given_temp_removal(tmp: &str, given: &str, name: &str, under: &str, k: &str, slot: &str, slice: &str) -> String {
+    let keep_test = format!("cryptsetup open --test-passphrase{slot} --key-file=\"$k\"{slice} {under}");
+    let k = format!("the restored key file {k}");
+    in_sh(&format!(
+        "; {}",
+        crate::load::commands::given_temp_key_removal(tmp, given, under, name, &k, &keep_test, true)
+    ))
+}
+
+/// Whether every keyslot the plan text BT removes (`luksRemoveKey DEV
+/// KEY`) is a temporary key's (`RUN_DIR/keys/NAME`), and BT removes one:
+/// with --key-file, its keyslot stays, and a temporary key a format stage
+/// without --key-file left goes (given_temp_removal).
+fn removes_only_temp(bt: &str) -> bool {
+    let keys = format!("{}/keys/", crate::load::RUN_DIR);
+    let mut n = 0;
+    bt.match_indices("luksRemoveKey ").all(|(i, w)| {
+        n += 1;
+        bt[i + w.len()..]
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|k| k.starts_with(&keys))
+    }) && n > 0
+}
+
 /// The `echo`ed warning of a boot key step whose temporary key TMP is gone
 /// (crate::load::commands::temp_key_gone_text), for NAME on UNDER whose
 /// restored key file is K (crypttab's slice SLICE), inside its `sh -c '...'`.

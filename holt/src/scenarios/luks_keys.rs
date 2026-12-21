@@ -21,8 +21,8 @@ use crate::sys::FakeRunner;
 fn luks_restored_key_file_with_and_without_key_file() {
     let kf_c = super::key_or_fail("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3");
     let kf_r = super::key_or_fail("/etc/keys/root.key", "cryptdata", "/dev/vdb3");
-    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
-    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
+    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None, Some("/run/bko-holt/keys/cryptdata")));
+    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None, Some("/run/bko-holt/keys/cryptdata")));
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
     let plan = |key: &str, opts: &str, extra: &[&str]| {
         let t = elementary(true);
@@ -91,13 +91,19 @@ fn luks_restored_key_file_with_and_without_key_file() {
     );
     let add = bt
         .find(&format!(
-            "# cryptdata: the restored key file /crypto_keyfile.bin, a keyslot beside --key-file's, unless it opens /dev/vdb3 already\n\
-             sh -c '{kw_c0}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac'\n",
+            "# cryptdata: the restored key file /crypto_keyfile.bin, a keyslot beside --key-file's, unless it opens /dev/vdb3 already; a temporary key a format stage without --key-file left is then removed\n\
+             sh -c '{kw_c0}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac{}'\n",
+            super::given_temp_removal(&format!("{RUN_DIR}/keys/cryptdata"), "/root/disk-passphrase", "cryptdata", "/dev/vdb3", "/crypto_keyfile.bin", "", ""),
         ))
         .expect(&bt);
     assert!(add < bt.find(&initramfs).expect(&bt), "{bt}");
+    // --key-file's keyslot stays: the only keyslot removed is the
+    // temporary key's, which a format stage without --key-file left (after
+    // the key file's keyslot, or with the key file refused for a link once
+    // --key-file's key opens it; none with one: the removal is then
+    // skipped, no cryptsetup run).
     assert!(
-        !bt.contains("luksRemoveKey"),
+        super::removes_only_temp(&bt),
         "--key-file's keyslot stays: {bt}"
     );
     // A key on another device (systemd's path:device): nothing to add.
@@ -136,7 +142,8 @@ fn luks_restored_key_file_with_and_without_key_file() {
         &["--key-file", "cryptdata=/root/disk-passphrase"],
     );
     assert!(
-        bt.contains(&format!("sh -c '{kw_r0}cryptsetup open --test-passphrase --key-file=\"$k\" --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac'\n")),
+        bt.contains(&format!("sh -c '{kw_r0}cryptsetup open --test-passphrase --key-file=\"$k\" --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac{}'\n",
+            super::given_temp_removal(&format!("{RUN_DIR}/keys/cryptdata"), "/root/disk-passphrase", "cryptdata", "/dev/vdb3", "/etc/keys/root.key", "", " --keyfile-offset=512 --keyfile-size=4096"))),
         "{bt}"
     );
 }
@@ -214,8 +221,8 @@ fn a_key_file_systemd_finds_by_name_is_not_left_without_its_keyslot_silently() {
 fn luks1_restored_key_file_with_and_without_key_file() {
     let kf_c = super::key_or_fail("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3");
     let kf_r = super::key_or_fail("/etc/keys/root.key", "cryptdata", "/dev/vdb3");
-    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
-    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None));
+    let kw_c0 = super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None, Some("/run/bko-holt/keys/cryptdata")));
+    let kw_r0 = super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None, Some("/run/bko-holt/keys/cryptdata")));
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
     let uuid = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
     let plan = |key: &str, opts: &str, extra: &[&str]| {
@@ -350,13 +357,16 @@ fn luks1_restored_key_file_with_and_without_key_file() {
     digest(&asm);
     let add = bt
         .find(&format!(
-            "# cryptdata: the restored key file /crypto_keyfile.bin, a keyslot beside --key-file's, unless it opens /dev/vdb3 already\n\
-             sh -c '{kw_c0}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac'\n",
+            "# cryptdata: the restored key file /crypto_keyfile.bin, a keyslot beside --key-file's, unless it opens /dev/vdb3 already; a temporary key a format stage without --key-file left is then removed\n\
+             sh -c '{kw_c0}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac{}'\n",
+            super::given_temp_removal(&format!("{RUN_DIR}/keys/cryptdata"), "/root/disk-passphrase", "cryptdata", "/dev/vdb3", "/crypto_keyfile.bin", "", ""),
         ))
         .expect(&bt);
     ordered(&bt, add);
+    // --key-file's keyslot stays: only the temporary key's is removed,
+    // and only if a format stage without --key-file left one.
     assert!(
-        !bt.contains("luksRemoveKey"),
+        super::removes_only_temp(&bt),
         "--key-file's keyslot stays: {bt}"
     );
     // keyfile-offset= and keyfile-size=: the keyslot is those bytes, both ways.
@@ -377,7 +387,10 @@ fn luks1_restored_key_file_with_and_without_key_file() {
         "luks,keyfile-offset=512,keyfile-size=4096",
         &["--key-file", "cryptdata=/root/disk-passphrase"],
     );
-    let add = bt.find(&format!("sh -c '{kw_r0}cryptsetup open --test-passphrase --key-file=\"$k\" --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac'\n")).expect(&bt);
+    // The temporary key's removal tests the restored key file's bytes,
+    // the slice, after it.
+    let rm = super::given_temp_removal(&format!("{RUN_DIR}/keys/cryptdata"), "/root/disk-passphrase", "cryptdata", "/dev/vdb3", "/etc/keys/root.key", "", " --keyfile-offset=512 --keyfile-size=4096");
+    let add = bt.find(&format!("sh -c '{kw_r0}cryptsetup open --test-passphrase --key-file=\"$k\" --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac{rm}'\n")).expect(&bt);
     ordered(&bt, add);
 }
 
@@ -618,7 +631,7 @@ fn luks1_grub_cryptodisk_boot_inside_needs_a_passphrase() {
         assert_eq!(keys, [("cryptdata".to_string(), "passphrase", true)]);
         assert!(!asm.contains("luksAddKey") && !asm.contains(&format!("of={tmp} ")), "{asm}");
         assert!(bt.contains(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; "), "{bt}");
-        assert!(!bt.contains("luksRemoveKey"), "{bt}");
+        assert!(super::removes_only_temp(&bt), "{bt}");
     }
     // /boot on a plain partition, or GRUB not reading /boot through LUKS:
     // as before, the key file the only key.
@@ -909,10 +922,10 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         assert_eq!(keys, [("cryptdata".to_string(), "passphrase", true)]);
         assert!(!asm.contains("luksAddKey") && !asm.contains(&format!("of={tmp} ")), "{asm}");
         assert!(
-            bt.contains(&format!("# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside --key-file's, unless it opens /dev/vdb3 already\nsh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; ", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None)))),
+            bt.contains(&format!("# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside --key-file's, unless it opens /dev/vdb3 already; a temporary key a format stage without --key-file left is then removed\nsh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; ", super::key_or_fail_kept("/crypto_keyfile.bin", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None, Some("/run/bko-holt/keys/cryptdata"))))),
             "{bt}"
         );
-        assert!(!bt.contains("luksRemoveKey"), "{bt}");
+        assert!(super::removes_only_temp(&bt), "{bt}");
     }
     // An older dump (no encrypt_key): as before, the passphrase only.
     let old = plan(&without_field(&v), &[]);
@@ -1462,7 +1475,7 @@ fn luks_key_file_behind_a_link() {
     );
     assert!(problems.is_empty(), "{problems:?}");
     assert!(
-        bt.contains(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac'\n", super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None)))),
+        bt.contains(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 \"$k\" ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac{}'\n", super::key_or_fail_kept("/etc/keys/root.key", "cryptdata", "/dev/vdb3", crate::keylink::Kept::Given("/root/disk-passphrase", None, Some("/run/bko-holt/keys/cryptdata"))), super::given_temp_removal(&format!("{RUN_DIR}/keys/cryptdata"), "/root/disk-passphrase", "cryptdata", "/dev/vdb3", "/etc/keys/root.key", "", ""))),
         "{bt}"
     );
 }

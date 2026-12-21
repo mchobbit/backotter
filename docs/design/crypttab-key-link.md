@@ -83,12 +83,14 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     back, or a key in keyslot N by hand (`cryptsetup luksAddKey
     --key-slot=N`, with the temporary key, the format stage's
     `--key-file`, or the passphrase asked for beside the temporary key)
-    and run the boot stage again with `--key-file NAME=FILE`. That boot
-    stage removes no temporary key, and the format stage put it in the
-    first keyslot that isn't N, so the text then says to remove it
-    there by number (`cryptsetup luksKillSlot --key-file=FILE DEVICE M`:
-    the run may no longer have the temporary key, and luksKillSlot
-    checks that FILE opens another keyslot, N, so M is never the last).
+    and run the boot stage again with `--key-file NAME=FILE`. The
+    format stage put the temporary key in the first keyslot that isn't
+    N, M; that boot stage removes it once FILE's key opens keyslot N,
+    while the run still has the key (below: "The temporary key after a
+    format stage without `--key-file`"), so the text says so, and that
+    after a reboot it stays in M: remove it by number then (`cryptsetup
+    luksKillSlot --key-file=FILE DEVICE M`: luksKillSlot checks that
+    FILE opens another keyslot, N, so M is never the last).
     It says so only if the format stage had no `--key-file`, whichever
     kind the boot stage's step is: the stages run apart, so a boot stage
     without `--key-file` may follow a format stage with one, whose key
@@ -148,6 +150,50 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
   before. With the plain temporary key, the step before fails on a
   missing temporary key unless the key file opens the device already, so
   the warning comes only then.
+- **The temporary key after a format stage without `--key-file`**
+  (2026-12-21, the user: "Fix it"): a boot stage with `--key-file
+  NAME=FILE` (`restored_key_files`' `--key-file` branch, `Kept::Given`)
+  never removed the temporary key RUN_DIR/keys/NAME a format stage
+  without `--key-file` had made the container with, even when every step
+  succeeded: the restored container had one keyslot more than the
+  source's, of a random key nobody has. Now that step removes it
+  (`commands::given_temp_key_removal`), in the same step (it ends the
+  step's script; no step of its own):
+  - only once the step has shown that a key the user keeps opens the
+    container: the restored key file, its keyslot just added or found
+    there (in keyslot N with crypttab's `key-slot=N`); or, the key file
+    refused with a link on its path, `--key-file`'s key (in keyslot N
+    with a pin), the warning path above;
+  - only while TMP is there (`[ -e TMP ]`), differs from FILE (`cmp -s`:
+    the temporary key given back as `--key-file` keeps its keyslot,
+    which is FILE's too) and still opens the container (`cryptsetup open
+    --test-passphrase --key-file=TMP`, exit 0; 2 is a run again after the
+    removal: nothing; anything else fails the step with cryptsetup's
+    status, as `temp_key_removal`). Then `cryptsetup luksRemoveKey DEVICE
+    TMP`, which removes only the keyslot TMP opens; a random key shares
+    none with FILE or the key file;
+  - and afterwards the key shown must still open the container (keyslot N
+    with a pin; a recorded key file, whose keyslot is the dump's, any),
+    and, after the key file's keyslot, so must FILE if it did just before
+    the removal (tested then): else the step fails (exit 1), saying
+    which key no longer opens it and how to see the keyslots
+    (`cryptsetup luksDump`, `open --test-passphrase --key-slot=N`).
+  - With TMP gone the removal is silent and runs no cryptsetup command,
+    unlike `temp_key_removal`'s warning: a format stage with `--key-file`
+    (HoltTest1, BackShot1) makes no temporary key, and a reboot that
+    cleared RUN_DIR cleared every mark of the format stage with it, so
+    nothing knowable at the boot stage says one was made. After a reboot
+    the leftover keyslot stays, as before; the key-slot refusal text
+    still gives the luksKillSlot for that case.
+  - A recorded key file refused (`or_warn`'s warning path: no keyslot of
+    it, no key tested) keeps the temporary key, as before: no key the
+    user keeps has been shown to open the container there.
+  - Crypttab's key-slot=N: the format stage without `--key-file` put the
+    temporary key in `other_keyslots(N).next()` (M) and left N free; the
+    key file's keyslot goes in N, the removal empties M, and the refusal
+    texts (`refused_text`, a link with a pin) now say that boot stage
+    removes the temporary key from M while the run still has it, else
+    (a reboot since) it stays in M: remove it then (`luksKillSlot`).
 - **A recorded key file crypttab doesn't name** (its `--expect KEY` stands
   in for the old guard): a refusal prints a `warning:` and adds no keyslot
   (`keylink::or_warn`); the new passphrase's keyslot stays. The step
@@ -221,6 +267,23 @@ gone) changed the same four plans again, in the removal's line alone
 after bless on arm64): `[ ! -e TMP ] || { ... }` became `if [ -e TMP ];
 then { ... }; else echo WARNING >&2; fi`, the commands inside unchanged.
 Scenarios updated: luks_keys, linuxlite.
+
+The `--key-file` key step's removal of the format stage's temporary key
+(2026-12-21) changes restore output only for the mixed case, a format
+stage without `--key-file` and a boot stage with it: one keyslot fewer
+(the temporary key's), as the source had. A run with `--key-file` at both
+stages (HoltTest1 always) or at neither runs the same cryptsetup commands
+as before: the removal there is `[ -e TMP ]` failing, no cryptsetup run.
+The plan text of every `--key-file` key step changed (the step's `why`
+gained "; a temporary key a format stage without --key-file left is then
+removed", its script the guarded removal at its end and in the link
+warning path). No corpus golden plan has a `--key-file` key step, so none
+changed. Scenarios updated: luks_keys, linuxlite, sparky (their `--key-file`
+plans' expected step text, and "no luksRemoveKey" became "only a
+temporary key's", `removes_only_temp`). Owed: an fsmeta/judge comparison
+for the mixed case (a HoltTest1-style run with no `--key-file` at the
+format stage and one at the boot stage: the restored container's
+keyslots against the source's), and the user's approval of it.
 
 ## Comparison and rehearsal (2026-12-21, awaiting the user's approval)
 

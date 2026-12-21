@@ -162,8 +162,12 @@ fn linuxlite_key_file_slot_back() {
             "{}",
             p.boot
         );
-        assert!(p.boot.contains(&plain) && p.boot.contains(&format!("esac{warn}'\n")), "{}", p.boot);
-        assert!(!p.boot.contains("luksRemoveKey"), "{}", p.boot);
+        // After the key file's keyslot, the temporary key a format stage
+        // without --key-file left is removed (none here: no cryptsetup
+        // runs for it); --key-file's keyslot stays.
+        let rm = super::given_temp_removal(&tmp, "/root/disk-passphrase", "cryptdata", "/dev/vdb3", "/crypto_keyfile.bin", "", "");
+        assert!(p.boot.contains(&plain) && p.boot.contains(&format!("esac{rm}{warn}'\n")), "{}", p.boot);
+        assert!(super::removes_only_temp(&p.boot), "{}", p.boot);
     }
 
     // An older dump (no field) and a dump whose test opened nothing: the

@@ -550,7 +550,9 @@ impl Ctx<'_> {
     /// members, each a member of its own), a layer under another of them
     /// (an LVM origin's -real, an array's member) and a classic LVM
     /// snapshot beside its origin (lvm2 has udev give the origin the
-    /// links) aren't two.
+    /// links) aren't two.  A thin pool's own devices hold nothing a tag
+    /// names: what they show is the thin LV written first into the pool.
+    /// A btrfs is mounted by its mount's source (`mount_of`).
     fn tag(
         &self,
         sys: &Sys,
@@ -558,7 +560,7 @@ impl Ctx<'_> {
         val: &str,
         at: Option<&str>,
     ) -> Option<(&Dev, Option<Ambiguous>)> {
-        let mounted = |d: &&Dev| self.mounts.iter().any(|m| m.devno == d.b.devno);
+        let mounted = |d: &&Dev| self.mounts.iter().any(|m| self.mount_of(sys, m, d));
         let pick = |want: &dyn Fn(&Dev) -> bool| {
             let first = self.devs.iter().find(|d| want(d));
             match first {
@@ -596,7 +598,10 @@ impl Ctx<'_> {
             ),
             _ => return None,
         };
-        let picked = pick(&*want)?;
+        // A thin pool's own devices show the superblock of the thin LV
+        // written first into the pool, and hold nothing of their own.
+        let want = |d: &Dev| want(d) && !btrfs::thin_pool_own(self, d);
+        let picked = pick(&want)?;
         let all: Vec<&Dev> = self.devs.iter().filter(|d| want(d)).collect();
         let top: Vec<&Dev> = all
             .iter()
@@ -640,7 +645,7 @@ impl Ctx<'_> {
             at.is_some_and(|a| {
                 self.mounts
                     .iter()
-                    .any(|m| m.devno == d.b.devno && m.target == a)
+                    .any(|m| m.target == a && self.mount_of(sys, m, d))
             })
         };
         let in_use = |d: &&Dev| !d.b.holders.is_empty();
@@ -671,6 +676,21 @@ impl Ctx<'_> {
                 link,
             }),
         ))
+    }
+
+    /// Whether mount M is of D.  A btrfs mount's device number is the
+    /// filesystem's anonymous one (0:N), never its device's: its source
+    /// (the device it was mounted from) says.  Without that, a mounted
+    /// btrfs beside an idle thin snapshot of its LV (one UUID and label)
+    /// was no mounted one, and `tag` took udev's link, which the
+    /// snapshot's activation (the dump's own) moves to the snapshot: a
+    /// raw volume load writes back unmounted, so nothing was restored
+    /// into the mount point (audit b1 btrfs-thin rerun).
+    fn mount_of(&self, sys: &Sys, m: &Mount, d: &Dev) -> bool {
+        m.devno == d.b.devno
+            || (m.fstype == "btrfs"
+                && m.source.starts_with("/dev/")
+                && self.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str()))
     }
 
     /// Whether LOWER is under UPPER: one of its holders, theirs, and so on.
@@ -2815,7 +2835,9 @@ pub fn build_with(
     // Thin usage, Qubes's volumes and the raw volumes (crate::qubes).
     let mut lvm = lvm_json(&ctx);
     crate::qubes::thin_usage(sys, &mut lvm, &dm);
-    let mut raw_sources = crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs);
+    let in_use = crate::qubes::stacked_in_use(sys, &dm, &md);
+    let mut raw_sources =
+        crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs, &in_use);
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
     crate::qubes::warn_inactive(sys, &inactive, &activated);
     // ZimaOS (crate::zimaos): its refusals, all made before its raw
@@ -2962,6 +2984,20 @@ pub fn build_with(
     if !be_sources.is_empty() {
         sources.extend(be_sources);
         sources.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    // A bootfs that isn't the booted root and has no source: load makes
+    // the booted root the bootfs (audit zfs-1).
+    if crate::other::Family::current().is_none() {
+        let root = layout_mounts
+            .iter()
+            .rev()
+            .find(|m| m.target == "/" && m.fstype == "zfs")
+            .map(|m| m.source.clone());
+        if let Some(w) =
+            root.and_then(|r| crate::zfs_be::bootfs_warning(&zfs_tools, &r, &sources))
+        {
+            sys.warn(w);
+        }
     }
     // The ESPs the installed system never mounts, which source open
     // mounted in the tree (D9): sources with the mount a backup makes.
@@ -3334,7 +3370,8 @@ pub fn build_with(
         .or_else(|| sys.read("/etc/mdadm.conf"))
         .map(|t| mounts::parse_mdadm_conf(&t));
 
-    let packages = crate::boot::installed_packages(sys);
+    let (package_db, packages) = crate::boot::package_database(sys);
+    crate::boot::warn_empty_package_list(sys, package_db, &packages);
     let partuuid_to_dev = |u: &str| ctx.resolve(sys, &format!("PARTUUID={u}"));
     let efi_boot = crate::efi::boot_json(sys, &partuuid_to_dev);
     let esps = order_esps(mounted_esps(&ctx), &fstab_resolved);
@@ -3488,6 +3525,23 @@ pub fn build_with(
         &unmounted,
         &zfs_tools,
     );
+    // Which database boot.packages came from (r2bugreport-4): a dump
+    // without it is older than the choice by os-release, and load guards it
+    // (load::commands, `foreign_package_list`).
+    let mut boot = boot;
+    if let Value::Obj(o) = &mut boot {
+        let at = o
+            .iter()
+            .position(|(k, _)| k == "packages")
+            .map_or(o.len(), |i| i + 1);
+        o.insert(
+            at,
+            (
+                "package_db".into(),
+                Value::from(package_db.map(crate::boot::PackageDb::name)),
+            ),
+        );
+    }
     let os_json = os_json(sys, os, &packages, truenas.as_ref());
     let boot = crate::abroot::add_to_boot(boot, abroot.as_ref());
     let boot = crate::steamos::add_to_boot(boot, steamos.as_ref());

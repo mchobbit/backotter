@@ -1986,6 +1986,97 @@ fn load_keeps_an_ext4s_errors_behaviour() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// r2fields-7: a V4 XFS without projid32bit (RHEL 6's mkfs.xfs made them:
+/// no crc, 16-bit project IDs), and one with ASCII case-insensitive names,
+/// V4 or V5, come back as they were: load's mkfs.xfs makes each, its
+/// read-back finds no difference, and xfs_db says the same.
+#[test]
+fn load_keeps_a_v4_xfs_without_projid32bit_and_ascii_ci() {
+    use bko_holt::load::readback;
+    if need("mkfs.xfs").is_none() || need("xfs_db").is_none() {
+        return;
+    }
+    let dir = TempDir::new("rt-load-xfs-v4");
+    let cases: &[(&[&str], bool, bool)] = &[
+        // (mkfs.xfs's options, projid32bit, asciici)
+        (&["-m", "crc=0", "-i", "projid32bit=0"], false, false),
+        (
+            &["-m", "crc=0", "-i", "projid32bit=0", "-n", "version=ci"],
+            false,
+            true,
+        ),
+        (&["-n", "version=ci"], true, true),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (opts, projid32bit, ci)) in cases.iter().enumerate() {
+        // 512 MiB (sparse): mkfs.xfs makes none under 300.
+        let src = image(&dir, &format!("src{i}"), 512);
+        let mut args = vec!["-q", "-f"];
+        args.extend_from_slice(opts);
+        args.push(s(&src));
+        run("mkfs.xfs", &args);
+        let want = probe::content_json(&probe_file(&src));
+        let has = |c: &Value, k: &str, f: &str| {
+            c.get(k)
+                .map(strs)
+                .unwrap_or_default()
+                .iter()
+                .any(|x| x == f)
+        };
+        assert_eq!(
+            has(&want, "features", "projid32bit"),
+            *projid32bit,
+            "case {i}: {want:?}"
+        );
+        assert_eq!(
+            has(&want, "version_flags", "asciici"),
+            *ci,
+            "case {i}: {want:?}"
+        );
+        let new = match format_as_load(&dir, &format!("new{i}"), 512, &want) {
+            Ok(n) => n,
+            Err(e) => {
+                wrong.push(format!("case {i}: {e}"));
+                continue;
+            }
+        };
+        let got = probe::content_json(&probe_file(&new));
+        let d = readback::differences("new", &want, &got);
+        if !d.is_empty() {
+            wrong.push(format!("case {i}: {d:?}"));
+        }
+        for (k, f, w) in [
+            ("features", "projid32bit", *projid32bit),
+            ("features", "crc", has(&want, "features", "crc")),
+            ("version_flags", "asciici", *ci),
+        ] {
+            if has(&got, k, f) != w {
+                wrong.push(format!("case {i}: {f} came back {}, the source's {w}", !w));
+            }
+        }
+        // xfs_db reads the new superblock as mkfs.xfs made the source's.
+        let version = |p: &Path| {
+            let out = run("xfs_db", &["-r", "-c", "version", s(p)]);
+            let mut v: Vec<String> = out
+                .split_once(" = ")
+                .map_or("", |(_, v)| v.trim())
+                .split(',')
+                .map(str::to_string)
+                .collect();
+            v.sort();
+            v
+        };
+        if version(&src) != version(&new) {
+            wrong.push(format!(
+                "case {i}: xfs_db's version {:?}, the source's {:?}",
+                version(&new),
+                version(&src)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An MBR's four entries: (boot flag, type, start LBA, sectors).
 fn mbr_entries(img: &Path) -> Vec<(u8, u8, u32, u32)> {
     use std::io::Read;

@@ -108,6 +108,15 @@ impl Sealer {
         // script, which can't hold it (OG4 H-1), and the redacted dump's
         // plan must be the original's (bugreport::check_plan).
         let quote = kind == Kind::Label && orig.contains(['"', '\\']);
+        // So does a label's text that isn't ASCII, or was read with U+FFFD
+        // for bytes that aren't UTF-8: load refuses such a FAT label, and
+        // such a label that fstab names (load/misread.rs), so the redacted
+        // dump's plan must have one too.
+        let odd = match kind {
+            Kind::Label if orig.contains('\u{fffd}') => Some('\u{fffd}'),
+            Kind::Label if !orig.is_ascii() => Some('\u{e9}'),
+            _ => None,
+        };
         let p = self.next(tag, |n| {
             let base = if dash {
                 format!("{tag}-{n}")
@@ -118,6 +127,10 @@ impl Sealer {
                 base.to_ascii_uppercase()
             } else {
                 base
+            };
+            let base = match odd {
+                Some(c) => format!("{base}{c}"),
+                None => base,
             };
             vec![if quote { format!("{base}\"") } else { base }]
         });

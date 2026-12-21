@@ -652,3 +652,46 @@ fn zfsbootmenu_encrypted() {
     );
     assert_eq!(bt.matches("cmp -s").count(), 1, "{bt}");
 }
+
+/// void-zbm dumped with its pool's bootfs on void-6.12, which was mounted
+/// elsewhere (so `zfs list` says mounted and the dump gives it no source):
+/// the dump warns that load makes the booted root the bootfs (audit
+/// zfs-1).  The same bootfs with void-6.12's own source is no warning, nor
+/// is void-zbm as it is.
+#[test]
+fn a_bootfs_the_backup_has_no_source_for_is_warned_of() {
+    const LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
+    const GET: &str = "zpool get -H -p -o property,value,source all zroot";
+    let said = |v: &Value| {
+        arr(v, &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.starts_with("ZFS pool zroot: its bootfs is zroot/ROOT/void-6.12, but the booted root is zroot/ROOT/void, and a backup has no source for zroot/ROOT/void-6.12"))
+    };
+    let bootfs_other = |r: FakeRunner| {
+        let get = r.answers[GET].replace(
+            "bootfs\tzroot/ROOT/void\t",
+            "bootfs\tzroot/ROOT/void-6.12\t",
+        );
+        r.with(GET, &get)
+    };
+    let (t, r) = zfsbootmenu(false);
+    let r = bootfs_other(r);
+    let list = r.answers[LIST].replace(
+        "zroot/ROOT/void-6.12\tfilesystem\t900\t2000\t96\t/\tnoauto\tno\t",
+        "zroot/ROOT/void-6.12\tfilesystem\t900\t2000\t96\t/\tnoauto\tyes\t",
+    );
+    assert_ne!(list, r.answers[LIST]);
+    let v = run(&t, true, r.with(LIST, &list));
+    assert!(said(&v), "{:?}", v.get("warnings"));
+    let (t, r) = zfsbootmenu(false);
+    let v = run(&t, true, bootfs_other(r));
+    assert!(
+        arr(&v, &["storage", "backup_sources"])
+            .iter()
+            .any(|b| b.get_str("path") == Some("/run/bko-be/void-6.12"))
+    );
+    assert!(!said(&v), "{:?}", v.get("warnings"));
+    let (t, r) = zfsbootmenu(false);
+    assert!(!said(&run(&t, true, r)));
+}

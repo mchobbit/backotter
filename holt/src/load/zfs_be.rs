@@ -449,10 +449,55 @@ impl Builder<'_> {
     /// The bootfs format gives POOL, whose own was BOOTFS: on illumos, the
     /// booted BE where that is another of the pool (an activation awaiting
     /// its reboot), until the boot stage has seen the other's files.
+    /// Elsewhere the booted root where the bootfs is another dataset the
+    /// backup has no files for (`unbacked_bootfs`).
     pub(crate) fn bootfs_made(&self, pool: &str, bootfs: &str) -> String {
+        if let Some((p, _, root)) = self.unbacked_bootfs() {
+            if p == pool {
+                return root;
+            }
+        }
         self.illumos_root()
             .filter(|r| r.split('/').next() == Some(pool))
             .unwrap_or_else(|| bootfs.to_string())
+    }
+
+    /// The ZFS dataset a Linux or FreeBSD source had mounted at `/` (from
+    /// the mount table: the `mounted` column says yes of a BE mounted
+    /// elsewhere too), if its mountpoint is `/`; None on illumos, which
+    /// has its own (`illumos_root`).
+    pub(crate) fn booted_zfs_root(&self) -> Option<String> {
+        if self.illumos() {
+            return None;
+        }
+        let root = self
+            .layout
+            .v
+            .get("storage")
+            .and_then(zfs_be::mounted_root)?;
+        (self.dataset_mountpoint(&root).as_deref() == Some("/")).then_some(root)
+    }
+
+    /// Linux, FreeBSD: the booted root's pool whose bootfs is another
+    /// dataset, one the backup has no files for (not restored through a
+    /// backup source of its own): (pool, its bootfs, the booted root).
+    /// Made so, the pool's bootfs would be an empty dataset and the
+    /// machine wouldn't boot (audit zfs-1): the booted root is made it.
+    pub(crate) fn unbacked_bootfs(&self) -> Option<(String, String, String)> {
+        let root = self.booted_zfs_root()?;
+        let (pool, bootfs) =
+            zfs_be::bootfs_unbacked(&self.zfs_tools(), &root, &|b| self.in_restored_be(b))?;
+        Some((pool, bootfs, root))
+    }
+
+    /// What `unbacked_bootfs` changes, said.
+    pub(crate) fn unbacked_bootfs_note(&mut self) {
+        let Some((pool, bootfs, root)) = self.unbacked_bootfs() else {
+            return;
+        };
+        self.notes.push(format!(
+            "ZFS pool {pool}: its bootfs {bootfs} isn't the booted root ({root}), and the backup has no files for it: the bootfs is set to the booted {root}, and {bootfs} comes back empty"
+        ));
     }
 
     /// An illumos source's activation awaiting its reboot: (pool, its

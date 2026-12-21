@@ -451,7 +451,8 @@
       "systemd-boot-efi": "257.9-1~deb13u1",
       "initramfs-tools": "0.148.3",
       "linux-image-arm64": "6.12.57-1"
-    }
+    },
+    "package_db": "dpkg"
   },
   "keyboard": {
     "console": null,

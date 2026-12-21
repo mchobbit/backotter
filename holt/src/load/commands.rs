@@ -701,6 +701,12 @@ pub struct Built {
     /// (load/unbacked.rs `unbacked_note`).  The plan checks whether a
     /// target holds one as the dump found it (`only_copy_problems`).
     pub unbacked: Vec<String>,
+    /// The containers (source names) the dump found closed, which load
+    /// makes nothing on (load/unbacked.rs `closed_container`: crypto-1's
+    /// LUKS, an md member of no running array).  The plan checks whether a
+    /// target the partition stage wipes holds one as the dump found it
+    /// (`only_copy_problems`).
+    pub closed: Vec<String>,
 }
 
 impl Built {
@@ -993,6 +999,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
     };
@@ -1020,6 +1027,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.qubes_problems();
     b.unread_problems();
     b.thin_problems();
+    b.raw_stack_problems();
     b.rawpart_problems();
     b.dmcrypt_problems();
     if b.fam.is_none() {
@@ -1075,6 +1083,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         format.push(c);
     }
     let mount = b.mount();
+    b.misread_problems(&[&partition, &assemble, &format], &mount);
     let restore = b.restore();
     let boot = b.boot();
     let close = b.close();
@@ -1106,6 +1115,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         zfs_stale: b.zfs_stale,
         md_left_out: b.md_left_out,
         unbacked: b.unbacked,
+        closed: b.closed,
     }
 }
 
@@ -1177,6 +1187,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) md_left_out: Vec<String>,
     /// Built's `unbacked`.
     pub(crate) unbacked: Vec<String>,
+    /// Built's `closed`.
+    pub(crate) closed: Vec<String>,
     /// btrfs subvolumes on a noauto fstab line the source hadn't mounted,
     /// by that line's mount point: the subvolume and where the backup has
     /// its files, through another mount of the same btrfs (`btrfs_plans`,
@@ -6236,6 +6248,14 @@ fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
     }
 }
 
+/// Whether the XFS content C has ASCII case-insensitive names (its
+/// version_flags' asciici).
+pub(crate) fn xfs_ascii_ci(c: &Value) -> bool {
+    c.get("version_flags")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("asciici")))
+}
+
 pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     let f: Vec<&str> = c
         .get("features")
@@ -6271,6 +6291,13 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
         i.push(format!("size={sz}"));
     }
     i.push(format!("exchange={}", on("exchange")));
+    // A V4 XFS (no crc) made before projid32bit was mkfs.xfs's default
+    // (xfsprogs 3.2.0; RHEL 6's): mkfs.xfs turns it on unasked, and the
+    // read-back would stop the format.  A V5 one always has it (mkfs.xfs
+    // refuses projid32bit=0 with crc).
+    if !f.contains(&"crc") && !f.contains(&"projid32bit") {
+        i.push("projid32bit=0".into());
+    }
     // The most of the space inodes may take: mkfs.xfs's default depends on
     // the size, which --fit-largest changes.  It's an inode option (-d
     // maxpct is refused).
@@ -6282,6 +6309,13 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
         n.push(format!("size={d}"));
     }
     n.push(format!("parent={}", on("parent")));
+    // ASCII case-insensitive names (version_flags' asciici, a superblock
+    // version bit, not a feature): mkfs.xfs's -n version=ci.  Only then, so
+    // every other plan is as before.  A kernel built without
+    // CONFIG_XFS_SUPPORT_ASCII_CI can't mount it: kernelfs asks first.
+    if xfs_ascii_ci(c) {
+        n.push("version=ci".into());
+    }
     let mut a = [
         xfs_test_env(c, logdev),
         vec![
@@ -6867,12 +6901,10 @@ impl Builder<'_> {
         for sect in ["md_arrays", "dm_devices"] {
             for x in self.layout.arr(&["storage", sect]) {
                 // A thin pool's own devices (its data and metadata LVs, the
-                // pool): what a probe found on them is a thin LV's, or
-                // nothing.  lvcreate makes them (vg).
-                if matches!(
-                    x.at(&["dm", "lv_layer"]).and_then(Value::as_str),
-                    Some("tdata" | "tmeta" | "tpool" | "pool")
-                ) {
+                // pool, their raid1, mirror or cache sub-LVs): what a probe
+                // found on them is a thin LV's, or nothing.  lvcreate makes
+                // them (vg).
+                if super::layout::thin_pool_own(&self.layout.v, x) {
                     continue;
                 }
                 if let (Some(n), Some(c)) =
@@ -6947,6 +6979,9 @@ impl Builder<'_> {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
+                if self.closed_container(&src) && !self.closed.contains(&src) {
+                    self.closed.push(src.clone());
+                }
                 self.closed_lv_note(&src, &ty);
                 continue;
             }
@@ -8212,6 +8247,7 @@ impl Builder<'_> {
         }
         self.clone_notes();
         self.illumos_be_notes();
+        self.unbacked_bootfs_note();
         self.unmounted_note();
     }
 
@@ -8755,6 +8791,30 @@ impl Builder<'_> {
             if self.unmade.contains(&src) {
                 continue;
             }
+            // A thin pool's own devices (its data and metadata LVs, its
+            // -tpool, the visible pool LV, their raid1, mirror or cache
+            // sub-LVs) show the LV written first into the pool, and a dump
+            // from before the b1 btrfs-thin rerun's fix (audit D2: the
+            // sub-LVs) counted them among the devices a UUID names, so udev's link
+            // could make one fstab's pick: there is no filesystem of its
+            // own to mount, and a mount of it would write into the pool's
+            // data under its thin LVs.
+            let pool_own = |d: &str| {
+                self.layout
+                    .arr(&["storage", "dm_devices"])
+                    .iter()
+                    .any(|x| {
+                        s(x, "name").as_deref() == Some(d)
+                            && super::layout::thin_pool_own(&self.layout.v, x)
+                    })
+            };
+            if !fell_back && pool_own(&src) {
+                let spec = s(e, "spec").unwrap_or_default();
+                self.problems.push(format!(
+                    "fstab's {file} ({spec}) is on {src}, one of a thin pool's own devices, which show only what was written first into the pool and hold no filesystem of their own: nothing can be mounted from it (a dump from an older bko-holt, which counted a thin pool's own devices among those a UUID names; dump again)"
+                ));
+                continue;
+            }
             let Some(dev) = self.names.dev(&src) else {
                 self.notes
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));
@@ -8782,6 +8842,62 @@ impl Builder<'_> {
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
+                // A dump from before the b1 btrfs-thin rerun's fix took a
+                // mounted btrfs as mounted nowhere (its mount's device
+                // number is the filesystem's own), so of the btrfs on a
+                // thin origin and an idle thin snapshot of it (one UUID)
+                // fstab got the snapshot, a raw volume, by udev's link:
+                // what the backup has under FILE would be restored nowhere.
+                // Only that: a btrfs load makes that the source had mounted
+                // at FILE (in its mounts, or a backup source there).  An
+                // unmounted filesystem with a raw clone (an ext4 LV fstab
+                // mounts noauto and a dd copy of it the dump activated) has
+                // nothing of the backup under FILE: the note as before.
+                // (A thin pool's own devices, which show the LV written
+                // first into the pool, are no such device.)
+                let at = file.trim_end_matches('/');
+                let mounted_here = |d: &str| {
+                    let here = |x: &Value, k: &str| {
+                        s(x, "device").as_deref() == Some(d)
+                            && s(x, k).is_some_and(|p| p.trim_end_matches('/') == at)
+                    };
+                    self.layout
+                        .arr(&["storage", "mounts"])
+                        .iter()
+                        .any(|m| here(m, "target"))
+                        || self
+                            .layout
+                            .arr(&["storage", "backup_sources"])
+                            .iter()
+                            .any(|b| here(b, "path"))
+                };
+                let btrfs = |d: &str| {
+                    self.layout.content(d).and_then(|c| s(c, "type")).as_deref() == Some("btrfs")
+                };
+                let made: Vec<String> = e
+                    .at(&["ambiguous", "devices"])
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|d| {
+                        *d != src
+                            && !self.is_raw_volume(d)
+                            && !pool_own(d)
+                            && btrfs(d)
+                            && mounted_here(d)
+                            && self.names.dev(d).is_some()
+                    })
+                    .map(str::to_string)
+                    .collect();
+                if !fell_back && !made.is_empty() {
+                    let spec = s(e, "spec").unwrap_or_default();
+                    self.problems.push(format!(
+                        "fstab's {file} ({spec}) is on {src}, a raw volume written back unmounted, though load makes {}, where the dump found that filesystem too: the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
+                        made.join(" and ")
+                    ));
+                    continue;
+                }
                 self.notes.push(format!(
                     "fstab's {file} is on {src}, a raw volume: written from its image by the restore stage, not mounted for the restore"
                 ));
@@ -8836,6 +8952,11 @@ impl Builder<'_> {
                     Some(l) if ty == "hammer2" => format!("{dev}@{l}"),
                     _ => dev,
                 };
+            // What the dump misread (load/misread.rs): a type that is a
+            // piece of the mount point (A22), a mount point that isn't
+            // UTF-8 (records-7).
+            self.fstab_type_problem(&file, &ty, &src);
+            self.mount_point_problem(&file, &src);
             let dir = format!("{target}{}", if file == "/" { "" } else { &file });
             // RedoxFS mounts through its FUSE driver (it goes to the
             // background once the tree is up).
@@ -8918,6 +9039,28 @@ impl Builder<'_> {
         // environments that aren't booted (none of either elsewhere).
         let illumos_root = self.illumos_root();
         let other_bes = self.illumos_other_bes();
+        // Linux, FreeBSD: the dataset the source had at `/`.  Any other
+        // with mountpoint=/ (a BE that isn't the booted one: the bootfs of
+        // an activation awaiting its reboot, one mounted elsewhere at dump
+        // time) and its descendants are left unmounted: mounted, it would
+        // cover the booted one, take its files, and leave the bootfs empty
+        // (audit zfs-1).  One restored through its sources is mounted
+        // there (`be_mount_cmds`).
+        let zfs_root = self.booted_zfs_root();
+        let not_root: Vec<String> = match &zfs_root {
+            None => Vec::new(),
+            Some(r) => self
+                .layout
+                .arr(&["storage", "zfs", "tools", "datasets"])
+                .iter()
+                .filter(|d| {
+                    s(d, "mountpoint").as_deref() == Some("/")
+                        && s(d, "canmount").as_deref() != Some("off")
+                })
+                .filter_map(|d| s(d, "name"))
+                .filter(|n| n != r && !r.starts_with(&format!("{n}/")))
+                .collect(),
+        };
         for ds in self
             .layout
             .v
@@ -8956,6 +9099,21 @@ impl Builder<'_> {
             if other_bes.iter().any(|b| b.holds(&name))
                 || (mp == "/" && illumos_root.as_ref().is_some_and(|r| *r != name))
             {
+                continue;
+            }
+            if let Some(top) = not_root
+                .iter()
+                .find(|n| **n == name || name.starts_with(&format!("{n}/")))
+            {
+                if mp.starts_with('/')
+                    && canmount != "off"
+                    && (canmount != "noauto" || was_mounted)
+                {
+                    self.notes.push(format!(
+                        "ZFS: {name} (mountpoint {mp}) isn't mounted for the restore: {top} isn't the booted root ({}), and its mountpoint is the booted one's; it comes back empty",
+                        zfs_root.as_deref().unwrap_or_default()
+                    ));
+                }
                 continue;
             }
             if !mp.starts_with('/')
@@ -10398,7 +10556,9 @@ impl Builder<'_> {
         let pclinuxos = self.is_pclinuxos();
         let solus = self.solus_cbm();
         let truenas = self.truenas().is_some();
-        if truenas {
+        if let Some(why) = self.foreign_package_list() {
+            self.problems.push(why);
+        } else if truenas {
             // Each boot environment's initrd came back with it (the truenas
             // arm's note says so).
         } else if gentoo {
@@ -11564,9 +11724,15 @@ impl Builder<'_> {
 
     /// Two btrfs of one fsid (a cloned partition or disk: storage.btrfs
     /// lists each for itself): load finds a btrfs by its fsid, so it can't
-    /// make both.  `SteamOS`'s two rootfs have a problem of their own.
+    /// make both.  `SteamOS`'s two rootfs have a problem of their own.  One
+    /// on raw devices alone isn't made (its bytes come back as they were),
+    /// so it is no twin of the other: `Layout::from_json` leaves such a
+    /// one out beside a btrfs load makes (audit b1 rerun, U1), and two of
+    /// them are made by neither.
     fn btrfs_twin_problems(&mut self) {
         let fss = self.layout.arr(&["storage", "btrfs"]).to_vec();
+        let raw = super::layout::raw_device_names(&self.layout.v);
+        let made = |f: &Value| !super::layout::btrfs_all_raw(f, &raw);
         let on = |f: &Value| {
             f.get("devices")
                 .and_then(Value::as_array)
@@ -11583,6 +11749,8 @@ impl Builder<'_> {
             for b in &fss[i + 1..] {
                 if s(b, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
                     && !(rootfs(a) && rootfs(b))
+                    && made(a)
+                    && made(b)
                 {
                     found.push(format!("btrfs {uuid}: two separate filesystems have this fsid ({} and {}), and a restore finds a btrfs by its fsid; dump the source again with --exclude-disk naming a clone's disk, or give one a new fsid on the source (btrfstune -u) and dump again", on(a), on(b)));
                 }
@@ -12036,6 +12204,54 @@ impl Builder<'_> {
                 "/ with the source's atime options ({o}), for host-only dracut's rootflags="
             )),
         )
+    }
+
+    /// Why an old dump's package list can't be the source's (r2bugreport-4):
+    /// before `boot.package_db`, dump read dpkg's database whenever there was
+    /// one, then pacman's, before rpm's, so a Fedora, openSUSE or Mageia
+    /// with dpkg or pacman installed recorded that list, without its
+    /// kernel, initramfs generator and boot packages, and the boot stage
+    /// would remake the wrong initramfs or none.  Such a list is known by
+    /// what it lacks: every name an rpm database of the family records
+    /// (`RPM_FAMILY_PACKAGES`), its GRUB 2, shim, SELinux policy, dracut and
+    /// kernels alike; an rpm list has some of them even where its kernel
+    /// flavour is one an old dump didn't record (openSUSE's
+    /// kernel-default-base, EL's kernel-64k-core, Mageia's
+    /// kernel-linus-latest).  Left out: PCLinuxOS and Qubes OS, and a dump
+    /// that has `boot.package_db`.  ostree and transactional-update systems
+    /// take their own boot stage, which remakes no initramfs.
+    fn foreign_package_list(&self) -> Option<String> {
+        if self.layout.v.at(&["boot", "package_db"]).is_some() {
+            return None;
+        }
+        let id = self.layout.str_at(&["os", "id"])?;
+        if !matches!(
+            id,
+            "fedora"
+                | "ultramarine"
+                | "nobara"
+                | "rocky"
+                | "almalinux"
+                | "centos"
+                | "rhel"
+                | "opensuse-tumbleweed"
+                | "opensuse-microos"
+                | "opensuse-leap"
+                | "aeon"
+                | "mageia"
+        ) {
+            return None;
+        }
+        let packages = self.layout.v.at(&["boot", "packages"]);
+        if crate::boot::RPM_FAMILY_PACKAGES
+            .iter()
+            .any(|k| packages.and_then(|p| p.get(k)).is_some())
+        {
+            return None;
+        }
+        Some(format!(
+            "the dump's package list (boot.packages) has none of the packages an rpm database of {id} lists (GRUB 2's, shim's, selinux-policy-targeted, dracut, a kernel): an older bko-holt's dump read it from another package manager's database (dpkg's or pacman's, installed beside rpm's), so the boot stage can't tell how to remake the initramfs; dump the source again with this bko-holt"
+        ))
     }
 
     /// Why no initramfs is remade, when the dump names no generator

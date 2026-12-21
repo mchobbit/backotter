@@ -40,6 +40,7 @@ pub mod luks1digest;
 pub(crate) mod lukskeys;
 pub mod mkinitfs;
 pub mod mkinitrd_rh;
+pub(crate) mod misread;
 pub mod open;
 pub mod ostree;
 pub mod peppermint;

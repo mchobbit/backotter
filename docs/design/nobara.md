@@ -929,7 +929,7 @@ guest, and the btrfs disk writes about what the ext4 one does. The run
 writes a HoltTest1 row to H's Test2 ledger, but no Test2 cell plans it:
 the guest is in no classes.json, spec or holds.json, and it is not
 published. Its verify phase is the fsmeta/judge comparison, which needs
-the user's approval as nob3's did ("Awaiting the user"). bko-holt's
+the user's approval as nob3's did; nobb1's was approved on 2026-12-21 ("Decisions"). bko-holt's
 btrfs-in-LUKS restore (subvolumes, the swap file's NOCOW,
 `rootflags=subvol=@`) is what this run checks for Nobara in QEMU. g3's
 BackShot1 PASS (below) is the same layout on hardware.

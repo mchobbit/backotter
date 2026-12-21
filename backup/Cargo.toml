@@ -47,6 +47,10 @@ harness = false
 name = "snap_root"
 harness = false
 
+[[test]]
+name = "zfs_root"
+harness = false
+
 [profile.release]
 lto = true
 strip = true

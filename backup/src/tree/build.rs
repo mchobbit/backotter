@@ -334,6 +334,11 @@ impl Tree {
                 e.source,
                 match how {
                     "live" => format!("bound from {from}"),
+                    // A btrfs snapshot's root is its path; a ZFS one's
+                    // `/`, its source the snapshot's name.
+                    "snapshot" if src.root == "/" => {
+                        format!("bound from its snapshot ({})", src.source)
+                    }
                     "snapshot" => format!("bound from its snapshot ({})", src.root),
                     "view" => format!("bound from its live subvolume ({})", src.root),
                     "nested" => format!(
@@ -383,7 +388,14 @@ impl Tree {
                 .count();
             // A snapshot's view or a nested subvolume's stands where the
             // running system's mount is: what it hides, the system's hides.
-            if hidden > 0 && matches!(e.origin, Origin::Hint(_) | Origin::Unmounted(_)) {
+            // A dataset nothing mounts read from its snapshot is still one
+            // the running system doesn't mount.
+            let unmounted = match &e.origin {
+                Origin::Hint(_) | Origin::Unmounted(_) => true,
+                Origin::View(v) => v.unmounted,
+                Origin::Live { .. } | Origin::Nested(_) => false,
+            };
+            if hidden > 0 && unmounted {
                 return Err(refused(
                     "tree_hidden",
                     format!(

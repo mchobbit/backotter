@@ -981,7 +981,7 @@ checks).*  How it came out, where this section left it open:
 - ZFS and LVM (BB8's second part) are read live and said in every result
   ("ZFS (/, /home): read live (ZFS snapshots are build step BB8's second
   part)", the same for an LV), their pools and VGs in the third dump's
-  scope.  Left for that part: ZFS's one `zfs snapshot` per pool naming
+  scope (ZFS since built: part 2, below).  Left for that part: ZFS's one `zfs snapshot` per pool naming
   its datasets, the pool and `quota` room rules, read-only snapshot
   mounts and binds, unmounted `canmount=on` datasets read from their
   snapshot; LVM's classic snapshot (VG free extents, the overflow check
@@ -995,6 +995,85 @@ checks).*  How it came out, where this section left it open:
   The root test compares every node of a snapshot-built tree with the
   live file system's (type, mode, owner, size, mtime, inode, links,
   contents; the top level's root times), not xattrs, ACLs or labels.
+
+*Built (BB8, part 2: ZFS: backup/src/snap/zfs.rs the planner,
+snap/zfs_live.rs its maker and the facts; root test tests/zfs_root.rs on a
+pool of its own on a loop device).*  How it came out:
+- The candidates are the tree's zfs entries the system mounts read-write
+  (one whose superblock is `ro`, `readonly=on`, stays `quiescent`; a
+  hint's, an inactive boot environment, too) and the `canmount=on`
+  datasets nothing mounts (`Origin::Unmounted`).  Per pool, in the tree's
+  order, one group: one `zfs snapshot DS@bko-backup-<stamp> ...` naming
+  each dataset once.  A `mountpoint=legacy` dataset the system mounts
+  (fstab) is a candidate as any other (a snapshot mounts as legacy ones
+  do); one nothing mounts isn't in the tree (BB5, said there).
+- Read live, said ("ZFS pool P (PATHS): read live: WHY", "ZFS dataset DS
+  (PATH): read live: WHY"): the whole pool when more than 1000 of its
+  datasets are in the tree (Docker's layers; btrfs's cap), when its room
+  can't be read, or when `zpool list -Hp`'s free is under
+  `room.zfs_free_pct` of its size (raw, as `zpool list` says capacity); a
+  dataset when its or an ancestor's facts can't be read, its key isn't
+  loaded (`keystatus` `unavailable`), or its own or an ancestor's `quota`
+  has less than `room.quota_left_pct` left (`used`, which counts
+  descendants and snapshots, against it; `refquota` not, as snapshots
+  don't count there).  The facts come from the machine at step 6 (`zpool
+  list -Hp -o name,size,free POOLS`, `zfs get -Hp used,quota,keystatus`
+  of each tree dataset and every dataset above one): `Host::snap_facts`
+  takes the tree's plan now.  A host that tells none reads every dataset
+  live, said.
+- A `canmount=on` dataset nothing mounts goes in its pool's snapshot and
+  is bound from its view (`snap::apply` turns `Unmounted` into `View` too,
+  the view marked `unmounted` so the tree still refuses to hide what the
+  file system above has at its path: `tree_hidden`); the system can mount
+  it during the run (no EBUSY: the snapshot is another superblock).  Read
+  live (room, key, the cap), it is mounted read-only as BB5 did, captured
+  `quiescent`, and said with the EBUSY warning ("which nothing mounts, is
+  mounted read-only for the backup instead of its snapshot: until the run
+  ends, the system can't mount it itself").  Coverage's line for it is
+  now "backed up at its mount point M".
+- The maker, per group: none of the names there yet (`zfs list -H -t
+  snapshot -d 1 DS...`; one there already, not made by this run, is
+  refused and left alone); the one `zfs snapshot`; what is there after it
+  (also after a failure or a timeout) is the run's to destroy; each
+  snapshot mounted by the system's helper, `mount -n -t zfs -o
+  ro,nodev,nosuid,noexec -- DS@SNAP /run/bko-backup/zfs/N` (no `zfsutil`:
+  libzfs treats a snapshot as legacy; the helper adds a dataset's SELinux
+  `context` properties as it does for the live mount), made private,
+  checked in mountinfo (zfs, source `DS@SNAP`, root `/`, `ro`).  Release:
+  each view unmounted (plainly first, lazily only if that fails, so the
+  destroy doesn't find it busy), then each snapshot made `zfs destroy
+  DS@SNAP` (never `-r`; only a name `DS@bko-backup-<stamp>`; retried while
+  busy, 10 x 0.5 s); what is left is the next sweep's (unchanged: BB5's
+  `zfs list -t snapshot` and `zfs destroy` by name).  A failure while
+  making exits 1, `snapshot_failed`, nothing saved, as btrfs's.
+- The tree says a ZFS entry "bound from its snapshot (DS@SNAP)".
+- A snapshot's mount reports its root directory's inode as its
+  `.zfs/snapshot` entry's (2^48 less a small number), not the dataset
+  root's (34); every other node keeps its inode.  Inode numbers aren't
+  restored (hard links are, by their link groups) and aren't among the
+  fields this section lists, so a rustic-bko node's `inode` differs for
+  each dataset root, nothing else; the root test compares those roots
+  without it.  A snapshot mount has no `.zfs` directory, where a live read
+  of a `snapdir=visible` dataset shows one.
+- Root test (tests/zfs_root.rs, as root, a pool `bkobb8t<pid>` with no
+  cache file on a loop device in the namespace's tmpfs, destroyed after):
+  a root dataset with `home` mounted in it, a legacy `leg` mounted by
+  `mount -t zfs`, an encrypted `enc` (key loaded), a `canmount=on` `data`
+  nothing mounts and a `q` near its `quota`; the facts read from the
+  machine; one group of five, `q` read live and said (F13's quota half,
+  on a real quota); one `zfs snapshot` of five; the system mounts `data`
+  itself while the run holds its snapshot; every node of the tree the
+  same as the live file systems' when the snapshot was made (type, mode,
+  owner, size, mtime, inode but the roots', links, contents), the xattrs
+  and POSIX ACL of a file too (getfattr); the writes after it not in the
+  tree; the release leaves no snapshot and no view; files in the root
+  dataset's own `/data` refused under `data`'s snapshot (`tree_hidden`),
+  its snapshots released; a key unloaded is read live; a snapshot of the
+  run's name made by someone else is refused and left alone.
+- Not yet run: the ZFS fidelity proof (fsmeta/judge on `ubuntu26-zfs`,
+  `void-zbm-enc`: a backup by snapshot and one by live read of the same
+  quiet guest), F1 on ZFS, F13's quota case on a guest.  LVM (classic,
+  thin) is still read live and said: the rest of BB8.
 
 ## Hooks
 

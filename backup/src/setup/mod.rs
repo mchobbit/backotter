@@ -37,7 +37,7 @@
 //! kept as they are, and runs refuse them); a plugged-in stick's
 //! `root-<uuid>` folder (BB10: not looked for, said); a REST login (BB12:
 //! refused).  The capture table is the one a run would list now (BB8's
-//! snapshots: btrfs; ZFS and LVM read live until BB8's second part).
+//! snapshots: btrfs and ZFS; LVM read live until the rest of BB8).
 
 pub mod answers;
 pub mod ask;
@@ -861,7 +861,7 @@ fn steps(
     }
     // As a run would list its snapshots now (a listed file system read
     // live shown as it must come out).
-    let snap_facts = h.snap_facts(&layout);
+    let snap_facts = h.snap_facts(&layout, &plan);
     let sp = crate::snap::plan(&layout, &plan, &snap_facts, &Room::default());
     for l in &sp.said {
         rep.note(l.clone());

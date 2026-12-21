@@ -365,6 +365,7 @@ impl Made {
                     at,
                     root,
                     snapshot: b.snapshot,
+                    unmounted: false,
                 };
                 views.insert((b.id, b.snapshot), v.clone());
                 v

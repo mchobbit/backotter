@@ -86,6 +86,7 @@ pub struct System {
     tree: Option<build::Tree>,
     /// The snapshots made (step 6), until step 10 takes them away.
     snaps: snap::btrfs_live::Made,
+    zfs_snaps: snap::zfs_live::Made,
     /// The inhibitor (step 2), in a process group of its own, and the
     /// write end of its standard input: it ends at EOF, however this
     /// process ends (the end is close-on-exec, so no other child holds it).
@@ -102,6 +103,7 @@ impl Default for System {
             namespace: None,
             tree: None,
             snaps: snap::btrfs_live::Made::default(),
+            zfs_snaps: snap::zfs_live::Made::default(),
             awake: None,
             target: None,
         }
@@ -114,6 +116,7 @@ impl Drop for System {
             t.release();
         }
         let _ = self.snaps.release();
+        let _ = self.zfs_snaps.release();
         if let Some((mut c, stdin)) = self.awake.take() {
             drop(stdin);
             // The whole group: systemd-inhibit and the shell it runs.
@@ -431,7 +434,7 @@ impl Host for System {
             .unwrap_or_default()
     }
 
-    fn snap_facts(&mut self, layout: &Value) -> snap::Facts {
+    fn snap_facts(&mut self, layout: &Value, tree: &Plan) -> snap::Facts {
         snap::Facts {
             btrfs: snap::btrfs::filesystems(layout)
                 .into_iter()
@@ -444,6 +447,7 @@ impl Host for System {
                 })
                 .collect(),
             swap_files: swap_files(),
+            zfs: snap::zfs_live::facts(&snap::zfs::wanted(&tree.entries)),
         }
     }
 
@@ -456,22 +460,24 @@ impl Host for System {
         let mut taken = snap::Taken::default();
         for (k, g) in sp.groups.iter().enumerate() {
             match g {
-                snap::Group::Btrfs(p) => {
-                    self.snaps.take(k, p, stamp, &mut taken, say).map_err(|e| {
-                        Stop::new(
-                            Exit::Failed,
-                            "snapshot_failed",
-                            format!("{e}: nothing saved"),
-                        )
-                    })?;
-                }
+                snap::Group::Btrfs(p) => self.snaps.take(k, p, stamp, &mut taken, say),
+                snap::Group::Zfs(p) => self.zfs_snaps.take(p, stamp, &mut taken, say),
             }
+            .map_err(|e| {
+                Stop::new(
+                    Exit::Failed,
+                    "snapshot_failed",
+                    format!("{e}: nothing saved"),
+                )
+            })?;
         }
         Ok(taken)
     }
 
     fn release_snapshots(&mut self) -> Vec<String> {
-        self.snaps.release()
+        let mut out = self.zfs_snaps.release();
+        out.extend(self.snaps.release());
+        out
     }
 
     fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {

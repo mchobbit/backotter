@@ -237,13 +237,16 @@ mod linux {
             )]
             .into(),
             swap_files: Vec::new(),
+            zfs: snap::zfs::Facts::default(),
         };
         let sp = snap::plan(&layout, &plan, &facts, &Room::default());
         check(
             &format!("one btrfs snapshotted: {:?}", sp.said),
             sp.groups.len() == 1,
         );
-        let snap::Group::Btrfs(p) = &sp.groups[0];
+        let snap::Group::Btrfs(p) = &sp.groups[0] else {
+            panic!("{:?}", sp.groups);
+        };
         let mut binds: Vec<String> = p
             .binds
             .iter()

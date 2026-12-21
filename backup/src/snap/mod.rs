@@ -8,11 +8,11 @@
 //!   whether it is listed before and after (a boot file system or one
 //!   under `SMALL_MAX`, read live: `live-unchanged` when its listing
 //!   didn't change, and a boot file system must not change).
-//! - Each kind is a `Group`: `btrfs` (btrfs.rs, made by `btrfs_live.rs`) in
-//!   BB8's first part.  ZFS and LVM, its second part, are read live and
-//!   said; they slot in as `Group::Zfs` and `Group::Lvm` with a planner
-//!   (pure, from the dump and `Facts`) and a maker (Linux) each, the maker
-//!   giving back `View`s for `apply`.
+//! - Each kind is a `Group` with a planner (pure, from the dump and
+//!   `Facts`) and a maker (Linux) giving back `View`s for `apply`: `btrfs`
+//!   (btrfs.rs, made by `btrfs_live.rs`; BB8's first part) and `ZFS`
+//!   (zfs.rs, made by `zfs_live.rs`; its second).  LVM is read live and
+//!   said; it slots in as `Group::Lvm`.
 //! - `apply`: the tree's plan with each snapshotted entry bound from its
 //!   view, and each nested subvolume's view bound at its path.
 //! - `capture`: the capture table, as system.json says it (written before
@@ -25,9 +25,12 @@
 pub mod btrfs;
 pub mod listing;
 pub mod shape;
+pub mod zfs;
 
 #[cfg(target_os = "linux")]
 pub mod btrfs_live;
+#[cfg(target_os = "linux")]
+pub mod zfs_live;
 
 use crate::config::Room;
 use crate::system::{Capture, How};
@@ -45,9 +48,8 @@ pub const BOOT_PATHS: &[&str] = &["/boot", "/efi", "/boot/efi"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Btrfs,
-    /// BB8's second part.
     Zfs,
-    /// BB8's second part.
+    /// The rest of BB8, not built yet: read live.
     Lvm,
 }
 
@@ -103,12 +105,15 @@ pub struct EntryRead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Group {
     Btrfs(btrfs::FsPlan),
+    /// One pool's datasets, in one `zfs snapshot`.
+    Zfs(zfs::PoolPlan),
 }
 
 impl Group {
     pub fn kind(&self) -> Kind {
         match self {
             Group::Btrfs(_) => Kind::Btrfs,
+            Group::Zfs(_) => Kind::Zfs,
         }
     }
 
@@ -121,6 +126,13 @@ impl Group {
                 p.entries.join(", "),
                 p.snapshots.len(),
                 if p.snapshots.len() == 1 { "" } else { "s" }
+            ),
+            Group::Zfs(p) => format!(
+                "ZFS pool {} ({}): one snapshot of {} dataset{}",
+                p.pool,
+                zfs::shown(&p.paths()),
+                p.names().len(),
+                if p.names().len() == 1 { "" } else { "s" }
             ),
         }
     }
@@ -143,6 +155,8 @@ pub struct Facts {
     pub btrfs: BTreeMap<String, btrfs::Facts>,
     /// The active swap files' paths (`/proc/swaps`).
     pub swap_files: Vec<String>,
+    /// The pools' and datasets' room and keys.
+    pub zfs: zfs::Facts,
 }
 
 /// What the snapshots made gave the tree: each snapshotted entry's view,
@@ -172,6 +186,13 @@ pub fn is_boot(layout: &Value, path: &str) -> bool {
                     .iter()
                     .any(|m| m.as_str() == Some(path))
         })
+}
+
+/// Whether the system's mount at FROM has its superblock read-only.
+fn ro_super(layout: &Value, from: &str) -> bool {
+    mount_at(layout, from)
+        .and_then(|m| m.get_str("super_options"))
+        .is_some_and(|o| o.split(',').next() == Some("ro"))
 }
 
 /// The LVM volume group of the entry's device, when it is an LV.
@@ -244,7 +265,41 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
             }
         }
     }
-    let mut zfs_said = Vec::new();
+    // ZFS: the system's read-write mounts and the datasets nothing mounts.
+    let zfs_entries: Vec<&Entry> = tree
+        .entries
+        .iter()
+        .filter(|e| {
+            e.fstype == "zfs"
+                && match &e.origin {
+                    Origin::Unmounted(_) => true,
+                    Origin::Live { from } => !ro_super(layout, from),
+                    _ => false,
+                }
+        })
+        .collect();
+    let zp = zfs::plan(
+        &zfs_entries,
+        &facts.zfs,
+        room.zfs_free_pct,
+        room.quota_left_pct,
+    );
+    let zfs_base = sp.groups.len();
+    sp.said.extend(zp.said.iter().cloned());
+    sp.groups.extend(zp.groups.iter().cloned().map(Group::Zfs));
+    let zfs_read = |e: &Entry| -> Option<Read> {
+        Some(match zp.reads.get(&e.path)? {
+            zfs::Decision::Snapshot(k) => Read::Snapshot {
+                group: zfs_base + k,
+            },
+            // BB5's read-only mount of it: nothing writes it meanwhile.
+            zfs::Decision::Live(_) if matches!(e.origin, Origin::Unmounted(_)) => Read::Quiescent,
+            zfs::Decision::Live(why) => Read::Live {
+                kind: Some(Kind::Zfs),
+                why: Some(why.clone()),
+            },
+        })
+    };
     let mut lvm_said = Vec::new();
     for e in &tree.entries {
         let from = match &e.origin {
@@ -252,8 +307,12 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
             _ => None,
         };
         let mut scope = None;
+        if e.fstype == "zfs" {
+            scope = Some(shape::zfs_scope(crate::tree::sources::pool_of(&e.source)));
+        }
         let read = match &e.origin {
-            Origin::Hint(_) | Origin::Unmounted(_) => Read::Quiescent,
+            Origin::Unmounted(_) => zfs_read(e).unwrap_or(Read::Quiescent),
+            Origin::Hint(_) => Read::Quiescent,
             Origin::View(_) | Origin::Nested(_) => Read::Live {
                 kind: None,
                 why: None,
@@ -262,24 +321,16 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
                 if let Some(r) = btrfs_read.get(&e.path) {
                     scope = btrfs_scope.get(&e.path).cloned();
                     r.clone()
-                } else if mount_at(layout, from)
-                    .and_then(|m| m.get_str("super_options"))
-                    .is_some_and(|o| o.split(',').next() == Some("ro"))
-                {
+                } else if ro_super(layout, from) {
                     Read::Quiescent
-                } else if e.fstype == "zfs" {
-                    scope = Some(shape::zfs_scope(crate::tree::sources::pool_of(&e.source)));
-                    zfs_said.push(e.path.clone());
-                    Read::Live {
-                        kind: Some(Kind::Zfs),
-                        why: Some("ZFS snapshots are build step BB8's second part".into()),
-                    }
+                } else if let Some(r) = zfs_read(e) {
+                    r
                 } else if let Some(vg) = vg_of(layout, e).filter(|_| e.fstype != "btrfs") {
                     scope = Some(shape::vg_scope(&vg));
                     lvm_said.push(e.path.clone());
                     Read::Live {
                         kind: Some(Kind::Lvm),
-                        why: Some("LVM snapshots are build step BB8's second part".into()),
+                        why: Some("LVM snapshots are a later part of build step BB8".into()),
                     }
                 } else {
                     Read::Live {
@@ -313,15 +364,9 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
             scope,
         });
     }
-    if !zfs_said.is_empty() {
-        sp.said.push(format!(
-            "ZFS ({}): read live (ZFS snapshots are build step BB8's second part)",
-            zfs_said.join(", ")
-        ));
-    }
     if !lvm_said.is_empty() {
         sp.said.push(format!(
-            "on LVM ({}): read live (LVM snapshots are build step BB8's second part)",
+            "on LVM ({}): read live (LVM snapshots are a later part of build step BB8)",
             lvm_said.join(", ")
         ));
     }
@@ -341,6 +386,7 @@ impl SnapPlan {
             .iter()
             .flat_map(|g| match g {
                 Group::Btrfs(p) => p.top_sources.clone(),
+                Group::Zfs(_) => Vec::new(),
             })
             .collect()
     }
@@ -373,14 +419,15 @@ impl SnapPlan {
 }
 
 /// The tree's PLAN with what TAKEN gave: each snapshotted entry bound from
-/// its view, each nested subvolume's view an entry of its own (not a file
+/// its view (a dataset nothing mounts too, in place of its read-only
+/// mount), each nested subvolume's view an entry of its own (not a file
 /// system of the capture table), parents first.
 pub fn apply(plan: &Plan, taken: &Taken) -> Plan {
     let mut entries: Vec<Entry> = plan
         .entries
         .iter()
         .map(|e| match (&e.origin, taken.entries.get(&e.path)) {
-            (Origin::Live { .. }, Some(v)) => Entry {
+            (Origin::Live { .. } | Origin::Unmounted(_), Some(v)) => Entry {
                 origin: Origin::View(v.clone()),
                 ..e.clone()
             },
@@ -433,7 +480,9 @@ pub fn capture(sp: &SnapPlan, unchanged: Option<&BTreeSet<String>>) -> Vec<Captu
         })
         .collect();
     for g in &sp.groups {
-        let Group::Btrfs(p) = g;
+        let Group::Btrfs(p) = g else {
+            continue;
+        };
         for b in p.live() {
             rows.push(Capture {
                 path: b.path.clone(),
@@ -489,6 +538,32 @@ mod tests {
                 })
                 .collect(),
             swap_files: Vec::new(),
+            zfs: zfs_facts(&tree(l), 50, 0),
+        }
+    }
+
+    /// Every dataset of TREE's (and above) with room, unencrypted and
+    /// under no quota (QUOTA 0) or USED of QUOTA; its pools FREE of 100.
+    fn zfs_facts(tree: &Plan, free: u64, quota: u64) -> zfs::Facts {
+        let w = zfs::wanted(&tree.entries);
+        zfs::Facts {
+            pools: zfs::pools(&w)
+                .into_iter()
+                .map(|p| (p, zfs::PoolRoom { size: 100, free }))
+                .collect(),
+            datasets: w
+                .into_iter()
+                .map(|d| {
+                    (
+                        d,
+                        zfs::DsFacts {
+                            used: 95,
+                            quota,
+                            key_loaded: true,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -583,7 +658,8 @@ mod tests {
         let l = corpus("chimera-zfs");
         let sp = plan(&l, &tree(&l), &Facts::default(), &Room::default());
         assert!(
-            sp.said.iter().any(|s| s.starts_with("ZFS (/")),
+            sp.said.iter().any(|s| s.starts_with("ZFS pool ")
+                && s.ends_with("read live: the pool's room couldn't be read")),
             "{:?}",
             sp.said
         );
@@ -603,6 +679,123 @@ mod tests {
         );
     }
 
+    /// ZFS: one snapshot of the pool's datasets; the inactive boot
+    /// environment (a hint's) quiescent; a dataset nothing mounts in the
+    /// snapshot, bound from its view; no room: read live, said, the one
+    /// nothing mounts mounted read-only (quiescent).
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one layout, its readings in turn")]
+    fn zfs_capture() {
+        let mut l = corpus("void-zbm-enc");
+        let add = json(
+            r#"[{"name": "zroot/data", "type": "filesystem", "mountpoint": "/data", "canmount": "on", "mounted": "no", "keystatus": "available"}]"#,
+        )
+        .unwrap();
+        l.at_mut(&["storage", "zfs", "tools", "datasets"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .extend(add.as_array().unwrap().iter().cloned());
+        let t = tree(&l);
+        let f = facts(&l);
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert_eq!(sp.groups.len(), 1, "{:?}", sp.said);
+        let Group::Zfs(g) = &sp.groups[0] else {
+            panic!("{:?}", sp.groups)
+        };
+        assert_eq!(g.names(), ["zroot/ROOT/void", "zroot/data", "zroot/home"]);
+        assert_eq!(
+            sp.groups[0].shown(),
+            "ZFS pool zroot (/, /data, /home): one snapshot of 3 datasets"
+        );
+        assert!(sp.said.is_empty(), "{:?}", sp.said);
+        assert_eq!(
+            table(&capture(&sp, None)),
+            [
+                "/ zfs snapshot",
+                "/boot/efi vfat live-unchanged",
+                "/data zfs snapshot",
+                "/home zfs snapshot",
+                "/run/bko-be/void-6.18 zfs quiescent",
+            ]
+        );
+        assert!(sp.package_paths().is_empty());
+        assert!(sp.live_scopes().is_empty());
+        assert!(sp.top_level_paths().is_empty());
+        let mut taken = Taken::default();
+        for (n, d) in g.datasets.iter().enumerate() {
+            taken.entries.insert(
+                d.path.clone(),
+                View {
+                    at: format!("/run/bko-backup/zfs/{n}"),
+                    root: "/".into(),
+                    snapshot: true,
+                    unmounted: d.unmounted,
+                },
+            );
+        }
+        let a = apply(&t, &taken);
+        assert_eq!(a.entries.len(), t.entries.len());
+        let data = a.entries.iter().find(|e| e.path == "/data").unwrap();
+        assert!(
+            matches!(&data.origin, Origin::View(v) if v.unmounted),
+            "{data:?}"
+        );
+        let root = &a.entries[0];
+        assert!(matches!(&root.origin, Origin::View(v) if !v.unmounted));
+        assert!(
+            a.entries
+                .iter()
+                .any(|e| e.path == "/run/bko-be/void-6.18" && matches!(e.origin, Origin::Hint(_)))
+        );
+        // No room in the pool: read live, said; /data mounted read-only.
+        let mut f = facts(&l);
+        f.zfs = zfs_facts(&t, 5, 0);
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert!(sp.groups.is_empty());
+        assert_eq!(
+            table(&capture(&sp, None)),
+            [
+                "/ zfs live",
+                "/boot/efi vfat live-unchanged",
+                "/data zfs quiescent",
+                "/home zfs live",
+                "/run/bko-be/void-6.18 zfs quiescent",
+            ]
+        );
+        assert!(
+            sp.said[0].starts_with(
+                "ZFS pool zroot (/, /data, /home): read live: less than 10% of the pool is free"
+            ),
+            "{:?}",
+            sp.said
+        );
+        assert!(
+            sp.said[1].contains("zroot/data (/data), which nothing mounts, is mounted read-only")
+        );
+        assert_eq!(
+            sp.live_scopes().into_iter().collect::<Vec<_>>(),
+            ["zfs:zroot"]
+        );
+        assert!(!sp.package_paths().is_empty());
+        // A quota near full on every dataset (F13): read live, said.
+        f.zfs = zfs_facts(&t, 50, 100);
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert!(sp.groups.is_empty());
+        assert!(
+            sp.said.iter().any(|s| s.starts_with(
+                "ZFS dataset zroot/home (/home): read live: its quota has less than 10% left"
+            )),
+            "{:?}",
+            sp.said
+        );
+        // A margin of 5% lets the quota (95 of 100 used) through.
+        let room = Room {
+            quota_left_pct: 5,
+            ..Room::default()
+        };
+        assert_eq!(plan(&l, &t, &f, &room).groups.len(), 1);
+    }
+
     #[test]
     fn views_applied() {
         let l = corpus("leap16");
@@ -612,6 +805,7 @@ mod tests {
             at: format!("/run/bko-backup/snap/{n}"),
             root: format!("/.bko-backup-snap/20261221-101500/{n}"),
             snapshot: true,
+            unmounted: false,
         };
         taken.entries.insert("/".into(), v(266));
         taken.entries.insert("/home".into(), v(264));

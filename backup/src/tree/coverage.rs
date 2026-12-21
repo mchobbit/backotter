@@ -16,7 +16,8 @@
 //! - every ZFS filesystem dataset of the recorded disks' pools with
 //!   `canmount` not `off` and a mountpoint is a tree source, a hint source,
 //!   left out by setup (it or a parent), or, when nothing mounts it and
-//!   `canmount=on`, mounted read-only for the run (`Origin::Unmounted`);
+//!   `canmount=on`, read for the run (`Origin::Unmounted`: from its
+//!   snapshot, snap/zfs.rs, else mounted read-only, said there);
 //!   one whose key isn't loaded is refused, and one with `canmount=noauto`
 //!   that nothing mounts too (bko-holt load mounts only the `noauto`
 //!   datasets the dump saw mounted, so its files would come back in its
@@ -519,7 +520,7 @@ pub fn zfs(
             continue;
         }
         said.push(format!(
-            "ZFS dataset {} isn't mounted (canmount=on): mounted read-only at {} for the backup; until the run ends, the system can't mount it itself",
+            "ZFS dataset {} isn't mounted (canmount=on): backed up at its mount point {}",
             d.name, d.mountpoint
         ));
         added.push(Entry {
@@ -938,7 +939,7 @@ mod tests {
         );
         assert_eq!(
             said.iter()
-                .filter(|s| s.contains("mounted read-only"))
+                .filter(|s| s.contains("isn't mounted (canmount=on): backed up at its mount point"))
                 .count(),
             2
         );

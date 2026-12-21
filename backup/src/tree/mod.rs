@@ -63,10 +63,12 @@ pub enum Origin {
     /// The dump's mount hint, for a file system the system doesn't mount.
     Hint(Hint),
     /// A ZFS dataset nothing mounts (`canmount=on`, its key loaded),
-    /// mounted read-only for the run (coverage.rs).
+    /// mounted read-only for the run (coverage.rs) when it isn't read
+    /// from its snapshot (`snap::apply` makes it a `View` then).
     Unmounted(Hint),
     /// A source read from a read-only mount the run made of its snapshot
-    /// (or of a live subvolume): snap.rs's, put in by `snap::apply`.
+    /// (or of a live subvolume): snap/'s, put in by `snap::apply` (for a
+    /// `Live` entry, or an `Unmounted` dataset read from its snapshot).
     View(View),
     /// Not a source: a nested btrfs subvolume, which a snapshot of its
     /// parent shows as an empty directory, bound at its path from its own
@@ -85,6 +87,10 @@ pub struct View {
     pub root: String,
     /// A snapshot's (else a live subvolume's).
     pub snapshot: bool,
+    /// The entry is a dataset nothing mounts (`Origin::Unmounted`, read
+    /// from its snapshot): the running system shows the file system above
+    /// at its path, so the tree refuses to hide what that has there.
+    pub unmounted: bool,
 }
 
 /// One file system in the tree, at PATH.

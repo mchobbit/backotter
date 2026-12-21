@@ -27,8 +27,8 @@
 //!
 //! Left to later build steps, each said in every result or refused loudly:
 //! database hooks (5, 7: BB9) refuse a run whose config has any, and a
-//! pending post hook stops it; ZFS and LVM snapshots (BB8's second part)
-//! are not made, those file systems read live and said so; forget and
+//! pending post hook stops it; LVM snapshots (the rest of BB8) are not
+//! made, those file systems read live and said so; forget and
 //! prune (14: BB11) are not run, said; the stick (16: BB10) is not
 //! written, said; a REST login (BB12) is refused.
 
@@ -197,11 +197,13 @@ pub trait Host {
     fn build_tree(&mut self, plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop>;
     /// Step 10: the tree taken away; what is said.
     fn release_tree(&mut self) -> Vec<String>;
-    /// Step 6's facts for the snapshot list (each btrfs's room and the
-    /// devices that carry its UUID, the active swap files).  A host that
-    /// tells none: every btrfs is read live, said.
-    fn snap_facts(&mut self, layout: &Value) -> snap::Facts {
-        let _ = layout;
+    /// Step 6's facts for the snapshot list of the tree TREE (each btrfs's
+    /// room and the devices that carry its UUID, the active swap files;
+    /// the room of each ZFS pool and dataset of the tree, and above one,
+    /// and their keys).  A host that tells none: every btrfs and ZFS
+    /// dataset is read live, said.
+    fn snap_facts(&mut self, layout: &Value, tree: &Plan) -> snap::Facts {
+        let _ = (layout, tree);
         snap::Facts::default()
     }
     /// Step 6: the snapshots of SP made for the run STAMP, one group after
@@ -734,7 +736,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     // 5, 7: hooks (BB9: refused above when the config has any).
     // 6. The snapshots, listed before anything is made.
-    let facts = h.snap_facts(&layout);
+    let facts = h.snap_facts(&layout, &plan);
     let sp = snap::plan(&layout, &plan, &facts, &st.config.room);
     for l in &sp.said {
         rep.note(l.clone());

@@ -882,7 +882,8 @@ and later) it writes PNGs directly.
   - `splash-shown`: some screendump between kernel start and tty1's console
     is mostly #1F2937.
   - `splash-esc`: during the splash, QMP `send-key esc`; the next screendump
-    is no longer mostly #1F2937.
+    is no longer mostly #1F2937 and shows the boot messages (PL10, F5: early
+    in the initrd the viewer is empty).
   - `splash-quit`: `plymouth --ping` fails, `plymouth-quit-wait.service`
     ended with result success, and `getty@tty1` started after it (journal
     order, like `key-access-before-console`).
@@ -925,7 +926,11 @@ boots `other>bko-rescue-nomodeset`. Where it differs from the plan above:
 - Host checks for `splash`: `grub-theme`; `splash-shown` and Esc's timing
   count only splash frames after GRUB's last frame; `splash-esc`, with
   `--esc` (only `uefi-splash` passes it), wants the frame after Esc under
-  half #1F2937 and the frame after a second Esc the splash again;
+  half #1F2937 with 1% or more of it neither black nor #1F2937 (the boot
+  messages, not the empty viewer of the initrd, PL10 F5) and the frame after
+  a second Esc the splash again. Until the viewer shows them, the pair is
+  tried again a second after the splash is back, for up to 20 s from the
+  first Esc, while the second Esc brings the splash back;
   `splash-shutdown`, since a splash boot powers off before its verdicts.
   For `safe`: `safe-no-splash`. The serial boots get `serial-stream` instead
   (amd64): GRUB's countdown and the kernel's first line on the serial line

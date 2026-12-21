@@ -760,6 +760,8 @@ class SplashHarness(unittest.TestCase):
     GRUB = [(0, 0, 160, 100, BT.THEME_RGB), (60, 4, 100, 18, BT.LOGO_RGB), (50, 30, 110, 34, BT.LOGO_RGB)]
     SPLASH = [(0, 0, 160, 100, BT.THEME_RGB), (60, 36, 100, 48, BT.LOGO_RGB), (76, 66, 84, 70, (255, 255, 255))]
     TEXT = [(0, 0, 160, 100, (0, 0, 0))] + [(2, y, 120, y + 3, (200, 200, 200)) for y in range(2, 98, 6)]
+    # The viewer early in the initrd (PL10, F5): black but for the subtitle.
+    EMPTY_VIEWER = [(0, 0, 160, 100, (0, 0, 0)), (70, 90, 72, 91, (200, 200, 200))]
 
     def write_img(self, text, at=(4096, 70000)):
         tmp = tempfile.mkdtemp(prefix="pl8-img-")
@@ -919,6 +921,7 @@ class SplashHarness(unittest.TestCase):
         self.assertTrue(all(ok for ok, _ in checks.values()), checks)
         self.assertEqual(list(checks), ["grub-theme", "splash-shown", "splash-esc"])
         self.assertIn("a second Esc: splash", checks["splash-esc"][1])
+        self.assertIn("(try 1)", checks["splash-esc"][1])
         self.assertFalse(BT.screen_checks(s, "safe", s.now() + 1, None, False)[0][1])
 
     def test_screens_before_qmp(self):
@@ -948,13 +951,92 @@ class SplashHarness(unittest.TestCase):
         self.assertEqual(got, [False, True, False, True])
         self.assertEqual((s.not_up, s.errors, len(s.frames)), (2, 1, 2))
 
+    def esc_run(self, viewers, backs, try_s=None):
+        """Screens with --esc over a mocked QMP: the splash, then for Esc number 2k+1 the frame
+        VIEWERS[k] (boxes), for Esc 2k+2 BACKS[k] (the last of each list repeated); the Screens and
+        the keys sent."""
+        tmp = tempfile.mkdtemp(prefix="pl10-esc-")
+        self.addCleanup(shutil.rmtree, tmp)
+        state = {"keys": 0}
+
+        def qmp(sock, command, arguments=None, timeout=30):
+            if command == "send-key":
+                state["keys"] += 1
+                return {}
+            k = state["keys"]
+            if k == 0:
+                frame = ppm(160, 100, (0, 0, 0), self.SPLASH)
+            elif k % 2:
+                frame = ppm(160, 100, (0, 0, 0), viewers[min((k - 1) // 2, len(viewers) - 1)])
+            else:
+                frame = ppm(160, 100, (0, 0, 0), backs[min((k - 2) // 2, len(backs) - 1)])
+            with open(arguments["filename"], "wb") as f:
+                f.write(frame)
+            return {}
+        patches = [mock.patch.object(BT, "qmp", qmp), mock.patch.object(BT, "SCREEN_STEP", 0.01),
+                   mock.patch.object(BT, "ESC_AFTER_S", 0.02), mock.patch.object(BT, "ESC_SETTLE_S", 0.01),
+                   mock.patch.object(BT, "ESC_RETRY_S", 0.01)]
+        if try_s is not None:
+            patches.append(mock.patch.object(BT, "ESC_TRY_S", try_s))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        s = BT.Screens(os.path.join(tmp, "q"), tmp, os.path.join(tmp, "out"), BT.time.monotonic(), esc=True)
+        for _ in range(500):
+            if s.esc_tries and s.esc_idle.is_set():
+                break
+            BT.time.sleep(0.01)
+        s.pause()
+        s.stop()
+        return s, state["keys"]
+
+    def test_esc_tries_until_the_boot_messages(self):
+        # PL10, F5: Esc early in the initrd shows an empty viewer; it does not pass, and the pair is
+        # tried again (the splash back each time) until the viewer shows the boot messages.
+        s, keys = self.esc_run([self.EMPTY_VIEWER, self.EMPTY_VIEWER, self.TEXT], [self.SPLASH])
+        self.assertEqual((keys, s.esc_tries, s.esc_error), (6, 3, ""))
+        self.assertEqual((s.esc_frames["esc"]["kind"], s.esc_frames["esc-back"]["kind"]), ("text", "splash"))
+        self.assertEqual(sum(1 for f in s.frames if f["tag"] == "esc"), 3)
+        got = dict((n, (ok, d)) for n, ok, d in BT.screen_checks(s, "splash", s.now() + 1, 0.5, True))
+        self.assertTrue(got["splash-esc"][0], got)
+        self.assertIn("(try 3)", got["splash-esc"][1])
+        self.assertIn("the boot messages", got["splash-esc"][1])
+
+    def test_esc_stops_when_the_splash_is_gone(self):
+        # The second Esc doesn't bring the splash back (plymouth has quit): no more tries, a fail.
+        s, keys = self.esc_run([self.EMPTY_VIEWER], [[(0, 0, 160, 100, (0, 0, 0))]])
+        self.assertEqual((keys, s.esc_tries), (2, 1))
+        got = dict((n, (ok, d)) for n, ok, d in BT.screen_checks(s, "splash", s.now() + 1, 0.5, True))
+        self.assertFalse(got["splash-esc"][0])
+        self.assertIn("no boot messages", got["splash-esc"][1])
+
+    def test_esc_gives_up_after_esc_try_s(self):
+        # The viewer stays empty: tries stop once ESC_TRY_S is up, and splash-esc fails on it.
+        s, keys = self.esc_run([self.EMPTY_VIEWER], [self.SPLASH], try_s=0.0)
+        self.assertEqual((keys, s.esc_tries), (2, 1))
+        self.assertEqual(s.esc_frames["esc"]["kind"], "black")
+        self.assertFalse(BT.viewer_text(s.esc_frames["esc"]))
+        got = dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", s.now() + 1, 0.5, True))
+        self.assertFalse(got["splash-esc"])
+
+    def test_viewer_text(self):
+        kind = lambda boxes: BT.frame_kind(160, 100, ppm(160, 100, (0, 0, 0), boxes)[15:])
+        self.assertTrue(BT.viewer_text(kind(self.TEXT)))
+        self.assertFalse(BT.viewer_text(kind(self.EMPTY_VIEWER)))
+        self.assertFalse(BT.viewer_text(kind(self.SPLASH)))
+        # PL10's frames (frames.txt): the empty viewer, the one with systemd's [ OK ] lines.
+        self.assertFalse(BT.viewer_text({"bg": 0.0, "black": 0.999}))
+        self.assertTrue(BT.viewer_text({"bg": 0.0, "black": 0.924}))
+        self.assertFalse(BT.viewer_text({"bg": 0.982, "black": 0.0}))
+
     def test_screen_checks(self):
         class S:
-            frames, esc_frames, esc_error = [], {}, ""
+            frames, esc_frames, esc_error, esc_tries = [], {}, "", 1
             kinds = BT.Screens.kinds
             last_grub = BT.Screens.last_grub
         s = S()
-        f = lambda t, kind, bg=0.0, tag="": {"t": t, "kind": kind, "bg": bg, "tag": tag, "png": f"{t}.png"}
+        f = lambda t, kind, bg=0.0, tag="", black=None: {"t": t, "kind": kind, "bg": bg, "tag": tag, "png": f"{t}.png",
+                                                         "black": 1.0 - bg if black is None else black}
         s.frames = [f(1, "black"), f(4, "grub", 0.97, "grub"), f(9, "splash", 0.98), f(23, "splash", 0.98),
                     f(26, "black"), f(40, "splash", 0.98)]
         got = dict((n, (ok, d)) for n, ok, d in BT.screen_checks(s, "splash", 30.0, 4.0, False))
@@ -967,8 +1049,13 @@ class SplashHarness(unittest.TestCase):
         self.assertFalse(got["splash-esc"])
         s.esc_frames = {"esc": dict(f(12, "splash", 0.98), sent=10.5)}
         self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
-        s.esc_frames = {"esc": dict(f(12, "text", 0.0), sent=10.5)}
+        s.esc_frames = {"esc": dict(f(12, "text", 0.0, black=0.92), sent=10.5)}
         self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
+        # An empty viewer (PL10, F5) fails even when the second Esc brings the splash back.
+        s.esc_frames = {"esc": dict(f(12, "black", 0.0, black=0.999), sent=10.5),
+                        "esc-back": dict(f(14, "splash", 0.98), sent=13.5)}
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])
+        s.esc_frames = {"esc": dict(f(12, "text", 0.0, black=0.92), sent=10.5)}
         # The second Esc must bring the splash back.
         s.esc_frames["esc-back"] = dict(f(14, "text", 0.0), sent=13.5)
         self.assertFalse(dict((n, ok) for n, ok, _ in BT.screen_checks(s, "splash", 30.0, 4.0, True))["splash-esc"])

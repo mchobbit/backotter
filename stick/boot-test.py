@@ -192,8 +192,10 @@ and listed in LOG's name less its suffix plus ".screens/frames.txt"; every frame
 changes, and every frame taken by name, is kept there as a PNG.  Host checks for "splash":
 grub-theme (a frame of GRUB's theme, one taken when GRUB's countdown shows on the serial line),
 splash-shown (a frame of the splash after GRUB's last and before the console), with --esc
-splash-esc (QMP send-key esc during the splash, after GRUB's last frame: the next frame no longer
-mostly the theme's background; then Esc again, and the next frame the splash) and splash-shutdown (the power-off typed before the verdicts: QEMU gone within 90 s,
+splash-esc (QMP send-key esc during the splash, after GRUB's last frame: the next frame shows
+the boot messages, under half the theme's background and some text on it; then Esc again, and the
+next frame the splash; the pair tried again, while the splash comes back, until the boot
+messages show) and splash-shutdown (the power-off typed before the verdicts: QEMU gone within 90 s,
 and a frame of the shutdown splash meanwhile); for "safe": safe-no-splash.  The guest's
 linux/screen-checks.sh, its lines for the boot (screen_tags: splash-boot, splash-quit,
 console-font; toram-progress with --toram; bios-simpledrm under BIOS; safe-plain, and under BIOS
@@ -412,12 +414,21 @@ TOP_BAND = 0.22
 # A screendump every SCREEN_STEP s while the system comes up, every SHUTDOWN_STEP s while it
 # powers off (plymouth's shutdown splash is up for a few seconds), and QEMU given SHUTDOWN_WAIT_S
 # to end.  --esc: ESC_AFTER_S s into the splash QMP's send-key esc, then a screendump
-# ESC_SETTLE_S s later, then esc again (two-step's second Esc goes back to the splash).
+# ESC_SETTLE_S s later, then esc again (two-step's second Esc goes back to the splash), and a
+# screendump after it.  The viewer shows boot messages only once there are some: early in the
+# initrd (quiet) it is black but for the splash's subtitle (PL10, F5), so a frame after Esc shows
+# them when VIEWER_TEXT_SHARE of it is neither black nor the background; until one does, the pair
+# is tried again ESC_RETRY_S after the splash is back, while ESC_TRY_S has not passed since the
+# first Esc and the splash comes back each time.  pause() waits up to ESC_WAIT_S for a try.
 SCREEN_STEP = 1.0
 SHUTDOWN_STEP = 0.25
 SHUTDOWN_WAIT_S = 90
 ESC_AFTER_S = 2.0
 ESC_SETTLE_S = 1.5
+ESC_RETRY_S = 1.0
+ESC_TRY_S = 20.0
+ESC_WAIT_S = 10.0
+VIEWER_TEXT_SHARE = 0.01
 # The tags of linux/screen-checks.sh's lines: each typed (without its tag) only on such a boot
 # (screen_tags): [splash], [splash-toram] (with --toram), [splash-bios], [safe], [safe-bios].
 SCREEN_TAG = re.compile(r"\[(splash|splash-toram|splash-bios|safe|safe-bios)\] ")
@@ -1440,19 +1451,30 @@ def frame_kind(w: int, h: int, px: bytes) -> dict:
     return out
 
 
+def viewer_text(f: dict) -> bool:
+    """Frame F (frame_kind's) shows text: under half THEME_RGB, and VIEWER_TEXT_SHARE of it neither
+    black nor THEME_RGB (the console viewer with the boot messages, not one that is empty)."""
+    return f["bg"] < 0.5 and 1.0 - f["bg"] - f.get("black", 1.0) >= VIEWER_TEXT_SHARE
+
+
 class Screens:
     """--screen's screendumps (docs/design/plymouth.md, "Tests"): QMP screendump into a PPM in
     TMP every SCREEN_STEP s from a thread, each classified (frame_kind) and listed in OUT/frames.txt
     (seconds since QEMU started at START); a frame whose kind differs from the one before, and every
     frame taken by name (shoot's TAG), is kept as OUT/NNN-SECONDSs-KIND[-TAG].png for the user to
     look at.  ESC: once the splash has been up ESC_AFTER_S s, QMP send-key esc, a frame named "esc"
-    ESC_SETTLE_S s later, then esc again and a frame "esc-back" (self.esc_frames)."""
+    ESC_SETTLE_S s later, then esc again and a frame "esc-back"; tried again until a frame "esc"
+    shows the boot messages (ESC_TRY_S's comment), and the last pair kept (self.esc_frames, with
+    self.esc_tries)."""
 
     def __init__(self, sock: str, tmp: str, out: str, start: float, esc: bool = False) -> None:
         self.sock, self.ppm, self.out, self.start = sock, os.path.join(tmp, "screen.ppm"), out, start
         self.want_esc = esc
         self.esc_frames: dict[str, dict] = {}
         self.esc_error = ""
+        self.esc_tries = 0
+        self.esc_idle = threading.Event()
+        self.esc_idle.set()
         self.frames: list[dict] = []
         self.errors = 0        # failed screendumps once QMP has answered one (not_up: those before)
         self.not_up = 0
@@ -1475,25 +1497,43 @@ class Screens:
         while not self.stopped.is_set():
             if not self.paused.is_set():
                 f = self.shoot()
-                if f and self.want_esc and not self.esc_frames and not self.esc_error and f["kind"] == "splash":
+                if f and self.want_esc and not self.esc_tries and f["kind"] == "splash":
                     first = self.splash_since()
                     if first is not None and f["t"] - first >= ESC_AFTER_S:
                         self._esc()
             self.stopped.wait(self.step)
 
     def _esc(self) -> None:
+        """Esc and Esc again, each with a frame after it, until the first's frame shows the boot
+        messages (viewer_text), or the splash doesn't come back, or ESC_TRY_S is up; the last pair
+        in self.esc_frames once done."""
         key = {"keys": [{"type": "qcode", "data": "esc"}]}
+        self.esc_idle.clear()
+        pair: dict[str, dict] = {}
         try:
-            for name in ("esc", "esc-back"):
-                t = self.now()
-                qmp(self.sock, "send-key", key)
-                time.sleep(ESC_SETTLE_S)
-                f = self.shoot(name)
-                if f is None:
-                    raise RuntimeError("no screendump after it")
-                self.esc_frames[name] = dict(f, sent=t)
+            first = self.now()
+            while not self.stopped.is_set():
+                self.esc_tries += 1
+                pair = {}
+                for name in ("esc", "esc-back"):
+                    t = self.now()
+                    qmp(self.sock, "send-key", key)
+                    if self.stopped.wait(ESC_SETTLE_S):
+                        raise RuntimeError("stopped meanwhile")
+                    f = self.shoot(name)
+                    if f is None:
+                        raise RuntimeError("no screendump after it")
+                    pair[name] = dict(f, sent=t)
+                if (viewer_text(pair["esc"]) or pair["esc-back"]["kind"] != "splash"
+                        or self.now() - first + ESC_RETRY_S >= ESC_TRY_S):
+                    break
+                if self.stopped.wait(ESC_RETRY_S):
+                    break
         except (OSError, RuntimeError, ValueError, EOFError) as e:
-            self.esc_error = f"send-key esc: {e}"
+            self.esc_error = f"send-key esc (try {self.esc_tries}): {e}"
+        finally:
+            self.esc_frames = pair
+            self.esc_idle.set()
 
     def shoot(self, tag: str | None = None) -> dict | None:
         """One screendump, classified and listed (a PNG kept as the class says); None when QEMU
@@ -1525,7 +1565,9 @@ class Screens:
             return f
 
     def pause(self) -> None:
+        """No more screendumps from the thread; an Esc's try under way is given ESC_WAIT_S to end."""
         self.paused.set()
+        self.esc_idle.wait(ESC_WAIT_S)
 
     def resume(self, step: float) -> None:
         self.step = step
@@ -1558,9 +1600,9 @@ def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | 
     """The host's checks of a --screen boot, from its screendumps, up to the console's menu on the
     serial line (MENU_T s after QEMU started; GRUB_T: GRUB's countdown on it, or None).  "splash":
     grub-theme (a frame of GRUB's theme), splash-shown (a frame of the splash after GRUB's last
-    and before the console), with ESC splash-esc (the frame after Esc no longer mostly THEME_RGB,
-    the one after the second Esc the splash again).  "safe": safe-no-splash (no frame of the
-    splash after GRUB's last and before the console)."""
+    and before the console), with ESC splash-esc (the frame after Esc shows the boot messages,
+    viewer_text, the one after the second Esc the splash again).  "safe": safe-no-splash (no frame
+    of the splash after GRUB's last and before the console)."""
     g = screens.kinds("grub", before=menu_t)
     s = screens.kinds("splash", after=screens.last_grub(menu_t), before=menu_t)
     at = f"; the console's menu on the serial line at {menu_t:.1f} s ({len(screens.frames)} screendumps)"
@@ -1581,10 +1623,15 @@ def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | 
         if e is None:
             out.append(("splash-esc", False, screens.esc_error or "no Esc sent: the splash wasn't up long enough"))
         else:
-            out.append(("splash-esc", e["bg"] < 0.5 and b is not None and b["kind"] == "splash",
-                        f"Esc at {e['sent']:.1f} s: then {e['kind']}, background {e['bg']:.0%} ({e['png']})"
+            text = viewer_text(e)
+            lit = 1.0 - e["bg"] - e.get("black", 1.0)
+            out.append(("splash-esc", text and b is not None and b["kind"] == "splash",
+                        f"Esc at {e['sent']:.1f} s (try {screens.esc_tries}): then {e['kind']}, background "
+                        f"{e['bg']:.0%}, {lit:.1%} text ({'the boot messages' if text else 'no boot messages'}"
+                        f", {e['png']})"
                         + (f"; a second Esc: {b['kind']}, background {b['bg']:.0%} ({b['png']})" if b
-                           else "; no frame after a second Esc")))
+                           else "; no frame after a second Esc")
+                        + (f"; {screens.esc_error}" if screens.esc_error else "")))
     return out
 
 

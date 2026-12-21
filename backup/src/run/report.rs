@@ -77,7 +77,8 @@ impl Report {
 }
 
 /// The capture table's last line (Consistency model), e.g. "3 of 4 file
-/// systems captured at one moment; /boot/efi was read live and did not
+/// systems captured at one moment (each its own moment; a btrfs's
+/// subvolumes one after another); /boot/efi was read live and did not
 /// change".
 pub fn capture_line(rows: &[Capture]) -> String {
     let n = rows.len();
@@ -102,7 +103,18 @@ pub fn capture_line(rows: &[Capture]) -> String {
             "file systems"
         }
     };
-    let mut s = format!("{} of {n} {} captured at one moment", still.len(), fs(n));
+    // No moment spans file systems, nor a btrfs's subvolumes (snapshotted
+    // one after another): said whenever one is counted.
+    let mut s = format!(
+        "{} of {n} {} captured at one moment{}",
+        still.len(),
+        fs(n),
+        if still.is_empty() {
+            ""
+        } else {
+            " (each its own moment; a btrfs's subvolumes one after another)"
+        }
+    );
     if !unchanged.is_empty() {
         s = format!(
             "{s}; {} {} read live and did not change",
@@ -214,7 +226,7 @@ mod tests {
         ];
         assert_eq!(
             capture_line(&rows),
-            "3 of 4 file systems captured at one moment; /boot/efi was read live and did not change"
+            "3 of 4 file systems captured at one moment (each its own moment; a btrfs's subvolumes one after another); /boot/efi was read live and did not change"
         );
         let rows = [row("/", How::Live), row("/boot", How::Live)];
         assert_eq!(

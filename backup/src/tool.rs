@@ -72,6 +72,29 @@ pub fn run_stoppable(
     timeout: Duration,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Out, String> {
+    run_with(exe, args, timeout, stop, true)
+}
+
+/// `system`, stopped only by a SIGTERM at TIMEOUT and then waited for,
+/// however long it takes: never `SIGKILL`ed (lvcreate and lvremove, which
+/// may hold a device suspended until they end).
+///
+/// # Errors
+///
+/// It isn't installed, or couldn't be started.
+pub fn system_term_only(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
+    let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
+    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    run_with(&exe, &args, timeout, None, false)
+}
+
+fn run_with(
+    exe: &Path,
+    args: &[String],
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    kill: bool,
+) -> Result<Out, String> {
     let env = vec![
         ("PATH".to_string(), PATH.to_string()),
         ("LC_ALL".to_string(), "C".to_string()),
@@ -88,6 +111,7 @@ pub fn run_stoppable(
             stop,
             halt: None,
             log: None,
+            kill,
         },
         &mut |_| {},
     )

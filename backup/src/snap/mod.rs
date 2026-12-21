@@ -248,8 +248,98 @@ fn lv_of(layout: &Value, e: &Entry) -> Option<(String, String)> {
         })
 }
 
+const IDMAPPED: &str =
+    "its mount is idmapped (owners read through a mapping a snapshot's mount wouldn't have)";
+
+/// The options of the system's mount at FROM and of its superblock.
+fn mount_opts(layout: &Value, from: &str) -> Vec<String> {
+    mount_at(layout, from)
+        .map(|m| {
+            [m.get_str("options"), m.get_str("super_options")]
+                .iter()
+                .flatten()
+                .flat_map(|o| o.split(','))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Why the system's mount of ZFS entry E at FROM reads differently from
+/// its snapshot's: a legacy dataset's mount options (fstab's, which the
+/// snapshot's mount doesn't get; its properties it does), an idmapped
+/// mount.
+fn zfs_differs(layout: &Value, e: &Entry, from: &str) -> Option<String> {
+    if zfs_legacy(layout, &e.source) {
+        view_differs(layout, e, from, false)
+    } else {
+        mount_opts(layout, from)
+            .iter()
+            .any(|o| o == "idmapped")
+            .then(|| IDMAPPED.to_string())
+    }
+}
+
+/// Why a snapshot's own mount (a new superblock, mounted with the run's
+/// options) would read the entry differently from the system's mount at
+/// FROM, or None: an `SELinux` context option (`context=`, `fscontext=`,
+/// `defcontext=`, `rootcontext=`: the labels read are the mount's), with
+/// ALL, `noacl` or `nouser_xattr` (ACLs or xattrs hidden live), an idmapped
+/// mount (owners read through its mapping), or ext4's fscrypt (`encrypt`:
+/// the keys are the live superblock's).  ALL false: the context options
+/// and the mapping only (ZFS: the rest are its dataset's properties, which
+/// a snapshot's mount takes too).
+pub fn view_differs(layout: &Value, e: &Entry, from: &str, all: bool) -> Option<String> {
+    for o in &mount_opts(layout, from) {
+        let o = o.as_str();
+        let (k, _) = o.split_once('=').unwrap_or((o, ""));
+        if matches!(k, "context" | "fscontext" | "defcontext" | "rootcontext") {
+            return Some(format!(
+                "its mount has the SELinux option {o}, which a snapshot's mount wouldn't carry (its labels would read differently)"
+            ));
+        }
+        if o == "idmapped" {
+            return Some(IDMAPPED.into());
+        }
+        if all && matches!(o, "noacl" | "nouser_xattr") {
+            return Some(format!(
+                "its mount has {o}, which a snapshot's mount wouldn't carry (it would show what the live mount hides)"
+            ));
+        }
+    }
+    if all && e.fstype == "ext4" {
+        let dev = e.device.as_deref()?;
+        let encrypted = layout
+            .arr_at(&["storage", "dm_devices"])
+            .iter()
+            .find(|d| d.get_str("name") == Some(dev))
+            .is_some_and(|d| {
+                d.arr_at(&["content", "features"])
+                    .iter()
+                    .any(|f| f.as_str() == Some("encrypt"))
+            });
+        if encrypted {
+            return Some(
+                "its ext4 has fscrypt encryption (`encrypt`): the keys are its live mount's, so a snapshot's mount would show encrypted names"
+                    .into(),
+            );
+        }
+    }
+    None
+}
+
+/// Whether dataset DS is `mountpoint=legacy` in the dump.
+fn zfs_legacy(layout: &Value, ds: &str) -> bool {
+    layout
+        .arr_at(&["storage", "zfs", "tools", "datasets"])
+        .iter()
+        .any(|d| d.get_str("name") == Some(ds) && d.get_str("mountpoint") == Some("legacy"))
+}
+
 /// The tree's entries an LVM snapshot could be made of: on an LV
-/// directly, not btrfs, mounted read-write by the system.
+/// directly, not btrfs, mounted read-write by the system; each with why it
+/// is read live all the same, when its mount reads differently from a
+/// snapshot's (`view_differs`).
 fn lvm_candidates<'a>(layout: &Value, entries: &'a [Entry]) -> Vec<lvm::Candidate<'a>> {
     entries
         .iter()
@@ -262,7 +352,12 @@ fn lvm_candidates<'a>(layout: &Value, entries: &'a [Entry]) -> Vec<lvm::Candidat
                 return None;
             }
             let (vg, lv) = lv_of(layout, e)?;
-            Some(lvm::Candidate { entry: e, vg, lv })
+            Some(lvm::Candidate {
+                entry: e,
+                vg,
+                lv,
+                live: view_differs(layout, e, from, true),
+            })
         })
         .collect()
 }
@@ -335,7 +430,9 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
             }
         }
     }
-    // ZFS: the system's read-write mounts and the datasets nothing mounts.
+    // ZFS: the system's read-write mounts and the datasets nothing mounts;
+    // a mount a snapshot's wouldn't read the same read live, said.
+    let mut zfs_held: BTreeMap<String, String> = BTreeMap::new();
     let zfs_entries: Vec<&Entry> = tree
         .entries
         .iter()
@@ -343,7 +440,19 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
             e.fstype == "zfs"
                 && match &e.origin {
                     Origin::Unmounted(_) => true,
-                    Origin::Live { from } => !ro_super(layout, from),
+                    Origin::Live { from } if !ro_super(layout, from) => {
+                        match zfs_differs(layout, e, from) {
+                            Some(why) => {
+                                sp.said.push(format!(
+                                    "ZFS dataset {} ({}): read live: {why}",
+                                    e.source, e.path
+                                ));
+                                zfs_held.insert(e.path.clone(), why);
+                                false
+                            }
+                            None => true,
+                        }
+                    }
                     _ => false,
                 }
         })
@@ -358,6 +467,12 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
     sp.said.extend(zp.said.iter().cloned());
     sp.groups.extend(zp.groups.iter().cloned().map(Group::Zfs));
     let zfs_read = |e: &Entry| -> Option<Read> {
+        if let Some(why) = zfs_held.get(&e.path) {
+            return Some(Read::Live {
+                kind: Some(Kind::Zfs),
+                why: Some(why.clone()),
+            });
+        }
         Some(match zp.reads.get(&e.path)? {
             zfs::Decision::Snapshot(k) => Read::Snapshot {
                 group: zfs_base + k,
@@ -426,8 +541,11 @@ pub fn plan(layout: &Value, tree: &Plan, facts: &Facts, room: &Room) -> SnapPlan
                 }
             }
         };
+        // A system's read-only mount is listed as a live read is: nothing
+        // stops it being remounted read-write during the run (a boot file
+        // system mounted `ro` that a kernel install remounts).
         let listed = match (&read, &from) {
-            (Read::Live { .. }, Some(f)) => {
+            (Read::Live { .. } | Read::Quiescent, Some(f)) => {
                 if is_boot(layout, &e.path) {
                     Listed::Boot
                 } else if mount_at(layout, f)
@@ -472,29 +590,75 @@ impl SnapPlan {
     }
 
     /// The third dump's scopes: the btrfs, pools and volume groups of a
-    /// kind that snapshots, read live.  Empty: no third dump.
+    /// kind that snapshots, read live, and each btrfs with a nested
+    /// subvolume read live (a swap file).  Empty: no third dump.
     pub fn live_scopes(&self) -> BTreeSet<String> {
-        self.entries
+        let mut out: BTreeSet<String> = self
+            .entries
             .iter()
             .filter(|e| matches!(e.read, Read::Live { kind: Some(_), .. }))
             .filter_map(|e| e.scope.clone())
-            .collect()
+            .collect();
+        for g in &self.groups {
+            if let Group::Btrfs(p) = g {
+                if !p.live().is_empty() {
+                    out.insert(shape::btrfs_scope(&p.uuid));
+                }
+            }
+        }
+        out
     }
 
-    /// The package databases (`listing::PACKAGE_DBS`) on an entry read
-    /// live (the deepest entry each is under).
+    /// Whether an entry is read from the system's own mount (live, or a
+    /// read-only mount of the system's: `quiescent` only while it stays
+    /// so).
+    fn read_from_system(e: &EntryRead) -> bool {
+        match e.read {
+            Read::Live { .. } => true,
+            Read::Quiescent => e.from.is_some(),
+            Read::Snapshot { .. } => false,
+        }
+    }
+
+    /// The package databases (`listing::PACKAGE_DBS`) read from the
+    /// system's mount: the deepest place each is under, an entry or a
+    /// nested subvolume's view, is read live (or from a read-only mount of
+    /// the system's).
     pub fn package_paths(&self) -> Vec<String> {
+        let mut places: Vec<(&str, bool)> = self
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), Self::read_from_system(e)))
+            .collect();
+        for g in &self.groups {
+            if let Group::Btrfs(p) = g {
+                places.extend(
+                    p.binds
+                        .iter()
+                        .filter(|b| !b.entry)
+                        .map(|b| (b.path.as_str(), !b.snapshot)),
+                );
+            }
+        }
         listing::PACKAGE_DBS
             .iter()
             .filter(|p| {
-                self.entries
+                places
                     .iter()
-                    .filter(|e| btrfs::under(p, &e.path))
-                    .max_by_key(|e| crate::tree::components(&e.path).len())
-                    .is_some_and(|e| matches!(e.read, Read::Live { .. }))
+                    .filter(|(at, _)| btrfs::under(p, at))
+                    .max_by_key(|(at, _)| crate::tree::components(at).len())
+                    .is_some_and(|(_, live)| *live)
             })
             .map(|p| (*p).to_string())
             .collect()
+    }
+
+    /// The entries read from a read-only mount of the system's
+    /// (`quiescent` while it stays read-only: steps 6 and 10 check it).
+    pub fn system_ro(&self) -> impl Iterator<Item = &EntryRead> {
+        self.entries
+            .iter()
+            .filter(|e| e.read == Read::Quiescent && e.from.is_some())
     }
 }
 
@@ -538,8 +702,14 @@ pub fn apply(plan: &Plan, taken: &Taken) -> Plan {
 
 /// The capture table: each entry's row, then a row for each nested
 /// subvolume read live.  UNCHANGED: the entries whose listings matched
-/// (None: system.json's table, written before the second listing).
-pub fn capture(sp: &SnapPlan, unchanged: Option<&BTreeSet<String>>) -> Vec<Capture> {
+/// (None: system.json's table, written before the second listing);
+/// REMOUNTED: the system's read-only mounts found read-write at step 6 or
+/// 10 (read live: `live`, or `live-unchanged` when listed and unchanged).
+pub fn capture(
+    sp: &SnapPlan,
+    unchanged: Option<&BTreeSet<String>>,
+    remounted: &BTreeSet<String>,
+) -> Vec<Capture> {
     let mut rows: Vec<Capture> = sp
         .entries
         .iter()
@@ -548,7 +718,21 @@ pub fn capture(sp: &SnapPlan, unchanged: Option<&BTreeSet<String>>) -> Vec<Captu
             fstype: e.fstype.clone(),
             how: match (&e.read, e.listed, unchanged) {
                 (Read::Snapshot { .. }, _, _) => How::Snapshot,
-                (Read::Quiescent, _, _) => How::Quiescent,
+                (Read::Quiescent, _, None) => How::Quiescent,
+                (Read::Quiescent, Listed::Boot | Listed::Small, Some(u)) => {
+                    match (u.contains(&e.path), remounted.contains(&e.path)) {
+                        (true, false) => How::Quiescent,
+                        (true, true) => How::LiveUnchanged,
+                        (false, _) => How::Live,
+                    }
+                }
+                (Read::Quiescent, Listed::No, Some(_)) => {
+                    if remounted.contains(&e.path) {
+                        How::Live
+                    } else {
+                        How::Quiescent
+                    }
+                }
                 (Read::Live { .. }, Listed::Boot, None) => How::LiveUnchanged,
                 (Read::Live { .. }, Listed::Boot | Listed::Small, Some(u))
                     if u.contains(&e.path) =>
@@ -613,6 +797,7 @@ mod tests {
                                 data_free: 0,
                             }),
                             carriers: Some(Vec::new()),
+                            held: None,
                         },
                     )
                 })
@@ -641,10 +826,13 @@ mod tests {
                             used: 95,
                             quota,
                             key_loaded: true,
+                            refreservation: 0,
+                            referenced: 0,
                         },
                     )
                 })
                 .collect(),
+            held: BTreeMap::new(),
         }
     }
 
@@ -664,7 +852,7 @@ mod tests {
         let sp = plan(&l, &t, &facts(&l), &Room::default());
         assert_eq!(sp.groups.len(), 1);
         assert_eq!(
-            table(&capture(&sp, None)),
+            table(&capture(&sp, None, &BTreeSet::new())),
             [
                 "/ btrfs snapshot",
                 "/boot xfs live-unchanged",
@@ -675,19 +863,22 @@ mod tests {
         assert_eq!(listed, ["/boot", "/boot/efi"]);
         let un: BTreeSet<String> = ["/boot".to_string(), "/boot/efi".to_string()].into();
         assert_eq!(
-            table(&capture(&sp, Some(&un)))[1],
+            table(&capture(&sp, Some(&un), &BTreeSet::new()))[1],
             "/boot xfs live-unchanged"
         );
         let none = BTreeSet::new();
-        assert_eq!(table(&capture(&sp, Some(&none)))[1], "/boot xfs live");
+        assert_eq!(
+            table(&capture(&sp, Some(&none), &BTreeSet::new()))[1],
+            "/boot xfs live"
+        );
         // A snapshotted root: no package database to watch, no third dump.
         assert!(sp.package_paths().is_empty());
         assert!(sp.live_scopes().is_empty());
         assert_eq!(sp.top_level_paths(), Vec::<String>::new());
-        let rows = capture(&sp, Some(&un));
+        let rows = capture(&sp, Some(&un), &BTreeSet::new());
         assert_eq!(
             crate::run::report::capture_line(&rows),
-            "1 of 3 file systems captured at one moment; /boot, /boot/efi were read live and did not change"
+            "1 of 3 file systems captured at one moment (each its own moment; a btrfs's subvolumes one after another); /boot, /boot/efi were read live and did not change"
         );
     }
 
@@ -713,7 +904,10 @@ mod tests {
             "{:?}",
             sp.said
         );
-        assert_eq!(table(&capture(&sp, None))[0], "/ btrfs live");
+        assert_eq!(
+            table(&capture(&sp, None, &BTreeSet::new()))[0],
+            "/ btrfs live"
+        );
         assert!(sp.package_paths().contains(&"/var/lib/rpm".to_string()));
         let scopes = sp.live_scopes();
         assert_eq!(scopes.len(), 1);
@@ -728,7 +922,7 @@ mod tests {
         let sp = plan(&l, &tree(&l), &Facts::default(), &Room::default());
         assert!(sp.groups.is_empty() && sp.said.is_empty());
         assert_eq!(
-            table(&capture(&sp, None)),
+            table(&capture(&sp, None, &BTreeSet::new())),
             ["/ ext4 live", "/boot/efi vfat live-unchanged"]
         );
         assert!(
@@ -791,7 +985,7 @@ mod tests {
         );
         assert!(sp.said.is_empty(), "{:?}", sp.said);
         assert_eq!(
-            table(&capture(&sp, None)),
+            table(&capture(&sp, None, &BTreeSet::new())),
             [
                 "/ zfs snapshot",
                 "/boot/efi vfat live-unchanged",
@@ -835,7 +1029,7 @@ mod tests {
         let sp = plan(&l, &t, &f, &Room::default());
         assert!(sp.groups.is_empty());
         assert_eq!(
-            table(&capture(&sp, None)),
+            table(&capture(&sp, None, &BTreeSet::new())),
             [
                 "/ zfs live",
                 "/boot/efi vfat live-unchanged",
@@ -900,7 +1094,10 @@ mod tests {
             sp.said[0],
             "LVM vg0/root (/): read live: its volume group vg0 has 0 free extents, less than the 256 (10% of the LV) its snapshot needs"
         );
-        assert_eq!(table(&capture(&sp, None))[0], "/ ext4 live");
+        assert_eq!(
+            table(&capture(&sp, None, &BTreeSet::new()))[0],
+            "/ ext4 live"
+        );
         assert_eq!(sp.live_scopes().into_iter().collect::<Vec<_>>(), ["vg:vg0"]);
         assert!(!sp.package_paths().is_empty());
         // Room for root's 256 extents, not then for home's 77.
@@ -923,7 +1120,7 @@ mod tests {
         };
         assert_eq!(g.snaps[0].how, lvm::How::Classic { extents: 256 });
         assert_eq!(g.snaps[1].how, lvm::How::Classic { extents: 77 });
-        let tb = table(&capture(&sp, None));
+        let tb = table(&capture(&sp, None, &BTreeSet::new()));
         assert!(
             tb.contains(&"/ ext4 snapshot".to_string())
                 && tb.contains(&"/home xfs snapshot".to_string()),
@@ -938,6 +1135,174 @@ mod tests {
         let sp = plan(&l, &t, &f, &Room::default());
         assert_eq!(sp.groups.len(), 1);
         assert!(sp.said[0].contains("until `bko-backup setup` is run again"));
+    }
+
+    /// A boot file system the system mounts read-only is still listed:
+    /// `quiescent` while it stays read-only and unchanged, `live-unchanged`
+    /// remounted read-write but unchanged, `live` changed.
+    #[test]
+    fn read_only_boot_listed() {
+        let l = json(&corpus("fedora44-arm64").compact().replace(
+            r#""super_options":"rw,seclabel,inode64,logbufs=8,logbsize=32k,noquota""#,
+            r#""super_options":"ro,seclabel,inode64,logbufs=8,logbsize=32k,noquota""#,
+        ))
+        .unwrap();
+        let t = tree(&l);
+        let sp = plan(&l, &t, &facts(&l), &Room::default());
+        let none = BTreeSet::new();
+        assert_eq!(table(&capture(&sp, None, &none))[1], "/boot xfs quiescent");
+        let listed: Vec<&str> = sp.listed().map(|e| e.path.as_str()).collect();
+        assert_eq!(listed, ["/boot", "/boot/efi"]);
+        let ro: Vec<&str> = sp.system_ro().map(|e| e.path.as_str()).collect();
+        assert_eq!(ro, ["/boot"]);
+        let un: BTreeSet<String> = ["/boot".to_string(), "/boot/efi".to_string()].into();
+        assert_eq!(
+            table(&capture(&sp, Some(&un), &none))[1],
+            "/boot xfs quiescent"
+        );
+        let re: BTreeSet<String> = ["/boot".to_string()].into();
+        assert_eq!(
+            table(&capture(&sp, Some(&un), &re))[1],
+            "/boot xfs live-unchanged"
+        );
+        assert_eq!(
+            table(&capture(&sp, Some(&none), &none))[1],
+            "/boot xfs live"
+        );
+        // A large read-only one (not listed): live once remounted.
+        let l = json(&corpus("debian13-4kn").compact().replacen(
+            r#""super_options":"rw"#,
+            r#""super_options":"ro"#,
+            1,
+        ))
+        .unwrap();
+        let sp = plan(&l, &tree(&l), &Facts::default(), &Room::default());
+        assert_eq!(sp.entries[0].read, Read::Quiescent, "{:?}", sp.entries[0]);
+        assert_eq!(sp.entries[0].listed, Listed::No);
+        let re: BTreeSet<String> = ["/".to_string()].into();
+        assert_eq!(
+            table(&capture(&sp, Some(&none), &none))[0],
+            "/ ext4 quiescent"
+        );
+        assert_eq!(table(&capture(&sp, Some(&none), &re))[0], "/ ext4 live");
+        // Its package databases are watched (read from the system's mount).
+        assert!(
+            sp.package_paths()
+                .contains(&"/var/lib/dpkg/status".to_string())
+        );
+    }
+
+    /// A nested subvolume read live (a swap file) under a snapshotted
+    /// root: a third dump of its btrfs, and the package databases in it
+    /// watched.
+    #[test]
+    fn nested_live_watched() {
+        let l = json(
+            r#"{"storage": {
+                "disks": [{"name": "vda", "partitions": [{"name": "vda2", "path": "/dev/vda2", "content": {"type": "btrfs", "uuid": "ab000000-0000-4000-8000-000000000003", "usage": "filesystem"}, "mounted_at": ["/"]}]}],
+                "btrfs": [{"uuid": "ab000000-0000-4000-8000-000000000003", "devices": ["vda2"],
+                    "subvolumes": [{"id": 256, "path": "<FS_TREE>/@"}, {"id": 257, "path": "<FS_TREE>/@/var"}]}],
+                "mounts": [{"target": "/", "device": "vda2", "root": "/@", "super_options": "rw,subvolid=256,subvol=/@", "size_bytes": 100000000000}]}}"#,
+        )
+        .unwrap();
+        let t = Plan {
+            entries: vec![Entry {
+                path: "/".into(),
+                fstype: "btrfs".into(),
+                source: "/dev/vda2".into(),
+                device: Some("vda2".into()),
+                subvol: Some("/@".into()),
+                origin: Origin::Live { from: "/".into() },
+            }],
+            said: Vec::new(),
+        };
+        let mut f = Facts::default();
+        f.btrfs.insert(
+            "ab000000-0000-4000-8000-000000000003".into(),
+            btrfs::Facts {
+                usage: Some(btrfs::Usage {
+                    size: 100,
+                    unallocated: 90,
+                    data_free: 0,
+                }),
+                carriers: Some(Vec::new()),
+                held: None,
+            },
+        );
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert_eq!(sp.groups.len(), 1, "{:?}", sp.said);
+        assert!(sp.live_scopes().is_empty() && sp.package_paths().is_empty());
+        f.swap_files = vec!["/var/swap/swapfile".into()];
+        let sp = plan(&l, &t, &f, &Room::default());
+        assert_eq!(sp.groups.len(), 1, "{:?}", sp.said);
+        assert_eq!(
+            table(&capture(&sp, None, &BTreeSet::new())),
+            ["/ btrfs snapshot", "/var btrfs live"]
+        );
+        assert_eq!(
+            sp.live_scopes().into_iter().collect::<Vec<_>>(),
+            [shape::btrfs_scope("ab000000-0000-4000-8000-000000000003")]
+        );
+        let pk = sp.package_paths();
+        assert!(pk.contains(&"/var/lib/dpkg/status".to_string()), "{pk:?}");
+        assert!(!pk.contains(&"/usr/lib/sysimage/rpm".to_string()), "{pk:?}");
+    }
+
+    /// A mount a snapshot's would read differently: an LVM entry read
+    /// live, said (an `SELinux` context, `noacl`, an idmapped mount, ext4's
+    /// fscrypt); a legacy ZFS dataset only for its context and mapping.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "each option in turn")]
+    fn mounts_a_snapshot_reads_differently() {
+        let base = corpus("gentoo").compact();
+        let lvs = "  vg0|root|10737418240|linear||-wi-ao----|||4194304|400\n\
+                   \x20 vg0|home|3221225472|linear||-wi-ao----|||4194304|400\n";
+        let mut f = Facts::default();
+        (f.lvm.vgs, f.lvm.lvs) = lvm::parse_lvs(lvs);
+        let sp = |text: &str| {
+            let l = json(text).unwrap();
+            plan(&l, &tree(&l), &f, &Room::default())
+        };
+        assert_eq!(sp(&base).groups.len(), 1);
+        for (opts, why) in [
+            (
+                "rw,noatime,context=system_u:object_r:container_file_t:s0",
+                "the SELinux option context=system_u:object_r:container_file_t:s0",
+            ),
+            ("rw,noatime,idmapped", "is idmapped"),
+            ("rw,noatime,noacl", "has noacl"),
+        ] {
+            let p = sp(&base.replacen(
+                r#""options":"rw,noatime""#,
+                &format!(r#""options":"{opts}""#),
+                1,
+            ));
+            assert!(
+                p.said
+                    .iter()
+                    .any(|s| s.starts_with("LVM vg0/root (/): read live: its mount")
+                        && s.contains(why)),
+                "{opts}: {:?}",
+                p.said
+            );
+            assert_eq!(p.groups.len(), 1, "/home still snapshotted");
+        }
+        let p = sp(&base.replacen(r#""has_journal","#, r#""has_journal","encrypt","#, 1));
+        assert!(
+            p.said.iter().any(|s| s.contains("fscrypt encryption")),
+            "{:?}",
+            p.said
+        );
+        // ZFS: a legacy dataset's context option, not a property-driven
+        // dataset's noacl.
+        let l = corpus("void-zbm-enc");
+        let t = tree(&l);
+        let root = t.entries[0].clone();
+        let Origin::Live { from } = &root.origin else {
+            panic!("{root:?}")
+        };
+        assert_eq!(zfs_differs(&l, &root, from), None);
+        assert_eq!(view_differs(&l, &root, from, false), None);
     }
 
     #[test]

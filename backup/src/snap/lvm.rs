@@ -105,6 +105,9 @@ pub struct LvFacts {
     pub data: Option<u32>,
     /// `metadata_percent`, a thin pool's, in hundredths.
     pub meta: Option<u32>,
+    /// `lv_profile`: the configuration profile on it (a thin pool's may
+    /// turn its autoextend on); empty: none.
+    pub profile: String,
 }
 
 impl LvFacts {
@@ -132,6 +135,10 @@ pub struct Facts {
     /// with that run's stamp: read live until setup is run again (state's
     /// `lvm-live`).
     pub held: BTreeMap<String, String>,
+    /// `activation/thin_pool_autoextend_threshold` (`lvmconfig --typeconfig
+    /// full`): under 100, a thin pool grows into its VG's free extents;
+    /// None: it couldn't be read.
+    pub thin_autoextend: Option<u64>,
 }
 
 /// `VG/LV`.
@@ -140,7 +147,7 @@ pub fn key(vg: &str, lv: &str) -> String {
 }
 
 /// `lvs`' fields for `parse_lvs`, in its order.
-pub const LVS_FIELDS: &str = "vg_name,lv_name,lv_size,segtype,pool_lv,lv_attr,data_percent,metadata_percent,vg_extent_size,vg_free_count";
+pub const LVS_FIELDS: &str = "vg_name,lv_name,lv_size,segtype,pool_lv,lv_attr,data_percent,metadata_percent,vg_extent_size,vg_free_count,lv_profile";
 
 /// `lvs`' arguments before the VG names: one line an LV, sizes in bytes.
 pub const LVS_ARGS: &[&str] = &[
@@ -180,7 +187,12 @@ pub fn parse_lvs(out: &str) -> (BTreeMap<String, VgFacts>, BTreeMap<String, LvFa
     let mut lvs = BTreeMap::new();
     for l in out.lines() {
         let f: Vec<&str> = l.trim().split('|').map(str::trim).collect();
-        let [vg, lv, size, segtype, pool, attr, data, meta, extent, free] = f.as_slice() else {
+        // `lv_profile` last (an older line without it: none).
+        let (f, profile) = match f.as_slice() {
+            [rest @ .., p] if rest.len() == 10 => (rest, *p),
+            all => (all, ""),
+        };
+        let [vg, lv, size, segtype, pool, attr, data, meta, extent, free] = f else {
             continue;
         };
         if vg.is_empty() || lv.is_empty() {
@@ -203,10 +215,44 @@ pub fn parse_lvs(out: &str) -> (BTreeMap<String, VgFacts>, BTreeMap<String, LvFa
                 attr: (*attr).to_string(),
                 data: pct(data),
                 meta: pct(meta),
+                profile: profile.to_string(),
             },
         );
     }
     (vgs, lvs)
+}
+
+/// `lvmconfig --typeconfig full activation/thin_pool_autoextend_threshold`'s
+/// OUT (`thin_pool_autoextend_threshold=100`): the threshold.
+pub fn parse_autoextend(out: &str) -> Option<u64> {
+    out.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == "thin_pool_autoextend_threshold")
+            .then(|| v.trim().parse().ok())
+            .flatten()
+    })
+}
+
+/// Why VG's thin pool may grow into the free extents a classic snapshot
+/// would take (autoextend: lvm.conf's threshold under 100, unknown, or a
+/// profile on the pool), or None: it has none that may.
+fn autoextend_blocks(vg: &str, facts: &Facts) -> Option<String> {
+    let prefix = format!("{vg}/");
+    let (at, p) = facts
+        .lvs
+        .iter()
+        .filter(|(k, l)| k.starts_with(&prefix) && l.segtype == "thin-pool")
+        .find(|(_, l)| !l.profile.is_empty() || facts.thin_autoextend.is_none_or(|t| t < 100))?;
+    let how = if !p.profile.is_empty() {
+        format!("its profile {} may turn its autoextend on", p.profile)
+    } else if let Some(t) = facts.thin_autoextend {
+        format!("it autoextends at {t}% (lvm.conf)")
+    } else {
+        "whether it autoextends couldn't be read (lvmconfig)".to_string()
+    };
+    Some(format!(
+        "its volume group {vg} has the thin pool {at}, which grows into the free extents a snapshot would take ({how})"
+    ))
 }
 
 /// A classic snapshot's extents for an LV of SIZE bytes in extents of
@@ -226,6 +272,9 @@ pub struct Candidate<'a> {
     pub entry: &'a Entry,
     pub vg: String,
     pub lv: String,
+    /// Why it is read live all the same (its mount reads differently from
+    /// a snapshot's: `snap::view_differs`).
+    pub live: Option<String>,
 }
 
 /// How one entry is read.
@@ -289,11 +338,14 @@ pub fn plan(cands: &[Candidate<'_>], facts: &Facts, thin_start_pct: u64) -> Plan
         };
         let k = out.groups.len();
         let mut free = facts.vgs.get(&vg).map(|v| v.free);
+        let grows = autoextend_blocks(&vg, facts);
         for c in cands.iter().filter(|c| c.vg == vg) {
             let e = c.entry;
             let at = key(&c.vg, &c.lv);
             let how: Result<How, String> = if let Some(p) = seen.get(&at) {
                 Err(format!("its LV is in the tree at {p} too"))
+            } else if let Some(w) = &c.live {
+                Err(w.clone())
             } else if let Some(run) = facts.held.get(&at) {
                 Err(format!(
                     "a run ({run}) stopped its backup at its thin pool's ceiling: read live until `bko-backup setup` is run again"
@@ -327,8 +379,9 @@ pub fn plan(cands: &[Candidate<'_>], facts: &Facts, thin_start_pct: u64) -> Plan
                         if matches!(l.segtype.as_str(), "linear" | "striped" | "mirror")
                             || l.segtype.starts_with("raid") =>
                     {
-                        match (facts.vgs.get(&vg), free) {
-                            (Some(v), Some(f)) => {
+                        match (facts.vgs.get(&vg), free, &grows) {
+                            (_, _, Some(w)) => Err(w.clone()),
+                            (Some(v), Some(f), None) => {
                                 let need = cow_extents(l.size, v.extent, COW_PCT);
                                 if f >= need {
                                     free = Some(f - need);
@@ -456,6 +509,7 @@ mod tests {
             vgs,
             lvs,
             held: BTreeMap::new(),
+            thin_autoextend: Some(100),
         }
     }
 
@@ -476,6 +530,10 @@ mod tests {
         assert_eq!(f.lvs["vg/root"].data, None);
         assert!(f.lvs["vg/old"].is_snapshot());
         assert_eq!(f.lvs.len(), 9);
+        assert_eq!(f.lvs["vg/pool"].profile, "");
+        let (_, l) =
+            parse_lvs("  vg|pool|1|thin-pool||twi-aotz--|1.00|1.00|4194304|3|docker-thinpool\n");
+        assert_eq!(l["vg/pool"].profile, "docker-thinpool");
         assert_eq!(pct("100.00"), Some(10_000));
         assert_eq!(pct("8.3"), Some(830));
         assert_eq!(pct("7"), Some(700));
@@ -508,6 +566,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "each rule in turn")]
     fn planned() {
         let es = [
             entry("/", "ext4"),
@@ -524,6 +583,7 @@ mod tests {
             entry: &es[i],
             vg: vg.into(),
             lv: lv.into(),
+            live: None,
         };
         let cands = [
             lv(0, "vg", "root"),
@@ -590,6 +650,47 @@ mod tests {
         let p = plan(&cands[..1], &f3, 70);
         assert!(p.groups.is_empty());
         assert!(p.said[0].ends_with("the room of its volume group vg couldn't be read"));
+        // The thin pool in vg may autoextend into its free extents: its
+        // classic LVs read live, its thin one still snapshotted.
+        let mut f5 = facts();
+        f5.thin_autoextend = Some(80);
+        let p = plan(&cands[..4], &f5, 70);
+        assert_eq!(p.groups[0].paths(), ["/srv"], "{:?}", p.said);
+        assert!(p.said.iter().any(|s| s == "LVM vg/root (/): read live: its volume group vg has the thin pool vg/pool, which grows into the free extents a snapshot would take (it autoextends at 80% (lvm.conf))"), "{:?}", p.said);
+        f5.thin_autoextend = None;
+        let p = plan(&cands[..1], &f5, 70);
+        assert!(
+            p.said[0].ends_with("(whether it autoextends couldn't be read (lvmconfig))"),
+            "{:?}",
+            p.said
+        );
+        f5.thin_autoextend = Some(100);
+        f5.lvs.get_mut("vg/pool").unwrap().profile = "docker-thinpool".into();
+        let p = plan(&cands[..1], &f5, 70);
+        assert!(
+            p.said[0].ends_with("(its profile docker-thinpool may turn its autoextend on)"),
+            "{:?}",
+            p.said
+        );
+        assert_eq!(
+            parse_autoextend("thin_pool_autoextend_threshold=70\n"),
+            Some(70)
+        );
+        assert_eq!(
+            parse_autoextend("  thin_pool_autoextend_threshold = 100\n"),
+            Some(100)
+        );
+        assert_eq!(parse_autoextend("thin_pool_autoextend_threshold=x\n"), None);
+        assert_eq!(parse_autoextend(""), None);
+        // A mount a snapshot's wouldn't read the same: live, said.
+        let mut c = lv(0, "vg", "root");
+        c.live = Some("its mount is idmapped".into());
+        let p = plan(&[c], &facts(), 70);
+        assert!(p.groups.is_empty());
+        assert_eq!(
+            p.said[0],
+            "LVM vg/root (/): read live: its mount is idmapped"
+        );
         // The first free count said without "left".
         let mut f4 = facts();
         f4.vgs.get_mut("vg").unwrap().free = 3;

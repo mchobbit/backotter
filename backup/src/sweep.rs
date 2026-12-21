@@ -28,6 +28,14 @@
 //! `<stamp>` is a run's (`store::log_stamp`, `YYYYMMDD-HHMMSS`, maybe
 //! `-N`); a name that isn't exactly so is never touched, so nothing the
 //! user made is.
+//!
+//! What another user can cause doesn't fail the run (it would turn the
+//! machine's backups off): a busy ZFS leftover (a process in its
+//! `.zfs/snapshot` automount) is left and its pool read live; a btrfs
+//! whose top level's root is open to other users, or whose
+//! `.bko-backup-snap` isn't a run's, is read live (`Swept::left`,
+//! `btrfs_live`, `zfs_live`).  The throwaways go before the LVs they may
+//! hold open.
 
 use crate::store::is_log_name;
 
@@ -175,11 +183,22 @@ pub fn stale_loops(out: &str, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
     pub removed: Vec<String>,
+    /// What couldn't be removed and fails the run.
     pub failed: Vec<String>,
+    /// What is left, said, that doesn't fail the run: the file system or
+    /// pool it is on is read live instead (`btrfs_live`, `zfs_live`).
+    pub left: Vec<String>,
+    /// btrfs file systems (UUID, lower case) the run reads live, why: the
+    /// top level open to other users, or a `.bko-backup-snap` there that
+    /// isn't a run's (an ordinary user can't turn the backups off).
+    pub btrfs_live: std::collections::BTreeMap<String, String>,
+    /// ZFS pools the run reads live, why: a leftover snapshot that is busy
+    /// (a user's process in its `.zfs/snapshot` automount).
+    pub zfs_live: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::sweep;
+pub use linux::{holt_snapshots, sweep};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -213,9 +232,11 @@ mod linux {
     pub fn sweep() -> Swept {
         let mut s = Swept::default();
         zfs(&mut s);
+        // A killed bko-holt's throwaway holds the LV snapshot it replayed
+        // open: removed before the LVs.
+        holt_snapshots(&mut s);
         lvm(&mut s);
         btrfs(&mut s);
-        holt_snapshots(&mut s);
         s
     }
 
@@ -237,6 +258,20 @@ mod linux {
         for snap in zfs_leftovers(&out.stdout) {
             match tool::system("zfs", &["destroy", &snap], T) {
                 Ok(o) if o.ok() => s.removed.push(format!("ZFS snapshot {snap}")),
+                // Busy: something holds it (a user's process in its
+                // `.zfs/snapshot` automount, which the run can't unmount):
+                // its pool is read live until it is gone.
+                Ok(o) if o.stderr.contains("busy") => {
+                    let pool = crate::tree::sources::pool_of(&snap).to_string();
+                    s.left.push(format!(
+                        "ZFS snapshot {snap} is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the pool {pool} is read live until it is gone"
+                    ));
+                    s.zfs_live.entry(pool).or_insert_with(|| {
+                        format!(
+                            "a run's leftover snapshot {snap} is busy and couldn't be destroyed"
+                        )
+                    });
+                }
                 Ok(o) => s.failed.push(o.why(&format!("zfs destroy {snap}"))),
                 Err(e) => s.failed.push(e),
             }
@@ -253,7 +288,8 @@ mod linux {
             Err(e) => return s.failed.push(e),
         };
         for lv in lv_leftovers(&out.stdout) {
-            match tool::system("lvremove", &["-y", &lv], T) {
+            // Never SIGKILLed (lvremove may hold a device suspended).
+            match tool::system_term_only("lvremove", &["-y", &lv], T) {
                 Ok(o) if o.ok() => s.removed.push(format!("LVM snapshot {lv}")),
                 Ok(o) => s.failed.push(o.why(&format!("lvremove -y {lv}"))),
                 Err(e) => s.failed.push(e),
@@ -376,6 +412,10 @@ mod linux {
     /// (TOP mounted read-only, made writable only when there is one, and
     /// the folders are root's alone), then the folders, when nothing else
     /// is in them.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the top level, its folder, each run's, each snapshot"
+    )]
     fn top_level(top: &str, source: &str, s: &mut Swept) {
         let top_dir = match std::fs::OpenOptions::new()
             .read(true)
@@ -385,19 +425,53 @@ mod linux {
             Ok(f) => f,
             Err(e) => return s.failed.push(format!("{source}: its top level: {e}")),
         };
+        // What another user can do there turns that file system's
+        // snapshots off (read live, said), never the run.
+        let uuid = sys::fs_uuid(top_dir.as_raw_fd())
+            .ok()
+            .map(|u| u.to_ascii_lowercase());
+        let hold = |s: &mut Swept, why: String| {
+            s.left
+                .push(format!("{source}: {why}: left alone; read live"));
+            match &uuid {
+                Some(u) => {
+                    s.btrfs_live.entry(u.clone()).or_insert(why);
+                }
+                None => s
+                    .failed
+                    .push(format!("{source}: its UUID couldn't be read")),
+            }
+        };
+        if !roots_alone(&top_dir) {
+            let why = top_dir.metadata().map_or_else(
+                |e| format!("its top level can't be read ({e})"),
+                |m| {
+                    format!(
+                        "its top level's root directory is open to other users (owner {}, mode {:o}): the run's /{BTRFS_DIR} there could be changed by them",
+                        m.uid(),
+                        m.mode() & 0o7777
+                    )
+                },
+            );
+            hold(s, why);
+        }
         let snaps = match open_in(&top_dir, BTRFS_DIR) {
             Ok(Some(f)) => f,
             Ok(None) => return,
             Err(e) => {
-                return s.failed.push(format!(
-                    "{source}: /{BTRFS_DIR} isn't a directory ({e}): left alone"
-                ));
+                return hold(
+                    s,
+                    format!("its /{BTRFS_DIR} isn't a directory ({e}), so not a run's"),
+                );
             }
         };
         if !roots_alone(&snaps) {
-            return s.failed.push(format!(
-                "{source}: /{BTRFS_DIR} isn't root's alone (owned by root, not writable by group or others): left alone"
-            ));
+            return hold(
+                s,
+                format!(
+                    "its /{BTRFS_DIR} isn't root's alone (owned by root, not writable by group or others), so not a run's"
+                ),
+            );
         }
         if let Err(e) = sys::mount(
             None,
@@ -415,7 +489,7 @@ mod linux {
             let run = match open_in(&snaps, &name) {
                 Ok(Some(f)) if is_log_name(&name) && roots_alone(&f) => f,
                 _ => {
-                    s.failed.push(format!(
+                    s.left.push(format!(
                         "{source}: /{BTRFS_DIR}/{name} isn't a run's (a folder of root's alone): left alone"
                     ));
                     continue;
@@ -455,8 +529,9 @@ mod linux {
     }
 
     /// A killed `bko-holt ro-mount`'s device-mapper snapshots, loop devices
-    /// and files.
-    fn holt_snapshots(s: &mut Swept) {
+    /// and files (the sweep's, and a run's release before it removes its
+    /// LVs: such a throwaway holds the LV snapshot it replayed open).
+    pub fn holt_snapshots(s: &mut Swept) {
         if tool::which("dmsetup").is_some() {
             match tool::system("dmsetup", DM_INFO_ARGS, T) {
                 Ok(o) if o.ok() => {

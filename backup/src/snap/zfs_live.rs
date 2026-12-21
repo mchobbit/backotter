@@ -98,7 +98,7 @@ pub fn facts(datasets: &[String]) -> super::zfs::Facts {
         "-Hp",
         "-o",
         "name,property,value",
-        "used,quota,keystatus",
+        super::zfs::GET_PROPS,
     ];
     args.extend(datasets.iter().map(String::as_str));
     if let Ok(o) = tool::system("zfs", &args, T) {
@@ -111,8 +111,12 @@ pub fn facts(datasets: &[String]) -> super::zfs::Facts {
 #[derive(Debug)]
 struct MadePool {
     pool: String,
+    /// The snapshot's name (`bko-backup-<stamp>`).
+    snap: String,
     /// The snapshots this run made (`DS@SNAP`).
     made: Vec<String>,
+    /// Its views made.
+    viewed: bool,
 }
 
 /// What a run made, until it is released.
@@ -128,9 +132,9 @@ impl Made {
         self.pools.is_empty() && self.views.is_empty()
     }
 
-    /// Pool P's snapshot made for the run STAMP, and its views put in
-    /// TAKEN; each step said.  What it made stays held here for
-    /// `release`, whatever it returns.
+    /// Pool P's snapshot made for the run STAMP (`snap`), and its views
+    /// put in TAKEN (`views`); each step said.  What it made stays held
+    /// here for `release`, whatever it returns.
     ///
     /// # Errors
     ///
@@ -140,6 +144,21 @@ impl Made {
         p: &PoolPlan,
         stamp: &str,
         taken: &mut Taken,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        self.snap(p, stamp, say)?;
+        self.views(p, taken)
+    }
+
+    /// Steps 1 and 2 for pool P (the run STAMP's): its one snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Why a step failed.
+    pub fn snap(
+        &mut self,
+        p: &PoolPlan,
+        stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let shown = format!("ZFS pool {}", p.pool);
@@ -166,15 +185,22 @@ impl Made {
         }
         self.pools.push(MadePool {
             pool: p.pool.clone(),
+            snap: snap.clone(),
             made: Vec::new(),
+            viewed: false,
         });
         let i = self.pools.len() - 1;
         // 2. One snapshot, atomic across the datasets.
         let mut args = vec!["snapshot"];
         args.extend(names.iter().map(String::as_str));
         let ran = tool::system("zfs", &args, T);
-        // Whatever it said (a timeout), what is there now is this run's.
-        self.pools[i].made = existing(&datasets, &names).unwrap_or_else(|_| names.clone());
+        // A clean failure made nothing (one ioctl for them all): what has
+        // the run's name now is someone else's.  Else (a timeout, it
+        // couldn't be waited for) what is there now is this run's.
+        self.pools[i].made = match &ran {
+            Ok(o) if !o.ok() && matches!(o.end, crate::rustic::exec::End::Exit(_)) => Vec::new(),
+            _ => existing(&datasets, &names).unwrap_or_else(|_| names.clone()),
+        };
         match ran {
             Ok(o) if o.ok() => {}
             Ok(o) => return Err(fail(o.why(&tool::shown("zfs", &args)))),
@@ -193,6 +219,27 @@ impl Made {
             if names.len() == 1 { "" } else { "s" },
             super::zfs::shown(&p.paths())
         ));
+        Ok(())
+    }
+
+    /// Step 3 for pool P, once `snap` made its snapshot: the views, put in
+    /// TAKEN.
+    ///
+    /// # Errors
+    ///
+    /// Why a step failed.
+    pub fn views(&mut self, p: &PoolPlan, taken: &mut Taken) -> Result<(), String> {
+        let shown = format!("ZFS pool {}", p.pool);
+        let fail = |e: String| format!("{shown}: {e}");
+        let Some(i) = self
+            .pools
+            .iter()
+            .position(|m| m.pool == p.pool && !m.viewed)
+        else {
+            return Err(fail("its snapshot wasn't made".into()));
+        };
+        self.pools[i].viewed = true;
+        let snap = self.pools[i].snap.clone();
         // 3. The views: one per entry.
         for d in &p.datasets {
             let name = format!("{}@{snap}", d.dataset);
@@ -266,6 +313,17 @@ impl Made {
                         Ok(o) if o.stderr.contains("busy") && tries < 10 => {
                             tries += 1;
                             std::thread::sleep(Duration::from_millis(500));
+                        }
+                        // Something holds it (a process in its
+                        // `.zfs/snapshot` automount, outside the run's
+                        // namespace): the next run's sweep tries again and
+                        // reads the pool live until it is gone.
+                        Ok(o) if o.stderr.contains("busy") => {
+                            out.push(format!(
+                                "ZFS pool {}: {name} is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the next run sweeps it, and reads the pool live until it is gone",
+                                p.pool
+                            ));
+                            break;
                         }
                         Ok(o) if o.stderr.contains("could not find") => break,
                         Ok(o) => {

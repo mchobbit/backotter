@@ -88,6 +88,18 @@ pub struct DsFacts {
     pub quota: u64,
     /// `keystatus` isn't `unavailable` (unencrypted: `-`).
     pub key_loaded: bool,
+    /// `refreservation` (0: none) and `referenced`: a snapshot of a
+    /// dataset with a refreservation takes up to its referenced bytes (the
+    /// lesser) out of the pool's free space, to keep the reservation.
+    pub refreservation: u64,
+    pub referenced: u64,
+}
+
+impl DsFacts {
+    /// What its snapshot takes out of the pool's free space at once.
+    pub fn reserve(&self) -> u64 {
+        self.refreservation.min(self.referenced)
+    }
 }
 
 /// The ZFS facts a plan needs: each pool's room, each dataset's of the
@@ -96,6 +108,8 @@ pub struct DsFacts {
 pub struct Facts {
     pub pools: BTreeMap<String, PoolRoom>,
     pub datasets: BTreeMap<String, DsFacts>,
+    /// Pools read live, why (the sweep left a busy snapshot there).
+    pub held: BTreeMap<String, String>,
 }
 
 /// How one entry is read.
@@ -186,8 +200,9 @@ pub fn parse_pools(out: &str) -> BTreeMap<String, PoolRoom> {
         .collect()
 }
 
-/// `zfs get -Hp -o name,property,value used,quota,keystatus`'s OUT: the
-/// datasets it gave every property of.
+/// `zfs get -Hp -o name,property,value GET_PROPS`'s OUT: the datasets it
+/// gave every property of (`refreservation` and `referenced`: 0 when not
+/// given).
 pub fn parse_get(out: &str) -> BTreeMap<String, DsFacts> {
     let mut props: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for l in out.lines() {
@@ -215,11 +230,16 @@ pub fn parse_get(out: &str) -> BTreeMap<String, DsFacts> {
                     used: num("used")?,
                     quota: num("quota")?,
                     key_loaded: key != "unavailable",
+                    refreservation: num("refreservation").unwrap_or(0),
+                    referenced: num("referenced").unwrap_or(0),
                 },
             ))
         })
         .collect()
 }
+
+/// The properties `parse_get` reads.
+pub const GET_PROPS: &str = "used,quota,keystatus,refreservation,referenced";
 
 /// Whether R leaves at least PCT percent of the pool free.
 pub fn pool_room_ok(r: &PoolRoom, pct: u64) -> bool {
@@ -278,6 +298,7 @@ pub fn plan(entries: &[&Entry], facts: &Facts, free_pct: u64, quota_pct: u64) ->
         let es = &by_pool[&pool];
         let shown_paths = shown(&es.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
         let pool_why = match facts.pools.get(&pool) {
+            _ if facts.held.contains_key(&pool) => facts.held.get(&pool).cloned(),
             _ if es.len() > DATASETS_MAX => Some(format!(
                 "more than {DATASETS_MAX} of its datasets are in the tree ({})",
                 es.len()
@@ -298,10 +319,30 @@ pub fn plan(entries: &[&Entry], facts: &Facts, free_pct: u64, quota_pct: u64) ->
             datasets: Vec::new(),
         };
         let k = out.groups.len();
+        // The pool's free space less what the refreservations of the
+        // datasets snapshotted so far take.
+        let mut free = facts.pools.get(&pool).map_or(0, |r| r.free);
+        let size = facts.pools.get(&pool).map_or(0, |r| r.size);
+        let mut reserved: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for e in es {
             let unmounted = matches!(e.origin, Origin::Unmounted(_));
             let why = pool_why.clone().or_else(|| {
-                let w = blocked(&e.source, facts, quota_pct);
+                let w = blocked(&e.source, facts, quota_pct).or_else(|| {
+                    let r = facts.datasets.get(&e.source).map_or(0, DsFacts::reserve);
+                    if r == 0 || reserved.contains(e.source.as_str()) {
+                        return None;
+                    }
+                    let left = free.saturating_sub(r);
+                    if pool_room_ok(&PoolRoom { size, free: left }, free_pct) {
+                        free = left;
+                        reserved.insert(&e.source);
+                        None
+                    } else {
+                        Some(format!(
+                            "its refreservation would take {r} bytes of the pool's free space at its snapshot, leaving {left} of {size} bytes (less than {free_pct}%)"
+                        ))
+                    }
+                });
                 if let Some(w) = &w {
                     out.said.push(format!(
                         "ZFS dataset {} ({}): read live: {w}",
@@ -364,6 +405,8 @@ mod tests {
             used,
             quota,
             key_loaded: true,
+            refreservation: 0,
+            referenced: used,
         }
     }
 
@@ -400,6 +443,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
+            held: BTreeMap::new(),
         }
     }
 
@@ -445,6 +489,12 @@ mod tests {
         assert_eq!(g.len(), 2, "{g:?}");
         assert!(g["rpool"].key_loaded && g["rpool"].quota == 0);
         assert!(!g["rpool/enc"].key_loaded && g["rpool/enc"].quota == 100);
+        assert_eq!(g["rpool"].reserve(), 0);
+        let g = parse_get(
+            "v\tused\t9\nv\tquota\t0\nv\tkeystatus\t-\nv\trefreservation\t50\nv\treferenced\t20\n",
+        );
+        assert_eq!((g["v"].refreservation, g["v"].referenced), (50, 20));
+        assert_eq!(g["v"].reserve(), 20);
     }
 
     #[test]
@@ -527,6 +577,35 @@ mod tests {
                 .ends_with("read live: more than 1000 of its datasets are in the tree (1001)"),
             "{}",
             &p2.said[0][p2.said[0].len() - 80..]
+        );
+        // Refreservations: each snapshot takes up to its referenced bytes
+        // out of the pool's 500 free; the one that would leave under 10%
+        // (100 of 1000) is read live, said.
+        let mut f = facts();
+        for (d, r) in [("rpool/ROOT/ubuntu", 300), ("rpool/data", 300)] {
+            let x = f.datasets.get_mut(d).unwrap();
+            x.refreservation = 1000;
+            x.referenced = r;
+        }
+        let p = plan(&refs[..2], &f, 10, 10);
+        assert_eq!(p.groups[0].paths(), ["/"], "{:?}", p.said);
+        assert!(
+            p.said.iter().any(|s| s.starts_with("ZFS dataset rpool/data (/data): read live: its refreservation would take 300 bytes of the pool's free space at its snapshot, leaving 0 of 1000 bytes")),
+            "{:?}",
+            p.said
+        );
+        // The sweep left a busy snapshot in the pool: read live.
+        let mut f = facts();
+        f.held.insert(
+            "rpool".into(),
+            "a run's leftover snapshot rpool/x@bko-backup-20261221-101500 is busy".into(),
+        );
+        let p = plan(&refs[..1], &f, 10, 10);
+        assert!(p.groups.is_empty());
+        assert!(
+            p.said[0].starts_with("ZFS pool rpool (/): read live: a run's leftover"),
+            "{:?}",
+            p.said
         );
         // A locked key; no facts at all.
         let mut f = facts();

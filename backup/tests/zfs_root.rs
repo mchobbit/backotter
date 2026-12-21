@@ -394,7 +394,7 @@ mod linux {
                     ds("q")
                 )),
         );
-        let table: Vec<String> = snap::capture(&sp, None)
+        let table: Vec<String> = snap::capture(&sp, None, &std::collections::BTreeSet::new())
             .iter()
             .map(|c| format!("{} {}", c.path, c.how.as_str()))
             .collect();

@@ -4,9 +4,9 @@
 //! both times for `live-unchanged`; and the package managers' databases,
 //! which must not move while a root is read live.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The most entries a listing holds: a file system with more is never
 /// `live-unchanged` (a boot file system has a few hundred).
@@ -36,25 +36,44 @@ impl Marks {
 }
 
 /// A file system's listing: each entry by its path under its root (`.`
-/// the root itself), on its own device only (a file system mounted under
-/// it is its own).
+/// the root itself), that file system's only: a mount point under it is
+/// left out (what is mounted there is its own), a btrfs subvolume under it
+/// (its own device number, no mount) is in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
     pub entries: BTreeMap<String, Marks>,
 }
 
-/// ROOT's listing, no link followed and no other file system entered.
+/// ROOT's listing, no link followed and no other file system entered (the
+/// mount points under it in this namespace's mount table left out).
 ///
 /// # Errors
 ///
-/// ROOT or a directory under it can't be read, or it has more than MAX
-/// entries.
+/// ROOT or a directory under it can't be read, the mount table can't, or
+/// it has more than MAX entries.
 pub fn list(root: &Path, max: usize) -> Result<Listing, String> {
+    let t = std::fs::read_to_string("/proc/thread-self/mountinfo")
+        .map_err(|e| format!("mountinfo: {e}"))?;
+    let mounts: BTreeSet<PathBuf> = bko_holt::mounts::parse_mountinfo(&t)
+        .into_iter()
+        .map(|m| PathBuf::from(m.target))
+        .filter(|p| p.starts_with(root) && p != root)
+        .collect();
+    list_in(root, max, &mounts)
+}
+
+/// `list`, MOUNTS the mount points to leave out.  An entry on another
+/// device that isn't one is a btrfs subvolume (each has its own device
+/// number), part of the file system: listed, and what is under it.
+///
+/// # Errors
+///
+/// As `list`.
+pub fn list_in(root: &Path, max: usize, mounts: &BTreeSet<PathBuf>) -> Result<Listing, String> {
     let top = std::fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
     if !top.is_dir() {
         return Err(format!("{} isn't a directory", root.display()));
     }
-    let dev = top.dev();
     let mut out = Listing::default();
     out.entries.insert(".".into(), Marks::of(&top));
     let mut todo = vec![(root.to_path_buf(), String::new())];
@@ -66,7 +85,7 @@ pub fn list(root: &Path, max: usize) -> Result<Listing, String> {
             let path = ent.path();
             let meta =
                 std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if meta.dev() != dev {
+            if mounts.contains(&path) {
                 continue;
             }
             let key = format!("{rel}{name}");
@@ -219,6 +238,12 @@ mod tests {
         std::fs::remove_file(r.join("EFI/BOOT/new")).unwrap();
         let d = list(r, LISTING_MAX).unwrap();
         assert!(changes(&c2, &d).contains(&"EFI/BOOT/new went away".to_string()));
+        // A mount point under it is left out (a subvolume, on its own
+        // device but no mount point, would be in).
+        let mut m = BTreeSet::new();
+        m.insert(r.join("EFI/BOOT"));
+        let x = list_in(r, LISTING_MAX, &m).unwrap();
+        assert_eq!(x.entries.keys().collect::<Vec<_>>(), [".", "EFI", "link"]);
         // Too many entries: not listed.
         assert!(list(r, 2).unwrap_err().contains("more than 2"));
         assert!(list(&r.join("link"), 10).is_err());

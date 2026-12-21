@@ -233,6 +233,7 @@ mod linux {
                         data_free: 0,
                     }),
                     carriers: Some(vec![name.clone()]),
+                    held: None,
                 },
             )]
             .into(),
@@ -267,7 +268,7 @@ mod linux {
         check("the top level a source", p.top_sources == ["/"]);
         check(
             "the capture table",
-            snap::capture(&sp, None)
+            snap::capture(&sp, None, &std::collections::BTreeSet::new())
                 .iter()
                 .all(|c| c.how == bko_backup::system::How::Snapshot),
         );

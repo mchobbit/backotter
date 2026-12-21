@@ -207,7 +207,8 @@ pub trait Host {
         snap::Facts::default()
     }
     /// Step 6: the snapshots of SP made for the run STAMP, one group after
-    /// another, each said; what the tree binds from them.
+    /// another, each said; what the tree binds from them (a host may give
+    /// the views in `take_views` instead).
     ///
     /// # Errors
     ///
@@ -226,10 +227,38 @@ pub trait Host {
             Err(failed("snapshot_failed", "this host makes no snapshots"))
         }
     }
+    /// Step 6, once every snapshot is made and the system is checked not
+    /// busy: their views (mounts and binds), what the tree binds from them
+    /// (with `take_snapshots`').
+    ///
+    /// # Errors
+    ///
+    /// A view couldn't be made (exit 1); what was made is taken away by
+    /// `release_snapshots`.
+    fn take_views(
+        &mut self,
+        sp: &snap::SnapPlan,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<snap::Taken, Stop> {
+        let _ = (sp, say);
+        Ok(snap::Taken::default())
+    }
     /// Step 10 and every exit path: the snapshots and their views taken
     /// away (the tree first); what is said.  Again: nothing.
     fn release_snapshots(&mut self) -> Vec<String> {
         Vec::new()
+    }
+    /// After `release_snapshots`: the LVM snapshots it couldn't remove
+    /// (the next run's sweep does), each said.
+    fn snapshots_left(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether the system's mount at FROM still has its superblock
+    /// read-only (steps 6 and 10, for a `quiescent` entry).  A host that
+    /// can't tell: yes.
+    fn still_ro(&mut self, from: &str) -> bool {
+        let _ = from;
+        true
     }
     /// Step 9: the flag the watch of the run's LVM snapshots sets to stop
     /// rustic-bko (a thin pool at its ceiling, a classic snapshot
@@ -758,7 +787,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     for l in &sp.said {
         rep.note(l.clone());
     }
-    rep.capture = snap::capture(&sp, None);
+    rep.capture = snap::capture(&sp, None, &std::collections::BTreeSet::new());
     stopped(h)?;
     if dry {
         for g in &sp.groups {
@@ -801,7 +830,8 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         rep.say(&format!("release: {l}"));
     }
     let stamp = ctx.logs.as_ref().map(|(_, n)| n.clone());
-    let saved = lvm_faults(&st, &faults, stamp.as_deref(), saved, rep);
+    let left = h.snapshots_left();
+    let saved = lvm_faults(&st, &faults, &left, stamp.as_deref(), saved, rep);
     let (doc_text, since) = saved?;
     after_step(h, &sp, &window, &req, &faults, &mut opened, rep)?;
     stopped(h)?;
@@ -857,6 +887,8 @@ struct Window {
     before: std::collections::BTreeMap<String, snap::listing::Listing>,
     packages: Vec<String>,
     marks: std::collections::BTreeMap<String, String>,
+    /// The system's read-only mounts found read-write at step 6.
+    remounted: std::collections::BTreeSet<String>,
 }
 
 /// The dumps of steps 6 and 10: the first's disks, no header kept.
@@ -906,6 +938,13 @@ fn snapshot_step(
     ctx: &Ctx,
     rep: &mut Report,
 ) -> Result<Window, Stop> {
+    // A read-only mount of the system's remounted read-write since the
+    // dump: read live (checked again at step 10).
+    let remounted: std::collections::BTreeSet<String> = sp
+        .system_ro()
+        .filter(|e| !h.still_ro(e.from.as_deref().unwrap_or(&e.path)))
+        .map(|e| e.path.clone())
+        .collect();
     let mut before = std::collections::BTreeMap::new();
     for e in sp.listed() {
         let from = e.from.as_deref().unwrap_or(&e.path);
@@ -940,6 +979,11 @@ fn snapshot_step(
     };
     busy_again(h, "right after the snapshots (they are removed)")?;
     stopped(h)?;
+    let views = h.take_views(sp, &mut |l| rep.say(l))?;
+    let mut taken = taken;
+    taken.entries.extend(views.entries);
+    taken.nested.extend(views.nested);
+    stopped(h)?;
     rep.say("reading the layout again (bko-holt dump)");
     let shape = snap::shape::shape(layout);
     let again = dump_shape(h, &dump_again(req))?;
@@ -959,6 +1003,7 @@ fn snapshot_step(
         before,
         packages,
         marks,
+        remounted,
     })
 }
 
@@ -1013,7 +1058,18 @@ fn after_step(
             ));
         }
     }
-    rep.capture = snap::capture(sp, Some(&unchanged));
+    let mut remounted = w.remounted.clone();
+    for e in sp.system_ro() {
+        if !remounted.contains(&e.path) && !h.still_ro(e.from.as_deref().unwrap_or(&e.path)) {
+            remounted.insert(e.path.clone());
+        }
+    }
+    for p in &remounted {
+        rep.say(&format!(
+            "{p} was mounted read-only by the system, and read-write during the run: read live"
+        ));
+    }
+    rep.capture = snap::capture(sp, Some(&unchanged), &remounted);
     let scopes = sp.live_scopes();
     if !scopes.is_empty() {
         rep.say("reading the layout a third time (bko-holt dump), for what was read live");
@@ -1348,6 +1404,7 @@ type SavedDoc = (String, Option<String>);
 fn lvm_faults(
     st: &State,
     f: &snap::lvm::Faults,
+    left: &[String],
     stamp: Option<&str>,
     saved: Result<SavedDoc, Stop>,
     rep: &mut Report,
@@ -1395,8 +1452,17 @@ fn lvm_faults(
                 }
                 v
             });
+        let removed = if left.is_empty() {
+            "the snapshot was removed".to_string()
+        } else {
+            format!(
+                "{} couldn't be removed (the next run's sweep removes {})",
+                left.join(", "),
+                if left.len() == 1 { "it" } else { "them" }
+            )
+        };
         rep.note(format!(
-            "{} reached the ceiling ({}%) while the run's snapshot held blocks in it: the snapshot was removed; {held_note}",
+            "{} reached the ceiling ({}%) while the run's snapshot held blocks in it: {removed}; {held_note}",
             pools.join(", "),
             st.config.room.thin_stop_pct
         ));

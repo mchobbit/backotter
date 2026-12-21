@@ -85,6 +85,11 @@ pub struct Call<'a> {
     /// Where each filtered standard error line goes, with the command
     /// line and its end.
     pub log: Option<&'a std::fs::File>,
+    /// Stopped by SIGKILL `GRACE` after its SIGTERM (else by SIGTERM
+    /// alone, then waited for: lvcreate holds its origin suspended, its
+    /// file system frozen, until it ends, and acts on a SIGTERM once it
+    /// may).
+    pub kill: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -191,15 +196,15 @@ fn read_stderr(
     (Vec::from(kept), dropped)
 }
 
-/// Waits for CHILD (PID), stopping it (SIGTERM, then SIGKILL after
-/// `GRACE`) once OVER, STOP or HALT is set or TIMEOUT has passed: why it
-/// was stopped, if it was, and its status.
+/// Waits for CHILD (PID), stopping it (SIGTERM, then with KILL SIGKILL
+/// after `GRACE`) once OVER, STOP or HALT is set or TIMEOUT has passed:
+/// why it was stopped, if it was, and its status.
 fn wait(
     child: &mut std::process::Child,
     pid: i32,
     over: &AtomicBool,
     (stop, halt): (Option<&AtomicBool>, Option<&AtomicBool>),
-    timeout: Option<Duration>,
+    (timeout, kill): (Option<Duration>, bool),
 ) -> (Option<End>, std::io::Result<std::process::ExitStatus>) {
     let start = Instant::now();
     let mut stopped: Option<(End, Instant)> = None;
@@ -229,7 +234,7 @@ fn wait(
                     stopped = Some((why, now));
                 }
             }
-            Some((_, at)) if now.duration_since(at) >= GRACE => {
+            Some((_, at)) if kill && now.duration_since(at) >= GRACE => {
                 let _ = child.kill();
             }
             Some(_) => {}
@@ -313,7 +318,13 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
             let log = log.as_ref().and_then(|f| f.try_clone().ok());
             s.spawn(move || read_stderr(e, red, log, each))
         });
-        let (stopped, status) = wait(&mut child, pid, &over, (call.stop, call.halt), call.timeout);
+        let (stopped, status) = wait(
+            &mut child,
+            pid,
+            &over,
+            (call.stop, call.halt),
+            (call.timeout, call.kill),
+        );
         let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
         let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
         (stopped, status, stdout, stderr)
@@ -377,10 +388,45 @@ mod tests {
                 stop,
                 halt: None,
                 log: None,
+                kill: true,
             },
             &mut |_| {},
         )
         .unwrap()
+    }
+
+    /// Without KILL, a timeout sends only SIGTERM, and the child is waited
+    /// for however long it takes to end (here past `GRACE` would be too
+    /// slow to test: it ignores the SIGTERM and ends by itself).
+    #[test]
+    fn term_only() {
+        let argv = vec![
+            "-c".to_string(),
+            "trap '' TERM; i=0; while [ $i -lt 30 ]; do i=$((i+1)); sleep 0.1; done; echo done"
+                .to_string(),
+        ];
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let red = Redactor::new();
+        let start = Instant::now();
+        let r = run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &env,
+                stdout_max: 100,
+                timeout: Some(Duration::from_millis(200)),
+                redactor: &red,
+                stop: None,
+                halt: None,
+                log: None,
+                kill: false,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(r.end, End::TimedOut);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "done\n");
+        assert!(start.elapsed() >= Duration::from_secs(2));
     }
 
     #[test]
@@ -489,6 +535,7 @@ mod tests {
             stop: None,
             halt: Some(&halt),
             log: None,
+            kill: true,
         };
         let t = Instant::now();
         let r = std::thread::scope(|s| {
@@ -525,6 +572,7 @@ mod tests {
                 stop: None,
                 halt: None,
                 log: None,
+                kill: true,
             },
             &mut |l| {
                 if seen.len() < 2 {
@@ -563,6 +611,7 @@ mod tests {
                 stop: None,
                 halt: None,
                 log: Some(&f),
+                kill: true,
             },
             &mut |_| {},
         )
@@ -583,6 +632,7 @@ mod tests {
                 stop: None,
                 halt: None,
                 log: None,
+                kill: true,
             },
             &mut |_| {},
         );

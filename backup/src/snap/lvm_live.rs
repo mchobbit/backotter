@@ -17,16 +17,27 @@
 //!    goes with the mount; XFS mounted `nouuid`), made private, checked in
 //!    the mount table (its type, root `/`, `ro`).
 //!
-//! Once the groups are made, a thread watches them every `WATCH_EVERY`
-//! (`lvs`): a thin pool at `room.thin_stop_pct` of its data or metadata
-//! (a full pool errors the running system's writes to every thin LV in
-//! it), a classic snapshot that overflowed (invalid: its reads fail), or
-//! the room unreadable `UNREAD_MAX` times in a row sets `HALT`, which
-//! stops rustic-bko (nothing saved).  `faults` ends the watch and checks
+//! Every LV's snapshot is made first (`snap`, for every group: the run
+//! checks the system isn't busy between them and the views, `views`).
+//! lvcreate and lvremove are never `SIGKILL`ed (a timeout sends SIGTERM and
+//! waits: lvcreate holds the origin suspended in its critical section);
+//! after an lvcreate that failed, a device of its left suspended is
+//! resumed.  An LV of the run's name is the run's when lvs says it has the
+//! run's tag, or when lvs can't tell and lvcreate didn't fail cleanly.
+//!
+//! From the first snapshot made on, a thread watches them every
+//! `WATCH_EVERY` (one `lvs`, at most `WATCH_T`): a thin pool at
+//! `room.thin_stop_pct` of its data or metadata (a full pool errors the
+//! running system's writes to every thin LV in it), a classic snapshot
+//! that overflowed (invalid: its reads fail), the room unreadable
+//! `UNREAD_MAX` times in a row, or the watch itself failing sets `HALT`,
+//! which stops rustic-bko (nothing saved).  `faults` ends the watch and checks
 //! the classic snapshots once more, before they are removed (Run step
 //! 10).  `release` undoes the rest, whatever the run reached: the views
-//! unmounted, each LV this run made removed by its name (`lvremove -y
-//! VG/NAME`, retried while in use).  A run killed before that leaves them
+//! unmounted, a killed `bko-holt ro-mount`'s throwaway removed (it would
+//! hold an LV snapshot open), each LV this run made removed by its name
+//! once its tag is checked again (`lvremove -y VG/NAME`, retried while in
+//! use).  A run killed before that leaves them
 //! to the next run's sweep (sweep.rs).
 
 use super::Taken;
@@ -54,6 +65,9 @@ pub const UNREAD_MAX: u32 = 3;
 pub static HALT: AtomicBool = AtomicBool::new(false);
 
 const T: Duration = Duration::from_secs(300);
+/// The watch's own `lvs`: one that hangs (the VG's lock held, a PV
+/// suspended) counts as a read that failed.
+const WATCH_T: Duration = Duration::from_secs(20);
 /// `bko-holt ro-mount` may replay a log.
 const MOUNT_T: Duration = Duration::from_secs(600);
 
@@ -105,11 +119,24 @@ pub fn facts(vgs: &[String]) -> lvm::Facts {
     if vgs.is_empty() || tool::which("lvs").is_none() {
         return f;
     }
-    if let Some((v, l)) = read_lvs(&vgs) {
+    if let Some((v, l)) = read_lvs(&vgs, T) {
         f.vgs = v;
         f.lvs = l;
     }
+    f.thin_autoextend = autoextend();
     f
+}
+
+/// lvm.conf's `activation/thin_pool_autoextend_threshold` (its default
+/// too); None: it couldn't be read.
+fn autoextend() -> Option<u64> {
+    let args = [
+        "--typeconfig",
+        "full",
+        "activation/thin_pool_autoextend_threshold",
+    ];
+    let o = tool::system("lvmconfig", &args, Duration::from_secs(60)).ok()?;
+    o.ok().then(|| lvm::parse_autoextend(&o.stdout)).flatten()
 }
 
 type LvsFacts = (
@@ -117,10 +144,10 @@ type LvsFacts = (
     BTreeMap<String, lvm::LvFacts>,
 );
 
-fn read_lvs(vgs: &[&str]) -> Option<LvsFacts> {
+fn read_lvs(vgs: &[&str], t: Duration) -> Option<LvsFacts> {
     let mut args: Vec<&str> = lvm::LVS_ARGS.to_vec();
     args.extend(vgs);
-    let o = tool::system("lvs", &args, T).ok()?;
+    let o = tool::system("lvs", &args, t).ok()?;
     o.ok().then(|| lvm::parse_lvs(&o.stdout))
 }
 
@@ -136,19 +163,6 @@ fn names_in(vg: &str) -> Result<Vec<String>, String> {
         .map(|l| l.trim().trim_matches(['[', ']']).to_string())
         .filter(|l| !l.is_empty())
         .collect())
-}
-
-/// Whether VG/NAME is there with the run's tag.
-fn ours_there(vg: &str, name: &str) -> bool {
-    let at = lvm::key(vg, name);
-    let args = ["--noheadings", "-o", "lv_tags", at.as_str()];
-    tool::system("lvs", &args, T).is_ok_and(|o| {
-        o.ok()
-            && o.stdout
-                .trim()
-                .split(',')
-                .any(|t| t.trim() == crate::sweep::LV_TAG)
-    })
 }
 
 /// DEV, once it is there and is the device-mapper device NAME (up to 10 s:
@@ -178,7 +192,10 @@ struct MadeLv {
     /// The origin LV's name.
     origin: String,
     path: String,
+    fstype: String,
     how: How,
+    /// Its view made.
+    viewed: bool,
 }
 
 impl MadeLv {
@@ -213,16 +230,28 @@ impl std::fmt::Debug for Watch {
     }
 }
 
+/// FOUND, poisoned or not.
+fn lock_found(found: &Mutex<Found>) -> std::sync::MutexGuard<'_, Found> {
+    match found.lock() {
+        Ok(f) => f,
+        Err(p) => p.into_inner(),
+    }
+}
+
 impl Watch {
     fn end(&mut self) -> Faults {
         self.quit.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            if t.join().is_err() {
+                // (A panic is caught in the thread; this is what is left.)
+                HALT.store(true, Ordering::SeqCst);
+                lock_found(&self.found)
+                    .faults
+                    .said
+                    .push("the LVM snapshots' watch ended abnormally".into());
+            }
         }
-        self.found
-            .lock()
-            .map(|f| f.faults.clone())
-            .unwrap_or_default()
+        lock_found(&self.found).faults.clone()
     }
 }
 
@@ -235,10 +264,13 @@ impl Drop for Watch {
 /// One check of LVS (the snapshots made) against `STOP_PCT`: what is
 /// found goes in FOUND; whether the backup must stop.
 fn check(lvs: &[MadeLv], stop_pct: u64, found: &mut Found) -> bool {
+    if lvs.is_empty() {
+        return false;
+    }
     let mut vgs: Vec<&str> = lvs.iter().map(|l| l.vg.as_str()).collect();
     vgs.sort_unstable();
     vgs.dedup();
-    let Some((_, facts)) = read_lvs(&vgs) else {
+    let Some((_, facts)) = read_lvs(&vgs, WATCH_T) else {
         found.unread += 1;
         if found.unread < UNREAD_MAX {
             return false;
@@ -312,14 +344,112 @@ fn check(lvs: &[MadeLv], stop_pct: u64, found: &mut Found) -> bool {
     halt
 }
 
+/// VG/NAME's tags: None when there is no such LV; Err when `lvs` can't
+/// tell.
+fn lv_tagged(vg: &str, name: &str) -> Result<Option<bool>, String> {
+    let at = lvm::key(vg, name);
+    let args = ["--noheadings", "-o", "lv_tags", at.as_str()];
+    let o = tool::system("lvs", &args, T)?;
+    if o.ok() {
+        return Ok(Some(
+            o.stdout
+                .trim()
+                .split(',')
+                .any(|t| t.trim() == crate::sweep::LV_TAG),
+        ));
+    }
+    if o.stderr.contains("Failed to find") || o.stderr.contains("not found") {
+        return Ok(None);
+    }
+    Err(o.why(&tool::shown("lvs", &args)))
+}
+
+/// `lv_tagged`, asked up to 3 times while `lvs` can't tell (a lock held
+/// a moment).
+fn lv_tagged_retry(vg: &str, name: &str) -> Result<Option<bool>, String> {
+    let mut last = Err(String::new());
+    for n in 0..3 {
+        if n > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        last = lv_tagged(vg, name);
+        if last.is_ok() {
+            break;
+        }
+    }
+    last
+}
+
+/// The device-mapper devices an lvcreate of NAME (a snapshot of VG's LV,
+/// thin in POOL or classic) suspends, lower ones first.
+fn suspended_by(vg: &str, lv: &str, name: &str, how: &How) -> Vec<String> {
+    let mut out = Vec::new();
+    if let How::Thin { pool } = how {
+        let p = pool.split_once('/').map_or(pool.as_str(), |(_, p)| p);
+        out.push(format!("{}-tpool", dm_name(vg, p)));
+        out.push(dm_name(vg, p));
+    } else {
+        out.push(format!("{}-real", dm_name(vg, lv)));
+        out.push(format!("{}-cow", dm_name(vg, name)));
+    }
+    out.push(dm_name(vg, name));
+    out.push(dm_name(vg, lv));
+    out
+}
+
+/// After an lvcreate that failed or was stopped: any of its devices
+/// (`suspended_by`) left suspended resumed (the origin suspended would
+/// hang every write to it), each said.
+fn resume_left(devices: &[String]) -> Vec<String> {
+    let args = [
+        "info",
+        "-c",
+        "--noheadings",
+        "--separator",
+        "|",
+        "-o",
+        "name,suspended",
+    ];
+    let Ok(o) = tool::system("dmsetup", &args, T) else {
+        return vec!["whether lvcreate left a device suspended couldn't be read (dmsetup)".into()];
+    };
+    let suspended: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter_map(|l| l.trim().split_once('|'))
+        .filter(|(_, s)| s.trim() == "Suspended")
+        .map(|(n, _)| n.trim())
+        .collect();
+    let mut out = Vec::new();
+    for d in devices.iter().filter(|d| suspended.contains(&d.as_str())) {
+        match tool::system("dmsetup", &["resume", d], T) {
+            Ok(r) if r.ok() => out.push(format!("lvcreate left {d} suspended: resumed")),
+            Ok(r) => out.push(format!(
+                "lvcreate left {d} suspended and it couldn't be resumed ({}): writes to it hang until `dmsetup resume {d}`",
+                r.why(&format!("dmsetup resume {d}"))
+            )),
+            Err(e) => out.push(format!(
+                "lvcreate left {d} suspended and it couldn't be resumed ({e}): writes to it hang until `dmsetup resume {d}`"
+            )),
+        }
+    }
+    out
+}
+
 /// What a run made, until it is released.
 #[derive(Debug, Default)]
 pub struct Made {
     lvs: Vec<MadeLv>,
+    /// What the watch reads: each LV as soon as it is made.
+    watched: Arc<Mutex<Vec<MadeLv>>>,
     views: Vec<String>,
     /// The next snapshot's number (`sweep::lv_name`).
     next: usize,
+    /// The watch's ceiling and period, once asked for (`watch`).
+    armed: Option<(u64, Duration)>,
     watch: Option<Watch>,
+    /// What `release` couldn't remove.
+    left: Vec<String>,
 }
 
 impl Made {
@@ -328,20 +458,42 @@ impl Made {
         self.lvs.is_empty() && self.views.is_empty() && self.watch.is_none()
     }
 
-    /// Volume group P's snapshots made for the run STAMP, each mounted by
-    /// HOLT's `ro-mount`, their views put in TAKEN; each step said.  What
-    /// it made stays held here for `release`, whatever it returns.
+    /// The LVs `release` couldn't remove (the next run's sweep does).
+    pub fn left(&self) -> Vec<String> {
+        self.left.clone()
+    }
+
+    /// Volume group P's snapshots made for the run STAMP (`snap`), each
+    /// mounted by HOLT's `ro-mount` and its view put in TAKEN (`views`);
+    /// each step said.  What it made stays held here for `release`,
+    /// whatever it returns.
     ///
     /// # Errors
     ///
     /// Why a step failed.
-    #[allow(clippy::too_many_lines, reason = "each LV's steps in turn")]
     pub fn take(
         &mut self,
         p: &VgPlan,
         stamp: &str,
         holt: &Path,
         taken: &mut Taken,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        self.snap(p, stamp, say)?;
+        self.views(p, holt, taken)
+    }
+
+    /// Steps 1 and 2 for volume group P (the run STAMP's): each LV's
+    /// snapshot, watched as soon as it is made once `watch` was asked.
+    ///
+    /// # Errors
+    ///
+    /// Why a step failed.
+    #[allow(clippy::too_many_lines, reason = "each LV's steps in turn")]
+    pub fn snap(
+        &mut self,
+        p: &VgPlan,
+        stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         if self.is_empty() {
@@ -391,32 +543,59 @@ impl Made {
                 "r",
                 origin.as_str(),
             ]);
-            let ran = tool::system("lvcreate", &args, T);
-            // Whatever it said (a timeout), one there now is this run's.
-            if ours_there(&p.vg, &name) {
-                self.lvs.push(MadeLv {
+            // Never SIGKILLed: lvcreate holds the origin suspended (its file
+            // system frozen) in its critical section.
+            let ran = tool::system_term_only("lvcreate", &args, T);
+            let clean_fail = matches!(&ran, Ok(o) if !o.ok() && matches!(o.end, crate::rustic::exec::End::Exit(_)));
+            if !matches!(&ran, Ok(o) if o.ok()) {
+                for l in resume_left(&suspended_by(&p.vg, &s.lv, &name, &s.how)) {
+                    say(&format!("LVM {origin} ({}): {l}", s.path));
+                }
+            }
+            // Whatever it said (a timeout), one there now with the run's tag
+            // is this run's.  The name was proven free just before and only
+            // the run makes it, so when lvs can't tell, it is the run's
+            // unless lvcreate failed cleanly (it made nothing).
+            let there = lv_tagged_retry(&p.vg, &name);
+            let ours = match &there {
+                Ok(Some(t)) => *t,
+                Ok(None) => false,
+                Err(_) => !clean_fail,
+            };
+            if ours {
+                let l = MadeLv {
                     vg: p.vg.clone(),
                     name: name.clone(),
                     origin: s.lv.clone(),
                     path: s.path.clone(),
+                    fstype: s.fstype.clone(),
                     how: s.how.clone(),
-                });
+                    viewed: false,
+                };
+                lock_watched(&self.watched).push(l.clone());
+                self.lvs.push(l);
+                self.start_watch();
             }
             match ran {
                 Ok(o) if o.ok() => {}
                 Ok(o) => return Err(fail(o.why(&tool::shown("lvcreate", &args)))),
                 Err(e) => return Err(fail(e)),
             }
-            if self
-                .lvs
-                .last()
-                .is_none_or(|l| l.name != name || l.vg != p.vg)
-            {
-                return Err(fail(format!(
-                    "lvcreate made no {} tagged {}",
-                    lvm::key(&p.vg, &name),
-                    crate::sweep::LV_TAG
-                )));
+            match there {
+                Ok(Some(true)) => {}
+                Err(e) => {
+                    return Err(fail(format!(
+                        "whether lvcreate made {} couldn't be read ({e})",
+                        lvm::key(&p.vg, &name)
+                    )));
+                }
+                Ok(_) => {
+                    return Err(fail(format!(
+                        "lvcreate made no {} tagged {}",
+                        lvm::key(&p.vg, &name),
+                        crate::sweep::LV_TAG
+                    )));
+                }
             }
             say(&match &s.how {
                 How::Classic { extents } => format!(
@@ -431,6 +610,28 @@ impl Made {
                     lvm::key(&p.vg, &name)
                 ),
             });
+        }
+        Ok(())
+    }
+
+    /// Step 3 for volume group P, once `snap` made its snapshots: each
+    /// mounted by HOLT's `ro-mount`, its view put in TAKEN.
+    ///
+    /// # Errors
+    ///
+    /// Why a step failed.
+    pub fn views(&mut self, p: &VgPlan, holt: &Path, taken: &mut Taken) -> Result<(), String> {
+        for s in &p.snaps {
+            let fail = |e: String| format!("LVM {} ({}): {e}", lvm::key(&p.vg, &s.lv), s.path);
+            let Some(i) = self
+                .lvs
+                .iter()
+                .position(|l| l.vg == p.vg && l.path == s.path && !l.viewed)
+            else {
+                return Err(fail("its snapshot wasn't made".into()));
+            };
+            self.lvs[i].viewed = true;
+            let (name, fstype) = (self.lvs[i].name.clone(), self.lvs[i].fstype.clone());
             // 3. Its view.
             let dm = dm_name(&p.vg, &name);
             let dev = format!("/dev/mapper/{dm}");
@@ -438,7 +639,7 @@ impl Made {
             let at = format!("{VIEW_DIR}/{}", self.views.len());
             make_dir_700(Path::new(&at)).map_err(fail)?;
             self.views.push(at.clone());
-            let margs: Vec<String> = ["ro-mount", "-t", &s.fstype, &dev, &at]
+            let margs: Vec<String> = ["ro-mount", "-t", &fstype, &dev, &at]
                 .iter()
                 .map(|a| (*a).to_string())
                 .collect();
@@ -454,7 +655,7 @@ impl Made {
                 .map_err(|e| fail(format!("{at} can't be made private: {e}")))?;
             match mount_at(&at).map_err(fail)? {
                 Some(m)
-                    if m.fstype == s.fstype
+                    if m.fstype == fstype
                         && m.root == "/"
                         && m.options.split(',').any(|o| o == "ro")
                         && (m.source == dev
@@ -476,16 +677,28 @@ impl Made {
         Ok(())
     }
 
-    /// The watch started over the snapshots made (none: nothing), checking
-    /// every EVERY: a thin pool at `STOP_PCT`, a classic snapshot
-    /// overflowed.
+    /// The watch asked for: from the first snapshot made on (now, when
+    /// there is one), checking every EVERY each snapshot made so far: a
+    /// thin pool at `STOP_PCT`, a classic snapshot overflowed.
     pub fn watch(&mut self, stop_pct: u64, every: Duration) {
+        if self.armed.is_none() {
+            self.armed = Some((stop_pct, every));
+        }
+        self.start_watch();
+    }
+
+    /// The watch's thread started, once it is asked for and a snapshot is
+    /// there.
+    fn start_watch(&mut self) {
+        let Some((stop_pct, every)) = self.armed else {
+            return;
+        };
         if self.lvs.is_empty() || self.watch.is_some() {
             return;
         }
         let quit = Arc::new(AtomicBool::new(false));
         let found = Arc::new(Mutex::new(Found::default()));
-        let lvs = self.lvs.clone();
+        let lvs = Arc::clone(&self.watched);
         let (q, fd) = (Arc::clone(&quit), Arc::clone(&found));
         let thread = std::thread::Builder::new()
             .name("bko-lvm-watch".into())
@@ -499,12 +712,23 @@ impl Made {
                         }
                         std::thread::sleep(tick);
                     }
-                    let mut f = match fd.lock() {
-                        Ok(f) => f,
-                        Err(p) => p.into_inner(),
-                    };
-                    if check(&lvs, stop_pct, &mut f) {
-                        HALT.store(true, Ordering::SeqCst);
+                    let now: Vec<MadeLv> = lock_watched(&lvs).clone();
+                    let mut f = lock_found(&fd);
+                    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        check(&now, stop_pct, &mut f)
+                    }));
+                    match checked {
+                        Ok(true) => HALT.store(true, Ordering::SeqCst),
+                        Ok(false) => {}
+                        Err(_) => {
+                            // Nothing watches from here: nothing may be read.
+                            HALT.store(true, Ordering::SeqCst);
+                            f.faults.said.push(
+                                "the LVM snapshots' watch stopped (it panicked): the backup was stopped"
+                                    .into(),
+                            );
+                            break 'watch;
+                        }
                     }
                 }
             });
@@ -519,11 +743,10 @@ impl Made {
             Err(e) => {
                 // No watch: nothing may be read meanwhile.
                 HALT.store(true, Ordering::SeqCst);
-                if let Ok(mut f) = found.lock() {
-                    f.faults
-                        .said
-                        .push(format!("the watch couldn't be started: {e}"));
-                }
+                lock_found(&found)
+                    .faults
+                    .said
+                    .push(format!("the watch couldn't be started: {e}"));
                 self.watch = Some(Watch {
                     quit,
                     found,
@@ -548,7 +771,7 @@ impl Made {
         let mut vgs: Vec<&str> = classic.iter().map(|l| l.vg.as_str()).collect();
         vgs.sort_unstable();
         vgs.dedup();
-        let facts = read_lvs(&vgs).map(|(_, l)| l);
+        let facts = read_lvs(&vgs, T).map(|(_, l)| l);
         for l in classic {
             let s = match &facts {
                 Some(lvs)
@@ -570,11 +793,17 @@ impl Made {
 
     /// Everything taken away (the tree released first: nothing may hold a
     /// view); what is said.  Again: nothing.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the views, the throwaways, then each LV"
+    )]
     pub fn release(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(mut w) = self.watch.take() {
             let _ = w.end();
         }
+        self.armed = None;
+        lock_watched(&self.watched).clear();
         for at in self.views.drain(..).rev() {
             while mount_at(&at).ok().flatten().is_some() {
                 // A plain unmount first: a lazy one could leave the
@@ -590,16 +819,46 @@ impl Made {
             let _ = std::fs::remove_dir(&at);
         }
         let _ = std::fs::remove_dir(VIEW_DIR);
+        if !self.lvs.is_empty() {
+            // A bko-holt ro-mount killed mid-replay leaves its throwaway
+            // snapshot holding the LV snapshot open: removed first.
+            let mut sw = crate::sweep::Swept::default();
+            crate::sweep::holt_snapshots(&mut sw);
+            out.extend(sw.removed.iter().map(|r| format!("removed {r}")));
+            out.extend(sw.failed);
+        }
         let mut removed = 0;
         for l in self.lvs.drain(..).rev() {
-            // Never anything but an LV of the run's name.
+            // Never anything but an LV of the run's name and tag.
             if !crate::sweep::is_our_lv(&l.name) || !plain(&l.vg) {
                 continue;
             }
             let at = lvm::key(&l.vg, &l.name);
+            match lv_tagged_retry(&l.vg, &l.name) {
+                Ok(Some(true)) => {}
+                Ok(None) => continue,
+                Ok(Some(false)) => {
+                    out.push(format!(
+                        "{}: it isn't tagged {} any more: left alone",
+                        l.shown(),
+                        crate::sweep::LV_TAG
+                    ));
+                    self.left.push(at);
+                    continue;
+                }
+                Err(e) => {
+                    out.push(format!(
+                        "{}: its tag can't be read ({e}): the next run sweeps it",
+                        l.shown()
+                    ));
+                    self.left.push(at);
+                    continue;
+                }
+            }
             let mut tries = 0;
             loop {
-                match tool::system("lvremove", &["-y", &at], T) {
+                // Never SIGKILLed, as lvcreate.
+                match tool::system_term_only("lvremove", &["-y", &at], T) {
                     Ok(o) if o.ok() => {
                         removed += 1;
                         break;
@@ -615,6 +874,7 @@ impl Made {
                             l.shown(),
                             o.why(&format!("lvremove -y {at}"))
                         ));
+                        self.left.push(at);
                         break;
                     }
                     Err(e) => {
@@ -622,6 +882,7 @@ impl Made {
                             "{}: can't be removed ({e}): the next run sweeps it",
                             l.shown()
                         ));
+                        self.left.push(at);
                         break;
                     }
                 }
@@ -634,6 +895,14 @@ impl Made {
             ));
         }
         out
+    }
+}
+
+/// The LVs the watch reads, poisoned or not.
+fn lock_watched(w: &Mutex<Vec<MadeLv>>) -> std::sync::MutexGuard<'_, Vec<MadeLv>> {
+    match w.lock() {
+        Ok(v) => v,
+        Err(p) => p.into_inner(),
     }
 }
 

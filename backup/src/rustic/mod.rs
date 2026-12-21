@@ -430,6 +430,7 @@ impl Rustic {
                 stop: self.stop,
                 halt: self.halt,
                 log: self.log.as_ref(),
+                kill: true,
             },
             each,
         );

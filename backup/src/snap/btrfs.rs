@@ -116,6 +116,10 @@ pub struct Facts {
     /// Every block device (kernel name) that carries its UUID; None: they
     /// couldn't be probed.
     pub carriers: Option<Vec<String>>,
+    /// Why the run's folder can't be made safely at its top level (the
+    /// sweep found its root open to other users, or a `.bko-backup-snap`
+    /// there that isn't a run's): read live, said.
+    pub held: Option<String>,
 }
 
 /// Whether U leaves at least PCT percent of the file system free
@@ -249,6 +253,9 @@ pub fn plan(
     let fss = filesystems(layout);
     let devs = crate::tree::coverage::devices(layout);
     let mut groups: BTreeMap<String, Vec<(&Entry, u64, String)>> = BTreeMap::new();
+    // Entries whose subvolume the dump doesn't say, by their file system:
+    // each could be its top level (where the run makes its folder).
+    let mut unknown: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut out = Vec::new();
     for e in entries.iter().filter(|e| e.fstype == "btrfs") {
         let Origin::Live { from } = &e.origin else {
@@ -284,7 +291,10 @@ pub fn plan(
         let sub = match entry_subvol(layout, e, from) {
             Ok(Some(s)) => s,
             Ok(None) => {
-                out.push(live("the dump doesn't say which subvolume it is".into()));
+                unknown
+                    .entry(fs.uuid.clone())
+                    .or_default()
+                    .push(e.path.clone());
                 continue;
             }
             Err(why) => {
@@ -307,12 +317,28 @@ pub fn plan(
         let Some(fs) = fss.iter().find(|f| f.uuid == uuid) else {
             continue;
         };
-        let paths: Vec<String> = es.iter().map(|(e, _, _)| e.path.clone()).collect();
+        let loose = unknown.remove(&uuid).unwrap_or_default();
+        let mut paths: Vec<String> = es.iter().map(|(e, _, _)| e.path.clone()).collect();
+        paths.extend(loose.iter().cloned());
         let live = |why: String| Decision::Live {
             uuid: Some(uuid.clone()),
             entries: paths.clone(),
             why,
         };
+        // An entry that could be the top level, read live: the run's
+        // folder there would show in it and change its root's times.
+        if !loose.is_empty() {
+            out.push(live(format!(
+                "the dump doesn't say which subvolume {} is: it could be the top level, where the run's snapshot folder would be made while it is read live",
+                loose.join(", ")
+            )));
+            continue;
+        }
+        let f = facts.get(&uuid).cloned().unwrap_or_default();
+        if let Some(why) = &f.held {
+            out.push(live(why.clone()));
+            continue;
+        }
         // Every place a subvolume is reached at.
         let mut binds: Vec<Bind> = Vec::new();
         for (e, id, sub) in &es {
@@ -385,12 +411,32 @@ pub fn plan(
                     " (a nested subvolume)"
                 }
             ));
-            binds.retain(|x| x.path == b.path || !under(&x.path, &b.path));
+            // Wherever else that subvolume is reached too (btrfs refuses
+            // its snapshot whichever bind asks for it).
+            let at: Vec<String> = binds
+                .iter()
+                .filter(|x| x.id == b.id)
+                .map(|x| x.path.clone())
+                .collect();
+            binds.retain(|x| at.contains(&x.path) || !at.iter().any(|p| under(&x.path, p)));
             for x in &mut binds {
-                if x.path == b.path {
+                if x.id == b.id {
                     x.snapshot = false;
                 }
             }
+        }
+        // The top level read live (its swap file) while other subvolumes
+        // are snapshotted: the run's folder would be made in it during its
+        // read (in the backup, its root's times changed).  Read whole.
+        if let Some(t) = binds
+            .iter()
+            .find(|b| b.entry && b.id == TOP_ID && !b.snapshot)
+        {
+            out.push(live(format!(
+                "its top level ({}) holds an active swap file, which btrfs can't snapshot, and is read live: the run's snapshot folder would be made in it",
+                t.path
+            )));
+            continue;
         }
         binds.sort_by(|a, b| components(&a.path).cmp(&components(&b.path)));
         let mut ids = BTreeSet::new();
@@ -409,7 +455,6 @@ pub fn plan(
             )));
             continue;
         }
-        let f = facts.get(&uuid).cloned().unwrap_or_default();
         let mut copies: BTreeSet<String> = devs
             .iter()
             .filter(|d| {
@@ -481,6 +526,15 @@ pub fn plan(
             said,
         }));
     }
+    // An unknown subvolume on a file system nothing else of the tree is
+    // snapshotted on: that entry alone, live.
+    for (uuid, paths) in unknown {
+        out.push(Decision::Live {
+            uuid: Some(uuid),
+            entries: paths,
+            why: "the dump doesn't say which subvolume it is".into(),
+        });
+    }
     out
 }
 
@@ -505,6 +559,7 @@ mod tests {
                 data_free: 5,
             }),
             carriers: Some(Vec::new()),
+            held: None,
         }
     }
 
@@ -701,6 +756,114 @@ mod tests {
         let d = plan(&l, &es2, &f, &["/elsewhere/swap".into()], 10);
         assert!(
             matches!(&d[0], Decision::Snapshot(p) if p.said.is_empty()),
+            "{d:?}"
+        );
+    }
+
+    /// `/` on `@`, `/home` the same file system's top level (`home_root`
+    /// its mount's root field, `home_opts` its superblock's options,
+    /// `home_subvol` its source's subvolume field).
+    fn top_home(home_root: &str, home_opts: &str, home_subvol: &str) -> Value {
+        json(&format!(
+            r#"{{"storage": {{
+                "disks": [{{"name": "vda", "partitions": [{{"name": "vda2", "path": "/dev/vda2", "content": {{"type": "btrfs", "uuid": "ab000000-0000-4000-8000-000000000002", "usage": "filesystem"}}, "mounted_at": ["/", "/home"]}}]}}],
+                "btrfs": [{{"uuid": "ab000000-0000-4000-8000-000000000002", "devices": ["vda2"],
+                    "subvolumes": [{{"id": 256, "path": "<FS_TREE>/@"}}, {{"id": 257, "path": "<FS_TREE>/@/var"}}]}}],
+                "mounts": [{{"target": "/", "device": "vda2", "root": "/@", "super_options": "rw,subvolid=256,subvol=/@"}},
+                           {{"target": "/home", "device": "vda2"{home_root}, "super_options": "{home_opts}"}}],
+                "backup_sources": [{{"path": "/", "from": "/", "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2", "subvol": "/@"}},
+                                   {{"path": "/home", "from": "/home", "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2"{home_subvol}}}]}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// The top level is a tree entry read live (its swap file) while `/`
+    /// would be snapshotted: the run's folder would be made in the live
+    /// `/home` (in the backup, its root's times changed): the file system
+    /// is read whole, live.  So too when an entry's subvolume is unknown.
+    #[test]
+    fn top_level_read_live() {
+        let l = top_home(
+            r#", "root": "/""#,
+            "rw,subvolid=5,subvol=/",
+            r#", "subvol": "/""#,
+        );
+        let es = entries(&l);
+        let f = facts_for(&l, &room());
+        let d = plan(&l, &es, &f, &[], 10);
+        let Decision::Snapshot(p) = &d[0] else {
+            panic!("{d:?}")
+        };
+        assert_eq!(p.top_sources, ["/home"]);
+        let d = plan(&l, &es, &f, &["/home/swapfile".into()], 10);
+        assert_eq!(d.len(), 1, "{d:?}");
+        match &d[0] {
+            Decision::Live { why, entries, uuid } => {
+                assert_eq!(entries, &["/", "/home"]);
+                assert!(uuid.is_some());
+                assert!(
+                    why.contains("its top level (/home) holds an active swap file"),
+                    "{why}"
+                );
+            }
+            d @ Decision::Snapshot(_) => panic!("{d:?}"),
+        }
+        // A swap file in a nested subvolume of @ stays as it was.
+        // (Reached at /var and at /home/@/var: live at both, never
+        // snapshotted.)
+        let d = plan(&l, &es, &f, &["/var/swap/swapfile".into()], 10);
+        let Decision::Snapshot(p) = &d[0] else {
+            panic!("{d:?}")
+        };
+        let live: Vec<&str> = p.live().iter().map(|b| b.path.as_str()).collect();
+        assert_eq!(live, ["/home/@/var", "/var"], "{:?}", shown(p));
+        assert!(!p.snapshots.iter().any(|s| s.id == 257));
+        // /home's subvolume unknown (no subvol, no root): it could be the
+        // top level.
+        let l = top_home("", "rw", "");
+        let es = vec![
+            Entry {
+                path: "/".into(),
+                fstype: "btrfs".into(),
+                source: "/dev/vda2".into(),
+                device: Some("vda2".into()),
+                subvol: Some("/@".into()),
+                origin: Origin::Live { from: "/".into() },
+            },
+            Entry {
+                path: "/home".into(),
+                fstype: "btrfs".into(),
+                source: "/dev/vda2".into(),
+                device: Some("vda2".into()),
+                subvol: None,
+                origin: Origin::Live {
+                    from: "/home".into(),
+                },
+            },
+        ];
+        let d = plan(&l, &es, &facts_for(&l, &room()), &[], 10);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(
+            matches!(&d[0], Decision::Live { why, entries, .. } if entries.len() == 2 && why.contains("could be the top level")),
+            "{d:?}"
+        );
+        // Alone on its file system: that entry live, as before.
+        let d = plan(&l, &es[1..], &facts_for(&l, &room()), &[], 10);
+        assert!(
+            matches!(&d[0], Decision::Live { why, entries, .. } if entries == &["/home"] && why.contains("doesn't say which subvolume")),
+            "{d:?}"
+        );
+        // The sweep found the top level open to others: read live.
+        let mut held = room();
+        held.held = Some("its top level's root directory is open to other users".into());
+        let l = top_home(
+            r#", "root": "/""#,
+            "rw,subvolid=5,subvol=/",
+            r#", "subvol": "/""#,
+        );
+        let d = plan(&l, &entries(&l), &facts_for(&l, &held), &[], 10);
+        assert!(
+            matches!(&d[0], Decision::Live { why, .. } if why.contains("open to other users")),
             "{d:?}"
         );
     }

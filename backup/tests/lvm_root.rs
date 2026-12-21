@@ -481,7 +481,7 @@ mod linux {
                 && p.snaps[2].how == lvm::How::Classic { extents: 1 }
                 && p.snaps[3].how == lvm::How::Thin { pool: lv("pool") },
         );
-        let table: Vec<String> = snap::capture(&sp, None)
+        let table: Vec<String> = snap::capture(&sp, None, &std::collections::BTreeSet::new())
             .iter()
             .map(|c| format!("{} {}", c.path, c.how.as_str()))
             .collect();
@@ -682,6 +682,7 @@ mod linux {
                         stop: None,
                         halt: Some(&snap::lvm_live::HALT),
                         log: None,
+                        kill: true,
                     },
                     &mut |_| {},
                 )

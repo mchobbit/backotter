@@ -891,7 +891,7 @@ fn steps(
     for l in &sp.said {
         rep.note(l.clone());
     }
-    let capture = crate::snap::capture(&sp, None);
+    let capture = crate::snap::capture(&sp, None, &std::collections::BTreeSet::new());
     rep.say("what a backup captures, and how:");
     for c in &capture {
         rep.say(&format!("  {} ({}): {}", c.path, c.fstype, c.how.as_str()));

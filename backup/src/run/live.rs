@@ -94,6 +94,8 @@ pub struct System {
     awake: Option<(std::process::Child, std::process::ChildStdin)>,
     /// Where the local target's file system is mounted (synced at the end).
     target: Option<PathBuf>,
+    /// What the sweep left that the run reads live (`snap_facts`).
+    swept: sweep::Swept,
 }
 
 impl Default for System {
@@ -108,6 +110,7 @@ impl Default for System {
             lvm_snaps: snap::lvm_live::Made::default(),
             awake: None,
             target: None,
+            swept: sweep::Swept::default(),
         }
     }
 }
@@ -235,6 +238,9 @@ impl Host for System {
                 for s in &swept.removed {
                     say(&format!("swept a killed run's leftover: {s}"));
                 }
+                for s in &swept.left {
+                    say(&format!("sweep: {s}"));
+                }
                 if !swept.failed.is_empty() {
                     return Err(Stop::new(
                         Exit::Failed,
@@ -245,6 +251,7 @@ impl Host for System {
                         ),
                     ));
                 }
+                self.swept = swept;
             }
             prepare::solus_esp(say)?;
         }
@@ -437,6 +444,8 @@ impl Host for System {
     }
 
     fn snap_facts(&mut self, layout: &Value, tree: &Plan) -> snap::Facts {
+        let mut zfs = snap::zfs_live::facts(&snap::zfs::wanted(&tree.entries));
+        zfs.held.clone_from(&self.swept.zfs_live);
         snap::Facts {
             btrfs: snap::btrfs::filesystems(layout)
                 .into_iter()
@@ -444,12 +453,13 @@ impl Host for System {
                     let facts = snap::btrfs::Facts {
                         usage: btrfs_usage(&f.uuid),
                         carriers: carriers(&f.uuid),
+                        held: self.swept.btrfs_live.get(&f.uuid).cloned(),
                     };
                     (f.uuid, facts)
                 })
                 .collect(),
             swap_files: swap_files(),
-            zfs: snap::zfs_live::facts(&snap::zfs::wanted(&tree.entries)),
+            zfs,
             lvm: snap::lvm_live::facts(&snap::lvm_vgs(layout, &tree.entries)),
         }
     }
@@ -460,25 +470,53 @@ impl Host for System {
         stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<snap::Taken, Stop> {
-        let mut taken = snap::Taken::default();
-        let holt = self.paths.holt();
-        for (k, g) in sp.groups.iter().enumerate() {
-            match g {
-                snap::Group::Btrfs(p) => self.snaps.take(k, p, stamp, &mut taken, say),
-                snap::Group::Zfs(p) => self.zfs_snaps.take(p, stamp, &mut taken, say),
-                snap::Group::Lvm(p) => self.lvm_snaps.take(p, stamp, &holt, &mut taken, say),
-            }
-            .map_err(|e| {
-                Stop::new(
-                    Exit::Failed,
-                    "snapshot_failed",
-                    format!("{e}: nothing saved"),
-                )
-            })?;
-        }
+        // The watch from the first LVM snapshot made on.
         self.lvm_snaps
             .watch(sp.thin_stop_pct, snap::lvm_live::WATCH_EVERY);
+        // Every snapshot first (the views after the busy check: Run step
+        // 6), so the root's snapshot and that check are close together.
+        for (k, g) in sp.groups.iter().enumerate() {
+            match g {
+                snap::Group::Btrfs(p) => self.snaps.snap(k, p, stamp, say),
+                snap::Group::Zfs(p) => self.zfs_snaps.snap(p, stamp, say),
+                snap::Group::Lvm(p) => self.lvm_snaps.snap(p, stamp, say),
+            }
+            .map_err(|e| snapshot_failed(&e))?;
+        }
+        Ok(snap::Taken::default())
+    }
+
+    fn take_views(
+        &mut self,
+        sp: &snap::SnapPlan,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<snap::Taken, Stop> {
+        let mut taken = snap::Taken::default();
+        let holt = self.paths.holt();
+        for g in &sp.groups {
+            match g {
+                snap::Group::Btrfs(p) => self.snaps.views(p, &mut taken),
+                snap::Group::Zfs(p) => self.zfs_snaps.views(p, &mut taken),
+                snap::Group::Lvm(p) => self.lvm_snaps.views(p, &holt, &mut taken),
+            }
+            .map_err(|e| snapshot_failed(&e))?;
+        }
+        let _ = say;
         Ok(taken)
+    }
+
+    fn snapshots_left(&self) -> Vec<String> {
+        self.lvm_snaps.left()
+    }
+
+    fn still_ro(&mut self, from: &str) -> bool {
+        std::fs::read_to_string("/proc/thread-self/mountinfo").is_ok_and(|t| {
+            bko_holt::mounts::parse_mountinfo(&t)
+                .iter()
+                .rev()
+                .find(|m| m.target == from)
+                .is_some_and(|m| m.super_options.split(',').next() == Some("ro"))
+        })
     }
 
     fn release_snapshots(&mut self) -> Vec<String> {
@@ -521,6 +559,15 @@ impl Host for System {
             )
         })
     }
+}
+
+/// A snapshot or a view that couldn't be made: exit 1, nothing saved.
+fn snapshot_failed(e: &str) -> Stop {
+    Stop::new(
+        Exit::Failed,
+        "snapshot_failed",
+        format!("{e}: nothing saved"),
+    )
 }
 
 /// A sysfs number.

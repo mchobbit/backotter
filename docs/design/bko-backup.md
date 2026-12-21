@@ -578,8 +578,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
 6. **Snapshots** (see "Consistency model").  Right before: the boot file
    systems' "before" listings, then the package-manager locks checked
    again (held: exit 4, after the `post` hooks).  The snapshots, each
-   named `bko-backup-<stamp>`.  Right after: the locks checked again
-   (held: the snapshots are removed, exit 4).  Then a second dump,
+   named `bko-backup-<stamp>`, every group's before any view is mounted.
+   Right after: the locks checked again (held: the snapshots are removed,
+   exit 4); then the snapshots' views.  Then a second dump,
    compared with the first on what load builds from (tables, md, LUKS,
    LVs, subvolumes, datasets, file systems, boot entries; not sizes in
    use or times), the tool's own snapshots left out: a difference means
@@ -818,15 +819,16 @@ Per file system the run records one of:
 | Capture | When | Meaning |
 |---|---|---|
 | `snapshot` | btrfs, ZFS, LVM (below) | every file as it was at one moment (crash-consistent) |
-| `quiescent` | mounted read-only by the system, or not mounted (a hint mount) | nothing wrote it during the run |
+| `quiescent` | mounted read-only by the system (still so at steps 6 and 10; a boot or small one listed and unchanged too), or not mounted (a hint mount) | nothing wrote it during the run |
 | `live-unchanged` | read live, a boot file system or one under 2 GiB, a listing (names, sizes, mtimes, ctimes) the same before the snapshots (step 6) and after the backup (step 10) | read live, nothing changed |
 | `live` | anything else | files read at different moments |
 
 No claim spans file systems, except a ZFS pool (one `zfs snapshot` naming
 several datasets is atomic across them).  The table goes in the run's
 output, the log, `status` and system.json (`backup.capture`, below), and
-the run's last line says e.g. "3 of 4 file systems captured at one moment;
-/boot/efi was read live and did not change".
+the run's last line says e.g. "3 of 4 file systems captured at one moment
+(each its own moment; a btrfs's subvolumes one after another); /boot/efi
+was read live and did not change".
 
 - **btrfs.**  The subvolumes to snapshot are listed first, before anything
   is made.  The file system's top level (subvolid 5) is mounted in the
@@ -989,6 +991,32 @@ checks).*  How it came out, where this section left it open:
   90%, F13), `bko-holt ro-mount` of each and its `bko-backup` tag and
   activation skip; each as a `snap::Group` with its planner and maker,
   and the dump-shape filter for any device names they add.
+- The BB8 review (2026-12-21) changed, for every kind: step 6 makes every
+  group's snapshots first (`Host::take_snapshots`), checks the locks, then
+  makes their views (`Host::take_views`), so the root's snapshot and the
+  check aren't a log replay apart.  A system's read-only mount
+  (`quiescent`) is listed when it is a boot or small one, as a live read
+  is, and its superblock is read again at steps 6 and 10: found
+  read-write, it is `live` (`live-unchanged` when listed and unchanged; a
+  boot one that changed fails the run, `inconsistent:boot`); its package
+  databases are watched as a live root's.  A listing leaves out the mount
+  points under it (this namespace's mount table) and goes into what is on
+  another device but isn't one: a btrfs's nested subvolumes.  A nested
+  subvolume read live (a swap file) puts its btrfs in the third dump's
+  scope, and a package database is watched when the deepest place it is
+  under, an entry or a nested subvolume, is read from the system.  The
+  last line says each moment is its own.  btrfs: the top level a tree
+  entry read live (a swap file there) while another subvolume would be
+  snapshotted, or an entry whose subvolume the dump doesn't say (it could
+  be the top level) on a file system that is snapshotted: the whole file
+  system read live, said (the run's folder would be made in a live-read
+  source); a swap file's subvolume reached at two places is read live at
+  both.  The sweep reads a btrfs live, said, instead of failing the run,
+  when its top level's root is open to other users (not root's, or
+  writable by group or others: a user could make or move
+  `.bko-backup-snap`) or holds a `.bko-backup-snap` that isn't a run's
+  (`Swept::btrfs_live`, put in `btrfs::Facts::held`); a folder under a
+  run's `.bko-backup-snap` that isn't a run's is said and left.
 - Not yet run: the per-kind fidelity proof (fsmeta/judge on a QEMU guest:
   btrfs with root at a subvolume and at subvolid 5, snapper's read-only
   snapshots, a nested subvolume, a swap file) and F1, F5, F6, F12, F13.
@@ -1070,6 +1098,20 @@ pool of its own on a loop device).*  How it came out:
   dataset's own `/data` refused under `data`'s snapshot (`tree_hidden`),
   its snapshots released; a key unloaded is read live; a snapshot of the
   run's name made by someone else is refused and left alone.
+- The BB8 review (2026-12-21): a dataset with a `refreservation` is
+  snapshotted only when the pool keeps `room.zfs_free_pct` free after
+  each such snapshot takes min(`referenced`, `refreservation`) bytes, in
+  the tree's order, else read live, said (`zfs get` reads both).  A
+  `mountpoint=legacy` dataset whose mount has an SELinux context option
+  (fstab's: the snapshot's mount gets only the dataset's properties), and
+  any idmapped mount, is read live, said.  A `zfs snapshot` that failed
+  cleanly (an exit status) made nothing (one ioctl for every name): what
+  has the run's name then isn't the run's.  A snapshot that stays busy at
+  its destroy (a user's process in its `.zfs/snapshot` automount, outside
+  the run's namespace, which `zfs destroy` already tries to unmount) is
+  said and left; the next run's sweep says it again and reads that pool
+  live (`Swept::zfs_live`, `zfs::Facts::held`) instead of failing every
+  run until it is gone.
 - Not yet run: the ZFS fidelity proof (fsmeta/judge on `ubuntu26-zfs`,
   `void-zbm-enc`: a backup by snapshot and one by live read of the same
   quiet guest), F1 on ZFS, F13's quota case on a guest.  LVM: part 3,
@@ -1159,6 +1201,28 @@ came out:
   there already refused and left alone.  tests/run_whole.rs: the ceiling
   (nothing saved, held live, the next run passes, a ceiling after the save
   saved), the overflow before and after the save.
+- The BB8 review (2026-12-21): read live, said, an LV whose system mount
+  a snapshot's mount (a new superblock, `bko-holt ro-mount`'s fixed
+  options) would read differently: an SELinux `context=`, `fscontext=`,
+  `defcontext=` or `rootcontext=` option, `noacl` or `nouser_xattr`, an
+  idmapped mount, or ext4's `encrypt` feature (fscrypt keys belong to the
+  live superblock).  Passing the live mount's context to `ro-mount` would
+  need a holt change, left to the user.  A classic snapshot in a VG
+  whose thin pool may autoextend into the free extents (`lvmconfig`'s
+  `thin_pool_autoextend_threshold` under 100 or unreadable, or a profile
+  on the pool, `lv_profile`) is read live, said.  lvcreate and lvremove
+  are never SIGKILLed (`tool::system_term_only`: a timeout sends SIGTERM
+  and waits), and after an lvcreate that didn't succeed any of its
+  devices left suspended (the origin, `-real`, the snapshot, `-cow`; a
+  thin pool's `-tpool`) is resumed (`dmsetup resume`), said.  An LV of
+  the run's name is the run's when `lvs` says it has the tag, or when
+  `lvs` can't tell (asked 3 times) and lvcreate didn't fail cleanly.  The
+  watch starts with the first snapshot made and watches each as it is
+  made; its `lvs` has 20 s (a hung one is a failed read); a panic in it
+  sets the halt flag, said.  Release removes a killed `bko-holt
+  ro-mount`'s throwaway first (it would hold an LV snapshot open), checks
+  each LV's tag again before `lvremove`, and the ceiling note says what
+  it couldn't remove; the sweep removes the throwaways before the LVs.
 - Not yet run: the LVM fidelity proof (fsmeta/judge on `rocky10-lvm` and
   a thin-LVM guest, BB8a, which needs the user: a backup by snapshot and
   one by live read of the same quiet guest), F1 and F12 on guests.

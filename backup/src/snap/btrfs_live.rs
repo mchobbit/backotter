@@ -152,6 +152,8 @@ struct MadeFs {
     stamp_dir: Option<File>,
     /// The snapshots made, by their name (the source's subvolume ID).
     made: Vec<u64>,
+    /// Its views made.
+    viewed: bool,
 }
 
 /// What a run made, until it is released.
@@ -174,16 +176,32 @@ impl Made {
     /// # Errors
     ///
     /// Why a step failed.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the steps of the module doc, in order"
-    )]
     pub fn take(
         &mut self,
         k: usize,
         p: &FsPlan,
         stamp: &str,
         taken: &mut Taken,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        self.snap(k, p, stamp, say)?;
+        self.views(p, taken)
+    }
+
+    /// Steps 1 to 4 for group K (P) of the run STAMP: its snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Why a step failed.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the steps of the module doc, in order"
+    )]
+    pub fn snap(
+        &mut self,
+        k: usize,
+        p: &FsPlan,
+        stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let shown = format!("btrfs {}", p.uuid);
@@ -202,6 +220,7 @@ impl Made {
             stamp: stamp.to_string(),
             stamp_dir: None,
             made: Vec::new(),
+            viewed: false,
         });
         let i = self.fss.len() - 1;
         // 1. The top level.
@@ -311,6 +330,32 @@ impl Made {
             if p.snapshots.len() == 1 { "" } else { "s" },
             p.entries.join(", ")
         ));
+        Ok(())
+    }
+
+    /// Step 5 for P, once `snap` made its snapshots: the views, put in
+    /// TAKEN.
+    ///
+    /// # Errors
+    ///
+    /// Why a step failed.
+    pub fn views(&mut self, p: &FsPlan, taken: &mut Taken) -> Result<(), String> {
+        let shown = format!("btrfs {}", p.uuid);
+        let fail = |e: String| format!("{shown}: {e}");
+        let Some(i) = self.fss.iter().position(|f| f.uuid == p.uuid && !f.viewed) else {
+            return Err(fail("its snapshots weren't made".into()));
+        };
+        self.fss[i].viewed = true;
+        let (Some(top), Some(stamp_dir)) = (
+            self.fss[i].top.as_ref().and_then(|f| f.try_clone().ok()),
+            self.fss[i]
+                .stamp_dir
+                .as_ref()
+                .and_then(|f| f.try_clone().ok()),
+        ) else {
+            return Err(fail("its top level isn't held".into()));
+        };
+        let stamp = self.fss[i].stamp.clone();
         // 5. The views: one per subvolume, shared by its binds.
         let mut views: std::collections::BTreeMap<(u64, bool), View> =
             std::collections::BTreeMap::new();

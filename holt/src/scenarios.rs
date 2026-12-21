@@ -914,10 +914,10 @@ fn key_or_fail_kept(k: &str, name: &str, under: &str, kept: crate::keylink::Kept
 }
 
 /// The `echo`ed warning of a boot key step whose temporary key TMP is gone
-/// (crate::load::commands::temp_key_gone_text), for NAME on UNDER, inside
-/// its `sh -c '...'`.
-fn temp_key_gone(tmp: &str, name: &str, under: &str) -> String {
-    in_sh(&crate::load::shell_quote(&crate::load::commands::temp_key_gone_text(tmp, name, under)))
+/// (crate::load::commands::temp_key_gone_text), for NAME on UNDER whose
+/// restored key file is K (crypttab's slice SLICE), inside its `sh -c '...'`.
+fn temp_key_gone(tmp: &str, name: &str, under: &str, k: &str, slice: &str) -> String {
+    in_sh(&crate::load::shell_quote(&crate::load::commands::temp_key_gone_text(tmp, name, under, "/mnt/bko-target", k, slice)))
 }
 
 /// A boot key step's start and end around its body, inside its `sh -c

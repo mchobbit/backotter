@@ -133,11 +133,17 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
   now prints one `warning:` line (the step `warns`, so the terminal has
   it) naming the device: a keyslot of a random key nobody has may be
   left; `cryptsetup luksDump DEVICE` lists the keyslots, `cryptsetup open
-  --test-passphrase --key-slot=N DEVICE` (with `--key-file=FILE` for a key
-  file) shows whether a key the user has opens keyslot N, and
-  `cryptsetup luksKillSlot DEVICE N`, given a key that opens another
-  keyslot, removes one none opens; never the last keyslot a key the user
-  has opens. "If one is left": an earlier run may have removed it before
+  --test-passphrase --key-slot=N DEVICE` shows whether the passphrase
+  opens keyslot N, and the same with `--key-file=T/K` and crypttab's
+  `--keyfile-offset=`/`--keyfile-size=` whether the restored key file K
+  does. K's keyslot stays (the restored boot unlocks with it: crypttab,
+  GRUB's cryptodisk, the encrypt hook; tested with the passphrase alone it
+  would look like the leftover one), and so does every keyslot luksDump's
+  Tokens section names (systemd-tpm2, systemd-fido2, clevis, enrolled
+  after the restore), which neither test opens. `cryptsetup luksKillSlot
+  DEVICE N`, given a key that opens another keyslot (the passphrase it
+  asks for, or `--key-file=FILE`), removes one none of these opens; never
+  the last keyslot a key the user has opens. "If one is left": an earlier run may have removed it before
   the reboot. The exit status (0) and the cryptsetup commands run are as
   before. With the plain temporary key, the step before fails on a
   missing temporary key unless the key file opens the device already, so

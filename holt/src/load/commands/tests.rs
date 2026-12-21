@@ -14376,7 +14376,7 @@ fn temp_key_removal_warns_when_the_temporary_key_is_gone() {
     std::fs::write(&fake, format!("#!/bin/sh\necho \"cryptsetup $*\" >> {}\nexit 0\n", log.display())).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let tmp = d.path().join("keys/cryptdata").to_string_lossy().into_owned();
-    let script = temp_key_removal(&tmp, "cryptdata", "/dev/vdb3");
+    let script = temp_key_removal(&tmp, "cryptdata", "/dev/vdb3", "/mnt/bko-target", "/crypto_keyfile.bin", " --keyfile-offset=512 --keyfile-size=4096");
     let run = || {
         std::process::Command::new("sh")
             .args(["-c", &script])
@@ -14389,13 +14389,20 @@ fn temp_key_removal_warns_when_the_temporary_key_is_gone() {
     assert_eq!(o.status.code(), Some(0), "{err}");
     assert!(!log.exists(), "no cryptsetup: {}", std::fs::read_to_string(&log).unwrap_or_default());
     let w: Vec<&str> = err.lines().filter(|l| l.contains("warning:")).collect();
-    assert_eq!(w, [temp_key_gone_text(&tmp, "cryptdata", "/dev/vdb3")], "{err}");
+    assert_eq!(w, [temp_key_gone_text(&tmp, "cryptdata", "/dev/vdb3", "/mnt/bko-target", "/crypto_keyfile.bin", " --keyfile-offset=512 --keyfile-size=4096")], "{err}");
+    // The restored key file's keyslot (GRUB's cryptodisk, the encrypt
+    // hook, crypttab unlock with it) and a token's are named to keep, the
+    // key file tested with crypttab's slice, so a passphrase-only test
+    // can't make either look like the leftover one.
     for part in [
         "warning: cryptdata: the temporary key ",
         "its keyslot on /dev/vdb3, if one is left, was not removed",
         "cryptsetup luksDump /dev/vdb3",
         "cryptsetup open --test-passphrase --key-slot=N /dev/vdb3",
-        "cryptsetup luksKillSlot /dev/vdb3 N, giving a key that opens another keyslot",
+        "cryptsetup open --test-passphrase --key-slot=N --key-file=/mnt/bko-target/crypto_keyfile.bin --keyfile-offset=512 --keyfile-size=4096 /dev/vdb3 whether the restored key file /crypto_keyfile.bin does",
+        "Keep the keyslot of the restored key file: the restored system unlocks /dev/vdb3 with it.",
+        "every keyslot the Tokens section of luksDump names (systemd-tpm2, systemd-fido2, clevis)",
+        "cryptsetup luksKillSlot /dev/vdb3 N, giving a key that opens another keyslot (the passphrase it asks for, or --key-file=FILE)",
         "Never remove the last keyslot a key you have opens.",
     ] {
         assert!(w[0].contains(part), "{part}: {}", w[0]);

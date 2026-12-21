@@ -494,10 +494,12 @@ pub(crate) fn key_file_link_refusal(e: &Value, k: &str) -> Option<String> {
 /// removed, as before, and the exit status is still 0, but a `warning:`
 /// on stderr (the step `warns`, so the terminal has it) says a keyslot of
 /// a key nobody has may be left, and how to find and remove it by hand
-/// without removing the last keyslot a key the user has opens.
-fn temp_key_removal(tmp: &str, open_as: &str, under: &str) -> String {
+/// without removing the restored key file K's keyslot (under the target
+/// T, read with SLICE, crypttab's keyfile-offset/size as cryptsetup
+/// options), a token's, or the last keyslot a key the user has opens.
+fn temp_key_removal(tmp: &str, open_as: &str, under: &str, t: &str, k: &str, slice: &str) -> String {
     let (x, u) = (shell_quote(tmp), shell_quote(under));
-    let gone = shell_quote(&temp_key_gone_text(tmp, open_as, under));
+    let gone = shell_quote(&temp_key_gone_text(tmp, open_as, under, t, k, slice));
     format!(
         "if [ -e {x} ]; then {{ {}; }}; else echo {gone} >&2; fi",
         luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
@@ -505,10 +507,17 @@ fn temp_key_removal(tmp: &str, open_as: &str, under: &str) -> String {
 }
 
 /// `temp_key_removal`'s warning when the temporary key TMP is gone: one
-/// line, so the terminal shows it whole.
-pub(crate) fn temp_key_gone_text(tmp: &str, open_as: &str, under: &str) -> String {
+/// line, so the terminal shows it whole.  It names the restored key file
+/// K (T/K from the rescue system, with crypttab's slice SLICE) and says
+/// to keep its keyslot: the restored boot unlocks UNDER with it (GRUB's
+/// cryptodisk and the encrypt hook too), and a test with the passphrase
+/// alone would take it for the leftover one.  Keyslots a LUKS2 token
+/// names (systemd-cryptenroll's TPM2 or FIDO2, clevis), enrolled after
+/// the restore, no such test opens: kept too.
+pub(crate) fn temp_key_gone_text(tmp: &str, open_as: &str, under: &str, t: &str, k: &str, slice: &str) -> String {
+    let at = shell_quote(&format!("{}{k}", t.trim_end_matches('/')));
     format!(
-        "warning: {open_as}: the temporary key {tmp} is gone (most likely a reboot cleared {RUN_DIR} before the boot stage ran again), so its keyslot on {under}, if one is left, was not removed, and holds a random key nobody has. To find it: cryptsetup luksDump {under} lists the keyslots, and cryptsetup open --test-passphrase --key-slot=N {under} (with --key-file=FILE for a key file) shows whether a key you have opens keyslot N. Remove a keyslot that no key you have opens with cryptsetup luksKillSlot {under} N, giving a key that opens another keyslot. Never remove the last keyslot a key you have opens."
+        "warning: {open_as}: the temporary key {tmp} is gone (most likely a reboot cleared {RUN_DIR} before the boot stage ran again), so its keyslot on {under}, if one is left, was not removed, and holds a random key nobody has. To find it: cryptsetup luksDump {under} lists the keyslots; cryptsetup open --test-passphrase --key-slot=N {under} shows whether your passphrase opens keyslot N, and cryptsetup open --test-passphrase --key-slot=N --key-file={at}{slice} {under} whether the restored key file {k} does ({at} from the rescue system while the restored system is mounted at {t}; {k} in the restored system itself). Keep the keyslot of the restored key file: the restored system unlocks {under} with it. Keep, too, every keyslot the Tokens section of luksDump names (systemd-tpm2, systemd-fido2, clevis), which neither test opens. Remove a keyslot that none of these opens with cryptsetup luksKillSlot {under} N, giving a key that opens another keyslot (the passphrase it asks for, or --key-file=FILE). Never remove the last keyslot a key you have opens."
     )
 }
 
@@ -11470,7 +11479,7 @@ impl Builder<'_> {
                 // With the temporary key gone, a `warning:` that a
                 // keyslot of it may be left (temp_key_removal): the step
                 // `warns` for it.
-                let remove = temp_key_removal(&tmp, &open_as, &under);
+                let remove = temp_key_removal(&tmp, &open_as, &under, t, &k, &test_slice);
                 // A recorded key file it can't read: no keyslot, a
                 // warning, the temporary key removed still.  Crypttab's
                 // (GRUB's cryptodisk) or the hook's: the step fails before
@@ -11503,7 +11512,7 @@ impl Builder<'_> {
             // already), a `warning:` that a keyslot of it may be left
             // (temp_key_removal).
             out.push(
-                Cmd::new(&["sh", "-c", &temp_key_removal(&tmp, &open_as, &under)])
+                Cmd::new(&["sh", "-c", &temp_key_removal(&tmp, &open_as, &under, t, &k, &test_slice)])
                     .why(format!("{open_as}: the temporary key, removed while it still opens {under}"))
                     .key_step()
                     .warns(),

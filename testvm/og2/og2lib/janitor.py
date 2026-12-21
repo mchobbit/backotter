@@ -1,10 +1,10 @@
 """og2's janitor rows (ottergrind2.md §5.1) and the verdict its `fails` keep reads.
 
-ROWS go into testvm/janitor-rules.tsv above the general rules (first match wins:
-{HOME}/backotter-work/*-wt would take og2-wt, /bkoscratch/*-wt nothing of ours) in Phase 2
-(§18: a file OtterGrind1 syncs and uses waits); testvm/og2/phase2/ holds them and the
-janitor change, and the tests check them against the janitor's own parser and the live
-rules' order.
+ROWS are in testvm/janitor-rules.tsv above the general rules (first match wins:
+{HOME}/backotter-work/*-wt would take og2-wt, /bkoscratch/*-wt nothing of ours) since Phase 2
+(§18: a file OtterGrind1 syncs and uses waited for it; testvm/og2/phase2/ keeps the rows and
+the janitor diff as applied), and the tests check the live rules against ROWS, the janitor's
+own parser and the general rules' order, and the live janitor's og2_verdict() against ours.
 
 `fails` is BackShot2's (janitor bs2_verdict: a case's rows in runs/RUN/*.jsonl); og2's job
 dirs say theirs in KEEP/verdict.json (og2-host).  og2_verdict() is what the janitor's

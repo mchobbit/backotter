@@ -1,6 +1,7 @@
-"""og2's janitor rows and `fails` verdict (ottergrind2.md §5.1), pending in testvm/og2/phase2/ until
-Phase 2: they load with the janitor's own parser, take og2's paths above the general rules and steal
-no other rule's, and the proposed janitor diff applies and agrees with og2lib/janitor.py."""
+"""og2's janitor rows and `fails` verdict (ottergrind2.md §5.1), applied in Phase 2 (testvm/og2/phase2/):
+the live testvm/janitor-rules.tsv holds og2lib/janitor.py's ROWS right after the top infra block, they
+load with the janitor's own parser, take og2's paths above the general rules and steal no other rule's,
+and the live janitor's og2_verdict() agrees with og2lib/janitor.py's."""
 
 import fnmatch
 import importlib.machinery
@@ -46,14 +47,36 @@ class Rows(og2test.Og2Case):
         super().setUp()
         self.jan = load_janitor(os.path.join(og2test.TESTVM, "janitor"), "janitor_live")
 
-    def merged(self):
+    def block(self):
+        return ANCHOR + "\n" + "\n".join(J.lines()) + "\n"
+
+    def live(self):
+        return self.jan.load_rules(LIVE)
+
+    def without_og2(self):
+        """The live rules as they were before Phase 2: og2's block taken out."""
         with open(LIVE) as f:
             text = f.read()
-        self.assertIn(ANCHOR + "\n", text)
+        self.assertIn(self.block(), text)
         p = os.path.join(self.tmp, "rules.tsv")
         with open(p, "w") as f:
-            f.write(text.replace(ANCHOR + "\n", ANCHOR + "\n" + "\n".join(J.lines()) + "\n", 1))
+            f.write(text.replace(self.block(), ANCHOR + "\n", 1))
         return self.jan.load_rules(p)
+
+    def test_live_rules_hold_the_rows_after_the_anchor(self):
+        with open(LIVE) as f:
+            text = f.read()
+        self.assertEqual(text.count(ANCHOR + "\n"), 1)
+        self.assertIn(self.block(), text)
+        for line in J.lines():
+            self.assertEqual(text.count(line + "\n"), 1, line)
+        live = self.live()
+        og2 = {self.jan.expand(r[0]) for r in J.ROWS}
+        i = [n for n, r in enumerate(live) if r["glob"] in og2]
+        self.assertEqual(len(i), 7)
+        self.assertEqual(i, list(range(i[0], i[0] + 7)))         # one block
+        general = [n for n, r in enumerate(live) if r["kind"] != "infra" and r["glob"] not in og2]
+        self.assertLess(i[-1], min(general))                     # above every general rule
 
     def test_pending_file_is_the_rows_and_loads(self):
         p = os.path.join(PHASE2, "janitor-rules.og2.tsv")
@@ -72,7 +95,7 @@ class Rows(og2test.Og2Case):
             self.jan.load_rules(p)
 
     def test_og2_paths_go_to_og2_rows(self):
-        rules = self.merged()
+        rules = self.live()
         og2 = {self.jan.expand(r[0]) for r in J.ROWS}
         for path in ("/bkoscratch/og2/corpus", "/bkoscratch/og2/runs/og2-20261215-c1/fuzz-holt.json-001",
                      "/bkoscratch/og2/plant-gpt", "/bkoscratch/og2/warm/fuzz-nightly", "/bkoscratch/og2/vendor/fuzz-ab",
@@ -82,11 +105,11 @@ class Rows(og2test.Og2Case):
             self.assertIn(r["glob"], og2, path)
 
     def test_og2_rows_steal_nothing(self):
-        live = self.jan.load_rules(LIVE)
-        merged = self.merged()
-        for r in live:
+        before = self.without_og2()
+        live = self.live()
+        for r in before:
             s = sample(r["glob"])
-            self.assertEqual(first(merged, s)["glob"], first(live, s)["glob"], s)
+            self.assertEqual(first(live, s)["glob"], first(before, s)["glob"], s)
 
 
 class Fails(og2test.Og2Case):
@@ -108,22 +131,30 @@ class Fails(og2test.Og2Case):
         for d, want in self.cases():
             self.assertEqual(J.og2_verdict(d), want, d)
 
-    def test_proposed_janitor_diff_applies_and_agrees(self):
+    def test_live_janitor_agrees(self):
+        """Phase 2's janitor-fails.diff is in testvm/janitor: its og2_verdict() is og2lib/janitor.py's
+        rule, and `fails` asks it for a unit under OG2_RUNS and releases EXPIRED."""
+        jan = load_janitor(os.path.join(og2test.TESTVM, "janitor"), "janitor_live_fails")
+        self.assertEqual(jan.OG2_RUNS, J.OG2_RUNS)
+        self.assertEqual(jan.OG2_FINDING_DAYS, J.FINDING_DAYS)
+        for d, want in self.cases():
+            self.assertEqual(jan.og2_verdict(d), want, d)
+        with open(os.path.join(og2test.TESTVM, "janitor")) as f:
+            text = f.read()
+        self.assertIn("v = og2_verdict(p, now) if p.startswith(OG2_RUNS) else bs2_verdict(p)", text)
+        self.assertIn('elif v not in ("PASS", "FIXED", "EXPIRED"):', text)
+
+    def test_phase2_diff_is_applied(self):
+        """janitor-fails.diff, reversed, still applies to the live janitor: what Phase 2 applied is
+        the reviewed diff (patch's fuzz allowed: the faildays branch came in beside its hunk)."""
         work = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(work, "testvm"))
         shutil.copy2(os.path.join(og2test.TESTVM, "janitor"), os.path.join(work, "testvm", "janitor"))
-        r = subprocess.run(["patch", "-p1", "--quiet", "-i", os.path.join(PHASE2, "janitor-fails.diff")], cwd=work,
-                           capture_output=True, text=True)
+        r = subprocess.run(["patch", "-p1", "-R", "--dry-run", "-i", os.path.join(PHASE2, "janitor-fails.diff")],
+                           cwd=work, capture_output=True, text=True)
         if r.returncode == 127 or (r.returncode and "not found" in r.stderr):
             self.skipTest("no patch(1)")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        jan = load_janitor(os.path.join(work, "testvm", "janitor"), "janitor_patched")
-        self.assertEqual(jan.OG2_RUNS, J.OG2_RUNS)
-        for d, want in self.cases():
-            self.assertEqual(jan.og2_verdict(d), want, d)
-        with open(os.path.join(work, "testvm", "janitor")) as f:
-            self.assertIn('elif v not in ("PASS", "FIXED", "EXPIRED"):', f.read())
-
 
 if __name__ == "__main__":
     unittest.main()

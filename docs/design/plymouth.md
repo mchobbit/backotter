@@ -387,6 +387,7 @@ make-img.sh takes it from there. So new artwork needs no new slim.
 | the theme `bko`: bko.plymouth, watermark.png, and every PNG of the base's spinner theme but `emblem-warning.png` (throbber and animation frames, lock, entry, bullet, box, progress pieces) | squashfs, for the shutdown splash and for mode changes, which reload the PNGs from the current root (PL1b) | `stick/layer/usr/share/plymouth/themes/bko/` (a new directory: a drop-in, allowed by build-backotter-layer.sh:63-65); bko.plymouth and watermark.png from the repo, the spinner PNGs copied at layer build from the base (the layer is built on an overlay of `SLIM/rootfs`, build-backotter-layer.sh:58) |
 | the same theme | casper initrd | make-img.sh's appended cpio (:554-840), taken from the layer squashfs with `unsquashfs` (one copy feeds both); later cpio entries win, as the casper script patches already rely on |
 | the splash guard: `backotter-splash-guard.timer`, `.service`, `/usr/lib/backotter/splash-guard` | squashfs | `stick/layer/` (new files) |
+| the stuck-splash drop-ins: `plymouth-quit.service.d/` and `plymouth-read-write.service.d/60-backotter-stuck-splash.conf` (PL10) | squashfs | `stick/layer/` (new files) |
 | the theme choice | kernel line | `plymouth.splash=bko`: no base config file is edited, which the layer rule forbids |
 | GRUB theme (theme.txt, logo, selection pixmaps) | the ISO tree, `/boot/grub/themes/bko/` | `stick/grub/themes/bko/` in the repo, added to make-img.sh's `files` map (:861-873), so md5sum.txt and `-map` follow |
 | artwork sources (SVG) | `stick/art/` | not installed; the PNGs are committed; a new img-inputs.tsv row (`none`) |
@@ -578,6 +579,17 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   It always exits 0, so it is never a failed unit itself; a
   `plymouth-quit-wait` that fails after the kill is a real boot problem and
   shows as one. On a healthy boot it finds no daemon and does nothing.
+  PL10, 2026-12-21: with the daemon stopped at about 25 s,
+  `plymouth-quit.service` (the base's `-/usr/bin/plymouth quit`,
+  `TimeoutSec=20`) timed out at 47 s and stayed failed after the kill: the
+  `-` lets the client fail, but a client waiting on a stopped daemon never
+  ends. `plymouth-read-write.service` (the same kind of call, the default
+  90 s timeout) can fail the same way. So both get a drop-in,
+  `60-backotter-stuck-splash.conf`, that runs the base's command under
+  `timeout -k 2 15` (17 s at most, under either timeout), and the unit ends
+  ok; the layer build checks the base's commands and timeouts are still the
+  ones the drop-ins assume. A stopped daemon then holds only
+  `plymouth-quit-wait.service`, the guard's job.
 - **A unit failed** during a quiet boot: the messages were under the splash.
   RT13's launcher shows one more line on its first-notes screen when
   `systemctl --failed` is not empty, "Boot problems: N failed units (tty2:

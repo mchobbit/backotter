@@ -96,7 +96,9 @@
 #     frames, without which two-step silently shows no splash.  And the
 #     splash guard (backotter-splash-guard.timer), which quits or kills a
 #     plymouthd still there 240 s after boot, so a stuck splash can't keep
-#     the consoles dark
+#     the consoles dark; drop-ins put plymouth-quit's and
+#     plymouth-read-write's client calls under timeout(1), so a stuck daemon
+#     leaves neither unit failed
 #   - the base's /boot/initrd.img-KVER, not the packages' triggers' rebuild of
 #     it, which the layer drops (keep_base_initrd; plymouth.md)
 #   - cloud-init disabled; the ISO's package repository source removed
@@ -698,6 +700,23 @@ grep -qE '^ExecStart=.*/zram-generator --setup-device' \
 grep -qx 'ExecStartPre=-/usr/lib/backotter/lowmem-zram' \
     "$root/etc/systemd/system/systemd-zram-setup@zram0.service.d/60-backotter-lowmem.conf" 2>/dev/null ||
     die "systemd-zram-setup@zram0.service's lowmem-zram drop-in is missing, or isn't stick/layer's"
+# A stuck plymouthd must leave no failed unit (docs/design/plymouth.md,
+# "Failure visibility"; PL10): stick/layer's 60-backotter-stuck-splash.conf
+# drop-ins run the base's own plymouth-quit and plymouth-read-write commands
+# under "timeout -k 2 15", which must end (17 s) before the unit's start
+# timeout.  A base whose command or timeout differs gets them looked at again.
+for spec in "plymouth-quit:/usr/bin/plymouth quit" \
+            "plymouth-read-write:/usr/bin/plymouth update-root-fs --read-write"; do
+    u=${spec%%:*}.service cmd=${spec#*:}
+    grep -qx "ExecStart=-$cmd" "$root/usr/lib/systemd/system/$u" 2>/dev/null ||
+        die "$u's ExecStart is not \"-$cmd\": its stuck-splash drop-in replaces that command"
+    grep -qx "ExecStart=-/usr/bin/timeout -k 2 15 $cmd" \
+        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf" 2>/dev/null ||
+        die "$u's stuck-splash drop-in is missing, or isn't stick/layer's"
+    t=$(sed -n 's/^Timeout\(Start\)\{0,1\}Sec=//p' "$root/usr/lib/systemd/system/$u" | tail -n 1)
+    [[ -z $t || $t == 0 || $t == infinity || ( $t =~ ^[0-9]+s?$ && ${t%s} -gt 17 ) ]] ||
+        die "$u's start timeout ($t) is not over 17 s: its stuck-splash drop-in's client would outlast it"
+done
 vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs module for $KVER"
 [[ $vermagic == "$KVER "* ]] || die "the bcachefs module is for ${vermagic%% *}, not $KVER"
 for u in "${MASK_UNITS[@]}"; do

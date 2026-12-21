@@ -400,6 +400,34 @@ class Units(unittest.TestCase):
             self.assertIn(u, ka["Unit"]["Before"].split())
         self.assertLess(int(ka["Service"]["TimeoutStartSec"]), int(ini(TIMER)["Timer"]["OnStartupSec"]))
 
+    # The base's own start timeouts (slim-20261220: plymouth-quit.service's TimeoutSec=20;
+    # plymouth-read-write.service has none, so DefaultTimeoutStartSec=90s) and commands.
+    STUCK_SPLASH = {"plymouth-quit.service": (20, "/usr/bin/plymouth quit"),
+                    "plymouth-read-write.service": (90, "/usr/bin/plymouth update-root-fs --read-write")}
+
+    def test_a_stuck_daemon_leaves_no_plymouth_unit_failed(self):
+        # PL10 stuck2: plymouth-quit's client waited on a stopped plymouthd, the unit timed out
+        # at 20 s and stayed failed after the daemon was killed.  The drop-ins end the client
+        # first and keep the base's "-", so the unit ends ok.
+        for unit, (unit_timeout, cmd) in self.STUCK_SPLASH.items():
+            with self.subTest(unit=unit):
+                conf = UNITS / f"{unit}.d" / "60-backotter-stuck-splash.conf"
+                lines = [ln for ln in conf.read_text().splitlines() if ln and not ln.startswith("#")]
+                self.assertEqual(lines[0], "[Service]")
+                self.assertEqual(lines[1:], ["ExecStart=", f"ExecStart=-/usr/bin/timeout -k 2 15 {cmd}"])
+                m = re.fullmatch(r"ExecStart=-/usr/bin/timeout -k (\d+) (\d+) .*", lines[-1])
+                self.assertLess(int(m.group(1)) + int(m.group(2)), unit_timeout)
+                self.assertEqual(oct(conf.stat().st_mode & 0o111), "0o0")  # installed 644
+
+    def test_the_build_checks_the_base_commands_the_drop_ins_replace(self):
+        text = BUILD.read_text()
+        for unit, (_, cmd) in self.STUCK_SPLASH.items():
+            self.assertIn(f'"{unit.removesuffix(".service")}:{cmd}"', text)
+        self.assertIn('grep -qx "ExecStart=-$cmd" "$root/usr/lib/systemd/system/$u"', text)
+        self.assertIn('grep -qx "ExecStart=-/usr/bin/timeout -k 2 15 $cmd" \\\n'
+                      '        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf"', text)
+        self.assertIn("${t%s} -gt 17", text)
+
 
 @unittest.skipUnless(SH and os.path.exists("/proc/self/comm"), "needs sh and Linux's /proc/PID/comm")
 class Guard(unittest.TestCase):

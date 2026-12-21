@@ -89,8 +89,13 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     there by number (`cryptsetup luksKillSlot --key-file=FILE DEVICE M`:
     the run may no longer have the temporary key, and luksKillSlot
     checks that FILE opens another keyslot, N, so M is never the last).
-    With `--key-file` it says so only if the format stage had none: a
-    format stage's own `--key-file` in M stays, as after any boot stage.
+    It says so only if the format stage had no `--key-file`, whichever
+    kind the boot stage's step is: the stages run apart, so a boot stage
+    without `--key-file` may follow a format stage with one, whose key
+    M then holds (BackShot1's typed passphrase, say), and a format
+    stage's own `--key-file` in M stays, as after any boot stage. A
+    plan-level test ties M to the format stage's `luksFormat
+    --key-slot=`.
     Without `key-slot=` no text needs it: the format stage again makes
     a new container, and a boot stage with the file back removes the
     temporary key itself. It never says to make KEY a regular file: the

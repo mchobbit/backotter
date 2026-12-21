@@ -535,23 +535,23 @@ fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: boo
                 ),
             };
             // The format stage's key is in the first other keyslot M
-            // (luks's `format_slot`, `other_keyslots`).  A temporary key
-            // there stays: a boot stage with --key-file removes none.  It
-            // is removed by number (the run may have lost the key file)
-            // with FILE's key, which luksKillSlot asks for and the boot
-            // stage has just shown opens keyslot N, so M is never the
-            // last keyslot that opens UNDER.  A format stage's own
-            // --key-file in M stays, as it does after any boot stage.
+            // (luks's `format_slot`, `other_keyslots`; the plan-level test
+            // `a_key_slot_refusal_names_the_format_stage_keyslot` ties the
+            // two).  A temporary key there stays: a boot stage with
+            // --key-file removes none.  It is removed by number (the run
+            // may have lost the key file) with FILE's key, which
+            // luksKillSlot asks for and the boot stage has just shown
+            // opens keyslot N, so M is never the last keyslot that opens
+            // UNDER.  A format stage's own --key-file in M stays, as it
+            // does after any boot stage: the stages are run apart, and a
+            // boot stage without --key-file (`Kept::Temp`, `Kept::TempOr`)
+            // may follow a format stage with one, whose key M then holds.
+            // So the advice holds for each kind alike only if the format
+            // stage had no --key-file.
             let m = crate::load::commands::other_keyslots(n).next().unwrap_or_default();
-            let kill = format!("cryptsetup luksKillSlot --key-file=FILE {under} {m}");
-            let left = match kept {
-                Kept::Given(..) => format!(
-                    "; if the format stage had no --key-file, the temporary key stays in keyslot {m}: remove it then ({kill})"
-                ),
-                _ => format!(
-                    "; that boot stage leaves the temporary key in keyslot {m}: remove it then ({kill})"
-                ),
-            };
+            let left = format!(
+                "; if the format stage had no --key-file, the temporary key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {under} {m})"
+            );
             format!(
                 "To go on, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again; else put a key you have in keyslot {n} (cryptsetup luksAddKey --key-slot={n} --key-file=OLD {under} FILE, OLD: {old}; starting again from the format stage leaves keyslot {n} free for {k} again) and run the boot stage again with --key-file {open_as}=FILE: it then adds no keyslot of {k}, which stays as restored, and the restored boot opens {under} with FILE's key in keyslot {n}{left}"
             )
@@ -964,8 +964,14 @@ mod tests {
         // leaves: the format stage's, the first one key-slot= doesn't
         // name; only with key-slot= (the by-hand keyslot), never without.
         assert!(s.contains("the temporary key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)"), "{s}");
-        let s = or_fail("/t", "/k", "root", "/dev/vdb3", Kept::Temp(Some(0)), "B");
-        assert!(s.contains("leaves the temporary key in keyslot 1: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 1)"), "{s}");
+        // Only if the format stage had no --key-file, with each kind:
+        // a boot stage without --key-file may follow one with it, whose
+        // key keyslot 1 then holds, not a temporary key.
+        for kept in [Kept::Temp(Some(0)), Kept::TempOr("GRUB's", Some(0)), Kept::Given("/g", Some(0))] {
+            let s = or_fail("/t", "/k", "root", "/dev/vdb3", kept, "B");
+            assert!(s.contains("; if the format stage had no --key-file, the temporary key stays in keyslot 1: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 1)"), "{s}");
+            assert_eq!(s.matches("luksKillSlot").count(), 1, "{s}");
+        }
         for kept in [Kept::Temp(None), Kept::TempOr("GRUB's", None), Kept::Given("/g", None)] {
             let s = or_fail("/t", "/k", "root", "/dev/vdb3", kept, "B");
             assert!(!s.contains("luksKillSlot"), "{s}");
@@ -1188,7 +1194,7 @@ mod tests {
                     && err.contains("put a key you have in keyslot 1 (cryptsetup luksAddKey --key-slot=1 --key-file=OLD /dev/vdb3 FILE, OLD: the temporary key")
                     && err.contains("starting again from the format stage leaves keyslot 1 free for /k again")
                     && err.contains("run the boot stage again with --key-file root=FILE")
-                    && err.ends_with("in keyslot 1; that boot stage leaves the temporary key in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)\n")
+                    && err.ends_with("in keyslot 1; if the format stage had no --key-file, the temporary key stays in keyslot 0: remove it then (cryptsetup luksKillSlot --key-file=FILE /dev/vdb3 0)\n")
                     && !err.contains("start again from the format stage with")
                     && !err.contains("cryptsetup open"),
                 "{err}"

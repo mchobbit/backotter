@@ -14425,6 +14425,71 @@ fn crypttab_key_slot_goes_to_the_key_crypttab_opens_with() {
     }
 }
 
+/// A link refusal's text with crypttab's key-slot=N names the keyslot
+/// the format stage put its key in (luksFormat's --key-slot=M) as the one
+/// a temporary key stays in (crate::keylink's refused_text works M out
+/// on its own): with the temporary key alone (`Kept::Temp`) and beside
+/// GRUB's passphrase (`Kept::TempOr`), for N 0 and not 0; and only if the
+/// format stage had no --key-file, whose key M would hold instead.
+#[test]
+fn a_key_slot_refusal_names_the_format_stage_keyslot() {
+    let key = Some("/etc/keys/data.key");
+    let cryptodisk = |opt: &str| {
+        let t = swapped(
+            &sample::luks_keyfile(),
+            r#""key_file": "/etc/keys/root.key", "options": ["luks"]"#,
+            &format!(r#""key_file": "/etc/keys/root.key", "options": ["luks", "{opt}"]"#),
+        );
+        let t = swapped(
+            &t,
+            r#",
+      {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
+            "",
+        );
+        let t = swapped(
+            &t,
+            r#""mounts": []"#,
+            r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
+        );
+        swapped(
+            &t,
+            r#""grub": {"debconf""#,
+            r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
+        )
+    };
+    for n in [0u64, 1, 2] {
+        let opt = format!("key-slot={n}");
+        for (kind, layout, dev, grub) in [
+            ("temporary key", data_luks("", key, &["luks", &opt]), "/dev/vdb2", false),
+            ("GRUB's cryptodisk", cryptodisk(&opt), "/dev/vdb3", true),
+        ] {
+            let tag = format!("{kind}, {opt}");
+            let b = built_from(&layout, &[]);
+            assert!(b.problems.is_empty(), "{tag}: {:?}", b.problems);
+            let f = luks_format_of(&b);
+            let m: Vec<&String> = f.iter().filter(|a| a.starts_with("--key-slot=")).collect();
+            assert_eq!(m.len(), 1, "{tag}: {f:?}");
+            let m = m[0].trim_start_matches("--key-slot=");
+            assert_ne!(m, n.to_string(), "{tag}: {f:?}");
+            let adds = boot_key_adds(&b);
+            assert_eq!(adds.len(), 1, "{tag}: {adds:#?}");
+            assert_eq!(
+                adds[0].contains("else leave --key-file=OLD out and type the passphrase GRUB asks for"),
+                grub,
+                "{tag}: {}",
+                adds[0]
+            );
+            assert!(
+                adds[0].contains(&format!(
+                    "; if the format stage had no --key-file, the temporary key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {dev} {m})"
+                )) && adds[0].matches("luksKillSlot").count() == 1,
+                "{tag}: {}",
+                adds[0]
+            );
+        }
+    }
+}
+
 /// The boot stage's --key-file key step as the plan writes it, run by sh
 /// with a fake bko-holt (`BKO_HOLT`, as exec gives a key step) and
 /// cryptsetup (crate::keylink::or_fail, `Kept::Given`).  Crypttab's key

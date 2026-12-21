@@ -146,6 +146,20 @@ HTML plan above for the Linux stick's graphical UI:
 - **Order:** it waits until bko-rescue works; the user will say when to
   start it.  Meanwhile `--ui=pipe`'s protocol is kept fit for the GUI.
 
+**The hand-off from the splash** (2026-12-20, branch `plymouth`; not a
+decision, a rule for whoever builds the cage entry).  The Linux screen
+entries now boot quiet behind a Plymouth splash in the GUI's own
+background colour (#1F2937).  The cage entry should take over from it the
+way GDM does.  Its unit conflicts with `plymouth-quit.service` and falls
+back to it on failure.  It runs `plymouth deactivate` before cage starts,
+because cage needs DRM master on the simpledrm card.  Once the first frame
+is up it runs `plymouth quit --retain-splash`, with a 20 s timeout.  The
+splash then goes straight into the GUI, with no text console in between.
+docs/design/plymouth.md, "Hand-off to the GUI (later, not built here)",
+has the unit's lines.  On a splash entry a native driver may already have
+replaced simpledrm by then (plymouth.md, OQ19).  "Safe graphics only"
+above is the GUI's own rule and is unchanged.
+
 #### bko-rescue-gui: the pipe protocol and the skin (2026-12-19)
 
 Status: spec for the first slice, started at the user's word 2026-12-19
@@ -655,6 +669,8 @@ The cargo tests run first, on the same host, as the rescue tests do.
 
 - The boot entry, the launcher, cage, and the image layer with Python,
   PySide6 and the fonts: they wait for RT13 (bko-rescue as the console).
+  The entry's hand-off from the splash is "The hand-off from the splash",
+  above.
 - Translations, and the network UI.
 - Any change to the TUI or plain mode, and any restore logic in the GUI.
 - `--demo --ui=pipe`: later, if cheap.

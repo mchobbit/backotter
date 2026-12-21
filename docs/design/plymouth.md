@@ -18,18 +18,26 @@ Work is on branch `plymouth` (worktree `~/git/backotter-plymouth`, cut from main
 a2ac113f), at the user's request; the main machine merges it when the user says.
 Built so far (2026-12-20, not yet in any image): PL1a, PL1b, PL2, PL3 (the
 amd64 slim `slim-20261220` and the arm64 slim `slim-20261220-arm64`, both in
-`/bkoscratch/imgbuild/plymouth/`), PL4 (with the layer `layer-20261220`) and
-PL6. Linux image only (`backotter-live-linux-*.img`, from
-`stick/make-img.sh`): amd64 first, arm64 as far as the facts below allow. The
-other six platforms keep their own loaders and consoles.
+`/bkoscratch/imgbuild/plymouth/`), PL4 (with the layer `layer-20261220`;
+`layer-20261220-pl8` beside it has PL7's launcher too), PL5 (the theme in the
+initrd, the RAM copy's bar, `SCREEN` on the screen entries), PL6 (the themed
+GRUB menu), PL7 (the failed-units line, the doubled font) and PL8 (the
+`--screen` harness and its five *round* modes; a scratch `--test` image
+passed all 16 of `MODES_linux` before PL8's review fixes, 0 failed,
+`/Users/mchobbit/backotter-work/plymouth-PL8`), each with its review's
+fixes, and PL9 (these docs: boot-menu.md, ui.md, rescue-tui.md). PL1c
+(arm64 QEMU, Bigfoot) has not run, so arm64 gets no `SCREEN` words. Next:
+PL10. Linux image only (`backotter-live-linux-*.img`, from
+`stick/make-img.sh`): amd64 first, arm64 as far as the facts below allow.
+The other six platforms keep their own loaders and consoles.
 
 The plan builds on the branch `bko-rescue` (RT13, built 2026-12-19:
 the launcher on tty1, its font pick, the dry-run entry, boot-test.py's new
 `MENU`). The steps that touch the console, the entry list or boot-test.py
 (PL5, PL7, PL8) waited until `bko-rescue` was in main and main was merged
 into `plymouth`. `bko-rescue` is in main now (6c7aedc1, with
-`bko-rescue-gui`), and main is merged into `plymouth`, so PL5, PL7 and PL8
-are unblocked (PL5 still needs PL3's slim).
+`bko-rescue-gui`), and main is merged into `plymouth`; PL5, PL7 and PL8 are
+built on it.
 
 ## Today
 
@@ -398,7 +406,10 @@ packages, or a theme two-step would silently refuse, fails the build instead
 of shipping a boot that silently shows bgrt (PL1b: the firmware's logo and
 Ubuntu's). make-img.sh also `die`s unless every PNG the GRUB theme.txt names
 is in `stick/grub/themes/bko/`, since a missing or bad one costs a "Press any
-key" wait at every menu level (PL1a; "GRUB theme").
+key" wait at every menu level (PL1a; "GRUB theme"). As built (PL6): quoted
+and bare names both count, comments do not; each PNG must be 8-bit RGB or
+RGBA and not interlaced (what GRUB's png.c reads); a `NAME_*.png` box needs
+its centre piece `NAME_c.png`, and every piece that is there must pass too.
 
 **Size budget.** At most 10 MiB more in the squashfs and 6 MiB more in the
 casper initrd (today 779.3 MB and 83 MB). The run-from-RAM copy (849 MiB,
@@ -516,7 +527,11 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   `gfxpayload=keep`. Every other entry sets `gfxpayload=text` on BIOS (`pc`)
   and `keep` on EFI, so the serial entries, the `--test` top two and safe
   graphics boot BIOS in VGA text exactly as today (the risk Ubuntu's
-  `grub-gfxpayload-lists` exists for stays off them).
+  `grub-gfxpayload-lists` exists for stays off them). As built (PL6, PL5):
+  `entry TITLE ID EXTRA screen|text`; the build stops on a `screen` entry
+  with `console=` or `nomodeset`, a `text` entry with neither, or no fourth
+  argument, and a `screen` entry gets `SCREEN` after its own words. arm64's
+  entries all keep `gfxpayload=keep` and get no `SCREEN`.
 - arm64 keeps its stock `$cmdline` quirks first (make-img.sh:456-460) and gets
   `SCREEN` only if PL1c passes (OQ13).
 
@@ -557,7 +572,9 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   later, it sends SIGKILL (a SIGTERM stays pending on a stopped process).
   Every plymouth client call is wrapped in `timeout 5`. PL1b ran these steps
   by hand on a stopped daemon: the console menu came 5.4 s after the kill,
-  with 0 failed units; the units themselves are still untested (PL4, PL10).
+  with 0 failed units. PL4 built the units (unit tests in
+  `testvm/test2/tests/test_plymouth_layer.py`); no boot has run them on a
+  stuck daemon yet (PL10).
   It always exits 0, so it is never a failed unit itself; a
   `plymouth-quit-wait` that fails after the kill is a real boot problem and
   shows as one. On a healthy boot it finds no daemon and does nothing.
@@ -597,6 +614,14 @@ The patch gains, around its `cp -a` (:745):
 3. After the copy: stop the loop, `plymouth system-update --progress=100`,
    `plymouth change-mode --boot-up`.
 
+As built (PL5): the loop's percent is capped at 99 until the copy is done,
+and each line of `/run/backotter-toram-progress` is `UPTIME KIB TOTAL_KIB
+PERCENT`. The last line says 100 only when `cp` succeeded: a failed copy (a
+full tmpfs) ends the bar and the file on its real percent, and casper goes
+on as stock casper does. That last line's KIB stays a few KiB under
+TOTAL_KIB, since `.disk` is copied after the block. The prototype's 1 s
+sleep after 100% is not in it.
+
 The theme's `[system-upgrade]` section: `Title=Run from RAM`,
 `SubTitle=Copying BackOtter into memory`, `UseProgressBar=true`,
 `ProgressBarShowPercentComplete=true`, `SuppressMessages=false`.
@@ -607,8 +632,11 @@ PL1b, 2026-12-20: `change-mode --system-upgrade` and `system-update
 and with PL1b's bar at .78 and title at .85 it overlaps "Run from RAM".
 Title and bar alignment are global keys, not per mode (plugin.c:740-777). So
 the theme puts the bar higher, at `ProgressBarVerticalAlignment=.66` (the
-spinner is hidden in that mode); this is untested, and PL10's screendumps
-check it.
+spinner is hidden in that mode). PL5's QEMU screendump at 1280x800, a copy
+from a stick throttled to 40 MB/s at 42%
+(`/Users/mchobbit/backotter-work/plymouth-PL5/04-toram-bar-40MBps-42pct-t20.png`),
+shows the bar and "42% complete" clear of "Run from RAM"; PL10's
+screendumps check the other sizes.
 
 Without plymouth (serial entries) nothing changes: no loop, no new text on the
 serial line, so the serial regexes see exactly today's stream. In low-RAM mode
@@ -655,7 +683,7 @@ For whoever builds the cage entry (ui.md:134-147), the pattern GDM uses:
 - the GUI's "safe graphics only" rule (ui.md:138-140) is about the GUI; on a
   splash entry a native driver may have replaced simpledrm by then (OQ19).
 
-ui.md gets a pointer to this section in PL9.
+ui.md points here ("The 2026-12-06 decisions", PL9).
 
 ## Shutdown and reboot
 
@@ -777,6 +805,25 @@ By that rule: 640x480 gives 16x8 (80x30); 800x600 gives 20x10 (80x30);
 32x16 (120x33); 3840x2160 gives 32x16 (240x67), small on a 14-inch 4K panel
 (OQ20).
 
+PL7 (2026-12-20) added two things to `pick_font`, as OQ20 recommends:
+
+- **The doubled 32x16 first.** When `setfont -d` on Uni2-Terminus32x16
+  (64x32 cells) still leaves 80x24, it is the first pick, with the plain
+  pick after it for a kernel or setfont that refuses it; `set_font` loads
+  the first that loads. So 3840x2160 gives 120x33 and 2560x1600 80x25,
+  doubled; 2560x1440 (160x45) and 1920x1080 (120x33) stay at plain 32x16.
+  Proved in QEMU on Chopin (bochs-drm, kernel 7.3, kbd 2.9.0); screendumps in
+  `/Users/mchobbit/backotter-work/plymouth-PL7`.
+- **Stepping down.** The pick normally only goes taller than the font in
+  use. When that font already leaves less than 80x24 (the doubled one picked
+  at 2560x1600 or more, the screen since come up at 1920x1080: 60x16), the
+  pick goes by the pixels alone, smaller fonts too, so a smaller screen is
+  picked up at the launcher's next start as well.
+
+PL8's `console-font` check reads QEMU's screen size from a screendump of the
+console and wants the font this rule gives for it, and tty1's cells to be
+that screen's in that font.
+
 The kernel's built-in TER16x32 is not used: one size for every screen fails
 the 80x24 rule on small ones (OQ14).
 
@@ -826,10 +873,56 @@ and later) it writes PNGs directly.
 - In QEMU the initrd's bochs driver takes over from simpledrm during the
   splash, so the DRM hand-over is tested too.
 
+**As built (PL8, 2026-12-20).** `boot-test.py IMG MODE --screen {splash,safe}
+[--esc] [--test-args WORDS]`, amd64 Linux on one USB stick only. `splash`
+boots `other>bko-rescue` (with `--toram`, `other>bko-rescue-toram`), `safe`
+boots `other>bko-rescue-nomodeset`. Where it differs from the plan above:
+
+- The entry is made the default through the 64-byte default field
+  (`default_patches`), not `bko_entry`. `$bko_test_args` is set by writing
+  `set bko_test_args="WORDS"` over the comment line before make-img.sh's
+  `export bko_test_args`, padded to that line's length, in each copy of the
+  menu, under BIOS and UEFI alike (`test_args_patches`). WORDS is the
+  transport's word and then `--test-args`' words, 67 bytes in all; longer
+  stops the run. An image from before the plymouth branch has no such line
+  and is refused. Patches that fall in one sector are written together
+  (`sector_runs`).
+- A screendump comes every second from QEMU's start to the console's menu on
+  the serial line, and every quarter second through the power-off. Each is
+  classed by the theme's colours: `grub` (80% or more #1F2937, and the
+  logo's #2563EB in the top band), `splash` (80% or more #1F2937), `black`,
+  `text` or `other`. `frames.txt` lists them, and every frame whose class
+  changes is kept as a PNG, in `boot-MODE.screens/` beside the log.
+- Host checks for `splash`: `grub-theme`; `splash-shown` and Esc's timing
+  count only splash frames after GRUB's last frame; `splash-esc`, with
+  `--esc` (only `uefi-splash` passes it), wants the frame after Esc under
+  half #1F2937 and the frame after a second Esc the splash again;
+  `splash-shutdown`, since a splash boot powers off before its verdicts.
+  For `safe`: `safe-no-splash`. The serial boots get `serial-stream` instead
+  (amd64): GRUB's countdown and the kernel's first line on the serial line
+  before the console.
+- The guest's checks are tagged lines in `stick/linux/screen-checks.sh` (an
+  `img-inputs.tsv` `linux ... tests` row), typed after checks.sh: `[splash]`
+  `splash-boot` (the `SCREEN` words, `plymouth-start.service`'s condition
+  met, `/sys/class/tty/console/active` only `tty0`), `splash-quit` and
+  `console-font`; `[splash-toram]` `toram-progress`; `[splash-bios]`
+  `bios-simpledrm`; `[safe]` `safe-plain`; `[safe-bios]` `safe-vgacon` (VGA+
+  and no DRM card). `console-font` takes QEMU's screen size from a
+  screendump of the console ("Console font").
+- checks.sh gains `initrd-plymouth` and `plymouth-theme` (amd64, below) and
+  `serial-plain` (no `splash`; `plymouth-start.service` inactive, its
+  condition not met or the unit not found), which a `splash` boot leaves
+  out.
+
 **boot-modes.sh and img-one.sh.** Each mode below is in boot-modes.sh. Those
 marked *round* join `MODES_linux` (img-one.sh:108); the others are by hand,
 run in PL10, and any checks file of their own gets a `none` row in
-img-inputs.tsv, as the low-RAM modes' have (img-inputs.tsv:39-41).
+img-inputs.tsv, as the low-RAM modes' have (img-inputs.tsv:39-41). As built
+(PL8): the five *round* modes are boot-modes.sh's `uefi-splash` (`--screen
+splash --esc`), `uefi-secureboot-splash`, `bios-splash`, `uefi-toram-splash`
+(`--toram`) and `bios-safe` (`--screen safe`), all in `MODES_linux`. The
+by-hand ones are not boot-modes.sh modes: its header says how to run each
+with boot-test.py directly, and none has a checks file of its own.
 
 | Mode | Boots | Checks | |
 |---|---|---|---|
@@ -840,7 +933,7 @@ img-inputs.tsv, as the low-RAM modes' have (img-inputs.tsv:39-41).
 | `bios-safe` | `other>bko-rescue-nomodeset`, BIOS | no `splash`, no `quiet` in `/proc/cmdline`, plymouth skipped, vgacon (no simpledrm card) | *round* |
 | `uefi-safe` | the same, UEFI | no `splash`, no `quiet`, plymouth skipped | by hand |
 | `uefi-splash-slow` | `other>bko-rescue`, the stick throttled (QEMU `throttling.bps-total`) so kernel to console takes over 2 minutes | `failed-units` 0, `splash-quit`, the console up | by hand |
-| `uefi-splash-emergency` | `bko_test_args` adds `systemd.unit=emergency.target` | after 60 s the screendump is a text screen, not #1F2937 | by hand |
+| `uefi-splash-emergency` | `--test-args emergency`: `bko_test_args` adds systemd's short form `emergency`, since `systemd.unit=emergency.target` does not fit the 67 bytes next to the transport (PL8) | after 60 s the screendump is a text screen, not #1F2937; whether the serial getty still comes up (`systemd.wants=` adds to the boot's first unit) is PL10's to see | by hand |
 | `uefi-splash-panic` | `bko_test_args` adds a second, bogus `layerfs-path=` (casper takes the last: `parse_cmdline`, scripts/casper:32-69; PL1b) | the panic shell's text screen | by hand |
 | `uefi-splash-lowmem` | `other>bko-rescue-toram` in 2 GiB | no copy, the display-message, the console's low-RAM line | by hand |
 | `uefi-release-top-splash` | a release image's "Back up this PC" (`SCREEN`, toram, `bko.lowmem=auto`, the boot's run), with the transport | the splash, `toram-progress`, then the existing `--backup-ram` checks | by hand |
@@ -867,7 +960,10 @@ in the image.
   `plymouthd`) are not visible to that method; make-img.sh checks them at
   build time ("Make-img.sh's checks").
 - `plymouth-theme`: `/usr/share/plymouth/themes/bko/bko.plymouth`,
-  `lock.png`, `entry.png` and `bullet.png` in the root fs.
+  `lock.png`, `entry.png` and `bullet.png` in the root fs. As built (PL8,
+  amd64 only, like `initrd-plymouth`): `throbber-0001.png` too, each file
+  checked on its own and non-empty, and `ModuleName=two-step` in
+  bko.plymouth.
 - `failed-units` (checks.sh:83) must stay at 0 in every mode: plymouth's units
   on a serial boot are skipped by condition, not failed, and nothing has a
   short timeout.
@@ -1077,12 +1173,13 @@ img-publish.
 | PL10 | A `--test` image and a release image from `~/backotter-work/plymouth-wt` with the PL3 slim: all Linux boot modes, the *round* splash modes and the by-hand ones; screendumps, sizes and boot times to the user | farm |
 | PL11 | The user: look and approve; the new slim seeded as `slim-YYYYMMDD` (img-seed) and `slim` repointed on the round's hosts; then the merge into main; the image round on Bigfoot, ImgTest2 (OQ17), one BackShot1 on a testbed the user names, img-publish; the A100 and X13 by hand (look, Esc, the RAM copy, safe graphics, BIOS if the A100 can, a stopwatch from Enter to the console) | the user, Bigfoot, A100, X13 |
 
-PL1a, PL1b, PL2, PL3, PL4 and PL6 can go now. PL6 changes how the menu
-looks and gives BIOS screen entries a framebuffer, but adds no `SCREEN`
-words, so an image round in between ships no silent boot. PL5, PL7 and PL8
-waited for `bko-rescue` in main, merged into `plymouth`; that merge is done
-(main 6c7aedc1, 2026-12-20), so they can go. PL5 also needs PL3's slim
-(two-step in the initrd). PL8 lands before PL10. Source changes are made by
+PL1a, PL1b and PL2-PL9 are done (2026-12-20; status at the top); PL1c has
+not run, and PL10 is next. PL6 changes how the menu looks and gives BIOS
+screen entries a framebuffer, but adds no `SCREEN` words; PL5 adds them,
+and its build-time checks stop an image that would pair them with a slim
+or layer lacking two-step or the theme, so no image ships a silent boot.
+PL5, PL7 and PL8 waited for `bko-rescue` in main, merged into `plymouth`
+(main 6c7aedc1, 2026-12-20). Source changes are made by
 High-effort Opus subagents (project rule), and each step gets a High
 lines-review. No step touches `holt/src`, the forks or restore output, so no
 adversarial review is needed.

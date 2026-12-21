@@ -920,6 +920,33 @@ class SplashHarness(unittest.TestCase):
         self.assertIn("a second Esc: splash", checks["splash-esc"][1])
         self.assertFalse(BT.screen_checks(s, "safe", s.now() + 1, None, False)[0][1])
 
+    def test_screens_before_qmp(self):
+        # PL10: a screendump that fails before QMP has answered one (QEMU still starting, no socket
+        # yet) is not an error; one that fails after is.
+        tmp = tempfile.mkdtemp(prefix="pl10-screens-")
+        self.addCleanup(shutil.rmtree, tmp)
+        outcomes = [FileNotFoundError, ConnectionRefusedError, None, EOFError, None]
+        calls = []
+
+        def qmp(sock, command, arguments=None, timeout=30):
+            e = outcomes[len(calls)]
+            calls.append(command)
+            if e is not None:
+                raise e("not up" if e is not EOFError else "QEMU closed the socket")
+            with open(arguments["filename"], "wb") as f:
+                f.write(ppm(160, 100, (0, 0, 0)))
+            return {}
+        with mock.patch.object(BT, "qmp", qmp), mock.patch.object(BT, "SCREEN_STEP", 100):
+            s = BT.Screens(os.path.join(tmp, "q"), tmp, os.path.join(tmp, "out"), BT.time.monotonic())
+            for _ in range(500):
+                if calls:
+                    break
+                BT.time.sleep(0.01)
+            got = [s.shoot() is not None for _ in range(4)]
+            s.stop()
+        self.assertEqual(got, [False, True, False, True])
+        self.assertEqual((s.not_up, s.errors, len(s.frames)), (2, 1, 2))
+
     def test_screen_checks(self):
         class S:
             frames, esc_frames, esc_error = [], {}, ""

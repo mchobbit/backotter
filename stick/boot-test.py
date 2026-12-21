@@ -1454,7 +1454,9 @@ class Screens:
         self.esc_frames: dict[str, dict] = {}
         self.esc_error = ""
         self.frames: list[dict] = []
-        self.errors = 0
+        self.errors = 0        # failed screendumps once QMP has answered one (not_up: those before)
+        self.not_up = 0
+        self.qmp_up = False
         self.step = SCREEN_STEP
         self.shot_lock = threading.Lock()
         self.paused = threading.Event()
@@ -1500,9 +1502,14 @@ class Screens:
             t = self.now()
             try:
                 qmp(self.sock, "screendump", {"filename": self.ppm}, timeout=10)
+                self.qmp_up = True
                 w, h, px = read_ppm(self.ppm)
             except (OSError, RuntimeError, ValueError, EOFError):
-                self.errors += 1
+                # the first shot is taken as QEMU starts, before its QMP socket is up: not an error
+                if self.qmp_up:
+                    self.errors += 1
+                else:
+                    self.not_up += 1
                 return None
             f = dict(frame_kind(w, h, px), t=t, size=f"{w}x{h}", tag=tag or "", png="")
             if tag or not self.frames or self.frames[-1]["kind"] != f["kind"]:

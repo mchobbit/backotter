@@ -109,10 +109,16 @@ files without root. The rehearsal (below) is the first install and boot.
   the pool either. BackShot1 needs it: bs1-adopt installs it with apt,
   which needs the network.
 - **The image's crypttab** is only a header line.
-- **Ubiquity is still in the pool.** The pool holds
-  `ubiquity_26.04.0+mint20` and `oem-config`. The desktop's "Install Linux
-  Mint" launcher runs `sudo /usr/bin/live-installer`. Nothing found here
-  says what the Ubiquity debs are for: perhaps OEM installs.
+- **Ubiquity is still in the pool, unused.** The pool holds six related debs:
+  `ubiquity-casper`, `ubiquity`, `ubiquity-frontend-gtk`,
+  `ubiquity-ubuntu-artwork`, `oem-config` and `oem-config-gtk`. None is
+  installed in the live image, none is in the casper manifests, no package
+  outside this set depends on them (the main component's `Packages`), and
+  live-installer's code never names Ubiquity. The desktop's "Install Linux
+  Mint" launcher runs `sudo /usr/bin/live-installer`. They are not for OEM
+  installs: the boot menu's "OEM install" passes `oem-mode`, which
+  live-installer reads from `/proc/cmdline` and handles itself
+  (`perform_oem_config`). Why Mint still ships them isn't recorded.
 
 ## The installer: live-installer 2026.12.14.1
 
@@ -958,8 +964,9 @@ but for the user's comparison of the fingerprint; 6 is still open.
    installed system boots with them). holt's restore keeps them: shown in
    the scenario, and on x13 (judge.py: the restored command line is the
    source's, word for word).
-6. **Ubiquity and oem-config in the pool.** Assumed to be for OEM installs
-   only, and not a second desktop install path. Still open.
+6. **Ubiquity and oem-config in the pool.** Checked 2026-12-21: not a second
+   install path. Nothing installs or runs them, and OEM installs are
+   live-installer's own `oem-mode`. An OEM install has not been tried.
 7. **The ISO's signature.** Checked 2026-12-20: `sha256sum.txt.gpg` is a
    good signature by key `300F846BA25BAE09` (fingerprint
    `27DEB15644C6B3CF3BD7D291300F846BA25BAE09`), and the ISO matches

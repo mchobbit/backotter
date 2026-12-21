@@ -143,6 +143,8 @@ build() {   # build [HOST]
 set -euo pipefail
 export PATH=$HOME/.cargo/bin:$PATH
 B=/mnt/bko-ram/bs2all-build W=$HOME/backotter-work/$BS2_WT D=/bkoscratch/backshot2
+# (A root-owned $D, made by a step under sudo on a host that never had it, back to m's: bs2's root_mine())
+[ ! -d $D ] || [ -w $D -a -x $D ] || sudo -n chown "$(id -u):$(id -g)" $D
 rm -rf $D/bin.new && mkdir -p $D/bin.new $D/build-log
 WEAR_TAG=bs2all:build ~/backotter-work/cmp-run.sh --reserve 6 4 bash -c "
   set -euo pipefail; mkdir -p $B; cd $W

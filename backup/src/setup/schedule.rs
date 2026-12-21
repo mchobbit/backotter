@@ -24,8 +24,13 @@ pub enum Scheduler {
 
 /// The service: one run, never prompting, at low priority.  Exit 4 (a
 /// drive not plugged in, a busy system) is no failure: the timer tries
-/// again, and the journal says why.
-pub fn service_unit(exe: &str) -> String {
+/// again, and the journal says why.  Stopped (`systemctl stop`, a
+/// shutdown) as Run step 0 says: the SIGTERM to bko-backup only
+/// (`KillMode=mixed`; its stop flag stops a `pre`'s group and rustic-bko,
+/// and the `post`s owed then run, a lock still held by its holder), the
+/// SIGKILL to what is left once it ends, or `STOP_S` seconds after the
+/// SIGTERM (`stop_timeout_s`: room for every `post`).
+pub fn service_unit(exe: &str, stop_s: u64) -> String {
     format!(
         "\
 # Written by bko-backup setup; setup writes it again (docs/design/bko-backup.md).
@@ -40,8 +45,33 @@ ExecStart={exe} run
 Nice=10
 IOSchedulingClass=idle
 SuccessExitStatus=4
+KillMode=mixed
+TimeoutStopSec={stop_s}
 "
     )
+}
+
+/// The way out of a run stopped without its hooks: rustic-bko stopped,
+/// the tree and the snapshots released, the result written (systemd's
+/// default stop timeout).
+pub const STOP_BASE_S: u64 = 90;
+
+/// The service's stop timeout for HOOKS: `STOP_BASE_S`, a running `pre`'s
+/// stop (`exec::GRACE`), and each `post`'s own timeout and grace (a stopped
+/// run still runs every `post` owed, one after another).  Setup writes it
+/// from config.json's hooks: hooks changed by hand need setup again.
+pub fn stop_timeout_s(hooks: &[crate::config::Hook]) -> u64 {
+    let grace = crate::hook::exec::GRACE.as_secs();
+    let pre = if hooks.iter().any(|h| h.pre.is_some()) {
+        grace
+    } else {
+        0
+    };
+    hooks
+        .iter()
+        .filter(|h| h.post.is_some())
+        .map(|h| h.timeout_s + grace)
+        .fold(STOP_BASE_S + pre, u64::saturating_add)
 }
 
 /// The timer: daily, caught up after the machine was off, spread over an
@@ -152,16 +182,32 @@ mod tests {
 
     #[test]
     fn units() {
-        let s = service_unit("/usr/local/sbin/bko-backup");
+        let s = service_unit("/usr/local/sbin/bko-backup", 700);
         assert!(s.contains("ExecStart=/usr/local/sbin/bko-backup run\n"));
         for want in [
             "Type=oneshot",
             "Nice=10",
             "IOSchedulingClass=idle",
             "SuccessExitStatus=4",
+            "\nKillMode=mixed\n",
+            "\nTimeoutStopSec=700\n",
         ] {
             assert!(s.contains(want), "{want}");
         }
+        let hook = |pre: bool, post: bool, t: u64| crate::config::Hook {
+            name: "h".into(),
+            pre: pre.then(|| vec!["/bin/true".to_string()]),
+            post: post.then(|| vec!["/bin/true".to_string()]),
+            covers: Vec::new(),
+            timeout_s: t,
+            on_fail: crate::config::OnFail::Fail,
+        };
+        assert_eq!(stop_timeout_s(&[]), STOP_BASE_S);
+        assert_eq!(stop_timeout_s(&[hook(true, false, 3600)]), STOP_BASE_S + 10);
+        assert_eq!(
+            stop_timeout_s(&[hook(true, true, 600), hook(false, true, 3600)]),
+            STOP_BASE_S + 10 + 610 + 3610
+        );
         let t = timer_unit();
         for want in [
             "OnCalendar=daily",

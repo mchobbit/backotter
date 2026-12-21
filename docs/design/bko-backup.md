@@ -302,7 +302,8 @@ jsonout's DOCUMENTS.
 
 Run from a systemd timer (`bko-backup.timer`, daily, `Persistent=true`,
 `RandomizedDelaySec=1h`; the service `Type=oneshot`, `Nice=10`,
-`IOSchedulingClass=idle`), or from cron where there is no systemd (writes
+`IOSchedulingClass=idle`, `KillMode=mixed` and a `TimeoutStopSec` with
+room for the hooks' `post`s: see "Hooks"), or from cron where there is no systemd (writes
 `/etc/cron.d/bko-backup` where a running cron reads that directory, else
 refuses: see setup step 11).
 
@@ -460,7 +461,9 @@ root).*  Where this section left it open:
 - Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`,
   the file `bundle::verify` checks, never the `/usr/local/sbin` link
   (that is for people to type) (`Type=oneshot`, `Nice=10`, idle I/O,
-  exit 4 counted a success: the timer tries again), the timer daily,
+  exit 4 counted a success: the timer tries again; `KillMode=mixed`,
+  `TimeoutStopSec` from the hooks, since BB9's review: see "Hooks"), the
+  timer daily,
   `Persistent=true`, spread over an hour; it must be active and listed
   after `enable --now`.  Without systemd, `/etc/cron.d/bko-backup` at a
   random minute and hour, the job's output to `logger -t bko-backup`
@@ -899,9 +902,12 @@ Busy and changed, in place of BackShot1's holds:
   (`/boot` new, root's modules old) fails the run (exit 1, unchecked), as
   BackShot1 fails a run whose boot files moved.
 - Databases: a running PostgreSQL, MySQL/MariaDB or SQLite-heavy service
-  (named by its unit) whose data directory is on a `live` file system is
-  warned about at setup and in every run's result, unless a hook names
-  that unit in its `covers`.  On a `snapshot` file system its files are
+  (named by its unit) whose data directory, or another file its server
+  holds open (a WAL, a tablespace, a binlog elsewhere), is on a `live` file
+  system is warned about at setup and in every run's result, unless a
+  hook names that unit in its `covers`; one in a container (another mount
+  namespace: its paths aren't this system's) is warned about whenever
+  anything is read live.  On a `snapshot` file system its files are
   crash-consistent, which those engines recover from.
 
 *Built (BB8, part 1: backup/src/snap/ (mod.rs the plan and the capture
@@ -1309,12 +1315,14 @@ What was decided where the text above left it open:
   /usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME=/root`,
   `BKO_BACKUP_STAGE` (`pre`/`post`), `BKO_BACKUP_STAMP` (the run's log
   folder's name; a killed run's for its pending posts); folder `/`;
-  stdin `/dev/null`; no other descriptor; its own process group, and on
-  Linux SIGTERM when bko-backup dies (`PR_SET_PDEATHSIG`).  It runs in
+  stdin `/dev/null`; umask 022; no other descriptor; a session of its
+  own (its own process group, no controlling terminal), and on Linux
+  SIGTERM when bko-backup dies (`PR_SET_PDEATHSIG`).  It runs in
   the run's namespace, so a mount it makes isn't the system's.
 - Output: each line to `run.log` only (`hook NAME STAGE: LINE`), filtered
-  by the repository password (raw and URL-encoded) and bko-holt's scrubs,
-  a longer line split at 4 KiB, 10 000 lines a call; the last 3 lines go
+  by the repository password (raw and URL-encoded) and bko-holt's scrubs
+  (a line whole, up to 64 KiB), a longer line split at 4 KiB (at a
+  character's edge), 10 000 lines a call; the last 3 lines go
   in a failed call's line in the result (filtered too).  result.json's
   `hooks` lists every call: name, stage, pending, ok, end, seconds.  A process the
   hook leaves holding its output (a lock's holder) doesn't hold the call:
@@ -1370,16 +1378,97 @@ What was decided where the text above left it open:
   decides, absent keeping `config.json`'s earlier ones, said in the
   result for each server the hooks still don't cover): `sh -c 'umask 077 && mkdir -p
   /var/backups/bko-backup && DUMP > FILE.new && mv -f FILE.new FILE'`,
-  DUMP `runuser -u postgres -- pg_dumpall --clean --if-exists`,
-  `mysqldump --all-databases --single-transaction ...` or
-  `mariadb-dump ...`, `on_fail: fail`; said when that folder is left out
-  or excluded.  None for SQLite (said with the warning).  The hooks kept
+  DUMP `runuser -u postgres -- pg_dumpall --clean --if-exists [-p PORT
+  -h DIR]` (`su -s /bin/sh postgres -c '...'` where there is no
+  `runuser`: Alpine), `mysqldump --all-databases --single-transaction
+  ...` or `mariadb-dump ...` (else `mysqldump`), `on_fail: fail`; FILE
+  named after the unit (`postgresql@16-main.sql`); said when that folder
+  is left out or excluded.  A PostgreSQL's DUMP is aimed at its own port
+  and socket folder, as its data folder's `postmaster.pid` says; with
+  more than one PostgreSQL running and that file unread, or more than one
+  MySQL or MariaDB (whose clients reach the default server), or the dump
+  tool not in the hooks' `PATH`, no example is offered, said (each needs
+  a hook of its own).  None for a server in a container.  None for SQLite (said with the warning).  The hooks kept
   are shown at a terminal, each kept by default; the warnings a run would
   give are said.
 - Left out: a QEMU proof with a PostgreSQL guest (the BB9 row's guest
   proof; the no-root whole run covers F9 and F17 with real hook
   scripts); `status` showing `hooks-pending`; nothing in holt/ or the
   forks was needed.
+
+*BB9's review (2026-12-21) changed:*
+- The call: a session of its own (`setsid`, not only a process group):
+  no controlling terminal, so a command asking at `/dev/tty` (ssh, `psql`,
+  `mysql -p`) fails at once at a terminal as under the timer, never sits
+  stopped (SIGTTIN) until its timeout; umask 022 (systemd's for services;
+  the examples set their own 077); every descriptor above 2 closed at the
+  exec, those bko-backup was started with too (a caller's `flock` fd, a
+  wrapper's pipe), by `close_range(CLOSE_RANGE_CLOEXEC)`, on kernels
+  before 5.11 marked one by one up to the soft limit (at most 131072).
+- A hook's commands (`pre` and `post`, resolved, each folder on the way,
+  as named and as its links lead) must be root's (or the run's user's)
+  and writable by no one else (a sticky folder allowed): else the run
+  stops before any `pre` (exit 1 `hook_failed`, nothing saved), a dry run
+  and setup say so.  An answers file others than its owner could write,
+  or not root's (or setup's user's), is refused (exit 2): its hooks run as
+  root, its target gets the whole system.
+- Output: a line is filtered whole up to 64 KiB, then cut into 4 KiB
+  pieces at a character's edge (a secret across the old cut, or a
+  character cut into U+FFFD, is caught); each line one write.
+- Step 5: while a `pre` runs, its process group (its leader's PID and
+  start time) is in `hooks-pending`, in its `post`'s entry or one of its
+  own (`post` absent) for a hook with none; struck once the `pre` ended
+  (what it left then is its `post`'s to end).  A `pre` that ends badly
+  (an exit status, a signal) while the stop flag is set was stopped with
+  the run (systemd's stop may signal it with bko-backup): `interrupted`,
+  not `hook_failed`, no `on_fail: warn` note, not in the warning's
+  "its pre failed"; its group killed as a stopped one's.  A record that
+  failed is put back as it was (a rename done before the folder's sync
+  failed leaves no `post` whose `pre` never started).  A thread for the
+  output that can't be had: the hook's group killed and waited for, the
+  call not started.
+- Step 1: before the `post`s a killed run left, each recorded group's
+  processes still running (its leader had the parent-death SIGTERM; the
+  dump under `sh -c`, a holder, a script trapping TERM may be left) are
+  killed (SIGKILL, again until none, at most 10 s), said; a group whose
+  leader's number now belongs to a process started at another time is
+  left alone (another group); a group of that number whose new leader
+  already left isn't told apart.  Then the `post`s; entries with none
+  are struck.
+- Step 7 and the way out: a `post` is struck only once its call
+  returned; a panic among the way out's `post`s stops them there, those
+  owed left in `hooks-pending` for the next run, said.
+- The databases: a process in another mount namespace than init's (a
+  container: docker, podman, systemd-nspawn, LXC) gives its own paths:
+  marked so, named by the outermost host `.service` it runs under (else
+  its program), never offered an example, warned of when anything backed
+  up is read live (unless covered).  A server's other files (those its
+  processes, backends included, hold open outside its data folder, and
+  PostgreSQL's `pg_wal` and `pg_tblspc/*` links) are checked too: one on a
+  live file system is warned of.  Snapshot groups taken at different
+  moments aren't compared (left: a server spread over two groups).
+- The service unit: `KillMode=mixed` (a stop's SIGTERM to bko-backup
+  only: its stop flag stops the running `pre`'s group and rustic-bko; a
+  lock holder lives until the `post` that releases it; SIGKILL to what is
+  left once bko-backup ends) and `TimeoutStopSec` = 90 + 10 when there is
+  a `pre` + each `post`'s `timeout_s` + 10, from config.json's hooks as
+  setup writes them (hooks edited by hand: setup again).  A stop or a
+  shutdown may so wait for every `post` owed, each to its timeout.
+- The layout check after the snapshots names the hooks when a `pre`
+  ran: a `pre` must not change the layout (a snapshot, subvolume or LV of
+  its own, as `snapper create` or `lvcreate -s` make), or every run fails
+  `layout_changed`.
+- Left as it is, for the user: a hook runs in the run's mount namespace,
+  at its nice 10 and idle I/O class, its output on the run's pipes, and
+  under systemd in the run's unit.  A service a `post` starts itself
+  (`rc-service`, `/etc/init.d/X start`, `pg_ctl start`, unlike
+  `systemctl start`, `sv`, `dinitctl`, which hand it to the init) keeps
+  all of that: the run's stale namespace (later host mounts unseen, host
+  file systems it held pinned: an export, a LUKS close or an `lvremove`
+  busy), nice 10 and idle I/O, EPIPE on its output once the run ended,
+  and under systemd it is killed with the unit.  Until decided, a `post`
+  restarts a service through the init's client; on OpenRC, Devuan's
+  sysvinit or Slackware's rc.d a stop/start pair isn't safe.
 
 ## system.json
 

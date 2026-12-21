@@ -401,7 +401,17 @@ pub fn run(h: &mut dyn Host, o: &Options, rep: &mut Report) -> Result<usize, Sto
     if let Some(s) = ctx.hooks.as_mut() {
         if !s.owed.is_empty() {
             rep.say("the way out: the post hooks owed run now");
-            s.posts(rep);
+            // A panic among them stops them there; those still owed stay
+            // in hooks-pending for the next run (each struck only once its
+            // call ended).
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.posts(rep))).is_err() {
+                let left: Vec<String> = s.owed.iter().map(|e| e.name.clone()).collect();
+                rep.note(format!(
+                    "bko-backup panicked running the post hooks owed: {} left in {} for the next run",
+                    left.join(", "),
+                    s.file.display()
+                ));
+            }
         }
     }
     db_warnings(&ctx, rep);
@@ -868,6 +878,9 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         }),
     });
     if dry {
+        for l in crate::hook::refused(&st.config.hooks) {
+            rep.note(format!("{l}; a run stops at it"));
+        }
         for k in &st.config.hooks {
             rep.say(&format!(
                 "would run hook {}{}",
@@ -1131,8 +1144,13 @@ fn snapshot_step(
         return Err(failed(
             "layout_changed",
             format!(
-                "the layout changed between the dump and the snapshots ({}): nothing saved; the timer tries again",
-                d.join("; ")
+                "the layout changed between the dump and the snapshots ({}): nothing saved; the timer tries again{}",
+                d.join("; "),
+                if ctx.hooks.as_ref().is_some_and(|h| h.ran_pre) {
+                    " (a hook's pre ran in between: one that makes a snapshot, subvolume or LV of its own changes the layout, and fails every run)"
+                } else {
+                    ""
+                }
             ),
         ));
     }

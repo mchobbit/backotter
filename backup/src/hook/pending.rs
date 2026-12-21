@@ -3,12 +3,17 @@
 //! `post` hasn't run yet, written before the `pre` starts and rewritten as
 //! each `post` ends, so a run killed in between (SIGKILL, a crash) leaves
 //! them for the next run's preflight to run first.  In `/run`: a reboot
-//! clears it, and the services it was for start afresh with it.
+//! clears it, and the services it was for start afresh with it.  While a
+//! `pre` runs, its process group is in it too (its `post`'s entry, or one
+//! of its own for a hook with no `post`), so the next run ends what a
+//! killed run's `pre` left running before anything else; once the `pre`
+//! ended, its group is struck (what it left then is for its `post`).
 //!
 //! ```json
 //! {"format": "bko-backup-hooks-pending", "schema": 1,
 //!  "hooks": [{"name": "pg", "post": ["ARGV", ...], "timeout_s": 600,
-//!             "run": "<the run's stamp>"}, ...]}
+//!             "run": "<the run's stamp>",
+//!             "group": {"pgid": 4242, "start": 123456}}, ...]}
 //! ```
 //!
 //! In the order the `pre`s started (the `post`s run in reverse).  Root's
@@ -18,6 +23,7 @@
 //! file that isn't so, or doesn't parse, is never run: the run stops and
 //! names it.
 
+use super::exec::Group;
 use crate::config;
 use crate::state;
 use bko_holt::json::{Obj, Value};
@@ -28,14 +34,17 @@ pub const SCHEMA: u64 = 1;
 /// The biggest file read.
 pub const MAX: u64 = 1 << 20;
 
-/// One `post` owed.
+/// One `post` owed, or a `pre` running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
-    pub post: Vec<String>,
+    /// None: a hook with no `post`, its `pre` running (`group`).
+    pub post: Option<Vec<String>>,
     pub timeout_s: u64,
     /// The stamp of the run that started its `pre` (`BKO_BACKUP_STAMP`).
     pub run: String,
+    /// Its `pre`'s process group while the `pre` runs.
+    pub group: Option<Group>,
 }
 
 /// The file's text for ENTRIES.
@@ -45,9 +54,18 @@ pub fn render(entries: &[Entry]) -> String {
         .map(|e| {
             Obj::new()
                 .set("name", e.name.as_str())
-                .set("post", e.post.clone())
+                .set_some("post", e.post.clone().map(Value::from))
                 .set("timeout_s", e.timeout_s)
                 .set("run", e.run.as_str())
+                .set_some(
+                    "group",
+                    e.group.map(|g| {
+                        Obj::new()
+                            .set("pgid", u64::from(g.pgid.unsigned_abs()))
+                            .set("start", g.start)
+                            .build()
+                    }),
+                )
                 .build()
         })
         .collect();
@@ -98,7 +116,7 @@ fn entry(e: &Value) -> Result<Entry, String> {
     };
     if let Some((k, _)) = o
         .iter()
-        .find(|(k, _)| !matches!(k.as_str(), "name" | "post" | "timeout_s" | "run"))
+        .find(|(k, _)| !matches!(k.as_str(), "name" | "post" | "timeout_s" | "run" | "group"))
     {
         return Err(format!("unknown key {k:?}"));
     }
@@ -106,20 +124,49 @@ fn entry(e: &Value) -> Result<Entry, String> {
     if run.is_empty() || run.chars().any(|c| c.is_control() || c == '/') {
         return Err("no run stamp".into());
     }
-    // The same checks as config.json's, through its own reader.
+    let group = match e.get("group") {
+        None => None,
+        Some(g) => Some(group(g)?),
+    };
+    // The same checks as config.json's, through its own reader (a running
+    // pre's entry with no post checked as a hook with a pre).
     let as_hook = Obj::new()
         .set_some("name", e.get("name").cloned())
         .set_some("post", e.get("post").cloned())
+        .set_some(
+            "pre",
+            (e.get("post").is_none() && group.is_some())
+                .then(|| Value::from(vec!["/".to_string()])),
+        )
         .set_some("timeout_s", e.get("timeout_s").cloned())
         .build();
     let h = config::hook(&as_hook, "it")?;
-    let post = h.post.ok_or("no post")?;
+    if h.post.is_none() && group.is_none() {
+        return Err("no post".into());
+    }
     Ok(Entry {
         name: h.name,
-        post,
+        post: h.post,
         timeout_s: h.timeout_s,
         run: run.to_string(),
+        group,
     })
+}
+
+fn group(g: &Value) -> Result<Group, String> {
+    let ok = g.as_object().is_some_and(|o| {
+        o.iter()
+            .all(|(k, _)| matches!(k.as_str(), "pgid" | "start"))
+    });
+    let pgid = g
+        .get("pgid")
+        .and_then(Value::as_u64)
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n > 1);
+    match (ok, pgid, g.get("start").and_then(Value::as_u64)) {
+        (true, Some(pgid), Some(start)) => Ok(Group { pgid, start }),
+        _ => Err("group: {\"pgid\": a process group past 1, \"start\": its leader's start}".into()),
+    }
 }
 
 fn split(file: &Path) -> Result<(&Path, &str), String> {
@@ -172,13 +219,14 @@ mod tests {
     fn e(name: &str) -> Entry {
         Entry {
             name: name.into(),
-            post: vec![
+            post: Some(vec![
                 "/usr/bin/systemctl".into(),
                 "start".into(),
                 "x.service".into(),
-            ],
+            ]),
             timeout_s: 60,
             run: "20261221-120000".into(),
+            group: None,
         }
     }
 
@@ -221,6 +269,36 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(read(&f).unwrap_err().contains("open to other users"));
+    }
+
+    #[test]
+    fn a_running_pre_s_group() {
+        let g = Group {
+            pgid: 4242,
+            start: 99,
+        };
+        let with = Entry {
+            group: Some(g),
+            ..e("a")
+        };
+        let bare = Entry {
+            post: None,
+            group: Some(g),
+            ..e("dump")
+        };
+        let text = render(&[with.clone(), bare.clone()]);
+        assert!(text.contains("\"pgid\": 4242"), "{text}");
+        assert_eq!(parse(&text).unwrap(), [with, bare.clone()]);
+        let one = render(&[bare]);
+        for (text, why) in [
+            (one.replace("4242", "1"), "past 1"),
+            (one.replace("\"start\"", "\"when\""), "group:"),
+            (one.replace("\"group\"", "\"gone\""), "unknown key"),
+        ] {
+            let e = parse(&text).expect_err(&text);
+            assert!(e.contains(why), "{e} (wanted {why}) in {text}");
+        }
+        // No post and no group: refused below ("neither pre nor post").
     }
 
     #[test]

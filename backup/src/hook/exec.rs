@@ -1,22 +1,31 @@
 //! One hook command (docs/design/bko-backup.md, "Hooks"): run as root (the
 //! run's own user), no shell (`sh -c` only when the hook says so), in the
 //! run's mount namespace, its environment only `PATH`, `HOME`,
-//! `BKO_BACKUP_STAGE` and `BKO_BACKUP_STAMP`, its folder `/`, standard
-//! input empty, no other file of the run's open in it (every one the run
-//! opens is close-on-exec), the parent-death signal rustic-bko's calls get
-//! (decision 6), and a process group of its own: a timeout, or the run's
-//! stop flag for a `pre`, stops the whole group (SIGTERM, then SIGKILL
-//! `GRACE` later), and what the group left is killed after it.
+//! `BKO_BACKUP_STAGE` and `BKO_BACKUP_STAMP`, its folder `/`, umask 022,
+//! standard input empty, no other descriptor (every one above 2 is closed
+//! at its exec, those bko-backup was started with too), the parent-death
+//! signal rustic-bko's calls get (decision 6), and a session of its own (no
+//! controlling terminal: a command that asks at `/dev/tty` fails at once,
+//! as under the timer, never waits stopped): a timeout, or the run's stop
+//! flag for a `pre`, stops its whole process group (SIGTERM, then SIGKILL
+//! `GRACE` later), and what the group left is killed after it.  A `pre`
+//! that ends badly while the stop flag is set was stopped with the run
+//! (systemd's stop may signal it along with bko-backup).
 //!
-//! Its standard output and error go to the run's log, a line at a time,
-//! each through the run's `Redactor` (the repository's password, a REST
-//! login's, bko-holt's scrubs: no secret reaches a log through a hook),
-//! `LOG_LINES` of them at most, the last `TAIL` kept for the result.  A
-//! lock-style hook may leave a process holding its lock, and that process
-//! its output: the call ends when the hook's own process does, waits
-//! `OUTPUT_GRACE` for its output to close, then leaves the reading to
-//! threads of its own (what it writes later still goes to the log), never
-//! closing the pipes on it (a holder that writes would die of SIGPIPE).
+//! Its standard output and error go to the run's log, a line at a time
+//! (one write each), each through the run's `Redactor` (the repository's
+//! password, a REST login's, bko-holt's scrubs: no secret reaches a log
+//! through a hook) before a long line is cut into `LINE_MAX` pieces (at a
+//! character's edge), `LOG_LINES` of them at most, the last `TAIL` kept for
+//! the result.  A lock-style hook may leave a process holding its lock, and
+//! that process its output: the call ends when the hook's own process
+//! does, waits `OUTPUT_GRACE` for its output to close, then leaves the
+//! reading to threads of its own (what it writes later still goes to the
+//! log), never closing the pipes on it (a holder that writes would die of
+//! SIGPIPE).
+//!
+//! `end_group` ends what a killed run's `pre` left running (its group, as
+//! `hooks-pending` recorded it), before the next run's pending `post`s.
 
 use crate::rustic::redact::Redactor;
 use std::collections::VecDeque;
@@ -40,6 +49,11 @@ pub const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 pub const LOG_LINES: usize = 10_000;
 /// The longest line written (a longer one goes on in the next).
 pub const LINE_MAX: usize = 4096;
+/// The longest line filtered whole (a longer one is filtered in pieces of
+/// this size: a secret across their edge isn't caught).
+pub const READ_MAX: usize = 64 * 1024;
+/// The umask a hook starts with (systemd's default for services).
+pub const UMASK: u32 = 0o022;
 /// The last lines kept for the result.
 pub const TAIL: usize = 3;
 
@@ -106,6 +120,18 @@ pub struct Cmd<'a> {
     /// The run's log.
     pub log: Option<&'a std::fs::File>,
     pub redactor: &'a Arc<Redactor>,
+    /// Told the hook's process group once it is started (for
+    /// `hooks-pending`: a killed run's `pre` is ended by the next run).
+    pub spawned: Option<&'a dyn Fn(Group)>,
+}
+
+/// A hook's process group: its leader's PID (the group's ID) and the
+/// leader's start time (clock ticks since boot, `/proc/PID/stat`'s 22nd
+/// field), so a number used again by another process is told apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Group {
+    pub pgid: i32,
+    pub start: u64,
 }
 
 /// What a call gave.
@@ -147,29 +173,81 @@ pub fn resolve(argv0: &str) -> Result<PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use std::ffi::{c_int, c_ulong};
+    use std::ffi::{c_int, c_long, c_uint, c_ulong};
     pub(super) const SIGTERM: c_int = 15;
     pub(super) const SIGKILL: c_int = 9;
     const PR_SET_PDEATHSIG: c_int = 1;
     const ESRCH: i32 = 3;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    /// `close_range(2)` (Linux 5.11 for its `CLOEXEC` flag): the same number
+    /// on every architecture.
+    const SYS_CLOSE_RANGE: c_long = 436;
+    const CLOSE_RANGE_CLOEXEC: c_uint = 1 << 2;
+    const RLIMIT_NOFILE: c_int = 7;
+    /// Where `close_range` can't, the descriptors marked one by one, up to
+    /// the soft limit but at most this many.
+    const FD_LOOP_MAX: c_ulong = 1 << 17;
 
-    // SAFETY: getppid(2), setpgid(2) and kill(2) take integers and no
-    // pointer, so they are safe to call; prctl(2) is variadic in every
-    // Linux libc.
-    unsafe extern "C" {
-        safe fn getppid() -> c_int;
-        safe fn setpgid(pid: c_int, pgid: c_int) -> c_int;
-        pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
-        fn prctl(option: c_int, ...) -> c_int;
+    #[repr(C)]
+    struct Rlimit {
+        cur: c_ulong,
+        max: c_ulong,
     }
 
-    /// In the child, between fork and exec: a process group of its own,
-    /// SIGTERM when the parent (PARENT) dies, an error should it be gone
-    /// already.  Only async-signal-safe calls, no allocation.
+    // SAFETY: getppid(2), setsid(2), umask(2) and kill(2) take integers
+    // and no pointer, so they are safe to call; prctl(2), fcntl(2) and
+    // syscall(2) are variadic in every Linux libc; getrlimit(2) writes the
+    // struct it is given.
+    unsafe extern "C" {
+        safe fn getppid() -> c_int;
+        safe fn setsid() -> c_int;
+        safe fn umask(mask: c_uint) -> c_uint;
+        pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn prctl(option: c_int, ...) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn syscall(n: c_long, ...) -> c_long;
+        fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+    }
+
+    /// Every descriptor above 2 closed at the exec (those bko-backup was
+    /// started with included: a caller's `flock` or pipe is no hook's).
+    /// Async-signal-safe, no allocation.
+    fn cloexec_above_2() {
+        let first: c_uint = 3;
+        // SAFETY: close_range takes three integers; with
+        // CLOSE_RANGE_CLOEXEC it only marks descriptors.
+        let rc = unsafe { syscall(SYS_CLOSE_RANGE, first, c_uint::MAX, CLOSE_RANGE_CLOEXEC) };
+        if rc == 0 {
+            return;
+        }
+        let mut r = Rlimit { cur: 0, max: 0 };
+        // SAFETY: R is a live struct of getrlimit's layout.
+        let top = if unsafe { getrlimit(RLIMIT_NOFILE, &raw mut r) } == 0 {
+            r.cur.min(FD_LOOP_MAX)
+        } else {
+            1024
+        };
+        let top = c_int::try_from(top).unwrap_or(c_int::MAX);
+        for fd in 3..top {
+            // SAFETY: F_SETFD takes one int; an fd not open gives EBADF.
+            unsafe {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+        }
+    }
+
+    /// In the child, between fork and exec: a session of its own (its own
+    /// process group, no controlling terminal), `UMASK`, no other
+    /// descriptor past the exec, SIGTERM when the parent (PARENT) dies, an
+    /// error should it be gone already.  Only async-signal-safe calls, no
+    /// allocation.
     pub(super) fn child(parent: c_int) -> std::io::Result<()> {
-        if setpgid(0, 0) != 0 {
+        if setsid() < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        umask(super::UMASK);
+        cloexec_above_2();
         // SAFETY: PR_SET_PDEATHSIG takes one unsigned long, the signal;
         // the call reads no memory of ours.
         let rc = unsafe { prctl(PR_SET_PDEATHSIG, c_ulong::from(SIGTERM.unsigned_abs())) };
@@ -188,17 +266,99 @@ mod sys {
     use std::ffi::c_int;
     pub(super) const SIGTERM: c_int = 15;
     pub(super) const SIGKILL: c_int = 9;
-    // SAFETY: setpgid(2) and kill(2) take integers and no pointer.
+    // SAFETY: setsid(2), umask(2) and kill(2) take integers and no
+    // pointer (mode_t is 16 bits on the BSDs and macOS).
     unsafe extern "C" {
-        safe fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+        safe fn setsid() -> c_int;
+        safe fn umask(mask: u16) -> u16;
         pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
     }
 
     pub(super) fn child(_parent: c_int) -> std::io::Result<()> {
-        if setpgid(0, 0) != 0 {
+        if setsid() < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        umask(0o022);
         Ok(())
+    }
+}
+
+/// SIG to the process group PID leads (never to "every process", -1, or
+/// this one's own group, 0).
+fn kill_group(pid: i32, sig: std::ffi::c_int) {
+    if pid > 1 {
+        sys::kill(-pid, sig);
+    }
+}
+
+/// PID's process group, start time and whether it is a zombie, from
+/// `PROC/PID/stat` (Linux's).
+fn stat_of(proc: &Path, pid: &str) -> Option<(i32, u64, bool)> {
+    let s = std::fs::read_to_string(proc.join(pid).join("stat")).ok()?;
+    // pid (comm) state ppid pgrp ...: comm may hold spaces and ')'.
+    let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
+    let zombie = matches!(f.first().copied(), Some("Z" | "X"));
+    Some((f.get(2)?.parse().ok()?, f.get(19)?.parse().ok()?, zombie))
+}
+
+/// The group a hook started as PID leads (it is its session's leader).
+fn group_of(pid: i32) -> Option<Group> {
+    let (_, start, _) = stat_of(Path::new("/proc"), &pid.to_string())?;
+    Some(Group { pgid: pid, start })
+}
+
+/// G's members still running under PROC: the processes of its group
+/// started no earlier than its leader; none when the leader's number is
+/// another process's now (a group is never given a number in use, so a
+/// group of that number with its leader gone is G's, but for a new process
+/// of that number that made a group and left: not guarded against).
+fn members(proc: &Path, g: Group) -> Vec<i32> {
+    if g.pgid <= 1 {
+        return Vec::new();
+    }
+    if stat_of(proc, &g.pgid.to_string()).is_some_and(|(_, start, _)| start != g.start) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(proc) else {
+        return Vec::new();
+    };
+    let mut out: Vec<i32> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let pid = name.to_str()?;
+            let n: i32 = pid.parse().ok()?;
+            let (pgrp, start, zombie) = stat_of(proc, pid)?;
+            (pgrp == g.pgid && start >= g.start && !zombie).then_some(n)
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Ends what a killed run's hook left running in its group G (its leader
+/// had the parent-death SIGTERM; a dump under `sh -c`, a lock holder or a
+/// script that traps it may be left): SIGKILL to each member, again until
+/// none is left or `GRACE` has passed.  The members killed, and those still
+/// there (in the kernel's hands).  Never this process, never group 1.
+pub fn end_group(g: Group) -> (Vec<i32>, Vec<i32>) {
+    let me = i32::try_from(std::process::id()).unwrap_or(0);
+    let proc = Path::new("/proc");
+    let mut killed = std::collections::BTreeSet::new();
+    let until = Instant::now() + GRACE;
+    loop {
+        let m: Vec<i32> = members(proc, g).into_iter().filter(|p| *p != me).collect();
+        if m.is_empty() {
+            return (killed.into_iter().collect(), Vec::new());
+        }
+        if Instant::now() >= until {
+            return (killed.into_iter().collect(), m);
+        }
+        for p in &m {
+            sys::kill(*p, sys::SIGKILL);
+            killed.insert(*p);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -212,24 +372,36 @@ struct Shared {
 }
 
 impl Shared {
+    /// One line of the log: `TIME PREFIX LINE`, in one write (another
+    /// call's readers, or the run's own lines, never land inside it).
+    fn write(&self, l: &str) {
+        let text = format!("{} {}{l}\n", bko_holt::timestamp(), self.prefix);
+        if let Ok(mut g) = self.log.lock() {
+            if let Some(f) = g.as_mut() {
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+    }
+
+    /// RAW, a line read (up to `READ_MAX` bytes), filtered whole, then
+    /// kept in pieces of at most `LINE_MAX` bytes.
     fn line(&self, raw: &[u8]) {
         let text = String::from_utf8_lossy(raw);
         let line = self.redactor.line(text.trim_end_matches(['\n', '\r']));
+        for piece in pieces(&line, LINE_MAX) {
+            self.piece(piece);
+        }
+    }
+
+    fn piece(&self, line: &str) {
         let n = self.lines.fetch_add(1, Ordering::SeqCst);
-        if n <= LOG_LINES {
-            let l = if n == LOG_LINES {
-                "(more output, not kept)".to_string()
-            } else {
-                line.clone()
-            };
-            if let Ok(mut g) = self.log.lock() {
-                if let Some(f) = g.as_mut() {
-                    let _ = writeln!(f, "{} {}{l}", bko_holt::timestamp(), self.prefix);
-                }
-            }
+        match n.cmp(&LOG_LINES) {
+            std::cmp::Ordering::Less => self.write(line),
+            std::cmp::Ordering::Equal => self.write("(more output, not kept)"),
+            std::cmp::Ordering::Greater => {}
         }
         if let Ok(mut t) = self.tail.lock() {
-            t.push_back(line);
+            t.push_back(line.to_string());
             if t.len() > TAIL {
                 t.pop_front();
             }
@@ -237,19 +409,61 @@ impl Shared {
     }
 }
 
-/// Reads PIPE to its end, a line at a time (at most `LINE_MAX` bytes),
-/// then says so on DONE.
+/// LINE cut into pieces of at most MAX bytes, each at a character's edge
+/// (an empty line is one empty piece).
+fn pieces(line: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while rest.len() > max {
+        let mut at = max;
+        while !rest.is_char_boundary(at) {
+            at -= 1;
+        }
+        let (a, b) = rest.split_at(at);
+        out.push(a);
+        rest = b;
+    }
+    out.push(rest);
+    out
+}
+
+/// How many bytes at RAW's end begin a character that goes on past it.
+fn cut_char(raw: &[u8]) -> usize {
+    match std::str::from_utf8(raw) {
+        Err(e) if e.error_len().is_none() => raw.len() - e.valid_up_to(),
+        _ => 0,
+    }
+}
+
+/// Reads PIPE to its end, a line at a time (at most `READ_MAX` bytes, a
+/// character cut at that edge carried to the next), then says so on DONE.
 fn read(pipe: impl Read, s: &Shared, done: &mpsc::Sender<()>) {
     let mut r = std::io::BufReader::new(pipe);
     let mut raw = Vec::new();
+    let mut carry = Vec::new();
     loop {
         raw.clear();
-        match r.by_ref().take(LINE_MAX as u64).read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => s.line(&raw),
+        raw.append(&mut carry);
+        let room = (READ_MAX - raw.len()) as u64;
+        match r.by_ref().take(room).read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => {
+                if !raw.is_empty() {
+                    s.line(&raw);
+                }
+                break;
+            }
+            Ok(_) => {
+                if raw.len() >= READ_MAX && !raw.ends_with(b"\n") {
+                    let keep = cut_char(&raw);
+                    carry.extend_from_slice(&raw[raw.len() - keep..]);
+                    raw.truncate(raw.len() - keep);
+                }
+                s.line(&raw);
+            }
         }
     }
     raw.fill(0);
+    carry.fill(0);
     let _ = done.send(());
 }
 
@@ -270,8 +484,8 @@ fn command(exe: &Path, c: &Cmd<'_>) -> std::process::Command {
         .stderr(Stdio::piped());
     let parent = i32::try_from(std::process::id()).unwrap_or(0);
     // SAFETY: the closure runs in the child between fork and exec and
-    // makes only async-signal-safe calls (setpgid, prctl, getppid),
-    // allocating nothing.
+    // makes only async-signal-safe calls (setsid, umask, close_range or
+    // fcntl, getrlimit, prctl, getppid), allocating nothing.
     unsafe {
         cmd.pre_exec(move || sys::child(parent));
     }
@@ -309,12 +523,12 @@ fn wait(
                     None
                 };
                 if let Some(why) = why {
-                    sys::kill(-pid, sys::SIGTERM);
+                    kill_group(pid, sys::SIGTERM);
                     stopping = Some((why, now));
                 }
             }
             Some((_, at)) if !killed && now.duration_since(*at) >= GRACE => {
-                sys::kill(-pid, sys::SIGKILL);
+                kill_group(pid, sys::SIGKILL);
                 killed = true;
             }
             Some(_) => {}
@@ -324,9 +538,48 @@ fn wait(
     };
     if stopping.is_some() {
         // What its group left (a lock's holder): a stopped hook keeps none.
-        sys::kill(-pid, sys::SIGKILL);
+        kill_group(pid, sys::SIGKILL);
     }
     (stopping.map(|(why, _)| why), status)
+}
+
+/// The end a call is told as, from what `wait` gave: why it was stopped,
+/// else its status; one that didn't pass while the run's stop flag was set
+/// (`STOP_SET`) was stopped with the run (systemd's stop, its control
+/// group's SIGTERM, reaches the hook with bko-backup), whatever it says.
+fn settle(
+    stopping: Option<End>,
+    status: std::io::Result<std::process::ExitStatus>,
+    stop_set: bool,
+) -> End {
+    use std::os::unix::process::ExitStatusExt;
+    let end = match (stopping, status) {
+        (Some(why), _) => return why,
+        (None, Ok(s)) => match (s.code(), s.signal()) {
+            (Some(code), _) => End::Exit(code),
+            (None, Some(sig)) => End::Signal(sig),
+            (None, None) => End::Signal(0),
+        },
+        (None, Err(e)) => End::NotStarted(format!("couldn't be waited for: {e}")),
+    };
+    if stop_set && !end.ok() {
+        End::Stopped
+    } else {
+        end
+    }
+}
+
+/// Starts a thread reading PIPE into S, telling DONE at its end.
+fn reader(
+    pipe: impl Read + Send + 'static,
+    s: &Arc<Shared>,
+    done: &mpsc::Sender<()>,
+) -> std::io::Result<()> {
+    let (s, d) = (Arc::clone(s), done.clone());
+    std::thread::Builder::new()
+        .name("hook-output".into())
+        .spawn(move || read(pipe, &s, &d))
+        .map(|_| ())
 }
 
 /// Runs C to its end (spawned from the calling thread, whose death the
@@ -340,24 +593,15 @@ pub fn run(c: &Cmd<'_>) -> Outcome {
         tail: Mutex::new(VecDeque::new()),
         lines: AtomicUsize::new(0),
     });
-    let note = |s: &Shared, l: &str| {
-        if let Ok(mut g) = s.log.lock() {
-            if let Some(f) = g.as_mut() {
-                let _ = writeln!(f, "{} {}{l}", bko_holt::timestamp(), s.prefix);
-            }
-        }
-    };
-    note(
-        &shared,
-        &c.redactor.line(&format!("$ {}", c.argv.join(" "))),
-    );
+    shared.write(&c.redactor.line(&format!("$ {}", c.argv.join(" "))));
     let not_started = |why: String| Outcome {
         end: End::NotStarted(why),
         secs: 0,
         tail: Vec::new(),
         left_open: false,
     };
-    if c.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+    let stop_set = || c.stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    if stop_set() {
         return Outcome {
             end: End::Stopped,
             ..not_started(String::new())
@@ -375,30 +619,46 @@ pub fn run(c: &Cmd<'_>) -> Outcome {
     let pid = i32::try_from(child.id()).unwrap_or(0);
     let (tx, rx) = mpsc::channel();
     let mut readers = 0;
-    if let Some(o) = child.stdout.take() {
-        let (s, d) = (Arc::clone(&shared), tx.clone());
-        std::thread::spawn(move || read(o, &s, &d));
-        readers += 1;
-    }
-    if let Some(e) = child.stderr.take() {
-        let (s, d) = (Arc::clone(&shared), tx.clone());
-        std::thread::spawn(move || read(e, &s, &d));
-        readers += 1;
+    let mut no_thread = None;
+    for pipe in [
+        child
+            .stdout
+            .take()
+            .map(|o| Box::new(o) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|e| Box::new(e) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match reader(pipe, &shared, &tx) {
+            Ok(()) => readers += 1,
+            Err(e) => no_thread = Some(e),
+        }
     }
     drop(tx);
+    if let Some(e) = no_thread {
+        // No thread to read its output (the system's limit): it never
+        // outlives its call.
+        kill_group(pid, sys::SIGKILL);
+        let _ = child.wait();
+        let o = not_started(format!("no thread for its output: {e}; stopped"));
+        shared.write(&o.end.to_string());
+        return o;
+    }
+    if let (Some(tell), Some(g)) = (c.spawned, group_of(pid)) {
+        tell(g);
+    }
     let (stopping, status) = wait(&mut child, pid, c, start);
-    let end = match (stopping, status) {
-        (Some(why), _) => why,
-        (None, Ok(s)) => {
-            use std::os::unix::process::ExitStatusExt;
-            match (s.code(), s.signal()) {
-                (Some(code), _) => End::Exit(code),
-                (None, Some(sig)) => End::Signal(sig),
-                (None, None) => End::Signal(0),
-            }
-        }
-        (None, Err(e)) => End::NotStarted(format!("couldn't be waited for: {e}")),
-    };
+    let stopped_here = stopping.is_some();
+    let end = settle(stopping, status, stop_set());
+    if end == End::Stopped && !stopped_here {
+        // Stopped with the run: what its group left goes too, as `wait`
+        // does for a group it stopped.
+        kill_group(pid, sys::SIGKILL);
+    }
     // Its output closes with it, unless a process it left holds it.
     let until = Instant::now() + OUTPUT_GRACE;
     let mut closed = 0;
@@ -416,23 +676,57 @@ pub fn run(c: &Cmd<'_>) -> Outcome {
         .map(|t| t.iter().cloned().collect())
         .unwrap_or_default();
     let secs = start.elapsed().as_secs();
-    note(
-        &shared,
-        &format!(
-            "{end} ({secs} s){}",
-            if left_open {
-                "; a process it left holds its output, which goes on into this log"
-            } else {
-                ""
-            }
-        ),
-    );
+    shared.write(&format!(
+        "{end} ({secs} s){}",
+        if left_open {
+            "; a process it left holds its output, which goes on into this log"
+        } else {
+            ""
+        }
+    ));
     Outcome {
         end,
         secs,
         tail,
         left_open,
     }
+}
+
+/// Why the command ARGV0 (as `resolve` finds it) mustn't run as root:
+/// it, or a folder on its way (as named and as its links lead), belongs
+/// to another user than root (or the run's own), or others than its owner
+/// may write it (a folder with the sticky bit set excepted: only a file's
+/// owner may replace it there).  None: it may (or isn't there: its call
+/// fails as not started).
+pub fn unsafe_command(argv0: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let exe = resolve(argv0).ok()?;
+    let me = bko_holt::sys::euid();
+    let mut ways = vec![exe.clone()];
+    if let Ok(real) = std::fs::canonicalize(&exe) {
+        if real != exe {
+            ways.push(real);
+        }
+    }
+    for way in &ways {
+        for p in way.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let Ok(m) = std::fs::metadata(p) else {
+                continue;
+            };
+            let mode = m.mode();
+            if m.uid() != 0 && m.uid() != me {
+                return Some(format!("{} belongs to user {}", p.display(), m.uid()));
+            }
+            if mode & 0o022 != 0 && !(m.is_dir() && mode & 0o1000 != 0) {
+                return Some(format!(
+                    "{} can be written by others than its owner (mode {:04o})",
+                    p.display(),
+                    mode & 0o7777
+                ));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -471,6 +765,7 @@ mod tests {
             stop,
             log,
             redactor: red,
+            spawned: None,
         })
     }
 
@@ -635,5 +930,185 @@ mod tests {
         let o = call(&sh("kill -9 $$"), Stage::Post, 10, None);
         assert_eq!(o.end, End::Signal(9));
         assert_eq!(o.end.to_string(), "was killed by signal 9");
+    }
+
+    #[test]
+    fn its_own_session_umask_and_no_other_descriptor() {
+        // SAFETY: dup(2) takes an integer; the copy has no close-on-exec
+        // flag, as a descriptor bko-backup was started with may not.
+        unsafe extern "C" {
+            safe fn dup(fd: i32) -> i32;
+            safe fn close(fd: i32) -> i32;
+        }
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let open = dup(std::os::fd::AsRawFd::as_raw_fd(&f));
+        assert!(open > 2);
+        let o = call(
+            &sh(&format!(
+                "set -- $(sed 's/.*) //' /proc/$$/stat); echo \"sid $4 pgrp $3 me $$\"; umask; [ -e /proc/$$/fd/{open} ] && f=leaked || f=closed; ( : </dev/tty ) 2>/dev/null && echo \"$f tty\" || echo \"$f no-tty\""
+            )),
+            Stage::Pre,
+            10,
+            None,
+        );
+        close(open);
+        assert_eq!(o.end, End::Exit(0), "{o:?}");
+        let me = o.tail[0].rsplit(' ').next().unwrap().to_string();
+        assert_eq!(o.tail[0], format!("sid {me} pgrp {me} me {me}"), "{o:?}");
+        assert_eq!(o.tail[1..], ["0022", "closed no-tty"], "{o:?}");
+    }
+
+    #[test]
+    fn a_hook_ended_badly_while_the_run_stops_was_stopped() {
+        use std::os::unix::process::ExitStatusExt;
+        let st = |raw: i32| Ok(std::process::ExitStatus::from_raw(raw));
+        // Killed by the stop's SIGTERM before the wait saw the flag.
+        assert_eq!(settle(None, st(15), true), End::Stopped);
+        assert_eq!(settle(None, st(143 << 8), true), End::Stopped);
+        assert_eq!(settle(None, st(1 << 8), true), End::Stopped);
+        // Passed all the same; no flag; stopped by the wait itself.
+        assert_eq!(settle(None, st(0), true), End::Exit(0));
+        assert_eq!(settle(None, st(15), false), End::Signal(15));
+        assert_eq!(settle(None, st(1 << 8), false), End::Exit(1));
+        assert_eq!(
+            settle(Some(End::TimedOut(5)), st(15), true),
+            End::TimedOut(5)
+        );
+        // In a real call: the hook killed by the same signal as the run.
+        let stop = AtomicBool::new(false);
+        let o = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                stop.store(true, Ordering::SeqCst);
+            });
+            call(
+                &sh("sleep 1; kill -TERM $$; sleep 5"),
+                Stage::Pre,
+                60,
+                Some(&stop),
+            )
+        });
+        assert_eq!(o.end, End::Stopped);
+    }
+
+    #[test]
+    fn a_secret_across_a_cut_is_filtered() {
+        let t = bko_holt::testutil::TempDir::new("bkob-hook-cut");
+        let p = t.path().join("run.log");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut red = Redactor::new();
+        red.learn_password("hunter2 horse");
+        let red = Arc::new(red);
+        // The password over the 4 KiB edge, then a character over it.
+        let pad = LINE_MAX - 5;
+        let o = call_logged(
+            &sh(&format!(
+                "printf '%0{pad}d' 0; echo 'hunter2 horse'; printf '%0{}d' 0; printf '\\303\\251 end\\n'",
+                LINE_MAX - 1
+            )),
+            Stage::Pre,
+            30,
+            None,
+            Some(&f),
+            &red,
+        );
+        assert_eq!(o.end, End::Exit(0));
+        let log = std::fs::read_to_string(&p).unwrap();
+        assert!(!log.contains("hunter"), "a password in the log");
+        assert!(!log.contains("horse"), "a password in the log");
+        assert!(!log.contains('\u{fffd}'), "a character cut");
+        assert!(log.contains("\u{e9} end"), "{}", &log[log.len() - 200..]);
+        assert!(log.lines().all(|l| l.len() < LINE_MAX + 100));
+        // The pieces of a long line each fit, at a character's edge.
+        assert_eq!(pieces("", 4), [""]);
+        assert_eq!(pieces("abcdefgh", 4), ["abcd", "efgh"]);
+        assert_eq!(pieces("ab\u{e9}cd", 3), ["ab", "\u{e9}c", "d"]);
+        assert_eq!(cut_char(b"ab\xc3"), 1);
+        assert_eq!(cut_char(b"ab\xc3\xa9"), 0);
+        assert_eq!(cut_char(b"\xff ab"), 0);
+    }
+
+    #[test]
+    fn a_killed_run_s_group_is_ended() {
+        let t = bko_holt::testutil::TempDir::new("bkob-hook-group");
+        let pidf = t.path().join("pid");
+        let got = Mutex::new(None);
+        let tell = |g: Group| *got.lock().unwrap() = Some(g);
+        // What a killed run's pre leaves: its leader gone, a member on.
+        let o = run(&Cmd {
+            name: "t",
+            stage: Stage::Pre,
+            argv: &sh(&format!(
+                "sleep 60 >/dev/null 2>&1 & echo $! > {}; exit 0",
+                pidf.display()
+            )),
+            timeout_s: 30,
+            stamp: "20261221-120000",
+            stop: None,
+            log: None,
+            redactor: &Arc::new(Redactor::new()),
+            spawned: Some(&tell),
+        });
+        assert_eq!(o.end, End::Exit(0));
+        let g = got.lock().unwrap().expect("the group told");
+        let pid: i32 = std::fs::read_to_string(&pidf)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(sys::kill(pid, 0), 0);
+        // Another start time: another group, left alone.
+        let (k, left) = end_group(Group {
+            pgid: g.pgid,
+            start: g.start + 1,
+        });
+        assert!(k.is_empty() && left.is_empty(), "{k:?} {left:?}");
+        assert_eq!(members(Path::new("/proc"), g), [pid]);
+        let (k, left) = end_group(g);
+        assert_eq!((k, left), (vec![pid], vec![]));
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            sys::kill(pid, 0) != 0
+                || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|s| s.contains(") Z "))
+        });
+        assert!(gone);
+        // Group 1, never.
+        assert!(members(Path::new("/proc"), Group { pgid: 1, start: 0 }).is_empty());
+    }
+
+    #[test]
+    fn commands_others_could_change_are_named() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(unsafe_command("sh"), None);
+        assert_eq!(unsafe_command("/nonexistent/x"), None);
+        let t = bko_holt::testutil::TempDir::new("bkob-hook-safe");
+        let d = t.path().join("bin");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let x = d.join("dump");
+        std::fs::write(&x, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let xs = x.display().to_string();
+        assert_eq!(unsafe_command(&xs), None);
+        std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(
+            unsafe_command(&xs).is_some_and(|w| w.contains("mode 0775")),
+            "{:?}",
+            unsafe_command(&xs)
+        );
+        std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(unsafe_command(&xs).is_some());
+        // Sticky: only the file's owner may replace it.
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(unsafe_command(&xs), None);
+        // Through a link in an open folder.
+        let l = t.path().join("open");
+        std::fs::create_dir(&l).unwrap();
+        std::fs::set_permissions(&l, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&x, l.join("dump")).unwrap();
+        assert!(unsafe_command(&l.join("dump").display().to_string()).is_some());
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

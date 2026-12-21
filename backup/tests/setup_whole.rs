@@ -226,6 +226,11 @@ impl SetupHost for Test {
         self
     }
 
+    /// Every tool of the examples is there (PostgreSQL's isn't, here).
+    fn hook_tool(&self, _name: &str) -> bool {
+        true
+    }
+
     fn facts(&mut self) -> Result<Facts, Stop> {
         Ok(facts())
     }
@@ -254,7 +259,13 @@ impl SetupHost for Test {
         Ok(Scheduler::Systemd)
     }
 
-    fn schedule(&mut self, s: &Scheduler, exe: &Path, _seed: u32) -> Result<Vec<String>, Stop> {
+    fn schedule(
+        &mut self,
+        s: &Scheduler,
+        exe: &Path,
+        _seed: u32,
+        _stop_s: u64,
+    ) -> Result<Vec<String>, Stop> {
         self.scheduled.push((s.clone(), exe.to_path_buf()));
         Ok(vec!["bko-backup.timer is active (a test's)".into()])
     }
@@ -281,6 +292,8 @@ fn answers(tp: &Path, name: &str, extra: &str) -> PathBuf {
         )
         .as_bytes(),
     );
+    // Only its owner may write it (whatever the umask), or it is refused.
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     p
 }
 
@@ -393,11 +406,11 @@ fn whole_setup() {
         running: sub.join("bko-backup"),
         sbin: tp.join("sbin"),
         scheduled: Vec::new(),
-        dbs: vec![bko_backup::hook::db::Db {
-            kind: bko_backup::hook::db::Kind::PostgreSql,
-            unit: "postgresql@16-main.service".into(),
-            path: "/var/lib/postgresql/16/main".into(),
-        }],
+        dbs: vec![bko_backup::hook::db::Db::new(
+            bko_backup::hook::db::Kind::PostgreSql,
+            "postgresql@16-main.service",
+            "/var/lib/postgresql/16/main",
+        )],
     };
     write(&t.tree.join("etc/hostname"), b"debian13\n");
     write(&t.tree.join("srv/data/a"), &noise(1, 200_000));

@@ -26,10 +26,12 @@
 
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::hook::db::{Db, Kind};
+use bko_backup::hook::exec::{self, Cmd, Group, Stage};
 use bko_backup::hook::pending;
 use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
+use bko_backup::rustic::redact::Redactor;
 use bko_backup::rustic::{Cache, Repo, Rustic};
 use bko_backup::snap;
 use bko_backup::store::{Machine, Store};
@@ -38,6 +40,7 @@ use bko_holt::json::Value;
 use bko_holt::testutil::TempDir;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const PW: &str = "correct horse battery";
@@ -330,11 +333,11 @@ fn hooks_around_whole_runs() {
         },
         tree: tp.join("tree"),
         calls: calls_file.clone(),
-        dbs: vec![Db {
-            kind: Kind::PostgreSql,
-            unit: "postgresql@16-main.service".into(),
-            path: "/var/lib/postgresql/16/main".into(),
-        }],
+        dbs: vec![Db::new(
+            Kind::PostgreSql,
+            "postgresql@16-main.service",
+            "/var/lib/postgresql/16/main",
+        )],
         busy_at: None,
         busy_calls: 0,
         stop_at_tree: false,
@@ -367,6 +370,8 @@ fn hooks_around_whole_runs() {
     // and exits as told.
     let hd = tp.join("hooks");
     std::fs::create_dir_all(&hd).unwrap();
+    // Whatever the umask: a run refuses a command others could change.
+    std::fs::set_permissions(&hd, std::fs::Permissions::from_mode(0o755)).unwrap();
     let pend = paths.hooks_pending.display().to_string();
     let cf = calls_file.display().to_string();
     script(
@@ -631,9 +636,10 @@ fn hooks_around_whole_runs() {
         &paths.hooks_pending,
         &[pending::Entry {
             name: "lock".into(),
-            post: vec![hd.join("release").display().to_string()],
+            post: Some(vec![hd.join("release").display().to_string()]),
             timeout_s: 60,
             run: "20261221-000000".into(),
+            group: None,
         }],
     )
     .unwrap();
@@ -657,14 +663,15 @@ fn hooks_around_whole_runs() {
         &paths.hooks_pending,
         &[pending::Entry {
             name: "x".into(),
-            post: vec![
+            post: Some(vec![
                 hd.join("rec").display().to_string(),
                 "x".into(),
                 "post".into(),
                 "0".into(),
-            ],
+            ]),
             timeout_s: 60,
             run: "20261221-000000".into(),
+            group: None,
         }],
     )
     .unwrap();
@@ -693,4 +700,161 @@ fn hooks_around_whole_runs() {
             .any(|l| l.starts_with("x post stage=post pending=1"))
     );
     assert!(!paths.hooks_pending.exists());
+
+    // A pre killed by the run's own signal (systemd's stop reaches the
+    // hook too): stopped, not failed, whatever on_fail says.
+    let s_started = hd.join("self.started");
+    let flagged = hd.join("flagged");
+    set_hooks(&format!(
+        r#"{{"name": "selfkill", "pre": ["/bin/sh", "-c", "echo > {}; while [ ! -e {} ]; do sleep 0.05; done; kill -TERM $$; sleep 5"], "on_fail": "warn", "covers": ["postgresql"]}}"#,
+        s_started.display(),
+        flagged.display()
+    ));
+    let t0 = std::time::Instant::now();
+    let (d, rep) = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !s_started.exists() && t0.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            STOP.store(true, Ordering::SeqCst);
+            write(&flagged, b"");
+        });
+        run(&mut t, false)
+    });
+    let e = d.unwrap_err();
+    assert_eq!(e.code, "interrupted", "{e:?}");
+    assert!(
+        !rep.said.iter().any(|l| l.contains("on_fail warn")),
+        "{:?}",
+        rep.said
+    );
+    assert!(!rep.said.iter().any(|l| l.contains("its pre failed")));
+
+    // While a pre runs, its process group is in hooks-pending (with its
+    // post's entry, or one of its own; recorded once it started, so the
+    // pres read the file a second on); struck once it ended.
+    let during = hd.join("during");
+    let solo = hd.join("during.solo");
+    set_hooks(&format!(
+        r#"{{"name": "g", "pre": ["/bin/sh", "-c", "sleep 1; cat {pend} > {}"], "post": ["{}", "g", "post", "0"]}}, {{"name": "solo", "pre": ["/bin/sh", "-c", "sleep 1; cat {pend} > {}"]}}"#,
+        during.display(),
+        hd.join("rec").display(),
+        solo.display()
+    ));
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let g = pending::parse(&std::fs::read_to_string(&during).unwrap()).unwrap();
+    assert_eq!(g.len(), 1);
+    assert!(g[0].group.is_some_and(|g| g.pgid > 1), "{g:?}");
+    let s = pending::parse(&std::fs::read_to_string(&solo).unwrap()).unwrap();
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert!(s[0].group.is_none() && s[0].post.is_some(), "{s:?}");
+    assert!(s[1].group.is_some() && s[1].post.is_none(), "{s:?}");
+    assert!(!paths.hooks_pending.exists());
+
+    // A killed run's pre still running (its leader gone with the run, a
+    // dump of its group going on): ended first of all, before any post.
+    let sleeper = hd.join("sleeper.pid");
+    let told = std::sync::Mutex::new(None);
+    let tell = |g: Group| *told.lock().unwrap() = Some(g);
+    let o = exec::run(&Cmd {
+        name: "dump",
+        stage: Stage::Pre,
+        argv: &[
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "sleep 600 >/dev/null 2>&1 & echo $! > {}",
+                sleeper.display()
+            ),
+        ],
+        timeout_s: 60,
+        stamp: "20261221-000001",
+        stop: None,
+        log: None,
+        redactor: &Arc::new(Redactor::new()),
+        spawned: Some(&tell),
+    });
+    assert!(o.end.ok(), "{o:?}");
+    let g = told.lock().unwrap().expect("its group");
+    let alive = |pidf: &Path| {
+        std::fs::read_to_string(pidf)
+            .ok()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            .is_some_and(|p| {
+                std::fs::read_to_string(format!("/proc/{p}/stat"))
+                    .is_ok_and(|s| !s.contains(") Z "))
+            })
+    };
+    assert!(alive(&sleeper));
+    script(
+        &hd.join("check"),
+        &format!(
+            "p=$(cat {}); s=$(cut -d' ' -f3 /proc/$p/stat 2>/dev/null); if [ -n \"$s\" ] && [ \"$s\" != Z ]; then echo 'check post: alive' >> {cf}; else echo 'check post: gone' >> {cf}; fi",
+            sleeper.display()
+        ),
+    );
+    pending::write(
+        &paths.hooks_pending,
+        &[
+            pending::Entry {
+                name: "check".into(),
+                post: Some(vec![hd.join("check").display().to_string()]),
+                timeout_s: 60,
+                run: "20261221-000001".into(),
+                group: None,
+            },
+            pending::Entry {
+                name: "dump".into(),
+                post: None,
+                timeout_s: 60,
+                run: "20261221-000001".into(),
+                group: Some(g),
+            },
+        ],
+    )
+    .unwrap();
+    set_hooks(&hook(&hd, "a", 0, ""));
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let c = calls(&t);
+    assert_eq!(c[0], "check post: gone", "{c:?}");
+    assert_eq!(c[1], "sweep", "{c:?}");
+    assert!(!alive(&sleeper));
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l
+                .contains("hook dump's pre was still running when run 20261221-000001 was killed")),
+        "{:?}",
+        rep.said
+    );
+    assert_eq!(rep.hooks.iter().filter(|h| h.pending).count(), 1);
+    assert!(!paths.hooks_pending.exists());
+
+    // A hook's command others could change: refused before any pre.
+    let open = hd.join("open");
+    script(&open, &format!("echo 'open pre' >> {cf}"));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    set_hooks(&format!(
+        r#"{}, {{"name": "open", "pre": ["{}"]}}"#,
+        hook(&hd, "a", 0, ""),
+        open.display()
+    ));
+    let (d, _) = run(&mut t, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "hook_failed"), "{e:?}");
+    assert!(
+        e.text.contains("is refused, as it would run as root"),
+        "{e:?}"
+    );
+    assert!(
+        !calls(&t)
+            .iter()
+            .any(|l| l.starts_with("a pre") || l == "open pre")
+    );
+    let (d, rep) = run(&mut t, true);
+    assert_eq!(code(&d), Exit::Checked, "{d:?}");
+    assert!(rep.said.iter().any(|l| l.contains("a run stops at it")));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

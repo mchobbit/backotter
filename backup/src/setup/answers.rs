@@ -170,9 +170,31 @@ impl Answers {
     /// Exit 2: it can't be read, or isn't answers.
     pub fn read(file: &std::path::Path) -> Result<Self, Stop> {
         use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
         let mut t = String::new();
-        std::fs::File::open(file)
-            .and_then(|f| f.take(MAX + 1).read_to_string(&mut t))
+        let f = std::fs::File::open(file).map_err(|e| bad(format!("{}: {e}", file.display())))?;
+        // What it says runs as root (its hooks), or gets the whole system
+        // (its target): only root, or the user setup runs as, may write it.
+        let m = f
+            .metadata()
+            .map_err(|e| bad(format!("{}: {e}", file.display())))?;
+        let me = bko_holt::sys::euid();
+        if m.uid() != 0 && m.uid() != me {
+            return Err(bad(format!(
+                "{} belongs to user {}: answers are taken only from root's own file",
+                file.display(),
+                m.uid()
+            )));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(bad(format!(
+                "{} can be written by others than its owner (mode {:04o}): answers are taken only from a file only root can change",
+                file.display(),
+                m.mode() & 0o7777
+            )));
+        }
+        f.take(MAX + 1)
+            .read_to_string(&mut t)
             .map_err(|e| bad(format!("{}: {e}", file.display())))?;
         if t.len() as u64 > MAX {
             return Err(bad(format!("{}: over {MAX} bytes", file.display())));
@@ -304,6 +326,22 @@ mod tests {
         r#"{"format": "bko-backup-answers", "schema": 1,
             "target": {"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"},
             "password_file": "/root/pw", "keyboard": "ssh", "recovery_key": false}"#
+    }
+
+    #[test]
+    fn a_file_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-answers-mode");
+        let f = t.path().join("answers.json");
+        std::fs::write(&f, minimal()).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Answers::read(&f).is_ok());
+        for mode in [0o664, 0o646] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = Answers::read(&f).unwrap_err();
+            assert_eq!(e.exit, Exit::Usage, "{e:?}");
+            assert!(e.text.contains("can be written by others"), "{e:?}");
+        }
     }
 
     #[test]

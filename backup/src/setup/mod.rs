@@ -107,16 +107,38 @@ pub trait SetupHost: Host {
     /// Exit 3: neither systemd nor a cron daemon that reads `/etc/cron.d`.
     fn scheduler(&mut self) -> Result<Scheduler, Stop>;
     /// The timer (enabled, started) or the cron file written for EXE,
-    /// then checked live; the lines said.  SEED picks a cron file's time.
+    /// then checked live; the lines said.  SEED picks a cron file's time;
+    /// `STOP_S` is the service's stop timeout (`schedule::stop_timeout_s`).
     ///
     /// # Errors
     ///
     /// Exit 1: it couldn't be written, or isn't live after.
-    fn schedule(&mut self, s: &Scheduler, exe: &Path, seed: u32) -> Result<Vec<String>, Stop>;
+    fn schedule(
+        &mut self,
+        s: &Scheduler,
+        exe: &Path,
+        seed: u32,
+        stop_s: u64,
+    ) -> Result<Vec<String>, Stop>;
     /// When the next run is due, as the scheduler says it (`status`).
     fn next_run(&self) -> Option<String>;
     /// Four random bytes.
     fn random(&self) -> [u8; 4];
+    /// Whether the command NAME is in the hooks' `PATH` (step 10's
+    /// examples).
+    fn hook_tool(&self, name: &str) -> bool {
+        crate::hook::exec::resolve(name).is_ok()
+    }
+    /// The `postmaster.pid` of the PostgreSQL data folder DATA (step 10's
+    /// examples: its port).
+    fn postmaster_pid(&self, data: &str) -> Option<String> {
+        use std::io::Read;
+        let mut t = String::new();
+        std::fs::File::open(Path::new(data).join("postmaster.pid"))
+            .and_then(|f| f.take(4096).read_to_string(&mut t))
+            .ok()?;
+        Some(t)
+    }
 }
 
 /// The command line's choices.
@@ -1255,10 +1277,23 @@ fn steps(
             "database running: {} ({}, {})",
             d.unit,
             d.kind.as_str(),
-            d.path
+            if d.contained {
+                format!("in a container: {} there", d.path)
+            } else {
+                d.path.clone()
+            }
         ));
     }
-    let hook_offers = crate::hook::offers(&dbs, &kept);
+    let have = |t: &str| h.hook_tool(t);
+    let pid_file = |d: &str| h.postmaster_pid(d);
+    let env = crate::hook::ExampleEnv {
+        have: &have,
+        postmaster_pid: &pid_file,
+    };
+    let (hook_offers, no_offers) = crate::hook::offers(&dbs, &kept, &env);
+    for n in no_offers {
+        rep.note(n);
+    }
     let dump_kept =
         crate::hook::backed_up(crate::hook::DUMP_DIR, &capture, &excludes, &rec.left_out);
     if !hook_offers.is_empty() && !dump_kept {
@@ -1271,7 +1306,7 @@ fn steps(
     // Without a terminal, the examples for what the hooks still don't
     // cover go in the result (an answers file's `hooks` takes them).
     if !ask.interactive() {
-        for o in crate::hook::offers(&dbs, &hooks) {
+        for o in crate::hook::offers(&dbs, &hooks, &env).0 {
             rep.note(format!(
                 "an example hook for {} ({}): it dumps every database into {} before each backup; setup adds none by itself (an answers file's hooks):\n{}",
                 o.db.unit,
@@ -1302,6 +1337,9 @@ fn steps(
                 config::OnFail::Warn => "warn",
             }
         ));
+    }
+    for l in crate::hook::refused(&hooks) {
+        rep.note(format!("{l}; a run stops at it"));
     }
     for k in kept.iter().filter(|k| !hooks.contains(k)) {
         rep.note(format!("config.json's hook {} is no longer kept", k.name));
@@ -1391,7 +1429,8 @@ fn steps(
     let run_exe = paths.bundle.join(install::BACKUP);
     let seed = u32::from_le_bytes(h.random());
     stopped(stop)?;
-    for l in h.schedule(&sched, &run_exe, seed)? {
+    let stop_s = schedule::stop_timeout_s(&cfg.hooks);
+    for l in h.schedule(&sched, &run_exe, seed, stop_s)? {
         rep.say(&l);
     }
     // A signal that came since is no reason to undo setup, but no first

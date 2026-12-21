@@ -139,7 +139,13 @@ impl SetupHost for System {
         ))
     }
 
-    fn schedule(&mut self, s: &Scheduler, exe: &Path, seed: u32) -> Result<Vec<String>, Stop> {
+    fn schedule(
+        &mut self,
+        s: &Scheduler,
+        exe: &Path,
+        seed: u32,
+        stop_s: u64,
+    ) -> Result<Vec<String>, Stop> {
         let exe_s = exe.display().to_string();
         let mut said = Vec::new();
         match s {
@@ -147,7 +153,7 @@ impl SetupHost for System {
                 let dir = Path::new(schedule::UNIT_DIR);
                 put(
                     &dir.join(schedule::SERVICE),
-                    &schedule::service_unit(&exe_s),
+                    &schedule::service_unit(&exe_s, stop_s),
                 )
                 .map_err(|e| failed("schedule", e))?;
                 put(&dir.join(schedule::TIMER), &schedule::timer_unit())

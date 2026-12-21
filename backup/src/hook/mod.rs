@@ -30,7 +30,7 @@ use crate::run::report::Report;
 use crate::rustic::redact::Redactor;
 use crate::system::{Capture, How};
 use bko_holt::json::{Obj, Value};
-use exec::{Cmd, End, Stage};
+use exec::{Cmd, End, Group, Stage};
 use pending::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,6 +103,8 @@ pub struct Session {
     pub covered: Vec<String>,
     /// The hooks whose `pre` failed, with their `covers`.
     pub failed: Vec<(String, Vec<String>)>,
+    /// A `pre` was started.
+    pub ran_pre: bool,
 }
 
 impl std::fmt::Debug for Session {
@@ -149,6 +151,7 @@ impl Session {
             owed: Vec::new(),
             covered: Vec::new(),
             failed: Vec::new(),
+            ran_pre: false,
         }
     }
 
@@ -159,6 +162,7 @@ impl Session {
         argv: &[String],
         timeout_s: u64,
         stamp: &str,
+        spawned: Option<&dyn Fn(Group)>,
     ) -> exec::Outcome {
         exec::run(&Cmd {
             name,
@@ -169,12 +173,15 @@ impl Session {
             stop: if stage == Stage::Pre { self.stop } else { None },
             log: self.log.as_ref(),
             redactor: &self.redactor,
+            spawned,
         })
     }
 
-    /// Run step 1, first of all: the `post`s a killed run left, in reverse
-    /// order, each struck from the file as it ends (one that fails is said
-    /// and struck all the same: it would fail every run after).
+    /// Run step 1, first of all: what a killed run's `pre`s left running
+    /// ended (their process groups, as recorded), then the `post`s it left,
+    /// in reverse order, each struck from the file as it ends (one that
+    /// fails is said and struck all the same: it would fail every run
+    /// after).
     ///
     /// # Errors
     ///
@@ -194,8 +201,39 @@ impl Session {
         let Some(mut left) = pending::read(&self.file).map_err(bad)? else {
             return Ok(());
         };
-        if left.is_empty() {
+        for e in &left {
+            let Some(g) = e.group else { continue };
+            let (killed, still) = exec::end_group(g);
+            let pids = |p: &[i32]| {
+                p.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            if !killed.is_empty() {
+                rep.note(format!(
+                    "hook {}'s pre was still running when run {} was killed: what it left (process group {}: {}) killed before anything else",
+                    e.name,
+                    e.run,
+                    g.pgid,
+                    pids(&killed)
+                ));
+            }
+            if !still.is_empty() {
+                rep.note(format!(
+                    "hook {}'s pre of run {}: process(es) {} of its group still there after SIGKILL",
+                    e.name,
+                    e.run,
+                    pids(&still)
+                ));
+            }
+        }
+        let all = left.len();
+        left.retain(|e| e.post.is_some());
+        if left.is_empty() || left.len() != all {
             pending::write(&self.file, &left).map_err(bad)?;
+        }
+        if left.is_empty() {
             return Ok(());
         }
         rep.note(format!(
@@ -207,7 +245,8 @@ impl Session {
                 .join("; ")
         ));
         while let Some(e) = left.pop() {
-            let o = self.call(&e.name, Stage::Post, &e.post, e.timeout_s, &e.run);
+            let post = e.post.clone().unwrap_or_default();
+            let o = self.call(&e.name, Stage::Post, &post, e.timeout_s, &e.run, None);
             let r = Ran {
                 name: e.name.clone(),
                 stage: Stage::Post,
@@ -227,15 +266,25 @@ impl Session {
         Ok(())
     }
 
-    /// Run step 5: HOOKS' `pre`s in order, each `post` recorded first.
+    /// Run step 5: HOOKS' `pre`s in order, each `post` recorded first, the
+    /// `pre`'s process group with it while the `pre` runs.
     ///
     /// # Errors
     ///
-    /// Exit 1: a `pre` failed whose hook says `on_fail: fail` (`hook_failed`),
-    /// the stop flag (`interrupted`), or a `post` couldn't be recorded
-    /// (`hooks_pending`, that `pre` not started).  The `post`s owed then run
-    /// on the way out (`posts`).
+    /// Exit 1: a hook's command others could change (`refused`, before any
+    /// `pre`: `hook_failed`), a `pre` failed whose hook says `on_fail:
+    /// fail` (`hook_failed`), the stop flag (`interrupted`), or a `post`
+    /// couldn't be recorded (`hooks_pending`, that `pre` not started).  The
+    /// `post`s owed then run on the way out (`posts`).
+    #[allow(clippy::too_many_lines, reason = "step 5, hook after hook")]
     pub fn pres(&mut self, hooks: &[Hook], rep: &mut Report) -> Result<(), Stop> {
+        if let Some(why) = refused(hooks).into_iter().next() {
+            return Err(Stop::new(
+                Exit::Failed,
+                "hook_failed",
+                format!("{why}: nothing saved"),
+            ));
+        }
         for h in hooks {
             if self
                 .stop
@@ -250,12 +299,17 @@ impl Session {
             if let Some(post) = &h.post {
                 self.owed.push(Entry {
                     name: h.name.clone(),
-                    post: post.clone(),
+                    post: Some(post.clone()),
                     timeout_s: h.timeout_s,
                     run: self.stamp.clone(),
+                    group: None,
                 });
                 if let Err(e) = pending::write(&self.file, &self.owed) {
                     self.owed.pop();
+                    // The rename may be done when the error came (the
+                    // folder's sync): the file put back as it was, so no
+                    // run runs a post whose pre never started.
+                    let _ = pending::write(&self.file, &self.owed);
                     return Err(Stop::new(
                         Exit::Failed,
                         "hooks_pending",
@@ -274,7 +328,49 @@ impl Session {
                 self.covered.extend(h.covers.iter().cloned());
                 continue;
             };
-            let o = self.call(&h.name, Stage::Pre, pre, h.timeout_s, &self.stamp);
+            self.ran_pre = true;
+            // Its group in the file while it runs: should this run be
+            // killed, the next ends what it left before its post.
+            let told: std::cell::Cell<Option<Result<(), String>>> = std::cell::Cell::new(None);
+            let record = |g: Group| {
+                let mut list = self.owed.clone();
+                match list.last_mut().filter(|_| h.post.is_some()) {
+                    Some(last) => last.group = Some(g),
+                    None => list.push(Entry {
+                        name: h.name.clone(),
+                        post: None,
+                        timeout_s: h.timeout_s,
+                        run: self.stamp.clone(),
+                        group: Some(g),
+                    }),
+                }
+                told.set(Some(pending::write(&self.file, &list)));
+            };
+            let o = self.call(
+                &h.name,
+                Stage::Pre,
+                pre,
+                h.timeout_s,
+                &self.stamp,
+                Some(&record),
+            );
+            match told.take() {
+                Some(Ok(())) => {
+                    if let Err(why) = pending::write(&self.file, &self.owed) {
+                        rep.note(format!(
+                            "{} couldn't be rewritten once hook {}'s pre ended ({why}): should this run be killed, the next ends what that pre left",
+                            self.file.display(),
+                            h.name
+                        ));
+                    }
+                }
+                Some(Err(why)) => rep.note(format!(
+                    "hook {}'s process group couldn't be recorded in {} ({why})",
+                    h.name,
+                    self.file.display()
+                )),
+                None => {}
+            }
             let r = Ran {
                 name: h.name.clone(),
                 stage: Stage::Pre,
@@ -291,8 +387,11 @@ impl Session {
                 self.covered.extend(h.covers.iter().cloned());
                 continue;
             }
-            self.failed.push((h.name.clone(), h.covers.clone()));
-            match pre_verdict(&end, h.on_fail) {
+            let verdict = pre_verdict(&end, h.on_fail);
+            if verdict != PreVerdict::Stopped {
+                self.failed.push((h.name.clone(), h.covers.clone()));
+            }
+            match verdict {
                 PreVerdict::Go => {}
                 PreVerdict::Warn => rep.note(format!(
                     "{line}; its hook says on_fail warn: the run goes on{}",
@@ -327,11 +426,18 @@ impl Session {
     }
 
     /// Run step 7, and every way out: the `post`s owed, in reverse order,
-    /// each struck from the file once it ended; none stopped by the stop
-    /// flag (only by its timeout).  A failure is said; the run goes on.
+    /// each struck (from the list, then the file) once it ended, so one
+    /// whose call never returned (a panic) is still owed; none stopped by
+    /// the stop flag (only by its timeout).  A failure is said; the run
+    /// goes on.
     pub fn posts(&mut self, rep: &mut Report) {
-        while let Some(e) = self.owed.pop() {
-            let o = self.call(&e.name, Stage::Post, &e.post, e.timeout_s, &e.run);
+        while let Some(e) = self.owed.last().cloned() {
+            let Some(post) = &e.post else {
+                self.owed.pop();
+                continue;
+            };
+            let o = self.call(&e.name, Stage::Post, post, e.timeout_s, &e.run, None);
+            self.owed.pop();
             let r = Ran {
                 name: e.name.clone(),
                 stage: Stage::Post,
@@ -355,6 +461,27 @@ impl Session {
             }
         }
     }
+}
+
+/// The hooks among HOOKS whose `pre` or `post` command others than root
+/// could change (`exec::unsafe_command`): a run refuses them before any
+/// `pre` runs, as each would run as root.
+pub fn refused(hooks: &[Hook]) -> Vec<String> {
+    let mut out = Vec::new();
+    for h in hooks {
+        for (stage, argv) in [("pre", &h.pre), ("post", &h.post)] {
+            let Some(exe) = argv.as_ref().and_then(|a| a.first()) else {
+                continue;
+            };
+            if let Some(why) = exec::unsafe_command(exe) {
+                out.push(format!(
+                    "hook {}'s {stage} command {exe} is refused, as it would run as root: {why}",
+                    h.name
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// What a `pre` that didn't pass leads to.
@@ -405,7 +532,7 @@ pub fn posts_after_snapshots(
 }
 
 /// Whether PATH is at or under folder DIR, component by component.
-fn under(path: &str, dir: &str) -> bool {
+pub(crate) fn under(path: &str, dir: &str) -> bool {
     let d = dir.trim_end_matches('/');
     d.is_empty() || path == d || path.strip_prefix(d).is_some_and(|r| r.starts_with('/'))
 }
@@ -440,9 +567,13 @@ pub fn covered(covered: &[String], unit: &str) -> bool {
 }
 
 /// The databases' warning (Consistency model, Databases): each of DBS
-/// whose data is backed up from a file system CAPTURE has `live` (read
-/// live, not unchanged) and that no unit of COVERED covers; FAILED names
-/// the hooks whose `pre` failed (their units not covered by them).
+/// whose data is backed up and read live (a file system CAPTURE has
+/// `live`: its data folder's, or that of any other file its server holds
+/// open, PostgreSQL's WAL and tablespaces, `InnoDB`'s logs) and that no unit
+/// of COVERED covers; FAILED names the hooks whose `pre` failed (their
+/// units not covered by them).  A server in a container (another mount
+/// namespace: where its files are on this system isn't known) is warned
+/// of when anything backed up is read live.
 pub fn warnings(
     dbs: &[db::Db],
     capture: &[Capture],
@@ -453,21 +584,9 @@ pub fn warnings(
 ) -> Vec<String> {
     let mut out = Vec::new();
     for d in dbs {
-        if !backed_up(&d.path, capture, excludes, left_out) {
+        if covered(covered_units, &d.unit) {
             continue;
         }
-        let Some(row) = row_of(capture, &d.path) else {
-            continue;
-        };
-        if row.how != How::Live || covered(covered_units, &d.unit) {
-            continue;
-        }
-        let what = match d.kind {
-            db::Kind::Sqlite => {
-                format!("the SQLite database {} that {} holds open", d.path, d.unit)
-            }
-            k => format!("{} ({}, its data in {})", d.unit, k.as_str(), d.path),
-        };
         let hooked: Vec<&str> = failed
             .iter()
             .filter(|(_, c)| covered(c, &d.unit))
@@ -476,18 +595,56 @@ pub fn warnings(
         let why = if hooked.is_empty() {
             format!(
                 "a hook that {} before the backup and names {} in its covers ends this warning",
-                match d.kind {
-                    db::Kind::PostgreSql => "dumps it (setup offers pg_dumpall)",
-                    db::Kind::MySql | db::Kind::MariaDb => "dumps it (setup offers mysqldump)",
-                    db::Kind::Sqlite => "copies it (sqlite3's .backup) or stops its service",
+                match (d.kind, d.contained) {
+                    (_, true) => "dumps it (in its container)",
+                    (db::Kind::PostgreSql, _) => "dumps it (setup offers pg_dumpall)",
+                    (db::Kind::MySql | db::Kind::MariaDb, _) => "dumps it (setup offers mysqldump)",
+                    (db::Kind::Sqlite, _) => "copies it (sqlite3's .backup) or stops its service",
                 },
                 d.unit
             )
         } else {
             format!("hook {} names it, but its pre failed", hooked.join(", "))
         };
+        if d.contained {
+            if capture.iter().any(|c| c.how == How::Live) {
+                out.push(format!(
+                    "database: {} ({}) runs in a container (another mount namespace): where its files are on this system isn't known, nor whether they are read live; {why}",
+                    d.unit,
+                    d.kind.as_str()
+                ));
+            }
+            continue;
+        }
+        if !backed_up(&d.path, capture, excludes, left_out) {
+            // Its data left out: the rest of its files are no restore.
+            continue;
+        }
+        // The first place of its files backed up and read live.
+        let live = std::iter::once(&d.path)
+            .chain(&d.extra)
+            .filter(|p| backed_up(p, capture, excludes, left_out))
+            .find_map(|p| {
+                row_of(capture, p)
+                    .filter(|r| r.how == How::Live)
+                    .map(|r| (p, r))
+            });
+        let Some((at, row)) = live else {
+            continue;
+        };
+        let what = match d.kind {
+            db::Kind::Sqlite => {
+                format!("the SQLite database {} that {} holds open", d.path, d.unit)
+            }
+            k => format!("{} ({}, its data in {})", d.unit, k.as_str(), d.path),
+        };
+        let place = if *at == d.path {
+            " is on".to_string()
+        } else {
+            format!(": its files in {at} are on")
+        };
         out.push(format!(
-            "database: {what} is on {} ({}), read live: its files were copied while it wrote them, so a restore may not start it cleanly; {why}",
+            "database: {what}{place} {} ({}), read live: its files were copied while it wrote them, so a restore may not start it cleanly; {why}",
             row.path, row.fstype
         ));
     }
@@ -496,29 +653,123 @@ pub fn warnings(
     out
 }
 
-/// Setup's example hook for a database it found (PostgreSQL's
-/// `pg_dumpall`, MySQL's and MariaDB's dump), into `DUMP_DIR`: written to a
-/// new file, then renamed over the last, so a failed dump never leaves a
-/// torn one in place.  None for SQLite (one `.backup` per database file,
-/// or the service stopped: the person's call).
-pub fn example(d: &db::Db, taken: &[String]) -> Option<Hook> {
-    let (base, file, dump) = match d.kind {
-        db::Kind::PostgreSql => (
-            "postgresql",
-            "postgresql.sql",
-            "runuser -u postgres -- pg_dumpall --clean --if-exists",
-        ),
-        db::Kind::MySql => (
-            "mysql",
-            "mysql.sql",
-            "mysqldump --all-databases --single-transaction --routines --events --triggers",
-        ),
-        db::Kind::MariaDb => (
-            "mariadb",
-            "mariadb.sql",
-            "mariadb-dump --all-databases --single-transaction --routines --events --triggers",
-        ),
-        db::Kind::Sqlite => return None,
+/// What setup's examples rest on, read from the system.
+pub struct ExampleEnv<'a> {
+    /// Whether a command is in the hooks' `PATH`.
+    pub have: &'a dyn Fn(&str) -> bool,
+    /// A PostgreSQL data folder's `postmaster.pid`.
+    pub postmaster_pid: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// PostgreSQL's port and socket folder, from its `postmaster.pid` TEXT
+/// (its 4th and 5th lines; the folder only when it is a plain path).
+pub fn pg_target(text: &str) -> Option<(u16, Option<String>)> {
+    let l: Vec<&str> = text.lines().collect();
+    let port = l.get(3)?.trim().parse::<u16>().ok().filter(|p| *p > 0)?;
+    let dir = l
+        .get(4)
+        .map(|d| d.trim())
+        .filter(|d| {
+            d.starts_with('/')
+                && d.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        })
+        .map(str::to_string);
+    Some((port, dir))
+}
+
+/// Which servers share a client's default (MySQL and MariaDB do).
+fn family(k: db::Kind) -> u8 {
+    match k {
+        db::Kind::PostgreSql => 0,
+        db::Kind::MySql | db::Kind::MariaDb => 1,
+        db::Kind::Sqlite => 2,
+    }
+}
+
+/// Setup's example hook for D, a server it found (PostgreSQL's
+/// `pg_dumpall`, MySQL's and MariaDB's dump), into `DUMP_DIR`, a file named
+/// after its unit: written to a new file, then renamed over the last, so a
+/// failed dump never leaves a torn one in place.  ALONE: no other server of
+/// its family runs here (else a PostgreSQL's is aimed at its own port, as
+/// its `postmaster.pid` says, and a MySQL's or MariaDB's isn't offered:
+/// each would dump the default server).  None: SQLite (one `.backup` per
+/// database file, or the service stopped: the person's call), a server in
+/// a container.
+///
+/// # Errors
+///
+/// Why this server gets no example (a tool missing from the hooks' `PATH`,
+/// its instance not known).
+pub fn example(
+    d: &db::Db,
+    taken: &[String],
+    env: &ExampleEnv<'_>,
+    alone: bool,
+) -> Result<Option<Hook>, String> {
+    if d.contained || d.kind == db::Kind::Sqlite {
+        return Ok(None);
+    }
+    let missing = |t: &str| format!("{t} isn't in the hooks' PATH ({})", exec::PATH);
+    let (base, dump) = match d.kind {
+        db::Kind::PostgreSql => {
+            if !(env.have)("pg_dumpall") {
+                return Err(missing("pg_dumpall"));
+            }
+            let args = match (
+                (env.postmaster_pid)(&d.path).as_deref().and_then(pg_target),
+                alone,
+            ) {
+                (Some((port, dir)), _) => format!(
+                    " -p {port}{}",
+                    dir.map(|d| format!(" -h {d}")).unwrap_or_default()
+                ),
+                (None, true) => String::new(),
+                (None, false) => {
+                    return Err(
+                        "more than one PostgreSQL runs here and its port isn't known (no postmaster.pid in its data folder): it needs a hook of its own (pg_dumpall -p PORT)".into(),
+                    );
+                }
+            };
+            let pg = format!("pg_dumpall --clean --if-exists{args}");
+            let dump = if (env.have)("runuser") {
+                format!("runuser -u postgres -- {pg}")
+            } else if (env.have)("su") {
+                format!("su -s /bin/sh postgres -c '{pg}'")
+            } else {
+                return Err(missing("runuser (or su)"));
+            };
+            ("postgresql", dump)
+        }
+        db::Kind::MySql | db::Kind::MariaDb => {
+            if !alone {
+                return Err(
+                    "more than one MySQL or MariaDB server runs here: each needs a hook of its own, naming its socket (--socket) and its unit".into(),
+                );
+            }
+            let tool = if d.kind == db::Kind::MariaDb && (env.have)("mariadb-dump") {
+                "mariadb-dump"
+            } else if (env.have)("mysqldump") {
+                "mysqldump"
+            } else {
+                return Err(missing(if d.kind == db::Kind::MariaDb {
+                    "mariadb-dump (or mysqldump)"
+                } else {
+                    "mysqldump"
+                }));
+            };
+            (
+                if d.kind == db::Kind::MariaDb {
+                    "mariadb"
+                } else {
+                    "mysql"
+                },
+                format!(
+                    "{tool} --all-databases --single-transaction --routines --events --triggers"
+                ),
+            )
+        }
+        db::Kind::Sqlite => return Ok(None),
     };
     let mut name = base.to_string();
     let mut n = 1;
@@ -526,8 +777,11 @@ pub fn example(d: &db::Db, taken: &[String]) -> Option<Hook> {
         n += 1;
         name = format!("{base}-{n}");
     }
-    let to = format!("{DUMP_DIR}/{file}");
-    Some(Hook {
+    let to = format!(
+        "{DUMP_DIR}/{}.sql",
+        d.unit.strip_suffix(".service").unwrap_or(&d.unit)
+    );
+    Ok(Some(Hook {
         name,
         pre: Some(vec![
             "sh".into(),
@@ -538,7 +792,7 @@ pub fn example(d: &db::Db, taken: &[String]) -> Option<Hook> {
         covers: vec![d.unit.clone()],
         timeout_s: crate::config::HOOK_TIMEOUT_DEFAULT,
         on_fail: OnFail::Fail,
-    })
+    }))
 }
 
 /// One example setup offers: the database and its hook.
@@ -549,9 +803,11 @@ pub struct Offer {
 }
 
 /// Setup's offers (Hooks: "it writes none by itself"): one example for
-/// each server of DBS that none of HOOKS covers, one per unit.
-pub fn offers(dbs: &[db::Db], hooks: &[Hook]) -> Vec<Offer> {
+/// each server of DBS that none of HOOKS covers, one per unit; and why a
+/// server gets none (to be said).
+pub fn offers(dbs: &[db::Db], hooks: &[Hook], env: &ExampleEnv<'_>) -> (Vec<Offer>, Vec<String>) {
     let mut out: Vec<Offer> = Vec::new();
+    let mut notes = Vec::new();
     let mut taken: Vec<String> = hooks.iter().map(|h| h.name.clone()).collect();
     for d in dbs {
         if hooks.iter().any(|h| covered(&h.covers, &d.unit))
@@ -559,15 +815,32 @@ pub fn offers(dbs: &[db::Db], hooks: &[Hook]) -> Vec<Offer> {
         {
             continue;
         }
-        if let Some(h) = example(d, &taken) {
-            taken.push(h.name.clone());
-            out.push(Offer {
-                db: d.clone(),
-                hook: h,
-            });
+        let mut kin: Vec<&str> = dbs
+            .iter()
+            .filter(|x| !x.contained && family(x.kind) == family(d.kind))
+            .map(|x| x.unit.as_str())
+            .collect();
+        kin.sort_unstable();
+        kin.dedup();
+        match example(d, &taken, env, kin.len() <= 1) {
+            Ok(Some(h)) => {
+                taken.push(h.name.clone());
+                out.push(Offer {
+                    db: d.clone(),
+                    hook: h,
+                });
+            }
+            Ok(None) => {}
+            Err(why) => notes.push(format!(
+                "no example hook for {} ({}): {why}",
+                d.unit,
+                d.kind.as_str()
+            )),
         }
     }
-    out
+    notes.sort();
+    notes.dedup();
+    (out, notes)
 }
 
 #[cfg(test)]
@@ -663,11 +936,11 @@ mod tests {
     }
 
     fn pg() -> db::Db {
-        db::Db {
-            kind: db::Kind::PostgreSql,
-            unit: "postgresql@16-main.service".into(),
-            path: "/var/lib/postgresql/16/main".into(),
-        }
+        db::Db::new(
+            db::Kind::PostgreSql,
+            "postgresql@16-main.service",
+            "/var/lib/postgresql/16/main",
+        )
     }
 
     #[test]
@@ -717,28 +990,62 @@ mod tests {
             )
             .is_empty()
         );
-        let lite = db::Db {
-            kind: db::Kind::Sqlite,
-            unit: "gitea.service".into(),
-            path: "/var/lib/gitea/gitea.db".into(),
-        };
+        let lite = db::Db::new(db::Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db");
         let w = warnings(&[lite], &live, &[], &[], &[], &[]);
         assert!(w[0].starts_with("database: the SQLite database /var/lib/gitea/gitea.db that gitea.service holds open is on /"), "{w:?}");
     }
 
     #[test]
+    fn files_elsewhere_and_containers() {
+        // Its WAL on a file system read live, its data snapshotted.
+        let mut d = pg();
+        d.extra = vec!["/srv/wal/pg_wal".into()];
+        let c = [row("/", How::Snapshot), row("/srv", How::Live)];
+        let w = warnings(&[d.clone()], &c, &[], &[], &[], &[]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("its data in /var/lib/postgresql/16/main): its files in /srv/wal/pg_wal are on /srv (ext4), read live"),
+            "{w:?}"
+        );
+        // The WAL's file system excluded, or its data left out: none.
+        assert!(warnings(&[d.clone()], &c, &[], &[], &["/srv/wal".into()], &[]).is_empty());
+        assert!(warnings(&[d], &c, &[], &[], &["/var/lib/postgresql".into()], &[]).is_empty());
+        // In a container: its place unknown, said while anything is live.
+        let mut box_ = db::Db::new(db::Kind::MySql, "mysqld", "/var/lib/mysql");
+        box_.contained = true;
+        let w = warnings(&[box_.clone()], &c, &[], &[], &[], &[]);
+        assert!(w[0].contains("mysqld (MySQL) runs in a container"), "{w:?}");
+        assert!(w[0].contains("dumps it (in its container)"), "{w:?}");
+        assert!(
+            warnings(
+                &[box_.clone()],
+                &[row("/", How::Snapshot)],
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_empty()
+        );
+        assert!(warnings(&[box_.clone()], &c, &["mysqld".into()], &[], &[], &[]).is_empty());
+        // No example for it.
+        let (o, notes) = offers(&[box_], &[], &env_all());
+        assert!(o.is_empty() && notes.is_empty());
+    }
+
+    fn env_all() -> ExampleEnv<'static> {
+        ExampleEnv {
+            have: &|_| true,
+            postmaster_pid: &|_| None,
+        }
+    }
+
+    #[test]
     fn setup_s_offers() {
-        let maria = db::Db {
-            kind: db::Kind::MariaDb,
-            unit: "mariadb.service".into(),
-            path: "/var/lib/mysql".into(),
-        };
-        let lite = db::Db {
-            kind: db::Kind::Sqlite,
-            unit: "gitea.service".into(),
-            path: "/var/lib/gitea/gitea.db".into(),
-        };
-        let o = offers(&[pg(), pg(), maria.clone(), lite], &[]);
+        let maria = db::Db::new(db::Kind::MariaDb, "mariadb.service", "/var/lib/mysql");
+        let lite = db::Db::new(db::Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db");
+        let (o, notes) = offers(&[pg(), pg(), maria.clone(), lite], &[], &env_all());
+        assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(o.len(), 2);
         let h = &o[0].hook;
         assert_eq!(h.name, "postgresql");
@@ -746,11 +1053,15 @@ mod tests {
         assert_eq!(h.post, None);
         assert_eq!(h.on_fail, OnFail::Fail);
         let cmd = &h.pre.as_ref().unwrap()[2];
-        assert!(
-            cmd.contains("pg_dumpall") && cmd.contains(&format!("{DUMP_DIR}/postgresql.sql.new"))
+        assert_eq!(
+            cmd,
+            &format!(
+                "umask 077 && mkdir -p {DUMP_DIR} && runuser -u postgres -- pg_dumpall --clean --if-exists > {DUMP_DIR}/postgresql@16-main.sql.new && mv -f {DUMP_DIR}/postgresql@16-main.sql.new {DUMP_DIR}/postgresql@16-main.sql"
+            )
         );
-        assert!(cmd.starts_with("umask 077 && "));
         assert_eq!(o[1].hook.name, "mariadb");
+        assert!(o[1].hook.pre.as_ref().unwrap()[2].contains(" mariadb-dump --all-databases "));
+        assert!(o[1].hook.pre.as_ref().unwrap()[2].contains("/mariadb.sql.new"));
         // Read back as config.json reads it.
         let v = h.to_json();
         assert_eq!(&crate::config::hook(&v, "h").unwrap(), h);
@@ -758,9 +1069,83 @@ mod tests {
         let mut mine = h.clone();
         mine.covers = vec!["postgresql.service".into()];
         mine.name = "mariadb".into();
-        let o = offers(&[pg(), maria], &[mine]);
+        let (o, _) = offers(&[pg(), maria.clone()], &[mine], &env_all());
         assert_eq!(o.len(), 1);
         assert_eq!(o[0].hook.name, "mariadb-2");
+        // No runuser (Alpine's busybox): su; no mariadb-dump: mysqldump.
+        let some = ExampleEnv {
+            have: &|t| !matches!(t, "runuser" | "mariadb-dump"),
+            postmaster_pid: &|_| None,
+        };
+        let (o, _) = offers(&[pg(), maria.clone()], &[], &some);
+        assert!(
+            o[0].hook.pre.as_ref().unwrap()[2]
+                .contains("&& su -s /bin/sh postgres -c 'pg_dumpall --clean --if-exists' > "),
+            "{o:?}"
+        );
+        assert!(o[1].hook.pre.as_ref().unwrap()[2].contains("&& mysqldump --all-databases "));
+        // Its dump tool missing: none, said.
+        let none = ExampleEnv {
+            have: &|t| t != "pg_dumpall",
+            postmaster_pid: &|_| None,
+        };
+        let (o, notes) = offers(&[pg()], &[], &none);
+        assert!(o.is_empty());
+        assert!(
+            notes[0].contains("pg_dumpall isn't in the hooks' PATH"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn two_servers_of_a_kind() {
+        let mut old = pg();
+        old.unit = "postgresql@15-main.service".into();
+        old.path = "/var/lib/postgresql/15/main".into();
+        let pid = |d: &str| {
+            Some(if d.contains("/15/") {
+                "811\n/var/lib/postgresql/15/main\n1766300000\n5432\n/var/run/postgresql\n*\n"
+                    .to_string()
+            } else {
+                "812\n/var/lib/postgresql/16/main\n1766300000\n5433\n/var/run/postgresql\n*\n"
+                    .to_string()
+            })
+        };
+        let env = ExampleEnv {
+            have: &|_| true,
+            postmaster_pid: &pid,
+        };
+        let (o, notes) = offers(&[old.clone(), pg()], &[], &env);
+        assert!(notes.is_empty(), "{notes:?}");
+        let cmds: Vec<&str> = o
+            .iter()
+            .map(|x| x.hook.pre.as_ref().unwrap()[2].as_str())
+            .collect();
+        assert!(cmds[0].contains("pg_dumpall --clean --if-exists -p 5432 -h /var/run/postgresql > /var/backups/bko-backup/postgresql@15-main.sql.new"), "{cmds:?}");
+        assert!(cmds[1].contains("-p 5433 -h /var/run/postgresql > /var/backups/bko-backup/postgresql@16-main.sql.new"), "{cmds:?}");
+        assert_eq!(o[1].hook.name, "postgresql-2");
+        // Without postmaster.pid: neither is offered, each said.
+        let (o, notes) = offers(&[old, pg()], &[], &env_all());
+        assert!(o.is_empty());
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("its port isn't known"), "{notes:?}");
+        // Two MySQL-family servers: none, said.
+        let a = db::Db::new(db::Kind::MySql, "mysqld@a.service", "/srv/a");
+        let b = db::Db::new(db::Kind::MariaDb, "mariadb@b.service", "/srv/b");
+        let (o, notes) = offers(&[a, b], &[], &env_all());
+        assert!(o.is_empty());
+        assert!(
+            notes[0].contains("naming its socket (--socket)"),
+            "{notes:?}"
+        );
+        // The port and folder read; a folder that isn't plain left out.
+        assert_eq!(
+            pg_target("1\n/d\n0\n5432\n/tmp\n"),
+            Some((5432, Some("/tmp".into())))
+        );
+        assert_eq!(pg_target("1\n/d\n0\n5432\n/a b'\n"), Some((5432, None)));
+        assert_eq!(pg_target("1\n/d\n0\n5432\n"), Some((5432, None)));
+        assert_eq!(pg_target("1\n/d\n0\nx\n"), None);
     }
 
     #[test]

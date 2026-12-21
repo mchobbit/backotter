@@ -4,10 +4,18 @@
 //! `-wal` file open: the busy ones), each named by its unit, with where
 //! its data is.  Read from `/proc`, as root: a server's data directory is
 //! its working folder (both chdir into it), a SQLite database is the file
-//! beside its open `-wal`.  A process of a user's session (`user.slice`:
-//! a browser's history) is no service and is passed over; a server with
-//! no unit (no systemd, a container's) is named by its program.
+//! beside its open `-wal`.  A server's other files (those its processes
+//! hold open outside its data folder, PostgreSQL's `pg_wal` and
+//! tablespace links) are kept with it: the warning looks at each one's file
+//! system.  A process of a user's session (`user.slice`: a browser's
+//! history) is no service and is passed over; a server with no unit (no
+//! systemd) is named by its program.  A process in another mount namespace
+//! than init's (a container: docker, podman, systemd-nspawn, LXC) gives
+//! paths of its own namespace, not this system's: it is marked so, named by
+//! the host's unit it runs under (or its program), and its paths are
+//! nobody's to judge.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// What kind of database.
@@ -38,6 +46,33 @@ pub struct Db {
     pub unit: String,
     /// A server's data directory, or the SQLite database's file.
     pub path: String,
+    /// The folders of a server's other files, outside `path`.
+    pub extra: Vec<String>,
+    /// It runs in another mount namespace than init's: `path` is its own
+    /// namespace's, not this system's.
+    pub contained: bool,
+}
+
+impl Db {
+    pub fn new(kind: Kind, unit: impl Into<String>, path: impl Into<String>) -> Self {
+        Db {
+            kind,
+            unit: unit.into(),
+            path: path.into(),
+            extra: Vec::new(),
+            contained: false,
+        }
+    }
+}
+
+/// The cgroup path in CGROUP (`/proc/PID/cgroup`): cgroup v2's `0::`
+/// line, else v1's `name=systemd`.
+fn cgroup_path(cgroup: &str) -> Option<&str> {
+    let line = cgroup
+        .lines()
+        .find(|l| l.starts_with("0::"))
+        .or_else(|| cgroup.lines().find(|l| l.contains(":name=systemd:")))?;
+    line.splitn(3, ':').nth(2)
 }
 
 /// The service a process belongs to, from its `/proc/PID/cgroup`: the
@@ -45,11 +80,7 @@ pub struct Db {
 /// `name=systemd`), never one of a user's session; `OpenRC`'s `openrc.NAME`
 /// as `NAME`.  None: no service.
 pub fn unit_of(cgroup: &str) -> Option<String> {
-    let line = cgroup
-        .lines()
-        .find(|l| l.starts_with("0::"))
-        .or_else(|| cgroup.lines().find(|l| l.contains(":name=systemd:")))?;
-    let path = line.splitn(3, ':').nth(2)?;
+    let path = cgroup_path(cgroup)?;
     if path.split('/').any(|c| c == "user.slice") {
         return None;
     }
@@ -62,6 +93,20 @@ pub fn unit_of(cgroup: &str) -> Option<String> {
                 c.strip_prefix("openrc.").map(str::to_string)
             }
         })
+        .filter(|u| crate::config::unit_ok(u))
+}
+
+/// The host's service a container's process runs under, from its
+/// CGROUP: the outermost `.service` (podman's Quadlet unit,
+/// `systemd-nspawn@NAME.service`), never one of a user's session.
+pub fn host_unit_of(cgroup: &str) -> Option<String> {
+    let path = cgroup_path(cgroup)?;
+    if path.split('/').any(|c| c == "user.slice") {
+        return None;
+    }
+    path.split('/')
+        .find(|c| c.ends_with(".service"))
+        .map(str::to_string)
         .filter(|u| crate::config::unit_ok(u))
 }
 
@@ -97,41 +142,59 @@ pub struct Proc {
     pub comm: String,
     pub cgroup: String,
     pub cwd: Option<String>,
-    /// Its open files' paths.
+    /// Its open files' paths (a server's: all of them; another's: its
+    /// `-wal` files).
     pub files: Vec<String>,
+    /// Folders a PostgreSQL server's data folder links to (`pg_wal`,
+    /// `pg_tblspc/*`).
+    pub dirs: Vec<String>,
     /// Its parent's `comm`.
     pub parent_comm: String,
+    /// Its mount namespace (`/proc/PID/ns/mnt`'s link), when read.
+    pub mnt_ns: Option<String>,
 }
 
-/// What PROCS run: the servers (one line per unit and folder) and the
-/// SQLite databases services hold open in WAL mode (not a package
-/// manager's: the run watches those itself).
-pub fn found(procs: &[Proc]) -> Vec<Db> {
+fn server_kind(comm: &str) -> Option<Kind> {
+    match comm {
+        "postgres" | "postmaster" => Some(Kind::PostgreSql),
+        "mysqld" => Some(Kind::MySql),
+        "mariadbd" => Some(Kind::MariaDb),
+        _ => None,
+    }
+}
+
+/// What PROCS run: the servers (one line per unit and folder, with the
+/// folders of their other files) and the SQLite databases services hold
+/// open in WAL mode (not a package manager's: the run watches those
+/// itself).  `HOST_NS`: init's mount namespace (None: not known, nothing
+/// taken as a container's).
+pub fn found(procs: &[Proc], host_ns: Option<&str>) -> Vec<Db> {
+    type Key = (Kind, String, String);
+    let contained = |p: &Proc| host_ns.is_some_and(|h| p.mnt_ns.as_deref().is_some_and(|m| m != h));
+    let unit = |p: &Proc| {
+        if contained(p) {
+            host_unit_of(&p.cgroup)
+        } else {
+            unit_of(&p.cgroup)
+        }
+    };
+    let key = |p: &Proc, kind: Kind| -> Option<Key> {
+        let cwd = p.cwd.as_ref().filter(|c| c.starts_with('/') && *c != "/")?;
+        Some((kind, unit(p).unwrap_or_else(|| p.comm.clone()), cwd.clone()))
+    };
+    let mut servers: BTreeMap<Key, (bool, BTreeSet<String>)> = BTreeMap::new();
     let mut out = Vec::new();
     for p in procs {
-        let kind = match p.comm.as_str() {
-            "postgres" | "postmaster" => Some(Kind::PostgreSql),
-            "mysqld" => Some(Kind::MySql),
-            "mariadbd" => Some(Kind::MariaDb),
-            _ => None,
-        };
-        let unit = unit_of(&p.cgroup);
-        if let Some(kind) = kind {
+        if let Some(kind) = server_kind(&p.comm) {
             // A PostgreSQL backend is the postmaster's child: the same.
             let child = kind == Kind::PostgreSql
                 && matches!(p.parent_comm.as_str(), "postgres" | "postmaster");
-            if let (false, Some(cwd)) = (child, &p.cwd) {
-                if cwd.starts_with('/') && cwd != "/" {
-                    out.push(Db {
-                        kind,
-                        unit: unit.clone().unwrap_or_else(|| p.comm.clone()),
-                        path: cwd.clone(),
-                    });
-                }
+            if let (false, Some(k)) = (child, key(p, kind)) {
+                servers.entry(k).or_insert((contained(p), BTreeSet::new()));
             }
             continue;
         }
-        let Some(unit) = unit else { continue };
+        let Some(unit) = unit(p) else { continue };
         for f in &p.files {
             let Some(db) = f.strip_suffix("-wal") else {
                 continue;
@@ -139,12 +202,40 @@ pub fn found(procs: &[Proc]) -> Vec<Db> {
             let name = db.rsplit('/').next().unwrap_or("");
             if db.starts_with('/') && !name.is_empty() && !PACKAGE_DBS.contains(&name) {
                 out.push(Db {
-                    kind: Kind::Sqlite,
-                    unit: unit.clone(),
-                    path: db.to_string(),
+                    contained: contained(p),
+                    ..Db::new(Kind::Sqlite, unit.clone(), db)
                 });
             }
         }
+    }
+    // Every server process's files (a backend's too) with its server's.
+    for p in procs {
+        let Some(k) = server_kind(&p.comm).and_then(|kind| key(p, kind)) else {
+            continue;
+        };
+        let Some((false, extra)) = servers.get_mut(&k) else {
+            continue;
+        };
+        let cwd = &k.2;
+        for f in &p.files {
+            if let Some(dir) = Path::new(f).parent().and_then(Path::to_str) {
+                if !super::under(f, cwd) && dir.starts_with('/') {
+                    extra.insert(dir.to_string());
+                }
+            }
+        }
+        for d in &p.dirs {
+            if d.starts_with('/') && !super::under(d, cwd) {
+                extra.insert(d.clone());
+            }
+        }
+    }
+    for ((kind, unit, path), (contained, extra)) in servers {
+        out.push(Db {
+            extra: extra.into_iter().collect(),
+            contained,
+            ..Db::new(kind, unit, path)
+        });
     }
     out.sort();
     out.dedup();
@@ -154,6 +245,16 @@ pub fn found(procs: &[Proc]) -> Vec<Db> {
 /// SQLite databases a package manager keeps: the run checks those itself
 /// (Consistency model, the package databases' marks).
 const PACKAGE_DBS: &[&str] = &["rpmdb.sqlite"];
+
+/// Whether an open file's path (`/proc/PID/fd`'s link) is one of a
+/// server's files: a path, not deleted, not of a kernel file system.
+fn a_file(l: &str) -> bool {
+    l.starts_with('/')
+        && !l.ends_with(" (deleted)")
+        && !["/dev/", "/proc/", "/sys/"]
+            .iter()
+            .any(|p| l.starts_with(p))
+}
 
 /// The running processes' facts under PROC (`/proc`), but ME's (this
 /// process's own) and any that can't be read.
@@ -184,20 +285,33 @@ pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
         let Ok(cgroup) = std::fs::read_to_string(dir.join("cgroup")) else {
             continue;
         };
-        let server = matches!(
-            comm.as_str(),
-            "postgres" | "postmaster" | "mysqld" | "mariadbd"
-        );
-        // Only a service's open files are of interest.
-        let files = if !server && unit_of(&cgroup).is_some() {
+        let server = server_kind(&comm).is_some();
+        let fds = || {
             std::fs::read_dir(dir.join("fd"))
                 .map(|fds| {
                     fds.flatten()
                         .filter_map(|f| link(&f.path()))
-                        .filter(|l| l.ends_with("-wal"))
-                        .collect()
+                        .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
+        };
+        // Only a server's files, and a service's `-wal` ones, are of
+        // interest.
+        let files: Vec<String> = if server {
+            fds().into_iter().filter(|l| a_file(l)).collect()
+        } else if unit_of(&cgroup).is_some() || host_unit_of(&cgroup).is_some() {
+            fds().into_iter().filter(|l| l.ends_with("-wal")).collect()
+        } else {
+            Vec::new()
+        };
+        // PostgreSQL's WAL and tablespaces may be links to elsewhere.
+        let dirs = if server_kind(&comm) == Some(Kind::PostgreSql) {
+            let data = dir.join("cwd");
+            let mut d: Vec<String> = link(&data.join("pg_wal")).into_iter().collect();
+            if let Ok(ts) = std::fs::read_dir(data.join("pg_tblspc")) {
+                d.extend(ts.flatten().filter_map(|t| link(&t.path())));
+            }
+            d
         } else {
             Vec::new()
         };
@@ -210,20 +324,32 @@ pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
             })
             .map(|ppid| comm_of(&ppid))
             .unwrap_or_default();
+        let mnt_ns = (server || !files.is_empty())
+            .then(|| link(&dir.join("ns/mnt")))
+            .flatten();
         out.push(Proc {
             comm,
             cgroup,
             cwd: if server { link(&dir.join("cwd")) } else { None },
             files,
+            dirs,
             parent_comm,
+            mnt_ns,
         });
     }
     out
 }
 
-/// The databases running on this machine (`/proc`).
+/// The databases running on this machine (`/proc`), init's mount
+/// namespace telling a container's apart.
 pub fn scan() -> Vec<Db> {
-    found(&read_procs(Path::new("/proc"), std::process::id()))
+    let host = std::fs::read_link("/proc/1/ns/mnt")
+        .ok()
+        .map(|l| l.display().to_string());
+    found(
+        &read_procs(Path::new("/proc"), std::process::id()),
+        host.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -250,6 +376,15 @@ mod tests {
             Some("postgresql-16")
         );
         assert_eq!(unit_of("0::/system.slice/docker-abc.scope\n"), None);
+        // A container's: the host's unit it runs under.
+        let quadlet = "0::/system.slice/app.service/libpod-payload-0123/system.slice/db.service\n";
+        assert_eq!(unit_of(quadlet).as_deref(), Some("db.service"));
+        assert_eq!(host_unit_of(quadlet).as_deref(), Some("app.service"));
+        assert_eq!(host_unit_of("0::/system.slice/docker-abc.scope\n"), None);
+        assert_eq!(
+            host_unit_of("0::/user.slice/user-1000.slice/user@1000.service/x.service\n"),
+            None
+        );
         assert_eq!(unit_of("0::/\n"), None);
         assert_eq!(unit_of(""), None);
     }
@@ -277,9 +412,13 @@ mod tests {
             cgroup: cgroup.into(),
             cwd: cwd.map(str::to_string),
             files: files.iter().map(|s| (*s).to_string()).collect(),
+            dirs: Vec::new(),
             parent_comm: parent.into(),
+            mnt_ns: Some(HOST.into()),
         }
     }
+
+    const HOST: &str = "mnt:[4026531841]";
 
     #[test]
     fn what_runs() {
@@ -307,13 +446,27 @@ mod tests {
                 &[],
                 "systemd",
             ),
-            p(
-                "mysqld",
-                "0::/docker/abc\n",
-                Some("/var/lib/mysql"),
-                &[],
-                "containerd-shim",
-            ),
+            // In a container: its own namespace's paths.
+            Proc {
+                mnt_ns: Some("mnt:[4026532999]".into()),
+                ..p(
+                    "mysqld",
+                    "0::/system.slice/docker-abc.scope\n",
+                    Some("/var/lib/mysql"),
+                    &[],
+                    "containerd-shim",
+                )
+            },
+            Proc {
+                mnt_ns: Some("mnt:[4026533000]".into()),
+                ..p(
+                    "postgres",
+                    "0::/machine.slice/systemd-nspawn@web.service/payload/system.slice/postgresql.service\n",
+                    Some("/var/lib/postgresql/16/main"),
+                    &[],
+                    "systemd",
+                )
+            },
             p(
                 "jellyfin",
                 "0::/system.slice/jellyfin.service\n",
@@ -343,32 +496,76 @@ mod tests {
             p("postgres", pg, Some("/"), &[], "systemd"),
             p("postgres", pg, None, &[], "systemd"),
         ];
-        let d = found(&procs);
+        let d = found(&procs, Some(HOST));
+        let mut boxed = Db::new(Kind::MySql, "mysqld", "/var/lib/mysql");
+        boxed.contained = true;
+        let mut nspawn = Db::new(
+            Kind::PostgreSql,
+            "systemd-nspawn@web.service",
+            "/var/lib/postgresql/16/main",
+        );
+        nspawn.contained = true;
         assert_eq!(
             d,
             [
-                Db {
-                    kind: Kind::PostgreSql,
-                    unit: "postgresql@16-main.service".into(),
-                    path: "/var/lib/postgresql/16/main".into()
-                },
-                Db {
-                    kind: Kind::MySql,
-                    unit: "mysqld".into(),
-                    path: "/var/lib/mysql".into()
-                },
-                Db {
-                    kind: Kind::MariaDb,
-                    unit: "mariadb.service".into(),
-                    path: "/var/lib/mysql".into()
-                },
-                Db {
-                    kind: Kind::Sqlite,
-                    unit: "jellyfin.service".into(),
-                    path: "/var/lib/jellyfin/data/library.db".into()
-                },
+                Db::new(
+                    Kind::PostgreSql,
+                    "postgresql@16-main.service",
+                    "/var/lib/postgresql/16/main"
+                ),
+                nspawn,
+                boxed,
+                Db::new(Kind::MariaDb, "mariadb.service", "/var/lib/mysql"),
+                Db::new(
+                    Kind::Sqlite,
+                    "jellyfin.service",
+                    "/var/lib/jellyfin/data/library.db"
+                ),
             ]
         );
+        // Init's namespace unknown: nothing taken as a container's.
+        assert!(found(&procs, None).iter().all(|d| !d.contained));
+    }
+
+    #[test]
+    fn a_server_s_files_elsewhere() {
+        let pg = "0::/system.slice/postgresql.service\n";
+        let data = "/var/lib/pgsql/data";
+        let procs = [
+            Proc {
+                dirs: vec!["/srv/wal".into(), "/var/lib/pgsql/data/x".into()],
+                ..p(
+                    "postgres",
+                    pg,
+                    Some(data),
+                    &["/var/lib/pgsql/data/base/1/2"],
+                    "systemd",
+                )
+            },
+            // A backend's files: one in a tablespace, one in the data.
+            p(
+                "postgres",
+                pg,
+                Some(data),
+                &["/srv/ts1/PG_16/5/6", "/var/lib/pgsql/data/base/1/3"],
+                "postgres",
+            ),
+            p(
+                "mariadbd",
+                "0::/system.slice/mariadb.service\n",
+                Some("/var/lib/mysql"),
+                &["/var/log/mysql/binlog.000001", "/var/lib/mysql/ibdata1"],
+                "systemd",
+            ),
+        ];
+        let d = found(&procs, Some(HOST));
+        assert_eq!(d[0].kind, Kind::PostgreSql);
+        assert_eq!(d[0].extra, ["/srv/ts1/PG_16/5", "/srv/wal"]);
+        assert_eq!(d[1].extra, ["/var/log/mysql"]);
+        assert!(a_file("/var/lib/x"));
+        assert!(!a_file("/var/lib/x (deleted)"));
+        assert!(!a_file("socket:[123]"));
+        assert!(!a_file("/dev/null"));
     }
 
     #[test]
@@ -406,18 +603,14 @@ mod tests {
         let procs = read_procs(proc, 300);
         assert_eq!(procs.len(), 4);
         assert_eq!(
-            found(&procs),
+            found(&procs, None),
             [
-                Db {
-                    kind: Kind::PostgreSql,
-                    unit: "postgresql.service".into(),
-                    path: "/var/lib/pgsql/data".into()
-                },
-                Db {
-                    kind: Kind::Sqlite,
-                    unit: "gitea.service".into(),
-                    path: "/var/lib/gitea/gitea.db".into()
-                },
+                Db::new(
+                    Kind::PostgreSql,
+                    "postgresql.service",
+                    "/var/lib/pgsql/data"
+                ),
+                Db::new(Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db"),
             ]
         );
     }

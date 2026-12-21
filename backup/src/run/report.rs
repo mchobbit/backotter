@@ -55,7 +55,9 @@ impl Report {
         for l in line.lines() {
             crate::api::write_stderr(&format!("bko-backup: {l}\n"));
             if let Some(f) = &mut self.log_file {
-                let _ = writeln!(f, "{} {l}", bko_holt::timestamp());
+                // One write: a hook's output, read on threads of its own,
+                // never lands inside the line.
+                let _ = f.write_all(format!("{} {l}\n", bko_holt::timestamp()).as_bytes());
             }
         }
     }

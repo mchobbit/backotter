@@ -1810,7 +1810,7 @@
     "check-boot"
    ],
    "est_min": 0,
-   "notes": "The installer's custom partition mode, unencrypted (the user's layout, 2026-12-20): docs/design/openkylin-custom.md. bs1-ostree's openKylin arm (ostree admin status, Debian's grubenv, / the deployment on the XFS root) is section 8.2. No typed passphrase. ostree: steps mode (cycle refuses ostree). No A100 run yet; not estimated.",
+   "notes": "The installer's custom partition mode, unencrypted (the user's layout, 2026-12-20): docs/design/openkylin-custom.md. bs1-ostree's openKylin arm (ostree admin status, Debian's grubenv, / the deployment on the XFS root) is section 8.2. No typed passphrase. ostree: steps mode (cycle refuses ostree). A100 run PASS 2026-12-20 (RUN openkylin-3.0-20261220-183353, by hand in steps mode, after bs1-manifest's openKylin per-boot churn rules); not estimated.",
    "mode": "steps",
    "halves": [
     "I",

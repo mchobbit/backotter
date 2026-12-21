@@ -23,11 +23,15 @@ done for both layouts, on g3 (any testbed counts, user 2026-12-14):
 BackShot1 PASS with the installer's btrfs layout on 2026-12-20 ("Real run
 (g3, btrfs)") and with the default layout, LVM with the 100.8 GiB
 `nobara_reserve` raw volume, on 2026-12-21 ("Real run (g3, LVM)"). What
-is left for the user: "Awaiting the user", next.
+The restore-output change for nobara-updater's snapshots was approved by
+the user on 2026-12-21 ("Decisions", next); one choice is still open.
 
-## Awaiting the user
+## Decisions
 
-1. **Approval of a restore-output change**: 7f14b913, reviewed in
+1. **Approved by the user, 2026-12-21** ("Then I approve it.", after
+   the pros and cons for the end user were set out: never worse than
+   before, better where it applies; the leftover recovery entry boots
+   nothing either way). The restore-output change: 7f14b913, reviewed in
    fa88f3c6 ("The btrfs layout", gaps (a) to (c)). bko-holt load no
    longer makes nobara-updater's recovery snapshots
    (`.nobara-updater/<job>/{saved,root,displaced}` in the btrfs top
@@ -51,7 +55,7 @@ is left for the user: "Awaiting the user", next.
      nobara-updater snapshots (no update ran), so the not-made path
      itself is checked only by the unit tests and the scenarios
      (`holt/src/scenarios/nobara.rs`).
-2. **A choice:** whether the boot stage should delete the recovery
+2. **Open, the user's choice:** whether the boot stage should delete the recovery
    entries that boot nothing after a restore
    (`/boot/loader/entries/nobara-recovery-<job>.conf`,
    `/boot/nobara-updater/<job>/`, and `nobara_fallback` in grubenv) for
@@ -440,7 +444,8 @@ hibernation images are unencrypted.
 - Gaps, all fixed on os/nobara 2026-12-21 (the user's choice for (a):
   "skip + note"). The restore-output change of (a) awaits the user's
   approval; its fsmeta/judge comparison is HoltTest1 nobb1 of the btrfs
-  guest (judge 0 of 922 fields; "Awaiting the user").
+  guest (judge 0 of 922 fields); approved by the user 2026-12-21
+  ("Decisions").
   - (a) **Fixed: not made.** Top-level `.nobara-updater/<job>/…`
     snapshots (after an update) are reached by no mount, so the backup
     has none of them. Load used to make them as empty snapshots of `@`

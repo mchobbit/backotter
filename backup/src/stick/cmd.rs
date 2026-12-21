@@ -31,6 +31,7 @@ use crate::run::report::Report;
 use crate::run::{Host, Start};
 use crate::state::{self, State};
 use bko_holt::json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The shipped files a repaired partition gets again
 /// (stick/config-partition/).
@@ -75,6 +76,12 @@ pub fn pick(
                 find::listed(&v)
             ),
         )),
+        Choice::Unnamed if f.sticks.is_empty() && f.unreadable.is_empty() => Err(Stop::new(
+            Exit::Deferred,
+            "no_stick",
+            "no BackOtter rescue stick is plugged in",
+        )),
+        Choice::Unnamed if f.sticks.is_empty() => Err(unreadable(&f)),
         Choice::Unnamed => Err(Stop::new(
             Exit::Usage,
             "no_such_stick",
@@ -89,6 +96,7 @@ pub fn pick(
             ),
         )),
         Choice::None => match f.sticks.as_slice() {
+            [] if !f.unreadable.is_empty() => Err(unreadable(&f)),
             [] => Err(Stop::new(
                 Exit::Deferred,
                 "no_stick",
@@ -111,6 +119,16 @@ pub fn pick(
             )),
         },
     }
+}
+
+/// No stick passes, and some disk's partition 1 or marker couldn't be
+/// read (each said already): exit 3, not "none plugged in".
+fn unreadable(f: &find::Finding) -> Stop {
+    Stop::new(
+        Exit::Refused,
+        "unreadable",
+        format!("no rescue stick could be used: {}", f.unreadable.join("; ")),
+    )
 }
 
 /// This machine's folder on the stick: system.json's `machine.install_id`.
@@ -201,6 +219,7 @@ pub fn after_pass(h: &mut dyn Host, st: &State, text: &str, doc: &Value, rep: &m
         text,
         doc,
         folder: &id,
+        replace_later: false,
     };
     match update(media, &found, &what, stop) {
         Ok(done) => {
@@ -302,6 +321,7 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
             text: &text,
             doc: &doc,
             folder: &id,
+            replace_later: true,
         },
         stop,
     )?;
@@ -360,8 +380,37 @@ pub fn repair_this_machine(want: Option<&str>, rep: &mut Report) -> Result<(), S
 /// As `pick`; not confirmed (3); fsck, mkfs or the writes failed (1).
 pub fn repair(h: &mut dyn Host, want: Option<&str>, rep: &mut Report) -> Result<(), Stop> {
     h.start(Start::Check, &mut |l| rep.say(l))?;
+    // This machine's folder, when it is set up: its copy's state said.
+    let id = state::load(&h.paths().state.clone())
+        .ok()
+        .map(|st| folder(&st));
+    let stop = h.stop_flag();
     let m = h.stick_media().ok_or_else(no_media)?;
-    repair_with(m, want, rep)
+    repair_with(m, want, id.as_deref(), stop, rep)
+}
+
+/// What the partition of S, its FAT clean, holds of FOLDER's system.json:
+/// a usable copy, or what to run.
+fn copy_state(m: &dyn Media, s: &Stick, folder: &str) -> String {
+    let dev = &s.config_dev;
+    match super::copy_of(m.sys(), s, folder) {
+        Some(v)
+            if v.str_at(&["machine", "install_id"])
+                .is_some_and(|x| x.eq_ignore_ascii_case(folder)) =>
+        {
+            format!(
+                "{dev} holds this machine's system.json (sequence {}), its .sha256 matching",
+                v.get_u64("sequence")
+                    .map_or_else(|| "none".to_string(), |n| n.to_string())
+            )
+        }
+        _ if !super::has_folder(m.sys(), s, folder) => format!(
+            "{dev} holds no copy of this machine's system.json: the next backup, or `bko-backup stick`, writes one"
+        ),
+        _ => format!(
+            "{dev}'s copy of this machine's system.json can't be used (missing, cut off, or failing its .sha256): `bko-backup stick` writes it again"
+        ),
+    }
 }
 
 /// `repair`'s work, the host started, over M.
@@ -369,13 +418,21 @@ pub fn repair(h: &mut dyn Host, want: Option<&str>, rep: &mut Report) -> Result<
 /// # Errors
 ///
 /// As `repair`.
-pub fn repair_with(m: &mut dyn Media, want: Option<&str>, rep: &mut Report) -> Result<(), Stop> {
+pub fn repair_with(
+    m: &mut dyn Media,
+    want: Option<&str>,
+    machine: Option<&str>,
+    stop: Option<&AtomicBool>,
+    rep: &mut Report,
+) -> Result<(), Stop> {
     let ask = Ask {
         stick: want.map(str::to_string),
         allow_fixed: None,
     };
     let s = pick(m, &ask, Level::Repair, &mut |l| rep.say(l))?;
     let dev = s.config_dev.clone();
+    // Free in every namespace (a desktop's mount too) before fsck.
+    find::again(m, &s, Level::Repair)?;
     rep.say(&format!("stick {}: checking {dev}", s.words()));
     let fixed = m.fsck(&dev, true).map_err(|e| failed("fsck_failed", e))?;
     let clean = m.fsck(&dev, false).map_err(|e| failed("fsck_failed", e))?;
@@ -387,6 +444,9 @@ pub fn repair_with(m: &mut dyn Media, want: Option<&str>, rep: &mut Report) -> R
             } else {
                 format!("{dev}: repaired by fsck.vfat -a (it exited {fixed})")
             });
+            if let Some(id) = machine {
+                rep.say(&copy_state(m, &s, id));
+            }
             return Ok(());
         }
         (Ok(_), n) => rep.say(&format!(
@@ -411,6 +471,16 @@ pub fn repair_with(m: &mut dyn Media, want: Option<&str>, rep: &mut Report) -> R
             format!("{dev} wasn't made again: YES wasn't typed (at a terminal)"),
         ));
     }
+    if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        return Err(Stop::new(
+            Exit::Failed,
+            "interrupted",
+            format!("{dev} wasn't made again: stopped"),
+        ));
+    }
+    // The person may have taken minutes: the stick looked for again, the
+    // partition still its and free, right before it is formatted.
+    find::again(m, &s, Level::Repair)?;
     m.mkfs(&dev, &label, &serial)
         .map_err(|e| failed("mkfs_failed", e))?;
     let at = m.mount(&dev, true).map_err(|e| failed("mount_failed", e))?;
@@ -508,8 +578,93 @@ mod tests {
         assert_eq!((e.exit, e.code), (Exit::Deferred, "no_stick"));
     }
 
+    #[test]
+    fn pick_none_plugged_in_or_unreadable() {
+        let named = Ask {
+            stick: Some("nope".into()),
+            allow_fixed: None,
+        };
+        // Nothing plugged in (only a loop device, not named): named or not,
+        // none plugged in.
+        let mut fx = Fixture::with_stick("loop7", StickKind::Loop);
+        let e = pick(&mut fx, &named, Level::Write, &mut say()).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Deferred, "no_stick"));
+        // Only a marker that can't be read: refused, not "none plugged in".
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.marker_text("/dev/sdc1", "{\"format\": \"backotter-image\"}");
+        for ask in [Ask::default(), named] {
+            let mut said = Vec::new();
+            let e = pick(&mut fx, &ask, Level::Write, &mut |l| {
+                said.push(l.to_string());
+            })
+            .unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Refused, "unreadable"), "{ask:?}");
+            assert_eq!(said.len(), 1);
+        }
+    }
+
+    #[test]
+    fn repair_looks_again_before_formatting() {
+        // Pulled at the prompt, another disk given its name: not formatted.
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.bad_fat("sdc", BadFat::Label);
+        fx.fsck = (1, 1);
+        fx.yes = true;
+        fx.at_confirm = Some(Box::new(|fx: &mut Fixture| fx.set_serial("sdc", "ZZ9999")));
+        let e = repair_on(&mut fx).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "stick_changed"));
+        assert!(fx.mkfs_log.is_empty());
+        // Mounted by the desktop while the prompt waited.
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.bad_fat("sdc", BadFat::Label);
+        fx.fsck = (1, 1);
+        fx.yes = true;
+        fx.at_confirm = Some(Box::new(|fx: &mut Fixture| {
+            fx.busy("sdc", fixture::Busy::Claimed);
+        }));
+        assert_eq!(repair_on(&mut fx).unwrap_err().code, "in_use");
+        assert!(fx.mkfs_log.is_empty());
+        // Claimed before fsck: fsck never runs.
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.busy("sdc", fixture::Busy::Claimed);
+        assert_eq!(repair_on(&mut fx).unwrap_err().code, "in_use");
+        assert!(fx.fsck_log.is_empty());
+        // Ctrl-C at the prompt with YES typed: not formatted.
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.bad_fat("sdc", BadFat::Label);
+        fx.fsck = (1, 1);
+        fx.yes = true;
+        let stop = AtomicBool::new(true);
+        let e = repair_with(&mut fx, None, None, Some(&stop), &mut Report::default()).unwrap_err();
+        assert_eq!(e.code, "interrupted");
+        assert!(fx.mkfs_log.is_empty());
+    }
+
+    #[test]
+    fn repair_says_this_machines_copy() {
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        let s = fx.the_stick_at(Level::Repair);
+        let id = fixture::LOVELACE;
+        assert!(copy_state(&fx, &s, id).contains("no copy"));
+        let d = format!("{}/{id}", super::super::MACHINES);
+        let one = fixture::system(1, "");
+        fx.put("sdc", &format!("{d}/system.json.new"), one.as_bytes());
+        let t = copy_state(&fx, &s, id);
+        assert!(t.contains("`bko-backup stick` writes it again"), "{t}");
+        fx.put("sdc", &format!("{d}/system.json"), one.as_bytes());
+        fx.put(
+            "sdc",
+            &format!("{d}/system.json.sha256"),
+            bko_holt::stick::sample::sum(&one).as_bytes(),
+        );
+        let t = copy_state(&fx, &s, id);
+        assert!(t.contains("(sequence 1)"), "{t}");
+        fx.put("sdc", &format!("{d}/system.json"), b"");
+        assert!(copy_state(&fx, &s, id).contains("can't be used"));
+    }
+
     fn repair_on(fx: &mut Fixture) -> Result<(), Stop> {
-        repair_with(fx, None, &mut Report::default())
+        repair_with(fx, None, None, None, &mut Report::default())
     }
 
     #[test]

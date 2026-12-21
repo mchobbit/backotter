@@ -99,6 +99,14 @@ pub trait Media {
     /// Asks PROMPT at the terminal: whether `YES` was typed.  No terminal:
     /// no.
     fn confirm(&mut self, prompt: &str) -> bool;
+    /// DEV (a partition) still the block device DEVNO (`M:N`), and free:
+    /// opened exclusively (`O_EXCL`) and closed again, which fails while
+    /// any mount or holder has it, in any mount namespace.
+    ///
+    /// # Errors
+    ///
+    /// Why not, in words ("is in use ...", "is now ...").
+    fn claim(&mut self, dev: &str, devno: &str) -> Result<(), String>;
     /// A new random UUID (`stick_id`).
     ///
     /// # Errors
@@ -202,6 +210,11 @@ pub struct ToWrite<'a> {
     pub text: &'a str,
     pub doc: &'a Value,
     pub folder: &'a str,
+    /// `bko-backup stick`'s: TEXT is the repository's newest checked
+    /// backup, so a later one of the same repository on the stick is no
+    /// longer checked (damaged, unchecked or forgotten since it was
+    /// written) and is replaced, said, rather than refused.
+    pub replace_later: bool,
 }
 
 fn failed(code: &'static str, why: impl std::fmt::Display) -> Stop {
@@ -213,9 +226,12 @@ fn refused(code: &'static str, why: impl std::fmt::Display) -> Stop {
 }
 
 /// Writes W to the stick S (`find`'s, passed), as "How it writes" says:
-/// its config partition mounted with `flush`, a leftover
-/// `system.json.new` removed, `stick.json`'s `stick_id` set on the first
-/// write, `Room` filled, bko-holt's `stick_write` and its `write_steps`
+/// S looked for again first (`find::again`: the same disk, partition and
+/// marker, every condition passed again, the partition free in any
+/// namespace), its config partition mounted with `flush`, its
+/// `stick.json` S's (the marker's `image_id`, S's `stick_id`), a leftover
+/// `system.json.new` and `stick.json.new` removed, `stick.json`'s
+/// `stick_id` set on the first write, `Room` filled, bko-holt's `stick_write` and its `write_steps`
 /// carried out in order, then unmounted, mounted again read-only and what
 /// was written checked (the bytes and the sha256), and unmounted.
 ///
@@ -228,13 +244,15 @@ fn refused(code: &'static str, why: impl std::fmt::Display) -> Stop {
 ///
 /// # Errors
 ///
-/// Refused (3) as above; failed (1): a mount, a write or the check.
+/// Refused (3) as above, or the stick isn't S now (`stick_changed`,
+/// `in_use`); failed (1): a mount, a write or the check.
 pub fn update(
     m: &mut dyn Media,
     s: &find::Stick,
     w: &ToWrite<'_>,
     stop: Option<&AtomicBool>,
 ) -> Result<Outcome, Stop> {
+    find::again(m, s, find::Level::Write)?;
     let at = m
         .mount(&s.config_dev, true)
         .map_err(|e| failed("stick_mount_failed", format!("{}: {e}", s.words())))?;
@@ -300,6 +318,17 @@ pub fn copy_of(sys: &Sys, s: &find::Stick, folder: &str) -> Option<Value> {
         return None;
     }
     bko_holt::json::parse(std::str::from_utf8(&body).ok()?).ok()
+}
+
+/// Whether the config partition of S holds a folder for FOLDER (read off
+/// its device, nothing mounted).
+pub fn has_folder(sys: &Sys, s: &find::Stick, folder: &str) -> bool {
+    sys.open_dev(&s.config_dev).is_some_and(|src| {
+        bko_holt::fatfs::Volume::open(&src)
+            .ok()
+            .and_then(|vol| vol.find(&format!("{MACHINES}/{folder}")).ok().flatten())
+            .is_some()
+    })
 }
 
 /// `sticks.json`'s list once O was written at NOW: its stick's entry

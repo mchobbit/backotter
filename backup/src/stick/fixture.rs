@@ -86,6 +86,11 @@ pub enum Busy {
     Zfs,
     /// Mounted by the tool itself, under /run/bko-backup.
     Own,
+    /// Mounted in the system's namespace only (`/proc/1/mountinfo`): the
+    /// desktop's automount after the tool's namespace was made.
+    SystemMounted,
+    /// Claimed (`O_EXCL` fails), though no mount table shows it.
+    Claimed,
 }
 
 /// How a config partition differs from the image's.
@@ -106,6 +111,9 @@ struct Part {
     broken: bool,
 }
 
+/// What a test does while `stick repair`'s prompt waits.
+pub type AtConfirm = Box<dyn FnOnce(&mut Fixture)>;
+
 pub struct Fixture {
     pub tree: Tree,
     sys: Sys,
@@ -125,6 +133,12 @@ pub struct Fixture {
     pub asked: Vec<String>,
     uuids: usize,
     next_devno: u32,
+    /// Partitions whose `claim` fails, and the claims made.
+    pub claimed: Vec<String>,
+    pub claims: Vec<String>,
+    /// Run once, at the next `confirm` (a stick swapped while the person
+    /// reads the prompt).
+    pub at_confirm: Option<AtConfirm>,
 }
 
 fn part_name(disk: &str, n: u32) -> String {
@@ -187,6 +201,9 @@ impl Fixture {
             asked: Vec::new(),
             uuids: 0,
             next_devno: 32,
+            claimed: Vec::new(),
+            claims: Vec::new(),
+            at_confirm: None,
         };
         fx.tree
             .disk("nvme0n1", "259:0", &[0u8; 4096], 512)
@@ -359,6 +376,15 @@ impl Fixture {
         }
     }
 
+    /// The stick find.rs takes at LEVEL, alone and passing.
+    pub fn the_stick_at(&mut self, level: Level) -> Stick {
+        let f = super::find::find(self, &Ask::default(), level);
+        match super::find::choose(&f, None) {
+            super::find::Choice::One(s) => s.clone(),
+            other => panic!("no one stick: {other:?} {f:?}"),
+        }
+    }
+
     pub fn busy(&mut self, disk: &str, how: Busy) {
         let base = format!("/sys/block/{disk}");
         let p3 = part_name(disk, 3);
@@ -379,6 +405,16 @@ impl Fixture {
                     format!("{mi}40 22 {devno} / /run/bko-backup/stick rw - vfat /dev/{p3} rw\n"),
                 );
             }
+            Busy::SystemMounted => {
+                let host = self.sys.read("/proc/1/mountinfo").unwrap_or_default();
+                self.tree.file(
+                    "/proc/1/mountinfo",
+                    format!(
+                        "{host}612 29 {devno} / /media/m/BACKOTTER rw,nosuid,nodev - vfat /dev/{p3} rw\n"
+                    ),
+                );
+            }
+            Busy::Claimed => self.claimed.push(format!("/dev/{p3}")),
             Busy::Holder => {
                 self.tree.dir(&format!("{base}/{p3}/holders/dm-3"));
             }
@@ -396,6 +432,35 @@ impl Fixture {
                 );
             }
         }
+    }
+
+    /// DISK's serial, as udev has it, made SERIAL (another disk given its
+    /// kernel name and device number).
+    pub fn set_serial(&mut self, disk: &str, serial: &str) {
+        let devno = self
+            .sys
+            .read_trim(&format!("/sys/block/{disk}/dev"))
+            .unwrap();
+        self.tree.file(
+            &format!("/run/udev/data/b{devno}"),
+            format!("E:ID_SERIAL_SHORT={serial}\n"),
+        );
+    }
+
+    /// DISK's config partition's `stick.json` given the `stick_id` ID
+    /// (null: none).
+    pub fn set_stick_id(&mut self, disk: &str, id: Option<&str>) {
+        let dev = Self::config_dev(disk);
+        let sj = self.parts[&dev].files.path().join("backotter/stick.json");
+        let mut v = bko_holt::json::parse(&std::fs::read_to_string(&sj).unwrap()).unwrap();
+        v.put(
+            "stick_id",
+            id.map_or(bko_holt::json::Value::Null, |i| {
+                bko_holt::json::Value::Str(i.into())
+            }),
+        );
+        std::fs::write(&sj, v.pretty()).unwrap();
+        self.pack(&dev);
     }
 
     pub fn drop_config_partition(&mut self, disk: &str) {
@@ -514,7 +579,18 @@ impl Media for Fixture {
 
     fn confirm(&mut self, prompt: &str) -> bool {
         self.asked.push(prompt.into());
+        if let Some(f) = self.at_confirm.take() {
+            f(self);
+        }
         self.yes
+    }
+
+    fn claim(&mut self, dev: &str, _devno: &str) -> Result<(), String> {
+        self.claims.push(dev.into());
+        if self.claimed.iter().any(|d| d == dev) {
+            return Err("is in use: mounted or held".into());
+        }
+        Ok(())
     }
 
     fn new_uuid(&mut self) -> Result<String, String> {

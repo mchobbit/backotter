@@ -4,11 +4,15 @@
 //! `write_steps` carried out in order; then (`check`) what was written read
 //! back once the partition is mounted again read-only.
 //!
-//! Before anything is written: a leftover `system.json.new` (a write cut
-//! off) is removed; a system.json in the machine's folder that names
+//! Before anything is written: `stick.json` must be the stick's (the
+//! marker's `image_id`, the `stick_id` found); a leftover
+//! `system.json.new` or `stick.json.new` (a write cut off) is removed; a system.json in the machine's folder that names
 //! another machine (`machine.install_id`), or one of the same repository
-//! with a later `sequence`, refuses the stick; a stick already holding the
-//! very bytes is left as it is.  `stick.json`'s `stick_id`, null until
+//! with a later `sequence`, refuses the stick (`bko-backup stick` replaces
+//! that later one); a stick already holding the very bytes, or this
+//! backup without its layout when the whole one doesn't fit, is left as
+//! it is.  Every rename fsyncs the renamed file (vfat writes the new
+//! entry's cluster and size only with the moved inode).  `stick.json`'s `stick_id`, null until
 //! then, is set first (`.new`, fsynced, renamed).  `settings.json`,
 //! `README.txt`, `bin/`, the reports and every other machine's folder are
 //! never written; the machine's `restore-logs/` are never touched.
@@ -28,6 +32,8 @@ pub const SUM: &str = "system.json.sha256";
 pub const PREV: &str = "system.prev.json";
 pub const PREV_SUM: &str = "system.prev.json.sha256";
 pub const NEW: &str = "system.json.new";
+/// `stick.json`'s new copy while its `stick_id` is written.
+pub const STICK_NEW: &str = "backotter/stick.json.new";
 pub const LOGS: &str = "restore-logs";
 
 /// What the stick should hold once written: this file, or no system.json.
@@ -127,44 +133,97 @@ fn gone(p: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The stick's `stick_id`: read from `stick.json` at AT, or, null there
+/// P renamed to TO, and TO's own directory entry made durable: on Linux's
+/// vfat a rename gives the new entry its start cluster and size only when
+/// the moved file's inode is written back, which fsyncing the directory
+/// doesn't do; fsyncing the moved file does.
+fn moved(p: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(p, to)?;
+    fs::File::open(to)?.sync_all()
+}
+
+/// `stick.json` at AT, read before anything is written: a
+/// `backotter-stick` document of S's image (the marker's `image_id`) with
+/// S's `stick_id` (none while it has none).  The document, and that id.
+///
+/// # Errors
+///
+/// `stick_changed` (3): it isn't S's (another stick took its place);
+/// `stick_write_failed` (1): it can't be read.
+fn stick_json(at: &Path, s: &Stick) -> Result<(Value, Option<String>), Stop> {
+    let p = at.join(STICK_JSON);
+    let text = fs::read_to_string(&p).map_err(|e| {
+        failed(
+            "stick_write_failed",
+            format!("{}: {STICK_JSON}: {e}", s.words()),
+        )
+    })?;
+    let v = bko_holt::json::parse(&text)
+        .ok()
+        .filter(|v| v.get_str("format") == Some("backotter-stick"));
+    let id = v.as_ref().and_then(|v| {
+        v.get_str("stick_id")
+            .filter(|i| crate::installid::is_uuid(i))
+            .map(str::to_ascii_lowercase)
+    });
+    match v {
+        Some(v)
+            if v.get_str("image_id") == Some(s.marker.image_id.as_str()) && id == s.stick_id =>
+        {
+            Ok((v, id))
+        }
+        _ => Err(refused(
+            "stick_changed",
+            format!(
+                "{}: the partition mounted holds a {STICK_JSON} that isn't this stick's (image {}, stick {}): another disk took its place; nothing was written",
+                s.words(),
+                s.marker.image_id,
+                s.stick_id.as_deref().unwrap_or("with no ID yet")
+            ),
+        )),
+    }
+}
+
+/// The stick's `stick_id`: HAVE (`stick.json` V's at AT), or, none there
 /// (its first write), a new one written into it first.
 ///
 /// # Errors
 ///
-/// `stick.json` can't be read, isn't the stick's, or wasn't written.
-pub fn stick_id(m: &mut dyn Media, at: &Path) -> Result<String, String> {
-    let p = at.join(STICK_JSON);
-    let text = fs::read_to_string(&p).map_err(|e| format!("{STICK_JSON}: {e}"))?;
-    let mut v = bko_holt::json::parse(&text)
-        .ok()
-        .filter(|v| v.get_str("format") == Some("backotter-stick"))
-        .ok_or_else(|| format!("{STICK_JSON} isn't a backotter-stick document"))?;
-    if let Some(id) = v
-        .get_str("stick_id")
-        .filter(|i| crate::installid::is_uuid(i))
-    {
-        return Ok(id.to_ascii_lowercase());
+/// It wasn't written.
+fn stick_id(
+    m: &mut dyn Media,
+    at: &Path,
+    mut v: Value,
+    have: Option<String>,
+) -> Result<String, String> {
+    if let Some(id) = have {
+        return Ok(id);
     }
+    let p = at.join(STICK_JSON);
     let id = m.new_uuid()?;
     v.put("stick_id", id.as_str());
-    let new = p.with_extension("json.new");
+    let new = at.join(STICK_NEW);
     put(&new, v.pretty().as_bytes())
-        .and_then(|()| fs::rename(&new, &p))
+        .and_then(|()| moved(&new, &p))
         .and_then(|()| sync_dir(p.parent().unwrap_or(at)))
         .map_err(|e| format!("{STICK_JSON}'s stick_id couldn't be written: {e}"))?;
     Ok(id)
 }
 
-/// Why the system.json now in the machine's folder D refuses this write
-/// of DOC: it names another machine, or it is a later backup of the same
-/// repository.
-fn other_machine(d: &Path, folder: &str, doc: &Value) -> Option<Stop> {
-    let text = fs::read_to_string(d.join(SYSTEM)).ok()?;
-    let there = bko_holt::json::parse(&text).ok()?;
+/// The system.json now in the machine's folder D: why it refuses this
+/// write of DOC (it names another machine, or it is a later backup of the
+/// same repository), or, when `later_ok` (`ToWrite::replace_later`) and it
+/// is such a later one, its `sequence`: replaced.
+fn other_machine(d: &Path, folder: &str, doc: &Value, later_ok: bool) -> Result<Option<u64>, Stop> {
+    let Some(there) = fs::read_to_string(d.join(SYSTEM))
+        .ok()
+        .and_then(|t| bko_holt::json::parse(&t).ok())
+    else {
+        return Ok(None);
+    };
     if let Some(id) = there.str_at(&["machine", "install_id"]) {
         if !id.eq_ignore_ascii_case(folder) {
-            return Some(refused(
+            return Err(refused(
                 "stick_other_machine",
                 format!(
                     "the stick's folder {MACHINES}/{folder}/ holds the system.json of another machine (install ID {id}): it was copied or edited by hand; nothing was written (remove that folder from the stick to write this machine's)"
@@ -175,13 +234,14 @@ fn other_machine(d: &Path, folder: &str, doc: &Value) -> Option<Stop> {
     let same = there.str_at(&["backup", "repository_id"]).is_some()
         && there.str_at(&["backup", "repository_id"]) == doc.str_at(&["backup", "repository_id"]);
     match (there.get_u64("sequence"), doc.get_u64("sequence")) {
-        (Some(a), Some(b)) if same && a > b => Some(refused(
+        (Some(a), Some(b)) if same && a > b && later_ok => Ok(Some(a)),
+        (Some(a), Some(b)) if same && a > b => Err(refused(
             "stick_newer",
             format!(
-                "the stick holds this machine's backup {a} of the same repository, later than this one ({b}): another copy of this machine wrote it; nothing was written"
+                "the stick holds this machine's backup {a} of the same repository, later than this one ({b}): another copy of this machine wrote it, or it is a backup that is no longer checked (`bko-backup stick` then writes the newest checked one over it); nothing was written"
             ),
         )),
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -210,15 +270,15 @@ fn steps(d: &Path, steps: &[WriteStep], new: &[u8]) -> std::io::Result<()> {
             }
             WriteStep::PrevAside => {
                 if d.join(SYSTEM).exists() {
-                    fs::rename(d.join(SYSTEM), d.join(PREV))?;
+                    moved(&d.join(SYSTEM), &d.join(PREV))?;
                     if d.join(SUM).exists() {
-                        fs::rename(d.join(SUM), d.join(PREV_SUM))?;
+                        moved(&d.join(SUM), &d.join(PREV_SUM))?;
                     } else {
                         gone(&d.join(PREV_SUM))?;
                     }
                 }
             }
-            WriteStep::NewInPlace => fs::rename(d.join(NEW), d.join(SYSTEM))?,
+            WriteStep::NewInPlace => moved(&d.join(NEW), &d.join(SYSTEM))?,
             WriteStep::WriteSum => put(
                 &d.join(SUM),
                 format!("{}  {SYSTEM}\n", bko_holt::bytes::sha256_hex(new)).as_bytes(),
@@ -261,13 +321,36 @@ fn warnings(s: &Stick, w: &StickWrite, doc: &Value) -> Vec<(&'static str, String
     out
 }
 
+/// Whether B, a system.json on the stick, is DOC without its layout, as
+/// `stick_write` makes it (`without_layout` with B's own
+/// `layout_left_out`, printed as bko-holt prints `body`).
+fn body_of(b: &[u8], doc: &Value) -> bool {
+    let Some(v) = std::str::from_utf8(b)
+        .ok()
+        .and_then(|t| bko_holt::json::parse(t).ok())
+    else {
+        return false;
+    };
+    let (Some(code), Some(bytes)) = (
+        v.str_at(&["layout_left_out", "code"]),
+        v.get("layout_left_out").and_then(|l| l.get_u64("bytes")),
+    ) else {
+        return false;
+    };
+    bko_holt::stick::without_layout(doc, code, bytes)
+        .pretty()
+        .as_bytes()
+        == b
+}
+
 /// Writes W to the partition mounted at AT of stick S, as the module
 /// says; the outcome, and what `check` should then find.
 ///
 /// # Errors
 ///
-/// Refused (3): another machine's folder, or a later backup there.
-/// Failed (1): stopped before writing; a read or write failed.
+/// Refused (3): the partition isn't S's, another machine's folder, or a
+/// later backup there.  Failed (1): stopped before writing; a read or
+/// write failed.
 pub fn write(
     m: &mut dyn Media,
     at: &Path,
@@ -277,12 +360,14 @@ pub fn write(
 ) -> Result<(Outcome, Expect), Stop> {
     let words = s.words();
     let fail = |e: std::io::Error| failed("stick_write_failed", format!("{words}: {e}"));
+    // The stick's own document first: nothing is written to another's.
+    let (sj, have) = stick_json(at, s)?;
     let dir = at.join(MACHINES).join(w.folder);
-    if let Some(no) = other_machine(&dir, w.folder, w.doc) {
-        return Err(no);
-    }
-    // A write cut off leaves system.json.new: "Room" is measured without it.
+    let later = other_machine(&dir, w.folder, w.doc, w.replace_later)?;
+    // A write cut off leaves system.json.new (or stick.json.new): "Room"
+    // is measured without them.
     gone(&dir.join(NEW)).map_err(fail)?;
+    gone(&at.join(STICK_NEW)).map_err(fail)?;
     let (Some(free), Some(cluster)) = (m.free(at), super::cluster(m.sys(), &s.config_dev)) else {
         return Err(failed(
             "stick_write_failed",
@@ -292,31 +377,27 @@ pub fn write(
     let now = room(at, w.folder, free, cluster);
     let len = w.text.len() as u64;
     let answer = bko_holt::stick::stick_write(&s.marker, w.doc, len, &now);
-    let (kind, new, text, removes) = match &answer {
-        StickWrite::Whole {
-            remove_old,
-            remove_prev,
-            text,
-            ..
-        } => (
-            Answer::Whole,
-            w.text.as_bytes().to_vec(),
-            text.clone(),
-            *remove_old || *remove_prev,
-        ),
-        StickWrite::WithoutLayout {
-            body,
-            text,
-            remove_old,
-            ..
-        } => (
+    let (kind, new, text) = match &answer {
+        StickWrite::Whole { text, .. } => (Answer::Whole, w.text.as_bytes().to_vec(), text.clone()),
+        StickWrite::WithoutLayout { body, text, .. } => (
             Answer::WithoutLayout,
             body.as_bytes().to_vec(),
             text.clone(),
-            *remove_old,
         ),
-        StickWrite::RemoveOld { text, .. } => (Answer::RemoveOld, Vec::new(), text.clone(), true),
+        StickWrite::RemoveOld { text, .. } => (Answer::RemoveOld, Vec::new(), text.clone()),
     };
+    // Up to date, whatever the answer would remove: the stick holds this
+    // very file with its sum, or (the whole one not fitting now) this
+    // backup's body without its layout.  Nothing is removed to write it
+    // again.
+    let held = fs::read(dir.join(SYSTEM)).ok().filter(|b| {
+        fs::read(dir.join(SUM)).is_ok_and(|sum| bko_holt::stick::checksum_ok(&sum, b) == Ok(true))
+    });
+    let same = held.filter(|b| {
+        b.as_slice() == w.text.as_bytes()
+            || (kind == Answer::WithoutLayout && *b == new)
+            || (kind != Answer::Whole && body_of(b, w.doc))
+    });
     let warned = warnings(s, &answer, w.doc);
     if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
         return Err(Stop::new(
@@ -325,27 +406,40 @@ pub fn write(
             format!("{words}: stopped before the stick was written: nothing was written"),
         ));
     }
-    let id = stick_id(m, at).map_err(|e| failed("stick_write_failed", format!("{words}: {e}")))?;
-    let same = !removes
-        && fs::read(dir.join(SYSTEM)).is_ok_and(|b| b == new)
-        && fs::read(dir.join(SUM))
-            .is_ok_and(|sum| bko_holt::stick::checksum_ok(&sum, &new) == Ok(true));
-    let kind = if same {
-        Answer::UpToDate
+    let id = stick_id(m, at, sj, have)
+        .map_err(|e| failed("stick_write_failed", format!("{words}: {e}")))?;
+    let mut lines: Vec<String> = Vec::new();
+    let (kind, expect) = if let Some(b) = same {
+        (Answer::UpToDate, Expect::File(b))
     } else {
         steps(&dir, bko_holt::stick::write_steps(&answer), &new).map_err(fail)?;
-        kind
+        if let Some(a) = later {
+            // The later copy, set aside as system.prev.json by the steps
+            // (or removed by them), goes: it is no backup to restore.
+            let prev = fs::read_to_string(dir.join(PREV))
+                .ok()
+                .and_then(|t| bko_holt::json::parse(&t).ok())
+                .and_then(|v| v.get_u64("sequence"));
+            if prev == Some(a) {
+                gone(&dir.join(PREV)).map_err(fail)?;
+                gone(&dir.join(PREV_SUM)).map_err(fail)?;
+                sync_dir(&dir).map_err(fail)?;
+            }
+            lines.push(format!(
+                "the stick held this machine's backup {a}, later than the newest checked one: it is no longer a checked backup (damaged, unchecked or forgotten since), so it was replaced"
+            ));
+        }
+        if !text.is_empty() {
+            lines.push(text);
+        }
+        let expect = if kind == Answer::RemoveOld {
+            Expect::Gone
+        } else {
+            Expect::File(new)
+        };
+        (kind, expect)
     };
-    let mut lines: Vec<String> = Vec::new();
-    if !text.is_empty() {
-        lines.push(text);
-    }
     lines.extend(warned.iter().map(|(_, t)| t.clone()));
-    let expect = if kind == Answer::RemoveOld {
-        Expect::Gone
-    } else {
-        Expect::File(new)
-    };
     Ok((
         Outcome {
             stick: words.clone(),
@@ -486,6 +580,7 @@ mod tests {
             text,
             doc: &doc,
             folder: fixture::LOVELACE,
+            replace_later: false,
         };
         crate::stick::update(fx, &s, &w, None)
     }
@@ -613,6 +708,123 @@ mod tests {
         assert_eq!(write_one(&mut fx, &other).unwrap().answer, Answer::Whole);
     }
 
+    fn write_later(fx: &mut Fixture, text: &str) -> Result<Outcome, Stop> {
+        let doc = parse(text).unwrap();
+        let s = fx.the_stick();
+        let w = ToWrite {
+            text,
+            doc: &doc,
+            folder: fixture::LOVELACE,
+            replace_later: true,
+        };
+        crate::stick::update(fx, &s, &w, None)
+    }
+
+    #[test]
+    fn bko_backup_stick_replaces_a_later_unchecked_copy() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let d = format!("{MACHINES}/{}", fixture::LOVELACE);
+        write_one(&mut fx, &fixture::system(8, "")).unwrap();
+        write_one(&mut fx, &fixture::system(9, "")).unwrap();
+        let eight = fixture::system(8, "");
+        let o = write_later(&mut fx, &eight).unwrap();
+        assert_eq!(o.answer, Answer::Whole);
+        assert!(o.lines[0].contains("backup 9"), "{:?}", o.lines);
+        let f = fx.files("sdc");
+        assert_eq!(f[&format!("{d}/system.json")], eight.as_bytes());
+        // Backup 9, set aside by the steps, is gone: nothing to restore.
+        assert!(!f.contains_key(&format!("{d}/system.prev.json")));
+        assert!(!f.contains_key(&format!("{d}/system.prev.json.sha256")));
+        // A run's write still refuses it, its words naming both causes.
+        write_one(&mut fx, &fixture::system(9, "")).unwrap();
+        let e = write_one(&mut fx, &eight).unwrap_err();
+        assert!(e.text.contains("no longer checked"), "{}", e.text);
+    }
+
+    #[test]
+    fn up_to_date_whatever_the_room_answer_removes() {
+        // Whole first; then the room shrinks (others' copies, restore logs):
+        // the answer would now be without the layout, or remove the old
+        // copies first.  The stick holds this very file: left as it is.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let d = format!("{MACHINES}/{}", fixture::LOVELACE);
+        let big = fixture::system(1, &fixture::layout_of(200_000));
+        assert_eq!(write_one(&mut fx, &big).unwrap().answer, Answer::Whole);
+        let before = fx.files("sdc");
+        for free in [120_000, 0] {
+            fx.free = free;
+            let o = write_one(&mut fx, &big).unwrap();
+            assert_eq!(o.answer, Answer::UpToDate, "free {free}");
+            assert_eq!(fx.files("sdc"), before, "free {free}");
+        }
+        // Written without its layout; then no room even for that: the
+        // body there is this backup's, so it stays (not removed).
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.free = 120_000;
+        assert_eq!(
+            write_one(&mut fx, &big).unwrap().answer,
+            Answer::WithoutLayout
+        );
+        let before = fx.files("sdc");
+        fx.free = 0;
+        assert_eq!(write_one(&mut fx, &big).unwrap().answer, Answer::UpToDate);
+        assert_eq!(fx.files("sdc"), before);
+        assert!(before.contains_key(&format!("{d}/system.json")));
+        // Room for the whole one again: written whole over the body.
+        fx.free = 200 << 20;
+        assert_eq!(write_one(&mut fx, &big).unwrap().answer, Answer::Whole);
+        assert_eq!(fx.files("sdc")[&format!("{d}/system.json")], big.as_bytes());
+    }
+
+    #[test]
+    fn another_sticks_partition_is_never_written() {
+        // Mounted, the partition holds another stick's stick.json (taken
+        // its place after the last look): nothing written.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.set_stick_id("sdc", Some(fixture::STICK_B));
+        let one = fixture::system(1, "");
+        let doc = parse(&one).unwrap();
+        let w = ToWrite {
+            text: &one,
+            doc: &doc,
+            folder: fixture::LOVELACE,
+            replace_later: false,
+        };
+        let at = fx.mount("/dev/sdc3", true).unwrap();
+        let e = write(&mut fx, &at, &s, &w, None).unwrap_err();
+        fx.unmount().unwrap();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "stick_changed"));
+        assert!(
+            !fx.files("sdc")
+                .contains_key(&format!("{MACHINES}/{}/system.json", fixture::LOVELACE))
+        );
+        // Another image's too.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.bad_fat("sdc", fixture::BadFat::OtherImage);
+        let at = fx.mount("/dev/sdc3", true).unwrap();
+        let e = write(&mut fx, &at, &s, &w, None).unwrap_err();
+        fx.unmount().unwrap();
+        assert_eq!(e.code, "stick_changed");
+        assert_eq!(fx.uuids_made(), 0);
+        // Through update: looked for again first, nothing mounted.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.set_serial("sdc", "ZZ9999");
+        let e = crate::stick::update(&mut fx, &s, &w, None).unwrap_err();
+        assert_eq!(e.code, "stick_changed");
+        assert!(fx.mounts().is_empty());
+    }
+
+    #[test]
+    fn a_leftover_stick_json_new_is_removed() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.put("sdc", STICK_NEW, b"{\"format\": \"backotter-st");
+        write_one(&mut fx, &fixture::system(1, "")).unwrap();
+        assert!(!fx.files("sdc").contains_key(STICK_NEW));
+    }
+
     #[test]
     fn stopped_before_writing_writes_nothing() {
         let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
@@ -623,6 +835,7 @@ mod tests {
             text: &one,
             doc: &doc,
             folder: fixture::LOVELACE,
+            replace_later: false,
         };
         let stop = AtomicBool::new(true);
         let e = crate::stick::update(&mut fx, &s, &w, Some(&stop)).unwrap_err();

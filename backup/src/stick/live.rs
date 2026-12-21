@@ -80,6 +80,13 @@ fn umount(at: &str) -> Result<(), String> {
     Err(o.why(&format!("umount -- {at}")))
 }
 
+/// A device number as sysfs writes it (`M:N`), from Linux's `dev_t`.
+fn devno_text(d: u64) -> String {
+    let major = ((d >> 8) & 0xfff) | ((d >> 32) & !0xfff);
+    let minor = (d & 0xff) | ((d >> 12) & !0xff);
+    format!("{major}:{minor}")
+}
+
 /// The first of NAMES installed.
 fn first_of(names: &[&'static str]) -> Result<&'static str, String> {
     names
@@ -166,10 +173,42 @@ impl Media for Live {
         }
     }
 
+    fn claim(&mut self, dev: &str, devno: &str) -> Result<(), String> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+        // Linux's O_EXCL on a block device: fails (EBUSY) while a mount or
+        // a holder has it, whichever namespace mounted it.
+        const O_EXCL: i32 = 0o200;
+        const EBUSY: i32 = 16;
+        dev_ok(dev)?;
+        let md = std::fs::metadata(dev).map_err(|e| format!("can't be looked at: {e}"))?;
+        if !md.file_type().is_block_device() {
+            return Err("isn't a block device".into());
+        }
+        let now = devno_text(md.rdev());
+        if now != devno {
+            return Err(format!("is now the device {now}, not {devno}"));
+        }
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_EXCL)
+            .open(dev)
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(EBUSY) => Err(
+                "is in use: mounted or held, maybe by the desktop or another program's namespace"
+                    .into(),
+            ),
+            Err(e) => Err(format!("can't be opened: {e}")),
+        }
+    }
+
     fn confirm(&mut self, prompt: &str) -> bool {
         if !std::io::stdin().is_terminal() {
             return false;
         }
+        // Ctrl-C at it ends the program, as at setup's prompts (nothing is
+        // written while it waits).
+        let _at = crate::setup::ask::at_prompt();
         let mut err = std::io::stderr();
         let _ = write!(err, "{prompt}");
         let _ = err.flush();
@@ -191,6 +230,15 @@ impl Drop for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_numbers() {
+        // makedev(8, 35) and makedev(259, 1048577).
+        assert_eq!(devno_text(0x0823), "8:35");
+        let (ma, mi) = (259u64, 1_048_577u64);
+        let d = ((ma & 0xfff) << 8) | ((ma & !0xfff) << 32) | (mi & 0xff) | ((mi & !0xff) << 12);
+        assert_eq!(devno_text(d), "259:1048577");
+    }
 
     #[test]
     fn device_paths() {

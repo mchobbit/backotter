@@ -28,6 +28,7 @@
 //! has the marker's number and size, whatever its file system holds.
 
 use super::{Media, SMALL_MAX, STICK_JSON};
+use crate::exit::{Exit, Stop};
 use bko_holt::bytes::ByteSource;
 use bko_holt::json::Value;
 use bko_holt::stick::Marker;
@@ -169,9 +170,13 @@ fn own_mount(target: &str) -> bool {
 /// Every whole disk with hardware behind it (`/sys/block/NAME/device`),
 /// and ALSO (a kernel name, `loop0`) whatever it is: the disk
 /// `--allow-fixed-disk` names, a loop device in a test.
+///
+/// In use counts the mounts of the tool's own namespace (but its own,
+/// under `/run/bko-backup`) and those of the system's (init's,
+/// `/proc/1/mountinfo`): the namespace is private from the run's start, so
+/// a stick plugged in and mounted by the desktop later shows only there.
 pub fn disks(sys: &Sys, also: Option<&str>) -> Vec<Disk> {
-    let mounts =
-        bko_holt::mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap_or_default());
+    let mounts = mount_tables(sys);
     let swaps: Vec<String> = sys
         .read("/proc/swaps")
         .unwrap_or_default()
@@ -209,15 +214,18 @@ pub fn disks(sys: &Sys, also: Option<&str>) -> Vec<Disk> {
         let devs: Vec<(String, String)> = std::iter::once((name.clone(), devno.clone()))
             .chain(parts.iter().map(|p| (p.name.clone(), p.devno.clone())))
             .collect();
-        for m in &mounts {
-            if own_mount(&m.target) {
+        for (m, in_ours) in &mounts {
+            if *in_ours && own_mount(&m.target) {
                 continue;
             }
             if let Some((n, _)) = devs
                 .iter()
                 .find(|(n, d)| m.devno == *d || m.source == format!("/dev/{n}"))
             {
-                in_use.push(format!("/dev/{n} is mounted at {}", m.target));
+                let why = format!("/dev/{n} is mounted at {}", m.target);
+                if !in_use.contains(&why) {
+                    in_use.push(why);
+                }
             }
         }
         for (n, _) in &devs {
@@ -254,6 +262,24 @@ pub fn disks(sys: &Sys, also: Option<&str>) -> Vec<Disk> {
             devno,
             name,
         });
+    }
+    out
+}
+
+/// Every mount of the tool's namespace (true) and of the system's (false,
+/// when the namespace isn't init's).
+fn mount_tables(sys: &Sys) -> Vec<(bko_holt::mounts::Mount, bool)> {
+    let read = |p: &str| bko_holt::mounts::parse_mountinfo(&sys.read(p).unwrap_or_default());
+    let same_ns = matches!(
+        (sys.readlink("/proc/self/ns/mnt"), sys.readlink("/proc/1/ns/mnt")),
+        (Some(a), Some(b)) if a == b
+    );
+    let mut out: Vec<_> = read("/proc/self/mountinfo")
+        .into_iter()
+        .map(|m| (m, true))
+        .collect();
+    if !same_ns {
+        out.extend(read("/proc/1/mountinfo").into_iter().map(|m| (m, false)));
     }
     out
 }
@@ -333,6 +359,97 @@ pub fn judge(
     };
     s.refused = refusal(sys, &mut s, allow, level);
     s
+}
+
+/// S (`find`'s, passed at LEVEL) looked for again, just before its config
+/// partition is mounted, checked or formatted: a stick can be pulled
+/// while the tool works (the repository, a person at a prompt), and
+/// another disk given its kernel name.  The same disk (its device number,
+/// serial, removable and USB), the same config partition (device number
+/// and size), the same marker on partition 1, all of S's conditions passed
+/// again with the same `stick_id`, and the partition opened exclusively
+/// (`Media::claim`: no mount or holder in any namespace, the device node
+/// still that partition).
+///
+/// # Errors
+///
+/// `stick_changed` (3), with what differs; `in_use` (3).
+pub fn again(m: &mut dyn Media, s: &Stick, level: Level) -> Result<(), Stop> {
+    let changed = |what: String| {
+        Stop::new(
+            Exit::Refused,
+            "stick_changed",
+            format!(
+                "{}: {what} since it was found: unplugged, or another disk took its name; nothing was written (plug it in again and run `bko-backup stick`)",
+                s.words()
+            ),
+        )
+    };
+    let name = s.disk.name.as_str();
+    let Some(disk) = disks(m.sys(), Some(name))
+        .into_iter()
+        .find(|x| x.name == name)
+    else {
+        return Err(changed(format!("/dev/{name} is gone")));
+    };
+    if (&disk.devno, &disk.serial, disk.removable, disk.usb)
+        != (&s.disk.devno, &s.disk.serial, s.disk.removable, s.disk.usb)
+    {
+        return Err(changed(format!(
+            "/dev/{name} is another disk now ({})",
+            disk.words()
+        )));
+    }
+    let number = s.marker.number;
+    let part = |x: &Disk| {
+        x.parts
+            .iter()
+            .find(|p| p.number == number)
+            .map(|p| (p.devno.clone(), p.bytes))
+    };
+    if part(&disk).is_none() || part(&disk) != part(&s.disk) {
+        return Err(changed(format!(
+            "its partition {number} isn't the one found"
+        )));
+    }
+    let marker = match iso_partition(m.sys(), &disk).map(|p1| m.marker(&p1)) {
+        Some(Ok(Some(t))) => bko_holt::stick::parse_marker(&t).ok(),
+        _ => None,
+    };
+    if marker.as_ref() != Some(&s.marker) {
+        return Err(changed("its image marker isn't the one found".into()));
+    }
+    let allow = (!(s.disk.removable || s.disk.usb)).then(|| format!("/dev/{name}"));
+    let now = judge(
+        m.sys(),
+        disk,
+        s.marker.clone(),
+        s.marker_doc.clone(),
+        allow.as_deref(),
+        level,
+    );
+    if let Some(r) = now.refused {
+        return Err(Stop::new(Exit::Refused, r.code, r.why));
+    }
+    // At repair, fsck may just have made a stick.json readable again.
+    if now.config_dev != s.config_dev || (level == Level::Write && now.stick_id != s.stick_id) {
+        return Err(changed(format!(
+            "its {STICK_JSON} names stick {}",
+            now.stick_id.as_deref().unwrap_or("(none yet)")
+        )));
+    }
+    let devno = part(&s.disk).map(|p| p.0).unwrap_or_default();
+    m.claim(&s.config_dev, &devno).map_err(|e| {
+        Stop::new(
+            Exit::Refused,
+            "in_use",
+            format!(
+                "{}: {} {e}: unmount it (or close what holds it) first",
+                s.words(),
+                s.config_dev
+            ),
+        )
+    })
 }
 
 fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Option<Refusal> {
@@ -639,6 +756,12 @@ mod tests {
     fn in_use_refused() {
         for (how, said) in [
             (fixture::Busy::Mounted, "is mounted at /media/m/BACKOTTER"),
+            // The desktop's automount after the namespace was made: only
+            // in the system's mount table.
+            (
+                fixture::Busy::SystemMounted,
+                "is mounted at /media/m/BACKOTTER",
+            ),
             (fixture::Busy::Holder, "is held by dm-3"),
             (fixture::Busy::Swap, "is swap in use"),
             (fixture::Busy::Zfs, "part of a ZFS pool"),
@@ -660,6 +783,109 @@ mod tests {
             refused(&found(&mut fx, &Ask::default(), Level::Write)),
             [("sdc", "ok")]
         );
+    }
+
+    #[test]
+    fn the_systems_mounts_only_when_another_namespace() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        fx.busy("sdc", fixture::Busy::SystemMounted);
+        // In the system's own namespace (no namespace made), its table is
+        // the tool's: read once, and an own mount there would be the tool's.
+        fx.tree
+            .symlink("/proc/self/ns/mnt", "mnt:[4026531841]")
+            .symlink("/proc/1/ns/mnt", "mnt:[4026531841]");
+        assert_eq!(
+            refused(&found(&mut fx, &Ask::default(), Level::Write)),
+            [("sdc", "ok")]
+        );
+        fx.tree.symlink("/proc/self/ns/mnt", "mnt:[4026532999]");
+        assert_eq!(
+            refused(&found(&mut fx, &Ask::default(), Level::Write)),
+            [("sdc", "in_use")]
+        );
+        // A mount under /run/bko-backup in the system's table is no own
+        // mount of this tool's namespace.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let devno = fx.sys().read_trim("/sys/block/sdc/sdc3/dev").unwrap();
+        fx.tree.file(
+            "/proc/1/mountinfo",
+            format!("70 1 {devno} / /run/bko-backup/stick rw - vfat /dev/sdc3 rw\n"),
+        );
+        assert_eq!(
+            refused(&found(&mut fx, &Ask::default(), Level::Write)),
+            [("sdc", "in_use")]
+        );
+    }
+
+    #[test]
+    fn found_again_or_changed() {
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        again(&mut fx, &s, Level::Write).unwrap();
+        assert_eq!(fx.claims, ["/dev/sdc3"]);
+        // Another disk with its name and device number.
+        fx.set_serial("sdc", "ZZ9999");
+        let e = again(&mut fx, &s, Level::Write).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "stick_changed"));
+        assert!(e.text.contains("another disk"), "{}", e.text);
+        // Another image's stick.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.marker_text(
+            "/dev/sdc1",
+            &fixture::marker().replace(fixture::IMAGE_ID, fixture::BABBAGE),
+        );
+        assert_eq!(
+            again(&mut fx, &s, Level::Write).unwrap_err().code,
+            "stick_changed"
+        );
+        // Another stick of the same image (its own stick_id).
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.set_stick_id("sdc", Some(fixture::STICK_B));
+        assert_eq!(
+            again(&mut fx, &s, Level::Write).unwrap_err().code,
+            "stick_changed"
+        );
+        // ... which repair doesn't mind (fsck may have mended it).
+        let r = fx.the_stick_at(Level::Repair);
+        fx.set_stick_id("sdc", None);
+        again(&mut fx, &r, Level::Repair).unwrap();
+        // Repartitioned, gone, or mounted since.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.resize_config_partition("sdc", 100);
+        assert_eq!(
+            again(&mut fx, &s, Level::Write).unwrap_err().code,
+            "stick_changed"
+        );
+        fx.drop_config_partition("sdc");
+        assert_eq!(
+            again(&mut fx, &s, Level::Write).unwrap_err().code,
+            "stick_changed"
+        );
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.busy("sdc", fixture::Busy::SystemMounted);
+        assert_eq!(again(&mut fx, &s, Level::Write).unwrap_err().code, "in_use");
+        // Claimed in a namespace no table shows: the exclusive open fails.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
+        let s = fx.the_stick();
+        fx.busy("sdc", fixture::Busy::Claimed);
+        let e = again(&mut fx, &s, Level::Write).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "in_use"));
+        // A fixed disk named passes again as it passed.
+        let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Fixed);
+        let ask = Ask {
+            stick: None,
+            allow_fixed: Some("/dev/sdc".into()),
+        };
+        let f = found(&mut fx, &ask, Level::Write);
+        let Choice::One(s) = choose(&f, None) else {
+            panic!("one");
+        };
+        let s = s.clone();
+        again(&mut fx, &s, Level::Write).unwrap();
     }
 
     #[test]

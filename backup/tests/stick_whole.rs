@@ -36,6 +36,7 @@ fn write(fx: &mut Fixture, text: &str) -> Answer {
             text,
             doc: &doc,
             folder: fixture::LOVELACE,
+            replace_later: false,
         },
         None,
     )

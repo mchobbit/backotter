@@ -41,12 +41,12 @@ unsafe extern "C" {
 
 extern "C" fn on_stop(sig: std::os::raw::c_int) {
     STOP.store(true, Ordering::SeqCst);
-    // Setup waiting at a prompt (a read of the terminal, which SA_RESTART
-    // would only start again): ended now, as the signal's default ends a
+    // A person waiting at a prompt, setup's or `stick repair`'s (a read of
+    // the terminal, which SA_RESTART would only start again): ended now, as the signal's default ends a
     // program, the terminal's echo put back first.  Nothing is written
     // while a prompt waits.
     if crate::setup::ask::interrupted_at_prompt() {
-        const MSG: &[u8] = b"\nbko-backup: setup stopped\n";
+        const MSG: &[u8] = b"\nbko-backup: stopped at the prompt\n";
         // SAFETY: write(2), signal(2), getpid(2) and kill(2) are
         // async-signal-safe; MSG is a static buffer.  SIG is blocked while
         // this handler runs, so it is delivered, with its default action,

@@ -823,6 +823,16 @@ pub fn interrupted_at_prompt() -> bool {
     tty::interrupted()
 }
 
+/// Held while a person waits at a prompt outside setup (`stick repair`'s
+/// YES), so that Ctrl-C ends the program there as at setup's prompts
+/// (`interrupted_at_prompt`).  Nothing may be written while it is held.
+pub struct AtPrompt(#[allow(dead_code, reason = "held for its Drop")] tty::Prompt);
+
+/// A prompt waits, until the guard is dropped.
+pub fn at_prompt() -> AtPrompt {
+    AtPrompt(tty::Prompt::start())
+}
+
 /// Echo off on a terminal while a password is typed (Linux's termios),
 /// and which prompt waits, for the signal handler.
 mod tty {

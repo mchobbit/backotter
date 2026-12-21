@@ -1744,27 +1744,57 @@ a stick plugged in.)*  Where this spec left it open:
   `image_id`; `stick_id` read only when it is a UUID.  In use: a
   partition or the disk in mountinfo (by device number or source)
   except under `/run/bko-backup` (the run's own target on a stick
-  stays fine), a holder, swap, udev's `zfs_member`.  USB: the sysfs
+  stays fine), a holder, swap, udev's `zfs_member`.  Mountinfo is the
+  tool's namespace's and, when that isn't init's, the system's too
+  (`/proc/1/mountinfo`, no exception there): the namespace is private
+  from step 0, so a desktop's automount of a stick plugged in later
+  shows only there.  USB: the sysfs
   path through `/usb`, or udev's `ID_BUS=usb`; removable: sysfs's
   `removable`.  `--stick ID` matches a `stick_id`, the disk's name,
   `/dev/NAME` or its serial (udev's `ID_SERIAL_SHORT`, else sysfs's);
   a refused stick named is said with its refusal.  Refusal codes:
   `not_linux`, `file_copied`, `repartitioned`, `reformatted`,
-  `unreadable`, `in_use`, `fixed_disk` (exit 3); none plugged in
-  `no_stick` (4); several `several_sticks`, a name that matches none
-  `no_such_stick` (2).
+  `unreadable` (a stick refused so, or no stick passing and a disk's
+  partition 1 or marker unreadable), `in_use`, `fixed_disk`,
+  `stick_changed` (exit 3); none plugged in `no_stick` (4, `--stick`
+  given or not); several `several_sticks`, a name that matches none of
+  those plugged in `no_such_stick` (2).
+- Looked for again (`find::again`) right before the config partition
+  is mounted to write, before `stick repair`'s fsck and again right
+  before its mkfs (a person may take minutes at the `YES` prompt, the
+  repository minutes before `bko-backup stick` writes): the same disk
+  (device number, serial, removable, USB), the same partition (device
+  number, size), the same marker, every condition passed again with the
+  same `stick_id` (at a write), and the partition opened `O_EXCL` and
+  closed, its device node still that device number (no mount or holder
+  in any namespace).  Else `stick_changed` or `in_use` (3), nothing
+  written or formatted.  Once mounted, `stick.json` must be a
+  `backotter-stick` of the marker's `image_id` with the stick's
+  `stick_id` before anything is written (`stick_changed`).
 - Writing: refused, nothing written, when the machine's folder holds a
   system.json naming another `machine.install_id`
   (`stick_other_machine`), or one of the same `repository_id` with a
   later `sequence` (`stick_newer`: another copy of the machine wrote
-  it).  The stick holding these very bytes with a matching `.sha256`
-  (and no copy to remove) is `up_to_date`: nothing written.  `Room`'s
+  it, or it is a backup no longer checked).  `bko-backup stick` writes
+  the newest checked backup, so there such a later copy (damaged,
+  unchecked or forgotten since it was written) is replaced, said, and
+  removed from `system.prev.json` after the steps.  Up to date, nothing
+  written, is decided before the answer's removals: the stick holds
+  these very bytes with a matching `.sha256`, or, when the whole file
+  doesn't fit now, this backup's own copy without its layout (its
+  `layout_left_out` as written); a good copy is never removed to write
+  it again.  `Room`'s
   cluster is the boot sector's (bytes per sector times sectors per
   cluster), its free bytes statvfs's; `others` any other folder in
   `machines/` (case aside), `reports` the files named as bko-rescue
   names them (`bko-report-YYYYMMDD-HHMMSS[-UNREDACTED].txt`).
   `stick.json`'s `stick_id` is written (`.new`, fsynced, renamed, the
-  folder fsynced) after every check and before the first step; a stop
+  renamed file fsynced, the folder fsynced) after every check and
+  before the first step; a leftover `stick.json.new` is removed with
+  `system.json.new`.  Each rename of the steps fsyncs the renamed file
+  too: on Linux's vfat the new directory entry gets its start cluster
+  and size only when the moved inode is written back, which a folder
+  fsync doesn't do. a stop
   (the signal flag) is heeded only until then: once the steps begin
   they run to their end (`write_steps`' order is what makes a cut-off
   write safe).  `WriteSum` is written in place and fsynced (a cut-off
@@ -1805,8 +1835,12 @@ a stick plugged in.)*  Where this spec left it open:
   the marker, partition N's size, not in use and removable or USB (a
   fixed disk is never repaired); `fsck.vfat -a`, then `fsck.vfat -n`
   (`fsck.fat`, `dosfsck` when that is missing); clean and the
-  partition's identity right: done.  Else, at a terminal only, after
-  `YES`: `mkfs.vfat -F 16 -n LABEL -i SERIAL` (the marker's), then
+  partition's identity right: done, and this machine's copy said (when
+  it is set up): usable with its sequence, none, or not usable (missing,
+  cut off, failing its `.sha256`: `bko-backup stick` writes it again).
+  Else, at a terminal only, after `YES` (Ctrl-C there ends the program,
+  as at setup's prompts; the stop flag is checked after it), the stick
+  looked for again: `mkfs.vfat -F 16 -n LABEL -i SERIAL` (the marker's), then
   `backotter/machines/`, `stick.json` (its `stick_id` kept when the old
   `stick.json` could still be read, whatever else was wrong, else
   null), and the shipped `settings.json` and `README.txt`

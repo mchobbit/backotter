@@ -538,8 +538,9 @@ pub(crate) fn crypttab_key_slot(e: &Value, version: &str) -> Result<Option<u64>,
 }
 
 /// The keyslots other than PINNED, lowest first: where the keys go that
-/// aren't the one crypttab's `key-slot=` names.
-fn other_keyslots(pinned: u64) -> impl Iterator<Item = u64> {
+/// aren't the one crypttab's `key-slot=` names (luksFormat's key takes
+/// the first: crate::keylink's text names it).
+pub(crate) fn other_keyslots(pinned: u64) -> impl Iterator<Item = u64> {
     (0..).filter(move |&s| s != pinned)
 }
 

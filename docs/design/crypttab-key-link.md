@@ -83,9 +83,18 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     back, or a key in keyslot N by hand (`cryptsetup luksAddKey
     --key-slot=N`, with the temporary key, the format stage's
     `--key-file`, or the passphrase asked for beside the temporary key)
-    and run the boot stage again with `--key-file NAME=FILE`. It never
-    says to make KEY a regular file: the source had a link there, and
-    restore output keeps it.
+    and run the boot stage again with `--key-file NAME=FILE`. That boot
+    stage removes no temporary key, and the format stage put it in the
+    first keyslot that isn't N, so the text then says to remove it
+    there by number (`cryptsetup luksKillSlot --key-file=FILE DEVICE M`:
+    the run may no longer have the temporary key, and luksKillSlot
+    checks that FILE opens another keyslot, N, so M is never the last).
+    With `--key-file` it says so only if the format stage had none: a
+    format stage's own `--key-file` in M stays, as after any boot stage.
+    Without `key-slot=` no text needs it: the format stage again makes
+    a new container, and a boot stage with the file back removes the
+    temporary key itself. It never says to make KEY a regular file: the
+    source had a link there, and restore output keeps it.
   - With `--key-file`, a refusal with a link (4) is what the plan does for
     a link the dump found: no keyslot of KEY, a `warning:` (the step
     `warns`), and the link left as restored. But only once `--key-file`'s

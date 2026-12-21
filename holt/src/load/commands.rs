@@ -2631,6 +2631,27 @@ const POOL_PROPS_SKIP: [&str; 10] = [
     "bootsize",
 ];
 
+/// Whether the source records a `devid` or `phys_path` (a non-empty string)
+/// for a vdev of pool P: in its labels' vdev tree (LABELS, the dump's
+/// `pools_from_labels` entry) or in `zpool status -j`'s (P's `vdevs`).
+/// A pool whose vdevs have none (a partition with no serial, say) is made
+/// as before; one whose have is imported again (`Builder::pool_rescan`).
+pub(crate) fn records_dev_strs(labels: Option<&Value>, p: &Value) -> bool {
+    fn any(v: &Value) -> bool {
+        match v {
+            Value::Obj(kv) => kv.iter().any(|(k, x)| {
+                (matches!(k.as_str(), "devid" | "phys_path")
+                    && x.as_str().is_some_and(|s| !s.is_empty()))
+                    || any(x)
+            }),
+            Value::Arr(a) => a.iter().any(any),
+            _ => false,
+        }
+    }
+    labels.and_then(|l| l.get("top_level_vdevs")).is_some_and(any)
+        || p.get("vdevs").is_some_and(any)
+}
+
 /// A legacy pool's version (28, say): its `version` property when that's a
 /// number other than 5000.  A feature-flags pool's is 5000, or `-` as
 /// `zpool get -p` gives it.
@@ -5683,6 +5704,35 @@ impl Builder<'_> {
             ])
             .why("mount mounts every dataset in order"),
         );
+        // The leaves' devices here and the pool's encryption roots' keys:
+        // for its import again (`pool_rescan`) and open's (load/open.rs).
+        let leaf_devs: Vec<(String, String)> = leaves
+            .iter()
+            .map(|l| (l.clone(), self.names.dev(l).unwrap_or_else(|| format!("<{l}>"))))
+            .collect();
+        let keys: Vec<(String, String)> = self
+            .layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|ds| {
+                let n = s(ds, "name")?;
+                let in_pool = n == name || n.starts_with(&format!("{name}/"));
+                let root = s(ds, "encryptionroot").as_deref() == Some(n.as_str());
+                if !in_pool || !root {
+                    return None;
+                }
+                let key = match self.opts.key_file(&n) {
+                    Some(f) => f.to_string(),
+                    None => format!("{RUN_DIR}/keys/{}", n.replace('/', "_")),
+                };
+                Some((self.zname(&n), key))
+            })
+            .collect();
+        if self.fam.is_none_or(crate::other::Family::on_linux)
+            && records_dev_strs(self.pool_labels(p).as_ref(), p)
+        {
+            self.pool_rescan(&name, &here, guid.as_deref(), &leaf_devs, &keys, out);
+        }
         // (On Linux, udev and its workers' mount namespaces can keep the
         // pool busy for a moment after the last unmount.)
         let export = ["zpool", "export", here.as_str()];
@@ -5749,28 +5799,6 @@ impl Builder<'_> {
             }
         }
         // open: the pool imported, its keys loaded (load/open.rs).
-        let leaf_devs: Vec<(String, String)> = leaves
-            .iter()
-            .map(|l| (l.clone(), self.names.dev(l).unwrap_or_else(|| format!("<{l}>"))))
-            .collect();
-        let keys: Vec<(String, String)> = self
-            .layout
-            .arr(&["storage", "zfs", "tools", "datasets"])
-            .iter()
-            .filter_map(|ds| {
-                let n = s(ds, "name")?;
-                let in_pool = n == name || n.starts_with(&format!("{name}/"));
-                let root = s(ds, "encryptionroot").as_deref() == Some(n.as_str());
-                if !in_pool || !root {
-                    return None;
-                }
-                let key = match self.opts.key_file(&n) {
-                    Some(f) => f.to_string(),
-                    None => format!("{RUN_DIR}/keys/{}", n.replace('/', "_")),
-                };
-                Some((self.zname(&n), key))
-            })
-            .collect();
         let zvols: Vec<String> = self
             .zvols_of(&name)
             .into_iter()
@@ -5800,6 +5828,58 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// Pool NAME (HERE on this system, with the source's GUID where it has
+    /// it), just made, exported and imported again by a scan of its own
+    /// devices LEAVES (`pool_import`, as open's; under the source's hostid,
+    /// F6), nothing mounted, and its own dataset's key loaded again where
+    /// it is an encryption root (KEYS; the encryption roots below it aren't
+    /// made yet): on Linux, a pool made here has no `devid` or `phys_path` in
+    /// its vdevs' config (zpool create ran before udev had seen the new
+    /// device, and its by-uuid link names the pool's GUID, which reguid has
+    /// only now set), and the zpool.cache the boot stage writes from it
+    /// would have none either, so the restored system's first import, from
+    /// that cache, would never record them.  A scan's import does
+    /// (libzutil's `update_vdev_config_dev_strs`), and so its labels and
+    /// the cache carry them, as the source's did.  Only for a pool whose
+    /// source records them (`records_dev_strs`; docs/design/zfs-vdev-devid.md).
+    fn pool_rescan(
+        &mut self,
+        name: &str,
+        here: &str,
+        guid: Option<&str>,
+        leaves: &[(String, String)],
+        keys: &[(String, String)],
+        out: &mut Vec<Cmd>,
+    ) {
+        let devs = leaves
+            .iter()
+            .map(|(_, d)| shell_quote(d))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push(
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &format!(
+                    "{}; udevadm trigger --action=change {devs} || echo \"warning: udevadm trigger failed, so the pool's vdevs may get no devid or phys_path\" >&2; udevadm settle",
+                    settled_loop(&["zpool", "export", here])
+                ),
+            ])
+            .why(format!(
+                "ZFS pool {name}: exported, and its devices shown to udev again (their ids, the pool's GUID in its by-uuid link), for its import again"
+            ))
+            .warns(),
+        );
+        let (c, hostid) = self.pool_import(name, here, guid, leaves);
+        out.push(c.why(format!(
+            "ZFS pool {name}: imported again by a scan of its own devices, nothing mounted, so that its vdevs' labels and the restored zpool.cache record their devid and phys_path, as the source's do{}",
+            hostid.map_or_else(String::new, |h| format!(", {}", hostid_words(h)))
+        )));
+        for (ds, key) in keys.iter().filter(|(ds, _)| ds == here) {
+            out.push(super::open::zfs_load_key(ds, key));
+        }
     }
 
     /// An encryption root whose key is a file (keyformat raw or hex) that

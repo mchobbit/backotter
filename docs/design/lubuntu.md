@@ -498,6 +498,13 @@ nothing):
   and `testvm/test2/holds.json` until its corpus dump is added
   (`holt/tests/corpus/README.md`).
 
+**Registered, 2026-12-21** (on main, after the merge 9bd47280): every file
+above, and `testvm/rescuegrind/img-wide.tsv`'s wide row, the p2 test world
+and its goldens. ram-sizes.tsv has D 15, M 4 from lub1's peak;
+estimates.tsv has kubuntu2604's figures until lubuntu2604's own runs.
+holds.json holds it until its first HoltTest2 PASS gives the corpus its
+dump. The vm-store publish through Chopin ran apart from this commit.
+
 ## Real run on the a100: PASS (2026-12-21)
 
 BackShot1 on the a100 (internal disk serial S7XMNF0Y787118, the user's OK

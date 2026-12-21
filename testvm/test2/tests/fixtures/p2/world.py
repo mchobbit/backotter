@@ -236,6 +236,13 @@ GUESTS.append("rocky10-thinlvm")
 NEW_GUESTS.add("rocky10-thinlvm")
 PM["dnf"] += " rocky10-thinlvm"
 PM_OF["rocky10-thinlvm"] = "dnf"
+# lubuntu2604 (2026-12-21, docs/design/lubuntu.md "Left for the main machine"): GuestTest2's and a
+# HoltTest2 source (family U), UEFI, held until its corpus dump; no SticTest2 check.
+GUESTS.append("lubuntu2604")
+UEFI.add("lubuntu2604")
+NEW_GUESTS.add("lubuntu2604")
+PM["apt"] += " lubuntu2604"
+PM_OF["lubuntu2604"] = "apt"
 # gnomeos51 and gnomeos51-tpm (2026-12-12, docs/design/gnome-os.md "What registration did"):
 # HoltTest2 sources (family Obscure, UEFI) on GN7's HoltTest1 PASS; gnomeos51 is a SticTest2
 # check too.  Not GuestTest2's yet: guest/spec.json has no entry and excludes neither, so,

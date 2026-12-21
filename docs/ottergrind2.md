@@ -565,15 +565,23 @@ here as `--restic PATH --rustic PATH`):
    and dm-flakey was found.
 
 S5 (OG2-9):
-8. A user decision first. The unplanted head accepts (exit 0) many cases
-   outside the rules. Of 800 cases: wrong sector sizes 221, duplicate UUIDs
-   109, labels with `$(...)`, quotes, U+00FF or a newline about 194, an LV
-   bigger than its PVs 20. A first run would file about 10-12 SIGs for
-   them. Ask the user which of these classes count before S5's first live
-   window, and note the answer.
+8. Decided (user, 2026-12-20; design decision 20). The unplanted head
+   accepts (exit 0) many cases outside the rules (of 800: wrong sector
+   sizes 221, duplicate UUIDs 109, odd labels about 194, an LV bigger than
+   its PVs 20). Wrong sector sizes and LVs bigger than their PVs/VG stay
+   findings (`accepted:sector`, `accepted:lvbig`: about 2 SIGs on the first
+   run, down from 10-12; 400 accepted-class draws on the head gave none,
+   on the Mac 2026-12-20). Duplicate UUIDs are accepted: only a plan that
+   differs from the dump is a finding (the invariants, the plan checks,
+   `plan-uuid`). Odd labels are accepted only if given byte for byte and
+   never run: the plan's words are run as sh reads them with nothing real
+   run (og2lib/plansh.py; needs bash 4 or newer, else HARNESS), and the
+   label's canary `og2c` running is `label-exec:VARIANT`, a label not
+   given byte for byte `label-changed:VARIANT`.
 9. Plants: `og2 prove s5-unaligned-start --host H`, `og2 prove
-   s5-fit-under-1mib --host H`, `og2 prove s5-ext4-b-dropped --host H`
-   (its tier-1 half).
+   s5-fit-under-1mib --host H`, `og2 prove s5-label-exec --host H`,
+   `og2 prove s5-label-changed --host H`, `og2 prove s5-ext4-b-dropped
+   --host H` (its tier-1 half).
 10. A real `layout.tier0` job under `sudo -n`, with fresh tools under
     `/bkoscratch/backshot2/sources/*/tools`; then a live `og2 dispatch 1`.
 

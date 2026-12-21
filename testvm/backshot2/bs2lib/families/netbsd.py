@@ -1,7 +1,9 @@
 """NetBSD (docs/design/bs2-all.md, A4): netbsd11 (an MBR slice holding a
 disklabel: ld0a /, ld0b swap) and alpinebsd (GPT with wedges: dk0 the ESP,
 dk1 swap, dk2 /): os.family "netbsd".  _other.py says what every family of
-a system other than Linux shares.
+a system other than Linux shares; tiers 1 and 2 are ht1-bsd.sh's case mode
+(bs2lib/bsd.py), with content drift (ffs-1, its recipe here; OpenBSD's too)
+on FFS.
 
 What the generator draws:
 - on an MBR disk, no partition edit: the disklabel's partitions inside the
@@ -14,7 +16,7 @@ What the generator draws:
 - the ESP goes back byte for byte (its esp_image), so it keeps its size.
 """
 
-from .. import dumpx
+from .. import bsd as B, dumpx
 from . import _other as O, sculpt
 from .base import Family, Quirk
 
@@ -36,9 +38,11 @@ FAMILY = Family(
     matches=is_netbsd,
     quirks=[Quirk("netbsd-esp", "the ESP goes back byte for byte", sculpt.esp_keeps_its_size)],
     ops=ops,
-    content=O.no_content,
+    recipes={"ffs-1": B.RECIPES["ffs-1"]},
+    fs_can={"ffs": B.FS_CAN["ffs"]},
+    content=B.content,
     grow_only=True,
     tier0="plan",
-    tier1=None,
-    tier1_why=O.TIER1_BSD,
+    tier1=B.TIER1,
+    tier1_why=B.TIER1_WHY,
 )

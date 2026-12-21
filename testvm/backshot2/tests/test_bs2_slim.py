@@ -53,7 +53,8 @@ class Which(unittest.TestCase):
         """deepin25: over the ceiling (D 26), but its bulk is a read-only /usr overlay the step
         can't slim, so it is never slimmed and keeps its full room (room.py's ceiling rule
         keeps it off the small hosts, as before the rule took it)."""
-        self.assertEqual(sorted(SL.WHOLE), ["deepin25", "proxmox9-mirror", "truenas25", "ubuntu26-raid", "ubuntu26-zfsmirror"])
+        self.assertEqual(sorted(SL.WHOLE), ["deepin25", "oi2610", "oi2610-bios", "proxmox9-mirror", "truenas25", "ubuntu26-raid",
+                                            "ubuntu26-zfsmirror"])   # (oi2610's two: illumos, 2026-12-20)
         for s in ("proxmox9-mirror", "truenas25", "ubuntu26-raid", "ubuntu26-zfsmirror"):   # (A3's, until a first PASS)
             self.assertEqual(SL.WHOLE[s], SL.A3_WHOLE)
         self.assertIn("read-only", SL.WHOLE["deepin25"])

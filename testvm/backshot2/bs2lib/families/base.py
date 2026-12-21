@@ -75,7 +75,9 @@ class Module:
                 booted source guest, batched: A4-A6), "plan" (load plan and invariants
                 only); the family's only
     tier1       how bs2 runs its tiers 1 and 2: "ht1" (ht1.sh with ht1-bs2.sh's hooks),
-                "offline" (bs2-offline.sh: a system bko-holt reads off its disks), or None:
+                "offline" (bs2-offline.sh: a system bko-holt reads off its disks), "ht1-bsd"
+                (ht1.sh hands the case to ht1-bsd.sh's case mode, testvm/backshot2/
+                ht1-bsd-bs2-PLATFORM.sh: no preparation; sources.no_prep()), or None:
                 no driver in BackShot2 yet, so its sources run tier 0 only and the word lists
                 their tiers 1 and 2 as SKIPPED (tier1_why says what is missing); the family's only
     """

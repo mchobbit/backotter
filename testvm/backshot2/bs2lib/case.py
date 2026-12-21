@@ -158,10 +158,18 @@ def name_of(case):
     return case.get("name") or f"{source_name(case).replace('run:', 'run-')}-{case_hash(case)}"
 
 
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"   # (GPT's EFI System partition)
+
+
 def _esp_parts(d):
     """D's ESPs and what they sit on: an ESP on md (fedora44-raid's md126, metadata 1.0)
     is moved or renumbered with its members' partitions."""
     esps = set(dumpx.esp_devices(d))
+    if not esps and dumpx.firmware(d) == "uefi":
+        # (An ESP no system mounts, so the dump's boot lists none: alpinebsd's dk0, which
+        # NetBSD's efiboot reads by its type alone.  By its partition type.)
+        esps = {p["name"] for dk in dumpx.disks(d) for p in dk.get("partitions") or []
+                if str(p.get("type") or "").lower() == ESP_TYPE}
     for x in list(esps):
         esps |= dumpx.holders_down(d, x)
     return esps

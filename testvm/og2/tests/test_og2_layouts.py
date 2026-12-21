@@ -7,10 +7,11 @@ import copy
 import json
 import os
 import random
+import unittest
 from unittest import mock
 
 import og2test
-from og2lib import findings as F, hostrun as H, jobs as J, layouts as L, regress as RG, rm as RM
+from og2lib import findings as F, hostrun as H, jobs as J, layouts as L, plansh as PSH, regress as RG, rm as RM
 from og2lib import sig as S
 
 FAKE = os.path.join(og2test.HERE, "s5fakeplanner.py")
@@ -209,11 +210,21 @@ class Judge(Base):
 
     def test_outside_rules_accepted_is_a_finding(self):
         c = L.og2_case(L.base_case("alpine324", None, 1), "layout.outside-rules",
-                       [{"op": "name", "variant": "squote", "where": "label", "dev": "vda1", "value": "og2'x"}])
+                       [{"op": "sector", "disk": "vda", "size": 520}])
         (v, chk, _, _), = self.judged("layout.outside-rules", [c]).values()
-        self.assertEqual((v, chk), ("FINDING", "accepted:name:squote"))
+        self.assertEqual((v, chk), ("FINDING", "accepted:sector"))
+        lv = L.og2_case(L.base_case("debian13-stack", None, 1), "layout.outside-rules",
+                        [L.BREAKS["lvbig"].draw(random.Random(1), self.b, self.b.sources.dump("debian13-stack"),
+                                                L.base_case("debian13-stack", None, 1))[1]])
+        (v, chk, _, _), = self.judged("layout.outside-rules", [lv],
+                                      {"debian13-stack": self.b.sources.dump("debian13-stack")}).values()
+        self.assertEqual((v, chk), ("FINDING", "accepted:lvbig"))
         self.mode("refuse")
         self.assertEqual(list(self.judged("layout.outside-rules", [c]).values())[0][0], "PASS")
+
+    def test_ruling_20261220(self):
+        self.assertEqual(L.ACCEPTED, ("dupuuid", "name"))
+        self.assertEqual(sorted(set(L.BREAKS) - set(L.ACCEPTED)), ["lvbig", "nofit", "sector"])
 
     def test_nofit_accepted_is_confirmed_by_the_plan(self):
         got = None
@@ -309,12 +320,29 @@ class HostJob(Base):
         self.assertIn(["align"], [S.of(r)[1]["ops"] for r in rows])     # a shrunk one
 
     def test_outside_rules_job(self):
-        j, keep = self.job("layout.outside-rules", sources=["alpine324"], batches=1, count=8, breaks=["dupuuid"])
+        j, keep = self.job("layout.outside-rules", sources=["alpine324"], batches=1, count=8, breaks=["sector"])
         L.host_job(j, keep, self.ram, og2test.REPO, runner=FakeRunner())
         rows = self.rows(keep)
         self.assertTrue(rows)
-        self.assertEqual({S.of(r)[1]["check"] for r in rows}, {"accepted:dupuuid"})
-        self.assertEqual({tuple(S.of(r)[1]["ops"]) for r in rows}, {("break:dupuuid",)})
+        self.assertEqual({S.of(r)[1]["check"] for r in rows}, {"accepted:sector"})
+        self.assertEqual({tuple(S.of(r)[1]["ops"]) for r in rows}, {("break:sector",)})
+
+    def test_outside_rules_job_accepted_classes(self):
+        # dupuuid and name (accepted, 2026-12-20): a clean plan that gives the dump finds nothing.
+        j, keep = self.job("layout.outside-rules", sources=["alpine324"], batches=1, count=8,
+                           breaks=["dupuuid", "name"])
+        L.host_job(j, keep, self.ram, og2test.REPO, runner=FakeRunner())
+        self.assertEqual(self.rows(keep), [])
+
+    @unittest.skipUnless(PSH.find_bash(), "no bash 4 or newer here")
+    def test_outside_rules_job_label_exec(self):
+        self.mode("labelexec")
+        j, keep = self.job("layout.outside-rules", sources=["alpine324"], batches=1, count=12, breaks=["name"])
+        L.host_job(j, keep, self.ram, og2test.REPO, runner=FakeRunner())
+        checks = {S.of(r)[1]["check"] for r in self.rows(keep)}
+        self.assertTrue(checks)
+        self.assertTrue(all(c.startswith(("label-exec:", "label-changed:")) for c in checks), checks)
+        self.assertTrue(any(c.startswith("label-exec:") for c in checks), checks)
 
     def test_crash_row(self):
         j, keep = self.job("layout.plan-only", sources=["bs1-slackware-current"], batches=1, count=3)
@@ -389,6 +417,150 @@ class HostJob(Base):
             L.tier1_job(j, keep, self.ram, og2test.REPO, runner=FakeRunner(sudo=False), planner=FAKE, holt="/x")
 
 
+@unittest.skipUnless(PSH.find_bash(), "no bash 4 or newer here")
+class AcceptedClasses(Base):
+    """The user's ruling of 2026-12-20: dupuuid and name are accepted; their exit 0 is held to the dump."""
+
+    def name_case(self, variant, where="label", dev="vda1", source="alpine324"):
+        br = {"op": "name", "variant": variant, "where": where, "dev": dev,
+              "value": f"og2{L.Name.PIECES[variant]}x"}
+        return L.og2_case(L.base_case(source, None, 1), "layout.outside-rules", [br])
+
+    def test_name_given_byte_for_byte_passes(self):
+        for v in L.Name.variants:
+            (got, chk, why, _), = self.judged("layout.outside-rules", [self.name_case(v)]).values()
+            self.assertEqual((got, chk), ("PASS", None), (v, why))
+            self.assertIn("byte for byte", why)
+
+    def test_canary_variants(self):
+        for v in ("dquote", "squote", "cmdsub", "backquote", "newline"):
+            self.assertIn(PSH.CANARY, L.Name.PIECES[v])
+        for v in L.Name.variants:
+            self.assertLessEqual(len(f"og2{L.Name.PIECES[v]}x".encode("utf-8", "surrogateescape")), 12, v)  # xfs's
+
+    def test_label_text_run_is_label_exec(self):
+        self.mode("labelexec")
+        got = {v: self.judged("layout.outside-rules", [self.name_case(v)]) for v in ("cmdsub", "backquote", "dquote")}
+        for v, r in got.items():
+            (verdict, chk, why, _), = r.values()
+            self.assertEqual((verdict, chk), ("FINDING", f"label-exec:{v}"), why)
+        # In double quotes a ' or a newline is text: given as it is, no run.
+        (verdict, chk, _, _), = self.judged("layout.outside-rules", [self.name_case("squote")]).values()
+        self.assertEqual(verdict, "PASS")
+
+    def test_label_changed(self):
+        self.mode("labelmangle")
+        (verdict, chk, why, _), = self.judged("layout.outside-rules", [self.name_case("squote")]).values()
+        self.assertEqual((verdict, chk), ("FINDING", "label-changed:squote"))
+        self.assertIn("og2_;og2c;_x", why)
+        (verdict, _, _, _), = self.judged("layout.outside-rules", [self.name_case("xff")]).values()
+        self.assertEqual(verdict, "PASS")                    # (the mangle leaves U+00FF alone)
+
+    def test_gpt_name(self):
+        st = self.b.sources.dump("debian13-stack")
+        for v in ("dquote", "squote", "cmdsub"):            # dquote: sfdisk --part-label; others: the script
+            c = self.name_case(v, where="partlabel", dev="vda2", source="debian13-stack")
+            (verdict, chk, why, _), = self.judged("layout.outside-rules", [c], {"debian13-stack": st}).values()
+            self.assertEqual((verdict, chk), ("PASS", None), (v, why))
+            self.assertIn("byte for byte", why)
+
+    def test_found_reads_changed_and_unseen(self):
+        br = {"op": "name", "variant": "squote", "where": "label", "dev": "vda1", "value": "og2'x"}
+        d = L.BREAKS["name"].apply(self.b, self.alp, br)
+        N = L.BREAKS["name"]
+        self.assertEqual(N.found(self.b, br, d, [["mke2fs", "-L", "og2'x", "/dev/vdb1"]], [b""]),
+                         (True, True, ["og2'x"]))
+        self.assertEqual(N.found(self.b, br, d, [["mke2fs", "-L", "og2x", "/dev/vdb1"]], [b""]),
+                         (True, False, ["og2x"]))
+        self.assertEqual(N.found(self.b, br, d, [["mke2fs", "-L", "og2'x", "/dev/vdb1"],
+                                                 ["e2label", "/dev/vdb1", "-L", "og2"]], [b"", b""])[1], False)
+        self.assertEqual(N.found(self.b, br, d, [["mount", "/dev/vdb1", "/mnt"]], [b""])[0], False)
+        self.assertEqual(N.found(self.b, br, d, [["mke2fs", "-L", "og2'x", "/dev/vdb3"]], [b""])[0], False)
+
+    def test_no_bash_is_harness(self):
+        c = self.name_case("cmdsub")
+        with mock.patch.object(PSH, "find_bash", return_value=None):
+            (verdict, _, why, _), = self.judged("layout.outside-rules", [c]).values()
+        self.assertEqual(verdict, "HARNESS")
+        self.assertIn("bash 4", why)
+
+    def test_dupuuid_accepted_held_to_the_dump(self):
+        br = {"op": "dupuuid", "from": "vda1", "to": "vda3"}
+        c = L.og2_case(L.base_case("alpine324", None, 1), "layout.outside-rules", [br])
+        (verdict, chk, why, _), = self.judged("layout.outside-rules", [c]).values()
+        self.assertEqual((verdict, chk), ("PASS", None), why)
+        d = L.BREAKS["dupuuid"].apply(self.b, self.alp, br)
+        u = self.b.dumpx.devices(d)["vda1"]["content"]["uuid"]
+        good = (f"# ---- format ----\nmke2fs -F -U {u} -b 4096 /dev/vdb1 1k\n"
+                f"mkfs.xfs -f -m crc=1,uuid={u} /dev/vdb3\n")
+        self.assertEqual(L.BREAKS["dupuuid"].check(self.b, br, d, good), [])
+        bad = good.replace(f"uuid={u}", "uuid=bc000000-0000-4000-8000-0000000000ff")
+        got = L.BREAKS["dupuuid"].check(self.b, br, d, bad)
+        self.assertEqual([k for k, _ in got], ["plan-uuid"])
+        self.assertIn("vda3 xfs", got[0][1])
+
+    def test_dupuuid_plan_checks_take_both(self):
+        # Two ext filesystems, one UUID, two block sizes: each mke2fs is held to one of them, no false plan-ext-bs.
+        e = self.b.edits.build(self.alp, "ext4_geometry", {"fs": "vda1", "block_size": 1024})
+        d = self.b.edits.apply(self.alp, [e])
+        u = self.b.dumpx.devices(d)["vda1"]["content"]["uuid"]
+        dv = self.b.dumpx.devices(d)
+        dv["vda3"]["content"] = dict(dv["vda1"]["content"], block_size=4096)
+        case = {"source": "alpine324", "edits": [], "load_options": []}
+        text = f"# ---- format ----\nmke2fs -U {u} -b 1024 /dev/vdb1\nmke2fs -U {u} -b 4096 /dev/vdb3\n"
+        self.assertEqual([k for k, _ in L.plan_checks(self.b, text, d, {}, case)], [])
+        text = f"# ---- format ----\nmke2fs -U {u} -b 2048 /dev/vdb1\n"
+        self.assertEqual([k for k, _ in L.plan_checks(self.b, text, d, {}, case)], ["plan-ext-bs"])
+
+
+@unittest.skipUnless(PSH.find_bash(), "no bash 4 or newer here")
+class PlanSh(og2test.Og2Case):
+    def test_chunks(self):
+        text = ("# ---- format ----\n# vda1: ext4 \"$(og2c)\"\nmke2fs -L 'og2\nog2c\nx' /dev/vdb1\n"
+                "sfdisk /dev/vdb <<'EOF'\nlabel: gpt\n/dev/vdb1 : name=\"a'b\"\nEOF\n"
+                "a \\\n  b\nfind / | \n sort\necho \"x $(echo ')') y\"\n")
+        self.assertEqual(PSH.chunks(text), ["mke2fs -L 'og2\nog2c\nx' /dev/vdb1",
+                                            "sfdisk /dev/vdb <<'EOF'\nlabel: gpt\n/dev/vdb1 : name=\"a'b\"\nEOF",
+                                            "a \\\n  b", "find / | \n sort", "echo \"x $(echo ')') y\""])
+
+    def test_shell_script(self):
+        self.assertEqual(PSH.shell_script(["sh", "-c", "x"]), "x")
+        self.assertEqual(PSH.shell_script(["chroot", "/mnt", "/bin/bash", "-o", "pipefail", "-ec", "y"]), "y")
+        self.assertIsNone(PSH.shell_script(["mke2fs", "-c", "x"]))
+
+    def test_run_records_and_runs_nothing(self):
+        mark = os.path.join(self.tmp, "should-not-exist")
+        text = (f"mke2fs -F -L 'og2$(og2c)x' /dev/vdb1\n"
+                f"sh -c 'e2label /dev/vdb1 \"og2'\\''x\"; echo hi > {mark}'\n"
+                f"echo hi > {mark}\n/usr/bin/touch {mark}\ntouch {mark}\nPATH=/bin touch {mark}\n"
+                "sfdisk /dev/vdb <<'EOF'\n/dev/vdb1 : name=\"q\"\nEOF\n")
+        r = PSH.run(text, os.path.join(self.tmp, "w"))
+        self.assertIsNone(r["error"])
+        self.assertEqual(r["canary"], 0)
+        self.assertFalse(os.path.exists(mark))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "w")))
+        self.assertIn(["mke2fs", "-F", "-L", "og2$(og2c)x", "/dev/vdb1"], r["calls"])
+        self.assertIn(["e2label", "/dev/vdb1", "og2'x"], r["calls"])          # the sh -c script, round 2
+        self.assertIn(["touch", mark], r["calls"])                            # recorded, never run
+        k = r["calls"].index(["sfdisk", "/dev/vdb"])
+        self.assertEqual(r["stdin"][k], b'/dev/vdb1 : name="q"\n')
+
+    def test_canary(self):
+        for text in ('e2label /dev/vdb1 "og2$(og2c)x"', "e2label /dev/vdb1 og2`og2c`x",
+                     "sh -c 'e2label /dev/vdb1 og2;og2c;x'", "e2label /dev/vdb1 og2\nog2c\nx"):
+            r = PSH.run(text, os.path.join(self.tmp, "w"))
+            self.assertGreaterEqual(r["canary"], 1, text)
+
+    def test_raw_byte(self):
+        r = PSH.run("e2label /dev/vdb1 'og2\udcffx'", os.path.join(self.tmp, "w"))
+        self.assertIn(["e2label", "/dev/vdb1", "og2\udcffx"], r["calls"])
+
+    def test_timeout(self):
+        r = PSH.run("while og2loop; do :; done\n", os.path.join(self.tmp, "w"), timeout=2)
+        self.assertTrue(r["timeout"])
+        self.assertEqual(r["canary"], 0)
+
+
 class Wiring(og2test.Og2Case):
     def test_class_built_and_routed(self):
         self.assertIn("layout", J.BUILT)
@@ -413,6 +585,8 @@ class Wiring(og2test.Og2Case):
         from og2lib import plants as PL
         for n, (cls, target) in {"s5-unaligned-start": ("layout", "layout.tier0"),
                                  "s5-fit-under-1mib": ("layout", "layout.outside-rules"),
+                                 "s5-label-exec": ("layout", "layout.outside-rules"),
+                                 "s5-label-changed": ("layout", "layout.outside-rules"),
                                  "s5-ext4-b-dropped": ("rescuer", "layout.tier1")}.items():
             spec = PL.load(n)
             u = PL.unit_of(spec)

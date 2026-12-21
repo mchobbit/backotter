@@ -10,8 +10,8 @@ six's findings in §15.6. RG1-4 (L2) is done: `rg l2`, `l2.py`,
 `img-wide.tsv` (Open 2 and 4 answered); a non-panel `+img` cell PASSes on
 linux, freebsd and illumos grind images, NetBSD's only non-panel source
 FAILs on a restore finding, and openbsd, dragonfly and haiku have none
-(§15.7, §15.8). D5's CLAUDE.md change (the `rg1/` branch) is the
-user's edit, needed before a second controller's first run.
+(§15.7, §15.8). D5's branch: the user approved `rg1/<YYYYMMDD>` on
+2026-12-20, and CLAUDE.md names it; a second controller's run uses it.
 RG1-5 (L3: `rg l3`, `l3.py`), RG1-6 (L5: `rg l5`, `l5.py`; Open 5
 answered), RG1-7 (`testvm/rescuegrind/rescuegrind1.js`,
 docs/rescuegrind1.md) and RG1-8's short run (the script's `short` preset)
@@ -90,7 +90,7 @@ makes is judged by `judge.py` and `fsmeta.py`.
 | 2.29 | The release and `--test` Linux images must carry the same squashfs files | t2lib/tool_img.py:183-184 |
 | 2.30 | HoltTest2 builds bko-holt per code into `T2_HOST_ROOT/holt-bin/CODE`; `img-refresh-holt.sh` copies one into `BKO_WORK/holt-bin` and refuses a test host root writing the real set | stick/img-refresh-holt.sh:2-5, :16-18 |
 | 2.31 | Host ceilings (D / M GiB): chopin 29.0/23.2, cinqcent 29.0/23.1, copland, czerny, clementi 9.0/13.1, cage 9.0/12.1, choubox 3.0/7.0 | ottergrind2.md:102 (facts of 2026-12-08) |
-| 2.32 | Rules this run inherits: farm claim and preflight; branch names `og1/` and `og2/` only; holt-warm tags start with the claim label; janitor rules for bulky dirs; typed-passphrase runs go first | CLAUDE.md:14-16, :85-86, :107-108, :117-140 |
+| 2.32 | Rules this run inherits: farm claim and preflight; branch names `og1/` and `og2/` only (when written; `rg1/` approved 2026-12-20, D5); holt-warm tags start with the claim label; janitor rules for bulky dirs; typed-passphrase runs go first | CLAUDE.md:14-16, :85-86, :107-108, :117-140 |
 
 ## 3. Shape
 
@@ -478,7 +478,7 @@ All five approved by the user 2026-12-10 as recommended.
 | D2 | Platform weighting | Linux deepest (18 modes, every layer); the other six the full L1 profiles, L2 for their own sources, L5 and L6; L3 and L4 Linux first, others when their images carry the tools | equal depth: the BSDs' fewer sources make it cheap, but their hardware quirks would eat the run |
 | D3 | t2 family or sidecar | the sidecar with an isolated t2 world (§6) | a `rg` t2 family: lasting due-tracking, about a dozen modules |
 | D4 | Hardware phase | optional and attended only: after the report, with the user at the A100 or Thinkpad, the candidate Linux image booted, toram with the stick pulled, one stick backup and restore | none |
-| D5 | Sequencing and branch | after an OtterGrind1 freeze, on its frozen head, under the claim OtterGrind1 releases (taken by RG1 at once). Second controller: a branch `rg1/<YYYYMMDD>` cut from that frozen commit; CLAUDE.md:14-16, :52-53, :114-116, :130-135 then name `rg1/` too, and allow cutting it from that commit rather than `origin/main` (the user's edit) | keep working on the OtterGrind1 run's `og1/<date>` branch: no CLAUDE.md change, but two procedures' commits in one merge |
+| D5 | Sequencing and branch | after an OtterGrind1 freeze, on its frozen head, under the claim OtterGrind1 releases (taken by RG1 at once). Second controller: a branch `rg1/<YYYYMMDD>` cut from that frozen commit; CLAUDE.md:14-16, :52-53, :114-116, :130-135 then name `rg1/` too, and allow cutting it from that commit rather than `origin/main` (the user's edit). **The `rg1/<YYYYMMDD>` name approved (user, 2026-12-20)**; CLAUDE.md names it | keep working on the OtterGrind1 run's `og1/<date>` branch: no CLAUDE.md change, but two procedures' commits in one merge |
 
 ## 14. Open questions
 
@@ -1265,7 +1265,7 @@ report (§12). Cycle 0 builds every platform and runs the whole matrix of
 the layers that are on; later cycles rebuild only the platforms the fixers
 named (`platforms`, `build` refresh or full in the fixer's schema; at most
 `max_builds`) and run their smoke (L1, L6) and the fixers' named cells.
-Branches `main`, `rg1/<YYYYMMDD>`, `og1/<YYYYMMDD>`; L4 refused; effort
+Branches `main`, `rg1/<YYYYMMDD>` (the second controller's, approved 2026-12-20), `og1/<YYYYMMDD>` (the stopgap from before); L4 refused; effort
 max, xhigh and ultra refused. `plan_only` returns the config with no agent.
 **RG1-8**: `short: true` is linux and haiku, L1 L2 L6, two cycles, a
 cutoff of report_by - 4 h. Checks: `tests/rg1-dryrun.mjs` runs the script

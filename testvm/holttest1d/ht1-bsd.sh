@@ -101,6 +101,14 @@ if [[ $VARIANT == rescue ]]; then
     ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_VARIANT=rescue is not the +img cell's run)" >&2; }
 fi
 # t2-only-end
+# t2-only: bs2
+# "bs2" (docs/design/bs2-all.md, A6): a BackShot2 case, run as a plain run
+# with the hooks of testvm/backshot2/ht1-bsd-bs2-PLATFORM.sh (sourced below,
+# once PLAT is known; bs2_* there), in BS2_NAME.  (No Test2 cell's: these
+# blocks do nothing in any other run.)
+BS2_RUN=""
+[[ $VARIANT != bs2 ]] || BS2_RUN=1 VARIANT=""
+# t2-only-end
 case $VARIANT in ""|bigger|oneshot|img) ;; *) echo "HT_VARIANT: bigger, oneshot or img" >&2; exit 2 ;; esac
 GV=$G${VARIANT:+-$VARIANT}
 # t2-only: json
@@ -109,6 +117,12 @@ GV=$G${VARIANT:+-$VARIANT}
 # t2-only-end
 # t2-only: rescue
 if [[ -n $RESCUE ]]; then GV=$G-rescue; [[ $RESCUE_UI == plain ]] || GV+=-$RESCUE_UI; fi
+# t2-only-end
+# t2-only: bs2
+if [[ -n $BS2_RUN ]]; then
+    [[ -n ${BS2_NAME:-} ]] || { echo "ht1-bsd: HT_VARIANT=bs2 needs BS2_NAME (bs2-host tier1 sets it)" >&2; exit 2; }
+    GV=$BS2_NAME
+fi
 # t2-only-end
 PORT=${HT_PORT:-2690}
 export SSH_PORT=$PORT
@@ -194,6 +208,13 @@ esac
 GUSER=${GUSER:-root}
 # Where the rescuer keeps the repository and the tools: root's home.
 RH=/root; [[ $PLAT == haiku ]] && RH=/boot/home
+# t2-only: bs2
+if [[ -n $BS2_RUN ]]; then
+    [[ -r $T/backshot2/ht1-bsd-bs2-$PLAT.sh ]] || { echo "ht1-bsd: no BackShot2 case mode for $PLAT (no $T/backshot2/ht1-bsd-bs2-$PLAT.sh)" >&2; exit 2; }
+    # shellcheck source=../backshot2/ht1-bsd-bs2-haiku.sh
+    . "$T/backshot2/ht1-bsd-bs2-$PLAT.sh"
+fi
+# t2-only-end
 # +img (ImgTest2's panel, as ht1.sh's HT_VARIANT=img): the rebuild runs in
 # BackOtter's own rescue image of this system, the --test image t2-host tool
 # img pin pinned, as the first disk through a 16 GiB throwaway overlay
@@ -1985,10 +2006,17 @@ phase_rebuild() {
     local try=$R/rescuer-try.qcow2
     rm -f "$try"; qemu-img create -q -f qcow2 -b "$RESC" -F qcow2 "$try"
     local grow=0; [[ $VARIANT == bigger ]] && grow=$((1 << 30))
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || bs2_grow || return
+    # t2-only-end
     rm -f "${dst[@]}" "$R/decoy.qcow2"
     for ((i = 0; i < n; i++)); do
         qemu-img create -q -f qcow2 "${dst[i]}" "$(($(size_of "${imgs[i]}") + grow))"
     done
+    # t2-only: bs2
+    # (A case mode whose targets grow its disks by different amounts makes them again here.)
+    [[ -z $BS2_RUN ]] || ! declare -F bs2_targets >/dev/null || bs2_targets || return
+    # t2-only-end
     qemu-img create -q -f qcow2 "$R/decoy.qcow2" "$(size_of "$gimg")"
     # t2-only: rescue
     # (bko-rescue names a disk by its model, size and serial.  illumos' scan reports no
@@ -2149,6 +2177,9 @@ phase_rebuild() {
     }
     map+=("${erase[@]}")
     local repo=(--repo $RREPO/repo --password-file $RREPO/repo-password --archiver $RARCH --snapshot "latest:/mnt/src")
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || bs2_load_args || { vm_down "$rkey"; return; }
+    # t2-only-end
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_private_args
     # t2-only-end
@@ -2519,6 +2550,9 @@ phase_verify() {
     [[ $PLAT != illumos ]] || be_boot_restored
     vm_down "$gkey"
     local grow=(); [[ $VARIANT == bigger ]] && grow=(--grow $((1 << 30)))
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || bs2_judge_args
+    # t2-only-end
     if python3 "$HERE/judge.py" "${grow[@]}" "$R/dumps/src.json" "$R/dumps/restored.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
@@ -2541,6 +2575,9 @@ else ht_manifest "$rimg" "${be_sh[@]}"; fi
 [[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}"; do echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"; done >>"$R/logs/manifest.txt"
 # (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
 rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
+# t2-only-end
+# t2-only: bs2
+[[ -z $BS2_RUN ]] || bs2_wrap
 # t2-only-end
 for p in "${PHASES[@]}"; do ht_phase_start "$p"; "phase_$p"; ht_phase_end "$p"; done
 # t2-only: rescue

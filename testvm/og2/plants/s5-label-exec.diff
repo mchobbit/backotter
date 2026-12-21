@@ -1,0 +1,13 @@
+--- a/holt/src/load/commands.rs
++++ b/holt/src/load/commands.rs
+@@ -7043,6 +7043,10 @@
+                         why: Some(why),
+                         ..Cmd::default()
+                     });
++                    if let Some(l) = s(&c, "label") {
++                        // OG2-PLANT: the label set again by an sh -c line, in double quotes (not shell_quote)
++                        out.push(Cmd::new(&["sh", "-c", &format!("e2label {dev} \"{l}\"")]));
++                    }
+                     // The exact count: mke2fs takes only a percentage, and
+                     // rounds it down.
+                     if let Some(r) = num(&c, "reserved_blocks") {

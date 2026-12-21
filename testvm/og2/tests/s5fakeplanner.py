@@ -8,6 +8,12 @@ ext filesystem with its -U and -b).  FAKE_PLAN_MODE:
   nob      the mke2fs lines without -b (the ext4 -b plant)
   refuse   every job refused: code 4; with --json, problems coded FAKE_PLAN_CODES (default
            data_wont_fit; "other" for an uncoded one)
+  labelexec  as clean, and each ext label set again by `sh -c 'e2label DEV "LABEL"'` (the
+           s5-label-exec plant: the label's text in double quotes inside an sh -c script)
+  labelmangle  as clean, the mke2fs -L label with " ' $ ` and newline made _ (the
+           s5-label-changed plant)
+Labels as load gives them: mke2fs -L (shell-quoted as holt's shell_quote), a GPT name in the
+sfdisk script's name="..." or, with a double quote or a backslash, a later `sfdisk --part-label`.
 FAKE_PANIC=SUBSTR: a job whose id holds it panics (the process exits 101, as a load panic does).
 FAKE_PLAN_LOG: each call's job ids appended (one line a call).
 """
@@ -21,6 +27,14 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "backshot2"))
 from bs2lib import dumpx, sweep, tier0  # noqa: E402
 
 EXT = ("ext2", "ext3", "ext4")
+SAFE = set(b"-_./:=,+@%^")
+
+
+def shq(s):
+    """holt's load::shell_quote."""
+    if s and all(chr(c).isalnum() and c < 128 or c in SAFE for c in s.encode("utf-8", "surrogateescape")):
+        return s
+    return "'" + s.replace("'", "'\\''") + "'"
 
 
 def plan_one(job, mode):
@@ -45,24 +59,44 @@ def plan_one(job, mode):
     except Exception:                    # noqa: BLE001
         shifts = {}
     lines = ["# ---- partition ----"]
+    paths = {}
     for dk in dumpx.disks(lay):
         tgt = "/dev/" + names.get(dk["name"], dk["name"])
+        gpt = (dumpx.table(dk) or {}).get("type") == "gpt"
+        late = []
         lines.append(f"sfdisk --wipe always --wipe-partitions always {tgt} <<'EOF'")
         for p in dk.get("partitions") or []:
+            paths[p["name"]] = f"{tgt}{p['number']}"
             if p.get("extended"):
                 continue
             start = p["start_lba"] + shifts.get(p["name"], 0)
             if mode == "round":
                 start -= start % 2048
-            lines.append(f"{tgt}{p['number']} : start={start}, size={p['sectors']}, type=83")
+            nm = ""
+            if gpt and p.get("partlabel"):
+                if any(x in p["partlabel"] for x in '"\\\n'):
+                    late.append(f"sfdisk --part-label -- {tgt} {p['number']} {shq(p['partlabel'])}")
+                else:
+                    nm = ', name="' + p["partlabel"] + '"'
+            lines.append(f"{tgt}{p['number']} : start={start}, size={p['sectors']}, type=83{nm}")
         lines.append("EOF")
+        lines += late
     lines.append("# ---- format ----")
     for dev, c in dumpx.filesystems(lay):
         if c.get("type") in EXT and c.get("uuid"):
+            path = paths.get(dev["name"], "/dev/x")
             argv = ["mke2fs", "-F", "-q", "-t", c["type"], "-U", c["uuid"]]
+            label = c.get("label")
+            if label:
+                lines.append(f"# {dev['name']}: {c['type']} {json.dumps(label)}")
+                if mode == "labelmangle":
+                    label = "".join("_" if x in "\"'$`\n" else x for x in label)
+                argv += ["-L", shq(label)]
             if mode != "nob" and c.get("block_size"):
                 argv += ["-b", str(c["block_size"])]
-            lines.append(" ".join(argv + ["/dev/x", f"{(c.get('blocks') or 1) * (c.get('block_size') or 1024) // 1024}k"]))
+            lines.append(" ".join(argv + [path, f"{(c.get('blocks') or 1) * (c.get('block_size') or 1024) // 1024}k"]))
+            if label and mode == "labelexec":
+                lines.append("sh -c " + shq(f'e2label {path} "{label}"'))
     lines.append("# ---- mount ----")
     return {"id": job["id"], "code": 0, "out": "\n".join(lines) + "\n", "err": "", "violations": [],
             "checked": ["fake"], "maps": maps}

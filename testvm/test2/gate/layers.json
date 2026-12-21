@@ -510,6 +510,8 @@
     "tree:testvm/test2/tests/fixtures/**",
     "tree:testvm/test2/tests/farm/**",
     "tree:testvm/backshot2/**",
+    "tree:testvm/og2/tests/*.py",
+    "testvm/og2/og2lib/*.py",
     "testvm/hosts.json",
     "testvm/compare/fsmeta.py",
     "testvm/go-netbsd-fix.sh",

@@ -27,6 +27,7 @@ linux	stick/build-backotter-layer.sh	base
 linux	stick/make-img.sh	base
 linux	stick/layer/**	base
 linux	stick/grub/**	base
+linux	stick/initrd/**	base
 linux	stick/keys/*	base
 # --- Each platform's checks (boot-test.py --platform P) and ImgTest2's manifest
 linux	stick/linux/checks.sh	tests

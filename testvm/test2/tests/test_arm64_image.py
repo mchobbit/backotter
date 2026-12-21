@@ -1872,7 +1872,16 @@ swapon -a
     "usr/lib/x86_64-linux-gnu/plymouth/two-step.so": "elf\n",
     "usr/lib/x86_64-linux-gnu/plymouth/label-pango.so": "elf\n",
     "usr/share/plymouth/themes/default.plymouth": "[Plymouth Theme]\nModuleName=two-step\n",
+    # Where the splash watchdog's line goes (docs/design/plymouth.md, "Failure visibility"):
+    # init-premount's ORDER as mkinitramfs writes it, plymouth its only script.
+    "scripts/init-premount/ORDER": '/scripts/init-premount/plymouth "$@"\n[ -e /conf/param.conf ] && . /conf/param.conf\n',
+    "scripts/init-premount/plymouth": "#!/bin/sh\n",
+    # The initrd's busybox, run by its own loader for the watchdog's builtins check:
+    # stand-ins, whose sh is the host's.
+    "usr/bin/busybox": '#!/bin/sh\n[ "$1" = sh ] && shift\nexec sh "$@"\n',
+    "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2": '#!/bin/sh\n[ "$1" = --library-path ] && shift 2\nexec "$@"\n',
 }
+WATCHDOG = "scripts/init-premount/backotter-splash-watchdog"
 
 # The splash's theme in the layer (stick/layer's bko.plymouth, and the spinner PNGs
 # build-backotter-layer.sh copies in), cut down: make-img.sh takes it into the initrd.
@@ -1907,14 +1916,15 @@ def fake_esp(path, arch):
         subprocess.run(c, check=True, capture_output=True, env=env)
 
 
-def fake_inputs(tmp, arch, holt_runs=True, api_file=None, initrd_drop=(), theme_drop=()):
+def fake_inputs(tmp, arch, holt_runs=True, api_file=None, initrd_drop=(), theme_drop=(), initrd_over=None):
     """A stock ISO with the files make-img.sh reads and drops, its UEFI El Torito
     image appended as partition 2, and slim and layer directories as
     slim-base-layer.sh and build-backotter-layer.sh would leave them.  API_FILE:
     the layer's holt-api.json, as build-backotter-layer.sh writes it (None: a
     layer from before it).  HOLT_RUNS=False: the layer's bko-holt can't run on
     this host (an arm64 layer on an amd64 host).  INITRD_DROP: the slim initrd's files
-    (SLIM_INITRD's keys) left out; THEME_DROP: the layer theme's (THEME_FILES') left out."""
+    (SLIM_INITRD's keys) left out; INITRD_OVER: {file: text} in place of SLIM_INITRD's;
+    THEME_DROP: the layer theme's (THEME_FILES') left out."""
     iso = os.path.join(tmp, "iso")
     base = "ubuntu-server-minimal"
     files = {
@@ -1941,7 +1951,7 @@ def fake_inputs(tmp, arch, holt_runs=True, api_file=None, initrd_drop=(), theme_
     for p in (f"{base}.squashfs", f"{base}.manifest", f"{base}.size", "vmlinuz"):
         wr(os.path.join(slim, p), f"slim {p}\n")
     initrd = os.path.join(tmp, "initrd-tree")
-    for p, d in SLIM_INITRD.items():
+    for p, d in dict(SLIM_INITRD, **(initrd_over or {})).items():
         if p not in initrd_drop:
             wr(os.path.join(initrd, p), d, 0o755 if p == "init" or p.startswith(("scripts/", "usr/")) else 0o644)
     names = subprocess.run("find . | LC_ALL=C sort", shell=True, cwd=initrd, check=True, capture_output=True).stdout
@@ -2509,6 +2519,51 @@ class MakeImgMenu(unittest.TestCase):
         listing = subprocess.run(["cpio", "-t", "--quiet"], input=self.appended(tmp, out), check=True,
                                  capture_output=True).stdout.decode().split()
         self.assertFalse([n for n in listing if "plymouth" in n], listing)
+        # Nor the splash watchdog: no entry boots a splash.
+        self.assertFalse([n for n in listing if "init-premount" in n], listing)
+        self.assertNotIn("splash watchdog", r.stderr)
+
+    def test_amd64_splash_watchdog_in_the_initrd(self):
+        # docs/design/plymouth.md, "Failure visibility": stick/initrd's watchdog, mode 755, the
+        # same bytes, and init-premount's ORDER: the stock lines, then the watchdog's.
+        tmp, out, r = self.make("amd64", "--test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        extra = self.appended(tmp, out)
+        listing = subprocess.run(["cpio", "-t", "-v", "--quiet"], input=extra, check=True,
+                                 capture_output=True).stdout.decode().splitlines()
+        modes = {ln.split()[-1]: ln.split()[0] for ln in listing}
+        self.assertEqual(modes[WATCHDOG], "-rwxr-xr-x")
+        self.assertEqual(modes["scripts/init-premount"], "drwxr-xr-x")
+        body = {}
+        for f in (WATCHDOG, "scripts/init-premount/ORDER"):
+            body[f] = subprocess.run(["cpio", "-i", "--to-stdout", "--quiet", f], input=extra, check=True,
+                                     capture_output=True).stdout.decode()
+        with open(os.path.join(REPO, "stick", "initrd", WATCHDOG)) as f:
+            self.assertEqual(body[WATCHDOG], f.read())
+        self.assertEqual(body["scripts/init-premount/ORDER"],
+                         SLIM_INITRD["scripts/init-premount/ORDER"]
+                         + f'/{WATCHDOG} "$@"\n[ -e /conf/param.conf ] && . /conf/param.conf\n')
+
+    def test_amd64_splash_watchdog_needs_plymouths_order_line(self):
+        for order in ("", '/scripts/init-premount/plymouth "$@"',      # none; no newline at its end
+                      '/scripts/init-premount/plymouth "$@"\n' * 2):
+            with self.subTest(order=order):
+                tmp, out, r = self.make("amd64", initrd_over={"scripts/init-premount/ORDER": order})
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("scripts/init-premount/ORDER doesn't run plymouth once", r.stderr)
+                self.assertEqual(os.listdir(out), [])
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "the amd64 initrd's busybox runs on x86_64 only")
+    def test_amd64_splash_watchdog_needs_the_builtins(self):
+        # After the switch to the real root the initrd's programs are gone, so a busybox sh
+        # without a kill builtin would leave the watchdog nothing to kill with.
+        bb = ('#!/bin/sh\n[ "$1" = sh ] && shift\n'
+              'type() { case $1 in kill) echo "kill is /usr/bin/kill" ;; *) command type "$@" ;; esac; }\n'
+              'eval "$2"\n')
+        tmp, out, r = self.make("amd64", initrd_over={"usr/bin/busybox": bb})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("the initrd's busybox sh has no kill builtin (kill is /usr/bin/kill)", r.stderr)
+        self.assertEqual(os.listdir(out), [])
 
     @unittest.skipUnless(shutil.which("busybox"), "needs busybox, whose ash is the initrd's shell")
     def test_toram_progress_on_the_splash(self):

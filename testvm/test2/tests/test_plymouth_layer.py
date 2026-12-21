@@ -1,16 +1,18 @@
 """The boot splash's part of the BackOtter layer (docs/design/plymouth.md, PL4): the theme
 bko (stick/layer's bko.plymouth and watermark.png, and build-backotter-layer.sh's
-plymouth_theme, which copies the base's spinner PNGs in), the splash guard (its timer,
-service and script), and key-access's order before plymouth-quit.service.
+plymouth_theme, which copies the base's spinner PNGs in), the stuck-splash drop-ins,
+key-access's order before plymouth-quit.service; and the initrd's splash watchdog
+(stick/initrd, which make-img.sh puts in the casper initrd; PL10 F1), which replaced the
+layer's systemd splash guard.
 
 plymouth_theme runs alone in bash on a fake root that has the file set of Ubuntu 26.10's
 plymouth-theme-spinner 24.004.60+git20250831.4a3c171d-0ubuntu10.1 (dpkg-deb -c, 2026-12-20:
 36 animation and 60 throbber frames, lock, entry, bullet, capslock, keyboard,
 keymap-render, bgrt-fallback, a watermark.png that links to Ubuntu's logo, no
-emblem-warning.png), with install(1) made to drop -o and -g.  The splash guard runs on
-Linux only (it reads /proc/PID/comm), against a fake plymouthd (a copy of sleep(1)) and a
-fake plymouth client, with its pid file moved to the test's own directory.  Runs with
-bash 3.2 too."""
+emblem-warning.png), with install(1) made to drop -o and -g.  The splash watchdog runs
+under busybox sh (the initrd's shell) or, without busybox, bash, against a fake /proc
+(uptime, PID/comm and PID/stat, kept by a thread) and fake plymouthds (sleep(1)
+processes), so on macOS too.  Runs with bash 3.2 too."""
 
 import os
 import re
@@ -18,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -29,10 +32,8 @@ LAYER = STICK / "layer"
 BUILD = STICK / "build-backotter-layer.sh"
 THEME = LAYER / "usr" / "share" / "plymouth" / "themes" / "bko"
 UNITS = LAYER / "etc" / "systemd" / "system"
-TIMER = UNITS / "backotter-splash-guard.timer"
-SERVICE = UNITS / "backotter-splash-guard.service"
 KEY_ACCESS = UNITS / "backotter-key-access.service"
-GUARD = LAYER / "usr" / "lib" / "backotter" / "splash-guard"
+WATCHDOG = STICK / "initrd" / "scripts" / "init-premount" / "backotter-splash-watchdog"
 BASH = shutil.which("bash")
 SH = shutil.which("sh")
 SPINNER_PNGS = (["animation-%04d.png" % i for i in range(1, 37)]
@@ -353,13 +354,15 @@ class KeepBaseInitrd(unittest.TestCase):
 
 
 class BuildScript(unittest.TestCase):
-    def test_the_theme_is_made_after_the_layer_files_and_the_guard_is_enabled_and_checked(self):
+    def test_the_theme_is_made_after_the_layer_files_and_only_key_access_is_enabled(self):
         text = BUILD.read_text()
         loop = text.index('done < <(find "$here/layer" -type f -print0)\n')
         self.assertLess(loop, text.index('\nplymouth_theme "$root"\n'))
         self.assertLess(text.index('\nplymouth_theme "$root"\n'), text.index("\n# --- Checks"))
-        self.assertIn("ENABLE_UNITS=(backotter-key-access.service backotter-splash-guard.timer)\n", text)
-        self.assertIn("in_root sh -n /usr/lib/backotter/splash-guard\n", text)
+        self.assertIn("ENABLE_UNITS=(backotter-key-access.service)\n", text)
+        # The systemd splash guard is gone: a stuck plymouthd blocks PID 1, so its timer
+        # never fired (PL10 F1); the initrd's watchdog does the job.
+        self.assertNotIn("splash-guard", text)
         # A full build refuses a base without plymouth before the apt install.
         early = text.index('[[ -n $REFRESH_FROM || -d $SLIM/rootfs/$SPINNER_THEME ]] ||\n')
         self.assertLess(text.index("\nSPINNER_THEME="), early)
@@ -377,157 +380,320 @@ class BuildScript(unittest.TestCase):
 
 
 class Units(unittest.TestCase):
-    def test_the_guard_runs_without_sysinit_and_on_splash_boots_only(self):
-        tm, sv = ini(TIMER), ini(SERVICE)
-        for u in (tm, sv):
-            self.assertEqual(u["Unit"]["DefaultDependencies"], "no")
-            self.assertEqual(u["Unit"]["Conflicts"], "shutdown.target")
-            self.assertEqual(u["Unit"]["Before"], "shutdown.target")
-            self.assertEqual(u["Unit"]["ConditionKernelCommandLine"], "splash")
-            self.assertNotIn("After", u["Unit"])
-        self.assertEqual(tm["Timer"]["OnStartupSec"], "240")
-        self.assertEqual(tm["Timer"]["AccuracySec"], "1s")
-        self.assertEqual(tm["Install"]["WantedBy"], "sysinit.target")
-        self.assertNotIn("Unit", tm["Timer"])  # the default: backotter-splash-guard.service
-        self.assertEqual(sv["Service"]["Type"], "oneshot")
-        self.assertEqual(sv["Service"]["ExecStart"], "/usr/lib/backotter/splash-guard")
-        self.assertTrue(os.access(GUARD, os.X_OK))
+    def test_no_systemd_splash_guard_is_left(self):
+        # PL10 F1: with plymouthd stopped PID 1 blocks writing to the console, so a timer
+        # never fires; the initrd's watchdog replaced the timer, its service and script.
+        for f in (UNITS / "backotter-splash-guard.timer", UNITS / "backotter-splash-guard.service",
+                  LAYER / "usr" / "lib" / "backotter" / "splash-guard"):
+            self.assertFalse(f.exists(), f)
+        hits = [str(p.relative_to(LAYER)) for p in LAYER.rglob("*")
+                if p.is_file() and "splash-guard" in p.read_text(errors="replace")]
+        self.assertEqual(hits, [])
 
-    def test_key_access_holds_the_splash_and_the_guard_waits_longer(self):
+    def test_key_access_holds_the_splash_and_the_watchdog_waits_longer(self):
         ka = ini(KEY_ACCESS)
         self.assertIn("plymouth-quit.service", ka["Unit"]["Before"].split())
         for u in ("getty@tty1.service", "serial-getty@ttyS0.service", "serial-getty@ttyAMA0.service"):
             self.assertIn(u, ka["Unit"]["Before"].split())
-        self.assertLess(int(ka["Service"]["TimeoutStartSec"]), int(ini(TIMER)["Timer"]["OnStartupSec"]))
+        deadline = int(re.search(r"^DEADLINE=(\d+)$", WATCHDOG.read_text(), re.M).group(1))
+        self.assertEqual(deadline, 240)
+        # key-access starts some 10-20 s into the boot; its 180 s and a margin.
+        self.assertLessEqual(int(ka["Service"]["TimeoutStartSec"]) + 30, deadline)
 
     # The base's own start timeouts (slim-20261220: plymouth-quit.service's TimeoutSec=20;
-    # plymouth-read-write.service has none, so DefaultTimeoutStartSec=90s) and commands.
-    STUCK_SPLASH = {"plymouth-quit.service": (20, "/usr/bin/plymouth quit"),
-                    "plymouth-read-write.service": (90, "/usr/bin/plymouth update-root-fs --read-write")}
+    # plymouth-read-write.service and plymouth-start.service have none, so
+    # DefaultTimeoutStartSec=90s), the keys and the commands.
+    STUCK_SPLASH = {"plymouth-quit.service": (20, "ExecStart", "/usr/bin/plymouth quit"),
+                    "plymouth-read-write.service": (90, "ExecStart",
+                                                    "/usr/bin/plymouth update-root-fs --read-write"),
+                    "plymouth-start.service": (90, "ExecStartPost", "/usr/bin/plymouth show-splash")}
 
     def test_a_stuck_daemon_leaves_no_plymouth_unit_failed(self):
         # PL10 stuck2: plymouth-quit's client waited on a stopped plymouthd, the unit timed out
-        # at 20 s and stayed failed after the daemon was killed.  The drop-ins end the client
-        # first and keep the base's "-", so the unit ends ok.
-        for unit, (unit_timeout, cmd) in self.STUCK_SPLASH.items():
+        # at 20 s and stayed failed after the daemon was killed; the retest's STOP at about
+        # 10 s: plymouth-start's show-splash, the same (and sysinit.target waited for it).
+        # The drop-ins end the client first and keep the base's "-", so the unit ends ok.
+        for unit, (unit_timeout, key, cmd) in self.STUCK_SPLASH.items():
             with self.subTest(unit=unit):
                 conf = UNITS / f"{unit}.d" / "60-backotter-stuck-splash.conf"
                 lines = [ln for ln in conf.read_text().splitlines() if ln and not ln.startswith("#")]
                 self.assertEqual(lines[0], "[Service]")
-                self.assertEqual(lines[1:], ["ExecStart=", f"ExecStart=-/usr/bin/timeout -k 2 15 {cmd}"])
-                m = re.fullmatch(r"ExecStart=-/usr/bin/timeout -k (\d+) (\d+) .*", lines[-1])
+                self.assertEqual(lines[1:], [f"{key}=", f"{key}=-/usr/bin/timeout -k 2 15 {cmd}"])
+                m = re.fullmatch(rf"{key}=-/usr/bin/timeout -k (\d+) (\d+) .*", lines[-1])
                 self.assertLess(int(m.group(1)) + int(m.group(2)), unit_timeout)
                 self.assertEqual(oct(conf.stat().st_mode & 0o111), "0o0")  # installed 644
+                self.assertNotIn("splash guard", conf.read_text())
 
     def test_the_build_checks_the_base_commands_the_drop_ins_replace(self):
         text = BUILD.read_text()
-        for unit, (_, cmd) in self.STUCK_SPLASH.items():
-            self.assertIn(f'"{unit.removesuffix(".service")}:{cmd}"', text)
-        self.assertIn('grep -qx "ExecStart=-$cmd" "$root/usr/lib/systemd/system/$u"', text)
-        self.assertIn('grep -qx "ExecStart=-/usr/bin/timeout -k 2 15 $cmd" \\\n'
+        for unit, (_, key, cmd) in self.STUCK_SPLASH.items():
+            self.assertIn(f'"{unit.removesuffix(".service")}:{key}:{cmd}"', text)
+        self.assertIn('grep -qx "$key=-$cmd" "$root/usr/lib/systemd/system/$u"', text)
+        self.assertIn('grep -qx "$key=-/usr/bin/timeout -k 2 15 $cmd" \\\n'
                       '        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf"', text)
         self.assertIn("${t%s} -gt 17", text)
 
 
-@unittest.skipUnless(SH and os.path.exists("/proc/self/comm"), "needs sh and Linux's /proc/PID/comm")
-class Guard(unittest.TestCase):
-    """splash-guard against a fake plymouthd (a copy of sleep(1), so its comm is plymouthd)."""
+def shell_words(body):
+    """The first word of each simple command in BODY (sh, one command list a line, no
+    pipes), the keywords, case patterns and assignments skipped: what the shell runs as a
+    builtin, a function or a program."""
+    words = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"\$\(\(.*?\)\)", "0", line)       # arithmetic
+        m = re.match(r"case .* in\b(.*)$", line)
+        if m:
+            line = m.group(1).strip()
+        for part in re.split(r";;|;|&&|\|\|", line):
+            head = part.split(")", 1)[0]
+            if ")" in part and "(" not in head and '"' not in head.replace('""', ""):
+                part = part.split(")", 1)[1]            # a case pattern
+            ws = part.split()
+            while ws and ws[0] in ("if", "then", "elif", "else", "while", "do", "!", "{", "}"):
+                ws = ws[1:]
+            while ws and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", ws[0]):
+                ws = ws[1:]
+            if ws and ws[0] not in ("fi", "done", "esac"):
+                words.append(ws[0])
+    return words
+
+
+class WatchdogText(unittest.TestCase):
+    """What the watchdog may do once the initrd's files are gone (docs/design/plymouth.md,
+    "Failure visibility"): its loop and the functions it calls run shell builtins only and
+    open no path but those relative to /proc; it writes nothing to the console."""
 
     def setUp(self):
-        self.t = Path(tempfile.mkdtemp(prefix="t2-pl4-guard-"))
+        self.text = WATCHDOG.read_text()
+
+    def body(self, name):
+        return function(self.text, name)
+
+    def test_after_the_switch_only_builtins_and_relative_paths(self):
+        loop = self.body("watch_plymouthd")
+        loop = loop[loop.index("    while :; do\n"):]
+        log = re.search(r"^log\(\) \{ (.*) \}$", self.text, re.M).group(1)
+        for name, body in (("loop", loop), ("is_plymouthd", self.body("is_plymouthd")),
+                           ("now", self.body("now")), ("log", log)):
+            with self.subTest(name=name):
+                code = "\n".join(ln for ln in body.splitlines() if not ln.strip().startswith("#"))
+                if name in ("is_plymouthd", "now"):
+                    code = code.split("\n", 1)[1].rsplit("\n", 2)[0]     # the body, not the braces
+                self.assertLessEqual(set(shell_words(code)),
+                                     {"read", "kill", "log", "is_plymouthd", "now", "exit", "return",
+                                      "echo", ":"}, code)
+                self.assertFalse(re.search(r"\$\((?!\()", code), code)     # $((...)) is no subshell
+                self.assertNotIn("`", code)
+                self.assertNotIn("/dev/", code)
+                self.assertFalse(re.search(r"[<>]\s*\"?/", code), code)
+
+    def test_its_paths_and_its_deadline(self):
+        t = self.text
+        for line in ("DEADLINE=240", "CMDLINE=/proc/cmdline", "PROC=/proc", "PIDFILE=1/root/run/plymouth/pid",
+                     "FIFO=/backotter-splash-watchdog.fifo", "KMSG=/dev/kmsg", 'PREREQ="plymouth"'):
+            self.assertIn(f"\n{line}\n", t)
+        # The kernel log, at level 4 (not on a quiet console); the FIFO and the log opened
+        # before the loop; stdin, stdout and stderr /dev/null; SIGKILL by pid alone.
+        self.assertIn('log() { echo "<4>backotter-splash-watchdog: $*" >&4; }', t)
+        self.assertIn('(watch_plymouthd "$p") </dev/null >/dev/null 2>&1 &\n', t)
+        self.assertEqual(t.count("kill -9 "), 1)
+        self.assertIn('kill -9 "$pid"', t)
+        self.assertTrue(os.access(WATCHDOG, os.X_OK))
+        self.assertIn("read -t 1 _ <&3", t)
+        self.assertIn('exec 3<>"$FIFO"', t)
+
+
+WATCH_SH = shutil.which("busybox") or BASH
+
+
+@unittest.skipUnless(WATCH_SH and shutil.which("mkfifo") and shutil.which("ps"), "needs busybox or bash, mkfifo, ps")
+class Watchdog(unittest.TestCase):
+    """The watchdog run as init-premount runs it, on a fake /proc: "uptime" from a base the
+    test sets and the clock, and PID/comm and PID/stat for the test's fake plymouthds (sleep(1)
+    processes, the test's children, plymouthd by the fake comm), gone once a daemon has died;
+    the pid file in it."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="t2-pl10-watchdog-"))
         self.addCleanup(shutil.rmtree, self.t, True)
-        self.pidfile = self.t / "pid"
-        text = GUARD.read_text()
-        self.assertIn("\nPIDFILE=/run/plymouth/pid\n", text)
-        (self.t / "guard").write_text(text.replace("\nPIDFILE=/run/plymouth/pid\n", f"\nPIDFILE={self.pidfile}\n"))
-        self.bin = self.t / "bin"
-        self.bin.mkdir()
-        shutil.copy(shutil.which("sleep"), self.bin / "plymouthd")
-        self.pids = []
-        self.addCleanup(self.reap)
+        self.proc = self.t / "proc"
+        self.proc.mkdir()
+        self.kmsg = self.t / "kmsg"
+        self.cmdline = self.t / "cmdline"
+        self.cmdline.write_text("BOOT_IMAGE=/casper/vmlinuz quiet splash loglevel=3 plymouth.splash=bko\n")
+        self.script = self.t / "backotter-splash-watchdog"
+        text = WATCHDOG.read_text()
+        for old, new in (("CMDLINE=/proc/cmdline", f"CMDLINE={self.cmdline}"),
+                         ("PROC=/proc", f"PROC={self.proc}"),
+                         ("PIDFILE=1/root/run/plymouth/pid", "PIDFILE=run-plymouth-pid"),
+                         ("FIFO=/backotter-splash-watchdog.fifo", f"FIFO={self.t}/fifo"),
+                         ("KMSG=/dev/kmsg", f"KMSG={self.kmsg}")):
+            self.assertIn(f"\n{old}\n", text)
+            text = text.replace(f"\n{old}\n", f"\n{new}\n")
+        self.script.write_text(text)
+        self.kmsg.write_text("")                     # the device is there
+        self.daemons = {}       # pid: (Popen, comm, state)
+        self.base = 10.0
+        self.t0 = time.monotonic()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.ticker = threading.Thread(target=self.tick, daemon=True)
+        self.tick_once()
+        self.ticker.start()
+        self.addCleanup(self.cleanup)
 
-    def reap(self):
-        for pid in self.pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    def cleanup(self):
+        self.stop.set()
+        self.ticker.join(5)
+        for p, _, _ in self.daemons.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        for pid in self.watchers():
+            os.kill(pid, signal.SIGKILL)
 
-    def daemon(self):
-        # Started by an sh that exits at once, so init reaps it when it dies, as systemd
-        # would (a zombie child of this test would still read as plymouthd).
-        out = subprocess.run([SH, "-c", f'"{self.bin}/plymouthd" 300 >/dev/null 2>&1 & echo $!'],
-                             capture_output=True, text=True, check=True).stdout
-        pid = int(out)
-        self.pids.append(pid)
-        self.pidfile.write_text(f"{pid}\n")
-        return pid
+    def write(self, path, text):
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
 
-    def client(self, body):
-        p = self.bin / "plymouth"
-        p.write_text("#!/bin/sh\n" + body + "\n")
-        p.chmod(0o755)
+    def tick_once(self):
+        with self.lock:
+            self.write(self.proc / "uptime", "%.2f 1.00\n" % (self.base + time.monotonic() - self.t0))
+            for pid, (p, comm, state) in list(self.daemons.items()):
+                d = self.proc / str(pid)
+                if p.poll() is not None:
+                    shutil.rmtree(d, True)
+                    continue
+                d.mkdir(exist_ok=True)
+                self.write(d / "comm", comm + "\n")
+                self.write(d / "stat", f"{pid} ({comm}) {state} 1 {pid} {pid} 0 -1 4194560 100 0\n")
 
-    def run_guard(self):
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
+    def tick(self):
+        while not self.stop.wait(0.05):
+            self.tick_once()
+
+    def uptime(self, at):
+        with self.lock:
+            self.base, self.t0 = at, time.monotonic()
+        self.tick_once()
+
+    def daemon(self, comm="plymouthd", pidfile=True):
+        p = subprocess.Popen([shutil.which("sleep"), "300"])     # its comm is the fake /proc's
+        with self.lock:
+            self.daemons[p.pid] = (p, comm, "S")
+        self.tick_once()
+        if pidfile:
+            self.write(self.proc / "run-plymouth-pid", f"{p.pid}\n")
+        return p
+
+    def stopped(self, p):
+        p.send_signal(signal.SIGSTOP)
+        with self.lock:
+            self.daemons[p.pid] = (p, self.daemons[p.pid][1], "T")
+
+    def watchers(self):
+        out = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True).stdout
+        return [int(ln.split()[0]) for ln in out.splitlines() if str(self.script) in ln]
+
+    def start(self):
         t0 = time.monotonic()
-        r = subprocess.run([SH, str(self.t / "guard")], capture_output=True, text=True, env=env, timeout=60)
-        return r, time.monotonic() - t0
-
-    def alive(self, pid):
-        try:
-            return Path(f"/proc/{pid}/comm").read_text().strip() == "plymouthd"
-        except OSError:
-            return False
-
-    def test_no_pid_file_does_nothing(self):
-        self.client(f"touch {self.t}/called")
-        r, _ = self.run_guard()
+        r = subprocess.run([WATCH_SH] + (["sh"] if WATCH_SH.endswith("busybox") else []) + [str(self.script)],
+                           capture_output=True, text=True, timeout=10, cwd=self.t)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-        self.assertFalse((self.t / "called").exists())
+        self.assertLess(time.monotonic() - t0, 2)     # it doesn't hold the boot up
+        return r
 
-    def test_a_pid_that_is_no_plymouthd_is_left_alone(self):
-        other = subprocess.Popen([shutil.which("sleep"), "300"])
-        self.addCleanup(other.wait)
-        self.addCleanup(other.kill)
-        self.pidfile.write_text(f"{other.pid}\n")
-        self.client(f"touch {self.t}/called")
-        r, _ = self.run_guard()
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertIsNone(other.poll())
-        self.assertFalse((self.t / "called").exists())
+    def log(self):
+        return self.kmsg.read_text() if self.kmsg.exists() else ""
 
-    def test_garbage_in_the_pid_file_does_nothing(self):
-        self.pidfile.write_text("12ab\n")
-        r, _ = self.run_guard()
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("holds no pid (12ab)", r.stderr)
-
-    def test_a_daemon_that_answers_is_asked_to_quit(self):
-        pid = self.daemon()
-        self.client(f'[ "$1" = quit ] && kill "$(cat {self.pidfile})"')
-        r, _ = self.run_guard()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"plymouthd (pid {pid}) is still running", r.stderr)
-        self.assertIn("plymouthd has quit", r.stderr)
-        self.assertNotIn("SIGKILL", r.stderr)
-        self.assertFalse(self.alive(pid))
-
-    def test_a_stopped_daemon_is_killed_and_the_client_times_out(self):
-        pid = self.daemon()
-        os.kill(pid, signal.SIGSTOP)
-        self.client("sleep 60")     # as `plymouth quit` blocks on a stopped daemon (PL1b)
-        r, took = self.run_guard()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("plymouth quit did not succeed (exit 124)", r.stderr)
-        self.assertIn(f"plymouthd (pid {pid}) is still there 10 s later: killing it (SIGKILL)", r.stderr)
-        for _ in range(50):
-            if not self.alive(pid):
-                break
+    def wait_for(self, what, secs):
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            if what():
+                return True
             time.sleep(0.1)
-        self.assertFalse(self.alive(pid))
-        # 5 s for the client, 10 s of waiting; not the client's 60.
-        self.assertLess(took, 25)
+        return what()
+
+    def test_no_splash_on_the_kernel_line_does_nothing(self):
+        self.cmdline.write_text("BOOT_IMAGE=/casper/vmlinuz console=ttyS0,115200n8 nosplash\n")
+        p = self.daemon()
+        self.start()
+        time.sleep(1.5)
+        self.assertEqual((self.watchers(), self.log()), ([], ""))
+        self.assertIsNone(p.poll())
+
+    def test_no_running_plymouthd_does_nothing(self):
+        self.start()                                    # no pid file
+        self.assertEqual((self.watchers(), self.log()), ([], ""))
+        other = self.daemon(comm="sleep")               # a pid that is no plymouthd
+        self.start()
+        time.sleep(1.5)
+        self.assertEqual((self.watchers(), self.log()), ([], ""))
+        self.assertIsNone(other.poll())
+        self.write(self.proc / "run-plymouth-pid", "12ab\n")
+        self.start()
+        self.assertEqual((self.watchers(), self.log()), ([], ""))
+
+    def test_a_daemon_that_quits_ends_it_within_a_second_or_two(self):
+        p = self.daemon()
+        self.start()
+        self.assertTrue(self.wait_for(lambda: "watching plymouthd" in self.log(), 5), self.log())
+        self.assertIn(f"<4>backotter-splash-watchdog: watching plymouthd (pid {p.pid}): SIGKILL if it is "
+                      "still running at 240 s of uptime\n", self.log())
+        self.assertEqual(len(self.watchers()), 1)
+        time.sleep(1)
+        p.terminate()
+        p.wait()
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+        self.assertNotIn("killing", self.log())
+
+    def test_a_stopped_daemon_is_killed_at_240_s(self):
+        self.uptime(235.5)
+        p = self.daemon()
+        self.stopped(p)
+        self.start()
+        self.assertTrue(self.wait_for(lambda: "watching" in self.log(), 5), self.log())
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())                     # not before 240 s
+        self.assertTrue(self.wait_for(lambda: p.poll() is not None, 6))
+        self.assertEqual(p.returncode, -signal.SIGKILL)
+        self.assertRegex(self.log(), rf"plymouthd \(pid {p.pid}\) is still running at 24[01] s of uptime, "
+                                     r"and the consoles wait for it: killing it \(SIGKILL\)\n")
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+
+    def test_a_missing_pid_file_ends_nothing_and_a_new_daemon_is_followed(self):
+        # While the init moves /run the pid file is gone; a daemon that plymouth-start.service
+        # started after the initrd's died is the pid file's.
+        self.uptime(234.0)
+        first = self.daemon()
+        self.start()
+        self.assertTrue(self.wait_for(lambda: "watching" in self.log(), 5), self.log())
+        (self.proc / "run-plymouth-pid").unlink()
+        time.sleep(1.5)
+        self.assertEqual(len(self.watchers()), 1)
+        second = self.daemon()
+        first.terminate()
+        first.wait()
+        self.assertTrue(self.wait_for(lambda: second.poll() is not None, 8))
+        self.assertEqual(second.returncode, -signal.SIGKILL)
+        self.assertIn(f"plymouthd (pid {second.pid}) is still running", self.log())
+        self.assertNotIn(f"(pid {first.pid}) is still running", self.log())
+
+    def test_at_240_s_a_pid_that_is_no_plymouthd_is_left_alone(self):
+        self.uptime(238.0)
+        p = self.daemon()
+        self.start()
+        self.assertTrue(self.wait_for(lambda: "watching" in self.log(), 5), self.log())
+        with self.lock:                                 # the pid now names another program
+            self.daemons[p.pid] = (p, "bash", "S")
+        self.tick_once()
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 6))
+        self.assertIsNone(p.poll())
+        self.assertNotIn("killing", self.log())
 
 
 if __name__ == "__main__":

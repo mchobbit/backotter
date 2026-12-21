@@ -1,0 +1,155 @@
+#!/bin/sh
+# BackOtter's splash watchdog (docs/design/plymouth.md, "Failure visibility"):
+# an initramfs-tools init-premount script of the casper initrd.  make-img.sh
+# puts it in the initrd's appended archive, with its line after plymouth's in
+# scripts/init-premount/ORDER, on images whose screen entries boot a splash
+# (SCREEN).  It runs with the initrd's busybox sh.
+#
+# A plymouthd that is stuck (stopped, or hung) keeps tty1 dark for ever:
+# getty@tty1 waits for plymouth-quit-wait.service, which waits for the daemon.
+# And a stopped one stops PID 1 itself: systemd blocks in a writev (wchan
+# wait_woken), and none of its timers or timeouts fires (PL10, F1); likely on
+# /dev/console, whose output plymouthd has taken (TIOCCONS) and no longer
+# reads, once that buffer is full.  So the guard is no systemd unit: this
+# script starts right after plymouthd, and a copy of it stays in the
+# background, outside systemd, through the switch to the real root.  If
+# plymouthd is still running at 240 s of uptime (backotter-key-access.service
+# holds plymouth-quit.service back for up to its 180 s, so a healthy splash
+# can last that long) it sends SIGKILL (a SIGTERM stays pending on a stopped
+# process).  Then PID 1 writes on, the plymouth units' clients end (their
+# commands are "-" ones, under timeout(1): the 60-backotter-stuck-splash.conf
+# drop-ins), and the consoles come up.  On a healthy boot it ends within a
+# second of plymouthd.  It kills nothing but the pid in /run/plymouth/pid, and
+# that only while /proc/PID/comm says plymouthd.
+#
+# How it outlives the switch: busybox's run-init deletes the initrd's files,
+# and /proc, /run and /dev move to the real root.
+#   - Once started, the watcher runs shell builtins only (read, case, kill,
+#     echo, arithmetic; it sleeps by read -t on a FIFO that nobody writes to,
+#     opened before the switch), and it checks first that they are builtins.
+#   - Its working directory is /proc, which stays usable when the mount moves.
+#     It reads "uptime", "PID/comm", "PID/stat" and, through PID 1's root,
+#     "1/root/run/plymouth/pid" (the initrd's /run before the switch, the real
+#     root's after) by paths relative to it, and opens no other path.
+#   - It writes to the kernel log only (/dev/kmsg, opened before the switch, at
+#     level 4: in the journal and dmesg, not on a quiet console), never to the
+#     console, where a write would block as PID 1's does.
+#   - Nothing kills it at the switch: initramfs-tools and run-init kill no
+#     process, and the casper initrd has no systemd.  So it needs no "@" in
+#     argv[0], which only systemd's shutdown honours, and there it should go.
+# Nothing happens without "splash" on the kernel line (the serial, safe
+# graphics and plain entries) or without a running plymouthd.
+
+PREREQ="plymouth"
+prereqs()
+{
+    echo "$PREREQ"
+}
+case $1 in
+prereqs)
+    prereqs
+    exit 0
+    ;;
+esac
+
+DEADLINE=240
+CMDLINE=/proc/cmdline
+PROC=/proc
+# Relative to PROC from here on.
+PIDFILE=1/root/run/plymouth/pid
+FIFO=/backotter-splash-watchdog.fifo
+KMSG=/dev/kmsg
+
+log() { echo "<4>backotter-splash-watchdog: $*" >&4; }
+
+# is_plymouthd PID: PID is a running plymouthd: its comm says so, and it is
+# not a zombie (a dead daemon that nobody has reaped yet keeps its comm).
+is_plymouthd() {
+    case $1 in "" | *[!0-9]*) return 1 ;; esac
+    c=
+    read -r c <"$1/comm"
+    case $c in plymouthd) ;; *) return 1 ;; esac
+    s=
+    read -r _ _ s _ <"$1/stat"
+    case $s in "" | Z | X) return 1 ;; esac
+    return 0
+}
+
+# now: the uptime in whole seconds (secs) and in hundredths (cs).
+now() {
+    u=
+    read -r u _ <uptime
+    secs=${u%%.*} f=${u#*.}
+    case $secs$f in "" | *[!0-9]*) secs=0 cs=0; return 1 ;; esac
+    f=${f#0}
+    cs=$((secs * 100 + f))
+}
+
+# watch_plymouthd PID: the background part.  Its stdin, stdout and stderr are
+# /dev/null, opened before the switch.
+watch_plymouthd() {
+    pid=$1
+    trap '' HUP
+    if [ -w "$KMSG" ]; then exec 4>>"$KMSG"; else exec 4>/dev/null; fi
+    for b in read kill echo trap; do
+        case $(type "$b") in
+        *builtin*) ;;
+        *) log "$b is no builtin of this shell, and the initrd's programs are gone after the switch to the real root: not watching plymouthd (pid $pid)"
+           exit 0 ;;
+        esac
+    done
+    rm -f "$FIFO"
+    if ! mkfifo "$FIFO"; then
+        log "can't make $FIFO: not watching plymouthd (pid $pid)"
+        exit 0
+    fi
+    # Read-write, so the open doesn't wait for a writer; unlinked at once.
+    exec 3<>"$FIFO"
+    rm -f "$FIFO"
+    now
+    t0=$cs
+    read -t 1 _ <&3
+    now
+    case $((cs - t0 >= 50)) in
+    1) ;;
+    *) log "read -t doesn't wait in this shell: not watching plymouthd (pid $pid)"
+       exit 0 ;;
+    esac
+    log "watching plymouthd (pid $pid): SIGKILL if it is still running at $DEADLINE s of uptime"
+    # Shell builtins only from here, and no path but those relative to PROC.
+    while :; do
+        # The pid file's daemon (a new one, should the initrd's have died and
+        # plymouth-start.service started another), else the one it had; neither
+        # running: plymouthd has quit.  The pid file is briefly missing while
+        # the init moves /run, so its absence alone ends nothing.
+        p=
+        read -r p <"$PIDFILE"
+        if is_plymouthd "$p"; then
+            pid=$p
+        elif ! is_plymouthd "$pid"; then
+            exit 0
+        fi
+        now
+        case $((secs >= DEADLINE)) in
+        1)
+            if is_plymouthd "$pid"; then
+                log "plymouthd (pid $pid) is still running at $secs s of uptime, and the consoles wait for it: killing it (SIGKILL)"
+                kill -9 "$pid" || log "can't kill plymouthd (pid $pid)"
+            fi
+            exit 0
+            ;;
+        esac
+        read -t 1 _ <&3
+    done
+}
+
+# Still in the initrd, its programs and /dev/null there.
+cmdline=
+read -r cmdline 2>/dev/null <"$CMDLINE"
+case " $cmdline " in *" splash "*) ;; *) exit 0 ;; esac
+cd "$PROC" || exit 0
+p=
+read -r p 2>/dev/null <"$PIDFILE"
+is_plymouthd "$p" 2>/dev/null || exit 0
+(watch_plymouthd "$p") </dev/null >/dev/null 2>&1 &
+exit 0

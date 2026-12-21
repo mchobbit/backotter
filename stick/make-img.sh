@@ -70,7 +70,9 @@
 #     GRUB's video mode (under BIOS a VBE framebuffer), the others boot BIOS in
 #     VGA text; and those screen entries boot quiet, with BackOtter's Plymouth
 #     splash (SCREEN below; docs/design/plymouth.md, "Kernel line per entry"),
-#     whose theme the initrd's appended archive carries, taken from the layer
+#     whose theme the initrd's appended archive carries, taken from the layer,
+#     with the splash watchdog (stick/initrd), which kills a plymouthd still
+#     running at 240 s of uptime
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -1047,6 +1049,47 @@ if [[ -n $SCREEN ]]; then
     cp -R "$work/layer-theme/$plymouth_theme" "$stage/$plymouth_theme"
     find "$stage/$plymouth_theme" -type f -exec chmod 644 {} +
 fi
+# The splash watchdog (docs/design/plymouth.md, "Failure visibility"): a stuck
+# plymouthd blocks PID 1 itself, so no systemd unit can end it.  The guard is
+# stick/initrd's init-premount script, started right after plymouth's and left
+# in the background, outside systemd, through the switch to the real root;
+# it kills a plymouthd still running at 240 s of uptime.  The init runs only
+# what scripts/init-premount/ORDER lists (mkinitramfs writes it), so the
+# stock ORDER gets the watchdog's line after plymouth's.  With SCREEN only, as
+# the theme: no other entry boots a splash.
+watchdog=scripts/init-premount/backotter-splash-watchdog
+if [[ -n $SCREEN ]]; then
+    premount_order=$(one '*/scripts/init-premount/ORDER')
+    [[ $(grep -cxF '/scripts/init-premount/plymouth "$@"' "$premount_order") -eq 1 &&
+        -z $(tail -c 1 "$premount_order") ]] ||
+        die "the slim's scripts/init-premount/ORDER doesn't run plymouth once, as mkinitramfs writes it: the splash watchdog's line goes after it (docs/design/plymouth.md, \"Failure visibility\")"
+    mkdir -p "$stage/scripts/init-premount"
+    cp -p "$premount_order" "$stage/scripts/init-premount/ORDER"
+    printf '%s\n' "/$watchdog \"\$@\"" '[ -e /conf/param.conf ] && . /conf/param.conf' \
+        >>"$stage/scripts/init-premount/ORDER"
+    install -m 755 "$(dirname "$0")/initrd/$watchdog" "$stage/$watchdog" ||
+        die "stick/initrd has no $watchdog"
+    # After the switch the initrd's programs are gone (run-init deletes them),
+    # so the watchdog's loop runs on shell builtins alone.  It checks them at
+    # boot and does nothing without them; here the build checks that this
+    # initrd's busybox has them, run by the initrd's own loader and libraries.
+    # A host of another architecture can't run it: then the boot's check is
+    # the only one.
+    wd_bb=$(one '*/usr/bin/busybox')
+    wd_ld=$(one '*/usr/lib/*-linux-gnu/ld-linux*.so.*')
+    case $arch/$(uname -m) in
+        amd64/x86_64 | arm64/aarch64)
+            wd_types=$("$wd_ld" --library-path "${wd_ld%/*}" "$wd_bb" sh -c \
+                'for b in read kill echo trap; do type "$b"; done' 2>&1) ||
+                die "the initrd's busybox doesn't run here: $wd_types"
+            for b in read kill echo trap; do
+                grep -qx "$b is a .*builtin" <<<"$wd_types" ||
+                    die "the initrd's busybox sh has no $b builtin ($(grep "^$b " <<<"$wd_types" || echo "no answer")): its splash watchdog would do nothing after the switch to the real root (docs/design/plymouth.md, \"Failure visibility\")"
+            done
+            ;;
+        *) echo "make-img.sh: can't run the $arch initrd's busybox on $(uname -m): the splash watchdog's builtins are left to its own check at boot" >&2 ;;
+    esac
+fi
 # The directories are in the stock initrd too, and an archive's entry for one
 # sets its mode: the stock 755.  No entry for "." itself, which would set the
 # root's.  The slim initrd's mtime on everything, so the same inputs make the
@@ -1088,6 +1131,9 @@ if [[ -n $SCREEN ]]; then
     done
     grep -qx "$plymouth_theme/bko.plymouth" "$work/initrd.extra.list" ||
         die "the appended archive has no $plymouth_theme/bko.plymouth"
+    for f in scripts/init-premount/ORDER "$watchdog"; do
+        grep -qx "$f" "$work/initrd.extra.list" || die "the appended archive has no $f"
+    done
 fi
 
 # The medium's casper UUID: the stock ISO's one .disk/casper-uuid-* file,

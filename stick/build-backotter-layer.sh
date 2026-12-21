@@ -93,12 +93,12 @@
 #     theme (plymouth-theme-spinner, which the slim installs) but
 #     emblem-warning.png, copied in; the build fails if the base has no
 #     spinner theme, or lacks lock.png, entry.png, bullet.png or the throbber
-#     frames, without which two-step silently shows no splash.  And the
-#     splash guard (backotter-splash-guard.timer), which quits or kills a
-#     plymouthd still there 240 s after boot, so a stuck splash can't keep
-#     the consoles dark; drop-ins put plymouth-quit's and
+#     frames, without which two-step silently shows no splash.  And
+#     drop-ins that put plymouth-start's, plymouth-quit's and
 #     plymouth-read-write's client calls under timeout(1), so a stuck daemon
-#     leaves neither unit failed
+#     leaves none of them failed; the daemon itself is killed at 240 s of
+#     uptime by the initrd's splash watchdog (make-img.sh, stick/initrd),
+#     since a stuck daemon blocks PID 1 and no unit could
 #   - the base's /boot/initrd.img-KVER, not the packages' triggers' rebuild of
 #     it, which the layer drops (keep_base_initrd; plymouth.md)
 #   - cloud-init disabled; the ISO's package repository source removed
@@ -172,7 +172,7 @@ MASK_UNITS=(
 # udev rules masked by stick/layer's empty files of the same name (see them).
 MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules)
 DISABLE_UNITS=(ssh.service ssh.socket)     # remote-access and key-access start ssh.service
-ENABLE_UNITS=(backotter-key-access.service backotter-splash-guard.timer)
+ENABLE_UNITS=(backotter-key-access.service)
 # The boot splash's theme (docs/design/plymouth.md, "Where everything goes"):
 # bko.plymouth and watermark.png are stick/layer's; the rest is copied from
 # the base's spinner theme at build time (plymouth_theme).
@@ -702,15 +702,18 @@ grep -qx 'ExecStartPre=-/usr/lib/backotter/lowmem-zram' \
     die "systemd-zram-setup@zram0.service's lowmem-zram drop-in is missing, or isn't stick/layer's"
 # A stuck plymouthd must leave no failed unit (docs/design/plymouth.md,
 # "Failure visibility"; PL10): stick/layer's 60-backotter-stuck-splash.conf
-# drop-ins run the base's own plymouth-quit and plymouth-read-write commands
-# under "timeout -k 2 15", which must end (17 s) before the unit's start
-# timeout.  A base whose command or timeout differs gets them looked at again.
-for spec in "plymouth-quit:/usr/bin/plymouth quit" \
-            "plymouth-read-write:/usr/bin/plymouth update-root-fs --read-write"; do
-    u=${spec%%:*}.service cmd=${spec#*:}
-    grep -qx "ExecStart=-$cmd" "$root/usr/lib/systemd/system/$u" 2>/dev/null ||
-        die "$u's ExecStart is not \"-$cmd\": its stuck-splash drop-in replaces that command"
-    grep -qx "ExecStart=-/usr/bin/timeout -k 2 15 $cmd" \
+# drop-ins run the base's own plymouth-quit, plymouth-read-write and
+# plymouth-start (its ExecStartPost) commands under "timeout -k 2 15", which
+# must end (17 s) before the unit's start timeout.  A base whose command or
+# timeout differs gets them looked at again.
+for spec in "plymouth-quit:ExecStart:/usr/bin/plymouth quit" \
+            "plymouth-read-write:ExecStart:/usr/bin/plymouth update-root-fs --read-write" \
+            "plymouth-start:ExecStartPost:/usr/bin/plymouth show-splash"; do
+    u=${spec%%:*}.service key=${spec#*:} cmd=${spec#*:*:}
+    key=${key%%:*}
+    grep -qx "$key=-$cmd" "$root/usr/lib/systemd/system/$u" 2>/dev/null ||
+        die "$u's $key is not \"-$cmd\": its stuck-splash drop-in replaces that command"
+    grep -qx "$key=-/usr/bin/timeout -k 2 15 $cmd" \
         "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf" 2>/dev/null ||
         die "$u's stuck-splash drop-in is missing, or isn't stick/layer's"
     t=$(sed -n 's/^Timeout\(Start\)\{0,1\}Sec=//p' "$root/usr/lib/systemd/system/$u" | tail -n 1)
@@ -738,7 +741,6 @@ in_root bash -n /usr/lib/backotter/console
 in_root bash -n /usr/lib/backotter/remote-access
 in_root bash -n /usr/lib/backotter/key-access
 in_root sh -n /usr/lib/backotter/lowmem-zram
-in_root sh -n /usr/lib/backotter/splash-guard
 check_bins_run
 
 in_root dpkg-query -W -f '${binary:Package}\t${Version}\n' >"$OUT/$LAYER.manifest"

@@ -7,7 +7,9 @@ After=local-fs.target network.target
 # plymouth-quit.service: on a splash boot the splash stays up while the copy
 # runs, rather than a dark text VT (docs/design/plymouth.md, "Hand-off to the
 # console on tty1"); on a boot without "splash" that unit is skipped, and the
-# order is harmless.  backotter-splash-guard.timer allows for the 180 s below.
+# order is harmless.  The initrd's splash watchdog (make-img.sh,
+# stick/initrd), which kills a plymouthd still running at 240 s of uptime,
+# allows for the 180 s below.
 Before=getty@tty1.service serial-getty@ttyS0.service serial-getty@ttyAMA0.service plymouth-quit.service
 ConditionPathIsMountPoint=/cdrom
 

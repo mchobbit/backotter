@@ -387,8 +387,8 @@ make-img.sh takes it from there. So new artwork needs no new slim.
 | no alternatives step | slim base | `default.plymouth` stays bgrt (its only alternative, PL1b); Ubuntu's hook then copies spinner, two-step, label-pango and Ubuntu's fonts into the initrd as is; `plymouth.splash=bko` picks our theme; no BackOtter initramfs hook |
 | the theme `bko`: bko.plymouth, watermark.png, and every PNG of the base's spinner theme but `emblem-warning.png` (throbber and animation frames, lock, entry, bullet, box, progress pieces) | squashfs, for the shutdown splash and for mode changes, which reload the PNGs from the current root (PL1b) | `stick/layer/usr/share/plymouth/themes/bko/` (a new directory: a drop-in, allowed by build-backotter-layer.sh:63-65); bko.plymouth and watermark.png from the repo, the spinner PNGs copied at layer build from the base (the layer is built on an overlay of `SLIM/rootfs`, build-backotter-layer.sh:58) |
 | the same theme | casper initrd | make-img.sh's appended cpio (:554-840), taken from the layer squashfs with `unsquashfs` (one copy feeds both); later cpio entries win, as the casper script patches already rely on |
-| the splash guard: `backotter-splash-guard.timer`, `.service`, `/usr/lib/backotter/splash-guard` | squashfs | `stick/layer/` (new files) |
-| the stuck-splash drop-ins: `plymouth-quit.service.d/` and `plymouth-read-write.service.d/60-backotter-stuck-splash.conf` (PL10) | squashfs | `stick/layer/` (new files) |
+| the splash watchdog: `scripts/init-premount/backotter-splash-watchdog` and its line in `scripts/init-premount/ORDER` (PL10 F1; it replaced PL4's `backotter-splash-guard.timer`, `.service` and `/usr/lib/backotter/splash-guard`) | casper initrd | make-img.sh's appended cpio, from `stick/initrd/` (with `SCREEN` only) |
+| the stuck-splash drop-ins: `plymouth-quit.service.d/`, `plymouth-read-write.service.d/` and `plymouth-start.service.d/60-backotter-stuck-splash.conf` (PL10) | squashfs | `stick/layer/` (new files) |
 | the theme choice | kernel line | `plymouth.splash=bko`: no base config file is edited, which the layer rule forbids |
 | GRUB theme (theme.txt, logo, selection pixmaps) | the ISO tree, `/boot/grub/themes/bko/` | `stick/grub/themes/bko/` in the repo, added to make-img.sh's `files` map (:861-873), so md5sum.txt and `-map` follow |
 | artwork sources (SVG) | `stick/art/` | not installed; the PNGs are committed; a new img-inputs.tsv row (`none`) |
@@ -562,36 +562,69 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   dark for ever. No timeout is added to that unit: key-access holds
   `plymouth-quit.service` back for up to its 180 s (see "Hand-off"), and a
   short timeout would fail the unit on any slow boot. Nor can the console
-  guard it, since getty@tty1 starts only after it. Instead a timer,
-  `backotter-splash-guard.timer` (`OnStartupSec=240`: key-access's 180 s plus
-  a margin; `ConditionKernelCommandLine=splash` on its service), runs
-  `/usr/lib/backotter/splash-guard`. The timer and its service both have
-  `DefaultDependencies=no` (with `Conflicts=` and `Before=shutdown.target`):
-  a stuck daemon holds `plymouth-read-write.service`, so `sysinit.target`
-  never comes and a timer with default dependencies never fires (PL1b). The
-  script decides by the pid in `/run/plymouth/pid`, not by `plymouth --ping`,
-  which blocks on a stopped daemon (PL1b). If that pid is alive, it runs
-  `timeout 5 plymouth quit` and logs why; if the daemon is still there 10 s
-  later, it sends SIGKILL (a SIGTERM stays pending on a stopped process).
-  Every plymouth client call is wrapped in `timeout 5`. PL1b ran these steps
-  by hand on a stopped daemon: the console menu came 5.4 s after the kill,
-  with 0 failed units. PL4 built the units (unit tests in
-  `testvm/test2/tests/test_plymouth_layer.py`); no boot has run them on a
-  stuck daemon yet (PL10).
-  It always exits 0, so it is never a failed unit itself; a
-  `plymouth-quit-wait` that fails after the kill is a real boot problem and
-  shows as one. On a healthy boot it finds no daemon and does nothing.
+  guard it, since getty@tty1 starts only after it. Nor can any systemd unit
+  (PL10, F1): with the daemon stopped PID 1 blocks in a writev
+  (`/proc/1/wchan` `wait_woken`; still answering at about 48 s, blocked by
+  250 s in every run), and none of its timers or timeouts fires. The likely
+  cause: plymouthd started with `--attach-to-session` takes the console's
+  output (TIOCCONS) and a stopped daemon no longer reads it, so once that
+  buffer is full a write of systemd's status lines to `/dev/console`
+  blocks (the fd was not looked up). PL4's guard, `backotter-splash-guard.timer`
+  (`OnStartupSec=240`), ran only after a manual SIGKILL of the daemon, and
+  found nothing left to do. So the guard is a watchdog outside systemd, in
+  the initrd: `stick/initrd/scripts/init-premount/backotter-splash-watchdog`,
+  which make-img.sh puts in the appended cpio with its line after
+  plymouth's in `scripts/init-premount/ORDER` (the init runs only what that
+  file lists; the build checks the stock one has plymouth's line once), on
+  `SCREEN` builds. It runs under the initrd's busybox sh right after
+  plymouthd starts, does nothing without `splash` on the kernel line (the
+  serial, safe graphics and plain entries) or without a plymouthd, and
+  otherwise leaves a background copy of itself that polls once a second and,
+  if plymouthd is still running at 240 s of uptime (key-access's 180 s plus a
+  margin), sends it SIGKILL (a SIGTERM stays pending on a stopped process),
+  logs why and exits. It exits as well, within a second, once plymouthd is
+  gone, so a healthy boot keeps nothing. It kills nothing but the pid in
+  `/run/plymouth/pid` (following that file, should plymouth-start.service
+  have started a new daemon), and that only while its `/proc/PID/comm` is
+  `plymouthd` and it is no zombie. How it outlives the switch to the real
+  root, where busybox's run-init deletes the initrd's files and `/proc`,
+  `/run` and `/dev` move: once started it runs shell builtins only (`read`,
+  `case`, `kill`, `echo`, arithmetic; it sleeps by `read -t 1` on a FIFO
+  opened and unlinked before the switch), and checks first that they are
+  builtins, and that `read -t` waits, or does nothing; its working directory
+  is `/proc`, which stays valid when the mount moves, and it reads `uptime`,
+  `PID/comm`, `PID/stat` and `1/root/run/plymouth/pid` (PID 1's root: the
+  initrd's `/run` before the switch, the real root's after) by paths
+  relative to it; it writes only to the kernel log (`/dev/kmsg`, opened
+  before, at level 4: in the journal and dmesg, not on a quiet console),
+  never to the console, where it would block as PID 1 does. make-img.sh runs
+  the initrd's busybox, by its own loader, to check those builtins (not on a
+  host of another architecture, where the boot's own check is the only one).
+  Nothing kills it at the switch: initramfs-tools and run-init kill no
+  process, and the casper initrd has no systemd; so it needs no `@` in
+  `argv[0]`, which only systemd's shutdown honours, and there it should go.
+  A boot still on a healthy splash at 240 s (a run-from-RAM copy from a very
+  slow stick, say) loses the splash and goes on in text. The systemd side
+  keeps no guard: after the kill PID 1 writes on, `plymouth-quit-wait`
+  ends (its `plymouth --wait` returns once the daemon is gone), the consoles
+  come up, and with the drop-ins below no plymouth unit is failed, so there
+  is nothing to quit or clear (PL10's guard runs found nothing to do).
+  PL1b ran the kill by hand on a stopped daemon: the console menu came 5.4 s
+  after it, with 0 failed units.
   PL10, 2026-12-21: with the daemon stopped at about 25 s,
   `plymouth-quit.service` (the base's `-/usr/bin/plymouth quit`,
   `TimeoutSec=20`) timed out at 47 s and stayed failed after the kill: the
   `-` lets the client fail, but a client waiting on a stopped daemon never
   ends. `plymouth-read-write.service` (the same kind of call, the default
-  90 s timeout) can fail the same way. So both get a drop-in,
-  `60-backotter-stuck-splash.conf`, that runs the base's command under
-  `timeout -k 2 15` (17 s at most, under either timeout), and the unit ends
-  ok; the layer build checks the base's commands and timeouts are still the
-  ones the drop-ins assume. A stopped daemon then holds only
-  `plymouth-quit-wait.service`, the guard's job.
+  90 s timeout) can fail the same way, and so can `plymouth-start.service`'s
+  `ExecStartPost=-/usr/bin/plymouth show-splash` (the retest, stopped at
+  about 10 s: "start-post operation timed out" after the kill, 1 of 2 runs;
+  sysinit.target, which waits for plymouth-start, was reached only then). So
+  all three get a drop-in, `60-backotter-stuck-splash.conf`, that runs the
+  base's command under `timeout -k 2 15` (17 s at most, under either
+  timeout), and the unit ends ok; the layer build checks the base's commands
+  and timeouts are still the ones the drop-ins assume. A stopped daemon then
+  holds only `plymouth-quit-wait.service`, the watchdog's job.
 - **A unit failed** during a quiet boot: the messages were under the splash.
   RT13's launcher shows one more line on its first-notes screen when
   `systemctl --failed` is not empty, "Boot problems: N failed units (tty2:
@@ -979,13 +1012,21 @@ A `--test` image's top two put `console=` on themselves (make-img.sh:476-480;
 boot-test.py:162-165), so only `uefi-release-top-splash` boots the entries
 users actually boot.
 
-A stuck plymouthd is checked by hand: the splash guard brings the console up
-after its delay. A `break=` shell can't stop it, since `maybe_break` calls
-`panic`, which quits plymouth first (PL1b). PL1b used `systemd.debug_shell`
-and `kill -STOP` of the pid in `/run/plymouth/pid` at about 17 s: with no
-guard neither getty came up in 330 s. PL10 repeats it with the guard units.
-It is not a mode: stopping the daemon at the right moment would need a hook
-in the image.
+A stuck plymouthd is checked by hand: the initrd's splash watchdog kills it
+at 240 s of uptime and the console comes up with 0 failed units. A `break=`
+shell can't stop it, since `maybe_break` calls `panic`, which quits plymouth
+first (PL1b). PL1b used `systemd.debug_shell` and `kill -STOP` of the pid in
+`/run/plymouth/pid` at about 17 s: with no guard neither getty came up in
+330 s. PL10 stopped it at 10-25 s (before and after plymouth-read-write) and
+found PL4's systemd guard could not fire (F1). The check, with the watchdog:
+the kernel log has `backotter-splash-watchdog: watching plymouthd (pid N)`
+on every splash boot and no watchdog process is left once the splash has
+quit; with the daemon stopped (at about 10 s, and once plymouth-read-write
+is active) the splash stays up to 240 s, then the kernel log has `... is
+still running at 240 s of uptime ...: killing it (SIGKILL)`, getty@tty1 is
+active, `systemctl --failed` is empty, and plymouth-start, plymouth-read-write
+and plymouth-quit ended ok. It is not a mode: stopping the daemon at the
+right moment would need a hook in the image.
 
 **stick/linux/checks.sh.**
 
@@ -1234,8 +1275,10 @@ adversarial review is needed.
 - **label-freetype with DejaVu.** two-step's package forces the pango label
   plugin, and Ubuntu's hook copies it whenever it is there (OQ4).
 - **A timeout on `plymouth-quit-wait.service`.** It would fail on any boot
-  where key-access runs long; the splash guard does the job without a failed
-  unit.
+  where key-access runs long; the splash watchdog does the job without a
+  failed unit.
+- **A systemd timer as the splash guard** (PL4's). A stopped plymouthd
+  blocks PID 1 itself, so the timer never fired (PL10, F1).
 - **Typing on tty2 to reach a shell.** QMP `send-key` depends on timing, the
   keymap and autovt; `systemd.wants=` of the serial getty does not.
 - **The kernel's TER16x32 for everyone** (OQ14).

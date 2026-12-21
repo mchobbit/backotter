@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  The `plymouth` branch's PL7 (2026-12-20; docs/design/plymouth.md) added to the Linux launcher the failed-units line in the first notes and on the status screen and the doubled 32x16 font with its step-down rule (see "What RT13 built").  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -2823,7 +2823,17 @@ which a child doesn't inherit as ignored.  Each console first:
   still leaves 80x24 (`pick_font`; nothing on VGA text or a serial line).
   The size of the font in use comes from `showconsolefont -i`, which the
   image's kbd (2.6 and later) prints as `8x16x512`, older kbd as `Font
-  width`/`Font height` lines; both are read.  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
+  width`/`Font height` lines; both are read.  The `plymouth` branch's PL7
+  (2026-12-20; plymouth.md, "Console font", OQ20) added two rules.  The
+  32x16 doubled (`setfont -d`, 64x32 cells) is the first pick when it still
+  leaves 80x24, with the plain pick after it for a kernel or setfont that
+  refuses it; `set_font` loads the first that loads.  So 3840x2160 gives
+  120x33 and 2560x1600 80x25, doubled, while 2560x1440 and 1920x1080 keep
+  the plain 32x16.  And the pick steps down: normally it only goes taller
+  than the font in use, but when that font already leaves less than 80x24
+  (the doubled one picked on a large screen, and the screen since come up
+  at 1920x1080: 60x16) it goes by the pixels alone, smaller fonts too.
+  FreeBSD: on vt(4) on a framebuffer, `terminus-b32` or `spleen-12x24` by
   `vidcontrol -f`, unless the loader picked a font already (`kenv
   screen.font`: loader.efi picks one for the screen itself, and a pick from
   cells alone could make it smaller).  None elsewhere: NetBSD's and
@@ -2847,7 +2857,7 @@ other items are the stick's.  What the menu offers that bko-rescue doesn't:
 
 | The menu's | bko-rescue | Kept reachable by |
 |---|---|---|
-| The status screen: network addresses, the disks, the RAM line (run from RAM, low-RAM mode), the remote-access note, a run on another console | none of it | the menu, as before |
+| The status screen: network addresses, the disks, the RAM line (run from RAM, low-RAM mode), the remote-access note, the failed-units line (since PL7 on the `plymouth` branch), a run on another console | none of it | the menu, as before |
 | 1) Shell (a login shell) | `s`: `/bin/sh -i` | both |
 | 2) Allow remote access (SSH) | none | the menu |
 | 3) Reboot, 4) Power off | only on Done (`restart_argv`, `power_off_argv`) | the menu |
@@ -2878,7 +2888,13 @@ The menu comes up, its last line saying where Enter alone goes:
 menu's status screen says and bko-rescue doesn't, when there is any: the
 RAM line (run from RAM, or "leave it plugged in" after a toram boot short
 of RAM, or low-RAM mode) and the remote-access note (SSH open with the
-stick's keys), up for 8 s or until Enter.
+stick's keys), up for 8 s or until Enter.  Since the `plymouth` branch's PL7
+(2026-12-20; plymouth.md, "Failure visibility", OQ12) also the failed-units
+line, "Boot problems: N failed units (tty2: systemctl --failed)" ("1 failed
+unit" for one), when `systemctl --failed` lists any: a quiet splash boot's
+messages were under the splash.  That line alone is enough to show the
+notes, and the menu's status screen shows it too, since the notes' prompt
+says that "menu" in bko-rescue's shell shows them again.
 
 **Two consoles, two scans.**  Each Linux console's bko-rescue gets its own
 folder for the mounts of its look for backups: the console exports

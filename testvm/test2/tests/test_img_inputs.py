@@ -266,7 +266,8 @@ class Digests(EnvCase):
         modes = self.dig("linux")["tests"]["modes"]
         self.assertEqual(modes, ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-2stick", "bios-2stick", "uefi-toram",
                                  "uefi-toram-repo", "uefi-backup-ram", "uefi-restore-ram-otherdisk",
-                                 "bios-boot-env"])
+                                 "bios-boot-env", "uefi-splash", "uefi-secureboot-splash", "bios-splash",
+                                 "uefi-toram-splash", "bios-safe"])
         self.assertEqual(self.dig("freebsd")["tests"]["modes"], ["bios", "uefi"])
 
     def test_two_hosts_with_the_same_inputs_agree(self):

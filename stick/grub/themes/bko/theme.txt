@@ -1,0 +1,93 @@
+# BackOtter's GRUB theme (docs/design/plymouth.md, "The look" and "GRUB theme").
+# Installed as /boot/grub/themes/bko/ on the ISO tree by make-img.sh; amd64 only.
+# The PNGs come from stick/art/make-art.py (placeholder art; regenerate, don't edit).
+#
+# One font only, "GNU Unifont Regular 16": the signed grubx64.efi's memdisk font,
+# the only one Secure Boot lets GRUB load (PL1a).  Everything must fit 640x480
+# (vbe with no EDID): the logo ends at 136, the menu shows 11 rows (152 to 100%-80,
+# 21+1 px a row), then the countdown and the key line.
+#
+# The selection bar is a box of three pieces only (select_w, select_c, select_e,
+# 8x32 each, scaled to the row): GRUB skips a box's missing pieces
+# (gfxmenu/widget-box.c), so the bar has no top or bottom pad.  The scrollbar
+# (scrollbar = true, for submenus longer than 11 rows) uses the "center" slice,
+# which takes its width from the menu; the default "east" slice draws in the menu
+# box's right border, which this theme does not have.
+#
+# The terminal window (gfxterm's, under gfxmenu) is everything below the logo, full
+# width, no border: GRUB shows it after Enter while it loads the kernel and initrd,
+# and for "c" and "e" (80 columns at 640x480).  GRUB's default is a box 70% of the
+# screen each way, centred, which cut into the logo.  It is drawn in gfxterm's
+# background colour, which the menu's head sets to #1F2937 with background_color
+# (make-img.sh, GFX_CFG; GRUB's default is black): so after Enter the menu goes
+# and the logo stays on the plain background until the kernel takes the screen.
+
+title-text: ""
+desktop-color: "#1F2937"
+title-font: "GNU Unifont Regular 16"
+message-font: "GNU Unifont Regular 16"
+message-color: "#F3F4F6"
+message-bg-color: "#1F2937"
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "152"
+terminal-width: "100%"
+terminal-height: "100%-152"
+terminal-border: "0"
+
++ image {
+    left = 50%-240
+    top = 16
+    width = 480
+    height = 120
+    file = "logo.png"
+}
+
++ boot_menu {
+    left = 50%-280
+    top = 152
+    width = 560
+    height = 100%-232
+    item_font = "GNU Unifont Regular 16"
+    selected_item_font = "GNU Unifont Regular 16"
+    item_color = "#F3F4F6"
+    selected_item_color = "#FFFFFF"
+    selected_item_pixmap_style = "select_*.png"
+    item_height = 21
+    item_padding = 4
+    item_spacing = 1
+    icon_width = 0
+    icon_height = 0
+    item_icon_space = 0
+    scrollbar = true
+    scrollbar_slice = "center"
+    scrollbar_width = 6
+    scrollbar_left_pad = 4
+    scrollbar_frame = "scrollbar_frame_*.png"
+    scrollbar_thumb = "scrollbar_thumb_*.png"
+}
+
+# The countdown: hidden until GRUB counts down (a release image waits with no timeout).
++ label {
+    id = "__timeout__"
+    left = 0
+    top = 100%-64
+    width = 100%
+    height = 20
+    align = "center"
+    color = "#F3F4F6"
+    font = "GNU Unifont Regular 16"
+    text = "Booting in %d s"
+    visible = false
+}
+
++ label {
+    left = 0
+    top = 100%-32
+    width = 100%
+    height = 20
+    align = "center"
+    color = "#9CA3AF"
+    font = "GNU Unifont Regular 16"
+    text = "Enter: boot   e: edit   c: command line   Esc: back"
+}

@@ -533,10 +533,11 @@ waits for Bigfoot's farm proofs** (below).
   freebsd15-geli-ufs: load refuses every case without `--key-file
   vtbd0p3:1=FILE` (its GELI key slot 1 holds a passphrase), so it stays
   SKIPPED (A4, `sources.EXCLUDE`) until a case can carry one.
-- **Tier-0-only sources** (`sources.py` "tier0", 21): a family whose `tier1`
-  is None.  bs2-host makes one ready from its corpus dump (`source
-  SOURCE`: `source_from_corpus()`, no boot, no preparation, generation
-  `corpus:` and the dump's sha256), every host of a run holds it (`held()`),
+- **Tier-0-only sources** (`sources.py` "tier0", 21; since 2026-12-20 2,
+  omnios58 and omnios58-mirror, whose family's driver runs HoltTest2's
+  guests only): a family whose `tier1` is None.  bs2-host makes one ready
+  from its corpus dump (`source SOURCE`: `source_from_corpus()`, no boot,
+  no preparation, generation `corpus:` and the dump's sha256), every host of a run holds it (`held()`),
   its lead runs its 1,000 tier 0 cases, it draws no tier 1 or 2 case
   (`n_of()`, `tier2_of()`), and the word lists its tiers 1 and 2 SKIPPED
   under its piece (`allrun.skipped()`: entries with `"tiers": "1-2"`).
@@ -544,7 +545,9 @@ waits for Bigfoot's farm proofs** (below).
 - **What tiers 1 and 2 need** (not built): BackShot2's case in
   testvm/holttest1d/ht1-bsd.sh (`HT_VARIANT=bs2`: the drifted layout
   written before load, the case's targets and options, content planted
-  through the rescuer), which BSD, illumos and Haiku guests run under; for
+  through the rescuer), which BSD, illumos and Haiku guests run under
+  (built 2026-12-20 but for omnios58's two, as is Redox's path and UFS/FFS
+  content: "Haiku's tier 1, built" and the sections after it); for
   Redox, bs2-offline.sh's Redox path (redoxfs on a raw copy, the serial
   console's boot check); then per filesystem the content recipes (UFS/FFS,
   HAMMER2, BFS, RedoxFS, ZFS), tier 0's dry runs in a booted source guest
@@ -701,6 +704,13 @@ farm proof** (below): no illumos case has run on a host.
   writes into the imported pool; real seconds and room (`ram-sizes.tsv`
   D: omnios60 7, -mirror 8, oi2610 17, oi2610-bios 11; oi2610's two are
   `slim.WHOLE`: never slimmed, so they stay off the small hosts' RAM).
+- **Farm proof, first try (bs2a-20261221-0705):** the omnios60 rescuer
+  booted under OVMF but had no network: installed on the PC machine, its
+  NIC (vioif0) is slot 3's, and q35's NIC in slot 2 is a new instance with
+  no IP interface (slot 3 is oi2610's disk's, its target's).  Since then
+  the rebuild's throwaway rescuer boots once under BIOS first and gets a
+  boot script (`/etc/rc2.d/S99bkonet`, `bs2_net_any`) that gives each NIC
+  with no IP interface a DHCP address.
 
 **Its farm proof** (Bigfoot, under its claim, from `BS2_WT=bs2all-wt`,
 after step 1 of "Farm proofs Bigfoot runs first"; holt-bin's and bko-bin's illumos builds current on

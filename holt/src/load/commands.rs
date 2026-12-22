@@ -271,6 +271,21 @@ impl Cmd {
         }
     }
 
+    /// TEXT run by sh, which reads ARGS as `"$1"`, `"$2"`, `"$@"`.  The way
+    /// to write a step that needs a shell: TEXT is fixed, so no value (a
+    /// name, a path, an ID) can become part of it, and nothing in it needs
+    /// quoting.  The scripts from before it put their values into the text,
+    /// where each must be `shell_quote`d as a word and `dq_escape`d inside
+    /// "..."; `no_new_hand_quoted_scripts` (commands/tests.rs) counts them.
+    pub fn script<S: AsRef<str>>(text: &'static str, args: &[S]) -> Self {
+        let mut argv: Vec<String> = ["sh", "-c", text, "sh"].map(str::to_string).to_vec();
+        argv.extend(args.iter().map(|a| a.as_ref().to_string()));
+        Self {
+            argv,
+            ..Self::default()
+        }
+    }
+
     pub fn note(text: impl Into<String>) -> Self {
         Self {
             why: Some(text.into()),
@@ -618,7 +633,9 @@ fn valid_env_key(k: &str) -> bool {
         && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-fn dq_escape(s: &str) -> String {
+/// S for a place inside "..." in a script (a message's `echo "..."`), where
+/// `shell_quote`'s quotes would be text and `$` still counts.
+pub(crate) fn dq_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if matches!(c, '\\' | '"' | '$' | '`') {
@@ -627,6 +644,17 @@ fn dq_escape(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// What prints a message in a script, with VALUES in it (`dq_escape`d):
+/// echo, or printf where one has a backslash, which dash's echo reads into
+/// (`\c` ends the message there).
+pub(crate) fn echo_for(values: &[&str]) -> &'static str {
+    if values.iter().any(|v| v.contains('\\')) {
+        "printf '%s\\n'"
+    } else {
+        "echo"
+    }
 }
 
 /// One question a person answers for a key (holt-json.md, the plan's
@@ -9687,8 +9715,10 @@ impl Builder<'_> {
                     "sh",
                     "-c",
                     &format!(
-                        "{arch} restore --help > {RUN_DIR}/restore.help 2>&1; {} || {{ echo \"{arch} has no restore {}, which this layout's btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer\" >&2; exit 1; }}",
+                        "{arch} restore --help > {RUN_DIR}/restore.help 2>&1; {} || {{ {} \"{} has no restore {}, which this layout's btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer\" >&2; exit 1; }}",
                         checks.join(" && "),
+                        echo_for(&[&self.opts.archiver]),
+                        dq_escape(&self.opts.archiver),
                         need.join(" and ")
                     ),
                 ])
@@ -13447,9 +13477,10 @@ impl Builder<'_> {
             shell_quote(&format!("{dir}/{}", n.grub)),
         );
         let script = format!(
-            "h=$(chroot {} grub-install --help 2>&1); case \"$h\" in *--force-extra-removable*) {install} --force-extra-removable ;; *--no-extra-removable*) {install} ;; *) {install} && {copy} ;; esac && {{ cmp -s {fb} {sh} || cmp -s {fb} {g} || {{ echo \"--removable: {} is not a copy of EFI/{id}/{} or {} after grub-install\" >&2; exit 1; }}; }}",
+            "h=$(chroot {} grub-install --help 2>&1); case \"$h\" in *--force-extra-removable*) {install} --force-extra-removable ;; *--no-extra-removable*) {install} ;; *) {install} && {copy} ;; esac && {{ cmp -s {fb} {sh} || cmp -s {fb} {g} || {{ echo \"--removable: {} is not a copy of EFI/{}/{} or {} after grub-install\" >&2; exit 1; }}; }}",
             shell_quote(t),
             n.fallback,
+            dq_escape(id),
             n.shim,
             n.grub
         );

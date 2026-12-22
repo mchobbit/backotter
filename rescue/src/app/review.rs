@@ -903,6 +903,8 @@ impl App {
                 s::LEAVE_OUT_TODO
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO
+            } else if fs.is_some() && x.unread.is_some() {
+                s::UNREAD_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -964,10 +966,16 @@ impl App {
                     .unwrap_or_else(|| format!("/dev/{}", Clean::line(t, NODE_MAX).as_str()))
             })
         };
-        if x.code == "only_copy" {
+        let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
+        if let Some(why) = &x.unread {
+            let why = Clean::line(why, cap::LINE).as_str().to_string();
+            let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));
+            (s::UNREAD_TITLE, s::unread(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref(), &why, pool.as_deref()), s::BTN_ERASE_IT)
+        } else if x.code == "only_copy" && x.undated {
+            (s::ONLY_COPY_TITLE, s::only_copy_undated(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+        } else if x.code == "only_copy" {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_stale_pool" {
-            let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
             let within = x.container.as_deref().map(|c| s::stale_pool_container(c, word(&x.container_at).as_deref()));
             let text = s::zfs_stale_pool(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref(), word(&x.live_guid).as_deref(), disk().as_deref(), within.as_deref());
             (s::ZFS_STALE_POOL_TITLE, text, s::BTN_ERASE_IT)

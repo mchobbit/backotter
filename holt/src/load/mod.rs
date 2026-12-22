@@ -249,7 +249,7 @@ pub struct Options {
     /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
     /// device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
-    /// whose only copy a target holds may be made anew, empty
+    /// whose only copy a target holds, or may hold, may be made anew, empty
     /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
     /// pool's device a target holds may be erased (`stale_pool_problems`).
     pub accept_empty: Vec<String>,

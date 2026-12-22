@@ -127,7 +127,9 @@ CL8 first.
     VM: the note alone let a restore in place erase the only copy, exit 0)
     one a target this run wipes holds right now as the dump found it (the
     source's own disk) is a plan problem, `only_copy`, unless
-    `--accept-empty DEV` names it (`only_copy_problems`).
+    `--accept-empty DEV` names it (`only_copy_problems`); since 2026-12-22
+    also one that may be there (its place can't be read, or it can't be told
+    from an earlier restore's).
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).
   - LVs: already raw when unmounted and holding nothing load makes

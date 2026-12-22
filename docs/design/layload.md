@@ -1717,7 +1717,10 @@ Chopin 2026-11-27, with img-speed I12's trial builds of bko-holt.  A
 rescue system whose `zpool upgrade -v` gives no feature table the plan
 can read still refuses nothing, but the plan now says so in a note
 (`zfs_features_unchecked`, newer than 0.2.6), since the feature check
-wasn't made.
+wasn't made.  One where it fails (ZFS's kernel module missing, say) is
+refused since 2026-12-22 (`tool_failed`), before the wipe: `zpool create`
+would fail too, with the disks already erased.  So is an lvm that fails, for
+a layout with volume groups.
 
 ## Encryption
 

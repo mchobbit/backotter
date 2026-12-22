@@ -2007,7 +2007,11 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   may come back empty >, which asks about that `dev` alone ("Erase its
   only copy?" or "Come back empty?", the focus on No, Esc no), naming the
   device, its type and mount point, and for `only_copy` the disk it is on,
-  as the problem carries them, and saying that its files are lost.  A yes
+  as the problem carries them, and saying that its files are lost.  Where
+  `only_copy` can't say that it is there (2026-12-22), nor does the
+  question: with `unread` it is "Erase what can't be read?" and gives the
+  reason, with `undated` it says that an earlier restore may have made
+  what is there.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  No fix for an `fs_unrecognised` whose `mount` is
   `/`, which bko-holt can't leave out, nor for a `dev` already accepted.
@@ -2020,7 +2024,8 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   both GUIDs, and saying that the backup has none of its data and the
   restore erases it.  For a pool on LUKS or md (review-today P-5), it also
   says what the pool is in and where ("dm-3, in a LUKS container on sdb2,
-  on ..."), from the problem's `container` and `container_at`.  A yes
+  on ..."), from the problem's `container` and `container_at`.  With
+  `unread` (2026-12-22): "Erase what can't be read?", as `only_copy`'s.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  Not for a `dev` already accepted.
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan

@@ -63,6 +63,12 @@ pub trait Runner {
         true
     }
 
+    /// Whether no answer from PROG with ARGS means that it fails here.  Not
+    /// where a test's runner just hasn't been told of it.
+    fn no_answer_fails(&self, _prog: &str, _args: &[&str]) -> bool {
+        true
+    }
+
     /// How long a command may run before it counts as failed; `Sys` gives
     /// its in-process calls that can hang (statvfs on a dead NFS mount)
     /// the same limit.
@@ -427,6 +433,15 @@ impl Runner for FakeRunner {
 
     fn installed(&self, prog: &str) -> bool {
         !self.missing.iter().any(|m| m == prog)
+    }
+
+    /// Only for a command `exits` names.
+    fn no_answer_fails(&self, prog: &str, args: &[&str]) -> bool {
+        let key = std::iter::once(prog)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.exits.contains_key(&key)
     }
 }
 
@@ -1134,6 +1149,15 @@ impl Sys {
     /// `Runner::installed`.
     pub fn installed(&self, prog: &str) -> bool {
         self.runner.installed(prog)
+    }
+
+    /// Whether PROG is installed here and doesn't work: ARGS, a question it
+    /// can always answer, gets no answer, asked twice (`ask`).
+    pub fn fails(&self, prog: &str, args: &[&str]) -> bool {
+        self.runs_commands
+            && self.installed(prog)
+            && self.runner.no_answer_fails(prog, args)
+            && self.ask(prog, args).is_none()
     }
 
     pub fn warn(&self, msg: impl Into<String>) {

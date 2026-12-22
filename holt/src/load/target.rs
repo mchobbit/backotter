@@ -299,7 +299,7 @@ fn layout_pool_names(layout: &Layout) -> Vec<String> {
 /// What LOOK finds on device D (None: it can't be opened), and why what is
 /// on it isn't known where it can't be opened or a read failed
 /// (`TargetDisk::unread`).
-fn read_dev<T>(
+pub(crate) fn read_dev<T>(
     sys: &Sys,
     d: &BlockDev,
     look: impl FnOnce(&crate::bytes::FileSource) -> T,

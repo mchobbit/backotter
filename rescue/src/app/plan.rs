@@ -86,6 +86,8 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
 /// pool with the imported pool's name but another GUID, not in the backup,
 /// on a target this run's partition stage wipes; a yes lets it be erased.
+/// `only_copy` and `zfs_stale_pool` also where that isn't known (`unread`,
+/// `undated`).
 pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool"];
 
 /// A LUKS2 volume bko-holt would make anew whose header metadata the
@@ -347,6 +349,12 @@ pub struct Problem {
     /// ... and the device of the target disk that holds it now (kernel
     /// name).
     pub container_at: Option<String>,
+    /// `only_copy`'s and `zfs_stale_pool`'s: why the target can't be read
+    /// where it would be, so it isn't known whether it is still there.
+    pub unread: Option<String>,
+    /// `only_copy`'s: it can't be told whether what is there is the one the
+    /// dump found or one an earlier restore made.
+    pub undated: bool,
 }
 
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
@@ -370,6 +378,8 @@ fn problem(p: &Value) -> Problem {
         live_guid: st(p, "live_guid"),
         container: st(p, "container"),
         container_at: st(p, "container_at"),
+        unread: st(p, "unread"),
+        undated: p.get_bool("undated") == Some(true),
     }
 }
 

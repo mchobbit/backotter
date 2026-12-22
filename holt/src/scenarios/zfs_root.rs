@@ -824,6 +824,127 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
     }
 }
 
+/// The place of the stale pool can't be read: not known isn't "not there",
+/// so it is asked about too (`zfs_stale_pool` with `unread`).
+#[test]
+fn a_stale_pool_on_a_disk_that_cant_be_read_is_asked_about() {
+    use crate::load::codes::ProblemCode;
+    let (src, v) = zfs_stale_dump(true);
+    // vdb's table, and nothing recognisable in vdd1.
+    let mut img = std::fs::read(src.p("/dev/vdb")).unwrap();
+    img[2048 * 512..].fill(0);
+    let t = zfs_stale_rescue(&src, "rescue-a14-unread", &img);
+    let stale = |extra: &[&str]| {
+        let (p, _) = zfs_stale_plan(&v, &t, extra);
+        p.into_iter()
+            .filter(|x| x.code == ProblemCode::ZfsStalePool)
+            .collect::<Vec<_>>()
+    };
+    assert!(stale(&[]).is_empty());
+    crate::bytes::fail_read(&t.p("/dev/vdd1"), 0);
+    let s = stale(&[]);
+    assert_eq!(s.len(), 1, "{s:?}");
+    let f = |k: &str| s[0].str_field(k).unwrap_or_default().to_string();
+    assert_eq!(
+        [f("dev"), f("target"), f("pool"), f("guid"), f("live_guid")],
+        ["vdb1", "vdd", "rpool", "900", "777"]
+    );
+    assert!(
+        f("unread").starts_with("vdd1 can't be read at byte 0 ("),
+        "{s:?}"
+    );
+    for w in [
+        "so it isn't known whether the exported ZFS pool rpool (GUID 900) is still there",
+        "no backup has it",
+        "--accept-empty vdb1",
+    ] {
+        assert!(s[0].text.contains(w), "{w:?}: {}", s[0].text);
+    }
+    assert!(stale(&["--accept-empty", "vdb1"]).is_empty());
+    assert!(stale(&["--only", "mount"]).is_empty());
+}
+
+/// On illumos and NetBSD a partition as the scan names it is no node in
+/// /dev: the check goes by what the scan read (a stale pool's label it
+/// found is refused, as on Linux), and a node that isn't there is no read
+/// error; a disk the scan couldn't read is asked about.
+#[test]
+fn a_stale_pool_is_found_where_partitions_have_no_node() {
+    use crate::load::{Parsed, layout::Layout, target, unbacked};
+    use crate::other::Family;
+    let (src, v) = zfs_stale_dump(true);
+    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+    let t = zfs_stale_rescue(&src, "rescue-a14-no-node", &vdb);
+    let l = Layout::from_json(v).unwrap();
+    let args = [
+        "/run/x/l.json",
+        "--map",
+        "vda=vdc",
+        "--map",
+        "vdb=vdd",
+        "--erase",
+        "/dev/vdc",
+        "--erase",
+        "/dev/vdd",
+    ];
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let mut p = target::prepare(&l, &o, &sys);
+    let mut built = crate::load::commands::build(&p.layout, &o, &p.mapping);
+    std::fs::remove_file(t.p("/dev/vdd1")).unwrap();
+    for fam in [Family::Illumos, Family::NetBsd] {
+        let stale = |p: &target::Prepared<'_>, built: &crate::load::commands::Built| {
+            unbacked::stale_pool_problems(
+                Some(fam),
+                &p.layout,
+                &o,
+                &sys,
+                &p.system,
+                &p.mapping,
+                built,
+            )
+        };
+        let s = stale(&p, &built);
+        assert_eq!(s.len(), 1, "{fam:?}: {s:?}");
+        assert!(
+            s[0].text.contains("(GUID 900) is on vdd1 right now"),
+            "{}",
+            s[0].text
+        );
+        assert_eq!(s[0].str_field("unread"), None);
+        // Nothing of it found, and everything read; then a read error.
+        let d = p
+            .system
+            .disks
+            .iter_mut()
+            .position(|d| d.b.name == "vdd")
+            .unwrap();
+        let found = std::mem::take(&mut p.system.disks[d].signatures);
+        assert!(stale(&p, &built).is_empty(), "{fam:?}");
+        p.system.disks[d].unread = Some("vdd can't be read at byte 0 (test)".into());
+        let s = stale(&p, &built);
+        assert_eq!(s.len(), 1, "{fam:?}: {s:?}");
+        assert_eq!(
+            s[0].str_field("unread"),
+            Some("vdd can't be read at byte 0 (test)")
+        );
+        // Something else is where the pool was: the bad sector is elsewhere.
+        p.system.disks[d].signatures = vec!["vdd1: ufs2 UUID=5f5f5f5f".into()];
+        assert!(stale(&p, &built).is_empty(), "{fam:?}");
+        // The same for a pool on the whole disk.
+        let dev = std::mem::replace(&mut built.zfs_stale[0].dev, "vdb".into());
+        assert_eq!(stale(&p, &built).len(), 1, "{fam:?}");
+        p.system.disks[d].signatures = vec!["vdd: ufs2 UUID=5f5f5f5f".into()];
+        assert!(stale(&p, &built).is_empty(), "{fam:?}");
+        built.zfs_stale[0].dev = dev;
+        p.system.disks[d].unread = None;
+        p.system.disks[d].signatures = found;
+    }
+}
+
 /// What a probe of IMG finds first, as the dump writes a device's content.
 fn probed(img: &[u8]) -> Value {
     crate::probe::probe_all(&crate::bytes::MemSource(img.to_vec()))
@@ -1005,6 +1126,26 @@ fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
     let t3 = rescue("rescue-p5-luks-blank", None);
     let (pb, _) = zfs_stale_plan(&vl, &t3, &[]);
     assert!(stale(&pb).is_empty(), "{pb:?}");
+    // Its place can't be read: asked about, naming the container.
+    let t4 = rescue("rescue-p5-luks-unread", None);
+    crate::bytes::fail_read(&t4.p("/dev/vdd1"), 0);
+    let s = stale(&zfs_stale_plan(&vl, &t4, &[]).0);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0].str_field("container"), Some("crypto_LUKS"));
+    assert!(
+        s[0].str_field("unread")
+            .unwrap()
+            .starts_with("vdd1 can't be read"),
+        "{s:?}"
+    );
+    assert!(
+        s[0].text.contains(&format!(
+            "whether the LUKS container vdb1 (UUID {LUKS_U}) is still there"
+        )) && s[0].text.contains("--accept-empty dm-9"),
+        "{}",
+        s[0].text
+    );
+    assert!(stale(&zfs_stale_plan(&vl, &t4, &["--accept-empty", "dm-9"]).0).is_empty());
     // ... and the in-place problems are the blank one's plus this one.
     let others = |p: &[Problem]| -> Vec<String> {
         p.iter()

@@ -13,7 +13,9 @@
 //!   - a filesystem: a WARNING note, `not_restored` (`unbacked_note`, from
 //!     format); one mounted nowhere that a target this run wipes holds
 //!     right now as the dump found it (the source's own disk: its only
-//!     copy), a plan problem, `only_copy`, unless `--accept-empty` names it
+//!     copy), or may hold (it can't be read, or it can't be told whether
+//!     that one is there or one an earlier restore made), a plan problem,
+//!     `only_copy`, unless `--accept-empty` names it
 //!     (`only_copy_problems`, audit r2stacks-3);
 //!   - an exported ZFS pool under an imported pool's name but with another
 //!     GUID (nothing restores it, commands.rs's WARNING note): where a
@@ -34,11 +36,14 @@
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built};
-use super::layout::Layout;
+use super::layout::{Disk, Layout};
 use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
 use crate::json::Value;
+use crate::other::Family;
+use crate::parttable::Table;
+use crate::probe::Content;
 use crate::sys::Sys;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -104,43 +109,74 @@ pub(crate) const FILLED: [&str; 11] = [
 /// a new creation time).  An ext by its creation time (`mkfs_time`, when
 /// both have one); else, an ext, XFS or btrfs whose space used is at least
 /// what the dump saw (an earlier restore's, which nothing was restored
-/// into, uses less, unless the source's was as empty).  Another type, or
-/// figures missing, can't be told: false, and the note alone says it.
-fn as_dumped(ty: &str, c: &Value, here: &Value) -> bool {
+/// into, uses less, unless the source's was as empty).  None: another
+/// type, or figures missing, so it can't be told.
+fn as_dumped(ty: &str, c: &Value, here: &Value) -> Option<bool> {
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).filter(|&x| x != 0);
     if ty.starts_with("ext") {
         if let (Some(a), Some(b)) = (n(c, "mkfs_time"), n(here, "mkfs_time")) {
-            return a == b;
+            return Some(a == b);
         }
     }
-    match (
-        super::target::used_bytes(ty, c),
-        super::target::used_bytes(ty, here),
-    ) {
-        (Some(was), Some(is)) => is >= was,
-        _ => false,
-    }
+    let was = super::target::used_bytes(ty, c)?;
+    Some(super::target::used_bytes(ty, here)? >= was)
 }
 
-/// The device of target T (the disk itself or one of its partitions) that
-/// holds filesystem C right now as the dump found it (`as_dumped`): same
-/// type, same UUID.  None where nothing does, or nothing can be read.
-fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
-    let ty = s(c, "type")?;
-    let uuid = s(c, "uuid")?.to_ascii_lowercase();
-    std::iter::once(&t.b)
-        .chain(t.parts.iter())
-        .find(|b| {
-            sys.open_dev(&b.dev_path()).is_some_and(|f| {
-                crate::probe::probe_all(&f).iter().any(|x| {
-                    x.kind == ty
-                        && x.uuid.as_deref().map(str::to_ascii_lowercase).as_deref()
-                            == Some(uuid.as_str())
-                        && as_dumped(&ty, c, &x.to_json())
-                })
-            })
-        })
-        .map(BlockDev::dev_path)
+/// Where target T holds what IS knows by its probe: each device (the disk
+/// itself or one of its partitions) with IS's answer.  Beside them, why it
+/// can't be said that T hasn't what was on SRC, source disk D or a
+/// partition of it: a device where it would be can't be read, and nothing
+/// was recognised there.  That is the partition that begins where SRC did.
+/// T has none there: any, or the disk itself (whatever is recognised on it),
+/// whose table may name one this system doesn't show: a GPT read from its
+/// backup, which Linux doesn't use, a logical partition whose link can't be
+/// read.  A table that does name it says so with no read error too.  Not
+/// where T is known to be another disk than D (the user's decision,
+/// 2026-12-22).  Off Linux (FAM), where a partition of the scan has no such
+/// node in /dev as a rule, by the scan's own reading.
+fn look_for<T>(
+    fam: Option<Family>,
+    sys: &Sys,
+    (d, src): (&Disk, &str),
+    t: &TargetDisk,
+    is: impl Fn(&Content) -> Option<T>,
+) -> (Vec<(String, T)>, Option<String>) {
+    let begins = d.parts.iter().find(|p| p.name == src);
+    let begins = begins.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
+    let there = |b: &BlockDev| begins.is_some() && b.start_sectors == begins;
+    let own = t.parts.iter().find(|p| there(p));
+    let (mut held, mut unread) = (Vec::new(), None);
+    for b in std::iter::once(&t.b).chain(&t.parts) {
+        let (found, why) = super::target::read_dev(sys, b, |f| crate::probe::probe_all(f));
+        let found = found.unwrap_or_default();
+        held.extend(found.iter().filter_map(&is).map(|x| (b.name.clone(), x)));
+        if b.name == t.b.name {
+            // (The scan's: it read the table too.)
+            let of_disk = |w: &&String| w.starts_with(&format!("{} ", b.name));
+            let table = t.unread.as_ref().filter(of_disk).cloned();
+            let why = table.or(why.filter(|_| t.table.is_none()));
+            let asked = own.is_none() && (begins.is_some() || found.is_empty());
+            unread = why.filter(|_| asked);
+        } else if found.is_empty() && begins.is_some() && (own.is_none() || there(b)) {
+            unread = unread.or(why);
+        }
+    }
+    let unit = t.b.logical_block_size.max(512) / 512;
+    let listed = |x: &Table| {
+        let mut starts = x.extents().into_iter().map(|e| e.1.saturating_mul(unit));
+        starts.any(|s| Some(s) == begins)
+    };
+    if own.is_none() && t.table.as_ref().is_some_and(listed) {
+        let why = "table lists a partition there that this system doesn't show";
+        unread = unread.or(Some(format!("{}'s {why}", t.b.name)));
+    }
+    if fam.is_some() {
+        let own = own.or(Some(&t.b).filter(|_| src == d.name));
+        let seen = own.map(|p| format!("{}: ", p.name));
+        let seen = seen.is_some_and(|n| t.signatures.iter().any(|x| x.starts_with(&n)));
+        unread = t.unread.clone().filter(|_| !seen);
+    }
+    (held, unread.filter(|_| !super::target::other_disk(d, &t.b)))
 }
 
 /// A plan problem, `only_copy`, for each filesystem format makes anew that
@@ -154,7 +190,11 @@ fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
 /// dead: the note says what comes back empty), nor where this session's
 /// partition stage wrote the target, nor on a run that wipes and formats
 /// nothing (a resume of later stages).  `--accept-empty DEV` makes it
-/// anew empty all the same; the note still says so.
+/// anew empty all the same; the note still says so.  Refused as well where
+/// that can't be told: the place it was in can't be read (`unread`, why;
+/// `look_for`), or one of its type and UUID is there and it doesn't show
+/// whether an earlier restore made it (`undated`: `as_dumped`'s None; the
+/// user's decisions, 2026-12-22).
 pub(crate) fn only_copy_problems(
     layout: &Layout,
     opts: &Options,
@@ -189,8 +229,23 @@ pub(crate) fn only_copy_problems(
         if super::target::load_wrote(layout, d, t, sys) {
             continue;
         }
-        let Some(at) = holding(sys, t, c) else { continue };
         let ty = s(c, "type").unwrap_or_default();
+        let uuid = s(c, "uuid").map(|u| u.to_ascii_lowercase());
+        // (Linux alone: only its dumps say what was mounted, `unbacked`.)
+        let (held, unread) = look_for(None, sys, (d, src), t, |x| {
+            let same = x.kind == ty && uuid.is_some();
+            let same = same && x.uuid.as_deref().map(str::to_ascii_lowercase) == uuid;
+            same.then(|| as_dumped(&ty, c, &x.to_json()))
+        });
+        let at = |how: Option<bool>| {
+            let (n, _) = held.iter().find(|(_, x)| *x == how)?;
+            Some(format!("/dev/{n}"))
+        };
+        let undated = at(Some(true)).is_none().then(|| at(None)).flatten();
+        let unread = unread.filter(|_| held.is_empty());
+        if at(Some(true)).is_none() && undated.is_none() && unread.is_none() {
+            continue;
+        }
         let label = s(c, "label")
             .map(|l| format!(" \"{l}\""))
             .unwrap_or_default();
@@ -210,19 +265,33 @@ pub(crate) fn only_copy_problems(
             }
             None => (String::new(), String::new()),
         };
-        out.push(
-            Problem::new(
-                ProblemCode::OnlyCopy,
-                format!(
-                    "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {}, or give --accept-empty {src} to restore with it made anew empty",
-                    t.path()
-                ),
+        let path = t.path();
+        let text = if let Some(at) = at(Some(true)) {
+            format!(
+                "{src}: its {ty}{label} is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {path}, or give --accept-empty {src} to restore with it made anew empty"
             )
+        } else if let Some(at) = &undated {
+            format!(
+                "{src}: its {ty}{label} is on {at} right now, and it can't be told whether that is the one the dump found or one that an earlier restore made anew, empty; it was mounted nowhere when the dump was made{line}, so no backup of files has what was on it: this may be its only copy, and the restore would erase it and make it anew, EMPTY; mount it to see what it holds, and back up again (or copy that off) before restoring onto {path}, or give --accept-empty {src} to restore with it made anew empty"
+            )
+        } else {
+            format!(
+                "{src}: {}, so it isn't known whether its {ty}{label} is still on {path}; it was mounted nowhere when the dump was made{line}, so no backup of files has what was on it: this may be its only copy, and the restore would erase it and make it anew, EMPTY; copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore with it made anew empty",
+                unread.as_deref().unwrap_or_default()
+            )
+        };
+        let mut p = Problem::new(ProblemCode::OnlyCopy, text)
             .with("dev", src.as_str())
             .with("target", t.b.name.as_str())
             .with("type", ty.as_str())
-            .with("mount", mount.as_str()),
-        );
+            .with("mount", mount.as_str());
+        if undated.is_some() {
+            p = p.with("undated", true);
+        }
+        if let Some(why) = unread {
+            p = p.with("unread", why);
+        }
+        out.push(p);
     }
     out
 }
@@ -253,8 +322,11 @@ pub struct StalePool {
 /// note alone, as before), nor where this session's partition stage wrote
 /// the target, nor on a run whose partition stage doesn't run (nothing
 /// else touches the device: nothing is made on it).  `--accept-empty DEV`
-/// lets it be erased; the note still says so.
+/// lets it be erased; the note still says so.  Refused as well where the
+/// place it was in can't be read (`unread`, why; `look_for`).  FAM: the
+/// system load runs on (None: Linux).
 pub(crate) fn stale_pool_problems(
+    fam: Option<Family>,
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
@@ -278,7 +350,7 @@ pub(crate) fn stale_pool_problems(
             .find(|d| d.name == z.dev || d.parts.iter().any(|p| p.name == z.dev))
         else {
             // On LUKS, md or LVM: what is under it (review-today P-5).
-            out.extend(stacked_stale_problem(layout, sys, system, mapping, z));
+            out.extend(stacked_stale_problem(fam, layout, sys, system, mapping, z));
             continue;
         };
         let Some(t) = mapping.target_of(&d.name).and_then(|n| system.disk(n)) else {
@@ -287,20 +359,31 @@ pub(crate) fn stale_pool_problems(
         if super::target::load_wrote(layout, d, t, sys) {
             continue;
         }
-        let Some(at) = std::iter::once(&t.b)
-            .chain(t.parts.iter())
-            .find(|b| {
-                sys.open_dev(&b.dev_path()).is_some_and(|f| {
-                    crate::probe::probe_all(&f).iter().any(|x| {
-                        x.kind == "zfs_member" && x.uuid.as_deref() == Some(z.guid.as_str())
-                    })
-                })
-            })
-            .map(BlockDev::dev_path)
-        else {
+        let (held, unread) = look_for(fam, sys, (d, &z.dev), t, |x| {
+            (x.kind == "zfs_member" && x.uuid.as_deref() == Some(z.guid.as_str())).then_some(())
+        });
+        let at = held.first().map(|(n, ())| format!("/dev/{n}"));
+        let at = at.or_else(|| scanned_pool(t, &z.guid));
+        let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
+        let Some(at) = at else {
+            let Some(why) = unread else { continue };
+            out.push(
+                Problem::new(
+                    ProblemCode::ZfsStalePool,
+                    format!(
+                        "{dev}: {why}, so it isn't known whether the exported ZFS pool {pool} (GUID {guid}) is still there; it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}); copy off what can still be read of that disk, or restore onto another one, or give --accept-empty {dev} to restore with it erased",
+                        t.path()
+                    ),
+                )
+                .with("dev", dev.as_str())
+                .with("target", t.b.name.as_str())
+                .with("pool", pool.as_str())
+                .with("guid", guid.as_str())
+                .with("live_guid", live.as_str())
+                .with("unread", why),
+            );
             continue;
         };
-        let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
         out.push(
             Problem::new(
                 ProblemCode::ZfsStalePool,
@@ -317,6 +400,18 @@ pub(crate) fn stale_pool_problems(
         );
     }
     out
+}
+
+/// The device of T on which the scan found the label of the pool with GUID:
+/// on illumos and NetBSD a partition's name isn't one in /dev, and only the
+/// scan has read it.
+fn scanned_pool(t: &TargetDisk, guid: &str) -> Option<String> {
+    let label = format!("zfs_member UUID={guid}");
+    t.signatures.iter().find_map(|x| {
+        let (name, rest) = x.split_once(": ")?;
+        let rest = rest.strip_prefix(&label)?;
+        (rest.is_empty() || rest.starts_with(' ')).then(|| name.to_string())
+    })
 }
 
 /// Whether DEV is one of LAYOUT's disks or partitions.
@@ -469,14 +564,17 @@ fn same_creation(c: &Value, here: &Value) -> bool {
 /// stands for the pool: an earlier restore's disk, which carries the
 /// source's LUKS UUID too, is refused as well, and `--accept-empty DEV`
 /// goes on.  Plain dm-crypt (no header to know it by)
-/// isn't something load restores.
+/// isn't something load restores.  Refused as well where the container
+/// isn't found and its place can't be read (`unread`, `look_for`).
 fn stacked_stale_problem(
+    fam: Option<Family>,
     layout: &Layout,
     sys: &Sys,
     system: &System,
     mapping: &Mapping,
     z: &StalePool,
 ) -> Option<Problem> {
+    let mut unread = None;
     let found = erased_under(layout, &z.dev, 0)
         .into_iter()
         .find_map(|leaf| {
@@ -490,26 +588,48 @@ fn stacked_stale_problem(
             if super::target::load_wrote(layout, d, t, sys) {
                 return None;
             }
-            let at = std::iter::once(&t.b).chain(t.parts.iter()).find(|b| {
-                sys.open_dev(&b.dev_path()).is_some_and(|f| {
-                    crate::probe::probe_all(&f).iter().any(|x| {
-                        x.kind == ty
-                            && x.uuid
-                                .as_deref()
-                                .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
-                            && same_creation(c, &x.to_json())
-                    })
-                })
-            })?;
-            Some((leaf, t, at.name.clone(), at.dev_path(), ty, uuid))
-        })?;
-    let (leaf, t, at_name, at, ty, uuid) = found;
-    let what = match ty.as_str() {
+            let (held, why) = look_for(fam, sys, (d, &leaf), t, |x| {
+                let same = x
+                    .uuid
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
+                (x.kind == ty && same).then(|| same_creation(c, &x.to_json()))
+            });
+            let Some((at, _)) = held.iter().find(|(_, same)| *same) else {
+                if let Some(why) = why.filter(|_| held.is_empty()) {
+                    unread.get_or_insert((leaf, t, why, ty, uuid));
+                }
+                return None;
+            };
+            Some((leaf, t, at.clone(), format!("/dev/{at}"), ty, uuid))
+        });
+    let what = |ty: &str| match ty {
         "crypto_LUKS" => "LUKS container",
         "linux_raid_member" => "md array member",
         _ => "container",
     };
     let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
+    let Some((leaf, t, at_name, at, ty, uuid)) = found else {
+        let (leaf, t, why, ty, uuid) = unread?;
+        let what = what(&ty);
+        return Some(
+            Problem::new(
+                ProblemCode::ZfsStalePool,
+                format!(
+                    "{dev}: {why}, so it isn't known whether the {what} {leaf} (UUID {uuid}) is still there, with the exported ZFS pool {pool} (GUID {guid}) in it; it is not the imported {pool} (GUID {live}) that the backup has: it wasn't imported when the dump was made, so no backup has it, and the restore would erase it (the partition stage wipes {}, and with it that {what}); copy off what can still be read of that disk, or restore onto another one, or give --accept-empty {dev} to restore with it erased",
+                    t.path()
+                ),
+            )
+            .with("dev", dev.as_str())
+            .with("target", t.b.name.as_str())
+            .with("pool", pool.as_str())
+            .with("guid", guid.as_str())
+            .with("live_guid", live.as_str())
+            .with("container", ty.as_str())
+            .with("unread", why),
+        );
+    };
+    let what = what(&ty);
     Some(
         Problem::new(
             ProblemCode::ZfsStalePool,

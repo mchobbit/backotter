@@ -1454,6 +1454,19 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             "dm-7 (in a container) holds an old ZFS pool.  It is not the pool that the backup has: it wasn't imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost.",
         ], r.stdout + r.stderr)
 
+    def test_what_may_be_there_in_plain_words(self):
+        """only_copy's and zfs_stale_pool's unread, only_copy's undated
+        (2026-12-22): why it isn't known, never that it is there."""
+        why = "vdd can't be read at byte 0 (Input/output error (os error 5))"
+        self.plan(dict(self.ONLY_COPY, unread=why), dict(self.ONLY_COPY, dev="sdb3", type="vfat", mount="", undated=True), dict(self.STALE, unread=why))
+        r = self.run_bash(["sdb2", "sdb3", "vdc1"])
+        self.assertIn("--accept-empty sdb2 --accept-empty sdb3 --accept-empty vdc1\n", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.words(r), [
+            f"It isn't known whether sdb2 is still on /dev/sdb: {why}.  It was mounted nowhere when the backup was made, so the backup has nothing of it, and this may be the only copy.  The restore erases that disk: what was on it is lost.",
+            "sdb3 (vfat) is on /dev/sdb now.  It can't be told whether that is the old one, with its files, or one that an earlier restore made, empty.  It was mounted nowhere when the backup was made, so the backup has none of its files, and this may be their only copy.  The restore erases it and makes it anew, EMPTY: its files are lost.",
+            f"It isn't known whether the old ZFS pool rpool of vdc1 is still on /dev/vdd: {why}.  It was not imported when the backup was made, so the backup has nothing of it, and this may be the only copy.  The restore erases that disk: what was on it is lost.",
+        ], r.stdout + r.stderr)
+
     def test_no_refusal_or_root_gives_plainer_words(self):
         self.plan(self.ROOT)
         r = self.run_bash(["sda3", "sdz9"])

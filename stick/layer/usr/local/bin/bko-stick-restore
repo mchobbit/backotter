@@ -55,7 +55,9 @@
 #                         wasn't active (lv_unread); an old exported ZFS pool
 #                         with the backup's pool's name but another GUID, on
 #                         a disk this restore erases, or in a LUKS container
-#                         or md array there (zfs_stale_pool).  Its
+#                         or md array there (zfs_stale_pool); the first and
+#                         the last also where the disk can't be read, or it
+#                         can't be told whether it is still there.  Its
 #                         files are not in the backup and are lost.  The
 #                         confirm screen says so in plain words, and asks y
 #                         before ERASE (Enter: no).
@@ -588,7 +590,8 @@ for p in d.get("problems") or []:
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
-# on LUKS or md; lv_unread's lv), asked
+# on LUKS or md; unread and undated of the first and the last, where it isn't
+# known whether what DEV held is still there; lv_unread's lv), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
@@ -617,7 +620,14 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if dev not in want or dev in said:
         continue
     ty, mount = c(p.get("type"), 32), c(p.get("mount"))
-    if code == "only_copy":
+    if p.get("unread"):
+        held, how = "", "mounted nowhere"
+        if code == "zfs_stale_pool":
+            held, how = "the old ZFS pool%s of " % (" " + c(p.get("pool")) if c(p.get("pool")) else ""), "not imported"
+        said[dev] = "It isn'"'"'t known whether %s%s is still on %s: %s.  It was %s when the backup was made, so the backup has nothing of it, and this may be the only copy.  The restore erases that disk: what was on it is lost." % (held, dev, "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases", c(p.get("unread"), 200), how)
+    elif code == "only_copy" and p.get("undated") is True:
+        said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made, empty.  It was mounted nowhere when the backup was made, so the backup has none of its files, and this may be their only copy.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases")
+    elif code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
         said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)

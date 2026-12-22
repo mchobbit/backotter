@@ -413,3 +413,311 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let t = rescue_of(&m, "rescue-only-copy-mounted", &img);
     assert!(only_copy(&vm, &t, &[]).is_empty());
 }
+
+/// Where the only copy would be can't be read: not known isn't "not there",
+/// so the plan refuses (`only_copy` with `unread`), saying which device and
+/// why, with the same way on.  Not for a bad sector elsewhere (the
+/// filesystem is still recognised, or its place is all read, and blank), a
+/// disk whose serial says it is another one, nor a run that wipes nothing.
+#[test]
+fn the_only_copy_on_a_disk_that_cant_be_read_is_asked_about() {
+    let src = machine("unbacked-unread", "", "");
+    let img = mbr_disk(&data_ext4(1_765_000_000, 100));
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    let bad = |t: &Tree, dev: &str, at: u64| crate::bytes::fail_read(&t.p(dev), at);
+
+    // The partition's superblock is in a sector that can't be read.
+    let t = rescue_of(&src, "rescue-unread-part", &img);
+    bad(&t, "/dev/vdc1", 1024);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let unread = p[0].str_field("unread").unwrap();
+    assert!(
+        unread.starts_with("vdc1 can't be read at byte 0 ("),
+        "{unread}"
+    );
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("target"), f("type"), f("undated")),
+        (
+            Some("sdk1".into()),
+            Some("vdc".into()),
+            Some("ext4".into()),
+            None
+        )
+    );
+    for w in [
+        "sdk1: vdc1 can't be read at byte 0 (",
+        "so it isn't known whether its ext4 \"data\" is still on /dev/vdc;",
+        "mounted nowhere when the dump was made",
+        "this may be its only copy",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    assert!(only_copy(&v, &t, &["--only", "mount"]).is_empty());
+    assert_eq!(only_copy(&v, &t, &["--only", "format"]).len(), 1);
+
+    // Both disks have a serial: another one is another disk, whatever is
+    // on it; the same one may be the source's.
+    let mut named = v.clone();
+    let disks = named
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut);
+    for d in disks.unwrap() {
+        if d.get_str("name") == Some("sdk") {
+            d.put("serial", "OLD-1");
+        }
+    }
+    t.file("/sys/block/vdc/serial", "NEW-1\n");
+    assert!(only_copy(&named, &t, &[]).is_empty());
+    t.file("/sys/block/vdc/serial", "OLD-1\n");
+    assert_eq!(only_copy(&named, &t, &[]).len(), 1);
+
+    // The whole disk can't be read, so nothing says what partitions it has.
+    for gone in [false, true] {
+        let t = rescue_of(
+            &src,
+            &format!("rescue-unread-disk-{gone}"),
+            &vec![0u8; 72 * MIB],
+        );
+        if gone {
+            std::fs::remove_file(t.p("/dev/vdc")).unwrap();
+        } else {
+            bad(&t, "/dev/vdc", 0);
+        }
+        let p = only_copy(&v, &t, &[]);
+        assert_eq!(p.len(), 1, "{gone}: {p:?}");
+        let why = if gone {
+            "vdc can't be opened ("
+        } else {
+            "vdc can't be read at byte 0 ("
+        };
+        assert!(
+            p[0].str_field("unread").unwrap().starts_with(why),
+            "{:?}",
+            p[0]
+        );
+    }
+
+    // It is recognised all the same: as before, with no `unread`.
+    let t = rescue_of(&src, "rescue-unread-elsewhere", &img);
+    bad(&t, "/dev/vdc1", 65_536);
+    bad(&t, "/dev/vdc", 0);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].text
+            .contains("is on /dev/vdc1 right now, as the dump found it"),
+        "{}",
+        p[0].text
+    );
+    assert_eq!(p[0].str_field("unread"), None);
+    // Its place is all read, and blank; the bad sector is the disk's, or
+    // another partition's.
+    let blank = mbr_disk(&vec![0u8; 4096]);
+    let t = rescue_of(&src, "rescue-unread-blank", &blank);
+    t.partition("vdc", "vdc2", "253:34", 2, START + SECTORS, 2048, &blank);
+    bad(&t, "/dev/vdc", 65_536);
+    bad(&t, "/dev/vdc2", 0);
+    assert!(only_copy(&v, &t, &[]).is_empty());
+}
+
+/// The disk's table can't all be read, so this system may not show the
+/// partition the only copy is on: a GPT whose start is bad (its backup is
+/// still read, but Linux makes no partitions from it), a logical partition
+/// whose link is.  Asked about, by what the scan of the table met, or by the
+/// table alone where it names the partition.  One that is read, and names no
+/// such partition, says it isn't there.
+#[test]
+fn the_only_copy_behind_a_table_that_cant_be_read_is_asked_about() {
+    use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+    let fs = data_ext4(1_765_000_000, 100);
+    let unread = |v: &Value, t: &Tree| -> Vec<String> {
+        let p = only_copy(v, t, &[]);
+        p.iter()
+            .map(|x| x.str_field("unread").unwrap_or("not unread").to_string())
+            .collect()
+    };
+
+    let mut gpt = vec![0u8; 72 * MIB];
+    write_gpt(
+        &mut gpt,
+        512,
+        &GptSpec {
+            disk_guid: "11111111-2222-3333-4444-555555555555",
+            parts: vec![(
+                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                "aaaaaaaa-0000-0000-0000-000000000001",
+                START,
+                START + SECTORS - 1,
+                0,
+                "data",
+            )],
+        },
+    );
+    super::put(&mut gpt, START as usize, &fs);
+    let src = machine("unbacked-unread-gpt", "", "");
+    src.disk("sdk", "8:160", &gpt, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &gpt);
+    let v = run(&src, true, FakeRunner::default());
+    // vdc with no partitions: its first block (MBR and header), then the
+    // second (the entries).
+    const LISTED: &str = "vdc's table lists a partition there that this system doesn't show";
+    let blank = vec![0u8; 72 * MIB];
+    for at in [0, 4096] {
+        let t = rescue_of(&src, &format!("rescue-unread-gpt-{at}"), &blank);
+        t.file("/dev/vdc", &gpt);
+        assert_eq!(unread(&v, &t), [LISTED], "{at}: all read");
+        crate::bytes::fail_read(&t.p("/dev/vdc"), at);
+        let u = unread(&v, &t);
+        assert_eq!(u.len(), 1, "{at}: {u:?}");
+        assert!(
+            u[0].starts_with(&format!("vdc can't be read at byte {at} (")),
+            "{u:?}"
+        );
+    }
+
+    // Another table, with one partition, elsewhere: nothing is there, unless
+    // that one can't be read.
+    let mut other = vec![0u8; 72 * MIB];
+    mbr_entry(&mut other[..512], 0, 0, 0x83, 4096, 131_072);
+    let t = rescue_of(&src, "rescue-unread-elsewhere", &blank);
+    t.file("/dev/vdc", &other)
+        .partition("vdc", "vdc1", "253:33", 1, 4096, SECTORS, &other);
+    assert!(unread(&v, &t).is_empty(), "elsewhere");
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    let u = unread(&v, &t);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(u[0].starts_with("vdc1 can't be read at byte 0 ("), "{u:?}");
+
+    // A logical partition: sdk5, in the extended sdk1; vdc's kernel shows
+    // vdc1 alone.
+    const LINK: usize = 2048;
+    let mut mbr = vec![0u8; 72 * MIB];
+    mbr_entry(&mut mbr[..512], 0, 0, 0x05, LINK as u32, 140_000);
+    mbr_entry(
+        &mut mbr[LINK * 512..][..512],
+        0,
+        0,
+        0x83,
+        2048,
+        SECTORS as u32,
+    );
+    super::put(&mut mbr, LINK + 2048, &fs);
+    // (An old btrfs of the whole disk, still recognised, is no answer.)
+    let old = crate::probe::btrfs::sample::image("old", 0x1);
+    super::put(&mut mbr, 128, &old[0x10000..0x11000]);
+    let src = machine("unbacked-unread-ebr", "", "");
+    src.disk("sdk", "8:160", &mbr, 512)
+        .partition("sdk", "sdk1", "8:161", 1, LINK as u64, 2, &mbr)
+        .partition("sdk", "sdk5", "8:165", 5, LINK as u64 + 2048, SECTORS, &mbr);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-unread-ebr", &blank);
+    t.file("/dev/vdc", &mbr)
+        .partition("vdc", "vdc1", "253:33", 1, LINK as u64, 2, &mbr);
+    assert_eq!(unread(&v, &t), [LISTED], "all read");
+    crate::bytes::fail_read(&t.p("/dev/vdc"), LINK as u64 * 512);
+    let u = unread(&v, &t);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(
+        u[0].starts_with("vdc can't be read at byte 1048576 ("),
+        "{u:?}"
+    );
+
+    // Sectors of 4096 bytes: the table counts in those, the kernel in 512.
+    let mut big = vec![0u8; 72 * MIB];
+    write_gpt(
+        &mut big,
+        4096,
+        &GptSpec {
+            disk_guid: "11111111-2222-3333-4444-555555555555",
+            parts: vec![(
+                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                "aaaaaaaa-0000-0000-0000-000000000001",
+                START / 8,
+                (START + SECTORS) / 8 - 1,
+                0,
+                "data",
+            )],
+        },
+    );
+    super::put(&mut big, START as usize, &fs);
+    let src = machine("unbacked-unread-4k", "", "");
+    src.disk("sdk", "8:160", &big, 4096)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &big);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-unread-4k", &blank);
+    t.disk("vdc", "253:32", &big, 4096);
+    assert_eq!(unread(&v, &t), [LISTED]);
+    // Shown, and blank: it isn't there, whatever else can't be read.
+    t.partition("vdc", "vdc1", "253:33", 1, START, SECTORS, &blank)
+        .partition("vdc", "vdc2", "253:34", 2, START + SECTORS, 2048, &blank);
+    crate::bytes::fail_read(&t.p("/dev/vdc2"), 0);
+    assert!(unread(&v, &t).is_empty(), "shown");
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    assert_eq!(unread(&v, &t).len(), 1);
+
+    // On the whole disk, with no table.
+    let src = machine("unbacked-unread-whole", "", "");
+    let mut whole = fs.clone();
+    whole.resize(72 * MIB, 0);
+    src.disk("sdk", "8:160", &whole, 512);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-unread-whole", &blank);
+    assert!(unread(&v, &t).is_empty(), "blank");
+    crate::bytes::fail_read(&t.p("/dev/vdc"), 0);
+    let u = unread(&v, &t);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(u[0].starts_with("vdc can't be read at byte 0 ("), "{u:?}");
+}
+
+/// A filesystem of the only copy's type and UUID, whose figures don't say
+/// whether an earlier restore made it (a FAT has no creation time, and its
+/// space used isn't read): asked about too (`undated`), as one that may be
+/// the only copy.  Not where another UUID is there, or nothing.
+#[test]
+fn an_only_copy_that_cant_be_told_from_a_restores_own_is_asked_about() {
+    let fat = |id: u32| {
+        mbr_disk(&crate::probe::fat::sample::fat32(
+            SECTORS as u32,
+            id,
+            "DATA",
+        ))
+    };
+    let src = machine("unbacked-undated", "", "");
+    let img = fat(0x1234_5678);
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-undated", &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("type"), Some("vfat"));
+    assert_eq!(p[0].str_field("unread"), None);
+    assert!(
+        p[0].fields
+            .iter()
+            .any(|(k, x)| *k == "undated" && *x == Value::from(true)),
+        "{p:?}"
+    );
+    for w in [
+        "sdk1: its vfat \"DATA\" is on /dev/vdc1 right now, and it can't be told whether",
+        "an earlier restore made anew",
+        "this may be its only copy",
+        "--accept-empty sdk1",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    for (name, img) in [
+        ("rescue-undated-other", fat(0x8765_4321)),
+        ("rescue-undated-blank", vec![0u8; 72 * MIB]),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy(&v, &t, &[]).is_empty(), "{name}");
+    }
+}

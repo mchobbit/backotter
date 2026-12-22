@@ -3236,6 +3236,49 @@ fn an_old_pool_in_a_luks_container_is_erased_only_on_a_yes() {
     assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty dm-3")), "{plans:?}");
 }
 
+/// Where it isn't known whether the only copy, or an old pool, is still on
+/// a disk the restore wipes (`only_copy`'s and `zfs_stale_pool`'s `unread`,
+/// `only_copy`'s `undated`; the user's decision, 2026-12-22): asked about
+/// too, saying why it isn't known and never that it is there, the focus on
+/// No; a yes passes `--accept-empty DEV`.
+#[test]
+fn what_may_be_on_a_disk_that_cant_be_read_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-may-be-there", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // No: the same problem again; then yes to each of the three.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2 can't be read at byte 0") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("copy off what can still be read of that disk, or restore onto another disk."), "{help}");
+    let title = "Erase what can't be read?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 3, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(
+        q.contains("It isn't known whether sdb2 (ext4, listed in fstab for /srv/archive) is still on the WDC WD20EFRX-68EUZN0 (sdb): sdb2 can't be read at byte 0 (Input/output error (os error 5))."),
+        "{q}"
+    );
+    assert!(q.contains("this may be the only copy") && q.contains("Erase that disk, and restore sdb2 empty?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    let q = ui.flat("Erase its only copy?", 0);
+    assert!(q.contains("sdb3 (vfat) is on the WDC WD20EFRX-68EUZN0 (sdb) right now.  It can't be told whether that is the old one"), "{q}");
+    assert!(q.contains("Enter: No | Esc: no") && !q.contains("that is its only copy"), "{q}");
+    let q = ui.flat(title, 2);
+    assert!(q.contains("It isn't known whether the old ZFS pool rpool (GUID 9999999999999999999) of dm-3 is still on the WDC WD20EFRX-68EUZN0 (sdb): "), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sdb3", "dm-3"]);
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+}
+
 /// A LUKS2 volume whose header metadata the backup couldn't read
 /// (`luks_unread`, the user's decision, 2026-12-22): the problem's fix asks
 /// about that device alone, saying what isn't kept, the focus on No; a yes

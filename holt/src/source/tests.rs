@@ -239,8 +239,17 @@ impl Fake {
                 Out::text("")
             }
             "blockdev" if w("--getro") => Out::text("1\n"),
-            // No VG LVM passes over.
-            "pvs" if w("--foreign") => Out::text(r#"{"report":[{"pv":[]}]}"#),
+            // Each PV the filter takes, in no VG LVM passes over.
+            "pvs" if w("--foreign") => {
+                let cfg = argv.join(" ").replace('\\', "");
+                let rows: Vec<String> = cfg
+                    .split("\"a|^")
+                    .skip(1)
+                    .filter_map(|x| x.split("$|").next())
+                    .map(|p| format!(r#"{{"pv_name":"{p}","pv_uuid":"","vg_name":""}}"#))
+                    .collect();
+                Out::text(&format!(r#"{{"report":[{{"pv":[{}]}}]}}"#, rows.join(",")))
+            }
             "blockdev" if w("--getsz") => Out::text("2048\n"),
             "losetup" if w("--find") => {
                 let mut n = self.loops.borrow_mut();
@@ -2412,52 +2421,125 @@ fn an_lvm_report_that_cant_be_read_stops_the_run() {
     );
 }
 
+/// `pv_beside_root` with ROW, `pvs --foreign --shared`'s for vda2's VG
+/// (`data`, UUID CC, two LVs) changed by it, and FSTAB lines more; LVS: that
+/// `lvs`'s (name, attributes).
+fn passed_over(row: &[(&str, &str)], fstab: &str, lvs: &[(&str, &str)]) -> Fake {
+    let mut r = vec![
+        ("pv_name", "/dev/vda2"),
+        ("pv_uuid", "PV2"),
+        ("vg_name", "data"),
+        ("vg_uuid", "CC"),
+        ("vg_attr", "wz--n-"),
+        ("vg_systemid", ""),
+        ("vg_lock_type", ""),
+        ("lv_count", "2"),
+    ];
+    for (k, v) in row {
+        r.iter_mut().find(|x| x.0 == *k).unwrap().1 = v;
+    }
+    let cells: Vec<String> = r.iter().map(|(k, v)| format!("{k:?}:{v:?}")).collect();
+    let lvs: Vec<String> = lvs
+        .iter()
+        .map(|(n, a)| format!(r#"{{"vg_uuid":"CC","lv_name":"{n}","lv_attr":"{a}"}}"#))
+        .collect();
+    pv_beside_root(&no_rows("vg"), &no_rows("lv"))
+        .words(
+            &["pvs", "--foreign", "--shared"],
+            Out::text(&format!(
+                r#"{{"report":[{{"pv":[{{{}}}]}}]}}"#,
+                cells.join(",")
+            )),
+        )
+        .words(
+            &["lvs", "--foreign", "--shared"],
+            Out::text(&format!(r#"{{"report":[{{"lv":[{}]}}]}}"#, lvs.join(","))),
+        )
+        .content(
+            "/dev/vda1",
+            &[(
+                "etc/fstab",
+                &format!("UUID=R1 / ext4 defaults 0 1\n{fstab}"),
+            )],
+        )
+}
+
+/// Refused as uncovered, saying each of WORDS; the text.
+fn uncovered(f: &Fake, words: &[&str]) -> String {
+    let (c, v) = open(f, &opts(&["vda"], &[]));
+    assert_eq!(c, 1, "{words:?}: opened");
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "uncovered", "{text}");
+    // With a dev, the stick says it in words of its own (bko-stick-lib,
+    // source_refusal), which cuts the text at the flag.
+    assert!(v.get_arr("refused").unwrap()[0].get_str("dev").is_none());
+    let shown = text.split(" (--allow-uncovered").next().unwrap();
+    for w in words {
+        assert!(shown.contains(w), "{w}: {text}");
+    }
+    assert!(!f.called("vgchange") && !f.called("lvchange"));
+    all_closed(f, &["/dev/vda"]);
+    text
+}
+
+/// Opened, with vda2 and why in `unmounted`.
+fn listed(f: &Fake, allow: bool, why: &str) {
+    let mut o = opts(&["vda"], &[]);
+    o.allow_uncovered = allow;
+    let (c, v) = open(f, &o);
+    ok_or_show(c, &v, f);
+    let u = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .find(|u| u.get_str("name") == Some("/dev/vda2"))
+        .unwrap_or_else(|| panic!("{}", v.pretty()));
+    assert_eq!(
+        (u.get_str("kind"), u.get_str("fstype")),
+        (Some("filesystem"), Some("LVM2_member"))
+    );
+    assert!(u.get_str("why").unwrap().contains(why), "{u:?}");
+    assert!(!f.called("vgchange") && !f.called("lvchange"));
+}
+
 #[test]
 fn a_volume_group_lvm_passes_over_is_uncovered() {
     // vgs and lvs leave out another host's VG and a shared one, exit 0.
-    let fake = |id: &str, lock: &str, lvs: u32| {
-        pv_beside_root(&no_rows("vg"), &no_rows("lv")).words(
-            &["pvs", "--foreign", "--shared"],
-            Out::text(&format!(
-                r#"{{"report":[{{"pv":[{{"pv_name":"/dev/vda2","vg_name":"data","vg_uuid":"CC","vg_systemid":"{id}","vg_lock_type":"{lock}","lv_count":"{lvs}"}}]}}]}}"#
-            )),
-        )
-    };
-    let never_opened = |f: &Fake| {
-        assert!(!f.called("vgchange") && !f.called("lvchange"));
-    };
-    for (id, lock, whose) in [
-        ("nas1", "", "another host (system ID \"nas1\")"),
-        ("nas1", "none", "another host (system ID \"nas1\")"),
-        ("", "sanlock", "lock type \"sanlock\""),
+    let plain = [("a", "-wi-------"), ("b", "-wi-------")];
+    for (id, lock, whose, next) in [
+        (
+            "nas1",
+            "",
+            "another host (system ID \"nas1\")",
+            "`lvm systemid`",
+        ),
+        (
+            "nas1",
+            "none",
+            "another host (system ID \"nas1\")",
+            "`lvm systemid`",
+        ),
+        (
+            "",
+            "sanlock",
+            "lock type \"sanlock\"",
+            "disconnect that disk",
+        ),
     ] {
-        let f = fake(id, lock, 2);
-        let (c, v) = open(&f, &opts(&["vda"], &[]));
-        assert_eq!(c, 1, "{id} {lock}: opened");
-        let (code, text) = refusal(&v);
-        assert_eq!(code, "uncovered", "{text}");
-        // With a dev, the stick says it in words of its own (bko-stick-lib,
-        // source_refusal).
-        assert!(v.get_arr("refused").unwrap()[0].get_str("dev").is_none());
-        assert!(
-            text.contains("/dev/vda2 is a PV of volume group \"data\"") && text.contains(whose),
-            "{text}"
+        let f = || passed_over(&[("vg_systemid", id), ("vg_lock_type", lock)], "", &plain);
+        let name = "/dev/vda2 is a PV of volume group \"data\"";
+        uncovered(&f(), &[name, whose, next]);
+        listed(&f(), true, whose);
+        // With the root or a line's LV in it, not no_root or a missing device.
+        let mut f1 = f();
+        f1.content.insert("/dev/vda1".into(), BTreeMap::new());
+        uncovered(&f1, &[name, whose]);
+        let f2 = passed_over(
+            &[("vg_systemid", id), ("vg_lock_type", lock)],
+            "/dev/data/a /srv ext4 defaults 0 2\n",
+            &plain,
         );
-        never_opened(&f);
-        all_closed(&f, &["/dev/vda"]);
-
-        let f = fake(id, lock, 2);
-        let mut o = opts(&["vda"], &[]);
-        o.allow_uncovered = true;
-        let (c, v) = open(&f, &o);
-        ok_or_show(c, &v, &f);
-        let u = &v.get_arr("unmounted").unwrap()[0];
-        assert_eq!(
-            (u.get_str("kind"), u.get_str("name"), u.get_str("fstype")),
-            (Some("filesystem"), Some("/dev/vda2"), Some("LVM2_member"))
-        );
-        assert!(u.get_str("why").unwrap().contains(whose));
-        never_opened(&f);
+        uncovered(&f2, &[name, whose]);
     }
     // Nothing in it to miss; and an lvm2 that knows no such field, or no
     // such option, goes on as before.
@@ -2466,16 +2548,118 @@ fn a_volume_group_lvm_passes_over_is_uncovered() {
             .words(&["pvs", "--foreign", "--shared"], Out::fail(3, err))
     };
     for f in [
-        fake("nas1", "", 0),
-        old("  Unrecognised field: vg_lock_type"),
-        old("pvs: unrecognized option '--shared'"),
+        passed_over(&[("vg_systemid", "nas1"), ("lv_count", "0")], "", &[]),
+        old("  Logical Volume Fields\n  Unrecognised field: vg_lock_type"),
+        old("pvs: unrecognized option '--shared'\n  Error during parsing of command line."),
     ] {
         let (c, v) = open(&f, &opts(&["vda"], &[]));
         ok_or_show(c, &v, &f);
         assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
     }
-    let (c, v) = open(&old("  Failed to scan devices"), &opts(&["vda"], &[]));
-    assert_eq!((c, refusal(&v).0.as_str()), (1, "lvm_failed"));
+    for err in [
+        "  Failed to scan devices",
+        "  /dev/vda2: unrecognised label",
+        "  Unrecognised field: pv_uuid",
+    ] {
+        let (c, v) = open(&old(err), &opts(&["vda"], &[]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, "lvm_failed"), "{err}");
+    }
+}
+
+#[test]
+fn a_passed_over_volume_group_fstab_doesnt_count_on_is_listed() {
+    // HA-LVM: the cluster's VG, its LVs on noauto or nofail lines.
+    let id = [("vg_systemid", "nas1")];
+    let lines = "/dev/data/a /srv/a ext4 noauto 0 0\n/dev/mapper/data-b--1 /srv/b ext4 defaults,nofail 0 0\n";
+    let ab = [("a", "-wi-------"), ("b-1", "-wi-------")];
+    listed(&passed_over(&id, lines, &ab), false, "noauto");
+    listed(
+        &passed_over(&[("vg_lock_type", "dlm")], lines, &ab),
+        false,
+        "noauto",
+    );
+    // A thin pool, an LV LVM skips, and swap have no files to miss.
+    let four = [("vg_systemid", "nas1"), ("lv_count", "4")];
+    let more = [
+        ("a", "Vwi---tz--"),
+        ("pool", "twi---tz--"),
+        ("snap", "Vwi---tz-k"),
+        ("sw", "-wi-------"),
+    ];
+    let sw = "/dev/data/a /srv/a ext4 noauto 0 0\n/dev/data/sw none swap sw 0 0\n";
+    listed(&passed_over(&four, sw, &more), false, "noauto");
+    // One no line names, one mounted by a line that isn't noauto, and LVs
+    // lvs doesn't list.
+    let f = passed_over(&id, "/dev/data/a /srv/a ext4 noauto 0 0\n", &ab);
+    uncovered(&f, &["volume group \"data\""]);
+    let must = "/dev/data/a /srv/a ext4 noauto 0 0\n/dev/data/b-1 /srv/b ext4 defaults 0 0\n";
+    uncovered(&passed_over(&id, must, &ab), &["volume group \"data\""]);
+    uncovered(
+        &passed_over(&id, lines, &ab[..1]),
+        &["volume group \"data\""],
+    );
+    uncovered(&passed_over(&id, lines, &[]), &["volume group \"data\""]);
+}
+
+#[test]
+fn an_exported_volume_group_or_a_pv_lvm_doesnt_list_is_uncovered() {
+    // Exported: vgs and pvs list it, lvs doesn't.
+    let exported = || {
+        passed_over(&[("vg_attr", "wzx-n-")], "", &[]).words(
+            &["vgs", "--reportformat"],
+            Out::text(
+                r#"{"report":[{"vg":[{"vg_name":"data","vg_uuid":"CC","vg_attr":"wzx-n-"}]}]}"#,
+            ),
+        )
+    };
+    uncovered(
+        &exported(),
+        &[
+            "/dev/vda2 is a PV of volume group \"data\", which is exported",
+            "vgimport",
+        ],
+    );
+    listed(&exported(), true, "exported");
+    // Clustered: pvs has no row for its PV.
+    let absent = |rows: &str| {
+        let t = tree(&[n("/dev/vda", "disk", "")
+            .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+            .kid(n("/dev/vda2", "part", "LVM2_member").uuid("PV2"))]);
+        pv_beside_root(&no_rows("vg"), &no_rows("lv"))
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+            .words(
+                &["pvs", "--foreign"],
+                Out::text(&format!(r#"{{"report":[{{"pv":[{rows}]}}]}}"#)),
+            )
+    };
+    let text = uncovered(&absent(""), &["/dev/vda2 is a PV that LVM doesn't list"]);
+    assert!(text.contains("disconnect that disk"), "{text}");
+    listed(&absent(""), true, "doesn't list");
+    // A PV of its VG that isn't here has a row, and is no device.
+    let unknown = r#"{"pv_name":"[unknown]","pv_uuid":"PV9","vg_name":"data","vg_uuid":"CC","vg_attr":"wz-pn-","vg_systemid":"nas1","vg_lock_type":"","lv_count":"2"}"#;
+    let here = unknown
+        .replace("[unknown]", "/dev/vda2")
+        .replace("PV9", "PV2");
+    let text = uncovered(
+        &absent(&format!("{unknown},{here}")),
+        &["/dev/vda2 is a PV of"],
+    );
+    assert!(!text.contains("unknown"), "{text}");
+    // Listed by another name, or by another path to the same PV: healthy.
+    let row = |name: &str, uuid: &str| {
+        format!(
+            r#"{{"pv_name":"{name}","pv_uuid":"{uuid}","vg_name":"","vg_uuid":"","vg_attr":"","vg_systemid":"","vg_lock_type":"","lv_count":""}}"#
+        )
+    };
+    for f in [
+        absent(&row("/dev/disk/by-id/x", "")).real("/dev/disk/by-id/x", "/dev/vda2"),
+        absent(&row("/dev/vdb2", "PV2")),
+    ] {
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
 }
 
 #[test]

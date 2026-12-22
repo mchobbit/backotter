@@ -307,6 +307,27 @@ pub fn lvm_report(text: &str, kind: &str) -> Result<Vec<BTreeMap<String, String>
     }
 }
 
+/// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
+pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
+    r.get("vg_attr").and_then(|a| a.chars().nth(2)) == Some('x')
+}
+
+/// Whether `pvs --foreign --shared` with the system ID and lock type
+/// failed, saying ERR, as this lvm2 knows no such option (glibc's words,
+/// musl's) or field: it passes over no VG for them.
+pub fn lvm_too_old(err: &str) -> bool {
+    let ends = [
+        "Unrecognised field: vg_systemid",
+        "Unrecognised field: vg_lock_type",
+        "unrecognized option '--foreign'",
+        "unrecognized option '--shared'",
+        "unrecognized option: foreign",
+        "unrecognized option: shared",
+    ];
+    err.lines()
+        .any(|l| ends.iter().any(|e| l.trim_end().ends_with(e)))
+}
+
 fn field_of(x: &Value) -> String {
     match x {
         Value::Str(s) => s.trim().to_string(),

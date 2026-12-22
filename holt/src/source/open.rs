@@ -158,6 +158,27 @@ struct BtrfsFs {
     subvols: Vec<parse::Subvol>,
 }
 
+type Row = BTreeMap<String, String>;
+
+/// A volume group LVM passes over (`lvm_passed_over`), or a PV it doesn't
+/// list (no `vg` or `id` then).
+#[derive(Debug, Clone, Default)]
+struct Passed {
+    pvs: Vec<String>,
+    vg: String,
+    id: String,
+    /// What its PVs are, and what to do about it, for people.
+    what: String,
+    next: String,
+    /// How many visible LVs it has.
+    count: Option<usize>,
+    /// Those the installed system may mount, when all of them are known.
+    lvs: Option<Vec<String>>,
+}
+
+const PASSED_NEXT: &str =
+    "disconnect that disk and try again, or back up from the running installed system";
+
 #[derive(Debug, Clone)]
 struct MdOpen {
     dev: String,
@@ -183,6 +204,7 @@ pub struct Opener<'a> {
     luks_open: Vec<LuksOpen>,
     pools: Vec<String>,
     btrfs: Vec<BtrfsFs>,
+    passed: Vec<Passed>,
     names_md: BTreeMap<String, String>,
     names_luks: BTreeMap<String, String>,
     last_key: Option<usize>,
@@ -221,6 +243,7 @@ impl<'a> Opener<'a> {
             luks_open: Vec::new(),
             pools: Vec::new(),
             btrfs: Vec::new(),
+            passed: Vec::new(),
             names_md: BTreeMap::new(),
             names_luks: BTreeMap::new(),
             last_key: None,
@@ -247,6 +270,18 @@ impl<'a> Opener<'a> {
     ///
     /// The refusal that stopped it; the caller closes what `state` holds.
     pub fn run(&mut self) -> R<()> {
+        self.run_steps().map_err(|e| {
+            // What is missing may be in a VG LVM passed over.
+            let missing = matches!(e.code, "no_root" | "fstab_device_missing");
+            if missing && !self.o.allow_uncovered && !self.passed.is_empty() {
+                Self::passed_refusal(&self.passed)
+            } else {
+                e
+            }
+        })
+    }
+
+    fn run_steps(&mut self) -> R<()> {
         self.check_keys()?;
         self.start()?;
         self.created = true;
@@ -273,6 +308,10 @@ impl<'a> Opener<'a> {
         self.mount_rest(&root)?;
         self.extra_filesystems(&root)?;
         self.subvolumes_and_tops()?;
+        let fstab = self
+            .read_in(&self.o.altroot, &self.fstab_path(&root))
+            .unwrap_or_default();
+        self.judge_passed(&fstab)?;
         self.coverage()?;
         self.final_checks()
     }
@@ -635,6 +674,7 @@ impl<'a> Opener<'a> {
         self.luks_open.clear();
         self.pools.clear();
         self.btrfs.clear();
+        self.passed.clear();
         self.degraded.clear();
         self.unmounted.clear();
         self.mounts.clear();
@@ -1188,17 +1228,13 @@ impl<'a> Opener<'a> {
         self.h.log(&format!("  not read: {start:?}"));
     }
 
-    /// The VGs on PVS that aren't among VGS, what `vgs` listed: it passes
-    /// over another host's (its system ID) and a shared one (its lock type,
-    /// which needs lvmlockd) without a word.  Never opened: another machine
-    /// may have them in use.  Refused as uncovered, or with
-    /// --allow-uncovered listed, unless there is no LV in it.
-    fn lvm_passed_over(
-        &mut self,
-        cfg: &str,
-        pvs: &[String],
-        vgs: &[BTreeMap<String, String>],
-    ) -> R<()> {
+    /// The VGs on PVS that LVM passes over without a word, kept in
+    /// `passed`: another host's (its system ID) and a shared one (its lock
+    /// type, which needs lvmlockd), which aren't among VGS, what `vgs`
+    /// listed; an exported one, which only `lvs` leaves out; and a PV `pvs`
+    /// has no row for (a clustered VG's).  Never opened: another machine may
+    /// have them in use.  `judge_passed` says what comes of them.
+    fn lvm_passed_over(&mut self, cfg: &str, pvs: &[String], vgs: &[Row]) -> R<()> {
         let args = [
             "pvs",
             "--foreign",
@@ -1206,13 +1242,11 @@ impl<'a> Opener<'a> {
             "--reportformat",
             "json",
             "-o",
-            "pv_name,vg_name,vg_uuid,vg_systemid,vg_lock_type,lv_count",
+            "pv_name,pv_uuid,vg_name,vg_uuid,vg_attr,vg_systemid,vg_lock_type,lv_count",
         ];
         let o = self.lvm(cfg, &args);
         if !o.ok() {
-            // An lvm2 from before system IDs or lock types ("Unrecognised
-            // field", "unrecognized option").
-            if o.stderr.to_ascii_lowercase().contains("unrecogni") {
+            if parse::lvm_too_old(&o.stderr) {
                 return Ok(());
             }
             return refuse(
@@ -1221,56 +1255,199 @@ impl<'a> Opener<'a> {
             );
         }
         let rows = self.lvm_read(&o.stdout, "pvs", "pv", pvs)?;
-        let field = |r: &BTreeMap<String, String>, k: &str| r.get(k).cloned().unwrap_or_default();
-        let mut missing = Vec::new();
+        let field = |r: &Row, k: &str| r.get(k).cloned().unwrap_or_default();
+        let real = |p: &str| self.h.realpath(p).unwrap_or_else(|| p.to_string());
+        let mut found: Vec<Passed> = Vec::new();
         for r in &rows {
-            let (pv, vg, id) = (
-                field(r, "pv_name"),
-                field(r, "vg_name"),
-                field(r, "vg_uuid"),
-            );
-            if vg.is_empty() || vgs.iter().any(|v| field(v, "vg_uuid") == id) {
+            let (vg, id) = (field(r, "vg_name"), field(r, "vg_uuid"));
+            let listed = vgs.iter().any(|v| field(v, "vg_uuid") == id);
+            let exported = parse::vg_exported(r);
+            // `[unknown]`: a PV that isn't here.
+            let pv = field(r, "pv_name");
+            if vg.is_empty() || (listed && !exported) || pv.starts_with('[') {
+                continue;
+            }
+            if let Some(p) = found.iter_mut().find(|p| p.id == id) {
+                p.pvs.push(pv);
                 continue;
             }
             let (sysid, lock) = (field(r, "vg_systemid"), field(r, "vg_lock_type"));
-            let whose = if !matches!(lock.as_str(), "" | "none") {
-                format!("is shared between machines (lock type {lock:?}, which needs lvmlockd)")
-            } else if !sysid.is_empty() {
-                format!("belongs to another host (system ID {sysid:?})")
+            let (whose, next) = if !matches!(lock.as_str(), "" | "none") {
+                (
+                    format!(
+                        "is shared between machines (lock type {lock:?}, which needs lvmlockd)"
+                    ),
+                    PASSED_NEXT.to_string(),
+                )
+            } else if !listed && !sysid.is_empty() {
+                (
+                    format!("belongs to another host (system ID {sysid:?})"),
+                    format!(
+                        "if `lvm systemid` on the installed system says {sysid:?}, it is this machine's own: back up from the running system instead; if not, disconnect that disk and try again"
+                    ),
+                )
+            } else if exported {
+                (
+                    "is exported".to_string(),
+                    "import it on the installed system (vgimport), or disconnect that disk, and try again".to_string(),
+                )
             } else {
-                "vgs doesn't list".to_string()
+                ("vgs doesn't list".to_string(), PASSED_NEXT.to_string())
             };
-            let what = format!("volume group {vg:?}, which {whose}");
-            if field(r, "lv_count") == "0" {
-                self.note(format!("{pv} is a PV of {what}: not opened; it has no LVs"));
-            } else if self.o.allow_uncovered {
-                self.note(format!("{pv} is a PV of {what}: not opened, not backed up"));
+            found.push(Passed {
+                pvs: vec![pv],
+                what: format!("a PV of volume group {vg:?}, which {whose}"),
+                next,
+                vg,
+                id,
+                count: field(r, "lv_count").parse().ok(),
+                lvs: None,
+            });
+        }
+        for p in pvs {
+            let uuid = self
+                .devs
+                .iter()
+                .find(|d| d.name == *p)
+                .map(|d| d.uuid.clone())
+                .unwrap_or_default();
+            // Another path to a PV that has a row (a disk seen twice, by
+            // multipath or a copy): LVM uses one of them, and lists that.
+            if rows.iter().any(|r| {
+                real(&field(r, "pv_name")) == real(p)
+                    || (!uuid.is_empty() && field(r, "pv_uuid") == uuid)
+            }) {
+                continue;
+            }
+            found.push(Passed {
+                pvs: vec![p.clone()],
+                what: "a PV that LVM doesn't list (of a clustered volume group?)".into(),
+                next: PASSED_NEXT.into(),
+                ..Passed::default()
+            });
+        }
+        found.retain(|p| {
+            if p.count == Some(0) {
+                self.notes.push(format!(
+                    "{} is {}: not opened; it has no visible LVs",
+                    p.pvs.join(", "),
+                    p.what
+                ));
+            }
+            p.count != Some(0)
+        });
+        if found.iter().any(|p| !p.id.is_empty()) {
+            let o = self.lvm(
+                cfg,
+                &[
+                    "lvs",
+                    "--foreign",
+                    "--shared",
+                    "--reportformat",
+                    "json",
+                    "-o",
+                    "vg_uuid,lv_name,lv_attr",
+                ],
+            );
+            let lvs = o
+                .ok()
+                .then(|| parse::lvm_report(&o.stdout, "lv").ok())
+                .flatten()
+                .unwrap_or_default();
+            for p in found.iter_mut().filter(|p| !p.id.is_empty()) {
+                let mine: Vec<&Row> = lvs.iter().filter(|l| field(l, "vg_uuid") == p.id).collect();
+                // Not each of them listed (an exported VG's never are).
+                if p.count.is_none_or(|n| mine.len() < n) {
+                    continue;
+                }
+                // Not a thin pool (its volumes are listed too), nor an LV
+                // the installed system doesn't activate either.
+                p.lvs = Some(
+                    mine.iter()
+                        .filter(|l| {
+                            let a = field(l, "lv_attr");
+                            !a.starts_with('t') && a.chars().nth(9) != Some('k')
+                        })
+                        .map(|l| field(l, "lv_name"))
+                        .collect(),
+                );
+            }
+        }
+        for p in &found {
+            self.note(format!("{} is {}: not opened", p.pvs.join(", "), p.what));
+        }
+        self.passed.extend(found);
+        Ok(())
+    }
+
+    /// What comes of the VGs LVM passed over, the installed system's fstab
+    /// being TEXT: listed in `unmounted` where it doesn't count on any LV of
+    /// theirs (each has a noauto, nofail or swap line there, or is one LVM
+    /// skips), or with --allow-uncovered; else refused.
+    fn judge_passed(&mut self, text: &str) -> R<()> {
+        let lines = crate::mounts::parse_fstab(text);
+        let spared = |vg: &str, lv: &String| {
+            let names = [
+                format!("/dev/{vg}/{lv}"),
+                format!("/dev/mapper/{}", parse::dm_name(vg, lv)),
+            ];
+            lines.iter().any(|e| {
+                names.contains(&e.spec)
+                    && (e.vfstype == "swap"
+                        || e.options
+                            .split(',')
+                            .any(|o| matches!(o, "noauto" | "nofail")))
+            })
+        };
+        let mut missing = Vec::new();
+        for p in std::mem::take(&mut self.passed) {
+            let ok = p
+                .lvs
+                .as_ref()
+                .is_some_and(|l| l.iter().all(|lv| spared(&p.vg, lv)));
+            if !ok && !self.o.allow_uncovered {
+                missing.push(p);
+                continue;
+            }
+            let why = if ok {
+                "; the installed system starts without its LVs (fstab's noauto, nofail or swap lines, or LVs that LVM skips)"
+            } else {
+                ""
+            };
+            for pv in &p.pvs {
                 self.unmounted.push(
                     Obj::new()
                         .set("kind", "filesystem")
                         .set("name", pv.as_str())
                         .set("fstype", "LVM2_member")
-                        .set("why", format!("a PV of {what}: not opened, not backed up"))
+                        .set("why", format!("{}: not opened, not backed up{why}", p.what))
                         .build(),
                 );
-            } else {
-                missing.push((pv, what));
             }
         }
         if missing.is_empty() {
             return Ok(());
         }
-        refuse(
-            "uncovered",
-            format!(
-                "{}: LVM passes over it here and it isn't opened, so what is in it wouldn't be backed up (--allow-uncovered lists it instead)",
-                missing
-                    .iter()
-                    .map(|(pv, what)| format!("{pv} is a PV of {what}"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
-        )
+        Err(Self::passed_refusal(&missing))
+    }
+
+    fn passed_refusal(passed: &[Passed]) -> Refusal {
+        let each: Vec<String> = passed
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} is {}: LVM passes over it here and it isn't opened, so what is on it wouldn't be backed up; {}",
+                    p.pvs.join(", "),
+                    p.what,
+                    p.next
+                )
+            })
+            .collect();
+        Refusal {
+            code: "uncovered",
+            text: format!("{} (--allow-uncovered lists it instead)", each.join(". ")),
+            dev: None,
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1320,7 +1497,7 @@ impl<'a> Opener<'a> {
             "lv",
             &pvs,
         )?;
-        for vg in &vgs {
+        for vg in vgs.iter().filter(|v| !parse::vg_exported(v)) {
             let name = vg.get("vg_name").cloned().unwrap_or_default();
             if !crate::sys::safe_lvm_name(&name) {
                 return refuse_dev(

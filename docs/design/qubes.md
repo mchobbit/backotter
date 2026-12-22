@@ -728,6 +728,11 @@ references are to files and functions.
   but the largest of them had mapped to the pool's use (at most what all that
   stay had mapped), takes off what the empty LV alone had held, where the dump
   has its figure, and refuses a pool that can't hold it (`pool_unshared`).
+  What snapshots shared only with each other, and zeros over what their origin
+  was given since, take room the source didn't use, and the dump can't tell how
+  much: where the most it can be is over the pool, a note
+  (`pool_snapshots_note`; the most by the figures of the LVs' origins, so too
+  little where LVs share through an origin that was removed).
   Not looked: `--only
   boot`, `close` and `status`, a layout with no image, and a plan without
   `--commit` that would have the archiver ask for the password (a note).

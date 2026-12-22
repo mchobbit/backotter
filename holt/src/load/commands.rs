@@ -5485,6 +5485,7 @@ impl Builder<'_> {
             out.extend(auto_off(&p.name));
             out.extend(super::rawvol::pool_use_note(&name, p, &mut self.problems));
             self.pool_unshared(vg, p);
+            self.pool_snapshots_note(vg, p);
             for l in &p.thins {
                 // A thin snapshot waits for its origin's content: the restore
                 // stage makes it (load/rawvol.rs).

@@ -825,6 +825,71 @@ impl Builder<'_> {
         }
     }
 
+    /// A note where POOL of group VG held what the source had in use, and may
+    /// not hold what the restore writes: a snapshot is made of its origin as
+    /// that is now, so it gets for itself what it shared only with other
+    /// snapshots, and zeros over what its origin was given since (`write_diff`
+    /// writes those too).  The dump doesn't say what is shared with whom, and
+    /// a restore whose data does fit isn't to be stopped, so no problem.
+    /// Nothing where it lacks a figure, as for a snapshot that wasn't active.
+    pub(crate) fn pool_snapshots_note(&mut self, vg: &Value, pool: &ThinPool) {
+        let name = s(vg, "name").unwrap_or_default();
+        let empty = |lv: &str| self.accepted.contains(&format!("{name}/{lv}"));
+        let lvs = vg.get("logical_volumes").and_then(Value::as_array);
+        let mut mapped: BTreeMap<&str, u64> = BTreeMap::new();
+        for l in &pool.thins {
+            let mut of = lvs.into_iter().flatten();
+            let lv = of.find(|x| s(x, "name").as_deref() == Some(l.name.as_str()));
+            let m = lv.and_then(|x| x.get("mapped_bytes")?.as_u64());
+            let m = if empty(&l.name) { Some(0) } else { m };
+            let Some(m) = m else { return };
+            mapped.insert(&l.name, m.min(l.bytes));
+        }
+        let Some(used) = pool.data_used.filter(|&u| u <= pool.data_bytes) else {
+            return;
+        };
+        // A tree's largest LV, and how many snapshots it has.
+        let mut trees: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for l in &pool.thins {
+            let t = trees.entry(first_origin(&pool.thins, &l.name)).or_default();
+            t.0 = t.0.max(mapped[l.name.as_str()]);
+            t.1 += u64::from(l.origin.is_some());
+        }
+        let largest: u64 = trees.values().map(|t| t.0).sum();
+        let snaps = trees.values().map(|t| t.1).max().unwrap_or(0);
+        // What a snapshot and its origin had mapped, up to its size: the most
+        // it can get.  And less where the trees held little beside their
+        // largest LVs: the two then shared all but what doesn't fit in that,
+        // and each byte beside it is written twice at most, for each snapshot
+        // of one tree.  (Not known where one comes back empty, or where the
+        // trees share: `pool_unshared`.)
+        let (mut most, mut less) = (0, 2 * snaps * used.saturating_sub(largest));
+        for l in &pool.thins {
+            let own = mapped[l.name.as_str()];
+            let Some(o) = l.origin.as_deref() else {
+                (most, less) = (most + own, less + own);
+                continue;
+            };
+            let two = own + mapped.get(o).copied().unwrap_or(0);
+            let tree = trees[first_origin(&pool.thins, o)].0;
+            most += two.min(l.bytes);
+            less += two.min(l.bytes).min((2 * tree).saturating_sub(two));
+        }
+        if largest <= used && !pool.thins.iter().any(|l| empty(&l.name)) {
+            most = most.min(less);
+        }
+        if most > pool.data_bytes {
+            let h = crate::report::human;
+            self.notes.push(format!(
+                "thin pool {name}/{}: the source had {} of its data in use, but the restore may write more: each snapshot is made from its origin as that is now, so what it shared only with other snapshots is written again for each, and zeros where its origin was given data since. The dump can't tell how much that is: up to {}, and the pool is made with {} here. If it is more than that, the pool runs full with the disks already erased; a larger disk with --fit-largest gives it room",
+                pool.name,
+                h(used),
+                h(most),
+                h(pool.data_bytes)
+            ));
+        }
+    }
+
     /// Whether every device of NAMES (one at least) is a raw volume.
     fn all_raw<'v>(&self, names: impl Iterator<Item = &'v str>) -> bool {
         let names: Vec<&str> = names.collect();

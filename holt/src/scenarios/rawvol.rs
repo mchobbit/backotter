@@ -975,6 +975,65 @@ fn an_empty_thin_lvs_data_is_not_counted() {
     assert_eq!(refused(known, &[y], &[b]), 1);
 }
 
+/// A snapshot gets for itself what it shared only with other snapshots, and
+/// zeros over what its origin was given since: the plan says so where that
+/// can be more than the pool, though the source's use fitted, and refuses
+/// nothing.
+#[test]
+fn snapshots_may_need_more_than_the_source_used() {
+    let v = {
+        let (t, r) = host();
+        run(&t, true, r)
+    };
+    // A volume (20 GiB), and two snapshots of it.
+    let (a, b, c) = (
+        "vm-debian-13-xfce-root-1794670100-back",
+        "vm-debian-13-xfce-root-1794670200-back",
+        "vm-debian-13-xfce-root",
+    );
+    let notes = |used: u64, held: [Option<u64>; 3], empty: &[&str]| {
+        let mut v = pool_figures(&v, used, &[(a, held[0]), (b, held[1]), (c, held[2])], &[]);
+        let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+        let lvs = vg.get_mut("logical_volumes").and_then(Value::as_array_mut);
+        let l = lvs.unwrap().iter_mut().find(|l| s(l, &["name"]) == c);
+        let seg = l.unwrap().at_mut(&["segments", "0"]).unwrap();
+        seg.put("origin", a);
+        let names: Vec<String> = empty.iter().map(|l| format!("qubes_dom0/{l}")).collect();
+        let args: Vec<&str> = names
+            .iter()
+            .flat_map(|n| ["--accept-empty", n.as_str()])
+            .collect();
+        let p = qubes_plan_with(&v, &args);
+        assert!(
+            !p.problems.iter().any(|p| p.contains("thin pool")),
+            "{:?}",
+            p.problems
+        );
+        let mut n = p.notes;
+        n.retain(|n| n.contains("shared only with other snapshots"));
+        n
+    };
+    // The volume rewritten since: the old 12 GiB are written twice.
+    let n = notes(24, [12, 12, 12].map(Some), &[]);
+    assert!(
+        n.len() == 1
+            && n[0].starts_with("thin pool qubes_dom0/vm-pool: ")
+            && n[0].contains("had 24 GiB of its data in use")
+            && n[0].contains("up to 52 GiB, and the pool is made with 34.5 GiB"),
+        "{n:?}"
+    );
+    // The volume grown since, its snapshots all but empty: zeros.
+    assert_eq!(notes(19, [18, 1, 1].map(Some), &[]).len(), 1);
+    // All three the same, or nearly: they share what the pool holds once.
+    assert!(notes(12, [12, 12, 12].map(Some), &[]).is_empty());
+    assert!(notes(14, [12, 12, 12].map(Some), &[]).is_empty());
+    // It can't be more than the pool; a figure the dump lacks; an origin
+    // that comes back empty gives its snapshots nothing.
+    assert!(notes(10, [8, 5, 5].map(Some), &[]).is_empty());
+    assert!(notes(24, [Some(12), Some(12), None], &[]).is_empty());
+    assert!(notes(24, [12, 12, 12].map(Some), &[a]).is_empty());
+}
+
 /// When nothing is listed: no --repo, no raw image, a stage after restore;
 /// --json without a password (a problem of its own) or with one in the
 /// URL; a plan that would ask for one, which says so, --json's too, as its

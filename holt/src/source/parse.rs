@@ -272,23 +272,39 @@ pub fn luksmeta_clevis(bytes: &[u8]) -> Option<Vec<String>> {
 }
 
 /// One kind of row (`vg`, `lv`, `pv`) of LVM's `--reportformat json`, each
-/// row's fields as strings.
-pub fn lvm_report(text: &str, kind: &str) -> Option<Vec<BTreeMap<String, String>>> {
-    let v = crate::json::parse(text).ok()?;
+/// row's fields as strings.  LVM prints KIND's list with no rows too, so a
+/// report without one isn't an empty one.
+///
+/// # Errors
+///
+/// Why it can't be read.
+pub fn lvm_report(text: &str, kind: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let v = crate::json::parse(text).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for r in v.get_arr("report")? {
-        for row in r.get_arr(kind).map(Vec::as_slice).unwrap_or_default() {
-            if let Value::Obj(fields) = row {
-                out.push(
-                    fields
-                        .iter()
-                        .map(|(k, x)| (k.clone(), field_of(x)))
-                        .collect(),
-                );
-            }
+    let mut found = false;
+    for r in v.get_arr("report").into_iter().flatten() {
+        for row in r
+            .get_arr(kind)
+            .inspect(|_| found = true)
+            .into_iter()
+            .flatten()
+        {
+            let Value::Obj(fields) = row else {
+                return Err(format!("a {kind:?} row that is no object"));
+            };
+            out.push(
+                fields
+                    .iter()
+                    .map(|(k, x)| (k.clone(), field_of(x)))
+                    .collect(),
+            );
         }
     }
-    Some(out)
+    if found {
+        Ok(out)
+    } else {
+        Err(format!("no {kind:?} list in it"))
+    }
 }
 
 fn field_of(x: &Value) -> String {
@@ -1115,6 +1131,13 @@ mod tests {
         assert_eq!(dm_name("my-vg", "thin-pool"), "my--vg-thin--pool");
         assert_eq!(regex_exact("/dev/mapper/a.b"), "^/dev/mapper/a\\.b$");
         let r = r#"{"report":[{"lv":[{"vg_name":"vg","lv_name":"[pool_tmeta]","thin_id":""},{"vg_name":"vg","lv_name":"root","thin_id":"1"}]}],"log":[]}"#;
+        assert!(lvm_report(r, "vg").is_err());
+        assert!(lvm_report(r#"{"report":[{"lv":["x"]}]}"#, "lv").is_err());
+        assert!(
+            lvm_report(r#"{"report":[{"lv":[]}]}"#, "lv")
+                .unwrap()
+                .is_empty()
+        );
         let rows = lvm_report(r, "lv").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["thin_id"], "1");

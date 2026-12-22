@@ -912,12 +912,18 @@ impl<'a> Opener<'a> {
             let o = self.cmd(&["cryptsetup", "luksDump", "--dump-json-metadata", dev]);
             // Only a LUKS2 header has the JSON dump (LUKS1, or a cryptsetup
             // before 2.4, fails): not read, the volume isn't taken for LUKS1.
-            if o.ok() && crate::json::parse(&o.stdout).is_err() {
+            if let Some(e) = o
+                .ok()
+                .then(|| crate::json::parse(&o.stdout).err())
+                .flatten()
+            {
+                self.log_unread(&o.stdout);
                 return refuse_dev(
                     "luks_unreadable",
                     dev,
                     format!(
-                        "{dev}'s LUKS2 metadata can't be read (cryptsetup luksDump --dump-json-metadata prints no JSON bko-holt reads), so its keyslots, and whether it has integrity, aren't known: not opened"
+                        "{dev}'s LUKS2 metadata can't be read (cryptsetup luksDump --dump-json-metadata: {e}), so its keyslots, and whether it has integrity, aren't known: not opened; see {}",
+                        super::LOG
                     ),
                 );
             }
@@ -1142,16 +1148,44 @@ impl<'a> Opener<'a> {
         }
     }
 
-    /// The rows of KIND in the JSON report ARGS prints.  One that can't be
-    /// read is refused: taken as no rows, the VG would stay closed without
-    /// a word, its PVs being passed over as a layer's members.
-    fn lvm_rows(&self, cfg: &str, args: &[&str], kind: &str) -> R<Vec<BTreeMap<String, String>>> {
+    /// The rows of KIND in the JSON report ARGS (on PVS) prints.  One that
+    /// can't be read is refused: taken as no rows, the VG would stay closed
+    /// without a word, its PVs being passed over as a layer's members.
+    fn lvm_rows(
+        &self,
+        cfg: &str,
+        args: &[&str],
+        kind: &str,
+        pvs: &[String],
+    ) -> R<Vec<BTreeMap<String, String>>> {
         let text = self.lvm_must(cfg, args)?;
-        parse::lvm_report(&text, kind).ok_or_else(|| Refusal {
-            code: "lvm_failed",
-            text: format!("{}'s JSON report can't be read", args[0]),
-            dev: None,
+        self.lvm_read(&text, args[0], kind, pvs)
+    }
+
+    fn lvm_read(
+        &self,
+        text: &str,
+        cmd: &str,
+        kind: &str,
+        pvs: &[String],
+    ) -> R<Vec<BTreeMap<String, String>>> {
+        parse::lvm_report(text, kind).or_else(|e| {
+            self.log_unread(text);
+            refuse(
+                "lvm_failed",
+                format!(
+                    "{cmd}'s JSON report on {} can't be read ({e}); see {}",
+                    pvs.join(", "),
+                    super::LOG
+                ),
+            )
         })
+    }
+
+    /// The start of an output that can't be read, for the log.
+    fn log_unread(&self, text: &str) {
+        let start: String = text.chars().take(400).collect();
+        self.h.log(&format!("  not read: {start:?}"));
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1182,6 +1216,7 @@ impl<'a> Opener<'a> {
                 "vg_name,vg_uuid,vg_attr",
             ],
             "vg",
+            &pvs,
         )?;
         let lvs = self.lvm_rows(
             &q,
@@ -1197,6 +1232,7 @@ impl<'a> Opener<'a> {
                 "vg_name,lv_name,segtype,lv_attr,lv_uuid,pool_lv,thin_id,lv_size,chunk_size,lv_health_status",
             ],
             "lv",
+            &pvs,
         )?;
         for vg in &vgs {
             let name = vg.get("vg_name").cloned().unwrap_or_default();
@@ -2039,21 +2075,27 @@ impl<'a> Opener<'a> {
         Ok(Some(v))
     }
 
-    fn zfs_root_candidates(&self) -> Vec<String> {
+    /// The datasets to look for the root in: each pool's bootfs, else those
+    /// mounted at /.  And the pools whose bootfs can't be read, with why:
+    /// each dataset of theirs that it may name is among the first.
+    fn zfs_root_candidates(&self) -> (Vec<String>, Vec<(String, String)>) {
         let mut c = Vec::new();
+        let mut unread = Vec::new();
         for p in &self.pools {
-            let b = self
-                .cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p])
-                .stdout
-                .trim()
-                .to_string();
+            let o = self.cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p]);
+            if !o.ok() {
+                unread.push((p.clone(), o.why()));
+                continue;
+            }
+            let b = o.stdout.trim().to_string();
             if !b.is_empty() && b != "-" {
                 c.push(b);
             }
         }
-        if !c.is_empty() || self.pools.is_empty() {
-            return c;
+        if self.pools.is_empty() || (!c.is_empty() && unread.is_empty()) {
+            return (c, unread);
         }
+        let named = !c.is_empty();
         let mut argv = vec![
             "zfs",
             "list",
@@ -2066,11 +2108,18 @@ impl<'a> Opener<'a> {
         ];
         argv.extend(self.pools.iter().map(String::as_str));
         let mut on = Vec::new();
+        let mut maybe = Vec::new();
         for r in parse::tab_rows(&self.cmd(&argv).stdout) {
             let [ds, mp, cm, act] = r.as_slice() else {
                 continue;
             };
-            if (*mp == self.o.altroot || mp == "/") && cm != "off" && act != "off" {
+            let at_root = *mp == self.o.altroot || mp == "/";
+            let pool = ds.split('/').next().unwrap_or_default();
+            if unread.iter().any(|(p, _)| p == pool) {
+                if (at_root || mp == "legacy") && cm != "off" {
+                    maybe.push(ds.clone());
+                }
+            } else if !named && at_root && cm != "off" && act != "off" {
                 c.push(ds.clone());
                 if cm == "on" {
                     on.push(ds.clone());
@@ -2079,7 +2128,9 @@ impl<'a> Opener<'a> {
         }
         // Several boot environments and no bootfs: the one that mounts at
         // boot (canmount=on), the others being noauto.
-        if on.is_empty() { c } else { on }
+        let mut c = if on.is_empty() { c } else { on };
+        c.extend(maybe);
+        (c, unread)
     }
 
     fn zfs_mount_argv<'s>(ds: &'s str, legacy: bool, at: &'s str) -> Vec<&'s str> {
@@ -2094,7 +2145,8 @@ impl<'a> Opener<'a> {
     fn find_root(&mut self) -> R<Root> {
         let mut cands: Vec<(Root, String)> = Vec::new();
         let alt = self.o.altroot.clone();
-        for ds in self.zfs_root_candidates() {
+        let (datasets, unread) = self.zfs_root_candidates();
+        for ds in datasets {
             let legacy = self
                 .cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds])
                 .stdout
@@ -2123,6 +2175,30 @@ impl<'a> Opener<'a> {
                 None => self.note(format!("ZFS {ds} won't mount to look")),
             }
         }
+        for (pool, why) in unread {
+            let roots: Vec<&str> = cands
+                .iter()
+                .filter_map(|(r, _)| match &r.at {
+                    RootAt::Zfs { dataset, .. } => Some(dataset.as_str()),
+                    _ => None,
+                })
+                .filter(|d| d.split('/').next() == Some(pool.as_str()))
+                .collect();
+            let text = format!("pool {pool}'s bootfs can't be read ({why})");
+            if roots.len() > 1 {
+                return refuse_dev(
+                    "command_failed",
+                    &pool,
+                    format!(
+                        "{text}, and it says which of its installed systems boots ({}); see {}",
+                        roots.join(", "),
+                        super::LOG
+                    ),
+                );
+            }
+            self.note(text);
+        }
+        let mut unlisted: Vec<String> = Vec::new();
         for i in 0..self.btrfs.len() {
             let (uuid, dev) = (self.btrfs[i].uuid.clone(), self.btrfs[i].members[0].clone());
             let top = format!("{}/top-{uuid}", self.o.work);
@@ -2153,16 +2229,14 @@ impl<'a> Opener<'a> {
                     );
                 }
             }
-            // Not known, another root could be taken for the one that boots.
-            let def = parse::get_default(&self.must(
-                "command_failed",
-                &["btrfs", "subvolume", "get-default", &top],
-            )?)
-            .ok_or_else(|| Refusal {
-                code: "command_failed",
-                text: format!("{dev}'s default btrfs subvolume can't be read"),
-                dev: Some(dev.clone()),
-            })?;
+            let o = self.cmd(&["btrfs", "subvolume", "get-default", &top]);
+            let def = if o.ok() {
+                parse::get_default(&o.stdout).ok_or_else(|| {
+                    format!("it says {:?}", o.stdout.lines().next().unwrap_or_default())
+                })
+            } else {
+                Err(o.why())
+            };
             // The filesystem's label: ABRoot's two roots (vos-a, vos-b) are
             // btrfs on Vanilla OS's thin LVs (vanilla3).
             let label = self
@@ -2171,13 +2245,44 @@ impl<'a> Opener<'a> {
                 .find(|d| d.name == dev)
                 .map(|d| d.label.clone())
                 .unwrap_or_default();
-            let list = parse::subvol_list(&self.must(
-                "command_failed",
-                &["btrfs", "subvolume", "list", "-q", &top],
-            )?);
+            let o = self.cmd(&["btrfs", "subvolume", "list", "-q", &top]);
+            if !o.ok() {
+                let text = format!("{dev}'s btrfs subvolumes can't be listed ({})", o.why());
+                if self.is_root(&top) {
+                    return refuse_dev(
+                        "command_failed",
+                        &dev,
+                        format!(
+                            "{text}: its top level holds an installed system, and whether another one does isn't known; see {}",
+                            super::LOG
+                        ),
+                    );
+                }
+                if !self.o.allow_uncovered {
+                    return refuse_dev(
+                        "uncovered",
+                        &dev,
+                        format!(
+                            "{text}, so those that wouldn't be backed up can't be named, nor an installed system found in one (--allow-uncovered goes on without); see {}",
+                            super::LOG
+                        ),
+                    );
+                }
+                self.note(format!("{text}: those that aren't backed up aren't named, and an installed system in one isn't found"));
+                unlisted.push(text);
+            }
+            let list = if o.ok() {
+                parse::subvol_list(&o.stdout)
+            } else {
+                Vec::new()
+            };
             self.btrfs[i].top = Some(top.clone());
             self.btrfs[i].subvols.clone_from(&list);
-            for (id, path) in self.btrfs_root_subvols(&uuid, &top, def, &list)? {
+            let picked = match def {
+                Ok(d) => self.btrfs_root_subvols(&uuid, &top, d, &list)?,
+                Err(why) => self.btrfs_roots_any_default(&dev, &uuid, &top, &why, &list)?,
+            };
+            for (id, path) in picked {
                 cands.push((
                     Root {
                         at: RootAt::Btrfs {
@@ -2304,6 +2409,14 @@ impl<'a> Opener<'a> {
         }
         match cands.len() {
             1 => Ok(cands.remove(0).0),
+            0 if !unlisted.is_empty() => refuse(
+                "command_failed",
+                format!(
+                    "no installed system found, and {}; see {}",
+                    unlisted.join("; "),
+                    super::LOG
+                ),
+            ),
             0 => refuse(
                 "no_root",
                 "no installed system here: no filesystem on the internal disks has /etc/fstab and an os-release",
@@ -2321,6 +2434,49 @@ impl<'a> Opener<'a> {
                 ),
             ),
         }
+    }
+
+    /// `btrfs_root_subvols` of DEV when its default subvolume can't be read
+    /// (WHY): refused when that decides which subvolume is the root, so when
+    /// not every one it could be gives the same.
+    fn btrfs_roots_any_default(
+        &mut self,
+        dev: &str,
+        uuid: &str,
+        top: &str,
+        why: &str,
+        list: &[parse::Subvol],
+    ) -> R<Vec<(u64, String)>> {
+        // 0: one that holds no root.
+        let mut ids = vec![0];
+        if self.is_root(top) {
+            ids.push(5);
+        }
+        ids.extend(
+            list.iter()
+                .filter(|s| self.is_root(&format!("{top}/{}", s.path)))
+                .map(|s| s.id),
+        );
+        let text = format!("{dev}'s default btrfs subvolume can't be read ({why})");
+        let notes = self.notes.len();
+        let mut all = Vec::new();
+        for id in ids {
+            self.notes.truncate(notes);
+            all.push(self.btrfs_root_subvols(uuid, top, id, list));
+        }
+        all.dedup();
+        if all.len() > 1 {
+            return refuse_dev(
+                "command_failed",
+                dev,
+                format!(
+                    "{text}, and it decides which of its subvolumes is the installed system; see {}",
+                    super::LOG
+                ),
+            );
+        }
+        self.note(text);
+        all.remove(0)
     }
 
     /// The subvolumes (ID, path) of the btrfs UUID, its top level mounted

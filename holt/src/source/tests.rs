@@ -6,6 +6,7 @@
 
 mod deepin;
 
+use super::LOG;
 use super::host::{Host, Out};
 use super::open::Opts;
 use super::parse::LSBLK_COLUMNS;
@@ -2292,7 +2293,10 @@ fn luks2_metadata_that_cant_be_read_stops_the_run() {
             assert_eq!(c, 1, "{label:?}, {json}: opened");
             let (code, text) = refusal(&v);
             assert_eq!(code, "luks_unreadable", "{label:?}, {json}: {text}");
-            assert!(text.contains("LUKS2 metadata"), "{text}");
+            assert!(
+                text.contains("LUKS2 metadata") && text.contains("at byte") && text.contains(LOG),
+                "{text}"
+            );
             assert!(!f.called("cryptsetup open"), "{json}");
             all_closed(&f, &["/dev/vda"]);
         }
@@ -2321,70 +2325,83 @@ fn luks1_or_a_cryptsetup_without_the_json_dump_reads_the_plain_one() {
     }
 }
 
+/// The root on vda1, and vda2 a PV whose LV nothing mounts, which stops the
+/// run (`uncovered`).
+fn pv_beside_root(vgs: &str, lvs: &str) -> Fake {
+    let t = |lv: bool| {
+        let pv = n("/dev/vda2", "part", "LVM2_member");
+        let pv = if lv {
+            pv.kid(n("/dev/mapper/vg0-data", "lvm", "ext4").uuid("D1"))
+        } else {
+            pv
+        };
+        tree(&[n("/dev/vda", "disk", "")
+            .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+            .kid(pv)])
+    };
+    let f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t(false)))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t(false)))
+        .words(&["vgs", "--reportformat"], Out::text(vgs))
+        .words(&["lvs", "--reportformat"], Out::text(lvs))
+        .words(&["vgchange", "-ay"], Out::text(""))
+        .on(
+            &["vgchange", "-ay"],
+            vec![
+                Effect::Node("/dev/mapper/vg0-data".into()),
+                Effect::Answer(lsblk_key(&["/dev/vda"]), Out::text(&t(true))),
+            ],
+        )
+        .content(
+            "/dev/vda1",
+            &[
+                ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+                ("etc/os-release", "ID=debian\n"),
+            ],
+        )
+        .content("/dev/mapper/vg0-data", &[("x", "")]);
+    clean_ext(f, &["/dev/vda1", "/dev/mapper/vg0-data"])
+}
+
+const DATA_LV: &str = r#"{"report":[{"lv":[{"vg_name":"vg0","lv_name":"data","segtype":"linear","lv_attr":"-wi-------","lv_uuid":"d1","pool_lv":"","thin_id":"","lv_size":"100","chunk_size":"0","lv_health_status":""}]}]}"#;
+
+/// LVM's report of KIND with no rows, as LVM prints it.
+fn no_rows(kind: &str) -> String {
+    format!(r#"{{"report":[{{"{kind}":[]}}]}}"#)
+}
+
 #[test]
 fn an_lvm_report_that_cant_be_read_stops_the_run() {
-    // The root is on vda1; vda2 is a PV whose LV nothing mounts, which
-    // stops the run (`uncovered`).  With a report not read, no LV is seen,
-    // and the PV itself is passed over as a layer's member.
-    let fake = |vgs: &str, lvs: &str| {
-        let t = |lv: bool| {
-            let pv = n("/dev/vda2", "part", "LVM2_member");
-            let pv = if lv {
-                pv.kid(n("/dev/mapper/vg0-data", "lvm", "ext4").uuid("D1"))
-            } else {
-                pv
-            };
-            tree(&[n("/dev/vda", "disk", "")
-                .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
-                .kid(pv)])
-        };
-        let f = Fake::new()
-            .exact(&lsblk_key(&[]), Out::text(&t(false)))
-            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t(false)))
-            .words(&["vgs", "--reportformat"], Out::text(vgs))
-            .words(&["lvs", "--reportformat"], Out::text(lvs))
-            .words(&["vgchange", "-ay"], Out::text(""))
-            .on(
-                &["vgchange", "-ay"],
-                vec![
-                    Effect::Node("/dev/mapper/vg0-data".into()),
-                    Effect::Answer(lsblk_key(&["/dev/vda"]), Out::text(&t(true))),
-                ],
-            )
-            .content(
-                "/dev/vda1",
-                &[
-                    ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
-                    ("etc/os-release", "ID=debian\n"),
-                ],
-            )
-            .content("/dev/mapper/vg0-data", &[("x", "")]);
-        clean_ext(f, &["/dev/vda1", "/dev/mapper/vg0-data"])
-    };
+    // With a report not read, no LV is seen, and the PV itself is passed
+    // over as a layer's member.
     let outcome = |vgs: &str, lvs: &str| {
-        let f = fake(vgs, lvs);
+        let f = pv_beside_root(vgs, lvs);
         let (c, v) = open(&f, &opts(&["vda"], &[]));
         if c == 0 {
             return "opened".to_string();
         }
         all_closed(&f, &["/dev/vda"]);
-        refusal(&v).0
+        let (code, text) = refusal(&v);
+        if code == "lvm_failed" {
+            assert!(text.contains("/dev/vda2") && text.contains(LOG), "{text}");
+        }
+        code
     };
     let vgs = lvm_vgs();
-    let lvs = r#"{"report":[{"lv":[{"vg_name":"vg0","lv_name":"data","segtype":"linear","lv_attr":"-wi-------","lv_uuid":"d1","pool_lv":"","thin_id":"","lv_size":"100","chunk_size":"0","lv_health_status":""}]}]}"#;
-    let none = |k: &str| format!(r#"{{"report":[{{"{k}":[]}}]}}"#);
     let got = [
-        outcome(&vgs, lvs),
-        outcome(&vgs[..30], lvs),
-        outcome(&vgs, &lvs[..60]),
+        outcome(&vgs, DATA_LV),
+        outcome(&vgs[..30], DATA_LV),
+        outcome(&vgs, &DATA_LV[..60]),
         outcome(&vgs, "{}"),
-        // A PV in no VG: a report with no rows, as LVM prints it.
-        outcome(&none("vg"), &none("lv")),
+        outcome(&vgs, r#"{"report":[{}]}"#),
+        // A PV in no VG.
+        outcome(&no_rows("vg"), &no_rows("lv")),
     ];
     assert_eq!(
         got,
         [
             "uncovered",
+            "lvm_failed",
             "lvm_failed",
             "lvm_failed",
             "lvm_failed",
@@ -2394,37 +2411,11 @@ fn an_lvm_report_that_cant_be_read_stops_the_run() {
 }
 
 #[test]
-fn btrfs_subvolumes_that_cant_be_listed_stop_the_run() {
+fn a_btrfs_default_subvolume_not_read_stops_the_run_where_it_decides_the_root() {
     let top = format!("{WORK}/top-FS1");
     let fstab = "UUID=FS1 / btrfs defaults 0 0\nUUID=BOOT /boot ext4 defaults 0 2\n";
-    let outcome = |f: Fake| {
-        let (c, v) = open(&f, &opts(&["vda"], &[]));
-        if c == 0 {
-            return format!(
-                "opened {}",
-                v.str_at(&["root", "subvol"]).unwrap_or_default()
-            );
-        }
-        all_closed(&f, &["/dev/vda"]);
-        refusal(&v).0
-    };
-    // Not listed, the snapshot nothing mounts isn't named (D8).
-    let list = btrfs_roots("ID 5 (FS_TREE)\n", "", &[(256, "@", "@")], 256)
-        .content(
-            "/dev/vda2",
-            &[
-                ("etc/fstab", fstab),
-                ("etc/os-release", "ID=arch\n"),
-                ("boot/.k", ""),
-            ],
-        )
-        .content("/dev/vda1", &[("grub/grub.cfg", "")])
-        .exact(
-            &format!("btrfs subvolume list -q {top}"),
-            Out::fail(1, "ERROR: can't perform the search"),
-        );
     // The default subvolume (@new) boots, and nothing else names it.
-    let def = |def: Out| {
+    let fake = |def: Out| {
         let mut f = btrfs_roots(
             "",
             "ID 256 gen 9 top level 5 parent_uuid - path @old\n\
@@ -2442,21 +2433,177 @@ fn btrfs_subvolumes_that_cant_be_listed_stop_the_run() {
         f.default_sub.insert("/dev/vda2".into(), "@new".into());
         f
     };
-    let got = [
-        outcome(list),
-        outcome(def(Out::text("ID 258 gen 9 top level 5 path @new\n"))),
-        outcome(def(Out::fail(1, "ERROR: failed to search"))),
-        outcome(def(Out::text("garbled\n"))),
-    ];
-    assert_eq!(
-        got,
-        [
-            "command_failed",
-            "opened @new",
-            "command_failed",
-            "command_failed"
-        ]
+    let f = fake(Out::text("ID 258 gen 9 top level 5 path @new\n"));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "subvol"]), Some("@new"));
+    for (def, why) in [
+        (Out::fail(1, "ERROR: failed to search"), "failed to search"),
+        (Out::text("garbled\n"), "it says \"garbled\""),
+    ] {
+        let f = fake(def.clone());
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        assert_eq!(c, 1, "{why}: opened");
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "command_failed", "{text}");
+        assert!(
+            text.contains("/dev/vda2") && text.contains(why) && text.contains(LOG),
+            "{text}"
+        );
+        all_closed(&f, &["/dev/vda"]);
+        // The kernel's line names @, the one root there: whatever the
+        // default is, it is that one.
+        let f = btrfs_roots(
+            "",
+            "ID 256 gen 9 top level 5 parent_uuid - path @\n\
+             ID 257 gen 9 top level 5 parent_uuid - path @home\n",
+            &[(256, "@", "@")],
+            256,
+        )
+        .exact(&format!("btrfs subvolume get-default {top}"), def);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.str_at(&["root", "subvol"]), Some("@"));
+        let notes = v.get_arr("notes").unwrap();
+        assert!(
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|n| n.contains("/dev/vda2's default btrfs subvolume") && n.contains(why)),
+            "{notes:?}"
+        );
+    }
+}
+
+/// The root on vda1 (ext4), and a btrfs of data on vda2, at /data.
+fn data_btrfs(root: bool) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+        .kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"))]);
+    let top = format!("{WORK}/top-FS1");
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(&["btrfs", "inspect-internal", "dump-super", "/dev/vda2"], "csum_type\t0 (crc32c)\nmagic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t1\n")
+        .text(&["btrfs", "subvolume", "get-default", &top], "ID 5 (FS_TREE)\n")
+        .exact(
+            &format!("btrfs subvolume list -q {top}"),
+            Out::fail(1, "ERROR: can't perform the search"),
+        )
+        .content("/dev/vda2", &[("m/x", "")]);
+    f = if root {
+        f.content(
+            "/dev/vda1",
+            &[
+                (
+                    "etc/fstab",
+                    "UUID=R1 / ext4 defaults 0 1\nUUID=FS1 /data btrfs defaults 0 0\n",
+                ),
+                ("etc/os-release", "ID=debian\n"),
+                ("data/.k", ""),
+            ],
+        )
+    } else {
+        f.content("/dev/vda1", &[("x", "")])
+    };
+    for d in ["/dev/vda1", "/dev/vda2"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    clean_ext(f, &["/dev/vda1"])
+}
+
+#[test]
+fn btrfs_subvolumes_that_cant_be_listed_go_through_allow_uncovered() {
+    let mut allow = opts(&["vda"], &[]);
+    allow.allow_uncovered = true;
+    let refused = |f: &Fake, o: &Opts, code: &str| {
+        let (c, v) = open(f, o);
+        assert_eq!(c, 1, "opened");
+        let (got, text) = refusal(&v);
+        assert_eq!(got, code, "{text}");
+        assert!(
+            text.contains("/dev/vda2's btrfs subvolumes can't be listed (exit 1: ERROR: can't perform the search)")
+                && text.contains(LOG),
+            "{text}"
+        );
+        all_closed(f, &["/dev/vda"]);
+    };
+    // It only names what isn't backed up.
+    refused(&data_btrfs(true), &opts(&["vda"], &[]), "uncovered");
+    let f = data_btrfs(true);
+    let (c, v) = open(&f, &allow);
+    ok_or_show(c, &v, &f);
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.contains("/dev/vda2's btrfs subvolumes can't be listed")),
+        "{notes:?}"
     );
+    // A root may be in one: none is found elsewhere, or its top level holds
+    // one too.
+    refused(&data_btrfs(false), &allow, "command_failed");
+    let f = data_btrfs(false).content(
+        "/dev/vda2",
+        &[("etc/fstab", ""), ("etc/os-release", "ID=arch\n")],
+    );
+    refused(&f, &allow, "command_failed");
+}
+
+#[test]
+fn a_zfs_bootfs_not_read_stops_the_run_where_it_decides_the_root() {
+    let bootfs = |f: Fake| {
+        f.exact(
+            "zpool get -H -o value bootfs rpool",
+            Out::fail(1, "cannot open 'rpool'"),
+        )
+    };
+    let o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+    // One dataset holds a system: bootfs can name no other.
+    let f = bootfs(zfs_fake("ONLINE"));
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    // rpool/ROOT/old holds one too, which bootfs may name.
+    let two = |f: Fake| {
+        let mut f = f
+            .text(
+                &[
+                    "zfs",
+                    "get",
+                    "-H",
+                    "-o",
+                    "value",
+                    "mountpoint",
+                    "rpool/ROOT/old",
+                ],
+                "/\n",
+            )
+            .content(
+                "rpool/ROOT/old",
+                &[("etc/fstab", ""), ("etc/os-release", "ID=void\n")],
+            );
+        f.zfs_mp.insert("rpool/ROOT/old".into(), ALT.into());
+        f
+    };
+    let f = two(zfs_fake("ONLINE"));
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    let f = bootfs(two(zfs_fake("ONLINE")));
+    let (c, v) = open(&f, &o);
+    assert_eq!(c, 1, "opened {:?}", v.str_at(&["root", "dataset"]));
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "command_failed", "{text}");
+    assert!(
+        text.contains("pool rpool's bootfs can't be read (exit 1: cannot open 'rpool')")
+            && text.contains("rpool/ROOT/void, rpool/ROOT/old")
+            && text.contains(LOG),
+        "{text}"
+    );
+    all_closed(&f, &["/dev/vda"]);
 }
 
 #[test]

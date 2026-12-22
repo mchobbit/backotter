@@ -452,7 +452,9 @@ hand, then `--only boot`.
   its bytes as a sparse image at `path`, which the backup makes; a raw
   volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
   prints it), which `load` then checks it by.  With `--repo`, `load`'s plan
-  first looks for every image in the snapshot.
+  first looks for every image in the snapshot; `--accept-empty VG/LV` lets a
+  raw volume without one come back empty.  The rescue stick's backup makes
+  these images itself.
   Any other without a `from` (ABRoot's other root, the datasets of a ZFS
   boot environment that isn't booted) is mounted at `path` for the backup as
   its `mount` says, read-only: by its `command` where it has one.

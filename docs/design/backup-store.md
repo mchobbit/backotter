@@ -81,6 +81,7 @@ against well over 100.
     repo/                          the restic/rustic repository
     backups.txt                    plain text, one line per snapshot (see below)
     README.txt                     hostname, OS, disks, how to restore this machine
+    raw-stored.tsv                 what the raw volumes' images took (stick-backup.md, "Raw volumes"), if any
     logs/<UTC stamp>/              each run's logs
 ```
 

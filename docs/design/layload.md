@@ -1046,7 +1046,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   encryption root's (by dataset) key or passphrase from a file, instead of a
   prompt.
 - `--accept-empty VG/LV`: an LV whose content the dump couldn't read
-  (inactive then, and not activated for the dump) comes back empty rather
+  (inactive then, and not activated for the dump), or a raw volume whose image
+  the backup hasn't (2026-12-22), comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
   time; a name that isn't such an LV is a problem.
 - `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2

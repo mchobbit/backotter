@@ -201,6 +201,12 @@ fn raw_write_script(
     )
 }
 
+/// VG/LV of raw volume DM (`Builder::raw_dms`), as --accept-empty names it.
+pub(crate) fn raw_lv(dm: &Value) -> Option<String> {
+    let part = |k: &str| dm.at(&["dm", k]).and_then(Value::as_str);
+    Some(format!("{}/{}", part("vg")?, part("lv")?))
+}
+
 /// The problem, TEXT, of LV FULL (VG/LV, BYTES long), whose content the dump
 /// couldn't read: one --accept-empty FULL answers.
 fn unread_problem(text: String, full: &str, bytes: u64) -> Problem {
@@ -211,7 +217,7 @@ fn unread_problem(text: String, full: &str, bytes: u64) -> Problem {
 
 impl Builder<'_> {
     /// The dm devices the dump took as raw volumes (`raw_volume` set).
-    fn raw_dms(&self) -> Vec<Value> {
+    pub(crate) fn raw_dms(&self) -> Vec<Value> {
         self.layout
             .arr(&["storage", "dm_devices"])
             .iter()
@@ -472,7 +478,9 @@ impl Builder<'_> {
                     .unwrap_or_default()
                     .to_string(),
             );
-            if thin_names.contains(&(vg.clone(), lv.clone())) {
+            if thin_names.contains(&(vg.clone(), lv.clone()))
+                || self.accepted.contains(&format!("{vg}/{lv}"))
+            {
                 continue;
             }
             let bytes = dm.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -622,7 +630,8 @@ impl Builder<'_> {
                             ));
                         }
                     }
-                    if let Some(dm_val) = dm.as_ref().filter(|_| is_raw) {
+                    let stored = is_raw && !self.accepted.contains(&full);
+                    if let Some(dm_val) = dm.as_ref().filter(|_| stored) {
                         out.push(write(dm_val, &dev, l.bytes, chunk));
                     } else if self.volatile(&name, &l.name) {
                         self.notes.push(format!("{full}: Qubes's volatile volume, made empty (Qubes makes it again at each start of its qube)"));
@@ -689,6 +698,90 @@ impl Builder<'_> {
             }
         }
         Ok(t)
+    }
+
+    /// Whether POOL of group VG holds what the restore writes to it once
+    /// --accept-empty brings some of its thin LVs back empty.  What shared
+    /// data through one of those shares nothing any more, and is written
+    /// whole: each LV that stays, of the same first origin, whose own origin
+    /// is none or empty now.  The source's use has the largest of them; the
+    /// others come on top.  Nor is it ever more than all that stay had
+    /// mapped.  A problem where that can't fit: the restore would fill the
+    /// pool with the disks already erased.  Only a note where the dump lacks
+    /// a figure, as `pool_use_note`.
+    pub(crate) fn pool_unshared(&mut self, vg: &Value, pool: &ThinPool) {
+        let name = s(vg, "name").unwrap_or_default();
+        let empty = |lv: &str| self.accepted.contains(&format!("{name}/{lv}"));
+        // (POOL's own snapshots have lost an origin already, `thin`.)
+        let Some(src) = thin_of(vg)
+            .ok()
+            .and_then(|t| t.pools.into_iter().find(|p| p.name == pool.name))
+        else {
+            return;
+        };
+        let origin = |lv: &str| {
+            let l = src.thins.iter().find(|l| l.name == lv)?;
+            l.origin.as_deref()
+        };
+        let mut trees: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for l in &src.thins {
+            if empty(&l.name) || l.origin.as_deref().is_some_and(|o| !empty(o)) {
+                continue;
+            }
+            let mut top = l.name.as_str();
+            for _ in &src.thins {
+                top = origin(top).unwrap_or(top);
+            }
+            trees.entry(top).or_default().push(&l.name);
+        }
+        trees.retain(|_, whole| whole.len() > 1);
+        if trees.is_empty() {
+            return;
+        }
+        let whole: Vec<&str> = trees.values().flatten().copied().collect();
+        let list = whole
+            .iter()
+            .map(|l| format!("{name}/{l}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let what = format!(
+            "thin pool {name}/{}: with what --accept-empty brings back empty, {list} share nothing any more and are written whole",
+            pool.name
+        );
+        let lvs = vg.get("logical_volumes").and_then(Value::as_array);
+        let mut mapped: BTreeMap<&str, u64> = BTreeMap::new();
+        for l in src.thins.iter().filter(|l| !empty(&l.name)) {
+            let lv = lvs
+                .into_iter()
+                .flatten()
+                .find(|x| s(x, "name").as_deref() == Some(l.name.as_str()));
+            if let Some(m) = lv.and_then(|x| x.get("mapped_bytes")?.as_u64()) {
+                mapped.insert(&l.name, m.min(l.bytes));
+            }
+        }
+        let known = src.thins.iter().filter(|l| !empty(&l.name)).count() == mapped.len();
+        let Some(used) = pool.data_used.filter(|_| known) else {
+            self.notes.push(format!(
+                "{what}; the dump doesn't say how much each of its LVs held, so whether that fits isn't known"
+            ));
+            return;
+        };
+        let more: u64 = trees
+            .values()
+            .map(|whole| {
+                let sizes = whole.iter().map(|l| mapped[l]);
+                sizes.clone().sum::<u64>() - sizes.max().unwrap_or(0)
+            })
+            .sum();
+        let need = (used + more).min(mapped.values().sum());
+        if need > pool.data_bytes {
+            let h = crate::report::human;
+            self.problems.push(format!(
+                "{what}: it may have to hold {}, more than the {} it is made with here, so the restore could fill it with the disks already erased: restore to a larger disk with --fit-largest, or choose a backup that has the missing volumes",
+                h(need),
+                h(pool.data_bytes)
+            ));
+        }
     }
 
     /// Whether every device of NAMES (one at least) is a raw volume.
@@ -770,13 +863,60 @@ impl Builder<'_> {
         out
     }
 
+    /// The raw volumes --accept-empty names, but for one whose image the
+    /// backup has (`rawlist::check`'s listing).  Without a listing all of
+    /// them: a stage after restore alone doesn't look, the restore stage
+    /// having looked, nor does `status`, which must find the LVs as
+    /// assemble made them; a run that should have looked is refused
+    /// (`accept_empty_unknown`).
+    fn unstored(&self) -> Vec<InactiveLv> {
+        let lv_of = |vg: &str, lv: &str| -> Option<Value> {
+            self.layout
+                .arr(&["storage", "lvm", "volume_groups"])
+                .iter()
+                .find(|g| s(g, "name").as_deref() == Some(vg))?
+                .get("logical_volumes")
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|l| s(l, "name").as_deref() == Some(lv))?
+                .at(&["segments", "0"])
+                .cloned()
+        };
+        let mut out = Vec::new();
+        for d in self.raw_dms() {
+            let image = d.at(&["raw_volume", "image"]).and_then(Value::as_str);
+            let there = |l: &super::rawlist::Listing| image.is_some_and(|i| l.holds(i));
+            let Some(full) = raw_lv(&d).filter(|f| self.opts.accept_empty.contains(f)) else {
+                continue;
+            };
+            let Some((vg, lv)) = full.split_once('/') else {
+                continue;
+            };
+            if self.opts.raw_images.as_ref().is_some_and(there) {
+                continue;
+            }
+            let seg = lv_of(vg, lv).unwrap_or(Value::Null);
+            let thin = s(&seg, "type").as_deref() == Some("thin");
+            out.push(InactiveLv {
+                vg: vg.to_string(),
+                lv: lv.to_string(),
+                bytes: d.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                kind: if thin { "thin" } else { "striped" }.into(),
+                skip: false,
+                origin: s(&seg, "origin").filter(|_| thin),
+            });
+        }
+        out
+    }
+
     /// Each LV of `unread`: a problem, as a thin one would come back empty,
     /// and a linear or striped one (made by vgcfgrestore) holding whatever
     /// its new place on the disks held; with --accept-empty a note of what
-    /// comes back instead.  One --accept-empty names that isn't among them
-    /// is a problem.
+    /// comes back instead, as for each of `unstored`.  One --accept-empty
+    /// names that isn't among them is a problem.
     pub(crate) fn unread_problems(&mut self) {
-        let found = self.unread();
+        let mut found = self.unread();
+        found.extend(self.unstored());
         let h = crate::report::human;
         for l in &found {
             let full = format!("{}/{}", l.vg, l.lv);
@@ -823,6 +963,25 @@ impl Builder<'_> {
     pub(crate) fn accept_empty_unknown(&mut self, named: &[&str], devs: &[&str]) {
         let found = self.unread();
         for full in &self.opts.accept_empty {
+            // A raw volume: only one the backup hasn't (`unstored`).
+            if let Some(d) = self
+                .raw_dms()
+                .iter()
+                .find(|d| raw_lv(d).as_deref() == Some(full.as_str()))
+            {
+                let image = d.at(&["raw_volume", "image"]).and_then(Value::as_str);
+                let image = image.unwrap_or("none");
+                match &self.opts.raw_images {
+                    Some(l) if l.holds(image) => self.problems.push(format!(
+                        "--accept-empty {full}: its raw image {image} is in the backup, so it comes back with its content: leave --accept-empty {full} out"
+                    )),
+                    None if super::rawlist::before_restore(self.opts) => self.problems.push(format!(
+                        "--accept-empty {full}: a raw volume, which comes back from its image {image} where the backup has it, and this run couldn't look whether it does: that takes --repo, --password-file and a listing that works"
+                    )),
+                    _ => {}
+                }
+                continue;
+            }
             if self.accepted.contains(full)
                 || named.contains(&full.as_str())
                 || devs.contains(&full.as_str())
@@ -853,8 +1012,9 @@ impl Builder<'_> {
     pub(crate) fn accepted_wipes(&self, vg: &Value) -> Vec<Cmd> {
         let name = s(vg, "name").unwrap_or_default();
         let mut out = Vec::new();
-        for l in self
-            .unread()
+        let mut lvs = self.unread();
+        lvs.extend(self.unstored());
+        for l in lvs
             .iter()
             .filter(|l| l.kind == "striped" && l.vg == name)
             .filter(|l| self.accepted.contains(&format!("{}/{}", l.vg, l.lv)))
@@ -1072,7 +1232,9 @@ impl Builder<'_> {
     pub(crate) fn qubes_note(&mut self) {
         let raw = self.raw_dms();
         let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for d in &raw {
+        // (Not those --accept-empty brings back empty.)
+        let empty = |d: &Value| raw_lv(d).is_some_and(|f| self.accepted.contains(&f));
+        for d in raw.iter().filter(|d| !empty(d)) {
             if let Some(q) = d.at(&["raw_volume", "qube"]).and_then(Value::as_str) {
                 by.entry(q.to_string()).or_default().push(
                     d.at(&["dm", "lv"])

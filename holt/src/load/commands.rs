@@ -1024,9 +1024,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     }
     b.btrfs_plans();
     b.btrfs_twin_problems();
-    b.qubes_note();
     b.qubes_problems();
     b.unread_problems();
+    b.qubes_note();
     b.thin_problems();
     b.rawpart_problems();
     b.dmcrypt_problems();
@@ -5484,6 +5484,7 @@ impl Builder<'_> {
             };
             out.extend(auto_off(&p.name));
             out.extend(super::rawvol::pool_use_note(&name, p, &mut self.problems));
+            self.pool_unshared(vg, p);
             for l in &p.thins {
                 // A thin snapshot waits for its origin's content: the restore
                 // stage makes it (load/rawvol.rs).
@@ -9072,6 +9073,17 @@ impl Builder<'_> {
             }
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
+            let raw_lv = self
+                .raw_dms()
+                .iter()
+                .find(|d| s(d, "name").as_deref() == Some(&src))
+                .and_then(super::rawvol::raw_lv);
+            if let Some(lv) = raw_lv.filter(|f| self.accepted.contains(f)) {
+                self.notes.push(format!(
+                    "fstab's {file} is on {src} ({lv}), which comes back empty (--accept-empty): not mounted for the restore; the restored fstab still names it, so make its filesystem, or take that line out, before starting the restored system"
+                ));
+                continue;
+            }
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
                 self.notes.push(format!(
                     "fstab's {file} is on {src}, a raw volume: written from its image by the restore stage, not mounted for the restore"

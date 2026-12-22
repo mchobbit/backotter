@@ -278,6 +278,48 @@ fn qubes_guest() {
             b.notes
         );
     }
+
+    // One the backup hasn't, accepted empty: not counted among the images,
+    // and an fstab line of its own says what is left to do.
+    let mut v = v;
+    let work = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .find(|d| d.at(&["dm", "lv"]).and_then(Value::as_str) == Some("vm-work-private"))
+        .map(|d| s(d, &["name"]).to_string())
+        .unwrap();
+    let mut line = v.at(&["storage", "fstab", "0"]).unwrap().clone();
+    for (k, x) in [
+        ("spec", "/dev/qubes_dom0/vm-work-private"),
+        ("file", "/work"),
+        ("resolves_to", work.as_str()),
+    ] {
+        line.put(k, x);
+    }
+    let Some(Value::Arr(fstab)) = v.at_mut(&["storage", "fstab"]) else {
+        unreachable!()
+    };
+    fstab.push(line);
+    let stored = qubes_plan(&v).notes;
+    let empty = qubes_plan_with(&v, &["--accept-empty", "qubes_dom0/vm-work-private"]).notes;
+    for (notes, count, fstab) in [
+        (
+            &stored,
+            "Qubes: 25 volumes of 10 qubes ",
+            "a raw volume: written from its image",
+        ),
+        (
+            &empty,
+            "Qubes: 24 volumes of ",
+            "the restored fstab still names it",
+        ),
+    ] {
+        assert!(notes.iter().any(|x| x.starts_with(count)), "{notes:?}");
+        let work: Vec<&String> = notes
+            .iter()
+            .filter(|x| x.starts_with("fstab's /work "))
+            .collect();
+        assert!(work.len() == 1 && work[0].contains(fstab), "{work:?}");
+    }
 }
 
 /// LVs nothing read: inactive, and not among those lvs lists (as another
@@ -355,14 +397,21 @@ fn qubes_inactive_lvs() {
     );
     assert!(!asm.contains("qubes_dom0-vm--vault"), "{asm}");
     // A name that isn't such an LV: one that was read, one that isn't there.
-    for bad in ["qubes_dom0/vm-work-private", "qubes_dom0/vm-nope"] {
+    for (bad, why) in [
+        (
+            "qubes_dom0/vm-work-private",
+            "a raw volume, which comes back from its image /.bko-holt/raw/qubes_dom0/vm-work-private.img where the backup has it, and this run couldn't look whether it does: that takes --repo, --password-file and a listing that works",
+        ),
+        (
+            "qubes_dom0/vm-nope",
+            "not an LV whose content the dump couldn't read; those are qubes_dom0/swap, qubes_dom0/vm-vault-private",
+        ),
+    ] {
         let mut a = args.to_vec();
         a.extend(["--accept-empty", bad]);
         assert_eq!(
             qubes_plan_with(&v, &a).problems,
-            vec![format!(
-                "--accept-empty {bad}: not an LV whose content the dump couldn't read; those are qubes_dom0/swap, qubes_dom0/vm-vault-private"
-            )]
+            vec![format!("--accept-empty {bad}: {why}")]
         );
     }
 
@@ -528,12 +577,13 @@ fn inactive_lvs_read() {
             && rs.contains("--chunk 65536 /dev/mapper/qubes_dom0-vm--vault--private;"),
         "{rs}"
     );
-    // The dump activated it: no word of --accept-empty's.
+    // The dump activated it, so it is a raw volume: --accept-empty's only
+    // where the backup hasn't its image, which this plan didn't look for.
     assert!(
         qubes_plan_with(&v, &["--accept-empty", "qubes_dom0/vm-vault-private"])
             .problems
             .iter()
-            .any(|p| p.ends_with("this layout has none"))
+            .any(|p| p.contains("this run couldn't look whether it does"))
     );
 
     // The linear one holding ext4: raw, written with the linear ones.

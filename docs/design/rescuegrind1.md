@@ -175,9 +175,9 @@ classes.json widens `holt.img_panel`; no holt cell keys on classes.json.
 ### 4.3 L3: stick flows (Linux first)
 
 The stick tools ship on the Linux image only (2.23).
-- `stick-backup-qemu.py` Q1-Q42 on the grind image: backup at boot, restore
+- `stick-backup-qemu.py` Q1-Q44 on the grind image: backup at boot, restore
   at boot, the config partition, wrong password, stick pulled mid-backup,
-  the stacks and degraded cases (Q35-Q42).
+  the stacks and degraded cases (Q35-Q42) and raw volumes (Q43, Q44).
 - stick-stacks' round trips (stick-stacks.md "Tests"): LUKS+LVM, LVM, btrfs,
   md, debian13-stack, ZFS; degraded arrays and pools; a `blkdebug` member
   ending PARTIAL.
@@ -1172,7 +1172,7 @@ only; no host touched.
   `rg l3 P` refuses the other six (D2: when their images carry the tools).
 - **Parts** (`--parts`, default all three):
   - `stick`: the tree's `stick-backup-qemu.py` on the grind test image,
-    cases Q1-Q42 (its `ALL` and `STACK_CASES`, held to the script's own lists
+    cases Q1-Q44 (its `ALL` and `STACK_CASES`, held to the script's own lists
     by a test; its order puts Q5, Q21-Q26 early, CLAUDE.md:107-108), guests
     `vms/ubuntu26-uefi` and `vms/ubuntu26-luks`. Q18's other image is the
     farm's current Linux test image, copied into the RAM dir (sha256

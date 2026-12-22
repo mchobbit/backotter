@@ -2036,7 +2036,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   Review then plans again and lists it under Changes.  Another snapshot
   or machine asks again.
 - `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
-  needs.  No fix: another snapshot.
+  needs.  No fix: another snapshot.  (One with an `lv` can be answered by
+  `--accept-empty` its `lv` since 2026-12-22, as `lv_unread`; bko-rescue
+  doesn't offer that yet.)
 - The reformat refusals: plan problems with `--reformat`.  No fix: shown
   on Advanced, where another type can be chosen.
 - `wrong_passphrase`: not bko-holt's code but bko-rescue's reading of a

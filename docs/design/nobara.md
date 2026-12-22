@@ -318,6 +318,7 @@ review. ultramarine.md and zimaos.md record the same gap.
   bs1-restore holds
   each restored LV to that SHA-256 before it excuses the diff's removals
   under `.bko-holt/raw`.
+  bko-stick-backup streams it the same way (stick-backup.md, "Raw volumes").
 - **G7, the A100 run of 2026-12-13:** phase 1 then still staged a sparse
   copy of the LV on mybig512 and backed the copy up. The reserve holds old
   LUKS ciphertext, which neither the sparse copy nor the repository can

@@ -246,7 +246,8 @@ pub struct Options {
     /// (layout.rs `only_pools`).  Empty: every pool.
     pub pools: Vec<String>,
     /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
-    /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
+    /// (inactive then), or a raw volume whose image the backup hasn't, may
+    /// come back empty (load/rawvol.rs), or a mounted
     /// device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
     /// whose only copy a target holds may be made anew, empty
@@ -461,11 +462,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     lines).  Linux layouts only; plan says what changes
   --accept-empty VG/LV
                     an LV that wasn't active when the dump was made, so that
-                    nothing read its content, comes back empty rather than
+                    nothing read its content, or a raw volume whose image
+                    isn't in the backup (--repo), comes back empty rather than
                     being a problem: a thin LV with nothing in it, a linear
                     or striped one with its old signatures cleared, a thin
                     snapshot as an empty thin LV of its own; plan says which.
-                    An LV whose content was read can't be named, but for:
+                    An LV whose content the backup has can't be named, but for:
   --accept-empty DEV
                     a partition, volume or disk (sda3, sd0d, vg/data) that
                     the system mounts and that bko-holt recognised nothing on

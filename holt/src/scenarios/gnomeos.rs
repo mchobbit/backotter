@@ -297,6 +297,14 @@ fn gnomeos_guest() {
     );
     assert_eq!(crate::load::gnomeos::esp_at(&v).as_deref(), Some("/boot"));
 
+    // A raw partition never comes back empty, whoever asks.
+    let b = plan(&v, &["--accept-empty", "vda2"]);
+    assert!(
+        b.problems.len() == 1 && b.problems[0].starts_with("--accept-empty vda2: "),
+        "{:?}",
+        b.problems
+    );
+
     let b = plan(&v, &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let part = stage(&b, Stage::Partition);

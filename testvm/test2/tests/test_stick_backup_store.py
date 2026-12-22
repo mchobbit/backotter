@@ -218,7 +218,7 @@ class BkoHoltDir(unittest.TestCase):
     alone: kept (less what load never restores and the paths the snapshot adds
     its own at) exactly when the layout has raw volumes, else left out."""
 
-    def run_block(self, src_entries, raw_volumes, stacked="no"):
+    def run_block(self, src_entries, raw_volumes, stacked="no", link=None):
         t = Path(tempfile.mkdtemp(prefix="bko-holt-dir-"))
         self.addCleanup(shutil.rmtree, t, True)
         src = t / "src [x]"
@@ -230,6 +230,8 @@ class BkoHoltDir(unittest.TestCase):
             else:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("x")
+        if link is not None:
+            (src / ".bko-holt" / "raw").symlink_to(link)
         dm = [{"name": "dm-1", "raw_volume": {"image": "/.bko-holt/raw/vg/lv.img"} if raw_volumes else None}]
         (t / "layout.json").write_text(json.dumps({"format": "bko-holt", "storage": {"dm_devices": dm}}))
         text = SCRIPT.read_text()
@@ -261,6 +263,15 @@ class BkoHoltDir(unittest.TestCase):
         g = "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")
         self.assertIn(g + "/source-open.json", opts)
         self.assertIn("WARNING: the installed system's own /.bko-holt/source-open.json is left out", out)
+
+    def test_a_raw_that_isnt_a_directory_is_left_out(self):
+        # It would take the images' place when their snapshots are merged in.
+        for target in (None, ".", "nowhere"):
+            opts, out, src = self.run_block([".bko-holt/raw"] if target is None else [".bko-holt/notes"], raw_volumes=True,
+                                            link=target)
+            g = "!%s/.bko-holt/raw" % str(src).replace("[", "\\[").replace("]", "\\]")
+            self.assertIn(g, opts, target)
+            self.assertIn("WARNING: the installed system's own /.bko-holt/raw isn't a directory", out)
 
     def test_a_bko_holt_that_isnt_a_directory_is_left_out(self):
         opts, out, src = self.run_block([".bko-holt"], raw_volumes=True)

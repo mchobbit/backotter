@@ -1159,7 +1159,7 @@ def walk(v):
 walk(json.load(open(sys.argv[1])))' "$1"
 }
 
-# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR: the restored
+# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR [RAW]: the restored
 # TREE against the snapshot, by metadata only (stick-restore-boot.md, D8):
 # each entry's name, type (a link's target, a device's number), a file's
 # size, mode, owner and group (as numbers) and mtime.  Not the content:
@@ -1175,7 +1175,9 @@ walk(json.load(open(sys.argv[1])))' "$1"
 # Expected, and listed as such: what the snapshot has that a restore never
 # makes (sockets); owners and modes on FAT, which keeps none, and its mtimes
 # to its 2 s; a FAT root's times, which it doesn't keep; the backup tool's
-# own /.bko-holt (its system.json), which load leaves out; what is mounted
+# own /.bko-holt (its system.json), which load leaves out (all of it, but of a
+# layout with raw volumes, as RAW, bko-store raw-of's line, says: its own files
+# and the images alone; the folder and its raw/ may come back); what is mounted
 # over TREE that isn't a block device's (a bind of the rescue system's /dev,
 # /proc, ...; an inactive ZFS boot environment's dataset); and load's own
 # mount points for those boot environments under /run/bko-be (/var/run on
@@ -1186,18 +1188,28 @@ walk(json.load(open(sys.argv[1])))' "$1"
 # compare-expected.txt, a line each, and prints the totals.  Returns 0 when
 # nothing is unexpected, 1 when something is, 2 when it couldn't compare.
 meta_compare() {
-    local repo=$1 pw=$2 snap=$3 tree=${4%/} out=$5
+    local repo=$1 pw=$2 snap=$3 tree=${4%/} out=$5 raw=${6:-}
     # None when TREE isn't a mount point; then nothing is mounted over it.
     findmnt -R -nro TARGET,FSTYPE,SOURCE "$tree" >"$out/compare-mounts.txt" 2>>"$LOG" || : >"$out/compare-mounts.txt"
     python3 -c '
 import calendar, io, json, re, subprocess, sys
 
 rustic, repo, pw, snap, tree, out = sys.argv[1:7]
+raw = sys.argv[7].split()
 FAT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}
 CAP = 20000
 # The directory bko-holt load mounts the inactive ZFS boot environments in for
 # the restore (zfs_be.rs BE_DIR, ILLUMOS_BE_DIR), relative to TREE.
 BE_DIRS = ("run/bko-be", "var/run/bko-be")
+# What load leaves out of the backup tool files (load/commands.rs, bko_globs;
+# load/rawvol.rs, raw_globs): these paths with all below them, and what is
+# below RAW_DIRS.
+TOOL, RAW_DIRS = [".bko-holt"], []
+if "raw_volumes=yes" in raw:
+    TOOL = [".bko-holt/luks-headers", ".bko-holt/system.json", ".bko-holt/source-open.json"]
+    RAW_DIRS = [".bko-holt/raw"]
+    if "raw_partitions=yes" in raw:
+        TOOL.append(".bko-holt/rawpart")
 
 def unescape(s):
     return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
@@ -1323,7 +1335,7 @@ def compare(r, s, l):
     if r in virtual:
         note(expected, r, "mounted over (%s), not the restored system" % virtual[r])
         return
-    if r == ".bko-holt" or r.startswith(".bko-holt/"):
+    if under(r, TOOL) or below(r, RAW_DIRS):
         # The backup tool files (its system.json, docs/design/backup-store.md):
         # in the snapshot, never restored.
         if l is None:
@@ -1332,7 +1344,11 @@ def compare(r, s, l):
             note(unexpected, r, "restored, but it is a backup tool file, which a restore leaves out")
         return
     if l is None:
-        if s["kind"][0] == "socket":
+        # Load makes the two folders for its raw volumes, but for those of a
+        # disk left out of the restore; neither is the installed system.
+        if RAW_DIRS and r in (".bko-holt", ".bko-holt/raw"):
+            note(expected, r, "a backup tool folder")
+        elif s["kind"][0] == "socket":
             note(expected, r, "a socket: a restore never makes one")
         else:
             note(unexpected, r, "in the backup, not restored (%s)" % s["kind"][0])
@@ -1401,5 +1417,5 @@ for line in unexpected[:20]:
 if len(unexpected) > 20:
     print("  ... and %d more (compare-unexpected.txt)" % (len(unexpected) - 20))
 sys.exit(1 if unexpected else 0)
-' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out"
+' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out" "$raw"
 }

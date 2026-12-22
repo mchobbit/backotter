@@ -8,9 +8,15 @@
 //!   escapes undone: the label as it is, lsblk's `LABEL`), else
 //!   `ID_FS_LABEL`;
 //! - its type: udev's `ID_FS_TYPE`;
-//! - the serial of the disk it is on: udev's `ID_SERIAL_SHORT` of the
-//!   whole disk (lsblk's `SERIAL`), else of the partition, else the
-//!   disk's sysfs `device/serial`.
+//! - the serial of the disk it is on, as lsblk's `SERIAL` picks it: the
+//!   whole disk's udev `ID_SCSI_SERIAL`, else `ID_SERIAL_SHORT`, else
+//!   `ID_SERIAL` (on a USB or SCSI bridge the first two often differ),
+//!   else the partition's the same way, else the disk's sysfs
+//!   `device/serial`.
+//!
+//! bko-rescue compares them as bko-store cleans them (white space
+//! squeezed, at most 64 characters) and a type by lsblk's name for it
+//! (`lsblk_type`), so the values here are kept as they are.
 //!
 //! Each is null when it can't be told: a file system on a device mapper
 //! or md device names no disk's serial, and a machine without udev's
@@ -63,6 +69,24 @@ fn unescape(s: &str) -> Option<String> {
         .filter(|v| !v.trim().is_empty() && !v.chars().any(char::is_control))
 }
 
+/// The disk serial udev's record of DEVNO gives, in lsblk's order.
+fn serial(root: &Path, devno: &str) -> Option<String> {
+    ["ID_SCSI_SERIAL", "ID_SERIAL_SHORT", "ID_SERIAL"]
+        .iter()
+        .find_map(|k| udev(root, devno, k))
+}
+
+/// A file system type by lsblk's name for it: a mount's `ntfs3` is
+/// `ntfs`, its `msdos` `vfat` (the type from mountinfo, when udev has
+/// none).
+pub fn lsblk_type(t: &str) -> String {
+    match t {
+        "ntfs3" => "ntfs".into(),
+        "msdos" => "vfat".into(),
+        _ => t.to_string(),
+    }
+}
+
 /// The device the file system of UUID is on, under ROOT: its kernel name
 /// (`sdb1`), through `/dev/disk/by-uuid`.
 fn device_name(root: &Path, uuid: &str) -> Option<String> {
@@ -101,8 +125,8 @@ pub fn facts(root: &Path, uuid: &str) -> DriveFacts {
             let ddev = std::fs::read_to_string(d.join("dev"))
                 .ok()
                 .map(|s| s.trim().to_string());
-            ddev.and_then(|n| udev(root, &n, "ID_SERIAL_SHORT"))
-                .or_else(|| udev(root, &devno, "ID_SERIAL_SHORT"))
+            ddev.and_then(|n| serial(root, &n))
+                .or_else(|| serial(root, &devno))
                 .or_else(|| {
                     std::fs::read_to_string(d.join("device/serial"))
                         .ok()
@@ -110,8 +134,7 @@ pub fn facts(root: &Path, uuid: &str) -> DriveFacts {
                         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
                 })
         }
-        None => udev(root, &devno, "ID_SERIAL_SHORT")
-            .or_else(|| read(root, &format!("{class}/device/serial"))),
+        None => serial(root, &devno).or_else(|| read(root, &format!("{class}/device/serial"))),
     };
     DriveFacts {
         label,
@@ -261,6 +284,28 @@ mod tests {
             (f.serial.as_deref(), f.fstype.as_deref()),
             (Some("SC"), Some("exfat"))
         );
+    }
+
+    #[test]
+    fn the_serial_lsblk_shows() {
+        // A USB bridge: SCSI's serial first, as lsblk's SERIAL; else the
+        // short one, else the long.
+        let r = root("scsi");
+        usb_disk(
+            &r.0,
+            "E:ID_FS_TYPE=ext4\n",
+            "E:ID_SERIAL=WD_Elements_25A3_575831\nE:ID_SERIAL_SHORT=575831\nE:ID_SCSI_SERIAL=WX12\n",
+        );
+        assert_eq!(facts(&r.0, "U").serial.as_deref(), Some("WX12"));
+        let r = root("long");
+        usb_disk(&r.0, "", "E:ID_SERIAL=WD_Elements_25A3_575831\n");
+        assert_eq!(
+            facts(&r.0, "U").serial.as_deref(),
+            Some("WD_Elements_25A3_575831")
+        );
+        assert_eq!(lsblk_type("ntfs3"), "ntfs");
+        assert_eq!(lsblk_type("msdos"), "vfat");
+        assert_eq!(lsblk_type("ext4"), "ext4");
     }
 
     #[test]

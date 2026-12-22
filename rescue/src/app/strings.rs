@@ -119,12 +119,33 @@ pub fn drive_no_backups(name: &str, drive: &str, disk: &str) -> String {
 pub fn drive_several(name: &str, drive: &str, n: usize) -> String {
     format!("{n} drives plugged in look like {drive}, and each holds backups of {name}.\n\nUnplug all but the one to restore from, then choose Look again.")
 }
+/// The drive's file system is here, on DISK, but couldn't be mounted
+/// read-only (bko-store's reason WHY).
+pub fn drive_cant_read(name: &str, drive: &str, disk: &str, why: Option<&str>) -> String {
+    let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+    format!("{drive} is plugged in ({disk}), but this computer can't read it without changing it{why}, so {name}'s backups on it can't be opened.\n\nType the location of the backups' folder, or open the shell to look at the drive.")
+}
+/// Two or more file systems here have the drive's UUID (a copy of it
+/// plugged in beside it): which holds the newest backups can't be told.
+pub fn drive_copies(name: &str, drive: &str, disks: &[String]) -> String {
+    let list: Vec<String> = disks.iter().map(|d| format!("  {d}")).collect();
+    format!("{} drives plugged in are {drive}, or copies of it (one file system UUID):\n{}\n\nbko-rescue doesn't guess which holds {name}'s newest backups.  Unplug all but the one to restore from, then choose Look again.", disks.len(), list.join("\n"))
+}
 pub fn drive_cant_look(name: &str, drive: &str) -> String {
     format!("{name}'s backups are on {drive}, but this stick can't look for drives: it has no bko-store.\n\nType the location of the backups' folder on the drive instead.")
 }
 /// The password screen for a machine whose drive was found.
 pub fn kept_on_drive(name: &str, disk: &str, url: &str) -> String {
     format!("{name}'s backups are on {disk}, read without being changed, in this folder:\n  {url}")
+}
+/// The same, the drive mounted read-write before bko-rescue looked (from
+/// the shell): bko-rescue only reads it, but can't say nothing changes it.
+pub fn kept_on_drive_rw(name: &str, disk: &str, url: &str) -> String {
+    format!("{name}'s backups are on {disk}, in this folder:\n  {url}\n\nThe drive was mounted read-write, not by bko-rescue.  bko-rescue only reads the backups, but whatever mounted it may change it.")
+}
+/// A drive found by its label and serial, not its UUID.
+pub fn drive_guessed(uuid: &str) -> String {
+    format!("This drive was found by its label and serial, not by its file system (the stick names UUID {uuid}): it may be a copy, or a drive formatted since.  Go back if it isn't the one to restore from.")
 }
 
 // ---- An old stick's folder (scan.rs) ----
@@ -1959,6 +1980,11 @@ mod tests {
             drive_several("lovelace", "the drive labelled BKO (ext4)", 2),
             drive_cant_look("lovelace", "the drive labelled BKO (ext4)"),
             kept_on_drive("lovelace", "WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4/backotter/machines/x/repo"),
+            kept_on_drive_rw("lovelace", "WD Elements 25A3, 4.00 TB", "/mnt/backotter/machines/x/repo"),
+            drive_guessed("1b2c3d4e-0000-4000-8000-000000000001"),
+            drive_cant_read("lovelace", "the drive labelled BKO (xfs)", "/dev/sdb1", Some("mount: wrong fs type")),
+            drive_cant_read("lovelace", "the drive labelled BKO (xfs)", "/dev/sdb1", None),
+            drive_copies("lovelace", "the drive labelled BKO (ext4)", &["WD Elements 25A3, 4.00 TB".to_string(), "/dev/sdc1".to_string()]),
             opening_store("lovelace", "WD Elements 25A3, 4.00 TB"),
             which_store_text(2),
             layout_from_old(Some("22 Nov 2026 01:00 UTC")),

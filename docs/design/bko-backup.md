@@ -1870,9 +1870,11 @@ stick.rs, scan.rs, `Step::Drive` in app/mod.rs).*  Where this spec left
 it open:
 - The hints: the label is udev's `ID_FS_LABEL_ENC` with its escapes
   undone (the label as lsblk's `LABEL` shows it), else `ID_FS_LABEL`; the
-  serial the whole disk's `ID_SERIAL_SHORT` (lsblk's `SERIAL`), else the
-  partition's, else sysfs's `device/serial`; the type udev's `ID_FS_TYPE`,
-  else the mount's.  Each is null when it can't be told (a file system on
+  serial as lsblk's `SERIAL` picks it, the whole disk's `ID_SCSI_SERIAL`,
+  else `ID_SERIAL_SHORT`, else `ID_SERIAL` (review, 2026-12-22: on a USB
+  bridge the first two differ), else the partition's the same way, else
+  sysfs's `device/serial`; the type udev's `ID_FS_TYPE`, else the mount's
+  by lsblk's name for it (`ntfs3` is `ntfs`, `msdos` `vfat`).  Each is null when it can't be told (a file system on
   device mapper or md names no disk's serial).  A run says once, before
   the backup, how system.json names the drive; setup says it after the
   drive is mounted, and names the repository by its path on the drive.
@@ -1888,21 +1890,43 @@ it open:
   none).  Chosen, it goes to a step of its own before the password:
   `bko-store scan` (once a session, as Type a location runs it: every file
   system read-only, no replay, under `/run/bko-store/<tty>`), then the
-  store whose device `/dev/disk/by-uuid/UUID` names (both sides' links
-  resolved), else, with no such link, the one store whose label and disk
-  serial are the drive's (each hint it has, and the type when both name
-  one).  The store must list the machine's repository at `path`.  Found:
+  stores whose file system has the UUID, as the scan names each store's
+  (lsblk's `UUID`, so any member of a multi-device btrfs; a scan from
+  before 2026-12-22 named none, and then the store whose device
+  `/dev/disk/by-uuid/UUID` names, both sides' links resolved), else, with
+  no store, skipped file system or link with the UUID, the one store
+  whose label and disk serial are the drive's (each hint it has, and the
+  type when both name one; compared as bko-store cleans them, white
+  space squeezed and at most 64 characters, a type's other names taken
+  as one).  The store must list the machine's repository at `path`.
+  Two file systems with the UUID (a dd copy or offsite clone plugged in
+  beside it, the same repository ID) are never chosen between: when
+  more than one holds the repository, or one does and another with the
+  UUID couldn't be read (the scan's `skipped`, now with each one's UUID:
+  an XFS copy the kernel refuses, a btrfs copy, which the scan tells from
+  another member by its device UUID, `UUID_SUB`, and skips as a copy),
+  "The backup drive" lists them and asks for all but one to be unplugged
+  (review, 2026-12-22).  Found:
   on to the password, which says the disk, the repository's ID checked
-  against the stick's as for any other; Back from it is Machine, and
+  against the stick's as for any other.  It says the drive is "read
+  without being changed" only when its mount is read-only: the scan's
+  own, or one it reused that mountinfo says is (the store's new
+  `read_only`); a drive mounted read-write before (from the shell) is
+  said to be, as bko-rescue only reads it but can't promise more.  A
+  drive found by its hints says so: its UUID isn't the one the stick
+  names, so it may be a copy or a drive formatted since; Back from it is Machine, and
   `bko-store release --keep` keeps that mount for the restore (a release
 that keeps another, a target chosen since, forgets where the drive was,
 so it is looked for again).  Not
   found: "The backup drive" says it isn't plugged in or can't be read
   (plug it in, Look again: the scan's mounts released and looked for
   anew), or that it is plugged in but the backups aren't on it, or that
-  several drives fit the hints, or that the stick has no bko-store; with
-  Type a location, the shell and Back.  A UUID that names a device here
-  is taken as the drive: the hints are never tried past it.
+  it is plugged in but couldn't be mounted read-only (the scan's reason),
+  or that it and copies of it are plugged in, or that several drives fit
+  the hints, or that the stick has no bko-store; with Type a location,
+  the shell and Back.  A UUID that is here (a store, a skipped file
+  system or the link) is taken as the drive: the hints are never tried
+  past it.
 - Older system.json files, with bko-backup's own
   `/run/bko-backup/target/...` path, still load: no drive, read as an
   absolute path as before, the password then finding "no backups at that
@@ -1918,11 +1942,16 @@ so it is looked for again).  Not
   snapshot's system.json and bko-holt's row for bko-rescue);
   holt/src/stick.rs (`a_local_repositorys_drive_is_passed_on`);
   rescue/src/app/drive.rs (by UUID, a mapper name, by the hints, several,
-  none), stick.rs (the row read, refusals, the old path),
-  app/tests/found.rs (found by UUID and opened read-only, asked for then
-  found by its label after Look again, here without the backups, Back,
-  no bko-store, the old private path as before; goldens
-  `app-drive-missing`, `app-password-drive`).
+  none; the scan's UUID, copies, unreadable, the hints cleaned),
+  scan.rs (a store's UUID and read-only, the skipped list), stick.rs (the
+  row read, refusals, the old path), app/tests/found.rs (found by UUID and
+  opened read-only, asked for then found by its label after Look again,
+  here without the backups, Back, no bko-store, the old private path as
+  before, a copy beside it, unreadable, found by its hints or mounted
+  read-write; goldens `app-drive-missing`, `app-password-drive`);
+  testvm/test2/tests/test_stick_backup_store.py (the scan's UUID and
+  read-only, a btrfs copy skipped, mountinfo's read-only);
+  testvm/rescue/holt_schema.py checks `repository.drive`'s shape.
 
 ## Stick update
 

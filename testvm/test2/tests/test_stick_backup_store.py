@@ -458,6 +458,17 @@ mkdir -p "$last/backotter/machines/%(u)s/repo" && echo '{"format": "backotter-st
 echo x >"$last/backotter/machines/%(u)s/repo/config"
 """ % {"t": self.t, "u": UUID})
         exe(b / "umount", "#!/bin/sh\necho \"umount $*\" >>%s/calls\n" % self.t)
+        # blkid: a btrfs device's own UUID from t/subs.json, else nothing
+        # (never the host's real blkid on a made-up device).
+        exe(b / "blkid", """#!/usr/bin/env python3
+import json, sys
+try:
+    subs = json.load(open("%s/subs.json"))
+except OSError:
+    sys.exit(2)
+v = subs.get(sys.argv[-1])
+print(v) if v else sys.exit(2)
+""" % self.t)
         return {"PATH": "%s:/usr/bin:/bin" % b, "LC_ALL": "C"}
 
     def test_scan_reads_mounted_filesystems_and_mounts_the_rest_read_only(self):
@@ -519,6 +530,70 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         self.assertEqual([(s["device"], s["top"], s["mounted_here"]) for s in out["stores"]],
                          [("/dev/sdc1", str(mnt), False)], "once, at the member's mount; nothing mounted again")
         self.assertFalse((self.t / "calls").exists())
+
+    def test_each_store_names_its_uuid_and_whether_it_is_read_only(self):
+        # bko-rescue finds a machine's backup drive by its filesystem's UUID
+        # (bko-backup.md, "Targets and repository layout"), and says the drive
+        # is read without being changed only when its mount is read-only.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(str(mnt))
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        parts[0]["uuid"], parts[1]["uuid"] = "1b2c3d4e-0000-4000-8000-000000000001", "5e6f-7a8b"
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        devs = {s["device"]: s for s in out["stores"]}
+        self.assertEqual((devs["/dev/sdb1"]["uuid"], devs["/dev/sdb2"]["uuid"]), ("1b2c3d4e-0000-4000-8000-000000000001", "5e6f-7a8b"))
+        self.assertIs(devs["/dev/sdb2"]["read_only"], True, "the scan's own mount")
+        self.assertIsNone(devs["/dev/sdb1"]["read_only"], "a mount mountinfo doesn't list: can't be told")
+        # A mount failed: skipped, with its UUID.
+        exe(self.t / "bin" / "mount", "#!/bin/sh\necho 'mount: wrong fs type' >&2; exit 32\n")
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "b2", env=env).stdout)
+        self.assertEqual([(k["device"], k["uuid"]) for k in out["skipped"]], [("/dev/sdb2", "5e6f-7a8b")])
+
+    def test_a_mounts_read_only_from_mountinfo(self):
+        old = store.mountinfo
+        try:
+            store.mountinfo = lambda: [("/media/a", ["rw", "relatime"], ["rw"]), ("/media/b", ["ro"], ["rw"]),
+                                       ("/media/c", ["rw"], ["ro", "norecovery"]), ("/media/a", ["ro"], ["ro"]),
+                                       ("/media/d", ["rw"], ["rw"])]
+            self.assertEqual([store.mount_ro(m) for m in ("/media/a", "/media/b", "/media/c", "/media/d", "/x")],
+                             [True, True, True, False, None], "the last mount there; its own options or its filesystem's")
+        finally:
+            store.mountinfo = old
+        if os.path.exists("/proc/self/mountinfo"):
+            self.assertIn("/", [m[0] for m in store.mountinfo()])
+
+    def test_a_btrfs_copy_is_skipped_as_one_not_taken_for_a_member(self):
+        # A dd clone of a btrfs device has its UUID and its device UUID too;
+        # another member of one filesystem has a device UUID of its own.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(None)
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        one = {"name": "/dev/sdc1", "kname": "/dev/sdc1", "type": "part", "fstype": "btrfs", "label": "pool",
+               "uuid": "1111-2222", "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [str(mnt)]}
+        parts[:] = [dict(one), dict(one, name="/dev/sdd1", kname="/dev/sdd1", mountpoints=[None])]
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        (self.t / "subs.json").write_text(json.dumps({"/dev/sdc1": "aaaa", "/dev/sdd1": "aaaa"}))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual([(s["device"], s["uuid"]) for s in out["stores"]], [("/dev/sdc1", "1111-2222")])
+        self.assertEqual([(k["device"], k["uuid"], k["copy_of"]) for k in out["skipped"]], [("/dev/sdd1", "1111-2222", "/dev/sdc1")])
+        (self.t / "subs.json").write_text(json.dumps({"/dev/sdc1": "aaaa", "/dev/sdd1": "bbbb"}))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual(([s["device"] for s in out["stores"]], out["skipped"]), (["/dev/sdc1"], []), "two members: one filesystem")
+        # udev's record says it first.
+        udev = self.t / "udev"
+        udev.mkdir()
+        (udev / "b8:33").write_text("E:ID_FS_UUID_SUB=cccc\nE:ID_FS_TYPE=btrfs\n")
+        old = store.UDEV_DATA
+        try:
+            store.UDEV_DATA = str(udev)
+            self.assertEqual(store.uuid_sub({"name": "/dev/sdc1", "maj:min": "8:33"}), "cccc")
+        finally:
+            store.UDEV_DATA = old
 
     def test_release_unmounts_the_scans_mounts_but_the_chosen_one(self):
         base = self.t / "base"

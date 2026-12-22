@@ -3610,6 +3610,17 @@ and illumos runs' PASS is with this branch's binaries put on the 2026-12-17 imag
 an image round with them is still to come.  UEFI sources and arm64 guests
 are refused by ht1.sh until then.
 
+## What the backup drive by its file system added
+
+2026-12-22 (bko-backup.md, "Targets and repository layout", BB10's proof's
+finding 1 and its review): a machine whose row carries
+`repository.drive` goes to `Step::Drive` (app/drive.rs) before the
+password; rescue-screens.md, "The backup drive", has the screen and the
+password screen's wording.  `bko-store scan` now names each store's file
+system UUID and whether its mount is read-only, and each skipped file
+system's UUID (a btrfs copy is skipped as one).  Restore output:
+unchanged.
+
 ## The app on top (later)
 
 Scoped here so the order is clear; each gets its design when it starts.

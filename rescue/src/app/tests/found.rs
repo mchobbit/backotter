@@ -597,3 +597,72 @@ fn an_older_backups_private_path_is_read_as_before() {
     assert!(r.iter().any(|l| l.contains("rustic-bko") && l.contains(&format!("--repository {old} "))), "{r:?}");
     assert!(t.app.drive_at.is_none());
 }
+
+/// The WD's store as a scan from 2026-12-22 lists it: its file system's
+/// UUID U and whether its mount is read-only; and, with COPY, a second
+/// device sdc4 with the same UUID holding the same machines (a dd copy).
+fn uuid_doc(u: &str, read_only: bool, copy: bool, skipped: &str) -> String {
+    let wd = scan_doc(None);
+    let at = r#""label":"BKOBACKUP","top":"/run/bko-store/sdb4","mounted_here":true,"#;
+    let mut d = wd.replace(at, &format!(r#""label":"BKOBACKUP","uuid":"{u}","top":"/run/bko-store/sdb4","mounted_here":{read_only},"read_only":{read_only},"#));
+    if copy {
+        let start = d.find(r#"{"device":"/dev/sdb4""#).unwrap();
+        let end = d.rfind(r#"],"skipped""#).unwrap();
+        let st = d[start..end].replace("sdb4", "sdc4").replace("WD Elements 25A3", "WD Elements copy");
+        d.insert_str(end, &format!(",{st}"));
+    }
+    d.replace(r#""skipped":[]"#, &format!(r#""skipped":[{skipped}]"#))
+}
+
+#[test]
+fn a_drive_and_its_copy_are_never_chosen_between() {
+    // BB10 review: a dd copy of the drive (its UUID, its repository ID)
+    // beside it: which holds the newest backups can't be told.
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "WX12", "btrfs", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick.clone()), vec![uuid_doc(DRIVE_UUID, true, true, "")], lovelace_only());
+    t.seen.borrow_mut().links.push((PathBuf::from(format!("/dev/disk/by-uuid/{DRIVE_UUID}")), PathBuf::from("/dev/sdb4")));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::MACHINE_TITLE]);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("2 drives plugged in are the drive labelled BKOBACKUP (btrfs, serial WX12), or copies of it"), "{d}");
+    assert!(d.contains("WD Elements 25A3, 4.00 TB") && d.contains("WD Elements copy, 4.00 TB") && d.contains("Unplug all but the one"), "{d}");
+    assert!(t.app.drive_at.is_none() && !ran(&t).iter().any(|l| l.contains("rustic-bko")));
+    // A copy the scan couldn't read: the same.
+    let skipped = r#"{"device":"/dev/sdc4","uuid":"1B2C3D4E-0000-4000-8000-000000000001","why":"a copy of /dev/sdb4's filesystem"}"#;
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick.clone()), vec![uuid_doc(DRIVE_UUID, true, false, skipped)], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("2 drives plugged in") && d.contains("/dev/sdc4"), "{d}");
+    // Only the copy, unreadable: why it can't be read.
+    let doc = r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[{"device":"/dev/sdb4","uuid":"1b2c3d4e-0000-4000-8000-000000000001","why":"mount: wrong fs type"}]}"#;
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![doc.to_string()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("is plugged in (/dev/sdb4), but this computer can't read it without changing it (mount: wrong fs type)"), "{d}");
+}
+
+#[test]
+fn a_drive_found_by_its_hints_or_mounted_read_write_is_said_so() {
+    // Its UUID isn't here (another file system has its label and serial),
+    // and the drive was mounted read-write from the shell.
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "WX12", "btrfs", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick.clone()), vec![uuid_doc("9f9f9f9f-0000-4000-8000-000000000009", false, false, "")], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles()[..2], [s::MACHINE_TITLE, s::PASSWORD_TITLE]);
+    let pw = ui.flat(s::PASSWORD_TITLE, 0);
+    assert!(!pw.contains("read without being changed"), "{pw}");
+    assert!(pw.contains("The drive was mounted read-write, not by bko-rescue."), "{pw}");
+    assert!(pw.contains(&format!("This drive was found by its label and serial, not by its file system (the stick names UUID {DRIVE_UUID})")), "{pw}");
+    let at = t.app.drive_at.clone().expect("found");
+    assert_eq!((at.by_uuid, at.read_only), (false, false));
+    // By its UUID, read-only: neither said.
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![uuid_doc(DRIVE_UUID, true, false, "")], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let pw = ui.flat(s::PASSWORD_TITLE, 0);
+    assert!(pw.contains("read without being changed") && !pw.contains("found by its label"), "{pw}");
+}

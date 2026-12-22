@@ -1845,8 +1845,6 @@ fn judge(
     fields(o, state, why, Some(&v), m)
 }
 
-/// The machine's fields after `path`: STATE (made `schema_unknown` for a
-/// schema this stick or bko-holt can't read), and what system.json V says.
 /// A row's `repository`: system.json's `kind` and `url`, and a local
 /// repository's `drive`, by its file system (bko-backup writes it in place
 /// of a path, which only its own run's mount namespace had), passed on for
@@ -1879,6 +1877,8 @@ fn repository(sys: Option<&Value>, read: &mut dyn FnMut(&str, &[&str]) -> Value)
     row.set("drive", members).build()
 }
 
+/// The machine's fields after `path`: STATE (made `schema_unknown` for a
+/// schema this stick or bko-holt can't read), and what system.json V says.
 fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marker) -> Value {
     let schema = v.and_then(|v| v.get_u64("schema"));
     let known =

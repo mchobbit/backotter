@@ -356,7 +356,7 @@ impl Host for System {
                     .into_iter()
                     .rev()
                     .find(|m| m.target == at && m.root == "/")
-                    .map(|m| m.fstype)
+                    .map(|m| crate::drive::lsblk_type(&m.fstype))
                     .filter(|t| !t.is_empty());
             }
         }

@@ -254,6 +254,9 @@ pub struct App {
     /// each: None until looked for, once a session (again after
     /// `release_stores`).
     pub(crate) found: Option<Vec<scan::Store>>,
+    /// The file systems that scan couldn't read read-only (its
+    /// `skipped`): a machine's drive among them is said (drive.rs).
+    pub(crate) found_skipped: Vec<scan::Skipped>,
     /// The row of `found` chosen.
     pub(crate) found_pick: Option<usize>,
     /// The store chosen there, while it is the target (kept when the
@@ -439,6 +442,7 @@ impl App {
             typed: String::new(),
             typed_bad: false,
             found: None,
+            found_skipped: Vec::new(),
             found_pick: None,
             store: None,
             store_machine: None,
@@ -1020,7 +1024,9 @@ impl App {
             Ok(x) => x,
             Err(g) => return Some(g),
         };
-        let found = document(&out, scan::FORMAT).and_then(|v| scan::read(&v)).unwrap_or_default();
+        let doc = document(&out, scan::FORMAT);
+        let found = doc.as_ref().ok().and_then(|v| scan::read(v).ok()).unwrap_or_default();
+        self.found_skipped = doc.as_ref().map(scan::skipped).unwrap_or_default();
         if let Some(r) = self.rescan_pick.take() {
             self.found_pick = found.iter().position(|f| f.device == r);
         }
@@ -1050,6 +1056,7 @@ impl App {
             self.drive_at = None;
         }
         self.found = None;
+        self.found_skipped.clear();
         self.rescan_pick = picked;
     }
 
@@ -1178,7 +1185,7 @@ impl App {
         let stores = self.found.clone().unwrap_or_default();
         let look = {
             let sys = &self.sys;
-            drive::find(&d, &stores, &|p| sys.real_path(p))
+            drive::find(&d, &stores, &self.found_skipped, &|p| sys.real_path(p))
         };
         let (name, words) = (m.name(), d.words());
         let text = match look {
@@ -1190,6 +1197,13 @@ impl App {
             _ if !can_look => s::drive_cant_look(name.as_str(), &words),
             drive::Look::Missing => s::drive_missing(name.as_str(), &words),
             drive::Look::NotOnIt { disk } => s::drive_no_backups(name.as_str(), &words, Clean::line(&disk, cap::LINE).as_str()),
+            drive::Look::CantRead { disk, why } => {
+                s::drive_cant_read(name.as_str(), &words, Clean::line(&disk, cap::LINE).as_str(), why.as_deref().map(|w| Clean::line(w, cap::LINE)).as_ref().map(Clean::as_str))
+            }
+            drive::Look::Copies(disks) => {
+                let disks: Vec<String> = disks.iter().map(|x| Clean::line(x, 48).as_str().to_string()).collect();
+                s::drive_copies(name.as_str(), &words, &disks)
+            }
             drive::Look::Several(n) => s::drive_several(name.as_str(), &words, n),
         };
         let mut msg = Message::new(Chrome::ours(s::SCR_REPOSITORY, s::DRIVE_TITLE), Clean::text(&text, cap::PROBLEM));
@@ -1406,13 +1420,24 @@ impl App {
             return self.open(ui, &t);
         }
         let url = Clean::line(&t.place.url, cap::LINE);
-        let on_drive = self.drive_target().map(|a| Clean::line(&a.disk, cap::LINE));
+        let at = self.drive_target().cloned();
+        let on_drive = at.as_ref().map(|a| Clean::line(&a.disk, cap::LINE));
         let mut text = match (&t.place.host, on_drive) {
             // A store found on a disk, its machine not known yet.
             (None, _) if self.store.is_some() && self.location.is_none() => s::store_kept(t.name.as_str(), url.as_str()),
             (Some(h), _) => s::kept_at(t.name.as_str(), Clean::line(h, cap::HOSTNAME).as_str(), url.as_str()),
             // The machine's backup drive, found (drive.rs).
-            (None, Some(disk)) => s::kept_on_drive(t.name.as_str(), disk.as_str(), url.as_str()),
+            // Read-only only when its mount is; a guess by its hints said.
+            (None, Some(disk)) => {
+                let a = at.as_ref().expect("on a drive");
+                let mut x = if a.read_only { s::kept_on_drive(t.name.as_str(), disk.as_str(), url.as_str()) } else { s::kept_on_drive_rw(t.name.as_str(), disk.as_str(), url.as_str()) };
+                if !a.by_uuid {
+                    let uuid = self.chosen().and_then(|m| m.drive.as_ref()).map(|d| Clean::line(&d.uuid, 64)).unwrap_or_default();
+                    x.push_str("\n\n");
+                    x.push_str(&s::drive_guessed(uuid.as_str()));
+                }
+                x
+            }
             (None, None) => s::kept_in(t.name.as_str(), url.as_str()),
         };
         text.push_str("\n\n");

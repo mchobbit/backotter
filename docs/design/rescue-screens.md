@@ -361,6 +361,41 @@ rustic-bko repository), so typing is the fallback.
   old stick's folder is read read-only (backup-store.md's open question
   2; built 2026-12-10).
 
+### The backup drive
+
+A machine whose backups bko-backup keeps on a local drive is named by
+that drive's file system, not a path (bko-backup.md, "Targets and
+repository layout", 2026-12-22): its row's `repository.drive`.  Chosen on
+Machine, it goes to this step before the password.  The disks are
+scanned as for Type a location (read-only, nothing replayed) and the
+drive is looked for by its file system's UUID, else by its label and
+serial.  Found: no screen of its own, straight to the password, which
+names the disk:
+
+    lovelace's backups are on WD Elements 25A3, 4.00 TB, read without
+    being changed, in this folder:
+      /run/bko-store/tty1/sdb4/backotter/machines/0b7e3c52-.../repo
+
+"read without being changed" only when its mount is read-only; a drive
+mounted read-write before (from the shell) is said to be.  A drive found
+by its label and serial, its UUID not the one the stick names, says it
+may be a copy or a drive formatted since.  Back from the password is
+Machine.
+
+Not found, "The backup drive" says why, with < Look again > (the scan's
+mounts released and the disks looked at anew), < Type a location >,
+< Shell > and < Back > (Machine):
+
+- it isn't plugged in, or this computer can't read it;
+- it is plugged in, but the machine's backups aren't on it where the
+  stick's settings say;
+- it is plugged in, but can't be mounted read-only (bko-store's reason);
+- it and copies of it (the same file system UUID) are plugged in, listed:
+  unplug all but the one to restore from (bko-rescue never guesses which
+  holds the newest backups);
+- several drives fit its label and serial;
+- this stick has no bko-store (no Look again).
+
 ## 2. Network
 
 Only when the repository isn't local and wired DHCP, tried before any

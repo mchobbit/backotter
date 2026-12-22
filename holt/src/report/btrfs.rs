@@ -195,7 +195,7 @@ pub(super) fn btrfs_json(
             (ours && sys.is_dir(&sysfs)).then(|| sys.list(&format!("{sysfs}/features")));
         // The top level (subvolume 5, FS_TREE), where a mount reaches it, or
         // as read earlier through a mount of dump's own.
-        let top_level = btrfs_reachable_path(&mounts, "").map_or_else(
+        let top_level = uncovered_path(ctx.mounts, &mounts, "").map_or_else(
             || record(known_top).unwrap_or(Value::Null),
             |p| top_level_json(sys, &p, features.as_deref()),
         );
@@ -224,7 +224,7 @@ pub(super) fn btrfs_json(
                         let path = v.get("path").and_then(Value::as_str).map(str::to_string);
                         let (props, unread) = path
                             .as_deref()
-                            .and_then(|p| btrfs_reachable_path(&mounts, p))
+                            .and_then(|p| uncovered_path(ctx.mounts, &mounts, p))
                             .map(|p| btrfs_properties(sys, &p, is_ro, false))
                             .map_or((Value::Null, false), |(p, u)| (p.build(), u));
                         // Without the list, its own property says it.
@@ -347,13 +347,55 @@ pub fn btrfs_reachable_path(mounts: &[&Mount], path: &str) -> Option<String> {
     None
 }
 
+/// `btrfs_reachable_path` through a mount where the subvolume is what's
+/// there: not where another of ALL covers it (a tmpfs on /tmp, a subvolume),
+/// whose own properties, or none, would be read for it.
+fn uncovered_path(all: &[Mount], mounts: &[&Mount], path: &str) -> Option<String> {
+    mounts.iter().find_map(|m| {
+        btrfs_reachable_path(&[*m], path)
+            .filter(|p| !crate::mounts::hidden(all, m) && shows(all, m, p))
+    })
+}
+
+/// Whether PATH, at or below M's mount point, shows M's own files, whatever
+/// is mounted on the way to it.  A directory bound onto itself (systemd's
+/// ReadWritePaths=) shows the same ones.
+fn shows(all: &[Mount], m: &Mount, path: &str) -> bool {
+    let below = |dir: &str, p: &str| {
+        p.strip_prefix(dir.trim_end_matches('/'))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .map(str::to_string)
+    };
+    let mut m = m;
+    for _ in 0..=all.len() {
+        // The first mount point the way to PATH meets on M.
+        let Some(n) = all
+            .iter()
+            .filter(|n| n.parent == m.id && n.id != m.id && below(&n.target, path).is_some())
+            .min_by_key(|n| n.target.len())
+        else {
+            return true;
+        };
+        let same = below(&m.target, &n.target).is_some_and(|rest| {
+            n.devno == m.devno
+                && n.root.trim_end_matches('/')
+                    == format!("{}{rest}", m.root.trim_end_matches('/')).trim_end_matches('/')
+        });
+        if !same {
+            return false;
+        }
+        m = n;
+    }
+    false
+}
+
 /// A subvolume's properties: `btrfs property get` for the subvolume (ro)
 /// and for its root directory's inode (compression).  RO is the subvolume's
 /// flag from `btrfs subvolume list -r` when that answered: the same flag
 /// `property get -t s` reads, without a run per subvolume (ext-audit 014).
 /// With them, whether the second couldn't be read: not where PATH isn't
-/// there (a subvolume deleted since the list, or hidden by a mount), which
-/// is like one no mount reaches.  SLOW: with `run_slow`'s limit, for a
+/// there (a subvolume deleted since the list), which is like one no mount
+/// reaches.  SLOW: with `run_slow`'s limit, for a
 /// query made once; one per subvolume would add up where btrfs hangs.
 fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>, slow: bool) -> (Obj, bool) {
     let mut o = Obj::new();

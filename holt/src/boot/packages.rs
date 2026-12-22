@@ -396,12 +396,17 @@ pub(crate) fn pkgtools_packages(sys: &Sys) -> Vec<Package> {
 /// The installed packages, from whichever package manager the system has.
 /// Portage first: a Gentoo can have dpkg or rpm emerged as tools.  An
 /// error when rpm's database is there, rpm gives no list and no database
-/// after it does.
+/// after it does; but on `NixOS` it's a tool's, and load asks for no
+/// initramfs generator (`crate::store`).
 pub(crate) fn installed_packages(sys: &Sys) -> Result<Vec<Package>, Unread> {
     let mut rpm = None;
     let list = packages_of(sys, &mut rpm);
+    let store = || {
+        let os = crate::osrel::read(sys);
+        crate::store::system(os.as_ref().and_then(|o| o.get("ID"))).is_some()
+    };
     match rpm {
-        Some(why) if list.is_empty() => Err(Unread {
+        Some(why) if list.is_empty() && !store() => Err(Unread {
             why,
             found: generators_by_program(sys),
         }),

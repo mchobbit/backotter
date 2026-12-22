@@ -1043,6 +1043,31 @@ fn fedora_whose_rpm_gives_no_list() {
     );
 }
 
+/// `NixOS` with a database rpm left when it was used as a tool: no word of
+/// rpm, and the empty list as without one; load asks for no generator there.
+#[test]
+fn nixos_with_a_stray_rpm_database() {
+    let t = fedora_tree("\\EFI\\fedora\\shimx64.efi", true);
+    t.file(
+        "/etc/os-release",
+        "ID=nixos\nNAME=NixOS\nVERSION_ID=\"26.05\"\nPRETTY_NAME=\"NixOS 26.05 (Yarara)\"\n",
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(!w.contains("rpm") && !w.contains("load refuses"), "{w}");
+    assert_eq!(v.at(&["boot", "packages_error"]), None);
+    assert_eq!(
+        v.at(&["boot", "packages"]).map(Value::compact).as_deref(),
+        Some("{}")
+    );
+    let b = plan(&v);
+    assert!(
+        !b.problems.iter().any(|p| p.contains("initramfs generator")),
+        "{:?}",
+        b.problems
+    );
+}
+
 /// An older dump's empty list, whose rpm had failed: dracut on Fedora, with a
 /// note and the same boot stage (the user, 2026-12-22); refused as ever on
 /// `PCLinuxOS`, whose own tool is another.

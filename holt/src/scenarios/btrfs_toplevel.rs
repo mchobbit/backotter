@@ -325,6 +325,120 @@ fn btrfs_queries_that_fail() {
     );
 }
 
+/// A nested subvolume another file system is mounted on, or over a directory
+/// above it, is like one no mount reaches: no query there, no warning, no
+/// note.  One reached by another mount too is read there; one that nothing
+/// covers and whose query fails is still marked.
+#[test]
+fn btrfs_subvolumes_under_another_mount() {
+    let dump = |mounts: &str| {
+        let t = bios_btrfs();
+        let info = std::fs::read_to_string(t.root().join("proc/self/mountinfo")).unwrap();
+        t.file("/proc/self/mountinfo", format!("{info}{mounts}"))
+            .dir("/tmp")
+            .dir("/var/tmp/x")
+            .dir("/srv")
+            .dir("/mnt/top/@rootfs/tmp");
+        let subs: String = [(256, 5, "@rootfs"), (257, 256, "@rootfs/tmp"), (258, 256, "@rootfs/var/tmp/x"), (259, 256, "@rootfs/srv")]
+            .iter()
+            .map(|(id, up, path)| format!("ID {id} gen 99 parent {up} top level {up} parent_uuid - uuid 6c8a1b2c-0000-4000-8000-000000000{id} path {path}\n"))
+            .collect();
+        let r = super::bios_btrfs_runner()
+            .with("btrfs subvolume list -a -p -u -q /", &subs)
+            .with("btrfs property get -t s /mnt/top", "ro=false\n")
+            .with("btrfs property get -t i /mnt/top", "")
+            .with(
+                "btrfs property get -t i /mnt/top/@rootfs/tmp",
+                "compression=lzo\n",
+            )
+            // What covers it is a btrfs of its own.
+            .with("btrfs property get -t i /var/tmp/x", "compression=zlib\n");
+        run(&t, true, r)
+    };
+    let sub = |v: &Value, i: &str, k: &str| {
+        v.at(&["storage", "btrfs", "0", "subvolumes", i, k])
+            .cloned()
+    };
+    let said = |v: &Value| -> Vec<String> {
+        v.get("warnings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(str::to_string))
+            .filter(|w| w.contains("property"))
+            .collect()
+    };
+    let over = "30 26 0:30 / /tmp rw - tmpfs tmpfs rw\n31 26 0:31 / /var/tmp rw - btrfs /dev/vdb rw,subvolid=5,subvol=/\n";
+    let v = dump(over);
+    for i in ["1", "2"] {
+        assert_eq!(sub(&v, i, "properties"), Some(Value::Null), "{i}");
+        assert_eq!(sub(&v, i, "readonly"), Some(Value::Bool(false)), "{i}");
+        assert_eq!(sub(&v, i, "compression_unread"), None, "{i}");
+    }
+    assert_eq!(sub(&v, "3", "compression_unread"), Some(Value::Bool(true)));
+    let w = said(&v);
+    assert!(
+        w.len() == 1 && w[0].contains("the compression property of @rootfs/srv isn't recorded"),
+        "{w:?}"
+    );
+    let notes: Vec<String> = btrfs_top_level_plan(&v)
+        .notes
+        .into_iter()
+        .filter(|n| n.contains("the dump couldn't read"))
+        .collect();
+    assert!(
+        notes.len() == 1 && notes[0].contains("the compression property of @rootfs/srv:"),
+        "{notes:?}"
+    );
+
+    // A directory bound onto itself shows the same files, but for what is
+    // mounted on it there; another directory bound there doesn't.
+    let bind = "34 26 0:25 /@rootfs/var/tmp /var/tmp rw - btrfs /dev/vda6 rw,subvolid=256,subvol=/@rootfs\n";
+    for (mounts, seen) in [
+        (bind.to_string(), true),
+        (
+            format!("{bind}35 34 0:35 / /var/tmp rw - tmpfs tmpfs rw\n"),
+            false,
+        ),
+        (
+            format!("{bind}35 34 0:35 / /var/tmp/x rw - tmpfs tmpfs rw\n"),
+            false,
+        ),
+        (bind.replace("/@rootfs/var/tmp /", "/@rootfs/opt /"), false),
+    ] {
+        let props = sub(&dump(&mounts), "2", "properties").unwrap();
+        assert_eq!(props.get("compression").is_some(), seen, "{mounts}");
+        assert_eq!(props == Value::Null, !seen, "{mounts}");
+    }
+
+    // The top level mounted elsewhere, where nothing covers them.
+    let v = dump(&format!(
+        "{over}32 26 0:25 / /mnt/top rw - btrfs /dev/vda6 rw,subvolid=5,subvol=/\n"
+    ));
+    assert_eq!(
+        v.at(&[
+            "storage",
+            "btrfs",
+            "0",
+            "subvolumes",
+            "1",
+            "properties",
+            "compression"
+        ])
+        .and_then(Value::as_str),
+        Some("lzo")
+    );
+    // Hidden itself by a mount on the same place.
+    let v = dump(&format!(
+        "{over}32 26 0:25 / /mnt/top rw - btrfs /dev/vda6 rw,subvolid=5,subvol=/\n33 32 0:33 / /mnt/top rw - tmpfs tmpfs rw\n"
+    ));
+    assert_eq!(sub(&v, "1", "properties"), Some(Value::Null));
+    assert_eq!(
+        v.at(&["storage", "btrfs", "0", "top_level"]),
+        Some(&Value::Null)
+    );
+}
+
 /// The top level's own flag and compression, where `property get` fails:
 /// null and marked, a note, and no `ro true`.
 #[test]

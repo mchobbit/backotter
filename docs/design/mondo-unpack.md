@@ -8,8 +8,8 @@ backup".  The crate is `mondo/`; it has no dependencies.
 
 Status: built.  It has restored six real backups as root in virtual machines,
 and three of the restored systems were booted ("Results").  The user approved
-its restore output on 2026-12-22, as it was at commit 8b85a1bb.  Three things in
-it have changed since and need approval: "Changed since the approval".
+its restore output on 2026-12-22, first as it was at commit 8b85a1bb, then with
+the three changes made after it ("Changed since the first approval").
 
 How sure each format fact is:
 
@@ -921,10 +921,10 @@ source only in the kinds of things listed above, and in two of systemd's
 temporary directories under `/var/tmp`, gone from the source by the time its
 record was made.
 
-### Changed since the approval
+### Changed since the first approval
 
-Since commit 8b85a1bb a restore writes three things differently.  Each needs the
-user's approval.
+Since commit 8b85a1bb a restore writes three things differently.  The user
+approved all three on 2026-12-22.
 
 1. What the lists have for the root under an empty name is applied to `/`.  It
    was refused before.  An afio backup of a system like Rocky 10 would have lost

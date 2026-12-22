@@ -1566,11 +1566,13 @@ the same start; an empty feature list; no UUID; no `efi`.  `/boot/efi` without
 
 For the user:
 
-1. **Which systems.**  `SYSTEMS` has 19 rows, and a backup was read of three.
-   The others use the same tools.  Is that enough, or should only proven ones
-   be let through?  And most old Mondo backups are of systems bko-holt doesn't
-   know (Debian 11, CentOS 7): their files can be unpacked, but the machine
-   can't be made again.
+1. **Which systems.**  Settled, 2026-12-22: all 19 rows of `SYSTEMS` stay,
+   proven or not.  The user also wants a Mondo restore to bend where the backup
+   says less than bko-holt needs, with educated guesses and a plain warning of
+   what each can lead to, and tests with Mondo's archives of every Linux system
+   bko-holt supports.  Old systems that bko-holt doesn't know (Debian 11,
+   CentOS 7) can have their files unpacked, but not the machine made again.
+   How this is built and tested: mondo-testing.md.
 2. **Acceptance every time.**  Every backup so far ends with open points, so
    every unattended Mondo restore needs one `--accept` before.  That follows
    from the rule as settled.  If it proves a burden, `ext_features` and
@@ -1584,8 +1586,8 @@ For the user:
 5. **The front end's part** ("An unattended restore"): a private copy of the
    layout, and a `--map` for every disk by its link in `/dev/disk/by-id`, also
    with one disk only.
-6. **The three restores** ("Restored for real") need approval, as new restore
-   output does.
+6. **The three restores** ("Restored for real"): their output was approved by
+   the user on 2026-12-22.
 
 For later: LUKS, btrfs, md and thin volumes; a file system on a whole disk;
 systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's

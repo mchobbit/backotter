@@ -431,7 +431,8 @@ once its discs are copied to ISO files.
   mountlists and LVM scripts of real backups.
 - Mondo backups on the farm: back a guest up with real Mondo, restore it with
   bko-rescue, boot it, and compare it with the backup's contents.  At least
-  one cell each for BIOS and UEFI, and for plain partitions and LVM.
+  one cell each for BIOS and UEFI, and for plain partitions and LVM.  The plan
+  for every Linux system bko-holt supports is mondo-testing.md.
 - `t2 self-test` stays green.
 
 ## Order of work
@@ -454,7 +455,7 @@ Restoring Mondo backups is separate and needs none of the steps above:
    and results in mondo-layout.md).  Three real backups restored onto blank
    disks with it, and all three booted.
 4. `bko-store scan` and bko-rescue's screens.
-5. btrfs, then md RAID.
+5. btrfs, encrypted disks, then md RAID, in the stages of mondo-testing.md.
 
 ## Open questions
 
@@ -494,10 +495,9 @@ Restoring Mondo backups is separate and needs none of the steps above:
     `load`'s disk stages; what does bko-holt need for that?
 13. How is the restore of a Mondo backup judged?  Recommendation: against the
     backup's own contents, reported apart from BackOtter's round trips.  The
-    user approved `unpack`'s restore output on 2026-12-22; three changes since
-    wait for approval (mondo-unpack.md, "Changed since the approval").  The two whole
-    restores with `layout` (mondo-layout.md, "Restored for real") are newer
-    and need approval of their own, as every change to restore output does.
+    user approved the restore output of `unpack`, and of the three restores with
+    `layout` (mondo-layout.md, "Restored for real"), on 2026-12-22.  Every later
+    change to it needs approval again.
 14. A Mondo backup of a machine with LUKS: refuse, or offer to restore it
     unencrypted?  Recommendation: refuse in the first version; losing
     encryption must never happen quietly.

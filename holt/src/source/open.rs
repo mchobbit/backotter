@@ -342,17 +342,41 @@ impl<'a> Opener<'a> {
     }
 
     /// STEP recorded, then ARGV run; when it fails, whatever it left is
-    /// undone and the record dropped, and its output given back.
-    #[allow(clippy::needless_pass_by_value)]
+    /// undone (`undo_failed`), and its output given back.  A name that is
+    /// in use here already is the rescue system's own, never to be undone:
+    /// a mapping of that name isn't made, and an array's step goes by its
+    /// members only.
     fn act(&mut self, step: Step, argv: &[&str]) -> R<Result<Out, Out>> {
+        let step = match step {
+            Step::Dm { name } if close::name_there(self.h, &name) => {
+                return Ok(Err(Out::fail(1, &close::name_taken(&name))));
+            }
+            Step::Md { dev, members } if self.h.lexists(&dev) => Step::Md {
+                dev: String::new(),
+                members,
+            },
+            s => s,
+        };
         self.record(step.clone())?;
         let out = self.h.run(argv);
         if out.ok() {
             return Ok(Ok(out));
         }
-        let _ = close::undo(self.h, &step);
-        self.unrecord(&step);
+        self.undo_failed(&step);
         Ok(Err(out))
+    }
+
+    /// What STEP's failed command left, undone, and the record dropped.
+    /// When that can't be undone the record stays: the close tries it
+    /// again, and keeps the disks read-only until it's gone.
+    fn undo_failed(&mut self, step: &Step) {
+        match close::undo(self.h, step) {
+            // (A guard or a scan that failed left nothing to undo.)
+            Err(e) if !matches!(step, Step::SetRo { .. } | Step::BtrfsScan) => self.note(format!(
+                "a failed step left something open, to be closed with the rest: {e}"
+            )),
+            _ => self.unrecord(step),
+        }
     }
 
     fn cmd(&self, argv: &[&str]) -> Out {
@@ -1066,6 +1090,9 @@ impl<'a> Opener<'a> {
                 format!("{name:?} can't be a mapping's name"),
             );
         }
+        if close::name_there(self.h, name) {
+            return refuse_dev("in_use", dev, close::name_taken(name));
+        }
         let step = Step::Luks {
             name: name.to_string(),
         };
@@ -1090,8 +1117,7 @@ impl<'a> Opener<'a> {
             why = o.why();
         }
         let Some((i, kn)) = opened else {
-            let _ = close::undo(self.h, &step);
-            self.unrecord(&step);
+            self.undo_failed(&step);
             return refuse_dev(
                 "no_key",
                 dev,

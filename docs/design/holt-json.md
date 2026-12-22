@@ -1715,7 +1715,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
 - Refusals, exit 1, everything opened closed again (`closed`,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk
-  with a BACKOTTER partition), `in_use` (anything mounted or open on it),
+  with a BACKOTTER partition), `in_use` (anything mounted or open on it;
+  or a mapping here already with a LUKS volume's name),
   `altroot_unsafe`, `already_open` (a state file is there: close first;
   the other open's things are left alone), `busy` (another `source open`
   or `close` is running: each holds `/run/bko-holt/source.json.lock`
@@ -1747,8 +1748,11 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   the disks the installed system doesn't mount; `--allow-uncovered` lists
   it in `unmounted` instead).
 - The state file (`/run/bko-holt/source.json`, 0600, format
-  `bko-holt-source-state`) records each step before it is taken.
-  `source close` undoes them last first (unmount, after unmounting them
+  `bko-holt-source-state`) records each step before it is taken.  A step
+  that fails is undone at once and dropped; when it can't be undone it
+  stays recorded, with a note, for the close.  An array or mapping of the
+  rescue system's own that has the name already is never recorded.
+  `source close` undoes the steps last first (unmount, after unmounting them
   in other mount namespaces too; dmsetup remove, `vgchange -an`, cryptsetup
   close, `mdadm --stop`, also of an array whose `/dev/md/NAME` isn't
   there, found by its members' sysfs holders, `zpool export` of the pool

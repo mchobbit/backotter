@@ -27,6 +27,8 @@ enum Effect {
     /// A path that is there now (a device node).
     Node(String),
     Gone(String),
+    /// A mount that is there now: its source and target.
+    Mount(String, String),
 }
 
 #[derive(Clone)]
@@ -47,6 +49,8 @@ struct Fake {
     exact: RefCell<BTreeMap<String, Out>>,
     words: RefCell<Vec<(Vec<String>, Out)>>,
     hooks: Vec<(Vec<String>, Vec<Effect>)>,
+    /// The same for a command that fails: what it leaves behind.
+    leaves: Vec<(Vec<String>, Vec<Effect>)>,
     files: RefCell<BTreeMap<String, String>>,
     dirs: RefCell<BTreeSet<String>>,
     nodes: RefCell<BTreeSet<String>>,
@@ -108,6 +112,11 @@ impl Fake {
     }
     fn on(mut self, w: &[&str], e: Vec<Effect>) -> Self {
         self.hooks
+            .push((w.iter().map(ToString::to_string).collect(), e));
+        self
+    }
+    fn leaves(mut self, w: &[&str], e: Vec<Effect>) -> Self {
+        self.leaves
             .push((w.iter().map(ToString::to_string).collect(), e));
         self
     }
@@ -379,20 +388,27 @@ impl Host for Fake {
                     .push("md127".into());
             }
         }
-        if out.ok() {
-            for (w, effects) in &self.hooks {
-                if w.iter().all(|x| k.contains(x.as_str())) {
-                    for e in effects {
-                        match e {
-                            Effect::Answer(k, o) => {
-                                self.exact.borrow_mut().insert(k.clone(), o.clone());
-                            }
-                            Effect::Node(p) => {
-                                self.nodes.borrow_mut().insert(p.clone());
-                            }
-                            Effect::Gone(p) => {
-                                self.nodes.borrow_mut().remove(p);
-                            }
+        let hooks = if out.ok() { &self.hooks } else { &self.leaves };
+        for (w, effects) in hooks {
+            if w.iter().all(|x| k.contains(x.as_str())) {
+                for e in effects {
+                    match e {
+                        Effect::Answer(k, o) => {
+                            self.exact.borrow_mut().insert(k.clone(), o.clone());
+                        }
+                        Effect::Node(p) => {
+                            self.nodes.borrow_mut().insert(p.clone());
+                        }
+                        Effect::Gone(p) => {
+                            self.nodes.borrow_mut().remove(p);
+                        }
+                        Effect::Mount(source, target) => {
+                            self.mounts.borrow_mut().push(MountRec {
+                                source: source.clone(),
+                                target: target.clone(),
+                                fstype: "ext4".into(),
+                                sub: String::new(),
+                            });
                         }
                     }
                 }
@@ -2069,6 +2085,206 @@ fn a_failed_import_never_exports_another_pool_of_the_name() {
         assert_eq!(f.called("zpool export rpool"), exported, "{guid}");
         all_closed(&f, &["/dev/vda"]);
     }
+}
+
+/// What a failed step leaves and the undo can't close is still recorded:
+/// the disk stays read-only, and the next close tries again.
+#[test]
+fn a_failed_step_that_cant_be_undone_is_left_for_the_close() {
+    let import = format!("zpool import -f -N -o readonly=on -R {ALT} -d /dev/vda3 777");
+    let zfs = |busy: u32| {
+        let f = zfs_fake("ONLINE")
+            .exact(&import, Out::fail(1, "cannot import 'rpool': I/O error"))
+            .text(&["zpool", "list", "-H", "-o", "guid", "rpool"], "777\n");
+        f.busy_exports.borrow_mut().insert("rpool".into(), busy);
+        f
+    };
+    let map = format!("/dev/mapper/luks-{L1}");
+    let shut = format!("cryptsetup close luks-{L1}");
+    let luks = luks_lvm()
+        .words(
+            &["cryptsetup", "open"],
+            Out::fail(1, "Device or resource busy"),
+        )
+        .leaves(&["cryptsetup open"], vec![Effect::Node(map)])
+        .exact(&shut, Out::fail(5, "is still in use"));
+    let md = || {
+        md_fake(
+            &[("/dev/vda1", 40)],
+            2,
+            Out::fail(1, "mdadm: failed to RUN_ARRAY"),
+        )
+        .exact(
+            "mdadm --stop /dev/md127",
+            Out::fail(1, "Cannot get exclusive access"),
+        )
+    };
+    // The name another array's: ours goes by its members.
+    let md_named = md();
+    md_named.nodes.borrow_mut().insert("/dev/md/root".into());
+    let by_members = "mdadm --stop (the array on /dev/mapper/bko-src-md-vda1)";
+    let keys = [("rpool/ROOT", "/run/k")];
+    for (f, code, undo, kind) in [
+        (zfs(99), "pool_import_failed", "zpool export rpool", "pool"),
+        (luks, "no_key", shut.as_str(), "luks"),
+        (md(), "needs_force", "mdadm --stop /dev/md/root", "md"),
+        (md_named, "needs_force", by_members, "md"),
+    ] {
+        let (c, v) = open(&f, &opts(&["vda"], &keys));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, code));
+        let steps: Vec<&str> = v
+            .get_arr("close_problems")
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get_str("step"))
+            .collect();
+        assert!(steps.contains(&undo), "{steps:?}");
+        assert!(steps.contains(&"blockdev --setrw /dev/vda"), "{steps:?}");
+        assert!(!f.called("blockdev --setrw") && !f.called("--stop /dev/md/root"));
+        let state = f.files.borrow().get(STATE).cloned().unwrap();
+        assert!(state.contains(&format!(r#""kind": "{kind}""#)), "{state}");
+        // It lets go: the next close has it, and only then the disk.
+        f.busy_exports.borrow_mut().clear();
+        f.exact.borrow_mut().remove(&shut);
+        f.exact.borrow_mut().remove("mdadm --stop /dev/md127");
+        let (c, v) = super::close(&f, STATE);
+        assert_eq!(c, 0, "{}", v.pretty());
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // Busy only for the undo's own tries: the refused open's close has it.
+    let f = zfs(5);
+    let (c, v) = open(&f, &opts(&["vda"], &keys));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
+    assert_eq!(v.get_arr("close_problems").map(Vec::len), Some(0));
+    assert_eq!(
+        v.get_arr("closed").unwrap()[0].as_str(),
+        Some("zpool export rpool")
+    );
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// A mapping or an array that had the name before the open is the rescue
+/// system's own: neither undone nor left for a close.
+#[test]
+fn a_name_in_use_here_already_is_never_undone() {
+    let host = |f: Fake, node: &str| {
+        f.nodes.borrow_mut().insert(node.into());
+        f
+    };
+    let luks = luks_lvm();
+    let dm = md_fake(&[("/dev/vda1", 40)], 2, Out::text(""));
+    let md = md_fake(&[("/dev/vda1", 40)], 2, Out::fail(1, "is already in use"));
+    for (f, node, code, undo) in [
+        (
+            luks,
+            format!("/dev/mapper/luks-{L1}"),
+            "in_use",
+            "cryptsetup close",
+        ),
+        (
+            dm,
+            "/dev/mapper/bko-src-md-vda1".into(),
+            "md_snapshot_failed",
+            "dmsetup",
+        ),
+        (
+            md,
+            "/dev/md/root".into(),
+            "needs_force",
+            "mdadm --stop /dev/md/root",
+        ),
+    ] {
+        let f = host(f, &node);
+        let (c, v) = open(&f, &opts(&["vda"], &[("a", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, code));
+        assert!(!f.called(undo), "{undo}");
+        assert!(f.nodes.borrow().contains(&node), "{node}");
+        assert_eq!(v.get_arr("close_problems").map(Vec::len), Some(0));
+        // (An array of ours is still found, by its members.)
+        assert!(f.holders.borrow().values().all(Vec::is_empty));
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// A guard that can't be set, or a scan that can't be forgotten, leaves
+/// nothing: no state file that would stop the next open.
+#[test]
+fn a_guard_or_scan_that_fails_leaves_no_step() {
+    let forget = "btrfs device scan --forget";
+    for (f, cmds, code) in [
+        (
+            luks_lvm(),
+            ["blockdev --setro /dev/vda", "blockdev --setrw /dev/vda"],
+            "guard_failed",
+        ),
+        (btrfs_fake(0), [forget, forget], "command_failed"),
+    ] {
+        let f = cmds.iter().fold(f, |f, c| {
+            f.exact(c, Out::fail(1, "Inappropriate ioctl for device"))
+        });
+        let (c, v) = open(&f, &opts(&["vda"], &[("a", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, code));
+        assert_eq!(v.get_arr("close_problems").map(Vec::len), Some(0));
+        assert!(!f.files.borrow().contains_key(STATE));
+    }
+}
+
+/// A filesystem that won't mount to be looked at doesn't stop the open;
+/// a mount it left all the same is closed with the rest.
+#[test]
+fn a_look_that_leaves_a_mount_is_closed_with_the_rest() {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+        .kid(n("/dev/vda2", "part", "ext4").uuid("D1"))]);
+    let probe = format!("{WORK}/probe");
+    let umount = format!("umount {probe}");
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content(
+            "/dev/vda1",
+            &[
+                (
+                    "etc/fstab",
+                    "UUID=R1 / ext4 defaults 0 1\nUUID=D1 /data ext4 defaults 0 2\n",
+                ),
+                ("etc/os-release", "ID=debian\n"),
+                ("data/.k", ""),
+            ],
+        )
+        .content("/dev/vda2", &[("x", "")])
+        .words(
+            &["mount", "/dev/vda2", &probe],
+            Out::fail(32, "mount: interrupted"),
+        )
+        .leaves(
+            &["mount ", "/dev/vda2", &probe],
+            vec![
+                Effect::Mount("/dev/vda2".into(), probe.clone()),
+                Effect::Answer(umount.clone(), Out::fail(32, "umount: target is busy")),
+            ],
+        );
+    for d in ["/dev/vda1", "/dev/vda2"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    let f = clean_ext(f, &["/dev/vda1", "/dev/vda2"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(
+        v.compact().contains("a failed step left something open"),
+        "{}",
+        v.pretty()
+    );
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    assert_eq!(v.get_arr("left").map(Vec::len), Some(2), "{}", v.pretty());
+    assert!(!f.called("blockdev --setrw"));
+    f.exact.borrow_mut().remove(&umount);
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}", v.pretty());
+    all_closed(&f, &["/dev/vda"]);
 }
 
 /// The close, too, exports only the pool the open imported: after a crash

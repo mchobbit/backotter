@@ -16,7 +16,8 @@ pub enum Step {
     BtrfsScan,
     /// An md array assembled read-only; `mdadm --stop`.  MEMBERS (the
     /// devices given to `--assemble`) find it when DEV's link isn't there:
-    /// udev makes no `/dev/md/NAME` for an array left inactive.
+    /// udev makes no `/dev/md/NAME` for an array left inactive.  DEV is
+    /// empty where something had that name before (`Opener::act`).
     Md { dev: String, members: Vec<String> },
     /// A LUKS mapping opened read-only; `cryptsetup close`.
     Luks { name: String },
@@ -97,6 +98,9 @@ impl Step {
         match self {
             Self::SetRo { dev } => format!("blockdev --setrw {dev}"),
             Self::BtrfsScan => "btrfs device scan --forget".into(),
+            Self::Md { dev, members } if dev.is_empty() => {
+                format!("mdadm --stop (the array on {})", members.join(" "))
+            }
             Self::Md { dev, .. } => format!("mdadm --stop {dev}"),
             Self::Luks { name } => format!("cryptsetup close {name}"),
             Self::Vg { vg, .. } => format!("vgchange -an {vg}"),

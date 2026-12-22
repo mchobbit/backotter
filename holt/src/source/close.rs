@@ -19,6 +19,17 @@ pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
 }
 
+/// Whether there is a device-mapper device NAME here.  Before the open
+/// makes it, that is another's (`name_taken`).
+pub fn name_there(h: &dyn Host, name: &str) -> bool {
+    h.lexists(&format!("/dev/mapper/{name}"))
+}
+
+/// Why nothing of the disks' is opened as NAME.
+pub fn name_taken(name: &str) -> String {
+    format!("/dev/mapper/{name} is in use on this system already: close that one first")
+}
+
 /// Undoes STEP if its thing is still there.
 ///
 /// # Errors
@@ -48,7 +59,7 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             Ok(())
         }
         Step::Luks { name } | Step::Dm { name } => {
-            if !h.lexists(&format!("/dev/mapper/{name}")) {
+            if !name_there(h, name) {
                 return Ok(());
             }
             if matches!(step, Step::Luks { .. }) {

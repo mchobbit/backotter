@@ -484,10 +484,10 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   so is one whose online re-encryption was interrupted: opening it repairs
   it first, which writes.  Every LUKS volume there is looked at before a
   key is asked for.
-- A PV or LUKS volume by two paths is used by one where the WWN says they
-  are one disk, and a mounted filesystem's other path is covered; else
-  both are named and refused (a dock may give a disk and its copy one
-  serial number).  LVM activates nothing on a PV it sees twice.
+- A disk by two paths is used by one, for every layer, where the WWN says
+  they are one disk and both hold the same; else what is found twice is
+  named and refused (a dock may give a disk and its copy one serial
+  number).
 - LVM: a volume group with an exported or foreign one's name is opened and
   closed with that one's PVs filtered out (LVM's own answer, `--select
   vg_uuid=`, exits 0 when it matches nothing and passes over a thin pool's

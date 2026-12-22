@@ -3041,23 +3041,36 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
         for w in [
             "/dev/vdb and /dev/vdc hold the same PV of volume group vg0",
             "disconnect the copy",
-            "one disk by two paths, which the stick can't tell",
         ] {
             assert!(text.contains(w), "{w}: {text}");
         }
+        let differ = f.files.borrow().get("/sys/block/vdc/device/wwid") == Some(&"naa.6\n".into());
+        assert_eq!(text.contains("two different disks"), differ, "{text}");
+        assert_eq!(
+            text.contains("by two paths, which the stick can't tell"),
+            !differ,
+            "{text}"
+        );
         assert_eq!(vgchanges(&f).len(), 0);
         all_closed(&f, &paths);
     }
-    // Both are named where neither is opened.
+    // Two are named where neither is opened, one disk once.
     for (c, how) in [
-        ("naa.5\n", "the same disk by"),
-        ("naa.6\n", "a copy of it, or the same disk by"),
+        ("naa.5\n", ""),
+        (
+            "naa.6\n",
+            " (and /dev/vdc, a copy of it: they are two different disks)",
+        ),
+        (
+            "t10.x\n",
+            " (and /dev/vdc, a copy of it, or the same disk by another path)",
+        ),
     ] {
         let f = wwid(fake(["S1", "S1"], false), "naa.5\n", c);
         let (c, v) = open(&f, &o);
         let (code, text) = refusal(&v);
         assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
-        let says = format!("/dev/vdb (and /dev/vdc, {how} another path) is a PV of");
+        let says = format!("/dev/vdb{how} is a PV of");
         assert!(text.starts_with(&says), "{text}");
     }
 }
@@ -3120,6 +3133,18 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
         text.contains("/dev/vdc (ext4, with /dev/vdb's UUID: a copy"),
         "{text}"
     );
+    // One nothing mounts is listed once.
+    for (c, times) in [("naa.5\n", 1), ("naa.6\n", 2)] {
+        let f = fake("ext4", c).content(
+            "/dev/vda1",
+            &[("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n")],
+        );
+        let mut o = o.clone();
+        o.allow_uncovered = true;
+        let (c, v) = open(&f, &o);
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), times);
+    }
     // LUKS: one of the paths wants the key, or neither does.
     let f = fake("crypto_LUKS", "naa.5\n");
     let (c, v) = open(&f, &o);
@@ -3191,6 +3216,80 @@ fn a_pv_without_metadata_in_no_volume_group_isnt_passed_over_silently() {
             .any(|n| n.starts_with(what));
         assert_eq!(said, noted, "{notes:?}");
         assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn a_whole_system_on_a_disk_by_two_paths_is_one() {
+    let (vda, vdb) = (["/dev/vda1", "/dev/vda2"], ["/dev/vdb1", "/dev/vdb2"]);
+    let disk = |d: &str, p: [&str; 2], data: &str| {
+        n(d, "disk", "")
+            .set("serial", "S1")
+            .kid(n(p[0], "part", "ext4").uuid("R1").set("partuuid", "P-1"))
+            .kid(n(p[1], "part", "ext4").uuid(data).set("partuuid", "P-2"))
+    };
+    let fake = |wwid: &str, data: &str, fstab: &str| {
+        let t = tree(&[disk("/dev/vda", vda, "D1"), disk("/dev/vdb", vdb, data)]);
+        let mut f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .file("/sys/block/vda/wwid", "naa.5\n")
+            .file("/sys/block/vdb/wwid", wwid)
+            .real("/dev/disk/by-path/x-part2", "/dev/vdb2");
+        for p in [vda, vdb] {
+            let root = [
+                ("etc/fstab", fstab),
+                ("etc/os-release", "ID=debian\n"),
+                ("srv/.k", ""),
+            ];
+            f = f.content(p[0], &root).content(p[1], &[("x", "")]);
+            f = clean_ext(f, &p);
+        }
+        on_disk(f, "/dev/vda2", "/dev/vda")
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let root = "UUID=R1 / ext4 defaults 0 1\n";
+    // The installed system may name the path that isn't used.
+    for spec in ["UUID=D1", "PARTUUID=P-2", "/dev/disk/by-path/x-part2"] {
+        let f = fake(
+            "naa.5\n",
+            "D1",
+            &format!("{root}{spec} /srv ext4 defaults 0 2\n"),
+        );
+        let (c, v) = open(&f, &o);
+        ok_or_show(c, &v, &f);
+        assert!(
+            !f.called("dumpe2fs -h /dev/vdb") && !f.called("/dev/vdb1 "),
+            "{spec}"
+        );
+        assert!(f.called("blockdev --setro /dev/vdb"));
+        let notes: Vec<&str> = v
+            .get_arr("notes")
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            notes,
+            ["/dev/vdb is /dev/vda by another path (the same disk): only /dev/vda is used"]
+        );
+    }
+    // A copy; and one WWN given to two disks that don't hold the same.
+    for (wwid, data, how) in [
+        ("naa.6\n", "D1", "two different disks"),
+        ("", "D1", "the same disk by another path"),
+        ("naa.5\n", "D2", "the same disk by another path"),
+    ] {
+        let (c, v) = open(&fake(wwid, data, root), &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "two_roots"), "{text}");
+        for w in [
+            "/dev/vdb1 has /dev/vda1's UUID",
+            how,
+            "only one of the two disks (--disk)",
+        ] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
     }
 }
 

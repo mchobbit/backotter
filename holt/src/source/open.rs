@@ -180,13 +180,12 @@ struct Passed {
     lvs: Option<Vec<String>>,
 }
 
-/// A device that holds the PV of another: the same disk by another path, or
-/// (SAME false: not shown to be) maybe a copy.
+/// A device that holds the PV of another, and HOW (`Opener::copy_words`).
 #[derive(Debug, Clone)]
 struct Twin {
     of: String,
     dev: String,
-    same: bool,
+    how: &'static str,
 }
 
 impl Passed {
@@ -204,14 +203,7 @@ impl Passed {
                 self.twins
                     .iter()
                     .filter(|t| t.of == *p)
-                    .fold(p.clone(), |s, t| {
-                        let how = if t.same {
-                            "the same disk by another path"
-                        } else {
-                            "a copy of it, or the same disk by another path"
-                        };
-                        format!("{s} (and {}, {how})", t.dev)
-                    })
+                    .fold(p.clone(), |s, t| format!("{s} (and {}, {})", t.dev, t.how))
             })
             .collect();
         match self.what.strip_prefix("a PV") {
@@ -253,6 +245,9 @@ pub struct Opener<'a> {
     pub disks: Vec<String>,
     pub disk_info: Vec<Value>,
     devs: Vec<Dev>,
+    /// The other paths to a disk, and their partitions, none of them in
+    /// `devs`: each with the device that is used (`one_path`).
+    paths: Vec<(String, String)>,
     done: Vec<String>,
     md_open: Vec<MdOpen>,
     luks_open: Vec<LuksOpen>,
@@ -294,6 +289,7 @@ impl<'a> Opener<'a> {
             disks: Vec::new(),
             disk_info: Vec::new(),
             devs: Vec::new(),
+            paths: Vec::new(),
             done: Vec::new(),
             md_open: Vec::new(),
             luks_open: Vec::new(),
@@ -443,6 +439,8 @@ impl<'a> Opener<'a> {
         self.settle();
         let paths: Vec<String> = self.disks.iter().map(|k| format!("/dev/{k}")).collect();
         self.devs = self.lsblk(&paths)?;
+        self.devs
+            .retain(|d| !self.paths.iter().any(|p| p.0 == d.name));
         Ok(())
     }
 
@@ -695,7 +693,101 @@ impl<'a> Opener<'a> {
                     .build(),
             );
         }
+        self.one_path();
         Ok(())
+    }
+
+    /// Only the first path to each disk is looked at from here on: LVM
+    /// activates nothing on a PV it sees twice, a LUKS volume has one
+    /// mapping, and an installed system seen twice is two.  Only where they
+    /// are shown to be one disk, not a copy (`same_disk`).
+    fn one_path(&mut self) {
+        let mut kept: Vec<Dev> = Vec::new();
+        for k in self.disks.clone() {
+            let Some(d) = self.dev(&format!("/dev/{k}")).cloned() else {
+                continue;
+            };
+            let Some(first) = kept.iter().find(|x| self.same_disk(x, &d)) else {
+                kept.push(d);
+                continue;
+            };
+            self.paths.push((d.name.clone(), first.name.clone()));
+            let parts = d.children.iter().zip(&first.children);
+            self.paths
+                .extend(parts.map(|(a, b)| (a.clone(), b.clone())));
+            self.note(format!(
+                "{} is {} by another path (the same disk): only {1} is used",
+                d.name, first.name
+            ));
+        }
+    }
+
+    /// Whether the disks A and B are one by two paths: by their WWN, and
+    /// they hold the same.  A serial number isn't enough: a dock may give
+    /// each disk in it, a copy too, its own.
+    fn same_disk(&self, a: &Dev, b: &Dev) -> bool {
+        let size = |d: &Dev| self.h.read(&format!("/sys/block/{}/size", d.kname));
+        let holds = |d: &Dev| -> Vec<[String; 3]> {
+            std::iter::once(&d.name)
+                .chain(&d.children)
+                .filter_map(|n| self.dev(n))
+                .map(|d| [d.fstype.clone(), d.uuid.clone(), d.partuuid.clone()])
+                .collect()
+        };
+        let (sa, sb) = (self.serials(a), self.serials(b));
+        self.wwn(a).is_some()
+            && self.wwn(a) == self.wwn(b)
+            && size(a) == size(b)
+            && (sa.is_empty() || sb.is_empty() || sa.iter().any(|s| sb.contains(s)))
+            && holds(a) == holds(b)
+    }
+
+    /// The disk D's WWN, where it is one no other disk has.
+    fn wwn(&self, d: &Dev) -> Option<String> {
+        ["wwid", "device/wwid"]
+            .iter()
+            .filter_map(|f| self.h.read(&format!("/sys/block/{}/{f}", d.kname)))
+            .map(|t| t.trim().to_string())
+            .find(|t| !t.is_empty())
+            .filter(|w| ["naa.", "eui.", "uuid."].iter().any(|p| w.starts_with(p)))
+    }
+
+    /// Whether the devices named A and B are on disks whose WWNs differ.
+    fn two_disks(&self, a: &str, b: &str) -> bool {
+        let wwn = |n: &str| {
+            let on = |d: &&Dev| {
+                d.ty == "disk"
+                    && Self::subtree(&self.devs, &d.name)
+                        .iter()
+                        .any(|x| x.name == n)
+            };
+            self.devs.iter().find(on).and_then(|d| self.wwn(d))
+        };
+        matches!((wwn(a), wwn(b)), (Some(x), Some(y)) if x != y)
+    }
+
+    /// What B is, which holds the same thing as A.
+    fn copy_words(&self, a: &str, b: &str) -> &'static str {
+        if self.two_disks(a, b) {
+            "a copy of it: they are two different disks"
+        } else {
+            "a copy of it, or the same disk by another path"
+        }
+    }
+
+    /// The refusal of A and B, which both hold WHAT, not shown to be one
+    /// disk: which of two copies to back up isn't for the stick to say.
+    fn twice(&self, code: &'static str, a: &str, b: &str, what: &str) -> Refusal {
+        let why = if self.two_disks(a, b) {
+            "and are two different disks (their WWNs differ), so one is a copy: not opened; disconnect the copy and try again"
+        } else {
+            "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again"
+        };
+        Refusal {
+            code,
+            text: format!("{a} and {b} hold the same {what}, {why}"),
+            dev: None,
+        }
     }
 
     // ---- the layers --------------------------------------------------------
@@ -1172,14 +1264,10 @@ impl<'a> Opener<'a> {
             .filter(|d| !self.done.contains(&d.name))
             .cloned()
             .collect();
-        let all: Vec<String> = cands.iter().map(|d| d.name.clone()).collect();
-        let used = self.one_path(&all);
-        self.done
-            .extend(all.into_iter().filter(|n| !used.contains(n)));
         // All of them looked at before a key is asked for: what no key
         // helps with is said first.
         let mut found: Vec<(Dev, String)> = Vec::new();
-        for d in cands.into_iter().filter(|d| used.contains(&d.name)) {
+        for d in cands {
             let uuid = if d.uuid.is_empty() {
                 self.must("luks_unreadable", &["cryptsetup", "luksUUID", &d.name])?
                     .trim()
@@ -1190,7 +1278,7 @@ impl<'a> Opener<'a> {
             self.d5(&d.name, &d.fsver, &format!("/dev/disk/by-uuid/{uuid}"))?;
             if let Some((a, _)) = found.iter().find(|(_, u)| *u == uuid) {
                 let what = format!("LUKS volume ({uuid})");
-                return Err(Self::twice("luks_unhandled", &a.name, &d.name, &what));
+                return Err(self.twice("luks_unhandled", &a.name, &d.name, &what));
             }
             found.push((d, uuid));
         }
@@ -1415,9 +1503,8 @@ impl<'a> Opener<'a> {
             if rows.iter().any(|r| real(&field(r, "pv_name")) == real(p)) {
                 continue;
             }
-            // Another path to a PV that has a row, or a copy of it: LVM
-            // lists one of them.  (It activates nothing on it while it sees
-            // both; `one_path` leaves one where they are one disk.)
+            // A copy of a PV that has a row, or another path to it that
+            // `one_path` couldn't tell: LVM lists one of them.
             if let Some(r) = rows
                 .iter()
                 .find(|r| !uuid.is_empty() && field(r, "pv_uuid") == uuid)
@@ -1425,7 +1512,7 @@ impl<'a> Opener<'a> {
                 let pv = field(r, "pv_name");
                 if let Some(f) = found.iter_mut().find(|f| f.pvs.contains(&pv)) {
                     f.twins.push(Twin {
-                        same: self.same_named(&pv, p),
+                        how: self.copy_words(&pv, p),
                         of: pv,
                         dev: p.clone(),
                     });
@@ -1508,89 +1595,6 @@ impl<'a> Opener<'a> {
                 let found = crate::probe::probe_all(&crate::bytes::MemSource(b));
                 found.iter().any(|c| c.kind != "swap")
             })
-    }
-
-    /// DEVS (PVs, or LUKS volumes) with one path to each disk: LVM activates
-    /// nothing on a PV it sees twice, and a LUKS volume has one mapping.
-    /// Other paths go only where they are shown to be the same disk, not a
-    /// copy (`same_disk`).
-    fn one_path(&mut self, devs: &[String]) -> Vec<String> {
-        let mut kept: Vec<String> = Vec::new();
-        let mut notes = Vec::new();
-        for p in devs {
-            let first = kept.iter().find(|k| self.same_named(k, p));
-            if let Some(k) = first {
-                notes.push(format!(
-                    "{p} is {k} by another path (the same disk): only {k} is used"
-                ));
-            } else {
-                kept.push(p.clone());
-            }
-        }
-        for n in notes {
-            self.note(n);
-        }
-        kept
-    }
-
-    /// `same_disk` of the devices named A and B, which hold the same thing.
-    fn same_named(&self, a: &str, b: &str) -> bool {
-        match (self.dev(a), self.dev(b)) {
-            (Some(a), Some(b)) => {
-                !a.uuid.is_empty()
-                    && a.uuid == b.uuid
-                    && a.fstype == b.fstype
-                    && self.same_disk(a, b)
-            }
-            _ => false,
-        }
-    }
-
-    /// The refusal of A and B, which both hold WHAT, not shown to be one
-    /// disk: which of two copies to back up isn't for the stick to say.
-    fn twice(code: &'static str, a: &str, b: &str, what: &str) -> Refusal {
-        Refusal {
-            code,
-            text: format!(
-                "{a} and {b} hold the same {what}, and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again"
-            ),
-            dev: None,
-        }
-    }
-
-    /// Whether A and B (whole disks, or the same partition of them) are one
-    /// disk by two paths: by its WWN.  A serial number isn't enough: a dock
-    /// may give each disk in it, a copy too, its own.
-    fn same_disk(&self, a: &Dev, b: &Dev) -> bool {
-        let disk = |d: &Dev| match d.ty.as_str() {
-            "disk" => Some(d.clone()),
-            "part" => self
-                .devs
-                .iter()
-                .find(|p| p.ty == "disk" && p.children.contains(&d.name))
-                .cloned(),
-            _ => None,
-        };
-        if a.ty != b.ty || a.partuuid != b.partuuid || (a.ty == "part" && a.partuuid.is_empty()) {
-            return false;
-        }
-        let (Some(a), Some(b)) = (disk(a), disk(b)) else {
-            return false;
-        };
-        let sys = |d: &Dev, files: &[&str]| {
-            files
-                .iter()
-                .filter_map(|f| self.h.read(&format!("/sys/block/{}/{f}", d.kname)))
-                .map(|t| t.trim().to_string())
-                .find(|t| !t.is_empty())
-        };
-        let wwn = sys(&a, &["wwid", "device/wwid"])
-            .filter(|w| ["naa.", "eui.", "uuid."].iter().any(|p| w.starts_with(p)));
-        let (sa, sb) = (self.serials(&a), self.serials(&b));
-        wwn.is_some()
-            && wwn == sys(&b, &["wwid", "device/wwid"])
-            && sys(&a, &["size"]) == sys(&b, &["size"])
-            && (sa.is_empty() || sb.is_empty() || sa.iter().any(|s| sb.contains(s)))
     }
 
     /// The VGs opened.
@@ -1871,8 +1875,6 @@ impl<'a> Opener<'a> {
             return refuse_dev("name_unsafe", p, format!("{p} can't go in an LVM filter"));
         }
         self.done.extend(pvs.iter().cloned());
-        let all = pvs;
-        let pvs = self.one_path(&all);
         let base = Self::lvm_base(&pvs);
         let q = Self::lvm_cfg(&base, &[]);
         let vgs = self.lvm_rows(
@@ -1887,7 +1889,7 @@ impl<'a> Opener<'a> {
             "vg",
             &pvs,
         )?;
-        let rows = self.lvm_passed_over(&q, &all, &vgs)?;
+        let rows = self.lvm_passed_over(&q, &pvs, &vgs)?;
         let lvs = self.lvm_rows(
             &q,
             &[
@@ -2007,7 +2009,7 @@ impl<'a> Opener<'a> {
                     let mut on = seen.iter().filter(|d| !pv.is_empty() && d.uuid == pv);
                     if let (Some(a), Some(b)) = (on.next(), on.next()) {
                         let what = format!("PV of volume group {name}");
-                        return Err(Self::twice("lvm_failed", &a.name, &b.name, &what));
+                        return Err(self.twice("lvm_failed", &a.name, &b.name, &what));
                     }
                 }
             }
@@ -3109,18 +3111,37 @@ impl<'a> Opener<'a> {
                 "no_root",
                 "no installed system here: no filesystem on the internal disks has /etc/fstab and an os-release",
             ),
-            _ => refuse(
-                "two_roots",
-                format!(
-                    "want one installed system, found {}: {}",
-                    cands.len(),
-                    cands
-                        .iter()
-                        .map(|c| root_words(&c.0))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ),
+            _ => {
+                let devs: Vec<&Dev> = cands
+                    .iter()
+                    .filter_map(|c| match &c.0.at {
+                        RootAt::Dev { dev, .. } => self.dev(dev),
+                        _ => None,
+                    })
+                    .collect();
+                let twice = devs.iter().enumerate().find_map(|(i, b)| {
+                    let a = devs[..i].iter().find(|a| !a.uuid.is_empty() && a.uuid == b.uuid)?;
+                    Some(format!(
+                        "; {} has {}'s UUID ({}): open only one of the two disks (--disk), or disconnect the other",
+                        b.name,
+                        a.name,
+                        self.copy_words(&a.name, &b.name)
+                    ))
+                });
+                refuse(
+                    "two_roots",
+                    format!(
+                        "want one installed system, found {}: {}{}",
+                        cands.len(),
+                        cands
+                            .iter()
+                            .map(|c| root_words(&c.0))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        twice.unwrap_or_default()
+                    ),
+                )
+            }
         }
     }
 
@@ -3832,7 +3853,10 @@ impl<'a> Opener<'a> {
                 }
             }
         }
-        let real = self.h.realpath(spec)?;
+        let mut real = self.h.realpath(spec)?;
+        if let Some((_, used)) = self.paths.iter().find(|p| p.0 == real) {
+            real.clone_from(used);
+        }
         self.devs
             .iter()
             .find(|d| d.name == real || format!("/dev/{}", d.kname) == real)
@@ -4603,16 +4627,15 @@ impl<'a> Opener<'a> {
             if covers(&d) {
                 continue;
             }
-            // Another path to one that is, or a copy of it.
+            // A copy of one that is, or another path to it.
             let twin = self
                 .devs
                 .iter()
                 .find(|x| x.name != d.name && !d.uuid.is_empty() && x.uuid == d.uuid && covers(x))
                 .map(|x| x.name.clone());
-            if let Some(x) = twin.as_ref().filter(|x| self.same_named(x, &d.name)) {
-                self.note(format!("{} is {x} by another path (the same disk)", d.name));
-                continue;
-            }
+            let of = twin.map_or_else(String::new, |x| {
+                format!(", with {x}'s UUID: {}", self.copy_words(&x, &d.name))
+            });
             if self.o.allow_uncovered {
                 self.unmounted.push(
                     Obj::new()
@@ -4621,14 +4644,11 @@ impl<'a> Opener<'a> {
                         .set("fstype", d.fstype.as_str())
                         .set(
                             "why",
-                            "the installed system doesn't mount it: not backed up",
+                            format!("the installed system doesn't mount it{of}: not backed up"),
                         )
                         .build(),
                 );
             } else {
-                let of = twin.map_or_else(String::new, |x| {
-                    format!(", with {x}'s UUID: a copy of it, or the same disk by another path")
-                });
                 missing.push(format!("{} ({}{of})", d.name, d.fstype));
             }
         }

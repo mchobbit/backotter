@@ -2864,29 +2864,41 @@ fn a_volume_group_with_the_installed_systems_own_id_isnt_spared() {
     let local = |id: &str| format!("local {{\n system_id = \"{id}\"\n}}\n");
     let source = |s: &str| format!("global {{\n system_id_source = \"{s}\"\n}}\n");
     let conf = ("etc/lvm/lvm.conf", &*source("lvmlocal"));
-    for o in ["nofail", "noauto"] {
-        let text = uncovered(
-            &fake(o, &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))]),
-            &[
-                "the installed system's own system ID (\"thisbox\")",
-                "the stick can't open",
-                "back up from the running installed system",
-            ],
-        );
-        assert!(!text.contains("another host") && !text.contains("disconnect"));
-        // Another host's.
-        listed(
-            &fake(o, &[conf, ("etc/lvm/lvmlocal.conf", &local("box2"))]),
-            false,
-            "another host",
-        );
-    }
+    let text = uncovered(
+        &fake(
+            "nofail",
+            &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))],
+        ),
+        &[
+            "the installed system's own system ID (\"thisbox\")",
+            "the stick can't open",
+            "back up from the running installed system",
+        ],
+    );
+    assert!(!text.contains("another host") && !text.contains("disconnect"));
+    // Another host's.
+    listed(
+        &fake("nofail", &[conf, ("etc/lvm/lvmlocal.conf", &local("box2"))]),
+        false,
+        "another host",
+    );
+    // Nor does the installed system mount these by itself.
+    listed(
+        &fake(
+            "noauto",
+            &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))],
+        ),
+        false,
+        "own system ID",
+    );
     // The hostname isn't known: it may be the installed system's.
     let conf = ("etc/lvm/lvm.conf", &*source("uname"));
     uncovered(&fake("nofail", &[conf]), &["`lvm systemid`"]);
     listed(&fake("noauto", &[conf]), false, "another host");
     let host = ("etc/hostname", "thisbox\n");
-    uncovered(&fake("noauto", &[conf, host]), &["own system ID"]);
+    uncovered(&fake("nofail", &[conf, host]), &["own system ID"]);
+    let full = ("etc/hostname", "thisbox.example.org\n");
+    uncovered(&fake("nofail", &[conf, full]), &["own system ID"]);
     // Swap has no files to miss.
     let sw = "/dev/data/a none swap sw 0 0\n/dev/data/b none swap nofail 0 0\n";
     listed(

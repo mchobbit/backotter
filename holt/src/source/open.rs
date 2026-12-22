@@ -1569,16 +1569,16 @@ impl<'a> Opener<'a> {
     /// The VGs LVM passed over, the installed system's fstab being TEXT:
     /// those it starts without (each LV has noauto, nofail or swap lines
     /// only, or is one LVM skips), and the others.  A VG with the installed
-    /// system's own system ID is opened there, so only swap is left out;
-    /// where its ID can't be told, an LV with a nofail line may be one it
-    /// mounts.  A name an opened VG has is that VG's in fstab.
+    /// system's own system ID is opened there, so an LV with a nofail line is
+    /// mounted; where its ID can't be told, it may be.  A name an opened VG
+    /// has is that VG's in fstab.
     fn sort_passed(&self, text: &str) -> (Vec<Passed>, Vec<Passed>) {
         let lines = crate::mounts::parse_fstab(text);
         let opened = self.opened_vgs();
         let own = if self.passed.iter().any(|p| p.next == Next::Foreign) {
             self.own_system_ids()
         } else {
-            Some(Vec::new())
+            Some(super::systemid::Own::default())
         };
         let spared = |p: &Passed, lv: &String| {
             let names = [
@@ -1586,8 +1586,7 @@ impl<'a> Opener<'a> {
                 format!("/dev/mapper/{}", parse::dm_name(&p.vg, lv)),
             ];
             let away: &[&str] = match (p.next, &own) {
-                (Next::Own, _) => &[],
-                (Next::Foreign, None) => &["noauto"],
+                (Next::Own, _) | (Next::Foreign, None) => &["noauto"],
                 _ => &["noauto", "nofail"],
             };
             let mut its = lines.iter().filter(|e| names.contains(&e.spec)).peekable();
@@ -1600,7 +1599,7 @@ impl<'a> Opener<'a> {
             .cloned()
             .map(|mut p| {
                 if p.next == Next::Foreign
-                    && own.as_ref().is_some_and(|o| o.contains(&p.sysid))
+                    && own.as_ref().is_some_and(|o| o.has(&p.sysid))
                 {
                     p.next = Next::Own;
                     p.what = format!(
@@ -1619,7 +1618,7 @@ impl<'a> Opener<'a> {
     }
 
     /// The system IDs whose VGs the installed system opens (`systemid`).
-    fn own_system_ids(&self) -> Option<Vec<String>> {
+    fn own_system_ids(&self) -> Option<super::systemid::Own> {
         let alt = &self.o.altroot;
         super::systemid::own_ids(&|rel| {
             let text = self.read_in(alt, rel);

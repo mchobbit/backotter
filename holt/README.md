@@ -471,7 +471,7 @@ hand, then `--only boot`.
   by `blockdev`, as a thin pool's table can't be) and let it go, so the
   backup must activate it too.  Stopped by Ctrl-C, SIGTERM or SIGHUP, `dump`
   lets such LVs go before it ends; what a killed one left active, the next
-  one lets go (its record: `/run/bko-holt/dump-lvs.PID`), or names in a
+  one lets go (its record: `/run/bko-holt/dump-lvs.*`), or names in a
   warning where it can't, unless a guest uses it by now.  An LV that was
   active, with a filesystem that nothing mounts (a running container's), is
   named in a warning: no backup of files has it.  LVs that may be in use on another machine (a lock type, a cluster's

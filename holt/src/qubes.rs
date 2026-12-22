@@ -1151,14 +1151,18 @@ fn activate_one(sys: &Sys, r: &LvRow) -> Result<(), NotActivated> {
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 
 /// The start of the name, in `RUN_DIR`, of a dump's record of the LVs it
-/// activates; its pid follows.  It is there from before the first of them
-/// is activated until they are let go, so one that a killed dump left
-/// (SIGKILL, a second Ctrl-C) tells the next what to let go (`leftovers`).
+/// activates; its pid and when it started follow.  It is there from before
+/// the first of them is activated until they are let go, so one that a
+/// killed dump left (SIGKILL, a second Ctrl-C) tells the next what to let go
+/// (`leftovers`).
 const RECORD: &str = "dump-lvs.";
 
-/// Where this dump's record is.
+/// Where this dump's record is.  Not by its pid alone: that may have been a
+/// killed dump's, whose record is still there for an LV that stays.
 fn record_path() -> String {
-    format!("{RUN_DIR}/{RECORD}{}", std::process::id())
+    let me = std::process::id();
+    let start = crate::sys::process_start(me).unwrap_or_default();
+    format!("{RUN_DIR}/{RECORD}{me}.{start}")
 }
 
 /// Writes this dump's record: LVS (`VG/LV`), the thin pools (VG, LV) they
@@ -2326,7 +2330,8 @@ mod tests {
         assert_eq!(lvm.active(), ["vg/a", "vg/lin", "vg/pool"]);
         let rec = records(&t);
         assert_eq!(rec.len(), 1);
-        assert_eq!(rec[0].0, format!("dump-lvs.{}", std::process::id()));
+        let name = format!("dump-lvs.{}.", std::process::id());
+        assert!(rec[0].0.starts_with(&name), "{}", rec[0].0);
         let of = |k: &str| rec[0].1.get(k).map(Value::compact).unwrap();
         assert_eq!(of("lvs"), r#"["vg/a","vg/lin"]"#);
         assert_eq!(of("pools"), r#"["vg/pool"]"#);
@@ -2393,8 +2398,7 @@ mod tests {
     /// set it read-only, or somebody activated it since), and what LVM
     /// doesn't let go; not what is open and read-write, a guest's by now.
     /// What a running dump has activated is raw here too, and its own.  And
-    /// which records say nothing.  (None is named for a pid, as this
-    /// process's own may be.)
+    /// which records say nothing.
     #[test]
     fn leftovers_that_stay() {
         // (A process that runs as long as this one.)
@@ -2472,6 +2476,26 @@ mod tests {
         lvm.lvs.borrow_mut()[2].1.replace_range(5..6, "-");
         assert_eq!(names(), ("vg/a vg/lin".into(), String::new()));
         assert!(records(&t).is_empty());
+
+        // The killed dump's pid is this one's by now: its record stays beside
+        // this one's own, and tells the next dump the same.
+        let me = std::process::id();
+        let (own, began) = (record_path(), crate::sys::process_start(me));
+        let old = own
+            .strip_suffix(began.as_deref().unwrap_or_default())
+            .map_or(own.clone(), |o| format!("{o}x"));
+        let old = old.rsplit('/').next().unwrap();
+        let files = [(old, rec("b1", me, "x", both))];
+        let (t, lvm) = state_sys("qubes-stay-13", &up("Vwi-aotz--", true), &files);
+        for dump in 1..3 {
+            let s = next_sys(&t, &lvm, None);
+            let a = activate_inactive(&s, &[], None, false);
+            assert_eq!(a.names(), ["vg/lin", "vg/a"], "dump {dump}");
+            assert_eq!(records(&t).len(), 2, "dump {dump}");
+            drop(a);
+            assert_eq!(s.warnings(), [open], "dump {dump}");
+            assert_eq!(records(&t).len(), 1, "dump {dump}");
+        }
 
         // A dump that still runs: raw here too, and its own to let go, also
         // one it hasn't set read-only yet; another's record of the same LV

@@ -591,9 +591,9 @@ references are to files and functions.
   active, and the next dump took one with a plain filesystem for a running
   guest's: not in the backup, made empty by a restore, without a word).
   Before the first `lvchange` the dump writes a record,
-  `/run/bko-holt/dump-lvs.PID` (0600: this boot's ID, its pid and when that
-  process started, the LVs, the pools they bring up); it goes when they are
-  let go.
+  `/run/bko-holt/dump-lvs.PID.START` (0600: this boot's ID, its pid and when
+  that process started, the LVs, the pools they bring up); it goes when they
+  are let go.
   - *SIGINT, SIGTERM and SIGHUP* are held back from then on
     (`sys::HeldSignals`): the dump finishes its step (`Activated::go_on`),
     lets the LVs go, writes no layout and dies of the first signal that

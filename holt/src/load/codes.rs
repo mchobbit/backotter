@@ -125,6 +125,7 @@ codes! {
     /// Plan notes: holt-json.md's "Notes".
     NoteCode {
         TargetBigger => "target_bigger",
+        TargetUnread => "target_unread",
         FitChange => "fit_change",
         FitGrowElsewhere => "fit_grow_elsewhere",
         PoolRenamed => "pool_renamed",

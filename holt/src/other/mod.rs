@@ -379,10 +379,14 @@ pub fn restored_marker(layout: &Value) -> &'static str {
 
 /// Opens a whole disk for reading.
 pub fn open(sys: &Sys, d: &RawDisk) -> Option<FileSource> {
-    if !sys.privileged {
-        return None;
-    }
-    FileSource::open_sized(&sys.p(&d.path), d.size).ok()
+    try_open(sys, d)?.ok()
+}
+
+/// `open`, with the error of a disk that can't be opened.  None when not
+/// privileged.
+pub fn try_open(sys: &Sys, d: &RawDisk) -> Option<std::io::Result<FileSource>> {
+    sys.privileged
+        .then(|| FileSource::open_sized(&sys.p(&d.path), d.size))
 }
 
 /// Everything on a whole disk: its table's JSON, and each partition with

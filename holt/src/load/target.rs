@@ -38,6 +38,11 @@ pub struct TargetDisk {
     pub hard_use: Vec<String>,
     pub boot_medium: bool,
     pub holds_root: bool,
+    /// Why what is on it isn't known: the first of its devices that can't
+    /// be opened, or read where the scan looks ("vdb can't be read at byte
+    /// 0 (Input/output error (os error 5))").  None when not root, where
+    /// nothing is read (`not_root`).
+    pub unread: Option<String>,
     /// The mount points of what is on it, through what's stacked on it, as
     /// the scan of the other systems finds them (other/load.rs: softraid,
     /// cgd, RAIDframe, GEOM, a pool's datasets): there no device numbers or
@@ -78,11 +83,18 @@ impl TargetDisk {
         self.b.dev_path()
     }
 
-    pub fn blank(&self) -> bool {
+    /// Nothing on it, as far as it could be read.
+    fn nothing_found(&self) -> bool {
         self.table.is_none()
             && self.signatures.is_empty()
             && self.in_use.is_empty()
             && self.parts.is_empty()
+    }
+
+    /// Nothing on it, and it could be read: a disk with a read error may
+    /// be the failing one somebody wants to save, so it needs --erase.
+    pub fn blank(&self) -> bool {
+        self.nothing_found() && self.unread.is_none()
     }
 
     pub fn describe(&self) -> String {
@@ -251,9 +263,37 @@ fn layout_pool_names(layout: &Layout) -> Vec<String> {
         .collect()
 }
 
-fn signatures_of(sys: &Sys, d: &BlockDev, out: &mut Vec<String>, uuids: &mut Vec<String>) {
-    if let Some(src) = sys.open_dev(&d.dev_path()) {
-        for c in crate::probe::probe_all(&src) {
+/// What LOOK finds on device D (None: it can't be opened), and why what is
+/// on it isn't known where it can't be opened or a read failed
+/// (`TargetDisk::unread`).
+fn read_dev<T>(
+    sys: &Sys,
+    d: &BlockDev,
+    look: impl FnOnce(&crate::bytes::FileSource) -> T,
+) -> (Option<T>, Option<String>) {
+    let (found, why) = match sys.try_open_dev(&d.dev_path()) {
+        None => (None, None),
+        Some(Ok(src)) => (Some(look(&src)), src.read_error()),
+        Some(Err(e)) => (None, Some(format!("can't be opened ({e})"))),
+    };
+    (found, why.map(|w| format!("{} {w}", d.name)))
+}
+
+/// What is on device D: its signatures into OUT, their UUIDs into UUIDS;
+/// udev's word for it where it can't be read.  UNREAD takes the first
+/// reason that something couldn't be.
+fn signatures_of(
+    sys: &Sys,
+    d: &BlockDev,
+    out: &mut Vec<String>,
+    uuids: &mut Vec<String>,
+    unread: &mut Option<String>,
+) {
+    let (found, why) = read_dev(sys, d, |src| crate::probe::probe_all(src));
+    let found = found.filter(|f| !f.is_empty() || why.is_none());
+    *unread = unread.take().or(why);
+    if let Some(found) = found {
+        for c in found {
             let mut s = format!("{}: {}", d.name, c.kind);
             if let Some(u) = &c.uuid {
                 s += &format!(" UUID={u}");
@@ -371,16 +411,17 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
             .filter(|p| p.parent.as_deref() == Some(b.name.as_str()))
             .cloned()
             .collect();
-        let table = sys
-            .open_dev(&b.dev_path())
-            .and_then(|src| parttable::read_table(&src, b.logical_block_size.max(512)));
+        let (table, mut unread) = read_dev(sys, b, |src| {
+            parttable::read_table(src, b.logical_block_size.max(512))
+        });
+        let table = table.flatten();
         let mut signatures = Vec::new();
         let mut uuids = Vec::new();
         if table.is_none() {
-            signatures_of(sys, b, &mut signatures, &mut uuids);
+            signatures_of(sys, b, &mut signatures, &mut uuids, &mut unread);
         }
         for p in &parts {
-            signatures_of(sys, p, &mut signatures, &mut uuids);
+            signatures_of(sys, p, &mut signatures, &mut uuids, &mut unread);
         }
         let mut in_use = Vec::new();
         let mut hard_use = Vec::new();
@@ -477,6 +518,7 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
             hard_use,
             boot_medium,
             holds_root,
+            unread,
             mounted: Vec::new(),
         });
     }
@@ -1629,7 +1671,8 @@ pub fn by_id(t: &TargetDisk) -> Option<String> {
 /// used where the superblock says it without mounting (ext's and XFS's free
 /// blocks, btrfs's bytes used), else null.  Read as scan read them: the
 /// whole disk when it has no table, and each partition.  A device that
-/// can't be opened here (off Linux, not root) has what scan found of it.
+/// can't be opened here (off Linux, not root), or read, has what scan
+/// found of it.
 pub fn contents(sys: &Sys, t: &TargetDisk) -> Vec<crate::json::Value> {
     use crate::json::{Obj, Value};
     let mut out = Vec::new();
@@ -1639,7 +1682,11 @@ pub fn contents(sys: &Sys, t: &TargetDisk) -> Vec<crate::json::Value> {
         t.parts.iter().collect()
     };
     for d in devs {
-        let Some(src) = sys.open_dev(&d.dev_path()) else {
+        let found = sys.open_dev(&d.dev_path()).and_then(|src| {
+            let c = crate::probe::probe_all(&src);
+            (!c.is_empty() || src.read_error().is_none()).then_some(c)
+        });
+        let Some(found) = found else {
             // scan's own words for it: "vdb1: ext4 UUID=... LABEL=...".
             for sig in t
                 .signatures
@@ -1664,7 +1711,7 @@ pub fn contents(sys: &Sys, t: &TargetDisk) -> Vec<crate::json::Value> {
             }
             continue;
         };
-        for c in crate::probe::probe_all(&src) {
+        for c in found {
             let used = used_bytes(&c.kind, &c.to_json());
             out.push(
                 Obj::new()
@@ -2246,19 +2293,19 @@ pub fn erase_gate(
         } else {
             "it isn't blank, and this session has no record that load wrote it"
         };
+        let path = t.path();
+        let text = match &t.unread {
+            Some(why) if t.nothing_found() => format!(
+                "{src} -> {path}: {why}, so what is on it isn't known, and it may be failing; give --erase {path} to wipe it all the same, or use another disk"
+            ),
+            _ => format!("{src} -> {path}: {what}; give --erase {path} to wipe it"),
+        };
         out.push(
-            Problem::new(
-                ProblemCode::EraseRequired,
-                format!(
-                    "{src} -> {}: {what}; give --erase {} to wipe it",
-                    t.path(),
-                    t.path()
-                ),
-            )
-            .with("disk", src)
-            .with("target", tgt)
-            .with("ours", is_ours)
-            .with("same_identity", same),
+            Problem::new(ProblemCode::EraseRequired, text)
+                .with("disk", src)
+                .with("target", tgt)
+                .with("ours", is_ours)
+                .with("same_identity", same),
         );
     }
     out
@@ -2768,7 +2815,10 @@ fn check_target(
         // target is known (a stack may span several).
         m.held.push(t.b.name.clone());
     }
-    if !t.blank() && !is_ours && !erase {
+    // (A disk that only couldn't be read is erase_gate's, which knows this
+    // session's records: a later stage on the disk an earlier one wiped
+    // goes on.)
+    if !t.nothing_found() && !is_ours && !erase {
         let what = if t.signatures.is_empty() {
             "a partition table".to_string()
         } else {
@@ -2783,6 +2833,16 @@ fn check_target(
                 ),
             )
             .with("contents", t.signatures.clone()),
+        );
+    }
+    if let Some(why) = &t.unread {
+        m.notes.push(
+            Note::new(
+                NoteCode::TargetUnread,
+                format!("{who}: {why}; the disk may be failing, and a restore onto it may stop or not last"),
+            )
+            .with("disk", &src.name)
+            .with("target", &t.b.name),
         );
     }
     if t.b.size_bytes > src.size_bytes && opts.fit_by(&src.name).is_none() {
@@ -3745,6 +3805,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            unread: None,
             mounted: vec![],
         };
         let system = |duid0: &str, duid2: &str| System {
@@ -3853,6 +3914,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            unread: None,
             mounted: vec![],
         };
         let (old, new) = (
@@ -3974,6 +4036,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            unread: None,
             mounted: vec![],
         };
         let (before, after) = (sized(34_445_185 * 512), sized(33_554_432 * 512));
@@ -4059,6 +4122,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            unread: None,
             mounted: vec![],
         };
         let (sda, sdaa) = (disk("sda", "sda2"), disk("sdaa", "sdaa1"));
@@ -4152,6 +4216,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            unread: None,
             mounted: vec![],
         };
         let system = System {
@@ -4573,6 +4638,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            unread: None,
             mounted: vec![],
         };
         let mount = |source: &str, target: &str| Mount {
@@ -5479,6 +5545,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            unread: None,
             mounted: vec![],
         };
         assert!(partition_done(&d, &target(["root", "da\\ta \"x"])));
@@ -5832,6 +5899,136 @@ mod tests {
             m.problems,
             m.notes
         );
+    }
+
+    /// A disk with a read error where the scan looks, or that can't be
+    /// opened, isn't blank though nothing is found on it: it may be the
+    /// failing one with the only copy of the files.  It needs --erase; the
+    /// plan's note stays with that.  A bad sector doesn't hide what is
+    /// after it, and udev's word counts where nothing could be read.
+    #[test]
+    fn a_disk_with_a_read_error_is_never_blank() {
+        const SIZE: usize = 4 << 20;
+        let l = layout();
+        let plain = ["--map", "vda=vdb"];
+        let erase = ["--map", "vda=vdb", "--erase", "/dev/vdb"];
+        let root = |t: &Tree| Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let problems = |s: &Sys, a: &[&str]| {
+            let o = opts(a);
+            let p = prepare(&l, &o, s);
+            let mut all: Vec<(ProblemCode, String)> = p
+                .mapping
+                .problems
+                .iter()
+                .map(|p| (p.code, p.text.clone()))
+                .collect();
+            let gate = erase_gate(&p.layout, &o, &p.system, s, &p.mapping);
+            all.extend(gate.into_iter().map(|p| (p.code, p.text)));
+            all
+        };
+        let notes = |s: &Sys, a: &[&str]| -> Vec<String> {
+            let m = prepare(&l, &opts(a), s).mapping;
+            m.notes
+                .iter()
+                .filter(|n| n.code == NoteCode::TargetUnread)
+                .map(|n| n.text.clone())
+                .collect()
+        };
+        let disk = |s: &Sys| {
+            let system = scan(s, &opts(&plain), &[]);
+            let d = system.disk("vdb").unwrap();
+            (d.blank(), d.unread.clone(), d.signatures.clone())
+        };
+
+        let t = tree();
+        t.file("/dev/vdb", vec![0u8; SIZE]);
+        let s = root(&t);
+        assert_eq!(disk(&s), (true, None, vec![]));
+        assert!(problems(&s, &plain).is_empty() && notes(&s, &plain).is_empty());
+
+        // Its first sector, one of the first MiB, its last.
+        for at in [0, 700_000, SIZE as u64 - 1] {
+            let t = tree();
+            t.file("/dev/vdb", vec![0u8; SIZE]);
+            let s = root(&t);
+            crate::bytes::fail_read(&s.p("/dev/vdb"), at);
+            let (blank, unread, found) = disk(&s);
+            let why = unread.unwrap_or_default();
+            assert!(!blank && found.is_empty(), "{at}: {found:?}");
+            assert!(why.starts_with("vdb can't be read at byte "), "{at}: {why}");
+            let p = problems(&s, &plain);
+            assert_eq!(p.len(), 1, "{at}: {p:?}");
+            assert_eq!(p[0].0, ProblemCode::EraseRequired);
+            let text = &p[0].1;
+            assert!(
+                text.starts_with(&format!("vda -> /dev/vdb: {why}, so what is on it "))
+                    && text.contains("; give --erase /dev/vdb "),
+                "{at}: {text}"
+            );
+            assert!(problems(&s, &erase).is_empty(), "{at}");
+            for a in [&plain[..], &erase] {
+                let n = notes(&s, a);
+                assert!(n.len() == 1 && n[0].contains(&why), "{at}: {a:?}: {n:?}");
+            }
+        }
+
+        // No node to open: the same.
+        let t = tree();
+        std::fs::remove_file(t.p("/dev/vdb")).unwrap();
+        let s = root(&t);
+        let (blank, unread, _) = disk(&s);
+        assert!(!blank && unread.unwrap().starts_with("vdb can't be opened ("));
+        assert_eq!(problems(&s, &plain)[0].0, ProblemCode::EraseRequired);
+        assert!(problems(&s, &erase).is_empty());
+
+        // A filesystem after the bad sector is still found.
+        let t = tree();
+        let mut img = vec![0u8; SIZE];
+        let btrfs = crate::probe::btrfs::sample::image("", 0);
+        img[..btrfs.len()].copy_from_slice(&btrfs);
+        t.file("/dev/vdb", img);
+        let s = root(&t);
+        crate::bytes::fail_read(&s.p("/dev/vdb"), 5000);
+        let found = disk(&s).2;
+        assert_eq!(found.len(), 1);
+        assert!(found[0].starts_with("vdb: btrfs"), "{found:?}");
+        assert_eq!(problems(&s, &plain)[0].0, ProblemCode::NotBlank);
+
+        // Nothing found, and udev knew it: its word.
+        let t = tree();
+        t.file("/dev/vdb", vec![0u8; SIZE])
+            .file("/run/udev/data/b253:16", "E:ID_FS_TYPE=ext4\n");
+        let s = root(&t);
+        assert_eq!(disk(&s).2, Vec::<String>::new());
+        crate::bytes::fail_read(&s.p("/dev/vdb"), 0);
+        assert_eq!(disk(&s).2, ["vdb: ext4 (from udev)"]);
+        let p = problems(&s, &plain);
+        assert!(p.len() == 1 && p[0].0 == ProblemCode::NotBlank, "{p:?}");
+    }
+
+    /// A disk this session's partition stage wiped (its source has no
+    /// table), with a bad sector: the stages after it go on without
+    /// --erase, as on a good disk.
+    #[test]
+    fn a_wiped_disk_with_a_read_error_passes_the_later_stages() {
+        let t = tree();
+        t.file("/dev/vdc", vec![0u8; 4 << 20]);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        crate::bytes::fail_read(&s.p("/dev/vdc"), 700_000);
+        let l = with_vdx(true);
+        let gate = |a: &[&str]| {
+            let o = opts(a);
+            let p = prepare(&l, &o, &s);
+            assert!(p.mapping.problems.is_empty(), "{:?}", p.mapping.problems);
+            erase_gate(&p.layout, &o, &p.system, &s, &p.mapping)
+        };
+        let plain = ["--map", "vdx=vdc"];
+        assert_eq!(gate(&plain).len(), 1);
+        let erase = opts(&["--map", "vdx=vdc", "--erase", "/dev/vdc"]);
+        let (path, text) = prepare(&l, &erase, &s).mapping.records.remove(0);
+        t.file(&path, text);
+        let p = gate(&plain);
+        assert!(p.is_empty(), "{p:?}");
     }
 
     /// A disk with a table (vda -> vdb, the old vg0 on it) and one without

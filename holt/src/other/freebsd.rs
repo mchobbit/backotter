@@ -621,6 +621,9 @@ pub fn report_only(
         } else {
             Vec::new()
         });
+        if !left_out.contains(&d.name) {
+            sys.warn_unread(&d.path, &src);
+        }
         tables.push(table);
         seen.push((d, found, labels));
     }

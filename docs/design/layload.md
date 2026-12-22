@@ -1122,9 +1122,10 @@ The tool erases disks.  So:
 
 1. Dry run by default.  Nothing is written without `--commit`.
 2. A disk that isn't blank is only wiped when named with `--erase` (blank
-   means no partition table, no signature in its first and last MiB, and no
-   holders).  Naming it on the command line is the confirmation; load
-   doesn't ask again.
+   means no partition table, no signature in its first and last MiB, no
+   holders, and no read error there: a disk that can't be read may be the
+   failing one with the only copy of the files).  Naming it on the command
+   line is the confirmation; load doesn't ask again.
 3. These are refused even with `--erase`:
    - the disk the stick booted from (found the way `stick-config.md`'s
      "Finding the config at boot" finds it);

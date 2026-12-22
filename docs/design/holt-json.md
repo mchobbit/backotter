@@ -843,6 +843,13 @@ Field by field:
   without mounting (ext's free blocks; XFS's and btrfs's counters,
   *Check* at RT10c which probes read them), else null (J13).
   bko-holt never mounts a candidate.
+- `unread`, only on a disk (target or candidate) where it applies: why
+  what is on it isn't known, the first of its devices that can't be opened
+  or that gave a read error where the scan looks ("sdb1 can't be read at
+  byte 0 (Input/output error (os error 5))").  Such a disk is never
+  `blank`, whatever was found: it may be the failing one with the only
+  copy of the files.  So it needs `--erase`, and bko-rescue says so where
+  it lists the disk.
 - `by_id`: on Linux, the disk's most stable `/dev/disk/by-id` link (`wwn-`
   first, then the transport's with the serial); bko-rescue passes it to
   `--map` and `--erase`, so a kernel name that moves between runs can't
@@ -2006,7 +2013,7 @@ lists every one.
 | `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
-| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
+| `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank (one with a read error, `unread`, never is), not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount, or its pool, is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
@@ -2036,7 +2043,9 @@ lists every one.
 
 ### Notes
 
-`target_bigger` (`disk`, `target`, `bytes`), `fit_change` (with `fit`'s
+`target_bigger` (`disk`, `target`, `bytes`), `target_unread` (`disk`,
+`target`: a target with a read error, `unread` above; `--erase` doesn't
+take the note away), `fit_change` (with `fit`'s
 figures; also a `--fit SRC=...` whose SRC has no target here, `disk`:
 nothing is fitted for it), `fit_grow_elsewhere` (reserved: no bko-holt
 writes it, as since RT10n each disk has its own `--fit` and a shrink

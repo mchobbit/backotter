@@ -188,6 +188,7 @@ pub fn report(
             }
             labels.push((f.number, text, base, parts));
         }
+        sys.warn_unread(&d.path, &src);
         seen.push(Seen {
             d,
             found,

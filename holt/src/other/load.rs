@@ -3,7 +3,7 @@
 //! ZFS (pools, datasets, mounts) and the archiver's restore are load's own
 //! (commands.rs), with this system's device names.
 
-use super::{Family, Found, RawDisk, freebsd, open, read_disk};
+use super::{Family, Found, RawDisk, freebsd, read_disk, try_open};
 use crate::blockdev::{BlockDev, Kind};
 use crate::json::Value;
 use crate::load::commands::{Builder, Cmd};
@@ -525,12 +525,15 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
     let mut seen: Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)> = Vec::new();
     let mut tables = Vec::new();
     let mut whole = Vec::new();
+    let mut unread = Vec::new();
     // What a mount's device may name inside a slice, beyond the disk's own
     // partitions: FreeBSD's bsdlabel partitions (vtbd0s2a), for resolve.
     let mut inner: Vec<Vec<Found>> = Vec::new();
     for d in raw {
-        let (table, found, labels, w, x) = match open(sys, &d) {
-            Some(src) => {
+        // (`TargetDisk::unread`; a drive with no medium holds nothing.)
+        let mut why = None;
+        let (table, found, labels, w, x) = match try_open(sys, &d) {
+            Some(Ok(src)) => {
                 let name = d.name.clone();
                 let (t, f) = read_disk(&src, &d, &|n, t| match fam {
                     Family::FreeBsd => freebsd::part_name(&name, n, t),
@@ -582,10 +585,18 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 } else {
                     Vec::new()
                 };
+                why = src.read_error();
                 (t, f, labels, w, x)
             }
-            None => (None, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            other => {
+                if let Some(Err(e)) = other {
+                    why = Some(format!("can't be opened ({e})"));
+                }
+                (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
         };
+        let why = why.filter(|_| d.size > 0);
+        unread.push(why.map(|w| format!("{} {w}", d.name)));
         tables.push(table);
         whole.push(w);
         inner.push(x);
@@ -780,6 +791,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
             hard_use,
             boot_medium,
             holds_root,
+            unread: unread[i].clone(),
             mounted,
         });
     }
@@ -2070,6 +2082,30 @@ mod tests {
         assert!(stick.parts.iter().all(|p| p.name != "vtbd0s2a"));
         let other = sys.disk("vtbd1").unwrap();
         assert!(!other.holds_root && !other.boot_medium && other.blank());
+    }
+
+    /// Off Linux too, a disk with a read error, or that can't be opened,
+    /// isn't blank though nothing is found on it.
+    #[test]
+    fn a_disk_with_a_read_error_is_never_blank() {
+        let t = Tree::new("other-load-unread");
+        t.file("/dev/vtbd0", vec![0u8; 2048 * 512])
+            .file("/dev/vtbd1", vec![0u8; 2048 * 512]);
+        let s = freebsd_sys(&t, "");
+        let unread = |n: &str| {
+            let sys = scan(&s, Family::FreeBsd, &opts(), &[]);
+            let d = sys.disk(n).unwrap();
+            assert_eq!(d.blank(), d.unread.is_none());
+            d.unread.clone()
+        };
+        assert_eq!((unread("vtbd0"), unread("vtbd1")), (None, None));
+        // Its last sector, where GPT, GEOM and ZFS keep something too.
+        crate::bytes::fail_read(&s.p("/dev/vtbd1"), 2048 * 512 - 1);
+        let why = unread("vtbd1").unwrap();
+        assert!(why.starts_with("vtbd1 can't be read at byte "), "{why}");
+        std::fs::remove_file(t.p("/dev/vtbd0")).unwrap();
+        let why = unread("vtbd0").unwrap();
+        assert!(why.starts_with("vtbd0 can't be opened ("), "{why}");
     }
 
     #[test]

@@ -192,6 +192,8 @@ pub struct Disk {
     pub serial_shared: bool,
     pub target_of: Option<String>,
     pub blank: bool,
+    /// Why what is on it isn't known: a read error, or it can't be opened.
+    pub unread: Option<String>,
     pub contents: Vec<Content>,
     /// The code and text, when it is never a target.
     pub refused: Option<(String, String)>,
@@ -475,6 +477,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             serial_shared: x.get_bool("serial_shared") == Some(true),
             target_of: st(x, "target_of"),
             blank: x.get_bool("blank") == Some(true),
+            unread: st(x, "unread"),
             contents: x
                 .arr_at(&["contents"])
                 .iter()

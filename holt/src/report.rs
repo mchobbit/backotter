@@ -261,6 +261,11 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
     if !whole || d.table.is_none() || matches!(d.table, Some(Table::Mbr(_))) {
         d.contents = probe::probe_all(&src);
     }
+    // Nothing found where a read failed: udev's word, as for a device that
+    // can't be opened.
+    if sys.warn_unread(&d.b.dev_path(), &src) {
+        d.read_ok = d.table.is_some() || !d.contents.is_empty();
+    }
     d
 }
 
@@ -5611,6 +5616,38 @@ mod tests {
                 "/run/nfs-keys"
             ]
         );
+    }
+
+    /// A partition whose start can't be read: the dump warns, and has
+    /// udev's word for what is on it, as for a device it can't open.  One
+    /// with a bad sector elsewhere keeps what was read.
+    #[test]
+    fn a_read_error_is_warned_of_and_udev_asked() {
+        let look = |bad: Option<u64>| {
+            let t = crate::testutil::Tree::new("examine");
+            let xfs = probe::xfs::sample::image("old");
+            t.disk("vdb", "253:16", &xfs, 512)
+                .file("/run/udev/data/b253:16", "E:ID_FS_TYPE=ext4\n");
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            if let Some(at) = bad {
+                crate::bytes::fail_read(&s.p("/dev/vdb"), at);
+            }
+            let d = examine(&s, blockdev::scan(&s).remove(0));
+            let c = content_json(&d);
+            assert_eq!(c.get_str("type"), d.fs_type().as_deref());
+            let of = |k: &str| c.get_str(k).map(str::to_string);
+            (of("type").unwrap(), of("source"), s.warnings())
+        };
+        assert_eq!(look(None), ("xfs".into(), None, vec![]));
+        let (kind, source, warnings) = look(Some(40_000));
+        assert_eq!((kind.as_str(), source), ("xfs", None));
+        assert!(
+            warnings.len() == 1 && warnings[0].starts_with("/dev/vdb: can't be read at byte "),
+            "{warnings:?}"
+        );
+        let (kind, source, warnings) = look(Some(0));
+        assert_eq!((kind.as_str(), source.as_deref()), ("ext4", Some("udev")));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]

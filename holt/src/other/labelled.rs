@@ -343,6 +343,7 @@ pub fn report(
         } else {
             Vec::new()
         };
+        sys.warn_unread(&d.path, &src);
         // The MBR partition the disklabel is in starts where its first
         // partition does: what's found there is that partition's.
         let mut found = found;

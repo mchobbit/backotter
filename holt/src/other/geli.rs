@@ -323,7 +323,10 @@ pub fn dump_partition(
         let size = provider_size(sys, &dev, f.size, m);
         if sys.privileged {
             match FileSource::open_sized(&sys.p(&dev), size) {
-                Ok(s) => inner = probe::probe_all(&s),
+                Ok(s) => {
+                    inner = probe::probe_all(&s);
+                    sys.warn_unread(&dev, &s);
+                }
                 Err(e) => sys.warn(format!("{dev}: {e}")),
             }
         }

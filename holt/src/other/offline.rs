@@ -53,6 +53,7 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
                 .trim_start_matches("/dev/")
                 .to_string()
         });
+        sys.warn_unread(dev, &src);
         // A Tiny Hat disk (crate::tinyhat): its ESP is in the backup tree
         // as files, and boot.tinyhat has its MBR code and gap, so neither
         // the ESP's image nor gap_b64 is kept here.

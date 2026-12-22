@@ -65,10 +65,11 @@ pub fn old_disk(i: usize, p: &Pair) -> String {
     s::old_disk(i + 1, &disk_name(p.source.model.as_deref(), &p.source.name), &gb(p.source.size_bytes), &role(p))
 }
 
-/// What is on a disk now, in words.
+/// What is on a disk now, in words.  Never "blank" for one with a read
+/// error: it may be the failing disk with the only copy of the files.
 pub fn contents(d: &Disk) -> String {
     if d.blank || d.contents.is_empty() {
-        return s::BLANK.to_string();
+        return if d.unread.is_some() { s::UNREAD } else { s::BLANK }.to_string();
     }
     let parts: Vec<String> = d
         .contents
@@ -89,6 +90,9 @@ pub fn contents(d: &Disk) -> String {
     let mut t = parts.join("; ");
     if d.contents.len() > 2 {
         t.push_str("; ...");
+    }
+    if d.unread.is_some() {
+        t.push_str(&format!("; {}", s::UNREAD));
     }
     s::has_data(n, &t)
 }
@@ -450,6 +454,10 @@ impl App {
                         s::goes_to(&name, &gb(c.size_bytes), serial_of(c.serial.as_deref()).as_deref())
                     };
                     rows.push(format!("  -> {goes}"));
+                    if c.unread.is_some() {
+                        rows.push(format!("     {}", s::UNREAD));
+                        plain.push_str(&format!("  {}.\n", s::it(s::UNREAD)));
+                    }
                     let chosen = if t.matched_by == "map" { s::CHOSEN_BY_YOU } else { "" };
                     let erased = format!("     {}", s::WILL_BE_ERASED);
                     rows.push(format!("{erased}{:>w$}", chosen, w = 66usize.saturating_sub(erased.len())));
@@ -1034,6 +1042,12 @@ mod tests {
         d.blank = false;
         d.contents = vec![plan::Content { dev: "sdb1".into(), kind: Some("ext4".into()), label: Some("photos".into()), used_bytes: Some(312_000_000_000) }];
         assert_eq!(contents(&d), "has data: 1 partition, ext4 \"photos\", 312 GB used");
+        // A read error: never "blank", and said of what was found too.
+        d.unread = Some("sdb1 can't be read at byte 0 (Input/output error (os error 5))".into());
+        assert_eq!(contents(&d), format!("has data: 1 partition, ext4 \"photos\", 312 GB used; {}", s::UNREAD));
+        d.contents.clear();
+        assert_eq!(contents(&d), s::UNREAD);
+        assert_eq!(s::it(&contents(&d)), "It can't all be read, and may be failing");
         assert_eq!(refusal("boot_disk", "x"), s::REFUSED_STICK);
         assert_eq!(refusal("frobbed", "sdq is frobbed\u{1b}[2J"), "sdq is frobbed?[2J", "an unknown code: bko-holt's text, cleaned");
     }

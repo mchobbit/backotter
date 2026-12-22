@@ -2076,6 +2076,10 @@ STEP="waiting for confirmation"
             [[ $type == part ]] || continue
             o=$(os_of "$p") && echo "  $p holds $o."
         done < <(lsblk -lnpo NAME,TYPE "/dev/$t")
+        # load's note (target_unread) on a disk with a read error: what
+        # lsblk shows above may not be all that is on it.
+        awk -v p=" -> /dev/$t: " '/^#   - / && (i = index($0, p)) && /; the disk may be failing/ {
+            print "  WARNING: " substr($0, i + length(p)) "." }' "$WORK/plan.txt"
         for x in ${OTHER[@]+"${OTHER[@]}"}; do
             [[ ${x%% *} == "$t" ]] || continue
             case ${x#* } in

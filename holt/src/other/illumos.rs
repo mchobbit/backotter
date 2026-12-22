@@ -295,6 +295,7 @@ pub fn report(
         };
         let name = d.name.clone();
         let (table, found): (_, Vec<Found>) = read_disk(&src, &d, &|n, _| slice_name(&name, n));
+        sys.warn_unread(&d.path, &src);
         let mut parts = Vec::new();
         for f in &found {
             let mut extra = Obj::new();

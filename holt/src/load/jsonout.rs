@@ -496,7 +496,7 @@ pub fn plan_sha256(
 
 /// What a disk here is, as the plan's targets and candidates both say it.
 fn disk_json(t: &TargetDisk) -> Obj {
-    Obj::new()
+    let mut o = Obj::new()
         .set("node", t.b.name.as_str())
         .set("path", t.path())
         .set("by_id", target::by_id(t))
@@ -506,7 +506,9 @@ fn disk_json(t: &TargetDisk) -> Obj {
         .set("wwid", t.b.wwid.clone())
         .set("sector", t.b.logical_block_size.max(512))
         .set("transport", t.b.transport())
-        .set("removable", t.b.removable)
+        .set("removable", t.b.removable);
+    o.put_some("unread", t.unread.clone());
+    o
 }
 
 /// This machine (`here`): its DMI UUID as the dump reads it, how it booted,

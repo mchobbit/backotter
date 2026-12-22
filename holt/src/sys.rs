@@ -1026,25 +1026,43 @@ impl Sys {
     /// privileged: an unprivileged read would fail anyway, and would leave a
     /// warning per device.
     pub fn open_dev(&self, abs: &str) -> Option<FileSource> {
+        self.try_open_dev(abs)?.ok()
+    }
+
+    /// `open_dev`, with the error of a device that can't be opened (it is
+    /// warned of here too).  None when not privileged.
+    pub fn try_open_dev(&self, abs: &str) -> Option<std::io::Result<FileSource>> {
         if !self.privileged {
             return None;
         }
-        match FileSource::open(&self.p(abs)) {
+        Some(match FileSource::open(&self.p(abs)) {
             // A BSD's raw disk device seeks to 0 for its end: its size
             // comes from the system's own tools.  The file already open
             // takes it: NetBSD refuses a second open of a block device
             // (/dev/ld1a) while the first is open, and the device would
             // then read as empty.
-            Ok(f) if f.size() == 0 => Some(match crate::other::dev_size(self, abs) {
+            Ok(f) if f.size() == 0 => Ok(match crate::other::dev_size(self, abs) {
                 Some(n) => f.with_size(n),
                 None => f,
             }),
-            Ok(f) => Some(f),
+            Ok(f) => Ok(f),
             Err(e) => {
                 self.warn(format!("{abs}: {e}"));
-                None
+                Err(e)
             }
-        }
+        })
+    }
+
+    /// Whether a read of the device ABS, open as SRC, failed so far.  Warned
+    /// of here: a dump goes on with what it read.
+    pub fn warn_unread(&self, abs: &str, src: &FileSource) -> bool {
+        let Some(why) = src.read_error() else {
+            return false;
+        };
+        self.warn(format!(
+            "{abs}: {why}: this may leave out something that is on it"
+        ));
+        true
     }
 
     pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {

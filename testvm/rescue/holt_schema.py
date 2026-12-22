@@ -234,7 +234,7 @@ API = header("bko-holt-api", documents=Obj(values=List(INT)), dump_schemas=Opt(L
              platform=Obj({"os": STR, "arch": STR}), run_dir=STR, no_commit=BOOL)
 
 DISK = {"node": STR, "path": STR, "by_id": S_, "size_bytes": INT, "model": S_, "serial": S_, "wwid": S_,
-        "sector": INT, "transport": S_, "removable": B_}
+        "sector": INT, "transport": S_, "removable": B_, "unread": Opt(STR)}
 CONTENT = Obj({"dev": STR, "type": S_, "label": S_, "size_bytes": I_, "used_bytes": I_})
 # fill, grow's mount_stays and unused_bytes: Opt, as recordings from before
 # the RT10n review fixes don't carry them; grow.lv (holt-json.md's open

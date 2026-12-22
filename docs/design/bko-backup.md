@@ -218,8 +218,9 @@ by name, rather than make a backup that would restore wrong.
    "tag after a failure": a crash or power cut during the check leaves the
    snapshot unchecked.  The rest of "A snapshot whose read-back failed"
    holds: never forgotten, never untagged by the tool, counted by
-   `status`, no stick write; but a `bko-damaged` one goes once a checked
-   one is made after it (open question 19, changed 2026-12-22), and an
+   `status`, no stick write; but a `bko-damaged` one still missing blobs
+   goes at a due prune once a checked one is made after it (open
+   question 19, changed 2026-12-22), and an
    `inconsistent:WHAT` one after 7 days (open question 14).  Failures
    that are not read-back failures:
    open question 14.
@@ -283,8 +284,10 @@ bko-backup --version [--json]
   writes nothing.  `--no-stick` skips the stick.
 - `status`: the last runs' results, the newest checked backup, how many
   `bko-unchecked` snapshots are kept and why, how many are tagged
-  `bko-damaged` (their lost data can't be restored; the next checked
-  run forgets this tool's of this host, open question 19), whether the
+  `bko-damaged` (each can't be restored whole while its blobs are
+  missing, its other files can; the first due prune after a checked run
+  forgets this tool's of this host still missing blobs, open question
+  19), whether the
   repository is marked damaged, the stick last written (when, which
   `sequence`) against
   the newest checked backup, the next timer.
@@ -645,8 +648,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     snapshot's packs too): `check --read-data` naming every snapshot not
     tagged `bko-damaged` (open question 19), never none, which would
     check a damaged one's trees too and fail on its missing blobs for as
-    long as it is kept (step 14 forgets this tool's own once a checked one
-    is made after it; another tool's stays).  The owed read's pass
+    long as it is kept (step 14 forgets this tool's own still missing
+    blobs at a due prune once a checked one is made after it; one whole
+    again, and another tool's, stays).  The owed read's pass
     removes `bko-read-owed`,
     then `read-all` and `read-packs`.  The tag goes only when every read
     of the run passed.  `dump
@@ -670,12 +674,13 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     index, and every read-back after it fail.
 14. **Forget** (open question 5): the keep policy applied by the tool to
     the checked snapshots alone, never to unchecked ones, and never
-    forgetting one tagged `bko-read-owed`; a `bko-damaged` snapshot of
-    this tool's, of the run's group, forgotten once a checked snapshot
-    made after it exists, the run's own (open question 19, changed
-    2026-12-22), before the prune, so that a damaged snapshot's lost
-    blobs don't make the prune refuse; then `prune` per the policy,
-    but never while a read is owed (a snapshot tagged `bko-read-owed`, or
+    forgetting one tagged `bko-read-owed`; then `prune` per the policy
+    (just before it, a `bko-damaged` snapshot of this tool's, of the
+    run's group, forgotten when a checked snapshot made after it exists,
+    the run's own, and a check without `--read-data` still finds blobs or
+    trees of it missing, so that they don't make the prune refuse: open
+    question 19, changed 2026-12-22), but never while a read is owed (a
+    snapshot tagged `bko-read-owed`, or
     state's `read-all` or `read-packs` set), nor with no checked
     snapshot: a read still owed comes first, so that run skips the prune
     (said in the log) and a later run, its step 11 passed, prunes.  A
@@ -824,9 +829,10 @@ this spec left it open, and what later steps fill in:
   passes (the `repository_id` check still holds).  `check --repair`
   tags a snapshot whose tree was lost `bko-unchecked` and
   `bko-damaged`; any other failed check keeps the damage mark (exit 1).
-  The next run whose read-back passes forgets this tool's damaged
-  snapshots of its group in step 14 (open question 19, changed
-  2026-12-22; BB11 below); `check --repair`'s tagging is unchanged.
+  The first run whose read-back passes and whose prune is due forgets
+  this tool's damaged snapshots of its group still missing blobs, in
+  step 14 before the prune (open question 19, changed 2026-12-22; BB11
+  below); `check --repair`'s tagging is unchanged.
   A drive mounted under a folder others can write is not used: the run
   mounts it itself.
 
@@ -901,31 +907,66 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
 - Open question 19's forget (2026-12-22): step 14 forgets a
   `bko-damaged` snapshot of the run's group, this tool's (tagged
   `bko-backup`), not tagged `bko-read-owed`, when the run's own
-  snapshot is among the group's checked ones, before the prune, so the
-  prune then passes.  "Newer" is "made after", not "stamped later": the
-  run's own snapshot is made after every snapshot `check --repair`
-  tagged (the tag was on it before the run began, and both hold the
-  lock), whatever either's clock stamped; another checked snapshot's
-  later time proves nothing (a clock set back or running fast at either
-  run), so it doesn't count.  So the first run after a repair whose
-  read-back passes forgets them; a run that fails its read-back never
-  reaches step 14 and forgets none.  The run's own snapshot and the
-  newest checked one are never damaged (checked), and never forgotten.
+  snapshot is among the group's checked ones, only on a run whose prune
+  is due and not blocked, just before the prune (after the keep
+  policy's forget and the prune's checks), and only when a check
+  without `--read-data` of it still finds blobs or trees missing, so
+  the prune then passes.  On any other run it is kept ("N bko-damaged
+  snapshot(s) kept until the next due prune (WHY): ID (TIME); ..."):
+  forgetting it there would win nothing, and the days until the prune
+  leave the user time to read the repair's result and salvage from
+  `damaged-packs/`.  One whose blobs and trees are all there again (a
+  later backup wrote the same files' blobs) is whole: kept ("its blobs
+  back"), the prune doesn't refuse for it.  It keeps its tags, so it
+  stays out of the keep policy and the whole read: whether to clear
+  them is the user's call.  "Newer" is "made after", not "stamped
+  later": the run's own snapshot is made after every snapshot `check
+  --repair` tagged (the tag was on it before the run began, and both
+  hold the lock), whatever either's clock stamped; another checked
+  snapshot's later time proves nothing (a clock set back or running fast
+  at either run), so it doesn't count.  That rests on one repository
+  per machine and the group being the host name with no label: the
+  lock, `/run/backotter/bko-backup.lock`, is the machine's, not the
+  repository's, and the store's layout gives each machine its own
+  repository (a folder per install ID, "Targets and repository
+  layout"); two machines writing one repository under one host name
+  are outside this tool's layout.  The run's own snapshot and the newest
+  checked one are never damaged (checked), and never forgotten.  When
+  the run's own snapshot is `partial:N`, a damaged one stamped at or
+  after the group's newest checked one without `partial:N` (or every
+  one, with none such) is kept ("this run partial"): like `complete`,
+  it may hold the newest full copy of files this run couldn't read; one
+  stamped before that complete one may go (a clock wrong at either run
+  only keeps more or fewer of these, never one with its blobs back).
   Each one forgotten is said before the forget ("forget: snapshot ID
-  (TIME, bko-damaged, ...)") and once gone ("forgot bko-damaged snapshot
-  ID (TIME): ...; this line is its record"), both in run.log, and the
-  result counts them apart.  A damaged snapshot this tool doesn't forget
-  (another tool's, bko-stick-backup's; one of another group, as after a
-  host name change; one tagged `bko-read-owed`) is kept: said before
-  each prune ("prune: N bko-damaged snapshot(s) kept: ID (TIME, why)"),
-  the prune tried all the same (its blobs may have come back; it
-  refuses before writing anything), and when it fails the result says
-  no prune passes while they are kept, forgetting them the user's call.
-  A dry run lists each one a real run would forget ("would forget
-  snapshot ID (TIME, bko-damaged, once this run's own snapshot is
-  checked: ...)") and each kept with why.  The whole read (step 11) and
-  `check --full` still name every snapshot not `bko-damaged`;
-  `check --repair`'s tagging is unchanged.
+  (TIME, bko-damaged, still missing N blob(s): ...)") and once gone
+  ("forgot bko-damaged snapshot ID (TIME): still missing ...; this line
+  and its forget line are its record"), both in run.log, and the result
+  counts them apart.  A forget that fails or is stopped part-way lists
+  the snapshots again (a read the stop flag doesn't stop) and writes
+  the "forgot" line of each one gone; when even that list fails, the
+  "forget:" line written before it is the record.  A damaged snapshot
+  this tool doesn't forget (another tool's, bko-stick-backup's; one of
+  another group, as after a host name change; one tagged
+  `bko-read-owed`; one whole again; one kept beside a partial run; one
+  whose check failed otherwise) is kept: said before each prune
+  ("prune: N bko-damaged snapshot(s) kept: ID (TIME, why)"), the prune
+  tried all the same (it refuses before writing anything), and when it
+  fails for missing blobs the result names the kept ones still missing
+  them, forgetting those the user's call.  A dry run lists each one a
+  real run may forget ("would forget snapshot ID (TIME, bko-damaged) at
+  the next due prune after a checked run, if a check then still finds
+  its blobs missing: ...") and each kept with why; it doesn't check
+  them.  The whole read (step 11) and `check --full` still name every
+  snapshot not `bko-damaged`; `check --repair`'s tagging is unchanged.
+- Review of open question 19's forget (2026-12-22): its first build
+  forgot every damaged candidate on the first checked run, whatever its
+  blobs: one whose blobs a later backup wrote again (whole, restorable,
+  and no bar to the prune) went too, with older versions and deleted
+  files only it held, and on runs with no prune due, where forgetting
+  gains nothing.  Now as above: only those still missing blobs, only
+  just before a due prune, a partial run's guard, and the record kept
+  after a forget stopped part-way.
 - REST: the same commands; a prune on a REST target is untested here.
   `check --repair` on REST still refuses (a fork command).
 - Review of BB11 (2026-12-22):
@@ -990,8 +1031,8 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   `check --repair` exit 0, the pack in `damaged-packs/`, the two
   snapshots holding the file tagged `bko-damaged`; the next run writes
   the blobs again, and the prune after it passes with both kept, its
-  packs read (before open question 19's change: since it, that next
-  run forgets both, tests/forget_whole.rs).  With `prune_days` 1, a run
+  packs read (open question 19's change keeps them so: their blobs are
+  back, tests/forget_whole.rs).  With `prune_days` 1, a run
   stopped at each point of items
   1-6 (SIGKILL by strace's injection in the first call of the next change,
   or the run held there by strace's `delay` and SIGKILLed, or before the
@@ -2455,7 +2496,7 @@ Estimates are a High-effort agent's working days, review included.
 | BB8a | a thin-LVM QEMU guest built and published (Chopin publishes) | GuestTest2 PASS | 1 |
 | BB9 | hooks (`covers`, post on every exit path, pending posts), database warning | F9, F17; a PostgreSQL guest with a `pg_dumpall` hook | 1 |
 | BB10 | stick: find, `stick_write`, `write_steps`, checks, `bko-backup stick`, `stick repair` | QEMU stick cases; bko-rescue reads the written system.json | 2 |
-| BB11 | forget and prune: the keep policy computed over checked snapshots, forget by ID; `read-all`, `read-packs` and the `bko-read-owed` tag around a prune, no prune while a read is owed, the whole read naming every snapshot not `bko-damaged` (Run steps 11 and 14) | unit series of mixed days; unchecked and `bko-read-owed` snapshots survive every forget (QEMU); a run stopped at each point of step 14, the next run's read as step 14 says; a `bko-damaged` snapshot forgotten by the next checked run and the prune after it passing, its own pack lost too; another tool's damaged snapshot kept and the prune refused, said; a restore of the state from before and from after the prune's read, the owed read kept and a done one dropped | 1.25 |
+| BB11 | forget and prune: the keep policy computed over checked snapshots, forget by ID; `read-all`, `read-packs` and the `bko-read-owed` tag around a prune, no prune while a read is owed, the whole read naming every snapshot not `bko-damaged` (Run steps 11 and 14) | unit series of mixed days; unchecked and `bko-read-owed` snapshots survive every forget (QEMU); a run stopped at each point of step 14, the next run's read as step 14 says; a `bko-damaged` snapshot whose blobs came back kept by every run and the prune passing; one whose run's own pack was lost kept until the due prune, then forgotten before it and the prune passing; another tool's damaged snapshot kept and the prune refused, said; a restore of the state from before and from after the prune's read, the owed read kept and a done one dropped | 1.25 |
 | BB12 | REST login end to end: bko-holt `--repo-file FILE` (the URL, login included, to the archiver by env, never argv) for load, snapshot-layout and luks-headers; bko-rescue's REST password screen | unit tests; a QEMU restore from a rest-server with a login through bko-rescue | 2.5 |
 | BB13 | build and ship: the crate built static on both arches; the `backup-bin` set from one round's holt-bin and bko-bin; img-refresh, promote-bins.sh and the image round's checks taught the set; the release tarball; HoltTest2's one rerun for BB0 and BB12 (holt:code) | built on both arches; HoltTest2 PASS; refresh and promotion on Bigfoot under its claim, with the user's say-so | 2 |
 | BB14 | the full QEMU suite and planted-fault table, then one hardware run on a testbed the user names | all cases PASS; the testbed restored by bko-rescue | 1.5 |
@@ -2674,24 +2715,34 @@ the other way); BB15 follows on the user's go.
     trees name a blob the index lacks, so a kept one whose blobs never
     come back (its run's own data pack, holding its system.json, lost)
     blocks every prune for as long as it is kept.  Now a `bko-damaged`
-    snapshot of this tool's is forgotten in Run step 14, before the
-    prune, once a checked snapshot of its group is made after it (the
-    run's own: "BB11" in Run sequence's Built notes).  Keeping it for
-    evidence no longer holds: its lost data can't be restored, nor the
-    machine from it whole while its blobs are missing (a restore needs
-    every file's blobs, and the snapshot's own system.json may be among
-    them); where a later backup wrote them again, the checked one made
-    after it holds the machine, newer.  What goes with it is an older
-    state the keep policy might have kept, never the newest checked
-    backup; kept, it would cost every prune.
-    Its record stays in the logs: one run.log line per snapshot
-    forgotten, its ID and time ("forgot bko-damaged snapshot ID
-    (TIME)"), with the run's logs (the last 30 runs', in
-    `/var/log/backotter` and on a local store), and the damaged packs
-    themselves stay in `damaged-packs/` (a local store).  Another tool's
-    damaged snapshots (bko-stick-backup's) and another group's are never
-    forgotten by this tool; while one is kept a prune may still refuse,
-    said in the result.
+    snapshot of this tool's is forgotten in Run step 14, on a run whose
+    prune is due and not blocked, just before the prune, once a checked
+    snapshot of its group is made after it (the run's own: "BB11" in Run
+    sequence's Built notes), and only while a check without
+    `--read-data` still finds blobs or trees of it missing.  One whose
+    blobs a later backup wrote again is whole again: restorable, no bar
+    to the prune, and kept.  The trade-off: a forgotten one can't be
+    restored whole (its missing blobs are gone, and its own system.json
+    may be among them), but its other files could be, older versions and
+    files deleted since among them, and those go with it once the prune
+    deletes what no other snapshot holds; the newest checked backup, made
+    after it, holds the machine as it is now.  Kept, it would cost every
+    prune.  So "kept for evidence" no longer holds for these: what they
+    held whole is in the newer backup or gone from the machine, and the
+    evidence of the damage is in the logs.  Its record stays there: one
+    run.log line before the forget and one after, its ID and time
+    ("forget: snapshot ID (TIME, bko-damaged, still missing ...)",
+    "forgot bko-damaged snapshot ID (TIME): ..."), with the run's logs
+    (the last 30 runs', in `/var/log/backotter` and on a local store),
+    and the damaged packs themselves stay in `damaged-packs/` (a local
+    store), their good blobs with them.  Another tool's damaged
+    snapshots (bko-stick-backup's) and another group's are never
+    forgotten by this tool; while one missing blobs is kept a prune
+    refuses, said in the result.  Open: whether a damaged snapshot whose
+    blobs are back should lose its `bko-damaged` and `bko-unchecked`
+    tags, so the keep policy and the whole read cover it again (a
+    tagging change, the user's call); until then it is kept, outside
+    the policy, and checked before each due prune.
 20. **CachyOS's ESP helper.**  limine-snapper-sync rewrites the ESP on
     every snapper snapshot, so a run that a timeline snapshot lands in
     fails.  *Recommendation:* such a failure schedules one retry 15

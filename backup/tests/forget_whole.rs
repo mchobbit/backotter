@@ -15,14 +15,15 @@
 //! the next run's read as step 14 says; the state restored from before a
 //! prune whose read is still owed (the whole read) and from before a read
 //! done since (stale, dropped); a damaged pack, `check --repair`, the dry
-//! run's preview naming the `bko-damaged` snapshot, then a run that
-//! forgets it (open question 19: its own snapshot, checked, made after
-//! it; one run.log line with its ID and time) and a prune that passes; the
-//! run's own pack damaged (its system.json, which no backup writes again):
-//! the next run forgets that snapshot and the prune passes; a
-//! bko-stick-backup snapshot damaged so, which this tool never forgets:
-//! kept, said, and rustic-bko's prune refuses (said, the run checked,
-//! nothing owed).
+//! run's preview naming the `bko-damaged` snapshot as one a real run
+//! forgets at a due prune if its blobs are still missing, the same file
+//! backed up again: a run with no prune due keeps it, and the due prune
+//! keeps it too, its blobs back, and passes (open question 19); the run's
+//! own pack damaged (its system.json, which no backup writes again): kept
+//! by a run with no prune due, then forgotten before the due prune (its
+//! run.log lines with its ID and time), which passes; a bko-stick-backup
+//! snapshot damaged so, which this tool never forgets: kept, said, and
+//! rustic-bko's prune refuses (said, the run checked, nothing owed).
 
 #![allow(
     clippy::too_many_lines,
@@ -540,8 +541,9 @@ fn forget_and_prune() {
     // A month of older snapshots, as a machine's daily runs leave them:
     // most checked, some failed read-backs (unchecked), some failed
     // consistency checks (inconsistent:boot, unchecked), two bko-damaged
-    // (tagged as `check --repair` tags: forgotten by the run's step 14,
-    // its own snapshot checked after them).
+    // (tagged as `check --repair` tags, though nothing of them is missing:
+    // kept by a run with no prune due, and by the due prune's run too,
+    // whole).
     let today = now().div_euclid(DAY) * DAY;
     let mut unchecked = BTreeSet::new();
     let mut damaged = BTreeSet::new();
@@ -632,27 +634,27 @@ fn forget_and_prune() {
     );
     // Every unchecked one is kept; of the inconsistent ones the newest 3
     // (one under 7 days old), the 4th forgotten; the two bko-damaged ones
-    // forgotten, each with its line in run.log.
+    // candidates, kept: no prune is due this run.
     let left = first_ids(&after);
     assert!(unchecked.is_subset(&left), "{unchecked:?}");
     assert_eq!(damaged.len(), 2);
-    assert!(damaged.is_disjoint(&left), "{damaged:?}");
+    assert!(damaged.is_subset(&left), "{damaged:?}");
     assert_eq!(want.damaged.len(), 2, "{want:#?}");
+    assert!(
+        log.contains(
+            "2 bko-damaged snapshot(s) kept until the next due prune (the prune isn't due): "
+        ),
+        "{}",
+        tail(&log)
+    );
     for d in &damaged {
         let s = before.iter().find(|s| s.first_id() == d).unwrap();
-        assert!(
-            log.contains(&format!(
-                "forgot bko-damaged snapshot {} ({})",
-                s.id, s.time
-            )),
-            "{}",
-            tail(&log)
-        );
+        assert!(!log.contains(&format!("forgot bko-damaged snapshot {}", s.id)));
     }
     assert!(
-        rep.said
+        !rep.said
             .iter()
-            .any(|l| l.starts_with("forgot 2 bko-damaged snapshot(s)")),
+            .any(|l| l.contains("bko-damaged snapshot(s) still missing")),
         "{:?}",
         rep.said
     );
@@ -692,6 +694,27 @@ fn forget_and_prune() {
         "{:?}",
         rep.said
     );
+    // The two bko-damaged ones checked before the prune: whole, kept.
+    assert!(
+        log.contains("; none of them makes the prune refuse"),
+        "{}",
+        tail(&log)
+    );
+    let snaps_now = r.snapshots().unwrap();
+    assert!(damaged.is_subset(&first_ids(&snaps_now)), "{damaged:?}");
+    for d in &damaged {
+        let s = snaps_now.iter().find(|s| s.first_id() == d).unwrap();
+        assert!(
+            log.contains(&format!(
+                "{} ({}, {})",
+                s.id,
+                s.time,
+                run::forget::BLOBS_BACK
+            )),
+            "{}",
+            tail(&log)
+        );
+    }
     let wrote =
         !bko_backup::rustic::parse::added_packs(&packs_before, &r.list_packs().unwrap()).is_empty();
     eprintln!("== the first prune wrote packs: {wrote}");
@@ -931,12 +954,15 @@ fn forget_and_prune() {
         assert_eq!(run::decide::exit_of(&d), Exit::Checked);
     }
 
-    // A bko-damaged snapshot, forgotten, and a prune after it (open
-    // question 19).  A checked snapshot F whose one data pack holds one
-    // file's blob: that pack damaged, `check --repair` takes it out and
-    // tags F bko-damaged.  The dry run's preview names F as one a real
-    // run forgets; the next run, its own snapshot checked, forgets F (one
-    // run.log line, its ID and time), and the prune after passes.
+    // A bko-damaged snapshot whose blobs come back (open question 19).  A
+    // checked snapshot F whose one data pack holds one file's blob: that
+    // pack damaged, `check --repair` takes it out and tags F bko-damaged.
+    // The dry run's preview names F as one a real run forgets at a due
+    // prune if its blobs are still missing.  The same file then in the
+    // machine's tree: the next backup uploads its blob again.  A run with
+    // no prune due keeps F (said); the due prune's run checks F, finds it
+    // whole, keeps it, and the prune (which walks every snapshot's trees,
+    // F's too) passes.
     let trees_before = tree_packs(&t, &r);
     let packs_before = r.list_packs().unwrap();
     seed += 1;
@@ -973,33 +999,30 @@ fn forget_and_prune() {
     });
     assert!(
         preview.iter().any(|l| l.starts_with(&format!(
-            "would forget snapshot {} ({}, bko-damaged, once this run's own snapshot is checked",
+            "would forget snapshot {} ({}, bko-damaged) at the next due prune after a checked run, if a check then still finds its blobs missing",
             fs.id, fs.time
         ))),
         "{preview:#?}"
     );
     assert!(!preview.iter().any(|l| l == "would forget nothing"));
+    write(&tree.join("srv/data/copy"), &noise(seed, 20_000));
+    // No prune due: F kept, said.
+    run::forget::record_prune(st, &repo_id, now()).unwrap();
     let (rep, log) = passes(&mut t);
-    assert!(damaged_now(&r, &f_first).is_none());
+    assert!(damaged_now(&r, &f_first).is_some(), "F kept");
     assert!(
-        !first_ids(&r.snapshots().unwrap()).contains(&f_first),
-        "F forgotten"
-    );
-    assert!(
-        log.contains(&format!(
-            "forgot bko-damaged snapshot {} ({})",
-            fs.id, fs.time
-        )),
+        log.contains(
+            "bko-damaged snapshot(s) kept until the next due prune (the prune isn't due): "
+        ) && log.contains(&format!("{} ({})", fs.id, fs.time)),
         "{}",
         tail(&log)
     );
     assert!(
-        rep.said
+        !rep.said
             .iter()
-            .any(|l| l.starts_with("forgot 1 bko-damaged snapshot(s)")),
-        "{:?}",
-        rep.said
+            .any(|l| l.contains("bko-damaged snapshot(s) still missing"))
     );
+    // The prune due: F whole again, kept; the prune passes.
     prune_due(&t, &repo_id);
     let (rep, log) = passes(&mut t);
     assert!(
@@ -1008,18 +1031,27 @@ fn forget_and_prune() {
         rep.said,
         tail(&log)
     );
+    assert!(damaged_now(&r, &f_first).is_some(), "F, whole again, kept");
     assert!(
-        !log.contains("bko-damaged snapshot(s) kept"),
+        log.contains(&format!(
+            "{} ({}, {})",
+            fs.id,
+            fs.time,
+            run::forget::BLOBS_BACK
+        )),
         "{}",
         tail(&log)
     );
+    assert!(!log.contains(&format!("forgot bko-damaged snapshot {}", fs.id)));
     check(&mut t, true, false).unwrap();
 
     // The run's own pack damaged: it holds that run's system.json, which
     // no later backup writes again, so the damaged snapshot needs a blob
     // that never comes back, and kept it would make rustic-bko's prune
     // refuse the repository ("Blob ID ... is missing in index files") for
-    // as long as it is kept.  The next run forgets it; the prune passes.
+    // as long as it is kept.  A run with no prune due keeps it; the due
+    // prune's run forgets it (its forget and forgot lines, ID and time)
+    // and the prune passes, F still kept.
     let trees_before = tree_packs(&t, &r);
     let packs_before = r.list_packs().unwrap();
     write(&tree.join("srv/data/t"), &noise(9, 100_000));
@@ -1038,19 +1070,42 @@ fn forget_and_prune() {
     assert_eq!(check(&mut t, true, false).unwrap_err().exit, Exit::Damaged);
     check(&mut t, false, true).unwrap();
     let os = damaged_now(&r, &own).expect("the run's own tagged bko-damaged");
+    run::forget::record_prune(st, &repo_id, now()).unwrap();
+    let (_, log) = passes(&mut t);
+    assert!(damaged_now(&r, &own).is_some(), "kept: no prune due");
+    assert!(
+        log.contains(
+            "bko-damaged snapshot(s) kept until the next due prune (the prune isn't due): "
+        ) && log.contains(&format!("{} ({})", os.id, os.time)),
+        "{}",
+        tail(&log)
+    );
+    prune_due(&t, &repo_id);
     let (rep, log) = passes(&mut t);
     assert!(!first_ids(&r.snapshots().unwrap()).contains(&own));
     assert!(
         log.contains(&format!(
-            "forgot bko-damaged snapshot {} ({})",
+            "forget: snapshot {} ({}, bko-damaged, still missing",
             os.id, os.time
         )),
         "{}",
         tail(&log)
     );
-    assert!(rep.said.iter().any(|l| l.contains("bko-damaged")));
-    prune_due(&t, &repo_id);
-    let (rep, log) = passes(&mut t);
+    assert!(
+        log.contains(&format!(
+            "forgot bko-damaged snapshot {} ({}): still missing",
+            os.id, os.time
+        )),
+        "{}",
+        tail(&log)
+    );
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.starts_with("forgot 1 bko-damaged snapshot(s) still missing blobs")),
+        "{:?}",
+        rep.said
+    );
     assert!(
         rep.said.iter().any(|l| l.starts_with("pruned")),
         "{:?}\n{}",
@@ -1058,6 +1113,7 @@ fn forget_and_prune() {
         tail(&log)
     );
     assert!(!rep.said.iter().any(|l| l.contains("the prune failed")));
+    assert!(damaged_now(&r, &f_first).is_some(), "F still kept");
     assert!(!has(st, "read-all") && !has(st, "read-packs"));
     assert_eq!(owed_tags(&r), 0);
     check(&mut t, true, false).unwrap();
@@ -1110,7 +1166,9 @@ fn forget_and_prune() {
     prune_due(&t, &repo_id);
     let (rep, log) = passes(&mut t);
     assert!(
-        log.contains(&format!("prune: 1 bko-damaged snapshot(s) kept: {}", gs.id)),
+        log.lines().any(|l| l.contains("prune: ")
+            && l.contains("bko-damaged snapshot(s) kept: ")
+            && l.contains(&format!("{} ({}, another tool's", gs.id, gs.time))),
         "{}",
         tail(&log)
     );
@@ -1124,6 +1182,14 @@ fn forget_and_prune() {
         rep.said
             .iter()
             .any(|l| l.starts_with("no prune can pass while") && l.contains(&gs.id)),
+        "{:?}",
+        rep.said
+    );
+    // F's blobs are back: not among those that make it refuse.
+    assert!(
+        !rep.said
+            .iter()
+            .any(|l| l.starts_with("no prune can pass while") && l.contains(&fs.id)),
         "{:?}",
         rep.said
     );

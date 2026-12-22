@@ -13,10 +13,11 @@
 //!   meanwhile); then a check without `--read-data` of each snapshot, and
 //!   those whose blobs or trees are now missing tagged `bko-unchecked` and
 //!   `bko-damaged`; the damage mark removed only when every other check
-//!   passed.  The next backup uploads the missing blobs again, and its
-//!   step 14, once it is checked, forgets this tool's damaged snapshots
-//!   of its group (open question 19, changed 2026-12-22).  Never
-//!   `repair snapshots`.
+//!   passed.  The next backup uploads again the missing blobs of files
+//!   still on the machine; the first due prune after a checked backup
+//!   forgets this tool's damaged snapshots of its group still missing
+//!   blobs or trees (open question 19, changed 2026-12-22), and keeps
+//!   those whole again.  Never `repair snapshots`.
 //!
 //! Taking a pack out: on a local repository the pack's file is moved out
 //! of `repo/` into the machine's folder (`damaged-packs/ID`, kept, never
@@ -231,7 +232,7 @@ fn repair(
     let tagged_damaged = tag_lost(r, rep)?;
     owed::clear_damage(dir).map_err(|e| failed("state", e))?;
     rep.say(&format!(
-        "repaired: {} pack(s) taken out of the index, {tagged_damaged} snapshot(s) tagged bko-damaged; the next backup uploads the missing blobs again, and once it is checked forgets this machine's damaged ones (their lost data can't be restored)",
+        "repaired: {} pack(s) taken out of the index, {tagged_damaged} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again",
         damaged.len()
     ));
     Ok(())
@@ -286,7 +287,7 @@ fn tag_lost(r: &crate::rustic::Rustic, rep: &mut Report) -> Result<usize, Stop> 
 
 /// What a check without `--read-data` of one snapshot says it lost.
 #[derive(Debug, PartialEq, Eq)]
-enum Lost {
+pub(crate) enum Lost {
     Nothing,
     /// Blobs or trees the index no longer has: tagged `bko-damaged`.
     Data,
@@ -295,7 +296,7 @@ enum Lost {
     Other(Vec<String>),
 }
 
-fn lost(c: &crate::rustic::Checked) -> Lost {
+pub(crate) fn lost(c: &crate::rustic::Checked) -> Lost {
     if c.findings.missing_blobs > 0 || c.findings.missing_trees > 0 {
         Lost::Data
     } else if c.passed {

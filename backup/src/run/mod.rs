@@ -1150,7 +1150,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     if damaged > 0 {
         rep.note(format!(
-            "forgot {damaged} bko-damaged snapshot(s), this run's checked snapshot made after them (open question 19; each named in run.log)"
+            "forgot {damaged} bko-damaged snapshot(s) still missing blobs before the prune, this run's checked snapshot made after them (open question 19; each named in run.log)"
         ));
     }
     if stepped.pruned {

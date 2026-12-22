@@ -268,7 +268,7 @@ pub fn human(s: &Status) -> String {
             }
             if b.damaged_tagged > 0 {
                 o.push(format!(
-                    "{} snapshot(s) tagged bko-damaged by `check --repair` (their lost data can't be restored; the next checked backup forgets this tool's of this host, and while one is kept a prune may refuse)",
+                    "{} snapshot(s) tagged bko-damaged by `check --repair` (each can't be restored whole while its blobs are missing, its other files can; a later backup may write them again; the first due prune after a checked backup forgets this tool's of this host still missing blobs, their other files with them; while one missing blobs is kept a prune refuses)",
                     b.damaged_tagged
                 ));
             }

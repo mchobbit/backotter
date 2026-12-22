@@ -452,3 +452,40 @@ fn a_moved_folders_old_snapshots_are_read_as_an_old_sticks() {
     assert_eq!(t.app.snap_arg().as_deref(), Some(S4));
     assert!(!t.app.snap_from_old_folder());
 }
+
+/// A backup bko-stick-backup merged from several paths (the ESPs nothing
+/// mounts, the inactive ZFS boot environments, raw volumes' images) is one
+/// of `/`: it can be chosen, and bko-holt gets it by its ID alone, in a
+/// moved folder too.  What a stopped run left of a merge isn't listed.
+#[test]
+fn a_backup_merged_from_several_paths_can_be_chosen() {
+    const S4: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+    const S5: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+    const S6: &str = "6666666666666666666666666666666666666666666666666666666666666666";
+    let old = OldFolder::new("merged");
+    let repo = format!("{}/repo", old.machine().display());
+    let doc = scan_doc(Some(&old)).replace(r#""layout":"old-stick""#, r#""layout":"store""#);
+    let one = |id: &str, t: &str, label: &str, paths: &str, tags: &str| {
+        format!(r#"{{"time":"{t}","tree":"ee","label":"{label}","paths":{paths},"hostname":"thinkpad","tags":{tags},"id":"{id}"}}"#)
+    };
+    let snaps = format!(
+        "[{},{},{},{}]",
+        one(S1, "2026-11-20T01:00:00Z", "", r#"["/mnt/bko-src"]"#, "[]"),
+        one(S4, "2026-12-08T01:00:00Z", "", r#"["/","/.bko-holt/raw/pve/vm-101-disk-0.img","/run/bko-be","/run/bko-esp"]"#, "[]"),
+        one(S5, "2026-12-09T01:00:00Z", "", r#"["/run/bko-esp"]"#, r#"["bko-unchecked"]"#),
+        one(S6, "2026-12-09T02:00:00Z", "bko-raw", r#"["/.bko-holt/raw/pve/vm-101-disk-0.img"]"#, r#"["bko-unchecked"]"#)
+    );
+    let mut t = scanning(doc, vec![(repo, Some(snaps.into_bytes()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(1), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let list = ui.text("Which backup?", 0);
+    assert!(list.contains("44444444") && list.contains("11111111"), "{list}");
+    assert!(!list.contains("55555555") && !list.contains("66666666") && !list.contains("unchecked") && !list.contains("couldn't be read"), "{list}");
+    assert_eq!(ui.titles().iter().filter(|x| *x == "Which backup?").count(), 1, "{:?}", ui.titles());
+    assert_eq!(t.app.snap.as_deref(), Some(S4), "the first row");
+    assert_eq!(t.app.snap_arg().as_deref(), Some(S4));
+    assert!(!t.app.snap_from_old_folder());
+    t.app.layout = Some("/x/layout.json".into());
+    assert_eq!(t.app.full_load(holt_args::Stage::Plan, false).unwrap().snapshot.as_deref(), Some(S4));
+}

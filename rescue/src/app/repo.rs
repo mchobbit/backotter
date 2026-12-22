@@ -135,6 +135,8 @@ pub fn place(url: &str) -> Option<Place> {
     }
     let hostport = match auth.rsplit_once('@') {
         Some((user, _)) if user.contains(':') => return None,
+        // A rest-server's login: as bko-holt's --repo-file takes it.
+        Some((user, _)) if !sftp && !rest_login_ok(url, user, path) => return None,
         // An sftp login name goes to ssh: a plain one only.
         Some((user, _)) if sftp && !plain_user(user) => return None,
         Some((_, hp)) => hp,
@@ -159,6 +161,23 @@ pub fn place(url: &str) -> Option<Place> {
         return None;
     }
     Some(Place { url: url.to_string(), host: Some(host), port })
+}
+
+/// Whether a rest-server's address URL whose login names USER, before PATH,
+/// is one bko-holt's `--repo-file` takes once the password is in it
+/// (holt/src/repofile.rs, `rest_address`): nothing a URL parser could end
+/// the server's part at, no white space of any kind, and in USER only what
+/// a URL's login may hold as it is (anything else as `%XX`).
+fn rest_login_ok(url: &str, user: &str, path: &str) -> bool {
+    let b = user.as_bytes();
+    let hex = |i: usize| b.get(i).is_some_and(u8::is_ascii_hexdigit);
+    !url.contains(['?', '#', '\\'])
+        && !url.chars().any(char::is_whitespace)
+        && !path.contains('@')
+        && b.iter().enumerate().all(|(i, &c)| match c {
+            b'%' => hex(i + 1) && hex(i + 2),
+            _ => c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&c),
+        })
 }
 
 /// A login name ssh takes as it is: letters, digits, `.`, `_`, `-`, not
@@ -435,8 +454,18 @@ mod tests {
             "rest:https://h:0/x",
             "sftp://nas//",
             "sftp://nas///",
+            // A login as bko-holt's --repo-file refuses it.
+            "rest:http://a@b@nas/x",
+            "rest:http://a%4@nas/x",
+            "rest:http://m@nas/x@y",
+            "rest:http://m@nas/x?y",
+            "rest:http://m@nas/x\\y",
+            "rest:http://m@nas/a\u{a0}b",
         ] {
             assert_eq!(place(bad), None, "{bad}");
+        }
+        for good in ["rest:http://a%40b!@nas/x", "rest:http://nas/x@y"] {
+            assert!(place(good).is_some(), "{good}");
         }
         assert_eq!(place("sftp://bko.backup_1@nas/x").unwrap().host.as_deref(), Some("nas"));
     }

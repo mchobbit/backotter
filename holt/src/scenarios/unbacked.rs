@@ -524,8 +524,9 @@ fn the_only_copy_on_another_source_disks_target_is_not_erased() {
 /// An only copy that uses less than at the dump (a file on it was deleted
 /// since) is asked about (`undated`), unless it holds no more than mkfs
 /// puts there: an ext or XFS by the inodes in use, however much space its
-/// log takes (an ext with a creation time and no log to replay), a btrfs by
-/// its nodes and a fresh one's generation, below the dump's.
+/// log takes (an ext with a creation time and no log to replay).  A btrfs
+/// always: its superblock doesn't tell small files from the subvolumes an
+/// earlier restore made.  `--accept-empty` answers it.
 #[test]
 fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
     // (creation time, blocks free, inodes in use)
@@ -576,11 +577,11 @@ fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
             btrfs(900, 40),
             vec![
                 (btrfs(899, 41), true),
-                // Small files only, in the nodes.
-                (btrfs(9, 60), true),
-                (btrfs(9, 13), true),
-                (btrfs(13, 9), true),
-                (btrfs(9, 9), false),
+                // An earlier restore's: with five subvolumes, with small
+                // files (inside the nodes) since, as mkfs made it.
+                (btrfs(15, 14), true),
+                (btrfs(9, 11), true),
+                (btrfs(9, 8), true),
             ],
         ),
     ];
@@ -597,7 +598,9 @@ fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
             if let Some(p) = p.first() {
                 assert_eq!(p.str_field("type"), Some(ty));
                 assert!(p.text.contains("it can't be told whether"), "{}", p.text);
+                assert_eq!(p.field("undated"), Some(&Value::from(true)));
             }
+            assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
         }
     }
 }

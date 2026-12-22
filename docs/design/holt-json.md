@@ -1716,7 +1716,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk
   with a BACKOTTER partition), `in_use` (anything mounted or open on it, a
-  multipath map too),
+  multipath map too), `partitions_unread` (a partition table none of whose
+  partitions the kernel shows: a multipath path taken back without
+  `blockdev --rereadpt`),
   `altroot_unsafe`, `already_open` (a state file is there: close first;
   the other open's things are left alone), `busy` (another `source open`
   or `close` is running: each holds `/run/bko-holt/source.json.lock`

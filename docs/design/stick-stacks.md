@@ -491,6 +491,10 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   number).  The dump of the opened system tells them the same way
   (`onedisk.rs`) and has the disk once, by the path in use, with a warning
   that names the other.
+- A disk with a partition table and none of its partitions is refused
+  (`partitions_unread`): nothing on it would be opened or named.  Not one
+  that holds something as a whole (FAT, a RAID or pool member), nor one
+  whose table is empty or only a protective MBR.
 - LVM: a volume group with an exported or foreign one's name is opened and
   closed with that one's PVs filtered out (LVM's own answer, `--select
   vg_uuid=`, exits 0 when it matches nothing and passes over a thin pool's

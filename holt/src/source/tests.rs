@@ -3360,6 +3360,111 @@ fn a_whole_system_on_a_disk_by_two_paths_is_one() {
     }
 }
 
+/// A partition table and no partitions: a multipath path taken back whose
+/// table the kernel wasn't told to read again.  What is on them would be
+/// nowhere.
+#[test]
+fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
+    use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+    let gpt = |first: &[u64], ss: usize| {
+        let mut img = vec![0u8; 4 << 20];
+        let part = |f: &u64| {
+            let t = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+            (t, "cafe0000-0000-4000-8000-000000000001", *f, f + 9, 0, "")
+        };
+        write_gpt(
+            &mut img,
+            ss,
+            &GptSpec {
+                disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+                parts: first.iter().map(part).collect(),
+            },
+        );
+        img
+    };
+    let mbr = |ptype: u8, flag: u8, start: u32| {
+        let mut img = vec![0u8; 1 << 20];
+        mbr_entry(&mut img[..512], 0, flag, ptype, start, 1000);
+        img
+    };
+    let fake = |fstype: &str, bytes: Vec<u8>, kids: bool| {
+        let mut b = n("/dev/vdb", "disk", fstype).uuid("X1");
+        if kids {
+            b = b.kid(n("/dev/vdb1", "part", ""));
+        }
+        let t = tree(&[
+            n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+            b,
+        ]);
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1"])
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .file("/sys/block/vdb/size", "8192\n")
+            .content(
+                "/dev/vda1",
+                &[
+                    ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+                    ("etc/os-release", "ID=debian\n"),
+                ],
+            );
+        f.dev_bytes.insert("/dev/vdb".into(), bytes);
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let big = |f: Fake| f.file("/sys/block/vdb/queue/logical_block_size", "4096\n");
+    for (f, what) in [
+        (
+            fake("", gpt(&[2048, 4096], 512), false),
+            "a GPT partition table with 2 partitions",
+        ),
+        (
+            big(fake("", gpt(&[256], 4096), false)),
+            "a GPT partition table with 1 partition ",
+        ),
+        (
+            fake("", mbr(0x83, 0x80, 2048), false),
+            "an MBR partition table with 1 partition ",
+        ),
+    ] {
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+        let way = "(blockdev --rereadpt /dev/vdb; then udevadm trigger --settle --subsystem-match=block), and try again";
+        for w in [&format!("/dev/vdb has {what}"), way] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert_eq!(
+            v.get_arr("refused").unwrap()[0].get_str("dev"),
+            Some("/dev/vdb")
+        );
+        assert!(!f.called("blockdev --setro"));
+    }
+    // A disk that holds something as a whole (FAT's, NTFS's and an
+    // isohybrid's first sector may look like an MBR; a member of a mirror
+    // or pool may keep an older table, or show the array's), and one the
+    // kernel does show partitions of, or never would.
+    for f in [
+        fake("vfat", mbr(0x0c, 0x80, 2048), false),
+        fake("ntfs", mbr(0x07, 0x80, 2048), false),
+        fake("iso9660", mbr(0x17, 0x80, 64), false),
+        fake("linux_raid_member", gpt(&[2048], 512), false),
+        fake("zfs_member", gpt(&[2048], 512), false),
+        fake("", gpt(&[2048], 512), true),
+        fake("", gpt(&[], 512), false),
+        fake("", gpt(&[2048], 4096), false),
+        fake("", mbr(0xee, 0, 1), false),
+        fake("", mbr(0, 0, 0), false),
+        fake("", mbr(0x83, 0x12, 2048), false),
+        fake("", mbr(0x83, 0, 9000), false),
+        fake("", vec![0u8; 1 << 20], false),
+        fake("", Vec::new(), false),
+    ] {
+        let (_, v) = open(&f, &o);
+        assert!(!v.compact().contains("partitions_unread"), "{}", v.pretty());
+        assert!(f.called("blockdev --setro /dev/vdb"));
+    }
+}
+
 #[test]
 fn a_copied_btrfs_zfs_or_md_member_is_refused() {
     let paths = ["/dev/vda", "/dev/vdb"];

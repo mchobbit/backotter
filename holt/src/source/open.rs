@@ -657,6 +657,18 @@ impl<'a> Opener<'a> {
                     format!("{name} isn't in lsblk's list"),
                 );
             };
+            if let Some((kind, n)) = self.unread_table(d) {
+                return refuse_dev(
+                    "partitions_unread",
+                    &name,
+                    format!(
+                        "{name} has {} partition table with {n} partition{} the kernel doesn't show, so nothing on {} would be opened or named: have the table read again (blockdev --rereadpt {name}; then {TRIGGER}), and try again; if it still shows none, leave the disk out",
+                        if kind == "GPT" { "a GPT" } else { "an MBR" },
+                        if n == 1 { "" } else { "s" },
+                        if n == 1 { "it" } else { "them" },
+                    ),
+                );
+            }
             self.disk_info.push(
                 Obj::new()
                     .set("name", k.as_str())
@@ -777,6 +789,40 @@ impl<'a> Opener<'a> {
     fn disk_size(&self, d: &Dev) -> Option<u64> {
         let sectors = self.h.read(&format!("/sys/block/{}/size", d.kname))?;
         sectors.trim().parse::<u64>().ok()?.checked_mul(512)
+    }
+
+    /// How many partitions the table on the whole disk D has, by its kind
+    /// (GPT, MBR), when the kernel shows none of them: a path taken back
+    /// from multipathd whose table wasn't read again.  None for a disk that
+    /// holds something as a whole (a filesystem, whose first sector may
+    /// look like an MBR; a RAID or pool member, with an older table or one
+    /// that is the array's), a table with nothing in it, and one the kernel
+    /// wouldn't follow either.
+    fn unread_table(&self, d: &Dev) -> Option<(&'static str, usize)> {
+        use crate::parttable::Table;
+        if !d.fstype.is_empty() || !d.children.is_empty() {
+            return None;
+        }
+        let ss = self
+            .h
+            .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(512);
+        let head = self.h.read_dev(&d.name, 1 << 20)?;
+        let flags_ok = (0..4).all(|i| matches!(head.get(446 + 16 * i), Some(0 | 0x80)));
+        let table = crate::parttable::read_table(&crate::bytes::MemSource(head), ss)?;
+        let kind = match &table {
+            Table::Gpt { pmbr, gpt } if gpt.primary_ok && !pmbr.parts.is_empty() => "GPT",
+            Table::Mbr(m) if flags_ok && m.parts.iter().all(|p| p.ptype != 0xee) => "MBR",
+            _ => return None,
+        };
+        let size = self.disk_size(d).unwrap_or(u64::MAX);
+        let n = table
+            .extents()
+            .iter()
+            .filter(|e| e.1.checked_mul(ss).is_some_and(|at| at < size))
+            .count();
+        (n > 0).then_some((kind, n))
     }
 
     /// The disk D's WWN, where it is one no other disk has.

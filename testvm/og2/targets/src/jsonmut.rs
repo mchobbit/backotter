@@ -67,9 +67,10 @@ fn node<'a>(v: &'a mut Value, p: &[Step]) -> Option<&'a mut Value> {
 
 fn number(r: &mut Rng, old: Option<i128>) -> Value {
     let n = match (r.below(4), old) {
-        (0, Some(o)) => o + 1,
-        (1, Some(o)) => o - 1,
-        (2, Some(o)) => o * 2 + i128::from(r.below(2) as u8),
+        // A float past i128 comes as its MAX or MIN.
+        (0, Some(o)) => o.saturating_add(1),
+        (1, Some(o)) => o.saturating_sub(1),
+        (2, Some(o)) => o.saturating_mul(2).saturating_add(i128::from(r.below(2) as u8)),
         _ => *r.pick(BOUNDARY),
     };
     if let Ok(u) = u64::try_from(n) {
@@ -222,5 +223,17 @@ mod tests {
         assert!(changed > 300, "{changed} of 500 changed");
         assert!(mutate(b"not json", 100, 1).is_none());
         assert!(mutate(src, 10, 1).is_none());
+    }
+
+    #[test]
+    fn numbers_past_i128_dont_overflow() {
+        // A float past i128 reads as its MAX or MIN, and `+ 1`, `- 1` or
+        // `* 2` of that panicked, which `layout` would have called a crash.
+        for src in ["[1e300,1e300,1e300]", "[-1e300,-1e300]", "[5,1e39]", "[1e38,-1e38]"] {
+            for s in 0..500 {
+                let m = mutate(src.as_bytes(), 1 << 20, s).unwrap();
+                assert!(json::parse(std::str::from_utf8(&m).unwrap()).is_ok(), "{src}, seed {s}");
+            }
+        }
     }
 }

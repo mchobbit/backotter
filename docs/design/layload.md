@@ -1065,8 +1065,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   since what is cleared before a kept header goes on (`kept_wipe`) depends
   on it.  Where neither copy can be read, that is `luks_unread` too, and
   the flag makes the container anew, the kept header not written back;
-  not on Ubuntu Core or GNOME OS, whose TPM and recovery keys open only the
-  source's volume key: there the problem stays.  Where GRUB reads /boot from
+  not for a container Ubuntu Core or GNOME OS seals (its encrypted
+  partitions, its root), whose TPM and recovery keys open only the source's
+  volume key: there the problem stays (another container on such a system,
+  a data disk's, is as anywhere else).  Where GRUB reads /boot from
   a container made so, its passphrase's keyslot is PBKDF2 (GRUB before 2.14
   opens no argon2id one).
   Each stage needs the same.

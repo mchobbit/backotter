@@ -16890,6 +16890,115 @@ fn a_sealed_systems_unreadable_kept_header_is_refused_with_the_flag_too() {
     }
 }
 
+/// Another container on such a system, no part of what it seals (a data
+/// disk on GNOME OS, its root encrypted or not, and on Ubuntu Core): the
+/// flag is offered and makes it, its header kept or not, nothing says a TPM
+/// or recovery key opens it, and the system's own notes stay.
+#[test]
+fn an_unread_data_container_on_a_sealed_system_takes_the_flag() {
+    let t = crate::testutil::TempDir::new("sealed-data-unread");
+    let dir = t.path().to_str().unwrap();
+    let mut whole = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), false);
+    whole[16384 + 4096] ^= 1;
+    for (guest, own_note) in [
+        ("gnomeos51", "GNOME OS (unencrypted)"),
+        ("gnomeos51-tpm", "the root's LUKS2 header comes back byte for byte"),
+        ("uc24-fde", "both LUKS2 headers come back byte for byte"),
+    ] {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(guest).join("src.json")).unwrap();
+        for kept in [false, true] {
+            // `data_luks`'s container, on a disk of its own.
+            let data = crate::json::parse(&data_luks_kept(LUKS2_UNREAD, t.path(), &whole, false)).unwrap();
+            let mut disk = data.at(&["storage", "disks", "0"]).unwrap().clone();
+            let part = disk
+                .get("partitions")
+                .and_then(crate::json::Value::as_array)
+                .unwrap()
+                .iter()
+                .find(|p| p.get_str("name") == Some("vda2"))
+                .unwrap()
+                .clone();
+            let mut part = crate::json::parse(&part.compact().replace("vda2", "vdz2")).unwrap();
+            part.put("number", 2u64);
+            disk = crate::json::parse(&disk.compact().replace("vda", "vdz")).unwrap();
+            disk.put("partitions", crate::json::Value::Arr(vec![part]));
+            let dm = data.at(&["storage", "dm_devices", "0"]).unwrap().compact();
+            let dm = crate::json::parse(&dm.replace("dm-0", "dm-99").replace("vda2", "vdz2")).unwrap();
+            let mut v = crate::json::parse(&text).unwrap();
+            let storage = v.at_mut(&["storage"]).unwrap();
+            storage.at_mut(&["disks"]).unwrap().as_array_mut().unwrap().push(disk);
+            storage.at_mut(&["dm_devices"]).unwrap().as_array_mut().unwrap().push(dm);
+            if kept {
+                let h = data.at(&["storage", "luks_headers", "0"]).unwrap().compact().replace("vda2", "vdz2");
+                let h = crate::json::parse(&h).unwrap();
+                match storage.at_mut(&["luks_headers"]).and_then(crate::json::Value::as_array_mut) {
+                    Some(all) => all.push(h),
+                    None => storage.put("luks_headers", crate::json::Value::Arr(vec![h])),
+                }
+            }
+            for flag in [false, true] {
+                let what = format!("{guest}, kept {kept}, flag {flag}");
+                let mut args = vec!["--luks-header-dir", dir];
+                if flag {
+                    args.extend(["--accept-luks-defaults", "vdz2"]);
+                }
+                let opts = unread_opts(&args);
+                let l = crate::load::luksunread::completed(&v, &opts).unwrap_or_else(|| v.clone());
+                let m = Mapping {
+                    pairs: vec![("vda".into(), "vdb".into()), ("vdz".into(), "vdc".into())],
+                    ..Mapping::default()
+                };
+                let b = build(&Layout::from_json(l).unwrap(), &opts, &m);
+                let (p, n) = luks_unread_of(&b);
+                assert_eq!((p.len(), n.len()), (usize::from(!flag), usize::from(flag)), "{what}: {:?}", b.problems);
+                for p in &p {
+                    assert!(p.fields.iter().any(|(k, v)| k == "accept" && v.as_bool() == Some(true)), "{what}: {}", p.text);
+                    assert!(!p.text.contains("TPM") && !p.text.contains("recovery key"), "{what}: {}", p.text);
+                }
+                let made = every_command(&b).lines().any(|l| l.contains("luksFormat") && l.contains(DATA_UUID));
+                assert!(made || !flag, "{what}: {}", every_command(&b));
+                assert!(b.notes.iter().any(|x| x.contains(own_note)), "{what}: {:?}", b.notes);
+            }
+        }
+    }
+}
+
+/// The next step the `opal` refusal gives is one that works.  hw-opal (the
+/// drive's encryption alone): from a dump without the kept header load makes
+/// a software-encrypted container, by a luksFormat cryptsetup takes (tried
+/// on 2.7.5: --key-size=256, no cipher).  hw-opal-crypt (both): its keyslot's
+/// key is the cipher's and the drive's together (768 bits), which luksFormat
+/// refuses for the cipher, so only making it anew on the source helps.
+#[test]
+fn an_opal_kept_headers_refusal_says_what_to_do() {
+    let t = crate::testutil::TempDir::new("kept-opal");
+    let dir = t.path().to_str().unwrap();
+    let file = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), true);
+    for (kind, cipher, bits, without) in [
+        ("hw-opal", "", 256, true),
+        ("hw-opal-crypt", r#", "encryption": "aes-xts-plain64", "sector_size": 512"#, 768, false),
+    ] {
+        for req in [r#""opal""#, r#""opal", "offline-reencrypt""#] {
+            let header = format!(
+                r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{{"id": "0", "type": "{kind}", "offset": "8388608", "size": "1982857216"{cipher}}}], "keyslots": [{{"id": "0", "type": "luks2", "key_bits": {bits}, "cipher": "aes-xts-plain64", "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 1000}}], "tokens": [], "config_flags": [], "config_requirements": {{"mandatory": [{req}]}}"#
+            );
+            let b = built_completed(&data_luks_kept(&header, t.path(), &file, false), &["--luks-header-dir", dir, "--key-file", "data=/k/pw"]);
+            let p: Vec<Problem> = b.coded_problems().0.into_iter().filter(|p| p.code == ProblemCode::KeptHeaderRequirement).collect();
+            assert_eq!(p.len(), 1, "{kind}: {:?}", b.problems);
+            let text = &p[0].text;
+            assert_eq!(text.contains("dump again without --keep-luks-header"), without, "{kind}: {text}");
+            assert_eq!(text.contains("without --hw-opal"), !without, "{kind}: {text}");
+            assert_eq!(text.contains("finish the reencryption"), req.contains("offline"), "{kind}: {text}");
+            if without {
+                let b = built_from(&data_luks(&header, None, &["luks"]), &["--key-file", "data=/k/pw"]);
+                assert!(b.problems.is_empty(), "{:?}", b.problems);
+                let f = luks_format_of(&b).join(" ");
+                assert!(f.contains("--key-size=256") && !f.contains("--cipher") && !f.contains("opal"), "{f}");
+            }
+        }
+    }
+}
+
 /// A kept header with a requirement: one no cryptsetup restores is refused
 /// before the wipe, another only said; the dump's metadata read or not.
 #[test]

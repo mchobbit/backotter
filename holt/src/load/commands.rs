@@ -4234,7 +4234,7 @@ impl Builder<'_> {
     /// where its data starts and its sector size, returned: without them
     /// what was in it can't be shown to fit, so the flag is no help and the
     /// problem stays.
-    /// Nor is it any on a system whose keys are sealed to the volume key
+    /// Nor is it any for a container its system opens with sealed keys
     /// (`luksunread::sealed_system`).  OPEN is the opened device's name and
     /// the name it is opened as.
     fn luks_defaults(&mut self, under: &str, dev: &str, open: (&str, &str), c: &Value, err: &str) -> Option<(u64, u64)> {
@@ -4258,7 +4258,7 @@ impl Builder<'_> {
         } else {
             format!("check that header on the source (cryptsetup luksDump), then dump (with --keep-luks-header {n} its own header is written back) and back up again")
         };
-        let cannot = match (super::luksunread::sealed_system(&self.layout.v), &geometry) {
+        let cannot = match (super::luksunread::sealed_system(&self.layout.v, under), &geometry) {
             (Some(os), _) => Some(format!("one made anew on {dev} would have a new volume key, which neither the TPM-sealed keys nor the recovery key of {os} open, so --accept-luks-defaults can't make it")),
             (None, Err(why)) => Some(format!("nor can its data offset and sector size be worked out ({why}), so what was in it can't be shown to fit in one made anew on {dev}, and --accept-luks-defaults can't make it")),
             (None, Ok(_)) => None,
@@ -4346,10 +4346,26 @@ impl Builder<'_> {
             .partition(|r| matches!(r.as_str(), "offline-reencrypt" | "opal"));
         if !never.is_empty() {
             let r = never.join(", ");
+            let mut steps = String::new();
+            if never.iter().any(|r| r == "offline-reencrypt") {
+                steps.push_str(": finish the reencryption on the source (cryptsetup reencrypt), then dump and back up again");
+            }
+            if never.iter().any(|r| r == "opal") {
+                // Without the kept header `luks` makes a software-encrypted
+                // container of a hw-opal one; a hw-opal-crypt one's keyslot
+                // has the cipher's key and the drive's together (768 bits),
+                // which luksFormat refuses for the cipher.
+                let drive_only = c.at(&["segments", "0"]).and_then(|s| s.get_str("type")) == Some("hw-opal");
+                steps.push_str(if drive_only && super::luksunread::sealed_system(&self.layout.v, under).is_none() {
+                    "; opal is the drive's own encryption, which load doesn't set up: dump again without --keep-luks-header for it, and load makes a software-encrypted container instead, with a new volume key"
+                } else {
+                    "; opal is the drive's own encryption, which load doesn't set up, with the kept header or without: on the source, copy its files elsewhere, make the container anew with software encryption alone (cryptsetup luksFormat without --hw-opal) and put them back, then dump and back up again"
+                });
+            }
             self.coded(
                 Problem::new(
                     ProblemCode::KeptHeaderRequirement,
-                    format!("{n}: its kept LUKS2 header has the requirement {r}, and cryptsetup luksHeaderRestore refuses such a header (it would after the disk is wiped), so it can't be written back{}", if r.contains("offline-reencrypt") { ": finish the reencryption on the source (cryptsetup reencrypt), then dump and back up again" } else { "" }),
+                    format!("{n}: its kept LUKS2 header has the requirement {r}, and cryptsetup luksHeaderRestore refuses such a header (it would after the disk is wiped), so it can't be written back{steps}"),
                 )
                 .with("dev", n.as_str())
                 .with("requirements", never),

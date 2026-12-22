@@ -342,6 +342,29 @@ pub fn safe_dev_name(name: &str) -> bool {
         && !name.bytes().any(|b| b == b'/' || b.is_ascii_control())
 }
 
+/// Whether NAME is a name ZFS itself would give a pool (OpenZFS's
+/// `pool_namecheck`, without its reserved words and length limit): a letter,
+/// then ASCII letters, digits, blanks and `-_.:`.  So it is one path
+/// component, and never read as an option.
+pub fn safe_pool_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic()) && safe_name(name, b"-_.: ")
+}
+
+/// Whether ID is a pool's ID (its GUID) as zpool prints it: a decimal number
+/// of 64 bits, digits only.
+pub fn is_pool_id(id: &str) -> bool {
+    id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok()
+}
+
+/// Whether NAME is a name ZFS itself would give a filesystem or volume
+/// (OpenZFS's `entity_namecheck`): its pool's, then parts of the same bytes
+/// and `%`, none of them empty, `.` or `..`.
+pub fn safe_dataset_name(name: &str) -> bool {
+    let mut parts = name.split('/');
+    parts.next().is_some_and(safe_pool_name)
+        && parts.all(|c| c != "." && c != ".." && safe_name(c, b"-_.: %"))
+}
+
 /// BUF filled from R as far as it goes; how much was read (less only at
 /// the end).
 fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -2464,6 +2487,66 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(!safe_dev_name(bad), "{bad:?}");
+        }
+    }
+
+    /// What ZFS itself takes passes, blanks too; anything that could leave
+    /// a directory or be read as an option doesn't.
+    #[test]
+    fn zfs_names() {
+        for ok in ["rpool", "my pool", "boot-pool", "a:b.c-d_1", "z ", "log"] {
+            assert!(safe_pool_name(ok) && safe_dataset_name(ok), "{ok}");
+        }
+        for ok in [
+            "boot-pool/.system",
+            "rpool/ROOT/ubuntu_abc123",
+            "tank/my data/x",
+            "tank/-x",
+            "tank/1/...",
+            "tank/%recv",
+        ] {
+            assert!(safe_dataset_name(ok) && !safe_pool_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "1pool",
+            ".x",
+            "..",
+            " x",
+            "/a",
+            "a/",
+            "a//b",
+            "a/.",
+            "a/../b",
+            "a%b",
+            "a@b",
+            "a/b@c",
+            "a/b#c",
+            "a\nb",
+            "a/b\nc",
+            "a\0b",
+            "a'b",
+            "a/b\"c",
+            "a+b",
+            "\u{e9}t\u{e9}",
+            "a/\u{e9}",
+        ] {
+            assert!(!safe_pool_name(bad) && !safe_dataset_name(bad), "{bad:?}");
+        }
+        assert!(is_pool_id("777") && is_pool_id("18446744073709551615"));
+        for bad in [
+            "",
+            "-",
+            "-7",
+            "+7",
+            "77a",
+            " 7",
+            "7\n",
+            "0x7",
+            "18446744073709551616",
+        ] {
+            assert!(!is_pool_id(bad), "{bad:?}");
         }
     }
 

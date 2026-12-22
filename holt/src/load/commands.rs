@@ -1007,6 +1007,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
     b.be_problems();
+    b.zfs_name_problems();
     // What the dump couldn't find out because a tool it runs was missing or
     // failed (report::zfs_tools_json, other::firmware_unknown): it would
     // have been a wrong answer, so it is said and refused instead.
@@ -2702,13 +2703,14 @@ fn legacy_pool_version(p: &Value) -> Option<u64> {
     (n != 5000).then_some(n)
 }
 /// A pool GUID as the dump has it (a string, or a number in older dumps),
-/// as decimal text; None when it is missing, empty or `-`.
+/// as decimal text; None when it is missing, or no number (`-`): it goes
+/// into zpool's argv.
 fn guid_text(g: Option<&Value>) -> Option<String> {
     let g = g?;
     g.as_str()
         .map(str::to_string)
         .or_else(|| g.as_u64().map(|n| n.to_string()))
-        .filter(|t| !t.is_empty() && t != "-")
+        .filter(|t| crate::sys::is_pool_id(t))
 }
 
 /// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.

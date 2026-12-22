@@ -75,7 +75,7 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
                 Err(format!("vgchange -an {vg}: {}", o.why()))
             }
         }
-        Step::Pool { pool } => {
+        Step::Pool { pool, id } => {
             // The datasets' unmounts leave the pool busy for a moment (their
             // holds go on ZFS's eviction taskq): stick-stacks 2026-12-10 saw
             // "pool is busy" whenever the export followed the last unmount at
@@ -85,7 +85,22 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             let argv = ["zpool", "export", pool.as_str()];
             let mut tries = 0;
             loop {
-                if !h.run(&["zpool", "list", "-H", "-o", "name", pool]).ok() {
+                let here = h.run(&["zpool", "list", "-H", "-o", "guid", pool]);
+                if !here.ok() {
+                    return Ok(());
+                }
+                // zpool exports by name only: another pool of that name (the
+                // rescue system's own) isn't the one opened here.
+                let guid = here.stdout.trim();
+                if !id.is_empty() && guid != id {
+                    if !crate::sys::is_pool_id(guid) {
+                        return Err(format!(
+                            "zpool list gives no ID for the pool {pool}: not exported, as it may be another one"
+                        ));
+                    }
+                    h.log(&format!(
+                        "the pool {pool} here has ID {guid}, not {id}: not the one opened, left alone"
+                    ));
                     return Ok(());
                 }
                 let o = h.run(&argv);

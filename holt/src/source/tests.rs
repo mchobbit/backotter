@@ -1517,7 +1517,9 @@ fn zfs_fake(health: &str) -> Fake {
         .text(&["zpool", "import", "-f", "-N", "-o", "readonly=on", "-R", ALT, "-d", "/dev/vda3", "777"], "")
         .text(&["zpool", "get", "-H", "-o", "value", "readonly", "rpool"], "on\n")
         .text(&["zpool", "list", "-H", "-o", "health", "rpool"], &format!("{health}\n"))
+        .text(&["zpool", "list", "-H", "-o", "name"], "")
         .text(&["zpool", "list", "-H", "-o", "name", "rpool"], "rpool\n")
+        .text(&["zpool", "list", "-H", "-o", "guid", "rpool"], "777\n")
         .text(&["zpool", "status", "-P", "rpool"], "config:\n\tNAME STATE\n\trpool DEGRADED\n\t  mirror-0 DEGRADED\n\t    /dev/vda3 ONLINE\n\t    9988 UNAVAIL\nerrors: none\n")
         .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "-\n")
         .text(
@@ -1954,6 +1956,163 @@ fn a_pool_that_wont_import_stops_the_run() {
     assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
     assert!(!f.called("zpool import -f"));
     all_closed(&f, &["/dev/vda"]);
+}
+
+/// `zpool import`'s listing of the pool NAME of `zfs_fake`, with the lines
+/// ID (its `id:` line, or none) and MORE.
+fn zfs_listing(name: &str, id: &str, more: &str) -> String {
+    format!("   pool: {name}\n{id}  state: ONLINE\n action: The pool can be imported.\n{more}")
+}
+
+/// A pool whose name ZFS wouldn't give, or whose ID isn't a number, is
+/// never handed to zpool (or, as part of a path, to mount).
+#[test]
+fn a_pool_with_an_unsafe_name_or_id_is_not_imported() {
+    for (name, id) in [
+        ("..", "     id: 777\n"),
+        ("-x", "     id: 777\n"),
+        ("a/b", "     id: 777\n"),
+        ("rpool", "     id: -x\n"),
+        ("rpool", "     id: 77a\n"),
+        ("rpool", ""),
+    ] {
+        let f = zfs_fake("ONLINE").text(
+            &["zpool", "import", "-d", "/dev/vda3"],
+            &zfs_listing(name, id, ""),
+        );
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, "name_unsafe"), "{name} {id}");
+        assert!(!f.called("zpool import -f") && !f.called("zpool export"), "{name} {id}");
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// The ID is the line zpool prints under the pool's name: lines like it
+/// further down (a comment's text) change nothing.
+#[test]
+fn a_pools_id_is_the_first_line_of_its_record() {
+    let f = zfs_fake("ONLINE").text(
+        &["zpool", "import", "-d", "/dev/vda3"],
+        &zfs_listing("rpool", "     id: 777\n", "comment: my pool\nid: 5\nstate: FAULTED\n"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called("-d /dev/vda3 777"));
+    let two = super::parse::import_scan(&format!(
+        "{}\n{}",
+        zfs_listing("a", "     id: 1\n", "id: 3\n"),
+        zfs_listing("my pool", "     id: 18446744073709551615\n", "")
+    ));
+    let ids: Vec<(&str, &str)> = two
+        .iter()
+        .map(|p| (p.name.as_str(), p.id.as_str()))
+        .collect();
+    assert_eq!(ids, [("a", "1"), ("my pool", "18446744073709551615")]);
+    // ZFS takes a name that ends in a blank: asked for without it, the pool
+    // would seem to be gone when it's to be exported.
+    let blank = super::parse::import_scan(&zfs_listing("z ", "     id: 1\n", ""));
+    assert_eq!((blank[0].name.as_str(), blank[0].state.as_str()), ("z ", "ONLINE"));
+}
+
+/// A root dataset whose mount point has a `..` part isn't mounted to look
+/// into: it would come up outside the altroot.
+#[test]
+fn a_root_dataset_that_mounts_outside_the_altroot_is_passed_over() {
+    let f = zfs_fake("ONLINE").text(
+        &["zfs", "get", "-H", "-o", "value", "mountpoint", "rpool/ROOT/void"],
+        &format!("{ALT}/../../x\n"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "no_root"));
+    assert!(!f.called("zfs mount rpool/ROOT/void"));
+    assert!(f.called("zpool export rpool"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// A pool of this system's own with the name of the disks' pool: the open
+/// stops before it imports anything, and that pool is never exported.
+#[test]
+fn a_pool_of_the_same_name_here_stops_the_run_and_stays() {
+    let f = zfs_fake("ONLINE").text(&["zpool", "list", "-H", "-o", "name"], "tank\nrpool\n");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "pool_import_failed"));
+    assert!(text.contains("a pool named rpool is imported on this system already"), "{text}");
+    assert!(!f.called("zpool import -f") && !f.called("zpool export"));
+    all_closed(&f, &["/dev/vda"]);
+    // Another one's name is no matter; no answer is a refusal.
+    let f = zfs_fake("ONLINE").text(&["zpool", "list", "-H", "-o", "name"], "tank\n");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let f = zfs_fake("ONLINE").exact(
+        "zpool list -H -o name",
+        Out::fail(1, "internal error: failed to initialize ZFS library"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
+    assert!(!f.called("zpool import -f"));
+}
+
+/// `zpool export` takes a name, so the undo asks for that pool's ID first:
+/// a failed import exports the pool it left, not another of its name.
+#[test]
+fn a_failed_import_never_exports_another_pool_of_the_name() {
+    for (guid, exported) in [("888\n", false), ("777\n", true)] {
+        let f = zfs_fake("ONLINE")
+            .exact(
+                &format!("zpool import -f -N -o readonly=on -R {ALT} -d /dev/vda3 777"),
+                Out::fail(1, "cannot import 'rpool': a pool with that name already exists"),
+            )
+            .text(&["zpool", "list", "-H", "-o", "guid", "rpool"], guid);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
+        assert_eq!(f.called("zpool export rpool"), exported, "{guid}");
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// The close, too, exports only the pool the open imported: after a crash
+/// or an export by hand, one of its name may be this system's own.  A state
+/// file from before the ID was in it is closed by the name.
+#[test]
+fn the_close_exports_only_the_pool_it_opened() {
+    let own = &["zpool", "list", "-H", "-o", "guid", "rpool"];
+    let f = zfs_fake("ONLINE");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let state = f.files.borrow().get(STATE).cloned().unwrap();
+    assert_eq!(state.matches(r#""id": "777""#).count(), 1, "{state}");
+    // (No answer: the pool stays, and its step for the next close.)
+    let f = f.text(own, "-\n");
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    assert!(v.compact().contains("gives no ID for the pool rpool"), "{}", v.pretty());
+    assert!(!f.called("zpool export") && !f.called("blockdev --setrw"));
+    let f = f.text(own, "888\n");
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}", v.pretty());
+    assert!(!f.called("zpool export"));
+
+    let f = zfs_fake("ONLINE");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let old = crate::json::parse(&state).unwrap();
+    let step = super::state::Step::from_json(
+        old.get_arr("steps")
+            .unwrap()
+            .iter()
+            .find(|s| s.get_str("kind") == Some("pool"))
+            .unwrap(),
+    );
+    assert_eq!(
+        step,
+        Some(super::state::Step::Pool { pool: "rpool".into(), id: "777".into() })
+    );
+    let before = crate::json::parse(r#"{"kind": "pool", "pool": "rpool"}"#).unwrap();
+    let step = super::state::Step::from_json(&before).unwrap();
+    assert_eq!(step, super::state::Step::Pool { pool: "rpool".into(), id: String::new() });
+    super::close::undo(&f, &step).unwrap();
+    assert!(f.called("zpool export rpool"));
 }
 
 #[test]

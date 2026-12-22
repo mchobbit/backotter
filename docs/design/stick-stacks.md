@@ -292,12 +292,13 @@ on the hosts; full commands in each script's header):
   root, then fstab's options less the writing and control ones plus
   `ro,rescue=nologreplay`.  Close: umount, `btrfs device scan --forget`.
 - **ZFS:** `zpool import -f -N -o readonly=on -R /mnt/bko-src -d DEV...
-  POOL` (internal devices only); `zfs load-key` (void: `-L
+  ID` (internal devices only; refused while a pool of that name is
+  imported here already); `zfs load-key` (void: `-L
   file:///run/...`, its keylocation is inside the encrypted root; Ubuntu:
   `cryptsetup open --readonly` of the keystore zvol, ext4 `ro,noload` on
   /run/keystore/rpool, then `zfs load-key`); `zfs mount` the root, then
   canmount=on datasets parents first, in path order with fstab's lines.  Close: keystore umount and close,
-  `zpool export`.
+  `zpool export`, only while the pool of that name has the ID imported.
 - **Mounts:** ext `ro,noload` (after `dumpe2fs`: no needs_recovery), XFS
   `ro,norecovery` (after `xfs_logprint -t`: clean), btrfs
   `ro,rescue=nologreplay`, vfat `ro`.  Internal = every disk under it

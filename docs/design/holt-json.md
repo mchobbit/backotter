@@ -344,6 +344,9 @@ RUN_DIR.
    Linux, ABRoot, Guix): a name from the layout must never make a host
    path outside `RUN_DIR` or the target (an LVM name must be one LVM
    makes, and an LV's node one `/dev/mapper` name LVM gives its own VG; a
+   ZFS pool or dataset name must be one ZFS makes, a pool's ID that isn't
+   a number counts as none, and a zvol's node, a dataset's mount point and
+   a ZFS backup source's path have no `..` part; a
    btrfs UUID is one word under `RUN_DIR/btrfs`; an md or LUKS name is one
    word under `/dev/md` or `/dev/mapper`, never an option; a file a step
    writes is absolute, without `..`, and regular), and a file a step
@@ -1725,11 +1728,13 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity, or
   an online re-encryption that was interrupted),
   `luks_unreadable` (also LUKS2 metadata that isn't JSON bko-holt
-  reads), `no_key`, `name_unsafe`, `lvm_failed`,
+  reads), `no_key`, `name_unsafe` (a LUKS, LVM or ZFS pool name its own
+  tools wouldn't give, or a pool ID that isn't a number), `lvm_failed`,
   `lvm_unhandled` (a RAID, mirror, snapshot, cache, VDO, integrity or
   pvmove LV, which LVM keeps writable), `vg_partial`,
   `thin_pool_unhealthy` (`needs_check` set, or `thin_check` failing),
-  `pool_import_failed`,
+  `pool_import_failed` (also a pool here already that has the name of the
+  disks' pool; it is left alone),
   `keystore_missing`, `zfs_failed`, `command_failed`, `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `no_root`, `two_roots`,
@@ -1746,7 +1751,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `source close` undoes them last first (unmount, after unmounting them
   in other mount namespaces too; dmsetup remove, `vgchange -an`, cryptsetup
   close, `mdadm --stop`, also of an array whose `/dev/md/NAME` isn't
-  there, found by its members' sysfs holders, `zpool export`, `btrfs
+  there, found by its members' sysfs holders, `zpool export` of the pool
+  whose ID was recorded, never of another one with its name, `btrfs
   device scan --forget`),
   and sets the disks read-write again last, only when everything else
   closed.  Its document: `action` `close`, `ok`, `nothing_open` (no state

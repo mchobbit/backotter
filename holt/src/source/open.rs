@@ -2137,7 +2137,35 @@ impl<'a> Opener<'a> {
                 ),
             );
         }
+        // The pools imported here already: never this open's to export.
+        let here = self.must("pool_import_failed", &["zpool", "list", "-H", "-o", "name"])?;
         for (i, p) in pools.iter().enumerate() {
+            // Both go into zpool's argv, the name into a path under /run
+            // too: a pool's ID is a number, and it is what is imported.
+            if !crate::sys::safe_pool_name(&p.name) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {:?} isn't a name ZFS makes", p.name),
+                );
+            }
+            if !crate::sys::is_pool_id(&p.id) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {}'s ID {:?} isn't a number", p.name, p.id),
+                );
+            }
+            if here.lines().any(|n| n == p.name) {
+                return refuse_dev(
+                    "pool_import_failed",
+                    &p.name,
+                    format!(
+                        "a pool named {0} is imported on this system already, so the disks' {0} can't be: export that one first (`zpool export`), or start from a rescue system without it",
+                        p.name
+                    ),
+                );
+            }
             if pools[..i].iter().any(|q| q.name == p.name) {
                 return refuse_dev(
                     "pool_import_failed",
@@ -2166,10 +2194,11 @@ impl<'a> Opener<'a> {
                 alt.as_str(),
             ];
             argv.extend(&dargs);
-            argv.push(if p.id.is_empty() { &p.name } else { &p.id });
+            argv.push(&p.id);
             if let Err(o) = self.act(
                 Step::Pool {
                     pool: p.name.clone(),
+                    id: p.id.clone(),
                 },
                 &argv,
             )? {
@@ -2686,11 +2715,17 @@ impl<'a> Opener<'a> {
         let alt = self.o.altroot.clone();
         let (datasets, unread) = self.zfs_root_candidates();
         for ds in datasets {
-            let legacy = self
-                .cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds])
-                .stdout
-                .trim()
-                == "legacy";
+            let got = self.cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds]);
+            let mp = got.stdout.trim();
+            // zfs mount would leave the altroot (`safe_target` sees to the
+            // other datasets).
+            if mp.split('/').any(|c| c == "..") {
+                self.note(format!(
+                    "ZFS {ds}'s mount point {mp} has a .. part: not mounted to look"
+                ));
+                continue;
+            }
+            let legacy = mp == "legacy";
             let argv: Vec<String> = Self::zfs_mount_argv(&ds, legacy, &alt)
                 .iter()
                 .map(ToString::to_string)

@@ -1051,7 +1051,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   time; a name that isn't such an LV is a problem.  Also a boot area the
   dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
   a partition, or the whole source disk for boot code in none; the restore
-  goes on without it, and `plan` says what is left to do.
+  goes on without it, and `plan` says what is left to do.  A disk that
+  `dump --disk` was given by a link has the rest of that path in its name
+  and its partitions' (`disk/by-id/ata-X1`), and is named so here.
 - `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2
   container whose header metadata the dump couldn't read (`json_error` in
   its content) is made with cryptsetup's defaults rather than being a

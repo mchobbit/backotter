@@ -1,6 +1,6 @@
 //! Boot areas the dump holds no copy of, though it should: an EFI system
-//! partition nothing mounts, a boot partition's code, the code in the gap
-//! after an MBR, and the boot areas of Tiny Hat, EasyOS and Ubuntu Core.
+//! partition nothing mounts, a boot partition's code, the code in a GPT
+//! disk's MBR and in the gap after an MBR, and the boot areas of Tiny Hat, EasyOS and Ubuntu Core.
 //! The dump couldn't read them whole (a bad sector: `esp_image_error`,
 //! `boot_code.error`, `boot_code.gap_error`, `boot_areas_error`), or the ESP
 //! was too big to keep (`esp_image_too_big`).  No file of the backup has
@@ -25,6 +25,9 @@ pub(crate) enum What {
     Esp,
     /// A boot partition's code (`freebsd-boot`, a BIOS boot partition).
     BootCode,
+    /// The code in a GPT disk's first sector (an MBR disk whose first
+    /// sector can't be read has no partition table to restore).
+    Mbr,
     /// The code between an MBR and the first partition.
     Gap,
     /// The MBR's code and the gap's, or BIOS Boot's, of the system named.
@@ -36,6 +39,7 @@ impl What {
         match self {
             Self::Esp => "esp",
             Self::BootCode => "boot_code",
+            Self::Mbr => "mbr",
             Self::Gap => "gap",
             Self::Image(_) => "boot_areas",
         }
@@ -171,6 +175,14 @@ pub(crate) fn unkept(v: &Value) -> Vec<Area> {
             refused: true,
             no_fs: false,
         };
+        // (illumos: installboot writes a GPT disk's, other/load.rs
+        // illumos_boot, or the source started by UEFI, without it.)
+        if let Some(e) = d
+            .str_at(&["boot_code", "error"])
+            .filter(|_| fam != Family::Illumos)
+        {
+            out.push(code(disk, What::Mbr, e));
+        }
         if let Some(e) = d.str_at(&["boot_code", "gap_error"]) {
             out.push(code(disk, What::Gap, e));
         }
@@ -256,6 +268,9 @@ impl Area {
             What::BootCode => {
                 format!("{dev}: the dump has no copy of this partition's boot code: it {why}")
             }
+            What::Mbr => format!(
+                "{dev}: the dump has no copy of the boot code in its first sector: it {why}"
+            ),
             What::Gap => format!(
                 "{dev}: the dump has no copy of the boot code between its MBR and its first partition: it {why}"
             ),
@@ -285,7 +300,7 @@ impl Area {
                     }
                 },
             ),
-            What::BootCode | What::Gap => (
+            What::BootCode | What::Mbr | What::Gap => (
                 "the restore writes none there",
                 match self.boots {
                     Boots::Yes => " (the source started by UEFI, without it)",
@@ -328,6 +343,7 @@ pub(crate) fn but_unread_code(v: &Value, disks: &[&str]) -> String {
         .filter(|a| disks.contains(&a.disk.as_str()))
         .filter_map(|a| match a.what {
             What::BootCode => Some(format!("{}'s", a.dev)),
+            What::Mbr => Some(format!("the code in {}'s first sector", a.dev)),
             // (The MBR's own code is written.)
             What::Gap => Some(format!("the code in the gap after {}'s MBR", a.dev)),
             What::Esp | What::Image(_) => None,
@@ -499,6 +515,7 @@ impl Builder<'_> {
                     bootcode_again(&self.layout.v, &a.dev)
                 )
             }
+            (Some(Family::FreeBsd), What::Mbr) => "if it doesn't start by BIOS, write it again from this rescue system: gpart bootcode -b /boot/pmbr DISK (DISK: the new disk)".into(),
             (_, What::Esp) => {
                 let fs = if a.no_fs {
                     "make a FAT file system on it and "
@@ -933,6 +950,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A disk `dump --disk` was given by a link, or an image, has the rest
+    /// of that path in its name and its partitions': the refusal's own words
+    /// answer it, in a dump that couldn't read its ESP and in an older one
+    /// that called it too big.
+    #[test]
+    fn a_disk_named_by_a_link_can_be_accepted() {
+        for disk in [
+            "disk/by-id/ata-X_1",
+            "disk/by-path/pci-0000:00:04.0-ata-",
+            "/srv/redox.img",
+        ] {
+            let text = corpus("redox").compact().replace("vdb", disk);
+            let whole = parse(&text).unwrap();
+            let base = plan(&whole, &[]);
+            assert!(missing(&base).is_empty(), "{disk}: {:?}", base.problems);
+            for big in [false, true] {
+                let mut v = whole.clone();
+                unread_esp(&mut v, "1");
+                if big {
+                    drop_key(part(&mut v, "1"), "esp_image_error");
+                    part(&mut v, "1").put("esp_image_too_big", true);
+                }
+                let m = missing(&plan(&v, &[]));
+                assert_eq!(m.len(), 1, "{disk}");
+                let dev = field(&m[0], "dev");
+                assert_eq!(dev, format!("{disk}2"));
+                let b = plan(&v, &["--accept-empty", &dev]);
+                assert_eq!(b.problems, base.problems, "{disk}");
+            }
+        }
+    }
+
+    /// A GPT disk whose first sector couldn't be read (its backup GPT could)
+    /// has no copy of its MBR's code: refused by the disk's name, and with
+    /// the commands to write it again on FreeBSD.  Not on illumos, whose
+    /// installboot writes it.
+    #[test]
+    fn an_unread_first_sector_is_the_disks() {
+        let unread = crate::other::boot_code_obj(&[], "none").build();
+        let first = |v: &mut Value| {
+            v.at_mut(&["storage", "disks", "0"])
+                .unwrap()
+                .put("boot_code", unread.clone());
+        };
+        for (guest, disk, says) in [
+            ("freebsd15", "vtbd0", "gpart bootcode -b /boot/pmbr DISK"),
+            ("redox", "vdb", "from the system's own image or installer"),
+        ] {
+            let base = plan(&corpus(guest), &[]);
+            let mut v = corpus(guest);
+            first(&mut v);
+            let w = dump_warnings(&v);
+            assert_eq!(w.len(), 1, "{guest}: {w:?}");
+            assert!(
+                w[0].starts_with(&format!(
+                    "{disk}: the dump has no copy of the boot code in its first sector: it couldn't be read whole (reading stopped at byte 0 of 512)"
+                )) && w[0].contains(&format!("--accept-empty {disk};")),
+                "{w:?}"
+            );
+            let b = plan(&v, &[]);
+            let m = missing(&b);
+            assert_eq!(m.len(), 1, "{guest}: {:?}", b.problems);
+            assert_eq!(
+                ["dev", "what", "why", "boots"].map(|k| field(&m[0], k)),
+                [disk, "mbr", "unread", "unsure"],
+                "{guest}"
+            );
+            let b = plan(&v, &["--accept-empty", disk]);
+            assert_eq!(b.problems, base.problems, "{guest}");
+            assert!(b.notes.iter().any(|n| n.contains(says)), "{:?}", b.notes);
+            let not = format!("(but not the code in {disk}'s first sector, which the dump has no copy of)");
+            assert!(
+                b.stage(Stage::Partition)
+                    .iter()
+                    .any(|c| c.why.as_deref().is_some_and(|w| w.contains(&not))),
+                "{guest}"
+            );
+        }
+        let mut v = corpus("omnios58");
+        first(&mut v);
+        assert_eq!(unkept(&v), []);
     }
 
     /// A gap that couldn't be read is named by its disk.

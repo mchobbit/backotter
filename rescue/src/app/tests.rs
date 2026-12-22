@@ -3549,7 +3549,7 @@ fn review_at_its_fullest() {
 
 // ---- RT12 part 2: Restore, Done, Failure ----
 
-use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TRY as R_TRY};
+use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TO_DO, B_TRY as R_TRY, LogAt};
 
 /// app-rec-*: to Review, its serials typed: up to the Restore's first
 /// tick.
@@ -4065,6 +4065,56 @@ fn a_full_done_under_a_wrong_clock_still_says_to_remove_the_stick() {
     assert!(!flat.contains("2099-01-01"), "{flat}");
     assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{flat}");
     ui.golden(title, 0, "done-log-clock");
+}
+
+/// The boot areas restored without, on Done: what is left to do, in full
+/// where the box has room.  Where it has none (FreeBSD's commands for two
+/// ESPs, or for one with the log in RAM only), one line and a button that
+/// shows it; "Remove the stick" is never cut.
+#[test]
+fn a_full_done_puts_the_boot_areas_behind_a_button() {
+    let mut t = restore_t("app-rec-restore", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    let title = "lovelace is restored";
+    let again = |n: usize| {
+        format!("before the first start by UEFI, put its boot loader there from this rescue system: mount -t msdosfs /dev/da{n}p1 /mnt && mkdir -p /mnt/EFI/BOOT && cp /boot/loader.efi /mnt/EFI/BOOT/BOOTX64.EFI && umount /mnt (as root)")
+    };
+    let stick = t.app.restore.as_ref().unwrap().log.clone().unwrap();
+    let ram = LogAt::Ram { path: "/var/run/bko-rescue/restore-logs/20261123T142630Z.log.gz".into(), why: s::LOG_NO_FOLDER.into() };
+    let none = LogAt::None(s::LOG_NOT_READ.into());
+    let keys = std::mem::take(&mut t.app.keys);
+    for pass in [false, true] {
+        t.app.keys = if pass { keys.clone() } else { Vec::new() };
+        for (log, room) in [(&stick, 1), (&none, 1), (&ram, 0)] {
+            t.app.restore.as_mut().unwrap().log = Some(log.clone());
+            for esps in 0..5 {
+                t.app.accept_empty_boot = (0..esps).map(|n| (format!("da{n}p1"), Some(again(n)))).collect();
+                // Nothing left to do for it: neither counted nor named.
+                t.app.accept_empty_boot.insert(0, ("da9p1".into(), None));
+                let short = esps > room;
+                let what = format!("{log:?}, {esps} ESPs, passphrase {pass}");
+                let mut ui = Shots::new(script(&[if short { &[B(B_TO_DO), P] } else { &[] }, &[B(B_RESTART)]]));
+                t.app.done(&mut ui);
+                ui.done();
+                let flat = ui.flat(title, 0);
+                assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{what}: {flat}");
+                assert_eq!(flat.contains("< To do >"), short, "{what}: {flat}");
+                assert_eq!(flat.contains("cp /boot/loader.efi"), !short && esps > 0, "{what}: {flat}");
+                assert!(!flat.contains("da9p1"), "{what}: {flat}");
+                if short {
+                    let and = if esps > 1 { format!(" and {} more", esps - 1) } else { String::new() };
+                    assert!(flat.contains(&format!("Not in the backup, so still to do: da0p1{and} (see < To do >).")), "{what}: {flat}");
+                    let all = ui.flat("Still to do", 0);
+                    assert!(all.contains(&format!("- da0p1: {}.", again(0))), "{what}: {all}");
+                }
+                if pass && esps == 2 && matches!(log, LogAt::Ram { .. }) {
+                    ui.golden(title, 0, "done-boot-areas");
+                    ui.golden("Still to do", 0, "done-to-do");
+                }
+            }
+        }
+    }
 }
 
 #[test]

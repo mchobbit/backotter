@@ -483,8 +483,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     erased with the rest, rather than being a problem.  Or a
                     boot area the dump holds no copy of, as it couldn't be
                     read or was too big (an unmounted EFI partition, a boot
-                    partition; a whole disk for the code after its MBR):
-                    comes back without it, and plan says what is left to do
+                    partition; a whole disk for the code in or after its
+                    MBR): comes back without it, and plan says what is left
+                    to do
   --accept-luks-defaults DEV
                     a LUKS2 container (sda3, or an LV as VG/LV) whose
                     header metadata the dump couldn't read is made with
@@ -825,17 +826,15 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" | "--accept-luks-defaults" => {
                 let v = value(&mut it, a)?;
-                let ok = match v.split_once('/') {
-                    Some((vg, lv)) => {
-                        crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv)
-                    }
-                    None => {
-                        !v.is_empty()
-                            && !v.starts_with('-')
-                            && v.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    }
-                };
+                // VG/LV, or a device as the layout has it: what `dump
+                // --disk` was given, less /dev/ (sda3, disk/by-id/ata-X1, an
+                // image's whole path), in the letters udev leaves in a link.
+                let ok = !v.starts_with("/dev/")
+                    && v.strip_prefix('/').unwrap_or(&v).split('/').all(|p| {
+                        !matches!(p, "." | "..")
+                            && !p.starts_with('-')
+                            && crate::sys::safe_name(p, b"#+-.:=@_")
+                    });
                 if !ok {
                     return Err(format!(
                         "{a} {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
@@ -1728,7 +1727,17 @@ mod tests {
             "vtbd0p4.eli",
         ]);
         assert_eq!(o.accept_empty, vec!["sd0d", "vtbd0p4.eli"]);
-        for bad in ["", "-x", "a b", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
+        // Of a disk that dump --disk was given by a link, or an image.
+        for name in [
+            "disk/by-id/ata-X_1-part1",
+            "disk/by-path/pci-0000:00:04.0-ata-1.0p2",
+            "/srv/redox.img2",
+        ] {
+            assert_eq!(opts(&["l", "--accept-empty", name]).accept_empty, [name]);
+        }
+        for bad in [
+            "", "-x", "a b", "/dev/vg/x", "vg/", "/", "vg//b", "vg/../b", "vg/-b", "vg/a b",
+        ] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }
@@ -1748,7 +1757,7 @@ mod tests {
         assert_eq!(o.accept_luks_defaults, vec!["sda3", "vg/data"]);
         assert!(o.accept_empty.is_empty());
         assert!(opts(&["l", "--accept-empty", "sda3"]).accept_luks_defaults.is_empty());
-        for bad in ["", "-x", "a b", "/dev/sda3", "vg/", "vg/a/b"] {
+        for bad in ["", "-x", "a b", "/dev/sda3", "vg/", "vg//b"] {
             let e = parse_args(&args(&["l", "--accept-luks-defaults", bad])).unwrap_err();
             assert!(e.starts_with("--accept-luks-defaults") && e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }

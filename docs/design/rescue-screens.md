@@ -2032,7 +2032,8 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   `loader`) and what is left to do (`again`).  A yes passes
   `--accept-empty DEV` from then on; Review plans again and lists it under
   Changes, and Done repeats `again` ("Not in the backup, so still to
-  do:").  Not for a `dev` already accepted.  Another snapshot or machine
+  do:"); where that doesn't fit its box, Done has one line and < To do >,
+  which shows it ("Still to do").  Not for a `dev` already accepted.  Another snapshot or machine
   asks again, and so does leaving an old disk out or choosing another disk
   for one (`again` names the new disk's partition).
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan

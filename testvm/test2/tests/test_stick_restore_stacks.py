@@ -1503,11 +1503,16 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
 
     def test_option_takes_only_layout_names(self):
-        for bad in ("-x", "x; rm -rf /", "/dev/sdb2", "a/b/c", ""):
+        for bad in ("-x", "x; rm -rf /", "/dev/sdb2", "a//c", "a/-b", "a/", "/", ""):
             r = subprocess.run([BASH, str(SCRIPT), "--accept-empty", bad], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 1, bad)
             self.assertIn("usage: bko-stick-restore", r.stderr, bad)
             self.assertIn("[--accept-empty DEV]...", r.stderr)
+        # A disk that dump --disk was given by a link, or an image.
+        for good in ("sdb2", "vg0/data", "disk/by-id/ata-X_1-part1", "disk/by-path/pci-0000:00:04.0-ata-1.0p2", "/srv/redox.img2"):
+            for opt in ("--accept-empty", "--accept-luks-defaults"):
+                r = subprocess.run([BASH, str(SCRIPT), opt, good, "--help"], capture_output=True, text=True, timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, ""), good)
         r = subprocess.run([BASH, str(SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
         self.assertIn("--accept-empty DEV", r.stdout)
 
@@ -1540,7 +1545,7 @@ echo GOES-ON
             self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
 
     def test_option_takes_only_layout_names(self):
-        for bad in ("-x", "x; rm -rf /", "/dev/sda3", "a/b/c", ""):
+        for bad in ("-x", "x; rm -rf /", "/dev/sda3", "a//c", ""):
             r = subprocess.run([BASH, str(SCRIPT), "--accept-luks-defaults", bad], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 1, bad)
             self.assertIn("[--accept-luks-defaults DEV]...", r.stderr)

@@ -163,6 +163,7 @@ SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=() 
 declare -A OPT_MAP=()
 
 usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
+LAYOUT_NAME='^/?[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*(/[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*)*$'
 while [[ $# -gt 0 ]]; do
     case $1 in
         --any-disk) ANY=yes; shift ;;
@@ -177,14 +178,15 @@ while [[ $# -gt 0 ]]; do
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --accept-empty)
-            # As bko-holt load takes it: a layout name, or VG/LV.
-            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            # As bko-holt load takes it: a layout name (sda3, or
+            # disk/by-id/ata-X1 of a dump --disk), or VG/LV.
+            [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
             [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
             shift 2
             ;;
         --accept-luks-defaults)
             # A layout name, or VG/LV, as --accept-empty's.
-            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
             [[ " ${LUKSDEF[*]-} " == *" $2 "* ]] || LUKSDEF+=("$2")
             shift 2
             ;;

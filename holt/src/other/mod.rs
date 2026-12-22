@@ -147,7 +147,9 @@ pub fn table_json(t: Option<&Table>, d: &RawDisk) -> Value {
     })
 }
 
-/// A disk report's `boot_code`: the MBR's boot code, named by `kind`.
+/// A disk report's `boot_code`: the MBR's boot code, named by `kind`; with
+/// `error` where there is no CODE at all, not even zeros: LBA 0 couldn't be
+/// read (`read_table`), for load to refuse (load/bootarea.rs).
 pub fn boot_code_obj(code: &[u8], kind: &str) -> Obj {
     Obj::new()
         .set("kind", kind)
@@ -159,6 +161,11 @@ pub fn boot_code_obj(code: &[u8], kind: &str) -> Obj {
             "code_b64",
             (!crate::bytes::is_zero(code))
                 .then(|| crate::bytes::base64(crate::bytes::sub(code, 0, 440))),
+        )
+        .set_some(
+            "error",
+            code.is_empty()
+                .then_some("reading stopped at byte 0 of 512"),
         )
 }
 
@@ -1036,6 +1043,45 @@ mod tests {
             o.str_at(&["error"]),
             Some("reading stopped at byte 0 of 32768")
         );
+    }
+
+    /// A GPT disk whose first sector can't be read is read by its backup
+    /// GPT: its MBR's boot code is unread, not none.  One of zeros, or with
+    /// no signature, has none, as it had.
+    #[test]
+    fn an_unread_first_sector_is_said() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let mut img = vec![0u8; 1 << 20];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "11111111-2222-3333-4444-555555555555",
+                parts: vec![(
+                    freebsd::FREEBSD_BOOT,
+                    "aaaaaaaa-0000-0000-0000-000000000001",
+                    40,
+                    1063,
+                    0,
+                    "gptboot0",
+                )],
+            },
+        );
+        let code = |img: &[u8], bad: u64| {
+            let src = Bad(crate::bytes::MemSource(img.to_vec()), bad);
+            let t = crate::parttable::read_table(&src, 512).unwrap();
+            assert_eq!(t.extents(), [(1, 40, 1024)]);
+            boot_code_json(&t).build()
+        };
+        let o = code(&img, 0);
+        assert_eq!(
+            o.str_at(&["error"]),
+            Some("reading stopped at byte 0 of 512")
+        );
+        assert_eq!(o.get("code_b64"), Some(&Value::Null));
+        assert_eq!(code(&img, NONE_BAD).get("error"), None);
+        img[..512].fill(0);
+        assert_eq!(code(&img, NONE_BAD).get("error"), None);
     }
 
     /// An unmounted ESP with a bad sector in what is kept of it (its FAT, a

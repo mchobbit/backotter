@@ -353,7 +353,8 @@ pub struct Problem {
     /// ... and the device of the target disk that holds it now (kernel
     /// name).
     pub container_at: Option<String>,
-    /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `gap` or `boot_areas`.
+    /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
+    /// `boot_areas`.
     pub what: Option<String>,
     /// Its: `unread` or `too_big`.
     pub why: Option<String>,

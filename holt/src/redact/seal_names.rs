@@ -410,6 +410,7 @@ impl Sealer {
                 (_, a) if tag == "secret" => (a, Edge::Right),
                 ("", "@") | ("@", "") => ("", Edge::Login),
                 ("", ":/") => (":/", Edge::Login),
+                ("", ",") => ("", Edge::List),
                 // A folder there may be named after the user too.
                 ("/media/", "") => ("", Edge::Right),
                 (_, "") => ("", Edge::Name),
@@ -439,21 +440,20 @@ impl Sealer {
 
     /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
     pub(super) fn strip(&mut self, orig: &str) {
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.kind == Kind::Id && e.original == orig)
-        {
-            return;
-        }
         let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
         self.entry(Kind::Id, orig, &p);
         self.r.stripped.push(p.clone());
         self.name_bin(orig, &p);
+        // A key file's folder holds it: the file's name alone is replaced
+        // then (`path`), not the whole path, which keeps the folder.
+        self.r
+            .subs
+            .retain(|s| !(s.edge == Edge::Any && s.to.contains("/keyfile") && s.to.contains(orig)));
         // In values and text wherever it is, but never in an object key:
-        // bko-holt's keys are its own words, not the user's.
-        if !self.r.subs.iter().any(|s| s.from == orig) {
+        // bko-holt's keys are its own words, not the user's.  Inside words
+        // as well where it is a name that is replaced as a word.
+        let any = |s: &Sub| s.from == orig && s.edge == Edge::Any;
+        if !self.r.subs.iter().any(any) {
             self.r.subs.push(Sub {
                 from: orig.to_string(),
                 to: p,

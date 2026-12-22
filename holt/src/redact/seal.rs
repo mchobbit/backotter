@@ -359,9 +359,11 @@ impl Sealer {
         // A keyed value last: one also learned whole (a path) keeps that
         // pseudonym, and the path's own replacement is still made.  An
         // address before them: one that is a label too keeps the label's
-        // (LABEL=zelda@example.org).
+        // (LABEL=zelda@example.org).  A string to strip after all: one that
+        // is a name too has the name's pseudonym where it is a word.
         let mut idents = idents;
         idents.sort_by_key(|i| match i {
+            Ident::Strip(_) => 3,
             Ident::Keyed(..) => 2,
             Ident::Name(Kind::Address, _) => 1,
             _ => 0,

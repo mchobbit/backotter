@@ -3083,6 +3083,15 @@ mod tests {
         ] {
             assert!(!shown.iter().any(|x| x.contains(part)), "{part}: {shown:?}");
         }
+        // The terminal's list (`build`) has the repositories, no password.
+        let shown = load::plan::text_repo_redacted(&r.summary(true)).into_owned();
+        for part in ["s3cret", "pwpw", "pa ss"] {
+            assert!(!shown.contains(part), "{part} in:\n{shown}");
+        }
+        assert!(
+            shown.contains("rest:https://zelda:REDACTED@nas.example.org/r -> "),
+            "{shown}"
+        );
         assert_eq!(
             r.text("sftp://ganon:pwpw@tower:/r https://zelda:x@github.com/y")
                 .matches("REDACTED")

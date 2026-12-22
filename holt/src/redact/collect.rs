@@ -7,7 +7,7 @@ use super::scrub::{is_network_mount, mount_entry, scrub_passwords, scrub_value};
 use super::seal::Sealer;
 use super::shapes::{
     Login, SAID_BEFORE, ip_param_host, ip_spans, iqn_spans, json_names, mail_spans, media_users,
-    mount_logins, opened, path_logins, private_host, text_logins, word_logins,
+    mount_logins, opened, path_logins, private_host, raw_logins, text_logins, word_logins,
 };
 use super::spans::{
     hex_bytes, is_alnum, is_hex, link_serials, load_option_macs, lvm_spans, mac_spans, md_spans,
@@ -175,12 +175,13 @@ impl Collector {
     /// the thousands in a server's log would each cost a search.
     pub fn learn_cut(&mut self, s: &str) {
         self.scan(&opened(s));
-        let s = &opened(&scrub_passwords(s));
+        let raw = scrub_passwords(s);
+        let s = &opened(&raw);
         self.names(s);
-        for l in text_logins(s) {
-            self.login(&l);
+        for l in text_logins(s).iter().chain(&raw_logins(&raw)) {
+            self.login(l);
         }
-        for l in json_names(s) {
+        for l in json_names(&raw).into_iter().chain(json_names(s)) {
             // Not one whose first label is a word ("home", "backup.lan").
             let word = |h: &str| generic_login(h.split('.').next().unwrap_or(h));
             let host = l.host.as_deref().filter(|h| !word(h));
@@ -221,11 +222,17 @@ impl Collector {
     /// replaced only where it is said to be a server, as a login name that
     /// is too short to be a word is.
     fn login(&mut self, l: &Login) {
-        if let Some(u) = l
-            .user
-            .as_deref()
-            .filter(|u| user_like(u) && !generic_login(u))
-        {
+        let mut user = l.user.as_deref();
+        // CORP\zelda (in JSON CORP\\zelda): as it stands, and each alone.
+        if let Some((domain, name)) = user.and_then(|u| u.rsplit_once('\\')) {
+            self.add(Ident::Name(Kind::User, user.unwrap_or(name).to_string()));
+            let domain = domain.trim_end_matches('\\');
+            if user_like(domain) && !generic_login(domain) {
+                self.add(Ident::Name(Kind::User, domain.to_string()));
+            }
+            user = Some(name);
+        }
+        if let Some(u) = user.filter(|u| user_like(u) && !generic_login(u)) {
             self.add(Ident::Name(Kind::User, u.to_string()));
             let forms = [
                 ("", "@"),
@@ -261,6 +268,7 @@ impl Collector {
                 ("nbd:", ":"),
                 ("sftp:", ":"),
                 ("Connection to ", ""),
+                (", not ", ""),
                 ("\"hostname\":\"", "\""),
                 ("\"hostname\": \"", "\""),
             ];

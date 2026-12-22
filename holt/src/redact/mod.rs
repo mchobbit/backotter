@@ -145,6 +145,9 @@ enum Edge {
     /// it (not the subvolume @home); "SERVER:/" at a path's start (not
     /// `/data:/data`).
     Login,
+    /// One of several servers: a ',' after it, which stays for the next
+    /// one's form (`, not HOST`).
+    List,
     /// A server's or a login name after the text that says it is one: not
     /// the start of a longer one (`//nas` in `//nas.example.org`), nor the
     /// login name before an '@'.
@@ -155,7 +158,9 @@ impl Edge {
     fn fits(self, b: &[u8], i: usize, len: usize) -> bool {
         let edge = |c: u8| match self {
             Self::Any => false,
-            Self::Word | Self::Right | Self::Left | Self::Login | Self::Name => is_alnum(c),
+            Self::Word | Self::Right | Self::Left | Self::Login | Self::List | Self::Name => {
+                is_alnum(c)
+            }
             Self::Hex => is_hex(c),
         };
         // The last letter of a JSON string's escape (\n, \u003c) is no part
@@ -177,6 +182,7 @@ impl Edge {
                 open(prev) && !matches!(prev, Some(b'/' | b'@'))
             }
             Self::Login => open(prev) && next == Some(b'@'),
+            Self::List => open(prev) && next == Some(b','),
             Self::Name => next != Some(b'@') && whole(),
             Self::Right => open(next),
             Self::Left => open(prev),

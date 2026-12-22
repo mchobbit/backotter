@@ -501,6 +501,12 @@ impl Redactor {
         for e in &self.entries {
             by.entry(e.kind).or_default().push(e);
         }
+        // What holds a string to strip is never shown.
+        let hidden = |x: &str| {
+            self.entries
+                .iter()
+                .any(|e| self.stripped.contains(&e.pseudonym) && x.contains(&e.original))
+        };
         let mut s = String::new();
         if by.is_empty() {
             s += "Redacted: nothing (no identifiers found)\n";
@@ -524,16 +530,19 @@ impl Redactor {
                 }
                 s += &format!("  {} {}", es.len(), k.plural());
                 if originals && k.shown() {
-                    let list: Vec<String> = es
+                    let mut list: Vec<String> = es
                         .iter()
                         .take(8)
-                        .map(|e| format!("{} -> {}", e.original, e.pseudonym))
+                        .filter(|e| !hidden(&e.original))
+                        .map(|e| {
+                            let orig = crate::load::plan::repo_redacted(&e.original);
+                            format!("{orig} -> {}", e.pseudonym)
+                        })
                         .collect();
-                    s += &format!(
-                        ": {}{}",
-                        list.join(", "),
-                        if es.len() > 8 { ", ..." } else { "" }
-                    );
+                    if es.len() > list.len() {
+                        list.push("...".to_string());
+                    }
+                    s += &format!(": {}", list.join(", "));
                 }
                 s.push('\n');
             }
@@ -542,7 +551,7 @@ impl Redactor {
         s += "  filesystem types, device names (sda1, nvme0n1p2), the device topology, disk\n";
         s += "  models, pool, VG and LV names, mount points, package versions";
         let mut kept: BTreeMap<Kind, Vec<String>> = BTreeMap::new();
-        for (k, w, why) in &self.kept {
+        for (k, w, why) in self.kept.iter().filter(|(_, w, _)| !hidden(w)) {
             kept.entry(*k).or_default().push(format!("{w:?} ({why})"));
         }
         for (k, ws) in &kept {

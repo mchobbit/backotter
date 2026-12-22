@@ -1,6 +1,6 @@
 use super::super::shapes::{
     Login, ip_param_host, ip_spans, iqn_spans, json_names, leftovers, mail_spans, media_users,
-    mount_logins, path_logins, text_logins, word_logins,
+    mount_logins, path_logins, raw_logins, text_logins, word_logins,
 };
 use super::*;
 
@@ -63,6 +63,18 @@ fn e_mail_addresses() {
         // ZFS snapshots, btrfs subvolumes, device paths, pseudonyms.
         ("rpool/ROOT/debian@before.upgrade", &[]),
         ("rpool@before.upgrade", &[]),
+        (
+            "tar: home/zelda@corp.example.com/.ssh: Cannot open",
+            &["zelda@corp.example.com"],
+        ),
+        (
+            "tar: home/zelda@corp.example.com: Cannot stat",
+            &["zelda@corp.example.com"],
+        ),
+        (
+            "subvol=@home/zelda@corp.example.com",
+            &["zelda@corp.example.com"],
+        ),
         ("zroot/ROOT/void@pre-mainline", &[]),
         ("rootflags=subvol=@home.old", &[]),
         ("<FS_TREE>/@/.snapshots/1/snapshot", &[]),
@@ -224,7 +236,7 @@ fn servers_and_login_names() {
         ..l(user, host)
     };
     assert_eq!(
-        text_logins("already locked by PID 4711 on oldbox by zelda (UID 1000, GID 1000)"),
+        raw_logins("already locked by PID 4711 on oldbox by zelda (UID 1000, GID 1000)"),
         [said("zelda", "oldbox")]
     );
     assert_eq!(
@@ -738,6 +750,7 @@ fn names_within_names() {
 /// its own.
 #[test]
 fn messages_that_name_a_server() {
+    let mut left = Vec::new();
     for t in [
         "The authenticity of host 'tower (192.168.1.5)' can't be established.",
         "Warning: Permanently added 'tower' (ED25519) to the list of known hosts.",
@@ -746,6 +759,27 @@ fn messages_that_name_a_server() {
         "Host key for [tower]:2222 has changed and you have requested strict checking.",
         "No RSA host key is known for [tower]:2222 and you have requested strict checking.",
         "nfs: server TOWER not responding, timed out",
+        "NFS: server tower error: fileid changed",
+        "CIFS: VFS: \\\\tower has not responded in 180 seconds. Reconnecting...",
+        "restic forget --host=tower --prune",
+        "curl: (6) Could not resolve host: tower",
+        "[zelda@tower ~]$ restic backup",
+        "[root@tower backup]# ls",
+        "x509: certificate is valid for amy-nas, tower, not zelda-nas",
+        "x509: certificate is valid for tower.corp, *.corp.example.org, not tower",
+        "locked by PID 1 on tower by zelda@corp.example.com (UID 1000, GID 1000)",
+        "locked by PID 1 on tower by CORP\\zelda (UID 1000, GID 1000)",
+        "locked by PID 1 on tower by CORP\\amy (UID 1000, GID 1000)",
+        "locked by PID 1 on TOWER by TOWER\\amy (UID 0, GID 0)",
+        "locked by PID 1 on tower by NT AUTHORITY\\SYSTEM (UID 0, GID 0)",
+        "snapshot 79766175 of [/srv] at 2026-12-22 by NT AUTHORITY\\SYSTEM@tower",
+        "snapshot 79766175 of [/srv] at 2026-12-22 by TOWER\\zelda corp@tower",
+        "x509: certificate is valid for fd12:3456:789a::5, not tower, 192.168.1.5",
+        "x509: certificate is valid for 101 names, but none matched tower",
+        "{\"username\":\"CORP\\\\zelda\"}\nworkgroup CORP",
+        "snapshot 79766175 of [/srv] at 2026-12-22 by CORP\\zelda@tower",
+        "snapshot 79766175 of [/srv] at 2026-12-22 by CORP\\amy@tower",
+        r#"[{"hostname":"tower","username":"CORP\\zelda"},{"username": "CORP\\amy"}]"#,
         "MAILADDR zelda@lists.corp.example",
         "No ED25519 host key is known for tower and you have requested strict checking.",
         "Connection to tower closed by remote host.",
@@ -776,24 +810,32 @@ fn messages_that_name_a_server() {
             "tower",
             "TOWER",
             "corp",
+            "CORP",
             "zelda",
             "amy",
             "192.168",
+            "fd12",
+            "789a",
             "203.0",
             "52:54:00:12",
             "11:22:33",
         ] {
-            assert!(!out.contains(gone), "{gone} in: {out}");
+            if out.contains(gone) {
+                left.push(format!("{gone} in: {out}"));
+            }
         }
         assert_eq!(r.unredact(&out), t);
         assert!(r.leaks(&out).is_empty(), "{out}");
     }
+    assert!(left.is_empty(), "{}", left.join("\n"));
     // What names no one.
     for t in [
         "Error: /mnt/etc/systemd/system/x.wants/getty@tty1.service: Permission denied (os error 13)",
         "systemd-cryptsetup@luks.service: Permission denied",
         "/mnt/@home: Permission denied",
         "stopped by getty@tty1.service now",
+        "dockerd --host=unix:///run/docker.sock, unix:///run/x --host=fd://",
+        "valid for: see x, retrying, [a@b c, stopped by NT AUTHORITY now",
         "see: https://openzfs.github.io/openzfs-docs/msg/ZFS-8000-9P",
         "ostree-image-signed:docker://ghcr.io/ublue-os/bazzite:stable",
         "  -H, --host HOST  only this machine's",
@@ -842,4 +884,52 @@ fn short_and_common_names() {
     let env = r#"OPENDAL_USER=amy ["OPENDAL_USER","amy"] ["OPENDAL_USER", "amy"]"#;
     assert!(!r.text(env).contains("amy"), "{}", r.text(env));
     assert_eq!(r.text("amyloid"), "amyloid");
+}
+
+/// A line's end in a JSON string is no domain's backslash, nor is what
+/// follows a certificate's names one of them.
+#[test]
+fn an_escape_is_no_domains_backslash() {
+    let t = r#"{"text":"reset by peer\nzelda@tower: Permission denied\nzelda@tower: Permission denied"}"#;
+    let mut c = Collector::new();
+    c.learn_text(t);
+    let r = c.seal();
+    let out = r.text(t);
+    assert!(out.contains(r"reset by peer\nuser1@host1: "), "{out}");
+    assert!(out.contains(r"denied\nuser1@host1: "), "{out}");
+    parse(&out).unwrap();
+    assert_eq!(r.unredact(&out), t);
+    let mut c = Collector::new();
+    c.learn_text("certificate is valid for tower, not amy-nas, retrying, giving up");
+    let out = c.seal().text("not retrying, amy-nas, tower");
+    assert_eq!(out, "not retrying, host2, tower");
+}
+
+/// A domain's backslash is no JSON escape: `CORP\\nancy` is nancy, on a line
+/// of its own as in JSON.
+#[test]
+fn a_domains_backslash() {
+    let mut left = Vec::new();
+    for t in [
+        "locked by PID 1 on nas by CORP\\nancy (UID 1000, GID 1000)",
+        "snapshot 79766175 of [/srv] at 2026-12-22 by CORP\\nancy@nas",
+        r#"{"username":"CORP\\nancy","hostname":"nas"}"#,
+        "CIFS: VFS: \\\\nas has not responded in 180 seconds. Reconnecting...",
+        r#"{"stderr":"locked by PID 1 on nas by CORP\\nancy (UID 1, GID 1)\nnext"}"#,
+    ] {
+        let mut c = Collector::new();
+        c.learn_text(t);
+        let r = c.seal();
+        let out = r.text(t);
+        for gone in ["nas", "ancy", "CORP"] {
+            if out.contains(gone) {
+                left.push(format!("{gone} in: {out}"));
+            }
+        }
+        assert_eq!(r.unredact(&out), t);
+        if t.starts_with('{') {
+            parse(&out).unwrap();
+        }
+    }
+    assert!(left.is_empty(), "{}", left.join("\n"));
 }

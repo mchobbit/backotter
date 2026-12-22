@@ -1324,7 +1324,10 @@ impl<'a> Opener<'a> {
             "--reportformat",
             "json",
             "-o",
-            "pv_name,pv_uuid,vg_name,vg_uuid,vg_attr,vg_systemid,vg_lock_type,lv_count",
+            "pv_name,pv_uuid,vg_name,vg_uuid,vg_attr,vg_systemid,vg_lock_type,lv_count,pv_mda_used_count,pe_start",
+            "--units",
+            "b",
+            "--nosuffix",
         ];
         let o = self.lvm(cfg, &args);
         if !o.ok() {
@@ -1346,6 +1349,18 @@ impl<'a> Opener<'a> {
             let exported = parse::vg_exported(r);
             // `[unknown]`: a PV that isn't here.
             let pv = field(r, "pv_name");
+            // In no VG that LVM knows of, and with no metadata area in use to
+            // say so itself: its VG's metadata may be on a disk that isn't
+            // here (an lvm2 before 2.02.146 didn't mark such a PV as used).
+            if vg.is_empty() && field(r, "pv_mda_used_count") == "0" && !pv.starts_with('[') {
+                found.push(Passed {
+                    count: (!self.holds_data(&pv, &field(r, "pe_start"))).then_some(0),
+                    pvs: vec![pv],
+                    what: "a PV without metadata, maybe of a volume group whose metadata is on a disk that isn't here".into(),
+                    ..Passed::default()
+                });
+                continue;
+            }
             if vg.is_empty() || (listed && !exported) || pv.starts_with('[') {
                 continue;
             }
@@ -1425,8 +1440,12 @@ impl<'a> Opener<'a> {
         }
         found.retain(|p| {
             if p.count == Some(0) {
-                self.notes
-                    .push(format!("{}: not opened; it has no visible LVs", p.says()));
+                let none = if p.vg.is_empty() {
+                    "no filesystem is found at its start"
+                } else {
+                    "it has no visible LVs"
+                };
+                self.notes.push(format!("{}: not opened; {none}", p.says()));
             }
             p.count != Some(0)
         });
@@ -1472,6 +1491,23 @@ impl<'a> Opener<'a> {
         }
         self.passed.extend(found);
         Ok(rows)
+    }
+
+    /// Whether PV's extents, which begin at START (bytes), begin with
+    /// something known, swap aside: a filesystem in an LV.  Other bytes may be left from
+    /// before it was a PV.
+    fn holds_data(&self, pv: &str, start: &str) -> bool {
+        const LOOK: usize = 1 << 20;
+        let Some(start) = start.parse().ok().filter(|s| *s <= 64 * LOOK) else {
+            return false;
+        };
+        self.h
+            .read_dev(pv, start + LOOK)
+            .and_then(|b| b.get(start..).map(<[u8]>::to_vec))
+            .is_some_and(|b| {
+                let found = crate::probe::probe_all(&crate::bytes::MemSource(b));
+                found.iter().any(|c| c.kind != "swap")
+            })
     }
 
     /// DEVS (PVs, or LUKS volumes) with one path to each disk: LVM activates

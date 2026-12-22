@@ -3151,6 +3151,43 @@ fn a_disk_multipathd_holds_is_refused_with_its_map() {
 }
 
 #[test]
+fn a_pv_without_metadata_in_no_volume_group_isnt_passed_over_silently() {
+    // `pvcreate --metadatacopies 0`, its VG's other PV away, and an lvm2
+    // that didn't mark it as used: like a PV in no VG, but for its count.
+    let fake = |mdas: &str, data: [u8; 2]| {
+        let mut f = pv_beside_root(&no_rows("vg"), &no_rows("lv")).words(
+            &["pvs", "--foreign", "--shared"],
+            Out::text(&format!(
+                r#"{{"report":[{{"pv":[{{"pv_name":"/dev/vda2","pv_uuid":"PV2","vg_name":"","vg_uuid":"","vg_attr":"r-----","vg_systemid":"","vg_lock_type":"","lv_count":"0","pv_mda_used_count":"{mdas}","pe_start":"1048576"}}]}}]}}"#
+            )),
+        );
+        let mut b = vec![0; 3 << 20];
+        b[600] = 1;
+        // Left from before, and ext's magic number.
+        b[(1 << 20) + 5000] = 1;
+        b[(1 << 20) + 1080..][..2].copy_from_slice(&data);
+        f.dev_bytes.insert("/dev/vda2".into(), b);
+        f
+    };
+    let what = "/dev/vda2 is a PV without metadata";
+    let ext = [0x53, 0xef];
+    uncovered(&fake("0", ext), &[what]);
+    listed(&fake("0", ext), true, "without metadata");
+    for (mdas, data, noted) in [("0", [0, 0], true), ("1", ext, false)] {
+        let f = fake(mdas, data);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        let notes = v.get_arr("notes").unwrap();
+        let said = notes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.starts_with(what));
+        assert_eq!(said, noted, "{notes:?}");
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
+}
+
+#[test]
 fn a_pv_on_the_roots_disk_isnt_to_be_disconnected() {
     for row in [
         ("vg_systemid", "nas1"),

@@ -721,10 +721,13 @@ references are to files and functions.
   without, for the names alone). An image missing, or of another size, is the problem
   `raw_image_missing`, and so is a listing that fails. `--accept-empty VG/LV`
   answers a missing one (2026-12-22): the LV is made empty, as one nothing read
-  is, and it is refused for an image that is there. Snapshots of an LV that
+  is, and it is refused for an image that is there; one stage alone that
+  neither wipes, makes nor fills the LV (`--only format`, `mount`, `boot`,
+  `close`) takes it without having looked. Snapshots of an LV that
   comes back empty share nothing through it any more: the plan adds what all
   but the largest of them had mapped to the pool's use (at most what all that
-  stay had mapped), and refuses a pool that can't hold it (`pool_unshared`).
+  stay had mapped), takes off what the empty LV alone had held, where the dump
+  has its figure, and refuses a pool that can't hold it (`pool_unshared`).
   Not looked: `--only
   boot`, `close` and `status`, a layout with no image, and a plan without
   `--commit` that would have the archiver ask for the password (a note).

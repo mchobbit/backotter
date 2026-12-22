@@ -158,7 +158,7 @@ fn images(layout: &Layout) -> Vec<Image> {
 
 /// Whether this run, or the run this plan is for, reads the images yet: not
 /// one of the stages after restore alone.
-pub(crate) fn before_restore(opts: &Options) -> bool {
+fn before_restore(opts: &Options) -> bool {
     opts.stages()
         .iter()
         .any(|s| *s == Stage::Plan || (s.writes() && *s <= Stage::Restore))

@@ -786,6 +786,21 @@ fn a_raw_volume_the_backup_hasnt_comes_back_empty_by_name() {
     assert!(look(&p) && raw(&p).is_empty(), "{:?}", p.problems);
     let p = plan(None, &["--accept-empty", linear]);
     assert!(look(&p), "{:?}", p.problems);
+    // Of one stage alone (a resume, its passwords gone): only one that
+    // wipes, makes or fills the volume has to look (restore can't be asked
+    // for without --repo).
+    for (stage, must) in [
+        ("partition", true),
+        ("assemble", true),
+        ("format", false),
+        ("mount", false),
+        ("boot", false),
+        ("close", false),
+    ] {
+        let p = plan(None, &["--accept-empty", linear, "--only", stage]);
+        assert_eq!(look(&p), must, "{stage}: {:?}", p.problems);
+        assert_eq!(said(&p).is_empty(), !must, "{stage}: {:?}", p.problems);
+    }
 }
 
 /// What shared data through a thin LV that comes back empty is written whole,
@@ -869,6 +884,100 @@ fn what_shared_an_empty_thin_lv_must_fit_the_pool() {
     assert_eq!(plan(1, two, next, &[next]), none);
     let (p, n) = plan(2, None, next, &[next]);
     assert!(p.is_empty() && n.len() == 1, "{p:?} {n:?}");
+}
+
+/// V with USED GiB of `vm-pool`'s 34.5 in use, FIGURES (GiB) mapped by its
+/// thin LVs (the others 0; None: the dump doesn't say), and each of ROOTS
+/// without its origin, as LVM leaves a snapshot whose origin was removed.
+fn pool_figures(v: &Value, used: u64, figures: &[(&str, Option<u64>)], roots: &[&str]) -> Value {
+    let mut v = v.clone();
+    let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+    let lvs = vg.get_mut("logical_volumes").and_then(Value::as_array_mut);
+    for l in lvs.unwrap() {
+        let n = s(l, &["name"]).to_string();
+        let f = figures.iter().find(|(f, _)| *f == n);
+        let m = f.map_or(Some(0), |f| f.1);
+        if n == "vm-pool" {
+            l.put("data_used_bytes", used << 30);
+        } else {
+            l.put(
+                "mapped_bytes",
+                m.map_or(Value::Null, |g| Value::UInt(g << 30)),
+            );
+        }
+        if roots.contains(&n.as_str()) {
+            let seg = l.at_mut(&["segments", "0"]).unwrap();
+            seg.put("origin", Value::Null);
+        }
+    }
+    v
+}
+
+/// What an LV that comes back empty held of its pool isn't written, so it
+/// doesn't count against what is, where the dump says how much it was: a
+/// pool that is big enough isn't refused.
+#[test]
+fn an_empty_thin_lvs_data_is_not_counted() {
+    let v = {
+        let (t, r) = host();
+        run(&t, true, r)
+    };
+    // A chain, whose middle comes back empty; another, sharing all it has;
+    // and a volume with a snapshot.
+    let (a, b, c) = (
+        "vm-debian-13-xfce-root-1794670100-back",
+        "vm-debian-13-xfce-root-1794670200-back",
+        "vm-debian-13-xfce-root",
+    );
+    let (x, y, z) = (
+        "vm-fedora-44-xfce-root-1794670030-back",
+        "vm-fedora-44-xfce-root-1794670062-back",
+        "vm-fedora-44-xfce-root",
+    );
+    let (d, e) = (
+        "vm-fedora-44-xfce-private-1794670063-back",
+        "vm-fedora-44-xfce-private",
+    );
+    let refused = |b_held: Option<u64>, roots: &[&str], empty: &[&str]| {
+        let held = [
+            (a, Some(1)),
+            (b, b_held),
+            (c, Some(1)),
+            (x, Some(10)),
+            (y, Some(12)),
+            (z, Some(12)),
+            (d, Some(2)),
+            (e, Some(2)),
+            (
+                "vm-work-volatile",
+                Some(if roots.is_empty() { 0 } else { 10 }),
+            ),
+        ];
+        let v = pool_figures(&v, 34, &held, roots);
+        let names: Vec<String> = empty.iter().map(|l| format!("qubes_dom0/{l}")).collect();
+        let a: Vec<&str> = names
+            .iter()
+            .flat_map(|n| ["--accept-empty", n.as_str()])
+            .collect();
+        let p = qubes_plan_with(&v, &a).problems;
+        p.iter()
+            .filter(|p| p.contains("share nothing any more"))
+            .inspect(|p| {
+                assert!(
+                    p.contains("may have to hold 35 GiB, more than the 34.5"),
+                    "{p}"
+                )
+            })
+            .count()
+    };
+    assert_eq!(refused(Some(20), &[], &[b]), 0);
+    // Not known how much it was: the source's use counts whole ...
+    assert_eq!(refused(None, &[], &[b]), 1);
+    // ... but for what another tree's empty ones held.
+    assert_eq!(refused(None, &[], &[b, d, e]), 0);
+    // A snapshot whose origin was removed still shares with the others of it,
+    // and is written whole: more than the source's use has.
+    assert_eq!(refused(Some(20), &[y], &[b]), 1);
 }
 
 /// When nothing is listed: no --repo, no raw image, a stage after restore;

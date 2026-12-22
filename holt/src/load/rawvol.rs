@@ -14,7 +14,7 @@ use super::commands::{
     Builder, Cmd, Thin, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size, no_autoactivation,
     thin_of, zero, zero_disk,
 };
-use super::{RUN_DIR, shell_quote};
+use super::{RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
 use crate::qubes::InactiveLv;
 use crate::sys::Sys;
@@ -705,8 +705,11 @@ impl Builder<'_> {
     /// data through one of those shares nothing any more, and is written
     /// whole: each LV that stays, of the same first origin, whose own origin
     /// is none or empty now.  The source's use has the largest of them; the
-    /// others come on top.  Nor is it ever more than all that stay had
-    /// mapped.  A problem where that can't fit: the restore would fill the
+    /// others come on top.  A tree (one first origin) with an empty one
+    /// writes no more than what of it stays had mapped, either, and the
+    /// source's use has its largest, the empty one's data too, where the
+    /// dump says how much that was.  Nor is it ever more than all that stay
+    /// had mapped.  A problem where that can't fit: the restore would fill the
     /// pool with the disks already erased.  Only a note where the dump lacks
     /// a figure, as `pool_use_note`.
     pub(crate) fn pool_unshared(&mut self, vg: &Value, pool: &ThinPool) {
@@ -723,16 +726,17 @@ impl Builder<'_> {
             let l = src.thins.iter().find(|l| l.name == lv)?;
             l.origin.as_deref()
         };
+        let first = |lv| {
+            src.thins
+                .iter()
+                .fold(lv, |top, _| origin(top).unwrap_or(top))
+        };
         let mut trees: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for l in &src.thins {
             if empty(&l.name) || l.origin.as_deref().is_some_and(|o| !empty(o)) {
                 continue;
             }
-            let mut top = l.name.as_str();
-            for _ in &src.thins {
-                top = origin(top).unwrap_or(top);
-            }
-            trees.entry(top).or_default().push(&l.name);
+            trees.entry(first(&l.name)).or_default().push(&l.name);
         }
         trees.retain(|_, whole| whole.len() > 1);
         if trees.is_empty() {
@@ -750,13 +754,19 @@ impl Builder<'_> {
         );
         let lvs = vg.get("logical_volumes").and_then(Value::as_array);
         let mut mapped: BTreeMap<&str, u64> = BTreeMap::new();
-        for l in src.thins.iter().filter(|l| !empty(&l.name)) {
+        let mut lost: BTreeMap<&str, u64> = BTreeMap::new();
+        for l in &src.thins {
             let lv = lvs
                 .into_iter()
                 .flatten()
                 .find(|x| s(x, "name").as_deref() == Some(l.name.as_str()));
             if let Some(m) = lv.and_then(|x| x.get("mapped_bytes")?.as_u64()) {
-                mapped.insert(&l.name, m.min(l.bytes));
+                let of = if empty(&l.name) {
+                    &mut lost
+                } else {
+                    &mut mapped
+                };
+                of.insert(&l.name, m.min(l.bytes));
             }
         }
         let known = src.thins.iter().filter(|l| !empty(&l.name)).count() == mapped.len();
@@ -773,7 +783,28 @@ impl Builder<'_> {
                 sizes.clone().sum::<u64>() - sizes.max().unwrap_or(0)
             })
             .sum();
-        let need = (used + more).min(mapped.values().sum());
+        // What the empty ones held of USED, a tree at a time; and the least
+        // that is written: trees that still share (LVM forgets an origin
+        // that is removed) have more than USED says.
+        let (mut gone, mut least) = (0, 0);
+        for l in src.thins.iter().filter(|l| l.origin.is_none()) {
+            let tree = src.thins.iter().map(|l| l.name.as_str());
+            let tree: Vec<&str> = tree.filter(|lv| first(lv) == l.name).collect();
+            let of = |m: &BTreeMap<&str, u64>| -> Vec<u64> {
+                tree.iter().filter_map(|lv| m.get(lv).copied()).collect()
+            };
+            let (stay, lost) = (of(&mapped), of(&lost));
+            let most = |m: &[u64]| m.iter().copied().max().unwrap_or(0);
+            least += most(&stay);
+            if !lost.is_empty() {
+                let whole = trees.get(l.name.as_str()).into_iter().flatten();
+                let sizes: Vec<u64> = whole.map(|l| mapped[l]).collect();
+                let extra = sizes.iter().sum::<u64>() - most(&sizes);
+                gone += (extra + most(&stay).max(most(&lost))).saturating_sub(stay.iter().sum());
+            }
+        }
+        let need = (used + more).saturating_sub(gone).max(least);
+        let need = need.min(used + more).min(mapped.values().sum());
         if need > pool.data_bytes {
             let h = crate::report::human;
             self.problems.push(format!(
@@ -867,8 +898,8 @@ impl Builder<'_> {
     /// backup has (`rawlist::check`'s listing).  Without a listing all of
     /// them: a stage after restore alone doesn't look, the restore stage
     /// having looked, nor does `status`, which must find the LVs as
-    /// assemble made them; a run that should have looked is refused
-    /// (`accept_empty_unknown`).
+    /// assemble made them; a run that would wipe, make or fill one without
+    /// having looked is refused (`accept_empty_unknown`).
     fn unstored(&self) -> Vec<InactiveLv> {
         let lv_of = |vg: &str, lv: &str| -> Option<Value> {
             self.layout
@@ -962,6 +993,14 @@ impl Builder<'_> {
     /// pool's device (`zfs_stale_pool`'s, load/unbacked.rs).
     pub(crate) fn accept_empty_unknown(&mut self, named: &[&str], devs: &[&str]) {
         let found = self.unread();
+        // (Format and mount leave a raw volume alone: a resume may run one
+        // of them with the repository's password gone.)
+        let touches = self.opts.stages().iter().any(|s| {
+            matches!(
+                s,
+                Stage::Plan | Stage::Partition | Stage::Assemble | Stage::Restore
+            )
+        });
         for full in &self.opts.accept_empty {
             // A raw volume: only one the backup hasn't (`unstored`).
             if let Some(d) = self
@@ -975,7 +1014,7 @@ impl Builder<'_> {
                     Some(l) if l.holds(image) => self.problems.push(format!(
                         "--accept-empty {full}: its raw image {image} is in the backup, so it comes back with its content: leave --accept-empty {full} out"
                     )),
-                    None if super::rawlist::before_restore(self.opts) => self.problems.push(format!(
+                    None if touches => self.problems.push(format!(
                         "--accept-empty {full}: a raw volume, which comes back from its image {image} where the backup has it, and this run couldn't look whether it does: that takes --repo, --password-file and a listing that works"
                     )),
                     _ => {}

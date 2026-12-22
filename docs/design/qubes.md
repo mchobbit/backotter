@@ -726,13 +726,16 @@ references are to files and functions.
   `close`) takes it without having looked. Snapshots of an LV that
   comes back empty share nothing through it any more: the plan adds what all
   but the largest of them had mapped to the pool's use (at most what all that
-  stay had mapped), takes off what the empty LV alone had held, where the dump
-  has its figure, and refuses a pool that can't hold it (`pool_unshared`).
+  stay had mapped), and refuses a pool that can't hold it (`pool_unshared`).
+  What the empty LV alone had held stays counted: LVs whose common origin was
+  removed may share it, and no figure in the dump rules that out.
   What snapshots shared only with each other, and zeros over what their origin
   was given since, take room the source didn't use, and the dump can't tell how
   much: where the most it can be is over the pool, a note
   (`pool_snapshots_note`; the most by the figures of the LVs' origins, so too
-  little where LVs share through an origin that was removed).
+  little where LVs share through an origin that was removed). An origin that is
+  filled from files, not from an image, shares nothing with its snapshots after
+  the restore, and is counted so.
   Not looked: `--only
   boot`, `close` and `status`, a layout with no image, and a plan without
   `--commit` that would have the archiver ask for the password (a note).

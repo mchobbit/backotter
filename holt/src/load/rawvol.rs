@@ -719,13 +719,12 @@ impl Builder<'_> {
     /// data through one of those shares nothing any more, and is written
     /// whole: each LV that stays, of the same first origin, whose own origin
     /// is none or empty now.  The source's use has the largest of them; the
-    /// others come on top.  A tree (one first origin) with an empty one
-    /// writes no more than what of it stays had mapped, either, and the
-    /// source's use has its largest, the empty one's data too, where the
-    /// dump says how much that was.  Nor is it ever more than all that stay
-    /// had mapped.  A problem where that can't fit: the restore would fill the
-    /// pool with the disks already erased.  Only a note where the dump lacks
-    /// a figure, as `pool_use_note`.
+    /// others come on top.  Nor is it ever more than all that stay had
+    /// mapped.  What the empty ones held stays counted: another LV may share
+    /// it without a common origin in the dump (LVM forgets one that is
+    /// removed), and no figure rules that out.  A problem where that can't
+    /// fit: the restore would fill the pool with the disks already erased.
+    /// Only a note where the dump lacks a figure, as `pool_use_note`.
     pub(crate) fn pool_unshared(&mut self, vg: &Value, pool: &ThinPool) {
         let name = s(vg, "name").unwrap_or_default();
         let empty = |lv: &str| self.accepted.contains(&format!("{name}/{lv}"));
@@ -760,19 +759,13 @@ impl Builder<'_> {
         );
         let lvs = vg.get("logical_volumes").and_then(Value::as_array);
         let mut mapped: BTreeMap<&str, u64> = BTreeMap::new();
-        let mut lost: BTreeMap<&str, u64> = BTreeMap::new();
-        for l in &src.thins {
+        for l in src.thins.iter().filter(|l| !empty(&l.name)) {
             let lv = lvs
                 .into_iter()
                 .flatten()
                 .find(|x| s(x, "name").as_deref() == Some(l.name.as_str()));
             if let Some(m) = lv.and_then(|x| x.get("mapped_bytes")?.as_u64()) {
-                let of = if empty(&l.name) {
-                    &mut lost
-                } else {
-                    &mut mapped
-                };
-                of.insert(&l.name, m.min(l.bytes));
+                mapped.insert(&l.name, m.min(l.bytes));
             }
         }
         let known = src.thins.iter().filter(|l| !empty(&l.name)).count() == mapped.len();
@@ -789,32 +782,7 @@ impl Builder<'_> {
                 sizes.clone().sum::<u64>() - sizes.max().unwrap_or(0)
             })
             .sum();
-        // What the empty ones held of USED, a tree at a time: nothing known
-        // where the largest of each tree are more than USED in all, as some
-        // trees share then (LVM forgets an origin that is removed).
-        let (mut gone, mut held) = (0, 0);
-        let names = src.thins.iter().map(|l| l.name.as_str());
-        let firsts: Vec<(&str, &str)> = names.map(|lv| (first(lv), lv)).collect();
-        for l in src.thins.iter().filter(|l| l.origin.is_none()) {
-            let of = |m: &BTreeMap<&str, u64>| -> Vec<u64> {
-                let tree = firsts.iter().filter(|(top, _)| *top == l.name);
-                tree.filter_map(|(_, lv)| m.get(lv).copied()).collect()
-            };
-            let (stay, lost) = (of(&mapped), of(&lost));
-            let most = |m: &[u64]| m.iter().copied().max().unwrap_or(0);
-            let largest = most(&stay).max(most(&lost));
-            held += largest;
-            if !lost.is_empty() {
-                let whole = trees.get(l.name.as_str()).into_iter().flatten();
-                let sizes: Vec<u64> = whole.map(|l| mapped[l]).collect();
-                let extra = sizes.iter().sum::<u64>() - most(&sizes);
-                gone += (extra + largest).saturating_sub(stay.iter().sum());
-            }
-        }
-        let gone = if held > used { 0 } else { gone };
-        let need = (used + more)
-            .saturating_sub(gone)
-            .min(mapped.values().sum());
+        let need = (used + more).min(mapped.values().sum());
         if need > pool.data_bytes {
             let h = crate::report::human;
             self.problems.push(format!(
@@ -861,8 +829,10 @@ impl Builder<'_> {
         // it can get.  And less where the trees held little beside their
         // largest LVs: the two then shared all but what doesn't fit in that,
         // and each byte beside it is written twice at most, for each snapshot
-        // of one tree.  (Not known where one comes back empty, or where the
-        // trees share: `pool_unshared`.)
+        // of one tree.  Not known where one comes back empty, or where the
+        // figures show that trees share (`pool_unshared`), nor where an origin
+        // isn't a raw volume: made anew and filled from files, it has them
+        // elsewhere than the snapshot's image does.
         let (mut most, mut less) = (0, 2 * snaps * used.saturating_sub(largest));
         for l in &pool.thins {
             let own = mapped[l.name.as_str()];
@@ -875,7 +845,10 @@ impl Builder<'_> {
             most += two.min(l.bytes);
             less += two.min(l.bytes).min((2 * tree).saturating_sub(two));
         }
-        if largest <= used && !pool.thins.iter().any(|l| empty(&l.name)) {
+        let raw: Vec<String> = self.raw_dms().iter().filter_map(raw_lv).collect();
+        let mut origins = pool.thins.iter().filter_map(|l| l.origin.as_deref());
+        let imaged = origins.all(|o| raw.contains(&format!("{name}/{o}")));
+        if largest <= used && imaged && !pool.thins.iter().any(|l| empty(&l.name)) {
             most = most.min(less);
         }
         if most > pool.data_bytes {

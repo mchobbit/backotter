@@ -887,9 +887,14 @@ fn what_shared_an_empty_thin_lv_must_fit_the_pool() {
 }
 
 /// V with USED GiB of `vm-pool`'s 34.5 in use, FIGURES (GiB) mapped by its
-/// thin LVs (the others 0; None: the dump doesn't say), and each of ROOTS
-/// without its origin, as LVM leaves a snapshot whose origin was removed.
-fn pool_figures(v: &Value, used: u64, figures: &[(&str, Option<u64>)], roots: &[&str]) -> Value {
+/// thin LVs (the others 0; None: the dump doesn't say), and the ORIGINS of
+/// some (LV, origin; Null: removed, as LVM leaves its snapshots).
+fn pool_figures(
+    v: &Value,
+    used: u64,
+    figures: &[(&str, Option<u64>)],
+    origins: &[(&str, Value)],
+) -> Value {
     let mut v = v.clone();
     let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
     let lvs = vg.get_mut("logical_volumes").and_then(Value::as_array_mut);
@@ -905,74 +910,44 @@ fn pool_figures(v: &Value, used: u64, figures: &[(&str, Option<u64>)], roots: &[
                 m.map_or(Value::Null, |g| Value::UInt(g << 30)),
             );
         }
-        if roots.contains(&n.as_str()) {
+        if let Some((_, o)) = origins.iter().find(|(l, _)| *l == n) {
             let seg = l.at_mut(&["segments", "0"]).unwrap();
-            seg.put("origin", Value::Null);
+            seg.put("origin", o.clone());
         }
     }
     v
 }
 
-/// What an LV that comes back empty held of its pool isn't written, so it
-/// doesn't count against what is, where the dump says how much it was: a
-/// pool that is big enough isn't refused.
+/// What an LV that comes back empty held of its pool stays counted: another
+/// may share it through an origin that was removed, and data written since can
+/// hide that from the figures.
 #[test]
-fn an_empty_thin_lvs_data_is_not_counted() {
+fn an_empty_thin_lvs_data_stays_counted() {
     let v = {
         let (t, r) = host();
         run(&t, true, r)
     };
-    // A chain, whose middle comes back empty; another, sharing all it has;
-    // and a volume with a snapshot.
-    let (a, b, c) = (
+    // A and B were clones of a volume of 10 GiB that is gone.  A has two
+    // snapshots, and grew by 10 since; B has one, and was rewritten since.
+    let (a, a1, a2) = (
         "vm-debian-13-xfce-root-1794670100-back",
         "vm-debian-13-xfce-root-1794670200-back",
         "vm-debian-13-xfce-root",
     );
-    let (x, y, z) = (
+    let (b, b1) = (
         "vm-fedora-44-xfce-root-1794670030-back",
         "vm-fedora-44-xfce-root-1794670062-back",
-        "vm-fedora-44-xfce-root",
     );
-    let (d, e) = (
-        "vm-fedora-44-xfce-private-1794670063-back",
-        "vm-fedora-44-xfce-private",
+    // 30 GiB in use, as if A and B shared nothing; but A1, A2, B and B1 are
+    // written one by one: 40.
+    let held = [(a, 20), (a1, 10), (a2, 10), (b, 10), (b1, 10)].map(|(l, g)| (l, Some(g)));
+    let v = pool_figures(&v, 30, &held, &[(a2, a.into())]);
+    let p = qubes_plan_with(&v, &["--accept-empty", &format!("qubes_dom0/{a}")]).problems;
+    assert!(
+        p.iter().any(|p| p.contains("share nothing any more")
+            && p.contains("may have to hold 40 GiB, more than the 34.5 GiB")),
+        "{p:?}"
     );
-    let refused = |held: [Option<u64>; 9], roots: &[&str], empty: &[&str]| {
-        let names = [a, b, c, x, y, z, d, e, "vm-work-volatile"];
-        let held: Vec<_> = names.into_iter().zip(held).collect();
-        let v = pool_figures(&v, 34, &held, roots);
-        let names: Vec<String> = empty.iter().map(|l| format!("qubes_dom0/{l}")).collect();
-        let a: Vec<&str> = names
-            .iter()
-            .flat_map(|n| ["--accept-empty", n.as_str()])
-            .collect();
-        let p = qubes_plan_with(&v, &a).problems;
-        p.iter()
-            .filter(|p| p.contains("share nothing any more"))
-            .inspect(|p| {
-                assert!(
-                    p.contains("may have to hold 35 GiB, more than the 34.5"),
-                    "{p}"
-                )
-            })
-            .count()
-    };
-    let known = [1, 20, 1, 10, 12, 12, 2, 2, 0].map(Some);
-    let mut unknown = known;
-    unknown[1] = None;
-    assert_eq!(refused(known, &[], &[b]), 0);
-    // Not known how much it was: the source's use counts whole ...
-    assert_eq!(refused(unknown, &[], &[b]), 1);
-    // ... but for what another tree's empty ones held.
-    assert_eq!(refused(unknown, &[], &[b, d, e]), 0);
-    // Nothing that a tree's others may all need: Y, and Z, its snapshot.
-    let mut others = [12, 0, 1, 12, 6, 6, 0, 0, 10].map(Some);
-    others[1] = None;
-    assert_eq!(refused(others, &[], &[b, x]), 1);
-    // A snapshot whose origin was removed (Y) still shares with the others of
-    // it, as the figures show: more is held than is in use.
-    assert_eq!(refused(known, &[y], &[b]), 1);
 }
 
 /// A snapshot gets for itself what it shared only with other snapshots, and
@@ -991,13 +966,9 @@ fn snapshots_may_need_more_than_the_source_used() {
         "vm-debian-13-xfce-root-1794670200-back",
         "vm-debian-13-xfce-root",
     );
-    let notes = |used: u64, held: [Option<u64>; 3], empty: &[&str]| {
-        let mut v = pool_figures(&v, used, &[(a, held[0]), (b, held[1]), (c, held[2])], &[]);
-        let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
-        let lvs = vg.get_mut("logical_volumes").and_then(Value::as_array_mut);
-        let l = lvs.unwrap().iter_mut().find(|l| s(l, &["name"]) == c);
-        let seg = l.unwrap().at_mut(&["segments", "0"]).unwrap();
-        seg.put("origin", a);
+    let plan = |v: &Value, used: u64, held: [Option<u64>; 3], empty: &[&str]| {
+        let held = [(a, held[0]), (b, held[1]), (c, held[2])];
+        let v = pool_figures(v, used, &held, &[(c, a.into())]);
         let names: Vec<String> = empty.iter().map(|l| format!("qubes_dom0/{l}")).collect();
         let args: Vec<&str> = names
             .iter()
@@ -1013,6 +984,7 @@ fn snapshots_may_need_more_than_the_source_used() {
         n.retain(|n| n.contains("shared only with other snapshots"));
         n
     };
+    let notes = |used, held, empty: &[&str]| plan(&v, used, held, empty);
     // The volume rewritten since: the old 12 GiB are written twice.
     let n = notes(24, [12, 12, 12].map(Some), &[]);
     assert!(
@@ -1032,6 +1004,15 @@ fn snapshots_may_need_more_than_the_source_used() {
     assert!(notes(10, [8, 5, 5].map(Some), &[]).is_empty());
     assert!(notes(24, [Some(12), Some(12), None], &[]).is_empty());
     assert!(notes(24, [12, 12, 12].map(Some), &[a]).is_empty());
+    // All three the same, but the volume's files are what the backup has: it
+    // is made anew, and shares nothing with its snapshots' images.
+    let mut files = v.clone();
+    let dm = files.at_mut(&["storage", "dm_devices"]).unwrap();
+    let mut dm = dm.as_array_mut().unwrap().iter_mut();
+    let d = dm.find(|d| d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(a));
+    d.unwrap().put("raw_volume", Value::Null);
+    let n = plan(&files, 12, [12, 12, 12].map(Some), &[]);
+    assert!(n.len() == 1 && n[0].contains("up to 52 GiB"), "{n:?}");
 }
 
 /// When nothing is listed: no --repo, no raw image, a stage after restore;

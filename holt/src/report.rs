@@ -1716,27 +1716,12 @@ fn multi_device(sys: &Sys, m: &Mount, dev: Option<String>) -> Vec<String> {
 }
 
 /// Every device (kernel name) of the mounted btrfs or bcachefs (FSTYPE)
-/// that has one of NAMES as a device, as sysfs lists them:
-/// /sys/fs/btrfs/FSID/devices/NAME, /sys/fs/bcachefs/UUID/dev-N/block (a
-/// link to the device).
+/// that has one of NAMES as a device (`crate::onedisk::fs_devices`).
 fn fs_members(sys: &Sys, fstype: &str, names: &[String]) -> Vec<String> {
-    let top = format!("/sys/fs/{fstype}");
-    for fs in sys.list(&top) {
-        let devs: Vec<String> = if fstype == "btrfs" {
-            sys.list(&format!("{top}/{fs}/devices"))
-        } else {
-            sys.list(&format!("{top}/{fs}"))
-                .iter()
-                .filter(|d| d.starts_with("dev-"))
-                .filter_map(|d| sys.readlink(&format!("{top}/{fs}/{d}/block")))
-                .filter_map(|l| l.rsplit('/').next().map(str::to_string))
-                .collect()
-        };
-        if devs.iter().any(|d| names.contains(d)) {
-            return devs;
-        }
-    }
-    Vec::new()
+    crate::onedisk::fs_devices(sys, fstype)
+        .into_iter()
+        .find(|devs| devs.iter().any(|d| names.contains(d)))
+        .unwrap_or_default()
 }
 
 /// Solus's ESP (docs/design/solus.md, decision 3): clr-boot-manager mounts
@@ -1964,9 +1949,10 @@ pub fn tree_bes_refusal(src: &crate::sys::SourceChroot, v: &Value) -> Option<Str
 /// disks not in `only` (--only-disk) and their partitions, when `only`
 /// isn't empty, but with the ZFS volumes of the kept disks' pools and
 /// what's on them, save those in `exclude` (--exclude-disk zd0).  A disk by
-/// two paths is there once (`crate::onedisk::once`), and said.
+/// two paths is there once (`crate::onedisk::look`), and said; so are two
+/// that may be one, but aren't shown to be.
 fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
-    let mut scanned = crate::onedisk::once(sys, blockdev::scan(sys));
+    let (mut scanned, unproven) = crate::onedisk::look(sys, blockdev::scan(sys));
     let only: Vec<String> = only
         .iter()
         .map(|n| crate::onedisk::used(&scanned, n))
@@ -1996,6 +1982,15 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
             sys.warn(format!(
                 "{o} is {} by another path (the same disk): this dump has it once, as {}",
                 d.name, d.name
+            ));
+        }
+    }
+    for u in &unproven {
+        let [a, b] = &u.disks;
+        if [a, b].iter().all(|n| scanned.iter().any(|d| d.name == **n)) {
+            sys.warn(format!(
+                "{a} and {b} have one WWN ({}) but aren't shown to be one disk: {}. One is a copy of the other, or two disks were given one WWN, or they are one disk by two paths. This dump has both, and a restore asks for a target for each",
+                u.wwn, u.why
             ));
         }
     }

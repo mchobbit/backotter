@@ -40,8 +40,8 @@ enum Pair {
     OneDisk(String),
     /// On two disks whose WWNs differ.
     TwoDisks,
-    /// On two disks with one WWN, which aren't alike otherwise.
-    OneWwn,
+    /// On two disks with one WWN, and why they aren't shown to be one.
+    OneWwn(String),
     Unknown,
 }
 
@@ -771,7 +771,7 @@ impl<'a> Opener<'a> {
             let Some(d) = self.dev(&format!("/dev/{k}")).cloned() else {
                 continue;
             };
-            let Some(first) = kept.iter().find(|x| self.same_disk(x, &d)) else {
+            let Some(first) = kept.iter().find(|x| self.same_disk(x, &d).is_ok()) else {
                 kept.push(d);
                 continue;
             };
@@ -786,21 +786,50 @@ impl<'a> Opener<'a> {
         }
     }
 
-    /// Whether the disks A and B are one by two paths: by their WWN, and
-    /// they hold the same.  A serial number isn't enough: a dock may give
-    /// each disk in it, a copy too, its own.
-    fn same_disk(&self, a: &Dev, b: &Dev) -> bool {
-        let seen = |d: &Dev| crate::onedisk::Seen {
-            wwn: self.wwn(d),
+    /// That the disks A and B are one by two paths (`crate::onedisk::same`).
+    /// Not shown to be: two, so what both hold is refused as copies.
+    fn same_disk(&self, a: &Dev, b: &Dev) -> Result<(), String> {
+        crate::onedisk::same(&self.seen(a), &self.seen(b))
+    }
+
+    /// The whole disk D, as `same_disk` compares it.
+    fn seen(&self, d: &Dev) -> crate::onedisk::Seen<'_> {
+        let udev = self
+            .h
+            .read(&format!("/run/udev/data/b{}", d.majmin))
+            .map(|t| crate::blockdev::parse_udev(&t))
+            .unwrap_or_default();
+        let prop = |k: &str| udev.get(k).map(str::to_string);
+        let wwn = self.wwn(d);
+        let mut serials = self.serials(d);
+        serials.extend(
+            ["ID_SERIAL", "ID_SERIAL_SHORT"]
+                .iter()
+                .filter_map(|k| prop(k)),
+        );
+        let tree: Vec<Dev> = std::iter::once(&d.name)
+            .chain(&d.children)
+            .filter_map(|n| self.dev(n).cloned())
+            .filter(|d| d.ty == "disk" || d.ty == "part")
+            .collect();
+        crate::onedisk::Seen {
             size: self.disk_size(d),
-            serials: self.serials(d),
-            holds: std::iter::once(&d.name)
-                .chain(&d.children)
-                .filter_map(|n| self.dev(n))
+            sector: self
+                .h
+                .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
+                .and_then(|t| t.trim().parse().ok()),
+            serials,
+            own: crate::onedisk::own_serials(&d.kname, wwn.as_deref(), prop, |p| {
+                self.h.read_dev(p, 4096)
+            }),
+            usb: crate::onedisk::usb(prop, self.h.readlink(&format!("/sys/block/{}", d.kname))),
+            holds: tree
+                .iter()
                 .map(|d| vec![d.fstype.clone(), d.uuid.clone(), d.partuuid.clone()])
                 .collect(),
-        };
-        crate::onedisk::same(&seen(a), &seen(b))
+            open: Box::new(move |i| self.h.direct(&tree.get(i)?.name)),
+            wwn,
+        }
     }
 
     /// The whole disk D's size in bytes, as the kernel has it.
@@ -877,7 +906,9 @@ impl<'a> Opener<'a> {
             return Pair::OneDisk(x.name.clone());
         }
         match (self.wwn(x), self.wwn(y)) {
-            (Some(x), Some(y)) if x == y => Pair::OneWwn,
+            (Some(v), Some(w)) if v == w => {
+                Pair::OneWwn(self.same_disk(x, y).err().unwrap_or_default())
+            }
             (Some(_), Some(_)) => Pair::TwoDisks,
             _ => Pair::Unknown,
         }
@@ -889,10 +920,9 @@ impl<'a> Opener<'a> {
             Pair::Lvs(vg) => format!("a snapshot or a copy of it, both in volume group {vg}"),
             Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
             Pair::TwoDisks => "a copy of it: they are two different disks".into(),
-            Pair::OneWwn => {
-                "a copy of it, or its disk by another path: the two have one WWN but aren't alike"
-                    .into()
-            }
+            Pair::OneWwn(why) => format!(
+                "a copy of it, or its disk by another path: the two have one WWN but aren't shown to be one disk: {why}"
+            ),
             Pair::Unknown => "a copy of it, or the same disk by another path".into(),
         }
     }
@@ -908,7 +938,9 @@ impl<'a> Opener<'a> {
                 "and are both on {d}, so one is a copy: not opened; remove the copy and try again"
             ),
             Pair::TwoDisks => "and are two different disks (their WWNs differ), so one is a copy: not opened; disconnect the copy and try again".into(),
-            Pair::OneWwn => "and their disks have one WWN but aren't alike (in what they hold, their size or their serial numbers), so they aren't shown to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, disconnect one path and try again".into(),
+            Pair::OneWwn(why) => format!(
+                "and their disks have one WWN but aren't shown to be one disk ({why}): not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, disconnect one path and try again"
+            ),
             Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
         };
         Refusal {

@@ -67,6 +67,8 @@ pub trait Host {
     fn read(&self, path: &str) -> Option<String>;
     /// The first LEN bytes of a device (fewer at its end).
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>>;
+    /// A device to read past the page cache.
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>>;
     /// Whether PATH is there, a symbolic link counting as itself (never
     /// followed: a link in the opened tree may point anywhere on the host).
     fn lexists(&self, path: &str) -> bool;
@@ -218,6 +220,11 @@ impl Host for RealHost {
         let mut buf = Vec::new();
         f.take(len as u64).read_to_end(&mut buf).ok()?;
         Some(buf)
+    }
+
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
+        let f = crate::bytes::FileSource::open_direct(Path::new(path)).ok()?;
+        Some(Box::new(f))
     }
 
     fn lexists(&self, path: &str) -> bool {

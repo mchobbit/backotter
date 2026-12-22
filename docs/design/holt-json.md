@@ -464,7 +464,7 @@ keeps today's behaviour.
 - `--no-inactive-bes` (2026-12-03, illumos) is another, in `args` when given;
   its notes and problems are coded `other`, and bko-rescue doesn't pass it yet.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05; dump has both
-  too; there a disk by two paths is one disk, named by either, and
+  too; there a disk shown to be one by two paths is named by either, and
   `--exclude-disk` of the path the dump doesn't use leaves it in) name
   disks attached here, not the layout's (that is
   `--leave-out-disk`): a kernel name, a /dev path, a /dev/disk/by-* link or

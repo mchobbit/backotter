@@ -485,12 +485,20 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   so is one whose online re-encryption was interrupted: opening it repairs
   it first, which writes.  Every LUKS volume there is looked at before a
   key is asked for.
-- A disk by two paths is used by one, for every layer, where the WWN says
-  they are one disk and both hold the same; else what is found twice is
-  named and refused (a dock may give a disk and its copy one serial
-  number).  The dump of the opened system tells them the same way
-  (`onedisk.rs`) and has the disk once, by the path in use, with a warning
-  that names the other.
+- A disk by two paths is used by one, for every layer, only where all of
+  this shows them to be one (`onedisk.rs`): one WWN, no maker's default; one
+  unit serial number of the disk's own, not made of the WWN (NVMe: the
+  controller's, with the namespace's number and names); neither on USB; one
+  size and sector size; what they hold; and the bytes, read past the page
+  cache: the first and last MiB of the disk and of each partition, the first
+  16 MiB of a LUKS volume or PV, btrfs's other superblocks.  When in doubt
+  they are two: what is found twice is named and refused.
+- The dump tells them the same way, and never makes one of two that are both
+  in use (mounted, swapped on, held), unless by one md array or one volume
+  group.  It has the disk once, by the path in use, with a warning that names
+  the other.  Two of one WWN that aren't shown to be one are both in it, with
+  a warning that says why; a restore asks for a target for each.  So a dump
+  that isn't root's has both: it can't read them.
 - A disk with a partition table and none of its partitions is refused
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one

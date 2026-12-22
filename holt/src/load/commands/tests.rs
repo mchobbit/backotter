@@ -11069,6 +11069,320 @@ fn shell_heredoc_and_hostile_targets_are_quoted() {
     assert!(safe_target_subpath("/boot/efi"));
 }
 
+/// `Cmd::script`'s values reach its text as "$1", "$2" and "$@" as they are,
+/// run from its argv and from the line the plan shows.
+#[test]
+fn a_fixed_script_reads_its_values_as_arguments() {
+    let c = Cmd::script("printf '%s|' \"$2\" \"$@\"", &[ODD, "", "-n", "a\\nb\nc"]);
+    assert_eq!(c.argv[..2], ["sh", "-c"]);
+    let want = format!("|{ODD}||-n|a\\nb\nc|");
+    let shown = c.shell();
+    for argv in [
+        c.argv.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["sh", "-c", &shown],
+    ] {
+        let o = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{argv:?}");
+    }
+}
+
+/// A name with a blank and what counts to sh inside '...' or "...", but a
+/// backslash (which can't be in a directory's name on the ESP, as the dump
+/// has it).  `shell_quote` and `dq_escape` both change it, so a script that
+/// holds it as it is put it in unquoted.
+const ODD: &str = "o'd \"$x`y";
+
+/// S as it stands inside a JSON string.
+fn in_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The corpus's dump GUEST with OLD, wherever it stands in the text, made
+/// NEW, JSON too (`ODD` in it, `in_json`).
+fn renamed(guest: &str, old: &[&str], new: &str) -> String {
+    let mut j = std::fs::read_to_string(format!(
+        "{}/tests/corpus/{guest}/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for o in old {
+        assert!(j.contains(o), "{guest}: {o}");
+        j = j.replace(o, new);
+    }
+    j
+}
+
+/// The plan of dump J with ARGS, each of its disks on a target of its own.
+fn built_on_all(j: &str, args: &[&str]) -> Built {
+    let l = Layout::from_json(crate::json::parse(j).unwrap()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(args.iter().map(ToString::to_string));
+    let crate::load::Parsed::Run(o) = crate::load::parse_args(&a).unwrap() else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: l
+            .disks
+            .iter()
+            .zip('q'..)
+            .map(|(d, c)| (d.name.clone(), format!("sd{c}")))
+            .collect(),
+        ..Mapping::default()
+    };
+    build(&l, &o, &m)
+}
+
+/// B's scripts of every stage: the shell, and the text after its -c, in a
+/// chroot or not.
+fn scripts(b: &Built) -> Vec<(Stage, String, String)> {
+    Stage::ALL
+        .into_iter()
+        .flat_map(|st| b.stage(st).iter().map(move |c| (st, c)))
+        .filter_map(|(st, c)| {
+            let at = c.argv.windows(2).position(|w| {
+                matches!(w[0].as_str(), "sh" | "bash" | "/bin/sh") && w[1] == "-c"
+            })?;
+            Some((st, c.argv[at].clone(), c.argv.get(at + 2)?.clone()))
+        })
+        .collect()
+}
+
+/// The one of B's scripts that holds PART.
+fn script_with(b: &Built, part: &str) -> String {
+    let mut found = scripts(b).into_iter().filter(|(_, _, s)| s.contains(part));
+    let one = found.next().unwrap_or_else(|| panic!("no script with {part}")).2;
+    assert!(found.next().is_none(), "{part}: two scripts");
+    one
+}
+
+/// A name of the source's that sh would read something into (a mount
+/// point's, crypttab's, an md array's, a directory's on the ESP) stands in
+/// every script quoted, and each script that has it is one its shell can
+/// read.
+#[test]
+fn odd_names_are_quoted_in_every_script() {
+    let odd = in_json(ODD);
+    for (guest, old, new, args) in [
+        ("elementary8-luks", &["EFI/ubuntu", "EFI\\\\ubuntu"][..], format!("EFI/{odd}"), &["--removable"][..]),
+        ("elementary8-luks", &["cryptdata"], odd.clone(), &[]),
+        ("debian13-stack", &["md1_crypt"], odd.clone(), &[]),
+        ("debian13-stack", &["\"devname\": \"0\""], format!("\"devname\": \"{odd}\""), &[]),
+        ("debian13-stack", &["/srv"], format!("/{odd}"), &[]),
+        ("anduinos2", &["/home"], format!("/{odd}"), &[]),
+    ] {
+        let b = built_on_all(&renamed(guest, old, &new), args);
+        let mut held = 0;
+        for (st, sh, s) in scripts(&b) {
+            assert!(!s.contains(ODD), "{guest} {old:?}, {}: unquoted: {s}", st.name());
+            // As `shell_quote` writes it, or `dq_escape`.
+            if !s.contains("o'\\''d \"$x`y") && !s.contains("o'd \\\"\\$x\\`y") {
+                continue;
+            }
+            held += 1;
+            let ok = std::process::Command::new(&sh)
+                .args(["-n", "-c", &s])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{guest} {old:?}, {}: syntax: {s}", st.name());
+        }
+        assert!(held > 0, "{guest} {old:?}: in no script");
+    }
+}
+
+/// The messages in scripts that name a directory on the ESP, the archiver,
+/// or a disk say the name as it is, whatever is in it, and the check they
+/// belong to still fails with its own status.
+#[test]
+fn odd_names_are_shown_as_they_are() {
+    let dir = crate::testutil::TempDir::new("oddnames");
+    let tmp = dir.path().join("tmp");
+    let run = |s: &str, bin: &str| {
+        let o = run_script(s, bin, dir.path(), &tmp, None);
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+
+    // --removable: a grub-install that writes nothing.
+    let j = renamed("elementary8-luks", &["EFI/ubuntu", "EFI\\\\ubuntu"], &format!("EFI/{}", in_json(ODD)));
+    let s = script_with(&built_on_all(&j, &["--removable"]), "--removable: ");
+    let bin = fakes(dir.path(), &[("chroot", "case $* in *--help) echo --no-extra-removable ;; esac".into())]);
+    assert_eq!(
+        run(&s.replace("/mnt/bko-target", &format!("{}/t", dir.path().display())), &bin),
+        (Some(1), format!("--removable: EFI/BOOT/BOOTX64.EFI is not a copy of EFI/{ODD}/shimx64.efi or grubx64.efi after grub-install\n"))
+    );
+
+    // The archiver's options: one that has none of them.  (dash's echo
+    // would end the message at \c.)
+    let odd = format!("{ODD}\\cz");
+    let bin = fakes(dir.path(), &[(&odd, "echo Usage".into())]);
+    let arch = format!("{bin}/{odd}");
+    let b = built_on_all(
+        &renamed("anduinos2", &[], ""),
+        &["--repo", "/srv/r", "--archiver", &arch],
+    );
+    // (exec.rs tells the step by these words.)
+    let s = script_with(&b, " restore --help > ");
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    assert_eq!(
+        run(&s.replace(RUN_DIR, &format!("{}/run", dir.path().display())), &bin),
+        (Some(1), format!("{arch} has no restore --exact, which this layout's btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer\n"))
+    );
+
+    // open's look at the LV's size: another size there.
+    let b = built_on_all(
+        &sample::fittable_lvm(false).replace("vda", &in_json(&odd)),
+        &["--fit", &format!("{odd}=fill")],
+    );
+    let s = script_with(&b, "the table there is this layout's");
+    let bin = fakes(dir.path(), &[("lvs", "echo '  5'".into())]);
+    let (code, said) = run(&s, &bin);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.starts_with(&format!("{odd} -> /dev/sdq: the table there is this layout's, and vg0/root is 5 bytes there, this plan makes it "))
+            && said.contains(&format!(": --fit {odd}=fill-lv made it; run the stages with the fit that wrote it, or --erase /dev/sdq to start again\n")),
+        "{said}"
+    );
+}
+
+/// How many `sh -c` scripts each source file puts together from values, from
+/// before `Cmd::script`: each value in one is quoted there by hand, or isn't.
+/// A number may fall, never rise (one of commands.rs's is `Cmd::script`
+/// itself, exec.rs's only tells such a step).
+const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
+    ("load/abroot.rs", 1),
+    ("load/biosboot.rs", 1),
+    ("load/commands.rs", 50),
+    ("load/deepin.rs", 1),
+    ("load/easyos.rs", 5),
+    ("load/espdir.rs", 3),
+    ("load/exec.rs", 1),
+    ("load/kdelinux.rs", 1),
+    ("load/keptwipe.rs", 1),
+    ("load/kernelfs.rs", 1),
+    ("load/mkinitfs.rs", 1),
+    ("load/open.rs", 8),
+    ("load/ostree.rs", 1),
+    ("load/peppermint.rs", 1),
+    ("load/puppy.rs", 1),
+    ("load/qubes.rs", 3),
+    ("load/rawvol.rs", 5),
+    ("load/rewrite.rs", 2),
+    ("load/snapcore.rs", 2),
+    ("load/steamos.rs", 1),
+    ("load/tinyhat.rs", 2),
+    ("load/transactional.rs", 4),
+    ("load/truenas.rs", 2),
+    ("load/zfs_be.rs", 4),
+    ("load/zfsbootmenu.rs", 1),
+    ("load/zimaos.rs", 1),
+    ("other/geli.rs", 4),
+    ("other/load.rs", 17),
+    ("other/softraid.rs", 4),
+];
+
+/// A new step that needs a shell has a fixed text, a literal or a constant,
+/// and its values as "$1", "$2": `Cmd::script`.
+#[test]
+fn no_new_hand_quoted_scripts() {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let (p, name) = (e.path(), e.file_name());
+            let name = name.to_str().unwrap();
+            if p.is_dir() {
+                if !["scenarios", "tests"].contains(&name) {
+                    files(&p, out);
+                }
+            } else if name.ends_with(".rs")
+                && !name.ends_with("tests.rs")
+                && !["testutil.rs", "scenarios.rs"].contains(&name)
+            {
+                out.push(p);
+            }
+        }
+    }
+    // The scripts in TEXT, a source file's: an argument -c (or -ec) soon
+    // after a shell's name, however the two are put together, and after it
+    // no literal and no constant.
+    fn hand_quoted(text: &str) -> usize {
+        let code: String = text
+            .split("\nmod tests {")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.chars().filter(char::is_ascii_graphic))
+            .collect();
+        code.match_indices("\"-")
+            .filter(|(at, _)| {
+                let Some((option, mut after)) = code[at + 2..].split_once('"') else {
+                    return false;
+                };
+                let before = &code[at.saturating_sub(60)..*at];
+                if !option.ends_with('c')
+                    || !option.bytes().all(|b| b.is_ascii_lowercase())
+                    || !["\"sh\"", "/sh\"", "\"bash\"", "/bash\"", "\"dash\""]
+                        .iter()
+                        .any(|sh| before.contains(sh))
+                {
+                    return false;
+                }
+                while let Some(a) = [
+                    ".into()", ".to_string()", ".to_owned()", ",", "&", ")", "]", ".arg(", ".args(",
+                ]
+                .iter()
+                .find_map(|x| after.strip_prefix(x))
+                {
+                    after = a;
+                }
+                let path = after
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                    .next()
+                    .unwrap_or_default();
+                let name = path.rsplit(':').next().unwrap_or_default();
+                let constant = name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !name.bytes().any(|b| b.is_ascii_lowercase());
+                let literal = ["\"", "r\"", "r#"].iter().any(|q| after.starts_with(q));
+                !constant && !literal
+            })
+            .count()
+    }
+    for (n, code) in [
+        (1, "Cmd::new(&[\"sh\", \"-c\", &format!(\"rm {f}\")])"),
+        (1, "vec![\"chroot\".into(), t, \"bash\".into(),\n    \"-ec\".into(), script]"),
+        (1, "a.push(\"sh\".to_string()); a.push(\"-c\".to_string()); a.push(text);"),
+        (1, "Command::new(\"/bin/sh\").env(\"A\", a).arg(\"-c\").arg(&script)"),
+        (0, "Cmd::new(&[\"chroot\", t, \"sh\", \"-c\", super::ONE_IMAGE, \"sh\", k])"),
+        (0, "Cmd::new(&[\"sh\", \"-c\", \"exec \\\"$@\\\"\", \"sh\", k])"),
+        (0, "Cmd::new(&[\"stat\", \"-c\", &format])"),
+        (0, "// Cmd::new(&[\"sh\", \"-c\", &script])"),
+    ] {
+        assert_eq!(hand_quoted(code), n, "{code}");
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = Vec::new();
+    files(&src, &mut all);
+    let mut bad = Vec::new();
+    for p in all {
+        let n = hand_quoted(&std::fs::read_to_string(&p).unwrap());
+        let name = p.strip_prefix(&src).unwrap().to_str().unwrap();
+        let was = HAND_QUOTED_SCRIPTS
+            .iter()
+            .find(|(f, _)| *f == name)
+            .map_or(0, |(_, n)| *n);
+        if n > was {
+            bad.push(format!("src/{name}: {n}, {was} before"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "`sh -c` scripts put together from values: give a new one a fixed text and its values as \"$1\", \"$2\" (Cmd::script, load/commands.rs)\n{}",
+        bad.join("\n")
+    );
+}
+
 /// c1-holt-d13stack-esp (OtterGrind1 20261208): a source with two ESPs,
 /// /boot/efi and a copy at /boot/efi2 (debian13-stack), lists them in the
 /// dump in its mount order, which its boot decides: /boot/efi2 first

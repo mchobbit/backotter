@@ -1142,6 +1142,18 @@ impl<'a> Opener<'a> {
         }
     }
 
+    /// The rows of KIND in the JSON report ARGS prints.  One that can't be
+    /// read is refused: taken as no rows, the VG would stay closed without
+    /// a word, its PVs being passed over as a layer's members.
+    fn lvm_rows(&self, cfg: &str, args: &[&str], kind: &str) -> R<Vec<BTreeMap<String, String>>> {
+        let text = self.lvm_must(cfg, args)?;
+        parse::lvm_report(&text, kind).ok_or_else(|| Refusal {
+            code: "lvm_failed",
+            text: format!("{}'s JSON report can't be read", args[0]),
+            dev: None,
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lvm_layer(&mut self) -> R<()> {
         let pvs: Vec<String> = self
@@ -1160,38 +1172,32 @@ impl<'a> Opener<'a> {
         self.done.extend(pvs.iter().cloned());
         let base = Self::lvm_base(&pvs);
         let q = Self::lvm_cfg(&base, &[]);
-        let vgs = parse::lvm_report(
-            &self.lvm_must(
-                &q,
-                &[
-                    "vgs",
-                    "--reportformat",
-                    "json",
-                    "-o",
-                    "vg_name,vg_uuid,vg_attr",
-                ],
-            )?,
+        let vgs = self.lvm_rows(
+            &q,
+            &[
+                "vgs",
+                "--reportformat",
+                "json",
+                "-o",
+                "vg_name,vg_uuid,vg_attr",
+            ],
             "vg",
-        )
-        .unwrap_or_default();
-        let lvs = parse::lvm_report(
-            &self.lvm_must(
-                &q,
-                &[
-                    "lvs",
-                    "-a",
-                    "--reportformat",
-                    "json",
-                    "--units",
-                    "s",
-                    "--nosuffix",
-                    "-o",
-                    "vg_name,lv_name,segtype,lv_attr,lv_uuid,pool_lv,thin_id,lv_size,chunk_size,lv_health_status",
-                ],
-            )?,
+        )?;
+        let lvs = self.lvm_rows(
+            &q,
+            &[
+                "lvs",
+                "-a",
+                "--reportformat",
+                "json",
+                "--units",
+                "s",
+                "--nosuffix",
+                "-o",
+                "vg_name,lv_name,segtype,lv_attr,lv_uuid,pool_lv,thin_id,lv_size,chunk_size,lv_health_status",
+            ],
             "lv",
-        )
-        .unwrap_or_default();
+        )?;
         for vg in &vgs {
             let name = vg.get("vg_name").cloned().unwrap_or_default();
             if !crate::sys::safe_lvm_name(&name) {
@@ -2147,12 +2153,16 @@ impl<'a> Opener<'a> {
                     );
                 }
             }
-            let def = parse::get_default(
-                &self
-                    .cmd(&["btrfs", "subvolume", "get-default", &top])
-                    .stdout,
-            )
-            .unwrap_or(5);
+            // Not known, another root could be taken for the one that boots.
+            let def = parse::get_default(&self.must(
+                "command_failed",
+                &["btrfs", "subvolume", "get-default", &top],
+            )?)
+            .ok_or_else(|| Refusal {
+                code: "command_failed",
+                text: format!("{dev}'s default btrfs subvolume can't be read"),
+                dev: Some(dev.clone()),
+            })?;
             // The filesystem's label: ABRoot's two roots (vos-a, vos-b) are
             // btrfs on Vanilla OS's thin LVs (vanilla3).
             let label = self
@@ -2161,8 +2171,10 @@ impl<'a> Opener<'a> {
                 .find(|d| d.name == dev)
                 .map(|d| d.label.clone())
                 .unwrap_or_default();
-            let list =
-                parse::subvol_list(&self.cmd(&["btrfs", "subvolume", "list", "-q", &top]).stdout);
+            let list = parse::subvol_list(&self.must(
+                "command_failed",
+                &["btrfs", "subvolume", "list", "-q", &top],
+            )?);
             self.btrfs[i].top = Some(top.clone());
             self.btrfs[i].subvols.clone_from(&list);
             for (id, path) in self.btrfs_root_subvols(&uuid, &top, def, &list)? {

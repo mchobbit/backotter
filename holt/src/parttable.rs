@@ -480,7 +480,7 @@ impl Table {
                     .set("backup_lba", gpt.backup_lba)
                     // false when the disk is bigger than the table thinks: an
                     // image written to a bigger disk, or a grown VM disk.
-                    .set("backup_at_end", gpt.backup_lba + 1 == total_sectors)
+                    .set("backup_at_end", gpt.backup_lba.checked_add(1) == Some(total_sectors))
                     .set(
                         "protective_mbr",
                         Obj::new()

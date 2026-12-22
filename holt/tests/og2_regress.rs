@@ -29,3 +29,31 @@ fn og2_346ac003824e5f46() {
         }
     }
 }
+
+/// og2 f50c4ccfbeb3a855: panic at holt/src/parttable.rs `header_json`: attempt to add with overflow, a GPT header whose backup LBA is `u64::MAX` (target parttable)
+#[test]
+fn og2_f50c4ccfbeb3a855() {
+    use bko_holt::bytes::{MemSource, crc32, le32, le64};
+    // The disk as the target reads it: a mode byte, D9's magic, the size,
+    // one piece (its offset, 0, and length) and its bytes; mode 1 makes the
+    // GPT's checksums right.
+    let data = og2_fixture("parttable", "f50c4ccfbeb3a855");
+    assert_eq!(&data[..9], b"\x01BKOD9v1\n");
+    let mut img = vec![0u8; le64(&data, 9) as usize];
+    let piece = &data[33..];
+    img[..piece.len()].copy_from_slice(piece);
+    let at = le64(&img, 512 + 72) as usize * 512;
+    let len = le32(&img, 512 + 80) as usize * le32(&img, 512 + 84) as usize;
+    let crc = crc32(&img[at..at + len]);
+    img[512 + 88..512 + 92].copy_from_slice(&crc.to_le_bytes());
+    img[512 + 16..512 + 20].fill(0);
+    let crc = crc32(&img[512..512 + le32(&img, 512 + 12) as usize]);
+    img[512 + 16..512 + 20].copy_from_slice(&crc.to_le_bytes());
+
+    let total = img.len() as u64 / 512;
+    let t = bko_holt::parttable::read_table(&MemSource(img), 512).unwrap();
+    let h = t.header_json(512, total);
+    assert_eq!(h.get_u64("backup_lba"), Some(u64::MAX));
+    assert_eq!(h.get_str("backup_header"), Some("unreadable"));
+    assert_eq!(h.get_bool("backup_at_end"), Some(false));
+}

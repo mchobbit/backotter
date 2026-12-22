@@ -3415,7 +3415,12 @@ pub fn build_with(
             .chain(dmcrypt.iter().flat_map(|d| on(&list(d.get("entries")), "resolves_to", false)))
             .collect();
         let in_use: Vec<&str> = in_use.iter().map(String::as_str).collect();
-        crate::lukscopy::warn_bad_copies(sys, &[&disks, &md, &dm], &in_use);
+        let mut elsewhere: Vec<(String, String)> =
+            list(Some(&crypttab)).iter().filter_map(crate::lukscopy::header_elsewhere).collect();
+        for d in &dmcrypt {
+            elsewhere.extend(list(d.get("entries")).iter().filter_map(crate::lukscopy::header_elsewhere));
+        }
+        crate::lukscopy::warn_bad_copies(sys, &[&disks, &md, &dm], &in_use, &elsewhere);
     }
     let mdadm_conf = sys
         .read("/etc/mdadm/mdadm.conf")
@@ -5170,6 +5175,17 @@ mod tests {
             assert_eq!(said(&files, "old LUKS2 header copy"), 0, "{uuid}");
             let lost = "sda1: a LUKS2 mapping (dm-0) is open on it, but this dump doesn't know sda1 for a LUKS container";
             assert_eq!(said(&files, lost), usize::from(uuid.starts_with("CRYPT-LUKS2-b")), "{uuid}");
+            // Its header elsewhere, by crypttab or dmcrypt: said so, with no
+            // word of a repair or of a mapping that may not open again.
+            for (file, text) in [
+                ("/etc/crypttab", "data /dev/sda1 none luks,header=/boot/h.img\n"),
+                ("/etc/conf.d/dmcrypt", "target=data\nsource='/dev/sda1'\nheader='/boot/h.img'\n"),
+            ] {
+                let files: Vec<(&str, &str)> = files.iter().copied().chain([(file, text)]).collect();
+                let luks = usize::from(uuid.starts_with("CRYPT-LUKS2"));
+                assert_eq!(said(&files, "sda1: the container on it (data, open) has its LUKS header elsewhere (header=/boot/h.img)"), luks, "{uuid} {file}");
+                assert_eq!(said(&files, "may not open again") + said(&files, "the first copy of"), 0, "{uuid} {file}");
+            }
         }
     }
 

@@ -568,9 +568,34 @@ fn look(sys: &Sys, node: &str) -> Option<Seen> {
 
 /// Whether D is a dm device cryptsetup puts between a LUKS2 mapping and the
 /// container: dm-integrity's NAME_dif (`luksFormat --integrity`), or one of
-/// an online reencryption's.
+/// an online reencryption's.  Not one that is the container itself, an
+/// `integritysetup` device's.
 fn between(d: &Value) -> bool {
-    matches!(d.str_at(&["dm", "crypt_type"]), Some("SUBDEV" | "INTEGRITY")) || dm_integrity(d)
+    d.str_at(&["content", "type"]) != Some("crypto_LUKS")
+        && (d.str_at(&["dm", "crypt_type"]) == Some("SUBDEV")
+            || (dm_integrity(d) && d.str_at(&["dm", "dm_name"]).is_some_and(|n| n.ends_with("_dif"))))
+}
+
+/// The mapping's name and the header of E, an entry of the dump's
+/// `storage.crypttab` or `storage.dmcrypt`, that keeps it elsewhere
+/// (`header=`).
+pub(crate) fn header_elsewhere(e: &Value) -> Option<(String, String)> {
+    let options = e.get("options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let header = e.get_str("header").or_else(|| options.filter_map(|o| o.strip_prefix("header=")).next())?;
+    Some((e.get_str("name")?.to_string(), header.to_string()))
+}
+
+/// What a read error at AT, in one copy of the header of the container on
+/// NODE, means, whose mapping is OPEN.
+fn read_error(node: &str, at: usize, open: bool) -> String {
+    let first = if open {
+        "Don't close it or reboot before its data is copied elsewhere: it may not open again"
+    } else {
+        "If it still opens, copy its data elsewhere first"
+    };
+    format!(
+        "the disk has a read error there, at byte {at}, and cryptsetup may refuse the container for it, though the other copy is whole (2.7.5 does: \"ambiguous signatures\"). {first}. Then `cryptsetup repair {node}` as root can write that copy anew from the other one, if the disk takes the write"
+    )
 }
 
 /// Whether D is a dm-integrity device, `integritysetup`'s or the one under a
@@ -615,8 +640,9 @@ pub(crate) fn opens_otherwise(e: &Value) -> bool {
 /// an open LUKS2 mapping on it with that copy's UUID proves the container,
 /// whatever its start is taken for now.  Any other open LUKS mapping on a
 /// device not known for a container is said too: load can't make what it
-/// sits on.
-pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str]) {
+/// sits on.  ELSEWHERE: the mappings whose header is kept elsewhere, with it
+/// (`header_elsewhere`).
+pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str], elsewhere: &[(String, String)]) {
     if !sys.privileged {
         return;
     }
@@ -637,10 +663,12 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str])
         // The open LUKS mappings on it, through what cryptsetup puts
         // between.
         let mut mapped: Vec<&Value> = Vec::new();
+        let mut integrity = false;
         let mut next = if between(d) { Vec::new() } else { on.clone() };
         for _ in 0..4 {
             let held: Vec<&Value> = next.iter().filter_map(|n| named(n)).collect();
             mapped.extend(held.iter().filter(|h| h.str_at(&["dm", "crypt_type"]).is_some_and(|c| c.starts_with("LUKS"))));
+            integrity |= held.iter().any(|h| between(h) && dm_integrity(h));
             next = held.iter().filter(|h| between(h)).flat_map(|h| holders(h)).collect();
         }
         if !known && mapped.is_empty() && (other.is_some() || !on.is_empty() || in_use.contains(&name)) {
@@ -654,12 +682,6 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str])
             _ => None,
         };
         let bad = s.as_ref().and_then(|s| s.bad.first());
-        let cause = |what: &str| match bad {
-            Some(at) if what == "unreadable" => {
-                format!("the disk has a read error there, at byte {at}: copy the data off it first")
-            }
-            _ => "the disk may be failing, or something wrote there".to_string(),
-        };
         if !known {
             let uuid = s.as_ref().and_then(|s| s.uuid.as_deref());
             let proven = uuid.is_some_and(|u| {
@@ -672,14 +694,35 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str])
                 || format!("doesn't know {n} for a LUKS container"),
                 |o| format!("takes {n} for something else ({o}, by what is at its start now)"),
             );
-            if let (true, Some(("first", what))) = (proven, copy) {
+            let kept = mapped.iter().find_map(|m| {
+                let dm_name = m.str_at(&["dm", "dm_name"])?;
+                elsewhere.iter().find(|(n, _)| n == dm_name)
+            });
+            if let Some((mapping, header)) = kept {
+                sys.warn(format!(
+                    "{n}: the container on it ({mapping}, open) has its LUKS header elsewhere (header={header}), and this dump {taken}: bko-holt load doesn't make such a container, so it can't restore this dump. The files mounted from it are backed up as usual"
+                ));
+            } else if let (true, Some(("first", what))) = (proven, copy) {
                 // (luksDump refuses a start with another signature, repair
                 // doesn't.)
                 let how = if other.is_some() { "repair" } else { "luksDump" };
-                let gone = if what == "unreadable" { "can't be read" } else { "is gone" };
-                let cause = cause(what);
+                let (gone, then) = match bad {
+                    Some(&at) if what == "unreadable" => (
+                        format!("can't be read (its mapping is open, with the second copy's UUID, so {node} is that container): {}", read_error(&node, at, true)),
+                        format!("This dump {taken}, so bko-holt load can't restore it: after the repair dump and back up again."),
+                    ),
+                    _ => (
+                        format!("is gone (cryptsetup uses the second one; its mapping is open, with that copy's UUID, so {node} is that container): the disk may be failing, or something wrote there"),
+                        format!("This dump {taken}, so bko-holt load can't restore it: repair the header (`cryptsetup {how} {node}` as root writes the first copy anew from the second), then dump and back up again."),
+                    ),
+                };
+                let never = if integrity {
+                    " (load refuses that one too: the container has dm-integrity, `cryptsetup luksFormat --integrity`, which load doesn't make.)"
+                } else {
+                    ""
+                };
                 sys.warn(format!(
-                    "{n}: the first copy of its LUKS2 header {gone} (cryptsetup uses the second one; its mapping is open, with that copy's UUID, so {node} is that container): {cause}. This dump {taken}, so bko-holt load can't restore it: repair the header (`cryptsetup {how} {node}` as root writes the first copy anew from the second), then dump and back up again. But not if you open it with a header kept elsewhere (cryptsetup's --header): the copy on {node} is then an old one, and a repair would write over the start of the device"
+                    "{n}: the first copy of its LUKS2 header {gone}. {then}{never} But don't repair it if you open it with a header kept elsewhere (cryptsetup's --header): the copy on {node} is then an old one, and a repair would write over the start of the device"
                 ));
             } else if let Some(m) = mapped.first() {
                 let by = m.get_str("name").unwrap_or_default();
@@ -702,14 +745,21 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str])
         let Some((which, what)) = copy else {
             return;
         };
-        let cause = cause(what);
         let then = if which == "first" {
             ", and dump and back up again after that, as this dump's record of the container is from the first copy"
         } else {
             ""
         };
+        let sure = format!("be sure that {node} is still that container and not something else now: its open mapping proves it (`lsblk {node}` shows it)");
+        if let (Some(&at), "unreadable") = (bad, what) {
+            let error = read_error(&node, at, !mapped.is_empty());
+            sys.warn(format!(
+                "{n}: the {which} copy of its LUKS2 header is {what}: {error}{then}. Before a repair, {sure}"
+            ));
+            return;
+        }
         sys.warn(format!(
-            "{n}: the {which} copy of its LUKS2 header is {what} (cryptsetup uses the other one): {cause}. bko-holt leaves it as it is. First be sure that {node} is still that container and not something else now: its open mapping proves it (`lsblk {node}` shows it). Then a cryptsetup command that reads the header as root, such as `cryptsetup luksDump {node}`, writes that copy anew from the other one{then}"
+            "{n}: the {which} copy of its LUKS2 header is {what} (cryptsetup uses the other one): the disk may be failing, or something wrote there. bko-holt leaves it as it is. First {sure}. Then a cryptsetup command that reads the header as root, such as `cryptsetup luksDump {node}`, writes that copy anew from the other one{then}"
         ));
     };
     for d in sections.iter().copied().flatten() {
@@ -1114,7 +1164,7 @@ mod tests {
             ))
             .unwrap();
             let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-            warn_bad_copies(&sys, &[v.as_array().unwrap()], &[]);
+            warn_bad_copies(&sys, &[v.as_array().unwrap()], &[], &[]);
             sys.warnings()
         };
         let warned = |kind: &str, uuid: &str| warned_as(r#""content":null"#, kind, uuid);
@@ -1124,7 +1174,7 @@ mod tests {
             assert!(w[0].contains(want), "{want}: {}", w[0]);
         }
         assert!(warned("PLAIN", U).is_empty());
-        assert!(w[0].contains("But not if you open it with a header kept elsewhere"), "{}", w[0]);
+        assert!(w[0].contains("But don't repair it if you open it with a header kept elsewhere"), "{}", w[0]);
         // Another container's mapping, or LUKS1's: no proof that the copy is
         // its, but load can't make what that sits on.
         let lost = |w: Vec<String>, kind: &str| {
@@ -1213,7 +1263,7 @@ mod tests {
             if let Some(l) = looked {
                 sys.luks_looks.borrow_mut().insert("/dev/vda3".into(), l);
             }
-            warn_bad_copies(&sys, &[v.as_array().unwrap()], &[]);
+            warn_bad_copies(&sys, &[v.as_array().unwrap()], &[], &[]);
             sys.warnings()
         };
         for kind in ["LUKS1", "LUKS2"] {
@@ -1237,9 +1287,40 @@ mod tests {
         // One copy: its read error, with what cryptsetup does then.
         let one = |bad: usize| look(Some(super::read(&*bad_at(container(3, 3), &[bad]))));
         let w = warned(&v(false, r#"{"type":"crypto_LUKS","version":"2"}"#, "LUKS2"), Some(one(1)));
-        assert!(w.len() == 1 && w[0].contains("the first copy of its LUKS2 header is unreadable") && w[0].contains("at byte 4096: copy the data off it first"), "{w:?}");
+        assert!(w.len() == 1 && w[0].contains("the first copy of its LUKS2 header is unreadable") && w[0].contains("at byte 4096, and cryptsetup may refuse the container"), "{w:?}");
+        for want in ["Don't close it or reboot before its data is copied elsewhere", "Then `cryptsetup repair /dev/vda3`"] {
+            assert!(w[0].contains(want), "{want}: {}", w[0]);
+        }
+        assert!(!w[0].contains("cryptsetup uses") && !w[0].contains("luksDump"), "{}", w[0]);
         let w = warned(&v(false, "null", "LUKS2"), Some(one(0)));
         assert!(w.len() == 1 && w[0].contains("the first copy of its LUKS2 header can't be read") && w[0].contains("at byte 0"), "{w:?}");
+        assert!(!w[0].contains("cryptsetup uses") && !w[0].contains("luksDump") && !w[0].contains("load refuses that one too"), "{}", w[0]);
+        // Under dm-integrity no repair makes the dump restorable.
+        let w = warned(&v(true, "null", "LUKS2"), Some(one(0)));
+        assert!(w.len() == 1 && w[0].contains("load refuses that one too"), "{w:?}");
+    }
+
+    /// A healthy container on an `integritysetup` device, whose mapping is on
+    /// that and not on the partition under it, is no warning, whatever that
+    /// device's name; nor is the partition, when its header is damaged.
+    #[test]
+    fn a_container_on_an_integrity_device_is_that_devices() {
+        let t = Tree::new("lukscopy-integrity");
+        t.file("/dev/vda3", vec![0; 1 << 20]);
+        for (name, img, warns) in [("under", container(3, 3), 0), ("x_dif", container(3, 3), 0), ("under", hurt(container(3, 3), 5000), 1)] {
+            t.file("/dev/dm-0", img);
+            let v = crate::json::parse(&format!(
+                r#"[{{"name":"vda","partitions":[{{"name":"vda3","content":null,"holders":["dm-0"]}}]}},
+                    {{"name":"dm-0","content":{{"type":"crypto_LUKS","version":"2"}},"holders":["dm-1"],"dm":{{"dm_name":"{name}","target":"crypt","crypt_type":"INTEGRITY"}}}},
+                    {{"name":"dm-1","content":{{"type":"ext4"}},"dm":{{"dm_name":"data","target":"crypt","crypt_type":"LUKS2","luks_uuid":"{U}"}}}}]"#
+            ))
+            .unwrap();
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            warn_bad_copies(&sys, &[v.as_array().unwrap()], &[], &[]);
+            let w = sys.warnings();
+            assert_eq!(w.len(), warns, "{name}: {w:?}");
+            assert!(w.iter().all(|w| !w.contains("vda3")), "{w:?}");
+        }
     }
 
     #[test]
@@ -1267,7 +1348,7 @@ mod tests {
         )
         .unwrap();
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        warn_bad_copies(&sys, &[v.as_array().unwrap()], &["vda8"]);
+        warn_bad_copies(&sys, &[v.as_array().unwrap()], &["vda8"], &[]);
         let w = sys.warnings();
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(w[0].starts_with("vda2: the first copy of its LUKS2 header is damaged") && w[0].contains("dump and back up again after"), "{}", w[0]);
@@ -1283,7 +1364,7 @@ mod tests {
         // The dump only looked.
         assert!(std::fs::read(t.p("/dev/vda2")).unwrap() == hurt(container(3, 3), 5000));
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        warn_bad_copies(&sys, &[v.as_array().unwrap()], &["vda8"]);
+        warn_bad_copies(&sys, &[v.as_array().unwrap()], &["vda8"], &[]);
         assert!(sys.warnings().is_empty());
     }
 

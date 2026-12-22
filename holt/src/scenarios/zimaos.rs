@@ -1276,6 +1276,26 @@ fn run_lines(b: &crate::load::commands::Built, st: crate::load::Stage) -> String
         .join("\n")
 }
 
+/// A second disk: load refuses it and can't leave it out, so the dump marks
+/// it as refused with no option.
+#[test]
+fn zimaos_second_disk_is_marked_as_refused() {
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/mnt/data");
+    let (v, r) = live_run(&t);
+    assert_eq!(r, None);
+    let marks = arr(&v, &["restore_refused"]);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0].get("accept"), Some(&Value::Null));
+    assert!(
+        s(&marks[0], &["text"]).starts_with("ZimaOS: nothing of the backup's tree is on sdk (")
+            && s(&marks[0], &["text"]).ends_with("dump again with --only-disk vda"),
+        "{marks:?}"
+    );
+    let l = crate::load::layout::Layout::from_json(v).unwrap();
+    assert!(!l.leave_out_disks(&["sdk".into()]).problems.is_empty());
+}
+
 fn live_dump() -> Value {
     let (v, r) = live_run(&live_tree(false));
     assert_eq!(r, None);

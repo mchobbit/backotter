@@ -227,14 +227,14 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             continue;
         }
         if !sys.privileged {
-            sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: load can't keep it, and can't restore this layout"));
+            sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
             continue;
         }
         if !sys.runs_commands() {
             // dump's --sysroot: cryptsetup isn't run, so nothing is made
             // (or removed) in the tree it describes for its file; said as
             // the command's failure is.
-            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout"));
+            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
             continue;
         }
         let file = file_name(uuid, &n);
@@ -269,7 +269,7 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         let facts = match std::fs::metadata(&dst) {
             Ok(m) if m.len() > HEADER_MAX => {
                 let _ = std::fs::remove_file(&dst);
-                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote more than {HEADER_MAX} bytes, more than a LUKS2 header can be: not kept, so load can't restore this layout"));
+                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote more than {HEADER_MAX} bytes, more than a LUKS2 header can be: not kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
                 continue;
             }
             Ok(m) => crate::bytes::sha256_file(&dst)
@@ -295,9 +295,9 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             }
             (Some(_), Some((len, _, _))) => {
                 let _ = std::fs::remove_file(&dst);
-                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote {len} bytes that aren't a whole LUKS2 header: not kept, so load can't restore this layout"));
+                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote {len} bytes that aren't a whole LUKS2 header: not kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
             }
-            _ => sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout")),
+            _ => sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)")),
         }
     }
     out

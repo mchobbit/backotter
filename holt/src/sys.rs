@@ -491,6 +491,9 @@ pub struct Sys {
     /// Set when the dump runs in a source `bko-holt source open` mounted.
     source: Option<SourceChroot>,
     warnings: RefCell<Vec<String>>,
+    /// The warnings that say load refuses this dump, each with the load
+    /// option that answers it, if one does (`warn_refused`).
+    refused: RefCell<Vec<(String, Option<&'static str>)>>,
     /// The kernel's time zone (`sys_tz`'s `tz_minuteswest`, minutes west of
     /// UTC) when this is the running system: Linux's vfat reads and writes
     /// FAT's local-time stamps through it (`crate::report` records it, load
@@ -518,6 +521,7 @@ impl Sys {
             privileged,
             source: None,
             warnings: RefCell::new(Vec::new()),
+            refused: RefCell::new(Vec::new()),
             sys_tz: None,
             keyboard_desktop: false,
             handles: HashMap::new(),
@@ -1099,6 +1103,33 @@ impl Sys {
 
     pub fn warnings(&self) -> Vec<String> {
         self.warnings.borrow().clone()
+    }
+
+    /// `warn`, for what makes load refuse this dump: also in the layout's
+    /// `restore_refused`, which bko-stick-backup shows before it backs up.
+    /// ACCEPT is the load option that answers the refusal, if one does.
+    pub fn warn_refused(&self, msg: impl Into<String>, accept: Option<&'static str>) {
+        let msg = msg.into();
+        self.warn(msg.clone());
+        let mut r = self.refused.borrow_mut();
+        if !r.iter().any(|(m, _)| *m == msg) {
+            r.push((msg, accept));
+        }
+    }
+
+    /// The layout's `restore_refused`; None (no such key) without any.
+    pub fn restore_refused(&self) -> Option<Vec<crate::json::Value>> {
+        let r = self.refused.borrow();
+        (!r.is_empty()).then(|| {
+            r.iter()
+                .map(|(text, accept)| {
+                    crate::json::Obj::new()
+                        .set("text", text.as_str())
+                        .set("accept", *accept)
+                        .build()
+                })
+                .collect()
+        })
     }
 
     /// F(AT) with DEV (as `mount` takes it) mounted read-only at AT, a
@@ -2517,6 +2548,62 @@ mod tests {
         s.warn("x");
         s.warn("y");
         assert_eq!(s.warnings(), vec!["x", "y"]);
+    }
+
+    /// A warning whose text says that load refuses goes through
+    /// `warn_refused`, or a backup would end as good (stick-backup.md).
+    #[test]
+    fn refusals_are_not_plain_warnings() {
+        fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let (mut plain, mut marked) = (Vec::new(), 0);
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let code = text.split("\nmod tests {").next().unwrap();
+            marked += code.matches("sys.warn_refused(").count();
+            for call in code.split("sys.warn(").skip(1) {
+                // (One in place only depends on what the target disk holds.)
+                let call = call.split(");\n").next().unwrap();
+                let call = call.replace("refuses to restore in place", "");
+                if ["load refuses", "refuses to restore", "refuses it"]
+                    .iter()
+                    .any(|w| call.contains(w))
+                {
+                    plain.push(format!("{}: {call}", f.display()));
+                }
+            }
+        }
+        assert!(plain.is_empty(), "{plain:#?}");
+        assert!(marked > 15, "{marked}");
+    }
+
+    /// What load refuses is a warning too, and only then in `restore_refused`.
+    #[test]
+    fn warn_refused_is_a_warning_and_a_mark() {
+        let s = Sys::new("/nonexistent", Box::new(FakeRunner::default()), false);
+        s.warn("x");
+        assert!(s.restore_refused().is_none());
+        s.warn_refused("no", None);
+        s.warn_refused("no", None);
+        s.warn_refused("ask", Some("--accept-empty"));
+        assert_eq!(s.warnings(), vec!["x", "no", "ask"]);
+        assert_eq!(
+            crate::json::Value::from(s.restore_refused().unwrap()).compact(),
+            r#"[{"text":"no","accept":null},{"text":"ask","accept":"--accept-empty"}]"#
+        );
     }
 
     #[test]

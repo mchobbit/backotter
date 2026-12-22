@@ -259,6 +259,9 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         .set("storage", storage)
         .set("boot", boot);
     out.put("warnings", sys.warnings());
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
     Ok(out.build())
 }
 
@@ -373,9 +376,16 @@ pub(crate) fn puppy_report(
         .set("os", os)
         .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
         .set("storage", storage)
-        .set("boot", boot);
+        .set("boot", boot)
+        .build();
+    if let Some(w) = crate::load::unbacked::dump_warning(&out) {
+        sys.warn_refused(w.0, w.1);
+    }
     out.put("warnings", sys.warnings());
-    out.build()
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
+    out
 }
 
 /// The report of EasyOS read offline: its os-release made from the
@@ -440,9 +450,16 @@ pub(crate) fn easyos_report(
         .set("os", os)
         .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
         .set("storage", storage)
-        .set("boot", boot);
+        .set("boot", boot)
+        .build();
+    if let Some(w) = crate::load::unbacked::dump_warning(&out) {
+        sys.warn_refused(w.0, w.1);
+    }
     out.put("warnings", sys.warnings());
-    out.build()
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
+    out
 }
 
 /// The firmware a disk boots with as `report` tells it: "uefi" only where
@@ -517,9 +534,16 @@ pub(crate) fn tinyhat_report(
         .set("os", os)
         .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
         .set("storage", storage)
-        .set("boot", boot);
+        .set("boot", boot)
+        .build();
+    if let Some(w) = crate::load::unbacked::dump_warning(&out) {
+        sys.warn_refused(w.0, w.1);
+    }
     out.put("warnings", sys.warnings());
-    out.build()
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
+    out
 }
 
 #[cfg(test)]

@@ -686,7 +686,7 @@ pub fn firmware_unknown(sys: &Sys, prog: &str, what: &str, answer: Option<&str>)
         None if !sys.installed(prog) => format!("{prog} isn't installed"),
         None => format!("{what} failed"),
     };
-    sys.warn(format!("the firmware mode (UEFI or BIOS) can't be told: {why}; the dump says unknown, and bko-holt load refuses it"));
+    sys.warn_refused(format!("the firmware mode (UEFI or BIOS) can't be told: {why}; the dump says unknown, and bko-holt load refuses it"), None);
     "unknown"
 }
 
@@ -732,9 +732,12 @@ pub fn frame(
         .set("time", time)
         .build();
     for w in crate::load::unrecognised::dump_warnings(&out) {
-        sys.warn(w);
+        sys.warn_refused(w.0, w.1);
     }
     out.put("warnings", sys.warnings());
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
     out
 }
 

@@ -24,7 +24,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         let e = format!(
             "{what}, but {why}, so the dump records {lacks}; bko-holt load refuses this dump: make {prog} work and dump again"
         );
-        sys.warn(e.clone());
+        sys.warn_refused(e.clone(), None);
         e
     };
     let Some(list) = sys.run("zpool", &["list", "-H", "-o", "name"]) else {
@@ -369,7 +369,7 @@ fn zpool_vdevs(sys: &Sys, name: &str) -> Value {
                 return v;
             }
         }
-        sys.warn(format!("zpool status {name} failed: the pool's vdev tree (log, cache, spare vdevs) isn't recorded"));
+        sys.warn_refused(format!("zpool status {name} failed: the pool's vdev tree (log, cache, spare vdevs) isn't recorded, and bko-holt load refuses this dump without it"), None);
         return Value::Null;
     };
     match crate::json::parse(&out) {
@@ -386,10 +386,13 @@ fn zpool_vdevs(sys: &Sys, name: &str) -> Value {
                 .build()
         }
         Err(e) => {
-            sys.warn(format!(
-                "zpool status -j {name}: unreadable JSON ({} at {})",
-                e.message, e.offset
-            ));
+            sys.warn_refused(
+                format!(
+                    "zpool status -j {name}: unreadable JSON ({} at {}): the pool's vdev tree isn't recorded, and bko-holt load refuses this dump without it",
+                    e.message, e.offset
+                ),
+                None,
+            );
             Value::Null
         }
     }
@@ -724,6 +727,37 @@ mod tests {
             etc_upper: None,
             ..Default::default()
         })
+    }
+
+    /// Tools that fail where load then refuses the dump (its tools error, or
+    /// a pool without its vdev tree): marked for the backup too.
+    #[test]
+    fn failed_tools_are_marked_as_refused_by_load() {
+        let refused = |r: FakeRunner, mounted: bool| -> Vec<String> {
+            let t = crate::testutil::Tree::new("zfs-refused");
+            let s = Sys::new(t.root(), Box::new(r), true);
+            zfs_tools_json(&s, mounted);
+            let marked: Vec<String> = s
+                .restore_refused()
+                .unwrap_or_default()
+                .iter()
+                .map(|x| x.get_str("text").unwrap().to_string())
+                .collect();
+            assert!(marked.iter().all(|m| s.warnings().contains(m)));
+            marked
+        };
+        let none = refused(FakeRunner::default(), true);
+        assert!(
+            none.len() == 1 && none[0].contains("no pools or datasets"),
+            "{none:?}"
+        );
+        // No ZFS here at all: nothing to say.
+        assert!(refused(FakeRunner::default(), false).is_empty());
+        let status = refused(runner(None, false), true);
+        assert!(
+            status.len() == 1 && status[0].starts_with("zpool status rpool failed"),
+            "{status:?}"
+        );
     }
 
     fn mountpoints(v: &Value) -> Vec<(String, String, Option<String>)> {

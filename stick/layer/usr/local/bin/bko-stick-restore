@@ -868,7 +868,8 @@ for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
 
 # snap_text BYTES TAGS: "(3.2 GiB, left out: /home)"; a backup of a degraded
 # array or pool (degraded:NAME, stick-stacks D2) says "degraded source: NAME",
-# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole".
+# a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole", or what
+# its layout's own warnings said of a restore (restore-refused, restore-asks).
 snap_text() {
     local t= p
     [[ -z $1 || $1 == - ]] || t=$(hsize "$1")
@@ -877,6 +878,8 @@ snap_text() {
             excluded:*) t+="${t:+, }left out: ${p#excluded:}" ;;
             degraded:*) t+="${t:+, }degraded source: ${p#degraded:}" ;;
             partial:*) t+="${t:+, }PARTIAL: ${p#partial:} path(s) not backed up whole" ;;
+            restore-refused) t+="${t:+, }PARTIAL: a restore will refuse it as it is" ;;
+            restore-asks) t+="${t:+, }PARTIAL: a restore will need a decision" ;;
         esac
     done
     [[ -z $t ]] || echo " ($t)"
@@ -1713,6 +1716,7 @@ for t in ${SNAP_TAGS//,/ }; do
     [[ $t =~ ^partial:([0-9]+)$ ]] && PARTIAL_N=${BASH_REMATCH[1]}
 done
 [[ -z $PARTIAL_N ]] || say "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made (a failing disk?): left out of it, or in it without their metadata."
+[[ ,$SNAP_TAGS, != *,restore-refused,* ]] || say "When this backup was made, its layout already said that a restore refuses it as it is: if the plan still does, it says why."
 # The opener's document (bko-stick-backup puts it in the snapshot): the
 # arrays' and pools' full member lists, for a degraded source.
 if [[ $SNAP_PATH == / ]]; then

@@ -98,6 +98,62 @@ fn refuses_other_systems_with_exit_3() {
     assert_eq!(o.status.code(), Some(3));
 }
 
+/// dump's warnings are printed too, one line each: after the layout, which
+/// stays JSON alone on standard output, and with exit 0.
+#[test]
+fn dump_prints_its_warnings() {
+    let t = Tree::new("cli-warnings");
+    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    // A vfat that fstab mounts and nothing has mounted, its label shaped
+    // like a recovery key and followed by an escape.
+    let key = ["cbdefghi"; 8].join("-");
+    t.file(
+        "/etc/fstab",
+        format!("PARTLABEL={key}\u{1b}[31m /boot/efi vfat defaults 0 1\n"),
+    );
+    let o = bin(&["dump", "--sysroot", t.root().to_str().unwrap()], &[]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let v = json::parse(&stdout(&o)).unwrap();
+    let said: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("bko-holt dump: warning: "))
+        .collect();
+    assert_eq!(
+        Some(said.len()),
+        v.get("warnings").and_then(Value::as_array).map(|a| a.len()),
+        "{err}"
+    );
+    assert!(
+        said.iter()
+            .any(|l| l.contains("fstab mounts a vfat /boot/efi (PARTLABEL=<recovery-key>")),
+        "{err}"
+    );
+    assert!(!err.contains(&key) && !err.contains('\u{1b}'), "{err}");
+}
+
+/// A dump that isn't root's: load refuses it, and the dump says so.
+#[test]
+fn unprivileged_dump_is_marked_as_refused() {
+    let t = Tree::new("cli-refused");
+    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    let o = bin(&["dump", "--sysroot", t.root().to_str().unwrap()], &[]);
+    let v = json::parse(&stdout(&o)).unwrap();
+    let texts: Vec<&str> = v
+        .get("restore_refused")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect();
+    let root = v.get("privileged") == Some(&Value::Bool(true));
+    assert_eq!(
+        texts.iter().any(|x| x.starts_with("not running as root")),
+        !root,
+        "{texts:?}"
+    );
+}
+
 #[test]
 fn sysroot_dump_is_json() {
     let t = Tree::new("cli-sysroot");

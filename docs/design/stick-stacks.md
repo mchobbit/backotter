@@ -796,6 +796,8 @@ it, python) does the layout work.  In the order the restore runs:
 - **PARTIAL and degraded marks.**  The list and the newest backup's line say
   "degraded source: NAME" for a `degraded:NAME` tag and "PARTIAL: N file(s)
   missing" for `partial:N`; the confirm screen and RESULT say it again.
+  `restore-refused` and `restore-asks` are said in the list (stick-backup.md,
+  "What the dump warns of").
 - **D2, a degraded source.**  The opener's document comes from the snapshot
   (/.bko-holt/source-open.json; absent is fine).  `bko-stick-stacks heal`
   writes two layouts.  The healthy one adds a disk for each missing member: a

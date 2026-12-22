@@ -44,6 +44,14 @@ fn file_backed_erofs_view() {
         .map(|w| &w[..6])
         .collect();
     assert_eq!(warned, ["/opt/c", "/opt/e", "/opt/f"]);
+    // Load refuses the one on a disk of the layout only.
+    let refused: Vec<&str> = arr(&v, &["restore_refused"])
+        .iter()
+        .map(|r| s(r, &["text"]))
+        .filter(|w| w.contains(" is an erofs ("))
+        .map(|w| &w[..6])
+        .collect();
+    assert_eq!(refused, ["/opt/c"]);
 }
 
 /// A loop mount of a file on another mount is that file's: an alias, not

@@ -472,7 +472,7 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
     // LV or the other root busy; the plan refuses such a dump anyway.
     let locked = sys.exists(LOCK);
     if locked {
-        sys.warn(format!("ABRoot: {LOCK} is there (an abroot upgrade or pkg is running): the init LV and the other root weren't mounted to read them; dump again once it has finished"));
+        sys.warn_refused(format!("ABRoot: {LOCK} is there (an abroot upgrade or pkg is running): the init LV and the other root weren't mounted to read them, and load refuses this dump; dump again once it has finished"), None);
     }
 
     // The master grub.cfg.

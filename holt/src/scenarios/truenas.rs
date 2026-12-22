@@ -1146,6 +1146,11 @@ fn truenas_bootfs_and_targets() {
         .filter_map(Value::as_str)
         .collect();
     assert!(w.iter().any(|x| x.starts_with("ZFS pool boot-pool: its bootfs is boot-pool/ROOT/25.10.7, but the booted boot environment is boot-pool/ROOT/25.10.8")), "{w:?}");
+    let r = arr(&v, &["restore_refused"]);
+    assert!(
+        r.len() == 1 && s(&r[0], &["text"]).starts_with("ZFS pool boot-pool: its bootfs is"),
+        "{r:?}"
+    );
     assert!(
         !arr(&v, &["storage", "backup_sources"])
             .iter()

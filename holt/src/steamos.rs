@@ -712,10 +712,13 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .filter(|l| role(l).is_none())
         .collect();
     if !missing.is_empty() {
-        sys.warn(format!(
-            "SteamOS: the disk holding / has no partition named {}: load refuses this layout",
-            missing.join(", ")
-        ));
+        sys.warn_refused(
+            format!(
+                "SteamOS: the disk holding / has no partition named {}: load refuses this layout",
+                missing.join(", ")
+            ),
+            None,
+        );
     }
     // Another disk in use (a Steam Deck's SD card): not in the backup.
     let system = disks
@@ -731,14 +734,14 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
             && on_disk(d, &roles).next().is_none()
     }) {
         let n = d.get("name").and_then(Value::as_str).unwrap_or("?");
-        sys.warn(format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout unless it is told to leave that disk out (--leave-out-disk {n}); a dump with --only-disk {system} doesn't list it"));
+        sys.warn_refused(format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout unless it is told to leave that disk out (--leave-out-disk {n}); a dump with --only-disk {system} doesn't list it"), Some("--leave-out-disk"));
     }
     // An update running: dump makes no mounts of its own (RAUC writes the
     // other slot's partitions raw); the plan refuses such a dump anyway.
     let (rauc, atomupd) = (active(sys, "rauc.service"), active(sys, "atomupd.service"));
     let skip = rauc;
     if skip {
-        sys.warn("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them; dump again once it has finished");
+        sys.warn_refused("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them, and load refuses this dump; dump again once it has finished", None);
     }
 
     // The ESP.

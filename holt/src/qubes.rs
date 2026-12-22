@@ -526,6 +526,8 @@ pub(crate) struct InactiveLv {
     pub(crate) kind: String,
     pub(crate) skip: bool,
     pub(crate) origin: Option<String>,
+    /// A thin LV with an external origin, which load refuses to make.
+    pub(crate) external: bool,
 }
 
 /// The visible LVs of storage.lvm without a device among `dm` (the dump's
@@ -605,6 +607,7 @@ pub(crate) fn inactive_lvs(
                     .saturating_mul(ext),
                 skip: has(l, "flags", "ACTIVATION_SKIP") || has(l, "status", "ACTIVATION_SKIP"),
                 origin: s(&seg, "origin"),
+                external: s(&seg, "external_origin").is_some(),
                 vg: vg.clone(),
                 lv,
                 kind,
@@ -684,12 +687,19 @@ pub(crate) fn warn_inactive(sys: &Sys, inactive: &[InactiveLv], activated: &Acti
             .iter()
             .map(|l| named(&format!("{vg}/{}", l.lv), l.bytes, &l.kind, l.skip))
             .collect();
-        sys.warn(format!(
+        let text = format!(
             "LVM: not active, so their content wasn't read and bko-holt load refuses this layout: {}; {}activate them (lvchange -ay, with -K for activation skip) and dump again, remove what isn't needed, or give load --accept-empty VG/LV for what may come back empty",
             names.join(", "),
             why.map(|w| format!("the dump left them alone, as {w}; "))
                 .unwrap_or_default()
-        ));
+        );
+        // (load's `unread`: another type is refused whatever it is given,
+        // and so is one with an external origin.)
+        let accept = ls
+            .iter()
+            .all(|l| matches!(l.kind.as_str(), "thin" | "striped") && !l.external)
+            .then_some("--accept-empty");
+        sys.warn_refused(text, accept);
     }
 }
 
@@ -1205,7 +1215,7 @@ pub(crate) fn activate_inactive<'a>(
         } else {
             "isn't active"
         };
-        sys.warn(format!("{full} {what} and couldn't be activated read-only for the dump ({failed}): its content wasn't read, and bko-holt load refuses this layout without --accept-empty {full}"));
+        sys.warn_refused(format!("{full} {what} and couldn't be activated read-only for the dump ({failed}): its content wasn't read, and bko-holt load refuses this layout without --accept-empty {full}"), Some("--accept-empty"));
         act.failed.push(full);
     }
     act
@@ -2096,6 +2106,7 @@ mod tests {
             kind: "striped".into(),
             skip: false,
             origin: None,
+            external: false,
         };
         let a = Activated {
             sys: &s,
@@ -2120,6 +2131,18 @@ mod tests {
             "{w:?}"
         );
         assert!(w[2].contains("vg/x (1 GiB); activate them"), "{w:?}");
+        // Load takes --accept-empty for these, not for a RAID one, one with
+        // an external origin, or a list with either.
+        let mut raid = l("vg", "r");
+        raid.kind = "raid1".into();
+        warn_inactive(&s, &[l("vg", "x"), raid], &a);
+        let mut ext = l("vg", "e");
+        (ext.kind, ext.external) = ("thin".into(), true);
+        warn_inactive(&s, &[ext], &a);
+        let r = s.restore_refused().unwrap();
+        let accept: Vec<Option<&str>> = r.iter().map(|x| x.get_str("accept")).collect();
+        let e = Some("--accept-empty");
+        assert_eq!(accept, [e, e, e, None, None]);
         let dms = crate::json::parse(
             r#"[{"size_bytes": 1073741824, "dm": {"vg": "vg", "lv": "a"}, "raw_volume": {"why": "it wasn't active, so no backup of files has its ext4", "activated": true}},
                 {"size_bytes": 1073741824, "dm": {"vg": "vg", "lv": "rev"}, "raw_volume": {"why": "a thin snapshot of vg/a", "activated": true}},
@@ -2128,7 +2151,7 @@ mod tests {
         .unwrap();
         warn_activated(&s, dms.as_array().unwrap(), &a);
         assert_eq!(
-            s.warnings()[3],
+            s.warnings()[5],
             "LVM: not active, so activated read-only for the dump and let go after it: vg/a (1 GiB): each is a raw volume, whose image the backup must hold at its path in storage.backup_sources, so it must be active when the backup is made too (lvchange -ay); a restore from a backup without it fails"
         );
     }

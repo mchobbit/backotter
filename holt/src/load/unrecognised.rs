@@ -395,8 +395,9 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     out
 }
 
-/// `dump`'s warnings for the report V.
-pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+/// `dump`'s warnings for the report V, all of what load refuses, each with
+/// the option that answers it (`Sys::warn_refused`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
     let root = if v.get("privileged").and_then(Value::as_bool) == Some(false) {
         " (this dump ran without root and had only udev's records: dump again as root first)"
     } else {
@@ -405,23 +406,22 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
     named(v)
         .iter()
         .map(|n| {
-            let flag = if n.root() {
-                String::new()
-            } else {
-                format!(" unless given --accept-empty {}", n.name)
-            };
+            let accept = (!n.root()).then_some("--accept-empty");
+            let flag = accept.map_or_else(String::new, |a| format!(" unless given {a} {}", n.name));
             if n.detached {
-                return format!(
+                let text = format!(
                     "{}: its GELI provider isn't attached, so what is on it isn't known, though {}: bko-holt load refuses this layout{flag}; attach it (geli attach), then dump and back up again{root}",
                     n.name,
                     n.how()
                 );
+                return (text, accept);
             }
-            format!(
+            let text = format!(
                 "{}: nothing bko-holt recognises is on it, though {}: bko-holt load can't make that filesystem again, and refuses this layout{flag}; move those files to a filesystem it can make, then dump and back up again{root}",
                 n.name,
                 n.how()
-            )
+            );
+            (text, accept)
         })
         .collect()
 }
@@ -832,7 +832,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["vda2"]
         );
-        assert_eq!(dump_warnings(&v), Vec::<String>::new());
+        assert_eq!(dump_warnings(&v), vec![]);
         let b = plan(&v, &[]);
         assert_eq!(b.problems, base);
         assert!(
@@ -851,14 +851,14 @@ mod tests {
         let w = dump_warnings(&v);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].starts_with("sd0d: nothing bko-holt recognises is on it, though fstab mounts /data (gefs) from it")
-                && w[0].contains("--accept-empty sd0d")
-                && !w[0].contains("without root"),
-            "{}",
-            w[0]
+            w[0].0.starts_with("sd0d: nothing bko-holt recognises is on it, though fstab mounts /data (gefs) from it")
+                && w[0].0.contains("--accept-empty sd0d")
+                && !w[0].0.contains("without root")
+                && w[0].1 == Some("--accept-empty"),
+            "{w:?}"
         );
         v.put("privileged", false);
-        assert!(dump_warnings(&v)[0].contains("without root"));
+        assert!(dump_warnings(&v)[0].0.contains("without root"));
     }
 
     /// Each reason a device may have no `content` and still be fine.
@@ -935,7 +935,7 @@ mod tests {
         let w = dump_warnings(&v);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].contains("geli attach") && !w[0].contains("move those files"),
+            w[0].0.contains("geli attach") && !w[0].0.contains("move those files"),
             "{w:?}"
         );
         let b = plan(&v, &[]);
@@ -1001,7 +1001,7 @@ mod tests {
                     .unwrap()
                     .used
             );
-            assert!(dump_warnings(&v)[0].starts_with("vdz: "));
+            assert!(dump_warnings(&v)[0].0.starts_with("vdz: "));
             let b = plan(&v, &[]);
             let p = refused(&b);
             assert_eq!(p.len(), 1, "{options} {mounted}: {:?}", b.problems);

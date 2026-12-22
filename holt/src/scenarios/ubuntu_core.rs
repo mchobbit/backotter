@@ -920,9 +920,6 @@ fn snapcore_fde_guest() {
     );
 }
 
-/// What the dump refuses (docs/design/ubuntu-core.md, "dump", v1): not run
-/// mode, a kernel being tried, changes in progress, another gadget, a
-/// locked ubuntu-data; and load's own refusal of a resized seed.
 /// snapd's state.json there but not JSON: the snaps are read from their
 /// files alone, and the dump says so.
 #[test]
@@ -941,6 +938,9 @@ fn snapcore_unreadable_state_is_warned_of() {
     assert_eq!(crate::snapcore::refusal(&v), None);
 }
 
+/// What the dump refuses (docs/design/ubuntu-core.md, "dump", v1): not run
+/// mode, a kernel being tried, changes in progress, another gadget, a
+/// locked ubuntu-data; and load's own refusal of a resized seed.
 #[test]
 fn snapcore_refusals() {
     let t = snapcore_tree(false);

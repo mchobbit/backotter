@@ -665,12 +665,17 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
 
   | It freezes | The kill, at the latest |
   |---|---|
-  | in the initrd, no copy or before it | 240 s of uptime if the initrd waits for it (casper's `--ping` before a copy); else 240 s after the switch, itself before 240 s of uptime: under 480 s of uptime. On a usual boot, the switch at some 10-15 s, about 255 s |
+  | in the initrd, no copy or before it | 240 s of uptime: the initrd waits for it, at the latest in init-bottom/plymouth's `update-root-fs` (no time limit), just before the switch (casper's `--ping` before a copy). Only a freeze after that call counts from the switch: about 255 s on a usual boot, under 480 s of uptime on any |
   | during the RAM copy, which runs on for over 240 s more | 240 s after the freeze (the loop's last line); the copy goes on without its bar |
   | during the RAM copy, which ends sooner | 240 s after the copy's end (the line after cp counts, and casper then waits): under 480 s after the freeze |
-  | after the copy, before the switch | 240 s after the copy's end if casper waits, else 240 s after the switch: under 480 s after the freeze |
+  | after the copy, before the switch | 240 s after the copy's end (`update-root-fs` waits, as above), or 240 s after the switch for a freeze after that call: under 480 s after the freeze |
   | after the switch | 240 s after the switch |
   | a second one, `plymouth-start.service`'s after a kill in the initrd | 240 s after the switch |
+
+  Not covered: after the switch nothing but the switch counts, so a healthy
+  splash still up 240 s after it (a boot not from RAM, on a stick so slow that
+  systemd needs that long) is cut off all the same, and the boot goes on in
+  text.
 
   Not covered, before this change or after: a plymouthd that freezes in the
   first moment, during init-premount/plymouth's own `show-splash`. The init

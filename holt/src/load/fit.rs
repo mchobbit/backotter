@@ -1546,6 +1546,13 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
                 "--fit-largest: a partition without a number, a start or a size".into(),
             ));
         };
+        // No dump has one; `P::end` and the largest's shares count on it.
+        if sectors == 0 {
+            return no(why(
+                "other",
+                format!("--fit-largest: the layout gives partition {number} a size of 0"),
+            ));
+        }
         parts.push(P {
             i,
             number: number as u32,
@@ -2272,7 +2279,7 @@ impl One<'_> {
         }
         match kind.as_str() {
             "ext2" | "ext3" | "ext4" | "f2fs" => {
-                let bs = u(c, "block_size").ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the {kind} on {dev}")))?;
+                let bs = u(c, "block_size").filter(|&b| b > 0).ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the {kind} on {dev}")))?;
                 let mut blocks = want / bs;
                 if kind != "f2fs" && u(c, "blocks") != Some(blocks) {
                     // As resize2fs would leave it: the same blocks and inodes
@@ -2311,7 +2318,7 @@ impl One<'_> {
                 self.put(c, at, "blocks", blocks);
             }
             "xfs" => {
-                let bs = u(c, "block_size").ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the XFS on {dev}")))?;
+                let bs = u(c, "block_size").filter(|&b| b > 0).ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the XFS on {dev}")))?;
                 let mut blocks = want / bs;
                 if let Some(ag) = u(c, "ag_blocks").filter(|&a| a > 0) {
                     // mkfs.xfs refuses an allocation group size bigger than
@@ -2387,7 +2394,10 @@ impl One<'_> {
         if want < size {
             let shrink = size - want;
             self.data_fits(dev, &kind, c, size, shrink)?;
-            if let (Some(bs), Some(free)) = (u(c, "block_size"), u(c, "free_blocks")) {
+            if let (Some(bs), Some(free)) = (
+                u(c, "block_size").filter(|&b| b > 0),
+                u(c, "free_blocks"),
+            ) {
                 self.put(
                     c,
                     at,
@@ -4533,6 +4543,47 @@ mod tests {
             .build();
         let e = refused(&v, (total - 464_835_584 / 512) * 512, 9).is("inodes");
         assert!(e.contains("inodes in use"), "{e}");
+    }
+
+    /// Numbers no dump holds, in a damaged or edited layout: a problem, not
+    /// a division by zero.
+    #[test]
+    fn sizes_of_0_are_refused() {
+        let blocks = 20 * G / 8;
+        let total = 2048 + 20 * G + 34;
+        let smaller = (total - 2 * G) * 512;
+        for (ty, size) in [("ext4", smaller), ("f2fs", smaller), ("xfs", smaller), ("ext4", (total + 2 * G) * 512)] {
+            let c = if ty == "xfs" {
+                xfs(blocks, blocks / 4)
+            } else {
+                ext4(blocks, Some(blocks / 2)).replace("ext4", ty)
+            };
+            let c = c.replace(r#""block_size": 4096"#, r#""block_size": 0"#);
+            let v = D::gpt(total)
+                .part(1, 2048, 20 * G, &c, "")
+                .mount("vda1", blocks * 4096, 6 * GIB)
+                .build();
+            let e = refused(&v, size, 50).is("other");
+            assert!(e.contains("doesn't give the block size of the") && e.contains("on vda1"), "{ty}: {e}");
+        }
+        // The largest, another one, and one that only its bytes give.
+        for (n, sectors) in [(1, 0), (2, 0), (2, 1)] {
+            let mut d = D::gpt(total)
+                .part(1, 2048, 1, &ext4_on(8, 0), "")
+                .part(2, 4096, 1, &ext4_on(8, 0), "");
+            if n == 2 {
+                d.parts[0] = d.parts[0].replace(r#""sectors": 1,"#, &format!(r#""sectors": {},"#, 10 * G));
+            } else {
+                d.parts[0] = d.parts[0].replace(r#""sectors": 1,"#, r#""sectors": 0,"#);
+            }
+            d.parts[1] = if sectors == 0 {
+                d.parts[1].replace(r#""sectors": 1,"#, r#""sectors": 0,"#)
+            } else {
+                d.parts[1].replace(r#""sectors": 1,"#, "").replace(r#""size_bytes": 512,"#, r#""size_bytes": 511,"#)
+            };
+            let e = refused(&d.build(), smaller, 50).is("other");
+            assert!(e.contains(&format!("gives partition {n} a size of 0")), "{e}");
+        }
     }
 
     #[test]

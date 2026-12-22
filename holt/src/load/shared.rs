@@ -290,8 +290,12 @@ fn bare_mount_points<'a>(
             let rest = if at == "/" {
                 p.trim_start_matches('/')
             } else {
-                p[at.len()..].trim_start_matches('/')
+                // Cut where `under_dir` compares: fstab may say `/home//`.
+                p[at.trim_end_matches('/').len()..].trim_start_matches('/')
             };
+            if rest.is_empty() {
+                continue; // `at` itself, with other slashes
+            }
             out.insert(join(alias, rest));
         }
     }
@@ -1273,6 +1277,26 @@ mod tests {
             }
             assert_eq!(back, path);
         }
+    }
+
+    /// A mount point fstab writes with more slashes than it needs.
+    #[test]
+    fn bare_mount_points_below_extra_slashes() {
+        let of = |at: &str, mps: &[&str]| -> Vec<String> {
+            let a = [("/.btrfs/@home".to_string(), at.to_string())];
+            let mps: Vec<String> = mps.iter().map(ToString::to_string).collect();
+            bare_mount_points(a.iter(), &mps).into_iter().collect()
+        };
+        for at in ["/home", "/home/", "/home//", "/home///"] {
+            assert_eq!(
+                of(at, &[at, "/home/x", "/home//y", "/home/\u{e9}t\u{e9}", "/homes"]),
+                ["/.btrfs/@home/x", "/.btrfs/@home/y", "/.btrfs/@home/\u{e9}t\u{e9}"],
+                "{at}"
+            );
+        }
+        // The same directory, written in two ways, isn't below itself.
+        assert!(of("/home//", &["/home/"]).is_empty());
+        assert_eq!(of("/", &["/", "/x"]), ["/.btrfs/@home/x"]);
     }
 
     /// E4: the mount points a snapper root shows bare in its slot (the

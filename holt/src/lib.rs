@@ -7,6 +7,10 @@
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
+// First: its macros stand in for std's in every module after it.
+#[macro_use]
+pub mod print;
+
 pub(crate) mod abroot;
 pub(crate) mod arch;
 pub(crate) mod blockdev;

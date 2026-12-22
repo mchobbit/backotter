@@ -4,6 +4,7 @@
 
 use bko_holt::load::jsonout;
 use bko_holt::sys::Sys;
+use bko_holt::{eprint, eprintln, print, println};
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -158,7 +159,44 @@ const DUMP_VALUE_FLAGS: &[&str] = &[
 ];
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // std::env::args() would panic on an argument that isn't UTF-8.
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = given
+        .iter()
+        .filter_map(|a| a.to_str().map(str::to_string))
+        .collect();
+    if let Some(i) = given.iter().position(|a| a.to_str().is_none()) {
+        return not_utf8(i + 1, &args);
+    }
+    let code = command(&args);
+    // What was printed may be the command's result: cut short, it doesn't
+    // end with 0 (nor does dump's or load's: they look themselves).
+    if args.first().is_some_and(|a| a == "load") {
+        return code;
+    }
+    if let Some(e) = print::lost() {
+        eprintln!("bko-holt: standard output: {e}");
+        if code == ExitCode::SUCCESS {
+            return ExitCode::from(1);
+        }
+    }
+    code
+}
+
+/// Argument N isn't UTF-8; READABLE are those that are.  It isn't quoted:
+/// it may hold a repository's password.
+fn not_utf8(n: usize, readable: &[String]) -> ExitCode {
+    let line = format!(
+        "bko-holt: argument {n} isn't UTF-8 text, which bko-holt can't take: give a file by a path in UTF-8, such as a symbolic link to it"
+    );
+    if readable.iter().any(|a| jsonout::is_json_flag(a)) {
+        jsonout::write_stdout(&jsonout::error_doc(2, jsonout::ErrorCode::BadArgs, &line));
+    }
+    eprintln!("{line}");
+    ExitCode::from(2)
+}
+
+fn command(args: &[String]) -> ExitCode {
     if let Some(h) = args
         .first()
         .filter(|a| WRITING_HELPERS.contains(&a.as_str()))
@@ -174,7 +212,9 @@ fn main() -> ExitCode {
             let code = bko_holt::load::main(&args[1..]);
             if matches!(
                 code,
-                bko_holt::load::EXIT_FAILED | bko_holt::load::EXIT_UNSUPPORTED
+                bko_holt::load::EXIT_FAILED
+                    | bko_holt::load::EXIT_UNSUPPORTED
+                    | bko_holt::load::EXIT_PANIC
             ) {
                 eprint!("{}", report_hint());
             }

@@ -353,7 +353,10 @@ pub fn bls_sorted(entries: &[Value]) -> Vec<&Value> {
         o.then_with(|| vercmp(&ib, &ia))
             .then_with(|| match (ca, cb) {
                 (Some((la, da)), Some((lb, db))) => lb.cmp(&la).then(da.cmp(&db)),
-                _ => std::cmp::Ordering::Equal,
+                // systemd-boot calls these equal, which orders nothing
+                // between two others that differ (sort_by may panic): one
+                // with a counter first, as a dump lists them.
+                _ => cb.is_some().cmp(&ca.is_some()),
             })
     });
     v
@@ -2609,6 +2612,27 @@ mod tests {
                 "a-3+0-3.conf"
             ]
         );
+    }
+
+    /// Entries of one ID, some without a tries counter, in any order a
+    /// layout lists them: always one order (sort_by may panic on one that
+    /// contradicts itself), the one a dump's own list, by name, gives.
+    #[test]
+    fn boot_entries_of_one_id_have_one_order() {
+        let e = |f: &str| crate::json::Obj::new().set("file", f).build();
+        let mut names: Vec<String> = (1..=30).rev().map(|n| format!("aeon+{n}.conf")).collect();
+        names.push("aeon.conf".into());
+        for step in 1..names.len() {
+            // 31 is a prime: each step gives another order.
+            let list: Vec<Value> = (0..names.len())
+                .map(|i| e(&names[i * step % names.len()]))
+                .collect();
+            let got: Vec<&str> = bls_sorted(&list)
+                .iter()
+                .filter_map(|x| x.get_str("file"))
+                .collect();
+            assert_eq!(got, names, "step {step}");
+        }
     }
 
     /// MicroOS with slot 1 and its nested /etc as the source had them

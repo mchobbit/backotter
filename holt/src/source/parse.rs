@@ -372,28 +372,32 @@ pub struct ScanPool {
     pub said: String,
 }
 
+/// The pools in TEXT, `zpool import`'s listing.  Only the first `id:` and
+/// `state:` after a `pool:` line are that pool's: zpool prints them there,
+/// and free text (a pool's comment) further down.  A name may end in a
+/// blank, which is kept.
 pub fn import_scan(text: &str) -> Vec<ScanPool> {
     let mut out: Vec<ScanPool> = Vec::new();
     for l in text.lines() {
-        let t = l.trim();
-        let Some((k, v)) = t.split_once(':') else {
+        let Some((k, v)) = l.trim_start().split_once(':') else {
             continue;
         };
+        let name = v.strip_prefix(' ').unwrap_or(v);
         let v = v.trim();
         match k {
             "pool" => out.push(ScanPool {
-                name: v.to_string(),
+                name: name.to_string(),
                 id: String::new(),
                 state: String::new(),
                 said: String::new(),
             }),
             "id" => {
-                if let Some(p) = out.last_mut() {
+                if let Some(p) = out.last_mut().filter(|p| p.id.is_empty()) {
                     p.id = v.to_string();
                 }
             }
             "state" => {
-                if let Some(p) = out.last_mut() {
+                if let Some(p) = out.last_mut().filter(|p| p.state.is_empty()) {
                     p.state = v.to_string();
                 }
             }

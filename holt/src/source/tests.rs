@@ -27,6 +27,8 @@ enum Effect {
     /// A path that is there now (a device node).
     Node(String),
     Gone(String),
+    /// A mount that is there now: its source and target.
+    Mount(String, String),
 }
 
 #[derive(Clone)]
@@ -47,6 +49,8 @@ struct Fake {
     exact: RefCell<BTreeMap<String, Out>>,
     words: RefCell<Vec<(Vec<String>, Out)>>,
     hooks: Vec<(Vec<String>, Vec<Effect>)>,
+    /// The same for a command that fails: what it leaves behind.
+    leaves: Vec<(Vec<String>, Vec<Effect>)>,
     files: RefCell<BTreeMap<String, String>>,
     dirs: RefCell<BTreeSet<String>>,
     nodes: RefCell<BTreeSet<String>>,
@@ -110,6 +114,11 @@ impl Fake {
     }
     fn on(mut self, w: &[&str], e: Vec<Effect>) -> Self {
         self.hooks
+            .push((w.iter().map(ToString::to_string).collect(), e));
+        self
+    }
+    fn leaves(mut self, w: &[&str], e: Vec<Effect>) -> Self {
+        self.leaves
             .push((w.iter().map(ToString::to_string).collect(), e));
         self
     }
@@ -381,20 +390,27 @@ impl Host for Fake {
                     .push("md127".into());
             }
         }
-        if out.ok() {
-            for (w, effects) in &self.hooks {
-                if w.iter().all(|x| k.contains(x.as_str())) {
-                    for e in effects {
-                        match e {
-                            Effect::Answer(k, o) => {
-                                self.exact.borrow_mut().insert(k.clone(), o.clone());
-                            }
-                            Effect::Node(p) => {
-                                self.nodes.borrow_mut().insert(p.clone());
-                            }
-                            Effect::Gone(p) => {
-                                self.nodes.borrow_mut().remove(p);
-                            }
+        let hooks = if out.ok() { &self.hooks } else { &self.leaves };
+        for (w, effects) in hooks {
+            if w.iter().all(|x| k.contains(x.as_str())) {
+                for e in effects {
+                    match e {
+                        Effect::Answer(k, o) => {
+                            self.exact.borrow_mut().insert(k.clone(), o.clone());
+                        }
+                        Effect::Node(p) => {
+                            self.nodes.borrow_mut().insert(p.clone());
+                        }
+                        Effect::Gone(p) => {
+                            self.nodes.borrow_mut().remove(p);
+                        }
+                        Effect::Mount(source, target) => {
+                            self.mounts.borrow_mut().push(MountRec {
+                                source: source.clone(),
+                                target: target.clone(),
+                                fstype: "ext4".into(),
+                                sub: String::new(),
+                            });
                         }
                     }
                 }
@@ -1526,7 +1542,9 @@ fn zfs_fake(health: &str) -> Fake {
         .text(&["zpool", "import", "-f", "-N", "-o", "readonly=on", "-R", ALT, "-d", "/dev/vda3", "777"], "")
         .text(&["zpool", "get", "-H", "-o", "value", "readonly", "rpool"], "on\n")
         .text(&["zpool", "list", "-H", "-o", "health", "rpool"], &format!("{health}\n"))
+        .text(&["zpool", "list", "-H", "-o", "name"], "")
         .text(&["zpool", "list", "-H", "-o", "name", "rpool"], "rpool\n")
+        .text(&["zpool", "list", "-H", "-o", "guid", "rpool"], "777\n")
         .text(&["zpool", "status", "-P", "rpool"], "config:\n\tNAME STATE\n\trpool DEGRADED\n\t  mirror-0 DEGRADED\n\t    /dev/vda3 ONLINE\n\t    9988 UNAVAIL\nerrors: none\n")
         .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "-\n")
         .text(
@@ -1963,6 +1981,363 @@ fn a_pool_that_wont_import_stops_the_run() {
     assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
     assert!(!f.called("zpool import -f"));
     all_closed(&f, &["/dev/vda"]);
+}
+
+/// `zpool import`'s listing of the pool NAME of `zfs_fake`, with the lines
+/// ID (its `id:` line, or none) and MORE.
+fn zfs_listing(name: &str, id: &str, more: &str) -> String {
+    format!("   pool: {name}\n{id}  state: ONLINE\n action: The pool can be imported.\n{more}")
+}
+
+/// A pool whose name ZFS wouldn't give, or whose ID isn't a number, is
+/// never handed to zpool (or, as part of a path, to mount).
+#[test]
+fn a_pool_with_an_unsafe_name_or_id_is_not_imported() {
+    for (name, id) in [
+        ("..", "     id: 777\n"),
+        ("-x", "     id: 777\n"),
+        ("a/b", "     id: 777\n"),
+        ("rpool", "     id: -x\n"),
+        ("rpool", "     id: 77a\n"),
+        ("rpool", ""),
+    ] {
+        let f = zfs_fake("ONLINE").text(
+            &["zpool", "import", "-d", "/dev/vda3"],
+            &zfs_listing(name, id, ""),
+        );
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, "name_unsafe"), "{name} {id}");
+        assert!(!f.called("zpool import -f") && !f.called("zpool export"), "{name} {id}");
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// The ID is the line zpool prints under the pool's name: lines like it
+/// further down (a comment's text) change nothing.
+#[test]
+fn a_pools_id_is_the_first_line_of_its_record() {
+    let f = zfs_fake("ONLINE").text(
+        &["zpool", "import", "-d", "/dev/vda3"],
+        &zfs_listing("rpool", "     id: 777\n", "comment: my pool\nid: 5\nstate: FAULTED\n"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called("-d /dev/vda3 777"));
+    let two = super::parse::import_scan(&format!(
+        "{}\n{}",
+        zfs_listing("a", "     id: 1\n", "id: 3\n"),
+        zfs_listing("my pool", "     id: 18446744073709551615\n", "")
+    ));
+    let ids: Vec<(&str, &str)> = two
+        .iter()
+        .map(|p| (p.name.as_str(), p.id.as_str()))
+        .collect();
+    assert_eq!(ids, [("a", "1"), ("my pool", "18446744073709551615")]);
+    // ZFS takes a name that ends in a blank: asked for without it, the pool
+    // would seem to be gone when it's to be exported.
+    let blank = super::parse::import_scan(&zfs_listing("z ", "     id: 1\n", ""));
+    assert_eq!((blank[0].name.as_str(), blank[0].state.as_str()), ("z ", "ONLINE"));
+}
+
+/// A root dataset whose mount point has a `..` part isn't mounted to look
+/// into: it would come up outside the altroot.
+#[test]
+fn a_root_dataset_that_mounts_outside_the_altroot_is_passed_over() {
+    let f = zfs_fake("ONLINE").text(
+        &["zfs", "get", "-H", "-o", "value", "mountpoint", "rpool/ROOT/void"],
+        &format!("{ALT}/../../x\n"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "no_root"));
+    assert!(!f.called("zfs mount rpool/ROOT/void"));
+    assert!(f.called("zpool export rpool"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// A pool of this system's own with the name of the disks' pool: the open
+/// stops before it imports anything, and that pool is never exported.
+#[test]
+fn a_pool_of_the_same_name_here_stops_the_run_and_stays() {
+    let f = zfs_fake("ONLINE").text(&["zpool", "list", "-H", "-o", "name"], "tank\nrpool\n");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "pool_import_failed"));
+    assert!(text.contains("a pool named rpool is imported on this system already"), "{text}");
+    assert!(!f.called("zpool import -f") && !f.called("zpool export"));
+    all_closed(&f, &["/dev/vda"]);
+    // Another one's name is no matter; no answer is a refusal.
+    let f = zfs_fake("ONLINE").text(&["zpool", "list", "-H", "-o", "name"], "tank\n");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let f = zfs_fake("ONLINE").exact(
+        "zpool list -H -o name",
+        Out::fail(1, "internal error: failed to initialize ZFS library"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
+    assert!(!f.called("zpool import -f"));
+}
+
+/// `zpool export` takes a name, so the undo asks for that pool's ID first:
+/// a failed import exports the pool it left, not another of its name.
+#[test]
+fn a_failed_import_never_exports_another_pool_of_the_name() {
+    for (guid, exported) in [("888\n", false), ("777\n", true)] {
+        let f = zfs_fake("ONLINE")
+            .exact(
+                &format!("zpool import -f -N -o readonly=on -R {ALT} -d /dev/vda3 777"),
+                Out::fail(1, "cannot import 'rpool': a pool with that name already exists"),
+            )
+            .text(&["zpool", "list", "-H", "-o", "guid", "rpool"], guid);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
+        assert_eq!(f.called("zpool export rpool"), exported, "{guid}");
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// What a failed step leaves and the undo can't close is still recorded:
+/// the disk stays read-only, and the next close tries again.
+#[test]
+fn a_failed_step_that_cant_be_undone_is_left_for_the_close() {
+    let import = format!("zpool import -f -N -o readonly=on -R {ALT} -d /dev/vda3 777");
+    let zfs = |busy: u32| {
+        let f = zfs_fake("ONLINE")
+            .exact(&import, Out::fail(1, "cannot import 'rpool': I/O error"))
+            .text(&["zpool", "list", "-H", "-o", "guid", "rpool"], "777\n");
+        f.busy_exports.borrow_mut().insert("rpool".into(), busy);
+        f
+    };
+    let map = format!("/dev/mapper/luks-{L1}");
+    let shut = format!("cryptsetup close luks-{L1}");
+    let luks = luks_lvm()
+        .words(
+            &["cryptsetup", "open"],
+            Out::fail(1, "Device or resource busy"),
+        )
+        .leaves(&["cryptsetup open"], vec![Effect::Node(map)])
+        .exact(&shut, Out::fail(5, "is still in use"));
+    let md = || {
+        md_fake(
+            &[("/dev/vda1", 40)],
+            2,
+            Out::fail(1, "mdadm: failed to RUN_ARRAY"),
+        )
+        .exact(
+            "mdadm --stop /dev/md127",
+            Out::fail(1, "Cannot get exclusive access"),
+        )
+    };
+    // The name another array's: ours goes by its members.
+    let md_named = md();
+    md_named.nodes.borrow_mut().insert("/dev/md/root".into());
+    let by_members = "mdadm --stop (the array on /dev/mapper/bko-src-md-vda1)";
+    let keys = [("rpool/ROOT", "/run/k")];
+    for (f, code, undo, kind) in [
+        (zfs(99), "pool_import_failed", "zpool export rpool", "pool"),
+        (luks, "no_key", shut.as_str(), "luks"),
+        (md(), "needs_force", "mdadm --stop /dev/md/root", "md"),
+        (md_named, "needs_force", by_members, "md"),
+    ] {
+        let (c, v) = open(&f, &opts(&["vda"], &keys));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, code));
+        let steps: Vec<&str> = v
+            .get_arr("close_problems")
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get_str("step"))
+            .collect();
+        assert!(steps.contains(&undo), "{steps:?}");
+        assert!(steps.contains(&"blockdev --setrw /dev/vda"), "{steps:?}");
+        assert!(!f.called("blockdev --setrw") && !f.called("--stop /dev/md/root"));
+        let state = f.files.borrow().get(STATE).cloned().unwrap();
+        assert!(state.contains(&format!(r#""kind": "{kind}""#)), "{state}");
+        // It lets go: the next close has it, and only then the disk.
+        f.busy_exports.borrow_mut().clear();
+        f.exact.borrow_mut().remove(&shut);
+        f.exact.borrow_mut().remove("mdadm --stop /dev/md127");
+        let (c, v) = super::close(&f, STATE);
+        assert_eq!(c, 0, "{}", v.pretty());
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // Busy only for the undo's own tries: the refused open's close has it.
+    let f = zfs(5);
+    let (c, v) = open(&f, &opts(&["vda"], &keys));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "pool_import_failed"));
+    assert_eq!(v.get_arr("close_problems").map(Vec::len), Some(0));
+    assert_eq!(
+        v.get_arr("closed").unwrap()[0].as_str(),
+        Some("zpool export rpool")
+    );
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// A mapping or an array that had the name before the open is the rescue
+/// system's own: neither undone nor left for a close.
+#[test]
+fn a_name_in_use_here_already_is_never_undone() {
+    let host = |f: Fake, node: &str| {
+        f.nodes.borrow_mut().insert(node.into());
+        f
+    };
+    let luks = luks_lvm();
+    let dm = md_fake(&[("/dev/vda1", 40)], 2, Out::text(""));
+    let md = md_fake(&[("/dev/vda1", 40)], 2, Out::fail(1, "is already in use"));
+    for (f, node, code, undo) in [
+        (
+            luks,
+            format!("/dev/mapper/luks-{L1}"),
+            "in_use",
+            "cryptsetup close",
+        ),
+        (
+            dm,
+            "/dev/mapper/bko-src-md-vda1".into(),
+            "md_snapshot_failed",
+            "dmsetup",
+        ),
+        (
+            md,
+            "/dev/md/root".into(),
+            "needs_force",
+            "mdadm --stop /dev/md/root",
+        ),
+    ] {
+        let f = host(f, &node);
+        let (c, v) = open(&f, &opts(&["vda"], &[("a", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, code));
+        assert!(!f.called(undo), "{undo}");
+        assert!(f.nodes.borrow().contains(&node), "{node}");
+        assert_eq!(v.get_arr("close_problems").map(Vec::len), Some(0));
+        // (An array of ours is still found, by its members.)
+        assert!(f.holders.borrow().values().all(Vec::is_empty));
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// A guard that can't be set, or a scan that can't be forgotten, leaves
+/// nothing: no state file that would stop the next open.
+#[test]
+fn a_guard_or_scan_that_fails_leaves_no_step() {
+    let forget = "btrfs device scan --forget";
+    for (f, cmds, code) in [
+        (
+            luks_lvm(),
+            ["blockdev --setro /dev/vda", "blockdev --setrw /dev/vda"],
+            "guard_failed",
+        ),
+        (btrfs_fake(0), [forget, forget], "command_failed"),
+    ] {
+        let f = cmds.iter().fold(f, |f, c| {
+            f.exact(c, Out::fail(1, "Inappropriate ioctl for device"))
+        });
+        let (c, v) = open(&f, &opts(&["vda"], &[("a", "/run/k")]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, code));
+        assert_eq!(v.get_arr("close_problems").map(Vec::len), Some(0));
+        assert!(!f.files.borrow().contains_key(STATE));
+    }
+}
+
+/// A filesystem that won't mount to be looked at doesn't stop the open;
+/// a mount it left all the same is closed with the rest.
+#[test]
+fn a_look_that_leaves_a_mount_is_closed_with_the_rest() {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+        .kid(n("/dev/vda2", "part", "ext4").uuid("D1"))]);
+    let probe = format!("{WORK}/probe");
+    let umount = format!("umount {probe}");
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content(
+            "/dev/vda1",
+            &[
+                (
+                    "etc/fstab",
+                    "UUID=R1 / ext4 defaults 0 1\nUUID=D1 /data ext4 defaults 0 2\n",
+                ),
+                ("etc/os-release", "ID=debian\n"),
+                ("data/.k", ""),
+            ],
+        )
+        .content("/dev/vda2", &[("x", "")])
+        .words(
+            &["mount", "/dev/vda2", &probe],
+            Out::fail(32, "mount: interrupted"),
+        )
+        .leaves(
+            &["mount ", "/dev/vda2", &probe],
+            vec![
+                Effect::Mount("/dev/vda2".into(), probe.clone()),
+                Effect::Answer(umount.clone(), Out::fail(32, "umount: target is busy")),
+            ],
+        );
+    for d in ["/dev/vda1", "/dev/vda2"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    let f = clean_ext(f, &["/dev/vda1", "/dev/vda2"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(
+        v.compact().contains("a failed step left something open"),
+        "{}",
+        v.pretty()
+    );
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    assert_eq!(v.get_arr("left").map(Vec::len), Some(2), "{}", v.pretty());
+    assert!(!f.called("blockdev --setrw"));
+    f.exact.borrow_mut().remove(&umount);
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}", v.pretty());
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// The close, too, exports only the pool the open imported: after a crash
+/// or an export by hand, one of its name may be this system's own.  A state
+/// file from before the ID was in it is closed by the name.
+#[test]
+fn the_close_exports_only_the_pool_it_opened() {
+    let own = &["zpool", "list", "-H", "-o", "guid", "rpool"];
+    let f = zfs_fake("ONLINE");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let state = f.files.borrow().get(STATE).cloned().unwrap();
+    assert_eq!(state.matches(r#""id": "777""#).count(), 1, "{state}");
+    // (No answer: the pool stays, and its step for the next close.)
+    let f = f.text(own, "-\n");
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    assert!(v.compact().contains("gives no ID for the pool rpool"), "{}", v.pretty());
+    assert!(!f.called("zpool export") && !f.called("blockdev --setrw"));
+    let f = f.text(own, "888\n");
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}", v.pretty());
+    assert!(!f.called("zpool export"));
+
+    let f = zfs_fake("ONLINE");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let old = crate::json::parse(&state).unwrap();
+    let step = super::state::Step::from_json(
+        old.get_arr("steps")
+            .unwrap()
+            .iter()
+            .find(|s| s.get_str("kind") == Some("pool"))
+            .unwrap(),
+    );
+    assert_eq!(
+        step,
+        Some(super::state::Step::Pool { pool: "rpool".into(), id: "777".into() })
+    );
+    let before = crate::json::parse(r#"{"kind": "pool", "pool": "rpool"}"#).unwrap();
+    let step = super::state::Step::from_json(&before).unwrap();
+    assert_eq!(step, super::state::Step::Pool { pool: "rpool".into(), id: String::new() });
+    super::close::undo(&f, &step).unwrap();
+    assert!(f.called("zpool export rpool"));
 }
 
 #[test]

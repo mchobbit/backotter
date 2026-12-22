@@ -393,17 +393,41 @@ impl<'a> Opener<'a> {
     }
 
     /// STEP recorded, then ARGV run; when it fails, whatever it left is
-    /// undone and the record dropped, and its output given back.
-    #[allow(clippy::needless_pass_by_value)]
+    /// undone (`undo_failed`), and its output given back.  A name that is
+    /// in use here already is the rescue system's own, never to be undone:
+    /// a mapping of that name isn't made, and an array's step goes by its
+    /// members only.
     fn act(&mut self, step: Step, argv: &[&str]) -> R<Result<Out, Out>> {
+        let step = match step {
+            Step::Dm { name } if close::name_there(self.h, &name) => {
+                return Ok(Err(Out::fail(1, &close::name_taken(&name))));
+            }
+            Step::Md { dev, members } if self.h.lexists(&dev) => Step::Md {
+                dev: String::new(),
+                members,
+            },
+            s => s,
+        };
         self.record(step.clone())?;
         let out = self.h.run(argv);
         if out.ok() {
             return Ok(Ok(out));
         }
-        let _ = close::undo(self.h, &step);
-        self.unrecord(&step);
+        self.undo_failed(&step);
         Ok(Err(out))
+    }
+
+    /// What STEP's failed command left, undone, and the record dropped.
+    /// When that can't be undone the record stays: the close tries it
+    /// again, and keeps the disks read-only until it's gone.
+    fn undo_failed(&mut self, step: &Step) {
+        match close::undo(self.h, step) {
+            // (A guard or a scan that failed left nothing to undo.)
+            Err(e) if !matches!(step, Step::SetRo { .. } | Step::BtrfsScan) => self.note(format!(
+                "a failed step left something open, to be closed with the rest: {e}"
+            )),
+            _ => self.unrecord(step),
+        }
     }
 
     fn cmd(&self, argv: &[&str]) -> Out {
@@ -1128,6 +1152,9 @@ impl<'a> Opener<'a> {
                 format!("{name:?} can't be a mapping's name"),
             );
         }
+        if close::name_there(self.h, name) {
+            return refuse_dev("in_use", dev, close::name_taken(name));
+        }
         let step = Step::Luks {
             name: name.to_string(),
         };
@@ -1152,8 +1179,7 @@ impl<'a> Opener<'a> {
             why = o.why();
         }
         let Some((i, kn)) = opened else {
-            let _ = close::undo(self.h, &step);
-            self.unrecord(&step);
+            self.undo_failed(&step);
             return refuse_dev(
                 "no_key",
                 dev,
@@ -2295,7 +2321,35 @@ impl<'a> Opener<'a> {
                 ),
             );
         }
+        // The pools imported here already: never this open's to export.
+        let here = self.must("pool_import_failed", &["zpool", "list", "-H", "-o", "name"])?;
         for (i, p) in pools.iter().enumerate() {
+            // Both go into zpool's argv, the name into a path under /run
+            // too: a pool's ID is a number, and it is what is imported.
+            if !crate::sys::safe_pool_name(&p.name) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {:?} isn't a name ZFS makes", p.name),
+                );
+            }
+            if !crate::sys::is_pool_id(&p.id) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {}'s ID {:?} isn't a number", p.name, p.id),
+                );
+            }
+            if here.lines().any(|n| n == p.name) {
+                return refuse_dev(
+                    "pool_import_failed",
+                    &p.name,
+                    format!(
+                        "a pool named {0} is imported on this system already, so the disks' {0} can't be: export that one first (`zpool export`), or start from a rescue system without it",
+                        p.name
+                    ),
+                );
+            }
             if pools[..i].iter().any(|q| q.name == p.name) {
                 return refuse_dev(
                     "pool_import_failed",
@@ -2324,10 +2378,11 @@ impl<'a> Opener<'a> {
                 alt.as_str(),
             ];
             argv.extend(&dargs);
-            argv.push(if p.id.is_empty() { &p.name } else { &p.id });
+            argv.push(&p.id);
             if let Err(o) = self.act(
                 Step::Pool {
                     pool: p.name.clone(),
+                    id: p.id.clone(),
                 },
                 &argv,
             )? {
@@ -2844,11 +2899,17 @@ impl<'a> Opener<'a> {
         let alt = self.o.altroot.clone();
         let (datasets, unread) = self.zfs_root_candidates();
         for ds in datasets {
-            let legacy = self
-                .cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds])
-                .stdout
-                .trim()
-                == "legacy";
+            let got = self.cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds]);
+            let mp = got.stdout.trim();
+            // zfs mount would leave the altroot (`safe_target` sees to the
+            // other datasets).
+            if mp.split('/').any(|c| c == "..") {
+                self.note(format!(
+                    "ZFS {ds}'s mount point {mp} has a .. part: not mounted to look"
+                ));
+                continue;
+            }
+            let legacy = mp == "legacy";
             let argv: Vec<String> = Self::zfs_mount_argv(&ds, legacy, &alt)
                 .iter()
                 .map(ToString::to_string)

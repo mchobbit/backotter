@@ -19,6 +19,17 @@ pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
 }
 
+/// Whether there is a device-mapper device NAME here.  Before the open
+/// makes it, that is another's (`name_taken`).
+pub fn name_there(h: &dyn Host, name: &str) -> bool {
+    h.lexists(&format!("/dev/mapper/{name}"))
+}
+
+/// Why nothing of the disks' is opened as NAME.
+pub fn name_taken(name: &str) -> String {
+    format!("/dev/mapper/{name} is in use on this system already: close that one first")
+}
+
 /// Undoes STEP if its thing is still there.
 ///
 /// # Errors
@@ -48,7 +59,7 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             Ok(())
         }
         Step::Luks { name } | Step::Dm { name } => {
-            if !h.lexists(&format!("/dev/mapper/{name}")) {
+            if !name_there(h, name) {
                 return Ok(());
             }
             if matches!(step, Step::Luks { .. }) {
@@ -75,7 +86,7 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
                 Err(format!("vgchange -an {vg}: {}", o.why()))
             }
         }
-        Step::Pool { pool } => {
+        Step::Pool { pool, id } => {
             // The datasets' unmounts leave the pool busy for a moment (their
             // holds go on ZFS's eviction taskq): stick-stacks 2026-12-10 saw
             // "pool is busy" whenever the export followed the last unmount at
@@ -85,7 +96,22 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             let argv = ["zpool", "export", pool.as_str()];
             let mut tries = 0;
             loop {
-                if !h.run(&["zpool", "list", "-H", "-o", "name", pool]).ok() {
+                let here = h.run(&["zpool", "list", "-H", "-o", "guid", pool]);
+                if !here.ok() {
+                    return Ok(());
+                }
+                // zpool exports by name only: another pool of that name (the
+                // rescue system's own) isn't the one opened here.
+                let guid = here.stdout.trim();
+                if !id.is_empty() && guid != id {
+                    if !crate::sys::is_pool_id(guid) {
+                        return Err(format!(
+                            "zpool list gives no ID for the pool {pool}: not exported, as it may be another one"
+                        ));
+                    }
+                    h.log(&format!(
+                        "the pool {pool} here has ID {guid}, not {id}: not the one opened, left alone"
+                    ));
                     return Ok(());
                 }
                 let o = h.run(&argv);

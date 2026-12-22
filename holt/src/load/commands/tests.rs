@@ -2137,6 +2137,169 @@ fn md_and_luks_names_are_device_names() {
     assert!(refused(&built_from(&j, &[]), "LUKS device dm-0"));
 }
 
+/// A pool or dataset has a name ZFS gives, a dataset's mount point and a
+/// ZFS backup source stay under the target, and a zvol's node under
+/// /dev/zvol: anything else is a problem, so nothing is wiped.  Blanks,
+/// quotes and other letters in a mount point are the source's and stay.
+#[test]
+fn zfs_names_and_mount_points_stay_in_their_place() {
+    let corpus = |name: &str| {
+        std::fs::read_to_string(format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let ours = |b: &Built| -> Vec<String> {
+        b.problems
+            .iter()
+            .filter(|p| {
+                p.contains("not a name ZFS")
+                    || p.contains("isn't a safe")
+                    || p.contains("not a device under /dev/zvol")
+            })
+            .cloned()
+            .collect()
+    };
+    let ubuntu = corpus("ubuntu26-zfs");
+    assert!(ours(&built_from(&ubuntu, &[])).is_empty());
+    // Pools and datasets.
+    for bad in ["-x", "1pool", "a@b", "a\\nb", "..", "\u{e9}"] {
+        let j = ubuntu.replace(r#""name": "rpool""#, &format!(r#""name": "{bad}""#));
+        let p = ours(&built_from(&j, &[]));
+        assert!(
+            p.iter().any(|p| p.starts_with("ZFS pool "))
+                && p.iter().any(|p| p.starts_with("ZFS dataset ")),
+            "{bad}: {p:?}"
+        );
+    }
+    let var = r#""name": "rpool/ROOT/ubuntu_atq8qv/var""#;
+    let ds = |to: &str| ubuntu.replacen(var, &format!(r#""name": "{to}""#), 1);
+    assert_eq!(ubuntu.matches(var).count(), 1);
+    for (to, n) in [
+        ("rpool/my data", 0),
+        ("rpool/-x", 0),
+        ("rpool/../x", 1),
+        ("rpool//x", 1),
+        ("rpool/a'b", 1),
+    ] {
+        let p = ours(&built_from(&ds(to), &[]));
+        assert_eq!(p.len(), n, "{to}: {p:?}");
+    }
+    let bootfs = r#""bootfs": "-""#;
+    assert!(ubuntu.contains(bootfs), "the corpus changed");
+    for (to, n) in [("rpool/ROOT/a b", 0), ("", 0), ("rpool/../x", 1)] {
+        let j = ubuntu.replacen(bootfs, &format!(r#""bootfs": "{to}""#), 1);
+        let p = ours(&built_from(&j, &[]));
+        assert_eq!(p.len(), n, "{to}: {p:?}");
+    }
+    // Mount points: the column, and the property the new dataset gets.
+    let word = |mp: &str| {
+        let mp = Value::Str(mp.into()).compact();
+        format!(r#""mountpoint": {{"value": {mp}, "source": "local"}}"#)
+    };
+    let set = |col: &str, props: &str| {
+        let mut v = crate::json::parse(&ubuntu).unwrap();
+        let Some(Value::Arr(a)) = v.at_mut(&["storage", "zfs", "tools", "datasets"]) else {
+            unreachable!()
+        };
+        let d = a
+            .iter_mut()
+            .find(|d| d.get_str("name") == Some("rpool/ROOT/ubuntu_atq8qv/var"))
+            .unwrap();
+        *d.at_mut(&["mountpoint"]).unwrap() = Value::Str(col.into());
+        *d.at_mut(&["properties"]).unwrap() = crate::json::parse(&format!("{{{props}}}")).unwrap();
+        ours(&built_from(&v.pretty(), &[]))
+    };
+    for good in [
+        "none",
+        "legacy",
+        "-",
+        "/srv/my data",
+        "/srv/it's",
+        "/srv/M\u{fc}sik",
+        "/srv/a..b/...",
+    ] {
+        assert_eq!(set(good, &word(good)), Vec::<String>::new(), "{good}");
+    }
+    let bad = "/srv/../../x";
+    for (col, props) in [
+        (bad, word("/srv")),
+        ("/srv", word(bad)),
+        (bad, word(bad)),
+        // Whichever way the property comes into `zfs create`'s words.
+        ("/srv", format!("{}, {}", word("/srv"), word(bad))),
+        ("/srv", format!(r#""mountpoint={bad}": {{"value": ""}}"#)),
+    ] {
+        let p = set(col, &props);
+        assert!(
+            p.len() == 1 && p[0].contains("ubuntu_atq8qv/var: its mount point"),
+            "{p:?}"
+        );
+    }
+    // A zvol's link, which would be the node mkfs and cryptsetup write to;
+    // udev has `+` for a blank there.
+    let zvol = corpus("bs1-ubuntu2610-zfsenc");
+    let link = r#""/dev/zvol/rpool/keystore""#;
+    assert!(zvol.contains(link));
+    assert!(ours(&built_from(&zvol, &[])).is_empty());
+    let p = ours(&built_from(
+        &zvol.replace(link, r#""/dev/zvol/rpool/../../sda""#),
+        &[],
+    ));
+    assert!(
+        p.len() == 1 && p[0].contains("not a device under /dev/zvol"),
+        "{p:?}"
+    );
+    let p = ours(&built_from(
+        &zvol.replace(link, r#""/dev/zvol/rpool/my+keystore""#),
+        &[],
+    ));
+    assert!(p.is_empty(), "{p:?}");
+    // Backup sources: a boot environment's (its dataset's name too) and a
+    // legacy dataset's.
+    let truenas = corpus("truenas25");
+    assert!(ours(&built_from(&truenas, &[])).is_empty());
+    let dev = r#""device": "boot-pool/ROOT/25.10.6/usr""#;
+    assert_eq!(truenas.matches(dev).count(), 1);
+    let p = ours(&built_from(&truenas.replace(dev, r#""device": "-x""#), &[]));
+    assert!(
+        p.len() == 1 && p[0].starts_with("ZFS dataset \"-x\": "),
+        "{p:?}"
+    );
+    for (from, to) in [
+        (
+            r#""path": "/run/bko-be/25.10.6/usr""#,
+            r#""path": "/run/bko-be/../../x""#,
+        ),
+        (r#""path": "/boot/grub""#, r#""path": "/../boot/grub""#),
+    ] {
+        assert_eq!(truenas.matches(from).count(), 1, "{from}");
+        let p = ours(&built_from(&truenas.replace(from, to), &[]));
+        assert!(
+            p.len() == 1 && p[0].starts_with("the backup source "),
+            "{from}: {p:?}"
+        );
+    }
+}
+
+/// A pool's ID in the layout goes into zpool's argv: one that isn't a
+/// number is none, so the pool gets a new one, said in a note.
+#[test]
+fn a_pool_id_that_is_no_number_is_none() {
+    let v = |t: &str| crate::json::parse(t).unwrap();
+    assert_eq!(
+        guid_text(Some(&v(r#""18446744073709551615""#))).as_deref(),
+        Some("18446744073709551615")
+    );
+    assert_eq!(guid_text(Some(&v("777"))).as_deref(), Some("777"));
+    for none in [
+        r#""""#, r#""-""#, r#""-x""#, r#""77a""#, r#"" 7""#, "null", "-7",
+    ] {
+        assert_eq!(guid_text(Some(&v(none))), None, "{none}");
+    }
+}
+
 /// An LV's node under /dev/mapper is its dm name only when that is one
 /// word LVM's split gives back as its own VG: never `../sda` or another
 /// VG's LV for mkfs and mount (ext-audit 002).

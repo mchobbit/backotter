@@ -16,7 +16,8 @@ pub enum Step {
     BtrfsScan,
     /// An md array assembled read-only; `mdadm --stop`.  MEMBERS (the
     /// devices given to `--assemble`) find it when DEV's link isn't there:
-    /// udev makes no `/dev/md/NAME` for an array left inactive.
+    /// udev makes no `/dev/md/NAME` for an array left inactive.  DEV is
+    /// empty where something had that name before (`Opener::act`).
     Md { dev: String, members: Vec<String> },
     /// A LUKS mapping opened read-only; `cryptsetup close`.
     Luks { name: String },
@@ -26,8 +27,9 @@ pub enum Step {
     /// A device-mapper device made by hand (a read-only thin pool or thin
     /// LV); `dmsetup remove`.
     Dm { name: String },
-    /// A pool imported read-only; `zpool export`.
-    Pool { pool: String },
+    /// A pool imported read-only; `zpool export`, only while the pool of
+    /// that name here has this ID (its GUID; empty in an older state file).
+    Pool { pool: String, id: String },
     /// A read-only mount; `umount`.
     Mount { target: String },
 }
@@ -47,7 +49,10 @@ impl Step {
                 .set("vg", vg.as_str())
                 .set("config", config.as_str()),
             Self::Dm { name } => Obj::new().set("kind", "dm").set("name", name.as_str()),
-            Self::Pool { pool } => Obj::new().set("kind", "pool").set("pool", pool.as_str()),
+            Self::Pool { pool, id } => Obj::new()
+                .set("kind", "pool")
+                .set("pool", pool.as_str())
+                .set("id", id.as_str()),
             Self::Mount { target } => Obj::new()
                 .set("kind", "mount")
                 .set("target", target.as_str()),
@@ -77,7 +82,10 @@ impl Step {
                 config: s("config")?,
             },
             "dm" => Self::Dm { name: s("name")? },
-            "pool" => Self::Pool { pool: s("pool")? },
+            "pool" => Self::Pool {
+                pool: s("pool")?,
+                id: s("id").unwrap_or_default(),
+            },
             "mount" => Self::Mount {
                 target: s("target")?,
             },
@@ -90,11 +98,14 @@ impl Step {
         match self {
             Self::SetRo { dev } => format!("blockdev --setrw {dev}"),
             Self::BtrfsScan => "btrfs device scan --forget".into(),
+            Self::Md { dev, members } if dev.is_empty() => {
+                format!("mdadm --stop (the array on {})", members.join(" "))
+            }
             Self::Md { dev, .. } => format!("mdadm --stop {dev}"),
             Self::Luks { name } => format!("cryptsetup close {name}"),
             Self::Vg { vg, .. } => format!("vgchange -an {vg}"),
             Self::Dm { name } => format!("dmsetup remove {name}"),
-            Self::Pool { pool } => format!("zpool export {pool}"),
+            Self::Pool { pool, .. } => format!("zpool export {pool}"),
             Self::Mount { target } => format!("umount {target}"),
         }
     }

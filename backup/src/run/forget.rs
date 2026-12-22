@@ -108,6 +108,10 @@ struct Civil {
     month: u32,
     yday: u32,
     iso_week: u32,
+    /// The year `iso_week` belongs to (2025-12-30 is in week 1 of 2026),
+    /// which rustic's `equal_week` leaves out; the slots here do as it
+    /// does.
+    iso_year: i64,
 }
 
 /// Days since 1970-01-01 to (year, month, day) (H. Hinnant's
@@ -150,18 +154,19 @@ fn civil(local_secs: i64) -> Civil {
     // ISO weekday, 1 Monday .. 7 Sunday (1970-01-01 a Thursday).
     let wd = u32::try_from((days + 3).rem_euclid(7) + 1).unwrap_or(1);
     let w = (i64::from(yday) - i64::from(wd) + 10).div_euclid(7);
-    let iso_week = if w < 1 {
-        iso_weeks(year - 1)
+    let (iso_year, iso_week) = if w < 1 {
+        (year - 1, iso_weeks(year - 1))
     } else if w > i64::from(iso_weeks(year)) {
-        1
+        (year + 1, 1)
     } else {
-        u32::try_from(w).unwrap_or(1)
+        (year, u32::try_from(w).unwrap_or(1))
     };
     Civil {
         year,
         month,
         yday,
         iso_week,
+        iso_year,
     }
 }
 
@@ -281,9 +286,15 @@ pub fn select(
                 counts[k] -= 1;
                 why.push(names[k]);
                 if is_partial(s) {
-                    let full = checked
-                        .iter()
-                        .position(|x| !is_partial(x) && same[k](&civil_of(x), &c));
+                    // The whole list is searched, not neighbours as for
+                    // the slots: a year's first days and its last can both
+                    // be in a week 1 (or 52), a year apart.
+                    let full = checked.iter().position(|x| {
+                        let x_c = civil_of(x);
+                        !is_partial(x)
+                            && same[k](&x_c, &c)
+                            && (names[k] != "weekly" || x_c.iso_year == c.iso_year)
+                    });
                     if let Some(j) = full.filter(|j| !beside.contains(&(*j, beside_names[k]))) {
                         beside.push((j, beside_names[k]));
                     }
@@ -1158,6 +1169,17 @@ mod tests {
         assert_eq!((c.yday, c.iso_week), (366, 53));
         assert_eq!(civil(at("2026-01-01T00:00:00Z")).iso_week, 1);
         assert_eq!(civil(at("2027-01-01T00:00:00Z")).iso_week, 53);
+        // The year the week belongs to.
+        for (t, y, w) in [
+            ("2021-01-03T12:00:00Z", 2020, 53),
+            ("2025-01-02T12:00:00Z", 2025, 1),
+            ("2025-12-28T12:00:00Z", 2025, 52),
+            ("2025-12-30T12:00:00Z", 2026, 1),
+            ("2023-01-01T12:00:00Z", 2022, 52),
+        ] {
+            let c = civil(at(t));
+            assert_eq!((c.iso_year, c.iso_week), (y, w), "{t}");
+        }
         let c = civil(at("1969-12-31T23:59:59Z"));
         assert_eq!((c.year, c.month, c.yday), (1969, 12, 365));
         assert_eq!(civil(at("2024-03-01T00:00:00Z")).yday, 61);
@@ -1303,6 +1325,37 @@ mod tests {
         assert_eq!(sel.kept.len(), 1);
         assert_eq!(sel.kept[0].1, ["newest"]);
         assert_eq!(sel.forget.len(), snaps.len() - 1);
+    }
+
+    /// Late December in week 1 of the next year has early January's year
+    /// and week number: the complete one kept beside a weekly slot's
+    /// partial one is of its own week, not a year away.
+    #[test]
+    fn a_partial_week_s_complete_one_is_of_that_week() {
+        let snaps = [
+            snap(6, "2025-12-30T02:00:00Z", "h", &[]),
+            snap(5, "2025-06-10T02:00:00Z", "h", &[]),
+            snap(4, "2025-01-03T02:00:00Z", "h", &["partial:2"]),
+            snap(3, "2025-01-02T02:00:00Z", "h", &[]),
+            snap(2, "2025-01-01T02:00:00Z", "h", &[]),
+            snap(1, "2024-12-20T02:00:00Z", "h", &[]),
+        ];
+        let k = Keep {
+            daily: 0,
+            weekly: 5,
+            monthly: 0,
+            prune_days: 7,
+        };
+        let sel = select(&snaps, "h", None, &k, at("2025-12-31T00:00:00Z"));
+        let kept = [
+            (id(6), vec!["weekly", "newest"]),
+            (id(5), vec!["weekly"]),
+            (id(4), vec!["weekly"]),
+            (id(3), vec!["complete weekly"]),
+            (id(1), vec!["weekly"]),
+        ];
+        assert_eq!(sel.kept, kept);
+        assert_eq!(sel.forget, [id(2)]);
     }
 
     /// Never forgotten: unchecked, bko-read-owed, the newest checked; a

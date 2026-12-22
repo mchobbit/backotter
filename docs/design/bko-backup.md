@@ -1038,7 +1038,10 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
     partial kept only the partial one).  Now, for each daily, weekly or
     monthly slot a `partial:N` snapshot has, the newest checked one
     without `partial:N` of the same day, week or month (compared as the
-    slots are) is kept too, said as `complete daily`, `complete weekly`,
+    slots are, a week by its ISO year too: 30 December 2025 is in week 1,
+    as 3 January 2025 is, and rustic's test of neighbours by calendar
+    year and week would take one for the other over the whole list) is
+    kept too, said as `complete daily`, `complete weekly`,
     `complete monthly`.  It takes no slot, so no other period loses its
     place; a period with partial ones only keeps its partial one, and a
     slot whose own snapshot is complete keeps nothing more.  So at most

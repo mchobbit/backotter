@@ -1952,6 +1952,46 @@ so it is looked for again).  Not
   testvm/test2/tests/test_stick_backup_store.py (the scan's UUID and
   read-only, a btrfs copy skipped, mountinfo's read-only);
   testvm/rescue/holt_schema.py checks `repository.drive`'s shape.
+- QEMU proof (2026-12-22, cinqcent; debian12, throwaway overlays; run
+  fix1c PASS; BB10's live phase with an 8 GiB ext4 target; static
+  bko-backup, bko-holt and bko-rescue of 6818fedb, rustic-bko .10).  The
+  test IMG `dev.20261217.2dd7d12` predates the fix, so each stick boot
+  bound this branch's bko-rescue, bko-holt and bko-store over the image's
+  in the live system (sha256 checked; the image itself unchanged).  Each
+  drive a qcow2 overlay over the run's target (`snapshot=off`, virtio
+  serial), so a guest write lands on the host; each drive's sha256 read
+  through the page cache and with `O_DIRECT` before bko-rescue starts
+  and again after it is hung up, its kept mount removed, `sync` and the
+  caches dropped; then the overlay's own bytes on the host.  Run 2's
+  system.json (snapshot and stick, byte for byte) names the repository
+  as `{"kind":"local","url":null,"drive":{uuid,label "bkotarget",serial
+  null,fstype "ext4",path}}` and the stick's bko-holt passes it on.
+  Found: the machine chosen, bko-rescue goes to the password with "on
+  8.59 GB disk, read without being changed", the repository under
+  `/run/bko-store/vda`; the password opens it; Which backup? lists both
+  backups with the newest chosen.  No drive: "The backup drive" (not
+  plugged in, Look again, Type a location, Shell, Back); Back is Which
+  machine is this? again.  Two drives, the same label and each with a
+  copy of the repository at the same path, other UUIDs: the UUID's chosen,
+  not a guess by the hints.  The target and a block copy (one UUID):
+  "The backup drive" lists both and asks for all but one to be unplugged.
+  The stick's copy rewritten on the host (mtools) to the format from
+  before, the private path, its `.sha256` matching: bko-holt's row is
+  `ok` with that `url`, and bko-rescue goes straight to the password and
+  then "no backups at that address", as before.  An ext4 target cut off
+  while mounted read-write after a write (`needs_recovery`): found and
+  listed as above (`ro,noload`), and the journal is still unreplayed
+  afterwards, the overlay file's sha256 and its own bytes the same
+  before and after the boot.  While the kept mount was there, the
+  superblock's first MiB read differently through the page cache (the
+  mounted file system's own copy in memory); `O_DIRECT` and, after the
+  unmount, the page cache read the bytes from before.  For every case the
+  drives' sums were the same before and after and the overlays held 0
+  bytes the guest wrote.  Nothing ran on once bko-rescue was hung up.  It
+  keeps the chosen drive's read-only mount (`bko-store release --keep`,
+  for a restore it started) and releases the rest.  Not run: Look again after
+  plugging the drive in (no hotplug here; app/tests/found.rs covers it),
+  a REST target (unchanged), a stick image with the fix built in.
 
 ## Stick update
 

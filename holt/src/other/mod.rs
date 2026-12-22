@@ -147,7 +147,9 @@ pub fn table_json(t: Option<&Table>, d: &RawDisk) -> Value {
     })
 }
 
-/// A disk report's `boot_code`: the MBR's boot code, named by `kind`.
+/// A disk report's `boot_code`: the MBR's boot code, named by `kind`; with
+/// `error` where there is no CODE at all, not even zeros: LBA 0 couldn't be
+/// read (`read_table`), for load to refuse (load/bootarea.rs).
 pub fn boot_code_obj(code: &[u8], kind: &str) -> Obj {
     Obj::new()
         .set("kind", kind)
@@ -159,6 +161,11 @@ pub fn boot_code_obj(code: &[u8], kind: &str) -> Obj {
             "code_b64",
             (!crate::bytes::is_zero(code))
                 .then(|| crate::bytes::base64(crate::bytes::sub(code, 0, 440))),
+        )
+        .set_some(
+            "error",
+            code.is_empty()
+                .then_some("reading stopped at byte 0 of 512"),
         )
 }
 
@@ -512,21 +519,81 @@ pub fn glabel(src: &dyn ByteSource) -> Option<String> {
     crate::bytes::label(crate::bytes::sub(&b, 20, 16))
 }
 
+/// A boot area, remembering where a read of it first fell short: `read_at`
+/// ends one at a bad sector as it does at the end, and what it then lacks
+/// must not be kept as zeros.
+struct Whole<'a> {
+    area: &'a dyn ByteSource,
+    short: std::cell::Cell<Option<u64>>,
+}
+
+impl<'a> Whole<'a> {
+    fn new(area: &'a dyn ByteSource) -> Self {
+        Self {
+            area,
+            short: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Why what was read of it can't be kept, once a read fell short.
+    fn error(&self) -> Option<String> {
+        self.short
+            .get()
+            .map(|at| format!("reading stopped at byte {at} of {}", self.size()))
+    }
+}
+
+impl ByteSource for Whole<'_> {
+    fn size(&self) -> u64 {
+        self.area.size()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        let b = self.area.read_at(offset, len);
+        let got = b.len() as u64;
+        if got < (len as u64).min(self.size().saturating_sub(offset)) && self.short.get().is_none()
+        {
+            self.short.set(Some(offset + got));
+        }
+        b
+    }
+}
+
 /// A boot area's bytes up to its last non-zero 512-byte sector, base64:
-/// what load writes back where they were.  At most 2 MiB.
-pub fn image_b64(src: &dyn ByteSource) -> String {
+/// what load writes back where they were.  At most 2 MiB.  Err: a read of
+/// it fell short, and where.
+pub fn image_b64(src: &dyn ByteSource) -> Result<String, String> {
+    let src = Whole::new(src);
     let b = src.read_at(0, src.size().min(2 << 20) as usize);
+    if let Some(e) = src.error() {
+        return Err(e);
+    }
     let end = b
         .chunks(512)
         .rposition(|c| !crate::bytes::is_zero(c))
         .map_or(0, |i| (i + 1) * 512);
-    crate::bytes::base64(&b[..end.min(b.len())])
+    Ok(crate::bytes::base64(&b[..end.min(b.len())]))
+}
+
+/// A boot partition's `boot_code`: its KIND and `image_b64`; where a read of
+/// it fell short, kind "unread", no image and why (`error`), for load to
+/// refuse (load/bootarea.rs).
+pub fn boot_partition_obj(kind: &str, image: Result<String, String>) -> Obj {
+    match image {
+        Ok(b) => Obj::new().set("kind", kind).set("image_b64", b),
+        Err(e) => Obj::new()
+            .set("kind", "unread")
+            .set("image_b64", Value::Null)
+            .set("error", e),
+    }
 }
 
 /// The most raw bytes of one unmounted ESP a dump keeps (`esp_image`):
 /// the bytes stored, its FAT's metadata and allocated clusters (or, not a
 /// FAT bko-holt reads, all of it), not the partition's size.
 pub const ESP_IMAGE_MAX: usize = 64 << 20;
+
+/// The biggest ESP `esp_image` reads (write-table's `ESP_ZERO_MAX`).
+pub const ESP_SIZE_MAX: u64 = 4 << 30;
 
 /// The version of `esp_image_format` this bko-holt writes and the only one
 /// write-table takes.  A dump without one (before 2026-12-18) has an image
@@ -557,18 +624,31 @@ pub fn esp_crc_update(crc: u32, off: u64, b: &[u8]) -> u32 {
 /// (an earlier install's files) come back as zeros (kind `fat`).  Anything
 /// else, or a FAT whose chains are damaged, is kept whole (kind `raw`,
 /// with why).  At most `ESP_IMAGE_MAX` bytes stored, else
-/// `esp_image_too_big` (its `esp_image_format` says of what).
+/// `esp_image_too_big` (its `esp_image_format` says of what; none for a
+/// partition over 4 GiB, which isn't read).  Where a read of what is to be
+/// kept falls short, no image either, but why (`esp_image_error`); load
+/// asks before it goes on without either (load/bootarea.rs).
 pub fn esp_image(disk: &dyn ByteSource, f: &Found, mounted_at: &[String], extra: &mut Obj) {
     let ty = f.field("type").unwrap_or("").to_ascii_lowercase();
-    if !mounted_at.is_empty() || !(ty == parttable::ESP || ty == "0xef") || f.size > (4 << 30) {
+    if !mounted_at.is_empty() || !(ty == parttable::ESP || ty == "0xef") {
         return;
     }
-    let src = OffsetSource {
+    if f.size > ESP_SIZE_MAX {
+        extra.put("esp_image_too_big", true);
+        return;
+    }
+    let part = OffsetSource {
         inner: disk,
         start: f.start,
         len: f.size,
     };
-    let (spans, fmt) = match crate::fatfs::used::used(&src) {
+    let src = Whole::new(&part);
+    let used = crate::fatfs::used::used(&src);
+    if let Some(e) = src.error() {
+        extra.put("esp_image_error", e);
+        return;
+    }
+    let (spans, fmt) = match used {
         Ok(u) => (
             u.spans,
             Obj::new()
@@ -599,14 +679,15 @@ pub fn esp_image(disk: &dyn ByteSource, f: &Found, mounted_at: &[String], extra:
     let mut total = 0usize;
     let mut crc = 0u32;
     let step = 1u64 << 20;
-    'spans: for (at, len) in spans {
+    for (at, len) in spans {
         let end = at.saturating_add(len).min(f.size);
         let mut off = at;
         while off < end {
             let n = step.min(end - off);
             let b = src.read_at(off, n as usize);
-            if b.is_empty() {
-                break 'spans;
+            if let Some(e) = src.error() {
+                extra.put("esp_image_error", e);
+                return;
             }
             let mut i = 0;
             while i < b.len() {
@@ -804,6 +885,9 @@ pub fn frame(
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }
+    for w in crate::load::bootarea::dump_warnings(&out) {
+        sys.warn(w);
+    }
     out.put("warnings", sys.warnings());
     out
 }
@@ -970,6 +1054,176 @@ mod tests {
         assert!(p.contains(&("sectorsize".into(), "512".into())));
         assert!(p.contains(&("mediasize in bytes (16G)".into(), "17179869184".into())));
         assert!(p.contains(&("Disk ident.".into(), "BHYVE-1234".into())));
+    }
+
+    /// A device whose sector BAD can't be read: a read that comes to it ends
+    /// there, as `FileSource`'s does.
+    struct Bad(crate::bytes::MemSource, u64);
+
+    impl ByteSource for Bad {
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            let at = self.1 * 512;
+            if (at..at + 512).contains(&offset) {
+                return Vec::new();
+            }
+            let n = if offset < at {
+                len.min((at - offset) as usize)
+            } else {
+                len
+            };
+            self.0.read_at(offset, n)
+        }
+    }
+
+    const NONE_BAD: u64 = u64::MAX / 1024;
+
+    /// A boot area read whole is kept to its last non-zero sector, one of
+    /// zeros as "", and one with a bad sector not at all: not even where
+    /// everything read before it, or past it, is zeros.
+    #[test]
+    fn a_boot_area_read_short_is_no_image() {
+        let mut code = vec![0u8; 64 * 512];
+        code[..512].fill(0xa5);
+        code[9 * 512] = 1;
+        let image = |b: &[u8], bad: u64| image_b64(&Bad(crate::bytes::MemSource(b.to_vec()), bad));
+        assert_eq!(
+            image(&code, NONE_BAD),
+            Ok(crate::bytes::base64(&code[..10 * 512]))
+        );
+        assert_eq!(image(&[0u8; 4096], NONE_BAD), Ok(String::new()));
+        assert_eq!(image(&[], NONE_BAD), Ok(String::new()));
+        for bad in [0, 5, 40] {
+            assert_eq!(
+                image(&code, bad),
+                Err(format!("reading stopped at byte {} of 32768", bad * 512))
+            );
+        }
+        assert!(image(&[0u8; 4096], 3).is_err());
+
+        let o = boot_partition_obj("gptboot", image(&code, NONE_BAD)).build();
+        assert_eq!(o.str_at(&["kind"]), Some("gptboot"));
+        assert!(o.str_at(&["image_b64"]).is_some() && o.get("error").is_none());
+        let o = boot_partition_obj("empty", image(&code, 0)).build();
+        assert_eq!(o.str_at(&["kind"]), Some("unread"));
+        assert_eq!(o.get("image_b64"), Some(&Value::Null));
+        assert_eq!(
+            o.str_at(&["error"]),
+            Some("reading stopped at byte 0 of 32768")
+        );
+    }
+
+    /// A GPT disk whose first sector can't be read is read by its backup
+    /// GPT: its MBR's boot code is unread, not none.  One of zeros, or with
+    /// no signature, has none, as it had.
+    #[test]
+    fn an_unread_first_sector_is_said() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let mut img = vec![0u8; 1 << 20];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "11111111-2222-3333-4444-555555555555",
+                parts: vec![(
+                    freebsd::FREEBSD_BOOT,
+                    "aaaaaaaa-0000-0000-0000-000000000001",
+                    40,
+                    1063,
+                    0,
+                    "gptboot0",
+                )],
+            },
+        );
+        let code = |img: &[u8], bad: u64| {
+            let src = Bad(crate::bytes::MemSource(img.to_vec()), bad);
+            let t = crate::parttable::read_table(&src, 512).unwrap();
+            assert_eq!(t.extents(), [(1, 40, 1024)]);
+            boot_code_json(&t).build()
+        };
+        let o = code(&img, 0);
+        assert_eq!(
+            o.str_at(&["error"]),
+            Some("reading stopped at byte 0 of 512")
+        );
+        assert_eq!(o.get("code_b64"), Some(&Value::Null));
+        assert_eq!(code(&img, NONE_BAD).get("error"), None);
+        img[..512].fill(0);
+        assert_eq!(code(&img, NONE_BAD).get("error"), None);
+    }
+
+    /// An unmounted ESP with a bad sector in what is kept of it (its FAT, a
+    /// file, the whole of one that is no FAT) gets no image but why; a bad
+    /// sector in a free cluster changes nothing.
+    #[test]
+    fn an_esp_read_short_is_no_image() {
+        use crate::fatfs::Kind;
+        use crate::fatfs::testimg::{Geometry, dir, fat, file};
+        let g = Geometry {
+            kind: Kind::Fat12,
+            total: 5088,
+            spc: 4,
+            reserved: 1,
+            fatsz: 4,
+            root_entries: 512,
+            first: 2,
+        };
+        let esp = fat(
+            g,
+            1,
+            "EFI",
+            &[dir("efi", vec![dir("boot", vec![file("bootx64.efi", "MZ")])])],
+        );
+        let start = 100 * 512;
+        let run = |esp: &[u8], bad: u64| {
+            let mut img = vec![0u8; start];
+            img.extend(esp);
+            let f = Found {
+                name: "vdb2".into(),
+                number: 2,
+                start: start as u64,
+                size: esp.len() as u64,
+                json: Obj::new().set("type", parttable::ESP),
+                contents: Vec::new(),
+            };
+            let mut o = Obj::new();
+            esp_image(&Bad(crate::bytes::MemSource(img), bad), &f, &[], &mut o);
+            o.build()
+        };
+        let whole = run(&esp, NONE_BAD);
+        assert!(whole.get("esp_image").is_some() && whole.get("esp_image_error").is_none());
+        let used: Vec<u64> = whole
+            .get("esp_image")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|c| c.get("offset").and_then(Value::as_u64).unwrap() / 512)
+            .collect();
+        for bad in [0, 1, *used.last().unwrap()] {
+            let v = run(&esp, 100 + bad);
+            assert!(
+                v.get("esp_image").is_none() && v.get("esp_image_format").is_none(),
+                "{bad}: {}",
+                v.pretty()
+            );
+            let e = v.str_at(&["esp_image_error"]).unwrap();
+            assert!(e.starts_with("reading stopped at byte "), "{e}");
+        }
+        // The last cluster (sectors 5081-5084) holds nothing; what is past
+        // it is in none, and kept.
+        assert_eq!(run(&esp, 100 + 5084), whole);
+        assert!(run(&esp, 100 + 5087).get("esp_image_error").is_some());
+        // No FAT: kept whole, so every sector counts.
+        let raw = vec![0xa5u8; 64 * 512];
+        assert!(run(&raw, NONE_BAD).get("esp_image").is_some());
+        let v = run(&raw, 100 + 63);
+        assert!(v.get("esp_image").is_none(), "{}", v.pretty());
+        assert_eq!(
+            v.str_at(&["esp_image_error"]),
+            Some("reading stopped at byte 32256 of 32768")
+        );
     }
 
     #[test]

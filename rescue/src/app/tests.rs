@@ -3336,6 +3336,85 @@ fn a_luks_volume_the_defaults_cannot_make_is_not_offered_them() {
     }
 }
 
+/// A boot area the backup has no copy of (`boot_area_missing`, the user's
+/// decision, 2026-12-22): the problem's fix asks about it alone, saying
+/// whether the system starts without it and what is left to do, the focus on
+/// No; a yes accepts it, and Review names it.
+#[test]
+fn a_boot_area_the_backup_lacks_is_left_out_only_on_a_yes() {
+    let again = "before the first start by UEFI, put its boot loader (EFI/BOOT/BOOTX64.EFI) there";
+    let esp = plan::Problem {
+        code: plan::BOOT_AREA_MISSING.into(),
+        text: "vdb2: this EFI system partition was mounted nowhere, so its files aren't in the backup, and the dump has no copy of it".into(),
+        dev: Some("vdb2".into()),
+        what: Some("esp".into()),
+        why: Some("unread".into()),
+        boots: Some("unsure".into()),
+        again: Some(again.into()),
+        ..plan::Problem::default()
+    };
+    let title = "Restore without it?";
+    for yes in [false, true] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+        t.app.review_problem(&mut ui, &esp);
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert!(help.contains("< Go on without it >") && help.contains("a second try may read it"), "{help}");
+        let q = ui.flat(title, 0);
+        assert!(q.contains("vdb2 is an EFI system partition") && q.contains("it couldn't be read when the backup was made"), "{q}");
+        assert!(q.contains("vdb2 comes back EMPTY.") && q.contains("The restored system MAY NOT START until its boot loader is put back."), "{q}");
+        assert!(q.contains(&format!("After the restore, {again}.")) && q.contains("Enter: No | Esc: no"), "{q}");
+        ui.golden(title, 0, "review-boot-area");
+        if yes {
+            assert_eq!(t.app.accept_empty, ["vdb2"]);
+            assert_eq!(t.app.accept_empty_boot, [("vdb2".to_string(), Some(again.to_string()))]);
+            // Done's lines; one with nothing left to do has none.
+            t.app.accept_empty_boot.push(("vdb1".to_string(), None));
+            assert_eq!(t.app.boot_areas_again(), [format!("  - vdb2: {again}.")]);
+            // Another snapshot or machine: asked again.
+            t.app.forget_disks();
+        }
+        assert!(t.app.accept_empty.is_empty() && t.app.accept_empty_boot.is_empty());
+    }
+    // The other areas' words.
+    for (what, boots, loader, says) in [
+        ("esp", "yes", true, "the restore makes x anew with this system's own boot loader."),
+        ("boot_code", "yes", false, "The old machine started without it."),
+        ("gap", "unsure", false, "The start of the old disk x has boot code"),
+        ("boot_areas", "no", false, "THE RESTORED DISK WILL NOT START."),
+    ] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+        let x = plan::Problem { dev: Some("x".into()), what: Some(what.into()), boots: Some(boots.into()), loader, again: None, ..esp.clone() };
+        t.app.review_problem(&mut ui, &x);
+        ui.done();
+        let q = ui.flat(title, 0);
+        assert!(q.contains(says) && !q.contains("After the restore,"), "{what}: {q}");
+    }
+    // Too big to keep: a second try would leave it out too.
+    let mut t = disks_t("app-lovelace-luks-unread", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+    t.app.review_problem(&mut ui, &plan::Problem { why: Some("too_big".into()), ..esp });
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("copy them off the old machine first") && !help.contains("a second try"), "{help}");
+    assert!(ui.flat(title, 0).contains("it was too big to keep"));
+    // What is left to do names the new disk's partition: another disk
+    // chosen for the old one, and it is asked again; the same one, not.
+    let c = |n: &str| plan::Disk { node: n.into(), ..plan::Disk::default() };
+    t.app.accept_empty.push("sda4".into());
+    t.app.map_to("vdb", &c("da0"), None);
+    assert_eq!(t.app.accept_empty, ["sda4"]);
+    t.app.accept_empty.push("vdb2".into());
+    t.app.accept_empty_boot.push(("vdb2".into(), Some("newfs_msdos /dev/da0p2".into())));
+    t.app.map_to("vdb", &c("da0"), None);
+    assert_eq!((t.app.accept_empty.len(), t.app.accept_empty_boot.len()), (2, 1));
+    t.app.map_to("vdb", &c("da1"), None);
+    assert_eq!(t.app.accept_empty, ["sda4"]);
+    assert!(t.app.accept_empty_boot.is_empty());
+}
+
 /// A disk left out takes what was accepted with it, which bko-holt would
 /// refuse as naming nothing; No keeps it.
 #[test]
@@ -3344,10 +3423,12 @@ fn leaving_a_disk_out_forgets_what_was_accepted() {
         let mut t = disks_t("app-lovelace-leave-out", false);
         t.app.accept_empty = vec!["sdb1".into(), "dm-3".into()];
         t.app.accept_empty_pools = vec!["dm-3".into()];
+        t.app.accept_empty_boot = vec![("sdb1".into(), None)];
         t.app.accept_luks_defaults = vec!["sdb2".into()];
         let mut ui = Shots::new(script(&[&[if yes { Reply::Yes } else { Reply::No }]]));
         assert_eq!(t.app.leave_out_question(&mut ui, "Review", None, &["sdb".to_string()]).ok(), Some(yes));
         ui.done();
+        assert_eq!(t.app.accept_empty_boot.is_empty(), yes);
         let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_luks_defaults].map(Vec::len);
         assert_eq!(left, if yes { [0, 0, 0] } else { [2, 1, 1] });
     }
@@ -3511,7 +3592,7 @@ fn review_at_its_fullest() {
 
 // ---- RT12 part 2: Restore, Done, Failure ----
 
-use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TRY as R_TRY};
+use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TO_DO, B_TRY as R_TRY, LogAt};
 
 /// app-rec-*: to Review, its serials typed: up to the Restore's first
 /// tick.
@@ -4027,6 +4108,56 @@ fn a_full_done_under_a_wrong_clock_still_says_to_remove_the_stick() {
     assert!(!flat.contains("2099-01-01"), "{flat}");
     assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{flat}");
     ui.golden(title, 0, "done-log-clock");
+}
+
+/// The boot areas restored without, on Done: what is left to do, in full
+/// where the box has room.  Where it has none (FreeBSD's commands for two
+/// ESPs, or for one with the log in RAM only), one line and a button that
+/// shows it; "Remove the stick" is never cut.
+#[test]
+fn a_full_done_puts_the_boot_areas_behind_a_button() {
+    let mut t = restore_t("app-rec-restore", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    let title = "lovelace is restored";
+    let again = |n: usize| {
+        format!("before the first start by UEFI, put its boot loader there from this rescue system: mount -t msdosfs /dev/da{n}p1 /mnt && mkdir -p /mnt/EFI/BOOT && cp /boot/loader.efi /mnt/EFI/BOOT/BOOTX64.EFI && umount /mnt (as root)")
+    };
+    let stick = t.app.restore.as_ref().unwrap().log.clone().unwrap();
+    let ram = LogAt::Ram { path: "/var/run/bko-rescue/restore-logs/20261123T142630Z.log.gz".into(), why: s::LOG_NO_FOLDER.into() };
+    let none = LogAt::None(s::LOG_NOT_READ.into());
+    let keys = std::mem::take(&mut t.app.keys);
+    for pass in [false, true] {
+        t.app.keys = if pass { keys.clone() } else { Vec::new() };
+        for (log, room) in [(&stick, 1), (&none, 1), (&ram, 0)] {
+            t.app.restore.as_mut().unwrap().log = Some(log.clone());
+            for esps in 0..5 {
+                t.app.accept_empty_boot = (0..esps).map(|n| (format!("da{n}p1"), Some(again(n)))).collect();
+                // Nothing left to do for it: neither counted nor named.
+                t.app.accept_empty_boot.insert(0, ("da9p1".into(), None));
+                let short = esps > room;
+                let what = format!("{log:?}, {esps} ESPs, passphrase {pass}");
+                let mut ui = Shots::new(script(&[if short { &[B(B_TO_DO), P] } else { &[] }, &[B(B_RESTART)]]));
+                t.app.done(&mut ui);
+                ui.done();
+                let flat = ui.flat(title, 0);
+                assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{what}: {flat}");
+                assert_eq!(flat.contains("< To do >"), short, "{what}: {flat}");
+                assert_eq!(flat.contains("cp /boot/loader.efi"), !short && esps > 0, "{what}: {flat}");
+                assert!(!flat.contains("da9p1"), "{what}: {flat}");
+                if short {
+                    let and = if esps > 1 { format!(" and {} more", esps - 1) } else { String::new() };
+                    assert!(flat.contains(&format!("Not in the backup, so still to do: da0p1{and} (see < To do >).")), "{what}: {flat}");
+                    let all = ui.flat("Still to do", 0);
+                    assert!(all.contains(&format!("- da0p1: {}.", again(0))), "{what}: {all}");
+                }
+                if pass && esps == 2 && matches!(log, LogAt::Ram { .. }) {
+                    ui.golden(title, 0, "done-boot-areas");
+                    ui.golden("Still to do", 0, "done-to-do");
+                }
+            }
+        }
+    }
 }
 
 #[test]

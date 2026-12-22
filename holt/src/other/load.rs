@@ -1122,7 +1122,8 @@ impl Builder<'_> {
                     ),
                 ])
                 .why(format!(
-                    "{src} -> {dev}: the source's table, GUIDs and boot code exactly{}",
+                    "{src} -> {dev}: the source's table, GUIDs and boot code exactly{}{}",
+                    crate::load::bootarea::but_unread_code(&self.layout.v, &[&src]),
                     imaged_esps(&self.layout, &d)
                 )),
             );
@@ -1373,9 +1374,12 @@ impl Builder<'_> {
     /// is each pool's zpool.cache where the source kept it, and load's log.
     pub(crate) fn other_boot(&mut self, fam: Family) -> Vec<Cmd> {
         let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(
-            "the boot code (MBR, freebsd-boot) was written with the partition table".to_string(),
-        )];
+        let pairs = &self.names.mapping.pairs;
+        let disks: Vec<&str> = pairs.iter().map(|(s, _)| s.as_str()).collect();
+        let mut out = vec![Cmd::note(format!(
+            "the boot code (MBR, freebsd-boot) was written with the partition table{}",
+            crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
+        ))];
         out.extend(self.geli_boot());
         // newfs -U makes /.snap (for UFS snapshots); a source without it
         // gets none.
@@ -1580,6 +1584,16 @@ impl Builder<'_> {
                     .iter()
                     .filter(|p| p.ptype.eq_ignore_ascii_case(crate::parttable::ESP))
                 {
+                    // One the dump has no copy of has no file system here,
+                    // if the dump knows none of it: nothing to mount.
+                    if p.content.is_null()
+                        && self.layout.device(&p.name).is_some_and(|v| {
+                            v.get("esp_image_error").is_some()
+                                || v.get("esp_image_too_big").is_some()
+                        })
+                    {
+                        continue;
+                    }
                     let node = part_node(fam, &d, &tgt, p.number);
                     let mnt = format!("{RUN_DIR}/esp");
                     out.push(

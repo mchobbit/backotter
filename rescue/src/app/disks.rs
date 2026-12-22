@@ -384,7 +384,13 @@ impl App {
 
     /// Put old disk SRC on candidate C, with the fit agreed (None: as it
     /// is).
-    fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+    pub(crate) fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+        // What is left to do for a boot area names the disk it was to be on:
+        // on another one, Review asks again.
+        if !self.map.iter().any(|(s, n, _)| s == src && *n == c.node) {
+            let boot = std::mem::take(&mut self.accept_empty_boot);
+            self.accept_empty.retain(|d| !boot.iter().any(|b| b.0 == *d));
+        }
         self.map.retain(|(s, n, _)| s != src && *n != c.node);
         self.map.push((src.to_string(), c.node.clone(), c.arg()));
         self.fit.retain(|(s, _, _)| s != src);

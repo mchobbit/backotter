@@ -70,6 +70,7 @@ pub(crate) const B_LEAVE: usize = 70;
 pub(crate) const B_COMMANDS: usize = 71;
 pub(crate) const B_ANYWAY: usize = 72;
 pub(crate) const B_FOLLOW: usize = 73;
+pub(crate) const B_TO_DO: usize = 74;
 
 /// The most of the events file read at each look (rescue-tui.md: the
 /// follower reads 4 MiB a tick).
@@ -1183,7 +1184,7 @@ impl App {
         }
     }
 
-    fn done(&mut self, ui: &mut dyn Ui) -> Go {
+    pub(crate) fn done(&mut self, ui: &mut dyn Ui) -> Go {
         let full = ui.full_screen();
         let host = self.restore_host();
         let r = self.restore.as_ref().expect("a restore ended");
@@ -1195,22 +1196,53 @@ impl App {
             head.push_str(s::DONE_PASSPHRASE);
             head.push_str("\n\n");
         }
+        let boot = self.boot_areas_again();
+        let mut to_do = String::new();
+        if !boot.is_empty() {
+            to_do.push_str(s::BOOT_AREAS_AGAIN);
+            for b in &boot {
+                to_do.push('\n');
+                to_do.push_str(b);
+            }
+            to_do.push_str("\n\n");
+        }
+        let mut last = String::new();
         let after = self.after_first();
         if !after.is_empty() {
-            head.push_str(s::AFTER_FIRST);
+            last.push_str(s::AFTER_FIRST);
             for a in &after {
-                head.push('\n');
-                head.push_str(a);
+                last.push('\n');
+                last.push_str(a);
             }
-            head.push_str("\n\n");
+            last.push_str("\n\n");
         }
         let tail = s::remove_stick(&host);
-        let text = fit_log(full, self.log_words(false), |log| format!("{head}{log}\n\n{tail}"));
+        let build = |to_do: &str| fit_log(full, self.log_words(false), |log| format!("{head}{to_do}{last}{log}\n\n{tail}"));
+        let mut text = build(&to_do);
+        // Too long for the box with any of the log's words: a line in their
+        // place, and a button that shows them.
+        let short = full && !boot.is_empty() && !fits_box(&text);
+        if short {
+            let first = self.accept_empty_boot.iter().find(|b| b.1.is_some()).map(|b| Clean::line(&b.0, cap::LINE));
+            text = build(&format!("{}\n\n", s::boot_areas_short(first.as_ref().map_or("", Clean::as_str), boot.len() - 1)));
+        }
         let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::done_title(&host), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
+        if short {
+            m.buttons.insert(1, Button::other(s::BTN_TO_DO, None, B_TO_DO));
+        }
         m.chrome.keys = Some(o(s::DONE_KEYS));
         loop {
             match ui.message(&m) {
+                Answer::Button(B_TO_DO) => {
+                    let lines = crate::text::wrap(&Clean::text(to_do.trim_end(), cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W));
+                    let mut v = TextView::new(Chrome::ours(s::SCR_DONE, s::TO_DO_TITLE), lines);
+                    v.buttons.push(Button::back());
+                    match ui.view(&v) {
+                        Answer::Ok(()) | Answer::Back => {}
+                        a => return Go::of(a),
+                    }
+                }
                 Answer::Button(B_RESTART) => {
                     if let Some(g) = self.restart(ui) {
                         return g;
@@ -1226,6 +1258,15 @@ impl App {
                 a => return Go::of(a),
             }
         }
+    }
+
+    /// The boot areas restored without (`accept_empty_boot`): what
+    /// bko-holt says is left to do.
+    pub(crate) fn boot_areas_again(&self) -> Vec<String> {
+        self.accept_empty_boot
+            .iter()
+            .filter_map(|(d, a)| Some(s::boot_area_again(Clean::line(d, cap::LINE).as_str(), Clean::line(a.as_deref()?, cap::PROBLEM).as_str())))
+            .collect()
     }
 
     /// "After the first start": the tokens to enrol again, the
@@ -1908,15 +1949,19 @@ fn screen_text(r: &Restore, assemble: &[String], full: bool, host: &str, dry: bo
 /// before open question 26), and the first on a line Ui, which cuts
 /// nothing.
 fn fit_log(full: bool, words: Vec<String>, build: impl Fn(&str) -> String) -> String {
-    let fits = |t: &str| crate::text::wrap(&Clean::text(t, cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY);
     let mut last = String::new();
     for w in &words {
         last = build(w);
-        if !full || fits(&last) {
+        if !full || fits_box(&last) {
             break;
         }
     }
     last
+}
+
+/// Whether an end screen's TEXT fits its box.
+fn fits_box(text: &str) -> bool {
+    crate::text::wrap(&Clean::text(text, cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY)
 }
 
 /// A failed stage's error as Failure shows it: `grub-install failed (exit

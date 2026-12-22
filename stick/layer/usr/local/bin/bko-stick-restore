@@ -58,7 +58,11 @@
 #                         or md array there (zfs_stale_pool); the first and
 #                         the last also where the disk can't be read, or it
 #                         can't be told whether it is still there.  Its
-#                         files are not in the backup and are lost.  The
+#                         files are not in the backup and are lost.  Or a
+#                         boot area the backup has no copy of
+#                         (boot_area_missing): DEV is a partition, or the
+#                         whole old disk for boot code in none; only its boot
+#                         files or boot code aren't restored.  The
 #                         confirm screen says so in plain words, and asks y
 #                         before ERASE (Enter: no).
 #                         One for each
@@ -161,6 +165,7 @@ SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=() 
 declare -A OPT_MAP=()
 
 usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
+LAYOUT_NAME='^/?[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*(/[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*)*$'
 while [[ $# -gt 0 ]]; do
     case $1 in
         --any-disk) ANY=yes; shift ;;
@@ -175,14 +180,15 @@ while [[ $# -gt 0 ]]; do
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --accept-empty)
-            # As bko-holt load takes it: a layout name, or VG/LV.
-            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            # As bko-holt load takes it: a layout name (sda3, or
+            # disk/by-id/ata-X1 of a dump --disk), or VG/LV.
+            [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
             [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
             shift 2
             ;;
         --accept-luks-defaults)
             # A layout name, or VG/LV, as --accept-empty's.
-            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
             [[ " ${LUKSDEF[*]-} " == *" $2 "* ]] || LUKSDEF+=("$2")
             shift 2
             ;;
@@ -591,7 +597,8 @@ for p in d.get("problems") or []:
 # fs_unrecognised's dev, type, mount, target and by; zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
 # on LUKS or md; unread and undated of the first and the last, where it isn't
-# known whether what DEV held is still there; lv_unread's lv), asked
+# known whether what DEV held is still there; boot_area_missing's dev, what,
+# why, boots, loader and again; lv_unread's lv), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
@@ -616,7 +623,7 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if not isinstance(p, dict):
         continue
     code = p.get("code")
-    dev = p.get("lv") if code == "lv_unread" else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool") else None
+    dev = p.get("lv") if code == "lv_unread" else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "boot_area_missing") else None
     if dev not in want or dev in said:
         continue
     ty, mount = c(p.get("type"), 32), c(p.get("mount"))
@@ -644,6 +651,18 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
         if box:
             on = " (in %s%s)%s" % (box, " on /dev/" + c(p.get("container_at"), 32) if c(p.get("container_at"), 32) else "", on)
         said[dev] = "%s%s holds an old ZFS pool%s%s.  It is not %s that the backup has%s: it wasn'"'"'t imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost." % (dev, on, " named " + pool if pool else "", " (GUID %s)" % guid if guid else "", "the " + pool if pool else "the pool", " (GUID %s)" % live if live else "")
+    elif code == "boot_area_missing":
+        # "DEV: its boot ...": accept_empty_confirm tells these by it.
+        why = "it was too big to keep" if p.get("why") == "too_big" else "it couldn'"'"'t be read when the backup was made"
+        again = c(p.get("again"), 600)
+        if p.get("what") == "esp":
+            its = "its boot files (an EFI system partition mounted nowhere) aren'"'"'t in the backup: %s.  " % why
+            its += "The restore makes it anew with this system'"'"'s own boot loader: any other files it had are lost." if p.get("loader") is True else "It comes back EMPTY."
+        else:
+            its = "its boot code isn'"'"'t in the backup: %s.  The restore writes none there." % why
+        if p.get("loader") is not True:
+            its += {"yes": "  The old machine started without it.", "no": "  Nothing else starts this system: THE RESTORED DISK WILL NOT START."}.get(p.get("boots"), "  The restored system MAY NOT START until its boot loader is put back.")
+        said[dev] = "%s: %s%s" % (dev, its, "  After the restore, %s." % again if again else "")
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
@@ -653,15 +672,20 @@ for dev in want:
 }
 
 # accept_empty_confirm: with --accept-empty, after the confirm screen and
-# before ERASE: y restores with them empty; anything else (Enter) stops,
-# nothing changed.
+# before ERASE: y restores with them empty, or a boot area without its boot
+# files or code; anything else (Enter) stops, nothing changed.
 accept_empty_confirm() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
-    local a
-    read -r -p "Restore with ${ACCEPT[*]} EMPTY, the files on them lost?  y: yes   Enter: no " a || die "no answer"
+    local a i empty= boot= q=
+    for i in "${!ACCEPT[@]}"; do
+        if [[ ${ACC_WORDS[i]-} == "${ACCEPT[i]}: its boot "* ]]; then boot+=" ${ACCEPT[i]}"; else empty+=" ${ACCEPT[i]}"; fi
+    done
+    [[ -z $empty ]] || q=" with$empty EMPTY, the files on them lost"
+    [[ -z $boot ]] || q+="${empty:+, and} without the boot files or boot code of$boot"
+    read -r -p "Restore$q?  y: yes   Enter: no " a || die "no answer"
     say "answer: $a"
     case $a in
-        y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} come back empty" ;;
+        y | Y | yes | YES) say "--accept-empty: restoring$q" ;;
         *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
     esac
 }
@@ -2102,9 +2126,14 @@ STEP="waiting for confirmation"
         echo
         echo "Left out: the backup's disk $d.  It holds none of the backup: no disk here is erased or written for it, and the restored system comes back without its files."
     done
-    for x in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do
+    for i in ${ACC_WORDS[@]+"${!ACC_WORDS[@]}"}; do
+        x=${ACC_WORDS[i]}
         echo
-        echo "Comes back EMPTY (--accept-empty): $x"
+        if [[ $x == "${ACCEPT[i]-}: its boot "* ]]; then
+            echo "Not restored (--accept-empty): $x"
+        else
+            echo "Comes back EMPTY (--accept-empty): $x"
+        fi
     done
     for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
         echo

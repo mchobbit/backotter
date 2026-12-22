@@ -938,6 +938,28 @@ fn snapcore_unreadable_state_is_warned_of() {
     assert_eq!(crate::snapcore::refusal(&v), None);
 }
 
+/// A bad sector in BIOS Boot (here past the end of the disk's image cut
+/// short): no boot areas, why, and a warning.
+#[test]
+fn snapcore_boot_areas_read_short_are_said() {
+    let t = snapcore_tree(false);
+    let img = std::fs::read(t.p("/dev/vda")).unwrap();
+    t.file("/dev/vda", &img[..2050 * 512]);
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    let sc = v.at(&["boot", "snapcore"]).unwrap();
+    assert_eq!(sc.get("boot_areas"), Some(&Value::Null));
+    assert_eq!(
+        s(sc, &["boot_areas_error"]),
+        "reading stopped at byte 1024 of 1048576"
+    );
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("Ubuntu Core: the dump has no copy of vda's boot areas"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
+}
+
 /// What the dump refuses (docs/design/ubuntu-core.md, "dump", v1): not run
 /// mode, a kernel being tried, changes in progress, another gadget, a
 /// locked ubuntu-data; and load's own refusal of a resized seed.

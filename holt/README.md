@@ -317,7 +317,11 @@ own names for them (kern.disks, hw.disknames, diskinfo, /dev/disk) and its
 own tools for what only they know (dumpfs -m's newfs command, disklabel's and
 disklabel64's text, GEOM labels, HAMMER2's PFSs, wedge names), and keeps the
 boot areas that no file holds byte for byte (the MBR's code, FreeBSD's
-freebsd-boot, a BIOS boot partition, an ESP nothing mounts).  `load` writes
+freebsd-boot, a BIOS boot partition, an ESP nothing mounts).  One it can't
+read whole (a bad sector), or an ESP too big to keep, is left out with a
+warning, and `load` refuses unless `--accept-empty` names it (an ESP too big
+only on FreeBSD, Haiku, Redox and Sculpt OS, whose restore puts no loader on
+it; elsewhere `plan` has a note).  `load` writes
 the partition table itself (`bko-holt write-table`: GUIDs, names and
 attributes exactly, and those boot areas), then gives each system's tools
 what they printed (disklabel -R, disklabel64 -R -B, newfs, newfs_hammer2,

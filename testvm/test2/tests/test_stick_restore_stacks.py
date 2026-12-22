@@ -1467,6 +1467,29 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             f"It isn't known whether the old ZFS pool rpool of vdc1 is still on /dev/vdd: {why}.  It was not imported when the backup was made, so the backup has nothing of it, and this may be the only copy.  The restore erases that disk: what was on it is lost.",
         ], r.stdout + r.stderr)
 
+    def test_a_boot_area_in_plain_words(self):
+        """boot_area_missing (2026-12-22): its dev, what, why, boots,
+        loader and again; the question says boot files or code, not files
+        lost, and names what comes back empty apart."""
+        esp = {"code": "boot_area_missing", "dev": "vdb2", "what": "esp", "why": "unread", "boots": "unsure", "loader": False,
+               "again": "before the first start by UEFI, put its boot loader (EFI/BOOT/BOOTX64.EFI) there", "text": "vdb2: ..."}
+        self.plan(esp, dict(esp, dev="dk0", why="too_big", boots="yes", loader=True, again=None),
+                  dict(esp, dev="vda", what="boot_areas", boots="no", again=None),
+                  dict(esp, dev="vtbd0p1", what="boot_code", boots="yes", again=None), self.ONLY_COPY)
+        r = self.run_bash(["vdb2", "dk0", "vda", "vtbd0p1"], "y\n", then="accept_empty_words; accept_empty_confirm")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.words(r), [
+            "vdb2: its boot files (an EFI system partition mounted nowhere) aren't in the backup: it couldn't be read when the backup was made.  It comes back EMPTY.  The restored system MAY NOT START until its boot loader is put back.  After the restore, before the first start by UEFI, put its boot loader (EFI/BOOT/BOOTX64.EFI) there.",
+            "dk0: its boot files (an EFI system partition mounted nowhere) aren't in the backup: it was too big to keep.  The restore makes it anew with this system's own boot loader: any other files it had are lost.",
+            "vda: its boot code isn't in the backup: it couldn't be read when the backup was made.  The restore writes none there.  Nothing else starts this system: THE RESTORED DISK WILL NOT START.",
+            "vtbd0p1: its boot code isn't in the backup: it couldn't be read when the backup was made.  The restore writes none there.  The old machine started without it.",
+        ], r.stdout + r.stderr)
+        self.assertIn("--accept-empty: restoring without the boot files or boot code of vdb2 dk0 vda vtbd0p1\n", (self.t / "work" / "run.log").read_text())
+        r = self.run_bash(["sdb2", "vda"], "y\n", then="accept_empty_words; accept_empty_confirm")
+        self.assertIn("--accept-empty: restoring with sdb2 EMPTY, the files on them lost, and without the boot files or boot code of vda\n", (self.t / "work" / "run.log").read_text())
+        r = self.run_bash(["vda"], "\n", then="accept_empty_words; accept_empty_confirm")
+        self.assertEqual(r.returncode, 1)
+
     def test_no_refusal_or_root_gives_plainer_words(self):
         self.plan(self.ROOT)
         r = self.run_bash(["sda3", "sdz9"])
@@ -1493,11 +1516,16 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
 
     def test_option_takes_only_layout_names(self):
-        for bad in ("-x", "x; rm -rf /", "/dev/sdb2", "a/b/c", ""):
+        for bad in ("-x", "x; rm -rf /", "/dev/sdb2", "a//c", "a/-b", "a/", "/", ""):
             r = subprocess.run([BASH, str(SCRIPT), "--accept-empty", bad], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 1, bad)
             self.assertIn("usage: bko-stick-restore", r.stderr, bad)
             self.assertIn("[--accept-empty DEV]...", r.stderr)
+        # A disk that dump --disk was given by a link, or an image.
+        for good in ("sdb2", "vg0/data", "disk/by-id/ata-X_1-part1", "disk/by-path/pci-0000:00:04.0-ata-1.0p2", "/srv/redox.img2"):
+            for opt in ("--accept-empty", "--accept-luks-defaults"):
+                r = subprocess.run([BASH, str(SCRIPT), opt, good, "--help"], capture_output=True, text=True, timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, ""), good)
         r = subprocess.run([BASH, str(SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
         self.assertIn("--accept-empty DEV", r.stdout)
 
@@ -1530,7 +1558,7 @@ echo GOES-ON
             self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
 
     def test_option_takes_only_layout_names(self):
-        for bad in ("-x", "x; rm -rf /", "/dev/sda3", "a/b/c", ""):
+        for bad in ("-x", "x; rm -rf /", "/dev/sda3", "a//c", ""):
             r = subprocess.run([BASH, str(SCRIPT), "--accept-luks-defaults", bad], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 1, bad)
             self.assertIn("[--accept-luks-defaults DEV]...", r.stderr)
@@ -1574,6 +1602,7 @@ class Script(unittest.TestCase):
         self.assertLess(t.index('    STEP=done RESULT=DRY REASON=\n    exit 0\nfi'), ask)
         self.assertLess(ask, erase)
         self.assertIn('echo "Comes back EMPTY (--accept-empty): $x"', t)
+        self.assertIn('if [[ $x == "${ACCEPT[i]-}: its boot "* ]]; then\n            echo "Not restored (--accept-empty): $x"', t)
         # --accept-luks-defaults: on LOAD before the first plan it runs, and
         # y asked before ERASE too.
         self.assertLess(t.index('for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done'), words)

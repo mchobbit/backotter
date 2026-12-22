@@ -569,7 +569,6 @@ mod tests {
     /// of files, or over 4 GiB) is said, by the dump or by load's plan,
     /// which otherwise formats it empty and reports success.
     #[test]
-    #[ignore = "other-6: an Haiku ESP too big to image is formatted empty unsaid"]
     fn an_esp_too_big_to_image_is_said() {
         use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
         use crate::parttable::build::mbr_entry;

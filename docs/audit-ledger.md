@@ -4,7 +4,7 @@ The 2026-12-14 restore-fidelity audit left audit tests that fail because the fin
 
 Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 64 ignored tests. By status: held 3, needs-BSD 15, needs-owner 3, open 43. Seven rows are fixed on main and no longer ignored (other-1, r2numbers-1, r2numbers-4, cmds-4, fit-1, cmds-5, cmds-8).
+Totals: 62 ignored tests. By status: held 3, needs-BSD 14, needs-owner 3, open 42. Nine rows are fixed and no longer ignored (other-1, r2numbers-1, r2numbers-4, cmds-4, fit-1, cmds-5, cmds-8, niche-4, other-6).
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
@@ -74,8 +74,8 @@ Totals: 64 ignored tests. By status: held 3, needs-BSD 15, needs-owner 3, open 4
 | lead-3 | `load::commands::tests::md_create_leaves_no_member_out_unsaid` | minor | B15 | open | approval; md VM |
 | mut-3 | `load::commands::tests::a_gap_in_btrfs_devids_is_made_or_said` | minor | B13 | open | approval; VM with a two-device btrfs |
 | mut-4 | `load::fit::tests::a_shrinking_group_leaves_thin_volumes_alone` | minor | B23 | open | approval; LVM thin VM |
-| niche-4 | `scenarios::tinyhat::audit_niche4_gap_read_short_is_not_kept_as_whole` | minor | B26 | open | a dump warning; nothing needed |
-| other-6 | `other::haiku::tests::an_esp_too_big_to_image_is_said` | minor | A18 | needs-BSD | a Haiku host or guest |
+| niche-4 | `scenarios::tinyhat::audit_niche4_gap_read_short_is_not_kept_as_whole` | minor | B26 | fixed on fix/top20-07-boot-area-images | passes there; no longer ignored |
+| other-6 | `other::haiku::tests::an_esp_too_big_to_image_is_said` | minor | A18 | fixed on fix/top20-07-boot-area-images | passes there; no longer ignored |
 | r2names-4 | `load::rewrite::tests::audit_r2names4_text_after_the_closing_quote_keeps_the_quote` | minor | B21 | open | approval; GRUB rewrite comparison |
 | r2rerun-3 | `load::exec::tests::audit_r2rerun3_start_again_after_a_failure_inside_a_btrfs_top` | minor | B7 | open | approval; VM run of Start again on tumbleweed |
 | r2rerun-4 | `load::commands::tests::audit_r2rerun4_a_failed_zfs_format_stage_can_be_run_again` | minor | B7 | open | approval; VM run of Start again on ZFS |

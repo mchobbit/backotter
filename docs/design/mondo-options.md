@@ -191,8 +191,9 @@ the BackOtter stick, points it at them, and gets the machine back.  They need
 no Mondo install and no Mondo boot disk.
 
 What follows about Mondo's formats was read from its source (3.2.2 and a
-snapshot of the 3.3 branch).  No real Mondo backup has been read yet, so
-step 1 of "Order of work" checks it against some.
+snapshot of the 3.3 branch) and checked against one real backup, a Debian 12
+guest's ("The trial by hand", below).  What that backup didn't exercise is
+still from the source alone.
 
 ### How it fits bko-holt
 
@@ -229,7 +230,7 @@ has:
 
 In `all.tar.gz`, under `tmp/`:
 
-- `mountlist.txt`: device, mount point, format, size in MB, label or UUID.
+- `mountlist.txt`: device, mount point, format, size in KiB, label or UUID.
 - `mondorestore.cfg`: compression, afio or star, BIOS or UEFI, boot loader
   name and device, number of file sets, whether the backup is differential.
 - `i-want-my-lvm`: LVM as the commands that would make it.
@@ -240,7 +241,12 @@ In `all.tar.gz`, under `tmp/`:
 md RAID is recorded only as an old-style `etc/raidtab`, which Mondo makes from
 `/proc/mdstat` when the machine has none.
 
-`BOOTLOADER.MBR` (446 bytes) is at the archive's top on a BIOS machine.
+`BOOTLOADER.MBR` (446 bytes) is at the archive's top on a BIOS machine.  Its
+bytes 440-443 are the MBR disk signature.
+
+`archives/N.mondoarchive.log` is Mondo's log up to that point.  In the trial
+it held `fdisk -l` (each partition's start, size, type and boot flag, and the
+disk's size and signature) and `df -i` (each filesystem's inode count).
 
 `bko-store scan` would recognise a set by `archives/THIS-CD-NUMBER` with
 `images/all.tar.gz`.  Before anything is erased, bko-rescue checks that the
@@ -249,7 +255,10 @@ media run from 1 to the last without a gap and share one `SERIAL-STRING`.
 ### The layout: the hard part
 
 bko-holt's dump describes disks from their own tables and superblocks.
-Mondo's records leave most of that out, so `bko-mondo layout` infers it:
+Mondo's records leave most of that out.  Its log fills in much of the rest
+when it is there and parses; it is text meant for people, so its values are
+checked against `mountlist.txt` and `BOOTLOADER.MBR`, and shown as coming from
+the log.  Without it, `bko-mondo layout` infers:
 
 | Missing from Mondo's records | What to do |
 |---|---|
@@ -281,20 +290,30 @@ FILE`), even with `-F` and `--yes-erase`.
 
 - **star sets** are POSIX tar with star's own headers for xattrs and ACLs.
 - **afio sets** are a cpio variant, with each file compressed on its own.
+  afio 2.5.2 and later rewrites every symlink whose target is absolute or has
+  `..` (`/nonexistent` becomes `Xnonexistent`) unless it gets
+  `-8 allowinsecuresymlinks`, and then exits 1.  With the switch the links
+  are right, so containment inside the target tree is up to `bko-mondo`.
   afio is in Debian (main), so the image could carry it and star.  Whether
   `bko-mondo` runs them or has its own readers is open question 17.
 - **Big files** start with slice 0, a C struct written straight from memory:
   name (512 bytes), MD5 (64), a `struct stat`, an NTFS flag.  Its size
   depends on the machine that made the backup: 736 bytes on x86-64, 680 on
-  32-bit x86 with large-file support and 720 on arm64 (compiled there; the
-  x86 figures are worked out by hand).  The reader goes by the size and
+  32-bit x86 with large-file support and 720 on arm64 (x86-64 seen in the
+  trial, arm64 compiled, 32-bit x86 worked out by hand).  The reader goes by the size and
   refuses one it doesn't know.  The data slices follow, each compressed or
   not, up to an empty one.  The MD5 is checked.
 - **Partition images** (`-x`) are big files whose name starts with `/dev/`,
   NTFS ones made by ntfsclone.  Mondo writes them back to that same device
   name.  `bko-mondo` never does, because names change between machines: the
   first version lists them and leaves them out (open question 8).
-- **xattr and ACL lists** are applied after the files.
+- **xattr and ACL lists** are applied after the files.  The ACL lists carry
+  owner and group by name, and `setfacl --restore` sets both, so run from the
+  rescue system it gives files the rescue system's IDs.  Names must be looked
+  up in the restored system's own `/etc/passwd` and `/etc/group`.  The xattr
+  lists alone bring the ACLs back (`system.posix_acl_*`), with numeric IDs.
+- **Directory times** go on last: writing a big file, or a later file set,
+  changes them.
 
 A backup may be damaged or hostile, so `unpack` never writes outside the
 target tree: no absolute path, no `..`, no following a symlink out of it.
@@ -313,11 +332,16 @@ apply:
   system that enforces SELinux needs a relabel at first boot.
 - In the 3.3 snapshot, `-z` on the command line doesn't record ACLs: the code
   that should turn the ACL list on sets the xattr variable instead
-  (`libmondo-cli.c:524`).  3.2.2 is right.  The xattr list may still hold
-  them as `system.posix_acl_*`; to be checked on a real backup.
-- afio's times are whole seconds.
-- Hard links: Mondo's source does nothing about them, so two names in
-  different file sets may come back as two files.  To be checked.
+  (`libmondo-cli.c:524`).  3.2.2 is right.  The xattr list should still hold
+  them as `system.posix_acl_*`, as 3.2.2's did in the trial; a 3.3 backup
+  hasn't been read.
+- afio's times are whole seconds (big files keep nanoseconds).
+- Hard links whose names fall in different file sets come back as separate
+  files: 9 of 11 linked names in the trial, `perl` and `bzip2` among them.
+  `bko-mondo` could not tell them from ordinary copies with certainty.
+- Holes in sparse files, and inode flags such as immutable.
+- A file whose name has a newline: Mondo's file list is one name per line, so
+  the file is never backed up.
 - Mondo's layout code handles neither LUKS nor ZFS.  The first version refuses
   such a backup with a message (open question 14).
 - Files that changed while Mondo ran are as Mondo caught them.
@@ -325,6 +349,53 @@ apply:
 The judge has to know this too.  Such a restore is compared with what the
 backup holds, not with the source machine, and is never counted as a
 BackOtter round trip (open question 13).
+
+### The trial by hand
+
+2026-12-22, on a throwaway copy of the farm's debian12 guest (BIOS, MBR, ext4
+`/` and `/boot`, swap) with some awkward files added.  Mondo 3.2.2 and Mindi
+3.0.2, built from source, made one 882 MB ISO with `-O -i -N -z -G -3`.  The
+layout was written by hand from the ISO alone.  bko-holt 0.2.6 took it as it
+was, partitioned a blank disk of the same size, and after the unpacking its
+boot and close stages passed.
+
+**The restored system booted**, with systemd `running`, no failed units and a
+clean `dpkg --verify`.
+
+Compared with the source by fsmeta.py (42,390 paths there):
+
+- Xattrs, ACLs and capabilities: no differences.
+- Contents: 7 files, all expected (two initramfs images the boot stage
+  rebuilt, logs, the DHCP lease, the random seed).
+- Missing: 16 paths, one of them the file with a newline in its name.  The
+  others are mount points, things in `/tmp` and Mondo's own working files.
+- Wrong owner or group: 6 paths outside `/dev`, from `setfacl --restore` run
+  in the rescuer, `dbus-daemon-launch-helper` among them.  The system booted
+  all the same, so a boot test alone wouldn't have shown it.  Running
+  `setfacl` in a chroot of the restored system put all six right.
+- Lost: what "What can't come back" lists, and symlinks' own times.
+- Directory times: not put back by the trial's script.
+- `/dev`'s contents were in the backup too, and were unpacked.
+
+The first unpacking had every such symlink wrong (afio's rewriting, above) and
+was done again on a new filesystem.  Mondo 3.2.2's own `mondorestore` doesn't
+pass that afio switch either, and the 3.3 snapshot's does; so 3.2.2 with a
+current afio should have the same fault (read from the source, not run).
+
+Workarounds the trial needed, none of which changes the format:
+
+- mondoarchive wants a `cdrecord` even for ISO files (Debian: wodim).
+- Debian 12's `cp` (coreutils 9.1) fails on `cp --parents` with an absolute
+  path outside `/`, which stops mondoarchive 3.2.2: a wrapper that runs it
+  from `/`.
+- Mindi's `mr-parted2fdisk` needs Mondo's Perl modules, not in the source
+  used: replaced by a call to `fdisk`, so the `fdisk -l` in the log should be
+  checked against a backup made with the real one.
+- Mindi's own BusyBox isn't in that source: Debian's `busybox-static`.  The
+  ISO's own boot wasn't tried.
+
+Not covered: UEFI, GPT, LVM, btrfs, md, star, other compressors, several
+media, backups from other distributions or older versions, SELinux.
 
 ### First version
 
@@ -368,9 +439,8 @@ once its discs are copied to ISO files.
 
 Restoring Mondo backups is separate and needs none of the steps above:
 
-1. A trial by hand, before any code: back up a plain ext4 guest with real
-   Mondo, write its layout by hand, then `--through mount`, unpack with
-   afio, `--only boot`.  If the guest doesn't boot, stop and rethink.
+1. Done, 2026-12-22: a trial by hand, before any code.  It booted ("The
+   trial by hand", above).
 2. `bko-mondo unpack`, with its fixtures.
 3. `bko-mondo layout`: plain partitions, then LVM.
 4. `bko-store scan` and bko-rescue's screens.
@@ -430,4 +500,6 @@ Restoring Mondo backups is separate and needs none of the steps above:
     Mondo itself restores with, so they are the quickest start; our own
     readers can hold every path inside the target tree and report each file
     that fails.  Recommendation: the programs for the trial by hand, our own
-    readers in `bko-mondo`, checked against the programs' output.
+    readers in `bko-mondo`, checked against the programs' output.  The trial
+    bears this out: afio's symlink rewriting and setfacl's name lookup both
+    damage a restore unless they are worked around.

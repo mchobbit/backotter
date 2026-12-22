@@ -37,6 +37,10 @@ Checks:
             of the workflow's hosts arg.
   batch     no host has /bkoscratch/test2/batch-running.json (a live t2
             batch of some controller holds whole pools; FAIL: ask the user).
+  scratch   each host's free space on /bkoscratch is at least t2's own preflight
+            floor (t2lib/run.py's PREFLIGHT, read from there): t2 refuses a
+            whole run when one of its hosts is under it.  Free some, or leave
+            the host out of --hosts and of the workflow's hosts arg.
   bins      on each host: ~/backotter-work/{bko-bin,holt-bin} non-empty,
             cmp-bin (WARN), and with --round R ~/backotter-work/roundR/bin.
   sync      each host's ~/backotter-work/testvm/.backotter-commit against this
@@ -245,10 +249,35 @@ PROBE = r'''
 cd "$HOME" 2>/dev/null || exit 9
 echo "stamp=$(cat backotter-work/testvm/.backotter-commit 2>/dev/null || echo none)"
 if [ -f /bkoscratch/test2/batch-running.json ]; then echo "batch=$(head -c 200 /bkoscratch/test2/batch-running.json | tr -d '\n')"; else echo "batch=none"; fi
+echo "scratch=$(df -B1 --output=avail /bkoscratch 2>/dev/null | tail -n 1 | tr -d ' ')"
 for d in bko-bin holt-bin cmp-bin %s; do
   if [ -d "backotter-work/$d" ] && [ -n "$(ls -A "backotter-work/$d" 2>/dev/null)" ]; then echo "bin:$d=ok"; else echo "bin:$d=missing"; fi
 done
 '''
+
+
+def t2_scratch_floor():
+    """The GB (1e9) free on /bkoscratch under which t2 refuses a run: its own number."""
+    d = os.path.join(REPO, "testvm", "test2")
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    from t2lib import run
+    return run.PREFLIGHT["scratch_free_gb"]
+
+
+def check_scratch(h, avail, floor, why):
+    """AVAIL: the host's df in bytes, as t2's facts_host.py counts it (statvfs f_bavail, GB of 1e9)."""
+    if floor is None:
+        report("FAIL", "scratch:" + h, "t2's floor could not be read from testvm/test2/t2lib/run.py: %s" % why)
+    elif not avail.isdigit():
+        report("WARN", "scratch:" + h, "no free space read for /bkoscratch")
+    else:
+        gb = round(int(avail) / 1e9, 1)
+        low = gb < floor
+        report("FAIL" if low else "PASS", "scratch:" + h,
+               "/bkoscratch has %.0f GB free (%s %.0f, t2's preflight floor)%s" % (gb, "<" if low else ">=", floor,
+               ": t2 would refuse every run that names this host; free some, or leave the host out (--hosts, "
+               "the workflow's hosts arg)" if low else ""))
 
 
 def check_hosts(a):
@@ -261,6 +290,10 @@ def check_hosts(a):
     names = [h for h in a.hosts.split(",") if h]
     extra = ("round%s/bin" % a.round) if a.round else ""
     probe = PROBE % extra
+    try:
+        floor, why = t2_scratch_floor(), ""
+    except Exception as e:   # said once per host, below
+        floor, why = None, "%s: %s" % (type(e).__name__, e)
     out = {}
 
     def one(h):
@@ -297,6 +330,7 @@ def check_hosts(a):
         report("PASS" if b == "none" else "FAIL", "batch:" + h,
                "no t2 batch beacon" if b == "none" else
                "a t2 batch beacon (some controller's batch is live, or one left it behind; ask the user): " + b[:160])
+        check_scratch(h, kv.get("scratch", ""), floor, why)
         for d in ("bko-bin", "holt-bin", "cmp-bin") + ((extra,) if extra else ()):
             got = kv.get("bin:" + d, "missing")
             st = "PASS" if got == "ok" else ("WARN" if d == "cmp-bin" else "FAIL")

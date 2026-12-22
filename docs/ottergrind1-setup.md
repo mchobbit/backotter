@@ -245,7 +245,9 @@ worktree, clean, at origin's tip of the branch, or at origin/main for a new
 branch; the OtterGrind1 files committed), tools, the controller state above,
 the fork clones (fetched; behind FAILs, ahead WARNs), ssh BatchMode to each
 host, the bins on each host (`~/backotter-work/bko-bin`, `holt-bin`,
-`roundROUND/bin`), no t2 batch beacon on any host, each host's sync stamp
+`roundROUND/bin`), no t2 batch beacon on any host, each host's free space on
+`/bkoscratch` against t2's own floor (under it t2 refuses every run that names
+the host: free some or leave the host out), each host's sync stamp
 against this checkout (WARN: the claim holder syncs), and the farm claim
 (free or yours). A host that is down or not on the farm yet: leave it out
 with `--hosts` here and in the workflow's `hosts` arg, with the user's OK.

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +34,7 @@ case "$(basename "$0"):$1" in
   og2:prove) if [ -n "$FAKE_PROVE_MISS" ]; then echo "og2 prove p1: MISSED"; exit 1; fi
              echo "og2 prove p1: found"; echo "og2 prove p2: found" ;;
   og2:dedup) mkdir -p "$OG2_ROOT/runs/$2" && printf 'sig\tverdict\n' > "$OG2_ROOT/runs/$2/findings.tsv" ;;
+  og2:grind) echo $$ > "$FAKE_DIR/grind.pid" ;;
   og2:bundle) cat "$FAKE_DIR/bundles.json" ;;
   og2:fork-prompt) echo "PROMPT.md written" ;;
   og2-fault-guest:vm-queue) echo "${FAKE_VMQ:-0} VM case(s) (freeze)" ;;
@@ -316,7 +318,7 @@ class OtterGrind2(unittest.TestCase):
         self.assertNotIn("c1:review:debian13-ht", labels)        # touches_restore false: no review
         # freeze with og2 replay --all and the VM replays, the report's data, the mark off, the claim released
         fz = self.call(out, "freeze:start")["prompt"]
-        self.assertIn("replay --all > ", fz)
+        self.assertRegex(fz, r"--run \S+/freeze\.pids og2-replay \S+/freeze-og2-replay\.log \S+/og2 replay --all")
         self.assertIn("og2-fault-guest vm-queue --freeze on", fz)
         self.assertIn("og2 fuzz-table --json", stub)
         self.assertIn("og2-fault-guest vm-queue --freeze off", stub)
@@ -352,6 +354,75 @@ class OtterGrind2(unittest.TestCase):
         self.assertNotIn("S4bbb", items)
         for bad in (["S4b"], ["RM"], ["RMvm"]):
             self.assertIn("sources", self.run_world(self.base_args(sources=bad), answers=[])["error"])
+
+    def test_a_host_the_net_is_refused_for(self):
+        """t2's preflight refuses a whole run for one host (smoke 0): the net starts on the others, the
+        dropped host is said, and nothing later names it to t2."""
+        out = self.run_world(self.base_args())
+        p = self.call(out, "c1:start")["prompt"]
+        for t in ("t2: preflight refuses:", "never leave the net out", "NOTES.md", "in dropped", "less the hosts it named"):
+            self.assertIn(t, p)
+        self.assertNotIn("two of the grind hosts", p)
+        self.assertIn("less the hosts it named", self.call(out, "freeze:start")["prompt"])
+        self.assertIn("--hosts chopin,cinqcent,", self.call(out, "c1:classify")["prompt"])
+        smoke = self.run_world(self.base_args(smoke=True, smoke_t2="GateTest2 stale"))
+        self.assertIn("two of the grind hosts", self.call(smoke, "c1:start")["prompt"])
+        ans = copy.deepcopy(world_answers())
+        ans[0]["value"]["dropped"] = [{"host": "cinqcent", "family": "GateTest2", "why": "/bkoscratch has 74 GB free (< 80)"}]
+        out = self.run_world(self.base_args(), answers=ans)
+        self.assertIsNone(out["error"])
+        m = re.search(r"rerun only its unfinished cells.*?--hosts (\S+)", self.call(out, "c1:classify")["prompt"])
+        self.assertEqual(m.group(1), "chopin,cage,czerny,copland,clementi")
+        self.assertTrue(any("cinqcent" in l and "74 GB" in l for l in out["logs"]), out["logs"])
+        rp = self.call(out, "report")["prompt"]
+        self.assertIn("/bkoscratch has 74 GB free (< 80)", rp)
+        self.assertEqual(out["result"]["cycles"][0]["start"]["dropped"][0]["host"], "cinqcent")
+
+    def test_report_net(self):
+        """report:data: what each grind's --after-net saw, so the report claims no net that never ran."""
+        runs = os.path.join(self.work, "og2", "runs")
+        for run, d in (("og2-t1-c1", {"net": {"state": "part", "runs": [
+                            {"family": "gate", "run": "t2g-1", "pid": 1, "state": "started"},
+                            {"family": "holt", "run": None, "pid": 2, "state": "ended"}]}}),
+                       ("og2-t1-c2", {"net": {"state": "none", "runs": []}}), ("og2-t1-freeze", {}), ("og2-x-c1", {})):
+            os.makedirs(os.path.join(runs, run))
+            with open(os.path.join(runs, run, "dispatch.json"), "w") as f:
+                json.dump(dict(d, run=run), f)
+        out = self.run_world(self.base_args())
+        self.assertIsNone(out["error"])
+        with open(os.path.join(self.work, "og2-t1", "out", "net.tsv")) as f:
+            rows = [l.rstrip("\n").split("\t") for l in f]
+        self.assertEqual(rows, [["og2-t1-c1", "part", "gate t2g-1 started; holt - ended"], ["og2-t1-c2", "none", "-"],
+                                ["og2-t1-freeze", "no --after-net", "-"]])
+        self.assertIn("net.tsv", self.call(out, "report")["prompt"])
+
+    def test_the_pidfile_holds_the_runs_own_pid(self):
+        """The GRIND line itself, from a shell with job control (smoke 0's `$!` was a wrapper's pid)."""
+        out = self.run_world(self.base_args(report_by="2999-01-20T15:00:00Z"))
+        lw = os.path.join(self.work, "loop-wt", "testvm", "og2")
+        os.makedirs(lw)
+        shutil.copy(os.path.join(self.fake, "testvm", "og2", "og2"), lw)
+        shutil.copy(os.path.join(REPO, "testvm", "ottergrind", "t2-detached.py"),
+                    os.path.join(self.fake, "testvm", "ottergrind"))
+        r = subprocess.run(["bash", "-c", "set -m; " + self.grind_line(out)], capture_output=True, text=True,
+                           env=dict(os.environ, FAKE_LOG=self.log, FAKE_DIR=self.fdir), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.work, "og2-t1", "out", "c1.pids")) as f:
+            pid, fam, log = f.read().split()
+        self.assertEqual((fam, log), ("og2", os.path.join(self.work, "og2-t1", "out", "c1-og2.log")))
+        self.assertEqual(self.wait_file(os.path.join(self.fdir, "grind.pid")).strip(), pid)
+        for l in ("c1:start", "freeze:start"):          # no other way to write a pidfile is left in the prompts
+            self.assertNotIn('"$! ', self.call(out, l)["prompt"])
+            self.assertNotIn("nohup", self.call(out, l)["prompt"])
+
+    def wait_file(self, path):
+        """What a run started detached wrote to PATH, once it did."""
+        end = time.time() + 30
+        while not (os.path.exists(path) and os.path.getsize(path)):
+            self.assertLess(time.time(), end, path)
+            time.sleep(0.02)
+        with open(path) as f:
+            return f.read()
 
     def test_report_slot_hours(self):
         """report:data: each og2 run's slot-hours per budget item from its dispatch.json."""
@@ -390,16 +461,19 @@ class OtterGrind2(unittest.TestCase):
         now = "$(date -u +%s)"
         for vmq, at, started in (("3", "2026-12-20T03:00:00Z", True), ("0", "2026-12-20T03:00:00Z", False),
                                  ("3", "2026-12-20T13:10:00Z", False)):
-            for f in ("freeze.pids", "freeze-vm-budgets.json"):
-                if os.path.exists(os.path.join(od, f)):
-                    os.remove(os.path.join(od, f))
+            for f in (os.path.join(od, "freeze.pids"), os.path.join(od, "freeze-vm-budgets.json"),
+                      os.path.join(self.fdir, "grind.pid")):
+                if os.path.exists(f):
+                    os.remove(f)
             open(self.log, "w").close()
             ep = subprocess.run(["python3", "-c", "import calendar,time,sys;print(calendar.timegm(time.strptime("
                                  "sys.argv[1],'%Y-%m-%dT%H:%M:%SZ')))", at], capture_output=True, text=True).stdout.strip()
             sh = line.replace(now, ep, 1)
-            r = subprocess.run(["bash", "-c", f"cd {self.fake} && {sh}; wait"], capture_output=True, text=True,
+            r = subprocess.run(["bash", "-c", f"cd {self.fake} && {sh}"], capture_output=True, text=True,
                                env=dict(os.environ, FAKE_LOG=self.log, FAKE_DIR=self.fdir, FAKE_VMQ=vmq), timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
+            if started:
+                self.wait_file(os.path.join(self.fdir, "grind.pid"))
             with open(self.log) as f:
                 stub = [l.rstrip("\n") for l in f]
             self.assertIn("og2-fault-guest vm-queue --freeze on", stub)
@@ -439,7 +513,7 @@ class OtterGrind2(unittest.TestCase):
 
     def dispatch_dry(self, grind, budgets=None, wall="10h", whole=False):
         """The grind's flags against the real `og2 dispatch --dry` (it asks no host)."""
-        m = re.search(r'og2 grind (\d+) --wall "\$WMIN"m (.*?) > ', grind)
+        m = re.search(r'og2 grind (\d+) --wall "\$WMIN"m (.*?); else ', grind)
         self.assertTrue(m, grind)
         flags = re.sub(r"--tool-versions \S+", "", m.group(2)).split()
         if budgets is not None:

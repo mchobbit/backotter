@@ -99,7 +99,10 @@ groups) set the rest.
    `testvm/og2/preflight-og2`; until then run `testvm/og2/preflight-og2
    --hosts GRIND_HOSTS` after it). Fix every FAIL first. `og2:host-check`
    FAILs when a grind host's `host-check` result is missing or older than 7
-   days: run `testvm/og2/host-check` (see "Farm proofs" 1).
+   days: run `testvm/og2/host-check` (see "Farm proofs" 1). `scratch:HOST`
+   FAILs when a t2 host has less free on `/bkoscratch` than t2's own
+   preflight wants (t2 would refuse every run that names it): free some, or
+   leave the host out of `--hosts` and the workflow's `hosts`.
 4. `mkdir -p ~/backotter-work/og2-LABEL/out` and start its `NOTES.md` with
    the inputs.
 5. Launch the Workflow with `scriptPath: testvm/ottergrind/ottergrind2.js`:
@@ -146,17 +149,32 @@ items from):
      due, a smoke only `smoke_t2`. Then the grind, detached, from `loop-wt`:
 
      ```sh
-     cd ~/backotter-work/loop-wt && { OG2_WORD=OtterGrind2 OG2_ROOT=... T2_MAC_ROOT=... \
-         nohup python3 testvm/ottergrind/t2-detached.py \
+     cd ~/backotter-work/loop-wt && OG2_WORD=OtterGrind2 OG2_ROOT=... T2_MAC_ROOT=... \
+         python3 testvm/ottergrind/t2-detached.py --run out/cC.pids og2 out/cC-og2.log \
          ~/backotter-work/loop-wt/testvm/og2/og2 grind C --wall Wm --run og2-LABEL-cC \
          --hosts GRIND_HOSTS --after-net 20m --cutoff CUTOFF --sources S1,...,RM \
          [--budgets out/budgets.json] [--lanes out/lanes.json] [--tools ...] \
-         [--tool-versions ...] > out/cC-og2.log 2>&1 & } && echo "$! og2 out/cC-og2.log" >> out/cC.pids
+         [--tool-versions ...]
      ```
 
-     The braces make `$!` the grind's own pid (the one in
-     `.lock-dispatch.json`); `cd X && cmd &` would give a subshell's. The
-     t2 runs start the same way.
+     The call returns at once; `--run` writes "PID og2 LOG" to `cC.pids` with
+     the grind's own pid (the one in `.lock-dispatch.json`). `$!` after a
+     `... &` can be a wrapper's pid instead, when the shell has job control
+     (smoke 0). The t2 runs start the same way.
+
+     A net run refused in t2's preflight for one host (`t2: preflight
+     refuses: HOST: why`; t2 then starts nothing on any host) is started
+     again at once on the hosts that pass. The dropped host is named in
+     NOTES.md, in the result (`dropped`) and in the report; the net is never
+     left out for it. A smoke keeps at least two grind hosts among the net's
+     hosts, or says that its net is short.
+
+     `--after-net 20m` waits for the first host job of each live t2 run. The
+     log and `runs/RUN/dispatch.json`'s `net` (`og2 status` prints it) say
+     what it saw: `started`; `part` (some started, the others ended without a
+     host job); `ended` (all did: no net ran); `none` (no t2 run was live:
+     none was wanted, or it ended before the grind looked); `waited-out`.
+     With `none` or `ended` the grind goes on at once.
 
      `og2 grind` is `og2 dispatch` plus collect, dedup and the run's `og2`
      ledger rows (held until Phase 2's FAMILIES line; `og2 ledger-flush
@@ -250,6 +268,8 @@ items from):
    `--rustic-ver` when given; the script gives neither, so they come from
    the items' READMEs (their `tool` lines). Then, scripted: `out/slot-hours.tsv` (each og2 run's
    slot-hours per budget item, from its `runs/RUN/dispatch.json`),
+   `out/net.tsv` (each grind's `net` from there: which t2 runs had host jobs
+   when it began),
    `out/fuzz-table.json` (`og2 fuzz-table --json`: S1's targets, their
    slot-hours and the hours of them really fuzzed, restarts, jobs that
    ended early, coverage end points, new SIGs per window, known-site hits),
@@ -306,8 +326,8 @@ workflow:
 3. The due t2 words, detached from loop-wt ([ottergrind1.md](ottergrind1.md)
    "The script", Start).
 4. `OG2_WORD=og2-grind testvm/og2/og2 grind C --wall 10h --hosts H,H
-   --after-net 20m --cutoff CUTOFF [--sources ...] [--budgets F]` detached
-   under t2-detached.py, its pid in `cN.pids` with family `og2`. Try the
+   --after-net 20m --cutoff CUTOFF [--sources ...] [--budgets F]` under
+   `t2-detached.py --run cN.pids og2 LOG`, which puts its pid in `cN.pids`. Try the
    flags first with `og2 dispatch C --dry` (same flags, plus `--net live`
    or `--net idle`): it plans the window and asks no host.
 5. `testvm/ottergrind/t2-wait.sh cN.pids 520 GUARD`, repeated.
@@ -374,7 +394,7 @@ canary.
 PAUSED/STOPPED), `out/` (`cN.pids`, `cN-*.log`, `cN-og2.log`,
 `cN-findings.tsv`, `cN-bundles.json`, `cN-explain-*.txt`, `budgets.json`,
 `prove.log`, `freeze.pids`, `freeze-og2-replay.log`, `freeze-og2-vm.log`,
-`freeze-vm-budgets.json`, `freeze-vm-queue.txt`, `slot-hours.tsv`,
+`freeze-vm-budgets.json`, `freeze-vm-queue.txt`, `slot-hours.tsv`, `net.tsv`,
 `fuzz-table.json`, `fork-items/PROMPT.md`), REPORT.md. og2's store is
 `~/backotter-work/og2/` (findings, bundles, fork items, runs, proofs, and
 `vm-replay-freeze.json`, the freeze's mark, while it is on).

@@ -1659,6 +1659,18 @@ pub fn earlier_unknown(name: &str) -> String {
     format!("Another bko-rescue started a restore of {name}, and this one can't tell whether it is still running.  So its password and key files are kept, in memory only: a restart of this computer clears them.  Look again checks once more.  Go on leaves that restore alone: while it runs, bko-holt refuses to start a second one.")
 }
 pub const BTN_LOOK_AGAIN: &str = "Look again";
+pub const PART_TITLE: &str = "One part of the restore has ended";
+/// A followed run ended well and wasn't the restore's last (not SURE: it
+/// may have been); THERE: the bko-rescue that started it still is.
+pub fn part_ended(name: &str, sure: bool, there: bool) -> String {
+    let more = if sure { "comes" } else { "may come" };
+    let rest = if there {
+        "The bko-rescue that started it is still open, on another console: the rest is for that one to do, and its screen says how the restore ends.  Look again follows its next part here.  Go on goes to the first screen, once no part of it runs."
+    } else {
+        "The bko-rescue that started it is gone.  Unless its last screen said that the restore is done, the rest is still to do, and this computer may not start until then.  Go on goes to the first screen: choose the same backup and disks again, and bko-rescue offers to go on with it."
+    };
+    format!("It went well, but more of the restore of {name} {more} after it.\n\n{rest}")
+}
 
 // ---- Problems and their help ----
 pub const BACKUP_SAFE: &str = "Your backup is safe: nothing in it has been changed.";
@@ -1919,7 +1931,7 @@ pub const ALL: &[&str] = &[
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
     DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
     STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, ATTACHED_NO_RETRY,
-    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, STOPPED_TODO, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE, BTN_LOOK_AGAIN,
+    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, STOPPED_TODO, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE, BTN_LOOK_AGAIN, PART_TITLE,
 ];
 
 #[cfg(test)]
@@ -1970,6 +1982,8 @@ mod tests {
             logs_clock("2000-01-01 00:03:12", "2000-01-01 00:03:12"),
             earlier("lovelace", 4711),
             earlier_unknown("lovelace"),
+            part_ended("lovelace", true, true),
+            part_ended("lovelace", false, false),
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
             shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),
             review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),

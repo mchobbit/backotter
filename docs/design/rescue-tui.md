@@ -2094,7 +2094,12 @@ whole-disk md5 the same before and after, no partition record or lock.
     session's), and wipes them once it ends, or at once when its pid is
     gone; but never while the bko-rescue that started it is there.  With
     no pid and no `end` it wipes nothing: "A restore may still be running"
-    (Look again, Go on, Shell).
+    (Look again, Go on, Shell).  `left` is how many runs of the restore
+    come after the one it names: a followed run ends as Done only when it
+    is 0 (rescue-screens.md, "One part has ended"), and its files are
+    left alone when `run.json` names another run by then.  Another session's
+    `run.json` is put back when the restore that replaced it ends: its
+    load may be the one running, and bko-holt refused ours (`lock_held`).
 - **Found, fixed:** Start again's Review planned `--only partition`,
   which under `--json` is that stage's run (events), not a plan document:
   against the real bko-holt Review would fail.  It plans `--through plan`

@@ -76,12 +76,17 @@ struct Seen {
     no_main_pid: bool,
     /// A load says nothing (it still reads the layout).
     silent: bool,
-    /// run.json as the last load was started.
-    run_json: Option<String>,
+    /// run.json as each load was started.
+    run_jsons: Vec<String>,
+    /// What a load does in place of the scenario's: these events and exit
+    /// 1, or it doesn't start.
+    load_says: Option<Result<Vec<u8>, String>>,
     /// The processes that are there.
     alive: Vec<u32>,
     /// The events of an earlier bko-rescue's load, once it is followed.
     follows: Vec<u8>,
+    /// What another bko-rescue writes as run.json after each look at it.
+    run_json_next: VecDeque<Option<String>>,
     /// bko-holt's lock, when not the load's own (a lock naming another).
     lock: Option<String>,
     /// Paths that are there (the stick's partition).
@@ -618,13 +623,16 @@ impl Sys for Fake {
     }
     fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
         self.seen.borrow_mut().started.push((c.line(), c.env.clone(), how));
-        self.seen.borrow_mut().run_json = fs::read_to_string(self.base.join("run.json")).ok();
+        let j = fs::read_to_string(self.base.join("run.json")).unwrap_or_default();
+        self.seen.borrow_mut().run_jsons.push(j);
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
         if let Some(flag) = self.refused_flag(&a) {
             panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
         }
         let call = self.call_seen(&a);
+        let says = self.seen.borrow().load_says.clone().transpose()?;
         let (lines, exit, stderr) = match &call {
+            _ if says.is_some() => (event_lines(&says.unwrap_or_default()), 1, Vec::new()),
             Some(d) => {
                 let lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
                 let exit = fs::read_to_string(d.join("exit")).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
@@ -639,6 +647,8 @@ impl Sys for Fake {
     }
     fn attach(&mut self, pid: u32, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
         let lines = event_lines(&self.seen.borrow().follows);
+        // It ends once they are read.
+        self.seen.borrow_mut().alive.retain(|p| *p != pid);
         Ok(Box::new(FakeLoad { lines, exit: None, stderr: Vec::new(), seen: self.seen.clone(), pid: Some(pid), detached: true }))
     }
     fn alive(&self, pid: u32) -> bool {
@@ -678,7 +688,13 @@ impl Sys for Fake {
         if path == Path::new(sys::RAM_COPY_SOURCE) {
             return self.seen.borrow().source.clone().map(String::into_bytes).filter(|b| b.len() <= max);
         }
-        fs::read(path).ok().filter(|b| b.len() <= max)
+        let b = fs::read(path).ok().filter(|b| b.len() <= max);
+        if path == self.base.join("run.json") {
+            if let Some(new) = self.seen.borrow_mut().run_json_next.pop_front().flatten() {
+                fs::write(path, new).unwrap();
+            }
+        }
+        b
     }
     fn which(&self, name: &str) -> Option<PathBuf> {
         if name == "bko-holt" {
@@ -4082,7 +4098,7 @@ fn a_loads_pid_is_recorded_before_its_events_say_it() {
     assert!(pid.is_some() && run_pid(&t) == pid, "{pid:?} {:?}", run_pid(&t));
     assert_eq!(t.app.session.keep, Some(pid.map(|p| p as u32)));
     // And before the load was started it named this run, not one before it.
-    let at_start = t.seen.borrow().run_json.clone().unwrap_or_default();
+    let at_start = t.seen.borrow().run_jsons.concat();
     assert!(at_start.contains("/events-1") && at_start.contains(r#""pid":null"#), "{at_start}");
     // The system said none: from `start`, at the look that reads it (the
     // progress screen, asked to its end, comes back for it).
@@ -4098,7 +4114,7 @@ fn a_loads_pid_is_recorded_before_its_events_say_it() {
 use super::restore::{B_ANYWAY, B_FOLLOW, B_LOOK};
 
 /// An earlier bko-rescue's session (its pid 990001), its load's EVENTS and
-/// run.json with PID.
+/// run.json with PID, the restore's last run.
 fn earlier_session(t: &T, pid: Option<u32>, events: &[u8]) -> PathBuf {
     let dir = t.base.0.join("s-990001-0");
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -4106,6 +4122,14 @@ fn earlier_session(t: &T, pid: Option<u32>, events: &[u8]) -> PathBuf {
         fs::write(dir.join(n), b).unwrap();
     }
     fs::write(dir.join("events-1"), events).unwrap();
+    earlier_run_json(t, pid, Some(0));
+    dir
+}
+
+/// Its run.json, LEFT runs after the one it names (None: one written
+/// before it said so).
+fn earlier_run_json(t: &T, pid: Option<u32>, left: Option<u64>) {
+    let dir = t.base.0.join("s-990001-0");
     let doc = crate::json::Obj::new()
         .set("format", "bko-rescue-run")
         .set("session", dir.display().to_string())
@@ -4113,9 +4137,17 @@ fn earlier_session(t: &T, pid: Option<u32>, events: &[u8]) -> PathBuf {
         .set("stderr", dir.join("stderr-1").display().to_string())
         .set("pid", pid.map(u64::from))
         .set("host", "lovelace")
+        .set_some("left", left)
         .build();
     fs::write(t.base.0.join("run.json"), doc.compact()).unwrap();
-    dir
+}
+
+/// A recorded run's events, with a `keys_done` before their end.
+fn with_keys_done(events: &str) -> Vec<u8> {
+    let mut e = String::from_utf8(fixture(events)).unwrap();
+    let end = e.rfind(r#"{"event":"end""#).unwrap();
+    e.insert_str(end, "{\"event\":\"keys_done\",\"stage\":\"boot\",\"n\":2}\n");
+    e.into_bytes()
 }
 
 const STARTED: &[u8] = b"{\"event\":\"start\",\"pid\":990002}\n";
@@ -4168,10 +4200,7 @@ fn following_a_restore_wipes_its_files_only_once_its_bko_rescue_is_gone() {
     for there in [false, true] {
         let mut t = tt("stick-three", "lovelace");
         t.seen.borrow_mut().alive = if there { vec![990001, 990002] } else { vec![990002] };
-        let mut events = String::from_utf8(fixture("scenarios/app-rec-restore/20-restore/events")).unwrap();
-        let end = events.rfind(r#"{"event":"end""#).unwrap();
-        events.insert_str(end, "{\"event\":\"keys_done\",\"stage\":\"boot\",\"n\":2}\n");
-        t.seen.borrow_mut().follows = events.into_bytes();
+        t.seen.borrow_mut().follows = with_keys_done("scenarios/app-rec-restore/20-restore/events");
         let dir = earlier_session(&t, Some(990002), b"");
         let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit);
@@ -4184,17 +4213,160 @@ fn following_a_restore_wipes_its_files_only_once_its_bko_rescue_is_gone() {
 }
 
 #[test]
-fn a_run_json_that_cant_be_written_leaves_no_older_one() {
-    // The older one names a run that ended: read as this one's, it would
-    // have this one's files wiped.
-    let mut t = restore_t("app-rec-stop", false);
-    t.seen.borrow_mut().alive = vec![990001];
-    earlier_session(&t, Some(990002), ENDED);
-    fs::create_dir(t.base.0.join(format!("run.json.{}", std::process::id()))).unwrap();
-    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[Reply::Quit]]));
+fn a_followed_run_that_wasnt_the_last_never_ends_as_done() {
+    // Go on's restore stage, its connection dropped: boot and close never
+    // ran (left 2), or run.json doesn't say (None: it may have been all).
+    let title = "One part of the restore has ended";
+    for (left, there) in [(Some(2), false), (Some(2), true), (None, false), (None, true)] {
+        let mut t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = if there { vec![990001, 990002] } else { vec![990002] };
+        t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/24-restore/events");
+        let dir = earlier_session(&t, Some(990002), b"");
+        earlier_run_json(&t, Some(990002), left);
+        let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, B(B_ANYWAY)], &start(), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles(), ["A restore is still running", title, "Which machine is this?"], "{left:?} {there}");
+        let (text, f) = (ui.text(title, 0), ui.flat(title, 0));
+        assert!(text.contains("[x] Copy your files back: ") && !text.contains("[ ]"), "{text}");
+        assert!(f.contains(if left.is_some() { "debian13-stack comes after it." } else { "debian13-stack may come after it." }), "{f}");
+        assert!(!text.contains("< Restart >") && !text.contains("< Power off >") && !text.contains("OK") && text.contains("< Go on >"), "{text}");
+        assert_eq!(text.contains("< Look again >"), there, "{text}");
+        assert!(f.contains(if there { "once no part of it runs." } else { "offers to go on with it." }), "to its end: {f}");
+        assert_eq!(dir.join("k0").exists(), there);
+        assert!(t.app.restore.is_none());
+        if left.is_some() {
+            ui.golden(title, 0, if there { "part-ended-there" } else { "part-ended" });
+        }
+    }
+}
+
+#[test]
+fn start_agains_first_close_isnt_shown_as_finish() {
+    // It only let go of what was open: the restore begins after it.
+    let mut t = tt("stick-three", "lovelace");
+    t.seen.borrow_mut().alive = vec![990002];
+    t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/26-close/events");
+    earlier_session(&t, Some(990002), b"");
+    earlier_run_json(&t, Some(990002), Some(2));
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     ui.done();
+    let text = ui.text("One part of the restore has ended", 0);
+    assert!(!text.contains("[x]") && !text.contains("Finish"), "{text}");
+}
+
+#[test]
+fn look_again_follows_the_other_bko_rescues_next_run() {
+    let title = "One part of the restore has ended";
+    let mut t = tt("stick-three", "lovelace");
+    t.seen.borrow_mut().alive = vec![990001, 990002];
+    t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/25-boot/events");
+    let dir = earlier_session(&t, Some(990002), b"");
+    earlier_run_json(&t, Some(990002), Some(1));
+    // Not begun yet: the same screen.
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, B(B_LOOK), Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert_eq!(ui.titles(), ["A restore is still running", title, title]);
+    // Its last run: that one's end is the restore's.
+    earlier_run_json(&t, Some(990003), Some(0));
+    t.seen.borrow_mut().alive.push(990003);
+    t.seen.borrow_mut().follows = fixture("scenarios/app-rec-goon/26-close/events");
+    let mut ui = Shots::new(script(&[&[B(B_LOOK), B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [title, "A restore is still running", "debian13-stack is restored"]);
+    assert!(dir.join("k0").exists(), "its own bko-rescue's to wipe");
+}
+
+#[test]
+fn a_followed_runs_successor_is_never_taken_for_it() {
+    let running = "A restore is still running";
+    // An earlier session whose run.json names 990002, LEFT runs after it,
+    // and the one it writes for its next, NEXT after that.
+    let two = |alive: &[u32], left, next| {
+        let t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = alive.to_vec();
+        t.seen.borrow_mut().follows = with_keys_done("scenarios/app-rec-goon/25-boot/events");
+        let dir = earlier_session(&t, Some(990002), b"");
+        earlier_run_json(&t, Some(990003), Some(next));
+        let new = fs::read_to_string(t.base.0.join("run.json")).unwrap();
+        earlier_run_json(&t, Some(990002), Some(left));
+        (t, dir, Some(new))
+    };
+    // While the question waits, the restore failed and Try again began its
+    // first run, events-1 again: asked anew, not followed as the last.
+    let (mut t, dir, new) = two(&[990001, 990002, 990003], 0, 1);
+    t.seen.borrow_mut().run_json_next = [new].into();
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [running, running, "One part of the restore has ended"]);
+    assert!(dir.join("k0").exists());
+    // The run followed ended, seen late: its bko-rescue began the next and
+    // is gone.  That one's files stay, and it is offered.
+    let (mut t, dir, new) = two(&[990002, 990003], 1, 0);
+    t.seen.borrow_mut().run_json_next = [None, new].into();
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [running, running]);
+    for f in [dir.join("k0"), dir.join("layout.json"), t.base.0.join("run.json")] {
+        assert!(f.exists(), "{}", f.display());
+    }
+}
+
+#[test]
+fn a_restore_bko_holt_refuses_puts_anothers_run_json_back() {
+    // The other one's load runs and holds the lock; or ours doesn't start.
+    let sha = "d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1";
+    let held = format!("{{\"event\":\"start\",\"format\":\"bko-holt-events\",\"schema\":1,\"version\":\"0.2.6\",\"pid\":990003,\"commit\":true,\"dry_run\":false,\"stages\":[],\"plan_sha256\":\"{sha}\"}}\n{{\"event\":\"failed\",\"stage\":null,\"code\":\"lock_held\",\"pid\":990002,\"text\":\"another load is running\"}}\n{{\"event\":\"end\",\"exit\":1}}\n");
+    for (says, runs) in [(Ok(held.into_bytes()), vec![P]), (Err("no".to_string()), vec![])] {
+        let mut t = restore_t("app-rec-stop", false);
+        let dir = earlier_session(&t, None, b"");
+        let was = fs::read(t.base.0.join("run.json")).unwrap();
+        t.seen.borrow_mut().load_says = Some(says);
+        let mut ui = Shots::new(script(&[&[P, B(B_ANYWAY)], &to_restore(b"for md1")[1..], &runs, &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert!(ui.titles().last().unwrap().starts_with("Problem: the restore stopped"), "{:?}", ui.titles());
+        assert!(t.seen.borrow().run_jsons.concat().contains(&t.app.session.dir.display().to_string()), "ours, while it ran");
+        assert_eq!(fs::read(t.base.0.join("run.json")).unwrap(), was, "the other one's again");
+        assert!(dir.join("k0").exists());
+    }
+}
+
+#[test]
+fn a_run_json_of_a_session_that_is_gone_names_nothing() {
+    let mut t = tt("stick-three", "lovelace");
+    let dir = earlier_session(&t, None, b"");
+    fs::remove_dir_all(dir).unwrap();
+    let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?"]);
     assert!(!t.base.0.join("run.json").exists());
+}
+
+#[test]
+fn a_run_json_that_cant_be_written_leaves_none_of_our_own() {
+    // An older one of ours names a run that ended: read as this one's, it
+    // would have this one's files wiped.  Another session's stays.
+    for ours in [true, false] {
+        let mut t = restore_t("app-rec-stop", false);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Shell]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Shell);
+        earlier_session(&t, Some(990002), ENDED);
+        let run_json = t.base.0.join("run.json");
+        if ours {
+            fs::write(&run_json, format!(r#"{{"session":"{}"}}"#, t.app.session.dir.display())).unwrap();
+        }
+        fs::create_dir(t.base.0.join(format!("run.json.{}", std::process::id()))).unwrap();
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1")[2..], &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(run_json.exists(), !ours);
+    }
 }
 
 #[test]
@@ -4310,6 +4482,9 @@ fn go_on_runs_each_stage_and_ticks_what_status_says_is_done() {
     for (r, st) in runs.iter().zip(["assemble", "format", "mount", "restore", "boot", "close"]) {
         assert!(r.contains(&format!(" --only {st} ")) && r.ends_with(" --commit") && !r.contains("--erase"), "{r}");
     }
+    // run.json says how many come after each, for a bko-rescue following.
+    let left: Vec<Option<u64>> = seen.run_jsons.iter().map(|j| crate::json::parse(j).unwrap().get_u64("left")).collect();
+    assert_eq!(left, [5, 4, 3, 2, 1, 0].map(Some));
     let done = ui.text("lovelace is restored", 0);
     assert!(done.contains("[x] Make partitions           [x] Set up RAID and encryption"), "partition as status says: {done}");
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish") && !done.contains("[ ]"), "{done}");

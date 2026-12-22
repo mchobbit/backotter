@@ -280,6 +280,9 @@ pub struct App {
     /// Install without an entry: boot and close) pass none of them, nor
     /// `--repo`.  A password typed again ends it.
     pub(crate) secrets_wiped: bool,
+    /// Another session's run.json, which this one's took the place of: put
+    /// back when this restore ended (`restore_ended`).
+    pub(crate) other_run: Option<Vec<u8>>,
     /// After the wipe, Try again's or Install without an entry's plan
     /// still needs keys (its boot stage runs its key steps again): those
     /// are asked for (`need_keys`, by name), then the run made again.
@@ -447,6 +450,7 @@ impl App {
             ssh_key: None,
             ssh_key_typed: String::new(),
             secrets_wiped: false,
+            other_run: None,
             key_retry: None,
             need_keys: Vec::new(),
             login_notice: None,

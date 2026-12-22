@@ -3541,22 +3541,22 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
     for (f, what) in [
         (
             fake("", gpt(&[2048, 4096], 512), false),
-            "a GPT partition table with 2 partitions",
+            "it has a GPT partition table with 2 partitions the kernel doesn't show",
         ),
         (
             big(fake("", gpt(&[256], 4096), false)),
-            "a GPT partition table with 1 partition ",
+            "it has a GPT partition table with 1 partition the",
         ),
         (
             fake("", mbr(0x83, 0x80, 2048), false),
-            "an MBR partition table with 1 partition ",
+            "it has an MBR partition table with 1 partition the",
         ),
     ] {
         let (c, v) = open(&f, &o);
         let (code, text) = refusal(&v);
         assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
         let way = "(blockdev --rereadpt /dev/vdb; then udevadm trigger --settle --subsystem-match=block), and try again";
-        for w in [&format!("/dev/vdb has {what}"), way] {
+        for w in [&format!("/dev/vdb: {what}"), way] {
             assert!(text.contains(w), "{w}: {text}");
         }
         assert_eq!(
@@ -3565,31 +3565,35 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
         );
         assert!(!f.called("blockdev --setro"));
     }
-    // Reading the table again helps neither of these, or may not.
-    let small = |sectors: &str| {
-        fake("", gpt(&[2048, 4096], 512), false).file("/sys/block/vdb/size", sectors)
-    };
-    for (f, says, again) in [
-        (
-            small("8100\n"),
-            "/dev/vdb has a GPT partition table made for a larger disk (it goes to sector 8158, and the disk has 8100)",
-            false,
-        ),
-        (
-            fake("", mbr(0x42, 0, 63), false),
-            "/dev/vdb is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it",
-            true,
-        ),
-    ] {
-        let (c, v) = open(&f, &o);
-        let (code, text) = refusal(&v);
-        assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
-        assert!(
-            text.starts_with(says) && text.contains("leave the disk out"),
-            "{text}"
-        );
-        assert_eq!(text.contains("--rereadpt"), again, "{text}");
+    // Reading the table again may not help.
+    let f = fake("", mbr(0x42, 0, 63), false);
+    let (c, v) = open(&f, &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+    let says = "/dev/vdb: it is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it, so";
+    assert!(text.starts_with(says), "{text}");
+    assert!(
+        text.contains("if it has any, have the table read again (blockdev --rereadpt /dev/vdb; "),
+        "{text}"
+    );
+    // Both paths of a disk are named at once, not one after the other; nor
+    // a disk whose partitions are shown.
+    let vdb = || n("/dev/vdb", "disk", "");
+    let t = tree(&[
+        vdb(),
+        n("/dev/vdc", "disk", ""),
+        n("/dev/vdd", "disk", "").kid(n("/dev/vdd1", "part", "ext4")),
+    ]);
+    let mut f = Fake::new().exact(&lsblk_key(&[]), Out::text(&t));
+    for d in ["vdb", "vdc", "vdd"] {
+        f = f
+            .file(&format!("/sys/block/{d}/size"), "8192\n")
+            .file(&format!("/sys/block/{d}/wwid"), WWN_A);
+        f.dev_bytes.insert(format!("/dev/{d}"), gpt(&[2048], 512));
     }
+    let (_, text) = refusal(&open(&f, &opts(&["vdb"], &[])).1);
+    let way = "(blockdev --rereadpt /dev/vdb; blockdev --rereadpt /dev/vdc; then udevadm";
+    assert!(text.contains(way), "{text}");
     // A disk that holds something as a whole (FAT's, NTFS's and an
     // isohybrid's first sector may look like an MBR; a member of a mirror
     // or pool may keep an older table, or show the array's), and one the
@@ -3602,7 +3606,6 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
         fake("zfs_member", gpt(&[2048], 512), false),
         fake("", gpt(&[2048], 512), true),
         fake("", gpt(&[], 512), false),
-        fake("", gpt(&[2048], 4096), false),
         fake("", mbr(0xee, 0, 1), false),
         fake("", mbr(0, 0, 0), false),
         fake("", mbr(0x83, 0x12, 2048), false),
@@ -3613,6 +3616,159 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
         let (_, v) = open(&f, &o);
         assert!(!v.compact().contains("partitions_unread"), "{}", v.pretty());
         assert!(f.called("blockdev --setro /dev/vdb"));
+    }
+}
+
+/// A GPT the kernel doesn't take: refused by what is wrong with it, or with
+/// --allow-uncovered noted, listed, and named where something is missing.
+#[test]
+fn a_disk_whose_gpt_the_kernel_refuses_is_named() {
+    use crate::parttable::build::{GptSpec, write_gpt};
+    let gpt = |ss: usize, first: u64| {
+        let mut img = vec![0u8; 4 << 20];
+        let part = (
+            "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "cafe0000-0000-4000-8000-000000000001",
+            first,
+            first + 9,
+            0,
+            "",
+        );
+        write_gpt(
+            &mut img,
+            ss,
+            &GptSpec {
+                disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+                parts: vec![part],
+            },
+        );
+        img
+    };
+    let zeroed = |from: usize, to: usize| {
+        let mut img = gpt(512, 2048);
+        img[from..to].fill(0);
+        img
+    };
+    // DISK: what vdb is; ROOT: whether vda has an installed system, whose
+    // fstab has LINE too.
+    let fake = |bytes: Vec<u8>, fstype: &str, size: &str, ss: &str, root: bool, line: &str| {
+        let t = tree(&[
+            n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+            n("/dev/vdb", "disk", fstype),
+        ]);
+        let tab = format!("UUID=R1 / ext4 defaults 0 1\n{line}");
+        let files: &[(&str, &str)] = if root {
+            &[
+                ("etc/fstab", &tab),
+                ("etc/os-release", "ID=debian\n"),
+                ("srv/.k", ""),
+            ]
+        } else {
+            &[("x", "")]
+        };
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1"])
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .file("/sys/block/vdb/size", size)
+            .file("/sys/block/vdb/queue/logical_block_size", ss)
+            .content("/dev/vda1", files);
+        f.dev_bytes.insert("/dev/vdb".into(), bytes);
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let mut allow = o.clone();
+    allow.allow_uncovered = true;
+    let damaged = "/dev/vdb: the primary copy of its GPT is damaged and the backup copy is good, so the kernel shows none of its 1 partition";
+    let partx =
+        "`partx -u /dev/vdb` shows it with nothing written to the disk; or repair the table";
+    let dock = "attach the disk without the dock or enclosure";
+    let cases = [
+        (zeroed(512, 1024), "8192", "512", damaged, partx),
+        // Its entries.
+        (zeroed(1024, 1152), "8192", "512", damaged, partx),
+        (
+            gpt(4096, 256),
+            "8192",
+            "512",
+            "/dev/vdb: its GPT was made for sectors of 4096 bytes and here it has sectors of 512, so",
+            dock,
+        ),
+        (
+            gpt(512, 2048),
+            "8192",
+            "4096",
+            "/dev/vdb: its GPT was made for sectors of 512 bytes and here it has sectors of 4096, so",
+            dock,
+        ),
+        (
+            gpt(512, 2048),
+            "8100",
+            "512",
+            "/dev/vdb: its GPT was made for a larger disk (it goes to sector 8158, and the disk has 8100), so",
+            "reading the table again doesn't help",
+        ),
+    ];
+    for (img, size, ss, what, way) in cases {
+        let with = |root: bool, line: &str| fake(img.clone(), "", size, ss, root, line);
+        let f = with(true, "");
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+        assert!(text.starts_with(what) && text.contains(way), "{text}");
+        assert!(
+            text.contains("--allow-uncovered") && !text.contains("--rereadpt"),
+            "{text}"
+        );
+        assert!(!f.called("blockdev --setro"));
+
+        let f = with(true, "UUID=D1 /srv ext4 nofail 0 2\n");
+        let (c, v) = open(&f, &allow);
+        ok_or_show(c, &v, &f);
+        let notes = v.get_arr("notes").unwrap();
+        let noted = |n: &Value| {
+            n.as_str()
+                .is_some_and(|n| n.contains(what) && n.contains(way))
+        };
+        assert_eq!(notes.iter().filter(|n| noted(n)).count(), 1, "{notes:?}");
+        let listed = |u: &&Value| u.get_str("name") == Some("/dev/vdb");
+        assert_eq!(
+            v.get_arr("unmounted")
+                .unwrap()
+                .iter()
+                .filter(listed)
+                .count(),
+            1
+        );
+
+        for (root, line, want) in [
+            (
+                true,
+                "UUID=D1 /srv ext4 defaults 0 2\n",
+                "fstab_device_missing",
+            ),
+            (false, "", "no_root"),
+        ] {
+            let (c, v) = open(&with(root, line), &allow);
+            let (code, text) = refusal(&v);
+            assert_eq!((c, code.as_str()), (1, want), "{text}");
+            assert!(
+                text.contains(&format!("; it may be on {what}")) && text.contains(way),
+                "{text}"
+            );
+        }
+    }
+    // A disk whose start was wiped is noted, no more; one that holds
+    // something as a whole isn't.
+    for (fstype, noted) in [("", true), ("ext4", false), ("linux_raid_member", false)] {
+        let f = fake(zeroed(0, 1 << 16), fstype, "8192", "512", true, "");
+        let (_, v) = open(&f, &o);
+        assert!(!v.compact().contains("partitions_unread"), "{}", v.pretty());
+        assert!(f.called("blockdev --setro /dev/vdb"));
+        assert_eq!(
+            v.compact()
+                .contains("only the backup copy at its end is left"),
+            noted
+        );
     }
 }
 

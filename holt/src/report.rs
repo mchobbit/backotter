@@ -2031,6 +2031,42 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
     devs
 }
 
+/// A warning for each disk whose partitions the kernel doesn't show, so
+/// that the dump lacks them and a restore makes a table with none; and for
+/// a GPT whose primary copy is damaged though they are shown.  Not for a
+/// disk that is used or holds something as a whole (a filesystem or a RAID,
+/// LVM or pool member may keep an older table; a multipath map has the
+/// partitions of its paths), nor a ZFS volume (`volmode=dev`).
+fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
+    for d in ctx
+        .devs
+        .iter()
+        .filter(|d| d.b.kind == Kind::Disk && d.table.is_some() && zvol_pool(&d.b).is_none())
+    {
+        let name = &d.b.name;
+        if ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name)) {
+            if matches!(&d.table, Some(Table::Gpt { gpt, .. }) if !gpt.primary_ok) {
+                sys.warn(format!("{name}: the primary copy of its GPT is damaged and the backup copy is good: the kernel may show none of its partitions at the next boot; repair the table"));
+            }
+            continue;
+        }
+        let whole = !d.b.holders.is_empty()
+            || !d.contents.is_empty()
+            || d.b.udev.get("ID_FS_TYPE").is_some()
+            || !ctx.mounts_of(sys, d).is_empty();
+        let path = d.b.dev_path();
+        let Some(src) = (!whole).then(|| sys.open_dev(&path)).flatten() else {
+            continue;
+        };
+        if let Some((why, n)) = parttable::unshown(&src, d.ss(), d.b.size_bytes)
+            .filter(|_| probe::probe_all(&src).is_empty())
+        {
+            let (what, way) = why.says(n, &[&path]);
+            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up, and a restore would make the disk without them; {way}, and dump again"));
+        }
+    }
+}
+
 /// storage.swaps: /proc/swaps, with each swap partition's device.
 fn swaps_json(sys: &Sys, ctx: &Ctx<'_>) -> Vec<Value> {
     sys.read("/proc/swaps")
@@ -2866,6 +2902,7 @@ pub fn build_with(
         devs: &devs,
         mounts: &mountinfo,
     };
+    warn_unshown(sys, &ctx);
 
     let section = |kinds: &[Kind],
                    extra: &dyn Fn(&Dev) -> Option<(&'static str, Value)>|

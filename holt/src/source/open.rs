@@ -9,6 +9,7 @@ use super::host::{Host, Out};
 use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
+use crate::parttable::{TRIGGER, Unshown};
 use crate::sys::safe_dev_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -23,9 +24,6 @@ pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
-
-/// Has udev look at every disk again: a multipath path's rules hid it.
-const TRIGGER: &str = "udevadm trigger --settle --subsystem-match=block";
 
 /// The way out of two LVs of one volume group that hold the same: no disk to
 /// disconnect, and `source open` activates both but for LVM's own mark.
@@ -275,6 +273,9 @@ pub struct Opener<'a> {
     pools: Vec<String>,
     btrfs: Vec<BtrfsFs>,
     passed: Vec<Passed>,
+    /// Disks whose partitions the kernel doesn't show (`check_table`): the
+    /// disk, what is wrong, and what can be done.
+    unshown: Vec<(String, String, String)>,
     /// The root mounted at the altroot.
     mounted: Option<Root>,
     names_md: BTreeMap<String, String>,
@@ -317,6 +318,7 @@ impl<'a> Opener<'a> {
             pools: Vec::new(),
             btrfs: Vec::new(),
             passed: Vec::new(),
+            unshown: Vec::new(),
             mounted: None,
             names_md: BTreeMap::new(),
             names_luks: BTreeMap::new(),
@@ -344,7 +346,8 @@ impl<'a> Opener<'a> {
     ///
     /// The refusal that stopped it; the caller closes what `state` holds.
     pub fn run(&mut self) -> R<()> {
-        self.run_steps().map_err(|e| self.missing_passed(e))
+        self.run_steps()
+            .map_err(|e| self.missing_unshown(self.missing_passed(e)))
     }
 
     fn run_steps(&mut self) -> R<()> {
@@ -592,7 +595,7 @@ impl<'a> Opener<'a> {
                 self.disks.push(k);
             }
         }
-        for k in &self.disks {
+        for k in &self.disks.clone() {
             let name = format!("/dev/{k}");
             let tree = Self::subtree(&all, &name);
             if let Some(d) = tree.iter().find(|d| d.label == "BACKOTTER") {
@@ -675,9 +678,7 @@ impl<'a> Opener<'a> {
                     format!("{name} isn't in lsblk's list"),
                 );
             };
-            if let Some(why) = self.unread_table(d) {
-                return refuse_dev("partitions_unread", &name, why);
-            }
+            self.check_table(d, &all)?;
             self.disk_info.push(
                 Obj::new()
                     .set("name", k.as_str())
@@ -829,16 +830,12 @@ impl<'a> Opener<'a> {
         sectors.trim().parse::<u64>().ok()?.checked_mul(512)
     }
 
-    /// The refusal of the whole disk D when it has a partition table and the
-    /// kernel shows no partition of it: a path taken back from multipathd
-    /// whose table wasn't read again; a GPT made for a larger disk, which
-    /// the kernel refuses whole; a Windows dynamic disk.  None for a disk
-    /// that holds something as a whole (a filesystem, whose first sector may
-    /// look like an MBR; a RAID or pool member, with an older table or one
-    /// that is the array's), a table with nothing in it, and an MBR the
-    /// kernel wouldn't follow either.
-    fn unread_table(&self, d: &Dev) -> Option<String> {
-        use crate::parttable::Table;
+    /// Why the kernel shows no partition of the whole disk D, which has a
+    /// table, and how many that has.  None for a disk that holds something
+    /// as a whole (a filesystem, whose first sector may look like an MBR; a
+    /// RAID or pool member, with an older table or one that is the array's),
+    /// and for `parttable::unshown`'s.
+    fn unshown(&self, d: &Dev) -> Option<(Unshown, usize)> {
         if !d.fstype.is_empty() || !d.children.is_empty() {
             return None;
         }
@@ -847,47 +844,70 @@ impl<'a> Opener<'a> {
             .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
             .and_then(|t| t.trim().parse().ok())
             .unwrap_or(512);
-        let head = self.h.read_dev(&d.name, 1 << 20)?;
-        let flags_ok = (0..4).all(|i| matches!(head.get(446 + 16 * i), Some(0 | 0x80)));
-        let table = crate::parttable::read_table(&crate::bytes::MemSource(head), ss)?;
+        let src = self.h.direct(&d.name)?;
         let size = self.disk_size(d).unwrap_or(u64::MAX);
-        let n = table
-            .extents()
-            .iter()
-            .filter(|e| e.1.checked_mul(ss).is_some_and(|at| at < size))
-            .count();
-        if n == 0 {
-            return None;
-        }
-        let name = &d.name;
-        let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
-        let again = format!(
-            "have the table read again (blockdev --rereadpt {name}; then {TRIGGER}), and try again; if it still shows none, leave the disk out"
-        );
-        let kind = match &table {
-            Table::Gpt { pmbr, gpt } if gpt.primary_ok && !pmbr.parts.is_empty() => {
-                // The kernel's own test (block/partitions/efi.c,
-                // is_gpt_valid).
-                let sectors = size / ss;
-                if gpt.last_usable_lba >= sectors {
-                    return Some(format!(
-                        "{name} has a GPT partition table made for a larger disk (it goes to sector {}, and the disk has {sectors}), which the kernel doesn't take, so nothing on its {n} partition{s} would be opened or named: reading the table again doesn't help; leave the disk out, or connect it so that it has its full size",
-                        gpt.last_usable_lba
-                    ));
-                }
-                "a GPT"
-            }
-            Table::Mbr(m) if flags_ok && m.parts.iter().any(|p| p.ptype == 0x42) => {
-                return Some(format!(
-                    "{name} is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it, so nothing on it would be opened or named: if it has none, leave the disk out; if it has, {again}"
-                ));
-            }
-            Table::Mbr(m) if flags_ok && m.parts.iter().all(|p| p.ptype != 0xee) => "an MBR",
-            _ => return None,
+        crate::parttable::unshown(&*src, ss, size)
+    }
+
+    /// The whole disk D, of ALL, when its partitions aren't shown: refused,
+    /// or, where the kernel doesn't take its table, noted with
+    /// --allow-uncovered and listed (`coverage`).  One whose GPT has lost its
+    /// start is noted: it was wiped, more often than not.
+    fn check_table(&mut self, d: &Dev, all: &[Dev]) -> R<()> {
+        let Some((why, n)) = self.unshown(d) else {
+            return Ok(());
         };
-        Some(format!(
-            "{name} has {kind} partition table with {n} partition{s} the kernel doesn't show, so nothing on {them} would be opened or named: {again}"
-        ))
+        let again = |w: &Unshown| matches!(w, Unshown::Unread(_) | Unshown::Dynamic);
+        let mut paths = vec![d.name.as_str()];
+        if again(&why) {
+            let wwn = self.wwn(d);
+            paths.extend(
+                all.iter()
+                    .filter(|x| x.ty == "disk" && x.name != d.name)
+                    .filter(|x| wwn.is_some() && self.wwn(x) == wwn)
+                    .filter(|x| self.unshown(x).is_some_and(|(w, _)| again(&w)))
+                    .map(|x| x.name.as_str()),
+            );
+        }
+        let (what, way) = why.says(n, &paths);
+        let name = &d.name;
+        let lost = "so nothing on it would be opened or named";
+        if again(&why) {
+            return refuse_dev(
+                "partitions_unread",
+                name,
+                format!(
+                    "{name}: {what}, {lost}: {way}, and try again; if it still shows none, leave the disk out"
+                ),
+            );
+        }
+        let wiped = matches!(why, Unshown::Damaged { pmbr: false } | Unshown::NoPmbr);
+        if !wiped && !self.o.allow_uncovered {
+            return refuse_dev(
+                "partitions_unread",
+                name,
+                format!(
+                    "{name}: {what}, {lost}: {way}, and try again; or leave the disk out (--allow-uncovered lists it instead)"
+                ),
+            );
+        }
+        self.note(format!(
+            "WARNING: {name}: {what}: not opened, not backed up; {way}"
+        ));
+        self.unshown.push((name.clone(), what, way));
+        Ok(())
+    }
+
+    /// The refusal E, and, where it misses the root or an fstab line's
+    /// device, each disk that may have it but whose partitions the kernel
+    /// doesn't show.
+    fn missing_unshown(&self, mut e: Refusal) -> Refusal {
+        if matches!(e.code, "no_root" | "fstab_device_missing") {
+            for (name, what, way) in &self.unshown {
+                e.text += &format!("; it may be on {name}: {what}: {way}, and try again");
+            }
+        }
+        e
     }
 
     /// The disk D's WWN, where it is one no other disk has.
@@ -4839,6 +4859,16 @@ impl<'a> Opener<'a> {
             .as_ref()
             .and_then(|r| r.get_str("abroot"))
             .map(str::to_string);
+        for (name, what, _) in &self.unshown {
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "filesystem")
+                    .set("name", name.as_str())
+                    .set("fstype", "gpt")
+                    .set("why", format!("{what}: not opened, not backed up"))
+                    .build(),
+            );
+        }
         let mut missing = Vec::new();
         for d in self.devs.clone() {
             if d.fstype.is_empty() || CONTAINERS.contains(&d.fstype.as_str()) {

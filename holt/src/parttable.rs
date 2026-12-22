@@ -426,6 +426,142 @@ pub fn read_table(src: &dyn ByteSource, ss: u64) -> Option<Table> {
         .map(Table::Mbr)
 }
 
+/// Why the kernel shows no partition of a disk that has a table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unshown {
+    /// Its GPT's primary header or entries are damaged, the backup isn't.
+    /// The kernel takes that one only with `gpt` on its command line.
+    /// PMBR: whether the protective MBR is there still.
+    Damaged { pmbr: bool },
+    /// A GPT with no protective MBR.
+    NoPmbr,
+    /// A GPT made for sectors of MADE bytes; the disk shows them as HERE.
+    Sector { made: u64, here: u64 },
+    /// A GPT whose last usable sector (LAST) is past the disk's SECTORS.
+    Larger { last: u64, sectors: u64 },
+    /// A Windows dynamic disk (MBR type 0x42) with no volume.
+    Dynamic,
+    /// Nothing the table shows: it wasn't read again since it was written,
+    /// or since the disk was a multipath path.
+    Unread(&'static str),
+}
+
+/// Why the kernel shows no partition of the disk SRC (SIZE bytes, sectors
+/// of SS), which is asked only where it shows none, and how many the table
+/// has.  None for no table, one with nothing in it, a lone protective MBR,
+/// and an MBR the kernel wouldn't follow (a filesystem's first sector).
+pub fn unshown(src: &dyn ByteSource, ss: u64, size: u64) -> Option<(Unshown, usize)> {
+    let table = read_table(src, ss)?;
+    let count = |t: &Table, ss: u64| {
+        t.extents()
+            .iter()
+            .filter(|e| e.1.checked_mul(ss).is_some_and(|at| at < size))
+            .count()
+    };
+    let n = count(&table, ss);
+    let (why, n) = match &table {
+        Table::Gpt { pmbr, gpt } => {
+            let pmbr = !pmbr.parts.is_empty();
+            // The kernel's own test (block/partitions/efi.c, is_gpt_valid).
+            let sectors = size.checked_div(ss)?;
+            let why = if !gpt.primary_ok {
+                Unshown::Damaged { pmbr }
+            } else if !pmbr {
+                Unshown::NoPmbr
+            } else if gpt.last_usable_lba >= sectors {
+                Unshown::Larger {
+                    last: gpt.last_usable_lba,
+                    sectors,
+                }
+            } else {
+                Unshown::Unread("a GPT")
+            };
+            (why, n)
+        }
+        Table::Mbr(m) if m.parts.iter().any(|p| p.ptype == 0xee) => {
+            let (gpt, other) = [512, 4096]
+                .into_iter()
+                .filter(|o| *o != ss)
+                .find_map(|o| Some((read_gpt(src, o)?, o)))?;
+            let t = Table::Gpt {
+                pmbr: m.clone(),
+                gpt,
+            };
+            (
+                Unshown::Sector {
+                    made: other,
+                    here: ss,
+                },
+                count(&t, other),
+            )
+        }
+        Table::Mbr(_)
+            if raw_entries(&src.read_exact_at(0, 512)?)
+                .iter()
+                .any(|e| e.boot_flag & 0x7f != 0) =>
+        {
+            return None;
+        }
+        Table::Mbr(m) if m.parts.iter().any(|p| p.ptype == 0x42) => (Unshown::Dynamic, n),
+        Table::Mbr(_) => (Unshown::Unread("an MBR"), n),
+    };
+    (n > 0).then_some((why, n))
+}
+
+/// Has udev look at every disk again: a multipath path's rules hid it.
+pub const TRIGGER: &str = "udevadm trigger --settle --subsystem-match=block";
+
+impl Unshown {
+    /// Of a disk whose table has N partitions: what is wrong, and what can
+    /// be done.  PATHS: the disk's /dev path, and its other ones, whose
+    /// tables weren't read either.
+    pub fn says(&self, n: usize, paths: &[&str]) -> (String, String) {
+        let dev = paths.first().copied().unwrap_or_default();
+        let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
+        let none = format!("so the kernel shows none of its {n} partition{s}");
+        let again = || {
+            let each: Vec<String> = paths
+                .iter()
+                .map(|p| format!("blockdev --rereadpt {p}"))
+                .collect();
+            format!(
+                "have the table read again ({}; then {TRIGGER})",
+                each.join("; ")
+            )
+        };
+        match self {
+            Self::Damaged { pmbr: true } => (
+                format!("the primary copy of its GPT is damaged and the backup copy is good, {none}"),
+                format!("`partx -u {dev}` shows {them} with nothing written to the disk; or repair the table"),
+            ),
+            Self::Damaged { pmbr: false } => (
+                format!("of its GPT only the backup copy at its end is left (its start was wiped or written over), {none}"),
+                "if anything on it is still wanted, repair the table".into(),
+            ),
+            Self::NoPmbr => (
+                format!("its GPT has no protective MBR, {none}"),
+                "if anything on it is still wanted, repair the table".into(),
+            ),
+            Self::Sector { made, here } => (
+                format!("its GPT was made for sectors of {made} bytes and here it has sectors of {here}, {none}"),
+                "attach the disk without the dock or enclosure it is in, which changes its sector size".into(),
+            ),
+            Self::Larger { last, sectors } => (
+                format!("its GPT was made for a larger disk (it goes to sector {last}, and the disk has {sectors}), {none}"),
+                "reading the table again doesn't help; connect the disk so that it has its full size".into(),
+            ),
+            Self::Dynamic => (
+                "it is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it".into(),
+                format!("if it has any, {}", again()),
+            ),
+            Self::Unread(kind) => (
+                format!("it has {kind} partition table with {n} partition{s} the kernel doesn't show"),
+                again(),
+            ),
+        }
+    }
+}
+
 impl Table {
     pub fn boot_code(&self) -> &[u8] {
         match self {
@@ -458,7 +594,8 @@ impl Table {
                 let hybrid: Vec<&MbrPart> = pmbr.parts.iter().filter(|p| p.ptype != 0xee).collect();
                 // One 0xEE entry in slot 1, as sfdisk writes it: load writes
                 // no entry of its own, so no CHS bytes are recorded.
-                let plain = matches!(pmbr.parts.as_slice(), [p] if p.ptype == 0xee && p.number == 1);
+                let plain =
+                    matches!(pmbr.parts.as_slice(), [p] if p.ptype == 0xee && p.number == 1);
                 let mut problems = pmbr.problems.clone();
                 problems.extend(gpt.problems.iter().cloned());
                 Obj::new()
@@ -480,7 +617,10 @@ impl Table {
                     .set("backup_lba", gpt.backup_lba)
                     // false when the disk is bigger than the table thinks: an
                     // image written to a bigger disk, or a grown VM disk.
-                    .set("backup_at_end", gpt.backup_lba.checked_add(1) == Some(total_sectors))
+                    .set(
+                        "backup_at_end",
+                        gpt.backup_lba.checked_add(1) == Some(total_sectors),
+                    )
                     .set(
                         "protective_mbr",
                         Obj::new()
@@ -951,7 +1091,10 @@ mod tests {
             Some(&Value::Bool(false))
         );
         // A plain protective MBR: sfdisk's to write, so no CHS recorded.
-        assert!(h.at(&["protective_mbr", "entries", "0", "chs_start"]).is_none());
+        assert!(
+            h.at(&["protective_mbr", "entries", "0", "chs_start"])
+                .is_none()
+        );
         assert_eq!(h.get("revision").and_then(Value::as_str), Some("1.0"));
         let p = t.partition_json(3, 512).unwrap().build();
         assert_eq!(

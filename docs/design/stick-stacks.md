@@ -502,9 +502,17 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - A disk with a partition table and none of its partitions is refused
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one
-  whose table is empty or only a protective MBR.  A GPT made for a larger
-  disk (the kernel refuses it whole) is named as that: reading the table
-  again doesn't help.
+  whose table is empty or only a protective MBR.  All the disk's paths are
+  named at once.
+- A GPT the kernel doesn't take (`parttable::unshown`) is named by what is
+  wrong: its primary copy damaged and the backup good (`partx -u DISK` shows
+  the partitions with nothing written), made for another sector size (a dock)
+  or for a larger disk.  Refused the same, or with `--allow-uncovered` noted,
+  listed in `unmounted` (fstype `gpt`), and named in a `no_root` or
+  `fstab_device_missing`.  A GPT whose start is gone too (a wiped disk, more
+  often than not) is only noted.  The dump warns of each that it has none of
+  the disk's partitions, but not where the disk is held, mounted or holds
+  something as a whole.
 - An LV and a snapshot of it that LVM activates (no `k`) hold one
   filesystem twice: refused (`btrfs_copies`, `two_roots`), as nothing says
   which is wanted; removing it or `lvchange --setactivationskip y` is the

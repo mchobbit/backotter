@@ -1711,15 +1711,17 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   opened volume group's name.  For one with the installed system's own
   system ID, worked out from its LVM configuration, hostname and machine
   ID, or where that can't be, a nofail line doesn't count: the installed
-  system mounts it).
+  system mounts it.  Likewise a disk, `fstype` `gpt`, whose GPT the kernel
+  doesn't take).
 - Refusals, exit 1, everything opened closed again (`closed`,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk
   with a BACKOTTER partition), `in_use` (anything mounted or open on it, a
   multipath map too), `partitions_unread` (a partition table none of whose
   partitions the kernel shows: a multipath path taken back without
-  `blockdev --rereadpt`, a GPT made for a larger disk, a Windows dynamic
-  disk),
+  `blockdev --rereadpt`, a Windows dynamic disk; without
+  `--allow-uncovered` also a GPT the kernel doesn't take: its primary copy
+  damaged, made for another sector size or for a larger disk),
   `altroot_unsafe`, `already_open` (a state file is there: close first;
   the other open's things are left alone), `busy` (another `source open`
   or `close` is running: each holds `/run/bko-holt/source.json.lock`

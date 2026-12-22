@@ -70,6 +70,7 @@ mod ubuntu_core;
 mod ugrd;
 mod ultramarine;
 mod unbacked;
+mod unshown;
 mod vanilla;
 mod zfs_root;
 mod zfsbootmenu;

@@ -2254,9 +2254,11 @@ fn warn_unmounted(
 /// a bcache backing or cache device, an XFS with a realtime section.  The
 /// files are backed up as usual; it is the restore of the layout that
 /// can't be done.  A firmware RAID container is said through its volumes.
-/// Also a LUKS2 container whose metadata can't be read, so that load doesn't
-/// know what it was.
-fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
+/// Also a LUKS2 container whose metadata can't be read (load's
+/// `luks_unread`), unless its header is one of KEPT (`storage.luks_headers`),
+/// which load writes back whole.  One that isn't open load doesn't make at
+/// all, and nothing in it is backed up.
+fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
     let mut all: Vec<&Value> = Vec::new();
     for sec in sections {
@@ -2308,11 +2310,29 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
                 }
             }
             Some("crypto_LUKS") => {
-                if let Some(e) = st(x, &["content", "json_error"]) {
-                    sys.warn(format!(
-                        "{n}'s LUKS2 metadata can't be read ({e}): the dump has neither its cipher, sector size and data offset nor its keyslots, tokens and flags, so bko-holt load can't make the container as it was; the files in it are backed up as usual"
-                    ));
+                let Some(e) = st(x, &["content", "json_error"]) else {
+                    continue;
+                };
+                if kept
+                    .iter()
+                    .any(|h| h.str_at(&["device"]) == Some(n.as_str()))
+                {
+                    continue;
                 }
+                let n = crate::load::unrecognised::called(x, &n);
+                let open = x
+                    .get("holders")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                sys.warn(if open {
+                    format!(
+                        "{n}: its LUKS2 header's metadata can't be read ({e}), so what the container was made with (its cipher, sector size, keyslots, tokens and the like) isn't in the dump: bko-holt load refuses this layout unless given --accept-luks-defaults {n}, which makes it with cryptsetup's defaults; check that header (cryptsetup luksDump), then dump and back up again; the files mounted from it are backed up as usual"
+                    )
+                } else {
+                    format!(
+                        "{n}: its LUKS2 header's metadata can't be read ({e}), and the container isn't open: nothing in it is backed up; check that header (cryptsetup luksDump)"
+                    )
+                });
             }
             _ => {}
         }
@@ -3282,7 +3302,7 @@ pub fn build_with(
         }
     }
     warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
-    warn_unbuildable(sys, &[&disks, &md, &dm]);
+    warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
@@ -5039,7 +5059,7 @@ mod tests {
     /// what it says, so it warns (only `json_error` said it).
     #[test]
     fn unreadable_luks2_metadata_is_warned_of() {
-        let warned = |bad: bool| {
+        let warned = |bad: bool, open: bool| {
             let mut luks =
                 crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", "");
             if bad {
@@ -5052,6 +5072,9 @@ mod tests {
             let t = crate::testutil::Tree::new("luks2-unreadable");
             t.disk("sda", "8:0", &img, 512)
                 .partition("sda", "sda1", "8:1", 1, 8, sectors, &img);
+            if open {
+                t.file("/sys/block/sda/sda1/holders/dm-0", "");
+            }
             let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
             build_only(&s, None, "2026-12-22T00:00:00Z", &[])
                 .get("warnings")
@@ -5059,17 +5082,41 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .filter(|w| w.contains("LUKS2 metadata"))
+                .filter(|w| w.contains("LUKS2 header's metadata"))
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         };
-        assert!(warned(false).is_empty());
-        let w = warned(true);
+        assert!(warned(false, true).is_empty());
+        let w = warned(true, true);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].starts_with("sda1's LUKS2 metadata can't be read (unexpected character at 0)"),
+            w[0].starts_with(
+                "sda1: its LUKS2 header's metadata can't be read (unexpected character at 0)"
+            ) && w[0].contains("refuses this layout unless given --accept-luks-defaults sda1,")
+                && w[0].contains("backed up as usual"),
             "{w:?}"
         );
+        // Not open: load makes no container, and no file of it is there.
+        let w = warned(true, false);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("nothing in it is backed up")
+                && !w[0].contains("--accept-luks-defaults")
+                && !w[0].contains("as usual"),
+            "{w:?}"
+        );
+        // A kept header is written back whole: nothing to say.
+        let dev = crate::json::parse(
+            r#"{"name":"sda1","holders":["dm-0"],"content":{"type":"crypto_LUKS","version":"2","json_error":"x"}}"#,
+        )
+        .unwrap();
+        let kept = crate::json::parse(r#"{"device":"sda1","file":"f"}"#).unwrap();
+        let t = crate::testutil::Tree::new("luks2-kept");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        warn_unbuildable(&s, &[std::slice::from_ref(&dev)], &[kept]);
+        assert_eq!(s.warnings(), Vec::<String>::new());
+        warn_unbuildable(&s, &[&[dev]], &[]);
+        assert_eq!(s.warnings().len(), 1);
     }
 
     /// fstab's UUID= and LABEL= of a filesystem no probe knows (`ReiserFS`

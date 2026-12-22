@@ -192,6 +192,8 @@ pub const LACKS_ONLY_DISK: &str = "leave alone every disk but the ones chosen fo
 pub const LACKS_WIPE_SECRET: &str = "wipe the passwords and keys typed here before the restored system runs anything (--wipe-secret)";
 /// `ssh_key`: `--ssh-key`.
 pub const LACKS_SSH_KEY: &str = "restore from an sftp server (--ssh-key)";
+/// `repo_file`: `--repo-file`.
+pub const LACKS_REPO_FILE: &str = "restore from a REST server that wants a login (--repo-file)";
 /// `fit_per_disk`: load's `--fit`.
 pub const LACKS_FIT: &str = "fit the old layout to each new disk's own size (--fit)";
 /// `fit_fill_lv`: load's `--fit DISK=fill-lv`.
@@ -204,6 +206,7 @@ pub fn lacks_words(f: &str) -> &'static str {
         "only_disk" => LACKS_ONLY_DISK,
         "wipe_secret" => LACKS_WIPE_SECRET,
         "ssh_key" => LACKS_SSH_KEY,
+        "repo_file" => LACKS_REPO_FILE,
         "fit_per_disk" => LACKS_FIT,
         "fit_fill_lv" => LACKS_FIT_FILL_LV,
         _ => LACKS_OTHER,
@@ -224,6 +227,13 @@ pub fn holt_no_sftp_what(name: &str, url: &str) -> String {
 }
 pub const HOLT_NO_SFTP_WHY: &str = "This stick's bko-holt is older than its bko-rescue: it can't reach an sftp server (--ssh-key), so every restore from one would fail before it began.  Nothing has been written.";
 pub const HOLT_NO_SFTP_TODO: &str = "Use a stick whose bko-holt and bko-rescue were made together, or a copy of the backups on a disk or a REST server (type its address).";
+/// `repo_file`: a rest-server that wants a login (bko-backup.md, BB12).
+pub const HOLT_NO_LOGIN_TITLE: &str = "this stick can't log in to a REST server";
+pub fn holt_no_login_what(name: &str, url: &str) -> String {
+    format!("{name}'s backups are at {url}, a REST server that wants a login, and this stick's bko-holt is too old to log in to one.")
+}
+pub const HOLT_NO_LOGIN_WHY: &str = "This stick's bko-holt is older than its bko-rescue: it can't be given a server's login (--repo-file), so every restore from this one would fail before it began.  Nothing has been written.";
+pub const HOLT_NO_LOGIN_TODO: &str = "Use a stick whose bko-holt and bko-rescue were made together, or a copy of the backups on a disk or a REST server without a login (type its address).";
 pub const STARTING: &str = "Reading this stick's settings.";
 /// Every screen's, in a dry run (rescue-tui.md, "Dry run").
 pub const DRY_RUN_BANNER: &str = "DRY RUN: nothing will be written";
@@ -1764,6 +1774,21 @@ pub fn login_text(host: &str, user: &str) -> String {
     format!("bko-rescue logs in to {host} with an SSH key, never a password.  Type the path of the private key file that logs in as {user} (one without a passphrase), for example on a USB stick mounted from the shell:")
 }
 pub const LOGIN_AFTER: &str = "The key is copied into this session's memory, used only to read the backups, and wiped when bko-rescue ends.  An empty field: root's own keys only.";
+// A rest-server that wants a login (restlogin.rs).
+pub fn rest_login_text(name: &str, host: &str, user: &str) -> String {
+    format!("{name}'s backups are on {host}, which wants a login: the password of its user {user}.")
+}
+pub const REST_LOGIN_TYPE: &str = "Type the server's password:";
+pub const REST_LOGIN_TYPE_PLAIN: &str = "Type the server's password, or press Enter alone for other choices:";
+pub const REST_LOGIN_AFTER: &str = "This is the server's password, not the backup's: that one is asked for next.  It is kept in this session's memory only, and wiped when bko-rescue ends.";
+pub const REST_LOGIN_TOO_LONG: &str = "The address with this password in it is too long to use.";
+pub fn rest_refused_why(user: &str) -> String {
+    format!("The server refused the login as {user} (it then says no more than that nothing is there), or there's no repository at that address: it may be typed wrong, or the backups were moved.")
+}
+pub const REST_REFUSED_TODO: &str = "Type the server's password again.  If the address is wrong, go back to the first screen and type it, as written on the sheet from when the backups were set up.";
+pub const REST_NO_LOGIN_WHY: &str = "The server answered, but gave no repository at that address: it may be typed wrong, the backups were moved, or the server wants a login.";
+pub const REST_NO_LOGIN_TODO: &str = "Type the address again, as written on the sheet from when the backups were set up.  For a server that wants a login, put its user's name in the address: rest:https://NAME@server/folder.";
+pub const BTN_LOG_IN_AGAIN: &str = "Log in again";
 pub const KEY_NOT_ABSOLUTE: &str = "Type the whole path, from /.";
 pub const KEY_UNREADABLE: &str = "That file can't be read.";
 pub const KEY_TOO_BIG: &str = "That file is too big to be a key.";
@@ -1941,7 +1966,7 @@ pub const ALL: &[&str] = &[
     RECOVERY_PLAIN, RECOVERY_AFTER, RECOVERY_CHECKING, RECOVERY_SUM, RECOVERY_NOT_IT, RECOVERY_PROBLEM_TITLE, WHICH_TITLE,
     WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, SNAPSHOT_NO_PATH, NEWEST_UNCHECKED, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
     WHAT_HAPPENED, WHY, TODO, BTN_REPORT, BTN_RAW, BTN_NETWORK, BTN_MACHINE, RAW_TITLE, UNREACHABLE_WHY, UNREACHABLE_TODO,
-    UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,
+    UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, REST_LOGIN_AFTER, REST_LOGIN_TOO_LONG, REST_REFUSED_TODO, REST_NO_LOGIN_WHY, REST_NO_LOGIN_TODO, REST_LOGIN_TYPE, REST_LOGIN_TYPE_PLAIN, BTN_LOG_IN_AGAIN, HOLT_NO_LOGIN_TITLE, HOLT_NO_LOGIN_WHY, HOLT_NO_LOGIN_TODO, LACKS_REPO_FILE, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,
     MISMATCH_TODO, MISMATCH_TITLE, ERROR_WHY, ERROR_TODO, ERROR_TITLE, UNREADABLE_LIST, MAKING_REPORT_TITLE, MAKING_REPORT,
     REPORT_TITLE, REPORT_DRY_RUN, REPORT_GITHUB, REPORT_REDACTED, REPORT_PRIVATE, BTN_VIEW, BTN_ADVANCED,
     REPORT_FAILED_TITLE, REPORT_FAILED, REPORT_NO_STRIP, VIEW_TITLE, ADVANCED_TITLE, ADVANCED_TEXT, ADVANCED_WARN, ADVANCED_PLAIN, TYPE_YES,
@@ -1997,6 +2022,9 @@ mod tests {
             hostkey_title("nas.local"),
             hostkey_text("nas.local", "SHA256:x", "/etc/ssh/ssh_host_ed25519_key.pub"),
             login_title("nas.local"),
+            rest_login_text("lovelace", "nas.local", "m"),
+            rest_refused_why("m"),
+            holt_no_login_what("lovelace", "rest:https://m@nas.local/lovelace"),
             login_text("nas.local", "root"),
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),

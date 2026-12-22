@@ -37,6 +37,7 @@ pub mod pending;
 pub mod plan;
 pub mod repo;
 pub mod report;
+pub mod restlogin;
 pub mod restore;
 pub mod review;
 pub mod scan;
@@ -93,6 +94,9 @@ pub const WIPE_SECRET_FEATURES: &[&str] = &["wipe_secret", "stick_boot_default"]
 /// 49): every restore from an sftp server needs it.  No older feature
 /// implies it.
 pub const SSH_KEY_FEATURES: &[&str] = &["ssh_key"];
+/// `--repo-file`: a rest-server whose address holds a login (bko-backup.md,
+/// BB12).  No older feature implies it.
+pub const REPO_FILE_FEATURES: &[&str] = &["repo_file"];
 
 /// The api document's schema this reads, and the documents it needs.
 pub const API_SCHEMA: u64 = 1;
@@ -284,6 +288,9 @@ pub struct App {
     /// the bug report's strip file).
     pub(crate) ssh_key: Option<PathBuf>,
     pub(crate) ssh_key_typed: String,
+    /// A rest-server's address as the stick has it, and the session's 0600
+    /// file with the same address and its login's password (restlogin.rs).
+    pub(crate) rest_login: Option<(String, PathBuf)>,
     /// A run's `keys_done` wiped the session's secrets (holt-json.md's open
     /// question 25, approved 2026-12-10 by the user): the password, the ssh
     /// key and the passphrases are gone, and the runs after it (Try again,
@@ -407,6 +414,9 @@ pub struct App {
     /// and 50): it takes `--ssh-key` and an sftp repository.  Without it
     /// Repository stops at an sftp address, before anything is typed.
     pub(crate) holt_ssh_key: bool,
+    /// Its api document lists `repo_file`: it takes `--repo-file`.  Without
+    /// it Repository stops at a rest-server's address with a login.
+    pub(crate) holt_repo_file: bool,
     /// The Restore: its runs, the one running, how they ended.
     pub(crate) restore: Option<restore::Restore>,
     /// Files a bug report attaches (a failed run's events).
@@ -455,6 +465,7 @@ impl App {
             password: None,
             ssh_key: None,
             ssh_key_typed: String::new(),
+            rest_login: None,
             secrets_wiped: false,
             key_retry: None,
             need_keys: Vec::new(),
@@ -500,6 +511,7 @@ impl App {
             lv_refused: Vec::new(),
             holt_since: false,
             holt_ssh_key: false,
+            holt_repo_file: false,
             restore: None,
             attach: Vec::new(),
             watch: pending::Watch::default(),
@@ -583,6 +595,7 @@ impl App {
             FIT_FEATURE => self.fit_per_disk,
             FIT_FILL_LV_FEATURE => self.fit_fill_lv,
             "ssh_key" => self.holt_ssh_key,
+            "repo_file" => self.holt_repo_file,
             "only_disk" | "wipe_secret" => self.version.is_some(),
             _ => false,
         }
@@ -669,6 +682,7 @@ impl App {
                 self.fit_fill_lv = a.fit_fill_lv;
                 self.holt_since = a.holt_since;
                 self.holt_ssh_key = a.ssh_key;
+                self.holt_repo_file = a.repo_file;
             }
             Err(why) => return self.holt_problem(ui, why),
         }
@@ -866,6 +880,9 @@ impl App {
         if let Some(p) = self.password.take() {
             sys::wipe_file(&p);
         }
+        if let Some((_, f)) = self.rest_login.take() {
+            sys::wipe_file(&f);
+        }
         self.tries = 0;
         self.snaps.clear();
         self.snap = None;
@@ -963,6 +980,12 @@ impl App {
     pub(crate) fn ssh_key_for(&self, url: &str) -> Option<PathBuf> {
         repo::sftp(url)?;
         self.ssh_key.clone()
+    }
+
+    /// The file bko-holt (`--repo-file`) and rustic-bko read URL from: the
+    /// session's, once URL's login was typed; None for any other address.
+    pub(crate) fn repo_file_for(&self, url: &str) -> Option<PathBuf> {
+        self.rest_login.as_ref().filter(|(u, _)| u == url).map(|(_, f)| f.clone())
     }
 
     /// The chosen snapshot's one path when it isn't `/`: an old stick's
@@ -1407,6 +1430,11 @@ impl App {
         if repo::sftp(&t.place.url).is_some() && !self.holt_ssh_key {
             return self.problem(ui, Problem::holt_no_sftp(&t));
         }
+        // A login a bko-holt without `repo_file` can't be given.
+        let login = restlogin::login(&t.place.url);
+        if login.is_some() && !self.holt_repo_file {
+            return self.problem(ui, Problem::holt_no_login(&t));
+        }
         // An sftp server's key, before anything is typed (hostkey.rs).
         if let Some(g) = self.host_key(ui, &t) {
             return g;
@@ -1415,6 +1443,11 @@ impl App {
             if let Some(g) = self.offer(ui) {
                 return g;
             }
+        }
+        // A rest-server's login first, its password apart from the
+        // repository's.
+        if let Some(l) = login.filter(|_| self.repo_file_for(&t.place.url).is_none()) {
+            return self.rest_password(ui, &t, &l);
         }
         if std::mem::take(&mut self.retry_open) && self.password.is_some() {
             return self.open(ui, &t);
@@ -1539,7 +1572,8 @@ impl App {
         let place = t.place.host.as_deref().unwrap_or(&t.place.url).to_string();
         let shown = Clean::line(&place, cap::HOSTNAME);
         let key = self.ssh_key.clone();
-        let c = repo::cmd(&rustic, &t.place.url, &pw, &["cat", "config"], repo::CONFIG_MAX, key.as_deref());
+        let login = self.repo_file_for(&t.place.url);
+        let c = repo::cmd(&rustic, &t.place.url, &pw, &["cat", "config"], repo::CONFIG_MAX, key.as_deref(), login.as_deref());
         let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening(t.name.as_str(), shown.as_str())), c) {
             Ok(x) => x,
             Err(g) => return g,
@@ -1558,7 +1592,7 @@ impl App {
             repo::IdCheck::Differs => return self.problem(ui, Problem::repo(Code::IdMismatch, t, None)),
             repo::IdCheck::CantCheck => return self.problem(ui, Problem::repo(Code::IdMismatch, t, Some(s::id_unchecked(t.name.as_str())))),
         }
-        let c = repo::cmd(&rustic, &t.place.url, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, key.as_deref());
+        let c = repo::cmd(&rustic, &t.place.url, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, key.as_deref(), login.as_deref());
         let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::listing(t.name.as_str())), c) {
             Ok(x) => x,
             Err(g) => return g,
@@ -1625,7 +1659,7 @@ impl App {
         for (j, f) in st.machines.iter().enumerate() {
             let Some(place) = repo::place(&f.repo) else { continue };
             let mt = Target { name: f.name(), place, repository_id: None };
-            let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX, self.ssh_key.as_deref());
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX, self.ssh_key.as_deref(), None);
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening_store(mt.name.as_str(), disk.as_str())), c) {
                 Ok(x) => x,
                 Err(g) => return g,
@@ -1638,7 +1672,7 @@ impl App {
                 }
                 None => {}
             }
-            let c = repo::cmd(&rustic, &f.repo, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, self.ssh_key.as_deref());
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, self.ssh_key.as_deref(), None);
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::listing(mt.name.as_str())), c) {
                 Ok(x) => x,
                 Err(g) => return g,
@@ -1820,6 +1854,9 @@ impl App {
     /// password kept is tried again.
     fn login(&mut self, ui: &mut dyn Ui) -> Go {
         let Some(t) = self.target() else { return Go::Back };
+        if let Some(l) = restlogin::login(&t.place.url) {
+            return self.rest_password(ui, &t, &l);
+        }
         let Some(sf) = repo::sftp(&t.place.url) else { return Go::Back };
         let host = Clean::line(&sf.host, cap::HOSTNAME);
         let user = sf.user.clone().unwrap_or_else(|| "root".to_string());
@@ -1851,6 +1888,50 @@ impl App {
                     }
                 }
             }
+            a => Go::of(a),
+        }
+    }
+
+    /// A rest-server's login L: its password, typed on a screen of its own
+    /// (rescue-screens.md, "A server that wants a login"), kept with the
+    /// address in the session's 0600 file (restlogin.rs).  From Repository,
+    /// before the repository's password; from a problem's < Log in again >,
+    /// after which the password kept is tried again.
+    fn rest_password(&mut self, ui: &mut dyn Ui, t: &Target, l: &restlogin::Login) -> Go {
+        let host = Clean::line(&l.host, cap::HOSTNAME);
+        let user = Clean::line(&l.user, cap::HOSTNAME);
+        let full = ui.full_screen();
+        let mut text = s::rest_login_text(t.name.as_str(), host.as_str(), user.as_str());
+        text.push_str("\n\n");
+        text.push_str(if full { s::REST_LOGIN_TYPE } else { s::REST_LOGIN_TYPE_PLAIN });
+        let mut d = Password::new(Chrome::ours(s::SCR_REPOSITORY, &s::login_title(host.as_str())), Clean::text(&text, cap::PROBLEM));
+        d.after = Clean::text(&format!("{}\n\n{}", s::REST_LOGIN_AFTER, self.keyboard_line()), cap::PROBLEM);
+        d.buttons = vec![Button::ok()];
+        if self.keyboard.can_change {
+            d.buttons.push(Button::other(s::BTN_KEYBOARD, None, B_KEYBOARD));
+        }
+        d.buttons.push(Button::back());
+        match ui.password(&d) {
+            Answer::Ok(secret) => {
+                if secret.is_empty() {
+                    return Go::Stay;
+                }
+                let kept = match restlogin::Address::new(&t.place.url, &secret) {
+                    Some(a) => self.session.bytes_file(restlogin::FILE, a.bytes()).map_err(|e| e.to_string()),
+                    None => Err(s::REST_LOGIN_TOO_LONG.to_string()),
+                };
+                drop(secret);
+                match kept {
+                    Ok(f) => self.rest_login = Some((t.place.url.clone(), f)),
+                    Err(e) => return self.failed_here(ui, s::SESSION_FAILED, &e),
+                }
+                if self.step == Step::Login {
+                    self.retry_open = true;
+                    return Go::Back;
+                }
+                Go::Stay
+            }
+            Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             a => Go::of(a),
         }
     }
@@ -2347,7 +2428,7 @@ impl Problem {
             ),
             Code::Error | Code::WrongPassword => (s::ERROR_TITLE, s::error_what(name), s::ERROR_WHY, s::ERROR_TODO, Vec::new(), true),
         };
-        Problem {
+        let mut p = Problem {
             code: code.name(),
             screen: s::SCR_REPOSITORY,
             title: title.to_string(),
@@ -2357,7 +2438,24 @@ impl Problem {
             fixes,
             again,
             back: None,
+        };
+        // A rest-server: rustic-bko says "no repository" of a login it was
+        // refused too, so both are said, and the login can be typed again.
+        if matches!(code, Code::NotFound | Code::LoginFailed) && t.place.url.starts_with("rest:") {
+            match restlogin::login(&t.place.url) {
+                Some(l) => {
+                    p.why = s::rest_refused_why(Clean::line(&l.user, cap::HOSTNAME).as_str());
+                    p.todo = s::REST_REFUSED_TODO.to_string();
+                    // Its one fix: no room for < Type a location > too.
+                    p.fixes = vec![(s::BTN_LOG_IN_AGAIN.to_string(), Go::To(Step::Login))];
+                }
+                None => {
+                    p.why = s::REST_NO_LOGIN_WHY.to_string();
+                    p.todo = s::REST_NO_LOGIN_TODO.to_string();
+                }
+            }
         }
+        p
     }
 
     /// A command line this bko-holt would refuse, for want of api feature
@@ -2394,6 +2492,21 @@ impl Problem {
             fixes: vec![(s::BTN_TYPE_LOCATION.to_string(), Go::To(Step::Location)), (s::BTN_MACHINE.to_string(), Go::Reset(Step::Machine))],
             again: false,
             back: Some(Go::Back),
+        }
+    }
+
+    /// A rest-server's address with a login, and a bko-holt that can't be
+    /// given one (no `repo_file` in its api: bko-backup.md, BB12), as
+    /// `holt_no_sftp`.
+    pub(crate) fn holt_no_login(t: &Target) -> Problem {
+        let url = Clean::line(&t.place.url, cap::LINE).as_str().to_string();
+        Problem {
+            title: s::HOLT_NO_LOGIN_TITLE.to_string(),
+            code: "holt_no_login",
+            what: s::holt_no_login_what(t.name.as_str(), &url),
+            why: s::HOLT_NO_LOGIN_WHY.to_string(),
+            todo: s::HOLT_NO_LOGIN_TODO.to_string(),
+            ..Problem::holt_no_sftp(t)
         }
     }
 
@@ -2607,6 +2720,8 @@ pub(crate) struct Api {
     /// `--only-disk` and, in a run that may write, `--wipe-secret` are
     /// needed by every restore: without them `api` refuses.
     pub ssh_key: bool,
+    /// It takes `--repo-file` (`REPO_FILE_FEATURES`).
+    pub repo_file: bool,
 }
 
 /// `--version --json`: its version, its RUN_DIR and what of the later
@@ -2648,8 +2763,8 @@ pub(crate) fn api(x: &Output, dry_run: bool) -> Result<Api, String> {
     if !dry_run && !any(WIPE_SECRET_FEATURES) {
         return Err(s::holt_lacks(s::LACKS_WIPE_SECRET));
     }
-    let ssh_key = any(SSH_KEY_FEATURES);
-    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk, fit_fill_lv, holt_since, ssh_key })
+    let (ssh_key, repo_file) = (any(SSH_KEY_FEATURES), any(REPO_FILE_FEATURES));
+    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk, fit_fill_lv, holt_since, ssh_key, repo_file })
 }
 
 /// The recovery document's verdict, in words.

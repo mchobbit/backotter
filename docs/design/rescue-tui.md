@@ -637,7 +637,8 @@ screen: the type system says so.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
     question 25; approved 2026-12-10 by the user, built 2026-12-10): every
     committing run hands bko-holt the session's `password`,
-    `recovery-password`, `ssh-key` and every `kN` there as `--wipe-secret
+    `recovery-password`, `ssh-key`, `repo-url` (a REST address with its
+    login, BB12) and every `kN` there as `--wipe-secret
     FILE` (`sys::secret_files`), and bko-holt's boot stage wipes them with
     its own keys right after its key steps, so they are gone before
     anything runs from the restored system whatever bko-rescue is doing

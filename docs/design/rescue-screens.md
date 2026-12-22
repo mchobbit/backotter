@@ -496,6 +496,28 @@ The screens say "your backups" and name the place.
   only.  The path typed goes in the bug report's strip file; the key's
   bytes go nowhere else.  The keyboard offer comes before the password.
 
+### A server that wants a login
+
+Built 2026-12-22 (bko-backup.md, BB12).  A REST address with a user's name
+in it (`rest:https://NAME@nas.local/lovelace`: system.json's, or typed)
+gets a screen of its own before the backup password's: "Log in to
+nas.local", one unseen field, "Type the server's password:" (golden
+`app-rest-login`).
+
+- The address with the password in it (percent-encoded) is `repo-url` in
+  the session's directory (0600), one of the secret files: wiped at
+  bko-holt's `--wipe-secret` and when the session ends.  bko-holt gets its
+  path (`--repo-file`), rustic-bko its text in `RUSTIC_REPOSITORY`.  It is
+  never in an argument, a log, the bug report or on the stick, which keep
+  the address with the user's name only.
+- rustic-bko says no more of a refused login (401) than that nothing is
+  there, so it is `repo_not_found` ("no backups at that address"), whose
+  words name both, with < Log in again > (golden `app-problem-rest-login`).
+- An address without a user's name on a server that wants one ends in the
+  same problem, which says to type `NAME@` in it.  A typed address with a
+  password in it is still refused.
+- Another address drops the login.
+
 ### The keyboard offer
 
 Shown once, before the first password is typed (the login for nas.local
@@ -2104,6 +2126,8 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   its first plan).  Shown on Repository before the host key or a
   password.  Fix: Type a location (a copy on a disk or a REST server),
   Another machine; Shell, Report, Back.  No Try again.
+- `holt_no_login` (bko-backup.md, BB12): the same for a REST address with a
+  login and a bko-holt without `repo_file` in its api.
 
 ### With a fix: the disk is a little smaller
 

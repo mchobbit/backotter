@@ -212,16 +212,21 @@ pub fn sftp_env(s: &Sftp, key: Option<&Path>) -> Vec<(String, String)> {
 
 /// rustic-bko's command line for `what` (`cat config`, `snapshots
 /// --json`) on the repository; an sftp one's through opendal, with the
-/// key file the user gave, if any (`sftp_env`).
-pub fn cmd(rustic: &Path, url: &str, password_file: &Path, what: &[&str], max: usize, key: Option<&Path>) -> Cmd {
+/// key file the user gave, if any (`sftp_env`).  With LOGIN, the session's
+/// file with a rest-server's address and its login's password, no address
+/// is in the arguments: rustic-bko reads it from its environment
+/// (`Cmd::repo_file`).
+pub fn cmd(rustic: &Path, url: &str, password_file: &Path, what: &[&str], max: usize, key: Option<&Path>, login: Option<&Path>) -> Cmd {
     let sf = sftp(url);
     let repo = if sf.is_some() { SFTP_REPOSITORY } else { url };
-    let mut a: Vec<OsString> = vec!["--repository".into(), repo.into(), "--password-file".into(), password_file.as_os_str().to_owned(), "--no-progress".into()];
+    let mut a: Vec<OsString> = if login.is_none() { vec!["--repository".into(), repo.into()] } else { Vec::new() };
+    a.extend(["--password-file".into(), password_file.as_os_str().to_owned(), "--no-progress".into()]);
     a.extend(what.iter().map(OsString::from));
     let mut c = Cmd::new(rustic, a);
     if let Some(s) = &sf {
         c.env = sftp_env(s, key);
     }
+    c.repo_file = login.map(Path::to_path_buf);
     c.stdout_max = max;
     c.timeout_ms = RUN_MS;
     c
@@ -444,7 +449,7 @@ mod tests {
         assert_eq!(sftp("rest:http://h/x"), None);
         assert_eq!(sftp("/srv/x"), None);
         let pw = Path::new("/run/bko-rescue/s-1-0/password");
-        let c = cmd(Path::new("/r"), "sftp://nas.local/backotter/lovelace", pw, &["cat", "config"], 10, None);
+        let c = cmd(Path::new("/r"), "sftp://nas.local/backotter/lovelace", pw, &["cat", "config"], 10, None, None);
         assert_eq!(c.line(), "/r --repository opendal:sftp --password-file /run/bko-rescue/s-1-0/password --no-progress cat config");
         assert_eq!(
             c.env,
@@ -452,11 +457,11 @@ mod tests {
         );
         // A bare IPv6 address: opendal's ssh takes the port after the last
         // colon, so the port is always written.
-        let c = cmd(Path::new("/r"), "sftp://bko@[fd00::5]/x", pw, &["snapshots"], 10, Some(Path::new("/run/k/ssh-key")));
+        let c = cmd(Path::new("/r"), "sftp://bko@[fd00::5]/x", pw, &["snapshots"], 10, Some(Path::new("/run/k/ssh-key")), None);
         let env: Vec<String> = c.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(env, ["OPENDAL_ENDPOINT=ssh://fd00::5:22", "OPENDAL_ROOT=/x", "OPENDAL_KNOWN_HOSTS_STRATEGY=strict", "OPENDAL_USER=bko", "OPENDAL_KEY=/run/k/ssh-key"]);
         // Anything else as it was, no variables.
-        let c = cmd(Path::new("/r"), "rest:https://b.example/x", pw, &["cat", "config"], 10, Some(Path::new("/k")));
+        let c = cmd(Path::new("/r"), "rest:https://b.example/x", pw, &["cat", "config"], 10, Some(Path::new("/k")), None);
         assert!(c.line().contains("--repository rest:https://b.example/x") && c.env.is_empty());
     }
 

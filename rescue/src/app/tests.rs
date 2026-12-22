@@ -107,6 +107,9 @@ struct Seen {
     /// The server takes only a key: rustic-bko without OPENDAL_KEY is
     /// refused.
     needs_key: bool,
+    /// The rest-server wants a login: rustic-bko finds no repository but
+    /// at this address, from its environment (`Cmd::repo_file`).
+    rest_address: Option<String>,
     /// `ssh-keygen -y` can't read the key without a passphrase.
     key_has_passphrase: bool,
     /// The key files `ssh-keygen -y` was given: path, mode, bytes.
@@ -313,6 +316,7 @@ impl Fake {
         a.iter().enumerate().find_map(|(i, x)| {
             let ok = match x.as_str() {
                 "--ssh-key" => has(&["ssh_key"]),
+                "--repo-file" => has(&["repo_file"]),
                 "--wipe-secret" => has(&["wipe_secret", "stick_boot_default"]),
                 "--only-disk" => has(&["only_disk", "open_stage", "fit_per_disk"]),
                 "--fit" => has(&["fit_per_disk"]) && (!a.get(i + 1).is_some_and(|v| v.ends_with("=fill-lv")) || has(&["fit_fill_lv"])),
@@ -498,7 +502,18 @@ impl Fake {
                         return Output { code: Some(1), stderr: e.into_bytes(), ..Output::default() };
                     }
                 }
-                let pf = PathBuf::from(&a[3]);
+                if let Some(want) = self.seen.borrow().rest_address.clone() {
+                    let given = c.repo_file.as_ref().map(|f| {
+                        assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+                        fs::read_to_string(f).unwrap()
+                    });
+                    assert_eq!(given.is_some(), !a.contains(&"--repository".to_string()), "{a:?}");
+                    if given != Some(want) {
+                        // As rustic-bko says of a 401 (its REST backend).
+                        return Output { code: Some(1), stderr: b"error: No repository config file found for `rest:http://REDACTED`.\n".to_vec(), ..Output::default() };
+                    }
+                }
+                let pf = PathBuf::from(&a[a.iter().position(|x| x == "--password-file").unwrap() + 1]);
                 let mode = fs::metadata(&pf).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
                 self.seen.borrow_mut().password_files.push((pf.clone(), mode));
                 let pw = fs::read(&pf).unwrap_or_default();
@@ -571,6 +586,11 @@ impl Fake {
             a.drain(i..i + 2);
         }
         self.seen.borrow_mut().wipe_secrets.push(wiped);
+        // The scenarios were recorded with --repo: --repo-file is matched in
+        // its place.
+        for x in a.iter_mut().filter(|x| *x == "--repo-file") {
+            *x = "--repo".into();
+        }
         self.call(&a)
     }
 
@@ -1435,7 +1455,7 @@ fn a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen() {
     // With ssh_key it would run: the guard asks nothing else of this load.
     t.app.holt_ssh_key = true;
     assert_eq!(t.app.holt_lack(&HoltCmd::Load(&l)), None);
-    for f in ["only_disk", "wipe_secret", "ssh_key", "fit_per_disk", "fit_fill_lv"] {
+    for f in ["only_disk", "wipe_secret", "ssh_key", "repo_file", "fit_per_disk", "fit_fill_lv"] {
         assert_ne!(s::lacks_words(f), s::LACKS_OTHER, "{f}");
         assert!(s::lacks_words(f).contains("(--"), "{f}: the flag named");
     }
@@ -5175,6 +5195,7 @@ mod found;
 mod haiku;
 
 // An sftp repository: the host-key screen and the key file: tests/sftp.rs.
+mod rest;
 mod sftp;
 
 // The app under --ui=pipe, against the scripted Ui: tests/pipe.rs.

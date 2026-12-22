@@ -34,6 +34,10 @@ case "$(basename "$0"):$1" in
   og2:prove) if [ -n "$FAKE_PROVE_MISS" ]; then echo "og2 prove p1: MISSED"; exit 1; fi
              echo "og2 prove p1: found"; echo "og2 prove p2: found" ;;
   og2:dedup) mkdir -p "$OG2_ROOT/runs/$2" && printf 'sig\tverdict\n' > "$OG2_ROOT/runs/$2/findings.tsv" ;;
+  og2:findings) echo "og2 findings: 1, 0 without a verdict" ;;
+  og2:minimize) exit ${FAKE_MIN_RC:-0} ;;
+  farm-claim:show) echo "farm-claim show: free" ;;
+  farm-claim:release) echo "released" ;;
   og2:grind) echo $$ > "$FAKE_DIR/grind.pid" ;;
   og2:bundle) cat "$FAKE_DIR/bundles.json" ;;
   og2:fork-prompt) echo "PROMPT.md written" ;;
@@ -126,12 +130,16 @@ class OtterGrind2(unittest.TestCase):
 
     def base_args(self, **kw):
         a = {"label": "t1", "claim_owner": "mac-main", "report_by": "2026-12-20T15:00:00Z",
-             "handoff_ssh": "m@mac.local", "repo": self.fake, "work": self.work, "round": "rel17"}
+             "handoff_ssh": "m@mac.local", "repo": self.fake, "work": self.work, "round": "rel17",
+             "retry_pause_s": 0}
         a.update(kw)
         return a
 
     def run_world(self, args, answers=None, env=None):
         open(self.log, "w").close()
+        lw = os.path.join(self.work, "loop-wt", "testvm", "og2")        # the Start agent's worktree
+        os.makedirs(lw, exist_ok=True)
+        shutil.copy(os.path.join(self.fake, "testvm", "og2", "og2"), lw)
         w = {"env": dict({"FAKE_LOG": self.log, "FAKE_DIR": self.fdir}, **(env or {})),
              "answers": world_answers() if answers is None else answers}
         ap, wp, op = (os.path.join(self.tmp, n) for n in ("args.json", "world.json", "out.json"))
@@ -242,7 +250,10 @@ class OtterGrind2(unittest.TestCase):
         the calls each dry run makes; this one also reaches the lines review, a refix and the stop agent."""
         with open(SCRIPT) as f:
             src = re.sub(r"^\s*//.*$", "", f.read(), flags=re.M)
-        n = len(re.findall(r"\bagent\(", src))
+        # ask() starts agents (and a dead one once more, with the same options); only it calls agent() with them
+        self.assertEqual(sorted(re.findall(r"\bagent\([^)`]*", src)), ["agent(", "agent(how === 'same' ? prompt : AGAIN + prompt, "
+                                                                       "{ ...opts, label: ", "agent(prompt, opts"])
+        n = len(re.findall(r"\bask\((?!prompt,)", src)) + 1             # + its pause
         self.assertGreater(n, 0)
         self.assertEqual(len(re.findall(r"\bmodel: M_(?:LIGHT|WAIT), effort: E_LIGHT\b", src))
                          + len(re.findall(r"\bmodel: M_FIX, effort: E_FIX\b", src)), n)
@@ -278,7 +289,7 @@ class OtterGrind2(unittest.TestCase):
         take = stub.index(next(l for l in stub if l.startswith("farm-claim take --owner mac-main")))
         self.assertLess(pre[0], take)
         # a fresh prove run per launch: --canary rotates by the number of distinct canary runs
-        self.assertTrue(any(re.match(r"og2 prove --canary --host cinqcent --run og2-t1-prove-\d{8}T\d{6}Z$", l)
+        self.assertTrue(any(re.match(r"og2 prove --canary --host chopin,cinqcent,copland,cage,czerny,clementi --run og2-t1-prove-\d{8}T\d{6}Z$", l)
                             for l in stub), stub)
         self.assertLess(labels.index("prove:canary"), labels.index("c1:start"))
         # the grind: og2 grind with OtterGrind2's word, from loop-wt, after the t2 net
@@ -289,7 +300,13 @@ class OtterGrind2(unittest.TestCase):
         self.assertNotIn("--budgets", g)
         # collect, then og2 bundle
         self.assertTrue(any(l.startswith("og2 dedup og2-t1-c1") for l in stub))
-        self.assertTrue(any(l.startswith("og2 bundle 1 --run og2-t1-c1 --max-bundles 12 --json") for l in stub))
+        # collect, then the minimize window, then og2 bundle: the fixers start from its inputs (spec §5.3)
+        order = [next(i for i, l in enumerate(stub) if l.startswith(w)) for w in (
+            "og2 dedup og2-t1-c1", "og2 minimize 1 --run og2-t1-c1 --hosts chopin,cinqcent,copland,cage,czerny,clementi --wall 40m",
+            "og2 bundle 1 --run og2-t1-c1 --max-bundles 12 --fresh --json", "og2 findings --run og2-t1-c1")]
+        self.assertEqual(order, sorted(order), stub)
+        self.assertFalse([l for l in stub if l.startswith("og2 stop-test")])        # a smoke's
+        self.assertLess(labels.index("c1:bundle"), labels.index("c1:classify"))
         # a fork:rustic FAIL goes to og2 fork-item, never a fixer; so does a moved fork SIG
         fi = [l for l in stub if l.startswith("og2 fork-item")]
         self.assertTrue(any("--t2-row GateTest2:t2-run-1:fork:rustic --tool rustic --tool-version "
@@ -399,9 +416,6 @@ class OtterGrind2(unittest.TestCase):
     def test_the_pidfile_holds_the_runs_own_pid(self):
         """The GRIND line itself, from a shell with job control (smoke 0's `$!` was a wrapper's pid)."""
         out = self.run_world(self.base_args(report_by="2999-01-20T15:00:00Z"))
-        lw = os.path.join(self.work, "loop-wt", "testvm", "og2")
-        os.makedirs(lw)
-        shutil.copy(os.path.join(self.fake, "testvm", "og2", "og2"), lw)
         shutil.copy(os.path.join(REPO, "testvm", "ottergrind", "t2-detached.py"),
                     os.path.join(self.fake, "testvm", "ottergrind"))
         r = subprocess.run(["bash", "-c", "set -m; " + self.grind_line(out)], capture_output=True, text=True,
@@ -452,9 +466,6 @@ class OtterGrind2(unittest.TestCase):
         self.assertIn("--cutoff 2026-12-20T13:30:00Z --sources RM --budgets", line)
         self.assertIn('{"RMvm": 20}', line)
         # the shell itself, against stubs: a fake loop-wt with a stub og2 and the real t2-detached.py
-        lw = os.path.join(self.work, "loop-wt", "testvm", "og2")
-        os.makedirs(lw)
-        shutil.copy(os.path.join(self.fake, "testvm", "og2", "og2"), lw)
         shutil.copy(os.path.join(REPO, "testvm", "ottergrind", "t2-detached.py"),
                     os.path.join(self.fake, "testvm", "ottergrind"))
         od = os.path.join(self.work, "og2-t1", "out")
@@ -543,7 +554,94 @@ class OtterGrind2(unittest.TestCase):
         self.assertNotIn("c2:start", out["labels"])
         self.assertIn("exit criterion of spec §17", self.call(out, "report")["prompt"])
         # the smoke's only cycle is the last: og2 bundle starts every bundle
-        self.assertTrue(any(l.startswith("og2 bundle 1 --run og2-t1-c1 --max-bundles 12 --last-cycle") for l in out["stub"]))
+        self.assertTrue(any(l.startswith("og2 bundle 1 --run og2-t1-c1 --max-bundles 12 --last-cycle --fresh") for l in out["stub"]))
+        stub = out["stub"]
+        # §17's other proofs: the TERM in mid-run before the minimize window, both runs' verdicts, the release
+        i = [next(i for i, l in enumerate(stub) if l.startswith(w)) for w in (
+            "og2 stop-test 1 --run og2-t1-c1 --hosts chopin,", "og2 minimize 1 ", "og2 findings --run og2-t1-c1stop")]
+        self.assertEqual(i, sorted(i))
+        self.assertTrue(any(l.startswith("og2 minimize 1 ") and l.endswith("--last-cycle") for l in stub))
+        for t in ("stop-test.json", "cN-stop-test.log", "swap rule", "see the last section"):
+            self.assertIn(t, self.call(out, "report")["prompt"])
+
+    def test_the_release_is_in_the_report(self):
+        """REPORT.md is written before the claim's release (smoke 0 could not say that it was released)."""
+        d = os.path.join(self.work, "og2-t1")
+        os.makedirs(d)
+        with open(os.path.join(d, "REPORT.md"), "w") as f:
+            f.write("# the report\n")
+        self.assertIsNone(self.run_world(self.base_args(smoke=True))["error"])
+        for n in ("REPORT.md", "NOTES.md"):
+            with open(os.path.join(d, n)) as f:
+                self.assertRegex(f.read(), r"## The farm claim after the run \(\S+Z\)\n\nrelease: exit 0: released\n"
+                                           r"show: farm-claim show: free\n$")
+
+    def with_answers(self, *extra, bundles=None):
+        ans = copy.deepcopy(world_answers(bundles=bundles))
+        over = [e["label"] for e in extra]
+        return list(extra) + [a for a in ans if a["label"] not in over]
+
+    def test_a_dead_agent_is_started_once_more(self):
+        """Smoke 0: both gate fixers died on a refused connection and nothing started them again."""
+        fix = {"id": "debian13-ht", "fixed": True, "commits": ["ccc1"], "retest": "x", "summary": "harness",
+               "touches_restore": False}
+        out = self.run_world(self.base_args(retry_pause_s=1), answers=self.with_answers(
+            {"label": "^c1:fix:debian13-ht$", "value": "$null"}, {"label": "^c1:fix:debian13-ht:again$", "value": fix},
+            {"label": "^c1:fix:c1-2$", "value": "$null"}, {"label": "^c1:fix:c1-2:again$", "value": "$null"}))
+        self.assertIsNone(out["error"])
+        ls = out["labels"]
+        self.assertLess(ls.index("c1:fix:debian13-ht:pause0"), ls.index("c1:fix:debian13-ht:again"))
+        self.assertIn("nothing else: sleep 1\n", self.call(out, "c1:fix:debian13-ht:pause0")["prompt"])
+        p, first = (self.call(out, l)["prompt"] for l in ("c1:fix:debian13-ht:again", "c1:fix:debian13-ht"))
+        self.assertTrue(p.startswith("AN EARLIER AGENT HAD THIS SAME TASK AND DIED") and p.endswith(first))
+        self.assertIn("status --short", p.split("Then do the task")[0])
+        self.assertIn("status --short", first.split("TASK:")[0].split("Token")[-1])       # a resumed one looks too
+        self.assertEqual({d["label"]: d["again"] for d in out["result"]["died"]},
+                         {"c1:fix:debian13-ht": "the second one answered", "c1:fix:c1-2": "the second one died too"})
+        for l in ("close", "report"):
+            self.assertIn("c1:fix:c1-2 (the second one died too)", self.call(out, l)["prompt"])
+        # a bundle whose fixer is dead is live no more: og2 bundle offers its SIGs again
+        self.assertTrue(any(l.startswith("og2 bundle-done c1-2 --why") for l in out["stub"]), out["stub"])
+        self.assertFalse(any(l.startswith("og2 bundle-done c1-1 ") for l in out["stub"]))
+
+    def test_output_changes_are_marked_in_the_store(self):
+        b = bundle(1, "holt/src/parttable.rs", ["sigA1", "sigA2", "sigA3"], 9)
+        fx = dict(SMALL, id="c1-1", commits=["aaa1"], sigs=["sigA1"], output_change=True, user_item_sigs=["sigA2"],
+                  user_item="/w/user-item-c1-1.patch", summary="checked sum")
+        ans = self.with_answers({"label": "^c1:fix:c1-1$", "value": fx}, bundles=[b])
+        next(a for a in ans if a["label"] == "^c1:classify$")["value"]["moved"].append(
+            {"sig": "sigM", "kind": "output-change", "summary": "it's a clamp"})
+        out = self.run_world(self.base_args(), answers=ans)
+        self.assertIsNone(out["error"])
+        ui = [l for l in out["stub"] if l.startswith("og2 user-item")]
+        self.assertEqual(sorted(ui), ["og2 user-item sigA2 --why checked sum --patch /w/user-item-c1-1.patch",
+                                      "og2 user-item sigM --why it's a clamp"])
+        self.assertIn("out/user-item-c1-1.patch", self.call(out, "c1:fix:c1-1")["prompt"])
+        # nothing committed, no SIGs named: every one of the bundle's, and the bundle is let go
+        del fx["user_item_sigs"], fx["user_item"]
+        fx.update(commits=[], sigs=[], fixed=False)
+        out = self.run_world(self.base_args(), answers=self.with_answers({"label": "^c1:fix:c1-1$", "value": fx}, bundles=[b]))
+        self.assertIn("og2 user-item sigA1 sigA2 sigA3 --why checked sum", out["stub"])
+        self.assertIn("og2 bundle-done c1-1 --why the fixer committed nothing", out["stub"])
+
+    def test_a_long_command_runs_once_a_launch(self):
+        """A second agent (the first died, the workflow was resumed) waits for the command, starts none."""
+        out = self.run_world(self.base_args())
+        p = self.call(out, "c1:minimize")["prompt"]
+        line = re.search(r"from \S+: (if \[ .*; fi)$", p, re.M).group(1)
+        od = os.path.join(self.work, "og2-t1", "out")
+        env = dict(os.environ, FAKE_LOG=self.log, FAKE_DIR=self.fdir)
+        go = lambda: subprocess.run(["bash", "-c", line], capture_output=True, text=True, env=env, timeout=60).stdout  # noqa: E731
+        self.assertEqual(go(), "")
+        self.assertEqual(self.wait_file(os.path.join(od, "c1-minimize.exit")).strip(), "0")
+        self.assertEqual(go(), "started already\n")
+        os.utime(os.path.join(od, "c1-minimize.log"), (1, 1))              # an earlier launch's
+        self.assertEqual(go(), "")
+
+    def test_a_failed_minimize_window_is_said(self):
+        out = self.run_world(self.base_args(), env={"FAKE_MIN_RC": "2"})
+        self.assertIn("og2 minimize failed (exit 2", self.call(out, "c1:classify")["prompt"])
+        self.assertTrue(any(l.startswith("og2 bundle 1") for l in out["stub"]))
 
     def test_max_bundles(self):
         out = self.run_world(self.base_args(max_bundles=2))

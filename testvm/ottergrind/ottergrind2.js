@@ -7,7 +7,7 @@ export const meta = {
     { title: 'Prove', detail: 'og2 prove --canary: two plants must be found' },
     { title: 'Start', detail: 'sync, the due t2 words, then the og2 grind, detached' },
     { title: 'Wait', detail: 'scripted waiters' },
-    { title: 'Collect', detail: 'og2 collect, dedup, bundle' },
+    { title: 'Collect', detail: 'og2 collect, dedup, the stop test (a smoke), the minimize window, bundle' },
     { title: 'Classify', detail: 't2 rows and og2 bundles' },
     { title: 'Triage', detail: 'a High fixer per bundle or grouped t2 bug; fork items; sweep replay' },
     { title: 'Review', detail: 'small bundles batched, others one each' },
@@ -129,6 +129,10 @@ const FWAITS = A.freeze_wait_rounds || 14
 const PAUSE_PCT = A.usage_pause_pct === undefined ? 90 : A.usage_pause_pct
 const USAGE_WAITS = A.usage_wait_checks === undefined ? 5 : A.usage_wait_checks
 const CLAIM_H = A.claim_hours || 8
+const RETRY_PAUSE_S = A.retry_pause_s === undefined ? 300 : A.retry_pause_s   // before a dead agent's second start
+if (!(RETRY_PAUSE_S >= 0 && RETRY_PAUSE_S <= 540)) throw new Error('ottergrind2: retry_pause_s: 0 to 540')
+const MIN_WALL = A.minimize_wall_min || 40        // a minimize window's minutes at most (it ends with its last job)
+const STOP_TEST = A.stop_test === undefined ? SMOKE : !!A.stop_test   // §17 criterion 5: a TERM in mid-run
 const T2 = './testvm/test2/t2'
 const OG = `${REPO}/testvm/ottergrind`
 const OG2 = `${REPO}/testvm/og2/og2`              // controller words on the branch head (bundle, replay, fork-item, prove)
@@ -138,6 +142,7 @@ const CLAIM = `${OG}/farm-claim`
 const CLAIM_TAKE = `${CLAIM} take --owner ${OWNER} --hours ${CLAIM_H} --purpose 'OtterGrind2 ${LABEL} until ${HARD_STOP}'`
 const CLAIM_REFRESH = `${CLAIM} refresh --owner ${OWNER} --hours ${CLAIM_H} --quiet`
 const runOf = (c) => `og2-${LABEL}-c${c}`
+const STAMP = `${D}/out/launch.stamp`             // this launch's start: what is older is an earlier launch's
 
 // The grind's window in minutes: min(grind_hours, cutoff - now - 30 min); under 30: no grind (§8.4).
 const wallSh = (cutoff, hours) => `WMIN=$(python3 -c 'import calendar,sys,time;c=calendar.timegm(time.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ"));print(max(0,min(int(sys.argv[2])*60,int((c-int(sys.argv[3]))/60)-30)))' ${cutoff} ${hours} $(date -u +%s))`
@@ -201,7 +206,8 @@ const FIX_SCHEMA = { type: 'object', properties: {
   retest: { type: 'string' }, makes_due: { type: 'string' }, user_item: { type: 'string' }, summary: { type: 'string' }, touches_restore: { type: 'boolean' },
   regress_test: { type: 'string' }, bundle: { type: 'string' }, sigs: { type: 'array', items: { type: 'string' } }, swept: { type: 'array', items: { type: 'string' } },
   files: { type: 'array', items: { type: 'string' } }, diff_lines: { type: 'number' }, only_checks: { type: 'boolean' },
-  unsafe_code: { type: 'boolean' }, touches_load: { type: 'boolean' }, output_change: { type: 'boolean' } },
+  unsafe_code: { type: 'boolean' }, touches_load: { type: 'boolean' }, output_change: { type: 'boolean' },
+  user_item_sigs: { type: 'array', items: { type: 'string' } } },
   required: ['id', 'fixed', 'commits', 'retest', 'summary', 'touches_restore'] }
 const DROPPED = { type: 'array', items: { type: 'object', properties: { host: { type: 'string' }, family: { type: 'string' }, why: { type: 'string' } }, required: ['host', 'why'] } }
 const START_SCHEMA = { type: 'object', properties: {
@@ -237,21 +243,52 @@ const LINES_SCHEMA = { type: 'object', properties: { guest: { type: 'string' }, 
 const REV_SCHEMA = { type: 'object', properties: { ok: { type: 'boolean' }, problems: { type: 'array', items: { type: 'object', properties: { sev: { type: 'string', enum: ['S1', 'S2', 'S3'] }, bundle: { type: 'string' }, where: { type: 'string' }, what: { type: 'string' }, fix: { type: 'string' } }, required: ['sev', 'where', 'what'] } }, not_small: { type: 'array', items: { type: 'string' } }, summary: { type: 'string' } }, required: ['ok', 'problems', 'summary'] }
 const FZ_SCHEMA = { type: 'object', properties: { started: { type: 'boolean' }, reason: { type: 'string' }, now_utc: { type: 'string' }, commit: { type: 'string' }, round: { type: 'string' }, pidfile: { type: 'string' }, logs: { type: 'string' }, families: { type: 'string' }, dropped: DROPPED }, required: ['started', 'reason', 'now_utc'] }
 
+// ---- agents that die ---------------------------------------------------------------------------
+// agent() gives null when its agent died (an API error: smoke 0 lost two fixers to a refused connection) or
+// was skipped.  ask() pauses (a scripted sleep, which also shows that agents answer again), starts it once
+// more, told to look first at what the dead one left, and keeps the list for Close, the report and the result.
+const died = []
+const AGAIN = `AN EARLIER AGENT HAD THIS SAME TASK AND DIED before it answered (an API error, not the task's fault). Before anything else look at what it left, and go on from there; do nothing twice:
+- 'git -C ${REPO} status --short', 'git -C ${REPO} log --oneline -8', and 'git diff' of your task's files only. Uncommitted changes there that are plainly this task's are its work: take them over, finish them or take them out yourself. A commit that names your task is its commit: check it, do what is missing, return it as yours. Any other change is another session's: leave it alone.
+- Runs it started (the pidfile, locks and logs your task names): return the live ones as this task's; start none a second time.
+- Files and notes it wrote (${D}/NOTES.md, ${D}/out): do not add the same section twice.
+Then do the task:
+
+`
+const ask = async (prompt, opts, how) => {
+  const first = await agent(prompt, opts)
+  if (first !== null && first !== undefined) return first
+  const d = { label: opts.label, again: 'not started again' }
+  died.push(d)
+  if (how === 'once') { log(`${opts.label}: the agent died`); return null }
+  for (let i = 0, up = !RETRY_PAUSE_S; i < 3 && !up; i++) {
+    up = !!(await agent(`Run exactly this one shell command as a single foreground Bash call (timeout 600000 ms) from ${REPO}, and nothing else: sleep ${RETRY_PAUSE_S}
+Return its exit code and its output (the last 20 lines at most).`, { label: `${opts.label}:pause${i}`, phase: opts.phase || 'Guard', model: M_WAIT, effort: E_LIGHT, schema: CMD_SCHEMA }))
+  }
+  const r = await agent(how === 'same' ? prompt : AGAIN + prompt, { ...opts, label: `${opts.label}:again` })
+  d.again = r !== null && r !== undefined ? 'the second one answered' : 'the second one died too'
+  log(`${opts.label}: the agent died; ${d.again}`)
+  return r
+}
+const diedText = () => died.length ? died.map(d => `${d.label} (${d.again})`).join(', ') : 'none'
+
 // ---- scripted commands and guards ---------------------------------------------------------------
-const runCmd = (label, cmd, phase, toMs) => agent(`Run exactly this one shell command as a single foreground Bash call (timeout ${toMs || 120000} ms) from ${REPO}, and nothing else: ${cmd}
-Return its exit code and its output (the last 20 lines at most).`, { label, phase: phase || 'Guard', model: M_WAIT, effort: E_LIGHT, schema: CMD_SCHEMA })
+const runCmd = (label, cmd, phase, toMs) => ask(`Run exactly this one shell command as a single foreground Bash call (timeout ${toMs || 120000} ms) from ${REPO}, and nothing else: ${cmd}
+Return its exit code and its output (the last 20 lines at most).`, { label, phase: phase || 'Guard', model: M_WAIT, effort: E_LIGHT, schema: CMD_SCHEMA }, 'same')
 // A scripted command that may outlive one Bash call: started detached, its exit code to a file, waited for.
-const longCmd = (label, cmd, tag, maxMin, phase) => agent(`Run one scripted command that may take up to ${maxMin} minutes, and nothing else.
-1. Start it detached, as one foreground Bash call from ${REPO}: mkdir -p ${D}/out && rm -f ${D}/out/${tag}.exit && { nohup bash -c ${q(`${cmd}; echo $? > ${D}/out/${tag}.exit`)} > ${D}/out/${tag}.log 2>&1 & }
+// Started once per launch and tag (a log newer than out/launch.stamp: it was): an agent that takes over from a
+// dead one, or a resumed workflow, only waits.
+const longCmd = (label, cmd, tag, maxMin, phase) => ask(`Run one scripted command that may take up to ${maxMin} minutes, and nothing else.
+1. Start it detached, as one foreground Bash call from ${REPO}: if [ ${D}/out/${tag}.log -nt ${STAMP} ]; then echo 'started already'; else mkdir -p ${D}/out && rm -f ${D}/out/${tag}.exit && { nohup bash -c ${q(`(${cmd}); echo $? > ${D}/out/${tag}.exit`)} > ${D}/out/${tag}.log 2>&1 & }; fi
 CMD: ${cmd}
 2. Wait for ${D}/out/${tag}.exit with foreground Bash loops (until test -s ${D}/out/${tag}.exit; do sleep 30; done, timeout 540000 ms), repeated, at most ${maxMin} minutes in all. Never signal anything.
-Return exit_code = the number in ${D}/out/${tag}.exit (-1 if it never came) and output = the last 15 lines of ${D}/out/${tag}.log.`, { label, phase: phase || 'Guard', model: M_WAIT, effort: E_LIGHT, schema: CMD_SCHEMA })
+Return exit_code = the number in ${D}/out/${tag}.exit (-1 if it never came) and output = the last 15 lines of ${D}/out/${tag}.log.`, { label, phase: phase || 'Guard', model: M_WAIT, effort: E_LIGHT, schema: CMD_SCHEMA }, 'same')
 
 const usageOk = async (where) => {
   if (!PAUSE_PCT) return true
   for (let i = 0; i <= USAGE_WAITS; i++) {
-    const u = await agent(`${i ? 'First wait about 55 minutes: run "sleep 540" as a foreground Bash call (timeout 600000 ms) six times in a row, and also run "' + CLAIM_REFRESH + '" once. Then ' : ''}Read this Claude account's plan usage: use ToolSearch with the query "get_usage" to find a usage tool (for example mcp__ccd_session_mgmt__get_usage) and call it. Return available=true and pct = the HIGHEST percent used among the plan limits that apply (5-hour, weekly, per-model weekly), with that limit's name and reset time. If no such tool exists, or every limit is not_applicable or unavailable, return available=false, pct=0 and say why in note. Do nothing else.`,
-      { label: `usage:${where}:${i}`, phase: 'Guard', model: M_WAIT, effort: E_LIGHT, schema: USAGE_SCHEMA })
+    const u = await ask(`${i ? 'First wait about 55 minutes: run "sleep 540" as a foreground Bash call (timeout 600000 ms) six times in a row, and also run "' + CLAIM_REFRESH + '" once. Then ' : ''}Read this Claude account's plan usage: use ToolSearch with the query "get_usage" to find a usage tool (for example mcp__ccd_session_mgmt__get_usage) and call it. Return available=true and pct = the HIGHEST percent used among the plan limits that apply (5-hour, weekly, per-model weekly), with that limit's name and reset time. If no such tool exists, or every limit is not_applicable or unavailable, return available=false, pct=0 and say why in note. Do nothing else.`,
+      { label: `usage:${where}:${i}`, phase: 'Guard', model: M_WAIT, effort: E_LIGHT, schema: USAGE_SCHEMA }, 'once')
     if (!u || !u.available) { if (!i) log(`usage guard at ${where}: no reading (${u ? u.note || '' : 'agent failed'}); going on`); return true }
     if (u.pct < PAUSE_PCT) { if (i) log(`usage ${u.pct}% at ${where}: going on`); return true }
     log(`usage ${u.pct}% (${u.limit || '?'}, resets ${u.resets || '?'}) >= ${PAUSE_PCT}% at ${where}: paused (check ${i + 1} of ${USAGE_WAITS + 1})`)
@@ -269,7 +306,7 @@ if (A.launch) {   // the plan's figures for the launch confirmation (§8.4's exa
 log(`OtterGrind2 ${LABEL} on ${BRANCH} as ${OWNER}: sources ${SOURCES.join(',')}${S1_ONLY ? ' (S1-only budget)' : ''}${SMOKE ? ', smoke' : ''}; cutoff ${CUTOFF}, report by ${REPORT_BY}, hard stop ${HARD_STOP}`)
 
 phase('Guard')
-const setupLines = [`mkdir -p ${D}/out`]
+const setupLines = [`mkdir -p ${D}/out && touch ${STAMP}`]
 if (BUDGETS) setupLines.push(`printf '%s\\n' ${q(JSON.stringify(BUDGETS))} > ${D}/out/budgets.json`)
 if (LANES) setupLines.push(`printf '%s\\n' ${q(JSON.stringify(LANES))} > ${D}/out/lanes.json`)
 setupLines.push(`printf '\\n## OtterGrind2 ${LABEL} launched (%s): branch ${BRANCH}, owner ${OWNER}, sources ${SOURCES.join(',')}, cutoff ${CUTOFF}, report_by ${REPORT_BY}, hard_stop ${HARD_STOP}${SMOKE ? ', smoke' : ''}\\n' "$(date -u +%FT%TZ)" >> ${D}/NOTES.md`)
@@ -297,8 +334,7 @@ log(`farm claim: ${took.output.trim().split('\n').pop()}`)
 let proof = null
 if (CANARY && !A.freeze_only) {
   phase('Prove')
-  const host = PROVE_HOST || `$(${REPO}/testvm/pick-host --reserve 2 4 --hosts ${GRIND_HOSTS} --field name)`
-  proof = await longCmd('prove:canary', `${CLAIM_REFRESH} && H=${host} && test -n "$H" && ${OG2_ENV} ${OG2} prove --canary --host "$H" --run og2-${LABEL}-prove-$(date -u +%Y%m%dT%H%M%SZ)${TOOLS ? ' --tools ' + TOOLS : ''}`, 'prove', 240, 'Prove')
+  proof = await longCmd('prove:canary', `${CLAIM_REFRESH} && ${OG2_ENV} ${OG2} prove --canary --host ${PROVE_HOST || GRIND_HOSTS} --run og2-${LABEL}-prove-$(date -u +%Y%m%dT%H%M%SZ)${TOOLS ? ' --tools ' + TOOLS : ''}`, 'prove', 240, 'Prove')
   if (!proof || proof.exit_code !== 0) {
     log(`og2 prove --canary: a plant was MISSED or the prove failed (${proof ? proof.output.slice(-300) : 'agent failed'}): the run stops before any grind`)
     await runCmd('prove:note', `printf '\\n## STOPPED (%s): og2 prove --canary failed; see ${D}/out/prove.log\\n' "$(date -u +%FT%TZ)" >> ${D}/NOTES.md`, 'Prove')
@@ -309,20 +345,24 @@ if (CANARY && !A.freeze_only) {
 }
 
 // ---- fixers, fork items, review -------------------------------------------------------------------
+const FIRST_LOOK = `First 'git -C ${REPO} status --short' and 'git -C ${REPO} log --oneline -8': this task may have been begun before (a resumed run, an agent that died). An uncommitted change in your task's files that is plainly this task's fix: take it over. A commit that names your task: check it, finish it, return it. Any other change is another session's: leave it alone.`
+const BUILD_RULE = `Every cargo build writes gigabytes to a host's SSD: while you work run only the tests you need ('testvm/holt-warm test TAG -- FILTER'), and the whole suite once, before the commit.`
 const fixPrompt = (c, text, extra) => `You are a High-effort fixer in OtterGrind2 ${LABEL} (cycle ${c}) for backotter. ${RULES}
+${FIRST_LOOK}
 TASK: ${text}
 ${extra || ''}
-Do: confirm from the records (do not rerun anything to reproduce unless the records cannot show the cause), find the root cause, write a failing test first where the code has tests, make the smallest correct fix, run the unit tests and the local checks of what you touched (t2 self-test, holt cargo test via testvm/holt-warm, og2 self-test --no-inventory, shellcheck, py tests) and commit. Do NOT start or wait for any farm rerun (no t2 Family run, no og2 grind or prove): the next cycle reruns every cell your commit makes due, and that is the proof; say in retest which cells it makes due. Flakes get a real fix too unless the cause is clearly outside the repo. Do not run sync-hosts.sh. If out of reach, say exactly why. Set touches_restore=true if any commit changes holt/src (non-test code) or anything that changes what a restore writes; false for harness, test, guest-spec, docs-only changes. Return the schema.`
+Do: confirm from the records (do not rerun anything to reproduce unless the records cannot show the cause), find the root cause, write a failing test first where the code has tests, make the smallest correct fix, run the unit tests and the local checks of what you touched (t2 self-test, holt cargo test via testvm/holt-warm, og2 self-test --no-inventory, shellcheck, py tests) and commit. ${BUILD_RULE} Do NOT start or wait for any farm rerun (no t2 Family run, no og2 grind or prove): the next cycle reruns every cell your commit makes due, and that is the proof; say in retest which cells it makes due. Flakes get a real fix too unless the cause is clearly outside the repo. Do not run sync-hosts.sh. If out of reach, say exactly why. Set touches_restore=true if any commit changes holt/src (non-test code) or anything that changes what a restore writes; false for harness, test, guest-spec, docs-only changes. Return the schema.`
 
 const bundlePrompt = (c, b, tag) => `You are a High-effort fixer in OtterGrind2 ${LABEL} (cycle ${c}), bundle ${b.id}: ${(b.files && b.files.length ? b.files : [b.file]).join(', ')}. ${RULES}
-Read ${b.handoff} first (HANDOFF.md, at most 6 KB): it holds each SIG's summary, top frames, minimized input, its regress test (already written and failing, by og2 regress), the failing output and the replay command. Then read that file and its tests. Do NOT read job logs or the findings store: the HANDOFF holds what you need.
+${FIRST_LOOK}
+Then read ${b.handoff} (HANDOFF.md, at most 6 KB): it holds each SIG's summary, top frames, minimized input, its regress test (already written and failing, by og2 regress), the failing output and the replay command. Then that file and its tests. Do NOT read job logs or the findings store: the HANDOFF holds what you need.
 SIGs: ${b.sigs.join(' ')}${b.kind === 'weak-test' ? '\nThis is a weak-test bundle (a surviving mutant): write the test only, no code change, then run ' + OG2_ENV + ' ' + OG2 + ' check-weak <your commit> (it must report the mutant killed).' : ''}
 Three tasks (spec §5.6):
 1. Make every listed regress test pass with the smallest fix.
 2. Look in the same file for the same pattern (the same unchecked read, the same arithmetic, the same missing bound), and fix and test each instance (list them in swept).
-3. Change nothing outside that file and its tests, and nothing that changes restore output (spec §9: that is an output-change user item: output_change=true, the fix as a patch in user_item, the test committed #[ignore]d with its SIG).
+3. Change nothing outside that file and its tests, and nothing that changes restore output (spec §9: that is an output-change user item: output_change=true; the fix as 'git diff' in ${D}/out/user-item-${b.id}.patch, taken out of the checkout again, that path in user_item; the SIGs only it would fix in user_item_sigs; the test committed #[ignore]d with its SIG). The loop marks those SIGs as user items: they are not bundled again.
 A panic on hostile input becomes an Err, never a new panic or abort; a debug-only overflow in size arithmetic that is known (H2-03) stays known; making it checked changes release output: user_item.
-Local checks only: holt via 'testvm/holt-warm test ${tag}' (your own tag), rescue via 'cargo test --locked --offline' in rescue (on this controller), then '${OG2_ENV} ${OG2} replay ${b.sigs.map(s => '--sig ' + s).join(' ')}': every listed SIG must pass. Commit (one commit for the bundle, message naming the SIGs). No farm rerun, no og2 grind or prove, no sync-hosts.sh.
+Local checks only: holt via 'testvm/holt-warm test ${tag}' (your own tag), rescue via 'cargo test --locked --offline' in rescue (on this controller), then '${OG2_ENV} ${OG2} replay ${b.sigs.map(s => '--sig ' + s).join(' ')}': every listed SIG must pass (it says so when another fixer's replay holds the same copy, and waits: let it). ${BUILD_RULE} Commit (one commit for the bundle, message naming the SIGs). No farm rerun, no og2 grind or prove, no sync-hosts.sh.
 Return the schema: id=${b.id}, bundle=${b.id}, sigs (the SIGs your fix makes pass), regress_test (the test names), swept, files (every NON-test file your commits change), diff_lines (added+removed lines of your commits, from git show --numstat), only_checks (true when the change only adds checks, returns errors or clamps values), unsafe_code (any unsafe block touched), touches_load (anything under holt/src/load), output_change, touches_restore (true when a commit changes non-test holt/src or restore output).`
 
 // §5.6: small = one parser file and its tests, only checks/errors/clamps, at most 60 diff lines.
@@ -336,7 +376,7 @@ Read 'git show' of each commit and only what you need around it${/bundle/.test(w
 const userItems = []
 const reviewOne = async (c, id, what, fx, isRefix) => {
   if (!fx || !fx.commits || !fx.commits.length || !fx.touches_restore) return { fix: fx }
-  const rv = await agent(reviewPrompt(c, `${isRefix ? 'the refix of ' : ''}${id}`, `Item ${id}: ${String(what).slice(0, 1500)}\nFixer said: ${JSON.stringify(fx).slice(0, 4000)}\nCommits: ${fx.commits.join(' ')}`),
+  const rv = await ask(reviewPrompt(c, `${isRefix ? 'the refix of ' : ''}${id}`, `Item ${id}: ${String(what).slice(0, 1500)}\nFixer said: ${JSON.stringify(fx).slice(0, 4000)}\nCommits: ${fx.commits.join(' ')}`),
     { label: `c${c}:review:${id}${isRefix ? ':2' : ''}`, phase: 'Review', schema: REV_SCHEMA, model: M_FIX, effort: E_FIX })
   const bad = rv ? rv.problems.filter(p => p.sev !== 'S3') : []
   log(`c${c} review ${id}${isRefix ? ' (refix)' : ''}: ${rv ? (rv.ok ? 'ok' : bad.length + ' S1/S2') : 'agent failed'}`)
@@ -345,7 +385,7 @@ const reviewOne = async (c, id, what, fx, isRefix) => {
 // One refix at most; S1/S2 again after it: a user item (§5.6, §8.3 Review).
 const refixed = async (c, id, what, fx, bad, prompter) => {
   if (!bad || !bad.length) return null
-  const fx2 = await agent(prompter(`Review of your earlier fix for ${id} (commits ${fx.commits.join(' ')}) found: ${JSON.stringify(bad)}. Original item: ${String(what).slice(0, 1500)}`, 'Fix the review problems in new commits; if you disagree with a finding, show evidence.'),
+  const fx2 = await ask(prompter(`Review of your earlier fix for ${id} (commits ${fx.commits.join(' ')}) found: ${JSON.stringify(bad)}. Original item: ${String(what).slice(0, 1500)}`, 'Fix the review problems in new commits; if you disagree with a finding, show evidence.'),
     { label: `c${c}:refix:${id}`, phase: 'Review', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
   const r2 = await reviewOne(c, id, what, fx2, true)
   if (r2.bad && r2.bad.length) { userItems.push({ c, id, why: 'S1/S2 again after the refix', problems: r2.bad }); log(`c${c} ${id}: S1/S2 again after the refix: a user item`) }
@@ -389,11 +429,11 @@ const triage = (c, f) => (async () => {
   if (['upstream', 'known', 'unminimized'].includes(f.kind)) { log(`c${c} ${f.kind} ${f.cell}: recorded`); return { c, f, note: f.kind } }
   if (f.kind === 'output-change') { userItems.push({ c, id: f.cell, why: 'output-change (§9)', evidence: f.evidence }); log(`c${c} output-change ${f.cell}: a user item`); return { c, f, note: 'user item' } }
   if (f.kind === 'lines-only') {
-    const r = await agent(`Guest-lines review, OtterGrind2 ${LABEL} cycle ${c}. ${RULES}
+    const r = await ask(`Guest-lines review, OtterGrind2 ${LABEL} cycle ${c}. ${RULES}
 GuestTest2 run ${f.run_id}, guest ${f.cell}, host ${f.host || '?'}: FAIL with new log lines only, matching nothing accepted before. Evidence: ${f.evidence}. Records: ${f.records || ''}.
 Read every new line (t2 guest-lines ${f.run_id} --show ${f.cell}); decide adversarially: benign churn (accept) or a defect in the guest, its update, or our harness (bug). Default to bug if a line shows an error our code could cause. If all benign, run '${T2} guest-lines ${f.run_id} --accept ${f.cell}' from ${LOOP_WT} (one guest per call). Return the schema.`, { label: `c${c}:lines:${f.cell}`, model: M_LIGHT, effort: E_LIGHT, phase: 'Triage', schema: LINES_SCHEMA })
     if (r && r.verdict !== 'accepted') {
-      let fx = await agent(fixPrompt(c, `Guest ${f.cell}, GuestTest2 run ${f.run_id}: lines review says ${r.verdict}: ${r.reason}. Evidence: ${f.evidence}. Records: ${f.records || ''}`), { label: `c${c}:fix:${f.cell}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
+      let fx = await ask(fixPrompt(c, `Guest ${f.cell}, GuestTest2 run ${f.run_id}: lines review says ${r.verdict}: ${r.reason}. Evidence: ${f.evidence}. Records: ${f.records || ''}`), { label: `c${c}:fix:${f.cell}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
       fx = await reviewed(c, f.cell, f.evidence, fx)
       log(`c${c} fix ${f.cell}: ${fx ? (fx.fixed ? 'fixed ' + fx.commits.join(',') : 'NOT fixed') : 'agent failed'}`)
       return { c, f, lines: r, fix: fx }
@@ -401,7 +441,7 @@ Read every new line (t2 guest-lines ${f.run_id} --show ${f.cell}); decide advers
     log(`c${c} lines ${f.cell}: ${r ? r.verdict : 'agent failed'}`)
     return { c, f, lines: r }
   }
-  const fx = await agent(fixPrompt(c, `${f.kind.toUpperCase()} in ${f.family} run ${f.run_id}, cell ${f.cell} on ${f.host || '?'}: ${f.evidence}. Records: ${f.records || ''}`,
+  const fx = await ask(fixPrompt(c, `${f.kind.toUpperCase()} in ${f.family} run ${f.run_id}, cell ${f.cell} on ${f.host || '?'}: ${f.evidence}. Records: ${f.records || ''}`,
     f.kind === 'infra' ? 'Classed infra: confirm it really is the host or network; if so change no code and say what the user should look at; if our code made it worse (missing retry or timeout), fix that.' : ''),
     { label: `c${c}:fix:${f.cell}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX }).then(x => reviewed(c, f.cell, f.evidence, x))
   log(`c${c} fix ${f.cell}: ${fx ? (fx.fixed ? 'fixed ' + fx.commits.join(',') : 'NOT fixed') : 'agent failed'}`)
@@ -422,6 +462,16 @@ const onFiles = (files, fn) => {
   return p
 }
 const closedSigs = new Set()
+// §9: a SIG whose fix changes restore output is the user's: og2 keeps it open and bundles it no more.
+const markUser = async (c, id, sigs, why, patch) => {
+  if (!sigs.length) return null
+  const r = await runCmd(`c${c}:user-item:${id}`, `cd ${REPO} && ${OG2_ENV} ${OG2} user-item ${sigs.map(q).join(' ')} --why ${q(String(why || 'its fix changes restore output').slice(0, 400))}${patch && /^[^\s']+\.patch$/.test(patch) ? ' --patch ' + patch : ''}`, 'Triage')
+  log(`c${c} user item ${id}: ${sigs.join(' ')}: ${r && r.exit_code === 0 ? 'marked in the store' : 'NOT marked: ' + (r ? r.output.slice(-200) : 'agent failed')}`)
+  return r
+}
+// A bundle no sweep closed (no commit, a dead fixer, merged into another) must not stay live: og2 bundle would
+// hold its SIGs, and any later bundle on its file, back for good.
+const bundleDone = (c, id, why) => runCmd(`c${c}:bundle-done:${id}`, `cd ${REPO} && ${OG2_ENV} ${OG2} bundle-done ${q(id)} --why ${q(why)}`, 'Triage')
 const sweep = async (c, b, fx) => {
   // §5.6 sweep replay: every other open SIG whose CK file is FILE or whose stack passes through it.
   const outs = []
@@ -438,12 +488,27 @@ const sweep = async (c, b, fx) => {
 }
 const runBundle = (c, b, tag) => onFiles(b.files && b.files.length ? b.files : [b.file], async () => {
   const sigs = b.sigs.filter(s => !closedSigs.has(s))
-  if (!sigs.length) { log(`c${c} ${b.id}: every SIG closed by an earlier sweep: no fixer`); return { c, bundle: b, skipped: 'swept' } }
+  const merged = async () => { for (const id of (b.merged_from || []).filter(x => x !== b.id)) await bundleDone(c, id, `merged into ${b.id}`) }
+  if (!sigs.length) {
+    log(`c${c} ${b.id}: every SIG closed by an earlier sweep: no fixer`)
+    await bundleDone(c, b.id, 'every SIG closed by an earlier sweep')
+    await merged()
+    return { c, bundle: b, skipped: 'swept' }
+  }
   const bb = { ...b, sigs }
-  const fx = await agent(bundlePrompt(c, bb, tag), { label: `c${c}:fix:${b.id}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
+  const fx = await ask(bundlePrompt(c, bb, tag), { label: `c${c}:fix:${b.id}`, phase: 'Triage', schema: FIX_SCHEMA, model: M_FIX, effort: E_FIX })
   log(`c${c} fix ${b.id} (${sigs.length} SIG${sigs.length > 1 ? 's' : ''}): ${fx ? (fx.fixed ? 'fixed ' + fx.commits.join(',') : 'NOT fixed') : 'agent failed'}`)
-  if (fx && fx.output_change) userItems.push({ c, id: b.id, why: 'output-change (§9)', user_item: fx.user_item })
-  const sw = fx && fx.commits && fx.commits.length ? await sweep(c, bb, fx) : []
+  const fixes = !!(fx && fx.commits && fx.commits.length)
+  const sw = fixes ? await sweep(c, bb, fx) : []
+  if (fx && fx.output_change) {
+    const named = (fx.user_item_sigs || []).filter(s => sigs.includes(s))
+    const rest = sigs.filter(s => !(fixes && (fx.sigs || []).includes(s)) && !closedSigs.has(s))
+    const us = named.length ? named : rest
+    userItems.push({ c, id: b.id, why: 'output-change (§9)', sigs: us, user_item: fx.user_item })
+    await markUser(c, b.id, us, fx.summary, fx.user_item)
+  }
+  if (!fixes) await bundleDone(c, b.id, fx ? 'the fixer committed nothing' : 'its fixer died, twice')
+  await merged()
   return { c, bundle: bb, fix: fx, sweep: sw }
 })
 const bundleWhat = (b) => `bundle ${b.id} (${(b.files && b.files.length ? b.files : [b.file]).join(', ')}), SIGs ${b.sigs.join(' ')}, HANDOFF ${b.handoff}`
@@ -466,7 +531,7 @@ const reviewBundles = async (c, done) => {
   }
   const batch = async (bt, i) => {
     const ids = bt.map(x => x.bundle.id)
-    const rv = await agent(reviewPrompt(c, `batch ${i + 1}: small bundles ${ids.join(', ')}`, bt.map(x => `- ${bundleWhat(x.bundle)}; commits ${x.fix.commits.join(' ')}; ${x.fix.diff_lines} diff lines; fixer: ${String(x.fix.summary).slice(0, 400)}`).join('\n')),
+    const rv = await ask(reviewPrompt(c, `batch ${i + 1}: small bundles ${ids.join(', ')}`, bt.map(x => `- ${bundleWhat(x.bundle)}; commits ${x.fix.commits.join(' ')}; ${x.fix.diff_lines} diff lines; fixer: ${String(x.fix.summary).slice(0, 400)}`).join('\n')),
       { label: `c${c}:review:batch${i + 1}`, phase: 'Review', schema: REV_SCHEMA, model: M_FIX, effort: E_FIX })
     log(`c${c} review batch${i + 1} (${ids.join(',')}): ${rv ? (rv.ok ? 'ok' : rv.problems.filter(p => p.sev !== 'S3').length + ' S1/S2') : 'agent failed'}`)
     const res = []
@@ -501,14 +566,14 @@ const pending = []
 const cycles = []
 let paused = null
 const track = (p) => { pending.push(p) }
-const waitCmd = (pf, guard) => `${CLAIM_REFRESH}; ${OG}/t2-wait.sh ${pf} 520${guard ? ' ' + guard : ''}`
-const waiter = (label, ph, pf, guard) => agent(`Run exactly this command up to 6 times in a row, each as one foreground Bash call with timeout 600000 ms, stopping early when it exits 0 or 4: ${waitCmd(pf, guard)}
+const waitCmd = (pf, guard) => `${CLAIM_REFRESH}; echo "$(date -u +%FT%TZ) refresh exit $?" >> ${D}/out/claim.log; ${OG}/t2-wait.sh ${pf} 520${guard ? ' ' + guard : ''}`
+const waiter = (label, ph, pf, guard) => ask(`Run exactly this command up to 6 times in a row, each as one foreground Bash call with timeout 600000 ms, stopping early when it exits 0 or 4: ${waitCmd(pf, guard)}
 Do nothing else (never signal any process). Return done=true if the last call exited 0, its exit code, and its output.`,
-  { label, phase: ph, model: M_WAIT, effort: E_LIGHT, schema: WAIT_SCHEMA })
+  { label, phase: ph, model: M_WAIT, effort: E_LIGHT, schema: WAIT_SCHEMA }, 'once')          // the wait loop starts the next
 let failRun = 0
 const seen = (x) => { failRun = x ? 0 : failRun + 1; return x }
 const tooManyFails = () => failRun >= MAX_FAILS
-const stopRuns = (label, ph, pidfile, why) => agent(`Stop OtterGrind2 ${LABEL}'s live runs (${why}). ${RULES}
+const stopRuns = (label, ph, pidfile, why) => ask(`Stop OtterGrind2 ${LABEL}'s live runs (${why}). ${RULES}
 For each line "<pid> <family> <log>" of ${pidfile}, if the pid is alive:
 - family og2 (the grind): it must be the pid in ${OG2_ROOT}/.lock-dispatch.json; run '${OG2_ENV} ${OG2} stop' (it proves the pid and sends TERM; it touches the hosts' stop files through the dispatcher). If og2 stop refuses where /proc is missing (macOS), check 'ps -o command= -p <pid>' shows og2 grind or og2 dispatch and the lock's pid matches, then kill -TERM <pid>.
 - family og2-replay: 'ps -o command= -p <pid>' must show og2 replay; then kill -TERM <pid>.
@@ -533,12 +598,16 @@ Fix nothing. Append a 'Cycle ${c}' section to ${D}/NOTES.md (t2 results, og2 SIG
 const droppedText = (ds) => ds.map(d => `${d.host} (${d.family ? d.family + ': ' : ''}${d.why})`).join(', ')
 const hostsLess = (ds) => HOSTS.split(',').filter(h => !(ds || []).some(d => d.host === h)).join(',') || HOSTS
 
+const say2 = (what, x) => log(`${what}: ${x ? (x.exit_code === 0 ? x.output.trim().split('\n').pop() : 'exit ' + x.exit_code + ': ' + x.output.slice(-300)) : 'agent failed'}`)
+// §17, criterion 1: what the store holds of each finding of the cycle (and of its stop test).
+const verdictsSh = (c, run) => `for R in ${run}${STOP_TEST ? ` ${run}stop` : ''}; do ${OG2_ENV} ${OG2} findings --run $R; done > ${D}/out/c${c}-verdicts.txt 2>&1; tail -n 1 ${D}/out/c${c}-verdicts.txt`
+
 // ---- the cycles -----------------------------------------------------------------------------------
 let used = 0, aborted = null, lastRound = ROUND
 for (let c = START; used < MAXC && !A.freeze_only; c++) {
   if (!(await usageOk(`c${c}`))) { paused = { at: `cycle ${c} start`, args_for_relaunch: { ...A, start: c, canary_plants: 0 } }; break }
   const fresh = (c === START && C1_FRESH && START === 1 && !SMOKE)
-  const st = await agent(`Start cycle ${c} of OtterGrind2 ${LABEL} for backotter: the t2 net first, then the og2 grind. ${RULES}
+  const st = await ask(`Start cycle ${c} of OtterGrind2 ${LABEL} for backotter: the t2 net first, then the og2 grind. ${RULES}
 Cutoff for starting work: ${CUTOFF}. Steps:
 0. '${CLAIM_TAKE}' (yours again: a refresh). Exit 2 (another owner): start nothing, return stop=true with its output as reason.
 1. 'date -u'. Check this machine's t2 family locks (${MAC_ROOT}/runs/.lock-*.json, the pids alive) and og2's (${OG2_ROOT}/.lock-dispatch.json): never start a family (or a grind) whose run is still live. '${T2} batch status' must show no live batch, and no host may have /bkoscratch/test2/batch-running.json: if one does, start nothing and return stop=false, runs=[], og2_run='', reason saying so.${MERGE_MAIN ? `
@@ -575,15 +644,30 @@ If it printed "no grind", og2_run=''; else og2_run=${runOf(c)} and add {family: 
 
   // A cycle is the last before the cutoff when the next one could not grind (§5.6: all bundles start then).
   const last = !!(SMOKE || used >= MAXC || ISO.test(st.now_utc || '') && epochOf(st.now_utc) + CYCLE_H * 3600 + 3600 > epochOf(CUTOFF))
-  let col = null
+  let col = null, min = null
   if (st.og2_run) {
     phase('Collect')
     const R = `${OG2_ROOT}/runs/${st.og2_run}`
-    col = seen(await runCmd(`c${c}:collect`, `cd ${REPO} && { test -e ${R}/findings.tsv || { ${OG2_ENV} ${OG2} collect ${st.og2_run} && ${OG2_ENV} ${OG2} dedup ${st.og2_run}; }; } && cp ${R}/findings.tsv ${D}/out/c${c}-findings.tsv && ${OG2_ENV} ${OG2} bundle ${c} --run ${st.og2_run} --max-bundles ${MAXB}${last ? ' --last-cycle' : ''} --json > ${D}/out/c${c}-bundles.json && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));b=d.get("bundles",[]);print("bundles",len(b),"waiting",len(d.get("waiting",[])),"sigs",sum(len(x.get("sigs",[])) for x in b))' ${D}/out/c${c}-bundles.json`, 'Collect', 600000))
-    log(`c${c} collect: ${col ? (col.exit_code === 0 ? col.output.trim().split('\n').pop() : 'exit ' + col.exit_code + ': ' + col.output.slice(-200)) : 'agent failed'}`)
+    col = seen(await runCmd(`c${c}:collect`, `cd ${REPO} && { test -e ${R}/findings.tsv || { ${OG2_ENV} ${OG2} collect ${st.og2_run} && ${OG2_ENV} ${OG2} dedup ${st.og2_run}; }; } && cp ${R}/findings.tsv ${D}/out/c${c}-findings.tsv && wc -l ${D}/out/c${c}-findings.tsv`, 'Collect', 600000))
+    say2(`c${c} collect`, col)
+    if (col && col.exit_code === 0) {
+      // §17, criterion 5: a TERM to a dispatcher in mid-run, on the grind's own og2-wt and warm builds, while no
+      // fixer commits; before the minimize window, so that what its jobs find is minimized with the rest.
+      if (STOP_TEST) {
+        const t = await longCmd(`c${c}:stop-test`, `${CLAIM_REFRESH} && cd ${LOOP_WT} && ${OG2_ENV} ${OG2_WT} stop-test ${c} --run ${st.og2_run} --hosts ${GRIND_HOSTS}`, `c${c}-stop-test`, 60, 'Collect')
+        say2(`c${c} stop-test`, t)
+      }
+      // §5.3: the cycle's findings minimized and replayed 3 times before its fixers start.
+      min = await longCmd(`c${c}:minimize`, `${CLAIM_REFRESH} && cd ${LOOP_WT} && ${OG2_ENV} ${OG2_WT} minimize ${c} --run ${st.og2_run} --hosts ${GRIND_HOSTS} --wall ${MIN_WALL}m${last ? ' --last-cycle' : ''}`, `c${c}-minimize`, 2 * MIN_WALL + 30, 'Collect')
+      say2(`c${c} minimize`, min)
+      // --fresh, in the launch's first cycle: no fixer of an earlier launch is alive, so none of its bundles is live.
+      const B = `${D}/out/c${c}-bundles.json`
+      col = seen(await longCmd(`c${c}:bundle`, `cd ${REPO} && ${OG2_ENV} ${OG2} bundle ${c} --run ${st.og2_run} --max-bundles ${MAXB}${last ? ' --last-cycle' : ''}${c === START ? ' --fresh' : ''} --json > ${B} && { ${verdictsSh(c, st.og2_run)}; python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));b=d.get("bundles",[]);print("bundles",len(b),"waiting",len(d.get("waiting",[])),"sigs",sum(len(x.get("sigs",[])) for x in b))' ${B}; }`, `c${c}-bundle`, 60, 'Collect'))
+      say2(`c${c} bundle`, col)
+    }
   }
 
-  const cls = seen(await agent(classifyPrompt(c, st, `${col && col.exit_code !== 0 ? `og2's collect or bundle failed (exit ${col.exit_code}): note it as a harness item and classify what exists. ` : ''}If a t2 run stopped (harness stop, host loss), rerun only its unfinished cells by name from ${LOOP_WT} with --harness-stop 4 --hosts ${hostsLess(st.dropped)} (only if before the cutoff ${CUTOFF}, after '${CLAIM_REFRESH}' exits 0) and wait (sleep chunks of at most 9 min) before classifying. `), { label: `c${c}:classify`, phase: 'Classify', model: M_LIGHT, effort: E_LIGHT, schema: CLS_SCHEMA }))
+  const cls = seen(await ask(classifyPrompt(c, st, `${col && col.exit_code !== 0 ? `og2's collect or bundle failed (exit ${col.exit_code}): note it as a harness item and classify what exists. ` : ''}${min && min.exit_code !== 0 ? `og2 minimize failed (exit ${min.exit_code}, ${D}/out/c${c}-minimize.log): a harness item too. ` : ''}If a t2 run stopped (harness stop, host loss), rerun only its unfinished cells by name from ${LOOP_WT} with --harness-stop 4 --hosts ${hostsLess(st.dropped)} (only if before the cutoff ${CUTOFF}, after '${CLAIM_REFRESH}' exits 0) and wait (sleep chunks of at most 9 min) before classifying. `), { label: `c${c}:classify`, phase: 'Classify', model: M_LIGHT, effort: E_LIGHT, schema: CLS_SCHEMA }))
   const fails = (cls && cls.failures) || []
   const bundles = (cls && cls.bundles) || []
   const moved = (cls && cls.moved) || []
@@ -592,7 +676,10 @@ If it printed "no grind", og2_run=''; else og2_run=${runOf(c)} and add {family: 
   for (const f of fails) track(triage(c, f))
   for (const m of moved) {
     if (m.kind === 'user-fork') track(forkSig(c, m))
-    else if (m.kind === 'output-change') userItems.push({ c, id: m.sig, why: 'output-change (§9)', evidence: m.evidence })
+    else if (m.kind === 'output-change') {
+      userItems.push({ c, id: m.sig, why: 'output-change (§9)', sigs: [m.sig], evidence: m.evidence })
+      track(markUser(c, m.sig, [m.sig], m.summary))
+    }
   }
   if (bundles.length) track(cycleBundles(c, bundles, last))
   if (!cls && tooManyFails()) { aborted = await abortRun(`c${c} classify`, null); break }
@@ -600,7 +687,7 @@ If it printed "no grind", og2_run=''; else og2_run=${runOf(c)} and add {family: 
 }
 
 const triaged = (await Promise.all(pending.map(p => p.catch(e => ({ error: String(e) }))))).filter(Boolean)
-if (aborted) return { ...aborted, cycles, triaged, fork_items: forkItems, user_items: userItems }
+if (aborted) return { ...aborted, died, cycles, triaged, fork_items: forkItems, user_items: userItems }
 if (paused) {
   const pn = await runCmd('pause:note', `mkdir -p ${D} && printf '\\n## PAUSED by the usage guard (%s): at ${paused.at}; relaunch with start=${paused.args_for_relaunch.start}\\n' "$(date -u +%FT%TZ)" >> ${D}/NOTES.md`, 'Guard')
   log(`paused at ${paused.at}; the farm claim stays (it expires ${CLAIM_H} h after the last refresh); relaunch with the args in the result`)
@@ -608,10 +695,11 @@ if (paused) {
 }
 
 phase('Close')
-const close = await agent(`Close OtterGrind2 ${LABEL}'s cycle loop (before the ${SMOKE ? 'report: a smoke has no freeze' : 'freeze'}). ${RULES}
+const close = await ask(`Close OtterGrind2 ${LABEL}'s cycle loop (before the ${SMOKE ? 'report: a smoke has no freeze' : 'freeze'}). ${RULES}
 Cycles: ${JSON.stringify(cycles.map(x => ({ c: x.c, runs: x.start.runs, og2_run: x.start.og2_run, results: x.classify && x.classify.results, auto: x.classify && x.classify.auto_accepted }))).slice(0, 8000)}
 Triage, bundles and reviews: ${JSON.stringify(triaged).slice(0, 16000)}
 Fork items written: ${JSON.stringify(forkItems).slice(0, 3000)}. User items: ${JSON.stringify(userItems).slice(0, 3000)}
+Agents that died and were started once more: ${diedText()}. For a fixer whose second start died too, look with 'git status' and 'git diff --stat' at what it left uncommitted in its task's files and list it in the notes; commit and revert nothing.
 Do: (1) check each commit exists on ${BRANCH}; list 'git log ${REMOTE}/${BRANCH}..${BRANCH}' (or ${REMOTE}/main..${BRANCH}); (2) check '${OG2_ENV} ${OG2} status' shows no grind live (the corpus merge is og2-host's, after each job); every fork item above has its dir under ${OG2_ROOT}/fork-items/; (3) if no t2 run or grind of this machine is live, no host has a batch beacon, and '${CLAIM_REFRESH}' exits 0, run FARM_CLAIM_OWNER=${OWNER} testvm/sync-hosts.sh ${ALL_HOSTS} from ${REPO} and '${T2} guest-fingerprints --reproject'; (4) append 'loop summary' to ${D}/NOTES.md: per cycle runs and results, og2 SIGs found, fixed (by a fixer or the sweep) and open, each bundle with its fix commit and review, the bundles that waited, fork items, user items, deferred items, still-FAIL cells; (5) return a plain summary with 'date -u'.`, { label: 'close', phase: 'Close', model: M_LIGHT, effort: E_LIGHT })
 
 let fz = null, fdone = false
@@ -622,7 +710,7 @@ if (!SMOKE) {
     log('paused before the freeze; relaunch with freeze_only: true')
     return { paused: { at: 'freeze', args_for_relaunch: { ...A, freeze_only: true, canary_plants: 0 } }, cycles, triaged, close, deadlines }
   }
-  fz = seen(await agent(`Start the FREEZE of OtterGrind2 ${LABEL}. ${RULES}
+  fz = seen(await ask(`Start the FREEZE of OtterGrind2 ${LABEL}. ${RULES}
 Loop summary: ${String(close).slice(0, 6000)}
 The freeze proves ONE frozen head: nobody in this run commits to ${BRANCH} until it ends (if 'git status' or a live agent shows otherwise, wait up to 30 min, then freeze at what is committed). Steps:
 0. '${CLAIM_TAKE}'; exit 2: start nothing, return started=false.
@@ -659,15 +747,17 @@ log(`fork-prompt: ${fp ? (fp.exit_code === 0 ? 'PROMPT.md written' : 'exit ' + f
 const SLOT_PY = `import json,os,sys;r,p=sys.argv[1:3];ns=sorted(n for n in (os.listdir(r) if os.path.isdir(r) else []) if n.startswith(p) and os.path.isfile(os.path.join(r,n,"dispatch.json")));[print(n,k,round(v,2),sep="\\t") for n in ns for k,v in sorted((json.load(open(os.path.join(r,n,"dispatch.json"))).get("used") or {}).items())]`
 // ... and what each grind's --after-net saw of the net (dispatch.json "net": og2lib/dispatch.py after_net).
 const NET_PY = `import json,os,sys;r,p=sys.argv[1:3];ns=sorted(n for n in (os.listdir(r) if os.path.isdir(r) else []) if n.startswith(p) and os.path.isfile(os.path.join(r,n,"dispatch.json")));ds=[(n,json.load(open(os.path.join(r,n,"dispatch.json"))).get("net") or {}) for n in ns];[print(n,d.get("state") or "no --after-net","; ".join(" ".join((x["family"],x["run"] or "-",x["state"])) for x in d.get("runs") or ()) or "-",sep="\\t") for n,d in ds]`
-const rdata = await runCmd('report:data', `cd ${REPO} && { python3 -c ${q(SLOT_PY)} ${OG2_ROOT}/runs og2-${LABEL}- > ${D}/out/slot-hours.tsv && python3 -c ${q(NET_PY)} ${OG2_ROOT}/runs og2-${LABEL}- > ${D}/out/net.tsv; a=$?; ${OG2_ENV} ${OG2} fuzz-table --json > ${D}/out/fuzz-table.json; b=$?;${SMOKE ? '' : ` ${VMQ} > ${D}/out/freeze-vm-queue.txt; ${VMQ} --freeze off;`} wc -l ${D}/out/slot-hours.tsv; [ $a -eq 0 ] && [ $b -eq 0 ]; }`, 'Report')
+const rdata = await runCmd('report:data', `cd ${REPO} && { python3 -c ${q(SLOT_PY)} ${OG2_ROOT}/runs og2-${LABEL}- > ${D}/out/slot-hours.tsv && python3 -c ${q(NET_PY)} ${OG2_ROOT}/runs og2-${LABEL}- > ${D}/out/net.tsv; a=$?; ${OG2_ENV} ${OG2} fuzz-table --json > ${D}/out/fuzz-table.json; b=$?;${SMOKE ? '' : ` ${VMQ} > ${D}/out/freeze-vm-queue.txt; ${VMQ} --freeze off;`}${cycles.filter(x => x.start.og2_run).map(x => ` ${verdictsSh(x.c, x.start.og2_run)};`).join('')} wc -l ${D}/out/slot-hours.tsv; [ $a -eq 0 ] && [ $b -eq 0 ]; }`, 'Report')
 log(`report data: ${rdata ? (rdata.exit_code === 0 ? 'written' : 'exit ' + rdata.exit_code + ': ' + rdata.output.slice(-200)) : 'agent failed'}`)
 const dropped = [...cycles.map(x => [`c${x.c}`, x.start.dropped]), ['freeze', fz && fz.dropped]].filter(x => (x[1] || []).length).map(([w, ds]) => `${w}: ${droppedText(ds)}`)
-const report = await agent(`Final report of OtterGrind2 ${LABEL}${SMOKE ? ' (a smoke run, spec §17: no freeze; check its exit criteria one by one)' : ''}. ${RULES}
+const smokeEvidence = SMOKE ? ` Judge by the criteria as §17 has them, and by this evidence: 1: ${D}/out/prove.log; ${D}/out/cN-verdicts.txt (a finding line with NO is not met), the job results in ${OG2_ROOT}/runs/RUN/results.jsonl of every run (RUN, RUNstop, RUNm1, RUNm2). 4: the hosts' wear records by tag (testvm/compare/wear-report.py): every og2: tag of this label, the prove, stop and minimize runs too; the holt-warm: tags of its fixers beside them, as a figure of their own; the swap rule is t2's (testvm/test2/README.md "The swap rule is per host"): a "swap rule:" note in a report of this run's t2 runs means it tripped; also say how much the og2 jobs swapped (wear-report.py --mem); the waits from cmp-run.sh's wait lines. 5: ${OG2_ROOT}/runs/RUNstop/stop-test.json (ok, ended_s, residue, problems) and ${D}/out/cN-stop-test.log; ${D}/out/claim.log for the refreshes. The claim is released after you: write "claim released: see the last section", which a scripted step then adds to REPORT.md with the release's exit code and 'farm-claim show'; judge the rest of criterion 5 and say that it holds only if that section says released.` : ''
+const report = await ask(`Final report of OtterGrind2 ${LABEL}${SMOKE ? ' (a smoke run, spec §17: no freeze; check its exit criteria one by one)' : ''}. ${RULES}
 ${SMOKE ? '' : `Freeze start: ${JSON.stringify(fz)} ; freeze finished: ${fdone}. `}Loop summary: ${String(close).slice(0, 5000)}
 og2 prove --canary: ${proof ? proof.output.slice(-400) : 'not run'}. fork-prompt: ${fp ? 'exit ' + fp.exit_code : 'agent failed'}. User items: ${JSON.stringify(userItems).slice(0, 3000)}
 Hosts t2's preflight refused, which the net ran without (name them in the report): ${dropped.length ? dropped.join('; ') : 'none'}.
-Do: (1) date -u. ${SMOKE ? '' : `If the freeze is still live, report what exists and say so; then stop it by TERM on its controller-side pids from ${D}/out/freeze.pids, each after matching its lock (t2: ${MAC_ROOT}/runs/.lock-<family>.json and run.log's first line; og2-replay: 'ps -o command=' shows og2 replay; og2, the freeze VM grind ${FREEZE_RUN}: '${OG2_ENV} ${OG2} stop', as the stop rule says), so nothing runs at ${HARD_STOP}, and wait for them to exit. Never signal host runners. (2) Read every freeze row: counts per family; every non-PASS row with its kind and evidence; og2 replay --all's result (tail of ${D}/out/freeze-og2-replay.log); the VM replay's (tail of ${D}/out/freeze-og2-vm.log, or the FREEZE_VM line's "no freeze VM replay"), and the VM SIGs it left out (${D}/out/freeze-vm-queue.txt less those its run replayed). `}FIX NOTHING; commit nothing but notes. (3) Write ${D}/REPORT.md, plain short sentences for the user: OtterGrind1's report (docs/ottergrind1.md "Report format": the frozen commit, branch and round; freeze counts; per cycle bugs, fix commits, retests; upstream and infra items; deferred items; items needing the user; what is unpushed: git log ${REMOTE}/main..${BRANCH}${ON_MAIN ? '' : `; that ${BRANCH} waits for the main machine to merge it, and what ${REMOTE}/main has that it lacks`}), plus (spec §8.3 Report): the net beside each grind (${D}/out/net.tsv: run, state, its t2 runs, as the grind saw them when it began; only "started" and "part" mean a t2 run had host jobs then: with none, ended or waited-out, claim a net for that cycle only from a t2 run's own report, and say when it ran), per source the slot-hours (${D}/out/slot-hours.tsv: run, budget item, slot-hours), targets, coverage end points (S1 only: ${D}/out/fuzz-table.json from og2 fuzz-table --json, cov and cov_max per target, rising, new_by_window keyed by run; take the og2-${LABEL}-* runs), SIGs found (${D}/out/cN-findings.tsv), fixed (fixer or sweep) and open, known-site counts (fuzz-table's known_hits, the TSVs' known rows), bundles and the ones that waited, weak tests, the canary proofs, user items (output changes as patches), and a section "For the forks' team" listing every fork item and pointing to ${D}/out/fork-items/PROMPT.md (the user pastes it; the loop sent nothing).${S1_ONLY ? ` This is the S1-only run (spec §17.1): add its data table: per target (from ${D}/out/fuzz-table.json) new SIGs per window, the coverage end point, the slot-hours; per cycle SIGs, CKs, bundles against max_bundles ${MAXB}, SIGs per bundle, sweep closes; per bundle the agents started (fixer, reviewer, refixer), their tokens where known, fixed or not; per host the packing loss and every t2 wait line on an og2 reservation (grep cmp-run.sh's wait lines).` : ''} End with a clear verdict: ${SMOKE ? 'did the smoke meet every exit criterion of spec §17 (list each, PASS or FAIL with evidence)?' : `is the frozen head fit to promote into holt-bin and rebuild the rescue images from, and what must be fixed first if not.${ON_MAIN ? '' : ` The verdict is for ${BRANCH} at the frozen commit; once the main machine merges it, main reruns what the merge makes due before promoting.`}`} Do NOT promote, rebuild or push main. Must be written by ${REPORT_BY}. (4) Return the report text.`, { label: 'report', phase: 'Report', model: M_FIX, effort: E_FIX })
+Do: (1) date -u. ${SMOKE ? '' : `If the freeze is still live, report what exists and say so; then stop it by TERM on its controller-side pids from ${D}/out/freeze.pids, each after matching its lock (t2: ${MAC_ROOT}/runs/.lock-<family>.json and run.log's first line; og2-replay: 'ps -o command=' shows og2 replay; og2, the freeze VM grind ${FREEZE_RUN}: '${OG2_ENV} ${OG2} stop', as the stop rule says), so nothing runs at ${HARD_STOP}, and wait for them to exit. Never signal host runners. (2) Read every freeze row: counts per family; every non-PASS row with its kind and evidence; og2 replay --all's result (tail of ${D}/out/freeze-og2-replay.log); the VM replay's (tail of ${D}/out/freeze-og2-vm.log, or the FREEZE_VM line's "no freeze VM replay"), and the VM SIGs it left out (${D}/out/freeze-vm-queue.txt less those its run replayed). `}FIX NOTHING; commit nothing but notes. (3) Write ${D}/REPORT.md, plain short sentences for the user: OtterGrind1's report (docs/ottergrind1.md "Report format": the frozen commit, branch and round; freeze counts; per cycle bugs, fix commits, retests; upstream and infra items; deferred items; items needing the user; agents that died (${diedText()}) and what of their work is missing; what is unpushed: git log ${REMOTE}/main..${BRANCH}${ON_MAIN ? '' : `; that ${BRANCH} waits for the main machine to merge it, and what ${REMOTE}/main has that it lacks`}), plus (spec §8.3 Report): the net beside each grind (${D}/out/net.tsv: run, state, its t2 runs, as the grind saw them when it began; only "started" and "part" mean a t2 run had host jobs then: with none, ended or waited-out, claim a net for that cycle only from a t2 run's own report, and say when it ran), per source the slot-hours (${D}/out/slot-hours.tsv: run, budget item, slot-hours), targets, coverage end points (S1 only: ${D}/out/fuzz-table.json from og2 fuzz-table --json, cov and cov_max per target, rising, new_by_window keyed by run; take the og2-${LABEL}-* runs), SIGs found (${D}/out/cN-findings.tsv; each one's status, minimized input or mark, replays and regress test: ${D}/out/cN-verdicts.txt), fixed (fixer or sweep) and open, known-site counts (fuzz-table's known_hits, the TSVs' known rows), bundles and the ones that waited, weak tests, the canary proofs, user items (output changes as patches), and a section "For the forks' team" listing every fork item and pointing to ${D}/out/fork-items/PROMPT.md (the user pastes it; the loop sent nothing).${S1_ONLY ? ` This is the S1-only run (spec §17.1): add its data table: per target (from ${D}/out/fuzz-table.json) new SIGs per window, the coverage end point, the slot-hours; per cycle SIGs, CKs, bundles against max_bundles ${MAXB}, SIGs per bundle, sweep closes; per bundle the agents started (fixer, reviewer, refixer), their tokens where known, fixed or not; per host the packing loss and every t2 wait line on an og2 reservation (grep cmp-run.sh's wait lines).` : ''} End with a clear verdict: ${SMOKE ? 'did the smoke meet every exit criterion of spec §17 (list each, PASS or FAIL with evidence)?' + smokeEvidence : `is the frozen head fit to promote into holt-bin and rebuild the rescue images from, and what must be fixed first if not.${ON_MAIN ? '' : ` The verdict is for ${BRANCH} at the frozen commit; once the main machine merges it, main reruns what the merge makes due before promoting.`}`} Do NOT promote, rebuild or push main. Must be written by ${REPORT_BY}. (4) Return the report text.`, { label: 'report', phase: 'Report', model: M_FIX, effort: E_FIX })
 
-const rel = await runCmd('claim:release', `${CLAIM} release --owner ${OWNER}`, 'Report')
+// The release's own proof goes into the report: it was written before it (§17, criterion 5).
+const rel = await runCmd('claim:release', `R=$(${CLAIM} release --owner ${OWNER} 2>&1); rc=$?; S=$(${CLAIM} show 2>&1); for f in ${D}/REPORT.md ${D}/NOTES.md; do test ! -e $f || printf '\n## The farm claim after the run (%s)\n\nrelease: exit %s: %s\nshow: %s\n' "$(date -u +%FT%TZ)" "$rc" "$R" "$S" >> $f; done; echo "$R"; echo "$S"; exit $rc`, 'Report')
 log(`farm claim: ${rel ? rel.output.trim().split('\n').pop() : 'release agent failed (it expires by itself)'}`)
-return { label: LABEL, branch: BRANCH, sources: SOURCES, smoke: SMOKE, deadlines, proof, cycles, triaged, fork_items: forkItems, user_items: userItems, close, freeze: fz, freeze_done: fdone, fork_prompt: fp, report, claim_released: !!(rel && rel.exit_code === 0) }
+return { label: LABEL, branch: BRANCH, sources: SOURCES, smoke: SMOKE, deadlines, proof, cycles, triaged, fork_items: forkItems, user_items: userItems, close, freeze: fz, freeze_done: fdone, fork_prompt: fp, report, died, claim_released: !!(rel && rel.exit_code === 0) }

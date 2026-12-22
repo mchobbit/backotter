@@ -378,7 +378,9 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let v0 = run(&src0, true, FakeRunner::default());
     let t = rescue_of(&src0, "rescue-only-copy-used", &img0);
     assert_eq!(only_copy(&v0, &t, &[]).len(), 1);
-    let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&data_ext4(0, 16000)));
+    let mut fresh = data_ext4(MKFS, 16000);
+    fresh[1024 + 16..1024 + 20].copy_from_slice(&(8192u32 - 12).to_le_bytes());
+    let t = rescue_of(&src0, "rescue-only-copy-emptier", &mbr_disk(&fresh));
     assert!(only_copy(&v0, &t, &[]).is_empty());
 
     // This session's partition stage wrote vdc: load's own.
@@ -412,6 +414,87 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let vm = run(&m, true, FakeRunner::default());
     let t = rescue_of(&m, "rescue-only-copy-mounted", &img);
     assert!(only_copy(&vm, &t, &[]).is_empty());
+}
+
+/// An only copy that uses less than at the dump (a file on it was deleted
+/// since) is asked about (`undated`), unless it holds no more than mkfs
+/// puts there: an ext or XFS by the inodes in use, however much space its
+/// log takes (an ext with a creation time and no log to replay), a btrfs by
+/// its nodes and a fresh one's generation, below the dump's.
+#[test]
+fn an_only_copy_that_uses_less_now_is_asked_about_unless_empty() {
+    // (creation time, blocks free, inodes in use)
+    let ext = |mkfs: u32, free: u32, used: u32| {
+        let mut e = data_ext4(mkfs, free);
+        e[1024 + 16..1024 + 20].copy_from_slice(&(8192 - used).to_le_bytes());
+        e
+    };
+    let mut unclean = ext(1_766_000_000, 16000, 12);
+    unclean[1024 + 96] |= 0x04;
+    let xfs = |free: u64, used: u64| {
+        let mut x = crate::probe::xfs::sample::image("data");
+        x[128..136].copy_from_slice(&64u64.to_be_bytes());
+        x[136..144].copy_from_slice(&(64 - used).to_be_bytes());
+        x[144..152].copy_from_slice(&free.to_be_bytes());
+        x
+    };
+    // (nodes in use, generation)
+    let btrfs = |nodes: u64, generation: u64| {
+        let mut b = crate::probe::btrfs::sample::image("data", 0x1);
+        b[0x10048..0x10050].copy_from_slice(&generation.to_le_bytes());
+        b[0x10078..0x10080].copy_from_slice(&(nodes * 16384).to_le_bytes());
+        b
+    };
+    let cases = [
+        (
+            "ext4",
+            ext(0, 100, 500),
+            vec![
+                (ext(0, 101, 499), true),
+                (ext(1_766_000_000, 16000, 13), true),
+                (ext(1_766_000_000, 16000, 12), false),
+                (ext(0, 16000, 12), true),
+                (unclean, true),
+            ],
+        ),
+        (
+            "xfs",
+            xfs(1000, 40),
+            vec![
+                (xfs(1001, 39), true),
+                (xfs(200_000, 4), true),
+                (xfs(200_000, 3), false),
+            ],
+        ),
+        (
+            "btrfs",
+            btrfs(900, 40),
+            vec![
+                (btrfs(899, 41), true),
+                // Small files only, in the nodes.
+                (btrfs(9, 60), true),
+                (btrfs(9, 13), true),
+                (btrfs(13, 9), true),
+                (btrfs(9, 9), false),
+            ],
+        ),
+    ];
+    for (ty, then, now) in cases {
+        let src = machine(&format!("unbacked-less-{ty}"), "", "");
+        let img = mbr_disk(&then);
+        src.disk("sdk", "8:160", &img, 512)
+            .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+        let v = run(&src, true, FakeRunner::default());
+        for (i, (fs, asked)) in now.iter().enumerate() {
+            let t = rescue_of(&src, &format!("rescue-less-{ty}-{i}"), &mbr_disk(fs));
+            let p = only_copy(&v, &t, &[]);
+            assert_eq!(p.len(), usize::from(*asked), "{ty} {i}: {p:?}");
+            if let Some(p) = p.first() {
+                assert_eq!(p.str_field("type"), Some(ty));
+                assert!(p.text.contains("it can't be told whether"), "{}", p.text);
+            }
+        }
+    }
 }
 
 /// Where the only copy would be can't be read: not known isn't "not there",

@@ -108,9 +108,10 @@ pub(crate) const FILLED: [&str; 11] = [
 /// same UUID (format gives the source's UUID, and an ext's hash seed, but
 /// a new creation time).  An ext by its creation time (`mkfs_time`, when
 /// both have one); else, an ext, XFS or btrfs whose space used is at least
-/// what the dump saw (an earlier restore's, which nothing was restored
-/// into, uses less, unless the source's was as empty).  None: another
-/// type, or figures missing, so it can't be told.
+/// what the dump saw.  With less than that it is an earlier restore's only
+/// if it holds nothing (`as_made`): the dump's own uses less too once a
+/// file on it was deleted.  None: that, another type, or figures missing,
+/// so it can't be told.
 fn as_dumped(ty: &str, c: &Value, here: &Value) -> Option<bool> {
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).filter(|&x| x != 0);
     if ty.starts_with("ext") {
@@ -119,7 +120,44 @@ fn as_dumped(ty: &str, c: &Value, here: &Value) -> Option<bool> {
         }
     }
     let was = super::target::used_bytes(ty, c)?;
-    Some(super::target::used_bytes(ty, here)? >= was)
+    if super::target::used_bytes(ty, here)? >= was {
+        return Some(true);
+    }
+    as_made(ty, c, here).then_some(false)
+}
+
+/// Whether `HERE`, which `as_dumped` compares with C, holds no more than
+/// mkfs puts there, as an earlier restore's does.  By the inodes in use: an
+/// ext's first ten, lost+found and the orphan file, XFS's root and its
+/// realtime part's two.  Not by the space used, which grows with the size (a
+/// fresh XFS's log takes 64 MiB of 20 GiB, 2 GiB of 4 TiB).  An ext only
+/// with a creation time (mke2fs, so load, always gives one) and no log to
+/// replay (the counts may be old; an XFS's superblock doesn't say so).
+/// btrfs's superblock counts no inodes, and its nodes hold small files: a
+/// fresh one uses 8 to 10 of them at any size, at generation 8 to 12, and
+/// one whose generation, which only grows, is below the dump's isn't the
+/// dump's.  (Image files of 100 MiB to 10 TiB, 2026-12-22: mkfs.xfs 6.13.0,
+/// mke2fs 1.47.2, mkfs.btrfs 6.17.1.)
+fn as_made(ty: &str, c: &Value, here: &Value) -> bool {
+    let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    if ty == "btrfs" {
+        let few = n(here, "bytes_used").zip(n(here, "node_size"));
+        let older = n(here, "generation").zip(n(c, "generation"));
+        return few.is_some_and(|(used, node)| used <= 12 * node)
+            && older.is_some_and(|(now, then)| now < then && now <= 12);
+    }
+    let features = here.get("features").and_then(Value::as_array);
+    let has = |k: &str| features.is_some_and(|f| f.iter().any(|x| x.as_str() == Some(k)));
+    let most = if ty == "xfs" {
+        3
+    } else if n(here, "mkfs_time").unwrap_or(0) == 0 || has("needs_recovery") {
+        return false;
+    } else {
+        11 + u64::from(has("orphan_file"))
+    };
+    let used = n(here, "inodes").zip(n(here, "free_inodes"));
+    let used = used.and_then(|(all, free)| all.checked_sub(free));
+    used.is_some_and(|u| (1..=most).contains(&u))
 }
 
 /// Where target T holds what IS knows by its probe: each device (the disk

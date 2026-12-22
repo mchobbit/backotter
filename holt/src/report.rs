@@ -2339,6 +2339,42 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
     }
 }
 
+/// Each PV whose LVM metadata can't be read, where no other PV gave its
+/// volume group (LVM, `storage.lvm`): the group is missing from the dump, so
+/// load can't make it, and refuses the layout once something in it was
+/// mounted.  One that nothing here has open (a guest's, in an LV) loses what
+/// is on it, as a closed LUKS container does.
+fn warn_unread_vgs(sys: &Sys, sections: &[&[Value]], lvm: &Value) {
+    let devs = sections.iter().copied().flatten().flat_map(|x| {
+        std::iter::once(x).chain(
+            x.get("partitions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+    });
+    let vgs = lvm
+        .get("volume_groups")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for (d, why) in probe::lvm::unread_pvs(devs, vgs) {
+        let n = crate::load::unrecognised::called(d, d.str_at(&["name"]).unwrap_or_default());
+        let open = d
+            .get("holders")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        sys.warn(if open {
+            format!(
+                "{n}: its LVM metadata can't be read ({why}), so the volume group on it isn't in the dump: bko-holt load can't make that group, and refuses this layout if a filesystem in it was in use; check it (vgs, pvck), then dump and back up again; the files mounted from it are backed up as usual"
+            )
+        } else {
+            format!(
+                "{n}: its LVM metadata can't be read ({why}), and nothing on it is open here: nothing on it is backed up, and a restore doesn't bring it back; check it (vgs, pvck)"
+            )
+        });
+    }
+}
+
 /// BIOS boot code bko-holt load doesn't write back (audit B5; load's
 /// WARNING notes, load/biosboot.rs and load/puppy.rs): a hybrid MBR's
 /// extended partition and its logical ones beside the GPT (load writes the
@@ -3303,6 +3339,7 @@ pub fn build_with(
     }
     warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
+    warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)

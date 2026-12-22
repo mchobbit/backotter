@@ -19,6 +19,11 @@ const MDA_MAGIC: &[u8] = b" LVM2 x[5A%r0N*>";
 const MDA_HEADER_SIZE: u64 = 512;
 const MAX_METADATA: u64 = 16 << 20;
 
+/// What `metadata_error` says of a PV with nothing wrong: one in no volume
+/// group, and one whose group keeps its metadata on other PVs.
+const EMPTY: &str = "metadata area is empty (PV not in a volume group)";
+const IGNORED: &str = "metadata area is ignored";
+
 /// An LVM UUID (32 characters) in LVM's 6-4-4-4-4-4-6 grouping.
 pub fn format_uuid(raw: &str) -> String {
     if raw.len() != 32 || !raw.is_ascii() {
@@ -82,20 +87,29 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
                 .collect::<Vec<_>>(),
         );
     let mut extra = None;
+    let mut unread = false;
     for &(off, size) in &mdas {
-        match read_metadata(src, off, size) {
-            Ok(text) => match parse_config(&text) {
-                Ok(cfg) => {
-                    if let Some(vg) = vg_summary(&cfg) {
-                        d.put("vg_name", vg.get("name").cloned().unwrap_or(Value::Null));
-                        d.put("vg_uuid", vg.get("id").cloned().unwrap_or(Value::Null));
-                        extra = Some(vg);
-                    }
-                    break;
+        let vg = read_metadata(src, off, size)
+            .and_then(|text| parse_config(&text))
+            .and_then(|cfg| {
+                vg_summary(&cfg).ok_or_else(|| "no volume group in the metadata text".into())
+            });
+        match vg {
+            Ok(vg) => {
+                d.put("vg_name", vg.get("name").cloned().unwrap_or(Value::Null));
+                d.put("vg_uuid", vg.get("id").cloned().unwrap_or(Value::Null));
+                extra = Some(vg);
+                break;
+            }
+            // An area that can't be read stays said after an empty or
+            // ignored one.
+            Err(e) => {
+                let normal = e == EMPTY || e == IGNORED;
+                if !(normal && unread) {
+                    d.put("metadata_error", e);
                 }
-                Err(e) => d.put("metadata_error", e),
-            },
-            Err(e) => d.put("metadata_error", e),
+                unread |= !normal;
+            }
         }
     }
     if mdas.is_empty() {
@@ -112,6 +126,54 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     })
 }
 
+/// The PVs among DEVS (a dump's devices) whose metadata couldn't be read,
+/// each with why, where none of VGS (`storage.lvm.volume_groups`) has the PV:
+/// their volume groups aren't in the dump.  Each PV once, though an LV's
+/// hidden layers can show its label too.  Not one in a raw volume or raw
+/// partition, which comes back byte for byte, nor what a thin pool's own
+/// devices show: a thin LV's label, or a removed one's.
+pub fn unread_pvs<'a>(
+    devs: impl IntoIterator<Item = &'a Value>,
+    vgs: &[Value],
+) -> Vec<(&'a Value, &'a str)> {
+    let mut seen: Vec<&str> = vgs
+        .iter()
+        .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|p| p.get("id").and_then(Value::as_str))
+        .collect();
+    let mut devs: Vec<&Value> = devs.into_iter().collect();
+    devs.sort_by_key(|d| d.at(&["dm", "lv_layer"]).is_some());
+    let mut out = Vec::new();
+    for d in devs {
+        let st = |k: &str| d.at(&["content", k]).and_then(Value::as_str);
+        let Some(why) = st("metadata_error").filter(|e| ![EMPTY, IGNORED].contains(e)) else {
+            continue;
+        };
+        let pool = matches!(
+            d.at(&["dm", "lv_layer"]).and_then(Value::as_str),
+            Some("tdata" | "tmeta" | "tpool" | "pool")
+        );
+        // A second area may have read well.
+        if pool || st("type") != Some("LVM2_member") || st("vg_name").is_some() {
+            continue;
+        }
+        if let Some(u) = st("uuid") {
+            if seen.contains(&u) {
+                continue;
+            }
+            seen.push(u);
+        }
+        let raw = ["raw_volume", "raw_partition"]
+            .iter()
+            .any(|k| d.get(k).is_some_and(|r| !r.is_null()));
+        if !raw {
+            out.push((d, why));
+        }
+    }
+    out
+}
+
 /// The current metadata text from the metadata area at `off`.
 fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, String> {
     let h = src
@@ -123,10 +185,10 @@ fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, St
     let area_size = le64(&h, 32);
     let (loc_off, loc_size, flags) = (le64(&h, 40), le64(&h, 48), le32(&h, 60));
     if loc_off == 0 || loc_size == 0 {
-        return Err("metadata area is empty (PV not in a volume group)".into());
+        return Err(EMPTY.into());
     }
     if flags & 1 != 0 {
-        return Err("metadata area is ignored".into());
+        return Err(IGNORED.into());
     }
     if loc_size > MAX_METADATA
         || area_size <= MDA_HEADER_SIZE
@@ -207,9 +269,11 @@ fn tokenize(text: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 let t: String = c[start..i].iter().collect();
-                // Names may start with a digit (an LV called "2024data"):
-                // only a word that parses whole is a number.
-                let num = if t.starts_with(|x: char| x.is_ascii_digit() || x == '-') {
+                // Names may be all digits (a VG or LV called "100"): only a
+                // word where a value stands, and that parses whole, is a
+                // number.
+                let value = matches!(out.last(), Some(Tok::Punct('=' | '[' | ',')));
+                let num = if value && t.starts_with(|x: char| x.is_ascii_digit() || x == '-') {
                     t.parse::<i64>()
                         .map(|n| {
                             if n >= 0 {
@@ -916,6 +980,111 @@ mod tests {
         );
     }
 
+    /// Names that read as numbers: the group's, a PV's and an LV's.
+    #[test]
+    fn pv_probe_reads_number_like_names() {
+        let text = METADATA
+            .replacen("vg0 {", "2024 {", 1)
+            .replace("\npv0 {", "\n1.5 {")
+            .replace("\"pv0\"", "\"1.5\"")
+            .replace("\nroot {", "\n100 {");
+        let c = probe(&MemSource(pv_with(512, 1 << 20, &text))).unwrap();
+        let d = c.details.build();
+        assert_eq!(d.get("metadata_error"), None);
+        assert_eq!(d.get("vg_name").and_then(Value::as_str), Some("2024"));
+        let vg = c.extra.unwrap();
+        let name = |p: &[&str]| vg.at(p).and_then(Value::as_str).map(str::to_string);
+        assert_eq!(name(&["name"]).as_deref(), Some("2024"));
+        assert_eq!(
+            name(&["physical_volumes", "0", "name"]).as_deref(),
+            Some("1.5")
+        );
+        assert_eq!(
+            name(&["logical_volumes", "0", "name"]).as_deref(),
+            Some("100")
+        );
+    }
+
+    /// Two metadata areas: what the first's error becomes with each second.
+    #[test]
+    fn pv_second_metadata_area() {
+        let two = |second: &dyn Fn(&mut [u8])| {
+            let mut img = pv(512, 64 << 10);
+            // The second area, a copy of the first at 128 KiB.
+            let area = img[4096..4096 + (64 << 10)].to_vec();
+            let at = 128 << 10;
+            img[at..at + area.len()].copy_from_slice(&area);
+            let ph = 512 + 32;
+            img[ph + 88..ph + 96].copy_from_slice(&(at as u64).to_le_bytes());
+            img[ph + 96..ph + 104].copy_from_slice(&(64u64 << 10).to_le_bytes());
+            img[4096 + 512] = b'{';
+            second(&mut img[at..]);
+            let c = probe(&MemSource(img)).unwrap();
+            let mut v = Obj::new();
+            v.put("content", c.to_json());
+            (c.extra.is_some(), v.build())
+        };
+        let (read, v) = two(&|_| {});
+        assert!(read);
+        assert!(v.at(&["content", "metadata_error"]).is_some());
+        assert_eq!(unread_pvs([&v], &[]), vec![]);
+        // Empty or ignored: the first's error stays.
+        for second in [
+            &(|a: &mut [u8]| a[40..56].fill(0)) as &dyn Fn(&mut [u8]),
+            &|a: &mut [u8]| a[60] = 1,
+        ] {
+            let (read, v) = two(second);
+            assert!(!read);
+            let u = unread_pvs([&v], &[]);
+            assert_eq!(u.len(), 1, "{v:?}");
+            assert!(u[0].1.contains("expected a name"), "{u:?}");
+        }
+    }
+
+    #[test]
+    fn unread_pvs_each_once_and_only_without_a_group() {
+        let dev = |name: &str, more: &str, err: &str| {
+            crate::json::parse(&format!(
+                r#"{{"name":"{name}"{more},"content":{{"type":"LVM2_member","uuid":"u1","metadata_error":"{err}"}}}}"#
+            ))
+            .unwrap()
+        };
+        let names = |devs: &[Value], vgs: &str| -> Vec<String> {
+            let vgs = crate::json::parse(vgs).unwrap();
+            unread_pvs(devs, vgs.as_array().unwrap())
+                .iter()
+                .filter_map(|(d, _)| d.str_at(&["name"]).map(str::to_string))
+                .collect()
+        };
+        let bad = dev("sda1", "", "metadata text truncated");
+        assert_eq!(names(std::slice::from_ref(&bad), "[]"), ["sda1"]);
+        // Another PV of the group gave it.
+        let vgs = r#"[{"physical_volumes":[{"id":"u1"}]}]"#;
+        assert!(names(std::slice::from_ref(&bad), vgs).is_empty());
+        // The normal states.
+        for e in [EMPTY, IGNORED] {
+            assert!(names(&[dev("sda1", "", e)], "[]").is_empty());
+        }
+        // A guest's, in a raw volume or partition.
+        for k in ["raw_volume", "raw_partition"] {
+            let d = dev("dm-1", &format!(r#","{k}":{{"image":"i"}}"#), "x");
+            assert!(names(&[d], "[]").is_empty());
+        }
+        // An LV's hidden layer shows the LV's label: the LV is said, or
+        // nothing where it's raw.
+        let layer = |l: &str| dev("dm-1", &format!(r#","dm":{{"lv_layer":"{l}"}}"#), "x");
+        assert_eq!(
+            names(&[layer("real"), dev("dm-2", "", "x")], "[]"),
+            ["dm-2"]
+        );
+        let raw = dev("dm-2", r#","raw_volume":{"image":"i"}"#, "x");
+        assert!(names(&[layer("real"), raw], "[]").is_empty());
+        // A thin pool's own devices: a removed thin LV's label.
+        for l in ["tdata", "tmeta", "tpool", "pool"] {
+            assert!(names(&[layer(l)], "[]").is_empty(), "{l}");
+        }
+    }
+
     #[test]
     fn pv_metadata_wraps_around() {
         let area = 8192u64;
@@ -1041,6 +1210,26 @@ mod tests {
         assert_eq!(v.at(&["d", "1"]).and_then(Value::as_str), Some("x\"y"));
         assert_eq!(v.at(&["e", "f"]).and_then(Value::as_str), Some("bare_word"));
         assert_eq!(v.get("q k").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            v.get("d").map(Value::compact).as_deref(),
+            Some(r#"[1,"x\"y",2]"#)
+        );
+        // A name that reads as a number, wherever a name stands.
+        for n in ["100", "2024", "1.5", "2e3", "-7"] {
+            let v = parse_config(&format!(
+                "{n} {{ {n} {{ x = {n}\n{n} = [{n}, {n}]\n{n}a = 1 }}\n}}\ny = 2"
+            ))
+            .unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert!(
+                matches!(
+                    v.at(&[n, n, "x"]),
+                    Some(Value::UInt(_) | Value::Int(_) | Value::Float(_))
+                ),
+                "{n}: {v:?}"
+            );
+            assert_eq!(v.at(&[n, n, n, "1"]), v.at(&[n, n, "x"]), "{n}");
+            assert_eq!(v.get("y").and_then(Value::as_u64), Some(2));
+        }
         for bad in [
             "a = ",
             "a {",

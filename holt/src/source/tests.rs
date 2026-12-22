@@ -2707,6 +2707,16 @@ fn on_disk(f: Fake, dev: &str, disk: &str) -> Fake {
     f.text(&k, &tree(&[n(dev, "part", "").kid(n(disk, "disk", ""))]))
 }
 
+/// The activations and deactivations of VGs, each as run.
+fn vgchanges(f: &Fake) -> Vec<String> {
+    let calls = f.calls.borrow();
+    calls
+        .iter()
+        .filter(|c| c.starts_with("vgchange"))
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn a_pv_whose_volume_groups_metadata_isnt_here_is_uncovered() {
     // lvm2 2.03.31, `pvcreate --metadatacopies 0` and the VG's other PV
@@ -2806,6 +2816,41 @@ fn a_volume_group_with_an_opened_ones_name_isnt_spared_by_its_lines() {
     let (c, v) = open(&f, &o);
     ok_or_show(c, &v, &f);
     assert!(f.mounted().contains(&format!("{ALT}/srv")));
+}
+
+#[test]
+fn a_volume_group_with_an_exported_ones_name_opens_and_closes() {
+    let twins = |attr: &str| {
+        format!(
+            r#"{{"report":[{{"vg":[{{"vg_name":"vg0","vg_uuid":"CC","vg_attr":"{attr}"}},{{"vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-"}}]}}]}}"#
+        )
+    };
+    // By name, LVM can't tell them apart ("Multiple VGs found with the same
+    // name"): only vg0's own PV is in sight of what opens and closes it.
+    let f = same_name(&twins("wzx-n-"), "wzx-n-", "");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(c, 1);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "uncovered", "{text}");
+    assert!(text.contains("/dev/vda3 is a PV of volume group \"vg0\", which is exported"));
+    let ran = vgchanges(&f);
+    assert_eq!(ran.len(), 2, "{ran:#?}");
+    assert!(ran[0].contains("-ay") && ran[1].contains("-an"));
+    for c in &ran {
+        assert!(c.contains("^/dev/vda2$") && !c.contains("vda3"), "{c}");
+    }
+    all_closed(&f, &["/dev/vda"]);
+    // Neither exported: nothing is tried.
+    let f = same_name(&twins("wz--n-"), "wz--n-", "");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "lvm_failed"), "{text}");
+    assert!(
+        text.contains("two volume groups here are named vg0"),
+        "{text}"
+    );
+    assert_eq!(vgchanges(&f).len(), 0);
+    all_closed(&f, &["/dev/vda"]);
 }
 
 #[test]

@@ -1252,8 +1252,9 @@ impl<'a> Opener<'a> {
     /// type, which needs lvmlockd), which aren't among VGS, what `vgs`
     /// listed; an exported one, which only `lvs` leaves out; and a PV `pvs`
     /// has no row for (a clustered VG's).  Never opened: another machine may
-    /// have them in use.  `judge_passed` says what comes of them.
-    fn lvm_passed_over(&mut self, cfg: &str, pvs: &[String], vgs: &[Row]) -> R<()> {
+    /// have them in use.  `judge_passed` says what comes of them.  The rows
+    /// of `pvs`, none from an lvm2 too old for it.
+    fn lvm_passed_over(&mut self, cfg: &str, pvs: &[String], vgs: &[Row]) -> R<Vec<Row>> {
         let args = [
             "pvs",
             "--foreign",
@@ -1266,7 +1267,7 @@ impl<'a> Opener<'a> {
         let o = self.lvm(cfg, &args);
         if !o.ok() {
             if parse::lvm_too_old(&o.stderr) {
-                return Ok(());
+                return Ok(Vec::new());
             }
             return refuse(
                 "lvm_failed",
@@ -1398,7 +1399,7 @@ impl<'a> Opener<'a> {
             self.note(format!("{} is {}: not opened", p.pvs.join(", "), p.what));
         }
         self.passed.extend(found);
-        Ok(())
+        Ok(rows)
     }
 
     /// The VGs opened.
@@ -1604,6 +1605,45 @@ impl<'a> Opener<'a> {
         }
     }
 
+    /// The filter's settings (`lvm_base`) for VG alone: without the PVs of
+    /// another VG of its name (an exported one), which LVM can't tell from
+    /// it by name.  ROWS: `pvs`'s.
+    fn lvm_alone(base: &str, vg: &Row, vgs: &[Row], rows: &[Row], pvs: &[Dev]) -> R<String> {
+        let field = |r: &Row, k: &str| r.get(k).cloned().unwrap_or_default();
+        let (name, id) = (field(vg, "vg_name"), field(vg, "vg_uuid"));
+        let other = |r: &&Row| field(r, "vg_name") == name && field(r, "vg_uuid") != id;
+        let theirs: Vec<&Row> = rows.iter().filter(other).collect();
+        let twins: Vec<&Row> = vgs.iter().filter(other).collect();
+        if twins.iter().any(|v| !parse::vg_exported(v)) || (!twins.is_empty() && theirs.is_empty())
+        {
+            return refuse(
+                "lvm_failed",
+                format!(
+                    "two volume groups here are named {name}: not opened; rename one of them on the installed system (vgrename UUID NAME: {id} or {}), or disconnect its disk, and try again",
+                    twins
+                        .iter()
+                        .map(|v| field(v, "vg_uuid"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+        if theirs.is_empty() {
+            return Ok(base.to_string());
+        }
+        let own: Vec<String> = pvs
+            .iter()
+            .filter(|d| {
+                !theirs.iter().any(|r| {
+                    field(r, "pv_name") == d.name
+                        || (!d.uuid.is_empty() && field(r, "pv_uuid") == d.uuid)
+                })
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        Ok(Self::lvm_base(&own))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lvm_layer(&mut self) -> R<()> {
         let pvs: Vec<String> = self
@@ -1634,7 +1674,7 @@ impl<'a> Opener<'a> {
             "vg",
             &pvs,
         )?;
-        self.lvm_passed_over(&q, &pvs, &vgs)?;
+        let rows = self.lvm_passed_over(&q, &pvs, &vgs)?;
         let lvs = self.lvm_rows(
             &q,
             &[
@@ -1651,6 +1691,12 @@ impl<'a> Opener<'a> {
             "lv",
             &pvs,
         )?;
+        let seen: Vec<Dev> = self
+            .devs
+            .iter()
+            .filter(|d| pvs.contains(&d.name))
+            .cloned()
+            .collect();
         for vg in vgs.iter().filter(|v| !parse::vg_exported(v)) {
             let name = vg.get("vg_name").cloned().unwrap_or_default();
             if !crate::sys::safe_lvm_name(&name) {
@@ -1739,6 +1785,7 @@ impl<'a> Opener<'a> {
                 }
             }
             let ro: Vec<String> = plain.iter().map(|lv| format!("{name}/{lv}")).collect();
+            let base = Self::lvm_alone(&base, vg, &vgs, &rows, &seen)?;
             let cfg = Self::lvm_cfg(&base, &ro);
             self.record(Step::Vg {
                 vg: name.clone(),

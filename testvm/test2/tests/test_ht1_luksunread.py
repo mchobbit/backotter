@@ -73,6 +73,9 @@ class Preps(unittest.TestCase):
         return subprocess.run(["sh", "-c", text], capture_output=True, text=True,
                               env={"PATH": f"{self.t}/bin:{os.environ['PATH']}"})
 
+    def damage(self):
+        return self.run_text((self.t / "run/ht-luks-damage").read_text(), real=True)
+
     def test_damage_and_undo(self):
         for copies, prep in PREPS.items():
             with self.subTest(copies=copies):
@@ -80,6 +83,10 @@ class Preps(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(r.stdout.splitlines()[-1], "LUKS-UNREAD vda3")
                 self.assertNotRegex(r.stdout, r"(?m)^(REBOOT|AGAIN)$")
+                self.assertEqual((self.t / "dev/vda3").read_bytes(), self.head, "the prep only readies it")
+                d = self.damage()
+                self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
+                self.assertEqual(d.stdout.count("read back from the disk"), copies)
                 b = (self.t / "dev/vda3").read_bytes()
                 want = bytearray(self.head)
                 for i in range(copies):
@@ -87,6 +94,7 @@ class Preps(unittest.TestCase):
                 self.assertEqual(b, bytes(want), "nothing but the metadata of the copies meant")
                 u = self.run_text((self.t / "run/ht-luks-undo").read_text(), real=True)
                 self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
+                self.assertIn("copy 1 still damaged", u.stdout)
                 self.assertEqual((self.t / "dev/vda3").read_bytes(), self.head)
         self.assertNotIn("cryptsetup", (self.t / "calls").read_text(), "it would repair the first copy")
 
@@ -96,10 +104,19 @@ class Preps(unittest.TestCase):
             '#!/bin/sh\ncase "$*" in *of=*vda3*) cat >/dev/null; exit 0 ;; esac\nPATH=/usr/bin:/bin exec dd "$@"\n')
         (self.t / "bin/dd").chmod(0o755)
         for prep in PREPS.values():
-            r = self.run_text(prep.read_text())
+            self.assertEqual(self.run_text(prep.read_text()).returncode, 0)
+            r = self.damage()
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("didn't reach the disk", r.stdout)
-            self.assertNotIn("LUKS-UNREAD", r.stdout)
+
+    def test_the_undo_says_a_repair(self):
+        # As cryptsetup's: the first copy whole again before the undo.
+        self.assertEqual(self.run_text(PREPS[1].read_text()).returncode, 0)
+        self.assertEqual(self.damage().returncode, 0)
+        (self.t / "dev/vda3").write_bytes(self.head)
+        u = self.run_text((self.t / "run/ht-luks-undo").read_text(), real=True)
+        self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
+        self.assertIn("copy 1 was repaired", u.stdout)
 
     def test_not_one_luks2_container_fails(self):
         (self.t / "sys/dm-1/dm/uuid").write_text("CRYPT-LUKS2-bc01-other\n")
@@ -128,7 +145,7 @@ class Driver(unittest.TestCase):
 
     def bash(self, call, sshk, env=""):
         text = "".join(function(f) for f in (
-            "lunread_devs", "lunread_accepted", "lunread_errors", "lunread_source", "lunread_refusal", "lunread_judge"))
+            "lunread_devs", "lunread_accepted", "lunread_errors", "lunread_damage", "lunread_source", "lunread_refusal", "lunread_judge"))
         script = f"""set -uo pipefail
 R={self.r} gkey=g rkey=r RHOLT=bko-holt HT_SOURCE_PREP=prep/luks-damage-both.sh LOAD_ARGS=()
 ok() {{ echo "PASS $*"; }}; bad() {{ echo "FAIL $*"; }}; harness() {{ echo "HARNESS $*"; }}; say() {{ echo "$*"; }}
@@ -147,6 +164,20 @@ sshk() {{ {sshk}
         (self.r / "dumps/src.json").write_text(json.dumps(first))
         (self.r / "second.json").write_text(json.dumps(second))
         return self.bash("lunread_source", f'case $2 in *ht-luks-undo) return {undo} ;; *) cat "$R/second.json" ;; esac')
+
+    def test_damage(self):
+        self.assertEqual(self.bash("lunread_damage", "echo called"), "rc=0\n", "no device named")
+        (self.r / "logs/source-prep.txt").write_text("LUKS-UNREAD vda3\n")
+        self.assertRegex(self.bash("lunread_damage", 'echo "$2"'), r"^PASS .*sh /run/ht-luks-damage.*\nrc=0\n$")
+        out = self.bash("lunread_damage", "return 1")
+        self.assertRegex(out, r"^HARNESS .*\nrc=1\n$")
+
+    def test_the_damage_is_the_last_thing_before_the_dump(self):
+        body = re.search(r"^phase_source\(\) {.*?^}\n", HT1.read_text(), re.M | re.S).group(0)
+        at = body.index("lunread_damage")
+        dump = body.index('sshk "$gkey" /root/bko-holt dump "${dflags[@]}"')
+        self.assertLess(body.index('"$HEALTH"'), at, "its cryptsetup status repairs a damaged first copy")
+        self.assertNotIn("sshk", body[at:dump])
 
     def test_source(self):
         bad, good = self.luks(json_error="unexpected character at 0"), self.luks()

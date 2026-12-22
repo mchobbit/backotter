@@ -317,7 +317,8 @@ done
 # t2-only: luksunread
 # A LUKS2 header the dump can't read (README's section of that name), with
 # HT_SOURCE_PREP=prep/luks-damage-first.sh or prep/luks-damage-both.sh, whose
-# last line names the damaged device (LUKS-UNREAD DEV):
+# last line names the device (LUKS-UNREAD DEV) ht1.sh damages last before the
+# dump, by the prep's /run/ht-luks-damage:
 # HT_KEEP_LUKS=1 dumps the source with --keep-luks-header all, and puts the
 # headers beside the layout for load.  HT_LOAD_ARGS="ARG ..." gives every load
 # call from the dry run on those arguments (words of plain characters).  With
@@ -3386,6 +3387,18 @@ if any(d not in found for d in sys.argv[2:]):
 sys.exit(0 if all(errs) else 3 if not any(errs) else 1)
 PY
 }
+# Last before the source's dump: the damage its prep readied, read back.
+# (Not in the prep: any cryptsetup command that reads the header repairs a
+# damaged first copy, HEALTH's `cryptsetup status` among them.)
+lunread_damage() {
+    local log=$R/logs/source-luks-damage.txt
+    rm -f "$log"
+    [[ -n ${HT_SOURCE_PREP:-} && -n $(lunread_devs) ]] || return 0
+    if ! sshk "$gkey" 'sh /run/ht-luks-damage' > "$log" 2>&1; then
+        harness "the source's LUKS2 header couldn't be damaged before the dump (logs/source-luks-damage.txt: $(tail -n 1 "$log"))"; return 1
+    fi
+    ok "the source's LUKS2 header damaged, last before the dump ($(paste -sd ';' "$log"))"
+}
 # After the source's dump: the damage must have been in it, or the run tests
 # nothing.  Then the header goes back, and dumps/src-read.json is the source's
 # dump with it read.  Exit 1: the run ends here.
@@ -3409,7 +3422,7 @@ lunread_source() {
     if [[ $? != 3 ]]; then
         harness "the source's second dump, its LUKS2 header back, still can't read it: ${said//$'\n'/; }"; return 1
     fi
-    say "note: the source's LUKS2 header put back after its dump, and dumped again (dumps/src-read.json), which judge.py compares"
+    say "note: the source's LUKS2 header put back after its dump, and dumped again (dumps/src-read.json), which judge.py compares ($(grep 'copy 1' "$log"))"
 }
 # load's ARGS (no --accept-luks-defaults yet), before anything is written: a
 # plan with --json must exit 4, its only problems luks_unread, one for each
@@ -3962,6 +3975,9 @@ phase_source() {
 # t2-only-end
 # t2-only: rolog
     [[ -z $ROLOG ]] || { rolog_nodm_dump && sshk "$gkey" 'echo "bko-rolog: dump" > /dev/kmsg'; } || { vm_down "$gkey"; return; }
+# t2-only-end
+# t2-only: luksunread
+    [[ -z $LUNREAD ]] || lunread_damage || { vm_down "$gkey"; return; }
 # t2-only-end
     if sshk "$gkey" /root/bko-holt dump "${dflags[@]}" > "$R/dumps/src.json" 2> "$R/logs/source-dump.err"; then
         ok "dump on the live source${dflags[*]:+ (${dflags[*]})}"

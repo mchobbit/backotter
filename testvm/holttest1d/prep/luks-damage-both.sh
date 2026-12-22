@@ -5,9 +5,11 @@
 # luksHeaderBackup keeps no header: load makes the container anew, on
 # --accept-luks-defaults only.
 # (luks-damage-first.sh with COPIES=2: a test holds the rest the same.)
-# Says LUKS-UNREAD and the device, which ht1.sh holds the dump to, and leaves
-# /run/ht-luks-undo, with which ht1.sh puts the header back after the dump:
-# the backup opens the container offline.  Never rebooted: the container
+# Damages nothing itself: it leaves /run/ht-luks-damage, which ht1.sh runs
+# last before the dump (its own `cryptsetup status` before that repairs a
+# damaged first copy), and /run/ht-luks-undo, with which ht1.sh puts the
+# header back after it: the backup opens the container offline.  Says
+# LUKS-UNREAD and the device, which ht1.sh holds the dump to.  Never rebooted: the container
 # wouldn't open.  Run as root in the guest's throwaway overlay.
 set -eu
 COPIES=2
@@ -33,22 +35,25 @@ rd 0 $((blk * 2)) > /run/ht-luks-header
 [ "$(stat -c %s /run/ht-luks-header)" -eq $((size * 2)) ] || { echo "$dev: its header couldn't be saved"; exit 1; }
 cat > /run/ht-luks-undo <<EOF
 set -eu
+if [ "\$(dd if=$dev bs=4096 skip=1 count=1 status=none | head -c 9)" = BKODAMAGE ]; then echo "$dev: copy 1 still damaged"; else echo "$dev: copy 1 was repaired since it was damaged"; fi
 dd if=/run/ht-luks-header of=$dev bs=4096 conv=notrunc,fsync status=none
 blockdev --flushbufs $dev
 dd if=$dev bs=4096 count=$((blk * 2)) status=none | cmp - /run/ht-luks-header
 systemctl unmask --runtime udisks2.service >/dev/null 2>&1 || true
 echo "$dev: its header is back as it was"
 EOF
+# The JSON starts 4 KiB into each copy.  Read back from the disk.
+cat > /run/ht-luks-damage <<EOF
+set -eu
 i=0
-while [ $i -lt $COPIES ]; do
-    # The JSON starts 4 KiB into each copy.
-    at=$((i * blk + 1))
-    printf BKODAMAGE | dd of="$dev" bs=4096 seek=$at conv=notrunc,fsync status=none
-    [ "$(rd $at 1 | head -c 9)" = BKODAMAGE ] || { echo "$dev: the damage at $((at * 4096)) didn't reach the disk"; exit 1; }
-    echo "$dev: copy $((i + 1))'s metadata damaged, read back from the disk"
-    i=$((i + 1))
+while [ \$i -lt $COPIES ]; do
+    at=\$((i * $blk + 1))
+    printf BKODAMAGE | dd of=$dev bs=4096 seek=\$at conv=notrunc,fsync status=none
+    blockdev --flushbufs $dev
+    [ "\$(dd if=$dev bs=4096 skip=\$at count=1 status=none | head -c 9)" = BKODAMAGE ] || { echo "$dev: the damage at \$((at * 4096)) didn't reach the disk"; exit 1; }
+    i=\$((i + 1))
+    echo "$dev: copy \$i's metadata damaged, read back from the disk"
 done
-if [ $COPIES -eq 1 ]; then
-    [ "$(rd $((blk + 1)) 1 | head -c 1)" = "{" ] || { echo "$dev: the second copy isn't whole"; exit 1; }
-fi
+EOF
+[ "$(rd 1 1 | head -c 1)$(rd $((blk + 1)) 1 | head -c 1)" = "{{" ] || { echo "$dev: its two copies aren't whole"; exit 1; }
 echo "LUKS-UNREAD $1"

@@ -1567,8 +1567,9 @@ both), `freebsd15-geli`, `openbsd8-crypt` (softraid CRYPTO), `omnios58`
 
 Two plain runs of a guest with one LUKS2 container (`ubuntu26-luks`), for
 load's `luks_unread` and `--accept-luks-defaults` (docs/design/layload.md).
-`HT_SOURCE_PREP` damages the header's metadata on the running source, reads
-the damage back from the disk and never reboots; two settings do the rest.
+`HT_SOURCE_PREP` readies the damage to the header's metadata on the running
+source, ht1.sh does it last before the dump and reads it back from the disk,
+and nothing reboots; two settings do the rest.
 HoltTest1's only: their lines in ht1.sh and judge.py are `# t2-only:
 luksunread` blocks, which key no Test2 cell, and such a run writes no ledger
 row (`testvm/test2/tests/test_ht1_luksunread.py` tests them).
@@ -1585,9 +1586,11 @@ row (`testvm/test2/tests/test_ht1_luksunread.py` tests them).
   container's cipher and key size, KDF and tokens differ, by name.
 
 The dump must have `json_error` for the damaged container, else the run is
-HARNESS: any cryptsetup command that opens the device for writing repairs a
-damaged first copy from the second, so the damage may be gone before the dump
-reads it.  After the dump the header is put back as it was, since the backup
+HARNESS: any cryptsetup command that reads the header as root repairs a
+damaged first copy from the second (run lu1a, 2026-12-22: ht1.sh's own
+`cryptsetup status`, between the prep and the dump), so the damage may be gone
+before the dump reads it.  The dump's luksHeaderBackup repairs it too, once
+the dump has read it; logs/source-luks-unread.txt says so.  After the dump the header is put back as it was, since the backup
 opens the container offline, and the source is dumped again:
 dumps/src-read.json is what judge.py holds the restored system to, the data
 offset, sector size, UUID and label included.  B's new container gets the

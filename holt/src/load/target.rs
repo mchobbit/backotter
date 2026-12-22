@@ -38,6 +38,10 @@ pub struct TargetDisk {
     pub hard_use: Vec<String>,
     pub boot_medium: bool,
     pub holds_root: bool,
+    /// Why it isn't known whether something on it is in use (mounted, swap,
+    /// an imported pool's): the listing that gives no answer.  Never a
+    /// target then, --erase or not, but for a disk load wrote itself.
+    pub use_unknown: Option<String>,
     /// Why what is on it isn't known: the first of its devices that can't
     /// be opened, or read where the scan looks ("vdb can't be read at byte
     /// 0 (Input/output error (os error 5))").  None when not root, where
@@ -214,18 +218,40 @@ pub fn parse_zpool_status(text: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-pub fn imported_pools(sys: &Sys) -> Vec<ImportedPool> {
-    let roots: Vec<(String, String)> = sys
-        .run("zpool", &["list", "-H", "-o", "name,altroot"])
-        .map(|o| {
-            o.lines()
-                .filter_map(|l| l.split_once('\t'))
-                .map(|(a, b)| (a.to_string(), b.trim().to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let status = sys.run("zpool", &["status", "-P"]).unwrap_or_default();
-    parse_zpool_status(&status)
+/// The pools imported here, on the system FAM (None: Linux).  Err: ZFS is
+/// loaded, so there may be some, and zpool gives no answer.
+pub fn imported_pools(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+) -> Result<Vec<ImportedPool>, String> {
+    let loaded = sys.installed("zpool")
+        && match fam {
+            None => sys.exists("/sys/module/zfs"),
+            // Its /dev has the node without the module too.
+            Some(crate::other::Family::NetBsd) => {
+                let mods = sys.run("modstat", &["zfs"]);
+                sys.exists("/dev/zfs")
+                    && mods.is_none_or(|t| t.lines().any(|l| l.starts_with("zfs ")))
+            }
+            Some(_) => sys.exists("/dev/zfs"),
+        };
+    let ask = |args: &[&str]| {
+        if !loaded {
+            return Ok(sys.run("zpool", args).unwrap_or_default());
+        }
+        let none = || format!("`zpool {}` gives no answer", args.join(" "));
+        sys.ask("zpool", args).ok_or_else(none)
+    };
+    let roots: Vec<(String, String)> = ask(&["list", "-H", "-o", "name,altroot"])?
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(a, b)| (a.to_string(), b.trim().to_string()))
+        .collect();
+    if loaded && roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let status = ask(&["status", "-P"])?;
+    Ok(parse_zpool_status(&status)
         .into_iter()
         .map(|(name, paths)| ImportedPool {
             altroot: roots
@@ -235,7 +261,14 @@ pub fn imported_pools(sys: &Sys) -> Vec<ImportedPool> {
             devices: paths.iter().map(|p| resolve_name(sys, p)).collect(),
             name,
         })
-        .collect()
+        .collect())
+}
+
+/// Whether a disk with KIND on it (a probe's type) may be an imported
+/// pool's as far as its content tells: a vdev, or a container that may hold
+/// one.  One that can't be read (`TargetDisk::unread`) may be too.
+pub(crate) fn may_hold_vdev(kind: &str) -> bool {
+    matches!(kind, "zfs_member" | "geli" | "crypto_LUKS")
 }
 
 /// The names of the pools a layout makes.
@@ -400,7 +433,12 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
         .into_iter()
         .map(|s| resolve_name(sys, &s.file))
         .collect();
-    let pools = imported_pools(sys);
+    // (Not off Linux alone: with ZFS loaded, a zpool that hangs hides the
+    // rescue system's pools here too.  The mounts and swap are /proc's.)
+    let (pools, no_pools) = match imported_pools(None, sys) {
+        Ok(p) => (p, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
     let mut disks = Vec::new();
     for b in all
         .iter()
@@ -508,6 +546,10 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
             boot_medium = true;
         }
         in_use.splice(0..0, hard_use.iter().cloned());
+        let use_unknown = no_pools.clone().filter(|_| {
+            let mut kinds = signatures.iter().filter_map(|s| s.split(' ').nth(1));
+            unread.is_some() || kinds.any(may_hold_vdev)
+        });
         disks.push(TargetDisk {
             b: b.clone(),
             parts,
@@ -518,6 +560,7 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
             hard_use,
             boot_medium,
             holds_root,
+            use_unknown,
             unread,
             mounted: Vec::new(),
         });
@@ -798,7 +841,11 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             t,
             sys,
         );
-        check_target(d, t, opts, &ours, own, recorded, &mut m, sys);
+        // (A later stage goes on: load wiped the disk in this session.
+        // `wiped_again` refuses what would wipe it once more.)
+        let unknown = t.use_unknown.as_deref();
+        let unknown = unknown.filter(|_| !load_wiped(layout, d, t, sys));
+        check_target(d, t, opts, &ours, own, recorded, unknown, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
         m.target_bytes.push((d.name.clone(), t.b.size_bytes));
     }
@@ -1410,6 +1457,16 @@ pub fn load_wrote(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool 
         .is_some_and(|r| without_fit(&r) == table_record_text(layout, d, t, sys))
 }
 
+/// Whether this rescue session's partition stage wiped T for D, whatever
+/// table it wrote: LAYOUT is the source's here, before a --fit gives its
+/// partitions other sizes, and the record has those.
+fn load_wiped(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    // Its first lines: the layout, the source disk, the target disk.
+    let head = |r: &str| r.lines().take(3).map(str::to_string).collect::<Vec<_>>();
+    sys.read(&table_record(&t.b.name))
+        .is_some_and(|r| head(&r) == head(&table_record_text(layout, d, t, sys)))
+}
+
 /// Whether the partition stage counts as done on T: `partition_done`, and,
 /// for a target named with --erase, a record that load wrote that table in
 /// this session.  The source's own disk as found carries the source's table
@@ -1664,6 +1721,22 @@ pub fn by_id(t: &TargetDisk) -> Option<String> {
         }
     }
     links.first().map(ToString::to_string)
+}
+
+/// The refusal of a disk whose `use_unknown` is WHY.
+fn use_unknown_text(why: &str) -> String {
+    format!(
+        "{why}, so it isn't known whether this disk is in use (mounted, swap or a ZFS pool's); refused even with --erase: unplug a disk that is failing, or restart, and try again"
+    )
+}
+
+/// The same as a problem of the source disk SRC's target T.
+fn use_unknown_problem(src: &str, t: &TargetDisk, why: &str) -> Problem {
+    let text = format!("{src} -> {}: {}", t.path(), use_unknown_text(why));
+    Problem::new(ProblemCode::UseUnknown, text)
+        .with("disk", src)
+        .with("target", &t.b.name)
+        .with("why", why)
 }
 
 /// What the probes find on T (holt-json.md, the plan's `contents`): per
@@ -2059,6 +2132,12 @@ pub(crate) fn refusal_on(
             ),
         ));
     }
+    if let Some(why) = &t.use_unknown {
+        let mut used = layout.disks.iter().filter(|d| d.used);
+        if !used.any(|d| load_wiped(layout, d, t, sys)) {
+            return Some((R::UseUnknown, format!("{p}: {}", use_unknown_text(why))));
+        }
+    }
     if t.b.read_only == Some(true) {
         return Some((R::ReadOnly, format!("{p} is read-only")));
     }
@@ -2280,7 +2359,10 @@ pub fn erase_gate(
             p.str_field("target") == Some(tgt.as_str())
                 && matches!(
                     p.code,
-                    ProblemCode::NotBlank | ProblemCode::Held | ProblemCode::InUse
+                    ProblemCode::NotBlank
+                        | ProblemCode::Held
+                        | ProblemCode::InUse
+                        | ProblemCode::UseUnknown
                 )
         });
         if refused {
@@ -2712,6 +2794,7 @@ pub(crate) fn partition_heads(record: &str, tgt: &str, ss: u64, sys: &Sys) -> Op
 /// there.  Neither need be in `in_use` (load's own mounts aren't, and a
 /// pool takes no holders), and wipefs can't have the disk while it's there.
 /// RECORDED: T is this layout's by this session's record (`recorded_ours`).
+/// UNKNOWN: T's `use_unknown`, unless load wrote T in this session.
 #[allow(clippy::too_many_arguments)]
 fn check_target(
     src: &Disk,
@@ -2720,6 +2803,7 @@ fn check_target(
     ours: &[String],
     own: bool,
     recorded: bool,
+    unknown: Option<&str>,
     m: &mut Mapping,
     sys: &Sys,
 ) {
@@ -2790,6 +2874,12 @@ fn check_target(
         // passed and wipefs failed, "busy" (audit exec-3's reguid stop,
         // open-findings-A 2).
         m.ours_busy.push(t.b.name.clone());
+    }
+    // Before anything --erase or the layout's own identifiers would allow:
+    // the source's own disk carries those too.
+    if let Some(why) = unknown.filter(|_| t.hard_use.is_empty() || is_ours) {
+        m.problems.push(use_unknown_problem(&src.name, t, why));
+        return;
     }
     if !t.in_use.is_empty() && !is_ours {
         if !t.hard_use.is_empty() {
@@ -2982,6 +3072,8 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     for p in fitted_already(src, &out, &system, &o2, &mapping, sys) {
         mapping.problems.push(p);
     }
+    let again = wiped_again(&out, &o2, &system, sys, &mapping);
+    mapping.problems.extend(again);
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
     mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
@@ -2991,6 +3083,31 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         layout: out,
         fit,
     }
+}
+
+/// The targets `load_wiped` let through with their use unknown, where this
+/// run's partition stage wipes them once more (another --fit, --only
+/// partition): what load mounted or imported from them since may be in use.
+/// LAYOUT is the fitted one.  A target refused already isn't refused twice.
+fn wiped_again(
+    layout: &Layout,
+    opts: &Options,
+    system: &System,
+    sys: &Sys,
+    m: &Mapping,
+) -> Vec<Problem> {
+    if !partition_runs(layout, opts, system, sys, m) {
+        return Vec::new();
+    }
+    let refused = |t: &str| m.problems.iter().any(|p| p.str_field("target") == Some(t));
+    m.pairs
+        .iter()
+        .filter(|(_, t)| !refused(t))
+        .filter_map(|(src, t)| {
+            let t = system.disk(t)?;
+            Some(use_unknown_problem(src, t, t.use_unknown.as_deref()?))
+        })
+        .collect()
 }
 
 /// `Mapping::windows_found`: the layout's NTFS and exFAT partitions (and
@@ -3805,6 +3922,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };
@@ -3914,6 +4032,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };
@@ -4036,6 +4155,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };
@@ -4122,6 +4242,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };
@@ -4216,6 +4337,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };
@@ -4503,7 +4625,7 @@ mod tests {
         assert!(!tg.is_ours(d, &ours), "a signature of 0 is no identity");
         let codes = |recorded: bool| {
             let mut m = Mapping::default();
-            check_target(d, tg, &o, &ours, false, recorded, &mut m, &s);
+            check_target(d, tg, &o, &ours, false, recorded, None, &mut m, &s);
             m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
         };
         assert!(codes(false).contains(&C::NotBlank));
@@ -4638,6 +4760,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };
@@ -5545,6 +5668,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };
@@ -6029,6 +6153,65 @@ mod tests {
         t.file(&path, text);
         let p = gate(&plain);
         assert!(p.is_empty(), "{p:?}");
+    }
+
+    /// With ZFS loaded and a zpool that gives no answer, a disk that may be
+    /// a pool's (LUKS on it) is no target, --erase or not; one this
+    /// session's load wrote itself stays one.
+    #[test]
+    fn without_the_pools_a_disk_that_may_hold_one_is_refused() {
+        let t = tree();
+        let mut luks = vec![0u8; 4 << 20];
+        let head = crate::probe::luks::sample::luks2("0a1b2c3d-0000-4000-8000-000000000001", "");
+        luks[..head.len()].copy_from_slice(&head);
+        t.file("/dev/vdc", luks);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = with_vdx(true);
+        let codes = |a: &[&str]| {
+            let m = prepare(&l, &opts(a), &s).mapping;
+            m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
+        };
+        let (plain, erase) = (
+            ["--map", "vdx=vdc"],
+            ["--map", "vdx=vdc", "--erase", "/dev/vdc"],
+        );
+        assert_eq!(codes(&erase), []);
+        let (path, text) = prepare(&l, &opts(&erase), &s).mapping.records.remove(0);
+        t.dir("/sys/module/zfs");
+        assert_eq!(codes(&plain), [ProblemCode::UseUnknown]);
+        assert_eq!(codes(&erase), [ProblemCode::UseUnknown]);
+        // The blank disk beside it stays one.
+        let o = opts(&["--map", "vdx=vdb"]);
+        let system = scan(&s, &o, &[]);
+        assert_eq!(system.disk("vdb").unwrap().use_unknown, None);
+        t.file(&path, text);
+        assert_eq!(codes(&erase), []);
+        // Not to be wiped once more.
+        let again = [&erase[..], &["--only", "partition"]].concat();
+        assert_eq!(codes(&again), [ProblemCode::UseUnknown]);
+
+        // The record has the sizes --fit gave the partitions: the same.
+        let t = tree();
+        t.file("/dev/vdc", vec![0u8; 4 << 20])
+            .file("/sys/block/vdc/size", "35651584\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        crate::bytes::fail_read(&s.p("/dev/vdc"), 0);
+        let l = Layout::from_json(crate::json::parse(&sample::fittable()).unwrap()).unwrap();
+        let of = |a: &[&str]| prepare(&l, &opts(a), &s).mapping;
+        let plain = of(&["--map", "vda=vdc"]).records.remove(0).1;
+        let all = [
+            "--map", "vda=vdc", "--fit", "vda=fill", "--erase", "/dev/vdc",
+        ];
+        let fit = [&all[..], &["--only", "format"]].concat();
+        let (path, text) = of(&fit).records.remove(0);
+        assert_ne!(without_fit(&text), plain);
+        t.dir("/sys/module/zfs");
+        let unknown = |m: Mapping| m.problems.iter().any(|p| p.code == ProblemCode::UseUnknown);
+        assert!(unknown(of(&fit)));
+        t.file(&path, text);
+        assert!(!unknown(of(&fit)));
+        // The table isn't there, so here the partition stage would run.
+        assert!(unknown(of(&all)));
     }
 
     /// A disk with a table (vda -> vdb, the old vg0 on it) and one without

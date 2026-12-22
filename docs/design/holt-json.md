@@ -827,7 +827,9 @@ Field by field:
   tell them apart and Review asks for the size and model too.
   `refused` is null, or a code and text:
   `boot_disk` (the stick), `running_root`, `in_use` (mounted or swap, so
-  refused even with `--erase`), `backup_drive` (holds the mount the
+  refused even with `--erase`), `use_unknown` (whether it's in use can't
+  be told: a listing gives no answer; also even with `--erase`),
+  `backup_drive` (holds the mount the
   local `--repo` is under: new, a special case of `in_use` with its own
   words), `read_only`, `sector_size` (against every source disk),
   `bystander` (`--only-disk` doesn't name it, or `--exclude-disk` does).  A held
@@ -1988,6 +1990,7 @@ lists every one.
 | `sector_size` | target.rs `check_target` | `disk`, `target`, `here`, `source` | another disk |
 | `read_only` | target.rs `check_target` | `disk`, `target` | another disk |
 | `in_use` | target.rs `check_target` (mounted, swap) | `disk`, `target`, `uses` | another disk, or the shell |
+| `use_unknown` | target.rs `check_target`: a listing of what is mounted, swap or an imported pool's gives no answer, asked twice (`--erase` doesn't help; a disk this session's load wrote itself passes) | `disk`, `target`, `why` | disconnect a disk that is failing, or restart, then try again |
 | `held` | target.rs `check_target` (without `--erase`) | `disk`, `target`, `uses` | `--erase` (Review's typed serial) |
 | `not_blank` | target.rs `check_target` | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
 | `held_unreleasable` | target.rs `release_holders` | `disk`, `target`, `why` | the shell |

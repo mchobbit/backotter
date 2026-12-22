@@ -270,6 +270,68 @@ pub fn os_release(sys: &Sys) -> Option<crate::osrel::OsRelease> {
     )))
 }
 
+/// The names sysctl KEY (kern.disks, hw.disknames) gives this system's
+/// disks, asked twice; no answer isn't "none" (`Sys::no_disks`).
+pub fn sysctl_disks(sys: &Sys, key: &str) -> String {
+    sys.ask("sysctl", &["-n", key]).unwrap_or_else(|| {
+        sys.no_disks(format!("`sysctl -n {key}` gives no answer"));
+        String::new()
+    })
+}
+
+/// What PROG ARGS lists for a dump, asked twice; without an answer the dump
+/// goes on and its warnings say what it LACKS.
+pub fn listed(sys: &Sys, prog: &str, args: &[&str], lacks: &str) -> String {
+    sys.ask(prog, args).unwrap_or_else(|| {
+        let cmd = [&[prog], args].concat().join(" ");
+        sys.warn(format!("`{cmd}` gives no answer: {lacks}"));
+        String::new()
+    })
+}
+
+/// What `diskinfo ARGS` says of the disk NAME, as `listed`; None for a drive
+/// with no medium in it (an empty card reader's), which can't be opened
+/// (ENXIO, 6 on every BSD) and isn't missed.
+pub fn diskinfo(sys: &Sys, args: &[&str], name: &str) -> Option<String> {
+    let no_medium = || {
+        std::fs::File::open(sys.p(&format!("/dev/{name}")))
+            .is_err_and(|e| e.raw_os_error() == Some(6))
+    };
+    let asked = std::time::Instant::now();
+    sys.run("diskinfo", args).or_else(|| {
+        // (A disk that hangs diskinfo would hang the open here too.)
+        let hangs = asked.elapsed().as_secs() >= 5;
+        (hangs || !no_medium()).then(|| listed(sys, "diskinfo", args, NO_DISK))
+    })
+}
+
+/// `swapctl -l`, asked twice; None without an answer.  FreeBSD's says "no
+/// swap" with its header alone; others may fail to say it.
+pub fn swapctl(fam: Family, sys: &Sys) -> Option<String> {
+    if fam == Family::FreeBsd {
+        return sys.ask("swapctl", &["-l"]);
+    }
+    sys.ask_any("swapctl", &["-l"])
+}
+
+/// The active swap for a dump, as `listed` (its warning only where swapctl
+/// is installed).
+pub fn swaps_listed(fam: Family, sys: &Sys) -> String {
+    swapctl(fam, sys).unwrap_or_else(|| {
+        if sys.installed("swapctl") {
+            sys.warn("`swapctl -l` gives no answer: this dump doesn't say what swap is active");
+        }
+        String::new()
+    })
+}
+
+/// What a listed disk that gives no answer means (`listed`).
+pub const NO_DISK: &str =
+    "this disk is left out (an empty card reader or drive, or a disk that is failing)";
+
+/// What a dump whose list of mounts gives no answer lacks (`listed`).
+pub const NO_MOUNTS: &str = "this dump doesn't say what is mounted, so make a new one";
+
 /// A disk's or partition's size in bytes, from the system's own tools: its
 /// raw device doesn't seek to its end.
 pub fn dev_size(sys: &Sys, path: &str) -> Option<u64> {
@@ -667,7 +729,7 @@ pub fn found_json(f: &Found, mounted_at: Vec<String>, extra: Obj) -> Value {
 pub fn dump(sys: &Sys, fam: Family, generated: &str, only: &[String]) -> Result<Value, String> {
     let os = os_release(sys);
     crate::osrel::check_supported(os.as_ref())?;
-    match fam {
+    let report = match fam {
         Family::FreeBsd => Ok(freebsd::report_only(sys, fam, os.as_ref(), generated, only)),
         Family::NetBsd | Family::OpenBsd => Ok(labelled::report(sys, fam, os.as_ref(), generated)),
         Family::DragonFly => Ok(dfly::report(sys, fam, os.as_ref(), generated)),
@@ -676,7 +738,11 @@ pub fn dump(sys: &Sys, fam: Family, generated: &str, only: &[String]) -> Result<
         Family::Redox | Family::Genode => {
             Err("bko-holt dump --disk reads this system, from Linux".into())
         }
+    };
+    if let Some(why) = sys.disks_unlisted() {
+        return Err(format!("{why}, so this system's disks can't be listed, and a backup without their layout can't be restored: try again, or restart first"));
     }
+    report
 }
 
 /// The firmware mode when the dump can't tell UEFI from BIOS: "unknown",

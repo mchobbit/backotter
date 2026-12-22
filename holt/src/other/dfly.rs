@@ -89,8 +89,7 @@ pub fn parse_disklabel64(text: &str) -> (u64, Vec<L64Part>) {
 /// Every whole disk, in kern.disks' order: but CD drives, vnode and memory
 /// disks, and any diskinfo can't size.  Shared by dump and load's scan.
 pub fn disks(sys: &Sys) -> Vec<RawDisk> {
-    sys.run("sysctl", &["-n", "kern.disks"])
-        .unwrap_or_default()
+    super::sysctl_disks(sys, "kern.disks")
         .split_whitespace()
         .filter(|n| {
             !["cd", "acd", "vn", "md"]
@@ -98,7 +97,8 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
                 .any(|p| n.starts_with(p) && n[p.len()..].chars().all(|c| c.is_ascii_digit()))
         })
         .filter_map(|n| {
-            let (sector, size) = parse_diskinfo(&sys.run("diskinfo", &[&format!("/dev/{n}")])?)?;
+            let args = [&*format!("/dev/{n}")];
+            let (sector, size) = parse_diskinfo(&super::diskinfo(sys, &args, n)?)?;
             Some(RawDisk {
                 name: n.to_string(),
                 path: format!("/dev/{n}"),
@@ -127,10 +127,7 @@ pub fn report(
     let hostname = sys.run("hostname", &[]).map(|s| s.trim().to_string());
     let mut raw = disks(sys);
     raw.sort_by(|a, b| crate::sys::natural_cmp(&a.name, &b.name));
-    let mount_list = sys
-        .run("mount", &["-p"])
-        .map(|t| mounts::parse_fstab(&t))
-        .unwrap_or_default();
+    let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
     #[derive(Debug)]
     struct Seen {
         d: RawDisk,
@@ -296,7 +293,7 @@ pub fn report(
         ),
         None => Value::Null,
     };
-    let swaps: Vec<Value> = super::swapctl_list(&sys.run("swapctl", &["-l"]).unwrap_or_default())
+    let swaps: Vec<Value> = super::swapctl_list(&super::swaps_listed(fam, sys))
         .into_iter()
         .map(|(file, size)| {
             Obj::new()

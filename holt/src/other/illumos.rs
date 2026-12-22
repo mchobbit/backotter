@@ -103,7 +103,10 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
             .map(|t| parse_iostat_en(&t))
             .unwrap_or_default();
         sys.warn(if found.is_empty() {
-            "no disk listing: `diskinfo -Hp` failed or ran out of time twice, and `iostat -En` listed no disk".to_string()
+            let why =
+                "`diskinfo -Hp` failed or ran out of time twice, and `iostat -En` listed no disk";
+            sys.no_disks(why);
+            format!("no disk listing: {why}")
         } else {
             "`diskinfo -Hp` failed or ran out of time twice: the disks are `iostat -En`'s".to_string()
         });
@@ -274,7 +277,10 @@ pub fn report(
         Some(_) => "bios",
         None => super::firmware_unknown(sys, "prtconf", "`prtconf -v`", None),
     };
-    let mnttab = parse_mnttab(&sys.read("/etc/mnttab").unwrap_or_default());
+    let mnttab = parse_mnttab(&sys.read("/etc/mnttab").unwrap_or_else(|| {
+        sys.warn(format!("/etc/mnttab can't be read: {}", super::NO_MOUNTS));
+        String::new()
+    }));
     let resolve =
         |spec: &str| -> Option<String> { spec.strip_prefix("/dev/dsk/").map(str::to_string) };
     let mounted_at = |name: &str| -> Vec<String> {

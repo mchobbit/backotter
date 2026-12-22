@@ -66,6 +66,7 @@ codes! {
         SectorSize => "sector_size",
         ReadOnly => "read_only",
         InUse => "in_use",
+        UseUnknown => "use_unknown",
         Held => "held",
         NotBlank => "not_blank",
         HeldUnreleasable => "held_unreleasable",
@@ -158,6 +159,7 @@ pub enum RefusalCode {
     BootDisk,
     RunningRoot,
     InUse,
+    UseUnknown,
     BackupDrive,
     ReadOnly,
     SectorSize,
@@ -165,10 +167,11 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::BootDisk,
         Self::RunningRoot,
         Self::InUse,
+        Self::UseUnknown,
         Self::BackupDrive,
         Self::ReadOnly,
         Self::SectorSize,
@@ -180,6 +183,7 @@ impl RefusalCode {
             Self::BootDisk => "boot_disk",
             Self::RunningRoot => "running_root",
             Self::InUse => "in_use",
+            Self::UseUnknown => "use_unknown",
             Self::BackupDrive => "backup_drive",
             Self::ReadOnly => "read_only",
             Self::SectorSize => "sector_size",

@@ -2183,6 +2183,7 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
             unread: None,
             mounted: vec![],
         };

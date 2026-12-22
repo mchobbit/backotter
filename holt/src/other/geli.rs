@@ -248,7 +248,7 @@ impl Source {
             }
         }
         Self {
-            attached: parse_list(&sys.run("geli", &["list"]).unwrap_or_default()),
+            attached: parse_list(&sys.ask("geli", &["list"]).unwrap_or_default()),
             loader: parse_conf(&sys.read("/boot/loader.conf").unwrap_or_default()),
             rc,
         }
@@ -311,6 +311,12 @@ pub fn dump_partition(
     });
     let provider = att.map_or_else(|| format!("{}.eli", f.name), |a| a.name.clone());
     let mut names = names_of(f, glabel);
+    let open = |n: &&String| sys.exists(&format!("/dev/{n}.eli"));
+    if let Some(n) = names.iter().find(open).filter(|_| att.is_none()) {
+        sys.warn(format!(
+            "/dev/{n}.eli: `geli list` doesn't list it: what is in it isn't in the dump"
+        ));
+    }
     if let Some(a) = att {
         if !names.contains(&a.consumer) {
             names.push(a.consumer.clone());
@@ -1704,6 +1710,7 @@ mod tests {
         };
         let r = r
             .with("sysctl -n kern.disks", "da0 vtbd1 vtbd0 cd0")
+            .with("sysctl -n kern.geom.conftxt", "")
             .with("diskinfo -v vtbd1", &disk("vtbd1"))
             .with("diskinfo -v da0", &disk("da0"))
             .with(

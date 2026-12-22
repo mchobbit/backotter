@@ -1620,7 +1620,11 @@ pub fn needed_by_system(sys: &Sys, disks: &[String], swap: bool) -> Vec<(String,
         }
     }
     if !zfs.is_empty() {
-        let pools = crate::load::target::imported_pools(sys);
+        let pools = crate::load::target::imported_pools(None, sys).unwrap_or_else(|why| {
+            // No answer isn't "not there": the pool may be on any of them.
+            add(disks.to_vec(), &format!("{} is on ZFS pool {}, and {why}", zfs[0].1, zfs[0].0));
+            Vec::new()
+        });
         for (pool, at) in &zfs {
             for dev in pools
                 .iter()

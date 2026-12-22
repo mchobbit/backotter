@@ -71,6 +71,13 @@ pub trait Runner {
     }
 }
 
+/// The wait before `Sys::ask` asks a tool again.
+const ASK_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
+
 /// The time limit of the running system's commands (`Sys::host`), and any
 /// runner's that doesn't say.
 pub const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -487,6 +494,8 @@ pub struct Sys {
     /// Set when the dump runs in a source `bko-holt source open` mounted.
     source: Option<SourceChroot>,
     warnings: RefCell<Vec<String>>,
+    /// Why the disks here can't be listed at all (`no_disks`).
+    no_disks: RefCell<Option<String>>,
     /// The kernel's time zone (`sys_tz`'s `tz_minuteswest`, minutes west of
     /// UTC) when this is the running system: Linux's vfat reads and writes
     /// FAT's local-time stamps through it (`crate::report` records it, load
@@ -514,6 +523,7 @@ impl Sys {
             privileged,
             source: None,
             warnings: RefCell::new(Vec::new()),
+            no_disks: RefCell::new(None),
             sys_tz: None,
             keyboard_desktop: false,
             handles: HashMap::new(),
@@ -1075,6 +1085,29 @@ impl Sys {
         self.runner.run_any(prog, args)
     }
 
+    /// `run`, asked once more a moment later when it fails: for a listing of
+    /// what is here or in use here, where no answer isn't "nothing".  None:
+    /// it isn't installed, or failed or ran out of time twice.
+    pub fn ask(&self, prog: &str, args: &[&str]) -> Option<String> {
+        self.twice(prog, || self.run(prog, args))
+    }
+
+    /// `ask` for a tool that fails to say "none" (OpenBSD's swapctl): None
+    /// only when it couldn't run or ran out of time (`run_any`).
+    pub fn ask_any(&self, prog: &str, args: &[&str]) -> Option<String> {
+        self.twice(prog, || self.run_any(prog, args))
+    }
+
+    fn twice(&self, prog: &str, run: impl Fn() -> Option<String>) -> Option<String> {
+        run().or_else(|| {
+            if !self.runs_commands || !self.installed(prog) {
+                return None;
+            }
+            std::thread::sleep(ASK_AGAIN);
+            run()
+        })
+    }
+
     /// Runs a system tool and gives its exit status too; see
     /// `Runner::run_code`.
     pub fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
@@ -1113,6 +1146,19 @@ impl Sys {
 
     pub fn warnings(&self) -> Vec<String> {
         self.warnings.borrow().clone()
+    }
+
+    /// The listing of this system's disks gives no answer, WHY saying which:
+    /// a dump then stops (`crate::other::dump`), as "none" would be wrong.
+    pub fn no_disks(&self, why: impl Into<String>) {
+        if self.runs_commands {
+            self.no_disks.borrow_mut().get_or_insert(why.into());
+        }
+    }
+
+    /// What `no_disks` was told.
+    pub fn disks_unlisted(&self) -> Option<String> {
+        self.no_disks.borrow().clone()
     }
 
     /// F(AT) with DEV (as `mount` takes it) mounted read-only at AT, a
@@ -2545,6 +2591,34 @@ mod tests {
             .without("zpool");
         assert_eq!(r.run("zpool", &["list", "-H"]), None);
         assert!(!r.installed("zpool") && r.installed("zfs"));
+    }
+
+    /// A listing that fails is asked for once more, unless its tool isn't
+    /// installed.
+    #[test]
+    fn a_failed_listing_is_asked_for_twice() {
+        /// Fails the first time.
+        struct Slow(std::rc::Rc<std::cell::Cell<u32>>);
+        impl Runner for Slow {
+            fn run(&self, _prog: &str, _args: &[&str]) -> Option<String> {
+                self.0.set(self.0.get() + 1);
+                (self.0.get() > 1).then(|| "rpool\n".to_string())
+            }
+        }
+        let n = std::rc::Rc::default();
+        let s = Sys::new("/", Box::new(Slow(std::rc::Rc::clone(&n))), true);
+        assert_eq!(s.ask("zpool", &["list"]).as_deref(), Some("rpool\n"));
+        assert_eq!(s.ask_any("zpool", &["list"]).as_deref(), Some("rpool\n"));
+        assert_eq!(n.get(), 3);
+        for (r, asked) in [
+            (FakeRunner::default(), 2),
+            (FakeRunner::default().without("zpool"), 1),
+        ] {
+            let calls = std::rc::Rc::clone(&r.calls);
+            let s = Sys::new("/", Box::new(r), true);
+            assert_eq!(s.ask("zpool", &["list"]), None);
+            assert_eq!(calls.borrow().len(), asked);
+        }
     }
 
     #[test]

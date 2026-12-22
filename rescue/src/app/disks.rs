@@ -105,6 +105,7 @@ pub fn refusal(code: &str, text: &str) -> String {
         "backup_drive" => s::REFUSED_BACKUP.to_string(),
         "running_root" => s::REFUSED_ROOT.to_string(),
         "in_use" => s::REFUSED_IN_USE.to_string(),
+        "use_unknown" => s::REFUSED_UNKNOWN.to_string(),
         "read_only" => s::REFUSED_READ_ONLY.to_string(),
         "sector_size" => s::REFUSED_SECTOR.to_string(),
         _ => Clean::line(text, cap::LINE).as_str().to_string(),

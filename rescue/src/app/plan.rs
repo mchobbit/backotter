@@ -42,6 +42,7 @@ pub const DISK_CODES: &[&str] = &[
     "sector_size",
     "read_only",
     "in_use",
+    "use_unknown",
     "held_unreleasable",
     "ours_busy",
     "fitted_other_pct",

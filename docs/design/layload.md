@@ -183,7 +183,12 @@ Checks, in this order, and reports all failures at once:
    `--fit-largest PCT` or `--fit SRC=PCT|fill` a smaller target is allowed
    too, and the layout is fitted to it (see "Fitting a disk of another size").
 3. No target disk is in use, and each is named with `--erase` unless it's
-   blank (see "Safety").
+   blank (see "Safety").  Off Linux the system's tools say what is in use
+   (`mount`, `swapctl`, `zpool`, ...): one that gives no answer, asked
+   twice, isn't "nothing".  The disks it leaves in doubt are refused, with
+   `--erase` too (`TargetDisk::use_unknown`): all of them without the mounts
+   or swap; only those that may hold a vdev (ZFS, GELI, LUKS or unreadable
+   content) without the pools, on Linux too while ZFS is loaded.
 4. The stick's tools can recreate every feature the source had: ext4, XFS
    and btrfs feature names, LUKS ciphers and KDFs, md metadata versions,
    ZFS pool features (the check `stick-config.md`'s "Is this stick good

@@ -77,6 +77,7 @@ fn luks2(uuid: &str) -> Vec<u8> {
         area.fill(0);
         area[..json.len()].copy_from_slice(json.as_bytes());
     }
+    luks::sample::seal(&mut img);
     img
 }
 

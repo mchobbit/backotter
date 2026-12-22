@@ -1765,7 +1765,10 @@ is closed.  A closed container is opened by a copy of its header:
    size (`stat -c %s FILE`).  FILE has the keyslots in it: only root may read
    it, and it goes when it is no longer needed.
 2. `cryptsetup open --header FILE DEV NAME`: cryptsetup repairs FILE, and
-   writes nothing to DEV.  Mount it read-only and copy the data to another
+   writes nothing to DEV.  Mount it without its journal's replay, which a
+   plain read-only mount writes to DEV: `mount -o ro,noload` for ext4, `-o
+   ro,norecovery` for XFS.  Only if that fails, or files are missing or wrong
+   for want of the replay, use a plain `mount -o ro`.  Copy the data to another
    disk.  Close it with `cryptsetup close --header FILE NAME`, and don't run
    `cryptsetup status NAME` before the data is copied: a plain `close` or
    `status` reads DEV's own header and may write to it.  "No key available"
@@ -1773,7 +1776,10 @@ is closed.  A closed container is opened by a copy of its header:
    keyslot's passphrase may still open it.
 3. Replace the disk.  Only if it must go on for now, and still takes writes:
    `cryptsetup luksDump FILE` (which repairs FILE), then `cryptsetup
-   luksHeaderRestore DEV --header-backup-file FILE`.  Its exit 0 is no
+   luksHeaderRestore DEV --header-backup-file FILE`.  It asks to confirm
+   ("does not contain LUKS2 header. Replacing header can destroy data"):
+   expected here, as DEV's own header can't be read; check that DEV is the
+   right device, then answer YES.  Its exit 0 is no
    proof: check with `cryptsetup open --test-passphrase DEV`.
 
 ### Keys follow the original system

@@ -2359,18 +2359,30 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
                 {
                     continue;
                 }
+                let node = st(x, &["path"]).unwrap_or_else(|| format!("/dev/{n}"));
+                let hands_off = crate::lukscopy::hands_off(sys, &node);
                 let n = crate::load::unrecognised::called(x, &n);
                 let open = x
                     .get("holders")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty());
+                // (What is to be done, as warn_bad_copies says it.)
                 sys.warn(if open {
+                    let then = hands_off.map_or_else(
+                        || format!("check that header (cryptsetup luksDump), then dump (with --keep-luks-header {n} its own header is written back) and back up again"),
+                        |(why, _)| format!("{why}: keep the container open and don't reboot, and copy its data to another disk before any cryptsetup command on it"),
+                    );
                     format!(
-                        "{n}: its LUKS2 header's metadata can't be read ({e}), so what the container was made with (its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards)) isn't in the dump: bko-holt load refuses this layout; check that header (cryptsetup luksDump), then dump (with --keep-luks-header {n} its own header is written back) and back up again; load's --accept-luks-defaults {n} can make it with cryptsetup's defaults only where its data offset and sector size can be worked out from the opened container's; the files mounted from it are backed up as usual"
+                        "{n}: its LUKS2 header's metadata can't be read ({e}), so what the container was made with (its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards)) isn't in the dump: bko-holt load refuses this layout; {then}; load's --accept-luks-defaults {n} can make it with cryptsetup's defaults only where its data offset and sector size can be worked out from the opened container's; the files mounted from it are backed up as usual"
                     )
                 } else {
+                    let then = match hands_off {
+                        None => "check that header (cryptsetup luksDump)".to_string(),
+                        Some((why, false)) => why,
+                        Some((why, true)) => format!("{why}, so it doesn't open without a backup of its header: copy what can still be read of it (the start of {node}) before anything is tried on it"),
+                    };
                     format!(
-                        "{n}: its LUKS2 header's metadata can't be read ({e}), and the container isn't open: nothing in it is backed up; check that header (cryptsetup luksDump)"
+                        "{n}: its LUKS2 header's metadata can't be read ({e}), and the container isn't open: nothing in it is backed up; {then}"
                     )
                 });
             }
@@ -5191,11 +5203,14 @@ mod tests {
 
     #[test]
     fn unreadable_luks2_metadata_is_warned_of() {
-        let warned = |bad: bool, open: bool| {
-            let mut luks =
-                crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", "");
-            if bad {
-                luks[4096] = b'x';
+        let warned_of = |bad: &[usize], open: bool| {
+            let mut luks = crate::luksheader::sample::backup(
+                "a3a3a3a3-0000-4000-8000-000000000003",
+                &crate::luksheader::sample::json(1 << 20, 256 << 10),
+                true,
+            );
+            for &at in bad {
+                luks[at] = b'x';
             }
             let mut img = vec![0u8; 8 * 512];
             img.extend_from_slice(&luks);
@@ -5218,6 +5233,7 @@ mod tests {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         };
+        let warned = |bad: bool, open: bool| warned_of(if bad { &[4096] } else { &[] }, open);
         assert!(warned(false, true).is_empty());
         let w = warned(true, true);
         assert_eq!(w.len(), 1, "{w:?}");
@@ -5229,6 +5245,7 @@ mod tests {
                 // Where the sizes can't be told, load takes no flag.
                 && w[0].contains("--accept-luks-defaults sda1 can make it with cryptsetup's defaults only where")
                 && w[0].contains("--keep-luks-header sda1")
+                && w[0].contains("check that header (cryptsetup luksDump)")
                 && w[0].contains("backed up as usual"),
             "{w:?}"
         );
@@ -5241,6 +5258,13 @@ mod tests {
                 && !w[0].contains("as usual"),
             "{w:?}"
         );
+        // The second copy damaged too: no cryptsetup command, open or not.
+        let second = 16384 + 4096;
+        for (open, want) in [(true, "neither copy of that header is whole: keep the container open and don't reboot"), (false, "neither copy of that header is whole, so it doesn't open without a backup")] {
+            let w = warned_of(&[4096, second], open);
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains(want) && !w[0].contains("luksDump") && !w[0].contains("--keep-luks-header"), "{w:?}");
+        }
         // A kept header is written back whole: nothing to say.
         let dev = crate::json::parse(
             r#"{"name":"sda1","holders":["dm-0"],"content":{"type":"crypto_LUKS","version":"2","json_error":"x"}}"#,

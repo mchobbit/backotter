@@ -255,7 +255,20 @@ pub mod sample {
             h[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
             img[off + 4096..off + 4096 + json.len()].copy_from_slice(json.as_bytes());
         }
+        seal(&mut img);
         img
+    }
+
+    /// Both copies in IMG made whole: each one's offset and checksum, after
+    /// a change of its metadata too.
+    pub fn seal(img: &mut [u8]) {
+        for off in [0usize, 16384] {
+            let h = &mut img[off..off + 16384];
+            h[256..264].copy_from_slice(&(off as u64).to_be_bytes());
+            h[448..512].fill(0);
+            let sum = crate::bytes::sha256(h);
+            h[448..480].copy_from_slice(&sum);
+        }
     }
 }
 

@@ -2254,6 +2254,8 @@ fn warn_unmounted(
 /// a bcache backing or cache device, an XFS with a realtime section.  The
 /// files are backed up as usual; it is the restore of the layout that
 /// can't be done.  A firmware RAID container is said through its volumes.
+/// Also a LUKS2 container whose metadata can't be read, so that load doesn't
+/// know what it was.
 fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
     let mut all: Vec<&Value> = Vec::new();
@@ -2302,6 +2304,13 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]]) {
                 if rt > 0 {
                     sys.warn(format!(
                         "{n} holds an XFS with a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem; its files are backed up as usual"
+                    ));
+                }
+            }
+            Some("crypto_LUKS") => {
+                if let Some(e) = st(x, &["content", "json_error"]) {
+                    sys.warn(format!(
+                        "{n}'s LUKS2 metadata can't be read ({e}): the dump has neither its cipher, sector size and data offset nor its keyslots, tokens and flags, so bko-holt load can't make the container as it was; the files in it are backed up as usual"
                     ));
                 }
             }
@@ -5024,6 +5033,43 @@ mod tests {
                 v.pretty()
             );
         }
+    }
+
+    /// A LUKS2 header whose JSON area can't be read: the dump has none of
+    /// what it says, so it warns (only `json_error` said it).
+    #[test]
+    fn unreadable_luks2_metadata_is_warned_of() {
+        let warned = |bad: bool| {
+            let mut luks =
+                crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", "");
+            if bad {
+                luks[4096] = b'x';
+            }
+            let mut img = vec![0u8; 8 * 512];
+            img.extend_from_slice(&luks);
+            img.resize(img.len().next_multiple_of(512), 0);
+            let sectors = img.len() as u64 / 512 - 8;
+            let t = crate::testutil::Tree::new("luks2-unreadable");
+            t.disk("sda", "8:0", &img, 512)
+                .partition("sda", "sda1", "8:1", 1, 8, sectors, &img);
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            build_only(&s, None, "2026-12-22T00:00:00Z", &[])
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|w| w.contains("LUKS2 metadata"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(warned(false).is_empty());
+        let w = warned(true);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("sda1's LUKS2 metadata can't be read (unexpected character at 0)"),
+            "{w:?}"
+        );
     }
 
     /// fstab's UUID= and LABEL= of a filesystem no probe knows (`ReiserFS`

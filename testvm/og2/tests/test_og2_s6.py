@@ -3,6 +3,7 @@ slices and shards, mutants-skip.tsv, `og2 check-weak`, S6's dispatch hook and it
 plants' files and expects (ottergrind2.md §4.6, §5.2, §5.4, §10).  Fixtures in tests/s6/ are
 captured-style samples written for these tests (the real tools run only on the farm)."""
 
+import fnmatch
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ from og2lib import (checkweak as CW, collect as C, hostrun as H, jobs as J, muta
 FIX = os.path.join(og2test.HERE, "s6")
 REPO = og2test.REPO
 PLANTS = os.path.join(og2test.OG2_DIR, "plants")
+LINTS = os.path.join(REPO, "testvm", "audit", "rust", "holt-lints.txt")
 
 
 def fixture(name):
@@ -210,8 +212,18 @@ class Mutants(og2test.Og2Case):
         sl = MU.slices(REPO)
         names = [s["name"] for s in sl]
         lint = [n for n in names if n not in [f"holt:{f}" for f in MU.HOLT_EXTRA] and not n.startswith("rescue:")]
-        self.assertEqual(len(lint), 27, lint)          # d9.rs allows the lints (#![allow]): not a parser
-        self.assertNotIn("holt:src/d9.rs", names)
+        # The other list of the parser files, the lint audit's: a file in one and not in the other fails here.
+        with open(LINTS, encoding="utf-8") as f:
+            pats = f.read().split("\n[parser-files]\n")[1].split("\n[")[0].split()
+        files = {n[len("holt:"):] for n in lint}
+        new = sorted(f for f in files if not any(fnmatch.fnmatch(f, p) for p in pats))
+        self.assertEqual(new, [], "carries the parser lints, so S6 mutates it already: add it to [parser-files] in "
+                                  "testvm/audit/rust/holt-lints.txt, and its parse, read_... functions to "
+                                  "testvm/og2/inventory.tsv (`og2 self-test` names them)")
+        gone = [p for p in pats if not fnmatch.filter(files, p)]
+        self.assertEqual(gone, [], "in holt-lints.txt's [parser-files], but no such file carries the parser lints: "
+                                   "give it the #![warn(clippy::indexing_slicing, ...)] (S6 finds its slices by it), or drop the row")
+        self.assertNotIn("holt:src/d9.rs", names)      # it allows the lints (#![allow]): not a parser
         for f in MU.HOLT_EXTRA:
             self.assertIn(f"holt:{f}", names)
         self.assertEqual(names[-3:], ["rescue:src/app/time.rs", "rescue:src/text.rs", "rescue:src/term/keys.rs"])

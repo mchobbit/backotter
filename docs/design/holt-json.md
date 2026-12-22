@@ -551,7 +551,7 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
               "stick", "recovery_words", "stick_copy", "luks_headers",
               "snapshot_layout", "open_stage", "fit_per_disk",
               "fit_fill_lv", "layouts_since", "stick_boot_default",
-              "only_disk", "wipe_secret", "ssh_key"],
+              "only_disk", "wipe_secret", "ssh_key", "repo_file"],
  "platform": {"os": "linux", "arch": "x86_64"},
  "run_dir": "/run/bko-holt", "no_commit": false}
 ```
@@ -583,6 +583,17 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
   an sftp address when it lacks `ssh_key` (`holt_no_sftp`).  It never
   runs a command line whose flags its bko-holt lacks (holt_args.rs
   `needs`, `App::holt_cmd`).
+- `repo_file` (bko-backup.md, BB12; 2026-12-22): `--repo-file FILE` (load,
+  luks-headers, snapshot-layout) in place of `--repo`: FILE, a regular
+  file of bko-holt's own user, mode 0600, holds one line, a rest-server's
+  address with its login (`rest:http[s]://USER:PASSWORD@HOST[:PORT]/PATH`,
+  the password percent-encoded).  The archiver gets it in its environment
+  only, and its stderr has the password taken out; documents, plans and
+  logs name FILE.  A FILE that isn't so is `key_file_unsafe`, its `name`
+  the flag's, its `check` `address` when it holds something else.
+  bko-rescue passes it for a REST address with a user's name in it, and
+  refuses such a restore on Repository when bko-holt lacks `repo_file`
+  (`holt_no_login`).
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn
@@ -1398,7 +1409,8 @@ same bytes: the stick isn't read again between the check and the write.
 ### `bko-holt-luks-headers` (open question 12)
 
 `bko-holt luks-headers LAYOUT DIR --repo REPO --password-file FILE
-[--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2
+[--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM] --json` (or
+`--repo-file FILE` for `--repo`: `repo_file` above): the LUKS2
 headers the dump
 LAYOUT kept (`storage.luks_headers`: `dump --keep-luks-header DEV`, or
 `--keep-luks-header all` for every LUKS2 container (a stick backup's,
@@ -1478,7 +1490,8 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
 ### `bko-holt-snapshot-layout` (open question 15)
 
 `bko-holt snapshot-layout OUT --repo REPO --password-file FILE [--ssh-key
-FILE] [--snapshot ID] [--install-id ID] [--archiver PROGRAM] --json`: the
+FILE] [--snapshot ID] [--install-id ID] [--archiver PROGRAM] --json` (or
+`--repo-file FILE` for `--repo`): the
 disk layout the
 snapshot's own system.json carries, read from the backup and written to OUT
 for `load` (`src/snaplayout.rs`; stick-config.md's "Which copy wins", step
@@ -7068,7 +7081,8 @@ Built 2026-12-07 (RT10N_FIX).
       without a word, and no key is lost; GELI's `setkey`/`delkey` set
       fixed slots; ZFS's checks only read.
     - bko-rescue passes each of its session's secret files (`password`,
-      `recovery-password`, `ssh-key`, each `kN`, and an attached earlier
+      `recovery-password`, `ssh-key`, `repo-url` (BB12: a REST address
+      with its login), each `kN`, and an attached earlier
       session's) as `--wipe-secret` on every run that may reach the
       boot stage, and on `keys_done` wipes whatever of them is left and
       forgets them.  The runs after it pass no

@@ -80,6 +80,17 @@ impl Listing {
     }
 }
 
+/// What names REPO to OPTS's archiver, with FLAG (`crate::repofile::args`).
+fn repo_args(opts: &Options, flag: &str, repo: &str) -> (Vec<String>, Vec<(String, String)>) {
+    crate::repofile::args(
+        &opts.archiver,
+        flag,
+        repo,
+        opts.repo_file.as_deref(),
+        opts.ssh_key.as_deref(),
+    )
+}
+
 /// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
 /// sizes (with LONG, which restic does without): its arguments.
 fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
@@ -88,12 +99,9 @@ fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     // rustic-bko's empty profile first (archprofile.rs).
     let mut a = super::archprofile::args(&opts.archiver);
     // An sftp repository: rustic-bko's opendal:sftp (crate::sftp; its
-    // variables in `check`'s run).
-    let (repo, _) = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref());
-    a.extend([
-        if restic { "--repo" } else { "--repository" }.to_string(),
-        repo,
-    ]);
+    // variables in `check`'s run); --repo-file's: in the variables alone.
+    let flag = if restic { "--repo" } else { "--repository" };
+    a.extend(repo_args(opts, flag, repo).0);
     if let Some(p) = &opts.password_file {
         a.extend(["--password-file".to_string(), p.clone()]);
     }
@@ -145,7 +153,7 @@ fn images(layout: &Layout) -> Vec<Image> {
 
 /// Whether this run, or the run this plan is for, reads the images yet: not
 /// one of the stages after restore alone.
-fn before_restore(opts: &Options) -> bool {
+pub(super) fn before_restore(opts: &Options) -> bool {
     opts.stages()
         .iter()
         .any(|s| *s == Stage::Plan || (s.writes() && *s <= Stage::Restore))
@@ -215,7 +223,7 @@ pub(crate) fn check(
     }
     let cell = cell?;
     let listed = cell.get_or_init(|| {
-        let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+        let mut env = repo_args(opts, "--repository", repo).1;
         // The thread cap, as the restore's (archcap.rs).
         env.extend(super::archcap::env(opts.archiver_threads));
         let run = |long: bool| {

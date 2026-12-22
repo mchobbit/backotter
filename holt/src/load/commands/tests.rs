@@ -5597,6 +5597,30 @@ fn mount_restore_boot_close() {
     let sb = built(&["--repo", "sftp://bko@nas.local:2222/srv/bko/l", "--password-file", "/run/pw", "--ssh-key", "/run/k"]);
     let sr = text(sb.stage(Stage::Restore));
     assert!(sr.contains(&format!("RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://nas.local:2222 OPENDAL_ROOT=/srv/bko/l OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=bko OPENDAL_KEY=/run/k rustic-bko -P {} --repository opendal:sftp --password-file /run/pw --no-progress restore ", crate::load::archprofile::path())), "{sr}");
+    // --repo-file (crate::repofile): no repository in any argument or
+    // script, the file's path in the variables of every archiver step and
+    // of no other; else the restore is --repo's.
+    let fb = built(&["--repo-file", "/run/url", "--password-file", "/run/pw"]);
+    let fc = fb.stage(Stage::Restore);
+    let fr = text(fc);
+    assert!(
+        !fr.contains("--repository") && !fr.contains("rest:"),
+        "{fr}"
+    );
+    assert_eq!(
+        fr.replace("BKO_REPO_FILE=/run/url ", ""),
+        r.replace("--repository /srv/repo ", "").replace(
+            "of /srv/repo,",
+            &format!("of {},", crate::repofile::STANDS_FOR)
+        )
+    );
+    assert!(fr.contains(&format!("RUSTIC_STRICT_EXIT=true BKO_REPO_FILE=/run/url rustic-bko -P {} --password-file /run/pw --no-progress restore ", crate::load::archprofile::path())), "{fr}");
+    for c in fc {
+        let named = c
+            .env
+            .contains(&("BKO_REPO_FILE".to_string(), "/run/url".to_string()));
+        assert_eq!(named, c.archiver, "{}", c.shell());
+    }
     // The archiver's thread cap (archcap.rs): its variables in every
     // archiver step's, after the sftp ones; none without it, nor with 0.
     assert!(!r.contains("BKO_ARCHIVER_THREADS") && !r.contains("GOMAXPROCS"), "{r}");

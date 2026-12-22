@@ -63,6 +63,10 @@ Haiku; Redox and Sculpt OS from Linux):
   directory and its files out of every tree, whatever the layout kept,
   and `/.bko-holt` when no raw
   volume is under it.
+- `--repo-file FILE` instead of `--repo REPO` (`load`, `luks-headers`,
+  `snapshot-layout`): a rest-server's address with its login, in a 0600
+  file, given to the archiver in its environment and never on a command
+  line or in a log (`src/repofile.rs`).
 - `bko-holt snapshot-layout OUT --repo REPO --password-file FILE
   [--snapshot ID] [--install-id ID] [--json]` writes the disk layout a
   snapshot's own system.json carries (`/.bko-holt/system.json` in the

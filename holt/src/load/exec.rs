@@ -69,6 +69,10 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
+    // --repo-file's address, read now (crate::repofile), for the archiver's
+    // environment alone; its password in none of what it writes on standard
+    // error, as the log and a failure quote it.
+    let address = crate::repofile::for_env(&c.env)?;
     // A SIGTERM or SIGHUP to bko-holt from here on waits for the command
     // (crate::sys::catch_term_signals): passed on to it, then its masters
     // ended, then bko-holt dies of it (`term_stop`).
@@ -83,6 +87,9 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(a) = &address {
+        a.set(&mut cmd);
+    }
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
@@ -115,11 +122,14 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     // command's may hold its pipes).
     term_stop(log, masters);
     let status = waited.map_err(|e| format!("{}: {e}", c.argv[0]))?;
-    let out = std::process::Output {
+    let mut out = std::process::Output {
         status,
         stdout: out_r.join().unwrap_or_default(),
         stderr: err_r.join().unwrap_or_default(),
     };
+    if let Some(a) = &address {
+        out.stderr = a.scrub(&out.stderr);
+    }
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
     log_line(log, &String::from_utf8_lossy(&out.stderr));
@@ -632,6 +642,8 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
+    // --repo-file's address, as in `run_cmd`.
+    let address = crate::repofile::for_env(&c.env).map_err(StepFail::of_text)?;
     // An sftp repository's ssh masters ended when it is done, however
     // (crate::sftp::Masters): dropped after the wait below.
     let masters = crate::sftp::Masters::for_env(&c.env);
@@ -642,6 +654,9 @@ fn run_cmd_json_out(
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(a) = &address {
+        a.set(&mut cmd);
+    }
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
@@ -715,7 +730,12 @@ fn run_cmd_json_out(
         );
     };
     while open > 0 {
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        let piece = rx.recv_timeout(Duration::from_millis(100));
+        let piece = match (&address, piece) {
+            (Some(a), Ok((true, Some(l)))) => Ok((true, Some(a.scrub(&l)))),
+            (_, p) => p,
+        };
+        match piece {
             Ok((false, Some(l))) => {
                 let st = if c.archiver {
                     jsonout::archiver_status(&String::from_utf8_lossy(&l))
@@ -6628,6 +6648,57 @@ mod tests {
         let ok = format!("printf '%s' '{err}' >&2");
         let w = run_cmd(&Cmd::new(&["sh", "-c", &ok]).warns(), &mut None, &s).unwrap();
         assert_eq!(w, vec!["warning: sftp://u:REDACTED@h/r is slow".to_string()]);
+    }
+
+    /// --repo-file (crate::repofile): the archiver has the address in its
+    /// environment, not in its arguments; the login's password, in any
+    /// form, is in no log, failure, event or warning, in text mode and
+    /// under --json; a file that can't be used stops the step unrun.
+    #[test]
+    fn a_repo_files_address_reaches_the_archiver_alone() {
+        use crate::repofile::tests::{ADDRESS, PASSWORD, file};
+        let d = crate::testutil::TempDir::new("load-exec-repofile");
+        let at = file(&d, "url", &format!("{ADDRESS}\n"), 0o600);
+        let got = d.path().join("got");
+        let script = format!(
+            "printf '%s|%s' \"$RUSTIC_REPOSITORY\" \"$*\" > '{}'\nfor p in {}; do echo \"[WARN] at $p\" >&2; echo \"error: login $p\" >&2; done\nexit 1",
+            got.display(),
+            PASSWORD.join(" "),
+        );
+        let mut c = Cmd::new(&["sh", "-c", script.as_str(), "sh", "restore"]).archiver();
+        c.env = vec![(crate::repofile::ENV.to_string(), at.clone())];
+        let clean = |text: &str| {
+            assert!(!PASSWORD.iter().any(|p| text.contains(p)), "{text}");
+            assert!(text.contains("login REDACTED"), "{text}");
+        };
+        let ran = || {
+            let g = std::fs::read_to_string(&got).unwrap();
+            std::fs::remove_file(&got).unwrap();
+            assert_eq!(g, format!("{ADDRESS}|restore"));
+        };
+        // The script here says the password, and is itself logged: only
+        // what it wrote is looked at.
+        let log_path = d.path().join("text.log");
+        let mut log = Some(std::fs::File::create(&log_path).unwrap());
+        let e = run_cmd(&c, &mut log, &Sys::host()).unwrap_err();
+        ran();
+        clean(&e);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        clean(logged.split_once("exit 1' sh restore\n").expect(&logged).1);
+        let t = Tree::new("load-exec-repofile-ev");
+        let (r, evs, log) = stream(&t, &c, &|_| false);
+        ran();
+        clean(&r.unwrap_err().text);
+        clean(log.split_once("exit 1' sh restore\n").expect(&log).1);
+        let warned = of_kind(&evs, "warning");
+        assert_eq!(warned.len(), 3, "{evs:?}");
+        for w in warned {
+            assert_eq!(w.get_str("text"), Some("at REDACTED"));
+        }
+        std::fs::remove_file(&at).unwrap();
+        let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
+        assert_eq!(e, format!("--repo-file {at}: it isn't there"));
+        assert!(stream(&t, &c, &|_| false).0.is_err() && !got.exists());
     }
 
     /// Under --json the `failed` event's text and tail and a `warning`

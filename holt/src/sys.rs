@@ -1240,7 +1240,7 @@ impl Sys {
 /// `O_NOFOLLOW | O_NONBLOCK`, from each platform's fcntl.h (holt has no
 /// libc crate): Linux's differ by architecture.  None elsewhere.
 #[allow(clippy::unnecessary_wraps)]
-const fn nofollow_nonblock() -> Option<i32> {
+pub(crate) const fn nofollow_nonblock() -> Option<i32> {
     if cfg!(target_os = "linux") {
         let nofollow = if cfg!(any(
             target_arch = "aarch64",

@@ -425,8 +425,8 @@ impl Cmd {
     }
 }
 
-/// CMDS with ENV (an sftp repository's variables, crate::sftp, and the
-/// thread cap's, archcap.rs) added to each step that runs the archiver
+/// CMDS with ENV (an sftp repository's variables, crate::sftp, or
+/// --repo-file's, crate::repofile, and the thread cap's, archcap.rs) added to each step that runs the archiver
 /// (`Cmd::archiver`): the restore, its msdosfs wrapper and `restore
 /// --help` check, the shared snapshots' and the raw images' scripts.
 fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)]) -> Vec<Cmd> {
@@ -9194,13 +9194,19 @@ impl Builder<'_> {
         a.extend(profile.iter().cloned());
         // An sftp repository is rustic-bko's opendal:sftp, its address and
         // key in variables every archiver step of the stage runs with
-        // (crate::sftp, `with_repo_env`).
-        let (repo_arg, mut repo_env) =
-            crate::sftp::archiver_repo(&self.opts.archiver, repo, self.opts.ssh_key.as_deref());
+        // (crate::sftp, `with_repo_env`).  --repo-file's is in no argument:
+        // the variable that names the file (crate::repofile).
+        let (repo_args, mut repo_env) = crate::repofile::args(
+            &self.opts.archiver,
+            "--repository",
+            repo,
+            self.opts.repo_file.as_deref(),
+            self.opts.ssh_key.as_deref(),
+        );
         // The archiver's thread cap (archcap.rs, --archiver-threads): its
         // variables in every archiver step too; nothing without one.
         repo_env.extend(super::archcap::env(self.opts.archiver_threads));
-        a.extend(["--repository".into(), repo_arg]);
+        a.extend(repo_args);
         if let Some(p) = &self.opts.password_file {
             a.extend(["--password-file".into(), p.clone()]);
         }

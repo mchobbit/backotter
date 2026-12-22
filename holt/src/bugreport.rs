@@ -734,10 +734,18 @@ fn attached_values(text: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The flags whose value is a repository or a password file: load's own
+/// The flags whose value is a repository or a password file (or the file
+/// that holds a rest-server's address, and the variable that names it to an
+/// archiver step: crate::repofile): load's own
 /// (a plan document's `args`) and the archiver's (its argv in a plan's
 /// stages, in `cmd` and `failed` events, in a log's command lines).
-const SECRET_FLAGS: [&str; 3] = ["--repo", "--repository", "--password-file"];
+const SECRET_FLAGS: [&str; 5] = [
+    "--repo",
+    "--repository",
+    "--password-file",
+    "--repo-file",
+    crate::repofile::ENV,
+];
 
 /// The flags whose value is a key file's path: --wipe-secret's (the
 /// caller's own key and password files), --ssh-key's and opendal's
@@ -841,7 +849,7 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
     for w in &words {
         let w = w.trim_start_matches(['\'', '"']);
         if let Some((k, v)) = w.split_once('=') {
-            if k == "OPENDAL_KEY" || SFTP_VARS.contains(&k) {
+            if k == "OPENDAL_KEY" || k == crate::repofile::ENV || SFTP_VARS.contains(&k) {
                 let v = v.trim_matches(['\'', '"', ',', ';', ')', '`']);
                 if !v.is_empty() && !placeholder(v) {
                     learn_flag(c, k, v);
@@ -973,7 +981,8 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                     for (_, f) in &o.key_files {
                         c.learn_key_file(f);
                     }
-                    if let Some(r) = &o.repo {
+                    // With --repo-file, only the file's path is known here.
+                    if let Some(r) = o.repo_file.as_ref().or(o.repo.as_ref()) {
                         c.learn_secret(r);
                     }
                     if let Some(p) = &o.password_file {

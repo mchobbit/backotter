@@ -560,6 +560,30 @@ fn archiver_problem(sys: &Sys, opts: &Options) -> Option<Problem> {
     }
 }
 
+/// Why --repo-file's file gives the archiver no address, for a run that
+/// has the archiver read the repository yet (`rawlist::before_restore`:
+/// bko-rescue's is wiped with its keys in the boot stage).  Under --json,
+/// what `json_problems` says of the file itself isn't said again.
+fn repo_file_problem(opts: &Options, sys: &Sys) -> Option<Problem> {
+    let f = opts.repo_file.as_deref()?;
+    if !super::rawlist::before_restore(opts) {
+        return None;
+    }
+    if opts.json && key_file_unsafe(sys, f, false).is_some() {
+        return None;
+    }
+    let why = crate::repofile::unusable(f, &sys.p(f))?;
+    Some(
+        Problem::new(
+            ProblemCode::KeyFileUnsafe,
+            format!("--repo-file {f}: it {why}"),
+        )
+        .with("name", crate::json::Value::Null)
+        .with("path", f)
+        .with("check", "address"),
+    )
+}
+
 pub struct Planned {
     pub mapping: Mapping,
     pub built: Built,
@@ -600,7 +624,7 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
     let mut out = Vec::new();
     if let Some(repo) = &opts.repo {
         if repo_has_password(repo) {
-            out.push(Problem::new(ProblemCode::RepoHasPassword, "--repo: the repository's URL holds a password; under --json it goes in --password-file FILE, never on the command line"));
+            out.push(Problem::new(ProblemCode::RepoHasPassword, "--repo: the repository's URL holds a password; under --json a rest-server's login goes in --repo-file FILE, never on the command line"));
         }
         if opts.password_file.is_none() {
             out.push(Problem::new(ProblemCode::PasswordNeeded, "--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)"));
@@ -629,12 +653,14 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
         }
     }
     // The key file's NAME, else the flag of a file of the repository's:
-    // its password, its sftp key (crate::sftp).
+    // its password, its address with a login (crate::repofile), its sftp
+    // key (crate::sftp).
     let files = opts
         .key_files
         .iter()
         .map(|(n, f)| (Some(n.as_str()), "--key-file", f.as_str()))
         .chain(opts.password_file.iter().map(|f| (None, "--password-file", f.as_str())))
+        .chain(opts.repo_file.iter().map(|f| (None, "--repo-file", f.as_str())))
         .chain(opts.ssh_key.iter().map(|f| (None, "--ssh-key", f.as_str())));
     for (name, flag, path) in files {
         let typed = name.is_some_and(|n| passphrase.iter().any(|p| p == n));
@@ -917,6 +943,7 @@ fn check_listed(
     problems.extend(super::zimaos::host_problems(layout, &system, &mapping));
     problems.extend(built.coded_problems());
     problems.extend(no_archiver);
+    problems.extend(repo_file_problem(opts, sys));
     problems.extend(raw_problems);
     problems.extend(missing_tools(sys, &built));
     // A filesystem mounted nowhere at the dump, its only copy on a target
@@ -1323,6 +1350,14 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
         for l in p.fit.report() {
             out += &format!("#   {l}\n");
         }
+    }
+    // How the archiver commands below, which don't say it, are given the
+    // repository (crate::repofile).
+    if let Some(f) = &opts.repo_file {
+        let q = crate::load::shell_quote(f);
+        out += &format!(
+            "#\n# Repository: the rest-server address in {f}, which bko-holt gives the archiver in\n# its environment.  To run an archiver command below by hand, first:\n#   export RUSTIC_REPOSITORY=\"$(cat {q})\"\n"
+        );
     }
     if !p.problems.is_empty() {
         out += &format!(

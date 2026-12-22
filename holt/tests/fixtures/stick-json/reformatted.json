@@ -41,7 +41,8 @@
       "stick_boot_default",
       "only_disk",
       "wipe_secret",
-      "ssh_key"
+      "ssh_key",
+      "repo_file"
     ]
   },
   "stick": null,

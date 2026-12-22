@@ -43,6 +43,7 @@ pub mod rawpart;
 pub mod recovery;
 pub mod recoverycmd;
 pub mod redact;
+pub mod repofile;
 pub mod report;
 pub mod rolog;
 #[cfg(test)]

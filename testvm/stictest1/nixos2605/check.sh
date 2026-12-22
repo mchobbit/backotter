@@ -13,7 +13,10 @@
 # restores (bcachefs images on the guest's root) and both repositories hold
 # it, and the overlay holds them in the RAM disk.  Measured on ubuntu24
 # (2026-12-22, Chopin): the RAM disk's peak (rdpeak) went from 10.40 to
-# 4.62 GiB, all 49 checks still PASS.
+# 4.62 GiB, all 49 checks still PASS.  With it (2026-12-22, Chopin)
+# nixos2605's rdpeak was 1.70 GiB, all PASS: --reserve 9.5 5 went to 3 5 (the
+# peak rounded up to a half GiB, plus 1; D + M, the scope's memory.high,
+# still over 1.1 x its upeak of 5.59 GiB).
 TORTURE_BIG_MB=128
 set -uo pipefail
 G=nixos2605
@@ -42,7 +45,7 @@ OUT=$STC_LOGS/run-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 . "$C/guest-slot.sh"
 slot_take 3 "$(slot_range_here)"
-HOT_C=90 "$WORK/cmp-run.sh" --reserve 9.5 5 timeout 1500 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
+HOT_C=90 "$WORK/cmp-run.sh" --reserve 3 5 timeout 1500 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
 slot_give
 lines=$(grep -E '^(PASS|FAIL|LIMIT) ' "$OUT/guest.out" 2>/dev/null)
 [[ -n $lines ]] || lines="FAIL check ran: no results (see $OUT/run.log, guest.err)"

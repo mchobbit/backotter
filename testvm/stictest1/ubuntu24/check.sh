@@ -9,9 +9,10 @@
 #   NEED_FILTER  a regex: print only the needs it matches
 # In a throwaway overlay of ~/backotter-work/vms/ubuntu24 (vm-run --snapshot,
 # its overlay in /mnt/bko-ram/PREFIX), taken through guest-slot.sh and
-# cmp-run.sh --reserve 13 5 (the overlay grows to about 12 GiB; on a host whose
-# RAM disk can't hold it, --reserve-ssd 13 5 and the overlay in
-# /bkoscratch/PREFIX: scratch.sh):
+# cmp-run.sh --reserve 5.5 5 (13 5 until 2026-12-22, when the overlay grew to
+# about 12 GiB; with the 128 MiB big-random below its peak, the wear log's
+# rdpeak, was 4.14 GiB on Chopin that day; on a host whose RAM disk can't hold
+# it, --reserve-ssd 5.5 5 and the overlay in /bkoscratch/PREFIX: scratch.sh):
 #   1. fs_roundtrip.py zfs-ds (datasets in the guest's own root pool), zfs
 #      (pools on files) and ext4 (the guest's /boot type): torture.sh's tree
 #      (xattrs, ACLs, inode flags, project IDs, DOS flags, sparse files,
@@ -28,7 +29,7 @@
 # writes results.json and logs in ~/backotter-work/stictest1/ubuntu24/logs/,
 # exit 0 if nothing FAILs.
 set -uo pipefail
-[[ $# -ge 3 ]] || { sed -n '2,26p' "$0" >&2; exit 2; }
+[[ $# -ge 3 ]] || { sed -n '2,27p' "$0" >&2; exit 2; }
 BIN=$(cd "$1" && pwd) PORT=$2 PREFIX=$3 FILTER=${4:-}
 WORK=$HOME/backotter-work GUEST=ubuntu24
 SELF=$(readlink -f "$0")
@@ -40,7 +41,7 @@ if [[ -z ${CHECK_RESERVED:-} ]]; then
     . ${BKO_TESTVM:-$WORK/testvm}/compare/guest-slot.sh
     . "$HERE/../scratch.sh"   # RAM first, the SSD for overflow (img-speed F9)
     slot_take 3 "$(slot_range_here)"
-    stic_scratch 13 5
+    stic_scratch 5.5 5
     CHECK_RESERVED=1 STIC_SCRATCH=$STIC_SCRATCH HOT_C=90 $WORK/cmp-run.sh "${STIC_RES[@]}" "$SELF" "$BIN" "$PORT" "$PREFIX" "$FILTER"
     rc=$?
     slot_give

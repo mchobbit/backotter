@@ -568,7 +568,7 @@ class DiskMode(AltTable):
         self.assertAlmostEqual(c[2], 300e9 / 2 ** 30 - 80)
         self.assertEqual(p.stic_ceiling("copland"), (9.0, 9.2))
         self.assertEqual(fake_planner(self.FACTS, None).stic_ceiling("cage"), (9.0, 9.2, 1e6))
-        g = "ubuntu24"
+        g = "ubuntu26-zfs"   # stic_scratch 13 5 (ubuntu24 until 2026-12-22, 5.5 5 since)
         if os.path.isfile(os.path.join(TESTVM, "stictest1", g, "check.sh")):
             have = {"cage": {f"linux/{x}" for x in ("restic-bko", "rustic-bko")}}
             _, place, left = estimates.stic_wall(DRIVE, [g], {g: 600}, have, ceils={"cage": c})

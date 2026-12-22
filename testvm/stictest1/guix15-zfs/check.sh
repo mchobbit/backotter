@@ -11,13 +11,18 @@
 # Logs: $STC_LOGS/run-TIME/ (STC_LOGS: ~/backotter-work/stictest1/GUEST/logs
 # by default).  guix15/check.sh and guix15-bios/check.sh are the same file;
 # so are guix15-lvm/check.sh and guix15-zfs/check.sh, which differ from
-# guix15-luks's in this header alone: torture.sh's big-random is 128 MiB
-# here, not 1 GiB (TORTURE_BIG_MB), since it lands seven times on the guest's
-# root (source, four restores, two repositories) and their roots (9.8 and
-# 8.8 GB) ran out of room at 1 GiB (SticTest2 t2s-20261204T0459-8358);
+# guix15-luks's in this header and the --reserve alone: torture.sh's
+# big-random is 128 MiB here, not 1 GiB (TORTURE_BIG_MB), since it lands
+# seven times on the guest's root (source, four restores, two repositories)
+# and their roots (9.8 and 8.8 GB) ran out of room at 1 GiB (SticTest2
+# t2s-20261204T0459-8358);
 # guix15, guix15-bios and guix15-luks took the 128 MiB too on 2026-12-22
 # (the user's choice: their overlays in the RAM disk; measured on ubuntu24,
-# rdpeak 10.40 -> 4.62 GiB, all 49 checks still PASS).
+# rdpeak 10.40 -> 4.62 GiB, all 49 checks still PASS).  With it
+# (2026-12-22) guix15-lvm's rdpeak was 3.15 GiB (Chopin) and guix15-zfs's
+# 2.90 (Cinqcent), all PASS: --reserve 10.5 5 went to 4.5 5 (the larger peak
+# rounded up to a half GiB, plus 1; D + M, the scope's memory.high, still
+# over 1.1 x their upeak of 6.76-6.82 GiB).
 TORTURE_BIG_MB=128
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -46,7 +51,7 @@ OUT=$STC_LOGS/run-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 . "$C/guest-slot.sh"
 slot_take 3 "$(slot_range_here)"
-HOT_C=90 "$WORK/cmp-run.sh" --reserve 10.5 5 timeout 2400 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
+HOT_C=90 "$WORK/cmp-run.sh" --reserve 4.5 5 timeout 2400 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
 slot_give
 lines=$(grep -E '^(PASS|FAIL|LIMIT) ' "$OUT/guest.out" 2>/dev/null)
 [[ -n $lines ]] || lines="FAIL check ran: no results (see $OUT/run.log, guest.err)"

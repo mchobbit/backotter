@@ -16,6 +16,10 @@
 # restores, two repositories), which the overlay holds in the RAM disk.
 # Measured on ubuntu24 (2026-12-22, Chopin): the RAM disk's peak (rdpeak)
 # went from 10.40 to 4.62 GiB, all 49 checks still PASS.
+# With it (2026-12-22) guix15-luks's rdpeak was 2.81 GiB (Cinqcent), all
+# PASS: --reserve 10.5 5 went to 4 5 (the peak rounded up to a half GiB,
+# plus 1; D + M, the scope's memory.high, still over 1.1 x its upeak of
+# 6.57 GiB).
 TORTURE_BIG_MB=128
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -44,7 +48,7 @@ OUT=$STC_LOGS/run-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 . "$C/guest-slot.sh"
 slot_take 3 "$(slot_range_here)"
-HOT_C=90 "$WORK/cmp-run.sh" --reserve 10.5 5 timeout 2400 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
+HOT_C=90 "$WORK/cmp-run.sh" --reserve 4 5 timeout 2400 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
 slot_give
 lines=$(grep -E '^(PASS|FAIL|LIMIT) ' "$OUT/guest.out" 2>/dev/null)
 [[ -n $lines ]] || lines="FAIL check ran: no results (see $OUT/run.log, guest.err)"

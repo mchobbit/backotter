@@ -61,7 +61,7 @@ and in `testvm/test2/gate/layers.json`, gate `selftest`'s `harness`, after
 
 ## 3. Janitor rows (testvm/janitor-rules.tsv)
 
-Insert these eight lines (Phase 2 inserted seven; row 3 came later, below. Tab-separated, exactly
+Insert these nine lines (Phase 2 inserted seven; rows 3 and 9 came later, below. Tab-separated, exactly
 as in `janitor-rules.og2.tsv` beside this file, which must equal og2lib/janitor.py ROWS, as
 test_og2_janitor checks) right after the line
 `{HOME}/backotter-work/tmp	infra	-	keep	-` (the top infra block), above every general rule
@@ -75,6 +75,7 @@ test_og2_janitor checks) right after the line
     /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
     /bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
     {HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy
+    {HOME}/backotter-work/og2-local/*	cache	days=2	delete	-	*	OG2_LOCAL: og2's overlaid copies and cargo dirs of by-hand builds
 
 Row 3 (`/bkoscratch/og2/host-check/*`) was added after Phase 2 (Phase 2's 0a4aea80 applied the
 other seven): each `host-check fault-guest` run leaves its `result.json`, `exit` and `log` in a
@@ -84,6 +85,10 @@ trusts that record for 7 days (hostcheck.py MAX_AGE_S) and preflight the HOST.js
 for 7 more; then it is archived to Bigfoot's results set and deleted. A run before that layout
 (2a74dda4 on) left `fault-guest-STAMP.{json,exit,log}` flat in `/bkoscratch/og2/host-check`:
 files, which no row reaches (the janitor's units are dirs); remove them by hand, with the user's OK.
+
+Row 9 (`{HOME}/backotter-work/og2-local/*`) was added after the first farm proofs: OG2_LOCAL (og2lib/
+local.py, plants/check-local.sh, the OG2_CARGO=1 tests) holds overlaid copies and cargo target dirs,
+all rebuildable; one `test_og2_regress_cargo` run left 7.7 GB on a host. Each dir in it is a unit.
 
 Note: row 4 is kind `cache`, not §5.1's `leftover`: the janitor's own loader refuses
 `leftover ... delete` ("delete is for rebuildable caches (kind cache) only", janitor

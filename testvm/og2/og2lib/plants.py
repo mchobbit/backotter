@@ -356,9 +356,11 @@ def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overl
         if round_bin:
             job["round_bin"] = round_bin
         if spec["kind"] == "patch":
-            c = make_copy(spec, src or wt_dir(), overlay)
-            copy = c["path"]
-            job["wt"] = copy
+            src = src or wt_dir()
+            if os.path.realpath(src) != os.path.realpath(copy_path(name)):   # (make_copy refuses that)
+                copy = copy_path(name)                 # set first: a patch that fails leaves a copy too
+            c = make_copy(spec, src, overlay)
+            job["wt"] = c["path"]
             out["versions"] = c["versions"]
         else:
             real = tools.get(spec["tool"])
@@ -393,10 +395,11 @@ def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overl
     except Og2Error as e:
         out.update(verdict="HARNESS", reason=str(e), found=False)
     finally:
-        if copy:
+        if copy:                                       # also a copy whose patch failed
             shutil.rmtree(copy, ignore_errors=True)
         shutil.rmtree(os.path.join(keep, "plant"), ignore_errors=True)
-        out["cleaned"] = not (copy and os.path.exists(copy)) and not os.path.exists(os.path.join(keep, "plant"))
+        out["cleaned"] = not any(os.path.lexists(p) for p in [os.path.join(keep, "plant")]
+                                 + ([copy_path(name)] if spec["kind"] == "patch" else []))
         out["end"] = utc_now()
         write_json(os.path.join(keep, "prove.json"), out)
     return out

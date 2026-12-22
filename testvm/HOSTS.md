@@ -616,7 +616,8 @@ other sessions' runs.
      on all six grind hosts): `nightly-2026-10-31` with llvm-tools (and
      miri, rust-src on Chopin and Cinqcent); `cargo +1.94.1 install --locked
      cargo-fuzz@0.13.2 cargo-mutants@27.1.0`; the fuzz workspace's vendored
-     crates in `/bkoscratch/og2/vendor/fuzz-LOCKSHA` and og2-plant's Go
+     crates in `/bkoscratch/og2/vendor/fuzz-LOCKSHA` (the dir `testvm/og2/fuzz/og2-fuzz
+     vendor-dir` prints: LOCKSHA is over the lock's crates.io packages only) and og2-plant's Go
      modules in `/bkoscratch/og2/cache/gomod`, fetched once on Chopin and
      copied host to host. Go is `~/sdk/go1.26.10/bin/go` (not on PATH). A
      new grind host gets the same, then `testvm/og2/host-check --hosts NAME`

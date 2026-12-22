@@ -5,8 +5,8 @@ Host job `fuzz` (jobs.BUILT; og2-host's handler: handler_main).  Target CRATE.NA
 rescue.time, S2's holt.prop_bytes; a plant's holt/json reads the same), in OG2_TREE (og2-wt, or a
 patch plant's copy), through TREE/testvm/og2/fuzz/og2-fuzz:
   1. Cargo.lock and its vendored crates (HOST_ROOT/vendor/fuzz-LOCKSHA, §7.3's one fetch; LOCKSHA
-     the first 16 hex of the lock's sha256, `og2-fuzz vendor-dir`), else HARNESS.  Cargo runs
-     offline on NIGHTLY (params.toolchain), in the warm dir HOST_ROOT/warm/fuzz-TOOLCHAIN (a
+     from the lock's packages with a source only: lock_sha(), `og2-fuzz vendor-dir`), else HARNESS.
+     Cargo runs offline on NIGHTLY (params.toolchain), in the warm dir HOST_ROOT/warm/fuzz-TOOLCHAIN (a
      plant's: fuzz-TOOLCHAIN-plant, so a plant never rebuilds og2-wt's), cargo from OG2_CARGO_BIN
      (default ~/.cargo/bin) first on PATH.
   2. `og2-fuzz build NAME` (debug assertions, ASan: cargo fuzz's default sanitizer, which is how
@@ -129,12 +129,26 @@ def script(tree):
 
 
 def lock_sha(tree):
-    p = os.path.join(fuzz_dir(tree), "Cargo.lock")
+    """LOCKSHA (§7.3) of TREE's fuzz/Cargo.lock, None without one: the first 16 hex of the sha256 of its
+    vendored packages, one line "NAME VERSION SOURCE CHECKSUM" each (those with a source; "-" for no
+    checksum), sorted by byte.  The path packages are left out: a holt or rescue version (a bump, a
+    plant copy's +og2plant) keeps the name.  og2-fuzz's lock_sha is the same."""
     try:
-        with open(p, "rb") as f:
-            return sha256_hex(f.read())[:16]
+        with open(os.path.join(fuzz_dir(tree), "Cargo.lock"), encoding="utf-8") as f:
+            text = f.read()
     except OSError:
         return None
+    rows, pkg = [], None
+    for line in text.split("\n") + ["["]:
+        if line.startswith("["):
+            if pkg and pkg.get("source"):
+                rows.append(" ".join((pkg.get("name", ""), pkg.get("version", ""), pkg["source"],
+                                      pkg.get("checksum") or "-")) + "\n")
+            pkg = {} if line == "[[package]]" else None
+        m = re.match(r'(name|version|source|checksum) = "(.*)"\Z', line)
+        if m and pkg is not None:
+            pkg[m.group(1)] = m.group(2)
+    return sha256_hex(b"".join(sorted(r.encode() for r in rows)))[:16]
 
 
 def vendor_dir(tree):

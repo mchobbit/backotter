@@ -38,7 +38,8 @@ Installs on all six grind hosts: llvm-tools on `nightly-2026-10-31`
 (already there), Miri on Cinqcent (Chopin had it), cargo-fuzz 0.13.2 and
 cargo-mutants 27.1.0. The fetch (2a44a5c4): the fuzz workspace's
 Cargo.lock (libfuzzer-sys 0.4.13) vendored into
-`/bkoscratch/og2/vendor/fuzz-15651f239053188c`, og2-plant's go.sum
+`/bkoscratch/og2/vendor/fuzz-15651f239053188c` (since 2026-12-22 named
+`fuzz-47995c5856743177`, same contents: LOCKSHA in §7.3), og2-plant's go.sum
 (golang.org/x/sys v0.30.0), both copied to every grind host; `og2-fuzz
 build` of both crates passes offline on Chopin, and og2-plant cross-builds
 for all six OSes. Checks: cargo-fuzz passes no `-C panic=abort`
@@ -544,13 +545,16 @@ janitor rows (OG2-2, Phase 2), above the general rules:
 /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
 /bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
 {HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy
+{HOME}/backotter-work/og2-local/*	cache	days=2	delete	-	*	OG2_LOCAL: og2's overlaid copies and cargo dirs of by-hand builds
 ```
 
 `plant-*` is kind `cache`: the janitor refuses `delete` on any other kind.
 `host-check/*` (added after Phase 2): one `fault-guest-STAMP/` dir per
 `host-check fault-guest` run, kept 14 days (host-check trusts
 fault-guest.json, which names its log, for 7, preflight the HOST.json that
-follows for 7 more), then archived.
+follows for 7 more), then archived. `og2-local/*` (added after the first farm
+proofs): the copies and cargo dirs of builds by hand and of the `OG2_CARGO=1`
+tests, one unit each.
 `fails` is BackShot2's today (janitor-rules.tsv:7-9, :65); og2's (an og2
 job dir's `verdict.json`: FAIL kept 14 days) is held as
 `testvm/og2/phase2/janitor-fails.diff`, applied with these rows in Phase 2
@@ -847,8 +851,13 @@ The user approves the list; then one host at a time, no t2 run live on it:
 3. One fetch on Chopin: `cargo vendor` for og2's `fuzz` workspace into
    `/bkoscratch/og2/vendor/fuzz-LOCKSHA`, `go mod download` for og2-plant
    into `/bkoscratch/og2/cache/gomod` (only if S3 runs), rsynced to the
-   grind hosts; builds then run `--offline`. A lockfile change needs a new
-   fetch: a user item. No fork tree, fork cache, gcc or race tooling.
+   grind hosts; builds then run `--offline`. LOCKSHA is the first 16 hex of
+   the sha256 of the lock's packages that have a `source`, one line `NAME
+   VERSION SOURCE CHECKSUM` each (`-` for no checksum), sorted by byte
+   (`og2-fuzz vendor-dir`; og2lib/fuzz.py `lock_sha`): it names what is
+   vendored, so a holt or rescue version (a bump, a plant copy's `+og2plant`)
+   keeps the dir. A change of those packages needs a new fetch: a user item.
+   No fork tree, fork cache, gcc or race tooling.
 4. The fault guest, booted once `vm-run --snapshot` with console-boot.py:
    `modprobe dm_flakey dm_dust dm_delay`, `dmsetup targets` (error,
    linear, flakey, dust, delay), `lvm version`, `mdadm --version`,

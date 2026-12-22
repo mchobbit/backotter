@@ -13,7 +13,7 @@ from unittest import mock
 import fakefuzz
 import og2test
 from og2lib import (dispatch as DP, fuzz as FZ, hostrun as H, jobs as J, lanes as L, plants as PL, read_json,
-                    read_jsonl, rm as RM, san as SAN, short_host, sig as SIG, write_json)
+                    read_jsonl, rm as RM, san as SAN, sha256_hex, short_host, sig as SIG, write_json)
 
 RUN = "og2-t-c1"
 OVERLAY = "#[doc(hidden)] pub mod fuzz_api; // OG2-OVERLAY\n"
@@ -381,6 +381,51 @@ class Consistency(og2test.Og2Case):
         r = subprocess.run([fz, "vendor-dir"], capture_output=True, text=True)
         self.assertEqual(r.stdout.strip(), FZ.vendor_dir(t))
         self.assertTrue(FZ.vendor_dir(t).startswith(os.path.join(self.host_root, "vendor", "fuzz-")))
+
+    def test_locksha_names_what_is_vendored(self):
+        """§7.3: og2-fuzz's awk and fuzz.py agree on the real lock; a holt or rescue version, plant
+        copies' (suffix_versions) or a bump, keeps the name; a registry package's change does not."""
+        t = os.path.join(self.tmp, "t")
+        real = os.path.join(og2test.OG2_DIR, "fuzz")
+        fz = os.path.join(t, "testvm", "og2", "fuzz", "og2-fuzz")
+        lock = os.path.join(os.path.dirname(fz), "Cargo.lock")
+        os.makedirs(os.path.dirname(fz))
+        shutil.copy2(os.path.join(real, "og2-fuzz"), fz)
+        shutil.copy2(os.path.join(real, "Cargo.lock"), lock)
+        for crate in ("holt", "rescue"):
+            os.makedirs(os.path.join(t, crate))
+            shutil.copy2(os.path.join(og2test.REPO, crate, "Cargo.toml"), os.path.join(t, crate, "Cargo.toml"))
+        with open(lock) as f:
+            orig = f.read()
+
+        def name(text=None):
+            if text is not None:
+                with open(lock, "w") as f:
+                    f.write(text)
+            r = subprocess.run([fz, "vendor-dir"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, FZ.vendor_dir(t)), r.stderr)
+            return FZ.lock_sha(t)
+        want = name()
+        self.assertRegex(want, r"\A[0-9a-f]{16}\Z")
+        self.assertNotEqual(want, sha256_hex(b"")[:16])                 # the lock's crates were read
+        PL.suffix_versions(t)
+        with open(lock) as f:
+            planted = f.read()
+        self.assertIn("+og2plant", planted)
+        self.assertEqual(name(), want)
+        bumped = re.sub(r'(name = "bko-holt"\nversion = )"[^"]*"', r'\1"99.0.0"', orig)
+        self.assertNotEqual(bumped, orig)
+        self.assertEqual(name(bumped), want)
+        pkgs = orig.split("[[package]]\n")
+        self.assertEqual(name("[[package]]\n".join(pkgs[:1] + pkgs[:0:-1])), want)     # any order
+        seen = {want}
+        for key in ("version", "checksum", "source"):
+            m = re.search(r'name = "libfuzzer-sys"\n(?:.*\n)*?' + key + r' = "([^"]*)"', orig)
+            changed = name(orig[:m.end(1)] + "0" + orig[m.end(1):])
+            self.assertNotIn(changed, seen, key)
+            seen.add(changed)
+        self.assertNotIn(name(orig + '\n[[package]]\nname = "zz"\nversion = "1.0.0"\nsource = "git+https://x/#1"\n'),
+                         seen)
 
     def test_og2_fuzz_refuses_a_git_tree_and_no_overlay(self):
         fz = os.path.join(og2test.OG2_DIR, "fuzz", "og2-fuzz")

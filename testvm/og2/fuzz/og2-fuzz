@@ -30,9 +30,10 @@
 # OG2_RSS_MB (-rss_limit_mb, default 2048), OG2_TIMEOUT (-timeout, default
 # 30 s), CARGO_TARGET_DIR (default: JOB-independent, the copy's fuzz/target),
 # OG2_VENDOR (the vendored crates; default OG2_HOST_ROOT/vendor/fuzz-LOCKSHA
-# when it is there, LOCKSHA the first 16 hex of Cargo.lock's sha256).  Cargo
-# runs offline (CARGO_NET_OFFLINE) from this dir; with a vendor dir it is
-# named in this copy's fuzz/.cargo/config.toml (the copy only, never the repo).
+# when it is there; LOCKSHA names what is vendored, not the lock file: see
+# lock_sha).  Cargo runs offline (CARGO_NET_OFFLINE) from this dir; with a
+# vendor dir it is named in this copy's fuzz/.cargo/config.toml (the copy
+# only, never the repo).
 # Exit: cargo fuzz's; 2 bad arguments; 3 not an overlaid copy.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -54,8 +55,22 @@ overlaid() {
     fi
 }
 
-lock_sha() { # the first 16 hex of Cargo.lock's sha256
-    { sha256sum "$here/Cargo.lock" 2>/dev/null || shasum -a 256 "$here/Cargo.lock"; } | cut -c1-16
+# LOCKSHA (§7.3): the first 16 hex of the sha256 of the lock's vendored
+# packages, one line "NAME VERSION SOURCE CHECKSUM" each (those with a
+# source; "-" for no checksum), sorted by byte.  The workspace's own path
+# packages are left out, so a holt or rescue version (a bump, a plant copy's
+# +og2plant) keeps the name.  og2lib/fuzz.py lock_sha() is the same.
+lock_sha() {
+    awk '
+        function out() { if (src != "") print name, ver, src, (sum != "" ? sum : "-") }
+        function val() { return substr($0, index($0, "\"") + 1, length($0) - index($0, "\"") - 1) }
+        /^\[/ { out(); pkg = ($0 == "[[package]]"); name = ver = src = sum = "" }
+        pkg && /^name = "/ { name = val() }
+        pkg && /^version = "/ { ver = val() }
+        pkg && /^source = "/ { src = val() }
+        pkg && /^checksum = "/ { sum = val() }
+        END { out() }' "$here/Cargo.lock" | LC_ALL=C sort \
+        | if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-16
 }
 
 vendor_dir() {

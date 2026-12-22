@@ -57,3 +57,14 @@ fn og2_f50c4ccfbeb3a855() {
     assert_eq!(h.get_str("backup_header"), Some("unreadable"));
     assert_eq!(h.get_bool("backup_at_end"), Some(false));
 }
+
+/// og2 e937b47e2e69e474: panic at holt/src/probe/md.rs `mdadm_uuid`: end byte index 8 is out of bounds, an md 1.1 superblock cut short after 29 bytes (target probe)
+#[test]
+fn og2_e937b47e2e69e474() {
+    // The target's mode byte, then the device's bytes as they are.  Its UUID
+    // isn't there to read, so it's no member, whatever its magic says.
+    let dev = og2_fixture("probe", "e937b47e2e69e474").split_off(1);
+    assert_eq!((dev.len(), &dev[..5]), (29, &b"\xfcN+\xa9\x01"[..]));
+    let found = bko_holt::probe::probe_all(&bko_holt::bytes::MemSource(dev));
+    assert!(found.is_empty(), "{found:?}");
+}

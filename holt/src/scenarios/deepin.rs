@@ -94,7 +94,7 @@ fn vg_text() -> String {
         )
     };
     format!(
-        "vg1797195891 {{\nid = \"DePiN0-0000-1111-2222-3333-4444-55555a\"\nseqno = 4\nformat = \"lvm2\"\nstatus = [\"RESIZEABLE\", \"READ\", \"WRITE\"]\nflags = []\nextent_size = 8192\nmax_lv = 0\nmax_pv = 0\nmetadata_copies = 0\n\nphysical_volumes {{\n\npv0 {{\nid = \"Pn2X3A-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\ndevice = \"/dev/mapper/luks_crypt0\"\n\nstatus = [\"ALLOCATABLE\"]\nflags = []\ndev_size = 200000\npe_start = 2048\npe_count = 24\n}}\n}}\n\nlogical_volumes {{\n{}{}{}}}\n}}\n",
+        "vg1797195891 {{\nid = \"DePiN0-0000-1111-2222-3333-4444-55555a\"\nseqno = 4\nformat = \"lvm2\"\nstatus = [\"RESIZEABLE\", \"READ\", \"WRITE\"]\nflags = []\nextent_size = 8192\nmax_lv = 0\nmax_pv = 0\nmetadata_copies = 0\n\nphysical_volumes {{\n\npv0 {{\nid = \"Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\ndevice = \"/dev/mapper/luks_crypt0\"\n\nstatus = [\"ALLOCATABLE\"]\nflags = []\ndev_size = 200000\npe_start = 2048\npe_count = 24\n}}\n}}\n\nlogical_volumes {{\n{}{}{}}}\n}}\n",
         lv("SWAP", "sw4p00-aaaa-bbbb-cccc-dddd-eeee-ffffff", 0, 4),
         lv("Roota", "r00t4a-aaaa-bbbb-cccc-dddd-eeee-ffffff", 4, 8),
         lv(

@@ -13,6 +13,7 @@ use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
@@ -869,9 +870,21 @@ pub(crate) struct Names<'a> {
     pub(crate) layout: &'a Layout,
     pub(crate) mapping: &'a Mapping,
     pub(crate) made: BTreeMap<String, String>,
+    /// The source devices `node` had none for.
+    pub(crate) nowhere: RefCell<BTreeSet<String>>,
 }
 
 impl Names<'_> {
+    /// SRC's device node here, for a command to name.  Where it has none,
+    /// `<SRC>`, and the plan is refused (`Builder::nowhere_problem`): such a
+    /// command fails, or names something else, once the disks are wiped.
+    pub(crate) fn node(&self, src: &str) -> String {
+        self.dev(src).unwrap_or_else(|| {
+            self.nowhere.borrow_mut().insert(src.to_string());
+            format!("<{src}>")
+        })
+    }
+
     pub(crate) fn dev(&self, src: &str) -> Option<String> {
         if let Some(p) = self.made.get(src) {
             return Some(p.clone());
@@ -970,6 +983,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
             layout,
             mapping,
             made: BTreeMap::new(),
+            nowhere: RefCell::default(),
         },
         problems: vec![],
         notes: vec![],
@@ -993,6 +1007,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         accepted: BTreeSet::new(),
         luks_unread: Vec::new(),
         unmade: BTreeSet::new(),
+        lost_said: BTreeSet::new(),
         own_first: None,
         unlisted_btrfs_ways: vec![],
         unlisted_globs: vec![],
@@ -1089,6 +1104,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let boot = b.boot();
     let close = b.close();
     let thin_snapshots = b.thin_snapshots();
+    b.nowhere_problem(&[
+        &partition, &assemble, &format, &mount, &restore, &boot, &close,
+    ]);
     Built {
         stages: vec![
             (Stage::Partition, partition),
@@ -1168,6 +1186,8 @@ pub(crate) struct Builder<'a> {
     /// Those devices (source names), which nothing mounts
     /// (load/unrecognised.rs).
     pub(crate) unmade: BTreeSet<String>,
+    /// The groups `lost_group` has said (load/unmakeable.rs).
+    pub(crate) lost_said: BTreeSet<String>,
     /// The boot entry `efi_entries` makes first, and why: this system's,
     /// where the source's first one starts another system's loader that
     /// has nothing to start (`put_own_first`).
@@ -1247,6 +1267,38 @@ impl OnMark {
 }
 
 impl Builder<'_> {
+    /// A step that names a source device with no node here (`Names::node`)
+    /// must never run.  What makes one says why itself; this is for what
+    /// doesn't, so only where nothing else refuses the plan.  (A name asked
+    /// for before what makes it was planned, a GELI provider's, is in none
+    /// of the STAGES.)
+    fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) {
+        let mut at = self.names.nowhere.take();
+        at.retain(|src| {
+            let named = format!("<{src}>");
+            let mut all = stages.iter().flat_map(|s| s.iter());
+            all.any(|c| {
+                let mut words = c.argv.iter().chain(&c.stdin);
+                words.any(|w| w.contains(&named))
+            })
+        });
+        if at.is_empty() || !self.problems.is_empty() {
+            return;
+        }
+        let what = |d: &String| {
+            if d.is_empty() {
+                "a device the dump doesn't name".to_string()
+            } else {
+                d.clone()
+            }
+        };
+        let at: Vec<String> = at.iter().map(what).collect();
+        self.problems.push(format!(
+            "{}: steps of this plan need it, and it has no device here (a disk that isn't mapped, or that the dump lacks), so they would fail with the disks wiped: map every disk of the layout, or dump and back up again with all of them attached",
+            at.join(", ")
+        ));
+    }
+
     /// The source disks source device SRC sits on: the disk itself, the
     /// disk of one of its partitions (a BSD label's too), what assemble
     /// made it on (under), else its slaves' (md members, device-mapper).
@@ -2668,7 +2720,7 @@ fn leaf(
     match names.src_of_path(path) {
         Some(src) => {
             leaves.push(src.clone());
-            words.push(names.dev(&src).unwrap_or_else(|| format!("<{src}>")));
+            words.push(names.node(&src));
         }
         None => problems.push(format!("ZFS vdev {path} isn't a device the layout knows")),
     }
@@ -4112,7 +4164,7 @@ impl Builder<'_> {
             .flatten()
         {
             let dev = s(m, "device").unwrap_or_default();
-            let node = self.names.dev(&dev).unwrap_or_else(|| format!("<{dev}>"));
+            let node = self.names.node(&dev);
             let slot = s(m, "slot").unwrap_or_default();
             let state = s(m, "state").unwrap_or_default();
             let has = |w: &str| state.split(',').any(|x| x.trim() == w);
@@ -4439,10 +4491,7 @@ impl Builder<'_> {
             ));
             return;
         };
-        let dev = self
-            .names
-            .dev(&under)
-            .unwrap_or_else(|| format!("<{under}>"));
+        let dev = self.names.node(&under);
         let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
         let open_as = node.trim_start_matches("/dev/mapper/").to_string();
         let c = self.layout.content(&under).cloned().unwrap_or(Value::Null);
@@ -5315,6 +5364,9 @@ impl Builder<'_> {
 
     fn vg(&mut self, vg: &Value, out: &mut Vec<Cmd>) {
         let name = s(vg, "name").unwrap_or_default();
+        if self.lost_pv_problems(&name) {
+            return;
+        }
         let text = match vg_metadata(vg) {
             Ok(t) => t,
             Err(e) => {
@@ -5348,7 +5400,7 @@ impl Builder<'_> {
             .map(|pv| {
                 let src = s(pv, "device").unwrap_or_default();
                 (
-                    self.names.dev(&src).unwrap_or_else(|| format!("<{src}>")),
+                    self.names.node(&src),
                     s(pv, "id").unwrap_or_default(),
                 )
             })
@@ -6085,7 +6137,7 @@ impl Builder<'_> {
         // open: the pool imported, its keys loaded (load/open.rs).
         let leaf_devs: Vec<(String, String)> = leaves
             .iter()
-            .map(|l| (l.clone(), self.names.dev(l).unwrap_or_else(|| format!("<{l}>"))))
+            .map(|l| (l.clone(), self.names.node(l)))
             .collect();
         let keys: Vec<(String, String)> = self
             .layout
@@ -7310,7 +7362,7 @@ impl Builder<'_> {
                 continue;
             }
             let Some(dev) = self.names.dev(&src) else {
-                if !self.names.made.contains_key(&src) {
+                if !self.names.made.contains_key(&src) && !self.lost_group(&src) {
                     self.problems.push(format!(
                         "{src} holds {ty}, but nothing in this layout makes {src}"
                     ));
@@ -7434,7 +7486,7 @@ impl Builder<'_> {
                         let devid = mc.and_then(|c| num(c, "devid")).unwrap_or(0);
                         members.push((
                             devid,
-                            self.names.dev(m).unwrap_or_else(|| format!("<{m}>")),
+                            self.names.node(m),
                             mc.and_then(|c| c.get("grub_env_block")).cloned(),
                         ));
                     }

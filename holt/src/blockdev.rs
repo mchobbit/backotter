@@ -75,13 +75,25 @@ pub(crate) fn parse_udev(text: &str) -> Udev {
     u
 }
 
+/// Whether the kernel hides the whole disk KNAME, as READ finds it in sysfs:
+/// one controller's path to an NVMe namespace (`nvme0c0n1`), whose I/O all
+/// goes through the disk it does show (`nvme0n1`).  There is no /dev node
+/// for it, and no partition.
+pub fn hidden(read: impl Fn(&str) -> Option<String>, kname: &str) -> bool {
+    read(&format!("/sys/block/{kname}/hidden")).is_some_and(|t| t.trim() == "1")
+}
+
 /// The worldwide name of the whole disk KNAME, as READ finds it in sysfs:
-/// only a kind no two disks should have.  Not a `t10.` one (made of the
+/// only a kind no two disks should have, and none of a `hidden` one, which
+/// is no other disk than the one shown.  Not a `t10.` one (made of the
 /// maker's name and the serial number), an `naa.3` one (given locally), or
 /// a value no maker gave: nothing but zeros or one digit, a lone digit in
 /// zeros (`eui.0100000000000000`).  A copy, and a disk behind the same USB
 /// bridge, may have it all the same.
 pub fn wwn(read: impl Fn(&str) -> Option<String>, kname: &str) -> Option<String> {
+    if hidden(&read, kname) {
+        return None;
+    }
     let id = ["wwid", "device/wwid"]
         .iter()
         .filter_map(|f| read(&format!("/sys/block/{kname}/{f}")))
@@ -494,6 +506,22 @@ mod tests {
             split_lvm_dm_name("vg-thin-tpool"),
             Some(("vg".into(), "thin-tpool".into()))
         );
+    }
+
+    #[test]
+    fn a_hidden_device_has_no_wwn_of_its_own() {
+        let of = |hidden: Option<&str>| {
+            wwn(
+                |p| match p.rsplit('/').next() {
+                    Some("wwid") => Some("eui.0025384361a08d76\n".to_string()),
+                    Some("hidden") => hidden.map(str::to_string),
+                    _ => None,
+                },
+                "nvme0c0n1",
+            )
+        };
+        assert!(of(None).is_some() && of(Some("0\n")).is_some());
+        assert_eq!(of(Some("1\n")), None);
     }
 
     #[test]

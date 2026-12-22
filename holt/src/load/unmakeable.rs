@@ -11,6 +11,10 @@
 //! Everywhere a partition from sector 0, as the kernel shows for the MBR
 //! `mkfs.vfat -I` puts in a FAT on the whole disk, and for an ISO image
 //! written to a disk: sfdisk and `write-table` refuse it.
+//!
+//! And a volume group with a PV on no device of the dump (`lost_pvs`), as
+//! one is on a disk that keeps an older GPT: assemble would stop at its
+//! pvcreate.
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
@@ -158,20 +162,198 @@ pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
     )))
 }
 
+/// How to clear the older GPT under what is on the disk N itself, none of
+/// whose partitions the kernel shows (tested with a volume group in use on
+/// it: the dump and the restore after are whole).
+pub(crate) fn clear_table(n: &str) -> String {
+    format!(
+        "clear what is left of the table on the source, if none of its partitions is wanted (`wipefs /dev/{n}` lists what is on the disk; `wipefs -b -f -o OFFSET /dev/{n}` for only the gpt lines, never another's, clears one and keeps a copy of it in root's home)"
+    )
+}
+
+/// A PV that is on no device of the dump.
+pub(crate) struct LostPv {
+    vg: String,
+    /// The PV's name in the group's metadata; or, where the dump has none
+    /// of the group's PVs and so not the group, its LVs' devices.
+    pv: Result<String, Vec<String>>,
+    /// The disks with a GPT and no partition it may be on.
+    disks: Vec<String>,
+    /// An LV of the group is on them, rather than the size LVM has for the
+    /// PV being theirs.
+    sure: bool,
+}
+
+impl LostPv {
+    fn says(&self) -> String {
+        let g = &self.vg;
+        match &self.pv {
+            Ok(pv) => format!("volume group {g}: its PV {pv} is on no device of the dump"),
+            Err(lvs) => format!(
+                "volume group {g} ({}) isn't in the dump, nor is the PV it is on",
+                lvs.join(", ")
+            ),
+        }
+    }
+
+    /// The cause, if a disk fits, and the way out.
+    fn way(&self) -> String {
+        let g = &self.vg;
+        let gone = format!(
+            "attach the disk it is on, or, if that is gone for good, take it out of the group on the source (`vgreduce --removemissing {g}`)"
+        );
+        if self.disks.is_empty() {
+            return gone;
+        }
+        let clear: Vec<String> = self.disks.iter().map(|d| clear_table(d)).collect();
+        let (is, or) = if self.sure {
+            ("is", String::new())
+        } else {
+            ("may be", format!("; or, if it isn't there, {gone}"))
+        };
+        format!(
+            "it {is} on the disk {}, which has a GPT with no partition, an older one's remains, so the dump has that table and not the PV: {}{or}",
+            self.disks.join(" or "),
+            clear.join("; or ")
+        )
+    }
+}
+
+/// The PVs of V's volume groups that are on no device of the dump.  Not of
+/// a group in a raw volume, whose bytes come back with it: load asks
+/// `Builder::in_raw_volumes`.
+pub(crate) fn lost_pvs(v: &Value) -> Vec<LostPv> {
+    let disks = arr(v, &["storage", "disks"]);
+    let dms = arr(v, &["storage", "dm_devices"]);
+    let vgs = arr(v, &["storage", "lvm", "volume_groups"]);
+    let table_only = |d: &&Value| {
+        s(d, "kind").is_none_or(|k| k == "disk")
+            && d.at(&["partition_table", "type"]).and_then(Value::as_str) == Some("gpt")
+            && d.get("content").is_none_or(Value::is_null)
+            && arr(d, &["partitions"]).is_empty()
+    };
+    let of = |d: &Value| {
+        d.at(&["dm", "vg"])
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let under = |vg: &str, disk: &str| {
+        let mut lvs = dms.iter().filter(|d| of(d).as_deref() == Some(vg));
+        lvs.any(|d| arr(d, &["slaves"]).iter().any(|x| x.as_str() == Some(disk)))
+    };
+    let names = |f: &dyn Fn(&Value, &str) -> bool| -> Vec<String> {
+        let fit = disks.iter().filter(table_only);
+        let fit = fit.filter_map(|d| s(d, "name").filter(|n| f(d, n)));
+        fit.map(str::to_string).collect()
+    };
+    let mut out = Vec::new();
+    for vg in vgs {
+        let name = s(vg, "name").unwrap_or_default();
+        for pv in arr(vg, &["physical_volumes"]) {
+            if s(pv, "device").is_some_and(|d| !d.is_empty()) {
+                continue;
+            }
+            // (An LV on it says so; of several, or with none, the size.)
+            let mut on = names(&|_, n| under(name, n));
+            let size = pv.get_u64_lenient("dev_size_bytes");
+            let same = |d: &Value| size.is_some() && d.get_u64_lenient("size_bytes") == size;
+            let sized = names(&|d, n| same(d) && (on.is_empty() || on.iter().any(|x| x == n)));
+            let sure = !on.is_empty();
+            if !sized.is_empty() {
+                on = sized;
+            }
+            out.push(LostPv {
+                vg: name.to_string(),
+                pv: Ok(s(pv, "name").unwrap_or("(unnamed)").to_string()),
+                disks: on,
+                sure,
+            });
+        }
+    }
+    for d in dms {
+        let Some(vg) = of(d).filter(|g| !vgs.iter().any(|x| s(x, "name") == Some(g))) else {
+            continue;
+        };
+        let on = names(&|_, n| under(&vg, n));
+        let lv = s(d, "name").unwrap_or_default().to_string();
+        match out.iter_mut().find(|x| x.vg == vg) {
+            Some(LostPv { pv: Err(lvs), .. }) => lvs.push(lv),
+            Some(_) => {}
+            None if on.is_empty() => {}
+            None => out.push(LostPv {
+                vg,
+                pv: Err(vec![lv]),
+                disks: on,
+                sure: true,
+            }),
+        }
+    }
+    out
+}
+
+/// The disks `lost_pvs` names.
+pub(crate) fn disks_of_lost_pvs(v: &Value) -> Vec<String> {
+    lost_pvs(v).into_iter().flat_map(|p| p.disks).collect()
+}
+
 /// `dump`'s warnings for the report V.
 pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+    let lost = lost_pvs(v).into_iter().map(|p| {
+        format!(
+            "{}: bko-holt load can't make that group again, and refuses this layout; {}; then dump and back up again",
+            p.says(),
+            p.way()
+        )
+    });
     arr(v, &["storage", "disks"])
         .iter()
         .filter_map(|d| {
             let (n, why) = (s(d, "name")?, why(v, d)?);
             Some(format!(
-                "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout unless it is told to leave that disk out (--leave-out-disk {n}); if it holds anything wanted, move that to a filesystem on a partition, or on a disk with no table; then, or if it doesn't, dump again (--exclude-disk {n} leaves it out)"
+                "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout unless it is run by hand and told to leave that disk out (--leave-out-disk {n}); if it holds anything wanted, move that to a filesystem on a partition, or on a disk with no table; then, or if it doesn't, dump again (--exclude-disk {n} leaves it out)"
             ))
         })
+        .chain(lost)
         .collect()
 }
 
 impl Builder<'_> {
+    /// The plan's problem for the group VG where a PV of it is on no device
+    /// of the dump; whether there is one.
+    pub(crate) fn lost_pv_problems(&mut self, vg: &str) -> bool {
+        let lost = lost_pvs(&self.layout.v);
+        let mut any = false;
+        for p in lost.iter().filter(|p| p.vg == vg) {
+            any = true;
+            self.coded(
+                Problem::new(
+                    ProblemCode::Unsupported,
+                    format!(
+                        "{}, so load can't make the group again: the restore would stop there with the disks wiped; {}; then dump and back up again",
+                        p.says(),
+                        p.way()
+                    ),
+                )
+                .with("vg", vg),
+            );
+        }
+        any
+    }
+
+    /// `lost_pv_problems` for the LV SRC, whose group the dump lacks: once
+    /// for all of a group's.
+    pub(crate) fn lost_group(&mut self, src: &str) -> bool {
+        let lost = lost_pvs(&self.layout.v);
+        let of = |p: &&LostPv| matches!(&p.pv, Err(l) if l.iter().any(|x| x == src));
+        let Some(p) = lost.iter().find(of) else {
+            return false;
+        };
+        if self.lost_said.insert(p.vg.clone()) {
+            self.lost_pv_problems(&p.vg);
+        }
+        true
+    }
+
     /// The plan's problem for each disk whose table load can't make.
     pub(crate) fn unmakeable_problems(&mut self) {
         for d in self.layout.arr(&["storage", "disks"]) {
@@ -195,7 +377,16 @@ impl Builder<'_> {
                             at.join(", ")
                         )
                     };
-                    format!("give load --leave-out-disk {n} to restore without that disk{but}")
+                    // (Of such a system's own tree they ask about the disk,
+                    // `disk_not_in_backup`.)
+                    let by_hand = if own {
+                        ""
+                    } else {
+                        "; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell"
+                    };
+                    format!(
+                        "give load --leave-out-disk {n} to restore without that disk{but}{by_hand}"
+                    )
                 }
             };
             self.coded(

@@ -640,7 +640,7 @@ impl Builder<'_> {
             .flatten()
             .map(|pv| {
                 let src = s(pv, "device").unwrap_or_default();
-                self.names.dev(&src).unwrap_or_else(|| format!("<{src}>"))
+                self.names.node(&src)
             })
             .collect::<Vec<_>>()
             .join(",")

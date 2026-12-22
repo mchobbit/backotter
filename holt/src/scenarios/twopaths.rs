@@ -340,3 +340,30 @@ fn a_left_out_disk_with_the_same_wwn_is_named() {
     t.file("/sys/block/sdb/device/wwid", "naa.5000c500a1b2c3d5\n");
     assert_eq!(of(&t, &["sda"]), [""; 0]);
 }
+
+/// NVMe multipath, on by default: the kernel's own path nvme0c0n1 is hidden
+/// (no /dev node, no I/O of its own), so it is neither a second path to
+/// disconnect, nor a disk left out, nor one that can't be read.
+#[test]
+fn a_hidden_nvme_path_is_no_other_disk() {
+    let t = one_path();
+    for (d, no) in [("nvme0c0n1", "259:0"), ("nvme0n1", "259:1")] {
+        t.disk(d, no, &[0u8; 4096], 512)
+            .file(&format!("/sys/block/{d}/wwid"), "eui.0025384361a08d76\n");
+    }
+    t.file("/sys/block/nvme0n1/hidden", "0\n")
+        .file("/sys/block/nvme0c0n1/hidden", "1\n");
+    std::fs::remove_file(t.p("/dev/nvme0c0n1")).unwrap();
+    for only in [&[][..], &["nvme0n1".to_string()]] {
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let luks = crate::luksheader::Options::default();
+        let v = crate::report::build_with(&sys, None, "2026-12-22T00:00:00Z", only, &[], &luks);
+        let mut w = warning_texts(&v);
+        w.retain(|w| w.contains("nvme0"));
+        assert_eq!(w, [""; 0], "{only:?}");
+        // Listed as before.
+        let disks = arr(&v, &["storage", "disks"]);
+        let listed = disks.iter().any(|d| s(d, &["name"]) == "nvme0c0n1");
+        assert_eq!(listed, only.is_empty());
+    }
+}

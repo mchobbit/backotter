@@ -239,6 +239,10 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
     if matches!(d.b.kind, Kind::Rom | Kind::Floppy) {
         return d;
     }
+    // No /dev node to open: nothing is wrong with it.
+    if d.b.kind == Kind::Disk && blockdev::hidden(|p| sys.read(p), &d.b.name) {
+        return d;
+    }
     let Some(src) = sys.open_dev(&d.b.dev_path()) else {
         return d;
     };
@@ -2017,7 +2021,11 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
             continue;
         }
         // (No size: a card reader with no card, an array that isn't started.)
-        if d.b.size_bytes == 0 || !d.b.holders.is_empty() || !ctx.mounts_of(sys, d).is_empty() {
+        if d.b.size_bytes == 0
+            || !d.b.holders.is_empty()
+            || !ctx.mounts_of(sys, d).is_empty()
+            || blockdev::hidden(|p| sys.read(p), name)
+        {
             continue;
         }
         let path = d.b.dev_path();
@@ -2052,15 +2060,18 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
 /// A warning for each disk that holds something as a whole under a GPT with
 /// no partition, an older one's remains most likely: OUT, the report, has
 /// that table alone (`examine`).  What is mounted from such a disk is
-/// `unrecognised::named`'s to say.  (Not of an md member: its array is in
+/// `unrecognised::named`'s to say, and a volume group's PV
+/// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
 /// the report and is made again.)
 fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
     let named = crate::load::unrecognised::named(out);
+    let pvs = crate::load::unmakeable::disks_of_lost_pvs(out);
     for d in ctx.devs.iter().filter(|d| d.b.kind == Kind::Disk) {
         let name = &d.b.name;
         if !matches!(d.table, Some(Table::Gpt { .. }))
             || ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name))
             || named.iter().any(|n| n.dev == *name)
+            || pvs.contains(name)
         {
             continue;
         }
@@ -2089,9 +2100,9 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
             "not mounted".to_string()
         };
         sys.warn(format!(
-            "{name}: {} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk as it is; if that is wanted, clear what is left of the table (`wipefs {}` lists it), and dump again",
+            "{name}: {} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk as it is; if that is wanted, {}, and dump again",
             on.join(" and "),
-            d.b.dev_path()
+            crate::load::unmakeable::clear_table(name)
         ));
     }
 }

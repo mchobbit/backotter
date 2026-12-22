@@ -52,6 +52,12 @@ pub(crate) struct Named {
     /// A disk with a GPT, mounted as a whole (`under_gpt`): the dump has
     /// the table alone, and load makes that.
     pub gpt: bool,
+    /// The dump has partitions in that GPT.
+    pub parts: bool,
+    /// Only fstab names it: a line that means one of its `parts` or is left
+    /// over, or one that isn't mounted.  (A disk mounted as a whole has an
+    /// older one's table, whatever the kernel shows of it.)
+    pub unmounted: bool,
     /// A GELI provider that wasn't attached at dump time: what is on it
     /// isn't known.
     pub detached: bool,
@@ -61,6 +67,11 @@ impl Named {
     /// `/` can't be left out: the restore would have nowhere to go.
     fn root(&self) -> bool {
         self.mounts.iter().any(|m| m == "/")
+    }
+
+    /// A healthy partitioned disk, as far as the dump shows.
+    fn partitioned(&self) -> bool {
+        self.parts && self.unmounted
     }
 
     /// "fstab mounts /data (ffs) from it".
@@ -75,13 +86,18 @@ impl Named {
 
     /// What the dump lacks.
     fn lacks(&self) -> &'static str {
-        if self.gpt {
+        if self.partitioned() {
+            "it has a GPT with partitions, and a dump looks for no filesystem on such a disk itself"
+        } else if self.gpt {
             "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the disk itself"
         } else {
             "nothing bko-holt recognises is on it"
         }
     }
 }
+
+/// What to do about a `partitioned` one.
+const NAME_THE_PARTITION: &str = "name the partition in that line if one is meant, take the line out if it is left over, or, if there is a filesystem on the disk itself, move its files to one on a partition";
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
@@ -273,6 +289,7 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             if !n.mounts.iter().any(|m| m == at) {
                 n.mounts.push(at.to_string());
             }
+            n.unmounted &= by == By::Fstab;
             return;
         }
         out.push(Named {
@@ -283,6 +300,11 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             fstype: ty.to_string(),
             whole,
             gpt,
+            parts: gpt
+                && ["partitions", "label_partitions"]
+                    .iter()
+                    .any(|k| !arr(d, &[k]).is_empty()),
+            unmounted: by == By::Fstab,
             detached: d.get("attached").and_then(Value::as_bool) == Some(false),
         });
     };
@@ -464,11 +486,16 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
                     n.how()
                 );
             }
-            let fix = if n.gpt {
-                format!(
-                    "clear what is left of the table (`wipefs /dev/{}` lists it) or move those files to a filesystem on a partition",
-                    n.dev
-                )
+            let fix = if n.partitioned() {
+                NAME_THE_PARTITION.to_string()
+            } else if n.gpt {
+                // (Not to clear a table whose partitions may be in use.)
+                let clear = if n.parts {
+                    String::new()
+                } else {
+                    format!("{}, or ", super::unmakeable::clear_table(&n.dev))
+                };
+                format!("{clear}move those files to a filesystem on a partition")
             } else {
                 "move those files to a filesystem it can make".to_string()
             };
@@ -518,7 +545,9 @@ impl Builder<'_> {
                 self.accepted.extend(asked);
                 self.unmade.insert(n.dev.clone());
                 let at = n.mounts.join(", ");
-                let line = if in_fstab {
+                let line = if n.partitioned() {
+                    "; the restored fstab still names it, so name the partition in that line (or take the line out) before booting the restored system".to_string()
+                } else if in_fstab {
                     format!(
                         "; the restored fstab still names it, so make its {} (or take the line out) before booting the restored system",
                         n.fstype
@@ -541,6 +570,11 @@ impl Builder<'_> {
             };
             let fix = if n.root() {
                 "; / can't be left out, so no flag allows this: move the system to a filesystem bko-holt load can make, then dump and back up again".to_string()
+            } else if n.partitioned() {
+                format!(
+                    "; {NAME_THE_PARTITION}, then dump and back up again, or give --accept-empty {} to restore without that mount",
+                    n.name
+                )
             } else {
                 format!(
                     "; move those files to a filesystem bko-holt load can make (or stop mounting it), then dump and back up again, or give --accept-empty {} to restore with it left empty and unmounted",

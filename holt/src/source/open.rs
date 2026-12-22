@@ -24,6 +24,9 @@ pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
 
+/// Has udev look at every disk again: a multipath path's rules hid it.
+const TRIGGER: &str = "udevadm trigger --settle --subsystem-match=block";
+
 /// What `source open` was asked.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
@@ -596,14 +599,22 @@ impl<'a> Opener<'a> {
                 );
             }
             // By multipathd, not a source left open.  Its udev rules hide
-            // what a path holds, and drop its partitions, until told not to.
+            // what a path holds, and drop its partitions, until the table is
+            // read again and udev told.
             let map = tree.iter().find(|d| d.ty == "mpath");
             if map.is_some() || tree.first().is_some_and(|d| d.fstype == "mpath_member") {
+                let wwn = tree.first().and_then(|d| self.wwn(d));
                 let paths: Vec<&str> = all
                     .iter()
                     .filter(|d| match map {
                         Some(m) => d.children.contains(&m.name),
-                        None => d.ty == "disk" && d.fstype == "mpath_member",
+                        None => {
+                            d.name == name
+                                || d.ty == "disk"
+                                    && d.fstype == "mpath_member"
+                                    && wwn.is_some()
+                                    && self.wwn(d) == wwn
+                        }
                     })
                     .map(|d| d.name.as_str())
                     .collect();
@@ -620,8 +631,12 @@ impl<'a> Opener<'a> {
                     "in_use",
                     &name,
                     format!(
-                        "{held} make its paths plain disks again (for each of {}: multipath -w DISK, blockdev --rereadpt DISK; then udevadm trigger --settle --subsystem-match=block), and try again",
-                        paths.join(" ")
+                        "{held} make its paths plain disks again ({}; then {TRIGGER}), and try again",
+                        paths
+                            .iter()
+                            .map(|p| format!("blockdev --rereadpt {p}"))
+                            .collect::<Vec<_>>()
+                            .join("; ")
                     ),
                 );
             }

@@ -3189,7 +3189,7 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
 
 #[test]
 fn a_disk_multipathd_holds_is_refused_with_its_map() {
-    let refused = |held: bool, words: &[&str]| {
+    let refused = |held: bool, wwid: &str, words: &[&str]| {
         let path = |d: &str| {
             let p = n(d, "disk", "mpath_member");
             let part = n("/dev/mapper/mpatha-part1", "part", "ext4");
@@ -3204,31 +3204,45 @@ fn a_disk_multipathd_holds_is_refused_with_its_map() {
             path("/dev/vdc"),
             n("/dev/vdd", "disk", "ext4"),
         ]);
-        let f = Fake::new().exact(&lsblk_key(&[]), Out::text(&t));
+        let f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .file("/sys/block/vdb/wwid", "naa.5\n")
+            .file("/sys/block/vdc/wwid", wwid);
         let (c, v) = open(&f, &opts(&["vdb"], &[]));
         let (code, text) = refusal(&v);
         assert_eq!((c, code.as_str()), (1, "in_use"), "{text}");
-        let back = [
-            "for each of /dev/vdb /dev/vdc: multipath -w DISK, blockdev --rereadpt DISK;",
-            "udevadm trigger --settle --subsystem-match=block",
-        ];
-        for w in words.iter().chain(&back) {
+        let other = if held || wwid == "naa.5\n" {
+            "blockdev --rereadpt /dev/vdc; "
+        } else {
+            ""
+        };
+        let back = format!(
+            "make its paths plain disks again (blockdev --rereadpt /dev/vdb; {other}then udevadm trigger --settle --subsystem-match=block), and try again"
+        );
+        for w in words.iter().chain(&[back.as_str()]) {
             assert!(text.contains(w), "{w}: {text}");
         }
-        assert!(!text.contains("source close"), "{text}");
+        assert!(
+            !text.contains("source close") && !text.contains("multipath -w"),
+            "{text}"
+        );
         text
     };
     refused(
         true,
+        "naa.6\n",
         &[
             "multipath map mpatha",
             "stop multipathd",
             "(multipath -f mpatha)",
         ],
     );
-    // The map is gone, its marks aren't.
-    let text = refused(false, &["mpath_member"]);
-    assert!(!text.contains("multipath -f"), "{text}");
+    // The map is gone, its marks aren't: on this disk, and on another one,
+    // which this isn't about.
+    for wwid in ["naa.5\n", "naa.6\n", ""] {
+        let text = refused(false, wwid, &["mpath_member"]);
+        assert!(!text.contains("multipath -f"), "{text}");
+    }
     // LVM would pass over a disk in multipath's list.
     let f = passed_over(&[], "", &[]);
     open(&f, &opts(&["vda"], &[]));

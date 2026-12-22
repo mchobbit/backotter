@@ -46,6 +46,7 @@ use super::disks::{disk_name, role, serial_of};
 use super::holt_args::{Load, Stage};
 use super::keyboard;
 use super::plan::{self, gb, pct, Key, Plan};
+use super::repo::Snap;
 use super::strings as s;
 use super::sys;
 use super::{App, Go, Step, B_KEYBOARD};
@@ -565,7 +566,8 @@ impl App {
         // The stick's name for it (`Debian 13`), else the plan's.
         let os = self.chosen().and_then(|m| m.os.clone()).or_else(|| p.os_name.clone()).map(|x| Clean::line(&x, 64).as_str().to_string());
         let size = bytes.map(gb);
-        let mut text = s::review_head(&host, os.as_deref(), &when, size.as_deref(), p.same_machine);
+        let mark = self.snaps.iter().find(|x| Some(&x.id) == self.snap.as_ref()).and_then(Snap::mark);
+        let mut text = s::review_head(&host, os.as_deref(), mark, &when, size.as_deref(), p.same_machine);
         let mut plain = text.clone();
         plain.push('\n');
         plain.push_str(s::NOTHING_CHANGED);

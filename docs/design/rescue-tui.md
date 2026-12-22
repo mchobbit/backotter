@@ -1829,8 +1829,9 @@ holt_schema.py over the scenarios.  No holt change.
   2026-12-10: the first build's two screens, a row per machine, are
   gone).  A row's password is tried on each machine's repository on that
   disk; Which machine? lists those it opens, skipped when it opens one.
-  No helper, nothing found, or an answer it can't read: the field alone,
-  as before.  An old stick's folder is read read-only as
+  No helper, or nothing found: the field alone, as before; a scan that
+  failed or couldn't look everywhere is said there, with < Look again >
+  (2026-12-22).  An old stick's folder is read read-only as
   bko-stick-restore reads it (backup-store.md's open question 2, approved
   2026-12-09 by the user, built 2026-12-10).  Linux only.  Its mounts
   (read-only, under /run/bko-store) are released by `bko-store release

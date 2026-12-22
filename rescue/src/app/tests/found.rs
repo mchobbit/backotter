@@ -107,13 +107,19 @@ fn scan_doc(old: Option<&OldFolder>) -> String {
 /// rustic-bko answering a repository whose path holds a key of REPOS as
 /// its value says: None, a wrong password; Some, that `snapshots --json`
 /// (anything else as the fixture's).
+/// A DOC that starts "exit 1: " is a scan that failed, the rest its words;
+/// "timeout" is one stopped at its time limit.
 struct Scanning(Fake, String, Vec<(String, Option<Vec<u8>>)>);
 
 impl Sys for Scanning {
     fn start(&mut self, c: Cmd) -> Box<dyn sys::Job> {
         if c.prog.ends_with(scan::PROGRAM) {
             self.0.seen.borrow_mut().ran.push((c.line(), c.env.clone(), None));
-            return Box::new(Ready(ok(self.1.clone().into_bytes())));
+            return Box::new(Ready(match self.1.strip_prefix("exit 1: ") {
+                Some(e) if c.line().contains(" scan ") => Output { code: Some(1), stderr: e.as_bytes().to_vec(), ..Output::default() },
+                _ if self.1 == "timeout" => Output { timed_out: true, stderr: b"noise".to_vec(), ..Output::default() },
+                _ => ok(self.1.clone().into_bytes()),
+            }));
         }
         if c.prog.ends_with("rustic-bko") {
             let line = c.line();
@@ -301,14 +307,77 @@ fn an_address_typed_beside_the_list_is_taken() {
 }
 
 #[test]
-fn nothing_found_or_an_answer_it_cant_read_is_the_field_alone() {
-    for doc in [r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string(), "not json".to_string(), r#"{"format":"bko-store-scan","schema":9}"#.to_string()] {
-        let mut t = scanning(doc.clone(), vec![]);
+fn nothing_found_is_the_field_alone() {
+    let mut t = scanning(r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string(), vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE]);
+    let text = ui.text(s::LOCATION_TITLE, 0);
+    assert!(!text.contains("found") && !text.contains("failed") && !text.contains(s::BTN_LOOK_AGAIN), "{text}");
+}
+
+#[test]
+fn a_scan_that_failed_says_so_and_looks_again() {
+    for (doc, why) in [
+        ("not json", "its answer isn't JSON (exit 0)"),
+        (r#"{"format":"bko-store-scan","schema":9}"#, "not of schema 1"),
+        ("exit 1: bko-store: lsblk failed: no such device\n", "bko-store: lsblk failed: no such device"),
+        ("exit 1: Traceback (most recent call last):\n  File \"x\"\nValueError: bad time\n\n", "all the same: ValueError: bad time"),
+        // Nothing on stderr.
+        ("exit 1: ", "its answer isn't JSON (exit 1)"),
+        ("timeout", "it took too long, and was stopped"),
+    ] {
+        let mut t = scanning(doc.to_string(), vec![]);
+        let mut ui = Shots::new(script(&[&start(), &[P, B(B_TRY), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::LOCATION_TITLE], "{doc}");
+        for n in 0..2 {
+            let flat = ui.flat(s::LOCATION_TITLE, n);
+            assert!(flat.contains("Looking for backups on this computer's disks failed, so there may be some all the same: ") && flat.contains(why), "{flat}");
+            assert!(flat.contains("For example:") && flat.contains("< Look again >") && flat.contains("< Shell >"), "the field and every button still fit: {flat}");
+        }
+        // Its mounts released before it looks again.
+        let r: Vec<String> = ran(&t).into_iter().filter(|l| l.contains("bko-store")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect();
+        assert_eq!(r[..3], ["scan", "release", "scan"], "{doc}");
+        if doc.contains("lsblk") {
+            ui.golden(s::LOCATION_TITLE, 0, "location-scan-failed");
+        }
+    }
+}
+
+/// The most the screen has to say at once: why it came up, a long reason
+/// from the scan and an address it can't use.
+#[test]
+fn a_failed_scans_long_reason_leaves_the_field_and_its_help() {
+    let mut t = scanning(format!("exit 1: {}\n", "word ".repeat(100)), vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Text("nas.local:x".into()), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let flat = ui.flat(s::LOCATION_TITLE, 1);
+    for want in ["is missing.", "there may be some all the same: word word", "never in the address.", "[nas.local:x", "rest:http://10.0.0.5:8000/lovelace", "Keyboard: ", "< Look again >", "< Shell >"] {
+        assert!(flat.contains(want), "{want}: {}", ui.text(s::LOCATION_TITLE, 1));
+    }
+}
+
+#[test]
+fn disks_the_scan_couldnt_look_in_are_named_when_nothing_is_found() {
+    let with = |stores: &str, skipped: &str| format!(r#"{{"format":"bko-store-scan","schema":1,"stores":[{stores}],"skipped":[{skipped}]}}"#);
+    let one = |d: &str| format!(r#"{{"device":"/dev/{d}","why":"can't read superblock"}}"#);
+    let shown = |doc: String| {
+        let mut t = scanning(doc, vec![]);
         let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit);
-        assert_eq!(ui.titles(), [s::LOCATION_TITLE], "{doc}");
-        assert!(!ui.text(s::LOCATION_TITLE, 0).contains("found"), "{doc}");
-    }
+        ui.flat(s::LOCATION_TITLE, 0)
+    };
+    let flat = shown(with("", &one("sdc1")));
+    assert!(flat.contains("No backups were found here, but these couldn't be searched: sdc1."), "{flat}");
+    assert!(flat.contains("< Look again >"), "{flat}");
+    let many: Vec<String> = ["sdc1", "sdd1", "mapper/x", "sdf1", "sdg1"].iter().map(|d| one(d)).collect();
+    let flat = shown(with("", &many.join(",")));
+    assert!(flat.contains("couldn't be searched: sdc1, sdd1, mapper/x and 2 more."), "{flat}");
+    // Something found: the list as ever, nothing beside it.
+    let flat = shown(scan_doc(None).replace(r#""skipped":[]"#, &format!(r#""skipped":[{}]"#, one("sdc1"))));
+    assert!(flat.contains(s::FOUND_TEXT) && !flat.contains("searched") && !flat.contains("< Look again >"), "{flat}");
 }
 
 #[test]

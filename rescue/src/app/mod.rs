@@ -250,6 +250,10 @@ pub struct App {
     /// each: None until looked for, once a session (again after
     /// `release_stores`).
     pub(crate) found: Option<Vec<scan::Store>>,
+    /// Why that scan gave no answer, when it failed: not "no backups".
+    pub(crate) found_failed: Option<String>,
+    /// The filesystems that scan couldn't look in.
+    pub(crate) found_skipped: Vec<String>,
     /// The row of `found` chosen.
     pub(crate) found_pick: Option<usize>,
     /// The store chosen there, while it is the target (kept when the
@@ -441,6 +445,8 @@ impl App {
             typed: String::new(),
             typed_bad: false,
             found: None,
+            found_failed: None,
+            found_skipped: Vec::new(),
             found_pick: None,
             store: None,
             store_machine: None,
@@ -987,8 +993,8 @@ impl App {
     // ---- Type a location ----
 
     /// The backups on this computer's disks, looked for once (scan.rs):
-    /// none when the helper isn't on this stick or its answer can't be
-    /// read.
+    /// none when the helper isn't on this stick, and none when its answer
+    /// can't be read, but then `found_failed` says why.
     fn scan(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         if self.found.is_some() {
             return None;
@@ -1004,7 +1010,15 @@ impl App {
             Ok(x) => x,
             Err(g) => return Some(g),
         };
-        let found = document(&out, scan::FORMAT).and_then(|v| scan::read(&v)).unwrap_or_default();
+        let answer = document(&out, scan::FORMAT).and_then(|v| Ok((scan::read(&v)?, scan::skipped(&v))));
+        self.found_failed = answer.as_ref().err().map(|e| {
+            // It ended with an error: its own words, the last line (a
+            // Python error's says what it was).
+            let said = if out.code.is_some_and(|c| c != 0) { out.stderr_text() } else { String::new() };
+            said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(e).to_string()
+        });
+        let (found, skipped) = answer.unwrap_or_default();
+        self.found_skipped = skipped;
         if let Some(r) = self.rescan_pick.take() {
             self.found_pick = found.iter().position(|f| f.device == r);
         }
@@ -1084,6 +1098,22 @@ impl App {
         if let Some(w) = self.location_why.filter(|_| by_itself) {
             text = o(w).join("\n\n", &Clean::default());
         }
+        // Nothing listed, and the scan failed or couldn't look everywhere:
+        // said, never passed off as "no backups".  The reason is cut short:
+        // the screen has the field and its help to show too.
+        let unsure = if !stores.is_empty() {
+            None
+        } else if let Some(w) = &self.found_failed {
+            Some(s::scan_failed(Clean::line(w, 120).as_str()))
+        } else if !self.found_skipped.is_empty() {
+            let names: Vec<String> = self.found_skipped.iter().map(|d| Clean::line(d.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
+            Some(s::scan_skipped(&names))
+        } else {
+            None
+        };
+        if let Some(u) = &unsure {
+            text = text.join("", &Clean::text(u, cap::PROBLEM)).join("\n\n", &Clean::default());
+        }
         let ask = o(if self.typed_bad {
             s::LOCATION_BAD
         } else if stores.is_empty() {
@@ -1100,6 +1130,9 @@ impl App {
             after = after.join("\n", &o(&s::keyboard_set(&self.keyboard.set.name(), "")).join(s::KEYBOARD_BEFORE_TYPING, &Clean::default()));
         }
         let mut buttons = vec![Button::ok()];
+        if unsure.is_some() {
+            buttons.push(Button::other(s::BTN_LOOK_AGAIN, None, B_TRY));
+        }
         if self.keyboard.can_change {
             buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
         }
@@ -1114,6 +1147,11 @@ impl App {
             d.buttons = buttons;
             return match ui.input(&d) {
                 Answer::Ok(t) => self.typed_address(&t),
+                Answer::Button(B_TRY) => {
+                    // What a scan cut short left mounted goes first.
+                    self.release_stores();
+                    Go::Stay
+                }
                 Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
                 Answer::Back if by_itself => Go::Stay,
                 a => Go::of(a),
@@ -1932,9 +1970,12 @@ impl App {
         }
         items.extend(list.iter().zip(&times).enumerate().map(|(i, (x, t))| {
             let size = x.bytes.map(crate::demo::size).unwrap_or_default();
-            // An unchecked backup says so before all else (open question 22).
+            // An unchecked backup says so before all else (open question
+            // 22), then one that lacks something, the newest too.
             let tag = if x.unchecked() {
                 s::UNCHECKED.to_string()
+            } else if let Some(m) = x.mark() {
+                m.to_string()
             } else if i == 0 {
                 s::NEWEST.to_string()
             } else {
@@ -1966,6 +2007,10 @@ impl App {
             after.push('\n');
             after.push_str(s::UNCHECKED_AFTER);
         }
+        if list.iter().any(|x| !x.unchecked() && x.mark().is_some()) {
+            after.push('\n');
+            after.push_str(s::MARKED_AFTER);
+        }
         if self.unread > 0 {
             after.push('\n');
             after.push_str(&s::some_unread(self.unread));
@@ -1978,6 +2023,22 @@ impl App {
                 Some(x) if x.path.is_none() => Go::Stay,
                 Some(x) => {
                     if self.snap.as_ref() != Some(&x.id) {
+                        // What it lacks, said and agreed to before any
+                        // disk is chosen; once for the backup in use.
+                        let gaps = x.gaps();
+                        if !gaps.is_empty() {
+                            let text = s::gaps_text(&zone.show(x.time, x.offset), &gaps);
+                            let mut q = Question::new(Chrome::ours(s::SCR_SNAPSHOT, s::GAPS_TITLE), Clean::text(&text, cap::PROBLEM));
+                            q.yes = o(s::BTN_USE_BACKUP);
+                            q.no = o(s::BTN_CHOOSE_ANOTHER);
+                            q.no_first = true;
+                            q.esc_no = true;
+                            match ui.yes_no(&q) {
+                                Answer::Ok(true) => {}
+                                Answer::Ok(false) | Answer::Back => return Go::Stay,
+                                a => return Go::of(a),
+                            }
+                        }
                         self.forget_disks();
                     }
                     self.snap = Some(x.id.clone());

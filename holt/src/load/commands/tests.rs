@@ -17142,8 +17142,8 @@ fn a_dm_integrity_container_is_refused() {
             &format!(r#""dm_devices": [{{"name": "dm-1", "kind": "dm", "size_bytes": 1982857216, "logical_sector_size": 512, "slaves": ["vda2"], "holders": ["dm-0"], "content": null, "dm": {{"dm_name": "data_dif", "mapper_path": "/dev/mapper/data_dif", {dm}}}}}, "#),
         );
         let b = built_from(&j, &["--key-file", "data=/k/pw"]);
-        eprintln!("{dm}: {:#?}", b.problems);
-        assert!(b.problems.iter().any(|p| p.contains("dm-0") && p.contains("dm-1")), "{dm}: {:?}", b.problems);
+        let said = |p: &String| p.contains("dm-0 sits on dm-1 (data_dif), a dm-integrity device") && p.contains("anew without integrity");
+        assert!(b.problems.iter().any(said), "{dm}: {:?}", b.problems);
         assert!(!b.coded_notes().0.iter().any(|n| n.code.as_str() == "luks_integrity_dropped"), "{:?}", b.notes);
     }
 }

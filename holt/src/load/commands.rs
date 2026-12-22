@@ -3891,6 +3891,10 @@ impl Builder<'_> {
                 }
             };
             let missing: Vec<String> = ins.into_iter().filter(|x| !have.contains(x)).collect();
+            if let Some(p) = missing.iter().find_map(|m| self.on_integrity(&what, m)) {
+                self.problems.push(p);
+                continue;
+            }
             self.problems.push(format!(
                 "{what} sits on {}, which nothing in this layout makes (an unmapped disk?)",
                 missing.join(", ")
@@ -4416,6 +4420,16 @@ impl Builder<'_> {
         }
     }
 
+    /// The refusal of WHAT when ON, which it sits on, is a dm-integrity
+    /// device.
+    fn on_integrity(&self, what: &str, on: &str) -> Option<String> {
+        let d = super::layout::device_in(&self.layout.v, on).filter(|d| crate::lukscopy::dm_integrity(d))?;
+        let name = d.str_at(&["dm", "dm_name"]).map_or(String::new(), |n| format!(" ({n})"));
+        Some(format!(
+            "{what} sits on {on}{name}, a dm-integrity device (cryptsetup luksFormat --integrity makes one under a LUKS2 container, integritysetup one by itself), which bko-holt load doesn't make: on the source, copy the files elsewhere, make {what} anew without integrity and put them back, then dump and back up again"
+        ))
+    }
+
     fn luks(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
         let name = s(v, "name").unwrap_or_default();
         let Some(under) = self.layout.slaves(&name).first().cloned() else {
@@ -4432,6 +4446,10 @@ impl Builder<'_> {
         let open_as = node.trim_start_matches("/dev/mapper/").to_string();
         let c = self.layout.content(&under).cloned().unwrap_or(Value::Null);
         if c.get("type").and_then(Value::as_str) != Some("crypto_LUKS") {
+            if let Some(p) = self.on_integrity(&name, &under) {
+                self.problems.push(p);
+                return;
+            }
             self.problems.push(format!("{name}: {under} doesn't hold a LUKS header in the dump (plain dm-crypt isn't supported)"));
             return;
         }

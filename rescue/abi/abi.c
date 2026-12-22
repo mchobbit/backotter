@@ -118,6 +118,7 @@ int main(int argc, char **argv)
 	CONST(POLLIN);
 	CONST(SIGHUP);
 	CONST(SIGINT);
+	CONST(SIGQUIT);
 	CONST(SIGTERM);
 	CONST(SIGKILL);
 	SIZE("pid_t", pid_t);

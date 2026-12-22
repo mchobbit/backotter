@@ -1804,7 +1804,10 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - `l` shows the log's last 200 lines in a text view; Esc there comes back.
 - `end` with exit 0 goes to Done; `failed`, or `end` with any other exit,
   goes to Failure.  If bko-rescue restarts, it finds load still running
-  and carries on here.
+  and carries on here.  If it can't tell whether load runs, it keeps the
+  restore's files and says so, with Look again, Go on and Shell.  A run
+  it follows that wasn't the restore's last goes to "One part has ended"
+  below, never to Done.
 - A dry run keeps its title ("What restoring lovelace would do"); each
   stage shows `[~]` and "would run N commands" once through.  Since
   holt-json.md's open question 5 (built 2026-12-09) its restore stage's
@@ -1863,6 +1866,47 @@ reverse-video space: the bar is reverse-video spaces in every profile
   question on Failure says the same: "After a restart, the restore may
   have to start again from the beginning: what this session knows of them
   goes with the power."
+
+### One part has ended
+
+Go on, Try again and Start again run bko-holt stage by stage, and a
+bko-rescue started again follows one of these runs.  When that one ends
+well and it wasn't the last, there may be no boot loader yet: no Done, no
+Restart, no Power off.
+
+```text
+ BackOtter rescue                                                        Restore
+
+
+
+  ┌─────────────────── One part of the restore has ended ────────────────────┐
+  │                                                                          │
+  │ [x] Copy your files back: done in 21 min                                 │
+  │                                                                          │
+  │ It went well, but more of the restore of lovelace comes after it.        │
+  │                                                                          │
+  │ The bko-rescue that started it is gone.  Unless its last screen said     │
+  │ that the restore is done, the rest is still to do, and this computer may │
+  │ not start until then.  Go on goes to the first screen: choose the same   │
+  │ backup and disks again, and bko-rescue offers to go on with it.          │
+  │                                                                          │
+  │                          < Go on >    < Shell >                          │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+ Tab: buttons | Enter: press | s: shell
+```
+
+- While the bko-rescue that started it is still there: "The bko-rescue
+  that started it is still open, on another console: the rest is for that
+  one to do, and its screen says how the restore ends.  Look again follows
+  its next part here.  Go on goes to the first screen, once no part of it
+  runs."  The buttons are then < Look again >, < Go on > and < Shell >.
+- A run that bko-rescue began before it went is offered first ("A restore
+  is still running").
+- "may come after it" when `run.json` doesn't say how many runs are left
+  (one written by an older bko-rescue).
+- After < Go on >, with that bko-rescue gone, the Resume offer (7) finds
+  the restore on the disks.
 
 ## 10a. Done
 

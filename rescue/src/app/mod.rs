@@ -280,6 +280,9 @@ pub struct App {
     /// Install without an entry: boot and close) pass none of them, nor
     /// `--repo`.  A password typed again ends it.
     pub(crate) secrets_wiped: bool,
+    /// Another session's run.json, which this one's took the place of: put
+    /// back when this restore ended (`restore_ended`).
+    pub(crate) other_run: Option<Vec<u8>>,
     /// After the wipe, Try again's or Install without an entry's plan
     /// still needs keys (its boot stage runs its key steps again): those
     /// are asked for (`need_keys`, by name), then the run made again.
@@ -450,6 +453,7 @@ impl App {
             ssh_key: None,
             ssh_key_typed: String::new(),
             secrets_wiped: false,
+            other_run: None,
             key_retry: None,
             need_keys: Vec::new(),
             login_notice: None,
@@ -2564,12 +2568,12 @@ fn recovery_problem(doc: &Value) -> String {
 
 // ---- The runner ----
 
-/// The signals caught for the whole session, so a Ctrl-C, a hang-up or
-/// a SIGTERM still wipes the session's files before it ends the program.
-/// The full screen's `Term` catches SIGHUP and SIGTERM itself as well,
-/// and gives them back to their default when it drops: they are caught
-/// again at once.
-const SIGS: &[i32] = &[ffi::SIGINT, ffi::SIGHUP, ffi::SIGTERM];
+/// The signals caught for the whole session, so a Ctrl-C, a Ctrl-\, a
+/// hang-up or a SIGTERM still wipes the session's files before it ends the
+/// program.  The full screen's `Term` catches SIGHUP and SIGTERM itself as
+/// well, and leaves them caught when it drops (`tty::keep_signals_caught`):
+/// one that came while a job was being stopped is still pending then.
+const SIGS: &[i32] = &[ffi::SIGINT, ffi::SIGQUIT, ffi::SIGHUP, ffi::SIGTERM];
 
 /// Where the session's directory goes: `BKO_RESCUE_RUN_DIR` (for the
 /// tests, which don't run as root), else the platform's RAM directory.
@@ -2748,10 +2752,13 @@ pub fn run(p: &Profile, f: &Facts, opts: Opts) -> i32 {
         };
         match r {
             Exit::Shell => {
-                app.sys.shell();
-                // A Ctrl-C typed in the shell was the shell's.
+                // None on a terminal that hung up as the screen closed.
+                if !ffi::signal_pending() {
+                    app.sys.shell();
+                }
+                // A Ctrl-C or Ctrl-\ typed in the shell was the shell's.
                 match ffi::take_signal() {
-                    Some(sig) if sig != ffi::SIGINT => {
+                    Some(sig) if sig != ffi::SIGINT && sig != ffi::SIGQUIT => {
                         code = 128 + sig;
                         break;
                     }

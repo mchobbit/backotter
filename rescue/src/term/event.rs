@@ -9,7 +9,7 @@
 //! - SIGHUP and SIGTERM only set a flag (`ffi::catch_hup_term`); poll then
 //!   returns early, and the next call says `Signal`.  The caller returns,
 //!   and dropping `Term` puts the terminal back, then gives both signals
-//!   their default action again (`ffi::default_hup_term`).
+//!   their default action again (`tty::give_back_signals`).
 //!
 //! The source of bytes, time and size is a trait, so all of it is tested
 //! without a terminal.
@@ -215,7 +215,9 @@ impl<S: Source> Events<S> {
 /// then the signals' default action, so a SIGTERM or SIGHUP after the
 /// full-screen part ends the program again.  A signal the caller took
 /// (`Event::Signal`) is its own to exit with, as 128 + it; one that came
-/// and wasn't taken is raised again then.
+/// and wasn't taken is raised again then.  A caller that keeps the signals
+/// caught (`tty::keep_signals_caught`: the app, whose session's files are
+/// still there) finds it pending instead.
 pub struct Term {
     raw: RawMode,
     pub events: Events<TtySource>,
@@ -231,7 +233,7 @@ impl Term {
         let raw = match RawMode::enter(p.lines, p.caps) {
             Ok(r) => r,
             Err(e) => {
-                ffi::default_hup_term();
+                tty::give_back_signals();
                 return Err(e);
             }
         };
@@ -264,7 +266,7 @@ impl Drop for Term {
         // The fields drop after this, so put the terminal back here
         // first (the guard's own drop then does nothing).
         tty::restore();
-        ffi::default_hup_term();
+        tty::give_back_signals();
     }
 }
 

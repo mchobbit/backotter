@@ -167,8 +167,8 @@ impl Sys for Scanning {
     fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
         self.0.start_load(c, how, e, s)
     }
-    fn attach(&mut self, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
-        self.0.attach(e, s)
+    fn attach(&mut self, pid: u32, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
+        self.0.attach(pid, e, s)
     }
     fn alive(&self, p: u32) -> bool {
         self.0.alive(p)

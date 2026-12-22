@@ -406,7 +406,7 @@ table is *Check* until RT1's header test passes in that family's guest.**
 | `struct winsize` | four `unsigned short` | same | same | same |
 | `poll`, `nfds_t` | `unsigned long` | `unsigned int` | `unsigned long` | `unsigned long` |
 | `struct pollfd`, `POLLIN` | int, two shorts; 1 | same | same | same *Check* |
-| `signal`, `SIGHUP`, `SIGINT`, `SIGTERM` | 1, 2, 15 | 1, 2, 15 | 1, 2, 15 | 1, 2, 15 *Check* |
+| `signal`, `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM` | 1, 2, 3, 15 | 1, 2, 3, 15 | 1, 2, 3, 15 | 1, 2, 3, 15 *Check* |
 | `raise`, `SIG_DFL` | function, 0 | function, 0 | function, 0 | function, 0 *Check* |
 | `ttyname` | function | function | function | function |
 | later (RT12): `setsid`, `kill` | functions | functions | functions | functions |
@@ -633,7 +633,10 @@ screen: the type system says so.
     snapshot ("What the LUKS headers' fetch changed").
   - Removed when the program that reads it exits.  Load outlives the UI, so
     a restarted bko-rescue removes key files only once load's process is
-    gone, not at its own start.
+    gone, not at its own start; nor while the bko-rescue that wrote them
+    is there (`s-PID-N`, its session's directory), which may still have
+    stages to run.  When it can't tell whether load runs, it keeps them
+    and says so.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
     question 25; approved 2026-12-10 by the user, built 2026-12-10): every
     committing run hands bko-holt the session's `password`,
@@ -643,8 +646,8 @@ screen: the type system says so.
     anything runs from the restored system whatever bko-rescue is doing
     then (the log view, Cancel?, or gone after Shell, Plain or Quit: review
     of 2026-12-10).  On reading `keys_done` bko-rescue wipes whatever of
-    them is left (and an attached earlier session's:
-    `sys::wipe_secrets`) and forgets them; that look comes only when the
+    them is left (and an attached earlier session's, once its bko-rescue
+    is gone: `sys::wipe_secrets`) and forgets them; that look comes only when the
     progress screen ticks, so it is the second line, not the guarantee.  Try again and Install without an entry then pass none of
     them, nor `--repo` or `--snapshot`, and run only boot and close (and
     mount first, when status's Go on gives mount, boot, close: the tree
@@ -1258,7 +1261,8 @@ pty test and the header test.
 - **Signals after the full screen:** dropping `Term` gives SIGHUP and
   SIGTERM their default action again (`signal(sig, SIG_DFL)`), and
   raises one that came and wasn't taken, so they still end the program
-  after the full-screen part.
+  after the full-screen part.  The app keeps them caught
+  (`tty::keep_signals_caught`): its session's files are wiped first.
 - **Budgets, the sample screen (title, box with shadow, wrapped text, a
   framed list, a gauge, buttons, key line), all 12 profiles:** full
   frames 2.1-3.4 KB (UTF-8 colour 3,368 bytes, 3.5 s at 9600 baud); a
@@ -1707,15 +1711,19 @@ holt_schema.py over the scenarios.  No holt change.
   a message can start its focus on any button (a fix is never the
   default).  A button row too wide for the box narrows its gaps (a help
   screen's six buttons drew over the border).
-- **The runner** (`app::run`) catches SIGINT, SIGHUP and SIGTERM for the
-  whole session, so the session's files are wiped before a signal ends
-  it, in both modes: plain mode's password read (`tty::Quiet`) gave
+- **The runner** (`app::run`) catches SIGINT, SIGQUIT, SIGHUP and SIGTERM
+  for the whole session, so the session's files are wiped before a signal
+  ends it, in both modes: plain mode's password read (`tty::Quiet`) gave
   SIGHUP and SIGTERM back to their default when it ended, and a
   SIGTERM after the password left the password file (fixed:
-  `tty::keep_signals_caught`).  Full screen exits 128 + the signal; plain
-  mode raises it again once the files are gone.  The shell (`s`) gets
-  the terminal back; a SIGINT that came while it ran is dropped (a
-  Ctrl-C typed in it was the shell's).
+  `tty::keep_signals_caught`).  The full screen's `Term` did the same
+  when it dropped, so a hang-up during a job left the files (fixed the
+  same way, 2026-12-22).  Full screen exits 128 + the signal; plain
+  mode raises it again once the files are gone, as does a hang-up the
+  full screen saw only as its end of input.  The shell (`s`) gets
+  the terminal back, and isn't started when a signal is waiting; a SIGINT
+  or SIGQUIT that came while it ran is dropped (a Ctrl-C or Ctrl-\ typed
+  in it was the shell's).
 - **Every program** runs with a small environment (PATH, `LC_ALL=C`,
   `BKO_HOLT_NO_COMMIT=1` in a dry run, and only the pty tests' fakes'
   `FAKE_BKO_*`), stdin from /dev/null or a pipe, a process group of its
@@ -2079,10 +2087,19 @@ whole-disk md5 the same before and after, no partition record or lock.
     `ps -o lstart` and illumos `psinfo` aren't read here).  A dry run's
     child (no lock) by its own pid.
   - While a detached load runs the session's files are kept for it, and
-    `run.json` beside the sessions names them and its pid; a bko-rescue
-    started again follows it ("A restore is still running", Follow it),
-    with no Try again (its arguments were the other session's), and wipes
-    them once it ends, or at once when its pid is gone.
+    `run.json` beside the sessions names them and its pid, from its start
+    (our child's, or the unit's `ExecMainPID`; else once its `start` says it);
+    a bko-rescue started again follows it ("A restore is still running",
+    Follow it), with no Try again (its arguments were the other
+    session's), and wipes them once it ends, or at once when its pid is
+    gone; but never while the bko-rescue that started it is there.  With
+    no pid and no `end` it wipes nothing: "A restore may still be running"
+    (Look again, Go on, Shell).  `left` is how many runs of the restore
+    come after the one it names: a followed run ends as Done only when it
+    is 0 (rescue-screens.md, "One part has ended"), and its files are
+    left alone when `run.json` names another run by then.  Another session's
+    `run.json` is put back when the restore that replaced it ends: its
+    load may be the one running, and bko-holt refused ours (`lock_held`).
 - **Found, fixed:** Start again's Review planned `--only partition`,
   which under `--json` is that stage's run (events), not a plan document:
   against the real bko-holt Review would fail.  It plans `--through plan`

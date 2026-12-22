@@ -3163,23 +3163,50 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
 
 #[test]
 fn a_disk_multipathd_holds_is_refused_with_its_map() {
-    let map =
-        n("/dev/mapper/mpatha", "mpath", "").kid(n("/dev/mapper/mpatha-part1", "part", "ext4"));
-    let f = Fake::new().exact(
-        &lsblk_key(&[]),
-        Out::text(&tree(&[n("/dev/vdb", "disk", "mpath_member").kid(map)])),
+    let refused = |held: bool, words: &[&str]| {
+        let path = |d: &str| {
+            let p = n(d, "disk", "mpath_member");
+            let part = n("/dev/mapper/mpatha-part1", "part", "ext4");
+            if held {
+                p.kid(n("/dev/mapper/mpatha", "mpath", "").kid(part))
+            } else {
+                p
+            }
+        };
+        let t = tree(&[
+            path("/dev/vdb"),
+            path("/dev/vdc"),
+            n("/dev/vdd", "disk", "ext4"),
+        ]);
+        let f = Fake::new().exact(&lsblk_key(&[]), Out::text(&t));
+        let (c, v) = open(&f, &opts(&["vdb"], &[]));
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "in_use"), "{text}");
+        let back = [
+            "for each of /dev/vdb /dev/vdc: multipath -w DISK, blockdev --rereadpt DISK;",
+            "udevadm trigger --settle --subsystem-match=block",
+        ];
+        for w in words.iter().chain(&back) {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert!(!text.contains("source close"), "{text}");
+        text
+    };
+    refused(
+        true,
+        &[
+            "multipath map mpatha",
+            "stop multipathd",
+            "(multipath -f mpatha)",
+        ],
     );
-    let (c, v) = open(&f, &opts(&["vdb"], &[]));
-    let (code, text) = refusal(&v);
-    assert_eq!((c, code.as_str()), (1, "in_use"), "{text}");
-    for w in [
-        "multipath map mpatha",
-        "stop multipathd",
-        "multipath -f mpatha",
-    ] {
-        assert!(text.contains(w), "{w}: {text}");
-    }
-    assert!(!text.contains("source close"), "{text}");
+    // The map is gone, its marks aren't.
+    let text = refused(false, &["mpath_member"]);
+    assert!(!text.contains("multipath -f"), "{text}");
+    // LVM would pass over a disk in multipath's list.
+    let f = passed_over(&[], "", &[]);
+    open(&f, &opts(&["vda"], &[]));
+    assert!(f.called("multipath_component_detection=0"));
 }
 
 #[test]

@@ -275,9 +275,10 @@ on the hosts; full commands in each script's header):
   luks-<UUID>`; LUKS2 shows `ro 1`, attr `L--r`.
 - **LVM:** every command with `--devicesfile ""` and `--config 'devices
   { use_devicesfile=0 global_filter=[ "a|^PV$|"..., "r|.*|" ] scan_lvs=0
-  hints="none" } global { metadata_read_only=1 event_activation=0
-  thin_check_options=[ "-q" ] } backup { backup=0 archive=0 } activation
-  { monitoring=0 read_only_volume_list=[...] }'`, then `vgchange -ay
+  hints="none" multipath_component_detection=0 } global {
+  metadata_read_only=1 event_activation=0 thin_check_options=[ "-q" ] }
+  backup { backup=0 archive=0 } activation { monitoring=0
+  read_only_volume_list=[...] }'`, then `vgchange -ay
   --ignoremonitoring`; LVs `-Ri-a-----`.  Thin (THIN=dm): `lvchange -ay
   -y` of `_tmeta` and `_tdata` (read-only component activation), `dmsetup
   create VG-POOL-tpool` with table `thin-pool ... 0 1 read_only`, each

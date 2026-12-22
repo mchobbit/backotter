@@ -595,14 +595,33 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            // By multipathd, not a source left open.
-            if let Some(d) = tree.iter().find(|d| d.ty == "mpath") {
-                let map = d.name.strip_prefix("/dev/mapper/").unwrap_or(&d.name);
+            // By multipathd, not a source left open.  Its udev rules hide
+            // what a path holds, and drop its partitions, until told not to.
+            let map = tree.iter().find(|d| d.ty == "mpath");
+            if map.is_some() || tree.first().is_some_and(|d| d.fstype == "mpath_member") {
+                let paths: Vec<&str> = all
+                    .iter()
+                    .filter(|d| match map {
+                        Some(m) => d.children.contains(&m.name),
+                        None => d.ty == "disk" && d.fstype == "mpath_member",
+                    })
+                    .map(|d| d.name.as_str())
+                    .collect();
+                let held = match map.map(|m| m.name.strip_prefix("/dev/mapper/").unwrap_or(&m.name))
+                {
+                    Some(map) => format!(
+                        "{name} is held by the multipath map {map}, which multipathd made: a disk isn't opened through its map; stop multipathd (systemctl stop multipathd, and multipathd.socket where there is one), remove the map (multipath -f {map}), then"
+                    ),
+                    None => format!(
+                        "{name} is still marked as a multipath map's path (mpath_member), which hides what is on it;"
+                    ),
+                };
                 return refuse_dev(
                     "in_use",
                     &name,
                     format!(
-                        "{name} is held by the multipath map {map}, which multipathd made: a disk isn't opened through its map; stop multipathd (systemctl stop multipathd, and multipathd.socket where there is one), remove the map (multipath -f {map}), and try again"
+                        "{held} make its paths plain disks again (for each of {}: multipath -w DISK, blockdev --rereadpt DISK; then udevadm trigger --settle --subsystem-match=block), and try again",
+                        paths.join(" ")
                     ),
                 );
             }
@@ -1329,13 +1348,15 @@ impl<'a> Opener<'a> {
 
     // LVM ------------------------------------------------------------------
 
+    /// LVM's settings to see PVS only.  A disk in /etc/multipath/wwids is one
+    /// too: `start` refuses those a map holds.
     fn lvm_base(pvs: &[String]) -> String {
         let accept = pvs.iter().fold(String::new(), |mut s, p| {
             let _ = write!(s, "\"a|{}|\", ", parse::regex_exact(p));
             s
         });
         format!(
-            "devices {{ use_devicesfile=0 global_filter=[ {accept}\"r|.*|\" ] scan_lvs=0 hints=\"none\" }} global {{ metadata_read_only=1 use_lvmlockd=0 use_lvmpolld=0 event_activation=0 thin_check_options=[ \"-q\" ] }} backup {{ backup=0 archive=0 }}"
+            "devices {{ use_devicesfile=0 global_filter=[ {accept}\"r|.*|\" ] scan_lvs=0 hints=\"none\" multipath_component_detection=0 }} global {{ metadata_read_only=1 use_lvmlockd=0 use_lvmpolld=0 event_activation=0 thin_check_options=[ \"-q\" ] }} backup {{ backup=0 archive=0 }}"
         )
     }
 

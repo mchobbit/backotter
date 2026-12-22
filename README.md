@@ -26,11 +26,12 @@ bko-holt's logs.  Add a backup's or restore's error output with
 `--stderr FILE` (`restic-bko backup ... 2> errors.txt`).
 
 Issues are public, so the file is redacted by default: hostnames, UUIDs,
-serial numbers, labels, user names, key-file paths, MAC addresses and the
-machine-id become pseudonyms (`host-1`, `label2`), the same one everywhere,
-while sizes, offsets, feature flags and the device layout stay.  The command
-prints what it replaced and what it kept.  Read the file, then attach it to a
-[new issue](https://github.com/mchobbit/backotter/issues/new/choose).
+serial numbers, labels, user names, key-file paths, MAC, IP and e-mail
+addresses, file servers and the machine-id become pseudonyms (`host-1`,
+`label2`), the same one everywhere, while sizes, offsets, feature flags and
+the device layout stay.  The command prints what it replaced, what it kept,
+and what still looks like an e-mail or IP address.  Read the file, then
+attach it to a [new issue](https://github.com/mchobbit/backotter/issues/new/choose).
 
 ## License
 

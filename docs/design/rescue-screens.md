@@ -2328,7 +2328,7 @@ stick's config partition, flushes, then says where it is.
   │  │ disk serials and WWIDs, such as 2318E6F3A9C1                       │  │
   │  │ the UUIDs and GUIDs of disks, partitions and filesystems           │  │
   │  │ partition and filesystem labels, such as "photos"                  │  │
-  │  │ user names, and the MAC addresses of network ports                 │  │
+  │  │ user names, and MAC, IP and e-mail addresses                       │  │
   │  │ ZFS GUIDs, hostids, disk signatures and FAT serials                │  │
   │  │ the backup's address (sftp://nas.local/...) and key-file paths     │  │
   │  └────────────────────────────────────────────────────────────────────┘  │
@@ -2350,7 +2350,7 @@ stick's config partition, flushes, then says where it is.
   Enter alone.
 - The list is what `redact.rs` hides (its `Kind`s): hostnames,
   machine-ids, UUIDs and GUIDs, serials and WWIDs, labels, user names,
-  MAC addresses, other identifiers, key-file paths, and the repository
+  MAC, e-mail and IP addresses, other identifiers, key-file paths, and the repository
   and password-file paths.  The stand-ins are listed by kind, with the
   examples taken from this machine.
 - It runs `bko-holt report-bug --no-redact --output FILE`, with FILE the
@@ -2611,8 +2611,9 @@ the file to whoever set up your backups.
   o) OK   v) view it   a) advanced: a report that isn't redacted
 Choose [o, v, a]: a
 A report that isn't redacted keeps lovelace's hostname and machine-id,
-disk serials, UUIDs, labels, user names, MAC addresses, other IDs, the
-backup's address and key-file paths.  It holds no password or key.
+disk serials, UUIDs, labels, user names, MAC, IP and e-mail addresses,
+other IDs, the backup's address and key-file paths.  It holds no password
+or key.
 GitHub issues are public: don't attach it to an issue.  Share it
 privately, with whoever set up your backups or the developer.
 To make it, type YES, or press Enter alone to go back: yes

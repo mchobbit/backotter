@@ -313,7 +313,11 @@ fn mount_lines_are_scrubbed() {
                   {"spec": "/dev/vda2", "file": "/srv", "type": "ext4", "options": "pass=a\\b,noatime", "freq": 0, "passno": 2}],
         "crypttab": {"entries": [{"name": "c", "type": "target", "options": "luks,discard"}]}},
         "boot": {"lilo": {"options": ["password=my pass phrase"]}}}"#).unwrap();
-    for r in [redact(&d).1, Collector::new().seal()] {
+    // A redacted one names the servers by pseudonyms.
+    for (r, nas, mon) in [
+        (redact(&d).1, "//host1/s", "host2:/"),
+        (Collector::new().seal(), "//nas/s", "mon1:/"),
+    ] {
         let c = r.value(&d).compact();
         for want in [
             format!(r#""fstype":"cifs","options":"{o}","super_options":"{o}""#),
@@ -322,7 +326,8 @@ fn mount_lines_are_scrubbed() {
             format!(r#""options":"pass={p},noatime""#),
             r#""options":"luks,discard""#.to_string(),
             format!(r#""options":["password={p}"]"#),
-            r#""spec":"mon1:/","file":"/mnt/c""#.to_string(),
+            format!(r#""spec":"{mon}","file":"/mnt/c""#),
+            format!(r#""source":"{nas}""#),
         ] {
             assert!(c.contains(&want), "{want}\n{c}");
         }
@@ -586,4 +591,57 @@ fn json_documents_are_scrubbed() {
     // A document with nothing to hide is the same document.
     let d = dump();
     assert_eq!(scrub_value(&d), d);
+}
+
+/// A network root's password on a kernel command line and curlftpfs's in
+/// fstab, --no-redact or not.
+#[test]
+fn passwords_that_are_no_urls() {
+    for (s, want) in [
+        (
+            "ro rd.iscsi.username=u rd.iscsi.password=s3cret rd.iscsi.in.password=s3cret2 quiet",
+            "ro rd.iscsi.username=u rd.iscsi.password=<password> rd.iscsi.in.password=<password> quiet",
+        ),
+        (
+            "netroot=iscsi:u:s3:cret@203.0.113.5::3260::iqn.x quiet",
+            "netroot=iscsi:u:<password>@203.0.113.5::3260::iqn.x quiet",
+        ),
+        (
+            "netroot=\"iscsi:u:s3cret@203.0.113.5::3260::iqn.x\" quiet",
+            "netroot=\"iscsi:u:<password>@203.0.113.5::3260::iqn.x\" quiet",
+        ),
+        (
+            "root=cifs://nas/s cifsuser=u cifspass=s3cret xcifspass=1",
+            "root=cifs://nas/s cifsuser=u cifspass=<password> xcifspass=1",
+        ),
+        (
+            "curlftpfs#u:s3c@ret@ftp.example.org /mnt/f fuse rw,user 0 0",
+            "curlftpfs#u:<password>@ftp.example.org /mnt/f fuse <mount-options> 0 0",
+        ),
+        (
+            "curlftpfs#u:it's3cret@nas/pub /mnt/f",
+            "curlftpfs#u:<password>@nas/pub /mnt/f",
+        ),
+        (
+            "root='iscsi:u:s3://cret@203.0.113.5::3260::iqn.x' quiet",
+            "root='iscsi:u:<password>@203.0.113.5::3260::iqn.x' quiet",
+        ),
+        (
+            "curlftpfs#ftp.example.org:2121/pub/amy@home /mnt/f",
+            "curlftpfs#ftp.example.org:2121/pub/amy@home /mnt/f",
+        ),
+        (
+            "sshfs#u@nas:photos@2024 and curlftpfs#nas:/x",
+            "sshfs#u@nas:photos@2024 and curlftpfs#nas:/x",
+        ),
+        (
+            "root=iscsi:203.0.113.5::3260::iqn.x module.pass=1",
+            "root=iscsi:203.0.113.5::3260::iqn.x module.pass=1",
+        ),
+    ] {
+        let once = scrub_passwords(s);
+        assert_eq!(once, want);
+        assert_eq!(scrub_passwords(&once), want, "a second pass");
+        assert_eq!(Collector::new().seal().text(s), want);
+    }
 }

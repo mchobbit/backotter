@@ -484,10 +484,12 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   so is one whose online re-encryption was interrupted: opening it repairs
   it first, which writes.  Every LUKS volume there is looked at before a
   key is asked for.
-- LVM: a volume group with an exported or foreign one's name is opened and
-  closed with that one's PVs filtered out (LVM's own answer, `--select
-  vg_uuid=`, exits 0 when it matches nothing and passes over a thin pool's
-  hidden LVs).  Two that could both be opened are refused.
+- LVM: a PV by two paths is used by one where serial number and WWN say
+  they are one disk; LVM activates nothing on a PV it sees twice.  A
+  volume group with an exported or foreign one's name is opened and closed
+  with that one's PVs filtered out (LVM's own answer, `--select vg_uuid=`,
+  exits 0 when it matches nothing and passes over a thin pool's hidden
+  LVs).  Two that could both be opened are refused.
 - Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
   type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
   `--allow-uncovered`.

@@ -2942,6 +2942,91 @@ fn every_line_of_an_lv_spares_it_or_none_does() {
 }
 
 #[test]
+fn a_disk_seen_by_two_paths_is_used_by_one() {
+    let paths = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
+    let fake = |serials: [&str; 2], opens: bool| {
+        let t = |lv: bool| {
+            let pv = |d: &str, s: &str| n(d, "disk", "LVM2_member").uuid("PV2").set("serial", s);
+            let mut b = pv("/dev/vdb", serials[0]);
+            if lv {
+                b = b.kid(n("/dev/mapper/vg0-data", "lvm", "ext4").uuid("D1"));
+            }
+            tree(&[
+                n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+                b,
+                pv("/dev/vdc", serials[1]),
+            ])
+        };
+        let row = if opens {
+            r#""vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-","vg_systemid":"""#
+        } else {
+            r#""vg_name":"vg1","vg_uuid":"CC","vg_attr":"wz--n-","vg_systemid":"nas1""#
+        };
+        let vgs = if opens {
+            r#"{"report":[{"vg":[{"vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-"}]}]}"#.into()
+        } else {
+            no_rows("vg")
+        };
+        let f = pv_beside_root(&vgs, if opens { DATA_LV } else { r#"{"report":[{"lv":[]}]}"# })
+            .exact(&lsblk_key(&[]), Out::text(&t(false)))
+            .exact(&lsblk_key(&paths), Out::text(&t(false)))
+            .on(
+                &["vgchange", "-ay"],
+                vec![Effect::Answer(lsblk_key(&paths), Out::text(&t(true)))],
+            )
+            .words(
+                &["pvs", "--foreign", "--shared"],
+                Out::text(&format!(
+                    r#"{{"report":[{{"pv":[{{"pv_name":"/dev/vdb","pv_uuid":"PV2",{row},"vg_lock_type":"","lv_count":"1"}}]}}]}}"#
+                )),
+            )
+            .content(
+                "/dev/vda1",
+                &[
+                    (
+                        "etc/fstab",
+                        "UUID=R1 / ext4 defaults 0 1\n/dev/mapper/vg0-data /srv ext4 nofail 0 2\n",
+                    ),
+                    ("srv/.keep", ""),
+                ],
+            );
+        on_disk(f, "/dev/mapper/vg0-data", "/dev/vdb")
+    };
+    let o = opts(&["vda", "vdb", "vdc"], &[]);
+    let one = |f: &Fake| {
+        let (c, v) = open(f, &o);
+        ok_or_show(c, &v, f);
+        let ran = vgchanges(f);
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert!(ran[0].contains("^/dev/vdb$"));
+        !ran[0].contains("vdc")
+    };
+    let wwid = |f: Fake, b: &str, c: &str| {
+        f.file("/sys/block/vdb/device/wwid", b)
+            .file("/sys/block/vdc/device/wwid", c)
+    };
+    assert!(one(&fake(["S1", "S1"], true)));
+    assert!(one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.5\n")));
+    assert!(one(&wwid(fake(["", ""], true), "naa.5\n", "naa.5\n")));
+    // A copy, two LUNs of one array, and nothing to tell by.
+    assert!(!one(&fake(["S1", "S2"], true)));
+    assert!(!one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.6\n")));
+    assert!(!one(&fake(["", ""], true)));
+    assert!(!one(&wwid(
+        fake(["", ""], true),
+        "t10.ATA x\n",
+        "t10.ATA x\n"
+    )));
+    // Both are named where neither is opened.
+    for s in ["S1", "S2"] {
+        let (c, v) = open(&fake(["S1", s], false), &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
+        assert!(text.contains("/dev/vdb, /dev/vdc is a PV of"), "{text}");
+    }
+}
+
+#[test]
 fn a_pv_on_the_roots_disk_isnt_to_be_disconnected() {
     for row in [
         ("vg_systemid", "nas1"),

@@ -1334,12 +1334,20 @@ impl<'a> Opener<'a> {
                 .find(|d| d.name == *p)
                 .map(|d| d.uuid.clone())
                 .unwrap_or_default();
-            // Another path to a PV that has a row (a disk seen twice, by
-            // multipath or a copy): LVM uses one of them, and lists that.
-            if rows.iter().any(|r| {
-                real(&field(r, "pv_name")) == real(p)
-                    || (!uuid.is_empty() && field(r, "pv_uuid") == uuid)
-            }) {
+            if rows.iter().any(|r| real(&field(r, "pv_name")) == real(p)) {
+                continue;
+            }
+            // Another path to a PV that has a row, or a copy of it: LVM
+            // lists one of them.  (It activates nothing on it while it sees
+            // both; `one_path` leaves one where they are one disk.)
+            if let Some(r) = rows
+                .iter()
+                .find(|r| !uuid.is_empty() && field(r, "pv_uuid") == uuid)
+            {
+                let pv = field(r, "pv_name");
+                if let Some(f) = found.iter_mut().find(|f| f.pvs.contains(&pv)) {
+                    f.pvs.push(p.clone());
+                }
                 continue;
             }
             found.push(Passed {
@@ -1400,6 +1408,71 @@ impl<'a> Opener<'a> {
         }
         self.passed.extend(found);
         Ok(rows)
+    }
+
+    /// PVS with one path to each disk: LVM activates nothing on a PV it
+    /// sees twice.  A PV's other paths go only where they are shown to be
+    /// the same disk, not a copy (`same_disk`).
+    fn one_path(&mut self, pvs: &[String]) -> Vec<String> {
+        let dev = |n: &String| self.devs.iter().find(|d| d.name == *n);
+        let mut kept: Vec<String> = Vec::new();
+        let mut notes = Vec::new();
+        for p in pvs {
+            let first = kept.iter().find(|k| match (dev(k), dev(p)) {
+                (Some(a), Some(b)) => {
+                    !a.uuid.is_empty() && a.uuid == b.uuid && self.same_disk(a, b)
+                }
+                _ => false,
+            });
+            if let Some(k) = first {
+                notes.push(format!(
+                    "{p} is {k} by another path (the same disk): only {k} is used"
+                ));
+            } else {
+                kept.push(p.clone());
+            }
+        }
+        for n in notes {
+            self.note(n);
+        }
+        kept
+    }
+
+    /// Whether A and B (whole disks, or the same partition of them) are one
+    /// disk by two paths: by its serial number, and its WWN where it has one
+    /// (each LUN of an array has its own), or by a WWN alone.
+    fn same_disk(&self, a: &Dev, b: &Dev) -> bool {
+        let disk = |d: &Dev| match d.ty.as_str() {
+            "disk" => Some(d.clone()),
+            "part" => self
+                .devs
+                .iter()
+                .find(|p| p.ty == "disk" && p.children.contains(&d.name))
+                .cloned(),
+            _ => None,
+        };
+        if a.ty != b.ty || a.partuuid != b.partuuid || (a.ty == "part" && a.partuuid.is_empty()) {
+            return false;
+        }
+        let (Some(a), Some(b)) = (disk(a), disk(b)) else {
+            return false;
+        };
+        let sys = |d: &Dev, files: &[&str]| {
+            files
+                .iter()
+                .filter_map(|f| self.h.read(&format!("/sys/block/{}/{f}", d.kname)))
+                .map(|t| t.trim().to_string())
+                .find(|t| !t.is_empty())
+        };
+        let wwn = sys(&a, &["wwid", "device/wwid"]);
+        if wwn != sys(&b, &["wwid", "device/wwid"]) || sys(&a, &["size"]) != sys(&b, &["size"]) {
+            return false;
+        }
+        let (sa, sb) = (self.serials(&a), self.serials(&b));
+        if sa.is_empty() && sb.is_empty() {
+            return wwn.is_some_and(|w| ["naa.", "eui.", "uuid."].iter().any(|p| w.starts_with(p)));
+        }
+        sa.iter().any(|s| sb.contains(s))
     }
 
     /// The VGs opened.
@@ -1660,6 +1733,8 @@ impl<'a> Opener<'a> {
             return refuse_dev("name_unsafe", p, format!("{p} can't go in an LVM filter"));
         }
         self.done.extend(pvs.iter().cloned());
+        let all = pvs;
+        let pvs = self.one_path(&all);
         let base = Self::lvm_base(&pvs);
         let q = Self::lvm_cfg(&base, &[]);
         let vgs = self.lvm_rows(
@@ -1674,7 +1749,7 @@ impl<'a> Opener<'a> {
             "vg",
             &pvs,
         )?;
-        let rows = self.lvm_passed_over(&q, &pvs, &vgs)?;
+        let rows = self.lvm_passed_over(&q, &all, &vgs)?;
         let lvs = self.lvm_rows(
             &q,
             &[

@@ -2998,32 +2998,123 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
         ok_or_show(c, &v, f);
         let ran = vgchanges(f);
         assert_eq!(ran.len(), 1, "{ran:?}");
-        assert!(ran[0].contains("^/dev/vdb$"));
-        !ran[0].contains("vdc")
+        assert!(ran[0].contains("^/dev/vdb$") && !ran[0].contains("vdc"));
     };
     let wwid = |f: Fake, b: &str, c: &str| {
         f.file("/sys/block/vdb/device/wwid", b)
             .file("/sys/block/vdc/device/wwid", c)
     };
-    assert!(one(&fake(["S1", "S1"], true)));
-    assert!(one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.5\n")));
-    assert!(one(&wwid(fake(["", ""], true), "naa.5\n", "naa.5\n")));
-    // A copy, two LUNs of one array, and nothing to tell by.
-    assert!(!one(&fake(["S1", "S2"], true)));
-    assert!(!one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.6\n")));
-    assert!(!one(&fake(["", ""], true)));
-    assert!(!one(&wwid(
+    one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.5\n"));
+    one(&wwid(fake(["", ""], true), "naa.5\n", "naa.5\n"));
+    // A copy (behind a dock that gives each disk its own serial number,
+    // too), two LUNs of one array, and nothing to tell by.
+    for f in [
+        fake(["S1", "S2"], true),
+        fake(["S1", "S1"], true),
+        wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.6\n"),
+        wwid(fake(["S1", "S2"], true), "naa.5\n", "naa.5\n"),
         fake(["", ""], true),
-        "t10.ATA x\n",
-        "t10.ATA x\n"
-    )));
+        wwid(fake(["S1", "S1"], true), "t10.ATA x\n", "t10.ATA x\n"),
+    ] {
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "lvm_failed"), "{text}");
+        for w in [
+            "/dev/vdb and /dev/vdc hold the same PV of volume group vg0",
+            "disconnect the copy",
+            "one disk by two paths, which the stick can't tell",
+        ] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert_eq!(vgchanges(&f).len(), 0);
+        all_closed(&f, &paths);
+    }
     // Both are named where neither is opened.
-    for s in ["S1", "S2"] {
-        let (c, v) = open(&fake(["S1", s], false), &o);
+    for (c, how) in [
+        ("naa.5\n", "the same disk by"),
+        ("naa.6\n", "a copy of it, or the same disk by"),
+    ] {
+        let f = wwid(fake(["S1", "S1"], false), "naa.5\n", c);
+        let (c, v) = open(&f, &o);
         let (code, text) = refusal(&v);
         assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
-        assert!(text.contains("/dev/vdb, /dev/vdc is a PV of"), "{text}");
+        let says = format!("/dev/vdb (and /dev/vdc, {how} another path) is a PV of");
+        assert!(text.starts_with(&says), "{text}");
     }
+}
+
+#[test]
+fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
+    let paths = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
+    let o = opts(&["vda", "vdb", "vdc"], &[]);
+    let fake = |fstype: &str, c: &str| {
+        let t = tree(&[
+            n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+            n("/dev/vdb", "disk", fstype)
+                .uuid("D1")
+                .set("serial", "S1")
+                .set("fsver", "2"),
+            n("/dev/vdc", "disk", fstype)
+                .uuid("D1")
+                .set("serial", "S1")
+                .set("fsver", "2"),
+        ]);
+        let f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&paths), Out::text(&t))
+            .words(
+                &["luksDump", "--dump-json-metadata"],
+                Out::text(luks_json()),
+            )
+            .content(
+                "/dev/vda1",
+                &[
+                    (
+                        "etc/fstab",
+                        "UUID=R1 / ext4 defaults 0 1\nUUID=D1 /srv ext4 defaults 0 2\n",
+                    ),
+                    ("etc/os-release", "ID=debian\n"),
+                    ("srv/.keep", ""),
+                ],
+            )
+            .content("/dev/vdb", &[("x", "")])
+            .file("/sys/block/vdb/device/wwid", "naa.5\n")
+            .file("/sys/block/vdc/device/wwid", c);
+        let f = on_disk(f, "/dev/vdb", "/dev/vdb");
+        clean_ext(f, &["/dev/vda1", "/dev/vdb", "/dev/vdc"])
+    };
+    // lsblk -s of a whole disk is the disk alone.
+    let whole = |f: Fake| {
+        let mut k: Vec<&str> = "lsblk -J -s -p -o NAME,KNAME,TYPE".split(' ').collect();
+        k.push("/dev/vdb");
+        f.text(&k, &tree(&[n("/dev/vdb", "disk", "")]))
+    };
+    let f = whole(fake("ext4", "naa.5\n"));
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    let f = whole(fake("ext4", "naa.6\n"));
+    let (c, v) = open(&f, &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
+    assert!(
+        text.contains("/dev/vdc (ext4, with /dev/vdb's UUID: a copy"),
+        "{text}"
+    );
+    // LUKS: one of the paths wants the key, or neither does.
+    let f = fake("crypto_LUKS", "naa.5\n");
+    let (c, v) = open(&f, &o);
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "no_key"));
+    assert!(!f.called("luksDump --dump-json-metadata /dev/vdc"));
+    let f = fake("crypto_LUKS", "naa.6\n");
+    let (c, v) = open(&f, &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+    assert!(
+        text.contains("/dev/vdb and /dev/vdc hold the same LUKS volume (D1)"),
+        "{text}"
+    );
+    all_closed(&f, &paths);
 }
 
 #[test]

@@ -172,7 +172,6 @@ pub struct Keyslots {
     pub machine: Vec<(String, Vec<String>)>,
 }
 
-/// LUKS2's `cryptsetup luksDump --dump-json-metadata`.
 /// Whether an online re-encryption of a LUKS2 volume (`luksDump
 /// --dump-json-metadata`) stopped in the middle of a segment, as cryptsetup
 /// tells it (`LUKS2_reencrypt_status`, `CRYPT_REENCRYPT_CRASH`): `open` then
@@ -215,6 +214,7 @@ pub fn luks2_integrity(text: &str) -> bool {
     })
 }
 
+/// The keyslots of LUKS2's `cryptsetup luksDump --dump-json-metadata`.
 pub fn luks2_keyslots(text: &str) -> Option<Keyslots> {
     let v = crate::json::parse(text).ok()?;
     let mut bound: BTreeMap<String, Vec<String>> = BTreeMap::new();

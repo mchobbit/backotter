@@ -3364,8 +3364,19 @@ pub fn build_with(
         .map(|t| mounts::parse_mdadm_conf(&t));
 
     // Where the list couldn't be read, what stands in for it, and why.
+    // These image systems have no package database `installed_packages`
+    // knows, and load remakes no initramfs there: a directory rpm left when
+    // it was used as a tool is none, and no word of it.
+    let image = snapcore.is_some()
+        || puppy.is_some()
+        || zimaos.is_some()
+        || easyos.is_some()
+        || sysupdate
+            .as_ref()
+            .is_some_and(|d| d.kdelinux.is_some() || d.gnomeos.is_some());
     let (packages, packages_error) = match crate::boot::installed_packages(sys) {
         Ok(p) => (p, None),
+        Err(_) if image => (Vec::new(), None),
         Err(u) => (u.found, Some(u.why)),
     };
     let partuuid_to_dev = |u: &str| ctx.resolve(sys, &format!("PARTUUID={u}"));

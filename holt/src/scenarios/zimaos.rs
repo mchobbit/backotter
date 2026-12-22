@@ -2251,3 +2251,9 @@ fn zimaos_fit_changes_p8_only() {
         Some("vda1".to_string())
     );
 }
+
+/// `ZimaOS` with a directory rpm left when it was used as a tool.
+#[test]
+fn zimaos_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&live_tree(false), |t| live_run(t).0);
+}

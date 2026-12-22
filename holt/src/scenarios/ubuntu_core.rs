@@ -1045,3 +1045,11 @@ fn snapcore_refusals() {
     let p = snapcore_plan(&v, &[]).problems;
     assert!(p.iter().any(|x| x.starts_with("Ubuntu Core: ubuntu-seed (vda2) would be 37740032 bytes (36 MiB, 8.5 KiB smaller) instead of the gadget's 37748736 bytes")), "{p:?}");
 }
+
+/// Ubuntu Core with a directory rpm left when it was used as a tool.
+#[test]
+fn ubuntu_core_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&snapcore_tree(false), |t| {
+        snapcore_run(&snapcore_sys(t, ""))
+    });
+}

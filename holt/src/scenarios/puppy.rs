@@ -750,3 +750,9 @@ fn b5_bios_booted_puppy_is_warned_of() {
     let b = plan_of(&v, &[]);
     assert!(!b.notes.iter().any(|n| n.contains("booted by BIOS")), "{:#?}", b.notes);
 }
+
+/// Puppy with a directory rpm left when it was used as a tool.
+#[test]
+fn puppy_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&live_tree(12, false), |t| live_run(t).0);
+}

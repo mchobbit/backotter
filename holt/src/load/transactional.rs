@@ -67,7 +67,7 @@ issub() { [ -n "$(subid "$1")" ]; }
 pub fn check_script(t: &str, top: &str, mode: &str, kept: &[String]) -> String {
     let kept: Vec<String> = kept.iter().map(|u| u.to_ascii_lowercase()).collect();
     format!(
-        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept=' {kept} '; errs=; nbad=0; n=0
+        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept={kept}; errs=; nbad=0; n=0
 err() {{ errs="${{errs}}transactional: $*
 "; nbad=$((nbad + 1)); }}
 {SUBVOL_FNS}uuids() {{ awk '
@@ -114,7 +114,8 @@ echo "transactional: {mode}: $n snapshot entries lead to restored kernels and su
 "#,
         t = shell_quote(t),
         top = shell_quote(top),
-        kept = kept.join(" "),
+        // The dump's, so quoted whole: a LUKS header's UUID is any text.
+        kept = shell_quote(&format!(" {} ", kept.join(" "))),
         mode = shell_quote(mode),
     )
 }
@@ -1177,6 +1178,39 @@ mod tests {
         assert!(!bt.contains("/btrfs/../"), "{bt}");
     }
 
+    /// The boot check gets the layout's UUIDs as one quoted word, whatever is
+    /// in them: here a LUKS container's that was closed when the dump was
+    /// made, which load doesn't make and so doesn't refuse.
+    #[test]
+    fn microos_kept_uuids_are_one_quoted_word() {
+        let kept = |uuid: Option<&str>| {
+            let mut v = microos();
+            if let Some(u) = uuid {
+                let c = j(r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "", "version": "2"}"#);
+                set_at(&mut v, &["storage", "disks", "0", "partitions", "0", "content"], c);
+                let at = ["storage", "disks", "0", "partitions", "0", "content", "uuid"];
+                set_at(&mut v, &at, Value::Str(u.into()));
+            }
+            let b = plan(&v, &["--repo", "/srv/repo"]);
+            assert!(b.problems.is_empty(), "{uuid:?}: {:?}", b.problems);
+            let script = b
+                .stage(Stage::Boot)
+                .iter()
+                .find_map(|c| c.argv.get(2).filter(|a| a.contains("; kept=")).cloned())
+                .unwrap();
+            let (_, rest) = script.split_once("; kept=").unwrap();
+            let (word, _) = crate::load::shell_word(rest);
+            word.strip_suffix(';').unwrap().to_string()
+        };
+        let real = format!(" bc00-0001 {UUID} ");
+        assert_eq!(kept(None), real);
+        for odd in ["o'dd", "o\"dd", "!#", "o dd", "\u{e9}"] {
+            let mut want = ["bc00-0001", UUID, odd];
+            want.sort_unstable();
+            assert_eq!(kept(Some(odd)), format!(" {} ", want.join(" ")));
+        }
+    }
+
     /// The image's protective MBR has a disk signature (KIWI's), which
     /// sfdisk leaves zero: written after it, as the source's.  A zero one
     /// (sfdisk's, parted's) writes nothing.
@@ -1597,7 +1631,8 @@ mod tests {
     fn grub_check_runs() {
         let (t, tt, top) = grub_tree();
         let path = fake_btrfs(&t);
-        let kept = vec!["BC00-0001".to_string(), RU.to_uppercase()];
+        // (A UUID with a quote in it is a word of the list like any other.)
+        let kept = ["BC00-0001", "o'dd", &RU.to_uppercase()].map(str::to_string);
         let script = check_script(&tt, &top, "grub", &kept)
             .replace(&format!("{RUN_DIR}/"), &format!("{}/", t.p("/").display()));
         let (ok, out, err) = sh(&script, &path);

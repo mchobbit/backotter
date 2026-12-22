@@ -345,7 +345,9 @@ RUN_DIR.
    path outside `RUN_DIR` or the target (an LVM name must be one LVM
    makes, and an LV's node one `/dev/mapper` name LVM gives its own VG; a
    btrfs UUID is one word under `RUN_DIR/btrfs`; an md or LUKS name is one
-   word under `/dev/md` or `/dev/mapper`, never an option; a file a step
+   word under `/dev/md` or `/dev/mapper`, never an option; a UUID stands in
+   a step's script only quoted, and a LUKS or LVM one that load gives a
+   volume is one cryptsetup or LVM takes, or the plan refuses; a file a step
    writes is absolute, without `..`, and regular), and a file a step
    writes from outside the chroot refuses a symbolic link at the file or
    its directory (a link higher up is followed).  The log's copy into
@@ -1993,7 +1995,7 @@ lists every one.
 | `bystander_touched` | target.rs `bystander_problems`: a node the layout makes (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, `/dev/VG/LV`; OpenBSD's `DUID.a`, by the disklabel UID of a bystander or of a softraid volume on one) is there already on a bystander, or a Proxmox ESP's volume ID is on one (proxmox-boot-tool finds ESPs by `/dev/disk/by-uuid`) | `target` (the bystander), `flag`, `dev` | disconnect that disk, or the shell |
 | `pool_left_out` | target.rs `left_out_pool_problems` | `disk`, `pool` | another disk |
 | `wedge_clash` | other/load.rs | `disk`, `target` | the shell |
-| `layout_inconsistent` | sizes.rs | `dev` | report |
+| `layout_inconsistent` | sizes.rs; commands.rs `luks`: a LUKS container assemble would make anew whose recorded UUID isn't one, so luksFormat would refuse it after the wipe | `dev` | report |
 | `fit_refused` | fit.rs `one` (about 50 refusal sites) | `disk`, `target`, `reason` (`other_family`, `no_table`, `no_partition`, `tied`, `logical`, `moves_bytes`, `fat_start`, `mbr_reach`, `table_too_small`, `inodes`, `xfs_ag`, `kept_luks_header`, `swap`, `member` (an md or ZFS member), `multi_device` (btrfs), `fs_unsupported`, `raw_partition` (a raw GPT partition, crate::rawpart: its size is exact), `no_usage`, `other`); an unknown or `other` reason shows the text | another disk |
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
 | `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |

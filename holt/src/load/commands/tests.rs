@@ -9746,21 +9746,21 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
 #[test]
 fn vg_text() {
     let vg = crate::json::parse(
-        r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
                 "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
-                "physical_volumes": [{"name": "pv0", "id": "PPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
-                "logical_volumes": [{"name": "root", "id": "LLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
                   "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
     )
     .unwrap();
     let t = vg_metadata(&vg).unwrap();
     assert!(
-        t.starts_with("vg0 {\n\tid = \"AAAA\"\n\tseqno = 3\n"),
+        t.starts_with("vg0 {\n\tid = \"AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA\"\n\tseqno = 3\n"),
         "{t}"
     );
     assert!(t.contains("\textent_size = 8192\n"), "{t}");
     assert!(
-        t.contains("\t\tpv0 {\n\t\t\tid = \"PPPP\"\n\t\t\tdevice = \"/dev/md0\"\n"),
+        t.contains("\t\tpv0 {\n\t\t\tid = \"PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP\"\n\t\t\tdevice = \"/dev/md0\"\n"),
         "{t}"
     );
     assert!(
@@ -9798,7 +9798,7 @@ fn vg_text() {
         }
     );
     let rt = vg_metadata(&ro_skip).unwrap();
-    assert!(rt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n"), "{rt}");
+    assert!(rt.contains("\t\troot {\n\t\t\tid = \"LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n"), "{rt}");
     assert!(!rt.contains("ACTIVATION_SKIP"), "{rt}");
     // ... and close sets both again, before the group's vgchange -an
     // (closers run last first).
@@ -9852,7 +9852,7 @@ fn vg_text() {
         tt.contains("\tflags = []\n\ttags = [\"site.lab\"]\n\textent_size = 8192\n"),
         "{tt}"
     );
-    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
+    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
     assert_eq!(
         tt.replace("\ttags = [\"site.lab\"]\n", "")
             .replace("\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n", ""),
@@ -9884,17 +9884,17 @@ fn vg_restored_at_the_source_seqno() {
     };
     let written = |vg: &Value| written_fitted(vg, &[]);
     let vg = crate::json::parse(
-        r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
                 "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
-                "physical_volumes": [{"name": "pv0", "id": "PPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
-                "logical_volumes": [{"name": "root", "id": "LLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
                   "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
     )
     .unwrap();
     // vgcfgrestore alone: 2 + 1.
     let t = written(&vg);
     assert!(
-        t.starts_with("vg0 {\n\tid = \"AAAA\"\n\tseqno = 2\n"),
+        t.starts_with("vg0 {\n\tid = \"AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA\"\n\tseqno = 2\n"),
         "{t}"
     );
     assert_eq!(t, vg_metadata_at(&vg, 2).unwrap());
@@ -10276,6 +10276,38 @@ fn thin_pool_left_to_lvcreate() {
     assert_eq!(lvm_size(19 << 30), "19456m");
     assert_eq!(lvm_size(64 << 10), "64k");
     assert_eq!(lvm_size(1536), "3s");
+}
+
+/// An ID LVM wouldn't read back is refused at plan time, by what it is of
+/// (pvcreate and vgcfgrestore run after the wipe): the group's, a PV's, an
+/// LV's.  LVM's own `!` and `#` pass.
+#[test]
+fn an_id_lvm_refuses_is_refused_at_plan_time() {
+    let vg = crate::json::parse(
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+                "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device": "vda2", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [],
+                  "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
+    )
+    .unwrap()
+    .compact();
+    let with = |id: &str, to: &str| {
+        let changed = vg.replacen(id, to, 1);
+        assert_ne!(changed, vg, "{id}");
+        vg_metadata(&crate::json::parse(&changed).unwrap())
+    };
+    for (id, what) in [
+        ("AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "its"),
+        ("PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "PV pv0's"),
+        ("LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "LV root's"),
+    ] {
+        assert!(with(id, "Ab0!9z-####-0000-0000-0000-0000-000000").is_ok(), "{what}");
+        for bad in ["", "not-an-id"] {
+            let e = with(id, bad).unwrap_err();
+            assert!(e.starts_with(&format!("{what} ID {bad:?} isn't one LVM takes")), "{e}");
+        }
+    }
 }
 
 /// Refused, each by name: external origins, a snapshot of an LV not
@@ -16999,6 +17031,51 @@ fn an_opal_kept_headers_refusal_says_what_to_do() {
             }
         }
     }
+}
+
+/// A LUKS header's UUID is raw text, which cryptsetup checks only when it
+/// writes one: where load makes the container, one it would refuse after
+/// the wipe is refused in the plan.  A container load doesn't make (closed
+/// when the dump was made) or whose kept header is written back passes, and
+/// so does a UUID in capitals.
+#[test]
+fn a_luks_uuid_cryptsetup_refuses_is_refused_at_plan_time() {
+    let extra = ["--key-file", "data=/k/pw"];
+    let open = data_luks("", None, &["luks"]);
+    for bad in ["not-a-uuid", ""] {
+        let b = built_from(&open.replace(DATA_UUID, bad), &extra);
+        let p = b.coded_problems().0;
+        assert_eq!(p.len(), 1, "{bad:?}: {:?}", b.problems);
+        assert_eq!(p[0].code.as_str(), "layout_inconsistent", "{}", p[0].text);
+        let dev = p[0].fields.iter().find(|(k, _)| k == "dev").map(|(_, v)| v.clone());
+        assert_eq!(dev.as_ref().and_then(|v| v.as_str()), Some("vda2"));
+        for want in ["vda2: ", &format!("the UUID {bad:?}"), "after the disk is wiped", "--keep-luks-header vda2"] {
+            assert!(p[0].text.contains(want), "{want}: {}", p[0].text);
+        }
+        assert!(!every_command(&b).contains("--uuid="), "{bad:?}");
+    }
+    let capitals = built_from(&open.replace(DATA_UUID, &DATA_UUID.to_uppercase()), &extra);
+    assert!(capitals.problems.is_empty(), "{:?}", capitals.problems);
+
+    let closed = swapped(&sample::bios_mbr(), BIOS_SWAP_FSTAB, "");
+    let closed = swapped(&closed, BIOS_SWAP, &data_content("")).replace(DATA_UUID, "not-a-uuid");
+    let b = built_from(&closed, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(b.notes.iter().any(|n| n.contains("was closed")), "{:?}", b.notes);
+
+    let t = crate::testutil::TempDir::new("kept-odd-uuid");
+    let dir = t.path().to_str().unwrap().to_string();
+    let file = crate::luksheader::sample::backup("not-a-uuid", &kept_json(), true);
+    let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
+    let kept = data_luks_kept(read, t.path(), &file, false).replace(DATA_UUID, "not-a-uuid");
+    std::fs::rename(
+        t.path().join(format!("luks2-header-{DATA_UUID}.img")),
+        t.path().join("luks2-header-not-a-uuid.img"),
+    )
+    .unwrap();
+    let b = built_completed(&kept, &["--luks-header-dir", &dir, "--key-file", "data=/k/pw"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(every_command(&b).contains("luksHeaderRestore"));
 }
 
 /// `data_luks`'s container with one segment of type KIND and cipher CIPHER,

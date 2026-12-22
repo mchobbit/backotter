@@ -502,7 +502,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - A disk with a partition table and none of its partitions is refused
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one
-  whose table is empty or only a protective MBR.
+  whose table is empty or only a protective MBR.  A GPT made for a larger
+  disk (the kernel refuses it whole) is named as that: reading the table
+  again doesn't help.
 - An LV and a snapshot of it that LVM activates (no `k`) hold one
   filesystem twice: refused (`btrfs_copies`, `two_roots`), as nothing says
   which is wanted; removing it or `lvchange --setactivationskip y` is the

@@ -3565,6 +3565,31 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
         );
         assert!(!f.called("blockdev --setro"));
     }
+    // Reading the table again helps neither of these, or may not.
+    let small = |sectors: &str| {
+        fake("", gpt(&[2048, 4096], 512), false).file("/sys/block/vdb/size", sectors)
+    };
+    for (f, says, again) in [
+        (
+            small("8100\n"),
+            "/dev/vdb has a GPT partition table made for a larger disk (it goes to sector 8158, and the disk has 8100)",
+            false,
+        ),
+        (
+            fake("", mbr(0x42, 0, 63), false),
+            "/dev/vdb is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it",
+            true,
+        ),
+    ] {
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+        assert!(
+            text.starts_with(says) && text.contains("leave the disk out"),
+            "{text}"
+        );
+        assert_eq!(text.contains("--rereadpt"), again, "{text}");
+    }
     // A disk that holds something as a whole (FAT's, NTFS's and an
     // isohybrid's first sector may look like an MBR; a member of a mirror
     // or pool may keep an older table, or show the array's), and one the
@@ -3643,7 +3668,19 @@ fn a_copied_btrfs_zfs_or_md_member_is_refused() {
     let f = btrfs(WWN_B, [1, 2]);
     none(&f);
     assert!(f.called("btrfs device scan /dev/vda") && f.called("btrfs device scan /dev/vdb"));
-    none(&btrfs(WWN_B, [0, 0]));
+    // Which device each is can't be told.
+    for ids in [[0, 0], [1, 0], [0, 2]] {
+        let f = btrfs(WWN_B, ids);
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "btrfs_copies"), "{text}");
+        assert!(
+            text.starts_with("/dev/vda and /dev/vdb are both of btrfs U1, and which"),
+            "{text}"
+        );
+        assert!(!f.called("btrfs device scan"));
+        all_closed(&f, &paths);
+    }
     let f = btrfs(WWN_A, [1, 1]);
     none(&f);
     assert!(f.called("btrfs device scan /dev/vda") && !f.called("btrfs device scan /dev/vdb"));

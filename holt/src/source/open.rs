@@ -675,17 +675,8 @@ impl<'a> Opener<'a> {
                     format!("{name} isn't in lsblk's list"),
                 );
             };
-            if let Some((kind, n)) = self.unread_table(d) {
-                return refuse_dev(
-                    "partitions_unread",
-                    &name,
-                    format!(
-                        "{name} has {} partition table with {n} partition{} the kernel doesn't show, so nothing on {} would be opened or named: have the table read again (blockdev --rereadpt {name}; then {TRIGGER}), and try again; if it still shows none, leave the disk out",
-                        if kind == "GPT" { "a GPT" } else { "an MBR" },
-                        if n == 1 { "" } else { "s" },
-                        if n == 1 { "it" } else { "them" },
-                    ),
-                );
+            if let Some(why) = self.unread_table(d) {
+                return refuse_dev("partitions_unread", &name, why);
             }
             self.disk_info.push(
                 Obj::new()
@@ -838,14 +829,15 @@ impl<'a> Opener<'a> {
         sectors.trim().parse::<u64>().ok()?.checked_mul(512)
     }
 
-    /// How many partitions the table on the whole disk D has, by its kind
-    /// (GPT, MBR), when the kernel shows none of them: a path taken back
-    /// from multipathd whose table wasn't read again.  None for a disk that
-    /// holds something as a whole (a filesystem, whose first sector may
+    /// The refusal of the whole disk D when it has a partition table and the
+    /// kernel shows no partition of it: a path taken back from multipathd
+    /// whose table wasn't read again; a GPT made for a larger disk, which
+    /// the kernel refuses whole; a Windows dynamic disk.  None for a disk
+    /// that holds something as a whole (a filesystem, whose first sector may
     /// look like an MBR; a RAID or pool member, with an older table or one
-    /// that is the array's), a table with nothing in it, and one the kernel
-    /// wouldn't follow either.
-    fn unread_table(&self, d: &Dev) -> Option<(&'static str, usize)> {
+    /// that is the array's), a table with nothing in it, and an MBR the
+    /// kernel wouldn't follow either.
+    fn unread_table(&self, d: &Dev) -> Option<String> {
         use crate::parttable::Table;
         if !d.fstype.is_empty() || !d.children.is_empty() {
             return None;
@@ -858,18 +850,44 @@ impl<'a> Opener<'a> {
         let head = self.h.read_dev(&d.name, 1 << 20)?;
         let flags_ok = (0..4).all(|i| matches!(head.get(446 + 16 * i), Some(0 | 0x80)));
         let table = crate::parttable::read_table(&crate::bytes::MemSource(head), ss)?;
-        let kind = match &table {
-            Table::Gpt { pmbr, gpt } if gpt.primary_ok && !pmbr.parts.is_empty() => "GPT",
-            Table::Mbr(m) if flags_ok && m.parts.iter().all(|p| p.ptype != 0xee) => "MBR",
-            _ => return None,
-        };
         let size = self.disk_size(d).unwrap_or(u64::MAX);
         let n = table
             .extents()
             .iter()
             .filter(|e| e.1.checked_mul(ss).is_some_and(|at| at < size))
             .count();
-        (n > 0).then_some((kind, n))
+        if n == 0 {
+            return None;
+        }
+        let name = &d.name;
+        let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
+        let again = format!(
+            "have the table read again (blockdev --rereadpt {name}; then {TRIGGER}), and try again; if it still shows none, leave the disk out"
+        );
+        let kind = match &table {
+            Table::Gpt { pmbr, gpt } if gpt.primary_ok && !pmbr.parts.is_empty() => {
+                // The kernel's own test (block/partitions/efi.c,
+                // is_gpt_valid).
+                let sectors = size / ss;
+                if gpt.last_usable_lba >= sectors {
+                    return Some(format!(
+                        "{name} has a GPT partition table made for a larger disk (it goes to sector {}, and the disk has {sectors}), which the kernel doesn't take, so nothing on its {n} partition{s} would be opened or named: reading the table again doesn't help; leave the disk out, or connect it so that it has its full size",
+                        gpt.last_usable_lba
+                    ));
+                }
+                "a GPT"
+            }
+            Table::Mbr(m) if flags_ok && m.parts.iter().any(|p| p.ptype == 0x42) => {
+                return Some(format!(
+                    "{name} is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it, so nothing on it would be opened or named: if it has none, leave the disk out; if it has, {again}"
+                ));
+            }
+            Table::Mbr(m) if flags_ok && m.parts.iter().all(|p| p.ptype != 0xee) => "an MBR",
+            _ => return None,
+        };
+        Some(format!(
+            "{name} has {kind} partition table with {n} partition{s} the kernel doesn't show, so nothing on {them} would be opened or named: {again}"
+        ))
     }
 
     /// The disk D's WWN, where it is one no other disk has.
@@ -2766,10 +2784,19 @@ impl<'a> Opener<'a> {
                 );
             };
             let id = parse::btrfs_devid(&out.stdout);
-            if let Some((a, ..)) = supers
+            if let Some((a, _, i, _)) = supers
                 .iter()
-                .find(|(_, _, i, s)| s.fsid == sb.fsid && id.is_some() && *i == id)
+                .find(|(_, _, i, s)| s.fsid == sb.fsid && (*i == id || i.is_none() || id.is_none()))
             {
+                if i.is_none() || id.is_none() {
+                    return refuse_dev(
+                        "btrfs_copies",
+                        m,
+                        format!(
+                            "{a} and {m} are both of btrfs {uuid}, and which of its devices each is can't be read from their superblocks, so one may be a copy of the other: not opened; if one is, disconnect it and try again"
+                        ),
+                    );
+                }
                 let what = format!("device of btrfs {uuid}");
                 return Err(self.twice("btrfs_copies", a, m, &what));
             }

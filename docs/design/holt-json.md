@@ -1718,7 +1718,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   with a BACKOTTER partition), `in_use` (anything mounted or open on it, a
   multipath map too), `partitions_unread` (a partition table none of whose
   partitions the kernel shows: a multipath path taken back without
-  `blockdev --rereadpt`),
+  `blockdev --rereadpt`, a GPT made for a larger disk, a Windows dynamic
+  disk),
   `altroot_unsafe`, `already_open` (a state file is there: close first;
   the other open's things are left alone), `busy` (another `source open`
   or `close` is running: each holds `/run/bko-holt/source.json.lock`
@@ -1740,8 +1741,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `keystore_missing`, `zfs_failed`, `command_failed`, `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `btrfs_copies` (two devices with
-  one filesystem's UUID and the same device ID, not one disk by two
-  paths: a copy, or an LV and its snapshot), `no_root`, `two_roots`,
+  one filesystem's UUID and the same device ID, or one that can't be
+  read, not one disk by two paths: a copy, or an LV and its snapshot),
+  `no_root`, `two_roots`,
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
   EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,

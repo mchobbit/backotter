@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Promote the shared binary sets of ~/backotter-work, bko-bin, cmp-bin,
-# holt-bin and rescue-bin, from a build host to the other KVM test hosts, each file checked
+# holt-bin, rescue-bin and backup-bin, from a build host to the other KVM test hosts, each file checked
 # there by its sha256.  Run it here, on the Mac, by hand: it changes the sets
 # that every host's images (img-one.sh), comparisons (cmp-run.sh) and tests
 # take, so no test run starts it.
@@ -21,8 +21,8 @@
 # to be big).  The default is still the table's first build host (chopin):
 # a default that moved would promote another host's older set, so name the
 # host whose sets are the ones to spread.
-# --sets: comma-separated, of bko-bin cmp-bin holt-bin rescue-bin
-# (default all four).
+# --sets: comma-separated, of bko-bin cmp-bin holt-bin rescue-bin backup-bin
+# (default all five).
 #
 # rescue-bin is bko-rescue's set (stick/img-refresh-rescue.sh writes it,
 # PLATFORM/bko-rescue and PLATFORM/COMMIT for eight platforms, linux-arm64
@@ -39,6 +39,19 @@
 # SHA256SUMS is missing (a refresh cut short) or lacks a line for one of its
 # PLATFORM/bko-rescue is promoted nowhere: an unsealed set would pass the
 # sha256 checks and be refused by the next image round.
+#
+# backup-bin is bko-backup's bundle (stick/img-refresh-backup.sh writes it,
+# linux-amd64/ and linux-arm64/, each bko-backup, bko-holt and rustic-bko,
+# and one SHA256SUMS at its top; docs/design/bko-backup.md, BB13).  No image
+# build reads it, so it takes no images/.lock-PLATFORM, but the round's plan
+# checks it, so a round that holds a host refuses it there as it does the
+# images' sets.  A source with none promotes nothing (said; a failure only
+# when --sets names it).  One that isn't sealed (no SHA256SUMS, or not
+# exactly the three of each linux-ARCH/, or no COMMIT or HOLT_COMMIT), or
+# whose bko-holt or rustic-bko isn't the one in the source's own holt-bin or
+# bko-bin (the bundle is one round's), is promoted nowhere; an arm64 one the
+# source's holt-bin or bko-bin has no PLATFORM/ for is said, not refused.
+# Promote it with or after those two, never before them.
 #
 # For each set: on the source, every SHA256SUMS in the set must check
 # (sha256sum -c), and a manifest of every file's sha256 (and every symlink's
@@ -80,7 +93,7 @@ set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 W=${BKO_WORK_REMOTE:-backotter-work}
-ALL_SETS="bko-bin cmp-bin holt-bin rescue-bin"
+ALL_SETS="bko-bin cmp-bin holt-bin rescue-bin backup-bin"
 PLATFORMS="linux linux-arm64 freebsd netbsd openbsd dragonfly illumos haiku"
 die() { echo "promote-bins: $*" >&2; exit 2; }
 log() { echo "$(date '+%H:%M:%S') $*"; }
@@ -173,7 +186,7 @@ LINKS
     return $bad
 }
 round_free() {  # SET [FD]: 0 unless an image round holds this host and SET is one its images read
-    case $1 in bko-bin|holt-bin|rescue-bin) ;; *) return 0 ;; esac
+    case $1 in bko-bin|holt-bin|rescue-bin|backup-bin) ;; *) return 0 ;; esac
     [ -d images ] || return 0
     eval "exec ${2:-3}>>images/.round.lock" || return 0
     flock -n -s "${2:-3}" && return 0
@@ -192,12 +205,38 @@ sealed() {  # SET: 4 when it has no PLATFORM/bko-rescue; else 0 when its SHA256S
     done
     return $bad
 }
+bundled() {  # SET: 4 when it has no linux-ARCH/; else 0 when it is sealed and of the holt-bin and bko-bin here
+    local d a p n s w bad=0 any=0 names
+    for d in "$1"/linux-*/; do
+        [ -d "$d" ] || continue
+        any=1 d=${d%/} a=${d##*/} p=${d##*/}
+        [ "$p" != linux-amd64 ] || p=linux
+        [ -f "$1/SHA256SUMS" ] || { echo "$1 has $a and no SHA256SUMS (a refresh cut short: rerun stick/img-refresh-backup.sh)" >&2; return 1; }
+        names=$(awk -v d="$a/" 'index($2, d) == 1 { print substr($2, length(d) + 1) }' "$1/SHA256SUMS" | LC_ALL=C sort | tr '\n' ' ')
+        [ "$names" = "bko-backup bko-holt rustic-bko " ] ||
+            { echo "$1/SHA256SUMS names ${names:-nothing }for $a, not bko-backup, bko-holt and rustic-bko (rerun stick/img-refresh-backup.sh)" >&2; bad=1; continue; }
+        for n in COMMIT HOLT_COMMIT; do
+            grep -qxE '[0-9a-f]{40}' "$d/$n" 2>/dev/null || { echo "$d has no $n (rerun stick/img-refresh-backup.sh)" >&2; bad=1; }
+        done
+        for n in holt-bin/$p/bko-holt bko-bin/$p/rustic-bko; do
+            if [ ! -f "$n" ]; then
+                [ "$p" != linux ] || { echo "no $n to check $d by (its bundle is one round's)" >&2; bad=1; continue; }
+                echo "$d/${n##*/}: not compared, this host has no $n" >&2; continue
+            fi
+            s=$(sha256sum "$n" | cut -d' ' -f1)
+            w=$(awk -v f="$a/${n##*/}" '$2 == f { print $1 }' "$1/SHA256SUMS")
+            [ "$s" = "$w" ] || { echo "$d/${n##*/} isn't $n's (another round's: rerun stick/img-refresh-backup.sh)" >&2; bad=1; }
+        done
+    done
+    [ $any = 1 ] || return 4
+    return $bad
+}
 install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image builds' locks
     local set_=$1 stage=$2 n=4 p
     case $stage in .promote-*) ;; *) echo "bad stage $stage" >&2; return 2 ;; esac
     [ -d "$stage" ] || { echo "no ~/$W/$stage" >&2; return 3; }
     round_free "$set_" 3 || return 5   # (fd 3 held to the end: no round starts under the copy)
-    if [ -d images ]; then
+    if [ -d images ] && [ "$set_" != backup-bin ]; then   # (no image build reads backup-bin)
         for p in $PLATFORMS; do
             [ -d "$stage/$p" ] || [ -d "$set_/$p" ] || continue
             eval "exec $n>images/.lock-$p" && flock -n $n ||
@@ -213,6 +252,7 @@ case $op in
     sums) sums "$1" ;;
     selfcheck) selfcheck "$1" ;;
     sealed) sealed "$1" ;;
+    bundled) bundled "$1" ;;
     verify) verify "$1" ;;
     stage) case $1 in .promote-*) rm -rf "$1" && mkdir -p "$1" ;; *) exit 2 ;; esac ;;
     drop) case $1 in .promote-*) rm -rf "$1" ;; *) exit 2 ;; esac ;;
@@ -266,6 +306,24 @@ for set in $sets; do
                fi
                continue ;;
             *) log "$set: FAILED: $from:$W/$set isn't sealed (its SHA256SUMS is missing or lacks a bko-rescue; exit $rc): promoted nowhere"
+               failed+=" $set@$from"
+               continue ;;
+        esac
+    fi
+    if [[ $set == backup-bin ]]; then
+        remote "$src" bundled "$set"
+        rc=$?
+        case $rc in
+            0) ;;
+            4) why="none on $from (no linux-ARCH/ in $from:$W/$set): stick/img-refresh-backup.sh COMMIT writes it"
+               if [[ $named == yes ]]; then
+                   log "$set: FAILED: $why"
+                   failed+=" $set@$from"
+               else
+                   log "$set: NOT PROMOTED: $why (not a failure without --sets)"
+               fi
+               continue ;;
+            *) log "$set: FAILED: $from:$W/$set isn't one round's sealed bundle (above; exit $rc): promoted nowhere"
                failed+=" $set@$from"
                continue ;;
         esac

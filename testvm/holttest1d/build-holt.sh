@@ -98,6 +98,24 @@
 # and landed, but the header test failed.  HOLT_INFO's JSON adds "crate" and
 # "abi" (ok or FAIL).  --reserved's WEAR_TAG is rescue:RUN:build-PLATFORM.
 #
+# HOLT_CRATE=backup (docs/design/bko-backup.md, BB13) builds bko-backup, for
+# linux and linux-arm64 only (it backs up Linux systems; exit 2 for another
+# PLATFORM), as linux's bko-holt is built: static glibc, +crt-static, the
+# same Rust, natively.  HOLT_SRC is then a repo-shaped tree holding backup/,
+# holt/ (its library is linked in) and stick/config-partition/ (default
+# ~/backotter-work/backup-src; from a checkout, `git archive COMMIT backup
+# holt stick/config-partition | ssh HOST tar -C backotter-work/backup-src
+# -xf -` into an empty one).  The binary lands in HOLT_OUT/bko-backup
+# (default /bkoscratch/backup-build/bin/PLATFORM, linux's too), the logs in
+# HOLT_LOGS (default /bkoscratch/backup-build/build-PLATFORM), under the
+# same refusals as bko-rescue's, ~/backotter-work/backup-bin among them (the
+# set stick/img-refresh-backup.sh writes).  It is checked static before it
+# lands (readelf: no program interpreter, no shared library); one that isn't
+# doesn't land, exit 1.  Its version goes beside it, bko-backup.version, for
+# the refresh script, which can't run an arm64 one on an amd64 host.
+# HOLT_INFO's JSON adds "crate".  --reserved's
+# WEAR_TAG is backup:RUN:build-PLATFORM.
+#
 # Its stdin is never read: /dev/null from the start.  vm_ssh is an ssh
 # without -n, so a guest command would otherwise take whatever the caller's
 # stdin holds; under `ssh HOST bash -s <<EOS` that is the rest of the
@@ -114,7 +132,8 @@ CRATE=${HOLT_CRATE:-holt} BIN=bko-holt
 case $CRATE in
     holt) ;;
     rescue) BIN=bko-rescue ;;
-    *) echo "build-holt: HOLT_CRATE=$CRATE: holt or rescue" >&2; exit 2 ;;
+    backup) BIN=bko-backup PLATFORMS="linux or linux-arm64 (HOLT_CRATE=backup)" ;;
+    *) echo "build-holt: HOLT_CRATE=$CRATE: holt, rescue or backup" >&2; exit 2 ;;
 esac
 
 # A test's build (T2_HOST_ROOT set, and not HoltTest2's own /bkoscratch/test2)
@@ -158,19 +177,25 @@ refuse_shipped() {
         fi
     done
 }
-# HOLT_CRATE=rescue: bko-rescue never lands among bko-holt's sets or in
-# rescue-bin (its own pinned set, written only by a refresh script), test or not.
+# HOLT_CRATE=rescue or backup: bko-rescue and bko-backup never land among
+# bko-holt's sets or in rescue-bin or backup-bin (their own pinned sets, each
+# written only by a refresh script), test or not.
 refuse_pinned() {
-    [[ $CRATE == rescue ]] || return 0
-    local SHARED=("${SHARED[@]}" "$WORK/rescue-bin") v p d
+    [[ $CRATE != holt ]] || return 0
+    local SHARED=("${SHARED[@]}" "$WORK/rescue-bin" "$WORK/backup-bin") v p d
     for v in OUT LOGS HOLT_INFO; do
         [[ -n ${!v:-} ]] || continue
         p=${!v}; [[ $v == HOLT_INFO ]] && p=$(dirname -- "$p")
         if d=$(in_shared "$p"); then
-            echo "build-holt: HOLT_CRATE=rescue: $v=${!v} is in $d (the same device and inode): bko-rescue builds go to a scratch directory (default /bkoscratch/rescue-build)" >&2
+            echo "build-holt: HOLT_CRATE=$CRATE: $v=${!v} is in $d (the same device and inode): $BIN builds go to a scratch directory (default /bkoscratch/$CRATE-build)" >&2
             exit 2
         fi
     done
+}
+
+# HOLT_CRATE=backup is Linux's alone.
+check_crate_platform() {
+    [[ $CRATE != backup || $1 == linux || $1 == linux-arm64 ]] || { echo "build-holt: PLATFORM: $PLATFORMS" >&2; exit 2; }
 }
 
 # --reserved's scratch (the header): WHERE (ram or ssd) and DIR for RUN
@@ -202,10 +227,11 @@ if [[ ${1:-} == --reserved || ${1:-} == --where ]]; then
     [[ $RUN =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "build-holt: RUN '$RUN': a plain name" >&2; exit 2; }
     case $PLATFORM in linux|linux-arm64|freebsd|netbsd|openbsd|dragonfly|illumos|haiku) ;;
         *) echo "build-holt: PLATFORM: $PLATFORMS" >&2; exit 2 ;; esac
+    check_crate_platform "$PLATFORM"
     place_scratch "$RUN" "$PLATFORM"
     [[ $verb == --reserved ]] || { echo "$WHERE $DIR"; exit 0; }
     LOGS=${HOLT_LOGS:-/bkoscratch/holttest1d/build-holt-$PLATFORM}
-    [[ $CRATE != rescue ]] || { LOGS=${HOLT_LOGS:-/bkoscratch/rescue-build/build-$PLATFORM}; OUT=; refuse_pinned; }
+    [[ $CRATE == holt ]] || { LOGS=${HOLT_LOGS:-/bkoscratch/$CRATE-build/build-$PLATFORM}; OUT=; refuse_pinned; }
     mkdir -p "$LOGS"; rm -f "$LOGS/exit" "$LOGS/peak-kib"
     tmp=$DIR rc=0 port=() lk=""
     finish() { rm -rf --one-file-system "$tmp"; echo "$1" >"$LOGS/exit"; exit "$1"; }
@@ -243,7 +269,7 @@ if [[ ${1:-} == --reserved || ${1:-} == --where ]]; then
           ((k > m)) && { m=$k; echo "$m" >"$LOGS/peak-kib"; }
           sleep 5
       done ) </dev/null >/dev/null 2>&1 &
-    tag=ht1; [[ $CRATE == holt ]] || tag=rescue
+    tag=ht1; [[ $CRATE == holt ]] || tag=$CRATE
     WEAR_TAG=$tag:$RUN:build-$PLATFORM "$CMP_RUN" "${res[@]}" \
         env TMPDIR="$tmp" ${HOLT_CRATE:+HOLT_CRATE="$HOLT_CRATE"} "$HERE/build-holt.sh" "$PLATFORM" ${port[@]+"${port[@]}"} || rc=$?
     finish "$rc"
@@ -257,11 +283,12 @@ SRC=${HOLT_SRC:-$WORK/holt-src}
 OUT=${HOLT_OUT:-/bkoscratch/holttest1d/bin/$PLATFORM}
 [[ $PLATFORM != linux ]] || OUT=${HOLT_OUT:-/bkoscratch/holttest1d/bin}
 LOGS=${HOLT_LOGS:-/bkoscratch/holttest1d/build-holt-$PLATFORM}
-if [[ $CRATE == rescue ]]; then
-    SRC=${HOLT_SRC:-$WORK/rescue-src}
-    OUT=${HOLT_OUT:-/bkoscratch/rescue-build/bin/$PLATFORM}
-    LOGS=${HOLT_LOGS:-/bkoscratch/rescue-build/build-$PLATFORM}
+if [[ $CRATE != holt ]]; then
+    SRC=${HOLT_SRC:-$WORK/$CRATE-src}
+    OUT=${HOLT_OUT:-/bkoscratch/$CRATE-build/bin/$PLATFORM}
+    LOGS=${HOLT_LOGS:-/bkoscratch/$CRATE-build/build-$PLATFORM}
 fi
+check_crate_platform "$PLATFORM"
 refuse_shipped
 refuse_pinned
 GUEST_PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin:/opt/ooce/bin:/usr/gnu/bin
@@ -284,6 +311,11 @@ esac
 if [[ $CRATE == rescue ]]; then
     [[ -f $SRC/rescue/Cargo.toml && -f $SRC/holt/src/json.rs ]] ||
         { echo "build-holt: HOLT_CRATE=rescue: no $SRC/rescue/Cargo.toml or $SRC/holt/src/json.rs (HOLT_SRC: a repo-shaped tree)" >&2; exit 1; }
+elif [[ $CRATE == backup ]]; then
+    for f in backup/Cargo.toml holt/Cargo.toml stick/config-partition/settings.json; do
+        [[ -f $SRC/$f ]] || { echo "build-holt: HOLT_CRATE=backup: no $SRC/$f (HOLT_SRC: a repo-shaped tree)" >&2; exit 1; }
+    done
+    command -v readelf >/dev/null || { echo "build-holt: HOLT_CRATE=backup: no readelf (binutils), for the static check" >&2; exit 1; }
 else
 [[ -f $SRC/Cargo.toml ]] || { echo "build-holt: no $SRC/Cargo.toml" >&2; exit 1; }
 fi
@@ -291,17 +323,20 @@ refuse_shipped   # (again, just before the first write)
 refuse_pinned
 mkdir -p "$OUT" "$LOGS"
 
-# HOLT_INFO's JSON: PLATFORM SHA256 RUSTC [ABI] (ABI, ok or FAIL: HOLT_CRATE=rescue's).
+# HOLT_INFO's JSON: PLATFORM SHA256 RUSTC [ABI] (ABI, ok or FAIL: HOLT_CRATE=rescue's);
+# the crate is named when it isn't holt.
 info() {
     [[ -n ${HOLT_INFO:-} ]] || return 0
     python3 -c 'import json, socket, sys, time
-p, sha, rustc, src, out = sys.argv[1:6]
+p, sha, rustc, src, out, crate = sys.argv[1:7]
 d = {"platform": p, "sha256": sha, "rustc": rustc, "host": socket.gethostname().split(".")[0],
      "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "src": src, "out": out}
-if len(sys.argv) > 6:
-    d["crate"], d["abi"] = "rescue", sys.argv[6]
+if crate != "holt":
+    d["crate"] = crate
+if len(sys.argv) > 7:
+    d["abi"] = sys.argv[7]
 print(json.dumps(d))' \
-        "$1" "$2" "$3" "$SRC" "$OUT/$BIN" ${4:+"$4"} >"$HOLT_INFO.part" && mv -f "$HOLT_INFO.part" "$HOLT_INFO"
+        "$1" "$2" "$3" "$SRC" "$OUT/$BIN" "$CRATE" ${4:+"$4"} >"$HOLT_INFO.part" && mv -f "$HOLT_INFO.part" "$HOLT_INFO"
 }
 # The header test's verdict, after the binary has landed: its output is in
 # LOGS/abi.log and OUT/bko-rescue.abi.txt; exit 3 when it failed.
@@ -312,6 +347,15 @@ abi_verdict() {
         echo "build-holt: $OUT/$BIN built, but its header test failed (exit $1; $LOGS/abi.log)" >&2
         exit 3
     fi
+}
+
+# FILE is a static binary: no program interpreter, no shared library (as
+# gate/bincheck.sh static checks bko-rescue's).
+is_static() {
+    local l d
+    l=$(LC_ALL=C readelf -lW "$1" 2>&1) && d=$(LC_ALL=C readelf -dW "$1" 2>&1) || { echo "build-holt: readelf can't read $1" >&2; return 1; }
+    ! grep -q INTERP <<<"$l" || { echo "build-holt: $1 asks for a program interpreter: not static" >&2; return 1; }
+    ! grep -q '(NEEDED)' <<<"$d" || { echo "build-holt: $1 needs shared libraries: not static" >&2; return 1; }
 }
 
 if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
@@ -349,25 +393,34 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
             { echo "build-holt: Rust $tc has no $t target: rustup target add --toolchain $tc $t" >&2; exit 1; }
     fi
     # From a copy of the tree, as the guests build: cargo may rewrite Cargo.lock.
-    if [[ $CRATE == rescue ]]; then
-        tree=$TMPDIR/rescue-src
+    if [[ $CRATE != holt ]]; then
+        tree=$TMPDIR/$CRATE-src
         rm -rf "$tree"; mkdir -p "$tree"
-        tar -C "$SRC" --exclude=rescue/target -cf - rescue holt/src/json.rs | tar -C "$tree" -xf -
+        if [[ $CRATE == rescue ]]; then what=(rescue holt/src/json.rs)
+        else what=(backup holt/Cargo.toml holt/Cargo.lock holt/LICENSE holt/src holt/tests stick/config-partition); fi
+        tar -C "$SRC" --exclude="$CRATE/target" -cf - "${what[@]}" | tar -C "$tree" -xf -
         rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)
         echo "$rv"
         ((${#job[@]} == 0)) || job+=(env HOME="$HOME" PATH="$PATH"
             ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} ${CARGO_HOME:+CARGO_HOME="$CARGO_HOME"}
             ${RUSTUP_TOOLCHAIN:+RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN"} ${RUSTUP_AUTO_INSTALL:+RUSTUP_AUTO_INSTALL="$RUSTUP_AUTO_INSTALL"})
-        if ! (cd "$tree/rescue" && ${job[@]+"${job[@]}"} env RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR="$TMPDIR/rescue-target" \
+        if ! (cd "$tree/$CRATE" && ${job[@]+"${job[@]}"} env RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR="$TMPDIR/$CRATE-target" \
                 "$cargo" build --release --offline --target $t) >"$LOGS/build.log" 2>&1; then
             grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
             exit 1
         fi
-        b=$TMPDIR/rescue-target/$t/release/bko-rescue
+        b=$TMPDIR/$CRATE-target/$t/release/$BIN
         "$b" --version
+        [[ $CRATE != backup ]] || is_static "$b" || exit 1
         cp "$b" "$OUT/$BIN.part"
         chmod 755 "$OUT/$BIN.part"
         mv "$OUT/$BIN.part" "$OUT/$BIN"
+        if [[ $CRATE == backup ]]; then
+            "$b" --version | awk 'NR == 1 { print $NF }' >"$OUT/$BIN.version.part" && mv "$OUT/$BIN.version.part" "$OUT/$BIN.version"
+            info "$PLATFORM" "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$rv"
+            ls -l "$OUT/$BIN"
+            exit 0
+        fi
         arc=0; (cd "$tree/rescue" && sh abi/check.sh "$OUT/$BIN" ${HOLT_ABI_CC:+"$HOLT_ABI_CC"}) >"$LOGS/abi.log" 2>&1 || arc=$?
         av=ok; [[ $arc == 0 ]] || av=FAIL
         info "$PLATFORM" "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$rv" "$av"

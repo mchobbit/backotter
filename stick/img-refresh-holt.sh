@@ -11,7 +11,11 @@
 # one; the set's directory is flocked while it does, so two refreshes don't
 # cross.
 #
-# PLATFORMs default to all seven.  Every source is checked before anything is
+# PLATFORMs default to all seven.  linux-arm64 is refreshed only when named
+# (docs/design/arm64.md A2: no image takes it, HoltTest2 doesn't build it; put
+# build-holt.sh linux-arm64's binary in CODE/linux-arm64/ first), for
+# backup-bin's arm64 bundle (stick/img-refresh-backup.sh); its directory gets
+# a SHA256SUMS of its own too, as every set's linux-arm64/ has.  Every source is checked before anything is
 # written, against CODE/SHA256SUMS when that has its line.  Refused while a
 # build of the platform holds images/.lock-PLATFORM, which this script then
 # holds until it ends, and when T2_HOST_ROOT isn't the default and
@@ -28,10 +32,13 @@
 # the same COMMIT (stick/img-refresh-rescue.sh COMMIT [PLATFORM...], from
 # build-holt.sh's HOLT_CRATE=rescue builds), or the next image round refuses
 # the platforms whose holt-bin is newer than their rescue-bin (img_round.py's
-# rescue_check).
+# rescue_check).  And backup-bin, when the host has one: its bundles hold this
+# set's bko-holt (stick/img-refresh-backup.sh COMMIT; img_round.py's
+# backup_check refuses a round whose backup-bin has another).
 set -uo pipefail
 die() { echo "img-refresh-holt: $*" >&2; exit 2; }
 ALL="linux freebsd netbsd openbsd dragonfly illumos haiku"
+KNOWN="$ALL linux-arm64"   # (named only, never by default)
 [[ $# -ge 2 ]] || die "usage: img-refresh-holt.sh COMMIT CODE [PLATFORM...]"
 COMMIT=$1 CODE=$2; shift 2
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || die "COMMIT: 40 hex, not '$COMMIT'"
@@ -52,7 +59,7 @@ if [[ -d $I ]]; then   # (C10: a round's lock, shared and held to the end of thi
 fi
 rel() { if [[ $1 == linux ]]; then echo bko-holt; else echo "$1/bko-holt"; fi; }
 for p; do
-    [[ " $ALL " == *" $p "* ]] || die "PLATFORM: one of $ALL, not '$p'"
+    [[ " $KNOWN " == *" $p "* ]] || die "PLATFORM: one of $KNOWN, not '$p'"
     f=$SRC/$(rel "$p")
     [[ -f $f ]] || die "no $f"
     want=$(awk -v f="$(rel "$p")" '{ n = $2; sub(/^\*/, "", n) } n == f { print $1; exit }' "$SRC/SHA256SUMS" 2>/dev/null)
@@ -74,15 +81,17 @@ for p; do
     d=$W/holt-bin/$p
     if mkdir -p "$d" && cp "$SRC/$(rel "$p")" "$d/.bko-holt.tmp.$$" && chmod 755 "$d/.bko-holt.tmp.$$" &&
        echo "$COMMIT" >"$d/.COMMIT.tmp.$$" && rm -f "$d/COMMIT" &&
-       mv -f "$d/.bko-holt.tmp.$$" "$d/bko-holt" && mv -f "$d/.COMMIT.tmp.$$" "$d/COMMIT"; then
+       mv -f "$d/.bko-holt.tmp.$$" "$d/bko-holt" && mv -f "$d/.COMMIT.tmp.$$" "$d/COMMIT" &&
+       { [[ $p != linux-arm64 ]] || { (cd "$d" && sha256sum ./COMMIT ./bko-holt) >"$d/.SHA256SUMS.tmp.$$" &&
+         mv -f "$d/.SHA256SUMS.tmp.$$" "$d/SHA256SUMS"; }; }; then
         echo "$p: bko-holt of $(cut -c1-12 <<<"$CODE"), commit ${COMMIT:0:7}"
     else
-        rm -f "$d/.bko-holt.tmp.$$" "$d/.COMMIT.tmp.$$"
+        rm -f "$d/.bko-holt.tmp.$$" "$d/.COMMIT.tmp.$$" "$d/.SHA256SUMS.tmp.$$"
         echo "img-refresh-holt: $p: not refreshed" >&2; ex=1
     fi
 done
 t=$W/holt-bin/.SHA256SUMS.tmp.$$
-if (cd "$W/holt-bin" && for q in $(printf '%s\n' $ALL | LC_ALL=C sort); do
+if (cd "$W/holt-bin" && for q in $(printf '%s\n' $KNOWN | LC_ALL=C sort); do
         [[ ! -f $q/bko-holt ]] || sha256sum "$q/bko-holt" || exit 1
     done) >"$t" && (cd "$W/holt-bin" && sha256sum -c --quiet --strict "${t##*/}") && mv -f "$t" "$W/holt-bin/SHA256SUMS"; then
     echo "SHA256SUMS: $(wc -l <"$W/holt-bin/SHA256SUMS") platforms"

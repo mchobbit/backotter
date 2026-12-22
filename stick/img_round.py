@@ -28,9 +28,14 @@ platform's action, deals the build units and writes RUN/plan.json.
    images", RT9: rescue_check): for each platform the plan builds, the reference's holt-bin/P/COMMIT
    must be its rescue-bin/P/COMMIT or an ancestor of it (`git merge-base --is-ancestor` in this
    repository), and have each bko-holt commit of RESCUE_HOLT_FLOORS (the flags and api features
-   bko-rescue passes or asks for: --only-disk, --wipe-secret, --ssh-key, their features) that
+   bko-rescue passes or asks for: --only-disk, --wipe-secret, --ssh-key, --repo-file, their features) that
    rescue-bin's has, or the plan is refused; a bko-rescue without a bko-holt is refused, and so is
-   a bko-holt without a bko-rescue.
+   a bko-holt without a bko-rescue.  bko-backup's bundle, backup-bin (docs/design/bko-backup.md,
+   BB13), goes out with the round (stick/backup-tarball.sh), in no image: where the reference has one,
+   it must be sealed (a SHA256SUMS that names and matches each linux-ARCH/'s three programs), its
+   bko-holt and rustic-bko the reference's holt-bin's and bko-bin's, and its bko-holt's commit
+   bko-backup's or an ancestor of it with BACKUP_HOLT_FLOORS (backup_check), or the plan is refused;
+   a reference with none, and a builder whose backup-bin is another, are warnings.
 3. Plan.  Per platform, the newest current image that passed its proof (C4: a valid,
    committed ImgTest2 PASS of its test image's SHA-256 in the Mac's ledger whose +img panel
    passed or wasn't needed, with no FAIL of it since) is compared with the reference's
@@ -447,9 +452,10 @@ def is_ancestor(a, b, repo=REPO):
 # first (holt-json.md's open question 50): each an ancestor of the one before it.  A bko-rescue whose
 # commit has one needs a bko-holt whose commit has it too: an older one refuses the flag as an unknown
 # argument, and from dd49f613 bko-rescue itself refuses at Start (no only_disk, or no wipe_secret in a
-# run that may write) or at Repository (an sftp address without ssh_key), so the image restores nothing
-# or nothing from an sftp server.  That holt-bin is rescue-bin's ancestor says nothing of it.
+# run that may write) or at Repository (an sftp address without ssh_key; since BB12, bko-backup.md, a
+# REST server's login without repo_file), so the image restores nothing or nothing from such a server.  That holt-bin is rescue-bin's ancestor says nothing of it.
 RESCUE_HOLT_FLOORS = (
+    ("ea96aaaa", "--repo-file and the api feature repo_file, for a REST server that wants a login"),
     ("dd49f613", "the api features only_disk, wipe_secret and ssh_key, which bko-rescue asks for"),
     ("b45ce8d2", "--ssh-key, for an sftp repository"),
     ("e6ad44ee", "load's --wipe-secret"),
@@ -512,6 +518,61 @@ def rescue_check(commits, plats, ancestor=is_ancestor):
                 why = floor_check(hc, rc, ancestor)
                 if why:
                     bad[p] = why
+    return bad, warn
+
+
+# The same of bko-backup, which asks its bundle's bko-holt for each, whatever its own commit.
+BACKUP_HOLT_FLOORS = (
+    ("ea96aaaa", "--repo-file and the api feature repo_file, for a REST server that wants a login"),
+)
+BACKUP_AGAIN = "stick/img-refresh-backup.sh"
+
+
+def backup_check(facts, ref, ancestor=is_ancestor):
+    """docs/design/bko-backup.md, decision 4 and BB13: why the reference REF's backup-bin (FACTS,
+    img_round_facts.py's) isn't this round's bundle, and what to say of it: ([why], [warnings]).
+    None there is a warning (no image carries it); facts from a stick/ before BB13 say nothing."""
+    if "backup" not in facts:
+        return [], []
+    have, bad, warn = facts["backup"] or {}, [], []
+    if not have:
+        return [], [f"{ref} has no backup-bin: this round goes out without bko-backup's tarballs "
+                    f"({BACKUP_AGAIN} COMMIT writes it)"]
+    if not (facts.get("sets") or {}).get("backup-bin"):
+        return [f"no SHA256SUMS (a refresh cut short): rerun {BACKUP_AGAIN}"], []
+    for arch in sorted(have):
+        b, files = have[arch], have[arch].get("files") or {}
+        for n in ("bko-backup", "bko-holt", "rustic-bko"):
+            f = files.get(n) or {}
+            if not f.get("sha") or f["sha"] != f.get("line"):
+                bad.append(f"{arch}/{n} {'is not there' if not f.get('sha') else 'is not its SHA256SUMS line'}: "
+                           f"rerun {BACKUP_AGAIN}")
+            elif n != "bko-backup" and not f.get("set"):
+                where = "holt-bin" if n == "bko-holt" else "bko-bin"
+                warn.append(f"backup-bin's {arch}/{n} can't be compared: {ref}'s {where} names no {n} for it")
+            elif n != "bko-backup" and f["set"] != f["sha"]:
+                where = "holt-bin" if n == "bko-holt" else "bko-bin"
+                bad.append(f"{arch}/{n} {_short(f['sha'])} is not {where}'s {_short(f['set'])} (the bundle is one "
+                           f"round's): rerun {BACKUP_AGAIN}")
+        c, h = b.get("commit"), b.get("holt_commit")
+        if not c or not h:
+            bad.append(f"{arch} has no {'COMMIT' if not c else 'HOLT_COMMIT'}: rerun {BACKUP_AGAIN}")
+            continue
+        a = True if c == h else ancestor(h, c)
+        if a is False:
+            bad.append(f"{arch}: bko-holt's commit {h[:7]} is neither bko-backup's {c[:7]} nor an ancestor of it: "
+                       f"build bko-backup from a commit at or after {h[:7]} (build-holt.sh with HOLT_CRATE=backup), "
+                       f"then {BACKUP_AGAIN}")
+        elif a is not True:
+            bad.append(f"{arch}: can't tell whether {h[:7]} is an ancestor of {c[:7]}: {a} (fetch both into {REPO})")
+        else:
+            for fl, what in BACKUP_HOLT_FLOORS:
+                x = ancestor(fl, h)
+                if x is not True:
+                    bad.append(f"{arch}: bko-holt's commit {h[:7]} predates {fl} ({what}), which bko-backup needs: "
+                               "refresh holt-bin" if x is False else
+                               f"{arch}: can't tell whether {fl} is an ancestor of {h[:7]}: {x} (fetch both into {REPO})")
+                    break
     return bad, warn
 
 
@@ -643,6 +704,17 @@ def plan_round(gathered, builders, ref, rows, opts, today, table=None, ancestor=
         plan["refused"] = ("bko-rescue doesn't go with bko-holt (rescue-tui.md, RT9): "
                            + "; ".join(f"{p}: {w}" for p, w in bad.items()))
         return plan
+    bbad, bwarn = backup_check(rf, ref, ancestor)
+    if bbad:
+        plan["refused"] = f"{ref}'s backup-bin isn't this round's bundle (bko-backup.md, BB13): " + "; ".join(bbad)
+        return plan
+    plan["warnings"] += bwarn
+    if sets.get("backup-bin"):
+        other = [h for h in usable if h != ref and
+                 ((gathered[h]["facts"].get("sets") or {}).get("backup-bin")) != sets["backup-bin"]]
+        if other:
+            plan["warnings"].append(f"backup-bin on {', '.join(other)} is not {ref}'s, whose bundle goes out "
+                                    "(testvm/promote-bins.sh --sets backup-bin)")
     ihosts = [DEAL.ImgHost(h, plan["hosts"][h]["class"], lpc[h], fits[h]) for h in usable]
     ihosts, placed, left = DEAL.deal_images(ihosts, units)
     for p, h in placed.items():
@@ -664,8 +736,9 @@ def render(plan):
         return [f"img-round plan: refused: {plan['refused']}"]
     s = plan.get("sets") or {}
     rescue = f", rescue-bin {_short(s.get('rescue-bin'))}" if s.get("rescue-bin") else ""
+    backup = f", backup-bin {_short(s.get('backup-bin'))}" if s.get("backup-bin") else ""
     out.append(f"img-round plan (inputs: {plan['ref']}'s; bko-bin {_short(s.get('bko-bin'))}, "
-               f"holt-bin {_short(s.get('holt-bin'))}{rescue}; {plan['today']})")
+               f"holt-bin {_short(s.get('holt-bin'))}{rescue}{backup}; {plan['today']})")
     for w in plan.get("warnings") or ():
         out.append(f"  warning: {w}")
     out.append(f"  {'PLATFORM':<10} {'ACTION':<8} {'HOST':<9} {'EST':>5}  {'EPOCH':<10} {'AGE':>3}  WHY")

@@ -26,6 +26,7 @@
 /bkoscratch/compare-disks	infra	-	keep	-
 /bkoscratch/compare-freebsd	infra	-	keep	-
 /bkoscratch/rescue-build	infra	-	keep	-
+/bkoscratch/backup-build	infra	-	keep	-	*	build-holt.sh HOLT_CRATE=backup's bko-backup builds (docs/design/bko-backup.md, BB13)
 /bkoscratch/wear	infra	-	keep	-
 /bkoscratch/tmp	infra	-	keep	-
 /bkoscratch/vms-bko-build	infra	-	keep	-
@@ -50,6 +51,8 @@
 {HOME}/backotter-work/bko-bin	infra	-	keep	-
 {HOME}/backotter-work/holt-bin	infra	-	keep	-
 {HOME}/backotter-work/cmp-bin	infra	-	keep	-
+{HOME}/backotter-work/backup-bin	infra	-	keep	-	*	bko-backup's bundle (stick/img-refresh-backup.sh)
+{HOME}/backotter-work/backup-release	infra	-	keep	-	*	bko-backup's release tarballs (stick/backup-tarball.sh)
 {HOME}/backotter-work/img-media	infra	-	keep	-
 {HOME}/backotter-work/tools	infra	-	keep	-
 {HOME}/backotter-work/t2	infra	-	keep	-

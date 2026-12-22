@@ -2040,13 +2040,31 @@ pub const STICK_FEATURE: &str = "snapshot_layout";
 /// it: such a stick is warned too.
 pub const SINCE_FEATURE: &str = "layouts_since";
 
+/// The api feature a stick's bko-holt must have for a repository on a
+/// rest-server that wants a login (bko-backup.md, BB12): `--repo-file`, the
+/// one way the login reaches the archiver.  bko-rescue's "Log in to" came
+/// with it, and stops such a restore at Repository without it
+/// (`holt_no_login`).
+pub const LOGIN_FEATURE: &str = "repo_file";
+
+/// Whether system.json's repository is on a rest-server that wants a login:
+/// its address has a user's name (`rest:https://USER@HOST/PATH`).
+fn wants_login(system: &Value) -> bool {
+    system
+        .str_at(&["backup", "repository", "url"])
+        .filter(|u| u.starts_with("rest:"))
+        .and_then(|u| u.split_once("://"))
+        .and_then(|(_, r)| r.split('/').next())
+        .is_some_and(|server| server.contains('@'))
+}
+
 /// A warning of the write-time check, stick-config.md's "Is this stick good
 /// enough?": the backup tool still writes system.json, and says TEXT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickWarning {
     /// `system_schema_unread`, `dump_schema_unread`,
-    /// `snapshot_layout_missing`, `layouts_since_missing` or
-    /// `stick_room_short`.
+    /// `snapshot_layout_missing`, `layouts_since_missing`,
+    /// `rest_login_unsupported` or `stick_room_short`.
     pub code: &'static str,
     pub text: String,
 }
@@ -2062,9 +2080,9 @@ pub struct StickWarning {
 /// every snapshot the backup tool makes holds `/.bko-holt/system.json`, and
 /// an older bko-holt restores it onto the disks.  And `SINCE_FEATURE`
 /// (open question 32): without it, a backup whose read-back failed is
-/// planned from the stick's copy.  Neither warning depends on SYSTEM.  The
-/// backup tool isn't built: this is the check it calls, here where the
-/// marker is read.
+/// planned from the stick's copy.  Neither warning depends on SYSTEM.  And
+/// `LOGIN_FEATURE`, when SYSTEM's repository is on a rest-server that wants
+/// a login: without it the stick can't log in.
 pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
     let list = |l: &[u64]| {
         if l.is_empty() {
@@ -2119,6 +2137,18 @@ pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
             "this stick's bko-holt doesn't list layouts_since among its features, so it"
         };
         w.push(StickWarning { code: "layouts_since_missing", text: format!("{why} may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick may restore it from the stick's copy, another backup's layout, and not say so; write a newer image to the stick") });
+    }
+    let login = m
+        .holt_features
+        .as_ref()
+        .map(|f| f.iter().any(|x| x == LOGIN_FEATURE));
+    if login != Some(true) && wants_login(system) {
+        let why = if login.is_none() {
+            "this stick's image is from before images named their bko-holt's features, so it"
+        } else {
+            "this stick's bko-holt doesn't list repo_file among its features, so it"
+        };
+        w.push(StickWarning { code: "rest_login_unsupported", text: format!("{why} can't log in to the server this machine's backups are on, and a restore from the stick stops there; write a newer image to the stick") });
     }
     w
 }
@@ -5034,6 +5064,56 @@ mod tests {
         assert_eq!(
             schema_warnings(&empty, &v2).iter().map(|w| w.code).collect::<Vec<_>>(),
             ["system_schema_unread", "snapshot_layout_missing", "layouts_since_missing"]
+        );
+    }
+
+    #[test]
+    fn write_time_login_check() {
+        // BB12: a rest-server that wants a login needs --repo-file.
+        let sys = |url: &str| {
+            Obj::new()
+                .set("schema", 1u64)
+                .set(
+                    "backup",
+                    Obj::new().set(
+                        "repository",
+                        Obj::new().set("kind", "rest").set("url", url),
+                    ),
+                )
+                .build()
+        };
+        let login = sys("rest:https://bko@nas:8000/m");
+        let codes = |m: &Marker, v: &Value| {
+            schema_warnings(m, v).iter().map(|w| w.code).collect::<Vec<_>>()
+        };
+        let new = parse_marker(&marker(3)).unwrap();
+        assert!(crate::load::jsonout::FEATURES.contains(&LOGIN_FEATURE));
+        assert_eq!(codes(&new, &login), Vec::<&str>::new());
+        // An image from before BB12: this alone, and only for a login.
+        let old = parse_marker(&marker(3).replace(", \"repo_file\"]", "]")).unwrap();
+        assert_eq!(codes(&old, &login), ["rest_login_unsupported"]);
+        assert_eq!(
+            schema_warnings(&old, &login)[0].text,
+            "this stick's bko-holt doesn't list repo_file among its features, so it can't log in to the server this machine's backups are on, and a restore from the stick stops there; write a newer image to the stick"
+        );
+        for none in [
+            "rest:https://nas:8000/m",
+            "rest:https://nas/m@x",
+            "sftp://bko@nas/m",
+            "/srv/bko@nas",
+        ] {
+            assert_eq!(codes(&old, &sys(none)), Vec::<&str>::new(), "{none}");
+        }
+        let line = marker(3)
+            .lines()
+            .find(|l| l.contains("holt_features"))
+            .unwrap()
+            .to_string()
+            + "\n";
+        let none = parse_marker(&marker(3).replace(&line, "")).unwrap();
+        assert_eq!(
+            codes(&none, &login),
+            ["snapshot_layout_missing", "layouts_since_missing", "rest_login_unsupported"]
         );
     }
 

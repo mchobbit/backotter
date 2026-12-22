@@ -1355,8 +1355,9 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
     // repository (crate::repofile).
     if let Some(f) = &opts.repo_file {
         let q = crate::load::shell_quote(f);
+        let var = crate::repofile::given_to(&opts.archiver);
         out += &format!(
-            "#\n# Repository: the rest-server address in {f}, which bko-holt gives the archiver in\n# its environment.  To run an archiver command below by hand, first:\n#   export RUSTIC_REPOSITORY=\"$(cat {q})\"\n"
+            "#\n# Repository: the rest-server address in {f}, which bko-holt gives the archiver in\n# its environment.  To run an archiver command below by hand, first:\n#   export {var}=\"$(cat {q})\"\n"
         );
     }
     if !p.problems.is_empty() {

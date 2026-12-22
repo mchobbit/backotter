@@ -3082,6 +3082,16 @@ mod tests {
                 .contains("export RUSTIC_REPOSITORY=\"$(cat /k/url)\""),
             "{all}"
         );
+        // By hand, restic reads its own variable.
+        let mut r = a.clone();
+        r.extend(["--archiver", "/opt/restic-bko"]);
+        let v = plan(&l, &r, &s).1;
+        let text = v.get_str("text").unwrap();
+        assert!(
+            text.contains("export RESTIC_REPOSITORY=\"$(cat /k/url)\"")
+                && !text.contains("RUSTIC_REPOSITORY"),
+            "{text}"
+        );
         t.file("/k/url", "sftp://nas/bko\n");
         mode("/k/url", 0o600);
         let v = plan(&l, &a, &s).1;

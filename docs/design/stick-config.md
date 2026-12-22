@@ -1205,6 +1205,12 @@ compares `system.json`'s `requirements` with the marker:
   document, with its words; a marker with no `holt_features` is warned
   too.  marker.py only says so on standard error, so an image built from
   an older holt-bin is still made;
+- when system.json's repository is on a rest-server that wants a login (a
+  user's name in its address), the marker's `holt_features` should list
+  `repo_file` (bko-backup.md, BB12, 2026-12-22): without it the stick
+  can't log in, and bko-rescue stops at Repository.  `schema_warnings`
+  gives `rest_login_unsupported`, for a marker with no `holt_features`
+  too;
 - for kernel modules, the backup tool can't check the stick's module list from
   the marker alone; schema 1 only warns when the machine runs a newer kernel
   series than the stick (say 7.2 against 7.0);

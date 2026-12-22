@@ -588,12 +588,16 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
   file of bko-holt's own user, mode 0600, holds one line, a rest-server's
   address with its login (`rest:http[s]://USER:PASSWORD@HOST[:PORT]/PATH`,
   the password percent-encoded).  The archiver gets it in its environment
-  only, and its stderr has the password taken out; documents, plans and
-  logs name FILE.  A FILE that isn't so is `key_file_unsafe`, its `name`
-  the flag's, its `check` `address` when it holds something else.
+  only, and its stderr, and its stdout as logged, have the password taken
+  out; documents, plans and logs name FILE.  An address whose password has
+  a raw '/', '?', '#', '\' or '@', or whose port isn't a number, is
+  refused, as the archiver would quote it whole.  A FILE that isn't so is
+  `key_file_unsafe`, its `name` the flag's, its `check` `address` when it holds something else.
   bko-rescue passes it for a REST address with a user's name in it, and
   refuses such a restore on Repository when bko-holt lacks `repo_file`
-  (`holt_no_login`).
+  (`holt_no_login`).  The write-time check (`schema_warnings`) gives
+  `rest_login_unsupported` for such a repository when the stick's marker
+  doesn't list it.
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn

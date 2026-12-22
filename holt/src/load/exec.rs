@@ -70,8 +70,8 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
     // --repo-file's address, read now (crate::repofile), for the archiver's
-    // environment alone; its password in none of what it writes on standard
-    // error, as the log and a failure quote it.
+    // environment alone; its password in none of what it writes, as the log
+    // and a failure quote it.
     let address = crate::repofile::for_env(&c.env)?;
     // A SIGTERM or SIGHUP to bko-holt from here on waits for the command
     // (crate::sys::catch_term_signals): passed on to it, then its masters
@@ -128,6 +128,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         stderr: err_r.join().unwrap_or_default(),
     };
     if let Some(a) = &address {
+        out.stdout = a.scrub(&out.stdout);
         out.stderr = a.scrub(&out.stderr);
     }
     let unfed = fed_error(feeder);
@@ -813,8 +814,12 @@ fn run_cmd_json_out(
             kept.extend_from_slice(l);
         }
     }
+    // As logged only: the figures are read from it as it came.
+    match &address {
+        Some(a) => log_line(log, &String::from_utf8_lossy(&a.scrub(&kept))),
+        None => log_line(log, &String::from_utf8_lossy(&kept)),
+    }
     let kept = String::from_utf8_lossy(&kept).into_owned();
-    log_line(log, &kept);
     log_line(log, &String::from_utf8_lossy(&stderr));
     let err = err_redacted(&stderr);
     let tail = stderr_tail(&err);
@@ -6661,7 +6666,7 @@ mod tests {
         let at = file(&d, "url", &format!("{ADDRESS}\n"), 0o600);
         let got = d.path().join("got");
         let script = format!(
-            "printf '%s|%s' \"$RUSTIC_REPOSITORY\" \"$*\" > '{}'\nfor p in {}; do echo \"[WARN] at $p\" >&2; echo \"error: login $p\" >&2; done\nexit 1",
+            "printf '%s|%s' \"$RUSTIC_REPOSITORY\" \"$*\" > '{}'\nfor p in {}; do echo \"opened as $p\"; echo \"[WARN] at $p\" >&2; echo \"error: login $p\" >&2; done\nexit 1",
             got.display(),
             PASSWORD.join(" "),
         );
@@ -6684,12 +6689,16 @@ mod tests {
         ran();
         clean(&e);
         let logged = std::fs::read_to_string(&log_path).unwrap();
-        clean(logged.split_once("exit 1' sh restore\n").expect(&logged).1);
+        let wrote = logged.split_once("exit 1' sh restore\n").expect(&logged).1;
+        clean(wrote);
+        assert!(wrote.contains("opened as REDACTED"), "{wrote}");
         let t = Tree::new("load-exec-repofile-ev");
         let (r, evs, log) = stream(&t, &c, &|_| false);
         ran();
         clean(&r.unwrap_err().text);
-        clean(log.split_once("exit 1' sh restore\n").expect(&log).1);
+        let wrote = log.split_once("exit 1' sh restore\n").expect(&log).1;
+        clean(wrote);
+        assert!(wrote.contains("opened as REDACTED"), "{wrote}");
         let warned = of_kind(&evs, "warning");
         assert_eq!(warned.len(), 3, "{evs:?}");
         for w in warned {

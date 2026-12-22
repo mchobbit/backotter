@@ -11,8 +11,11 @@
 //! FILE as it starts the process (`for_env`) and hands the address over in
 //! the process's own environment: `RUSTIC_REPOSITORY`, which rustic-bko
 //! reads, and `RESTIC_REPOSITORY`, restic-bko's.  What the archiver writes
-//! loses the login's password, in every form it could have
-//! (`Address::scrub`), before a log or a message has it.
+//! on standard error, and on standard output where that is logged, loses
+//! the login's password, in every form it could have (`Address::scrub`),
+//! before a log or a message has it.  Only an address whose password
+//! `url_password` finds is taken (`rest_address`): one with a raw '/' in it,
+//! say, would be quoted whole by the archiver as an address it can't read.
 //!
 //! The address is bko-holt's own input: nothing of it goes into the
 //! restored system.
@@ -26,6 +29,11 @@ pub const ENV: &str = "BKO_REPO_FILE";
 
 /// The variables the archivers read the repository from.
 const GIVEN: [&str; 2] = ["RUSTIC_REPOSITORY", "RESTIC_REPOSITORY"];
+
+/// The variable ARCHIVER, one of the two, reads it from.
+pub fn given_to(archiver: &str) -> &'static str {
+    GIVEN[usize::from(crate::load::rawvol::is_restic(archiver))]
+}
 
 /// What stands for the repository in `Options::repo` and `Fetch::repo` with
 /// `--repo-file`: that there is one, and where from.  Never given to an
@@ -59,8 +67,8 @@ impl Address {
         }
     }
 
-    /// TEXT, an archiver's standard error, with the login's password as `REDACTED`:
-    /// as the address holds it, decoded, and encoded again.
+    /// TEXT, what an archiver wrote, with the login's password as
+    /// `REDACTED`: as the address holds it, decoded, and encoded again.
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
         let mut forms = url_password(&self.0).map(forms).unwrap_or_default();
         let mut out = text.to_vec();
@@ -152,24 +160,106 @@ pub fn url_password(url: &str) -> Option<&str> {
     (!pw.is_empty()).then_some(pw)
 }
 
-/// Whether ADDRESS is a rest-server's, as FILE must hold it.  The reason
-/// never quotes it.
-fn address_ok(address: &str) -> Result<(), &'static str> {
+/// The parts of a rest-server's address that `rest_address` took.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RestAddress<'a> {
+    /// The login, `USER[:PASSWORD]`, as the address holds it.
+    pub login: Option<&'a str>,
+    /// What follows the server's name and port, without its first '/'.
+    pub path: &'a str,
+}
+
+/// The parts of ADDRESS, `rest:http[s]://[USER[:PASSWORD]@]HOST[:PORT][/PATH]`,
+/// a rest-server's whose login no reader takes for anything else: a URL
+/// parser ends the server's part at the first '/', '?', '#' or '\\' (the url
+/// crate's, rustic-bko's), so a password with one of them raw would be read
+/// as a server's name, missed by `url_password` and quoted whole in
+/// rustic-bko's error.  bko-backup's config and setup go by it too.
+///
+/// # Errors
+///
+/// What it holds that it may not (a noun phrase, which never quotes it).
+pub fn rest_address(address: &str) -> Result<RestAddress<'_>, &'static str> {
     let rest = address
         .strip_prefix("rest:http://")
         .or_else(|| address.strip_prefix("rest:https://"))
-        .ok_or("doesn't hold a rest-server's address (rest:http://... or rest:https://...); give any other repository with --repo")?;
+        .ok_or("no rest:http:// or rest:https:// address")?;
     if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(
-            "holds more than one line, or white space (percent-encode the login's password)",
-        );
+        return Err("more than one line, or white space (percent-encode it in a password)");
     }
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if address.contains(['?', '#', '\\']) {
+        return Err("a '?', '#' or '\\' (percent-encode it in a password)");
+    }
+    let (server, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if path.contains('@') {
+        return Err("an '@' after the server's name (percent-encode a '/' in a password)");
+    }
+    let (login, host) = match server.rsplit_once('@') {
+        Some((l, h)) => (Some(l), h),
+        None => (None, server),
+    };
+    if let Some(l) = login {
+        if l.is_empty() || l.starts_with(':') {
+            return Err("a login without a user's name");
+        }
+        if !login_chars_ok(l) {
+            return Err("a login with a character RFC 3986 doesn't allow raw (percent-encode it)");
+        }
+    }
     if host.is_empty() || host.starts_with(':') {
-        return Err("holds an address without a server's name");
+        return Err("an address without a server's name");
     }
-    Ok(())
+    let port = if let Some(v6) = host.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((_, "")) => None,
+            Some((_, p)) => Some(
+                p.strip_prefix(':')
+                    .ok_or("more than a port after an IPv6 address")?,
+            ),
+            None => return Err("an IPv6 address without its ']'"),
+        }
+    } else {
+        host.split_once(':').map(|(_, p)| p)
+    };
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("a port that isn't a number");
+    }
+    Ok(RestAddress { login, path })
+}
+
+/// Whether LOGIN (`USER[:PASSWORD]`) holds only what RFC 3986 allows in a
+/// URL's userinfo raw: unreserved characters, sub-delims, ':' and
+/// well-formed `%XX`.
+fn login_chars_ok(login: &str) -> bool {
+    let b = login.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                if !b
+                    .get(i + 1..i + 3)
+                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return false;
+                }
+                i += 3;
+            }
+            c if c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c) => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether ADDRESS is a rest-server's, as FILE must hold it.  The reason (a
+/// clause) never quotes it.
+fn address_ok(address: &str) -> Result<(), String> {
+    if !(address.starts_with("rest:http://") || address.starts_with("rest:https://")) {
+        return Err("doesn't hold a rest-server's address (rest:http://... or rest:https://...); give any other repository with --repo".into());
+    }
+    rest_address(address)
+        .map(drop)
+        .map_err(|e| format!("holds {e}"))
 }
 
 /// The address in the file at REAL, or why it can't be used (a clause that
@@ -338,6 +428,39 @@ pub(crate) mod tests {
         assert!(why(&format!("{ADDRESS}\n{ADDRESS}\n"), 0o600).contains("one line"));
         assert!(why("rest:http://u:s3@cr et@h/x", 0o600).contains("white space"));
         assert!(why("rest:http://u:s3%40cr%2fet@/x", 0o600).contains("server's name"));
+        // A password with a character that ends the server's part, raw, is
+        // missed by `url_password`, so it would be in what rustic-bko says
+        // of an address it can't read: never taken.
+        for (bad, say) in [
+            ("rest:http://u:s3/hush@nas/m", "after the server's name"),
+            ("rest:http://u:8000/hush@nas/m", "after the server's name"),
+            ("rest:http://u:s3?hush@nas/m", "'?'"),
+            ("rest:http://u:s3#hush@nas/m", "'?'"),
+            ("rest:http://u:s3\\hush@nas/m", "'?'"),
+            ("rest:http://u:s3/hush", "port"),
+            ("rest:http://u:hush@nas:80x/m", "port"),
+            ("rest:http://u:hush@nas:/m", "port"),
+            ("rest:http://u:hush@[::1/m", "IPv6"),
+            ("rest:http://u:hush@[::1]x/m", "IPv6"),
+            ("rest:http://u:hu@sh@nas/m", "RFC 3986"),
+            ("rest:http://u:hush%4@nas/m", "RFC 3986"),
+            ("rest:http://u:hush\"@nas/m", "RFC 3986"),
+            ("rest:http://:hush@nas/m", "user's name"),
+        ] {
+            let e = why(bad, 0o600);
+            assert!(e.contains(say), "{bad}: {e}");
+            for p in ["hush", "s3", "nas", "hu@"] {
+                assert!(!e.contains(p), "{bad}: {e}");
+            }
+        }
+        for good in [
+            "rest:http://u:p%2Fs%3fs!$&'()*+,;=~@nas:8000/m",
+            "rest:https://u:hush@[::1]:8000",
+            "rest:https://u@nas/",
+        ] {
+            assert_eq!(address_ok(good), Ok(()), "{good}");
+            assert_eq!(url_password(good).is_some(), good.contains("u:"), "{good}");
+        }
         assert!(why(&format!("{ADDRESS}{}", "x".repeat(5000)), 0o600).contains("no one address"));
         assert_eq!(read(&d.path().join("none")).unwrap_err(), "isn't there");
         let link = d.path().join("link");

@@ -309,6 +309,17 @@ Oracle: exit 101 is a finding; exit 3 or 4 carries a code (an uncoded
 keeps the five golden-plan invariants and the quoting invariant
 (golden_plans.rs:1-48, tests/common/invariants.rs, included by `#[path]`).
 
+Two more have a mutator (`fuzz_mutator!`; `devmut.rs`), which takes a
+share of the inputs and leaves the rest to libFuzzer's own. `parttable`'s
+edits one field at a time of the GPT headers (primary, backup, both alike;
+sector sizes 512 and 4096), entries, MBR and EBRs, and the disk's size: to
+values at and next to what the parser checks the field against, its old
+value, the disk's LBAs and its width's ends, then makes the header's and
+the entries' CRCs right (1 in 16 left wrong). `luks`'s edits a LUKS2
+header's JSON as `layout`'s does. `probe`, `fatfs` and `nvlist` have none:
+edge values in their aligned words reached no more than libFuzzer's own
+edits in the same time (2026-12-22).
+
 **Targets, rescue** (`testvm/og2/fuzz/rescue`; its ≈17 entries grouped
 into 5 targets that dispatch on the first byte, like `text`: `plan_stick`,
 `repo_restore`* (the overlay's), `time`, `keys_term`, `text_secrets`):

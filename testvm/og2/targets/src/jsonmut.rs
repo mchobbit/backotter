@@ -83,6 +83,10 @@ fn number(r: &mut Rng, old: Option<i128>) -> Value {
 }
 
 fn string(r: &mut Rng, old: &str) -> String {
+    // A number kept as text, as LUKS2's offsets and sizes are.
+    if let (Ok(n), 0) = (old.parse::<u64>(), r.below(2)) {
+        return number(r, Some(i128::from(n))).compact();
+    }
     match r.below(5) {
         0 => format!("{old}{}", r.pick(STRINGS)),
         1 => format!("{}{old}", r.pick(STRINGS)),
@@ -223,6 +227,15 @@ mod tests {
         assert!(changed > 300, "{changed} of 500 changed");
         assert!(mutate(b"not json", 100, 1).is_none());
         assert!(mutate(src, 10, 1).is_none());
+    }
+
+    #[test]
+    fn a_number_kept_as_text_takes_numbers() {
+        let mut r = Rng::new(3);
+        let have: std::collections::BTreeSet<String> = (0..2000).map(|_| string(&mut r, "4096")).collect();
+        for v in ["4095", "4097", "8192", "0", "-1", "18446744073709551615", "x'"] {
+            assert!(have.contains(v), "{v}");
+        }
     }
 
     #[test]

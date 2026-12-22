@@ -45,51 +45,73 @@ fn content(c: Option<Content>) -> Option<String> {
     })
 }
 
+/// Bytes of the gap after the MBR that the boot code's report gets to see.
+/// Dump looks through its first MiB for sectors that aren't zero, a byte at
+/// a time: instrumented, that was 7 to 14 ms a sector size, over 90 % of an
+/// input's time (a job ran 159 inputs a second).
+#[cfg(feature = "overlay")]
+const GAP_MAX: usize = 4 << 10;
+
+/// A source whose long reads come back cut to `GAP_MAX`, as a disk's that
+/// ends there do.
+#[cfg(feature = "overlay")]
+struct ShortReads<'a>(&'a dyn ByteSource);
+
+#[cfg(feature = "overlay")]
+impl ByteSource for ShortReads<'_> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        self.0.read_at(offset, len.min(GAP_MAX))
+    }
+}
+
 /// A disk's table as dump reports it (D9's `table`): the table, each
-/// partition, the boot code (through the overlay) with the gap after the
-/// MBR.
-pub fn table(s: &dyn ByteSource, ss: u64) -> Option<String> {
-    let t = bko_holt::parttable::read_table(s, ss)?;
-    let total = s.size() / ss;
-    let mut out = t.header_json(ss, total).compact();
+/// partition, the boot code (through the overlay) with the start of the
+/// gap after the MBR.  Not printed: that is `json`'s.
+fn report(t: &bko_holt::parttable::Table, s: &dyn ByteSource, ss: u64) {
+    std::hint::black_box(t.header_json(ss, s.size() / ss));
     let ext = t.extents();
     for (n, _, _) in &ext {
-        if let Some(o) = t.partition_json(*n, ss) {
-            out.push_str(&o.build().compact());
-        }
+        std::hint::black_box(t.partition_json(*n, ss).map(bko_holt::json::Obj::build));
     }
     #[cfg(feature = "overlay")]
     {
         let first = ext.iter().map(|e| e.1).filter(|&l| l > 0).min();
-        out.push_str(&bko_holt::fuzz_api::bootcode_json(s, ss, first));
+        std::hint::black_box(bko_holt::fuzz_api::bootcode_json(&ShortReads(s), ss, first));
     }
-    Some(out)
 }
 
 /// `parttable`: `parse_mbr` over the first sector, `read_table` at sector
-/// sizes 512 and 4096.  Oracle: no panic (and libFuzzer's limits).
+/// sizes 512 and 4096, `read_gpt` where `read_table` didn't get a GPT from
+/// it.  Oracle: no panic (and libFuzzer's limits).
 pub fn parttable(data: &[u8]) -> Verdict {
+    use bko_holt::parttable::{parse_mbr, read_gpt, read_table, Table};
     let d = device(data);
     let s = d.source();
-    let first = s.read_at(0, 512);
-    std::hint::black_box(format!("{:?}", bko_holt::parttable::parse_mbr(&first)));
+    std::hint::black_box(parse_mbr(&s.read_at(0, 512)));
     for ss in [512, 4096] {
-        std::hint::black_box(table(s.as_ref(), ss));
-        std::hint::black_box(format!("{:?}", bko_holt::parttable::read_gpt(s.as_ref(), ss)));
+        let t = read_table(s.as_ref(), ss);
+        if !matches!(t, Some(Table::Gpt { .. })) {
+            std::hint::black_box(read_gpt(s.as_ref(), ss));
+        }
+        if let Some(t) = &t {
+            report(t, s.as_ref(), ss);
+        }
     }
     Ok(())
 }
 
 /// Everything a device's probes say, as dump would record it: every
-/// probe's content (`probe_all`), the external XFS log, GELI's metadata,
-/// and through the overlay a partition's boot code and a LUKS header's
-/// size.
+/// probe's content (`probe_all`: an external XFS log's too), GELI's
+/// metadata, and through the overlay a partition's boot code and a LUKS
+/// header's size.
 pub fn describe(s: &dyn ByteSource) -> String {
     let mut out = String::new();
     for c in probe::probe_all(s) {
         let _ = write!(out, "{} ", content(Some(c)).unwrap_or_default());
     }
-    let _ = write!(out, "| xlog {:?}", content(probe::xfs::external_log(s)));
     let _ = write!(
         out,
         "| geli {:?}",

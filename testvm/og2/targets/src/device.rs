@@ -93,13 +93,35 @@ impl Device {
         out
     }
 
-    /// Writes B at OFFSET (as a new piece: it wins), cut at the end.
+    /// Writes B at OFFSET, cut at the end: into the piece that shows there
+    /// when it holds all of it, else as a new piece (it wins).  In place, a
+    /// device edited over and over keeps its pieces.
     pub fn write(&mut self, offset: u64, b: &[u8]) {
         if offset >= self.size {
             return;
         }
         let len = (b.len() as u64).min(self.size - offset) as usize;
+        let end = offset + len as u64;
+        let top = self.pieces.iter_mut().rev().find(|(o, d)| *o < end && offset < *o + d.len() as u64);
+        if let Some((o, d)) = top {
+            if *o <= offset && end <= *o + d.len() as u64 {
+                let at = (offset - *o) as usize;
+                d[at..at + len].copy_from_slice(&b[..len]);
+                return;
+            }
+        }
         self.pieces.push((offset, b[..len].to_vec()));
+    }
+
+    /// The device cut or grown to SIZE (at most `MAX_SIZE`), its pieces cut
+    /// with it.
+    pub fn resize(&mut self, size: u64) {
+        self.size = size.min(MAX_SIZE);
+        let size = self.size;
+        self.pieces.retain_mut(|(o, d)| {
+            d.truncate(usize::try_from(size.saturating_sub(*o)).unwrap_or(usize::MAX));
+            *o < size
+        });
     }
 
     /// The device as one buffer (only for a small one).
@@ -230,6 +252,24 @@ mod tests {
         let mut big = s.clone();
         big.size = u64::MAX;
         assert_eq!(Device::decode(&big.encode()).size, MAX_SIZE);
+    }
+
+    #[test]
+    fn a_write_shows_and_goes_in_place_where_it_can() {
+        let mut d = Device { size: 100, pieces: vec![(0, vec![1; 50]), (40, vec![2; 20])] };
+        d.write(10, b"ab"); // in the first piece, nothing over it
+        assert_eq!((d.pieces.len(), d.read(9, 4)), (2, vec![1, b'a', b'b', 1]));
+        d.write(41, b"cd"); // in the second, which wins there
+        assert_eq!((d.pieces.len(), d.read(40, 4)), (2, vec![2, b'c', b'd', 2]));
+        d.write(38, b"efgh"); // half under the second: a new piece
+        assert_eq!((d.pieces.len(), d.read(38, 5)), (3, b"efghd".to_vec()));
+        d.write(98, b"xyz"); // cut at the end
+        assert_eq!(d.read(97, 9), [0, b'x', b'y']);
+        d.write(100, b"x");
+        assert_eq!(d.pieces.len(), 4);
+        d.resize(45);
+        assert_eq!((d.pieces.len(), d.read(38, 9)), (3, b"efghd\x02\x02".to_vec()));
+        assert_eq!(Device::decode(&d.encode()), d);
     }
 
     #[test]

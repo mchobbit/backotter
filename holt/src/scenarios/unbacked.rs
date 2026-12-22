@@ -416,6 +416,111 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     assert!(only_copy(&vm, &t, &[]).is_empty());
 }
 
+/// The kernel's names have moved since the dump: the disk with the only
+/// copy is the target of the other source disk, and is wiped all the same.
+/// What can't be read there isn't asked about.  Of two clones, the one that
+/// is there is, unless it was mounted at the dump (so it is backed up); of a
+/// btrfs on two disks, the one of them that is there, and once.
+#[test]
+fn the_only_copy_on_another_source_disks_target_is_not_erased() {
+    let src = machine("unbacked-moved", "", "");
+    let img = mbr_disk(&data_ext4(1_765_000_000, 100));
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    // vdb, sda's target, was sdk; vdc, sdk's, was sda.
+    let sda = std::fs::read(src.p("/dev/sda")).unwrap();
+    let t = rescue_of(&src, "rescue-moved", &sda);
+    t.disk("vdb", "253:16", &img, 512)
+        .partition("vdb", "vdb1", "253:17", 1, START, SECTORS, &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("target")),
+        (Some("sdk1"), Some("vdb"))
+    );
+    for w in [
+        "sdk1: its ext4 \"data\" is on /dev/vdb1 right now, as the dump found it",
+        "before restoring onto /dev/vdb,",
+    ] {
+        assert!(p[0].text.contains(w), "{w:?}: {}", p[0].text);
+    }
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    crate::bytes::fail_read(&t.p("/dev/vdb1"), 0);
+    assert!(only_copy(&v, &t, &[]).is_empty(), "unread");
+    // sdk's own target can't be read: found on the other, it isn't asked
+    // about as unread too.
+    let t = rescue_of(&src, "rescue-moved-unread", &sda);
+    t.disk("vdb", "253:16", &img, 512)
+        .partition("vdb", "vdb1", "253:17", 1, START, SECTORS, &img);
+    let asked = |t: &Tree| {
+        let p = only_copy(&v, t, &[]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        let target = p[0].str_field("target").unwrap().to_string();
+        (target, p[0].str_field("unread").is_some())
+    };
+    crate::bytes::fail_read(&t.p("/dev/vdc1"), 0);
+    assert_eq!(asked(&t), ("vdb".to_string(), false));
+    crate::bytes::fail_read(&t.p("/dev/vdb1"), 0);
+    assert_eq!(asked(&t), ("vdc".to_string(), true));
+
+    // sdl a clone of sdk, and the only one of the two that is there.
+    src.disk("sdl", "8:176", &img, 512)
+        .partition("sdl", "sdl1", "8:177", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-clone", &vec![0u8; 72 * MIB]);
+    t.disk("vdd", "253:48", &img, 512)
+        .partition("vdd", "vdd1", "253:49", 1, START, SECTORS, &img);
+    let sdl = ["--map", "sdl=vdd", "--erase", "/dev/vdd"];
+    let p = only_copy(&v, &t, &sdl);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("dev"), Some("sdl1"));
+    let src = machine(
+        "unbacked-clone-mounted",
+        "",
+        "24 22 8:177 / /mnt/data rw,relatime shared:3 - ext4 /dev/sdl1 rw\n",
+    );
+    for (disk, major) in [("sdk", 160), ("sdl", 176)] {
+        let (part, dev) = (format!("{disk}1"), format!("8:{}", major + 1));
+        src.disk(disk, &format!("8:{major}"), &img, 512)
+            .partition(disk, &part, &dev, 1, START, SECTORS, &img);
+    }
+    let v = run(&src, true, FakeRunner::default());
+    assert!(only_copy(&v, &t, &sdl).is_empty());
+
+    // A btrfs on sdk1 and sdl1, sdk replaced.
+    let src = machine("unbacked-btrfs-two", "", "");
+    let of = |id: u8| {
+        let mut b = crate::probe::btrfs::sample::image("data", 0x1);
+        b[0x10088] = 2;
+        b[0x100c9] = id;
+        b[0x1010b] = 0xd0 + id;
+        mbr_disk(&b)
+    };
+    for (disk, major, id) in [("sdk", 160, 1), ("sdl", 176, 2)] {
+        let (part, dev, img) = (format!("{disk}1"), format!("8:{}", major + 1), of(id));
+        src.disk(disk, &format!("8:{major}"), &img, 512)
+            .partition(disk, &part, &dev, 1, START, SECTORS, &img);
+    }
+    let v = run(&src, true, FakeRunner::default());
+    let t = rescue_of(&src, "rescue-btrfs-two", &vec![0u8; 72 * MIB]);
+    t.disk("vdd", "253:48", &of(2), 512).partition(
+        "vdd",
+        "vdd1",
+        "253:49",
+        1,
+        START,
+        SECTORS,
+        &of(2),
+    );
+    let p = only_copy(&v, &t, &sdl);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        (p[0].str_field("dev"), p[0].str_field("target")),
+        (Some("sdl1"), Some("vdd"))
+    );
+}
+
 /// An only copy that uses less than at the dump (a file on it was deleted
 /// since) is asked about (`undated`), unless it holds no more than mkfs
 /// puts there: an ext or XFS by the inodes in use, however much space its

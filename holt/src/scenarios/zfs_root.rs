@@ -675,6 +675,20 @@ fn zfs_stale_rescue(src: &Tree, name: &str, vdb: &[u8]) -> Tree {
     t
 }
 
+/// `zfs_stale_rescue` with the kernel's names moved: VDB is on vdc, vda's
+/// target, and vdd is blank.
+fn zfs_stale_moved(src: &Tree, name: &str, vdb: &[u8]) -> Tree {
+    let t = zfs_stale_rescue(src, name, &vec![0u8; 16 * MIB]);
+    let mut img = vdb.to_vec();
+    img.resize(64 * MIB, 0);
+    for n in ["vdc1", "vdc2", "vdc3"] {
+        std::fs::remove_dir_all(t.p(&format!("/sys/block/vdc/{n}"))).unwrap();
+    }
+    t.disk("vdc", "253:32", &img, 512)
+        .partition("vdc", "vdc1", "253:33", 1, 2048, 16384, &img);
+    t
+}
+
 /// The plan of V on rescue system T (vda onto vdc, vdb onto vdd, both
 /// named with --erase), with EXTRA: its problems and notes.
 fn zfs_stale_plan(
@@ -771,6 +785,17 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
     // A run that wipes nothing.
     let (p, _) = zfs_stale_plan(&v, &t, &["--only", "mount"]);
     assert!(stale(&p).is_empty(), "{p:?}");
+    // On the other source disk's target.
+    let t = zfs_stale_moved(&src, "rescue-a14-moved", &vdb);
+    let (p, _) = zfs_stale_plan(&v, &t, &[]);
+    let s = stale(&p);
+    assert_eq!(s.len(), 1, "{p:?}");
+    assert_eq!(s[0].str_field("target"), Some("vdc"));
+    assert!(
+        s[0].text.contains("is on /dev/vdc1 right now"),
+        "{}",
+        s[0].text
+    );
 
     // Neighbours: a blank target for vdb (new disks): the WARNING note
     // alone, as before.
@@ -1119,6 +1144,17 @@ fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
     );
     let (p, _) = zfs_stale_plan(&vl, &t, &["--only", "mount"]);
     assert!(stale(&p).is_empty(), "{p:?}");
+    // On the other source disk's target.
+    let vdd = std::fs::read(t.p("/dev/vdd")).unwrap();
+    let moved = zfs_stale_moved(&src, "rescue-p5-luks-moved", &vdd);
+    let (p, _) = zfs_stale_plan(&vl, &moved, &[]);
+    let s = stale(&p);
+    assert_eq!(s.len(), 1, "{p:?}");
+    let f = |k: &str| s[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("target"), f("container_at")),
+        (Some("vdc".into()), Some("vdc1".into()))
+    );
     // Neighbours: another LUKS container there, a blank target.
     let other = luks::sample::luks2("5ca1ab1e-0000-4000-8000-0000000000bb", "old");
     let t2 = rescue("rescue-p5-luks-other", Some(&other));

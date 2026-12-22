@@ -1029,7 +1029,7 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
     the same group (bko-stick-backup's, which writes the same layout,
     BB4) is neither kept nor forgotten nor takes a slot; a dry run
     counts them.  Whether stick backups should fall under this policy
-    is the user's call.
+    is the user's call: open question 22.
   - The newest checked snapshot without `partial:N` is never forgotten
     (`complete`): partial ones take the slots, but the last full copy
     of what later runs couldn't read stays.
@@ -2589,7 +2589,7 @@ Estimates are a High-effort agent's working days, review included.
 v1 is BB0-BB14 (about 25.75 days; BB2b drops out if open question 4 goes
 the other way); BB15 follows on the user's go.
 
-## Open questions (all approved as recommended, 2026-12-14)
+## Open questions (1-21 approved as recommended, 2026-12-14; 22 open)
 
 1. **The name.**  Keep `bko-backup` beside the GRUB IDs of the same name?
    *Recommendation:* keep it (decision 1); the GRUB IDs are never typed.
@@ -2839,3 +2839,26 @@ the other way); BB15 follows on the user's go.
     other ways: a `[[bin]]` in the holt crate, every commit then making
     HoltTest2's 106 cells due; or a carry.py change leaving the backup
     paths out of CODE (a t2 keying change, the user's call).
+22. **Stick backups and the keep policy.**  *Open, not built.*  Asked on
+    2026-12-22 and answered "keep only the newest N" (N = 3 by default, a
+    config key), but the question described a stick backup as the small
+    backup of the stick's own system.json copy, tagged
+    `bko-stick-backup`.  Building it showed otherwise:
+    - a bko-stick-backup snapshot is a backup of the whole machine, made
+      offline from the rescue stick, checked and restorable as this
+      tool's are.  Forgetting all but 3 deletes whole-machine backups the
+      user made by hand;
+    - no tool writes a `bko-stick-backup` tag (the one in the QEMU proof
+      of open question 19's forget was planted by the harness), and
+      `bko-backup stick` saves no snapshot: it writes a file to the
+      stick.  A rule keyed on that tag would never match;
+    - by its tags alone such a snapshot can't be told from one a person
+      saved with rustic-bko: both only lack `bko-backup`.  What names it
+      is `written_by` in its own system.json ("bko-stick-backup
+      (IMAGE_ID)").
+
+    So they stay as they were, neither counted nor forgotten, until the
+    question is asked again.  The ways: leave them (they are made by hand,
+    so few; `forget` by hand); or keep the newest N of those whose
+    system.json names bko-stick-backup, at a due prune, the newest and any
+    `bko-read-owed` one never forgotten.

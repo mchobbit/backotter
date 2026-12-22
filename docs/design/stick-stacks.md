@@ -405,6 +405,10 @@ on the hosts; full commands in each script's header):
   unmounted ESP copies and ABRoot's `init` are mounted and backed up;
   ABRoot's future root and ZFS noauto boot environments (void-zbm-enc's
   `void-6.18`) are named in run.log like D8.
+- Since 2026-12-22 the backup also holds the layout's own `backup_sources`
+  against what is open (bko-store `gaps`): one that isn't, and that the opener
+  didn't name, is on the confirm screen and in the last line (stick-backup.md,
+  "Raw volumes").
 - D2 gap: a plain partition fstab needs, on the missing disk
   (debian13-stack drop 0: /boot/efi, not nofail).  stack.sh warns and
   skips it when an array is degraded; decide.

@@ -768,7 +768,24 @@ references are to files and functions.
   SNAPSHOT:/.bko-holt`, or `restic ls --json --recursive SNAPSHOT
   /.bko-holt`; a rustic before 0.12 refuses `--long` there and is asked
   without, for the names alone). An image missing, or of another size, is the problem
-  `raw_image_missing`, and so is a listing that fails. Not looked: `--only
+  `raw_image_missing`, and so is a listing that fails. `--accept-empty VG/LV`
+  answers a missing one (2026-12-22): the LV is made empty, as one nothing read
+  is, and it is refused for an image that is there; one stage alone that
+  neither wipes, makes nor fills the LV (`--only format`, `mount`, `boot`,
+  `close`) takes it without having looked. Snapshots of an LV that
+  comes back empty share nothing through it any more: the plan adds what all
+  but the largest of them had mapped to the pool's use (at most what all that
+  stay had mapped), and refuses a pool that can't hold it (`pool_unshared`).
+  What the empty LV alone had held stays counted: LVs whose common origin was
+  removed may share it, and no figure in the dump rules that out.
+  What snapshots shared only with each other, and zeros over what their origin
+  was given since, take room the source didn't use, and the dump can't tell how
+  much: where the most it can be is over the pool, a note
+  (`pool_snapshots_note`; the most by the figures of the LVs' origins, so too
+  little where LVs share through an origin that was removed). An origin that is
+  filled from files, not from an image, shares nothing with its snapshots after
+  the restore, and is counted so.
+  Not looked: `--only
   boot`, `close` and `status`, a layout with no image, and a plan without
   `--commit` that would have the archiver ask for the password (a note).
 - **`raw-write`** (`write_diff`) compares each chunk (the pool's chunk
@@ -783,6 +800,8 @@ references are to files and functions.
   writes; else length is all that is checked. The plan's hash is the same
   either way (`planned_argv`), so a resume's `--only boot`, which doesn't
   look, is still the plan reviewed.
+- A stick's backup streams the images into the repository itself
+  (stick-backup.md, "Raw volumes").
 - `qubes_note` sums the raw volumes up by qube in one note; the plan still
   has a line per LV.
 

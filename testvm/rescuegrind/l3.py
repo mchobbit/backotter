@@ -6,18 +6,18 @@
     l3.py run   --platform linux --img TEST_IMG --ram DIR --tree T [--sha256 H] [--parts PARTS]
                 [--vms DIR] [--cases Q1,Q2,...] [--other-img IMG [--other-sha256 H]] [--old-img IMG]
                 [--roundtrip-guests G,G] [--work-max GIB] [--width W] [--timeout S]
-    l3.py cases                                 (the case list, Q1-Q42, as `stick` runs it)
+    l3.py cases                                 (the case list, Q1-Q44, as `stick` runs it)
     l3.py classify RECORDS                      (a run's records: each non-PASS case and its cause)
 
 The stick tools ship on the Linux image only (§2.23), so every part is Linux's (D2: Linux
 first; the other platforms when their images carry the tools).  Parts of `run`:
 
   stick   testvm/realworld/stick-backup-qemu.py (the tree's) on the grind test image, cases
-          Q1-Q42: its own Q1-Q34 (backup at boot, restore at boot, the config partition, a
+          Q1-Q44: its own Q1-Q34 (backup at boot, restore at boot, the config partition, a
           wrong password, the stick pulled mid-backup, the console cases Q21-Q26 that type a
-          password, which its order runs early) and the stacks cases Q35-Q42 (LUKS+LVM, LVM,
+          password, which its order runs early) and the stacks cases Q35-Q44 (LUKS+LVM, LVM,
           btrfs, md, debian13-stack, ZFS round trips; degraded arrays and pools; a blkdebug
-          member ending PARTIAL).  Q18 takes --other-img (the farm's current Linux test image,
+          member ending PARTIAL; raw volumes).  Q18 takes --other-img (the farm's current Linux test image,
           copied into the RAM dir: another image_id); Q17 takes --old-img (an image from before
           the two-stick fix) and is SKIP without it.  Its room: the script's own --room
           (rg l3's reservation), its --work-max that D.  Per case: PASS, FAIL (its first
@@ -58,7 +58,7 @@ PARTS = ("stick", "toram", "cross")
 STICK_CASES = ("Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27", "Q28", "Q29", "Q30",
                "Q31", "Q33", "Q34", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3", "Q14", "Q9", "Q4",
                "Q11", "Q12", "Q20", "Q15", "Q10")
-STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42")
+STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42", "Q43", "Q44")
 ALL_CASES = STICK_CASES + STACK_CASES
 # Cases that type a password or drive a console (CLAUDE.md: such runs go first in a series).
 CONSOLE_CASES = ("Q5", "Q21", "Q22", "Q24", "Q25", "Q26")
@@ -105,13 +105,13 @@ def sha256_file(path, chunk=1 << 20):
 # --- stick: stick-backup-qemu.py ---------------------------------------------------------------
 
 def want_cases(text):
-    """--cases: 'all' (Q1-Q42) or a list; unknown names refused (ValueError)."""
+    """--cases: 'all' (Q1-Q44) or a list; unknown names refused (ValueError)."""
     if not text or text == "all":
         return list(ALL_CASES)
     got = [c for c in text.split(",") if c]
     bad = [c for c in got if c not in ALL_CASES]
     if bad:
-        raise ValueError(f"--cases: {', '.join(bad)}: not one of Q1-Q42")
+        raise ValueError(f"--cases: {', '.join(bad)}: not one of Q1-Q44")
     if "Q22" in got and "Q21" not in got:
         raise ValueError("--cases: Q22 needs Q21 (its stick is Q21's)")
     return [c for c in ALL_CASES if c in got]   # (the script's order, whatever was typed)

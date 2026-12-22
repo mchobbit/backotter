@@ -276,7 +276,7 @@ class Unreadable(LibBase):
         self.assertEqual((len(lines), lines[-1]), (12, "... and 2 more: the whole list is in the log."))
 
     FINISH = """OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=()
-SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 RESULT=PARTIAL
+SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 LEFT=() GAPS=() RAW_DIRTY=no RESULT=PARTIAL
 sync() { :; }
 """
 

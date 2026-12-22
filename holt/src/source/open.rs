@@ -29,8 +29,7 @@ type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
 /// disconnect, and `source open` activates both but for LVM's own mark.
 const LV_ADVICE: &str = "in the installed system, remove the snapshot or copy if it isn't needed (lvremove VG/LV), or mark it as one LVM doesn't activate (lvchange --setactivationskip y VG/LV: it is then listed as not backed up), and try again";
 
-/// How two devices that hold the same thing stand to each other, when they
-/// aren't shown to be one disk by two paths.
+/// How two devices that hold the same thing stand to each other.
 enum Pair {
     /// Two LVs of the opened volume group VG.
     Lvs(String),
@@ -38,8 +37,9 @@ enum Pair {
     OneDisk(String),
     /// On two disks whose WWNs differ.
     TwoDisks,
-    /// On two disks with one WWN, and why they aren't shown to be one.
-    OneWwn(String),
+    /// On two disks with one WWN: a copy, or one disk by two paths, which
+    /// nothing here tells apart for sure (docs/design/stick-stacks.md).
+    OneWwn(String, String),
     Unknown,
 }
 
@@ -264,9 +264,6 @@ pub struct Opener<'a> {
     pub disks: Vec<String>,
     pub disk_info: Vec<Value>,
     devs: Vec<Dev>,
-    /// The other paths to a disk, and their partitions, none of them in
-    /// `devs`: each with the device that is used (`one_path`).
-    paths: Vec<(String, String)>,
     done: Vec<String>,
     md_open: Vec<MdOpen>,
     luks_open: Vec<LuksOpen>,
@@ -311,7 +308,6 @@ impl<'a> Opener<'a> {
             disks: Vec::new(),
             disk_info: Vec::new(),
             devs: Vec::new(),
-            paths: Vec::new(),
             done: Vec::new(),
             md_open: Vec::new(),
             luks_open: Vec::new(),
@@ -463,8 +459,6 @@ impl<'a> Opener<'a> {
         self.settle();
         let paths: Vec<String> = self.disks.iter().map(|k| format!("/dev/{k}")).collect();
         self.devs = self.lsblk(&paths)?;
-        self.devs
-            .retain(|d| !self.paths.iter().any(|p| p.0 == d.name));
         Ok(())
     }
 
@@ -749,79 +743,7 @@ impl<'a> Opener<'a> {
                     .build(),
             );
         }
-        self.one_path();
         Ok(())
-    }
-
-    /// Only the first path to each disk is looked at from here on: LVM
-    /// activates nothing on a PV it sees twice, a LUKS volume has one
-    /// mapping, and an installed system seen twice is two.  Only where they
-    /// are shown to be one disk, not a copy (`same_disk`).
-    fn one_path(&mut self) {
-        let mut kept: Vec<Dev> = Vec::new();
-        for k in self.disks.clone() {
-            let Some(d) = self.dev(&format!("/dev/{k}")).cloned() else {
-                continue;
-            };
-            let Some(first) = kept.iter().find(|x| self.same_disk(x, &d).is_ok()) else {
-                kept.push(d);
-                continue;
-            };
-            self.paths.push((d.name.clone(), first.name.clone()));
-            let parts = d.children.iter().zip(&first.children);
-            self.paths
-                .extend(parts.map(|(a, b)| (a.clone(), b.clone())));
-            self.note(format!(
-                "{} is {} by another path (the same disk): only {1} is used",
-                d.name, first.name
-            ));
-        }
-    }
-
-    /// That the disks A and B are one by two paths (`crate::onedisk::same`).
-    /// Not shown to be: two, so what both hold is refused as copies.
-    fn same_disk(&self, a: &Dev, b: &Dev) -> Result<(), String> {
-        crate::onedisk::same(&self.seen(a), &self.seen(b))
-    }
-
-    /// The whole disk D, as `same_disk` compares it.
-    fn seen(&self, d: &Dev) -> crate::onedisk::Seen<'_> {
-        let udev = self
-            .h
-            .read(&format!("/run/udev/data/b{}", d.majmin))
-            .map(|t| crate::blockdev::parse_udev(&t))
-            .unwrap_or_default();
-        let prop = |k: &str| udev.get(k).map(str::to_string);
-        let wwn = self.wwn(d);
-        let mut serials = self.serials(d);
-        serials.extend(
-            ["ID_SERIAL", "ID_SERIAL_SHORT"]
-                .iter()
-                .filter_map(|k| prop(k)),
-        );
-        let tree: Vec<Dev> = std::iter::once(&d.name)
-            .chain(&d.children)
-            .filter_map(|n| self.dev(n).cloned())
-            .filter(|d| d.ty == "disk" || d.ty == "part")
-            .collect();
-        crate::onedisk::Seen {
-            size: self.disk_size(d),
-            sector: self
-                .h
-                .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
-                .and_then(|t| t.trim().parse().ok()),
-            serials,
-            own: crate::onedisk::own_serials(&d.kname, wwn.as_deref(), prop, |p| {
-                self.h.read_dev(p, 4096)
-            }),
-            usb: crate::onedisk::usb(prop, self.h.readlink(&format!("/sys/block/{}", d.kname))),
-            holds: tree
-                .iter()
-                .map(|d| vec![d.fstype.clone(), d.uuid.clone(), d.partuuid.clone()])
-                .collect(),
-            open: Box::new(move |i| self.h.direct(&tree.get(i)?.name)),
-            wwn,
-        }
     }
 
     /// The whole disk D's size in bytes, as the kernel has it.
@@ -912,7 +834,7 @@ impl<'a> Opener<'a> {
 
     /// The disk D's WWN, where it is one no other disk has.
     fn wwn(&self, d: &Dev) -> Option<String> {
-        crate::onedisk::wwn(|p| self.h.read(p), &d.kname)
+        crate::blockdev::wwn(|p| self.h.read(p), &d.kname)
     }
 
     /// How A and B, which hold the same thing, stand to each other.
@@ -944,9 +866,7 @@ impl<'a> Opener<'a> {
             return Pair::OneDisk(x.name.clone());
         }
         match (self.wwn(x), self.wwn(y)) {
-            (Some(v), Some(w)) if v == w => {
-                Pair::OneWwn(self.same_disk(x, y).err().unwrap_or_default())
-            }
+            (Some(v), Some(w)) if v == w => Pair::OneWwn(x.name.clone(), y.name.clone()),
             (Some(_), Some(_)) => Pair::TwoDisks,
             _ => Pair::Unknown,
         }
@@ -958,9 +878,7 @@ impl<'a> Opener<'a> {
             Pair::Lvs(vg) => format!("a snapshot or a copy of it, both in volume group {vg}"),
             Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
             Pair::TwoDisks => "a copy of it: they are two different disks".into(),
-            Pair::OneWwn(why) => format!(
-                "a copy of it, or its disk by another path: the two have one WWN but aren't shown to be one disk: {why}"
-            ),
+            Pair::OneWwn(..) => "a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk)".into(),
             Pair::Unknown => "a copy of it, or the same disk by another path".into(),
         }
     }
@@ -976,8 +894,8 @@ impl<'a> Opener<'a> {
                 "and are both on {d}, so one is a copy: not opened; remove the copy and try again"
             ),
             Pair::TwoDisks => "and are two different disks (their WWNs differ), so one is a copy: not opened; disconnect the copy and try again".into(),
-            Pair::OneWwn(why) => format!(
-                "and their disks have one WWN but aren't shown to be one disk ({why}): not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, disconnect one path and try again"
+            Pair::OneWwn(x, y) => format!(
+                "and their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of {x} and {y} out (--disk with the others only): either path, or the copy"
             ),
             Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
         };
@@ -1716,8 +1634,8 @@ impl<'a> Opener<'a> {
             if rows.iter().any(|r| real(&field(r, "pv_name")) == real(p)) {
                 continue;
             }
-            // A copy of a PV that has a row, or another path to it that
-            // `one_path` couldn't tell: LVM lists one of them.
+            // A copy of a PV that has a row, or another path to it: LVM
+            // lists one of them.
             if let Some(r) = rows
                 .iter()
                 .find(|r| !uuid.is_empty() && field(r, "pv_uuid") == uuid)
@@ -4152,13 +4070,23 @@ impl<'a> Opener<'a> {
                 }
             }
         }
-        let mut real = self.h.realpath(spec)?;
-        if let Some((_, used)) = self.paths.iter().find(|p| p.0 == real) {
-            real.clone_from(used);
-        }
+        let real = self.h.realpath(spec)?;
+        // A link two devices ask for (by the WWN, of a disk by two paths or
+        // a copy) is to one of them, maybe the one left out.
+        let asks = |d: &&Dev| {
+            self.h
+                .read(&format!("/run/udev/data/b{}", d.majmin))
+                .is_some_and(|t| {
+                    crate::blockdev::parse_udev(&t)
+                        .links
+                        .iter()
+                        .any(|l| l == spec)
+                })
+        };
         self.devs
             .iter()
             .find(|d| d.name == real || format!("/dev/{}", d.kname) == real)
+            .or_else(|| self.devs.iter().find(asks))
             .cloned()
     }
 

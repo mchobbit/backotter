@@ -2994,42 +2994,129 @@ fn every_line_of_an_lv_spares_it_or_none_does() {
 const WWN_A: &str = "naa.5000c500a1b2c3d5\n";
 const WWN_B: &str = "naa.5000c500a1b2c3d6\n";
 
-/// F's disks DISKS (kernel names) with PARTS partitions each, alike in all
-/// but the WWN: size, unit serial number, and every byte.
-fn alike(mut f: Fake, disks: [&str; 2], parts: usize) -> Fake {
-    for d in disks {
-        f = f
-            .file(&format!("/sys/block/{d}/size"), "8192\n")
-            .file(&format!("/sys/block/{d}/queue/logical_block_size"), "512\n");
-        f.dev_bytes.insert(
-            format!("/sys/block/{d}/device/vpd_pg80"),
-            b"\0\x80\0\x07UNIT-01".to_vec(),
-        );
-        for i in 0..=parts {
-            let n = if i == 0 { String::new() } else { i.to_string() };
-            let mut b = vec![0u8; 3 << 20];
-            b[..4].copy_from_slice(b"data");
-            f.dev_bytes.insert(format!("/dev/{d}{n}"), b);
+/// F with /dev/vda there by a second path too, /dev/vdb: every answer about
+/// the one is given for the other.
+fn by_two_paths(f: Fake) -> Fake {
+    let both = |t: &str| {
+        let list = t
+            .trim_end()
+            .strip_prefix(r#"{"blockdevices":["#)
+            .and_then(|t| t.strip_suffix("]}"))
+            .unwrap();
+        Out::text(&format!(
+            r#"{{"blockdevices":[{list},{}]}}"#,
+            list.replace("vda", "vdb")
+        ))
+    };
+    let one = lsblk_key(&["/dev/vda"]);
+    let tree = f.exact.borrow()[&one].stdout.clone();
+    let more: Vec<(String, Out)> = f
+        .exact
+        .borrow()
+        .iter()
+        .filter(|(k, _)| k.contains("/dev/vda") && **k != one)
+        .map(|(k, o)| (k.replace("vda", "vdb"), o.clone()))
+        .collect();
+    f.exact.borrow_mut().extend(more);
+    f.exact(&lsblk_key(&[]), both(&tree))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), both(&tree))
+        .file("/sys/block/vda/wwid", WWN_A)
+        .file("/sys/block/vdb/wwid", WWN_A)
+}
+
+/// Both paths are refused, whatever is allowed; either one opens it all, as
+/// if the other weren't there.
+#[test]
+fn a_disk_by_two_paths_is_refused_and_opens_by_one() {
+    let btrfs = || {
+        btrfs_fake(0).text(
+            &["btrfs", "inspect-internal", "dump-super", "/dev/vda2"],
+            "magic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t1\ndev_item.devid\t\t1\n",
+        )
+    };
+    let md = || {
+        md_fake(&[("/dev/vda1", 9)], 1, Out::text("")).text(
+            &["mdadm", "--examine", "--export", "/dev/vda1"],
+            &format!("MD_LEVEL=raid1\nMD_DEVICES=1\nMD_NAME=h:root\nMD_UUID={MD_U}\nMD_DEV_UUID=e:f\nMD_EVENTS=9\n"),
+        )
+    };
+    let zfs = || {
+        let mut f = zfs_fake("ONLINE");
+        let cfg = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":7,"guid":43}"#;
+        let cfg = crate::json::parse(cfg).unwrap();
+        for d in ["/dev/vda3", "/dev/vdb3"] {
+            f.dev_bytes
+                .insert(d.into(), crate::probe::zfs::pack::vdev(4 << 20, &cfg));
+        }
+        f
+    };
+    type Make<'a> = &'a dyn Fn() -> Fake;
+    let cases: [(Make<'_>, &[(&str, &str)], &str, &str); 4] = [
+        (
+            &luks_lvm,
+            &[("any", "/run/k")],
+            "luks_unhandled",
+            "LUKS volume",
+        ),
+        (&md, &[], "md_unhandled", "RAID member"),
+        (
+            &zfs,
+            &[("rpool/ROOT", "/run/k")],
+            "pool_import_failed",
+            "ZFS pool member",
+        ),
+        (&btrfs, &[], "btrfs_copies", "device of btrfs FS1"),
+    ];
+    for (make, keys, code, what) in cases {
+        let o = opts(&["vda"], keys);
+        let (one, two) = (make(), by_two_paths(make()));
+        let (c, v) = open(&one, &o);
+        ok_or_show(c, &v, &one);
+        let (c, w) = open(&two, &o);
+        ok_or_show(c, &w, &two);
+        for k in ["root", "mounts", "unmounted", "notes"] {
+            let text = |v: &Value| v.get(k).map(Value::compact);
+            assert_eq!(text(&v), text(&w), "{what}: {k}");
+        }
+        assert_eq!(*one.calls.borrow(), *two.calls.borrow(), "{what}");
+
+        for allow in [false, true] {
+            let f = by_two_paths(make());
+            let mut o = opts(&["vda", "vdb"], keys);
+            o.allow_uncovered = allow;
+            let (c, v) = open(&f, &o);
+            let (got, text) = refusal(&v);
+            assert_eq!((c, got.as_str()), (1, code), "{text}");
+            for w in [
+                &format!("hold the same {what}"),
+                "their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of /dev/vda and /dev/vdb out (--disk",
+            ] {
+                assert!(text.contains(w), "{w}: {text}");
+            }
+            assert!(!f.called("mount -t"));
+            all_closed(&f, &["/dev/vda", "/dev/vdb"]);
         }
     }
-    f
 }
 
 #[test]
-fn a_disk_seen_by_two_paths_is_used_by_one() {
+fn a_pv_by_two_paths_or_copied_is_refused() {
     let paths = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
-    let fake = |serials: [&str; 2], opens: bool| {
+    let with = |serials: [&str; 2], opens: bool, disks: &[&str]| {
         let t = |lv: bool| {
             let pv = |d: &str, s: &str| n(d, "disk", "LVM2_member").uuid("PV2").set("serial", s);
             let mut b = pv("/dev/vdb", serials[0]);
             if lv {
                 b = b.kid(n("/dev/mapper/vg0-data", "lvm", "ext4").uuid("D1"));
             }
-            tree(&[
+            let mut all = vec![
                 n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
                 b,
-                pv("/dev/vdc", serials[1]),
-            ])
+            ];
+            if disks.contains(&"/dev/vdc") {
+                all.push(pv("/dev/vdc", serials[1]));
+            }
+            tree(&all)
         };
         let row = if opens {
             r#""vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-","vg_systemid":"""#
@@ -3043,10 +3130,10 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
         };
         let f = pv_beside_root(&vgs, if opens { DATA_LV } else { r#"{"report":[{"lv":[]}]}"# })
             .exact(&lsblk_key(&[]), Out::text(&t(false)))
-            .exact(&lsblk_key(&paths), Out::text(&t(false)))
+            .exact(&lsblk_key(disks), Out::text(&t(false)))
             .on(
                 &["vgchange", "-ay"],
-                vec![Effect::Answer(lsblk_key(&paths), Out::text(&t(true)))],
+                vec![Effect::Answer(lsblk_key(disks), Out::text(&t(true)))],
             )
             .words(
                 &["pvs", "--foreign", "--shared"],
@@ -3064,49 +3151,26 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
                     ("srv/.keep", ""),
                 ],
             );
-        let f = on_disk(f, "/dev/mapper/vg0-data", "/dev/vdb");
-        alike(f, ["vdb", "vdc"], 0)
+        on_disk(f, "/dev/mapper/vg0-data", "/dev/vdb")
     };
+    let fake = |serials: [&str; 2], opens: bool| with(serials, opens, &paths);
     let o = opts(&["vda", "vdb", "vdc"], &[]);
-    let one = |f: &Fake| {
-        let (c, v) = open(f, &o);
-        ok_or_show(c, &v, f);
-        let ran = vgchanges(f);
-        assert_eq!(ran.len(), 1, "{ran:?}");
-        assert!(ran[0].contains("^/dev/vdb$") && !ran[0].contains("vdc"));
-    };
     let wwid = |f: Fake, b: &str, c: &str| {
         f.file("/sys/block/vdb/device/wwid", b)
             .file("/sys/block/vdc/device/wwid", c)
     };
-    one(&wwid(fake(["S1", "S1"], true), WWN_A, WWN_A));
-    one(&wwid(fake(["", ""], true), WWN_A, WWN_A));
-    // A copy (behind a dock that gives each disk its own serial number,
-    // too), two LUNs of one array, nothing to tell by, and one WWN with
-    // something else that doesn't show one disk.
-    let twin = || wwid(fake(["S1", "S1"], true), WWN_A, WWN_A);
-    let bytes = |at: usize| {
-        let mut f = twin();
-        f.dev_bytes.get_mut("/dev/vdc").unwrap()[at] = 1;
-        f
-    };
-    let mut no_unit = twin();
-    no_unit.dev_bytes.remove("/sys/block/vdc/device/vpd_pg80");
-    let mut unread = twin();
-    unread.dev_bytes.remove("/dev/vdc");
-    let mut usb = twin();
-    usb.links.insert(
-        "/sys/block/vdc".into(),
-        "../devices/pci0000:00/0000:00:14.0/usb2/2-1/host7/block/vdc".into(),
-    );
+    // One path alone opens it all.
+    let two = ["/dev/vda", "/dev/vdb"];
+    let f = wwid(with(["S1", "S1"], true, &two), WWN_A, WWN_A);
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    let ran = vgchanges(&f);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].contains("^/dev/vdb$") && !ran[0].contains("vdc"));
+    // Two paths, a copy, two LUNs of one array, nothing to tell by.
     for f in [
-        bytes(9),
-        bytes((3 << 20) - 1),
-        no_unit,
-        unread,
-        usb,
-        twin().file("/sys/block/vdc/size", "8200\n"),
-        twin().file("/sys/block/vdc/queue/logical_block_size", "4096\n"),
+        wwid(fake(["S1", "S1"], true), WWN_A, WWN_A),
         fake(["S1", "S2"], true),
         fake(["S1", "S1"], true),
         wwid(fake(["S1", "S1"], true), WWN_A, WWN_B),
@@ -3117,18 +3181,13 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
         let (c, v) = open(&f, &o);
         let (code, text) = refusal(&v);
         assert_eq!((c, code.as_str()), (1, "lvm_failed"), "{text}");
-        for w in [
-            "/dev/vdb and /dev/vdc hold the same PV of volume group vg0",
-            "disconnect the copy",
-        ] {
-            assert!(text.contains(w), "{w}: {text}");
-        }
+        let says = "/dev/vdb and /dev/vdc hold the same PV of volume group vg0";
+        assert!(text.contains(says), "{text}");
         let differ = f.files.borrow().get("/sys/block/vdc/device/wwid") == Some(&WWN_B.into());
         assert_eq!(text.contains("two different disks"), differ, "{text}");
-        // Another serial number, or another content, under one WWN.
         let one = f.files.borrow().get("/sys/block/vdc/device/wwid") == Some(&WWN_A.into());
         assert_eq!(
-            text.contains("their disks have one WWN but aren't shown to be one disk ("),
+            text.contains("leave one of /dev/vdb and /dev/vdc out"),
             one,
             "{text}"
         );
@@ -3140,9 +3199,12 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
         assert_eq!(vgchanges(&f).len(), 0);
         all_closed(&f, &paths);
     }
-    // Two are named where neither is opened, one disk once.
+    // Both are named where neither is opened.
     for (c, how) in [
-        (WWN_A, ""),
+        (
+            WWN_A,
+            " (and /dev/vdc, a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk))",
+        ),
         (
             WWN_B,
             " (and /dev/vdc, a copy of it: they are two different disks)",
@@ -3162,7 +3224,7 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
 }
 
 #[test]
-fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
+fn a_filesystem_or_luks_volume_by_two_paths_is_named_twice() {
     let paths = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
     let o = opts(&["vda", "vdb", "vdc"], &[]);
     let fake = |fstype: &str, c: &str| {
@@ -3198,7 +3260,7 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
             .content("/dev/vdb", &[("x", "")])
             .file("/sys/block/vdb/device/wwid", WWN_A)
             .file("/sys/block/vdc/device/wwid", c);
-        let f = alike(on_disk(f, "/dev/vdb", "/dev/vdb"), ["vdb", "vdc"], 0);
+        let f = on_disk(f, "/dev/vdb", "/dev/vdb");
         clean_ext(f, &["/dev/vda1", "/dev/vdb", "/dev/vdc"])
     };
     // lsblk -s of a whole disk is the disk alone.
@@ -3207,21 +3269,23 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
         k.push("/dev/vdb");
         f.text(&k, &tree(&[n("/dev/vdb", "disk", "")]))
     };
-    let f = whole(fake("ext4", WWN_A));
-    let (c, v) = open(&f, &o);
-    ok_or_show(c, &v, &f);
-    assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
-    let f = whole(fake("ext4", WWN_B));
-    let (c, v) = open(&f, &o);
-    let (code, text) = refusal(&v);
-    assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
-    assert!(
-        text.contains("/dev/vdc (ext4, with /dev/vdb's UUID: a copy"),
-        "{text}"
-    );
-    // One nothing mounts is listed once.
-    for (c, times) in [(WWN_A, 1), (WWN_B, 2)] {
-        let f = fake("ext4", c).content(
+    for (wwn, says) in [
+        (
+            WWN_A,
+            "/dev/vdc (ext4, with /dev/vdb's UUID: a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk)",
+        ),
+        (
+            WWN_B,
+            "/dev/vdc (ext4, with /dev/vdb's UUID: a copy of it: they are two different disks",
+        ),
+    ] {
+        let f = whole(fake("ext4", wwn));
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
+        assert!(text.contains(says), "{text}");
+        // Nothing mounts either.
+        let f = fake("ext4", wwn).content(
             "/dev/vda1",
             &[("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n")],
         );
@@ -3229,22 +3293,18 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
         o.allow_uncovered = true;
         let (c, v) = open(&f, &o);
         ok_or_show(c, &v, &f);
-        assert_eq!(v.get_arr("unmounted").unwrap().len(), times);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 2);
+        // LUKS: neither wants the key.
+        let f = fake("crypto_LUKS", wwn);
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+        assert!(
+            text.contains("/dev/vdb and /dev/vdc hold the same LUKS volume (D1)"),
+            "{text}"
+        );
+        all_closed(&f, &paths);
     }
-    // LUKS: one of the paths wants the key, or neither does.
-    let f = fake("crypto_LUKS", WWN_A);
-    let (c, v) = open(&f, &o);
-    assert_eq!((c, refusal(&v).0.as_str()), (1, "no_key"));
-    assert!(!f.called("luksDump --dump-json-metadata /dev/vdc"));
-    let f = fake("crypto_LUKS", WWN_B);
-    let (c, v) = open(&f, &o);
-    let (code, text) = refusal(&v);
-    assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
-    assert!(
-        text.contains("/dev/vdb and /dev/vdc hold the same LUKS volume (D1)"),
-        "{text}"
-    );
-    all_closed(&f, &paths);
 }
 
 #[test]
@@ -3347,22 +3407,33 @@ fn a_pv_without_metadata_in_no_volume_group_isnt_passed_over_silently() {
 }
 
 #[test]
-fn a_whole_system_on_a_disk_by_two_paths_is_one() {
+fn a_whole_system_on_a_disk_by_two_paths_opens_by_one() {
     let (vda, vdb) = (["/dev/vda1", "/dev/vda2"], ["/dev/vdb1", "/dev/vdb2"]);
     let disk = |d: &str, p: [&str; 2], data: &str| {
         n(d, "disk", "")
             .set("serial", "S1")
             .kid(n(p[0], "part", "ext4").uuid("R1").set("partuuid", "P-1"))
-            .kid(n(p[1], "part", "ext4").uuid(data).set("partuuid", "P-2"))
+            .kid(
+                n(p[1], "part", "ext4")
+                    .uuid(data)
+                    .set("partuuid", "P-2")
+                    .set("maj:min", if d == "/dev/vda" { "8:2" } else { "8:18" }),
+            )
     };
     let fake = |wwid: &str, data: &str, fstab: &str| {
         let t = tree(&[disk("/dev/vda", vda, "D1"), disk("/dev/vdb", vdb, data)]);
         let mut f = Fake::new()
             .exact(&lsblk_key(&[]), Out::text(&t))
             .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .exact(
+                &lsblk_key(&["/dev/vda"]),
+                Out::text(&tree(&[disk("/dev/vda", vda, "D1")])),
+            )
             .file("/sys/block/vda/wwid", WWN_A)
             .file("/sys/block/vdb/wwid", wwid)
-            .real("/dev/disk/by-path/x-part2", "/dev/vdb2");
+            .file("/run/udev/data/b8:2", "S:disk/by-id/wwn-x-part2\n")
+            .file("/run/udev/data/b8:18", "S:disk/by-id/wwn-x-part2\n")
+            .real("/dev/disk/by-id/wwn-x-part2", "/dev/vdb2");
         for p in [vda, vdb] {
             let root = [
                 ("etc/fstab", fstab),
@@ -3372,44 +3443,29 @@ fn a_whole_system_on_a_disk_by_two_paths_is_one() {
             f = f.content(p[0], &root).content(p[1], &[("x", "")]);
             f = clean_ext(f, &p);
         }
-        alike(on_disk(f, "/dev/vda2", "/dev/vda"), ["vda", "vdb"], 2)
+        on_disk(f, "/dev/vda2", "/dev/vda")
     };
     let o = opts(&["vda", "vdb"], &[]);
     let root = "UUID=R1 / ext4 defaults 0 1\n";
-    // The installed system may name the path that isn't used.
-    for spec in ["UUID=D1", "PARTUUID=P-2", "/dev/disk/by-path/x-part2"] {
+    // By one path, whichever of the two the link udev made is to.
+    for spec in ["UUID=D1", "PARTUUID=P-2", "/dev/disk/by-id/wwn-x-part2"] {
         let f = fake(
             WWN_A,
             "D1",
             &format!("{root}{spec} /srv ext4 defaults 0 2\n"),
         );
-        let (c, v) = open(&f, &o);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
         ok_or_show(c, &v, &f);
-        assert!(
-            !f.called("dumpe2fs -h /dev/vdb") && !f.called("/dev/vdb1 "),
-            "{spec}"
-        );
-        assert!(f.called("blockdev --setro /dev/vdb"));
-        let notes: Vec<&str> = v
-            .get_arr("notes")
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert_eq!(
-            notes,
-            ["/dev/vdb is /dev/vda by another path (the same disk): only /dev/vda is used"]
-        );
+        assert!(!f.called("/dev/vdb"), "{spec}");
+        assert_eq!(v.get_arr("notes").unwrap().len(), 0);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
     }
-    // A copy; and one WWN given to two disks that don't hold the same.
+    // Both: a copy, or not told apart.
     for (wwid, data, how) in [
         (WWN_B, "D1", "two different disks"),
         ("", "D1", "the same disk by another path"),
-        (
-            WWN_A,
-            "D2",
-            "its disk by another path: the two have one WWN but aren't shown to be one disk: they don't hold the same",
-        ),
+        (WWN_A, "D1", "the two disks have one WWN"),
+        (WWN_A, "D2", "the two disks have one WWN"),
     ] {
         let (c, v) = open(&fake(wwid, data, root), &o);
         let (code, text) = refusal(&v);
@@ -3778,12 +3834,11 @@ fn a_copied_btrfs_zfs_or_md_member_is_refused() {
     let o = opts(&["vda", "vdb"], &[]);
     let fake = |fstype: &str, wwid: &str| {
         let t = tree(&paths.map(|d| n(d, "disk", fstype).uuid("U1").set("serial", "S1")));
-        let f = Fake::new()
+        Fake::new()
             .exact(&lsblk_key(&[]), Out::text(&t))
             .exact(&lsblk_key(&paths), Out::text(&t))
             .file("/sys/block/vda/wwid", WWN_A)
-            .file("/sys/block/vdb/wwid", wwid);
-        alike(f, ["vda", "vdb"], 0)
+            .file("/sys/block/vdb/wwid", wwid)
     };
     let copies = |f: &Fake, code: &str, what: &str| {
         let (c, v) = open(f, &o);
@@ -3837,9 +3892,6 @@ fn a_copied_btrfs_zfs_or_md_member_is_refused() {
         assert!(!f.called("btrfs device scan"));
         all_closed(&f, &paths);
     }
-    let f = btrfs(WWN_A, [1, 1]);
-    none(&f);
-    assert!(f.called("btrfs device scan /dev/vda") && !f.called("btrfs device scan /dev/vdb"));
 
     let zfs = |guids: [u32; 2]| {
         let mut f = fake("zfs_member", WWN_B);

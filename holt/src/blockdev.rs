@@ -75,6 +75,32 @@ pub(crate) fn parse_udev(text: &str) -> Udev {
     u
 }
 
+/// The worldwide name of the whole disk KNAME, as READ finds it in sysfs:
+/// only a kind no two disks should have.  Not a `t10.` one (made of the
+/// maker's name and the serial number), an `naa.3` one (given locally), or
+/// a value no maker gave: nothing but zeros or one digit, a lone digit in
+/// zeros (`eui.0100000000000000`).  A copy, and a disk behind the same USB
+/// bridge, may have it all the same.
+pub fn wwn(read: impl Fn(&str) -> Option<String>, kname: &str) -> Option<String> {
+    let id = ["wwid", "device/wwid"]
+        .iter()
+        .filter_map(|f| read(&format!("/sys/block/{kname}/{f}")))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .find(|t| !t.is_empty())?;
+    let (kind, value) = id.split_once('.')?;
+    let value = match kind {
+        "naa" if value.starts_with('3') => return None,
+        // (Its first digit is the kind of NAA name.)
+        "naa" => value.get(1..)?,
+        "eui" | "uuid" => value,
+        _ => return None,
+    };
+    let digits: Vec<char> = value.chars().filter(char::is_ascii_alphanumeric).collect();
+    let real =
+        digits.iter().filter(|c| **c != '0').count() > 1 && digits.iter().any(|c| *c != digits[0]);
+    real.then_some(id)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BlockDev {
     pub name: String,
@@ -104,8 +130,6 @@ pub struct BlockDev {
     pub dm_uuid: Option<String>,
     pub loop_backing_file: Option<String>,
     pub udev: Udev,
-    /// The other paths to it, (name, devno): `crate::onedisk::once`'s.
-    pub others: Vec<(String, String)>,
 }
 
 impl BlockDev {
@@ -252,7 +276,6 @@ fn read_dev(sys: &Sys, sysfs: &str, name: &str, kind: Kind, parent: Option<&str>
         loop_backing_file: sys.read_trim(&format!("{sysfs}/loop/backing_file")),
         devno,
         udev,
-        others: Vec::new(),
     }
 }
 
@@ -593,7 +616,6 @@ mod tests {
                 links: vec![],
                 link_priority: None,
             },
-            others: vec![],
         };
         assert_eq!(mk("nvme0n1", &[]).transport().as_deref(), Some("nvme"));
         assert_eq!(mk("mmcblk0", &[]).transport().as_deref(), Some("mmc"));

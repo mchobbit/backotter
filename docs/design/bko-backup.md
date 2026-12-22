@@ -291,11 +291,11 @@ bko-backup --version [--json]
   repository is marked damaged, the stick last written (when, which
   `sequence`) against
   the newest checked backup, the next timer.
-- `stick`: writes the newest checked snapshot's own system.json (read from
-  the repository) to a plugged-in stick now; refused (exit 3) when the
+- `stick`: writes the own system.json of this tool's last checked snapshot
+  (by its `sequence`; read from the repository) to a plugged-in stick now; refused (exit 3) when the
   stick holds a later one of the same repository.  `stick repair`: fsck of the
   config partition; `stick.json` written again when it alone is bad;
-  reformat only after the user types `YES`
+  else, or when that fails, a reformat, only after the user types `YES`
   (stick-config.md, "Repairing the config partition").
 - `check`: `check --read-data` of the newest snapshot (`--full`: of the
   whole repository).  Never untags anything.  `--repair`: the damaged
@@ -2226,7 +2226,14 @@ a stick plugged in.)*  Where this spec left it open:
   refusal says: a run with the stick plugged in takes the `sequence` of a
   copy whose `.sha256` matches into its own, so its backup is later than
   the stick's and is written over it (the old one kept as
-  `system.prev.json`).  A copy whose `.sha256` is missing or wrong gives
+  `system.prev.json` until the next write, when there is room; nothing
+  reads it).  So the refusal protects such a copy from `bko-backup stick`
+  only: any run, a timer's too, replaces it, and the refusal says that
+  (unplug the stick to keep it).  A run that does notes it in its result:
+  a copy of this repository on the stick numbered above the state's
+  `sequence` and those of the system.json files it read from the
+  repository is a backup this machine doesn't know, and its number is
+  said.  Whether a run should leave it alone: open question 23.  A copy whose `.sha256` is missing or wrong gives
   step 8 no number, so a run is refused as well until its own `sequence`
   passes the copy's; that copy is removed by hand
   (`backotter/machines/<install-id>/system.json`).  A run refused so
@@ -2278,10 +2285,24 @@ a stick plugged in.)*  Where this spec left it open:
   saying the stick is behind.
 - `bko-backup stick`: the lock and the namespace as `check`; the stick
   found first (no stick: exit 4 before the repository is reached), then
-  the repository opened as a dry run opens it, and the newest snapshot
-  with no label and neither `bko-unchecked` nor `bko-damaged` (any
-  host name: one repository per machine) has its system.json dumped;
-  its `machine.install_id` must be this machine's (exit 3
+  the repository opened as a dry run opens it.  Of the snapshots with no
+  label and neither `bko-unchecked` nor `bko-damaged` (any host name: one
+  repository per machine) it writes the system.json of this tool's own
+  (tagged `bko-backup`) with the largest `sequence`, not the latest time
+  (review, 2026-12-22: a clock that ran ahead at one run stamps it later
+  than the backups after it, and a stick holding the last one was then
+  refused as `stick_newer`, or given the older one).  Newest first, the
+  search ends at the state's `sequence`, so as a rule one is read; it
+  reads on when the stick's copy is later still, or when that number's
+  backup isn't among them.  A bko-stick-backup snapshot is never written
+  over this tool's, whenever made: it numbers its backups by the count of
+  snapshots, which goes down as step 14 forgets some (25 beside 300).  Two
+  exceptions: with none of this tool's the newest of another tool's is
+  written, as before; and when the stick's copy is, byte for byte or
+  without its layout, a checked snapshot's of another tool numbered above
+  this tool's last, the stick is up to date.  A system.json that isn't
+  there or can't be parsed is passed over, said.  The one chosen must
+  name this machine's `machine.install_id` (exit 3
   `install_id_mismatch`).
 - `stick repair`: the lock and the namespace; the stick's checks are
   the marker, partition N's size, not in use and removable or USB (a
@@ -2300,7 +2321,12 @@ a stick plugged in.)*  Where this spec left it open:
   unmounted, and the partition's identity read again.  Its `stick_id` is
   kept when the bad file's could still be read, else null (the next write
   gives a new one).  The machines' system.json copies, their `.sha256`
-  files, settings.json, reports and bin/ aren't touched.  With
+  files, settings.json, reports and bin/ aren't touched.  When that write
+  fails once mounted (no room, a bad sector) or doesn't read back, why is
+  said (for no room, what may be deleted to keep the rest) and the `YES`
+  prompt below follows, as for anything worse.  Not so when the new file
+  is there but its folder's sync failed, nor when the unmount failed: exit
+  1 `repair_failed`, and a second repair looks again.  With
   `backotter/` itself gone, or a folder in `stick.json`'s place, more
   than that file is damaged: as below.
   Else, at a terminal only, after `YES` (Ctrl-C there ends the program,
@@ -2357,7 +2383,13 @@ a stick plugged in.)*  Where this spec left it open:
   was, `status` behind); repair of a lost cluster (`fsck.vfat -a`), of a
   wrong label (no terminal or `no`: exit 3, nothing formatted; `YES`:
   made again, `stick_id` kept, the next run writes it), of a zeroed boot
-  sector (`YES`: `stick_id` null, the next run gives a new one).  After
+  sector (`YES`: `stick_id` null, the next run gives a new one).  That
+  proof is older than the repair of `stick.json` alone, which has had no
+  QEMU run: its cut-off states are unit-tested over the simulated stick
+  (before each step, half a `.new`, a rename whose size isn't on the disk
+  yet, a failed write, sync, unmount and read-back), not with SIGKILL, a
+  real vfat mount or `fsck.vfat`.  It goes in the next proof run, with the
+  same injection.  After
   every call: nothing mounted, no lock held, no bko or strace process.
   Found, not changed here (each needs the user): the stick's system.json
   names a local repository by `/run/bko-backup/target/...`, the path in
@@ -2861,7 +2893,21 @@ the other way); BB15 follows on the user's go.
       (IMAGE_ID)").
 
     So they stay as they were, neither counted nor forgotten, until the
-    question is asked again.  The ways: leave them (they are made by hand,
-    so few; `forget` by hand); or keep the newest N of those whose
-    system.json names bko-stick-backup, at a due prune, the newest and any
-    `bko-read-owed` one never forgotten.
+    question is asked again.  The ways:
+    - leave them (they are made by hand, so few; `forget` by hand);
+    - keep the newest N.  Then: known by `written_by` in the snapshot's
+      own system.json, never by the mere lack of the `bko-backup` tag;
+      this run's host and no label; only at a due prune; never the newest,
+      one tagged `bko-read-owed` or an unchecked one (a damaged one as
+      open question 19 has it); N a config key, 3 by default, at least 1;
+      no slot of the keep policy taken.
+23. **A later backup on the stick that this repository doesn't have.**
+    *Open.*  `bko-backup stick` refuses to replace it (decided
+    2026-12-22: another copy of this machine may have written it), but the
+    next run with the stick plugged in, a timer's too, takes its number at
+    step 8 and writes over it: noted in the run's result, no more.  The
+    ways: leave that (the stick is this machine's to keep up to date, and
+    a machine restored from an older backup goes on by itself); or step 8
+    takes no number that no snapshot in the repository has, so the run is
+    refused too (`stick_newer`) and the stick stays behind until its file
+    is removed by hand.

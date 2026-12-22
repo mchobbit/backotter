@@ -378,7 +378,114 @@ fn later_on_the_stick(t: &mut Test, r: &Rustic, seq: u64) {
     refused(t, &was);
     let (d, rep) = run(t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    // It says which backup it took the place of.
+    let line = rep
+        .said
+        .iter()
+        .find(|l| l.contains(&format!("backup {} of the same repository", seq + 5)))
+        .unwrap_or_else(|| panic!("{:?}", rep.said));
+    assert!(line.contains("took its place"), "{line}");
     stick_written(t, r, &rep, seq + 6);
+    // The next one replaces this machine's own: nothing to say.
+    let (d, rep) = run(t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    assert!(
+        !rep.said.iter().any(|l| l.contains("took its place")),
+        "{:?}",
+        rep.said
+    );
+    stick_written(t, r, &rep, seq + 7);
+    last_by_sequence(t, r, seq + 7);
+}
+
+/// A checked snapshot stamped AHEAD seconds from now, its system.json TEXT,
+/// tagged TAGS: its ID.
+fn planted(t: &Test, r: &Rustic, ahead: u64, tags: &[&str], text: &str) -> String {
+    let dir = t.tree.parent().unwrap().join(format!("planted-{ahead}"));
+    write(&dir.join("tree/srv/x"), format!("{ahead}\n").as_bytes());
+    write(&dir.join("system.json"), text.as_bytes());
+    let b = Backup {
+        tree: dir.join("tree"),
+        host: "host-1".into(),
+        tags: tags.iter().map(ToString::to_string).collect(),
+        globs: Vec::new(),
+        add_files: vec![AddFile {
+            at: run::SYSTEM_JSON_AT.into(),
+            file: dir.join("system.json"),
+        }],
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let time = bko_holt::report::rfc3339(now + ahead);
+    let mut args = b.args().unwrap();
+    args.insert(1, format!("--time={} {}+0000", &time[..10], &time[11..19]));
+    let out = std::process::Command::new(r.exe())
+        .args(r.argv(&args).unwrap())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTIC_REPOSITORY", &t.repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v = bko_holt::json::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    let s = bko_backup::rustic::parse::snapshot(&v).unwrap();
+    r.tag(&s.id, &TagChange::Remove(vec!["bko-unchecked".into()]))
+        .unwrap()
+        .id
+}
+
+/// `bko-backup stick` writes this tool's last backup (SEQ, on the stick) by
+/// its number, whatever the times say: an older one stamped later (the
+/// clock ran ahead at its run) and bko-stick-backup's later one with a low
+/// number (it counts the snapshots) leave the stick up to date, not
+/// refused; an empty stick gets SEQ's.  Another tool's with a higher
+/// number, on the stick itself, is up to date too.
+fn last_by_sequence(t: &mut Test, r: &Rustic, seq: u64) {
+    use bko_backup::stick::{MACHINES, find};
+    let at = format!("{MACHINES}/{ID_A}/system.json");
+    let own = t.stick.as_ref().unwrap().files("sdc")[&at].clone();
+    let numbered = |n: u64, by: &str| {
+        let mut v = bko_holt::json::parse(std::str::from_utf8(&own).unwrap()).unwrap();
+        v.put("sequence", n);
+        v.put("written_by", by);
+        v.pretty()
+    };
+    let stick = |t: &mut Test, answer: &str, n: u64| {
+        let mut rep = Report::default();
+        bko_backup::stick::cmd::stick(t, &find::Ask::default(), &mut rep)
+            .unwrap_or_else(|e| panic!("{e:?} {:?}", rep.said));
+        let out = rep.stick.unwrap();
+        assert_eq!(out.get_str("answer"), Some(answer), "{:?}", rep.said);
+        assert_eq!(out.get_u64("sequence"), Some(n), "{:?}", rep.said);
+    };
+    let ahead = planted(
+        t,
+        r,
+        3600,
+        &["bko-unchecked", "bko-backup"],
+        &numbered(seq - 1, "bko-backup 0.1.0"),
+    );
+    stick(t, "up_to_date", seq);
+    let offline = "bko-stick-backup (image)";
+    let low = planted(t, r, 7200, &["bko-unchecked"], &numbered(2, offline));
+    stick(t, "up_to_date", seq);
+    t.stick = Some(stick_fixture());
+    stick(t, "whole", seq);
+    assert_eq!(t.stick.as_ref().unwrap().files("sdc")[&at], own);
+    let text = numbered(seq + 9, offline);
+    let high = planted(t, r, 10800, &["bko-unchecked"], &text);
+    stick(t, "up_to_date", seq);
+    let fx = t.stick.as_mut().unwrap();
+    fx.put("sdc", &at, text.as_bytes());
+    fx.put(
+        "sdc",
+        &format!("{at}.sha256"),
+        bko_holt::stick::sample::sum(&text).as_bytes(),
+    );
+    stick(t, "up_to_date", seq + 9);
+    r.forget(&[ahead, low, high]).unwrap();
 }
 
 fn run(t: &mut Test, dry: bool) -> (Result<usize, Stop>, Report) {

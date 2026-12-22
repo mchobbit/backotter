@@ -18,7 +18,9 @@
 //! never written; the machine's `restore-logs/` are never touched.
 
 use super::find::Stick;
-use super::{Answer, MACHINES, Media, Outcome, REPORTS, STICK_JSON, ToWrite, failed, refused};
+use super::{
+    Answer, MACHINES, Media, Outcome, REPORTS, STICK_JSON, StickJsonStep, ToWrite, failed, refused,
+};
 use crate::exit::{Exit, Stop};
 use bko_holt::json::Value;
 use bko_holt::stick::{Room, StickWrite, WriteStep};
@@ -201,7 +203,7 @@ fn stick_id(
     }
     let id = m.new_uuid()?;
     v.put("stick_id", id.as_str());
-    put_stick_json(at, &v)
+    put_stick_json(m, at, &v)
         .map_err(|e| format!("{STICK_JSON}'s stick_id couldn't be written: {e}"))?;
     Ok(id)
 }
@@ -210,12 +212,15 @@ fn stick_id(
 /// new one, never half of one: `stick.json.new` written and fsynced (one a
 /// cut-off write left goes first), renamed over it, the renamed file and
 /// the folder fsynced.
-pub(super) fn put_stick_json(at: &Path, v: &Value) -> std::io::Result<()> {
+pub(super) fn put_stick_json(m: &mut dyn Media, at: &Path, v: &Value) -> std::io::Result<()> {
     let p = at.join(STICK_JSON);
     let new = at.join(STICK_NEW);
     gone(&new)?;
-    put(&new, v.pretty().as_bytes())
+    m.stick_json_step(StickJsonStep::New)
+        .and_then(|()| put(&new, v.pretty().as_bytes()))
+        .and_then(|()| m.stick_json_step(StickJsonStep::Rename))
         .and_then(|()| moved(&new, &p))
+        .and_then(|()| m.stick_json_step(StickJsonStep::SyncDir))
         .and_then(|()| sync_dir(p.parent().unwrap_or(at)))
         .inspect_err(|_| {
             // No room, say: nothing of it left behind.
@@ -229,8 +234,9 @@ pub(super) fn put_stick_json(at: &Path, v: &Value) -> std::io::Result<()> {
 /// not.
 ///
 /// A run seldom meets the second: its step 8 takes the `sequence` of a
-/// copy whose `.sha256` matches, so what it writes is later still.  That is
-/// also the way out of a refusal.
+/// copy whose `.sha256` matches, so what it writes is later still, and
+/// goes over that copy (`cmd::after_pass` notes it).  The refusal says so:
+/// any run does it, a timer's too.
 fn other_machine(d: &Path, folder: &str, doc: &Value) -> Result<(), Stop> {
     let Some(there) = fs::read_to_string(d.join(SYSTEM))
         .ok()
@@ -254,7 +260,7 @@ fn other_machine(d: &Path, folder: &str, doc: &Value) -> Result<(), Stop> {
         (Some(a), Some(b)) if same && a > b => Err(refused(
             "stick_newer",
             format!(
-                "the stick holds this machine's backup {a} of the same repository, later than this one ({b}): another copy of this machine wrote it, or it is a backup that is no longer checked; nothing was written (`bko-backup run` with this stick plugged in makes a later backup and writes it, when the stick's copy matches its .sha256; else remove {MACHINES}/{folder}/{SYSTEM} from the stick)"
+                "the stick holds this machine's backup {a} of the same repository, later than this one ({b}): another copy of this machine wrote it, or it is a backup that is no longer checked; nothing was written.  To keep it, unplug the stick: the next `bko-backup run` with it plugged in, a timer's too, makes a later backup and writes it over this copy, when the copy matches its .sha256; when it doesn't, remove {MACHINES}/{folder}/{SYSTEM} from the stick to have this machine's written"
             ),
         )),
         _ => Ok(()),
@@ -340,7 +346,7 @@ fn warnings(s: &Stick, w: &StickWrite, doc: &Value) -> Vec<(&'static str, String
 /// Whether B, a system.json on the stick, is DOC without its layout, as
 /// `stick_write` makes it (`without_layout` with B's own
 /// `layout_left_out`, printed as bko-holt prints `body`).
-fn body_of(b: &[u8], doc: &Value) -> bool {
+pub(super) fn body_of(b: &[u8], doc: &Value) -> bool {
     let Some(v) = std::str::from_utf8(b)
         .ok()
         .and_then(|t| bko_holt::json::parse(t).ok())

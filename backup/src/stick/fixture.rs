@@ -17,8 +17,8 @@
     reason = "test fixtures: a setup failure fails the test"
 )]
 
-use super::Media;
 use super::find::{Ask, Level, Stick};
+use super::{Media, StickJsonStep};
 use bko_holt::bytes::MemSource;
 use bko_holt::fatfs::testimg::{Node, dir, fat16, file};
 use bko_holt::fatfs::{Entry, Volume};
@@ -139,6 +139,16 @@ pub struct Fixture {
     /// Run once, at the next `confirm` (a stick swapped while the person
     /// reads the prompt).
     pub at_confirm: Option<AtConfirm>,
+    /// The `stick.json` write's step that fails (every time), and how.
+    pub stick_json_fails: Option<(StickJsonStep, std::io::ErrorKind)>,
+    /// Before each step of a `stick.json` write, the partition's files: what
+    /// a power cut there leaves.
+    pub stick_json_steps: Vec<(StickJsonStep, BTreeMap<String, Vec<u8>>)>,
+    /// `unmount` says it failed (the files written all the same).
+    pub unmount_fails: bool,
+    /// Run once, after the next unmount (a sector that doesn't keep what
+    /// was written to it).
+    pub after_unmount: Option<AtConfirm>,
 }
 
 fn part_name(disk: &str, n: u32) -> String {
@@ -179,6 +189,23 @@ fn walk(vol: &Volume<'_>, at: Option<&Entry>, path: &str, out: &mut BTreeMap<Str
     }
 }
 
+/// The files under P: path from it, bytes.
+fn folder_files(p: &Path, at: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+    for e in std::fs::read_dir(p).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let path = if at.is_empty() {
+            name
+        } else {
+            format!("{at}/{name}")
+        };
+        if e.path().is_dir() {
+            folder_files(&e.path(), &path, out);
+        } else {
+            out.insert(path, std::fs::read(e.path()).unwrap());
+        }
+    }
+}
+
 impl Fixture {
     /// A machine with one stick, DISK, attached as KIND, its `stick.json`'s
     /// `stick_id` null (never written).
@@ -204,6 +231,10 @@ impl Fixture {
             claimed: Vec::new(),
             claims: Vec::new(),
             at_confirm: None,
+            stick_json_fails: None,
+            stick_json_steps: Vec::new(),
+            unmount_fails: false,
+            after_unmount: None,
         };
         fx.tree
             .disk("nvme0n1", "259:0", &[0u8; 4096], 512)
@@ -377,6 +408,16 @@ impl Fixture {
             std::fs::remove_file(p).unwrap();
         }
         self.pack(&dev);
+    }
+
+    /// DISK's config partition made to hold FILES, no other.
+    pub fn set_files(&mut self, disk: &str, files: &BTreeMap<String, Vec<u8>>) {
+        for (p, b) in files {
+            self.put(disk, p, b);
+        }
+        for p in self.files(disk).keys().filter(|p| !files.contains_key(*p)) {
+            self.remove(disk, p);
+        }
     }
 
     /// The stick find.rs takes, alone and passing.
@@ -564,7 +605,24 @@ impl Media for Fixture {
     fn unmount(&mut self) -> Result<(), String> {
         let dev = self.mounted.take().ok_or("nothing mounted")?;
         self.pack(&dev);
+        if let Some(f) = self.after_unmount.take() {
+            f(self);
+        }
+        if self.unmount_fails {
+            return Err("umount: target is busy".into());
+        }
         Ok(())
+    }
+
+    fn stick_json_step(&mut self, step: StickJsonStep) -> std::io::Result<()> {
+        let dev = self.mounted.as_ref().expect("written while mounted");
+        let mut now = BTreeMap::new();
+        folder_files(self.parts[dev].files.path(), "", &mut now);
+        self.stick_json_steps.push((step, now));
+        match self.stick_json_fails {
+            Some((at, kind)) if at == step => Err(kind.into()),
+            _ => Ok(()),
+        }
     }
 
     fn free(&self, _at: &Path) -> Option<u64> {

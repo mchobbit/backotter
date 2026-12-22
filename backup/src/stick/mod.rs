@@ -113,6 +113,26 @@ pub trait Media {
     ///
     /// The random source can't be read.
     fn new_uuid(&mut self) -> Result<String, String>;
+    /// Called before each STEP of a `stick.json` write: a test's place to
+    /// fail one, or to look at what a power cut there leaves.
+    ///
+    /// # Errors
+    ///
+    /// A test's: the write fails there.
+    fn stick_json_step(&mut self, _step: StickJsonStep) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The steps of a `stick.json` write (`write::put_stick_json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickJsonStep {
+    /// `stick.json.new` written and fsynced.
+    New,
+    /// It renamed over `stick.json`, and fsynced.
+    Rename,
+    /// The folder fsynced.
+    SyncDir,
 }
 
 /// What was written to a stick for one machine.
@@ -303,17 +323,35 @@ pub fn cluster(sys: &Sys, dev: &str) -> Option<u64> {
 /// read off the config partition's device by bko-holt's FAT reader,
 /// nothing mounted (for the run's `layouts_since`, before its backup).
 pub fn copy_of(sys: &Sys, s: &find::Stick, folder: &str) -> Option<Value> {
+    let c = held(sys, s, folder)?;
+    if !c.sum_ok {
+        return None;
+    }
+    bko_holt::json::parse(std::str::from_utf8(&c.body).ok()?).ok()
+}
+
+/// A machine's system.json as a stick holds it.
+pub struct Held {
+    pub body: Vec<u8>,
+    /// Its `.sha256` is there and matches.
+    pub sum_ok: bool,
+}
+
+/// The stick's copy of FOLDER's system.json, its `.sha256` matching or not
+/// (what `stick_newer` goes by), read as `copy_of` reads it.
+pub fn held(sys: &Sys, s: &find::Stick, folder: &str) -> Option<Held> {
     let src = sys.open_dev(&s.config_dev)?;
     let vol = bko_holt::fatfs::Volume::open(&src).ok()?;
     let dir = format!("{MACHINES}/{folder}");
     let body = vol.find(&format!("{dir}/system.json")).ok()??;
     let body = vol.read_file(&body, bko_holt::stick::SYSTEM_MAX).ok()?;
-    let sum = vol.find(&format!("{dir}/system.json.sha256")).ok()??;
-    let sum = vol.read_file(&sum, SMALL_MAX).ok()?;
-    if bko_holt::stick::checksum_ok(&sum, &body) != Ok(true) {
-        return None;
-    }
-    bko_holt::json::parse(std::str::from_utf8(&body).ok()?).ok()
+    let sum_ok = vol
+        .find(&format!("{dir}/system.json.sha256"))
+        .ok()
+        .flatten()
+        .and_then(|e| vol.read_file(&e, SMALL_MAX).ok())
+        .is_some_and(|sum| bko_holt::stick::checksum_ok(&sum, &body) == Ok(true));
+    Some(Held { body, sum_ok })
 }
 
 /// Whether the config partition of S holds a folder for FOLDER (read off

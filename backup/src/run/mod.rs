@@ -1059,7 +1059,11 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     let stamp = ctx.logs.as_ref().map(|(_, n)| n.clone());
     let left = h.snapshots_left();
     let saved = lvm_faults(&st, &faults, &left, stamp.as_deref(), saved, rep);
-    let (doc_text, since) = saved?;
+    let SavedDoc {
+        text: doc_text,
+        since,
+        known,
+    } = saved?;
     after_step(h, &sp, &window, &req, &faults, &mut opened, rep)?;
     stopped(h)?;
     // 11. Read-back.
@@ -1170,7 +1174,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         rep.say("--no-stick: no stick looked for");
     } else {
         match bko_holt::json::parse(&doc_text) {
-            Ok(doc) => crate::stick::cmd::after_pass(h, &st, &doc_text, &doc, rep),
+            Ok(doc) => crate::stick::cmd::after_pass(h, &st, &doc_text, &doc, known, rep),
             Err(e) => rep.note(format!(
                 "no stick written: system.json doesn't parse again ({e:?})"
             )),
@@ -1706,7 +1710,17 @@ pub fn excludes(
     (globs, tags)
 }
 
-type SavedDoc = (String, Option<String>);
+/// What the backup step leaves for the steps after it.
+struct SavedDoc {
+    /// system.json's text, as saved.
+    text: String,
+    /// The `layouts_since` it carries.
+    since: Option<String>,
+    /// The largest `sequence` this machine knew before the run without the
+    /// sticks' copies: the state's, and those of the system.json files read
+    /// from the repository.
+    known: u64,
+}
 
 /// Run step 10's LVM part, once the snapshots are removed: a thin pool
 /// that reached its ceiling holds its LVs live until setup (state's
@@ -1849,12 +1863,13 @@ fn backup_step(
         },
         None => None,
     };
-    let seen = [o.newest_doc.as_ref(), checked_doc.as_ref()]
+    let known = [o.newest_doc.as_ref(), checked_doc.as_ref()]
         .into_iter()
         .flatten()
-        .chain(sticks)
-        .filter_map(system::sequence_of);
-    let sequence = system::next_sequence(st.sequence, seen).map_err(|e| failed("sequence", e))?;
+        .filter_map(system::sequence_of)
+        .fold(st.sequence, u64::max);
+    let seen = sticks.iter().filter_map(system::sequence_of);
+    let sequence = system::next_sequence(known, seen).map_err(|e| failed("sequence", e))?;
     let since = system::earliest(
         [
             st.layouts_since.clone(),
@@ -1969,7 +1984,7 @@ fn backup_step(
         }
     }
     o.snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
-    Ok((text, since))
+    Ok(SavedDoc { text, since, known })
 }
 
 /// The read-back's Stop: the run failed, the snapshot stays unchecked.

@@ -41,16 +41,17 @@
 # serial line, no kernel console there), screendumps every second as PNGs in
 # OUT/boot-MODE.screens/: uefi-splash boots BackOtter menu (other>bko-rescue) and checks GRUB's
 # theme, the splash, Esc during it (its boot messages), plymouth's quit before the console,
-# tty1's font and the shutdown splash; uefi-secureboot-splash and bios-splash the same entry
-# under Secure Boot and BIOS (there also simpledrm from GRUB's VBE framebuffer), without Esc;
+# the splash watchdog's lines in the kernel log (it watched, and killed nothing), tty1's font
+# and the shutdown splash; uefi-secureboot-splash and bios-splash the same entry under Secure Boot and BIOS (there also simpledrm from GRUB's VBE framebuffer), without Esc;
 # uefi-toram-splash the run from RAM twin (other>bko-rescue-toram): the same, the copy's bar
 # (/run/backotter-toram-progress up to 100) and the toram checks, the stick pulled; bios-safe
 # the safe graphics entry under BIOS: no splash, no quiet, plymouth skipped, VGA text.
 # By hand only (plymouth.md's table; boot-test.py directly, its screendumps to look at):
 # uefi-safe (boot-test.py IMG uefi --screen safe); uefi-splash-slow (--screen splash, with
 # the stick throttled by hand in boot-test.py's QEMU line: throttling.bps-total, kernel to
-# console over 2 minutes); uefi-splash-emergency (--screen splash --emergency: the word
-# emergency, systemd's short one for the spec's systemd.unit=emergency.target, which doesn't
+# console over 2 minutes); uefi-toram-splash-slow (--screen splash --toram, throttled so that
+# the copy takes over 240 s: the bar stays, splash-watchdog passes); uefi-splash-emergency (--screen
+# splash --emergency: the word emergency, systemd's short one for the spec's systemd.unit=emergency.target, which doesn't
 # fit; checked by screendumps alone, since emergency.target leaves the transport's serial getty
 # out (PL10): GRUB's theme, the splash, then systemd's prompt on tty1 by 60 s); uefi-splash-panic
 # (--test-args layerfs-path=x, a second, bogus one: the panic shell's text screen);

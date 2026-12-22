@@ -13,15 +13,33 @@
 # reads, once that buffer is full.  So the guard is no systemd unit: this
 # script starts right after plymouthd, and a copy of it stays in the
 # background, outside systemd, through the switch to the real root.  If
-# plymouthd is still running at 240 s of uptime (backotter-key-access.service
-# holds plymouth-quit.service back for up to its 180 s, so a healthy splash
-# can last that long) it sends SIGKILL (a SIGTERM stays pending on a stopped
-# process).  Then PID 1 writes on, the plymouth units' clients end (their
-# commands are "-" ones, under timeout(1): the 60-backotter-stuck-splash.conf
-# drop-ins), and the consoles come up.  On a healthy boot it ends within a
-# second of plymouthd.  It kills nothing but a pid that /run/plymouth/pid
-# names or named (the file's daemon, else the last one it had), and that only
-# while /proc/PID/comm says plymouthd.
+# plymouthd is still running 240 s after the boot last got on, it sends
+# SIGKILL (a SIGTERM stays pending on a stopped process).  Then PID 1 writes
+# on, the plymouth units' clients end (their commands are "-" ones, under
+# timeout(1): the 60-backotter-stuck-splash.conf drop-ins), and the consoles
+# come up.  On a healthy boot it ends within a second or two of plymouthd, and
+# says so.  It kills nothing but a pid that /run/plymouth/pid names or named
+# (the file's daemon, else the last one it had), and that only while
+# /proc/PID/comm says plymouthd.
+#
+# What the 240 s count from (the last of them):
+#   - the kernel's start;
+#   - in the initrd, the run-from-RAM copy's last growth: a new line in
+#     /run/backotter-toram-progress ("UPTIME KIB TOTAL_KIB PERCENT", each
+#     second, from make-img.sh's copy_live_to) whose KIB is above the ones
+#     before.  So a copy from a slow stick keeps its bar however long it takes.
+#     Lines alone are no progress: a copy that hangs on a dead stick goes on
+#     writing them, with the same KIB.  And a plymouthd that freezes during the
+#     copy stops them, since the copy's loop waits for plymouthd's answer to
+#     each percent;
+#   - the switch to the real root, once, when PID 1's comm becomes "systemd"
+#     (its main() names itself so at once; the initrd's PID 1 is "init").
+#     backotter-key-access.service holds plymouth-quit.service back for up to
+#     its 180 s there, so a healthy splash can last that long.  With another
+#     init (init=) the switch goes unseen, and the first two count on.
+# A daemon it had to kill in the initrd is replaced in the real root by
+# plymouth-start.service's, which may freeze as well: only then it stays on
+# with no plymouthd running, for that one, at most 240 s past the switch.
 #
 # How it outlives the switch: busybox's run-init deletes the initrd's files,
 # and /proc, /run and /dev move to the real root.
@@ -31,7 +49,8 @@
 #   - Its working directory is /proc, which stays usable when the mount moves.
 #     It reads "uptime", "PID/comm", "PID/stat" and, through PID 1's root,
 #     "1/root/run/plymouth/pid" (the initrd's /run before the switch, the real
-#     root's after) by paths relative to it, and opens no other path.
+#     root's after) and, before the switch only, the RAM copy's progress file,
+#     by paths relative to it, and opens no other path.
 #   - It writes to the kernel log only (/dev/kmsg, opened before the switch, at
 #     level 4: in the journal and dmesg, not on a quiet console), never to the
 #     console, where a write would block as PID 1's does.
@@ -58,6 +77,7 @@ CMDLINE=/proc/cmdline
 PROC=/proc
 # Relative to PROC from here on.
 PIDFILE=1/root/run/plymouth/pid
+PROGRESS=1/root/run/backotter-toram-progress
 FIFO=/backotter-splash-watchdog.fifo
 KMSG=/dev/kmsg
 
@@ -84,6 +104,26 @@ now() {
     case $secs$f in "" | *[!0-9]*) secs=0 cs=0; return 1 ;; esac
     f=${f#0}
     cs=$((secs * 100 + f))
+}
+
+# copy_grew: the RAM copy has grown since the last call (its first line counts
+# too).  The file only gets longer, so it stays open (fd 5) and each call reads
+# the new lines alone.  kib is the most KiB seen, empty before the first line.
+copy_grew() {
+    case $kib in
+    "")
+        # Not exec first: its redirection from a missing file would end the shell.
+        read -r _ <"$PROGRESS" || return 1
+        exec 5<"$PROGRESS"
+        kib=-1
+        ;;
+    esac
+    grew=1
+    while read -r _ k _ <&5; do
+        case $k in "" | *[!0-9]*) continue ;; esac
+        case $((k > kib)) in 1) kib=$k grew=0 ;; esac
+    done
+    return $grew
 }
 
 # watch_plymouthd PID: the background part.  Its stdin, stdout and stderr are
@@ -116,30 +156,58 @@ watch_plymouthd() {
     *) log "read -t doesn't wait in this shell: not watching plymouthd (pid $pid)"
        exit 0 ;;
     esac
-    log "watching plymouthd (pid $pid): SIGKILL if it is still running at $DEADLINE s of uptime"
+    log "watching plymouthd (pid $pid): SIGKILL if it is still running $DEADLINE s after the kernel's start, the RAM copy's last progress or the switch to the real root, whichever comes last"
+    # since: the uptime the limit counts from, and what that was.  root: 1 after
+    # the switch.  killed: the daemon killed in the initrd, until another runs.
+    since=0 what="the kernel's start" root= killed= kib=
     # Shell builtins only from here, and no path but those relative to PROC.
     while :; do
-        # The pid file's daemon (a new one, should the initrd's have died and
-        # plymouth-start.service started another), else the one it had; neither
-        # running: plymouthd has quit.  The pid file is briefly missing while
-        # the init moves /run, so its absence alone ends nothing.
-        p=
-        read -r p <"$PIDFILE"
-        if is_plymouthd "$p"; then
-            pid=$p
-        elif ! is_plymouthd "$pid"; then
-            exit 0
-        fi
-        now
-        case $((secs >= DEADLINE)) in
-        1)
-            if is_plymouthd "$pid"; then
-                log "plymouthd (pid $pid) is still running at $secs s of uptime, and the consoles wait for it: killing it (SIGKILL)"
-                kill -9 "$pid" || log "can't kill plymouthd (pid $pid)"
+        if now; then
+            # The pid file's daemon (a new one, should plymouth-start.service
+            # have started another), else the one it had; neither running:
+            # plymouthd has quit.  The pid file is briefly missing while the
+            # init moves /run, so its absence alone ends nothing.
+            p=
+            read -r p <"$PIDFILE"
+            if is_plymouthd "$p"; then
+                pid=$p
+                case $pid in "$killed") ;; *) killed= ;; esac
+            elif ! is_plymouthd "$pid"; then
+                case $killed in
+                "")
+                    log "plymouthd (pid $pid) has quit by $secs s of uptime: done"
+                    exit 0
+                    ;;
+                esac
             fi
-            exit 0
-            ;;
-        esac
+            case $root in
+            "")
+                c=
+                read -r c <1/comm
+                case $c in
+                systemd)
+                    root=1 since=$secs what="the switch to the real root"
+                    log "the switch to the real root, seen at $secs s of uptime: $DEADLINE s from here"
+                    ;;
+                *)
+                    if copy_grew; then since=$secs what="the RAM copy's last progress"; fi
+                    ;;
+                esac
+                ;;
+            esac
+            case $((secs - since >= DEADLINE)) in
+            1)
+                if is_plymouthd "$pid"; then
+                    log "plymouthd (pid $pid) is still running at $secs s of uptime, $((secs - since)) s after $what, and the boot waits for it: killing it (SIGKILL)"
+                    kill -9 "$pid" || log "can't kill plymouthd (pid $pid)"
+                    killed=$pid
+                fi
+                case $root in 1) exit 0 ;; esac
+                # In the initrd still: on to the real root's plymouthd.
+                since=$secs what="the last SIGKILL"
+                ;;
+            esac
+        fi
         read -t 1 _ <&3
     done
 }

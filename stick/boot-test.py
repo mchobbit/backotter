@@ -198,9 +198,9 @@ next frame the splash; the pair tried again, while the splash comes back, until 
 messages show) and splash-shutdown (the power-off typed before the verdicts: QEMU gone within 90 s,
 and a frame of the shutdown splash meanwhile); for "safe": safe-no-splash.  The guest's
 linux/screen-checks.sh, its lines for the boot (screen_tags: splash-boot, splash-quit,
-console-font; toram-progress with --toram; bios-simpledrm under BIOS; safe-plain, and under BIOS
-safe-vgacon), and none of checks.sh's serial-plain for "splash"; a frame "console" is taken
-before them, console-font's screen size (@SCREEN_PX@).  --test-args WORDS: more kernel
+splash-watchdog, console-font; toram-progress with --toram; bios-simpledrm under BIOS;
+safe-plain, and under BIOS safe-vgacon), and none of checks.sh's serial-plain and
+no-splash-watchdog for "splash"; a frame "console" is taken before them, console-font's screen size (@SCREEN_PX@).  --test-args WORDS: more kernel
 words after the transport's, for the by-hand modes (boot-modes.sh), as long as they fit that
 comment line.  --emergency (with --screen splash; plymouth.md's uefi-splash-emergency, by hand)
 adds the word emergency there, and checks the boot by its screendumps alone, since
@@ -455,8 +455,8 @@ NEVER = re.compile(rb"(?!)")
 # The tags of linux/screen-checks.sh's lines: each typed (without its tag) only on such a boot
 # (screen_tags): [splash], [splash-toram] (with --toram), [splash-bios], [safe], [safe-bios].
 SCREEN_TAG = re.compile(r"\[(splash|splash-toram|splash-bios|safe|safe-bios)\] ")
-# checks.sh's checks a screen boot leaves out: serial-plain is for the boots with no splash.
-SCREEN_DROPS = {"splash": {"serial-plain"}, "safe": set()}
+# checks.sh's checks a screen boot leaves out: these two are for the boots with no splash.
+SCREEN_DROPS = {"splash": {"serial-plain", "no-splash-watchdog"}, "safe": set()}
 # make-img.sh's default line: a fixed-width field, the value padded with spaces after its
 # closing quote (GRUB ignores them); an older image's numbered default.
 DEFAULT_FIELD = re.compile(rb'^set default="([^"$]*)"( *)$', re.M)

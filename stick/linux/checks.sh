@@ -91,5 +91,9 @@ check failed-units 'n=$(systemctl --failed --no-legend | wc -l); systemctl --fai
 # splash on the command line, and plymouth-start.service skipped by its condition (or not
 # there: an image from before the plymouth slim).  boot-test.py --screen splash leaves it out.
 check serial-plain 'case " $(cat /proc/cmdline) " in *" splash "*) echo "splash on the command line"; exit 1 ;; esac; l=$(systemctl show -P LoadState plymouth-start.service); r=$(systemctl show -P ConditionResult plymouth-start.service); s=$(systemctl show -P ActiveState plymouth-start.service); echo "no splash; plymouth-start.service $l, $s, condition $r"; test "$s" = inactive && { test "$l" = not-found || test "$r" = no; }'
+# Nor has it a splash watchdog (docs/design/plymouth.md, "Failure visibility"): the initrd's
+# script leaves at once without the word splash.  No line of its in the kernel log, no process.
+# Left out with serial-plain; screen-checks.sh's splash-watchdog is its opposite.
+check no-splash-watchdog 'w=$(dmesg | grep -F "backotter-splash-watchdog: "); p=$(grep -la "init-premount/[b]ackotter-splash-watchdog" /proc/[0-9]*/cmdline 2>/dev/null | tr "\n" " "); echo "kernel log: ${w:-no line of it}; processes: ${p:-none}"; test -z "$w" && test -z "$p"'
 check marker 'cd /cdrom && grep "  ./.disk/backotter.json$" md5sum.txt | md5sum -c --quiet && python3 -c "import json; m = json.load(open(\".disk/backotter.json\")); print(m[\"image_id\"], m[\"platform\"], m[\"base\"][\"os\"], m[\"base\"][\"release\"], \"zfs\", m[\"zfs\"][\"version\"], len(m[\"zfs\"][\"features\"]), \"features\")"'
 check memory 'free -m | awk "/Mem:/{print \$3 \" MB used of \" \$2}"'

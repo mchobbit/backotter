@@ -1336,10 +1336,10 @@ class SplashHarness(unittest.TestCase):
         base = names(BT.check_script("linux", "usb"))
         self.assertIn("serial-plain", base)
         for screen, ram, fw, want in (
-                ("splash", None, "uefi", ["splash-boot", "splash-quit", "console-font"]),
-                ("splash", None, "uefi-secureboot", ["splash-boot", "splash-quit", "console-font"]),
-                ("splash", None, "bios", ["splash-boot", "splash-quit", "console-font", "bios-simpledrm"]),
-                ("splash", "toram", "uefi", ["splash-boot", "splash-quit", "console-font", "toram-progress"]),
+                ("splash", None, "uefi", ["splash-boot", "splash-quit", "splash-watchdog", "console-font"]),
+                ("splash", None, "uefi-secureboot", ["splash-boot", "splash-quit", "splash-watchdog", "console-font"]),
+                ("splash", None, "bios", ["splash-boot", "splash-quit", "splash-watchdog", "console-font", "bios-simpledrm"]),
+                ("splash", "toram", "uefi", ["splash-boot", "splash-quit", "splash-watchdog", "console-font", "toram-progress"]),
                 ("safe", None, "bios", ["safe-plain", "safe-vgacon"]),
                 ("safe", None, "uefi", ["safe-plain"])):
             with self.subTest(screen=screen, ram=ram, fw=fw):
@@ -1352,6 +1352,13 @@ class SplashHarness(unittest.TestCase):
                 self.assertFalse([l for l in text.splitlines() if l.startswith("#") and "[splash" in l])
         self.assertNotIn("serial-plain", names(BT.check_script("linux", "usb", screen="splash", firmware="uefi")))
         self.assertIn("serial-plain", names(BT.check_script("linux", "usb", screen="safe", firmware="bios")))
+        # The splash watchdog: its own check on every splash boot, the opposite one on every other.
+        for kw, want in (({}, "no-splash-watchdog"), ({"ram": "toram"}, "no-splash-watchdog"),
+                         ({"screen": "safe", "firmware": "uefi"}, "no-splash-watchdog"),
+                         ({"screen": "splash", "firmware": "bios"}, "splash-watchdog"),
+                         ({"screen": "splash", "firmware": "uefi", "ram": "toram"}, "splash-watchdog")):
+            self.assertEqual([n for n in names(BT.check_script("linux", "usb", **kw)) if "watchdog" in n],
+                             [want], kw)
         # The run from RAM twin's checks leave out what reads the stick's /cdrom, the theme in the
         # initrd's archive among them.
         self.assertNotIn("initrd-plymouth", names(BT.check_script("linux", "usb", ram="toram", screen="splash",

@@ -580,10 +580,11 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   plymouthd starts, does nothing without `splash` on the kernel line (the
   serial, safe graphics and plain entries) or without a plymouthd, and
   otherwise leaves a background copy of itself that polls once a second and,
-  if plymouthd is still running at 240 s of uptime (key-access's 180 s plus a
-  margin), sends it SIGKILL (a SIGTERM stays pending on a stopped process),
-  logs why and exits. It exits as well, within a second, once plymouthd is
-  gone, so a healthy boot keeps nothing. It kills nothing but a pid that
+  if plymouthd is still running 240 s after the boot last got on ("The
+  watchdog's 240 s", below), sends it SIGKILL (a SIGTERM stays pending on a
+  stopped process) and logs why. It exits, within a second or two, once
+  plymouthd is gone, and logs that too, so a healthy boot keeps nothing. It
+  kills nothing but a pid that
   `/run/plymouth/pid` names or named (following that file, should
   plymouth-start.service have started a new daemon, and keeping the last
   daemon it named while it names none), and that only while its `/proc/PID/comm` is
@@ -594,9 +595,10 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   opened and unlinked before the switch), and checks first that they are
   builtins, and that `read -t` waits, or does nothing; its working directory
   is `/proc`, which stays valid when the mount moves, and it reads `uptime`,
-  `PID/comm`, `PID/stat` and `1/root/run/plymouth/pid` (PID 1's root: the
-  initrd's `/run` before the switch, the real root's after) by paths
-  relative to it; it writes only to the kernel log (`/dev/kmsg`, opened
+  `PID/comm`, `PID/stat`, `1/root/run/plymouth/pid` (PID 1's root: the
+  initrd's `/run` before the switch, the real root's after) and, before the
+  switch only, `1/root/run/backotter-toram-progress` by paths relative to
+  it; it writes only to the kernel log (`/dev/kmsg`, opened
   before, at level 4: in the journal and dmesg, not on a quiet console),
   never to the console, where it would block as PID 1 does. make-img.sh runs
   the initrd's busybox, by its own loader, to check those builtins (not on a
@@ -604,8 +606,7 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   Nothing kills it at the switch: initramfs-tools and run-init kill no
   process, and the casper initrd has no systemd; so it needs no `@` in
   `argv[0]`, which only systemd's shutdown honours, and there it should go.
-  A boot still on a healthy splash at 240 s (a run-from-RAM copy from a very
-  slow stick, say) loses the splash and goes on in text. The systemd side
+  The systemd side
   keeps no guard: after the kill PID 1 writes on, `plymouth-quit-wait`
   ends (its `plymouth --wait` returns once the daemon is gone), the consoles
   come up, and with the drop-ins below no plymouth unit is failed, so there
@@ -626,6 +627,55 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   timeout), and the unit ends ok; the layer build checks the base's commands
   and timeouts are still the ones the drop-ins assume. A stopped daemon then
   holds only `plymouth-quit-wait.service`, the watchdog's job.
+- **The watchdog's 240 s** (user, 2026-12-22). They first counted from
+  power-on, so a run-from-RAM copy below about 3.5 MB/s, which runs in the
+  initrd, lost its progress bar on a healthy boot. Now they count from the
+  last of:
+  - the kernel's start;
+  - in the initrd, the RAM copy's last growth: a line in
+    `/run/backotter-toram-progress` whose KIB is above every one before it
+    (its first line counts too). A slow copy keeps its bar however long it
+    takes. A new line alone is no progress: when the stick has died, cp hangs
+    but the copy's loop goes on writing lines with the same KIB, and there
+    the splash is cut 240 s after the last growth;
+  - the switch to the real root, seen once, when PID 1's comm becomes
+    `systemd` (systemd's main() names itself so at once; the initrd's PID 1 is
+    `init`). key-access's 180 s and a margin fit after it. With another init
+    (`init=`) the switch goes unseen and the first two count on.
+
+  A plymouthd it had to kill in the initrd is replaced in the real root by
+  `plymouth-start.service`'s, which may freeze for the same reason. So after
+  a kill in the initrd, and only then, the watchdog stays on with no
+  plymouthd running, for that next one, and ends with it, or 240 s after the
+  switch.
+
+  plymouth's client calls in the copy (`copy_live_to`: `--ping`,
+  `change-mode`, `system-update`, `display-message`) have no time limit, and
+  a client waits for a frozen daemon for ever. That stays so on purpose: it
+  is how the watchdog sees the freeze. The loop's calls are in the
+  background, so cp itself never waits for plymouthd; the loop hangs at its
+  next call and its lines stop. The calls before and after cp are casper's
+  own, so there the boot does wait, until the watchdog's kill ends the client
+  and casper goes on (a unit test runs the copy that way). With limits on the
+  calls the loop would go on writing lines past the freeze, and a frozen
+  splash would last as long as the copy.
+
+  Worst cases, for a plymouthd that freezes (each plus the poll's second or
+  two; "the kill" is when the text consoles or the next splash take over):
+
+  | It freezes | The kill, at the latest |
+  |---|---|
+  | in the initrd, no copy or before it | 240 s of uptime if the initrd waits for it (casper's `--ping` before a copy); else 240 s after the switch, itself before 240 s of uptime: under 480 s of uptime. On a usual boot, the switch at some 10-15 s, about 255 s |
+  | during the RAM copy, which runs on for over 240 s more | 240 s after the freeze (the loop's last line); the copy goes on without its bar |
+  | during the RAM copy, which ends sooner | 240 s after the copy's end (the line after cp counts, and casper then waits): under 480 s after the freeze |
+  | after the copy, before the switch | 240 s after the copy's end if casper waits, else 240 s after the switch: under 480 s after the freeze |
+  | after the switch | 240 s after the switch |
+  | a second one, `plymouth-start.service`'s after a kill in the initrd | 240 s after the switch |
+
+  Not covered, before this change or after: a plymouthd that freezes in the
+  first moment, during init-premount/plymouth's own `show-splash`. The init
+  waits there, and the watchdog's line in ORDER comes after it, so it never
+  starts.
 - **A unit failed** during a quiet boot: the messages were under the splash.
   RT13's launcher shows one more line on its first-notes screen when
   `systemctl --failed` is not empty, "Boot problems: N failed units (tty2:
@@ -669,7 +719,8 @@ The patch gains, around its `cp -a` (:745):
 
 As built (PL5): the loop's percent is capped at 99 until the copy is done,
 and each line of `/run/backotter-toram-progress` is `UPTIME KIB TOTAL_KIB
-PERCENT`. The last line says 100 only when `cp` succeeded: a failed copy (a
+PERCENT`. The splash watchdog reads the KIB ("Failure visibility"). The last
+line says 100 only when `cp` succeeded: a failed copy (a
 full tmpfs) ends the bar and the file on its real percent, and casper goes
 on as stock casper does. That last line's KIB stays a few KiB under
 TOTAL_KIB, since `.disk` is copied after the block. The prototype's 1 s
@@ -972,11 +1023,20 @@ boots `other>bko-rescue-nomodeset`. Where it differs from the plan above:
 - The guest's checks are tagged lines in `stick/linux/screen-checks.sh` (an
   `img-inputs.tsv` `linux ... tests` row), typed after checks.sh: `[splash]`
   `splash-boot` (the `SCREEN` words, `plymouth-start.service`'s condition
-  met, `/sys/class/tty/console/active` only `tty0`), `splash-quit` and
-  `console-font`; `[splash-toram]` `toram-progress`; `[splash-bios]`
+  met, `/sys/class/tty/console/active` only `tty0`), `splash-quit`,
+  `splash-watchdog` and `console-font`; `[splash-toram]` `toram-progress`; `[splash-bios]`
   `bios-simpledrm`; `[safe]` `safe-plain`; `[safe-bios]` `safe-vgacon` (VGA+
   and no DRM card). `console-font` takes QEMU's screen size from a
   screendump of the console ("Console font").
+- `splash-watchdog` (user, 2026-12-22), on every `splash` boot whose shell is
+  reached: the kernel log has the watchdog's three lines, once each
+  (`watching plymouthd (pid N)`, `the switch to the real root, seen at`,
+  `plymouthd (pid N) has quit`), no `killing it (SIGKILL)`, and no process of
+  it is left. A line missing is a FAIL, so a watchdog that never started,
+  gave up or died on the way can't pass. checks.sh's `no-splash-watchdog` is
+  the opposite, for the serial, plain and safe graphics boots: no line, no
+  process; a `splash` boot leaves it out, as `serial-plain`. The emergency
+  pass has no shell, so neither.
 - checks.sh gains `initrd-plymouth` and `plymouth-theme` (amd64, below) and
   `serial-plain` (no `splash`; `plymouth-start.service` inactive, its
   condition not met or the unit not found), which a `splash` boot leaves
@@ -996,12 +1056,13 @@ with boot-test.py directly, and none has a checks file of its own.
 | Mode | Boots | Checks | |
 |---|---|---|---|
 | `uefi-splash` | `other>bko-rescue` | the new checks, Esc and shutdown included | *round* |
-| `uefi-secureboot-splash` | the same, SB on | `grub-theme`, `splash-shown`, `splash-quit` | *round* |
+| `uefi-secureboot-splash` | the same, SB on | `grub-theme`, `splash-shown`, `splash-quit`, `splash-watchdog` | *round* |
 | `bios-splash` | the same, BIOS | the same, and simpledrm from VBE | *round* |
 | `uefi-toram-splash` | `other>bko-rescue-toram` | the same and `toram-progress` | *round* |
 | `bios-safe` | `other>bko-rescue-nomodeset`, BIOS | no `splash`, no `quiet` in `/proc/cmdline`, plymouth skipped, vgacon (no simpledrm card) | *round* |
 | `uefi-safe` | the same, UEFI | no `splash`, no `quiet`, plymouth skipped | by hand |
 | `uefi-splash-slow` | `other>bko-rescue`, the stick throttled (QEMU `throttling.bps-total`) so kernel to console takes over 2 minutes | `failed-units` 0, `splash-quit`, the console up | by hand |
+| `uefi-toram-splash-slow` | `other>bko-rescue-toram`, the stick throttled so that the copy takes over 240 s (some 2.5 MB/s for PL10's 831 MiB), boot-test.py with `--timeout 900` (its 300 s is too short) | the bar up to 100% past 240 s of uptime, `toram-progress`, `splash-watchdog` | by hand |
 | `uefi-splash-emergency` | `--screen splash --emergency`: `bko_test_args` adds systemd's short form `emergency` after the transport, since `systemd.unit=emergency.target` does not fit the 67 bytes next to it (PL8) | by screendumps alone (user, 2026-12-21): emergency.target's transaction leaves the transport's serial getty out, so no login comes on ttyS0 (PL10), and none is wanted. GRUB's theme, the splash, then by 60 s three frames in a row after the splash's last show systemd's emergency prompt on tty1: a few lines of text at the top of a black screen, not #1F2937 (boot-test.py's `emergency-screen`). QEMU is stopped, not powered off | by hand |
 | `uefi-splash-panic` | `bko_test_args` adds a second, bogus `layerfs-path=` (casper takes the last: `parse_cmdline`, scripts/casper:32-69; PL1b) | the panic shell's text screen | by hand |
 | `uefi-splash-lowmem` | `other>bko-rescue-toram` in an 896 MiB guest (user, 2026-12-21): boot-test.py's `low_memory_mib` for PL10's image, its 831 MiB copy rounded up to 64 MiB and 64 more, so the copy does not fit (2 GiB holds it and runs to 100%: PL10) | no copy (`/cdrom` is the stick), the splash's display-message "Not enough RAM to copy the stick: running from it; leave it plugged in" (26ca4f1b, PL10 F3), the console's low-RAM line | by hand |
@@ -1014,17 +1075,18 @@ boot-test.py:162-165), so only `uefi-release-top-splash` boots the entries
 users actually boot.
 
 A stuck plymouthd is checked by hand: the initrd's splash watchdog kills it
-at 240 s of uptime and the console comes up with 0 failed units. A `break=`
+(240 s of uptime when PL10 ran; since 2026-12-22, 240 s after the switch to
+the real root or the RAM copy's last growth) and the console comes up with 0 failed units. A `break=`
 shell can't stop it, since `maybe_break` calls `panic`, which quits plymouth
 first (PL1b). PL1b used `systemd.debug_shell` and `kill -STOP` of the pid in
 `/run/plymouth/pid` at about 17 s: with no guard neither getty came up in
 330 s. PL10 stopped it at 10-25 s (before and after plymouth-read-write) and
 found PL4's systemd guard could not fire (F1). The check, with the watchdog:
-the kernel log has `backotter-splash-watchdog: watching plymouthd (pid N)`
-on every splash boot and no watchdog process is left once the splash has
-quit; with the daemon stopped (at about 10 s, and once plymouth-read-write
-is active) the splash stays up to 240 s, then the kernel log has `... is
-still running at 240 s of uptime ...: killing it (SIGKILL)`, getty@tty1 is
+with the daemon stopped (at about 10 s, and once plymouth-read-write is
+active) the splash stays up until 240 s after the `the switch to the real
+root` line, then the kernel log has `... is still running at N s of uptime,
+240 s after the switch to the real root ...: killing it (SIGKILL)`
+(`splash-watchdog` checks the healthy boots), getty@tty1 is
 active, `systemctl --failed` is empty, and plymouth-start, plymouth-read-write
 and plymouth-quit ended ok. It is not a mode: stopping the daemon at the
 right moment would need a hook in the image.

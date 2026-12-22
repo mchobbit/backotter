@@ -8,6 +8,11 @@
 # plymouth has quit: no daemon answers, plymouth-quit-wait.service ended with success, and
 # getty@tty1 (the console) started after it (spec: "Hand-off to the console on tty1").
 [splash] check splash-quit 'timeout 5 plymouth --ping >/dev/null 2>&1; p=$?; r=$(systemctl show -P Result plymouth-quit-wait.service); a=$(systemctl show -P ActiveEnterTimestampMonotonic plymouth-quit-wait.service); g=$(systemctl show -P InactiveExitTimestampMonotonic getty@tty1.service); echo "plymouth --ping: $p; plymouth-quit-wait.service $r, done at ${a:-0} us; getty@tty1 started at ${g:-0} us"; test "$p" != 0 && test "$r" = success && test "${a:-0}" -gt 0 && test "${g:-0}" -ge "${a:-0}"'
+# The initrd's splash watchdog did its job (spec: "Failure visibility"): the kernel log has it
+# watching plymouthd, seeing the switch to the real root and plymouthd's quit, once each, and no
+# kill; and no process of it is left ([b]: not this check's own shell).  A watchdog that never
+# started, or died on the way, leaves a line out, and that fails.
+[splash] check splash-watchdog 'w=$(dmesg | grep -F "backotter-splash-watchdog: "); n() { echo "$w" | grep -c "backotter-splash-watchdog: $1"; }; s=$(n "watching plymouthd (pid "); r=$(n "the switch to the real root, seen at "); q=$(n "plymouthd (pid [0-9]*) has quit "); k=$(n ".*SIGKILL)"); p=$(grep -la "init-premount/[b]ackotter-splash-watchdog" /proc/[0-9]*/cmdline 2>/dev/null | tr "\n" " "); echo "kernel log: watching $s, the switch $r, plymouthd quit $q, kills $k; processes left: ${p:-none}"; echo "$w" | sed "s/backotter-splash-watchdog: //" | tail -n 2; test "$s" = 1 && test "$r" = 1 && test "$q" = 1 && test "$k" = 0 && test -z "$p"'
 # tty1's font (the launcher's pick: docs/design/plymouth.md, "Console font", OQ20): the
 # tallest Uni2-Terminus that leaves 80x24 on QEMU's screen (@SCREEN_PX@: boot-test.py's
 # screendump of the console, WIDTHxHEIGHT), the doubled 32x16 (32x64) first; and tty1's cells

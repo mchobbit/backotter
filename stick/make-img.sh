@@ -72,7 +72,8 @@
 #     splash (SCREEN below; docs/design/plymouth.md, "Kernel line per entry"),
 #     whose theme the initrd's appended archive carries, taken from the layer,
 #     with the splash watchdog (stick/initrd), which kills a plymouthd still
-#     running at 240 s of uptime
+#     running 240 s after the boot last got on (the kernel's start, the RAM
+#     copy's last growth, the switch to the real root)
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -908,9 +909,13 @@ EOF
         # on top, so the bar would stall at 95%), at most 99 until the copy is
         # done, and a line "UPTIME KIB TOTAL_KIB PERCENT" for each in
         # /run/backotter-toram-progress (moved into the system's /run), for the
-        # tests; then 100, an empty message and the boot-up mode again.  100 only
-        # when cp says the copy is whole: a failed copy (a full tmpfs) ends on
-        # its real percent, though casper goes on as stock casper does.  The
+        # tests and the splash watchdog, which gives the splash 240 s from the
+        # KIB's last growth.  plymouth's calls have no time limit of their own: a
+        # plymouthd that froze holds the loop at its next one, so the lines stop,
+        # and the calls after cp, until the watchdog kills it.  Then 100, an empty
+        # message and the boot-up mode again.  100 only when cp says the copy is
+        # whole: a failed copy (a full tmpfs) ends on its real percent, though
+        # casper goes on as stock casper does.  The
         # empty message clears the bar's "N% complete": two-step draws it as
         # the message line and keeps it through a mode change (it has no
         # hide-message), so it would stay over the spinner (PL10 F2).  The last
@@ -1053,7 +1058,9 @@ fi
 # plymouthd blocks PID 1 itself, so no systemd unit can end it.  The guard is
 # stick/initrd's init-premount script, started right after plymouth's and left
 # in the background, outside systemd, through the switch to the real root;
-# it kills a plymouthd still running at 240 s of uptime.  The init runs only
+# it kills a plymouthd still running 240 s after the kernel's start, the RAM
+# copy's last growth (copy_live_to's /run/backotter-toram-progress, above) or
+# the switch to the real root, whichever is last.  The init runs only
 # what scripts/init-premount/ORDER lists (mkinitramfs writes it), so the
 # stock ORDER gets the watchdog's line after plymouth's.  With SCREEN only, as
 # the theme: no other entry boots a splash.

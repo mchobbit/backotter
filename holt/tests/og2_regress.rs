@@ -68,3 +68,15 @@ fn og2_e937b47e2e69e474() {
     let found = bko_holt::probe::probe_all(&bko_holt::bytes::MemSource(dev));
     assert!(found.is_empty(), "{found:?}");
 }
+
+/// og2 322f48a8244e45ed: panic at holt/src/probe/lvm.rs `vg_summary`: attempt to multiply with overflow, an extent size of 8190000000000000002 sectors (target lvmtext)
+#[test]
+#[ignore = "og2 322f48a8244e45ed: a VG's sizes past u64 wrap in a release build; the fix changes output"]
+fn og2_322f48a8244e45ed() {
+    use bko_holt::json::Value;
+    use bko_holt::probe::lvm::{parse_config, vg_summary};
+    let data = og2_fixture("lvmtext", "322f48a8244e45ed");
+    let vg = vg_summary(&parse_config(&String::from_utf8_lossy(&data)).unwrap()).unwrap();
+    // No such size in bytes: unknown, never a wrapped number.
+    assert_eq!(vg.get("extent_size_bytes"), Some(&Value::Null));
+}

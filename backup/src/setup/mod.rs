@@ -871,7 +871,7 @@ fn steps(
         }
     };
     // A rest-server's login: its password, asked for apart from the URL.
-    let login = match &chosen {
+    let mut login = match &chosen {
         Chosen::Rest { url } if state::has_login(url) => Some(ask.login_password(url)?),
         _ => None,
     };
@@ -1031,7 +1031,6 @@ fn steps(
             .map_err(|e| failed("target", e))?,
         ),
     };
-    let rest_url = repo.as_ref().and_then(Repo::rest_url_bytes).map(Zeroed);
     let mut shown = repo.as_ref().map(Repo::shown).unwrap_or_default();
     let rest = matches!(chosen, Chosen::Rest { .. });
     rep.say(&format!("install ID {install_id}"));
@@ -1045,8 +1044,9 @@ fn steps(
         Ok(r)
     };
     let probe_pw = probe_password(h);
-    let probe = rustic(
-        password_file(&paths.work, "probe-password", &probe_pw)?,
+    let probe_file = password_file(&paths.work, "probe-password", &probe_pw)?;
+    let mut probe = rustic(
+        probe_file.clone(),
         repo.as_ref().map_or_else(
             || Repo::local(paths.work.join("no-repository")).map_err(|e| failed("rustic", e)),
             |r| Ok(r.again()),
@@ -1055,27 +1055,42 @@ fn steps(
     let version = probe.gate().map_err(|e| failed("rustic_version", e))?;
     rep.say(&format!("rustic-bko: {version}"));
     let there = repo.is_some()
-        && match probe.probe() {
-            Probe::WrongPassword | Probe::Opens(_) => true,
-            Probe::NoConfig => {
-                // rustic-bko can't tell a refused login from no repository.
-                if login.is_some() {
-                    rep.note(format!(
+        && loop {
+            break match probe.probe() {
+                Probe::WrongPassword | Probe::Opens(_) => true,
+                Probe::NoConfig => {
+                    // rustic-bko can't tell a refused login from no repository:
+                    // a person is asked now, not told by a failed init once
+                    // every question is answered and the words written down.
+                    if let (Some(_), Chosen::Rest { url }) = (&login, &chosen) {
+                        stopped(stop)?;
+                        if ask.interactive() && ask.login_again(&shown)? {
+                            let pw = ask.login_password(url)?;
+                            let again = Repo::rest_with_password(url, pw.as_str())
+                                .map_err(|e| failed("target", e))?;
+                            probe = rustic(probe_file.clone(), again.again())?;
+                            repo = Some(again);
+                            login = Some(pw);
+                            continue;
+                        }
+                        rep.note(format!(
                         "the server at {shown} has no repository there, or refused the login: a new repository is made there, which fails if it was the login"
                     ));
+                    }
+                    false
                 }
-                false
-            }
-            Probe::Unreachable(why) => {
-                return Err(Stop::new(
-                    Exit::Deferred,
-                    "target_absent",
-                    format!("the server at {shown} can't be reached ({why})"),
-                ));
-            }
-            Probe::Failed(f) => return Err(failed("repository_failed", f)),
+                Probe::Unreachable(why) => {
+                    return Err(Stop::new(
+                        Exit::Deferred,
+                        "target_absent",
+                        format!("the server at {shown} can't be reached ({why})"),
+                    ));
+                }
+                Probe::Failed(f) => return Err(failed("repository_failed", f)),
+            };
         };
     drop(probe);
+    let rest_url = repo.as_ref().and_then(Repo::rest_url_bytes).map(Zeroed);
     // The password, and an existing repository opened and judged, before
     // anything else is asked; a new one is made only once every question
     // is answered and the recovery words are written down.

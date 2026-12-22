@@ -47,6 +47,7 @@ IOSchedulingClass=idle
 SuccessExitStatus=4
 KillMode=mixed
 TimeoutStopSec={stop_s}
+LimitCORE=0
 "
     )
 }
@@ -191,6 +192,7 @@ mod tests {
             "SuccessExitStatus=4",
             "\nKillMode=mixed\n",
             "\nTimeoutStopSec=700\n",
+            "\nLimitCORE=0\n",
         ] {
             assert!(s.contains(want), "{want}");
         }

@@ -22,7 +22,10 @@
 //!
 //! And BB12's: a rest-server that wants a login, set up, run, checked and
 //! asked its status with that login, which is in no argument of rustic-bko
-//! or bko-holt, no log, no message and nothing kept but `rest-url`.
+//! or bko-holt, no log, no message, nothing on the rescue stick the run
+//! and `bko-backup stick` write, and nothing kept but `rest-url`; a login
+//! file others may read refused; and a person at a terminal who mistypes
+//! the login's password asked for it again before anything else is.
 
 #![allow(
     clippy::too_many_lines,
@@ -36,11 +39,12 @@ use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::rustic::{Cache, Probe, Repo, Rustic};
-use bko_backup::setup::answers::Answers;
-use bko_backup::setup::ask::FromFile;
+use bko_backup::setup::answers::{Answers, TargetAnswer};
+use bko_backup::setup::ask::{Ask, FromFile, Pw, TargetOffer};
 use bko_backup::setup::schedule::Scheduler;
 use bko_backup::setup::{self, Done, SetupHost};
 use bko_backup::snap;
+use bko_backup::stick::fixture::{Fixture, StickKind};
 use bko_backup::store::Machine;
 use bko_backup::tree::others::{Disk, Facts};
 use bko_backup::tree::{Plan, Setup};
@@ -71,6 +75,12 @@ fn write(p: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(p, bytes).unwrap();
+}
+
+/// A file with a password in it, as setup takes one.
+fn write_secret(p: &Path, bytes: &[u8]) {
+    write(p, bytes);
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn private_dir(p: &Path) {
@@ -131,11 +141,19 @@ struct Test {
     sbin: PathBuf,
     scheduled: Vec<(Scheduler, PathBuf)>,
     dbs: Vec<bko_backup::hook::db::Db>,
+    /// A rescue stick plugged in.
+    stick: Option<Fixture>,
 }
 
 impl Host for Test {
     fn paths(&self) -> &Paths {
         &self.paths
+    }
+
+    fn stick_media(&mut self) -> Option<&mut dyn bko_backup::stick::Media> {
+        self.stick
+            .as_mut()
+            .map(|f| f as &mut dyn bko_backup::stick::Media)
     }
 
     fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
@@ -388,7 +406,7 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
     write(&set.join("SHA256SUMS"), sums.as_bytes());
     let drive = tp.join("drive");
     std::fs::create_dir_all(&drive).unwrap();
-    write(&tp.join("pw"), format!("{PW}\n").as_bytes());
+    write_secret(&tp.join("pw"), format!("{PW}\n").as_bytes());
     let layout = std::fs::read_to_string(format!(
         "{}/../holt/tests/corpus/debian13-4kn/src.json",
         env!("CARGO_MANIFEST_DIR")
@@ -412,6 +430,7 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
             "postgresql@16-main.service",
             "/var/lib/postgresql/16/main",
         )],
+        stick: None,
     };
     write(&t.tree.join("etc/hostname"), b"debian13\n");
     write(&t.tree.join("srv/data/a"), &noise(1, 200_000));
@@ -739,7 +758,7 @@ fn whole_setup() {
     );
 
     // A wrong password: stopped, nothing changed.
-    write(&tp.join("pw"), b"not the password\n");
+    write_secret(&tp.join("pw"), b"not the password\n");
     let (d, _) = set_up(&mut t, &again, false);
     let e = d.unwrap_err();
     assert_eq!((e.exit, e.code), (Exit::Failed, "wrong_password"), "{e:?}");
@@ -747,7 +766,7 @@ fn whole_setup() {
         std::fs::read_to_string(paths.state.join("password")).unwrap(),
         PW
     );
-    write(&tp.join("pw"), format!("{PW}\n").as_bytes());
+    write_secret(&tp.join("pw"), format!("{PW}\n").as_bytes());
 
     // A new machine (no state) on a store whose root-<uuid> folder holds
     // another machine's repository: refused.
@@ -885,6 +904,117 @@ fn holding(dir: &Path, what: &[&str], skip: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// A person at a terminal, whose answers are FILE's but the login's
+/// password, typed from LOGINS in turn.
+struct Typed {
+    file: FromFile,
+    logins: Vec<&'static str>,
+    /// What was asked, in order, as far as this test looks.
+    asked: Vec<&'static str>,
+}
+
+impl Ask for Typed {
+    fn interactive(&self) -> bool {
+        true
+    }
+    fn show(&mut self, line: &str) {
+        panic!("refused: {line}");
+    }
+    fn bundle(&mut self) -> Option<PathBuf> {
+        self.file.bundle()
+    }
+    fn disk(&mut self, d: &setup::disks::Disk) -> Result<setup::disks::Choice, Stop> {
+        self.file.disk(d)
+    }
+    fn disks_done(&mut self, disks: &[setup::disks::Disk]) -> Result<(), Stop> {
+        self.file.disks_done(disks)
+    }
+    fn target(&mut self, offers: &[TargetOffer], suggest: &str) -> Result<TargetAnswer, Stop> {
+        self.file.target(offers, suggest)
+    }
+    fn login_password(&mut self, _shown: &str) -> Result<Pw, Stop> {
+        self.asked.push("login_password");
+        Ok(Pw::new(self.logins.remove(0).to_string()).unwrap())
+    }
+    fn login_again(&mut self, _shown: &str) -> Result<bool, Stop> {
+        self.asked.push("login_again");
+        Ok(!self.logins.is_empty())
+    }
+    fn new_password(&mut self) -> Result<Pw, Stop> {
+        self.asked.push("new_password");
+        self.file.new_password()
+    }
+    fn password(&mut self, attempt: u32) -> Result<Pw, Stop> {
+        self.asked.push("password");
+        self.file.password(attempt)
+    }
+    fn adopt_empty(&mut self, shown: &str) -> Result<bool, Stop> {
+        self.file.adopt_empty(shown)
+    }
+    fn keyboard(&mut self, offers: &[setup::offers::KeyboardOffer]) -> Result<Keyboard, Stop> {
+        self.asked.push("keyboard");
+        self.file.keyboard(offers)
+    }
+    fn hint(&mut self) -> Result<Option<String>, Stop> {
+        self.file.hint()
+    }
+    fn recovery(&mut self, has_one: bool) -> Result<bool, Stop> {
+        self.file.recovery(has_one)
+    }
+    fn confirm(&mut self, question: &str) -> Result<bool, Stop> {
+        self.file.confirm(question)
+    }
+    fn words(&mut self, w: &bko_holt::recovery::Words) -> Result<(), Stop> {
+        self.file.words(w)
+    }
+    fn excludes(&mut self) -> Result<Vec<String>, Stop> {
+        self.file.excludes()
+    }
+    fn hooks(
+        &mut self,
+        kept: &[bko_backup::config::Hook],
+        offers: &[bko_backup::hook::Offer],
+    ) -> Result<Vec<bko_backup::config::Hook>, Stop> {
+        self.file.hooks(kept, offers)
+    }
+    fn first_run(&mut self) -> Result<bool, Stop> {
+        self.file.first_run()
+    }
+}
+
+/// The stick T has, just written with the answer REP says (`whole`): its
+/// warnings.  Nothing on it, its config partition's raw bytes included,
+/// holds one of SECRETS, and its copy of system.json names URL.
+fn stick_without(t: &Test, rep: &Report, url: &str, secrets: &[&str]) -> Vec<String> {
+    let out = rep
+        .stick
+        .clone()
+        .unwrap_or_else(|| panic!("no stick: {:?}", rep.said));
+    assert_eq!(out.get_str("answer"), Some("whole"), "{}", out.compact());
+    let fx = t.stick.as_ref().unwrap();
+    let has = |b: &[u8], w: &str| b.windows(w.len()).any(|x| x == w.as_bytes());
+    let files = fx.files("sdc");
+    let copy = files
+        .iter()
+        .find(|(p, _)| p.ends_with("/system.json"))
+        .unwrap_or_else(|| panic!("{:?}", files.keys()))
+        .1;
+    assert!(has(copy, url));
+    let raw = std::fs::read(fx.tree.p("/dev/sdc3")).unwrap();
+    assert!(has(&raw, url), "the partition searched is the one written");
+    for w in secrets {
+        assert!(!has(&raw, w), "the config partition holds {w}");
+        for (p, b) in &files {
+            assert!(!has(b, w), "{p} holds {w}");
+        }
+    }
+    out.arr_at(&["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 #[test]
 fn whole_setup_with_a_rest_login() {
     const LOGIN: &str = "n/a s@fe:100%";
@@ -907,7 +1037,7 @@ fn whole_setup_with_a_rest_login() {
     let url = format!("rest:http://bko@127.0.0.1:{port}/m");
     let answers = |name: &str, url: &str, login: &str| {
         let login_file = tp.join(format!("{name}-login"));
-        write(&login_file, format!("{login}\n").as_bytes());
+        write_secret(&login_file, format!("{login}\n").as_bytes());
         let p = tp.join(format!("{name}.json"));
         write(
             &p,
@@ -941,6 +1071,21 @@ fn whole_setup_with_a_rest_login() {
     quiet(&format!("{e:?} {:?}", rep.said));
     assert!(!repo.join("config").exists() && !paths.state.join("rest-url").exists());
 
+    // A login file others may read: refused before the server is asked.
+    let open = answers("open", &url, LOGIN);
+    std::fs::set_permissions(
+        tp.join("open-login"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let (d, rep) = set_up(&mut t, &open, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Usage, "bad_answers"), "{e:?}");
+    assert!(e.text.contains("open-login: it has mode 644"), "{e:?}");
+    quiet(&format!("{e:?} {:?}", rep.said));
+    std::fs::remove_file(tp.join("open-login")).unwrap();
+    assert!(!repo.join("config").exists());
+
     // The right one: the repository made there, the login kept 0600.
     let (d, rep) = set_up(&mut t, &answers("right", &url, LOGIN), false);
     let done = d.unwrap();
@@ -956,7 +1101,9 @@ fn whole_setup_with_a_rest_login() {
     assert_eq!(c.target, Target::Rest { url: url.clone() });
     assert_eq!(c.repository_id, done.repository_id);
 
-    // A run, its read-back through bko-holt included; a check; status.
+    // A run, its read-back through bko-holt and its stick included; a
+    // check; status.
+    t.stick = Some(Fixture::with_stick("sdc", StickKind::Usb));
     let mut rep = Report::default();
     let o = Options {
         dry_run: false,
@@ -970,6 +1117,36 @@ fn whole_setup_with_a_rest_login() {
         rep.said
     );
     quiet(&format!("{:?}", rep.said));
+    let warned = stick_without(&t, &rep, &url, &[LOGIN, ENCODED]);
+    assert!(
+        !warned.iter().any(|w| w == "rest_login_unsupported"),
+        "{warned:?}"
+    );
+    // `bko-backup stick`, to a stick whose image is from before BB12:
+    // written, and said that it can't log in.
+    let mut old = Fixture::with_stick("sdc", StickKind::Usb);
+    let marker = bko_backup::stick::fixture::marker();
+    let before = marker.replace(", \"repo_file\"]", "]");
+    assert_ne!(before, marker);
+    old.marker_text("/dev/sdc1", &before);
+    t.stick = Some(old);
+    let mut rep = Report::default();
+    bko_backup::stick::cmd::stick(&mut t, &bko_backup::stick::find::Ask::default(), &mut rep)
+        .unwrap();
+    quiet(&format!("{:?}", rep.said));
+    let warned = stick_without(&t, &rep, &url, &[LOGIN, ENCODED]);
+    assert!(
+        warned.iter().any(|w| w == "rest_login_unsupported"),
+        "{warned:?}"
+    );
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.contains("can't log in to the server")),
+        "{:?}",
+        rep.said
+    );
+    t.stick = None;
     let mut rep = Report::default();
     run::check::check(&mut t, true, false, &mut rep).unwrap();
     quiet(&format!("{:?}", rep.said));
@@ -1011,4 +1188,89 @@ fn whole_setup_with_a_rest_login() {
     assert!(!ran.contains("--repository rest:http://bko"), "{ran}");
     let skip = [kept, tp.join("right-login"), tp.join("again-login")];
     assert_eq!(holding(tp, &[LOGIN, ENCODED], &skip), Vec::<PathBuf>::new());
+}
+
+/// At a terminal a login's password typed wrong is asked for again as soon
+/// as the server gives no repository, before the repository's password and
+/// all that follows it; the server then found empty, a new repository is
+/// made with the right one.
+#[test]
+fn a_mistyped_login_is_asked_again_at_once() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-bb12-typed");
+    let tp = tmp.path();
+    let mut t = machine(tp, &rustic_bko, &holt);
+    let paths = t.paths.clone();
+    let repo = tp.join("server");
+    let port = restserver::rest_server(repo.clone(), Some("bko:r/ght one".into()));
+    let url = format!("rest:http://bko@127.0.0.1:{port}/m");
+    let p = tp.join("typed.json");
+    write(
+        &p,
+        format!(
+            r#"{{"format": "bko-backup-answers", "schema": 1,
+                "target": {{"kind": "rest", "url": "{url}", "login_password_file": "/not/read"}},
+                "password_file": "{}", "keyboard": "ssh", "recovery_key": false,
+                "adopt_empty": true}}"#,
+            tp.join("pw").display()
+        )
+        .as_bytes(),
+    );
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut typed = |logins: &[&'static str]| {
+        let mut rep = Report::default();
+        let mut ask = Typed {
+            file: FromFile::new(Answers::read(&p).unwrap()),
+            logins: logins.to_vec(),
+            asked: Vec::new(),
+        };
+        let done = setup::setup(
+            &mut t,
+            &setup::Options { new_id: false },
+            &mut ask,
+            &mut rep,
+        );
+        for l in ["wr/ng", "wr%2Fng", "r/ght", "r%2Fght"] {
+            assert!(!format!("{:?}", rep.said).contains(l), "{:?}", rep.said);
+        }
+        (done, ask.asked)
+    };
+    let (done, asked) = typed(&["wr/ng", "wr/ng 2", "r/ght one"]);
+    let id = done.unwrap().repository_id;
+    assert_eq!(
+        asked,
+        [
+            "login_password",
+            "login_again",
+            "login_password",
+            "login_again",
+            "login_password",
+            // (No repository there with the right one either: go on.)
+            "login_again",
+            "new_password",
+            "keyboard"
+        ]
+    );
+    assert!(repo.join("config").exists());
+    assert_eq!(
+        std::fs::read_to_string(paths.state.join("rest-url")).unwrap(),
+        format!("rest:http://bko:r%2Fght%20one@127.0.0.1:{port}/m\n")
+    );
+    // The repository there: mistyped once, then opened.
+    let (done, asked) = typed(&["wr/ng", "r/ght one"]);
+    assert_eq!(done.unwrap().repository_id, id);
+    assert_eq!(
+        asked,
+        [
+            "login_password",
+            "login_again",
+            "login_password",
+            "password",
+            "keyboard"
+        ]
+    );
 }

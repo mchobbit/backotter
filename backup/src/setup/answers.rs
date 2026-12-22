@@ -33,7 +33,9 @@
 //!   that password, as it is (not percent-encoded).  It is kept only in
 //!   `/var/lib/backotter/rest-url`.
 //! - `password_file`: the repository password, its first line.  Read once
-//!   and never written anywhere but `/var/lib/backotter/password`.
+//!   and never written anywhere but `/var/lib/backotter/password`.  It and
+//!   `login_password_file` must be root's or the caller's, and closed to
+//!   group and others (0600).
 //! - `adopt_empty`: an existing repository with no snapshot yet is taken as
 //!   this machine's own only when true.
 //! - `recovery_key` (default true) needs `recovery_words_file`: a new file

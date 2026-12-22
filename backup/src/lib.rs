@@ -47,6 +47,15 @@ pub mod tree;
 use cli::Command;
 use exit::{Exit, Stop};
 
+/// No core file of this process or its children for CMD, unless it only
+/// tells of itself: their memory, and rustic-bko's environment, hold
+/// passwords.
+fn no_cores(cmd: &Command) {
+    if !matches!(cmd, Command::Help | Command::Version { .. }) {
+        bko_holt::sys::no_core_dumps();
+    }
+}
+
 /// The program: ARGS without its name; the exit status.
 pub fn main(args: &[String]) -> u8 {
     // bko-holt's dump of a ZimaOS system's disks (`dump --disk`, which
@@ -69,6 +78,7 @@ pub fn main(args: &[String]) -> u8 {
             return stop.exit.code();
         }
     };
+    no_cores(&cmd);
     let (json, done) = match cmd {
         Command::Help => {
             api::write_stdout(cli::USAGE);
@@ -207,5 +217,11 @@ mod tests {
             main(&args("setup --answers /nonexistent/answers.json")),
             want
         );
+        // Each of them turned core files off first, for good.
+        if let Ok(l) = std::fs::read_to_string("/proc/self/limits") {
+            let core = l.lines().find(|l| l.starts_with("Max core file size"));
+            let nums: Vec<&str> = core.unwrap_or("").split_whitespace().skip(4).collect();
+            assert_eq!(nums[..2], ["0", "0"], "{core:?}");
+        }
     }
 }

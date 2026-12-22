@@ -91,6 +91,18 @@ pub trait Ask {
     ///
     /// No answer.
     fn login_password(&mut self, shown: &str) -> Result<Pw, Stop>;
+    /// Step 5, only when `interactive`: the server at SHOWN has no
+    /// repository there or refused the login, which rustic-bko can't tell
+    /// apart.  True: the login's password is typed again; false: a new
+    /// repository is made there.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn login_again(&mut self, shown: &str) -> Result<bool, Stop> {
+        let _ = shown;
+        Ok(false)
+    }
     /// Step 5, a new repository: the password, typed twice.
     ///
     /// # Errors
@@ -202,16 +214,35 @@ impl FromFile {
     }
 }
 
-/// The password on the first line of the file P the answers' KEY names.
+/// The password on the first line of the file P the answers' KEY names,
+/// which only root or the caller owns and only its owner may read.
 fn first_line(key: &str, p: &Path) -> Result<Pw, Stop> {
     use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let bad = |e: &dyn std::fmt::Display| bad_answers(format!("{key} {}: {e}", p.display()));
+    // Checked open: the file read is the one checked.
+    let f = std::fs::File::open(p).map_err(|e| bad(&e))?;
+    let m = f.metadata().map_err(|e| bad(&e))?;
+    let me = bko_holt::sys::euid();
+    if m.uid() != 0 && m.uid() != me {
+        return Err(bad(&format!(
+            "it is owned by uid {}, neither root nor {me}",
+            m.uid()
+        )));
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(bad(&format!(
+            "it has mode {:o}: it holds a password, so only its owner may read it (chmod 600)",
+            m.mode() & 0o7777
+        )));
+    }
     let mut t = String::new();
-    let read = std::fs::File::open(p).and_then(|f| f.take(4096).read_to_string(&mut t));
+    let read = f.take(4096).read_to_string(&mut t);
     let first = t.lines().next().unwrap_or("").to_string();
     recovery::zeroize_string(&mut t);
     let pw = Pw::new(first);
-    read.map_err(|e| bad_answers(format!("{key} {}: {e}", p.display())))?;
-    pw.map_err(|e| bad_answers(format!("{key} {}: {e}", p.display())))
+    read.map_err(|e| bad(&e))?;
+    pw.map_err(|e| bad(&e))
 }
 
 impl Ask for FromFile {
@@ -640,6 +671,22 @@ impl Ask for Terminal {
             match self.secret("The login's password: ") {
                 Err(e) if e.code == "bad_password" => self.show(&e.text),
                 r => return r,
+            }
+        }
+    }
+
+    fn login_again(&mut self, shown: &str) -> Result<bool, Stop> {
+        self.show(&format!(
+            "\nThe server has no repository at {shown}, or it refused the login (it says no more than that)."
+        ));
+        loop {
+            let a = self.line(
+                "Type the login's password again (p), or make a new repository there (n)? ",
+            )?;
+            match a.trim() {
+                "p" | "P" => return Ok(true),
+                "n" | "N" => return Ok(false),
+                _ => self.show("Say p or n."),
             }
         }
     }
@@ -1148,5 +1195,30 @@ mod tests {
         let e = f.new_password().unwrap_err();
         assert_eq!(e.exit, Exit::Usage);
         assert!(e.text.contains("/nonexistent/pw"));
+    }
+
+    #[test]
+    fn password_files_only_their_owner_may_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = bko_holt::testutil::TempDir::new("bkob-first-line");
+        let p = d.path().join("login");
+        std::fs::write(&p, "hush hush\nmore\n").unwrap();
+        let mode = |m: u32| {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+            first_line("target.login_password_file", &p)
+        };
+        for m in [0o600, 0o400] {
+            assert_eq!(mode(m).unwrap().as_str(), "hush hush", "{m:o}");
+        }
+        for m in [0o644, 0o640, 0o604, 0o620] {
+            let e = mode(m).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Usage, "bad_answers"), "{e:?}");
+            assert!(
+                e.text.contains(&format!("mode {m:o}"))
+                    && e.text.starts_with("target.login_password_file ")
+                    && !e.text.contains("hush"),
+                "{e:?}"
+            );
+        }
     }
 }

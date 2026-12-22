@@ -1908,17 +1908,35 @@ this spec left it open:
   `rest-url`, given to rustic-bko in `RUSTIC_REPOSITORY` and to bko-holt
   by `--repo-file` (BB12).  Never in argv, a log, system.json or a stick:
   those, `config.json`, `status` and `report` have the URL with the
-  user's name and no password.
+  user's name and no password.  rustic-bko's stderr goes through the same
+  redaction filter bs1-rustic uses (ported).
 - As built (BB12, 2026-12-22): setup takes a URL with a user's name in it
   (`rest:https://NAME@HOST/PATH`; one with a password in it is refused,
   typed or in the answers) and asks for that user's password, unseen;
-  `--answers` has `target.login_password_file`, a 0600 file whose first
-  line it is.  The hint is refused when it holds either password.
+  `--answers` has `target.login_password_file`, a file whose first line it
+  is.  That file and `password_file` must be root's or the caller's and
+  closed to group and others (0600), or setup refuses them (exit 2).  The
+  hint is refused when it holds either password.
+- rustic-bko says "no config" of a refused login as of an empty server, so
+  at a terminal setup asks at once whether to type the login's password
+  again or to make a new repository there, before the repository's password
+  and everything after it; with `--answers` it notes that it may be the
+  login, and the making of the repository fails.
+- No core file: bko-backup sets its core size limit to 0 for itself and
+  what it starts (rustic-bko and bko-holt have the passwords in memory, a
+  login in their environment; hooks have the limit too), and the service
+  has `LimitCORE=0`.
 - `bko-holt --repo-file FILE` (load, luks-headers, snapshot-layout) reads
   the address from a 0600 file of its own user as each archiver step
   starts, sets `RUSTIC_REPOSITORY` and `RESTIC_REPOSITORY` in that step's
   environment only, and takes the password's forms (as typed, encoded,
-  decoded) out of the archiver's stderr.  Plans, logs, the bug report and
+  decoded) out of the archiver's stderr and of its stdout as logged.  An
+  address whose login could be read as anything else is refused (a raw
+  '/', '?', '#', '\' or '@' in the password, a port that isn't a number:
+  rustic-bko would quote it whole in its error); bko-backup checks
+  `target.url` and `rest-url` by the same function (`rest_address`), and
+  bko-rescue takes no address with a login that it would refuse.
+  Plans, logs, the bug report and
   `--expect-plan`'s hash name the file, never the address
   (holt/src/repofile.rs).  What a restore writes is the same with it.
 - BB12's QEMU proof (2026-12-22, Chopin, `bb12b`): HoltTest1's debian13,
@@ -1929,13 +1947,14 @@ this spec left it open:
   the repository from the server; fsmeta 0 differences, the disk boots,
   the dumps agree.  The password is in no command line sampled on the
   image during the restore, nor on the config partition (raw), in the
-  journal, load.log, the transcript or anywhere else on the image at Done
-  (`repo-url` was wiped at `keys_done`).  The backup there was made with
+  journal, load.log, the transcript or anywhere else on the image at Done:
+  the search found no `repo-url` either, so it was wiped at `keys_done`
+  (ht1.sh allowed for one left there until the review of 2026-12-22; one
+  is a FAIL since: `bb12c`, plain, PASS).  The backup there was made with
   rustic-bko and the stick's system.json by the harness: bko-backup's own
   half (setup, run, check, status with a login) is
-  `backup/tests/setup_whole.rs`, against a small rest-server.
-  rustic-bko's stderr goes through the same redaction filter bs1-rustic
-  uses (ported).
+  `backup/tests/setup_whole.rs`, against a small rest-server: the stick a
+  run and `bko-backup stick` write is searched there for the password.
 - Root on the machine can read the password: an unattended backup needs
   it, and root can read the files anyway.  The repository holds a copy of
   the password file, encrypted by itself; a restore gives it back, so the
@@ -2313,7 +2332,10 @@ a stick plugged in.)*  Where this spec left it open:
   (`flush,nosuid,nodev,noexec`; read-only `ro,nosuid,nodev,noexec`),
   at `/run/bko-backup/stick`.
 - Warnings, said and the stick still written: `schema_warnings` (of
-  the file written), `stick_room_short`, `zfs_features_unknown` (an
+  the file written; since BB12 `rest_login_unsupported` too, when the
+  repository's address names a user and the marker's `holt_features`
+  lacks `repo_file`, or has no list: the stick can't log in to the
+  server), `stick_room_short`, `zfs_features_unknown` (an
   entry of `requirements.zfs_features` not in the marker's
   `zfs.features`, every one when `zfs` is null), `kernel_newer` (a
   newer major.minor than the marker's `kernel`), `bcachefs_secure_boot`
@@ -2883,10 +2905,11 @@ the other way); BB15 follows on the user's go.
     live backup, only those, each removed after the run except the state
     and logs; the stick's backup keeps the rule.
 16. **REST logins in v1.**  *Built: BB12, 2026-12-22 ("Secrets"); the
-    user approved bko-holt's `--repo-file` that day.*  bko-holt's read-backs and bko-rescue can't use
-    a REST login before it.  *Recommendation:* keep logins in v1 through BB12
+    user approved bko-holt's `--repo-file` that day.*  Before it, bko-holt's
+    read-backs and bko-rescue couldn't use a REST login, and setup refused
+    one.  *Recommendation (taken):* keep logins in v1 through BB12
     (bko-holt `--repo-file`, bko-rescue's screen), since BackShot1's
-    REST server has one; setup refuses a login until BB12 lands.  The
+    REST server has one.  The
     other way: REST without a login only in v1.
 17. **Room margins for snapshots.**  A full thin pool errors every thin
     LV's writes; a near-full btrfs or a ZFS `quota` gives the live system

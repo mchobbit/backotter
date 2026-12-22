@@ -477,96 +477,23 @@ fn target(v: &Value) -> Result<Target, String> {
 
 /// Whether URL is a rest-server URL, `rest:http[s]://[USER[:PASSWORD]@]
 /// HOST[:PORT]/PATH`, PATH not empty; a password only when `PASSWORD_OK`
-/// (the 0600 `rest-url` file's copy, never config.json's).
+/// (the 0600 `rest-url` file's copy, never config.json's).  The address's
+/// own form is bko-holt's `--repo-file`'s (`repofile::rest_address`).
 ///
 /// # Errors
 ///
 /// What is wrong with it (never quoting a password).
 pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
-    let Some(rest) = url
-        .strip_prefix("rest:https://")
-        .or_else(|| url.strip_prefix("rest:http://"))
-    else {
-        return Err("not a rest:http:// or rest:https:// URL".into());
-    };
-    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("a space or control character in it".into());
+    let a = bko_holt::repofile::rest_address(url)?;
+    if a.login.is_some_and(|l| l.contains(':')) && !password_ok {
+        return Err(
+            "a password in it: give the URL with the login's name only (setup asks for its password, kept in the 0600 file rest-url)".into(),
+        );
     }
-    // A URL parser ends the authority at the first '/', '?', '#' or '\'
-    // (the url crate's, rustic-bko's): a password holding one raw would
-    // be read as a host, and quoted whole in rustic-bko's error.
-    if url.contains(['?', '#', '\\']) {
-        return Err("a '?', '#' or '\\' in it (percent-encode it in a password)".into());
-    }
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if path.contains('@') {
-        return Err("an '@' after the host (a '/' in a password goes percent-encoded)".into());
-    }
-    let host = match authority.rsplit_once('@') {
-        Some((user, host)) => {
-            if user.contains(':') && !password_ok {
-                return Err(
-                    "a password in it: give the URL with the login's name only (setup asks for its password, kept in the 0600 file rest-url)".into(),
-                );
-            }
-            if user.is_empty() || user.starts_with(':') {
-                return Err("an empty user name".into());
-            }
-            if !userinfo_ok(user) {
-                return Err(
-                    "a login with a character RFC 3986 doesn't allow raw (percent-encode it)"
-                        .into(),
-                );
-            }
-            host
-        }
-        None => authority,
-    };
-    if host.is_empty() || host.starts_with(':') {
-        return Err("no host".into());
-    }
-    let port = if let Some(v6) = host.strip_prefix('[') {
-        match v6.split_once(']') {
-            Some((_, "")) => None,
-            Some((_, p)) => Some(p.strip_prefix(':').ok_or("not HOST[:PORT]")?),
-            None => return Err("an IPv6 host without its ']'".into()),
-        }
-    } else {
-        host.split_once(':').map(|(_, p)| p)
-    };
-    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
-        return Err("a port that isn't a number".into());
-    }
-    if path.trim_matches('/').is_empty() {
+    if a.path.trim_matches('/').is_empty() {
         return Err("no path: the URL names the machine's own repository".into());
     }
     Ok(())
-}
-
-/// Whether a URL's userinfo (`USER[:PASSWORD]`) holds only what RFC 3986
-/// allows there raw: unreserved characters, sub-delims, ':' and
-/// well-formed `%XX`.
-fn userinfo_ok(userinfo: &str) -> bool {
-    let b = userinfo.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'%' => {
-                if !b
-                    .get(i + 1..i + 3)
-                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
-                {
-                    return false;
-                }
-                i += 3;
-            }
-            c if c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c) => {
-                i += 1;
-            }
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
@@ -922,7 +849,7 @@ pub(crate) mod tests {
                     r#"{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
                     r#"{"kind": "rest", "url": "https://h/r"}"#,
                 ),
-                "not a rest:",
+                "no rest:http",
             ),
             (
                 with(r#""left_out": [{"uuid": "a", "dataset": "b"}]"#),

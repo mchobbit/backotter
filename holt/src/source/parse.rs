@@ -173,6 +173,32 @@ pub struct Keyslots {
 }
 
 /// LUKS2's `cryptsetup luksDump --dump-json-metadata`.
+/// Whether an online re-encryption of a LUKS2 volume (`luksDump
+/// --dump-json-metadata`) stopped in the middle of a segment, as cryptsetup
+/// tells it (`LUKS2_reencrypt_status`, `CRYPT_REENCRYPT_CRASH`): `open` then
+/// repairs that segment first, which writes, `--readonly` or not.  One that
+/// was paused has no such segment, and opens.
+pub fn luks2_reencrypt_crashed(text: &str) -> bool {
+    let Ok(v) = crate::json::parse(text) else {
+        return false;
+    };
+    let has = |a: Option<&Vec<Value>>, f: &dyn Fn(&str) -> bool| {
+        a.into_iter().flatten().filter_map(Value::as_str).any(f)
+    };
+    let online = has(
+        v.at(&["config", "requirements", "mandatory"])
+            .and_then(Value::as_array),
+        &|r| r.starts_with("online-reencrypt"),
+    );
+    let Some(Value::Obj(segs)) = v.get("segments") else {
+        return false;
+    };
+    online
+        && segs
+            .iter()
+            .any(|(_, s)| has(s.get_arr("flags"), &|f| f == "in-reencryption"))
+}
+
 /// Whether a LUKS2 volume (`luksDump --dump-json-metadata`) has a segment
 /// with integrity (dm-integrity under the crypt: S1 never opened one, and
 /// its journal is replayed when it loads).
@@ -1002,6 +1028,21 @@ mod tests {
           "children":[{"name":"/dev/sda3","kname":"/dev/sda3","type":"part",
           "children":[{"name":"/dev/sda","kname":"/dev/sda","type":"disk"}]}]}]}"#;
         assert_eq!(disks_under(s).unwrap(), ["sda"]);
+    }
+
+    #[test]
+    fn luks2_reencryption() {
+        let json = |req: &str, flags: &str| {
+            format!(
+                r#"{{"segments":{{"0":{{"type":"crypt"}},"1":{{"type":"crypt","flags":[{flags}]}},"2":{{"type":"crypt","flags":["backup-final"]}}}},"config":{{"requirements":{{"mandatory":[{req}]}}}}}}"#
+            )
+        };
+        let v2 = r#""online-reencrypt-v2""#;
+        assert!(luks2_reencrypt_crashed(&json(v2, r#""in-reencryption""#)));
+        // Paused, and one with no requirement (cryptsetup sees none then).
+        assert!(!luks2_reencrypt_crashed(&json(v2, "")));
+        assert!(!luks2_reencrypt_crashed(&json("", r#""in-reencryption""#)));
+        assert!(!luks2_reencrypt_crashed(r#"{"segments":{}}"#));
     }
 
     #[test]

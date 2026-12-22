@@ -1719,7 +1719,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   from: no dm-snapshot, losetup or room in RAM), `needs_force`,
   `not_read_only`, `md_busy`,
   `luks_machine_only` (D5: no passphrase keyslot, only TPM2, FIDO2,
-  PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity),
+  PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity, or
+  an online re-encryption that was interrupted),
   `luks_unreadable` (also LUKS2 metadata that isn't JSON bko-holt
   reads), `no_key`, `name_unsafe`, `lvm_failed`,
   `lvm_unhandled` (a RAID, mirror, snapshot, cache, VDO, integrity or

@@ -2663,6 +2663,44 @@ fn an_exported_volume_group_or_a_pv_lvm_doesnt_list_is_uncovered() {
 }
 
 #[test]
+fn an_interrupted_luks2_reencryption_is_refused_before_any_key_is_asked_for() {
+    let json = |flags: &str| {
+        format!(
+            r#"{{"keyslots":{{"0":{{"type":"luks2"}}}},"tokens":{{}},"segments":{{"0":{{"type":"crypt"}},"1":{{"type":"crypt","flags":[{flags}]}}}},"config":{{"requirements":{{"mandatory":["online-reencrypt-v2"]}}}}}}"#
+        )
+    };
+    let fake = |flags: &str| {
+        luks_lvm().text(
+            &[
+                "cryptsetup",
+                "luksDump",
+                "--dump-json-metadata",
+                "/dev/vda3",
+            ],
+            &json(flags),
+        )
+    };
+    for keys in [&[][..], &[("any", "/run/k")]] {
+        let f = fake(r#""in-reencryption""#);
+        let (c, v) = open(&f, &opts(&["vda"], keys));
+        assert_eq!(c, 1);
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "luks_unhandled", "{text}");
+        assert!(
+            text.contains("re-encryption of /dev/vda3 was interrupted")
+                && text.contains("start the installed system"),
+            "{text}"
+        );
+        assert!(!f.called("cryptsetup open"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // Paused between two segments: opened as before.
+    let f = fake("");
+    let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+    ok_or_show(c, &v, &f);
+}
+
+#[test]
 fn a_btrfs_default_subvolume_not_read_stops_the_run_where_it_decides_the_root() {
     let top = format!("{WORK}/top-FS1");
     let fstab = "UUID=FS1 / btrfs defaults 0 0\nUUID=BOOT /boot ext4 defaults 0 2\n";

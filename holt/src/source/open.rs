@@ -967,6 +967,15 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
+            if o.ok() && parse::luks2_reencrypt_crashed(&o.stdout) {
+                return refuse_dev(
+                    "luks_unhandled",
+                    dev,
+                    format!(
+                        "a re-encryption of {dev} was interrupted while it ran, and opening it would write to the disk to repair it, so no passphrase opens it read-only: not opened; start the installed system, finish the re-encryption there (cryptsetup reencrypt --resume-only {dev}), and try again"
+                    ),
+                );
+            }
             if o.ok() && parse::luks2_integrity(&o.stdout) {
                 return refuse_dev(
                     "luks_unhandled",

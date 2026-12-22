@@ -674,7 +674,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     index, and every read-back after it fail.
 14. **Forget** (open question 5): the keep policy applied by the tool to
     the checked snapshots alone, never to unchecked ones, and never
-    forgetting one tagged `bko-read-owed`; then `prune` per the policy
+    forgetting one tagged `bko-read-owed`; where a `partial:N` snapshot
+    has a daily, weekly or monthly slot, the newest complete one of that
+    day, week or month is kept beside it (open question 5, decided
+    2026-12-22); then `prune` per the policy
     (just before it, a `bko-damaged` snapshot of this tool's, of the
     run's group, forgotten when a checked snapshot made after it exists,
     the run's own, and a check without `--read-data` still finds blobs or
@@ -854,7 +857,9 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   `bko-damaged`.  Never forgotten: an unchecked one (but open question
   14's inconsistent ones and 19's `bko-damaged` ones, below), one tagged
   `bko-read-owed`, the group's newest checked one, the run's own, the
-  newest checked one without `partial:N` (review, below).  `forget
+  newest checked one without `partial:N` (review, below), and the newest
+  such one of each period a `partial:N` one has the slot of ("One complete
+  per period", below).  `forget
   ID...`, 50 IDs a call, each said with its time.
 - Open question 14 is built here: a `bko-unchecked` snapshot tagged
   `inconsistent:WHAT`, not `bko-damaged` nor `bko-read-owed`, older
@@ -1026,6 +1031,18 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   - The newest checked snapshot without `partial:N` is never forgotten
     (`complete`): partial ones take the slots, but the last full copy
     of what later runs couldn't read stays.
+  - One complete per period.  *Decided (user, 2026-12-22):* that one
+    alone lost the older periods' full copies (a day whose last run was
+    partial kept only the partial one).  Now, for each daily, weekly or
+    monthly slot a `partial:N` snapshot has, the newest checked one
+    without `partial:N` of the same day, week or month (compared as the
+    slots are) is kept too, said as `complete daily`, `complete weekly`,
+    `complete monthly`.  It takes no slot, so no other period loses its
+    place; a period with partial ones only keeps its partial one, and a
+    slot whose own snapshot is complete keeps nothing more.  So at most
+    one more snapshot per slot, 24 with the default policy.  There is no
+    yearly slot (config.json has `daily`, `weekly` and `monthly`); one
+    added later would follow the same rule.
   - A dry run says what step 14 would forget now (each ID, its time and
     why; the run's own snapshot not yet among them) and the prune's
     state (blocked, none recorded, due, or the next due time).
@@ -2669,6 +2686,9 @@ the other way); BB15 follows on the user's go.
    wrote (Run step 14; the whole repository only when they can't be
    told), C tagged `bko-read-owed` until that read passes, and never
    forgotten while tagged.  Settable in `config.json`.
+   *Decided (user, 2026-12-22):* partial snapshots: one complete per
+   period, the newest complete one of a kept day, week or month beside its
+   partial one (BB11's Built notes).
 6. **Install-ID tag.**  rescue-screens.md filters snapshots "by hostname
    (and its install ID tag)"; no tag is written.  *Recommendation:* no tag:
    one repository per machine, checked at setup and every run (decision

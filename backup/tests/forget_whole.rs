@@ -8,9 +8,10 @@
 //!
 //! In order: a first run (no prune recorded: the days counted from it);
 //! a month of older snapshots of mixed kinds (checked, unchecked,
-//! `inconsistent:boot`, `bko-damaged`) made by rustic-bko with `--time`,
-//! then a run that forgets exactly what the keep policy leaves out, the
-//! unchecked ones kept; a prune due, run, its packs read; a run stopped at
+//! `partial:N`, `inconsistent:boot`, `bko-damaged`) made by rustic-bko with
+//! `--time`, then a run that forgets exactly what the keep policy leaves
+//! out, the unchecked ones and the complete one beside a day's partial one
+//! kept; a prune due, run, its packs read; a run stopped at
 //! each point of step 14's items 1-6, the state and tags it leaves, and
 //! the next run's read as step 14 says; the state restored from before a
 //! prune whose read is still owed (the whole read) and from before a read
@@ -548,6 +549,10 @@ fn forget_and_prune() {
     let mut unchecked = BTreeSet::new();
     let mut damaged = BTreeSet::new();
     let mut inconsistent = Vec::new();
+    // Day 4's last run is partial (files it couldn't read), its earlier
+    // one complete: in the 7 days, both are kept.  Day 8's two are both
+    // complete: its earlier one goes.
+    let mut earlier = std::collections::BTreeMap::new();
     for k in 1..=40_i64 {
         let secs = today - k * DAY + 12 * 3600;
         let seed = 100 + u64::try_from(k).unwrap();
@@ -555,6 +560,7 @@ fn forget_and_prune() {
             3 => fabricate(&t, &r, secs, seed, &[], false),
             5 => fabricate(&t, &r, secs, seed, &["inconsistent:boot"], false),
             7 if k < 20 => fabricate(&t, &r, secs, seed, &["bko-damaged"], false),
+            _ if k == 4 => fabricate(&t, &r, secs, seed, &["partial:2"], true),
             _ => fabricate(&t, &r, secs, seed, &[], true),
         };
         let s = r
@@ -572,7 +578,8 @@ fn forget_and_prune() {
         }
         // A second checked run on some days, earlier that day.
         if k % 4 == 0 {
-            fabricate(&t, &r, secs - 3600, seed + 1000, &[], true);
+            let id = fabricate(&t, &r, secs - 3600, seed + 1000, &[], true);
+            earlier.insert(k, id);
         }
     }
     // bko-stick-backup's backups in the same repository (the same host, no
@@ -627,6 +634,14 @@ fn forget_and_prune() {
         })
         .collect();
     assert_eq!(gone, want_gone, "{}", tail(&log));
+    let day4 = want.kept.iter().find(|(i, _)| *i == earlier[&4]).unwrap();
+    assert!(day4.1.contains(&"complete daily"), "{want:#?}");
+    let there = |id: &str| after.iter().any(|s| s.id == id);
+    assert!(
+        there(&earlier[&4]),
+        "the complete one beside a partial slot"
+    );
+    assert!(!there(&earlier[&8]), "a complete slot keeps no second one");
     assert!(
         rep.said.iter().any(|l| l.contains("forgot")),
         "{:?}",

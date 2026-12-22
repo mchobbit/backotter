@@ -10,7 +10,10 @@
 //!   unchecked snapshot never takes a slot and is never forgotten for one;
 //!   the run's own snapshot, the newest checked one, the newest checked
 //!   one without `partial:N` and any tagged `bko-read-owed` are never
-//!   forgotten.  The ones that fall out are forgotten by ID (`forget
+//!   forgotten.  Beside each `partial:N` one a daily, weekly or monthly
+//!   slot keeps, the newest one without `partial:N` of that same day, week
+//!   or month is kept too, taking no slot (decided by the user
+//!   2026-12-22).  The ones that fall out are forgotten by ID (`forget
 //!   ID...`), never by a policy of rustic-bko's.
 //! - Open question 14: an unchecked snapshot whose read-back was skipped
 //!   for a failed consistency check (`inconsistent:WHAT`), not
@@ -74,7 +77,9 @@ pub struct Selection {
     /// policy's and open question 14's, never a `bko-damaged` one.
     pub forget: Vec<String>,
     /// Each snapshot kept, newest first, and why (rustic's words for the
-    /// policy's slots: `daily`, `weekly`, `monthly`; then `newest`,
+    /// policy's slots: `daily`, `weekly`, `monthly`; `complete daily`,
+    /// `complete weekly`, `complete monthly`: kept beside a partial one
+    /// with that slot; then `newest`,
     /// `complete`, `this run`, `bko-read-owed`, `unchecked`,
     /// `inconsistent`, `bko-damaged`: one no checked snapshot made after
     /// it stands for, with no run's own checked, as in a dry run; and
@@ -206,7 +211,10 @@ fn is_partial(s: &Snapshot) -> bool {
 /// (`this run`: its time may sort it below others, a clock set back),
 /// the newest checked one (`newest`), the newest checked one without
 /// `partial:N` (`complete`: the last full copy of files later runs
-/// couldn't read), one tagged `bko-read-owed`.
+/// couldn't read), one tagged `bko-read-owed`; and, for each slot a
+/// `partial:N` snapshot has, the newest checked one without `partial:N` of
+/// that slot's day, week or month (`complete daily`, ...), if there is one.
+/// It takes no slot of its own, so it never costs another period its place.
 ///
 /// A `bko-damaged` one (open question 19) is in `damaged`, for step 14 to
 /// forget if its blobs are still missing, when the run's own snapshot is
@@ -259,6 +267,10 @@ pub fn select(
         |a, b| a.year == b.year && a.month == b.month,
     ];
     let mut last: Option<Civil> = None;
+    let mut slots: Vec<Vec<&'static str>> = Vec::with_capacity(checked.len());
+    // Beside a partial one in a slot, its period's newest complete one.
+    let beside_names = ["complete daily", "complete weekly", "complete monthly"];
+    let mut beside: Vec<(usize, &'static str)> = Vec::new();
     for (i, s) in checked.iter().enumerate() {
         let c = civil_of(s);
         let has_next = i + 1 < checked.len();
@@ -268,9 +280,21 @@ pub fn select(
             if new_period && counts[k] > 0 {
                 counts[k] -= 1;
                 why.push(names[k]);
+                if is_partial(s) {
+                    let full = checked
+                        .iter()
+                        .position(|x| !is_partial(x) && same[k](&civil_of(x), &c));
+                    if let Some(j) = full.filter(|j| !beside.contains(&(*j, beside_names[k]))) {
+                        beside.push((j, beside_names[k]));
+                    }
+                }
             }
         }
         last = Some(c);
+        slots.push(why);
+    }
+    for (i, (s, mut why)) in checked.iter().zip(slots).enumerate() {
+        why.extend(beside.iter().filter(|b| b.0 == i).map(|b| b.1));
         if i == 0 {
             why.push("newest");
         } else if complete.as_deref() == Some(s.id.as_str()) {
@@ -1700,6 +1724,104 @@ mod tests {
         let sel = select(&snaps, "h", None, &k, now);
         assert!(sel.forget.contains(&id(1)));
         assert!(!sel.forget.contains(&id(40)));
+    }
+
+    fn whys(sel: &Selection, n: usize) -> Option<Vec<&'static str>> {
+        sel.kept
+            .iter()
+            .find(|(i, _)| *i == id(n))
+            .map(|k| k.1.clone())
+    }
+
+    /// In each slot a partial snapshot has, the newest complete one of the
+    /// same day, week or month is kept beside it, taking no slot.
+    #[test]
+    fn a_complete_one_beside_each_partial_slot() {
+        let now = at("2026-12-22T12:00:00Z");
+        let k = Keep {
+            daily: 3,
+            weekly: 0,
+            monthly: 0,
+            prune_days: 7,
+        };
+        let day = |n, d: u32, h: u32, tags: &[&str]| {
+            snap(n, &format!("2026-12-{d:02}T{h:02}:00:00Z"), "h", tags)
+        };
+        let snaps = vec![
+            // The 21st: complete, the newest.
+            day(1, 21, 20, &[]),
+            // The 20th: a partial one last, two complete ones before it.
+            day(2, 20, 20, &["partial:3"]),
+            day(3, 20, 14, &[]),
+            day(4, 20, 2, &[]),
+            // The 19th: partial ones alone.
+            day(5, 19, 20, &["partial:1"]),
+            day(6, 19, 2, &["partial:1"]),
+            // The 18th, past the 3 days: a complete one in no slot.
+            day(7, 18, 2, &[]),
+            // The oldest, which has no slot left.
+            day(8, 17, 2, &[]),
+            // Not candidates: unchecked, damaged, another tool's, another
+            // host's, all complete and newer on the 20th than 3.
+            day(9, 20, 15, &["bko-unchecked"]),
+            day(10, 20, 16, &["bko-unchecked", "bko-damaged"]),
+            foreign(11, "2026-12-20T17:00:00Z", "h", &[]),
+            snap(12, "2026-12-20T18:00:00Z", "other", &[]),
+        ];
+        let sel = select(&snaps, "h", None, &k, now);
+        assert_eq!(whys(&sel, 1).unwrap(), ["daily", "newest"]);
+        assert_eq!(whys(&sel, 2).unwrap(), ["daily"]);
+        assert_eq!(whys(&sel, 3).unwrap(), ["complete daily"]);
+        assert_eq!(whys(&sel, 5).unwrap(), ["daily"], "3 days, not 2");
+        // 6, partial, stands for nothing; 4 isn't its day's newest complete.
+        assert_eq!(sel.forget, [id(8), id(7), id(6), id(4)], "{sel:#?}");
+
+        // A slot whose own snapshot is complete keeps nothing more.
+        let mut whole = snaps.clone();
+        whole[1].tags.retain(|t| !t.starts_with("partial:"));
+        let sel = select(&whole, "h", None, &k, now);
+        assert_eq!(sel.forget, [id(8), id(7), id(6), id(4), id(3)]);
+    }
+
+    /// Weekly and monthly slots alike; one complete snapshot may stand
+    /// beside several slots, and one that has a slot itself says both.
+    #[test]
+    fn complete_ones_beside_weekly_and_monthly_partials() {
+        let now = at("2026-12-22T12:00:00Z");
+        let k = Keep {
+            daily: 1,
+            weekly: 2,
+            monthly: 2,
+            prune_days: 7,
+        };
+        let snaps = vec![
+            // Week 52 and December: partial since Monday the 21st.
+            snap(1, "2026-12-22T02:00:00Z", "h", &["partial:2"]),
+            snap(2, "2026-12-21T02:00:00Z", "h", &["partial:2"]),
+            // Week 51 (Dec 14-20): partial last, complete on the 16th.
+            snap(3, "2026-12-20T02:00:00Z", "h", &["partial:2"]),
+            snap(4, "2026-12-16T02:00:00Z", "h", &[]),
+            snap(5, "2026-12-15T02:00:00Z", "h", &[]),
+            // November: partial last, complete on the 12th.
+            snap(6, "2026-11-30T02:00:00Z", "h", &["partial:1"]),
+            snap(7, "2026-11-12T02:00:00Z", "h", &[]),
+            snap(8, "2026-11-11T02:00:00Z", "h", &[]),
+            snap(9, "2026-10-01T02:00:00Z", "h", &[]),
+        ];
+        let sel = select(&snaps, "h", None, &k, now);
+        assert_eq!(
+            whys(&sel, 1).unwrap(),
+            ["daily", "weekly", "monthly", "newest"]
+        );
+        assert_eq!(whys(&sel, 3).unwrap(), ["weekly"]);
+        // December's newest complete one and week 51's: the same.
+        assert_eq!(
+            whys(&sel, 4).unwrap(),
+            ["complete monthly", "complete weekly", "complete"]
+        );
+        assert_eq!(whys(&sel, 6).unwrap(), ["monthly"]);
+        assert_eq!(whys(&sel, 7).unwrap(), ["complete monthly"]);
+        assert_eq!(sel.forget, [id(9), id(8), id(5), id(2)], "{sel:#?}");
     }
 
     #[test]

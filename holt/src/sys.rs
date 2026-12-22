@@ -491,6 +491,8 @@ pub struct Sys {
     /// Set when the dump runs in a source `bko-holt source open` mounted.
     source: Option<SourceChroot>,
     warnings: RefCell<Vec<String>>,
+    /// The LUKS headers the dump has looked at, by node.
+    pub(crate) luks_looks: RefCell<HashMap<String, crate::lukscopy::Looked>>,
     /// The kernel's time zone (`sys_tz`'s `tz_minuteswest`, minutes west of
     /// UTC) when this is the running system: Linux's vfat reads and writes
     /// FAT's local-time stamps through it (`crate::report` records it, load
@@ -518,6 +520,7 @@ impl Sys {
             privileged,
             source: None,
             warnings: RefCell::new(Vec::new()),
+            luks_looks: RefCell::default(),
             sys_tz: None,
             keyboard_desktop: false,
             handles: HashMap::new(),

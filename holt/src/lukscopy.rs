@@ -33,7 +33,7 @@
     clippy::unwrap_used
 )]
 
-use crate::bytes::{ByteSource, FileSource, be16, be32};
+use crate::bytes::{ByteSource, FileSource, be16, be32, be64, sub};
 use crate::json::Value;
 use crate::luksheader::{copy_content, header_copy};
 use crate::sys::Sys;
@@ -68,20 +68,33 @@ struct Seen {
     uuid: Option<String>,
 }
 
-/// The two copies in B, the first 8 MiB of the container, or all of it.
+impl Seen {
+    const NOTHING: Self = Self { copies: Copies::Unknown, far: None, uuid: None };
+}
+
+/// The size and content of the copy at AT of B, a container's `start`, when
+/// it is whole.
+fn whole(b: &[u8], at: usize) -> Option<(usize, Value)> {
+    let c = header_copy(b, at)?;
+    Some((c.len(), copy_content(c)?))
+}
+
+/// Where cryptsetup looks for a second copy without a whole first one: the
+/// sizes a copy can have.
+fn legal_offsets() -> impl Iterator<Item = usize> {
+    (14..=22).map(|n| 1_usize << n)
+}
+
+/// The two copies in B, the container's `start`.
 fn seen(b: &[u8]) -> Seen {
     if version(b) == Some(1) {
         return Seen { copies: Copies::Whole, far: Some(luks1_area(b)), uuid: None };
     }
-    let whole = |at: usize| {
-        let c = header_copy(b, at)?;
-        Some((c.len(), copy_content(c)?))
-    };
     // A whole first copy says where the second is.
-    let first = whole(0);
+    let first = whole(b, 0);
     let second = match &first {
-        Some((len, _)) => whole(*len),
-        None => (14..=22).find_map(|n| whole(1_usize << n)),
+        Some((len, _)) => whole(b, *len),
+        None => legal_offsets().find_map(|at| whole(b, at)),
     };
     let seq = |c: &Value| c.get("sequence_id").and_then(Value::as_u64);
     let far = [&first, &second]
@@ -110,37 +123,87 @@ fn version(b: &[u8]) -> Option<u16> {
     (b.get(..6)? == b"LUKS\xba\xbe").then(|| be16(b, 6))
 }
 
-/// The start of the container SRC that has both metadata copies in it, or
-/// for LUKS1 its header, and whether all of it could be read.  A block that
-/// can't be is 0xff bytes, which no block of a whole copy is (zeros, the end
-/// of its JSON area may be): a bad sector damages the copy it is in, and
-/// doesn't hide the other.  After `BAD_BLOCKS` of them no more is read (a dying disk takes
-/// seconds for each).
+/// The start of the container SRC as far as its header's copies are in it:
+/// LUKS1's header; the first copy by the size it says, and the second after
+/// it, or without a whole first one each at a legal offset that says it is
+/// one.  The rest, zeros, isn't read: a bad sector there costs nothing.  And
+/// whether all that was asked for could be read (`Reads`).
 fn start(src: &dyn ByteSource) -> (Vec<u8>, bool) {
-    const BAD_BLOCKS: usize = 16;
-    let b = src.read_at(0, 4096);
-    if version(&b) == Some(1) {
-        return (b, true);
+    let mut r = Reads { src, b: Vec::new(), small: false, bad: Vec::new() };
+    r.read(0, 4096);
+    if version(&r.b) == Some(1) {
+        return (r.b, r.bad.is_empty());
     }
-    let end = usize::try_from(src.size()).unwrap_or(usize::MAX).min(8 << 20);
-    let mut b = src.read_at(0, end);
-    let mut bad = 0_usize;
-    while b.len() < end && bad < BAD_BLOCKS {
-        // (A read ends where a block can't be read, or in the middle of one.)
-        b.truncate(b.len().saturating_sub(b.len().checked_rem(4096).unwrap_or(0)));
-        let at = b.len();
-        let block = end.saturating_sub(at).min(4096);
-        let mut got = src.read_at(at as u64, block);
-        if got.len() < block {
-            bad = bad.saturating_add(1);
-            got = vec![0xff; block];
+    let size = |b: &[u8], at: usize| usize::try_from(be64(b, at.saturating_add(8))).unwrap_or(0);
+    let first = size(&r.b, 0);
+    if version(&r.b) == Some(2) && (16 << 10..=4 << 20).contains(&first) {
+        r.read(4096, first);
+    }
+    let at: Vec<usize> = whole(&r.b, 0).map_or_else(|| legal_offsets().collect(), |(n, _)| vec![n]);
+    for at in at {
+        let head = at.saturating_add(4096);
+        r.read(at, head);
+        if sub(&r.b, at, 6) == b"SKUL\xba\xbe" && size(&r.b, at) == at {
+            r.read(head, at.saturating_mul(2));
         }
-        b.append(&mut got);
-        let at = b.len();
-        b.append(&mut src.read_at(at as u64, end.saturating_sub(at)));
     }
-    let all = bad == 0 && b.len() == end;
-    (b, all)
+    let all = r.bad.is_empty();
+    (r.b, all)
+}
+
+/// Reads parts of a device that may have bad sectors, each of which can take
+/// a disk seconds to give up on, and past the page cache fails the whole
+/// read it is in.  So after the first read that fails, 4 KiB at a time, and
+/// after `BAD_BLOCKS` of those that fail, none.
+struct Reads<'a> {
+    src: &'a dyn ByteSource,
+    /// What was read, at its offset.  A block that couldn't be is 0xff
+    /// bytes, which no block of a whole copy is (zeros, the end of its JSON
+    /// area may be): it damages the copy it is in, and hides no other.
+    b: Vec<u8>,
+    small: bool,
+    /// Where the blocks that couldn't be read are: not tried again.
+    bad: Vec<usize>,
+}
+
+impl Reads<'_> {
+    const BAD_BLOCKS: usize = 16;
+
+    /// The bytes from FROM to TO, or to the device's end.
+    fn read(&mut self, from: usize, to: usize) {
+        let to = to.min(usize::try_from(self.src.size()).unwrap_or(usize::MAX));
+        if to <= from {
+            return;
+        }
+        if self.b.len() < to {
+            self.b.resize(to, 0);
+        }
+        let Some(into) = self.b.get_mut(from..to) else {
+            return;
+        };
+        if !self.small && into.len() > 4096 {
+            let got = self.src.read_at(from as u64, into.len());
+            if got.len() == into.len() {
+                into.copy_from_slice(&got);
+                return;
+            }
+            self.small = true;
+        }
+        for (i, block) in into.chunks_mut(4096).enumerate() {
+            let at = from.saturating_add(i.saturating_mul(4096));
+            block.fill(0xff);
+            if self.bad.len() >= Self::BAD_BLOCKS || self.bad.contains(&at) {
+                continue;
+            }
+            let got = self.src.read_at(at as u64, block.len());
+            if got.len() == block.len() {
+                block.copy_from_slice(&got);
+            } else {
+                self.bad.push(at);
+                self.small = true;
+            }
+        }
+    }
 }
 
 /// How far the LUKS1 header B goes: the end of the last of its eight
@@ -159,6 +222,20 @@ fn luks1_area(b: &[u8]) -> u64 {
         .max(4096)
 }
 
+/// What `Header::new` found of a container, kept in `Sys` for the rest of
+/// the dump, which so tries a bad sector once.  Not the private copy, up to
+/// 136 MiB of RAM for each container: only that there was none, and why.
+#[derive(Debug, Clone)]
+pub(crate) struct Looked {
+    /// For the warning (`look`).
+    shown: Seen,
+    /// For cryptsetup (`take_either`).
+    copies: Copies,
+    no_copy: Option<String>,
+    /// There is a copy, but only through the page cache.
+    cached_only: bool,
+}
+
 /// A LUKS container dump runs cryptsetup for.
 pub(crate) struct Header<'a> {
     node: &'a str,
@@ -170,7 +247,19 @@ pub(crate) struct Header<'a> {
 impl<'a> Header<'a> {
     pub(crate) fn new(sys: &Sys, node: &'a str) -> Self {
         let p = sys.p(node);
-        let (copies, copy) = take_either(&|| FileSource::open_direct(&p), &|| FileSource::open(&p));
+        // What was tried before, in vain, isn't again.
+        if let Some(l) = sys.luks_looks.borrow().get(node) {
+            if let Some(e) = &l.no_copy {
+                return Self { node, copies: l.copies, copy: Err(e.clone()) };
+            }
+            if l.cached_only {
+                let ((cache, _), copy) = take(&|| FileSource::open(&p));
+                return Self { node, copies: l.copies.max(cache.copies), copy };
+            }
+        }
+        let (l, copy) = take_either(&|| FileSource::open_direct(&p), &|| FileSource::open(&p));
+        let copies = l.copies;
+        sys.luks_looks.borrow_mut().insert(node.to_string(), l);
         Self { node, copies, copy }
     }
 
@@ -209,31 +298,43 @@ impl<'a> Header<'a> {
 fn take_either(
     direct: &dyn Fn() -> std::io::Result<FileSource>,
     cached: &dyn Fn() -> std::io::Result<FileSource>,
-) -> (Copies, Result<File, String>) {
-    let (disk, copy) = take(direct);
-    if disk != Copies::Unknown && copy.is_ok() {
-        return (disk, copy);
+) -> (Looked, Result<File, String>) {
+    let ((disk, all), copy) = take(direct);
+    if disk.copies != Copies::Unknown && copy.is_ok() {
+        return (Looked { copies: disk.copies, shown: disk, no_copy: None, cached_only: false }, copy);
     }
-    let (cache, copy) = take(cached);
-    (disk.max(cache), copy)
+    let failed = copy.is_err();
+    let ((cache, _), copy) = take(cached);
+    let looked = Looked {
+        copies: disk.copies.max(cache.copies),
+        shown: either(disk, all, || cache),
+        no_copy: copy.as_ref().err().cloned(),
+        cached_only: failed && copy.is_ok(),
+    };
+    (looked, copy)
 }
 
-/// What the header OPEN gives is like, and a private copy of it: one that a
-/// second read finds the same, so not half of a header that a cryptsetup on
-/// the source was writing meanwhile.
-fn take(open: &dyn Fn() -> std::io::Result<FileSource>) -> (Copies, Result<File, String>) {
-    let mut state = Copies::Unknown;
+/// What the warning goes by: DISK, or, where that couldn't ALL be read and
+/// shows no whole copy, the page cache's.
+fn either(disk: Seen, all: bool, cache: impl FnOnce() -> Seen) -> Seen {
+    if all || disk.copies != Copies::Unknown { disk } else { cache() }
+}
+
+/// What the header OPEN gives is like (and whether it could all be read),
+/// and a private copy of it: one that a second read finds the same, so not
+/// half of a header that a cryptsetup on the source was writing meanwhile.
+fn take(open: &dyn Fn() -> std::io::Result<FileSource>) -> ((Seen, bool), Result<File, String>) {
+    let mut state = (Seen::NOTHING, false);
     let mut once = || -> std::io::Result<Option<File>> {
         let src = open()?;
-        let (b, _) = start(&src);
+        let (b, all) = start(&src);
         let s = seen(&b);
-        state = s.copies;
+        state = (s.clone(), all);
         let far = s.far.unwrap_or(AREA_MAX).min(AREA_MAX);
         // luksHeaderBackup reads whole pages.
         let n = far.checked_next_multiple_of(64 << 10).unwrap_or(far).min(src.size());
         let f = private_copy(&src, n)?;
-        let head = usize::try_from(n).unwrap_or(usize::MAX).min(b.len());
-        let same = crate::bytes::sub(&b, 0, head) == read_back(&f, 0, head)? && holds(&f, &open()?, n)?;
+        let same = seen(&start(&Held(&f, n)).0) == s && holds(&f, &open()?, n)?;
         Ok(same.then_some(f))
     };
     for _ in 0..5 {
@@ -247,6 +348,18 @@ fn take(open: &dyn Fn() -> std::io::Result<FileSource>) -> (Copies, Result<File,
         }
     }
     (state, Err("the header kept changing while it was read".into()))
+}
+
+/// A private copy's first bytes, as many as were copied.
+struct Held<'a>(&'a File, u64);
+
+impl ByteSource for Held<'_> {
+    fn size(&self) -> u64 {
+        self.1
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        read_back(self.0, offset, len).unwrap_or_default()
+    }
 }
 
 /// N bytes of F at AT.
@@ -342,17 +455,22 @@ fn anonymous() -> std::io::Result<File> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// What the header at P is like for a warning: as the disk has it, or, where
-/// that can't be read whole and shows no copy, as the page cache does.
-fn look(p: &std::path::Path) -> Option<Seen> {
-    let read = |src: std::io::Result<FileSource>| {
-        let (b, all) = start(&src.ok()?);
-        Some((seen(&b), all))
-    };
-    match read(FileSource::open_direct(p)) {
-        Some((s, all)) if all || s.copies != Copies::Unknown => Some(s),
-        _ => read(FileSource::open(p)).map(|(s, _)| s),
+/// What the header at NODE is like for a warning: what `Header::new` found
+/// already, or as the disk has it, or, where that can't be read whole and
+/// shows no copy, as the page cache does.
+fn look(sys: &Sys, node: &str) -> Seen {
+    if let Some(l) = sys.luks_looks.borrow().get(node) {
+        return l.shown.clone();
     }
+    let p = sys.p(node);
+    let read = |src: std::io::Result<FileSource>| {
+        src.map_or((Seen::NOTHING, false), |src| {
+            let (b, all) = start(&src);
+            (seen(&b), all)
+        })
+    };
+    let (disk, all) = read(FileSource::open_direct(&p));
+    either(disk, all, || read(FileSource::open(&p)).0)
 }
 
 /// Whether E, an entry of the dump's `storage.crypttab`, opens its device
@@ -385,7 +503,8 @@ pub(crate) fn opens_otherwise(e: &Value) -> bool {
 /// cryptsetup command writes there: so no word of a repair, and none at all
 /// when something holds the device or it is one of IN_USE (kernel names:
 /// mounted, swapped on, or fstab's or crypttab's for something else).  Only
-/// an open LUKS2 mapping on it with that copy's UUID proves the container.
+/// an open LUKS2 mapping on it with that copy's UUID proves the container,
+/// whatever its start is taken for now.
 pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str]) {
     if !sys.privileged {
         return;
@@ -400,11 +519,11 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str])
         .collect();
     let one = |d: &Value| {
         let name = d.get_str("name").unwrap_or_default();
-        let known = match d.str_at(&["content", "type"]) {
-            Some("crypto_LUKS") => true,
-            None if d.get("partition_table").is_none_or(Value::is_null) => false,
-            _ => return,
-        };
+        let kind = d.str_at(&["content", "type"]);
+        let known = kind == Some("crypto_LUKS");
+        let table = d.get("partition_table").is_some_and(|t| !t.is_null());
+        // Its start as something else: for a proven container only.
+        let other = kind.or(table.then_some("a partition table")).filter(|_| !known);
         let holders: Vec<&str> = d
             .get("holders")
             .and_then(Value::as_array)
@@ -413,21 +532,27 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str])
             .filter_map(Value::as_str)
             .collect();
         let mapped: Vec<&str> = open.iter().filter(|(n, _)| holders.contains(n)).map(|(_, u)| *u).collect();
-        if !known && mapped.is_empty() && (!holders.is_empty() || in_use.contains(&name)) {
+        if !known && mapped.is_empty() && (other.is_some() || !holders.is_empty() || in_use.contains(&name)) {
             return;
         }
         let node = d.get_str("path").map_or_else(|| format!("/dev/{name}"), str::to_string);
-        let Some(Seen { copies: Copies::Bad(which, what), uuid, .. }) = look(&sys.p(&node)) else {
+        let Seen { copies: Copies::Bad(which, what), uuid, .. } = look(sys, &node) else {
             return;
         };
         let n = crate::load::unrecognised::called(d, name);
         if !known {
             let proven = uuid.is_some_and(|u| mapped.iter().any(|m| m.eq_ignore_ascii_case(&u)));
-            if proven {
+            if proven && which == "first" {
+                // (luksDump refuses a start with another signature, repair
+                // doesn't.)
+                let (taken, how) = other.map_or_else(
+                    || (format!("doesn't know {n} for a LUKS container"), "luksDump"),
+                    |o| (format!("takes {n} for something else ({o}, by what is at its start now)"), "repair"),
+                );
                 sys.warn(format!(
-                    "{n}: the first copy of its LUKS2 header is gone (cryptsetup uses the second one; its mapping is open, with that copy's UUID, so {node} is that container): the disk may be failing, or something wrote there. This dump doesn't know {n} for a LUKS container, so bko-holt load can't restore it: repair the header (`cryptsetup luksDump {node}` as root writes the first copy anew from the second), then dump and back up again"
+                    "{n}: the first copy of its LUKS2 header is gone (cryptsetup uses the second one; its mapping is open, with that copy's UUID, so {node} is that container): the disk may be failing, or something wrote there. This dump {taken}, so bko-holt load can't restore it: repair the header (`cryptsetup {how} {node}` as root writes the first copy anew from the second), then dump and back up again"
                 ));
-            } else if holders.is_empty() {
+            } else if holders.is_empty() && other.is_none() {
                 sys.warn(format!(
                     "{n}: nothing is recognised on it, but an old LUKS2 header copy (the second of a header's two) is there: it may be a leftover of a container the device held before, or the device may be a LUKS2 container whose first copy is gone. Don't run cryptsetup commands on it to find out, luksDump included: they can overwrite the start of the device"
                 ));
@@ -674,8 +799,10 @@ mod tests {
         }
         let of = |disk: &str, cache: &str| {
             let (disk, cache) = (t.p(disk), t.p(cache));
-            let (state, f) = take_either(&|| FileSource::open(&disk), &|| FileSource::open(&cache));
-            (state, f.is_ok())
+            let (l, f) = take_either(&|| FileSource::open(&disk), &|| FileSource::open(&cache));
+            assert_eq!(l.no_copy.is_none(), f.is_ok());
+            assert!(!l.cached_only || !disk.exists());
+            (l.copies, f.is_ok())
         };
         let first = Copies::Bad("first", "damaged");
         assert_eq!(of("/good", "/both"), (Copies::Whole, true));
@@ -683,43 +810,105 @@ mod tests {
         assert_eq!(of("/both", "/good"), (Copies::Unknown, true));
         assert_eq!(of("/none", "/good"), (Copies::Unknown, true));
         assert_eq!(of("/none", "/first"), (Copies::Unknown, true));
+        assert!(take_either(&|| FileSource::open(&t.p("/none")), &|| FileSource::open(&t.p("/first"))).0.cached_only);
     }
 
-    /// Reads up to a bad block, as a disk does.
-    struct BadAt(Vec<u8>, Vec<usize>, std::cell::Cell<usize>);
+    /// A disk with bad blocks, read past the page cache: a read that
+    /// touches one gives nothing.  Counts those, and all of them.
+    struct BadAt {
+        disk: Vec<u8>,
+        bad: Vec<usize>,
+        failed: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
+    }
     impl ByteSource for BadAt {
         fn size(&self) -> u64 {
-            self.0.len() as u64
+            self.disk.len() as u64
         }
         fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
-            self.2.set(self.2.get() + 1);
+            self.reads.set(self.reads.get() + 1);
             let at = usize::try_from(offset).unwrap();
-            let end = (at + len).min(self.0.len());
-            let stop = self.1.iter().map(|b| b * 4096).filter(|&b| b + 4096 > at && b < end).min();
-            let stop = stop.map_or(end, |b| b.max(at));
-            self.0[at..stop].to_vec()
+            let end = (at + len).min(self.disk.len());
+            if self.bad.iter().any(|b| b * 4096 < end && (b + 1) * 4096 > at) {
+                self.failed.set(self.failed.get() + 1);
+                return Vec::new();
+            }
+            self.disk[at.min(end)..end].to_vec()
+        }
+    }
+
+    /// 10 MiB, its header's copies of SIZE.
+    fn sized(size: usize) -> Vec<u8> {
+        let j = json(9 << 20, 256 << 10);
+        let mut b = copy(U, 0, size, 3, &j);
+        b.extend(copy(U, size as u64, size, 3, &j));
+        b.resize(10 << 20, 0x5a);
+        b
+    }
+
+    /// (the header, whether all was read, failed reads, reads) of DISK with
+    /// the blocks BAD.
+    fn read_bad(disk: Vec<u8>, bad: &[usize]) -> (Copies, bool, usize, usize) {
+        let src = BadAt { disk, bad: bad.to_vec(), failed: 0.into(), reads: 0.into() };
+        let (b, all) = start(&src);
+        (seen(&b).copies, all, src.failed.get(), src.reads.get())
+    }
+
+    #[test]
+    fn a_bad_sector_costs_little_and_hides_no_copy() {
+        let first = Copies::Bad("first", "damaged");
+        let second = Copies::Bad("second", "damaged");
+        // Copies of 16 KiB: blocks 0-3 and 4-7; the rest is never read.
+        assert_eq!(read_bad(sized(16384), &[]), (Copies::Whole, true, 0, 4));
+        for (bad, want, failed) in [(0, first, 1), (1, first, 2), (3, first, 2), (5, second, 2), (100, Copies::Whole, 0), (512, Copies::Whole, 0), (2000, Copies::Whole, 0)] {
+            let (c, all, f, _) = read_bad(sized(16384), &[bad]);
+            assert_eq!((c, all, f), (want, want == Copies::Whole, failed), "{bad}");
+        }
+        // Of 4 MiB: blocks 0-1023 and 1024-2047.
+        for (bad, want) in [(1, first), (5, first), (100, first), (512, first), (2000, second)] {
+            let (c, all, f, _) = read_bad(sized(4 << 20), &[bad]);
+            assert_eq!((c, all, f), (want, false, 2), "{bad}");
+        }
+        // A dead disk is given up on.
+        for size in [16384, 4 << 20] {
+            let (c, all, f, reads) = read_bad(sized(size), &(0..2560).collect::<Vec<_>>());
+            assert!(c == Copies::Unknown && !all && f <= 17 && reads <= 17, "{f} {reads}");
+            let (_, _, f, _) = read_bad(sized(size), &(1..2560).collect::<Vec<_>>());
+            assert!(f <= 17, "{f}");
         }
     }
 
     #[test]
-    fn a_bad_sector_hides_no_copy() {
-        let of = |bad: &[usize]| {
-            let src = BadAt(container(3, 3), bad.to_vec(), std::cell::Cell::new(0));
-            let (b, all) = start(&src);
-            (seen(&b).copies, all, b.len(), src.2.get())
-        };
-        let len = 2 << 20;
-        assert_eq!(of(&[]), (Copies::Whole, true, len, 2));
-        for bad in [0, 1, 3] {
-            let (c, all, n, _) = of(&[bad]);
-            assert_eq!((c, all, n), (Copies::Bad("first", "damaged"), false, len), "{bad}");
+    fn the_second_copy_is_found_at_every_legal_offset() {
+        for size in legal_offsets() {
+            let whole = sized(size);
+            assert_eq!(read_bad(whole.clone(), &[]).0, Copies::Whole, "{size}");
+            // The first copy's start unreadable, its magic gone, its JSON
+            // damaged, its size wrong.
+            assert_eq!(read_bad(whole.clone(), &[0]).0, Copies::Bad("first", "damaged"), "{size}");
+            for at in [0, 5000, 8] {
+                assert_eq!(read_bad(hurt(whole.clone(), at), &[]).0, Copies::Bad("first", "damaged"), "{size} {at}");
+            }
         }
-        assert_eq!(of(&[5]).0, Copies::Bad("second", "damaged"));
-        // Past the header: both are whole.
-        assert_eq!((of(&[100, 200]).0, of(&[100, 200]).2), (Copies::Whole, len));
-        // A dead disk isn't read block by block to the end.
-        let (c, all, _, reads) = of(&(0..512).collect::<Vec<_>>());
-        assert!(c == Copies::Unknown && !all && reads < 50, "{reads}");
+    }
+
+    /// A container whose header can't be copied is tried once in a dump,
+    /// for the kept header, the key file's test and the warning.
+    #[test]
+    fn a_header_that_cant_be_read_is_tried_once() {
+        let t = Tree::new("lukscopy-once");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let why = |h: &Header<'_>| h.copy.as_ref().err().cloned();
+        let e = why(&Header::new(&sys, "/dev/vda5"));
+        assert!(e.is_some());
+        t.file("/dev/vda5", hurt(container(3, 3), 5000));
+        assert_eq!(why(&Header::new(&sys, "/dev/vda5")), e);
+        assert_eq!(look(&sys, "/dev/vda5"), Seen::NOTHING);
+        // What it found of one that could be is the warning's too.
+        t.file("/dev/vda6", hurt(container(3, 3), 5000));
+        Header::new(&sys, "/dev/vda6");
+        std::fs::remove_file(t.p("/dev/vda6")).unwrap();
+        assert_eq!(look(&sys, "/dev/vda6").copies, Copies::Bad("first", "damaged"));
     }
 
     /// An open LUKS2 mapping with the second copy's UUID proves the
@@ -728,9 +917,9 @@ mod tests {
     fn an_open_container_without_its_first_copy_is_said() {
         let t = Tree::new("lukscopy-open");
         t.file("/dev/vda3", hurt(container(3, 3), 0));
-        let warned = |kind: &str, uuid: &str| {
+        let warned_as = |now: &str, kind: &str, uuid: &str| {
             let v = crate::json::parse(&format!(
-                r#"[{{"name":"vda","partition_table":{{"type":"gpt"}},"partitions":[{{"name":"vda3","content":null,"holders":["dm-0"]}}]}},
+                r#"[{{"name":"vda","partition_table":{{"type":"gpt"}},"partitions":[{{"name":"vda3",{now},"holders":["dm-0"]}}]}},
                     {{"name":"dm-0","content":{{"type":"ext4"}},"dm":{{"target":"crypt","crypt_type":"{kind}","luks_uuid":"{uuid}"}}}}]"#
             ))
             .unwrap();
@@ -738,6 +927,7 @@ mod tests {
             warn_bad_copies(&sys, &[v.as_array().unwrap()], &[]);
             sys.warnings()
         };
+        let warned = |kind: &str, uuid: &str| warned_as(r#""content":null"#, kind, uuid);
         let w = warned("LUKS2", U);
         assert_eq!(w.len(), 1, "{w:?}");
         for want in ["vda3: the first copy of its LUKS2 header is gone", "load can't restore it", "`cryptsetup luksDump /dev/vda3`", "then dump and back up again"] {
@@ -746,6 +936,17 @@ mod tests {
         assert!(warned("LUKS2", "00000000-cf55-40e1-9972-c5b49656a810").is_empty());
         assert!(warned("PLAIN", U).is_empty());
         assert!(warned("LUKS1", U).is_empty());
+        // Its start taken for something else now: said on that proof only.
+        for (now, what) in [
+            (r#""content":{"type":"ext4"}"#, "takes vda3 for something else (ext4,"),
+            (r#""content":null,"partition_table":{"type":"dos"}"#, "takes vda3 for something else (a partition table,"),
+        ] {
+            let w = warned_as(now, "LUKS2", U);
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains(what) && w[0].contains("`cryptsetup repair /dev/vda3`") && !w[0].contains("luksDump"), "{}", w[0]);
+            assert!(warned_as(now, "LUKS2", "00000000-cf55-40e1-9972-c5b49656a810").is_empty());
+            assert!(warned_as(now, "PLAIN", U).is_empty());
+        }
     }
 
     /// A header written to while it is copied is read again; one that
@@ -769,8 +970,8 @@ mod tests {
                 FileSource::open(&p)
             })
         };
-        let (state, f) = take_with(2);
-        assert_eq!((state, opened.get()), (Copies::Whole, 4));
+        let ((state, _), f) = take_with(2);
+        assert_eq!((state.copies, opened.get()), (Copies::Whole, 4));
         assert!(read_back(&f.unwrap(), 0, 32768).unwrap() == container(5, 5)[..32768]);
         let (_, f) = take_with(u64::MAX);
         assert!(f.unwrap_err().contains("kept changing"));

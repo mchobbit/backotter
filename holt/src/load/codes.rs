@@ -109,6 +109,7 @@ codes! {
         LvUnread => "lv_unread",
         LuksUnread => "luks_unread",
         OpalKeySize => "opal_key_size",
+        LuksInlineIntegrity => "luks_inline_integrity",
         FsUnrecognised => "fs_unrecognised",
         OnlyCopy => "only_copy",
         ZfsStalePool => "zfs_stale_pool",

@@ -4563,6 +4563,17 @@ impl Builder<'_> {
                 );
                 return;
             }
+            if let Some(why) = inline_integrity_refused(&c, &ks) {
+                let n = self.luks_called(&under);
+                self.coded(
+                    Problem::new(
+                        ProblemCode::LuksInlineIntegrity,
+                        format!("{n}: its LUKS2 container has inline integrity (the requirement inline-hw-tags: a tag for each sector in the drive's own metadata), which load doesn't set up, and {why}: cryptsetup luksFormat would refuse to make it anew on {dev} without integrity (it would after the disk is wiped): on the source, copy its files elsewhere, make the container anew without integrity (cryptsetup luksFormat without --integrity) and put them back, then dump and back up again"),
+                    )
+                    .with("dev", n.as_str()),
+                );
+                return;
+            }
             if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -14804,10 +14815,8 @@ fn luks2_key_bits(c: &Value, ks: &Value) -> Option<u64> {
 /// A hw-opal-crypt container (C, KS as `luks2_key_bits`'s) whose recorded
 /// key, the cipher's and the drive's (256 bits) together, is more than the
 /// cipher takes, so luksFormat refuses it: (its bits, the cipher's most, the
-/// cipher).  Tried on 2.7.5: XTS takes up to 512, blowfish 384, CBC and
-/// adiantum 256 and not 384 or 512.  None for one it takes (XTS's 256 bits
-/// and the drive's: made as software encryption with 512), and for any
-/// other container.
+/// cipher).  None for one it takes (XTS's 256 bits and the drive's: made as
+/// software encryption with 512), and for any other container.
 fn opal_key_too_big(c: &Value, ks: &Value) -> Option<(u64, u64, String)> {
     let seg = c.at(&["segments", "0"])?;
     if seg.get_str("type") != Some("hw-opal-crypt") {
@@ -14815,16 +14824,48 @@ fn opal_key_too_big(c: &Value, ks: &Value) -> Option<(u64, u64, String)> {
     }
     // (With no cipher recorded, luksFormat's own: aes-xts-plain64.)
     let cipher = seg.get_str("encryption").unwrap_or("aes-xts-plain64");
-    let max = if cipher.contains("xts") {
-        512
-    } else if cipher.starts_with("blowfish") {
-        448
-    } else {
-        256
-    };
+    let max = cipher_key_max(cipher)?;
     luks2_key_bits(c, ks)
         .filter(|&k| k > max)
         .map(|k| (k, max, cipher.to_string()))
+}
+
+/// The most key bits luksFormat takes for CIPHER.  Tried on 2.7.5, 2.8.4 and
+/// 2.8.9: XTS up to 512, blowfish 384, CBC and adiantum 256 and not 384 or
+/// 512.  None for cipher_null, which takes any (1024 tried).
+fn cipher_key_max(cipher: &str) -> Option<u64> {
+    if cipher.starts_with("cipher_null") {
+        None
+    } else if cipher.contains("xts") {
+        Some(512)
+    } else if cipher.starts_with("blowfish") {
+        Some(448)
+    } else {
+        Some(256)
+    }
+}
+
+/// A container with inline integrity (C, KS as `luks2_key_bits`'s; the
+/// requirement `inline-hw-tags`, cryptsetup 2.8's: the tags in the drive's
+/// own metadata, with no dm-integrity device, which load refuses, under it)
+/// that luksFormat without --integrity, all load runs, refuses: why, None
+/// when it takes it, and for any other container.  Tried on 2.7.5, 2.8.4
+/// and 2.8.9: a key with the integrity's in it past the cipher's (XTS's 512
+/// bits and hmac-sha256's 256), and a cipher with a random IV (aes-gcm-random,
+/// aegis128-random, aes-xts-random), whatever its key.
+fn inline_integrity_refused(c: &Value, ks: &Value) -> Option<String> {
+    c.at(&["config_requirements", "mandatory"])?
+        .as_array()?
+        .iter()
+        .find(|r| r.as_str() == Some("inline-hw-tags"))?;
+    let seg = c.at(&["segments", "0"])?;
+    let cipher = seg.get_str("encryption").unwrap_or("aes-xts-plain64");
+    if cipher.ends_with("-random") {
+        return Some(format!("its cipher, {cipher}, works only with integrity"));
+    }
+    let bits = luks2_key_bits(c, ks)?;
+    (bits > cipher_key_max(cipher)?)
+        .then(|| format!("its recorded key, {bits} bits, has the integrity's key in it and is more than {cipher} takes"))
 }
 
 /// The PBKDF arguments that give a new LUKS2 keyslot the cost of the

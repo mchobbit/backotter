@@ -146,7 +146,7 @@ def main():
     if log:
         with open(log, "a") as f:
             f.write(json.dumps({"argv": a, "cwd": os.getcwd(), "env": {k: os.environ.get(k) for k in (
-                "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "OG2_JOB_DIR", "OG2_REPO", "RUST_BACKTRACE")}}) + "\n")
+                "CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "OG2_JOB_DIR", "OG2_REPO", "RUST_BACKTRACE", "RUSTUP_TOOLCHAIN")}}) + "\n")
     if not a or not a[0].startswith("+") or a[1:2] != ["fuzz"]:
         print("fake cargo: only cargo +TOOLCHAIN fuzz ...", file=sys.stderr)
         return 2

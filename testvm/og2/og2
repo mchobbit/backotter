@@ -669,6 +669,7 @@ def inventory_argv():
 
 
 def cmd_self_test(a):
+    from og2lib import local as LC
     tests = os.path.join(HERE, "tests")
     r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", tests, "-t", tests] +
                        (["-v"] if a.verbose else []), cwd=tests)
@@ -676,7 +677,7 @@ def cmd_self_test(a):
         return r.returncode
     # inventory.tsv's check lives in og2-targets (§4.1): every parser the grep finds mapped
     env = dict(os.environ, CARGO_TARGET_DIR=os.environ.get("OG2_CARGO_TARGET_DIR") or
-               os.path.expanduser("~/backotter-work/og2-local/target"))
+               os.path.expanduser("~/backotter-work/og2-local/target"), **LC.stable_env())
     try:
         i = subprocess.run(inventory_argv(), env=env)
     except FileNotFoundError:

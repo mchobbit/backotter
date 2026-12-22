@@ -35,10 +35,11 @@ from . import Og2Error, og2_root, parse_utc, ram_root, read_json, sha256_hex, sh
 from . import budgets as B
 from . import jobs as J
 from . import lanes as L
+from . import local as LC
 from . import remote as R
 
 NIGHTLY = "nightly-2026-10-31"            # §2.16, §7.2 (fuzz.NIGHTLY)
-STABLE = "1.94.1"                         # §7.2 (mutants.STABLE)
+STABLE = LC.STABLE                        # §7.2
 GO_VERSION = "go1.26.10"                  # §2.18
 GO_BIN = f"$HOME/sdk/{GO_VERSION}/bin/go"
 GOMODCACHE = "/bkoscratch/og2/cache/gomod"    # og2-plant/build.sh's default

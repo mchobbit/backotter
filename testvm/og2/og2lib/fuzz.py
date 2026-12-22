@@ -17,7 +17,8 @@ patch plant's copy), through TREE/testvm/og2/fuzz/og2-fuzz:
      master that took inputs from other hosts since its last cmin (.meta/TARGET.merged newer than
      .meta/TARGET.cmin), or one over CORPUS_CAP, is cmin'd in place first (`og2-fuzz cmin`,
      exclusive flock): §4.1's "cmin adds new inputs to the master on Chopin", between windows.
-     The seeds (og2-replay seeds, stable, built as rm.py's) go in RAM/fz/seeds, a second corpus
+     The seeds (og2-replay seeds, built on local.STABLE as rm.py's; one that does not build or
+     run is HARNESS, never a job without its seeds) go in RAM/fz/seeds, a second corpus
      dir libFuzzer reads and never writes; json and layout drop seeds over 1 MiB (MAX_LEN).
   4. `og2-fuzz run NAME RAM/fz SECONDS`: -max_total_time up to the wall less END_MARGIN_S,
      -max_len for json and layout, -timeout and -rss_limit_mb (params timeout_s, rss_mb;
@@ -523,11 +524,12 @@ class Job:
             binp = self.binp or os.environ.get("OG2_REPLAY_BIN") or \
                 LC.replay_bin(self.tree, self.runner, os.path.join(host_root(), "warm", "replay-stable"))[0]
         except Og2Error as e:
-            self.rec["seeds_error"] = str(e)[-300:]
-            return 0
+            if self.stop:
+                return 0
+            raise Harness(f"no seeds: {str(e)[-500:]}")
         rc, out = self.runner.cmd([binp, "seeds", self.name, sd], env={"OG2_REPO": self.tree}, timeout=600)
-        if rc:
-            self.rec["seeds_error"] = f"og2-replay seeds: exit {rc}: {LC.tail(out, 3)}"
+        if rc and not self.stop:
+            raise Harness(f"no seeds: og2-replay seeds {self.name}: exit {rc}: {LC.tail(out, 3)}")
         dropped = 0
         lim = MAX_LEN.get(self.name)
         for n in _files(sd):

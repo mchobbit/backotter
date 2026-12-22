@@ -45,7 +45,7 @@ from . import OG2_DIR, Og2Error, append_jsonl, sha256_hex, write_json
 from . import local as LC
 from . import sig as SIG
 
-STABLE = "1.94.1"                         # §7.2: og2-targets and cargo-mutants
+STABLE = LC.STABLE                        # §7.2: og2-targets and cargo-mutants
 PER_JOB = int(os.environ.get("OG2_MUTANTS_PER_JOB") or 80)
 LINT_MARK = "clippy::indexing_slicing"
 HOLT_EXTRA = ("src/luksfetch.rs", "src/load/sizes.rs", "src/load/readback.rs", "src/load/fit.rs")

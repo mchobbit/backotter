@@ -111,8 +111,18 @@ maxlen() { # libFuzzer's -max_len for TARGET: json and layout 1 MiB (§4.1)
     esac
 }
 
+# Rust 1.94.1 (§7.2; og2lib/local.py stable_env): a build host's default is another version, a controller
+# without it uses its own stable, a host job without it is refused
+stable=1.94.1
+pin_stable() {
+    for tc in "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$stable"-*; do
+        [ -d "$tc" ] && export RUSTUP_TOOLCHAIN=$stable && return 0
+    done
+    [ -z "${OG2_JOB:-}" ] || { echo "og2-fuzz: no Rust $stable toolchain on this host (§7.2)" >&2; return 1; }
+}
+
 replay_bin() {
-    (cd "$og2/targets" && cargo build --offline -q --release --features overlay --bin og2-replay) >&2 || exit 1
+    (pin_stable && cd "$og2/targets" && cargo build --offline -q --release --features overlay --bin og2-replay) >&2 || exit 1
     echo "${CARGO_TARGET_DIR:-$og2/targets/target}/release/og2-replay"
 }
 

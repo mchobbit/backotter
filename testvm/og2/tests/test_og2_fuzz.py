@@ -12,8 +12,9 @@ from unittest import mock
 
 import fakefuzz
 import og2test
-from og2lib import (dispatch as DP, fuzz as FZ, hostrun as H, jobs as J, lanes as L, plants as PL, read_json,
-                    read_jsonl, rm as RM, san as SAN, sha256_hex, short_host, sig as SIG, write_json)
+from og2lib import (Og2Error, dispatch as DP, faultguest as FG, fuzz as FZ, hostrun as H, jobs as J, lanes as L,
+                    layouts as LAY, local as LC, plants as PL, read_json, read_jsonl, rm as RM, san as SAN,
+                    sha256_hex, short_host, sig as SIG, write_json)
 
 RUN = "og2-t-c1"
 OVERLAY = "#[doc(hidden)] pub mod fuzz_api; // OG2-OVERLAY\n"
@@ -223,6 +224,29 @@ class HandlerFlow(FuzzBase):
         rec = self.fuzz_json()
         self.assertIn("the fuzz build failed", rec["harness"])
 
+    def test_seeds_that_do_not_build_or_run_are_harness(self):
+        """Never a job that fuzzes without its seeds: the reason in fuzz.json and handler.log, nothing fuzzed."""
+        self.write("og2-replay-bad", "#!/bin/sh\necho 'no corpus here' >&2\nexit 1\n", self.bin)
+        bad = os.path.join(self.bin, "og2-replay-bad")
+        os.chmod(bad, 0o755)
+        rh = os.path.join(self.tmp, "rustup")
+        cases = (("run", {"OG2_REPLAY_BIN": bad}, "og2-replay seeds parttable: exit 1: no corpus here"),
+                 ("tc", {"OG2_REPLAY_BIN": ""}, f"no Rust {LC.STABLE} toolchain on this host"),
+                 ("build", {"OG2_REPLAY_BIN": ""}, "og2-replay did not build"))     # the fake cargo builds none
+        for name, env, why in cases:
+            if name == "build":
+                os.makedirs(os.path.join(rh, "toolchains", f"{LC.STABLE}-x86_64-unknown-linux-gnu"))
+            with mock.patch.dict(os.environ, dict(env, RUSTUP_HOME=rh)):
+                res = H.run_job(self.job("holt.parttable", name=name), poll=0.05)
+            self.assertEqual((res["verdict"], res["exit"]), ("HARNESS", 3), res)
+            self.assertIn("no seeds: ", self.fuzz_json(name)["harness"])
+            self.assertIn(why, self.fuzz_json(name)["harness"])
+            with open(os.path.join(self.keep(name), "handler.log")) as f:
+                self.assertIn(why, f.read())
+        self.assertFalse([c for c in self.calls() if c["argv"][2:3] == ["run"]])
+        last = self.calls()[-1]
+        self.assertEqual((last["argv"][0], last["env"]["RUSTUP_TOOLCHAIN"]), ("build", LC.STABLE))
+
     def test_no_lock_or_no_vendor_is_harness(self):
         shutil.rmtree(FZ.vendor_dir(self.tree))
         res = H.run_job(self.job("holt.parttable"), poll=0.05)
@@ -238,6 +262,73 @@ class HandlerFlow(FuzzBase):
         argv, why = H.handler_argv({"cls": "fuzz"})
         self.assertIsNone(why)
         self.assertIn("fuzz.handler_main()", argv[-1])
+
+
+class StableToolchain(og2test.Og2Case):
+    """§7.2: every stable build of og2's names Rust 1.94.1, whatever the host's default is."""
+
+    def test_every_stable_build_is_pinned(self):
+        tree = os.path.join(self.tmp, "t")
+        self.write("holt/src/lib.rs", OVERLAY, tree)
+        self.write("rescue/src/lib.rs", OVERLAY, tree)
+        self.write("holt/Cargo.toml", "", tree)
+        seen = []
+
+        class Rec:
+            def cmd(self, argv, cwd=None, env=None, timeout=None):
+                seen.append((argv[:2], (env or {}).get("RUSTUP_TOOLCHAIN")))
+                return 1, "error"
+        r, base = Rec(), os.path.join(self.tmp, "b")
+        builds = (lambda: LC.replay_bin(tree, r, base), lambda: LC.cargo_test(tree, "holt", "test", "x", r, base),
+                  lambda: RM._suite(tree, "holt", "test", r, base), lambda: LAY.planner_bin(tree, r, base),
+                  lambda: LAY.holt_bin(tree, r, base), lambda: FG.plain_holt(tree, {"run": RUN, "job": "j"}, r))
+        rh = os.path.join(self.tmp, "rustup home")
+        os.makedirs(os.path.join(rh, "toolchains", f"{LC.STABLE}-aarch64-unknown-linux-gnu"))
+        with mock.patch.dict(os.environ, {"RUSTUP_HOME": rh, "OG2_BS2_PLANNER": "", "OG2_HOLT": ""}):
+            for b in builds:
+                n = len(seen)
+                try:
+                    b()
+                except (Og2Error, FG.Harness):
+                    pass
+                self.assertGreater(len(seen), n)
+            self.assertEqual({tc for _, tc in seen}, {LC.STABLE}, seen)
+            self.assertEqual({a[0] for a, _ in seen}, {"cargo"})
+            shutil.rmtree(rh)
+            self.assertEqual(LC.stable_env(), {})                          # a controller: its own stable
+            with mock.patch.dict(os.environ, {"OG2_JOB": "/x/job.json"}), self.assertRaises(Og2Error):
+                LC.stable_env()
+
+    def test_one_version_everywhere(self):
+        for rel in ("fuzz/og2-fuzz", "plants/check-local.sh"):
+            with open(os.path.join(og2test.OG2_DIR, rel), encoding="utf-8") as f:
+                self.assertIn(f"\nstable={LC.STABLE}\n", f.read(), rel)
+
+    def test_og2_fuzz_builds_og2_replay_on_it(self):
+        t = os.path.join(self.tmp, "t")
+        self.write("holt/src/lib.rs", OVERLAY, t)
+        self.write("rescue/src/lib.rs", OVERLAY, t)
+        os.makedirs(os.path.join(t, "testvm/og2/targets"))
+        fz = os.path.join(t, "testvm/og2/fuzz/og2-fuzz")
+        os.makedirs(os.path.dirname(fz))
+        shutil.copy2(os.path.join(og2test.OG2_DIR, "fuzz", "og2-fuzz"), fz)
+        b = os.path.join(self.tmp, "bin")
+        self.write("cargo", "#!/bin/sh\necho \"cargo $1 on ${RUSTUP_TOOLCHAIN:-the default}\" >&2\nexit 1\n", b)
+        os.chmod(os.path.join(b, "cargo"), 0o755)
+        rh = os.path.join(self.tmp, "rustup")
+        env = dict(os.environ, PATH=b + os.pathsep + os.environ["PATH"], RUSTUP_HOME=rh)
+        for k in ("RUSTUP_TOOLCHAIN", "OG2_JOB"):
+            env.pop(k, None)
+
+        def seeds(**kw):
+            r = subprocess.run([fz, "seeds", "json", os.path.join(self.tmp, "sd")], capture_output=True, text=True,
+                               env=dict(env, **kw))
+            self.assertEqual(r.returncode, 1)
+            return r.stderr
+        self.assertIn("cargo build on the default", seeds())
+        self.assertIn(f"no Rust {LC.STABLE} toolchain on this host", seeds(OG2_JOB="/x"))
+        os.makedirs(os.path.join(rh, "toolchains", f"{LC.STABLE}-x"))
+        self.assertIn(f"cargo build on {LC.STABLE}", seeds(OG2_JOB="/x"))
 
 
 class JobDirect(FuzzBase):

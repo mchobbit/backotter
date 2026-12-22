@@ -205,7 +205,7 @@ def planner_bin(tree, runner=None, base=None):
             "--manifest-path", man]
     if os.path.isfile(os.path.join(tree, "holt", "Cargo.lock")):
         argv.insert(3, "--locked")
-    rc, out = runner.cmd(argv, env={"CARGO_TARGET_DIR": td}, timeout=LC.BUILD_TIMEOUT_S)
+    rc, out = runner.cmd(argv, env={"CARGO_TARGET_DIR": td, **LC.stable_env()}, timeout=LC.BUILD_TIMEOUT_S)
     exe = None
     for line in out.splitlines():
         if not line.startswith("{"):
@@ -1284,7 +1284,7 @@ def holt_bin(tree, runner, base=None):
     argv = ["cargo", "build", "--offline", "--release", "--manifest-path", os.path.join(tree, "holt", "Cargo.toml")]
     if os.path.isfile(os.path.join(tree, "holt", "Cargo.lock")):
         argv.insert(2, "--locked")
-    rc, out = runner.cmd(argv, env={"CARGO_TARGET_DIR": td}, timeout=LC.BUILD_TIMEOUT_S)
+    rc, out = runner.cmd(argv, env={"CARGO_TARGET_DIR": td, **LC.stable_env()}, timeout=LC.BUILD_TIMEOUT_S)
     p = os.path.join(td, "release", "bko-holt")
     if rc or not os.path.isfile(p):
         raise Og2Error(f"bko-holt did not build in {tree}: exit {rc}: {LC.tail(out, 12)}")

@@ -393,7 +393,7 @@ def _suite(tree, crate, where, runner, base):
     td = os.path.join(base, f"test-{LC.key_of(tree)}")
     sel = ["--test", "og2_regress"] if where == "test" else ["--lib"]
     lock = ["--locked"] if os.path.isfile(os.path.join(tree, crate, "Cargo.lock")) else []
-    env = {"CARGO_TARGET_DIR": td}
+    env = {"CARGO_TARGET_DIR": td, **LC.stable_env()}
     flt = [] if where == "test" else ["og2_regress::"]
     rc, out = runner.cmd(["cargo", "test", "--offline", *lock, "--manifest-path", man, *sel, "--", *flt],
                          env=env, timeout=LC.BUILD_TIMEOUT_S)

@@ -829,7 +829,11 @@ cell wait on the big hosts' narrow lane (at most 10 of 52 GiB, criterion
 ### 7.2 Toolchains and dependencies
 
 Every og2 Rust build sets `RUSTUP_TOOLCHAIN` (§2.18): 1.94.1 for
-og2-targets and cargo-mutants, holt via holt-warm's pin;
+og2-targets (`og2-replay`: seeds, replay, properties), cargo-mutants and
+og2's own holt and rescue builds and tests (og2lib/local.py `stable_env`),
+holt's other builds via holt-warm's pin; a controller without 1.94.1 uses
+its own stable, a host job without it is HARNESS, as is a fuzz job whose
+seeds do not build or run (it never fuzzes without them);
 `nightly-2026-10-31` (§2.16) for cargo-fuzz, sanitizers and Miri, recorded
 on each finding. Go (go1.26.10 on every build host, §2.18) only
 cross-builds og2-plant on one build host; no cgo, no `-race`. No fork is

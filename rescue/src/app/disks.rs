@@ -248,6 +248,7 @@ impl App {
         l.fit = self.fit.iter().map(|(s, f, _)| (s.clone(), *f)).collect();
         l.reformat = self.reformat.clone();
         l.accept_empty = self.accept_empty.clone();
+        l.accept_luks_defaults = self.accept_luks_defaults.clone();
         l.leave_out_disk = self.leave_out.clone();
         Some(l)
     }

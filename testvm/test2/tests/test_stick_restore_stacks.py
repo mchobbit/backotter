@@ -1455,6 +1455,42 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertIn("--accept-empty DEV", r.stdout)
 
 
+class AcceptLuksDefaults(unittest.TestCase):
+    """--accept-luks-defaults DEV (luks_unread, 2026-12-22): y is asked
+    before ERASE, Enter being no, and only layout names are taken."""
+
+    def run_bash(self, luks, stdin=""):
+        with tempfile.TemporaryDirectory(prefix="bko-luks-defaults-") as d:
+            names = " ".join(f"'{x}'" for x in luks)
+            exe(Path(d) / "s.sh", f"""set -uo pipefail
+REASON= LUKSDEF=({names})
+say() {{ :; }}
+die() {{ echo "DIED: $*"; exit 1; }}
+trap 'echo "EXIT REASON=$REASON"' EXIT
+{function(SCRIPT.read_text(), "luks_defaults_confirm")}
+luks_defaults_confirm
+echo GOES-ON
+""")
+            return subprocess.run([BASH, str(Path(d) / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60)
+
+    def test_y_goes_on_enter_stops(self):
+        self.assertIn("GOES-ON", self.run_bash([]).stdout, "nothing asked without the option")
+        self.assertIn("GOES-ON", self.run_bash(["sda3", "vg0/data"], "y\n").stdout)
+        for answer in ("\n", "n\n", "ERASE\n"):
+            r = self.run_bash(["sda3"], answer)
+            self.assertEqual(r.returncode, 1, answer)
+            self.assertNotIn("GOES-ON", r.stdout, answer)
+            self.assertIn("EXIT REASON=not confirmed; nothing was changed", r.stdout, answer)
+
+    def test_option_takes_only_layout_names(self):
+        for bad in ("-x", "x; rm -rf /", "/dev/sda3", "a/b/c", ""):
+            r = subprocess.run([BASH, str(SCRIPT), "--accept-luks-defaults", bad], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("[--accept-luks-defaults DEV]...", r.stderr)
+        r = subprocess.run([BASH, str(SCRIPT), "--help"], capture_output=True, text=True, timeout=60)
+        self.assertIn("--accept-luks-defaults DEV", r.stdout)
+
+
 class Script(unittest.TestCase):
     """What bko-stick-restore does with a stacked backup, read off its text."""
 
@@ -1491,6 +1527,12 @@ class Script(unittest.TestCase):
         self.assertLess(t.index('    STEP=done RESULT=DRY REASON=\n    exit 0\nfi'), ask)
         self.assertLess(ask, erase)
         self.assertIn('echo "Comes back EMPTY (--accept-empty): $x"', t)
+        # --accept-luks-defaults: on LOAD before the first plan it runs, and
+        # y asked before ERASE too.
+        self.assertLess(t.index('for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done'), words)
+        luks = t.index("\nluks_defaults_confirm\n")
+        self.assertLess(ask, luks)
+        self.assertLess(luks, erase)
 
     GRUB = "chroot /mnt/bko-target grub-install --efi-directory=/boot/efi\n"
     MOUNT = "sh -c 'mountpoint -q /mnt/bko-target/boot/efi || mount -t vfat /dev/nvme7n1p1 /mnt/bko-target/boot/efi'\n"

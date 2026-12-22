@@ -252,6 +252,10 @@ pub struct Options {
     /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
     /// pool's device a target holds may be erased (`stale_pool_problems`).
     pub accept_empty: Vec<String>,
+    /// --accept-luks-defaults DEV: a LUKS2 container whose header metadata
+    /// the dump couldn't read (`json_error`) may be made anew with
+    /// cryptsetup's defaults (commands.rs `luks`; `luks_unread`).
+    pub accept_luks_defaults: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
     /// layout.rs `leave_out_disks`).
@@ -317,6 +321,7 @@ impl Options {
             btrfs_copy: false,
             pools: vec![],
             accept_empty: vec![],
+            accept_luks_defaults: vec![],
             leave_out: vec![],
             only_disks: vec![],
             exclude_disks: vec![],
@@ -397,6 +402,7 @@ pub const USAGE: &str =
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
                      [--wipe-secret FILE]...
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV|DEV]...
+                     [--accept-luks-defaults DEV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
@@ -471,6 +477,15 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem
+  --accept-luks-defaults DEV
+                    a LUKS2 container (sda3, or an LV as VG/LV) whose
+                    header metadata the dump couldn't read is made with
+                    cryptsetup's defaults, rather than being a problem: the
+                    source's cipher, key size, sector size, data offset,
+                    keyslot cost, tokens and persistent options (such as
+                    allow-discards) aren't known, so they don't come back;
+                    its UUID, label and subsystem do.  Not needed where the
+                    dump kept the header.  Give every stage the same
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -595,6 +610,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--fit",
     "--reformat",
     "--accept-empty",
+    "--accept-luks-defaults",
     "--key-file",
     "--wipe-secret",
     "--repo",
@@ -793,7 +809,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     }
                 }
             }
-            "--accept-empty" => {
+            "--accept-empty" | "--accept-luks-defaults" => {
                 let v = value(&mut it, a)?;
                 let ok = match v.split_once('/') {
                     Some((vg, lv)) => {
@@ -808,11 +824,16 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 };
                 if !ok {
                     return Err(format!(
-                        "--accept-empty {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
+                        "{a} {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
                     ));
                 }
-                if !o.accept_empty.contains(&v) {
-                    o.accept_empty.push(v);
+                let list = if a == "--accept-empty" {
+                    &mut o.accept_empty
+                } else {
+                    &mut o.accept_luks_defaults
+                };
+                if !list.contains(&v) {
+                    list.push(v);
                 }
             }
             "--leave-out-disk" => {
@@ -1693,6 +1714,26 @@ mod tests {
         for bad in ["", "-x", "a b", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn accept_luks_defaults_arguments() {
+        let o = opts(&[
+            "l",
+            "--accept-luks-defaults",
+            "sda3",
+            "--accept-luks-defaults",
+            "vg/data",
+            "--accept-luks-defaults",
+            "sda3",
+        ]);
+        assert_eq!(o.accept_luks_defaults, vec!["sda3", "vg/data"]);
+        assert!(o.accept_empty.is_empty());
+        assert!(opts(&["l", "--accept-empty", "sda3"]).accept_luks_defaults.is_empty());
+        for bad in ["", "-x", "a b", "/dev/sda3", "vg/", "vg/a/b"] {
+            let e = parse_args(&args(&["l", "--accept-luks-defaults", bad])).unwrap_err();
+            assert!(e.starts_with("--accept-luks-defaults") && e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }
     }
 

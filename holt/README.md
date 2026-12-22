@@ -538,6 +538,14 @@ data partition, LV or md array nothing names only gets a note: it comes back
 empty.  Floppy, CD, loop and memory devices, and a whole disk only a `noauto`
 fstab line names, aren't judged (`src/load/unrecognised.rs`).
 
+A LUKS2 container whose header metadata the dump couldn't read (its content
+has `json_error`) can't be made as it was: `plan` refuses to make it anew
+(`luks_unread`), and `--accept-luks-defaults DEV` (sda3, or VG/LV; every
+stage the same) makes it with cryptsetup's defaults, noting that the source's
+cipher, key size, sector size, data offset, keyslot cost, tokens and
+persistent options aren't kept.  A header the dump kept is written back as
+ever.
+
 A filesystem the source had mounted where no fstab line mounts anything (a
 mount by hand, a `.mount` unit), on a device load formats, is mounted at
 its `backup_sources` path for the restore too, read-write whatever the

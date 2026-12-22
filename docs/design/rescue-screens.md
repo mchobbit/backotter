@@ -1990,6 +1990,14 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   back empty?", the focus on No).  A yes passes `--accept-empty VG/LV` from
   then on, Review plans again and lists it under Changes; another such LV
   is asked about in its turn.  Another snapshot or machine asks again.
+- `luks_unread` (2026-12-22): a plan problem, a LUKS2 volume whose header
+  metadata the backup couldn't read, so how it was encrypted isn't known.
+  Fix: < Use the defaults >, which asks about that `dev` alone ("Use the
+  default encryption?", the focus on No, Esc no), saying what isn't kept
+  and that the files are restored as before.  A yes passes
+  `--accept-luks-defaults DEV` from then on; Review plans again and lists
+  it under Changes.  Not for a `dev` already accepted.  Another snapshot or
+  machine asks again.
 - `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
   A, entry 4): plan problems, a filesystem whose files aren't in the
   backup.  `only_copy`: it was mounted nowhere when the backup was made,

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+  ┌────────────────────── Use the default encryption? ───────────────────────┐  
+  │                                                                          │  
+  │ sda3 is an encrypted volume (LUKS2), and the backup couldn't read how it │  
+  │ was made: its cipher, key size, sector size, data offset, passphrase     │  
+  │ cost, tokens and options such as allow-discards aren't known.            │  
+  │                                                                          │  
+  │ If you go on, the restore makes sda3 with cryptsetup's defaults for      │  
+  │ them.  It is still encrypted, with the passphrase you give, and its      │  
+  │ files are restored as before.                                            │  
+  │                                                                          │  
+  │ Make sda3 with cryptsetup's defaults?                                    │  
+  │                                                                          │  
+  │                      < Yes, use them >    <  No  >                       │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddDDDDDDDDddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+  +---------------------- Use the default encryption? -----------------------+  
+  |                                                                          |  
+  | sda3 is an encrypted volume (LUKS2), and the backup couldn't read how it |  
+  | was made: its cipher, key size, sector size, data offset, passphrase     |  
+  | cost, tokens and options such as allow-discards aren't known.            |  
+  |                                                                          |  
+  | If you go on, the restore makes sda3 with cryptsetup's defaults for      |  
+  | them.  It is still encrypted, with the passphrase you give, and its      |  
+  | files are restored as before.                                            |  
+  |                                                                          |  
+  | Make sda3 with cryptsetup's defaults?                                    |  
+  |                                                                          |  
+  |                      < Yes, use them >    <  No  >                       |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           

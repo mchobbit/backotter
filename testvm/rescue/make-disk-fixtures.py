@@ -57,6 +57,10 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-lovelace-stale-pool-luks  the same, the old pool on dm-3, in a LUKS
                      container on sdb2 (review-today P-5), gone once
                      --accept-empty dm-3 names it
+  app-lovelace-luks-unread  app-lovelace, its Review plan refused for sda3,
+                     a LUKS2 volume whose header metadata the dump couldn't
+                     read (luks_unread, 2026-12-22), gone once
+                     --accept-luks-defaults sda3 names it
   app-lovelace-unshown  app-lovelace, its Review plan writing a disk that
                      isn't among its candidates (Review blocks)
   app-lovelace-stays  app-lovelace, the Crucial's grow saying / keeps its
@@ -184,7 +188,7 @@ def sha(n):
     return ("%064x" % (0x51d0 + n))
 
 
-def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False, leave=()):
+def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False, leave=(), luks=()):
     """A load argv as holt_args.rs builds it.  STAGE: plan, status, or a
     writing run's: close (--through close), only-STAGE (--only STAGE);
     COMMIT adds --expect-plan and --commit, as Load::run_of does.  ONLY:
@@ -220,6 +224,8 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
         a += ["--reformat", m]
     for lv in empty:
         a += ["--accept-empty", lv]
+    for d in luks:
+        a += ["--accept-luks-defaults", d]
     for d in leave:
         a += ["--leave-out-disk", d]
     if removable:
@@ -1608,6 +1614,23 @@ def lovelace_stale_pool(scen="app-lovelace-stale-pool", problem=STALE_POOL):
     write(scen, "30", load("plan", keys, [("sda", CT), ("sdb", WD)], 2, empty=[problem["dev"]], only=True), doc)
 
 
+# The refusal of 2026-12-22 (holt-json.md's luks_unread; commands.rs's
+# luks_defaults text), hand-set on lovelace's cryptroot.
+LUKS_UNREAD = {"code": "luks_unread",
+               "text": "sda3: the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so what it was made with isn't known: its cipher, key size, sector size, data offset, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards); load would make it anew on /dev/nvme0n1p3 with cryptsetup's defaults instead (its UUID, label and subsystem are known, and kept); check that header on the source (cryptsetup luksDump), then dump and back up again, or give --accept-luks-defaults sda3 to restore with cryptsetup's defaults",
+               "dev": "sda3", "json_error": "unexpected character at 0"}
+
+
+def lovelace_luks_unread():
+    scen = "app-lovelace-luks-unread"
+    lovelace(scen, review=refused([LUKS_UNREAD]))
+    keys = ("cryptroot", "cryptsrv")
+    cands = [CT1000, WDRED_HERE, KINGSTON, STICK]
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    doc = plan(cands, both, maps=[1, 2], keys_given=True, only=True)
+    write(scen, "30", load("plan", keys, [("sda", CT), ("sdb", WD)], 2, luks=["sda3"], only=True), doc)
+
+
 # The A6 refusal (holt-json.md's disk_not_in_backup; unbacked.rs's text),
 # hand-set on lovelace as if its backup were an own-tree system's.
 NOT_IN_BACKUP = {"code": "disk_not_in_backup",
@@ -1848,6 +1871,7 @@ if __name__ == "__main__":
     lovelace("app-lovelace-root-unrecognised", review=refused([ROOT_UNRECOGNISED]))
     lovelace_stale_pool()
     lovelace_stale_pool("app-lovelace-stale-pool-luks", STALE_POOL_LUKS)
+    lovelace_luks_unread()
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)
     lovelace_edge()

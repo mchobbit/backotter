@@ -87,6 +87,13 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// on a target this run's partition stage wipes; a yes lets it be erased.
 pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool"];
 
+/// A LUKS2 volume bko-holt would make anew whose header metadata the
+/// backup couldn't read (holt-json.md, "Plan problems"; the user's
+/// decision, 2026-12-22).  Its `dev` may be made with cryptsetup's
+/// defaults (`--accept-luks-defaults`), on an explicit yes: Review's
+/// problem asks, the focus on No.
+pub const LUKS_UNREAD: &str = "luks_unread";
+
 /// The keys' problems, the Passphrases screen's.
 pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
 
@@ -311,7 +318,8 @@ pub struct Problem {
     pub os: Option<String>,
     /// `only_copy`'s, `fs_unrecognised`'s and `zfs_stale_pool`'s
     /// (`ACCEPT_EMPTY_CODES`): the device, as `--accept-empty` takes it
-    /// (`sda3`, `VG/LV`).
+    /// (`sda3`, `VG/LV`).  `luks_unread`'s too, as
+    /// `--accept-luks-defaults` takes it.
     pub dev: Option<String>,
     /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
     /// `fs_unrecognised`: the first it is named for).

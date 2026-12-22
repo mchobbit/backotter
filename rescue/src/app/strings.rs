@@ -1152,6 +1152,10 @@ pub fn pool_is_erased(dev: &str) -> String {
 pub fn comes_back_empty(lv: &str) -> String {
     format!("{lv} comes back empty: its content isn't in the backup.")
 }
+/// An accepted `luks_unread`'s device (Review's changes).
+pub fn luks_defaults_change(dev: &str) -> String {
+    format!("{dev} is encrypted with cryptsetup's defaults: the backup couldn't read how it was.")
+}
 /// N of them, LVS when every one is an LV (`VG/LV`).
 pub fn come_back_empty(n: usize, lvs: bool) -> String {
     if lvs {
@@ -1181,6 +1185,20 @@ pub fn accept_empty(lv: &str) -> String {
     format!("{lv} was not active when the backup's layout was made, so its content isn't in the backup.  Nothing can give it back from there.\n\nThe restored system gets {lv} at its size, without its content.  Everything else is restored as before.\n\nLet {lv} come back empty?")
 }
 pub const BTN_LEAVE_EMPTY: &str = "Yes, empty";
+/// A LUKS2 volume whose header metadata the backup couldn't read
+/// (holt-json.md's `luks_unread`, the user's decision, 2026-12-22): made
+/// with cryptsetup's defaults only on an explicit yes, No the default.
+pub const LUKS_UNREAD_TODO: &str = "If cryptsetup's default encryption settings will do, let the restore use them.  Else restore another backup, made when that header could be read, or make a report.";
+pub const BTN_LUKS_DEFAULTS: &str = "Use the defaults";
+pub const LUKS_UNREAD_TITLE: &str = "Use the default encryption?";
+pub const BTN_USE_DEFAULTS: &str = "Yes, use them";
+pub fn luks_unread(dev: &str) -> String {
+    format!(
+        "{dev} is an encrypted volume (LUKS2), and the backup couldn't read how it was made: its cipher, key size, sector size, data offset, passphrase cost, tokens and options such as allow-discards aren't known.\n\n\
+         If you go on, the restore makes {dev} with cryptsetup's defaults for them.  It is still encrypted, with the passphrase you give, and its files are restored as before.\n\n\
+         Make {dev} with cryptsetup's defaults?"
+    )
+}
 /// A filesystem mounted nowhere when the backup was made, its only copy on
 /// a disk the restore wipes (holt-json.md's `only_copy`, audit 2026-12-14
 /// A27): erased and made anew empty only on an explicit yes, No the

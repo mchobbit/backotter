@@ -4,7 +4,7 @@
 # Usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID]
 #                          [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]...
 #                          [--passphrase-file FILE]... [--accept-empty DEV]...
-#                          [--dry-run]
+#                          [--accept-luks-defaults DEV]... [--dry-run]
 #        (as root: from the stick's shell, menu item 6 or the GRUB entries;
 #        docs/design/stick-restore-boot.md, docs/design/boot-menu.md)
 #
@@ -60,6 +60,15 @@
 #                         confirm screen says so in plain words, and asks y
 #                         before ERASE (Enter: no).
 #                         One for each
+#   --accept-luks-defaults DEV  as bko-holt load's: the LUKS2 volume DEV
+#                         (sda3, or an LV as VG/LV), whose header metadata
+#                         the backup couldn't read (luks_unread), is made with
+#                         cryptsetup's defaults instead of the plan refusing
+#                         it: the cipher, key size, sector size, data offset,
+#                         passphrase cost, tokens and options (allow-discards)
+#                         it had aren't kept; its files are restored.  The
+#                         confirm screen says so, and asks y before ERASE
+#                         (Enter: no).  One for each
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
 #
@@ -72,7 +81,8 @@
 # (a system whose backup is its own tree only: KDE Linux, Tiny Hat, Puppy,
 # EasyOS, Ubuntu Core, SteamOS; bko-holt refuses it otherwise); for each disk
 # of the backup that isn't here, which disk takes it; each encrypted volume's
-# passphrase; with --accept-empty, y to restore with it empty; ERASE.
+# passphrase; with --accept-empty, y to restore with it empty; with
+# --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
 #
 # A backup of stacked disks (LUKS, LVM, md RAID, btrfs, ZFS: docs/design/
 # stick-stacks.md, S5) is restored as bko-holt load makes them.  Each LUKS2
@@ -146,10 +156,10 @@ ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() ACCEPT=() ACC_WORDS=() LUKSDEF=()
 declare -A OPT_MAP=()
 
-usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--dry-run]" >&2; exit 1; }
+usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --any-disk) ANY=yes; shift ;;
@@ -167,6 +177,12 @@ while [[ $# -gt 0 ]]; do
             # As bko-holt load takes it: a layout name, or VG/LV.
             [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
             [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
+            shift 2
+            ;;
+        --accept-luks-defaults)
+            # A layout name, or VG/LV, as --accept-empty's.
+            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            [[ " ${LUKSDEF[*]-} " == *" $2 "* ]] || LUKSDEF+=("$2")
             shift 2
             ;;
         --dry-run) DRY=yes; shift ;;
@@ -637,6 +653,20 @@ accept_empty_confirm() {
     say "answer: $a"
     case $a in
         y | Y | yes | YES) say "--accept-empty: ${ACCEPT[*]} come back empty" ;;
+        *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
+    esac
+}
+
+# luks_defaults_confirm: with --accept-luks-defaults, after the confirm
+# screen and before ERASE: y makes those volumes with cryptsetup's defaults;
+# anything else (Enter) stops, nothing changed.
+luks_defaults_confirm() {
+    [[ ${#LUKSDEF[@]} -gt 0 ]] || return 0
+    local a
+    read -r -p "Make the encrypted ${LUKSDEF[*]} with cryptsetup's default settings?  y: yes   Enter: no " a || die "no answer"
+    say "answer: $a"
+    case $a in
+        y | Y | yes | YES) say "--accept-luks-defaults: ${LUKSDEF[*]} made with cryptsetup's defaults" ;;
         *) REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1 ;;
     esac
 }
@@ -1895,6 +1925,8 @@ sys.exit(0 if isinstance(json.load(open(sys.argv[1])).get("snapshot_root"), dict
         say "WARNING: this backup keeps the root directory's own metadata (owner, mode, times, SELinux label), and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't put it back: the restored root keeps what the restore gave it, and the check after the restore fails on it; write a newer image to the stick"
 fi
 for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
+# Each stage needs it again (layload.md, --accept-luks-defaults).
+for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done
 # --accept-empty: what each holds, from the plan's refusal, and the flag on
 # every load (as --map).
 accept_empty_words
@@ -2061,6 +2093,10 @@ STEP="waiting for confirmation"
         echo
         echo "Comes back EMPTY (--accept-empty): $x"
     done
+    for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
+        echo
+        echo "Encrypted with cryptsetup's defaults (--accept-luks-defaults): $d.  The backup couldn't read how that volume was made, so its cipher, key size, sector size, data offset, passphrase cost, tokens and options (such as allow-discards) are not kept.  Its files are restored."
+    done
     echo
     echo "What goes onto them (bko-holt load's plan):"
     awk '/^# Disks:/ { f = 1; next } f && /^#   / { print "  " substr($0, 5); next } f { exit }' "$WORK/plan.txt"
@@ -2083,6 +2119,7 @@ if [[ $DRY == yes ]]; then
 fi
 echo
 accept_empty_confirm
+luks_defaults_confirm
 confirm_word "Everything on the disks above will be erased.  Type ERASE to go on: " ERASE
 
 # ---- 6. The restore ------------------------------------------------------------------

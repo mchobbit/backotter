@@ -997,7 +997,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
             [--fit SRC=PCT|SRC=fill|SRC=fill-lv]...
             [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
-            [--accept-empty VG/LV]... [--no-inactive-bes]
+            [--accept-empty VG/LV]... [--accept-luks-defaults DEV]...
+            [--no-inactive-bes]
             [--no-nvram] [--removable]
             [--leave-out-disk SRC]...
             [--only-disk DISK]... [--exclude-disk DISK]...
@@ -1048,6 +1049,13 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   (inactive then, and not activated for the dump) comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
   time; a name that isn't such an LV is a problem.
+- `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2
+  container whose header metadata the dump couldn't read (`json_error` in
+  its content) is made with cryptsetup's defaults rather than being a
+  problem (`luks_unread`); `plan` says what isn't kept.  DEV is its name in
+  the layout (`sda3`), or `VG/LV`; one each time, and a name that isn't
+  such a container is a problem.  A kept header is written back without
+  it.  Each stage needs the same.
 - `--leave-out-disk SRC`: a backup that is the system's own tree only:
   SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
   load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core.

@@ -584,6 +584,25 @@ pub(crate) fn luks2_persistent_options(c: &Value) -> Result<Vec<String>, String>
     Ok(opts)
 }
 
+/// What a dump that couldn't read a LUKS2 header's metadata doesn't know of
+/// the container (`luks_unread`'s and `luks_defaults`' words).  Its UUID,
+/// label and subsystem are in the binary header, which was read.
+const LUKS2_UNREAD_LOST: &str = "cipher, key size, sector size, data offset, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards)";
+
+/// Why the dump couldn't read the metadata of the LUKS2 content C
+/// (probe/luks.rs's `json_error`); None when it did.
+fn luks2_unread(c: &Value) -> Option<String> {
+    c.get("json_error")
+        .filter(|e| !e.is_null())
+        .map(|e| e.as_str().map_or_else(|| e.compact(), str::to_string))
+}
+
+/// Whether cryptsetup makes a LUKS2 header of H bytes
+/// (`--luks2-metadata-size`): 16 KiB to 4 MiB, a power of two.
+fn luks2_header_size_ok(h: u64) -> bool {
+    (16 << 10..=4 << 20).contains(&h) && h.is_power_of_two()
+}
+
 /// The file name of a container's temporary key under `RUN_DIR/keys`, the
 /// same in the format and the boot stage; None for a name that can't be one.
 pub(crate) fn temp_key_name(open_as: &str) -> Option<String> {
@@ -984,6 +1003,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         key_asks: vec![],
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
+        luks_unread: Vec::new(),
         unmade: BTreeSet::new(),
         own_first: None,
         unlisted_btrfs_ways: vec![],
@@ -1063,6 +1083,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.other_disk_problems();
     let partition = b.partition();
     let assemble = b.assemble();
+    b.luks_defaults_unknown();
     b.unrecognised_problems();
     let mut format = b.format();
     // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
@@ -1151,6 +1172,10 @@ pub(crate) struct Builder<'a> {
     /// --accept-empty's LVs (`VG/LV`) whose content the dump didn't read
     /// (load/rawvol.rs), and its devices with nothing recognised on them.
     pub(crate) accepted: BTreeSet<String>,
+    /// The LUKS2 containers assemble makes anew whose header metadata the
+    /// dump couldn't read (`luks_unread`): what messages call each, and its
+    /// source name.
+    pub(crate) luks_unread: Vec<(String, String)>,
     /// Those devices (source names), which nothing mounts
     /// (load/unrecognised.rs).
     pub(crate) unmade: BTreeSet<String>,
@@ -4214,6 +4239,65 @@ impl Builder<'_> {
         self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
     }
 
+    /// The LUKS2 container on UNDER (DEV here; content C) load makes anew,
+    /// whose header metadata the dump couldn't read (ERR, `luks2_unread`):
+    /// a problem (the user's decision, 2026-12-22), or with
+    /// --accept-luks-defaults a note of what isn't kept.
+    fn luks_defaults(&mut self, under: &str, dev: &str, c: &Value, err: &str) {
+        let n = self
+            .layout
+            .arr(&["storage", "dm_devices"])
+            .iter()
+            .find(|d| s(d, "name").as_deref() == Some(under))
+            .map_or_else(
+                || under.to_string(),
+                |d| super::unrecognised::called(d, under),
+            );
+        self.luks_unread.push((n.clone(), under.to_string()));
+        let given = &self.opts.accept_luks_defaults;
+        if given.contains(&n) || given.iter().any(|g| g == under) {
+            let size = num(c, "header_size")
+                .filter(|&h| !luks2_header_size_ok(h))
+                .map(|h| format!(", nor its header's size (recorded as {h}, which cryptsetup makes none of)"))
+                .unwrap_or_default();
+            self.coded_note(
+                Note::new(
+                    NoteCode::LuksDefaults,
+                    format!("--accept-luks-defaults: {n} ({dev}): the dump couldn't read its LUKS2 header's metadata ({err}), so it is made with cryptsetup's defaults: the source's {LUKS2_UNREAD_LOST} aren't kept{size}"),
+                )
+                .with("dev", n.as_str()),
+            );
+            return;
+        }
+        self.coded(
+            Problem::new(
+                ProblemCode::LuksUnread,
+                format!("{n}: the dump couldn't read its LUKS2 header's metadata ({err}), so what it was made with isn't known: its {LUKS2_UNREAD_LOST}; load would make it anew on {dev} with cryptsetup's defaults instead (its UUID, label and subsystem are known, and kept); check that header on the source (cryptsetup luksDump), then dump and back up again, or give --accept-luks-defaults {n} to restore with cryptsetup's defaults"),
+            )
+            .with("dev", n.as_str())
+            .with("json_error", err),
+        );
+    }
+
+    /// A problem for each --accept-luks-defaults that answers nothing: no
+    /// container of `luks_unread`, by either name.
+    fn luks_defaults_unknown(&mut self) {
+        for g in &self.opts.accept_luks_defaults {
+            if self.luks_unread.iter().any(|(n, u)| n == g || u == g) {
+                continue;
+            }
+            let names: Vec<&str> = self.luks_unread.iter().map(|(n, _)| n.as_str()).collect();
+            let those = if names.is_empty() {
+                "this layout has none".to_string()
+            } else {
+                format!("those are {}", names.join(", "))
+            };
+            self.problems.push(format!(
+                "--accept-luks-defaults {g}: not a LUKS2 container load makes anew whose header metadata the dump couldn't read; {those}"
+            ));
+        }
+    }
+
     fn luks(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
         let name = s(v, "name").unwrap_or_default();
         let Some(under) = self.layout.slaves(&name).first().cloned() else {
@@ -4240,6 +4324,16 @@ impl Builder<'_> {
             return;
         }
         let version = s(&c, "version").unwrap_or("2".into());
+        // The dump couldn't read what the container was made with: refused,
+        // or made with cryptsetup's defaults (--accept-luks-defaults).
+        let unread = if version == "1" {
+            None
+        } else {
+            luks2_unread(&c)
+        };
+        if let Some(e) = &unread {
+            self.luks_defaults(&under, &dev, &c, e);
+        }
         // LUKS2's persistent flags (the header's config.flags: Anaconda's
         // allow-discards), written once by `open --persistent` below, as
         // the installer's `refresh/open --persistent` did (alma1: one more
@@ -4356,7 +4450,11 @@ impl Builder<'_> {
                 a.push(format!("--offset={}", o / 512));
             }
             a.extend(luks2_keyslot_cost(&c, &ks));
-            if let Some(h) = num(&c, "header_size") {
+            // (With no metadata read, a size cryptsetup makes no header of
+            // would only fail luksFormat, after the wipe.)
+            if let Some(h) =
+                num(&c, "header_size").filter(|&h| unread.is_none() || luks2_header_size_ok(h))
+            {
                 a.push(format!("--luks2-metadata-size={h}"));
             }
             if let Some(k) = num(&c, "keyslots_size") {

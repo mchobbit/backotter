@@ -606,8 +606,11 @@ impl Parser<'_> {
             .s
             .get(self.i..self.i + 4)
             .ok_or_else(|| self.err("short \\u escape"))?;
-        let h = std::str::from_utf8(h).map_err(|_| self.err("bad \\u escape"))?;
-        let n = u32::from_str_radix(h, 16).map_err(|_| self.err("bad \\u escape"))?;
+        // Digits only: from_str_radix would take "+12f".
+        let n = h
+            .iter()
+            .try_fold(0, |n, &c| Some(n << 4 | char::from(c).to_digit(16)?))
+            .ok_or_else(|| self.err("bad \\u escape"))?;
         self.i += 4;
         Ok(n)
     }
@@ -969,6 +972,22 @@ mod tests {
         assert!(parse(r#""\ud83d\u0041""#).is_err());
         assert!(parse(r#""\u12""#).is_err());
         assert!(parse(r#""\uzzzz""#).is_err());
+    }
+
+    #[test]
+    fn parse_wants_four_hex_digits_after_u() {
+        // from_str_radix takes a '+': "\\u+12f" was read as U+012F.
+        for bad in [
+            r#""\u+12f""#,
+            r#""\u-12f""#,
+            r#""\u 12f""#,
+            r#""\u12g0""#,
+            r#""\ud83d\u+c00""#,
+            "\"\\u12é\"",
+        ] {
+            assert_eq!(parse(bad).unwrap_err().message, "bad \\u escape", "{bad}");
+        }
+        assert_eq!(parse(r#""\u012f\u012F""#).unwrap(), Value::from("įį"));
     }
 
     #[test]

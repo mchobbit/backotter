@@ -2925,6 +2925,11 @@ fn a_missing_device_is_laid_to_a_passed_over_volume_group_only_where_it_may_be_i
         "/dev/data2/a /srv/m ext4 defaults 0 2\n",
         "/dev/mapper/data--2-a /srv/m ext4 defaults 0 2\n",
         "/dev/vdz1 /srv/m ext4 defaults 0 2\n",
+        "PARTUUID=1111-2222 /srv/m ext4 defaults 0 2\n",
+        "PARTLABEL=data /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-partuuid/1111-2222 /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/ata-DISK_S1-part1 /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/dm-name-data2-a /srv/m ext4 defaults 0 2\n",
     ] {
         let (code, text) = of(fstab);
         assert_eq!(code, "fstab_device_missing", "{fstab}: {text}");
@@ -2932,6 +2937,8 @@ fn a_missing_device_is_laid_to_a_passed_over_volume_group_only_where_it_may_be_i
     for fstab in [
         "UUID=1111-2222 /srv/m ext4 defaults 0 2\n",
         "/dev/mapper/data-a /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/dm-name-data-a /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-label/x /srv/m ext4 defaults 0 2\n",
         "/dev/data/a /srv/m ext4 defaults 0 2\n",
     ] {
         let (code, text) = of(fstab);
@@ -3202,6 +3209,12 @@ fn a_pv_on_the_roots_disk_isnt_to_be_disconnected() {
         uncovered(&f("/dev/vdb"), &["disconnect that disk"]);
         let near = uncovered(&f("/dev/vda"), &["installed system"]);
         assert!(!near.contains("disconnect"), "{near}");
+        // The running system can't open another host's either.
+        assert_eq!(
+            near.contains("noauto line"),
+            row.0 == "vg_systemid",
+            "{near}"
+        );
     }
 }
 

@@ -1726,12 +1726,31 @@ impl<'a> Opener<'a> {
     /// Whether the missing device SPEC, of an fstab line, may be an LV of P:
     /// by its VG's name where it gives one.
     fn may_hold(&self, p: &Passed, spec: &str) -> bool {
-        let Some(name) = spec
-            .strip_prefix("/dev/")
-            .filter(|n| !n.starts_with("disk/"))
-        else {
-            // A UUID or a label.
-            return true;
+        // A partition, by its own name or by its place.
+        if ["PARTUUID=", "PARTLABEL="]
+            .iter()
+            .any(|k| spec.starts_with(k))
+        {
+            return false;
+        }
+        let name = match spec.strip_prefix("/dev/") {
+            // Device-mapper's are the only links by-id has to an LV.
+            Some(n) => match n.strip_prefix("disk/by-id/") {
+                Some(id) => match id.strip_prefix("dm-name-") {
+                    Some(dm) => format!("mapper/{dm}"),
+                    None => return id.starts_with("dm-uuid-LVM-"),
+                },
+                None if ["by-partuuid/", "by-partlabel/", "by-path/"]
+                    .iter()
+                    .any(|d| n.strip_prefix("disk/").is_some_and(|n| n.starts_with(d))) =>
+                {
+                    return false;
+                }
+                None if n.starts_with("disk/") => return true,
+                None => n.to_string(),
+            },
+            // A filesystem's UUID or label.
+            None => return true,
         };
         let of = |vg: &str| {
             let dm = format!("mapper/{}", parse::dm_name(vg, ""));
@@ -1771,7 +1790,11 @@ impl<'a> Opener<'a> {
                     (Next::Exported, false) => {
                         "import it on the installed system (vgimport), or disconnect that disk, and try again".into()
                     }
-                    (_, true) => "back up from the running installed system".into(),
+                    (Next::Disconnect, true) => "back up from the running installed system".into(),
+                    (Next::Foreign, true) => format!(
+                        "if `lvm systemid` on the installed system says {:?}, it is this machine's own: back up from the running system instead; if not, the installed system doesn't open it either: to leave it out, give each of its LVs a noauto line in the installed system's /etc/fstab, and try again",
+                        p.sysid
+                    ),
                     (Next::Disconnect, false) => {
                         "disconnect that disk and try again, or back up from the running installed system".into()
                     }

@@ -1759,17 +1759,22 @@ is closed.  A closed container is opened by a copy of its header:
 1. Copy the header area, the first 16 MiB unless the container was made with
    other header sizes (more does no harm), to a file on another disk, with
    zeros for what can't be read: `ddrescue -d -b 4096 -s 16777216 DEV FILE
-   MAP` (not among what was tried), then `truncate -s 16777216 FILE`.  Not
+   MAP`, then `truncate -s 16777216 FILE`.  Not
    with `dd conv=noerror,sync`: Ubuntu 26.04's (uutils) stops at the bad
    block, exits 0 and leaves a short file.  With any tool, check the file's
    size (`stat -c %s FILE`).  FILE has the keyslots in it: only root may read
    it, and it goes when it is no longer needed.
 2. `cryptsetup open --header FILE DEV NAME`: cryptsetup repairs FILE, and
    writes nothing to DEV.  Mount it read-only and copy the data to another
-   disk.
+   disk.  Close it with `cryptsetup close --header FILE NAME`, and don't run
+   `cryptsetup status NAME` before the data is copied: a plain `close` or
+   `status` reads DEV's own header and may write to it.  "No key available"
+   here can mean that the bad block is in that passphrase's keyslot; another
+   keyslot's passphrase may still open it.
 3. Replace the disk.  Only if it must go on for now, and still takes writes:
    `cryptsetup luksDump FILE` (which repairs FILE), then `cryptsetup
-   luksHeaderRestore DEV --header-backup-file FILE`.
+   luksHeaderRestore DEV --header-backup-file FILE`.  Its exit 0 is no
+   proof: check with `cryptsetup open --test-passphrase DEV`.
 
 ### Keys follow the original system
 

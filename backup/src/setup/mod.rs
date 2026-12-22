@@ -1235,7 +1235,19 @@ fn steps(
                 rp.again(),
             )?;
             repo = Some(rp);
-            let c = r.init().map_err(|e| failed("init_failed", e))?;
+            let c = r.init().map_err(|e| {
+                // rustic-bko's own words name no login (see the probe above).
+                failed(
+                    "init_failed",
+                    if login.is_some() {
+                        format!(
+                            "no repository could be made at {shown}: the server may have refused the login; check the user's name and its password, then run setup again ({e})"
+                        )
+                    } else {
+                        e.to_string()
+                    },
+                )
+            })?;
             // Setup again takes it, should anything below stop this one.
             let mark = Made {
                 install_id: install_id.clone(),

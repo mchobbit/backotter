@@ -1062,7 +1062,11 @@ fn whole_setup_with_a_rest_login() {
     // The wrong password: said that it may be the login, nothing kept.
     let (d, rep) = set_up(&mut t, &answers("wrong", &url, "wrong!"), false);
     let e = d.unwrap_err();
-    assert_eq!(e.exit, Exit::Failed, "{e:?}");
+    assert_eq!((e.exit, e.code), (Exit::Failed, "init_failed"), "{e:?}");
+    assert!(
+        e.text.contains("may have refused the login; check"),
+        "{e:?}"
+    );
     assert!(
         rep.said.iter().any(|l| l.contains("refused the login")),
         "{:?}",

@@ -5128,6 +5128,8 @@ mod tests {
             ];
             assert_eq!(said(&files, "sda1: the first copy of its LUKS2 header is gone"), n, "{uuid}");
             assert_eq!(said(&files, "old LUKS2 header copy"), 0, "{uuid}");
+            let lost = "sda1: a LUKS2 mapping (dm-0) is open on it, but this dump doesn't know sda1 for a LUKS container";
+            assert_eq!(said(&files, lost), usize::from(uuid.starts_with("CRYPT-LUKS2-b")), "{uuid}");
         }
     }
 

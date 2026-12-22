@@ -578,7 +578,12 @@ collapsed, at most 300 bytes. PATH: every digit run `N`. A frame is
 `FILE::FN`, FILE from the repo root (`holt/src/...`; a crate-relative
 `src/...` gets its crate's dir, so S1's and S5's runs of one panic agree),
 FN the function's last name (no generics, hash or closure); with no stack,
-the panic's file (`FILE::?`). One definition: og2lib/sig.py computes every
+the panic's file (`FILE::?`). A frame is ours when its function names our
+crate or, since a nightly fuzz build's names have none (`read_gpt`,
+`{closure#0}`; seen 2026-12-22, when every fuzz SIG was `FILE::?`), when
+its FILE is in holt/src or rescue/src. fuzz.py names ASan a symbolizer
+(`ASAN_SYMBOLIZER_PATH`: the hosts have only `llvm-symbolizer-22`), or
+all stack overflows would be one SIG. One definition: og2lib/sig.py computes every
 kind, og2-targets' sig.rs the crash and oracle kinds it parses from fuzz
 logs; `testvm/og2/sig-golden.tsv`'s vectors (normalizing, frames, logs,
 SIGs) are checked by both sides' tests, and a SIG og2-replay prints must

@@ -1563,6 +1563,36 @@ both), `freebsd15-geli`, `openbsd8-crypt` (softraid CRYPTO), `omnios58`
 (ZFS) and `haiku6`, reserved 9, 6, 8, 7 and 7 GiB of RAM disk (peaks 5.6,
 1.6, 5.6, 3.9 and 5.8) and 4-5 GiB of memory (peaks 2.5-3.1 anon).
 
+## A LUKS2 header the dump can't read
+
+Two plain runs of a guest with one LUKS2 container (`ubuntu26-luks`), for
+load's `luks_unread` and `--accept-luks-defaults` (docs/design/layload.md).
+`HT_SOURCE_PREP` damages the header's metadata on the running source, reads
+the damage back from the disk and never reboots; two settings do the rest.
+HoltTest1's only: their lines in ht1.sh and judge.py are `# t2-only:
+luksunread` blocks, which key no Test2 cell, and such a run writes no ledger
+row (`testvm/test2/tests/test_ht1_luksunread.py` tests them).
+
+- **A**, `prep/luks-damage-first.sh` with `HT_KEEP_LUKS=1`: the first copy.
+  The dump runs with `--keep-luks-header all` and the header is written back,
+  without a flag; judge.py allows nothing.
+- **B**, `prep/luks-damage-both.sh` with
+  `HT_LOAD_ARGS="--accept-luks-defaults vda3"`: both copies.  cryptsetup's
+  luksHeaderBackup refuses such a header, so none is kept.  Before anything
+  is written, load without the flag must exit 4 with `luks_unread` and no
+  other problem (logs/rebuild-luks-unread.json); then every load call from
+  the dry run on has it, and judge.py's `--luks-defaults vda3` lets that
+  container's cipher and key size, KDF and tokens differ, by name.
+
+The dump must have `json_error` for the damaged container, else the run is
+HARNESS: any cryptsetup command that opens the device for writing repairs a
+damaged first copy from the second, so the damage may be gone before the dump
+reads it.  After the dump the header is put back as it was, since the backup
+opens the container offline, and the source is dumped again:
+dumps/src-read.json is what judge.py holds the restored system to, the data
+offset, sector size, UUID and label included.  B's new container gets the
+guest's old passphrase, so it doesn't show that the old one is lost.
+
 ## An ESP made by format: HT_VARIANT=espfmt
 
 `HT_VARIANT=espfmt` (ht1-bsd.sh only; H7-09b's end-to-end proof, built

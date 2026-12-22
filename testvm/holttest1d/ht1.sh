@@ -314,6 +314,34 @@ for f in ${HT_REFORMAT:-}; do
     [[ $f == /*=* ]] || { echo "HT_REFORMAT: MOUNT=TYPE ..., not $f" >&2; exit 2; }
     REFORMAT+=(--reformat "$f")
 done
+# t2-only: luksunread
+# A LUKS2 header the dump can't read (README's section of that name), with
+# HT_SOURCE_PREP=prep/luks-damage-first.sh or prep/luks-damage-both.sh, whose
+# last line names the damaged device (LUKS-UNREAD DEV):
+# HT_KEEP_LUKS=1 dumps the source with --keep-luks-header all, and puts the
+# headers beside the layout for load.  HT_LOAD_ARGS="ARG ..." gives every load
+# call from the dry run on those arguments (words of plain characters).  With
+# --accept-luks-defaults DEV among them, load without them must first exit 4
+# with luks_unread and no other problem, and judge.py lets DEV's cipher, KDF
+# and tokens differ.  The dump must have json_error for each device the prep
+# names, else the run is HARNESS.  Its header is then put back (the backup
+# opens the container offline) and the source dumped again for judge.py
+# (dumps/src-read.json), which so holds the restored header to a read one.
+# (No Test2 cell sets these: the blocks key no cell and do nothing in another
+# run, and such a run writes no ledger row.)
+LUNREAD="" LOAD_ARGS=()
+if [[ -n ${HT_KEEP_LUKS:-}${HT_LOAD_ARGS:-} ]]; then
+    [[ -z ${HT_KEEP_LUKS:-} || $HT_KEEP_LUKS == 1 ]] || { echo "HT_KEEP_LUKS: 1 or unset, not $HT_KEEP_LUKS" >&2; exit 2; }
+    [[ -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z ${HT_REFORMAT:-} ]] ||
+        { echo "HT_KEEP_LUKS and HT_LOAD_ARGS go with a plain run" >&2; exit 2; }
+    read -ra LOAD_ARGS <<<"${HT_LOAD_ARGS:-}"
+    for f in "${LOAD_ARGS[@]}"; do
+        [[ $f =~ ^[A-Za-z0-9@%+=:,./_-]+$ ]] || { echo "HT_LOAD_ARGS: $f has a character a shell would take" >&2; exit 2; }
+    done
+    LUNREAD=1
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_KEEP_LUKS and HT_LOAD_ARGS are not the plain cell's run)" >&2; }
+fi
+# t2-only-end
 # DELTA: how far the targets are from the source's disks.  FIT: load is given
 # --fit-largest FIT_PCT, so it fits the layout to them.  FITONLY: the run is a
 # refusal, and stops after plan.
@@ -653,6 +681,9 @@ HT_ZIP=(src-meta.json dst-meta.json)
 # Settings that change what a run checks, or its rescuer: its report names them.
 dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
+# t2-only: luksunread
+[[ -z $LUNREAD ]] || ht_note "set for a test:${HT_KEEP_LUKS:+ HT_KEEP_LUKS=1}${HT_LOAD_ARGS:+ HT_LOAD_ARGS=$HT_LOAD_ARGS}"
+# t2-only-end
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
 # openSUSE Leap 16: snapper's chain, the old root and a rolled-back default
@@ -3317,6 +3348,107 @@ d=\$(mktemp -d /run/rolog.XXXXXX) && mount -o ro \"\$(blkid -L vos-init)\" \$d &
     fi
 }
 # t2-only-end
+# t2-only: luksunread
+# HT_KEEP_LUKS's and HT_LOAD_ARGS's checks (above).  The devices the source's
+# prep damaged the header of, and those --accept-luks-defaults names.
+lunread_devs() { sed -n 's/^LUKS-UNREAD \([A-Za-z0-9]*\)$/\1/p' "$R/logs/source-prep.txt" 2>/dev/null; }
+lunread_accepted() {
+    local i
+    for ((i = 1; i < ${#LOAD_ARGS[@]}; i++)); do
+        [[ ${LOAD_ARGS[i-1]} != --accept-luks-defaults ]] || echo "${LOAD_ARGS[i]}"
+    done
+}
+# DUMP DEV...: exit 0 when each DEV's LUKS2 content in DUMP has json_error,
+# 3 when none has, else 1; a line for each.
+lunread_errors() {
+    python3 -I - "$@" <<'PY'
+import json, sys
+def walk(v, out):
+    if isinstance(v, dict):
+        c = v.get("content")
+        if isinstance(c, dict) and c.get("type") == "crypto_LUKS":
+            out[v.get("name")] = c.get("json_error")
+        for x in v.values():
+            walk(x, out)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x, out)
+try:
+    found = {}
+    walk(json.load(open(sys.argv[1]))["storage"], found)
+except (OSError, ValueError, KeyError, TypeError) as e:
+    sys.exit("%s can't be read: %s" % (sys.argv[1], e))
+errs = [found.get(d) if d in found else "" for d in sys.argv[2:]]
+for d, e in zip(sys.argv[2:], errs):
+    print("%s: %s" % (d, e or ("json_error absent" if d in found else "no LUKS container of that name")))
+if any(d not in found for d in sys.argv[2:]):
+    sys.exit(1)
+sys.exit(0 if all(errs) else 3 if not any(errs) else 1)
+PY
+}
+# After the source's dump: the damage must have been in it, or the run tests
+# nothing.  Then the header goes back, and dumps/src-read.json is the source's
+# dump with it read.  Exit 1: the run ends here.
+lunread_source() {
+    local devs said log=$R/logs/source-luks-unread.txt
+    rm -f "$R/dumps/src-read.json" "$log"
+    [[ -n ${HT_SOURCE_PREP:-} ]] || rm -f "$R/logs/source-prep.txt"
+    read -ra devs <<<"$(lunread_devs | tr '\n' ' ')"
+    ((${#devs[@]})) || return 0
+    if ! said=$(lunread_errors "$R/dumps/src.json" "${devs[@]}" 2>&1); then
+        harness "the source's dump has no json_error for the header ${HT_SOURCE_PREP##*/} damaged: ${said//$'\n'/; }"; return 1
+    fi
+    ok "the source's dump couldn't read the damaged LUKS2 header (${said//$'\n'/; })"
+    if ! sshk "$gkey" 'sh /run/ht-luks-undo' > "$log" 2>&1; then
+        harness "the source's LUKS2 header couldn't be put back after the dump (logs/source-luks-unread.txt: $(tail -n 1 "$log"))"; return 1
+    fi
+    if ! sshk "$gkey" /root/bko-holt dump > "$R/dumps/src-read.json" 2> "$R/logs/source-dump-read.err"; then
+        bad "dump of the source with its LUKS2 header back: $(tail -n 1 "$R/logs/source-dump-read.err")"; return 1
+    fi
+    said=$(lunread_errors "$R/dumps/src-read.json" "${devs[@]}" 2>&1)
+    if [[ $? != 3 ]]; then
+        harness "the source's second dump, its LUKS2 header back, still can't read it: ${said//$'\n'/; }"; return 1
+    fi
+    say "note: the source's LUKS2 header put back after its dump, and dumped again (dumps/src-read.json), which judge.py compares"
+}
+# load's ARGS (no --accept-luks-defaults yet), before anything is written: a
+# plan with --json must exit 4, its only problems luks_unread, one for each
+# container HT_LOAD_ARGS accepts, each saying the flag can make it.  (--json
+# wants a key file nobody else can read: a copy.)
+lunread_refusal() {
+    local devs args=("$@") f=$R/logs/rebuild-luks-unread.json keys=/run/ht1-luksunread rc why
+    read -ra devs <<<"$(lunread_accepted | tr '\n' ' ')"
+    ((${#devs[@]})) || return 0
+    args=("${args[@]//=\/mnt\/share\/passphrase/=$keys/passphrase}")
+    TMO=600 sshk "$rkey" "echo started >&2; { [ ! -f /mnt/share/passphrase ] || { install -d -m 700 $keys && install -m 600 /mnt/share/passphrase $keys/passphrase; }; } && $RHOLT load /mnt/share/layout.json ${args[*]} --json; r=\$?; rm -rf $keys; exit \$r" > "$f" 2> "${f%.json}.err"
+    rc=$?
+    if ! grep -qx started "${f%.json}.err" || [[ $rc == 255 || $rc == 124 ]]; then
+        harness "load without --accept-luks-defaults: ssh got no answer (exit $rc; logs/rebuild-luks-unread.err)"; return 1
+    fi
+    if why=$(python3 -I - "$f" "$rc" "${devs[@]}" 2>&1 <<'PY'
+import json, sys
+f, rc, want = sys.argv[1], sys.argv[2], sorted(sys.argv[3:])
+if rc != "4":
+    sys.exit("exit %s, want 4" % rc)
+p = json.load(open(f)).get("problems") or []
+got = sorted(str(x.get("dev")) for x in p if x.get("code") == "luks_unread" and x.get("accept") is True)
+if got != want or len(p) != len(want):
+    sys.exit("want luks_unread for %s alone, accept true: %s" % (", ".join(want), json.dumps(p)[:600]))
+PY
+    ); then
+        ok "load without --accept-luks-defaults refuses (exit 4): luks_unread for ${devs[*]}, and no other problem"
+    else
+        bad "load without --accept-luks-defaults: $(tail -n 1 <<<"$why") (logs/rebuild-luks-unread.json)"; return 1
+    fi
+}
+# phase_verify's jsrc and how: the source's dump with its header read, and
+# what a container made with cryptsetup's defaults may differ in.
+lunread_judge() {
+    local d
+    [[ ! -s $R/dumps/src-read.json ]] || jsrc=$R/dumps/src-read.json
+    while read -r d; do how+=(--luks-defaults "$d"); done < <(lunread_accepted)
+}
+# t2-only-end
 # Proxmox (docs/design/proxmox.md): proxmox-boot-tool's ESPs, listed by volume
 # ID in /etc/kernel/proxmox-boot-uuids, are mounted by nothing, so neither the
 # backup nor fsmeta's record of MP holds them.  Each one on the disks vm-mount
@@ -3825,6 +3957,9 @@ phase_source() {
     if [[ -n $GTPM ]] || ((deepin)); then
         read -ra dflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
     fi
+# t2-only: luksunread
+    [[ ${HT_KEEP_LUKS:-} != 1 ]] || dflags=(--keep-luks-header all)
+# t2-only-end
 # t2-only: rolog
     [[ -z $ROLOG ]] || { rolog_nodm_dump && sshk "$gkey" 'echo "bko-rolog: dump" > /dev/kmsg'; } || { vm_down "$gkey"; return; }
 # t2-only-end
@@ -3845,6 +3980,9 @@ phase_source() {
             bad "copy the source's kept LUKS2 headers (/run/bko-holt/luks-headers) to the share"
         fi
     fi
+# t2-only: luksunread
+    [[ -z $LUNREAD ]] || lunread_source || { vm_down "$gkey"; return; }
+# t2-only-end
     sshk "$gkey" 'rm -f /root/bko-holt'
     rawvol_source || { vm_down "$gkey"; return; }
     if zbm_is "$R/dumps/src.json"; then zbm_source || { vm_down "$gkey"; return; }; fi
@@ -4297,6 +4435,12 @@ for ds in ((d["storage"].get("zfs") or {}).get("tools") or {}).get("datasets") o
         print(f"--key-file {ds['name']}=/mnt/share/passphrase")
 PY
 ))
+# t2-only: luksunread
+    if [[ -n $LUNREAD ]]; then
+        lunread_refusal "${map[@]}" "${flags[@]}" || { kept_or_down; return; }
+        flags+=("${LOAD_ARGS[@]}")
+    fi
+# t2-only-end
     # The fitting variants' own checks come before the dry run (and for
     # nearfull and refuse they are as far as the run goes), on load's
     # arguments as they are here, without --fit-largest: one of the checks is
@@ -4737,6 +4881,9 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     [[ $VARIANT != bs2 ]] || { how=("${BS2_JUDGE[@]}"); jsrc=$R/dumps/drifted.json; }
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_judge_src
+# t2-only-end
+# t2-only: luksunread
+    [[ -z $LUNREAD ]] || lunread_judge
 # t2-only-end
     # SteamOS: what the restored /etc overlays' origins named before the first
     # boot, which the restored system may have changed by its dump, and what

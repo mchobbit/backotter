@@ -16,6 +16,7 @@ hosts' probes, the net's state, waiting jobs over a lane that narrowed told to l
 runs/RUN/stop) touches the stop files on every host and waits up to 10 min for the jobs.
 Before each start the wrapper guard (guard.dispatch_refusals, §10): no plant job, no `*.wrap` or
 non-round tool path; og2-host checks the tools' sha256 and the job dir again on the host.
+A start whose ssh times out or drops is never simply re-queued: _landed() asks the host first.
 """
 
 import base64
@@ -26,6 +27,7 @@ import signal
 import time
 
 from . import Og2Error, budgets as B, canonical, guard, jobs, lanes as L, og2_root, read_json, utc_now, write_json
+from . import remote as R
 
 POLL_S = 60
 STOP_WAIT_S = 600
@@ -203,6 +205,7 @@ class Dispatcher:
         self.poll, self.clock, self.sleep, self.say = poll, clock, sleep, say
         self.alive = alive
         self.started = {}          # job id -> job JSON
+        self.unsure = {}           # job id -> job JSON: its start's ssh failed and the host has not said since
         self.refunded = set()
         self.stop_flag = False
         self.state_path = os.path.join(self.root, "runs", run, "dispatch.json")
@@ -236,6 +239,24 @@ class Dispatcher:
                 if pj["status"] == "left" and j and pj["job"] not in self.refunded:
                     self.p.refund(j)
                     self.refunded.add(pj["job"])
+
+    def _landed(self, j):
+        """After a start whose ssh timed out or dropped: is J on its host?  True or None (no answer yet: it
+        counts as started, its share stays spent, and the next pass asks again), so that nothing starts it a
+        second time while it runs; False: not there and it will not come (its stop file is), refunded."""
+        keep, _ = start_line(j)
+        got = R.landed(self.remote, j["host"], keep + "/launcher.log", keep + "/stop")
+        if got is None:
+            self.unsure[j["job"]] = j
+        else:
+            self.unsure.pop(j["job"], None)
+        if got is False:
+            self.started.pop(j["job"], None)
+            self.p.refund(j)
+        self.say(f"og2: {j['host']}: {j['job']}: the start's ssh failed; " + {
+            True: "the job is there", False: "the job is not there: refunded",
+            None: "no answer from the host: taken as started, asked again"}[got])
+        return got
 
     def _narrowed(self, net, live_by_host):
         """Waiting jobs over a lane that narrowed: told to leave (their KEEP/stop)."""
@@ -284,6 +305,8 @@ class Dispatcher:
                 for h, pr in probes.items():
                     if pr.get("error"):
                         self.say(f"og2: {h}: probe: {pr['error']}")
+                for j in list(self.unsure.values()):
+                    self._landed(j)
                 kw = {"alive": self.alive} if self.alive else {}
                 net = L.net_state(self.hosts, self.mac_root, probes, **kw)
                 live = self._live_by_host(probes)
@@ -300,7 +323,10 @@ class Dispatcher:
                             self.before_start(j)
                         keep, line = start_line(j)
                         rc, _, err = self.remote.start(j["host"], line, keep + "/launcher.log")
-                        if rc:
+                        if R.unsure(rc):
+                            if self._landed(j) is False:
+                                continue
+                        elif rc:
                             self.say(f"og2: {j['host']}: {j['job']} not started: {err.strip()[-200:]}")
                             self.p.refund(j)
                             continue

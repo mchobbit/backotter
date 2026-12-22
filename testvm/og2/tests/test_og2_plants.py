@@ -593,6 +593,25 @@ class Prove(PlantCase):
         self.assertEqual((proof["host"], proof["found"]), ("chopin", True))
 
 
+    def test_remote_prove_when_the_starts_ssh_drops(self):
+        """The host is asked before "not started" is said: there, the job is waited for."""
+        cli = og2test.load_cli()
+        for answer, want in (("og2-landed\n", None), ("og2-not-landed\n", "not started"), ("", "may run there all the same")):
+            rem = og2test.FakeRemote(start_rc=124)
+
+            def run(host, cmd, input=None):
+                if "og2-landed" in cmd:
+                    self.assertIn("prove-s1-secrets/stop", cmd)
+                    return (0 if answer else 255), answer, ""
+                return 0, '{"plant": "s1-secrets", "found": true}', ""
+            rem.run = run
+            if want is None:
+                self.assertTrue(cli.prove_remote(rem, "chopin", "s1-secrets", "prove-x", {}, None, 60)["found"])
+            else:
+                with self.assertRaisesRegex(Og2Error, want):
+                    cli.prove_remote(rem, "chopin", "s1-secrets", "prove-x", {}, None, 60)
+
+
 class OutOfTheBooks(PlantCase):
     """§10: a plant job's SIG never reaches findings.jsonl, known.tsv, a fork item or a ledger row."""
 

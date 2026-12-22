@@ -3,11 +3,13 @@
 
 import json
 import os
+import time
 import unittest
 from unittest import mock
 
 import og2test
 from og2lib import Og2Error, budgets as B, dispatch as DP, jobs as J, lanes as L, parse_utc, read_json
+from og2lib import remote as R
 
 START = parse_utc("2026-12-15T14:00:00Z")
 
@@ -237,6 +239,53 @@ class Live(og2test.Og2Case):
         self.assertEqual(d.started, {})
         self.assertAlmostEqual(d.p.left["S1"], 1.0, places=3)
 
+    def test_a_dropped_ssh_never_starts_a_job_twice(self):
+        """A start that ends 124 or 255: the host is asked for the job's log.  There: started.  No answer:
+        taken as started and asked again.  Not there: its stop file put down first, its share back."""
+        for rc in (124, 255):
+            d = self.make({"S1": 1.0}, hosts=("copland",), start_rc=rc)
+            answers = [(255, "", "down"), (124, "", ""), (0, "og2-landed\n", "")]
+            asked = []
+
+            def run(host, cmd, input=None):
+                if "og2-landed" not in cmd:
+                    return 0, "", ""
+                asked.append(cmd)
+                return answers[min(len(asked), len(answers)) - 1]
+            self.rem.run = run
+            self.rem.probes["copland"] = lambda _r: {"error": "down"}
+            n = {"i": 0}
+
+            def sleep(s):
+                n["i"] += 1
+                self.assertEqual(len(d.started), 1)
+                self.assertEqual(d.p.left["S1"], 0.0)              # spent: nothing else starts for it
+                self.assertEqual(len(d.unsure), 1 if n["i"] < 3 else 0)
+                d.stop_flag = n["i"] >= 4
+            d.sleep = lambda s: sleep(s) if not d.stop_flag else self.clock.sleep(s)
+            d.run_loop()
+            self.assertEqual(len(asked), 3)
+            self.assertEqual(len([c for c in self.rem.calls if c[0] == "start"]), 1, rc)
+
+    def test_a_dropped_ssh_start_that_never_landed_is_refunded(self):
+        d = self.make({"S1": 1.0}, hosts=("copland",), start_rc=255)
+        asked = []
+
+        def run(host, cmd, input=None):
+            if "og2-landed" in cmd:
+                asked.append(cmd)
+                return 0, "og2-not-landed\n", ""
+            return 0, "", ""
+        self.rem.run = run
+
+        def sleep(s):
+            d.stop_flag = True
+            self.assertEqual((d.started, d.unsure), ({}, {}))
+            self.assertAlmostEqual(d.p.left["S1"], 1.0, places=3)
+        d.sleep = lambda s: sleep(s) if not d.stop_flag else self.clock.sleep(s)
+        d.run_loop()
+        self.assertRegex(asked[0], r"else mkdir -p \S+ && : >/bkoscratch/og2/runs/og2-t-c1/\S+/stop && echo")
+
     def test_vm_jobs_go_through_pick_host(self):
         d = self.make({"RMvm": 2.0})
         d.p.prefer = lambda ok, u: [h for h in reversed(ok)]
@@ -244,6 +293,62 @@ class Live(og2test.Og2Case):
         self.assertEqual(placed[0]["host"], "cage")
         d.p.prefer = lambda ok, u: []
         self.assertEqual(d.p.fill(START, {"copland": False, "cage": False}, {}), [])
+
+
+class LocalRemote(R.Remote):
+    """Remote with ssh's place taken by a local shell: its stdout and stderr are pipes, as ssh's are."""
+
+    def _argv(self, host, cmd):
+        return ["timeout", str(self.timeout + 10), "bash", "-c", cmd]
+
+
+class DetachedStart(og2test.Og2Case):
+    def test_start_returns_at_once_and_the_job_runs_on(self):
+        d = os.path.join(self.tmp, "keep dir")
+        log = os.path.join(d, "launcher.log")
+        go, done = os.path.join(self.tmp, "go"), os.path.join(self.tmp, "done")
+        cmd = (f"echo $$ >'{d}/pid'; echo out; echo err >&2; i=0; while [ ! -e '{go}' ] && [ $i -lt 300 ]; do sleep 0.1; "
+               f"i=$((i+1)); done; echo end; : >'{done}'")
+        t = time.time()
+        rc, out, err = LocalRemote(timeout=20).start("x", cmd, log)       # communicate(): until both pipes close
+        self.assertLess(time.time() - t, 10)
+        self.assertEqual((rc, out.strip(), err), (0, "started", ""))
+        self.assertFalse(os.path.exists(done))
+        for _ in range(100):
+            with open(log) as f:
+                if "err" in f.read():
+                    break
+            time.sleep(0.05)
+        with open(os.path.join(d, "pid")) as f:
+            pid = int(f.read())
+        os.kill(pid, 0)                                                   # still running
+        self.assertEqual(os.getsid(pid), pid)                             # in a session of its own
+        self.assertIs(R.landed(LocalRemote(timeout=20), "x", log), True)
+        open(go, "w").close()
+        for _ in range(100):
+            if os.path.exists(done):
+                break
+            time.sleep(0.05)
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ["out", "err", "end"])
+
+    def test_a_log_that_cannot_be_made_is_a_failed_start(self):
+        f = self.write("file", "x")
+        ran = os.path.join(self.tmp, "ran")
+        rem = LocalRemote(timeout=20)
+        for log in (os.path.join(f, "d", "launcher.log"), self.tmp):      # no dir; not a file
+            rc, out, _ = rem.start("x", f": >'{ran}'", log)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(R.unsure(rc))
+            self.assertNotIn("started", out)
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(ran))
+
+    def test_landed_puts_the_stop_file_before_it_says_no(self):
+        d = os.path.join(self.tmp, "k")
+        self.assertIs(R.landed(LocalRemote(timeout=20), "x", d + "/launcher.log", d + "/stop"), False)
+        self.assertTrue(os.path.exists(d + "/stop"))
+        self.assertIsNone(R.landed(og2test.FakeRemote(), "x", d + "/launcher.log"))
 
 
 class Lock(og2test.Og2Case):

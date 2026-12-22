@@ -236,7 +236,7 @@ const runCmd = (label, cmd, phase, toMs) => agent(`Run exactly this one shell co
 Return its exit code and its output (the last 20 lines at most).`, { label, phase: phase || 'Guard', model: M_WAIT, effort: E_LIGHT, schema: CMD_SCHEMA })
 // A scripted command that may outlive one Bash call: started detached, its exit code to a file, waited for.
 const longCmd = (label, cmd, tag, maxMin, phase) => agent(`Run one scripted command that may take up to ${maxMin} minutes, and nothing else.
-1. Start it detached, as one foreground Bash call from ${REPO}: mkdir -p ${D}/out && rm -f ${D}/out/${tag}.exit && nohup bash -c ${q(`${cmd}; echo $? > ${D}/out/${tag}.exit`)} > ${D}/out/${tag}.log 2>&1 &
+1. Start it detached, as one foreground Bash call from ${REPO}: mkdir -p ${D}/out && rm -f ${D}/out/${tag}.exit && { nohup bash -c ${q(`${cmd}; echo $? > ${D}/out/${tag}.exit`)} > ${D}/out/${tag}.log 2>&1 & }
 CMD: ${cmd}
 2. Wait for ${D}/out/${tag}.exit with foreground Bash loops (until test -s ${D}/out/${tag}.exit; do sleep 30; done, timeout 540000 ms), repeated, at most ${maxMin} minutes in all. Never signal anything.
 Return exit_code = the number in ${D}/out/${tag}.exit (-1 if it never came) and output = the last 15 lines of ${D}/out/${tag}.log.`, { label, phase: phase || 'Guard', model: M_WAIT, effort: E_LIGHT, schema: CMD_SCHEMA })

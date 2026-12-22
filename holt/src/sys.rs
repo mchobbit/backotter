@@ -75,6 +75,18 @@ pub trait Runner {
     fn time_limit(&self) -> Duration {
         TIME_LIMIT
     }
+
+    /// The program's stop signals held back until what this gives is dropped
+    /// (`HeldSignals`), by the runner of the running system's commands.
+    fn hold_signals(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// The stop signal that came while `HeldSignals` held it back, if one
+    /// did: whoever has something to put back first asks between steps.
+    fn stopped(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// The wait before `Sys::ask` asks a tool again.
@@ -174,6 +186,14 @@ impl Runner for RealRunner {
 
     fn time_limit(&self) -> Duration {
         self.timeout
+    }
+
+    fn hold_signals(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(HeldSignals::hold()))
+    }
+
+    fn stopped(&self) -> Option<i32> {
+        stop_signal()
     }
 }
 
@@ -386,6 +406,8 @@ pub struct FakeRunner {
     pub missing: Vec<String>,
     /// `run_code`'s status for a command with no answer.
     pub exits: HashMap<String, i32>,
+    /// The command a Ctrl-C comes with (`Runner::stopped`).
+    pub stop_at: Option<String>,
 }
 
 impl FakeRunner {
@@ -442,6 +464,11 @@ impl Runner for FakeRunner {
             .collect::<Vec<_>>()
             .join(" ");
         self.exits.contains_key(&key)
+    }
+
+    fn stopped(&self) -> Option<i32> {
+        let at = self.stop_at.as_ref()?;
+        self.calls.borrow().contains(at).then_some(SIGINT)
     }
 }
 
@@ -1160,6 +1187,17 @@ impl Sys {
             && self.ask(prog, args).is_none()
     }
 
+    /// The stop signal held back since `hold_signals`, if one came; see
+    /// `Runner::stopped`.
+    pub fn stopped(&self) -> Option<i32> {
+        self.runner.stopped()
+    }
+
+    /// See `Runner::hold_signals`: None under a --sysroot.
+    pub fn hold_signals(&self) -> Option<Box<dyn std::any::Any>> {
+        self.runner.hold_signals()
+    }
+
     pub fn warn(&self, msg: impl Into<String>) {
         let msg = msg.into();
         let mut w = self.warnings.borrow_mut();
@@ -1747,6 +1785,11 @@ pub fn stop_taken() -> bool {
     STOP_TAKEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The first stop signal taken, if one has been.
+pub fn stop_signal() -> Option<i32> {
+    stop_taken().then(|| STOP_SIGNAL.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// The name of the first stop signal taken (`SIGTERM` when none has been,
 /// or it isn't one of the three).
 pub fn stop_signal_name() -> &'static str {
@@ -1779,6 +1822,83 @@ pub fn sigint_to_default() {
         unsafe {
             signal(sig, 0);
         }
+    }
+}
+
+/// `HeldSignals`' handler: as `on_stop_signal`, but a SIGINT once a stop
+/// signal has been taken ends the process.
+extern "C" fn on_held_signal(sig: std::os::raw::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if sig == SIGINT && STOP_TAKEN.load(SeqCst) {
+        die_of_raw(sig);
+        return;
+    }
+    let _ = STOP_SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst);
+    STOP_TAKEN.store(true, SeqCst);
+    // SAFETY: as in on_stop_signal: illumos's signal(2) resets the handler.
+    unsafe {
+        signal(
+            sig,
+            on_held_signal as extern "C" fn(std::os::raw::c_int) as usize,
+        );
+    }
+}
+
+/// SIGINT, SIGTERM and SIGHUP held back for as long as this lives, while
+/// the program has something it must put back before it ends (the LVs dump
+/// activated: `crate::qubes`): the first is only recorded, for the program
+/// to end by it between two steps (`Runner::stopped`, `end_if_stopped`).  A
+/// second Ctrl-C ends the process at once.  A second SIGTERM or SIGHUP
+/// doesn't: `timeout` sends its signal twice, and a dropped ssh session's
+/// SIGHUP comes from the shell and from the kernel.  A signal that was
+/// ignored stays ignored (`nohup`, a script's background job).  Dropping
+/// this puts back what was.
+#[must_use]
+pub struct HeldSignals([(i32, usize); 3]);
+
+impl HeldSignals {
+    pub fn hold() -> Self {
+        Self(STOP_SIGNALS.map(|sig| {
+            // SAFETY: on_held_signal only uses atomics, signal(2) and
+            // kill(2), all async-signal-safe; it lives for the whole
+            // program.
+            let old = unsafe {
+                signal(
+                    sig,
+                    on_held_signal as extern "C" fn(std::os::raw::c_int) as usize,
+                )
+            };
+            if old == SIG_IGN {
+                // SAFETY: as above; SIG_IGN has no other precondition.
+                unsafe {
+                    signal(sig, SIG_IGN);
+                }
+            }
+            (sig, old)
+        }))
+    }
+}
+
+impl Drop for HeldSignals {
+    fn drop(&mut self) {
+        for (sig, old) in self.0 {
+            if old != usize::MAX {
+                // SAFETY: OLD is the action signal(2) said SIG had.
+                unsafe {
+                    signal(sig, old);
+                }
+            }
+        }
+    }
+}
+
+/// Ends the process by the stop signal `HeldSignals` held back, if one came,
+/// with LINE on standard error first (which a hang-up may have taken away).
+pub fn end_if_stopped(line: &str) {
+    use std::io::Write;
+    if let Some(sig) = stop_signal() {
+        let _ = writeln!(std::io::stderr(), "{line}");
+        die_of(sig);
     }
 }
 
@@ -3020,6 +3140,121 @@ mod tests {
                 "{name}: {:?}: {text}",
                 out.status
             );
+        }
+    }
+
+    /// What `held_signals_child` does in its process.
+    const HELD_CHILD: &str = "BKO_HOLT_TEST_HELD_CHILD";
+
+    /// In a child of its own (`held_signals_in_a_child`'s): with the signals
+    /// held, the first stop signal is only recorded, and so is each SIGTERM
+    /// and SIGHUP after it; then, as `HELD_CHILD` says, a Ctrl-C ends the
+    /// process (`again`), or the actions are put back and a signal does
+    /// (`after`), or the program ends itself by the one recorded (`end`).
+    /// Started with SIGHUP ignored (`ignored`), a SIGHUP is none, before
+    /// and after.
+    #[test]
+    fn held_signals_child() {
+        let Ok(how) = std::env::var(HELD_CHILD) else {
+            return;
+        };
+        // One that ends the process does so within the 5 s it is given.
+        let send = |sig: i32, ms: u64| {
+            assert!(send_signal(std::process::id() as i32, sig));
+            std::thread::sleep(Duration::from_millis(ms));
+        };
+        end_if_stopped("nothing to end by");
+        // (As the dump does, by the running system's runner.)
+        let real = RealRunner {
+            timeout: TIME_LIMIT,
+        };
+        let held = real.hold_signals();
+        assert_eq!(real.stopped(), None);
+        if how == "ignored" {
+            send(SIGHUP, 100);
+            assert_eq!(real.stopped(), None);
+            drop(held);
+            send(SIGHUP, 100);
+            println!("HELD-CHILD-OK");
+            return;
+        }
+        let first = if how == "again" { SIGINT } else { SIGTERM };
+        send(first, 0);
+        let t0 = Instant::now();
+        while real.stopped().is_none() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for sig in [SIGHUP, SIGTERM, SIGHUP, SIGTERM] {
+            assert_eq!(real.stopped(), Some(first));
+            send(sig, 50);
+        }
+        assert_eq!(real.stopped(), Some(first));
+        println!("HELD-CHILD-OK");
+        match how.as_str() {
+            "again" => send(SIGINT, 5000),
+            "after" => {
+                drop(held);
+                send(SIGHUP, 5000);
+            }
+            _ => {
+                drop(held);
+                end_if_stopped("HELD-CHILD-END");
+            }
+        }
+        println!("HELD-CHILD-STILL-HERE");
+    }
+
+    /// `held_signals_child`, run in a new process of this test binary, once
+    /// for each of its ways to end.
+    #[test]
+    fn held_signals_in_a_child() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        for (how, by) in [
+            ("again", Some(SIGINT)),
+            ("after", Some(SIGHUP)),
+            ("end", Some(SIGTERM)),
+            ("ignored", None),
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "sys::tests::held_signals_child",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(HELD_CHILD, how)
+            .stdin(Stdio::null());
+            // The default action for each, whatever these tests run under (a
+            // script's background job ignores SIGINT), but for `ignored`.
+            let hup = if how == "ignored" { SIG_IGN } else { 0 };
+            let actions = move || {
+                for (sig, to) in [(SIGINT, 0), (SIGTERM, 0), (SIGHUP, hup)] {
+                    // SAFETY: SIG_DFL and SIG_IGN have no precondition.
+                    unsafe {
+                        signal(sig, to);
+                    }
+                }
+                Ok(())
+            };
+            // SAFETY: between fork and exec it only calls signal(2), which is
+            // async-signal-safe.
+            unsafe {
+                cmd.pre_exec(actions);
+            }
+            let out = cmd.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.signal(), by, "{how}: {text}");
+            assert_eq!(out.status.success(), by.is_none(), "{how}: {text}");
+            assert!(text.contains("HELD-CHILD-OK"), "{how}: {text}");
+            assert!(!text.contains("STILL-HERE"), "{how}: {text}");
+            assert!(!text.contains("nothing to end by"), "{how}: {text}");
+            let ended = text.contains("HELD-CHILD-END");
+            assert_eq!(ended, how == "end", "{how}: {text}");
         }
     }
 

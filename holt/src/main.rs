@@ -428,6 +428,7 @@ fn dump(args: &[String]) -> ExitCode {
     let report = match result {
         Ok(r) => r,
         Err(e) => {
+            bko_holt::sys::end_if_stopped(&format!("bko-holt dump: {e}"));
             eprintln!("bko-holt dump: {e}");
             eprint!("{}", report_hint());
             return ExitCode::from(3);

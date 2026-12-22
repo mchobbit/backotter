@@ -2135,19 +2135,23 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// the second the md arrays.
 /// Not a device something sits on (an md member, a PV,
 /// a LUKS container: what is inside it is the one to say), a raw partition
-/// (backed up as its image), an LV (load's own note: rawvol.rs
-/// `unmounted_lv_note`), nor one device of a btrfs mounted by another.  An
-/// fstab vfat /efi or /boot/efi was said already, above; an ESP that
+/// (backed up as its image), nor one device of a btrfs mounted by another,
+/// or of a bcachefs that MOUNTS has.
+/// An fstab vfat /efi or /boot/efi was said already, above; an ESP that
 /// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
-/// ESPs, and load's boot stage puts the boot loader back into it.
-fn warn_unmounted(
+/// ESPs, and load's boot stage puts the boot loader back into it.  The LVs
+/// among them are given, for a warning of their own
+/// (`crate::qubes::warn_unmounted_lvs`).
+fn warn_unmounted<'a>(
     sys: &Sys,
-    sections: &[&[Value]],
+    sections: &[&'a [Value]],
     sources: &[BackupSource],
     fstab: &[(&mounts::FstabEntry, Option<String>)],
-) {
+    mounts: &[Mount],
+) -> Vec<&'a Value> {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    let mut lvs: Vec<&Value> = Vec::new();
     let mut all: Vec<&Value> = Vec::new();
     // The partitions of an md array (the second section): load makes none.
     let mut in_md: Vec<&Value> = Vec::new();
@@ -2192,6 +2196,12 @@ fn warn_unmounted(
         .filter(|x| mounted(x) || source_devs.contains(&name(x).as_str()))
         .filter_map(|x| st(x, &["content", "uuid"]))
         .collect();
+    // (A bcachefs's mount names them all, and is no one device's.)
+    let bcachefs: Vec<String> = mounts
+        .iter()
+        .filter(|m| m.fstype == "bcachefs")
+        .flat_map(|m| multi_device(sys, m, None))
+        .collect();
     for x in all.iter().copied() {
         let Some(ty) = st(x, &["content", "type"]).filter(|t| FILLED.contains(&t.as_str())) else {
             continue;
@@ -2206,8 +2216,8 @@ fn warn_unmounted(
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
             || crate::load::unbacked::is_esp(x)
-            || st(x, &["dm", "target"]).as_deref() == Some("lvm")
             || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
+            || bcachefs.contains(&n)
         {
             continue;
         }
@@ -2221,6 +2231,10 @@ fn warn_unmounted(
             .as_ref()
             .is_some_and(|(_, o)| o.contains(&"x-systemd.automount"))
         {
+            continue;
+        }
+        if st(x, &["dm", "target"]).as_deref() == Some("lvm") {
+            lvs.push(x);
             continue;
         }
         if line.as_ref().is_some_and(|(f, _)| {
@@ -2254,6 +2268,7 @@ fn warn_unmounted(
             "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; if it holds data, mount it and dump and back up again, or back it up another way"
         ));
     }
+    lvs
 }
 
 /// Each stack the dump records that bko-holt load can't make, and so
@@ -2789,12 +2804,18 @@ pub fn build_only(sys: &Sys, os: Option<&OsRelease>, generated: &str, only: &[St
         &[],
         &crate::luksheader::Options::default(),
     )
+    .unwrap_or(Value::Null)
 }
 
 /// `build_only`, keeping the LUKS2 headers LUKS asks for (dump's
 /// --keep-luks-header and --luks-header-dir: `crate::luksheader`), and
 /// leaving out the ZFS volumes in `exclude` (--exclude-disk's, as
 /// `choose_disks` gives them) that `only` would keep with their pool.
+///
+/// # Errors
+///
+/// A stop signal ended it while inactive LVs were active for it: they are
+/// let go, and this says so (`crate::qubes::Activated`).
 pub fn build_with(
     sys: &Sys,
     os: Option<&OsRelease>,
@@ -2802,7 +2823,7 @@ pub fn build_with(
     only: &[String],
     exclude: &[String],
     luks: &crate::luksheader::Options,
-) -> Value {
+) -> Result<Value, String> {
     if !sys.privileged {
         sys.warn("not running as root: partition tables, superblocks and LVM/ZFS labels were not read; device contents come from udev's database");
     }
@@ -2816,9 +2837,11 @@ pub fn build_with(
     // read-only while the dump reads them (crate::qubes).
     let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
     let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
-    let activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
+    let mut activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
+    activated.go_on()?;
     let devs = devices(sys, only, exclude);
     let mountinfo = without_tree_esps(sys, trigger_automounts(sys, &devs));
+    activated.go_on()?;
     let ctx = Ctx {
         devs: &devs,
         mounts: &mountinfo,
@@ -2829,6 +2852,7 @@ pub fn build_with(
      -> Vec<Value> {
         devs.iter()
             .filter(|d| kinds.contains(&d.b.kind))
+            .take_while(|_| sys.stopped().is_none())
             .map(|d| {
                 let src = if d.read_ok {
                     sys.open_dev(&d.b.dev_path())
@@ -2850,10 +2874,12 @@ pub fn build_with(
         let others = dm.clone();
         verity_roles(&mut dm, &[&disks, &md, &others]);
     }
+    activated.go_on()?;
     // Thin usage, Qubes's volumes and the raw volumes (crate::qubes).
     let mut lvm = lvm_json(&ctx);
     crate::qubes::thin_usage(sys, &mut lvm, &dm);
-    let mut raw_sources = crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs);
+    let mut raw_sources =
+        crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.names());
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
     crate::qubes::warn_inactive(sys, &inactive, &activated);
     // ZimaOS (crate::zimaos): its refusals, all made before its raw
@@ -2874,6 +2900,7 @@ pub fn build_with(
         Some(("backing_file", Value::from(d.b.loop_backing_file.clone())))
     });
     let other = section(&[Kind::Zram, Kind::Rom, Kind::Floppy], &|_| None);
+    activated.go_on()?;
 
     let mount_dev = |m: &Mount| {
         ctx.by_devno(&m.devno)
@@ -2985,6 +3012,7 @@ pub fn build_with(
     // ZFS boot environments the running system doesn't mount
     // (crate::zfs_be: ZFSBootMenu's, TrueNAS's): each joins backup_sources
     // with the read-only mount a backup makes for it.  On Linux only.
+    activated.go_on()?;
     let zfs = zfs_json(sys, &ctx);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
     let (bes, be_sources, be_warnings) =
@@ -3253,6 +3281,7 @@ pub fn build_with(
         .into_iter()
         .chain(gnomeos.iter().flat_map(|g| g.luks.clone()))
         .collect();
+    activated.go_on()?;
     let luks_headers = crate::luksheader::capture(sys, &[&disks, &md, &dm], &want_luks, luks);
     if deepin.is_some() {
         let kept: Vec<String> = luks_headers
@@ -3310,7 +3339,14 @@ pub fn build_with(
             sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
         }
     }
-    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
+    let lvs = warn_unmounted(
+        sys,
+        &[&disks, &md, &dm],
+        &sources,
+        &fstab_resolved,
+        &mountinfo,
+    );
+    crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
@@ -3372,6 +3408,7 @@ pub fn build_with(
         .or_else(|| sys.read("/etc/mdadm.conf"))
         .map(|t| mounts::parse_mdadm_conf(&t));
 
+    activated.go_on()?;
     let packages = crate::boot::installed_packages(sys);
     let partuuid_to_dev = |u: &str| ctx.resolve(sys, &format!("PARTUUID={u}"));
     let efi_boot = crate::efi::boot_json(sys, &partuuid_to_dev);
@@ -3404,6 +3441,7 @@ pub fn build_with(
         .chain(steamos.iter().flat_map(|s| s.btrfs_profiles.iter()))
         .cloned()
         .collect();
+    activated.go_on()?;
     let btrfs = btrfs_json(
         sys,
         &ctx,
@@ -3515,6 +3553,7 @@ pub fn build_with(
         .unwrap_or(Value::Null);
         unmounted.push((e.dev.clone(), Some(e.path.clone()), inv));
     }
+    activated.go_on()?;
     let boot = crate::boot::boot_json(
         sys,
         &packages,
@@ -3571,7 +3610,7 @@ pub fn build_with(
         .set("boot", boot)
         .set("keyboard", keyboard)
         .set("time", time);
-    drop(activated); // deactivated before the warnings are taken
+    activated.let_go()?; // before the warnings are taken
     let mut out = out.build();
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
@@ -3580,7 +3619,7 @@ pub fn build_with(
         sys.warn(w);
     }
     out.put("warnings", sys.warnings());
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -5437,6 +5476,31 @@ mod tests {
         assert!(e.starts_with("--only-disk leaves out sdb, which the system being dumped needs"), "{e}");
     }
 
+    /// The LVs of a mounted bcachefs, which only its mount names, aren't
+    /// among those that nothing has mounted; another's is.
+    #[test]
+    fn a_mounted_bcachefs_covers_its_lvs() {
+        let t = crate::testutil::Tree::new("bcachefs-lvs");
+        let dm: Vec<Value> = (0..3)
+            .map(|n| {
+                t.file(&format!("/dev/dm-{n}"), "")
+                    .symlink(&format!("/dev/mapper/vg-{n}"), &format!("../dm-{n}"));
+                let d = format!(r#"{{"name": "dm-{n}", "content": {{"type": "bcachefs"}}, "dm": {{"target": "lvm"}}}}"#);
+                crate::json::parse(&d).unwrap()
+            })
+            .collect();
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let unmounted = |mountinfo: &str| -> Vec<&str> {
+            let mounts = mounts::parse_mountinfo(mountinfo);
+            let lvs = warn_unmounted(&s, &[&[], &[], &dm], &[], &[], &mounts);
+            lvs.iter().filter_map(|d| d.get_str("name")).collect()
+        };
+        assert_eq!(unmounted(""), ["dm-0", "dm-1", "dm-2"]);
+        let both = "27 26 0:31 / /srv rw - bcachefs /dev/mapper/vg-0:/dev/mapper/vg-1 rw\n";
+        assert_eq!(unmounted(both), ["dm-2"]);
+        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    }
+
     /// Ubuntu's ZFS + encryption install, dumped --only-disk nvme0n1 (the
     /// Thinkpad, 26.10): its rpool's vdev is nvme0n1p1 here, and the zvol
     /// rpool/keystore (zd0, LUKS holding the pool's key) is a whole disk of
@@ -5506,7 +5570,7 @@ mod tests {
         let excluded = |only: &[&str], exclude: &[&str]| -> Vec<String> {
             let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
             let (keep, exclude) = choose_disks(&s, &v(only), &v(exclude)).unwrap();
-            let r = build_with(&s, None, "2026-12-05T00:00:00Z", &keep, &exclude, &crate::luksheader::Options::default());
+            let r = build_with(&s, None, "2026-12-05T00:00:00Z", &keep, &exclude, &crate::luksheader::Options::default()).unwrap();
             r.at(&["storage", "disks"])
                 .and_then(Value::as_array)
                 .into_iter()

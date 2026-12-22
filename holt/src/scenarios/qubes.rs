@@ -65,7 +65,7 @@ fn qubes_thin_usage_from_one_dmsetup() {
     let dmsetup: Vec<String> = calls
         .borrow()
         .iter()
-        .filter(|c| c.starts_with("dmsetup "))
+        .filter(|c| c.starts_with("dmsetup status"))
         .cloned()
         .collect();
     assert_eq!(dmsetup, vec!["dmsetup status"]);
@@ -470,15 +470,19 @@ fn inactive_lvs_read() {
         !w.iter().any(|x| x.contains("refuses this layout")),
         "{w:?}"
     );
-    // The thin one's device set read-only right after its lvchange.
+    // The thin one's device set read-only right after its lvchange, and a
+    // look whether something has it open.
     let all = calls.borrow().clone();
     let ro = all
         .iter()
         .position(|c| c == "blockdev --setro /dev/mapper/qubes_dom0-vm--vault--private")
         .unwrap();
     assert_eq!(
-        all[ro - 1],
-        "lvchange --activate y qubes_dom0/vm-vault-private"
+        all[ro - 2..ro],
+        [
+            "lvchange --activate y qubes_dom0/vm-vault-private",
+            "dmsetup info -c --noheadings --separator : -o name,open"
+        ]
     );
     // Activated before anything is read, let go at the end, in order.
     let changes: Vec<String> = calls
@@ -504,7 +508,7 @@ fn inactive_lvs_read() {
         calls
             .borrow()
             .iter()
-            .position(|c| c.starts_with("dmsetup"))
+            .position(|c| c.starts_with("dmsetup status"))
             .unwrap()
             > calls
                 .borrow()
@@ -604,6 +608,161 @@ fn inactive_lvs_read() {
     );
 }
 
+/// A stopped container's LV that a killed dump left active: the next dump
+/// lets it go by that one's record, so it is a raw volume again, not a
+/// filesystem that a restore makes empty.  A Ctrl-C while it is active
+/// gives no dump, and leaves it as it was, once the step it came in is done.
+#[test]
+fn a_killed_dumps_volume_is_read() {
+    use crate::qubes::sample::{LVS, Lvm};
+    use crate::sys::Sys;
+    let vault = "qubes_dom0/vm-vault-private";
+    let dump = |stop_at: Option<&str>| {
+        let (t, mut r) = qubes_tree();
+        r.answers.remove(LVS);
+        r.stop_at = stop_at.map(str::to_string);
+        t.file(
+            "/etc/os-release",
+            "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+        )
+        .file(
+            "/run/bko-holt/dump-lvs.7",
+            format!(r#"{{"boot":null,"pid":7,"start":"x","lvs":["{vault}"],"pools":[]}}"#),
+        );
+        let lvm = Lvm {
+            fake: r,
+            ..Default::default()
+        };
+        lvm.lvs.borrow_mut().extend(
+            [
+                ("qubes_dom0/root", "Vwi-aotz--", false),
+                ("qubes_dom0/vm-pool", "twi-aotz--", false),
+                (vault, "Vwi-a-tz--", true),
+            ]
+            .map(|(n, a, ro)| (n.to_string(), a.to_string(), ro)),
+        );
+        let after = Lvm {
+            lvs: lvm.lvs.clone(),
+            ..Default::default()
+        };
+        let calls = lvm.fake.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(lvm), true);
+        let os = crate::osrel::read(&sys);
+        let v = crate::report::build_with(
+            &sys,
+            os.as_ref(),
+            "2026-12-22T00:00:00Z",
+            &[],
+            &[],
+            &crate::luksheader::Options::default(),
+        );
+        assert_eq!(after.active(), ["qubes_dom0/root", "qubes_dom0/vm-pool"]);
+        assert_eq!(sys.list("/run/bko-holt"), Vec::<String>::new());
+        let calls = calls.borrow().clone();
+        (v, move |what: &str| {
+            calls.iter().any(|c| c.starts_with(what))
+        })
+    };
+    let (rpm, last) = ("rpm -qa", "systemd-detect-virt");
+    let (v, ran) = dump(None);
+    let v = v.unwrap();
+    assert!(ran(rpm) && ran(last));
+    let lv = arr(&v, &["storage", "dm_devices"])
+        .iter()
+        .find(|d| d.at(&["dm", "lv"]).and_then(Value::as_str) == Some("vm-vault-private"))
+        .unwrap();
+    assert_eq!(
+        s(lv, &["raw_volume", "why"]),
+        "it wasn't active, so no backup of files has its ext4"
+    );
+    assert_eq!(
+        lv.at(&["raw_volume", "activated"]),
+        Some(&Value::Bool(true))
+    );
+    let w = warning_texts(&v);
+    assert!(
+        w.iter().any(|x| x.starts_with("LVM: not active, so activated read-only for the dump and let go after it: qubes_dom0/vm-vault-private (")),
+        "{w:?}"
+    );
+    let left_out = |x: &&String| x.contains("mounted nowhere") && x.contains(vault);
+    assert_eq!(w.iter().find(left_out), None);
+    // Stopped as it is activated, and in the middle of the dump: no later
+    // step is begun.
+    for (at, later) in [
+        (
+            "blockdev --setro /dev/mapper/qubes_dom0-vm--vault--private",
+            rpm,
+        ),
+        (
+            "rpm -qa --qf %{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n",
+            last,
+        ),
+    ] {
+        let (v, ran) = dump(Some(at));
+        assert_eq!(
+            v.unwrap_err(),
+            "stopped by SIGINT: the logical volumes activated for the dump were let go",
+            "{at}"
+        );
+        assert!(ran(at) && !ran(later), "{at}");
+    }
+}
+
+/// A volume that a guest's start activates just before the dump would have,
+/// and that has no image so, is named in one warning: with a filesystem
+/// among those mounted nowhere, with a closed LUKS container in its own.
+#[test]
+fn a_volume_a_guest_took_is_named_once() {
+    use crate::qubes::sample::{LVS, Lvm};
+    let vault = "qubes_dom0/vm-vault-private";
+    for (luks, start) in [
+        (false, "LVM: active, but mounted nowhere here: "),
+        (true, "LVM: the dump left these alone, as something else"),
+    ] {
+        let (t, mut r) = qubes_tree();
+        r.answers.remove(LVS);
+        t.file(
+            "/etc/os-release",
+            "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+        );
+        if luks {
+            let uuid = "9b0e5c11-0000-4000-8000-0000000000aa";
+            t.file(
+                "/dev/mapper/qubes_dom0-vm--vault--private",
+                crate::probe::luks::sample::luks2(uuid, ""),
+            );
+        }
+        let lvm = Lvm {
+            fake: r,
+            ..Default::default()
+        };
+        lvm.lvs.borrow_mut().extend(
+            [
+                ("qubes_dom0/root", "Vwi-aotz--"),
+                ("qubes_dom0/vm-pool", "twi-aotz--"),
+                (vault, "Vwi---tz--"),
+            ]
+            .map(|(n, a)| (n.to_string(), a.to_string(), false)),
+        );
+        let then = ("signals held".to_string(), vault.to_string(), true, false);
+        lvm.meanwhile.borrow_mut().push(then);
+        let sys = crate::sys::Sys::new(t.root(), Box::new(lvm), true);
+        let v = crate::report::build_with(
+            &sys,
+            crate::osrel::read(&sys).as_ref(),
+            "2026-12-22T00:00:00Z",
+            &[],
+            &[],
+            &crate::luksheader::Options::default(),
+        )
+        .unwrap();
+        let w = warning_texts(&v);
+        let w: Vec<&String> = w.iter().filter(|x| x.contains(vault)).collect();
+        assert_eq!(w.len(), 1, "{luks}: {w:?}");
+        assert!(w[0].starts_with(start), "{luks}: {w:?}");
+    }
+}
+
 /// An LV that was active and mounted nowhere, holding a filesystem load
 /// makes: made, and said to stay empty (a running container's); not swap,
 /// nor the mounted root.
@@ -631,6 +790,21 @@ fn unmounted_lv_is_said_to_stay_empty() {
             .any(|x| x.starts_with("qubes_dom0/root:") || x.starts_with("qubes_dom0/swap:")),
         "{n:?}"
     );
+    // The dump said so already, of each of them, in one warning.
+    let w = warning_texts(&v);
+    let w: Vec<&String> = w
+        .iter()
+        .filter(|x| x.starts_with("LVM: active, but mounted nowhere here: qubes_dom0/"))
+        .collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    for x in &n {
+        let lv = x.split(':').next().unwrap();
+        assert!(
+            w[0].contains(&format!("{lv} (64 KiB, ext4)")),
+            "{lv}: {w:?}"
+        );
+    }
+    assert_eq!(w[0].matches(", ext4)").count(), n.len(), "{w:?}");
 }
 
 /// A volume group that lies in a raw volume (a virtual machine's, its PV

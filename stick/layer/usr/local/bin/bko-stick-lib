@@ -1019,6 +1019,7 @@ source_refusal() {
         needs_force) echo "a RAID array on the internal disks won't start without forcing it, which $THIS never does: too few of its disks are here, or they disagree ($text)" ;;
         uncovered) echo "$dev isn't mounted by the installed system, so it wouldn't be backed up; $THIS backs up only what the installed system mounts ($text)" ;;
         fs_unhandled) echo "$dev holds a filesystem $THIS can't read without writing to it yet ($text)" ;;
+        config_unreadable) echo "${text%% (--allow-uncovered*}; repair that file on the installed system, or check its disk, then run $THIS again" ;;
         no_root) echo "no installed system on the internal disks ($text)" ;;
         two_roots) echo "more than one installed system ($text); $THIS handles one" ;;
         no_key) echo "$dev can't be opened: $text" ;;

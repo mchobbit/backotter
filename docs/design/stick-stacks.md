@@ -446,6 +446,10 @@ Where it departs from the plan:
 - A filesystem on the disks that the installed system doesn't mount
   stops the open (`uncovered`) unless `--allow-uncovered`, which lists it
   in `unmounted` instead.
+- An fstab, crypttab or mdadm.conf that is there but can't be read stops it
+  too (`config_unreadable`); with `--allow-uncovered` it counts as empty, and
+  a note says so.  Unsaid, an all-btrfs machine's /home would only be listed
+  as not mounted.  deepin's fstab stops it either way.
 - Refusals are the `bko-holt-source` document itself (`ok` false,
   `refused`, exit 1), not a `bko-holt-error`; bad arguments and
   `not_root` (new) are `bko-holt-error`, exit 2.

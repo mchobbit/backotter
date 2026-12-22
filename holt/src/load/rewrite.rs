@@ -1656,10 +1656,10 @@ impl Run<'_> {
             return;
         }
         let images = self.initramfs_images(layout);
-        let root = std::fs::read_to_string("/proc/self/mountinfo")
+        let root = std::fs::read("/proc/self/mountinfo")
             .ok()
             .and_then(|t| {
-                mounts::parse_mountinfo(&t)
+                mounts::parse_mountinfo(&String::from_utf8_lossy(&t))
                     .into_iter()
                     .rfind(|m| m.target == self.t)
             })

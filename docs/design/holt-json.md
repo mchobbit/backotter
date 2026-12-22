@@ -1736,6 +1736,11 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
   EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
+  `config_unreadable` (the installed system's fstab, crypttab or
+  mdadm.conf is there but can't be read, a disk error or more than 16 MiB;
+  `--allow-uncovered` goes on, with a note, as if it were empty, but not
+  without deepin's fstab; a byte that isn't UTF-8 is read as U+FFFD, and a
+  mount point named with one is `target_unsafe`),
   `fstab_device_missing`, `target_unsafe`, `fs_unhandled` (an fstab type
   other than ext2/3/4, XFS, btrfs, vfat; `--allow-uncovered` lists it in
   `unmounted` instead), `uncovered` (a filesystem on

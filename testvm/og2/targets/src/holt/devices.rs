@@ -150,13 +150,14 @@ pub fn probe(data: &[u8]) -> Verdict {
 
 /// `fatfs`: `Volume::open`, a walk of its tree (`read_dir`, `read_file`'s
 /// first 64 KiB, at most 256 entries, 4 deep) and `find`, as D9's
-/// `fat_walk`.  Oracle: no panic.
+/// `fat_walk`; `fatfs::used`'s reading of the FATs.  Oracle: no panic.
 pub fn fatfs(data: &[u8]) -> Verdict {
     use bko_holt::fatfs::{boot_ids, Entry, Volume};
     let d = device(data);
     let s = d.source();
     let mut out = format!("{:?}", boot_ids(&s.read_at(0, 512)));
     let Ok(v) = Volume::open(s.as_ref()) else { return Ok(()) };
+    let _ = write!(out, "{:?} ", bko_holt::fatfs::used::used(s.as_ref()).map(|u| (u.allocated, u.bad, u.spans.len())));
     let _ = write!(out, "{:?} {:?}", v.serial_text(), v.dir_label());
     let mut stack: Vec<(Option<Entry>, u32)> = vec![(None, 0)];
     let mut seen = 0;

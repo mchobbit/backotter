@@ -10,3 +10,4 @@ holt/src/load/rawlist.rs	#[doc(hidden)] pub(crate) fn og2_listing_parse(out: &st
 holt/src/boot.rs	#[doc(hidden)] pub(crate) fn og2_ugrd_cryptsetup(text: &str) -> String { format!("{:?}", ugrd::parse_cryptsetup(text)) } // OG2-OVERLAY
 holt/src/stick.rs	#[doc(hidden)] pub(crate) fn og2_parse_settings(b: &[u8]) -> String { format!("{:?}", parse_settings(b)) } // OG2-OVERLAY
 holt/src/ovlorigin.rs	#[doc(hidden)] pub(crate) fn og2_read_pairs(text: &str) -> String { format!("{:?}", read_pairs(text)) } // OG2-OVERLAY
+holt/src/load/rewrite.rs	#[doc(hidden)] pub(crate) fn og2_raw_keeps(b: &[u8]) -> bool { Raw::decode(b.to_vec()).map_or(true, |r| r.encode(&r.text) == b) } // OG2-OVERLAY

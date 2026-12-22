@@ -232,9 +232,9 @@ reaches `scan_tail`; `overlay/apply.sh` copies them into og2's own
 copies (og2-wt, the controller's build copy; a plant copy keeps og2-wt's,
 §10) and appends the marked lines of `overlay/APPEND`: `#[doc(hidden)] pub
 mod fuzz_api; // OG2-OVERLAY` to each lib.rs, and a one-line `og2_*` shim
-in each module whose private fns fuzz_api needs (six: restore's
-`scan_tail`, keyboard's `dconf` and `cosmic`, qubes' `parse_all_status`,
-sys's `parse_df_pk`, rawlist's `Listing::parse`). Nothing committed
+in each module whose private fns fuzz_api needs (restore's `scan_tail`,
+keyboard's `dconf` and `cosmic`, qubes' `parse_all_status`, sys's
+`parse_df_pk`, rawlist's `Listing::parse`, rewrite's `Raw`, ...: APPEND). Nothing committed
 changes, no holt cell re-keys (§2.5); preflight `--og2` and `og2 dispatch`
 refuse when `OG2-OVERLAY` or `OG2-PLANT` is in holt/ or rescue/. An overlay
 broken by a fix is HARNESS, fixed in the overlay.

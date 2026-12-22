@@ -660,6 +660,14 @@ def cmd_preflight(a):
     return m.main(list(a.rest or ()))
 
 
+def inventory_argv():
+    """inventory.tsv's check (og2-targets').  Not --locked: targets/Cargo.lock is not in git (.gitignore; a fresh
+    checkout has none, an old one a stale holt version) and pins nothing, as og2-targets has only holt and rescue
+    under it, by path, and they have no dependencies (test_og2_wt); cargo writes it, offline."""
+    return ["cargo", "run", "--quiet", "--offline", "--manifest-path", os.path.join(HERE, "targets", "Cargo.toml"),
+            "--bin", "og2-replay", "--", "inventory"]
+
+
 def cmd_self_test(a):
     tests = os.path.join(HERE, "tests")
     r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", tests, "-t", tests] +
@@ -670,9 +678,7 @@ def cmd_self_test(a):
     env = dict(os.environ, CARGO_TARGET_DIR=os.environ.get("OG2_CARGO_TARGET_DIR") or
                os.path.expanduser("~/backotter-work/og2-local/target"))
     try:
-        i = subprocess.run(["cargo", "run", "--quiet", "--offline", "--locked", "--manifest-path",
-                            os.path.join(HERE, "targets", "Cargo.toml"), "--bin", "og2-replay", "--", "inventory"],
-                           env=env)
+        i = subprocess.run(inventory_argv(), env=env)
     except FileNotFoundError:
         print("og2 self-test: no cargo: the inventory check needs it (--no-inventory skips it)", file=sys.stderr)
         return 1

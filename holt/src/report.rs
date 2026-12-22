@@ -2113,6 +2113,14 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
     again
 }
 
+/// The warning of an ESP that fstab's line E mounts and nothing mounted.
+fn no_esp(e: &mounts::FstabEntry) -> String {
+    format!(
+        "fstab mounts a vfat {} ({}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount {} and dump again",
+        e.file, e.spec, e.file
+    )
+}
+
 /// Each filesystem the dump saw that nothing had mounted and no backup
 /// source has (a second system's root, a data partition or array, a
 /// `noauto` /boot left unmounted: audit r2stacks-3,
@@ -3025,10 +3033,7 @@ pub fn build_with(
             && (matches!(e.file.as_str(), "/efi" | "/boot/efi") || (gentoo && e.file == "/boot"))
             && !mountinfo.iter().any(|m| m.target == e.file)
         {
-            sys.warn(format!(
-                "fstab mounts a vfat {} ({}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount {} and dump again",
-                e.file, e.spec, e.file
-            ));
+            sys.warn(no_esp(e));
         }
     }
     // deepin (crate::deepin) is laid out by ostree but isn't booted or
@@ -3377,7 +3382,16 @@ pub fn build_with(
                 Some(f) if !f.iter().any(|e| e.file == "/") => "/etc/fstab has no `/`",
                 Some(_) => "no running mount matched fstab's `/`",
             };
-            sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
+            let text = format!(
+                "ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}",
+                crate::ostree::SYSROOT
+            );
+            // load/ostree.rs refuses one whose fstab has no `/`.
+            if fstab_entries.iter().flatten().any(|e| e.file == "/") {
+                sys.warn(text);
+            } else {
+                sys.warn_refused(format!("{text}: bko-holt load refuses this layout"), None);
+            }
         }
     }
     warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
@@ -3644,6 +3658,39 @@ pub fn build_with(
         .set("time", time);
     drop(activated); // deactivated before the warnings are taken
     let mut out = out.build();
+    // Gentoo's grub-install would go to the wrong place without the ESP: load
+    // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
+    // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.
+    let has_esp = out
+        .at(&["boot", "esps"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("mounted_at").and_then(Value::as_str))
+        .any(|m| !crate::load::espdir::is_tree_esp_path(m));
+    if uefi
+        && !has_esp
+        && os.and_then(|o| o.get("ID")) == Some("gentoo")
+        && out.str_at(&["boot", "loader", "name"]) == Some("grub")
+        && out.str_at(&["boot", "grub", "dir"]) != Some("/boot/grub2")
+    {
+        if let Some(e) = fstab_entries.iter().flatten().find(|e| {
+            e.vfstype == "vfat" && matches!(e.file.as_str(), "/efi" | "/boot/efi" | "/boot")
+        }) {
+            let text = if mountinfo.iter().any(|m| m.target == e.file) {
+                format!(
+                    "fstab's vfat {} ({}) is mounted, but its partition isn't of the ESP type, so this dump has no ESP: bko-holt load refuses this layout; give that partition the EFI System type, then dump and back up again",
+                    e.file, e.spec
+                )
+            } else {
+                no_esp(e)
+            };
+            sys.warn_refused(text, None);
+        }
+    }
+    for w in crate::load::unrecognised::dump_notes(&out) {
+        sys.warn(w);
+    }
     for w in crate::load::unrecognised::dump_warnings(&out)
         .into_iter()
         .chain(crate::load::unbacked::dump_warning(&out))

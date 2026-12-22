@@ -50,6 +50,38 @@ fn btrfs_top_level_plan(v: &Value) -> crate::load::commands::Built {
     )
 }
 
+/// `btrfs subvolume list` failed: load makes the subvolumes the mounts name,
+/// but refuses a default one that no list has, and the dump marks that.
+#[test]
+fn btrfs_unlisted_default_subvolume_is_marked() {
+    let t = bios_btrfs();
+    for (default, refused) in [
+        ("ID 256 gen 99 top level 5 path @rootfs\n", true),
+        ("ID 5 (FS_TREE)\n", false),
+    ] {
+        let mut r = super::bios_btrfs_runner();
+        r.answers
+            .retain(|k, _| !k.starts_with("btrfs subvolume list"));
+        let r = r.with("btrfs subvolume get-default /", default);
+        let v = run(&t, true, r);
+        assert!(
+            super::warning_texts(&v)
+                .iter()
+                .any(|w| w.contains("`btrfs subvolume list /` failed")),
+            "{default}"
+        );
+        let marks = super::refusals(&v);
+        assert_eq!(marks.len(), usize::from(refused), "{default}: {marks:?}");
+        assert!(marks.iter().all(|(_, a)| a.is_none()));
+        let p = btrfs_top_level_plan(&v).problems;
+        assert_eq!(
+            p.iter().any(|x| x.contains("isn't in its subvolume list")),
+            refused,
+            "{default}: {p:?}"
+        );
+    }
+}
+
 /// A read-only btrfs top level (docs/design/steamos.md, S3), on a system
 /// that isn't SteamOS: dump records subvolume 5's ro, its properties and
 /// what its files take uncompressed; load sets ro back as the boot stage's

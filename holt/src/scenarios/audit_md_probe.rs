@@ -330,6 +330,68 @@ fn probe_2_the_dump_says_an_md_partition_isnt_made() {
     );
 }
 
+/// The dump marks an md partition's warning as load's refusal exactly when
+/// load refuses it: a line of fstab that the boot waits for, no option
+/// answering it; also where nothing was recognised on it, which
+/// --accept-empty doesn't answer there.
+#[test]
+fn probe_2_the_dump_marks_an_md_partition_as_load_does() {
+    for (opts, mounted) in [
+        (Some("defaults"), false),
+        (Some("defaults"), true),
+        (Some("defaults,noauto"), false),
+        (
+            Some("defaults,nofail 0 2\n/dev/md0p1 /srv ext4 defaults"),
+            false,
+        ),
+        (Some("defaults,nofail"), false),
+    ] {
+        let v = partitioned_md_at(opts, mounted);
+        let refused = !planned(&v).problems.is_empty();
+        let r = super::refusals(&v);
+        assert_eq!(!r.is_empty(), refused, "{opts:?}: {r:?}");
+        assert!(
+            r.iter()
+                .all(|(t, a)| t.starts_with("md array md0 has a partition table")
+                    && t.contains("fstab mounts md0p1 from it")
+                    && a.is_none())
+        );
+    }
+    for (opts, mounted) in [
+        (Some("defaults"), true),
+        (Some("defaults"), false),
+        (Some("defaults,nofail"), true),
+        (Some("noauto"), true),
+        (None, true),
+    ] {
+        let mut v = partitioned_md_at(opts, mounted);
+        *v.at_mut(&["storage", "md_arrays", "0", "partitions", "0", "content"])
+            .unwrap() = Value::Null;
+        let what = format!("{opts:?} mounted {mounted}");
+        let refused = planned(&v)
+            .problems
+            .iter()
+            .any(|p| p.starts_with("md array md0 has a partition table"));
+        let w = crate::load::unrecognised::dump_warnings(&v);
+        let n = crate::load::unrecognised::dump_notes(&v);
+        assert_eq!(
+            (w.len(), n.len()),
+            if refused { (1, 0) } else { (0, 1) },
+            "{what}"
+        );
+        assert_eq!(refused, opts == Some("defaults"), "{what}");
+        assert!(
+            w.iter()
+                .all(|(t, a)| a.is_none() && !t.contains("--accept-empty")),
+            "{w:?}"
+        );
+        assert!(
+            n.iter().all(|t| t.contains("a restore doesn't make it")),
+            "{n:?}"
+        );
+    }
+}
+
 /// probe-3's ReiserFS on the whole of sdb at /data: fstab's OPTIONS, and
 /// whether it is MOUNTED; SECTOR0 written over its first sector.
 fn whole_reiserfs(options: &str, mounted: bool, sector0: Option<&[u8]>) -> Value {

@@ -395,6 +395,64 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     out
 }
 
+/// Whether DEV is a partition of an md array, which load never makes: its
+/// `md_partitions` decides about it, and `--accept-empty` answers nothing.
+fn on_md(v: &Value, dev: &str) -> bool {
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .flat_map(|a| arr(a, &["partitions"]))
+        .any(|p| s(p, "name") == Some(dev))
+}
+
+/// Whether the boot waits for a filesystem on DEV: an fstab line for it that
+/// isn't swap's and has no nofail, noauto or automount (load's
+/// `md_partitions`).
+fn boot_waits(v: &Value, dev: &str) -> bool {
+    arr(v, &["storage", "fstab"]).iter().any(|e| {
+        s(e, "resolves_to") == Some(dev)
+            && s(e, "type") != Some("swap")
+            && !has_option(e, &["nofail", "noauto", "x-systemd.automount"])
+    })
+}
+
+/// `dump`'s warnings of the devices in `named` that load doesn't refuse: an
+/// md array's partitions the boot does without.
+pub(crate) fn dump_notes(v: &Value) -> Vec<String> {
+    named(v)
+        .iter()
+        .filter(|n| on_md(v, &n.dev) && !boot_waits(v, &n.dev))
+        .map(|n| {
+            format!(
+                "{}: nothing bko-holt recognises is on it, though {}: a restore doesn't make it (bko-holt load makes no partitions inside an md array), and restores what the backup has of it into the filesystem above",
+                n.name,
+                n.how()
+            )
+        })
+        .collect()
+}
+
+/// `dump`'s warning of each md array with partitions the boot waits for,
+/// whatever is on them: load refuses it (`md_partitions`).
+fn md_warnings(v: &Value) -> Vec<String> {
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .filter_map(|a| {
+            let used: Vec<&str> = arr(a, &["partitions"])
+                .iter()
+                .filter_map(|p| s(p, "name"))
+                .filter(|p| boot_waits(v, p))
+                .collect();
+            (!used.is_empty()).then(|| {
+                format!(
+                    "md array {} has a partition table, and fstab mounts {} from it: bko-holt load makes no partitions inside an md array, and refuses this layout; put the filesystems on the array itself (or on partitions under it), or give their fstab lines nofail if the system can do without them, then dump and back up again",
+                    s(a, "name").unwrap_or("?"),
+                    used.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 /// `dump`'s warnings for the report V, all of what load refuses, each with
 /// the option that answers it (`Sys::warn_refused`).
 pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
@@ -405,6 +463,7 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
     };
     named(v)
         .iter()
+        .filter(|n| !on_md(v, &n.dev))
         .map(|n| {
             let accept = (!n.root()).then_some("--accept-empty");
             let flag = accept.map_or_else(String::new, |a| format!(" unless given {a} {}", n.name));
@@ -423,6 +482,7 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
             );
             (text, accept)
         })
+        .chain(md_warnings(v).into_iter().map(|t| (t, None)))
         .collect()
 }
 

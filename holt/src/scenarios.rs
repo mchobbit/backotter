@@ -1607,6 +1607,19 @@ fn warning_texts(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The dump's warnings that say load refuses it, each with the option that
+/// answers it (`restore_refused`).
+fn refusals(v: &Value) -> Vec<(String, Option<String>)> {
+    let text = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+    // (No key: the dump has none.)
+    v.get("restore_refused")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|m| (text(m, "text").unwrap(), text(m, "accept")))
+        .collect()
+}
+
 /// `x` at `path` (object keys and array indexes), in place.
 fn set_in(v: &mut Value, path: &[&str], x: Value) {
     let Some((last, rest)) = path.split_first().map(|(f, r)| (f, r)) else {

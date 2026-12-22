@@ -94,6 +94,24 @@ fn slot<'a>(st: &'a Value, x: &str) -> Option<&'a Value> {
         .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
 }
 
+/// The partitions boot.steamos ST has as not read (dump warns of them too).
+pub(crate) fn unread(st: &Value) -> Vec<String> {
+    let mut unread: Vec<String> = Vec::new();
+    for x in SLOTS {
+        for k in ["efi", "rootfs", "var"] {
+            if role(st, &format!("{k}-{x}")).is_some()
+                && !slot(st, x).is_some_and(|v| yes(v, &["read", k]))
+            {
+                unread.push(format!("{k}-{x}"));
+            }
+        }
+    }
+    if st.get("esp").is_none_or(Value::is_null) && role(st, "esp").is_some() {
+        unread.push("esp".into());
+    }
+    unread
+}
+
 /// The roles whose partition is on the disk D.
 pub fn roles_on(st: &Value, d: &super::layout::Disk) -> Vec<&'static str> {
     LABELS
@@ -543,19 +561,7 @@ impl Builder<'_> {
         if yes(st, &["mounts_skipped"]) || yes(st, &["pending", "rauc_active"]) {
             self.problems.push("SteamOS: an update was being written when the dump was made (rauc.service was active): the other slot was half-written and wasn't read; dump and back up again once it has finished".into());
         } else {
-            let mut unread: Vec<String> = Vec::new();
-            for x in SLOTS {
-                for k in ["efi", "rootfs", "var"] {
-                    if role(st, &format!("{k}-{x}")).is_some()
-                        && !slot(st, x).is_some_and(|v| yes(v, &["read", k]))
-                    {
-                        unread.push(format!("{k}-{x}"));
-                    }
-                }
-            }
-            if st.get("esp").is_none_or(Value::is_null) && role(st, "esp").is_some() {
-                unread.push("esp".into());
-            }
+            let unread = unread(st);
             if !unread.is_empty() {
                 self.problems.push(format!("SteamOS: the dump couldn't read {} (not run as root, or its read-only mount failed), so the plan can't tell whether the system can be restored; dump again as root", unread.join(", ")));
             }

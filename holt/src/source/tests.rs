@@ -3072,9 +3072,16 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
         }
         let differ = f.files.borrow().get("/sys/block/vdc/device/wwid") == Some(&"naa.6\n".into());
         assert_eq!(text.contains("two different disks"), differ, "{text}");
+        // Another serial number, or another content, under one WWN.
+        let one = f.files.borrow().get("/sys/block/vdc/device/wwid") == Some(&"naa.5\n".into());
+        assert_eq!(
+            text.contains("their disks have one WWN but aren't alike"),
+            one,
+            "{text}"
+        );
         assert_eq!(
             text.contains("by two paths, which the stick can't tell"),
-            !differ,
+            !differ && !one,
             "{text}"
         );
         assert_eq!(vgchanges(&f).len(), 0);
@@ -3345,7 +3352,11 @@ fn a_whole_system_on_a_disk_by_two_paths_is_one() {
     for (wwid, data, how) in [
         ("naa.6\n", "D1", "two different disks"),
         ("", "D1", "the same disk by another path"),
-        ("naa.5\n", "D2", "the same disk by another path"),
+        (
+            "naa.5\n",
+            "D2",
+            "its disk by another path: the two have one WWN but aren't alike",
+        ),
     ] {
         let (c, v) = open(&fake(wwid, data, root), &o);
         let (code, text) = refusal(&v);
@@ -3357,6 +3368,68 @@ fn a_whole_system_on_a_disk_by_two_paths_is_one() {
         ] {
             assert!(text.contains(w), "{w}: {text}");
         }
+    }
+}
+
+/// A snapshot in the same volume group: no disk to disconnect.
+#[test]
+fn a_snapshot_lvm_activates_is_refused_with_its_way_out() {
+    let fake = |fstype: &str| {
+        let lv = |name: &str| n(name, "dm", fstype).uuid("VR");
+        let both = tree(&[n("/dev/vda", "disk", "").kid(
+            n("/dev/vda2", "part", "LVM2_member")
+                .kid(n("/dev/mapper/vg-boot", "lvm", "ext4").uuid("VB"))
+                .kid(lv("/dev/mapper/vg-root"))
+                .kid(lv("/dev/mapper/vg-snap")),
+        )]);
+        let mut f = thin_fake_with(
+            "",
+            r#",{"vg_name":"vg","lv_name":"snap","segtype":"thin","lv_attr":"Vwi---tz--","lv_uuid":"s-1","pool_lv":"pool","thin_id":"2","lv_size":"4096","chunk_size":"0","lv_health_status":""}"#,
+        )
+        .on(
+            &["dmsetup", "create", "vg-snap"],
+            vec![Effect::Answer(lsblk_key(&["/dev/vda"]), Out::text(&both))],
+        )
+        .content(
+            "/dev/mapper/vg-snap",
+            &[("etc/fstab", ""), ("etc/os-release", "ID=vanilla\n")],
+        );
+        for d in ["/dev/mapper/vg-root", "/dev/mapper/vg-snap"] {
+            f = clean_ext(f, &[d]).text(
+                &["btrfs", "inspect-internal", "dump-super", d],
+                "magic\t\t_BHRfS_M [match]\nfsid\t\tVR\nlog_root\t0\nnum_devices\t1\ndev_item.uuid\t\tx\ndev_item.devid\t\t1\n",
+            );
+        }
+        f
+    };
+    for (fstype, code, says) in [
+        (
+            "btrfs",
+            "btrfs_copies",
+            "/dev/mapper/vg-root and /dev/mapper/vg-snap hold the same device of btrfs VR, and are two LVs of volume group vg, so one is a snapshot or a copy: not opened; ",
+        ),
+        (
+            "ext4",
+            "two_roots",
+            "/dev/mapper/vg-snap has /dev/mapper/vg-root's UUID (a snapshot or a copy of it, both in volume group vg): ",
+        ),
+    ] {
+        let f = fake(fstype);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        let (got, text) = refusal(&v);
+        assert_eq!((c, got.as_str()), (1, code), "{text}");
+        for w in [
+            says,
+            "lvremove VG/LV",
+            "lvchange --setactivationskip y VG/LV",
+        ] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert!(
+            !text.contains("disconnect") && !text.contains("WWN"),
+            "{text}"
+        );
+        all_closed(&f, &["/dev/vda"]);
     }
 }
 
@@ -3497,6 +3570,12 @@ fn a_copied_btrfs_zfs_or_md_member_is_refused() {
     let btrfs = |wwid: &str, ids: [u32; 2]| {
         let mut f = fake("btrfs", wwid);
         for (d, id) in paths.iter().zip(ids) {
+            // (Not said, as 0.)
+            let id = if id == 0 {
+                "?".to_string()
+            } else {
+                id.to_string()
+            };
             f = f.text(
                 &["btrfs", "inspect-internal", "dump-super", d],
                 &format!("magic\t\t_BHRfS_M [match]\nfsid\t\tU1\nlog_root\t0\nnum_devices\t2\ndev_item.uuid\t\tx\ndev_item.devid\t\t{id}\n"),
@@ -3510,6 +3589,7 @@ fn a_copied_btrfs_zfs_or_md_member_is_refused() {
     let f = btrfs("naa.6\n", [1, 2]);
     none(&f);
     assert!(f.called("btrfs device scan /dev/vda") && f.called("btrfs device scan /dev/vdb"));
+    none(&btrfs("naa.6\n", [0, 0]));
     let f = btrfs("naa.5\n", [1, 1]);
     none(&f);
     assert!(f.called("btrfs device scan /dev/vda") && !f.called("btrfs device scan /dev/vdb"));

@@ -495,6 +495,10 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one
   whose table is empty or only a protective MBR.
+- An LV and a snapshot of it that LVM activates (no `k`) hold one
+  filesystem twice: refused (`btrfs_copies`, `two_roots`), as nothing says
+  which is wanted; removing it or `lvchange --setactivationskip y` is the
+  way out.
 - LVM: a volume group with an exported or foreign one's name is opened and
   closed with that one's PVs filtered out (LVM's own answer, `--select
   vg_uuid=`, exits 0 when it matches nothing and passes over a thin pool's

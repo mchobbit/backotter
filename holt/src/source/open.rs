@@ -27,6 +27,24 @@ type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
 /// Has udev look at every disk again: a multipath path's rules hid it.
 const TRIGGER: &str = "udevadm trigger --settle --subsystem-match=block";
 
+/// The way out of two LVs of one volume group that hold the same: no disk to
+/// disconnect, and `source open` activates both but for LVM's own mark.
+const LV_ADVICE: &str = "in the installed system, remove the snapshot or copy if it isn't needed (lvremove VG/LV), or mark it as one LVM doesn't activate (lvchange --setactivationskip y VG/LV: it is then listed as not backed up), and try again";
+
+/// How two devices that hold the same thing stand to each other, when they
+/// aren't shown to be one disk by two paths.
+enum Pair {
+    /// Two LVs of the opened volume group VG.
+    Lvs(String),
+    /// Both on DISK.
+    OneDisk(String),
+    /// On two disks whose WWNs differ.
+    TwoDisks,
+    /// On two disks with one WWN, which aren't alike otherwise.
+    OneWwn,
+    Unknown,
+}
+
 /// What `source open` was asked.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
@@ -188,7 +206,7 @@ struct Passed {
 struct Twin {
     of: String,
     dev: String,
-    how: &'static str,
+    how: String,
 }
 
 impl Passed {
@@ -830,36 +848,68 @@ impl<'a> Opener<'a> {
         crate::onedisk::wwn(|p| self.h.read(p), &d.kname)
     }
 
-    /// Whether the devices named A and B are on disks whose WWNs differ.
-    fn two_disks(&self, a: &str, b: &str) -> bool {
-        let wwn = |n: &str| {
-            let on = |d: &&Dev| {
+    /// How A and B, which hold the same thing, stand to each other.
+    fn pair(&self, a: &str, b: &str) -> Pair {
+        let lv = |n: &str| {
+            let d = self.dev(n).filter(|d| d.ty != "crypt")?;
+            let (vg, _) = crate::blockdev::split_lvm_dm_name(d.name.strip_prefix("/dev/mapper/")?)?;
+            self.state
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::Vg { vg: v, .. } if *v == vg))
+                .then_some(vg)
+        };
+        if let Some(vg) = lv(a).filter(|v| lv(b).as_ref() == Some(v)) {
+            return Pair::Lvs(vg);
+        }
+        let disk = |n: &str| {
+            self.devs.iter().find(|d| {
                 d.ty == "disk"
                     && Self::subtree(&self.devs, &d.name)
                         .iter()
                         .any(|x| x.name == n)
-            };
-            self.devs.iter().find(on).and_then(|d| self.wwn(d))
+            })
         };
-        matches!((wwn(a), wwn(b)), (Some(x), Some(y)) if x != y)
+        let (Some(x), Some(y)) = (disk(a), disk(b)) else {
+            return Pair::Unknown;
+        };
+        if x.name == y.name {
+            return Pair::OneDisk(x.name.clone());
+        }
+        match (self.wwn(x), self.wwn(y)) {
+            (Some(x), Some(y)) if x == y => Pair::OneWwn,
+            (Some(_), Some(_)) => Pair::TwoDisks,
+            _ => Pair::Unknown,
+        }
     }
 
     /// What B is, which holds the same thing as A.
-    fn copy_words(&self, a: &str, b: &str) -> &'static str {
-        if self.two_disks(a, b) {
-            "a copy of it: they are two different disks"
-        } else {
-            "a copy of it, or the same disk by another path"
+    fn copy_words(&self, a: &str, b: &str) -> String {
+        match self.pair(a, b) {
+            Pair::Lvs(vg) => format!("a snapshot or a copy of it, both in volume group {vg}"),
+            Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
+            Pair::TwoDisks => "a copy of it: they are two different disks".into(),
+            Pair::OneWwn => {
+                "a copy of it, or its disk by another path: the two have one WWN but aren't alike"
+                    .into()
+            }
+            Pair::Unknown => "a copy of it, or the same disk by another path".into(),
         }
     }
 
     /// The refusal of A and B, which both hold WHAT, not shown to be one
     /// disk: which of two copies to back up isn't for the stick to say.
     fn twice(&self, code: &'static str, a: &str, b: &str, what: &str) -> Refusal {
-        let why = if self.two_disks(a, b) {
-            "and are two different disks (their WWNs differ), so one is a copy: not opened; disconnect the copy and try again"
-        } else {
-            "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again"
+        let why = match self.pair(a, b) {
+            Pair::Lvs(vg) => format!(
+                "and are two LVs of volume group {vg}, so one is a snapshot or a copy: not opened; {LV_ADVICE}"
+            ),
+            Pair::OneDisk(d) => format!(
+                "and are both on {d}, so one is a copy: not opened; remove the copy and try again"
+            ),
+            Pair::TwoDisks => "and are two different disks (their WWNs differ), so one is a copy: not opened; disconnect the copy and try again".into(),
+            Pair::OneWwn => "and their disks have one WWN but aren't alike (in what they hold, their size or their serial numbers), so they aren't shown to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, disconnect one path and try again".into(),
+            Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
         };
         Refusal {
             code,
@@ -2686,7 +2736,7 @@ impl<'a> Opener<'a> {
             let id = parse::btrfs_devid(&out.stdout);
             if let Some((a, ..)) = supers
                 .iter()
-                .find(|(_, _, i, s)| s.fsid == sb.fsid && *i == id)
+                .find(|(_, _, i, s)| s.fsid == sb.fsid && id.is_some() && *i == id)
             {
                 let what = format!("device of btrfs {uuid}");
                 return Err(self.twice("btrfs_copies", a, m, &what));
@@ -3282,9 +3332,17 @@ impl<'a> Opener<'a> {
                     })
                     .collect();
                 let twice = devs.iter().enumerate().find_map(|(i, b)| {
-                    let a = devs[..i].iter().find(|a| !a.uuid.is_empty() && a.uuid == b.uuid)?;
+                    let a = devs[..i]
+                        .iter()
+                        .find(|a| !a.uuid.is_empty() && a.uuid == b.uuid)?;
+                    let way = match self.pair(&a.name, &b.name) {
+                        Pair::Lvs(_) => LV_ADVICE.to_string(),
+                        Pair::OneDisk(_) => "remove the copy, and try again".into(),
+                        _ => "open only one of the two disks (--disk), or disconnect the other"
+                            .into(),
+                    };
                     Some(format!(
-                        "; {} has {}'s UUID ({}): open only one of the two disks (--disk), or disconnect the other",
+                        "; {} has {}'s UUID ({}): {way}",
                         b.name,
                         a.name,
                         self.copy_words(&a.name, &b.name)

@@ -1741,7 +1741,7 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `btrfs_copies` (two devices with
   one filesystem's UUID and the same device ID, not one disk by two
-  paths), `no_root`, `two_roots`,
+  paths: a copy, or an LV and its snapshot), `no_root`, `two_roots`,
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
   EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,

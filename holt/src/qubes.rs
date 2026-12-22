@@ -1113,12 +1113,36 @@ fn node(full: &str) -> String {
     format!("/dev/mapper/{}", crate::load::rawvol::mapper_name(vg, lv))
 }
 
+/// How many have the device of LV `VG/LV` open.  None where there is none,
+/// as the LV isn't active, or where dmsetup can't say.
+fn opens(sys: &Sys, full: &str) -> Option<u32> {
+    let node = node(full);
+    crate::load::release::dm_open_counts(sys)?
+        .into_iter()
+        .find(|(n, _)| format!("/dev/mapper/{n}") == node)
+        .map(|(_, c)| c)
+}
+
+/// Whether something keeps LV `VG/LV`'s device open, as a guest does: udev
+/// and its like look into a new one, and close it at once.
+fn stays_open(sys: &Sys, full: &str) -> bool {
+    (0..10).all(|_| {
+        let open = opens(sys, full).is_some_and(|n| n > 0);
+        if open {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        open
+    })
+}
+
 /// Activates R read-only.  A linear or striped LV with a table that is
 /// (`activation/read_only_volume_list`).  Not a thin one: LVM then loads
 /// its pool's table read-only as well, which the kernel refuses ("thin-pool:
 /// target type may not be included in a read-only table"; LVM 2.03.31,
 /// Linux 7.2), so it is activated plainly and its device set read-only at
-/// once, and let go again where that fails.
+/// once, and let go again where that fails.  But not under a guest that has
+/// opened it by then: it stays read-write, and LVM doesn't let it go while
+/// it is open.
 fn activate_one(sys: &Sys, r: &LvRow) -> Result<(), NotActivated> {
     let full = r.full();
     let cfg = format!("activation {{ read_only_volume_list = [ \"{full}\" ] }}");
@@ -1134,7 +1158,12 @@ fn activate_one(sys: &Sys, r: &LvRow) -> Result<(), NotActivated> {
         // One ended halfway (a Ctrl-C, the time limit) may have done it.
         let up = |l: Vec<LvRow>| l.iter().any(|x| x.active() && x.full() == full);
         (NotActivated::Lvchange, lvs_rows(sys).is_none_or(up))
-    } else if r.thin() && sys.run("blockdev", &["--setro", &node(&full)]).is_none() {
+    } else if r.thin()
+        && !stays_open(sys, &full)
+        // (A Ctrl-C ends that look too.  And it only has to be let go then.)
+        && sys.stopped().is_none()
+        && sys.run("blockdev", &["--setro", &node(&full)]).is_none()
+    {
         (NotActivated::SetRo, true)
     } else {
         return Ok(());
@@ -1167,7 +1196,7 @@ fn record_path() -> String {
 
 /// Writes this dump's record: LVS (`VG/LV`), the thin pools (VG, LV) they
 /// bring up, and which process of which boot it is.
-fn write_record(sys: &Sys, lvs: Vec<String>, pools: &[(String, String)]) -> std::io::Result<()> {
+fn write_record(sys: &Sys, lvs: &[String], pools: &[(String, String)]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let me = std::process::id();
@@ -1176,17 +1205,48 @@ fn write_record(sys: &Sys, lvs: Vec<String>, pools: &[(String, String)]) -> std:
         .set("boot", sys.read_trim(BOOT_ID))
         .set("pid", me)
         .set("start", crate::sys::process_start(me))
-        .set("lvs", lvs)
+        .set("lvs", lvs.to_vec())
         .set("pools", pools)
         .build();
     crate::load::exec::mkdir_private(&sys.p(RUN_DIR))?;
+    // (Whole at any moment: it is written again while some are active.)
+    let path = sys.p(&record_path());
+    let new = path.with_extension("new");
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(sys.p(&record_path()))?
-        .write_all((v.compact() + "\n").as_bytes())
+        .open(&new)?
+        .write_all((v.compact() + "\n").as_bytes())?;
+    std::fs::rename(new, path)
+}
+
+/// Each record (`RECORD`) of this boot (another's says nothing), and whether
+/// its dump still runs.  (Not where its pid is this process's own: that has
+/// come round again.)
+fn dump_records(sys: &Sys) -> Vec<(String, Value, bool)> {
+    let boot = sys.read_trim(BOOT_ID);
+    let mut records = Vec::new();
+    for name in sys.list(RUN_DIR) {
+        let path = format!("{RUN_DIR}/{name}");
+        let Some(v) = name
+            .strip_prefix(RECORD)
+            .and_then(|_| sys.read(&path))
+            .and_then(|t| crate::json::parse(&t).ok())
+            .filter(|v| v.get_str("boot") == boot.as_deref())
+        else {
+            continue;
+        };
+        let live = v
+            .get_u64("pid")
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p != std::process::id())
+            .and_then(crate::sys::process_start)
+            .is_some_and(|s| v.get_str("start") == Some(s.as_str()));
+        records.push((path, v, live));
+    }
+    records
 }
 
 /// Lets go what a dump that was killed left active (`RECORD`), before this
@@ -1207,29 +1267,7 @@ fn leftovers(sys: &Sys, rows: &mut Vec<LvRow>) -> Vec<String> {
     if sys.exists(crate::source::STATE) {
         return Vec::new();
     }
-    let boot = sys.read_trim(BOOT_ID);
-    // Each record of this boot (another's says nothing), and whether its
-    // dump still runs.  (Not where its pid is this process's own: that has
-    // come round again.)
-    let mut records: Vec<(String, Value, bool)> = Vec::new();
-    for name in sys.list(RUN_DIR) {
-        let path = format!("{RUN_DIR}/{name}");
-        let Some(v) = name
-            .strip_prefix(RECORD)
-            .and_then(|_| sys.read(&path))
-            .and_then(|t| crate::json::parse(&t).ok())
-            .filter(|v| v.get_str("boot") == boot.as_deref())
-        else {
-            continue;
-        };
-        let live = v
-            .get_u64("pid")
-            .and_then(|p| u32::try_from(p).ok())
-            .filter(|&p| p != std::process::id())
-            .and_then(crate::sys::process_start)
-            .is_some_and(|s| v.get_str("start") == Some(s.as_str()));
-        records.push((path, v, live));
-    }
+    let mut records = dump_records(sys);
     // What a running dump has activated isn't another's to let go.
     records.sort_by_key(|(_, _, live)| !live);
     let mut stay: Vec<String> = Vec::new();
@@ -1308,9 +1346,11 @@ fn leftovers(sys: &Sys, rows: &mut Vec<LvRow>) -> Vec<String> {
 /// virtual machine's) is never touched, nor is any other on an LV or a ZFS
 /// volume.  Left alone too, as `Activated::left` says: what may be in use
 /// on another machine (a lock type, a cluster's group, one Proxmox gives as
-/// shared), an exported or partial group, another system's, and, with
-/// --only-disk (ONLY), a group with no disk of those.  Not a Qubes volatile
-/// volume, meant to be empty.
+/// shared), an exported or partial group, another system's, with
+/// --only-disk (ONLY), a group with no disk of those, and an LV that is
+/// active when its turn comes: a guest's by then, or, if the record of a dump
+/// that still runs names it, that dump's (`Activated::others`).  Not a Qubes
+/// volatile volume, meant to be empty.
 ///
 /// A thin LV brings its pool up with it, read-write, as any activation does
 /// (`thin_check` runs), and a pool nothing else uses goes with the last LV
@@ -1434,15 +1474,33 @@ pub(crate) fn activate_inactive<'a>(
         return act;
     }
     act.signals = sys.hold_signals();
-    match write_record(sys, now.iter().map(|r| r.full()).collect(), &act.pools) {
-        Ok(()) => act.recorded = true,
-        Err(e) => sys.warn(format!("{}: {e}: if this dump is killed, the LVs it activated stay active and read-only, and the next dump doesn't know them", record_path())),
-    }
+    let mut names: Vec<String> = now.iter().map(|r| r.full()).collect();
+    act.record(&names);
     for r in now {
+        let full = r.full();
+        // The device of one that a guest has taken since they were listed
+        // would be read-only under it.  (What is left is the moment between
+        // this look and the lvchange.  A Ctrl-C ends the look too, which
+        // says nothing then.)
+        let active = opens(sys, &full).is_some();
         if sys.stopped().is_some() {
             break;
         }
-        let full = r.full();
+        if active {
+            names.retain(|n| *n != full);
+            act.record(&names);
+            let theirs = dump_records(sys).iter().any(|(_, v, live)| {
+                let mut lvs = v.arr_at(&["lvs"]).iter();
+                *live && lvs.any(|l| l.as_str() == Some(full.as_str()))
+            });
+            if theirs {
+                act.others.push(full);
+            } else {
+                let why = "something else had activated them when the dump came to them (a guest's start, as like as not)";
+                act.left.insert(full, why.into());
+            }
+            continue;
+        }
         let opt = if r.skip() { "-ay -K" } else { "-ay" };
         let failed = match activate_one(sys, r) {
             Ok(()) => {
@@ -1478,7 +1536,8 @@ pub(crate) struct Activated<'a> {
     pub(crate) lvs: Vec<String>,
     /// Those of them with activation skip.
     skips: Vec<String>,
-    /// The thin ones of them, whose devices were set read-only.
+    /// The thin ones of them, whose devices were set read-only (but where
+    /// something had them open).
     thins: Vec<String>,
     /// Those it couldn't activate (each warned of), as `VG/LV`.
     failed: Vec<String>,
@@ -1503,6 +1562,17 @@ impl Activated<'_> {
     /// `raw_volumes`.
     pub(crate) fn names(&self) -> Vec<String> {
         self.lvs.iter().chain(&self.others).cloned().collect()
+    }
+
+    /// Writes this dump's record (`RECORD`): LVS, active for it or about to
+    /// be.
+    fn record(&mut self, lvs: &[String]) {
+        match write_record(self.sys, lvs, &self.pools) {
+            Ok(()) => self.recorded = true,
+            // (The one before is there still, whole, and names them all.)
+            Err(_) if self.recorded => {}
+            Err(e) => self.sys.warn(format!("{}: {e}: if this dump is killed, the LVs it activated stay active and read-only, and the next dump doesn't know them", record_path())),
+        }
     }
 
     /// Between two steps of the dump: Err once a stop signal has come, as
@@ -1591,7 +1661,7 @@ fn deactivate(sys: &Sys, lvs: &[String], thins: &[String]) -> Vec<String> {
             continue;
         }
         sys.warn(format!(
-            "{full}: activated read-only for the dump, and `lvchange -an` failed after it"
+            "{full}: activated for the dump, and `lvchange -an` failed after it"
         ));
         if thins.contains(full) && sys.run("blockdev", &["--setrw", &node(full)]).is_none() {
             sys.warn(format!(
@@ -1768,6 +1838,10 @@ pub(crate) mod sample {
         format!("  {vg}|{lv}|{attr}|{layout}|{pool}|{origin}|wz--n-||\n")
     }
 
+    /// After which command which LV (`VG/LV`) is active, and whether its
+    /// device is open and read-only.
+    type Change = (String, String, bool, bool);
+
     /// LVM with a state: lvs lists its LVs, and lvchange and blockdev
     /// change them, across the dumps that share it.  Any other command is
     /// FAKE's, whose `calls` and `stop_at` count for all.
@@ -1781,6 +1855,8 @@ pub(crate) mod sample {
         pub(crate) fails: Rc<RefCell<Vec<String>>>,
         /// The dump's record, which must name an LV before it is activated.
         pub(crate) record: Option<std::path::PathBuf>,
+        /// What others do meanwhile, one after the other.
+        pub(crate) meanwhile: Rc<RefCell<Vec<Change>>>,
     }
 
     /// The signals `Lvm` holds: given back when dropped, as `calls` says.
@@ -1793,6 +1869,23 @@ pub(crate) mod sample {
     }
 
     impl Lvm {
+        /// `meanwhile`'s next, if it comes after the last command.
+        fn meantime(&self) {
+            let mut next = self.meanwhile.borrow_mut();
+            if next.first().map(|m| &m.0) != self.fake.calls.borrow().last() || next.is_empty() {
+                return;
+            }
+            let (_, full, open, ro) = next.remove(0);
+            let mut all = self.lvs.borrow_mut();
+            let i = all.iter().position(|(n, ..)| *n == full).unwrap();
+            let thin = all[i].1.starts_with('V');
+            for (_, attr, _) in all.iter_mut().filter(|l| thin && l.1.starts_with('t')) {
+                attr.replace_range(4..5, "a");
+            }
+            all[i].1.replace_range(4..6, if open { "ao" } else { "a-" });
+            all[i].2 = ro;
+        }
+
         /// The active LVs.
         pub(crate) fn active(&self) -> Vec<String> {
             self.lvs
@@ -1806,6 +1899,7 @@ pub(crate) mod sample {
 
     impl Runner for Lvm {
         fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            self.meantime();
             let canned = self.fake.run(prog, args);
             let line = format!("{prog} {}", args.join(" "));
             let mut fails = self.fails.borrow_mut();
@@ -1855,6 +1949,16 @@ pub(crate) mod sample {
                     all[i].2 = args.contains(&"--config");
                     (!fail).then(String::new)
                 }
+                ("dmsetup", ["info", ..]) => Some(
+                    all.iter()
+                        .filter(|(_, attr, _)| &attr[4..5] == "a")
+                        .map(|(full, attr, _)| {
+                            let node = super::node(full);
+                            let name = node.rsplit('/').next().unwrap();
+                            format!("{name}:{}\n", u8::from(&attr[5..6] == "o"))
+                        })
+                        .collect(),
+                ),
                 ("blockdev", [what, node]) => {
                     let (_, _, ro) = all
                         .iter_mut()
@@ -2166,8 +2270,7 @@ mod tests {
     #[test]
     fn activated_until_dropped() {
         use crate::sys::FakeRunner;
-        let failed =
-            vec!["vg/lv: activated read-only for the dump, and `lvchange -an` failed after it"];
+        let failed = vec!["vg/lv: activated for the dump, and `lvchange -an` failed after it"];
         // Skipped and inactive (k at 9, no a at 4): activated, and
         // deactivated when the Activated goes.
         let r = || {
@@ -2288,6 +2391,7 @@ mod tests {
             lvs: lvm.lvs.clone(),
             fails: lvm.fails.clone(),
             record: Some(t.p(&record_path())),
+            meanwhile: lvm.meanwhile.clone(),
         };
         Sys::new(t.root(), Box::new(lvm), true)
     }
@@ -2309,6 +2413,9 @@ mod tests {
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
     }
+
+    /// The look at what is active and open.
+    const LOOK: &str = "dmsetup info -c --noheadings --separator : -o name,open";
 
     /// Two stopped guests' LVs and their pool, as Proxmox leaves them.
     const STOPPED: [(&str, &str, bool); 3] = [
@@ -2367,8 +2474,11 @@ mod tests {
                 "lvchange --activate n vg/lin".to_string(),
                 "lvchange --activate n vg/pool".to_string(),
                 "signals held".to_string(),
+                LOOK.to_string(),
                 on("vg/a", false, true),
+                LOOK.to_string(),
                 "blockdev --setro /dev/mapper/vg-a".to_string(),
+                LOOK.to_string(),
                 on("vg/lin", false, false),
             ]
         );
@@ -2435,7 +2545,7 @@ mod tests {
         let open = "LVM: an earlier dump left these active, and this one doesn't let them go, as something has them open: vg/a; close what uses them (they are read-only, so a guest started since can't write to them), then dump again";
         let rw = "LVM: an earlier dump left these active, and this one doesn't let them go, as they are read-write: vg/a; deactivate them (lvchange -an) if no guest needs them, then dump again";
 
-        let failed = "vg/a: activated read-only for the dump, and `lvchange -an` failed after it";
+        let failed = "vg/a: activated for the dump, and `lvchange -an` failed after it";
 
         // One that isn't let go is raw as the other, stays and is said, and
         // so does its record.  (The other isn't taken for active by a second
@@ -2519,6 +2629,24 @@ mod tests {
             assert_eq!(left, ["dump-lvs.x9"], "{tag}");
         }
 
+        // And one that such a dump activates only after this one has listed
+        // them, and hasn't set read-only yet: not a guest's.
+        if start.is_some() {
+            let files = [("dump-lvs.x9", live(both))];
+            let (t, lvm) = state_sys("qubes-stay-14", &STOPPED, &files);
+            let then = ("signals held".into(), "vg/a".into(), false, false);
+            lvm.meanwhile.borrow_mut().push(then);
+            let s = next_sys(&t, &lvm, None);
+            let a = activate_inactive(&s, &[], None, false);
+            assert_eq!(a.names(), ["vg/lin", "vg/a"]);
+            assert!(a.left.is_empty(), "{:?}", a.left);
+            drop(a);
+            assert_eq!(lvm.active(), ["vg/a", "vg/pool"]);
+            assert!(!lvm.lvs.borrow()[0].2);
+            assert_eq!(records(&t).len(), 1);
+            assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+        }
+
         // Another boot's, one cut short, no record, and one from before a
         // source was opened on the stick, whose LVs are read-only as well.
         for (tag, name, text, source) in [
@@ -2554,6 +2682,76 @@ mod tests {
         assert!(calls.borrow().is_empty(), "{calls:?}");
         assert_eq!(active.borrow()[0].1, "Vwi-a-tz--");
         assert_eq!(records(&t).len(), 1);
+    }
+
+    /// A guest that is started once the LVs are listed: its LV is active when
+    /// the dump comes to it, and is left as any running guest's: not
+    /// read-only, not let go, and not in the record.  Or it opens one that
+    /// the dump has just activated: that is the dump's, but read-write.
+    #[test]
+    fn what_a_guest_takes_meanwhile_is_left_to_it() {
+        let set = "blockdev --setro /dev/mapper/vg-a";
+        // The LV, and after which command it is active, open or read-only.
+        for (tag, lv, after, open, ro) in [
+            ("qubes-taken-1", "vg/a", "signals held", true, false),
+            ("qubes-taken-2", "vg/lin", "signals held", true, false),
+            ("qubes-taken-3", "vg/lin", set, false, false),
+            // (LVM's own permission: a template of Proxmox's.)
+            ("qubes-taken-4", "vg/lin", set, false, true),
+        ] {
+            let (t, lvm) = state_sys(tag, &STOPPED, &[]);
+            let then = (after.to_string(), lv.to_string(), open, ro);
+            lvm.meanwhile.borrow_mut().push(then);
+            let s = next_sys(&t, &lvm, None);
+            let act = activate_inactive(&s, &[], None, false);
+            let own = if lv == "vg/a" { "vg/lin" } else { "vg/a" };
+            assert_eq!(act.names(), [own], "{tag}");
+            assert!(act.left.contains_key(lv), "{tag}");
+            let rec = records(&t);
+            let lvs = rec[0].1.get("lvs").map(Value::compact).unwrap();
+            assert_eq!(rec.len(), 1, "{tag}");
+            assert_eq!(lvs, format!("[\"{own}\"]"), "{tag}");
+            drop(act);
+            assert!(records(&t).is_empty(), "{tag}");
+            assert!(s.warnings().is_empty(), "{tag}: {:?}", s.warnings());
+            // It is as the guest had it, and no command was given it.
+            let all = lvm.lvs.borrow();
+            let (_, attr, now_ro) = all.iter().find(|l| l.0 == lv).unwrap();
+            let state = if open { "ao" } else { "a-" };
+            assert_eq!((&attr[4..6], *now_ro), (state, ro), "{tag}");
+            let calls = lvm.fake.calls.borrow();
+            let on_it = |c: &String| c.ends_with(lv) || c.ends_with(&node(lv));
+            assert!(!calls.iter().any(on_it), "{tag}: {calls:?}");
+        }
+        // Udev has a new device open too, but only for a moment.
+        for (tag, guest) in [("qubes-taken-5", true), ("qubes-taken-6", false)] {
+            let (t, lvm) = state_sys(tag, &STOPPED, &[]);
+            let a = || "vg/a".to_string();
+            let mut then = vec![(on("vg/a", false, true), a(), true, false)];
+            then.extend((!guest).then(|| (LOOK.to_string(), a(), false, false)));
+            lvm.meanwhile.borrow_mut().extend(then);
+            let s = next_sys(&t, &lvm, None);
+            let act = activate_inactive(&s, &[], None, false);
+            assert_eq!(act.names(), ["vg/a", "vg/lin"], "{tag}");
+            assert_eq!(lvm.lvs.borrow()[0].2, !guest, "{tag}");
+            drop(act);
+            assert_eq!(lvm.active().is_empty(), !guest, "{tag}");
+            assert_eq!(records(&t).is_empty(), !guest, "{tag}");
+            assert_eq!(s.warnings().is_empty(), !guest, "{tag}");
+            assert!(!lvm.lvs.borrow()[0].2 || !guest, "{tag}");
+        }
+        // The record can't be written again: the one before does.
+        let (t, lvm) = state_sys("qubes-taken-7", &STOPPED, &[]);
+        let s = next_sys(&t, &lvm, None);
+        let mut act = activate_inactive(&s, &[], None, false);
+        let new = t.p(&record_path()).with_extension("new");
+        std::fs::create_dir(&new).unwrap();
+        act.record(&[]);
+        std::fs::remove_dir(new).unwrap();
+        assert!(records(&t)[0].1.compact().contains("vg/lin"));
+        drop(act);
+        assert!(records(&t).is_empty());
+        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
     }
 
     /// An activation that fails though it was done (it was ended halfway, or
@@ -2601,11 +2799,14 @@ mod tests {
     fn a_stop_lets_go() {
         let gone =
             "stopped by SIGINT: the logical volumes activated for the dump were let go".to_string();
-        // It comes before the first is activated; then with the first; and
+        // It comes before the first is activated; then ends the look at that
+        // one, which says nothing of a guest then; then with the first; and
         // so again, where the first try to let that one go is ended too.
         let (first, off) = (on("vg/a", false, true), "lvchange --activate n vg/a");
+        let look = || LOOK.to_string();
         for (tag, at, lvs, fails) in [
             ("qubes-stop-1", sample::PVS.to_string(), vec![], None),
+            ("qubes-stop-6", look(), vec![], Some(look())),
             ("qubes-stop-2", first.clone(), vec!["vg/a"], None),
             ("qubes-stop-4", first, vec!["vg/a"], Some(off.to_string())),
         ] {
@@ -2618,6 +2819,9 @@ mod tests {
             assert_eq!(a.go_on(), Err(gone.clone()), "{tag}");
             assert!(lvm.active().is_empty(), "{tag}: {:?}", lvm.active());
             assert!(records(&t).is_empty(), "{tag}");
+            // Nor is a device set read-only once it has come.
+            let calls = lvm.fake.calls.borrow().join("\n");
+            assert!(!calls.contains("--setro"), "{tag}: {calls}");
             // Once is enough: nothing more is run.
             let n = lvm.fake.calls.borrow().len();
             assert_eq!(a.let_go(), Err(gone.clone()), "{tag}");

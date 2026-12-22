@@ -65,7 +65,7 @@ fn qubes_thin_usage_from_one_dmsetup() {
     let dmsetup: Vec<String> = calls
         .borrow()
         .iter()
-        .filter(|c| c.starts_with("dmsetup "))
+        .filter(|c| c.starts_with("dmsetup status"))
         .cloned()
         .collect();
     assert_eq!(dmsetup, vec!["dmsetup status"]);
@@ -470,15 +470,19 @@ fn inactive_lvs_read() {
         !w.iter().any(|x| x.contains("refuses this layout")),
         "{w:?}"
     );
-    // The thin one's device set read-only right after its lvchange.
+    // The thin one's device set read-only right after its lvchange, and a
+    // look whether something has it open.
     let all = calls.borrow().clone();
     let ro = all
         .iter()
         .position(|c| c == "blockdev --setro /dev/mapper/qubes_dom0-vm--vault--private")
         .unwrap();
     assert_eq!(
-        all[ro - 1],
-        "lvchange --activate y qubes_dom0/vm-vault-private"
+        all[ro - 2..ro],
+        [
+            "lvchange --activate y qubes_dom0/vm-vault-private",
+            "dmsetup info -c --noheadings --separator : -o name,open"
+        ]
     );
     // Activated before anything is read, let go at the end, in order.
     let changes: Vec<String> = calls
@@ -504,7 +508,7 @@ fn inactive_lvs_read() {
         calls
             .borrow()
             .iter()
-            .position(|c| c.starts_with("dmsetup"))
+            .position(|c| c.starts_with("dmsetup status"))
             .unwrap()
             > calls
                 .borrow()

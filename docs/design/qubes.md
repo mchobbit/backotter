@@ -587,6 +587,19 @@ references are to files and functions.
   down with its last thin LV, and one that was down and stays up is
   deactivated. On Qubes all the LVs are normally active (its snapshots are
   `-kn`, Q0), so this does nothing; a volatile volume is never activated.
+  A guest that is started while they are activated (2026-12-22): each LV is
+  looked at again (`dmsetup info`) just before its `lvchange`, and one that
+  is active by then is left as any running guest's: not let go, not in the
+  record. Activated once more, its device would be read-only under that
+  guest: by `--setro`, or, a linear one's, by a new table (by its source, LVM
+  skips an active LV only where its mode is what `read_only_volume_list` asks
+  for; not tried). But if the record of a dump that still runs names it, it
+  is that dump's, which began at the same time: raw here too. A thin one that
+  something keeps open for a second before its `--setro` stays read-write;
+  it is the dump's as the others are, but LVM doesn't let it go while it is
+  open. (Udev looks into a new device too, and closes it.) After a stop
+  signal (a Ctrl-C ends a look as well) nothing more is activated or set
+  read-only. The moment between a look and the command is left.
 - **A dump that is ended early** (2026-12-22; before that it left them
   active, and the next dump took one with a plain filesystem for a running
   guest's: not in the backup, made empty by a restore, without a word).

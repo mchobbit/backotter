@@ -566,6 +566,12 @@ passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
 cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
 (`kept_header_requirement`).
 
+A volume group whose LVM metadata the dump couldn't read on any of its PVs
+(a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of
+it, and where a filesystem in it was mounted, `plan` refuses the layout and
+names the PV and the reason.  Dumps made before number-like names (`100`,
+`2024`) were read lack the groups that have one: dump and back up again.
+
 A filesystem the source had mounted where no fstab line mounts anything (a
 mount by hand, a `.mount` unit), on a device load formats, is mounted at
 its `backup_sources` path for the restore too, read-write whatever the

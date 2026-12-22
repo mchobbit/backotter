@@ -1247,6 +1247,39 @@ impl OnMark {
 }
 
 impl Builder<'_> {
+    /// Beside the refusal of source device SRC, which nothing makes: why,
+    /// where it's an LV whose volume group the dump lacks and LVM metadata
+    /// couldn't be read.  Every such PV is named, once a plan: the group can
+    /// have been on several.
+    fn unread_vg_problem(&mut self, src: &str) {
+        let vgs = self.layout.arr(&["storage", "lvm", "volume_groups"]);
+        let Some(vg) = self
+            .layout
+            .device(src)
+            .filter(|d| d.str_at(&["dm", "target"]) == Some("lvm"))
+            .and_then(|d| d.str_at(&["dm", "vg"]))
+            .filter(|vg| !vgs.iter().any(|g| g.str_at(&["name"]) == Some(*vg)))
+        else {
+            return;
+        };
+        let pvs: Vec<String> =
+            crate::probe::lvm::unread_pvs(super::layout::all_devices(&self.layout.v), vgs)
+                .into_iter()
+                .map(|(d, why)| {
+                    let n = d.str_at(&["name"]).unwrap_or_default();
+                    format!("{} ({why})", super::unrecognised::called(d, n))
+                })
+                .collect();
+        if pvs.is_empty() {
+            return;
+        }
+        let p = format!(
+            "volume group {vg} isn't in this layout: the dump couldn't read the LVM metadata on {}; if the source still runs, dump it and back up again with this version of bko-holt; if not, make the group by hand (its description may be in the backup's /etc/lvm/backup) and restore the files into it",
+            pvs.join(", ")
+        );
+        self.problem_once(p);
+    }
+
     /// The source disks source device SRC sits on: the disk itself, the
     /// disk of one of its partitions (a BSD label's too), what assemble
     /// made it on (under), else its slaves' (md members, device-mapper).
@@ -3896,6 +3929,7 @@ impl Builder<'_> {
                 "{what} sits on {}, which nothing in this layout makes (an unmapped disk?)",
                 missing.join(", ")
             ));
+            missing.iter().for_each(|m| self.unread_vg_problem(m));
         }
         // Before any command of the stage: all the containers it clears.
         if !self.kept.is_empty() {
@@ -7246,6 +7280,7 @@ impl Builder<'_> {
                     self.problems.push(format!(
                         "{src} holds {ty}, but nothing in this layout makes {src}"
                     ));
+                    self.unread_vg_problem(&src);
                 }
                 continue;
             };

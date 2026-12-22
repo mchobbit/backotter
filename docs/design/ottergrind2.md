@@ -308,13 +308,16 @@ and minimizer for free); those that need real file systems run from
 | P5 time | `tz::parse_utc` and `Rule::parse` (overlay) against glibc: Python sets `TZ=RULE` and calls `time.tzset()` (zoneinfo cannot read a bare POSIX TZ string), for random instants | fuzz target writes cases, host compares |
 | P6 tables | `writetable` then `parttable::read_table` gives back the geometry; the same image read by `sfdisk --json` and `sgdisk -p` agrees | host, sparse files in RAM, as m |
 | P7 mkfs grinder | random mkfs options (ext2/3/4, xfs, btrfs, vfat, exfat, f2fs, swap, LUKS1/2 headers) on sparse files, as m, no loop device, no root (as realtools.rs:2-4); our `probe_all` UUID, label, block size, features equal `blkid -p`, `dumpe2fs -h`, `xfs_db`, `btrfs inspect-internal dump-super`, `cryptsetup luksDump`. md and LVM (random `mdadm --create` and `vgcreate`/`lvcreate` options) run on the fault guest's scratch disks (§4.4; a resync fills its members, inside the scratch cap), compared with `mdadm --examine` and `pvs`/`vgs`: on a host, udev would assemble and activate them | host, `/mnt/bko-ram`; md/LVM in the fault guest |
-| P8 `[bb]` tree parity | a seeded tree generator (below), backed up and restored in 4 directions (restic-bko→restic-bko, rustic-bko→rustic-bko, both crosses); `fsmeta.py compare` source vs restore is empty; `rt_nodes` of the two tools' snapshots agree | host, as root, source and target on loop images of the same fs in `/mnt/bko-ram` (fs_roundtrip.py's mkfs table); loops found by backing file (`losetup -j`) |
-| P9 `[bb]` boundary values | P8 with the generator pinned to boundaries: sizes 0, 1, chunker and pack edges ±1, holes at 4 KiB and 1 MiB edges, mtimes 0, −1 s, −1 ns, 2^31−1, 2^31, 2^32, each fs's max, nsec 999,999,999; uids 0, 65534, 2^31−1, 2^32−2, unnamed; xattr names of 1 and 255 bytes, values of 0 and 64 KiB | host |
+| P8 `[bb]` tree parity | a seeded tree generator (below), backed up and restored in 4 directions (restic-bko→restic-bko, rustic-bko→rustic-bko, both crosses); `fsmeta.py compare` source vs restore is empty; `rt_nodes` of the two tools' snapshots agree | host, as root, source and target on loop images of the same fs in `/mnt/bko-ram` (fs_roundtrip.py's mkfs table, ext4's block size said, 4 KiB: mke2fs gives images this small 1 KiB); loops found by backing file (`losetup -j`) |
+| P9 `[bb]` boundary values | P8 with the generator pinned to boundaries: sizes 0, 1, chunker and pack edges ±1, holes at 4 KiB and 1 MiB edges, mtimes 0, −1 s, −1 ns, 2^31−1, 2^31, 2^32, each fs's max, nsec 999,999,999; uids 0, 65534, 2^31−1, 2^32−2, unnamed; xattr names of 1 and 255 bytes, values of 0 and 64 KiB (ext4 and btrfs: the most they hold, 4,040 and 16,222 bytes) | host |
 
 **The tree generator** (`og2lib/trees.py`) generalizes BackShot2's content
 drift (bs2lib/content.py, ~165 inodes): `content.plant()` plus a per-entry
 draw of every P9 value the fs can hold (`FS_CAN`); a tree is `{seed,
 generator, fs, entries[]}`, replayed from `entries` (backshot2.md:105-128).
+What an fs's limits take from a tree (values cut to fit ext4's xattr block,
+entries past a documented limit refused) is counted in parity.json's
+`limits`; any other planting failure is HARNESS.
 Parity is a courtesy (CLAUDE.md:33-34): node-value and fsmeta differences
 are findings, byte-level or dedup ones are not. Every P8/P9 finding is a
 fork item; one in og2's generator, runner or oracle is og2's, fixed.

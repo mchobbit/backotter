@@ -20,12 +20,18 @@ boundaries among them; boundary=True is P9: every value drawn from the boundary 
 the chunker's and pack edges +-1; holes at 4 KiB and 1 MiB edges; mtimes 0, -1 s, -1 ns, 2^31-1,
 2^31, 2^32, FS's max, nsec 999999999; uids and gids 0, 65534, 2^31-1, 2^32-2 and an unnamed one;
 xattr names of 1 and 255 bytes, values of 0 bytes and FS's max (64 KiB where it holds it)), each
-boundary value at least once a tree; the seed says which entries carry which.
+boundary value at least once a tree; the seed says which entries carry which.  Every P8 tree has an
+empty-valued user.* xattr.  Nothing drawn is past what FS holds (FS_CAN, xattr_room()); an xattr
+value cut shorter than its draw, because the inode's other xattrs share ext4's one block, is
+counted in the tree's "cut" ({"xattr-value": N}), never dropped unsaid.
 
 plant(root, tree): makes the entries under ROOT (as root on a grind host: `sudo -n python3
-trees.py plant TREE.json ROOT`, which prints {"fails": [...]} and exits 1 when anything failed:
-the harness's own problem, HARNESS).  restrict() cuts a tree down to what an unprivileged planter
-and the tests' stand-in filesystem hold (no owners, devices or flags; the Mac's limits).
+trees.py plant TREE.json ROOT`, which prints {"fails": [...], "refused": [...]} and exits 1 when
+anything failed: the harness's own problem, HARNESS).  "refused" (not a failure, but counted by the
+runner): an entry past FS's documented limit (a case written by hand or by an older generator) that
+the filesystem refused with that limit's errno; the same errno for an entry within it is a
+failure.  restrict() cuts a tree down to what an unprivileged planter and the tests' stand-in
+filesystem hold (no owners, devices or flags; the Mac's limits).
 
 Shrinker(still_fails).shrink(tree): bs2lib/shrink.py's shape for a minimize job: delta-debug the
 entries (halves, then singles) while STILL_FAILS(tree) (the same SIG fails), then each number
@@ -43,7 +49,7 @@ import stat
 import struct
 import sys
 
-GENERATOR = "og2-trees-1"
+GENERATOR = "og2-trees-2"
 
 KIB, MIB = 1 << 10, 1 << 20
 CHUNK_MIN, CHUNK, CHUNK_MAX = 512 * KIB, 1 * MIB, 8 * MIB      # restic's and rustic's chunker
@@ -53,31 +59,91 @@ NSEC_MAX = NS - 1
 PLAIN_MTIME_NS = 1_700_000_000 * NS
 UNNAMED_ID = 54321                                              # no farm host names it
 
-# What each filesystem holds, as the farm hosts make them (fs_roundtrip.py's mkfs table: ext4 with
-# 256-byte inodes, xfs with bigtime, btrfs with 16 KiB nodes).
+# What each filesystem holds, as parity.MKFS makes them (fs_roundtrip.py's table: ext4 with 256-byte
+# inodes, xfs with bigtime, btrfs with 16 KiB nodes; and ext4's block size said, EXT4_BLOCK:
+# mke2fs.conf's "small" type gives an image under 512 MiB, as image_bytes()'s are, 1 KiB blocks, and
+# so symlinks of at most 1,023 bytes and 988 bytes of xattrs).  Probed on clementi (Linux 7.2.12,
+# 2026-12-22): each limit below is the longest taken, one byte more is refused (REFUSALS' errno).
 #   mtime_min_s/max_s  ext4's 34-bit seconds (-2^31 .. 2446-05-10); XFS bigtime (-2^31 ..
-#                      2486-07-02); btrfs's are signed 64-bit, past what a snapshot's RFC 3339 time
+#                      2486-07-02T20:20:24Z; a later one is set to it, unsaid); btrfs's are signed 64-bit, past what a snapshot's RFC 3339 time
 #                      says, so its max here is 9999-12-31T23:59:59Z (both tools' JSON limit).
-#   xattr_value_max    ext4 keeps an inode's xattrs in it and one block (no ea_inode in the mkfs
-#                      table): a value under 4 KiB less the headers; btrfs one leaf item (16 KiB
-#                      node less headers and the name); xfs 64 KiB (XATTR_SIZE_MAX).
-#   xattr_total_max    the bytes of names and values one ext4 inode holds (its block); others none.
-#   symlink_max        the longest target: ext4 a block less one; xfs XFS_SYMLINK_MAXLEN less one
-#                      (it refuses pathlen >= 1024); btrfs at a 16 KiB node:
-#                      PATH_MAX less the NUL (its inline item holds more).
+#   xattr_value_max    the longest value under a name of 1 to 4 bytes after "user." (btrfs: 1);
+#                      xattr_room() says it for any name.  ext4 keeps an inode's xattrs in the
+#                      inode and one block (no ea_inode in the mkfs table; EXT4_XATTRS, below); btrfs
+#                      in one leaf item (BTRFS_XATTR); xfs 64 KiB (the VFS's XATTR_SIZE_MAX).
+#   xattr_total_max    what all of an inode's xattrs may take together, by xattr_cost(): ext4's one
+#                      block; the others none.
+#   symlink_max        the longest target: ext4 a block less the NUL (ext4_symlink(); PATH_MAX less
+#                      its NUL is the same 4,095); xfs XFS_SYMLINK_MAXLEN less one (it refuses
+#                      pathlen >= 1024); btrfs at a 16 KiB node PATH_MAX less the NUL (its inline
+#                      item holds more).
+EXT4_BLOCK = 4096
+EXT4_XATTRS = EXT4_BLOCK - 32 - 4       # the block less ext4_xattr_header and the end mark (fs/ext4/xattr.c)
+# BTRFS_MAX_XATTR_SIZE, name and value: a 16 KiB node less btrfs_header, btrfs_item and btrfs_dir_item.
+BTRFS_XATTR = 16384 - 101 - 25 - 30
 FEATURES = frozenset(("xattr", "acl", "caps", "chattr", "pre1970", "post2038", "nodes", "rawnames"))
 FS_CAN = {
     "ext4": {"features": FEATURES, "mtime_min_s": -(1 << 31), "mtime_max_s": 15032385535, "nsec": True,
-             "uid_max": (1 << 32) - 2, "name_max": 255, "xattr_name_max": 255, "xattr_value_max": 3800,
-             "xattr_total_max": 3900, "symlink_max": 4095},
-    "xfs": {"features": FEATURES, "mtime_min_s": -(1 << 31), "mtime_max_s": 16299260425, "nsec": True,
+             "uid_max": (1 << 32) - 2, "name_max": 255, "xattr_name_max": 255, "xattr_value_max": EXT4_XATTRS - 20,
+             "xattr_total_max": EXT4_XATTRS, "symlink_max": EXT4_BLOCK - 1},
+    "xfs": {"features": FEATURES, "mtime_min_s": -(1 << 31), "mtime_max_s": 16299260424, "nsec": True,
             "uid_max": (1 << 32) - 2, "name_max": 255, "xattr_name_max": 255, "xattr_value_max": 65536,
             "xattr_total_max": None, "symlink_max": 1023},
     "btrfs": {"features": FEATURES, "mtime_min_s": -(1 << 31), "mtime_max_s": 253402300799, "nsec": True,
-              "uid_max": (1 << 32) - 2, "name_max": 255, "xattr_name_max": 255, "xattr_value_max": 15700,
+              "uid_max": (1 << 32) - 2, "name_max": 255, "xattr_name_max": 255, "xattr_value_max": BTRFS_XATTR - 6,
               "xattr_total_max": None, "symlink_max": 4095},
 }
 FSES = tuple(FS_CAN)
+# The errnos a filesystem refuses an entry past those limits with.
+REFUSALS = {"symlink": (errno.ENAMETOOLONG,), "xattr": (errno.ENOSPC, errno.E2BIG, errno.ERANGE)}
+
+
+def _up4(n):
+    return (n + 3) // 4 * 4
+
+
+def xattr_cost(fs, name, n):
+    """What an xattr NAME of N bytes takes of FS's xattr_total_max (ext4: a 16-byte entry, the name
+    less its namespace, and the value, each padded to 4 bytes); 0 where there is none."""
+    if not FS_CAN[fs]["xattr_total_max"]:
+        return 0
+    ns, _, rest = name.partition(".")
+    b = rest if ns in ("user", "trusted", "security") else name
+    return 16 + _up4(len(b.encode("utf-8", "surrogateescape"))) + _up4(n)
+
+
+def xattr_room(fs, name):
+    """The longest value FS holds under NAME on an inode with no other xattrs."""
+    if fs == "ext4":
+        return EXT4_XATTRS - xattr_cost(fs, name, 0)
+    if fs == "btrfs":
+        return BTRFS_XATTR - len(name.encode("utf-8", "surrogateescape"))
+    return FS_CAN[fs]["xattr_value_max"]
+
+
+def fit_xattrs(fs, want):
+    """WANT ({name: value length}) cut to what one FS inode holds together, the longest cut first and no
+    name dropped.  All are counted against ext4's block, though it puts what fits into the inode:
+    which ones those are depends on the order they are set in, and a restore's order is its own."""
+    out = {n: min(ln, xattr_room(fs, n)) for n, ln in want.items()}
+    total = FS_CAN[fs]["xattr_total_max"]
+    if total:
+        free = total - sum(xattr_cost(fs, n, 0) for n in out)
+        for n in sorted(out, key=lambda n: (out[n], n)):
+            out[n] = max(0, min(out[n], free))
+            free -= _up4(out[n])
+    return out
+
+
+def xattrs_fit(fs, xattrs):
+    """Whether FS holds an entry's XATTRS ({name: VALUE}), in whichever order they are set."""
+    can = FS_CAN[fs]
+    lens = {n: xlen(v) for n, v in xattrs.items()}
+    return (all(len(n.encode("utf-8", "surrogateescape")) <= can["xattr_name_max"] and ln <= xattr_room(fs, n)
+                for n, ln in lens.items())
+            and (not can["xattr_total_max"]
+                 or sum(xattr_cost(fs, n, ln) for n, ln in lens.items()) <= can["xattr_total_max"]))
+
 
 BOUNDARY_SIZES = (0, 1, CHUNK_MIN - 1, CHUNK_MIN, CHUNK_MIN + 1, CHUNK - 1, CHUNK, CHUNK + 1,
                   CHUNK_MAX - 1, CHUNK_MAX + 1, PACK - 1, PACK + 1)
@@ -102,11 +168,8 @@ def boundary_xattrs(fs):
     """[(name, VALUE)]: names of 1 and 255 bytes, values of 0 bytes and FS's max."""
     can = FS_CAN[fs]
     long_name = "user." + "n" * (can["xattr_name_max"] - 5)
-    vmax = can["xattr_value_max"]
-    if can["xattr_total_max"]:
-        vmax = min(vmax, can["xattr_total_max"] - 16 - 8)
     return [("user.x", ""), ("user.y", "a5"), (long_name, ""), (long_name, "5a" * 3),
-            ("user.m", {"len": vmax, "fill": 7})]
+            ("user.m", {"len": xattr_room(fs, "user.m"), "fill": 7})]
 
 
 # --- values ---------------------------------------------------------------------------------------
@@ -253,6 +316,7 @@ class _Gen:
         self.rng = random.Random(f"og2-trees:{GENERATOR}:{fs}:{int(self.boundary)}:{seed}")
         self.out = []
         self.paths = set()
+        self.cut = {}
 
     def add(self, kind, path, **kw):
         if path in self.paths:
@@ -295,23 +359,21 @@ class _Gen:
         return r.choice(BOUNDARY_MODES if self.boundary else
                         [0o644, 0o600, 0o755, 0o4755, 0o2711, 0o777, 0o640, 0o444])
 
-    def xattrs(self, total=None):
+    def xattrs(self):
         """1-3 user.* xattrs: names of 1..250 bytes after the namespace, values 0..FS's max."""
         r, can = self.rng, self.can
-        out = {}
-        budget = can["xattr_total_max"] or (1 << 30)
+        want = {}
         for _ in range(r.randrange(1, 4)):
             n = "user." + self.name(r.choice([1, 1, r.randrange(2, 30), r.randrange(30, can["xattr_name_max"] - 4)])).decode()
             n = n[:can["xattr_name_max"]]
             x = r.random()
-            ln = 0 if x < 0.3 else 1 if x < 0.4 else r.randrange(2, 200) if x < 0.9 else can["xattr_value_max"]
-            room = budget - len(n) - 24
-            if room < 0 or n in out:
-                continue
-            ln = min(ln, room)
-            budget -= len(n) + ln + 24
-            out[n] = {"len": ln, "fill": r.randrange(1 << 30)} if ln > 256 else data(r.randrange(1 << 30), ln).hex()
-        return out
+            want[n] = 0 if x < 0.3 else 1 if x < 0.4 else r.randrange(2, 200) if x < 0.9 else xattr_room(self.fs, n)
+        got = fit_xattrs(self.fs, want)
+        cut = sum(1 for n in want if got[n] < want[n])
+        if cut:
+            self.cut["xattr-value"] = self.cut.get("xattr-value", 0) + cut
+        return {n: {"len": ln, "fill": r.randrange(1 << 30)} if ln > 256 else data(r.randrange(1 << 30), ln).hex()
+                for n, ln in got.items()}
 
 
 def generate(seed, fs, boundary=False):
@@ -401,6 +463,10 @@ def generate(seed, fs, boundary=False):
         else:
             for e in r.sample(xs, min(len(xs), r.randrange(4, 9))):
                 e["xattrs"] = g.xattrs()
+            named = [e for e in xs if e.get("xattrs")]
+            if not any(xlen(v) == 0 for e in named for v in e["xattrs"].values()):
+                e = r.choice(named)
+                e["xattrs"][r.choice(sorted(e["xattrs"]))] = ""
     plain = [e for e in xs if e["kind"] == "file" and not e.get("xattrs")]
     if "acl" in feats and plain:
         for e in r.sample(plain, min(2, len(plain))):
@@ -417,7 +483,7 @@ def generate(seed, fs, boundary=False):
         for e, fl in zip(r.sample(cand, min(2, len(cand))), ("i", "a")):
             e["flags"] = fl
     return {"v": 1, "generator": GENERATOR, "seed": seed, "fs": fs, "boundary": bool(boundary),
-            "prop": "P9" if boundary else "P8", "entries": g.out}
+            "prop": "P9" if boundary else "P8", "cut": g.cut, "entries": g.out}
 
 
 def sizes(tree):
@@ -582,12 +648,32 @@ def _err(x):
     return f"{errno.errorcode.get(x.errno, x.errno)} {x.strerror}"
 
 
-def plant(root, tree, fake_xattrs=False):
+def _pwrite(fd, b, pos):
+    """All of B at POS: a disk that fills up takes a part and says ENOSPC only at the next write."""
+    v = memoryview(b)
+    while v:
+        n = os.pwrite(fd, v, pos)
+        v, pos = v[n:], pos + n
+
+
+def _refusal(fs, what, e, x):
+    """Whether FS's documented limit explains X, the OSError of making E's symlink or an xattr of it."""
+    if fs not in FS_CAN or x.errno not in REFUSALS[what]:
+        return False
+    if what == "symlink":
+        return len(e["to"]) // 2 > FS_CAN[fs]["symlink_max"]
+    return not xattrs_fit(fs, e["xattrs"])
+
+
+def plant(root, tree, fake_xattrs=False, refused=None):
     """Makes TREE's entries under ROOT: [(index, why)] of what it couldn't (the harness's own
-    problem).  Order as content.plant(): make, chown, chmod, xattrs, times deepest first (making a
-    child moves its directory's mtime), inode flags last.  FAKE_XATTRS: the tests' table."""
+    problem).  REFUSED: a list for the [(index, "symlink" or "xattr", why)] of what is past the
+    documented limits of the tree's fs and it refused (without the list, failures too).  Order as
+    content.plant(): make, chown, chmod, xattrs, times deepest first (making a child moves its
+    directory's mtime), inode flags last.  FAKE_XATTRS: the tests' table."""
     import fcntl
     entries = tree["entries"] if isinstance(tree, dict) else tree
+    fs = tree.get("fs") if isinstance(tree, dict) and refused is not None else None
     dirs = _Dirs(root)
     fails, made = [], []
     fx = FakeXattrs(root) if fake_xattrs else None
@@ -607,7 +693,7 @@ def plant(root, tree, fake_xattrs=False):
                         pos = 0
                         for off, ln in sorted(e.get("holes") or []) + [[e["size"], 0]]:
                             if off > pos:
-                                os.pwrite(f, data(e["fill"] + pos, off - pos), pos)
+                                _pwrite(f, data(e["fill"] + pos, off - pos), pos)
                             pos = max(pos, off + ln)
                     finally:
                         os.close(f)
@@ -624,7 +710,12 @@ def plant(root, tree, fake_xattrs=False):
                              os.makedev(*e["rdev"]), dir_fd=fd)
             made.append(e)
         except OSError as x:
-            fails.append((e["i"], f"{k} {rel[:60]!r}: {_err(x)}"))
+            why = f"{k} {rel[:60]!r}: {_err(x)}"
+            if k == "symlink" and _refusal(fs, "symlink", e, x):
+                refused.append((e["i"], "symlink", f"{why} ({len(e['to']) // 2} bytes, {fs} holds "
+                                                   f"{FS_CAN[fs]['symlink_max']})"))
+            else:
+                fails.append((e["i"], why))
     for e in made:
         rel = bytes.fromhex(e["path"])
         k = e["kind"]
@@ -643,7 +734,12 @@ def plant(root, tree, fake_xattrs=False):
                             | (os.O_DIRECTORY if k == "dir" else 0), dir_fd=fd)
                 try:
                     for n, v in xs.items():
-                        os.setxattr(o, n, xval(v))
+                        try:
+                            os.setxattr(o, n, xval(v))
+                        except OSError as x:
+                            if not _refusal(fs, "xattr", e, x):
+                                raise
+                            refused.append((e["i"], "xattr", f"{n[:40]} ({xlen(v)} bytes) of {k} {rel[:60]!r}: {_err(x)}"))
                 finally:
                     os.close(o)
         except OSError as x:
@@ -788,8 +884,9 @@ def main(argv):
         if probs:
             print(json.dumps({"fails": [[-1, p] for p in probs]}))
             return 2
-        fails = plant(argv[2], tree, fake_xattrs="--fake-xattrs" in argv[3:])
-        print(json.dumps({"fails": fails}))
+        refused = []
+        fails = plant(argv[2], tree, fake_xattrs="--fake-xattrs" in argv[3:], refused=refused)
+        print(json.dumps({"fails": fails, "refused": refused}))
         return 1 if fails else 0
     if len(argv) >= 3 and argv[0] == "generate":
         print(json.dumps(generate(int(argv[1]), argv[2], "--boundary" in argv[3:]), indent=1))

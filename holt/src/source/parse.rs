@@ -333,6 +333,14 @@ pub fn lvm_report(text: &str, kind: &str) -> Result<Vec<BTreeMap<String, String>
     }
 }
 
+/// The device's own ID in `btrfs inspect-internal dump-super`'s output.
+pub fn btrfs_devid(out: &str) -> Option<u64> {
+    out.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next()? == "dev_item.devid").then(|| w.next()?.parse().ok())?
+    })
+}
+
 /// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
 pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
     r.get("vg_attr").and_then(|a| a.chars().nth(2)) == Some('x')

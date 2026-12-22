@@ -920,6 +920,8 @@ impl<'a> Opener<'a> {
     fn md_layer(&mut self) -> R<()> {
         // UUID -> (members with their event counts, the export of the first).
         let mut groups: Vec<MdGroup> = Vec::new();
+        // Each member, its own ID and its event count.
+        let mut ids: Vec<(String, String, u64)> = Vec::new();
         let cands: Vec<String> = self
             .devs
             .iter()
@@ -946,6 +948,16 @@ impl<'a> Opener<'a> {
                 None => parse::examine_events(&self.cmd(&["mdadm", "--examine", &m]).stdout)
                     .unwrap_or(0),
             };
+            let id = ex.get("MD_DEV_UUID").cloned().unwrap_or_default();
+            // `mdadm --assemble` takes one of two, and says nothing.  (With
+            // other event counts the lower is stale, and named.)
+            if let Some((a, ..)) = ids
+                .iter()
+                .find(|(_, i, e)| !id.is_empty() && *i == id && *e == events)
+            {
+                return Err(self.twice("md_unhandled", a, &m, "RAID member"));
+            }
+            ids.push((m.clone(), id, events));
             match groups.iter_mut().find(|g| g.0 == uuid) {
                 Some(g) => g.1.push((m, events)),
                 None => groups.push((uuid, vec![(m, events)], ex)),
@@ -2259,6 +2271,13 @@ impl<'a> Opener<'a> {
 
     // ZFS ------------------------------------------------------------------
 
+    /// The pool member DEV's own ID, from its first label.
+    fn zfs_vdev(&self, dev: &str) -> Option<String> {
+        let b = self.h.read_dev(dev, 512 << 10)?;
+        let c = crate::probe::zfs::probe(&crate::bytes::MemSource(b))?;
+        c.details.build().get_str("vdev_guid").map(str::to_string)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn zfs_layer(&mut self) -> R<()> {
         let members: Vec<String> = self
@@ -2269,6 +2288,22 @@ impl<'a> Opener<'a> {
             .collect();
         if members.is_empty() {
             return Ok(());
+        }
+        // `zpool import` takes one of two devices with one label, and says
+        // nothing.  (A disk's label may be its last partition's too.)
+        let mut seen: Vec<(&String, String)> = Vec::new();
+        for m in &members {
+            let Some(id) = self.zfs_vdev(m) else {
+                continue;
+            };
+            let on = |a: &str, b: &String| self.dev(a).is_some_and(|d| d.children.contains(b));
+            if let Some((a, _)) = seen
+                .iter()
+                .find(|(a, i)| *i == id && !on(a, m) && !on(m, a))
+            {
+                return Err(self.twice("pool_import_failed", a, m, "ZFS pool member"));
+            }
+            seen.push((m, id));
         }
         let mut dargs: Vec<&str> = Vec::new();
         for m in &members {
@@ -2523,15 +2558,9 @@ impl<'a> Opener<'a> {
         if members.is_empty() {
             return Ok(());
         }
-        if let Err(o) = self.act(Step::BtrfsScan, &["btrfs", "device", "scan", "--forget"])? {
-            return refuse(
-                "command_failed",
-                format!("btrfs device scan --forget: {}", o.why()),
-            );
-        }
-        for (m, _) in &members {
-            self.must("command_failed", &["btrfs", "device", "scan", m])?;
-        }
+        // The kernel takes one of two devices with one ID, whichever: looked
+        // at before it is told of them.
+        let mut supers: Vec<(&String, &String, Option<u64>, crate::rolog::BtrfsSuper)> = Vec::new();
         for (m, uuid) in &members {
             let out = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
             let Some(sb) = crate::rolog::parse_dump_super(&out.stdout) else {
@@ -2541,6 +2570,26 @@ impl<'a> Opener<'a> {
                     format!("{m}'s btrfs superblock can't be read: {}", out.why()),
                 );
             };
+            let id = parse::btrfs_devid(&out.stdout);
+            if let Some((a, ..)) = supers
+                .iter()
+                .find(|(_, _, i, s)| s.fsid == sb.fsid && *i == id)
+            {
+                let what = format!("device of btrfs {uuid}");
+                return Err(self.twice("btrfs_copies", a, m, &what));
+            }
+            supers.push((m, uuid, id, sb));
+        }
+        if let Err(o) = self.act(Step::BtrfsScan, &["btrfs", "device", "scan", "--forget"])? {
+            return refuse(
+                "command_failed",
+                format!("btrfs device scan --forget: {}", o.why()),
+            );
+        }
+        for (m, _) in &members {
+            self.must("command_failed", &["btrfs", "device", "scan", m])?;
+        }
+        for (m, uuid, _, sb) in supers {
             if sb.log_root != 0 {
                 return refuse_dev(
                     "log_replay",

@@ -1720,8 +1720,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   or `close` is running: each holds `/run/bko-holt/source.json.lock`
   throughout), `state_unwritable`,
   `guard_failed`, `md_unreadable`, `md_unhandled` (IMSM and DDF
-  containers), `md_snapshot_failed` (no snapshot of a member to assemble
-  from: no dm-snapshot, losetup or room in RAM), `needs_force`,
+  containers, and two copies of one member), `md_snapshot_failed` (no
+  snapshot of a member to assemble from: no dm-snapshot, losetup or room
+  in RAM), `needs_force`,
   `not_read_only`, `md_busy`,
   `luks_machine_only` (D5: no passphrase keyslot, only TPM2, FIDO2,
   PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity, or
@@ -1734,7 +1735,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `pool_import_failed`,
   `keystore_missing`, `zfs_failed`, `command_failed`, `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
-  `log_unknown`, `btrfs_missing_device`, `no_root`, `two_roots`,
+  `log_unknown`, `btrfs_missing_device`, `btrfs_copies` (two devices with
+  one filesystem's UUID and the same device ID, not one disk by two
+  paths), `no_root`, `two_roots`,
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
   EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,

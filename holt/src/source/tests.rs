@@ -3294,6 +3294,87 @@ fn a_whole_system_on_a_disk_by_two_paths_is_one() {
 }
 
 #[test]
+fn a_copied_btrfs_zfs_or_md_member_is_refused() {
+    let paths = ["/dev/vda", "/dev/vdb"];
+    let o = opts(&["vda", "vdb"], &[]);
+    let fake = |fstype: &str, wwid: &str| {
+        let t = tree(&paths.map(|d| n(d, "disk", fstype).uuid("U1").set("serial", "S1")));
+        Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&paths), Out::text(&t))
+            .file("/sys/block/vda/wwid", "naa.5\n")
+            .file("/sys/block/vdb/wwid", wwid)
+    };
+    let copies = |f: &Fake, code: &str, what: &str| {
+        let (c, v) = open(f, &o);
+        let (got, text) = refusal(&v);
+        assert_eq!((c, got.as_str()), (1, code), "{text}");
+        let says =
+            format!("/dev/vda and /dev/vdb hold the same {what}, and are two different disks");
+        assert!(text.starts_with(&says), "{text}");
+        assert!(!f.called("mount -t"));
+        all_closed(f, &paths);
+    };
+    // Past the look for copies: these fakes answer nothing after it.
+    let none = |f: &Fake| {
+        let (_, v) = open(f, &o);
+        let (code, text) = refusal(&v);
+        assert!(!text.contains("hold the same"), "{code}: {text}");
+    };
+
+    let btrfs = |wwid: &str, ids: [u32; 2]| {
+        let mut f = fake("btrfs", wwid);
+        for (d, id) in paths.iter().zip(ids) {
+            f = f.text(
+                &["btrfs", "inspect-internal", "dump-super", d],
+                &format!("magic\t\t_BHRfS_M [match]\nfsid\t\tU1\nlog_root\t0\nnum_devices\t2\ndev_item.uuid\t\tx\ndev_item.devid\t\t{id}\n"),
+            );
+        }
+        f
+    };
+    let f = btrfs("naa.6\n", [1, 1]);
+    copies(&f, "btrfs_copies", "device of btrfs U1");
+    assert!(!f.called("btrfs device scan /dev"));
+    let f = btrfs("naa.6\n", [1, 2]);
+    none(&f);
+    assert!(f.called("btrfs device scan /dev/vda") && f.called("btrfs device scan /dev/vdb"));
+    let f = btrfs("naa.5\n", [1, 1]);
+    none(&f);
+    assert!(f.called("btrfs device scan /dev/vda") && !f.called("btrfs device scan /dev/vdb"));
+
+    let zfs = |guids: [u32; 2]| {
+        let mut f = fake("zfs_member", "naa.6\n");
+        for (d, g) in paths.iter().zip(guids) {
+            let cfg = format!(
+                r#"{{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":7,"guid":{g}}}"#
+            );
+            let cfg = crate::json::parse(&cfg).unwrap();
+            f.dev_bytes
+                .insert((*d).into(), crate::probe::zfs::pack::vdev(4 << 20, &cfg));
+        }
+        f
+    };
+    copies(&zfs([43, 43]), "pool_import_failed", "ZFS pool member");
+    let f = zfs([43, 44]);
+    none(&f);
+    assert!(f.called("zpool import -d /dev/vda -d /dev/vdb"));
+
+    let md = |ids: [&str; 2], events: [u32; 2]| {
+        let mut f = fake("linux_raid_member", "naa.6\n");
+        for (i, d) in paths.iter().enumerate() {
+            f = f.text(
+                &["mdadm", "--examine", "--export", d],
+                &format!("MD_LEVEL=raid1\nMD_DEVICES=2\nMD_NAME=h:0\nMD_UUID=a:b:c:d\nMD_DEV_UUID={}\nMD_EVENTS={}\n", ids[i], events[i]),
+            );
+        }
+        f
+    };
+    copies(&md(["e:f", "e:f"], [9, 9]), "md_unhandled", "RAID member");
+    none(&md(["e:f", "e:0"], [9, 9]));
+    none(&md(["e:f", "e:f"], [9, 8]));
+}
+
+#[test]
 fn a_pv_on_the_roots_disk_isnt_to_be_disconnected() {
     for row in [
         ("vg_systemid", "nas1"),

@@ -113,9 +113,15 @@ ZFS_ATIME0=""
 # fs_roundtrip.py running and its repositories in place, and zfs, ext4,
 # real.sh and the non-root run all ended on a full rpool
 # (t2s-20261204T0706-0abd).
+# torture.sh's big-random is 128 MiB here, not 1 GiB (TORTURE_BIG_MB, default
+# 128 since 2026-12-22, the user's choice): fs_roundtrip.py stores it about
+# seven times in the guest (source, restic's and rustic's repositories, a
+# repository copy, the restores), and that filled the overlay.  Measured on
+# ubuntu24 (2026-12-22, Chopin): the RAM disk's peak (rdpeak) went from 10.40
+# to 4.62 GiB, all 49 checks still PASS.
 for fs in zfs-ds zfs ext4; do
     s=$SECONDS
-    T=1000 vm_ssh "cd /root/bko && BKO_FSRT_PREFIX=$PREFIX RESTIC_BKO=$RB RUSTIC_BKO=$UB timeout -k 60 900 python3 -I $C/fs_roundtrip.py $fs" >"$LOGS/fsrt-$fs.log" 2>&1
+    T=1000 vm_ssh "cd /root/bko && TORTURE_BIG_MB=${TORTURE_BIG_MB:-128} BKO_FSRT_PREFIX=$PREFIX RESTIC_BKO=$RB RUSTIC_BKO=$UB timeout -k 60 900 python3 -I $C/fs_roundtrip.py $fs" >"$LOGS/fsrt-$fs.log" 2>&1
     rc=$?
     rm -rf "${LOGS:?}/fsrt-$fs" && mkdir -p "$LOGS/fsrt-$fs"
     T=300 vm_ssh "d=/root/bko/fs-roundtrip/$PREFIX/$fs; [ -d \$d ] || exit 0; (cd \$d && tar -cf - --exclude=./restic-bko --exclude=./rustic-bko --exclude=./restic-to-rustic --exclude=./rustic-to-restic --exclude=./identity .); rm -rf \$d" |

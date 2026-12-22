@@ -8,6 +8,13 @@
 # non-root run, snapshot node identity), prints PASS/FAIL/LIMIT lines,
 # writes results.json; exit 0 if nothing FAILs.  Logs: $STC_LOGS/run-TIME/
 # (STC_LOGS: ~/backotter-work/stictest1/nixos2605/logs by default).
+# torture.sh's big-random is 128 MiB here, not 1 GiB (TORTURE_BIG_MB, as
+# guix15's; 2026-12-22, the user's choice): inner.sh's source and four
+# restores (bcachefs images on the guest's root) and both repositories hold
+# it, and the overlay holds them in the RAM disk.  Measured on ubuntu24
+# (2026-12-22, Chopin): the RAM disk's peak (rdpeak) went from 10.40 to
+# 4.62 GiB, all 49 checks still PASS.
+TORTURE_BIG_MB=128
 set -uo pipefail
 G=nixos2605
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -23,7 +30,7 @@ if [[ ${1:-} == --inner ]]; then
     for f in "$BIN/restic-bko" "$BIN/rustic-bko" "$C/torture.sh" "$C/rt-common.sh" "$HERE/inner.sh"; do
         vm_put "$f" "/root/$(basename "$f")" || { echo "FAIL copy: $f"; exit 1; }
     done
-    T=840 vm_sh "bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
+    T=840 vm_sh "TORTURE_BIG_MB=$TORTURE_BIG_MB bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
     echo "inner exit $?" >>"$OUT/guest.err"
     T=60 vm_ssh "cat /root/st1.tgz" >"$OUT/st1.tgz" 2>/dev/null && tar -C "$OUT" -xzf "$OUT/st1.tgz"
     exit 0

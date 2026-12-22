@@ -117,6 +117,11 @@ What the script does:
   memory.high event in their proving runs; pikaos4's `3 6` covers its upeak
   (4.2 GiB; its 13.6 GiB peaks were page cache).  Their D is over the small
   hosts' RAM-disk ceiling (9.0), so they run on Chopin and Cinqcent only.
+  Since 2026-12-22 (the user's choice) guix15, guix15-bios, guix15-luks,
+  nixos2605, ubuntu24, ubuntu26-zfs and debian13-zfs take the 128 MiB
+  big-random too (TORTURE_BIG_MB in their check.sh): ubuntu24's rdpeak went
+  from 10.40 to 4.62 GiB, all 49 checks still PASS; their D waits for new
+  measurements.
 - It boots a throwaway `vm-run --snapshot` overlay, so it never writes the
   guest's own disk image.
 - It prints one line per checklist item: `PASS need: detail`, `FAIL need: detail`,

@@ -11,11 +11,13 @@
 # Logs: $STC_LOGS/run-TIME/ (STC_LOGS: ~/backotter-work/stictest1/GUEST/logs
 # by default).  guix15/check.sh and guix15-bios/check.sh are the same file;
 # so are guix15-lvm/check.sh and guix15-zfs/check.sh, which differ from
-# guix15-luks's in TORTURE_BIG_MB alone: torture.sh's big-random is 128 MiB
-# here, not 1 GiB, since it lands seven times on the guest's root (source,
-# four restores, two repositories) and their roots (9.8 and 8.8 GB) ran out
-# of room at 1 GiB (SticTest2 t2s-20261204T0459-8358); guix15, guix15-bios
-# and guix15-luks keep the 1 GiB.
+# guix15-luks's in this header alone: torture.sh's big-random is 128 MiB
+# here, not 1 GiB (TORTURE_BIG_MB), since it lands seven times on the guest's
+# root (source, four restores, two repositories) and their roots (9.8 and
+# 8.8 GB) ran out of room at 1 GiB (SticTest2 t2s-20261204T0459-8358);
+# guix15, guix15-bios and guix15-luks took the 128 MiB too on 2026-12-22
+# (the user's choice: their overlays in the RAM disk; measured on ubuntu24,
+# rdpeak 10.40 -> 4.62 GiB, all 49 checks still PASS).
 TORTURE_BIG_MB=128
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)

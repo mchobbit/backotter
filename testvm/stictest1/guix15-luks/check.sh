@@ -10,6 +10,13 @@
 # PASS/FAIL/LIMIT lines, writes results.json; exit 0 if nothing FAILs.
 # Logs: $STC_LOGS/run-TIME/ (STC_LOGS: ~/backotter-work/stictest1/GUEST/logs
 # by default).  guix15/check.sh and guix15-bios/check.sh are the same file.
+# torture.sh's big-random is 128 MiB here, not 1 GiB (TORTURE_BIG_MB, as
+# guix15-lvm's and guix15-zfs's since 2026-12-04; here since 2026-12-22, the
+# user's choice): it lands seven times on the guest's root (source, four
+# restores, two repositories), which the overlay holds in the RAM disk.
+# Measured on ubuntu24 (2026-12-22, Chopin): the RAM disk's peak (rdpeak)
+# went from 10.40 to 4.62 GiB, all 49 checks still PASS.
+TORTURE_BIG_MB=128
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 G=$(basename "$HERE")
@@ -25,7 +32,7 @@ if [[ ${1:-} == --inner ]]; then
     for f in "$BIN/restic-bko" "$BIN/rustic-bko" "$C/torture.sh" "$C/rt-common.sh" "$HERE/../guix15/inner.sh"; do
         vm_put "$f" "/root/$(basename "$f")" || { echo "FAIL copy: $f"; exit 1; }
     done
-    T=1800 vm_sh "bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
+    T=1800 vm_sh "TORTURE_BIG_MB=$TORTURE_BIG_MB bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
     echo "inner exit $?" >>"$OUT/guest.err"
     T=60 vm_ssh "cat /root/st1.tgz" >"$OUT/st1.tgz" 2>/dev/null && tar -C "$OUT" -xzf "$OUT/st1.tgz"
     exit 0

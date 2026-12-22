@@ -5,6 +5,8 @@
 #   BACKUP_BIN/linux-amd64/{bko-backup,bko-holt,rustic-bko}
 #   BACKUP_BIN/linux-arm64/{the same}
 #   BACKUP_BIN/SHA256SUMS      "SHA256  linux-ARCH/NAME", those three each
+#   BACKUP_BIN/linux-arm64/SHA256SUMS   the same three sums, names plain: an
+#                              arm64 host is promoted that folder alone
 # (BACKUP_BIN: default BKO_WORK/backup-bin).  Never inside holt-bin: a set of
 # its own, which stick/backup-tarball.sh makes the release tarballs from and
 # testvm/promote-bins.sh carries.  No image build reads it.
@@ -13,8 +15,9 @@
 # both).  For each:
 #   bko-backup   build-holt.sh's HOLT_CRATE=backup build of COMMIT,
 #                BACKUP_BUILD/PLATFORM/bko-backup (default
-#                /bkoscratch/backup-build/bin; linux-arm64 is built on an
-#                arm64 host, then copied there with its .version)
+#                /bkoscratch/backup-build/bin), with bko-backup.build
+#                beside it (linux-arm64 is built on an arm64 host, then the
+#                two are copied there)
 #   bko-holt     HOLT_BIN/PLATFORM/bko-holt (default BKO_WORK/holt-bin), with
 #                its COMMIT, which is HOLT_COMMIT here
 #   rustic-bko   BKO_BIN/PLATFORM/rustic-bko (default BKO_WORK/bko-bin), with
@@ -24,19 +27,30 @@
 #
 # Every source is checked before anything is written: there; bko-holt and
 # rustic-bko named by their set's SHA256SUMS (or its PLATFORM's own) and
-# matching it, bko-backup matching BACKUP_BUILD/SHA256SUMS when that has its
-# line; each an ELF of PLATFORM's machine; and new enough for bko-backup: a
+# matching it; bko-backup the one bko-backup.build says build-holt.sh built,
+# from COMMIT itself (no .build, another sum or another commit refuses: a
+# binary left from an older build doesn't go out as COMMIT's); each an ELF of PLATFORM's machine; and new enough for bko-backup: a
 # bko-holt with the api feature repo_file (BB12), a rustic-bko with check
 # --read-data-packs-from (0.12.0+backotter.10, BB2c) and backup --add-file.
 # A program of this host's architecture is asked (bko-holt --version --json,
-# rustic-bko check --help); another's is searched for the name.  bko-holt's
+# rustic-bko check --help); another's is searched for the name.  Asked for
+# both platforms, their bko-holt's COMMIT and rustic-bko's revision must be
+# the same.  bko-holt's
 # COMMIT against bko-backup's needs the repository, so the image round's
 # planner checks that (img_round.py's backup_check).
 #
-# SHA256SUMS goes before the first change and comes back last, each
+# An architecture that isn't refreshed keeps its lines, which are checked
+# first: one that has none, or whose files changed under them, refuses
+# (nothing is sealed anew by what happens to be there; name both platforms).
+# It then may be of another round than the refreshed one, which is said here
+# and refused by promote-bins.sh, backup-tarball.sh and the round's plan
+# (backup-set.sh's backup_set_check).
+#
+# SHA256SUMS goes before the first change and comes back last, only when
+# every platform asked for was refreshed; each
 # linux-ARCH/ is written whole beside the old one and renamed in, and
-# BACKUP_BIN is flocked meanwhile: a refresh cut short leaves a set with no
-# SHA256SUMS, which promote-bins.sh, backup-tarball.sh and the round refuse.
+# BACKUP_BIN is flocked meanwhile: a refresh cut short or failed leaves a set
+# with no SHA256SUMS, which those three refuse.
 # holt-bin's flock is held too, shared, so no img-refresh-holt.sh crosses.
 # The real set (BKO_WORK/backup-bin, under any of its names) is refused while
 # an image round holds this host (images/.round.lock, img-speed.md C10: its
@@ -47,6 +61,8 @@
 # Exit 0, 1 when a copy failed, 2 on bad usage or a refusal.
 set -uo pipefail
 die() { echo "img-refresh-backup: $*" >&2; exit 2; }
+# shellcheck source=backup-set.sh
+. "$(dirname "$0")/backup-set.sh" || die "no backup-set.sh beside this script"
 ALL="linux linux-arm64"
 [[ $# -ge 1 ]] || die "usage: img-refresh-backup.sh COMMIT [PLATFORM...]"
 COMMIT=$1; shift
@@ -102,27 +118,31 @@ asked() {
         LC_ALL=C grep -aqF -e "$w" -- "$f"
     fi
 }
-declare -A want hcommit
+declare -A want hcommit version
 for p; do
     b=$SRC/$p/bko-backup
-    v=$(head -n 1 "$b.version" 2>/dev/null)
     [[ -f $b ]] || die "no $b (build-holt.sh $p with HOLT_CRATE=backup)"
-    [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]] || die "$b.version is '$v', not a version (build-holt.sh HOLT_CRATE=backup writes it beside the binary)"
+    [[ -f $b.build ]] || die "no $b.build (build-holt.sh HOLT_CRATE=backup writes it beside the binary: bring both)"
+    v=$(awk '$1 == "version" { print $2 }' "$b.build") c=$(awk '$1 == "commit" { print $2 }' "$b.build")
+    want[$p/bko-backup]=$(awk '$1 == "sha256" { print $2 }' "$b.build")
+    [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]] || die "$b.build's version is '$v'"
+    version[$p]=$v
+    [[ $c == "$COMMIT" ]] || die "$b was built from commit ${c:-none}, not ${COMMIT:0:12} ($b.build): build it from a git archive of that commit (build-holt.sh)"
+    [[ ${want[$p/bko-backup]} =~ ^[0-9a-f]{64}$ ]] || die "$b.build has no sha256"
     h=$HB/$p/bko-holt; r=$BB/$p/rustic-bko
     [[ -f $h ]] || die "no $h (refresh holt-bin first: stick/img-refresh-holt.sh)"
     [[ -f $r ]] || die "no $r (bko-bin has no $p)"
     [[ -f $BB/$p/rustic-commit ]] || die "no $BB/$p/rustic-commit"
     hcommit[$p]=$(head -n 1 "$HB/$p/COMMIT" 2>/dev/null)
     [[ ${hcommit[$p]} =~ ^[0-9a-f]{40}$ ]] || die "$HB/$p has no COMMIT (a refresh cut short: rerun stick/img-refresh-holt.sh)"
-    want[$p/bko-backup]=$(line "$SRC" "$p" bko-backup)
     want[$p/bko-holt]=$(line "$HB" "$p" bko-holt)
     want[$p/rustic-bko]=$(line "$BB" "$p" rustic-bko)
     [[ -n ${want[$p/bko-holt]} ]] || die "$h has no line in $HB/SHA256SUMS (rerun stick/img-refresh-holt.sh)"
     [[ -n ${want[$p/rustic-bko]} ]] || die "$r has no line in $BB/SHA256SUMS"
     for f in "$b" "$h" "$r"; do
         n=${f##*/} got=$(sum "$f")
-        [[ -n ${want[$p/$n]} ]] || want[$p/$n]=$got
-        [[ $got == "${want[$p/$n]}" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want[$p/$n]:0:12}"
+        w="its SHA256SUMS"; [[ $n != bko-backup ]] || w="$n.build"
+        [[ $got == "${want[$p/$n]}" ]] || die "$f is ${got:0:12}, $w says ${want[$p/$n]:0:12}"
         m=3e00; [[ $p == linux ]] || m=b700
         e=$(od -An -tx1 -N20 -- "$f" | tr -d ' \n')
         [[ $e == 7f454c4602* && ${e:36:4} == "$m" ]] || die "$f isn't a 64-bit ELF of $p's machine"
@@ -133,10 +153,23 @@ for p; do
         die "$r has no check --read-data-packs-from, which bko-backup runs after a prune: bko-bin needs rustic-bko 0.12.0+backotter.10 or later"
     asked "$r" "$p" --add-file backup --help || die "$r has no backup --add-file"
 done
+if [[ -n ${hcommit[linux]:-} && -n ${hcommit[linux-arm64]:-} ]]; then   # (one set, one round)
+    [[ ${hcommit[linux]} == "${hcommit[linux-arm64]}" ]] ||
+        die "$HB's bko-holt is of commit ${hcommit[linux]:0:12} for linux and ${hcommit[linux-arm64]:0:12} for linux-arm64: refresh both from one commit (stick/img-refresh-holt.sh)"
+    v=$(backup_set_rustic "$BB/linux/rustic-commit") c=$(backup_set_rustic "$BB/linux-arm64/rustic-commit")
+    [[ -n $v && $v == "$c" ]] || die "$BB's rustic-bko is of ${v:-no commit} for linux and ${c:-no commit} for linux-arm64: bko-bin is two rounds'"
+fi
 
 # The set's SHA256SUMS: held from here to the end (a second refresh waits), gone until rewritten.
 mkdir -p "$DST" && exec {sl}<"$DST" || die "can't open $DST"
 flock -w 300 "$sl" || die "another refresh holds $DST"
+declare -A kept   # (the lines of an architecture that isn't refreshed, checked)
+for q in $ALL; do
+    a=$(dir_of "$q")
+    [[ " $* " != *" $q "* && -d $DST/$a ]] || continue
+    kept[$a]=$(backup_set_lines "$DST" "$a") && (cd "$DST" && sha256sum -c --quiet --strict - <<<"${kept[$a]}") >&2 ||
+        die "$DST/$a, which this run leaves as it is, doesn't check against $DST/SHA256SUMS: refresh both architectures (no PLATFORM)"
+done
 rm -f "$DST/SHA256SUMS" || die "can't remove $DST/SHA256SUMS"
 rm -rf "$DST"/.linux-*.new.* "$DST"/.linux-*.old.* "$DST"/.SHA256SUMS.tmp.*   # (a refresh cut short's)
 ex=0
@@ -144,10 +177,11 @@ for p; do
     a=$(dir_of "$p") n=$DST/.$(dir_of "$p").new.$$ o=$DST/.$(dir_of "$p").old.$$
     if mkdir "$n" && chmod 755 "$n" &&
        cp -- "$SRC/$p/bko-backup" "$HB/$p/bko-holt" "$BB/$p/rustic-bko" "$n/" && (cd "$n" && chmod 755 $FILES) &&
-       cp -- "$BB/$p/rustic-commit" "$n/rustic-commit" && head -n 1 "$SRC/$p/bko-backup.version" >"$n/VERSION" &&
+       cp -- "$BB/$p/rustic-commit" "$n/rustic-commit" && echo "${version[$p]}" >"$n/VERSION" &&
        echo "$COMMIT" >"$n/COMMIT" && echo "${hcommit[$p]}" >"$n/HOLT_COMMIT" &&
        (cd "$n" && chmod 644 rustic-commit VERSION COMMIT HOLT_COMMIT) &&
        (cd "$n" && for f in $FILES; do echo "${want[$p/$f]}  $f"; done | sha256sum -c --quiet --strict -) &&
+       { [[ $p != linux-arm64 ]] || { for f in $FILES; do echo "${want[$p/$f]}  $f"; done >"$n/SHA256SUMS" && chmod 644 "$n/SHA256SUMS"; }; } &&
        { [[ ! -e $DST/$a ]] || mv -T -- "$DST/$a" "$o"; } && mv -T -- "$n" "$DST/$a"; then
         rm -rf "$o"
         echo "$a: bko-backup $(cat "$DST/$a/VERSION") ${want[$p/bko-backup]:0:12} (commit ${COMMIT:0:7}), bko-holt ${want[$p/bko-holt]:0:12} (commit ${hcommit[$p]:0:7}), rustic-bko ${want[$p/rustic-bko]:0:12}"
@@ -157,13 +191,19 @@ for p; do
         echo "img-refresh-backup: $a: not refreshed" >&2; ex=1
     fi
 done
+if [[ $ex != 0 ]]; then
+    echo "img-refresh-backup: $DST has no SHA256SUMS now, so nothing takes it: rerun for both architectures" >&2
+    exit "$ex"
+fi
 t=$DST/.SHA256SUMS.tmp.$$
-if (cd "$DST" && for q in linux-amd64 linux-arm64; do
-        [[ -d $q ]] || continue
-        for f in $FILES; do sha256sum "$q/$f" || exit 1; done
-    done) >"$t" && [[ -s $t ]] && (cd "$DST" && sha256sum -c --quiet --strict "${t##*/}") && mv -f "$t" "$DST/SHA256SUMS"; then
+if for q in $ALL; do
+        a=$(dir_of "$q")
+        if [[ " $* " == *" $q "* ]]; then for f in $FILES; do echo "${want[$q/$f]}  $a/$f"; done
+        elif [[ -n ${kept[$a]:-} ]]; then echo "${kept[$a]}"; fi
+    done >"$t" && [[ -s $t ]] && (cd "$DST" && sha256sum -c --quiet --strict "${t##*/}") && mv -f "$t" "$DST/SHA256SUMS"; then
     n=$(wc -l <"$DST/SHA256SUMS" | tr -d ' ')
     echo "SHA256SUMS: $n files$([[ $real == yes ]] || echo " (a staging set, $DST)")"
+    backup_set_check "$DST" "$HB" "$BB" || echo "img-refresh-backup: note: $DST isn't one round's bundle yet (above): it isn't promoted or shipped until the other architecture is refreshed too" >&2
 else
     rm -f "$t"; echo "img-refresh-backup: $DST/SHA256SUMS not written" >&2; ex=1
 fi

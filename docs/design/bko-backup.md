@@ -2762,26 +2762,43 @@ the other way); BB15 follows on the user's go.
   `stick/config-partition/` (stick/cmd.rs includes its two files).  A binary
   with a program interpreter or a shared library doesn't land.  It lands
   in `/bkoscratch/backup-build/bin/PLATFORM/`, never in a pinned set, with
-  its version beside it.  `HOLT_RESERVE=1` is enough (peak 0.12 GiB).
+  `bko-backup.build` beside it: its SHA-256, version, and the commit its
+  source tree names (a `COMMIT` file `git archive --add-virtual-file` writes
+  with the files).  linux-arm64's bko-holt gets a `bko-holt.build` too: both
+  are carried between hosts by hand, and no refresh script takes one without
+  its note, with another sum or of another commit.  `HOLT_RESERVE=1` is enough (peak 0.12 GiB).
   stick/build-round.sh is unchanged: it builds the archivers, and bko-holt
   has never been its either.
 - **The set.**  `stick/img-refresh-backup.sh COMMIT [linux] [linux-arm64]`
   writes `~/backotter-work/backup-bin`: `linux-amd64/` and `linux-arm64/`,
   each the three programs with `COMMIT` (bko-backup's), `HOLT_COMMIT`,
   `rustic-commit` and `VERSION`, and one `SHA256SUMS` of the three each, in
-  the form `setup` reads.  bko-holt and rustic-bko are holt-bin's and
-  bko-bin's, checked against those sets' sums.  It refuses a bko-holt
-  without `repo_file` and a rustic-bko without `check
-  --read-data-packs-from` (0.12.0+backotter.10).
+  the form `setup` reads; `linux-arm64/` has its own as well, names plain,
+  since an arm64 host is promoted that folder alone.  bko-holt and rustic-bko
+  are holt-bin's and bko-bin's, checked against those sets' sums.  It refuses
+  a bko-holt without `repo_file`, a rustic-bko without `check
+  --read-data-packs-from` (0.12.0+backotter.10), and, for both platforms,
+  sources of two rounds.  An architecture that isn't refreshed is checked
+  against its old lines, which it keeps; a platform that fails leaves the set
+  with no SHA256SUMS.
+- **What a whole set is** is one rule, `stick/backup-set.sh`: the three lines
+  for each architecture, the four files above, the same commits, rustic-bko
+  revision and version in both, and bko-holt and rustic-bko the very ones in
+  holt-bin and bko-bin now (one of them gone from there refuses as well: the
+  set it came from was replaced).  promote-bins.sh and backup-tarball.sh ask
+  it, and img_round.py's `backup_check` is the same for the round's plan.
+  One architecture alone passes, and is said.
 - **holt-bin's linux-arm64.**  `img-refresh-holt.sh COMMIT CODE linux-arm64`
-  (only when named; HoltTest2 doesn't build it).
-- **promote-bins.sh** carries backup-bin as a fifth set.  An unsealed one, or
-  one whose bko-holt or rustic-bko isn't the source's own holt-bin's or
-  bko-bin's, goes nowhere; a source with none is said, and fails only when
+  (only when named; HoltTest2 doesn't build it), with its `bko-holt.build`.
+- **bko-bin.**  `stick/bko-bin-install.sh ROUND` puts a round's archivers in
+  bko-bin, under the round's lock and every image build's, the set before
+  kept as `bko-bin.prev-YYYYMMDD` (it was done by hand until now).
+- **promote-bins.sh** carries backup-bin as a fifth set.  One that isn't whole
+  (above) goes nowhere; a source with none is said, and fails only when
   `--sets` names it.
 - **The image round.**  img_round.py's `backup_check`: a backup-bin on the
-  reference must be sealed, hold the round's own bko-holt and rustic-bko,
-  and have a bko-holt commit that is bko-backup's or an ancestor of it with
+  reference must be whole (above), hold the round's own bko-holt and
+  rustic-bko, and have a bko-holt commit that is bko-backup's or an ancestor of it with
   `BACKUP_HOLT_FLOORS` (ea96aaaa, `repo_file`), or the plan is refused.  None
   there is a warning, since no image carries it.  So once there is a
   backup-bin, each holt-bin or bko-bin refresh needs one of it too.
@@ -2792,10 +2809,21 @@ the other way); BB15 follows on the user's go.
 - **The release tarball.**  `stick/backup-tarball.sh` makes
   `backotter-backup-VERSION-linux-ARCH.tar` from backup-bin (default into
   `~/backotter-work/backup-release`, with a SHA256SUMS): one folder of that
-  name with `SHA256SUMS` and `linux-ARCH/`.  The same set gives the same
-  bytes, and a name already there keeps its bytes: a new build needs a new
-  version in backup/Cargo.toml.  The machine's user runs
+  name with `SHA256SUMS` and `linux-ARCH/`, the three programs with `COMMIT`,
+  `HOLT_COMMIT`, `rustic-commit` and `VERSION`.  Only a whole set (above) is
+  released; another `--set` gives tarballs named `-staging-`, never in
+  backup-release.  The same set gives the same bytes, and a name already
+  there keeps its bytes: a new build needs a new version in
+  backup/Cargo.toml.  A tarball there that was changed, or has no line in its
+  SHA256SUMS, stops the script: it never gets a new sum.  The machine's user runs
   `sudo ./backotter-backup-VERSION-linux-ARCH/linux-ARCH/bko-backup setup`.
+- **The bundle's proof.**  `testvm/backup-bundle-check.sh RUN GUEST TARBALL`
+  installs a tarball in a guest and uses it: unpack, `setup --answers`,
+  `run`, `check --full`, `status`, bko-holt's `snapshot-layout` of the
+  snapshot, and rustic-bko's restore of two folders with 0 differences.
+  Chopin, debian13, 2026-12-22, a staged amd64 set (bko-backup and bko-holt
+  of this branch, rustic-bko .10): PASS in under two minutes; a tarball with
+  one byte added to bko-holt FAILs.  arm64's has not been run: part 2, step 9.
 - **HoltTest2.**  t2's `holt_code_paths` is `holt/` alone and no family
   watches `backup/`, so a bko-backup commit makes no cell due (tested).
 - **Not built: the bundle on the image** (open question 2's partition 1,
@@ -2812,6 +2840,12 @@ Scratch builds of f4255a43 (promoted nowhere; Chopin and Bigfoot,
 | linux | chopin | `de860bbab293ccdca6f262bed8e9afaa77e301055f8f08089dd6f8127329fb55` |
 | linux-arm64 | bigfoot | `893ada791cc72a299c13569e1670be35db221ca5f8dc938ed91c968055a1dc9d` |
 
+`testvm/test2/tests/test_backup_bin.py` has this part's tests.  More than half
+of them need Linux (flock, GNU tar and coreutils) and are skipped on a Mac, so
+a green self-test there says nothing of the refresh, tarball and install
+scripts.  On Chopin (2026-12-22, from a clone of this branch) all 69 pass, none
+skipped.  Step 1 below runs them on Bigfoot, where none may be skipped.
+
 ### BB13, part 2: on Bigfoot, under its farm claim
 
 Each step needs the user's say-so (CLAUDE.md, "Two controllers"), and none
@@ -2823,6 +2857,10 @@ bko-backup needs .10; its holt-bin's linux bko-holt is 2dd7d12, without
 Before it, on the main machine: `bko-backup` merged into `main` with `--no-ff`
 (never squashed or rebased: the floors name ea96aaaa) and pushed.
 
+Paste one step at a time, all in one shell, and stop at the first command
+that fails: "GATE" marks the ones that decide whether the next step may run
+at all.  Steps 4, 10 and 12 are the ones that change what the farm uses.
+
     # 1. The claim, the head, the checks.  B: Bigfoot's branch, origin/main merged in (clean) and pushed.
     cd ~/git/backotter
     export FARM_CLAIM_OWNER=linux-og
@@ -2830,92 +2868,128 @@ Before it, on the main machine: `bko-backup` merged into `main` with `--no-ff`
     B=$(git branch --show-current); git fetch origin && git merge origin/main && git push origin "$B"
     testvm/ottergrind/preflight --owner linux-og --branch "$B"
     testvm/sync-hosts.sh $(. testvm/hosts.sh && hosts_names --role build --arch amd64) bigfoot
-    git -C ~/backotter-work/loop-wt checkout --detach "$B"
+    git -C ~/backotter-work/loop-wt checkout --detach "$B" && cd ~/backotter-work/loop-wt
+    #    GATE: this part's scripts pass here, on Linux, with nothing skipped ("OK", no "skipped=").
+    python3 -m unittest testvm/test2/tests/test_backup_bin.py 2>&1 | tail -n 1 | grep -x OK
+    #    gate WORD...: t2 has nothing left due or failed for WORD (its ledger, read only).
+    gate() { testvm/test2/t2 "$@" plan | tee /dev/stderr | grep -q ": nothing due (" ||
+                 { echo "STOP: $* has cells that didn't PASS" >&2; return 1; }; }
 
     # 2. The archivers' round, both architectures (the forks' heads: rustic .10 or later).
     #    Refresh the claim while it and the runs below live: farm-claim refresh --owner linux-og --hours 72
-    cd ~/backotter-work/loop-wt
     BKO_GUEST_PROFILE=release stick/build-round.sh --arch all rel19
     #    Each host SticTest2 will use that built none of it:
     stick/build-round.sh --dist-only --dist-hosts HOST,HOST rel19
+
+    # 3. SticTest2 of the round, amd64.
     testvm/test2/t2 SticTest2All rel19 plan
     testvm/test2/t2 SticTest2All rel19
 
-    # 3. bko-bin from the round, on Chopin (the old set kept), then everywhere.
-    ssh m@chopin.local bash -s <<'EOS'
-    set -euo pipefail
-    cd ~/backotter-work
-    n=bko-bin.new-rel19; [[ ! -e $n ]]
-    rsync -a --exclude 'build-*' roundrel19/bin/ "$n/" </dev/null
-    (cd "$n" && sha256sum -c --quiet SHA256SUMS)
-    linux=$("$n/linux/rustic-bko" --version </dev/null)
-    echo "bko-bin set from round rel19, assembled $(date +%F) on chopin by linux-og ($linux)" >"$n/BUILD-INFO"
-    exec 9>>images/.round.lock; flock -n -s 9
-    mv bko-bin "bko-bin.prev-$(date +%Y%m%d)" && mv "$n" bko-bin
-    EOS
-    testvm/promote-bins.sh --from chopin --sets bko-bin all
-    testvm/promote-bins.sh --from chopin --sets bko-bin bigfoot      # its linux-arm64/ alone
+    # 4. GATE, then bko-bin from the round, on Chopin (the old set kept), then everywhere.  Stop here otherwise.
+    gate SticTest2 rel19 &&
+        ssh -n m@chopin.local backotter-work/stick/bko-bin-install.sh rel19 &&
+        testvm/promote-bins.sh --from chopin --sets bko-bin all &&
+        testvm/promote-bins.sh --from chopin --sets bko-bin bigfoot      # its linux-arm64/ alone
 
-    # 4. HoltTest2's one rerun for BB0 and BB12 (holt:code), on the new bko-bin.
+    # 5. HoltTest2's one rerun for BB0 and BB12 (holt:code), on the new bko-bin.
     testvm/test2/t2 HoltTest2All plan
     testvm/test2/t2 HoltTest2All
 
-    # 5. The commit and holt CODE; N, a build host with HoltTest2's build of CODE.
-    read -r C CODE < <(testvm/rescuegrind/rg holt-code HEAD)
+    # 6. GATE, then the commit and holt CODE; N, a build host with HoltTest2's build of CODE.  Stop here otherwise.
+    gate HoltTest2 && read -r C CODE < <(testvm/rescuegrind/rg holt-code HEAD) && echo "$C $CODE"
     N=chopin; H=$(. testvm/hosts.sh && hosts_get "$N" ssh)
     ssh -n "$H" "ls /bkoscratch/test2/holt-bin/$CODE/SHA256SUMS"
     A=/bkoscratch/backup-build/bb13
 
-    # 6. The arm64 bko-holt and bko-backup, here on Bigfoot, then to N.
-    rm -rf "$A" && mkdir -p "$A/src" && git archive "$C" backup holt stick/config-partition | tar -x -C "$A/src"
+    # 7. The arm64 bko-holt and bko-backup, here on Bigfoot, then to N, each with its .build note.
+    src() { git archive --add-virtual-file="COMMIT:$C" "$C" backup holt stick/config-partition; }
+    rm -rf "$A" && mkdir -p "$A/src" && src | tar -x -C "$A/src"
     HOLT_SRC=$A/src/holt HOLT_OUT=$A/holt HOLT_LOGS=$A/log-holt HOLT_RESERVE=1 \
         testvm/holttest1d/build-holt.sh --reserved "bb13h-${C:0:8}" linux-arm64
     HOLT_CRATE=backup HOLT_SRC=$A/src HOLT_OUT=$A/backup HOLT_LOGS=$A/log-backup HOLT_RESERVE=1 \
         testvm/holttest1d/build-holt.sh --reserved "bb13b-${C:0:8}" linux-arm64
-    ssh -n "$H" "rm -rf /bkoscratch/backup-build/bin/linux /bkoscratch/backup-build/bin/linux-arm64 &&
-        mkdir -p /bkoscratch/backup-build/bin/linux-arm64 /bkoscratch/test2/holt-bin/$CODE/linux-arm64"
-    rsync -p "$A"/backup/bko-backup "$A"/backup/bko-backup.version "$H:/bkoscratch/backup-build/bin/linux-arm64/"
-    rsync -p "$A/holt/bko-holt" "$H:/bkoscratch/test2/holt-bin/$CODE/linux-arm64/"
-    ssh -n "$H" "sha256sum /bkoscratch/backup-build/bin/linux-arm64/bko-backup /bkoscratch/test2/holt-bin/$CODE/linux-arm64/bko-holt"
-    sha256sum "$A/backup/bko-backup" "$A/holt/bko-holt"              # the same two sums
+    ssh -n "$H" "mkdir -p /bkoscratch/backup-build/bin/linux-arm64 /bkoscratch/test2/holt-bin/$CODE/linux-arm64"
+    rsync -p "$A"/backup/bko-backup "$A"/backup/bko-backup.build "$H:/bkoscratch/backup-build/bin/linux-arm64/"
+    rsync -p "$A"/holt/bko-holt "$A"/holt/bko-holt.build "$H:/bkoscratch/test2/holt-bin/$CODE/linux-arm64/"
 
-    # 7. The amd64 bko-backup on N.
-    git archive "$C" backup holt stick/config-partition |
-        ssh "$H" 'd=backotter-work/backup-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
+    # 8. The amd64 bko-backup on N.
+    src | ssh "$H" 'd=backotter-work/backup-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
     ssh -n "$H" "HOLT_CRATE=backup HOLT_RESERVE=1 ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved bb13b-${C:0:8} linux"
 
-    # 8. The sets on N: holt-bin, then rescue-bin (rescue-tui.md, "The first image round after
-    #    this", step 4, its seven builds at C), then backup-bin.
-    ssh -n "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
-    ssh -n "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE linux-arm64"
-    #    ... rescue-tui.md's step 4 here ...
-    ssh -n "$H" "backotter-work/stick/img-refresh-backup.sh $C"
+    # 9. GATE: these very arm64 archivers and bko-holt, on the arm64 guests here (SticTest1, then 1ARM's
+    #    whole-machine round trips; 2 to 3 h).  t2's runs above have no arm64 cell, and no run of its
+    #    builds an arm64 bko-holt, so nothing else proves these bytes.
+    rm -rf "$A/bins" && mkdir "$A/bins" && cp -a ~/backotter-work/bko-bin/linux-arm64 "$A/bins/" &&
+        rm "$A/bins/linux-arm64/SHA256SUMS" && cp -p "$A/holt/bko-holt" "$A/bins/linux-arm64/" && echo "$C" >"$A/bins/linux-arm64/COMMIT"
+    testvm/arm64/a6-run.sh --only stic,1ARM --bins "$A/bins" --stamp "bb13-${C:0:8}"
+    testvm/arm64/a6-run.sh --status "bb13-${C:0:8}"                 # until it says "done" and "exit 0"
+    #    Not 0: no arm64 bundle this time.  Then PLATS=linux, or, all PASS:
+    PLATS="linux linux-arm64"
 
-    # 9. The three everywhere, then Bigfoot's arm64 share.
+    # 10. The sets on N: holt-bin, then rescue-bin (rescue-tui.md, "The first image round after
+    #     this", step 4, its seven builds at C), then backup-bin.
+    ssh -n "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
+    ssh -n "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE linux-arm64"      # only with linux-arm64 in PLATS
+    #     ... rescue-tui.md's step 4 here ...
+    ssh -n "$H" "backotter-work/stick/img-refresh-backup.sh $C $PLATS"
+
+    # 11. GATE: the assembled bundle itself, installed and used, on each architecture.  TRY's tarballs are
+    #     the release's to the byte (the same set), and nothing is released yet.
+    TRY=backotter-work/bb13-try-${C:0:8}
+    ssh -n "$H" "backotter-work/stick/backup-tarball.sh --out $TRY && cat $TRY/SHA256SUMS"
+    ssh -n "$H" "cd $TRY && WEAR_TAG=bko-backup:bb13:bundle ~/backotter-work/cmp-run.sh --reserve 6 4 \
+        ~/backotter-work/testvm/backup-bundle-check.sh bb13-${C:0:8} debian13 \$(ls \$PWD/backotter-backup-*-linux-amd64.tar)"
+    #     and with linux-arm64 in PLATS, here:
+    mkdir -p "$A/try" && rsync "$H:$TRY/backotter-backup-*-linux-arm64.tar" "$A/try/" &&
+        WEAR_TAG=bko-backup:bb13:bundle ~/backotter-work/cmp-run.sh --reserve 6 4 \
+            testvm/backup-bundle-check.sh "bb13-${C:0:8}" debian13-arm64 "$A"/try/backotter-backup-*-linux-arm64.tar
+    #     Each must end "RESULT: PASS SHA256", its tarball's in TRY's SHA256SUMS.  Stop here otherwise.
+
+    # 12. The three everywhere, then Bigfoot's arm64 share (only with linux-arm64 in PLATS).
     testvm/promote-bins.sh --dry-run --from "$N" --sets holt-bin,rescue-bin,backup-bin all
     testvm/promote-bins.sh --from "$N" --sets holt-bin,rescue-bin,backup-bin all
     testvm/promote-bins.sh --from "$N" --sets holt-bin,backup-bin bigfoot
 
-    # 10. The tarballs, and what the round's plan says of the sets.
-    ssh -n "$H" backotter-work/stick/backup-tarball.sh
+    # 13. GATE: what the round's plan says of the sets (it alone checks the commits' ancestry and the
+    #     floors).  Refused, or a backup-bin warning but "has no linux-arm64" with PLATS=linux: stop here.
     stick/img-round.sh plan --ref "$N" bb13-plan
 
-    # 11. When no image round follows:
+    # 14. The tarballs: step 11's to the byte, or something moved since.
+    ssh -n "$H" "backotter-work/stick/backup-tarball.sh && diff $TRY/SHA256SUMS backotter-work/backup-release/SHA256SUMS && rm -rf $TRY"
+
+    # 15. When no image round follows:
     testvm/ottergrind/farm-claim release --owner linux-og
 
-BB13 is done when: HoltTest2All PASSes at C; step 9 ends "done"; step 10's
-plan isn't refused and has no backup-bin warning; and both tarballs check
-(`sha256sum -c SHA256SUMS` in `backup-release/`).  The image round itself,
+BB13 is done when: SticTest2All rel19 and HoltTest2All at C PASS (steps 4 and
+6); step 9 ends exit 0 and both architectures' step 11 PASS on the bytes step
+14 releases; step 12 ends "done"; and step 13's plan isn't refused and has no
+backup-bin warning.  With arm64 left out (step 9 or 11 not a PASS), only the
+amd64 half is done: no arm64 bko-holt or bko-backup is promoted, no arm64
+tarball is made, and arm64 stays open here.  The image round itself,
 ImgTest2All and img-publish.sh stay the user's separate go; the tarballs of
 the same sets go out with that round's images.
 
-- Step 2's t2 and step 4's run from `loop-wt`, clean and detached at the
-  head; a FAIL goes to a fixer as in any loop, and a fix in `holt/` moves
-  CODE, so step 4 comes again for the cells it makes due.
-- Step 3's PASS rows key on bko-bin, so bko-bin moves before HoltTest2 runs.
-- Step 6's old `linux/` and `linux-arm64/` go first: the refresh can't tell
-  another commit's build from C's.
-- After step 8 the bundle's `HOLT_COMMIT` is `COMMIT`.
+- Steps 3 and 5's t2 run from `loop-wt`, clean and detached at the head; a
+  FAIL goes to a fixer as in any loop, and a fix in `holt/` moves CODE, so
+  step 5 comes again for the cells it makes due.
+- `gate` counts what t2 calls due; the numbers it prints for not-runnable,
+  awaiting-canaries and to-class cells are to be read, and explained, before
+  going on.
+- Step 4 moves the arm64 archivers too, before step 9 has proved them.
+  Nothing ships from there: no image or tarball takes bko-bin's
+  `linux-arm64/` but through step 10's backup-bin.
+- Step 5's PASS rows key on bko-bin, so bko-bin moves before HoltTest2 runs.
+- Step 9: alpine324-arm64's guest kernel has panicked under SticTest1
+  (arm64.md, "Left for later").  If that alone fails, the run still isn't a
+  PASS: whether arm64 goes out anyway is the user's call.
+- If step 11 fails after step 10 changed N's own sets, N differs from the
+  others until step 12 or a promotion back from another host
+  (`promote-bins.sh --from OTHER --sets holt-bin,rescue-bin N`).
+- An older build can't pass for C's: img-refresh-backup.sh and
+  img-refresh-holt.sh (linux-arm64) refuse a `.build` of another commit.
+- backup-release/SHA256SUMS in step 14 holds earlier releases' lines too once
+  there are any; then compare the two new lines alone.
+- After step 10 the bundle's `HOLT_COMMIT` is `COMMIT`.
 
 ## Open questions (1-21 approved as recommended, 2026-12-14; 22 open)
 

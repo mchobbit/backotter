@@ -517,6 +517,7 @@
     "testvm/holttest1d/judge.py",
     "testvm/hosts.sh",
     "testvm/promote-bins.sh",
+    "stick/backup-set.sh",
     "testvm/redox/console.py",
     "testvm/sculpt-check.sh",
     "testvm/vm-run"

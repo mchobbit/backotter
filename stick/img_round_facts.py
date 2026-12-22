@@ -17,8 +17,8 @@ platform's refresh fits, §4.2), and each platform's bko-holt and bko-rescue com
 holt-bin/P/COMMIT and rescue-bin/P/COMMIT, and whether each binary is there), which img_round.py's
 rescue_check holds to docs/design/rescue-tui.md's rule (holt's commit is rescue's or an ancestor of it).
 And backup-bin, bko-backup's bundle (docs/design/bko-backup.md, BB13): its SHA256SUMS digest in sets,
-and per linux-ARCH/ in it (backup.linux-ARCH) its COMMIT and HOLT_COMMIT and, for each of its three
-programs, its sum, the set's line for it and the one holt-bin or bko-bin has now; no image carries it,
+and per linux-ARCH/ in it (backup.linux-ARCH) its COMMIT, HOLT_COMMIT, rustic revision and
+VERSION and, for each of its three programs, its sum, the set's line for it and the one holt-bin or bko-bin has now; no image carries it,
 and img_round.py's backup_check holds it to the round's sets.
 
 From outside: S (the stick/ to read, default BKO_WORK/stick), BKO_WORK, BKO_IMG_DIR (default
@@ -94,9 +94,22 @@ def sums_line(name, *paths):
 BUNDLE = {"bko-backup": None, "bko-holt": "holt", "rustic-bko": "bko"}
 
 
+def rustic_of(path):
+    """A rustic-commit's revision: rustic's commit, then rustic_core's when it names one (as
+    backup-set.sh's backup_set_rustic), or None."""
+    try:
+        lines = [x.split() for x in open(path, encoding="utf-8", errors="replace")]
+    except OSError:
+        return None
+    if not lines or not lines[0] or not re.fullmatch(r"[0-9a-f]{40}", lines[0][0]):
+        return None
+    core = [w[1] for w in lines if len(w) > 1 and w[0] == "rustic_core"]
+    return " ".join([lines[0][0]] + core[-1:])
+
+
 def backup_facts(kb, hb, bb, sha):
-    """backup-bin KB's bundles, {linux-ARCH: {commit, holt_commit, files: {NAME: {sha, line,
-    set}}}}: SHA(path) a file's sum, line KB/SHA256SUMS's for it, set the one holt-bin HB or
+    """backup-bin KB's bundles, {linux-ARCH: {commit, holt_commit, rustic, version, files: {NAME:
+    {sha, line, set}}}}: SHA(path) a file's sum, line KB/SHA256SUMS's for it, set the one holt-bin HB or
     bko-bin BB has for the same program (None: none there, or bko-backup, which is in neither)."""
     out = {}
     for arch, p in (("linux-amd64", "linux"), ("linux-arm64", "linux-arm64")):
@@ -111,7 +124,9 @@ def backup_facts(kb, hb, bb, sha):
                         "set": sums_line(f"{p}/{n}", (os.path.join(top, "SHA256SUMS"), ""),
                                          (os.path.join(top, p, "SHA256SUMS"), f"{p}/")) if top else None}
         out[arch] = {"commit": commit_of(os.path.join(d, "COMMIT")),
-                     "holt_commit": commit_of(os.path.join(d, "HOLT_COMMIT")), "files": files}
+                     "holt_commit": commit_of(os.path.join(d, "HOLT_COMMIT")),
+                     "rustic": rustic_of(os.path.join(d, "rustic-commit")),
+                     "version": first_line(os.path.join(d, "VERSION")), "files": files}
     return out
 
 

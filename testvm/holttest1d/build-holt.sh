@@ -103,18 +103,29 @@
 # PLATFORM), as linux's bko-holt is built: static glibc, +crt-static, the
 # same Rust, natively.  HOLT_SRC is then a repo-shaped tree holding backup/,
 # holt/ (its library is linked in) and stick/config-partition/ (default
-# ~/backotter-work/backup-src; from a checkout, `git archive COMMIT backup
-# holt stick/config-partition | ssh HOST tar -C backotter-work/backup-src
-# -xf -` into an empty one).  The binary lands in HOLT_OUT/bko-backup
+# ~/backotter-work/backup-src; from a checkout, `git archive
+# --add-virtual-file="COMMIT:$C" "$C" backup holt stick/config-partition |
+# ssh HOST tar -C backotter-work/backup-src -xf -` into an empty one, $C the
+# commit's 40 hex).  The binary lands in HOLT_OUT/bko-backup
 # (default /bkoscratch/backup-build/bin/PLATFORM, linux's too), the logs in
 # HOLT_LOGS (default /bkoscratch/backup-build/build-PLATFORM), under the
 # same refusals as bko-rescue's, ~/backotter-work/backup-bin among them (the
 # set stick/img-refresh-backup.sh writes).  It is checked static before it
 # lands (readelf: no program interpreter, no shared library); one that isn't
-# doesn't land, exit 1.  Its version goes beside it, bko-backup.version, for
-# the refresh script, which can't run an arm64 one on an amd64 host.
-# HOLT_INFO's JSON adds "crate".  --reserved's
+# doesn't land, exit 1.  HOLT_INFO's JSON adds "crate".  --reserved's
 # WEAR_TAG is backup:RUN:build-PLATFORM.
+#
+# What it was built from goes beside it, HOLT_OUT/bko-backup.build, and
+# beside linux-arm64's bko-holt, HOLT_OUT/bko-holt.build: three lines,
+# "sha256 HEX" (the binary's), "commit HEX" (40 hex, or none) and "version
+# V".  img-refresh-backup.sh and img-refresh-holt.sh (linux-arm64, which
+# HoltTest2 doesn't build) take no binary without it, with another sum or of
+# another commit: such a binary is copied between hosts by hand, and its
+# name says nothing of its source.  The commit is the tree's own word, a
+# file COMMIT at the top of the repo-shaped tree (HOLT_SRC, or the folder
+# above it when HOLT_SRC is that tree's holt/), which git archive writes with
+# the files: `git archive --add-virtual-file="COMMIT:$C" "$C" backup holt
+# stick/config-partition`.  A tree without it builds as well, "commit none".
 #
 # Its stdin is never read: /dev/null from the start.  vm_ssh is an ssh
 # without -n, so a guest command would otherwise take whatever the caller's
@@ -349,6 +360,22 @@ abi_verdict() {
     fi
 }
 
+# FILE.build, beside FILE (the header): its sum, its tree's commit, its
+# VERSION.  Gone before FILE changes (drop_build) and back after, so it never
+# speaks for another binary.
+drop_build() { rm -f "$OUT/$BIN.build"; }
+write_build() {  # VERSION
+    local top=$SRC c=""
+    [[ $CRATE != holt || $(basename -- "$SRC") != holt ]] || top=$(dirname -- "$SRC")
+    [[ ! -f $top/COMMIT ]] || c=$(head -n 1 "$top/COMMIT")
+    if [[ ! $c =~ ^[0-9a-f]{40}$ ]]; then
+        echo "build-holt: no commit in $top/COMMIT: $OUT/$BIN.build says none, and no refresh script takes this binary" >&2
+        c=none
+    fi
+    printf 'sha256 %s\ncommit %s\nversion %s\n' "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$c" "$1" >"$OUT/$BIN.build.part" &&
+        mv -f "$OUT/$BIN.build.part" "$OUT/$BIN.build"
+}
+
 # FILE is a static binary: no program interpreter, no shared library (as
 # gate/bincheck.sh static checks bko-rescue's).
 is_static() {
@@ -414,9 +441,10 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         [[ $CRATE != backup ]] || is_static "$b" || exit 1
         cp "$b" "$OUT/$BIN.part"
         chmod 755 "$OUT/$BIN.part"
+        [[ $CRATE != backup ]] || drop_build
         mv "$OUT/$BIN.part" "$OUT/$BIN"
         if [[ $CRATE == backup ]]; then
-            "$b" --version | awk 'NR == 1 { print $NF }' >"$OUT/$BIN.version.part" && mv "$OUT/$BIN.version.part" "$OUT/$BIN.version"
+            write_build "$("$b" --version | awk 'NR == 1 { print $NF }')"
             info "$PLATFORM" "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$rv"
             ls -l "$OUT/$BIN"
             exit 0
@@ -447,7 +475,9 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
     "$b" --version
     cp "$b" "$OUT/bko-holt.part"
     chmod 755 "$OUT/bko-holt.part"
+    [[ $PLATFORM != linux-arm64 ]] || drop_build
     mv "$OUT/bko-holt.part" "$OUT/bko-holt"
+    [[ $PLATFORM != linux-arm64 ]] || write_build "$("$b" --version | awk 'NR == 1 { print $NF }')"
     info "$PLATFORM" "$(sha256sum "$OUT/bko-holt" | cut -d' ' -f1)" "$rv"
     ls -l "$OUT/bko-holt"
     exit 0

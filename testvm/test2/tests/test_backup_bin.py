@@ -37,6 +37,13 @@ R = TR.R
 BASH = shutil.which("bash")
 LINUX = sys.platform.startswith("linux") and shutil.which("flock")
 B40, H40 = "b" * 40, "a" * 40
+RUSTIC = "c" * 40 + " (local)\nrustic_core " + "d" * 40 + " (local)\n"
+
+
+def build_note(data, commit=B40, version="0.1.0"):
+    """build-holt.sh's NAME.build beside a binary of the bytes DATA."""
+    return f"sha256 {sha(data)}\ncommit {commit}\nversion {version}\n"
+
 THREE = ("bko-backup", "bko-holt", "rustic-bko")
 ELF = {"linux": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0\x3e\0",
        "linux-arm64": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0\xb7\0"}
@@ -97,6 +104,45 @@ class BuildHolt(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no " + src + "/stick/config-partition/settings.json", r.stderr)
 
+    def fake_build(self, plat, crate, commit, src=None):
+        """PLAT's build by a cargo that writes a program answering --version, readelf saying it is static."""
+        rel = {"backup": "backup-target", "holt": "holt-target"}[crate]
+        t = {"linux": "x86_64", "linux-arm64": "aarch64"}[plat] + "-unknown-linux-gnu"
+        name = {"backup": "bko-backup", "holt": "bko-holt"}[crate]
+        b, src = os.path.join(self.d, "bin"), src or os.path.join(self.d, "tree")
+        wr(os.path.join(b, "cargo"), f"#!/bin/sh\nmkdir -p '{self.d}/{rel}/{t}/release'\n"
+           f"printf '#!/bin/sh\\necho {name} 1.2.3\\n' >'{self.d}/{rel}/{t}/release/{name}'\n"
+           f"chmod 755 '{self.d}/{rel}/{t}/release/{name}'\n", 0o755)
+        wr(os.path.join(b, "readelf"), "#!/bin/sh\necho nothing dynamic\n", 0o755)
+        wr(os.path.join(b, "uname"), "#!/bin/sh\n[ \"$1\" = -n ] && exec /usr/bin/uname -n\n"
+           f"echo {'aarch64' if plat == 'linux-arm64' else 'x86_64'}\n", 0o755)
+        for f in ("backup/Cargo.toml", "holt/Cargo.toml", "holt/Cargo.lock", "holt/LICENSE", "holt/src/x.rs",
+                  "holt/tests/x.rs", "stick/config-partition/settings.json"):
+            wr(os.path.join(src, f), "")
+        if commit is not None:
+            wr(os.path.join(src, "COMMIT"), commit)
+        return self.run_bh(plat, HOLT_CRATE=crate, HOLT_SRC=src if crate == "backup" else os.path.join(src, "holt"),
+                           CARGO=os.path.join(b, "cargo"), PATH=b + os.pathsep + os.environ["PATH"])
+
+    @unittest.skipUnless(LINUX, "needs GNU realpath")
+    def test_the_build_note(self):
+        """bko-backup.build, and linux-arm64's bko-holt.build: the binary's sum, the tree's own COMMIT
+        (git archive --add-virtual-file writes it with no newline) and the version."""
+        for plat, crate, name in (("linux", "backup", "bko-backup"), ("linux-arm64", "holt", "bko-holt")):
+            with self.subTest(plat=plat, crate=crate):
+                r = self.fake_build(plat, crate, B40)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                out = os.path.join(self.d, "out")
+                self.assertEqual(rd(os.path.join(out, name + ".build")),
+                                 build_note(rd(os.path.join(out, name), "rb"), version="1.2.3"))
+
+    @unittest.skipUnless(LINUX, "needs GNU realpath")
+    def test_a_tree_of_no_commit_says_none(self):
+        r = self.fake_build("linux", "backup", None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no refresh script takes this binary", r.stderr)
+        self.assertIn("\ncommit none\n", rd(os.path.join(self.d, "out", "bko-backup.build")))
+
     def test_a_bad_crate(self):
         r = self.run_bh("linux", HOLT_CRATE="stick")
         self.assertEqual(r.returncode, 2)
@@ -154,17 +200,21 @@ class SetCase(unittest.TestCase):
         self.src = os.path.join(self.t, "build")
         self.kb = os.path.join(self.w, "backup-bin")
         for p in self.PLATS:
-            wr(os.path.join(self.src, p, "bko-backup"), program("bko-backup", p), 0o755)
-            wr(os.path.join(self.src, p, "bko-backup.version"), "0.1.0\n")
+            self.built(p)
             wr(os.path.join(self.w, "holt-bin", p, "bko-holt"), program("bko-holt", p), 0o755)
             wr(os.path.join(self.w, "holt-bin", p, "COMMIT"), H40 + "\n")
             wr(os.path.join(self.w, "bko-bin", p, "rustic-bko"), program("rustic-bko", p), 0o755)
-            wr(os.path.join(self.w, "bko-bin", p, "rustic-commit"), "cafe (local)\n")
+            wr(os.path.join(self.w, "bko-bin", p, "rustic-commit"), RUSTIC)
         self.seal()
         os.makedirs(os.path.join(self.w, "images"))
         # (No program here is run: this host is of neither architecture.)
         self.bin = os.path.join(self.t, "bin")
         wr(os.path.join(self.bin, "uname"), "#!/bin/sh\necho sparc64\n", 0o755)
+
+    def built(self, p, commit=B40, tag=""):
+        """build-holt.sh's bko-backup for P, of COMMIT."""
+        wr(os.path.join(self.src, p, "bko-backup"), program("bko-backup", p, tag=tag), 0o755)
+        wr(os.path.join(self.src, p, "bko-backup.build"), build_note(program("bko-backup", p, tag=tag), commit))
 
     def seal(self):
         wr(os.path.join(self.w, "holt-bin", "SHA256SUMS"), "".join(
@@ -201,27 +251,84 @@ class Refresh(SetCase):
         lines = []
         for a, p in (("linux-amd64", "linux"), ("linux-arm64", "linux-arm64")):
             d = os.path.join(self.kb, a)
-            self.assertEqual(sorted(os.listdir(d)), sorted(THREE + ("COMMIT", "HOLT_COMMIT", "VERSION", "rustic-commit")))
+            self.assertEqual(sorted(os.listdir(d)), sorted(THREE + ("COMMIT", "HOLT_COMMIT", "VERSION", "rustic-commit")
+                                                           + (("SHA256SUMS",) if p == "linux-arm64" else ())))
             self.assertEqual([rd(os.path.join(d, n)) for n in ("COMMIT", "HOLT_COMMIT", "VERSION", "rustic-commit")],
-                             [B40 + "\n", H40 + "\n", "0.1.0\n", "cafe (local)\n"])
+                             [B40 + "\n", H40 + "\n", "0.1.0\n", RUSTIC])
             for n in THREE:
                 self.assertEqual(rd(os.path.join(d, n), "rb"), program(n, p))
                 self.assertEqual(os.stat(os.path.join(d, n)).st_mode & 0o777, 0o755)
                 lines.append(f"{sha(program(n, p))}  {a}/{n}\n")
         self.assertEqual(rd(os.path.join(self.kb, "SHA256SUMS")), "".join(lines))
+        # An arm64 host's share stands alone: its own sums, names plain (setup's find reads them).
+        self.assertEqual(rd(os.path.join(self.kb, "linux-arm64", "SHA256SUMS")),
+                         "".join(f"{sha(program(n, 'linux-arm64'))}  {n}\n" for n in THREE))
+        self.assertNotIn("note:", r.stderr)
         # Never inside holt-bin, which is as it was.
         self.assertEqual(sorted(os.listdir(os.path.join(self.w, "holt-bin"))), ["SHA256SUMS", "linux", "linux-arm64"])
 
     def test_one_architecture_keeps_the_others_lines(self):
         self.assertEqual(self.refresh().returncode, 0)
-        wr(os.path.join(self.src, "linux", "bko-backup"), program("bko-backup", "linux", tag="new"), 0o755)
+        self.built("linux", "c" * 40, "new")
         r = self.refresh("linux", commit="c" * 40)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("two rounds' bundles in one set", r.stderr)
+        self.assertIn("isn't one round's bundle yet", r.stderr)
         self.assertEqual(rd(os.path.join(self.kb, "linux-amd64", "COMMIT")), "c" * 40 + "\n")
         self.assertEqual(rd(os.path.join(self.kb, "linux-arm64", "COMMIT")), B40 + "\n")
         s = rd(os.path.join(self.kb, "SHA256SUMS"))
         self.assertEqual(s.count("\n"), 6)
         self.assertIn(sha(program("bko-backup", "linux", tag="new")) + "  linux-amd64/bko-backup\n", s)
+
+    def test_the_other_architecture_is_checked_not_sealed_anew(self):
+        self.assertEqual(self.refresh().returncode, 0)
+        sums = rd(os.path.join(self.kb, "SHA256SUMS"))
+        bad = os.path.join(self.kb, "linux-arm64", "bko-backup")
+        wr(bad, program("bko-backup", "linux-arm64", tag="damaged"), 0o755)
+        r = self.refresh("linux")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("linux-arm64, which this run leaves as it is, doesn't check", r.stderr)
+        self.assertEqual(rd(os.path.join(self.kb, "SHA256SUMS")), sums)
+        # A line lost, or no sums at all (a refresh cut short): neither is sealed.
+        wr(bad, program("bko-backup", "linux-arm64"), 0o755)
+        wr(os.path.join(self.kb, "SHA256SUMS"), "".join(x for x in sums.splitlines(True) if "arm64/bko-backup" not in x))
+        self.assertEqual(self.refresh("linux").returncode, 2)
+        os.remove(os.path.join(self.kb, "SHA256SUMS"))
+        self.assertEqual(self.refresh("linux").returncode, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.kb, "SHA256SUMS")))
+        # Both refreshed: whole again.
+        self.assertEqual(self.refresh().returncode, 0)
+        self.assertEqual(rd(os.path.join(self.kb, "SHA256SUMS")), sums)
+
+    def test_a_failed_platform_leaves_the_set_unsealed(self):
+        self.assertEqual(self.refresh().returncode, 0)
+        # (cp fails for linux-arm64's alone.)
+        wr(os.path.join(self.bin, "cp"), "#!/bin/sh\ncase \"$*\" in *linux-arm64/bko-backup*) exit 1 ;; esac\n"
+           f"exec {shutil.which('cp')} \"$@\"\n", 0o755)
+        r = self.refresh()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("linux-arm64: not refreshed", r.stderr)
+        self.assertIn("has no SHA256SUMS now", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.kb, "SHA256SUMS")))
+        self.assertTrue(os.path.exists(os.path.join(self.kb, "linux-arm64", "bko-backup")))
+
+    def test_a_build_of_another_commit_refuses(self):
+        self.built("linux-arm64", "e" * 40)
+        self.refused(self.refresh(), "linux-arm64/bko-backup was built from commit " + "e" * 40)
+        self.built("linux-arm64", "none")
+        self.refused(self.refresh(), "was built from commit none")
+        self.built("linux-arm64")
+        wr(os.path.join(self.src, "linux-arm64", "bko-backup"), program("bko-backup", "linux-arm64", tag="older"), 0o755)
+        self.refused(self.refresh(), "bko-backup.build says")
+        os.remove(os.path.join(self.src, "linux-arm64", "bko-backup.build"))
+        self.refused(self.refresh(), "bko-backup.build (build-holt.sh")
+
+    def test_two_rounds_sources_refuse(self):
+        wr(os.path.join(self.w, "holt-bin", "linux-arm64", "COMMIT"), "e" * 40 + "\n")
+        self.refused(self.refresh(), "refresh both from one commit")
+        wr(os.path.join(self.w, "holt-bin", "linux-arm64", "COMMIT"), H40 + "\n")
+        wr(os.path.join(self.w, "bko-bin", "linux-arm64", "rustic-commit"), RUSTIC.replace("d", "e"))
+        self.refused(self.refresh(), "bko-bin is two rounds'")
 
     def test_a_missing_source_refuses(self):
         os.remove(os.path.join(self.w, "holt-bin", "linux-arm64", "bko-holt"))
@@ -251,6 +358,7 @@ class Refresh(SetCase):
 
     def test_the_wrong_machine_refuses(self):
         wr(os.path.join(self.src, "linux-arm64", "bko-backup"), program("bko-backup", "linux"), 0o755)
+        wr(os.path.join(self.src, "linux-arm64", "bko-backup.build"), build_note(program("bko-backup", "linux")))
         self.refused(self.refresh("linux-arm64"), "isn't a 64-bit ELF of linux-arm64's machine")
 
     def test_a_program_of_this_machine_is_run(self):
@@ -290,13 +398,14 @@ class Refresh(SetCase):
     def test_bad_usage(self):
         self.refused(self.refresh(commit="abc"), "COMMIT: 40 hex")
         self.refused(self.refresh("freebsd"), "PLATFORM: one of linux linux-arm64")
-        os.remove(os.path.join(self.src, "linux", "bko-backup.version"))
-        self.refused(self.refresh("linux"), "not a version")
+        wr(os.path.join(self.src, "linux", "bko-backup.build"), build_note(program("bko-backup", "linux"), version="x"))
+        self.refused(self.refresh("linux"), "bko-backup.build's version is 'x'")
 
 
 @unittest.skipUnless(LINUX, "needs flock, GNU tar and sha256sum")
 class Tarball(SetCase):
     NAME = "backotter-backup-0.1.0-linux-%s"
+    FROM = ("COMMIT", "HOLT_COMMIT", "rustic-commit", "VERSION")
 
     def setUp(self):
         super().setUp()
@@ -319,13 +428,17 @@ class Tarball(SetCase):
             with tarfile.open(os.path.join(self.out, top + ".tar")) as t:
                 ms = {m.name: m for m in t.getmembers()}
                 self.assertEqual(sorted(ms), sorted([top, f"{top}/SHA256SUMS", f"{top}/linux-{a}"]
-                                                    + [f"{top}/linux-{a}/{n}" for n in THREE]))
+                                                    + [f"{top}/linux-{a}/{n}" for n in THREE + self.FROM]))
                 self.assertEqual({(m.uid, m.gid, m.mtime) for m in ms.values()}, {(0, 0, 1767225600)})
                 self.assertEqual({ms[f"{top}/linux-{a}/{n}"].mode for n in THREE}, {0o755})
                 self.assertEqual(ms[f"{top}/SHA256SUMS"].mode, 0o644)
-                # The set's form, which setup's install.rs reads one folder up; only this ARCH's lines.
+                # The set's form, which setup's install.rs reads one folder up; only this ARCH's lines,
+                # then what the three were built from.
+                src = (B40 + "\n", H40 + "\n", RUSTIC.replace(" (local)", ""), "0.1.0\n")
                 self.assertEqual(t.extractfile(f"{top}/SHA256SUMS").read().decode(),
-                                 "".join(f"{sha(program(n, p))}  linux-{a}/{n}\n" for n in THREE))
+                                 "".join(f"{sha(program(n, p))}  linux-{a}/{n}\n" for n in THREE)
+                                 + "".join(f"{sha(x)}  linux-{a}/{n}\n" for n, x in zip(self.FROM, src)))
+                self.assertEqual([t.extractfile(f"{top}/linux-{a}/{n}").read().decode() for n in self.FROM], list(src))
 
     def test_the_same_set_gives_the_same_bytes(self):
         self.assertEqual(self.tarball("amd64").returncode, 0)
@@ -339,15 +452,86 @@ class Tarball(SetCase):
         self.assertEqual(self.tarball().returncode, 0)
         p = os.path.join(self.out, self.NAME % "amd64" + ".tar")
         a = rd(p, "rb")
-        wr(os.path.join(self.src, "linux", "bko-backup"), program("bko-backup", "linux", tag="new"), 0o755)
+        self.built("linux", tag="new")
         self.assertEqual(self.refresh("linux").returncode, 0)
+        sums = rd(os.path.join(self.out, "SHA256SUMS"))
         r = self.tarball()
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("is there with other bytes", r.stderr)
         self.assertEqual(rd(p, "rb"), a)
+        self.assertEqual(rd(os.path.join(self.out, "SHA256SUMS")), sums)
         self.assertEqual(self.tarball("--replace").returncode, 0)
         self.assertNotEqual(rd(p, "rb"), a)
         self.assertEqual(subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=self.out).returncode, 0)
+
+    def test_a_published_tarball_gets_no_new_sum(self):
+        self.assertEqual(self.tarball().returncode, 0)
+        arm, sums = os.path.join(self.out, self.NAME % "arm64" + ".tar"), os.path.join(self.out, "SHA256SUMS")
+        good, lines = rd(arm, "rb"), rd(sums)
+        wr(arm, good + b"x")
+        for args in (("amd64",), ("arm64",), ()):
+            with self.subTest(args=args):
+                r = self.tarball(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("damaged or replaced", r.stderr)
+                self.assertEqual(rd(sums), lines)
+        # --replace makes that one again; another's damage still refuses.
+        self.assertIn("damaged or replaced", self.tarball("--replace", "amd64").stderr)
+        self.assertEqual(self.tarball("--replace", "arm64").returncode, 0)
+        self.assertEqual((rd(arm, "rb"), rd(sums)), (good, lines))
+        # Gone, or with no line.
+        os.rename(arm, arm + ".away")
+        self.assertIn("is in its SHA256SUMS and not there", self.tarball("amd64").stderr)
+        os.rename(arm + ".away", arm)
+        wr(sums, "".join(x for x in lines.splitlines(True) if "arm64" not in x))
+        self.assertIn("has no line in", self.tarball("amd64").stderr)
+        # (Its own bytes made again, a run cut short before its line: the line comes.)
+        self.assertEqual(self.tarball("arm64").returncode, 0)
+        self.assertEqual(rd(sums), lines)
+        self.assertEqual(sorted(os.listdir(self.out)), ["SHA256SUMS"] + [self.NAME % a + ".tar" for a in ("amd64", "arm64")])
+
+    def test_only_the_rounds_own_bundle_is_released(self):
+        hb = os.path.join(self.w, "holt-bin", "linux", "bko-holt")
+        was = rd(hb, "rb")
+        wr(hb, was + b"later", 0o755)
+        r = self.tarball()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("linux-amd64/bko-holt isn't", r.stderr)
+        os.remove(hb)
+        self.assertIn("the set it came from was replaced", self.tarball().stderr)
+        wr(hb, was, 0o755)
+        wr(os.path.join(self.kb, "linux-arm64", "COMMIT"), "e" * 40 + "\n")
+        self.assertIn("two rounds' bundles in one set", self.tarball("amd64").stderr)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_a_staging_sets_tarballs_say_so(self):
+        stage = os.path.join(self.t, "stage")
+        self.assertEqual(self.refresh(BACKUP_BIN=stage).returncode, 0)
+        wr(os.path.join(self.w, "holt-bin", "linux", "bko-holt"), "later", 0o755)   # (not compared)
+        r = self.tarball("--set", stage)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(self.out)),
+                         ["SHA256SUMS"] + [f"backotter-backup-0.1.0-staging-linux-{a}.tar" for a in ("amd64", "arm64")])
+        r = subprocess.run([BASH, os.path.join(STICK, "backup-tarball.sh"), "--set", stage], env=self.env(),
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("say --out DIR", r.stderr)
+        self.assertIn("is the releases' folder",
+                      self.tarball("--set", stage, "--out", os.path.join(self.w, "backup-release")).stderr)
+
+    def test_too_old_a_program_isnt_released(self):
+        d = os.path.join(self.kb, "linux-amd64")
+        for n, words, say in (("bko-holt", '"ssh_key"', "has no repo_file"), ("rustic-bko", "--add-file", "--read-data-packs-from")):
+            with self.subTest(n=n):
+                old = program(n, "linux", words)
+                wr(os.path.join(d, n), old, 0o755)
+                wr(os.path.join(self.w, "holt-bin" if n == "bko-holt" else "bko-bin", "linux", n), old, 0o755)
+                s = rd(os.path.join(self.kb, "SHA256SUMS")).splitlines()
+                wr(os.path.join(self.kb, "SHA256SUMS"), "".join(
+                    (f"{sha(old)}  linux-amd64/{n}" if x.endswith(f"linux-amd64/{n}") else x) + "\n" for x in s))
+                self.assertIn(say, self.tarball().stderr)
+                self.setUp()
+                d = os.path.join(self.kb, "linux-amd64")
 
     def test_an_unsealed_or_changed_set_refuses(self):
         wr(os.path.join(self.kb, "linux-arm64", "bko-holt"), "x", 0o755)
@@ -378,6 +562,8 @@ class RefreshHoltArm64(unittest.TestCase):
         self.w, self.hr = os.path.join(self.t, "w"), os.path.join(self.t, "hr")
         for rel in ("bko-holt", "linux-arm64/bko-holt", "netbsd/bko-holt"):
             wr(os.path.join(self.hr, "holt-bin", self.CODE, rel), rel + "\n", 0o755)
+        self.note = os.path.join(self.hr, "holt-bin", self.CODE, "linux-arm64", "bko-holt.build")
+        wr(self.note, build_note("linux-arm64/bko-holt\n", H40))
 
     def run_it(self, *plats):
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-holt.sh"), H40, self.CODE] + list(plats),
@@ -396,6 +582,17 @@ class RefreshHoltArm64(unittest.TestCase):
         self.assertEqual(self.run_it("netbsd").returncode, 0)
         self.assertIn("  linux-arm64/bko-holt\n", rd(os.path.join(d, "SHA256SUMS")))
 
+    def test_a_binary_of_unknown_source_refuses(self):
+        for note, say in ((None, "bko-holt.build: HoltTest2 doesn't build linux-arm64's"),
+                          (build_note("another", H40), "bko-holt.build says"),
+                          (build_note("linux-arm64/bko-holt\n", B40), "was built from commit " + B40)):
+            with self.subTest(say=say):
+                os.remove(self.note) if note is None else wr(self.note, note)
+                r = self.run_it("linux", "linux-arm64")
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(say, r.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.w, "holt-bin")))
+
     def test_not_by_default(self):
         r = self.run_it()
         self.assertEqual(r.returncode, 2)
@@ -404,6 +601,113 @@ class RefreshHoltArm64(unittest.TestCase):
             wr(os.path.join(self.hr, "holt-bin", self.CODE, p, "bko-holt"), p, 0o755)
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.w, "holt-bin", "linux-arm64")))
+
+
+@unittest.skipUnless(LINUX and RD.REAL_RSYNC, "needs flock, GNU cp and rsync")
+class BinInstall(unittest.TestCase):
+    """stick/bko-bin-install.sh: a round's bin as bko-bin, under the image builds' locks."""
+
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-bb13-bin-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.r, self.bb = os.path.join(self.t, "roundrel19", "bin"), os.path.join(self.t, "bko-bin")
+        os.makedirs(os.path.join(self.t, "images"))
+        self.fill(self.r, "new", ("linux", "netbsd"))
+        self.fill(self.r, "new", ("linux-arm64",), own=True)
+        wr(os.path.join(self.r, "build-chopin.tsv"), "x\n")
+        self.fill(self.bb, "old", ("linux", "haiku"))
+        wr(os.path.join(self.bb, "BUILD-INFO"), "bko-bin set from round rel18\n")
+        self.prev = os.path.join(self.t, "bko-bin.prev-" + subprocess.run(
+            ["date", "+%Y%m%d"], capture_output=True, text=True).stdout.strip())
+
+    @staticmethod
+    def fill(d, tag, plats, own=False):
+        sums = {}
+        for p in plats:
+            for n in ("restic-bko", "rustic-bko", "rustic-commit"):
+                wr(os.path.join(d, p, n), f"{n} {p} {tag}\n", 0o755)
+                sums[f"./{n}" if own else f"./{p}/{n}"] = sha(f"{n} {p} {tag}\n")
+        wr(os.path.join(d, plats[0], "SHA256SUMS") if own else os.path.join(d, "SHA256SUMS"),
+           "".join(f"{s}  {n}\n" for n, s in sorted(sums.items())))
+
+    def tree(self, d):
+        return {os.path.relpath(os.path.join(p, f), d): rd(os.path.join(p, f)) for p, _, fs in os.walk(d) for f in fs}
+
+    def install(self, *args):
+        return subprocess.run([BASH, os.path.join(STICK, "bko-bin-install.sh")] + list(args or ("rel19",)),
+                              env=dict(os.environ, BKO_WORK=self.t), capture_output=True, text=True, timeout=120)
+
+    def refused(self, *texts):
+        was = self.tree(self.bb)
+        r = self.install()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        for t in texts:
+            self.assertIn(t, r.stderr)
+        self.assertEqual(self.tree(self.bb), was)
+        self.assertEqual([n for n in os.listdir(self.t) if n.startswith((".bko-bin", "bko-bin.prev"))
+                          and n != os.path.basename(self.prev)], [])
+
+    def test_installed_and_the_old_one_kept(self):
+        old = self.tree(self.bb)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        new, want = self.tree(self.bb), self.tree(self.r)
+        self.assertRegex(new.pop("BUILD-INFO"), r"^bko-bin set from round rel19, assembled \d{4}-\d\d-\d\d on ")
+        want.pop("build-chopin.tsv")
+        self.assertEqual(new, want)   # (haiku, which the round hasn't, is gone)
+        self.assertEqual(self.tree(self.prev), old)
+        self.assertEqual(sorted(os.listdir(self.t)), sorted(["bko-bin", os.path.basename(self.prev), "images", "roundrel19"]))
+
+    def test_a_second_one_that_day_refuses(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.refused("is there: move it away first")
+        self.assertFalse(os.path.exists(os.path.join(self.prev, "bko-bin")))
+
+    def test_an_image_build_or_a_round_refuses(self):
+        for lock, say in ((".lock-netbsd", "a build of netbsd is under way"), (".lock-haiku", "a build of haiku"),
+                          (".lock-linux-arm64", "a build of linux-arm64"), (".round.lock", "image round r8 mac holds this host")):
+            with self.subTest(lock=lock), open(os.path.join(self.t, "images", lock), "w") as f:
+                f.write("r8 mac\n")
+                f.flush()
+                fcntl.flock(f, fcntl.LOCK_EX)
+                self.refused(say)
+
+    def test_a_round_that_isnt_whole_refuses(self):
+        p = os.path.join(self.r, "linux-arm64", "rustic-bko")
+        was = rd(p)
+        wr(p, "damaged\n")
+        self.refused("doesn't check", "isn't a whole round")
+        wr(p, was)
+        wr(os.path.join(self.r, "openbsd", "rustic-bko"), "x\n")
+        self.refused("no SHA256SUMS in", "names openbsd/rustic-bko")
+        shutil.rmtree(os.path.join(self.t, "roundrel19"))
+        self.refused("no " + self.r)
+
+    def test_usage(self):
+        self.assertEqual(self.install("../x").returncode, 2)
+        self.assertEqual(self.install("a", "b").returncode, 2)
+
+
+class BundleCheck(unittest.TestCase):
+    """testvm/backup-bundle-check.sh's refusals (its run needs a KVM host and a guest)."""
+
+    def test_usage(self):
+        d = os.path.realpath(tempfile.mkdtemp(prefix="t2-bb13-bc-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        wr(os.path.join(d, "bin", "uname"), "#!/bin/sh\necho x86_64\n", 0o755)
+        arm, amd = (os.path.join(d, f"backotter-backup-0.1.0-linux-{a}.tar") for a in ("arm64", "amd64"))
+        for p in (arm, amd):
+            wr(p, "")
+        for args, say in (((), "usage:"), (("r1", "debian13", d + "/none.tar"), "no " + d + "/none.tar"),
+                          (("r1", "debian13", arm), "isn't backotter-backup-VERSION-linux-amd64.tar"),
+                          (("r1", "debian13", amd), "no guest debian13")):
+            with self.subTest(args=args):
+                r = subprocess.run([BASH, os.path.join(WT, "testvm", "backup-bundle-check.sh")] + list(args),
+                                   env=dict(os.environ, BKO_WORK=d, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"]),
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(say, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(d, "bundle-check")))
 
 
 W = "backotter-work"
@@ -424,6 +728,8 @@ class Promote(unittest.TestCase):
                 self.w.put("chopin", f"{self.kb}/{a}/{n}", f"{n} {p}\n", 0o755)
             self.w.put("chopin", f"{self.kb}/{a}/COMMIT", B40 + "\n")
             self.w.put("chopin", f"{self.kb}/{a}/HOLT_COMMIT", H40 + "\n")
+            self.w.put("chopin", f"{self.kb}/{a}/rustic-commit", RUSTIC)
+            self.w.put("chopin", f"{self.kb}/{a}/VERSION", "0.1.0\n")
         self.seal()
         for h in ("cage", "bigfoot"):
             os.makedirs(os.path.join(self.w.home(h), W, "images"))
@@ -432,6 +738,8 @@ class Promote(unittest.TestCase):
         self.w.put("chopin", f"{self.kb}/SHA256SUMS", "".join(
             f"{sha(self.w.read('chopin', f'{self.kb}/{a}/{n}'))}  {a}/{n}\n"
             for a in ("linux-amd64", "linux-arm64") for n in names))
+        self.w.put("chopin", f"{self.kb}/linux-arm64/SHA256SUMS", "".join(
+            f"{sha(self.w.read('chopin', f'{self.kb}/linux-arm64/{n}'))}  {n}\n" for n in names))
 
     def pb(self, *args):
         return self.w.run([RD.PROMOTE] + list(args))
@@ -446,14 +754,17 @@ class Promote(unittest.TestCase):
     def test_promote_then_up_to_date(self):
         r = self.pb("--sets", "backup-bin", "cage")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("cage backup-bin: 11 of 11 files copied from chopin, all 11 checked by sha256", r.stdout)
+        self.assertIn("cage backup-bin: 16 of 16 files copied from chopin, all 16 checked by sha256", r.stdout)
         self.assertEqual(self.w.files("cage", self.kb), self.w.files("chopin", self.kb))
-        self.assertIn("cage backup-bin: up to date (11 files)", self.pb("--sets", "backup-bin", "cage").stdout)
+        self.assertIn("cage backup-bin: up to date (16 files)", self.pb("--sets", "backup-bin", "cage").stdout)
 
     def test_an_arm64_host_gets_its_bundle_alone(self):
         r = self.pb("--sets", "backup-bin", "bigfoot")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual({k.split("/")[0] for k in self.w.files("bigfoot", self.kb)}, {"linux-arm64"})
+        # Its own sums went with it, the names plain, as setup reads them there.
+        self.assertEqual(self.w.read("bigfoot", f"{self.kb}/linux-arm64/SHA256SUMS"),
+                         self.w.read("chopin", f"{self.kb}/linux-arm64/SHA256SUMS"))
 
     def test_none_is_said_and_fails_only_when_named(self):
         shutil.rmtree(os.path.join(self.w.home("chopin"), self.kb))
@@ -482,15 +793,34 @@ class Promote(unittest.TestCase):
         self.w.put("chopin", f"{W}/bko-bin/linux-arm64/rustic-bko", "a later one\n", 0o755)
         self.nowhere(self.pb("--sets", "backup-bin", "cage"), "rustic-bko isn't bko-bin/linux-arm64/rustic-bko's")
 
-    def test_an_arm64_bundle_the_source_cant_compare_is_said(self):
-        shutil.rmtree(os.path.join(self.w.home("chopin"), W, "holt-bin", "linux-arm64"))
+    def test_a_bundle_the_source_cant_compare_goes_nowhere(self):
+        """No counterpart: the holt-bin or bko-bin it came from was replaced since, by one without it."""
+        for f in ("holt-bin/linux-arm64/bko-holt", "bko-bin/linux-arm64/rustic-bko", "bko-bin/linux/rustic-bko"):
+            with self.subTest(f=f):
+                p = os.path.join(self.w.home("chopin"), W, f)
+                os.rename(p, p + ".away")
+                self.nowhere(self.pb("--sets", "backup-bin", "cage"), f"no {f} to check", "was replaced since")
+                os.rename(p + ".away", p)
+
+    def test_two_rounds_architectures_go_nowhere(self):
+        for n, was, other in (("COMMIT", B40 + "\n", "e" * 40 + "\n"), ("HOLT_COMMIT", H40 + "\n", "e" * 40 + "\n"),
+                              ("rustic-commit", RUSTIC, "e" * 40 + "\n"), ("VERSION", "0.1.0\n", "0.1.1\n")):
+            with self.subTest(n=n):
+                self.w.put("chopin", f"{self.kb}/linux-arm64/{n}", other)
+                self.nowhere(self.pb("--sets", "backup-bin", "cage"), f"linux-amd64's {n} is ", "two rounds' bundles in one set")
+                self.w.put("chopin", f"{self.kb}/linux-arm64/{n}", was)
+
+    def test_one_architecture_alone_is_said(self):
+        shutil.rmtree(os.path.join(self.w.home("chopin"), self.kb, "linux-arm64"))
+        self.w.put("chopin", f"{self.kb}/SHA256SUMS", "".join(
+            x for x in self.w.read("chopin", f"{self.kb}/SHA256SUMS").splitlines(True) if "arm64" not in x))
         r = self.pb("--sets", "backup-bin", "cage")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("linux-arm64/bko-holt: not compared, this host has no holt-bin/linux-arm64/bko-holt", r.stderr)
-        os.unlink(os.path.join(self.w.home("chopin"), W, "bko-bin", "linux", "rustic-bko"))
-        r = self.pb("--sets", "backup-bin", "cage")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("no bko-bin/linux/rustic-bko to check", r.stderr)
+        self.assertIn("note: backup-bin has linux-amd64 alone", r.stderr)
+
+    def test_the_arm64_folders_own_sums_must_be_the_sets(self):
+        self.w.put("chopin", f"{self.kb}/linux-arm64/SHA256SUMS", "")
+        self.nowhere(self.pb("--sets", "backup-bin", "cage"), "linux-arm64/SHA256SUMS isn't")
 
     def test_a_round_refuses_it_and_an_image_build_doesnt(self):
         self.w.flag("lock-held")   # (an image build's lock: no build reads backup-bin)
@@ -509,7 +839,10 @@ def bundle(commit=B40, holt_commit=H40, **over):
     files = {n: {"sha": n[0] * 64, "line": n[0] * 64, "set": None if n == "bko-backup" else n[0] * 64} for n in THREE}
     for n, d in over.items():
         files[n.replace("_", "-")].update(d)
-    return {"commit": commit, "holt_commit": holt_commit, "files": files}
+    return {"commit": commit, "holt_commit": holt_commit, "rustic": "c" * 40, "version": "0.1.0", "files": files}
+
+
+BOTH = "linux-amd64", "linux-arm64"
 
 
 class BackupCheck(unittest.TestCase):
@@ -519,7 +852,22 @@ class BackupCheck(unittest.TestCase):
         return R.backup_check({"backup": backup, "sets": {"backup-bin": sums}}, "chopin", anc)
 
     def test_one_rounds_bundle_passes(self):
-        self.assertEqual(self.check({"linux-amd64": bundle(), "linux-arm64": bundle(holt_commit=B40)}), ([], []))
+        self.assertEqual(self.check({a: bundle() for a in BOTH}), ([], []))
+
+    def test_two_rounds_architectures_refuse(self):
+        for key, name in (("commit", "COMMIT"), ("holt_commit", "HOLT_COMMIT"), ("rustic", "rustic-commit"),
+                          ("version", "VERSION")):
+            with self.subTest(name=name):
+                bad, _ = self.check({"linux-amd64": bundle(), "linux-arm64": dict(bundle(), **{key: "e" * 40})})
+                self.assertEqual(len(bad), 1)
+                self.assertIn(f"two rounds' bundles in one set, {name} ", bad[0])
+        self.assertIn("linux-arm64 has no rustic-commit",
+                      self.check({"linux-amd64": bundle(), "linux-arm64": dict(bundle(), rustic=None)})[0][0])
+
+    def test_one_architecture_alone_is_a_warning(self):
+        bad, warn = self.check({"linux-amd64": bundle()})
+        self.assertEqual(bad, [])
+        self.assertIn("backup-bin on chopin has no linux-arm64", warn[0])
 
     def test_none_is_a_warning_and_older_facts_say_nothing(self):
         bad, warn = self.check({}, sums=None)
@@ -541,10 +889,11 @@ class BackupCheck(unittest.TestCase):
         self.assertIn("linux-arm64/rustic-bko rrrrrrrrrrrr is not bko-bin's 000000000000",
                       self.check({"linux-arm64": bundle(rustic_bko={"set": "0" * 64})})[0][0])
 
-    def test_a_set_that_names_none_is_a_warning(self):
-        bad, warn = self.check({"linux-arm64": bundle(bko_holt={"set": None})})
-        self.assertEqual(bad, [])
-        self.assertIn("linux-arm64/bko-holt can't be compared: chopin's holt-bin names no bko-holt", warn[0])
+    def test_a_set_that_names_none_refuses(self):
+        for a, n in ((a, n) for a in BOTH for n in ("bko-holt", "rustic-bko")):
+            bad, _ = self.check(dict({x: bundle() for x in BOTH}, **{a: bundle(**{n.replace("-", "_"): {"set": None}})}))
+            self.assertEqual(len(bad), 1)
+            self.assertIn(f"{a}/{n} can't be compared: chopin's {'holt' if n == 'bko-holt' else 'bko'}-bin names no {n}", bad[0])
 
     def test_commits(self):
         bad, _ = self.check({"linux-amd64": bundle()}, anc=lambda a, b: False)
@@ -579,7 +928,7 @@ class Plan(unittest.TestCase):
         return R.plan_round(g, TR.BUILDERS, "chopin", rows, TR.OPTS, TR.TODAY, TR.TABLE, ancestor=lambda a, b: True)
 
     def test_planned_with_it(self):
-        g, rows = self.world({"linux-amd64": bundle()})
+        g, rows = self.world({a: bundle() for a in BOTH})
         p = self.plan(g, rows)
         self.assertIsNone(p["refused"])
         self.assertEqual(p["warnings"], [])
@@ -591,7 +940,7 @@ class Plan(unittest.TestCase):
                       self.plan(g, rows)["refused"])
 
     def test_a_builders_other_one_is_a_warning(self):
-        g, rows = self.world({"linux-amd64": bundle()})
+        g, rows = self.world({a: bundle() for a in BOTH})
         g["cage"]["facts"]["sets"]["backup-bin"] = None
         p = self.plan(g, rows)
         self.assertIsNone(p["refused"])
@@ -624,6 +973,8 @@ class Facts(TI.EnvCase):
             wr(os.path.join(kb, "linux-amd64", n), t, 0o755)
         wr(os.path.join(kb, "linux-amd64", "COMMIT"), B40 + "\n")
         wr(os.path.join(kb, "linux-amd64", "HOLT_COMMIT"), H40 + "\n")
+        wr(os.path.join(kb, "linux-amd64", "rustic-commit"), RUSTIC)
+        wr(os.path.join(kb, "linux-amd64", "VERSION"), "0.1.0\n")
         sums = "".join(f"{sha(t)}  linux-amd64/{n}\n" for n, t in
                        (("bko-backup", "backup\n"), ("bko-holt", "holt linux\n"), ("rustic-bko", "rustic linux\n")))
         wr(os.path.join(kb, "SHA256SUMS"), sums)
@@ -633,10 +984,13 @@ class Facts(TI.EnvCase):
         self.assertEqual(f["sets"]["backup-bin"], sha(sums))
         b = f["backup"]["linux-amd64"]
         self.assertEqual((sorted(f["backup"]), b["commit"], b["holt_commit"]), (["linux-amd64"], B40, H40))
+        self.assertEqual((b["rustic"], b["version"]), ("c" * 40 + " " + "d" * 40, "0.1.0"))
         x = sha("holt linux\n")
         self.assertEqual(b["files"]["bko-holt"], {"sha": x, "line": x, "set": x})
         self.assertEqual(b["files"]["bko-backup"], {"sha": sha("backup\n"), "line": sha("backup\n"), "set": None})
-        self.assertEqual(R.backup_check(f, "chopin", lambda a, b: True), ([], []))
+        bad, warn = R.backup_check(f, "chopin", lambda a, b: True)
+        self.assertEqual((bad, len(warn)), ([], 1))
+        self.assertIn("has no linux-arm64", warn[0])
 
 
 if __name__ == "__main__":

@@ -13,10 +13,12 @@
 #
 # PLATFORMs default to all seven.  linux-arm64 is refreshed only when named
 # (docs/design/arm64.md A2: no image takes it, HoltTest2 doesn't build it; put
-# build-holt.sh linux-arm64's binary in CODE/linux-arm64/ first), for
-# backup-bin's arm64 bundle (stick/img-refresh-backup.sh); its directory gets
-# a SHA256SUMS of its own too, as every set's linux-arm64/ has.  Every source is checked before anything is
-# written, against CODE/SHA256SUMS when that has its line.  Refused while a
+# build-holt.sh linux-arm64's bko-holt and bko-holt.build in CODE/linux-arm64/
+# first), for backup-bin's arm64 bundle (stick/img-refresh-backup.sh); its
+# directory gets a SHA256SUMS of its own too, as every set's linux-arm64/ has.
+# Every source is checked before anything is written, against CODE/SHA256SUMS
+# when that has its line; linux-arm64's, put there by hand, against its
+# bko-holt.build, which must name this binary and COMMIT.  Refused while a
 # build of the platform holds images/.lock-PLATFORM, which this script then
 # holds until it ends, and when T2_HOST_ROOT isn't the default and
 # BKO_WORK/holt-bin is the real one, under any of its names (a test writing to
@@ -66,6 +68,13 @@ for p; do
     if [[ -n $want ]]; then
         got=$(sha256sum "$f" | cut -d' ' -f1)
         [[ $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
+    fi
+    if [[ $p == linux-arm64 ]]; then
+        [[ -f $f.build ]] || die "no $f.build: HoltTest2 doesn't build linux-arm64's, so what this one is must be said (build-holt.sh writes it beside the binary: bring both)"
+        b=$(awk '$1 == "sha256" { print $2 }' "$f.build") c=$(awk '$1 == "commit" { print $2 }' "$f.build")
+        got=$(sha256sum "$f" | cut -d' ' -f1)
+        [[ $got == "$b" ]] || die "$f is ${got:0:12}, bko-holt.build says ${b:0:12}"
+        [[ $c == "$COMMIT" ]] || die "$f was built from commit ${c:-none}, not ${COMMIT:0:12} (bko-holt.build)"
     fi
     if [[ -d $I ]]; then   # (held to the end of this script: no build starts under the copy)
         exec {lk}>>"$I/.lock-$p" || die "can't open $I/.lock-$p"

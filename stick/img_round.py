@@ -531,7 +531,9 @@ BACKUP_AGAIN = "stick/img-refresh-backup.sh"
 def backup_check(facts, ref, ancestor=is_ancestor):
     """docs/design/bko-backup.md, decision 4 and BB13: why the reference REF's backup-bin (FACTS,
     img_round_facts.py's) isn't this round's bundle, and what to say of it: ([why], [warnings]).
-    None there is a warning (no image carries it); facts from a stick/ before BB13 say nothing."""
+    None there is a warning (no image carries it), and so is one architecture alone; facts from a
+    stick/ before BB13 say nothing.  backup-set.sh's backup_set_check is the same rule on a host,
+    without the commits' ancestry."""
     if "backup" not in facts:
         return [], []
     have, bad, warn = facts["backup"] or {}, [], []
@@ -549,7 +551,8 @@ def backup_check(facts, ref, ancestor=is_ancestor):
                            f"rerun {BACKUP_AGAIN}")
             elif n != "bko-backup" and not f.get("set"):
                 where = "holt-bin" if n == "bko-holt" else "bko-bin"
-                warn.append(f"backup-bin's {arch}/{n} can't be compared: {ref}'s {where} names no {n} for it")
+                bad.append(f"{arch}/{n} can't be compared: {ref}'s {where} names no {n} for it, so the set it came "
+                           f"from was replaced since: refresh {where} with {arch}'s, then rerun {BACKUP_AGAIN}")
             elif n != "bko-backup" and f["set"] != f["sha"]:
                 where = "holt-bin" if n == "bko-holt" else "bko-bin"
                 bad.append(f"{arch}/{n} {_short(f['sha'])} is not {where}'s {_short(f['set'])} (the bundle is one "
@@ -573,6 +576,18 @@ def backup_check(facts, ref, ancestor=is_ancestor):
                                "refresh holt-bin" if x is False else
                                f"{arch}: can't tell whether {fl} is an ancestor of {h[:7]}: {x} (fetch both into {REPO})")
                     break
+    for key, name in (("commit", "COMMIT"), ("holt_commit", "HOLT_COMMIT"), ("rustic", "rustic-commit"),
+                      ("version", "VERSION")):
+        got = {arch: have[arch].get(key) for arch in sorted(have)}
+        if key in ("rustic", "version"):   # (a missing commit is said above)
+            bad += [f"{arch} has no {name}: rerun {BACKUP_AGAIN}" for arch, v in got.items() if not v]
+        if len({v for v in got.values() if v}) > 1:
+            bad.append(f"two rounds' bundles in one set, {name} " +
+                       " and ".join(f"{str(v)[:12]} for {arch}" for arch, v in got.items()) +
+                       f": rerun {BACKUP_AGAIN} for both")
+    for arch in ("linux-amd64", "linux-arm64"):
+        if arch not in have:
+            warn.append(f"backup-bin on {ref} has no {arch}: no tarball for it goes out with this round")
     return bad, warn
 
 

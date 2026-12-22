@@ -10,7 +10,7 @@
 # HOST: a host of testvm/hosts.json (all: every enabled amd64 host but the
 # source).  An arm64 host (hosts.json's arch: bigfoot), named, gets only each
 # set's arm64 directories (*-arm64/: linux-arm64/, docs/design/arm64.md A2,
-# each with its own SHA256SUMS), never an amd64 binary; a set with none
+# each with its own SHA256SUMS, backup-bin's too), never an amd64 binary; a set with none
 # (cmp-bin) is left alone there, and said.  An amd64 host gets each set
 # whole, as ever.
 # --from: the source, any enabled amd64 host with the build role, of either
@@ -46,12 +46,13 @@
 # build reads it, so it takes no images/.lock-PLATFORM, but the round's plan
 # checks it, so a round that holds a host refuses it there as it does the
 # images' sets.  A source with none promotes nothing (said; a failure only
-# when --sets names it).  One that isn't sealed (no SHA256SUMS, or not
-# exactly the three of each linux-ARCH/, or no COMMIT or HOLT_COMMIT), or
-# whose bko-holt or rustic-bko isn't the one in the source's own holt-bin or
-# bko-bin (the bundle is one round's), is promoted nowhere; an arm64 one the
-# source's holt-bin or bko-bin has no PLATFORM/ for is said, not refused.
-# Promote it with or after those two, never before them.
+# when --sets names it).  One that isn't one round's sealed bundle is
+# promoted nowhere, by stick/backup-set.sh's backup_set_check: no SHA256SUMS,
+# or not exactly the three of each linux-ARCH/, or no COMMIT, HOLT_COMMIT,
+# rustic-commit or VERSION; two architectures of different commits; or a
+# bko-holt or rustic-bko that isn't the one in the source's own holt-bin or
+# bko-bin, or that they no longer have.  A set with one architecture alone
+# goes, and is said.  Promote it with or after those two, never before them.
 #
 # For each set: on the source, every SHA256SUMS in the set must check
 # (sha256sum -c), and a manifest of every file's sha256 (and every symlink's
@@ -145,6 +146,9 @@ fi
 targets=${targets# }
 [[ -n $targets ]] || die "no host to promote to"
 
+# What a whole backup-bin is: this checkout's rule, not the host's copy of it.
+SETLIB=$(cat "$here/../stick/backup-set.sh") || die "no $here/../stick/backup-set.sh"
+
 # The hosts' side: a script on ssh's stdin, OP W ARGS... as bash -s's arguments
 # (M: a manifest, for verify).  Every path is relative to ~/W.
 read -r -d '' REMOTE <<'EOF' || true
@@ -205,32 +209,6 @@ sealed() {  # SET: 4 when it has no PLATFORM/bko-rescue; else 0 when its SHA256S
     done
     return $bad
 }
-bundled() {  # SET: 4 when it has no linux-ARCH/; else 0 when it is sealed and of the holt-bin and bko-bin here
-    local d a p n s w bad=0 any=0 names
-    for d in "$1"/linux-*/; do
-        [ -d "$d" ] || continue
-        any=1 d=${d%/} a=${d##*/} p=${d##*/}
-        [ "$p" != linux-amd64 ] || p=linux
-        [ -f "$1/SHA256SUMS" ] || { echo "$1 has $a and no SHA256SUMS (a refresh cut short: rerun stick/img-refresh-backup.sh)" >&2; return 1; }
-        names=$(awk -v d="$a/" 'index($2, d) == 1 { print substr($2, length(d) + 1) }' "$1/SHA256SUMS" | LC_ALL=C sort | tr '\n' ' ')
-        [ "$names" = "bko-backup bko-holt rustic-bko " ] ||
-            { echo "$1/SHA256SUMS names ${names:-nothing }for $a, not bko-backup, bko-holt and rustic-bko (rerun stick/img-refresh-backup.sh)" >&2; bad=1; continue; }
-        for n in COMMIT HOLT_COMMIT; do
-            grep -qxE '[0-9a-f]{40}' "$d/$n" 2>/dev/null || { echo "$d has no $n (rerun stick/img-refresh-backup.sh)" >&2; bad=1; }
-        done
-        for n in holt-bin/$p/bko-holt bko-bin/$p/rustic-bko; do
-            if [ ! -f "$n" ]; then
-                [ "$p" != linux ] || { echo "no $n to check $d by (its bundle is one round's)" >&2; bad=1; continue; }
-                echo "$d/${n##*/}: not compared, this host has no $n" >&2; continue
-            fi
-            s=$(sha256sum "$n" | cut -d' ' -f1)
-            w=$(awk -v f="$a/${n##*/}" '$2 == f { print $1 }' "$1/SHA256SUMS")
-            [ "$s" = "$w" ] || { echo "$d/${n##*/} isn't $n's (another round's: rerun stick/img-refresh-backup.sh)" >&2; bad=1; }
-        done
-    done
-    [ $any = 1 ] || return 4
-    return $bad
-}
 install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image builds' locks
     local set_=$1 stage=$2 n=4 p
     case $stage in .promote-*) ;; *) echo "bad stage $stage" >&2; return 2 ;; esac
@@ -252,7 +230,7 @@ case $op in
     sums) sums "$1" ;;
     selfcheck) selfcheck "$1" ;;
     sealed) sealed "$1" ;;
-    bundled) bundled "$1" ;;
+    bundled) backup_set_check "$1" holt-bin bko-bin ;;   # (stick/backup-set.sh, sent before this)
     verify) verify "$1" ;;
     stage) case $1 in .promote-*) rm -rf "$1" && mkdir -p "$1" ;; *) exit 2 ;; esac ;;
     drop) case $1 in .promote-*) rm -rf "$1" ;; *) exit 2 ;; esac ;;
@@ -273,7 +251,7 @@ remote() {
     {
         printf 'PLATFORMS="%s"\n' "$PLATFORMS"
         printf "IFS= read -r -d '' M <<'BKO_MANIFEST_END' || true\n%s\nBKO_MANIFEST_END\n" "$m"
-        printf '%s\n' "$REMOTE"
+        printf '%s\n' "$SETLIB" "$REMOTE"
     } | ssh -o BatchMode=yes -o ServerAliveInterval=60 "$h" "bash -s -- $op $W ${a[*]+${a[*]}}"
 }
 paths() { sed -E 's/^link  //; s/^[0-9a-f]{64}  //; s/ -> .*$//'; }

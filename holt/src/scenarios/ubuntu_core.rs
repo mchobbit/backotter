@@ -923,6 +923,24 @@ fn snapcore_fde_guest() {
 /// What the dump refuses (docs/design/ubuntu-core.md, "dump", v1): not run
 /// mode, a kernel being tried, changes in progress, another gadget, a
 /// locked ubuntu-data; and load's own refusal of a resized seed.
+/// snapd's state.json there but not JSON: the snaps are read from their
+/// files alone, and the dump says so.
+#[test]
+fn snapcore_unreadable_state_is_warned_of() {
+    let t = snapcore_tree(false);
+    let f = "/run/mnt/data/system-data/var/lib/snapd/state.json";
+    t.file(f, "{\"data\": {\"snaps\"");
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    let w = arr(&v, &["warnings"]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    let text = w[0].as_str().unwrap();
+    assert!(
+        text.contains("state.json") && text.contains("at byte 17"),
+        "{text}"
+    );
+    assert_eq!(crate::snapcore::refusal(&v), None);
+}
+
 #[test]
 fn snapcore_refusals() {
     let t = snapcore_tree(false);

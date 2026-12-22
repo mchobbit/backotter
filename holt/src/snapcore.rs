@@ -872,10 +872,13 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
                 .collect()
         })
         .unwrap_or_default();
-    let state = data
-        .as_ref()
-        .and_then(|d| sys.read(&format!("{d}/{STATE}")))
-        .and_then(|t| crate::json::parse(&t).ok());
+    let state = data.as_ref().and_then(|d| {
+        let path = format!("{d}/{STATE}");
+        let t = sys.read(&path)?;
+        crate::json::parse(&t)
+            .map_err(|e| sys.warn(format!("Ubuntu Core: snapd's {path} can't be read ({e}): the dump lists the snaps by their files only, without their current revisions; the file itself is backed up as it is")))
+            .ok()
+    });
     let from_state = state.as_ref().map(state_snaps).unwrap_or_default();
     let mut snap_names: Vec<String> = snap_files
         .iter()

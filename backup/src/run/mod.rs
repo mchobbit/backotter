@@ -968,6 +968,18 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
             ));
         }
         rep.say(&format!("would back up into {}", opened.r.repo().shown()));
+        // 14, as a real run would find it now (nothing written).
+        let host = host_of(&layout, &st.install_id);
+        let now = h.now();
+        forget::preview(
+            &opened.r,
+            &st.dir,
+            &opened.repository_id,
+            &host,
+            &st.config.keep,
+            now,
+            &mut |l| rep.say(l),
+        );
         if !o.no_stick {
             crate::stick::cmd::dry_run(h, rep);
         }
@@ -1070,6 +1082,12 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     // 14. Forget and prune.
     stopped(h)?;
     let host_now = h.now();
+    // C, the snapshot tagged around the prune, is the run's own: never
+    // forgotten, its ID followed through each tag change.
+    let mut c = owed::Tracked {
+        want: rep.first_id.clone(),
+        ..Default::default()
+    };
     let stepped = forget::step(
         &opened.r,
         &st.dir,
@@ -1077,30 +1095,52 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         &host,
         &st.config.keep,
         host_now,
+        &mut c,
         &mut |p| h.step14(p),
         &mut |l| rep.say(l),
     );
-    // The snapshot's ID now (step 14's tag on it, and off, saved it anew).
-    if let Some(first) = rep.first_id.clone() {
-        if let Ok(snaps) = opened.r.snapshots() {
-            if let Some(s) = crate::rustic::parse::renamed(&snaps, &first) {
-                rep.id = Some(s.id.clone());
+    // The snapshot's ID now (step 14's tag on it, and off, saved it anew):
+    // as C's tracking left it; listed again, even after a signal, only when
+    // a tag change on it failed part-way.
+    if c.is_want {
+        if c.unsure {
+            if let Some(first) = rep.first_id.clone() {
+                match opened.r.snapshots_after_stop() {
+                    Ok(snaps) => {
+                        if let Some(s) = crate::rustic::parse::renamed(&snaps, &first) {
+                            rep.id = Some(s.id.clone());
+                        }
+                    }
+                    Err(e) => rep.note(format!(
+                        "the snapshot's ID after step 14's tag change isn't known ({e}): it was first saved as {first}"
+                    )),
+                }
             }
+        } else if let Some(id) = c.id.clone() {
+            rep.id = Some(id);
         }
     }
     let stepped = stepped?;
-    if !stepped.forgotten.is_empty() {
+    let inconsistent = stepped.forgotten_inconsistent;
+    let checked_gone = stepped.forgotten.len() - inconsistent;
+    if checked_gone > 0 {
         rep.note(format!(
-            "forgot {} checked snapshot(s) the keep policy left out",
-            stepped.forgotten.len()
+            "forgot {checked_gone} checked snapshot(s) the keep policy left out"
+        ));
+    }
+    if inconsistent > 0 {
+        rep.note(format!(
+            "forgot {inconsistent} inconsistent unchecked snapshot(s) over 7 days old (open question 14)"
         ));
     }
     if stepped.pruned {
         rep.note("pruned, and the packs the prune wrote read back");
     }
-    if let Some(f) = stepped.failed {
+    for f in stepped.failed {
         rep.note(f);
     }
+    // A signal during step 14's last call: the exit path, as at any step.
+    stopped(h)?;
     // 15. Store files.
     if let Some(m) = &ctx.machine {
         store_files(m, &opened, &layout, &st, &setup, &headers, rep);
@@ -1831,7 +1871,9 @@ fn backup_step(
     let text = system::render(&doc).map_err(|e| failed("system_json", e))?;
     state::write_file(&paths.work, "system.json", text.as_bytes())
         .map_err(|e| failed("work", e))?;
-    let (globs, tags) = excludes(&st.config.excludes, &paths.cache, tree_dir, tops);
+    let (globs, mut tags) = excludes(&st.config.excludes, &paths.cache, tree_dir, tops);
+    // This tool's own (step 14's keep policy counts these alone).
+    tags.insert(0, decide::OWN_TAG.to_string());
     let mut add_files = vec![AddFile {
         at: SYSTEM_JSON_AT.into(),
         file: paths.work.join("system.json"),

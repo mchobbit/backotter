@@ -39,6 +39,7 @@ use bko_holt::testutil::TempDir;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PW: &str = "correct horse battery";
 const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
@@ -46,6 +47,9 @@ const ID_A: &str = "0f1e2d3c-4b5a-4987-8a1b-2c3d4e5f6a7b";
 const HOST: &str = "host-1";
 const OWED: &str = "bko-read-owed";
 const DAY: i64 = 86_400;
+
+/// The run's stop flag, as the machine's signal handlers set it.
+static STOP: AtomicBool = AtomicBool::new(false);
 
 fn tool(var: &str) -> Option<PathBuf> {
     let p = std::env::var_os(var).map(PathBuf::from);
@@ -87,6 +91,10 @@ struct Test {
     tree: PathBuf,
     /// Step 14's point at which the next run stops (as a power cut would).
     stop_at: Option<Point>,
+    /// Step 14's point after which a signal comes: the stop flag set, the
+    /// run going on as the machine's does (its next rustic-bko call not
+    /// started).
+    flag_at: Option<Point>,
     /// The points the last run passed.
     passed: Vec<Point>,
 }
@@ -101,8 +109,8 @@ impl Host for Test {
         Ok(())
     }
 
-    fn stop_flag(&self) -> Option<&'static std::sync::atomic::AtomicBool> {
-        None
+    fn stop_flag(&self) -> Option<&'static AtomicBool> {
+        Some(&STOP)
     }
 
     fn now(&self) -> i64 {
@@ -178,6 +186,10 @@ impl Host for Test {
 
     fn step14(&mut self, at: Point) -> Result<(), Stop> {
         self.passed.push(at);
+        if self.flag_at == Some(at) {
+            STOP.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         if self.stop_at == Some(at) {
             return Err(Stop::new(
                 Exit::Failed,
@@ -262,12 +274,32 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 /// tree of its own (one file of SEED's), tagged `bko-unchecked` and TAGS;
 /// CHECKED: `bko-unchecked` removed after.  Its ID now.
 fn fabricate(t: &Test, r: &Rustic, secs: i64, seed: u64, tags: &[&str], checked: bool) -> String {
+    fabricate_as(t, r, secs, seed, tags, checked, true)
+}
+
+/// `fabricate`'s; OWN: tagged `bko-backup` (this tool's), else as
+/// bko-stick-backup saves one.
+fn fabricate_as(
+    t: &Test,
+    r: &Rustic,
+    secs: i64,
+    seed: u64,
+    tags: &[&str],
+    checked: bool,
+    own: bool,
+) -> String {
     let tree = t.tree.parent().unwrap().join(format!("past/{seed}"));
     write(&tree.join(format!("srv/past/{seed}")), &noise(seed, 20_000));
     let b = Backup {
         tree: tree.clone(),
         host: HOST.into(),
-        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+        // This tool's own runs (a stick backup has no such tag).
+        tags: own
+            .then_some("bko-backup")
+            .into_iter()
+            .chain(tags.iter().copied())
+            .map(str::to_string)
+            .collect(),
         globs: Vec::new(),
         // The machine's own system.json (the first run's), as every
         // snapshot of this tool has: the install-ID check reads the newest
@@ -459,6 +491,7 @@ fn forget_and_prune() {
         },
         tree: tp.join("tree"),
         stop_at: None,
+        flag_at: None,
         passed: Vec::new(),
     };
     private_dir(&paths.work);
@@ -531,6 +564,21 @@ fn forget_and_prune() {
             fabricate(&t, &r, secs - 3600, seed + 1000, &[], true);
         }
     }
+    // bko-stick-backup's backups in the same repository (the same host, no
+    // label, checked, no bko-backup tag): never this tool's to forget.
+    let mut stick = BTreeSet::new();
+    for k in [2_i64, 9, 16, 23, 30, 37] {
+        let id = fabricate_as(
+            &t,
+            &r,
+            today - k * DAY + 20 * 3600,
+            7000 + u64::try_from(k).unwrap(),
+            &[],
+            true,
+            false,
+        );
+        stick.insert(id);
+    }
     let before = r.snapshots().unwrap();
     // A run: the policy over the checked ones alone, run 1's snapshot
     // (today's older one) and every snapshot that falls out forgotten.
@@ -544,7 +592,13 @@ fn forget_and_prune() {
         .clone();
     let mut all = before.clone();
     all.push(new.clone());
-    let want = run::forget::select(&all, HOST, &bko_backup::config::Keep::default(), now());
+    let want = run::forget::select(
+        &all,
+        HOST,
+        rep.first_id.as_deref(),
+        &bko_backup::config::Keep::default(),
+        now(),
+    );
     assert!(want.forget.len() > 10, "{want:#?}");
     let gone: BTreeSet<String> = first_ids(&before)
         .difference(&first_ids(&after))
@@ -571,13 +625,17 @@ fn forget_and_prune() {
     // (one under 7 days old), the 4th forgotten.
     let left = first_ids(&after);
     assert!(unchecked.is_subset(&left), "{unchecked:?}");
+    assert!(
+        stick.iter().all(|i| after.iter().any(|s| &s.id == i)),
+        "bko-stick-backup's are left alone"
+    );
     let kept_inc: Vec<&String> = inconsistent.iter().filter(|i| left.contains(*i)).collect();
     assert_eq!(kept_inc, inconsistent.iter().take(3).collect::<Vec<_>>());
     // The newest checked is the run's own; 7 daily slots at most, so at
     // most 7 checked snapshots of the last 7 days with any.
     let checked: Vec<&Snapshot> = after
         .iter()
-        .filter(|s| !s.has_tag("bko-unchecked"))
+        .filter(|s| !s.has_tag("bko-unchecked") && s.has_tag("bko-backup"))
         .collect();
     assert!(checked.len() <= 7 + 5 + 12, "{}", checked.len());
     assert_eq!(
@@ -747,6 +805,71 @@ fn forget_and_prune() {
         wrote_any,
         "no prune wrote a pack: item 6's read was never made"
     );
+
+    // A signal during step 14 (the stop flag set just after a point, the
+    // run going on as the machine's does): the next rustic-bko call isn't
+    // started, the run exits 1 (interrupted), its result names its
+    // snapshot by the ID it has now, and a prune that never ran isn't
+    // recorded (due again).  The next run reads what is owed, then prunes.
+    for p in [Point::Tagged, Point::ListedAgain, Point::ReadAllRemoved] {
+        seed += 1;
+        fabricate(&t, &r, today - 2 * DAY + 5400, seed, &[], true);
+        write(
+            &tree.join(format!("srv/data/s{seed}")),
+            &noise(seed, 40_000),
+        );
+        prune_due(&t, &repo_id);
+        let due_at = run::forget::last_prune(st, &repo_id).unwrap().unwrap();
+        t.flag_at = Some(p);
+        let (d, rep, log) = run(&mut t);
+        t.flag_at = None;
+        STOP.store(false, Ordering::SeqCst);
+        if !t.passed.contains(&p) {
+            assert_eq!(run::decide::exit_of(&d), Exit::Checked, "{p:?}: {d:?}");
+            eprintln!("== signal after {p:?}: not reached (the prune wrote no pack)");
+            continue;
+        }
+        let e = d.unwrap_err();
+        assert_eq!(
+            (e.exit, e.code),
+            (Exit::Failed, "interrupted"),
+            "signal after {p:?}: {e:?}\n{}",
+            tail(&log)
+        );
+        let snaps = r.snapshots().unwrap();
+        let own = snaps
+            .iter()
+            .find(|s| Some(s.first_id()) == rep.first_id.as_deref())
+            .unwrap_or_else(|| panic!("{p:?}: the run's snapshot is gone"));
+        assert_eq!(
+            rep.id.as_deref(),
+            Some(own.id.as_str()),
+            "signal after {p:?}: the result names the snapshot's ID now"
+        );
+        assert!(!own.has_tag("bko-unchecked"), "{p:?}");
+        if p == Point::Tagged {
+            assert_eq!(
+                run::forget::last_prune(st, &repo_id).unwrap(),
+                Some(due_at),
+                "a prune that never ran isn't recorded"
+            );
+        }
+        let (rep, log) = passes(&mut t);
+        assert!(
+            log.contains("a whole read is owed") || log.contains("a read is owed: the"),
+            "signal after {p:?}: the next run reads what is owed\n{}",
+            tail(&log)
+        );
+        if p == Point::Tagged {
+            assert!(
+                rep.said.iter().any(|l| l.contains("pruned")),
+                "the prune due again runs: {:?}",
+                rep.said
+            );
+        }
+        assert!(!has(st, "read-all") && !has(st, "read-packs"), "{p:?}");
+        assert_eq!(owed_tags(&r), 0, "{p:?}");
+    }
 
     // The state restored from before a prune whose read is still owed
     // (stopped once read-packs is written and read-all removed): the tag

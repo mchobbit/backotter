@@ -291,7 +291,9 @@ bko-backup --version [--json]
   repository path (Run step 13, open question 19).
 
 Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
-`bko-unchecked`); 2 bad arguments or config; 3 refused (not root, not
+`bko-unchecked`; or, once checked, its step 14 was stopped by a signal
+or its prune's read failed: result `checked: true`, the read owed to
+the next run's step 11); 2 bad arguments or config; 3 refused (not root, not
 Linux, unsupported system or layout, an uncovered file system, a token-only LUKS volume,
 another machine's repository: said why); 4 deferred (target absent,
 system busy: the timer tries again); 5 checked but partial (files that
@@ -600,7 +602,7 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    before step 6 (see btrfs, below).
 9. **Backup**: `rustic-bko -P EMPTY --password-file PW --no-progress
    backup --set-atime yes --group-by host,label --host H --as-path /
-   --tag bko-unchecked [--tag excluded:P]... [--glob ...] --add-file
+   --tag bko-unchecked --tag bko-backup [--tag excluded:P]... [--glob ...] --add-file
    /.bko-holt/system.json=FILE [--add-file
    /.bko-holt/luks-headers/F=D/F]... T`, with `RUSTIC_STRICT_EXIT=true`
    and the repository in `RUSTIC_REPOSITORY` (never `-r` on argv, so a
@@ -669,8 +671,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     each daily backup's last pack among them) holding blobs that C and
     the next snapshot share, of which step 11's `--read-data-new` would
     read only N/7.  So the packs it wrote are read in full before
-    anything relies on them, in this order, C the group's newest checked
-    snapshot, each state change written as every state file is (a new
+    anything relies on them, in this order, C the run's own snapshot (in
+    `check --repair`, the group's newest checked one), each state change written as every state file is (a new
     file synced, renamed over the old, the directory synced):
     1. `list packs`: the before-list, kept in the run's private directory
        only (`list packs` fails on a line that isn't a pack ID, never
@@ -825,11 +827,13 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   period than the next newer one, or is the oldest of the list; days,
   ISO weeks (with the calendar year, as rustic compares them) and months
   in the offset the snapshot's time was written with.  Over the run's
-  group (its host, no label) alone; other groups are neither kept nor
-  forgotten.  Checked: neither `bko-unchecked` nor `bko-damaged`.  Never
-  forgotten: an unchecked one (a `bko-damaged` one too), one tagged
-  `bko-read-owed`, the group's newest checked one.  `forget ID...`, 50
-  IDs a call, each said with its time.
+  group (its host, no label) alone, this tool's snapshots (tagged
+  `bko-backup`) alone; other groups, and another tool's snapshots, are
+  neither kept nor forgotten.  Checked: neither `bko-unchecked` nor
+  `bko-damaged`.  Never forgotten: an unchecked one (a `bko-damaged`
+  one too), one tagged `bko-read-owed`, the group's newest checked one,
+  the run's own, the newest checked one without `partial:N` (review,
+  below).  `forget ID...`, 50 IDs a call, each said with its time.
 - Open question 14 is built here: a `bko-unchecked` snapshot tagged
   `inconsistent:WHAT`, not `bko-damaged` nor `bko-read-owed`, older
   than the group's newest checked one, is forgotten once 7 days old,
@@ -837,8 +841,9 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   read-back failure's snapshot (no `inconsistent:` tag) never is.
 - "Weekly" is `keep.prune_days` (7) since the last prune, a new state
   file `pruned` (`{"repository_id", "at", "time"}`; another
-  repository's counts as none), written once a prune was tried, passed
-  or not, so one that keeps failing is tried once a week.  None
+  repository's counts as none), written once a prune was tried to its
+  own end, passed or not (not one a signal stopped or kept from
+  starting), so one that keeps failing is tried once a week.  None
   recorded (a new machine, a new repository): the days are counted from
   that run, so the first prune is a week after setup.  A last prune in
   the future (a clock set back) makes one due.  A restored older
@@ -878,8 +883,44 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   snapshot once a newer one is checked (a change to open question 19).
 - REST: the same commands; a prune on a REST target is untested here.
   `check --repair` on REST still refuses (a fork command).
+- Review of BB11 (2026-12-22):
+  - The run's own snapshot is never forgotten (`this run`), by its
+    first ID: a clock set back (or a dead RTC) can stamp it before
+    others, so that no slot and not "newest" would fall to it.  It is
+    C, the snapshot tagged `bko-read-owed` around the prune (in a run;
+    `check --repair`'s C stays the group's newest checked), and its ID
+    is followed through each tag change (`owed::Tracked`); the result
+    names it so after a stop too (a tag change that failed part-way:
+    listed again with `snapshots_after_stop`, a read the stop flag
+    doesn't stop, 60 s at most).
+  - Every snapshot this tool saves is tagged `bko-backup` (Run step 9);
+    the keep policy counts and forgets those alone.  Another tool's in
+    the same group (bko-stick-backup's, which writes the same layout,
+    BB4) is neither kept nor forgotten nor takes a slot; a dry run
+    counts them.  Whether stick backups should fall under this policy
+    is the user's call.
+  - The newest checked snapshot without `partial:N` is never forgotten
+    (`complete`): partial ones take the slots, but the last full copy
+    of what later runs couldn't read stays.
+  - A dry run says what step 14 would forget now (each ID, its time and
+    why; the run's own snapshot not yet among them) and the prune's
+    state (blocked, none recorded, due, or the next due time).
+  - A signal during step 14 is the exit path, as at any step: a forget,
+    a prune or any call of items 1-6 that it stopped (or kept from
+    starting) ends the run exit 1 `interrupted`, never 0, and steps 15
+    and 16 aren't done.  A prune so stopped isn't recorded in `pruned`:
+    it is due again once its owed read passed.  A prune that failed,
+    with items 4-6 failing after it, says its read is still owed (not
+    "read all the same").
+  - A `pruned` that can't be used (doesn't parse, not the tool's own)
+    counts as none recorded: said, rewritten with now, no prune that run.
+    A listing of the snapshots before item 1 that fails, a state file
+    that can't be read or written: said in the result, the exit stays 0
+    or 5.  Stops stay for items 1-6, a damaged pack and a signal.
+  - The result counts forgotten checked snapshots and open question
+    14's forgotten inconsistent ones apart.
 - Not built: a QEMU proof (the unit series and the whole run stand for
-  it), what a dry run would forget, `status` showing the last prune.
+  it), `status` showing the last prune.
 
 ## Consistency model
 

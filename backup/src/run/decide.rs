@@ -18,6 +18,11 @@ pub const READ_OWED: &str = "bko-read-owed";
 /// took with it (open question 19), beside `bko-unchecked`.
 pub const DAMAGED_TAG: &str = "bko-damaged";
 
+/// The tag on every snapshot this tool saves (Run step 9): step 14's keep
+/// policy counts and forgets these alone, never another tool's in the
+/// same repository (bko-stick-backup's, which writes the same layout).
+pub const OWN_TAG: &str = "bko-backup";
+
 /// The ISO weekday (1 Monday to 7 Sunday) of SECS since 1970, UTC: Run
 /// step 11's N of `--read-data-subset N/7`.
 pub fn iso_weekday(secs: i64) -> u32 {

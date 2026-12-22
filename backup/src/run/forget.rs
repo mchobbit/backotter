@@ -5,9 +5,11 @@
 //!   5 and 12 by default) is computed here, as rustic's `forget
 //!   --keep-daily D --keep-weekly W --keep-monthly M` computes it, over the
 //!   run's group's (its host, no label) checked snapshots alone: those
-//!   without `bko-unchecked` (a `bko-damaged` one has it too).  An
+//!   without `bko-unchecked` (a `bko-damaged` one has it too), of this
+//!   tool's (`bko-backup`; bko-stick-backup's are left alone).  An
 //!   unchecked snapshot never takes a slot and is never forgotten for one;
-//!   the newest checked snapshot and any tagged `bko-read-owed` are never
+//!   the run's own snapshot, the newest checked one, the newest checked
+//!   one without `partial:N` and any tagged `bko-read-owed` are never
 //!   forgotten.  The ones that fall out are forgotten by ID (`forget
 //!   ID...`), never by a policy of rustic-bko's.
 //! - Open question 14: an unchecked snapshot whose read-back was skipped
@@ -23,7 +25,7 @@
 //!   them.  With no `pruned` (a new machine, or one for another repository)
 //!   the days are counted from this run.
 
-use super::decide::{DAMAGED_TAG, READ_OWED, newest_checked};
+use super::decide::{DAMAGED_TAG, OWN_TAG, READ_OWED, newest_checked};
 use super::owed::{self, Point};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
@@ -47,8 +49,11 @@ pub struct Selection {
     pub forget: Vec<String>,
     /// Each snapshot kept, newest first, and why (rustic's words for the
     /// policy's slots: `daily`, `weekly`, `monthly`; then `newest`,
-    /// `bko-read-owed`, `unchecked`, `inconsistent`).
+    /// `complete`, `this run`, `bko-read-owed`, `unchecked`,
+    /// `inconsistent`).
     pub kept: Vec<(String, Vec<&'static str>)>,
+    /// Of `forget`, open question 14's unchecked `inconsistent:WHAT` ones.
+    pub inconsistent: Vec<String>,
 }
 
 /// A snapshot's day, week and month in its own offset, as rustic's
@@ -146,18 +151,43 @@ fn newest_first(a: &Snapshot, b: &Snapshot) -> std::cmp::Ordering {
     (b.utc, &b.id).cmp(&(a.utc, &a.id))
 }
 
+/// Whether S was saved with `partial:N` (files it couldn't read).
+fn is_partial(s: &Snapshot) -> bool {
+    s.tags.iter().any(|t| t.starts_with("partial:"))
+}
+
 /// The keep policy over SNAPS (the repository's snapshots): the group of
-/// HOST with no label, KEEP's counts, NOW in seconds since 1970 (open
-/// question 14's age).  Snapshots of other groups are neither kept nor
-/// forgotten here.
-pub fn select(snaps: &[Snapshot], host: &str, keep: &Keep, now: i64) -> Selection {
+/// HOST with no label, this tool's own snapshots alone (`OWN_TAG`), OWN
+/// the first ID of the run's own snapshot (None: a dry run's), KEEP's
+/// counts, NOW in seconds since 1970 (open question 14's age).  Snapshots
+/// of other groups, and another tool's in this one (bko-stick-backup's),
+/// are neither kept nor forgotten here.
+///
+/// Never forgotten, besides the policy's slots: the run's own snapshot
+/// (`this run`: its time may sort it below others, a clock set back),
+/// the newest checked one (`newest`), the newest checked one without
+/// `partial:N` (`complete`: the last full copy of files later runs
+/// couldn't read), one tagged `bko-read-owed`.
+pub fn select(
+    snaps: &[Snapshot],
+    host: &str,
+    own: Option<&str>,
+    keep: &Keep,
+    now: i64,
+) -> Selection {
+    let is_own = |s: &Snapshot| own.is_some_and(|o| s.first_id() == o);
     let group: Vec<&Snapshot> = snaps
         .iter()
         .filter(|s| s.hostname == host && s.label.is_empty())
+        .filter(|s| s.has_tag(OWN_TAG) || is_own(s))
         .collect();
     let is_checked = |s: &Snapshot| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG);
     let mut checked: Vec<&Snapshot> = group.iter().copied().filter(|s| is_checked(s)).collect();
     checked.sort_by(|a, b| newest_first(a, b));
+    let complete = checked
+        .iter()
+        .find(|s| !is_partial(s))
+        .map(|s| s.id.clone());
     let mut sel = Selection::default();
     let mut forget: Vec<&Snapshot> = Vec::new();
     // rustic_core's `KeepOptions::matches`, its daily, weekly and monthly
@@ -186,6 +216,11 @@ pub fn select(snaps: &[Snapshot], host: &str, keep: &Keep, now: i64) -> Selectio
         last = Some(c);
         if i == 0 {
             why.push("newest");
+        } else if complete.as_deref() == Some(s.id.as_str()) {
+            why.push("complete");
+        }
+        if is_own(s) {
+            why.push("this run");
         }
         if s.has_tag(READ_OWED) {
             why.push(READ_OWED);
@@ -206,6 +241,7 @@ pub fn select(snaps: &[Snapshot], host: &str, keep: &Keep, now: i64) -> Selectio
         let eligible = s.tags.iter().any(|t| t.starts_with("inconsistent:"))
             && !s.has_tag(DAMAGED_TAG)
             && !s.has_tag(READ_OWED)
+            && !is_own(s)
             && newest.is_some_and(|n| s.utc < n);
         if !eligible {
             sel.kept.push((s.id.clone(), vec!["unchecked"]));
@@ -214,6 +250,7 @@ pub fn select(snaps: &[Snapshot], host: &str, keep: &Keep, now: i64) -> Selectio
         inconsistent += 1;
         if inconsistent > INCONSISTENT_KEPT && now - s.utc.0 >= INCONSISTENT_AGE {
             forget.push(s);
+            sel.inconsistent.push(s.id.clone());
         } else {
             sel.kept.push((s.id.clone(), vec!["inconsistent"]));
         }
@@ -305,35 +342,68 @@ pub fn prune_blocked(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Done {
     pub forgotten: Vec<String>,
+    /// Of `forgotten`, open question 14's unchecked inconsistent ones.
+    pub forgotten_inconsistent: usize,
     pub pruned: bool,
-    /// A forget or prune that failed, said: the backup stays checked and
-    /// the repository as it was (a failed prune's packs read all the
-    /// same), only its room not won back.  The run's result carries it.
-    pub failed: Option<String>,
+    /// What failed, said: a forget or prune that failed, a state file that
+    /// couldn't be used.  The backup stays checked and the repository as
+    /// it was (a failed prune's packs read all the same), only its room
+    /// not won back.  The run's result carries each.
+    pub failed: Vec<String>,
 }
 
-fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
-    Stop::new(Exit::Failed, code, e.to_string())
+/// A step 14 rustic-bko call that a signal stopped (or the stop flag kept
+/// from starting): the run's exit path, as at any other step.
+fn interrupted(what: &str, e: &crate::rustic::Failed) -> Stop {
+    Stop::new(
+        Exit::Failed,
+        "interrupted",
+        format!("stopped by a signal: {what}: {e}"),
+    )
+}
+
+/// The prune's next due time after LAST.
+fn next_due(last: i64, days: u64) -> i64 {
+    last.saturating_add(
+        i64::try_from(days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86_400),
+    )
+}
+
+fn rfc(t: i64) -> String {
+    bko_holt::report::rfc3339(u64::try_from(t).unwrap_or(0))
+}
+
+/// Why the snapshot S, forgotten, falls out (a `forget` line's words).
+fn forgotten_why(sel: &Selection, id: &str) -> &'static str {
+    if sel.inconsistent.iter().any(|i| i == id) {
+        "inconsistent, over 7 days old, not among the newest 3"
+    } else {
+        "checked, out of the keep policy"
+    }
 }
 
 /// Run step 14 in R's repository (state DIR, `REPOSITORY_ID`), for the
 /// group of HOST: the keep policy KEEP applied (forget by ID), then a
-/// prune when one is due and nothing stops it, inside items 1-6.  AT is
-/// asked at each of their points; SAY tells each step.
+/// prune when one is due and nothing stops it, inside items 1-6.  C's
+/// `want` is the run's own snapshot (its first ID), never forgotten and
+/// the one tagged around the prune; C follows its ID.  AT is asked at
+/// each of items 1-6's points; SAY tells each step.
 ///
-/// A forget or a prune that fails is `Done::failed`, not an error: what
-/// the run backed up is checked, and items 1-6 still read whatever a
-/// failed prune wrote.
+/// A forget or a prune that fails, or a state file that can't be used, is
+/// said in `Done::failed`, not an error: what the run backed up is
+/// checked, and items 1-6 still read whatever a failed prune wrote.
 ///
 /// # Errors
 ///
-/// The snapshots or the state couldn't be read; a read of the packs
-/// written that failed or couldn't run (exit 1, the read stays owed); a
-/// damaged pack (exit 6); AT's.
+/// A signal (`interrupted`, as at any step: a rustic-bko call stopped, or
+/// AT's); a read of the packs written that failed or couldn't run (exit
+/// 1, the read stays owed); a damaged pack (exit 6).
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "the repository, its state and the run's group, policy, clock and hooks; step 14 one part after another"
+    reason = "the repository, its state and the run's group, policy, clock, snapshot and hooks; step 14 one part after another"
 )]
 pub fn step(
     r: &Rustic,
@@ -342,12 +412,28 @@ pub fn step(
     host: &str,
     keep: &Keep,
     now: i64,
+    c: &mut owed::Tracked,
     at: &mut dyn FnMut(Point) -> Result<(), Stop>,
     say: &mut dyn FnMut(&str),
 ) -> Result<Done, Stop> {
+    fn note(done: &mut Done, say: &mut dyn FnMut(&str), text: String) {
+        say(&text);
+        done.failed.push(text);
+    }
     let mut done = Done::default();
-    let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
-    let sel = select(&snaps, host, keep, now);
+    let snaps = match r.snapshots() {
+        Ok(s) => s,
+        Err(e) if e.interrupted() => return Err(interrupted("snapshots", &e)),
+        Err(e) => {
+            note(
+                &mut done,
+                say,
+                format!("no forget or prune this run: the snapshots couldn't be listed ({e})"),
+            );
+            return Ok(done);
+        }
+    };
+    let sel = select(&snaps, host, c.want.as_deref(), keep, now);
     let unchecked = sel
         .kept
         .iter()
@@ -365,27 +451,29 @@ pub fn step(
         for id in &sel.forget {
             let s = snaps.iter().find(|s| &s.id == id);
             say(&format!(
-                "forget: snapshot {id} ({}{})",
+                "forget: snapshot {id} ({}, {})",
                 s.map_or("?", |s| s.time.as_str()),
-                if s.is_some_and(|s| s.has_tag(UNCHECKED)) {
-                    ", inconsistent, over 7 days old"
-                } else {
-                    ""
-                }
+                forgotten_why(&sel, id)
             ));
         }
         for chunk in sel.forget.chunks(FORGET_CHUNK) {
             if let Err(e) = r.forget(chunk) {
+                if e.interrupted() {
+                    return Err(interrupted("forget", &e));
+                }
                 let text = format!(
                     "the forget failed ({e}): {} of {} snapshot(s) forgotten, no prune this run; the next run tries again",
                     done.forgotten.len(),
                     sel.forget.len()
                 );
-                say(&text);
-                done.failed = Some(text);
+                note(&mut done, say, text);
                 return Ok(done);
             }
             done.forgotten.extend(chunk.iter().cloned());
+            done.forgotten_inconsistent += chunk
+                .iter()
+                .filter(|i| sel.inconsistent.contains(i))
+                .count();
         }
         say(&format!(
             "forgot {} snapshot(s); {} kept, {unchecked} of them unchecked",
@@ -394,15 +482,53 @@ pub fn step(
         ));
     }
     // The prune.
-    let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
-    let st = owed::load(dir).map_err(|e| failed("state", e))?;
+    let snaps = match r.snapshots() {
+        Ok(s) => s,
+        Err(e) if e.interrupted() => return Err(interrupted("snapshots", &e)),
+        Err(e) => {
+            note(
+                &mut done,
+                say,
+                format!("no prune this run: the snapshots couldn't be listed ({e})"),
+            );
+            return Ok(done);
+        }
+    };
+    let st = match owed::load(dir) {
+        Ok(st) => st,
+        Err(e) => {
+            note(
+                &mut done,
+                say,
+                format!(
+                    "no prune this run: the state's read-all or read-packs can't be read ({e})"
+                ),
+            );
+            return Ok(done);
+        }
+    };
     if let Some(why) = prune_blocked(&snaps, &st, host) {
         say(&format!("no prune this run: {why}"));
         return Ok(done);
     }
-    let last = last_prune(dir, repository_id).map_err(|e| failed("state", e))?;
+    let last = match last_prune(dir, repository_id) {
+        Ok(l) => l,
+        Err(e) => {
+            say(&format!(
+                "the state's pruned can't be used ({e}): counted as none recorded"
+            ));
+            None
+        }
+    };
     let Some(last) = last else {
-        record_prune(dir, repository_id, now).map_err(|e| failed("state", e))?;
+        if let Err(e) = record_prune(dir, repository_id, now) {
+            note(
+                &mut done,
+                say,
+                format!("the state's pruned couldn't be written ({e}): no prune this run"),
+            );
+            return Ok(done);
+        }
         say(&format!(
             "no prune recorded for this repository: the first is due in {} day(s)",
             keep.prune_days
@@ -410,58 +536,161 @@ pub fn step(
         return Ok(done);
     };
     if !prune_due(last, now, keep.prune_days) {
-        let next = last.saturating_add(
-            i64::try_from(keep.prune_days)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(86_400),
-        );
         say(&format!(
             "no prune this run: the last was at {}, the next is due at {}",
-            bko_holt::report::rfc3339(u64::try_from(last).unwrap_or(0)),
-            bko_holt::report::rfc3339(u64::try_from(next).unwrap_or(0))
+            rfc(last),
+            rfc(next_due(last, keep.prune_days))
         ));
         return Ok(done);
     }
     say("prune: the packs it writes are read in full after it");
     let mut said: Vec<String> = Vec::new();
+    // The prune's own failure, said (None: it passed, or never ran).
     let mut prune_err: Option<String> = None;
+    let mut record_err: Option<String> = None;
     let mut action = || -> Result<(), Stop> {
         let pruned = r.prune();
-        // Tried: the next is due in prune_days whatever came of it.
-        let recorded = record_prune(dir, repository_id, now);
-        if let Err(e) = pruned {
-            let text = format!(
-                "the prune failed ({e}); the packs it may have written were read all the same, and the next prune is tried in {} day(s)",
-                keep.prune_days
-            );
-            prune_err = Some(text.clone());
-            return Err(failed("prune_failed", text));
+        // Tried to its own end: the next is due in prune_days whatever
+        // came of it.  One a signal stopped, or that never started, isn't
+        // recorded: it is due again once its owed read is done.
+        let stopped = pruned
+            .as_ref()
+            .is_err_and(crate::rustic::Failed::interrupted);
+        if !stopped {
+            if let Err(e) = record_prune(dir, repository_id, now) {
+                record_err = Some(format!(
+                    "the state's pruned couldn't be written ({e}): the next run may prune again"
+                ));
+            }
         }
-        recorded.map_err(|e| failed("state", e))
+        match pruned {
+            Ok(()) => Ok(()),
+            Err(e) if stopped => {
+                prune_err = Some(format!("the prune was stopped ({e})"));
+                Err(Stop::new(
+                    Exit::Failed,
+                    "prune_stopped",
+                    format!(
+                        "the prune was stopped ({e}); the packs it may have written were read all the same, and the next run prunes again"
+                    ),
+                ))
+            }
+            Err(e) => {
+                prune_err = Some(format!("the prune failed ({e})"));
+                Err(Stop::new(
+                    Exit::Failed,
+                    "prune_failed",
+                    format!(
+                        "the prune failed ({e}); the packs it may have written were read all the same, and the next prune is tried in {} day(s)",
+                        keep.prune_days
+                    ),
+                ))
+            }
+        }
     };
-    let out = owed::around_pack_writes(r, dir, repository_id, host, &mut action, at, &mut |l| {
+    let out = owed::around_pack_writes(r, dir, repository_id, host, c, &mut action, at, &mut |l| {
         said.push(l.to_string());
     });
     for l in &said {
         say(l);
+    }
+    if let Some(e) = record_err {
+        note(&mut done, say, e);
     }
     match out {
         Ok(()) => {
             done.pruned = true;
             say("pruned");
         }
-        Err(e) if e.code == "prune_failed" => {
-            say(&e.text);
-            done.failed = prune_err.or(Some(e.text));
+        // Items 4-6 passed after the prune's own failure.
+        Err(e) if e.code == "prune_failed" || e.code == "prune_stopped" => {
+            note(&mut done, say, e.text);
         }
         Err(e) => {
             if let Some(p) = prune_err {
-                say(&p);
+                say(&format!(
+                    "{p}, and the read of the packs it may have written didn't happen: it stays owed to the next run's step 11"
+                ));
             }
             return Err(e);
         }
     }
     Ok(done)
+}
+
+/// A dry run's step 14 (Run step 14 isn't run): what a real run would
+/// forget, by the snapshots now (the run's own not among them yet), and
+/// the prune's state.  Writes nothing.
+pub fn preview(
+    r: &Rustic,
+    dir: &Path,
+    repository_id: &str,
+    host: &str,
+    keep: &Keep,
+    now: i64,
+    say: &mut dyn FnMut(&str),
+) {
+    let snaps = match r.snapshots() {
+        Ok(s) => s,
+        Err(e) => {
+            say(&format!(
+                "would forget: not known, the snapshots couldn't be listed ({e})"
+            ));
+            return;
+        }
+    };
+    let sel = select(&snaps, host, None, keep, now);
+    say(&format!(
+        "step 14 (computed by the snapshots now; a real run's own, once checked, takes the newest slots, so one more of today's may go): keep policy daily {}, weekly {}, monthly {}",
+        keep.daily, keep.weekly, keep.monthly
+    ));
+    if sel.forget.is_empty() {
+        say("would forget nothing");
+    }
+    for id in &sel.forget {
+        let s = snaps.iter().find(|s| &s.id == id);
+        say(&format!(
+            "would forget snapshot {id} ({}, {})",
+            s.map_or("?", |s| s.time.as_str()),
+            forgotten_why(&sel, id)
+        ));
+    }
+    let other = snaps
+        .iter()
+        .filter(|s| s.hostname == host && s.label.is_empty() && !s.has_tag(OWN_TAG))
+        .count();
+    if other > 0 {
+        say(&format!(
+            "{other} snapshot(s) of this host another tool saved (no {OWN_TAG} tag: bko-stick-backup's): never forgotten by this tool"
+        ));
+    }
+    let blocked = owed::load(dir)
+        .map(|st| prune_blocked(&snaps, &st, host))
+        .unwrap_or(Some("the state's read-all or read-packs can't be read"));
+    if let Some(why) = blocked {
+        say(&format!(
+            "prune: blocked now ({why}); a real run's step 11 reads what is owed first"
+        ));
+    }
+    match last_prune(dir, repository_id) {
+        Err(e) => say(&format!(
+            "prune: the state's pruned can't be used ({e}): a real run counts it as none, records now and prunes in {} day(s)",
+            keep.prune_days
+        )),
+        Ok(None) => say(&format!(
+            "prune: none recorded: a real run records now, the first due in {} day(s)",
+            keep.prune_days
+        )),
+        Ok(Some(last)) if prune_due(last, now, keep.prune_days) => say(&format!(
+            "prune: due (the last at {}): a real run prunes, then reads the packs it writes in full",
+            rfc(last)
+        )),
+        Ok(Some(last)) => say(&format!(
+            "prune: not due (the last at {}, the next at {})",
+            rfc(last),
+            rfc(next_due(last, keep.prune_days))
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -483,9 +712,19 @@ mod tests {
             hostname: h.into(),
             label: String::new(),
             paths: vec!["/".into()],
-            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            tags: std::iter::once(OWN_TAG)
+                .chain(tags.iter().copied())
+                .map(str::to_string)
+                .collect(),
             error_count: 0,
         }
+    }
+
+    /// `snap`'s, saved by another tool (no `bko-backup` tag).
+    fn foreign(n: usize, t: &str, h: &str, tags: &[&str]) -> Snapshot {
+        let mut s = snap(n, t, h, tags);
+        s.tags.retain(|t| t != OWN_TAG);
+        s
     }
 
     fn at(s: &str) -> i64 {
@@ -559,7 +798,7 @@ mod tests {
             snaps.push(snap(n, "2026-12-10T05:00:00Z", "other", &[]));
             n
         };
-        let sel = select(&snaps, "h", &POLICY, at("2026-12-22T12:00:00Z"));
+        let sel = select(&snaps, "h", None, &POLICY, at("2026-12-22T12:00:00Z"));
         let kept: std::collections::BTreeSet<String> =
             sel.kept.iter().map(|(i, _)| i.clone()).collect();
         // Daily: the newest of each of the last 7 checked days (21 .. 15),
@@ -597,7 +836,7 @@ mod tests {
         let mut shuffled = snaps.clone();
         shuffled.reverse();
         assert_eq!(
-            select(&shuffled, "h", &POLICY, at("2026-12-22T12:00:00Z")).forget,
+            select(&shuffled, "h", None, &POLICY, at("2026-12-22T12:00:00Z")).forget,
             sel.forget
         );
     }
@@ -622,7 +861,7 @@ mod tests {
             monthly: 4,
             prune_days: 7,
         };
-        let sel = select(&snaps, "h", &k, at("2027-01-01T00:00:00Z"));
+        let sel = select(&snaps, "h", None, &k, at("2027-01-01T00:00:00Z"));
         let kept: Vec<String> = sel
             .kept
             .iter()
@@ -652,7 +891,7 @@ mod tests {
             monthly: 0,
             prune_days: 7,
         };
-        let sel = select(&snaps, "h", &none, at("2027-01-01T00:00:00Z"));
+        let sel = select(&snaps, "h", None, &none, at("2027-01-01T00:00:00Z"));
         assert_eq!(sel.kept.len(), 1);
         assert_eq!(sel.kept[0].1, ["newest"]);
         assert_eq!(sel.forget.len(), snaps.len() - 1);
@@ -723,7 +962,7 @@ mod tests {
                 &["bko-unchecked", "inconsistent:boot"],
             ),
         ];
-        let sel = select(&snaps, "h", &POLICY, now);
+        let sel = select(&snaps, "h", None, &POLICY, now);
         // 4 (Dec 1's newest checked) has its daily slot, 14 the oldest's;
         // 3, tagged bko-read-owed, falls out of the policy but is kept; 11
         // falls out (12 is the 16th's newest).  Of the inconsistent ones older than
@@ -752,14 +991,126 @@ mod tests {
             .filter(|s| s.has_tag(UNCHECKED))
             .cloned()
             .collect();
-        assert!(select(&only, "h", &POLICY, now).forget.is_empty());
+        assert!(select(&only, "h", None, &POLICY, now).forget.is_empty());
         // The newest checked one is tagged bko-read-owed: kept, once.
         let one = [snap(1, "2026-12-01T02:00:00Z", "h", &["bko-read-owed"])];
-        let sel = select(&one, "h", &POLICY, now);
+        let sel = select(&one, "h", None, &POLICY, now);
         assert_eq!(
             sel.kept[0].1,
             ["daily", "weekly", "monthly", "newest", "bko-read-owed"]
         );
+    }
+
+    /// The run's own snapshot, checked moments before, is never forgotten
+    /// whatever its time says: stamped hours before another of the same
+    /// day (a clock running fast, then set right), or years back (a dead
+    /// RTC) in a repository over a year old.
+    #[test]
+    fn the_run_s_own_snapshot_is_kept() {
+        let now = at("2026-12-22T12:00:00Z");
+        let mut snaps = Vec::new();
+        for d in 1..=21 {
+            snaps.push(snap(d, &format!("2026-12-{d:02}T02:00:00Z"), "h", &[]));
+        }
+        // A run at 10:00 by a clock hours fast, then the run that NTP set
+        // right, at 06:00 the same day: its snapshot sorts below.
+        snaps.push(snap(30, "2026-12-22T10:00:00Z", "h", &[]));
+        snaps.push(snap(31, "2026-12-22T06:00:00Z", "h", &[]));
+        let before = select(&snaps, "h", None, &POLICY, now);
+        assert!(before.forget.contains(&id(31)), "the bug: {before:#?}");
+        let sel = select(&snaps, "h", Some(&id(31)), &POLICY, now);
+        assert!(!sel.forget.contains(&id(31)), "{sel:#?}");
+        let why = &sel.kept.iter().find(|(i, _)| *i == id(31)).unwrap().1;
+        assert_eq!(why, &["this run"]);
+        // The rest as before.
+        let mut rest = before.forget.clone();
+        rest.retain(|i| *i != id(31));
+        assert_eq!(sel.forget, rest);
+        // By its first ID: step 12's tags saved it anew.
+        let mut renamed = snaps.clone();
+        let last = renamed.last_mut().unwrap();
+        last.original = Some(id(31));
+        last.id = id(32);
+        let sel = select(&renamed, "h", Some(&id(31)), &POLICY, now);
+        assert!(!sel.forget.contains(&id(32)), "{sel:#?}");
+
+        // A dead RTC: 400 daily snapshots, the run's own stamped 2000.
+        let mut snaps = Vec::new();
+        let start = at("2025-11-01T03:00:00Z");
+        for k in 0..400 {
+            let t = bko_holt::report::rfc3339(u64::try_from(start + k * 86_400).unwrap());
+            snaps.push(snap(usize::try_from(k).unwrap() + 1, &t, "h", &[]));
+        }
+        snaps.push(snap(9999, "2000-01-01T00:05:00Z", "h", &[]));
+        let before = select(&snaps, "h", None, &POLICY, now);
+        assert!(before.forget.contains(&id(9999)), "the bug: no slot left");
+        let sel = select(&snaps, "h", Some(&id(9999)), &POLICY, now);
+        assert!(!sel.forget.contains(&id(9999)));
+        assert_eq!(sel.forget.len(), before.forget.len() - 1);
+    }
+
+    /// Another tool's snapshots in the same group (bko-stick-backup's: the
+    /// same host, no label, checked once its read-back passed, no
+    /// `bko-backup` tag) are neither kept nor forgotten, nor take a slot.
+    #[test]
+    fn another_tool_s_snapshots_are_left_alone() {
+        let now = at("2026-12-22T12:00:00Z");
+        let mut snaps = Vec::new();
+        for d in 1..=21 {
+            snaps.push(snap(d, &format!("2026-12-{d:02}T02:00:00Z"), "h", &[]));
+        }
+        let own_only = select(&snaps, "h", None, &POLICY, now);
+        // A stick backup on most days, a later one the same day.
+        for d in 1..=21 {
+            snaps.push(foreign(
+                100 + d,
+                &format!("2026-12-{d:02}T20:00:00Z"),
+                "h",
+                &[],
+            ));
+        }
+        snaps.push(foreign(
+            200,
+            "2026-12-03T21:00:00Z",
+            "h",
+            &["bko-unchecked"],
+        ));
+        let sel = select(&snaps, "h", None, &POLICY, now);
+        assert_eq!(sel, own_only, "the stick's take no slot, none forgotten");
+        assert!(sel.forget.iter().all(|i| *i < id(100)));
+    }
+
+    /// A partial snapshot (`partial:N`) takes its slot as a checked one,
+    /// but the newest complete checked one is kept beside it: the last
+    /// full copy of what later runs couldn't read.
+    #[test]
+    fn the_newest_complete_one_is_kept() {
+        let now = at("2026-12-22T12:00:00Z");
+        let k = Keep {
+            daily: 3,
+            weekly: 0,
+            monthly: 0,
+            prune_days: 7,
+        };
+        let mut snaps = vec![snap(1, "2026-12-10T02:00:00Z", "h", &[])];
+        for d in 11..=21 {
+            snaps.push(snap(
+                d,
+                &format!("2026-12-{d:02}T02:00:00Z"),
+                "h",
+                &["partial:2"],
+            ));
+        }
+        let sel = select(&snaps, "h", None, &k, now);
+        assert!(!sel.forget.contains(&id(1)), "{sel:#?}");
+        let why = &sel.kept.iter().find(|(i, _)| *i == id(1)).unwrap().1;
+        assert_eq!(why, &["complete"]);
+        assert_eq!(sel.kept.len(), 4, "3 days and the complete one");
+        // A newer complete one: the older one goes.
+        snaps.push(snap(40, "2026-12-15T05:00:00Z", "h", &[]));
+        let sel = select(&snaps, "h", None, &k, now);
+        assert!(sel.forget.contains(&id(1)));
+        assert!(!sel.forget.contains(&id(40)));
     }
 
     #[test]

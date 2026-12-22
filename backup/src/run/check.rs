@@ -215,6 +215,7 @@ fn repair(
             dir,
             &o.repository_id,
             &host,
+            &mut owed::Tracked::default(),
             &mut action,
             &mut |_| Ok(()),
             &mut |l| lines.push(l.to_string()),

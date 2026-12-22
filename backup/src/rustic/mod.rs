@@ -43,6 +43,8 @@ pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 /// How long a probe (`cat config`) may take: rustic-bko's REST backend
 /// retries a server it can't reach for about 31 s before it gives up.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+/// `snapshots_after_stop`'s time limit: a stopped run doesn't wait long.
+pub const AFTER_STOP: Duration = Duration::from_secs(60);
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -412,6 +414,24 @@ impl Rustic {
         timeout: Option<Duration>,
         each: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Ran, Failed> {
+        self.run_call(what, args, bare, max, timeout, self.stop, each)
+    }
+
+    /// `run_with`, stopped by STOP (None: not by the stop flag).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "run_with's, and the flag that stops it"
+    )]
+    fn run_call(
+        &self,
+        what: &str,
+        args: Result<Vec<String>, String>,
+        bare: bool,
+        max: u64,
+        timeout: Option<Duration>,
+        stop: Option<&'static AtomicBool>,
+        each: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Ran, Failed> {
         let args = args.map_err(|e| Failed::refused(what, e))?;
         let argv = if bare {
             args
@@ -427,7 +447,7 @@ impl Rustic {
                 stdout_max: max,
                 timeout,
                 redactor: &self.redactor,
-                stop: self.stop,
+                stop,
                 halt: self.halt,
                 log: self.log.as_ref(),
                 kill: true,
@@ -571,6 +591,30 @@ impl Rustic {
             Ok(vec!["snapshots".into(), "--json".into()]),
             256 * MIB,
         )?;
+        parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
+            .map_err(|e| Failed::refused("snapshots", e))
+    }
+
+    /// `snapshots`, run even once the stop flag is set, within
+    /// `AFTER_STOP`: a read only, for a stopped run's result to name its
+    /// snapshot by the ID a tag change interrupted mid-way left it with.
+    ///
+    /// # Errors
+    ///
+    /// As `snapshots`, or it took longer.
+    pub fn snapshots_after_stop(&self) -> Result<Vec<Snapshot>, Failed> {
+        let ran = self.run_call(
+            "snapshots",
+            Ok(vec!["snapshots".into(), "--json".into()]),
+            false,
+            256 * MIB,
+            Some(AFTER_STOP),
+            None,
+            &mut |_| {},
+        )?;
+        if ran.end != End::Exit(0) {
+            return Err(Failed::of("snapshots", &ran));
+        }
         parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
             .map_err(|e| Failed::refused("snapshots", e))
     }

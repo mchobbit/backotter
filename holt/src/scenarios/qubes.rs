@@ -708,6 +708,61 @@ fn a_killed_dumps_volume_is_read() {
     }
 }
 
+/// A volume that a guest's start activates just before the dump would have,
+/// and that has no image so, is named in one warning: with a filesystem
+/// among those mounted nowhere, with a closed LUKS container in its own.
+#[test]
+fn a_volume_a_guest_took_is_named_once() {
+    use crate::qubes::sample::{LVS, Lvm};
+    let vault = "qubes_dom0/vm-vault-private";
+    for (luks, start) in [
+        (false, "LVM: active, but mounted nowhere here: "),
+        (true, "LVM: the dump left these alone, as something else"),
+    ] {
+        let (t, mut r) = qubes_tree();
+        r.answers.remove(LVS);
+        t.file(
+            "/etc/os-release",
+            "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+        );
+        if luks {
+            let uuid = "9b0e5c11-0000-4000-8000-0000000000aa";
+            t.file(
+                "/dev/mapper/qubes_dom0-vm--vault--private",
+                crate::probe::luks::sample::luks2(uuid, ""),
+            );
+        }
+        let lvm = Lvm {
+            fake: r,
+            ..Default::default()
+        };
+        lvm.lvs.borrow_mut().extend(
+            [
+                ("qubes_dom0/root", "Vwi-aotz--"),
+                ("qubes_dom0/vm-pool", "twi-aotz--"),
+                (vault, "Vwi---tz--"),
+            ]
+            .map(|(n, a)| (n.to_string(), a.to_string(), false)),
+        );
+        let then = ("signals held".to_string(), vault.to_string(), true, false);
+        lvm.meanwhile.borrow_mut().push(then);
+        let sys = crate::sys::Sys::new(t.root(), Box::new(lvm), true);
+        let v = crate::report::build_with(
+            &sys,
+            crate::osrel::read(&sys).as_ref(),
+            "2026-12-22T00:00:00Z",
+            &[],
+            &[],
+            &crate::luksheader::Options::default(),
+        )
+        .unwrap();
+        let w = warning_texts(&v);
+        let w: Vec<&String> = w.iter().filter(|x| x.contains(vault)).collect();
+        assert_eq!(w.len(), 1, "{luks}: {w:?}");
+        assert!(w[0].starts_with(start), "{luks}: {w:?}");
+    }
+}
+
 /// An LV that was active and mounted nowhere, holding a filesystem load
 /// makes: made, and said to stay empty (a running container's); not swap,
 /// nor the mounted root.

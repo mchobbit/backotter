@@ -593,7 +593,10 @@ references are to files and functions.
   record. Activated once more, its device would be read-only under that
   guest: by `--setro`, or, a linear one's, by a new table (by its source, LVM
   skips an active LV only where its mode is what `read_only_volume_list` asks
-  for; not tried). But if the record of a dump that still runs names it, it
+  for; not tried). If its content doesn't make it a raw volume either, a
+  warning says that no backup has it: `warn_unmounted_lvs`'s (below) for a
+  filesystem, `warn_activated`'s for, say, a closed LUKS container.
+  But if the record of a dump that still runs names it, it
   is that dump's, which began at the same time: raw here too. A thin one that
   something keeps open for a second before its `--setro` stays read-write;
   it is the dump's as the others are, but LVM doesn't let it go while it is

@@ -480,6 +480,10 @@ fn inner_vgs(dm: &[Value], vgs: &[Value]) -> Vec<(String, String)> {
 /// activated it.
 const WAS_INACTIVE: &str = "it wasn't active";
 
+/// Why the dump leaves an LV alone (`Activated::left`) that is active when
+/// its turn comes.
+const TAKEN: &str = "something else had activated them when the dump came to them (a guest's start, as like as not)";
+
 /// Takes the raw mark off the devices NAMES, where only the dump's
 /// activation gave it, and their entries off SOURCES: ABRoot's own (its
 /// `init` and other root), which are backed up as files whether mounted or
@@ -631,6 +635,9 @@ fn named(full: &str, bytes: u64, kind: &str, skip: bool) -> String {
 /// those another dump activated (`Activated::others`).  Not
 /// those with activation skip that would be raw volumes anyway (a snapshot
 /// of another LV, a qube's revision): their `backup_sources` notes say it.
+/// Then those left to a guest (`TAKEN`) whose content makes them no raw
+/// volume either: one with a closed LUKS container, say.  (One with a
+/// filesystem is among `warn_unmounted_lvs`'s.)
 pub(crate) fn warn_activated(sys: &Sys, dm: &[Value], activated: &Activated<'_>) {
     let (others, own): (Vec<_>, Vec<_>) = dm
         .iter()
@@ -662,6 +669,28 @@ pub(crate) fn warn_activated(sys: &Sys, dm: &[Value], activated: &Activated<'_>)
             let names: Vec<String> = l.into_iter().map(|(_, n)| n).collect();
             sys.warn(format!("LVM: {what}: {}: each is a raw volume, whose image the backup must hold at its path in storage.backup_sources, so it must be active when the backup is made too (lvchange -ay); a restore from a backup without it fails", names.join(", ")));
         }
+    }
+    let taken: Vec<String> = dm
+        .iter()
+        .filter_map(|d| {
+            let of = |k: &str| d.str_at(&["dm", k]);
+            let full = format!("{}/{}", of("vg")?, of("lv")?);
+            let ty = d.str_at(&["content", "type"])?;
+            let none = |k: &str| d.arr_at(&[k]).is_empty();
+            (activated.left.get(&full).is_some_and(|w| w == TAKEN)
+                && d.get("raw_volume").is_none_or(Value::is_null)
+                && none("mounted_at")
+                && none("holders")
+                && ty != "swap"
+                && !crate::load::unbacked::FILLED.contains(&ty))
+            .then(|| {
+                let size = crate::report::human(d.get_u64("size_bytes").unwrap_or(0));
+                format!("{full} ({size}, {ty})")
+            })
+        })
+        .collect();
+    if !taken.is_empty() {
+        sys.warn(format!("LVM: the dump left these alone, as {TAKEN}: {}: no image and no backup of files has what is on them, so no restore brings it back; stop the guest that uses them, if one does, and let them go (lvchange -an), then dump and back up again", taken.join(", ")));
     }
 }
 
@@ -1496,8 +1525,7 @@ pub(crate) fn activate_inactive<'a>(
             if theirs {
                 act.others.push(full);
             } else {
-                let why = "something else had activated them when the dump came to them (a guest's start, as like as not)";
-                act.left.insert(full, why.into());
+                act.left.insert(full, TAKEN.into());
             }
             continue;
         }
@@ -2752,6 +2780,51 @@ mod tests {
         drop(act);
         assert!(records(&t).is_empty());
         assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    }
+
+    /// An LV that was left to a guest is named where no backup has what is on
+    /// it: not a raw volume by its content, one with a filesystem
+    /// (`warn_unmounted_lvs`), swap, or one in use here by then.  Nor is one
+    /// left for another reason, or one that was active all along.
+    #[test]
+    fn what_a_guest_took_and_no_backup_has_is_named() {
+        let taken = ["luks", "md", "ct", "swap", "raw", "open", "iso"].map(|n| format!("vg/{n}"));
+        let lvs = taken.each_ref().map(|n| (&n[..], "-wi-------", false));
+        let (t, lvm) = state_sys("qubes-taken-8", &lvs, &[]);
+        let mut after = "signals held";
+        for n in &taken {
+            let then = (after.to_string(), n.clone(), true, false);
+            lvm.meanwhile.borrow_mut().push(then);
+            after = LOOK;
+        }
+        let s = next_sys(&t, &lvm, None);
+        let mut act = activate_inactive(&s, &[], None, false);
+        assert_eq!((act.names().len(), act.left.len()), (0, 7));
+        act.left.insert("vg/raid".into(), "R".into());
+        let dms = [
+            ("luks", "crypto_LUKS", ""),
+            ("md", "linux_raid_member", r#", "raw_volume": null"#),
+            ("ct", "ext4", ""),
+            ("swap", "swap", ""),
+            ("raw", "zfs_member", r#", "raw_volume": {"image": "x"}"#),
+            ("open", "crypto_LUKS", r#", "holders": ["dm-9"]"#),
+            ("iso", "iso9660", r#", "mounted_at": ["/mnt"]"#),
+            ("raid", "crypto_LUKS", ""),
+            ("up", "crypto_LUKS", ""),
+        ]
+        .map(|(lv, ty, more)| {
+            crate::json::parse(&format!(
+                r#"{{"size_bytes": 1073741824, "dm": {{"vg": "vg", "lv": "{lv}"}}, "content": {{"type": "{ty}"}}{more}}}"#
+            ))
+            .unwrap()
+        });
+        warn_activated(&s, &dms, &act);
+        assert_eq!(
+            s.warnings(),
+            [
+                "LVM: the dump left these alone, as something else had activated them when the dump came to them (a guest's start, as like as not): vg/luks (1 GiB, crypto_LUKS), vg/md (1 GiB, linux_raid_member): no image and no backup of files has what is on them, so no restore brings it back; stop the guest that uses them, if one does, and let them go (lvchange -an), then dump and back up again"
+            ]
+        );
     }
 
     /// An activation that fails though it was done (it was ended halfway, or

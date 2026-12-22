@@ -938,21 +938,9 @@ fn an_empty_thin_lvs_data_is_not_counted() {
         "vm-fedora-44-xfce-private-1794670063-back",
         "vm-fedora-44-xfce-private",
     );
-    let refused = |b_held: Option<u64>, roots: &[&str], empty: &[&str]| {
-        let held = [
-            (a, Some(1)),
-            (b, b_held),
-            (c, Some(1)),
-            (x, Some(10)),
-            (y, Some(12)),
-            (z, Some(12)),
-            (d, Some(2)),
-            (e, Some(2)),
-            (
-                "vm-work-volatile",
-                Some(if roots.is_empty() { 0 } else { 10 }),
-            ),
-        ];
+    let refused = |held: [Option<u64>; 9], roots: &[&str], empty: &[&str]| {
+        let names = [a, b, c, x, y, z, d, e, "vm-work-volatile"];
+        let held: Vec<_> = names.into_iter().zip(held).collect();
         let v = pool_figures(&v, 34, &held, roots);
         let names: Vec<String> = empty.iter().map(|l| format!("qubes_dom0/{l}")).collect();
         let a: Vec<&str> = names
@@ -970,14 +958,21 @@ fn an_empty_thin_lvs_data_is_not_counted() {
             })
             .count()
     };
-    assert_eq!(refused(Some(20), &[], &[b]), 0);
+    let known = [1, 20, 1, 10, 12, 12, 2, 2, 0].map(Some);
+    let mut unknown = known;
+    unknown[1] = None;
+    assert_eq!(refused(known, &[], &[b]), 0);
     // Not known how much it was: the source's use counts whole ...
-    assert_eq!(refused(None, &[], &[b]), 1);
+    assert_eq!(refused(unknown, &[], &[b]), 1);
     // ... but for what another tree's empty ones held.
-    assert_eq!(refused(None, &[], &[b, d, e]), 0);
-    // A snapshot whose origin was removed still shares with the others of it,
-    // and is written whole: more than the source's use has.
-    assert_eq!(refused(Some(20), &[y], &[b]), 1);
+    assert_eq!(refused(unknown, &[], &[b, d, e]), 0);
+    // Nothing that a tree's others may all need: Y, and Z, its snapshot.
+    let mut others = [12, 0, 1, 12, 6, 6, 0, 0, 10].map(Some);
+    others[1] = None;
+    assert_eq!(refused(others, &[], &[b, x]), 1);
+    // A snapshot whose origin was removed (Y) still shares with the others of
+    // it, as the figures show: more is held than is in use.
+    assert_eq!(refused(known, &[y], &[b]), 1);
 }
 
 /// When nothing is listed: no --repo, no raw image, a stage after restore;

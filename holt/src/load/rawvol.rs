@@ -11,8 +11,8 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{
-    Builder, Cmd, Thin, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size, no_autoactivation,
-    thin_of, zero, zero_disk,
+    Builder, Cmd, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size,
+    no_autoactivation, thin_of, zero, zero_disk,
 };
 use super::{RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
@@ -205,6 +205,20 @@ fn raw_write_script(
 pub(crate) fn raw_lv(dm: &Value) -> Option<String> {
     let part = |k: &str| dm.at(&["dm", k]).and_then(Value::as_str);
     Some(format!("{}/{}", part("vg")?, part("lv")?))
+}
+
+/// The first origin of LV among THINS, itself without one: what has the same
+/// is one tree, whose LVs may share data.
+fn first_origin<'a>(thins: &'a [ThinLv], lv: &'a str) -> &'a str {
+    let mut top = lv;
+    for _ in thins {
+        let l = thins.iter().find(|l| l.name == top);
+        let Some(o) = l.and_then(|l| l.origin.as_deref()) else {
+            break;
+        };
+        top = o;
+    }
+    top
 }
 
 /// The problem, TEXT, of LV FULL (VG/LV, BYTES long), whose content the dump
@@ -722,15 +736,7 @@ impl Builder<'_> {
         else {
             return;
         };
-        let origin = |lv: &str| {
-            let l = src.thins.iter().find(|l| l.name == lv)?;
-            l.origin.as_deref()
-        };
-        let first = |lv| {
-            src.thins
-                .iter()
-                .fold(lv, |top, _| origin(top).unwrap_or(top))
-        };
+        let first = |lv| first_origin(&src.thins, lv);
         let mut trees: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for l in &src.thins {
             if empty(&l.name) || l.origin.as_deref().is_some_and(|o| !empty(o)) {
@@ -783,28 +789,32 @@ impl Builder<'_> {
                 sizes.clone().sum::<u64>() - sizes.max().unwrap_or(0)
             })
             .sum();
-        // What the empty ones held of USED, a tree at a time; and the least
-        // that is written: trees that still share (LVM forgets an origin
-        // that is removed) have more than USED says.
-        let (mut gone, mut least) = (0, 0);
+        // What the empty ones held of USED, a tree at a time: nothing known
+        // where the largest of each tree are more than USED in all, as some
+        // trees share then (LVM forgets an origin that is removed).
+        let (mut gone, mut held) = (0, 0);
+        let names = src.thins.iter().map(|l| l.name.as_str());
+        let firsts: Vec<(&str, &str)> = names.map(|lv| (first(lv), lv)).collect();
         for l in src.thins.iter().filter(|l| l.origin.is_none()) {
-            let tree = src.thins.iter().map(|l| l.name.as_str());
-            let tree: Vec<&str> = tree.filter(|lv| first(lv) == l.name).collect();
             let of = |m: &BTreeMap<&str, u64>| -> Vec<u64> {
-                tree.iter().filter_map(|lv| m.get(lv).copied()).collect()
+                let tree = firsts.iter().filter(|(top, _)| *top == l.name);
+                tree.filter_map(|(_, lv)| m.get(lv).copied()).collect()
             };
             let (stay, lost) = (of(&mapped), of(&lost));
             let most = |m: &[u64]| m.iter().copied().max().unwrap_or(0);
-            least += most(&stay);
+            let largest = most(&stay).max(most(&lost));
+            held += largest;
             if !lost.is_empty() {
                 let whole = trees.get(l.name.as_str()).into_iter().flatten();
                 let sizes: Vec<u64> = whole.map(|l| mapped[l]).collect();
                 let extra = sizes.iter().sum::<u64>() - most(&sizes);
-                gone += (extra + most(&stay).max(most(&lost))).saturating_sub(stay.iter().sum());
+                gone += (extra + largest).saturating_sub(stay.iter().sum());
             }
         }
-        let need = (used + more).saturating_sub(gone).max(least);
-        let need = need.min(used + more).min(mapped.values().sum());
+        let gone = if held > used { 0 } else { gone };
+        let need = (used + more)
+            .saturating_sub(gone)
+            .min(mapped.values().sum());
         if need > pool.data_bytes {
             let h = crate::report::human;
             self.problems.push(format!(

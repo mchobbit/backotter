@@ -2705,7 +2705,11 @@ from the `zpool get -p` dump already runs ("What RT10m built").
 ### `raw_volume.activated` (2026-12-02)
 
 `true` in a `storage.dm_devices[].raw_volume` whose LV wasn't active until
-dump activated it (read-only, let go at the end); absent otherwise.  Whoever
+dump activated it (read-only, let go at the end); absent otherwise.  Since
+2026-12-22 also where another dump did and this one leaves the LV as it
+is: that one still runs, or left it active and it can't be let go (it is
+open or read-write, not both, or `lvchange -an` failed; qubes.md, "A dump
+that is ended early").  Whoever
 makes the backup activates it then too, to copy its bytes to
 `raw_volume.image`.  load doesn't read it.
 

@@ -991,7 +991,10 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     let own = crate::dump(sys);
     match &own {
         Ok(v) => c.learn(v),
-        Err(e) => notes.push(format!("bko-holt dump of this system failed: {e}")),
+        Err(e) => {
+            crate::sys::end_if_stopped(&format!("bko-holt report-bug: {e}"));
+            notes.push(format!("bko-holt dump of this system failed: {e}"));
+        }
     }
     if let Some((_, v, _)) = &layout {
         c.learn(v);

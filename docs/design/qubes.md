@@ -558,7 +558,7 @@ references are to files and functions.
   bko-holt recognises, or a type load can't make (`MADE`); a PV of a volume
   group that lies on idle LVs alone and has no active LV (`inner_vgs`: a
   guest's, straight on its disk; 2026-12-03). An unmounted
-  filesystem load can make stays a filesystem, unless dump activated the LV
+  filesystem load can make stays a filesystem, unless a dump activated the LV
   (below). Except for the qubes.xml
   lines the rule is every system's, not only Qubes's.
 - **dump doesn't write the images.** It lists them; whoever makes the
@@ -587,6 +587,32 @@ references are to files and functions.
   down with its last thin LV, and one that was down and stays up is
   deactivated. On Qubes all the LVs are normally active (its snapshots are
   `-kn`, Q0), so this does nothing; a volatile volume is never activated.
+- **A dump that is ended early** (2026-12-22; before that it left them
+  active, and the next dump took one with a plain filesystem for a running
+  guest's: not in the backup, made empty by a restore, without a word).
+  Before the first `lvchange` the dump writes a record,
+  `/run/bko-holt/dump-lvs.PID` (0600: this boot's ID, its pid and when that
+  process started, the LVs, the pools they bring up); it goes when they are
+  let go.
+  - *SIGINT, SIGTERM and SIGHUP* are held back from then on
+    (`sys::HeldSignals`): the dump finishes its step (`Activated::go_on`),
+    lets the LVs go, writes no layout and dies of the first signal that
+    came. A second Ctrl-C ends it at once; a second SIGTERM or SIGHUP
+    doesn't (`timeout` sends two, and so does a dropped ssh session;
+    `timeout -s INT`'s two may end it at once). With nothing to activate,
+    the signals do what they always did.
+  - *Killed* (SIGKILL, that second Ctrl-C): the next dump (`leftovers`), before
+    it looks which LVs are inactive, reads the records of this boot whose
+    process is gone, and lets go what of them is active, read-only
+    (`blockdev --getro`) and not open. Then it activates them for itself, as
+    ever. One that is open, or read-write (its dump was killed between a thin
+    LV's `lvchange` and `blockdev`, or somebody activated it since), stays, is
+    raw all the same, and is said; one that is both is a guest's by now, and
+    as any active LV (its record stays, as a dump that can't let a thin LV go
+    sets it read-write too). Those of a dump that still runs are raw here
+    too, and its own to let go. On the rescue stick no record is looked at
+    while a source is open: `source open` activated its LVs, read-only as
+    well.
 - **Left alone**, each with its reason in the warning (below): RAID, cache,
   VDO and mirror LVs, classic snapshots and their origins, external origins
   and thin LVs with one; a VG with a lock type, a clustered or shared, an
@@ -611,6 +637,13 @@ references are to files and functions.
   0 mapped bytes or in a pool with 0 data in use (only `dmsetup status`
   knows either, not LVM's metadata), and the LVs of a VG that lies in raw
   volumes.
+- **Active LVs mounted nowhere** (`warn_unmounted_lvs`; 2026-12-22, before
+  that silent until load's note): one warning names those with a filesystem
+  load makes that no backup source has: a running container's (mounted in
+  the container alone), or one somebody activated by hand. Not named: a raw
+  volume, an LV of a VG that lies in raw volumes, a layer of an LV, a classic
+  snapshot, a volatile volume. (The rescue stick's backup stops before its
+  dump: `source open` refuses a filesystem nothing mounts, `uncovered`.)
 - **Thin usage** (`thin_usage`): `data_used_bytes` and
   `metadata_used_bytes` on each pool and `mapped_bytes` on each thin LV,
   from one bare `dmsetup status` (one per device if that fails). Every

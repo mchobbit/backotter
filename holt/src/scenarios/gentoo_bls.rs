@@ -453,6 +453,109 @@ fn gentoo_bls_only_where_there_is_one() {
     assert!(v.at(&["boot", "gentoo", "bls"]).is_none(), "{:?}", v.at(&["boot", "gentoo"]));
 }
 
+/// The bls and uki layouts keep the kernels on the ESP: with it unmounted
+/// load refuses either, and the dump marks its warning so.  Not with the
+/// entries on /boot, which the dump finds without the ESP.
+#[test]
+fn gentoo_sd_layouts_unmounted_esp_is_marked() {
+    let unmount = |t: &Tree| {
+        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        let rest: String = mi
+            .lines()
+            .filter(|l| !l.contains(" /efi "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(t.p("/proc/self/mountinfo"), rest).unwrap();
+        std::fs::remove_dir_all(t.p("/boot")).ok();
+        std::fs::rename(t.p("/efi"), t.p("/boot")).unwrap();
+        std::fs::create_dir(t.p("/efi")).unwrap();
+    };
+    for uki in [false, true] {
+        assert_eq!(
+            super::refusals(&run(&gentoo_sdboot(uki), true, FakeRunner::default())),
+            []
+        );
+        let t = gentoo_sdboot(uki);
+        unmount(&t);
+        std::fs::remove_dir_all(t.p("/boot/loader")).unwrap();
+        let (v, b) = plan(&t, |_| {});
+        let why = if uki {
+            "Gentoo: installkernel's uki layout, but the dump found no UKI"
+        } else {
+            "Gentoo: installkernel's layout=bls"
+        };
+        assert!(
+            b.problems.iter().any(|p| p.starts_with(why)),
+            "{:?}",
+            b.problems
+        );
+        let r = super::refusals(&v);
+        assert!(
+            r.len() == 1
+                && r[0].0.starts_with(
+                    "fstab mounts a vfat /efi (UUID=5678-ABCE), but nothing is mounted there"
+                )
+                && r[0].1.is_none(),
+            "{uki}: {r:?}"
+        );
+        // With no fstab line for it, or another ESP mounted, which has none
+        // of the kernels: marked too, naming no line.
+        for other in [false, true] {
+            let t = gentoo_sdboot(uki);
+            unmount(&t);
+            std::fs::remove_dir_all(t.p("/boot/loader")).unwrap();
+            let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+            let fstab: String = fstab
+                .lines()
+                .filter(|l| !l.contains(" /efi "))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(t.p("/etc/fstab"), fstab).unwrap();
+            if other {
+                let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                std::fs::write(
+                    t.p("/proc/self/mountinfo"),
+                    format!(
+                        "{mi}27 26 254:1 / /mnt/win rw,relatime shared:2 - vfat /dev/vda1 rw\n"
+                    ),
+                )
+                .unwrap();
+                t.file("/mnt/win/EFI/Microsoft/Boot/bootmgfw.efi", "w")
+                    .file("/mnt/win/EFI/Linux/old.efi.extra.d/a.addon.efi", "a");
+            }
+            let (v, b) = plan(&t, |_| {});
+            assert_eq!(arr(&v, &["boot", "esps"]).len(), usize::from(other));
+            assert!(
+                b.problems.iter().any(|p| p.starts_with(why)),
+                "{:?}",
+                b.problems
+            );
+            let r = super::refusals(&v);
+            let layout = if uki { "uki" } else { "bls" };
+            assert!(
+                r.len() == 1
+                    && r[0].0.starts_with(&format!(
+                        "Gentoo: installkernel's layout={layout} keeps the kernels on the ESP"
+                    ))
+                    && r[0].1.is_none(),
+                "{uki} {other}: {r:?}"
+            );
+        }
+    }
+    let t = gentoo_sdboot(false);
+    unmount(&t);
+    let (v, b) = plan(&t, |_| {});
+    assert_eq!(s(&v, &["boot", "gentoo", "bls", "esp"]), "/boot");
+    assert!(
+        !b.problems
+            .iter()
+            .any(|p| p.starts_with("Gentoo: installkernel's layout=bls")),
+        "{:?}",
+        b.problems
+    );
+    assert_eq!(super::refusals(&v), []);
+}
+
 /// GF8: gentoo-uki read back and planned.  The dump says generic_uki; the
 /// plan keeps the restored EFI/Linux UKI (a size check, a note),
 /// runs no dracut, ukify or grub-install, and reinstalls systemd-boot (the

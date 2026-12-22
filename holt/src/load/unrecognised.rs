@@ -12,7 +12,7 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
-use super::layout::device_in;
+use super::layout::{Layout, MdUse, device_in};
 use crate::json::Value;
 
 /// What names a device: the first of these found for it.
@@ -404,23 +404,23 @@ fn on_md(v: &Value, dev: &str) -> bool {
         .any(|p| s(p, "name") == Some(dev))
 }
 
-/// Whether the boot waits for a filesystem on DEV: an fstab line for it that
-/// isn't swap's and has no nofail, noauto or automount (load's
-/// `md_partitions`).
-fn boot_waits(v: &Value, dev: &str) -> bool {
-    arr(v, &["storage", "fstab"]).iter().any(|e| {
-        s(e, "resolves_to") == Some(dev)
-            && s(e, "type") != Some("swap")
-            && !has_option(e, &["nofail", "noauto", "x-systemd.automount"])
-    })
+/// V as load reads it, when it has an md array with partitions.
+fn md_layout(v: &Value) -> Option<Layout> {
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .any(|a| !arr(a, &["partitions"]).is_empty())
+        .then(|| Layout::from_json(v.clone()).ok())?
 }
 
 /// `dump`'s warnings of the devices in `named` that load doesn't refuse: an
-/// md array's partitions the boot does without.
+/// md array's partitions the boot does without.  (Not in a dump that load
+/// doesn't read at all, one not made as root.)
 pub(crate) fn dump_notes(v: &Value) -> Vec<String> {
+    let l = md_layout(v);
+    let used = |dev: &str| l.as_ref().is_none_or(|l| l.md_partition_use(dev).is_some());
     named(v)
         .iter()
-        .filter(|n| on_md(v, &n.dev) && !boot_waits(v, &n.dev))
+        .filter(|n| on_md(v, &n.dev) && !used(&n.dev))
         .map(|n| {
             format!(
                 "{}: nothing bko-holt recognises is on it, though {}: a restore doesn't make it (bko-holt load makes no partitions inside an md array), and restores what the backup has of it into the filesystem above",
@@ -431,22 +431,37 @@ pub(crate) fn dump_notes(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `dump`'s warning of each md array with partitions the boot waits for,
-/// whatever is on them: load refuses it (`md_partitions`).
+/// `dump`'s warning of each md array with partitions the restored system
+/// needs, whatever is on them: load refuses it (`md_partitions`).  Not
+/// firmware RAID, which load makes in no shape (report.rs says so).
 fn md_warnings(v: &Value) -> Vec<String> {
+    let Some(l) = md_layout(v) else {
+        return Vec::new();
+    };
     arr(v, &["storage", "md_arrays"])
         .iter()
+        .filter(|a| {
+            !a.str_at(&["md", "metadata_version"])
+                .is_some_and(|m| m.starts_with("external:"))
+        })
         .filter_map(|a| {
-            let used: Vec<&str> = arr(a, &["partitions"])
+            let used: Vec<(&str, MdUse)> = arr(a, &["partitions"])
                 .iter()
                 .filter_map(|p| s(p, "name"))
-                .filter(|p| boot_waits(v, p))
+                .filter_map(|p| Some((p, l.md_partition_use(p)?)))
                 .collect();
+            let names: Vec<&str> = used.iter().map(|(p, _)| *p).collect();
+            // No way out while a stack keeps one of them in use.
+            let nofail = if used.iter().all(|(_, u)| *u == MdUse::Fstab) {
+                ", or give their fstab lines nofail if the system can do without them"
+            } else {
+                ""
+            };
             (!used.is_empty()).then(|| {
                 format!(
-                    "md array {} has a partition table, and fstab mounts {} from it: bko-holt load makes no partitions inside an md array, and refuses this layout; put the filesystems on the array itself (or on partitions under it), or give their fstab lines nofail if the system can do without them, then dump and back up again",
+                    "md array {} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, and refuses this layout; put what they hold on the array itself (or on partitions under it){nofail}, then dump and back up again",
                     s(a, "name").unwrap_or("?"),
-                    used.join(", ")
+                    names.join(", ")
                 )
             })
         })

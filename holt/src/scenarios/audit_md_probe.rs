@@ -9,8 +9,9 @@ use crate::json::Value;
 use crate::load::codes::ProblemCode;
 use crate::load::commands::Built;
 use crate::load::{Stage, layout::Layout};
-use crate::probe::md;
+use crate::probe::{lvm, md};
 use crate::sys::FakeRunner;
+use crate::testutil::Tree;
 
 fn lines(b: &Built, stage: Stage) -> String {
     b.stage(stage).iter().map(|c| c.shell() + "\n").collect()
@@ -176,6 +177,15 @@ fn partitioned_md(mounted: bool) -> Value {
 /// probe-2's array, partitioned: md0p1 in fstab at /data with OPTIONS
 /// (None: no line), and mounted there when MOUNTED.
 fn partitioned_md_at(options: Option<&str>, mounted: bool) -> Value {
+    run(
+        &partitioned_md_tree(options, mounted),
+        true,
+        FakeRunner::default(),
+    )
+}
+
+/// `partitioned_md_at`'s machine.
+fn partitioned_md_tree(options: Option<&str>, mounted: bool) -> Tree {
     let fstab = options
         .map(|o| format!("/dev/md0p1 /data ext4 {o} 0 2\n"))
         .unwrap_or_default();
@@ -201,7 +211,7 @@ fn partitioned_md_at(options: Option<&str>, mounted: bool) -> Value {
         .file("/sys/block/md0/md/dev-sdb/slot", "0\n")
         .file("/sys/block/md0/md/dev-sdc/slot", "1\n")
         .partition("md0", "md0p1", "259:0", 1, START, SECTORS, &array);
-    run(&t, true, FakeRunner::default())
+    t
 }
 
 /// The refusal names the partition and where it is mounted.
@@ -353,7 +363,8 @@ fn probe_2_the_dump_marks_an_md_partition_as_load_does() {
         assert!(
             r.iter()
                 .all(|(t, a)| t.starts_with("md array md0 has a partition table")
-                    && t.contains("fstab mounts md0p1 from it")
+                    && t.contains("its partitions md0p1 are in use")
+                    && t.contains("or give their fstab lines nofail")
                     && a.is_none())
         );
     }
@@ -388,6 +399,142 @@ fn probe_2_the_dump_marks_an_md_partition_as_load_does() {
         assert!(
             n.iter().all(|t| t.contains("a restore doesn't make it")),
             "{n:?}"
+        );
+    }
+}
+
+/// Firmware RAID is refused whole, so the md text, whose way out (what they
+/// hold on the array itself) wouldn't do there, isn't said.  A dump not
+/// made as root isn't read by load at all: no note says what a restore does.
+#[test]
+fn probe_2_the_md_texts_say_nothing_untrue() {
+    use crate::load::unrecognised::{dump_notes, dump_warnings};
+    let mut v = partitioned_md_at(Some("defaults"), false);
+    assert_eq!(dump_warnings(&v).len(), 1);
+    *v.at_mut(&["storage", "md_arrays", "0", "md", "metadata_version"])
+        .unwrap() = Value::from("external:/md127/0");
+    assert!(
+        planned(&v)
+            .problems
+            .iter()
+            .any(|p| p.contains("firmware RAID")),
+        "still refused"
+    );
+    assert_eq!(dump_warnings(&v), []);
+    let mut v = partitioned_md_at(Some("defaults"), false);
+    *v.at_mut(&["storage", "md_arrays", "0", "partitions", "0", "content"])
+        .unwrap() = Value::Null;
+    *v.at_mut(&["privileged"]).unwrap() = Value::from(false);
+    assert_eq!(dump_notes(&v), Vec::<String>::new());
+}
+
+/// So too where no fstab line is what needs a partition: md0p2 is the PV
+/// of a group whose LV is mounted (a BIOS machine's / on LVM on a
+/// partitioned array), with md0p1 (/boot there) beside it.  nofail, which
+/// answers md0p1's line, doesn't answer the PV, so it isn't named.
+#[test]
+fn probe_2_the_dump_marks_a_stack_on_an_md_partition() {
+    let marks = |v: &Value| -> Vec<String> {
+        super::refusals(v)
+            .into_iter()
+            .filter(|(t, _)| t.starts_with("md array "))
+            .map(|(t, a)| {
+                assert_eq!(a, None, "{t}");
+                t
+            })
+            .collect()
+    };
+    for (opts, used) in [
+        (Some("defaults"), "md0p1, md0p2"),
+        (Some("defaults,nofail"), "md0p2"),
+        (None, "md0p2"),
+    ] {
+        let t = partitioned_md_tree(opts, opts == Some("defaults"));
+        let mut array = mbr_disk(&ext4(0x44, "data"));
+        array.resize(80 * MIB, 0);
+        let at = START + SECTORS;
+        super::mbr_entry(&mut array[..512], 1, 0, 0x8e, at as u32, 8192);
+        put(
+            &mut array,
+            at as usize,
+            &lvm::sample::pv_with(512, 1 << 20, lvm::sample::METADATA),
+        );
+        let vgid = "Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUv";
+        t.disk("md0", "9:0", &array, 512)
+            .partition("md0", "md0p2", "259:1", 2, at, 8192, &array)
+            .file("/sys/block/md0/md0p2/holders/dm-0", "")
+            .disk("dm-0", "253:0", &ext4(0x55, "lv"), 512)
+            .file("/sys/block/dm-0/dm/name", "vg0-root\n")
+            .file(
+                "/sys/block/dm-0/dm/uuid",
+                format!("LVM-{vgid}r00t00aaaabbbbccccddddeeeeffffff\n"),
+            )
+            .file("/sys/block/dm-0/slaves/md0p2", "");
+        let v = run(&t, true, FakeRunner::default());
+        let p = planned(&v).problems;
+        assert!(
+            p.iter()
+                .any(|p| p.starts_with("md array md0 has a partition table")
+                    && p.contains("md0p2 (LVM2_member)")),
+            "{opts:?}: {p:?}"
+        );
+        let m = marks(&v);
+        assert!(
+            m.len() == 1
+                && m[0].contains(&format!("its partitions {used} are in use"))
+                && !m[0].contains("nofail"),
+            "{opts:?}: {m:?}"
+        );
+    }
+    // What else makes load refuse md0p1, or not, with no fstab line for it:
+    // a container crypttab opens or that is open, a member of another array;
+    // not what crypttab makes afresh at each boot.
+    let json = |x: &str| crate::json::parse(x).unwrap();
+    for (list, entry, refused) in [
+        (
+            "crypttab",
+            r#"{"name": "c", "resolves_to": "md0p1", "key_file": null, "options": ["luks"]}"#,
+            true,
+        ),
+        (
+            "crypttab",
+            r#"{"name": "c", "resolves_to": "md0p1", "key_file": "/dev/urandom", "options": ["swap"]}"#,
+            false,
+        ),
+        (
+            "dm_devices",
+            r#"{"name": "dm-9", "slaves": ["md0p1"], "dm": {"target": "linear", "dm_name": "c"}}"#,
+            true,
+        ),
+        (
+            "md_arrays",
+            r#"{"name": "md9", "md": {"level": "raid1", "raid_disks": 1, "members": [{"device": "md0p1", "slot": "0"}]}, "partitions": []}"#,
+            true,
+        ),
+    ] {
+        let mut v = partitioned_md_at(None, false);
+        match v.at_mut(&["storage", list]) {
+            Some(Value::Arr(a)) => a.push(json(entry)),
+            _ => v
+                .at_mut(&["storage"])
+                .unwrap()
+                .put(list, Value::Arr(vec![json(entry)])),
+        }
+        let p = planned(&v).problems;
+        assert_eq!(
+            p.iter()
+                .any(|p| p.starts_with("md array md0 has a partition table")),
+            refused,
+            "{entry}: {p:?}"
+        );
+        let w: Vec<_> = crate::load::unrecognised::dump_warnings(&v)
+            .into_iter()
+            .filter(|(t, _)| t.starts_with("md array md0 "))
+            .collect();
+        assert_eq!(w.len(), usize::from(refused), "{entry}: {w:?}");
+        assert!(
+            w.iter().all(|(t, a)| a.is_none() && !t.contains("nofail")),
+            "{w:?}"
         );
     }
 }

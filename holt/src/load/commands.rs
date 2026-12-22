@@ -3993,34 +3993,6 @@ impl Builder<'_> {
                     && !(skip_swap && s(e, "type").as_deref() == Some("swap"))
             })
         };
-        let under = |dev: &str| {
-            l.arr(&["storage", "dm_devices"]).iter().any(|d| {
-                d.get("slaves")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(dev)))
-                    && s(d, "name").is_none_or(|n| l.random_key_crypt(&n).is_none())
-            }) || l.arr(&["storage", "md_arrays"]).iter().any(|a| {
-                a.at(&["md", "members"])
-                    .and_then(Value::as_array)
-                    .is_some_and(|m| m.iter().any(|x| s(x, "device").as_deref() == Some(dev)))
-            }) || l
-                .arr(&["storage", "lvm", "volume_groups"])
-                .iter()
-                .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
-                .flatten()
-                .any(|p| s(p, "device").as_deref() == Some(dev))
-        };
-        // An fstab line the restored system's boot waits for (not swap; no
-        // nofail, noauto or automount).
-        let waited = |dev: &str| {
-            l.arr(&["storage", "fstab"]).iter().any(|e| {
-                s(e, "resolves_to").as_deref() == Some(dev)
-                    && s(e, "type").as_deref() != Some("swap")
-                    && !s(e, "options").unwrap_or_default().split(',').any(|o| {
-                        matches!(o, "nofail" | "noauto" | "x-systemd.automount")
-                    })
-            })
-        };
         let mut used = Vec::new();
         let mut soft = Vec::new();
         let mut rest = Vec::new();
@@ -4037,16 +4009,7 @@ impl Builder<'_> {
             } else {
                 format!("{p} ({ty}, {})", at.join(", "))
             };
-            if waited(p)
-                || l.arr(&["storage", "crypttab"]).iter().any(|e| {
-                    // Swap or /tmp crypttab makes afresh at each boot.
-                    s(e, "resolves_to").as_deref() == Some(p.as_str())
-                        && !e.get("options").and_then(Value::as_array).is_some_and(|o| {
-                            o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp")))
-                        })
-                })
-                || under(p)
-            {
+            if l.md_partition_use(p).is_some() {
                 used.push(what);
             } else if named("fstab", "resolves_to", p, true)
                 || named("mounts", "device", p, false)

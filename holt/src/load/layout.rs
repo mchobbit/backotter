@@ -391,6 +391,15 @@ fn pv_on_md_member(v: &mut Value) {
     }
 }
 
+/// What a partition of an md array is needed for (`Layout::md_partition_use`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MdUse {
+    /// Only an fstab line the boot waits for: nofail there would do.
+    Fstab,
+    /// crypttab, or a stack on it: LUKS, LVM, another array.
+    Stack,
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
     pub fn from_json(v: Value) -> Result<Self, String> {
@@ -677,6 +686,52 @@ impl Layout {
             opt.to_string(),
             by,
         ))
+    }
+
+    /// What the restored system needs the partition DEV of an md array for,
+    /// which load doesn't make: it refuses the layout then (`md_partitions`),
+    /// and the dump says so (load/unrecognised.rs `md_warnings`).
+    pub(crate) fn md_partition_use(&self, dev: &str) -> Option<MdUse> {
+        let on = |v: &Value, k: &str| s(v, k).as_deref() == Some(dev);
+        let crypttab = self.arr(&["storage", "crypttab"]).iter().any(|e| {
+            // Swap or /tmp crypttab makes afresh at each boot.
+            on(e, "resolves_to")
+                && !e
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .is_some_and(|o| o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp"))))
+        });
+        let under = self.arr(&["storage", "dm_devices"]).iter().any(|d| {
+            d.get("slaves")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(dev)))
+                && s(d, "name").is_none_or(|n| self.random_key_crypt(&n).is_none())
+        }) || self.arr(&["storage", "md_arrays"]).iter().any(|a| {
+            a.at(&["md", "members"])
+                .and_then(Value::as_array)
+                .is_some_and(|m| m.iter().any(|x| on(x, "device")))
+        }) || self
+            .arr(&["storage", "lvm", "volume_groups"])
+            .iter()
+            .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
+            .flatten()
+            .any(|p| on(p, "device"));
+        if crypttab || under {
+            return Some(MdUse::Stack);
+        }
+        // An fstab line the restored system's boot waits for (not swap; no
+        // nofail, noauto or automount).
+        self.arr(&["storage", "fstab"])
+            .iter()
+            .any(|e| {
+                on(e, "resolves_to")
+                    && s(e, "type").as_deref() != Some("swap")
+                    && !s(e, "options")
+                        .unwrap_or_default()
+                        .split(',')
+                        .any(|o| matches!(o, "nofail" | "noauto" | "x-systemd.automount"))
+            })
+            .then_some(MdUse::Fstab)
     }
 
     /// The dump's record of the key file mkinitcpio's encrypt hook opens

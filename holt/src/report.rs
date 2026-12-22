@@ -3661,31 +3661,67 @@ pub fn build_with(
     // Gentoo's grub-install would go to the wrong place without the ESP: load
     // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
     // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.
-    let has_esp = out
-        .at(&["boot", "esps"])
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.get("mounted_at").and_then(Value::as_str))
-        .any(|m| !crate::load::espdir::is_tree_esp_path(m));
-    if uefi
-        && !has_esp
-        && os.and_then(|o| o.get("ID")) == Some("gentoo")
-        && out.str_at(&["boot", "loader", "name"]) == Some("grub")
+    let esps = || {
+        out.at(&["boot", "esps"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some((e, e.get("mounted_at").and_then(Value::as_str)?)))
+    };
+    let no_grub_esp = out.str_at(&["boot", "loader", "name"]) == Some("grub")
         && out.str_at(&["boot", "grub", "dir"]) != Some("/boot/grub2")
+        && !esps().any(|(_, m)| !crate::load::espdir::is_tree_esp_path(m));
+    // So too installkernel's bls and uki layouts, when no kernel of theirs
+    // was found on any ESP, whatever fstab says (load/gentoo_bls.rs).
+    let uki = |f: &Value| {
+        f.get("path").and_then(Value::as_str).is_some_and(|p| {
+            p.to_ascii_lowercase()
+                .strip_prefix("efi/linux/")
+                .is_some_and(|n| n.ends_with(".efi") && !n.contains('/'))
+        })
+    };
+    let no_kernels = out
+        .str_at(&["boot", "initramfs", "installkernel", "layout"])
+        .filter(|l| match *l {
+            "bls" => out
+                .at(&["boot", "gentoo", "bls"])
+                .is_none_or(Value::is_null),
+            "uki" => !esps()
+                .filter_map(|(e, _)| e.at(&["contents", "files"]).and_then(Value::as_array))
+                .flatten()
+                .any(uki),
+            _ => false,
+        });
+    if uefi
+        && os.and_then(|o| o.get("ID")) == Some("gentoo")
+        && (no_grub_esp || no_kernels.is_some())
     {
-        if let Some(e) = fstab_entries.iter().flatten().find(|e| {
+        // (An automount whose mount failed is no mount.)
+        let mounted = |e: &mounts::FstabEntry| {
+            mountinfo
+                .iter()
+                .any(|m| m.target == e.file && m.fstype != "autofs")
+        };
+        let mut lines = fstab_entries.iter().flatten().filter(|e| {
             e.vfstype == "vfat" && matches!(e.file.as_str(), "/efi" | "/boot/efi" | "/boot")
-        }) {
-            let text = if mountinfo.iter().any(|m| m.target == e.file) {
+        });
+        if let Some(e) = lines.clone().find(|e| !mounted(e)) {
+            sys.warn_refused(no_esp(e), None);
+        } else if let Some(l) = no_kernels {
+            sys.warn_refused(
+                format!(
+                    "Gentoo: installkernel's layout={l} keeps the kernels on the ESP, but this dump found none there: bko-holt load refuses this layout; mount the ESP if it isn't mounted, then dump and back up again"
+                ),
+                None,
+            );
+        } else if let Some(e) = lines.next() {
+            sys.warn_refused(
                 format!(
                     "fstab's vfat {} ({}) is mounted, but its partition isn't of the ESP type, so this dump has no ESP: bko-holt load refuses this layout; give that partition the EFI System type, then dump and back up again",
                     e.file, e.spec
-                )
-            } else {
-                no_esp(e)
-            };
-            sys.warn_refused(text, None);
+                ),
+                None,
+            );
         }
     }
     for w in crate::load::unrecognised::dump_notes(&out) {

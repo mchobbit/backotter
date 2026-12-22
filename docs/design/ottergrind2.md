@@ -56,6 +56,19 @@ Cinqcent and the four small hosts every source. Fixed on the way:
 `og2 fork-item` printed its problem lines on stdout (177f3d6d; the
 "sudo wrapper plant" failure was this, on any OS); the og2 suite passes
 on Linux (456 tests).
+**Design finished (2026-12-22).** Every decision in §13 is made; nothing in
+the design waits for the user. What §14 still lists is measured by a named
+later step, not designed.
+**Milestone 0 so far (2026-12-22, Bigfoot, steps of docs/ottergrind2.md
+"Farm proofs", 4):** Phase 2 is in. All ten S1 plants and the wrapper plant
+`s2-p8-xattr-empty` were found through `og2 prove`, and both plants of a
+canary; a 60 min hand grind on cinqcent, copland and clementi (7 jobs, all
+collected, 1 new SIG), its replay job and a minimize job ran for real. Built
+on the way: fuzz jobs restart after a finding and use up their slot (user,
+2026-12-22); GPT-, MBR- and LUKS2-aware mutators; a SIG only the fuzz build
+shows is minimized, replayed and closed in that build alone (e578168a;
+decision 21 for the gate). Not run yet: the dispatch in both lane states,
+smoke 0, OG2-15a, OG2-16.
 **Waits for Bigfoot** (`linux-og`, under its farm claim, in the order
 docs/ottergrind2.md "Farm proofs that wait for Bigfoot" lists):
 Phase 2; OG2-13 (every plant via `og2 prove`, S1's first); OG2-11a's host
@@ -1226,11 +1239,12 @@ Mirrors docs/ottergrind1.md:66-103, narrower for the forks.
 
 Resolved 2026-12-08: the fault guest (decision 10), Bigfoot's branch (8),
 gate layers (15), the `[bb]` checks (16; Open 1 closed), the fork-item
-hand-off (17; Open 2 closed). None of the rest needs the user:
+hand-off (17; Open 2 closed). Decisions 20 and 21 closed the last two
+(2026-12-20, 2026-12-22). None of the rest needs the user:
 
 | # | Open | Recommend |
 |---|---|---|
-| 1 | Checked in the build: dm-flakey, dm-dust, dm-delay on debian13-stack, `snapshot=off` across a QMP quit, QEMU's temp file and the overlay allowance (OG2-1, a booted `--snapshot` run after OtterGrind1 frees the farm); how `dump` reports a read failure, the rescuer case time, whether ht1-bs2.sh takes a blkdebug target (OG2-7); the tools' exit codes (OG2-8); whether cargo-fuzz builds with `panic=abort` and `fuzz_mutator!`'s signature (OG2-1, §7.3); `net_started`'s `cells-*.json` signal (OG2-14); Chopin's miri (§2.16); TSan's value on holt's few threads (OG2-10); how noisy `weak-refusal` is | as written; a failed check drops its rows (a missing dm target its cases, no blkdebug: the zram target) and the report says so |
+| 1 | **Settled by OG2-1 (2026-12-21):** the dm targets (dm-dust is missing, its rows dropped), `snapshot=off`, QEMU's temp file, cargo-fuzz's panic mode, `fuzz_mutator!`'s signature, Chopin's miri. **Left, each with its step:** `net_started`'s `cells-*.json` signal (smoke 0); how `dump` reports a read failure, the rescuer case time, whether ht1-bs2.sh takes a blkdebug target (OG2-7's cases) and how noisy `weak-refusal` is (S5): milestones 1 and 2; the tools' exit codes (OG2-8) and TSan's value on holt's few threads (OG2-10): their first farm runs | as written; a failed check drops its rows (no blkdebug: the zram target) and the report says so |
 | 2 | The lanes under real load: the smoke's cmp-run.sh waits and wear-report.py `--mem` say whether the big hosts' narrow lanes cost t2 anything, the packing loss and how long the net is live (the 144 figure) | narrow lanes to 0 if a t2 cell waits; S1's lanes and budget set from smoke 0 and OG2-15a's data (§17.1); `lanes` and `budgets` for all sources from smoke 2, before OG2-15 |
 
 ## 15. Tests for og2 itself

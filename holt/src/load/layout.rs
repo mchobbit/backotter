@@ -391,6 +391,211 @@ fn pv_on_md_member(v: &mut Value) {
     }
 }
 
+/// The systems with rpm whose own initramfs generator is dracut.  Not
+/// `PCLinuxOS`, which has mkinitrd, nor the systems transactional-update
+/// updates, where load remakes no initramfs.
+const RPM_DRACUT: &[&str] = &[
+    "fedora",
+    "ultramarine",
+    "nobara",
+    "opensuse-tumbleweed",
+    "opensuse-leap",
+    "rocky",
+    "almalinux",
+    "centos",
+    "mageia",
+    "qubes",
+];
+
+/// Set (true) on a value of the layout that load assumed, for its note.
+pub(crate) const ASSUMED: &str = "assumed";
+
+/// An older dump whose `rpm -qa` failed has an empty package list and so no
+/// initramfs generator: dracut, on the systems whose own it is (the user,
+/// 2026-12-22).  A newer dump has no list then, and has looked for dracut's
+/// program itself.
+fn dracut_for_an_empty_list(v: &mut Value) {
+    let empty = matches!(v.at(&["boot", "packages"]), Some(Value::Obj(o)) if o.is_empty());
+    let rpm = v
+        .at(&["os", "id"])
+        .and_then(Value::as_str)
+        .is_some_and(|id| RPM_DRACUT.contains(&id));
+    if !empty || !rpm {
+        return;
+    }
+    if let Some(i) = v.at_mut(&["boot", "initramfs"]) {
+        if i.get("generator") == Some(&Value::Null) && i.get("update_initramfs").is_none() {
+            i.put("generator", "dracut");
+            i.put(ASSUMED, true);
+        }
+    }
+}
+
+/// The mount points of fstab's lines for the btrfs FS that name no
+/// subvolume, / first: its default subvolume is what they mount.
+pub(crate) fn mounts_of_the_default(v: &Value, fs: &Value) -> Vec<String> {
+    let devs = fs.get("devices").and_then(Value::as_array);
+    let on = |d: &str| devs.is_some_and(|a| a.iter().any(|x| x.as_str() == Some(d)));
+    let mut out: Vec<String> = v
+        .at(&["storage", "fstab"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|e| s(e, "type").as_deref() == Some("btrfs"))
+        .filter(|e| s(e, "resolves_to").is_some_and(|d| on(&d)))
+        .filter(|e| {
+            !s(e, "options").is_some_and(|o| {
+                o.split(',')
+                    .any(|x| x.starts_with("subvol=") || x.starts_with("subvolid="))
+            })
+        })
+        .filter_map(|e| s(e, "file"))
+        .collect();
+    out.sort_by_key(|t| t != "/");
+    out
+}
+
+/// Whether the dump couldn't read the btrfs FS's default subvolume (null,
+/// though it was mounted), and it can be another than the top level: only
+/// `set-default` sets the `default_subvol` feature, and nothing clears it.
+pub(crate) fn default_unread(fs: &Value) -> bool {
+    fs.get("mounted") == Some(&Value::Bool(true))
+        && fs.get("default_subvolume") == Some(&Value::Null)
+        && fs
+            .get("features")
+            .and_then(Value::as_array)
+            .is_none_or(|f| f.iter().any(|x| x.as_str() == Some("default_subvol")))
+}
+
+/// A default subvolume the dump couldn't read: the one mounted on the
+/// source where fstab names none, else the one mounted at / (the user,
+/// 2026-12-22).  Left null when that isn't in the dump's list.
+fn unread_default_subvolumes(v: &mut Value) {
+    let strip = |p: &str| {
+        p.trim_start_matches("<FS_TREE>/")
+            .trim_matches('/')
+            .to_string()
+    };
+    let known: Vec<Option<Value>> = v
+        .at(&["storage", "btrfs"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|fs| {
+            if !default_unread(fs) {
+                return None;
+            }
+            let arr = |k: &str| fs.get(k).and_then(Value::as_array).into_iter().flatten();
+            let path = mounts_of_the_default(v, fs)
+                .into_iter()
+                .chain(["/".to_string()])
+                .find_map(|t| {
+                    arr("mounted_subvolumes")
+                        .find(|m| s(m, "target").as_deref() == Some(t.as_str()))
+                        .and_then(|m| s(m, "subvol"))
+                })
+                .map(|p| strip(&p))?;
+            let id = if path.is_empty() {
+                5
+            } else {
+                arr("subvolumes")
+                    .find(|x| s(x, "path").is_some_and(|p| strip(&p) == path))?
+                    .get("id")?
+                    .as_u64()?
+            };
+            Some(
+                crate::json::Obj::new()
+                    .set("id", id)
+                    .set("path", path)
+                    .set(ASSUMED, true)
+                    .build(),
+            )
+        })
+        .collect();
+    for (fs, d) in v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .zip(known)
+    {
+        if let Some(d) = d {
+            fs.put("default_subvolume", d);
+        }
+    }
+}
+
+/// What a transactional-update system's boot.transactional says of slots the
+/// dump couldn't read: its booted and default slot are read-only, as
+/// transactional-update keeps every slot, and the default is the booted one
+/// where load took that (`unread_default_subvolumes`).
+fn unread_slots(v: &mut Value) {
+    let at = |k: &str| v.at(&["boot", "transactional", k]).cloned();
+    let (Some(uuid), Some(booted), default) = (at("filesystem"), at("booted"), at("default"))
+    else {
+        return;
+    };
+    let slots: Vec<String> = [Some(&booted), default.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|x| s(x, "path"))
+        .collect();
+    let mut taken = false;
+    for fs in v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|fs| fs.get("uuid") == Some(&uuid))
+    {
+        taken |= fs.at(&["default_subvolume", ASSUMED]).is_some()
+            && fs.at(&["default_subvolume", "id"]) == booted.get("id");
+        for x in fs
+            .get_mut("subvolumes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let slot = s(x, "path")
+                .is_some_and(|p| slots.iter().any(|q| q == p.trim_start_matches("<FS_TREE>/")));
+            if slot && x.get("readonly") == Some(&Value::Null) {
+                x.put("readonly", true);
+                x.put(ASSUMED, true);
+            }
+        }
+    }
+    if taken {
+        if let Some(t) = v.at_mut(&["boot", "transactional"]) {
+            t.put("default", booted);
+        }
+    }
+}
+
+/// An older dump whose `btrfs subvolume list -r` failed says every
+/// subvolume is writable, beside its own `ro` property that says it isn't.
+/// One that is read-only says the list answered: it's right then.
+fn read_only_by_property(v: &mut Value) {
+    for subs in v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|fs| fs.get_mut("subvolumes").and_then(Value::as_array_mut))
+    {
+        if subs
+            .iter()
+            .any(|x| x.get("readonly") == Some(&Value::Bool(true)))
+        {
+            continue;
+        }
+        for x in subs {
+            if x.at(&["properties", "ro"]).and_then(Value::as_str) == Some("true") {
+                x.put("readonly", true);
+            }
+        }
+    }
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
     pub fn from_json(v: Value) -> Result<Self, String> {
@@ -503,6 +708,10 @@ impl Layout {
         let mut v = v;
         pv_on_md_member(&mut v);
         mbr_efi_entry_devices(&mut v, &disks);
+        dracut_for_an_empty_list(&mut v);
+        read_only_by_property(&mut v);
+        unread_default_subvolumes(&mut v);
+        unread_slots(&mut v);
         Ok(Self { v, disks })
     }
 

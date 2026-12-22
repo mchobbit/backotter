@@ -33,21 +33,52 @@ pub(crate) fn btrfs_allocation(sys: &Sys, uuid: &str) -> Option<Value> {
 /// list` (256 and up) never shows (`SteamOS`'s `holo-readonly enable` sets ro
 /// on it), and, where FEATURES (sysfs's) say the filesystem has compressed
 /// with zstd, what its own files take uncompressed (du's apparent size, the
-/// subvolumes under it not counted): load's doesn't-fit check.
+/// subvolumes under it not counted): load's doesn't-fit check.  `readonly`
+/// is null, and a warning, when it couldn't be read.
 pub(crate) fn top_level_json(sys: &Sys, path: &str, features: Option<&[String]>) -> Value {
     // Subvolume 5 is never in `subvolume list -r`: its ro is asked.
-    let props = btrfs_properties(sys, path, None).build();
-    let ro = props.get("ro").and_then(Value::as_str) == Some("true");
+    let (props, unread) = btrfs_properties(sys, path, None, true);
+    let props = props.build();
+    let ro = ro_property(&props);
+    if ro.is_none() {
+        sys.warn(format!("btrfs at {path}: `btrfs property get` failed: whether its top level is read-only isn't recorded"));
+    }
     let zstd = features.is_some_and(|f| f.iter().any(|x| x == "compress_zstd"));
     let uncompressed = zstd
-        .then(|| sys.run("du", &["-sxb", path]))
+        .then(|| sys.run_slow("du", &["-sxb", path]).ok())
         .flatten()
         .and_then(|o| o.split_whitespace().next()?.parse::<u64>().ok());
-    Obj::new()
+    if zstd && uncompressed.is_none() {
+        sys.warn(format!("btrfs at {path}: `du -sxb` failed: what its files take uncompressed isn't recorded, so bko-holt load can't check that they fit"));
+    }
+    let mut o = Obj::new()
         .set("readonly", ro)
         .set("properties", props)
-        .set("uncompressed_bytes", uncompressed)
-        .build()
+        .set("uncompressed_bytes", uncompressed);
+    if unread {
+        sys.warn(format!("btrfs at {path}: `btrfs property get` failed: its top level's compression property isn't recorded"));
+        o.put(COMPRESSION_UNREAD, true);
+    }
+    o.build()
+}
+
+/// Set (true) on a subvolume or a top level whose compression property
+/// couldn't be read: without it, "it has none".
+pub(crate) const COMPRESSION_UNREAD: &str = "compression_unread";
+
+/// A subvolume's `ro` property, where it was read.
+fn ro_property(props: &Value) -> Option<bool> {
+    props.get("ro").and_then(Value::as_str).map(|r| r == "true")
+}
+
+/// The first few of NAMES, and how many more there are.
+pub(crate) fn some_of(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let first = names[..names.len().min(SHOWN)].join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => first,
+        n => format!("{first} and {n} more"),
+    }
 }
 
 /// What dump read of a btrfs through a mount of its own: its fsid, the
@@ -169,19 +200,21 @@ pub(super) fn btrfs_json(
             |p| top_level_json(sys, &p, features.as_deref()),
         );
         if let Some(m) = mounts.first() {
-            if let Some(out) = sys.run(
+            if let Ok(out) = sys.run_slow(
                 "btrfs",
                 &["subvolume", "list", "-a", "-p", "-u", "-q", &m.target],
             ) {
                 // The read-only subvolumes' IDs; None when the list failed.
                 let ro: Option<std::collections::HashSet<u64>> = sys
-                    .run("btrfs", &["subvolume", "list", "-a", "-r", &m.target])
+                    .run_slow("btrfs", &["subvolume", "list", "-a", "-r", &m.target])
+                    .ok()
                     .map(|o| {
                         o.lines()
                             .filter_map(parse_btrfs_subvol_line)
                             .filter_map(|v| v.get("id").and_then(Value::as_u64))
                             .collect()
                     });
+                let (mut ro_unread, mut compression_unread) = (Vec::new(), Vec::new());
                 let list = out
                     .lines()
                     .filter_map(parse_btrfs_subvol_line)
@@ -189,34 +222,61 @@ pub(super) fn btrfs_json(
                         let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
                         let is_ro = ro.as_ref().map(|r| r.contains(&id));
                         let path = v.get("path").and_then(Value::as_str).map(str::to_string);
-                        let props = path
-                            .and_then(|p| btrfs_reachable_path(&mounts, &p))
-                            .map(|p| btrfs_properties(sys, &p, is_ro));
+                        let (props, unread) = path
+                            .as_deref()
+                            .and_then(|p| btrfs_reachable_path(&mounts, p))
+                            .map(|p| btrfs_properties(sys, &p, is_ro, false))
+                            .map_or((Value::Null, false), |(p, u)| (p.build(), u));
+                        // Without the list, its own property says it.
+                        let is_ro = is_ro.or_else(|| ro_property(&props));
+                        let name = || path.clone().unwrap_or_else(|| format!("ID {id}"));
+                        if is_ro.is_none() {
+                            ro_unread.push(name());
+                        }
+                        if unread {
+                            compression_unread.push(name());
+                        }
                         if let Value::Obj(o) = &mut v {
-                            o.push(("readonly".into(), Value::Bool(is_ro.unwrap_or(false))));
-                            o.push(("properties".into(), props.map_or(Value::Null, Obj::build)));
+                            o.push(("readonly".into(), is_ro.map_or(Value::Null, Value::Bool)));
+                            o.push(("properties".into(), props));
+                            if unread {
+                                o.push((COMPRESSION_UNREAD.into(), Value::Bool(true)));
+                            }
                         }
                         v
                     })
                     .collect();
                 subvols = Value::Arr(list);
+                if !ro_unread.is_empty() {
+                    sys.warn(format!("btrfs {uuid}: `btrfs subvolume list -r` and `btrfs property get` failed: whether {} is read-only isn't recorded", some_of(&ro_unread)));
+                }
+                if !compression_unread.is_empty() {
+                    sys.warn(format!("btrfs {uuid}: `btrfs property get` failed: the compression property of {} isn't recorded", some_of(&compression_unread)));
+                }
             } else {
                 // Without its list, load can't make its subvolumes: say so
                 // (NixOS's btrfs is in /run/current-system/sw/bin, Guix's in
                 // /run/current-system/profile/sbin).
                 sys.warn(format!("btrfs {uuid}: `btrfs subvolume list {}` failed or btrfs isn't installed: its subvolumes aren't listed", m.target));
             }
-            if let Some(out) = sys.run("btrfs", &["subvolume", "get-default", &m.target]) {
-                default = parse_btrfs_subvol_line(out.trim()).unwrap_or(Value::from(out.trim()));
+            match sys.run_slow("btrfs", &["subvolume", "get-default", &m.target]) {
+                Ok(out) => {
+                    default =
+                        parse_btrfs_subvol_line(out.trim()).unwrap_or(Value::from(out.trim()));
+                }
+                Err(why) => sys.warn(format!("btrfs {uuid}: `btrfs subvolume get-default {}` {why}: its default subvolume isn't recorded", m.target)),
             }
             // Quotas: sysfs has a qgroups directory while they're enabled.
             if ours && sys.is_dir(&format!("{sysfs}/qgroups")) {
-                qgroups = match sys.run(
+                qgroups = match sys.run_slow(
                     "btrfs",
                     &["qgroup", "show", "-p", "-r", "-e", "--raw", &m.target],
                 ) {
-                    Some(out) => Value::Arr(parse_btrfs_qgroups(&out)),
-                    None => Obj::new().set("error", "btrfs qgroup show failed").build(),
+                    Ok(out) => Value::Arr(parse_btrfs_qgroups(&out)),
+                    Err(why) => {
+                        sys.warn(format!("btrfs {uuid}: `btrfs qgroup show {}` {why}: its quota groups and limits aren't recorded, and a restore turns quotas on without them", m.target));
+                        Obj::new().set("error", "btrfs qgroup show failed").build()
+                    }
                 };
             }
         }
@@ -291,8 +351,13 @@ pub fn btrfs_reachable_path(mounts: &[&Mount], path: &str) -> Option<String> {
 /// and for its root directory's inode (compression).  RO is the subvolume's
 /// flag from `btrfs subvolume list -r` when that answered: the same flag
 /// `property get -t s` reads, without a run per subvolume (ext-audit 014).
-fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>) -> Obj {
+/// With them, whether the second couldn't be read: not where PATH isn't
+/// there (a subvolume deleted since the list, or hidden by a mount), which
+/// is like one no mount reaches.  SLOW: with `run_slow`'s limit, for a
+/// query made once; one per subvolume would add up where btrfs hangs.
+fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>, slow: bool) -> (Obj, bool) {
     let mut o = Obj::new();
+    let mut unread = false;
     let kinds: &[&str] = match ro {
         Some(r) => {
             o.put("ro", if r { "true" } else { "false" });
@@ -301,13 +366,22 @@ fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>) -> Obj {
         None => &["s", "i"],
     };
     for &t in kinds {
-        if let Some(out) = sys.run("btrfs", &["property", "get", "-t", t, path]) {
+        let args = ["property", "get", "-t", t, path];
+        let out = if slow {
+            sys.run_slow("btrfs", &args).ok()
+        } else {
+            sys.run("btrfs", &args)
+        };
+        if let Some(out) = out {
             for (k, v) in out.lines().filter_map(|l| l.trim().split_once('=')) {
                 o.put(k, v);
             }
+        } else if t == "i" {
+            unread = !std::fs::symlink_metadata(sys.p(path))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         }
     }
-    o
+    (o, unread)
 }
 
 /// `btrfs qgroup show -p -r -e --raw`: qgroupid, referenced, exclusive,

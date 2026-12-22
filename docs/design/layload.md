@@ -421,7 +421,10 @@ live on.
   (an empty one would only be deleted by Timeshift as incomplete); the
   plan says so in a note.  A source whose default is the top level but
   whose superblock has the `default_subvol` flag gets `set-default` of the
-  top level, so the flag comes back too.  The top level's own `ro`
+  top level, so the flag comes back too.  A default the dump couldn't read
+  (null, with that flag) is the subvolume the source had mounted where
+  fstab names none, else at /, with a note; a plan problem when it isn't
+  in the dump's list (the user, 2026-12-22).  The top level's own `ro`
   (subvolume 5, which `btrfs subvolume list` never shows: dump's
   `top_level.readonly`, true on SteamOS's two rootfs; docs/design/steamos.md,
   S3) is set last, in the boot stage's tail after the atimes are put back,
@@ -512,6 +515,9 @@ efivarfs bound in):
    - Debian's family (and Chimera): `update-initramfs -u -k all`.  A dump
      with no generator load knows gets it only where the source has it
      (`boot.initramfs.update_initramfs`), otherwise the plan has a problem.
+     An older dump whose package list is empty (rpm had failed) gets
+     dracut, with a note, on the systems with rpm whose own tool it is
+     (`RPM_DRACUT`; the user, 2026-12-22), not on PCLinuxOS.
      With RESUME unset or `auto` and a swap device, the resume device a
      restored image's resume hook had picked (its `zz-resume-auto`) goes
      in conf.d while it runs (`UPDATE_INITRAMFS_RESUME`).  With a swap in

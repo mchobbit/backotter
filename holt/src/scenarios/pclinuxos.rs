@@ -968,6 +968,20 @@ fn pclinuxos_root_on_luks_lvm_or_md_is_refused() {
 /// A Fedora 44 install on the same disk: GRUB 2 in /boot/grub2 with shim on
 /// the ESP, dracut's images; the firmware's entry boots FILE.
 fn fedora(file: &str, mok: bool) -> (Value, Built) {
+    let v = run(
+        &fedora_tree(file, mok),
+        true,
+        rpms(&[
+            ("dracut", "108-5.fc44", "x86_64"),
+            ("grub2-efi-x64", "2.12-40.fc44", "x86_64"),
+            ("shim-x64", "16.1-5", "x86_64"),
+        ]),
+    );
+    let b = plan(&v);
+    (v, b)
+}
+
+fn fedora_tree(file: &str, mok: bool) -> Tree {
     let t = Tree::new("scn-fedora-beside-pclinuxos");
     disk(&t, Kind::Uefi);
     efivars(&t, "Fedora", file);
@@ -989,17 +1003,95 @@ fn fedora(file: &str, mok: bool) -> (Value, Built) {
         .dir(&format!("/lib/modules/{k}/kernel"))
         .file("/boot/EFI/EFI/fedora/shimx64.efi", vec![1u8; 300])
         .file("/boot/EFI/EFI/fedora/grubx64.efi", vec![2u8; 400]);
-    let v = run(
-        &t,
-        true,
-        rpms(&[
-            ("dracut", "108-5.fc44", "x86_64"),
-            ("grub2-efi-x64", "2.12-40.fc44", "x86_64"),
-            ("shim-x64", "16.1-5", "x86_64"),
-        ]),
+    t
+}
+
+/// rpm gives no list (audit gap-silent-dump-2): the dump says so and lists
+/// nothing, rather than an empty list; the generator is found by its program,
+/// and the plan is the same.  With no program either, load refuses and names
+/// the cause.
+#[test]
+fn fedora_whose_rpm_gives_no_list() {
+    let file = "\\EFI\\fedora\\shimx64.efi";
+    let (_, listed) = fedora(file, true);
+    let warned = |v: &Value| v.get("warnings").map(Value::compact).unwrap_or_default();
+    let t = fedora_tree(file, true);
+    t.file("/usr/bin/dracut", "#!/usr/bin/bash\n");
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(v.at(&["boot", "packages"]), None);
+    assert_eq!(s(&v, &["boot", "packages_error"]), "`rpm -qa` failed");
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "dracut");
+    let w = warned(&v);
+    assert!(
+        w.contains("`rpm -qa` failed: the package list isn't recorded"),
+        "{w}"
     );
+    assert!(!w.contains("load refuses"), "{w}");
     let b = plan(&v);
-    (v, b)
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(boot_stage(&b), boot_stage(&listed));
+
+    let v = run(&fedora_tree(file, true), true, FakeRunner::default());
+    let w = warned(&v);
+    assert!(w.contains("bko-holt load refuses this dump"), "{w}");
+    let b = plan(&v);
+    assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
+    assert!(
+        b.problems[0].contains("(the dump couldn't read the package list: `rpm -qa` failed)"),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// An older dump's empty list, whose rpm had failed: dracut on Fedora, with a
+/// note and the same boot stage (the user, 2026-12-22); refused as ever on
+/// `PCLinuxOS`, whose own tool is another.
+#[test]
+fn older_dump_with_an_empty_package_list() {
+    let old = |mut v: Value| {
+        let boot = v.at_mut(&["boot"]).unwrap();
+        boot.put("packages", crate::json::Obj::new());
+        boot.at_mut(&["initramfs"])
+            .unwrap()
+            .put("generator", Value::Null);
+        v
+    };
+    let (v, listed) = fedora("\\EFI\\fedora\\shimx64.efi", true);
+    let b = plan(&old(v.clone()));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(boot_stage(&b), boot_stage(&listed));
+    let note = "the backup's package list is empty";
+    assert_eq!(b.notes.iter().filter(|n| n.contains(note)).count(), 1);
+    assert!(!listed.notes.iter().any(|n| n.contains(note)));
+    // A list that has packages, and no generator among them: refused.
+    let mut other = old(v);
+    let list = other.at_mut(&["boot", "packages"]).unwrap();
+    list.put("grub2-efi-x64", "2.12");
+    assert_eq!(plan(&other).problems.len(), 1);
+
+    let (v, _) = pclinuxos_plan(Kind::Uefi);
+    let b = plan(&old(v));
+    assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
+    assert!(
+        b.problems[0].contains("(the dump's package list is empty)"),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// `PCLinuxOS` with no list from rpm: its mkinitrd is known by the script's
+/// text, before dracut, which is there too.
+#[test]
+fn pclinuxos_whose_rpm_gives_no_list() {
+    let (_, listed) = pclinuxos_plan(Kind::Uefi);
+    let t = pclinuxos(Kind::Uefi);
+    t.file("/usr/bin/dracut", "#!/bin/bash\n");
+    let v = run(&t, true, images(FakeRunner::default(), &NASH));
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "mkinitrd-rh");
+    assert_eq!(v.at(&["boot", "packages"]), None);
+    let b = plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(boot_stage(&b), boot_stage(&listed));
 }
 
 /// Fedora stays in the arm `PCLinuxOS` leaves, through shim and not: a

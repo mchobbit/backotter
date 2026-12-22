@@ -370,6 +370,10 @@ hand, then `--only boot`.
   `load` refuses two of them: dump again with `--exclude-disk` naming a
   clone's disk, or give one a new fsid on the source (`btrfstune -u`) and
   dump again.  Clones over LUKS, LVM or md still show as one entry.
+  What a `btrfs` query couldn't read is said in `warnings` and marked:
+  `readonly` null, `compression_unread` true on the subvolume or
+  `top_level`, `default_subvolume` null on a mounted filesystem,
+  `qgroups.error`.  `load` goes on without it and says so in a note.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names.  Each mount has `size_bytes`,
@@ -486,6 +490,9 @@ hand, then `--only boot`.
   spaces, as systemd-boot joins them, and when it has more than one
   `initrd` line `initrds` lists them all in order (`initrd` is the last
   one's, as before, often the initramfs after a microcode image).
+  Where rpm gives no package list there is no `packages`, but
+  `packages_error` (why), and the initramfs generator is found by its own
+  program.
 - `boot.initramfs.encrypt_key`, with mkinitcpio only: the key file its
   `encrypt` hook opens the `cryptdevice=` container with by itself, when
   FILES lists it (/crypto_keyfile.bin, or `cryptkey=rootfs:PATH`'s PATH):

@@ -19,7 +19,7 @@ mod sources;
 mod zfs;
 
 use btrfs::btrfs_json;
-pub(crate) use btrfs::{Record, btrfs_allocation, top_level_json};
+pub(crate) use btrfs::{COMPRESSION_UNREAD, Record, btrfs_allocation, some_of, top_level_json};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
@@ -3363,7 +3363,11 @@ pub fn build_with(
         .or_else(|| sys.read("/etc/mdadm.conf"))
         .map(|t| mounts::parse_mdadm_conf(&t));
 
-    let packages = crate::boot::installed_packages(sys);
+    // Where the list couldn't be read, what stands in for it, and why.
+    let (packages, packages_error) = match crate::boot::installed_packages(sys) {
+        Ok(p) => (p, None),
+        Err(u) => (u.found, Some(u.why)),
+    };
     let partuuid_to_dev = |u: &str| ctx.resolve(sys, &format!("PARTUUID={u}"));
     let efi_boot = crate::efi::boot_json(sys, &partuuid_to_dev);
     let esps = order_esps(mounted_esps(&ctx), &fstab_resolved);
@@ -3403,6 +3407,15 @@ pub fn build_with(
             .as_ref()
             .map_or(&[], |s| s.btrfs_top_levels.as_slice()),
     );
+    if let Some(st) = &steamos {
+        let unread = |fs: &Value| {
+            fs.at(&["top_level", "readonly"]) == Some(&Value::Null)
+                && crate::load::steamos::is_rootfs_of(&st.json, fs)
+        };
+        if btrfs.as_array().into_iter().flatten().any(unread) {
+            sys.warn("SteamOS: whether its rootfs is read-only couldn't be read: bko-holt load refuses this dump; dump again");
+        }
+    }
     // transactional-update (crate::transactional): from fstab's / and the
     // btrfs it's on.
     let transactional = crate::transactional::read(sys, &fstab, &btrfs);
@@ -3509,6 +3522,7 @@ pub fn build_with(
     let boot = crate::boot::boot_json(
         sys,
         &packages,
+        packages_error.as_deref(),
         &esps,
         efi_boot,
         mbr_codes,

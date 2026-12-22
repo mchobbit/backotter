@@ -1414,6 +1414,61 @@ mod tests {
         assert!(three < ro3 && ro3 < default, "{r}");
     }
 
+    /// The dump couldn't read the booted slot's read-only flag nor the
+    /// default subvolume: the slot is read-only, as every one is, and the
+    /// default, in boot.transactional too; the stages are the same, and the
+    /// notes say what was taken.
+    #[test]
+    fn microos_unread_slot_and_default() {
+        let read = microos();
+        let mut v = read.clone();
+        set_at(
+            &mut v,
+            &["storage", "btrfs", "0", "default_subvolume"],
+            Value::Null,
+        );
+        set_at(&mut v, &["boot", "transactional", "default"], Value::Null);
+        let subs = v
+            .at_mut(&["storage", "btrfs", "0", "subvolumes"])
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        let slot = subs
+            .iter_mut()
+            .find(|x| {
+                x.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.ends_with("@/.snapshots/2/snapshot"))
+            })
+            .unwrap();
+        slot.put("readonly", Value::Null);
+        let l = Layout::from_json(v.clone()).unwrap();
+        assert_eq!(
+            l.str_at(&["boot", "transactional", "default", "path"]),
+            Some("@/.snapshots/2/snapshot")
+        );
+        let (a, b) = (
+            plan(&read, &["--repo", "/srv/repo"]),
+            plan(&v, &["--repo", "/srv/repo"]),
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        for st in [
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+            Stage::Boot,
+            Stage::Close,
+        ] {
+            assert_eq!(text(b.stage(st)), text(a.stage(st)), "{st:?}");
+        }
+        for n in [
+            "whether @/.snapshots/2/snapshot was read-only: restored read-only",
+            "its default subvolume: taken is @/.snapshots/2/snapshot",
+        ] {
+            assert!(b.notes.iter().any(|x| x.contains(n)), "{n}: {:?}", b.notes);
+            assert!(!a.notes.iter().any(|x| x.contains(n)), "{n}");
+        }
+    }
+
     /// `LAST_WORKING_SNAPSHOT` names a slot that gets a new ID (1, shared):
     /// the note gives both IDs; one that isn't in the layout is a problem.
     #[test]

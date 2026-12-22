@@ -142,3 +142,216 @@ fn btrfs_top_level_that_cant_fit() {
         "{p:?}"
     );
 }
+
+/// `bios_btrfs` whose fstab names no subvolume for / though @rootfs is
+/// mounted there, as openSUSE has it; quotas on; FEATURE in its superblock;
+/// the runner's answers without those that start with one of FAIL.
+fn failing_tools(feature: &str, fail: &[&str]) -> Value {
+    let t = bios_btrfs();
+    let boot_uuid = "10111213-1415-1617-1819-1a1b1c1d1e1f";
+    let root_uuid = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+    let swap_uuid = "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf";
+    let fs = format!("/sys/fs/btrfs/{root_uuid}");
+    t.file("/etc/fstab", format!("UUID={root_uuid} / btrfs defaults 0 0\nUUID={boot_uuid} /boot ext4 defaults 0 2\nUUID={swap_uuid} none swap sw 0 0\n"))
+        .file(&format!("{fs}/features/{feature}"), "0\n")
+        .dir(&format!("{fs}/qgroups"));
+    let mut r = super::bios_btrfs_runner()
+        .with("btrfs subvolume get-default /", "ID 256 gen 99 top level 5 path @rootfs\n")
+        .with("btrfs qgroup show -p -r -e --raw /", "qgroupid rfer excl max_rfer max_excl parent\n-------- ---- ---- -------- -------- ------\n0/256 16384 16384 1048576 none ---\n");
+    r.answers
+        .retain(|k, _| !fail.iter().any(|f| k.starts_with(f)));
+    run(&t, true, r)
+}
+
+fn first_subvolume(v: &mut Value) -> &mut Value {
+    let fs = v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    let subs = fs[0].get_mut("subvolumes").and_then(Value::as_array_mut);
+    &mut subs.unwrap()[0]
+}
+
+/// Each btrfs query that fails (audit gap-silent-dump-3) leaves a warning and
+/// a mark, not "none"; load goes on, says what it couldn't bring back, and
+/// takes the default subvolume from what was mounted (the user, 2026-12-22).
+#[test]
+fn btrfs_queries_that_fail() {
+    let warnings = |v: &Value| v.get("warnings").map(Value::compact).unwrap_or_default();
+    let unread = |b: &crate::load::commands::Built| -> Vec<String> {
+        b.notes
+            .iter()
+            .filter(|n| n.contains("the dump couldn't read"))
+            .cloned()
+            .collect()
+    };
+    let set_default = |b: &crate::load::commands::Built| {
+        plan_text(b)
+            .lines()
+            .filter(|l| l.starts_with("btrfs subvolume set-default"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let fs = |v: &Value| v.at(&["storage", "btrfs", "0"]).unwrap().clone();
+
+    // All answer: no warning, no mark, no note.
+    let good = failing_tools("default_subvol", &[]);
+    assert_eq!(warnings(&good), "[]");
+    assert!(!good.compact().contains("compression_unread"));
+    let g = btrfs_top_level_plan(&good);
+    assert!(g.problems.is_empty(), "{:?}", g.problems);
+    assert!(unread(&g).is_empty(), "{:?}", unread(&g));
+    assert_eq!(set_default(&g).len(), 1);
+    assert!(plan_text(&g).contains("btrfs qgroup limit 1048576 0/256"));
+
+    // The default subvolume: the one mounted at /, the same plan but a note.
+    let v = failing_tools("default_subvol", &["btrfs subvolume get-default"]);
+    assert_eq!(fs(&v).get("default_subvolume"), Some(&Value::Null));
+    let w = warnings(&v);
+    assert!(
+        w.contains("get-default /` failed: its default subvolume isn't recorded"),
+        "{w}"
+    );
+    let b = btrfs_top_level_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(set_default(&b), set_default(&g));
+    let n = unread(&b);
+    assert!(
+        n.len() == 1 && n[0].contains("taken is @rootfs, which the source had mounted"),
+        "{n:?}"
+    );
+    for st in crate::load::Stage::ALL {
+        let text = |b: &crate::load::commands::Built| -> String {
+            b.stage(st)
+                .iter()
+                .map(crate::load::commands::Cmd::shell)
+                .collect()
+        };
+        assert_eq!(text(&b), text(&g), "{st:?}");
+    }
+    // Not in the dump's list: refused.
+    let mut lost = v.clone();
+    first_subvolume(&mut lost).put("path", "<FS_TREE>/@other");
+    let p = btrfs_top_level_plan(&lost).problems;
+    assert!(
+        p.iter()
+            .any(|p| p.contains("couldn't read its default subvolume, which fstab mounts at /")),
+        "{p:?}"
+    );
+    // Without the feature it is the top level: nothing is assumed.
+    let v = failing_tools("no_holes", &["btrfs subvolume get-default"]);
+    let b = btrfs_top_level_plan(&v);
+    assert!(unread(&b).is_empty(), "{:?}", unread(&b));
+    assert!(set_default(&b).is_empty());
+
+    // Quota groups and limits.
+    let v = failing_tools("default_subvol", &["btrfs qgroup"]);
+    let w = warnings(&v);
+    assert!(
+        w.contains("failed: its quota groups and limits aren't recorded"),
+        "{w}"
+    );
+    let b = btrfs_top_level_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let n = unread(&b);
+    assert!(
+        n.len() == 1 && n[0].contains("quota groups and limits"),
+        "{n:?}"
+    );
+    let text = plan_text(&b);
+    assert!(
+        text.contains("btrfs quota enable") && !text.contains("btrfs qgroup limit"),
+        "{text}"
+    );
+
+    // The read-only flag: from the property when the list fails, unknown
+    // when both do.
+    let v = failing_tools("default_subvol", &["btrfs subvolume list -a -r"]);
+    assert_eq!(
+        fs(&v).at(&["subvolumes", "0", "readonly"]),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(warnings(&v), "[]");
+    let v = failing_tools(
+        "default_subvol",
+        &["btrfs subvolume list -a -r", "btrfs property get"],
+    );
+    assert_eq!(
+        fs(&v).at(&["subvolumes", "0", "readonly"]),
+        Some(&Value::Null)
+    );
+    let w = warnings(&v);
+    assert!(
+        w.contains("whether @rootfs is read-only isn't recorded")
+            && w.contains("the compression property of @rootfs isn't recorded"),
+        "{w}"
+    );
+    let b = btrfs_top_level_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let n = unread(&b);
+    assert!(
+        n.len() == 2
+            && n[0].contains("whether @rootfs was read-only: restored writable")
+            && n[1].contains("the compression property of @rootfs"),
+        "{n:?}"
+    );
+
+    // An older dump said "writable" beside the property that says it isn't.
+    let mut old = good;
+    for (k, x) in [
+        ("readonly", Value::Bool(false)),
+        (
+            "properties",
+            crate::json::parse(r#"{"ro": "true"}"#).unwrap(),
+        ),
+    ] {
+        first_subvolume(&mut old).put(k, x);
+    }
+    assert!(plan_text(&btrfs_top_level_plan(&old)).contains("/@rootfs ro true\n"));
+    // Not where the list answered, which says another is: its word counts.
+    let subs = old
+        .at_mut(&["storage", "btrfs", "0", "subvolumes"])
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    let mut snap = subs[0].clone();
+    snap.put("id", 257u64);
+    snap.put("path", "<FS_TREE>/@rootfs/snap");
+    snap.put("readonly", true);
+    subs.push(snap);
+    let text = plan_text(&btrfs_top_level_plan(&old));
+    assert!(
+        text.contains("/@rootfs/snap ro true\n") && !text.contains("/@rootfs ro true\n"),
+        "{text}"
+    );
+}
+
+/// The top level's own flag and compression, where `property get` fails:
+/// null and marked, a note, and no `ro true`.
+#[test]
+fn btrfs_top_level_property_that_fails() {
+    let (t, mut r) = btrfs_top_level("defaults");
+    r.answers
+        .retain(|k, _| !k.starts_with("btrfs property get"));
+    let v = run(&t, true, r);
+    let top = v
+        .at(&["storage", "btrfs", "0", "top_level"])
+        .unwrap()
+        .clone();
+    assert_eq!(top.get("readonly"), Some(&Value::Null));
+    assert_eq!(top.get("compression_unread"), Some(&Value::Bool(true)));
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(
+        w.contains("whether its top level is read-only isn't recorded"),
+        "{w}"
+    );
+    let b = btrfs_top_level_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("whether the top level was read-only: restored writable")),
+        "{:?}",
+        b.notes
+    );
+    assert!(!plan_text(&b).contains("ro true"));
+}

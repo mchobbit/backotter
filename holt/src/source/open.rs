@@ -597,6 +597,17 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
+            // By multipathd, not a source left open.
+            if let Some(d) = tree.iter().find(|d| d.ty == "mpath") {
+                let map = d.name.strip_prefix("/dev/mapper/").unwrap_or(&d.name);
+                return refuse_dev(
+                    "in_use",
+                    &name,
+                    format!(
+                        "{name} is held by the multipath map {map}, which multipathd made: a disk isn't opened through its map; stop multipathd (systemctl stop multipathd, and multipathd.socket where there is one), remove the map (multipath -f {map}), and try again"
+                    ),
+                );
+            }
             if let Some(d) = tree.iter().find(|d| d.ty != "disk" && d.ty != "part") {
                 return refuse_dev(
                     "in_use",

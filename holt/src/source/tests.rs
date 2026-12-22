@@ -3118,6 +3118,27 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
 }
 
 #[test]
+fn a_disk_multipathd_holds_is_refused_with_its_map() {
+    let map =
+        n("/dev/mapper/mpatha", "mpath", "").kid(n("/dev/mapper/mpatha-part1", "part", "ext4"));
+    let f = Fake::new().exact(
+        &lsblk_key(&[]),
+        Out::text(&tree(&[n("/dev/vdb", "disk", "mpath_member").kid(map)])),
+    );
+    let (c, v) = open(&f, &opts(&["vdb"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "in_use"), "{text}");
+    for w in [
+        "multipath map mpatha",
+        "stop multipathd",
+        "multipath -f mpatha",
+    ] {
+        assert!(text.contains(w), "{w}: {text}");
+    }
+    assert!(!text.contains("source close"), "{text}");
+}
+
+#[test]
 fn a_pv_on_the_roots_disk_isnt_to_be_disconnected() {
     for row in [
         ("vg_systemid", "nas1"),

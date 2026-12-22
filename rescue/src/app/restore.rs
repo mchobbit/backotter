@@ -70,6 +70,7 @@ pub(crate) const B_LEAVE: usize = 70;
 pub(crate) const B_COMMANDS: usize = 71;
 pub(crate) const B_ANYWAY: usize = 72;
 pub(crate) const B_FOLLOW: usize = 73;
+pub(crate) const B_LOOK: usize = 74;
 
 /// The most of the events file read at each look (rescue-tui.md: the
 /// follower reads 4 MiB a tick).
@@ -758,13 +759,14 @@ impl App {
         sys::wipe_file(&events);
         sys::wipe_file(&stderr);
         let how = if dry { How::Child } else { How::Detached };
+        if how == How::Detached {
+            // Its key files and password outlive us, as it does.  Before it
+            // starts: run.json never names the run before it, which ended.
+            self.session.keep = Some(None);
+            self.write_run_json(&events, &stderr, None);
+        }
         match self.sys.start_load(cmd, how, &events, &stderr) {
             Ok(job) => {
-                if job.detached() {
-                    // Its key files and password outlive us, as it does.
-                    self.session.keep = Some(None);
-                    self.write_run_json(&events, &stderr, None);
-                }
                 let run = Run {
                     job,
                     follow: Follow::new(),
@@ -783,6 +785,7 @@ impl App {
                     r.events = Some(events);
                     r.run = Some(run);
                 }
+                self.keep_for_run();
             }
             Err(e) => self.fail_now(s::NOT_STARTED, e),
         }
@@ -810,16 +813,17 @@ impl App {
                 p.text = screen_text(r, &assemble, full, &host, dry);
             }
             let a = {
-                let mut dirs = vec![self.session.dir.clone()];
+                let dirs = self.dirs_to_wipe();
                 let r = self.restore.as_mut()?;
-                dirs.extend(r.attached.clone());
+                // run.json has no pid yet: written once `start` says it.
+                let unnamed = self.session.keep == Some(None);
                 let assemble = &assemble;
                 let host = &host;
                 let mut tick = || {
                     let Some(run) = r.run.as_mut() else { return Tick::Done };
                     run.poll();
                     run.wipe_at_keys_done(&dirs);
-                    if run.finished() {
+                    if run.finished() || (unnamed && run.pid().is_some()) {
                         return Tick::Done;
                     }
                     let ms = run.ms();
@@ -873,13 +877,14 @@ impl App {
     }
 
     /// The session keeps its files while a detached load runs, and
-    /// run.json says its pid once it is known.
+    /// run.json says its pid once it is known (`start`'s, where the system
+    /// didn't say it at the start).
     fn keep_for_run(&mut self) {
         let Some(run) = self.restore.as_ref().and_then(|r| r.run.as_ref()) else { return };
         if !run.job.detached() {
             return;
         }
-        let pid = run.pid();
+        let pid = run.pid().or_else(|| run.job.pid());
         if self.session.keep == Some(None) && pid.is_some() {
             self.session.keep = Some(pid);
             let (e, st) = (run.events.clone(), self.session.path(&format!("stderr-{}", self.restore.as_ref().map_or(0, |r| r.next))));
@@ -904,8 +909,10 @@ impl App {
             .build();
         let tmp = base.join(format!("{RUN_JSON}.{}", std::process::id()));
         sys::wipe_file(&tmp);
-        if write_new(&tmp, doc.compact().as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, base.join(RUN_JSON));
+        if write_new(&tmp, doc.compact().as_bytes()).and_then(|()| std::fs::rename(&tmp, base.join(RUN_JSON))).is_err() {
+            // Not the old one: it names a run that ended, so a later
+            // bko-rescue would wipe this one's files.
+            let _ = std::fs::remove_file(base.join(RUN_JSON));
         }
     }
 
@@ -1059,9 +1066,8 @@ impl App {
     /// look of the progress screen took it), and the session forgets them,
     /// so nothing passes them again (`secrets_wiped`).
     fn keys_wiped_now(&mut self) {
-        let mut dirs = vec![self.session.dir.clone()];
+        let dirs = self.dirs_to_wipe();
         let Some(r) = self.restore.as_mut() else { return };
-        dirs.extend(r.attached.clone());
         let Some(run) = r.run.as_mut() else { return };
         run.wipe_at_keys_done(&dirs);
         if !run.keys_wiped {
@@ -1083,8 +1089,7 @@ impl App {
             let _ = std::fs::remove_file(base.join(RUN_JSON));
         }
         if let Some(d) = self.restore.as_mut().and_then(|r| r.attached.take()) {
-            sys::end_session(&d);
-            let _ = std::fs::remove_file(base.join(RUN_JSON));
+            self.end_earlier(&d);
         }
         let at = self.save_log();
         if let Some(r) = self.restore.as_mut() {
@@ -1812,8 +1817,34 @@ impl App {
 
     // ---- An earlier bko-rescue's restore ----
 
+    /// Whether the bko-rescue that made another session's directory DIR
+    /// (`s-PID-N`) is still there.  Then the files are its own to wipe:
+    /// between two runs of a restore it still needs them.
+    fn maker_there(&self, dir: &Path) -> bool {
+        let pid = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('-').nth(1)).and_then(|p| p.parse::<u32>().ok());
+        pid.is_some_and(|p| p != std::process::id() && self.sys.alive(p))
+    }
+
+    /// Whose secrets go at the running run's `keys_done`: ours, and those
+    /// of an earlier bko-rescue that is gone, when following its run.
+    fn dirs_to_wipe(&self) -> Vec<PathBuf> {
+        let attached = self.restore.as_ref().and_then(|r| r.attached.clone());
+        std::iter::once(self.session.dir.clone()).chain(attached.filter(|d| !self.maker_there(d))).collect()
+    }
+
+    /// The session directory DIR of a run that ended wiped, and run.json
+    /// gone, once its bko-rescue is.
+    fn end_earlier(&self, dir: &Path) {
+        if !self.maker_there(dir) {
+            sys::end_session(dir);
+            let _ = std::fs::remove_file(self.sys.run_base().join(RUN_JSON));
+        }
+    }
+
     /// At start: run.json names a session whose load is still running
-    /// (follow it), or one whose load is gone (its files wiped now).
+    /// (follow it), one whose load is gone (its files wiped now), or one
+    /// whose load may be running: no pid is known and no end came, so
+    /// nothing is wiped and the person is told.
     pub(crate) fn earlier_run(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         let base = self.sys.run_base();
         let b = self.sys.read(&base.join(RUN_JSON), RUN_JSON_MAX)?;
@@ -1834,20 +1865,29 @@ impl App {
         let tail = self.sys.read_tail(&events, EVENTS_PER_TICK).unwrap_or_default();
         let (start_pid, ended) = scan_tail(&tail, tail.len() < EVENTS_PER_TICK);
         let pid = v.as_ref().and_then(|v| v.get_u64("pid")).or(start_pid).and_then(|p| u32::try_from(p).ok());
-        let alive = pid.is_some_and(|p| self.sys.alive(p)) && !ended;
-        if !alive {
-            sys::end_session(&dir);
-            let _ = std::fs::remove_file(base.join(RUN_JSON));
+        if ended || pid.is_some_and(|p| !self.sys.alive(p)) {
+            self.end_earlier(&dir);
             return None;
         }
         let host = v.as_ref().and_then(|v| v.get_str("host")).map_or_else(|| "this machine".to_string(), |h| Clean::line(h, cap::HOSTNAME).as_str().to_string());
-        let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, s::EARLIER_TITLE).first(), Clean::text(&s::earlier(&host, pid.unwrap_or(0)), cap::PROBLEM));
+        let Some(pid) = pid else {
+            // Not by bko-holt's lock: load takes it only once it has read
+            // the layout, so no lock doesn't say that no load runs.
+            let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, s::EARLIER_UNKNOWN_TITLE).first(), Clean::text(&s::earlier_unknown(&host), cap::PROBLEM));
+            m.buttons = vec![Button::other(s::BTN_LOOK_AGAIN, None, B_LOOK), Button::other(s::BTN_GO_ON, None, B_ANYWAY), Button::shell()];
+            return match ui.message(&m) {
+                Answer::Button(B_ANYWAY) => None,
+                Answer::Button(_) | Answer::Ok(()) => Some(Go::Stay),
+                a => Some(Go::of(a)),
+            };
+        };
+        let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, s::EARLIER_TITLE).first(), Clean::text(&s::earlier(&host, pid), cap::PROBLEM));
         m.buttons = vec![Button::other(s::BTN_FOLLOW, None, B_FOLLOW), Button::shell()];
         match ui.message(&m) {
             Answer::Button(B_FOLLOW) | Answer::Ok(()) => {}
             a => return Some(Go::of(a)),
         }
-        let job = match self.sys.attach(&events, &stderr) {
+        let job = match self.sys.attach(pid, &events, &stderr) {
             Ok(j) => j,
             Err(_) => return None,
         };
@@ -2089,6 +2129,9 @@ mod tests {
         }
         fn ended(&mut self, _: Option<u32>) -> Option<Option<i32>> {
             Some(Some(0))
+        }
+        fn pid(&self) -> Option<u32> {
+            None
         }
         fn term(&mut self, _: u32) -> bool {
             false

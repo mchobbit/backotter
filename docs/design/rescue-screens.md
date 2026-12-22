@@ -1804,7 +1804,8 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - `l` shows the log's last 200 lines in a text view; Esc there comes back.
 - `end` with exit 0 goes to Done; `failed`, or `end` with any other exit,
   goes to Failure.  If bko-rescue restarts, it finds load still running
-  and carries on here.
+  and carries on here.  If it can't tell whether load runs, it keeps the
+  restore's files and says so, with Look again, Go on and Shell.
 - A dry run keeps its title ("What restoring lovelace would do"); each
   stage shows `[~]` and "would run N commands" once through.  Since
   holt-json.md's open question 5 (built 2026-12-09) its restore stage's

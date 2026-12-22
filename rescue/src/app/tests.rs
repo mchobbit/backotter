@@ -72,6 +72,16 @@ struct Seen {
     terms: Vec<u32>,
     /// The pid of the load started last, from its events' start.
     load_pid: Option<u64>,
+    /// The system says no pid for a load it starts (systemctl's no answer).
+    no_main_pid: bool,
+    /// A load says nothing (it still reads the layout).
+    silent: bool,
+    /// run.json as the last load was started.
+    run_json: Option<String>,
+    /// The processes that are there.
+    alive: Vec<u32>,
+    /// The events of an earlier bko-rescue's load, once it is followed.
+    follows: Vec<u8>,
     /// bko-holt's lock, when not the load's own (a lock naming another).
     lock: Option<String>,
     /// Paths that are there (the stick's partition).
@@ -200,11 +210,15 @@ struct FakeLoad {
     exit: Option<i32>,
     stderr: Vec<u8>,
     seen: Rc<RefCell<Seen>>,
+    pid: Option<u32>,
     detached: bool,
 }
 
 impl sys::Running for FakeLoad {
     fn read(&mut self, buf: &mut Vec<u8>, _max: usize) -> bool {
+        if self.seen.borrow().silent {
+            return true;
+        }
         for _ in 0..25 {
             match self.lines.pop_front() {
                 Some(l) => {
@@ -218,6 +232,9 @@ impl sys::Running for FakeLoad {
     }
     fn ended(&mut self, _pid: Option<u32>) -> Option<Option<i32>> {
         self.lines.is_empty().then_some(self.exit)
+    }
+    fn pid(&self) -> Option<u32> {
+        self.pid
     }
     fn term(&mut self, pid: u32) -> bool {
         self.seen.borrow_mut().terms.push(pid);
@@ -601,6 +618,7 @@ impl Sys for Fake {
     }
     fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
         self.seen.borrow_mut().started.push((c.line(), c.env.clone(), how));
+        self.seen.borrow_mut().run_json = fs::read_to_string(self.base.join("run.json")).ok();
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
         if let Some(flag) = self.refused_flag(&a) {
             panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
@@ -616,13 +634,15 @@ impl Sys for Fake {
         };
         let pid = lines.front().and_then(|l| crate::json::parse(l).ok()).and_then(|v| v.get_u64("pid"));
         self.seen.borrow_mut().load_pid = pid;
-        Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), detached: how == sys::How::Detached }))
+        let pid = pid.map(|p| p as u32).filter(|_| !self.seen.borrow().no_main_pid);
+        Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), pid, detached: how == sys::How::Detached }))
     }
-    fn attach(&mut self, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
-        Err("the fake attaches to nothing".into())
+    fn attach(&mut self, pid: u32, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
+        let lines = event_lines(&self.seen.borrow().follows);
+        Ok(Box::new(FakeLoad { lines, exit: None, stderr: Vec::new(), seen: self.seen.clone(), pid: Some(pid), detached: true }))
     }
-    fn alive(&self, _pid: u32) -> bool {
-        false
+    fn alive(&self, pid: u32) -> bool {
+        self.seen.borrow().alive.contains(&pid)
     }
     fn proc_start(&self, _pid: u32) -> Option<String> {
         None
@@ -1106,8 +1126,8 @@ fn rustics_failures_each_have_their_help() {
             fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
                 self.0.start_load(c, how, e, s)
             }
-            fn attach(&mut self, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
-                self.0.attach(e, s)
+            fn attach(&mut self, pid: u32, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
+                self.0.attach(pid, e, s)
             }
             fn alive(&self, p: u32) -> bool {
                 self.0.alive(p)
@@ -4042,6 +4062,139 @@ fn a_signal_during_a_detached_restore_keeps_its_files() {
     drop(t.app);
     assert!(dir.join("k0").exists() && dir.join("password").exists(), "the key files outlive bko-rescue, as load does");
     sys::wipe_dir(&dir);
+}
+
+/// run.json's pid.
+fn run_pid(t: &T) -> Option<u64> {
+    let b = fs::read_to_string(t.base.0.join("run.json")).unwrap();
+    crate::json::parse(b.trim()).unwrap().get_u64("pid")
+}
+
+#[test]
+fn a_loads_pid_is_recorded_before_its_events_say_it() {
+    // The progress screen open, no `start` yet: a second bko-rescue finds
+    // the pid already.
+    let mut t = restore_t("app-rec-stop", false);
+    t.seen.borrow_mut().silent = true;
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let pid = t.seen.borrow().load_pid;
+    assert!(pid.is_some() && run_pid(&t) == pid, "{pid:?} {:?}", run_pid(&t));
+    assert_eq!(t.app.session.keep, Some(pid.map(|p| p as u32)));
+    // And before the load was started it named this run, not one before it.
+    let at_start = t.seen.borrow().run_json.clone().unwrap_or_default();
+    assert!(at_start.contains("/events-1") && at_start.contains(r#""pid":null"#), "{at_start}");
+    // The system said none: from `start`, at the look that reads it (the
+    // progress screen, asked to its end, comes back for it).
+    let mut t = restore_t("app-rec-stop", false);
+    t.seen.borrow_mut().no_main_pid = true;
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let pid = t.seen.borrow().load_pid;
+    assert!(pid.is_some() && run_pid(&t) == pid, "{pid:?} {:?}", run_pid(&t));
+}
+
+use super::restore::{B_ANYWAY, B_FOLLOW, B_LOOK};
+
+/// An earlier bko-rescue's session (its pid 990001), its load's EVENTS and
+/// run.json with PID.
+fn earlier_session(t: &T, pid: Option<u32>, events: &[u8]) -> PathBuf {
+    let dir = t.base.0.join("s-990001-0");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    for (n, b) in [("password", "pw"), ("k0", "for md1"), ("layout.json", "{}"), ("stderr-1", "")] {
+        fs::write(dir.join(n), b).unwrap();
+    }
+    fs::write(dir.join("events-1"), events).unwrap();
+    let doc = crate::json::Obj::new()
+        .set("format", "bko-rescue-run")
+        .set("session", dir.display().to_string())
+        .set("events", dir.join("events-1").display().to_string())
+        .set("stderr", dir.join("stderr-1").display().to_string())
+        .set("pid", pid.map(u64::from))
+        .set("host", "lovelace")
+        .build();
+    fs::write(t.base.0.join("run.json"), doc.compact()).unwrap();
+    dir
+}
+
+const STARTED: &[u8] = b"{\"event\":\"start\",\"pid\":990002}\n";
+const ENDED: &[u8] = b"{\"event\":\"start\",\"pid\":990002}\n{\"event\":\"end\",\"exit\":0}\n";
+
+#[test]
+fn an_earlier_load_that_may_run_keeps_its_files() {
+    // Neither run.json nor the events name a pid, and no end came.
+    let mut t = tt("stick-three", "lovelace");
+    let dir = earlier_session(&t, None, b"");
+    let title = "A restore may still be running";
+    let mut ui = Shots::new(script(&[&[P, B(B_LOOK), P, B(B_ANYWAY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [title, title, "Which machine is this?"], "Look again looks again; Go on goes on");
+    let f = ui.flat(title, 0);
+    assert!(f.contains("a restore of lovelace") && f.contains("password and key files are kept"), "{f}");
+    ui.golden(title, 0, "earlier-unknown");
+    for n in ["password", "k0", "layout.json", "events-1"] {
+        assert!(dir.join(n).exists(), "{n}");
+    }
+    assert_eq!(fs::read(dir.join("k0")).unwrap(), b"for md1");
+    assert!(t.base.0.join("run.json").exists(), "the next look finds it too");
+}
+
+#[test]
+fn an_earlier_load_that_ended_has_its_files_wiped() {
+    for (pid, events) in [(Some(990002), &b""[..]), (Some(990002), STARTED), (None, STARTED), (None, ENDED), (Some(990002), ENDED)] {
+        let mut t = tt("stick-three", "lovelace");
+        let dir = earlier_session(&t, pid, events);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        assert_eq!(ui.titles(), ["Which machine is this?"]);
+        assert!(!dir.exists() && !t.base.0.join("run.json").exists(), "{pid:?}");
+        // Its bko-rescue still there (between two stages' runs, or asking
+        // for a passphrase again): it needs them, and wipes them itself.
+        let mut t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = vec![990001];
+        let dir = earlier_session(&t, pid, events);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        assert_eq!(ui.titles(), ["Which machine is this?"]);
+        assert_eq!(fs::read(dir.join("k0")).unwrap(), b"for md1", "{pid:?}");
+        assert!(dir.join("password").exists() && t.base.0.join("run.json").exists(), "{pid:?}");
+    }
+}
+
+#[test]
+fn following_a_restore_wipes_its_files_only_once_its_bko_rescue_is_gone() {
+    for there in [false, true] {
+        let mut t = tt("stick-three", "lovelace");
+        t.seen.borrow_mut().alive = if there { vec![990001, 990002] } else { vec![990002] };
+        let mut events = String::from_utf8(fixture("scenarios/app-rec-restore/20-restore/events")).unwrap();
+        let end = events.rfind(r#"{"event":"end""#).unwrap();
+        events.insert_str(end, "{\"event\":\"keys_done\",\"stage\":\"boot\",\"n\":2}\n");
+        t.seen.borrow_mut().follows = events.into_bytes();
+        let dir = earlier_session(&t, Some(990002), b"");
+        let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles().last().unwrap(), "debian13-stack is restored", "{:?}", ui.titles());
+        for f in [dir.join("layout.json"), dir.join("k0"), t.base.0.join("run.json")] {
+            assert_eq!(f.exists(), there, "{}", f.display());
+        }
+    }
+}
+
+#[test]
+fn a_run_json_that_cant_be_written_leaves_no_older_one() {
+    // The older one names a run that ended: read as this one's, it would
+    // have this one's files wiped.
+    let mut t = restore_t("app-rec-stop", false);
+    t.seen.borrow_mut().alive = vec![990001];
+    earlier_session(&t, Some(990002), ENDED);
+    fs::create_dir(t.base.0.join(format!("run.json.{}", std::process::id()))).unwrap();
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(!t.base.0.join("run.json").exists());
 }
 
 #[test]

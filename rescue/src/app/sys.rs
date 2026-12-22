@@ -127,6 +127,9 @@ pub trait Running {
     /// Whether load has ended: Some(its exit status, when it can be had).
     /// `pid` is load's own, from its `start` event, when one came.
     fn ended(&mut self, pid: Option<u32>) -> Option<Option<i32>>;
+    /// Load's pid where the system says it at the start, before its events
+    /// do: our child's, or its unit's main process.
+    fn pid(&self) -> Option<u32>;
     /// SIGTERM to load's pid, which the caller checked against its lock
     /// (J7): never to a group.  Whether the signal went.
     fn term(&mut self, pid: u32) -> bool;
@@ -144,8 +147,9 @@ pub trait Sys {
     /// Start a load for the Restore, its standard output (the events) to
     /// `events` and its standard error to `stderr`, both new 0600 files.
     fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
-    /// Follow a load an earlier bko-rescue started (its `run.json`).
-    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
+    /// Follow a load an earlier bko-rescue started (its `run.json`), whose
+    /// process is `pid`.
+    fn attach(&mut self, pid: u32, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
     /// Whether a process `pid` is there.
     fn alive(&self, pid: u32) -> bool;
     /// A process's start time as bko-holt's lock records it (Linux:
@@ -579,6 +583,9 @@ impl Running for ChildLoad {
         }
         self.status
     }
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid)
+    }
     fn term(&mut self, pid: u32) -> bool {
         // Only our own child, not yet reaped: its pid can't be another's.
         pid == self.pid && self.child.is_some() && crate::term::ffi::signal_pid(pid, crate::term::ffi::SIGTERM)
@@ -618,9 +625,31 @@ impl Drop for ChildLoad {
 struct OtherLoad {
     ev: Events,
     unit: Option<String>,
+    /// The unit's main process, asked for once it was started; or the one
+    /// the earlier bko-rescue's run.json (or its events) said.
+    pid: Option<u32>,
     status: Option<Option<i32>>,
     /// When systemctl was last asked.
     asked: Option<Instant>,
+}
+
+/// `systemctl show`'s PROPS of UNIT, as it prints them.
+fn unit_show(unit: &str, props: &str) -> Option<String> {
+    let out = Command::new(which("systemctl")?)
+        .args(["show", props, unit])
+        .env_clear()
+        .envs(small_env(&[]))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// The pid in `systemctl show --property=ExecMainPID`'s TEXT (MainPID is 0
+/// once the process ended); none for 0, a unit systemd doesn't know.
+fn main_pid(text: &str) -> Option<u32> {
+    text.trim().strip_prefix("ExecMainPID=")?.parse().ok().filter(|p| *p > 0)
 }
 
 impl OtherLoad {
@@ -632,15 +661,7 @@ impl OtherLoad {
             return None;
         }
         self.asked = Some(Instant::now());
-        let out = Command::new(which("systemctl")?)
-            .args(["show", "--property=ActiveState,ExecMainCode,ExecMainStatus", unit])
-            .env_clear()
-            .envs(small_env(&[]))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let text = unit_show(unit, "--property=ActiveState,ExecMainCode,ExecMainStatus")?;
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(str::trim).map(str::to_string);
         match get("ActiveState").as_deref() {
             Some("inactive" | "failed") => {}
@@ -660,13 +681,16 @@ impl Running for OtherLoad {
         if self.status.is_none() {
             if self.unit.is_some() {
                 self.status = self.unit_ended();
-            } else if let Some(p) = pid {
+            } else if let Some(p) = pid.or(self.pid) {
                 if !crate::term::ffi::exists(p) {
                     self.status = Some(None);
                 }
             }
         }
         self.status
+    }
+    fn pid(&self) -> Option<u32> {
+        self.pid
     }
     fn term(&mut self, pid: u32) -> bool {
         crate::term::ffi::exists(pid) && crate::term::ffi::signal_pid(pid, crate::term::ffi::SIGTERM)
@@ -768,7 +792,8 @@ impl Sys for RealSys {
                 let why = o.not_started.clone().unwrap_or_else(|| o.stderr_text().lines().next().unwrap_or("it failed").to_string());
                 return Err(format!("systemd-run: {why}"));
             }
-            return Ok(Box::new(OtherLoad { ev, unit: Some(unit), status: None, asked: None }));
+            let pid = unit_show(&unit, "--property=ExecMainPID").and_then(|t| main_pid(&t));
+            return Ok(Box::new(OtherLoad { ev, unit: Some(unit), pid, status: None, asked: None }));
         }
         let detached = how == How::Detached;
         let ssh = if detached {
@@ -787,8 +812,8 @@ impl Sys for RealSys {
         Ok(Box::new(ChildLoad { ev, child: Some(child), pid, status: None, detached, ssh }))
     }
 
-    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
-        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit: None, status: None, asked: None }))
+    fn attach(&mut self, pid: u32, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
+        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit: None, pid: Some(pid), status: None, asked: None }))
     }
 
     fn alive(&self, pid: u32) -> bool {
@@ -1328,12 +1353,37 @@ mod tests {
         let line = String::from_utf8_lossy(&buf).to_string();
         let v = crate::json::parse(line.trim()).unwrap();
         assert_eq!(v.get_u64("sid"), v.get_u64("pid"), "{line}");
+        assert_eq!(j.pid().map(u64::from), v.get_u64("pid"), "known from the start, not from its events");
         assert!(!leader || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
         assert_eq!(j.stderr(), b"oops\n");
         assert_eq!(fs::metadata(&ev).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");
         drop(j);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A followed load that was killed before its `start` is seen to have
+    /// ended, by the pid run.json said.
+    #[test]
+    fn a_followed_load_is_known_by_its_recorded_pid() {
+        let base = scratch("attach");
+        let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
+        fs::write(&ev, b"").unwrap();
+        let mut c = Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let mut j = RealSys::new(base.clone(), base.clone()).attach(c.id(), &ev, &er).unwrap();
+        assert_eq!((j.pid(), j.ended(None)), (Some(c.id()), None));
+        let _ = c.kill();
+        let _ = c.wait();
+        assert_eq!(j.ended(None), Some(None));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_units_main_pid() {
+        assert_eq!(main_pid("ExecMainPID=4711\n"), Some(4711));
+        for x in ["ExecMainPID=0\n", "ExecMainPID=\n", "", "Failed to connect to bus\n"] {
+            assert_eq!(main_pid(x), None, "{x:?}");
+        }
     }
 
     /// A child that doesn't end (as one in uninterruptible sleep, which

@@ -17,7 +17,7 @@ use super::wire::{FdWire, Wire};
 use super::{End, Hello, Pipe};
 
 /// The signals the session catches, as `app::run`'s.
-const SIGS: &[i32] = &[ffi::SIGINT, ffi::SIGHUP, ffi::SIGTERM];
+const SIGS: &[i32] = &[ffi::SIGINT, ffi::SIGQUIT, ffi::SIGHUP, ffi::SIGTERM];
 
 /// The exit status when the handshake failed, or FAULTS_MAX faults came
 /// in a row.

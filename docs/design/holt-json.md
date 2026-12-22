@@ -2484,9 +2484,10 @@ over there when it names the run's own pid (Haiku's team ids repeat from
 boot to boot) or is older than the boot by the clock (the older bko-holt's
 own test).  A second writing run
 writes `start`, `failed` with `lock_held` and the holder's pid, and `end`.
-A restarted bko-rescue reads the lock to know a load is still running and
-which events file to follow (it keeps that path in its own
-`/run/bko-rescue/run.json`).  Plan and status don't take it.  A text-mode
+A restarted bko-rescue knows a load is still running, and which events file
+to follow, from its own `/run/bko-rescue/run.json` (load's pid and that
+path), not from the lock: load takes the lock only once it has read the
+layout.  Plan and status don't take it.  A text-mode
 `--commit` run doesn't take it either, but refuses while a live lock is
 held (exit 1, "another bko-holt load is running: pid N"), since the Shell
 is one key away from a detached JSON load; no test rig makes a lock, so

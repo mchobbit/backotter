@@ -2864,29 +2864,41 @@ fn a_volume_group_with_the_installed_systems_own_id_isnt_spared() {
     let local = |id: &str| format!("local {{\n system_id = \"{id}\"\n}}\n");
     let source = |s: &str| format!("global {{\n system_id_source = \"{s}\"\n}}\n");
     let conf = ("etc/lvm/lvm.conf", &*source("lvmlocal"));
-    for o in ["nofail", "noauto"] {
-        let text = uncovered(
-            &fake(o, &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))]),
-            &[
-                "the installed system's own system ID (\"thisbox\")",
-                "the stick can't open",
-                "back up from the running installed system",
-            ],
-        );
-        assert!(!text.contains("another host") && !text.contains("disconnect"));
-        // Another host's.
-        listed(
-            &fake(o, &[conf, ("etc/lvm/lvmlocal.conf", &local("box2"))]),
-            false,
-            "another host",
-        );
-    }
+    let text = uncovered(
+        &fake(
+            "nofail",
+            &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))],
+        ),
+        &[
+            "the installed system's own system ID (\"thisbox\")",
+            "the stick can't open",
+            "back up from the running installed system",
+        ],
+    );
+    assert!(!text.contains("another host") && !text.contains("disconnect"));
+    // Another host's.
+    listed(
+        &fake("nofail", &[conf, ("etc/lvm/lvmlocal.conf", &local("box2"))]),
+        false,
+        "another host",
+    );
+    // Nor does the installed system mount these by itself.
+    listed(
+        &fake(
+            "noauto",
+            &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))],
+        ),
+        false,
+        "own system ID",
+    );
     // The hostname isn't known: it may be the installed system's.
     let conf = ("etc/lvm/lvm.conf", &*source("uname"));
     uncovered(&fake("nofail", &[conf]), &["`lvm systemid`"]);
     listed(&fake("noauto", &[conf]), false, "another host");
     let host = ("etc/hostname", "thisbox\n");
-    uncovered(&fake("noauto", &[conf, host]), &["own system ID"]);
+    uncovered(&fake("nofail", &[conf, host]), &["own system ID"]);
+    let full = ("etc/hostname", "thisbox.example.org\n");
+    uncovered(&fake("nofail", &[conf, full]), &["own system ID"]);
     // Swap has no files to miss.
     let sw = "/dev/data/a none swap sw 0 0\n/dev/data/b none swap nofail 0 0\n";
     listed(
@@ -2913,6 +2925,11 @@ fn a_missing_device_is_laid_to_a_passed_over_volume_group_only_where_it_may_be_i
         "/dev/data2/a /srv/m ext4 defaults 0 2\n",
         "/dev/mapper/data--2-a /srv/m ext4 defaults 0 2\n",
         "/dev/vdz1 /srv/m ext4 defaults 0 2\n",
+        "PARTUUID=1111-2222 /srv/m ext4 defaults 0 2\n",
+        "PARTLABEL=data /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-partuuid/1111-2222 /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/ata-DISK_S1-part1 /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/dm-name-data2-a /srv/m ext4 defaults 0 2\n",
     ] {
         let (code, text) = of(fstab);
         assert_eq!(code, "fstab_device_missing", "{fstab}: {text}");
@@ -2920,6 +2937,8 @@ fn a_missing_device_is_laid_to_a_passed_over_volume_group_only_where_it_may_be_i
     for fstab in [
         "UUID=1111-2222 /srv/m ext4 defaults 0 2\n",
         "/dev/mapper/data-a /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/dm-name-data-a /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-label/x /srv/m ext4 defaults 0 2\n",
         "/dev/data/a /srv/m ext4 defaults 0 2\n",
     ] {
         let (code, text) = of(fstab);
@@ -2998,31 +3017,180 @@ fn a_disk_seen_by_two_paths_is_used_by_one() {
         ok_or_show(c, &v, f);
         let ran = vgchanges(f);
         assert_eq!(ran.len(), 1, "{ran:?}");
-        assert!(ran[0].contains("^/dev/vdb$"));
-        !ran[0].contains("vdc")
+        assert!(ran[0].contains("^/dev/vdb$") && !ran[0].contains("vdc"));
     };
     let wwid = |f: Fake, b: &str, c: &str| {
         f.file("/sys/block/vdb/device/wwid", b)
             .file("/sys/block/vdc/device/wwid", c)
     };
-    assert!(one(&fake(["S1", "S1"], true)));
-    assert!(one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.5\n")));
-    assert!(one(&wwid(fake(["", ""], true), "naa.5\n", "naa.5\n")));
-    // A copy, two LUNs of one array, and nothing to tell by.
-    assert!(!one(&fake(["S1", "S2"], true)));
-    assert!(!one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.6\n")));
-    assert!(!one(&fake(["", ""], true)));
-    assert!(!one(&wwid(
+    one(&wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.5\n"));
+    one(&wwid(fake(["", ""], true), "naa.5\n", "naa.5\n"));
+    // A copy (behind a dock that gives each disk its own serial number,
+    // too), two LUNs of one array, and nothing to tell by.
+    for f in [
+        fake(["S1", "S2"], true),
+        fake(["S1", "S1"], true),
+        wwid(fake(["S1", "S1"], true), "naa.5\n", "naa.6\n"),
+        wwid(fake(["S1", "S2"], true), "naa.5\n", "naa.5\n"),
         fake(["", ""], true),
-        "t10.ATA x\n",
-        "t10.ATA x\n"
-    )));
+        wwid(fake(["S1", "S1"], true), "t10.ATA x\n", "t10.ATA x\n"),
+    ] {
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "lvm_failed"), "{text}");
+        for w in [
+            "/dev/vdb and /dev/vdc hold the same PV of volume group vg0",
+            "disconnect the copy",
+            "one disk by two paths, which the stick can't tell",
+        ] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert_eq!(vgchanges(&f).len(), 0);
+        all_closed(&f, &paths);
+    }
     // Both are named where neither is opened.
-    for s in ["S1", "S2"] {
-        let (c, v) = open(&fake(["S1", s], false), &o);
+    for (c, how) in [
+        ("naa.5\n", "the same disk by"),
+        ("naa.6\n", "a copy of it, or the same disk by"),
+    ] {
+        let f = wwid(fake(["S1", "S1"], false), "naa.5\n", c);
+        let (c, v) = open(&f, &o);
         let (code, text) = refusal(&v);
         assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
-        assert!(text.contains("/dev/vdb, /dev/vdc is a PV of"), "{text}");
+        let says = format!("/dev/vdb (and /dev/vdc, {how} another path) is a PV of");
+        assert!(text.starts_with(&says), "{text}");
+    }
+}
+
+#[test]
+fn a_filesystem_or_luks_volume_by_two_paths_is_one() {
+    let paths = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
+    let o = opts(&["vda", "vdb", "vdc"], &[]);
+    let fake = |fstype: &str, c: &str| {
+        let t = tree(&[
+            n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+            n("/dev/vdb", "disk", fstype)
+                .uuid("D1")
+                .set("serial", "S1")
+                .set("fsver", "2"),
+            n("/dev/vdc", "disk", fstype)
+                .uuid("D1")
+                .set("serial", "S1")
+                .set("fsver", "2"),
+        ]);
+        let f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&paths), Out::text(&t))
+            .words(
+                &["luksDump", "--dump-json-metadata"],
+                Out::text(luks_json()),
+            )
+            .content(
+                "/dev/vda1",
+                &[
+                    (
+                        "etc/fstab",
+                        "UUID=R1 / ext4 defaults 0 1\nUUID=D1 /srv ext4 defaults 0 2\n",
+                    ),
+                    ("etc/os-release", "ID=debian\n"),
+                    ("srv/.keep", ""),
+                ],
+            )
+            .content("/dev/vdb", &[("x", "")])
+            .file("/sys/block/vdb/device/wwid", "naa.5\n")
+            .file("/sys/block/vdc/device/wwid", c);
+        let f = on_disk(f, "/dev/vdb", "/dev/vdb");
+        clean_ext(f, &["/dev/vda1", "/dev/vdb", "/dev/vdc"])
+    };
+    // lsblk -s of a whole disk is the disk alone.
+    let whole = |f: Fake| {
+        let mut k: Vec<&str> = "lsblk -J -s -p -o NAME,KNAME,TYPE".split(' ').collect();
+        k.push("/dev/vdb");
+        f.text(&k, &tree(&[n("/dev/vdb", "disk", "")]))
+    };
+    let f = whole(fake("ext4", "naa.5\n"));
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    let f = whole(fake("ext4", "naa.6\n"));
+    let (c, v) = open(&f, &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
+    assert!(
+        text.contains("/dev/vdc (ext4, with /dev/vdb's UUID: a copy"),
+        "{text}"
+    );
+    // LUKS: one of the paths wants the key, or neither does.
+    let f = fake("crypto_LUKS", "naa.5\n");
+    let (c, v) = open(&f, &o);
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "no_key"));
+    assert!(!f.called("luksDump --dump-json-metadata /dev/vdc"));
+    let f = fake("crypto_LUKS", "naa.6\n");
+    let (c, v) = open(&f, &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+    assert!(
+        text.contains("/dev/vdb and /dev/vdc hold the same LUKS volume (D1)"),
+        "{text}"
+    );
+    all_closed(&f, &paths);
+}
+
+#[test]
+fn a_disk_multipathd_holds_is_refused_with_its_map() {
+    let map =
+        n("/dev/mapper/mpatha", "mpath", "").kid(n("/dev/mapper/mpatha-part1", "part", "ext4"));
+    let f = Fake::new().exact(
+        &lsblk_key(&[]),
+        Out::text(&tree(&[n("/dev/vdb", "disk", "mpath_member").kid(map)])),
+    );
+    let (c, v) = open(&f, &opts(&["vdb"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "in_use"), "{text}");
+    for w in [
+        "multipath map mpatha",
+        "stop multipathd",
+        "multipath -f mpatha",
+    ] {
+        assert!(text.contains(w), "{w}: {text}");
+    }
+    assert!(!text.contains("source close"), "{text}");
+}
+
+#[test]
+fn a_pv_without_metadata_in_no_volume_group_isnt_passed_over_silently() {
+    // `pvcreate --metadatacopies 0`, its VG's other PV away, and an lvm2
+    // that didn't mark it as used: like a PV in no VG, but for its count.
+    let fake = |mdas: &str, data: [u8; 2]| {
+        let mut f = pv_beside_root(&no_rows("vg"), &no_rows("lv")).words(
+            &["pvs", "--foreign", "--shared"],
+            Out::text(&format!(
+                r#"{{"report":[{{"pv":[{{"pv_name":"/dev/vda2","pv_uuid":"PV2","vg_name":"","vg_uuid":"","vg_attr":"r-----","vg_systemid":"","vg_lock_type":"","lv_count":"0","pv_mda_used_count":"{mdas}","pe_start":"1048576"}}]}}]}}"#
+            )),
+        );
+        let mut b = vec![0; 3 << 20];
+        b[600] = 1;
+        // Left from before, and ext's magic number.
+        b[(1 << 20) + 5000] = 1;
+        b[(1 << 20) + 1080..][..2].copy_from_slice(&data);
+        f.dev_bytes.insert("/dev/vda2".into(), b);
+        f
+    };
+    let what = "/dev/vda2 is a PV without metadata";
+    let ext = [0x53, 0xef];
+    uncovered(&fake("0", ext), &[what]);
+    listed(&fake("0", ext), true, "without metadata");
+    for (mdas, data, noted) in [("0", [0, 0], true), ("1", ext, false)] {
+        let f = fake(mdas, data);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        let notes = v.get_arr("notes").unwrap();
+        let said = notes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.starts_with(what));
+        assert_eq!(said, noted, "{notes:?}");
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
     }
 }
 
@@ -3041,6 +3209,12 @@ fn a_pv_on_the_roots_disk_isnt_to_be_disconnected() {
         uncovered(&f("/dev/vdb"), &["disconnect that disk"]);
         let near = uncovered(&f("/dev/vda"), &["installed system"]);
         assert!(!near.contains("disconnect"), "{near}");
+        // The running system can't open another host's either.
+        assert_eq!(
+            near.contains("noauto line"),
+            row.0 == "vg_systemid",
+            "{near}"
+        );
     }
 }
 

@@ -200,14 +200,23 @@ pub(super) fn btrfs_json(
                     })
                     .collect();
                 subvols = Value::Arr(list);
-            } else {
-                // Without its list, load can't make its subvolumes: say so
-                // (NixOS's btrfs is in /run/current-system/sw/bin, Guix's in
-                // /run/current-system/profile/sbin).
-                sys.warn(format!("btrfs {uuid}: `btrfs subvolume list {}` failed or btrfs isn't installed: its subvolumes aren't listed", m.target));
             }
             if let Some(out) = sys.run("btrfs", &["subvolume", "get-default", &m.target]) {
                 default = parse_btrfs_subvol_line(out.trim()).unwrap_or(Value::from(out.trim()));
+            }
+            if subvols.is_null() {
+                // Without its list, load can't make its subvolumes: say so
+                // (NixOS's btrfs is in /run/current-system/sw/bin, Guix's in
+                // /run/current-system/profile/sbin).  It makes those the
+                // mounts name, but refuses a default that isn't in the list.
+                let text = format!(
+                    "btrfs {uuid}: `btrfs subvolume list {}` failed or btrfs isn't installed: its subvolumes aren't listed",
+                    m.target
+                );
+                match default.get("id").and_then(Value::as_u64) {
+                    Some(id) if id != 5 => sys.warn_refused(format!("{text}, its default (ID {id}) among them: bko-holt load refuses this layout; dump and back up again once that command works"), None),
+                    _ => sys.warn(text),
+                }
             }
             // Quotas: sysfs has a qgroups directory while they're enabled.
             if ours && sys.is_dir(&format!("{sysfs}/qgroups")) {

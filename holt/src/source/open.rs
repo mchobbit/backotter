@@ -165,6 +165,8 @@ type Row = BTreeMap<String, String>;
 #[derive(Debug, Clone, Default)]
 struct Passed {
     pvs: Vec<String>,
+    /// Other devices holding one of `pvs` too.
+    twins: Vec<Twin>,
     vg: String,
     id: String,
     /// What its PVs are, for people.
@@ -176,6 +178,47 @@ struct Passed {
     count: Option<usize>,
     /// Those the installed system may mount, when all of them are known.
     lvs: Option<Vec<String>>,
+}
+
+/// A device that holds the PV of another: the same disk by another path, or
+/// (SAME false: not shown to be) maybe a copy.
+#[derive(Debug, Clone)]
+struct Twin {
+    of: String,
+    dev: String,
+    same: bool,
+}
+
+impl Passed {
+    /// Every device of it.
+    fn devs(&self) -> impl Iterator<Item = &String> {
+        self.pvs.iter().chain(self.twins.iter().map(|t| &t.dev))
+    }
+
+    /// "DEV is a PV of ...", for people.
+    fn says(&self) -> String {
+        let each: Vec<String> = self
+            .pvs
+            .iter()
+            .map(|p| {
+                self.twins
+                    .iter()
+                    .filter(|t| t.of == *p)
+                    .fold(p.clone(), |s, t| {
+                        let how = if t.same {
+                            "the same disk by another path"
+                        } else {
+                            "a copy of it, or the same disk by another path"
+                        };
+                        format!("{s} (and {}, {how})", t.dev)
+                    })
+            })
+            .collect();
+        match self.what.strip_prefix("a PV") {
+            Some(rest) if each.len() > 1 => format!("{} are PVs{rest}", each.join(", ")),
+            _ => format!("{} is {}", each.join(", "), self.what),
+        }
+    }
 }
 
 /// What to do about a VG LVM passes over.
@@ -551,6 +594,17 @@ impl<'a> Opener<'a> {
                         "{} is in use here ({}): {name} isn't an internal disk of an offline machine (the stick's own?)",
                         d.name,
                         d.mountpoints.join(", ")
+                    ),
+                );
+            }
+            // By multipathd, not a source left open.
+            if let Some(d) = tree.iter().find(|d| d.ty == "mpath") {
+                let map = d.name.strip_prefix("/dev/mapper/").unwrap_or(&d.name);
+                return refuse_dev(
+                    "in_use",
+                    &name,
+                    format!(
+                        "{name} is held by the multipath map {map}, which multipathd made: a disk isn't opened through its map; stop multipathd (systemctl stop multipathd, and multipathd.socket where there is one), remove the map (multipath -f {map}), and try again"
                     ),
                 );
             }
@@ -1118,10 +1172,14 @@ impl<'a> Opener<'a> {
             .filter(|d| !self.done.contains(&d.name))
             .cloned()
             .collect();
+        let all: Vec<String> = cands.iter().map(|d| d.name.clone()).collect();
+        let used = self.one_path(&all);
+        self.done
+            .extend(all.into_iter().filter(|n| !used.contains(n)));
         // All of them looked at before a key is asked for: what no key
         // helps with is said first.
-        let mut found = Vec::new();
-        for d in cands {
+        let mut found: Vec<(Dev, String)> = Vec::new();
+        for d in cands.into_iter().filter(|d| used.contains(&d.name)) {
             let uuid = if d.uuid.is_empty() {
                 self.must("luks_unreadable", &["cryptsetup", "luksUUID", &d.name])?
                     .trim()
@@ -1130,6 +1188,10 @@ impl<'a> Opener<'a> {
                 d.uuid.clone()
             };
             self.d5(&d.name, &d.fsver, &format!("/dev/disk/by-uuid/{uuid}"))?;
+            if let Some((a, _)) = found.iter().find(|(_, u)| *u == uuid) {
+                let what = format!("LUKS volume ({uuid})");
+                return Err(Self::twice("luks_unhandled", &a.name, &d.name, &what));
+            }
             found.push((d, uuid));
         }
         for (d, uuid) in found {
@@ -1262,7 +1324,10 @@ impl<'a> Opener<'a> {
             "--reportformat",
             "json",
             "-o",
-            "pv_name,pv_uuid,vg_name,vg_uuid,vg_attr,vg_systemid,vg_lock_type,lv_count",
+            "pv_name,pv_uuid,vg_name,vg_uuid,vg_attr,vg_systemid,vg_lock_type,lv_count,pv_mda_used_count,pe_start",
+            "--units",
+            "b",
+            "--nosuffix",
         ];
         let o = self.lvm(cfg, &args);
         if !o.ok() {
@@ -1284,6 +1349,18 @@ impl<'a> Opener<'a> {
             let exported = parse::vg_exported(r);
             // `[unknown]`: a PV that isn't here.
             let pv = field(r, "pv_name");
+            // In no VG that LVM knows of, and with no metadata area in use to
+            // say so itself: its VG's metadata may be on a disk that isn't
+            // here (an lvm2 before 2.02.146 didn't mark such a PV as used).
+            if vg.is_empty() && field(r, "pv_mda_used_count") == "0" && !pv.starts_with('[') {
+                found.push(Passed {
+                    count: (!self.holds_data(&pv, &field(r, "pe_start"))).then_some(0),
+                    pvs: vec![pv],
+                    what: "a PV without metadata, maybe of a volume group whose metadata is on a disk that isn't here".into(),
+                    ..Passed::default()
+                });
+                continue;
+            }
             if vg.is_empty() || (listed && !exported) || pv.starts_with('[') {
                 continue;
             }
@@ -1313,6 +1390,7 @@ impl<'a> Opener<'a> {
             };
             found.push(Passed {
                 pvs: vec![pv],
+                twins: Vec::new(),
                 what: if unknown {
                     "a PV of a volume group whose metadata isn't found (on a disk that isn't here?)"
                         .into()
@@ -1346,7 +1424,11 @@ impl<'a> Opener<'a> {
             {
                 let pv = field(r, "pv_name");
                 if let Some(f) = found.iter_mut().find(|f| f.pvs.contains(&pv)) {
-                    f.pvs.push(p.clone());
+                    f.twins.push(Twin {
+                        same: self.same_named(&pv, p),
+                        of: pv,
+                        dev: p.clone(),
+                    });
                 }
                 continue;
             }
@@ -1358,11 +1440,12 @@ impl<'a> Opener<'a> {
         }
         found.retain(|p| {
             if p.count == Some(0) {
-                self.notes.push(format!(
-                    "{} is {}: not opened; it has no visible LVs",
-                    p.pvs.join(", "),
-                    p.what
-                ));
+                let none = if p.vg.is_empty() {
+                    "no filesystem is found at its start"
+                } else {
+                    "it has no visible LVs"
+                };
+                self.notes.push(format!("{}: not opened; {none}", p.says()));
             }
             p.count != Some(0)
         });
@@ -1404,26 +1487,38 @@ impl<'a> Opener<'a> {
             }
         }
         for p in &found {
-            self.note(format!("{} is {}: not opened", p.pvs.join(", "), p.what));
+            self.note(format!("{}: not opened", p.says()));
         }
         self.passed.extend(found);
         Ok(rows)
     }
 
-    /// PVS with one path to each disk: LVM activates nothing on a PV it
-    /// sees twice.  A PV's other paths go only where they are shown to be
-    /// the same disk, not a copy (`same_disk`).
-    fn one_path(&mut self, pvs: &[String]) -> Vec<String> {
-        let dev = |n: &String| self.devs.iter().find(|d| d.name == *n);
+    /// Whether PV's extents, which begin at START (bytes), begin with
+    /// something known, swap aside: a filesystem in an LV.  Other bytes may be left from
+    /// before it was a PV.
+    fn holds_data(&self, pv: &str, start: &str) -> bool {
+        const LOOK: usize = 1 << 20;
+        let Some(start) = start.parse().ok().filter(|s| *s <= 64 * LOOK) else {
+            return false;
+        };
+        self.h
+            .read_dev(pv, start + LOOK)
+            .and_then(|b| b.get(start..).map(<[u8]>::to_vec))
+            .is_some_and(|b| {
+                let found = crate::probe::probe_all(&crate::bytes::MemSource(b));
+                found.iter().any(|c| c.kind != "swap")
+            })
+    }
+
+    /// DEVS (PVs, or LUKS volumes) with one path to each disk: LVM activates
+    /// nothing on a PV it sees twice, and a LUKS volume has one mapping.
+    /// Other paths go only where they are shown to be the same disk, not a
+    /// copy (`same_disk`).
+    fn one_path(&mut self, devs: &[String]) -> Vec<String> {
         let mut kept: Vec<String> = Vec::new();
         let mut notes = Vec::new();
-        for p in pvs {
-            let first = kept.iter().find(|k| match (dev(k), dev(p)) {
-                (Some(a), Some(b)) => {
-                    !a.uuid.is_empty() && a.uuid == b.uuid && self.same_disk(a, b)
-                }
-                _ => false,
-            });
+        for p in devs {
+            let first = kept.iter().find(|k| self.same_named(k, p));
             if let Some(k) = first {
                 notes.push(format!(
                     "{p} is {k} by another path (the same disk): only {k} is used"
@@ -1438,9 +1533,34 @@ impl<'a> Opener<'a> {
         kept
     }
 
+    /// `same_disk` of the devices named A and B, which hold the same thing.
+    fn same_named(&self, a: &str, b: &str) -> bool {
+        match (self.dev(a), self.dev(b)) {
+            (Some(a), Some(b)) => {
+                !a.uuid.is_empty()
+                    && a.uuid == b.uuid
+                    && a.fstype == b.fstype
+                    && self.same_disk(a, b)
+            }
+            _ => false,
+        }
+    }
+
+    /// The refusal of A and B, which both hold WHAT, not shown to be one
+    /// disk: which of two copies to back up isn't for the stick to say.
+    fn twice(code: &'static str, a: &str, b: &str, what: &str) -> Refusal {
+        Refusal {
+            code,
+            text: format!(
+                "{a} and {b} hold the same {what}, and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again"
+            ),
+            dev: None,
+        }
+    }
+
     /// Whether A and B (whole disks, or the same partition of them) are one
-    /// disk by two paths: by its serial number, and its WWN where it has one
-    /// (each LUN of an array has its own), or by a WWN alone.
+    /// disk by two paths: by its WWN.  A serial number isn't enough: a dock
+    /// may give each disk in it, a copy too, its own.
     fn same_disk(&self, a: &Dev, b: &Dev) -> bool {
         let disk = |d: &Dev| match d.ty.as_str() {
             "disk" => Some(d.clone()),
@@ -1464,15 +1584,13 @@ impl<'a> Opener<'a> {
                 .map(|t| t.trim().to_string())
                 .find(|t| !t.is_empty())
         };
-        let wwn = sys(&a, &["wwid", "device/wwid"]);
-        if wwn != sys(&b, &["wwid", "device/wwid"]) || sys(&a, &["size"]) != sys(&b, &["size"]) {
-            return false;
-        }
+        let wwn = sys(&a, &["wwid", "device/wwid"])
+            .filter(|w| ["naa.", "eui.", "uuid."].iter().any(|p| w.starts_with(p)));
         let (sa, sb) = (self.serials(&a), self.serials(&b));
-        if sa.is_empty() && sb.is_empty() {
-            return wwn.is_some_and(|w| ["naa.", "eui.", "uuid."].iter().any(|p| w.starts_with(p)));
-        }
-        sa.iter().any(|s| sb.contains(s))
+        wwn.is_some()
+            && wwn == sys(&b, &["wwid", "device/wwid"])
+            && sys(&a, &["size"]) == sys(&b, &["size"])
+            && (sa.is_empty() || sb.is_empty() || sa.iter().any(|s| sb.contains(s)))
     }
 
     /// The VGs opened.
@@ -1487,16 +1605,16 @@ impl<'a> Opener<'a> {
     /// The VGs LVM passed over, the installed system's fstab being TEXT:
     /// those it starts without (each LV has noauto, nofail or swap lines
     /// only, or is one LVM skips), and the others.  A VG with the installed
-    /// system's own system ID is opened there, so only swap is left out;
-    /// where its ID can't be told, an LV with a nofail line may be one it
-    /// mounts.  A name an opened VG has is that VG's in fstab.
+    /// system's own system ID is opened there, so an LV with a nofail line is
+    /// mounted; where its ID can't be told, it may be.  A name an opened VG
+    /// has is that VG's in fstab.
     fn sort_passed(&self, text: &str) -> (Vec<Passed>, Vec<Passed>) {
         let lines = crate::mounts::parse_fstab(text);
         let opened = self.opened_vgs();
         let own = if self.passed.iter().any(|p| p.next == Next::Foreign) {
             self.own_system_ids()
         } else {
-            Some(Vec::new())
+            Some(super::systemid::Own::default())
         };
         let spared = |p: &Passed, lv: &String| {
             let names = [
@@ -1504,8 +1622,7 @@ impl<'a> Opener<'a> {
                 format!("/dev/mapper/{}", parse::dm_name(&p.vg, lv)),
             ];
             let away: &[&str] = match (p.next, &own) {
-                (Next::Own, _) => &[],
-                (Next::Foreign, None) => &["noauto"],
+                (Next::Own, _) | (Next::Foreign, None) => &["noauto"],
                 _ => &["noauto", "nofail"],
             };
             let mut its = lines.iter().filter(|e| names.contains(&e.spec)).peekable();
@@ -1518,7 +1635,7 @@ impl<'a> Opener<'a> {
             .cloned()
             .map(|mut p| {
                 if p.next == Next::Foreign
-                    && own.as_ref().is_some_and(|o| o.contains(&p.sysid))
+                    && own.as_ref().is_some_and(|o| o.has(&p.sysid))
                 {
                     p.next = Next::Own;
                     p.what = format!(
@@ -1537,7 +1654,7 @@ impl<'a> Opener<'a> {
     }
 
     /// The system IDs whose VGs the installed system opens (`systemid`).
-    fn own_system_ids(&self) -> Option<Vec<String>> {
+    fn own_system_ids(&self) -> Option<super::systemid::Own> {
         let alt = &self.o.altroot;
         super::systemid::own_ids(&|rel| {
             let text = self.read_in(alt, rel);
@@ -1567,7 +1684,7 @@ impl<'a> Opener<'a> {
             .map(|p| (p, why))
             .chain(others.iter().map(|p| (p, "")))
         {
-            for pv in &p.pvs {
+            for pv in p.devs() {
                 self.unmounted.push(
                     Obj::new()
                         .set("kind", "filesystem")
@@ -1609,12 +1726,31 @@ impl<'a> Opener<'a> {
     /// Whether the missing device SPEC, of an fstab line, may be an LV of P:
     /// by its VG's name where it gives one.
     fn may_hold(&self, p: &Passed, spec: &str) -> bool {
-        let Some(name) = spec
-            .strip_prefix("/dev/")
-            .filter(|n| !n.starts_with("disk/"))
-        else {
-            // A UUID or a label.
-            return true;
+        // A partition, by its own name or by its place.
+        if ["PARTUUID=", "PARTLABEL="]
+            .iter()
+            .any(|k| spec.starts_with(k))
+        {
+            return false;
+        }
+        let name = match spec.strip_prefix("/dev/") {
+            // Device-mapper's are the only links by-id has to an LV.
+            Some(n) => match n.strip_prefix("disk/by-id/") {
+                Some(id) => match id.strip_prefix("dm-name-") {
+                    Some(dm) => format!("mapper/{dm}"),
+                    None => return id.starts_with("dm-uuid-LVM-"),
+                },
+                None if ["by-partuuid/", "by-partlabel/", "by-path/"]
+                    .iter()
+                    .any(|d| n.strip_prefix("disk/").is_some_and(|n| n.starts_with(d))) =>
+                {
+                    return false;
+                }
+                None if n.starts_with("disk/") => return true,
+                None => n.to_string(),
+            },
+            // A filesystem's UUID or label.
+            None => return true,
         };
         let of = |vg: &str| {
             let dm = format!("mapper/{}", parse::dm_name(vg, ""));
@@ -1627,17 +1763,16 @@ impl<'a> Opener<'a> {
         of(&p.vg) && !self.opened_vgs().contains(&p.vg.as_str())
     }
 
-    /// Whether any of PVS is on a disk of the root's, which can't be
+    /// Whether any PV of P is on a disk of the root's, which can't be
     /// disconnected.
-    fn beside_root(&self, pvs: &[String]) -> bool {
+    fn beside_root(&self, p: &Passed) -> bool {
         let root = self
             .mounted
             .as_ref()
             .map(|r| self.root_disks(r))
             .unwrap_or_default();
         !root.is_empty()
-            && pvs
-                .iter()
+            && p.devs()
                 .any(|p| self.disks_of(p).iter().any(|d| root.contains(d)))
     }
 
@@ -1645,7 +1780,7 @@ impl<'a> Opener<'a> {
         let each: Vec<String> = passed
             .iter()
             .map(|p| {
-                let next = match (p.next, self.beside_root(&p.pvs)) {
+                let next = match (p.next, self.beside_root(p)) {
                     (Next::Own, _) => {
                         "the stick can't open a volume group with a system ID: back up from the running installed system".to_string()
                     }
@@ -1655,7 +1790,11 @@ impl<'a> Opener<'a> {
                     (Next::Exported, false) => {
                         "import it on the installed system (vgimport), or disconnect that disk, and try again".into()
                     }
-                    (_, true) => "back up from the running installed system".into(),
+                    (Next::Disconnect, true) => "back up from the running installed system".into(),
+                    (Next::Foreign, true) => format!(
+                        "if `lvm systemid` on the installed system says {:?}, it is this machine's own: back up from the running system instead; if not, the installed system doesn't open it either: to leave it out, give each of its LVs a noauto line in the installed system's /etc/fstab, and try again",
+                        p.sysid
+                    ),
                     (Next::Disconnect, false) => {
                         "disconnect that disk and try again, or back up from the running installed system".into()
                     }
@@ -1665,9 +1804,8 @@ impl<'a> Opener<'a> {
                     ),
                 };
                 format!(
-                    "{} is {}: LVM passes over it here and it isn't opened, so what is on it wouldn't be backed up; {next}",
-                    p.pvs.join(", "),
-                    p.what,
+                    "{}: LVM passes over it here and it isn't opened, so what is on it wouldn't be backed up; {next}",
+                    p.says()
                 )
             })
             .collect();
@@ -1861,6 +1999,18 @@ impl<'a> Opener<'a> {
             }
             let ro: Vec<String> = plain.iter().map(|lv| format!("{name}/{lv}")).collect();
             let base = Self::lvm_alone(&base, vg, &vgs, &rows, &seen)?;
+            // LVM would refuse to activate anything on them.
+            if !ro.is_empty() || !pools.is_empty() {
+                let id = field(vg, "vg_uuid");
+                for r in rows.iter().filter(|r| field(r, "vg_uuid") == id) {
+                    let pv = field(r, "pv_uuid");
+                    let mut on = seen.iter().filter(|d| !pv.is_empty() && d.uuid == pv);
+                    if let (Some(a), Some(b)) = (on.next(), on.next()) {
+                        let what = format!("PV of volume group {name}");
+                        return Err(Self::twice("lvm_failed", &a.name, &b.name, &what));
+                    }
+                }
+            }
             let cfg = Self::lvm_cfg(&base, &ro);
             self.record(Step::Vg {
                 vg: name.clone(),
@@ -4433,22 +4583,34 @@ impl<'a> Opener<'a> {
                 );
                 continue;
             }
-            let covered = ours.iter().any(|m| {
-                if d.fstype == "btrfs" {
-                    m.fstype == "btrfs"
-                        && self
-                            .resolve_spec(&m.source)
-                            .is_some_and(|x| x.uuid == d.uuid)
-                } else {
-                    m.source == d.name
-                        || m.devno == d.majmin
-                        || self
-                            .h
-                            .realpath(&m.source)
-                            .is_some_and(|r| r == format!("/dev/{}", d.kname))
-                }
-            });
-            if covered {
+            let covers = |d: &Dev| {
+                ours.iter().any(|m| {
+                    if d.fstype == "btrfs" {
+                        m.fstype == "btrfs"
+                            && self
+                                .resolve_spec(&m.source)
+                                .is_some_and(|x| x.uuid == d.uuid)
+                    } else {
+                        m.source == d.name
+                            || m.devno == d.majmin
+                            || self
+                                .h
+                                .realpath(&m.source)
+                                .is_some_and(|r| r == format!("/dev/{}", d.kname))
+                    }
+                })
+            };
+            if covers(&d) {
+                continue;
+            }
+            // Another path to one that is, or a copy of it.
+            let twin = self
+                .devs
+                .iter()
+                .find(|x| x.name != d.name && !d.uuid.is_empty() && x.uuid == d.uuid && covers(x))
+                .map(|x| x.name.clone());
+            if let Some(x) = twin.as_ref().filter(|x| self.same_named(x, &d.name)) {
+                self.note(format!("{} is {x} by another path (the same disk)", d.name));
                 continue;
             }
             if self.o.allow_uncovered {
@@ -4464,7 +4626,10 @@ impl<'a> Opener<'a> {
                         .build(),
                 );
             } else {
-                missing.push(format!("{} ({})", d.name, d.fstype));
+                let of = twin.map_or_else(String::new, |x| {
+                    format!(", with {x}'s UUID: a copy of it, or the same disk by another path")
+                });
+                missing.push(format!("{} ({}{of})", d.name, d.fstype));
             }
         }
         if missing.is_empty() {

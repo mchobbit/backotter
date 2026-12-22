@@ -89,6 +89,52 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
     !devs.iter().any(|x| layout.on_disks(x, &d, 0))
 }
 
+/// The used disks that hold none of the backup's sources (name and
+/// `describe`) and the names of those that hold some; None when there are
+/// none of either.
+fn other_disks(layout: &Layout) -> Option<(Vec<(String, String)>, Vec<String>)> {
+    let devs = source_devices(layout);
+    let mut others = Vec::new();
+    let mut system = Vec::new();
+    for d in layout.disks.iter().filter(|d| d.used) {
+        if holds_no_source(layout, &devs, &d.name) {
+            others.push((d.name.clone(), d.describe()));
+        } else {
+            system.push(d.name.clone());
+        }
+    }
+    (!others.is_empty() && !system.is_empty()).then_some((others, system))
+}
+
+/// `dump`'s warning for the report V, whose backup is its system's own tree,
+/// of the used disks none of it is on, for which load refuses it
+/// (`other_disk_problems`; `ZimaOS`'s in load/zimaos.rs), with the option
+/// that answers it (`Sys::warn_refused`): none where load can't leave them
+/// out (`ZimaOS`, a ZFS pool's vdev).  `SteamOS` says it itself.
+pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> {
+    let os = match super::zimaos::of(v) {
+        Some(_) => "ZimaOS",
+        None => own_tree(v)?.0,
+    };
+    let layout = Layout::from_json(v.clone()).ok()?;
+    let (others, system) = other_disks(&layout)?;
+    let (names, what): (Vec<String>, Vec<String>) = others.into_iter().unzip();
+    let accept = layout
+        .leave_out_disks(&names)
+        .problems
+        .is_empty()
+        .then_some("--leave-out-disk");
+    let flag = accept.map_or_else(String::new, |a| {
+        format!(" unless given {a} {}", names.join(&format!(" {a} ")))
+    });
+    let text = format!(
+        "{os}: nothing of the backup's tree is on {}: its files aren't in the backup, and bko-holt load refuses this layout{flag}; or dump again with --only-disk {}",
+        what.join("; "),
+        system.join(" --only-disk ")
+    );
+    Some((text, accept))
+}
+
 /// Whether the partition D is an ESP by its type (GPT's or MBR's 0xef).
 pub(crate) fn is_esp(d: &Value) -> bool {
     d.get("type")
@@ -747,21 +793,11 @@ impl Builder<'_> {
         let Some((os, tree)) = own_tree(&self.layout.v) else {
             return;
         };
-        let devs = source_devices(self.layout);
-        let mut others = Vec::new();
-        let mut system = Vec::new();
-        for d in self.layout.disks.iter().filter(|d| d.used) {
-            if holds_no_source(self.layout, &devs, &d.name) {
-                others.push((d.name.clone(), d.describe()));
-            } else {
-                system.push(d.name.clone());
-            }
-        }
         // No disk holds the tree: the dump's own problems say why (its
         // refusals); every filesystem gets the note below.
-        if others.is_empty() || system.is_empty() {
+        let Some((others, system)) = other_disks(self.layout) else {
             return;
-        }
+        };
         let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
         let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
         let text = format!(

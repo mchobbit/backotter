@@ -17,6 +17,7 @@ use super::commands::Builder;
 use super::layout::device_in;
 use crate::json::Value;
 use crate::other::Family;
+use crate::sys::Sys;
 
 /// Which boot area it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,8 +359,9 @@ pub(crate) fn but_unread_code(v: &Value, disks: &[&str]) -> String {
     )
 }
 
-/// `dump`'s warnings for the report V.
-pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+/// `dump`'s warnings for the report V, each with whether load refuses the
+/// layout for it.
+fn dump_warnings(v: &Value) -> Vec<(String, bool)> {
     let fam = Family::of_layout(v);
     unkept(v)
         .iter()
@@ -372,9 +374,21 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
             } else {
                 String::new()
             };
-            format!("{}; {}{refuses}; {}", a.head(), a.comes_back(), a.fix(fam))
+            let text = format!("{}; {}{refuses}; {}", a.head(), a.comes_back(), a.fix(fam));
+            (text, a.refused)
         })
         .collect()
+}
+
+/// Gives `dump`'s warnings for the report V.
+pub(crate) fn warn(sys: &Sys, v: &Value) {
+    for (text, refused) in dump_warnings(v) {
+        if refused {
+            sys.warn_refused(text, Some("--accept-empty"));
+        } else {
+            sys.warn(text);
+        }
+    }
 }
 
 /// The two signs an older bko-holt's dump gives of a boot area it read in
@@ -624,7 +638,7 @@ mod tests {
         assert!(all.len() > 20, "{}", all.len());
         for (p, v) in all {
             assert_eq!(unkept(&v), [], "{p}");
-            assert_eq!(dump_warnings(&v), Vec::<String>::new(), "{p}");
+            assert_eq!(dump_warnings(&v), vec![], "{p}");
             assert_eq!(old_signs(&v), [], "{p}");
         }
     }
@@ -679,10 +693,10 @@ mod tests {
             let w = dump_warnings(&v);
             assert_eq!(w.len(), 1, "{guest}: {w:?}");
             assert!(
-                w[0].starts_with(&format!(
+                w[0].0.starts_with(&format!(
                     "{dev}: this EFI system partition was mounted nowhere"
-                )) && w[0].contains("reading stopped at byte 4096 of 1048576")
-                    && w[0].contains(&format!(
+                )) && w[0].0.contains("reading stopped at byte 4096 of 1048576")
+                    && w[0].0.contains(&format!(
                         "refuses this layout unless given --accept-empty {dev}"
                     )),
                 "{guest}: {w:?}"
@@ -895,7 +909,7 @@ mod tests {
                 b.notes
             );
             assert_eq!(
-                dump_warnings(&v)[0].contains("refuses this layout"),
+                dump_warnings(&v)[0].0.contains("refuses this layout"),
                 asks == 1,
                 "{guest}"
             );
@@ -942,7 +956,7 @@ mod tests {
                             Boots::Unsure
                         }
                     );
-                    assert_eq!(dump_warnings(&v)[0].contains("BIOS"), k == "bios");
+                    assert_eq!(dump_warnings(&v)[0].0.contains("BIOS"), k == "bios");
                 } else {
                     let empty = parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap();
                     part(&mut v, i).put("boot_code", empty);
@@ -1006,9 +1020,9 @@ mod tests {
             let w = dump_warnings(&v);
             assert_eq!(w.len(), 1, "{guest}: {w:?}");
             assert!(
-                w[0].starts_with(&format!(
+                w[0].0.starts_with(&format!(
                     "{disk}: the dump has no copy of the boot code in its first sector: it couldn't be read whole (reading stopped at byte 0 of 512)"
-                )) && w[0].contains(&format!("--accept-empty {disk};")),
+                )) && w[0].0.contains(&format!("--accept-empty {disk};")),
                 "{w:?}"
             );
             let b = plan(&v, &[]);
@@ -1111,7 +1125,7 @@ mod tests {
                     b.notes
                 );
                 assert_eq!(
-                    dump_warnings(&v)[0].contains("refuses this layout"),
+                    dump_warnings(&v)[0].0.contains("refuses this layout"),
                     boots.is_some()
                 );
                 if boots.is_some() {

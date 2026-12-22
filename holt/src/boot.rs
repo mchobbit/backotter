@@ -661,7 +661,7 @@ pub(crate) fn proxmox_boot_json(
             mounted_at: None,
         };
         let Some(dev) = device else {
-            sys.warn(format!("{PROXMOX_BOOT_UUIDS} lists ESP {uuid}, but no file system here has that volume ID (proxmox-boot-tool status says the same)"));
+            sys.warn_refused(format!("{PROXMOX_BOOT_UUIDS} lists ESP {uuid}, but no disk in this dump has a file system with that volume ID: bko-holt load refuses this layout; if that ESP's disk is gone, `proxmox-boot-tool clean` takes it off the list, and if --only-disk or --exclude-disk left it out, dump with it; then back up again"), None);
             esps.push(e);
             continue;
         };
@@ -700,6 +700,12 @@ pub(crate) fn proxmox_boot_json(
             e.systemd_boot = sd;
         }
         esps.push(e);
+    }
+    // (Not root: said once for the whole dump.)
+    for e in esps.iter().filter(|e| sys.privileged && e.mode.is_none()) {
+        if let Some(dev) = &e.device {
+            sys.warn_refused(format!("ESP {} ({dev}): what proxmox-boot-tool boots from it (systemd-boot or GRUB) isn't known, as it couldn't be read or has neither: bko-holt load refuses this layout; see what `proxmox-boot-tool status` says of it (`proxmox-boot-tool init` sets one up), then dump and back up again", e.uuid), None);
+        }
     }
     let manual: Option<Vec<String>> =
         sys.read("/etc/kernel/proxmox-boot-manual-kernels")

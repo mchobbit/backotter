@@ -128,6 +128,22 @@ class SystemJson(Base):
         self.assertIn("time", d)
         self.assertNotIn("layouts_since", d, "the writer leaves the key out until there is one")
 
+    def test_warnings_refusals_first(self):
+        p = self.dump(warnings=["a note", "no pools:\n\x1b[31m load refuses", "empty LV", "other disk", "new option",
+                                "keep it (load looks there, or in its --luks-header-dir)"],
+                      restore_refused=[{"text": "empty LV", "accept": "--accept-empty"},
+                                       {"text": "no pools:\n\x1b[31m load refuses", "accept": None},
+                                       {"text": "other disk", "accept": "--leave-out-disk"},
+                                       {"text": "new option", "accept": "--accept-later"}])
+        self.assertEqual(self.cli("warnings", p).stdout.splitlines(),
+                         ["refused\tno pools: [31m load refuses", "refused\tnew option", "ask\tempty LV", "ask\tother disk",
+                          "warning\ta note", "kept\tkeep it (load looks there, or in its --luks-header-dir)"])
+
+    def test_warnings_none(self):
+        # A dump from before restore_refused, with and without warnings.
+        self.assertEqual(self.cli("warnings", self.dump()).stdout, "")
+        self.assertEqual(self.cli("warnings", self.dump(warnings=["x"])).stdout, "warning\tx\n")
+
     def test_only_a_dump_is_taken(self):
         p = self.t / "x.json"
         p.write_text('{"format": "something"}')

@@ -764,6 +764,7 @@ impl Builder<'_> {
                     kind: "thin".into(),
                     skip: l.attrs.activation_skip,
                     origin: l.origin,
+                    external: false,
                 });
             }
         }

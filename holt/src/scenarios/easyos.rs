@@ -397,6 +397,24 @@ fn offline_runner() -> FakeRunner {
         .with(&format!("umount {OWN_WKG}"), "")
 }
 
+/// Offline too, a second disk is marked as load refuses it.
+#[test]
+fn easyos_offline_second_disk() {
+    use super::audit_probe::{ext4, mbr_disk};
+    let t = offline_tree();
+    t.file("/dev/vdc", mbr_disk(&ext4(0x33, "data")));
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let disks = ["/dev/vdb".to_string(), "/dev/vdc".to_string()];
+    let v = crate::other::offline::report(&sys, &disks, "2026-12-12T00:00:00Z").unwrap();
+    let marks = arr(&v, &["restore_refused"]);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(s(&marks[0], &["accept"]), "--leave-out-disk");
+    assert!(
+        s(&marks[0], &["text"]).starts_with("EasyOS: nothing of the backup's tree is on vdc ("),
+        "{marks:?}"
+    );
+}
+
 /// The partition NAME in the dump V's disks.
 fn part_of<'a>(v: &'a Value, name: &str) -> &'a Value {
     arr(v, &["storage", "disks"])

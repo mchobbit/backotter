@@ -15,6 +15,7 @@ use crate::load::codes::{NoteCode, Problem, ProblemCode};
 use crate::load::commands::{self, Built};
 use crate::load::layout::Layout;
 use crate::load::target::Mapping;
+use crate::load::unbacked::dump_warning;
 use crate::load::{Parsed, parse_args};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
@@ -180,6 +181,17 @@ fn leave_out_disk_on_kde_linux() {
     let t = kdelinux_tree(true);
     add_data_disk(&t, "/var/mnt/data");
     let v = run(&t, true, kdelinux_runner());
+    // The dump says it too, with the flag, and marks it as refused.
+    let refused = arr(&v, &["restore_refused"]);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].get_str("accept"), Some("--leave-out-disk"));
+    assert!(
+        refused[0].get_str("text").is_some_and(|x| x
+            .starts_with("KDE Linux: nothing of the backup's tree is on sdk (")
+            && x.contains("refuses this layout unless given --leave-out-disk sdk;")
+            && x.ends_with("--only-disk nvme0n1")),
+        "{refused:?}"
+    );
     let all = planned_on(&v, "nvme0n1");
     assert!(
         all.problems
@@ -205,6 +217,29 @@ fn leave_out_disk_on_kde_linux() {
     assert!(left.problems.is_empty(), "{:?}", left.problems);
     assert_eq!(left.disks.len(), 1);
     assert!(left.layout.disk("sdk").is_none());
+    assert_eq!(dump_warning(&left.layout.v), None);
+    // A ZFS pool's vdev can't be left out, so no option answers it.
+    let mut zfs = v.clone();
+    let Some(Value::Arr(disks)) = zfs.at_mut(&["storage", "disks"]) else {
+        unreachable!()
+    };
+    let sdk = disks
+        .iter_mut()
+        .find(|d| d.get_str("name") == Some("sdk"))
+        .unwrap();
+    let Some(Value::Arr(parts)) = sdk.get_mut("partitions") else {
+        unreachable!()
+    };
+    parts[0].put(
+        "content",
+        crate::json::parse(r#"{"type":"zfs_member"}"#).unwrap(),
+    );
+    let (text, accept) = dump_warning(&zfs).unwrap();
+    assert_eq!(accept, None);
+    assert!(
+        text.contains("refuses this layout; or dump again"),
+        "{text}"
+    );
     let b = plan_system_only(&left.layout);
     assert!(
         !b.problems.iter().any(|p| p.contains("sdk")),

@@ -1199,6 +1199,9 @@ hsize() {{ echo "$1 B"; }}
     def test_snap_text_marks(self):
         r = self.run_bash('snap_text 100 "bko-unchecked,degraded:md0,partial:3,excluded:/home"')
         self.assertEqual(r.stdout.strip(), "(100 B, degraded source: md0, PARTIAL: 3 path(s) not backed up whole, left out: /home)")
+        r = self.run_bash('snap_text - "restore-refused"; snap_text - "partial:1,restore-asks"')
+        self.assertEqual(r.stdout.splitlines(), [" (PARTIAL: a restore will refuse it as it is)",
+                                                 " (PARTIAL: 1 path(s) not backed up whole, PARTIAL: a restore will need a decision)"])
 
     def test_token_words_luks1(self):
         r = self.run_bash('token_words cryptold luks1-keyslots:2 no')

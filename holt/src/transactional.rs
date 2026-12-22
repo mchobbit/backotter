@@ -141,7 +141,7 @@ pub(crate) fn read(sys: &Sys, fstab: &Value, btrfs: &Value) -> Option<Value> {
         "directory"
     };
     if etc == "overlay" {
-        sys.warn("transactional-update: /etc is an overlay (a system from before transactional-update 5.0): bko-holt load restores only systems whose /etc is a subvolume in each snapshot; `transactional-update migrate-etc` or a fresh install moves it");
+        sys.warn_refused("transactional-update: /etc is an overlay (a system from before transactional-update 5.0): bko-holt load restores only systems whose /etc is a subvolume in each snapshot; `transactional-update migrate-etc` or a fresh install moves it", None);
     }
     let tu = sys.read(TU_STATE).map(|t| {
         let mut o = Obj::new();

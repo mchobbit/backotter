@@ -463,7 +463,11 @@ impl Said {
 
     fn warn(&mut self, sys: &Sys, code: &'static str, msg: impl Into<String>) {
         let msg = msg.into();
-        sys.warn(msg.clone());
+        if code == code::DATA_UNREAD {
+            sys.warn_refused(msg.clone(), None); // load/zimaos.rs: its gate needs p8's .log
+        } else {
+            sys.warn(msg.clone());
+        }
         if !self.warnings.iter().any(|(_, m)| *m == msg) {
             self.warnings.push((code, msg));
         }
@@ -2053,6 +2057,9 @@ pub fn report(
         .set("storage", storage)
         .set("boot", boot);
     out.put("warnings", sys.warnings());
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
     out.build()
 }
 

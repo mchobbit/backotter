@@ -701,7 +701,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         return None;
     }
     let Some((slf, roles, extra)) = find(disks) else {
-        sys.warn("SteamOS: / is not on a GPT partition named rootfs-A or rootfs-B, so the dump has no boot.steamos and treats this as an ordinary system");
+        sys.warn_refused("SteamOS: / is not on a GPT partition named rootfs-A or rootfs-B, so the dump has no boot.steamos: bko-holt load restores SteamOS's own layout only, and refuses this one", None);
         return None;
     };
     let oth = other_slot(&slf);
@@ -712,10 +712,13 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .filter(|l| role(l).is_none())
         .collect();
     if !missing.is_empty() {
-        sys.warn(format!(
-            "SteamOS: the disk holding / has no partition named {}: load refuses this layout",
-            missing.join(", ")
-        ));
+        sys.warn_refused(
+            format!(
+                "SteamOS: the disk holding / has no partition named {}: load refuses this layout",
+                missing.join(", ")
+            ),
+            None,
+        );
     }
     // Another disk in use (a Steam Deck's SD card): not in the backup.
     let system = disks
@@ -731,14 +734,31 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
             && on_disk(d, &roles).next().is_none()
     }) {
         let n = d.get("name").and_then(Value::as_str).unwrap_or("?");
-        sys.warn(format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout unless it is told to leave that disk out (--leave-out-disk {n}); a dump with --only-disk {system} doesn't list it"));
+        // (load leaves out no disk with a ZFS vdev: `Layout::leave_out_disks`.)
+        let zfs = std::iter::once(d)
+            .chain(
+                d.get("partitions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+            .any(|x| x.at(&["content", "type"]).and_then(Value::as_str) == Some("zfs_member"));
+        let (unless, accept) = if zfs {
+            (String::new(), None)
+        } else {
+            (
+                format!(" unless it is told to leave that disk out (--leave-out-disk {n})"),
+                Some("--leave-out-disk"),
+            )
+        };
+        sys.warn_refused(format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout{unless}; a dump with --only-disk {system} doesn't list it"), accept);
     }
     // An update running: dump makes no mounts of its own (RAUC writes the
     // other slot's partitions raw); the plan refuses such a dump anyway.
     let (rauc, atomupd) = (active(sys, "rauc.service"), active(sys, "atomupd.service"));
     let skip = rauc;
     if skip {
-        sys.warn("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them; dump again once it has finished");
+        sys.warn_refused("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them, and load refuses this dump; dump again once it has finished", None);
     }
 
     // The ESP.
@@ -819,6 +839,11 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .set("warnings", said.warnings())
         .set("warning_codes", said.codes())
         .build();
+    let unread = crate::load::steamos::unread(&json);
+    // (Not root: said once for the whole dump.)
+    if sys.privileged && !skip && !unread.is_empty() {
+        sys.warn_refused(format!("SteamOS: {} couldn't be read, so whether this system can be restored isn't known: load refuses this layout; dump and back up again once they can be read", unread.join(", ")), None);
+    }
 
     // backup_sources: the eight at the tree's paths.
     let mut sources: Vec<BackupSource> = roles

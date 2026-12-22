@@ -15,10 +15,32 @@ const APP_ID: [u8; 16] = [
 const MAX_ID: usize = 128;
 
 /// The system IDs whose VGs the installed system opens: its own, and
-/// lvmlocal.conf's `extra_system_ids`.  READ gives a file of it (the path
+/// lvmlocal.conf's `extra_system_ids`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Own {
+    ids: Vec<String>,
+    /// Its ID where that is its hostname.
+    host: Option<String>,
+}
+
+impl Own {
+    /// Whether ID is one of them.  A hostname may be given to the kernel
+    /// short or in full: either form of it counts.
+    pub fn has(&self, id: &str) -> bool {
+        let short_of =
+            |short: &str, full: &str| !short.contains('.') && full.split('.').next() == Some(short);
+        self.ids.iter().any(|i| i == id)
+            || self
+                .host
+                .as_ref()
+                .is_some_and(|h| h == id || short_of(id, h) || short_of(h, id))
+    }
+}
+
+/// `Own`, worked out.  READ gives a file of it (the path
 /// from its root): Some(None) where there is none, None where it can't be
 /// read.  None: they can't be worked out.
-pub fn own_ids(read: &dyn Fn(&str) -> Option<Option<String>>) -> Option<Vec<String>> {
+pub fn own_ids(read: &dyn Fn(&str) -> Option<Option<String>>) -> Option<Own> {
     // One tree in LVM, lvmlocal.conf's settings before lvm.conf's.
     let mut confs = Vec::new();
     for f in ["etc/lvm/lvmlocal.conf", "etc/lvm/lvm.conf"] {
@@ -52,7 +74,7 @@ pub fn own_ids(read: &dyn Fn(&str) -> Option<Option<String>>) -> Option<Vec<Stri
     };
     let source = match get("global", "system_id_source")? {
         Some(v) => v.as_str()?.to_string(),
-        None => return Some(ids),
+        None => return Some(Own { ids, host: None }),
     };
     let file = |path: &str| first_line(&read(path)??);
     let machine_id = || {
@@ -63,8 +85,14 @@ pub fn own_ids(read: &dyn Fn(&str) -> Option<Option<String>>) -> Option<Vec<Stri
         file("etc/machine-id").filter(|m| m.len() == 32)
     };
     let own = match source.to_ascii_lowercase().as_str() {
-        "none" => return Some(ids),
-        "uname" => file("etc/hostname")?,
+        "none" => return Some(Own { ids, host: None }),
+        "uname" => {
+            let host = as_id(&file("etc/hostname")?)?;
+            return Some(Own {
+                ids,
+                host: Some(host),
+            });
+        }
         "lvmlocal" => text(get("local", "system_id")?)?,
         "machineid" | "machine-id" => machine_id()?,
         "appmachineid" => app_specific(&machine_id()?)?,
@@ -72,7 +100,7 @@ pub fn own_ids(read: &dyn Fn(&str) -> Option<Option<String>>) -> Option<Vec<Stri
         _ => return None,
     };
     ids.push(as_id(&own)?);
-    Some(ids)
+    Some(Own { ids, host: None })
 }
 
 /// How often a configuration names WORD, comments and strings aside.
@@ -160,7 +188,7 @@ fn app_specific(machine_id: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn ids(files: &[(&str, &str)]) -> Option<Vec<String>> {
+    fn ids(files: &[(&str, &str)]) -> Option<Own> {
         own_ids(&|p| {
             Some(
                 files
@@ -199,23 +227,49 @@ mod tests {
             ("appmachineid", "e04dc1622fd546c992a77a2d2421761f"),
             ("file", "file-id"),
         ] {
-            assert_eq!(
-                with(source),
-                Some(vec!["old".into(), id.into()]),
-                "{source}"
-            );
+            let own = with(source).unwrap();
+            assert!(own.has("old") && own.has(id), "{source}: {own:?}");
+            assert!(!own.has("other") && !own.has("na"), "{source}: {own:?}");
         }
-        assert_eq!(with("none"), Some(vec!["old".into()]));
+        let none = with("none").unwrap();
+        assert!(none.has("old") && !none.has("thisbox"));
         assert_eq!(with("dmi"), None);
-        assert_eq!(ids(&[]), Some(vec![]));
+        assert_eq!(ids(&[]), Some(Own::default()));
         // lvm.conf as shipped: all of it commented out, but for sections.
         assert_eq!(
             ids(&[(
                 "etc/lvm/lvm.conf",
                 "global {\n\t# system_id_source = \"none\"\n}\ntags {\n}\n"
             )]),
-            Some(vec![])
+            Some(Own::default())
         );
+    }
+
+    #[test]
+    fn a_hostname_is_own_short_or_in_full() {
+        let own = |host: &str| {
+            ids(&[
+                (
+                    "etc/lvm/lvm.conf",
+                    "global { system_id_source = \"uname\" }",
+                ),
+                ("etc/hostname", host),
+            ])
+            .unwrap()
+        };
+        assert!(own("nas.example.org").has("nas") && own("nas").has("nas.example.org"));
+        assert!(
+            !own("nas.example.org").has("nas.other.org") && !own("nas").has("nas2.example.org")
+        );
+        // Only a hostname's.
+        let local = ids(&[
+            (
+                "etc/lvm/lvm.conf",
+                "global { system_id_source = \"lvmlocal\" }",
+            ),
+            ("etc/lvm/lvmlocal.conf", "local { system_id = \"nas.a\" }"),
+        ]);
+        assert!(!local.unwrap().has("nas"));
     }
 
     #[test]

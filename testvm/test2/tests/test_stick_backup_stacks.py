@@ -252,6 +252,54 @@ class Unreadable(LibBase):
         self.assertEqual(self.words(3, 1), "3 path(s) couldn't be read whole: 1 are NOT in the backup, "
                                            "2 are in it WITHOUT their metadata")
 
+    def warned(self, lines, snippet):
+        (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
+        t = SCRIPT.read_text()
+        fns = "".join(function(t, n) for n in ("partial_words", "restore_words", "restore_whys", "show_warnings", "finish"))
+        r = self.run_bash(snippet, extra=fns)
+        return r.returncode, r.stdout.split("REASON=")[0]
+
+    def test_warnings_on_the_confirm_screen(self):
+        self.assertEqual(self.warned([("kept", "keep it")], "show_warnings"), (0, ""))
+        rc, out = self.warned([("refused", "no pools"), ("ask", "empty LV")] + [("warning", f"n{i}") for i in range(10)],
+                              "show_warnings")
+        lines = out.splitlines()
+        self.assertEqual(lines[:4], ["", "WARNING: a restore will REFUSE this backup as it is: no pools",
+                                     "WARNING: a restore will need a decision about this: empty LV", "Note: n0"])
+        self.assertEqual((len(lines), lines[-1]), (12, "... and 2 more: the whole list is in the log."))
+
+    FINISH = """OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=()
+SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 RESULT=PARTIAL
+sync() { :; }
+"""
+
+    def test_a_refused_restore_ends_partial(self):
+        for mark, kind, words in (("refused", "refused", "a restore will refuse this backup as it is"),
+                                  ("asks", "ask", "a restore will need a decision before it uses this backup")):
+            rc, out = self.warned([(kind, "no pools")], self.FINISH + f"PARTIAL=0 RESTORE={mark}; finish")
+            self.assertEqual(rc, 3, out)
+            self.assertIn(f"RESULT: PARTIAL: {words}:", out)
+            self.assertIn("no pools", out)
+            self.assertIn(f"tagged restore-{mark}", out)
+            self.assertNotIn("couldn't be read whole", out)
+            self.assertNotIn("Done: the backup is checked", out)
+            self.assertTrue(out.strip().splitlines()[-1].startswith(f"Done, but {words}"), out)
+
+    def test_unreadable_files_and_a_refused_restore(self):
+        (self.t / "work" / "unreadable.txt").write_text("/x\tleft out: I/O error\n")
+        rc, out = self.warned([("refused", "no pools")], self.FINISH + "PARTIAL=1 LEFT_OUT=1 RESTORE=refused; finish")
+        self.assertEqual((rc, out.count("RESULT: ")), (3, 1), out)
+        self.assertIn("/x: left out: I/O error", out)
+        self.assertIn("Also: a restore will refuse", out)
+
+    def test_warnings_come_before_the_first_write(self):
+        t = SCRIPT.read_text()
+        read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("    show_warnings\n} | tee")
+        self.assertLess(read, shown)
+        self.assertLess(shown, t.index("STEP=done RESULT=DRY"))
+        self.assertIn('for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg")', t)
+        self.assertIn('[[ $PARTIAL -eq 0 && -z $RESTORE ]] || RESULT=PARTIAL', t)
+
     def dir_with_a_lost_file(self, listed):
         """$SRC/usr/bin holding ld.gold, ld.bfd and a subdir; a fake rustic-bko whose
         `ls --json SNAP:/usr/bin` answers LISTED (the snapshot's entries there)."""

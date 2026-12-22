@@ -311,6 +311,8 @@ too; on the other systems, build it there
 Run both as root: partition tables, superblocks and LVM/ZFS labels are read
 from the devices themselves.  As another user `dump` falls back to udev's
 database and says so under `warnings`; `load` won't plan from such a dump.
+`dump` prints its warnings on standard error too, after the layout, with exit
+0; those that say `load` refuses the dump are also under `restore_refused`.
 
 On a system other than Linux, `dump` reads the disks through the system's
 own names for them (kern.disks, hw.disknames, diskinfo, /dev/disk) and its

@@ -1824,7 +1824,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   written plainly (no `//`, `/./`, `..` or trailing `/`), not under /dev,
   /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic link
   on its path) with `cryptsetup open --test-passphrase --verbose
-  --key-file=FILE DEV` (read-only: no mapping, nothing written;
+  --key-file=FILE` on a private copy of its header (`crate::lukscopy`: no
+  mapping, and nothing written to the device, where cryptsetup would repair
+  a damaged header copy;
   `--disable-external-tokens` on a LUKS2 header with tokens, and a slot a
   token holds is never a key file's; a LUKS2 device whose tokens the dump
   hasn't isn't tried).  Exit 2 ("No key available") is "not a key"; any

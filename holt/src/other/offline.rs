@@ -279,13 +279,19 @@ fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
 }
 
 /// OUT, a report read offline, with the warnings about its boot areas
-/// (load/bootarea.rs) and every other in `warnings`.
+/// (load/bootarea.rs) and the used disks its backup leaves out
+/// (load/unbacked.rs), and every other, in `warnings` and
+/// `restore_refused`.
 fn with_warnings(sys: &Sys, out: Obj) -> Value {
     let mut out = out.build();
-    for w in crate::load::bootarea::dump_warnings(&out) {
-        sys.warn(w);
+    crate::load::bootarea::warn(sys, &out);
+    if let Some(w) = crate::load::unbacked::dump_warning(&out) {
+        sys.warn_refused(w.0, w.1);
     }
     out.put("warnings", sys.warnings());
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
     out
 }
 

@@ -227,14 +227,14 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             continue;
         }
         if !sys.privileged {
-            sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: load can't keep it, and can't restore this layout"));
+            sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
             continue;
         }
         if !sys.runs_commands() {
             // dump's --sysroot: cryptsetup isn't run, so nothing is made
             // (or removed) in the tree it describes for its file; said as
             // the command's failure is.
-            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout"));
+            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
             continue;
         }
         let file = file_name(uuid, &n);
@@ -246,11 +246,22 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             ));
             continue;
         }
-        // cryptsetup won't write over a file.
-        let _ = std::fs::remove_file(sys.p(&path));
-        let ran = sys.run(
-            "cryptsetup",
-            &["luksHeaderBackup", node, "--header-backup-file", &path],
+        // On a private copy of the header (crate::lukscopy): on the source
+        // cryptsetup would repair a damaged copy of the two.  The file has
+        // the repaired header, as it always had, not the source's bytes:
+        // luksHeaderRestore refuses one whose first copy lost its magic,
+        // and a key test of the file (the stick's) would repair it there,
+        // so its SHA-256 would no longer be the dump's.
+        let ran = crate::lukscopy::Header::new(sys, &n, node).run(
+            |from| {
+                // cryptsetup won't write over a file.
+                let _ = std::fs::remove_file(sys.p(&path));
+                sys.run(
+                    "cryptsetup",
+                    &["luksHeaderBackup", from, "--header-backup-file", &path],
+                )
+            },
+            Option::is_none,
         );
         // What cryptsetup wrote, read a MiB at a time and never held whole
         // (ext-audit 015): its size, LUKS's magic at its start, its SHA-256.
@@ -258,7 +269,7 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         let facts = match std::fs::metadata(&dst) {
             Ok(m) if m.len() > HEADER_MAX => {
                 let _ = std::fs::remove_file(&dst);
-                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote more than {HEADER_MAX} bytes, more than a LUKS2 header can be: not kept, so load can't restore this layout"));
+                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote more than {HEADER_MAX} bytes, more than a LUKS2 header can be: not kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
                 continue;
             }
             Ok(m) => crate::bytes::sha256_file(&dst)
@@ -284,9 +295,9 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             }
             (Some(_), Some((len, _, _))) => {
                 let _ = std::fs::remove_file(&dst);
-                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote {len} bytes that aren't a whole LUKS2 header: not kept, so load can't restore this layout"));
+                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote {len} bytes that aren't a whole LUKS2 header: not kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
             }
-            _ => sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so load can't restore this layout")),
+            _ => sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)")),
         }
     }
     out
@@ -552,7 +563,7 @@ pub(crate) fn read_kept(path: &str, uuid: Option<&str>) -> Result<Value, String>
 /// The content of the whole COPY of a header (`header_copy`), None when
 /// cryptsetup wouldn't take its metadata: not JSON, or a section missing (or
 /// no segment, or no digest).
-fn copy_content(copy: &[u8]) -> Option<Value> {
+pub(crate) fn copy_content(copy: &[u8]) -> Option<Value> {
     let json = crate::json::parse(&crate::bytes::cstr(copy.get(4096..)?)).ok()?;
     let entries = |k: &str| match json.get(k) {
         Some(Value::Obj(kv)) => Some(kv.len()),
@@ -574,7 +585,7 @@ fn copy_content(copy: &[u8]) -> Option<Value> {
 /// The copy of a LUKS2 header at AT of B, its binary header and JSON area,
 /// when it is whole: its magic, version, size and own offset, and its
 /// SHA-256 (cryptsetup's only choice unless told another) right.
-fn header_copy(b: &[u8], at: usize) -> Option<&[u8]> {
+pub(crate) fn header_copy(b: &[u8], at: usize) -> Option<&[u8]> {
     use crate::bytes::{be16, be64, sub};
     let h = b.get(at..)?;
     let magic: &[u8] = if at == 0 { b"LUKS\xba\xbe" } else { b"SKUL\xba\xbe" };
@@ -774,7 +785,9 @@ mod tests {
             if prog != "cryptsetup" || args.first() != Some(&"luksHeaderBackup") {
                 return None;
             }
-            let dev = std::fs::read(self.root.join(args[1].trim_start_matches('/'))).ok()?;
+            // Never on the source (crate::lukscopy).
+            assert!(!cfg!(target_os = "linux") || args[1].starts_with("/proc/"), "{args:?}");
+            let dev = std::fs::read(crate::lukscopy::given(&self.root, args[1])).ok()?;
             std::fs::write(
                 self.root.join(args[3].trim_start_matches('/')),
                 &dev[..dev.len().min(2 * 16384 + 16_744_448).min(dev.len())],

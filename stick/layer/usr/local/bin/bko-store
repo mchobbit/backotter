@@ -57,6 +57,12 @@ read-only mounts):
       whether LAYOUT (a bko-holt dump) has raw volumes and raw partitions, as
       bko-holt load tells (load/rawvol.rs has_raw_volumes, rawpart.rs
       of_layout): "raw_volumes=yes|no raw_partitions=yes|no"
+  warnings LAYOUT
+      the warnings of LAYOUT (a bko-holt dump), one a line, KIND and text parted
+      by a tab: first "refused" (a restore will refuse this layout), then "ask"
+      (it needs a decision: bko-stick-restore asks about a disk to leave out,
+      and stops without --accept-empty or --accept-luks-defaults), then "warning",
+      then "kept" (advice to keep the LUKS2 header files, which the backup does)
   machine-info DIR
       a machine folder (either layout), as JSON
   scan [--base DIR] [--no-mount]
@@ -509,6 +515,23 @@ def raw_of(layout_path):
 
 # ---- reading a store --------------------------------------------------------------------
 
+# The options of bko-holt load that bko-stick-restore gives it too.
+ASKS = ("--accept-empty", "--accept-luks-defaults", "--leave-out-disk")
+
+
+def warnings_of(layout_path):
+    """(kind, text) of each of the dump's warnings (sys.rs warn, warn_refused)."""
+    with open(layout_path) as f:
+        d = json.load(f)
+    refused = [r for r in d.get("restore_refused") or [] if isinstance(r, dict)]
+    out = [("ask" if r.get("accept") in ASKS else "refused", str(r.get("text"))) for r in refused]
+    said = {t for _, t in out}
+    out += [("kept" if "or in its --luks-header-dir)" in w else "warning", w)
+            for w in map(str, d.get("warnings") or []) if w not in said]
+    order = ("refused", "ask", "warning", "kept")
+    return [(k, clean(t, 2000) or "?") for k, t in sorted(out, key=lambda x: order.index(x[0]))]
+
+
 def read_text(path, cap=1 << 20):
     try:
         with open(path, "rb") as f:
@@ -835,6 +858,9 @@ def main(argv):
     elif cmd == "raw-of" and len(rest) == 1:
         v, p = raw_of(rest[0])
         print("raw_volumes=%s raw_partitions=%s" % ("yes" if v else "no", "yes" if p else "no"))
+    elif cmd == "warnings" and len(rest) == 1:
+        for k, t in warnings_of(rest[0]):
+            print("%s\t%s" % (k, t))
     elif cmd == "system-id" and len(rest) == 1:
         print(system_id(rest[0]))
     elif cmd == "store-init" and len(rest) == 1:

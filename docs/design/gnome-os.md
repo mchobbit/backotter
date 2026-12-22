@@ -256,7 +256,8 @@ built", "What GN4 built"); the BackShot1 ones are GN10's and still open.
   generic capture only warns when a header can't be kept
   (`holt/src/luksheader.rs:245ff`); the refusal is Ubuntu Core's own,
   `snapcore::Dump::require_headers` (`holt/src/snapcore.rs:966-983`).
-- **dump runs `cryptsetup luksHeaderBackup`** on the source
+- **dump runs `cryptsetup luksHeaderBackup`** on the source (since
+  2026-12-22 on a private copy of its header, `holt/src/lukscopy.rs`)
   (`holt/src/luksheader.rs:219`), so the image must ship the `cryptsetup`
   command (not listed, above; GN1 checks).
 - **Secure Boot.** Only the `SecureBoot` and `SetupMode` bytes are recorded

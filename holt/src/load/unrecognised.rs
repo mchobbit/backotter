@@ -12,7 +12,7 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
-use super::layout::device_in;
+use super::layout::{Layout, MdUse, device_in};
 use crate::json::Value;
 
 /// What names a device: the first of these found for it.
@@ -395,8 +395,82 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     out
 }
 
-/// `dump`'s warnings for the report V.
-pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+/// Whether DEV is a partition of an md array, which load never makes: its
+/// `md_partitions` decides about it, and `--accept-empty` answers nothing.
+fn on_md(v: &Value, dev: &str) -> bool {
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .flat_map(|a| arr(a, &["partitions"]))
+        .any(|p| s(p, "name") == Some(dev))
+}
+
+/// V as load reads it, when it has an md array with partitions.
+fn md_layout(v: &Value) -> Option<Layout> {
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .any(|a| !arr(a, &["partitions"]).is_empty())
+        .then(|| Layout::from_json(v.clone()).ok())?
+}
+
+/// `dump`'s warnings of the devices in `named` that load doesn't refuse: an
+/// md array's partitions the boot does without.  (Not in a dump that load
+/// doesn't read at all, one not made as root.)
+pub(crate) fn dump_notes(v: &Value) -> Vec<String> {
+    let l = md_layout(v);
+    let used = |dev: &str| l.as_ref().is_none_or(|l| l.md_partition_use(dev).is_some());
+    named(v)
+        .iter()
+        .filter(|n| on_md(v, &n.dev) && !used(&n.dev))
+        .map(|n| {
+            format!(
+                "{}: nothing bko-holt recognises is on it, though {}: a restore doesn't make it (bko-holt load makes no partitions inside an md array), and restores what the backup has of it into the filesystem above",
+                n.name,
+                n.how()
+            )
+        })
+        .collect()
+}
+
+/// `dump`'s warning of each md array with partitions the restored system
+/// needs, whatever is on them: load refuses it (`md_partitions`).  Not
+/// firmware RAID, which load makes in no shape (report.rs says so).
+fn md_warnings(v: &Value) -> Vec<String> {
+    let Some(l) = md_layout(v) else {
+        return Vec::new();
+    };
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .filter(|a| {
+            !a.str_at(&["md", "metadata_version"])
+                .is_some_and(|m| m.starts_with("external:"))
+        })
+        .filter_map(|a| {
+            let used: Vec<(&str, MdUse)> = arr(a, &["partitions"])
+                .iter()
+                .filter_map(|p| s(p, "name"))
+                .filter_map(|p| Some((p, l.md_partition_use(p)?)))
+                .collect();
+            let names: Vec<&str> = used.iter().map(|(p, _)| *p).collect();
+            // No way out while a stack keeps one of them in use.
+            let nofail = if used.iter().all(|(_, u)| *u == MdUse::Fstab) {
+                ", or give their fstab lines nofail if the system can do without them"
+            } else {
+                ""
+            };
+            (!used.is_empty()).then(|| {
+                format!(
+                    "md array {} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, and refuses this layout; put what they hold on the array itself (or on partitions under it){nofail}, then dump and back up again",
+                    s(a, "name").unwrap_or("?"),
+                    names.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
+/// `dump`'s warnings for the report V, all of what load refuses, each with
+/// the option that answers it (`Sys::warn_refused`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
     let root = if v.get("privileged").and_then(Value::as_bool) == Some(false) {
         " (this dump ran without root and had only udev's records: dump again as root first)"
     } else {
@@ -404,25 +478,26 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
     };
     named(v)
         .iter()
+        .filter(|n| !on_md(v, &n.dev))
         .map(|n| {
-            let flag = if n.root() {
-                String::new()
-            } else {
-                format!(" unless given --accept-empty {}", n.name)
-            };
+            let accept = (!n.root()).then_some("--accept-empty");
+            let flag = accept.map_or_else(String::new, |a| format!(" unless given {a} {}", n.name));
             if n.detached {
-                return format!(
+                let text = format!(
                     "{}: its GELI provider isn't attached, so what is on it isn't known, though {}: bko-holt load refuses this layout{flag}; attach it (geli attach), then dump and back up again{root}",
                     n.name,
                     n.how()
                 );
+                return (text, accept);
             }
-            format!(
+            let text = format!(
                 "{}: nothing bko-holt recognises is on it, though {}: bko-holt load can't make that filesystem again, and refuses this layout{flag}; move those files to a filesystem it can make, then dump and back up again{root}",
                 n.name,
                 n.how()
-            )
+            );
+            (text, accept)
         })
+        .chain(md_warnings(v).into_iter().map(|t| (t, None)))
         .collect()
 }
 
@@ -832,7 +907,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["vda2"]
         );
-        assert_eq!(dump_warnings(&v), Vec::<String>::new());
+        assert_eq!(dump_warnings(&v), vec![]);
         let b = plan(&v, &[]);
         assert_eq!(b.problems, base);
         assert!(
@@ -851,14 +926,14 @@ mod tests {
         let w = dump_warnings(&v);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].starts_with("sd0d: nothing bko-holt recognises is on it, though fstab mounts /data (gefs) from it")
-                && w[0].contains("--accept-empty sd0d")
-                && !w[0].contains("without root"),
-            "{}",
-            w[0]
+            w[0].0.starts_with("sd0d: nothing bko-holt recognises is on it, though fstab mounts /data (gefs) from it")
+                && w[0].0.contains("--accept-empty sd0d")
+                && !w[0].0.contains("without root")
+                && w[0].1 == Some("--accept-empty"),
+            "{w:?}"
         );
         v.put("privileged", false);
-        assert!(dump_warnings(&v)[0].contains("without root"));
+        assert!(dump_warnings(&v)[0].0.contains("without root"));
     }
 
     /// Each reason a device may have no `content` and still be fine.
@@ -935,7 +1010,7 @@ mod tests {
         let w = dump_warnings(&v);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].contains("geli attach") && !w[0].contains("move those files"),
+            w[0].0.contains("geli attach") && !w[0].0.contains("move those files"),
             "{w:?}"
         );
         let b = plan(&v, &[]);
@@ -1001,7 +1076,7 @@ mod tests {
                     .unwrap()
                     .used
             );
-            assert!(dump_warnings(&v)[0].starts_with("vdz: "));
+            assert!(dump_warnings(&v)[0].0.starts_with("vdz: "));
             let b = plan(&v, &[]);
             let p = refused(&b);
             assert_eq!(p.len(), 1, "{options} {mounted}: {:?}", b.problems);

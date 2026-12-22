@@ -68,7 +68,10 @@
 # own keys.  A degraded md array or ZFS pool is backed up as it is, with a
 # warning, the snapshot tagged degraded:NAME; a file it can't read (a failing
 # disk) is left out and listed, and the run ends PARTIAL (exit 3), its backup
-# kept and checked, tagged partial:N.  It stops at more than one installed
+# kept and checked, tagged partial:N.  It shows the warnings the dump records
+# before it asks; when they say a restore will refuse this layout as it is, or
+# needs a decision for it, it ends PARTIAL too, tagged restore-refused or
+# restore-asks.  It stops at more than one installed
 # system; at a journal or log that needs replaying (ext3/4, XFS, btrfs); at a
 # volume only a TPM2, FIDO2 or clevis key opens; at an array that won't start
 # without forcing it; and at a filesystem the installed system doesn't mount,
@@ -101,6 +104,7 @@ REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID
 GIB=1073741824
 EXCL=() PREV=() CAND_DONE=no
 KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0   # stick-stacks.md: the opener's run
+RESTORE=   # refused or asks: what the layout's own warnings say a restore will do (warnings.txt)
 # ESP_COPIES: where source open mounted the ESPs nothing mounts, on the stick
 # (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
 # options besides bko-unchecked, which its merge gives again.
@@ -339,6 +343,36 @@ partial_words() {
     else
         echo "$w: $LEFT_OUT are NOT in the backup, $meta are in it WITHOUT their metadata"
     fi
+}
+
+# restore_words: what a restore will do with this backup's layout ($RESTORE).
+restore_words() {
+    if [[ $RESTORE == refused ]]; then
+        echo "a restore will refuse this backup as it is"
+    else
+        echo "a restore will need a decision before it uses this backup"
+    fi
+}
+
+# restore_whys: the warnings that say so, one a line.
+restore_whys() { sed -n $'s/^refused\t/it will refuse: /p; s/^ask\t/it will need a decision: /p' "$WORK/warnings.txt"; }
+
+# show_warnings: the dump's warnings for the confirm screen, at most ten (the
+# log has them all).
+show_warnings() {
+    local kind text n=0
+    while IFS=$'\t' read -r kind text; do
+        [[ $kind != kept ]] || continue
+        n=$((n + 1))
+        [[ $n -ne 1 ]] || echo
+        [[ $n -le 10 ]] || continue
+        case $kind in
+            refused) echo "WARNING: a restore will REFUSE this backup as it is: $text" ;;
+            ask) echo "WARNING: a restore will need a decision about this: $text" ;;
+            *) echo "Note: $text" ;;
+        esac
+    done <"$WORK/warnings.txt"
+    [[ $n -le 10 ]] || echo "... and $((n - 10)) more: the whole list is in the log."
 }
 
 # Paths in the installed system, one a line, as they really are inside $SRC:
@@ -583,6 +617,7 @@ finish() {
             [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
             [[ $PARTIAL -eq 0 ]] || echo "not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT)) without their metadata (unreadable.txt)"
             for tg in "${DEGRADED[@]}"; do echo "$tg"; done
+            [[ -z $RESTORE ]] || { echo "restore-$RESTORE"; restore_whys; }
         } >"$LOGDIR/RESULT"
     fi
     printf '\n' | tee -a "$LOG"
@@ -593,12 +628,19 @@ finish() {
             ;;
         PARTIAL)
             # D2: the backup is kept, and checked; what it lacks is listed.
-            say "RESULT: PARTIAL: $(partial_words):"
-            unr=$([[ $ON_STICK == yes ]] && echo "$LOGDIR" || echo "$WORK")/unreadable.txt
-            head -n 20 "$WORK/unreadable.txt" | while IFS=$'\t' read -r path why; do say "  $path: $why"; done
-            n=$(wc -l <"$WORK/unreadable.txt")
-            [[ $n -le 20 ]] || say "  ... and $((n - 20)) more: the whole list is in $unr"
-            say "The rest is backed up and checked: snapshot $SNAP_ID, tagged partial:$PARTIAL.  A disk may be failing: copy those files off another way if you can, and replace it."
+            if [[ $PARTIAL -gt 0 ]]; then
+                say "RESULT: PARTIAL: $(partial_words):"
+                unr=$([[ $ON_STICK == yes ]] && echo "$LOGDIR" || echo "$WORK")/unreadable.txt
+                head -n 20 "$WORK/unreadable.txt" | while IFS=$'\t' read -r path why; do say "  $path: $why"; done
+                n=$(wc -l <"$WORK/unreadable.txt")
+                [[ $n -le 20 ]] || say "  ... and $((n - 20)) more: the whole list is in $unr"
+                say "The rest is backed up and checked: snapshot $SNAP_ID, tagged partial:$PARTIAL.  A disk may be failing: copy those files off another way if you can, and replace it."
+            fi
+            if [[ -n $RESTORE ]]; then
+                say "$([[ $PARTIAL -gt 0 ]] && echo "Also" || echo "RESULT: PARTIAL"): $(restore_words):"
+                restore_whys | while IFS= read -r why; do say "  $why"; done
+                say "Its files are in the backup: snapshot $SNAP_ID, tagged restore-$RESTORE.  Do what the lines above say and back up again while this machine still works."
+            fi
             [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
             ;;
         DRY) say "Dry run: nothing was written." ;;
@@ -649,7 +691,8 @@ finish() {
             ;;
         PARTIAL)
             # No --poweroff: the list above is to be read.
-            echo "Done, but $(partial_words) (listed above and in the log).  The rest is checked."
+            [[ $PARTIAL -eq 0 ]] || echo "Done, but $(partial_words) (listed above and in the log).  The rest is checked."
+            [[ -z $RESTORE ]] || echo "$([[ $PARTIAL -gt 0 ]] && echo "Also" || echo "Done, but") $(restore_words) (why is above and in the log).  What it holds is checked."
             exit 3
             ;;
         DRY) exit 0 ;;
@@ -935,6 +978,13 @@ if [[ $STACKED == yes && $(source_doc "$SRC_DOC" luks) -gt 0 ]]; then
     DUMP_EXTRA+=(--keep-luks-header all --luks-header-dir "$HDR_DIR")
 fi
 chroot_dump "$WORK/layout.json" || die "$DUMP_WHY"
+# What the dump warns of, said before the confirmation.
+"$STOREPY" warnings "$WORK/layout.json" >"$WORK/warnings.txt" 2>>"$LOG" || die "can't read the layout's warnings"
+if grep -q $'^refused\t' "$WORK/warnings.txt"; then
+    RESTORE=refused
+elif grep -q $'^ask\t' "$WORK/warnings.txt"; then
+    RESTORE=asks
+fi
 if [[ -n $HDR_DIR ]]; then
     mapfile -t HDR_FILES < <(python3 -c 'import json, sys
 s = json.load(open(sys.argv[1])).get("storage") or {}
@@ -944,7 +994,7 @@ for h in s.get("luks_headers") or []:
         [[ $f =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f $HDR_DIR/$f && -s $HDR_DIR/$f ]] ||
             die "the dump keeps a LUKS2 header '$f' that isn't in $HDR_DIR"
     done
-    say "LUKS2 headers kept: ${#HDR_FILES[@]} (${HDR_FILES[*]:-none: LUKS1 volumes are made anew at a restore, with their UUIDs})"
+    say "LUKS2 headers kept: ${#HDR_FILES[@]} (${HDR_FILES[*]:-none: a restore makes the volumes anew, with their UUIDs})"
 fi
 
 # The one layout (backup-store.md): backotter/machines/<install-id>.  An old
@@ -1144,6 +1194,7 @@ STEP="waiting for confirmation"
         echo
         echo "LEFT OUT of the backup: $(excl_text): the folders stay, their contents are NOT backed up."
     fi
+    show_warnings
 } | tee -a "$LOG"
 if [[ $DRY == yes ]]; then
     if [[ $MENU == room ]]; then
@@ -1465,7 +1516,7 @@ fi
 # LUKS2 headers (D4) and the opener's document (the arrays' full member
 # lists, for a restore of a degraded source) go in from RAM beside
 # system.json: never into the tree, which is read-only.
-for tg in "${DEGRADED[@]}"; do opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg"); done
+for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg"); done
 if [[ $STACKED == yes ]]; then
     for f in "${HDR_FILES[@]}"; do opts+=(--add-file "/.bko-holt/luks-headers/$f=$HDR_DIR/$f"); done
     opts+=(--add-file "/.bko-holt/source-open.json=$SRC_DOC")
@@ -1641,6 +1692,11 @@ fi
         echo "Their folders are in the backup, empty.  Back them up separately."
         echo
     fi
+    if [[ -n $RESTORE ]]; then
+        echo "The last backup ($STAMP) is PARTIAL: $(restore_words):"
+        restore_whys
+        echo
+    fi
     echo "Machine:     ${host:-no hostname}, $os"
     echo "Folder:      $mid"
     echo "Last backup: $STAMP (UTC), checked by reading all of it back"
@@ -1724,8 +1780,10 @@ with open(p + ".new", "w") as f:
     # stick-stacks D2: a backup of a degraded source, or one missing files.
     if sys.argv[5] != "0":
         doc["partial"] = int(sys.argv[5])
-    if sys.argv[6:]:
-        doc["degraded"] = sys.argv[6:]
+    if sys.argv[6]:
+        doc["restore"] = sys.argv[6]
+    if sys.argv[7:]:
+        doc["degraded"] = sys.argv[7:]
     json.dump(doc, f, indent=2)
     f.write("\n")
     f.flush()
@@ -1733,8 +1791,8 @@ with open(p + ".new", "w") as f:
 os.replace(p + ".new", p)
 d = os.open(os.path.dirname(p), os.O_RDONLY)
 os.fsync(d)
-os.close(d)' "$BK/restorable.json" "$STAMP" "backotter/machines/$mid" "$SNAP_ID" "$PARTIAL" "${DEGRADED[@]}"
+os.close(d)' "$BK/restorable.json" "$STAMP" "backotter/machines/$mid" "$SNAP_ID" "$PARTIAL" "$RESTORE" "${DEGRADED[@]}"
 must btrfs filesystem sync "$BK"
 STEP=done RESULT=PASS REASON=
-[[ $PARTIAL -eq 0 ]] || RESULT=PARTIAL
+[[ $PARTIAL -eq 0 && -z $RESTORE ]] || RESULT=PARTIAL
 exit 0

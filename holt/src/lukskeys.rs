@@ -10,8 +10,9 @@
 //!
 //! dump can't tell that from the files: whether a file is a key of the
 //! container is only known by trying it.  So the dump tries each
-//! candidate, read-only, with `cryptsetup open --test-passphrase` (no
-//! mapping is made, nothing is written), and records in the LUKS
+//! candidate with `cryptsetup open --test-passphrase` (no mapping is made)
+//! on a private copy of the header (`crate::lukscopy`: on the source itself
+//! cryptsetup would repair a damaged header copy), and records in the LUKS
 //! device's content which file opened which key slot
 //! (`content.key_files`: `key_file`, `slot`, and for LUKS1 that slot's
 //! PBKDF2 `iterations`, read from the header).  load adds the restored
@@ -198,6 +199,7 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             .get("path")
             .and_then(Value::as_str)
             .map_or_else(|| format!("/dev/{name}"), str::to_string);
+        let header = crate::lukscopy::Header::new(sys, &name, &node);
         let mut found = Vec::new();
         for k in &candidates {
             let key = format!("--key-file={k}");
@@ -207,18 +209,21 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             if version != "1" && !held.is_empty() {
                 args.push("--disable-external-tokens");
             }
-            args.push(node.as_str());
             // Exit 2 is cryptsetup's "No key available with this
             // passphrase": not a key of it.  Any other failure (no memory
             // for an argon2 slot, a cryptsetup without
             // --disable-external-tokens, the time limit) leaves it
             // unknown, and the restore then gives it no slot: said.
-            let out = match sys.run_code("cryptsetup", &args) {
+            let test = |on: &str| {
+                let args: Vec<&str> = args.iter().copied().chain([on]).collect();
+                sys.run_code("cryptsetup", &args)
+            };
+            let out = match header.run(test, |r| matches!(r, Some((_, c)) if !matches!(c, 0 | 2))) {
                 Some((out, 0)) => out,
                 Some((_, 2)) => continue,
                 r => {
                     sys.warn(format!(
-                        "{node}: cryptsetup's read-only test of the key file {k} {}: whether it is a key of the container isn't known, and a restore gives it no key slot",
+                        "{node}: cryptsetup's test of the key file {k} {}: whether it is a key of the container isn't known, and a restore gives it no key slot",
                         r.map_or_else(|| "didn't finish".to_string(), |(_, c)| format!("failed (exit {c})"))
                     ));
                     continue;
@@ -351,7 +356,7 @@ mod tests {
             let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
             assert_eq!(run(&sys, &mut d, &Value::Null), None);
             assert!(
-                sys.warnings().iter().any(|w| w.starts_with("/dev/vda2: cryptsetup's read-only test of the key file /crypto_keyfile.bin ")),
+                sys.warnings().iter().any(|w| w.starts_with("/dev/vda2: cryptsetup's test of the key file /crypto_keyfile.bin ")),
                 "{:?}",
                 sys.warnings()
             );
@@ -405,6 +410,33 @@ mod tests {
             assert_eq!(run(&sys, &mut d, &tab(&[("vda9", Some("/keys/k.bin"))])), None, "{n}");
             assert!(calls.borrow().is_empty(), "{n}: {:?}", calls.borrow());
         }
+    }
+
+    /// Tried on a private copy of the header, which cryptsetup may write to,
+    /// never on the source (crate::lukscopy).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_is_tried_on_a_copy() {
+        struct Opens;
+        impl crate::sys::Runner for Opens {
+            fn run(&self, _: &str, args: &[&str]) -> Option<String> {
+                let on = args.last()?;
+                assert!(on.starts_with("/proc/"), "{args:?}");
+                std::fs::write(on, b"repaired").ok()?;
+                Some("Key slot 1 unlocked.\n".into())
+            }
+        }
+        let t = Tree::new("lukskeys-copy");
+        t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
+        t.file("/dev/vda2", vec![3u8; 70_000]);
+        let sys = Sys::new(t.root(), Box::new(Opens), true);
+        let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
+        record(&sys, &mut [&mut d], &Value::Null, None);
+        assert_eq!(
+            d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
+            Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1}]"#)
+        );
+        assert!(std::fs::read(t.p("/dev/vda2")).unwrap() == vec![3u8; 70_000]);
     }
 
     /// Another container's crypttab key file is a candidate too; with no

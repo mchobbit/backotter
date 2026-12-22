@@ -574,6 +574,24 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   off, writes restorable.json with `partial`, and ends `RESULT: PARTIAL`,
   exit 3, the backup kept and checked.  The console shows its failure
   screen for exit 3.
+- **What the dump warns of (2026-12-22, the user: option A with all its
+  defaults).** `bko-holt dump` prints each warning on standard error after
+  the layout ("bko-holt dump: warning: ..."), still with exit 0.  Those that
+  say load refuses the dump (`Sys::warn_refused`) are also in the layout's
+  `restore_refused`, `{"text", "accept"}`: `accept` is the load option that
+  answers the refusal, or null; the key is there only with such warnings.
+  `bko-store warnings LAYOUT` sorts them: `refused`, `ask` (the restore
+  needs a decision: it asks about `--leave-out-disk`, and stops, naming the
+  option, without `--accept-empty` or `--accept-luks-defaults`),
+  `warning`, `kept` (advice to keep the LUKS2 header files, which the backup
+  does: log only).  The confirm screen shows the first ten, `--dry-run`'s
+  too; the log has all.  With a `refused` or an `ask` the backup still runs,
+  since its files are worth having, and ends `RESULT: PARTIAL`, exit 3, its
+  snapshot checked and tagged `restore-refused` or `restore-asks`, which
+  RESULT, README.txt and restorable.json (`restore`: `refused` or `asks`)
+  say too, and the restore's list.  `partial:N` still counts unreadable
+  paths only.  What load refuses without any warning in the dump isn't found
+  here: a trial plan at backup time is for later (the user, 02.6).
 - **Closing.** `bko-holt source close --json` at the finishing step and in
   the EXIT trap (whatever stopped the run, after a refused open too); a
   close that fails says so and asks for a reboot of the stick.

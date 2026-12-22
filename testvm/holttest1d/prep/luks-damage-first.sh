@@ -3,8 +3,9 @@
 # the first copy of its header's metadata damaged while the container is open,
 # so that bko-holt dump can't read it (json_error).
 # Any cryptsetup command that reads the header as root repairs this copy from
-# the second one, dump's own luksHeaderBackup too, after dump has read the
-# header: nothing here runs cryptsetup, and udisks, which may, is stopped.
+# the second one (not dump's own, which run on a private copy of the header,
+# holt/src/lukscopy.rs: the undo's "copy 1 still damaged" shows it): nothing
+# here runs cryptsetup, and udisks, which may, is stopped.
 # Damages nothing itself: it leaves /run/ht-luks-damage, which ht1.sh runs
 # last before the dump (its own `cryptsetup status` before that repairs a
 # damaged first copy), and /run/ht-luks-undo, with which ht1.sh puts the

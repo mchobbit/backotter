@@ -425,9 +425,22 @@ fn dump(args: &[String]) -> ExitCode {
     } else {
         bko_holt::other::offline::report(&sys, &disks, &bko_holt::timestamp())
     };
+    // Also in the layout's "warnings": a person who runs dump sees them here,
+    // and a refused dump has no layout.
+    let warnings = || {
+        for w in sys.warnings() {
+            let w: String = bko_holt::redact::scrub_recovery_keys(&w)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            // The layout is written: a closed standard error is no failure.
+            let _ = writeln!(std::io::stderr(), "bko-holt dump: warning: {w}");
+        }
+    };
     let report = match result {
         Ok(r) => r,
         Err(e) => {
+            warnings();
             bko_holt::sys::end_if_stopped(&format!("bko-holt dump: {e}"));
             eprintln!("bko-holt dump: {e}");
             eprint!("{}", report_hint());
@@ -458,5 +471,6 @@ fn dump(args: &[String]) -> ExitCode {
     {
         return ExitCode::from(1);
     }
+    warnings();
     ExitCode::SUCCESS
 }

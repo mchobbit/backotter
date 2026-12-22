@@ -484,12 +484,14 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   so is one whose online re-encryption was interrupted: opening it repairs
   it first, which writes.  Every LUKS volume there is looked at before a
   key is asked for.
-- LVM: a PV by two paths is used by one where serial number and WWN say
-  they are one disk; LVM activates nothing on a PV it sees twice.  A
-  volume group with an exported or foreign one's name is opened and closed
-  with that one's PVs filtered out (LVM's own answer, `--select vg_uuid=`,
-  exits 0 when it matches nothing and passes over a thin pool's hidden
-  LVs).  Two that could both be opened are refused.
+- A PV or LUKS volume by two paths is used by one where the WWN says they
+  are one disk, and a mounted filesystem's other path is covered; else
+  both are named and refused (a dock may give a disk and its copy one
+  serial number).  LVM activates nothing on a PV it sees twice.
+- LVM: a volume group with an exported or foreign one's name is opened and
+  closed with that one's PVs filtered out (LVM's own answer, `--select
+  vg_uuid=`, exits 0 when it matches nothing and passes over a thin pool's
+  hidden LVs).  Two that could both be opened are refused.
 - Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
   type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
   `--allow-uncovered`.
@@ -794,6 +796,8 @@ it, python) does the layout work.  In the order the restore runs:
 - **PARTIAL and degraded marks.**  The list and the newest backup's line say
   "degraded source: NAME" for a `degraded:NAME` tag and "PARTIAL: N file(s)
   missing" for `partial:N`; the confirm screen and RESULT say it again.
+  `restore-refused` and `restore-asks` are said in the list (stick-backup.md,
+  "What the dump warns of").
 - **D2, a degraded source.**  The opener's document comes from the snapshot
   (/.bko-holt/source-open.json; absent is fine).  `bko-stick-stacks heal`
   writes two layouts.  The healthy one adds a disk for each missing member: a

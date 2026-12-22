@@ -856,7 +856,16 @@ fn steamos_other_slot_not_cleanly_unmounted() {
             && text.contains("it isn't read"),
         "{text}"
     );
-    assert_eq!(w, vec![text.to_string()]);
+    // load refuses a dump without it, and the dump says so.
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert_eq!(w[0], text);
+    assert!(
+        w[1].starts_with("SteamOS: var-B couldn't be read, so "),
+        "{w:?}"
+    );
+    assert_eq!(super::refusals(&v), vec![(w[1].clone(), None)]);
+    let p = plan(&v, &[]).problems;
+    assert!(has(&p, "SteamOS: the dump couldn't read var-B ("), "{p:?}");
     let calls = calls.borrow();
     assert!(
         !calls
@@ -1173,6 +1182,26 @@ fn steamos_found_only_by_roles() {
         .unwrap()
         .put("partlabel", "root");
     assert!(crate::steamos::find(&disks).is_none());
+    // load refuses such a layout whatever it is given: the dump marks it.
+    let t = Tree::new("steamos-no-roles");
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    assert!(crate::steamos::read(&sys, Some("steamos"), &disks).is_none());
+    let r = Value::from(sys.restore_refused().unwrap());
+    let r = r.as_array().unwrap();
+    assert!(
+        r.len() == 1
+            && s(&r[0], &["text"]).contains("refuses this one")
+            && r[0].get("accept") == Some(&Value::Null),
+        "{r:?}"
+    );
+    let mut v = v;
+    *v.at_mut(&["storage", "disks"]).unwrap() = Value::Arr(disks);
+    v.at_mut(&["boot"]).unwrap().put("steamos", Value::Null);
+    let p = plan(&v, &[]).problems;
+    assert!(
+        has(&p, "SteamOS: / wasn't on a partition named rootfs-A"),
+        "{p:?}"
+    );
 }
 
 /// The load plan of V: vda onto vdb.
@@ -2324,6 +2353,35 @@ fn steamos_dump_warns_of_another_disk() {
     put(&mut img, 0, &ext4(0x90, "games", false));
     t.disk("vdb", "254:16", &img, 512);
     assert!(warned(&dump()));
+    let accept = |v: &Value| {
+        let r = super::refusals(v);
+        assert_eq!(r.len(), 1, "{r:?}");
+        r[0].clone().1
+    };
+    assert_eq!(accept(&dump()).as_deref(), Some("--leave-out-disk"));
+    // One with a ZFS vdev load can't leave out: no option named.
+    let cfg = Obj::new()
+        .set("name", "tank")
+        .set("pool_guid", 7u64)
+        .set("guid", 8u64)
+        .build();
+    let img = crate::probe::zfs::pack::vdev(4 * super::MIB, &cfg);
+    t.disk("vdb", "254:16", &img, 512);
+    let v = dump();
+    assert_eq!(
+        s(&v, &["storage", "disks", "1", "content", "type"]),
+        "zfs_member"
+    );
+    assert_eq!(accept(&v), None);
+    let text = super::refusals(&v)[0].clone().0;
+    assert!(
+        !text.contains("--leave-out-disk") && text.contains("--only-disk vda"),
+        "{text}"
+    );
+    let x = crate::load::layout::Layout::from_json(v)
+        .unwrap()
+        .leave_out_disks(&["vdb".to_string()]);
+    assert!(has(&x.problems, "a ZFS pool's vdev"), "{:?}", x.problems);
 }
 
 /// A boot record's own loader, in the dump: a program on that slot's efi

@@ -29,9 +29,9 @@ PROGRAM = "bko-holt dump"
 
 
 def normalize(o):
-    """O without VOLATILE keys and `warnings` (compared on their own), recursively."""
+    """O without VOLATILE keys and `warnings` (compared on their own; `restore_refused` repeats some), recursively."""
     if isinstance(o, dict):
-        return {k: normalize(v) for k, v in o.items() if k not in VOLATILE and k != "warnings"}
+        return {k: normalize(v) for k, v in o.items() if k not in VOLATILE and k not in ("warnings", "restore_refused")}
     if isinstance(o, list):
         return [normalize(x) for x in o]
     return o

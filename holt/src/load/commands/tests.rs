@@ -17069,6 +17069,51 @@ fn an_opal_container_luksformat_takes_is_planned_as_ever() {
     assert_eq!(luks_formats(&plan(&opal_luks("crypt", Some("aes-xts-plain64"), Some(768))).0), 1);
 }
 
+/// cipher_null takes any key size (tried: 1024 bits), OPAL's 512 and 768 too.
+#[test]
+fn an_opal_container_of_cipher_null_is_planned() {
+    for bits in [512, 768] {
+        let b = built_from(&opal_luks("hw-opal-crypt", Some("cipher_null-ecb"), Some(bits)), &["--key-file", "data=/k/pw"]);
+        assert!(b.problems.is_empty(), "{bits}: {:?}", b.problems);
+        let f = luks_format_of(&b).join(" ");
+        assert!(f.contains("--cipher=cipher_null-ecb") && f.contains(&format!("--key-size={bits}")), "{f}");
+    }
+}
+
+/// A container with inline integrity (cryptsetup 2.8's `inline-hw-tags`):
+/// where luksFormat without --integrity refuses it, the plan does; one it
+/// takes, and any container without that requirement, is planned as ever.
+#[test]
+fn an_inline_integrity_container_luksformat_refuses_is_refused_at_plan_time() {
+    let layout = |cipher: &str, bits: u64, req: &str| {
+        opal_luks("crypt", Some(cipher), Some(bits)).replace(r#""mandatory": ["opal"]"#, &format!(r#""mandatory": [{req}]"#))
+    };
+    let build = |j: &str| built_from(j, &["--key-file", "data=/k/pw"]);
+    let inline = r#""inline-hw-tags""#;
+    for (cipher, bits, why) in [
+        ("aes-xts-plain64", 768, "768 bits"),
+        ("aes-cbc-essiv:sha256", 512, "512 bits"),
+        ("aes-gcm-random", 256, "aes-gcm-random, works only with integrity"),
+        ("aes-xts-random", 768, "aes-xts-random, works only with integrity"),
+    ] {
+        let b = build(&layout(cipher, bits, inline));
+        let p = b.coded_problems().0;
+        assert_eq!(p.len(), 1, "{cipher} {bits}: {:?}", b.problems);
+        assert_eq!(p[0].code.as_str(), "luks_inline_integrity", "{}", p[0].text);
+        assert!(p[0].fields.iter().any(|(k, v)| *k == "dev" && v.as_str() == Some("vda2")));
+        for want in ["vda2", why, "after the disk is wiped", "without --integrity"] {
+            assert!(p[0].text.contains(want), "{want}: {}", p[0].text);
+        }
+        assert!(!every_command(&b).contains("luksFormat"), "{cipher} {bits}");
+        let b = build(&layout(cipher, bits, ""));
+        assert!(b.problems.is_empty(), "{cipher} {bits}: {:?}", b.problems);
+        assert_eq!(luks_formats(&every_command(&b)), 1);
+    }
+    let (a, b) = (build(&layout("aes-xts-plain64", 512, inline)), build(&layout("aes-xts-plain64", 512, "")));
+    assert!(a.problems.is_empty(), "{:?}", a.problems);
+    assert_eq!(every_command(&a), every_command(&b));
+}
+
 fn luks_formats(commands: &str) -> usize {
     commands.matches("cryptsetup luksFormat").count()
 }

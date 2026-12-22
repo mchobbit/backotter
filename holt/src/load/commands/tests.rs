@@ -14180,11 +14180,15 @@ fn data_content(header: &str) -> String {
 /// `bios_mbr` with vda2, its swap, a LUKS2 data container instead: open as
 /// `data`, its ext4 on dm-0 at /srv, its crypttab line's key field `key`.
 fn data_luks(header: &str, key: Option<&str>, options: &[&str]) -> String {
-    let t = swapped(&sample::bios_mbr(), BIOS_SWAP, &data_content(header));
+    let t = swapped(
+        &sample::bios_mbr(),
+        BIOS_SWAP,
+        &format!(r#""size_bytes": 1999634432, {}"#, data_content(header)),
+    );
     let t = swapped(
         &t,
         r#""dm_devices": []"#,
-        r#""dm_devices": [{"name": "dm-0", "kind": "dm", "size_bytes": 1982857216, "slaves": ["vda2"], "holders": [],
+        r#""dm_devices": [{"name": "dm-0", "kind": "dm", "size_bytes": 1982857216, "logical_sector_size": 512, "slaves": ["vda2"], "holders": [],
             "content": {"type": "ext4", "usage": "filesystem", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "label": null, "block_size": 4096, "blocks": 484096, "size_bytes": 1982857216, "blocks_per_group": 32768, "inode_size": 256, "free_blocks": 400000, "features": ["has_journal", "extent", "64bit"]},
             "dm": {"dm_name": "data", "mapper_path": "/dev/mapper/data", "target": "crypt", "crypt_type": "LUKS2"}}]"#,
     );
@@ -16353,7 +16357,7 @@ fn luks2_with_unread_metadata_is_refused_unless_the_defaults_are_accepted() {
     assert_eq!((p.len(), n.len(), b.problems.len()), (1, 0, 1), "{:?}", b.problems);
     assert_eq!(
         p[0].text,
-        "vda2: the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so what it was made with isn't known: its cipher, key size, sector size, data offset, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards); load would make it anew on /dev/vdb2 with cryptsetup's defaults instead (its UUID, label and subsystem are known, and kept); check that header on the source (cryptsetup luksDump), then dump and back up again, or give --accept-luks-defaults vda2 to restore with cryptsetup's defaults"
+        "vda2: the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so what it was made with isn't known: its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards); load would make it anew on /dev/vdb2 with cryptsetup's defaults instead (its UUID, label and subsystem are known, and kept; its data offset and sector size are worked out from the opened container's); check that header on the source (cryptsetup luksDump), then dump (with --keep-luks-header vda2 its own header is written back) and back up again, or give --accept-luks-defaults vda2 to restore with cryptsetup's defaults"
     );
     let field = |k: &str| {
         p[0].fields
@@ -16371,7 +16375,7 @@ fn luks2_with_unread_metadata_is_refused_unless_the_defaults_are_accepted() {
     assert_eq!(n.len(), 1, "{:?}", a.notes);
     assert_eq!(
         n[0].text,
-        "--accept-luks-defaults: vda2 (/dev/vdb2): the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so it is made with cryptsetup's defaults: the source's cipher, key size, sector size, data offset, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards) aren't kept"
+        "--accept-luks-defaults: vda2 (/dev/vdb2): the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so it is made with cryptsetup's defaults: the source's cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards) aren't kept; its data offset (16777216 bytes) and sector size (512) are worked out from the opened container's"
     );
     assert_eq!(every_step(&a), every_step(&b));
     assert_eq!(a.notes.len(), b.notes.len() + 1);
@@ -16382,6 +16386,8 @@ fn luks2_with_unread_metadata_is_refused_unless_the_defaults_are_accepted() {
             "luksFormat",
             "--batch-mode",
             "--type=luks2",
+            "--sector-size=512",
+            "--offset=32768",
             "--luks2-metadata-size=16384",
             "--subsystem=tagged",
             &format!("--uuid={DATA_UUID}"),
@@ -16407,9 +16413,9 @@ fn luks2_unread_for_its_header_size_is_made_with_the_default_one() {
     let f = luks_format_of(&b);
     assert!(!f.iter().any(|x| x.starts_with("--luks2-metadata-size")), "{f:?}");
     let n = luks_unread_of(&b).1;
-    assert!(n[0].text.ends_with(" aren't kept, nor its header's size (recorded as 999, which cryptsetup makes none of)"), "{}", n[0].text);
+    assert!(n[0].text.contains(" aren't kept, nor its header's size (recorded as 999, which cryptsetup makes none of); its data offset (16777216 bytes)"), "{}", n[0].text);
     for (h, ok) in [(0, false), (8192, false), (16384, true), (24576, false), (4 << 20, true), (8 << 20, false)] {
-        assert_eq!(luks2_header_size_ok(h), ok, "{h}");
+        assert_eq!(crate::load::luksunread::header_size_ok(h), ok, "{h}");
     }
 }
 
@@ -16447,46 +16453,361 @@ fn luks2_with_unread_metadata_on_an_lv_is_named_as_the_lv() {
     }
 }
 
-/// What the refusal leaves alone: metadata that was read, LUKS1, and a
-/// header the dump kept, which is written back whole.  There the flag names
-/// nothing, and says so.
+/// What the refusal leaves alone: metadata that was read, and LUKS1.  There
+/// the flag names nothing, and says so.
 #[test]
-fn luks_with_read_metadata_or_a_kept_header_is_not_refused() {
+fn luks_with_read_metadata_or_luks1_is_not_refused() {
     let read = format!(
         r#", "header_size": 16384, "keyslots_size": 16744448, "segments": [{{"id": "0", "type": "crypt", "offset": "16777216", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 4096}}], "keyslots": [{ARGON2_SLOT0}], "config_flags": ["allow-discards"]"#
     );
     let read = data_luks(&read, None, &["luks"]);
     let null = data_luks(r#", "json_error": null"#, None, &["luks"]);
     let luks1 = data_luks(LUKS2_UNREAD, None, &["luks"]).replacen(r#""version": "2""#, r#""version": "1""#, 1);
-    let mut kept = crate::json::parse(&data_luks(LUKS2_UNREAD, None, &["luks"])).unwrap();
-    kept.at_mut(&["storage"]).unwrap().put(
-        "luks_headers",
-        crate::json::parse(&format!(
-            r#"[{{"device": "vda2", "uuid": "{DATA_UUID}", "file": "luks2-header-{DATA_UUID}.img", "bytes": 16777216, "sha256": "{}"}}]"#,
-            "0".repeat(64)
-        ))
-        .unwrap(),
-    );
-    let kept = kept.compact();
-    for (what, j) in [("read", &read), ("null", &null), ("luks1", &luks1), ("kept", &kept)] {
+    for (what, j) in [("read", &read), ("null", &null), ("luks1", &luks1)] {
         assert!(what != "luks1" || j.contains(r#""version": "1""#));
-        let key = ["--key-file", "data=/k/pw"];
-        let b = built_from(j, &key);
+        let v = crate::json::parse(j).unwrap();
+        assert!(crate::load::luksunread::completed(&v, &unread_opts(&[])).is_none(), "{what}");
+        let b = built_from(j, &[]);
         let (p, n) = luks_unread_of(&b);
-        assert!(p.is_empty() && n.is_empty(), "{what}: {:?} {:?}", b.problems, b.notes);
-        assert_eq!(every_command(&b).contains("luksHeaderRestore"), what == "kept", "{what}");
-        let g = built_from(j, &[key[0], key[1], "--accept-luks-defaults", "vda2"]);
+        assert!(p.is_empty() && n.is_empty() && b.problems.is_empty(), "{what}: {:?} {:?}", b.problems, b.notes);
+        let g = built_from(j, &["--accept-luks-defaults", "vda2"]);
         assert_eq!(every_step(&g), every_step(&b), "{what}");
-        assert_eq!(g.problems.len(), b.problems.len() + 1, "{what}: {:?}", g.problems);
-        assert!(
-            g.problems.iter().any(|x| x == "--accept-luks-defaults vda2: not a LUKS2 container load makes anew whose header metadata the dump couldn't read; this layout has none"),
-            "{what}: {:?}",
-            g.problems
+        assert_eq!(
+            g.problems,
+            ["--accept-luks-defaults vda2: not a LUKS2 container load makes anew whose header metadata the dump couldn't read; this layout has none"],
+            "{what}"
         );
     }
     // Another name beside one that is: those it can be.
     let b = built_from(&data_luks(LUKS2_UNREAD, None, &["luks"]), &["--accept-luks-defaults", "vda1"]);
     assert!(b.problems.iter().any(|x| x.starts_with("--accept-luks-defaults vda1: ") && x.ends_with("; those are vda2")), "{:?}", b.problems);
+}
+
+fn unread_opts(extra: &[&str]) -> Options {
+    let mut a = vec!["l.json".to_string()];
+    a.extend(extra.iter().map(ToString::to_string));
+    match crate::load::parse_args(&a).unwrap() {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    }
+}
+
+/// `built_from`, of the layout as `load::run` completes it.
+fn built_completed(json: &str, extra: &[&str]) -> Built {
+    let v = crate::json::parse(json).unwrap();
+    match crate::load::luksunread::completed(&v, &unread_opts(extra)) {
+        Some(c) => built_from(&c.compact(), extra),
+        None => built_from(json, extra),
+    }
+}
+
+/// `data_luks` with HEADER, whose LUKS2 header the dump kept: its file, of
+/// BYTES, in DIR (none written: MISSING).
+fn data_luks_kept(header: &str, dir: &std::path::Path, bytes: &[u8], missing: bool) -> String {
+    let file = format!("luks2-header-{DATA_UUID}.img");
+    if !missing {
+        std::fs::write(dir.join(&file), bytes).unwrap();
+    }
+    let mut v = crate::json::parse(&data_luks(header, None, &["luks"])).unwrap();
+    v.at_mut(&["storage"]).unwrap().put(
+        "luks_headers",
+        crate::json::parse(&format!(
+            r#"[{{"device": "vda2", "luks_uuid": "{DATA_UUID}", "file": "{file}", "bytes": {}, "sha256": "{}"}}]"#,
+            bytes.len(),
+            crate::bytes::sha256_hex(bytes)
+        ))
+        .unwrap(),
+    );
+    v.compact()
+}
+
+const KEPT_JSON: &str = r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":""}}},"tokens":{},"segments":{"0":{"type":"crypt","offset":"8388608","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}},"digests":{},"config":{"json_size":"12288","keyslots_size":"8355840"}}"#;
+
+/// The adversarial review's S2-1: a kept header whose metadata the dump
+/// couldn't read is written back as any other, what its volume key would
+/// bring back cleared from where the header's own file says the data
+/// starts: the plan is the same as with the metadata read.  The opened
+/// container's size isn't asked (here it says 16 MiB, the header 8).
+#[test]
+fn a_kept_header_of_unread_metadata_is_read_from_its_file() {
+    let t = crate::testutil::TempDir::new("kept-unread");
+    let dir = t.path().to_str().unwrap().to_string();
+    let extra = ["--luks-header-dir", &dir, "--key-file", "data=/k/pw"];
+    let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
+    for first_whole in [true, false] {
+        let file = crate::luksheader::sample::backup(DATA_UUID, KEPT_JSON, first_whole);
+        let want = built_completed(&data_luks_kept(read, t.path(), &file, false), &extra);
+        assert!(want.problems.is_empty(), "{:?}", want.problems);
+        let j = data_luks_kept(LUKS2_UNREAD, t.path(), &file, false);
+        let got = built_completed(&j, &extra);
+        assert!(got.problems.is_empty(), "{:?}", got.problems);
+        assert_eq!(every_step(&got), every_step(&want));
+        let c = every_command(&got);
+        assert!(c.contains("luksHeaderRestore") && !c.contains("luksFormat"), "{c}");
+        assert!(luks_unread_of(&got).1.is_empty());
+        // Nothing to accept.
+        let mut flag = extra.to_vec();
+        flag.extend(["--accept-luks-defaults", "vda2"]);
+        let f = built_completed(&j, &flag);
+        assert_eq!(every_step(&f), every_step(&want));
+        assert!(f.problems.len() == 1 && f.problems[0].ends_with("this layout has none"), "{:?}", f.problems);
+    }
+}
+
+/// The kept file not there, or not the one the dump kept: that alone is
+/// said, with the flag too, which is no answer to it.
+#[test]
+fn a_kept_header_of_unread_metadata_needs_its_file() {
+    let t = crate::testutil::TempDir::new("kept-unread-gone");
+    let dir = t.path().to_str().unwrap().to_string();
+    let file = crate::luksheader::sample::backup(DATA_UUID, KEPT_JSON, true);
+    let j = data_luks_kept(LUKS2_UNREAD, t.path(), &file, true);
+    for flag in [&[][..], &["--accept-luks-defaults", "vda2"]] {
+        let mut extra = vec!["--luks-header-dir", &dir, "--key-file", "data=/k/pw"];
+        extra.extend(flag);
+        let b = built_completed(&j, &extra);
+        assert!(b.problems.len() == 1 && b.problems[0].starts_with("vda2: the LUKS2 header the dump kept: "), "{:?}", b.problems);
+        assert!(!every_command(&b).contains("luksFormat"));
+    }
+}
+
+/// The kept file's own metadata can't be read either: the coded refusal,
+/// which the flag turns into a container made anew, the header not written
+/// back.
+#[test]
+fn a_kept_header_nothing_can_read_is_made_anew_only_on_the_flag() {
+    let t = crate::testutil::TempDir::new("kept-unread-both");
+    let dir = t.path().to_str().unwrap().to_string();
+    let mut whole = crate::luksheader::sample::backup(DATA_UUID, KEPT_JSON, false);
+    whole[16384 + 4096] ^= 1;
+    let no_segment = crate::luksheader::sample::backup(DATA_UUID, r#"{"segments":{}}"#, true);
+    let other = crate::luksheader::sample::backup("0b0b0b0b-0000-4000-8000-000000000009", KEPT_JSON, true);
+    for (file, why) in [
+        (&whole, "neither copy of the header in its file is whole"),
+        (&no_segment, "doesn't say where its data starts"),
+        (&other, "has another UUID"),
+    ] {
+        let j = data_luks_kept(LUKS2_UNREAD, t.path(), file, false);
+        let dir = ["--luks-header-dir", &dir];
+        let b = built_completed(&j, &dir);
+        let (p, _) = luks_unread_of(&b);
+        assert!(p.len() == 1 && b.problems.len() == 1, "{:?}", b.problems);
+        assert!(p[0].text.contains(why) && p[0].text.contains("isn't written back"), "{}", p[0].text);
+        let c = every_command(&b);
+        assert!(!c.contains("luksHeaderRestore") && !c.contains("luksFormat"), "{c}");
+        let a = built_completed(&j, &[dir[0], dir[1], "--accept-luks-defaults", "vda2"]);
+        assert!(a.problems.is_empty(), "{:?}", a.problems);
+        assert!(luks_unread_of(&a).1[0].text.contains("isn't written back"));
+        let f = luks_format_of(&a);
+        assert!(f.contains(&"--offset=32768".to_string()) && f.contains(&"--sector-size=512".to_string()), "{f:?}");
+        assert!(!every_command(&a).contains("luksHeaderRestore"));
+    }
+}
+
+/// The adversarial review's S2-2: made anew, the container gets the data
+/// offset and sector size of the one that was opened, so what was in it
+/// fits; and where the dump can't show them, the flag is refused, before
+/// anything is wiped.
+#[test]
+fn luks2_unread_keeps_its_offset_and_sector_size_or_is_refused() {
+    let base = data_luks(LUKS2_UNREAD, None, &["luks"]);
+    let flag = ["--accept-luks-defaults", "vda2"];
+    // A 4 MiB offset, 4096-byte sectors.
+    let j = swapped(&base, r#""size_bytes": 1982857216, "logical_sector_size": 512"#, r#""size_bytes": 1995440128, "logical_sector_size": 4096"#);
+    for b in [built_from(&j, &flag), built_completed(&j, &flag)] {
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let f = luks_format_of(&b);
+        assert!(f.contains(&"--offset=8192".to_string()) && f.contains(&"--sector-size=4096".to_string()), "{f:?}");
+    }
+    let dm = r#""size_bytes": 1982857216, "logical_sector_size": 512, "slaves": ["vda2"]"#;
+    for (what, to) in [
+        ("no sector size", r#""size_bytes": 1982857216, "slaves": ["vda2"]"#),
+        ("no size", r#""logical_sector_size": 512, "slaves": ["vda2"]"#),
+        ("no header room", r#""size_bytes": 1999110144, "logical_sector_size": 512, "slaves": ["vda2"]"#),
+        ("as big as the device", r#""size_bytes": 1999634432, "logical_sector_size": 512, "slaves": ["vda2"]"#),
+        ("bigger than it", r#""size_bytes": 2999634432, "logical_sector_size": 512, "slaves": ["vda2"]"#),
+        ("not whole 4 KiB", r#""size_bytes": 1982856704, "logical_sector_size": 512, "slaves": ["vda2"]"#),
+        ("another container", r#""size_bytes": 1982857216, "logical_sector_size": 512, "slaves": ["vda2"], "dm": {"dm_name": "data", "mapper_path": "/dev/mapper/data", "target": "crypt", "crypt_type": "LUKS2", "luks_uuid": "0b0b0b0b-0000-4000-8000-000000000009"}"#),
+    ] {
+        let j = swapped(&base, dm, to);
+        for extra in [&[][..], &flag] {
+            let b = built_completed(&j, extra);
+            let (p, n) = luks_unread_of(&b);
+            assert!(p.len() == 1 && n.is_empty(), "{what}: {:?}", b.problems);
+            assert!(p[0].text.contains("--accept-luks-defaults can't make it"), "{what}: {}", p[0].text);
+            assert!(p[0].fields.iter().any(|(k, v)| k == "accept" && v.as_bool() == Some(false)), "{what}");
+        }
+    }
+}
+
+/// The corpus's dumps with a LUKS2 container, by guest.
+fn luks2_dumps() -> Vec<(String, crate::json::Value)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let e = e.unwrap();
+        let Ok(t) = std::fs::read_to_string(e.path().join("src.json")) else { continue };
+        if !t.contains("crypto_LUKS") {
+            continue;
+        }
+        out.push((e.file_name().to_string_lossy().into_owned(), crate::json::parse(&t).unwrap()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(out.len() >= 15, "{}", out.len());
+    out
+}
+
+/// V with the metadata of its LUKS2 containers unread, as probe/luks.rs
+/// leaves a JSON area it can't parse; their names and contents before.
+fn unread_metadata(v: &crate::json::Value) -> (crate::json::Value, Vec<(String, crate::json::Value)>) {
+    fn go(v: &mut crate::json::Value, was: &mut Vec<(String, crate::json::Value)>) {
+        let name = v.get_str("name").unwrap_or_default().to_string();
+        if let Some(c) = v.get_mut("content") {
+            if c.get_str("type") == Some("crypto_LUKS") && c.get_str("version") == Some("2") && c.at(&["segments", "0"]).is_some() {
+                was.push((name, c.clone()));
+                if let crate::json::Value::Obj(kv) = c {
+                    kv.retain(|(k, _)| {
+                        !["segments", "keyslots", "tokens", "digest_hashes", "json_size", "keyslots_size", "config_flags", "config_requirements"].contains(&k.as_str())
+                    });
+                }
+                c.put("json_error", "unexpected character at 0");
+            }
+        }
+        if let crate::json::Value::Obj(kv) = v {
+            for (k, x) in kv {
+                if k != "content" {
+                    go(x, was);
+                }
+            }
+        } else if let crate::json::Value::Arr(a) = v {
+            for x in a {
+                go(x, was);
+            }
+        }
+    }
+    let mut out = v.clone();
+    let mut was = Vec::new();
+    go(out.at_mut(&["storage"]).unwrap(), &mut was);
+    (out, was)
+}
+
+/// Every LUKS2 container of the corpus has the data offset and sector size
+/// its opened device tells (`luksunread::geometry`).
+#[test]
+fn the_corpus_containers_geometry_is_what_their_headers_say() {
+    let mut n = 0;
+    for (guest, v) in luks2_dumps() {
+        let (bad, was) = unread_metadata(&v);
+        for (dev, c) in was {
+            let seg = c.at(&["segments", "0"]).unwrap();
+            let want = (num(seg, "offset").unwrap(), num(seg, "sector_size").unwrap());
+            assert_eq!(crate::load::luksunread::geometry(&bad, &dev), Ok(want), "{guest} {dev}");
+            n += 1;
+        }
+    }
+    assert!(n >= 13, "{n}");
+}
+
+/// S2-1 on the corpus: with their kept headers' metadata unread by the
+/// dump, Ubuntu Core, deepin and GNOME OS plan the same commands as with it.
+/// The others' containers, made anew on the flag, keep offset and sector
+/// size, and lose only what the note names.
+#[test]
+fn corpus_containers_of_unread_metadata_plan_as_they_were() {
+    let t = crate::testutil::TempDir::new("corpus-unread");
+    let dir = t.path().to_str().unwrap();
+    let (mut kept, mut made) = (vec![], vec![]);
+    for (guest, mut v) in luks2_dumps() {
+        let headers = v.at(&["storage", "luks_headers"]).and_then(crate::json::Value::as_array).map_or(0, |a| a.len());
+        let (_, was) = unread_metadata(&v);
+        for i in 0..headers {
+            let at = i.to_string();
+            let h = v.at_mut(&["storage", "luks_headers", &at]).unwrap();
+            let (_, c) = was.iter().find(|(d, _)| h.get_str("device") == Some(d)).unwrap();
+            let seg = c.at(&["segments", "0"]).unwrap();
+            let json = format!(
+                r#"{{"keyslots":{{}},"tokens":{{}},"segments":{{"0":{{"type":"crypt","offset":"{}","size":"dynamic","encryption":"aes-xts-plain64","sector_size":{}}}}},"digests":{{}},"config":{{"json_size":"12288","keyslots_size":"{}"}}}}"#,
+                num(seg, "offset").unwrap(),
+                num(seg, "sector_size").unwrap(),
+                num(c, "keyslots_size").unwrap()
+            );
+            let b = crate::luksheader::sample::backup(c.get_str("uuid").unwrap(), &json, false);
+            std::fs::write(t.path().join(h.get_str("file").unwrap()), &b).unwrap();
+            h.put("sha256", crate::bytes::sha256_hex(&b));
+        }
+        let (bad, _) = unread_metadata(&v);
+        if was.is_empty() {
+            continue;
+        }
+        let mut extra = vec!["--luks-header-dir".to_string(), dir.to_string()];
+        for d in Layout::from_json(v.clone()).unwrap().arr(&["storage", "dm_devices"]) {
+            if d.at(&["dm", "target"]).and_then(crate::json::Value::as_str) == Some("crypt") {
+                extra.extend(["--key-file".into(), format!("{}=/k/pw", d.str_at(&["dm", "dm_name"]).unwrap())]);
+            }
+        }
+        let mut accept = extra.clone();
+        if headers == 0 {
+            for (d, _) in &was {
+                accept.extend(["--accept-luks-defaults".into(), d.clone()]);
+            }
+        }
+        // Every disk onto one of another name.
+        let plan = |v: &crate::json::Value, a: &[String]| {
+            let o = unread_opts(&a.iter().map(String::as_str).collect::<Vec<_>>());
+            let l = Layout::from_json(crate::load::luksunread::completed(v, &o).unwrap_or_else(|| v.clone())).unwrap();
+            let pairs = l.disks.iter().enumerate().map(|(i, d)| (d.name.clone(), format!("sd{}", char::from(b'k' + u8::try_from(i).unwrap())))).collect();
+            build(&l, &o, &Mapping { pairs, ..Mapping::default() })
+        };
+        let (want, got) = (plan(&v, &extra), plan(&bad, &accept));
+        if headers > 0 {
+            assert_eq!(got.problems, want.problems, "{guest}");
+            assert_eq!(every_command(&got), every_command(&want), "{guest}");
+            assert!(every_command(&got).contains("luksHeaderRestore"), "{guest}");
+            kept.push(guest);
+            continue;
+        }
+        assert_eq!(got.problems, want.problems, "{guest}");
+        let formats = |b: &Built| {
+            every_command(b)
+                .lines()
+                .filter(|l| l.contains(" luksFormat ") && l.contains("--type=luks2"))
+                .map(|l| l.split(' ').filter(|w| ["--offset=", "--sector-size=", "--uuid=", "--luks2-metadata-size="].iter().any(|p| w.starts_with(p))).map(str::to_string).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(formats(&got), formats(&want), "{guest}");
+        assert!(formats(&got).iter().all(|f| f.len() == 4), "{guest}: {:?}", formats(&got));
+        made.push(guest);
+    }
+    for g in ["deepin25", "gnomeos51-tpm", "uc24-fde"] {
+        assert!(kept.iter().any(|k| k == g), "{kept:?}");
+    }
+    assert!(made.len() >= 8, "{made:?}");
+}
+
+/// --fit-largest resizes an unread container as it does one that was read:
+/// from the same data offset.
+#[test]
+fn an_unread_container_is_fitted_as_a_read_one() {
+    use crate::load::fit::{By, Target, fit_each};
+    let mut n = 0;
+    for (guest, v) in luks2_dumps() {
+        let (bad, was) = unread_metadata(&v);
+        if was.is_empty() || v.at(&["storage", "luks_headers"]).is_some() {
+            continue;
+        }
+        let bad = crate::load::luksunread::completed(&bad, &unread_opts(&[])).unwrap();
+        let to: Vec<(Target, By)> = Layout::from_json(v.clone())
+            .unwrap()
+            .disks
+            .iter()
+            .map(|d| (Target { disk: d.name.clone(), path: format!("/dev/{}", d.name), size_bytes: d.size_bytes + (8 << 30) }, By::Fill))
+            .collect();
+        let (a, b) = (fit_each(&v, &to), fit_each(&bad, &to));
+        let texts = |f: &crate::load::fit::Fit| (f.problems.iter().map(|p| p.text.clone()).collect::<Vec<_>>(), f.notes.iter().map(|p| p.text.clone()).collect::<Vec<_>>());
+        assert_eq!(texts(&a), texts(&b), "{guest}");
+        n += usize::from(b.v.is_some());
+    }
+    assert!(n >= 5, "{n}");
 }
 
 /// Audit mut-6: `UPDATE_INITRAMFS_RESUME` has no trap.  Stopped while

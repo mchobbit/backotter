@@ -486,6 +486,79 @@ fn luks_magic(p: &std::path::Path) -> bool {
         && magic == *b"LUKS\xba\xbe"
 }
 
+/// The content (as the dump's, probe/luks.rs) of the LUKS2 header in the
+/// backup file at PATH, for a dump that couldn't read the device's own:
+/// from the newer of its two copies whose checksum is right, as cryptsetup
+/// picks it.  UUID is the one the dump has.  Err: why it can't be read.
+/// PATH is `check_file`'s, already found to be the header the dump kept.
+pub(crate) fn read_kept(path: &str, uuid: Option<&str>) -> Result<Value, String> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    // Both copies, of 4 MiB at most each.
+    std::fs::File::open(path)
+        .and_then(|f| f.take(8 << 20).read_to_end(&mut b))
+        .map_err(|e| format!("{path}: {e}"))?;
+    let mut best: Option<(u64, &[u8])> = None;
+    // The second copy is where the first ends: at one of the header's sizes.
+    for at in std::iter::once(0).chain((14..=22).map(|n| 1_usize << n)) {
+        let Some(copy) = header_copy(&b, at) else {
+            continue;
+        };
+        let seq = crate::bytes::be64(copy, 16);
+        if best.is_none_or(|(s, _)| seq > s) {
+            best = Some((seq, copy));
+        }
+    }
+    let (_, copy) = best.ok_or("neither copy of the header in its file is whole")?;
+    let mut img = b"LUKS\xba\xbe".to_vec();
+    img.extend_from_slice(copy.get(6..).unwrap_or(&[]));
+    img.extend_from_slice(b"SKUL\xba\xbe");
+    let c = crate::probe::luks::probe(&crate::bytes::MemSource(img))
+        .ok_or("its file has no LUKS2 header")?
+        .to_json();
+    if let Some(e) = c.get("json_error") {
+        return Err(format!("the header in its file: {}", e.compact()));
+    }
+    if uuid.is_none() || c.get_str("uuid") != uuid {
+        return Err("the header in its file has another UUID".into());
+    }
+    // Where every segment starts is what this is read for.
+    let segs = c.get("segments").and_then(Value::as_array);
+    let known = |g: &Value| {
+        g.get_str("offset")
+            .and_then(|o| o.parse::<u64>().ok())
+            .is_some_and(|o| o % 512 == 0)
+    };
+    if !segs.is_some_and(|s| !s.is_empty() && s.iter().all(known)) {
+        return Err("the header in its file doesn't say where its data starts".into());
+    }
+    Ok(c)
+}
+
+/// The copy of a LUKS2 header at AT of B, its binary header and JSON area,
+/// when it is whole: its magic, version, size and own offset, and its
+/// SHA-256 (cryptsetup's only choice unless told another) right.
+fn header_copy(b: &[u8], at: usize) -> Option<&[u8]> {
+    use crate::bytes::{be16, be64, sub};
+    let h = b.get(at..)?;
+    let magic: &[u8] = if at == 0 { b"LUKS\xba\xbe" } else { b"SKUL\xba\xbe" };
+    let size = usize::try_from(be64(h, 8)).ok()?;
+    if sub(h, 0, 6) != magic
+        || be16(h, 6) != 2
+        || !(16 << 10..=4 << 20).contains(&size)
+        || (at != 0 && size != at)
+        || usize::try_from(be64(h, 256)).ok()? != at
+        || crate::bytes::cstr(sub(h, 72, 32)) != "sha256"
+    {
+        return None;
+    }
+    let copy = h.get(..size)?;
+    // The checksum is of the copy with its own field zero.
+    let mut sum = copy.to_vec();
+    sum.get_mut(448..512)?.fill(0);
+    (crate::bytes::sha256(&sum).as_slice() == sub(copy, 448, 32)).then_some(copy)
+}
+
 /// Whether the file at PATH is the header the dump kept (its SHA-256):
 /// None when it is, else why not.  Hashed a MiB at a time, never held
 /// whole (ext-audit 015); a link at PATH is followed, as ever.  Only a
@@ -527,6 +600,35 @@ pub fn check_file(path: &str, h: &Value) -> Option<String> {
             "{path} isn't the header the dump kept (its SHA-256 differs)"
         )),
         Ok(_) => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod sample {
+    /// The start of what luksHeaderBackup writes for a header of 16 KiB
+    /// copies with JSON as their metadata, both checksums right; without
+    /// `FIRST_WHOLE`, the first copy's JSON area is damaged after.
+    pub(crate) fn backup(uuid: &str, json: &str, first_whole: bool) -> Vec<u8> {
+        let mut b = Vec::new();
+        for (at, magic) in [(0u64, b"LUKS\xba\xbe"), (16384, b"SKUL\xba\xbe")] {
+            let mut h = vec![0u8; 16384];
+            h[..6].copy_from_slice(magic);
+            h[7] = 2;
+            h[8..16].copy_from_slice(&16384u64.to_be_bytes());
+            h[16..24].copy_from_slice(&3u64.to_be_bytes());
+            h[72..78].copy_from_slice(b"sha256");
+            h[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
+            h[256..264].copy_from_slice(&at.to_be_bytes());
+            h[4096..4096 + json.len()].copy_from_slice(json.as_bytes());
+            let sum = crate::bytes::sha256(&h);
+            h[448..480].copy_from_slice(&sum);
+            if at == 0 && !first_whole {
+                h[4096..4296].fill(0);
+            }
+            b.extend(h);
+        }
+        b.resize(1 << 20, 0);
+        b
     }
 }
 

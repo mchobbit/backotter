@@ -1054,8 +1054,18 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   its content) is made with cryptsetup's defaults rather than being a
   problem (`luks_unread`); `plan` says what isn't kept.  DEV is its name in
   the layout (`sda3`), or `VG/LV`; one each time, and a name that isn't
-  such a container is a problem.  A kept header is written back without
-  it.  Each stage needs the same.
+  such a container is a problem.  Its data offset is the device's size less
+  the opened container's, its sector size the opened container's logical
+  one (load/luksunread.rs `geometry`; the same as recorded for every LUKS2
+  container of the corpus), so what was in it fits; where the dump doesn't
+  show them (not exactly one LUKS2 mapping on it, dm-integrity between,
+  no room for a header) the problem stays, with the flag too.  A kept
+  header is written back without it: its metadata is read from the kept
+  file, the copy whose checksum is right, never worked out from sizes,
+  since what is cleared before a kept header goes on (`kept_wipe`) depends
+  on it.  Where neither copy can be read, that is `luks_unread` too, and
+  the flag makes the container anew, the kept header not written back.
+  Each stage needs the same.
 - `--leave-out-disk SRC`: a backup that is the system's own tree only:
   SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
   load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core.

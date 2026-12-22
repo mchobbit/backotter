@@ -38,6 +38,7 @@ pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
 pub(crate) mod lukskeys;
+pub(crate) mod luksunread;
 pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub mod open;
@@ -481,11 +482,15 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a LUKS2 container (sda3, or an LV as VG/LV) whose
                     header metadata the dump couldn't read is made with
                     cryptsetup's defaults, rather than being a problem: the
-                    source's cipher, key size, sector size, data offset,
-                    keyslot cost, tokens and persistent options (such as
-                    allow-discards) aren't known, so they don't come back;
-                    its UUID, label and subsystem do.  Not needed where the
-                    dump kept the header.  Give every stage the same
+                    source's cipher, key size, keyslot cost, tokens and
+                    persistent options (such as allow-discards) aren't
+                    known, so they don't come back; its UUID, label and
+                    subsystem do, and its data offset and sector size,
+                    worked out from the opened container (refused where the
+                    dump doesn't show them).  Not needed where the dump kept
+                    the header, unless its file can't be read either: then
+                    the header isn't written back.  Give every stage the
+                    same
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -1111,6 +1116,9 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
     } else {
         reformat::apply(json.clone(), &reformat::work_out(&json, &opts.reformats))
     };
+    // A LUKS2 container whose metadata the dump couldn't read: what its kept
+    // header's file or the opened container tells of it (luksunread.rs).
+    let json = luksunread::completed(&json, opts).unwrap_or(json);
     let layout = match layout::Layout::from_json(json) {
         Ok(l) => l,
         Err(e) => {

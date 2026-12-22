@@ -64,11 +64,10 @@
 #                         (sda3, or an LV as VG/LV), whose header metadata
 #                         the backup couldn't read (luks_unread), is made with
 #                         cryptsetup's defaults instead of the plan refusing
-#                         it: the cipher, key size, sector size, data offset,
-#                         passphrase cost, tokens and options (allow-discards)
-#                         it had aren't kept; its files are restored.  The
-#                         confirm screen says so, and asks y before ERASE
-#                         (Enter: no).  One for each
+#                         it: the cipher, key size, passphrase cost, tokens
+#                         and options (allow-discards) it had aren't kept; its
+#                         files are restored.  The confirm screen says so, and
+#                         asks y before ERASE (Enter: no).  One for each
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
 #
@@ -2095,7 +2094,7 @@ STEP="waiting for confirmation"
     done
     for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
         echo
-        echo "Encrypted with cryptsetup's defaults (--accept-luks-defaults): $d.  The backup couldn't read how that volume was made, so its cipher, key size, sector size, data offset, passphrase cost, tokens and options (such as allow-discards) are not kept.  Its files are restored."
+        echo "Encrypted with cryptsetup's defaults (--accept-luks-defaults): $d.  The backup couldn't read how that volume was made, so its cipher, key size, passphrase cost, tokens and options (such as allow-discards) are not kept.  Its files are restored."
     done
     echo
     echo "What goes onto them (bko-holt load's plan):"

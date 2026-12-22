@@ -321,6 +321,8 @@ pub struct Problem {
     /// (`sda3`, `VG/LV`).  `luks_unread`'s too, as
     /// `--accept-luks-defaults` takes it.
     pub dev: Option<String>,
+    /// `luks_unread`'s: false where `--accept-luks-defaults` can't make it.
+    pub accept: Option<bool>,
     /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
     /// `fs_unrecognised`: the first it is named for).
     pub mount: Option<String>,
@@ -356,6 +358,7 @@ fn problem(p: &Value) -> Problem {
         disks: strs(p, "disks"),
         os: st(p, "os"),
         dev: st(p, "dev"),
+        accept: p.get_bool("accept"),
         mount: st(p, "mount"),
         fstype: st(p, "type"),
         by: st(p, "by"),

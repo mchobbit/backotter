@@ -1617,8 +1617,8 @@ def lovelace_stale_pool(scen="app-lovelace-stale-pool", problem=STALE_POOL):
 # The refusal of 2026-12-22 (holt-json.md's luks_unread; commands.rs's
 # luks_defaults text), hand-set on lovelace's cryptroot.
 LUKS_UNREAD = {"code": "luks_unread",
-               "text": "sda3: the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so what it was made with isn't known: its cipher, key size, sector size, data offset, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards); load would make it anew on /dev/nvme0n1p3 with cryptsetup's defaults instead (its UUID, label and subsystem are known, and kept); check that header on the source (cryptsetup luksDump), then dump and back up again, or give --accept-luks-defaults sda3 to restore with cryptsetup's defaults",
-               "dev": "sda3", "json_error": "unexpected character at 0"}
+               "text": "sda3: the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so what it was made with isn't known: its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards); load would make it anew on /dev/nvme0n1p3 with cryptsetup's defaults instead (its UUID, label and subsystem are known, and kept; its data offset and sector size are worked out from the opened container's); check that header on the source (cryptsetup luksDump), then dump (with --keep-luks-header sda3 its own header is written back) and back up again, or give --accept-luks-defaults sda3 to restore with cryptsetup's defaults",
+               "dev": "sda3", "json_error": "unexpected character at 0", "accept": True}
 
 
 def lovelace_luks_unread():

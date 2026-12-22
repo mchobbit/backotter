@@ -66,6 +66,7 @@ holt/src/load/target.rs	parse_zpool_status	text
 holt/src/load/unlisted.rs	read_only	waiver	a predicate on a mount's options (parsed by parse_mountinfo, text); reads nothing
 holt/src/load/zfsmount.rs	parse_args	waiver	a command line's arguments
 holt/src/luksfetch.rs	read_capped	waiver	the archiver's pipe, capped; its bytes go to check_bytes (luksfetch)
+holt/src/luksheader.rs	read_kept	waiver	picks one of the two header copies in a file whose SHA-256 the dump gives, by magic and checksum over bounds-checked slices; its metadata goes to probe::luks::probe (luks)
 holt/src/lzma.rs	decode	lzma	
 holt/src/mounts.rs	parse_crypttab	text	
 holt/src/mounts.rs	parse_dmcrypt	text	

@@ -856,7 +856,7 @@ impl App {
 
     /// A problem the plan still has: its help screen, with the fix its
     /// code has (holt-json.md, "Plan problems").
-    fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
+    pub(crate) fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
         let first_key = Step::Passphrase(0);
         // One LV at a time, its own words, and its own yes or no.
         let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
@@ -872,7 +872,7 @@ impl App {
             .filter(|d| plan::ACCEPT_EMPTY_CODES.contains(&x.code.as_str()) && !d.is_empty() && x.mount.as_deref() != Some("/") && !self.accept_empty.contains(d));
         // A LUKS2 volume whose metadata the backup couldn't read: made with
         // cryptsetup's defaults on a yes, and not asked again.
-        let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && !d.is_empty() && !self.accept_luks_defaults.contains(d));
+        let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && x.accept != Some(false) && !d.is_empty() && !self.accept_luks_defaults.contains(d));
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
             return self.bystander_problem(ui, x);
         }
@@ -1010,6 +1010,13 @@ impl App {
                     self.map.retain(|(src, _, _)| src != d);
                     self.fit.retain(|(src, _, _)| src != d);
                 }
+                // What was accepted may name a device of a disk now left
+                // out, which bko-holt refuses as naming nothing; its name
+                // (`VG/LV`, dm-3) doesn't say which disk it is on.  So all
+                // of it goes, and Review asks again about what is left.
+                self.accept_empty.clear();
+                self.accept_empty_pools.clear();
+                self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.
                 self.serials.clear();
                 Ok(true)

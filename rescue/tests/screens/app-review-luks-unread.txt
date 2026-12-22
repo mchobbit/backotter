@@ -6,8 +6,8 @@
   ┌────────────────────── Use the default encryption? ───────────────────────┐  
   │                                                                          │  
   │ sda3 is an encrypted volume (LUKS2), and the backup couldn't read how it │  
-  │ was made: its cipher, key size, sector size, data offset, passphrase     │  
-  │ cost, tokens and options such as allow-discards aren't known.            │  
+  │ was made: its cipher, key size, passphrase cost, tokens and options such │  
+  │ as allow-discards aren't known.                                          │  
   │                                                                          │  
   │ If you go on, the restore makes sda3 with cryptsetup's defaults for      │  
   │ them.  It is still encrypted, with the passphrase you give, and its      │  
@@ -60,8 +60,8 @@ s 0;40
   +---------------------- Use the default encryption? -----------------------+  
   |                                                                          |  
   | sda3 is an encrypted volume (LUKS2), and the backup couldn't read how it |  
-  | was made: its cipher, key size, sector size, data offset, passphrase     |  
-  | cost, tokens and options such as allow-discards aren't known.            |  
+  | was made: its cipher, key size, passphrase cost, tokens and options such |  
+  | as allow-discards aren't known.                                          |  
   |                                                                          |  
   | If you go on, the restore makes sda3 with cryptsetup's defaults for      |  
   | them.  It is still encrypted, with the passphrase you give, and its      |  

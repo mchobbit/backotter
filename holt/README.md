@@ -542,9 +542,13 @@ A LUKS2 container whose header metadata the dump couldn't read (its content
 has `json_error`) can't be made as it was: `plan` refuses to make it anew
 (`luks_unread`), and `--accept-luks-defaults DEV` (sda3, or VG/LV; every
 stage the same) makes it with cryptsetup's defaults, noting that the source's
-cipher, key size, sector size, data offset, keyslot cost, tokens and
-persistent options aren't kept.  A header the dump kept is written back as
-ever.
+cipher, key size, keyslot cost, tokens and persistent options aren't kept.
+Its data offset and sector size are worked out from the sizes of the device
+and of the container opened on it, so what was in it fits; where the dump
+doesn't show them, the flag is refused too.  A header the dump kept is
+written back as ever, without the flag: load reads its metadata from the
+kept file, and only where that can't be read either does the flag make the
+container anew, without the kept header (`src/load/luksunread.rs`).
 
 A filesystem the source had mounted where no fstab line mounts anything (a
 mount by hand, a `.mount` unit), on a device load formats, is mounted at

@@ -1194,7 +1194,7 @@ pub const LUKS_UNREAD_TITLE: &str = "Use the default encryption?";
 pub const BTN_USE_DEFAULTS: &str = "Yes, use them";
 pub fn luks_unread(dev: &str) -> String {
     format!(
-        "{dev} is an encrypted volume (LUKS2), and the backup couldn't read how it was made: its cipher, key size, sector size, data offset, passphrase cost, tokens and options such as allow-discards aren't known.\n\n\
+        "{dev} is an encrypted volume (LUKS2), and the backup couldn't read how it was made: its cipher, key size, passphrase cost, tokens and options such as allow-discards aren't known.\n\n\
          If you go on, the restore makes {dev} with cryptsetup's defaults for them.  It is still encrypted, with the passphrase you give, and its files are restored as before.\n\n\
          Make {dev} with cryptsetup's defaults?"
     )

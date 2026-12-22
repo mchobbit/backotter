@@ -1996,8 +1996,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   default encryption?", the focus on No, Esc no), saying what isn't kept
   and that the files are restored as before.  A yes passes
   `--accept-luks-defaults DEV` from then on; Review plans again and lists
-  it under Changes.  Not for a `dev` already accepted.  Another snapshot or
-  machine asks again.
+  it under Changes.  Not for a `dev` already accepted, nor where the
+  problem says `accept` false (the flag can't make it).  Another snapshot or
+  machine asks again, and so does leaving an old disk out.
 - `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
   A, entry 4): plan problems, a filesystem whose files aren't in the
   backup.  `only_copy`: it was mounted nowhere when the backup was made,

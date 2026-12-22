@@ -422,10 +422,23 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
         return crate::other::load::scan(sys, fam, opts, ours);
     }
     let all = blockdev::scan(sys);
-    let mounts = sys
+    let mut mounts = sys
         .read("/proc/self/mountinfo")
         .map(|t| mounts::parse_mountinfo(&t))
         .unwrap_or_default();
+    // A device mounted through a loop device (`mount -o loop`, as the stick
+    // looks for backups on every disk) is mounted: taken for its own mount,
+    // or its disk, the backup's, would be free to erase.
+    for m in &mut mounts {
+        let back = all.iter().find(|b| b.devno == m.devno);
+        let back = back.and_then(|b| b.loop_backing_file.as_deref());
+        if let Some(back) = back.filter(|f| f.starts_with("/dev/")) {
+            let name = resolve_name(sys, back);
+            if let Some(b) = all.iter().find(|b| b.name == name) {
+                (m.source, m.devno) = (b.dev_path(), b.devno.clone());
+            }
+        }
+    }
     let swaps: Vec<String> = sys
         .read("/proc/swaps")
         .map(|t| mounts::parse_swaps(&t))
@@ -5427,6 +5440,22 @@ mod tests {
             .problems
             .join("\n");
         assert!(p.contains("the target is in use (vdb2 is mounted at /mnt/old; vdb2 is held by dm-0, dm-1); refused even with --erase"), "{p}");
+        // Mounted through a loop device, as bko-store looks for backups.
+        t.disk("loop3", "7:3", &[0; 4096], 512)
+            .file("/sys/block/loop3/loop/backing_file", "/dev/vdb2\n")
+            .file(
+                "/proc/self/mountinfo",
+                "30 1 7:3 / /mnt/old ro - ext4 /dev/loop3 ro\n",
+            );
+        let through = map(&layout(), &o, &scan(&s, &o, &[]), &s);
+        assert_eq!(through.problems.join("\n"), p);
+        // A file of a mounted disk (casper's squashfs) is no disk's mount.
+        t.file(
+            "/sys/block/loop3/loop/backing_file",
+            "/cdrom/casper/x.squashfs\n",
+        );
+        let m = map(&layout(), &o, &scan(&s, &o, &[]), &s);
+        assert!(m.problems.is_empty(), "{:?}", m.problems);
     }
 
     /// An MBR with the sample layout's signature and PARTS (slot, start,

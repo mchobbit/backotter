@@ -474,10 +474,38 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         self.assertEqual(devs["/dev/sdb1"]["disk"]["model"], "WD Elements 25A3")
         self.assertTrue(devs["/dev/sdb2"]["mounted_here"])
         calls = (self.t / "calls").read_text().splitlines()
-        self.assertEqual(calls, ["mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdb2 %s/base/sdb2" % self.t],
+        self.assertEqual(calls, ["mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdb2 %s/base/sdb2" % self.t],
                          "only sdb2, read-only with no log replayed; never swap or the squashfs")
         r = self.cli("scan", "--json", "--no-mount", "--base", self.t / "b2", env=env)
         self.assertEqual([s["device"] for s in json.loads(r.stdout)["stores"]], ["/dev/sdb1"])
+
+    def test_nothing_is_written_through_a_mount_of_the_scan(self):
+        # ro,noload alone doesn't keep ext4 from its orphan cleanup (audit 2026-12-22): an ext, XFS or
+        # F2FS is mounted through a read-only loop device; a btrfs, whose fsid a loop device would show
+        # a second time, and the ones without a journal are not.
+        self.assertEqual({fs for fs, o in store.RO_OPTS.items() if "loop" in o.split(",")},
+                         {"ext2", "ext3", "ext4", "xfs", "f2fs"})
+        self.assertTrue(all(o.split(",")[0] == "ro" for o in store.RO_OPTS.values()))
+
+    def test_the_mount_of_an_earlier_scan_is_found_at_its_loop_device(self):
+        env = self.fake_tools(None)
+        self.cli("scan", "--json", "--base", self.t / "base", env=env)
+        nodes = json.loads((self.t / "lsblk.json").read_text())["blockdevices"]
+        for n, back, offset in (("loop1", "/dev/sdb2", "0"), ("loop2", "/dev/sdb1", "1048576"), ("loop0", "/x.squashfs", "0")):
+            d = self.t / "sys" / n / "loop"
+            d.mkdir(parents=True)
+            (d / "backing_file").write_text(back + "\n")
+            (d / "offset").write_text(offset + "\n")
+        at = str(self.t / "base" / "sdb2")
+        nodes += [{"name": "/dev/loop1", "kname": "/dev/loop1", "type": "loop", "fstype": "xfs", "mountpoints": [at]},
+                  {"name": "/dev/loop2", "kname": "/dev/loop2", "type": "loop", "fstype": "ext4", "mountpoints": ["/part"]}]
+        old = store.lsblk, store.SYS_BLOCK
+        store.lsblk, store.SYS_BLOCK = (lambda: nodes), str(self.t / "sys")
+        try:
+            found = store.scan(str(self.t / "base"), do_mount=False)
+        finally:
+            store.lsblk, store.SYS_BLOCK = old
+        self.assertEqual([(s["device"], s["top"]) for s in found["stores"]], [("/dev/sdb2", at)])
 
     def test_another_consoles_mounts_are_not_read_but_mounted_again(self):
         # tty1's and the serial console's bko-rescue each scan into a folder of their own
@@ -519,6 +547,26 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         self.assertEqual([(s["device"], s["top"], s["mounted_here"]) for s in out["stores"]],
                          [("/dev/sdc1", str(mnt), False)], "once, at the member's mount; nothing mounted again")
         self.assertFalse((self.t / "calls").exists())
+
+    def test_the_searchs_mounts_through_a_loop_device_are_let_go_of(self):
+        # /dev/loop3 has the UUID that the installed system's fstab names (audit 2026-12-22).
+        b = self.t / "bin"
+        b.mkdir()
+        exe(b / "losetup", '#!/bin/sh\n[ "$*" = "-nO NAME -j /dev/sda2" ] && echo /dev/loop3\n')
+        exe(b / "findmnt", """#!/bin/sh
+case "$*" in
+"-rno TARGET --source /dev/loop3") echo /run/bko-store/tty1/sda2 ;;
+"-rno TARGET --source /dev/sda2") echo /mnt/mine ;;
+*) exit 1 ;;
+esac
+""")
+        exe(b / "umount", '#!/bin/sh\necho "umount $*" >>%s/calls\n' % self.t)
+        text = SCRIPT.read_text()
+        f = re.search(r"^release_store_mounts\(\) \{\n.*?^\}\n", text, re.M | re.S).group(0)
+        subprocess.run(["bash", "-c", "set -uo pipefail; LOG=/dev/null; say() { :; }\n" + f + "release_store_mounts /dev/sda2"],
+                       env={"PATH": "%s:/usr/bin:/bin" % b}, check=False)
+        self.assertEqual((self.t / "calls").read_text(), "umount /run/bko-store/tty1/sda2\n")
+        self.assertLess(text.index('release_store_mounts "$p"'), text.index("\nif stacked_disks; then"))
 
     def test_release_unmounts_the_scans_mounts_but_the_chosen_one(self):
         base = self.t / "base"

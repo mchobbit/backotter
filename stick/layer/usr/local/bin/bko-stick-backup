@@ -202,7 +202,10 @@ estimate() {
 # stick's partition 4 among them.  btrfs shares one superblock between a
 # device's mounts, so this run's read-write mount would make that one
 # writable too (or, with a tree log pending, fail): DEV's mounts there are
-# unmounted first.  Any other mount of DEV is left as it is.
+# unmounted first.  An ext, XFS or F2FS there is mounted through a loop
+# device (bko-store's RO_OPTS), which holds the UUID the installed system's
+# fstab names, so one of the internal disks' is let go of too.  Any other
+# mount of DEV is left as it is.
 release_store_mounts() {
     local t
     while read -r t; do
@@ -212,7 +215,7 @@ release_store_mounts() {
         umount "$t" 2>&1 | tee -a "$LOG"
         ! findmnt -rn --mountpoint "$t" >/dev/null || die "$1 is in use at $t: close what uses it (bko-rescue?), then run this again"
         rmdir "$t" 2>/dev/null
-    done < <(findmnt -rno TARGET --source "$1" 2>/dev/null)
+    done < <(for t in "$1" $(losetup -nO NAME -j "$1" 2>/dev/null); do findmnt -rno TARGET --source "$t" 2>/dev/null; done)
 }
 
 # old_is_moved: backups/machines/<id> beside a moved backotter/machines/<id>
@@ -846,6 +849,11 @@ open_stacked() {
     while IFS= read -r line; do say "note: $line"; done < <(source_doc "$SRC_DOC" notes)
 }
 
+for d in "${INTERNAL[@]}"; do
+    while read -r p _; do
+        [[ -z $(losetup -nO NAME -j "$p" 2>/dev/null) ]] || release_store_mounts "$p"
+    done < <(parts_of "$d")
+done
 if stacked_disks; then
     # LUKS, LVM, md, btrfs or ZFS: bko-holt opens them read-only, layer by
     # layer, and mounts the installed system (docs/design/stick-stacks.md).

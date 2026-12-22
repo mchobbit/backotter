@@ -46,6 +46,8 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// `--wipe-secret` (e6ad44ee; any listing `stick_boot_default` has it);
 /// `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and an
 /// sftp repository through rustic-bko's opendal:sftp (open question 49).
+/// And `loop_mounts`, which the image build asks for: a disk whose file
+/// system bko-store mounted through a loop device counts as mounted.
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -65,6 +67,7 @@ pub const FEATURES: &[&str] = &[
     "only_disk",
     "wipe_secret",
     "ssh_key",
+    "loop_mounts",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.

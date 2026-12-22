@@ -20,7 +20,9 @@ As built, beside the spec:
   store.json, backups.txt, open question 46's IDs, and `scan --json` for
   bko-rescue.
 - The scan (bko-rescue, Type a location): `bko-store scan --json` mounts each
-  filesystem read-only with no log replayed, lists `backotter/` stores (and
+  filesystem read-only with no log replayed (an ext, XFS or F2FS through a
+  read-only loop device, as ext4 can write to one mounted `ro,noload`),
+  lists `backotter/` stores (and
   an old stick's `backups/machines/`), and leaves mounted only those that
   hold one (a btrfs on several devices once).  Before the disks are
   planned, and at the session's end, bko-rescue has `bko-store release`

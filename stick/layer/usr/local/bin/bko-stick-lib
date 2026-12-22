@@ -500,13 +500,16 @@ deepin_root() {
 
 # ROOTS: the partitions holding an installed system's root; DEEPIN_ROOTS:
 # those holding a deepin 25's, which mount_installed can't mount whole.
+# Looked at through a read-only loop device: refuse_dirty has seen none of
+# them yet, and ro,noload alone doesn't keep ext4 from its orphan cleanup
+# (docs/design/ro-boot.md).
 find_roots() {
     ROOTS=() DEEPIN_ROOTS=()
     local d p fs
     for d in "${INTERNAL[@]}"; do
         while read -r p fs; do
             case $fs in ext2 | ext3 | ext4 | xfs) ;; *) continue ;; esac
-            mount -t "$fs" -o "$(ro_opts "$fs")" "$p" "$SRC" 2>>"$LOG" || continue
+            mount -t "$fs" -o "$(ro_opts "$fs"),loop" "$p" "$SRC" 2>>"$LOG" || continue
             if [[ -f $SRC/etc/fstab && (-e $SRC/etc/os-release || -e $SRC/usr/lib/os-release) ]]; then
                 ROOTS+=("$p")
             fi
@@ -514,6 +517,9 @@ find_roots() {
             umount "$SRC"
         done < <(parts_of "$d")
     done
+    # The loop devices held the same UUIDs: udev's links to the partitions
+    # again before an fstab's UUID= is looked up (mount_installed).
+    ! command -v udevadm >/dev/null || udevadm settle -t 10 >/dev/null 2>&1
 }
 
 is_internal_dev() {

@@ -615,13 +615,17 @@ def store_machines(top):
     return store, found
 
 
-# Read-only, and nothing a mount could write: no journal or log replayed.
+# Read-only, and nothing a mount could write: no journal or log replayed, and
+# an ext, XFS or F2FS through a loop device, read-only itself, as
+# bko-stick-restore's fs_opts: ro,noload alone doesn't keep ext4 from its
+# orphan cleanup or from noting an error in the superblock.  Not a btrfs: a
+# loop device would be a second device with its fsid.
 RO_OPTS = {
     "btrfs": "ro,rescue=nologreplay",
-    "ext2": "ro", "ext3": "ro,noload", "ext4": "ro,noload",
-    "xfs": "ro,norecovery",
+    "ext2": "ro,loop", "ext3": "ro,noload,loop", "ext4": "ro,noload,loop",
+    "xfs": "ro,norecovery,loop",
     "vfat": "ro", "exfat": "ro", "ntfs": "ro", "ntfs3": "ro",
-    "f2fs": "ro,norecovery",
+    "f2fs": "ro,norecovery,loop",
 }
 KINDS = {"part", "disk", "md", "lvm", "crypt", "raid0", "raid1", "raid4", "raid5", "raid6", "raid10", "dm"}
 
@@ -633,6 +637,29 @@ def lsblk():
     if p.returncode != 0:
         die("lsblk failed: %s" % p.stderr.strip())
     return json.loads(p.stdout).get("blockdevices") or []
+
+
+SYS_BLOCK = "/sys/block"
+
+
+def loop_mounts(nodes):
+    """{device: mount points} of the devices a loop device shows whole, as
+    RO_OPTS mounts them: lsblk has those mounts at the loop device alone."""
+    at = {}
+    for n in nodes:
+        if n.get("type") != "loop":
+            continue
+        d = os.path.join(SYS_BLOCK, os.path.basename(n.get("name") or ""), "loop")
+        try:
+            with open(os.path.join(d, "offset"), encoding="utf-8") as f:
+                whole = f.read().strip() == "0"
+            with open(os.path.join(d, "backing_file"), encoding="utf-8", errors="surrogateescape") as f:
+                back = f.read().rstrip("\n")
+        except OSError:
+            continue
+        if whole:
+            at.setdefault(back, []).extend(n.get("mountpoints") or [])
+    return at
 
 
 # Where every scan's mounts go: /run/bko-store itself, or a console's own
@@ -661,12 +688,18 @@ def scan(base, do_mount=True):
     if do_mount:
         os.makedirs(base, mode=0o700, exist_ok=True)
     nodes = list(walk(lsblk(), None))
+    loops = loop_mounts([n for n, _ in nodes])
+
+    def mounts(n):
+        at = (n.get("mountpoints") or []) + loops.get(n.get("name"), []) + loops.get(n.get("kname"), [])
+        return [m for m in at if m and not foreign(m, base)]
+
     # A btrfs on more than one device is one filesystem: listed once, by
     # its UUID, at a member's mount where one is mounted.
     btrfs_at = {}
     for n, _ in nodes:
         u = n.get("uuid")
-        mps = [m for m in (n.get("mountpoints") or []) if m and not foreign(m, base)]
+        mps = mounts(n)
         if n.get("fstype") == "btrfs" and u and mps:
             btrfs_at.setdefault(u, mps[0])
     seen, seen_fs = set(), set()
@@ -680,7 +713,7 @@ def scan(base, do_mount=True):
             if u in seen_fs:
                 continue
             seen_fs.add(u)
-        mps = [m for m in (n.get("mountpoints") or []) if m and not foreign(m, base)]
+        mps = mounts(n)
         if not mps and u in btrfs_at:
             mps = [btrfs_at[u]]
         mnt, ours = (mps[0], False) if mps else (None, False)

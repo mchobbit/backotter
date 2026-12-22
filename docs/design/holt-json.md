@@ -560,7 +560,7 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
               "stick", "recovery_words", "stick_copy", "luks_headers",
               "snapshot_layout", "open_stage", "fit_per_disk",
               "fit_fill_lv", "layouts_since", "stick_boot_default",
-              "only_disk", "wipe_secret", "ssh_key"],
+              "only_disk", "wipe_secret", "ssh_key", "loop_mounts"],
  "platform": {"os": "linux", "arch": "x86_64"},
  "run_dir": "/run/bko-holt", "no_commit": false}
 ```
@@ -592,6 +592,10 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
   an sftp address when it lacks `ssh_key` (`holt_no_sftp`).  It never
   runs a command line whose flags its bko-holt lacks (holt_args.rs
   `needs`, `App::holt_cmd`).
+- `loop_mounts`: a disk whose file system is mounted through a loop device
+  (`bko-store scan`, `mount -o loop`) counts as mounted, so the disk with
+  the backup is refused (`backup_drive`).  The image build stops at a
+  bko-holt without it.
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn

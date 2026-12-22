@@ -177,6 +177,9 @@ esac
         calls, out = self.fork()
         self.assertEqual([c.split()[1] for c in calls], ["mount_installed", "refuse_unmounted"], out)
         self.assertIn("WHAT=[] ROOT=/dev/vda1", out)
+        # Looked in through a read-only loop device: refuse_dirty comes later (audit 2026-12-22).
+        looks = (self.t / "mounts").read_text().splitlines()
+        self.assertEqual([x.split()[4] for x in looks], ["ro,noload,loop"] * 2)
 
     def test_no_system_and_two_stop_as_before(self):
         self.disks(lambda p: put(p, {"f": ""}))

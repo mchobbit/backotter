@@ -46,7 +46,7 @@ from . import local as LC
 from . import sig as SIG
 
 VM_KINDS = ("faultguest", "rescuer")
-OPEN = ("open", "regressed", "flaky", "unminimized")
+OPEN = findings.OPEN
 CASE_MIN = {"faultguest": 10, "rescuer": 20}     # a case's guest-minutes (rescuer: two runs; OG2-7 measures)
 RMVM_GUEST_MIN = 120                             # §5.4: 2 guest-hours a window
 WORK = "og2-work"
@@ -223,7 +223,8 @@ def mark_pending(sigs, commit=None, bundle=None, root=None):
 
 
 def absorb_vm(results, root=None):
-    """RESULTS {SIG: [results]} of VM replay rows: a pending SIG whose replay passes is fixed.  [closed]."""
+    """RESULTS {SIG: [results]} of VM replay rows: a pending SIG whose replay passes is fixed; one that fails is no
+    longer pending (host-replay.json says so): it is a fixer's again.  [closed]."""
     recs = findings.state(root)
     events, closed = [], []
     for s, rs in sorted(results.items()):
@@ -236,6 +237,10 @@ def absorb_vm(results, root=None):
                                                 fixed_by=f"bundle {pend['bundle']}" if pend.get("bundle") else "sweep",
                                                 bundle=pend.get("bundle")))
             closed.append(s)
+            os.remove(p)
+        elif "fail" in rs:
+            write_json(os.path.join(findings.sig_dir(s, root), "host-replay.json"),
+                       {"sig": s, "result": "fail", "t": utc_now()})
             os.remove(p)
     findings.add(events, root)
     return closed

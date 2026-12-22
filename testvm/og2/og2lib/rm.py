@@ -12,7 +12,7 @@ the stable build passed on the head) is run in that build (`og2-fuzz rerun`) whe
 is, else "skip": a stable pass never closes it.  The sweep then leaves it to the next window's
 replay job, whose pass marks it fixed.
   --sig SIG...       those SIGs
-  --open             the open ones (open, regressed, flaky, unminimized)
+  --open             the open ones (open, regressed, flaky, unminimized, user-item)
   --all              every replayable SIG but the quiet ones (known, fork-reported): the freeze
   --file FILE        only SIGs whose CK file is FILE or whose stack passes through FILE
   --fixed-seen RUN   dedup's fixed-seen SIGs of RUN: fails -> regressed, passes -> SIG.2 (§5.2)
@@ -30,14 +30,23 @@ Host jobs (og2-host, from og2-wt, which holds the overlay and the committed regr
              result}).  The job PASSes when everything ran; results are not findings: `og2
              collect` folds them (a fixed SIG failing is regressed).
   minimize   params {"sigs": [...]}: each SIG's input from og2-wt/og2-work/minimize/SIG/ (staged by
-             dispatch), `fuzz/og2-fuzz tmin TARGET INPUT CAP` (cargo fuzz tmin on nightly, 20 min
-             cap, §5.3), then the smaller input replayed 3 times: 3/3 with the same SIG
-             minimized, fewer flaky; a tmin that fails or loses the SIG: the raw input replayed,
-             3/3 unminimized (the fixer starts from the raw case), fewer flaky.  Replayed in the
+             dispatch) replayed 3 times; none fails with the SIG: flaky, no tmin (or fixed since, when
+             the job's tree is a later commit than the finding's: absorb()).  Else `fuzz/og2-fuzz tmin
+             TARGET INPUT CAP` (cargo fuzz tmin on nightly, 20 min cap, §5.3), and the smaller input
+             replayed 3 times: 3/3 with the same SIG minimized; a tmin that fails or loses the SIG:
+             the raw input's 3/3 unminimized (the fixer starts from the raw case), fewer flaky.  Each
+             SIG's row is written at once: a job that is stopped keeps those it has.  Replayed in the
              fuzz build, where the finding was made: the stable one has no ASan, no OOM or time
              limit, and an older standard library with other panic messages, so another SIG or none.
              What stable makes of it is only noted (`stable`: pass or fail; null: not run).
              KEEP/minimized.jsonl and KEEP/artifacts/min/SIG.bin.
+
+The minimize window (`og2 minimize CYCLE --run RUN`, runs RUNm1, RUNm2): right after a grind's dedup and
+before `og2 bundle`, a short dispatch of minimize jobs alone, a SIG a job, on the grind's own og2-wt (the
+commit that found them, its warm builds); it ends with its last job.  So a cycle's fixers start from its
+minimized inputs, in a smoke's one cycle too; what a window leaves is taken by the next one, or by the next
+cycle's window, which opens with minimize jobs.  verdicts() is what the store then says of each finding
+(`og2 findings`).
 """
 
 import json
@@ -54,7 +63,7 @@ from . import regress as RG
 from . import sig as SIG
 from . import wt as WT
 
-OPEN = ("open", "regressed", "flaky", "unminimized")
+OPEN = findings.OPEN
 TMIN_CAP_S = 1200            # §5.3: cargo fuzz tmin, 20 min
 REPLAYS = 3                  # §5.3: every minimized case is replayed 3 times
 WORK_DIR = "og2-work"        # in og2-wt: what the controller staged for its host jobs
@@ -268,10 +277,11 @@ def queue_path(root=None):
 
 
 def minimizable(rec, root=None):
-    """An S1 crash or oracle SIG, open or regressed, with an input and no minimize result yet."""
+    """An S1 crash or oracle SIG, open or regressed (or the user's: §17 wants its verdict too), with an input and
+    no minimize result yet."""
     if rec.get("kind") not in RG.S1_KINDS or rec.get("fork") or rec.get("plant"):
         return False
-    if rec["status"] not in ("open", "regressed"):
+    if rec["status"] not in ("open", "regressed", "user-item"):
         return False
     d = findings.sig_dir(rec["sig"], root)
     return (RG.target_of(rec)[0] is not None and not os.path.exists(os.path.join(d, "min.json"))
@@ -288,8 +298,9 @@ def queue(root=None):
         if not minimizable(r, root):
             continue
         if q.get(r["sig"], {}).get("attempts", 0) >= MIN_ATTEMPTS:
-            events.append(findings.status_event(r["sig"], "unminimized",
-                                                f"no minimize result after {MIN_ATTEMPTS} windows"))
+            if r["status"] != "user-item":                     # (that one stays the user's)
+                events.append(findings.status_event(r["sig"], "unminimized",
+                                                    f"no minimize result after {MIN_ATTEMPTS} windows"))
             continue
         out.append(r["sig"])
     findings.add(events, root)
@@ -336,7 +347,8 @@ def stage_fuzz(wt, recs, root=None):
         if inp:
             os.makedirs(os.path.join(base, s), exist_ok=True)
             shutil.copyfile(inp, os.path.join(base, s, "input.bin"))
-            write_json(os.path.join(base, s, "meta.json"), {"sig": s, "crate": p["crate"], "target": p["target"]})
+            write_json(os.path.join(base, s, "meta.json"), {"sig": s, "crate": p["crate"], "target": p["target"],
+                                                            "times": REPLAYS if rec["status"] == "flaky" else 1})
             out.append(s)
     return out
 
@@ -346,9 +358,10 @@ class WorkHook:
     replay: one job a window, which opens it; minimize: the staged SIGs, a batch per job (one per
     20 min of its wall), each SIG once a window; any other class: as the catalog has it."""
 
-    def __init__(self, staged=(), root=None):
+    def __init__(self, staged=(), root=None, per_job=None):
         self.todo = list(staged)
         self.root = root
+        self.per_job = per_job             # at most so many SIGs a minimize job (None: as its wall allows)
         self.replay_given = False
 
     def __call__(self, item, u, wall_s):
@@ -360,7 +373,7 @@ class WorkHook:
         if u["cls"] == "minimize":
             if not self.todo:
                 return None
-            n = max(1, int(wall_s // TMIN_CAP_S))
+            n = self.per_job or max(1, int(wall_s // TMIN_CAP_S))
             batch, self.todo = self.todo[:n], self.todo[n:]
             q = read_json(queue_path(self.root)) or {}
             for s in batch:
@@ -380,13 +393,58 @@ class WorkHook:
 
 # --- folding host results (og2 collect) ----------------------------------------------------------
 
+def tree_of(run, root=None):
+    """og2-wt's record as RUN ran it (runs/RUN/wt.json, written by dispatch): {commit, holt_code, ...} or {}."""
+    from . import collect as C
+    return read_json(os.path.join(C.run_dir(run, root), "wt.json")) or {} if run else {}
+
+
+def _other_code(rec, m, root=None):
+    """True when minimize row M ran on another code than the run that last saw REC."""
+    was = tree_of(rec.get("last_run"), root)
+    if RG.target_of(rec)[0] == "holt" and was.get("holt_code") and m.get("holt_code"):
+        return was["holt_code"] != m["holt_code"]
+    return bool(was.get("commit") and m.get("commit") and was["commit"] != m["commit"])
+
+
+def verdicts(sigs=None, root=None):
+    """What the store holds of SIGS (default: every open one), §17's criterion 1: [{sig, status, kind, target,
+    minimized (minimized, unminimized, flaky, None: not tried), raw_bytes, bytes, replays, fails, ok, why}].  OK: a
+    minimized input or the mark, and a 3/3 replay or the flaky flag; None for the kinds S1 does not have (their
+    case files are minimal as written: §5.3)."""
+    recs = findings.state(root)
+    out = []
+    for s in sorted(recs) if sigs is None else sigs:
+        rec = recs.get(s)
+        if not rec or (sigs is None and rec["status"] not in OPEN):
+            continue
+        m = read_json(os.path.join(findings.sig_dir(s, root), "min.json")) or {}
+        rg = RG.record(s, root) or {}
+        row = {"sig": s, "status": rec["status"], "kind": rec.get("kind"), "target": (rec.get("targets") or [None])[0],
+               "class": (rec.get("fields") or {}).get("class"), "minimized": m.get("verdict") or
+               ("unminimized" if rec["status"] == "unminimized" else None), "raw_bytes": m.get("raw_bytes"),
+               "bytes": m.get("bytes"), "replays": m.get("replays"), "fails": rg.get("fails"), "ok": None, "why": ""}
+        if rec["status"] in findings.QUIET:
+            row["why"] = rec["status"]
+        elif rec.get("kind") in RG.S1_KINDS and not rec.get("fork"):
+            flaky = "flaky" in (rec["status"], row["minimized"])
+            row["ok"] = flaky or (row["minimized"] is not None and row["replays"] == REPLAYS)
+            if not row["ok"]:
+                row["why"] = "never minimized or replayed" if not m else \
+                    f"{row['minimized']}, {row['replays'] or 0}/{REPLAYS} replays" \
+                    + (f": {m['why']}" if m.get("why") else "")
+        out.append(row)
+    return out
+
+
 def absorb(run, root=None):
     """The run's replay.jsonl and minimized.jsonl (collected) into the store: {minimized: n,
-    flaky: [...], unminimized: [...], regressed: [...]}."""
+    flaky: [...], unminimized: [...], gone: [...], regressed: [...]}.  Gone: 0/3 on another code than the finding's
+    run had: fixed since, by a commit that did not name it (dedup asks again should it come back)."""
     from . import collect as C
     base = os.path.join(C.run_dir(run, root), "hosts")
     recs = findings.state(root)
-    events, out = [], {"minimized": 0, "flaky": [], "unminimized": [], "regressed": []}
+    events, out = [], {"minimized": 0, "flaky": [], "unminimized": [], "gone": [], "regressed": []}
     results = {}
     for dp, _, fns in os.walk(base):
         if "minimized.jsonl" in fns:
@@ -403,6 +461,11 @@ def absorb(run, root=None):
                 v = m.get("verdict")
                 if v == "minimized":
                     out["minimized"] += 1
+                elif v == "flaky" and not m.get("replays") and recs[s]["status"] in OPEN and _other_code(recs[s], m, root):
+                    events.append(findings.status_event(
+                        s, "fixed", f"0/{REPLAYS} in the fuzz build at {str(m.get('commit'))[:12]}, a later commit than "
+                        "the finding's", m.get("commit"), fixed_by="an earlier commit"))
+                    out["gone"].append(s)
                 elif v in ("flaky", "unminimized") and recs[s]["status"] in ("open", "unminimized", "flaky"):
                     events.append(findings.status_event(s, v, f"minimize: {m.get('replays')}/{REPLAYS} replays"))
                     out[v].append(s)
@@ -491,7 +554,10 @@ def host_replay(tree, keep, runner=None, base=None, binp=None):
     from . import fuzz as FZ
     for s in fuzz:
         meta = read_json(os.path.join(work, s, "meta.json")) or {}
-        r, o = FZ.run_input(tree, meta.get("target"), os.path.join(work, s, "input.bin"), runner, _fuzz(tree))
+        for _ in range(int(meta.get("times") or 1)):                    # (a flaky one: any failure is one)
+            r, o = FZ.run_input(tree, meta.get("target"), os.path.join(work, s, "input.bin"), runner, _fuzz(tree))
+            if r != "pass":
+                break
         rows.append({"sig": s, "kind": "fuzz", "crate": meta.get("crate"), "name": f"{meta.get('target')}/{s}",
                      "result": r, **({"tail": LC.tail(o, 20)} if r == "error" else {})})
         append_jsonl(os.path.join(keep, "replay.jsonl"), rows[-1:])       # each at once: one may take minutes
@@ -532,7 +598,13 @@ def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=No
     base = base or os.path.join(host_root(), "warm", "replay-stable")
     fuzz = fuzz or _fuzz(tree)
     end = clock() + wall_s - 120
+    at = read_json(os.path.join(tree, ".og2-wt.json")) or {}
+    at = {k: at[k] for k in ("commit", "holt_code") if at.get(k)}
     rows, errs = [], []
+
+    def add(row):
+        rows.append(dict(row, **at))
+        append_jsonl(os.path.join(keep, "minimized.jsonl"), rows[-1:])       # at once: the next one may take 20 min
     for s in sigs:
         left = end - clock()
         if left < 120:
@@ -541,7 +613,7 @@ def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=No
         meta = read_json(os.path.join(d, "meta.json")) or {}
         src = os.path.join(d, "input.bin")
         if not (meta.get("target") and os.path.isfile(src)):
-            rows.append({"sig": s, "verdict": "unminimized", "replays": 0, "why": "not staged", "min": None})
+            add({"sig": s, "verdict": "unminimized", "replays": 0, "why": "not staged", "min": None})
             continue
         work = os.path.join(ram, "min", s)
         os.makedirs(work, exist_ok=True)
@@ -551,8 +623,6 @@ def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=No
         if rc:                                          # (first, so tmin's cap is all tmin's)
             errs.append(f"{s}: og2-fuzz build {meta['target']}: {FZ.problem(out) or f'exit {rc}'}: {LC.tail(out, 6)}")
             continue
-        cap = int(min(TMIN_CAP_S, max(end - clock() - ROOM_S, 60)))
-        rc, out = runner.cmd([fuzz, "tmin", meta["target"], inp, str(cap)], env=FZ.fuzz_env(tree), timeout=cap + 120)
         cand = inp + ".min"
 
         def replays(path):
@@ -564,19 +634,25 @@ def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=No
                 k += r == "fail" and _shows(o, s, meta.get("class"))
             return k
         try:
-            k = replays(cand) if os.path.isfile(cand) else 0       # (a tmin its cap ended has one too)
-            kr = REPLAYS if k == REPLAYS else replays(inp)
+            k, rc, kr = 0, None, replays(inp)                   # the raw input first: a verdict whatever tmin does
+            if kr:
+                cap = int(min(TMIN_CAP_S, max(end - clock() - ROOM_S, 60)))
+                rc, out = runner.cmd([fuzz, "tmin", meta["target"], inp, str(cap)], env=FZ.fuzz_env(tree),
+                                     timeout=cap + 120)
+                k = replays(cand) if os.path.isfile(cand) else 0       # (a tmin its cap ended has one too)
         except Og2Error as e:
             errs.append(str(e))
             continue
-        row = {"sig": s, "target": meta["target"], "raw_bytes": os.path.getsize(src), "tmin_exit": rc}
+        row = {"sig": s, "target": meta["target"], "raw_bytes": os.path.getsize(src), "raw_replays": kr,
+               "tmin_exit": rc}
         if k == REPLAYS:
             row.update(verdict="minimized", replays=k, bytes=os.path.getsize(cand))
             keepf = cand
         else:
             row.update(verdict="unminimized" if kr == REPLAYS else "flaky",
                        replays=max(k, kr), bytes=os.path.getsize(src),
-                       why=f"tmin exit {rc}" if rc else f"the smaller input failed {k}/{REPLAYS} with the SIG")
+                       why=f"the raw input failed 0/{REPLAYS} with the SIG" if not kr
+                       else f"tmin exit {rc}" if rc else f"the smaller input failed {k}/{REPLAYS} with the SIG")
             keepf = cand if k > kr else inp
         dst = os.path.join(keep, "artifacts", "min", f"{s}.bin")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -589,8 +665,7 @@ def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=No
                 row["stable"] = LC.run_input(binp, meta["target"], keepf, runner)[0]
             except Og2Error as e:
                 errs.append(str(e))
-        rows.append(row)
-    append_jsonl(os.path.join(keep, "minimized.jsonl"), rows)
+        add(row)
     if errs:
         raise Og2Error("; ".join(errs))
     return rows

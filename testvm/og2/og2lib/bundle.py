@@ -4,7 +4,11 @@ bundles by the FILE of their cause key, each with its regress tests written and 
 Candidates: every SIG in the store that is open, regressed, flaky or unminimized, with a CK (fork
 and guest SIGs get none: fork items), and in no live bundle.  Left out: known and fork-reported
 SIGs (by status), and, unless --last-cycle (the cutoff one cycle away) or --no-wait-min, an
-open S1 SIG still waiting for its minimizer (rm.minimizable: queued for the next window).
+open S1 SIG still waiting for its minimizer (rm.minimizable: queued for the next window).  And what a
+fixer can do nothing about: a user item (findings.py; `og2 user-item`); a SIG whose regress test passes on
+the head (settled(): some earlier commit fixed it), which is marked fixed when that says so, else left to
+the next window's replay job in the fuzz build; and one that waits for that job already (a sweep's), for at
+most MAX_WITHHELD cycles: what fails there, or gets no answer, is a fixer's again.
 
 Rules (§5.6):
 - One bundle per file, at most MAX_SIGS (8) SIGs.  A CK is never split across bundles; the
@@ -21,7 +25,8 @@ Rules (§5.6):
   existing (check_handoff).
 The index findings/bundles/index.json: {id: {cycle, file, sigs, cks, riders, status live |
 waiting | done, after, handoff, commit, closed}}; the sweep (rm.sweep with the bundle) marks it
-done, and a bundle `after` it then goes live.
+done, and a bundle `after` it then goes live.  A fixer that commits nothing closes its bundle with
+`og2 bundle-done`; --fresh (a launch's first cycle) closes what an earlier loop left live.
 """
 
 import os
@@ -35,6 +40,7 @@ from . import wt as WT
 
 MAX_SIGS = 8
 MAX_BUNDLES = 12
+MAX_WITHHELD = 2         # cycles a SIG waits for a host replay's answer before it is bundled again
 HANDOFF_MAX = 6144
 LIVE = ("live", "waiting")
 LEVELS = ((16, 20, 200, 3), (8, 10, 160, 3), (4, 6, 120, 3), (2, 3, 100, 3), (0, 2, 80, 2), (0, 0, 60, 1))
@@ -58,15 +64,49 @@ def get(bid, root=None):
     return dict(b, id=bid) if b else None
 
 
-def mark_done(bid, commit=None, closed=(), root=None):
+def mark_done(bid, commit=None, closed=(), root=None, note=None):
     idx = index(root)
     if bid not in idx:
         raise Og2Error(f"no bundle {bid}")
-    idx[bid].update(status="done", commit=commit, closed=sorted(closed), done=utc_now())
+    idx[bid].update(status="done", commit=commit, closed=sorted(closed), done=utc_now(), **({"note": note} if note else {}))
     for b in idx.values():
         if b.get("after") == bid and b["status"] == "waiting":
             b["status"] = "live"
     write_json(index_path(root), idx)
+
+
+def close_live(note, root=None):
+    """Every live or waiting bundle done, with NOTE; [ids]."""
+    ids = [k for k, b in index(root).items() if b["status"] in LIVE]
+    for k in ids:
+        mark_done(k, root=root, note=note)
+    return ids
+
+
+def _pending(sig, root):
+    return os.path.join(findings.sig_dir(sig, root), "vm-pending.json")
+
+
+def withheld(sig, root=None):
+    """True while SIG waits for a host replay (vm-pending.json), MAX_WITHHELD cycles at most (counted here)."""
+    pend = read_json(_pending(sig, root))
+    if not pend or pend.get("withheld", 0) >= MAX_WITHHELD:
+        return False
+    write_json(_pending(sig, root), dict(pend, withheld=pend.get("withheld", 0) + 1))
+    return True
+
+
+def settled(rec, rg, root=None):
+    """What a regress record RG that passed on the head says of REC's S1 SIG: "fixed", "pending" (stable passes, and
+    whether it ever failed there was not asked: the fuzz build must say) or None (a fixer's)."""
+    if not rg.get("checked") or rg.get("fails") or rg.get("error") or rg.get("case") or \
+            rec.get("kind") not in RG.S1_KINDS or rec.get("fork"):
+        return None
+    d = findings.sig_dir(rec["sig"], root)
+    if (read_json(os.path.join(d, "host-replay.json")) or {}).get("result") == "fail":
+        return None                                 # the fuzz build was asked: it still shows it
+    showed = rg.get("needs") == "fuzz" or (read_json(os.path.join(d, "min.json")) or {}).get("stable") == "fail"
+    return "fixed" if showed and rec["status"] != "flaky" else "pending"
 
 
 def class_rank(rec):
@@ -129,9 +169,11 @@ def group(cands, counts=None):
 
 
 def make(cycle, root=None, run=None, max_bundles=MAX_BUNDLES, last_cycle=False, wait_min=True, tree=None,
-         do_regress=True, do_check=True, runner=None, binp=None):
+         do_regress=True, do_check=True, runner=None, binp=None, fresh=False):
     """`og2 bundle CYCLE`: {cycle, bundles: [...], waiting: [deferred ids], left_out: {...}}."""
     tree = os.path.abspath(tree or WT.REPO)
+    if fresh:
+        close_live("left live by an earlier loop", root)
     recs = findings.state(root)
     idx = index(root)
     live_on = {}
@@ -140,12 +182,16 @@ def make(cycle, root=None, run=None, max_bundles=MAX_BUNDLES, last_cycle=False, 
             live_on[b["file"]] = bid                    # the last live one for the file
     taken = {s for b in idx.values() if b["status"] in LIVE for s in b["sigs"] + b.get("riders", [])}
     counts = run_counts(run, root)
-    cands, left = [], {"quiet": [], "no_ck": [], "waiting_min": [], "in_bundle": []}
+    cands, left = [], {"quiet": [], "no_ck": [], "waiting_min": [], "in_bundle": [], "user_items": [],
+                   "fixed_on_head": [], "replay_pending": []}
     for r in sorted(recs.values(), key=lambda r: r["sig"]):
         if r["status"] in findings.QUIET:
             left["quiet"].append(r["sig"])
             continue
         if r["status"] not in RM.OPEN:
+            continue
+        if r["status"] == "user-item":
+            left["user_items"].append(r["sig"])
             continue
         if r["sig"] in taken:
             left["in_bundle"].append(r["sig"])
@@ -155,6 +201,9 @@ def make(cycle, root=None, run=None, max_bundles=MAX_BUNDLES, last_cycle=False, 
             continue
         if wait_min and not last_cycle and r["status"] == "open" and RM.minimizable(r, root):
             left["waiting_min"].append(r["sig"])
+            continue
+        if withheld(r["sig"], root):
+            left["replay_pending"].append(r["sig"])
             continue
         cands.append(r)
     groups = sorted(group(cands, counts), key=lambda g: (_prio(g["_recs"], counts), g["file"]))
@@ -176,7 +225,7 @@ def make(cycle, root=None, run=None, max_bundles=MAX_BUNDLES, last_cycle=False, 
     for b in out:
         if b["deferred"]:
             continue
-        for s in b["sigs"]:
+        for s in list(b["sigs"]):
             if not do_regress:
                 break
             try:
@@ -184,9 +233,29 @@ def make(cycle, root=None, run=None, max_bundles=MAX_BUNDLES, last_cycle=False, 
                 b["regress"][s] = {"test": RG.test_name(r), "fails": r.get("fails"), "error": r.get("error")}
             except Og2Error as e:
                 b["regress"][s] = {"test": None, "fails": None, "error": str(e)}
+                continue
+            how = settled(recs[s], r, root)
+            if how == "fixed":
+                findings.add([findings.status_event(s, "fixed", f"its regress test passes on the head (og2 bundle {cycle})",
+                                                    RM.head_of(tree), fixed_by="an earlier commit")], root)
+                left["fixed_on_head"].append(s)
+            elif how == "pending":
+                from . import faultcase
+                faultcase.mark_pending([s], RM.head_of(tree), None, root)
+                withheld(s, root)
+                left["replay_pending"].append(s)
+            if how:
+                b["sigs"].remove(s)
+        if not b["sigs"]:                               # nothing left for a fixer
+            for x in out:
+                if x["after"] == b["id"]:
+                    x["after"], x["status"] = b["after"], "waiting" if b["after"] else "live"
+            continue
+        b["cks"] = sorted({findings.ck_of(recs[s])[0] for s in b["sigs"]}, key=b["cks"].index)
         b["handoff"] = write_handoff(b, recs, tree, root)
         idx[b["id"]] = {k: b[k] for k in ("cycle", "file", "sigs", "cks", "riders", "after", "status", "handoff")}
         idx[b["id"]]["made"] = utc_now()
+    out = [b for b in out if b["sigs"]]
     write_json(index_path(root), idx)
     return {"cycle": cycle, "bundles": out, "waiting": [b["id"] for b in out if b["deferred"]], "left_out": left}
 

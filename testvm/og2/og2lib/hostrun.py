@@ -135,6 +135,9 @@ def handler_argv(job):
     if job["cls"] == "fuzz":                            # S1 (OG2-4's og2-fuzz): og2lib/fuzz.py
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return [sys.executable, "-c", FUZZ_HANDLER.format(og2=og2)], None
+    if job["cls"] == "build":                           # dispatch's first job on a host: og2lib/fuzz.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", FUZZ_HANDLER.format(og2=og2).replace("handler_main", "build_main")], None
     if job["cls"] in ("faultguest", "rescuer") and not str(job.get("target") or "").startswith("bb."):
         og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-7: S4a, P7 md/LVM, RMvm
         mod = "faultguest" if job["cls"] == "faultguest" else "loadkill"

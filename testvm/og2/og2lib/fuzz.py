@@ -191,8 +191,8 @@ def vendor_dir(tree):
     return os.path.join(host_root(), "vendor", f"fuzz-{s}") if s else None
 
 
-def warm_dir(toolchain=NIGHTLY, plant=False):
-    return os.path.join(host_root(), "warm", f"fuzz-{toolchain}{'-plant' if plant else ''}")
+def warm_dir(toolchain=NIGHTLY):
+    return os.path.join(host_root(), "warm", f"fuzz-{toolchain}")
 
 
 def master_host():
@@ -212,9 +212,9 @@ def symbolizer():
             or shutil.which("addr2line"))
 
 
-def fuzz_env(tree, toolchain=NIGHTLY, plant=False, vendor=None):
+def fuzz_env(tree, toolchain=NIGHTLY, vendor=None):
     """og2-fuzz's environment: the nightly, the warm target dir, offline with the vendored crates, ASan's symbolizer."""
-    env = {"OG2_NIGHTLY": toolchain, "CARGO_TARGET_DIR": warm_dir(toolchain, plant), "CARGO_NET_OFFLINE": "true",
+    env = {"OG2_NIGHTLY": toolchain, "CARGO_TARGET_DIR": warm_dir(toolchain), "CARGO_NET_OFFLINE": "true",
            "RUST_BACKTRACE": "1", "OG2_HOST_ROOT": host_root()}
     v = vendor or vendor_dir(tree)
     if v and os.path.isdir(v):
@@ -558,13 +558,19 @@ class Job:
     # --- steps ---
 
     def env(self, **extra):
-        e = fuzz_env(self.tree, self.toolchain, self.plant)
+        e = fuzz_env(self.tree, self.toolchain)
+        if self.plant:                                 # a copy of its own, built once: never on the host's SSD
+            e["CARGO_TARGET_DIR"] = self.warm("fuzz")
         if self.p.get("timeout_s"):
             e["OG2_TIMEOUT"] = str(int(self.p["timeout_s"]))
         if self.p.get("rss_mb"):
             e["OG2_RSS_MB"] = str(int(self.p["rss_mb"]))
         e.update({k: str(v) for k, v in extra.items()})
         return e
+
+    def warm(self, name):
+        """A build dir: the host's warm one, a plant job's own in its RAM dir (its reservation has the room)."""
+        return os.path.join(self.ram, "warm", name) if self.plant else os.path.join(host_root(), "warm", name)
 
     def cmd(self, argv, timeout, **extra):
         return self.runner.cmd(argv, env=self.env(**extra), timeout=max(10, int(timeout)))
@@ -618,7 +624,7 @@ class Job:
         os.makedirs(sd, exist_ok=True)
         try:
             binp = self.binp or os.environ.get("OG2_REPLAY_BIN") or \
-                LC.replay_bin(self.tree, self.runner, os.path.join(host_root(), "warm", "replay-stable"))[0]
+                LC.replay_bin(self.tree, self.runner, self.warm("replay-stable"))[0]
         except Og2Error as e:
             if self.stop:
                 return 0
@@ -1066,6 +1072,33 @@ def problem(out):
         if pat in (out or ""):
             return why
     return None
+
+
+BUILD_TARGETS = ("json", "time")       # one a crate: the crate and its dependencies are what takes the time
+
+
+def host_build(tree, runner=None):
+    """The build job's body: TREE's holt and rescue in the fuzz build, and the stable og2-replay, into the host's warm
+    dirs.  A fuzz or minimize job then links its own target only.  Seconds when they are fresh."""
+    runner = runner or LC.Runner()
+    for t in BUILD_TARGETS:
+        rc, out = runner.cmd([script(tree), "build", t], env=fuzz_env(tree), timeout=1800)
+        if rc:
+            raise Og2Error(f"og2-fuzz build {t}: {problem(out) or f'exit {rc}'}: {LC.tail(out, 6)}")
+    LC.replay_bin(tree, runner, os.path.join(host_root(), "warm", "replay-stable"))
+
+
+def build_main():
+    """og2-host's handler for class build: exit 0 built, 3 a harness problem."""
+    if os.path.isdir(cargo_bin()):
+        os.environ["PATH"] = cargo_bin() + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
+    try:
+        host_build(os.environ["OG2_TREE"])
+    except Og2Error as e:
+        print(f"og2 build job: {e}", file=sys.stderr)
+        return 3
+    print("og2 build job: built")
+    return 0
 
 
 def handler_main():

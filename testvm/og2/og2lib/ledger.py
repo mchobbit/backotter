@@ -102,7 +102,7 @@ def rows(run, results, newby, inp, word, commit=None):
     per = {}
     for r in results:
         job, res = r.get("job") or {}, r.get("result") or {}
-        if job.get("plant"):
+        if job.get("plant") or job.get("cls") == "build":      # a host's builds are no source's result
             continue
         per.setdefault((job.get("source"), job.get("target")), []).append((job, res))
     out = []

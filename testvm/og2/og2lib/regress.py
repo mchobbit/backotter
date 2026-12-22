@@ -26,6 +26,7 @@ into a plant copy, never the checkout, and recorded in its prove store.
 import os
 import re
 import shutil
+import subprocess
 
 from . import OG2_DIR, Og2Error, findings, read_json, utc_now, write_json
 from . import local as LC
@@ -253,11 +254,25 @@ def _body(p, rec, indent):
     return "".join(i + x + "\n" for x in lines)
 
 
+def in_git(tree, rel):
+    """True when TREE's git has REL (committed or staged)."""
+    r = subprocess.run(["git", "-C", tree, "ls-files", "--error-unmatch", "--", rel], capture_output=True)
+    return r.returncode == 0
+
+
 def write(p, tree, rec):
-    """The fixture and the test into TREE (idempotent: a test already there is left)."""
+    """The fixture and the test into TREE (idempotent: a test already there is left, and so is a fixture git has:
+    a fixer's test was written for its bytes, and a later, smaller input breaks it).  True: the fixture was written."""
     fx = os.path.join(tree, p["fixture"])
-    os.makedirs(os.path.dirname(fx), exist_ok=True)
-    shutil.copyfile(p["input"], fx)
+    kept = os.path.isfile(fx) and in_git(tree, p["fixture"])
+    if not kept:
+        os.makedirs(os.path.dirname(fx), exist_ok=True)
+        shutil.copyfile(p["input"], fx)
+    _write_test(p, tree, rec)
+    return not kept
+
+
+def _write_test(p, tree, rec):
     t = p["test"]
     if not t:
         return
@@ -360,10 +375,12 @@ def regress(sig, tree=None, root=None, runner=None, do_check=True, binp=None, ca
         alt = t["file"][:-3] + "/mod.rs"
         if os.path.isfile(os.path.join(tree, alt)):
             t.update(file=alt, name=lib_path(alt, t["fn"]))
-    write(p, tree, rec)
+    wrote = write(p, tree, rec)
     res = {"sig": sig, "crate": p["crate"], "target": p["target"], "arm": p["arm"], "fixture": p["fixture"],
            "input": p["input"], "test": ({k: v for k, v in p["test"].items() if k != "call"} if p["test"] else None),
            "tree": tree, "t": utc_now(), "checked": False}
+    if not wrote:
+        res["fixture_kept"] = True
     fz = fuzz_only(dict(rec, sig=sig), root)
     if fz:
         res["needs"] = "fuzz"

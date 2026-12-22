@@ -603,6 +603,25 @@ class Prove(PlantCase):
         self.assertEqual((proof["host"], proof["found"]), ("chopin", True))
 
 
+    def test_a_patch_plants_builds_have_their_room(self):
+        """In RAM (fuzz.Job): so they are in the reservation, not on the SSD and not in zram."""
+        u = PL.unit_of(PL.load("s1-secrets"))
+        self.assertEqual(J.reserve_of(u), (3.0, 5.0))
+        self.assertEqual(J.slots_of(u), 1)
+
+    def test_prove_picks_its_host_by_that_room(self):
+        rem = og2test.FakeRemote(rank=lambda hs: [h for h in hs if h != "cage"])
+        cli = og2test.load_cli()
+        with mock.patch.object(cli.R, "Remote", return_value=rem), \
+                mock.patch.object(cli, "prove_remote", return_value={"plant": "s1-secrets", "found": True}) as pr, \
+                mock.patch.object(PL, "record", return_value={"found": True}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["prove", "s1-secrets", "--host", "cage,copland", "--no-sync"]), 0)
+            self.assertEqual([c for c in rem.calls if c[0] == "pick"], [("pick", ("cage", "copland"), (3.0, 5.0), None, None)])
+            self.assertEqual(pr.call_args[0][1], "copland")
+            rem.rank = lambda hs: []
+            self.assertEqual(cli.main(["prove", "s1-secrets", "--host", "cage,copland", "--no-sync"]), 2)
+
     def test_remote_prove_when_the_starts_ssh_drops(self):
         """The host is asked before "not started" is said: there, the job is waited for."""
         cli = og2test.load_cli()

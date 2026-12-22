@@ -12,8 +12,11 @@ simulate() (`--dry`) plays a whole window on paper, the net live or idle through
 switching), and says per host what starts where and per item what share it used: no host is
 asked.  Dispatcher.run() is the live loop: lock, og2-wt, --after-net, then every POLL_S the
 hosts' probes, the net's state, waiting jobs over a lane that narrowed told to leave
-(CMP_RESERVE_STOP, exit 75, their share re-queued), a fill, starts; a TERM (or OG2_ROOT/
-runs/RUN/stop) touches the stop files on every host and waits up to 10 min for the jobs.
+(CMP_RESERVE_STOP, exit 75, their share re-queued) and running ones over it told to end, a
+fill, starts; a TERM (or OG2_ROOT/runs/RUN/stop) is seen within a second, touches the stop
+files on every host and waits up to 10 min for the jobs.
+With BUILD (a run with fuzz or minimize jobs) a host's first job is a build job (class build, no budget's
+time): og2-wt's builds under their own reservation; the host is filled once that has ended.
 Before each start the wrapper guard (guard.dispatch_refusals, §10): no plant job, no `*.wrap` or
 non-round tool path; og2-host checks the tools' sha256 and the job dir again on the host.
 A start whose ssh times out or drops is never simply re-queued: _landed() asks the host first.
@@ -37,6 +40,9 @@ STOP_WAIT_S = 600
 HOST_ROOT_REMOTE = "/bkoscratch/og2"
 HOST_OG2 = "og2-wt/testvm/og2/og2-host"
 FIRST = ("RM", "RMvm")
+BUILD_WALL_S = 1800
+BUILD_POLL_S = 15                      # while a host builds its lanes wait
+NET_GRACE_S = 300                      # a job this near its end is left to it when the net goes live
 NET_RAN = ("started", "part")          # after_net's states in which a t2 run had a host job
 
 
@@ -202,21 +208,32 @@ def start_line(job):
 
 class Dispatcher:
     def __init__(self, planner, remote, hosts, run, mac_root, root=None, poll=POLL_S, clock=time.time,
-                 sleep=time.sleep, say=print, alive=None, before_start=None, net=None):
+                 sleep=None, say=print, alive=None, before_start=None, net=None, drain=None,
+                 build=False):
         self.p, self.remote, self.hosts, self.run = planner, remote, list(hosts), run
         self.before_start = before_start   # (job) before its start line: fuzz.before_start's corpus refresh
         self.net = net             # after_net's answer (dispatch.json "net"); None: no --after-net
         self.mac_root, self.root = mac_root, root or og2_root()
-        self.poll, self.clock, self.sleep, self.say = poll, clock, sleep, say
+        self.poll, self.clock, self.sleep, self.say = poll, clock, sleep or self._nap, say
+        self.drain = drain         # () -> True: no work is left to hand out, so the run ends with its last job
+        self.build = build         # a build job first on each host
+        self.told = set()          # running jobs told to end, the net being live
         self.alive = alive
         self.started = {}          # job id -> job JSON
         self.unsure = {}           # job id -> job JSON: its start's ssh failed and the host has not said since
         self.refunded = {}         # job id -> slot-hours given back, once a job (0: it used its wall)
         self.stop_flag = False
+        self.stopping = False
         self.state_path = os.path.join(self.root, "runs", run, "dispatch.json")
 
     def _term(self, *_):
         self.stop_flag = True
+
+    def _nap(self, secs):
+        """time.sleep, but a TERM or the stop file ends it: a stop's 3 minutes (§17) go to the hosts' jobs."""
+        end = time.monotonic() + secs
+        while time.monotonic() < end and not (self._stop_requested() and not self.stopping):
+            time.sleep(max(0.0, min(1.0, end - time.monotonic())))
 
     def _stop_requested(self):
         return self.stop_flag or os.path.exists(os.path.join(self.root, "runs", self.run, "stop"))
@@ -241,11 +258,35 @@ class Dispatcher:
         for h in self.hosts:
             for pj in (probes.get(h) or {}).get("jobs") or ():
                 j = self.started.get(pj["job"])
-                if j and pj["job"] not in self.refunded:
+                if j and pj["job"] not in self.refunded and j["cls"] != "build":
                     sh = unused(j, pj)
                     if sh is not None:
                         self.p.refund(j, sh)
                         self.refunded[pj["job"]] = round(sh, 4)
+
+    def _builds(self, now, net, live, probes):
+        """The build jobs to start now; the planner then fills only the hosts whose build has ended (however: a
+        failed one shows in the jobs that build again).  One that left the line, was stopped (the net) or never
+        got a lane is started when the host has a lane for it."""
+        status = {pj["job"]: "left" if pj.get("verdict") == "STOPPED" else pj["status"]
+                  for pr in probes.values() for pj in (pr or {}).get("jobs") or ()}
+        out, ready = [], []
+        for h in self.hosts:
+            mine = [j for j in self.started.values() if j["host"] == h and j["cls"] == "build"
+                    and status.get(j["job"]) != "left"]
+            if any(status.get(j["job"]) in ("done", "dead") or j.get("end_by", 0) <= now for j in mine):
+                ready.append(h)
+            elif not mine:
+                u = jobs.unit("build", "build.host")
+                w = int(min(BUILD_WALL_S, self.p.window_end - now, self.p.cutoff - B.CUTOFF_MARGIN_S - now))
+                if w >= jobs.MIN_WALL_S and L.fits(self.p.table, h, net.get(h, False), live.get(h, []), u)[0]:
+                    self.p.n += 1
+                    j = jobs.make_job(self.run, self.p.cycle, "BUILD", "build", u, self.p.n, h, w, now=now)
+                    j["end_by"] = now + w
+                    live.setdefault(h, []).append(j)
+                    out.append(j)
+        self.p.hosts = ready
+        return out
 
     def _landed(self, j):
         """After a start whose ssh timed out or dropped: is J on its host?  True or None (no answer yet: it
@@ -259,26 +300,46 @@ class Dispatcher:
             self.unsure.pop(j["job"], None)
         if got is False:
             self.started.pop(j["job"], None)
-            self.p.refund(j)
+            self._refund(j)
         self.say(f"og2: {j['host']}: {j['job']}: the start's ssh failed; " + {
             True: "the job is there", False: "the job is not there: refunded",
             None: "no answer from the host: taken as started, asked again"}[got])
         return got
 
+    def _refund(self, j):
+        if j["cls"] != "build":
+            self.p.refund(j)
+
     def _narrowed(self, net, live_by_host):
-        """Waiting jobs over a lane that narrowed: told to leave (their KEEP/stop)."""
+        """The jobs over a lane that narrowed: the waiting ones told to leave the line, then the running ones told
+        to end (guests last, else the one with the most time left first), but for those that end within
+        NET_GRACE_S.  Only the narrow lane's jobs stay: a reservation holds for its whole job, and a t2 cell
+        would wait for up to an hour of the wide lane's (smoke 0, on copland: 29 min 46 s)."""
         for h in self.hosts:
             if not net.get(h):
                 continue
-            ls, ld, lm = self.p.table.lane(h, True)
+            lane = self.p.table.lane(h, True)
             lst = live_by_host.get(h, [])
-            waiting = [j for j in lst if j.get("status") == "waiting"]
-            while waiting and not _within(L.used(lst), (ls, ld, lm)):
-                j = waiting.pop()
-                self.remote.run(h, f"python3 ~/backotter-work/{HOST_OG2} stop "
-                                   f"{shlex.quote(self.run)} {shlex.quote(j['job'])}")
+            keep = [j for j in lst if j["job"] not in self.told]
+            for j in [j for j in reversed(lst) if j.get("status") == "waiting"]:
+                if not _over(keep, lane):
+                    break
+                self._stop_job(h, j)
+                keep = [x for x in keep if x is not j]
                 lst.remove(j)
                 self.say(f"og2: {h}: {j['job']} told to leave the line (the net went live)")
+            rest = lambda j: j.get("end_by", 0) - self.clock()          # noqa: E731
+            for j in sorted((j for j in keep if j.get("status") == "running" and rest(j) > NET_GRACE_S),
+                            key=lambda j: (bool(j.get("vm")), -rest(j))):
+                if not _over(keep, lane):
+                    break
+                self._stop_job(h, j)
+                self.told.add(j["job"])
+                keep = [x for x in keep if x is not j]
+                self.say(f"og2: {h}: {j['job']} told to end (the net went live)")
+
+    def _stop_job(self, h, j):
+        self.remote.run(h, f"python3 ~/backotter-work/{HOST_OG2} stop {shlex.quote(self.run)} {shlex.quote(j['job'])}")
 
     def _save(self):
         write_json(self.state_path, {"run": self.run, "hosts": self.hosts, "t": utc_now(),
@@ -321,15 +382,16 @@ class Dispatcher:
             self.resume()
             while True:
                 if self._stop_requested():
+                    self.stopping = True
                     self.say("og2: stop: touching the stop files on every host")
                     self.stop_hosts()
                     end = self.clock() + STOP_WAIT_S
                     while self.clock() < end:
                         probes = {h: self.remote.probe(h, self.run) for h in self.hosts}
-                        if not any(pj["status"] in ("running", "waiting")
-                                   for pr in probes.values() for pj in pr.get("jobs") or ()):
+                        if not any(pr.get("error") or pj["status"] in ("running", "waiting")
+                                   for pr in probes.values() for pj in pr.get("jobs") or ({"status": None},)):
                             break
-                        self.sleep(min(self.poll, 30))
+                        self.sleep(min(self.poll, 10))
                     self._requeue(probes)
                     self._save()
                     return 5
@@ -346,11 +408,12 @@ class Dispatcher:
                 self._requeue(probes)
                 self._narrowed(net, live)
                 if now < self.p.window_end:
-                    for j in self.p.fill(now, net, live):
+                    first = self._builds(now, net, live, probes) if self.build else []
+                    for j in first + self.p.fill(now, net, live):
                         refused = guard.dispatch_refusals(j)
                         if refused:
                             self.say(f"og2: {j['job']} refused, not started: {'; '.join(refused[:3])}")
-                            self.p.refund(j)
+                            self._refund(j)
                             continue
                         if self.before_start:
                             self.before_start(j)
@@ -361,16 +424,19 @@ class Dispatcher:
                                 continue
                         elif rc:
                             self.say(f"og2: {j['host']}: {j['job']} not started: {err.strip()[-200:]}")
-                            self.p.refund(j)
+                            self._refund(j)
                             continue
                         self.started[j["job"]] = j
                         self.say(f"og2: {j['host']}: {j['job']} ({j['wall_s'] // 60} min, "
                                  f"{'narrow' if net.get(j['host']) else 'wide'} lane)")
                     self._save()
+                    if self.drain and self.drain() and not self.unsure and not any(live.values()):   # (live: this pass's too)
+                        return 0
                 elif not any(j.get("status") in ("running", "waiting") for lst in live.values() for j in lst):
                     self._save()
                     return 0
-                self.sleep(self.poll)
+                self.sleep(min(self.poll, BUILD_POLL_S) if self.build and len(self.p.hosts) < len(self.hosts) and any(
+                    j["cls"] == "build" and j["host"] not in self.p.hosts for j in self.started.values()) else self.poll)
         finally:
             signal.signal(signal.SIGTERM, old)
 
@@ -391,6 +457,10 @@ def unused(job, pj):
 
 def _within(u, lane):
     return u[0] <= lane[0] and u[1] <= lane[1] + L.EPS and u[2] <= lane[2] + L.EPS
+
+
+def _over(jobs_, lane):
+    return bool(jobs_) and not _within(L.used(jobs_), lane)
 
 
 def after_net(mac_root, wait_s, clock=time.time, sleep=time.sleep, poll=30, alive=None, seen=()):

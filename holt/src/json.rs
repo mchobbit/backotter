@@ -713,9 +713,12 @@ impl Parser<'_> {
                 return Ok(Value::Int(n));
             }
         }
-        text.parse::<f64>()
-            .map(Value::Float)
-            .map_err(|_| self.err("bad number"))
+        match text.parse::<f64>() {
+            Ok(f) if f.is_finite() => Ok(Value::Float(f)),
+            // Past f64 `parse` gives an infinity, which no JSON text is.
+            Ok(_) => Err(self.err("number out of range")),
+            Err(_) => Err(self.err("bad number")),
+        }
     }
 }
 
@@ -929,6 +932,30 @@ mod tests {
             parse("18446744073709551616").unwrap(),
             Value::Float(18_446_744_073_709_551_616.0)
         );
+    }
+
+    #[test]
+    fn parse_refuses_a_number_past_f64() {
+        // OtterGrind2 346ac003824e5f46: these were read as an infinity, which
+        // prints as null.  An integer past u64 goes the same way.
+        let long = "9".repeat(400);
+        for bad in ["2E367", "-2E367", "1e309", "[1, 2e999]", &long] {
+            let e = parse(bad).unwrap_err();
+            assert_eq!(e.message, "number out of range", "{bad}");
+        }
+        // The largest there are, and what rounds to zero, still read and
+        // print back as they are.
+        for ok in [
+            "1.7976931348623157e308",
+            "-1.7976931348623157e308",
+            "5e-324",
+            "1e-400",
+            "-0.0",
+        ] {
+            let v = parse(ok).unwrap();
+            assert_eq!(parse(&v.compact()).unwrap(), v, "{ok}");
+            assert_eq!(parse(&v.pretty()).unwrap(), v, "{ok}");
+        }
     }
 
     #[test]

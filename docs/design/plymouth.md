@@ -1029,7 +1029,8 @@ boots `other>bko-rescue-nomodeset`. Where it differs from the plan above:
   `img-inputs.tsv` `linux ... tests` row), typed after checks.sh: `[splash]`
   `splash-boot` (the `SCREEN` words, `plymouth-start.service`'s condition
   met, `/sys/class/tty/console/active` only `tty0`), `splash-quit`,
-  `splash-watchdog` and `console-font`; `[splash-toram]` `toram-progress`; `[splash-bios]`
+  `splash-watchdog` and `console-font`; `[splash-toram]` `toram-progress` and
+  `shutdown-hold` (below); `[splash-bios]`
   `bios-simpledrm`; `[safe]` `safe-plain`; `[safe-bios]` `safe-vgacon` (VGA+
   and no DRM card). `console-font` takes QEMU's screen size from a
   screendump of the console ("Console font").
@@ -1042,6 +1043,18 @@ boots `other>bko-rescue-nomodeset`. Where it differs from the plan above:
   the opposite, for the serial, plain and safe graphics boots: no line, no
   process; a `splash` boot leaves it out, as `serial-plain`. The emergency
   pass has no shell, so neither.
+- `shutdown-hold` (2026-12-22), on the run from RAM's `splash` boot only.
+  There `splash-shutdown` failed 10 of 23 runs, with and without the
+  watchdog's change: the power-off took about 6 s, black for 2-7 s, and the
+  splash was mostly up for one 0.28 s screendump step or less. Most likely cause:
+  `reads-from-ram` drops the page cache just before, so plymouthd is read
+  again from the squashfs and is the last thing the power-off waits for. The
+  same boots by hand, cache warm and the stick left in, powered off in 2.8 s
+  with the splash up. So the check starts a unit, `bko-shutdown-hold`, whose
+  stop waits for `plymouth-poweroff.service` to be active (15 s at most) and
+  then 2 s: the power-off lasts long enough to see a splash that is drawn,
+  and one that isn't still fails. A real power-off with a cold cache can
+  still be black for some seconds, with only a flash of the splash.
 - checks.sh gains `initrd-plymouth` and `plymouth-theme` (amd64, below) and
   `serial-plain` (no `splash`; `plymouth-start.service` inactive, its
   condition not met or the unit not found), which a `splash` boot leaves

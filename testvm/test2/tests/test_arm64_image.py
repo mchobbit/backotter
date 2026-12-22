@@ -1339,7 +1339,8 @@ class SplashHarness(unittest.TestCase):
                 ("splash", None, "uefi", ["splash-boot", "splash-quit", "splash-watchdog", "console-font"]),
                 ("splash", None, "uefi-secureboot", ["splash-boot", "splash-quit", "splash-watchdog", "console-font"]),
                 ("splash", None, "bios", ["splash-boot", "splash-quit", "splash-watchdog", "console-font", "bios-simpledrm"]),
-                ("splash", "toram", "uefi", ["splash-boot", "splash-quit", "splash-watchdog", "console-font", "toram-progress"]),
+                ("splash", "toram", "uefi", ["splash-boot", "splash-quit", "splash-watchdog", "console-font", "toram-progress",
+                                             "shutdown-hold"]),
                 ("safe", None, "bios", ["safe-plain", "safe-vgacon"]),
                 ("safe", None, "uefi", ["safe-plain"])):
             with self.subTest(screen=screen, ram=ram, fw=fw):

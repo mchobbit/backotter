@@ -890,6 +890,71 @@ class CopyOnAFrozenDaemon(unittest.TestCase):
                 p.wait()
 
 
+class ShutdownHold(unittest.TestCase):
+    """screen-checks.sh's shutdown-hold: the unit it starts, and that unit's stop, run here."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="t2-hold-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        text = (STICK / "linux" / "screen-checks.sh").read_text()
+        line = [ln for ln in text.splitlines() if ln.startswith("[splash-toram] check shutdown-hold ")]
+        self.assertEqual(len(line), 1)
+        self.cmd = shlex.split(line[0].removeprefix("[splash-toram] "))[2]
+        # systemd-run keeps its arguments; systemctl shows them, and says the splash is up from its
+        # UP-th is-active on; sleep only notes its argument (but takes a moment)
+        self.tool("systemd-run", 'printf "%s\\n" "$@" >"$T/args"')
+        self.tool("systemctl", 'case "$*" in *ActiveState*) echo "${STATE:-active}" ;; '
+                  '*ExecStop*) grep "^ExecStop=" "$T/args" ;; '
+                  '"-q is-active plymouth-poweroff.service") echo x >>"$T/asked"; '
+                  'test "$(grep -c x "$T/asked")" -ge "$UP" ;; *) exit 9 ;; esac')
+        self.tool("timeout", 'shift; exec "$@"')
+        self.tool("sleep", 'echo "$1" >>"$T/slept"; exec /bin/sleep 0.05')
+
+    def tool(self, name, body):
+        f = self.t / "bin" / name
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(f"#!/bin/sh\n{body}\n")
+        f.chmod(0o755)
+
+    def run_it(self, argv, **env):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, T=str(self.t), PATH=f"{self.t}/bin:{os.environ['PATH']}", **env))
+
+    def stop_argv(self):
+        r = self.run_it([SH, "-c", self.cmd])
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        args = (self.t / "args").read_text().splitlines()
+        self.assertIn("RemainAfterExit=yes", args)      # or the unit is gone before the power-off
+        self.assertEqual(args[-1], "/bin/true")
+        stop = [a.removeprefix("ExecStop=") for a in args if a.startswith("ExecStop=")]
+        self.assertEqual(len(stop), 1)
+        self.assertNotRegex(stop[0], r"[$%]")           # systemd would expand them
+        argv = shlex.split(stop[0])                     # as systemd splits it
+        self.assertEqual((argv[:2], len(argv)), (["/bin/bash", "-c"], 3))
+        return argv
+
+    def test_the_stop_waits_for_the_shutdown_splash_and_two_seconds(self):
+        r = self.run_it(self.stop_argv(), UP="4")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual((self.t / "slept").read_text().split(), ["0.2"] * 3 + ["2"])
+
+    def test_a_splash_that_never_comes_holds_it_for_a_time_only(self):
+        argv = self.stop_argv()
+        self.assertEqual(argv[2].count("SECONDS >= 15"), 1)
+        argv[2] = argv[2].replace("SECONDS >= 15", "SECONDS >= 1")
+        r = self.run_it(argv, UP="999999")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual((self.t / "slept").read_text().split()[-1], "2")
+
+    def test_no_unit_or_no_stop_fails(self):
+        self.assertNotEqual(self.run_it([SH, "-c", self.cmd], STATE="inactive").returncode, 0)
+        self.tool("systemd-run", ': >"$T/args"')
+        r = self.run_it([SH, "-c", self.cmd])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("its stop: nothing", r.stdout)
+
+
 class WatchdogChecks(unittest.TestCase):
     """The image's checks of the watchdog (stick/linux/screen-checks.sh's splash-watchdog,
     checks.sh's no-splash-watchdog), run as boot-test.py's check() does (sh -c), with a dmesg

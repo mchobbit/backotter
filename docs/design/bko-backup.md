@@ -967,6 +967,44 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   gains nothing.  Now as above: only those still missing blobs, only
   just before a due prune, a partial run's guard, and the record kept
   after a forget stopped part-way.
+- QEMU proof of open question 19's forget (2026-12-22, cinqcent; debian12,
+  a throwaway overlay; static bko-backup 09265346 and a bko-holt built
+  from this branch in the bundle, rustic-bko .10; a blank second disk as
+  target; run dmg2 PASS, 59 checks).  Keep daily 3, weekly 2, monthly 2,
+  `prune_days` 7, the guest's clock set forward before each run.  r1-r3
+  on three days (a 128 MiB file of random bytes from r2 on).  Two data
+  packs damaged on the target: r3's own (27 blobs, r3's system.json among
+  them, so its blobs never come back) and one holding only the static
+  file's blobs (r2's and r3's, written again by the next backup).  `check
+  --full` exit 6, both packs in the mark; `check --repair` exit 0, both
+  in `damaged-packs/`, exactly r2 and r3 tagged `bko-damaged`.  A dry run
+  (no run's own, so no checked snapshot made after them) keeps both and
+  names each ("would forget snapshot ID (TIME, bko-damaged) at the next
+  due prune after a checked run, ..."), prune not due.  r4 (checked, no
+  prune due) keeps both ("2 bko-damaged snapshot(s) kept until the next
+  due prune (the prune isn't due)").  r5, the prune due: r3 forgotten
+  just before it, still missing 20 blobs, one "forgot bko-damaged
+  snapshot ID (TIME): ..." line in run.log with the "forget:" line
+  before it; r2 kept, its blobs back ("none of them makes the prune
+  refuse"); the prune passed, its pack read; `check --full` exit 0.  Then
+  `prune_days` 1: a snapshot rustic-bko itself saved as another tool
+  would (tag `bko-stick-backup`, no `bko-backup`, the same host, the
+  machine's system.json at `/.bko-holt`), its one file's pack damaged,
+  tagged by `check --repair`: r6 (checked, exit 0) keeps it ("another
+  tool's (no bko-backup tag): never forgotten by this tool"), the prune
+  refused ("Blob ID ... is missing in index files"), said ("no prune can
+  pass while these bko-damaged snapshot(s) are kept ...; forgetting them
+  is the user's call"); forgotten by hand, r7's prune passes.  A
+  `bko-read-owed` tag planted on the oldest checked snapshot: r8's whole
+  read names every snapshot but r2 (`bko-damaged`), its own included;
+  `check --full` exit 0.  After every run its forget is held to the
+  policy computed apart (the damaged one forgotten only at r5), and
+  nothing is left mounted, locked or running.  r8's snapshot, the
+  newest, restored by `bko-holt load` from its own layout: fsmeta 0
+  differences but the boot stage's, boots, the dumps agree.  So a
+  damaged snapshot whose blobs come back is kept (whole again), not
+  forgotten; one with no checked snapshot made after it (the dry run) is
+  kept.  The partial-run guard is unit-tested only (forget.rs).
 - REST: the same commands; a prune on a REST target is untested here.
   `check --repair` on REST still refuses (a fork command).
 - Review of BB11 (2026-12-22):

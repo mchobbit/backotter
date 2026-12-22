@@ -4352,11 +4352,14 @@ impl Builder<'_> {
             }
             if never.iter().any(|r| r == "opal") {
                 // Without the kept header `luks` makes a software-encrypted
-                // container of a hw-opal one; a hw-opal-crypt one's keyslot
-                // has the cipher's key and the drive's together (768 bits),
-                // which luksFormat refuses for the cipher.
-                let drive_only = c.at(&["segments", "0"]).and_then(|s| s.get_str("type")) == Some("hw-opal");
-                steps.push_str(if drive_only && super::luksunread::sealed_system(&self.layout.v, under).is_none() {
+                // container of it, but for a hw-opal-crypt one whose key
+                // luksFormat refuses (`opal_key_too_big`).
+                let made = match c.at(&["segments", "0"]).and_then(|s| s.get_str("type")) {
+                    Some("hw-opal") => true,
+                    Some("hw-opal-crypt") => opal_key_too_big(c, &luks_passphrase_keyslot(c)).is_none(),
+                    _ => false,
+                };
+                steps.push_str(if made && super::luksunread::sealed_system(&self.layout.v, under).is_none() {
                     "; opal is the drive's own encryption, which load doesn't set up: dump again without --keep-luks-header for it, and load makes a software-encrypted container instead, with a new volume key"
                 } else {
                     "; opal is the drive's own encryption, which load doesn't set up, with the kept header or without: on the source, copy its files elsewhere, make the container anew with software encryption alone (cryptsetup luksFormat without --hw-opal) and put them back, then dump and back up again"
@@ -4548,6 +4551,18 @@ impl Builder<'_> {
             // (`content.key_files`) isn't the passphrase's: left out of
             // the choice while another is left (load/lukskeys.rs).
             let ks = luks_passphrase_keyslot(&self.passphrase_cost_view(&name, &c));
+            if let Some((bits, max, cipher)) = opal_key_too_big(&c, &ks) {
+                let n = self.luks_called(&under);
+                self.coded(
+                    Problem::new(
+                        ProblemCode::OpalKeySize,
+                        format!("{n}: its LUKS2 container is encrypted by {cipher} and by the drive itself (OPAL: a hw-opal-crypt segment), and its recorded key, {bits} bits, is both keys together, more than the {max} that cipher takes: cryptsetup luksFormat would refuse to make it anew on {dev} (it would after the disk is wiped), and luksHeaderRestore a header the dump kept: on the source, copy its files elsewhere, make the container anew with software encryption alone (cryptsetup luksFormat without --hw-opal) and put them back, then dump and back up again"),
+                    )
+                    .with("dev", n.as_str())
+                    .with("key_bits", bits),
+                );
+                return;
+            }
             if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -4558,9 +4573,7 @@ impl Builder<'_> {
             if let Some(e) = s(&seg, "encryption") {
                 a.push(format!("--cipher={e}"));
             }
-            if let Some(k) = num(&ks, "key_bits")
-                .or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits")))
-            {
+            if let Some(k) = luks2_key_bits(&c, &ks) {
                 a.push(format!("--key-size={k}"));
             }
             if let Some(ss) = num(&seg, "sector_size").or(geometry.map(|g| g.1)) {
@@ -14780,6 +14793,38 @@ fn luks_untokened_keyslots(c: &Value) -> Vec<Value> {
         .filter(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
         .cloned()
         .collect()
+}
+
+/// The key size load gives luksFormat for the LUKS2 content C, KS the
+/// keyslot whose cost the new passphrase's takes: the volume key's.
+fn luks2_key_bits(c: &Value, ks: &Value) -> Option<u64> {
+    num(ks, "key_bits").or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits")))
+}
+
+/// A hw-opal-crypt container (C, KS as `luks2_key_bits`'s) whose recorded
+/// key, the cipher's and the drive's (256 bits) together, is more than the
+/// cipher takes, so luksFormat refuses it: (its bits, the cipher's most, the
+/// cipher).  Tried on 2.7.5: XTS takes up to 512, blowfish 384, CBC and
+/// adiantum 256 and not 384 or 512.  None for one it takes (XTS's 256 bits
+/// and the drive's: made as software encryption with 512), and for any
+/// other container.
+fn opal_key_too_big(c: &Value, ks: &Value) -> Option<(u64, u64, String)> {
+    let seg = c.at(&["segments", "0"])?;
+    if seg.get_str("type") != Some("hw-opal-crypt") {
+        return None;
+    }
+    // (With no cipher recorded, luksFormat's own: aes-xts-plain64.)
+    let cipher = seg.get_str("encryption").unwrap_or("aes-xts-plain64");
+    let max = if cipher.contains("xts") {
+        512
+    } else if cipher.starts_with("blowfish") {
+        448
+    } else {
+        256
+    };
+    luks2_key_bits(c, ks)
+        .filter(|&k| k > max)
+        .map(|k| (k, max, cipher.to_string()))
 }
 
 /// The PBKDF arguments that give a new LUKS2 keyslot the cost of the

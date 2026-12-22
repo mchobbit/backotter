@@ -16977,6 +16977,8 @@ fn an_opal_kept_headers_refusal_says_what_to_do() {
     for (kind, cipher, bits, without) in [
         ("hw-opal", "", 256, true),
         ("hw-opal-crypt", r#", "encryption": "aes-xts-plain64", "sector_size": 512"#, 768, false),
+        // A 256-bit XTS key and the drive's: 512, which XTS takes.
+        ("hw-opal-crypt", r#", "encryption": "aes-xts-plain64", "sector_size": 512"#, 512, true),
     ] {
         for req in [r#""opal""#, r#""opal", "offline-reencrypt""#] {
             let header = format!(
@@ -16993,10 +16995,82 @@ fn an_opal_kept_headers_refusal_says_what_to_do() {
                 let b = built_from(&data_luks(&header, None, &["luks"]), &["--key-file", "data=/k/pw"]);
                 assert!(b.problems.is_empty(), "{:?}", b.problems);
                 let f = luks_format_of(&b).join(" ");
-                assert!(f.contains("--key-size=256") && !f.contains("--cipher") && !f.contains("opal"), "{f}");
+                assert!(f.contains(&format!("--key-size={bits}")) && f.contains("--cipher") == !cipher.is_empty() && !f.contains("opal"), "{f}");
             }
         }
     }
+}
+
+/// `data_luks`'s container with one segment of type KIND and cipher CIPHER,
+/// and one keyslot of BITS (none: no keyslot recorded).
+fn opal_luks(kind: &str, cipher: Option<&str>, bits: Option<u64>) -> String {
+    let c = cipher.map_or(String::new(), |c| format!(r#", "encryption": "{c}", "sector_size": 512"#));
+    let k = bits.map_or(String::new(), |b| {
+        format!(r#"{{"id": "0", "type": "luks2", "key_bits": {b}, "cipher": "aes-xts-plain64", "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 1000}}"#)
+    });
+    let header = format!(
+        r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{{"id": "0", "type": "{kind}", "offset": "8388608", "size": "1982857216"{c}}}], "keyslots": [{k}], "tokens": [], "config_flags": [], "config_requirements": {{"mandatory": ["opal"]}}"#
+    );
+    data_luks(&header, None, &["luks"])
+}
+
+/// A hw-opal-crypt container without a kept header: its recorded key is the
+/// cipher's and the drive's together.  Where that is more than the cipher
+/// takes, luksFormat would refuse it once the disk is wiped (tried on 2.7.5:
+/// XTS with 640 and 768 bits, CBC with 384 and 512, adiantum with 512), so
+/// the plan does, with a step that works.
+#[test]
+fn an_opal_crypt_key_past_its_ciphers_is_refused_at_plan_time() {
+    for (cipher, bits) in [
+        ("aes-xts-plain64", 768),
+        ("aes-xts-plain64", 640),
+        ("serpent-xts-plain64", 768),
+        ("aes-cbc-essiv:sha256", 512),
+        ("aes-cbc-essiv:sha256", 384),
+        ("xchacha20,aes-adiantum-plain64", 512),
+    ] {
+        let b = built_from(&opal_luks("hw-opal-crypt", Some(cipher), Some(bits)), &["--key-file", "data=/k/pw"]);
+        let p = b.coded_problems().0;
+        assert_eq!(p.len(), 1, "{cipher} {bits}: {:?}", b.problems);
+        assert_eq!(p[0].code.as_str(), "opal_key_size", "{cipher} {bits}: {}", p[0].text);
+        let field = |f: &str| p[0].fields.iter().find(|(k, _)| k == f).map(|(_, v)| v.clone());
+        assert_eq!(field("dev").as_ref().and_then(|v| v.as_str()), Some("vda2"));
+        assert_eq!(field("key_bits").as_ref().and_then(|v| v.as_u64()), Some(bits));
+        for want in ["vda2", &format!("{bits} bits"), cipher, "after the disk is wiped", "without --hw-opal"] {
+            assert!(p[0].text.contains(want), "{want}: {}", p[0].text);
+        }
+        assert!(!p[0].text.contains("--keep-luks-header"), "{}", p[0].text);
+        assert!(!every_command(&b).contains("luksFormat"), "{cipher} {bits}");
+    }
+}
+
+/// The OPAL containers load does make, as software ones (hw-opal alone; a
+/// hw-opal-crypt key its cipher takes, as XTS's 256 bits and the drive's
+/// 256), and any other container: the plan of a `crypt` segment, byte for
+/// byte.
+#[test]
+fn an_opal_container_luksformat_takes_is_planned_as_ever() {
+    let plan = |j: &str| {
+        let b = built_from(j, &["--key-file", "data=/k/pw"]);
+        (every_command(&b), b.problems.iter().cloned().collect::<Vec<_>>(), b.notes.iter().cloned().collect::<Vec<_>>())
+    };
+    for (kind, cipher, bits) in [
+        ("hw-opal", None, Some(256)),
+        ("hw-opal-crypt", Some("aes-xts-plain64"), Some(512)),
+        ("hw-opal-crypt", Some("aes-xts-plain64"), None),
+        ("hw-opal-crypt", Some("blowfish-cbc-plain64"), Some(384)),
+    ] {
+        let got = plan(&opal_luks(kind, cipher, bits));
+        assert!(got.1.is_empty(), "{kind} {bits:?}: {:?}", got.1);
+        assert_eq!(luks_formats(&got.0), 1, "{kind} {bits:?}: {}", got.0);
+        assert_eq!(got, plan(&opal_luks("crypt", cipher, bits)), "{kind} {bits:?}");
+    }
+    // Not OPAL's: an odd key size of another container isn't judged here.
+    assert_eq!(luks_formats(&plan(&opal_luks("crypt", Some("aes-xts-plain64"), Some(768))).0), 1);
+}
+
+fn luks_formats(commands: &str) -> usize {
+    commands.matches("cryptsetup luksFormat").count()
 }
 
 /// A kept header with a requirement: one no cryptsetup restores is refused

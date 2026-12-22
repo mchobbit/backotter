@@ -239,6 +239,8 @@ impl Fake {
                 Out::text("")
             }
             "blockdev" if w("--getro") => Out::text("1\n"),
+            // No VG LVM passes over.
+            "pvs" if w("--foreign") => Out::text(r#"{"report":[{"pv":[]}]}"#),
             "blockdev" if w("--getsz") => Out::text("2048\n"),
             "losetup" if w("--find") => {
                 let mut n = self.loops.borrow_mut();
@@ -2408,6 +2410,69 @@ fn an_lvm_report_that_cant_be_read_stops_the_run() {
             "opened"
         ]
     );
+}
+
+#[test]
+fn a_volume_group_lvm_passes_over_is_uncovered() {
+    // vgs and lvs leave out another host's VG and a shared one, exit 0.
+    let fake = |id: &str, lock: &str, lvs: u32| {
+        pv_beside_root(&no_rows("vg"), &no_rows("lv")).words(
+            &["pvs", "--foreign", "--shared"],
+            Out::text(&format!(
+                r#"{{"report":[{{"pv":[{{"pv_name":"/dev/vda2","vg_name":"data","vg_uuid":"CC","vg_systemid":"{id}","vg_lock_type":"{lock}","lv_count":"{lvs}"}}]}}]}}"#
+            )),
+        )
+    };
+    let never_opened = |f: &Fake| {
+        assert!(!f.called("vgchange") && !f.called("lvchange"));
+    };
+    for (id, lock, whose) in [
+        ("nas1", "", "another host (system ID \"nas1\")"),
+        ("nas1", "none", "another host (system ID \"nas1\")"),
+        ("", "sanlock", "lock type \"sanlock\""),
+    ] {
+        let f = fake(id, lock, 2);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        assert_eq!(c, 1, "{id} {lock}: opened");
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "uncovered", "{text}");
+        assert!(
+            text.contains("/dev/vda2 is a PV of volume group \"data\"") && text.contains(whose),
+            "{text}"
+        );
+        never_opened(&f);
+        all_closed(&f, &["/dev/vda"]);
+
+        let f = fake(id, lock, 2);
+        let mut o = opts(&["vda"], &[]);
+        o.allow_uncovered = true;
+        let (c, v) = open(&f, &o);
+        ok_or_show(c, &v, &f);
+        let u = &v.get_arr("unmounted").unwrap()[0];
+        assert_eq!(
+            (u.get_str("kind"), u.get_str("name"), u.get_str("fstype")),
+            (Some("filesystem"), Some("/dev/vda2"), Some("LVM2_member"))
+        );
+        assert!(u.get_str("why").unwrap().contains(whose));
+        never_opened(&f);
+    }
+    // Nothing in it to miss; and an lvm2 that knows no such field, or no
+    // such option, goes on as before.
+    let old = |err: &str| {
+        pv_beside_root(&no_rows("vg"), &no_rows("lv"))
+            .words(&["pvs", "--foreign", "--shared"], Out::fail(3, err))
+    };
+    for f in [
+        fake("nas1", "", 0),
+        old("  Unrecognised field: vg_lock_type"),
+        old("pvs: unrecognized option '--shared'"),
+    ] {
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
+    let (c, v) = open(&old("  Failed to scan devices"), &opts(&["vda"], &[]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "lvm_failed"));
 }
 
 #[test]

@@ -1698,7 +1698,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
   here), `filesystem` (ABRoot's other root; with `--allow-uncovered`, a
   filesystem nothing mounts or one of a type with no proven write-free
-  mount, with `fstype`).
+  mount, with `fstype`; likewise a PV, `fstype` `LVM2_member`, of a
+  volume group that is another host's (system ID) or shared (lock type):
+  it is never opened).
 - Refusals, exit 1, everything opened closed again (`closed`,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk

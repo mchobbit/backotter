@@ -1188,6 +1188,92 @@ impl<'a> Opener<'a> {
         self.h.log(&format!("  not read: {start:?}"));
     }
 
+    /// The VGs on PVS that aren't among VGS, what `vgs` listed: it passes
+    /// over another host's (its system ID) and a shared one (its lock type,
+    /// which needs lvmlockd) without a word.  Never opened: another machine
+    /// may have them in use.  Refused as uncovered, or with
+    /// --allow-uncovered listed, unless there is no LV in it.
+    fn lvm_passed_over(
+        &mut self,
+        cfg: &str,
+        pvs: &[String],
+        vgs: &[BTreeMap<String, String>],
+    ) -> R<()> {
+        let args = [
+            "pvs",
+            "--foreign",
+            "--shared",
+            "--reportformat",
+            "json",
+            "-o",
+            "pv_name,vg_name,vg_uuid,vg_systemid,vg_lock_type,lv_count",
+        ];
+        let o = self.lvm(cfg, &args);
+        if !o.ok() {
+            // An lvm2 from before system IDs or lock types ("Unrecognised
+            // field", "unrecognized option").
+            if o.stderr.to_ascii_lowercase().contains("unrecogni") {
+                return Ok(());
+            }
+            return refuse(
+                "lvm_failed",
+                format!("{} failed: {}", args.join(" "), o.why()),
+            );
+        }
+        let rows = self.lvm_read(&o.stdout, "pvs", "pv", pvs)?;
+        let field = |r: &BTreeMap<String, String>, k: &str| r.get(k).cloned().unwrap_or_default();
+        let mut missing = Vec::new();
+        for r in &rows {
+            let (pv, vg, id) = (
+                field(r, "pv_name"),
+                field(r, "vg_name"),
+                field(r, "vg_uuid"),
+            );
+            if vg.is_empty() || vgs.iter().any(|v| field(v, "vg_uuid") == id) {
+                continue;
+            }
+            let (sysid, lock) = (field(r, "vg_systemid"), field(r, "vg_lock_type"));
+            let whose = if !matches!(lock.as_str(), "" | "none") {
+                format!("is shared between machines (lock type {lock:?}, which needs lvmlockd)")
+            } else if !sysid.is_empty() {
+                format!("belongs to another host (system ID {sysid:?})")
+            } else {
+                "vgs doesn't list".to_string()
+            };
+            let what = format!("volume group {vg:?}, which {whose}");
+            if field(r, "lv_count") == "0" {
+                self.note(format!("{pv} is a PV of {what}: not opened; it has no LVs"));
+            } else if self.o.allow_uncovered {
+                self.note(format!("{pv} is a PV of {what}: not opened, not backed up"));
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "filesystem")
+                        .set("name", pv.as_str())
+                        .set("fstype", "LVM2_member")
+                        .set("why", format!("a PV of {what}: not opened, not backed up"))
+                        .build(),
+                );
+            } else {
+                missing.push((pv, what));
+            }
+        }
+        let Some((dev, _)) = missing.first() else {
+            return Ok(());
+        };
+        refuse_dev(
+            "uncovered",
+            dev,
+            format!(
+                "{}: LVM passes over it here and it isn't opened, so what is in it wouldn't be backed up (--allow-uncovered lists it instead)",
+                missing
+                    .iter()
+                    .map(|(pv, what)| format!("{pv} is a PV of {what}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lvm_layer(&mut self) -> R<()> {
         let pvs: Vec<String> = self
@@ -1218,6 +1304,7 @@ impl<'a> Opener<'a> {
             "vg",
             &pvs,
         )?;
+        self.lvm_passed_over(&q, &pvs, &vgs)?;
         let lvs = self.lvm_rows(
             &q,
             &[

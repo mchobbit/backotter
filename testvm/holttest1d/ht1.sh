@@ -4101,18 +4101,19 @@ rest_down() {
     REST_PID=
 }
 # HT_RESCUE_REST: where the login's password may not be, with the rescuer still up at Done:
-# bko-rescue's own session file is the one place on the image (0600); the config partition
-# (raw), the command lines sampled during the restore (logs/rescue/argv.txt) and this run's
-# logs have none of it.  The forms go over ssh's stdin, never in a command line.
+# anywhere on the image (bko-rescue's session file, repo-url, had it until bko-holt's
+# --wipe-secret took it before the boot stage's programs: one left there is a failed wipe), the
+# config partition (raw), the command lines sampled during the restore (logs/rescue/argv.txt)
+# and this run's logs.  The forms go over ssh's stdin, never in a command line.
 rest_secret_check() {
     local forms=$R/rest/forms f found
     [[ $(sshk "$rkey" 'cat > /dev/null; echo up' < "$forms") == up ]] || { harness "rest-server: the image didn't answer for the login's search"; return; }
     found=$(sshk "$rkey" 'cat > /dev/shm/bb12-forms; grep -rlaF -D skip -f /dev/shm/bb12-forms /run /tmp /var /etc /root /mnt/backotter* /dev/shm 2>/dev/null | grep -v "^/dev/shm/bb12-forms$" | while read -r f; do stat -c "%a %n" "$f"; done; d=$(blkid -L BACKOTTER) && { grep -qaF -f /dev/shm/bb12-forms "$d" && echo "on the config partition $d"; echo "looked: $d"; }; journalctl --no-pager -o cat 2>/dev/null | grep -qF -f /dev/shm/bb12-forms && echo "in the journal"; rm -f /dev/shm/bb12-forms' < "$forms" 2>&1)
     printf '%s\n' "$found" > "$R/logs/rescue/login-found.txt"
     grep -q '^looked: /dev/' <<<"$found" || harness "rest-server: the config partition wasn't searched for the login (logs/rescue/login-found.txt)"
-    # (The session's one file: named by restlogin.rs, repo-url.)
-    f=$(grep -v '^looked: ' <<<"$found" | grep -vE '^600 /run/[^ ]*/repo-url$')
-    [[ -z $f ]] && ok "the login's password: on the image nowhere but in bko-rescue's 0600 session file ($(grep -c '^600 /run/' <<<"$found") left; bko-holt wipes it before the boot stage's programs run), not on its config partition nor in its journal" ||
+    # (A repo-url still in the session's folder, restlogin.rs's file, is one of these: not wiped.)
+    f=$(grep -v '^looked: ' <<<"$found")
+    [[ -z $f ]] && ok "the login's password: nowhere on the image at Done (bko-rescue's session file with it wiped), nor on its config partition or in its journal" ||
         bad "the login's password is on the image: ${f//$'\n'/; } (logs/rescue/login-found.txt)"
     if [[ $(grep -c rustic "$R/logs/rescue/argv.txt") -gt 0 && $(grep -c -- --repo-file "$R/logs/rescue/argv.txt") -gt 0 ]]; then
         ok "$(wc -l < "$R/logs/rescue/argv.txt") command lines sampled on the image during the restore, bko-holt's --repo-file and rustic-bko's among them"

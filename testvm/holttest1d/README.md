@@ -1685,10 +1685,11 @@ puts the repository behind a rest-server of the run's own that wants a login
 password made for the run): system.json has the address with the user's name
 only, and the driver types a wrong password at bko-rescue's "Log in to",
 presses Log in again, and types the right one.  At Done the password may be
-in bko-rescue's session file alone: the image, its config partition (raw),
-its journal, the command lines sampled during the restore and the run's logs
-are searched for it, and the server's log must have the refusal and the data
-read.  The variant needs the pin and the RAM disk, as `+img` does, and mtools
+nowhere (bko-rescue's session file with it, `repo-url`, is wiped before the
+boot stage's programs run; one left is a FAIL): the image, its config
+partition (raw), its journal, the command lines sampled during the restore
+and the run's logs are searched for it, and the server's log must have the
+refusal and the data read.  The variant needs the pin and the RAM disk, as `+img` does, and mtools
 and qemu-io on the host:
 
     cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \

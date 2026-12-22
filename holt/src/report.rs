@@ -3841,6 +3841,9 @@ pub fn build_with(
         sys.warn(w);
     }
     crate::load::bootarea::warn(sys, &out);
+    for w in crate::load::layout::default_unread_warnings(&out) {
+        sys.warn_refused(w, None);
+    }
     for w in crate::load::unrecognised::dump_warnings(&out)
         .into_iter()
         .chain(crate::load::unbacked::dump_warning(&out))

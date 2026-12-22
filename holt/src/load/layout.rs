@@ -476,6 +476,26 @@ pub(crate) fn default_unread(fs: &Value) -> bool {
             .is_none_or(|f| f.iter().any(|x| x.as_str() == Some("default_subvol")))
 }
 
+/// `dump`'s warnings for the report V of each btrfs whose default subvolume
+/// it couldn't read and load can't tell either, for which load refuses it
+/// (`Builder::btrfs_unread`).
+pub(crate) fn default_unread_warnings(v: &Value) -> Vec<String> {
+    let Ok(l) = Layout::from_json(v.clone()) else {
+        return Vec::new();
+    };
+    l.arr(&["storage", "btrfs"])
+        .iter()
+        .filter(|fs| default_unread(fs))
+        .filter_map(|fs| {
+            let at = mounts_of_the_default(&l.v, fs).into_iter().next()?;
+            Some(format!(
+                "btrfs {}: its default subvolume, which fstab mounts at {at}, couldn't be read, and the subvolume mounted there isn't in the list: bko-holt load refuses this layout; dump and back up again",
+                s(fs, "uuid").unwrap_or_default()
+            ))
+        })
+        .collect()
+}
+
 /// A default subvolume the dump couldn't read: the one mounted on the
 /// source where fstab names none, else the one mounted at / (the user,
 /// 2026-12-22).  Left null when that isn't in the dump's list.

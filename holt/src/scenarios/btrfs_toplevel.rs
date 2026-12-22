@@ -270,6 +270,25 @@ fn btrfs_queries_that_fail() {
             .any(|p| p.contains("couldn't read its default subvolume, which fstab mounts at /")),
         "{p:?}"
     );
+    // The dump says so itself, where the list failed too; only then.
+    let refused = |v: &Value| v.get("restore_refused").map(Value::compact);
+    assert_eq!((refused(&good), refused(&v)), (None, None));
+    let both = failing_tools(
+        "default_subvol",
+        &["btrfs subvolume get-default", "btrfs subvolume list"],
+    );
+    let r = refused(&both).unwrap_or_default();
+    assert!(
+        r.contains("its default subvolume, which fstab mounts at /, couldn't be read")
+            && r.contains("bko-holt load refuses this layout"),
+        "{r}"
+    );
+    let p = btrfs_top_level_plan(&both).problems;
+    assert!(
+        p.iter()
+            .any(|p| p.contains("couldn't read its default subvolume")),
+        "{p:?}"
+    );
     // Without the feature it is the top level: nothing is assumed.
     let v = failing_tools("no_holes", &["btrfs subvolume get-default"]);
     let b = btrfs_top_level_plan(&v);

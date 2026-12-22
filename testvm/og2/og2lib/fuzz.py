@@ -36,7 +36,8 @@ patch plant's copy), through TREE/testvm/og2/fuzz/og2-fuzz:
      join the host's corpus (exclusive flock) and KEEP/corpus-new/ (the controller streams those
      to the master); a host copy over CORPUS_CAP is cmin'd in place.
   8. KEEP/artifacts/fuzz.json: cov at INITED and at the end, ft, corp, execs, exec/s, seconds,
-     new units, the corpus' count and bytes, crashes, SIGs, known hits, weak, cmin, timings.
+     new units, the corpus' count and bytes, crashes, SIGs, known hits (known_caught: the hook's
+     alone), what ended the fuzzer (ended_by: ended_by()), weak, cmin, timings.
 Exit 0 when it ran (findings make the job FAIL), 3 a harness problem; a stop (SIGINT) ends the
 fuzzer, skips the reruns and the merge, and keeps what the job has.
 
@@ -256,6 +257,18 @@ def excerpt(text, n=EXCERPT_LINES):
     return "\n".join(lines[max(0, first - 5):first - 5 + n if first >= 5 else n])
 
 
+def ended_by(log, fork, stopped, last):
+    """What ended the fuzzer, {"why": ...}: "stop"; "finding" (its "sig") or "known" (a known panic the hook did
+    not catch, its "place"): LAST, the hook mode's crash, since libFuzzer ends at its first (§4.1; -fork's go
+    on); "wall", -max_total_time reached; "unknown"."""
+    if stopped:
+        return {"why": "stop"}
+    if last and not fork:
+        return last
+    done = "wrapping up soon" in (log or "") if fork else parse_stats(log)["done"]
+    return {"why": "wall" if done else "unknown"}
+
+
 def artifacts(adir):
     """[(kind, path)] of libFuzzer's artifacts in ADIR, oldest first (slow-unit- ones left out)."""
     out = []
@@ -440,6 +453,7 @@ class Job:
         self.t0 = clock()
         self.end = self.t0 + int(job.get("wall_s") or 3600) - END_MARGIN_S
         self.stop = False
+        self.last = None                               # the last artifact: ended_by()
         self.rec = {"cls": "fuzz", "target": self.target, "toolchain": self.toolchain, "plant": self.plant,
                     "host": short_host(), "job": job.get("job"), "run": job.get("run"), "t": utc_now()}
 
@@ -550,6 +564,7 @@ class Job:
         os.makedirs(dst, exist_ok=True)
         rows = known_rows(self.tree)
         bysig, hits = {}, {}
+        self.last = {"why": "unknown"}                 # an artifact past RERUN_CAP: not looked at
         budget_end = self.clock() + RERUN_TOTAL_S
         tail = excerpt(log)
         for kind, path in arts[:RERUN_CAP]:
@@ -573,6 +588,7 @@ class Job:
                     os.makedirs(os.path.join(self.keep, "known"), exist_ok=True)
                     shutil.copyfile(path, os.path.join(self.keep, "known", base))
                     h[2] = f"known/{base}"
+                self.last = {"why": "known", "place": k["place"]}
                 continue
             raw = {"kind": "crash", "report": report, "input": rel, "artifact": kind, "rerun": rerun,
                    "summary": summary(report, kind),
@@ -582,6 +598,7 @@ class Job:
                 _, _, s = SIG.of(raw)
             except Og2Error:
                 s = "?" + base
+            self.last = {"why": "finding", "sig": s}
             if s in bysig:
                 bysig[s]["count"] = bysig[s].get("count", 1) + 1
                 continue
@@ -647,7 +664,9 @@ class Job:
             st = parse_stats(log)
             self.rec.update(st)
             self.keep_weak_and_known(work)
+            self.rec["known_caught"] = known_hit_rows(self.keep)
             raws, hits = self.findings(fz, work, log, fork)
+            self.rec["ended_by"] = ended_by(log, fork, self.stop, self.last)
             write_known_hits(self.keep, hits)
             self.rec["known_hits"] = known_hit_rows(self.keep)
             if raws:

@@ -149,12 +149,51 @@ class HandlerFlow(FuzzBase):
             tsv = f.read()
         self.assertIn("1\tholt/src/probe/ext.rs:3\tattempt to multiply with overflow\tknown/crash-", tsv)
         rec = self.fuzz_json()
+        self.assertEqual(rec["ended_by"], {"why": "wall"})  # its crashes do not end it
+        self.assertEqual(rec["known_caught"], {"rows": 0, "hits": 0})
         self.assertEqual(rec["mode"], "fork=1")             # capped at the job's one slot
         self.assertEqual((rec["cov"], rec["execs"]), (230, 300))
         run = next(c for c in self.calls() if c["argv"][2] == "run" and "-fork=1" in c["argv"])
         self.assertIn("-ignore_crashes=1", run["argv"])
         reruns = [c for c in self.calls() if c["argv"][2] == "run" and "-max_total_time" not in " ".join(c["argv"])]
         self.assertEqual(len(reruns), 3)
+
+    def test_known_survival_plant_against_what_ended_the_job(self):
+        """s1-known-survival's own expect: found when its finding ended the job after the hook's hits; not when
+        a known panic did, nor another finding, nor when the job ran out its wall and found nothing."""
+        pdir = os.path.join(self.tmp, "plants")
+        os.makedirs(pdir)
+        shutil.copy2(os.path.join(og2test.OG2_DIR, "plants", "s1-known-survival.json"), pdir)
+        self.write("s1-known-survival.diff", "--- a/holt/src/probe/xfs.rs\n+++ b/holt/src/probe/xfs.rs\n@@ -1,2 +1,3 @@\n"
+                   " fn f() {\n+    // OG2-PLANT\n     let y = 1;\n", pdir)
+        self.write("holt/Cargo.toml", '[package]\nname = "bko-holt"\nversion = "0.2.6"\n', self.tree)
+        self.write("rescue/Cargo.toml", '[package]\nname = "bko-rescue"\nversion = "0.1.0"\n', self.tree)
+        for end, found, ended, why in (("mem-file", True, "finding", None), ("known", False, "known", "a known panic ended the job"),
+                                       ("gpt", False, "finding", "another finding ended the job"),
+                                       ("", False, "wall", "0 of 0 finding")):
+            with mock.patch.dict(os.environ, {"FAKE_PROBE": end}):
+                out = PL.prove_here("s1-known-survival", f"prove-{end or 'none'}", pdir, src=self.tree, poll=0.05)
+            self.assertEqual(out["found"], found, out)
+            keep = os.path.join(self.host_root, "runs", f"prove-{end or 'none'}", "prove-s1-known-survival")
+            rec = read_json(os.path.join(keep, "artifacts", "fuzz.json"))
+            self.assertEqual(rec["ended_by"]["why"], ended)
+            self.assertEqual(rec["known_caught"], {"rows": 2, "hits": 10})
+            if why:
+                self.assertIn(why, out["reason"])
+            self.assertTrue(out["cleaned"])
+
+    def test_known_survival_needs_the_hooks_own_hits(self):
+        keep = self.keep()
+        p = os.path.join(keep, "artifacts", "fuzz.json")
+        good = {"known_caught": {"rows": 2, "hits": 9}, "ended_by": {"why": "finding", "sig": "a" * 16}}
+        write_json(p, good)
+        self.assertEqual(PL.survived_why(keep, 2, {"a" * 16}), [])
+        for bad in (dict(good, known_caught={"rows": 1, "hits": 9}), dict(good, ended_by={"why": "stop"}),
+                    dict(good, ended_by={"why": "unknown"}), {"known_caught": {"rows": 2}}):
+            write_json(p, bad)
+            self.assertEqual(len(PL.survived_why(keep, 2, {"a" * 16})), 1, bad)
+        os.remove(p)
+        self.assertEqual(len(PL.survived_why(keep, 2, set())), 2)
 
     def test_timeout_and_oom_artifacts(self):
         res = H.run_job(self.job("rescue.time"), poll=0.05)

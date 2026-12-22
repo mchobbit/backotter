@@ -4,7 +4,8 @@ them as it would the real ones (no nightly, no libFuzzer, no host).
 
 Scenarios by target name: parttable a clean run with two new units; json a panic (crash- artifact);
 probe known-hits.tsv from the hook (2 rows), or under -fork two crashes of one panic and a known
-panic; time a timeout- artifact; lzma a build failure; layout an oom- artifact.  Every call is
+panic (FAKE_PROBE: the same hook hits, then the job ends at a crash: "mem-file" the oracle's, "known" a
+known panic the hook missed, "gpt" another panic); time a timeout- artifact; lzma a build failure; layout an oom- artifact.  Every call is
 logged (argv, cwd, a few env vars) as JSON lines to FAKE_CARGO_LOG.  A rerun (a file, not a dir,
 as the corpus) prints the report an artifact holds after its REPORT: prefix and exits 1.
 """
@@ -28,6 +29,10 @@ PROBE_PANIC = PANIC.replace("json.rs", "probe/gpt.rs").replace("parse_value", "r
 KNOWN_PANIC = """thread '<unnamed>' panicked at /w/og2-wt/holt/src/probe/ext.rs:3:5:
 attempt to multiply with overflow
 ==13== ERROR: libFuzzer: deadly signal
+"""
+MEMFILE = """thread '<unnamed>' panicked at /w/og2-wt/testvm/og2/targets/src/lib.rs:83:9:
+OG2-FINDING oracle=mem-file path=pbc class=differs module=probe: MemSource and FileSource differ
+==16== ERROR: libFuzzer: deadly signal
 """
 TIMEOUT = """==14== ERROR: libFuzzer: timeout after 30 seconds
 SUMMARY: libFuzzer: timeout
@@ -115,6 +120,11 @@ def run(target, pos, flags):
                     "3\tholt/src/probe/xfs.rs: .set(...)\tattempt to multiply with overflow\tknown/probe-4-bb.bin\n")
         with open(os.path.join(job, "weak.tsv"), "w") as f:
             f.write("probe\tother\tan uncoded refusal\n")
+        end = {"mem-file": MEMFILE, "known": KNOWN_PANIC, "gpt": PROBE_PANIC}.get(os.environ.get("FAKE_PROBE"))
+        if end:
+            art(prefix, "crash", end)
+            sys.stdout.write(end)
+            return 77
         print("#900\tDONE   cov: 300 ft: 310 corp: 9/1Kb lim: 4096 exec/s: 100 rss: 50Mb")
         print("Done 900 runs in 9 second(s)")
         return 0

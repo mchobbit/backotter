@@ -18,8 +18,10 @@ expect: every finding key must match one raw finding of the plant job: "kind" an
 other keys against the finding's SIG fields (else the raw finding's own keys): a string is a
 substring, a list's items are all in it, anything else equal; KEY_prefix: KEY starts with it.
 "min_count" (default 1) such findings.  Job keys: "known_hits" N: KEEP/known-hits.tsv has at
-least N rows (known sites survived, §4.1); "whole_wall" true: the job ran to its wall (a known
-hit did not end it; a minute's slack).
+least N rows; "whole_wall" true: the job ran to its wall (a minute's slack), which a fuzz job with a
+finding never does but under -fork; "known_survived" N: known panics did not end the fuzz job
+(§4.1): its hook caught at least N known sites, and what ended it was a finding that matches
+expect, or its wall (survived_why()).
 
 prove_here() runs on the host (og2-host prove; `og2 prove --local` in-process): a patch plant's
 copy host_root()/plant-NAME (a copy of og2-wt keeping its overlay, overlaid when it is not yet;
@@ -64,7 +66,7 @@ def plants_dir():
 
 # --- specs -------------------------------------------------------------------------------------
 
-JOB_EXPECT = ("min_count", "known_hits", "whole_wall")
+JOB_EXPECT = ("min_count", "known_hits", "whole_wall", "known_survived")
 
 
 def unit_of(spec):
@@ -332,6 +334,26 @@ def known_hits(keep):
         return 0
 
 
+def survived_why(keep, need, sigs):
+    """Why KEEP's fuzz job does not show that known panics are survived ([]: it does): the hook itself caught
+    NEED known sites (a crash fuzz.py matched to a known row afterwards is none), and the fuzzer ended at its
+    wall or at a finding of SIGS, never at a known panic."""
+    rec = read_json(os.path.join(keep, "artifacts", "fuzz.json")) or {}
+    why = []
+    n = (rec.get("known_caught") or {}).get("rows") or 0
+    if n < int(need):
+        why.append(f"the hook caught {n} known site(s), {need} expected")
+    end = rec.get("ended_by") or {}
+    if end.get("why") == "known":
+        why.append(f"a known panic ended the job: {end.get('place')}")
+    elif end.get("why") == "finding":
+        if end.get("sig") not in sigs:
+            why.append(f"another finding ended the job: {end.get('sig')}")
+    elif end.get("why") != "wall":
+        why.append(f"what ended the job is not a finding nor its wall: {end.get('why') or 'no record of it'}")
+    return why
+
+
 def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overlay=None, poll=None):
     """Prove plant NAME here (og2-host prove): its result, also KEEP/prove.json."""
     from . import hostrun, wt_dir
@@ -386,6 +408,8 @@ def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overl
                 why.append(f"known-hits.tsv: {n} row(s), {kh} expected")
         if spec["expect"].get("whole_wall") and (res.get("wall_s") or 0) < job["wall_s"] - 60:
             why.append(f"the job ended after {res.get('wall_s')} s of its {job['wall_s']} s wall")
+        if spec["expect"].get("known_survived") is not None:
+            why += survived_why(keep, spec["expect"]["known_survived"], {s for _, s in hits})
         if not found:
             why.insert(0, f"{len(hits)} of {len(raws)} finding(s) match expect ({need} needed)"
                        + (f"; {res['verdict']}: {res['reason']}" if res.get("reason") else ""))

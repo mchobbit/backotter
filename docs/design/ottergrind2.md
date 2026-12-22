@@ -221,7 +221,7 @@ aborts. If the hooks cannot stack, or cargo-fuzz builds with
 `panic=abort` (nothing to catch; OG2-1 checks it): `OG2_FORK=N`
 (og2-fuzz's `-fork=N -ignore_crashes=1`), crashes deduplicated by SIG.
 D9 still asserts KNOWN, a changed message or frame is a new SIG, and §10's
-KNOWN row proves a hit does not end a job. `probe` runs each input three
+KNOWN row proves a hit does not end a job (a new finding does). `probe` runs each input three
 times (MemSource, FileSource, FileSource claiming 2 TiB), so a KNOWN site
 an input reaches counts 3 hits.
 
@@ -1037,7 +1037,7 @@ not the round's. Each plant is dry-run in its build step before OG2-13.
 | S1 holt `parttable` | `read_gpt` accepts a GPT entry size of 127 and slices `entries[i*sz..i*sz+128]` (off by one) | panic, out of range |
 | S1 holt `json` | the depth check removed (json.rs:541; `MAX_DEPTH` is :483); `-max_len` 1 MiB | stack overflow (crash) |
 | S1 holt `probe` (differential) | FileSource `read_at` returns a short read at end of file without zero fill | Mem vs File result differs |
-| S1 KNOWN survival | the probe plant above, run with seeds that hit two KNOWN sites | the job runs its whole wall, `known-hits.tsv` counts both, the FileSource plant is still found |
+| S1 KNOWN survival | the probe plant above, run with seeds that hit two KNOWN sites | the hook catches both and `known-hits.tsv` counts them, the FileSource plant is still found, and that finding ended the job, never a known panic (`known_survived`; §4.1: a job ends at its first new finding, so it can't also run its whole wall) |
 | S1 holt `layout`, S2 P3 | `shell_quote` leaves a `'` unescaped when the name ends with it | quoting invariant; `sh` prints a different string |
 | S1 holt `text` | `mounts::unescape` (mounts.rs:7-28, reached by `parse_mountinfo`, :44) reads the byte after a `\\` octal escape without a length check | panic |
 | S1 holt overlay | `blockdev::parse_udev` (`pub(crate)`) reads the first byte of an `S:` value without checking it is there | panic (proves the overlay reaches `pub(crate)`) |

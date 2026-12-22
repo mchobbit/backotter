@@ -209,8 +209,8 @@ class LayersJson(unittest.TestCase):
             self.assertEqual(r.inputs.get("plumbing", {}), {}, cell)   # nor plumbing
             row = {"inputs": r.inputs, "groups": r.groups, "key": r.key}
             # gate:holt keys every file of holt/** but the corpus (~110 B each), and the corpus
-            # (309 files, 2026-11-27, two or so a guest) as one tree: input, so a dump added grows
-            # no row: its budget is larger.  gate:selftest's unit tests and fixtures are two tree:
+            # (309 files, 2026-11-27, two or so a guest) and og2's fixtures as one tree: input each, so
+            # a dump or a finding added grows no row: its budget is larger.  gate:selftest's unit tests and fixtures are two tree:
             # inputs, so a test added grows no row (6.9 KiB, 2026-11-19; one input a file took 40
             # KiB).  Each whole row, at the most fails a row holds, still fits a ledger line.
             budget = 40 * 1024 if cell == "gate:holt" else 24 * 1024
@@ -236,6 +236,11 @@ class LayersJson(unittest.TestCase):
         h = r.inputs["harness"]
         self.assertTrue(h.get("tree:holt/tests/corpus/**", "").startswith("dir:"), h.get("tree:holt/tests/corpus/**"))
         self.assertEqual([p for p in h if p.startswith("holt/tests/corpus/")], [])
+        # og2's fixtures too (one or more a finding): smoke 0's new ones took the row over its budget
+        og2 = "tree:holt/tests/fixtures/og2/**"
+        self.assertTrue(h.get(og2, "").startswith("dir:"), h.get(og2))
+        self.assertEqual([p for p in h if p.startswith("holt/tests/fixtures/og2/")], [])
+        self.assertTrue([p for p in h if p.startswith("holt/tests/fixtures/d9/")])
         self.assertIn("holt/src/boot.rs", h)
         self.assertIn("holt/Cargo.toml", h)
         self.assertIn("testvm/test2/gate/holt-test.sh", h)
@@ -277,7 +282,8 @@ class LayerInputs(unittest.TestCase):
                         files[p] = f"{p}\n"
         files.update({"holt/Cargo.toml": '[package]\nname = "bko-holt"\nversion = "0.2.4"\n',
                       "holt/src/main.rs": "fn main() {}\n", "holt/tests/cli.rs": "",
-                      "holt/tests/corpus/debian13/src.json": "{}\n", "holt/README.md": "x\n",
+                      "holt/tests/corpus/debian13/src.json": "{}\n",
+                      "holt/tests/fixtures/og2/json/0011.bin": "x", "holt/README.md": "x\n",
                       "testvm/test2/t2lib/x.py": "", "testvm/stictest1/drive.py": "", "testvm/holttest1d/ht1.sh": "",
                       "testvm/test2/classes.json": "{}", "testvm/test2/estimates.tsv": "", "testvm/test2/tests/test_x.py": "",
                       "testvm/stictest1/debian12/check.sh": ""})
@@ -289,6 +295,25 @@ class LayerInputs(unittest.TestCase):
 
     def res(self, cell, f=None, **opts):
         return keys.resolve(cell, self.src, f or facts(), keys.Specs(self.src), dict(GIT, set="bko-bin", **opts))
+
+    def test_an_og2_fixture_added_changed_or_gone_moves_gate_holts_key_not_its_size(self):
+        d = os.path.join(self.root, "holt/tests/fixtures/og2/json")
+        fx = os.path.join(d, "00aa.bin")
+
+        def res():
+            r = keys.resolve("gate:holt", keys.TreeSource(self.root), facts(), keys.Specs(self.src), dict(GIT, set="bko-bin"))
+            return r.key, len(canonical(r.inputs))
+        first = res()
+        self.addCleanup(lambda: os.path.exists(fx) and os.remove(fx))
+        got = []
+        for text in ("one", "two"):
+            with open(fx, "w") as f:
+                f.write(text)
+            got.append(res())
+        self.assertEqual(len({first[0], got[0][0], got[1][0]}), 3)        # added, then changed: a new key each time
+        self.assertEqual({x[1] for x in got}, {first[1]})
+        os.remove(fx)
+        self.assertEqual(res(), first)
 
     def test_bin_abi(self):
         r = self.res("gate:bin:abi")

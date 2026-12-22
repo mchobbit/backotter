@@ -1112,6 +1112,25 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   snapshot Q (the run after P: its state saved with P's read-all and
   read-packs, the read paid since), booted with the target: its state's
   files stale (no tag), dropped.
+- QEMU proof of "One complete per period" (2026-12-22, chopin; debian12,
+  throwaway overlays; static bko-backup d1414907 and a bko-holt built
+  from this branch in the bundle, rustic-bko .10; a blank second disk as
+  target; run dec4 PASS, 138 checks, the stick's cases of "Stick update"
+  among them).  config.json's keep daily 3, weekly 2, monthly 2, the
+  guest's clock set forward before each run: 18 runs on days from
+  2026-12-23 to 2027-01-06, 11 of them partial (strace fails rustic-bko's
+  open of one changed file with EIO: exit 5, tagged `partial:1`).  After
+  each run its forget is the one a script apart from forget.rs works out
+  from the notes above.  Twelve of the runs kept a complete snapshot that
+  only this rule keeps (the rule before forgets it); the last of them,
+  29 December's, gives back whole the file the partial one of that day
+  lacks.  Then keep daily 2, weekly 3, monthly 1 and runs on 3 January
+  (complete, then partial), 20 and 31 December 2029: the partial one's
+  weekly slot keeps the complete one of its own week 1, not 31 December's.
+  `check --full` after them (4 of the runs pruned): exit 0.  The last
+  run's snapshot restored by `bko-holt load` from its own layout and
+  judged against the source recorded offline: 0 differences but the boot
+  stage's, boots, the dumps agree.
 - Not built: `status` showing the last prune.
 
 ## Consistency model
@@ -2376,21 +2395,15 @@ a stick plugged in.)*  Where this spec left it open:
   byte for byte; this machine's folder holding another machine's
   system.json (`stick_other_machine`: the run writes nothing, `stick`
   exits 3); a later copy without its `.sha256` (`stick_newer` in a run,
-  replaced by `stick`, said: refused by both since 2026-12-22, not run
-  again in QEMU); room for the body only (`without_layout`,
-  `layout_left_out` `stick_full`, `stick_room_short`); room for nothing,
-  the old copy's `.sha256` emptied (`removed_old`, sticks.json as it
-  was, `status` behind); repair of a lost cluster (`fsck.vfat -a`), of a
-  wrong label (no terminal or `no`: exit 3, nothing formatted; `YES`:
-  made again, `stick_id` kept, the next run writes it), of a zeroed boot
-  sector (`YES`: `stick_id` null, the next run gives a new one).  That
-  proof is older than the repair of `stick.json` alone, which has had no
-  QEMU run: its cut-off states are unit-tested over the simulated stick
-  (before each step, half a `.new`, a rename whose size isn't on the disk
-  yet, a failed write, sync, unmount and read-back), not with SIGKILL, a
-  real vfat mount or `fsck.vfat`.  It goes in the next proof run, with the
-  same injection.  After
-  every call: nothing mounted, no lock held, no bko or strace process.
+  replaced by `stick`, said: refused by both since 2026-12-22, below);
+  room for the body only (`without_layout`, `layout_left_out`
+  `stick_full`, `stick_room_short`); room for nothing, the old copy's
+  `.sha256` emptied (`removed_old`, sticks.json as it was, `status`
+  behind); repair of a lost cluster (`fsck.vfat -a`), of a wrong label
+  (no terminal or `no`: exit 3, nothing formatted; `YES`: made again,
+  `stick_id` kept, the next run writes it), of a zeroed boot sector
+  (`YES`: `stick_id` null, the next run gives a new one). After every
+  call: nothing mounted, no lock held, no bko or strace process.
   Found, not changed here (each needs the user): the stick's system.json
   names a local repository by `/run/bko-backup/target/...`, the path in
   bko-backup's own namespace, so bko-rescue on the stick takes the
@@ -2404,6 +2417,38 @@ a stick plugged in.)*  Where this spec left it open:
   2026-12-22: "Writing", above); and between the
   first rename and the new `.sha256` the stick has no copy bko-holt
   reads, system.prev.json being written but never read.
+- QEMU proof of the repair of `stick.json` alone and of `stick`'s
+  `stick_newer` (2026-12-22, chopin; as the proof above: debian12, static
+  bko-backup d1414907, rustic-bko .10, a stick over the same test IMG;
+  run dec4 PASS, BB11's "One complete per period" proof the same run).
+  `stick.json` garbage, empty, missing, cut off at 40 bytes, or another
+  image's, everything else whole, no terminal: `stick repair` exits 0,
+  every other file byte for byte with its time, no `mkfs.vfat` run, the
+  data clusters that changed `backotter/`'s own and the new file's only;
+  the `stick_id` kept where it could be read, else null, and
+  `bko-backup stick` then gives a new one and says the stick is up to
+  date.  With a lost cluster too the same, `fsck.vfat -a` having saved
+  the cluster as `FSCK0000.REC`.  On a full partition: why is said, exit
+  3 `not_confirmed`, nothing changed.  SIGKILL (strace's injection) in
+  each of the nine calls from the unlink of `stick.json.new` to the
+  read-back after the unmount: nothing left mounted, locked or running;
+  `stick.json` the bad one up to the rename, the new one after it, never
+  part of one or none; every other file as it was; a second repair exits
+  0 with `stick.json` right.  A booted stick's own bko-holt reads each
+  such state: up to the rename `damaged`, as before the repair, after it
+  ok with this machine's copy.  (A SIGKILL isn't a power cut: what the
+  kernel had yet to write is written.  That order is unit-tested over the
+  simulated stick.)
+  A later copy of the same repository on the stick: `bko-backup stick`
+  exits 3 `stick_newer`, the partition's clusters, FATs and root folder
+  and sticks.json unchanged, for a real one (the last run's, its snapshot
+  tagged `bko-unchecked` since; the tag off again: up to date), for a
+  hand-made `sequence` 9999 with a matching `.sha256` and without.  A run
+  with the one without passes and doesn't write the stick; a run with a
+  matching 999 there writes 1000 over it and notes it (open question 23).
+  The first proof's fault cases (no stick, several, SIGKILL in each write
+  step, others' folders, room, repairs) run again with this bko-backup:
+  bb10h PASS, 84 checks.
 
 ## Restore path
 

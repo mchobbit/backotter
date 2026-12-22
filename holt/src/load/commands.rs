@@ -1506,6 +1506,12 @@ pub fn sfdisk_script(d: &Disk, target: &str, new_end: Option<u64>) -> Result<Str
     let mut parts: Vec<&Part> = d.parts.iter().collect();
     parts.sort_by_key(|p| p.number);
     for p in parts {
+        if p.sectors == 0 {
+            return Err(format!(
+                "the layout gives partition {} a size of 0, which none has: the layout file is damaged or was changed",
+                p.number
+            ));
+        }
         let mut f = vec![
             format!("start={}", p.start_lba),
             format!("size={}", p.sectors),
@@ -4086,7 +4092,15 @@ impl Builder<'_> {
         let md = v.get("md").cloned().unwrap_or(Value::Null);
         let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
         let level = s(&md, "level").unwrap_or_default();
-        let n = num(&md, "raid_disks").unwrap_or(0) as usize;
+        let n = num(&md, "raid_disks").unwrap_or(0);
+        if n > u64::from(crate::probe::md::MAX_DISKS) {
+            self.problems.push(format!(
+                "md array {name}: the layout gives it {n} devices (raid_disks), more than the {} an md array can have: the layout file is damaged or was changed",
+                crate::probe::md::MAX_DISKS
+            ));
+            return;
+        }
+        let n = n as usize;
         let mut slots: Vec<String> = vec!["missing".into(); n];
         // Members outside the array's slots (sysfs slot `none` or
         // `journal`): hot spares, counted with --spare-devices, and the
@@ -7323,6 +7337,16 @@ impl Builder<'_> {
             let unnamed = super::readback::unnamed(&c);
             if !imaged && super::readback::reads_back(&ty) && !unnamed.is_empty() {
                 self.problems.push(format!("{src}: its {ty} has features bko-holt can't name ({}), so load can't promise to make them again", unnamed.join(", ")));
+            }
+            // The types whose maker is given it, and would refuse only once
+            // the disk is wiped.
+            let size = match ty.as_str() {
+                "ext2" | "ext3" | "ext4" | "xfs" | "nilfs2" | "befs" | "ufs" => "block_size",
+                "btrfs" => "sector_size",
+                _ => "",
+            };
+            if num(&c, size) == Some(0) {
+                self.problems.push(format!("{src}: the layout gives its {ty} a block size of 0, which none has: the layout file is damaged or was changed"));
             }
             match ty.as_str() {
                 "ext2" | "ext3" | "ext4" => {

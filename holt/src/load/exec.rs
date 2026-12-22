@@ -92,13 +92,16 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         Stdio::inherit()
     });
     let mut child = match cmd.spawn() {
-        Ok(ch) => ch,
+        Ok(child) => Running {
+            child,
+            shell: by_shell(&c.argv),
+        },
         Err(e) => {
             term_stop(log, masters);
             return Err(format!("{}: {e}", c.argv[0]));
         }
     };
-    let feeder = feed(c, &mut child);
+    let feeder = feed(c, &mut child.child);
     let read = |p: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -108,9 +111,9 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
             b
         })
     };
-    let out_r = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err_r = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let waited = wait_passing_term(&mut child);
+    let out_r = read(child.child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_r = read(child.child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let waited = wait_passing_term(&mut child.child);
     // Stopped: bko-holt dies here, its output unread (an orphan of the
     // command's may hold its pipes).
     term_stop(log, masters);
@@ -139,6 +142,36 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     } else {
         let err = err_redacted(&out.stderr);
         Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
+    }
+}
+
+/// Whether ARGV runs a shell, by itself or in the target (chroot DIR sh).
+fn by_shell(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|a| matches!(a.as_str(), "sh" | "bash" | "/bin/sh" | "/bin/bash"))
+}
+
+/// `run_cmd`'s command, killed when a panic unwinds past it (a thread the
+/// system refuses, say): std would leave it running, and a rerun mustn't
+/// meet a second archiver on the tree.  Under --json the panic hook does it
+/// (`arm`), to its whole process group; here the command shares load's, so
+/// of a SHELL command only the shell goes, and the operator is told.
+struct Running {
+    child: std::process::Child,
+    shell: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // (Nothing to signal once it has been waited for: std knows.)
+            let _ = self.child.kill();
+            if self.shell {
+                eprintln!(
+                    "bko-holt load: it was running a shell command, whose programs (the archiver, say) may still run: see that they have ended before another load"
+                );
+            }
+        }
     }
 }
 
@@ -3180,6 +3213,70 @@ fn st_word(s: State) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The forms a plan has (tests/corpus).
+    #[test]
+    fn a_shells_commands_are_known() {
+        let by = |a: &[&str]| by_shell(&Cmd::new(a).argv);
+        for a in [
+            &["sh", "-c", "a | b"][..],
+            &["bash", "-c", "a | b"],
+            &["chroot", "/mnt/bko-target", "sh", "-c", "a"],
+            &["chroot", "/mnt/bko-target", "/bin/bash", "-c", "a"],
+        ] {
+            assert!(by(a), "{a:?}");
+        }
+        for a in [
+            &["rustic-bko", "restore", "/mnt/bko-target"][..],
+            &["chroot", "/mnt/bko-target", "update-grub"],
+            &["cp", "/mnt/bko-target/usr/bin/sh", "/mnt/x"],
+        ] {
+            assert!(!by(a), "{a:?}");
+        }
+    }
+
+    /// A panic while text mode's command runs ends the command, whose
+    /// output then ends; the guard's usual end leaves it alone.
+    #[test]
+    fn a_panic_ends_the_running_command() {
+        let cat = || {
+            let mut c = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (i, o) = (c.stdin.take().unwrap(), c.stdout.take().unwrap());
+            let c = Running {
+                child: c,
+                shell: true,
+            };
+            (c, i, o)
+        };
+        // Its input stays open, so only the kill ends it.
+        let (child, input, mut output) = cat();
+        let r = std::thread::spawn(move || {
+            let _child = child;
+            panic!("the test's panic");
+        })
+        .join();
+        assert!(r.is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = tx.send(output.read_to_string(&mut s).map(|_| s));
+        });
+        let said = rx.recv_timeout(Duration::from_secs(60));
+        assert_eq!(said.expect("cat still runs").unwrap(), "");
+        drop(input);
+
+        let (child, mut input, mut output) = cat();
+        drop(child);
+        input.write_all(b"still here").unwrap();
+        drop(input);
+        let mut s = String::new();
+        output.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "still here");
+    }
 
     /// A file written into the restored system (Proxmox's
     /// /etc/kernel/proxmox-boot-uuids, rewritten after proxmox-boot-tool

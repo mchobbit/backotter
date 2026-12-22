@@ -494,7 +494,7 @@ keeps today's behaviour.
 - **stdout:** the document or the events, UTF-8, nothing else.  Children's
   output never reaches it: it goes to the log (`--commit`) or nowhere.
   Writes ignore errors (a full RAM disk, a reader gone), as the log's do:
-  never `print!`, which panics on a closed stdout.
+  never std's `print!`, which panics on a closed stdout (`src/print.rs`).
 - **stderr:** what text mode would print there (warnings, the report-bug
   hint, `bko-holt load: ...` lines), for the Raw output view.  Never
   parsed: everything the screens act on is in the document.
@@ -506,13 +506,13 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
 | Exit | Meaning | Under `--json` |
 |---|---|---|
 | 0 | done (plan: no problems) | as text |
-| 1 | a stage failed; `--commit` not allowed here; another load is running (J8) | `failed`, then `end` |
+| 1 | a stage failed; `--commit` not allowed here; another load is running (J8); in text mode also: the text of a plan, a status or a run without `--commit`, which is its result, was cut short | `failed`, then `end` |
 | 2 | bad arguments, an unreadable layout, `BKO_HOLT_NO_COMMIT` refusing `--commit` | `bko-holt-error` |
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
 | 4 | plan problems: nothing written | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
 | 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
 | 6 | on a system that sees a new table's partitions only once restarted (Haiku; RT14), a committed run came to a stage after partition in the boot a partition stage ran in (its restart mark, `RUN_DIR/partitioned.boot`, names the boot by its identity, kept in rootfs at `/.bko-holt-boot-id`, not by the clock), whatever the run's shape: a `--through` past partition, one that skipped partition as done, an `--only format`.  Restart, then run the same load again, which goes on (partition done, by its records in `RUN_DIR`, which Haiku keeps on the boot volume).  `--only partition` ends 0.  Text mode too, its stderr saying so | `restart_needed`, then `end` |
-| 101 | bko-holt panicked (Rust's own status) | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
+| 101 | bko-holt panicked (Rust's own status). Text mode too kills the command it ran (of a shell command only the shell, and says so) and records the run for report-bug | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
 
 ## Versions and schemas
 

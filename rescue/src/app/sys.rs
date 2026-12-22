@@ -231,13 +231,15 @@ impl RealSys {
 pub fn small_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     let path = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.to_string());
     let mut v = vec![("PATH".to_string(), path), ("LC_ALL".to_string(), "C".to_string())];
-    for (k, val) in std::env::vars() {
-        if k.starts_with(PASS_PREFIX) {
-            v.push((k, val));
-        }
-    }
+    v.extend(passed_on(std::env::vars_os()));
     v.extend(extra.iter().cloned());
     v
+}
+
+/// The fakes' variables of VARS.  What isn't UTF-8 is none of them
+/// (std::env::vars() panics on it: a PWD on an old disk, say).
+fn passed_on(vars: impl Iterator<Item = (OsString, OsString)>) -> impl Iterator<Item = (String, String)> {
+    vars.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| k.starts_with(PASS_PREFIX))
 }
 
 /// A job's own `XDG_STATE_HOME`, for rustic-bko's ssh masters (bko-holt's
@@ -1415,6 +1417,21 @@ mod tests {
         let want: Vec<String> = found.iter().map(|s| format!("-S {} -O exit bko-master", s.display())).collect();
         assert_eq!(fs::read_to_string(&said).unwrap().lines().collect::<Vec<_>>(), want);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_variable_that_isnt_utf8_is_left_out() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let o = |b: &[u8]| OsString::from_vec(b.to_vec());
+        let vars = [
+            (o(b"PWD"), o(b"/mnt/B\xfcro")),
+            (o(b"FAKE_BKO_X\xfc"), o(b"1")),
+            (o(b"FAKE_BKO_ODD"), o(b"\xfc")),
+            (o(b"HOME"), o(b"/root")),
+            (o(b"FAKE_BKO_HOLT_LOG"), o(b"/x")),
+        ];
+        let got: Vec<_> = passed_on(vars.into_iter()).collect();
+        assert_eq!(got, [("FAKE_BKO_HOLT_LOG".to_string(), "/x".to_string())]);
     }
 
     #[test]

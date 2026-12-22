@@ -325,6 +325,62 @@ fn stick_written(t: &mut Test, r: &Rustic, rep: &Report, seq: u64) {
     );
 }
 
+/// The stick, holding backup SEQ, given a later copy of this repository's
+/// (as another copy of the machine, or a backup no longer checked, leaves):
+/// refused by `bko-backup stick` (exit 3) and left as it is; a run whose
+/// step 8 skips it (its `.sha256` doesn't match) is refused too, its
+/// result unchanged; with a matching one the run numbers its backup after
+/// it, and writes it.
+fn later_on_the_stick(t: &mut Test, r: &Rustic, seq: u64) {
+    use bko_backup::stick::{MACHINES, find};
+    let at = format!("{MACHINES}/{ID_A}/system.json");
+    let own = t.stick.as_ref().unwrap().files("sdc")[&at].clone();
+    let mut v = bko_holt::json::parse(std::str::from_utf8(&own).unwrap()).unwrap();
+    v.put("sequence", seq + 5);
+    let later = v.pretty();
+    let fx = t.stick.as_mut().unwrap();
+    fx.put("sdc", &at, later.as_bytes());
+    let was = fx.files("sdc");
+    let sticks = std::fs::read(t.paths.state.join("sticks.json")).unwrap();
+    let refused = |t: &mut Test, was: &std::collections::BTreeMap<String, Vec<u8>>| {
+        let mut rep = Report::default();
+        let e = bko_backup::stick::cmd::stick(t, &find::Ask::default(), &mut rep).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "stick_newer"), "{e:?}");
+        assert!(e.text.contains(&format!("backup {}", seq + 5)), "{e:?}");
+        assert!(rep.stick.is_none());
+        assert_eq!(&t.stick.as_ref().unwrap().files("sdc"), was);
+        assert_eq!(
+            std::fs::read(t.paths.state.join("sticks.json")).unwrap(),
+            sticks
+        );
+    };
+    refused(t, &was);
+    // Its .sha256 is still backup SEQ's: the run doesn't take its number.
+    let (d, rep) = run(t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    assert!(rep.stick.is_none());
+    let line = rep
+        .said
+        .iter()
+        .find(|l| l.contains("(stick_newer)"))
+        .unwrap_or_else(|| panic!("{:?}", rep.said));
+    assert!(!line.contains("writes it later"), "{line}");
+    assert_eq!(t.stick.as_ref().unwrap().files("sdc"), was);
+    // A whole copy: still refused by `bko-backup stick`, and the way out
+    // its words name, a run, writes a later backup over it.
+    let fx = t.stick.as_mut().unwrap();
+    fx.put(
+        "sdc",
+        &format!("{at}.sha256"),
+        bko_holt::stick::sample::sum(&later).as_bytes(),
+    );
+    let was = fx.files("sdc");
+    refused(t, &was);
+    let (d, rep) = run(t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    stick_written(t, r, &rep, seq + 6);
+}
+
 fn run(t: &mut Test, dry: bool) -> (Result<usize, Stop>, Report) {
     let mut rep = Report::default();
     let done = run::run(
@@ -847,6 +903,7 @@ fn whole_runs() {
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
     assert_eq!(seq(&paths.state), before + 1);
     stick_written(&mut t, &r, &rep, before + 1);
+    later_on_the_stick(&mut t, &r, before + 1);
     t.stick = None;
 
     // Partial: a file it can't read (not as root).

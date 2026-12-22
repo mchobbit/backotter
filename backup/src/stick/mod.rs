@@ -210,11 +210,6 @@ pub struct ToWrite<'a> {
     pub text: &'a str,
     pub doc: &'a Value,
     pub folder: &'a str,
-    /// `bko-backup stick`'s: TEXT is the repository's newest checked
-    /// backup, so a later one of the same repository on the stick is no
-    /// longer checked (damaged, unchecked or forgotten since it was
-    /// written) and is replaced, said, rather than refused.
-    pub replace_later: bool,
 }
 
 fn failed(code: &'static str, why: impl std::fmt::Display) -> Stop {
@@ -237,7 +232,8 @@ fn refused(code: &'static str, why: impl std::fmt::Display) -> Stop {
 ///
 /// A stick whose folder for this machine holds another machine's
 /// system.json, or one of this repository with a later `sequence`, is
-/// refused (exit 3), nothing written.  STOP set before the first write
+/// refused (exit 3), nothing written, whoever asks (a run, `bko-backup
+/// stick`).  STOP set before the first write
 /// stops it, nothing written; once the steps begin they run to their end
 /// (each is short, and their order is what makes a cut-off write safe:
 /// bko-holt's `write_steps`).

@@ -8,7 +8,8 @@
 //!   fit and the older copies were removed: said), 4 no stick plugged in,
 //!   2 several and none named (they are listed), 3 refused (in use, a
 //!   fixed disk, written by a file-copying tool, repartitioned or
-//!   reformatted, another machine's copy there), 1 failed.
+//!   reformatted, another machine's copy there, or a later one of this
+//!   machine's repository), 1 failed.
 //! - `bko-backup stick repair [--stick ID]`: the same checks as a write,
 //!   but of the config partition's number and size only; `fsck.vfat -a`,
 //!   then `-n` to see it is clean, and the label, serial and `stick.json`
@@ -219,7 +220,6 @@ pub fn after_pass(h: &mut dyn Host, st: &State, text: &str, doc: &Value, rep: &m
         text,
         doc,
         folder: &id,
-        replace_later: false,
     };
     match update(media, &found, &what, stop) {
         Ok(done) => {
@@ -227,6 +227,10 @@ pub fn after_pass(h: &mut dyn Host, st: &State, text: &str, doc: &Value, rep: &m
             if let Err(e) = record(st, &done, now, rep) {
                 rep.note(format!("the stick was written, but {}: {e}", state::STICKS));
             }
+        }
+        // `bko-backup stick` refuses the same: its words say the way out.
+        Err(e) if e.code == "stick_newer" => {
+            rep.note(format!("the stick wasn't written ({}): {}", e.code, e.text));
         }
         Err(e) => rep.note(format!(
             "the stick wasn't written ({}): {}; `bko-backup stick` writes it later",
@@ -321,7 +325,6 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
             text: &text,
             doc: &doc,
             folder: &id,
-            replace_later: true,
         },
         stop,
     )?;

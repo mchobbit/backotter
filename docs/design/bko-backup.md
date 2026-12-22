@@ -292,7 +292,8 @@ bko-backup --version [--json]
   `sequence`) against
   the newest checked backup, the next timer.
 - `stick`: writes the newest checked snapshot's own system.json (read from
-  the repository) to a plugged-in stick now.  `stick repair`: fsck of the
+  the repository) to a plugged-in stick now; refused (exit 3) when the
+  stick holds a later one of the same repository.  `stick repair`: fsck of the
   config partition; reformat only after the user types `YES`
   (stick-config.md, "Repairing the config partition").
 - `check`: `check --read-data` of the newest snapshot (`--full`: of the
@@ -2211,10 +2212,21 @@ a stick plugged in.)*  Where this spec left it open:
   system.json naming another `machine.install_id`
   (`stick_other_machine`), or one of the same `repository_id` with a
   later `sequence` (`stick_newer`: another copy of the machine wrote
-  it, or it is a backup no longer checked).  `bko-backup stick` writes
-  the newest checked backup, so there such a later copy (damaged,
-  unchecked or forgotten since it was written) is replaced, said, and
-  removed from `system.prev.json` after the steps.  Up to date, nothing
+  it, or it is a backup no longer checked), its `.sha256` matching or
+  not.  *Decided (user, 2026-12-22):* `bko-backup stick` refuses such a
+  later copy too (exit 3, why said, the stick, `stick.json` and
+  sticks.json as they were); its first build replaced it with the newest
+  checked backup.  The tool can't tell a backup damaged, unchecked or
+  forgotten since from another copy of the machine's newer one, and the
+  latter must not be lost.  With step 8 this leaves a way out, which the
+  refusal says: a run with the stick plugged in takes the `sequence` of a
+  copy whose `.sha256` matches into its own, so its backup is later than
+  the stick's and is written over it (the old one kept as
+  `system.prev.json`).  A copy whose `.sha256` is missing or wrong gives
+  step 8 no number, so a run is refused as well until its own `sequence`
+  passes the copy's; that copy is removed by hand
+  (`backotter/machines/<install-id>/system.json`).  A run refused so
+  says that, not "`bko-backup stick` writes it later".  Up to date, nothing
   written, is decided before the answer's removals: the stick holds
   these very bytes with a matching `.sha256`, or, when the whole file
   doesn't fit now, this backup's own copy without its layout (its
@@ -2321,7 +2333,8 @@ a stick plugged in.)*  Where this spec left it open:
   byte for byte; this machine's folder holding another machine's
   system.json (`stick_other_machine`: the run writes nothing, `stick`
   exits 3); a later copy without its `.sha256` (`stick_newer` in a run,
-  replaced by `stick`, said); room for the body only (`without_layout`,
+  replaced by `stick`, said: refused by both since 2026-12-22, not run
+  again in QEMU); room for the body only (`without_layout`,
   `layout_left_out` `stick_full`, `stick_room_short`); room for nothing,
   the old copy's `.sha256` emptied (`removed_old`, sticks.json as it
   was, `status` behind); repair of a lost cluster (`fsck.vfat -a`), of a
@@ -2338,7 +2351,8 @@ a stick plugged in.)*  Where this spec left it open:
   "Targets and repository layout"); a
   readable later copy with a matching `.sha256` is taken into the run's
   `sequence` at step 8 (999 on the stick: the run writes 1000), so
-  `stick_newer` comes only from a copy step 8 skips; and between the
+  `stick_newer` comes, in a run, only from a copy step 8 skips (kept so,
+  2026-12-22: "Writing", above); and between the
   first rename and the new `.sha256` the stick has no copy bko-holt
   reads, system.prev.json being written but never read.
 

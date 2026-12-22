@@ -8,8 +8,8 @@
 //! marker's `image_id`, the `stick_id` found); a leftover
 //! `system.json.new` or `stick.json.new` (a write cut off) is removed; a system.json in the machine's folder that names
 //! another machine (`machine.install_id`), or one of the same repository
-//! with a later `sequence`, refuses the stick (`bko-backup stick` replaces
-//! that later one); a stick already holding the very bytes, or this
+//! with a later `sequence`, refuses the stick, in a run and in `bko-backup
+//! stick` alike (decided by the user 2026-12-22); a stick already holding the very bytes, or this
 //! backup without its layout when the whole one doesn't fit, is left as
 //! it is.  Every rename fsyncs the renamed file (vfat writes the new
 //! entry's cluster and size only with the moved inode).  `stick.json`'s `stick_id`, null until
@@ -210,16 +210,20 @@ fn stick_id(
     Ok(id)
 }
 
-/// The system.json now in the machine's folder D: why it refuses this
-/// write of DOC (it names another machine, or it is a later backup of the
-/// same repository), or, when `later_ok` (`ToWrite::replace_later`) and it
-/// is such a later one, its `sequence`: replaced.
-fn other_machine(d: &Path, folder: &str, doc: &Value, later_ok: bool) -> Result<Option<u64>, Stop> {
+/// Why the system.json now in the machine's folder D refuses this write of
+/// DOC: it names another machine (`stick_other_machine`), or it is a later
+/// backup of the same repository (`stick_newer`), its `.sha256` matching or
+/// not.
+///
+/// A run seldom meets the second: its step 8 takes the `sequence` of a
+/// copy whose `.sha256` matches, so what it writes is later still.  That is
+/// also the way out of a refusal.
+fn other_machine(d: &Path, folder: &str, doc: &Value) -> Result<(), Stop> {
     let Some(there) = fs::read_to_string(d.join(SYSTEM))
         .ok()
         .and_then(|t| bko_holt::json::parse(&t).ok())
     else {
-        return Ok(None);
+        return Ok(());
     };
     if let Some(id) = there.str_at(&["machine", "install_id"]) {
         if !id.eq_ignore_ascii_case(folder) {
@@ -234,14 +238,13 @@ fn other_machine(d: &Path, folder: &str, doc: &Value, later_ok: bool) -> Result<
     let same = there.str_at(&["backup", "repository_id"]).is_some()
         && there.str_at(&["backup", "repository_id"]) == doc.str_at(&["backup", "repository_id"]);
     match (there.get_u64("sequence"), doc.get_u64("sequence")) {
-        (Some(a), Some(b)) if same && a > b && later_ok => Ok(Some(a)),
         (Some(a), Some(b)) if same && a > b => Err(refused(
             "stick_newer",
             format!(
-                "the stick holds this machine's backup {a} of the same repository, later than this one ({b}): another copy of this machine wrote it, or it is a backup that is no longer checked (`bko-backup stick` then writes the newest checked one over it); nothing was written"
+                "the stick holds this machine's backup {a} of the same repository, later than this one ({b}): another copy of this machine wrote it, or it is a backup that is no longer checked; nothing was written (`bko-backup run` with this stick plugged in makes a later backup and writes it, when the stick's copy matches its .sha256; else remove {MACHINES}/{folder}/{SYSTEM} from the stick)"
             ),
         )),
-        _ => Ok(None),
+        _ => Ok(()),
     }
 }
 
@@ -363,7 +366,7 @@ pub fn write(
     // The stick's own document first: nothing is written to another's.
     let (sj, have) = stick_json(at, s)?;
     let dir = at.join(MACHINES).join(w.folder);
-    let later = other_machine(&dir, w.folder, w.doc, w.replace_later)?;
+    other_machine(&dir, w.folder, w.doc)?;
     // A write cut off leaves system.json.new (or stick.json.new): "Room"
     // is measured without them.
     gone(&dir.join(NEW)).map_err(fail)?;
@@ -413,22 +416,6 @@ pub fn write(
         (Answer::UpToDate, Expect::File(b))
     } else {
         steps(&dir, bko_holt::stick::write_steps(&answer), &new).map_err(fail)?;
-        if let Some(a) = later {
-            // The later copy, set aside as system.prev.json by the steps
-            // (or removed by them), goes: it is no backup to restore.
-            let prev = fs::read_to_string(dir.join(PREV))
-                .ok()
-                .and_then(|t| bko_holt::json::parse(&t).ok())
-                .and_then(|v| v.get_u64("sequence"));
-            if prev == Some(a) {
-                gone(&dir.join(PREV)).map_err(fail)?;
-                gone(&dir.join(PREV_SUM)).map_err(fail)?;
-                sync_dir(&dir).map_err(fail)?;
-            }
-            lines.push(format!(
-                "the stick held this machine's backup {a}, later than the newest checked one: it is no longer a checked backup (damaged, unchecked or forgotten since), so it was replaced"
-            ));
-        }
         if !text.is_empty() {
             lines.push(text);
         }
@@ -580,7 +567,6 @@ mod tests {
             text,
             doc: &doc,
             folder: fixture::LOVELACE,
-            replace_later: false,
         };
         crate::stick::update(fx, &s, &w, None)
     }
@@ -708,37 +694,46 @@ mod tests {
         assert_eq!(write_one(&mut fx, &other).unwrap().answer, Answer::Whole);
     }
 
-    fn write_later(fx: &mut Fixture, text: &str) -> Result<Outcome, Stop> {
-        let doc = parse(text).unwrap();
-        let s = fx.the_stick();
-        let w = ToWrite {
-            text,
-            doc: &doc,
-            folder: fixture::LOVELACE,
-            replace_later: true,
-        };
-        crate::stick::update(fx, &s, &w, None)
-    }
-
     #[test]
-    fn bko_backup_stick_replaces_a_later_unchecked_copy() {
+    fn a_later_copy_is_refused_and_left_as_it_was() {
+        // Backup 9 is no longer checked, or another copy of the machine
+        // wrote it: 8 isn't written over it, and nothing changes.
         let mut fx = Fixture::with_stick("sdc", fixture::StickKind::Usb);
         let d = format!("{MACHINES}/{}", fixture::LOVELACE);
         write_one(&mut fx, &fixture::system(8, "")).unwrap();
         write_one(&mut fx, &fixture::system(9, "")).unwrap();
-        let eight = fixture::system(8, "");
-        let o = write_later(&mut fx, &eight).unwrap();
-        assert_eq!(o.answer, Answer::Whole);
-        assert!(o.lines[0].contains("backup 9"), "{:?}", o.lines);
-        let f = fx.files("sdc");
-        assert_eq!(f[&format!("{d}/system.json")], eight.as_bytes());
-        // Backup 9, set aside by the steps, is gone: nothing to restore.
-        assert!(!f.contains_key(&format!("{d}/system.prev.json")));
-        assert!(!f.contains_key(&format!("{d}/system.prev.json.sha256")));
-        // A run's write still refuses it, its words naming both causes.
-        write_one(&mut fx, &fixture::system(9, "")).unwrap();
-        let e = write_one(&mut fx, &eight).unwrap_err();
-        assert!(e.text.contains("no longer checked"), "{}", e.text);
+        fx.put("sdc", &format!("{d}/system.json.new"), b"cut off");
+        let before = fx.files("sdc");
+        let e = write_one(&mut fx, &fixture::system(8, "")).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "stick_newer"));
+        for words in [
+            "backup 9",
+            "this one (8)",
+            "no longer checked",
+            "nothing was written",
+            "`bko-backup run`",
+            &format!("remove {d}/system.json from the stick"),
+        ] {
+            assert!(e.text.contains(words), "{words}: {}", e.text);
+        }
+        assert_eq!(fx.files("sdc"), before);
+        assert_eq!(fx.mounted(), None);
+        // Its .sha256 missing or wrong (a run's step 8 skips it): refused
+        // too, the copy left for the person to look at.
+        fx.put("sdc", &format!("{d}/system.json.sha256"), b"");
+        let before = fx.files("sdc");
+        let e = write_one(&mut fx, &fixture::system(8, "")).unwrap_err();
+        assert_eq!(e.code, "stick_newer");
+        assert_eq!(fx.files("sdc"), before);
+        // The same sequence isn't later; a later backup goes on the stick.
+        assert_eq!(
+            write_one(&mut fx, &fixture::system(9, "")).unwrap().answer,
+            Answer::Whole
+        );
+        assert_eq!(
+            write_one(&mut fx, &fixture::system(10, "")).unwrap().answer,
+            Answer::Whole
+        );
     }
 
     #[test]
@@ -789,7 +784,6 @@ mod tests {
             text: &one,
             doc: &doc,
             folder: fixture::LOVELACE,
-            replace_later: false,
         };
         let at = fx.mount("/dev/sdc3", true).unwrap();
         let e = write(&mut fx, &at, &s, &w, None).unwrap_err();
@@ -835,7 +829,6 @@ mod tests {
             text: &one,
             doc: &doc,
             folder: fixture::LOVELACE,
-            replace_later: false,
         };
         let stop = AtomicBool::new(true);
         let e = crate::stick::update(&mut fx, &s, &w, Some(&stop)).unwrap_err();

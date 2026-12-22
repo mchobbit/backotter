@@ -294,7 +294,8 @@ bko-backup --version [--json]
 - `stick`: writes the newest checked snapshot's own system.json (read from
   the repository) to a plugged-in stick now; refused (exit 3) when the
   stick holds a later one of the same repository.  `stick repair`: fsck of the
-  config partition; reformat only after the user types `YES`
+  config partition; `stick.json` written again when it alone is bad;
+  reformat only after the user types `YES`
   (stick-config.md, "Repairing the config partition").
 - `check`: `check --read-data` of the newest snapshot (`--full`: of the
   whole repository).  Never untags anything.  `--repair`: the damaged
@@ -2286,6 +2287,19 @@ a stick plugged in.)*  Where this spec left it open:
   partition's identity right: done, and this machine's copy said (when
   it is set up): usable with its sequence, none, or not usable (missing,
   cut off, failing its `.sha256`: `bko-backup stick` writes it again).
+  *Decided (user, 2026-12-22):* when `fsck.vfat -n` exits 0, the serial
+  and label are the marker's and only `stick.json` is bad (missing, cut
+  off, not a `backotter-stick`, or another image's), that file alone is
+  written again, no `YES` asked: nothing is lost by it.  The stick is
+  looked for again, the partition mounted, `stick.json.new` written and
+  fsynced, renamed, the renamed file and the folder fsynced (as a write
+  sets the `stick_id`: a power cut leaves the bad file or the new one),
+  unmounted, and the partition's identity read again.  Its `stick_id` is
+  kept when the bad file's could still be read, else null (the next write
+  gives a new one).  The machines' system.json copies, their `.sha256`
+  files, settings.json, reports and bin/ aren't touched.  With
+  `backotter/` itself gone, or a folder in `stick.json`'s place, more
+  than that file is damaged: as below.
   Else, at a terminal only, after `YES` (Ctrl-C there ends the program,
   as at setup's prompts; the stop flag is checked after it), the stick
   looked for again: `mkfs.vfat -F 16 -n LABEL -i SERIAL` (the marker's), then

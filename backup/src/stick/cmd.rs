@@ -13,7 +13,9 @@
 //! - `bko-backup stick repair [--stick ID]`: the same checks as a write,
 //!   but of the config partition's number and size only; `fsck.vfat -a`,
 //!   then `-n` to see it is clean, and the label, serial and `stick.json`
-//!   checked.  Only when that fails, and only after `YES` typed at the
+//!   checked.  The file system clean and `stick.json` alone bad: that
+//!   file is written again, nothing else touched, nothing asked.  Only
+//!   when more than that fails, and only after `YES` typed at the
 //!   terminal, the partition is made again (`mkfs.vfat -F 16` with the
 //!   recorded label and serial; `stick.json` with the `stick_id` kept when
 //!   it could be read; the shipped `settings.json` and `README.txt`).
@@ -455,7 +457,16 @@ pub fn repair_with(
         (Ok(_), n) => rep.say(&format!(
             "{dev}: fsck.vfat -a didn't leave it clean (-n exits {n})"
         )),
-        (Err(why), _) => rep.say(&format!("{dev} {why}")),
+        (Err(bad), n) => {
+            rep.say(&format!("{dev} {}", bad.text));
+            if bad.stick_json_only && n == 0 {
+                rewrite_stick_json(m, &s, stop, rep)?;
+                if let Some(id) = machine {
+                    rep.say(&copy_state(m, &s, id));
+                }
+                return Ok(());
+            }
+        }
     }
     let label = s.marker.label.clone();
     let serial: String = s.marker.fat_serial.chars().filter(|c| *c != '-').collect();
@@ -492,7 +503,7 @@ pub fn repair_with(
     wrote.map_err(|e| failed("repair_failed", format!("{dev}: {e}")))?;
     off.map_err(|e| failed("repair_failed", format!("{dev}: {e}")))?;
     find::read_config(m.sys(), &dev, &s.marker)
-        .map_err(|e| failed("repair_failed", format!("{dev}, made again, {e}")))?;
+        .map_err(|e| failed("repair_failed", format!("{dev}, made again, {}", e.text)))?;
     rep.say(&format!(
         "{dev} made again: {} with stick_id {}; the next backup writes this machine's system.json to it (other machines' and the stick backup's bin/ are gone)",
         super::STICK_JSON,
@@ -501,19 +512,71 @@ pub fn repair_with(
     Ok(())
 }
 
+/// The config partition of S, its FAT clean and its serial and label the
+/// marker's, given a new `stick.json` (`put_stick_json`: a power cut leaves
+/// the bad one or the new one), its `stick_id` kept when the bad one's can
+/// still be read.  Every other file on it stays as it is.
+///
+/// # Errors
+///
+/// S isn't there now, or in use (3); stopped before the write, a mount or
+/// the write failed, or it doesn't read back (1).
+fn rewrite_stick_json(
+    m: &mut dyn Media,
+    s: &Stick,
+    stop: Option<&AtomicBool>,
+    rep: &mut Report,
+) -> Result<(), Stop> {
+    let dev = &s.config_dev;
+    // fsck may just have made it readable.
+    let id = find::any_stick_id(m.sys(), dev).or_else(|| s.stick_id.clone());
+    if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        return Err(Stop::new(
+            Exit::Failed,
+            "interrupted",
+            format!("{dev}: stopped before {} was written", super::STICK_JSON),
+        ));
+    }
+    find::again(m, s, Level::Repair)?;
+    let at = m.mount(dev, true).map_err(|e| failed("mount_failed", e))?;
+    let wrote = super::write::put_stick_json(&at, &stick_json(s, id.as_deref()));
+    let off = m.unmount();
+    let bad = |e: &str| {
+        failed(
+            "repair_failed",
+            format!("{dev}: {}: {e}", super::STICK_JSON),
+        )
+    };
+    wrote.map_err(|e| bad(&e.to_string()))?;
+    off.map_err(|e| bad(&e))?;
+    let now = find::read_config(m.sys(), dev, &s.marker).map_err(|e| bad(&e.text))?;
+    if now != id {
+        return Err(bad("its stick_id isn't what was written"));
+    }
+    rep.say(&format!(
+        "{dev}: only {} was bad: written again with stick_id {}; every other file on the partition was left as it is",
+        super::STICK_JSON,
+        id.as_deref()
+            .unwrap_or("null (the next write to the stick gives it a new one)")
+    ));
+    Ok(())
+}
+
+/// A `stick.json` for S's image, its `stick_id` ID.
+fn stick_json(s: &Stick, id: Option<&str>) -> Value {
+    bko_holt::json::Obj::new()
+        .set("format", "backotter-stick")
+        .set("schema", 1u64)
+        .set("image_id", s.marker.image_id.as_str())
+        .set("stick_id", id.map_or(Value::Null, |i| Value::Str(i.into())))
+        .build()
+}
+
 /// A partition just made, mounted at AT: `backotter/machines/`,
 /// `stick.json` (image S's, its `stick_id` kept), the shipped
 /// `settings.json` and `README.txt`.
 fn fill(at: &std::path::Path, s: &Stick) -> std::io::Result<()> {
-    let sj = bko_holt::json::Obj::new()
-        .set("format", "backotter-stick")
-        .set("schema", 1u64)
-        .set("image_id", s.marker.image_id.as_str())
-        .set(
-            "stick_id",
-            s.stick_id.clone().map_or(Value::Null, Value::Str),
-        )
-        .build();
+    let sj = stick_json(s, s.stick_id.as_deref());
     std::fs::create_dir_all(at.join(super::MACHINES))?;
     for (p, b) in [
         (super::STICK_JSON, sj.pretty()),
@@ -707,6 +770,126 @@ mod tests {
         assert!(!f.contains_key("backotter/machines/x/system.json"));
         // And it passes a write's checks again.
         assert_eq!(fx.the_stick().disk.name, "sdd");
+    }
+
+    /// The FAT clean and only `stick.json` bad (missing, cut off, another
+    /// image's): that file alone is written again, nothing asked.
+    #[test]
+    fn repair_writes_only_a_bad_stick_json_again() {
+        use super::super::{STICK_JSON, write::STICK_NEW};
+        type Break = fn(&mut Fixture);
+        let kept = |f: &std::collections::BTreeMap<String, Vec<u8>>| {
+            let mut f = f.clone();
+            f.remove(STICK_JSON);
+            f.remove(STICK_NEW);
+            f
+        };
+        let cases: [(&str, Break, Option<&str>); 5] = [
+            (
+                "missing",
+                |fx: &mut Fixture| fx.bad_fat("sdc", BadFat::NoStickJson),
+                None,
+            ),
+            (
+                "empty",
+                |fx: &mut Fixture| fx.put("sdc", STICK_JSON, b""),
+                None,
+            ),
+            (
+                "cut off",
+                |fx: &mut Fixture| fx.put("sdc", STICK_JSON, b"{\"format\": \"backotter-st"),
+                None,
+            ),
+            // Its stick_id can still be read: kept.
+            (
+                "another image's",
+                |fx: &mut Fixture| fx.bad_fat("sdc", BadFat::OtherImage),
+                Some(fixture::STICK_B),
+            ),
+            // A write of it cut off before its rename.
+            (
+                "missing, a .new left",
+                |fx: &mut Fixture| {
+                    fx.bad_fat("sdc", BadFat::NoStickJson);
+                    fx.put("sdc", STICK_NEW, b"{\"form");
+                },
+                None,
+            ),
+        ];
+        let d = format!("{}/{}", super::super::MACHINES, fixture::LOVELACE);
+        let one = fixture::system(1, "");
+        for (what, damage, id) in cases {
+            let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+            fx.set_stick_id("sdc", Some(fixture::STICK_B));
+            fx.put("sdc", &format!("{d}/system.json"), one.as_bytes());
+            fx.put(
+                "sdc",
+                &format!("{d}/system.json.sha256"),
+                bko_holt::stick::sample::sum(&one).as_bytes(),
+            );
+            fx.put("sdc", "backotter/settings.json", b"{\"edited\": true}");
+            fx.put("sdc", "bin/bko-stick-backup", b"theirs");
+            damage(&mut fx);
+            let before = fx.files("sdc");
+            // A write refuses it, naming the way out.
+            let e = pick(&mut fx, &Ask::default(), Level::Write, &mut say()).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Refused, "reformatted"), "{what}");
+            assert!(e.text.contains("`bko-backup stick repair`"), "{}", e.text);
+            repair_on(&mut fx).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(fx.asked.is_empty() && fx.mkfs_log.is_empty(), "{what}");
+            assert_eq!(fx.mounts(), ["/dev/sdc3 rw"], "{what}");
+            assert_eq!(fx.mounted(), None);
+            let f = fx.files("sdc");
+            assert_eq!(kept(&f), kept(&before), "{what}");
+            assert!(!f.contains_key(STICK_NEW), "{what}");
+            let sj = bko_holt::json::parse(std::str::from_utf8(&f[STICK_JSON]).unwrap()).unwrap();
+            assert_eq!(sj.get_str("image_id"), Some(fixture::IMAGE_ID));
+            assert_eq!(sj.get_str("stick_id"), id, "{what}");
+            // It passes a write's checks, and a second repair does nothing.
+            assert_eq!(fx.the_stick().stick_id.as_deref(), id);
+            repair_on(&mut fx).unwrap();
+            assert_eq!(fx.files("sdc"), f);
+            assert_eq!(fx.mounts().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_bad_stick_json_and_more_needs_yes() {
+        use super::super::STICK_JSON;
+        // The FAT isn't clean after fsck -a.
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.put("sdc", STICK_JSON, b"");
+        fx.fsck = (1, 1);
+        // Its label is wrong too.
+        let mut label = Fixture::with_stick("sdc", StickKind::Usb);
+        label.put("sdc", STICK_JSON, b"");
+        label.bad_fat("sdc", BadFat::Label);
+        // The whole backotter/ is gone.
+        let mut folder = Fixture::with_stick("sdc", StickKind::Usb);
+        folder.remove("sdc", "backotter");
+        // A folder in stick.json's place.
+        let mut dir = Fixture::with_stick("sdc", StickKind::Usb);
+        dir.remove("sdc", STICK_JSON);
+        dir.put("sdc", &format!("{STICK_JSON}/x"), b"");
+        for (n, fx) in [&mut fx, &mut label, &mut folder, &mut dir]
+            .into_iter()
+            .enumerate()
+        {
+            let before = fx.files("sdc");
+            let e = repair_on(fx).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Refused, "not_confirmed"), "{n}");
+            assert_eq!(fx.files("sdc"), before, "{n}");
+            assert!(fx.mounts().is_empty() && fx.mkfs_log.is_empty(), "{n}");
+        }
+        // Stopped before the write: nothing written.
+        let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+        fx.put("sdc", STICK_JSON, b"");
+        let before = fx.files("sdc");
+        let stop = AtomicBool::new(true);
+        let e = repair_with(&mut fx, None, None, Some(&stop), &mut Report::default()).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Failed, "interrupted"));
+        assert_eq!(fx.files("sdc"), before);
+        assert!(fx.mounts().is_empty());
     }
 
     #[test]

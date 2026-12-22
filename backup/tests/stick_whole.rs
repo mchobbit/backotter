@@ -115,3 +115,45 @@ fn bko_rescue_reads_what_was_written() {
         Ok(true)
     );
 }
+
+/// `stick.json` alone damaged: no stick a run would write; `stick repair`
+/// writes that file again and nothing else, bko-rescue reads the machine's
+/// copy as before, and the next backup is written.
+#[test]
+fn a_bad_stick_json_is_repaired_alone() {
+    use bko_backup::run::report::Report;
+    use bko_backup::stick::{STICK_JSON, cmd};
+    let mut fx = Fixture::with_stick("sdc", StickKind::Usb);
+    let layout = format!(", \"layout\": {}", bko_holt::stick::sample::DUMP);
+    let one = fixture::system(1, &layout);
+    assert_eq!(write(&mut fx, &one), Answer::Whole);
+    let whole = fx.files("sdc");
+    fx.put("sdc", STICK_JSON, &whole[STICK_JSON][..20]);
+    let f = find::find(&mut fx, &Ask::default(), Level::Write);
+    assert_eq!(f.sticks[0].refused.as_ref().unwrap().code, "reformatted");
+
+    let mut rep = Report::default();
+    cmd::repair_with(&mut fx, None, Some(fixture::LOVELACE), None, &mut rep).unwrap();
+    assert!(fx.asked.is_empty() && fx.mkfs_log.is_empty());
+    let mut now = fx.files("sdc");
+    let sj = now.remove(STICK_JSON).unwrap();
+    let sj = parse(std::str::from_utf8(&sj).unwrap()).unwrap();
+    assert_eq!(sj.get_str("image_id"), Some(fixture::IMAGE_ID));
+    assert!(sj.get("stick_id").unwrap().is_null(), "it was cut off");
+    let mut before = whole.clone();
+    before.remove(STICK_JSON);
+    assert_eq!(now, before, "every other file as it was");
+    let (_t, sys) = rescue_view(&fx);
+    let (doc, code) = bko_holt::stick::document(&sys, None);
+    assert_eq!(code, 0, "{}", doc.compact());
+    assert_eq!(doc.arr_at(&["machines"])[0].get_str("state"), Some("ok"));
+
+    let two = fixture::system(2, &layout);
+    assert_eq!(write(&mut fx, &two), Answer::Whole);
+    let f = fx.files("sdc");
+    let d = format!("backotter/machines/{}", fixture::LOVELACE);
+    assert_eq!(f[&format!("{d}/system.json")], two.as_bytes());
+    assert_eq!(f[&format!("{d}/system.prev.json")], one.as_bytes());
+    let sj = parse(std::str::from_utf8(&f[STICK_JSON]).unwrap()).unwrap();
+    assert_eq!(sj.get_str("stick_id"), Some(fixture::NEW_ID));
+}

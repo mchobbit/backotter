@@ -367,6 +367,18 @@ impl Fixture {
         self.pack(&dev);
     }
 
+    /// The file or folder PATH taken off DISK's config partition.
+    pub fn remove(&mut self, disk: &str, path: &str) {
+        let dev = Self::config_dev(disk);
+        let p = self.parts[&dev].files.path().join(path);
+        if p.is_dir() {
+            std::fs::remove_dir_all(p).unwrap();
+        } else {
+            std::fs::remove_file(p).unwrap();
+        }
+        self.pack(&dev);
+    }
+
     /// The stick find.rs takes, alone and passing.
     pub fn the_stick(&mut self) -> Stick {
         let f = super::find::find(self, &Ask::default(), Level::Write);

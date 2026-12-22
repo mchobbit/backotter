@@ -25,11 +25,14 @@
 //! another platform is refused (it can't restore this machine).
 //!
 //! `stick repair` (`Level::Repair`) takes a stick whose config partition
-//! has the marker's number and size, whatever its file system holds.
+//! has the marker's number and size, whatever its file system holds;
+//! `BadConfig::stick_json_only` says when `stick.json` is all it must
+//! write again.
 
-use super::{Media, SMALL_MAX, STICK_JSON};
+use super::{DIR, Media, SMALL_MAX, STICK_JSON};
 use crate::exit::{Exit, Stop};
 use bko_holt::bytes::ByteSource;
+use bko_holt::fatfs::Volume;
 use bko_holt::json::Value;
 use bko_holt::stick::Marker;
 use bko_holt::sys::Sys;
@@ -489,12 +492,12 @@ fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Optio
     if level == Level::Write {
         if let Err(why) = fat {
             return Some(no(
-                if why.starts_with("can't") {
+                if why.text.starts_with("can't") {
                     "unreadable"
                 } else {
                     "reformatted"
                 },
-                format!("{w}: {} {why}", s.config_dev),
+                format!("{w}: {} {}", s.config_dev, why.text),
             ));
         }
     }
@@ -521,6 +524,17 @@ fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Optio
     None
 }
 
+/// Why a config partition isn't the image's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadConfig {
+    /// In words, to go after the partition's name.
+    pub text: String,
+    /// Its serial and label are the marker's and its `backotter/` is
+    /// there: only `stick.json`, a file (or none) in it, is bad.  `stick
+    /// repair` then writes that file alone again.
+    pub stick_json_only: bool,
+}
+
 /// The config partition DEV read by bko-holt's FAT reader: its serial and
 /// label the marker's, its `stick.json` a `backotter-stick` for the
 /// marker's image.  Its `stick_id` when it is a UUID (null until the first
@@ -530,13 +544,27 @@ fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Optio
 ///
 /// Why it isn't the image's partition, in words ("can't ..." when it
 /// couldn't be read at all).
-pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, String> {
-    let again =
-        "repartitioned or reformatted since writing (`bko-backup stick repair` makes it again)";
+pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, BadConfig> {
+    let whole = |text: String| BadConfig {
+        text,
+        stick_json_only: false,
+    };
     let src = sys
         .open_dev(dev)
-        .ok_or_else(|| "can't be opened for reading".to_string())?;
-    let vol = bko_holt::fatfs::Volume::open(&src)
+        .ok_or_else(|| whole("can't be opened for reading".into()))?;
+    let vol = image_volume(&src, m).map_err(whole)?;
+    stick_json_of(&vol, m)
+}
+
+/// The FAT on SRC, its serial and label the marker M's.
+///
+/// # Errors
+///
+/// As `read_config`'s, in words.
+fn image_volume<'a>(src: &'a dyn ByteSource, m: &Marker) -> Result<Volume<'a>, String> {
+    let again =
+        "repartitioned or reformatted since writing (`bko-backup stick repair` makes it again)";
+    let vol = Volume::open(src)
         .map_err(|e| format!("isn't a FAT file system this can read ({e}): {again}"))?;
     let serial = vol.serial_text();
     if !serial
@@ -557,27 +585,56 @@ pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, S
     {
         return Err(format!("isn't labelled {}: {again}", m.label));
     }
+    Ok(vol)
+}
+
+/// The `stick_id` of VOL's `stick.json`, a `backotter-stick` of the marker
+/// M's image.
+///
+/// # Errors
+///
+/// What is wrong with it.
+fn stick_json_of(vol: &Volume<'_>, m: &Marker) -> Result<Option<String>, BadConfig> {
+    let again = "damaged, or reformatted since writing (`bko-backup stick repair` writes it again)";
+    // Written again alone only as a file in a `backotter/` that is there.
+    let folder = matches!(vol.find(DIR), Ok(Some(d)) if d.dir);
+    let bad = |text: String, stick_json_only: bool| BadConfig {
+        text,
+        stick_json_only,
+    };
     let e = vol
         .find(STICK_JSON)
-        .map_err(|e| format!("can't be read ({e}): {again}"))?
-        .filter(|e| !e.dir)
-        .ok_or_else(|| format!("has no {STICK_JSON}: {again}"))?;
-    let b = vol
-        .read_file(&e, SMALL_MAX)
-        .map_err(|e| format!("{STICK_JSON} can't be read ({e}): {again}"))?;
+        .map_err(|e| bad(format!("can't be read ({e}): {again}"), false))?;
+    let Some(e) = e else {
+        return Err(bad(format!("has no {STICK_JSON}: {again}"), folder));
+    };
+    if e.dir {
+        return Err(bad(
+            format!("has a folder in place of {STICK_JSON}: {again}"),
+            false,
+        ));
+    }
+    let bad = |text: String| bad(text, folder);
+    let b = vol.read_file(&e, SMALL_MAX).map_err(|e| {
+        bad(format!(
+            "has a {STICK_JSON} that can't be read ({e}): {again}"
+        ))
+    })?;
     let v = std::str::from_utf8(&b)
         .ok()
         .and_then(|t| bko_holt::json::parse(t).ok())
         .filter(|v| v.get_str("format") == Some("backotter-stick"))
         .ok_or_else(|| {
-            format!("has a {STICK_JSON} that isn't a backotter-stick document: {again}")
+            bad(format!(
+                "has a {STICK_JSON} that isn't a backotter-stick document: {again}"
+            ))
         })?;
     if v.get_str("image_id") != Some(m.image_id.as_str()) {
-        return Err(format!(
+        return Err(bad(format!(
             "has a {STICK_JSON} of image {}, and the marker's is {}: {again}",
             v.get_str("image_id").unwrap_or("(none)"),
             m.image_id
-        ));
+        )));
     }
     Ok(v.get_str("stick_id")
         .filter(|i| crate::installid::is_uuid(i))
@@ -589,7 +646,7 @@ pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, S
 /// document, a UUID.
 pub fn any_stick_id(sys: &Sys, dev: &str) -> Option<String> {
     let src = sys.open_dev(dev)?;
-    let vol = bko_holt::fatfs::Volume::open(&src).ok()?;
+    let vol = Volume::open(&src).ok()?;
     let e = vol.find(STICK_JSON).ok()??;
     let b = vol.read_file(&e, SMALL_MAX).ok()?;
     let v = bko_holt::json::parse(std::str::from_utf8(&b).ok()?).ok()?;

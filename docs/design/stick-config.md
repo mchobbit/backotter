@@ -1162,7 +1162,10 @@ passwords.
 Cheap sticks yanked mid-write are how FAT gets corrupted.  `backotter stick
 repair` makes the same checks as a write (marker present, the config partition's
 number and size as recorded) and runs `fsck.vfat -a` on the config partition.
-Only if that fails, and only after the user confirms, it reformats the config
+When the file system is then clean, its label and serial are the recorded ones
+and only `stick.json` is bad, it writes that file again, nothing else, and asks
+nothing (decided by the user, 2026-12-22; bko-backup.md, "Stick update").
+Only if more than that is wrong, and only after the user confirms, it reformats the config
 partition with the recorded label and serial and writes `stick.json` again,
 keeping `stick_id` if it could still be read.  It is the one command that
 formats anything, and it never touches the rest of the stick.

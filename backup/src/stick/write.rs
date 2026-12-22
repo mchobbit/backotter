@@ -199,15 +199,28 @@ fn stick_id(
     if let Some(id) = have {
         return Ok(id);
     }
-    let p = at.join(STICK_JSON);
     let id = m.new_uuid()?;
     v.put("stick_id", id.as_str());
+    put_stick_json(at, &v)
+        .map_err(|e| format!("{STICK_JSON}'s stick_id couldn't be written: {e}"))?;
+    Ok(id)
+}
+
+/// `stick.json` at AT made V, so that a power cut leaves the old one or the
+/// new one, never half of one: `stick.json.new` written and fsynced (one a
+/// cut-off write left goes first), renamed over it, the renamed file and
+/// the folder fsynced.
+pub(super) fn put_stick_json(at: &Path, v: &Value) -> std::io::Result<()> {
+    let p = at.join(STICK_JSON);
     let new = at.join(STICK_NEW);
+    gone(&new)?;
     put(&new, v.pretty().as_bytes())
         .and_then(|()| moved(&new, &p))
         .and_then(|()| sync_dir(p.parent().unwrap_or(at)))
-        .map_err(|e| format!("{STICK_JSON}'s stick_id couldn't be written: {e}"))?;
-    Ok(id)
+        .inspect_err(|_| {
+            // No room, say: nothing of it left behind.
+            let _ = gone(&new);
+        })
 }
 
 /// Why the system.json now in the machine's folder D refuses this write of

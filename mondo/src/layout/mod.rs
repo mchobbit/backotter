@@ -1,0 +1,259 @@
+//! `bko-mondo layout`: from a Mondo backup's records to a layout for
+//! `bko-holt load`.  The design: docs/design/mondo-layout.md.
+//!
+//! Two halves meet here.  `facts` reads the backup and knows nothing of
+//! layouts; `make` decides and knows nothing of bytes; `verify` looks at the
+//! finished layout and knows nothing of either.  This file and the types that
+//! `Facts` is made of are shared: a change to them is agreed on first.
+
+// The backup: records, log and files, and every parser.
+pub mod conf;
+pub mod facts;
+pub mod fdisk;
+pub mod gather;
+pub mod grubcfg;
+pub mod logfile;
+pub mod lvm;
+pub mod mountlist;
+pub mod names;
+pub mod parttypes;
+pub mod tables;
+
+// The layout: deciding, checking, showing, accepting.
+pub mod accept;
+pub mod assemble;
+pub mod boot;
+#[cfg(test)]
+mod breaks;
+pub mod disks;
+pub mod file;
+pub mod fs;
+pub mod make;
+pub mod nolog;
+pub mod refs;
+pub mod refuse;
+pub mod run;
+pub mod show;
+#[cfg(test)]
+pub(crate) mod testing;
+pub mod verify;
+pub mod volumes;
+#[cfg(test)]
+mod whole;
+
+pub use facts::Facts;
+pub use names::Names;
+
+use crate::entry::show as shown;
+use crate::json::Value;
+use crate::report::Refusal;
+use std::collections::BTreeMap;
+
+/// A small file of the backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Small {
+    Bytes(Vec<u8>),
+    /// In no file list.
+    Absent,
+    /// Listed, but damaged, too long, or not a regular file: why.
+    Unreadable(String),
+}
+
+/// A line some parser can't read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotUnderstood {
+    /// `/etc/fstab`, `the log's fdisk section`.
+    pub what: String,
+    /// From 1; 0 for the whole.
+    pub line: u32,
+    pub text: String,
+}
+
+/// One source of the backup.  Reading never refuses: whoever needs a value
+/// decides what it means that its source is bad.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Found<T> {
+    Here(T),
+    #[default]
+    Absent,
+    Bad(Bad),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bad {
+    NotUnderstood(NotUnderstood),
+    /// Damaged, too long, cut off, or there twice and different.
+    Unreadable {
+        what: String,
+        why: String,
+    },
+}
+
+impl<T> Found<T> {
+    /// What was read; `None` also for a bad source.
+    pub fn here(&self) -> Option<&T> {
+        match self {
+            Self::Here(v) => Some(v),
+            Self::Absent | Self::Bad(_) => None,
+        }
+    }
+
+    /// For a source that can't be done without if it is there: `None` is
+    /// only for one that isn't.
+    ///
+    /// # Errors
+    ///
+    /// It is there and bad: `not_understood` or `unreadable`.
+    pub fn needed(&self) -> Result<Option<&T>, Refusal> {
+        match self {
+            Self::Here(v) => Ok(Some(v)),
+            Self::Absent => Ok(None),
+            Self::Bad(b) => Err(b.clone().into()),
+        }
+    }
+}
+
+/// Something the user is told and needn't accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub code: &'static str,
+    pub text: String,
+}
+
+/// Where a value of the layout is from, most trusted first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whence {
+    Record,
+    File,
+    Log,
+    Derived,
+    Default,
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// A JSON pointer, as every `path` here.
+    pub path: String,
+    pub from: Whence,
+    pub source: String,
+    pub checked_by: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenKind {
+    Guess,
+    LeftOut,
+    /// A `--set` against what the backup says.
+    Answer,
+}
+
+/// Something the user has to accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    pub code: &'static str,
+    pub kind: OpenKind,
+    pub paths: Vec<String>,
+    pub from: Whence,
+    pub source: String,
+    pub what: String,
+    pub why: String,
+    pub risk: String,
+}
+
+/// `--set NAME=VALUE`, checked for form alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answers(pub BTreeMap<String, String>);
+
+/// A value only the user can give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    /// For `--set`.
+    pub name: String,
+    pub why: String,
+    pub offer: Option<String>,
+}
+
+/// What is wrong with a layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub path: String,
+    pub text: String,
+}
+
+/// A value that isn't as the backup gives it.  `None`: not there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    pub path: String,
+    pub made: Option<Value>,
+    pub file: Option<Value>,
+}
+
+/// Why there is no layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    pub why: Refusal,
+    /// With `needs_answer`.
+    pub needs: Vec<Need>,
+    /// With `self_check` and `layout_bad`.
+    pub faults: Vec<Fault>,
+}
+
+impl From<Refusal> for Stop {
+    fn from(why: Refusal) -> Self {
+        Self {
+            why,
+            needs: Vec::new(),
+            faults: Vec::new(),
+        }
+    }
+}
+
+impl From<NotUnderstood> for Refusal {
+    fn from(n: NotUnderstood) -> Self {
+        let (what, text) = (n.what, shown(n.text.as_bytes()));
+        let text = match n.line {
+            0 => format!("{what} isn't understood: {text}"),
+            line => format!("{what}, line {line} isn't understood: {text}"),
+        };
+        Self::new("not_understood", text)
+    }
+}
+
+impl From<Bad> for Refusal {
+    fn from(b: Bad) -> Self {
+        match b {
+            Bad::NotUnderstood(n) => n.into(),
+            Bad::Unreadable { what, why } => Self::new(
+                "unreadable",
+                format!("{what} is in the backup but can't be read: {why}"),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_source_is_never_taken_for_one_that_is_not_there() {
+        let bad = Bad::NotUnderstood(NotUnderstood {
+            what: "/etc/fstab".into(),
+            line: 3,
+            text: "a\x1b[2Jb".into(),
+        });
+        let of = |f: Found<u8>| f.needed().map(Option::<&u8>::copied);
+        assert_eq!(of(Found::Here(1)), Ok(Some(1)));
+        assert_eq!(of(Found::default()), Ok(None));
+        let why = of(Found::Bad(bad)).unwrap_err();
+        assert_eq!(why.code, "not_understood");
+        assert!(why.text.starts_with("/etc/fstab, line 3 "), "{}", why.text);
+        assert!(!why.text.contains('\x1b'));
+        let gone = Bad::Unreadable {
+            what: "/etc/crypttab".into(),
+            why: "set 3 is damaged".into(),
+        };
+        assert_eq!(of(Found::Bad(gone)).unwrap_err().code, "unreadable");
+    }
+}

@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher as _};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
@@ -904,6 +904,166 @@ fn linked_files_go_through_star_and_come_back() {
     same(&tree(&src, true), &tree(&t, true));
 }
 
+/// Mondo runs star again when it complained, over the first try's file.
+#[test]
+fn a_set_star_had_to_write_twice_is_whole() {
+    let name = "a_set_star_had_to_write_twice_is_whole";
+    let Some(tmp) = as_root(name) else { return };
+    let Some(star) = program("BKO_MONDO_STAR", "star") else {
+        return;
+    };
+    let src = tmp.join("src");
+    mount(&src, "size=16m,mode=751");
+    let sh = "seq 1 9000 >gone; seq 5 7000 >kept; echo x >acl; setfacl -m u:4001:r-- acl";
+    run(Command::new("sh").args(["-ec", sh]).current_dir(&src), b"");
+    let b = Backup::new(tmp.join("m"), 1, 1, &[], false);
+    let list = tmp.join("list");
+    fs::write(&list, "gone\nkept\nacl\n").unwrap();
+    b.put(1, "filelist.0", "/gone\n/kept\n/acl\n");
+    let set = b.dir(1).join("archives/0.star.bz2");
+    // The commands are archive_this_fileset's.
+    let archive = |acl: &[&str]| {
+        let mut cmd = Command::new(&star);
+        cmd.args(["H=exustar", "-c", "-sparse", "-xattr-linux", "-bz"]);
+        cmd.args(acl).arg(format!("list={}", list.display()));
+        cmd.arg(format!("file={}", set.display()));
+        let ok = cmd.current_dir(&src).output().unwrap().status.success();
+        (ok, fs::metadata(&set).unwrap().len())
+    };
+    let (ok, first) = archive(&["-acl"]);
+    assert!(ok);
+    fs::remove_file(src.join("gone")).unwrap();
+    let (ok, second) = archive(&[]);
+    assert!(!ok && first == second, "star cuts its file off now");
+    for command in ["check", "unpack"] {
+        let t = tmp.join(command);
+        mount(&t, "size=16m,mode=755");
+        let more: &[&str] = match command {
+            "unpack" => &["--json", "--target", arg(&t)],
+            _ => &["--json"],
+        };
+        let ran = b.mondo(command, more);
+        let doc = ran.json();
+        assert_eq!(ran.exit, 4);
+        assert_eq!(items(&doc, "incomplete"), own(&[("not_in_set", "/gone")]));
+        assert_eq!(doc.u64_at(&["counts", "sets"]), Some(1));
+        assert!(ran.out.contains("the set is whole; the "), "{}", ran.out);
+        assert!(
+            ran.out
+                .contains("no ACLs where Mondo ran star a second time")
+        );
+        if command == "unpack" {
+            let read = |top: &Path| fs::read(top.join("kept")).unwrap();
+            assert!(read(&src) == read(&t));
+            assert!(xattr(&t, ".", "acl", "system.posix_acl_access").is_none());
+        }
+    }
+    // With no list nothing says that a file is missing.
+    fs::remove_file(b.dir(1).join("archives/filelist.0")).unwrap();
+    let t = tmp.join("no-list");
+    mount(&t, "size=16m,mode=755");
+    let (ran, doc) = b.unpack(&t);
+    assert_eq!(ran.exit, 4);
+    assert_eq!(items(&doc, "incomplete"), own(&[("set_damaged", "")]));
+    assert!(ran.out.contains("no file list to show whether"));
+    assert_eq!(b.mondo("check", &[]).exit, 4);
+}
+
+/// `check` says of the root what `unpack` does.
+#[test]
+fn a_root_that_is_no_directory_is_found_by_both() {
+    let name = "a_root_that_is_no_directory_is_found_by_both";
+    let Some(tmp) = as_root(name) else { return };
+    let conflict = own(&[("type_conflict", "/")]);
+    for (n, mode) in [0o100_644, 0o120_777, 0o010_644].into_iter().enumerate() {
+        let b = Backup::new(tmp.join(&format!("m{n}")), 1, 1, &["/"], false);
+        let data: &[u8] = if mode == 0o010_644 { b"" } else { b"/etc" };
+        let set = [member(1, mode, ".", data), member(2, 0o100_600, "f", b"")];
+        b.put(1, "0.afio.gz", archive(&set));
+        b.put(1, "filelist.0", "/\n/f\n");
+        // A big file can say the same, or be of a kind that has no data.
+        let mut info = slice0("/", b"x");
+        let big = if n == 0 {
+            conflict.clone()
+        } else {
+            info[608..612].copy_from_slice(&0o120_777u32.to_le_bytes());
+            own(&[("unsupported", "/")])
+        };
+        b.big(0, "/", &[b"x"]);
+        b.put(1, "slice-0000000.00000.dat", info);
+        let t = tmp.join(&format!("t{n}"));
+        mount(&t, "size=16m,mode=755");
+        let (ran, doc) = b.unpack(&t);
+        assert_eq!(items(&doc, "incomplete"), [&conflict[..], &big].concat());
+        let check = b.mondo("check", &["--json"]);
+        assert_eq!(
+            items(&check.json(), "incomplete"),
+            items(&doc, "incomplete")
+        );
+        assert_eq!((ran.exit, check.exit), (4, 4));
+        assert!(t.is_dir() && t.join("f").exists());
+    }
+}
+
+/// The empty line it leaves in the list isn't the root, which the set has.
+#[test]
+fn a_name_that_ends_in_a_newline_is_lost_and_said_to_be() {
+    let name = "a_name_that_ends_in_a_newline_is_lost_and_said_to_be";
+    let Some(tmp) = as_root(name) else { return };
+    let b = Backup::new(tmp.join("m"), 1, 1, &[], false);
+    let set = [
+        member(1, 0o040_755, ".", b""),
+        member(2, 0o100_600, "x", b""),
+    ];
+    b.put(1, "0.afio.gz", archive(&set));
+    b.put(1, "filelist.0", "\n/\n/x\n/x\n");
+    let t = tmp.join("t");
+    mount(&t, "size=16m,mode=755");
+    let (ran, doc) = b.unpack(&t);
+    let check = b.mondo("check", &["--json"]);
+    for (exit, doc) in [(ran.exit, doc), (check.exit, check.json())] {
+        assert_eq!(
+            (exit, items(&doc, "incomplete")),
+            (4, own(&[("newline_name", "")]))
+        );
+    }
+}
+
+/// getfattr and getfacl leave nothing of `/` on some systems, and a dot on
+/// others.
+#[test]
+fn the_root_gets_what_the_lists_have_for_it() {
+    let name = "the_root_gets_what_the_lists_have_for_it";
+    let Some(tmp) = as_root(name) else { return };
+    let mut got = Vec::new();
+    for (n, root) in ["", ".", "/"].iter().enumerate() {
+        let b = Backup::new(tmp.join(&format!("m{n}")), 1, 1, &[], true);
+        let set = [member(1, 0o040_555, ".", b"")];
+        b.put(1, "0.afio.gz", archive(&set));
+        b.put(1, "filelist.0", "/\n");
+        let attrs = format!("# file: {root}\nuser.x=0x01\n\n");
+        b.put(1, "xattr_list.0.gz", gzip(attrs.as_bytes()));
+        let acl = format!(
+            "# file: {root}\n# owner: root\n# group: root\nuser::r-x\nuser:4001:r-x\n\
+             group::r-x\nmask::r-x\nother::r-x\ndefault:user::rwx\ndefault:group::r-x\n\
+             default:other::---\n\n"
+        );
+        b.put(1, "acl_list.0.gz", gzip(acl.as_bytes()));
+        let t = tmp.join(&format!("t{n}"));
+        mount(&t, "size=16m,mode=755");
+        let (ran, doc) = b.unpack(&t);
+        assert_eq!((ran.exit, items(&doc, "incomplete")), (0, vec![]));
+        assert_eq!(b.mondo("check", &[]).exit, 0);
+        let m = fs::metadata(&t).unwrap();
+        assert_eq!((m.mode() & 0o7777, m.mtime()), (0o555, 1_600_000_000));
+        let of = |a: &str| xattr(&t, ".", ".", a);
+        assert_eq!(of("user.x"), Some(vec![1]));
+        got.push(["access", "default"].map(|k| of(&format!("system.posix_acl_{k}")).unwrap()));
+    }
+    assert!(got[0][0].len() == 4 + 5 * 8 && got[0][1].len() == 4 + 3 * 8);
+    assert!(got[0] == got[1] && got[1] == got[2]);
+}
+
 /// afio cuts a long link's target and says nothing.
 #[test]
 fn a_link_afio_cut_is_not_passed_off_as_restored() {
@@ -1066,4 +1226,593 @@ fn the_text_for_people_is_all_there() {
     let odd = OsStr::from_bytes(b"/nonexistent\xff");
     let ran = mondo(&[OsStr::new("check"), OsStr::new("--media"), odd]);
     assert_eq!(ran.exit, 3);
+}
+
+/// The real backup NAME of `fixtures/layout` on one medium, with what
+/// `layout` reads of it.  Its other files are only in the list.
+fn real_backup(top: PathBuf, name: &str) -> Backup {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/layout");
+    let from = from.join(name);
+    let text = |file: &str| fs::read_to_string(from.join(file)).unwrap();
+    let b = Backup::new(top, 1, 1, &[], false);
+    let rec = b.top.join("records");
+    let copy = Command::new("cp")
+        .arg("-rT")
+        .arg(from.join("records"))
+        .arg(&rec)
+        .status();
+    assert!(copy.unwrap().success());
+    let cfg = text("records/tmp/mondorestore.cfg");
+    // One set and no lists of attributes, unlike the real one.
+    let line = |l: &str| match l.split_once(' ') {
+        Some((k @ "last-filelist-number", _)) => format!("{k} 0\n"),
+        Some((k @ ("xattr" | "acl"), _)) => format!("{k} FALSE\n"),
+        _ => format!("{l}\n"),
+    };
+    let cfg: String = cfg.lines().map(line).collect();
+    fs::write(rec.join("tmp/mondorestore.cfg"), cfg).unwrap();
+    let mut tar = Command::new("tar");
+    tar.arg("-C").arg(&rec).args(["-czf", "-", "."]);
+    fs::write(b.dir(1).join("images/all.tar.gz"), run(&mut tar, b"")).unwrap();
+    b.put(1, "SERIAL-STRING", text("serial"));
+    b.put(1, "0.mondoarchive.log", text("log"));
+
+    let odd = text("odd");
+    let (mut list, mut set) = (String::new(), Vec::new());
+    for (i, l) in text("names").lines().enumerate() {
+        let name = l.split_once(' ').unwrap().1;
+        let _ = writeln!(list, "/{name}");
+        let ino = u32::try_from(i + 2).unwrap();
+        if odd.contains(&format!("l {name}\n")) {
+            set.push(member(ino, 0o120_777, name, b"../usr/lib/os-release"));
+        } else if let Ok(data) = fs::read(from.join("files").join(name)) {
+            set.push(member(ino, 0o100_644, name, &data));
+        }
+    }
+    // Some of each directory with a file system of its own to be.
+    for d in ["usr/share", "var/lib", "etc"] {
+        for i in 0..3 {
+            let _ = writeln!(list, "/{d}/more{i}");
+        }
+    }
+    b.put(1, "filelist.0", list);
+    b.put(1, "0.afio.gz", archive(&set));
+    b
+}
+
+/// A file as an argument.
+fn arg(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn a_layout_is_made_checked_and_accepted() {
+    let tmp = Tmp::new("layout");
+    let b = real_backup(tmp.join("m"), "deb");
+    let ran = b.mondo("layout", &[]);
+    assert_eq!(ran.exit, 4, "{}{}", ran.out, ran.err);
+    assert!(
+        ran.out.starts_with("Backup of deb12: Debian GNU/Linux 12"),
+        "{}",
+        ran.out
+    );
+    assert!(ran.out.contains("\n? ext_features: "), "{}", ran.out);
+    assert!(
+        ran.out
+            .ends_with("\nNothing was written: that needs --output FILE.\n")
+    );
+
+    let file = tmp.join("deb.json");
+    let ran = b.mondo("layout", &["--output", arg(&file)]);
+    assert_eq!(ran.exit, 4);
+    assert!(
+        ran.out
+            .contains(&format!("\nWritten to {}.  1 point is open.", arg(&file)))
+    );
+    assert!(ran.out.contains(" --map vda=TARGET\n"), "{}", ran.out);
+    let first = fs::read(&file).unwrap();
+    assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600);
+    // Nothing is replaced, and the same backup gives the same bytes.
+    let ran = b.mondo("layout", &["--json", "--output", arg(&file)]);
+    assert_eq!((ran.exit, ran.json().get_str("code")), (3, Some("output")));
+    let other = tmp.join("other.json");
+    let ran = b.mondo("layout", &["--json", "--output", arg(&other)]);
+    let doc = ran.json();
+    assert_eq!(fs::read(&other).unwrap(), first);
+    assert_eq!(doc.get_str("format"), Some("bko-mondo-layout"));
+    assert_eq!(doc.get_str("action"), Some("make"));
+    assert_eq!(doc.get_str("file"), Some(arg(&other)));
+    assert_eq!(doc.get_bool("written"), Some(true));
+    assert_eq!(doc.get_bool("accepted"), Some(false));
+    assert_eq!(doc.u64_at(&["media", "count"]), Some(1));
+    let sha = run(Command::new("sha256sum").arg(&other), b"");
+    let sha = String::from_utf8(sha).unwrap();
+    assert_eq!(doc.get_str("file_sha256"), sha.split(' ').next());
+
+    // Looked at: the same token, no edits, not accepted.
+    let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+    let seen = ran.json();
+    assert_eq!((ran.exit, seen.arr_at(&["edits"]).len()), (4, 0));
+    assert_eq!(seen.get_str("token"), doc.get_str("token"));
+    assert_eq!(seen.get_str("file_sha256"), doc.get_str("file_sha256"));
+    let token = seen.get_str("token").unwrap().to_string();
+
+    // Accepted by its token, and only by that.
+    let ran = b.mondo("layout", &["--accept", arg(&file)]);
+    assert_eq!((ran.exit, ran.out.as_str()), (2, ""), "no terminal here");
+    let wrong = "0".repeat(64);
+    let ran = b.mondo(
+        "layout",
+        &["--json", "--accept", arg(&file), "--hash", &wrong],
+    );
+    assert_eq!((ran.exit, ran.json().get_str("code")), (3, Some("hash")));
+    assert_eq!(fs::read(&file).unwrap(), first);
+    let accept = ["--json", "--accept", arg(&file), "--hash", &token];
+    let ran = b.mondo_env("layout", &accept, &[("BKO_HOLT_NO_COMMIT", "1")]);
+    assert_eq!((ran.exit, ran.json().get_bool("written")), (0, Some(false)));
+    assert_eq!(fs::read(&file).unwrap(), first);
+    let ran = b.mondo("layout", &accept);
+    let doc = ran.json();
+    assert_eq!((ran.exit, doc.get_bool("written")), (0, Some(true)));
+    assert_eq!(doc.get_bool("accepted"), Some(true));
+    let ran = b.mondo("layout", &["--check", arg(&file)]);
+    assert_eq!(ran.exit, 0, "{}", ran.out);
+    assert!(
+        ran.out.ends_with("\nIt is accepted as it is.\n"),
+        "{}",
+        ran.out
+    );
+    // Once more: there is nothing to do.
+    let ran = b.mondo("layout", &accept);
+    assert_eq!((ran.exit, ran.json().get_bool("written")), (0, Some(false)));
+
+    // An edit undoes it.
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("\"deb12\"", "\"deb13\"")).unwrap();
+    let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+    let doc = ran.json();
+    assert_eq!((ran.exit, doc.get_bool("accepted")), (4, Some(false)));
+    let edit = &doc.arr_at(&["edits"])[0];
+    assert_eq!(edit.get_str("path"), Some("/host/hostname"));
+    assert_eq!(edit.get_str("file"), Some("deb13"));
+    let ran = b.mondo("layout", &accept);
+    assert_eq!((ran.exit, ran.json().get_str("code")), (3, Some("hash")));
+}
+
+#[test]
+fn a_layout_that_cannot_be_written_or_read_says_why() {
+    let tmp = Tmp::new("layout-odd");
+    let b = real_backup(tmp.join("m"), "deb");
+    let code = |args: &[&str]| {
+        let ran = b.mondo("layout", &[&["--json"], args].concat());
+        (
+            ran.exit,
+            ran.json().get_str("code").unwrap_or("").to_string(),
+        )
+    };
+    let file = tmp.join("a.json");
+    let link = tmp.join("link");
+    symlink(&file, &link).unwrap();
+    let want = |exit, c: &str| (exit, c.to_string());
+    assert_eq!(code(&["--output", arg(&link)]), want(3, "output"));
+    assert_eq!(code(&["--output", "/nonexistent/a"]), want(3, "output"));
+    assert_eq!(code(&["--check", arg(&file)]), want(3, "not_a_layout"));
+    let none = [("BKO_HOLT_NO_COMMIT", "1")];
+    let ran = b.mondo_env("layout", &["--output", arg(&file)], &none);
+    assert_eq!((ran.exit, file.exists()), (4, false));
+    assert!(
+        ran.out
+            .ends_with("\nBKO_HOLT_NO_COMMIT is set: nothing was written.\n")
+    );
+    assert_eq!(b.mondo("layout", &["--output", arg(&file)]).exit, 4);
+    assert_eq!(code(&["--check", arg(&link)]), want(3, "output"));
+    let hash = "0".repeat(64);
+    assert_eq!(
+        code(&["--accept", arg(&link), "--hash", &hash]),
+        want(3, "output")
+    );
+    for bad in ["", "{", "{}", "\u{ff}"] {
+        fs::write(tmp.join("bad"), bad).unwrap();
+        assert_eq!(
+            code(&["--check", arg(&tmp.join("bad"))]),
+            want(3, "not_a_layout")
+        );
+    }
+
+    // Answers that can't be: of the wrong form, and of the wrong kind.
+    assert_eq!(code(&["--set", "vda.table=x"]), want(2, "usage"));
+    assert_eq!(code(&["--set", "vda.table=gpt"]), want(2, "usage"));
+    // Faults, each on a line of its own and in the document.
+    let text = fs::read_to_string(&file).unwrap();
+    let broken = text.replace("\"start_lba\": 2048", "\"start_lba\": 63");
+    assert_ne!(broken, text);
+    let broken = broken.replace(
+        "\"format\": \"bko-holt\"",
+        "\"format\": \"bko-holt\", \"x\": 1",
+    );
+    fs::write(&file, broken.replacen("\"vda1\"", "\"vda9\"", 1)).unwrap();
+    let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+    let doc = ran.json();
+    assert_eq!((ran.exit, doc.get_str("code")), (3, Some("layout_bad")));
+    let faults = doc.arr_at(&["faults"]);
+    assert!(!faults.is_empty() && doc.get("needs").unwrap().is_null());
+    assert!(
+        ran.err.contains(faults[0].get_str("path").unwrap()),
+        "{}",
+        ran.err
+    );
+
+    // Another backup's.
+    let other = real_backup(tmp.join("n"), "ubuefi");
+    fs::write(&file, text).unwrap();
+    let ran = other.mondo("layout", &["--json", "--check", arg(&file)]);
+    assert_eq!(ran.json().get_str("code"), Some("layout_other_backup"));
+}
+
+#[test]
+fn what_only_the_user_knows_is_asked_for_in_the_document() {
+    let tmp = Tmp::new("layout-needs");
+    let b = real_backup(tmp.join("m"), "deb");
+    let list = b.dir(1).join("archives/filelist.0");
+    let text = fs::read_to_string(&list).unwrap();
+    let kept = text
+        .lines()
+        .filter(|l| !l.contains("mkinitramfs") && !l.contains("initramfs-tools"));
+    fs::write(&list, kept.collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    let ran = b.mondo("layout", &["--json"]);
+    let doc = ran.json();
+    assert_eq!((ran.exit, doc.get_str("code")), (3, Some("needs_answer")));
+    let need = &doc.arr_at(&["needs"])[0];
+    assert_eq!(need.get_str("name"), Some("boot.generator"));
+    assert!(ran.err.contains("--set boot.generator="), "{}", ran.err);
+    let ran = b.mondo("layout", &["--set", "boot.generator=initramfs-tools"]);
+    assert_eq!(ran.exit, 4, "{}", ran.err);
+    assert!(
+        ran.out
+            .contains("\nGiven by you:\n  boot.generator=initramfs-tools\n")
+    );
+}
+
+#[test]
+fn a_layout_that_finds_no_room_leaves_nothing() {
+    let Some(tmp) = as_root("a_layout_that_finds_no_room_leaves_nothing") else {
+        return;
+    };
+    let b = real_backup(tmp.join("m"), "deb");
+    let t = tmp.join("t");
+    mount(&t, "size=1m,mode=755");
+    let file = t.join("deb.json");
+    let fill = || assert!(fs::write(t.join("full"), vec![1; 1 << 21]).is_err());
+    fill();
+    let ran = b.mondo("layout", &["--json", "--output", arg(&file)]);
+    assert_eq!((ran.exit, ran.json().get_str("code")), (1, Some("output")));
+    assert_eq!(fs::read_dir(&t).unwrap().count(), 1);
+    // An accepted one that finds none stays as it was.
+    fs::remove_file(t.join("full")).unwrap();
+    assert_eq!(b.mondo("layout", &["--output", arg(&file)]).exit, 4);
+    let before = fs::read(&file).unwrap();
+    let token = b.mondo("layout", &["--json", "--check", arg(&file)]).json();
+    let token = token.get_str("token").unwrap().to_string();
+    fill();
+    let ran = b.mondo("layout", &["--accept", arg(&file), "--hash", &token]);
+    assert_eq!((ran.exit, fs::read(&file).unwrap() == before), (1, true));
+    assert_eq!(fs::read_dir(&t).unwrap().count(), 2);
+}
+
+/// Every golden layout comes out of the command as it is, and is taken back.
+#[test]
+fn each_real_backup_goes_through_all_three_forms() {
+    let tmp = Tmp::new("layout-all");
+    for (name, codes) in [
+        ("deb", &["ext_features"][..]),
+        ("ubuefi", &["ext_features", "efi_entry"]),
+        // `real_backup` has no attributes, and SELinux is on.
+        ("rlvm", &["xfs_features", "no_labels"]),
+    ] {
+        let b = real_backup(tmp.join(&format!("m-{name}")), name);
+        let file = tmp.join(&format!("{name}.json"));
+        let ran = b.mondo("layout", &["--json", "--output", arg(&file)]);
+        let doc = ran.json();
+        assert_eq!((ran.exit, &ran.err[..]), (4, ""), "{name}");
+        let layout = doc.get("layout").unwrap();
+        let open = layout.arr_at(&["mondo", "open"]);
+        let open: Vec<_> = open.iter().filter_map(|o| o.get_str("code")).collect();
+        assert_eq!(open, codes, "{name}");
+        let written = json::parse(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written.compact(), layout.compact(), "{name}");
+        // The golden one, but for the loaders on the ESP: their bytes are too
+        // many to keep, so nothing is known of them here.
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/layout");
+        let golden = fs::read_to_string(format!("{fixtures}/{name}.json")).unwrap();
+        let golden = json::parse(&golden).unwrap();
+        for part in ["host", "os", "firmware", "storage", "boot"] {
+            let of = |v: &Value| -> Vec<(String, String)> {
+                let all = v.get(part).unwrap().as_object().unwrap().iter();
+                all.filter(|(k, _)| k != "esps")
+                    .map(|(k, v)| (k.clone(), v.compact()))
+                    .collect()
+            };
+            assert_eq!(of(&written), of(&golden), "{name}: {part}");
+        }
+
+        let token = doc.get_str("token").unwrap();
+        let ran = b.mondo("layout", &["--accept", arg(&file), "--hash", token]);
+        assert_eq!(ran.exit, 0, "{name}: {}", ran.err);
+        let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+        let doc = ran.json();
+        assert_eq!((ran.exit, doc.get_bool("accepted")), (0, Some(true)));
+        assert_eq!(doc.get_str("token"), Some(token), "{name}");
+    }
+}
+
+/// A refusal has its code in the document and its text on stderr, exits 3,
+/// and leaves no file.
+#[test]
+fn what_cannot_be_made_again_is_refused_by_its_code() {
+    let tmp = Tmp::new("layout-refused");
+    let file = tmp.join("out.json");
+    let check = |b: &Backup, code: &str, words: &str| {
+        let ran = b.mondo("layout", &["--json", "--output", arg(&file)]);
+        let doc = ran.json();
+        assert_eq!((ran.exit, doc.get_str("code")), (3, Some(code)));
+        assert_eq!(doc.get_str("format"), Some("bko-mondo-error"));
+        assert!(doc.get("needs").unwrap().is_null(), "{code}");
+        assert!(doc.get_str("text").unwrap().contains(words), "{}", ran.out);
+        let ran = b.mondo("layout", &["--output", arg(&file)]);
+        assert_eq!((ran.exit, &ran.out[..]), (3, ""), "{code}");
+        assert!(ran.err.starts_with("bko-mondo: "), "{}", ran.err);
+        assert!(ran.err.contains(words), "{}", ran.err);
+        assert!(!file.exists(), "{code}");
+    };
+    // NAME with its file list, and FILE in its only set, changed.
+    let list = |name: &str, keep: &dyn Fn(&str) -> bool| {
+        let b = real_backup(tmp.join(&format!("{name}-{}", fresh())), name);
+        let path = b.dir(1).join("archives/filelist.0");
+        let text = fs::read_to_string(&path).unwrap();
+        let kept: String = text.split_inclusive('\n').filter(|l| keep(l)).collect();
+        assert_ne!(kept, text);
+        fs::write(&path, kept).unwrap();
+        b
+    };
+    let etc = list("deb", &|l| l.starts_with("/etc/"));
+    check(&etc, "partial_backup", "a kernel in /boot");
+    // As `trial-formats/lzo`: not even os-release.
+    let link = list("rlvm", &|l| {
+        l.starts_with("/etc/") || l.starts_with("/usr/share")
+    });
+    check(&link, "partial_backup", "GRUB's directory in /boot");
+    let no_id = list("deb", &|l| !l.contains("os-release"));
+    check(&no_id, "os_unknown", "no os-release");
+    let no_x86 = list("deb", &|l| !l.contains("ld-linux"));
+    check(&no_x86, "arch", "x86-64");
+
+    // Records: a file system that can't be made yet, and one no line of the
+    // system's own files agrees with.
+    let records = |name: &str, from: &str, to: &str| {
+        let b = real_backup(tmp.join(&format!("{name}-{}", fresh())), name);
+        let rec = b.top.join("records");
+        let path = rec.join("tmp/mountlist.txt");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{text}");
+        fs::write(&path, text.replacen(from, to, 1)).unwrap();
+        let mut tar = Command::new("tar");
+        tar.arg("-C").arg(&rec).args(["-czf", "-", "."]);
+        fs::write(b.dir(1).join("images/all.tar.gz"), run(&mut tar, b"")).unwrap();
+        b
+    };
+    let b = records("deb", "/dev/vda3 / ext4", "/dev/vda3 / btrfs");
+    check(&b, "btrfs", "btrfs");
+    let b = records("deb", "/dev/vda1 /boot ext4", "/dev/vda1 image ntfs");
+    check(&b, "partition_image", "/dev/vda1");
+    let b = records("deb", "/dev/vda3 / ext4", "/dev/vda3 / ext4 much");
+    check(&b, "not_understood", "mountlist.txt, line ");
+}
+
+/// Another directory each time.
+fn fresh() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// An answer that overrules the backup waits for a yes, is kept in the file,
+/// and is judged with it.
+#[test]
+fn an_answer_is_kept_and_an_edit_needs_a_new_yes() {
+    let tmp = Tmp::new("layout-set");
+    let b = real_backup(tmp.join("m"), "ubuefi");
+    let file = tmp.join("a.json");
+    let id = "11111111-2222-4333-8444-555555555555";
+    let set = format!("vda.id={id}");
+    let ran = b.mondo("layout", &["--json", "--set", &set, "--output", arg(&file)]);
+    let doc = ran.json();
+    assert_eq!(ran.exit, 4, "{}", ran.err);
+    let layout = doc.get("layout").unwrap();
+    let table = layout.arr_at(&["storage", "disks"])[0].get("partition_table");
+    assert_eq!(table.unwrap().get_str("disk_guid"), Some(id));
+    let answers = layout.arr_at(&["mondo", "answers"]);
+    assert_eq!(answers[0].as_str(), Some(&set[..]));
+    let open = layout.arr_at(&["mondo", "open"]);
+    let codes: Vec<_> = open.iter().filter_map(|o| o.get_str("code")).collect();
+    assert_eq!(codes, ["overruled", "ext_features", "efi_entry"]);
+    let ran = b.mondo("layout", &["--check", arg(&file)]);
+    assert_eq!(ran.exit, 4);
+    assert!(ran.out.contains(&format!("\nGiven by you:\n  {set}\n")));
+
+    let seen = |b: &Backup| {
+        let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+        let doc = ran.json();
+        (
+            ran.exit,
+            doc.arr_at(&["edits"]).len(),
+            doc.get_str("token").unwrap().to_string(),
+        )
+    };
+    let (exit, edits, first) = seen(&b);
+    assert_eq!((exit, edits), (4, 0));
+    let yes = |t: &str| b.mondo("layout", &["--accept", arg(&file), "--hash", t]);
+    assert_eq!(yes(&first).exit, 0);
+    assert_eq!(seen(&b), (0, 0, first.clone()));
+
+    // An edit that is sound: accepted by its own token, and by no older one.
+    let text = fs::read_to_string(&file).unwrap();
+    let edited = text.replace("\"reserved_blocks\": 199923", "\"reserved_blocks\": 100000");
+    assert_ne!(edited, text);
+    fs::write(&file, edited).unwrap();
+    let (exit, edits, second) = seen(&b);
+    assert_eq!((exit, edits), (4, 1));
+    assert_ne!(second, first);
+    assert_eq!(yes(&first).exit, 3);
+    assert_eq!(yes(&second).exit, 0);
+    assert_eq!(seen(&b), (0, 1, second));
+
+    // Another answer in the file is another layout.
+    let text = fs::read_to_string(&file).unwrap();
+    let other = text.replace(&set, "vda.id=99999999-2222-4333-8444-555555555555");
+    fs::write(&file, other).unwrap();
+    let (exit, edits, _) = seen(&b);
+    assert_eq!((exit, edits), (4, 2));
+    // And one that can't be is none.
+    fs::write(&file, text.replace(&set, "vda.id=none")).unwrap();
+    let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+    assert_eq!(
+        (ran.exit, ran.json().get_str("code")),
+        (3, Some("layout_bad"))
+    );
+}
+
+/// `bko-mondo ARGS` on a terminal of its own (`script`), with ANSWER typed
+/// after a question, and an `accept` before it.
+fn on_a_terminal(args: &[&str], answer: &str) -> Option<(i32, String)> {
+    let mut line = env!("CARGO_BIN_EXE_bko-mondo").to_string();
+    for a in args {
+        let _ = write!(line, " '{a}'");
+    }
+    let mut child = Command::new("script")
+        .args(["-qec", &line, "/dev/null"])
+        .env_remove("BKO_HOLT_NO_COMMIT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take().unwrap();
+    // Too early to be an answer.
+    stdin.write_all(b"accept\n").unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (mut text, mut part, mut asked) = (Vec::new(), [0; 4096], false);
+    loop {
+        let n = stdout.read(&mut part).unwrap();
+        text.extend(&part[..n]);
+        if n == 0 {
+            break;
+        }
+        let question = b"\nType accept to take ";
+        let there = text.windows(question.len()).any(|w| w == question);
+        if there && text.ends_with(b": ") && !asked {
+            stdin.write_all(answer.as_bytes()).unwrap();
+            asked = true;
+        }
+    }
+    let status = child.wait().unwrap();
+    drop(stdin);
+    let text = String::from_utf8(text).unwrap().replace('\r', "");
+    // The terminal shows what is typed too early at once.
+    let text = text.strip_prefix("accept\n").unwrap_or(&text).into();
+    Some((status.code().unwrap(), text))
+}
+
+#[test]
+fn only_the_word_accept_is_a_yes() {
+    let tmp = Tmp::new("layout-ask");
+    let b = real_backup(tmp.join("m"), "deb");
+    let file = tmp.join("deb.json");
+    assert_eq!(b.mondo("layout", &["--output", arg(&file)]).exit, 4);
+    let before = fs::read(&file).unwrap();
+    let disc = b.dir(1);
+    let args = ["layout", "--accept", arg(&file), "--media", arg(&disc)];
+    for no in ["\n", "yes\n", "y\n", "accept it\n", "ACCEPT\n"] {
+        let Some((exit, text)) = on_a_terminal(&args, no) else {
+            eprintln!("skipped: no `script` here");
+            return;
+        };
+        assert_eq!(exit, 4, "{no:?}: {text}");
+        assert!(text.contains("\n? ext_features: "), "{text}");
+        assert!(
+            text.contains("\nType accept to take this point as it is: "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Not accepted.  Nothing was written.\n"),
+            "{text}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    let (exit, text) = on_a_terminal(&args, "accept\n").unwrap();
+    assert_eq!(exit, 0, "{text}");
+    assert!(text.contains("\nAccepted, and written to "), "{text}");
+    assert_eq!(b.mondo("layout", &["--check", arg(&file)]).exit, 0);
+    let (exit, text) = on_a_terminal(&args, "").unwrap();
+    assert!(
+        exit == 0 && text.ends_with("It is accepted as it is.\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn unpack_wants_an_accepted_layout_and_its_file_systems() {
+    let Some(tmp) = as_root("unpack_wants_an_accepted_layout_and_its_file_systems") else {
+        return;
+    };
+    let b = real_backup(tmp.join("m"), "deb");
+    let t = tmp.join("t");
+    mount(&t, "size=16m,mode=755");
+    let file = tmp.join("deb.json");
+    assert_eq!(b.mondo("layout", &["--output", arg(&file)]).exit, 4);
+    let code = |b: &Backup| {
+        let args = ["--json", "--target", arg(&t), "--layout", arg(&file)];
+        let ran = b.mondo("unpack", &args);
+        let doc = ran.json();
+        assert_eq!(ran.exit, 3, "{}", ran.err);
+        assert_eq!(fs::read_dir(&t).unwrap().count(), 0, "nothing was written");
+        let get = |k| doc.get_str(k).unwrap().to_string();
+        (get("code"), get("text"))
+    };
+    let (c, text) = code(&b);
+    assert_eq!(c, "layout_not_accepted");
+    assert!(text.contains("bko-mondo layout --accept "), "{text}");
+    let doc = b.mondo("layout", &["--json", "--check", arg(&file)]).json();
+    let token = doc.get_str("token").unwrap();
+    let ran = b.mondo("layout", &["--accept", arg(&file), "--hash", token]);
+    assert_eq!(ran.exit, 0, "{}", ran.err);
+    // The tests' file system isn't the layout's.
+    let (c, text) = code(&b);
+    assert_eq!(c, "target");
+    assert!(
+        text.contains("type ext4 at /, and in the target that is of the type tmpfs"),
+        "{text}"
+    );
+    let other = real_backup(tmp.join("n"), "ubuefi");
+    assert_eq!(code(&other).0, "layout_other_backup");
+
+    // Nobody but root of the machine can mount ext4, so the mount table that
+    // the command sees is changed: these two are of that type.
+    mount(&t.join("boot"), "size=16m,mode=755");
+    let script = "sed 's/ - tmpfs / - ext4 /' /proc/self/mountinfo > \"$1\" && \
+                  mount --bind \"$1\" /proc/$$/mountinfo && shift && exec \"$@\"";
+    let mut unpack = Command::new("sh");
+    unpack.args(["-c", script, "-", arg(&tmp.join("mounts"))]);
+    unpack.arg(env!("CARGO_BIN_EXE_bko-mondo"));
+    unpack.args(["unpack", "--json", "--target", arg(&t)]);
+    unpack.args(["--layout", arg(&file), "--media", arg(&b.dir(1))]);
+    let out = unpack.env_remove("BKO_HOLT_NO_COMMIT").output().unwrap();
+    let doc = json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    // The set has only what `layout` reads.
+    assert_eq!(out.status.code(), Some(4), "{doc:?}");
+    assert_eq!(doc.get_str("format"), Some("bko-mondo-unpack"));
+    let fixture = "tests/fixtures/layout/deb/files/";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
+    for name in ["etc/fstab", "boot/grub/grub.cfg"] {
+        let same = fs::read(t.join(name)).unwrap() == fs::read(fixture.join(name)).unwrap();
+        assert!(same, "{name}");
+    }
 }

@@ -1,0 +1,196 @@
+//! `mountlist.txt`: device, mount point, format, size, id.
+
+use super::NotUnderstood;
+use super::tables::{ROWS_MAX, bad, lines, mount_point};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountRow {
+    pub device: String,
+    /// Unescaped; `lvm`, `raid`, `swap`, `image` and `none` as they are.
+    pub mount: String,
+    /// What the file has, where `fs::put_right` found that to be another
+    /// device's.
+    pub listed: Option<String>,
+    pub format: String,
+    pub size: RowSize,
+    /// A UUID, a PV's id or a label: which, only fstab says.
+    pub id: Option<String>,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSize {
+    Kib(u64),
+    Lvm,
+    Raid,
+}
+
+impl MountRow {
+    /// Whether Mindi took the size as that of a swap: one that isn't in use
+    /// gets a made-up one.
+    pub(super) fn swap_size(&self) -> bool {
+        self.listed.as_ref().unwrap_or(&self.mount) == "swap"
+    }
+}
+
+/// # Errors
+///
+/// A line that isn't a row.
+pub fn parse(text: &[u8]) -> Result<Vec<MountRow>, NotUnderstood> {
+    const WHAT: &str = "mountlist.txt";
+    let mut out = Vec::new();
+    for l in lines(WHAT, text) {
+        let (n, line) = l?;
+        // A RAID member's row ends in spaces, and so does one without an id.
+        let words: Vec<_> = line.split_ascii_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let row = row(&words, n).filter(|_| out.len() < ROWS_MAX);
+        out.push(row.ok_or_else(|| bad(WHAT, n, line))?);
+    }
+    Ok(out)
+}
+
+fn row(words: &[&str], line: u32) -> Option<MountRow> {
+    let (device, mount, format, size, id) = match *words {
+        [d, m, f, s] => (d, m, f, s, None),
+        [d, m, f, s, id] => (d, m, f, s, Some(id.into())),
+        _ => return None,
+    };
+    // `/dev/vda1`, `/dev/mapper/vg-root`: Mindi has followed every link.
+    let path = device.strip_prefix("/dev/")?;
+    if path.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return None;
+    }
+    let mount = match mount {
+        // `none` is from the line of a swap that isn't this device.
+        "lvm" | "raid" | "swap" | "image" | "none" => mount.into(),
+        _ => mount_point(mount)?,
+    };
+    let size = match size {
+        "lvm" => RowSize::Lvm,
+        "raid" => RowSize::Raid,
+        // `-1` too is no size: Mindi's own sign that it found none.
+        _ if size.bytes().all(|b| b.is_ascii_digit()) => RowSize::Kib(size.parse().ok()?),
+        _ => return None,
+    };
+    Some(MountRow {
+        device: device.into(),
+        mount,
+        listed: None,
+        format: format.into(),
+        size,
+        id,
+        line,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RLVM: &[u8] =
+        include_bytes!("../../tests/fixtures/layout/rlvm/records/tmp/mountlist.txt");
+
+    fn one(row: &str) -> MountRow {
+        let rows = parse(row.as_bytes());
+        rows.unwrap_or_else(|e| panic!("{row}: {e:?}")).remove(0)
+    }
+
+    #[test]
+    fn the_real_rows() {
+        let rows = parse(RLVM).unwrap();
+        let of = |r: &MountRow| {
+            let id = r.id.clone().unwrap();
+            (
+                r.device.clone(),
+                r.mount.clone(),
+                r.format.clone(),
+                r.size,
+                id,
+            )
+        };
+        let row = |d: &str, m: &str, f: &str, s, id: &str| {
+            (d.to_owned(), m.to_owned(), f.to_owned(), s, id.to_owned())
+        };
+        let (root, swap) = (
+            "ed2eba30-f65c-4d0c-a038-a32055e08142",
+            "b045d99f-7cde-44c8-a429-cfdb710efa38",
+        );
+        let (pv, boot) = (
+            "Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9",
+            "b9bbcd69-0048-4f7c-88f7-078ffceaf78e",
+        );
+        assert_eq!(
+            rows.iter().map(of).collect::<Vec<_>>(),
+            [
+                row("/dev/vda3", "lvm", "lvm", RowSize::Kib(15_725_568), pv),
+                row(
+                    "/dev/mapper/rl_rocky10--lvm-root",
+                    "/",
+                    "xfs",
+                    RowSize::Lvm,
+                    root
+                ),
+                row("/dev/vda2", "/boot", "xfs", RowSize::Kib(1_048_576), boot),
+                row(
+                    "/dev/mapper/rl_rocky10--lvm-swap",
+                    "swap",
+                    "swap",
+                    RowSize::Lvm,
+                    swap
+                ),
+            ]
+        );
+        assert_eq!(rows[3].line, 4);
+    }
+
+    #[test]
+    fn rows_mindi_can_write() {
+        // As its source prints them: `gaps.md` and `mondo.md` of the trial.
+        let r = one("/dev/sdz8 raid raid 1048576 12341234-aaaa-bbbb-cccc-1234567890ab \n");
+        assert_eq!((&r.mount[..], &r.format[..]), ("raid", "raid"));
+        assert_eq!(one("/dev/sdy8 raid raid 1048576  \n").id, None);
+        assert_eq!(one("/dev/md1 raid raid raid\n").size, RowSize::Raid);
+        assert_eq!(one("/dev/sdz5 /srv ext4 1048576 home").id.unwrap(), "home");
+        assert_eq!(one("/dev/sda7 image 13.1G 8 x").mount, "image");
+        assert_eq!(one("/dev/mapper/vg-data none ext4 lvm x").mount, "none");
+        assert_eq!(
+            one("/dev/vda4 /mnt/my\\040disk/ xfs 8").mount,
+            "/mnt/my disk"
+        );
+        assert_eq!(parse(b"").unwrap(), []);
+        assert_eq!(parse(b"\r\n\n").unwrap(), []);
+    }
+
+    #[test]
+    fn what_is_not_a_row_is_shown() {
+        for bad in [
+            "/dev/vda1",
+            "/dev/vda1 / ext4",
+            "vda1 / ext4 5 x",
+            "/dev/../etc/passwd / ext4 5 x",
+            "/dev/ / ext4 5 x",
+            "/dev/vda1 boot ext4 5 x",
+            "/dev/vda1 /a/../b ext4 5 x",
+            "/dev/vda1 /a\\012b ext4 5 x",
+            "/dev/vda1 / ext4 -1 x",
+            "/dev/vda1 / ext4 +5 x",
+            "/dev/vda1 / ext4 5K x",
+            "/dev/vda1 / ext4 99999999999999999999 x",
+            // blkid's whole line, where a file system has no UUID.
+            "/dev/sdz7 /opt xfs 1048576 /dev/sdz7: PARTUUID=\"cccccccc-07\"",
+            "/dev/vda1 / ext4 5 \u{1b}[2J",
+            "/dev/vda1 / ext4 5 x\0",
+        ] {
+            let text = format!("/dev/vda9 /ok xfs 1\n{bad}\n");
+            let e = parse(text.as_bytes()).unwrap_err();
+            assert_eq!((&e.what[..], e.line), ("mountlist.txt", 2), "{bad:?}");
+            assert_eq!(e.text, bad);
+        }
+        assert_eq!(parse(b"/dev/vda1 / ext4 5 \xff").unwrap_err().line, 1);
+        let many = "/dev/vda1 / ext4 5\n".repeat(ROWS_MAX + 1);
+        assert_eq!(parse(many.as_bytes()).unwrap_err().line, 4097);
+    }
+}

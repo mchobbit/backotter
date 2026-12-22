@@ -1,0 +1,309 @@
+//! The sections of Mondo's log, `archives/0.mondoarchive.log`.
+
+use super::{Bad, Found};
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, Read};
+
+/// A longer line is cut, and can't be used.
+const LINE_MAX: usize = 64 << 10;
+/// What is kept of one section.
+const SECTION_MAX: usize = 4 << 20;
+/// `Excluding ...` lines: one for each line of an fstab, at most.
+const EXCLUDED_MAX: usize = 4096;
+/// And how long one can be.
+const EXCLUDED_LINE_MAX: usize = 4096;
+
+/// The sections, unparsed.  `Bad`: cut off, or there twice and different.
+#[derive(Debug, Clone, Default)]
+pub struct Log {
+    pub mounts: Found<Vec<u8>>,
+    pub cmdline: Found<Vec<u8>>,
+    pub swaps: Found<Vec<u8>>,
+    pub mdstat: Found<Vec<u8>>,
+    pub partitions: Found<Vec<u8>>,
+    pub df: Found<Vec<u8>>,
+    pub df_inodes: Found<Vec<u8>>,
+    pub fdisk: Found<Vec<u8>>,
+    /// The last `include_paths is now '...'`.
+    pub include: Option<String>,
+    pub exclude: Option<String>,
+    /// `Excluding DEV from mountlist (due to ...)`: device and reason.
+    pub excluded: BTreeSet<(String, String)>,
+}
+
+impl Log {
+    /// Where the section goes that LINE is the title of, and its name for
+    /// people.
+    fn section(&mut self, line: &[u8]) -> Option<(&mut Found<Vec<u8>>, &'static str)> {
+        let title = line.strip_prefix(b"INFO: ").unwrap_or(line);
+        Some(match title {
+            b"mount result:" => (&mut self.mounts, "the log's mount section"),
+            b"cat /proc/cmdline" => (&mut self.cmdline, "the log's cmdline section"),
+            b"cat /proc/swaps:" => (&mut self.swaps, "the log's swaps section"),
+            b"cat /proc/mdstat:" => (&mut self.mdstat, "the log's mdstat section"),
+            b"cat /proc/partitions:" => (&mut self.partitions, "the log's partitions section"),
+            b"df result:" => (&mut self.df, "the log's df section"),
+            b"df -i result:" => (&mut self.df_inodes, "the log's df -i section"),
+            b"Full fdisk info" => (&mut self.fdisk, "the log's fdisk section"),
+            _ => return None,
+        })
+    }
+
+    /// What isn't in a section: only to explain why something is missing.
+    fn remark(&mut self, line: &[u8]) {
+        let Ok(line) = std::str::from_utf8(line) else {
+            return;
+        };
+        for (name, slot) in [
+            ("include_paths", &mut self.include),
+            ("exclude_paths", &mut self.exclude),
+        ] {
+            let value = line.split_once(name).and_then(|(_, v)| {
+                let v = v
+                    .strip_prefix(" is now '")
+                    .or_else(|| v.strip_prefix(" = '"))?;
+                v.strip_suffix('\'')
+            });
+            if let Some(v) = value {
+                *slot = Some(v.into());
+            }
+        }
+        if self.excluded.len() >= EXCLUDED_MAX || line.len() > EXCLUDED_LINE_MAX {
+            return;
+        }
+        let excluded = line.split_once("Excluding ").and_then(|(_, rest)| {
+            let (device, why) = rest.split_once(" from mountlist (due to ")?;
+            Some((device.to_owned(), why.strip_suffix(')')?.to_owned()))
+        });
+        self.excluded.extend(excluded);
+    }
+}
+
+/// R is the log, unpacked.
+///
+/// # Errors
+///
+/// It can't be read to its end.
+pub fn read(r: &mut dyn BufRead) -> io::Result<Log> {
+    let mut log = Log::default();
+    // The line before, for a title is one by the dashes below it.
+    let mut before = Vec::new();
+    let mut open: Option<Open> = None;
+    let mut line = Vec::new();
+    while let Some(whole) = next_line(r, &mut line)? {
+        if let Some(o) = &mut open {
+            if ends(&line) {
+                o.close(&mut log, None);
+                open = None;
+            } else {
+                o.add(&line, whole);
+            }
+        } else if dashes(&line) && log.section(&before).is_some() {
+            open = Some(Open {
+                title: std::mem::take(&mut before),
+                text: Vec::new(),
+                bad: None,
+            });
+        } else {
+            log.remark(&line);
+        }
+        std::mem::swap(&mut before, &mut line);
+    }
+    if let Some(mut o) = open {
+        o.close(&mut log, Some("the log ends in it"));
+    }
+    Ok(log)
+}
+
+/// A section while it is read.
+struct Open {
+    title: Vec<u8>,
+    text: Vec<u8>,
+    bad: Option<&'static str>,
+}
+
+impl Open {
+    fn add(&mut self, line: &[u8], whole: bool) {
+        if !whole {
+            self.bad = Some("a line in it is too long");
+        } else if self.text.len() + line.len() >= SECTION_MAX {
+            self.bad = Some("it is too long");
+        } else {
+            self.text.extend_from_slice(line);
+            self.text.push(b'\n');
+        }
+    }
+
+    /// Mindi writes each section once.  Of two that differ nothing says
+    /// which is right.
+    fn close(&mut self, log: &mut Log, cut: Option<&str>) {
+        let Some((slot, what)) = log.section(&self.title) else {
+            return;
+        };
+        let text = std::mem::take(&mut self.text);
+        let why = match (cut.or(self.bad), slot.here()) {
+            (Some(why), _) => why,
+            (None, Some(old)) if *old != text => "it is there twice, and the two differ",
+            (None, _) if matches!(slot, Found::Bad(_)) => return,
+            (None, _) => {
+                *slot = Found::Here(text);
+                return;
+            }
+        };
+        *slot = Found::Bad(Bad::Unreadable {
+            what: what.into(),
+            why: why.into(),
+        });
+    }
+}
+
+/// The next line into LINE, without its end: `None` at the end of the log,
+/// else whether it is the whole line.
+fn next_line(r: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    line.clear();
+    let mut r = r;
+    let got = (&mut r).take(LINE_MAX as u64 + 2).read_until(b'\n', line)?;
+    if got == 0 {
+        return Ok(None);
+    }
+    let ended = line.ends_with(b"\n");
+    line.truncate(line.len() - usize::from(ended));
+    line.truncate(line.len() - usize::from(line.ends_with(b"\r")));
+    if ended || got < LINE_MAX + 2 {
+        return Ok(Some(true));
+    }
+    r.skip_until(b'\n')?;
+    Ok(Some(false))
+}
+
+fn dashes(line: &[u8]) -> bool {
+    line.len() >= 10 && line.iter().all(|&b| b == b'-')
+}
+
+/// Mindi writes the next section's title in place of its dashes where there
+/// is nothing to show: `No file /etc/raidtab`.
+fn ends(line: &[u8]) -> bool {
+    dashes(line) || line.starts_with(b"No file /") || line.starts_with(b"No pseudo file /")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::gather::fixture;
+
+    fn log(text: &str) -> Log {
+        read(&mut text.as_bytes()).unwrap()
+    }
+
+    fn why(f: &Found<Vec<u8>>) -> &str {
+        match f {
+            Found::Bad(Bad::Unreadable { why, .. }) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_real_logs_have_every_section() {
+        for name in fixture::ALL {
+            let l = fixture::load(name).log;
+            let all = [
+                &l.mounts,
+                &l.cmdline,
+                &l.swaps,
+                &l.mdstat,
+                &l.partitions,
+                &l.df,
+                &l.df_inodes,
+                &l.fdisk,
+            ];
+            for s in all {
+                let s = s.here().unwrap_or_else(|| panic!("{name}: {l:?}"));
+                assert!(s.ends_with(b"\n") && !s.starts_with(b"--"));
+            }
+            assert_eq!(l.include.as_deref(), Some("/"));
+            assert_eq!(l.exclude.as_deref(), Some("|/mnt/work"));
+            assert!(l.excluded.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_section_is_told_by_its_title_and_the_dashes() {
+        let l = log(
+            "df result:\nno dashes\ncat /proc/cmdline\n-------------\nro a\nb\n-------------\n\
+             INFO: df result:\n----------\nx\r\nNo file /etc/raidtab\n-------------\n\
+             mount result: x\n----------\ny\n----------\n\
+             mount result:\n---------\nz\n",
+        );
+        assert_eq!(l.cmdline, Found::Here(b"ro a\nb\n".to_vec()));
+        assert_eq!(l.df, Found::Here(b"x\n".to_vec()));
+        assert_eq!((l.mounts, l.fdisk), (Found::Absent, Found::Absent));
+        // One's end isn't the next one's beginning.
+        let l = log("df result:\n----------\ndf -i result:\n----------\nx\n----------\n");
+        assert_eq!(l.df, Found::Here(b"df -i result:\n".to_vec()));
+        assert_eq!(l.df_inodes, Found::Absent);
+        assert_eq!(
+            log("df result:\n----------\n----------\n").df,
+            Found::Here(vec![])
+        );
+    }
+
+    #[test]
+    fn twice_cut_off_or_too_long_is_bad_and_not_absent() {
+        let one = "df result:\n----------\na\n----------\n";
+        let two = "df result:\n----------\nb\n----------\n";
+        assert_eq!(log(&[one, one].concat()).df, Found::Here(b"a\n".to_vec()));
+        assert!(why(&log(&[one, two].concat()).df).contains("differ"));
+        // A third can't make it good again.
+        assert!(why(&log(&[one, two, one].concat()).df).contains("differ"));
+        assert!(why(&log("df result:\n----------\na\n").df).contains("ends in it"));
+        assert!(
+            why(&log(&[one, "df result:\n----------\na\n"].concat()).df).contains("ends in it")
+        );
+        let line = "x".repeat(LINE_MAX);
+        let long = |l: &str| log(&format!("df result:\n----------\n{l}\n----------\n{two}")).df;
+        assert!(why(&long(&line.repeat(3))).contains("line"));
+        assert!(why(&long(&format!("{line}\n").repeat(65))).contains("too long"));
+        let l = log(&format!("{}\n{one}", line.repeat(5)));
+        assert_eq!(l.df, Found::Here(b"a\n".to_vec()));
+    }
+
+    #[test]
+    fn what_was_left_out_and_why() {
+        let l = log(
+            "x: include_paths is now '/a|/b'\ninclude_paths = '/'\nexclude_paths is now '|/x'\n\
+             exclude_paths is now ''\nexclude_paths is now 'z\n\
+             INFO: Excluding /dev/sdb1 from mountlist (due to noauto)\n\
+             INFO: Excluding /dev/sdb1 from mountlist (due to noauto)\n\
+             INFO: Excluding a from b\n",
+        );
+        assert_eq!(
+            (l.include.as_deref(), l.exclude.as_deref()),
+            (Some("/"), Some(""))
+        );
+        assert_eq!(l.excluded, [("/dev/sdb1".into(), "noauto".into())].into());
+        let one = |n| format!("Excluding {n} from mountlist (due to x)\n");
+        let many = (0..5000).map(one).collect::<Vec<_>>().concat();
+        assert_eq!(log(&many).excluded.len(), EXCLUDED_MAX);
+        // One that is too long is none.
+        let long = format!("Excluding {} from mountlist (due to x)\n", "a".repeat(5000));
+        assert!(log(&long).excluded.is_empty());
+        assert!(
+            read(&mut &b"\xff\xfe include_paths = '/'\n"[..])
+                .unwrap()
+                .include
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_on_is_an_error() {
+        struct Bad;
+        impl Read for Bad {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("damaged"))
+            }
+        }
+        let mut r = io::BufReader::new("df result:\n----------\na\n".as_bytes().chain(Bad));
+        assert!(read(&mut r).is_err());
+    }
+}

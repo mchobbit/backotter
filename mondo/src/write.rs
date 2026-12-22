@@ -114,6 +114,12 @@ struct Job<'a> {
     earlier: Earlier,
 }
 
+/// The root is a directory or nothing, in both commands.
+pub(crate) fn root_no_dir() -> Item {
+    let text = "the backup has something other than a directory as the root";
+    Item::about(Code::TypeConflict, b"", text)
+}
+
 /// Makes E below TARGET with its data (from FILL, for `Kind::File` only),
 /// owner, mode, star's xattrs and times, in that order.  What can't be set
 /// yet goes to LATER; what fails, to REPORT.  True if the object is there.
@@ -130,8 +136,7 @@ pub fn put(
     report: &mut Report,
 ) -> Result<bool, Stopped> {
     if e.path.is_root() && e.kind != Kind::Dir {
-        let text = "the backup has something other than a directory as the root";
-        report.incomplete(Item::about(Code::TypeConflict, b"", text));
+        report.incomplete(root_no_dir());
         return Ok(false);
     }
     let Some((dir, name)) = way_in(target, &e.path, later, report)? else {
@@ -846,7 +851,8 @@ impl Job<'_> {
         let mut count = 0;
         let mut acls = Vec::new();
         for (attr, value) in &e.xattrs {
-            if [acl::ACCESS, acl::DEFAULT].contains(&attr.as_slice()) {
+            let [file, dir] = acl::XFS;
+            if [acl::ACCESS, acl::DEFAULT, file, dir].contains(&attr.as_slice()) {
                 acls.push((attr.clone(), value.clone()));
                 continue;
             }
@@ -1521,6 +1527,35 @@ mod tests {
         assert!(w.put(&late));
         w.finish();
         assert_eq!(of(&w, 0), ["h", "i", "j"].map(unknown));
+    }
+
+    /// XFS takes a default ACL under this name as well, and hands it on to
+    /// whatever is made in the directory from then on.
+    #[test]
+    fn an_acl_in_xfss_own_form_waits_until_all_files_are_there() {
+        let name = "write::tests::an_acl_in_xfss_own_form_waits_until_all_files_are_there";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let mut w = World::new(&t);
+        let get = |w: &World, attr| sys::get_xattr(w.target.root(), b"d", attr).unwrap();
+        let mut d = entry("d", Kind::Dir);
+        d.xattrs = [acl::XFS[0], acl::XFS[1], b"user.a"]
+            .map(|a| (a.to_vec(), b"v".to_vec()))
+            .to_vec();
+        assert!(w.put(&d) && w.put(&entry("d/f", Kind::File)));
+        // A namespace's root is refused it, which would show here by now.
+        assert_eq!(w.codes(), []);
+        assert!(w.later.links().has_acls(&rel("d")));
+        assert_eq!(get(&w, b"user.a").unwrap(), b"v");
+        assert!(acl::XFS.iter().all(|a| get(&w, a).is_none()));
+        w.finish();
+        for (i, a) in acl::XFS.into_iter().enumerate() {
+            match get(&w, a) {
+                Some(v) => assert_eq!((v, w.codes()), (b"v".to_vec(), vec![])),
+                None => assert_eq!(w.codes().get(i), Some(&Code::Xattr)),
+            }
+        }
     }
 
     #[test]

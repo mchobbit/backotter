@@ -47,6 +47,13 @@ const AT_REMOVEDIR: c_int = 0x200;
 
 /// The same number on every machine, as each call since 5.1.
 const NR_OPENAT2: c_long = 437;
+/// Older than that rule.
+#[cfg(target_arch = "aarch64")]
+const NR_RENAMEAT2: c_long = 276;
+#[cfg(not(target_arch = "aarch64"))]
+const NR_RENAMEAT2: c_long = 316;
+const RENAME_NOREPLACE: c_long = 1;
+const TCIFLUSH: c_int = 0;
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 const RESOLVE_BENEATH: u64 = 0x08;
@@ -132,6 +139,7 @@ unsafe extern "C" {
     fn lremovexattr(path: *const c_char, attr: *const c_char) -> c_int;
     fn fstatfs(fd: c_int, out: *mut Statfs) -> c_int;
     safe fn syncfs(fd: c_int) -> c_int;
+    safe fn tcflush(fd: c_int, queue: c_int) -> c_int;
     safe fn geteuid() -> u32;
 }
 
@@ -387,6 +395,47 @@ pub fn rename(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
     let dir = dir.as_raw_fd();
     // SAFETY: both names end in a NUL and outlive the call.
     done(unsafe { renameat(dir, name.as_ptr(), dir, to.as_ptr()) })
+}
+
+/// Drops what was typed on standard input and not read yet.
+pub fn forget_input() {
+    // Not a terminal: then nothing was typed.
+    let _ = tcflush(0, TCIFLUSH);
+}
+
+/// As `rename`, and it is an error if something has the name TO.
+///
+/// # Errors
+///
+/// `AlreadyExists`, or what the file system gives.
+pub fn rename_new(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
+    match rename_noreplace(dir, name, to) {
+        // The kernel or the file system doesn't have it.
+        Err(e) if matches!(e.raw_os_error(), Some(ENOSYS | EPERM | EINVAL)) => {
+            make_link(dir, name, dir, to)?;
+            // Under its name it is there; the other one is only untidy.
+            let _ = remove(dir, name, false);
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+fn rename_noreplace(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
+    let (name, to) = (component(name)?, component(to)?);
+    let dir = c_long::from(dir.as_raw_fd());
+    // SAFETY: both names end in a NUL and outlive the call.
+    let r = unsafe {
+        syscall(
+            NR_RENAMEAT2,
+            dir,
+            name.as_ptr(),
+            dir,
+            to.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    done(c_int::try_from(r).map_err(|_| invalid())?)
 }
 
 /// The target of the symbolic link NAME in DIR.

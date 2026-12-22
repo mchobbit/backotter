@@ -1,0 +1,1852 @@
+//! What is on each device: types, UUIDs, features, sizes.
+//!
+//! It declares holt's feature lists, which both crates use.
+
+#[allow(unreachable_pub)]
+#[path = "../../../holt/src/fsprofiles.rs"]
+mod fsprofiles;
+
+use super::conf::Mke2fs;
+use super::facts::Facts;
+use super::make::{USAGE, Words, Work, fs_uuid, made_guid, made_hex};
+use super::mountlist::MountRow;
+use super::tables::{FstabLine, Mounted};
+use super::{Found, NotUnderstood, Whence, boot, refs, refuse, volumes};
+use crate::entry::show;
+use crate::report::Refusal;
+use fsprofiles::{EXT4_BASE, XFS_PROFILES, kernel_version};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MIB: u64 = 1 << 20;
+const MOUNTLIST: &str = "mountlist.txt";
+const DF: &str = "df in Mondo's log";
+const MKE2FS: &str = "/etc/mke2fs.conf";
+
+/// What `load` makes on a device.  What isn't known is `None`, and `load` or
+/// mkfs decides.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Content {
+    pub kind: String,
+    pub uuid: String,
+    pub label: Option<String>,
+    /// Where it was mounted; for swap `None`.
+    pub mount: Option<String>,
+    pub features: Vec<&'static str>,
+    pub block_size: Option<u64>,
+    pub inode_size: Option<u64>,
+    pub inodes: Option<u64>,
+    pub blocks: Option<u64>,
+    pub free_blocks: Option<u64>,
+    pub reserved_blocks: Option<u64>,
+    pub fat_bits: Option<u64>,
+    pub cluster: Option<u64>,
+}
+
+impl Content {
+    pub(super) fn ext(&self) -> bool {
+        self.kind.starts_with("ext")
+    }
+}
+
+/// The type of the file system of ROW: as `mount` had it where the mountlist
+/// only says that any will do.
+pub(super) fn format_of<'a>(facts: &'a Facts, row: &'a MountRow) -> &'a str {
+    if row.format != "auto" && !row.format.contains(',') {
+        return &row.format;
+    }
+    let mounts = || facts.mounts.here().into_iter().flatten();
+    let own = mounts().find(|m| volumes::same(&m.source, &row.device));
+    own.or_else(|| mounts().find(|m| m.target == row.mount))
+        .map_or(&row.format, |m| &m.fstype)
+}
+
+/// A row of the mountlist on a device of the layout.
+struct Placed<'a> {
+    row: &'a MountRow,
+    kind: &'a str,
+    /// Where the device was mounted.
+    on: Vec<&'a Mounted>,
+}
+
+impl Placed<'_> {
+    /// Of two rows for one device the higher one counts: the one `mount` has,
+    /// then the one of the system, then one with files in the backup.
+    fn rank(&self, facts: &Facts) -> (bool, bool, bool) {
+        let mount = &self.row.mount;
+        let there = self.on.iter().any(|m| m.target == *mount);
+        let files = refuse::files_at(facts, mount) > 0;
+        (there, refuse::system_dir(mount), files)
+    }
+}
+
+/// Whether L names the device of ROW by what the records have of it.
+fn names(l: &FstabLine, row: &MountRow) -> bool {
+    let tagged = |t: &str| {
+        let value = refs::tag(&l.spec, t);
+        value.is_some_and(|v| row.id.as_ref().is_some_and(|i| i.eq_ignore_ascii_case(&v)))
+    };
+    let tags = ["UUID", "LABEL", "PARTUUID", "PARTLABEL"];
+    volumes::same(&l.spec, &row.device) || tags.into_iter().any(tagged)
+}
+
+/// FACTS with each mount point in the mountlist its own device's.
+///
+/// Mindi looks for the device in fstab with `grep -w`, which finds `vg-var` in
+/// `vg-var-log` too, and takes the first line: the row can have the mount
+/// point of another.  Everything goes by these, which disks are needed too, so
+/// this comes before all else.
+pub(super) fn put_right(facts: &Facts) -> Cow<'_, Facts> {
+    let mut on: BTreeMap<_, Vec<&Mounted>> = BTreeMap::new();
+    for m in facts.mounts.here().into_iter().flatten() {
+        on.entry(volumes::one_name(&m.source)).or_default().push(m);
+    }
+    let mut right = Vec::new();
+    for (i, row) in facts.mountlist.here().into_iter().flatten().enumerate() {
+        if matches!(row.mount.as_str(), "lvm" | "raid" | "image") {
+            continue;
+        }
+        let on = on.get(&volumes::one_name(&row.device));
+        if let Some((at, kind)) = place(facts, row, on.map_or(&[], |o| o)) {
+            // With the line of a swap Mindi has taken its type too.
+            let kind = Some(kind).filter(|_| row.format == "swap");
+            right.push((i, at.to_string(), kind.map(ToString::to_string)));
+        }
+    }
+    if right.is_empty() {
+        return Cow::Borrowed(facts);
+    }
+    let mut facts = facts.clone();
+    if let Found::Here(rows) = &mut facts.mountlist {
+        for (i, at, kind) in right {
+            let row = &mut rows[i];
+            row.listed = Some(std::mem::replace(&mut row.mount, at));
+            if let Some(kind) = kind {
+                row.format = kind;
+            }
+        }
+    }
+    Cow::Owned(facts)
+}
+
+/// Where the file system of ROW was mounted, and its type there, if not where
+/// ROW says.  ON is where `mount` has the device.
+fn place<'a>(facts: &'a Facts, row: &MountRow, on: &[&'a Mounted]) -> Option<(&'a str, &'a str)> {
+    if on.iter().any(|m| m.target == row.mount) {
+        return None;
+    }
+    let lines = facts.fstab.here().into_iter().flatten();
+    let lines: Vec<&FstabLine> = lines.filter(|l| names(l, row)).collect();
+    if lines.iter().any(|l| l.file == row.mount) {
+        return None;
+    }
+    let best = on.iter().rev().max_by_key(|m| {
+        let files = refuse::files_at(facts, &m.target) > 0;
+        (refuse::system_dir(&m.target), files)
+    });
+    let line = lines.iter().find(|l| l.file.starts_with('/'));
+    match (best, line) {
+        (Some(m), _) => Some((&m.target, &m.fstype)),
+        (None, l) => l.map(|l| (l.file.as_str(), l.fstype.as_str())),
+    }
+}
+
+/// The rows to make file systems by, one for each device, in their order.
+fn rows<'a>(work: &Work<'a>) -> Result<Vec<(String, Placed<'a>)>, Refusal> {
+    let facts = work.facts;
+    let mut on: BTreeMap<String, Vec<&Mounted>> = BTreeMap::new();
+    for m in facts.mounts.here().into_iter().flatten() {
+        if let Some(name) = work.device(&m.source) {
+            on.entry(name).or_default().push(m);
+        }
+    }
+    let mut out: Vec<(String, Placed<'a>)> = Vec::new();
+    let mut at: BTreeMap<String, usize> = BTreeMap::new();
+    for row in refuse::mountlist(facts)? {
+        if row.mount == "lvm" {
+            continue;
+        }
+        let Some(name) = work.device(&row.device) else {
+            missing(work, row)?;
+            continue;
+        };
+        let member = work.contents.get(&name);
+        let extended = work
+            .part(&name)
+            .is_some_and(|(i, j)| !work.disks[i].gpt && work.disks[i].parts[j].extended());
+        let other = if extended {
+            Some(("an extended partition", "its type"))
+        } else if facts.fstab.here().is_some() && member.is_some() {
+            Some(("LVM2_member", "the volume group"))
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            let what = format!("what is on {name}");
+            return Err(disagree(&what, (&row.format, MOUNTLIST), other, None));
+        }
+        let on = on.get(&name).cloned().unwrap_or_default();
+        let kind = format_of(facts, row);
+        let new = Placed { row, kind, on };
+        match at.get(&name) {
+            None => {
+                at.insert(name.clone(), out.len());
+                out.push((name, new));
+            }
+            Some(&i) if new.rank(facts) > out[i].1.rank(facts) => out[i].1 = new,
+            Some(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The contents of all devices, and what stays empty.
+///
+/// # Errors
+///
+/// Records that disagree, a file system that can't be made, or a UUID that
+/// is missing where something names it.
+pub(super) fn plan(work: &mut Work<'_>) -> Result<(), Refusal> {
+    members(work);
+    for (name, row) in rows(work)? {
+        one(work, name, &row)?;
+    }
+    uuids(work)?;
+    shrunk(work)?;
+    let names: Vec<String> = work.contents.keys().cloned().collect();
+    ext(work, &names)?;
+    xfs(work, &names)?;
+    fat(work, &names);
+    empty(work);
+    Ok(())
+}
+
+/// The partitions that are PVs of a group in the layout.
+fn members(work: &mut Work<'_>) {
+    let mut all = Vec::new();
+    for g in &work.volumes.groups {
+        for p in g.arr_at(&["physical_volumes"]) {
+            if let (Some(d), Some(id)) = (p.get_str("device"), p.get_str("id")) {
+                all.push((d.to_string(), id.to_string()));
+            }
+        }
+    }
+    for (device, uuid) in all {
+        let path = format!("{}/content/uuid", work.path(&device));
+        let content = Content {
+            kind: "LVM2_member".into(),
+            uuid,
+            ..Content::default()
+        };
+        work.marks.value(path, Whence::Derived, "the volume group");
+        work.contents.insert(device, content);
+    }
+}
+
+pub(super) fn disagree(what: &str, a: (&str, &str), b: (&str, &str), set: Option<&str>) -> Refusal {
+    let set = set.map_or_else(String::new, |s| {
+        format!(".  If one is right, give `--set {s}=...`")
+    });
+    Refusal::new(
+        "records_disagree",
+        format!(
+            "{what} is {} by {}, but {} by {}{set}",
+            show(a.0.as_bytes()),
+            a.1,
+            show(b.0.as_bytes()),
+            b.1
+        ),
+    )
+}
+
+/// The content of the device NAME, by its row in the mountlist.
+fn one(work: &mut Work<'_>, name: String, of: &Placed<'_>) -> Result<(), Refusal> {
+    let facts = work.facts;
+    let (row, mount, kind) = (of.row, of.row.mount.as_str(), of.kind);
+    let path = mount.starts_with('/');
+    if let Some(listed) = &row.listed {
+        work.marks.note(
+            "mount_point",
+            format!(
+                "mountlist.txt has {} for {}, which was at {}: Mondo took another line of \
+                 /etc/fstab for it",
+                show(listed.as_bytes()),
+                work.called(&name),
+                show(mount.as_bytes())
+            ),
+        );
+    }
+    let mut by: Vec<&'static str> = Vec::new();
+    if let Some(m) = of.on.first() {
+        if m.fstype != kind {
+            let what = format!("the file system of {}", work.called(&name));
+            return Err(disagree(
+                &what,
+                (kind, MOUNTLIST),
+                (&m.fstype, "mount"),
+                None,
+            ));
+        }
+        by.push("mount");
+    }
+    let mut lines = facts.fstab.here().into_iter().flatten();
+    if let Some(l) = lines.find(|l| l.file == mount && path) {
+        if !refuse::type_agrees(&l.fstype, kind) {
+            let what = format!("the file system at {}", show(mount.as_bytes()));
+            return Err(disagree(
+                &what,
+                (kind, MOUNTLIST),
+                (&l.fstype, "/etc/fstab"),
+                None,
+            ));
+        }
+        by.push("fstab");
+    }
+    if !refuse::can_make(kind) {
+        // One with files has been refused; this one is made empty.
+        return Ok(());
+    }
+    let device = bytes(work, &name);
+    if let Some(least) = least(kind).filter(|l| device < *l) {
+        return Err(small(&work.called(&name), kind, device, least));
+    }
+    let at = format!("{}/content/type", work.path(&name));
+    work.marks.checked(at, Whence::Record, MOUNTLIST, &by);
+    let (uuid, label) = names_of(work, row, mount, &name, kind)?;
+    let content = Content {
+        kind: kind.into(),
+        uuid: uuid.unwrap_or_default(),
+        label,
+        mount: path.then(|| mount.into()),
+        ..Content::default()
+    };
+    work.contents.insert(name, content);
+    Ok(())
+}
+
+/// The fewest bytes a file system of KIND can be made in, where that is the
+/// same whatever is in it.
+fn least(kind: &str) -> Option<u64> {
+    match kind {
+        "xfs" => Some(16 * MIB),
+        // mkswap: 10 pages.
+        "swap" => Some(40 << 10),
+        "vfat" => Some(64 << 10),
+        // `EXT_BLOCKS` of the smallest.
+        "ext2" | "ext3" | "ext4" => Some(EXT_BLOCKS << 10),
+        _ => None,
+    }
+}
+
+/// mke2fs makes one with fewer blocks only at times.
+const EXT_BLOCKS: u64 = 128;
+
+fn small(called: &str, kind: &str, device: u64, least: u64) -> Refusal {
+    Refusal::new(
+        "fs_small",
+        format!(
+            "{called} is {kind} on {} KiB; it can't be made on less than {} KiB",
+            device / 1024,
+            least / 1024
+        ),
+    )
+}
+
+/// ROW's device isn't in the layout.  That is right for a disk left out.
+fn missing(work: &Work<'_>, row: &MountRow) -> Result<(), Refusal> {
+    let name = row.device.strip_prefix("/dev/").unwrap_or("");
+    let Some((disk, _)) = super::disks::split(name) else {
+        // An LV: its group is made whole or not at all.
+        return Ok(());
+    };
+    if !work.disks.iter().any(|d| d.name == disk) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        "disk_unreadable",
+        format!("the records name {name}, but the disk's partition table in the log hasn't it"),
+    ))
+}
+
+/// UUID and label of ROW's file system, from the mountlist and fstab.
+fn names_of(
+    work: &mut Work<'_>,
+    row: &MountRow,
+    mount: &str,
+    name: &str,
+    kind: &str,
+) -> Result<(Option<String>, Option<String>), Refusal> {
+    let facts = work.facts;
+    let at = work.path(name);
+    let called = work.called(name);
+    let id = row.id.as_deref();
+    // The last column has what fstab goes by.
+    let lines = facts.fstab.here().into_iter().flatten();
+    let all: Vec<_> = lines
+        .filter(|l| {
+            if mount.starts_with('/') {
+                l.file == mount
+            } else {
+                l.fstype == "swap"
+            }
+        })
+        .collect();
+    let own = all.iter().find(|l| names(l, row));
+    // One line for the mount point is this row's, whatever it says; of two
+    // only the one that says so.
+    let one = all
+        .first()
+        .filter(|_| all.len() == 1 && mount.starts_with('/'));
+    let line = own.or(one).copied();
+    let spec = |tag| line.and_then(|l| refs::tag(&l.spec, tag));
+    let mut label = spec("LABEL").map(|l| (l, "/etc/fstab"));
+    if mount == "/" && label.is_none() {
+        label = refs::root(facts, "LABEL").map(|l| (l, "the kernel command line"));
+    }
+    if let Some((l, source)) = &label {
+        let most = match kind {
+            "xfs" => 12,
+            "vfat" => 11,
+            "swap" => 15,
+            _ => 16,
+        };
+        if l.is_empty() || l.len() > most {
+            return Err(NotUnderstood {
+                what: (*source).into(),
+                line: line.map_or(0, |l| l.line),
+                text: format!("a label of {} bytes, on {kind}", l.len()),
+            }
+            .into());
+        }
+        if kind == "vfat" && !fat_label(l) {
+            return Err(NotUnderstood {
+                what: (*source).into(),
+                line: line.map_or(0, |l| l.line),
+                text: format!("the label {l}, which mkfs.fat doesn't take"),
+            }
+            .into());
+        }
+        work.marks
+            .value(format!("{at}/content/label"), Whence::File, source);
+    }
+    let label = label.map(|l| l.0);
+
+    let recorded = id.filter(|i| Some(*i) != label.as_deref());
+    // Mindi takes the value of `PARTUUID=` and `PARTLABEL=` for one of these.
+    let parts = [spec("PARTUUID"), spec("PARTLABEL")];
+    let mut parts = parts.iter().flatten();
+    let recorded = recorded.filter(|i| !parts.any(|p| p.eq_ignore_ascii_case(i)));
+    let recorded = recorded.and_then(|i| fs_uuid(kind, i));
+    let listed = spec("UUID").and_then(|u| fs_uuid(kind, &u));
+    let set = format!("{called}.fs-uuid");
+    let path = format!("{at}/content/uuid");
+    if let Some(given) = work.asked.get(&set) {
+        let Some(given) = fs_uuid(kind, given) else {
+            let text = format!("--set {set}={given}: that isn't the UUID of a {kind}");
+            return Err(Refusal::new(USAGE, text));
+        };
+        let backup = recorded
+            .map(|r| (r, MOUNTLIST))
+            .or(listed.map(|l| (l, "/etc/fstab")));
+        let backup = backup.as_ref().map(|(b, s)| (b.as_str(), *s));
+        work.marks.answered(&set, path, &given, backup);
+        return Ok((Some(given), label));
+    }
+    let uuid = match (recorded, listed) {
+        (Some(r), Some(l)) if r != l => {
+            let what = format!("the UUID of {called}");
+            return Err(disagree(
+                &what,
+                (&r, MOUNTLIST),
+                (&l, "/etc/fstab"),
+                Some(&set),
+            ));
+        }
+        (Some(r), l) => {
+            let by: &[&str] = if l.is_some() { &["fstab"] } else { &[] };
+            work.marks.checked(path, Whence::Record, MOUNTLIST, by);
+            Some(r)
+        }
+        (None, Some(l)) => {
+            work.marks.value(path, Whence::File, "/etc/fstab");
+            Some(l)
+        }
+        (None, None) => None,
+    };
+    Ok((uuid, label))
+}
+
+/// The UUIDs that neither the mountlist nor fstab has.
+fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
+    let facts = work.facts;
+    let without = |work: &Work<'_>| -> Vec<String> {
+        let none = work.contents.iter().filter(|(_, c)| c.uuid.is_empty());
+        none.map(|(n, _)| n.clone()).collect()
+    };
+    let found = |work: &mut Work<'_>, name: &str, uuid: String, source: &str| {
+        let path = format!("{}/content/uuid", work.path(name));
+        work.marks.value(path, Whence::File, source);
+        if let Some(c) = work.contents.get_mut(name) {
+            c.uuid = uuid;
+        }
+    };
+    let root = work.at("/").map(ToString::to_string);
+    if let Some(name) = root.filter(|n| without(work).contains(n)) {
+        let kind = work.contents[&name].kind.clone();
+        let uuid = refs::root(facts, "UUID").and_then(|u| fs_uuid(&kind, &u));
+        if let Some(u) = uuid.filter(|u| !has(work, u)) {
+            found(work, &name, u, "root= in the kernel command line");
+        }
+    }
+    let boot = work.boot_device().map(ToString::to_string);
+    if let Some(name) = boot.filter(|n| without(work).contains(n)) {
+        let kind = work.contents[&name].kind.clone();
+        let all: BTreeSet<String> = refs::grub_uuids(facts)
+            .into_iter()
+            .filter_map(|(_, u)| fs_uuid(&kind, &u))
+            .filter(|u| !has(work, u))
+            .collect();
+        if let (1, Some(u)) = (all.len(), all.into_iter().next()) {
+            found(work, &name, u, "grub.cfg");
+        }
+    }
+    let left = without(work);
+    for name in &left {
+        let kind = work.contents[name].kind.clone();
+        // One that some reference has may be this one.
+        let odd = refs::uuids(facts)
+            .into_iter()
+            .find(|(_, u)| fs_uuid(&kind, u).is_some_and(|u| !has(work, &u)));
+        let called = work.called(name);
+        if let Some((what, uuid)) = odd {
+            let uuid = show(uuid.as_bytes());
+            return Err(Refusal::new(
+                "needs_uuid",
+                format!(
+                    "the UUID of {called} isn't recorded, and {what} names {uuid}, which no \
+                     device has.  If it is that one, give `--set {called}.fs-uuid={uuid}`"
+                ),
+            ));
+        }
+        let uuid = if kind == "vfat" {
+            let hex = made_hex(facts, name).to_ascii_uppercase();
+            format!("{}-{}", &hex[..4], &hex[4..8])
+        } else {
+            made_guid(facts, &format!("{called}/fs"))
+        };
+        if let Some(c) = work.contents.get_mut(name) {
+            c.uuid = uuid;
+        }
+    }
+    if !left.is_empty() {
+        let paths = left
+            .iter()
+            .map(|n| format!("{}/content/uuid", work.path(n)));
+        let paths = paths.collect();
+        let on: Vec<String> = left.iter().map(|n| work.called(n)).collect();
+        let words = Words {
+            what: format!("a new UUID for the file system on {}", on.join(", ")),
+            why: "the backup doesn't have the old one".into(),
+            risk: "what names the old one doesn't find it".into(),
+        };
+        work.marks
+            .guess("fs_uuid", paths, (Whence::Derived, "made up"), words);
+    }
+    twice(work)
+}
+
+fn has(work: &Work<'_>, uuid: &str) -> bool {
+    work.contents
+        .values()
+        .any(|c| c.uuid.eq_ignore_ascii_case(uuid))
+}
+
+/// Two with one UUID: nothing could tell them apart.
+fn twice(work: &Work<'_>) -> Result<(), Refusal> {
+    let all: Vec<_> = work.contents.iter().collect();
+    for (i, (a, x)) in all.iter().enumerate() {
+        if let Some((b, _)) = all[..i].iter().find(|(_, y)| y.uuid == x.uuid) {
+            return Err(Refusal::new(
+                "records_disagree",
+                format!(
+                    "{} and {} have the same UUID, {}.  If one has another, give \
+                     `--set {}.fs-uuid=...`",
+                    work.called(b),
+                    work.called(a),
+                    x.uuid,
+                    work.called(a)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The size of the device NAME.
+pub(super) fn bytes(work: &Work<'_>, name: &str) -> u64 {
+    if let Some((i, j)) = work.part(name) {
+        let d = &work.disks[i];
+        return d.parts[j].sectors.saturating_mul(d.sector);
+    }
+    let lv = work.volumes.lvs.iter().find(|l| l.name == name);
+    lv.map_or(0, |l| l.bytes)
+}
+
+/// `df`'s total, used and available of NAME, in bytes.
+fn df(work: &Work<'_>, name: &str) -> Option<(u64, u64, u64)> {
+    let mount = work.contents.get(name)?.mount.as_deref();
+    let rows = work.facts.df.here()?.iter();
+    let own = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
+    // It shows a device once, wherever it is mounted.
+    let row = own.max_by_key(|r| Some(r.target.as_str()) == mount)?;
+    let b = |k: u64| k.checked_mul(1024);
+    Some((b(row.total)?, b(row.used)?, b(row.available)?))
+}
+
+/// Total less used, in BLOCK, where it can be true for a file system of
+/// BLOCKS.
+fn free(work: &Work<'_>, name: &str, block: u64, blocks: u64) -> Option<u64> {
+    let (total, used, _) = df(work, name).filter(|_| !resized(work, name))?;
+    let free = total.checked_sub(used)? / block;
+    (free < blocks).then_some(free)
+}
+
+/// Whether the user has given NAME another size: what `df` counted there says
+/// nothing of the new one.
+fn resized(work: &Work<'_>, name: &str) -> bool {
+    let what = if work.part(name).is_some() {
+        "sectors"
+    } else {
+        "extents"
+    };
+    work.asked.has(&format!("{}.{what}", work.called(name)))
+}
+
+/// A device that the user has made too small for its own files.
+fn shrunk(work: &Work<'_>) -> Result<(), Refusal> {
+    for name in work.contents.keys().filter(|n| resized(work, n)) {
+        let (called, all) = (work.called(name), bytes(work, name));
+        if let Some((_, used, _)) = df(work, name).filter(|(_, used, _)| *used > all) {
+            let text = format!(
+                "--set gives {called} {} KiB, but {} KiB were in use there",
+                all / 1024,
+                used / 1024
+            );
+            return Err(Refusal::new(USAGE, text));
+        }
+    }
+    Ok(())
+}
+
+/// The bytes in a sector of NAME, the biggest of the disks it is on: no block
+/// can be smaller.
+fn sector(work: &Work<'_>, name: &str) -> u64 {
+    let of = |n: &str| work.part(n).map(|(i, _)| work.disks[i].sector);
+    let lv = work.volumes.lvs.iter().find(|l| l.name == name);
+    let under = lv.into_iter().flat_map(|l| &l.slaves);
+    of(name)
+        .or_else(|| under.filter_map(|s| of(s)).max())
+        .unwrap_or(512)
+}
+
+/// What mkfs.fat takes for a label, whatever the locale.
+fn fat_label(l: &str) -> bool {
+    let ok = |b: u8| (b' '..=b'~').contains(&b) && !b"*?.,;:/\\|+=<>[]\"".contains(&b);
+    !l.starts_with(' ') && l.bytes().all(ok)
+}
+
+/// Whether V is a kernel's version: a number, a dot, a number.
+pub(super) fn is_kernel(v: &str) -> bool {
+    kernel_version(v).is_some()
+        && v.split_once('.')
+            .is_some_and(|(a, _)| a.parse::<u32>().is_ok())
+}
+
+fn oldest(facts: &Facts) -> Option<(u32, u32)> {
+    boot::kernels(facts)
+        .iter()
+        .filter_map(|v| kernel_version(v))
+        .min()
+}
+
+/// What `mke2fs.conf` says for a file system of KIND and BYTES.
+struct Defaults {
+    features: Vec<&'static str>,
+    dropped: Vec<String>,
+    block_size: u64,
+    inode_size: u64,
+    /// The file gives a list that can be used.
+    from_file: bool,
+}
+
+/// All this program knows: those holt makes anywhere, and the two that newer
+/// `mke2fs.conf`s add.
+fn known_ext(name: &str) -> Option<&'static str> {
+    let more = ["metadata_csum_seed", "orphan_file"];
+    let mut all = EXT4_BASE.iter().chain(&more);
+    all.find(|f| **f == name).copied()
+}
+
+/// The features of a KIND where nothing says which.
+fn usual(kind: &str) -> Vec<&'static str> {
+    let journal = |f: &&str| kind == "ext3" && *f == "has_journal";
+    let base = [
+        "ext_attr",
+        "resize_inode",
+        "dir_index",
+        "filetype",
+        "sparse_super",
+        "large_file",
+    ];
+    let take = |f: &&&str| kind == "ext4" || base.contains(*f) || journal(f);
+    EXT4_BASE.iter().filter(take).copied().collect()
+}
+
+/// Whether mke2fs makes a KIND with ON, and the kernel then takes it for that
+/// kind.
+fn sound(kind: &str, on: &[&str]) -> bool {
+    let has = |f: &str| on.contains(&f);
+    // Each needs the other.
+    let pairs = [
+        ("resize_inode", "sparse_super"),
+        ("64bit", "extent"),
+        ("orphan_file", "has_journal"),
+        ("metadata_csum_seed", "metadata_csum"),
+    ];
+    let own = if kind == "ext4" {
+        has("has_journal") && has("extent")
+    } else {
+        // ext3 is ext2 with a journal, and anything newer makes it ext4.
+        let known = usual("ext3");
+        has("has_journal") == (kind == "ext3") && on.iter().all(|f| known.contains(f))
+    };
+    own && pairs.iter().all(|(a, b)| !has(a) || has(b))
+}
+
+fn defaults(conf: Option<&Mke2fs>, kind: &str, bytes: u64, sector: u64) -> Defaults {
+    let mut out = Defaults {
+        features: usual(kind),
+        dropped: Vec::new(),
+        block_size: 4096.max(sector),
+        inode_size: 256,
+        from_file: false,
+    };
+    let Some(conf) = conf else {
+        return out;
+    };
+    // mke2fs's size classes.
+    let class = match bytes {
+        b if b < 3 * MIB => Some("floppy"),
+        b if b < 512 * MIB => Some("small"),
+        _ => None,
+    };
+    let types = [Some(kind), class].into_iter().flatten();
+    let types: Vec<_> = types.filter_map(|t| conf.types.get(t)).collect();
+    // The last that has it wins.
+    let value = |key: &str| {
+        let of = types.iter().rev().find_map(|t| t.get(key));
+        of.or_else(|| conf.defaults.get(key)).map(String::as_str)
+    };
+    let number = |key: &str, ok: &dyn Fn(u64) -> bool| {
+        value(key)?
+            .trim_start_matches('-')
+            .parse()
+            .ok()
+            .filter(|n| ok(*n))
+    };
+    let power = |n: u64| n.is_power_of_two();
+    if let Some(n) = number("blocksize", &|n| power(n) && (1024..=4096).contains(&n)) {
+        // As mke2fs does it.
+        out.block_size = n.max(sector);
+    }
+    let block = out.block_size;
+    if let Some(n) = number("inode_size", &|n| power(n) && (128..=block).contains(&n)) {
+        out.inode_size = n;
+    }
+    let Some(base) = value("base_features") else {
+        return out;
+    };
+    let mut on: BTreeSet<&str> = BTreeSet::new();
+    let own = types
+        .iter()
+        .filter_map(|t| t.get("features"))
+        .map(String::as_str);
+    for list in std::iter::once(base).chain(own) {
+        for f in list.split([',', ' ', '\t']).filter(|f| !f.is_empty()) {
+            match f.strip_prefix('^') {
+                Some(f) => on.remove(f),
+                None => on.insert(f),
+            };
+        }
+    }
+    // In holt's order, which is the kernel's.
+    let more = ["metadata_csum_seed", "orphan_file"];
+    let all = EXT4_BASE.iter().chain(&more).filter(|f| on.contains(**f));
+    let all: Vec<&'static str> = all.copied().collect();
+    if !sound(kind, &all) {
+        return out;
+    }
+    let dropped = on.iter().filter(|f| known_ext(f).is_none());
+    out.dropped = dropped.map(ToString::to_string).collect();
+    out.features = all;
+    out.from_file = true;
+    out
+}
+
+/// GRUB 2.12 is the first that reads `metadata_csum_seed`.
+fn grub_reads_seed(facts: &Facts) -> bool {
+    let ver = facts
+        .config
+        .here()
+        .and_then(|c| c.loader_version.as_deref());
+    let last = ver.and_then(|v| v.split_whitespace().last());
+    last.and_then(kernel_version).is_some_and(|v| v >= (2, 12))
+}
+
+fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
+    let facts = work.facts;
+    let mine: Vec<&String> = names.iter().filter(|n| work.contents[*n].ext()).collect();
+    if mine.is_empty() {
+        return Ok(());
+    }
+    let boot = work.boot_device().map(ToString::to_string);
+    let (mut dropped, mut paths, mut inodes) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let (mut from_file, mut plain) = (true, true);
+    for name in &mine {
+        let at = format!("{}/content", work.path(name));
+        let device = bytes(work, name);
+        let mut c = work.contents[*name].clone();
+        let mut d = defaults(facts.mke2fs.here(), &c.kind, device, sector(work, name));
+        from_file &= d.from_file;
+        dropped.extend(d.dropped);
+        let mut without = |feature: &'static str| {
+            if d.features.contains(&feature) {
+                d.features.retain(|f| *f != feature);
+                dropped.insert(feature.to_string());
+            }
+        };
+        if boot.as_ref() == Some(name) && !grub_reads_seed(facts) {
+            without("metadata_csum_seed");
+        }
+        if oldest(facts).is_none_or(|v| v < (5, 15)) {
+            without("orphan_file");
+        }
+        let (block, blocks) = (d.block_size, device / d.block_size);
+        if blocks < EXT_BLOCKS {
+            return Err(small(
+                &work.called(name),
+                &c.kind,
+                device,
+                EXT_BLOCKS * block,
+            ));
+        }
+        plain &= d.features == usual(&c.kind);
+        c.features = d.features;
+        c.block_size = Some(block);
+        c.inode_size = Some(d.inode_size);
+        c.blocks = Some(blocks);
+        for key in ["features", "block_size", "inode_size"] {
+            paths.push(format!("{at}/{key}"));
+        }
+        work.marks
+            .value(format!("{at}/blocks"), Whence::Derived, "the device's size");
+
+        let rows = facts.df_inodes.here().into_iter().flatten();
+        let mut rows = rows.filter(|(d, _)| work.device(d).as_ref() == Some(name));
+        let fits = |n: &u64| {
+            let all = n.checked_mul(d.inode_size);
+            *n > 0 && all.is_some_and(|a| a < device / 8 * 3)
+        };
+        c.inodes = rows.next().map(|(_, n)| *n).filter(fits);
+        if c.inodes.is_some() {
+            let path = format!("{at}/inodes");
+            work.marks.value(path, Whence::Log, "df -i in Mondo's log");
+        } else {
+            inodes.push((*name).clone());
+        }
+        c.free_blocks = free(work, name, block, blocks);
+        if c.free_blocks.is_some() {
+            work.marks
+                .value(format!("{at}/free_blocks"), Whence::Log, DF);
+        }
+        c.reserved_blocks = reserved(work, name, (block, blocks), &c.features);
+        if c.reserved_blocks.is_some() {
+            work.marks
+                .value(format!("{at}/reserved_blocks"), Whence::Log, DF);
+        }
+        work.contents.insert((*name).clone(), c);
+    }
+    let on = |n: &String| format!("{} on {}", work.contents[n].kind, work.called(n));
+    let list: Vec<String> = mine.iter().map(|n| on(n)).collect();
+    let count = work.contents[mine[0]].features.len();
+    let from = if from_file {
+        (Whence::File, MKE2FS)
+    } else {
+        (Whence::Default, "the usual ones")
+    };
+    let words = Words {
+        what: format!(
+            "{}: the {}{count} features{}",
+            list.join(", "),
+            if plain { "usual " } else { "" },
+            if plain { "" } else { " of its own mke2fs.conf" }
+        ),
+        why: "Mondo doesn't record which features a file system had".into(),
+        risk: "if the system's GRUB or kernel can't read one, it won't start".into(),
+    };
+    work.marks.guess("ext_features", paths, from, words);
+    ext_rest(work, &inodes, &dropped);
+    Ok(())
+}
+
+/// The file systems without a number of INODES, and the features that were
+/// DROPPED.
+fn ext_rest(work: &mut Work<'_>, inodes: &[String], dropped: &BTreeSet<String>) {
+    if !inodes.is_empty() {
+        let on: Vec<String> = inodes.iter().map(|n| work.called(n)).collect();
+        let paths = inodes
+            .iter()
+            .map(|n| format!("{}/content/inodes", work.path(n)));
+        let words = Words {
+            what: format!("how many inodes {} gets is left to mkfs", on.join(", ")),
+            why: "the log has no `df -i` for it that can be used".into(),
+            risk: "with very many small files the restore can run out of inodes".into(),
+        };
+        let from = (Whence::Default, "mke2fs");
+        let paths = paths.collect();
+        work.marks.guess("ext_inodes", paths, from, words);
+    }
+    if !dropped.is_empty() {
+        let dropped: Vec<String> = dropped.iter().map(|d| show(d.as_bytes())).collect();
+        work.marks.note(
+            "feature_dropped",
+            format!(
+                "not turned on, though {MKE2FS} has it: {}",
+                dropped.join(", ")
+            ),
+        );
+    }
+}
+
+/// The blocks root alone may use.  `df` leaves them out of what is available,
+/// and the kernel's own reserve too.
+fn reserved(
+    work: &Work<'_>,
+    name: &str,
+    (block, blocks): (u64, u64),
+    features: &[&str],
+) -> Option<u64> {
+    let (total, used, available) = df(work, name).filter(|_| !resized(work, name))?;
+    // Full: any part of the reserve may be in use.
+    if available == 0 {
+        return None;
+    }
+    let left = total.checked_sub(used)?.checked_sub(available)? / block;
+    let own = if features.contains(&"extent") {
+        (blocks / 50).min(4096)
+    } else {
+        0
+    };
+    // tune2fs takes no more.
+    left.checked_sub(own).filter(|r| *r <= blocks / 2)
+}
+
+fn xfs(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
+    let facts = work.facts;
+    let mine: Vec<&String> = names
+        .iter()
+        .filter(|n| work.contents[*n].kind == "xfs")
+        .collect();
+    if mine.is_empty() {
+        return Ok(());
+    }
+    let kernel = oldest(facts).unwrap_or((0, 0));
+    let rows = XFS_PROFILES.iter().rev();
+    let Some((row, features)) = rows.into_iter().find(|(v, _)| *v <= kernel) else {
+        return Err(Refusal::new(
+            "kernel_old",
+            format!(
+                "the oldest installed kernel is {}.{}, too old for an XFS that can be made here",
+                kernel.0, kernel.1
+            ),
+        ));
+    };
+    let mut paths = Vec::new();
+    for name in &mine {
+        let device = bytes(work, name);
+        let at = format!("{}/content", work.path(name));
+        let blocks = device / 4096;
+        let free = free(work, name, 4096, blocks);
+        if free.is_some() {
+            work.marks
+                .value(format!("{at}/free_blocks"), Whence::Log, DF);
+        }
+        work.marks
+            .value(format!("{at}/blocks"), Whence::Derived, "the device's size");
+        for key in ["features", "block_size"] {
+            paths.push(format!("{at}/{key}"));
+        }
+        if let Some(c) = work.contents.get_mut(*name) {
+            c.features = features.to_vec();
+            c.block_size = Some(4096);
+            c.blocks = Some(blocks);
+            c.free_blocks = free;
+        }
+    }
+    let list: Vec<String> = mine.iter().map(|n| work.called(n)).collect();
+    let words = Words {
+        what: format!(
+            "XFS on {}: the features for Linux {}.{} and later, 4096-byte blocks",
+            list.join(", "),
+            row.0,
+            row.1
+        ),
+        why: "Mondo doesn't record which features a file system had".into(),
+        risk: "if the system's GRUB or kernel can't read one, it won't start".into(),
+    };
+    let from = (Whence::Derived, "the oldest installed kernel");
+    work.marks.guess("xfs_features", paths, from, words);
+    Ok(())
+}
+
+const SECTOR: u64 = 512;
+
+/// The sectors of 512 bytes that `df` shows for a FAT of BITS on SECTORS, with
+/// CLUSTER sectors a cluster, as mkfs.fat 4.2 lays it out: ALIGNED as it does
+/// by itself, or with its `-a`.
+fn fat_total(sectors: u64, bits: u64, cluster: u64, aligned: bool) -> Option<u64> {
+    let step = if aligned { cluster } else { 1 };
+    // FAT32 has 32 reserved, the others a root directory of 512 entries.
+    let (reserved, root): (u64, u64) = if bits == 32 { (32, 0) } else { (1, 32) };
+    let start = reserved.next_multiple_of(step) + root.next_multiple_of(step);
+    let left = sectors.checked_sub(start)?;
+    // The first with room for all clusters and two more.
+    let least = left * bits / (8 * cluster * SECTOR + 2 * bits);
+    let mut fat = least.max(1).next_multiple_of(step);
+    for _ in 0..8 {
+        let clusters = left.checked_sub(2 * fat)? / cluster;
+        if ((clusters + 2) * bits).div_ceil(8 * SECTOR) <= fat {
+            let right = match bits {
+                12 => clusters <= 4084,
+                16 => (4085..=65524).contains(&clusters),
+                _ => true,
+            };
+            return right.then_some(clusters * cluster);
+        }
+        fat += step;
+    }
+    None
+}
+
+/// FAT bits of a file system on SECTORS of which `df` shows TOTAL bytes, and
+/// its cluster size if only one gives that; `None` if two kinds do, or none.
+///
+/// The total must be right to the KiB, up to which `df` rounds.  FAT32 has nearly that of a FAT16
+/// with clusters half as big, and mkfs.fat makes either at any size.
+fn fat_bits(sectors: u64, total: u64) -> Option<(u64, Option<u64>)> {
+    let mut found = BTreeSet::new();
+    // mkfs.fat makes whole tracks of it, as long as the disk says they are.
+    for whole in [1, 16, 32, 63].map(|track| sectors / track * track) {
+        for (bits, power) in [12, 16, 32]
+            .iter()
+            .flat_map(|b| (0..8).map(move |p| (*b, p)))
+        {
+            let cluster = 1 << power;
+            let own = |aligned| Some(fat_total(whole, bits, cluster, aligned)?.div_ceil(2));
+            if [own(true), own(false)].contains(&Some(total / 1024)) {
+                found.insert((bits, cluster));
+            }
+        }
+    }
+    let (bits, cluster) = found.first().copied()?;
+    let one = found.iter().all(|f| f.0 == bits);
+    one.then(|| (bits, Some(cluster).filter(|_| found.len() == 1)))
+}
+
+fn fat(work: &mut Work<'_>, names: &[String]) {
+    let mut guessed = Vec::new();
+    let fat = |n: &&String| work.contents[*n].kind == "vfat";
+    let mine: Vec<&String> = names.iter().filter(fat).collect();
+    for name in mine {
+        let Some((i, _)) = work.part(name) else {
+            continue;
+        };
+        let (device, sector) = (bytes(work, name), work.disks[i].sector);
+        let at = format!("{}/content/fat_bits", work.path(name));
+        // For smaller ones, and those with bigger sectors, it wasn't tried.
+        let known = (sector == SECTOR && device >= 64 * MIB)
+            .then(|| fat_bits(device / SECTOR, df(work, name)?.0))
+            .flatten();
+        let esp = work.contents[name]
+            .mount
+            .as_ref()
+            .is_some_and(|m| work.uefi && work.facts.esps.iter().any(|e| e.mount == *m));
+        let enough = if sector == SECTOR {
+            64 * MIB
+        } else {
+            260 * MIB
+        };
+        let (bits, cluster) = match known {
+            Some((b, c)) => {
+                work.marks.value(at, Whence::Log, DF);
+                (Some(b), c)
+            }
+            None if esp && device >= enough => {
+                guessed.push((name.clone(), at));
+                (Some(32), None)
+            }
+            None => (None, None),
+        };
+        if let Some(c) = work.contents.get_mut(name) {
+            c.fat_bits = bits;
+            c.cluster = cluster;
+        }
+    }
+    if !guessed.is_empty() {
+        let on: Vec<String> = guessed.iter().map(|g| g.0.clone()).collect();
+        let words = Words {
+            what: format!("FAT32 on {}", on.join(", ")),
+            why: "the log's `df` doesn't tell whether it was FAT16 or FAT32".into(),
+            risk: "some old firmware may not read the EFI system partition".into(),
+        };
+        let paths = guessed.into_iter().map(|g| g.1).collect();
+        work.marks.guess(
+            "fat_bits",
+            paths,
+            (Whence::Default, "usual for an ESP"),
+            words,
+        );
+    }
+}
+
+/// What is made but stays empty.
+fn empty(work: &mut Work<'_>) {
+    let facts = work.facts;
+    let was = |name: &str| {
+        let rows = facts.mountlist.here().into_iter().flatten();
+        let mut rows = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
+        rows.next()
+            .map(|r| format!(" ({})", show(r.format.as_bytes())))
+    };
+    let (mut parts, mut lvs, mut mounts) = (Vec::new(), Vec::new(), Vec::new());
+    for p in work.disks.iter().flat_map(|d| &d.parts) {
+        if !work.contents.contains_key(&p.name) && !p.no_content() {
+            parts.push((p.name.clone(), was(&p.name).unwrap_or_default()));
+        }
+    }
+    for l in &work.volumes.lvs {
+        if !work.contents.contains_key(&l.name) {
+            lvs.push((l.name.clone(), was(&l.name).unwrap_or_default()));
+        }
+    }
+    for (name, c) in &work.contents {
+        let empty = |m: &&String| *m != "/" && refuse::files_at(facts, m) == 0;
+        if let Some(m) = c.mount.as_ref().filter(empty) {
+            mounts.push((name.clone(), format!(" ({})", show(m.as_bytes()))));
+        }
+    }
+    let kinds = [
+        (
+            "empty_partition",
+            parts,
+            "is made, but stays empty",
+            "nothing of it is in the backup",
+        ),
+        (
+            "empty_lv",
+            lvs,
+            "is made, but stays empty",
+            "nothing of it is in the backup",
+        ),
+        (
+            "mount_empty",
+            mounts,
+            "gets a new, empty file system",
+            "it was mounted, but the backup has no files of it",
+        ),
+    ];
+    for (code, all, what, why) in kinds {
+        if all.is_empty() {
+            continue;
+        }
+        let paths = all.iter().map(|(n, _)| format!("{}/content", work.path(n)));
+        let paths = paths.collect();
+        let list: Vec<String> = all
+            .iter()
+            .map(|(n, w)| format!("{}{w}", work.called(n)))
+            .collect();
+        let words = Words {
+            what: format!("{} {what}", list.join(", ")),
+            why: why.into(),
+            risk: "what was there is lost: it must come from another backup".into(),
+        };
+        let from = (Whence::Record, MOUNTLIST);
+        work.marks.left_out(code, paths, from, words);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fdisk::TableKind;
+    use super::super::mountlist::RowSize;
+    use super::super::testing::*;
+    use super::super::{Bad, Found};
+    use super::*;
+    use crate::json::Value;
+
+    fn content(f: &Facts, disk: usize, part: usize) -> Value {
+        let v = made(f, &[]);
+        at(
+            &v,
+            &format!("/storage/disks/{disk}/partitions/{part}/content"),
+        )
+        .clone()
+    }
+
+    #[test]
+    fn the_sources_own_counts() {
+        let boot = content(&deb(), 0, 0);
+        assert_eq!(boot.get_u64("inodes"), Some(62464));
+        assert_eq!(boot.get_u64("free_blocks"), Some(217_823));
+        assert_eq!(boot.get_u64("reserved_blocks"), Some(12492));
+        let root = content(&deb(), 0, 2);
+        assert_eq!(root.get_u64("reserved_blocks"), Some(172_198));
+        assert_eq!(
+            content(&ubuefi(), 0, 1).get_u64("reserved_blocks"),
+            Some(199_923)
+        );
+        let esp = content(&ubuefi(), 0, 0);
+        assert_eq!(esp.get_u64("fat_bits"), Some(32));
+        assert_eq!(esp.get_u64("sectors_per_cluster"), Some(8));
+        let xfs = content(&rlvm(), 0, 1);
+        assert_eq!(xfs.get_u64("blocks"), Some(262_144));
+        assert_eq!(xfs.get_u64("free_blocks"), Some(135_250));
+        assert_eq!(xfs.arr_at(&["features"]).len(), 12);
+    }
+
+    #[test]
+    fn the_ext_features_are_holts_in_holts_order() {
+        let c = content(&deb(), 0, 2);
+        let list: Vec<&str> = c
+            .arr_at(&["features"])
+            .iter()
+            .filter_map(|f| f.as_str())
+            .collect();
+        assert_eq!(list, EXT4_BASE);
+        // The same without the file, but from another source.
+        let mut f = deb();
+        f.mke2fs = Found::Absent;
+        let v = made(&f, &[]);
+        let path = "/storage/disks/0/partitions/2/content/features";
+        assert_eq!(at(&v, path).as_array().unwrap().len(), 14);
+        assert_eq!(from(&v, path), "default");
+        assert_eq!(from(&made(&deb(), &[]), path), "file");
+    }
+
+    #[test]
+    fn features_that_grub_or_an_old_kernel_cannot_read_go() {
+        let more = |f: &mut Facts| {
+            let types = &mut here(&mut f.mke2fs).types;
+            let ext4 = types.get_mut("ext4").unwrap().get_mut("features").unwrap();
+            ext4.push_str(",metadata_csum_seed,orphan_file,verity");
+        };
+        let list = |v: &Value, part: usize| {
+            let c = at(
+                v,
+                &format!("/storage/disks/0/partitions/{part}/content/features"),
+            );
+            c.compact()
+        };
+        let mut f = deb();
+        more(&mut f);
+        let v = made(&f, &[]);
+        assert!(!list(&v, 0).contains("metadata_csum_seed"));
+        // GRUB doesn't read / where /boot is a file system of its own.
+        assert!(list(&v, 2).contains("metadata_csum_seed"));
+        assert!(list(&v, 2).contains("orphan_file") && !list(&v, 2).contains("verity"));
+        assert!(notes(&v).contains(&"feature_dropped"));
+
+        if let Found::Here(c) = &mut f.config {
+            c.loader_version = Some("grub-install (GRUB) 2.12-9".into());
+        }
+        assert!(list(&made(&f, &[]), 0).contains("metadata_csum_seed"));
+        keep(
+            &mut f,
+            "boot/vmlinuz-5.10.0-1-amd64 usr/lib/modules/5.10.0-1-amd64",
+        );
+        assert!(!list(&made(&f, &[]), 2).contains("orphan_file"));
+
+        // One that takes away what an ext4 can't do without isn't believed.
+        let mut f = deb();
+        let types = &mut here(&mut f.mke2fs).types;
+        types.insert(
+            "ext4".into(),
+            [("features".into(), "^extent".into())].into(),
+        );
+        let v = made(&f, &[]);
+        assert!(list(&v, 2).contains("extent"));
+        assert_eq!(
+            from(&v, "/storage/disks/0/partitions/2/content/features"),
+            "default"
+        );
+    }
+
+    #[test]
+    fn a_small_file_system_has_its_own_defaults() {
+        let conf = deb();
+        let conf = conf.mke2fs.here();
+        assert_eq!(defaults(conf, "ext4", 511 * MIB, 512).block_size, 1024);
+        assert_eq!(defaults(conf, "ext4", 512 * MIB, 512).block_size, 4096);
+        assert_eq!(defaults(conf, "ext4", 2 * MIB, 512).block_size, 1024);
+        let ubuntu = ubuefi();
+        assert_eq!(
+            defaults(ubuntu.mke2fs.here(), "ext4", 300 * MIB, 512).block_size,
+            4096
+        );
+        for (kind, n) in [("ext2", 6), ("ext3", 7), ("ext4", 14)] {
+            assert_eq!(
+                defaults(conf, kind, 1 << 30, 512).features.len(),
+                n,
+                "{kind}"
+            );
+            assert_eq!(
+                defaults(None, kind, 1 << 30, 512).features.len(),
+                n,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_df_nothing_is_said_of_what_was_used() {
+        let mut f = deb();
+        f.df = Found::Absent;
+        f.df_inodes = Found::Absent;
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["ext_features", "ext_inodes"]);
+        let c = at(&v, "/storage/disks/0/partitions/2/content");
+        for key in ["inodes", "free_blocks", "reserved_blocks"] {
+            assert!(c.get(key).is_none(), "{key}");
+        }
+        // A count that no such file system can have.
+        let mut f = deb();
+        here(&mut f.df_inodes)[0].1 = 900_000_000;
+        assert_eq!(open(&made(&f, &[])), ["ext_features", "ext_inodes"]);
+        // Full: the reserve may be in use.
+        let mut f = deb();
+        here(&mut f.df)[0].available = 0;
+        assert!(content(&f, 0, 2).get("reserved_blocks").is_none());
+    }
+
+    #[test]
+    fn fat_is_told_from_dfs_total() {
+        // What mkfs.fat 4.2 made: KiB, its options, KiB of the clusters.
+        for (kib, how, total, want) in [
+            (781_312, "-F 32", 779_748, Some((32, Some(8)))),
+            (1_048_576, "", 1_046_508, Some((32, Some(8)))),
+            (9_216_000, "-F 32", 9_206_976, Some((32, Some(16)))),
+            (204_800, "", 204_580, Some((16, Some(8)))),
+            (204_800, "-F 32 -s 16", 204_576, Some((32, Some(16)))),
+            // An odd number of sectors, and tracks of 63.
+            (102_400, "-F 32", 100_808, Some((32, Some(1)))),
+            (102_400, "-F 32 -g 255/63", 100_784, Some((32, Some(1)))),
+            // A FAT16 of another cluster size, or of other tracks, has the
+            // same.
+            (153_600, "-F 32 -s 16", 153_424, None),
+            (524_288, "-F 32 -s 32", 524_000, None),
+            (194_560, "-F 12", 194_304, None),
+        ] {
+            assert_eq!(fat_bits(kib * 2, total * 1024), want, "{kib} {how}");
+        }
+        assert_eq!(fat_bits(1_562_624, 1_562_624 * 512), None);
+        assert_eq!(fat_bits(1_562_624, 0), None);
+        assert_eq!(fat_bits(0, 0), None);
+    }
+
+    #[test]
+    fn fat32_with_few_clusters_is_made_as_it_was() {
+        // `mkfs.fat -F 32 -s 16` on 200 MiB: nearly the total of a FAT16.
+        let mut f = ubuefi();
+        let p = &mut vda(&mut f).parts[0];
+        p.sectors = 409_600;
+        here(&mut f.mountlist)[1].size = RowSize::Kib(204_800);
+        here(&mut f.partitions)[1].1 = 204_800;
+        let df = here(&mut f.df);
+        (df[1].total, df[1].used, df[1].available) = (204_576, 6000, 198_576);
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["efi_entry", "ext_features"]);
+        let c = at(&v, "/storage/disks/0/partitions/0/content");
+        assert_eq!(c.get_u64("fat_bits"), Some(32));
+        assert_eq!(c.get_u64("sectors_per_cluster"), Some(16));
+        // Near a total that can be isn't enough.
+        here(&mut f.df)[1].total -= 1;
+        assert_eq!(
+            open(&made(&f, &[])),
+            ["efi_entry", "ext_features", "fat_bits"]
+        );
+    }
+
+    #[test]
+    fn what_fat_it_was_cannot_always_be_told() {
+        // What can't be told is a guess on an ESP.
+        let mut f = ubuefi();
+        here(&mut f.df)[1].total = 1000;
+        assert_eq!(
+            open(&made(&f, &[])),
+            ["efi_entry", "ext_features", "fat_bits"]
+        );
+        assert!(content(&f, 0, 0).get("sectors_per_cluster").is_none());
+    }
+
+    #[test]
+    fn labels_and_uuids_come_from_whoever_names_them() {
+        let mut f = deb();
+        here(&mut f.fstab)[1].spec = "LABEL=\"boot\"".into();
+        here(&mut f.mountlist)[1].id = Some("boot".into());
+        let v = made(&f, &[]);
+        let c = at(&v, "/storage/disks/0/partitions/0/content");
+        assert_eq!(c.get_str("label"), Some("boot"));
+        // The mountlist has only the label; grub.cfg the UUID.
+        assert_eq!(c.get_str("uuid"), Some(BOOT));
+        assert_eq!(
+            from(&v, "/storage/disks/0/partitions/0/content/uuid"),
+            "file"
+        );
+        assert_eq!(
+            at(&v, "/storage/fstab/1/resolves_to").as_str(),
+            Some("vda1")
+        );
+
+        // `/` by its label in fstab, by its UUID in the command line.
+        let mut f = deb();
+        here(&mut f.fstab)[0].spec = "LABEL=root".into();
+        here(&mut f.mountlist)[0].id = Some("root".into());
+        assert_eq!(content(&f, 0, 2).get_str("uuid"), Some(ROOT));
+
+        // fstab alone.
+        let mut f = deb();
+        here(&mut f.mountlist)[0].id = None;
+        let v = made(&f, &[]);
+        assert_eq!(
+            from(&v, "/storage/disks/0/partitions/2/content/uuid"),
+            "file"
+        );
+
+        here(&mut f.fstab)[0].spec = "LABEL=a-label-of-seventeen".into();
+        refused(&f, &[], "not_understood", "a label of");
+    }
+
+    /// Both know nothing but the label of /srv.
+    fn labelled() -> Facts {
+        let mut f = deb();
+        row(&mut f, "/dev/vdb1 /srv ext4 1048576 data");
+        line(&mut f, "LABEL=data /srv ext4 defaults 2");
+        below(&mut f, "srv", 3);
+        here(&mut f.fdisk)[1] = disk(
+            "/dev/vdb",
+            12_884_901_888,
+            TableKind::Dos,
+            "11223344",
+            &["1 2048 2097152 83"],
+        );
+        f
+    }
+
+    #[test]
+    fn a_uuid_nobody_has_is_new_and_one_somebody_misses_is_asked_for() {
+        let f = labelled();
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["ext_features", "ext_inodes", "fs_uuid"]);
+        let c = at(&v, "/storage/disks/1/partitions/0/content").clone();
+        assert!(fs_uuid("ext4", c.get_str("uuid").unwrap()).is_some());
+
+        let mut f = labelled();
+        let lost = "99999999-2222-3333-4444-555555555555";
+        line(&mut f, &format!("UUID={lost} /mnt/usb ext4 noauto"));
+        refused(&f, &[], "needs_uuid", &format!("--set vdb1.fs-uuid={lost}"));
+        let other = "99999999-2222-3333-4444-555555555556";
+        let v = made(&f, &[&format!("vdb1.fs-uuid={other}")]);
+        assert_eq!(open(&v), ["ext_features", "ext_inodes"]);
+    }
+
+    #[test]
+    fn answers_for_a_uuid_have_the_form_of_their_type() {
+        let f = ubuefi();
+        refused(
+            &f,
+            &["vda1.fs-uuid=29c1c826-d4e3-460d-bc21-c0c1df419ae1"],
+            "usage",
+            "of a vfat",
+        );
+        refused(&f, &["vda2.fs-uuid=DF75-11F7"], "usage", "of a ext4");
+        // fstab names the old one, so this can't be right.
+        refused(&f, &["vda1.fs-uuid=1111-2222"], "reference", "/boot/efi");
+        let v = made(&f, &["vda1.fs-uuid=df75-11f7"]);
+        assert_eq!(open(&v), ["efi_entry", "ext_features"]);
+        let lv = format!("rl_rocky10-lvm/root.fs-uuid={XROOT}");
+        assert_eq!(open(&made(&rlvm(), &[&lv])), ["xfs_features"]);
+    }
+
+    #[test]
+    fn records_that_disagree_are_refused() {
+        type Change = fn(&mut Facts);
+        let cases: Vec<(Change, &str)> = vec![
+            (
+                |f| here(&mut f.mountlist)[1].id = Some(BOOT.replace('7', "8")),
+                "--set vda1.fs-uuid=",
+            ),
+            (
+                |f| here(&mut f.mounts)[1].fstype = "xfs".into(),
+                "the file system of vda1 is ext4 by mountlist.txt, but xfs by mount",
+            ),
+            (
+                |f| here(&mut f.fstab)[1].fstype = "xfs".into(),
+                "the file system at /boot is ext4 by mountlist.txt, but xfs by /etc/fstab",
+            ),
+            (
+                |f| {
+                    here(&mut f.mountlist)[1].id = Some(ROOT.into());
+                    here(&mut f.fstab)[1].spec = "/dev/vda1".into();
+                },
+                "have the same UUID",
+            ),
+        ];
+        for (change, text) in cases {
+            let mut f = deb();
+            change(&mut f);
+            refused(&f, &[], "records_disagree", text);
+        }
+    }
+
+    #[test]
+    fn xfs_has_its_limits() {
+        let mut f = labelled();
+        here(&mut f.mountlist)[3].format = "xfs".into();
+        here(&mut f.fstab)[5].fstype = "xfs".into();
+        assert!(open(&made(&f, &[])).contains(&"xfs_features"));
+        here(&mut f.fdisk)[1].parts[0].sectors = 32767;
+        here(&mut f.mountlist)[3].size = RowSize::Kib(16383);
+        refused(&f, &[], "fs_small", "xfs on 16383 KiB");
+        here(&mut f.fdisk)[1].parts[0].sectors = 2_097_152;
+        here(&mut f.mountlist)[3].size = RowSize::Kib(1_048_576);
+        keep(&mut f, "boot/vmlinuz-4.9.0-1 lib/modules/4.9.0-1");
+        refused(&f, &[], "kernel_old", "4.9");
+    }
+
+    #[test]
+    fn a_partition_of_another_system_is_made_empty() {
+        let mut f = ubuefi();
+        vda(&mut f).parts = disk(
+            "/dev/vda",
+            0,
+            TableKind::Gpt,
+            "",
+            &[
+                "1 2048 1562624 EFI System",
+                "2 1564672 31987712 Linux filesystem",
+                "3 33552384 34 Microsoft reserved",
+            ],
+        )
+        .parts;
+        // Reserved is empty by right.
+        assert_eq!(open(&made(&f, &[])), ["efi_entry", "ext_features"]);
+        vda(&mut f).parts[2].kind =
+            super::super::fdisk::PartKind::Gpt("Microsoft basic data".into());
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["efi_entry", "empty_partition", "ext_features"]);
+        assert!(at(&v, "/storage/disks/0/partitions/2/content").is_null());
+        // With a type that can't be made, and no files, too.
+        let mut f = labelled();
+        below(&mut f, "srv", 0);
+        here(&mut f.mountlist)[3].format = "ntfs3".into();
+        here(&mut f.fstab)[5].fstype = "ntfs3".into();
+        let v = made(&f, &["vdb.use=yes"]);
+        assert!(open(&v).contains(&"empty_partition"));
+        below(&mut f, "srv", 1);
+        refused(&f, &[], "fs_unsupported", "ntfs3");
+    }
+
+    /// `rlvm` with `/var` and `/var/log`, whose volume's name has the other's
+    /// in it: Mindi's `grep -w` gives both the first line of fstab.
+    fn two_vars() -> Facts {
+        let mut f = rlvm();
+        let old = group(&mut f).arr_at(&["logical_volumes"])[1].clone();
+        let lvs = [
+            (
+                "root",
+                "c5h20L-RMof-HjoR-2AVL-cOiQ-6du2-fdr27q",
+                410,
+                2000u64,
+            ),
+            ("var", "aaaaaa-RMof-HjoR-2AVL-cOiQ-6du2-fdr27q", 2410, 700),
+            (
+                "var-log",
+                "bbbbbb-RMof-HjoR-2AVL-cOiQ-6du2-fdr27q",
+                3110,
+                700,
+            ),
+        ];
+        let all = group(&mut f).at_mut(&["logical_volumes"]).unwrap();
+        let all = all.as_array_mut().unwrap();
+        all.truncate(1);
+        for (name, id, first, count) in lvs {
+            let mut lv = old.clone();
+            lv.put("name", name);
+            lv.put("id", id);
+            lv.put("size_bytes", count << 22);
+            set(&mut lv, "/segments/0/extent_count", count);
+            set(&mut lv, "/segments/0/stripes/1", first);
+            all.push(lv);
+        }
+        let dev = |lv: &str| format!("/dev/mapper/rl_rocky10--lvm-{lv}");
+        for (lv, id) in [("var", 1), ("var--log", 2)] {
+            let id = format!("11111111-2222-3333-4444-{id:012}");
+            // Both rows have `/var/log`.
+            row(&mut f, &format!("{} /var/log xfs lvm {id}", dev(lv)));
+            here(&mut f.lvm_commands)
+                .volumes
+                .push(volume(&lv.replace("--", "-")));
+        }
+        line(
+            &mut f,
+            &format!("{} /var/log xfs defaults 0", dev("var--log")),
+        );
+        line(&mut f, &format!("{} /var xfs defaults 0", dev("var")));
+        mount(&mut f, &format!("{} /var xfs rw", dev("var")));
+        mount(&mut f, &format!("{} /var/log xfs rw", dev("var--log")));
+        below(&mut f, "var", 50);
+        below(&mut f, "var/log", 5);
+        here(&mut f.fdisk).truncate(1);
+        f.partitions = Found::Absent;
+        f.df = Found::Absent;
+        f.df_inodes = Found::Absent;
+        f
+    }
+
+    #[test]
+    fn a_mount_point_that_mindi_took_from_another_line_is_put_right() {
+        // What fstab mounts where, and which free blocks are whose.
+        let volume_of = |v: &Value, file: &str| {
+            let mut lines = v.arr_at(&["storage", "fstab"]).iter();
+            let line = lines.find(|l| l.get_str("file") == Some(file)).unwrap();
+            let name = line.get_str("resolves_to").unwrap();
+            let mut all = v.arr_at(&["storage", "dm_devices"]).iter();
+            let d = all.find(|d| d.get_str("name") == Some(name)).unwrap();
+            d.str_at(&["dm", "lv"]).unwrap().to_string()
+        };
+        let mut f = two_vars();
+        for log in [true, false] {
+            if !log {
+                // Then fstab alone says it.
+                f.mounts = Found::Absent;
+            }
+            let v = made(&f, &[]);
+            assert_eq!(volume_of(&v, "/var"), "var");
+            assert_eq!(volume_of(&v, "/var/log"), "var-log");
+            let all = v.arr_at(&["mondo", "notes"]).iter();
+            let mut all = all.filter(|n| n.get_str("code") == Some("mount_point"));
+            let text = all.next().and_then(|n| n.get_str("text")).unwrap();
+            let want = "/var/log for rl_rocky10-lvm/var, which was at /var:";
+            assert!(text.contains(want) && all.next().is_none(), "{text}");
+        }
+        // With the line of a swap called `var-swap` before it.
+        for (mount, format) in [("none", "xfs"), ("swap", "swap")] {
+            let mut f = two_vars();
+            let rows = here(&mut f.mountlist).iter_mut();
+            let mut rows = rows.filter(|r| r.device.ends_with("-var"));
+            let row = rows.next().unwrap();
+            (row.mount, row.format) = (mount.into(), format.into());
+            let v = made(&f, &[]);
+            assert_eq!(volume_of(&v, "/var"), "var");
+            assert!(notes(&v).contains(&"mount_point"), "{mount}");
+        }
+        // One that is right gives no note.
+        assert!(!notes(&made(&rlvm(), &[])).contains(&"mount_point"));
+    }
+
+    #[test]
+    fn the_name_of_a_partition_is_no_uuid() {
+        // Mindi puts the value of `PARTUUID=` where the UUID should be, as it
+        // is written in fstab.
+        let part = "0E2EB5C8-0D05-4A6E-9D7B-000000000002";
+        let mut f = ubuefi();
+        here(&mut f.fstab)[0].spec = format!("PARTUUID={part}");
+        here(&mut f.mountlist)[0].id = Some(part.to_lowercase());
+        let s = made(&f, &[]);
+        let c = at(&s, "/storage/disks/0/partitions/1");
+        assert_eq!(c.get_str("uuid"), Some(part.to_lowercase().as_str()));
+        // GRUB's own file has the file system's.
+        assert_eq!(c.str_at(&["content", "uuid"]), Some(UROOT));
+
+        let mut f = ubuefi();
+        here(&mut f.fstab)[0].spec = "PARTLABEL=Root".into();
+        here(&mut f.mountlist)[0].id = Some("Root".into());
+        let c = made(&f, &[]);
+        let c = at(&c, "/storage/disks/0/partitions/1");
+        assert_eq!(c.get_str("partlabel"), Some("Root"));
+        assert_eq!(c.str_at(&["content", "uuid"]), Some(UROOT));
+        assert_eq!(c.str_at(&["content", "label"]), None);
+    }
+
+    #[test]
+    fn a_device_mounted_twice_has_the_place_of_the_system() {
+        // The snap, a bind mount or a second place comes first in both.
+        let mut f = deb();
+        let id = here(&mut f.mountlist)[1].id.clone().unwrap();
+        row(&mut f, &format!("/dev/vda1 /mnt/x ext4 999424 {id}"));
+        here(&mut f.mountlist).rotate_right(1);
+        mount(&mut f, "/dev/vda1 /mnt/x ext4 rw");
+        here(&mut f.mounts).rotate_right(1);
+        let v = made(&f, &[]);
+        let c = at(&v, "/storage/disks/0/partitions/0/content");
+        // It has the files of the system, and so must come back.
+        assert_eq!(c.get_str("type"), Some("ext4"));
+        assert!(c.get_u64("free_blocks").is_some());
+        // `df` has the device under one of its places only.
+        here(&mut f.df)[1].target = "/mnt/x".into();
+        let v = made(&f, &[]);
+        let same = at(&v, "/storage/disks/0/partitions/0/content/free_blocks");
+        assert_eq!(same.as_u64(), c.get_u64("free_blocks"));
+        assert!(same.as_u64().is_some());
+    }
+
+    #[test]
+    fn blocks_and_lists_that_mke2fs_refuses() {
+        // An LV has the sectors of the disk it is on.
+        let mut conf = Mke2fs::default();
+        conf.defaults.insert("blocksize".into(), "1024".into());
+        for (sector, block) in [(512, 1024), (4096, 4096)] {
+            let d = defaults(Some(&conf), "ext4", 1 << 30, sector);
+            assert_eq!(d.block_size, block);
+        }
+        let list = |all: &str| {
+            let mut c = Mke2fs::default();
+            c.defaults.insert("base_features".into(), all.into());
+            defaults(Some(&c), "ext4", 1 << 30, 512)
+        };
+        let good = "has_journal,extent,sparse_super,filetype";
+        assert!(list(good).from_file);
+        for more in ["64bit", "metadata_csum", "resize_inode"] {
+            assert!(list(&format!("{good},{more}")).from_file, "{more}");
+        }
+        for bad in [
+            "has_journal,extent,filetype,resize_inode",
+            "sparse_super,extent,filetype,orphan_file",
+            "has_journal,sparse_super,filetype,64bit",
+        ] {
+            let d = list(bad);
+            assert!(!d.from_file, "{bad}");
+            assert_eq!(d.features, usual("ext4"));
+        }
+        for kind in ["ext2", "ext3", "ext4"] {
+            assert!(sound(kind, &usual(kind)), "{kind}");
+        }
+        assert!(!sound("ext3", &usual("ext4")) && !sound("ext2", &usual("ext3")));
+    }
+
+    #[test]
+    fn what_is_too_small_is_refused() {
+        // vda2 is a swap of 1999872 KiB; `/proc/swaps` has it 4 less.
+        let mut f = deb();
+        vda(&mut f).parts[1].sectors = 78;
+        f.partitions = Found::Absent;
+        f.swaps = Found::Here(Vec::new());
+        refused(&f, &[], "fs_small", "swap on 39 KiB");
+        vda(&mut f).parts[1].sectors = 80;
+        assert_eq!(open(&made(&f, &[])), ["ext_features"]);
+        let mut f = deb();
+        vda(&mut f).parts[0].sectors = 254;
+        here(&mut f.mountlist)[1].size = RowSize::Kib(127);
+        f.partitions = Found::Absent;
+        f.df = Found::Absent;
+        f.df_inodes = Found::Absent;
+        refused(&f, &[], "fs_small", "less than 128 KiB");
+        let mut f = ubuefi();
+        vda(&mut f).parts[0].sectors = 126;
+        here(&mut f.mountlist)[1].size = RowSize::Kib(63);
+        f.partitions = Found::Absent;
+        f.df = Found::Absent;
+        f.df_inodes = Found::Absent;
+        refused(&f, &[], "fs_small", "vfat on 63 KiB");
+    }
+
+    #[test]
+    fn a_label_that_mkfs_fat_refuses() {
+        for bad in ["a.b", "a/b", " a", "a\u{e9}", "a+b", "[a]"] {
+            let mut f = ubuefi();
+            here(&mut f.mountlist)[1].id = Some(bad.into());
+            let l = here(&mut f.fstab)
+                .iter_mut()
+                .find(|l| l.file == "/boot/efi");
+            l.unwrap().spec = format!("LABEL={bad}");
+            refused(&f, &[], "not_understood", "mkfs.fat");
+        }
+        for ok in ["EFI", "a b", "NO NAME", "x-y_z"] {
+            assert!(fat_label(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_smaller_device_has_none_of_the_old_counts() {
+        // 1.8 GiB are in use.
+        refused(
+            &deb(),
+            &["vda3.sectors=2097152"],
+            "usage",
+            "were in use there",
+        );
+        let v = made(&deb(), &["vda3.sectors=8388608"]);
+        let c = at(&v, "/storage/disks/0/partitions/2/content");
+        assert_eq!(c.get_u64("blocks"), Some(1 << 20));
+        for key in ["free_blocks", "reserved_blocks"] {
+            assert_eq!(c.get_u64(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn an_extended_partition_has_no_file_system() {
+        let mut f = deb();
+        vda(&mut f).parts[1].kind = super::super::fdisk::PartKind::Mbr(5);
+        refused(&f, &[], "records_disagree", "an extended partition");
+    }
+
+    #[test]
+    fn auto_is_what_mount_says() {
+        let mut f = deb();
+        here(&mut f.mountlist)[0].format = "auto".into();
+        here(&mut f.fstab)[0].fstype = "auto".into();
+        assert_eq!(content(&f, 0, 2).get_str("type"), Some("ext4"));
+        f.mounts = Found::Absent;
+        refused(&f, &[], "fs_unsupported", "auto");
+    }
+
+    #[test]
+    fn a_device_with_two_rows_is_mounted_where_mount_says() {
+        let mut f = deb();
+        row(&mut f, &format!("/dev/vda1 /mnt/old ext4 999424 {BOOT}"));
+        line(&mut f, &format!("UUID={BOOT} /mnt/old ext4 noauto"));
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["ext_features"]);
+        assert_eq!(
+            at(&v, "/storage/fstab/1/resolves_to").as_str(),
+            Some("vda1")
+        );
+        // Its counts are still found.
+        let c = at(&v, "/storage/disks/0/partitions/0/content");
+        assert_eq!(c.get_u64("reserved_blocks"), Some(12492));
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_read_is_told_of() {
+        let mut f = deb();
+        f.df = Found::Bad(Bad::Unreadable {
+            what: "df".into(),
+            why: "cut off".into(),
+        });
+        let v = made(&f, &[]);
+        let all = v.arr_at(&["mondo", "notes"]);
+        let note = all.iter().find(|n| n.get_str("code") == Some("not_read"));
+        let text = note.unwrap().get_str("text").unwrap();
+        assert!(text.contains("the log's df (cut off)"), "{text}");
+    }
+}

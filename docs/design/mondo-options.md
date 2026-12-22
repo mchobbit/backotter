@@ -1,6 +1,7 @@
 # Mondo Rescue's options in bko-rescue
 
-Status: draft for discussion.  Nothing here is built.  It proposes a
+Status: draft for discussion.  Of all this only `bko-mondo` is built, the
+program that reads Mondo's own backups ("Order of work").  The rest proposes a
 command-line mode for bko-rescue that takes a subset of the options of Mondo
 Rescue's `mondoarchive` and `mondorestore`, so that someone used to Mondo can
 back up and restore with BackOtter without learning a new command line
@@ -191,9 +192,11 @@ the BackOtter stick, points it at them, and gets the machine back.  They need
 no Mondo install and no Mondo boot disk.
 
 What follows about Mondo's formats was read from its source (3.2.2 and a
-snapshot of the 3.3 branch) and checked against one real backup, a Debian 12
-guest's ("The trial by hand", below).  What that backup didn't exercise is
-still from the source alone.
+snapshot of the 3.3 branch) and checked first against one real backup, a Debian
+12 guest's ("The trial by hand", below), then against five more: three of that
+guest in other formats, one of Ubuntu 24.04 and one of Rocky Linux 10
+(mondo-unpack.md, "Results").  All are 3.2.2's.  What none of them had is still
+from the source alone: btrfs, md, lzma, tape and the 3.3 branch, for example.
 
 ### How it fits bko-holt
 
@@ -244,7 +247,9 @@ md RAID is recorded only as an old-style `etc/raidtab`, which Mondo makes from
 `BOOTLOADER.MBR` (446 bytes) is at the archive's top on a BIOS machine.  Its
 bytes 440-443 are the MBR disk signature.
 
-`archives/N.mondoarchive.log` (gzipped) is Mondo's log up to that point.  In the trial
+`archives/0.mondoarchive.log` (gzipped) is Mondo's log up to that point.  Its
+name has a 0 on every medium, and the last medium's is the fullest, so that is
+the one to read.  In the trial
 it held `fdisk -l` (each partition's start, size, type and boot flag, and the
 disk's size and signature) and `df -i` (each filesystem's inode count).
 
@@ -266,7 +271,7 @@ the log.  Without it, `bko-mondo layout` infers:
 | GPT or MBR | GPT for UEFI; for BIOS, ask, offering GPT |
 | partition start, type and flags | new, aligned partitions; types from format and mount point |
 | partitions nothing mounts (BIOS boot, MSR, vendor recovery) | make the BIOS boot partition when GRUB needs one; say the rest aren't in the backup |
-| filesystem features and options | the rescue system's defaults, limited to what the restored system's kernel and GRUB can read |
+| filesystem features and options | a full list, from the restored system's own files or a table, each a guess the user accepts.  The rescue system's defaults can't be used: `load` turns off every feature the layout doesn't list |
 | what the restored system boots with | read from the backup's own files, below |
 
 The machine's own files fill many of the gaps.  Before writing the layout,
@@ -395,9 +400,9 @@ Workarounds the trial needed, none of which changes the format:
 - Mindi's own BusyBox isn't in that source: Debian's `busybox-static`.  The
   ISO's own boot wasn't tried.
 
-Not covered by this trial (mondo-unpack.md, "On the farm", has since added
-star, bzip2, lzop and several media): UEFI, GPT, LVM, btrfs, md, lzma,
-backups from other distributions or older versions, SELinux.
+Not covered by this trial: UEFI, GPT, LVM, star, bzip2, lzop, several media,
+SELinux and other distributions, which have been tried since (mondo-unpack.md,
+"Results"); btrfs, md, lzma and older versions of Mondo, which haven't.
 
 ### First version
 
@@ -445,7 +450,9 @@ Restoring Mondo backups is separate and needs none of the steps above:
    trial by hand", above).
 2. Done, 2026-12-22: `bko-mondo unpack` and `check` (`mondo/`, design and
    results in mondo-unpack.md).  Four real backups restored, one booted.
-3. `bko-mondo layout`: plain partitions, then LVM.
+3. Built, 2026-12-22: `bko-mondo layout`, for plain partitions and LVM (design
+   and results in mondo-layout.md).  Three real backups restored onto blank
+   disks with it, and all three booted.
 4. `bko-store scan` and bko-rescue's screens.
 5. btrfs, then md RAID.
 
@@ -486,8 +493,11 @@ Restoring Mondo backups is separate and needs none of the steps above:
 12. `-Z iso` (files only): restore into filesystems as they are, without
     `load`'s disk stages; what does bko-holt need for that?
 13. How is the restore of a Mondo backup judged?  Recommendation: against the
-    backup's own contents, reported apart from BackOtter's round trips.  This
-    needs the user's approval, as every change to restore output does.
+    backup's own contents, reported apart from BackOtter's round trips.  The
+    user approved `unpack`'s restore output on 2026-12-22; three changes since
+    wait for approval (mondo-unpack.md, "Changed since the approval").  The two whole
+    restores with `layout` (mondo-layout.md, "Restored for real") are newer
+    and need approval of their own, as every change to restore output does.
 14. A Mondo backup of a machine with LUKS: refuse, or offer to restore it
     unencrypted?  Recommendation: refuse in the first version; losing
     encryption must never happen quietly.

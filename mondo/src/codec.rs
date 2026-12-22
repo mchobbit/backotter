@@ -89,8 +89,10 @@ pub const STREAM_MAX: u64 = 16 << 40;
 /// What came after a stream's own end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Tail {
-    /// Zeros only, and this many.  Anything else is an error.
+    /// Zeros only, and this many.
     pub zeros: u64,
+    /// Something else.  Only from `open_set`; everywhere else it's an error.
+    pub other: bool,
 }
 
 /// A compressed stream being read.  An `Ok(0)` from `read` proves nothing
@@ -99,7 +101,7 @@ pub trait Unpack: Read {
     /// # Errors
     ///
     /// The stream was damaged, cut short or over its limit, or bytes other
-    /// than zeros follow it.
+    /// than zeros follow it (but see `open_set`).
     fn finish(self: Box<Self>) -> Result<Tail, String>;
 }
 
@@ -108,11 +110,27 @@ pub trait Unpack: Read {
 /// # Errors
 ///
 /// The program can't be started.  Damage shows in `read` and `finish`.
-pub fn open(
+pub fn open(codec: Codec, input: Range, tools: &Tools, limit: u64) -> io::Result<Box<dyn Unpack>> {
+    start(codec, input, tools, limit, false)
+}
+
+/// As `open`, for a set that is one stream.  Where that is a sound .bz2 one,
+/// as all of star's are, and something follows it, that is no error here but
+/// `Tail::other`: what it is, `after_bzip2` can tell.
+///
+/// # Errors
+///
+/// As `open`.
+pub fn open_set(codec: Codec, input: Range, tools: &Tools) -> io::Result<Box<dyn Unpack>> {
+    start(codec, input, tools, STREAM_MAX, codec == Codec::Bzip2)
+}
+
+fn start(
     codec: Codec,
     mut input: Range,
     tools: &Tools,
     limit: u64,
+    more_is_fine: bool,
 ) -> io::Result<Box<dyn Unpack>> {
     let (program, args): (_, &[&str]) = match codec {
         Codec::Gzip => return Ok(Box::new(Gunzip::new(input, limit))),
@@ -134,6 +152,7 @@ pub fn open(
     input.truncate(end);
     let mut child = Child::start(program, args, input, limit)?;
     child.tail.zeros = whole - end;
+    child.more_is_fine = more_is_fine;
     Ok(Box::new(child))
 }
 
@@ -173,7 +192,6 @@ fn xz_end(input: &Range) -> io::Result<u64> {
 /// The stream's last bytes can themselves be zeros: its end is a magic
 /// number, at any bit, then a CRC of 32 bits.
 fn bzip2_end(input: &Range) -> io::Result<u64> {
-    const MAGIC: u128 = 0x1772_4538_5090;
     let whole = input.left();
     let from = zeros_from(input)?;
     if from == whole {
@@ -190,12 +208,48 @@ fn bzip2_end(input: &Range) -> io::Result<u64> {
         let bits = u128::from_be_bytes(b);
         for pad in 0..8 {
             let empty = bits & ((1 << pad) - 1) == 0;
-            if empty && bits >> (pad + 32) & 0xffff_ffff_ffff == MAGIC {
+            if empty && bits >> (pad + 32) & 0xffff_ffff_ffff == u128::from(BZIP2_END) {
                 return Ok(end);
             }
         }
     }
     Ok(whole)
+}
+
+/// What a .bz2 stream's end begins with, at any bit.
+const BZIP2_END: u64 = 0x1772_4538_5090;
+
+/// What lies behind the .bz2 stream at INPUT's start.  `None`: no end was
+/// found.  Whether the stream is sound is for `bzip2` to say.
+///
+/// # Errors
+///
+/// What the medium gives.
+pub fn after_bzip2(input: &Range) -> io::Result<Option<Range>> {
+    let mut buf = vec![0; 64 << 10];
+    let (mut at, mut bits) = (0u64, 0u64);
+    loop {
+        let n = input.peek(at, &mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        for (i, &b) in buf[..n].iter().enumerate() {
+            bits = bits << 8 | u64::from(b);
+            if (0..8).any(|pad| bits >> pad & 0xffff_ffff_ffff == BZIP2_END) {
+                // Then a CRC of 32 bits, which ends as many bits before a
+                // whole byte.
+                let end = at + i as u64 + 5;
+                // pbzip2 makes a stream of each block; `bzip2` reads on too,
+                // but only where all four of these are right.
+                let mut next = [0; 4];
+                input.peek(end, &mut next)?;
+                if !matches!(next, [b'B', b'Z', b'h', b'1'..=b'9']) {
+                    return Ok(Some(input.from(end)));
+                }
+            }
+        }
+        at += n as u64;
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +298,13 @@ mod tests {
         (out, r.finish())
     }
 
+    fn zero_tail(zeros: u64) -> Tail {
+        Tail {
+            zeros,
+            other: false,
+        }
+    }
+
     /// `bzip2`'s and `xz`'s output for nothing and for "hello".  The first
     /// ends in a CRC of zeros.
     const BZIP2: [&[u8]; 2] = [
@@ -264,7 +325,7 @@ mod tests {
                 p.resize(p.len() + zeros, 0);
                 let zeros = zeros as u64;
                 let got = unpack(Codec::Bzip2, &p);
-                assert_eq!(got, (plain.to_vec(), Ok(Tail { zeros })));
+                assert_eq!(got, (plain.to_vec(), Ok(zero_tail(zeros))));
             }
             for tail in [&b"x"[..], b"\0\0x", b"x\0\0\0", b"\0x\0\0\0\0\0\0"] {
                 let (_, end) = unpack(Codec::Bzip2, &[stream, tail].concat());
@@ -272,6 +333,43 @@ mod tests {
             }
             for n in 0..stream.len() {
                 assert!(unpack(Codec::Bzip2, &stream[..n]).1.is_err(), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_follows_a_whole_set_is_told_and_not_an_error() {
+        if tools().missing(Codec::Bzip2).is_some() {
+            eprintln!("skipped: bzip2 isn't installed");
+            return;
+        }
+        let read = |packed: Vec<u8>| {
+            let input = Range::whole(Arc::new(packed));
+            let rest = after_bzip2(&input).unwrap().map(|r| r.left());
+            let mut r = open_set(Codec::Bzip2, input, &tools()).unwrap();
+            let mut out = Vec::new();
+            let _ = r.read_to_end(&mut out);
+            (out, r.finish().map(|t| t.other), rest)
+        };
+        for (stream, plain) in BZIP2.iter().zip([&b""[..], b"hello"]) {
+            assert_eq!(read(stream.to_vec()), (plain.to_vec(), Ok(false), Some(0)));
+            // One that the pipe can't hold as well: bzip2 reads no further.
+            // A header that isn't one is where bzip2 stops too.
+            let level = [b"BZh\x79", &stream[4..]].concat();
+            let rubbish = b"rubbish".repeat(50_000);
+            for tail in [&b"x"[..], b"\0\0x", &rubbish, b"BZh0", &level] {
+                let n = tail.len() as u64;
+                let got = read([stream, tail].concat());
+                assert_eq!(got, (plain.to_vec(), Ok(true), Some(n)));
+                // As pbzip2 makes them.
+                let got = read([stream, *stream, tail].concat());
+                assert_eq!(got, (plain.repeat(2), Ok(true), Some(n)));
+            }
+            for n in 0..stream.len() {
+                assert!(read(stream[..n].to_vec()).1.is_err(), "{n}");
+                let short = read([&stream[..n], b"x", &stream[n + 1..], b"rubbish"].concat());
+                // Not every bit of a stream has a say in what comes out.
+                assert!(short.1.is_err() || short.0 == plain, "{n}");
             }
         }
     }
@@ -295,7 +393,7 @@ mod tests {
             p.resize(p.len() + zeros, 0);
             let zeros = zeros as u64;
             let got = unpack(Codec::Xz, &p);
-            assert_eq!(got, (b"hello".to_vec(), Ok(Tail { zeros })));
+            assert_eq!(got, (b"hello".to_vec(), Ok(zero_tail(zeros))));
         }
         assert!(
             unpack(Codec::Xz, &[&stream[..], b"YZ\0"].concat())

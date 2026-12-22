@@ -6,6 +6,11 @@ use crate::ids::Ids;
 pub const ACCESS: &[u8] = b"system.posix_acl_access";
 pub const DEFAULT: &[u8] = b"system.posix_acl_default";
 
+/// XFS shows a file's ACLs under these names too, in a form of its own, and
+/// takes them there: on XFS the second is a directory's default ACL as much as
+/// `DEFAULT` is.  Elsewhere they are attributes like any other.
+pub const XFS: [&[u8]; 2] = [b"trusted.SGI_ACL_FILE", b"trusted.SGI_ACL_DEFAULT"];
+
 /// `linux/posix_acl_xattr.h` and `linux/posix_acl.h`.
 const VERSION: u32 = 2;
 const NO_ID: u32 = u32::MAX;

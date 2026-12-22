@@ -1,0 +1,438 @@
+//! Configuration files: mke2fs.conf, shell-like ones, the kernel command
+//! line, `BOOTX64.CSV`, Mondo's own.
+
+use super::NotUnderstood;
+use super::tables::{bad, plain, rows};
+use std::collections::BTreeMap;
+
+/// `NAME=value`.
+pub type Shell = BTreeMap<String, String>;
+/// The words of a kernel command line, in their order.
+pub type Cmdline = Vec<(String, Option<String>)>;
+
+/// Words of a command line, or of one kind in a menu: the kernel takes 2 KiB.
+pub(super) const WORDS_MAX: usize = 4096;
+
+/// `mke2fs.conf`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mke2fs {
+    pub defaults: BTreeMap<String, String>,
+    /// `[fs_types]`: `ext4`, `small` and so on.
+    pub types: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// What `mondorestore.cfg` says of the machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Config {
+    /// `boot-type`: `BIOS` or `UEFI`.
+    pub boot_type: Option<String>,
+    /// `bootloader.device`, `.name` and `.ver`.
+    pub loader_device: Option<String>,
+    pub loader_name: Option<String>,
+    pub loader_version: Option<String>,
+    /// Made with `-z`.
+    pub xattrs: bool,
+}
+
+/// # Errors
+///
+/// As every parser: a line that isn't understood.
+pub fn mondo(text: &[u8]) -> Result<Config, NotUnderstood> {
+    const WHAT: &str = "mondorestore.cfg";
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for row in rows(WHAT, text) {
+        let (n, line) = row?;
+        // A key without a value is one Mondo found nothing for.
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        let value = value.trim_ascii();
+        if seen.insert(key, value).is_some_and(|old| old != value) {
+            return Err(bad(WHAT, n, line));
+        }
+    }
+    let get = |key| seen.get(key).filter(|v| !v.is_empty());
+    let text = |key| get(key).map(|&v| v.to_owned());
+    let yes = |v: &&str| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1");
+    Ok(Config {
+        boot_type: text("boot-type"),
+        loader_device: text("bootloader.device"),
+        loader_name: text("bootloader.name"),
+        loader_version: text("bootloader.ver"),
+        xattrs: get("xattr").is_some_and(yes),
+    })
+}
+
+/// The first of two values with one name counts, as for mke2fs.
+///
+/// # Errors
+///
+/// As `mondo`.
+pub fn mke2fs(text: &[u8]) -> Result<Mke2fs, NotUnderstood> {
+    const WHAT: &str = "/etc/mke2fs.conf";
+    let mut out = Mke2fs::default();
+    let mut section = "";
+    // The group a line is in: `ext4 = {`.
+    let mut group: Option<&str> = None;
+    for row in rows(WHAT, text) {
+        let (n, line) = row?;
+        let fault = || bad(WHAT, n, line);
+        if line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[') {
+            if group.is_some() {
+                return Err(fault());
+            }
+            section = name.strip_suffix(']').ok_or_else(fault)?;
+            continue;
+        }
+        if line == "}" {
+            group.take().ok_or_else(fault)?;
+            continue;
+        }
+        let (name, value) = line.split_once('=').ok_or_else(fault)?;
+        let (name, value) = (name.trim_ascii(), value.trim_ascii());
+        if name.is_empty() || section.is_empty() {
+            return Err(fault());
+        }
+        if value == "{" {
+            if group.replace(name).is_some() {
+                return Err(fault());
+            }
+            continue;
+        }
+        let value = match value.strip_prefix('"') {
+            Some(v) => v.strip_suffix('"').ok_or_else(fault)?,
+            None => value,
+        };
+        let values = match (section, group) {
+            ("defaults", None) => &mut out.defaults,
+            ("fs_types", Some(g)) => out.types.entry(g.to_owned()).or_default(),
+            // `[options]`, `[devices]`: of no use here.
+            _ => continue,
+        };
+        values
+            .entry(name.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    match group {
+        Some(g) => Err(bad(WHAT, 0, format!("{g} has no end"))),
+        None => Ok(out),
+    }
+}
+
+/// os-release, `/etc/default/grub` and the like: quotes as in the shell,
+/// nothing expanded.  WHAT is the file's name, for the error.
+///
+/// # Errors
+///
+/// As `mondo`.
+pub fn shell(what: &str, text: &[u8]) -> Result<Shell, NotUnderstood> {
+    let mut out = Shell::new();
+    for row in rows(what, text) {
+        let (n, line) = row?;
+        let pair = line.split_once('=').filter(|(name, _)| {
+            let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            !name.is_empty()
+                && name.bytes().all(ok)
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+        });
+        let pair = pair.and_then(|(name, v)| Some((name, shell_value(v)?)));
+        let (name, value) = pair.ok_or_else(|| bad(what, n, line))?;
+        out.insert(name.into(), value);
+    }
+    Ok(out)
+}
+
+/// One word with its quotes, and perhaps a comment after it.  A command in
+/// it, between backticks or `$(` and `)`, stays as text, with all there is on the line.
+fn shell_value(text: &str) -> Option<String> {
+    let command = text.contains('`') || text.contains("$(");
+    if command && !text.starts_with(['"', '\'']) {
+        return Some(text.into());
+    }
+    let (value, rest) = if let Some(inner) = text.strip_prefix('\'') {
+        let (v, rest) = inner.split_once('\'')?;
+        (v.to_owned(), rest)
+    } else if let Some(inner) = text.strip_prefix('"') {
+        // A command can have quotes of its own.
+        let end = if command {
+            inner.rfind('"')
+        } else {
+            closing(inner)
+        }?;
+        (unquote(&inner[..end]), &inner[end + 1..])
+    } else {
+        let (v, rest) = text.split_at(text.find([' ', '\t']).unwrap_or(text.len()));
+        if v.contains(['"', '\'', '\\', ';', '|', '&', '<', '>', '(', ')']) {
+            return None;
+        }
+        (v.to_owned(), rest)
+    };
+    let after = rest.trim_ascii_start();
+    let nothing = after.is_empty() || after.starts_with('#') && after.len() < rest.len();
+    nothing.then_some(value)
+}
+
+/// Where the next `"` without a backslash is.
+fn closing(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if c == '"' && !escaped {
+            return Some(i);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    None
+}
+
+/// Inside `"`, a backslash only counts before these four.
+fn unquote(text: &str) -> String {
+    let mut out = String::new();
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        match it.peek() {
+            Some(&n @ ('\\' | '"' | '$' | '`')) if c == '\\' => {
+                out.push(n);
+                it.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The kernel's own reading: words by white space, `"` around a value or
+/// around the whole word.
+///
+/// # Errors
+///
+/// As `mondo`, and a quote without its end.
+pub fn cmdline(what: &str, text: &[u8]) -> Result<Cmdline, NotUnderstood> {
+    let mut out = Cmdline::new();
+    for row in rows(what, text) {
+        let (n, line) = row?;
+        out.extend(kernel_words(line).ok_or_else(|| bad(what, n, line))?);
+        if out.len() > WORDS_MAX {
+            return Err(bad(what, n, "it has too many words"));
+        }
+    }
+    Ok(out)
+}
+
+fn kernel_words(line: &str) -> Option<Cmdline> {
+    let mut out = Cmdline::new();
+    let mut quoted = false;
+    let ends = |c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_ascii_whitespace()
+    };
+    for w in line.split(ends).filter(|w| !w.is_empty()) {
+        out.push(kernel_word(w)?);
+    }
+    (!quoted).then_some(out)
+}
+
+pub(super) fn kernel_word(word: &str) -> Option<(String, Option<String>)> {
+    let bare = |s: &str| {
+        let s = match s.strip_prefix('"') {
+            Some(inner) => inner.strip_suffix('"').unwrap_or(inner),
+            None => s,
+        };
+        s.to_owned()
+    };
+    if word.starts_with('"') {
+        let word = bare(word);
+        return Some(match word.split_once('=') {
+            Some((k, v)) => (k.into(), Some(v.into())),
+            None => (word, None),
+        })
+        .filter(|(k, _)| !k.is_empty());
+    }
+    let (key, value) = match word.split_once('=') {
+        Some((k, v)) => (k, Some(bare(v))),
+        None => (word, None),
+    };
+    (!key.is_empty()).then(|| (key.into(), value))
+}
+
+/// `BOOTX64.CSV`: file and label of each line.
+///
+/// # Errors
+///
+/// As `mondo`, and bytes that aren't UTF-16.
+pub fn boot_csv(bytes: &[u8]) -> Result<Vec<(String, String)>, NotUnderstood> {
+    const WHAT: &str = "BOOTX64.CSV";
+    let no = |n, text: &str| Err(bad(WHAT, n, text));
+    let units = bytes
+        .chunks(2)
+        .map(|b| u16::from(b[0]) | u16::from(*b.get(1).unwrap_or(&0)) << 8);
+    let text: Result<String, _> = char::decode_utf16(units).collect();
+    let text = match text {
+        Ok(t) if bytes.len() % 2 == 0 => t,
+        _ => return no(0, "it isn't UTF-16"),
+    };
+    let mut out = Vec::new();
+    // Some end with a NUL, as a C string.
+    let text = text.trim_start_matches('\u{feff}').trim_end_matches('\0');
+    for (n, line) in (1..).zip(text.lines()) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split(',');
+        match (fields.next(), fields.next()) {
+            (Some(file), Some(label)) if plain(line) && !file.is_empty() => {
+                out.push((file.into(), label.into()));
+            }
+            _ => return no(n, line),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Small;
+    use crate::layout::gather::fixture;
+
+    fn file(name: &str, path: &str) -> Vec<u8> {
+        match &fixture::load(name).files[path] {
+            Small::Bytes(b) => b.clone(),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mondos_own_configuration() {
+        let c = mondo(b"boot-type UEFI\nbootloader.ver \nbootloader.name GRUB\nxattr TRUE\nx\n")
+            .unwrap();
+        assert_eq!(c.boot_type.as_deref(), Some("UEFI"));
+        assert_eq!((c.loader_version, c.loader_device), (None, None));
+        assert_eq!((c.loader_name.as_deref(), c.xattrs), (Some("GRUB"), true));
+        assert!(mondo(b"boot-type BIOS\nboot-type BIOS\n").is_ok());
+        let e = mondo(b"boot-type BIOS\nboot-type UEFI\n").unwrap_err();
+        assert_eq!((&e.what[..], e.line), ("mondorestore.cfg", 2));
+        assert!(mondo(b"boot-type \xff\n").is_err());
+    }
+
+    #[test]
+    fn mke2fs_conf_as_mke2fs_reads_it() {
+        let m = mke2fs(&file("deb", "etc/mke2fs.conf")).unwrap();
+        let base = "sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr";
+        assert_eq!(m.defaults["base_features"], base);
+        assert_eq!(
+            (&m.defaults["blocksize"][..], &m.defaults["inode_size"][..]),
+            ("4096", "256")
+        );
+        assert!(m.types["ext4"]["features"].starts_with("has_journal,extent,"));
+        assert_eq!(m.types["small"]["blocksize"], "1024");
+
+        let odd =
+            b"; x\n# y\n[options]\nproceed_delay = 1\n[defaults]\n\ta = 1\n a = 2\n[fs_types]\n\
+                    t = {\nf = \"x, y\"\n}\nt = {\ng = 1\n}\n";
+        let m = mke2fs(odd).unwrap();
+        assert_eq!((&m.defaults["a"][..], m.defaults.len()), ("1", 1));
+        assert_eq!(
+            (&m.types["t"]["f"][..], &m.types["t"]["g"][..]),
+            ("x, y", "1")
+        );
+        for bad in [
+            "a = 1",
+            "[defaults",
+            "[x]\na",
+            "[x]\n}",
+            "[x]\na = {\nb = {\n}\n}",
+            "[x]\na = {",
+            "[x]\na = {\n[y]",
+            "[x]\na = \"b",
+        ] {
+            assert!(mke2fs(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shell_files_are_unquoted_and_not_expanded() {
+        let of = |v: &str| {
+            let text = format!("A={v}\n");
+            shell("x", text.as_bytes()).map(|mut s| s.remove("A").unwrap())
+        };
+        for (raw, value) in [
+            ("", ""),
+            ("a", "a"),
+            ("\"a b\"", "a b"),
+            ("'a \"b\" \\'", "a \"b\" \\"),
+            ("\"a\\\"b\\$c\\\\d\\e\"", "a\"b$c\\d\\e"),
+            ("a # b", "a"),
+            ("\"a\" # b", "a"),
+            ("a#b", "a#b"),
+            ("$x", "$x"),
+            (
+                "`lsb_release -i -s 2> /dev/null || echo Debian`",
+                "`lsb_release -i -s 2> /dev/null || echo Debian`",
+            ),
+            ("$(sed 's, .*$,,g' /etc/x)", "$(sed 's, .*$,,g' /etc/x)"),
+            ("\"$(sed \"s, x,\" /etc/x)\"", "$(sed \"s, x,\" /etc/x)"),
+        ] {
+            assert_eq!(of(raw).as_deref(), Ok(value), "{raw}");
+        }
+        for bad in [
+            "a b", "\"a", "'a", "\"a\"b", "a;b", "a\"b\"", "a\\ b", "a|b",
+        ] {
+            assert_eq!(of(bad).unwrap_err().line, 1, "{bad}");
+        }
+        for bad in ["A", "export A=b", "1A=b", "=b", "A =b", "A-B=c"] {
+            assert!(shell("x", bad.as_bytes()).is_err(), "{bad}");
+        }
+        let twice = shell("x", b"# c\n\nA=1\nA=2\n").unwrap();
+        assert_eq!((&twice["A"][..], twice.len()), ("2", 1));
+
+        let os = shell("x", &file("ubuefi", "usr/lib/os-release")).unwrap();
+        assert_eq!((&os["ID"][..], &os["VERSION_ID"][..]), ("ubuntu", "24.04"));
+        let grub = shell("x", &file("ubuefi", "etc/default/grub")).unwrap();
+        assert!(grub["GRUB_DISTRIBUTOR"].starts_with("`( . /etc/os-release;"));
+    }
+
+    #[test]
+    fn the_kernels_command_line() {
+        let one = |l: &str| cmdline("x", l.as_bytes());
+        let pair = |k: &str, v: Option<&str>| (k.to_owned(), v.map(str::to_owned));
+        assert_eq!(
+            one("root=UUID=a ro  x=\"b c\" \"y=d e\" z= \"q r\"\n").unwrap(),
+            [
+                pair("root", Some("UUID=a")),
+                pair("ro", None),
+                pair("x", Some("b c")),
+                pair("y", Some("d e")),
+                pair("z", Some("")),
+                pair("q r", None),
+            ]
+        );
+        assert_eq!(one("# a comment\n\nro\nquiet\n").unwrap().len(), 2);
+        for bad in ["x=\"b c", "=b", "\"\"", "a\u{1b}"] {
+            assert!(one(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_label_of_a_boot_entry() {
+        let real = file("ubuefi", "boot/efi/EFI/ubuntu/BOOTX64.CSV");
+        let ubuntu = ("shimx64.efi".to_owned(), "Ubuntu".to_owned());
+        assert_eq!(boot_csv(&real).unwrap(), std::slice::from_ref(&ubuntu));
+        let marked = [&[0xff, 0xfe], &real[..]].concat();
+        assert_eq!(boot_csv(&marked).unwrap(), [ubuntu]);
+        let utf16 = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(boot_csv(&utf16("a,b\r\n\r\nc,d,e\0")).unwrap().len(), 2);
+        assert!(boot_csv(&[]).unwrap().is_empty());
+        assert!(boot_csv(&real[..real.len() - 1]).is_err());
+        assert!(boot_csv(&[0, 0xd8]).is_err());
+        for bad in ["a", ",b", "a,b\u{1b}[2J"] {
+            assert!(boot_csv(&utf16(bad)).is_err(), "{bad}");
+        }
+        // In the bytes of another encoding it makes no sense.
+        assert!(boot_csv(b"shimx64.efi,Ubuntu").is_err());
+    }
+}

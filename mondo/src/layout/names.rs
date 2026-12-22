@@ -1,0 +1,293 @@
+//! Which names of the file lists matter, and how much is below a directory.
+
+use std::collections::BTreeMap;
+
+/// Without the first slash, everywhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    /// Those the filter wants, and the last set each is in (`None`: it is a
+    /// big file).
+    pub kept: BTreeMap<String, Option<u32>>,
+    /// How many names are below each directory asked for (`""` is `/`).  A
+    /// name counts once, for the deepest; `lost+found` doesn't count.
+    pub below: BTreeMap<String, u64>,
+}
+
+const MIB: u64 = 1 << 20;
+/// The loaders on the ESP, all together.
+pub(super) const LOADERS_MAX: u64 = 16 * MIB;
+
+/// Names that are wanted for being there.
+const THERE: [&str; 9] = [
+    "ostree",
+    "etc/multipath.conf",
+    "etc/zfs/zpool.cache",
+    "usr/bin/dracut",
+    "usr/lib/dracut/dracut-init.sh",
+    "usr/sbin/mkinitramfs",
+    "usr/share/initramfs-tools/hooks",
+    "usr/lib64/ld-linux-x86-64.so.2",
+    "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+];
+
+/// And for what is in them.
+const SMALL: [&str; 14] = [
+    "etc/fstab",
+    "etc/os-release",
+    "usr/lib/os-release",
+    "etc/hostname",
+    "etc/crypttab",
+    "etc/mdadm.conf",
+    "etc/mdadm/mdadm.conf",
+    "etc/raidtab",
+    "etc/default/grub",
+    "etc/kernel/cmdline",
+    "etc/selinux/config",
+    "etc/initramfs-tools/conf.d/resume",
+    "etc/lvm/devices/system.devices",
+    "etc/mke2fs.conf",
+];
+
+/// Whether the filter keeps NAME.
+pub fn wanted(name: &[u8]) -> bool {
+    let below = |dir: &[u8]| name.strip_prefix(dir).is_some_and(|r| !r.is_empty());
+    let child = |dir: &[u8]| {
+        let rest = name.strip_prefix(dir);
+        rest.is_some_and(|r| !r.is_empty() && !r.contains(&b'/'))
+    };
+    below(b"boot/")
+        || below(b"efi/")
+        || child(b"usr/lib/modules/")
+        || child(b"lib/modules/")
+        || child(b"etc/lvm/backup/")
+        || THERE.iter().chain(&SMALL).any(|n| n.as_bytes() == name)
+}
+
+/// The most bytes of NAME that are read, if what is in it matters.
+pub(super) fn small(name: &str) -> Option<u64> {
+    let child = |dir: &str| name.strip_prefix(dir).filter(|r| !r.contains('/'));
+    if matches!(name, "boot/grub/grub.cfg" | "boot/grub2/grub.cfg") {
+        return Some(4 * MIB);
+    }
+    let entry = child("boot/loader/entries/").is_some_and(|n| n.strip_suffix(".conf").is_some());
+    let volumes = child("etc/lvm/backup/").is_some();
+    let on_esp = esp(name)
+        .and_then(|(_, path)| vendor(path))
+        .is_some_and(|(_, file)| {
+            ["bootx64.csv", "grub.cfg"]
+                .iter()
+                .any(|n| file.eq_ignore_ascii_case(n))
+        });
+    (entry || volumes || on_esp || SMALL.contains(&name)).then_some(MIB)
+}
+
+/// The ESP's mount point that NAME is below the `EFI/` of, and its path from
+/// there: `boot/efi` and `EFI/ubuntu/shimx64.efi`.
+pub(super) fn esp(name: &str) -> Option<(&'static str, &str)> {
+    ["boot/efi", "efi", "boot"].into_iter().find_map(|mount| {
+        let path = name.strip_prefix(mount)?.strip_prefix('/')?;
+        let (top, rest) = path.split_once('/')?;
+        // `/boot/efi` is a mount point, and not the `EFI/` of an ESP at `/boot`.
+        let taken = mount == "boot" && top == "efi";
+        (top.eq_ignore_ascii_case("efi") && !taken && !rest.is_empty()).then_some((mount, path))
+    })
+}
+
+/// Of `EFI/ubuntu/grub.cfg`: `ubuntu` and `grub.cfg`.
+pub(super) fn vendor(path: &str) -> Option<(&str, &str)> {
+    let (dir, file) = path.split_once('/')?.1.split_once('/')?;
+    (!file.contains('/')).then_some((dir, file))
+}
+
+/// Whether PATH on an ESP is one of the loaders that are compared.
+pub(super) fn is_loader(path: &str) -> bool {
+    let file = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let program = file.strip_suffix(".efi").is_some();
+    program && (file.starts_with("shim") || file.starts_with("grub"))
+        || matches!(&file[..], "bootx64.efi" | "bootmgfw.efi")
+}
+
+/// Counts names for the deepest of some directories.
+pub(super) struct Counter(BTreeMap<Vec<u8>, u64>);
+
+impl Counter {
+    /// DIRS without slashes at either end; `/`, `/usr`, `/etc` and `/var`
+    /// always count.
+    pub(super) fn new(dirs: impl IntoIterator<Item = String>) -> Self {
+        let own = ["", "usr", "etc", "var"].map(String::from);
+        let all = dirs.into_iter().chain(own);
+        Self(all.map(|d| (d.into_bytes(), 0)).collect())
+    }
+
+    pub(super) fn add(&mut self, name: &[u8]) {
+        let mut dir = name;
+        while let Some(i) = dir.iter().rposition(|&b| b == b'/') {
+            dir = &dir[..i];
+            if self.count(dir, name) {
+                return;
+            }
+        }
+        if !name.is_empty() {
+            self.count(b"", name);
+        }
+    }
+
+    fn count(&mut self, dir: &[u8], name: &[u8]) -> bool {
+        let Some(n) = self.0.get_mut(dir) else {
+            return false;
+        };
+        // mkfs makes it, not a user.
+        let rest = &name[dir.len()..];
+        let made = rest.strip_prefix(b"/").unwrap_or(rest) == b"lost+found";
+        *n += u64::from(!made);
+        true
+    }
+
+    pub(super) fn done(self) -> BTreeMap<String, u64> {
+        let text = |d: Vec<u8>| String::from_utf8_lossy(&d).into_owned();
+        self.0.into_iter().map(|(d, n)| (text(d), n)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_filter_takes_names_whole() {
+        for name in [
+            "boot/vmlinuz-6.1.0-58-amd64",
+            "boot/efi/EFI/ubuntu/shimx64.efi",
+            "efi/EFI",
+            "ostree",
+            "usr/lib/modules/6.1.0-58-amd64",
+            "lib/modules/6.1.0",
+            "etc/lvm/backup/rl_rocky10-lvm",
+            "etc/fstab",
+            "etc/multipath.conf",
+            "usr/bin/dracut",
+        ] {
+            assert!(wanted(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "",
+            "boot",
+            "boot/",
+            "bootx/a",
+            "usr/share/doc/grub-common/examples/grub.cfg",
+            "usr/lib/modules",
+            "usr/lib/modules/6.1.0/kernel",
+            "etc/lvm/backup",
+            "etc/lvm/backup/a/b",
+            "etc/fstab.d",
+            "etc/fstab2",
+            "home/etc/fstab",
+            "/etc/fstab",
+            "ostree/repo",
+        ] {
+            assert!(!wanted(name.as_bytes()), "{name}");
+        }
+        assert!(wanted(b"boot/\xff"));
+    }
+
+    #[test]
+    fn what_is_read_and_how_much_of_it() {
+        assert_eq!(small("boot/grub2/grub.cfg"), Some(4 << 20));
+        for name in [
+            "etc/fstab",
+            "etc/lvm/backup/vg0",
+            "boot/loader/entries/a.conf",
+            "boot/efi/EFI/ubuntu/grub.cfg",
+            "boot/efi/EFI/ubuntu/BOOTX64.CSV",
+            "efi/efi/Rocky/bootx64.csv",
+        ] {
+            assert_eq!(small(name), Some(1 << 20), "{name}");
+        }
+        for name in [
+            "boot/grub/fonts/unicode.pf2",
+            "boot/loader/entries.srel",
+            "boot/loader/entries/a.conf/b",
+            "boot/efi/EFI/ubuntu/x/grub.cfg",
+            "boot/efi/EFI/grub.cfg",
+            "usr/bin/dracut",
+        ] {
+            assert_eq!(small(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_esp_and_what_is_on_it() {
+        let ubuntu = "EFI/ubuntu/shimx64.efi";
+        assert_eq!(
+            esp("boot/efi/EFI/ubuntu/shimx64.efi"),
+            Some(("boot/efi", ubuntu))
+        );
+        assert_eq!(esp("efi/EFI/ubuntu/shimx64.efi"), Some(("efi", ubuntu)));
+        assert_eq!(esp("boot/EFI/ubuntu/shimx64.efi"), Some(("boot", ubuntu)));
+        assert_eq!(esp("boot/efi/efi/x"), Some(("boot/efi", "efi/x")));
+        for name in [
+            "boot/efi",
+            "boot/efi/EFI",
+            "boot/efi/EFI/",
+            "boot/efi/x",
+            "boot/grub/x",
+            "EFI/a/b",
+        ] {
+            assert_eq!(esp(name), None, "{name}");
+        }
+        assert_eq!(vendor(ubuntu), Some(("ubuntu", "shimx64.efi")));
+        assert_eq!(vendor("EFI/a"), None);
+        for name in [
+            ubuntu,
+            "EFI/BOOT/BOOTX64.EFI",
+            "EFI/Microsoft/Boot/bootmgfw.efi",
+            "EFI/a/GRUBX64.EFI",
+        ] {
+            assert!(is_loader(name), "{name}");
+        }
+        for name in [
+            "EFI/BOOT/fbx64.efi",
+            "EFI/ubuntu/grub.cfg",
+            "EFI/shim.efi/x",
+        ] {
+            assert!(!is_loader(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_counts_once_for_the_deepest_directory() {
+        let mut c = Counter::new([
+            "boot".into(),
+            "boot/efi".into(),
+            "srv".into(),
+            String::new(),
+        ]);
+        for name in [
+            "",
+            "bin",
+            "boot",
+            "boot/vmlinuz",
+            "boot/lost+found",
+            "boot/efi",
+            "boot/efi/EFI",
+            "boot/efi/EFI/a",
+            "lost+found",
+            "lost+found/#12",
+            "srv",
+            "srv/lost+found",
+            "usr/lib/x",
+            "home/a/b",
+        ] {
+            c.add(name.as_bytes());
+        }
+        let n = c.done();
+        let of = |d: &str| n[d];
+        assert_eq!((of("boot/efi"), of("boot"), of("srv")), (2, 2, 0));
+        // bin, boot, #12, srv, b.
+        assert_eq!((of(""), of("usr"), of("etc"), of("var")), (5, 1, 0, 0));
+    }
+}

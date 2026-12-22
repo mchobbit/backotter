@@ -1,0 +1,2 @@
+d boot/efi/EFI/rocky
+l etc/os-release

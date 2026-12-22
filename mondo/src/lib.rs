@@ -21,6 +21,7 @@ pub mod json;
 pub mod links;
 pub mod report;
 pub mod set;
+pub mod sha256;
 pub mod source;
 
 // The readers.
@@ -33,6 +34,10 @@ pub mod md5;
 pub mod media;
 pub mod slices;
 pub mod star;
+
+/// From a backup's records to a layout for `bko-holt load`:
+/// docs/design/mondo-layout.md.
+pub mod layout;
 
 // The target's side, and the command line.
 pub mod acl;

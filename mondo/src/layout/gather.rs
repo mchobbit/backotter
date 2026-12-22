@@ -1,0 +1,373 @@
+//! All that is known of a backup, unparsed.
+
+use super::logfile::{self, Log};
+use super::names::{self, Counter, LOADERS_MAX, esp, is_loader, wanted};
+use super::{Names, Note, Small, mountlist, tables};
+use crate::codec::Tools;
+use crate::gzip::Gunzip;
+use crate::media::{IS_DIR, Media, SetFile};
+use crate::report::Refusal;
+use crate::sha256;
+use crate::slices::is_device;
+use crate::source::Range;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufReader, Read};
+use std::sync::Arc;
+
+/// Of the log, unpacked.
+const LOG_MAX: u64 = 1 << 30;
+/// What the filter may keep: names, and their bytes.
+const KEPT_MAX: usize = 64 << 10;
+const KEPT_BYTES_MAX: usize = 16 << 20;
+const FILES_MAX: usize = 256;
+const FILES_BYTES_MAX: u64 = 32 << 20;
+const GROUPS_MAX: usize = 64;
+
+/// `facts::read` takes it apart; a test can build one from fixtures without
+/// any media.
+#[derive(Debug, Clone, Default)]
+pub struct Backup {
+    pub serial: Option<String>,
+    pub made: Option<String>,
+    /// By their names in `images/all.tar.gz`, `tmp/mountlist.txt`.
+    pub records: BTreeMap<String, Small>,
+    pub log: Log,
+    pub names: Names,
+    /// By path without the first slash, `etc/fstab`.
+    pub files: BTreeMap<String, Small>,
+    /// The loaders on the ESP, by the same paths: size and SHA-256.
+    pub loaders: BTreeMap<String, (u64, String)>,
+    /// Names on the ESP that are empty directories: the file lists don't
+    /// tell those from files.
+    pub dirs: BTreeSet<String>,
+    pub notes: Vec<Note>,
+}
+
+/// A missing or damaged log is no refusal, only a note.
+///
+/// # Errors
+///
+/// A file list that can't be read, or too many names.
+pub fn backup(media: &Media, tools: &Tools) -> Result<Backup, Refusal> {
+    let mut b = Backup {
+        serial: media.serial.clone(),
+        made: media.records.made.clone(),
+        records: media.record_files.clone(),
+        ..Backup::default()
+    };
+    match log(media) {
+        Ok(l) => b.log = l,
+        Err(text) => b.notes.push(Note {
+            code: "no_log",
+            text,
+        }),
+    }
+    b.names.kept = kept(media)?;
+    let files: Vec<_> = small(&b.names)?;
+    b.files = media.small_files(tools, &b.names, &files, FILES_BYTES_MAX);
+    // `None` for what can't be a directory with nothing in it.
+    let maybe: Vec<_> = leaves(&b.names).map(|n| (n.to_owned(), 0)).collect();
+    let maybe = media.small_files(tools, &b.names, &maybe, 0).into_iter();
+    let empty = maybe.filter(|(_, s)| *s == Small::Unreadable(IS_DIR.into()));
+    b.dirs = empty.map(|(n, _)| n).collect();
+    b.loaders = loaders(media, tools, &b.names);
+    let mut counter = Counter::new(mount_points(&b));
+    each_name(media, |n, _| {
+        counter.add(n);
+        Ok(())
+    })?;
+    b.names.below = counter.done();
+    Ok(b)
+}
+
+/// The log's sections, or why there are none.
+fn log(media: &Media) -> Result<Log, String> {
+    let place = media
+        .log
+        .as_ref()
+        .ok_or("Mondo's log isn't in the backup")?;
+    let read = || -> io::Result<Log> {
+        let r = Range::whole(Arc::new(media.file(place)?));
+        let mut head = [0; 2];
+        let packed = r.peek(0, &mut head)? == 2 && head == [0x1f, 0x8b];
+        if packed {
+            logfile::read(&mut BufReader::new(Gunzip::new(r, LOG_MAX)))
+        } else {
+            logfile::read(&mut BufReader::new(r.take(LOG_MAX)))
+        }
+    };
+    read().map_err(|e| format!("Mondo's log can't be read, so nothing of it is used: {e}"))
+}
+
+/// Every name in the file lists and of the big files, without its first
+/// slash, and its set.
+fn each_name(
+    media: &Media,
+    mut f: impl FnMut(&[u8], Option<u32>) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    let unreadable = |s: &SetFile, e: &str| {
+        let text = format!("the file list of set {} can't be read: {e}", s.number);
+        Refusal::new("unreadable", text)
+    };
+    for s in &media.sets {
+        // Without it nobody knows what is in the set: not what `Absent` is
+        // to mean anywhere.
+        let names = media.names(s).map_err(|e| unreadable(s, &e))?;
+        for n in names.ok_or_else(|| unreadable(s, "it is missing"))? {
+            f(n.strip_prefix(b"/").unwrap_or(&n), Some(s.number))?;
+        }
+    }
+    for b in media.bigs.iter().filter(|b| !is_device(&b.info.name)) {
+        let n = &b.info.name;
+        f(n.strip_prefix(b"/").unwrap_or(n), None)?;
+    }
+    Ok(())
+}
+
+fn kept(media: &Media) -> Result<BTreeMap<String, Option<u32>>, Refusal> {
+    let mut kept = BTreeMap::new();
+    let mut bytes = 0;
+    each_name(media, |n, set| {
+        if !wanted(n) {
+            return Ok(());
+        }
+        bytes += n.len();
+        // A name that isn't UTF-8 is none that is looked for.
+        kept.insert(String::from_utf8_lossy(n).into_owned(), set);
+        if kept.len() > KEPT_MAX || bytes > KEPT_BYTES_MAX {
+            let text = "the file lists have more names below /boot than any system";
+            return Err(Refusal::new("not_understood", text));
+        }
+        Ok(())
+    })?;
+    Ok(kept)
+}
+
+/// The files to read, and the most of each.
+fn small(names: &Names) -> Result<Vec<(String, u64)>, Refusal> {
+    let sized = |n: &String| Some((n.clone(), names::small(n)?));
+    let files: Vec<_> = names.kept.keys().filter_map(sized).collect();
+    let groups = files
+        .iter()
+        .filter(|(n, _)| n.starts_with("etc/lvm/backup/"));
+    if files.len() > FILES_MAX || groups.count() > GROUPS_MAX {
+        let text = "the system has more loader entries or volume groups than can be read";
+        return Err(Refusal::new("not_understood", text));
+    }
+    Ok(files)
+}
+
+/// The names on an ESP that nothing is below and that have no suffix.
+fn leaves(names: &Names) -> impl Iterator<Item = &str> {
+    let all = names.kept.keys().map(String::as_str);
+    let bare = |n: &str| !n.rsplit('/').next().unwrap_or_default().contains('.');
+    all.filter(move |n| esp(n).is_some() && bare(n) && !has_children(names, n))
+}
+
+/// Whether NAME is a directory by the names alone.
+pub(super) fn has_children(names: &Names, name: &str) -> bool {
+    let below = format!("{name}/");
+    let next = names.kept.range(below.clone()..).next();
+    next.is_some_and(|(n, _)| n.starts_with(&below))
+}
+
+fn loaders(media: &Media, tools: &Tools, names: &Names) -> BTreeMap<String, (u64, String)> {
+    let on_esp = names
+        .kept
+        .keys()
+        .filter(|n| esp(n).is_some_and(|(_, path)| is_loader(path)));
+    let wanted: Vec<_> = on_esp.map(|n| (n.clone(), LOADERS_MAX)).collect();
+    let files = media.small_files(tools, names, &wanted, LOADERS_MAX);
+    let sum = |(n, s)| match s {
+        Small::Bytes(b) => Some((n, (b.len() as u64, sha256::hex(&b)))),
+        Small::Absent | Small::Unreadable(_) => None,
+    };
+    files.into_iter().filter_map(sum).collect()
+}
+
+/// Of fstab, the mountlist and `mount` in the log, as far as they can be
+/// read: a bad one of the first two stops the run later, with its line.
+fn mount_points(b: &Backup) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    let fstab = [b.files.get("etc/fstab"), b.records.get("etc/fstab")];
+    let fstab = fstab.into_iter().flatten().find_map(|s| match s {
+        Small::Bytes(b) => Some(b),
+        _ => None,
+    });
+    if let Some(Ok(lines)) = fstab.map(|b| tables::fstab(b)) {
+        all.extend(lines.into_iter().map(|l| l.file));
+    }
+    if let Some(Small::Bytes(rows)) = b.records.get("tmp/mountlist.txt") {
+        all.extend(
+            mountlist::parse(rows)
+                .into_iter()
+                .flatten()
+                .map(|r| r.mount),
+        );
+    }
+    // One made by hand is only in the log.  What isn't on a device (`/proc`,
+    // a share) keeps its files with the file system above it.
+    if let Some(Ok(mounts)) = b.log.mounts.here().map(|t| tables::mounts(t)) {
+        let disks = mounts.into_iter().filter(|m| m.source.starts_with("/dev/"));
+        all.extend(disks.map(|m| m.target));
+    }
+    let absolute = all.iter().filter_map(|m| m.strip_prefix('/'));
+    absolute.map(Into::into).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Found;
+
+    #[test]
+    fn a_mount_made_by_hand_has_its_files_counted() {
+        let mut b = Backup::default();
+        let fstab = b"/dev/vda1 / ext4 defaults\n/dev/vda2 /home ext4 defaults\n";
+        b.files
+            .insert("etc/fstab".into(), Small::Bytes(fstab.to_vec()));
+        let mounts = b"proc on /proc type proc (rw)\n\
+                       /dev/vda1 on / type ext4 (rw)\n\
+                       /dev/vdc1 on /mnt/by hand type ext4 (rw)\n\
+                       box:/x on /srv type nfs (rw)\n";
+        b.log.mounts = Found::Here(mounts.to_vec());
+        let all: Vec<_> = mount_points(&b).into_iter().collect();
+        assert_eq!(all, ["", "home", "mnt/by hand"]);
+        // Without a log that can be read: fstab's.
+        b.log.mounts = Found::Here(b"?".to_vec());
+        assert_eq!(mount_points(&b).len(), 2);
+    }
+}
+
+/// The real backups in `tests/fixtures/layout`, without their media.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+    use crate::media::{IS_LINK, LAYOUT_RECORDS};
+    use std::path::{Path, PathBuf};
+
+    pub(crate) const ALL: [&str; 3] = ["deb", "ubuefi", "rlvm"];
+
+    fn dir(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/layout")
+            .join(name)
+    }
+
+    fn text(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The log as it is cut.
+    pub(crate) fn log(name: &str) -> Vec<u8> {
+        std::fs::read(dir(name).join("log")).unwrap()
+    }
+
+    /// TEXT cut short, with bits turned over, and with lines lost, doubled
+    /// and swapped.  Some hundred of each: every place in a short text.
+    pub(crate) fn damaged(text: &[u8], mut f: impl FnMut(Vec<u8>)) {
+        for n in (0..text.len()).step_by(text.len() / 150 + 1) {
+            f(text[..n].to_vec());
+        }
+        for n in (0..text.len()).step_by(text.len() / 250 + 1) {
+            let mut t = text.to_vec();
+            t[n] ^= 1 << (n % 8);
+            f(t);
+        }
+        let lines: Vec<_> = text.split_inclusive(|&b| b == b'\n').collect();
+        for n in 0..lines.len() {
+            let (before, rest) = lines.split_at(n);
+            f([before, &rest[1..]].concat().concat());
+            f([before, &rest[..1], rest].concat().concat());
+            if let [a, b, after @ ..] = rest {
+                f([before, &[*b, *a], after].concat().concat());
+            }
+        }
+    }
+
+    /// `deb`, `ubuefi` or `rlvm`.
+    pub(crate) fn load(name: &str) -> Backup {
+        let dir = dir(name);
+        let split = |file: &str| -> Vec<(String, String)> {
+            let text = text(&dir.join(file));
+            let pair = |l: &str| l.split_once(' ').map(|(a, b)| (a.to_owned(), b.to_owned()));
+            text.lines().map(|l| pair(l).unwrap()).collect()
+        };
+        let small = |path: PathBuf| std::fs::read(path).map_or(Small::Absent, Small::Bytes);
+        let record = |n: &str| (n.to_owned(), small(dir.join("records").join(n)));
+        let mut b = Backup {
+            serial: Some(text(&dir.join("serial")).trim().to_owned()),
+            records: LAYOUT_RECORDS.map(record).into(),
+            log: logfile::read(&mut log(name).as_slice()).unwrap(),
+            ..Backup::default()
+        };
+        let cfg = text(&dir.join("records/tmp/mondorestore.cfg"));
+        b.made = cfg
+            .lines()
+            .find_map(|l| l.strip_prefix("datestamp "))
+            .map(Into::into);
+        for (set, n) in split("names") {
+            b.names.kept.insert(n, set.parse().ok());
+        }
+        for (count, d) in split("below") {
+            b.names
+                .below
+                .insert(d[1..].to_owned(), count.parse().unwrap());
+        }
+        let odd: BTreeMap<_, _> = split("odd").into_iter().map(|(k, n)| (n, k)).collect();
+        for (n, set) in &b.names.kept {
+            let file = match odd.get(n).map(String::as_str) {
+                Some("l") => Small::Unreadable(IS_LINK.into()),
+                Some("d") => Small::Unreadable(IS_DIR.into()),
+                _ if set.is_none() => Small::Unreadable("it was backed up as a big file".into()),
+                _ => small(dir.join("files").join(n)),
+            };
+            if file == Small::Unreadable(IS_DIR.into()) {
+                b.dirs.insert(n.clone());
+            } else if names::small(n).is_some() {
+                assert_ne!(file, Small::Absent, "{n}");
+                b.files.insert(n.clone(), file);
+            }
+        }
+        for (size, rest) in split("loaders") {
+            let (sum, n) = rest.split_once(' ').unwrap();
+            let sum = (size.parse().unwrap(), sum.to_owned());
+            b.loaders.insert(n.to_owned(), sum);
+        }
+        b
+    }
+
+    /// One medium each, unpacked, in the directory `BKO_MONDO_LAYOUT_MEDIA`.
+    fn real(name: &str) -> Backup {
+        let top =
+            std::env::var("BKO_MONDO_LAYOUT_MEDIA").expect("BKO_MONDO_LAYOUT_MEDIA isn't set");
+        let tools = Tools::find(&crate::codec::TOOL_DIRS.map(Path::new));
+        let media = Media::open(&[Path::new(&top).join(name)], &tools).unwrap();
+        backup(&media, &tools).unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs the real backups in BKO_MONDO_LAYOUT_MEDIA"]
+    fn real_media_give_what_the_fixtures_hold() {
+        for name in ALL {
+            let (real, cut) = (real(name), load(name));
+            assert_eq!(
+                (&real.serial, &real.made),
+                (&cut.serial, &cut.made),
+                "{name}"
+            );
+            assert_eq!(real.records, cut.records, "{name}");
+            assert_eq!(real.names.kept, cut.names.kept, "{name}");
+            assert_eq!(real.files, cut.files, "{name}");
+            assert_eq!(real.loaders, cut.loaders, "{name}");
+            assert_eq!(real.dirs, cut.dirs, "{name}");
+            assert_eq!(real.names.below, cut.names.below, "{name}");
+            assert_eq!(
+                format!("{:?}", real.log),
+                format!("{:?}", cut.log),
+                "{name}"
+            );
+            assert_eq!(real.notes, [], "{name}");
+        }
+    }
+}

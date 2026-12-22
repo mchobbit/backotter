@@ -1,0 +1,41 @@
+Three real backups, cut down to what `bko-mondo layout` reads of them.  All
+were made with Mondo 3.2.2 and Mindi 3.0.2, of virtual machines that were set
+up for it and hold nothing private.
+
+  deb     Debian 12, BIOS, MBR, ext4 and a swap partition; afio, gzip
+  ubuefi  Ubuntu 24.04, UEFI, GPT, ext4 and a swap file; afio, gzip
+  rlvm    Rocky 10, BIOS, GPT, XFS, root and swap on LVM; star, bzip2
+
+Each was made by
+
+  bsdtar -xf BACKUP.iso -C MEDIUM
+  python3 -I cut.py MEDIUM deb
+
+with bsdtar 3.7.4.  Never change what is in them by hand: the tests do that to
+a copy in memory.
+
+  serial    archives/SERIAL-STRING
+  records/  members of images/all.tar.gz
+  log       the sections of archives/0.mondoarchive.log with three lines around
+            each, RAM disks and all, and the lines about paths left out
+  names     the names the filter keeps, each after the last set that has it
+            (`-`: a big file)
+  below     how many names are below each directory that something was mounted
+            on, and below /usr, /etc and /var
+  files/    small files of the system, from the sets
+  odd       names in the lists that are no regular files: `l` a symbolic link,
+            `d` a directory
+  loaders   size and SHA-256 of the loaders on the ESP
+
+Beside them, for each NAME:
+
+  NAME.json  the layout `bko-mondo layout` makes of it
+  NAME.plan  bko-holt's commands for that layout, checked and written by
+             holt/tests/mondo_layouts.rs
+
+A change to either is a change to what is restored.
+
+`gather`'s loader (`fixture::load`) makes a `Backup` of a directory.  With
+BKO_MONDO_LAYOUT_MEDIA naming a directory that has the three media unpacked
+under the same names, `cargo test --lib real_media -- --ignored` compares it
+with what the reader makes of the media themselves.

@@ -21,8 +21,10 @@ pub struct Child {
     running: Option<Running>,
     /// Why its output isn't to be trusted, once it has ended.
     failed: Option<String>,
-    /// Zeros `codec::open` kept from the program.
+    /// Zeros `codec::open` kept from the program, and what it said it left.
     pub(crate) tail: Tail,
+    /// For `codec::open_set`: what follows a sound stream isn't an error.
+    pub(crate) more_is_fine: bool,
 }
 
 struct Running {
@@ -88,6 +90,7 @@ impl Child {
             }),
             failed: None,
             tail: Tail::default(),
+            more_is_fine: false,
         })
     }
 
@@ -111,10 +114,13 @@ impl Child {
             (Err(_), _) => Some(format!("{name} couldn't be fed")),
             (_, Err(e)) => Some(format!("{name}'s end isn't known: {e}")),
             (_, Ok(s)) if !s.success() => Some(format!("{name} failed ({s}){}", quote(&said))),
-            // bzip2 is content with anything at all after its stream.
-            _ if said.windows(16).any(|w| w == b"trailing garbage") => {
-                Some(format!("other data follow what {name} unpacked"))
+            // bzip2 is content with anything at all after its stream, and
+            // says this only when the stream itself was sound.
+            _ if self.more_is_fine && is_garbage(&said) => {
+                self.tail.other = true;
+                None
             }
+            _ if is_garbage(&said) => Some(format!("other data follow what {name} unpacked")),
             (Ok(Ok(false)), _) => Some(format!("{name} didn't read all of it")),
             _ => None,
         };
@@ -128,6 +134,10 @@ impl Child {
         }
         self.conclude();
     }
+}
+
+fn is_garbage(said: &[u8]) -> bool {
+    said.windows(16).any(|w| w == b"trailing garbage")
 }
 
 fn end(p: &mut process::Child) {

@@ -1,0 +1,733 @@
+//! The tables of a system: fstab and its like, and what the log has of
+//! `mount`, `df` and `/proc`.
+
+use super::NotUnderstood;
+
+/// Rows of a mountlist, an fstab, or any other table: some are compared with
+/// each other, row by row.
+pub(super) const ROWS_MAX: usize = 4096;
+
+/// ROWS, if they aren't too many.
+fn few<T>(what: &str, rows: Vec<T>) -> Result<Vec<T>, NotUnderstood> {
+    if rows.len() > ROWS_MAX {
+        return Err(bad(what, 0, format!("it has more than {ROWS_MAX} rows")));
+    }
+    Ok(rows)
+}
+
+/// Unescaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FstabLine {
+    pub spec: String,
+    /// `none` or `swap`, or a path without slashes it doesn't need.
+    pub file: String,
+    pub fstype: String,
+    pub options: String,
+    pub freq: u32,
+    pub passno: u32,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mounted {
+    pub source: String,
+    pub target: String,
+    pub fstype: String,
+    pub options: String,
+}
+
+/// `df`, in KiB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfRow {
+    pub device: String,
+    pub target: String,
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
+}
+
+/// `/proc/swaps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Swap {
+    pub path: String,
+    /// `partition` or `file`.
+    pub kind: String,
+    pub kib: u64,
+}
+
+/// `BOOTLOADER.MBR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mbr {
+    /// Bytes 440 to 443, the lowest first.
+    pub signature: u32,
+    /// Byte 0x5c on: the sector GRUB's core starts at.  Only with `grub`.
+    pub core_sector: u64,
+    /// `GRUB` is in it.
+    pub grub: bool,
+}
+
+/// Line N of WHAT, which isn't as it should be.
+pub(super) fn bad(what: &str, n: u32, line: impl AsRef<[u8]>) -> NotUnderstood {
+    // Enough to find it by; a hostile line can have megabytes.
+    let line = line.as_ref();
+    let text = String::from_utf8_lossy(&line[..line.len().min(200)]).into_owned();
+    NotUnderstood {
+        what: what.into(),
+        line: n,
+        text,
+    }
+}
+
+/// Whether TEXT has nothing in it that could do harm later: every string of
+/// a layout may be printed, or be an argument.
+pub(super) fn plain(text: &str) -> bool {
+    !text.contains(|c: char| c.is_control() && c != '\t')
+}
+
+/// The lines of TEXT, numbered from 1.
+pub(super) fn lines<'a>(
+    what: &'a str,
+    text: &'a [u8],
+) -> impl Iterator<Item = Result<(u32, &'a str), NotUnderstood>> {
+    numbered(text).map(move |(n, l)| match std::str::from_utf8(l) {
+        Ok(s) if plain(s) => Ok((n, s)),
+        _ => Err(bad(what, n, l)),
+    })
+}
+
+/// As `lines`, without blank ones and comments.  A comment can have any
+/// bytes: people write their names there.
+pub(super) fn rows<'a>(
+    what: &'a str,
+    text: &'a [u8],
+) -> impl Iterator<Item = Result<(u32, &'a str), NotUnderstood>> {
+    let of_use = |l: &[u8]| !matches!(l.trim_ascii_start().first(), None | Some(b'#'));
+    numbered(text)
+        .filter(move |(_, l)| of_use(l))
+        .map(move |(n, l)| match std::str::from_utf8(l) {
+            Ok(s) if plain(s) => Ok((n, s.trim_ascii())),
+            _ => Err(bad(what, n, l)),
+        })
+}
+
+fn numbered(text: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let some = (!text.is_empty()).then(|| text.split(|&b| b == b'\n'));
+    let lines = some.into_iter().flatten();
+    (1..).zip(lines.map(|l| l.strip_suffix(b"\r").unwrap_or(l)))
+}
+
+/// TEXT without the octal escapes of the kernel and fstab (`\040`).  `None`
+/// if what comes out isn't text.
+pub(super) fn unescape(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&b, after)) = rest.split_first() {
+        if let (b'\\', [x @ b'0'..=b'3', y @ b'0'..=b'7', z @ b'0'..=b'7', more @ ..]) = (b, after)
+        {
+            out.push((x - b'0') * 64 + (y - b'0') * 8 + (z - b'0'));
+            rest = more;
+        } else {
+            out.push(b);
+            rest = after;
+        }
+    }
+    String::from_utf8(out).ok().filter(|s| plain(s))
+}
+
+/// A mount point, escaped as in fstab, without a slash at its end or doubled
+/// ones: `/boot/` and `/boot` are one place.  `None` if it isn't absolute or
+/// has a `..`.
+pub(super) fn mount_point(text: &str) -> Option<String> {
+    let path = unescape(text)?;
+    let parts = path.strip_prefix('/')?.split('/');
+    let mut out = String::new();
+    for p in parts.filter(|p| !matches!(*p, "" | ".")) {
+        if p == ".." {
+            return None;
+        }
+        out.push('/');
+        out.push_str(p);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// # Errors
+///
+/// As every parser here: a line that isn't understood.
+pub fn fstab(text: &[u8]) -> Result<Vec<FstabLine>, NotUnderstood> {
+    const WHAT: &str = "/etc/fstab";
+    let mut out = Vec::new();
+    for row in rows(WHAT, text) {
+        let (n, line) = row?;
+        let fault = || bad(WHAT, n, line);
+        let mut words = line.split_ascii_whitespace();
+        let mut word = || words.next();
+        let (Some(spec), Some(file), Some(fstype)) = (word(), word(), word()) else {
+            return Err(fault());
+        };
+        let options = word().unwrap_or("defaults");
+        let mut number = || word().map_or(Some(0), |w| w.parse().ok());
+        let (Some(freq), Some(passno)) = (number(), number()) else {
+            return Err(fault());
+        };
+        // mount ignores what comes after; only a comment is no mistake.
+        if word().is_some_and(|w| !w.starts_with('#')) || out.len() == ROWS_MAX {
+            return Err(fault());
+        }
+        let file = match file {
+            "none" | "swap" => Some(file.to_owned()),
+            // Nothing reads the mount point of swap.
+            _ if fstype == "swap" && !file.starts_with('/') => Some("none".into()),
+            _ => mount_point(file),
+        };
+        out.push(FstabLine {
+            spec: unescape(spec).ok_or_else(fault)?,
+            file: file.ok_or_else(fault)?,
+            fstype: fstype.into(),
+            options: options.into(),
+            freq,
+            passno,
+            line: n,
+        });
+    }
+    Ok(out)
+}
+
+/// The names of its containers.
+///
+/// # Errors
+///
+/// As `fstab`.
+pub fn crypttab(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
+    rows("/etc/crypttab", text)
+        .map(|r| Ok(first_word(r?.1).into()))
+        .collect()
+}
+
+fn first_word(line: &str) -> &str {
+    line.split_ascii_whitespace().next().unwrap_or_default()
+}
+
+/// The arrays in mdadm.conf.
+///
+/// # Errors
+///
+/// As `fstab`.
+pub fn mdadm(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
+    let mut out = Vec::new();
+    for row in rows("mdadm.conf", text) {
+        let mut words = row?.1.split_ascii_whitespace();
+        let key = words.next().unwrap_or_default().to_ascii_lowercase();
+        // mdadm itself takes any three letters or more of a keyword.
+        if key.len() >= 3 && "array".starts_with(&key) {
+            out.push(words.next().unwrap_or_default().into());
+        }
+    }
+    Ok(out)
+}
+
+/// The lines of `/etc/raidtab` that aren't comments.
+///
+/// # Errors
+///
+/// As `fstab`.
+pub fn raidtab(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
+    rows("/etc/raidtab", text)
+        .map(|r| Ok(r?.1.into()))
+        .collect()
+}
+
+/// The arrays in `/proc/mdstat`.
+///
+/// # Errors
+///
+/// As `fstab`.
+pub fn mdstat(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
+    const WHAT: &str = "the log's mdstat section";
+    let mut out = Vec::new();
+    for row in lines(WHAT, text) {
+        let (n, line) = row?;
+        // An array's own lines are indented.
+        if line.trim().is_empty() || line.starts_with([' ', '\t']) {
+            continue;
+        }
+        match line.split_once(':') {
+            Some((key, _)) if matches!(key.trim_end(), "Personalities" | "unused devices") => {}
+            Some((name, _)) if name.starts_with("md") => out.push(name.trim_end().into()),
+            _ => return Err(bad(WHAT, n, line)),
+        }
+    }
+    few(WHAT, out)
+}
+
+/// # Errors
+///
+/// As `fstab`.
+pub fn mounts(text: &[u8]) -> Result<Vec<Mounted>, NotUnderstood> {
+    let what = "the log's mount section";
+    let mut out = Vec::new();
+    for row in lines(what, text) {
+        let (n, line) = row?;
+        out.push(mounted(line).ok_or_else(|| bad(what, n, line))?);
+    }
+    few(what, out)
+}
+
+/// `SPEC on DIR type TYPE (OPTIONS)`.  DIR can have any of these words in it,
+/// so the end is taken off from the right, and SPEC goes up to the first
+/// ` on /`: no name of a device has that.
+fn mounted(line: &str) -> Option<Mounted> {
+    let (rest, options) = line.strip_suffix(')')?.rsplit_once(" (")?;
+    let (rest, fstype) = rest.rsplit_once(" type ")?;
+    let at = rest.find(" on /")?;
+    let (source, target) = (&rest[..at], &rest[at + 4..]);
+    let one_word = |s: &str| !s.is_empty() && !s.contains([' ', '\t']);
+    (one_word(fstype) && !source.is_empty()).then(|| Mounted {
+        source: source.into(),
+        target: target.into(),
+        fstype: fstype.into(),
+        options: options.into(),
+    })
+}
+
+/// A row of `df`: what is before its numbers, the numbers, and the mount
+/// point.  Both ends can have spaces.  The numbers are the first four
+/// words in a row that are some, the last with a `%`, and have a path after
+/// them; `None` in them is a `-`.
+fn df_row(line: &str) -> Option<(&str, [Option<u64>; 3], &str)> {
+    let number = |w: &str| match w {
+        "-" => Some(None),
+        _ => w.parse().ok().map(Some),
+    };
+    let mut starts = Vec::new();
+    let mut before = ' ';
+    for (i, c) in line.char_indices() {
+        if before == ' ' && c != ' ' {
+            starts.push(i);
+        }
+        before = c;
+    }
+    let word = |k: usize| line[starts[k]..].split(' ').next().unwrap_or_default();
+    for k in 1..starts.len().saturating_sub(4) {
+        let numbers = (number(word(k)), number(word(k + 1)), number(word(k + 2)));
+        let (Some(a), Some(b), Some(c)) = numbers else {
+            continue;
+        };
+        let share = word(k + 3);
+        let digits = share.strip_suffix('%').unwrap_or_default();
+        let share = share == "-" || digits.parse::<u64>().is_ok();
+        let target = &line[starts[k + 4]..];
+        if share && target.starts_with('/') {
+            return Some((line[..starts[k]].trim_end(), [a, b, c], target));
+        }
+    }
+    None
+}
+
+/// The rows of either `df`, as F takes them.  Its header is in the language
+/// of whoever made the backup, so it is told by not being a row.
+fn df_rows<T>(
+    what: &str,
+    text: &[u8],
+    f: impl Fn(&str, [Option<u64>; 3], &str) -> Option<Option<T>>,
+) -> Result<Vec<T>, NotUnderstood> {
+    let mut out = Vec::new();
+    let mut header = false;
+    for row in lines(what, text) {
+        let (n, line) = row?;
+        // What it couldn't look at (a FUSE mount of a user's).
+        if line.starts_with("df: ") {
+            continue;
+        }
+        let row = df_row(line);
+        if !header {
+            header = true;
+            if row.is_some() {
+                return Err(bad(what, n, line));
+            }
+            continue;
+        }
+        let row = row.and_then(|(head, numbers, target)| f(head, numbers, target));
+        out.extend(row.ok_or_else(|| bad(what, n, line))?);
+    }
+    few(what, out)
+}
+
+/// Rows without numbers aren't in it (`-`, as systemd's automounts).
+///
+/// # Errors
+///
+/// As `fstab`.
+pub fn df(text: &[u8]) -> Result<Vec<DfRow>, NotUnderstood> {
+    df_rows("the log's df section", text, |head, numbers, target| {
+        let (device, _type) = head.rsplit_once(' ')?;
+        let [Some(total), Some(used), Some(available)] = numbers else {
+            return Some(None);
+        };
+        Some(Some(DfRow {
+            device: device.trim_end().into(),
+            target: target.into(),
+            total,
+            used,
+            available,
+        }))
+    })
+}
+
+/// Each device and all its inodes; 0 where the file system has no count.
+///
+/// # Errors
+///
+/// As `fstab`.
+pub fn df_inodes(text: &[u8]) -> Result<Vec<(String, u64)>, NotUnderstood> {
+    df_rows("the log's df -i section", text, |head, numbers, _| {
+        Some(numbers[0].map(|all| (head.into(), all)))
+    })
+}
+
+/// `/proc/partitions`: names without `/dev/`, and KiB.
+///
+/// # Errors
+///
+/// As `fstab`.
+pub fn partitions(text: &[u8]) -> Result<Vec<(String, u64)>, NotUnderstood> {
+    let what = "the log's partitions section";
+    let header = ["major", "minor", "#blocks", "name"];
+    proc_rows(what, text, &header, |w| {
+        let [major, minor, kib, name] = w else {
+            return None;
+        };
+        (major.parse::<u32>().is_ok() && minor.parse::<u32>().is_ok())
+            .then(|| Some(((*name).into(), kib.parse().ok()?)))
+            .flatten()
+    })
+}
+
+/// # Errors
+///
+/// As `fstab`.
+pub fn swaps(text: &[u8]) -> Result<Vec<Swap>, NotUnderstood> {
+    let what = "the log's swaps section";
+    let header = ["Filename", "Type", "Size", "Used", "Priority"];
+    proc_rows(what, text, &header, |w| {
+        let [path, kind @ ("partition" | "file"), kib, _used, _priority] = w else {
+            return None;
+        };
+        Some(Swap {
+            path: unescape(path)?,
+            kind: (*kind).into(),
+            kib: kib.parse().ok()?,
+        })
+    })
+}
+
+/// The rows below HEADER, by their words.
+fn proc_rows<T>(
+    what: &str,
+    text: &[u8],
+    header: &[&str],
+    f: impl Fn(&[&str]) -> Option<T>,
+) -> Result<Vec<T>, NotUnderstood> {
+    let mut out = Vec::new();
+    let mut below = false;
+    for row in lines(what, text) {
+        let (n, line) = row?;
+        let words: Vec<_> = line.split_ascii_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        if below {
+            out.push(f(&words).ok_or_else(|| bad(what, n, line))?);
+        } else if words == header {
+            below = true;
+        } else {
+            return Err(bad(what, n, line));
+        }
+    }
+    few(what, out)
+}
+
+/// # Errors
+///
+/// It is too short to be one.
+pub fn mbr(bytes: &[u8]) -> Result<Mbr, NotUnderstood> {
+    let (Some(signature), Some(core)) = (bytes.get(440..444), bytes.get(0x5c..0x64)) else {
+        let text = format!("it has {} bytes", bytes.len());
+        return Err(bad("BOOTLOADER.MBR", 0, text));
+    };
+    let number = |b: &[u8]| b.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b));
+    let signature = signature.iter().rev();
+    Ok(Mbr {
+        signature: signature.fold(0, |n, &b| n << 8 | u32::from(b)),
+        core_sector: number(core),
+        grub: bytes.windows(4).any(|w| w == b"GRUB"),
+    })
+}
+
+/// holt's own reader, to compare with.
+#[cfg(test)]
+#[allow(clippy::pedantic, unreachable_pub, dead_code)]
+// Not this crate's file to format: `cargo fmt` would follow the path.
+#[rustfmt::skip]
+#[path = "../../../holt/src/mounts.rs"]
+mod mounts_of_holt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::gather::fixture;
+    use crate::layout::{Found, Small};
+
+    fn record(name: &str, path: &str) -> Vec<u8> {
+        match &fixture::load(name).records[path] {
+            Small::Bytes(b) => b.clone(),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    fn section(s: &Found<Vec<u8>>) -> &[u8] {
+        s.here().unwrap()
+    }
+
+    #[test]
+    fn fstab_reads_as_holts_does() {
+        let mut texts: Vec<_> = fixture::ALL
+            .iter()
+            .map(|n| record(n, "etc/fstab"))
+            .collect();
+        let lines = [
+            "UUID=a / ext4",
+            "  UUID=a\t/srv  xfs   ro,noatime 1 2  ",
+            "/dev/sda1 /mnt/my\\040disk ext4 defaults 0 0\r",
+            "LABEL=a\\011b\\134 /x ext4 defaults 0",
+            "UUID=\"a\" /y ext4 defaults 0 0",
+            "//srv/x\\777 /z cifs a=\\054 0 0",
+            "none /proc proc defaults 0 0",
+            "/swap.img none swap sw 0 0",
+            "# UUID=a / ext4",
+            "",
+        ];
+        texts.push(lines.join("\n").into_bytes());
+        for text in texts {
+            let ours = fstab(&text).unwrap();
+            let theirs = mounts_of_holt::parse_fstab(std::str::from_utf8(&text).unwrap());
+            assert_eq!(ours.len(), theirs.len());
+            for (o, t) in ours.iter().zip(theirs) {
+                assert_eq!(
+                    (&o.spec, &o.file, &o.fstype),
+                    (&t.spec, &t.file, &t.vfstype)
+                );
+                assert_eq!(
+                    (&o.options, o.freq, o.passno),
+                    (&t.options, t.freq, t.passno)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fstab_is_stricter_where_holt_passes_over_a_line() {
+        let one = |l: &str| fstab(l.as_bytes()).map(|mut v| v.remove(0));
+        let file = |l: &str| one(l).unwrap().file;
+        assert_eq!(file("UUID=a /boot/ ext4"), "/boot");
+        assert_eq!(file("UUID=a //srv//x/./ ext4"), "/srv/x");
+        assert_eq!(file("UUID=a / ext4"), "/");
+        assert_eq!(file("UUID=a swap swap"), "swap");
+        assert_eq!(file("UUID=a - swap"), "none");
+        assert_eq!(
+            one("UUID=a / ext4 defaults 0 1 # the root").unwrap().passno,
+            1
+        );
+        assert_eq!(one("\n# x\nUUID=a / ext4").unwrap().line, 3);
+        for bad in [
+            "UUID=a",
+            "UUID=a /",
+            "UUID=a /a/../b ext4",
+            "UUID=a a/b ext4",
+            "UUID=a /a\\012b ext4",
+            "UUID=a\\033 /a ext4",
+            "UUID=a /a\\377 ext4",
+            "UUID=a / ext4 defaults 0 0 0",
+            "UUID=a / ext4 defaults yes 0",
+            "UUID=a / ext4 defaults 0 -1",
+            "UUID=a / ext4 defaults 0 4294967296",
+            "UUID=a / ext4\0",
+        ] {
+            let e = one(&format!("# x\n{bad}")).unwrap_err();
+            assert_eq!((&e.what[..], e.line, &e.text[..]), ("/etc/fstab", 2, bad));
+        }
+        assert!(fstab(b"# caf\xe9\nUUID=a / ext4\n").is_ok());
+        assert!(fstab(b"UUID=a /caf\xe9 ext4\n").is_err());
+        let rows = |head: &str, row: &str, n| format!("{head}\n{}", row.repeat(n)).into_bytes();
+        for n in [ROWS_MAX, ROWS_MAX + 1] {
+            let ok = n == ROWS_MAX;
+            let mount = "/dev/vda1 on / type ext4 (rw)\n".repeat(n);
+            assert_eq!(mounts(mount.as_bytes()).is_ok(), ok);
+            let text = rows("Filesystem x", "/dev/vda1 ext4 9 5 4 50% /\n", n);
+            assert_eq!(df(&text).is_ok(), ok);
+            let text = rows("major minor  #blocks  name", " 8 0 5 vda\n", n);
+            assert_eq!(partitions(&text).is_ok(), ok);
+            let text = rows("Filename Type Size Used Priority", "/a file 5 0 -2\n", n);
+            assert_eq!(swaps(&text).is_ok(), ok);
+            assert_eq!(mdstat("md0 : active\n".repeat(n).as_bytes()).is_ok(), ok);
+        }
+        let many = "UUID=a / ext4\n".repeat(ROWS_MAX + 1);
+        assert_eq!(fstab(many.as_bytes()).unwrap_err().line, 4097);
+        // What is shown of a line has a limit too.
+        let long = format!("UUID=a {}", "x".repeat(1 << 20));
+        assert_eq!(fstab(long.as_bytes()).unwrap_err().text.len(), 200);
+    }
+
+    #[test]
+    fn encryption_and_raid_are_seen() {
+        assert_eq!(
+            crypttab(b"# <target name>\t<source device>\n\n").unwrap(),
+            [""; 0]
+        );
+        assert_eq!(crypttab(b"\n luks-1 UUID=x none\n").unwrap(), ["luks-1"]);
+        let stock = b"HOMEHOST <system>\n# ARRAY of none\nMAILADDR root\n";
+        assert_eq!(mdadm(stock).unwrap(), [""; 0]);
+        let two = b"ARRAY /dev/md/0 metadata=1.2\narr /dev/md1\narrays x\nar x\n";
+        assert_eq!(mdadm(two).unwrap(), ["/dev/md/0", "/dev/md1"]);
+        assert_eq!(
+            raidtab(b"# x\n\nraiddev /dev/md0\n").unwrap(),
+            ["raiddev /dev/md0"]
+        );
+
+        let none = b"Personalities : [raid1] [linear] \nunused devices: <none>\n";
+        assert_eq!(mdstat(none).unwrap(), [""; 0]);
+        let some = b"Personalities : [raid1] \nmd127 : active raid1 vdb1[1] vda1[0]\n      \
+            1046528 blocks super 1.2 [2/2] [UU]\n      \n\
+            md_d0 : inactive sda[0](S)\nunused devices: <none>\n";
+        assert_eq!(mdstat(some).unwrap(), ["md127", "md_d0"]);
+        assert_eq!(mdstat(b"bash: no such file").unwrap_err().line, 1);
+    }
+
+    #[test]
+    fn mounts_are_split_from_the_right() {
+        let log = fixture::load("rlvm").log;
+        let all = mounts(section(&log.mounts)).unwrap();
+        let root = all.iter().find(|m| m.target == "/").unwrap();
+        assert_eq!(root.source, "/dev/mapper/rl_rocky10--lvm-root");
+        assert_eq!((&root.fstype[..], &root.options[..3]), ("xfs", "rw,"));
+
+        let one = |l: &str| mounts(l.as_bytes()).map(|mut v| v.remove(0));
+        let m = one("/dev/sdb1 on /mnt/a type b (c) on /d type vfat (rw,x=(y))").unwrap();
+        assert_eq!(m.target, "/mnt/a type b (c) on /d");
+        assert_eq!((&m.fstype[..], &m.options[..]), ("vfat", "rw,x=(y)"));
+        let m = one("//srv/my share on /mnt type cifs (rw)").unwrap();
+        assert_eq!((&m.source[..], &m.target[..]), ("//srv/my share", "/mnt"));
+        for bad in [
+            "x",
+            "",
+            "a on /b type c",
+            "a on b type c (rw)",
+            " on /b type c (rw)",
+            "a on /b type  (rw)",
+        ] {
+            assert!(one(&format!("{bad}\nz")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn df_goes_by_place() {
+        let log = fixture::load("deb").log;
+        let all = df(section(&log.df)).unwrap();
+        let row = |device: &str, target: &str, total, used, available| DfRow {
+            device: device.into(),
+            target: target.into(),
+            total,
+            used,
+            available,
+        };
+        assert!(all.contains(&row("/dev/vda3", "/", 13_453_016, 1_932_948, 10_814_892)));
+        assert!(all.contains(&row("/dev/vda1", "/boot", 964_900, 93_608, 804_940)));
+        // `-` for every number.
+        assert!(!all.iter().any(|r| r.device == "systemd-1"));
+        let inodes = df_inodes(section(&log.df_inodes)).unwrap();
+        for all in [("/dev/vda3", 861_568), ("/dev/vda1", 62464)] {
+            assert!(inodes.contains(&(all.0.into(), all.1)));
+        }
+
+        let german = "Dateisystem Typ 1K-Blöcke Benutzt Verfügbar Verw% Eingehängt auf\n\
+                      df: /run/user/1000/doc: Operation not permitted\n\
+                      //srv/my share cifs 10 4 6 40% /mnt/12 3 4 5% /x\n\
+                      /dev/sdb1 vfat 10 4 6 40% /mnt/my 1 2 3 4% disk\n";
+        let rows = df(german.as_bytes()).unwrap();
+        assert_eq!(
+            rows[0],
+            row("//srv/my share", "/mnt/12 3 4 5% /x", 10, 4, 6)
+        );
+        assert_eq!(rows[1].target, "/mnt/my 1 2 3 4% disk");
+        for bad in [
+            "/dev/sda1 ext4 10 4 6 40% /\n",
+            "Filesystem Type\n/dev/sda1 ext4 10 4 6 40%\n",
+            "Filesystem Type\n/dev/sda1 ext4 10 4 6 40 /\n",
+            "Filesystem Type\n/dev/sda1 ext4 10 4 -6 40% /\n",
+            "Filesystem Type\n/dev/sda1 10 4 6 40% /\n",
+            "Filesystem Type\n/dev/sda1 ext4 99999999999999999999 4 6 40% /\n",
+        ] {
+            assert!(df(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(df(b"").unwrap(), []);
+    }
+
+    #[test]
+    fn what_proc_says() {
+        let log = fixture::load("rlvm").log;
+        let of = partitions(section(&log.partitions)).unwrap();
+        for p in [
+            ("vda3", 15_725_568),
+            ("dm-0", 14_045_184),
+            ("dm-1", 1_679_360),
+        ] {
+            assert!(of.contains(&(p.0.into(), p.1)));
+        }
+        let swap = |path: &str, kind: &str, kib| Swap {
+            path: path.into(),
+            kind: kind.into(),
+            kib,
+        };
+        let real = swaps(section(&log.swaps)).unwrap();
+        assert_eq!(real, [swap("/dev/dm-1", "partition", 1_679_356)]);
+        let head = "Filename Type Size Used Priority\n";
+        let one = |row: &str| swaps(format!("{head}{row}").as_bytes());
+        assert_eq!(
+            one("/my\\040swap file 8 0 -2").unwrap(),
+            [swap("/my swap", "file", 8)]
+        );
+        for bad in [
+            "/x file 8 0",
+            "/x disk 8 0 -2",
+            "/x file -8 0 -2",
+            "/x\\040(deleted) file 8 0 -2 3",
+        ] {
+            assert_eq!(one(bad).unwrap_err().line, 2, "{bad}");
+        }
+        assert!(swaps(b"/x file 8 0 -2").is_err());
+        assert!(partitions(b"major minor  #blocks  name\n\n 8 0 5 sda x\n").is_err());
+    }
+
+    #[test]
+    fn the_boot_sector() {
+        let deb = mbr(&record("deb", "BOOTLOADER.MBR")).unwrap();
+        assert_eq!(
+            (deb.signature, deb.core_sector, deb.grub),
+            (0x6fbf_c5db, 1, true)
+        );
+        let rlvm = mbr(&record("rlvm", "BOOTLOADER.MBR")).unwrap();
+        assert_eq!(
+            (rlvm.signature, rlvm.core_sector, rlvm.grub),
+            (0, 2048, true)
+        );
+        let empty = mbr(&[0; 446]).unwrap();
+        assert_eq!((empty.signature, empty.grub), (0, false));
+        for n in [0, 0x5c, 443] {
+            assert!(mbr(&vec![0; n]).is_err(), "{n}");
+        }
+    }
+}

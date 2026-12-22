@@ -18,6 +18,16 @@ each run; the tests don't look at those.
   star/c-locale.*           names star cut because it ran in the C locale
   lists/                    getfattr's and getfacl's output
 
+Not from make.sh but cut from a real backup, of a throwaway Rocky Linux 10
+(Mondo 3.2.2, star 1.6):
+
+  star/left-over.64, .95    the bytes behind the whole archive in 64.star.bz2
+                            and 95.star.bz2: the end of a first, longer try
+  star/root.star.none       set 0's first 4096 bytes unpacked, / and /boot,
+                            and an end
+  lists/xattr-root, acl-root   the first two blocks of set 0's lists, / with no
+                            name at all
+
 slices/x86_64.dat is slice 0 of the big file in a real backup (Mondo 3.2.2,
 a throwaway virtual machine).  slices/arm64.dat was written by slice0.c beside
 it, for a file of 100001 bytes with holes.  i386's and ia64's forms are put

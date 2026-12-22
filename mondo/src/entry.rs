@@ -76,8 +76,18 @@ impl RelPath {
     }
 }
 
-/// NAME for a terminal: what isn't UTF-8 or is a control character as
-/// `\ooo`, a backslash doubled, so a name can't forge a line or an escape
+/// Whether nobody sees C, or it changes the order of what is around it: such
+/// a character makes one name look like another.
+pub(crate) fn unseen(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// NAME for a terminal: what isn't UTF-8, is a control character or can't be
+/// seen as `\ooo`, a backslash doubled, so a name can't forge a line or an escape
 /// sequence and two names never look alike.
 pub fn show(name: &[u8]) -> String {
     let mut out = String::new();
@@ -85,7 +95,7 @@ pub fn show(name: &[u8]) -> String {
         for c in chunk.valid().chars() {
             if c == '\\' {
                 out.push_str("\\\\");
-            } else if c.is_control() {
+            } else if c.is_control() || unseen(c) {
                 let mut b = [0; 4];
                 for b in c.encode_utf8(&mut b).bytes() {
                     let _ = write!(out, "\\{b:03o}");
@@ -237,5 +247,8 @@ mod tests {
         assert_eq!(show(b"a\nb\x1b\\\xff"), "a\\012b\\033\\\\\\377");
         assert_eq!(show("caf\u{e9}\u{85}".as_bytes()), "caf\u{e9}\\302\\205");
         assert_eq!(RelPath::clean(b"/").unwrap().show(), "/");
+        // Written from right to left, and one without a width.
+        let name = "a\u{202e}b\u{200b}".as_bytes();
+        assert_eq!(show(name), "a\\342\\200\\256b\\342\\200\\213");
     }
 }

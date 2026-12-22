@@ -268,18 +268,40 @@ fn xattr_block(
         return Ok(());
     };
     cut_names(target, &path, &at, b, report)?;
+    let xfs = target.mounts[target.mount_of(&path)].fstype == "xfs";
     for (attr, value) in &b.attrs {
         if [acl::ACCESS, acl::DEFAULT].contains(&attr.as_slice()) {
             set_acl(target, &path, &at, attr, value, report)?;
-            continue;
+        } else if xfs && is_set_already(attr, &b.attrs) && has_acl(&at, attr) {
+            report.counts.xattrs += 1;
+        } else {
+            set_attr(target, &path, &at, attr, value, report)?;
         }
-        match sys::set_xattr(&at.dir, at.name, attr, value) {
-            Ok(()) => report.counts.xattrs += 1,
-            Err(e) => {
-                let e = unless_full(target, &path, "setting an attribute", e)?;
-                let text = format!("{}: {e}", show(attr));
-                report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
-            }
+    }
+    Ok(())
+}
+
+/// On XFS: whether ATTR is a file's ACL in XFS's own form, which its other form
+/// in the same list, ATTRS, has set.  Where that had to follow the mode, this
+/// one would undo it: XFS takes it as it is and leaves the mode alone.
+fn is_set_already(attr: &[u8], attrs: &[Xattr]) -> bool {
+    attr == acl::XFS[0] && attrs.iter().any(|(a, _)| a == acl::ACCESS)
+}
+
+fn set_attr(
+    target: &Target,
+    path: &RelPath,
+    at: &Found<'_>,
+    attr: &[u8],
+    value: &[u8],
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    match sys::set_xattr(&at.dir, at.name, attr, value) {
+        Ok(()) => report.counts.xattrs += 1,
+        Err(e) => {
+            let e = unless_full(target, path, "setting an attribute", e)?;
+            let text = format!("{}: {e}", show(attr));
+            report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
         }
     }
     Ok(())
@@ -507,7 +529,13 @@ pub fn finish(
             continue;
         };
         for (attr, value) in &acls.values {
-            if !has_acl(&at, attr) {
+            if has_acl(&at, attr) {
+                continue;
+            }
+            if acl::XFS.contains(&attr.as_slice()) {
+                // The mode is as the source had it with this ACL.
+                set_attr(target, path, &at, attr, value, report)?;
+            } else {
                 set_acl(target, path, &at, attr, value, report)?;
             }
         }
@@ -641,6 +669,18 @@ mod tests {
             access: list(access),
             default: list(default),
         }
+    }
+
+    #[test]
+    fn xfss_own_form_of_an_acl_does_not_undo_the_other() {
+        let all = |names: &[&[u8]]| -> Vec<Xattr> {
+            names.iter().map(|n| (n.to_vec(), Vec::new())).collect()
+        };
+        let [file, dir] = acl::XFS;
+        let both = all(&[file, dir, acl::ACCESS, acl::DEFAULT]);
+        assert!(is_set_already(file, &both));
+        assert!(!is_set_already(dir, &both) && !is_set_already(b"user.a", &both));
+        assert!(!is_set_already(file, &all(&[file, acl::DEFAULT])));
     }
 
     fn one_acl(target: &mut Target, ids: &Ids, b: &AclBlock, r: &mut Report) {

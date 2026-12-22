@@ -95,6 +95,14 @@ impl Range {
         Ok(n)
     }
 
+    /// What is left of it OFF past where it is.
+    #[must_use]
+    pub fn from(&self, off: u64) -> Self {
+        let mut r = self.clone();
+        r.pos = self.pos.saturating_add(off).min(self.end);
+        r
+    }
+
     /// Ends it LEN bytes from here, if it doesn't end before.
     pub fn truncate(&mut self, len: u64) {
         self.end = self.end.min(self.pos.saturating_add(len));

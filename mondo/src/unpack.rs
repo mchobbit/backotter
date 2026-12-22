@@ -1,16 +1,17 @@
 //! `bko-mondo unpack`: the order of the whole restore.
 //! docs/design/mondo-unpack.md, "The order".
 
-use crate::check::{Listing, NO_MD5, known, no_checksum};
+use crate::check::{Listing, NO_MD5, known, no_checksum, no_data};
 use crate::codec::Tools;
 use crate::entry::{Entry, Kind, RelPath, Time, no_slash, show};
+use crate::json::Value;
 use crate::media::{Format, Media, SetFile};
 use crate::meta::{self, Later, Names};
 use crate::progress::Progress;
-use crate::report::{Code, Item, Report};
+use crate::report::{Code, Item, Refusal, Report};
 use crate::set::{self, DataEnd, DataError, DataSink, SetDamage, SetEnd, SetReader, Step};
 use crate::slices::{self, BigEnd, BigFile, Slice0};
-use crate::target::Target;
+use crate::target::{Mount, Target};
 use crate::write::{Holes, Stopped, put};
 use std::collections::HashMap;
 
@@ -21,6 +22,49 @@ pub struct Outcome {
     /// Why it ended before its end.  The report then has what was done and
     /// what had failed until then.
     pub stopped: Option<Stopped>,
+}
+
+/// Each file system that LAYOUT's fstab mounts from its own disks is one of
+/// MOUNTS, of its type.  Else `/boot`'s files, say, would go into the root
+/// file system, and nothing would say so.  `load` mounts the `noauto` ones too.
+///
+/// # Errors
+///
+/// `target`: the first that isn't.
+pub fn is_mounted(layout: &Value, mounts: &[Mount]) -> Result<(), Refusal> {
+    let of_disks = layout.arr_at(&["storage", "disks"]).iter();
+    let parts = of_disks.flat_map(|d| d.arr_at(&["partitions"]));
+    let all: Vec<&Value> = parts
+        .chain(layout.arr_at(&["storage", "dm_devices"]))
+        .collect();
+    for l in layout.arr_at(&["storage", "fstab"]) {
+        let (Some(on), Some(file)) = (l.get_str("resolves_to"), l.get_str("file")) else {
+            continue;
+        };
+        if !file.starts_with('/') {
+            continue; // swap
+        }
+        let device = all.iter().find(|d| d.get_str("name") == Some(on));
+        let want = device.and_then(|d| d.str_at(&["content", "type"]));
+        let want = want.unwrap_or("?");
+        let at = file.trim_matches('/').as_bytes();
+        // One driver has the three, and may call itself by another's name.
+        let ext = |t: &str| matches!(t, "ext2" | "ext3" | "ext4");
+        let same = |t: &str| t == want || (ext(t) && ext(want));
+        // Of two on one place the later one is what is seen.
+        let why = match mounts.iter().rfind(|m| m.at.bytes() == at) {
+            Some(m) if same(&m.fstype) => continue,
+            Some(m) => format!("is of the type {}", show(m.fstype.as_bytes())),
+            None => "isn't mounted".into(),
+        };
+        let text = format!(
+            "the layout has a file system of the type {} at {}, and in the target that {why}",
+            show(want.as_bytes()),
+            show(file.as_bytes())
+        );
+        return Err(Refusal::new("target", text));
+    }
+    Ok(())
 }
 
 pub fn run(media: &Media, tools: &Tools, target: &mut Target, progress: &mut Progress) -> Outcome {
@@ -205,10 +249,8 @@ impl Run<'_> {
             (0o040_000, _) => (Kind::Dir, Holes::AsGiven),
             (0o100_000, true) => (Kind::File, Holes::Had),
             (0o100_000, false) => (Kind::File, Holes::AsGiven),
-            (t, _) => {
-                let text = format!("a big file of a kind that has no data (mode {t:o})");
-                self.report
-                    .incomplete(Item::about(Code::Unsupported, name, text));
+            _ => {
+                self.report.incomplete(no_data(info));
                 return Ok(());
             }
         };
@@ -419,6 +461,39 @@ pub(crate) mod tests {
         fn offset(&self) -> u64 {
             0
         }
+    }
+
+    #[test]
+    fn a_layouts_file_systems_must_be_mounted() {
+        use crate::layout::testing;
+        let mount = |at: &str, fstype: &str| Mount {
+            at: rel(at),
+            fstype: fstype.into(),
+            dir: fs::File::open("/").unwrap(),
+            fat: false,
+            noted: false,
+        };
+        let v = testing::made(&testing::ubuefi(), &[]);
+        let why = |mounts: &[Mount]| is_mounted(&v, mounts).unwrap_err().text;
+        let mut mounts = vec![mount(".", "ext4"), mount("boot/efi", "vfat")];
+        is_mounted(&v, &mounts).unwrap();
+        // One more is no concern of the layout's.
+        mounts.push(mount("srv", "xfs"));
+        is_mounted(&v, &mounts).unwrap();
+        assert!(
+            why(&mounts[..1]).ends_with("vfat at /boot/efi, and in the target that isn't mounted")
+        );
+        // Mounted over.
+        mounts.push(mount("boot/efi", "tmpfs"));
+        assert!(why(&mounts).ends_with("is of the type tmpfs"));
+        mounts[0].fstype = "xfs".into();
+        assert!(why(&mounts).contains("ext4 at /,"));
+        mounts[0].fstype = "ext3".into();
+        is_mounted(&v, &mounts[..3]).unwrap();
+        // On volumes too.
+        let v = testing::made(&testing::rlvm(), &[]);
+        assert!(is_mounted(&v, &[mount(".", "ext4"), mount("boot", "xfs")]).is_err());
+        is_mounted(&v, &[mount(".", "xfs"), mount("boot", "xfs")]).unwrap();
     }
 
     fn file(path: &str) -> Step {

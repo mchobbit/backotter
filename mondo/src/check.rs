@@ -9,7 +9,8 @@ use crate::media::{Format, Media, Place, SetFile};
 use crate::progress::Progress;
 use crate::report::{Code, Item, Report};
 use crate::set::{DataError, NullSink, SetDamage, SetEnd, SetReader, SinkError, Step};
-use crate::slices::{self, BigFile};
+use crate::slices::{self, BigFile, Slice0};
+use crate::write::root_no_dir;
 use std::collections::HashSet;
 
 /// Reads every set, list and slice of MEDIA.  What is damaged is on the
@@ -108,8 +109,16 @@ fn known_lists(media: &Media, report: &mut Report) {
                         xattrs, ACLs, capabilities and SELinux labels are missing";
             report.incomplete(Item::general(Code::ListDamaged, text));
         } else {
-            let text = "the backup was made without Mondo's -z: it has no lists of xattrs, \
-                        ACLs, file capabilities or SELinux labels";
+            let mut text = "the backup was made without Mondo's -z: it has no lists of xattrs, \
+                            ACLs, file capabilities or SELinux labels"
+                .to_owned();
+            if any(|s| s.format == Format::Star) {
+                // archive_this_fileset takes -acl out of star's arguments.
+                text.push_str(
+                    ".  star's sets have their own, but no ACLs where Mondo ran star a second \
+                     time, as it does when a file was gone or has a name in another set",
+                );
+            }
             report.note(Item::general(Code::Records, text));
         }
         return;
@@ -210,6 +219,10 @@ pub(crate) fn members(
                 if let Some(l) = &mut listing {
                     l.see(e.path.bytes());
                 }
+                if e.path.is_root() && e.kind != Kind::Dir {
+                    r.incomplete(root_no_dir().in_set(n));
+                    continue;
+                }
                 if let Some(why) = lost(&e, &mut links) {
                     r.incomplete(Item::about(Code::LinkTarget, e.path.bytes(), why).in_set(n));
                     continue;
@@ -309,11 +322,22 @@ fn why(e: DataError) -> String {
 /// Of a big file, in both commands.
 pub const NO_MD5: &str = "the backup has no MD5 for it, so only its length was compared";
 
+/// Of a big file that is neither a file nor a directory, in both commands.
+pub(crate) fn no_data(info: &Slice0) -> Item {
+    let t = info.mode & 0o170_000;
+    let text = format!("a big file of a kind that has no data (mode {t:o})");
+    Item::about(Code::Unsupported, no_slash(&info.name), text)
+}
+
 fn big(media: &Media, b: &BigFile, tools: &Tools, r: &mut Report) {
     let path = no_slash(&b.info.name);
     if !b.info.is_image() {
-        if let Err(e) = RelPath::clean(&b.info.name) {
-            r.incomplete(Item::about(Code::BadName, path, e));
+        let clean = RelPath::clean(&b.info.name);
+        match (&clean, b.info.mode >> 12) {
+            (Err(e), _) => r.incomplete(Item::about(Code::BadName, path, e)),
+            (Ok(p), 0o10) if p.is_root() => return r.incomplete(root_no_dir()),
+            (Ok(_), 0o04 | 0o10) => {}
+            (Ok(_), _) => return r.incomplete(no_data(&b.info)),
         }
     }
     if b.info.mode >> 12 == 0o04 {
@@ -407,69 +431,74 @@ fn lists(
 
 /// A set's file list, compared with what the set turns out to hold.
 pub struct Listing {
-    /// Sorted: the line as a path below the root, the line itself where it
-    /// can't be one, and whether the set has it.
-    lines: Vec<(Vec<u8>, Line)>,
+    /// Sorted, each once.
+    lines: Vec<Line>,
+    /// Some line is a whole path, as all are that Mondo lists itself.  Then a
+    /// loose one is no path, though the set may have a file it could mean.
+    whole: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Line {
-    Path,
-    /// Without a slash at its start, as every path of Mondo's own has.
-    Loose,
-    Seen,
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Line {
+    /// As a path below the root, or the line itself where it can't be one.
+    key: Vec<u8>,
+    /// Without a slash at its start: a piece of a name with a newline in it, or
+    /// from a list of the user's own (`-J`) with such paths alone.
+    loose: bool,
+    /// The set has it.
+    seen: bool,
 }
 
 impl Listing {
     pub fn new(names: Vec<Vec<u8>>) -> Self {
-        let line = |l: Vec<u8>| {
-            let kind = if l.starts_with(b"/") {
-                Line::Path
-            } else {
-                Line::Loose
-            };
-            (key(&l), kind)
+        let line = |l: Vec<u8>| Line {
+            key: key(&l),
+            loose: !l.starts_with(b"/"),
+            seen: false,
         };
         let mut lines: Vec<_> = names.into_iter().map(line).collect();
         lines.sort_unstable();
-        lines.dedup_by(|a, b| a.0 == b.0);
-        Self { lines }
-    }
-
-    fn find(&self, name: &[u8]) -> Option<usize> {
-        let key = key(name);
-        self.lines.binary_search_by(|(l, _)| l.cmp(&key)).ok()
+        lines.dedup();
+        let whole = lines.iter().any(|l| !l.loose);
+        Self { lines, whole }
     }
 
     /// The set has NAME.
     pub fn see(&mut self, name: &[u8]) {
-        if let Some(i) = self.find(name) {
-            self.lines[i].1 = Line::Seen;
+        let key = key(name);
+        // A whole path sorts before the loose line that looks like it.
+        let i = self.lines.partition_point(|l| l.key < key);
+        if let Some(l) = self.lines.get_mut(i).filter(|l| l.key == key) {
+            // An empty line is never a name.
+            l.seen = !l.loose || !(self.whole || l.key.is_empty());
         }
     }
 
     /// What the set hasn't, for the report; true: it is a loss.  DAMAGED:
     /// the set couldn't be read to its end.
     pub fn unseen(&self, damaged: bool) -> impl Iterator<Item = (bool, Item)> + '_ {
-        self.lines
-            .iter()
-            .filter(|(_, l)| *l != Line::Seen)
-            .map(move |(name, l)| {
-                let (loss, code, text) = if damaged {
-                    let text = "it is listed, and wasn't found before the damage";
-                    (true, Code::AfterDamage, text)
-                } else if *l == Line::Loose {
-                    let text = "part of a name with a newline in it, which Mondo can't back up";
-                    (true, Code::NewlineName, text)
-                } else if name.starts_with(b"dev/") {
-                    let text = "a device that was gone when Mondo came to it";
-                    (false, Code::DeviceGone, text)
-                } else {
-                    let text = "it is listed, and isn't in the set: gone or unreadable at the time";
-                    (true, Code::NotInSet, text)
-                };
-                (loss, Item::about(code, name, text))
-            })
+        self.lines.iter().filter(|l| !l.seen).map(move |l| {
+            if l.loose && l.key.is_empty() {
+                let text = "the file list has an empty line, which comes from a name with a \
+                            newline in it: Mondo can't back such a file up, and which one it was \
+                            isn't known";
+                return (true, Item::general(Code::NewlineName, text));
+            }
+            let (loss, code, text) = if damaged {
+                let text = "it is listed, and wasn't found before the damage";
+                (true, Code::AfterDamage, text)
+            } else if l.loose {
+                let text = "part of a name with a newline in it, which Mondo can't back up";
+                (true, Code::NewlineName, text)
+            } else if l.key.starts_with(b"dev/") {
+                let text = "a device that was gone when Mondo came to it";
+                (false, Code::DeviceGone, text)
+            } else {
+                let text = "it is listed, and isn't in the set: gone or unreadable at the time";
+                (true, Code::NotInSet, text)
+            };
+            (loss, Item::about(code, &l.key, text))
+        })
     }
 }
 
@@ -489,6 +518,35 @@ mod tests {
         let lost = r.incomplete_list().items().iter().map(|i| (i.code, i.set));
         let notes = r.note_list().items().iter().map(|i| i.code);
         (lost.collect(), notes.collect())
+    }
+
+    #[test]
+    fn a_piece_of_a_name_is_not_taken_for_the_file_it_looks_like() {
+        let unseen = |lines: &str, set: &[&str], damaged| -> Vec<_> {
+            let names = lines.split('|').map(|l| l.as_bytes().to_vec());
+            let mut l = Listing::new(names.collect());
+            for n in set {
+                l.see(n.as_bytes());
+            }
+            let text = |i: Item| (i.code, i.path.map(|p| String::from_utf8(p).unwrap()));
+            l.unseen(damaged).map(|(loss, i)| (loss, text(i))).collect()
+        };
+        let piece = |p: Option<&str>| (true, (Code::NewlineName, p.map(ToString::to_string)));
+        // "/x", and "/x" with a newline at its end, in a set with the root:
+        // star and afio have a name of their own for that.
+        for root in ["/", "."] {
+            assert_eq!(unseen("|/|/x|/x", &[root, "x"], false), [piece(None)]);
+        }
+        assert_eq!(unseen("|/x|/x", &["x"], true), [piece(None)]);
+        assert_eq!(unseen("", &["/"], false), [piece(None)]);
+        // "/a", "/x" and "/a", newline, "x"; the last time without "/x", which
+        // the set has all the same, as Mondo was started in "/".
+        let line = [piece(Some("x"))];
+        assert_eq!(unseen("/a|/a|/x|x", &["a", "x"], false), line);
+        assert_eq!(unseen("/a|/a|x", &["a", "x"], false), line);
+        // A list of the user's own.
+        assert_eq!(unseen("a|x|x", &["a", "x"], false), []);
+        assert_eq!(unseen("/a|/a/|/x|//x", &["a", "x"], false), []);
     }
 
     #[test]

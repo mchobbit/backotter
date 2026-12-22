@@ -826,7 +826,11 @@ pub(crate) mod tests {
     fn zeros_after_the_stream_are_counted_and_anything_else_is_damage() {
         let mut p = pack(b"x");
         p.extend([0; 10_000]);
-        assert_eq!(all(&p, 9), (b"x".to_vec(), Ok(Tail { zeros: 10_000 })));
+        let tail = Tail {
+            zeros: 10_000,
+            other: false,
+        };
+        assert_eq!(all(&p, 9), (b"x".to_vec(), Ok(tail)));
         p.push(1);
         assert!(all(&p, 9).1.unwrap_err().contains("follow"));
     }

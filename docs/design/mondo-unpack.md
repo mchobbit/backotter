@@ -6,13 +6,18 @@ boot`.  `bko-mondo check` reads a whole backup and writes nothing.  Where this
 fits, and what a Mondo backup is: mondo-options.md, "Restoring a Mondo
 backup".  The crate is `mondo/`; it has no dependencies.
 
-Status: built.  It has restored four real backups as root on the farm, and one
-of the restored systems was booted ("Results").
+Status: built.  It has restored six real backups as root in virtual machines,
+and three of the restored systems were booted ("Results").  The user approved
+its restore output on 2026-12-22, as it was at commit 8b85a1bb.  Three things in
+it have changed since and need approval: "Changed since the approval".
 
 How sure each format fact is:
 
-- **real**: seen in the one real backup read (3.2.2, x86-64, gzip, afio, one
-  medium, one big file);
+- **real**: seen in a real backup.  There are six, all made by Mondo 3.2.2 on
+  x86-64: four of one Debian 12 system (afio with gzip, bzip2 and lzop, and
+  `starbz`, star with bzip2), `ubuefi` (Ubuntu 24.04, afio with gzip) and `rlvm`
+  (Rocky Linux 10, star with bzip2).  "The real backup" is the first one: Debian
+  12, gzip, afio, one medium, one big file;
 - **run**: tried here with afio 2.5.2, star 1.6, getfattr 2.5.2 or getfacl
   2.3.2;
 - **source**: read in Mondo 3.2.2, the 3.3 snapshot, afio 2.5.2 or star 1.6,
@@ -31,12 +36,17 @@ Facts with no mark are real or run.
 ## Command line
 
 ```
-bko-mondo unpack --media DIR [--media DIR]... [--target DIR] [--dry-run] [--json]
+bko-mondo unpack --media DIR [--media DIR]... [--target DIR] [--layout FILE] [--dry-run] [--json]
 bko-mondo check --media DIR [--media DIR]... [--json]
 ```
 
 DIR is a medium, mounted or copied; any order.  Mounting ISOs is the caller's
 job.  The default target is `/mnt/bko-target`.
+
+`--layout FILE` names the layout the target was made from (mondo-layout.md).
+`unpack` then starts only if that layout is of this backup and accepted, and its
+file systems are mounted in the target.  It changes nothing in what is
+restored.
 
 | Exit | Meaning |
 |---|---|
@@ -99,7 +109,18 @@ The media:
 Counts in the records that disagree with the media (`files-in-filelist`, sets
 past the recorded last one, which are restored too) are notes (`records`).
 
-The target [all `target` but the last]:
+The layout, with `--layout`, after the media and before the target.  All of
+`layout --check`'s refusals can come here (mondo-layout.md, "Refusals"):
+
+- a file that can't be read, or that `bko-mondo layout` didn't make
+  [`not_a_layout`];
+- one of another backup [`layout_other_backup`];
+- one that can't be used [`layout_bad`];
+- one with open points nobody accepted, or edited since [`layout_not_accepted`];
+- a backup that `layout` itself refuses, by that refusal's own code (`luks` or
+  `needs_answer`, say).
+
+The target [all `target` but the first]:
 
 - not run as root [`not_root`] (a user namespace's root is enough);
 - not the mount point of a file system by `/proc/self/mountinfo`, or mounted
@@ -117,7 +138,10 @@ The target [all `target` but the last]:
   this a bind-mounted `/dev` would have the backup's
   device nodes and owners written into the rescue system's own;
 - not empty.  Allowed: `lost+found`, mount points, and directories that hold
-  only these.
+  only these;
+- with `--layout`: a file system of the layout's fstab that isn't mounted at its
+  place in the target, or is of another type.  ext2 to ext4 count as one type,
+  and `noauto` lines count too, since `load` mounts them.
 
 The media are opened without following a symbolic link and only as regular
 files, so a hostile medium can't have `archives/0.afio.gz` be a link to a
@@ -129,10 +153,11 @@ something.
 
 1. The refusals above.  A descriptor is opened on each file system of the
    target.
-2. The sets, 0 to the last: data, owner, mode, star's own xattrs, times.
+2. The sets, 0 to the last: data, owner, mode, star's own xattrs but for ACLs,
+   times.
 3. The big files, by number.
 4. Mondo's xattr and ACL lists, set by set, then the `.big` ones.
-5. star's ACLs.
+5. star's ACLs, in each of the three forms it stores them ("Attribute lists").
 6. Directory times, the deepest first, the root last.
 7. `syncfs` on each file system.  Then the report.
 
@@ -207,7 +232,7 @@ The target was empty, so anything in a member's place came from the backup
 | not a directory | empty directory, not a mount | as above |
 | not a directory | full directory, or a mount | the old one stays, the new one isn't made; incomplete, `type_conflict` |
 | hard link | the same file already | nothing to do.  afio loses the file here (run) |
-| root (`.`) as anything but a directory | | incomplete, `type_conflict` |
+| root (`.`) as anything but a directory | | incomplete, `type_conflict`.  `check` says so too, for a big file as well |
 
 The later one wins because afio, star and Mondo do it so.  Removing a file
 leaves the other names of its inode alone.
@@ -353,8 +378,16 @@ Files that got holes are noted (`made_sparse`).
 - With xattr lists on the media, or in the records, each set must have one; an
   ACL list isn't missed then, since the xattr list has the ACLs.  Otherwise
   the same goes for the ACL lists.  A missing one is `list_damaged`.
-- star can also store ACLs as plain attributes.  Those wait for the end like
-  its named ones, and one from Mondo's lists wins.
+- star can also store ACLs as plain attributes: `system.posix_acl_*`, and from
+  XFS `trusted.SGI_ACL_FILE` and `trusted.SGI_ACL_DEFAULT` (real).  Those wait
+  for the end like its named ones, and one from Mondo's lists wins.  XFS takes
+  the second of its own as the directory's default ACL, so whatever is made in
+  the directory after it gets entries the source didn't have (run, on XFS).
+  Elsewhere the two are attributes like any other.
+- An XFS source's xattr list has a file's ACL twice (real), as
+  `system.posix_acl_access` and as `trusted.SGI_ACL_FILE`.  On an XFS target only
+  the first is set, which gives the other too.  XFS takes the other as it is, so
+  it would undo an ACL that had to follow the mode (above; run, on XFS).
 - For a star set the lists are applied too, after star's own records.  star
   can't tell the attribute `a=b` with value `c` from `a` with value `b=c`.
   Where the list has a name that starts with one star gave plus `=`, and
@@ -362,9 +395,15 @@ Files that got holes are noted (`made_sparse`).
   block and looked up in the block's, sorted.  With no list the first `=`
   splits.
 - Both ways of escaping are read: `\ooo`, and `\\` (getfacl's).
+- The root directory is `.` in the lists where Debian's or Ubuntu's getfattr and
+  getfacl made them, and nothing at all in Rocky Linux 10's: `# file: ` and the
+  line's end (real).  Both are the root and are applied to it.  An archive
+  never has such a name: afio stores `.`, star `/` (real).  There an empty name
+  is `bad_name`, for a directory too.
 - A backup made without `-z` has no lists.  One line at the start says that
   xattrs, ACLs, capabilities and SELinux labels aren't in it.  With afio it
-  isn't "incomplete": the backup never had them.
+  isn't "incomplete": the backup never had them.  With star the line says too
+  that some sets can lack ACLs ("Sets that star wrote twice").
 - Mondo's `-z` makes each kind of list only where the source has the program
   for it (source), so a backup can have ACL lists alone.  A note then says
   that xattrs, capabilities and labels aren't in it.
@@ -432,6 +471,52 @@ signs.
 star 1.6 refuses the `-xattr` Mondo gives it, so real star sets come from an
 older star.  None was available; everything here is from star 1.6 with
 `-xattr-linux`.
+
+### Sets that star wrote twice
+
+Mondo runs star once more, up to three times in all, when it ends with an
+error (`archive_this_fileset`).  star does so for a file that was gone, and also
+for a hard link that has a name in another set ("Missing links"), so this is
+common: 8 of the 96 sets of `rlvm`, a whole Rocky Linux 10 (real, from its log).
+Two things follow.
+
+**Old bytes behind the archive.**  star writes over the first try's file and
+doesn't cut it off (source, run); Mondo deletes the file only before the first
+try.  A second try that comes out shorter leaves the end of the first one
+behind it.  In `rlvm` 3 sets had 1942, 508 and 101 such bytes (real).  afio cuts
+its file off (source).
+
+`bzip2` stops at what isn't a stream and says so.  For a star set packed with
+bzip2, which is every packed one Mondo makes, that is only a note (`records`,
+with the number of bytes) if all of this holds:
+
+- the archive came to its own end block, and nothing but zeros follows that in
+  the stream;
+- `bzip2` found every checksum right;
+- behind the stream no archive begins, at any byte: bzip2, gzip, xz, lzop,
+  .lzma from a pipe, tar or cpio.  Right behind it one of the bytes that tell an
+  archive may be wrong, since that is what a second archive with a flipped bit
+  looks like;
+- the set has a file list that can be read and isn't empty.  The old bytes can
+  have the only copy of a file that was gone at the second try, and only the
+  list shows that.
+
+Then a listed file that isn't there is `not_in_set`, `device_gone` or
+`newline_name` as in any whole set.  Otherwise it's `set_damaged`.  An archive
+further back whose own first bytes are damaged isn't seen; the files it had are
+on the report if the list has them.
+
+Nothing changed for a member of an afio set, a slice, a list or a set packed
+otherwise: more than zeros behind one of those streams is damage.  What follows
+the end of an afio set, or of a star set that isn't packed, was a note before and
+is one now.
+
+**No ACLs.**  Before the second try Mondo takes `-acl` out of star's arguments,
+so such a set has no ACLs of star's (real: `starbz`, set 0; an XFS source has
+them all the same, as the attribute `trusted.SGI_ACL_FILE`).  They are in
+Mondo's lists, which are applied to star's sets too.  A star backup made without
+`-z` has lost them.  Nothing in the set shows it for certain, so a note says it
+of every such backup.
 
 ## Big files
 
@@ -502,8 +587,12 @@ Each whole set is compared with its `filelist.N`.  A name that isn't in the
 set is `not_in_set`: the file vanished, or couldn't be read, or afio failed.
 Under `/dev` it's only a note (`device_gone`): the kernel makes those nodes
 anew at each boot, and some vanish during any backup.  A line that doesn't
-start with `/` is half of a name with a newline (`newline_name`); Mondo can't
-back such files up.  The real backup has one of each, and so ends with exit 4
+start with `/` is a piece of a name with a newline (`newline_name`); Mondo can't
+back such files up.  It's never taken for a file the set has, though one can
+have that very path.  An empty line is such a piece too, of a name that ends in
+a newline, and not the root; it has no path in the report.  Only in a list
+without any whole path, which can be a user's own (`-J`), are lines without a
+slash paths.  The real backup has one of each, and so ends with exit 4
 because of the file with a newline that was put there on purpose.
 
 ## Decompressors
@@ -681,6 +770,8 @@ command that made it in a `README`:
 - star's: sparse files (a hole at the end, all hole, more than 21 regions),
   long names, xattrs with NUL and newline, ACLs with names, the C locale's cut
   name, bzip2 under a `.gz` name;
+- cut from `rlvm`: what the first try left behind two star sets, and set 0's
+  entries for `/` and `/boot`, in the archive and in both lists;
 - slice 0 from the real backup (736 bytes), made ones for arm64 and i386, an
   ia64-shaped one that must be refused;
 - lists from getfattr and getfacl with every escape;
@@ -779,10 +870,83 @@ VMs on chopin.  Four backups, all made by Mondo 3.2.2 itself:
 - star 1.6 no longer knows the `-xattr` Mondo 3.2.2 passes, so that backup
   was made through a wrapper that passes `-xattr-linux`.
 
-Not proven yet: `trusted.*` attributes and SELinux labels from a real backup;
-a btrfs or XFS target; UEFI; lzma and xz sets made by Mondo; star 1.5's own
-sets; other distributions and Mondo versions; i386's slice 0 from a real
-machine.
+### Two more systems, on disks made by `layout`
+
+The same day, `ubuefi` and `rlvm`, each into file systems that `bko-holt load`
+had made on a blank disk from the layout of `bko-mondo layout` (mondo-layout.md,
+"Restored for real"):
+
+| Backup | Sets | `unpack` | Target |
+|---|---|---|---|
+| `ubuefi`: Ubuntu 24.04, UEFI, afio + gzip | 166 on 1 medium | 53 s | ext4, and FAT at `/boot/efi` |
+| `rlvm`: Rocky Linux 10, star + bzip2, SELinux | 96 on 1 medium | 131 s | XFS on LVM, XFS at `/boot` |
+
+Both booted: systemd `running`, no failed units.  Rocky enforced SELinux with no
+denial in its journal.  Compared with the sources' records, outside `/dev`,
+only these differ:
+
+- files the running systems wrote after Mondo had read them, and the times of
+  their directories;
+- `/proc`, `/sys`, `/run` and Mondo's own work disk at `/mnt/work`, which were
+  mounted: the backup has what the mounted file system had;
+- paths that aren't in the backup: `/tmp`, what is in Ubuntu's `/run`, the file
+  with a newline, one made after the backup;
+- hard links whose names are in different sets: 128 paths of `rlvm`, 9 of
+  `ubuefi`;
+- what Mondo doesn't store: inode flags, holes in small files (`ubuefi`, 15),
+  and with them a few block counts.
+
+Everywhere else owners, modes, ACLs, capabilities, SELinux labels and all other
+attributes are the same, the root directory's too.
+
+`rlvm`'s report said more than was true, now fixed: three sets were called
+damaged for the old bytes behind them ("Sets that star wrote twice"), though each
+of their files came back right, and the root's name in the two lists of set 0 was
+`bad_name`.  Star's own records had given the root all it should have.  An afio
+backup of such a system would have lost the root's attributes, its SELinux label
+first of all.
+
+The program before and after that fix, on an arm64 machine: `check` of all six
+backups differs for `rlvm` alone, which now has the newline file as its only
+fault (two items, exit 4), and notes about the old bytes and a device that was
+gone.  `unpack` of `rlvm` and of the first backup in a user namespace gives the
+same trees: every path, content, owner, mode, time, link and attribute.
+
+The same evening, on x86-64 as real root, the final code restored `ubuefi`,
+`rlvm` and the first backup (Debian 12) onto blank disks again, and all three
+booted (Rocky with SELinux enforcing, no denial).  The only faults reported are
+the newline file's two items.  `ubuefi` and `rlvm` came out as the first time,
+but for the block counts of two files.  The first backup differs from its
+source only in the kinds of things listed above, and in two of systemd's
+temporary directories under `/var/tmp`, gone from the source by the time its
+record was made.
+
+### Changed since the approval
+
+Since commit 8b85a1bb a restore writes three things differently.  Each needs the
+user's approval.
+
+1. What the lists have for the root under an empty name is applied to `/`.  It
+   was refused before.  An afio backup of a system like Rocky 10 would have lost
+   the root's attributes.
+2. star's ACLs in XFS's form are set at the end.  Before, a directory's default
+   ACL was there first, and on XFS all that was made in it later got entries the
+   source never had, with exit 0.
+3. On XFS an ACL that has to follow the mode really does.  Before, the list's
+   second form of it undid that, while the report said it had been done.
+
+2 and 3 were run on 2026-12-22 as real root on XFS (Linux 6.12, arm64), before
+and after the change, on small made-up sets with the record of a real directory
+of `rlvm`.  For `rlvm` itself nothing changes: its two directories with a default
+ACL are empty.  Restored whole there, before and after, its 51,648 paths are the
+same in contents, owner, mode, times, blocks, links and every attribute, and the
+attributes, `security.*` and XFS's `trusted.*` too, are the source's.
+
+Not proven yet: other `trusted.*` attributes than XFS's; a btrfs target (there
+a directory's `btrfs.compression`, which star stores, is set before its files
+are made, and they may take it over: from knowledge of btrfs, not run); lzma and
+xz sets made by Mondo; star 1.5's own sets; other distributions and Mondo
+versions; i386's slice 0 from a real machine.
 
 ## Open points
 

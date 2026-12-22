@@ -49,7 +49,7 @@ pub fn names(r: &mut dyn BufRead) -> Result<Vec<Vec<u8>>, String> {
 /// One file's extended attributes, from `getfattr --en=hex -m - -h -d`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XattrBlock {
-    /// Unescaped, as the list has it (no leading slash).
+    /// Unescaped, as the list has it: no leading slash, but `/` itself.
     pub path: Vec<u8>,
     pub attrs: Vec<Xattr>,
 }
@@ -440,6 +440,9 @@ impl<R: BufRead> Blocks<R> {
             match self.line(None)? {
                 Line::End => return Ok(None),
                 Line::Is(l) if l.is_empty() => {}
+                // The leading slash is taken off, and some versions then leave
+                // nothing of `/` (Rocky Linux 10's), others a dot.
+                Line::Is(l) if l == FILE => break b"/".to_vec(),
                 Line::Is(l) if l.starts_with(FILE) => break unescape(&l[FILE.len()..]),
                 Line::Is(l) => {
                     let start = show(&l[..l.len().min(100)]);
@@ -533,6 +536,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Of a real backup of Rocky Linux 10, where they leave nothing of `/`.
+    #[test]
+    fn a_name_of_nothing_is_the_root() {
+        let (x, bad) = xattrs(fixture!("xattr-root"));
+        assert!(bad.is_empty());
+        let label = |of: &str| {
+            let value = format!("system_u:object_r:{of}:s0\0").into_bytes();
+            vec![(b"security.selinux".to_vec(), value)]
+        };
+        assert_eq!((&x[0].path[..], &x[0].attrs), (&b"/"[..], &label("root_t")));
+        assert_eq!(
+            (&x[1].path[..], &x[1].attrs),
+            (&b"boot"[..], &label("boot_t"))
+        );
+        let (a, bad) = acls(fixture!("acl-root"));
+        assert!(bad.is_empty());
+        assert_eq!((&a[0].path[..], &a[1].path[..]), (&b"/"[..], &b"boot"[..]));
+        // The bits of 0555.
+        assert!(a[0].access.iter().all(|e| e.perm == 5) && a[0].access.len() == 3);
+        assert_eq!(xattrs(b"# file:\nuser.x=0x00\n\n").1.len(), 1);
     }
 
     const ODD: &[u8] = b"mnt/t/l/back\\slash nl\n cr\r tab\t \xff";

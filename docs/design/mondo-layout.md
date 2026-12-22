@@ -1,0 +1,1600 @@
+# bko-mondo layout: design
+
+2026-12-22.  `bko-mondo layout` reads a Mondo Rescue backup and writes a
+layout for `bko-holt load`, so that the disks can be made again, the files
+unpacked and the system booted.  Where it fits: mondo-options.md, "Restoring a
+Mondo backup".  The other half, the files, is mondo-unpack.md.  It is a new
+subcommand of the crate `mondo/`, which stays without dependencies.
+
+Status: built, in `mondo/src/layout/`.  Layouts put together by hand by these
+rules, from the records of three real backups, are planned by `bko-holt load`
+without a problem ("What was tried"), and the program makes the same layouts
+but for the differences listed there; a test in holt plans the program's.  All
+three have made a disk each, and the systems booted ("Restored for real").
+
+How sure each fact is:
+
+- **real**: seen in a real backup.  There are three kinds, all Mondo 3.2.2
+  with Mindi 3.0.2: `deb` (Debian 12, BIOS, MBR, ext4, swap), `ubuefi` (Ubuntu
+  24.04, UEFI, GPT, ESP, ext4, swap file) and `rlvm` (Rocky 10, BIOS, GPT, XFS
+  `/boot`, XFS root and swap on LVM, SELinux);
+- **run**: tried here;
+- **source**: read in Mondo, Mindi, util-linux or bko-holt, not run.
+
+Facts with no mark are real or run.
+
+Two facts that shape much of this: the log to read is always
+`archives/0.mondoarchive.log`, the last medium's being the fullest; and the
+rescue system's defaults can't be had for file system features, since `load`
+turns off every feature the layout doesn't list.
+
+## Principles
+
+1. `load` doesn't check a layout.  Two partitions on the same sectors, ext4
+   without a journal or a missing UUID all give a clean plan (run).  So
+   everything is checked here, before anything is written.
+2. What Mondo recorded is used.  What it didn't is worked out, and marked as a
+   guess with its source, its reason and what happens if it is wrong.  What
+   can't be worked out is asked for.
+3. A script or an LVM command from the backup is never run.  It is text to
+   parse.  A line that isn't understood stops the run and is shown.
+4. The backup is damaged or hostile until proven otherwise.
+5. The same backup and the same answers give the same layout, byte for byte.
+   There are no random values and no date of the run in it.
+6. bko-holt learns nothing about Mondo.  It gets an ordinary layout.
+
+## What the first version takes
+
+ext2, ext3, ext4, XFS, FAT and swap, on partitions or on linear and striped
+LVs; BIOS and UEFI; MBR and GPT; GRUB 2; x86-64; the systems below.  All else
+is refused ("Refusals").
+
+The systems are fewer than bko-holt's.  Many of holt's need fields in the
+layout that only a live system can give (boot entries, snapshots, stores).  A
+layout without them could plan cleanly and not boot.  So `layout` has its own
+table, `SYSTEMS`:
+
+| Family | `ID` and major version | Boot files made with |
+|---|---|---|
+| Debian | debian 12, 13, 14; ubuntu 24, 26; linuxmint 22; zorin 18; neon 24; elementary 8; tuxedo 24; devuan 6; kali | initramfs-tools, `/boot/grub` |
+| Red Hat | rocky 10; almalinux 10; centos 10; fedora 44, 45; nobara 44; ultramarine 45 | dracut, `/boot/grub2` |
+
+- Debian 14 has no `VERSION_ID` while it is in testing: then
+  `VERSION_CODENAME=forky` counts, as in holt.
+- An `/ostree` directory in the file lists means an image-based edition:
+  refused.
+- A test reads `holt/src/osrel.rs` as text and fails if a row here isn't in
+  holt's `SUPPORTED`.  The table itself can't be shared: that file needs holt's
+  `sys`.
+
+## Command line
+
+```
+bko-mondo layout --media DIR [--media DIR]... [--set NAME=VALUE]... [--output FILE] [--json]
+bko-mondo layout --check FILE --media DIR [--media DIR]... [--json]
+bko-mondo layout --accept FILE --media DIR [--media DIR]... [--hash HEX] [--json]
+```
+
+- The first form makes a layout.  Without `--output` nothing is written: the
+  text shows what the layout would be.
+- `--check` looks at a layout made before, perhaps edited since.  It writes
+  nothing.
+- `--accept` does what `--check` does, shows the open points and asks.  Then
+  it marks the file as accepted.
+- A question needs a reader: the points are shown where the user can see them,
+  on stdout if it is a terminal, else on stderr.
+- All three take every medium, in any order, as `unpack` does.  All of
+  `unpack`'s refusals about media hold here too: a backup that can't be
+  unpacked shouldn't cost anyone a disk.
+
+| Exit | Meaning |
+|---|---|
+| 0 | the layout is good and nothing is open: no guess in it, or it is accepted |
+| 1 | FILE couldn't be written |
+| 2 | bad arguments |
+| 3 | refused; nothing was written |
+| 4 | the layout is good, but points are open: it needs the user's acceptance |
+
+These are `unpack`'s numbers.  **4 is the usual end of the first form**: no
+Mondo backup records an ext or XFS feature list, so nearly every layout has a
+guess.  `--check` ending with 0 is the only sign an unattended restore may go
+by.
+
+**The file.**  `--output` never replaces anything: a FILE that exists is
+refused [`output`].  It is written to a new file beside it (`O_EXCL`, 0600),
+synced, and put in place with `renameat2(RENAME_NOREPLACE)`, or `link` and
+`unlink` where the file system lacks that.  `--accept` replaces FILE the same
+way, after checking that its bytes are still those that were read.  A FILE
+that is a symbolic link is refused.  `BKO_HOLT_NO_COMMIT` means that no form
+writes: the text says so, and the exit status is what it would have been.
+
+So the only file of another is the one with a name like
+`.bko-mondo-layout.PID.0`, left beside FILE by a run that was killed.  An
+accepted file keeps its owner and mode.
+
+**`--set`** gives an answer or overrules a value.  It takes a closed list of
+names, not any path in the JSON: what follows from the value is then worked
+out again from it, and nothing can be set that isn't checked.
+
+| Name | Value |
+|---|---|
+| `vda.table` | `gpt` or `dos` |
+| `vda.id` | the disk GUID, or the MBR signature as 8 hex digits |
+| `vda.sectors`, `vda.sector-size` | the disk's size in sectors; 512 or 4096 |
+| `vda2.start`, `vda2.sectors` | in the disk's sectors |
+| `vda2.type` | a GUID, or an MBR type as `0x83` |
+| `vda2.uuid` | a partition's GUID on GPT (not the file system's UUID) |
+| `VG/LV.extents` | an LV's size, where `/etc/lvm/backup` is missing |
+| `boot.entry` | a directory in `EFI/`, such as `ubuntu` |
+| `boot.generator` | `initramfs-tools` or `dracut` |
+| `boot.disk` | the disk GRUB's boot code goes to (BIOS), such as `vda` |
+| `vda1.fs-uuid` | a file system's UUID, in the form of its type; `VG/LV.fs-uuid` too |
+| `vdb.use` | `yes` or `no`: make a disk that would be left out, or leave one out.  `no` is refused for a disk that has part of the system.  For one that is left out anyway it is the yes to that, and there is no open point.  `yes` brings the other disks of its volume group too |
+
+An answer that differs from what the backup says is an open point,
+[`overruled`], with both values.  One that only fills a gap is listed under
+"Given by you".
+
+A name twice, an unknown name, a device the layout doesn't have, an answer that
+nothing asks for (`boot.disk` on UEFI) or a value of the wrong form is exit 2.
+So is one that can't be: `vda.table` against an exact log, whose types mean
+nothing in the other table, or places that overlap.  With something missing as
+well, that comes first: `needs_answer`.  Anything else can be changed in the file with an
+editor, and `--accept` then shows the change.
+
+## What is read
+
+`Media::open` first, as for `unpack`.  Then:
+
+| What | From | Limit |
+|---|---|---|
+| `tmp/mondorestore.cfg`, `tmp/mountlist.txt`, `tmp/i-want-my-lvm`, `etc/fstab`, `etc/mke2fs.conf`, `etc/raidtab`, `BOOTLOADER.MBR` | `images/all.tar.gz`, in the pass that is made anyway | 1 MiB each; one that is longer is `Unreadable` and changes nothing for `unpack` |
+| the log | `archives/0.mondoarchive.log` of the last medium, gzip by its first bytes | 1 GiB unpacked, read by line; 4 MiB kept a section |
+| names | every `filelist.N`, and the big files' names from their slice 0 | as in `unpack`; only names a filter wants are kept |
+| small files of the system | the sets their names are in | 1 MiB each (`grub.cfg` 4 MiB), 256 files, 32 MiB together |
+
+The small files: `/etc/fstab`, `/etc/os-release` and `/usr/lib/os-release`,
+`/etc/hostname`, `/etc/crypttab`, `/etc/mdadm.conf` and
+`/etc/mdadm/mdadm.conf`, `/etc/raidtab`, `/etc/mke2fs.conf`, `/etc/default/grub`, `/etc/kernel/cmdline`,
+`/etc/selinux/config`, `/etc/initramfs-tools/conf.d/resume`, each
+`/etc/lvm/backup/*`, `/etc/lvm/devices/system.devices`, `/boot/grub/grub.cfg`
+or `/boot/grub2/grub.cfg`, `/boot/loader/entries/*.conf`, and on the ESP
+`EFI/*/BOOTX64.CSV` and `EFI/*/grub.cfg`.  Of the loaders on the ESP
+(`shim*.efi`, `grub*.efi`, `BOOTX64.EFI`, `bootmgfw.efi`; 16 MiB together,
+beside the 32) only the size and the SHA-256 are kept.
+
+- The file lists say which sets to open.  Reading a dozen files takes 8 to 311
+  ms that way; walking every set of a star backup took 51 s.
+- Names are compared whole.  `*/grub.cfg` would also find the example in
+  `/usr/share/doc`.
+- A path in two sets: the later one, as `unpack` restores it.
+- `/etc/os-release` is a symbolic link on most systems, and what it leads to
+  is in another set.  Links aren't followed; both paths are asked for.  Only a
+  link, or nothing there, makes the second one count: a damaged first one is
+  bad.
+- A hard link has its data under another name of the same set.  star keeps no
+  data with it, so the set is read again for that name.
+- A set that can't be read is `Unreadable`, never "not there".  Whether that
+  stops the run depends on the file: for `/etc/fstab` the records have a copy,
+  for `/etc/crypttab` it is a refusal, since it could hide encryption.
+- The records' `*.sample` files are Mindi's own, not the system's: ignored.
+- `/etc/fstab` comes from the sets, since that one will be restored.  So do
+  `/etc/mke2fs.conf` and `/etc/raidtab`, and only if they are in no set the
+  records' copy counts.  Mindi never puts a raidtab into `all.tar.gz`: it goes
+  into `initrd.img` (source).
+- A set without a file list is refused [`unreadable`]: nothing says what is in
+  it, so nothing could be called "not there".  So is a list that can't be read.
+- What comes after the damage in a damaged `all.tar.gz` is `Unreadable` too.
+
+**Names wanted** (the filter): `/boot/**`, `/efi/**`, `/ostree`,
+`/usr/lib/modules/*` and `/lib/modules/*` (the directory itself),
+`/etc/lvm/backup/*`, the small files above, `/etc/multipath.conf`,
+`/etc/zfs/zpool.cache`, `/usr/bin/dracut`, `/usr/lib/dracut/dracut-init.sh`,
+`/usr/sbin/mkinitramfs`, `/usr/share/initramfs-tools/hooks`,
+`/usr/lib64/ld-linux-x86-64.so.2` and
+`/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2`.  A second pass, once fstab is
+known, counts the names below each mount point of fstab, the mountlist and, for
+what is on a device, `mount result:`, and below `/usr`, `/etc` and `/var`.  A name counts once, for the deepest of these
+directories, and `lost+found` doesn't count.
+
+An ESP is a directory `boot/efi`, `efi` or `boot` with files in its `EFI/`.
+Paths on it are given from its top (`EFI/ubuntu/shimx64.efi`), spelled as they
+are and compared without regard to case.  Below `/boot`, `/boot/efi` spelled so
+is a mount point, and not the `EFI/` of an ESP at `/boot`.
+
+The file lists don't tell directories from files, and Rocky has an empty
+`/boot/efi/EFI/rocky` on BIOS too.  So a name in `EFI/` that nothing is below
+and that has no dot in its last part is looked up in its set.  If the set can't
+say what it is, it counts as a file.
+
+## The parsers
+
+Each takes bytes and gives a list, or `NotUnderstood` with the line.  None
+opens a file or decides anything.  A line ends at LF; a CR before it goes.  A
+NUL, or a byte that isn't UTF-8 outside a comment, is not understood.
+
+### mountlist.txt
+
+```
+row    = device SP mount SP format SP size [SP id]
+size   = KiB | "lvm" | "raid"
+```
+
+Real:
+
+```
+/dev/vda3 lvm lvm 15725568 Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9
+/dev/mapper/rl_rocky10--lvm-root / xfs lvm ed2eba30-f65c-4d0c-a038-a32055e08142
+/dev/vda2 /boot xfs 1048576 b9bbcd69-0048-4f7c-88f7-078ffceaf78e
+```
+
+- A partition's KiB is fdisk's sectors exactly.  Swap is what the kernel can
+  use, from `/proc/swaps`: whole pages of 4 KiB, less one for the header.
+- The last column is the file system's UUID; for a PV, the PV's UUID; where
+  fstab says `LABEL=` the label; where it says `PARTUUID=` perhaps that
+  (source).  So it is read together with fstab's line for the same mount
+  point, and taken as a UUID only if it has the form for its format.
+- The device is a kernel name even where fstab says `/dev/disk/by-uuid/...`:
+  Mindi follows the link.
+- Rows belong to a device, not to a mount point: two rows can have the same
+  one (swap, or a line of fstab written twice).
+- The mount point can be another device's.  Mindi looks for the device in fstab
+  with `grep -w`, which finds `vg-var` in `vg-var-log` too, and takes the first
+  line (source).  So the row's is taken if `mount result:` or a line of fstab
+  that names this device has it; else the one `mount result:` has for the
+  device; else that line's; and a note, `mount_point`, says so.  This is done
+  once, before anything is decided (`fs::put_right`): which disks are needed
+  goes by the mount points too.
+- So a row can also have `none` with any format, from the line of a swap
+  (`vg-data` in `vg-data--swap`: Mindi's own pipeline, run).  From a line with
+  `swap` there it gets that as its format too, and off LVM a made-up size.
+- A device can have several rows.  One counts: the one that is mounted there;
+  of those a directory of the system before one with files in the backup, before
+  any other.
+- Swap that wasn't active has a made-up size: Mindi takes an average, at least
+  125000, and says `I'm guessing` in the log (source).  It isn't compared.
+- It lists fstab's lines and the PVs, nothing else.  A BIOS boot partition or
+  one of another system isn't in it.  Swap files are left out.
+- White space at the end of a line is Mindi's: it leaves the last column empty
+  for a file system without a UUID.  A size of `-1` is not understood.
+- Mount points have fstab's escapes (`\040`).  `image` as a mount point is a
+  partition image of `-x`: refused.
+
+### The log
+
+The sections looked for, by their exact title, with or without `INFO: ` before
+it: `mount result:`, `cat /proc/cmdline`, `cat /proc/swaps:`, `cat
+/proc/mdstat:`, `cat /proc/partitions:`, `df result:`, `df -i result:`, `Full
+fdisk info`.
+
+```
+section = title LF dashes LF *(line LF) end LF         ; dashes: 10 or more "-", nothing else
+end     = dashes | "No file /..." | "No pseudo file /..."
+```
+
+`mount result:` ends with `No file /etc/raidtab` in all three backups: Mindi
+says that in place of the next section, before the dashes.
+
+- The log is mostly other text, so a line outside these sections is no
+  concern.  Inside one, the section's own parser decides.
+- A section that comes twice with the same content is fine.  With different
+  content neither is used, and a note says so.
+- A section without its end is cut off: not used.  All of these are `Bad`, and
+  only a section that isn't there at all is `Absent`.
+- More lines are looked for: the last `exclude_paths is now '...'` and
+  `include_paths is now '...'` or `include_paths = '...'`, and each `Excluding
+  DEV from mountlist (due to ...)`.  They only explain to the user why
+  something is missing.  Of the last 4096 different ones count, none longer than
+  4 KiB.
+- A log that is missing or damaged is no refusal: "Without a log".
+
+The text is always English: Mindi's `mr-parted2fdisk` sets `LC_ALL=C` before it
+runs fdisk (source).  `df`'s header isn't, so its columns go by place.
+
+`mount result:` is `SPEC on DIR type TYPE (OPTIONS)`, split from the right,
+since DIR can have spaces; SPEC ends at the first ` on /`.  In `df` and `df -i`
+the first three numbers with a percentage and a path after them are the
+columns, so that both ends can have spaces.  `-` is allowed for a number
+(`systemd-1` has them): such a row is left out.
+
+### fdisk -l
+
+A block starts with `Disk DEVICE: SIZE, N bytes[, N sectors]`.  Known lines in
+it: `Disk model:`, `Units...`, `Sector size (logical/physical): N bytes / N
+bytes`, `I/O size`, `Disklabel type:`, `Disk identifier:`, `Alignment offset:`,
+`Geometry:`, a table with its header, `Partition N does not start on physical
+sector boundary.`, `Partition table entries are not in disk order.`, `GPT PMBR
+size mismatch ...`, `The backup GPT table is ...`, and blank lines.
+
+| Form | Told by | Used for |
+|---|---|---|
+| util-linux 2.26 and later | `Disklabel type:`, and a `Sectors` column | everything |
+| 2.22 to 2.25, MBR | `Disk label type: dos`, `Units = sectors of 1 * N = N bytes`, `Blocks   Id  System` | everything: sectors = end - start + 1.  A `+` after Blocks goes |
+| 2.22 to 2.25, GPT | `#         Start          End    Size  Type            Name` | the size, the sector size and the GUID.  Sizes are rounded, and types are named differently |
+| before 2.22 | `Units = cylinders of ...` | the size alone.  With GPT, Mindi puts parted's numbers in this form, and they are partly made up (source) |
+
+The systems taken all have 2.38 or later.  The older forms are read so that
+they are never taken for the new one.
+
+Rows, after the header of the first form:
+
+```
+dos = device ["*"] start end sectors size id type      ; id: 1 or 2 hex digits
+gpt = device start end sectors size type               ; type: the rest of the line
+```
+
+fdisk's remarks and errors (`GPT PMBR size mismatch`, `The backup GPT table
+is ...`, `fdisk: cannot open ...`) come before the block they are about (run),
+so they are known anywhere and belong to no disk.
+
+A line that starts with the block's device and doesn't parse, or any other
+unknown line, is that disk's `fault`.  So is a line that is missing (units,
+sector size, the table's identifier), sizes that don't agree, a partition past
+the end of the disk, a number twice, a row of type `ee` in an MBR (a GPT that
+fdisk could not read) and a device with two blocks.  A disk with a fault has no
+table and no partitions in `Facts`.  It stops the run if the disk is in the
+layout, and only then: a printer's card reader must not stop a restore.  A
+section with text and no block that can be told is `not_understood` as a
+whole, never "Without a log".
+
+`start`, `end` and `sectors` must agree with each other.  Values are in logical
+sectors: 1 MiB is sector 2048 with 512 bytes, 256 with 4096.  LVM's text always
+counts 512 bytes and `/proc/partitions` KiB.
+
+Tables of other kinds (`sun`, `sgi`) are `TableKind::Other`, and their rows
+aren't read.
+
+A block without a table is a `whole_disk` case if the mountlist has the disk
+itself, as a PV or a file system.
+
+fdisk also lists LVs with their exact size (`Disk
+/dev/mapper/rl_rocky10--lvm-root: 13.39 GiB, 14382268416 bytes, ...`), RAM
+disks, and the disk the ISO was being written to.
+
+### GPT type names
+
+fdisk prints a name, never the GUID.  The table is libfdisk's own: 222 names
+in 2.41, none of them twice (run, asked through the library).  `parttypes.rs`
+has all of them.  The libraries in the three backups (2.38.1, 2.39.3 and
+2.40.2) have the same names for the same GUIDs, and fewer of them (run).  2.26
+to 2.37 weren't looked at; none of the systems taken has one.  A name that
+stood for two GUIDs over time would be `Several` and asked for; there is none
+so far.  `unknown`, which fdisk prints for a GUID it has no name for, is asked
+for, as `vda4.type`.  A test has the installed `sfdisk` make a partition of
+each type in a file and compares the names fdisk gives them.
+
+MBR types are hex in the text and need no table.
+
+### fstab, crypttab, mdadm.conf, raidtab
+
+- fstab: six fields by white space, the last three optional (`defaults 0 0`),
+  `#` at the start of a line, octal escapes.  As holt's `mounts::parse_fstab`;
+  a test runs both on the same lines.  holt passes over a line it can't use;
+  here it is not understood, and so is a seventh field that isn't a comment.
+  `/boot/` is `/boot`.  Quotes stay in the first field, as in holt.
+- crypttab: any line that isn't a comment is encryption: refused.
+- mdadm.conf: a line starting with `ARRAY`, in any case, or with its first
+  three letters or more, as mdadm takes it.  Debian's stock file has none.
+- `/etc/raidtab`: any line that isn't a comment.
+
+### mke2fs.conf
+
+`[section]`, `name = value`, `name = {` ... `}`.  Needed: in `[defaults]`
+`base_features`, `blocksize`, `inode_size`; in `[fs_types]` the same names and
+`features` for the type and for the size class.  The value of a list is split
+at commas and spaces.  `^name` takes a feature away, as mke2fs does it.  Of a
+name twice in one group the first counts, as in mke2fs.  `;` starts a comment
+too.
+
+### os-release, /etc/default/grub, hostname, the kernel command line
+
+- os-release: `NAME=value`, with the quoting of the shell, but nothing is
+  expanded.  As holt's `osrel::parse`.  A line that is no assignment is not
+  understood.
+- `/etc/default/grub`: the same.  Values with `$` are kept as text: `load`
+  wants `GRUB_DISTRIBUTOR` and knows the common forms.
+- the command line: words by spaces, `"` around a value or a whole word, as the
+  kernel does it.
+- `BOOTX64.CSV`: UTF-16, the low byte first, with or without its mark
+  (`ubuefi`'s has none).
+- `mondorestore.cfg`: a key twice with two values is not understood.
+
+### /etc/lvm/backup/VG
+
+LVM's text format, read by holt's own `parse_config` and `vg_summary`, moved to
+a file that both crates use ("What moves in holt").  Real, `rlvm`: names as
+`rl_rocky10-lvm`, sizes in sectors of 512 bytes, comments after values,
+`creation_time` in each LV.  Newer files also have `device_id`.
+
+`vg_summary` leaves out what it doesn't know, which is right for a dump and
+wrong here.  So `lvm::backup` walks the parsed text itself first:
+
+- one volume group, its name the same as the file's;
+- every segment has `type = "striped"`; anything else is `lvm_segment`, with
+  the LV and the type;
+- `stripes` has `stripe_count` pairs; `segment_count` is right; each PV named
+  exists; with more than one stripe `stripe_size` is a power of two from 4 KiB
+  to an extent, as LVM wants it;
+- a key or a flag of the group, a PV or an LV that isn't known is not
+  understood, nor is a group with a `lock_type`;
+- the group has `READ` and `WRITE`, and each LV `READ` and `VISIBLE`: into a
+  read-only group nothing can be restored, and a hidden LV is a part of another.
+  An LV without `WRITE` is fine: `load` makes it read-only at the end.  So are a
+  PV without `ALLOCATABLE` and a group without `RESIZEABLE`;
+- names of PVs, too, are in LVM's letters, and no id is there twice;
+- segments follow each other without a gap, their stripes are on extents the PV
+  has, and no size overflows: `vg_summary` multiplies without looking.
+
+An LV with another segment type is only named (`VgText::odd`), and nothing else
+of it is checked but its id and the sum of its extents.
+
+### i-want-my-lvm
+
+Only a cross-check.  Its sizes are whole percents of the group (`-l 89%VG`), or
+extents where that would be 0 (source): enough to see that an LV is far off,
+which is `lvm_stale`.  And it can lack LVs: with a `-` in the group's name,
+Mindi loses the `lvcreate` lines and writes `WARNING - cannot find LV file
+lvm/root` instead (`rlvm`).  Three kinds of line count: `# lvm vgcreate VG ...
+PV...`, for the group, the extent size and the PVs, `# echo y | lvm lvcreate
+... -l N -n LV VG`, and `(mkfs -t foo /dev/VG/LV or something like that)`,
+which names every LV and isn't lost.  Lines starting with `# echo y | lvm` or
+`# lvm` with an unknown verb are not understood; the rest is talk.
+
+### grub.cfg and loader entries
+
+Not parsed as a language.  Words are looked for at the start of a line:
+`insmod NAME`; `search ... --fs-uuid ... UUID` and `search.fs_uuid UUID ...`
+(the ESP's small `grub.cfg`); `linux`, `linux16`, `linuxefi` and `options` with
+their words; `set kernelopts=`; `set lang=`.  They give:
+
+- UUIDs and `root=`, `resume=`, which must be ones the layout has;
+- `part_msdos` or `part_gpt`, checked against the table's type;
+- `luks`, `luks2`, `cryptodisk`, `mdraid09`, `mdraid1x`, `btrfs`, `zfs`: a
+  reason to refuse.
+
+All of it counts only from before the first `menuentry` and from that entry,
+since os-prober writes later ones for other systems.  The first entry can't be
+left out: `deb` has `insmod part_msdos` nowhere before it.  It ends at a line
+that is only `}`, or at the next entry.
+
+The boot stage makes `grub.cfg` again, so this is a cross-check, but for two
+things: a UUID that no other record has ("File systems"), and the language, the
+first `set lang=` before the first `menuentry` (letters, `_`, `@`, `.`, at most
+32).  Without it `load` makes the menu in English (run).
+
+## Where each value comes from
+
+Order of trust:
+
+1. **record**: Mondo's records (`mountlist.txt`, `mondorestore.cfg`, the MBR);
+2. **file**: a file of the system, from the sets;
+3. **log**, checked against one of the first two;
+4. **log** alone;
+5. **derived**: worked out from the above;
+6. **default**: a usual value;
+7. **user**: `--set`, which wins over all.
+
+1 and 2 don't compete.  Where they say the same thing they must agree, or it
+is `records_disagree`, with both values.  5 is a guess if it could be wrong
+though the sources are right, and 6 always is.  In the table a guess has its
+name in brackets.
+
+### Disks and partitions
+
+| Value | From |
+|---|---|
+| which disks | those a mountlist row or a PV is on, but for data disks that aren't in the backup ("Disks left out").  Others are left out, with a note |
+| `name` | the kernel's (`vda`).  Only a name inside the layout: the user picks the target with `--map` |
+| `size_bytes`, `logical_sector_size` | log: fdisk, checked with `/proc/partitions` |
+| `model`, `serial`, `wwid` | null.  Only fdisk's `Disk model:` is recorded, and it goes to the `mondo` block to help the user find the disk.  In the layout itself it could make `load` match a disk by it |
+| `partition_table.type` | log: fdisk, checked with `grub.cfg` |
+| `disk_signature` | record: `BOOTLOADER.MBR`, bytes 440 to 443, the lowest first (`6fbfc5db` is `db c5 bf 6f`), for the boot disk; else log: fdisk.  Both must agree, on an MBR disk only: on GPT they are 0 or left over |
+| `disk_guid` | log: fdisk, made lower case |
+| `first_usable_lba` | derived, on GPT always: 2048 (256 with 4096-byte sectors), or the lowest start if that is less.  Without it sfdisk refuses a partition that starts before 1 MiB (run) |
+| `number`, `start_lba`, `sectors`, `bootable` | log: fdisk.  The size must be the mountlist's.  Logical partitions have no gap in their numbers: sfdisk gives them the next one each |
+| `type` | log: fdisk; for GPT through the name table |
+| `uuid` of a GPT partition | not recorded.  Left out, so it is new, unless `PARTUUID=` needs it ("References") |
+| `partlabel`, `attributes` | not recorded, left out |
+| `boot_code.kind` | `grub2` on the BIOS boot disk, below.  Null elsewhere |
+
+**The BIOS boot disk** is the record's `bootloader.device`, if it is a disk
+with `GRUB` in `BOOTLOADER.MBR`.  Mondo takes the first disk that has GRUB in
+its MBR (source), which could be an old one.  So the sector at byte 0x5c of
+the MBR, where GRUB's core starts, must be right for it: on GPT the start of a
+BIOS boot partition of that disk, on MBR 1 (`rlvm` 2048, `deb` 1).  If it
+isn't, or the device is no disk of the layout, the disk of `/boot` is the
+guess [`boot_disk`].
+
+That number is the same on every MBR disk, so it proves little.  If the
+recorded disk isn't one that `/boot` is on (its partition's, or any PV's of its
+group), there are two that could be right, and `boot_disk` is open too.  The
+disk of `/boot` is taken if GRUB's core has room on it, else the recorded one;
+the other is named, with the `--set boot.disk=` that takes it.  The record
+alone doesn't make a data disk needed then.
+
+GRUB's core needs room: on GPT the first BIOS boot partition, which is the one
+GRUB takes, has at least 62 sectors of 512 bytes, as many as there are before a
+first partition at sector 63 on MBR.  Else it is `bios_boot`.
+
+A partition is made for each row fdisk has, also for those Mondo
+didn't save, since the numbers must stay.
+
+A disk in the mountlist that fdisk has no block for, while it has others, is
+`disk_unreadable`: a volume group may lie across it.  So is a partition the
+mountlist has and the disk's table lacks, a table of another kind than MBR and
+GPT, a group of which no record names a disk, and records by which no disk at
+all is needed.  Places that can't be (a
+start past the disk's end, two at one place) are the log's fault, not this
+program's: `not_understood`.
+
+**Disks left out.**  A disk is needed if it holds `/`, `/boot`, the ESP,
+`/usr`, `/var` or `/etc`, any file system with files in the backup, the BIOS
+boot code, or a PV of a group with one of these.  Disks that share a group go
+together, and swap alone doesn't make a disk needed.  A disk that isn't needed
+but has a mountlist row (a data disk excluded with `-E`, say) is left out: to
+make it would erase a disk of the user's for nothing.  That is an open point,
+[`disk_left_out`], with the disk, its size and its mount points, and it says
+that the restored system will wait for them at boot unless fstab says `nofail`.
+Their fstab lines stay, with `resolves_to` null.  `--set vdb.use=yes` makes the
+disk, empty.  A whole disk without a table (`whole_disk`) can be left out, but
+not made.
+
+### File systems
+
+| Value | From |
+|---|---|
+| `type` | record: mountlist, checked with fstab (`auto` agrees with anything) and `mount result:` |
+| `uuid` | record: the mountlist's last column; else fstab's `UUID=`; else, for `/`, `root=UUID=` in a command line; else, for the file system with `/boot`, the one in `grub.cfg` or in the ESP's.  The value of a `PARTUUID=` or `PARTLABEL=` in fstab's line isn't one, whatever its form.  None found: a new one, made as LVM's below, [`fs_uuid`].  But if some reference has a UUID that no device has, that may be it: `needs_uuid`.  One UUID on two devices is `records_disagree` |
+| `label` | record or fstab, where `LABEL=` is used.  Otherwise null: a label nothing refers to is lost, and is listed as such.  One of FAT that mkfs.fat refuses (run) is not understood: ``* ? . , ; : / \ | + = < > [ ] "``, a space at its start, or a letter outside ASCII |
+| ext: `features` | file, [`ext_features`]: below |
+| ext: `block_size`, `inode_size` | file: `mke2fs.conf`, part of the same guess.  A block is at least a sector of the disk, of an LV the biggest sector of its disks: mke2fs refuses a smaller one (run) |
+| ext: `inodes` | log: `df -i`.  Without it, or if they would take three eighths of the device, left out, [`ext_inodes`] |
+| ext, XFS: `blocks`, `block_size` | derived: the device's size through the block size, 4096 for XFS (part of [`xfs_features`]).  `load --fit` and an XFS under 300 MiB need both |
+| ext, XFS: `free_blocks` | log: `df`, total less used.  Without it left out, and `load` won't shrink the file system |
+| ext: `reserved_blocks` | log: `df`, below.  Else left out: mke2fs's 5% |
+| XFS: `features` | derived, [`xfs_features`]: below.  The rest is left to mkfs |
+| FAT: `fat_bits`, `sectors_per_cluster` | log: `df`, below; else 32 for an ESP of 64 MiB or more (260 MiB with 4096-byte sectors), [`fat_bits`]; else left out |
+| swap: `page_size` | 4096: x86-64 has no other.  Its size is compared with `/proc/swaps`, if it was in use |
+
+`content` is always written, null where nothing is known: a missing key makes
+`load` skip the mkfs without a word (run).
+
+**Reserved blocks.**  `df`'s total less used less available, in blocks, less
+what the kernel keeps for itself: the smaller of 4096 and 2% of `blocks`, on a
+file system with `extent` (known, not tried without).  That gives the real
+12492, 172198 (`deb`) and 199923 (`ubuefi`).  With nothing available it can't
+be told, and is left out.  So is more than half of the blocks, which tune2fs
+refuses (run).
+
+**FAT.**  mkfs.fat's own arithmetic, done for FAT12, FAT16 and FAT32 with each
+cluster size from 1 to 128 sectors, with and without its alignment (`-a`), on
+all sectors and on whole tracks of 16, 32 and 63.  What gives the total `df`
+shows, to the KiB, could be it.  If all of these are of one kind, that is it,
+from: log; the cluster size too, if there is only one.
+
+Nearly right isn't enough: a FAT32 has almost the total of a FAT16 with
+clusters half as big.  8926 file systems were made with mkfs.fat 4.2, in 74
+sizes from 64 MiB to 20 GiB (run).  With any `-F`, `-s`, `-g` and `-a` none of
+7580 came out wrong, 2330 of them as unknown; every FAT32 with mkfs.fat's own
+cluster size was told, and of the FAT16 three in five.  With another number of
+FATs, reserved sectors or root entries (`-f`, `-R`, `-r`), which leave no trace
+in the log, 48 of 1346 got the wrong kind and 71 the wrong cluster size.
+`ubuefi`'s is right.  Below 64 MiB the answer isn't used, nor with 4096-byte
+sectors, where this wasn't tried.
+
+The arithmetic, in sectors: 32 reserved for FAT32, else 1; two FATs, the
+smallest with room for all clusters and two more; but for FAT32 32 for the root
+directory; each rounded up to a cluster, if aligned.  FAT12 has at most 4084
+clusters, FAT16 from 4085 to 65524.  FAT32 can have any number: with fewer than
+65525 mkfs.fat only warns (run), and Linux and blkid go by the boot sector.
+
+**ext features.**  `base_features` and the type's `features` of the backup's
+own `mke2fs.conf`, with `^` taking away.  For `deb`, `ubuefi` and `rlvm` that
+gives the 14 features holt calls `EXT4_BASE`, and they are the real ones of
+`deb` and `ubuefi`.  Then:
+
+- a name not in the list this program knows goes, with a note
+  (`feature_dropped`).  Fewer features can always be read;
+- a file whose list mke2fs refuses, or whose file system would then be of
+  another type, isn't believed: the usual list.  ext4 has `has_journal` and
+  `extent`; ext3 has the journal, ext2 has none, and neither has more than the
+  six of ext2; `resize_inode` needs `sparse_super`, `64bit` needs `extent`,
+  `orphan_file` needs `has_journal`, `metadata_csum_seed` needs `metadata_csum`
+  (run, with 1610 lists);
+- `metadata_csum_seed` goes on the file system GRUB reads, unless
+  `BOOTLOADER.VER` proves GRUB 2.12 or later.  On `ubuefi` that file is empty;
+- `orphan_file` goes if the oldest kernel is before 5.15;
+- without a `mke2fs.conf`: `EXT4_BASE` for ext4.  ext3 is the base and
+  `has_journal`, ext2 the base alone.
+
+The open point calls the list usual only if it is.  It is a guess since the file
+describes the mkfs of that release, not the one that made the disk.  Block size by mke2fs's size classes: under 3 MiB
+`floppy`, under 512 MiB `small`, else none.  Debian 12's `small` has 1024-byte
+blocks, Ubuntu 24.04's doesn't.
+
+**Too small.**  What can't be made on its device is `fs_small`: ext on under
+128 blocks, XFS under 16 MiB, swap under 40 KiB, FAT under 64 KiB (run; mke2fs
+makes some smaller ones, but not with every number of inodes).
+
+**XFS features.**  holt's `XFS_PROFILES`, the row for the oldest installed
+kernel, unchanged and for `/boot` too.  For `rlvm` (6.12) that is the source's
+real list on both file systems.  A kernel before 4.19 is `kernel_old`.
+
+**Installed kernels**: each `/boot/vmlinuz-V` with a `/usr/lib/modules/V`.
+Names whose V doesn't start with a number, a dot and a number aren't kernels
+(`vmlinuz-0-rescue-...`).  They are listed by number: 6.12.0-55 before
+6.12.0-211.  The running one is `BOOT_IMAGE` in the command line.
+
+### LVM
+
+| Value | From |
+|---|---|
+| the group, PVs, LVs, extents, all UUIDs | file: `/etc/lvm/backup/VG` |
+| `device` of a PV | the mountlist's PV row with that PV's UUID.  `device = ` in the file is a hint only, as LVM itself says |
+| `dm_devices[]` | derived: one for each LV; `dm_name` with each `-` in a name doubled.  `dm-N` from `/proc/partitions` where the size names one LV only, else the next free number in the file's order.  A `dm-N` anywhere else in the log is looked up nowhere but there |
+| the LV's content | the mountlist, by `/dev/mapper/NAME` or `/dev/VG/LV` |
+
+The file could be older than the disks.  These must hold, or it is
+`lvm_stale`:
+
+- the LVs in the mountlist, in `i-want-my-lvm` and in fdisk's list are all in
+  it;
+- each LV fdisk lists has exactly that size, and its percent in
+  `i-want-my-lvm` is right;
+- each PV of a group has its row in the mountlist, and `dev_size` is that
+  row's size.  In KiB, rounded down: a partition can have an odd number of
+  sectors;
+- `pe_start` and all extents fit into `dev_size`, and no extent is used twice.
+
+If no LV's size could be compared with anything, the file may be old without a
+sign of it: [`lvm_unchecked`].  `i-want-my-lvm` compares only where it has a
+number of extents (`-l N`): a percent is rounded.  An LV that nothing mounts is made and left
+empty: "Left out".
+
+**Without the file** (the group's name is known from the mountlist, but no
+backup file, or a damaged one): names from the mountlist and `i-want-my-lvm`,
+sizes from fdisk's list, the extent size from the `vgcreate` line, LVs laid one
+after the other, linear, on the PVs in order.  UUIDs are new.  These are
+guesses: [`lvm_layout`], [`lvm_uuids`].  The other fields are what `vgcreate`
+would give: status `RESIZEABLE, READ, WRITE` for the group, `ALLOCATABLE` for
+a PV, `READ, WRITE, VISIBLE` for an LV, no flags, `pe_start` 1 MiB, `pe_count`
+what fits after it, `stripe_count` 1, `creation_host` `bko-mondo` and time 0.  `load` copies a field that is missing
+into LVM's text as empty.  An LV without a size is asked for as
+`VG/LV.extents`, with what the percent comes to as the offer.  A whole disk as
+a PV is found by the file's hint.  New UUIDs aren't random but the start of a SHA-256 over the
+backup's identity and the name, in LVM's letters: principle 5.
+
+### fstab and mounts
+
+`storage.fstab` has every line, as holt writes it.  `resolves_to` is the
+kernel name (`vda2`, `dm-0`) and is what `load` mounts by:
+
+| Spec | Resolved by |
+|---|---|
+| `UUID=`, `/dev/disk/by-uuid/` | the content's UUID; FAT's without regard to case |
+| `LABEL=`, `/dev/disk/by-label/` | the content's label, from the mountlist.  In a link's name each `\xNN` is a byte |
+| `/dev/vda2` | the name.  The new disk may have another: [`device_name`], or a note with `nofail` or `noauto` |
+| `/dev/mapper/NAME`, `/dev/VG/LV` | the LV |
+| `PARTUUID=`, `/dev/disk/by-partuuid/` | below |
+| `PARTLABEL=`, `/dev/disk/by-id/`, `/dev/disk/by-path/` | the mountlist row of that mount point |
+| any other link in `/dev/disk/` | not at all |
+| swap file, network, tmpfs, `/dev/sr0`, bind and the like | null, rightly.  `/dev/srv/home` isn't one of these: with one more `/` it is an LV, whatever its group's name begins with |
+
+**A line that can't be resolved** gets null.  `load` only notes that, and what
+belongs there would land in the file system above.  So for `/`, `/boot`, the
+ESP, `/usr`, `/var` and `/etc`, and for any mount point with files in the
+backup, it is a refusal, `reference`.  For the rest it is a note with `noauto`
+or `nofail` (a USB disk), else the open point [`mount_missing`].  Both give
+Mindi's reason, if the log has one.
+
+The other way round: what the mountlist or `mount result:` has mounted, with
+files in the backup, and no line of fstab brings back, is [`not_mounted`].  A
+tag in the wrong case (`uuid=`) is such a line: `mount` doesn't know it either.
+A swap that no line uses is a note, `swap_unused`.
+
+A line that is there twice for the same device is used once, with a note,
+`fstab_twice`.  With two devices the one in `mount result:` is right; without
+it, `records_disagree`.
+
+A type in fstab agrees with a device's if it is the same; `auto` with any; a
+list (`vfat,ext4`) with each in it; `msdos` and `dos` with vfat; `ext4` with
+ext2, ext3 and ext4.  `refuse::type_agrees` is the one table for this.
+
+`storage.mounts` gets the rows of `mount result:` that are on the layout's
+devices, with their options: dracut writes the root's atime option into the
+initramfs, and `load` takes it from there (run).  `storage.swaps` gets each
+line of `/proc/swaps` with its type: with `resume_offset=` in the command line,
+written as `boot.cmdline.storage.resume_offset`, `load` tells the user that
+hibernation into a swap file must be set up again (run).
+
+### References
+
+Every `UUID=`, `LABEL=`, `PARTUUID=` and `/dev/...` in fstab, the command line,
+`/etc/kernel/cmdline`, the loader entries, `/etc/default/grub` and `resume`
+is looked for in the layout.
+
+- `root=` not found is a refusal, `reference`.  One that names another device
+  than fstab's line for `/` is `records_disagree`.  fstab's lines: above.
+- `rd.lvm.lv=VG/LV` and `rd.lvm.vg=VG`: the root's must be there, or dracut
+  won't activate it; else `reference`.  Others not found: a note.
+- `root=/dev/vda2`, a kernel name: [`device_name`].  An LV's name is safe.
+- `resume=` not found, and a UUID in `grub.cfg` that no device has: a note,
+  `not_found`, with the first 100 of them.  The machine boots without the one,
+  and `load` has the other written anew.
+- MBR `PARTUUID=SIGNATURE-NN` is checked against the signature and the number.
+- GPT `PARTUUID=` isn't in any record together with its partition.  In fstab
+  the mount point gives the partition, of several swaps the row with the same
+  value in its last column, in `root=` the partition of `/` does;
+  the GUID is then written as that partition's `uuid`, from: file.  Placed
+  twice or not at all: refused.
+- `PARTLABEL=` the same way, into `partlabel`.
+- `/dev/disk/by-id/` and `by-path/` name hardware.  For `root=` or a mount
+  point other than with `nofail` or `noauto`: an open point [`hardware_name`].
+- `/etc/lvm/devices/system.devices` can name a PV by its device (`rlvm`:
+  `/dev/vda3`).  On a disk of another name LVM then looks for the PV by its id
+  (known, not tried): a note, `lvm_devices`.
+
+### Boot
+
+| Value | From |
+|---|---|
+| firmware | record: `boot-type` |
+| loader | `grub`.  BIOS: record, `bootloader.name`.  UEFI: the ESP's files; Mondo writes GRUB there whatever it is (source) |
+| `via_shim` | `shimx64.efi` in the chosen directory |
+| `grub.dir` | names: `/boot/grub2` or `/boot/grub`, the one with a `grub.cfg` |
+| `grub.grub_cfg.lang` | file: `grub.cfg` |
+| `grub.default_grub` | file, only `GRUB_DISTRIBUTOR` and `GRUB_ENABLE_CRYPTODISK`: what `load` reads.  A tab in it becomes a space |
+| `initramfs.generator` | names: dracut has `/usr/bin/dracut` or `/usr/lib/dracut/dracut-init.sh`; initramfs-tools has `/usr/sbin/mkinitramfs` or `/usr/share/initramfs-tools/hooks`.  `update-initramfs` proves nothing: dracut's package has one too, and `ubuefi` has `dracut-install` without dracut.  Both there, or not the one in `SYSTEMS`: dracut before initramfs-tools as in holt, [`generator`].  Neither: `needs_answer`.  On Red Hat's family only dracut counts: `load` runs no other there.  An answer for one that isn't installed, while the other is, is `usage` |
+| `initramfs.resume` | file: `RESUME=` in `conf.d/resume`; else null |
+| `kernels.installed` | names, above.  Without `BOOT_IMAGE` the newest counts as running, with a note |
+| `esps[]` | the FAT file system mounted at `/boot/efi`, `/efi` or `/boot` that holds `EFI/`, with its files: `contents.files[].path`, and for the loaders `size` and `same_as`, the path of another with the same bytes.  Without them `load` installs GRUB as `debian` on any system (run) |
+| `efi` | made up: below |
+| `os` | file: os-release (`id`, `version_id`, `version_codename`); `machine` `x86_64`, if the backup has that loader; `kernel_release` the running kernel |
+| `host.hostname` | file |
+
+An empty `/boot/efi/EFI/rocky` directory exists on BIOS machines (`rlvm`).  So
+directories say nothing about the firmware; files do.
+
+**The made-up EFI entry.**  Mondo doesn't record the firmware's boot entries.
+Without any in the layout `load` makes none, and the machine may not start
+(run).  So there is always one, [`efi_entry`]:
+
+```
+"efi": {"boot_order": ["0000"], "entries": [{"number": "0000",
+  "description": "Ubuntu", "active": true, "file": "\\EFI\\ubuntu\\shimx64.efi",
+  "partition": {"number": 1, "table": "gpt", "device": "vda1",
+                "start_lba": 2048, "sectors": 1562624}}]}
+```
+
+- The directory: the only one in `EFI/`, apart from `BOOT` and `Microsoft`,
+  that holds `shimx64.efi` or `grubx64.efi`.  Two of them: asked for as
+  `boot.entry`.
+- The file: `shimx64.efi`, else `grubx64.efi`.
+- The description: the second field of the line in `BOOTX64.CSV` (UTF-16) for
+  that file, at most 64 printable characters; else the directory's name.  On
+  `ubuefi` this gives exactly the entry the firmware had.
+- Two directories, and `EFI/BOOT/BOOTX64.EFI`: `same_as` tells `load` whose
+  copy it is, and another system's is left alone (run).  If a file couldn't be
+  read or it matches none, also with `EFI/Microsoft` as the other one:
+  [`efi_fallback_owner`].  `same_as` is the first other path with the same
+  bytes, on both sides.
+- Only `EFI/BOOT/BOOTX64.EFI`: no entry, and an open point [`efi_fallback`]
+  says that the machine will start by the fallback path.
+
+## Guesses
+
+| Name | What | If it is wrong |
+|---|---|---|
+| `ext_features`, `xfs_features` | as above | GRUB or the kernel can't read the file system |
+| `ext_inodes` | mkfs decides | the restore can run out of inodes |
+| `fat_bits` | FAT32 | old firmware may not read the ESP |
+| `fs_uuid` | a new UUID: the old one isn't recorded | what names the old one doesn't find it |
+| `boot_disk` | the disk of `/boot`, or of two that could be right the better one | the BIOS starts another disk's old GRUB |
+| `efi_entry`, `efi_fallback` | as above | the firmware doesn't find the system by itself |
+| `efi_fallback_owner` | this system's | another system's fallback loader is replaced |
+| `lvm_unchecked` | `/etc/lvm/backup` is up to date | LVs as they once were; the files may not fit |
+| `generator` | two are installed, or not the usual one | the initramfs is made with the unused one |
+| `lvm_layout`, `lvm_uuids` | no `/etc/lvm/backup` | an LV too small; what names an LVM UUID fails |
+| `table`, `disk_id`, `disk_size`, `sector_size`, `starts`, `types`, `bios_boot`, `bootable` | "Without a log" | the machine may not start; on a 4096-byte disk every place is wrong |
+
+One guess is one decision, not one number: `ext_features` covers every ext
+file system.  A user who has to read forty lines reads none.  Each has the
+paths it covers.
+
+**Left out** is the other kind of open point: something of the source won't
+come back.
+
+| Name | What |
+|---|---|
+| `empty_partition` | a partition on a used disk that isn't in the backup.  It is made, empty.  Not for BIOS boot, PReP and Microsoft reserved, which are made empty by right |
+| `empty_lv` | the same for an LV |
+| `disk_left_out` | a data disk that isn't in the backup isn't made: above |
+| `mount_empty` | a file system on a disk of the layout with no files in the backup, though fstab mounts it.  The target is erased, and it comes back empty |
+| `mount_missing` | fstab mounts something that no record has: above |
+| `not_mounted` | a device that was mounted, with files in the backup, by no line of fstab.  They will be in the file system above it |
+| `hardware_name`, `device_name` | fstab or `root=` names a disk by its hardware (`by-id`, `by-path`) or by its kernel name.  The new disk may have another name: edit fstab, or the kernel command line, after the restore |
+| `no_labels` | SELinux is enforcing, and the backup was made without attributes (`xattr FALSE`): the system must be relabelled before it starts |
+
+`overruled` is the third kind, `answer`: a `--set` against the backup.  Its risk
+is that of the name: a wrong size, a wrong disk to start from, and so on.
+
+There is one open point of a name, however many disks it is about.
+
+Notes, which need no acceptance: a disk with no row in the mountlist (the disk
+the ISO was written to is one), a label or GPT names that are lost, a feature
+that was dropped, a mount point that the mountlist had wrong (`mount_point`), a
+line of fstab that is null with `noauto`, a swap file with `resume_offset`, a
+small source that couldn't be read or a check that so
+couldn't be made (`not_read`), and two about what `load` won't do.  `debconf_device`: on
+Debian's family with BIOS, `grub-pc` remembers its disk by hardware, and its
+next update asks for the new one.  `pmbr_active`: Anaconda sets the active
+flag of the protective MBR on BIOS and GPT; Mondo doesn't record it.
+
+## Without a log
+
+The log can be missing or damaged, its fdisk section can be cut off or of an
+old form, or two copies can differ.  Then the mountlist is all there is.
+Everything in this part is a guess unless `--set` gives it:
+
+- the table: GPT for UEFI.  For BIOS the MBR says it, by where GRUB's core
+  starts (byte 0x5c): 1 on an MBR disk, another number on GPT.  And `part_gpt`
+  or `part_msdos` in `grub.cfg`.  If they don't agree or neither is there it is
+  asked for, since a wrong one doesn't boot.  Other disks are taken to have the
+  first one's;
+- `/proc/partitions`, which is a section of its own, gives the disk's size and
+  the partitions the mountlist doesn't have, if it is there; and fdisk blocks
+  of an old form give what they have;
+- the sector size: 512;
+- the partitions in the order of their numbers, the first at 1 MiB, each on a
+  multiple of 1 MiB, sizes as recorded (swap 4 KiB more), not rounded.  The
+  size of a swap that `/proc/swaps` doesn't have may be one Mindi made up, and
+  the guess names it;
+- types by format and mount point: ESP, Linux swap, Linux LVM, Linux
+  filesystem; MBR `0x82`, `0x8e`, `0x83`;
+- BIOS and GPT need a BIOS boot partition: 1 MiB, in the first gap in the
+  numbers, or with the next free number;
+- other gaps in the numbers stay gaps, and the guess says that a partition may
+  have been there;
+- `bootable`: the partition of `/boot`, else of `/`, on MBR;
+- the disk's size: what the above needs, and 1 MiB at the end for GPT's copy;
+- `disk_signature` from `BOOTLOADER.MBR`; a GUID made as LVM's are.
+
+An MBR partition with a number over 4 means logical partitions, whose places
+can't be worked out: refused, `needs_log`.  So is one of 1 KiB, which is an
+extended one, and a disk of over 2 TiB on MBR.
+
+## Refusals
+
+All before anything is written.  `media.rs`'s come first, as in
+mondo-unpack.md.  The new ones, in the order they are checked:
+
+| Code | Text (`...` is filled in) |
+|---|---|
+| `os_unknown` | the backup has no os-release that can be read, so it can't be told what system this is |
+| `os_unsupported` | the system is ...; bko-holt can't restore it.  Or: ...; bko-holt can restore it, but not from a Mondo backup yet.  Then: supported are ... |
+| `arch` | the system isn't x86-64 |
+| `partial_backup` | the backup doesn't hold the whole system: ... is missing (it was made with `-I ...` or `-E ...`).  Its files can be restored by `bko-mondo unpack` into a tree of your own |
+| `partition_image` | ... was saved as a partition image (`-x`), which can't be restored |
+| `luks` | ... is encrypted (...).  The backup doesn't hold what is needed to make that again |
+| `zfs`, `btrfs`, `md`, `multipath`, `dmraid` | ... is on ..., which `bko-mondo layout` can't make yet (...) |
+| `fs_unsupported` | ... has the file system ..., which isn't one of ext2, ext3, ext4, xfs, vfat and swap |
+| `whole_disk` | ... is a whole disk without partitions, used for ... |
+| `lvm_segment` | the volume ... is of the type ...; only linear and striped ones can be made |
+| `lvm_stale` | `/etc/lvm/backup/...` isn't the volume group as it was at the backup: ... |
+| `not_understood` | ..., line N isn't understood: ...  Also a text for the layout with a control character in it or of 4 KiB, and records that make a layout of over 16 MiB |
+| `unreadable` | ... is in the backup but can't be read: ... |
+| `records_disagree` | ... is ... by ..., but ... by ....  If one is right, give `--set ...` (where a name of `--set` settles it) |
+| `disk_unreadable` | the records name ..., but the log has no partition table for that disk.  Or: no record names a disk that anything of the system is on |
+| `loader` | the loader is ...; only GRUB 2 is supported.  Or: no loader was found (...) |
+| `esp` | the EFI system partition ... isn't in `/etc/fstab`; its files are in the backup, but its UUID isn't recorded.  Or: it isn't FAT, or its partition has another type |
+| `kernel_old` | the oldest installed kernel is ..., too old for ... |
+| `needs_uuid` | the UUID of ... isn't recorded, and ... names ..., which no device has.  If it is that one, give `--set ....fs-uuid=...` |
+| `reference` | ... names ..., which nothing in the backup has.  With Mindi's reason, if there is one |
+| `fs_small` | ... is ... on ... KiB; it can't be made on less than ... KiB |
+| `bios_boot` | the disk ... is GPT and starts by BIOS, but has no BIOS boot partition.  Or: that has ... bytes, too few for GRUB's core.  Or: its first partition starts at sector ..., which leaves GRUB no room |
+| `needs_log` | the partition table can't be worked out without Mondo's log: ... |
+| `needs_answer` | the backup doesn't say ...; give `--set ...`.  All that is missing at once, one a line |
+| `self_check` | the layout failed its own check: ...  This is a fault in bko-mondo |
+| `not_a_layout` | (`--check`, `--accept`) ... isn't a layout that `bko-mondo layout` made, or can't be read |
+| `layout_other_backup` | the layout is of another backup (serial ..., these media: ...) |
+| `layout_bad` | (`--check`, `--accept`) the layout can't be used: ... |
+| `hash` | (`--accept --hash`) the layout isn't the one that was shown |
+| `output` | ... exists already.  Or: is a symbolic link.  Or, with exit 1: can't be written |
+| `usage` | (exit 2) the command line, or an answer that can't be |
+| `layout_not_accepted` | (`unpack --layout`) the layout has open points nobody accepted: `bko-mondo layout --accept ...` |
+
+`self_check` is only for a fault of this program.  Each check below that a
+sound but unusual backup, or a damaged one, could fail has a refusal of its own
+that comes first.  With an answer of the user's a fault is `usage`.
+
+What tells them:
+
+- **luks**: a line in crypttab; `rd.luks`, `cryptdevice=` or `luks` in the
+  command line; `/dev/mapper/X` in fstab that is no LV; `crypto_LUKS` anywhere
+  in the records.  Without this `load` would make an empty container and only
+  note it.
+- **zfs**, **btrfs**: the type in the mountlist, fstab or `mount result:` for a
+  mount point of the system; `root=ZFS=`; `zpool.cache` in the names.
+- **md**: a `raid` row, an array in mdstat, `ARRAY` in mdadm.conf, a line in
+  raidtab.
+- **multipath**, **dmraid**: `/dev/mapper/mpath*`; `isw_`, `ddf1_`, `nvidia_`
+  and the like.  Not an LV that some record names: a group can be called
+  `mpath1`, or `mdata`, which is no array.  An `/etc/multipath.conf` alone isn't enough: a note.
+- **partial_backup**: not in `mondorestore.cfg` at all.  Mondo writes a full,
+  ordinary mountlist into a backup of `/etc` alone.  So the names must have
+  `/etc/fstab`, a kernel, the GRUB directory, and something below `/usr`,
+  `/etc` and `/var`; on UEFI a loader on the ESP.  Such a backup can also lack
+  os-release (`lzo` has the link to it alone) or the x86-64 loader.  So this is
+  looked at before `os_unknown` and `arch`; before `arch` a missing GRUB
+  directory alone doesn't count, since other machines start without one.
+
+Tape and differential backups are refused by `media.rs`.
+
+## The checks before writing
+
+`verify::structure` takes the finished JSON and knows nothing of how it was
+made.  Tests break each check: its builder's own in `verify.rs`, and in
+`breaks.rs` those that someone else wrote from this list, so that one
+misreading doesn't pass both.  `--check`
+and `--accept` use it on the file.
+
+1. `format`, `schema`, `os.id`, `os.version_id` or `os.version_codename`, and
+   `firmware.mode` are there, and the system is in `SYSTEMS`.
+2. Disk names, partition names, partition numbers on a disk and dm names are
+   there once each.
+3. Every partition has `number`, `name`, `type`, `start_lba`, `sectors` over 0
+   and the key `content`.  The name is the disk's with that number.  `load`
+   drops a partition that lacks one, without a word.
+4. No two partitions overlap, but logical ones lie inside the extended one,
+   with a free sector before each.  MBR: numbers 1 to 4 primary, at most one
+   extended, everything below 2^32 sectors.  The logical ones are numbered from
+   5 without a gap.  GPT: numbers up to 128.
+5. All is between the first and last usable sector: from 34 to 34 before the
+   disk's end with 512-byte sectors, from 6 to 6 before it with 4096.  MBR:
+   from 1.  The extended partition counts too.  GPT has `first_usable_lba`,
+   and no partition starts before it.
+6. Types are GUIDs on GPT and hex bytes on MBR.  `disk_guid` or
+   `disk_signature` has its form.  Signature 0 isn't one, and neither is a GUID
+   that is all zeros.  No two partitions of a disk have the same `uuid`.  Two
+   disks may: a cloned one has all of the other's.
+7. Every content has a known `type`, a UUID in the form of that type that isn't
+   all zeros, and no UUID is there twice.
+8. ext and XFS: `features` isn't empty, each is known; ext4 has `has_journal`
+   and `extent`; XFS has `crc` and `ftype`.  ext3 and ext2 have only what they
+   can have, and no feature lacks one that it needs ("ext features"; for XFS
+   `inobtcount` needs `finobt`).  `block_size` is a power of two from 1024 to
+   4096 and no less than a sector of the disk, `blocks` fits the device, the
+   inodes with their size take less than three eighths of it, `free_blocks` and
+   `reserved_blocks` are less than `blocks`, and the latter at most half.  ext
+   has 128 blocks or more.  XFS has 16 MiB or more, and `blocks` with
+   `block_size`: without them `load` can't make one under 300 MiB.  FAT has 64
+   KiB or more; with `fat_bits` 32 there is room for 8 clusters of the given
+   size, or for 65525 sectors where none is given; with 12 there are at most
+   4084 clusters, with 16 from 4085 to 65524.  Swap has 40 KiB or more,
+   and a `page_size` of 4096, if any.
+9. Labels: ext 16 bytes, XFS 12, FAT 11, swap 15.  FAT's has no character that
+   mkfs.fat refuses.
+10. LVM: names in LVM's letters, ids in its form (letters, digits, `!` and
+    `#`: LVM makes none with the last two, but takes them), an extent size that is
+    a power of two or a multiple of 128 KiB, `striped` segments only, that
+    cover each LV from 0 without a gap, inside their PV, no extent
+    twice.  Each PV's device is a partition with the content `LVM2_member` and
+    that id.  `pe_start`, `pe_count` and `dev_size` are there and fit each
+    other.  Status: `READ`, `WRITE` and perhaps `RESIZEABLE` for the group,
+    `ALLOCATABLE` or nothing for a PV, `READ`, `VISIBLE` and perhaps `WRITE` for
+    an LV; `flags` is empty.  With more than one stripe `stripe_size` is a power
+    of two from 4 KiB to an extent.  Each LV has one `dm_devices` entry, with the right `dm_name`
+    and size.
+11. fstab: `/` is there and resolves.  Each `resolves_to` is a device of the
+    layout, whose content agrees with the line's type and is what the spec
+    says.  No mount point twice, but for `none` and `swap`.
+12. A line whose spec names a device of the layout has `resolves_to`, unless
+    that device's content is null.  Any other line has null.
+13. UEFI: an ESP with the ESP type, FAT, mounted, listed in `esps` with
+    `contents.files[].path`, and an entry on it whose file is in the list and
+    ends in `.efi`, or no entry and `EFI/BOOT/BOOTX64.EFI`.  `same_as` names a file of the list.
+14. BIOS: one disk with `boot_code.kind` `grub2`.  If it is GPT, the first BIOS
+    boot partition on it has at least 62 sectors of 512 bytes.  If it is MBR, the first partition
+    starts at sector 63 or later: GRUB's core goes before it.
+15. `grub.dir` is that of the family, `initramfs.generator` one of the two, and
+    dracut on Red Hat's.
+16. Every string is free of control characters and under 4 KiB.  Not in
+    `mondo`, which `load` doesn't read.  Characters that can't be seen are no
+    fault, since a name may have them; they are shown ("What the user sees").
+
+In the first form a fault is `self_check`, exit 3; of a file it is
+`layout_bad`.  All faults are given, not the first alone.
+
+## The mondo block
+
+`load` ignores a key it doesn't know, so the layout itself carries what is
+needed to judge it:
+
+```
+"mondo": {
+  "schema": 1,
+  "version": "0.2.0",
+  "backup": {"serial": "...", "made": "Tue Dec 22 10:45:58 AM UTC 2026",
+             "system": "Ubuntu 24.04.5 LTS", "records_sha256": "..."},
+  "answers": ["vda4.type=0fc63daf-..."],
+  "values": [
+    {"path": "/storage/disks/0/partitions/0/start_lba", "from": "log",
+     "source": "fdisk", "checked_by": ["mountlist"]}],
+  "open": [
+    {"code": "ext_features", "kind": "guess",
+     "paths": ["/storage/disks/0/partitions/1/content/features"],
+     "from": "file", "source": "/etc/mke2fs.conf",
+     "what": "ext4 on vda2: the usual 14 features",
+     "why": "Mondo doesn't record which features the file system had",
+     "risk": "if the system's GRUB or kernel can't read one, it won't start"}],
+  "notes": [{"code": "disk_left_out", "text": "vdb: nothing of it is in the backup"}],
+  "disks": [{"name": "vda", "size_bytes": 17179869184, "model": null}],
+  "accepted": {"when": "2026-12-22T12:30:00Z", "sha256": "..."}
+}
+```
+
+- `values` has one entry for each value from the tables above that isn't
+  constant.  `from` is `record`, `file`, `log`, `derived`, `default` or `user`.
+- `kind` is `guess`, `left_out` or `answer`.
+- `answers` are read as `--set` is: they come from a file.
+- `backup.records_sha256` is over `mondorestore.cfg` and `mountlist.txt`, each
+  with its length before it, as 8 bytes with the highest first; one that isn't
+  there or can't be read has the length 0.  `mondorestore.cfg` has the date to the second,
+  so it tells two backups apart even where there is no serial.
+- `accepted` is null until someone accepts.
+- Paths are JSON pointers.
+
+**The token** is what an acceptance is for.  It is a SHA-256 over, each with
+its length before it: the layout without `mondo`, parsed and written in the
+compact form of `json.rs`; `records_sha256`; the answers; the open points,
+sorted by code and paths, with all their fields; the edits.  Before them comes
+the name of this scheme, so that another one can't give the same token.  The open points
+and the edits are those worked out now, not those in the file.  So nothing the
+user saw can change without a new acceptance, also when a newer bko-mondo
+decides or words something otherwise.  Reformatting the file changes nothing.
+It guards against mistakes and stale files.  It is no signature: who can write
+the file can also accept it.
+
+### The layout's keys
+
+The keys `load` reads, on `ubuefi`, without `mondo`.  Lists are cut to one
+entry of a kind, `...` stands for what is left out:
+
+```
+{"format": "bko-holt", "schema": 1, "privileged": true,
+ "host": {"hostname": "ubuntu24-uefi"},
+ "os": {"id": "ubuntu", "version_id": "24.04", "version_codename": "noble",
+        "machine": "x86_64", "kernel_release": "6.8.0-149-generic"},
+ "firmware": {"mode": "uefi"},
+ "storage": {
+  "disks": [{"name": "vda", "size_bytes": 17179869184, "logical_sector_size": 512,
+    "model": null, "serial": null, "wwid": null, "content": null, "boot_code": null,
+    "partition_table": {"type": "gpt", "first_usable_lba": 2048,
+      "disk_guid": "48334649-cf12-462e-ac15-9e95ec9245a6"},
+    "partitions": [
+     {"name": "vda1", "number": 1, "start_lba": 2048, "sectors": 1562624,
+      "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "bootable": false,
+      "content": {"type": "vfat", "uuid": "DF75-11F7", "label": null,
+                  "fat_bits": 32, "sectors_per_cluster": 8}},
+     {"name": "vda2", "number": 2, "start_lba": 1564672, "sectors": 31987712,
+      "type": "0fc63daf-8483-4772-8e79-3d69d8477de4", "bootable": false,
+      "content": {"type": "ext4", "uuid": "29c1c826-d4e3-460d-bc21-c0c1df419ae1",
+                  "label": null, "features": ["has_journal", ...],
+                  "block_size": 4096, "inode_size": 256, "inodes": 999744,
+                  "blocks": 3998464, "free_blocks": 2455408,
+                  "reserved_blocks": 199923}}]}],
+  "dm_devices": [], "lvm": {"volume_groups": []},
+  "fstab": [{"spec": "/dev/disk/by-uuid/DF75-11F7", "file": "/boot/efi",
+             "type": "vfat", "options": "defaults", "freq": 0, "passno": 1,
+             "resolves_to": "vda1"}, ...],
+  "mounts": [{"source": "/dev/vda2", "device": "vda2", "target": "/",
+              "fstype": "ext4", "options": "rw,relatime"}, ...],
+  "swaps": [{"file": "/swap.img", "type": "file"}]},
+ "boot": {
+  "loader": {"name": "grub", "firmware": "uefi", "via_shim": true},
+  "grub": {"dir": "/boot/grub", "grub_cfg": {"lang": "en_US"},
+           "default_grub": {"GRUB_DISTRIBUTOR": "..."}},
+  "initramfs": {"generator": "initramfs-tools", "resume": null},
+  "kernels": {"installed": [{"version": "6.8.0-149-generic", "running": true}, ...]},
+  "cmdline": {"storage": {"resume_offset": null}},
+  "esps": [{"device": "vda1", "mounted_at": "/boot/efi", "contents": {"files": [
+            {"path": "EFI/ubuntu/shimx64.efi", "size": 966664,
+             "same_as": "EFI/BOOT/BOOTX64.EFI"}, ...]}}],
+  "efi": {"boot_order": ["0000"], "entries": [...]}}}
+```
+
+On MBR the table has `disk_signature` and types are `"0x83"`.  On BIOS the boot
+disk has `"boot_code": {"kind": "grub2"}`, and `efi` is null.  An LV, of
+`rlvm`:
+
+```
+"dm_devices": [{"name": "dm-0", "size_bytes": 14382268416, "content": {...},
+  "slaves": ["vda3"], "mounted_at": ["/"], "dm": {
+    "dm_name": "rl_rocky10--lvm-root", "mapper_path": "/dev/mapper/rl_rocky10--lvm-root",
+    "target": "lvm", "vg": "rl_rocky10-lvm", "lv": "root"}}]
+```
+
+with `volume_groups` as `vg_summary` gives them and `device` added to each PV,
+and the PV's partition as `{"type": "LVM2_member", "uuid": "Opv0gf-..."}`.
+
+## Checking and accepting
+
+`--check FILE`:
+
+1. FILE is read (at most 16 MiB) and parsed; it must have a `mondo` block of
+   schema 1.
+2. `backup` must be that of the media: `layout_other_backup`.
+3. `verify::structure`: `layout_bad`.
+4. The layout is made again from the media with the `answers` in the file.
+   What differs is an edit, shown as path, made and in the file.  So neither
+   the file's own list of open points nor its values are trusted.
+   A key that is there twice is `layout_bad`: `load` takes the first, another
+   reader perhaps the second.  So is a number that is too big for any reader
+   (`1e999`), which is written as `null` and so couldn't be shown as an edit.
+   So are answers in the file that can't be.
+5. If `accepted.sha256` is the token: exit 0.  Else, with open points,
+   answers or edits: exit 4.  Else 0.
+
+A refusal while making it again is exit 3, whatever the file says.
+
+Making it again takes 0.2 s for `deb`, 0.4 s for `ubuefi` and 2 s for `rlvm`,
+whose sets are bzip2, so there is no reason to keep a second, weaker check.
+
+`--accept FILE` does 1 to 4, prints the open points and the edits, and asks on
+the terminal:
+
+```
+Type accept to take these 2 points as they are:
+```
+
+Only that word is a yes, and only if it is typed after the question: what the
+terminal has from before is dropped.  Then `accepted` is written.  Without a terminal on
+stdin it needs `--hash HEX`, the token of what the user was shown: a front end
+such as bko-rescue shows the points itself and passes on the token from the
+JSON.  If the file has changed since, it is refused [`hash`].  With nothing to
+accept it says so, asks nothing and writes nothing.  Neither a
+terminal nor `--hash` is exit 2.  There is no `--yes`.
+
+### An unattended restore
+
+`-Z nuke` with a Mondo backup needs `--layout FILE`, also with `-F
+--yes-erase`: those say that disks may be erased, not that a guess is right.
+Before the first `load --commit` the front end runs
+
+```
+bko-mondo layout --check FILE --media ... --json
+```
+
+and goes on only after exit 0.  4 stops with `layout_not_accepted`, and the
+text says which command accepts it.  bko-holt isn't asked: it doesn't know the
+block.
+
+Two more rules for the front end:
+
+- It copies FILE to a tmpfs of its own (0700) first, and every step uses that
+  copy.  `--check --json` gives the SHA-256 of the bytes it read
+  (`file_sha256`), so the front end can see that it is the same file.
+- `load` gets `--map SOURCE=TARGET` for every disk of the layout.  TARGET is a
+  path below `/dev`, best the disk's link in `/dev/disk/by-id`, which has the
+  serial number in it: `vda=/dev/disk/by-id/virtio-mondotgt-u`.  The bare serial
+  is refused (run), though `--only-disk` and `--exclude-disk` take one, so a
+  front end that knows the serial looks up its link first.  Disks are never
+  paired by order or by size: the layout has no serial, and a wrong pair
+  erases the wrong disk.  One that is missing stops the restore before it
+  starts (`needs_map`, the front end's own code).
+
+`unpack` gets the option `--layout FILE` as a second barrier, for a layout that
+was swapped between the two steps.  It makes the same check before its first
+write: `not_a_layout`, `layout_other_backup`, `layout_bad`,
+`layout_not_accepted`, and what `layout` itself refuses a backup for.  It also
+compares the mounts below the target with the layout's fstab: each line with a
+`resolves_to`, other than swap, must be a mount there, of that type
+[`target`].  `noauto` lines count too, since `load` mounts them, and ext2 to ext4 count as
+one type.  Else `/boot`'s files could go into the root file system.  Without
+the option `unpack` stays as it is.
+
+## What the user sees
+
+Text on stdout, for `ubuefi`:
+
+```
+Backup of ubuntu24-uefi: Ubuntu 24.04.5 LTS, made Tue Dec 22 10:45:58 AM UTC 2026
+UEFI, GRUB through shim
+
+Disk vda, 16 GiB, GPT
+  vda1   763 MiB  EFI System        vfat  /boot/efi  DF75-11F7
+  vda2  15.3 GiB  Linux filesystem  ext4  /          29c1c826-d4e3-460d-bc21-c0c1df419ae1
+
+To accept (2):
+? ext_features: ext4 on vda2: the usual 14 features
+    from /etc/mke2fs.conf: Mondo doesn't record which features a file system
+    had
+    if the system's GRUB or kernel can't read one, it won't start
+? efi_entry: ...
+
+Notes (4):
+  ...
+
+Written to /root/ubuefi.json.  2 points are open.  Next:
+  bko-mondo layout --accept /root/ubuefi.json --media ...
+  bko-holt load /root/ubuefi.json --map vda=TARGET
+TARGET is the disk to erase, at least 16 GiB.
+Name it by its link in /dev/disk/by-id ("ls -l /dev/disk/by-id" shows which
+disk each one is), or like /dev/sdb if it has no link there.
+```
+
+For `deb` the one open point is `ext_features`, for `rlvm` `xfs_features`.  A
+smaller or bigger disk works with `load --fit` (planned, with 1 GiB less and
+more, for all three).
+
+Sizes, UUIDs and places that are guesses have a `?` in the table too.  Names
+go through `render::plain` and `show`, as everywhere.  A control character is a
+`?` there or octal, and one that can't be seen or that turns the direction of
+the text is `\u{202e}` or octal.  Progress and errors go
+to stderr.
+
+With `--json`, stdout holds one document, `bko-mondo-layout`, with the common
+fields of mondo-unpack.md, "The report", and:
+
+| Field | |
+|---|---|
+| `action` | `make`, `check` or `accept` |
+| `file` | the path, or null |
+| `written` | true or false |
+| `media` | as in the other reports |
+| `layout` | the whole layout, with its `mondo` block.  For `check` and `accept` the values are the file's and the block is the one worked out now, so its open points are the ones to show |
+| `token` | what `--hash` takes |
+| `file_sha256` | of the bytes read or written; null without a file |
+| `accepted` | true or false |
+| `edits` | `[{"path", "made", "file", "in_made", "in_file"}]`; empty for `make`.  The last two tell a value of null from none |
+
+`bko-mondo-error` gets a field `needs`, null or a list of `{"name", "why",
+"offer"}`, for `needs_answer`; and `faults`, null or a list of `{"path",
+"text"}`, for `layout_bad` and `self_check`.
+
+## Limits
+
+Nothing is sized by a number in the backup without a limit.
+
+| What | Limit |
+|---|---|
+| a line of the log | 64 KiB; the rest is cut and the line can't be used |
+| sections kept | 4 MiB each |
+| rows: mountlist, fstab, and each table of the log | 4096 each |
+| words: a command line, a menu's command lines, its modules, its UUIDs | 4096 each |
+| `Excluding ...` lines | 4096, of 4 KiB |
+| disks in fdisk's list | 4096; partitions on one, 256 |
+| LVM text | 1 MiB a file, 64 files, 64 levels, 4200 entries in a section, 4096 LVs, 65536 segments |
+| loaders on the ESP | 16 MiB together |
+| names kept by the filter | 64 Ki names, 16 MiB; more is `not_understood` |
+| an answer | 64 of them, 256 bytes each |
+| FILE, read or written | 16 MiB |
+
+- All sums of sectors, extents and bytes are `checked_*`.  An overflow is a
+  number that isn't understood.
+- Nothing from the backup becomes a path that is opened, but for the names in
+  the file lists, which only pick a member of a set.
+- Nothing from the backup becomes an argument of a program here.  In the
+  layout it does, in `load`; so device names, VG and LV names, UUIDs, labels,
+  types and mount points are held to their own letters (check 2, 3, 7, 9, 10,
+  16), and mount options may not have white space or control characters.
+- A mount point with `..`, or one that isn't absolute, isn't understood.
+- `EFI/` directory names go into a boot entry: letters, digits, `-`, `_`, `.`
+  and space only.
+
+## What moves in holt
+
+Two moves, with no change in what holt does.  Both files have no `use crate::`
+but `json`, so that this crate can take them by path, as `json.rs`:
+
+| New file | What | Was in |
+|---|---|---|
+| `holt/src/lvmtext.rs` | the tokenizer, `parse_config`, `vg_summary`, their tests | `probe/lvm.rs`, which re-exports them |
+| `holt/src/fsprofiles.rs` | `XFS_PROFILES`, `EXT4_BASE`, `kernel_version` | `load/reformat.rs`, which uses them from there.  `features_for` stays |
+
+The lints holt has for a parser of on-disk bytes are on its `mod lvmtext` line
+in `lib.rs`: inside the file they would hold here too.
+
+The proof is that holt's tests and golden plans pass with no file of theirs
+changed.  `sha256` isn't shared: `holt/src/bytes.rs` has tests that need holt's
+`testutil`.  `mondo/src/sha256.rs` is written anew, beside `md5.rs`, with the
+FIPS 180-4 examples.
+
+## Modules
+
+New code is in `mondo/src/layout/`, in two halves.  `layout/mod.rs` and the
+types that `Facts` is made of are shared.
+
+**A: the backup.**  Bytes in, facts out.  Decides nothing.
+
+| File | Part |
+|---|---|
+| `media.rs` (extended) | fills `log` and `record_files`; `small_files` |
+| `layout/gather.rs` | `Backup` from `Media`: which files, which sets, the counts, the limits |
+| `layout/logfile.rs`, `layout/names.rs` | the log's sections; the filter |
+| `layout/mountlist.rs`, `layout/fdisk.rs`, `layout/parttypes.rs` | |
+| `layout/tables.rs` | fstab, crypttab, mdadm.conf, raidtab, mount, df, df -i, swaps, partitions, mdstat, the MBR |
+| `layout/conf.rs` | mondorestore.cfg, mke2fs.conf, shell files, command line, `BOOTX64.CSV` |
+| `layout/lvm.rs` | the backup file, i-want-my-lvm.  With it holt's `lvmtext.rs`, declared in this file by `#[path]` |
+| `layout/grubcfg.rs` | `grub.cfg`, the ESP's, loader entries |
+| `layout/facts.rs` | `Facts`: every parser over its part of the `Backup` |
+
+**B: the layout.**  Facts in, a layout out.  Sees no bytes of the backup.
+
+| File | Part |
+|---|---|
+| `layout/refuse.rs` | `SYSTEMS`, `type_agrees`, every "not in this version" |
+| `layout/disks.rs`, `layout/nolog.rs` | tables and partitions, with and without a log; disks left out |
+| `layout/volumes.rs` | LVM |
+| `layout/fs.rs` | contents, features.  With it holt's `fsprofiles.rs`, declared here by `#[path]` |
+| `layout/refs.rs`, `layout/boot.rs` | fstab and references; everything under `boot` |
+| `layout/assemble.rs`, `layout/make.rs` | the JSON with its `mondo` block; the order of it all |
+| `layout/verify.rs`, `layout/breaks.rs` | the 16 checks; tests of them by someone else |
+| `layout/accept.rs`, `layout/show.rs` | the token, `--check`, `--accept`; the text |
+| `layout/run.rs`, `layout/file.rs` | the command from the media to the report; the file read, put in place and replaced |
+| `cli.rs`, `render.rs`, `sys.rs`, `unpack.rs` | the command line, the documents, `renameat2`, `unpack --layout` |
+| `layout/testing.rs`, `layout/whole.rs` | (tests) `Facts` by hand; both halves together |
+
+### Where they meet
+
+```rust
+gather::backup(&Media, &Tools) -> Result<Backup, Refusal>   // A
+facts::read(&Backup) -> Facts                               // A
+make::make(&Facts, &Answers) -> Result<Value, Stop>         // B, from here on
+verify::structure(&Value) -> Vec<Fault>
+accept::judge(file: &Value, &Facts) -> Result<Judged, Stop>
+accept::compare(file: &Value, made: &Value) -> Vec<Edit>
+accept::token(file: &Value, made: &Value, &[Edit]) -> String
+show::text(&Value, Option<&Judged>, &mut dyn Write) -> io::Result<()>
+```
+
+- **`Found<T>`** is each source in `Facts`: `Here`, `Absent` or `Bad`
+  (not understood, or unreadable).  `facts::read` can't fail; B decides what a
+  bad source means.  `needed()` makes a refusal of it, `here()` ignores it.
+  Nobody writes `Absent` for something that is there and bad.
+- What B does with a bad source: a refusal for the mountlist,
+  `mondorestore.cfg`, crypttab, mdadm.conf, raidtab, os-release and fstab.
+  For the log's sections "Without a log", except fdisk text that isn't
+  understood.  For `/etc/lvm/backup`: unreadable is "without the file", not
+  understood is a refusal.  For the rest, the value that would come from it is
+  a guess, or a note says what wasn't checked.
+- `facts::read` makes one choice itself: fstab from the records' copy where the
+  sets' is unreadable, with a note.
+- An fdisk block that isn't understood is `Disk::fault`; B refuses with it if
+  the disk is in the layout.
+- Paths and names have no first slash in `Backup` and `Names`, and one in
+  `Facts::esps[].mount`.
+- B's tests build `Facts` by hand, and need nothing of A.  A's tests compare
+  `Facts` with what the three fixtures hold.
+- The command line, for all three forms: `Media::open`, `gather::backup`,
+  `facts::read`, then `make` or `judge`.  `unpack --layout` uses `judge` too.
+- `make` ends with `verify::structure`; faults are `self_check`.  `judge` runs
+  it on the file; faults are `layout_bad`.
+
+## Tests
+
+**Unit**: each parser with its real text and with each refusal; each of the 16
+checks with a layout that breaks only that one, twice over by two people; each
+row of the "from" tables with its sources there, missing and in disagreement.
+
+**Fixtures** in `mondo/tests/fixtures/layout/{deb,ubuefi,rlvm}`, cut from the
+real backups: the records, the log's sections with the RAM disks left in, the
+kept names, the small files.  Under 200 KB together (123 now), made by `cut.py` beside them, which opens the
+sets with bsdtar and shares nothing with the reader.  Each directory is a
+`Backup` without media (`gather::fixture::load`).  An ignored test compares
+them with what the reader makes of the media in `BKO_MONDO_LAYOUT_MEDIA`.
+
+**Golden layouts**: `deb.json`, `ubuefi.json` and `rlvm.json`, compared byte
+for byte but for `mondo.version`.  Changed only by hand, with the reason in the
+commit.
+
+**Against the truth** (`layout/whole.rs`): what `sfdisk -d`, `dumpe2fs`,
+`xfs_info`, `pvs` and `lvs` said on `ubuefi` and `rlvm` themselves
+(`truth.txt`) is written into the test: disk ids, starts, sizes, types, ext
+features, inodes, blocks and reserved blocks, XFS's blocks and features, LVM's
+ids.  `deb` has no such record.  What isn't recorded can't agree, and isn't
+compared: GPT partition GUIDs and names, hash seeds, XFS's sizes of its parts,
+the other firmware entries.  The open points must be exactly `ext_features`
+for `deb`, `ext_features` and `efi_entry` for `ubuefi`, `xfs_features` for
+`rlvm`.
+
+**bko-holt's plan**: `holt/tests/mondo_layouts.rs` runs the planner of holt's
+golden plans on the three layouts: exit 0, no problem, none of the faults its
+golden plans are held to, and the commands compared with `NAME.plan` beside the
+layout.  That has the commands for partitions, volumes, file systems, mounts,
+initramfs and loader, and the plan's notes, but not the archiver's.
+`BKO_HOLT_MONDO_PLANS=bless` writes it anew.  Then onto a disk 1 GiB smaller
+(`--fit vda=10`, `--fit-largest 10`) and 1 GiB bigger (`--fit vda=fill`).  It is a
+test only, nothing in `holt/src` changes for it, and without a `mondo/` beside
+`holt/` it does nothing.
+
+**The form of a dump** (`layout/whole.rs`): each value of the three layouts has
+the JSON type that bko-holt's own dumps of the same guests have at that place
+(`holt/tests/corpus/{debian12,ubuntu24-uefi,rocky10-lvm}`), and no key is there
+that a dump doesn't know.  The planner can't see this: what `load` doesn't
+find in the form it looks for is simply not there for it.
+
+**Variants**, made from the fixtures in the test: no log; the log's fdisk
+section cut off, twice, or in each older form; logical partitions; 4096-byte
+sectors (the farm's debian13-4kn: 256+131072, 131328+262144, 393472+1703675);
+NVMe names; no `/etc/lvm/backup`; an old one; an LV that no size confirms; a
+PV on a whole disk; `LABEL=`, `PARTUUID=` for both tables, `/dev/vda2` and
+`auto` in fstab; the same line twice; a swap that wasn't active; two
+directories in `EFI/`, with a fallback of each; a BIOS boot partition at sector
+34; GRUB in the MBR of a second disk; a data disk without files in the backup,
+with and without `vdb.use`; a USB disk with and without `noauto`; a Windows
+partition; dracut on Ubuntu; each `--set`.
+
+**LVM for real**: the group made without `/etc/lvm/backup` goes through
+`vgcfgrestore` and `vgchange` on a loop device, once, by hand.
+
+**Mutation** (`layout/whole.rs`): each record and small file of the three
+fixtures, and the log, with a line removed, doubled, swapped with the next, cut
+at up to 150 lengths, and with up to 250 bits flipped.  One in eleven by
+default, all with `--ignored`.  Each run must end in a refusal, or in a layout that
+passes `verify` **and** either equals the golden or differs from it in a value
+that has an open point or a note.  A silent difference is the fault this looks
+for.  Values with only one source are listed in the test by name: they can't be
+found out.  The list has the GPT disk GUID, the ids and dates in LVM's file,
+fstab's options, `df`'s free and reserved blocks, `mount`'s options, the host's
+name and the like.  No start, size, type, file system UUID or feature is in it,
+nor what is mounted where.
+
+**The command**: exit statuses, `--output` on a file, a link and a full file
+system, `BKO_HOLT_NO_COMMIT`, a refusal's code, text and exit status, each of the three
+backups through all three forms, `--accept` on a terminal (`script`), with a right
+and a wrong `--hash`; after an edit, a changed answer and a changed open point
+the acceptance is void; `file_sha256` when the file is swapped; `unpack
+--layout`, also with success: the two tmpfs of that test are called ext4 in a
+changed copy of the mount table, since only the machine's root can mount one.
+
+**The real backups**, when `BKO_MONDO_LAYOUT_MEDIA` names the directory: the
+layout from the ISOs' content is the golden one.
+
+**On the farm**, before it counts as done: each of the three restored whole
+into a VM with a blank disk (`load --through mount`, `unpack`, `--only boot`,
+`--only close`), booted, and compared with `src.json` by `fsmeta.py`.
+Without the EFI variables of the source, for `ubuefi`.  That is new restore
+output, so the first results need the user's approval.
+
+## What was tried
+
+By hand on 2026-12-22, with bko-holt at 8b85a1bb, plan only, on a made-up
+system with one empty 16 GiB disk:
+
+| Layout by these rules, from | Result |
+|---|---|
+| `deb`'s records | no problem but the tools the made-up system lacks.  Places, ids, UUIDs, features and inode counts are the source's |
+| `ubuefi`'s | same; `mkfs.fat -F 32 -s 8`, `grub-install --bootloader-id=ubuntu`, `efibootmgr --label Ubuntu --loader \EFI\ubuntu\shimx64.efi`, `LANG=en_US.UTF-8 update-grub` |
+| `rlvm`'s | same; `pvcreate --uuid`, `vgcfgrestore` with the source's ids, `grub2-install`, `grub2-mkconfig`; the 6.12 profile for both XFS |
+| each, `--fit` and `--fit-largest`, a disk 1 GiB bigger or smaller | no problem; the last file system or group grows or shrinks |
+
+The same day, with the program:
+
+- From the three backups' own media it makes the golden layouts to the byte.
+  Against the ones by hand they differ in this: they have the host's name, all
+  kernels, `grub_cfg`, `default_grub`, `resume` and `resume_offset` where a
+  draft lacked them, sizes and `same_as` for more files of the ESP, and the
+  kernels by number.
+  `deb`'s name is `deb12`, as in the backup, and its `resume` is the one in
+  `conf.d/resume`: the draft had both wrong.  `rlvm`'s root is mounted from
+  `/dev/mapper/...`, as `mount` says, and not from `/dev/dm-0`.
+- `deb`'s has every place, id, type, UUID, feature and count of the layout by
+  hand that a disk was made from and booted in the trial (mondo-options.md,
+  "The trial by hand"), and more besides: `mounts`, `initramfs`, `grub.dir` and
+  the like.
+- Another backup of `deb`'s machine, bzip2 on 6 media, gives `deb`'s layout but
+  for `free_blocks`.  Two of some directories alone are `partial_backup`:
+  `starbz`, and `lzo`, which has only the link of `/etc/os-release` (there with a
+  stand-in for lzop, which isn't installed here; without one it is refused for
+  that).  It takes 0.2 to 0.6 s, `rlvm` 1.7.
+- `ubuefi` and `rlvm` agree with all that their `truth.txt` has of what is
+  recorded.  What differs: the first usable sector (34 there, 2048 here: "Disks
+  and partitions"), `needs_recovery` (set while a file system is mounted), and
+  free blocks, which are those of the backup's time.
+- Against bko-holt's own dumps of the same guests (the corpus) no place, size,
+  type, count, block size or lasting feature differs.  What does: ids and
+  names, which the corpus has replaced; the kernels, Rocky's version and free
+  blocks, since the guests were updated between; the number of the EFI entry
+  and the firmware's others, of which we have none; `sr0`, which a dump resolves;
+  mount options that the corpus has cut.  It found one fault, now fixed:
+  `dm_devices[].mounted_at` is a list there, and was a string here.
+- The plans of the three and of those dumps have the same commands, but for
+  what isn't recorded: GPT's partition GUIDs and first and last sector, the
+  protective MBR's active flag, hash seeds, ext's descriptor and resize
+  numbers, XFS's group, log and inode sizes, FAT's sectors, FATs and media
+  byte.  mkfs decides those.
+- Each of the four whole backups went through `layout --output`, `--check`
+  (4), `--accept --hash` (0) and `--check` (0); another backup's layout is
+  `layout_other_backup`.  With the accepted ones `unpack --layout` restored
+  `deb` and `rlvm` whole into tmpfs, in a mount table that was changed to call
+  those ext4 and XFS; `ubuefi` as `--dry-run`.
+- The 129 different layouts that the unit tests make (no log, 4096-byte
+  sectors, logical partitions, two disks, groups on two PVs, groups made up,
+  UEFI on MBR and so on) are all planned by `bko-holt load`, onto a disk of the
+  same size and with `--fit-largest 10`, with exit 0 and none of the faults its
+  golden plans are held to (`bs2_plan.rs`, `BS2_PLAN_JOBS`).
+- mke2fs, tune2fs, mkfs.xfs, mkfs.fat and mkswap (Debian 13's) were run on files
+  for the limits of checks 8 and 9.
+- Damage: 1 run in 11 in the usual tests, and all of them once.  It found four
+  faults, now fixed: a wrongly spelled `/dev/disk/By-uuid/`, a `/boot` whose
+  line in fstab `mount` can't read, a swap no line uses, and a group's name
+  that is wrong in `i-want-my-lvm`.
+
+Two dumps of real systems, Ubuntu 24.04 and Rocky 10, cut down to the fields
+above gave the full dumps' plans but for: GPT GUIDs and names, XFS's and ext's
+geometry, the active flag in the protective MBR that Anaconda sets, and the
+atime remount, for which `storage.mounts` was added.
+
+### Restored for real
+
+2026-12-22, `ubuefi` and `rlvm`, each from its medium alone onto a blank 16 GiB
+disk in a virtual machine (x86-64), as real root: `ubuefi` in Ubuntu 26.04's
+rescue system with UEFI, `rlvm` in Debian 13's with BIOS.  The steps are the ones
+of the README: `layout --output` (4), `--check --json`, `--accept --hash`,
+`--check` (0), `bko-holt load --through mount`, `unpack --layout`, `load --only
+boot`, `load --only close`.  Each step ended as it should: `unpack` with 4 for
+the file with a newline in its name, all after the acceptance but that with 0.
+(For `rlvm` its report named damage that wasn't there, now fixed:
+mondo-unpack.md, "Two more systems".)
+
+- Both booted alone: systemd `running`, no failed units.
+- `ubuefi` with Secure Boot on, through the EFI entry, which is one of the
+  guesses (`efi_entry`).
+- `rlvm` with SELinux enforcing, no denial in the journal, `vgck` content with
+  the group.
+- The files agree with the sources' records: mondo-unpack.md, "Two more
+  systems".
+- One fault in the texts: they said to give `--map` a serial number, which
+  bko-holt refuses.
+
+The same evening all three were done again with the final code, in the same way,
+`deb` (Debian 12, BIOS, MBR, ext4) for the first time from the program's layout,
+in Debian 13's rescue system.  Each step ended as before, no report named damage,
+and all three booted alone: systemd `running`, no failed units.
+`dpkg --verify` was clean on `deb` and `ubuefi`; on `rlvm` file digests weren't
+checked that way.  `ubuefi`'s and `rlvm`'s
+trees are the ones of the first time in every path, content, owner, mode, time,
+link and attribute, outside `/dev`; `deb` agrees with its source's record like
+the others (mondo-unpack.md).
+
+What `load` let pass without a word, in `ubuefi`'s layout: two partitions at
+the same start; an empty feature list; no UUID; no `efi`.  `/boot/efi` without
+`resolves_to` got a note.
+
+## Open points
+
+For the user:
+
+1. **Which systems.**  `SYSTEMS` has 19 rows, and a backup was read of three.
+   The others use the same tools.  Is that enough, or should only proven ones
+   be let through?  And most old Mondo backups are of systems bko-holt doesn't
+   know (Debian 11, CentOS 7): their files can be unpacked, but the machine
+   can't be made again.
+2. **Acceptance every time.**  Every backup so far ends with open points, so
+   every unattended Mondo restore needs one `--accept` before.  That follows
+   from the rule as settled.  If it proves a burden, `ext_features` and
+   `xfs_features` could count as proven for systems restored on the farm.
+3. **Data disks without files in the backup** are left out unless the user
+   says `vdb.use=yes`.  The other way round, they would be erased and come back
+   empty.
+4. **The active flag of the protective MBR.**  Some old firmware wants it.  It
+   is lost, with a note.  It could be set always on BIOS and GPT, as one more
+   guess; GRUB needs none.
+5. **The front end's part** ("An unattended restore"): a private copy of the
+   layout, and a `--map` for every disk by its link in `/dev/disk/by-id`, also
+   with one disk only.
+6. **The three restores** ("Restored for real") need approval, as new restore
+   output does.
+
+For later: LUKS, btrfs, md and thin volumes; a file system on a whole disk;
+systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's
+own `-x` images.
+
+Not proven: every row for a missing log, the older fdisk forms (their texts in
+the tests are written by hand, not by those versions), the names
+libfdisk 2.26 to 2.37 prints, `mdstat` with an array, a raidtab, a CSV with a
+mark, `i-want-my-lvm` with its `lvcreate` lines, and
+`mke2fs.conf`s with `orphan_file` rest on source or on knowledge of the tools,
+not on a backup.  A layout with more disks than one, UEFI with FAT and LVM
+together, or a disk of another size hasn't been restored for real.  Real hardware hasn't been tried.

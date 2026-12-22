@@ -1,0 +1,660 @@
+//! What the backup says, each source parsed by itself.  Nothing is compared
+//! and nothing refused here.
+
+use super::conf::{self, Cmdline, Config, Mke2fs, Shell};
+use super::fdisk::{self, Disk};
+use super::gather::{Backup, has_children};
+use super::grubcfg::{self, GrubFacts};
+use super::lvm::{self, LvmCommands, VgText};
+use super::mountlist::{self, MountRow};
+use super::names::{esp, vendor};
+use super::tables::{self, DfRow, FstabLine, Mbr, Mounted, Swap};
+use super::{Bad, Found, Names, NotUnderstood, Note, Small};
+use crate::media::IS_LINK;
+use crate::sha256;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub serial: Option<String>,
+    pub made: Option<String>,
+    /// `mondo.backup.records_sha256`.
+    pub records_sha256: String,
+
+    // Mondo's records.
+    pub config: Found<Config>,
+    pub mountlist: Found<Vec<MountRow>>,
+    pub lvm_commands: Found<LvmCommands>,
+    pub raidtab: Found<Vec<String>>,
+    pub mbr: Found<Mbr>,
+
+    // Mondo's log.
+    pub fdisk: Found<Vec<Disk>>,
+    pub mounts: Found<Vec<Mounted>>,
+    pub cmdline: Found<Cmdline>,
+    pub swaps: Found<Vec<Swap>>,
+    pub mdstat: Found<Vec<String>>,
+    pub partitions: Found<Vec<(String, u64)>>,
+    pub df: Found<Vec<DfRow>>,
+    pub df_inodes: Found<Vec<(String, u64)>>,
+    pub include: Option<String>,
+    pub exclude: Option<String>,
+    /// Devices Mindi left out of the mountlist, and why.
+    pub excluded: Vec<(String, String)>,
+
+    // The system's files.
+    pub fstab: Found<Vec<FstabLine>>,
+    pub crypttab: Found<Vec<String>>,
+    pub mdadm: Found<Vec<String>>,
+    /// The first of `/etc/os-release` and `/usr/lib/os-release` that is a
+    /// file.
+    pub os_release: Found<Shell>,
+    pub hostname: Found<String>,
+    pub default_grub: Found<Shell>,
+    /// `/etc/kernel/cmdline`.
+    pub kernel_cmdline: Found<Cmdline>,
+    pub selinux: Found<Shell>,
+    /// `/etc/initramfs-tools/conf.d/resume`.
+    pub resume: Found<Shell>,
+    pub mke2fs: Found<Mke2fs>,
+    /// By the group's name.
+    pub lvm_backups: BTreeMap<String, Found<VgText>>,
+    /// Whether LVM's `system.devices` names a PV by its device.
+    pub lvm_devnames: Found<bool>,
+    /// `/boot/grub/grub.cfg` and `/boot/grub2/grub.cfg`, by path.
+    pub grub_cfg: BTreeMap<String, Found<GrubFacts>>,
+    /// By the file's name in `/boot/loader/entries`.
+    pub loader_entries: BTreeMap<String, Found<GrubFacts>>,
+    pub esps: Vec<Esp>,
+    pub names: Names,
+
+    pub notes: Vec<Note>,
+}
+
+/// A directory with files in its `EFI/`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Esp {
+    /// `/boot/efi`, `/efi` or `/boot`.
+    pub mount: String,
+    pub files: Vec<EspFile>,
+    /// `BOOTX64.CSV` of each directory in `EFI/`: file and label.
+    pub csv: BTreeMap<String, Found<Vec<(String, String)>>>,
+    /// Its `grub.cfg`.
+    pub stubs: BTreeMap<String, Found<GrubFacts>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EspFile {
+    /// From the ESP's top, `EFI/ubuntu/shimx64.efi`, spelled as it is.
+    pub path: String,
+    /// Of the loaders alone, if they could be read.
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+/// Every parser over its part of BACKUP.
+pub fn read(backup: &Backup) -> Facts {
+    let b = Source(backup);
+    let log = &backup.log;
+    let mut notes = backup.notes.clone();
+    Facts {
+        serial: backup.serial.clone(),
+        made: backup.made.clone(),
+        records_sha256: b.records_sha256(),
+
+        config: b.record("tmp/mondorestore.cfg", "mondorestore.cfg", conf::mondo),
+        mountlist: b.record("tmp/mountlist.txt", "mountlist.txt", mountlist::parse),
+        lvm_commands: b.record("tmp/i-want-my-lvm", "i-want-my-lvm", lvm::commands),
+        raidtab: match b.file("etc/raidtab", tables::raidtab) {
+            Found::Absent => b.record("etc/raidtab", "/etc/raidtab", tables::raidtab),
+            found => found,
+        },
+        mbr: b.record("BOOTLOADER.MBR", "BOOTLOADER.MBR", tables::mbr),
+
+        fdisk: parsed(&log.fdisk, fdisk::parse),
+        mounts: parsed(&log.mounts, tables::mounts),
+        cmdline: parsed(&log.cmdline, |t| {
+            conf::cmdline("the log's cmdline section", t)
+        }),
+        swaps: parsed(&log.swaps, tables::swaps),
+        mdstat: parsed(&log.mdstat, tables::mdstat),
+        partitions: parsed(&log.partitions, tables::partitions),
+        df: parsed(&log.df, tables::df),
+        df_inodes: parsed(&log.df_inodes, tables::df_inodes),
+        include: log.include.clone(),
+        exclude: log.exclude.clone(),
+        excluded: log.excluded.iter().cloned().collect(),
+
+        fstab: b.fstab(&mut notes),
+        crypttab: b.file("etc/crypttab", tables::crypttab),
+        mdadm: b.first(["etc/mdadm/mdadm.conf", "etc/mdadm.conf"], |_, t| {
+            tables::mdadm(t)
+        }),
+        os_release: b.first(["etc/os-release", "usr/lib/os-release"], conf::shell),
+        hostname: b.hostname(),
+        default_grub: b.shell("etc/default/grub"),
+        kernel_cmdline: b.file("etc/kernel/cmdline", |t| {
+            conf::cmdline("/etc/kernel/cmdline", t)
+        }),
+        selinux: b.shell("etc/selinux/config"),
+        resume: b.shell("etc/initramfs-tools/conf.d/resume"),
+        mke2fs: match b.file("etc/mke2fs.conf", conf::mke2fs) {
+            Found::Absent => b.record("etc/mke2fs.conf", "/etc/mke2fs.conf", conf::mke2fs),
+            found => found,
+        },
+        lvm_backups: b.below("etc/lvm/backup/", lvm::backup),
+        lvm_devnames: b.file("etc/lvm/devices/system.devices", devnames),
+        grub_cfg: b.grub_cfg(),
+        loader_entries: b.below("boot/loader/entries/", |name, t| {
+            grubcfg::scan(&format!("/boot/loader/entries/{name}"), t)
+        }),
+        esps: b.esps(),
+        names: backup.names.clone(),
+        notes,
+    }
+}
+
+struct Source<'a>(&'a Backup);
+
+impl Source<'_> {
+    /// Mondo's own records first of all: a layout is of no other backup.
+    /// Each has its length before it, as 8 bytes, the highest first; one
+    /// that isn't there has length 0.
+    fn records_sha256(&self) -> String {
+        let mut all = Vec::new();
+        for name in ["tmp/mondorestore.cfg", "tmp/mountlist.txt"] {
+            let bytes = match self.0.records.get(name) {
+                Some(Small::Bytes(b)) => b.as_slice(),
+                _ => &[],
+            };
+            all.extend((bytes.len() as u64).to_be_bytes());
+            all.extend(bytes);
+        }
+        sha256::hex(&all)
+    }
+
+    fn record<T>(&self, name: &str, what: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+        small(self.0.records.get(name), what, f)
+    }
+
+    fn file<T>(&self, path: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+        small(self.0.files.get(path), &format!("/{path}"), f)
+    }
+
+    fn shell(&self, path: &str) -> Found<Shell> {
+        self.file(path, |t| conf::shell(&format!("/{path}"), t))
+    }
+
+    /// The first of PATHS that is a file.  A symbolic link leads to the
+    /// other; one that can't be read does not.
+    fn first<T>(&self, paths: [&str; 2], f: impl Fn(&str, &[u8]) -> Parsed<T>) -> Found<T> {
+        let mut link = None;
+        for path in paths {
+            match self.0.files.get(path) {
+                None | Some(Small::Absent) => {}
+                Some(Small::Unreadable(why)) if why == IS_LINK => link = Some(path),
+                Some(_) => return self.file(path, |t| f(&format!("/{path}"), t)),
+            }
+        }
+        // Not the same as nothing there.
+        link.map_or(Found::Absent, |path| {
+            Found::Bad(Bad::Unreadable {
+                what: format!("/{path}"),
+                why: format!("{IS_LINK}, and what it leads to isn't in the backup"),
+            })
+        })
+    }
+
+    /// Every file read below DIR, by its name there.
+    fn below<T>(
+        &self,
+        dir: &str,
+        f: impl Fn(&str, &[u8]) -> Parsed<T>,
+    ) -> BTreeMap<String, Found<T>> {
+        let files = self.0.files.iter();
+        let names = files.filter_map(|(path, _)| Some((path, path.strip_prefix(dir)?)));
+        names
+            .map(|(path, n)| (n.to_owned(), self.file(path, |t| f(n, t))))
+            .collect()
+    }
+
+    /// The sets' copy is the one that comes back.
+    fn fstab(&self, notes: &mut Vec<Note>) -> Found<Vec<FstabLine>> {
+        let found = self.file("etc/fstab", tables::fstab);
+        let Found::Bad(Bad::Unreadable { why, .. }) = &found else {
+            return found;
+        };
+        let Some(Small::Bytes(copy)) = self.0.records.get("etc/fstab") else {
+            return found;
+        };
+        notes.push(Note {
+            code: "fstab_copy",
+            text: format!(
+                "/etc/fstab can't be read from the file sets ({why}): the copy in Mondo's \
+                 records was used"
+            ),
+        });
+        from(tables::fstab(copy))
+    }
+
+    fn hostname(&self) -> Found<String> {
+        let what = "/etc/hostname";
+        let found = self.file("etc/hostname", |t| {
+            let Some(row) = tables::rows(what, t).next() else {
+                return Ok(String::new());
+            };
+            let (n, name) = row?;
+            let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
+            if name.len() > 255 || !name.bytes().all(ok) {
+                return Err(tables::bad(what, n, name));
+            }
+            Ok(name.into())
+        });
+        match found {
+            Found::Here(n) if n.is_empty() => Found::Absent,
+            found => found,
+        }
+    }
+
+    fn grub_cfg(&self) -> BTreeMap<String, Found<GrubFacts>> {
+        let paths = ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"];
+        let there = paths.into_iter().filter(|p| self.0.files.contains_key(*p));
+        there
+            .map(|p| {
+                let name = format!("/{p}");
+                let found = self.file(p, |t| grubcfg::scan(&name, t));
+                (name, found)
+            })
+            .collect()
+    }
+
+    fn esps(&self) -> Vec<Esp> {
+        let names = &self.0.names;
+        let mut esps: BTreeMap<&str, Esp> = BTreeMap::new();
+        for name in names.kept.keys() {
+            let Some((mount, path)) = esp(name) else {
+                continue;
+            };
+            if has_children(names, name) || self.0.dirs.contains(name) {
+                continue;
+            }
+            let e = esps.entry(mount).or_insert_with(|| Esp {
+                mount: format!("/{mount}"),
+                ..Esp::default()
+            });
+            let loader = self.0.loaders.get(name);
+            e.files.push(EspFile {
+                path: path.into(),
+                size: loader.map(|l| l.0),
+                sha256: loader.map(|l| l.1.clone()),
+            });
+            let Some((dir, file)) = vendor(path) else {
+                continue;
+            };
+            if file.eq_ignore_ascii_case("bootx64.csv") {
+                e.csv.insert(dir.into(), self.file(name, conf::boot_csv));
+            } else if file.eq_ignore_ascii_case("grub.cfg") {
+                let what = format!("/{name}");
+                let found = self.file(name, |t| grubcfg::scan(&what, t));
+                e.stubs.insert(dir.into(), found);
+            }
+        }
+        // In the order they are looked for.
+        ["boot/efi", "efi", "boot"]
+            .iter()
+            .filter_map(|m| esps.remove(m))
+            .collect()
+    }
+}
+
+type Parsed<T> = Result<T, NotUnderstood>;
+
+fn from<T>(parsed: Parsed<T>) -> Found<T> {
+    parsed.map_or_else(|e| Found::Bad(Bad::NotUnderstood(e)), Found::Here)
+}
+
+fn small<T>(file: Option<&Small>, what: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+    match file {
+        None | Some(Small::Absent) => Found::Absent,
+        Some(Small::Bytes(b)) => from(f(b)),
+        Some(Small::Unreadable(why)) => Found::Bad(Bad::Unreadable {
+            what: what.into(),
+            why: why.clone(),
+        }),
+    }
+}
+
+fn parsed<T>(section: &Found<Vec<u8>>, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+    match section {
+        Found::Here(text) => from(f(text)),
+        Found::Absent => Found::Absent,
+        Found::Bad(b) => Found::Bad(b.clone()),
+    }
+}
+
+/// Whether LVM's `system.devices` has a PV by its name, which another disk
+/// won't have: `IDTYPE=devname IDNAME=/dev/vda3 DEVNAME=/dev/vda3 PVID=...`.
+fn devnames(text: &[u8]) -> Parsed<bool> {
+    let mut any = false;
+    for row in tables::rows("/etc/lvm/devices/system.devices", text) {
+        any |= row?
+            .1
+            .split_ascii_whitespace()
+            .any(|w| w == "IDTYPE=devname");
+    }
+    Ok(any)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::gather::fixture;
+
+    fn here<T>(f: &Found<T>) -> &T {
+        f.here().expect("it is there and good")
+    }
+
+    fn change(b: &mut Backup, path: &str, to: impl FnOnce(&str) -> String) {
+        let files = b.files.get_mut(path).or_else(|| b.records.get_mut(path));
+        let Some(Small::Bytes(b)) = files else {
+            panic!("{path}");
+        };
+        *b = to(std::str::from_utf8(b).unwrap()).into_bytes();
+    }
+
+    /// What holds for all three, each from two places.
+    #[test]
+    fn the_real_backups_agree_with_themselves() {
+        for name in fixture::ALL {
+            let f = read(&fixture::load(name));
+            assert_eq!(f.notes, [], "{name}");
+            assert_eq!(f.records_sha256.len(), 64);
+            let disks = here(&f.fdisk);
+            let vda = disks.iter().find(|d| d.device == "/dev/vda").unwrap();
+            let kib: BTreeMap<_, _> = here(&f.partitions).iter().cloned().collect();
+            for p in &vda.parts {
+                assert_eq!(kib[p.device.strip_prefix("/dev/").unwrap()], p.sectors / 2);
+            }
+            // The mountlist, fstab and `mount` name the same things.
+            let fstab = here(&f.fstab);
+            for r in here(&f.mountlist).iter().filter(|r| r.format != "lvm") {
+                let id = r.id.as_deref().unwrap();
+                let line = fstab.iter().find(|l| l.spec.ends_with(id)).unwrap();
+                assert_eq!(line.fstype, r.format, "{name}");
+                if r.mount == "swap" {
+                    continue;
+                }
+                assert_eq!(line.file, r.mount, "{name}");
+                let mounted = here(&f.mounts)
+                    .iter()
+                    .find(|m| m.target == r.mount)
+                    .unwrap();
+                assert_eq!((&mounted.source, &mounted.fstype), (&r.device, &r.format));
+                assert!(here(&f.df).iter().any(|d| d.target == r.mount));
+            }
+            assert!(matches!(
+                (&f.crypttab, &f.raidtab),
+                (Found::Here(_) | Found::Absent, Found::Absent)
+            ));
+            assert_eq!(f.crypttab.here().map_or(0, Vec::len), 0);
+            assert_eq!(f.mdadm.here().map_or(0, Vec::len), 0);
+            assert_eq!(*here(&f.mdstat), [""; 0]);
+            assert!(here(&f.mke2fs).types.contains_key("ext4"));
+            assert!(f.names.below["usr"] > 30000);
+        }
+    }
+
+    #[test]
+    fn what_differs_between_the_real_backups() {
+        let deb = read(&fixture::load("deb"));
+        let uefi = read(&fixture::load("ubuefi"));
+        let rlvm = read(&fixture::load("rlvm"));
+        let boot = |f: &Facts| here(&f.config).boot_type.clone().unwrap();
+        assert_eq!(
+            [boot(&deb), boot(&uefi), boot(&rlvm)],
+            ["BIOS", "UEFI", "BIOS"]
+        );
+        let os = |f: &Facts| here(&f.os_release)["ID"].clone();
+        assert_eq!(
+            [os(&deb), os(&uefi), os(&rlvm)],
+            ["debian", "ubuntu", "rocky"]
+        );
+        let host = |f: &Facts| here(&f.hostname).clone();
+        assert_eq!(
+            [host(&deb), host(&uefi), host(&rlvm)],
+            ["deb12", "ubuntu24-uefi", "rocky10-lvm"]
+        );
+
+        assert_eq!(here(&deb.mbr).signature, 0x6fbf_c5db);
+        assert_eq!(uefi.mbr, Found::Absent);
+        let swap = "652d9ab8-3955-4d1b-9641-56440532510d";
+        assert_eq!(here(&deb.resume)["RESUME"], format!("UUID={swap}"));
+        assert_eq!(
+            (&uefi.resume, &rlvm.resume),
+            (&Found::Absent, &Found::Absent)
+        );
+        assert_eq!(here(&uefi.swaps)[0].kind, "file");
+        assert_eq!(here(&rlvm.selinux)["SELINUX"], "enforcing");
+        assert_eq!(deb.selinux, Found::Absent);
+        assert_eq!(
+            (&deb.lvm_devnames, &rlvm.lvm_devnames),
+            (&Found::Absent, &Found::Here(true))
+        );
+        assert_eq!(
+            rlvm.lvm_backups.keys().collect::<Vec<_>>(),
+            ["rl_rocky10-lvm"]
+        );
+        here(&rlvm.lvm_backups["rl_rocky10-lvm"]);
+        assert_eq!(rlvm.loader_entries.len(), 4);
+        assert!(
+            rlvm.loader_entries
+                .values()
+                .all(|e| !here(e).cmdline.is_empty())
+        );
+        assert_eq!(
+            rlvm.grub_cfg.keys().collect::<Vec<_>>(),
+            ["/boot/grub2/grub.cfg"]
+        );
+        assert_eq!(
+            deb.grub_cfg.keys().collect::<Vec<_>>(),
+            ["/boot/grub/grub.cfg"]
+        );
+
+        // Rocky has a directory for the ESP, and nothing but directories in it.
+        assert_eq!((&deb.esps[..], &rlvm.esps[..]), (&[][..], &[][..]));
+        let [esp] = &uefi.esps[..] else {
+            panic!("{:?}", uefi.esps);
+        };
+        let paths: Vec<_> = esp.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(esp.mount, "/boot/efi");
+        assert_eq!(
+            paths,
+            [
+                "EFI/BOOT/BOOTX64.EFI",
+                "EFI/BOOT/fbx64.efi",
+                "EFI/BOOT/mmx64.efi",
+                "EFI/ubuntu/BOOTX64.CSV",
+                "EFI/ubuntu/grub.cfg",
+                "EFI/ubuntu/grubx64.efi",
+                "EFI/ubuntu/mmx64.efi",
+                "EFI/ubuntu/shimx64.efi",
+            ]
+        );
+        assert_eq!(esp.files[0].size, Some(966_664));
+        assert_eq!(esp.files[0].sha256, esp.files[7].sha256);
+        assert!(esp.files[5].sha256.is_some() && esp.files[1].sha256.is_none());
+        assert_eq!(
+            here(&esp.csv["ubuntu"]),
+            &[("shimx64.efi".into(), "Ubuntu".into())]
+        );
+        here(&esp.stubs["ubuntu"]);
+    }
+
+    #[test]
+    fn a_source_that_is_bad_is_never_absent() {
+        let bad = |f: &Facts| matches!(f.crypttab, Found::Bad(Bad::Unreadable { .. }));
+        let mut b = fixture::load("rlvm");
+        for path in b.files.keys().cloned().collect::<Vec<_>>() {
+            b.files
+                .insert(path, Small::Unreadable("set 3 is damaged".into()));
+        }
+        let f = read(&b);
+        assert!(bad(&f));
+        // The records have a copy of this one, and nobody is left to guess.
+        assert_eq!(here(&f.fstab).len(), 3);
+        assert_eq!(f.notes[0].code, "fstab_copy");
+        assert!(f.notes[0].text.contains("set 3 is damaged"));
+        let unread = |f: bool, what: &str| assert!(f, "{what}");
+        unread(matches!(f.os_release, Found::Bad(_)), "os-release");
+        unread(matches!(f.hostname, Found::Bad(_)), "hostname");
+        unread(
+            matches!(f.lvm_backups["rl_rocky10-lvm"], Found::Bad(_)),
+            "lvm",
+        );
+        unread(matches!(f.lvm_devnames, Found::Bad(_)), "system.devices");
+        unread(
+            matches!(f.grub_cfg["/boot/grub2/grub.cfg"], Found::Bad(_)),
+            "grub.cfg",
+        );
+
+        b.records.insert("etc/fstab".into(), Small::Absent);
+        assert!(matches!(read(&b).fstab, Found::Bad(Bad::Unreadable { .. })));
+        for r in b.records.values_mut() {
+            *r = Small::Unreadable("x".into());
+        }
+        let f = read(&b);
+        assert!(matches!(
+            (&f.config, &f.mountlist),
+            (Found::Bad(_), Found::Bad(_))
+        ));
+        assert!(matches!(
+            (&f.mbr, &f.raidtab),
+            (Found::Bad(_), Found::Bad(_))
+        ));
+    }
+
+    #[test]
+    fn which_fstab_and_which_os_release() {
+        let mut b = fixture::load("deb");
+        change(&mut b, "etc/fstab", |t| format!("{t}/dev/vdc1 /new ext4\n"));
+        assert_eq!(here(&read(&b).fstab).len(), 6);
+        // One that isn't understood is no reason to take another.
+        change(&mut b, "etc/fstab", |_| "x\n".into());
+        let f = read(&b);
+        assert!(matches!(f.fstab, Found::Bad(Bad::NotUnderstood(_))) && f.notes.is_empty());
+        b.files.remove("etc/fstab");
+        assert_eq!(read(&b).fstab, Found::Absent);
+
+        let id = |b: &Backup| read(b).os_release;
+        b.files
+            .insert("etc/os-release".into(), Small::Bytes(b"ID=mine\n".to_vec()));
+        assert_eq!(here(&id(&b))["ID"], "mine");
+        b.files
+            .insert("etc/os-release".into(), Small::Unreadable("damaged".into()));
+        assert!(matches!(id(&b), Found::Bad(_)));
+        b.files.remove("etc/os-release");
+        assert_eq!(here(&id(&b))["ID"], "debian");
+        b.files.remove("usr/lib/os-release");
+        assert_eq!(id(&b), Found::Absent);
+        b.files
+            .insert("etc/os-release".into(), Small::Unreadable(IS_LINK.into()));
+        assert!(matches!(id(&b), Found::Bad(_)));
+    }
+
+    #[test]
+    fn small_choices() {
+        let mut b = fixture::load("deb");
+        let sum = read(&b).records_sha256;
+        change(&mut b, "tmp/mountlist.txt", |t| t.replace("ext4", "ext3"));
+        assert_ne!(read(&b).records_sha256, sum);
+        // Where one file ends counts.
+        let two = |cfg: &str, rows: &str| {
+            let mut b = Backup::default();
+            for (n, t) in [("tmp/mondorestore.cfg", cfg), ("tmp/mountlist.txt", rows)] {
+                b.records.insert(n.into(), Small::Bytes(t.into()));
+            }
+            read(&b).records_sha256
+        };
+        assert_ne!(two("ab", "c"), two("a", "bc"));
+        assert_eq!(read(&Backup::default()).records_sha256, two("", ""));
+
+        for (text, name) in [("# x\n\n a.b \nc\n", Some("a.b")), ("\n", None), ("", None)] {
+            change(&mut b, "etc/hostname", |_| text.into());
+            assert_eq!(read(&b).hostname.here().map(String::as_str), name);
+        }
+        change(&mut b, "etc/hostname", |_| "a b\n".into());
+        assert!(matches!(read(&b).hostname, Found::Bad(_)));
+        b.files.insert(
+            "etc/raidtab".into(),
+            Small::Bytes(b"raiddev /dev/md0\n".to_vec()),
+        );
+        assert_eq!(here(&read(&b).raidtab).len(), 1);
+
+        let mut b = fixture::load("rlvm");
+        let path = "etc/lvm/devices/system.devices";
+        change(&mut b, path, |t| {
+            t.replace("IDTYPE=devname", "IDTYPE=sys_wwid")
+        });
+        assert_eq!(read(&b).lvm_devnames, Found::Here(false));
+    }
+
+    #[test]
+    fn an_esp_at_boot_and_one_without_files() {
+        let mut b = Backup::default();
+        for n in [
+            "boot/EFI",
+            "boot/EFI/Fedora",
+            "boot/EFI/Fedora/Shimx64.EFI",
+            "boot/EFI/empty",
+            "boot/EFI/noext",
+            "boot/efi",
+            "boot/efi/x",
+            "efi/EFI",
+        ] {
+            b.names.kept.insert(n.into(), Some(1));
+        }
+        b.dirs.insert("boot/EFI/empty".into());
+        let f = read(&b);
+        let [esp] = &f.esps[..] else {
+            panic!("{:?}", f.esps);
+        };
+        let paths: Vec<_> = esp.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            (&esp.mount[..], paths),
+            ("/boot", vec!["EFI/Fedora/Shimx64.EFI", "EFI/noext"])
+        );
+    }
+
+    /// Damage of every kind to every text there is: the parsers may refuse,
+    /// and never panic.
+    #[test]
+    fn no_damage_makes_a_parser_panic() {
+        for name in fixture::ALL {
+            let good = fixture::load(name);
+            let mut one = Backup::default();
+            for (path, small) in &good.records {
+                if let Small::Bytes(text) = small {
+                    fixture::damaged(text, |t| {
+                        one.records.insert(path.clone(), Small::Bytes(t));
+                        let _ = read(&one);
+                    });
+                }
+                one.records.clear();
+            }
+            one.names.kept.clone_from(&good.names.kept);
+            for (path, small) in &good.files {
+                if let Small::Bytes(text) = small {
+                    fixture::damaged(text, |t| {
+                        one.files.insert(path.clone(), Small::Bytes(t));
+                        let _ = read(&one);
+                    });
+                }
+                one.files.clear();
+            }
+            fixture::damaged(&fixture::log(name), |t| {
+                one.log = crate::layout::logfile::read(&mut t.as_slice()).unwrap();
+                let _ = read(&one);
+            });
+        }
+    }
+}

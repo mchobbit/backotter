@@ -1,0 +1,531 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "privileged": true,
+  "host": {
+    "hostname": "ubuntu24-uefi"
+  },
+  "os": {
+    "id": "ubuntu",
+    "version_id": "24.04",
+    "version_codename": "noble",
+    "machine": "x86_64",
+    "kernel_release": "6.8.0-149-generic"
+  },
+  "firmware": {
+    "mode": "uefi"
+  },
+  "storage": {
+    "disks": [
+      {
+        "name": "vda",
+        "size_bytes": 17179869184,
+        "logical_sector_size": 512,
+        "model": null,
+        "serial": null,
+        "wwid": null,
+        "content": null,
+        "boot_code": null,
+        "partition_table": {
+          "type": "gpt",
+          "first_usable_lba": 2048,
+          "disk_guid": "48334649-cf12-462e-ac15-9e95ec9245a6"
+        },
+        "partitions": [
+          {
+            "name": "vda1",
+            "number": 1,
+            "start_lba": 2048,
+            "sectors": 1562624,
+            "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "bootable": false,
+            "content": {
+              "type": "vfat",
+              "uuid": "DF75-11F7",
+              "label": null,
+              "fat_bits": 32,
+              "sectors_per_cluster": 8
+            }
+          },
+          {
+            "name": "vda2",
+            "number": 2,
+            "start_lba": 1564672,
+            "sectors": 31987712,
+            "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "bootable": false,
+            "content": {
+              "type": "ext4",
+              "uuid": "29c1c826-d4e3-460d-bc21-c0c1df419ae1",
+              "label": null,
+              "features": [
+                "has_journal",
+                "ext_attr",
+                "resize_inode",
+                "dir_index",
+                "filetype",
+                "extent",
+                "64bit",
+                "flex_bg",
+                "sparse_super",
+                "large_file",
+                "huge_file",
+                "dir_nlink",
+                "extra_isize",
+                "metadata_csum"
+              ],
+              "block_size": 4096,
+              "inode_size": 256,
+              "inodes": 999744,
+              "blocks": 3998464,
+              "free_blocks": 2455408,
+              "reserved_blocks": 199923
+            }
+          }
+        ]
+      }
+    ],
+    "dm_devices": [],
+    "lvm": {
+      "volume_groups": []
+    },
+    "fstab": [
+      {
+        "spec": "/dev/disk/by-uuid/29c1c826-d4e3-460d-bc21-c0c1df419ae1",
+        "file": "/",
+        "type": "ext4",
+        "options": "defaults",
+        "freq": 0,
+        "passno": 1,
+        "resolves_to": "vda2"
+      },
+      {
+        "spec": "/dev/disk/by-uuid/DF75-11F7",
+        "file": "/boot/efi",
+        "type": "vfat",
+        "options": "defaults",
+        "freq": 0,
+        "passno": 1,
+        "resolves_to": "vda1"
+      },
+      {
+        "spec": "/swap.img",
+        "file": "none",
+        "type": "swap",
+        "options": "sw",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": null
+      }
+    ],
+    "mounts": [
+      {
+        "source": "/dev/vda2",
+        "device": "vda2",
+        "target": "/",
+        "fstype": "ext4",
+        "options": "rw,relatime"
+      },
+      {
+        "source": "/dev/vda1",
+        "device": "vda1",
+        "target": "/boot/efi",
+        "fstype": "vfat",
+        "options": "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro"
+      }
+    ],
+    "swaps": [
+      {
+        "file": "/swap.img",
+        "type": "file"
+      }
+    ]
+  },
+  "boot": {
+    "loader": {
+      "name": "grub",
+      "firmware": "uefi",
+      "via_shim": true
+    },
+    "grub": {
+      "dir": "/boot/grub",
+      "grub_cfg": {
+        "lang": "en_US"
+      },
+      "default_grub": {
+        "GRUB_DISTRIBUTOR": "`( . /etc/os-release; echo ${NAME:-Ubuntu} ) 2>/dev/null || echo Ubuntu`"
+      }
+    },
+    "initramfs": {
+      "generator": "initramfs-tools",
+      "resume": null
+    },
+    "kernels": {
+      "installed": [
+        {
+          "version": "6.8.0-139-generic",
+          "running": false
+        },
+        {
+          "version": "6.8.0-149-generic",
+          "running": true
+        }
+      ]
+    },
+    "cmdline": {
+      "storage": {
+        "resume_offset": null
+      }
+    },
+    "esps": [
+      {
+        "device": "vda1",
+        "mounted_at": "/boot/efi",
+        "contents": {
+          "files": [
+            {
+              "path": "EFI/BOOT/BOOTX64.EFI",
+              "size": 966664,
+              "same_as": "EFI/ubuntu/shimx64.efi"
+            },
+            {
+              "path": "EFI/BOOT/fbx64.efi"
+            },
+            {
+              "path": "EFI/BOOT/mmx64.efi"
+            },
+            {
+              "path": "EFI/ubuntu/BOOTX64.CSV"
+            },
+            {
+              "path": "EFI/ubuntu/grub.cfg"
+            },
+            {
+              "path": "EFI/ubuntu/grubx64.efi",
+              "size": 2660232
+            },
+            {
+              "path": "EFI/ubuntu/mmx64.efi"
+            },
+            {
+              "path": "EFI/ubuntu/shimx64.efi",
+              "size": 966664,
+              "same_as": "EFI/BOOT/BOOTX64.EFI"
+            }
+          ]
+        }
+      }
+    ],
+    "efi": {
+      "boot_order": ["0000"],
+      "entries": [
+        {
+          "number": "0000",
+          "description": "Ubuntu",
+          "active": true,
+          "file": "\\EFI\\ubuntu\\shimx64.efi",
+          "partition": {
+            "number": 1,
+            "table": "gpt",
+            "device": "vda1",
+            "start_lba": 2048,
+            "sectors": 1562624
+          }
+        }
+      ]
+    }
+  },
+  "mondo": {
+    "schema": 1,
+    "version": "0.1.0",
+    "backup": {
+      "serial": "0d9e9021d80f2bc07fbb03ffe0bbad0d6402bca...word.",
+      "made": "Tue Dec 22 10:45:58 AM UTC 2026",
+      "system": "Ubuntu 24.04.5 LTS",
+      "records_sha256": "9b4c4ee6aed8d3b67977a00dce23a187ef3663011330c5f5a64de41e05bfe8f0"
+    },
+    "answers": [],
+    "values": [
+      {
+        "path": "/storage/disks/0/logical_sector_size",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/size_bytes",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partition_table/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["grub.cfg"]
+      },
+      {
+        "path": "/storage/disks/0/partition_table/disk_guid",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["mountlist", "/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["mountlist", "/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["mount", "fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["mount", "fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/blocks",
+        "from": "derived",
+        "source": "the device's size",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/inodes",
+        "from": "log",
+        "source": "df -i in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/free_blocks",
+        "from": "log",
+        "source": "df in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/reserved_blocks",
+        "from": "log",
+        "source": "df in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/features",
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/block_size",
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/inode_size",
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/fat_bits",
+        "from": "log",
+        "source": "df in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/0/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/1/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/0",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/1",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/grub/grub_cfg/lang",
+        "from": "file",
+        "source": "/boot/grub/grub.cfg",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/grub/dir",
+        "from": "file",
+        "source": "the names in /boot",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/initramfs/generator",
+        "from": "file",
+        "source": "the names in /usr",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/efi/entries/0",
+        "from": "derived",
+        "source": "EFI/ubuntu/BOOTX64.CSV",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/esps/0/contents/files",
+        "from": "file",
+        "source": "the files of the EFI system partition",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/kernels/installed",
+        "from": "file",
+        "source": "the names in /boot",
+        "checked_by": []
+      },
+      {
+        "path": "/firmware/mode",
+        "from": "record",
+        "source": "boot-type",
+        "checked_by": []
+      },
+      {
+        "path": "/host/hostname",
+        "from": "file",
+        "source": "/etc/hostname",
+        "checked_by": []
+      },
+      {
+        "path": "/os/id",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/version_id",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/version_codename",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/kernel_release",
+        "from": "derived",
+        "source": "the installed kernels",
+        "checked_by": []
+      }
+    ],
+    "open": [
+      {
+        "code": "ext_features",
+        "kind": "guess",
+        "paths": [
+          "/storage/disks/0/partitions/1/content/features",
+          "/storage/disks/0/partitions/1/content/block_size",
+          "/storage/disks/0/partitions/1/content/inode_size"
+        ],
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "what": "ext4 on vda2: the usual 14 features",
+        "why": "Mondo doesn't record which features a file system had",
+        "risk": "if the system's GRUB or kernel can't read one, it won't start"
+      },
+      {
+        "code": "efi_entry",
+        "kind": "guess",
+        "paths": ["/boot/efi/entries/0"],
+        "from": "derived",
+        "source": "EFI/ubuntu/BOOTX64.CSV",
+        "what": "the firmware's entry Ubuntu for EFI/ubuntu/shimx64.efi",
+        "why": "Mondo doesn't record the firmware's boot entries",
+        "risk": "the firmware may not find the system by itself, or show it by another name"
+      }
+    ],
+    "notes": [
+      {
+        "code": "disk_left_out",
+        "text": "vdb: nothing of it is in the backup; left out"
+      },
+      {
+        "code": "multipath_conf",
+        "text": "/etc/multipath.conf is there, but no record has a disk on multipath"
+      },
+      {
+        "code": "not_recorded",
+        "text": "not recorded, so new: the GUIDs and names of the partitions on vda"
+      },
+      {
+        "code": "no_label",
+        "text": "nothing in the backup names a label of vda1, vda2: if there was one, it is lost"
+      }
+    ],
+    "disks": [
+      {
+        "name": "vda",
+        "size_bytes": 17179869184,
+        "model": null
+      }
+    ],
+    "accepted": null
+  }
+}

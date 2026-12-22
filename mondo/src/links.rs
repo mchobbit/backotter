@@ -14,7 +14,7 @@ pub struct Acls {
     /// star's, by name.
     pub access: Vec<AclEntry>,
     pub default: Vec<AclEntry>,
-    /// In the kernel's form, where star has them as attributes.
+    /// Where star has them as attributes: the kernel's form, or XFS's.
     pub values: Vec<Xattr>,
 }
 

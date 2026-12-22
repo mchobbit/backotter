@@ -1,0 +1,127 @@
+//! `bko-mondo layout` makes layouts out of Mondo Rescue backups; `load` has
+//! to be able to use them.  The three golden ones, of real backups
+//! (mondo/tests/fixtures/layout/NAME.json), are planned here as
+//! `golden_plans.rs` plans a dump, held to the same invariants, and their
+//! commands compared with NAME.plan beside them.
+//! docs/design/mondo-layout.md, "Tests".
+//!
+//! A NAME.plan holds what could go wrong with the layout and nothing else:
+//! the plan's problems and notes, the commands that make and mount the file
+//! systems, and those that make the initramfs and install the loader.  The
+//! archiver isn't in it, since Mondo's files don't come from one.
+//! `BKO_HOLT_MONDO_PLANS=bless` writes them anew.
+//!
+//! Where there is no mondo/ beside holt/, there is nothing to do.
+
+mod common;
+
+use bko_holt::json;
+use common::invariants::{Sections, invariants, prog, words};
+use common::{BIGGER, Planned};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+const NAMES: [&str; 3] = ["deb", "ubuefi", "rlvm"];
+/// Compared whole.
+const STAGES: [&str; 4] = ["partition", "assemble", "format", "mount"];
+/// The boot stage's commands that the layout decides about.
+const BOOT: [&str; 6] = [
+    "update-initramfs",
+    "grub-install",
+    "grub2-install",
+    "update-grub",
+    "grub2-mkconfig",
+    "efibootmgr",
+];
+
+fn layouts() -> Option<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mondo/tests/fixtures/layout");
+    if !dir.is_dir() {
+        println!("skipped: {} isn't there", dir.display());
+        return None;
+    }
+    Some(dir)
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// What a NAME.plan holds of P.
+fn kept(p: &Planned) -> String {
+    let sec = Sections::of(&p.out);
+    let mut s = String::new();
+    for title in ["# Problems", "# Notes"] {
+        let _ = writeln!(s, "{title}");
+        for l in sec.list(title) {
+            let _ = writeln!(s, "  - {l}");
+        }
+    }
+    for stage in STAGES {
+        let _ = writeln!(s, "# {stage}");
+        for step in sec.steps(stage) {
+            let _ = writeln!(s, "{}", step.text());
+        }
+    }
+    let _ = writeln!(s, "# boot");
+    for step in sec.steps("boot") {
+        let named = |w: &String| BOOT.contains(&prog(w));
+        if words(&step.cmd).iter().any(named) {
+            let _ = writeln!(s, "{}", step.text());
+        } else if step.cmd.starts_with("chroot ") && step.cmd.contains("dracut") {
+            // How is the boot stage's own business.
+            let _ = writeln!(s, "(a script with dracut)");
+        }
+    }
+    s
+}
+
+fn sound(name: &str, text: &str, p: &Planned) {
+    assert_eq!((p.code, &p.err[..]), (0, ""), "{name}");
+    let c = invariants(&json::parse(text).unwrap(), p);
+    assert_eq!(c.violations, [""; 0], "{name}");
+    let problems = Sections::of(&p.out).list("# Problems");
+    assert_eq!(problems, [""; 0], "{name}");
+}
+
+#[test]
+fn mondo_layouts_are_planned_as_kept() {
+    let Some(dir) = layouts() else { return };
+    let bless = std::env::var("BKO_HOLT_MONDO_PLANS").is_ok_and(|v| v == "bless");
+    for name in NAMES {
+        let text = read(&dir.join(format!("{name}.json")));
+        let p = common::plan(&text, 0).unwrap();
+        sound(name, &text, &p);
+        let (now, path) = (kept(&p), dir.join(format!("{name}.plan")));
+        if bless {
+            common::write_atomic(&path, now.as_bytes()).unwrap();
+            continue;
+        }
+        let was = read(&path);
+        for (a, b) in was.lines().zip(now.lines()).filter(|(a, b)| a != b) {
+            println!("{name}\n  kept {a}\n  now  {b}");
+        }
+        assert!(was == now, "{name}: the plan isn't the one kept");
+    }
+}
+
+/// A target of another size is the usual one: the backup's disk is broken.
+#[test]
+fn mondo_layouts_fit_disks_of_another_size() {
+    let Some(dir) = layouts() else { return };
+    for name in NAMES {
+        let text = read(&dir.join(format!("{name}.json")));
+        let same = kept(&common::plan(&text, 0).unwrap());
+        let fit: &[&[&str]] = &[&["--fit", "vda=10"], &["--fit-largest", "10"]];
+        for args in fit {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let smaller = common::plan_onto(&text, &|_, size| size - BIGGER, &args).unwrap();
+            sound(name, &text, &smaller);
+            assert_ne!(kept(&smaller), same, "{name}: nothing was made smaller");
+        }
+        let fill = ["--fit".to_string(), "vda=fill".to_string()];
+        let bigger = common::plan_onto(&text, &|_, size| size + BIGGER, &fill).unwrap();
+        sound(name, &text, &bigger);
+        assert_ne!(kept(&bigger), same, "{name}: nothing was made bigger");
+    }
+}

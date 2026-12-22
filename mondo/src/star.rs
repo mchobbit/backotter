@@ -6,6 +6,7 @@
 
 use crate::codec::{self, Codec, STREAM_MAX, Tools, Unpack};
 use crate::entry::{AclEntry, Entry, Kind, PATH_MAX, RelPath, Time, Xattr, show};
+use crate::gzip::Gunzip;
 use crate::lists::acl_entry;
 use crate::report::Code;
 use crate::set::{
@@ -38,6 +39,8 @@ type Names = dyn FnOnce() -> Result<Vec<Vec<u8>>, String>;
 
 pub struct Reader {
     input: Input,
+    /// The compressed file, for a look at what follows the archive in it.
+    packed: Option<Range>,
     /// In the tar itself, not in a compressed file that holds it.
     pos: u64,
     /// How much of the set file has been read, where `open` counts it.
@@ -81,11 +84,16 @@ pub fn open(src: Arc<dyn Source>, tools: &Tools) -> Result<Reader, SetDamage> {
     let range = Range::whole(src);
     let mut head = [0; 9];
     let n = range.peek(0, &mut head).map_err(damage)?;
+    let mut packed = None;
     let input = match Codec::from_magic(&head[..n]) {
-        Some(c) => Input::Packed(codec::open(c, range, tools, STREAM_MAX).map_err(damage)?),
+        Some(c) => {
+            packed = Some(range.clone());
+            Input::Packed(codec::open_set(c, range, tools).map_err(damage)?)
+        }
         None => Input::Plain(Box::new(BufReader::with_capacity(64 << 10, range))),
     };
     let mut r = Reader::new(input);
+    r.packed = packed;
     r.read = Some(read);
     Ok(r)
 }
@@ -131,6 +139,7 @@ impl Reader {
     pub fn new(input: Input) -> Self {
         Self {
             input,
+            packed: None,
             pos: 0,
             read: None,
             left: 0,
@@ -206,7 +215,11 @@ impl Reader {
     fn why(&mut self, text: &str) -> String {
         let nothing = Input::Plain(Box::new(io::empty()));
         let why = match std::mem::replace(&mut self.input, nothing) {
-            Input::Packed(r) => r.finish().err(),
+            Input::Packed(r) => match r.finish() {
+                Ok(tail) if tail.other => Some(format!("{text}, and {FOLLOW}")),
+                Ok(_) => None,
+                Err(e) => Some(e),
+            },
             Input::Plain(_) => None,
         };
         let why = why.unwrap_or_else(|| text.into());
@@ -269,14 +282,20 @@ impl Reader {
                 Err(e) => return Err(self.damage(e)),
             }
         }
+        let more = !notes.is_empty();
         let nothing = Input::Plain(Box::new(io::empty()));
         if let Input::Packed(r) = std::mem::replace(&mut self.input, nothing) {
-            match r.finish() {
-                Ok(tail) if tail.zeros > 0 => {
-                    notes.push("zeros follow the compressed archive".into());
-                }
-                Ok(_) => {}
-                Err(e) => return Err(self.damage(e)),
+            let tail = r.finish().map_err(|e| self.damage(e))?;
+            if tail.zeros > 0 {
+                notes.push("zeros follow the compressed archive".into());
+            }
+            if tail.other {
+                let left = if more {
+                    Err(FOLLOW.into())
+                } else {
+                    self.left_over()
+                };
+                notes.push(left.map_err(|text| self.damage(text))?);
             }
         }
         for k in &self.unknown {
@@ -296,6 +315,45 @@ impl Reader {
             split_links: Vec::new(),
             notes,
         }))
+    }
+
+    /// What to say of the bytes behind a whole archive, whose stream was
+    /// sound.  Else why they count as damage: they may be another archive, or
+    /// have the only copy of a file, which nothing but the file list shows.
+    ///
+    /// Mondo runs star again when it complained, if only of a file that was
+    /// gone or of a hard link in another set.  star writes over the first try
+    /// and doesn't cut the file off, so what a shorter second try leaves of the
+    /// first is still there.  (afio cuts it off.)
+    fn left_over(&mut self) -> Result<String, String> {
+        let rest = match self.packed.as_ref().map(codec::after_bzip2) {
+            Some(Ok(Some(rest))) if rest.left() > 0 => rest,
+            _ => return Err(FOLLOW.into()),
+        };
+        if !matches!(has_archive(&rest), Ok(false)) {
+            return Err(FOLLOW.into());
+        }
+        if self.listed().is_empty() {
+            return Err(format!(
+                "{FOLLOW}, and there is no file list to show whether a file is missing"
+            ));
+        }
+        Ok(format!(
+            "the set is whole; the {} bytes after its end aren't part of it and weren't used \
+             (most likely left over from a first, longer try of Mondo's)",
+            rest.left()
+        ))
+    }
+
+    /// The names of the file list, sorted; none if there is no list.
+    fn listed(&mut self) -> &[Vec<u8>] {
+        let names = &mut self.names;
+        self.listed.get_or_insert_with(|| {
+            let mut n = names.take().and_then(|f| f().ok()).unwrap_or_default();
+            n.sort_unstable();
+            n.dedup();
+            n
+        })
     }
 
     /// The name (or link target) a header has as FIELD, WHOLE or cut to its
@@ -338,22 +396,15 @@ impl Reader {
     /// The one name of the file list that star would have stored as FIELD
     /// and PAX.  `None` if there is none (or no list).
     fn look_up(&mut self, field: &[u8], pax: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        if self.listed.is_none() {
-            let mut names = self.names.take().and_then(|f| f().ok());
-            if let Some(n) = &mut names {
-                n.sort_unstable();
-                n.dedup();
-            }
-            self.listed = Some(names.unwrap_or_default());
-        }
-        let listed = self.listed.as_deref().unwrap_or_default();
+        let locale = self.locale;
+        let listed = self.listed();
         // A directory has a slash in the archive, and none in the list.
         let bare = |n: &[u8]| n.strip_suffix(b"/").unwrap_or(n).to_vec();
         let (field, whole) = (bare(field), bare(pax));
         let has = |n: &[u8]| listed.binary_search_by(|l| l.as_slice().cmp(n)).is_ok();
         let mut found: Vec<Vec<u8>> = Vec::new();
         if has(&whole) && whole.starts_with(&field) {
-            if self.locale == Locale::Utf8 {
+            if locale == Locale::Utf8 {
                 return Ok(Some(whole));
             }
             found.push(whole.clone());
@@ -736,6 +787,85 @@ impl SetReader for Reader {
             Some(n) => n.load(Ordering::Relaxed),
             None => self.pos,
         }
+    }
+}
+
+/// What follows can't be told from a part of the backup.
+const FOLLOW: &str = "other data follow what bzip2 unpacked";
+
+/// The most places in one tail where gzip data are tried out.
+const TRIED_MAX: u32 = 10_000;
+
+/// Whether an archive, packed or not, begins right at B's start.  One of the
+/// bytes it is told by may be damaged; a tail is too short for so many of
+/// them to be right by chance.
+fn is_archive(b: &[u8]) -> bool {
+    let near = |at: usize, magic: &[u8], wrong: usize| {
+        let there = b.get(at..at + magic.len());
+        there.is_some_and(|t| t.iter().zip(magic).filter(|(a, b)| a != b).count() <= wrong)
+    };
+    let gzip = b"\x1f\x8b\x08";
+    // Its flags have three bits that are always 0.
+    let flags = b.get(3).is_some_and(|f| f & 0xe0 == 0);
+    BZIP2_BLOCK.iter().any(|m| near(4, *m, 1))
+        || near(0, gzip, 0)
+        || (near(0, gzip, 1) && flags)
+        || near(0, b"\xfd7zXZ\0", 1)
+        || near(0, b"\x89LZO\0\r\n\x1a\n", 1)
+        || near(5, &[0xff; 8], 1)
+        || CPIO.iter().any(|m| near(0, *m, 1))
+        || near(257, b"ustar", 1)
+}
+
+/// How a .bz2 stream goes on after `BZh` and its level.
+const BZIP2_BLOCK: [&[u8; 6]; 2] = [b"1AY&SY", b"\x17\x72\x45\x38\x50\x90"];
+const CPIO: [&[u8; 6]; 5] = [b"070701", b"070702", b"070707", b"070717", b"070727"];
+
+/// Whether an archive, packed or not, begins anywhere in REST.  Packed data
+/// that are only the end of one look like nothing.
+fn has_archive(rest: &Range) -> io::Result<bool> {
+    let mut buf = vec![0; 64 << 10];
+    let n = rest.peek(0, &mut buf)?;
+    if is_archive(&buf[..n]) {
+        return Ok(true);
+    }
+    let (mut at, mut tried) = (0, 0);
+    loop {
+        let n = rest.peek(at, &mut buf)?;
+        let last = n < buf.len();
+        // What a header needs to be told by is whole here, or in the next.
+        let new = if last { n } else { n - BLOCK };
+        for i in 0..new {
+            let b = &buf[i..n];
+            let begins = match b[0] {
+                b'B' => {
+                    let is_block = |m: &&[u8; 6]| b.get(4..10) == Some(&m[..]);
+                    b.starts_with(b"BZh") && BZIP2_BLOCK.iter().any(is_block)
+                }
+                // Three bytes are met by chance in some MB.
+                0x1f if b.starts_with(b"\x1f\x8b\x08") => {
+                    tried += 1;
+                    let from = rest.from(at + i as u64);
+                    let mut some = Vec::new();
+                    let mut gzip = Gunzip::new(from, STREAM_MAX).take(4096);
+                    // Something came out, even if it is damaged further on or
+                    // has more behind it.
+                    tried > TRIED_MAX || gzip.read_to_end(&mut some).is_ok() || !some.is_empty()
+                }
+                0x89 | 0xfd => Codec::from_magic(b).is_some(),
+                // An old .lzma whose length wasn't known: from a pipe.
+                0x5d => b.starts_with(b"\x5d\0\0") && b.get(5..13) == Some(&[0xff; 8]),
+                b'0' => CPIO.iter().any(|m| b.starts_with(*m)),
+                _ => false,
+            };
+            if begins || b.get(257..262) == Some(b"ustar") {
+                return Ok(true);
+            }
+        }
+        if last {
+            return Ok(false);
+        }
+        at += new as u64;
     }
 }
 
@@ -1377,7 +1507,7 @@ pub(crate) mod tests {
     fn a_damaged_compressed_set_does_not_end_well() {
         let tar = [member(b'0', b"a", b"12345"), end()].concat();
         let read = |packed: Vec<u8>| {
-            let g = crate::gzip::Gunzip::new(io::Cursor::new(packed), 1 << 20);
+            let g = Gunzip::new(io::Cursor::new(packed), 1 << 20);
             walk(Reader::new(Input::Packed(Box::new(g))))
         };
         let mut packed = crate::gzip::tests::pack(&tar);
@@ -1605,6 +1735,204 @@ pub(crate) mod tests {
         assert_eq!(got[1].0.kind, Kind::Dir);
         assert!(end.is_ok());
     }
+
+    /// Of a real set of Rocky Linux 10.
+    #[test]
+    fn star_stores_the_root_as_a_directory_with_a_name() {
+        let set = include_bytes!("../tests/fixtures/star/root.star.none");
+        let (got, _) = sound(plain(set.to_vec()));
+        let e = &got[0].0;
+        assert!(e.path.is_root() && e.kind == Kind::Dir && got.len() == 2);
+        assert_eq!((e.uid, e.gid, e.mode), (0, 0, 0o555));
+        assert_eq!((e.mtime.sec, e.mtime.nsec), (1_793_957_231, 8_579_949));
+        let label = b"system_u:object_r:root_t:s0\0".to_vec();
+        assert_eq!(e.xattrs, [(b"security.selinux".to_vec(), label)]);
+        // It has a slash there always; without one it is nothing star made.
+        for kind in *b"05" {
+            let (got, skips, _) = walk(plain([member(kind, b"", b""), end()].concat()));
+            assert_eq!((got.len(), skips[0].1), (0, Code::BadName));
+        }
+    }
+
+    /// What was left of the first try in two real sets.
+    const LEFT_OVER: [&[u8]; 2] = [
+        include_bytes!("../tests/fixtures/star/left-over.64"),
+        include_bytes!("../tests/fixtures/star/left-over.95"),
+    ];
+
+    fn no_bzip2() -> bool {
+        let none = Tools::find(&TOOL_DIRS.map(Path::new)).bzip2.is_none();
+        if none {
+            eprintln!("skipped: bzip2 isn't installed");
+        }
+        none
+    }
+
+    fn pack(tar: &[u8]) -> Vec<u8> {
+        let bzip2 = Tools::find(&TOOL_DIRS.map(Path::new)).bzip2.unwrap();
+        let input = Range::whole(Arc::new(tar.to_vec()));
+        let mut c = crate::child::Child::start(&bzip2, &["-c"], input, 1 << 30).unwrap();
+        let mut out = Vec::new();
+        c.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    /// A set with the file list NAMES.
+    fn read_with(
+        set: &[u8],
+        names: Result<Vec<Vec<u8>>, String>,
+    ) -> (Got, Skips, Result<SetEnd, SetDamage>) {
+        let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+        match open(Arc::new(set.to_vec()), &tools) {
+            Ok(r) => walk(r.with_names(Box::new(|| names))),
+            Err(e) => (Vec::new(), Vec::new(), Err(e)),
+        }
+    }
+
+    fn read(set: &[u8]) -> (Got, Skips, Result<SetEnd, SetDamage>) {
+        read_with(set, Ok(vec![b"/x".to_vec()]))
+    }
+
+    fn loud(set: &[u8], what: &str) {
+        let (_, _, end) = read(set);
+        let text = end.expect_err(what).text;
+        assert!(text.contains(FOLLOW), "{what}: {text}");
+    }
+
+    /// The members of a tar without its end, and a whole one that has more.
+    fn two_tries() -> (Vec<u8>, Vec<u8>) {
+        let tar = [member(b'0', b"a", b"12345"), member(b'0', b"b", b"6")].concat();
+        let old = [&tar[..], &member(b'0', b"c", b"7"), &end()].concat();
+        (tar, old)
+    }
+
+    #[test]
+    fn what_a_first_try_left_behind_a_whole_set_is_no_damage() {
+        if no_bzip2() {
+            return;
+        }
+        let set = include_bytes!("../tests/fixtures/star/tree.star.gz");
+        let whole = read(set).0;
+        let same = |got: &Got| {
+            let mut both = got.iter().zip(&whole);
+            got.len() == whole.len() && both.all(|(g, w)| g.0 == w.0 && g.1.0 == w.1.0)
+        };
+        let zeros = &[0; 9][..];
+        for tail in LEFT_OVER
+            .iter()
+            .copied()
+            .chain([&LEFT_OVER.concat().repeat(2000)[..]])
+        {
+            for tail in [tail, &[tail, zeros].concat()] {
+                let (got, skips, end) = read(&[set, tail].concat());
+                assert!(skips.is_empty() && same(&got));
+                let notes = end.unwrap().notes;
+                let note = notes.last().unwrap();
+                assert!(note.starts_with("the set is whole; ") && notes.len() < 3);
+                assert!(
+                    note.contains(&format!("the {} bytes after", tail.len())),
+                    "{note}"
+                );
+            }
+        }
+
+        // Everything else is as bad as it was.
+        let tail = LEFT_OVER[1];
+        let (tar, old) = two_tries();
+        // The stream is sound, the archive in it isn't at its end.
+        for n in [0, 100, BLOCK, BLOCK + 3, 2 * BLOCK, 3 * BLOCK, tar.len()] {
+            loud(&[&pack(&tar[..n]), tail].concat(), &n.to_string());
+        }
+        let ends = pack(&[&tar[..], &end()].concat());
+        assert!(read(&[&ends[..], tail].concat()).2.is_ok());
+        // Another archive, of any kind, right behind the rubbish or after it.
+        let gzip = crate::gzip::tests::pack(&old);
+        let afio = include_bytes!("../tests/fixtures/afio/tree.afio.none");
+        let lzma = b"\x5d\0\0\x80\0\xff\xff\xff\xff\xff\xff\xff\xff\0";
+        for other in [
+            &pack(&old)[..],
+            &gzip,
+            &old,
+            afio,
+            lzma,
+            b"\xfd7zXZ\0\0",
+            b"\x89LZO\0\r\n\x1a\n",
+            BZIP2_EMPTY,
+        ] {
+            for n in [1, 100, (64 << 10) - 300, 70_000] {
+                let rubbish = vec![b'r'; n];
+                loud(&[&ends[..], &rubbish, other].concat(), "another archive");
+            }
+        }
+        // More in the archive's own stream, and what was behind it.
+        let both = [&ends[..], &pack(&old)].concat();
+        assert!(read(&both).2.unwrap().notes[0].contains("weren't read"));
+        loud(&[&both[..], tail].concat(), "two archives");
+        // A sum that is wrong, or a stream cut off.
+        for i in 4..set.len() {
+            let mut bad = set.to_vec();
+            bad[i] ^= 0x10;
+            let (got, _, end) = read(&[&bad[..], tail].concat());
+            assert!(end.is_err() || same(&got), "{i}");
+        }
+        for n in (0..set.len()).step_by(41) {
+            assert!(read(&[&set[..n], tail].concat()).2.is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_archive_behind_a_set_is_not_taken_for_old_bytes() {
+        if no_bzip2() {
+            return;
+        }
+        let (tar, old) = two_tries();
+        let ends = pack(&[&tar[..], &end()].concat());
+        let (bzip2, gzip) = (pack(&old), crate::gzip::tests::pack(&old));
+        // Any of the bytes it is told by.
+        for i in 0..60 {
+            for (good, bit) in [(&bzip2, 0), (&bzip2, 6), (&gzip, 0), (&gzip, 6)] {
+                let mut bad = good.clone();
+                bad[i] ^= 1 << bit;
+                let (_, _, end) = read(&[&ends[..], &bad].concat());
+                // Where bzip2 still takes it for one of its own, it has been
+                // read, and the note is another.
+                let fine = end.is_ok_and(|e| !e.notes[0].contains("weren't read"));
+                assert!(!fine, "byte {i}, bit {bit}");
+            }
+        }
+        let afio = include_bytes!("../tests/fixtures/afio/tree.afio.none");
+        for (plain, at) in [(&old[..], 260), (afio, 2)] {
+            let mut bad = plain.to_vec();
+            bad[at] ^= 1;
+            loud(&[&ends[..], &bad].concat(), "not packed");
+        }
+        // Three in a row, and rubbish at the end.
+        let mut level = bzip2.clone();
+        level[3] ^= 0x40;
+        loud(&[&ends[..], &level, &bzip2].concat(), "three");
+        loud(&[&ends[..], &level, b"junkjunk"].concat(), "a level");
+        // Short, sound, and with rubbish on both sides of it.
+        let short = crate::gzip::tests::pack(&b"300 bytes".repeat(33));
+        loud(&[&ends[..], b"junk", &short, b"junk"].concat(), "short");
+    }
+
+    #[test]
+    fn old_bytes_are_harmless_only_where_a_list_shows_what_is_missing() {
+        if no_bzip2() {
+            return;
+        }
+        let (tar, _) = two_tries();
+        let set = [&pack(&[&tar[..], &end()].concat())[..], LEFT_OVER[1]].concat();
+        assert!(read(&set).2.is_ok());
+        for names in [Err("none".into()), Ok(Vec::new())] {
+            let (got, _, end) = read_with(&set, names);
+            let text = end.unwrap_err().text;
+            assert!(got.len() == 2 && text.contains(FOLLOW), "{text}");
+            assert!(text.contains("no file list"), "{text}");
+        }
+    }
+
+    const BZIP2_EMPTY: &[u8] = b"BZh9\x17\x72\x45\x38\x50\x90\0\0\0\0";
 
     #[test]
     fn what_follows_the_end_is_noted() {

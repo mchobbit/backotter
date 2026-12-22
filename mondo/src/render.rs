@@ -1,9 +1,10 @@
 //! The report as text and as JSON.
 
-use crate::entry::show;
+use crate::entry::{self, show};
 use crate::json::{Obj, Value};
+use crate::layout::Stop;
 use crate::media::Media;
-use crate::report::{EXIT_INCOMPLETE, Item, List, Refusal, Report};
+use crate::report::{EXIT_INCOMPLETE, Item, List, Report};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -134,15 +135,23 @@ fn list(out: &mut dyn Write, title: &str, l: &List) -> io::Result<()> {
 }
 
 /// A reason with nothing in it that moves the cursor or starts a line, should
-/// it quote something from the backup.
+/// it quote something from the backup, and nothing that can't be seen.
 pub(crate) fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.push('?');
+        } else if entry::unseen(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// What every document starts with.
-fn head(format: &str, exit: u8) -> Obj {
+pub(crate) fn head(format: &str, exit: u8) -> Obj {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -154,20 +163,23 @@ fn head(format: &str, exit: u8) -> Obj {
         .set("exit", u64::from(exit))
 }
 
-pub fn json(run: &Run<'_>) -> Value {
-    let m = run.media;
+/// The media in every report.
+pub(crate) fn media(m: &Media) -> Obj {
     let lists = m.big_xattrs.is_some()
         || m.big_acls.is_some()
         || m.sets
             .iter()
             .any(|s| s.xattrs.is_some() || s.acls.is_some());
-    let media = Obj::new()
+    Obj::new()
         .set("count", m.discs.len())
         .set("serial", m.serial.clone())
         .set("made", m.records.made.clone())
         .set("sets", m.sets.len())
         .set("big_files", m.bigs.len())
-        .set("attribute_lists", lists);
+        .set("attribute_lists", lists)
+}
+
+pub fn json(run: &Run<'_>) -> Value {
     let c = &run.report.counts;
     let counts = Obj::new()
         .set("sets", c.sets)
@@ -187,7 +199,7 @@ pub fn json(run: &Run<'_>) -> Value {
     head(&format!("bko-mondo-{}", run.command), run.exit)
         .set("dry_run", run.dry_run)
         .set("target", target)
-        .set("media", media)
+        .set("media", media(run.media))
         .set("stopped", run.stopped)
         .set("counts", (!run.dry_run).then_some(counts))
         .set("incomplete", items(run.report.incomplete_list()))
@@ -222,15 +234,36 @@ fn item(i: &Item) -> Obj {
 }
 
 /// The document for a run that never started.
-pub fn error(exit: u8, why: &Refusal) -> Value {
+pub fn error(exit: u8, stop: &Stop) -> Value {
+    let needs: Vec<Obj> = stop
+        .needs
+        .iter()
+        .map(|n| {
+            Obj::new()
+                .set("name", n.name.as_str())
+                .set("why", n.why.as_str())
+                .set("offer", n.offer.clone())
+        })
+        .collect();
+    let faults: Vec<Obj> = stop
+        .faults
+        .iter()
+        .map(|f| {
+            Obj::new()
+                .set("path", f.path.as_str())
+                .set("text", f.text.as_str())
+        })
+        .collect();
     head("bko-mondo-error", exit)
-        .set("code", why.code)
-        .set("text", why.text.as_str())
+        .set("code", stop.why.code)
+        .set("text", stop.why.text.as_str())
+        .set("needs", (!needs.is_empty()).then_some(needs))
+        .set("faults", (!faults.is_empty()).then_some(faults))
         .build()
 }
 
 /// Seconds since 1970 as UTC, by Howard Hinnant's `civil_from_days`.
-fn rfc3339(secs: u64) -> String {
+pub(crate) fn rfc3339(secs: u64) -> String {
     let (days, rem) = (secs / 86400, secs % 86400);
     let z = days + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
@@ -252,7 +285,8 @@ fn rfc3339(secs: u64) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::media::Records;
-    use crate::report::{Code, EXIT_FAILED, EXIT_OK};
+    use crate::report::{Code, EXIT_FAILED, EXIT_OK, Refusal};
+    use std::collections::BTreeMap;
 
     pub(crate) fn no_media() -> Media {
         Media {
@@ -264,6 +298,8 @@ pub(crate) mod tests {
             missing_bigs: Vec::new(),
             big_xattrs: None,
             big_acls: None,
+            log: None,
+            record_files: BTreeMap::new(),
             notes: Vec::new(),
         }
     }
@@ -340,9 +376,18 @@ pub(crate) mod tests {
         assert!(json(&run).get("counts").unwrap().is_null());
         // What is printed is JSON.
         crate::json::parse(&json(&run).pretty()).unwrap();
-        let e = error(3, &Refusal::new("target", "x"));
+        let e = error(3, &Refusal::new("target", "x").into());
         assert_eq!(e.get_str("format"), Some("bko-mondo-error"));
         assert!(e.get("generated").is_some());
+        assert!(e.get("needs").unwrap().is_null() && e.get("faults").unwrap().is_null());
+    }
+
+    #[test]
+    fn what_cannot_be_seen_is_shown() {
+        assert_eq!(plain("a\nb\x1b"), "a?b?");
+        // Right to left, and no width at all.
+        assert_eq!(plain("a\u{202e}b\u{200b}"), "a\\u{202e}b\\u{200b}");
+        assert_eq!(plain("caf\u{e9} \u{4e2d}"), "caf\u{e9} \u{4e2d}");
     }
 
     #[test]

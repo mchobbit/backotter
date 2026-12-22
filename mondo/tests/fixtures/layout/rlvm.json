@@ -1,0 +1,640 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "privileged": true,
+  "host": {
+    "hostname": "rocky10-lvm"
+  },
+  "os": {
+    "id": "rocky",
+    "version_id": "10.3",
+    "version_codename": null,
+    "machine": "x86_64",
+    "kernel_release": "6.12.0-264.25.1.el10_3.x86_64"
+  },
+  "firmware": {
+    "mode": "bios"
+  },
+  "storage": {
+    "disks": [
+      {
+        "name": "vda",
+        "size_bytes": 17179869184,
+        "logical_sector_size": 512,
+        "model": null,
+        "serial": null,
+        "wwid": null,
+        "content": null,
+        "boot_code": {
+          "kind": "grub2"
+        },
+        "partition_table": {
+          "type": "gpt",
+          "first_usable_lba": 2048,
+          "disk_guid": "38593463-1ce1-4f69-b7fd-dc78158014ff"
+        },
+        "partitions": [
+          {
+            "name": "vda1",
+            "number": 1,
+            "start_lba": 2048,
+            "sectors": 2048,
+            "type": "21686148-6449-6e6f-744e-656564454649",
+            "bootable": false,
+            "content": null
+          },
+          {
+            "name": "vda2",
+            "number": 2,
+            "start_lba": 4096,
+            "sectors": 2097152,
+            "type": "bc13c2ff-59e6-4262-a352-b275fd6f7172",
+            "bootable": false,
+            "content": {
+              "type": "xfs",
+              "uuid": "b9bbcd69-0048-4f7c-88f7-078ffceaf78e",
+              "label": null,
+              "features": [
+                "lazysbcount",
+                "attr2",
+                "projid32bit",
+                "crc",
+                "finobt",
+                "rmapbt",
+                "reflink",
+                "inobtcount",
+                "ftype",
+                "sparse",
+                "bigtime",
+                "nrext64"
+              ],
+              "block_size": 4096,
+              "blocks": 262144,
+              "free_blocks": 135250
+            }
+          },
+          {
+            "name": "vda3",
+            "number": 3,
+            "start_lba": 2101248,
+            "sectors": 31451136,
+            "type": "e6d6d379-f507-44c2-a23c-238f2a3df928",
+            "bootable": false,
+            "content": {
+              "type": "LVM2_member",
+              "uuid": "Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9"
+            }
+          }
+        ]
+      }
+    ],
+    "dm_devices": [
+      {
+        "name": "dm-0",
+        "size_bytes": 14382268416,
+        "content": {
+          "type": "xfs",
+          "uuid": "ed2eba30-f65c-4d0c-a038-a32055e08142",
+          "label": null,
+          "features": [
+            "lazysbcount",
+            "attr2",
+            "projid32bit",
+            "crc",
+            "finobt",
+            "rmapbt",
+            "reflink",
+            "inobtcount",
+            "ftype",
+            "sparse",
+            "bigtime",
+            "nrext64"
+          ],
+          "block_size": 4096,
+          "blocks": 3511296,
+          "free_blocks": 2919779
+        },
+        "slaves": ["vda3"],
+        "mounted_at": ["/"],
+        "dm": {
+          "dm_name": "rl_rocky10--lvm-root",
+          "mapper_path": "/dev/mapper/rl_rocky10--lvm-root",
+          "target": "lvm",
+          "vg": "rl_rocky10-lvm",
+          "lv": "root"
+        }
+      },
+      {
+        "name": "dm-1",
+        "size_bytes": 1719664640,
+        "content": {
+          "type": "swap",
+          "uuid": "b045d99f-7cde-44c8-a429-cfdb710efa38",
+          "label": null,
+          "page_size": 4096
+        },
+        "slaves": ["vda3"],
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "rl_rocky10--lvm-swap",
+          "mapper_path": "/dev/mapper/rl_rocky10--lvm-swap",
+          "target": "lvm",
+          "vg": "rl_rocky10-lvm",
+          "lv": "swap"
+        }
+      }
+    ],
+    "lvm": {
+      "volume_groups": [
+        {
+          "name": "rl_rocky10-lvm",
+          "id": "Wfc2aK-2Gx5-e2kH-igAz-2J0l-wglj-3ALCv0",
+          "seqno": 3,
+          "format": "lvm2",
+          "status": ["RESIZEABLE", "READ", "WRITE"],
+          "flags": [],
+          "extent_size_bytes": 4194304,
+          "max_lv": 0,
+          "max_pv": 0,
+          "metadata_copies": 0,
+          "physical_volumes": [
+            {
+              "name": "pv0",
+              "id": "Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9",
+              "device_hint": "/dev/vda3",
+              "device": "vda3",
+              "dev_size_bytes": 16102981632,
+              "pe_start_bytes": 1048576,
+              "pe_count": 3839,
+              "status": ["ALLOCATABLE"]
+            }
+          ],
+          "logical_volumes": [
+            {
+              "name": "swap",
+              "id": "Kz85h6-WNR2-UxAH-wJaT-jzpA-43Kh-iCVpV8",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 1719664640,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1793888212,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 410,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 0]
+                }
+              ]
+            },
+            {
+              "name": "root",
+              "id": "c5h20L-RMof-HjoR-2AVL-cOiQ-6du2-fdr27q",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 14382268416,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1793888212,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 3429,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 410]
+                }
+              ]
+            }
+          ],
+          "creation_host": "rocky10-lvm",
+          "creation_time": 1793957150
+        }
+      ]
+    },
+    "fstab": [
+      {
+        "spec": "UUID=ed2eba30-f65c-4d0c-a038-a32055e08142",
+        "file": "/",
+        "type": "xfs",
+        "options": "defaults",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "dm-0"
+      },
+      {
+        "spec": "UUID=b9bbcd69-0048-4f7c-88f7-078ffceaf78e",
+        "file": "/boot",
+        "type": "xfs",
+        "options": "defaults",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "vda2"
+      },
+      {
+        "spec": "UUID=b045d99f-7cde-44c8-a429-cfdb710efa38",
+        "file": "none",
+        "type": "swap",
+        "options": "defaults",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "dm-1"
+      }
+    ],
+    "mounts": [
+      {
+        "source": "/dev/mapper/rl_rocky10--lvm-root",
+        "device": "dm-0",
+        "target": "/",
+        "fstype": "xfs",
+        "options": "rw,relatime,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota"
+      },
+      {
+        "source": "/dev/vda2",
+        "device": "vda2",
+        "target": "/boot",
+        "fstype": "xfs",
+        "options": "rw,relatime,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota"
+      }
+    ],
+    "swaps": [
+      {
+        "file": "/dev/dm-1",
+        "type": "partition"
+      }
+    ]
+  },
+  "boot": {
+    "loader": {
+      "name": "grub",
+      "firmware": "bios",
+      "via_shim": false
+    },
+    "grub": {
+      "dir": "/boot/grub2",
+      "grub_cfg": {
+        "lang": null
+      },
+      "default_grub": {
+        "GRUB_DISTRIBUTOR": "$(sed 's, release .*$,,g' /etc/system-release)"
+      }
+    },
+    "initramfs": {
+      "generator": "dracut",
+      "resume": null
+    },
+    "kernels": {
+      "installed": [
+        {
+          "version": "6.12.0-55.12.1.el10_0.x86_64",
+          "running": false
+        },
+        {
+          "version": "6.12.0-211.73.1.el10_2.x86_64",
+          "running": false
+        },
+        {
+          "version": "6.12.0-264.25.1.el10_3.x86_64",
+          "running": true
+        }
+      ]
+    },
+    "cmdline": {
+      "storage": {
+        "resume_offset": null
+      }
+    },
+    "esps": [],
+    "efi": null
+  },
+  "mondo": {
+    "schema": 1,
+    "version": "0.1.0",
+    "backup": {
+      "serial": "06c950619c0e996063fd0653e0ff1d0885f0bae8...word.",
+      "made": "Tue Dec 22 10:47:19 AM UTC 2026",
+      "system": "Rocky Linux 10.3 (Red Quartz)",
+      "records_sha256": "75bc626aeae5fa3d70029ef07250937a1a00d26350bef11272b3f19c8439fb9a"
+    },
+    "answers": [],
+    "values": [
+      {
+        "path": "/storage/disks/0/logical_sector_size",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/size_bytes",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partition_table/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["grub.cfg"]
+      },
+      {
+        "path": "/storage/disks/0/partition_table/disk_guid",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["mountlist", "/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["mountlist", "/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/boot_code/kind",
+        "from": "record",
+        "source": "bootloader.device and BOOTLOADER.MBR",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/lvm/volume_groups/0",
+        "from": "file",
+        "source": "/etc/lvm/backup/rl_rocky10-lvm",
+        "checked_by": ["mountlist", "fdisk"]
+      },
+      {
+        "path": "/storage/dm_devices/0/name",
+        "from": "derived",
+        "source": "rl_rocky10-lvm/root",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/dm_devices/1/name",
+        "from": "derived",
+        "source": "rl_rocky10-lvm/swap",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/uuid",
+        "from": "derived",
+        "source": "the volume group",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/dm_devices/0/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["mount", "fstab"]
+      },
+      {
+        "path": "/storage/dm_devices/0/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["mount", "fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/dm_devices/1/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/dm_devices/1/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/dm_devices/0/content/free_blocks",
+        "from": "log",
+        "source": "df in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/dm_devices/0/content/blocks",
+        "from": "derived",
+        "source": "the device's size",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/free_blocks",
+        "from": "log",
+        "source": "df in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/blocks",
+        "from": "derived",
+        "source": "the device's size",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/dm_devices/0/content/features",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/dm_devices/0/content/block_size",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/features",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/block_size",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/0/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/1/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/2/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/0",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/1",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/grub/dir",
+        "from": "file",
+        "source": "the names in /boot",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/initramfs/generator",
+        "from": "file",
+        "source": "the names in /usr",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/kernels/installed",
+        "from": "file",
+        "source": "the names in /boot",
+        "checked_by": []
+      },
+      {
+        "path": "/firmware/mode",
+        "from": "record",
+        "source": "boot-type",
+        "checked_by": []
+      },
+      {
+        "path": "/host/hostname",
+        "from": "file",
+        "source": "/etc/hostname",
+        "checked_by": []
+      },
+      {
+        "path": "/os/id",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/version_id",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/kernel_release",
+        "from": "derived",
+        "source": "the installed kernels",
+        "checked_by": []
+      }
+    ],
+    "open": [
+      {
+        "code": "xfs_features",
+        "kind": "guess",
+        "paths": [
+          "/storage/dm_devices/0/content/features",
+          "/storage/dm_devices/0/content/block_size",
+          "/storage/disks/0/partitions/1/content/features",
+          "/storage/disks/0/partitions/1/content/block_size"
+        ],
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "what": "XFS on rl_rocky10-lvm/root, vda2: the features for Linux 6.12 and later, 4096-byte blocks",
+        "why": "Mondo doesn't record which features a file system had",
+        "risk": "if the system's GRUB or kernel can't read one, it won't start"
+      }
+    ],
+    "notes": [
+      {
+        "code": "disk_left_out",
+        "text": "vdb: nothing of it is in the backup; left out"
+      },
+      {
+        "code": "lvm_devices",
+        "text": "/etc/lvm/devices/system.devices names a physical volume by its device; on a disk of another name LVM looks for it by its id"
+      },
+      {
+        "code": "pmbr_active",
+        "text": "whether the active flag was set in the protective MBR of vda isn't recorded, so it isn't: some old firmware wants it"
+      },
+      {
+        "code": "not_recorded",
+        "text": "not recorded, so new: the GUIDs and names of the partitions on vda"
+      },
+      {
+        "code": "no_label",
+        "text": "nothing in the backup names a label of rl_rocky10-lvm/root, rl_rocky10-lvm/swap, vda2: if there was one, it is lost"
+      }
+    ],
+    "disks": [
+      {
+        "name": "vda",
+        "size_bytes": 17179869184,
+        "model": null
+      }
+    ],
+    "accepted": null
+  }
+}

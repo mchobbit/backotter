@@ -65,6 +65,7 @@ mod steamos;
 mod tinyhat;
 mod truenas;
 mod tuxedo;
+mod twopaths;
 mod ubuntu_core;
 mod ugrd;
 mod ultramarine;

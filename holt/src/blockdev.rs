@@ -104,6 +104,8 @@ pub struct BlockDev {
     pub dm_uuid: Option<String>,
     pub loop_backing_file: Option<String>,
     pub udev: Udev,
+    /// The other paths to it, (name, devno): `crate::onedisk::once`'s.
+    pub others: Vec<(String, String)>,
 }
 
 impl BlockDev {
@@ -250,6 +252,7 @@ fn read_dev(sys: &Sys, sysfs: &str, name: &str, kind: Kind, parent: Option<&str>
         loop_backing_file: sys.read_trim(&format!("{sysfs}/loop/backing_file")),
         devno,
         udev,
+        others: Vec::new(),
     }
 }
 
@@ -590,6 +593,7 @@ mod tests {
                 links: vec![],
                 link_priority: None,
             },
+            others: vec![],
         };
         assert_eq!(mk("nvme0n1", &[]).transport().as_deref(), Some("nvme"));
         assert_eq!(mk("mmcblk0", &[]).transport().as_deref(), Some("mmc"));

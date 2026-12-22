@@ -318,7 +318,9 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn dev(&self, name: &str) -> Option<&Dev> {
-        self.devs.iter().find(|d| d.b.name == name)
+        self.devs
+            .iter()
+            .find(|d| d.b.name == name || d.b.others.iter().any(|o| o.0 == name))
     }
     fn by_devno(&self, devno: &str) -> Option<&Dev> {
         self.devs.iter().find(|d| d.b.devno == devno)
@@ -1531,8 +1533,28 @@ pub fn choose_disks(
     only: &[String],
     exclude: &[String],
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let all = blockdev::scan(sys);
+    let all = crate::onedisk::once(sys, blockdev::scan(sys));
     let whole: Vec<&BlockDev> = all.iter().filter(|b| is_whole_disk(b)).collect();
+    // A disk by two paths is named by either.  Leaving out the path that
+    // isn't used leaves the disk in.
+    let other = |spec: &String| {
+        let name = if spec.starts_with('/') {
+            crate::load::target::resolve_name(sys, spec)
+        } else {
+            spec.clone()
+        };
+        let used = crate::onedisk::used(whole.iter().copied(), &name);
+        (used != name).then_some(used)
+    };
+    let only: Vec<String> = only
+        .iter()
+        .map(|s| other(s).unwrap_or_else(|| s.clone()))
+        .collect();
+    let exclude: Vec<String> = exclude
+        .iter()
+        .filter(|s| other(s).is_none())
+        .cloned()
+        .collect();
     let here: Vec<crate::disksel::Here<'_>> = whole
         .iter()
         .map(|b| crate::disksel::Here {
@@ -1541,11 +1563,13 @@ pub fn choose_disks(
             parts: all
                 .iter()
                 .filter(|p| p.parent.as_deref() == Some(b.name.as_str()))
-                .map(|p| p.name.as_str())
+                .flat_map(|p| {
+                    std::iter::once(p.name.as_str()).chain(p.others.iter().map(|o| o.0.as_str()))
+                })
                 .collect(),
         })
         .collect();
-    let (only, exclude) = crate::disksel::resolve_lists(sys, only, exclude, &here)?;
+    let (only, exclude) = crate::disksel::resolve_lists(sys, &only, &exclude, &here)?;
     let disks: Vec<String> = whole
         .iter()
         .filter(|b| zvol_pool(b).is_none())
@@ -1566,9 +1590,9 @@ pub fn needed_by_system(sys: &Sys, disks: &[String], swap: bool) -> Vec<(String,
     if disks.is_empty() {
         return Vec::new();
     }
-    let all = blockdev::scan(sys);
+    let all = crate::onedisk::once(sys, blockdev::scan(sys));
     let on = |name: &str| -> Vec<String> {
-        crate::load::release::bases(&all, name)
+        crate::load::release::bases(&all, &crate::onedisk::used(&all, name))
             .into_iter()
             .filter(|b| disks.contains(b))
             .collect()
@@ -1585,6 +1609,7 @@ pub fn needed_by_system(sys: &Sys, disks: &[String], swap: bool) -> Vec<(String,
         .read("/proc/self/mountinfo")
         .map(|t| mounts::parse_mountinfo(&t))
         .unwrap_or_default();
+    let mounts = crate::onedisk::mounts(&all, mounts);
     let mut zfs: Vec<(String, String)> = Vec::new();
     for m in mounts.iter().filter(|m| system_mount(&m.target)) {
         if m.fstype == "zfs" {
@@ -1938,9 +1963,14 @@ pub fn tree_bes_refusal(src: &crate::sys::SourceChroot, v: &Value) -> Option<Str
 /// Every block device, examined, in the kernel's order: less the whole
 /// disks not in `only` (--only-disk) and their partitions, when `only`
 /// isn't empty, but with the ZFS volumes of the kept disks' pools and
-/// what's on them, save those in `exclude` (--exclude-disk zd0).
+/// what's on them, save those in `exclude` (--exclude-disk zd0).  A disk by
+/// two paths is there once (`crate::onedisk::once`), and said.
 fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
-    let mut scanned = blockdev::scan(sys);
+    let mut scanned = crate::onedisk::once(sys, blockdev::scan(sys));
+    let only: Vec<String> = only
+        .iter()
+        .map(|n| crate::onedisk::used(&scanned, n))
+        .collect();
     // A ZFS volume (zdN) is a whole disk too; --only-disk keeps those of the
     // pools with a vdev on a kept disk, and what's on them (Ubuntu's
     // keystore: LUKS on rpool/keystore), once the kept disks' labels say
@@ -1960,6 +1990,14 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
             .into_iter()
             .filter(|b| zvol_pool(b).is_some() || b.parent.is_some())
             .collect();
+    }
+    for d in scanned.iter().filter(|d| d.parent.is_none()) {
+        for (o, _) in &d.others {
+            sys.warn(format!(
+                "{o} is {} by another path (the same disk): this dump has it once, as {}",
+                d.name, d.name
+            ));
+        }
     }
     let mut devs: Vec<Dev> = scanned.into_iter().map(|b| examine(sys, b)).collect();
     if !zvols.is_empty() {
@@ -2038,9 +2076,11 @@ fn swaps_json(sys: &Sys, ctx: &Ctx<'_>) -> Vec<Value> {
 /// in) is never listed.
 fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
     let read = || {
-        sys.read("/proc/self/mountinfo")
+        let all = sys
+            .read("/proc/self/mountinfo")
             .map(|t| mounts::parse_mountinfo(&t))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        crate::onedisk::mounts(devs.iter().map(|d| &d.b), all)
     };
     let only_autofs = |mi: &[Mount], at: &str| {
         mi.iter().any(|m| m.target == at && m.fstype == "autofs")

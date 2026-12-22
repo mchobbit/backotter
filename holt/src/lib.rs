@@ -32,6 +32,7 @@ pub(crate) mod lukskeys;
 pub mod lzma;
 pub mod mdsb;
 pub mod mounts;
+pub mod onedisk;
 pub mod osrel;
 pub(crate) mod ostree;
 pub mod other;

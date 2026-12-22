@@ -488,7 +488,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - A disk by two paths is used by one, for every layer, where the WWN says
   they are one disk and both hold the same; else what is found twice is
   named and refused (a dock may give a disk and its copy one serial
-  number).
+  number).  The dump of the opened system tells them the same way
+  (`onedisk.rs`) and has the disk once, by the path in use, with a warning
+  that names the other.
 - LVM: a volume group with an exported or foreign one's name is opened and
   closed with that one's PVs filtered out (LVM's own answer, `--select
   vg_uuid=`, exits 0 when it matches nothing and passes over a thin pool's

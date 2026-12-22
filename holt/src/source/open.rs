@@ -745,30 +745,28 @@ impl<'a> Opener<'a> {
     /// they hold the same.  A serial number isn't enough: a dock may give
     /// each disk in it, a copy too, its own.
     fn same_disk(&self, a: &Dev, b: &Dev) -> bool {
-        let size = |d: &Dev| self.h.read(&format!("/sys/block/{}/size", d.kname));
-        let holds = |d: &Dev| -> Vec<[String; 3]> {
-            std::iter::once(&d.name)
+        let seen = |d: &Dev| crate::onedisk::Seen {
+            wwn: self.wwn(d),
+            size: self.disk_size(d),
+            serials: self.serials(d),
+            holds: std::iter::once(&d.name)
                 .chain(&d.children)
                 .filter_map(|n| self.dev(n))
-                .map(|d| [d.fstype.clone(), d.uuid.clone(), d.partuuid.clone()])
-                .collect()
+                .map(|d| vec![d.fstype.clone(), d.uuid.clone(), d.partuuid.clone()])
+                .collect(),
         };
-        let (sa, sb) = (self.serials(a), self.serials(b));
-        self.wwn(a).is_some()
-            && self.wwn(a) == self.wwn(b)
-            && size(a) == size(b)
-            && (sa.is_empty() || sb.is_empty() || sa.iter().any(|s| sb.contains(s)))
-            && holds(a) == holds(b)
+        crate::onedisk::same(&seen(a), &seen(b))
+    }
+
+    /// The whole disk D's size in bytes, as the kernel has it.
+    fn disk_size(&self, d: &Dev) -> Option<u64> {
+        let sectors = self.h.read(&format!("/sys/block/{}/size", d.kname))?;
+        sectors.trim().parse::<u64>().ok()?.checked_mul(512)
     }
 
     /// The disk D's WWN, where it is one no other disk has.
     fn wwn(&self, d: &Dev) -> Option<String> {
-        ["wwid", "device/wwid"]
-            .iter()
-            .filter_map(|f| self.h.read(&format!("/sys/block/{}/{f}", d.kname)))
-            .map(|t| t.trim().to_string())
-            .find(|t| !t.is_empty())
-            .filter(|w| ["naa.", "eui.", "uuid."].iter().any(|p| w.starts_with(p)))
+        crate::onedisk::wwn(|p| self.h.read(p), &d.kname)
     }
 
     /// Whether the devices named A and B are on disks whose WWNs differ.

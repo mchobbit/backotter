@@ -232,8 +232,8 @@ impl Redactor {
     }
 
     /// A redacted copy of a dump (or any JSON).  A dump's `os` section
-    /// (os-release) stays as it is: it identifies no one, and `load` checks
-    /// it.
+    /// (os-release) stays as it is, but for the kernel's (`os`): it
+    /// identifies no one, and `load` checks it.
     #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
     pub fn value(&self, v: &Value) -> Value {
         match v {
@@ -242,7 +242,11 @@ impl Redactor {
                     .map(|(k, x)| {
                         (
                             self.key(k),
-                            if k == "os" { x.clone() } else { self.val(x, k) },
+                            if k == "os" {
+                                os(x, |s| self.text(s))
+                            } else {
+                                self.val(x, k)
+                            },
                         )
                     })
                     .collect(),
@@ -260,7 +264,7 @@ impl Redactor {
                         (
                             self.unredact(k),
                             if k == "os" {
-                                x.clone()
+                                os(x, |s| self.unredact(s))
                             } else {
                                 self.unval(x, k)
                             },
@@ -548,6 +552,23 @@ impl Redactor {
         s += "  as plain bytes: compressed parts of it may still hold a filesystem UUID\n";
         s
     }
+}
+
+/// V, a dump's `os` section, with F of its kernel's release and version:
+/// one built by hand names the machine and the user that built it
+/// (`root@myhost:/usr/obj/...`).
+fn os(v: &Value, f: impl Fn(&str) -> String) -> Value {
+    let Value::Obj(kv) = v else { return v.clone() };
+    Value::Obj(
+        kv.iter()
+            .map(|(k, x)| match x {
+                Value::Str(s) if k == "kernel_version" || k == "kernel_release" => {
+                    (k.clone(), Value::Str(f(s)))
+                }
+                _ => (k.clone(), x.clone()),
+            })
+            .collect(),
+    )
 }
 
 /// Whether EDGE fits a match of LEN bytes at I in B (the blob as it was,

@@ -78,6 +78,7 @@ fn stripped_strings() {
             | Kind::User
             | Kind::KeyFile
             | Kind::Mac
+            | Kind::Address
             | Kind::Id
             | Kind::Secret => {}
         }

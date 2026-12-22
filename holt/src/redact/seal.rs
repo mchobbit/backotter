@@ -357,11 +357,16 @@ impl Sealer {
             }
         }
         // A keyed value last: one also learned whole (a path) keeps that
-        // pseudonym, and the path's own replacement is still made.
-        let (keyed, idents): (Vec<Ident>, Vec<Ident>) = idents
-            .into_iter()
-            .partition(|i| matches!(i, Ident::Keyed(..)));
-        for id in idents.into_iter().chain(keyed) {
+        // pseudonym, and the path's own replacement is still made.  An
+        // address before them: one that is a label too keeps the label's
+        // (LABEL=zelda@example.org).
+        let mut idents = idents;
+        idents.sort_by_key(|i| match i {
+            Ident::Keyed(..) => 2,
+            Ident::Name(Kind::Address, _) => 1,
+            _ => 0,
+        });
+        for id in idents {
             match id {
                 Ident::Name(Kind::Hostname, _) | Ident::Dec(..) => {}
                 Ident::Uuid(b, kind) => self.uuid(b, kind),
@@ -376,6 +381,12 @@ impl Sealer {
                     }
                 }
                 Ident::Name(Kind::Serial, s) => self.name(Kind::Serial, &s, "serial"),
+                Ident::Name(Kind::Address, a) => {
+                    if !self.word_sub(&a) {
+                        self.name(Kind::Address, &a, "address");
+                        self.unspaced(&a);
+                    }
+                }
                 Ident::Name(k, s) => self.name(k, &s, "name"),
                 Ident::Path(k, p) => self.path(k, &p),
                 Ident::Keyed(k, v, forms) => self.keyed(k, &v, &forms),

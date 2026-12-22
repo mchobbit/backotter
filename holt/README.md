@@ -649,16 +649,20 @@ they fail.
 
 It's redacted unless `--no-redact` (`src/redact.rs`).  Every hostname,
 machine-id, UUID and GUID (ZFS's too), serial number and WWID, label, user
-name (from /home and Ubuntu's USERDATA datasets), key-file path, MAC address,
-MBR disk signature, hostid, repository and password-file path gets a
-pseudonym, the same one in every form it takes: upper and lower case, with
-and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
-mixed-endian bytes inside EFI load options and boot code.  Sizes, offsets,
-feature flags, partition and filesystem types, kernel device names, models,
-pool, VG and LV names and the topology stay, and so do names that identify
-no one (installers' default hostnames, labels such as EFI or swap0); the
-command prints both lists.  Compressed parts of boot code (GRUB's core.img)
-are left as they are.
+name (from /home, /run/media and Ubuntu's USERDATA datasets), key-file path,
+MAC address, e-mail and IP address, MBR disk signature, hostid, repository and
+password-file path, and the server and login name in a network mount, a URL,
+`USER@HOST:/PATH`, a network root or a restic or ssh message
+(`src/redact/shapes.rs`) gets a pseudonym, the same one in every form it
+takes: upper and lower case, with and without dashes, md's colon form,
+device-mapper's doubled dashes, GPT's mixed-endian bytes inside EFI load
+options and boot code.  Sizes, offsets, feature flags, partition and
+filesystem types, kernel device names, models, pool, VG and LV names and the
+topology stay, and so do names that identify no one (installers' default
+hostnames, labels such as EFI or swap0); the command prints both lists.  It
+then searches the finished text, whatever it learned, and names on the
+terminal, not in the file, what still looks like an e-mail or IP address.
+Compressed parts of boot code (GRUB's core.img) are left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for

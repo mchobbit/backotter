@@ -2892,8 +2892,8 @@ once.
   report hint, together.
 - `--no-redact`'s first line names every `Kind`'s plural (hostnames,
   machine-ids, UUIDs and GUIDs, serial numbers and WWIDs, labels, user
-  names, key-file paths, MAC addresses, other identifiers, repositories and
-  password-file paths), from `Kind::plural`, so it can't drift.
+  names, key-file paths, MAC addresses, e-mail and IP addresses, other
+  identifiers, repositories and password-file paths), from `Kind::plural`, so it can't drift.
 - Key files' contents never enter a report: report-bug reads none of the
   paths it redacts.  A `private` write's text is in the plan document and
   the log only as its size and SHA-256 (Common rules), so neither carries
@@ -7598,7 +7598,8 @@ Built 2026-12-07 (RT10N_FIX).
     own `sftp:` backend: an address goes to it as it is, and `--ssh-key`
     is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
     paths as key files and an sftp repository's host and login name (root
-    kept) as a hostname and a user name, its folder as a secret when 8
+    and others that say what an account is for kept) as a hostname and a
+    user name, an IP address as an address, its folder as a secret when 8
     characters or more (a shorter one only where it is named as
     `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a), from
     `--repo` and from the `OPENDAL_*` variables alone.  The ssh masters

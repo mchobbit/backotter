@@ -2262,6 +2262,66 @@ fn luks_with_integrity_stops_the_run() {
 }
 
 #[test]
+fn luks2_metadata_that_cant_be_read_stops_the_run() {
+    // cryptsetup prints the JSON (exit 0) of a LUKS2 header only: not
+    // read, whether dm-integrity is under it isn't known, and the plain
+    // dump isn't a LUKS1 one, even where its label reads as a keyslot's line.
+    for label in ["root", "x\nKey Slot 0: ENABLED"] {
+        for json in [
+            "",
+            r#"{"keyslots":{"0":{"type":"luks2"}},"segments":{"0":{"integrity":{"#,
+            r#"{"keyslots":{"0":{"type":"luks2"}},"tokens":{},"segments":{"0":{"type":"crypt","integrity":{"type":"aead"},"x":NaN}}}"#,
+        ] {
+            let f = luks_lvm()
+                .text(
+                    &[
+                        "cryptsetup",
+                        "luksDump",
+                        "--dump-json-metadata",
+                        "/dev/vda3",
+                    ],
+                    json,
+                )
+                .text(
+                    &["cryptsetup", "luksDump", "/dev/vda3"],
+                    &format!(
+                        "LUKS header information\nVersion:       \t2\nLabel:         \t{label}\n"
+                    ),
+                );
+            let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+            assert_eq!(c, 1, "{label:?}, {json}: opened");
+            let (code, text) = refusal(&v);
+            assert_eq!(code, "luks_unreadable", "{label:?}, {json}: {text}");
+            assert!(text.contains("LUKS2 metadata"), "{text}");
+            assert!(!f.called("cryptsetup open"), "{json}");
+            all_closed(&f, &["/dev/vda"]);
+        }
+    }
+}
+
+#[test]
+fn luks1_or_a_cryptsetup_without_the_json_dump_reads_the_plain_one() {
+    // LUKS1 (its version not given), as cryptsetup answers it; and one
+    // before 2.4, which has no --dump-json-metadata.
+    for err in [
+        "Dump operation is not supported for this device type.",
+        "cryptsetup: --dump-json-metadata: unknown option",
+    ] {
+        let f = luks_lvm()
+            .exact(
+                "cryptsetup luksDump --dump-json-metadata /dev/vda3",
+                Out::fail(1, err),
+            )
+            .text(
+                &["cryptsetup", "luksDump", "/dev/vda3"],
+                "LUKS header information for /dev/vda3\n\nVersion:       \t1\nPayload offset:\t4096\n\nKey Slot 0: ENABLED\nKey Slot 1: DISABLED\n",
+            );
+        let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+        ok_or_show(c, &v, &f);
+    }
+}
+
+#[test]
 fn a_loader_entry_on_the_esp_names_the_mapping() {
     // No crypttab line: systemd-boot's entry on the ESP (not mounted when
     // the names are read) names the mapping cryptroot.

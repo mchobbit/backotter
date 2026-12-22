@@ -910,6 +910,17 @@ impl<'a> Opener<'a> {
             None
         } else {
             let o = self.cmd(&["cryptsetup", "luksDump", "--dump-json-metadata", dev]);
+            // Only a LUKS2 header has the JSON dump (LUKS1, or a cryptsetup
+            // before 2.4, fails): not read, the volume isn't taken for LUKS1.
+            if o.ok() && crate::json::parse(&o.stdout).is_err() {
+                return refuse_dev(
+                    "luks_unreadable",
+                    dev,
+                    format!(
+                        "{dev}'s LUKS2 metadata can't be read (cryptsetup luksDump --dump-json-metadata prints no JSON bko-holt reads), so its keyslots, and whether it has integrity, aren't known: not opened"
+                    ),
+                );
+            }
             if o.ok() && parse::luks2_integrity(&o.stdout) {
                 return refuse_dev(
                     "luks_unhandled",

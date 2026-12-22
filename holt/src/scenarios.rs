@@ -201,6 +201,17 @@ fn bios_btrfs() -> Tree {
     t
 }
 
+/// An image system on which rpm, used as a tool, left a directory of its
+/// own: DUMP of T is as without it, with no word of rpm or of a refusal.
+fn stray_rpm_database(t: &Tree, dump: impl Fn(&Tree) -> Value) {
+    let without = dump(t);
+    t.dir("/var/lib/rpm");
+    let with = dump(t);
+    assert_eq!(with.at(&["boot", "packages_error"]), None);
+    assert_eq!(with.get("warnings"), without.get("warnings"));
+    assert_eq!(with.get("boot"), without.get("boot"));
+}
+
 /// What the btrfs tools answer in the `bios_btrfs` scenario.
 fn bios_btrfs_runner() -> FakeRunner {
     FakeRunner::default()

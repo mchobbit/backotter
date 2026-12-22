@@ -773,3 +773,9 @@ fn easyos_lost_found_kept_where_the_source_had_one() {
     let b = plan_of(&v, &[]);
     assert!(!stage_text(&b, Stage::Mount).contains("lost+found"));
 }
+
+/// EasyOS with a directory rpm left when it was used as a tool.
+#[test]
+fn easyos_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&live_tree(false, Some("0")), |t| live_run(t).0);
+}

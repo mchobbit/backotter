@@ -644,3 +644,9 @@ fn gnomeos_load_problems() {
         "GNOME OS: the dump kept no LUKS2 header of the root (vda6)",
     );
 }
+
+/// GNOME OS with a directory rpm left when it was used as a tool.
+#[test]
+fn gnomeos_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&gnomeos_tree(false), |t| dump(t, false));
+}

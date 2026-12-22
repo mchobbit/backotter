@@ -19,7 +19,7 @@ from unittest import mock
 
 import og2test
 from og2lib import (Og2Error, dedup as D, dispatch as DP, file_sha256, findings as F, forkitem as FI, guard as G,
-                    hostrun as H, jobs as J, local as LC, plants as PL, read_json, read_jsonl, write_json)
+                    hostrun as H, jobs as J, local as LC, plants as PL, read_json, read_jsonl, sig as SIG, write_json)
 
 FIX = os.path.join(og2test.HERE, "plants")
 CHECK_PY = """import sys
@@ -105,6 +105,16 @@ class PlantCase(og2test.Og2Case):
 
 
 class EveryPlantApplies(og2test.Og2Case):
+    def test_no_plant_expects_a_number_in_a_crash_message(self):
+        """A SIG's message has its numbers out (N): an expect with one would never match."""
+        n = 0
+        for name, spec, _ in PL.listing(PL.plants_dir()):
+            want = ((spec or {}).get("expect") or {}).get("message")
+            if want and spec["expect"].get("kind") == "crash":
+                self.assertEqual(SIG.norm_message(want), want, name)
+                n += 1
+        self.assertGreater(n, 2)
+
     def test_every_diff_applies_to_an_overlaid_copy(self):
         """A holt or rescue change that breaks a plant shows here, not on the farm: each plants/*.diff (and
         the og2-11a proof's) by apply.sh's own patch call, on an overlaid copy of this tree."""

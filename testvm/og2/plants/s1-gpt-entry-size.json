@@ -6,7 +6,7 @@
  "expect": {
   "kind": "crash",
   "class": "panic",
-  "message": "range end index 128 out of range"
+  "message": "range end index N out of range"
  },
  "local_test": "plants::s1_gpt_entry_size",
  "local_expect": "range end index 128 out of range"

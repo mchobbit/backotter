@@ -133,6 +133,8 @@ fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, St
         || (size != 0 && area_size > size)
         || loc_off >= area_size
         || loc_off < MDA_HEADER_SIZE
+        // Every offset below is within the area.
+        || off.checked_add(area_size).is_none()
     {
         return Err("metadata location out of range".into());
     }
@@ -945,6 +947,22 @@ mod tests {
                 .unwrap()
                 .contains("not in a volume group")
         );
+        // A metadata location that runs past the end of a u64: the PV
+        // header gives the area no size, so nothing else bounds it.
+        for loc_off in [u64::MAX - 4096, u64::MAX - 1] {
+            let mut img = pv(512, 1 << 20);
+            img[512 + 32 + 80..512 + 32 + 88].fill(0);
+            img[4096 + 32..4096 + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+            img[4096 + 40..4096 + 48].copy_from_slice(&loc_off.to_le_bytes());
+            let c = probe(&MemSource(img)).unwrap();
+            assert_eq!(
+                c.details
+                    .build()
+                    .get("metadata_error")
+                    .and_then(Value::as_str),
+                Some("metadata location out of range")
+            );
+        }
         // Ignored area.
         let mut img = pv(512, 1 << 20);
         img[4096 + 60] = 1;

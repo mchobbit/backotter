@@ -682,9 +682,11 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   A freeze at plymouthd's start: init-premount/plymouth runs `plymouthd`, then
   `plymouth --show-splash`, and the init waits for both. Until 2026-12-22 the
   watchdog's line in ORDER came after plymouth's, so a daemon that froze there
-  left it unstarted, for ever (found by reading; shown with the slim's busybox
-  and a stand-in daemon in a chroot, not on a boot). Now it comes first and looks for the daemon. plymouthd forks, and the parent waits
-  until the child has set itself up, listens on its socket and, last, has
+  left it unstarted, for ever (in QEMU, 6 of 6 such boots were still in the
+  initrd after about 506 s, when the test ended the freeze). Now it comes first
+  and looks for the daemon (3 of 3 went on after the kill at 240 s). Until the
+  kill the screen keeps GRUB's menu, "Booting in 0 s". plymouthd forks, and the
+  parent waits until the child has set itself up, listens on its socket and, last, has
   written the pid file. So a freeze in between leaves two processes with the
   comm `plymouthd` and no pid file: the watchdog finds both by their comm and
   kills both (killing the parent alone would let the script go on to a

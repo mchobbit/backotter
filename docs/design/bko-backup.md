@@ -919,8 +919,52 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
     or 5.  Stops stay for items 1-6, a damaged pack and a signal.
   - The result counts forgotten checked snapshots and open question
     14's forgotten inconsistent ones apart.
-- Not built: a QEMU proof (the unit series and the whole run stand for
-  it), `status` showing the last prune.
+- QEMU proof (2026-12-22, cinqcent; debian12, throwaway overlays; static
+  bko-backup 96901696 and a bko-holt built from this branch in the
+  bundle, rustic-bko .10; a blank second disk as target; run bb11c PASS,
+  127 checks).  config.json's keep daily 3, weekly 2, monthly 2; the
+  guest's clock set forward before each run (NTP off), so 30 runs fall on
+  days from 2026-12-23 to 2027-01-27, across the year's end (ISO week 53
+  of 2026 compared with the calendar year, as rustic does).  After every
+  run its forget is held to the policy computed apart from forget.rs
+  (the harness's own reading of the notes above: same snapshots
+  forgotten, the same named in "forget: snapshot ...", none unchecked or
+  `bko-damaged`), and nothing is left mounted, locked or running.  A run
+  SIGKILLed just before its own check leaves its snapshot
+  `bko-unchecked`, kept by every forget after (29 runs).  The first prune
+  comes a week after the first run ("no prune recorded ... due in 7
+  day(s)", then "the next is due at ...").  A dry run under a smaller
+  policy names three snapshots it would forget; the oldest tagged
+  `bko-read-owed` by hand, the next dry run leaves it out (the other two
+  still named) and says the prune is blocked; the next real run's step
+  11 reads the whole repository, untags it, and its step 14 then forgets
+  it and prunes (one pack written, read in full).  (In a run, a tagged
+  snapshot never meets the forget: step 11 pays the read first, and C is
+  tagged after the forget.)  A data pack holding only a static 128 MiB
+  file's blobs damaged on the target: `check --full` exit 6, marked;
+  `check --repair` exit 0, the pack in `damaged-packs/`, the two
+  snapshots holding the file tagged `bko-damaged`; the next run writes
+  the blobs again, and the prune after it passes with both kept, its
+  packs read.  With `prune_days` 1, a run stopped at each point of items
+  1-6 (SIGKILL by strace's injection in the first call of the next change,
+  or the run held there by strace's `delay` and SIGKILLed, or before the
+  prune's spawn), and one SIGTERMed in its prune (exit 1 `interrupted`),
+  each with its snapshot checked and the state the point leaves (read-all,
+  read-packs, the tag, `pruned` recorded or not); the run two hours later
+  reads as step 14 says: Listed nothing (prunes again); ReadAll stale
+  read-all dropped (prunes again); Tagged, Acted, ListedAgain, the
+  SIGTERM, ReadPacks the whole read, naming every snapshot but the two
+  `bko-damaged` ones; ReadAllRemoved the named packs (2); Untagged stale
+  read-packs dropped; a prune again only where none was recorded.  Then
+  the restores (`bko-holt load` from each snapshot's own layout, judged
+  against the source recorded offline: 0 differences but the boot
+  stage's, boots): snapshot P (the ReadPacks stop's, its state saved at
+  step 9 with no read in it), booted with the target as that stop left
+  it (a copy): its step 11 finds the tag and reads the whole repository;
+  snapshot Q (the run after P: its state saved with P's read-all and
+  read-packs, the read paid since), booted with the target: its state's
+  files stale (no tag), dropped.
+- Not built: `status` showing the last prune.
 
 ## Consistency model
 

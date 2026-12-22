@@ -582,8 +582,8 @@ Built on the Mac on branch `claude/bs2-haiku-547b7b`, with no farm, host or
 testbed: unit tests (`tests/test_bs2_haiku.py`, the hooks in bash with ssh
 and QEMU stood in, ht1-bsd.sh's own phase_rebuild among them) and a dry run
 of `bs2 BackShot2All plan` with the hosts stood in (haiku6: 1,000 tier 0,
-20 tier 1, 0 tier 2, ~201 s a case est.; no longer SKIPPED).  **It waits for
-Bigfoot's farm proof** (below): no Haiku case has run on a host.
+20 tier 1, 0 tier 2, ~201 s a case est.; no longer SKIPPED).  **Bigfoot's
+farm proof passed** (2026-12-22, below).
 
 - **How.**  The family's `tier1` is `"ht1-bsd"` (`families/haiku.py`;
   `sources.no_prep()`, `platform()`), so haiku6 is a built source.  A case
@@ -646,6 +646,13 @@ from Bigfoot" says):
    second snapshot's ID.
 4. Every FAIL or HARNESS gets a fixer, as the proofs above; then haiku6 joins
    the full `bs2all run`.
+
+**Result (2026-12-22, Bigfoot, `origin/main` 5c1002f3, holt-bin and bko-bin's
+Haiku binaries alike on all six hosts).**  All PASS, no fixer needed.  Run
+bs2a-20261222-2208: tier 0 26 of 26, tier 1 4 of 4 (chopin 2, cage 1,
+copland 1; 186-248 s a case).  Seed 45 replayed at tier 1
+(replay-20261222-2214, chopin, 263 s): three backups, three snapshots, load
+restored the second.  cinqcent was left out (67 GB free on /bkoscratch).
 
 ### illumos at tiers 1 and 2, built (2026-12-20)
 
@@ -1078,7 +1085,8 @@ the table: there is no list to edit.
   bs2-offline.sh); A3's own drift (a new GENERATOR); content recipes for
   ZFS, UFS/FFS, HAMMER2, BFS, RedoxFS; tier 0 dry runs in a booted guest;
   freebsd15-geli-ufs's GELI key file; A8.  2026-12-20 built, each with its
-  farm proof waiting: Haiku's tier 1 ("Haiku's tier 1, built"), illumos'
+  farm proof waiting (Haiku's tier 1, "Haiku's tier 1, built", passed it on
+  2026-12-22): illumos'
   tiers 1 and 2 for HoltTest2's four guests ("illumos at tiers 1 and 2,
   built"), A4's tiers 1 and 2 with UFS/FFS content and the GELI key file
   ("A4's tiers 1 and 2, built") and Redox's tier 1 in bs2-offline.sh

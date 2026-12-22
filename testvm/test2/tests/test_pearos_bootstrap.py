@@ -1151,8 +1151,10 @@ echo "$HOST $TDEV $SIZE $PT"
         grub.write_text(f"GRUB_DEFAULT=0\nGRUB_DISTRIBUTOR=\"pearOS NiceC0re\"\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\n"
                         "GRUB_CMDLINE_LINUX=\"\"\nGRUB_ENABLE_CRYPTODISK=y\n")
         cfg = self.t / "grub.cfg"
-        for f in ("chpasswd", "systemctl", "hostname"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("systemctl", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "grub-mkconfig", "#!/bin/sh\n{ echo '  cryptomount -u 0f1e2d3c4b5a49688776a5b4c3d2e1f0'; "
             f"sed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/boot\\/vmlinuz-linux-cachyos-lts \\1/p\" {grub}; }} >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:

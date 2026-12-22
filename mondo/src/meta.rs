@@ -1,0 +1,901 @@
+//! Metadata that has to wait: attributes from Mondo's lists, ACLs by name
+//! (the restored system's passwd has to be there first), default ACLs (a
+//! file made after one would inherit it) and directories' times (every file
+//! made in one changes them).
+
+use crate::acl::{self, AclError};
+use crate::entry::{AclEntry, RelPath, Time, Xattr, no_slash, show};
+use crate::ids::Ids;
+use crate::links::{Acls, Links};
+use crate::lists::{AclBlock, AclList, ListError, XattrBlock, XattrList, unread};
+use crate::media::{Media, Place};
+use crate::report::{Code, Item, Report};
+use crate::sys;
+use crate::target::Target;
+use crate::write::{Stopped, times_kept, unless_fatal, unless_full};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{File, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt as _;
+use std::rc::Rc;
+
+/// The most memory `Later` takes, about four million directories.  What
+/// doesn't fit is reported, each path.
+pub const LATER_MAX: usize = 512 << 20;
+
+#[derive(Debug, Default)]
+pub struct Later {
+    /// A directory's atime and mtime.
+    dirs: BTreeMap<RelPath, (Time, Time)>,
+    /// Directories made for what is in them and not (yet) in the backup.
+    made: BTreeSet<RelPath>,
+    /// Paths that came more than once: the set the last one is from, `None`
+    /// for the big files.
+    replaced: BTreeMap<RelPath, Option<u32>>,
+    /// The files' names, and star's ACLs.
+    links: Links,
+    /// Of all but `links`.
+    cost: usize,
+}
+
+impl Later {
+    /// How much more it may take.
+    fn room(&self) -> usize {
+        LATER_MAX.saturating_sub(self.cost + self.links.cost())
+    }
+
+    /// Room for MORE bytes and an entry's own size.
+    fn fits(&mut self, more: usize) -> bool {
+        let cost = more.saturating_add(96);
+        let fits = cost <= self.room();
+        if fits {
+            self.cost += cost;
+        }
+        fits
+    }
+
+    /// A directory's atime and mtime.  False when it no longer fits.
+    #[must_use]
+    pub fn dir(&mut self, path: RelPath, atime: Time, mtime: Time) -> bool {
+        let fits = self.dirs.contains_key(&path) || self.fits(path.bytes().len());
+        if fits {
+            self.dirs.insert(path, (atime, mtime));
+        }
+        fits
+    }
+
+    /// star's ACLs for PATH, or none.  False when they no longer fit.
+    #[must_use]
+    pub fn acls(&mut self, path: &RelPath, acls: Acls) -> bool {
+        self.links.acls(path, acls, self.room())
+    }
+
+    /// PATH was made without the backup's metadata.  What doesn't fit goes
+    /// unnoted: it's no loss of the backup's.
+    pub fn parent_made(&mut self, path: RelPath) {
+        if self.fits(path.bytes().len()) {
+            self.made.insert(path);
+        }
+    }
+
+    /// PATH is now SET's: the lists of the sets before it are about another
+    /// object.  False when it no longer fits.
+    #[must_use]
+    pub fn replaced(&mut self, path: &RelPath, set: Option<u32>) -> bool {
+        let fits = self.replaced.contains_key(path) || self.fits(path.bytes().len());
+        if fits {
+            self.replaced.insert(path.clone(), set);
+        }
+        fits
+    }
+
+    /// Whether PATH in SET's lists is an object a later one replaced.
+    fn is_gone(&self, path: &RelPath, set: Option<u32>) -> bool {
+        self.replaced.get(path).is_some_and(|&last| last != set)
+    }
+
+    /// Drops what waits for PATH: another object takes its place, or the
+    /// backup has the directory after all.  A file's ACLs still wait under
+    /// its other names.
+    pub fn forget(&mut self, path: &RelPath) {
+        self.dirs.remove(path);
+        self.made.remove(path);
+        self.links.forget(path);
+    }
+
+    /// The names that later ones can be linked to.
+    pub fn links(&self) -> &Links {
+        &self.links
+    }
+
+    /// As `links`, for all that needs no room.
+    pub fn links_mut(&mut self) -> &mut Links {
+        &mut self.links
+    }
+
+    /// PATH was just made as FILE.
+    pub fn is_now(&mut self, path: &RelPath, file: Option<u64>) {
+        self.links.made(path, file, self.room());
+    }
+
+    /// PATH was just made as another name of TO.  False if that can't be
+    /// remembered for an ACL that waits.
+    #[must_use]
+    pub fn linked(&mut self, path: &RelPath, to: &RelPath) -> bool {
+        self.links.linked(path, to, self.room())
+    }
+}
+
+/// The restored system's users and groups.  Read when they are first asked
+/// for, since the backup's own files must be there by then, and once.
+#[derive(Debug, Default)]
+pub struct Names(Option<Ids>);
+
+impl Names {
+    fn get(&mut self, target: &mut Target, report: &mut Report) -> &Ids {
+        self.0.get_or_insert_with(|| {
+            let ids = Ids::read(target);
+            if let Some(e) = &ids.unread {
+                // No loss by itself: an ACL that needs one says so.
+                let text = format!("names in ACL lists can't be looked up: {e}");
+                report.note(Item::general(Code::UnknownName, text));
+            }
+            ids
+        })
+    }
+}
+
+/// One set's (or the big files') attribute lists: xattrs first, then the
+/// ACLs the xattr list didn't have.  `report.set` says whose they are.
+///
+/// # Errors
+///
+/// The run can't go on.
+pub fn lists(
+    target: &mut Target,
+    media: &Media,
+    xattrs: Option<&Place>,
+    acls: Option<&Place>,
+    later: &Later,
+    names: &mut Names,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    if let Some(place) = xattrs {
+        match media.list(place) {
+            Ok(r) => {
+                let mut list = XattrList::new(r);
+                each("xattr", &mut || list.block(), report, |b, report| {
+                    xattr_block(target, &b, later, report)
+                })?;
+            }
+            Err(e) => report.incomplete(unread("xattr", &e)),
+        }
+    }
+    if let Some(place) = acls {
+        match media.list(place) {
+            Ok(r) => {
+                let mut list = AclList::new(r);
+                let mut said = Said::new();
+                each("ACL", &mut || list.block(), report, |b, report| {
+                    let ids = names.get(target, report);
+                    acl_block(target, ids, &b, later, &mut said, report)
+                })?;
+            }
+            Err(e) => report.incomplete(unread("ACL", &e)),
+        }
+    }
+    Ok(())
+}
+
+/// Every block of a list through USE, to its end or its damage.
+fn each<B>(
+    what: &str,
+    next: &mut dyn FnMut() -> Result<Option<B>, ListError>,
+    report: &mut Report,
+    mut use_it: impl FnMut(B, &mut Report) -> Result<(), Stopped>,
+) -> Result<(), Stopped> {
+    loop {
+        match next() {
+            Ok(Some(b)) => use_it(b, report)?,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                let ends = matches!(e, ListError::End(_));
+                report.incomplete(e.item(what));
+                if ends {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// An object of the target a list names.
+struct Found<'p> {
+    dir: Rc<File>,
+    name: &'p [u8],
+    is: Metadata,
+}
+
+/// `None`: it isn't there, which is on the report unless ASIDE.
+fn find<'p>(
+    target: &mut Target,
+    path: &'p RelPath,
+    aside: bool,
+    report: &mut Report,
+) -> Result<Option<Found<'p>>, Stopped> {
+    let found = target.parent(path).and_then(|(dir, name)| {
+        let is = sys::open_path(&dir, name)?.metadata()?;
+        Ok(Found { dir, name, is })
+    });
+    match found {
+        Ok(f) => Ok(Some(f)),
+        Err(e) => {
+            let e = unless_fatal(target, path, "looking at it", e)?;
+            if aside {
+                return Ok(None);
+            }
+            let text = format!("the backup has attributes for it, but it wasn't restored: {e}");
+            if path.bytes().starts_with(b"dev/") {
+                report.note(Item::about(Code::DeviceGone, path.bytes(), text));
+            } else {
+                report.incomplete(Item::about(Code::NoSuchPath, path.bytes(), text));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// PATH as a list has it, or an item that says why it can't be one.
+fn clean(path: &[u8], report: &mut Report) -> Option<RelPath> {
+    RelPath::clean(path)
+        .map_err(|e| report.incomplete(Item::about(Code::BadName, no_slash(path), e)))
+        .ok()
+}
+
+fn xattr_block(
+    target: &mut Target,
+    b: &XattrBlock,
+    later: &Later,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    let Some(path) = clean(&b.path, report) else {
+        return Ok(());
+    };
+    if later.is_gone(&path, report.set) {
+        return Ok(());
+    }
+    let Some(at) = find(target, &path, b.attrs.is_empty(), report)? else {
+        return Ok(());
+    };
+    cut_names(target, &path, &at, b, report)?;
+    for (attr, value) in &b.attrs {
+        if [acl::ACCESS, acl::DEFAULT].contains(&attr.as_slice()) {
+            set_acl(target, &path, &at, attr, value, report)?;
+            continue;
+        }
+        match sys::set_xattr(&at.dir, at.name, attr, value) {
+            Ok(()) => report.counts.xattrs += 1,
+            Err(e) => {
+                let e = unless_full(target, &path, "setting an attribute", e)?;
+                let text = format!("{}: {e}", show(attr));
+                report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// star can't tell `a=b` with the value `c` from `a` with `b=c`.  Where the
+/// list has the first and star gave the second, star's goes.
+fn cut_names(
+    target: &Target,
+    path: &RelPath,
+    at: &Found<'_>,
+    b: &XattrBlock,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    if !b.attrs.iter().any(|(a, _)| a.contains(&b'=')) {
+        return Ok(());
+    }
+    let has = match sys::list_xattrs(&at.dir, at.name) {
+        Ok(l) => l,
+        Err(e) => {
+            let e = unless_full(target, path, "listing its attributes", e)?;
+            let text = format!("those it has already can't be listed: {e}");
+            report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
+            return Ok(());
+        }
+    };
+    for cut in cut_of(&b.attrs, has) {
+        if let Err(e) = sys::remove_xattr(&at.dir, at.name, &cut) {
+            let e = unless_full(target, path, "removing an attribute", e)?;
+            let text = format!(
+                "{}, which it didn't have, can't be removed: {e}",
+                show(&cut)
+            );
+            report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
+        }
+    }
+    Ok(())
+}
+
+/// Those of the names in HAS that aren't listed and are a listed one up to
+/// a `=` in it.  Sorted, since a hostile list has a great many `=`: one
+/// look a name the file has, and none a `=`.
+fn cut_of(attrs: &[Xattr], mut has: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let listed: BTreeSet<&[u8]> = attrs.iter().map(|(a, _)| a.as_slice()).collect();
+    has.retain(|name| {
+        let longer = [name, &b"="[..]].concat();
+        let next = listed.range(longer.as_slice()..).next();
+        !listed.contains(name.as_slice()) && next.is_some_and(|n| n.starts_with(&longer))
+    });
+    has
+}
+
+/// An ACL in the kernel's form.  An access ACL changes the mode, so that is
+/// put back.  The two differ where one was changed between Mondo's list and
+/// its archive; then the ACL's own entries follow the mode, and it isn't the
+/// one listed any more: true, and it's on the report.
+fn set_acl(
+    target: &Target,
+    path: &RelPath,
+    at: &Found<'_>,
+    attr: &[u8],
+    value: &[u8],
+    report: &mut Report,
+) -> Result<bool, Stopped> {
+    if let Err(e) = sys::set_xattr(&at.dir, at.name, attr, value) {
+        let e = unless_full(target, path, "setting its ACL", e)?;
+        let text = format!("{}: {e}", show(attr));
+        report.incomplete(Item::about(Code::Acl, path.bytes(), text));
+        return Ok(false);
+    }
+    let mode = |m: &Metadata| m.mode() & 0o7777;
+    let was = mode(&at.is);
+    let kept = sys::open_path(&at.dir, at.name)
+        .and_then(|f| f.metadata())
+        .and_then(|now| {
+            if mode(&now) != was && !now.is_symlink() {
+                sys::chmod(&at.dir, at.name, was)?;
+            }
+            Ok(mode(&now))
+        });
+    match kept {
+        // Setuid and the like aren't the ACL's.
+        Ok(now) if (now ^ was) & 0o777 != 0 => {
+            let text = format!(
+                "the listed ACL gives it the mode {now:04o}, and the archive has {was:04o}: the \
+                 mode was kept, and the ACL changed to match it"
+            );
+            report.incomplete(Item::about(Code::Acl, path.bytes(), text));
+            return Ok(true);
+        }
+        Ok(_) => report.counts.acls += 1,
+        Err(e) => {
+            let e = unless_fatal(target, path, "setting its mode", e)?;
+            let text = format!("changed by its ACL and can't be put back: {e}");
+            report.incomplete(Item::about(Code::Mode, path.bytes(), text));
+        }
+    }
+    Ok(false)
+}
+
+/// Where an ACL of the list at hand couldn't be set as it is, by device,
+/// inode and attribute, and the name that was said of: the file's other names
+/// find an ACL there already.
+type Said = HashMap<(u64, u64, &'static [u8]), RelPath>;
+
+fn acl_block(
+    target: &mut Target,
+    ids: &Ids,
+    b: &AclBlock,
+    later: &Later,
+    said: &mut Said,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    let Some(path) = clean(&b.path, report) else {
+        return Ok(());
+    };
+    if later.is_gone(&path, report.set) {
+        return Ok(());
+    }
+    // The list has nearly every file: one with nothing but its mode and
+    // owner loses nothing here when it isn't there.
+    let nothing = acl::is_minimal(&b.access) && b.default.is_empty();
+    let Some(at) = find(target, &path, nothing, report)? else {
+        return Ok(());
+    };
+    for (what, name, listed, is) in [
+        ("owner", &b.owner, ids.user(&b.owner), at.is.uid()),
+        ("group", &b.group, ids.group(&b.group), at.is.gid()),
+    ] {
+        if let Some(n) = listed.filter(|&n| n != is) {
+            let text = format!(
+                "the ACL list names the {what} {}, which is {n} here, and it has {is}: \
+                 names are never used for owners",
+                show(name)
+            );
+            report.note(Item::about(Code::OwnerNameDiffers, path.bytes(), text));
+        }
+    }
+    named_acls(target, ids, &path, &at, &b.access, &b.default, said, report)
+}
+
+/// ACLs by name, each only where the xattr list hasn't given one: that has
+/// the numbers.
+#[allow(clippy::too_many_arguments)]
+fn named_acls(
+    target: &Target,
+    ids: &Ids,
+    path: &RelPath,
+    at: &Found<'_>,
+    access: &[AclEntry],
+    default: &[AclEntry],
+    said: &mut Said,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    for (attr, entries, nothing) in [
+        (acl::ACCESS, access, acl::is_minimal(access)),
+        (acl::DEFAULT, default, default.is_empty()),
+    ] {
+        if nothing {
+            continue;
+        }
+        let object = (at.is.dev(), at.is.ino(), attr);
+        if has_acl(at, attr) {
+            if let Some(first) = said.get(&object).filter(|&first| first != path) {
+                report.incomplete(Item::same_file(Code::Acl, path, first));
+            }
+            continue;
+        }
+        match acl::to_kernel(entries, ids) {
+            Ok(value) => {
+                for (name, id) in acl::hinted(entries, ids) {
+                    let text = format!(
+                        "the restored system has no {}, which its ACL names; star's number for it, {id}, was used",
+                        show(name)
+                    );
+                    report.note(Item::about(Code::UnknownName, path.bytes(), text));
+                }
+                let changed = set_acl(target, path, at, attr, &value, report)?;
+                // Past the report's limit the other names aren't listed
+                // either, so it needn't grow.
+                if changed && at.is.nlink() > 1 && report.incomplete_list().unlisted() == 0 {
+                    said.insert(object, path.clone());
+                }
+            }
+            Err(AclError::Unknown(names)) => {
+                let some: Vec<String> = names.iter().take(8).map(|n| show(n)).collect();
+                let more = if names.len() > 8 { " and others" } else { "" };
+                let names = format!("{}{more}", some.join(", "));
+                let text = match &ids.unread {
+                    Some(e) => format!("its ACL wasn't set: no number for {names} ({e})"),
+                    None => format!("its ACL wasn't set: the restored system has no {names}"),
+                };
+                report.incomplete(Item::about(Code::UnknownName, path.bytes(), text));
+            }
+            Err(AclError::Invalid(text)) => {
+                let text = format!("its ACL wasn't set: {text}");
+                report.incomplete(Item::about(Code::Acl, path.bytes(), text));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_acl(at: &Found<'_>, attr: &[u8]) -> bool {
+    matches!(sys::get_xattr(&at.dir, at.name, attr), Ok(Some(_)))
+}
+
+/// star's ACLs, then every directory's times, the deepest first.
+///
+/// # Errors
+///
+/// The run can't go on.
+pub fn finish(
+    target: &mut Target,
+    later: &Later,
+    names: &mut Names,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    for (acls, mut others) in later.links.waiting() {
+        let Some(path) = others.next() else {
+            continue;
+        };
+        let before = report.incomplete_list().items().len();
+        let Some(at) = find(target, path, false, report)? else {
+            continue;
+        };
+        for (attr, value) in &acls.values {
+            if !has_acl(&at, attr) {
+                set_acl(target, path, &at, attr, value, report)?;
+            }
+        }
+        if !acls.access.is_empty() || !acls.default.is_empty() {
+            let ids = names.get(target, report);
+            let (access, default) = (&acls.access, &acls.default);
+            named_acls(
+                target,
+                ids,
+                path,
+                &at,
+                access,
+                default,
+                &mut Said::new(),
+                report,
+            )?;
+        }
+        other_names(target, path, others, &at, before, report);
+    }
+    for path in &later.made {
+        let text = "not in the backup, made for what is in it, with root as its owner";
+        report.note(Item::about(Code::ParentMade, path.bytes(), text));
+    }
+    // A directory sorts before what is in it, and the root before all.
+    for (path, (atime, mtime)) in later.dirs.iter().rev() {
+        dir_times(target, path, *atime, *mtime, report)?;
+    }
+    Ok(())
+}
+
+/// What has just been said of PATH, for each of OTHERS, its file's other
+/// names.
+fn other_names<'p>(
+    target: &mut Target,
+    path: &RelPath,
+    others: impl Iterator<Item = &'p RelPath>,
+    at: &Found<'_>,
+    before: usize,
+    report: &mut Report,
+) {
+    let codes = report.codes_since(before);
+    if codes.is_empty() {
+        return;
+    }
+    for name in others {
+        let is = target
+            .parent(name)
+            .and_then(|(dir, name)| sys::open_path(&dir, name)?.metadata());
+        if is.is_ok_and(|m| (m.dev(), m.ino()) == (at.is.dev(), at.is.ino())) {
+            for &code in &codes {
+                report.incomplete(Item::same_file(code, name, path));
+            }
+        }
+    }
+}
+
+fn dir_times(
+    target: &mut Target,
+    path: &RelPath,
+    atime: Time,
+    mtime: Time,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    let done = target.parent(path).and_then(|(dir, name)| {
+        let before = sys::open_path(&dir, name)?;
+        if !before.metadata()?.is_dir() {
+            return Err(io::Error::from_raw_os_error(sys::ENOTDIR));
+        }
+        sys::set_times(&dir, name, atime, mtime)?;
+        before.metadata()
+    });
+    match done {
+        Ok(got) => times_kept(target, path, mtime, &got, report),
+        Err(e) => {
+            let e = unless_fatal(target, path, "setting its times", e)?;
+            let text = format!("can't be set: {e}");
+            report.incomplete(Item::about(Code::Times, path.bytes(), text));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acl::tests::acl;
+    use crate::target::testing::{as_root, rel, target};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    impl Later {
+        /// No room for anything from here on.
+        pub(crate) fn fill_up(&mut self) {
+            self.cost = LATER_MAX;
+        }
+    }
+
+    #[test]
+    fn what_no_longer_fits_is_said_so_not_dropped() {
+        let mut l = Later {
+            cost: LATER_MAX - 100,
+            ..Later::default()
+        };
+        let p = |s: &[u8]| RelPath::clean(s).unwrap();
+        assert!(l.dir(p(b"a"), Time::default(), Time::default()));
+        assert!(!l.dir(p(b"b"), Time::default(), Time::default()));
+        let acls = Acls {
+            default: acl("u::7,g::0,o::0"),
+            ..Acls::default()
+        };
+        assert!(!l.acls(&p(b"c"), acls));
+        assert_eq!((l.dirs.len(), l.links.waiting().count()), (1, 0));
+        // The same directory again takes no more.
+        assert!(l.dir(p(b"a"), Time::default(), Time::default()));
+    }
+
+    fn codes(r: &Report) -> (Vec<Code>, Vec<Code>) {
+        let list = |l: &[Item]| l.iter().map(|i| i.code).collect();
+        (
+            list(r.incomplete_list().items()),
+            list(r.note_list().items()),
+        )
+    }
+
+    fn acls(path: &str, access: &str, default: &str) -> AclBlock {
+        let list = |t: &str| if t.is_empty() { vec![] } else { acl(t) };
+        AclBlock {
+            path: path.as_bytes().to_vec(),
+            owner: b"root".to_vec(),
+            group: b"root".to_vec(),
+            access: list(access),
+            default: list(default),
+        }
+    }
+
+    fn one_acl(target: &mut Target, ids: &Ids, b: &AclBlock, r: &mut Report) {
+        acl_block(target, ids, b, &Later::default(), &mut Said::new(), r).unwrap();
+    }
+
+    #[test]
+    fn acls_go_by_the_restored_systems_names_and_leave_the_mode() {
+        let name = "meta::tests::acls_go_by_the_restored_systems_names_and_leave_the_mode";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&t);
+        let top = target.path.clone();
+        fs::create_dir(top.join("etc")).unwrap();
+        fs::write(top.join("etc/passwd"), "root:x:0:0\ndaemon:x:4242:1\n").unwrap();
+        fs::write(top.join("etc/group"), "root:x:0:\n").unwrap();
+        for n in ["f", "g", "h", "numbers"] {
+            fs::write(top.join(n), b"").unwrap();
+            let mode = fs::Permissions::from_mode(0o4640);
+            fs::set_permissions(top.join(n), mode).unwrap();
+        }
+        fs::create_dir(top.join("d")).unwrap();
+        let mut r = Report::default();
+        let ids = Ids::read(&mut target);
+        let get = |n: &str, a: &[u8]| {
+            let dir = File::open(&top).unwrap();
+            sys::get_xattr(&dir, n.as_bytes(), a).unwrap()
+        };
+
+        let mode = || fs::metadata(top.join("f")).unwrap().mode() & 0o7777;
+        let b = acls("/f", "u::6,u:daemon:7,g::4,m::4,o::0", "");
+        one_acl(&mut target, &ids, &b, &mut r);
+        let v = get("f", acl::ACCESS).unwrap();
+        assert_eq!(&v[12..20], [2, 0, 7, 0, 0x92, 0x10, 0, 0]);
+        assert_eq!((mode(), codes(&r)), (0o4640, (vec![], vec![])));
+
+        // The mask of the list is wider than the mode's group bits: the
+        // mode is the archive's, and that this changes the ACL is a loss.
+        let b = acls("/f", "u::6,u:7:7,g::4,m::7,o::0", "");
+        let v = acl::to_kernel(&b.access, &ids).unwrap();
+        let mut both = Report::default();
+        let b = XattrBlock {
+            path: b"f".to_vec(),
+            attrs: vec![(acl::ACCESS.to_vec(), v.clone())],
+        };
+        xattr_block(&mut target, &b, &Later::default(), &mut both).unwrap();
+        assert_ne!(get("f", acl::ACCESS).unwrap(), v);
+        assert_eq!((mode(), codes(&both).0), (0o4640, vec![Code::Acl]));
+        assert_eq!(both.counts.acls, 0);
+        let text = &both.incomplete_list().items()[0].text;
+        assert!(text.contains("4670") && text.contains("4640"), "{text}");
+
+        // Three entries say something in a default ACL.
+        let b = acls("d", "u::7,g::5,o::5", "u::7,g::0,o::0");
+        one_acl(&mut target, &ids, &b, &mut r);
+        assert!(get("d", acl::ACCESS).is_none());
+        assert!(get("d", acl::DEFAULT).is_some());
+
+        // A name that isn't there: not a part of it is set.
+        let b = acls("g", "u::6,u:web:7,g::4,m::4,o::0", "");
+        one_acl(&mut target, &ids, &b, &mut r);
+        assert!(get("g", acl::ACCESS).is_none());
+        // With star's number it is, and that is noted.
+        let b = acls("h", "u::6,u:web:7:33,g::4,m::4,o::0", "");
+        one_acl(&mut target, &ids, &b, &mut r);
+        assert!(get("h", acl::ACCESS).is_some());
+        let unknown = Code::UnknownName;
+        assert_eq!(codes(&r), (vec![unknown], vec![unknown]));
+
+        // The xattr list's numbers win over the ACL list's names.
+        let value = acl::to_kernel(&acl("u::6,u:7:4,g::4,m::4,o::0"), &ids).unwrap();
+        let b = XattrBlock {
+            path: b"numbers".to_vec(),
+            attrs: vec![(acl::ACCESS.to_vec(), value.clone())],
+        };
+        xattr_block(&mut target, &b, &Later::default(), &mut r).unwrap();
+        let b = acls("numbers", "u::6,u:daemon:7,g::4,m::7,o::0", "");
+        one_acl(&mut target, &ids, &b, &mut r);
+        assert_eq!(get("numbers", acl::ACCESS), Some(value));
+        assert_eq!(r.counts.acls, 4);
+
+        // The owner by name is compared, never set.
+        let mut b = acls("g", "u::6,g::4,o::0", "");
+        b.owner = b"daemon".to_vec();
+        one_acl(&mut target, &ids, &b, &mut r);
+        assert_eq!(fs::metadata(top.join("g")).unwrap().uid(), 0);
+        assert_eq!(codes(&r).1.last(), Some(&Code::OwnerNameDiffers));
+    }
+
+    #[test]
+    fn a_listed_acl_that_was_changed_is_told_of_each_name() {
+        let name = "meta::tests::a_listed_acl_that_was_changed_is_told_of_each_name";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&t);
+        let top = target.path.clone();
+        fs::write(top.join("x"), b"").unwrap();
+        fs::hard_link(top.join("x"), top.join("y")).unwrap();
+        fs::set_permissions(top.join("x"), fs::Permissions::from_mode(0o644)).unwrap();
+        let (ids, mut said, mut r) = (Ids::default(), Said::new(), Report::default());
+        for n in ["x", "x", "y"] {
+            let b = acls(n, "u::6,u:7:7,g::4,m::7,o::4", "");
+            acl_block(&mut target, &ids, &b, &Later::default(), &mut said, &mut r).unwrap();
+        }
+        let items = r.incomplete_list().items().iter();
+        let of: Vec<_> = items.map(|i| (i.code, i.path.clone().unwrap())).collect();
+        assert_eq!(of, [(Code::Acl, b"x".to_vec()), (Code::Acl, b"y".to_vec())]);
+    }
+
+    #[test]
+    fn names_are_looked_up_once_and_only_an_acl_that_needs_them_is_lost() {
+        let name = "meta::tests::names_are_looked_up_once_and_only_an_acl_that_needs_them_is_lost";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&t);
+        let top = target.path.clone();
+        fs::create_dir(top.join("etc")).unwrap();
+        symlink("elsewhere", top.join("etc/passwd")).unwrap();
+        fs::write(top.join("etc/group"), "adm:x:4:\n").unwrap();
+        fs::write(top.join("f"), b"").unwrap();
+        fs::set_permissions(top.join("f"), fs::Permissions::from_mode(0o640)).unwrap();
+        let (mut names, mut r) = (Names::default(), Report::default());
+        let mut one = |access: &str| {
+            let ids = names.get(&mut target, &mut r);
+            let b = acls("f", access, "");
+            one_acl(&mut target, ids, &b, &mut r);
+            codes(&r)
+        };
+        let note = vec![Code::UnknownName];
+        for _ in 0..2 {
+            assert_eq!(one("u::6,g::4,o::0"), (vec![], note.clone()));
+        }
+        // The other file is there.
+        assert_eq!(one("u::6,g::4,g:adm:4,m::4,o::0"), (vec![], note.clone()));
+        sys::remove_xattr(&File::open(&top).unwrap(), b"f", acl::ACCESS).unwrap();
+        let lost = vec![Code::UnknownName];
+        assert_eq!(one("u::6,u:web:4,g::4,m::4,o::0"), (lost, note));
+        let text = &r.incomplete_list().items()[0].text;
+        assert!(
+            text.contains("web") && text.contains("/etc/passwd"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn attributes_reach_the_named_object_or_the_report() {
+        let name = "meta::tests::attributes_reach_the_named_object_or_the_report";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&t);
+        let top = target.path.clone();
+        let outside = t.0.join("outside");
+        fs::write(&outside, b"").unwrap();
+        fs::write(top.join("f"), b"").unwrap();
+        symlink(&outside, top.join("l")).unwrap();
+        let mut r = Report::default();
+        let mut block = |path: &str, attrs: &[(&str, &str)]| {
+            let own = |s: &str| s.as_bytes().to_vec();
+            let b = XattrBlock {
+                path: own(path),
+                attrs: attrs.iter().map(|(a, v)| (own(a), own(v))).collect(),
+            };
+            xattr_block(&mut target, &b, &Later::default(), &mut r).unwrap();
+        };
+        // star split `user.a=b`, value `q`, at the wrong `=`.
+        let dir = File::open(&top).unwrap();
+        sys::set_xattr(&dir, b"f", b"user.a", b"b=q").unwrap();
+        block("f", &[("user.a=b", "q"), ("user.c", "")]);
+        block("l", &[("user.x", "1")]); // a link takes none
+        block("gone", &[("user.x", "1")]);
+        block("dev/gone", &[("user.x", "1")]);
+        block("gone", &[]);
+        block("../f", &[("user.x", "1")]);
+        block("f", &[("nonsense", "1")]);
+        let get = |a: &[u8]| sys::get_xattr(&dir, b"f", a).unwrap();
+        assert_eq!(get(b"user.a"), None);
+        assert_eq!(get(b"user.a=b").as_deref(), Some(&b"q"[..]));
+        assert_eq!(get(b"user.c").as_deref(), Some(&b""[..]));
+        let out = File::open(&t.0).unwrap();
+        assert_eq!(sys::get_xattr(&out, b"outside", b"user.x").unwrap(), None);
+        let want = [Code::Xattr, Code::NoSuchPath, Code::BadName, Code::Xattr];
+        assert_eq!(codes(&r), (want.to_vec(), vec![Code::DeviceGone]));
+        assert_eq!(r.counts.xattrs, 2);
+    }
+
+    #[test]
+    fn a_list_full_of_equals_signs_is_no_work_to_speak_of() {
+        let own = |names: &[&str]| -> Vec<Vec<u8>> {
+            names.iter().map(|n| n.as_bytes().to_vec()).collect()
+        };
+        let attrs = |names: &[&str]| -> Vec<Xattr> {
+            own(names).into_iter().map(|n| (n, Vec::new())).collect()
+        };
+        let list = attrs(&["a=b=c", "d", "d=e", "f-", "f=g", "h"]);
+        let has = own(&["a", "a=b", "a=b=c", "d", "f", "f=", "h", "x", "a="]);
+        assert_eq!(cut_of(&list, has), own(&["a", "a=b", "f"]));
+
+        // As many short names as a block can have, over and over.  With a
+        // search for each `=` this took minutes.
+        let list: Vec<Xattr> = (0..16_000).map(|_| (b"a.=".to_vec(), Vec::new())).collect();
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert_eq!(cut_of(&list, own(&["a.", "b"])), own(&["a."]));
+        }
+        let took = start.elapsed();
+        assert!(took.as_secs() < 10, "{took:?}");
+    }
+
+    #[test]
+    fn directory_times_are_the_backups_whatever_was_made_in_them() {
+        let name = "meta::tests::directory_times_are_the_backups_whatever_was_made_in_them";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&t);
+        let top = target.path.clone();
+        fs::create_dir_all(top.join("a/b")).unwrap();
+        fs::write(top.join("a/now-a-file"), b"").unwrap();
+        let mut later = Later::default();
+        let at = |sec| Time { sec, nsec: 9 };
+        for (p, s) in [(".", 1), ("a", 2), ("a/b", 3), ("a/now-a-file", 4)] {
+            assert!(later.dir(rel(p), at(s + 10), at(s)));
+        }
+        let access = acl("u::7,u:5:7,g::5,m::7,o::0");
+        let value = acl::to_kernel(&access, &Ids::default()).unwrap();
+        let named = Acls {
+            access,
+            ..Acls::default()
+        };
+        assert!(later.acls(&rel("a"), named));
+        // Its mode is given by the ACL then.
+        let mode = fs::Permissions::from_mode(0o770);
+        fs::set_permissions(top.join("a"), mode).unwrap();
+        let values = vec![(acl::DEFAULT.to_vec(), value)];
+        let values = Acls {
+            values,
+            ..Acls::default()
+        };
+        assert!(later.acls(&rel("a/b"), values));
+        let mut r = Report::default();
+        let mut names = Names::default();
+        finish(&mut target, &later, &mut names, &mut r).unwrap();
+        for (p, s) in [("", 1), ("a", 2), ("a/b", 3)] {
+            let m = fs::metadata(top.join(p)).unwrap();
+            let got = (m.mtime(), m.mtime_nsec(), m.atime());
+            assert_eq!(got, (s, 9, s + 10), "{p:?}");
+        }
+        assert_eq!(codes(&r), (vec![Code::Times], vec![]));
+        assert_eq!(r.counts.acls, 2);
+        let dir = File::open(top.join("a")).unwrap();
+        assert!(sys::get_xattr(&dir, b"", acl::ACCESS).unwrap().is_some());
+        assert!(sys::get_xattr(&dir, b"b", acl::DEFAULT).unwrap().is_some());
+    }
+}

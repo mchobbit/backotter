@@ -1,0 +1,1617 @@
+//! star's archives (`H=exustar`): POSIX tar with pax records, star's own
+//! sparse map, xattr and ACL records, the whole archive through bzip2 or
+//! not compressed.  docs/design/mondo-unpack.md, "star sets".  The records
+//! archive on the first medium (`images/all.tar.gz`, GNU tar's) is read by
+//! the same header code.
+
+use crate::codec::{self, Codec, STREAM_MAX, Tools, Unpack};
+use crate::entry::{AclEntry, Entry, Kind, PATH_MAX, RelPath, Time, Xattr, show};
+use crate::lists::acl_entry;
+use crate::report::Code;
+use crate::set::{
+    DataEnd, DataError, DataSink, Marks, NamesByPath, SetDamage, SetEnd, SetReader, Step,
+};
+use crate::source::{Range, Source};
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{self, BufReader, ErrorKind, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The most one file's pax records may take: Linux allows 64 KiB a value.
+pub const PAX_MAX: u64 = 16 << 20;
+/// The most entries of a sparse file's map (it comes whole before the data,
+/// so it is held): 16 bytes each.  A file with more is reported, not made.
+pub const MAP_MAX: usize = 4 << 20;
+
+const BLOCK: usize = 512;
+/// The most unknown keywords, and doubtful links, named in the notes.
+const NOTED_MAX: usize = 100;
+
+/// A plain tar, or one coming out of a decompressor.
+pub enum Input {
+    Plain(Box<dyn Read>),
+    Packed(Box<dyn Unpack>),
+}
+
+/// The names of a set as its file list has them.
+type Names = dyn FnOnce() -> Result<Vec<Vec<u8>>, String>;
+
+pub struct Reader {
+    input: Input,
+    /// In the tar itself, not in a compressed file that holds it.
+    pos: u64,
+    /// How much of the set file has been read, where `open` counts it.
+    read: Option<Arc<AtomicU64>>,
+    /// Of the last member, still ahead in the input.
+    left: u64,
+    data: Option<Body>,
+    /// Records before the next member's own header.
+    pax: Pax,
+    /// Why the input gave no more; it's never asked again.
+    broken: Option<String>,
+    /// What to say before the entry it is about.
+    ready: VecDeque<Step>,
+    names: Option<Box<Names>>,
+    /// `names`' answer, sorted.
+    listed: Option<Vec<Vec<u8>>>,
+    locale: Locale,
+    files: NamesByPath,
+    /// Symlinks whose target may have been cut, were the locale such.
+    doubtful: Vec<String>,
+    unknown: BTreeSet<String>,
+}
+
+/// The reader for a star set, whose bytes are SRC: compressed or not is
+/// told by them alone, since the set's name says what the user chose, and
+/// star always used bzip2.
+///
+/// # Errors
+///
+/// It can't be read, or the program for it can't be started.
+pub fn open(src: Arc<dyn Source>, tools: &Tools) -> Result<Reader, SetDamage> {
+    let damage = |e: io::Error| SetDamage {
+        offset: 0,
+        text: e.to_string(),
+    };
+    let read = Arc::new(AtomicU64::new(0));
+    let src: Arc<dyn Source> = Arc::new(Counted {
+        src,
+        read: read.clone(),
+    });
+    let range = Range::whole(src);
+    let mut head = [0; 9];
+    let n = range.peek(0, &mut head).map_err(damage)?;
+    let input = match Codec::from_magic(&head[..n]) {
+        Some(c) => Input::Packed(codec::open(c, range, tools, STREAM_MAX).map_err(damage)?),
+        None => Input::Plain(Box::new(BufReader::with_capacity(64 << 10, range))),
+    };
+    let mut r = Reader::new(input);
+    r.read = Some(read);
+    Ok(r)
+}
+
+/// Remembers how far it has been read, whoever reads it.
+struct Counted {
+    src: Arc<dyn Source>,
+    read: Arc<AtomicU64>,
+}
+
+impl Source for Counted {
+    fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+        let n = self.src.read_at(buf, pos)?;
+        // The look for zeros at the end comes first and isn't progress; it
+        // goes backwards, so the last read says where it is.
+        self.read
+            .store(pos.saturating_add(n as u64), Ordering::Relaxed);
+        Ok(n)
+    }
+    fn size(&self) -> u64 {
+        self.src.size()
+    }
+}
+
+enum Body {
+    Plain(u64),
+    /// Offset and length of each region with data, and the whole length.
+    Sparse(Vec<(u64, u64)>, u64),
+}
+
+/// How star turned names into UTF-8 for its pax records, as far as the
+/// members so far have shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Locale {
+    Unknown,
+    /// Unchanged.
+    Utf8,
+    /// The C locale's: cut at the first byte that isn't ASCII.
+    Cuts,
+}
+
+impl Reader {
+    pub fn new(input: Input) -> Self {
+        Self {
+            input,
+            pos: 0,
+            read: None,
+            left: 0,
+            data: None,
+            pax: Pax::default(),
+            broken: None,
+            ready: VecDeque::new(),
+            names: None,
+            listed: None,
+            locale: Locale::Unknown,
+            files: NamesByPath::default(),
+            doubtful: Vec::new(),
+            unknown: BTreeSet::new(),
+        }
+    }
+
+    /// Where to look up a name the archive doesn't have whole.  NAMES is
+    /// called once, and only if there is such a name.
+    #[must_use]
+    pub fn with_names(mut self, names: Box<Names>) -> Self {
+        self.names = Some(names);
+        self
+    }
+
+    fn damage(&self, text: impl Into<String>) -> SetDamage {
+        SetDamage {
+            offset: self.pos,
+            text: text.into(),
+        }
+    }
+
+    /// Fills BUF, as far as there is input.
+    fn get(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        if let Some(e) = &self.broken {
+            return Err(e.clone());
+        }
+        let from: &mut dyn Read = match &mut self.input {
+            Input::Plain(r) => r,
+            Input::Packed(r) => r,
+        };
+        let mut n = 0;
+        while n < buf.len() {
+            match from.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    // What came just before it is lost, and with it the
+                    // place in the archive.
+                    self.broken = Some(e.to_string());
+                    return Err(e.to_string());
+                }
+            }
+        }
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    /// A whole block; `None` at the input's end.
+    fn block(&mut self) -> Result<Option<[u8; BLOCK]>, SetDamage> {
+        let mut b = [0; BLOCK];
+        let at = self.pos;
+        let text = match self.get(&mut b) {
+            Ok(0) => return Ok(None),
+            Ok(BLOCK) => return Ok(Some(b)),
+            Ok(_) => self.why("the archive ends within a header"),
+            Err(e) => e,
+        };
+        Err(SetDamage { offset: at, text })
+    }
+
+    /// The input ended too soon: a decompressor may know why.
+    fn why(&mut self, text: &str) -> String {
+        let nothing = Input::Plain(Box::new(io::empty()));
+        let why = match std::mem::replace(&mut self.input, nothing) {
+            Input::Packed(r) => r.finish().err(),
+            Input::Plain(_) => None,
+        };
+        let why = why.unwrap_or_else(|| text.into());
+        self.broken = Some(why.clone());
+        why
+    }
+
+    /// LEN bytes of a member's records.
+    fn records(&mut self, len: u64) -> Result<Vec<u8>, SetDamage> {
+        if len > PAX_MAX {
+            return Err(self.damage(format!("{len} bytes of records for one file")));
+        }
+        let mut all = Vec::new();
+        let mut buf = [0; 4096];
+        while self.left > 0 {
+            let n = usize::try_from(self.left).map_or(buf.len(), |l| l.min(buf.len()));
+            match self.get(&mut buf[..n]) {
+                Ok(k) if k == n => all.extend_from_slice(&buf[..n]),
+                Ok(_) => {
+                    let text = self.why("the archive ends within a file's records");
+                    return Err(self.damage(text));
+                }
+                Err(e) => return Err(self.damage(e)),
+            }
+            self.left -= n as u64;
+        }
+        all.truncate(usize::try_from(len).unwrap_or(0));
+        Ok(all)
+    }
+
+    /// Passes over what is left of the last member.
+    fn skip(&mut self) -> Result<(), SetDamage> {
+        let mut buf = vec![0; if self.left > 0 { 64 << 10 } else { 0 }];
+        while self.left > 0 {
+            let n = usize::try_from(self.left).map_or(buf.len(), |l| l.min(buf.len()));
+            match self.get(&mut buf[..n]) {
+                Ok(k) if k == n => self.left -= n as u64,
+                Ok(_) => {
+                    let text = self.why("the archive ends within a file's data");
+                    return Err(self.damage(text));
+                }
+                Err(e) => return Err(self.damage(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The first zero block has been read.
+    fn end(&mut self) -> Result<Step, SetDamage> {
+        let mut notes = Vec::new();
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            match self.get(&mut buf) {
+                Ok(0) => break,
+                Ok(n) if buf[..n].iter().all(|&b| b == 0) => {}
+                Ok(_) if notes.is_empty() => {
+                    notes.push("other data follow the archive's end; they weren't read".into());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(self.damage(e)),
+            }
+        }
+        let nothing = Input::Plain(Box::new(io::empty()));
+        if let Input::Packed(r) = std::mem::replace(&mut self.input, nothing) {
+            match r.finish() {
+                Ok(tail) if tail.zeros > 0 => {
+                    notes.push("zeros follow the compressed archive".into());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(self.damage(e)),
+            }
+        }
+        for k in &self.unknown {
+            notes.push(format!(
+                "the archive has \"{k}\" records, which bko-mondo doesn't use"
+            ));
+        }
+        if self.locale == Locale::Cuts {
+            for name in &self.doubtful {
+                notes.push(format!(
+                    "{name}: star cut other names in this set at a letter that isn't ASCII, and \
+                     may have cut this link's target too"
+                ));
+            }
+        }
+        Ok(Step::End(SetEnd {
+            split_links: Vec::new(),
+            notes,
+        }))
+    }
+
+    /// The name (or link target) a header has as FIELD, WHOLE or cut to its
+    /// field, and as PAX in its records.  LIST: the set's file list has it.
+    ///
+    /// star writes the raw bytes in the header, and turns them into UTF-8 for
+    /// the record, which goes wrong in any other locale.  So a whole header
+    /// wins where it has a byte that isn't ASCII.
+    fn name(
+        &mut self,
+        field: Vec<u8>,
+        whole: bool,
+        pax: Option<Vec<u8>>,
+        list: bool,
+    ) -> Result<Vec<u8>, String> {
+        let Some(pax) = pax else { return Ok(field) };
+        let odd = !field.is_ascii();
+        // The record against the header's own bytes, where they tell.
+        if odd {
+            if pax.starts_with(&field) {
+                self.locale = Locale::Utf8;
+            } else if field.starts_with(&pax) {
+                self.locale = Locale::Cuts;
+            }
+        }
+        if whole {
+            return Ok(if odd { field } else { pax });
+        }
+        if list {
+            if let Some(name) = self.look_up(&field, &pax)? {
+                return Ok(name);
+            }
+        }
+        if odd && !pax.starts_with(&field) {
+            return Err("star didn't store its name whole, and the file list doesn't tell".into());
+        }
+        Ok(pax)
+    }
+
+    /// The one name of the file list that star would have stored as FIELD
+    /// and PAX.  `None` if there is none (or no list).
+    fn look_up(&mut self, field: &[u8], pax: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if self.listed.is_none() {
+            let mut names = self.names.take().and_then(|f| f().ok());
+            if let Some(n) = &mut names {
+                n.sort_unstable();
+                n.dedup();
+            }
+            self.listed = Some(names.unwrap_or_default());
+        }
+        let listed = self.listed.as_deref().unwrap_or_default();
+        // A directory has a slash in the archive, and none in the list.
+        let bare = |n: &[u8]| n.strip_suffix(b"/").unwrap_or(n).to_vec();
+        let (field, whole) = (bare(field), bare(pax));
+        let has = |n: &[u8]| listed.binary_search_by(|l| l.as_slice().cmp(n)).is_ok();
+        let mut found: Vec<Vec<u8>> = Vec::new();
+        if has(&whole) && whole.starts_with(&field) {
+            if self.locale == Locale::Utf8 {
+                return Ok(Some(whole));
+            }
+            found.push(whole.clone());
+        }
+        // Cut: the header has more than PAX, or what follows PAX in the real
+        // name isn't ASCII.
+        let (first, same) = if pax.len() < field.len() && field.starts_with(pax) {
+            (field.clone(), field.len())
+        } else {
+            ([pax, &[0x80]].concat(), pax.len())
+        };
+        let from = listed.partition_point(|l| *l < first);
+        let cut = listed[from..]
+            .iter()
+            .take_while(|l| l.starts_with(&first[..same]));
+        found.extend(cut.take(2).cloned());
+        // Latin-1 turned into UTF-8.
+        if let Some(raw) = latin1(&whole).filter(|r| *r != whole && has(r)) {
+            found.push(raw);
+        }
+        found.dedup();
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            _ => Err("star may have cut its name, and several in the file list fit".into()),
+        }
+    }
+
+    /// The member whose header is B: what to say of it, in order, in
+    /// `ready`.
+    fn member(&mut self, h: &Header) -> Result<(), SetDamage> {
+        let mut pax = std::mem::take(&mut self.pax);
+        let size = match h.kind {
+            // star ignores their size field.
+            b'2'..=b'6' => 0,
+            _ => pax.size.unwrap_or(h.size),
+        };
+        self.left = padded(size).ok_or_else(|| self.damage("a header with an impossible size"))?;
+        self.data = None;
+
+        let named = match pax.long_name.take() {
+            Some(n) => Ok(n),
+            None => self.name(h.name.clone(), h.whole, pax.path.take(), true),
+        };
+        let name = match &named {
+            Ok(n) => n.clone(),
+            Err(_) => h.name.clone(),
+        };
+        let skipped = |code, text: String| Step::Skipped {
+            name: name.clone(),
+            code,
+            text,
+        };
+        let path = match named.and_then(|n| RelPath::clean(&n)) {
+            Ok(p) => p,
+            Err(e) => {
+                self.ready.push_back(skipped(Code::BadName, e));
+                return Ok(());
+            }
+        };
+        let marks = Marks {
+            mode: h.mode,
+            uid: pax.uid.unwrap_or(h.uid),
+            gid: pax.gid.unwrap_or(h.gid),
+            mtime: pax.mtime.unwrap_or(Time {
+                sec: h.mtime,
+                nsec: 0,
+            }),
+        };
+        let kind = self.kind(h, &mut pax, size, &path)?;
+        let kind = kind.and_then(|(kind, length)| {
+            let file = match &kind {
+                Kind::HardLink { to } => {
+                    let file = self.files.link(path.clone(), to, marks);
+                    file.map_err(|e| (Code::LinkTarget, e))?
+                }
+                _ => self.files.member(path.clone(), marks),
+            };
+            Ok((kind, length, file))
+        });
+        let (kind, length, file) = match kind {
+            Ok(k) => k,
+            Err((code, text)) => {
+                // The links that follow may mean this one, not an earlier file.
+                self.files.skipped(path, marks);
+                self.ready.push_back(skipped(code, text));
+                return Ok(());
+            }
+        };
+        let mut acl = |text: Option<Vec<u8>>, what: &str| {
+            let text = text.unwrap_or_default();
+            let entries: Result<Vec<_>, _> = text
+                .split(|&b| b == b',')
+                .filter(|e| !e.is_empty())
+                .map(acl_entry)
+                .collect();
+            entries.unwrap_or_else(|e| {
+                let text = format!("its {what} in the archive makes no sense: {e}");
+                self.ready.push_back(skipped(Code::Acl, text));
+                Vec::<AclEntry>::new()
+            })
+        };
+        let acl_access = acl(pax.access, "ACL");
+        let acl_default = acl(pax.default, "default ACL");
+        if pax.nfs4 {
+            let text = "an NFSv4 ACL, which Linux can't set";
+            self.ready.push_back(skipped(Code::Acl, text.into()));
+        }
+        self.ready.push_back(Step::Entry(Box::new(Entry {
+            path,
+            kind,
+            file: Some(file),
+            has_data: false,
+            uid: marks.uid,
+            gid: marks.gid,
+            mode: marks.mode,
+            mtime: marks.mtime,
+            atime: pax.atime,
+            xattrs: pax.xattrs,
+            acl_access,
+            acl_default,
+            size: length,
+        })));
+        Ok(())
+    }
+
+    /// The member's kind and a file's length, or why it gives no file.
+    /// The outer error is damage to the archive.
+    #[allow(clippy::type_complexity)]
+    fn kind(
+        &mut self,
+        h: &Header,
+        pax: &mut Pax,
+        size: u64,
+        path: &RelPath,
+    ) -> Result<Result<(Kind, Option<u64>), (Code, String)>, SetDamage> {
+        if pax.gnu_sparse {
+            let text = "a sparse file of GNU tar's kind, which star doesn't make";
+            return Ok(Err((Code::Unsupported, text.into())));
+        }
+        let major = pax.major.unwrap_or(h.major);
+        let minor = pax.minor.unwrap_or(h.minor);
+        Ok(Ok(match h.kind {
+            // Before POSIX a directory was a file with a slash.
+            0 if h.name.ends_with(b"/") => (Kind::Dir, None),
+            0 | b'0' | b'7' => {
+                self.data = Some(Body::Plain(size));
+                (Kind::File, Some(size))
+            }
+            b'S' => {
+                let real = pax.realsize.unwrap_or(h.realsize);
+                match self.map(h, size, real)? {
+                    Ok(map) => {
+                        self.data = Some(Body::Sparse(map, real));
+                        (Kind::File, Some(real))
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            b'1' | b'2' => {
+                let hard = h.kind == b'1';
+                let got = match pax.long_link.take() {
+                    Some(l) => Ok(l),
+                    None => self.name(h.link.clone(), h.link_whole, pax.linkpath.take(), hard),
+                };
+                let to = match got {
+                    Ok(t) if hard => match RelPath::clean(&t) {
+                        Ok(to) => return Ok(Ok((Kind::HardLink { to }, None))),
+                        Err(e) => Err(format!("a hard link to {e}")),
+                    },
+                    Ok(t) if t.is_empty() || t.contains(&0) || t.len() >= PATH_MAX => {
+                        Err("a symbolic link with an impossible target".into())
+                    }
+                    Ok(t) => Ok(t),
+                    Err(e) => Err(format!("a link: {e} (of its target)")),
+                };
+                let target = match to {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Err((Code::BadName, e))),
+                };
+                if !h.link_whole && target.is_ascii() && self.doubtful.len() < NOTED_MAX {
+                    self.doubtful.push(path.show());
+                }
+                (Kind::Symlink { target }, None)
+            }
+            b'3' => (Kind::Char { major, minor }, None),
+            b'4' => (Kind::Block { major, minor }, None),
+            b'5' => (Kind::Dir, None),
+            b'6' => (Kind::Fifo, None),
+            t => {
+                let text = format!("a member of an unknown type (\"{}\")", show(&[t]));
+                return Ok(Err((Code::Unsupported, text)));
+            }
+        }))
+    }
+
+    /// A sparse file's map: the blocks after its header, counted in SIZE.
+    /// The header itself has room for some of it, but star leaves that
+    /// empty for `exustar`, and says there that nothing follows.
+    #[allow(clippy::type_complexity)]
+    fn map(
+        &mut self,
+        h: &Header,
+        size: u64,
+        real: u64,
+    ) -> Result<Result<Vec<(u64, u64)>, (Code, String)>, SetDamage> {
+        let bad = |t: &str| {
+            Ok(Err((
+                Code::DataDamaged,
+                format!("a sparse file whose map {t}"),
+            )))
+        };
+        if h.gnu || h.odd_map {
+            // Where its data end can't be told for certain either.
+            return Err(self.damage("a sparse file of a kind Mondo's star doesn't make"));
+        }
+        let mut map: Vec<(u64, u64)> = Vec::new();
+        let (mut at, mut sum) = (0u64, 0u64);
+        let (mut more, mut open) = (true, true);
+        while more {
+            if self.left < BLOCK as u64 {
+                return bad("is longer than its data");
+            }
+            let Some(b) = self.block()? else {
+                let text = self.why("the archive ends within a sparse file's map");
+                return Err(self.damage(text));
+            };
+            self.left -= BLOCK as u64;
+            more = b[504] == b'1';
+            for e in b[..504].chunks_exact(24) {
+                let (Some(off), Some(len)) = (unsigned(&e[..12]), unsigned(&e[12..])) else {
+                    return bad("has something else in a number's place");
+                };
+                if (off, len) == (0, 0) {
+                    open = false;
+                }
+                if !open {
+                    break;
+                }
+                if off < at || off.checked_add(len).is_none_or(|end| end > real) {
+                    return bad("makes no sense");
+                }
+                at = off + len;
+                sum += len;
+                if map.len() == MAP_MAX {
+                    let text = format!("a sparse file in more than {MAP_MAX} pieces");
+                    return Ok(Err((Code::Unsupported, text)));
+                }
+                map.push((off, len));
+            }
+        }
+        // SIZE has the map's blocks in it; what is left is padded.
+        if padded(sum) != Some(self.left) || sum > size {
+            return bad("doesn't fit its data");
+        }
+        Ok(Ok(map))
+    }
+
+    /// LEN bytes of the member's data into OUT.
+    fn push(&mut self, mut len: u64, out: &mut dyn DataSink) -> Result<(), DataError> {
+        let mut buf = vec![0; if len > 0 { 64 << 10 } else { 0 }];
+        while len > 0 {
+            let n = usize::try_from(len).map_or(buf.len(), |l| l.min(buf.len()));
+            let got = self.get(&mut buf[..n]).map_err(DataError::Bad)?;
+            self.left -= got as u64;
+            len -= got as u64;
+            out.data(&buf[..got])?;
+            if got < n {
+                let text = self.why("the archive ends within the file's data");
+                return Err(DataError::Bad(text));
+            }
+        }
+        Ok(())
+    }
+
+    /// The records of one 'x' or 'g' header.
+    fn pax_records(&mut self, mut b: &[u8], global: bool) -> Result<(), String> {
+        while !b.is_empty() {
+            let (key, value, rest) = record(b).ok_or("a file's records make no sense")?;
+            b = rest;
+            if global {
+                // About the archive, but for the ones a member can have.
+                if !KNOWN_GLOBAL.iter().any(|k| key.starts_with(k)) {
+                    self.note_unknown(key);
+                }
+            } else if !self.pax.set(key, value)? {
+                self.note_unknown(key);
+            }
+        }
+        Ok(())
+    }
+
+    fn note_unknown(&mut self, key: &[u8]) {
+        if self.unknown.len() < NOTED_MAX {
+            self.unknown.insert(show(&key[..key.len().min(100)]));
+        }
+    }
+}
+
+impl SetReader for Reader {
+    fn step(&mut self) -> Result<Step, SetDamage> {
+        loop {
+            if let Some(s) = self.ready.pop_front() {
+                return Ok(s);
+            }
+            self.skip()?;
+            let at = self.pos;
+            let Some(b) = self.block()? else {
+                let text = self.why("the archive ends without its end block");
+                return Err(self.damage(text));
+            };
+            if b.iter().all(|&b| b == 0) {
+                return self.end();
+            }
+            let h = header(&b).map_err(|text| SetDamage {
+                offset: at,
+                text: text.into(),
+            })?;
+            match h.kind {
+                b'x' | b'X' | b'g' | b'L' | b'K' | b'V' => {
+                    self.left = padded(h.size)
+                        .ok_or_else(|| self.damage("a header with an impossible size"))?;
+                }
+                _ => {
+                    self.member(&h)?;
+                    continue;
+                }
+            }
+            if h.kind == b'V' {
+                continue;
+            }
+            let records = self.records(h.size)?;
+            match h.kind {
+                b'L' => self.pax.long_name = Some(until_nul(&records).to_vec()),
+                b'K' => self.pax.long_link = Some(until_nul(&records).to_vec()),
+                kind => {
+                    self.pax.bytes += h.size;
+                    if self.pax.bytes > PAX_MAX {
+                        return Err(self.damage("too many records for one file"));
+                    }
+                    self.pax_records(&records, kind == b'g')
+                        .map_err(|text| SetDamage { offset: at, text })?;
+                }
+            }
+        }
+    }
+
+    fn data(&mut self, out: &mut dyn DataSink) -> Result<DataEnd, DataError> {
+        let bytes = match self.data.take() {
+            None => return Err(DataError::Bad("no data left to read".into())),
+            Some(Body::Plain(size)) => {
+                self.push(size, out)?;
+                size
+            }
+            Some(Body::Sparse(map, real)) => {
+                let mut at = 0;
+                for (off, len) in map {
+                    if off > at {
+                        out.hole(off - at)?;
+                    }
+                    self.push(len, out)?;
+                    at = off + len;
+                }
+                if real > at {
+                    out.hole(real - at)?;
+                }
+                real
+            }
+        };
+        Ok(DataEnd {
+            bytes,
+            zero_tail: false,
+            // tar sums its headers only; bzip2 sums all of it.
+            unsummed: matches!(self.input, Input::Plain(_)),
+        })
+    }
+
+    fn offset(&self) -> u64 {
+        match &self.read {
+            Some(n) => n.load(Ordering::Relaxed),
+            None => self.pos,
+        }
+    }
+}
+
+fn padded(size: u64) -> Option<u64> {
+    size.checked_next_multiple_of(BLOCK as u64)
+}
+
+fn until_nul(b: &[u8]) -> &[u8] {
+    b.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+/// The bytes a name had, if it was Latin-1 before it was made UTF-8.
+fn latin1(name: &[u8]) -> Option<Vec<u8>> {
+    let s = std::str::from_utf8(name).ok()?;
+    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
+}
+
+/// One header block, its numbers read.
+#[allow(clippy::struct_excessive_bools)]
+struct Header {
+    kind: u8,
+    /// Prefix and name together.
+    name: Vec<u8>,
+    /// False where `name` may be only the first 100 bytes.
+    whole: bool,
+    link: Vec<u8>,
+    link_whole: bool,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: i64,
+    major: u32,
+    minor: u32,
+    /// Of a sparse file.
+    realsize: u64,
+    /// Some of its map, or of something else, is in the header.
+    odd_map: bool,
+    /// GNU tar's own form, which has no prefix.
+    gnu: bool,
+}
+
+fn header(b: &[u8; BLOCK]) -> Result<Header, &'static str> {
+    const ODD: &str = "a tar header with something else in a number's place";
+    let sum = octal(&b[148..156]).ok_or("not a tar header")?;
+    let own = |i: usize| (148..156).contains(&i);
+    let add = |total: i64, (i, &c): (usize, &u8)| total + if own(i) { 32 } else { i64::from(c) };
+    let unsigned_sum = b.iter().enumerate().fold(0, add);
+    // Old tars added signed bytes; star takes both.
+    let high = b.iter().enumerate().filter(|&(i, &c)| c >= 128 && !own(i));
+    let signed_sum = unsigned_sum - 256 * i64::try_from(high.count()).unwrap_or(0);
+    if sum != unsigned_sum && sum != signed_sum {
+        return Err("not a tar header (its checksum is wrong)");
+    }
+    let small = |r: std::ops::Range<usize>| {
+        let v = unsigned(&b[r]).and_then(|v| u32::try_from(v).ok());
+        v.ok_or(ODD)
+    };
+    let kind = b[156];
+    let gnu = &b[257..263] == b"ustar ";
+    let sparse = kind == b'S';
+    let field = until_nul(&b[..100]);
+    // star's prefix has 131 bytes, the last always 0, then come times where
+    // POSIX's goes on.  Up to the first NUL is right for both.
+    let prefix = if &b[257..263] == b"ustar\0" && !sparse {
+        until_nul(&b[345..500])
+    } else {
+        &[]
+    };
+    let name = if prefix.is_empty() {
+        field.to_vec()
+    } else {
+        [prefix, b"/", field].concat()
+    };
+    let link = until_nul(&b[157..257]);
+    let device = matches!(kind, b'3' | b'4');
+    Ok(Header {
+        kind,
+        name,
+        whole: !prefix.is_empty() || field.len() < 100,
+        link: link.to_vec(),
+        link_whole: link.len() < 100,
+        // Some tars leave the file's type in it.
+        mode: small(100..108)? & 0o7777,
+        uid: small(108..116)?,
+        gid: small(116..124)?,
+        size: unsigned(&b[124..136]).ok_or(ODD)?,
+        mtime: number(&b[136..148]).ok_or(ODD)?,
+        major: if device { small(329..337)? } else { 0 },
+        minor: if device { small(337..345)? } else { 0 },
+        realsize: if sparse && !gnu {
+            unsigned(&b[452..464]).ok_or(ODD)?
+        } else {
+            0
+        },
+        odd_map: sparse && (b[345] != 0 || b[355..452].iter().any(|&c| c != 0)),
+        gnu,
+    })
+}
+
+/// A number field: octal digits, or with the top bit of its first byte set,
+/// binary.  An empty one is 0.
+fn number(b: &[u8]) -> Option<i64> {
+    let (&first, rest) = b.split_first()?;
+    if first & 0x80 == 0 {
+        return octal(b);
+    }
+    // star extends a negative number's sign over the last 8 bytes, GNU tar
+    // over all.  Those 8 are right for both; the ones before say nothing.
+    if let Some((high, low)) = b.split_last_chunk::<8>() {
+        if !high.is_empty() {
+            let more = &high[1..];
+            let plain = first == 0x80 && more.iter().all(|&b| b == 0);
+            let negative = first == 0xff && more.iter().all(|&b| b == 0xff);
+            return (plain || negative).then(|| i64::from_be_bytes(*low));
+        }
+    }
+    let mut v = i64::from(first & 0x7f);
+    for &b in rest {
+        v = v << 8 | i64::from(b);
+    }
+    Some(v)
+}
+
+fn unsigned(b: &[u8]) -> Option<u64> {
+    number(b).and_then(|v| u64::try_from(v).ok())
+}
+
+fn octal(b: &[u8]) -> Option<i64> {
+    let b = b.trim_ascii_start();
+    let digits = b.iter().take_while(|c| (b'0'..=b'7').contains(c)).count();
+    let (digits, rest) = b.split_at(digits);
+    if !rest.iter().all(|c| matches!(c, b' ' | 0)) {
+        return None;
+    }
+    // At most 12 digits, so 36 bits.
+    Some(digits.iter().fold(0, |v, c| v << 3 | i64::from(c - b'0')))
+}
+
+/// The next pax record, `LEN KEY=VALUE\n`: key, value, what follows.  Only
+/// LEN says where it ends: a value can hold anything.
+fn record(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let space = b.iter().take(20).position(|&c| c == b' ')?;
+    let len = usize::try_from(decimal(&b[..space])?).ok()?;
+    let (one, rest) = b.split_at_checked(len)?;
+    let one = one.get(space + 1..)?.strip_suffix(b"\n")?;
+    let eq = one.iter().position(|&c| c == b'=')?;
+    Some((&one[..eq], &one[eq + 1..], rest))
+}
+
+fn decimal(b: &[u8]) -> Option<u64> {
+    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// star prints a time's two parts as the kernel has them: `-2.500000000` is
+/// 1.5 s before 1970.
+fn time(b: &[u8]) -> Option<Time> {
+    let mut parts = b.splitn(2, |&c| c == b'.');
+    let whole = parts.next()?;
+    let (digits, negative) = match whole.strip_prefix(b"-") {
+        Some(d) => (d, true),
+        None => (whole, false),
+    };
+    let sec = i64::try_from(decimal(digits)?).ok()?;
+    let mut nsec = 0;
+    if let Some(f) = parts.next() {
+        if !f.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        for i in 0..9 {
+            nsec = nsec * 10 + f.get(i).map_or(0, |c| u32::from(c - b'0'));
+        }
+    }
+    Some(Time {
+        sec: if negative { -sec } else { sec },
+        nsec,
+    })
+}
+
+const KNOWN_GLOBAL: [&[u8]; 6] = [
+    b"SCHILY.release",
+    b"SCHILY.archtype",
+    b"SCHILY.volhdr.",
+    b"SCHILY.devminorbits",
+    b"hdrcharset",
+    b"comment",
+];
+
+/// Records that say nothing a restore needs.
+const PASSED_OVER: [&[u8]; 13] = [
+    b"ctime",
+    // The owner is taken by number.
+    b"uname",
+    b"gname",
+    b"comment",
+    b"charset",
+    b"hdrcharset",
+    b"SCHILY.dev",
+    b"SCHILY.ino",
+    b"SCHILY.nlink",
+    b"SCHILY.filetype",
+    b"SCHILY.tarfiletype",
+    b"SCHILY.devminorbits",
+    b"SCHILY.acl.type",
+];
+
+/// What the records before a member say of it.
+#[derive(Default)]
+struct Pax {
+    /// GNU tar's way, a member of its own.
+    long_name: Option<Vec<u8>>,
+    long_link: Option<Vec<u8>>,
+    path: Option<Vec<u8>>,
+    linkpath: Option<Vec<u8>>,
+    size: Option<u64>,
+    realsize: Option<u64>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    major: Option<u32>,
+    minor: Option<u32>,
+    mtime: Option<Time>,
+    atime: Option<Time>,
+    xattrs: Vec<Xattr>,
+    access: Option<Vec<u8>>,
+    default: Option<Vec<u8>>,
+    nfs4: bool,
+    gnu_sparse: bool,
+    /// All of it, for the limit.
+    bytes: u64,
+}
+
+impl Pax {
+    /// False for a keyword nothing here knows.
+    fn set(&mut self, key: &[u8], value: &[u8]) -> Result<bool, String> {
+        if let Some(name) = key.strip_prefix(b"SCHILY.xattr.") {
+            // An empty value is an empty attribute: star means it so.
+            self.xattrs.push((name.to_vec(), value.to_vec()));
+            return Ok(true);
+        }
+        if key.starts_with(b"GNU.sparse.") {
+            self.gnu_sparse = true;
+            return Ok(true);
+        }
+        let wrong = || format!("a \"{}\" record that makes no sense", show(key));
+        let set = !value.is_empty();
+        let big = || -> Result<Option<u64>, String> {
+            let v = decimal(value).filter(|&v| i64::try_from(v).is_ok());
+            if set {
+                v.map(Some).ok_or_else(wrong)
+            } else {
+                Ok(None)
+            }
+        };
+        let small = || -> Result<Option<u32>, String> {
+            big()?
+                .map(|v| u32::try_from(v).map_err(|_| wrong()))
+                .transpose()
+        };
+        let when = || -> Result<Option<Time>, String> {
+            if set {
+                time(value).map(Some).ok_or_else(wrong)
+            } else {
+                Ok(None)
+            }
+        };
+        match key {
+            // An empty one is a name cut at its first byte.
+            b"path" => self.path = Some(value.to_vec()),
+            b"linkpath" => self.linkpath = Some(value.to_vec()),
+            b"size" => self.size = big()?,
+            b"SCHILY.realsize" => self.realsize = big()?,
+            b"uid" => self.uid = small()?,
+            b"gid" => self.gid = small()?,
+            b"SCHILY.devmajor" => self.major = small()?,
+            b"SCHILY.devminor" => self.minor = small()?,
+            b"mtime" => self.mtime = when()?,
+            b"atime" => self.atime = when()?,
+            b"SCHILY.acl.access" => self.access = set.then(|| value.to_vec()),
+            b"SCHILY.acl.default" => self.default = set.then(|| value.to_vec()),
+            b"SCHILY.acl.ace" => self.nfs4 = set,
+            _ => return Ok(PASSED_OVER.contains(&key)),
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::codec::TOOL_DIRS;
+    use crate::entry::AclTag;
+    use crate::set::SinkError;
+    use std::path::Path;
+
+    /// A header, its checksum right, and nothing after it.
+    fn head(kind: u8, name: &[u8], size: usize) -> Vec<u8> {
+        let mut b = vec![0; BLOCK];
+        b[..name.len()].copy_from_slice(name);
+        b[100..108].copy_from_slice(b"0000644 ");
+        b[108..116].copy_from_slice(b"0000001 ");
+        b[116..124].copy_from_slice(b"0000002 ");
+        b[124..136].copy_from_slice(format!("{size:011o} ").as_bytes());
+        b[136..148].copy_from_slice(b"00000000012 ");
+        b[156] = kind;
+        b[257..265].copy_from_slice(b"ustar\x0000");
+        sum(&mut b);
+        b
+    }
+
+    fn sum(b: &mut [u8]) {
+        b[148..156].fill(b' ');
+        let sum: u32 = b[..BLOCK].iter().map(|&c| u32::from(c)).sum();
+        b[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    }
+
+    /// A member with its data, padded.
+    pub(crate) fn member(kind: u8, name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut b = head(kind, name, data.len());
+        b.extend(data);
+        b.resize(b.len().next_multiple_of(BLOCK), 0);
+        b
+    }
+
+    /// As `member`, with a time; a hard link's DATA are its target.
+    pub(crate) fn dated(kind: u8, name: &[u8], data: &[u8], mtime: u32) -> Vec<u8> {
+        let mut b = if kind == b'1' {
+            let mut b = head(kind, name, 0);
+            b[157..157 + data.len()].copy_from_slice(data);
+            b
+        } else {
+            member(kind, name, data)
+        };
+        b[136..148].copy_from_slice(format!("{mtime:011o} ").as_bytes());
+        sum(&mut b);
+        b
+    }
+
+    fn pax(records: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for (k, v) in records {
+            let more = k.len() + v.len() + 3;
+            let len = (1..9)
+                .map(|digits| more + digits)
+                .find(|n| n.to_string().len() + more == *n);
+            data.extend(format!("{} {k}=", len.unwrap()).bytes());
+            data.extend(*v);
+            data.push(b'\n');
+        }
+        member(b'x', b"././@PaxHeader", &data)
+    }
+
+    /// The end of a tar.
+    pub(crate) fn end() -> Vec<u8> {
+        vec![0; 2 * BLOCK]
+    }
+
+    fn plain(tar: Vec<u8>) -> Reader {
+        Reader::new(Input::Plain(Box::new(io::Cursor::new(tar))))
+    }
+
+    /// Data as they come: bytes, and how long each hole is.
+    #[derive(Default)]
+    struct Keep(Vec<u8>, Vec<(u64, u64)>);
+    impl DataSink for Keep {
+        fn data(&mut self, buf: &[u8]) -> Result<(), SinkError> {
+            self.0.extend(buf);
+            Ok(())
+        }
+        fn hole(&mut self, len: u64) -> Result<(), SinkError> {
+            self.1.push((self.0.len() as u64, len));
+            Ok(())
+        }
+    }
+
+    type Got = Vec<(Entry, Keep)>;
+    type Skips = Vec<(Vec<u8>, Code, String)>;
+
+    fn walk(mut r: Reader) -> (Got, Skips, Result<SetEnd, SetDamage>) {
+        let (mut got, mut skips) = (Vec::new(), Vec::new());
+        loop {
+            match r.step() {
+                Err(e) => return (got, skips, Err(e)),
+                Ok(Step::End(e)) => return (got, skips, Ok(e)),
+                Ok(Step::Skipped { name, code, text }) => skips.push((name, code, text)),
+                Ok(Step::Entry(e)) => {
+                    let mut keep = Keep::default();
+                    if e.kind == Kind::File {
+                        match r.data(&mut keep) {
+                            Ok(end) => {
+                                let holes: u64 = keep.1.iter().map(|h| h.1).sum();
+                                assert_eq!(end.bytes, keep.0.len() as u64 + holes);
+                                assert_eq!(e.size, Some(end.bytes));
+                            }
+                            // The next step has to fail as well.
+                            Err(_) => assert!(r.step().is_err()),
+                        }
+                    }
+                    got.push((*e, keep));
+                }
+            }
+        }
+    }
+
+    fn sound(r: Reader) -> (Got, SetEnd) {
+        let (got, skips, end) = walk(r);
+        assert!(skips.is_empty(), "{skips:?}");
+        (got, end.unwrap())
+    }
+
+    fn rel(s: &[u8]) -> RelPath {
+        RelPath::clean(s).unwrap()
+    }
+
+    fn lines(b: &[u8]) -> Vec<Vec<u8>> {
+        crate::lists::names(&mut &b[..]).unwrap()
+    }
+
+    #[test]
+    fn stars_own_archive_gives_the_tree_it_was_made_of() {
+        let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+        if tools.bzip2.is_none() {
+            eprintln!("skipped: bzip2 isn't installed");
+            return;
+        }
+        let set = include_bytes!("../tests/fixtures/star/tree.star.gz");
+        let src: Arc<dyn Source> = Arc::new(set.to_vec());
+        let r = open(src, &tools).unwrap();
+        let read = r.read.clone().unwrap();
+        let (got, end) = sound(r);
+        assert_eq!(read.load(Ordering::Relaxed), set.len() as u64);
+        assert_eq!(end, SetEnd::default());
+
+        let names = lines(include_bytes!("../tests/fixtures/star/tree.list"));
+        let found: Vec<_> = got.iter().map(|(e, _)| e.path.clone()).collect();
+        assert_eq!(found, names.iter().map(|n| rel(n)).collect::<Vec<_>>());
+
+        let get = |name: &[u8]| {
+            let path = rel(&[b"mnt/t/s/", name].concat());
+            let one = got.iter().find(|(e, _)| e.path == path);
+            one.unwrap_or_else(|| panic!("no {}", path.show()))
+        };
+        let e = &get(b"small").0;
+        assert_eq!((e.uid, e.gid, e.mode), (1, 4, 0o2755));
+        let when = Time {
+            sec: 1_580_702_706,
+            nsec: 123_456_789,
+        };
+        assert_eq!((e.mtime, e.atime), (when, Some(when)));
+        assert_eq!(get(b"small").1.0, b"hello\n");
+        let old = Time {
+            sec: -2,
+            nsec: 500_000_000,
+        };
+        assert_eq!(get(b"old").0.mtime, old);
+
+        // The sparse ones.
+        let Keep(data, holes) = &get(b"hole-both").1;
+        assert!(data.starts_with(b"data\0") && data.len() == 4096);
+        assert_eq!(holes, &[(0, 73 << 12), (4096, (1 << 20) - (74 << 12))]);
+        assert_eq!(get(b"all-hole").1.1, [(0, 5_000_000)]);
+        let Keep(data, holes) = &get(b"no-end-hole").1;
+        assert_eq!((&data[..], &holes[..]), (&b"12345"[..], &[(0, 65536)][..]));
+        let Keep(data, holes) = &get(b"regions").1;
+        assert_eq!(holes.len(), 49);
+        for i in 0..50 {
+            assert!(data[i * 4096..].starts_with(format!("r{i:02}").as_bytes()));
+        }
+
+        let d = [b'd'; 60];
+        let deep = [&d[..], b"/", &d, b"/file"].concat();
+        assert_eq!(get(&deep).1.0, b"split\n");
+        let target = [&b"/"[..], &d, b"/", &d, b"/", &d].concat();
+        assert_eq!(get(b"long-link").0.kind, Kind::Symlink { target });
+        let long = [b'n'; 150];
+        let to = rel(b"mnt/t/s/long-hard");
+        assert_eq!(get(&long).0.kind, Kind::HardLink { to });
+        assert_eq!(get(b"long-hard").1.0, b"long\n");
+        let to = rel(b"mnt/t/s/h1");
+        assert_eq!(get(b"h2").0.kind, Kind::HardLink { to });
+        let to = rel(b"mnt/t/s/l1");
+        assert_eq!(get(b"l2").0.kind, Kind::HardLink { to });
+        assert_eq!(get(b"fifo").0.kind, Kind::Fifo);
+        assert_eq!(get("café".as_bytes()).1.0, b"x\n");
+        assert_eq!(get(b"bad\xffx").1.0, b"y\n");
+
+        let mut xattrs = get(b"attrs").0.xattrs.clone();
+        xattrs.sort();
+        let x = |n: &[u8], v: &[u8]| (n.to_vec(), v.to_vec());
+        // `a=b` with value `q` can't be told from this.
+        let want = [
+            x(b"user.a", b"b=q"),
+            x(b"user.empty", b""),
+            x(b"user.nl", b"\n\0=\n"),
+        ];
+        assert_eq!(xattrs, want);
+
+        let e = &get(b"acl").0;
+        assert_eq!(e.acl_access.len(), 7);
+        assert_eq!(e.acl_access[1].who.as_deref(), Some(&b"daemon"[..]));
+        assert_eq!((e.acl_access[1].hint, e.acl_access[1].perm), (Some(1), 7));
+        assert_eq!(
+            (e.acl_access[2].hint, e.acl_access[2].tag),
+            (None, AclTag::User)
+        );
+        assert!(e.acl_default.is_empty());
+        let e = &get(b"dir").0;
+        assert_eq!((e.acl_access.len(), e.acl_default.len()), (0, 6));
+    }
+
+    const C_LOCALE: &[u8] = include_bytes!("../tests/fixtures/star/c-locale.star.none");
+    const C_LIST: &[u8] = include_bytes!("../tests/fixtures/star/c-locale.list");
+
+    #[test]
+    fn names_the_c_locale_cut_come_back_from_the_header_or_the_list() {
+        let names = lines(C_LIST);
+        let listed = names.clone();
+        let (got, _) = sound(plain(C_LOCALE.to_vec()).with_names(Box::new(move || Ok(listed))));
+        let found: Vec<_> = got.iter().map(|(e, _)| e.path.clone()).collect();
+        assert_eq!(found, names.iter().map(|n| rel(n)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_cut_name_without_a_list_is_said_to_be_one_where_it_shows() {
+        let (got, skips, end) = walk(plain(C_LOCALE.to_vec()));
+        assert!(end.is_ok());
+        assert_eq!((got.len(), skips.len()), (5, 1));
+        assert!(skips[0].0.starts_with("/mnt/t/s/é-nn".as_bytes()));
+        assert_eq!(skips[0].1, Code::BadName);
+    }
+
+    /// A long name that star cut, with LIST to look it up in.
+    fn looked_up(field: &[u8], path: &[u8], list: &[&[u8]]) -> Result<Vec<u8>, String> {
+        let tar = [
+            pax(&[("path", path)]),
+            member(b'0', &field[..100], b"x"),
+            end(),
+        ];
+        let list: Vec<_> = list.iter().map(|l| l.to_vec()).collect();
+        let r = plain(tar.concat()).with_names(Box::new(|| Ok(list)));
+        let (mut got, mut skips, end) = walk(r);
+        assert!(end.is_ok());
+        match got.pop() {
+            Some((e, _)) => Ok(e.path.bytes().to_vec()),
+            None => Err(skips.pop().unwrap().2),
+        }
+    }
+
+    #[test]
+    fn a_name_is_only_taken_from_the_list_when_just_one_fits() {
+        let n = "/".to_owned() + &"n".repeat(120);
+        let (a, b) = (format!("{n}é"), format!("{n}ü"));
+        let (n, a, b) = (n.as_bytes(), a.as_bytes(), b.as_bytes());
+        assert_eq!(looked_up(a, n, &[a, b"/x"]).unwrap(), a[1..]);
+        assert_eq!(looked_up(a, n, &[n, b"/x"]).unwrap(), n[1..]);
+        assert!(looked_up(a, n, &[a, b]).unwrap_err().contains("several"));
+        assert!(looked_up(a, n, &[a, n]).unwrap_err().contains("several"));
+        // Whole in the archive, whatever the list has.
+        assert_eq!(looked_up(a, a, &[a, b, n]).unwrap(), a[1..]);
+        assert_eq!(looked_up(a, a, &[]).unwrap(), a[1..]);
+        // Cut before the header's own end.
+        let early = format!("/é{}", "n".repeat(120)).into_bytes();
+        assert_eq!(looked_up(&early, b"/", &[&early]).unwrap(), early[1..]);
+        let other = format!("/é{}x", "n".repeat(119)).into_bytes();
+        assert!(looked_up(&early, b"/", &[&early, &other]).is_err());
+        assert!(looked_up(&early, b"/", &[b"/z"]).is_err());
+        // Latin-1's é, made UTF-8.
+        let raw = [&b"/"[..], &[b'n'; 120], b"\xe9"].concat();
+        assert_eq!(looked_up(&raw, a, &[&raw]).unwrap(), raw[1..]);
+    }
+
+    #[test]
+    fn a_long_target_is_doubted_where_star_cut_other_names() {
+        let target = [&b"/"[..], &[b't'; 120]].concat();
+        let link = |cut: bool| {
+            let mut h = head(b'2', b"link", 0);
+            h[157..257].copy_from_slice(&target[..100]);
+            sum(&mut h);
+            let name: &[u8] = if cut { b"caf" } else { "café".as_bytes() };
+            let tar = [
+                pax(&[("linkpath", &target)]),
+                h,
+                pax(&[("path", name)]),
+                member(b'0', "café".as_bytes(), b""),
+                end(),
+            ];
+            let (got, end) = sound(plain(tar.concat()));
+            assert_eq!(got[1].0.path, rel("café".as_bytes()));
+            end.notes.len()
+        };
+        assert_eq!((link(true), link(false)), (1, 0));
+    }
+
+    #[test]
+    fn an_archive_cut_anywhere_is_damaged_and_gives_what_came_before() {
+        let whole = sound(plain(
+            [
+                member(b'0', b"a", b"12345"),
+                member(b'0', b"b", b"6"),
+                end(),
+            ]
+            .concat(),
+        ))
+        .0;
+        let tar = [
+            member(b'0', b"a", b"12345"),
+            member(b'0', b"b", b"6"),
+            end(),
+        ]
+        .concat();
+        for n in 0..tar.len() {
+            let (got, _, end) = walk(plain(tar[..n].to_vec()));
+            // One zero block is an end.
+            assert_eq!(end.is_ok(), n >= 5 * BLOCK, "{n}");
+            for (g, w) in got.iter().zip(&whole) {
+                assert!(g.0 == w.0 && w.1.0.starts_with(&g.1.0));
+            }
+        }
+        // star's own, with every kind of record.
+        let ends = 1 + C_LOCALE.iter().rposition(|&b| b != 0).unwrap();
+        for n in (0..ends).step_by(13) {
+            assert!(walk(plain(C_LOCALE[..n].to_vec())).2.is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn no_flipped_bit_makes_it_panic() {
+        for i in (0..C_LOCALE.len()).step_by(3) {
+            let mut t = C_LOCALE.to_vec();
+            t[i] ^= 1 << (i % 8);
+            let (got, ..) = walk(plain(t));
+            assert!(got.len() <= 6);
+        }
+    }
+
+    #[test]
+    fn a_damaged_compressed_set_does_not_end_well() {
+        let tar = [member(b'0', b"a", b"12345"), end()].concat();
+        let read = |packed: Vec<u8>| {
+            let g = crate::gzip::Gunzip::new(io::Cursor::new(packed), 1 << 20);
+            walk(Reader::new(Input::Packed(Box::new(g))))
+        };
+        let mut packed = crate::gzip::tests::pack(&tar);
+        assert!(read(packed.clone()).2.is_ok());
+        // Its CRC is only known to be wrong after every member.
+        let at = packed.len() - 7;
+        packed[at] ^= 1;
+        let (got, _, end) = read(packed.clone());
+        assert_eq!(got.len(), 1);
+        assert!(end.unwrap_err().text.contains("CRC"));
+        packed.truncate(600);
+        assert!(read(packed).2.unwrap_err().text.contains("too soon"));
+    }
+
+    #[test]
+    fn numbers_are_read_in_every_form_star_writes() {
+        assert_eq!(number(b"0000644 "), Some(0o644));
+        assert_eq!(number(b"  12\0\0\0\0"), Some(0o12));
+        assert_eq!(number(&[0; 8]), Some(0));
+        assert_eq!(number(b"0008 "), None);
+        assert_eq!(number(b"12 3"), None);
+        assert_eq!(number(b"-1 "), None);
+        assert_eq!(number(b"\x80\0\0\0\xff\xff\xff\xff"), Some(0xffff_ffff));
+        assert_eq!(
+            number(b"\x80\0\0\0\xff\xff\xff\xff\xff\xff\xff\xfe"),
+            Some(-2)
+        );
+        assert_eq!(number(&[&[0xff; 11][..], &[0xfe]].concat()), Some(-2));
+        assert_eq!(number(b"\x80\0\0\0\0\0\0\x02\0\0\0\0"), Some(2 << 32));
+        assert_eq!(number(b"\x80\x01\0\0\0\0\0\0\0\0\0\0"), None);
+    }
+
+    #[test]
+    fn times_are_the_kernels_two_numbers() {
+        let t = |s: &str| time(s.as_bytes()).map(|t| (t.sec, t.nsec));
+        assert_eq!(t("12"), Some((12, 0)));
+        assert_eq!(t("12.5"), Some((12, 500_000_000)));
+        assert_eq!(t("-2.500000000"), Some((-2, 500_000_000)));
+        assert_eq!(t("1.0000000019"), Some((1, 1)));
+        for bad in ["", "-", "+1", "1.x", "1 ", "99999999999999999999"] {
+            assert_eq!(t(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn records_win_over_the_header_and_only_for_one_member() {
+        let acl = b"user::rw-,user:web1:r--:3000,group::r--,mask::r--,other::r--";
+        let records = pax(&[
+            ("uid", b"3000000"),
+            ("mtime", b"5.25"),
+            ("atime", b""),
+            ("path", b"/long/name"),
+            ("SCHILY.xattr.user.x", b"1\n=2\0"),
+            ("SCHILY.acl.access", acl),
+            ("SCHILY.fflags", b"immutable"),
+        ]);
+        let tar = [
+            records,
+            member(b'0', b"short", b"1"),
+            member(b'0', b"b", b""),
+            end(),
+        ];
+        let (got, end) = sound(plain(tar.concat()));
+        let e = &got[0].0;
+        assert_eq!((e.uid, e.gid), (3_000_000, 2));
+        assert_eq!((e.path.bytes(), e.atime), (&b"long/name"[..], None));
+        assert_eq!((e.mtime.sec, e.mtime.nsec), (5, 250_000_000));
+        assert_eq!(e.xattrs, [(b"user.x".to_vec(), b"1\n=2\0".to_vec())]);
+        assert_eq!(e.acl_access.len(), 5);
+        let e = &got[1].0;
+        assert_eq!((e.uid, e.mtime.sec, e.xattrs.len()), (1, 10, 0));
+        assert_eq!(end.notes.len(), 1);
+        assert!(end.notes[0].contains("SCHILY.fflags"));
+    }
+
+    #[test]
+    fn records_that_make_no_sense_are_damage() {
+        for bad in [
+            &b"5 a=b\n"[..],
+            b"7 a=b\n",
+            b"99999999999999999999999 a=b\n",
+            b"6 a=bx",
+            b"5 ab\n",
+            b"0 a=b\n",
+            b" a=b\n",
+            b"x",
+            b"8 uid=x\n",
+            b"14 uid=4294967296\n",
+            b"10 size=-1\n",
+            b"11 mtime=1.x\n",
+        ] {
+            let tar = [member(b'x', b"p", bad), member(b'0', b"a", b""), end()].concat();
+            assert!(walk(plain(tar)).2.is_err(), "{}", show(bad));
+        }
+        let huge = [
+            head(b'x', b"p", usize::try_from(PAX_MAX).unwrap() + 1),
+            end(),
+        ]
+        .concat();
+        assert!(
+            walk(plain(huge))
+                .2
+                .unwrap_err()
+                .text
+                .contains("for one file")
+        );
+        // Nor can many of them add up.
+        let one = pax(&[("SCHILY.xattr.user.x", &vec![b'x'; 6 << 20])]);
+        let tar = [&one[..], &one, &one, &member(b'0', b"a", b"")].concat();
+        assert!(walk(plain(tar)).2.unwrap_err().text.contains("too many"));
+    }
+
+    #[test]
+    fn an_acl_that_cannot_be_read_is_reported_and_the_file_still_comes() {
+        let tar = [
+            pax(&[
+                ("SCHILY.acl.access", b"user::rw-,what"),
+                ("SCHILY.acl.ace", b"x"),
+            ]),
+            member(b'0', b"a", b"1"),
+            end(),
+        ];
+        let (got, skips, _) = walk(plain(tar.concat()));
+        assert_eq!(got[0].1.0, b"1");
+        let codes: Vec<_> = skips.iter().map(|s| (&s.0[..], s.1)).collect();
+        assert_eq!(codes, [(&b"a"[..], Code::Acl), (b"a", Code::Acl)]);
+    }
+
+    /// A sparse file as star writes it.
+    fn sparse(map: &[(u64, u64)], real: u64, data: &[u8]) -> Vec<u8> {
+        let mut blocks = Vec::new();
+        let mut parts = map.chunks(21).peekable();
+        while let Some(p) = parts.next() {
+            let mut b = Vec::new();
+            for (off, len) in p {
+                b.extend(format!("{off:011o} {len:011o} ").bytes());
+            }
+            b.resize(BLOCK, 0);
+            if parts.peek().is_some() {
+                b[504] = b'1';
+            }
+            blocks.extend(b);
+        }
+        blocks.extend(data);
+        let mut m = member(b'S', b"s", &blocks);
+        m[452..464].copy_from_slice(format!("{real:011o} ").as_bytes());
+        sum(&mut m[..BLOCK]);
+        m
+    }
+
+    #[test]
+    fn a_sparse_map_that_does_not_fit_costs_only_its_file() {
+        let after = || [member(b'0', b"after", b"x"), end()].concat();
+        let good = sparse(&[(0, 3), (10, 2), (20, 0)], 20, b"abcde");
+        let (got, _) = sound(plain([good, after()].concat()));
+        assert_eq!(got[0].1.0, b"abcde");
+        assert_eq!(got[0].1.1, [(3, 7), (5, 8)]);
+        for (map, real, data) in [
+            // Backwards, overlapping, past the end, more or less than there is.
+            (&[(10, 2), (0, 3)][..], 20, &b"abcde"[..]),
+            (&[(0, 3), (2, 2)], 20, b"abcde"),
+            (&[(0, 3), (19, 2)], 20, b"abcde"),
+            (&[(0, 3), (0o77_777_777_777, 2)], 20, b"abcde"),
+            (&[(0, 600)], 600, b"abcde"),
+            (&[(0, 3)], 20, &[b'x'; 600]),
+        ] {
+            let tar = [sparse(map, real, data), after()].concat();
+            let (got, skips, end) = walk(plain(tar));
+            assert_eq!(skips[0].1, Code::DataDamaged, "{map:?}");
+            assert_eq!(got[0].0.path, rel(b"after"));
+            assert!(end.is_ok());
+        }
+        // The map goes on past the member's own size.
+        let mut endless = sparse(&[(0, 0); 21], 20, b"");
+        endless[BLOCK + 504] = b'1';
+        let (got, skips, _) = walk(plain([endless, after()].concat()));
+        assert_eq!((got.len(), skips.len()), (1, 1));
+        // GNU's form.
+        let mut gnu = sparse(&[(0, 3)], 20, b"abc");
+        gnu[257..265].copy_from_slice(b"ustar  \0");
+        sum(&mut gnu[..BLOCK]);
+        assert!(walk(plain(gnu)).2.is_err());
+    }
+
+    #[test]
+    fn the_prefix_ends_before_stars_times() {
+        let mut h = head(b'0', b"name", 0);
+        h[345..475].fill(b'p');
+        h[476..500].copy_from_slice(b"13614104262 13614104262 ");
+        sum(&mut h);
+        let (got, _) = sound(plain([h, end()].concat()));
+        assert_eq!(got[0].0.path.bytes(), [&[b'p'; 130][..], b"/name"].concat());
+    }
+
+    #[test]
+    fn members_that_give_no_file_are_named_and_passed_over() {
+        let tar = [
+            member(b'g', b"g", b"14 comment=hi\n"),
+            member(b'V', b"volume", b""),
+            member(b'M', b"other", b"part of a file"),
+            member(b'I', b"inode", b""),
+            member(b'0', b"../up", b"data"),
+            member(b'2', b"link-to-nothing", b""),
+            pax(&[("GNU.sparse.major", b"1")]),
+            member(b'0', b"gnu", b"data"),
+            member(b'L', b"././@LongLink", &[&[b'l'; 200][..], b"\0"].concat()),
+            member(b'0', &[b'l'; 100], b"long"),
+            // A link's size is real only for a hard one.
+            head(b'5', b"dir", 5000),
+            end(),
+        ];
+        let (got, skips, end) = walk(plain(tar.concat()));
+        let codes: Vec<_> = skips.iter().map(|s| (&s.0[..], s.1)).collect();
+        assert_eq!(
+            codes,
+            [
+                (&b"other"[..], Code::Unsupported),
+                (b"inode", Code::Unsupported),
+                (b"../up", Code::BadName),
+                (b"link-to-nothing", Code::BadName),
+                (b"gnu", Code::Unsupported),
+            ]
+        );
+        assert_eq!(got[0].0.path.bytes(), [b'l'; 200]);
+        assert_eq!(got[1].0.kind, Kind::Dir);
+        assert!(end.is_ok());
+    }
+
+    #[test]
+    fn what_follows_the_end_is_noted() {
+        let mut tar = [end(), member(b'0', b"a", b"")].concat();
+        assert_eq!(sound(plain(tar.clone())).1.notes.len(), 1);
+        tar.truncate(2 * BLOCK);
+        assert!(sound(plain(tar)).1.notes.is_empty());
+        assert!(walk(plain(b"not a tar at all".repeat(64))).2.is_err());
+    }
+}

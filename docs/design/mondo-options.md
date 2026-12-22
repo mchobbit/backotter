@@ -244,7 +244,7 @@ md RAID is recorded only as an old-style `etc/raidtab`, which Mondo makes from
 `BOOTLOADER.MBR` (446 bytes) is at the archive's top on a BIOS machine.  Its
 bytes 440-443 are the MBR disk signature.
 
-`archives/N.mondoarchive.log` is Mondo's log up to that point.  In the trial
+`archives/N.mondoarchive.log` (gzipped) is Mondo's log up to that point.  In the trial
 it held `fdisk -l` (each partition's start, size, type and boot flag, and the
 disk's size and signature) and `df -i` (each filesystem's inode count).
 
@@ -288,17 +288,18 @@ FILE`), even with `-F` and `--yes-erase`.
 
 ### Unpacking the files
 
-- **star sets** are POSIX tar with star's own headers for xattrs and ACLs.
+- **star sets** are POSIX tar with star's own headers for xattrs and ACLs,
+  packed with bzip2 whatever their suffix says.
 - **afio sets** are a cpio variant, with each file compressed on its own.
   afio 2.5.2 and later rewrites every symlink whose target is absolute or has
   `..` (`/nonexistent` becomes `Xnonexistent`) unless it gets
   `-8 allowinsecuresymlinks`, and then exits 1.  With the switch the links
   are right, so containment inside the target tree is up to `bko-mondo`.
-  afio is in Debian (main), so the image could carry it and star.  Whether
-  `bko-mondo` runs them or has its own readers is open question 17.
+  `bko-mondo` has its own readers for afio and star (open question 17).
 - **Big files** start with slice 0, a C struct written straight from memory:
   name (512 bytes), MD5 (64), a `struct stat`, an NTFS flag.  Its size
-  depends on the machine that made the backup: 736 bytes on x86-64, 680 on
+  depends on the machine that made the backup: 736 bytes on x86-64 (and
+  ia64, which is refused), 680 on
   32-bit x86 with large-file support and 720 on arm64 (x86-64 seen in the
   trial, arm64 compiled, 32-bit x86 worked out by hand).  The reader goes by the size and
   refuses one it doesn't know.  The data slices follow, each compressed or
@@ -394,8 +395,9 @@ Workarounds the trial needed, none of which changes the format:
 - Mindi's own BusyBox isn't in that source: Debian's `busybox-static`.  The
   ISO's own boot wasn't tried.
 
-Not covered: UEFI, GPT, LVM, btrfs, md, star, other compressors, several
-media, backups from other distributions or older versions, SELinux.
+Not covered by this trial (mondo-unpack.md, "On the farm", has since added
+star, bzip2, lzop and several media): UEFI, GPT, LVM, btrfs, md, lzma,
+backups from other distributions or older versions, SELinux.
 
 ### First version
 
@@ -441,7 +443,8 @@ Restoring Mondo backups is separate and needs none of the steps above:
 
 1. Done, 2026-12-22: a trial by hand, before any code.  It booted ("The
    trial by hand", above).
-2. `bko-mondo unpack`, with its fixtures.
+2. Done, 2026-12-22: `bko-mondo unpack` and `check` (`mondo/`, design and
+   results in mondo-unpack.md).  Four real backups restored, one booted.
 3. `bko-mondo layout`: plain partitions, then LVM.
 4. `bko-store scan` and bko-rescue's screens.
 5. btrfs, then md RAID.
@@ -496,7 +499,9 @@ Restoring Mondo backups is separate and needs none of the steps above:
 16. `bko-mondo` as its own program, or part of bko-rescue?  Recommendation:
     its own, so that a parser of old, untrusted files stays out of both
     bko-holt and bko-rescue.
-17. afio and star on the image, or readers of our own?  The programs are what
+17. Settled, 2026-12-22: readers of our own, and programs only for bzip2,
+    lzma, xz and lzop.  The question was: afio and star on the image, or
+    readers of our own?  The programs are what
     Mondo itself restores with, so they are the quickest start; our own
     readers can hold every path inside the target tree and report each file
     that fails.  Recommendation: the programs for the trial by hand, our own

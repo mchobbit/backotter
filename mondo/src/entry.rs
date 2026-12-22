@@ -1,0 +1,241 @@
+//! One member of a file set, in the form both formats share: the readers
+//! make these, the writer takes them.
+
+use std::fmt::Write as _;
+
+/// Linux's own limits; a longer name can't be made on the target.
+pub const PATH_MAX: usize = 4096;
+pub const NAME_MAX: usize = 255;
+
+/// A path below the target, checked: relative, no empty, `.` or `..`
+/// component, no NUL, within Linux's limits.  Empty is the root itself.
+/// The only way to make one is `clean`, so no code past the readers sees a
+/// path that could leave the tree by its spelling.  (Symbolic links on the
+/// way are the opener's part: `sys::open_dir_beneath`.)
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct RelPath(Vec<u8>);
+
+impl RelPath {
+    /// NAME as an archive or a list has it: leading slashes, doubled ones
+    /// and `.` components go, since they name the same file.
+    ///
+    /// # Errors
+    ///
+    /// A `..` component, a NUL, or a name Linux can't hold.  `..` is never
+    /// resolved: no backup of Mondo's own has one.
+    pub fn clean(name: &[u8]) -> Result<Self, String> {
+        if name.is_empty() {
+            return Err("an empty name".into());
+        }
+        if name.contains(&0) {
+            return Err("a name with a NUL byte".into());
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(name.len().min(PATH_MAX));
+        for part in name.split(|&c| c == b'/') {
+            match part {
+                b"" | b"." => continue,
+                b".." => return Err("a name with a \"..\" component".into()),
+                p if p.len() > NAME_MAX => {
+                    return Err(format!("a name with a component over {NAME_MAX} bytes"));
+                }
+                _ => {}
+            }
+            if !out.is_empty() {
+                out.push(b'/');
+            }
+            out.extend_from_slice(part);
+            if out.len() >= PATH_MAX {
+                return Err(format!("a name of {PATH_MAX} bytes or more"));
+            }
+        }
+        Ok(Self(out))
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The directory and the last component; `None` for the root.
+    pub fn split(&self) -> Option<(&[u8], &[u8])> {
+        if self.is_root() {
+            return None;
+        }
+        Some(match self.0.iter().rposition(|&c| c == b'/') {
+            Some(i) => (&self.0[..i], &self.0[i + 1..]),
+            None => (&[], &self.0),
+        })
+    }
+
+    /// For people: absolute, as on the source, odd bytes escaped.
+    pub fn show(&self) -> String {
+        format!("/{}", show(&self.0))
+    }
+}
+
+/// NAME for a terminal: what isn't UTF-8 or is a control character as
+/// `\ooo`, a backslash doubled, so a name can't forge a line or an escape
+/// sequence and two names never look alike.
+pub fn show(name: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in name.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c == '\\' {
+                out.push_str("\\\\");
+            } else if c.is_control() {
+                let mut b = [0; 4];
+                for b in c.encode_utf8(&mut b).bytes() {
+                    let _ = write!(out, "\\{b:03o}");
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\\{b:03o}");
+        }
+    }
+    out
+}
+
+/// A time as the kernel holds it: before 1970 SEC is negative and NSEC
+/// still counts forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Time {
+    pub sec: i64,
+    pub nsec: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// Its data come from the reader that gave the entry.
+    File,
+    /// Another name of a file seen earlier in the same set: `Entry::file`
+    /// says which.  TO is the name the data came with, for the report; it
+    /// may be another file's by now.
+    HardLink {
+        to: RelPath,
+    },
+    Dir,
+    /// The target's own bytes, never looked at or changed.
+    Symlink {
+        target: Vec<u8>,
+    },
+    Char {
+        major: u32,
+        minor: u32,
+    },
+    Block {
+        major: u32,
+        minor: u32,
+    },
+    Fifo,
+    Socket,
+}
+
+/// An ACL entry by name, as `getfacl` prints it and star stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclEntry {
+    pub tag: AclTag,
+    /// The name (or number) of a `User` or `Group` entry.
+    pub who: Option<Vec<u8>>,
+    /// star's own idea of WHO's number.  star gets it wrong for names that
+    /// end in digits, so it only counts where the name isn't known.
+    pub hint: Option<u32>,
+    /// r 4, w 2, x 1.
+    pub perm: u8,
+}
+
+/// In the kernel's own order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AclTag {
+    UserObj,
+    User,
+    GroupObj,
+    Group,
+    Mask,
+    Other,
+}
+
+/// An extended attribute: its full name (`user.x`) and its value.
+pub type Xattr = (Vec<u8>, Vec<u8>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub path: RelPath,
+    pub kind: Kind,
+    /// The same number for each name of one file, and for no other file of
+    /// its set (or of the big files).  `None`: it can't have other names.
+    pub file: Option<u64>,
+    /// Of a `HardLink`: the backup can give the file's data here too.
+    pub has_data: bool,
+    pub uid: u32,
+    pub gid: u32,
+    /// The 07777 bits; the type is `kind`.
+    pub mode: u32,
+    pub mtime: Time,
+    /// afio keeps none: `None`, and the writer uses `mtime`, as afio does.
+    pub atime: Option<Time>,
+    /// star's; an afio set's are in Mondo's lists.
+    pub xattrs: Vec<Xattr>,
+    pub acl_access: Vec<AclEntry>,
+    pub acl_default: Vec<AclEntry>,
+    /// The file's own length where the format records it (not for a
+    /// compressed afio member).
+    pub size: Option<u64>,
+}
+
+/// PATH without the slashes it starts with, as the report has paths.
+pub fn no_slash(path: &[u8]) -> &[u8] {
+    let n = path.iter().take_while(|&&b| b == b'/').count();
+    &path[n..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clean(s: &[u8]) -> Vec<u8> {
+        RelPath::clean(s).unwrap().bytes().to_vec()
+    }
+
+    #[test]
+    fn a_name_loses_what_does_not_change_the_file_it_names() {
+        assert_eq!(clean(b"/etc/fstab"), b"etc/fstab");
+        assert_eq!(clean(b"./a//b/./c/"), b"a/b/c");
+        assert_eq!(clean(b"a\n\xff b"), b"a\n\xff b");
+        for root in [&b"."[..], b"/", b"./", b"///"] {
+            assert!(RelPath::clean(root).unwrap().is_root());
+        }
+        assert_eq!(clean(b"..a/b.."), b"..a/b..");
+    }
+
+    #[test]
+    fn a_name_that_could_leave_the_tree_or_cannot_be_made_is_refused() {
+        for bad in [&b""[..], b"..", b"/../etc", b"a/../b", b"a/..", b"a\0b"] {
+            assert!(RelPath::clean(bad).is_err(), "{bad:?}");
+        }
+        assert!(RelPath::clean(&[b'a'; NAME_MAX]).is_ok());
+        assert!(RelPath::clean(&[b'a'; NAME_MAX + 1]).is_err());
+        assert!(RelPath::clean(&b"ab/".repeat(PATH_MAX / 3)).is_ok());
+        assert!(RelPath::clean(&b"ab/".repeat(PATH_MAX / 3 + 1)).is_err());
+    }
+
+    #[test]
+    fn split_gives_the_directory_and_the_last_component() {
+        let p = |s: &[u8]| RelPath::clean(s).unwrap();
+        assert_eq!(p(b"a/b/c").split(), Some((&b"a/b"[..], &b"c"[..])));
+        assert_eq!(p(b"a").split(), Some((&b""[..], &b"a"[..])));
+        assert_eq!(p(b"/").split(), None);
+    }
+
+    #[test]
+    fn a_shown_name_cannot_forge_a_line_or_another_name() {
+        assert_eq!(show(b"a\nb\x1b\\\xff"), "a\\012b\\033\\\\\\377");
+        assert_eq!(show("caf\u{e9}\u{85}".as_bytes()), "caf\u{e9}\\302\\205");
+        assert_eq!(RelPath::clean(b"/").unwrap().show(), "/");
+    }
+}

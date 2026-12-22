@@ -1,0 +1,720 @@
+//! Mondo's lists: the names of each set, and `getfattr`'s and `getfacl`'s
+//! output for them, one block a file.  Read as streams, since the ACL list
+//! has a block for nearly every file.
+
+use crate::entry::{AclEntry, AclTag, Xattr, no_slash, show};
+use crate::report::{Code, Item};
+use std::io::{self, BufRead, ErrorKind};
+
+/// The longest line: a 64 KiB value in hex, its name, and room.
+pub const LINE_MAX: usize = 1 << 20;
+/// The most one file's block may take.
+pub const BLOCK_MAX: usize = 16 << 20;
+/// The largest `filelist.N` taken; its names are held for the comparison
+/// with the set.  The real one's largest is 130 KB.
+pub const FILELIST_MAX: u64 = 256 << 20;
+/// The most names in one: a list of empty lines would take many times its
+/// own size.
+pub const NAMES_MAX: usize = 4 << 20;
+
+/// Linux's own limits: one attribute's name, and all of a file's together
+/// with a NUL each (`XATTR_NAME_MAX`, `XATTR_LIST_MAX`).
+const ATTR_NAME_MAX: usize = 255;
+const ATTR_NAMES_MAX: usize = 64 << 10;
+
+/// The names of a file list, as they are: one a line, nothing escaped.
+///
+/// # Errors
+///
+/// It can't be read, or is over `FILELIST_MAX`.
+pub fn names(r: &mut dyn BufRead) -> Result<Vec<Vec<u8>>, String> {
+    let mut all = Vec::new();
+    let mut left = usize::try_from(FILELIST_MAX).unwrap_or(usize::MAX);
+    let mut lines = Lines::new(r);
+    loop {
+        match lines.next(left)? {
+            Line::End => return Ok(all),
+            Line::TooLong => return Err(format!("it is over {FILELIST_MAX} bytes")),
+            Line::Is(_) if all.len() == NAMES_MAX => {
+                return Err(format!("it has over {NAMES_MAX} names"));
+            }
+            Line::Is(l) => {
+                left = left.saturating_sub(l.len() + 1);
+                all.push(l);
+            }
+        }
+    }
+}
+
+/// One file's extended attributes, from `getfattr --en=hex -m - -h -d`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XattrBlock {
+    /// Unescaped, as the list has it (no leading slash).
+    pub path: Vec<u8>,
+    pub attrs: Vec<Xattr>,
+}
+
+/// One file's ACL, from `getfacl --all-effective -P`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclBlock {
+    pub path: Vec<u8>,
+    /// Names, or numbers where the source had no name.
+    pub owner: Vec<u8>,
+    pub group: Vec<u8>,
+    pub access: Vec<AclEntry>,
+    pub default: Vec<AclEntry>,
+}
+
+pub struct XattrList<R: BufRead> {
+    blocks: Blocks<R>,
+}
+
+impl<R: BufRead> XattrList<R> {
+    pub fn new(r: R) -> Self {
+        Self {
+            blocks: Blocks::new(r),
+        }
+    }
+
+    /// The next block, `None` at the end.
+    ///
+    /// # Errors
+    ///
+    /// `Bad` for a block that makes no sense, or the list as a whole.
+    pub fn block(&mut self) -> Result<Option<XattrBlock>, ListError> {
+        let Some((path, lines)) = self.blocks.next()? else {
+            return Ok(None);
+        };
+        let attrs: Result<Vec<Xattr>, _> = lines.iter().map(|l| xattr(l)).collect();
+        let text = match attrs {
+            Ok(a) if a.iter().map(|(n, _)| n.len() + 1).sum::<usize>() <= ATTR_NAMES_MAX => {
+                return Ok(Some(XattrBlock { path, attrs: a }));
+            }
+            Ok(_) => "more attributes than a file can have".into(),
+            Err(text) => text,
+        };
+        Err(ListError::Block {
+            path: Some(path),
+            text,
+        })
+    }
+}
+
+pub struct AclList<R: BufRead> {
+    blocks: Blocks<R>,
+}
+
+impl<R: BufRead> AclList<R> {
+    pub fn new(r: R) -> Self {
+        Self {
+            blocks: Blocks::new(r),
+        }
+    }
+
+    /// As `XattrList::block`.
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub fn block(&mut self) -> Result<Option<AclBlock>, ListError> {
+        let Some((path, lines)) = self.blocks.next()? else {
+            return Ok(None);
+        };
+        let mut b = AclBlock {
+            path,
+            owner: Vec::new(),
+            group: Vec::new(),
+            access: Vec::new(),
+            default: Vec::new(),
+        };
+        for l in &lines {
+            if let Err(text) = b.line(l) {
+                return Err(ListError::Block {
+                    path: Some(b.path),
+                    text,
+                });
+            }
+        }
+        Ok(Some(b))
+    }
+}
+
+impl AclBlock {
+    fn line(&mut self, l: &[u8]) -> Result<(), String> {
+        if let Some(l) = l.strip_prefix(b"# owner: ") {
+            self.owner = unescape(l);
+        } else if let Some(l) = l.strip_prefix(b"# group: ") {
+            self.group = unescape(l);
+        } else if l.starts_with(b"#") {
+            // `# flags:`, which the archive's own mode has.
+        } else {
+            // What the mask leaves of the entry comes after a tab.
+            let l = l.split(|&b| b == b'\t').next().unwrap_or_default();
+            match l.strip_prefix(b"default:") {
+                Some(d) => self.default.push(acl_entry(d)?),
+                None => self.access.push(acl_entry(l)?),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListError {
+    /// This block can't be used; the next one can be asked for.  The path,
+    /// where it was readable.
+    Block { path: Option<Vec<u8>>, text: String },
+    /// The list can't be read any further.
+    End(String),
+}
+
+impl ListError {
+    /// For the report; LIST is `xattr` or `ACL`, which don't cost the same:
+    /// the xattr list has capabilities, labels and the ACLs too.
+    pub fn item(self, list: &str) -> Item {
+        let (path, text) = match self {
+            Self::Block { path, text } => (path, format!("in the {list} list: {text}")),
+            Self::End(e) => (None, format!("the rest of the {list} list is lost: {e}")),
+        };
+        match path {
+            Some(p) => Item::about(Code::ListDamaged, no_slash(&p), text),
+            None => Item::general(Code::ListDamaged, text),
+        }
+    }
+}
+
+/// LIST, `xattr` or `ACL`, can't be opened.
+pub fn unread(list: &str, e: &io::Error) -> Item {
+    Item::general(
+        Code::ListDamaged,
+        format!("the {list} list can't be read: {e}"),
+    )
+}
+
+/// One entry of an ACL text: a line of `getfacl`'s (without `default:` and
+/// the `#effective` part) or what star has between commas.  A fourth field is
+/// star's number.
+///
+/// # Errors
+///
+/// An entry that isn't one.
+pub fn acl_entry(text: &[u8]) -> Result<AclEntry, String> {
+    let odd = || {
+        format!(
+            "\"{}\" isn't an ACL entry",
+            show(&text[..text.len().min(100)])
+        )
+    };
+    let fields: Vec<_> = text.splitn(5, |&b| b == b':').collect();
+    let (tag, who, perm, number) = match fields[..] {
+        [tag, who, perm] => (tag, who, perm, None),
+        [tag, who, perm, number] => (tag, who, perm, Some(number)),
+        _ => return Err(odd()),
+    };
+    let tag = match (tag, who.is_empty()) {
+        (b"user", true) => AclTag::UserObj,
+        (b"user", false) => AclTag::User,
+        (b"group", true) => AclTag::GroupObj,
+        (b"group", false) => AclTag::Group,
+        (b"mask", true) => AclTag::Mask,
+        (b"other", true) => AclTag::Other,
+        _ => return Err(odd()),
+    };
+    if perm.len() != 3 {
+        return Err(odd());
+    }
+    let mut bits = 0;
+    for (&got, (letter, bit)) in perm.iter().zip([(b'r', 4), (b'w', 2), (b'x', 1)]) {
+        if got == letter {
+            bits |= bit;
+        } else if got != b'-' {
+            return Err(odd());
+        }
+    }
+    let hint = match number {
+        None => None,
+        Some(n) => {
+            let n = std::str::from_utf8(n).ok();
+            let n = n.filter(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            Some(n.and_then(|n| n.parse().ok()).ok_or_else(odd)?)
+        }
+    };
+    Ok(AclEntry {
+        tag,
+        who: (!who.is_empty()).then(|| unescape(who)),
+        hint,
+        perm: bits,
+    })
+}
+
+/// A line of `getfattr`'s: NAME=VALUE, an `=` in the name escaped.
+fn xattr(l: &[u8]) -> Result<Xattr, String> {
+    let at = l.iter().position(|&b| b == b'=');
+    let (name, value) = at.map_or((l, &b""[..]), |i| (&l[..i], &l[i + 1..]));
+    let name = unescape(name);
+    // Every name has its class before a dot.
+    if name.iter().position(|&b| b == b'.').is_none_or(|i| i == 0) {
+        return Err(format!(
+            "\"{}\" isn't an attribute",
+            show(&name[..name.len().min(100)])
+        ));
+    }
+    if name.len() > ATTR_NAME_MAX {
+        return Err(format!(
+            "an attribute with a name over {ATTR_NAME_MAX} bytes"
+        ));
+    }
+    let value = match value {
+        [b'0', b'x' | b'X', hex @ ..] => unhex(hex),
+        [b'0', b's' | b'S', b64 @ ..] => unbase64(b64),
+        [b'"', text @ .., b'"'] => Some(unquote(text)),
+        [] => Some(Vec::new()),
+        _ => None,
+    };
+    let Some(value) = value else {
+        return Err(format!("the value of {} makes no sense", show(&name)));
+    };
+    Ok((name, value))
+}
+
+fn unhex(b: &[u8]) -> Option<Vec<u8>> {
+    let digit = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut pairs = b.chunks_exact(2);
+    let out: Option<Vec<u8>> = pairs
+        .by_ref()
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
+        .collect();
+    out.filter(|_| pairs.remainder().is_empty())
+}
+
+fn unbase64(b: &[u8]) -> Option<Vec<u8>> {
+    let b = b.strip_suffix(b"==").or(b.strip_suffix(b"=")).unwrap_or(b);
+    if b.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for four in b.chunks(4) {
+        let mut v = 0u32;
+        for i in 0..4 {
+            let d = match four.get(i) {
+                Some(c @ b'A'..=b'Z') => c - b'A',
+                Some(c @ b'a'..=b'z') => c - b'a' + 26,
+                Some(c @ b'0'..=b'9') => c - b'0' + 52,
+                Some(b'+') => 62,
+                Some(b'/') => 63,
+                Some(_) => return None,
+                None => 0,
+            };
+            v = v << 6 | u32::from(d);
+        }
+        out.extend_from_slice(&v.to_be_bytes()[1..four.len()]);
+    }
+    Some(out)
+}
+
+/// The text between a value's quotes: `\"` too, and what `unescape` takes.
+fn unquote(b: &[u8]) -> Vec<u8> {
+    escaped(b, b"\\\"")
+}
+
+/// A name with its escapes undone: `getfattr` writes `\ooo` for a
+/// backslash, `getfacl` `\\`.  Any other backslash stays.
+fn unescape(b: &[u8]) -> Vec<u8> {
+    escaped(b, b"\\")
+}
+
+fn escaped(mut b: &[u8], single: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    while let Some((&c, rest)) = b.split_first() {
+        b = rest;
+        if c != b'\\' {
+            out.push(c);
+            continue;
+        }
+        match rest {
+            [x @ b'0'..=b'3', y @ b'0'..=b'7', z @ b'0'..=b'7', more @ ..] => {
+                out.push((x - b'0') << 6 | (y - b'0') << 3 | (z - b'0'));
+                b = more;
+            }
+            [x, more @ ..] if single.contains(x) => {
+                out.push(*x);
+                b = more;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+enum Line {
+    Is(Vec<u8>),
+    /// It has been passed over.
+    TooLong,
+    End,
+}
+
+/// The lines of R, none longer than asked for.
+struct Lines<R: BufRead> {
+    r: R,
+}
+
+impl<R: BufRead> Lines<R> {
+    fn new(r: R) -> Self {
+        Self { r }
+    }
+
+    fn next(&mut self, max: usize) -> Result<Line, String> {
+        let mut line = Vec::new();
+        let (mut any, mut fits) = (false, true);
+        loop {
+            let buf = match self.r.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            if buf.is_empty() && !any {
+                return Ok(Line::End);
+            }
+            any = true;
+            let end = buf.iter().position(|&b| b == b'\n');
+            let part = &buf[..end.unwrap_or(buf.len())];
+            fits &= line.len() + part.len() <= max;
+            if fits {
+                line.extend_from_slice(part);
+            }
+            let done = end.is_some() || buf.is_empty();
+            let used = part.len() + usize::from(end.is_some());
+            self.r.consume(used);
+            if done {
+                return Ok(if fits { Line::Is(line) } else { Line::TooLong });
+            }
+        }
+    }
+}
+
+/// What both lists have in common: `# file: PATH`, lines, an empty line.
+struct Blocks<R: BufRead> {
+    lines: Lines<R>,
+    /// The next block's first line, met where this one's end was missing.
+    next: Option<Vec<u8>>,
+    ended: Option<String>,
+}
+
+/// A path, and the lines about it.
+type Block = (Vec<u8>, Vec<Vec<u8>>);
+
+const FILE: &[u8] = b"# file: ";
+
+impl<R: BufRead> Blocks<R> {
+    fn new(r: R) -> Self {
+        Self {
+            lines: Lines::new(r),
+            next: None,
+            ended: None,
+        }
+    }
+
+    /// A read error ends the list for good.
+    fn line(&mut self, about: Option<&[u8]>) -> Result<Line, ListError> {
+        if let Some(l) = self.next.take() {
+            return Ok(Line::Is(l));
+        }
+        if let Some(e) = &self.ended {
+            return Err(ListError::End(e.clone()));
+        }
+        self.lines.next(LINE_MAX).map_err(|mut e| {
+            if let Some(path) = about {
+                e = format!("{e}, within what it says of {}", show(path));
+            }
+            self.ended = Some(e.clone());
+            ListError::End(e)
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<Block>, ListError> {
+        let path = loop {
+            match self.line(None)? {
+                Line::End => return Ok(None),
+                Line::Is(l) if l.is_empty() => {}
+                Line::Is(l) if l.starts_with(FILE) => break unescape(&l[FILE.len()..]),
+                Line::Is(l) => {
+                    let start = show(&l[..l.len().min(100)]);
+                    return Err(
+                        self.pass(None, format!("\"{start}\" where a file's name should be"))
+                    );
+                }
+                Line::TooLong => {
+                    return Err(self.pass(None, "a line that is too long".into()));
+                }
+            }
+        };
+        let mut lines = Vec::new();
+        let mut cost = path.len();
+        loop {
+            match self.line(Some(&path))? {
+                Line::End => break,
+                Line::Is(l) if l.is_empty() => break,
+                Line::Is(l) if l.starts_with(FILE) => {
+                    self.next = Some(l);
+                    break;
+                }
+                Line::Is(l) => {
+                    cost = cost.saturating_add(l.len() + size_of::<Vec<u8>>());
+                    if cost > BLOCK_MAX {
+                        return Err(self.pass(Some(path), "more than a file can have".into()));
+                    }
+                    lines.push(l);
+                }
+                Line::TooLong => {
+                    return Err(self.pass(Some(path), "a line that is too long".into()));
+                }
+            }
+        }
+        Ok(Some((path, lines)))
+    }
+
+    /// Passes over the rest of a block.
+    fn pass(&mut self, path: Option<Vec<u8>>, text: String) -> ListError {
+        loop {
+            match self.line(None) {
+                Ok(Line::Is(l)) if l.starts_with(FILE) => {
+                    self.next = Some(l);
+                    break;
+                }
+                // An error here is there again for the next block.
+                Ok(Line::End) | Err(_) => break,
+                Ok(Line::Is(l)) if l.is_empty() => break,
+                Ok(_) => {}
+            }
+        }
+        ListError::Block { path, text }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Read};
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            &include_bytes!(concat!("../tests/fixtures/lists/", $name))[..]
+        };
+    }
+
+    type Blocks<T> = (Vec<T>, Vec<ListError>);
+
+    fn xattrs(b: &[u8]) -> Blocks<XattrBlock> {
+        let mut l = XattrList::new(b);
+        all(|| l.block())
+    }
+
+    fn acls(b: &[u8]) -> Blocks<AclBlock> {
+        let mut l = AclList::new(b);
+        all(|| l.block())
+    }
+
+    fn all<T>(mut next: impl FnMut() -> Result<Option<T>, ListError>) -> Blocks<T> {
+        let (mut got, mut bad) = (Vec::new(), Vec::new());
+        loop {
+            match next() {
+                Ok(None) => return (got, bad),
+                Ok(Some(b)) => got.push(b),
+                Err(e) => {
+                    let end = matches!(e, ListError::End(_));
+                    bad.push(e);
+                    if end {
+                        return (got, bad);
+                    }
+                }
+            }
+        }
+    }
+
+    const ODD: &[u8] = b"mnt/t/l/back\\slash nl\n cr\r tab\t \xff";
+
+    #[test]
+    fn getfattrs_own_output_comes_back_whatever_the_encoding() {
+        let hex = xattrs(fixture!("xattr"));
+        assert!(hex.1.is_empty());
+        for other in [fixture!("xattr-text"), fixture!("xattr-base64")] {
+            assert_eq!(xattrs(other), hex);
+        }
+        let b = &hex.0;
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0].path, ODD);
+        assert_eq!(b[0].attrs[0].0, b"system.posix_acl_access");
+        assert_eq!(b[0].attrs[0].1.len(), 4 + 6 * 8);
+        assert_eq!(b[0].attrs[1], (b"user.x".to_vec(), vec![0, 0xff]));
+        let want = [
+            (b"user.a=b\\c\nd".to_vec(), vec![1]),
+            (b"user.empty".to_vec(), Vec::new()),
+        ];
+        assert_eq!(b[1].attrs, want);
+        assert_eq!(b[2].path, b"mnt/t/l/d");
+    }
+
+    #[test]
+    fn getfacls_own_output_comes_back() {
+        let (b, bad) = acls(fixture!("acl"));
+        assert!(bad.is_empty());
+        assert_eq!(b.len(), 5);
+        assert_eq!(b[1].path, ODD);
+        assert_eq!(
+            (&b[1].owner[..], &b[1].group[..]),
+            (&b"root"[..], &b"root"[..])
+        );
+        let e = |tag, who: &[u8], perm| AclEntry {
+            tag,
+            who: (!who.is_empty()).then(|| who.to_vec()),
+            hint: None,
+            perm,
+        };
+        assert_eq!(
+            b[1].access,
+            [
+                e(AclTag::UserObj, b"", 6),
+                e(AclTag::User, b"daemon", 7),
+                e(AclTag::GroupObj, b"", 4),
+                e(AclTag::Group, b"4002", 4),
+                e(AclTag::Mask, b"", 4),
+                e(AclTag::Other, b"", 4),
+            ]
+        );
+        assert!(b[1].default.is_empty());
+        assert_eq!((b[4].access.len(), b[4].default.len()), (3, 5));
+    }
+
+    #[test]
+    fn a_block_that_makes_no_sense_costs_only_itself() {
+        let list = b"junk\nmore\n\n# file: a\nuser.x=0x1\n\n# file: b\nuser.x=0x01\n\
+                     # file: c\nx=0x01\nuser.y=0x02\n\n\n# file: d\nuser.x=what\n\n# file: e\nuser.z\n";
+        let (got, bad) = xattrs(list);
+        let paths: Vec<_> = got.iter().map(|b| &b.path[..]).collect();
+        // `b` ends at the next name, `e` at the end of the list.
+        assert_eq!(paths, [b"b", b"e"]);
+        assert_eq!(got[1].attrs, [(b"user.z".to_vec(), Vec::new())]);
+        let of = |e: &ListError| match e {
+            ListError::Block { path, .. } => path.clone(),
+            ListError::End(e) => panic!("{e}"),
+        };
+        let bad: Vec<_> = bad.iter().map(of).collect();
+        let p = |s: &[u8]| Some(s.to_vec());
+        assert_eq!(bad, [None, p(b"a"), p(b"c"), p(b"d")]);
+        let (got, bad) = acls(b"# file: a\nuser::rwx\nuser:x:rwz\n\n# file: b\nother::---\n");
+        assert_eq!((got.len(), bad.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_list_that_is_cut_or_unreadable_says_so_once_and_ends() {
+        let packed = crate::gzip::tests::pack(fixture!("acl"));
+        let cut = crate::gzip::Gunzip::new(&packed[..336], 1 << 20);
+        let mut l = AclList::new(BufReader::new(cut));
+        let (got, bad) = all(|| l.block());
+        assert_eq!((got.len(), bad.len()), (2, 1));
+        let ListError::End(e) = &bad[0] else { panic!() };
+        assert!(e.contains("too soon") && e.contains("mnt/t/l/plain"), "{e}");
+        assert!(matches!(l.block(), Err(ListError::End(_))));
+    }
+
+    #[test]
+    fn lines_and_blocks_too_long_are_passed_over() {
+        let long = vec![b'x'; LINE_MAX + 1];
+        let mut list = b"# file: a\nuser.x=".to_vec();
+        list.extend(&long);
+        list.extend(b"\nuser.y=0x\n\n");
+        list.extend(b"# file: ");
+        list.extend(&long);
+        list.extend(b"\n\n# file: b\n");
+        for _ in 0..=BLOCK_MAX / LINE_MAX {
+            list.extend(b"user.x=0x");
+            list.extend(&long[..LINE_MAX - 20]);
+            list.push(b'\n');
+        }
+        list.extend(b"\n# file: c\nuser.x=0x\n\n");
+        let (got, bad) = xattrs(&list);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, b"c");
+        assert_eq!(bad.len(), 3);
+    }
+
+    #[test]
+    fn attributes_no_file_can_have_are_refused() {
+        // Escaped, so that they are part of the name.
+        let name = |n: usize| format!("user.{}", "\\075".repeat(n - 5));
+        let list = format!(
+            "# file: a\n{}=0x\n\n# file: b\n{}=0x\n",
+            name(255),
+            name(256)
+        );
+        let (got, bad) = xattrs(list.as_bytes());
+        assert_eq!((got.len(), got[0].attrs[0].0.len()), (1, 255));
+        assert!(matches!(&bad[..], [ListError::Block { path: Some(p), .. }] if p == b"b"));
+        for (n, whole) in [(256, 1), (257, 0)] {
+            let list = [
+                b"# file: a\n".to_vec(),
+                format!("{}=0x\n", name(255)).repeat(n).into(),
+            ];
+            let (got, bad) = xattrs(&list.concat());
+            assert_eq!((got.len(), bad.len()), (whole, 1 - whole), "{n}");
+        }
+    }
+
+    #[test]
+    fn no_cut_or_flipped_bit_makes_a_list_panic() {
+        for list in [fixture!("xattr"), fixture!("xattr-text"), fixture!("acl")] {
+            for i in 0..list.len() {
+                let mut l = list.to_vec();
+                l[i] ^= 1 << (i % 8);
+                let (x, a) = (xattrs(&l), acls(&l));
+                assert!(x.0.len() + a.0.len() <= 12);
+                let (x, a) = (xattrs(&list[..i]), acls(&list[..i]));
+                assert!(x.0.len() + a.0.len() <= 6);
+            }
+        }
+    }
+
+    #[test]
+    fn an_acl_entry_is_read_strictly() {
+        let e = acl_entry(b"group:team\\0402:r-x:3000").unwrap();
+        assert_eq!((e.tag, e.perm, e.hint), (AclTag::Group, 5, Some(3000)));
+        assert_eq!(e.who.as_deref(), Some(&b"team 2"[..]));
+        for bad in [
+            &b""[..],
+            b"user",
+            b"user::",
+            b"user::rw",
+            b"user::rwxx",
+            b"user::xwr",
+            b"mask:x:rwx",
+            b"other:x:rwx",
+            b"what::rwx",
+            b"user:a:rwx:",
+            b"user:a:rwx:+1",
+            b"user:a:rwx:4294967296",
+            b"user:a:rwx:1:2",
+        ] {
+            assert!(acl_entry(bad).is_err(), "{}", show(bad));
+        }
+    }
+
+    #[test]
+    fn names_are_kept_as_they_are() {
+        let list = b"/a\n/b \\134\xff\n\nhalf\r\n/last";
+        let want: [&[u8]; 5] = [b"/a", b"/b \\134\xff", b"", b"half\r", b"/last"];
+        assert_eq!(names(&mut &list[..]).unwrap(), want);
+        assert!(names(&mut &b""[..]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_list_too_long_to_be_one_is_refused() {
+        let mut lines = BufReader::new(io::repeat(b'\n').take(NAMES_MAX as u64 + 1));
+        assert!(names(&mut lines).unwrap_err().contains("names"));
+        let mut one = BufReader::new(io::repeat(b'x').take(FILELIST_MAX + 1));
+        assert!(names(&mut one).unwrap_err().contains("bytes"));
+    }
+}

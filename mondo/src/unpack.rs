@@ -1,0 +1,946 @@
+//! `bko-mondo unpack`: the order of the whole restore.
+//! docs/design/mondo-unpack.md, "The order".
+
+use crate::check::{Listing, NO_MD5, known, no_checksum};
+use crate::codec::Tools;
+use crate::entry::{Entry, Kind, RelPath, Time, no_slash, show};
+use crate::media::{Format, Media, SetFile};
+use crate::meta::{self, Later, Names};
+use crate::progress::Progress;
+use crate::report::{Code, Item, Report};
+use crate::set::{self, DataEnd, DataError, DataSink, SetDamage, SetEnd, SetReader, Step};
+use crate::slices::{self, BigEnd, BigFile, Slice0};
+use crate::target::Target;
+use crate::write::{Holes, Stopped, put};
+use std::collections::HashMap;
+
+/// A run that began to write.
+#[derive(Debug)]
+pub struct Outcome {
+    pub report: Report,
+    /// Why it ended before its end.  The report then has what was done and
+    /// what had failed until then.
+    pub stopped: Option<Stopped>,
+}
+
+pub fn run(media: &Media, tools: &Tools, target: &mut Target, progress: &mut Progress) -> Outcome {
+    let mut run = Run {
+        target,
+        progress,
+        later: Later::default(),
+        report: Report::default(),
+        done: 0,
+        bigs: Bigs::default(),
+    };
+    known(media, &mut run.report);
+    let stopped = run.all(media, tools).err();
+    run.report.set = None;
+    no_checksum(media, &mut run.report);
+    Outcome {
+        report: run.report,
+        stopped,
+    }
+}
+
+struct Run<'a> {
+    target: &'a mut Target,
+    progress: &'a mut Progress,
+    later: Later,
+    report: Report,
+    /// Bytes of the sets and slices that are behind.
+    done: u64,
+    bigs: Bigs,
+}
+
+impl Run<'_> {
+    fn all(&mut self, media: &Media, tools: &Tools) -> Result<(), Stopped> {
+        let last = media.sets.last().map_or(0, |s| s.number);
+        for s in &media.sets {
+            self.report.set = Some(s.number);
+            let what = format!("set {} of 0 to {last}", s.number);
+            self.progress.at(&what, self.done, true);
+            self.set(media, tools, s, &what)?;
+            self.done = self.done.saturating_add(s.size);
+        }
+        self.report.set = None;
+        self.later.links_mut().next_set();
+        for b in media.bigs.iter().filter(|b| !b.info.is_image()) {
+            let what = format!("big file {}", show(&b.info.name));
+            self.progress.at(&what, self.done, true);
+            self.big(b, &what, &mut |out| slices::copy(media, b, tools, out))?;
+            let size = b.parts.iter().map(|p| p.size);
+            self.done = size.fold(self.done, u64::saturating_add);
+        }
+        std::mem::take(&mut self.bigs).split(&mut self.report);
+
+        let mut names = Names::default();
+        self.progress.at("attributes", self.done, true);
+        for s in &media.sets {
+            self.report.set = Some(s.number);
+            self.progress.at("attributes", self.done, false);
+            let (x, a) = (s.xattrs.as_ref(), s.acls.as_ref());
+            let (later, report) = (&self.later, &mut self.report);
+            meta::lists(self.target, media, x, a, later, &mut names, report)?;
+        }
+        self.report.set = None;
+        let (x, a) = (media.big_xattrs.as_ref(), media.big_acls.as_ref());
+        let (later, report) = (&self.later, &mut self.report);
+        meta::lists(self.target, media, x, a, later, &mut names, report)?;
+
+        self.progress.at("directory times", self.done, true);
+        let later = std::mem::take(&mut self.later);
+        meta::finish(self.target, &later, &mut names, &mut self.report)?;
+        self.progress.at("writing to disk", self.done, true);
+        self.target
+            .sync()
+            .map_err(|failed| Stopped(format!("not all is on the disk: {}", failed.join("; "))))
+    }
+
+    fn set(
+        &mut self,
+        media: &Media,
+        tools: &Tools,
+        s: &SetFile,
+        what: &str,
+    ) -> Result<(), Stopped> {
+        // A set without a list is among the media's notes.
+        let names = media.names(s).unwrap_or_else(|e| {
+            let text = format!("its file list can't be read: {e}");
+            self.report
+                .incomplete(Item::general(Code::ListDamaged, text));
+            None
+        });
+        let mut listed = Listing::new(names.unwrap_or_default());
+        let holes = match s.format {
+            Format::Afio => Holes::Unknown,
+            Format::Star => Holes::AsGiven,
+        };
+        let end = match media.reader(s, tools) {
+            Ok(mut r) => self.members(&mut *r, holes, &mut listed, what)?,
+            Err(e) => Err(e),
+        };
+        self.set_end(end, &listed);
+        Ok(())
+    }
+
+    /// Every member of a set.  The inner result is how the set itself ended.
+    fn members(
+        &mut self,
+        reader: &mut dyn SetReader,
+        holes: Holes,
+        listed: &mut Listing,
+        what: &str,
+    ) -> Result<Result<SetEnd, SetDamage>, Stopped> {
+        self.later.links_mut().next_set();
+        loop {
+            let e = match reader.step() {
+                Err(damage) => return Ok(Err(damage)),
+                Ok(Step::End(end)) => return Ok(Ok(end)),
+                Ok(Step::Skipped { name, code, text }) => {
+                    listed.see(&name);
+                    let item = Item::about(code, no_slash(&name), text);
+                    self.report.incomplete(item);
+                    continue;
+                }
+                Ok(Step::Entry(e)) => e,
+            };
+            listed.see(e.path.bytes());
+            put(
+                self.target,
+                &e,
+                holes,
+                &mut |out| reader.data(out),
+                &mut self.later,
+                &mut self.report,
+            )?;
+            let at = self.done.saturating_add(reader.offset());
+            self.progress.at(what, at, false);
+        }
+    }
+
+    fn set_end(&mut self, end: Result<SetEnd, SetDamage>, listed: &Listing) {
+        let damaged = end.is_err();
+        match end {
+            Ok(end) => {
+                self.report.counts.sets += 1;
+                for link in end.split_links {
+                    split_link(&link.names, link.nlink.into(), &mut self.report);
+                }
+                for text in end.notes {
+                    self.report.note(Item::general(Code::Records, text));
+                }
+            }
+            Err(SetDamage { offset, text }) => {
+                let text = format!("at byte {offset}: {text}; what follows is lost");
+                self.report
+                    .incomplete(Item::general(Code::SetDamaged, text));
+            }
+        }
+        for (is_loss, item) in listed.unseen(damaged) {
+            if is_loss {
+                self.report.incomplete(item);
+            } else {
+                self.report.note(item);
+            }
+        }
+    }
+
+    /// One big file, its data from COPY.
+    fn big(
+        &mut self,
+        b: &BigFile,
+        what: &str,
+        copy: &mut dyn FnMut(&mut dyn DataSink) -> Result<BigEnd, DataError>,
+    ) -> Result<(), Stopped> {
+        let info = &b.info;
+        let name = no_slash(&info.name);
+        let path = match RelPath::clean(&info.name) {
+            Ok(p) => p,
+            Err(e) => {
+                self.report.incomplete(Item::about(Code::BadName, name, e));
+                return Ok(());
+            }
+        };
+        let (kind, holes) = match (info.mode & 0o170_000, info.had_holes()) {
+            (0o040_000, _) => (Kind::Dir, Holes::AsGiven),
+            (0o100_000, true) => (Kind::File, Holes::Had),
+            (0o100_000, false) => (Kind::File, Holes::AsGiven),
+            (t, _) => {
+                let text = format!("a big file of a kind that has no data (mode {t:o})");
+                self.report
+                    .incomplete(Item::about(Code::Unsupported, name, text));
+                return Ok(());
+            }
+        };
+        let is_file = kind == Kind::File;
+        let file = self.bigs.file(info).filter(|_| is_file);
+        let first = self.later.links().name(file, 0).cloned();
+        let e = Entry {
+            path: path.clone(),
+            kind: first.map_or(kind, |to| Kind::HardLink { to }),
+            file,
+            has_data: is_file,
+            uid: info.uid,
+            gid: info.gid,
+            mode: info.mode & 0o7777,
+            mtime: info.mtime,
+            atime: Some(info.atime),
+            xattrs: Vec::new(),
+            acl_access: Vec::new(),
+            acl_default: Vec::new(),
+            size: None, // compared here, under a code of its own
+        };
+        // Asked for unless it could be linked to, or copied from, an earlier
+        // name.
+        let (mut asked, mut end) = (false, None);
+        let files = self.report.counts.files;
+        let (done, progress) = (self.done, &mut *self.progress);
+        let mut fill = |out: &mut dyn DataSink| {
+            asked = true;
+            let mut out = Watched {
+                out,
+                progress: &mut *progress,
+                what,
+                done,
+            };
+            let got = copy(&mut out)?;
+            end = Some(got);
+            Ok(DataEnd {
+                bytes: got.bytes,
+                ..DataEnd::default()
+            })
+        };
+        let (later, report) = (&mut self.later, &mut self.report);
+        let made = put(self.target, &e, holes, &mut fill, later, report)?;
+        if !is_file || !made {
+            return Ok(());
+        }
+        let counts = &mut self.report.counts;
+        counts.big_files += counts.files - files;
+        counts.files = files;
+        self.bigs.add(info, &path);
+        if !asked {
+            return Ok(());
+        }
+        let Some(end) = end else {
+            // Damaged, and on the report as that.
+            self.later.links_mut().forget(&path);
+            return Ok(());
+        };
+        let text = info.differs(&end);
+        if info.md5.is_none() {
+            self.report
+                .note(Item::about(Code::Records, path.bytes(), NO_MD5));
+        }
+        if let Some(text) = text {
+            // The next name's own slices may be better.
+            self.later.links_mut().forget(&path);
+            self.report
+                .incomplete(Item::about(Code::Mismatch, path.bytes(), text));
+        }
+        Ok(())
+    }
+}
+
+/// A big file takes long enough to want progress lines of its own.
+struct Watched<'a> {
+    out: &'a mut dyn DataSink,
+    progress: &'a mut Progress,
+    what: &'a str,
+    done: u64,
+}
+
+impl DataSink for Watched<'_> {
+    fn data(&mut self, buf: &[u8]) -> Result<(), set::SinkError> {
+        self.progress.at(self.what, self.done, false);
+        self.out.data(buf)
+    }
+    fn hole(&mut self, len: u64) -> Result<(), set::SinkError> {
+        self.out.hole(len)
+    }
+}
+
+/// One item a name, since each is a path that isn't as on the source.
+fn split_link(names: &[RelPath], nlink: u64, report: &mut Report) {
+    for name in names {
+        let text = format!(
+            "a hard link: {} of its {nlink} names are together in the backup, the others are \
+             separate files or weren't backed up",
+            names.len()
+        );
+        report.note(Item::about(Code::SplitLink, name.bytes(), text));
+    }
+}
+
+/// All that has to be the same for two big files to have been one: slice 0
+/// is the source's own `lstat`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Same {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    mtime: (i64, u32),
+    ctime: (i64, u32),
+    md5: [u8; 16],
+}
+
+impl Same {
+    fn of(i: &Slice0) -> Option<Self> {
+        let time = |t: Time| (t.sec, t.nsec);
+        Some(Self {
+            dev: i.dev,
+            ino: i.ino,
+            size: i.size,
+            uid: i.uid,
+            gid: i.gid,
+            mode: i.mode,
+            mtime: time(i.mtime),
+            ctime: time(i.ctime),
+            md5: i.md5.filter(|_| i.nlink > 1)?,
+        })
+    }
+}
+
+/// The big files with more names than one.
+#[derive(Debug, Default)]
+struct Bigs {
+    /// `Entry::file` for each.
+    files: HashMap<Same, u64>,
+    /// By device and inode: the link count, the names.
+    names: HashMap<(u64, u64), (u64, Vec<RelPath>)>,
+}
+
+impl Bigs {
+    fn file(&mut self, i: &Slice0) -> Option<u64> {
+        let next = self.files.len() as u64;
+        Some(*self.files.entry(Same::of(i)?).or_insert(next))
+    }
+
+    fn add(&mut self, i: &Slice0, path: &RelPath) {
+        if i.nlink < 2 {
+            return;
+        }
+        let entry = self.names.entry((i.dev, i.ino));
+        let (_, names) = entry.or_insert((i.nlink, Vec::new()));
+        if !names.contains(path) {
+            names.push(path.clone());
+        }
+    }
+
+    fn split(self, report: &mut Report) {
+        let mut all: Vec<_> = self.names.into_values().collect();
+        all.sort_by(|a, b| a.1.cmp(&b.1));
+        for (nlink, names) in all {
+            if (names.len() as u64) < nlink {
+                split_link(&names, nlink, report);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::check;
+    use crate::codec::Codec;
+    use crate::media::{Medium, Place};
+    use crate::render::tests::no_media;
+    use crate::set::SplitLink;
+    use crate::slices::Abi;
+    use crate::target::testing::{as_root, rel, run, target};
+    use crate::{afio, star, sys};
+    use std::collections::VecDeque;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::{fs, io};
+
+    /// Plays entries back; every file's data are its own path.
+    struct Played {
+        steps: VecDeque<Result<Step, SetDamage>>,
+        at: Vec<u8>,
+    }
+
+    impl SetReader for Played {
+        fn step(&mut self) -> Result<Step, SetDamage> {
+            let s = self.steps.pop_front().unwrap();
+            if let Ok(Step::Entry(e)) = &s {
+                self.at = e.path.bytes().to_vec();
+            }
+            s
+        }
+        fn data(&mut self, out: &mut dyn DataSink) -> Result<DataEnd, DataError> {
+            out.data(&self.at)?;
+            Ok(DataEnd::default())
+        }
+        fn offset(&self) -> u64 {
+            0
+        }
+    }
+
+    fn file(path: &str) -> Step {
+        Step::Entry(Box::new(Entry {
+            path: rel(path),
+            kind: Kind::File,
+            file: None,
+            has_data: false,
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            mtime: Time::default(),
+            atime: None,
+            xattrs: Vec::new(),
+            acl_access: Vec::new(),
+            acl_default: Vec::new(),
+            size: None,
+        }))
+    }
+
+    fn started<'a>(target: &'a mut Target, progress: &'a mut Progress) -> Run<'a> {
+        Run {
+            target,
+            progress,
+            later: Later::default(),
+            report: Report::default(),
+            done: 0,
+            bigs: Bigs::default(),
+        }
+    }
+
+    /// The code and path of each item.
+    fn items(l: &crate::report::List) -> Vec<(Code, String)> {
+        let path = |i: &Item| show(i.path.as_deref().unwrap_or(b"-"));
+        l.items().iter().map(|i| (i.code, path(i))).collect()
+    }
+
+    fn own(items: &[(Code, &str)]) -> Vec<(Code, String)> {
+        items.iter().map(|(c, p)| (*c, (*p).to_string())).collect()
+    }
+
+    #[test]
+    fn what_a_set_lacks_is_listed_and_damage_says_what_it_took() {
+        let name = "unpack::tests::what_a_set_lacks_is_listed_and_damage_says_what_it_took";
+        let Some(tmp) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&tmp);
+        let mut progress = Progress::new("test", 0);
+        let mut run = started(&mut target, &mut progress);
+        let names = |l: &[&str]| Listing::new(l.iter().map(|n| n.as_bytes().to_vec()).collect());
+        let link = SplitLink {
+            names: vec![rel("b")],
+            nlink: 3,
+        };
+        let end = SetEnd {
+            split_links: vec![link],
+            notes: vec!["odd".into()],
+        };
+        let skipped = Step::Skipped {
+            name: b"/../x".to_vec(),
+            code: Code::BadName,
+            text: "no".into(),
+        };
+        let steps = [Ok(file("b")), Ok(skipped), Ok(Step::End(end))];
+        let mut reader = Played {
+            steps: steps.into(),
+            at: Vec::new(),
+        };
+        let mut listed = names(&["/b", "/../x", "/gone", "/dev/gone", "half"]);
+        let how = Holes::Unknown;
+        let end = run.members(&mut reader, how, &mut listed, "x").unwrap();
+        run.set_end(end, &listed);
+        let want = own(&[
+            (Code::BadName, "../x"),
+            (Code::NotInSet, "gone"),
+            (Code::NewlineName, "half"),
+        ]);
+        assert_eq!(items(run.report.incomplete_list()), want);
+        let notes = own(&[
+            (Code::SplitLink, "b"),
+            (Code::Records, "-"),
+            (Code::DeviceGone, "dev/gone"),
+        ]);
+        assert_eq!(items(run.report.note_list()), notes);
+
+        // A damaged one: what came before it is there, the next set follows.
+        run.report = Report::default();
+        let damage = SetDamage {
+            offset: 7,
+            text: "bad".into(),
+        };
+        let mut reader = Played {
+            steps: [Ok(file("c")), Err(damage)].into(),
+            at: Vec::new(),
+        };
+        let mut listed = names(&["/c", "/d"]);
+        let end = run.members(&mut reader, how, &mut listed, "x").unwrap();
+        run.set_end(end, &listed);
+        let want = own(&[(Code::SetDamaged, "-"), (Code::AfterDamage, "d")]);
+        assert_eq!(items(run.report.incomplete_list()), want);
+        assert_eq!(run.report.counts.sets, 0);
+        assert_eq!(fs::read(target.path.join("c")).unwrap(), b"c");
+    }
+
+    pub(crate) fn big_file(name: &str, ino: u64, size: u64) -> BigFile {
+        BigFile {
+            number: 0,
+            info: Slice0 {
+                abi: Abi::X86_64,
+                name: name.as_bytes().to_vec(),
+                md5: Some([1; 16]),
+                dev: 1,
+                ino,
+                nlink: 3,
+                mode: 0o100_600,
+                uid: 7,
+                gid: 8,
+                size,
+                blocks: 0,
+                atime: Time { sec: 5, nsec: 6 },
+                mtime: Time { sec: 7, nsec: 8 },
+                ctime: Time::default(),
+                ntfs: false,
+            },
+            parts: Vec::new(),
+            cut: None,
+        }
+    }
+
+    #[test]
+    fn big_files_that_were_one_are_one_again_if_the_first_is_whole() {
+        let name = "unpack::tests::big_files_that_were_one_are_one_again_if_the_first_is_whole";
+        let Some(tmp) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&tmp);
+        let top = target.path.clone();
+        let mut progress = Progress::new("test", 0);
+        let mut run = started(&mut target, &mut progress);
+        let mut copies = 0;
+        let mut one = |b: &BigFile, md5: [u8; 16]| {
+            run.big(b, "x", &mut |out| {
+                copies += 1;
+                out.data(b"1234")?;
+                Ok(BigEnd { bytes: 4, md5 })
+            })
+            .unwrap();
+        };
+        one(&big_file("/a", 5, 4), [1; 16]);
+        one(&big_file("/b", 5, 4), [1; 16]);
+        // The first of these isn't as it was: the second has its own data.
+        one(&big_file("/c", 6, 4), [2; 16]);
+        one(&big_file("/d", 6, 4), [1; 16]);
+        one(&big_file("/e", 7, 9), [1; 16]);
+        one(&big_file("/../e", 8, 4), [1; 16]);
+        let mut dir = big_file("/dir", 9, 4);
+        dir.info.mode = 0o040_750;
+        one(&dir, [1; 16]);
+        assert_eq!(copies, 4);
+        std::mem::take(&mut run.bigs).split(&mut run.report);
+        let want = own(&[
+            (Code::Mismatch, "c"),
+            (Code::Mismatch, "e"),
+            (Code::BadName, "../e"),
+        ]);
+        assert_eq!(items(run.report.incomplete_list()), want);
+        let notes = items(run.report.note_list());
+        assert_eq!(
+            notes.iter().filter(|(c, _)| *c == Code::SplitLink).count(),
+            5
+        );
+        let c = run.report.counts;
+        assert_eq!((c.big_files, c.files), (4, 0));
+        assert_eq!((c.hard_links, c.dirs), (1, 1));
+        let meta = |n: &str| fs::metadata(top.join(n)).unwrap();
+        assert_eq!(meta("a").ino(), meta("b").ino());
+        assert_ne!(meta("c").ino(), meta("d").ino());
+        let m = meta("a");
+        assert_eq!((m.uid(), m.gid(), m.mode()), (7, 8, 0o100_600));
+        assert_eq!((m.mtime(), m.mtime_nsec(), m.atime_nsec()), (7, 8, 6));
+        assert_eq!(meta("dir").mode() & 0o7777, 0o750);
+    }
+
+    /// The first name can be another file by the time a later one comes.
+    #[test]
+    fn a_big_files_name_is_never_linked_to_what_took_the_first_ones_place() {
+        let name =
+            "unpack::tests::a_big_files_name_is_never_linked_to_what_took_the_first_ones_place";
+        let Some(tmp) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&tmp);
+        let top = target.path.clone();
+        let mut progress = Progress::new("test", 0);
+        let mut run = started(&mut target, &mut progress);
+        let mut copies = 0;
+        let mut one = |b: &BigFile, end: Result<[u8; 16], DataError>| {
+            run.big(b, "x", &mut |out| {
+                copies += 1;
+                out.data(&b.info.ino.to_be_bytes())?;
+                end.clone().map(|md5| BigEnd { bytes: 8, md5 })
+            })
+            .unwrap();
+        };
+        let whole = Ok([1; 16]);
+        let big = |name: &str, ino| big_file(name, ino, 8);
+        // By another big file: with names of its own, and with none.
+        one(&big("/a", 5), whole.clone());
+        one(&big("/a", 6), whole.clone());
+        one(&big("/b", 5), whole.clone());
+        one(&big("/b2", 5), whole.clone());
+        one(&big("/a2", 6), whole.clone());
+        let mut alone = big("/a", 7);
+        alone.info.nlink = 1;
+        one(&alone, whole.clone());
+        // Two more names are left of this one, then none.
+        one(&big("/a3", 6), whole.clone());
+        one(&big("/a2", 8), whole.clone());
+        one(&big("/a3", 8), whole.clone());
+        one(&big("/a4", 6), whole.clone());
+        // By a directory.
+        one(&big("/c", 9), whole.clone());
+        let mut dir = big("/c", 10);
+        dir.info.mode = 0o040_700;
+        one(&dir, whole.clone());
+        one(&big("/c2", 9), whole.clone());
+        // By one that is damaged, not as it was, or can't be written.
+        let bad = Err(DataError::Bad("no".into()));
+        let full = Err(DataError::Sink(set::SinkError::File("no".into())));
+        for (n, end) in [(20, bad), (30, Ok([2; 16])), (40, full)] {
+            one(&big(&format!("/d{n}"), n), whole.clone());
+            one(&big(&format!("/d{n}"), n + 1), end);
+            one(&big(&format!("/e{n}"), n), whole.clone());
+            one(&big(&format!("/f{n}"), n + 1), whole.clone());
+        }
+        let ino = |n: &str| {
+            let b = fs::read(top.join(n)).unwrap();
+            u64::from_be_bytes(b.try_into().unwrap())
+        };
+        for (name, want) in [
+            ("a", 7),
+            ("b", 5),
+            ("b2", 5),
+            ("a2", 8),
+            ("a3", 8),
+            ("a4", 6),
+            ("c2", 9),
+            ("d20", 21),
+            ("e20", 20),
+            ("f20", 21),
+            ("d30", 31),
+            ("e30", 30),
+            ("f30", 31),
+            ("e40", 40),
+            ("f40", 41),
+        ] {
+            assert_eq!(ino(name), want, "{name}");
+        }
+        assert!(!top.join("d40").exists());
+        let same = |a: &str, b: &str| {
+            let meta = |n: &str| fs::metadata(top.join(n)).unwrap().ino();
+            meta(a) == meta(b)
+        };
+        assert!(same("b", "b2") && same("a2", "a3"));
+        assert_eq!(copies, 20);
+        let c = run.report.counts;
+        assert_eq!((c.big_files, c.files, c.hard_links), (19, 0, 4));
+    }
+
+    /// What `members` makes of a sound set, and the paths of what it lost.
+    fn members_of(run: &mut Run<'_>, reader: &mut dyn SetReader) -> Vec<(Code, String)> {
+        run.report = Report::default();
+        let mut listed = Listing::new(Vec::new());
+        let end = run.members(reader, Holes::Unknown, &mut listed, "x");
+        end.unwrap().unwrap();
+        items(run.report.incomplete_list())
+    }
+
+    /// afio and star write just this when a file is replaced while they run
+    /// and its path comes to them twice (run).
+    #[test]
+    fn a_member_is_never_linked_to_another_file_of_its_first_names_path() {
+        let name =
+            "unpack::tests::a_member_is_never_linked_to_another_file_of_its_first_names_path";
+        let Some(tmp) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&tmp);
+        let top = target.path.clone();
+        let mut progress = Progress::new("test", 0);
+        let mut run = started(&mut target, &mut progress);
+        let read = |n: &str| fs::read(top.join(n)).unwrap();
+        let ino = |n: &str| fs::symlink_metadata(top.join(n)).unwrap().ino();
+        let there = |n: &str| top.join(n).symlink_metadata().is_ok();
+
+        let afio = |set: &[Vec<u8>]| {
+            let set = [&set.concat()[..], &afio::tests::trailer(0)].concat();
+            afio::Reader::new(Arc::new(set), None, Tools::default())
+        };
+        let m = |ino, mode, name: &str, data: &[u8]| {
+            afio::tests::old([1, ino, mode, 0, 0, 4, 1, 5], name.as_bytes(), data)
+        };
+        let (f, l) = (0o100_644, 0o120_777);
+        let set = [
+            m(5, f, "x", b"five"),
+            m(5, f, "x", b""), // the same file twice is no other one
+            m(5, f, "x2", b""),
+            m(6, f, "x", b"six"),
+            m(5, f, "y", b""),
+            m(6, f, "w", b""),
+            // No other name is left: the data are still in the set.
+            m(7, f, "z", b"seven"),
+            m(8, f, "z", b"eight"),
+            m(7, f, "z1", b""),
+            m(7, f, "z2", b""),
+            // A link's target isn't read again.
+            m(9, l, "s", b"to"),
+            m(10, l, "s", b"other"),
+            m(9, l, "s2", b""),
+        ];
+        // `check`, which writes nothing, says the same.
+        let checked = |reader: &mut dyn SetReader| {
+            let mut r = Report::default();
+            check::members(reader, 0, None, &mut r, &mut |_| {}).unwrap();
+            items(r.incomplete_list())
+        };
+        let lost = members_of(&mut run, &mut afio(&set));
+        assert_eq!(lost, checked(&mut afio(&set)));
+        assert_eq!(lost, own(&[(Code::LinkTarget, "s2")]));
+        assert_eq!((read("x"), read("w")), (b"six".into(), b"six".into()));
+        assert_eq!((read("x2"), read("y")), (b"five".into(), b"five".into()));
+        assert_eq!((read("z"), read("z1")), (b"eight".into(), b"seven".into()));
+        assert!(ino("x") == ino("w") && ino("y") == ino("x2") && ino("z1") == ino("z2"));
+        assert!(!there("s2"));
+
+        let star = |set: &[Vec<u8>]| {
+            let tar = [&set.concat()[..], &star::tests::end()].concat();
+            star::Reader::new(star::Input::Plain(Box::new(io::Cursor::new(tar))))
+        };
+        let m = |kind: u8, name: &str, data: &[u8], mtime| {
+            star::tests::dated(kind, name.as_bytes(), data, mtime)
+        };
+        let set = [
+            m(b'0', "sx", b"five", 5),
+            m(b'1', "sx", b"sx", 5),
+            m(b'0', "sx", b"six", 6),
+            // All its names have gone to the other, so its data have too.
+            m(b'1', "sy", b"sx", 5),
+            m(b'1', "sw", b"sx", 6),
+            // Which of the two it is can't be told.
+            m(b'0', "sz", b"seven", 5),
+            m(b'0', "sz", b"eight", 5),
+            m(b'1', "sz1", b"sz", 5),
+            // What the set gives no file for, or doesn't have at all, isn't
+            // what an earlier set had there.
+            m(b'M', "x", b"part", 5),
+            m(b'1', "x3", b"x", 5),
+            m(b'1', "w2", b"w", 5),
+            // A new file with the inode of a removed one: star takes it for
+            // another name of that.
+            m(b'0', "old", b"old", 5),
+            m(b'1', "new", b"old", 6),
+            m(b'1', "new2", b"new", 6),
+        ];
+        let lost = members_of(&mut run, &mut star(&set));
+        assert_eq!(lost, checked(&mut star(&set)));
+        let want = own(&[
+            (Code::LinkTarget, "sy"),
+            (Code::LinkTarget, "sz1"),
+            (Code::Unsupported, "x"),
+            (Code::LinkTarget, "x3"),
+            (Code::LinkTarget, "w2"),
+            (Code::LinkTarget, "new"),
+            (Code::LinkTarget, "new2"),
+        ]);
+        assert_eq!(lost, want);
+        assert_eq!((read("sx"), ino("sx")), (b"six".into(), ino("sw")));
+        assert!(
+            !["sy", "sz1", "x3", "w2", "new", "new2"]
+                .into_iter()
+                .any(there)
+        );
+    }
+
+    #[test]
+    fn what_did_not_reach_the_disk_stops_the_run() {
+        let name = "unpack::tests::what_did_not_reach_the_disk_stops_the_run";
+        let Some(tmp) = as_root(name) else {
+            return;
+        };
+        let mut target = target(&tmp);
+        // This one can't be synced.
+        target.mounts[0].dir = sys::open_path(target.root(), b"").unwrap();
+        let mut progress = Progress::new("test", 0);
+        let end = super::run(&no_media(), &Tools::default(), &mut target, &mut progress);
+        let Stopped(why) = end.stopped.unwrap();
+        assert!(why.starts_with("not all is on the disk"), "{why}");
+    }
+
+    /// afio's and star's own archives and getfattr's and getfacl's lists, as
+    /// a medium in DISC.
+    fn fixtures(disc: &Path) -> Media {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        fs::create_dir(disc).unwrap();
+        for (file, to) in [
+            ("afio/tree.afio.gz", "0"),
+            ("star/tree.star.gz", "1"),
+            ("star/tree.list", "names"),
+            ("lists/acl", "acl"),
+            ("lists/xattr", "xattr"),
+        ] {
+            fs::copy(from.join(file), disc.join(to)).unwrap();
+        }
+        // The lists are of another tree: one path of theirs becomes one of
+        // this.
+        for f in ["acl", "xattr"] {
+            let text = fs::read(disc.join(f)).unwrap();
+            let mut out = Vec::new();
+            for l in text.split_inclusive(|&b| b == b'\n') {
+                match l.strip_prefix(b"# file: mnt/t/l/plain") {
+                    Some(rest) => out.extend([b"# file: a/small", rest].concat()),
+                    None => out.extend(l),
+                }
+            }
+            fs::write(disc.join(f), out).unwrap();
+            run("gzip", &[disc.join(f).to_str().unwrap()]);
+        }
+        let place = |rel: &str| Place {
+            medium: 0,
+            rel: rel.into(),
+        };
+        let set = |number: u32, format| SetFile {
+            number,
+            format,
+            codec: Some(Codec::Gzip),
+            place: place(&number.to_string()),
+            size: fs::metadata(disc.join(number.to_string())).unwrap().len(),
+            filelist: None,
+            xattrs: None,
+            acls: None,
+        };
+        let mut media = no_media();
+        media.discs = vec![Medium {
+            number: 1,
+            dir: disc.into(),
+        }];
+        media.sets = vec![set(0, Format::Afio), set(1, Format::Star)];
+        media.sets[0].xattrs = Some(place("xattr.gz"));
+        media.sets[0].acls = Some(place("acl.gz"));
+        media.sets[1].filelist = Some(place("names"));
+        media
+    }
+
+    #[test]
+    fn a_whole_backup_from_the_real_programs_output() {
+        let name = "unpack::tests::a_whole_backup_from_the_real_programs_output";
+        let Some(tmp) = as_root(name) else {
+            return;
+        };
+        let media = fixtures(&tmp.0.join("disc"));
+        let tools = Tools::find(&crate::codec::TOOL_DIRS.map(Path::new));
+        if tools.bzip2.is_none() {
+            eprintln!("skipped: no bzip2 here, which the star set needs");
+            return;
+        }
+        let mut target = target(&tmp);
+        let top = target.path.clone();
+        let mut progress = Progress::new("test", media.total());
+        let end = super::run(&media, &tools, &mut target, &mut progress);
+        assert_eq!(end.stopped, None);
+        let lost = items(end.report.incomplete_list());
+        let of = |code| lost.iter().filter(|(c, _)| *c == code).count();
+        // Set 1 has no lists where set 0 does.  Of the lists' other paths, a
+        // file and a directory have something to set, each in both lists.
+        assert_eq!(of(Code::ListDamaged), 1, "{lost:?}");
+        assert_eq!(of(Code::NoSuchPath), 4, "{lost:?}");
+        assert_eq!(lost.len(), 5, "{lost:?}");
+        // The star set's paths have parents it doesn't hold.
+        let notes = items(end.report.note_list());
+        for p in ["mnt", "mnt/t"] {
+            assert!(notes.contains(&(Code::ParentMade, p.into())), "{notes:?}");
+        }
+        afio_tree(&top);
+        star_tree(&top.join("mnt/t/s"));
+    }
+
+    fn afio_tree(top: &Path) {
+        let meta = |n: &str| top.join(n).symlink_metadata().unwrap();
+        assert_eq!(fs::read(top.join("a/small")).unwrap(), b"hello\n");
+        assert_eq!(fs::read(top.join("a/x.z")).unwrap().len(), 29);
+        assert_eq!(meta("a/h1").ino(), meta("a/h2").ino());
+        assert_eq!(meta("a/s1").ino(), meta("a/s2").ino());
+        let m = meta("a/setuid");
+        assert_eq!((m.uid(), m.gid(), m.mode()), (1, 4, 0o104_755));
+        assert!(meta("a/1960").mtime() < 0);
+        assert_eq!(meta("a/dir").mode() & 0o7777, 0o1777);
+        for dir in ["a", "a/dir"] {
+            assert_eq!(meta(dir).mtime(), 1_580_702_706);
+        }
+        let to = fs::read_link(top.join("a/abs")).unwrap();
+        assert_eq!(to, Path::new("/nonexistent/x"));
+        let dir = fs::File::open(top.join("a")).unwrap();
+        let empty = sys::get_xattr(&dir, b"small", b"user.empty").unwrap();
+        assert_eq!(empty.as_deref(), Some(&b""[..]));
+    }
+
+    fn star_tree(top: &Path) {
+        let meta = |n: &str| fs::metadata(top.join(n)).unwrap();
+        let hole = meta("all-hole");
+        assert_eq!((hole.len(), hole.blocks()), (5_000_000, 0));
+        let both = fs::read(top.join("hole-both")).unwrap();
+        assert_eq!(both.len(), 1 << 20);
+        assert_eq!(&both[73 * 4096..][..4], b"data");
+        assert_eq!(meta("hole-both").blocks(), 8);
+        let old = meta("old");
+        assert_eq!((old.mtime(), old.mtime_nsec()), (-2, 500_000_000));
+        let dir = fs::File::open(top).unwrap();
+        let has = |n: &[u8], attr: &[u8]| sys::get_xattr(&dir, n, attr).unwrap().is_some();
+        // The ACLs name users and groups that no passwd here has; star's
+        // own numbers did it.
+        assert!(has(b"acl", crate::acl::ACCESS) && has(b"dir", crate::acl::DEFAULT));
+        assert!(!has(b"small", crate::acl::ACCESS));
+    }
+}

@@ -331,10 +331,54 @@ pub struct Snap {
 /// backup failed (holt-json.md's open question 22, stick-config.md).
 pub const UNCHECKED_TAG: &str = "bko-unchecked";
 
+/// What a backup lacks, as the backup tool's tags on it say
+/// (bko-stick-backup; bko-stick-restore says the same in words).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// `partial:N`: N paths it couldn't read whole; None when the tag
+    /// doesn't say how many (partial all the same).
+    Partial(Option<u64>),
+    /// `excluded:WHAT`: a folder's contents (`/home`) or a raw volume
+    /// (`VG/LV`) left out on purpose.
+    LeftOut(String),
+    /// `degraded:NAME`: an array or pool with a disk missing or failing.
+    Degraded(String),
+    /// `restore-refused`: its layout said that a restore refuses it.
+    Refused,
+    /// `restore-asks`: its layout said that a restore needs a decision.
+    Asks,
+}
+
 impl Snap {
     /// Its check after the backup failed (`UNCHECKED_TAG`).
     pub fn unchecked(&self) -> bool {
         self.tags.iter().any(|t| t == UNCHECKED_TAG)
+    }
+
+    /// What it lacks, in its tags' order, its names cleaned for a screen.
+    pub fn gaps(&self) -> Vec<Gap> {
+        let name = |x: &str| Clean::line(x, 40).as_str().to_string();
+        self.tags
+            .iter()
+            .filter_map(|t| match t.split_once(':') {
+                Some(("partial", n)) => Some(Gap::Partial(n.parse().ok())),
+                Some(("excluded", x)) => Some(Gap::LeftOut(name(x))),
+                Some(("degraded", x)) => Some(Gap::Degraded(name(x))),
+                None if t == "restore-refused" => Some(Gap::Refused),
+                None if t == "restore-asks" => Some(Gap::Asks),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The one word for what it lacks, on the list and in Review:
+    /// "degraded" when that is all, else "incomplete"; None, nothing.
+    pub fn mark(&self) -> Option<&'static str> {
+        let g = self.gaps();
+        if g.is_empty() {
+            return None;
+        }
+        Some(if g.iter().all(|x| matches!(x, Gap::Degraded(_))) { super::strings::DEGRADED } else { super::strings::INCOMPLETE })
     }
 
     pub fn short_id(&self) -> Clean {
@@ -500,6 +544,34 @@ mod tests {
         assert_eq!(id_check(Some("fb1e7ec987523d2c"), None), IdCheck::CantCheck, "no readable id in the repository's config");
         assert_eq!(id_check(None, r), IdCheck::NoneKept);
         assert_eq!(id_check(Some(""), None), IdCheck::NoneKept);
+    }
+
+    #[test]
+    fn what_a_backups_tags_say_it_lacks() {
+        let of = |tags: &[&str]| Snap { id: "ab".into(), time: 0, offset: 0, hostname: "x".into(), tags: tags.iter().map(|t| t.to_string()).collect(), bytes: None, path: Some("/".into()), original: None };
+        for (tag, gap, mark) in [
+            ("partial:3", Gap::Partial(Some(3)), "incomplete"),
+            // No count it can read: partial all the same.
+            ("partial:x", Gap::Partial(None), "incomplete"),
+            ("partial:", Gap::Partial(None), "incomplete"),
+            ("excluded:/home", Gap::LeftOut("/home".into()), "incomplete"),
+            ("excluded:/srv/a:b", Gap::LeftOut("/srv/a:b".into()), "incomplete"),
+            ("excluded:vg0/scratch", Gap::LeftOut("vg0/scratch".into()), "incomplete"),
+            ("restore-refused", Gap::Refused, "incomplete"),
+            ("restore-asks", Gap::Asks, "incomplete"),
+            ("degraded:md0", Gap::Degraded("md0".into()), "degraded"),
+        ] {
+            let x = of(&["weekly", tag]);
+            assert_eq!((x.gaps(), x.mark()), (vec![gap], Some(mark)), "{tag}");
+        }
+        for tag in ["weekly", "partial", "degraded", "excluded", "bko-unchecked", "restore-other", "x:partial:3"] {
+            assert_eq!((of(&[tag]).gaps(), of(&[tag]).mark()), (vec![], None), "{tag}");
+        }
+        // Files missing outweigh the array.
+        assert_eq!(of(&["degraded:md0", "partial:1"]).mark(), Some("incomplete"));
+        assert_eq!(of(&["degraded:md0", "degraded:tank"]).mark(), Some("degraded"));
+        // A repository's text: no control character reaches a screen.
+        assert_eq!(of(&["excluded:/a\u{1b}[31mb"]).gaps(), [Gap::LeftOut(Clean::line("/a\u{1b}[31mb", 40).as_str().to_string())]);
     }
 
     #[test]

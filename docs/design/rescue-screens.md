@@ -336,6 +336,12 @@ rustic-bko repository), so typing is the fallback.
   screen's look, without the "this computer" check) comes before Snapshot;
   with one hostname it's skipped.
 - < Shell > is here for a backup drive that needs mounting by hand.
+- Nothing listed because the search failed or took too long: the screen
+  says so and why, never that there are no backups.  Nothing found, but
+  filesystems it couldn't look in: they are named (three, then how many
+  more).  Both have < Look again >, which unmounts what the search left
+  and searches once more.  An image without the search program says
+  nothing, as before (2026-12-22, the user).
 - Drawn by itself, as here, it's the first screen: no Back, and `L`, `C`
   and `P` work as on Machine.  Chosen from Machine, it has < Back > after
   < Shell >, and Back goes to Machine.
@@ -781,7 +787,9 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   machine?".  Tags such as `weekly` are shown.  A backup the backup tool
   tagged `bko-unchecked` (its check after the backup failed; holt-json.md's
   open question 22) shows "unchecked" there instead, before "newest", and
-  a line under the list says what it means.
+  a line under the list says what it means.  One that lacks something
+  shows "incomplete" or "degraded" there ("A backup that lacks
+  something", below).
 - The layout comes from the chosen backup's `system.json` (built:
   holt-json.md's open question 15).  On Disks, once the backup is chosen,
   `bko-holt snapshot-layout` reads it from that backup, the newest too.
@@ -869,6 +877,42 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   otherwise).
 - backup-store.md's one layout (approved 2026-12-07, not built) keeps
   "checked" as no `bko-unchecked` tag, so this row stays as it is there.
+
+### A backup that lacks something
+
+```text
+ BackOtter rescue                                                       Snapshot
+
+  ┌──────────────────────── This backup isn't whole ─────────────────────────┐
+  │                                                                          │
+  │ The backup of 22 Nov 2026 02:00 CET:                                     │
+  │ - Paths that couldn't be read whole when it was made: 3.  They are       │
+  │ missing, or come back without their owner and permissions.               │
+  │ - Left out of it, so empty after a restore: /home.                       │
+  │                                                                          │
+  │ Choosing it erases nothing yet.  Use this backup all the same?           │
+  │                                                                          │
+  │                < Use this backup >    < Choose another >                 │
+  └──────────────────────────────────────────────────────────────────────────┘
+```
+
+- 2026-12-22, the user: a mark, one question, and the mark again in
+  Review.  bko-stick-backup's tags say what a backup lacks: `partial:N`,
+  `excluded:PATH` (a folder, or a raw volume as `VG/LV`), `degraded:NAME`,
+  `restore-refused` and `restore-asks` (`Snap::gaps`).
+- Its tag column says "incomplete", or "degraded" when a degraded array or
+  pool is all, after "unchecked" and before "newest"; a
+  line under the list says to choose it to see what it lacks.  The newest
+  keeps the focus: the question is what stops a hurried Enter.
+- Choosing it names every gap (three names of a kind, then how many more)
+  and asks, the focus on < Choose another >, Esc the same.  No disk has
+  been chosen yet.  The backup in use isn't asked about again.
+- For a degraded array or pool it names "Restore this PC", which gives each
+  missing disk a new one (stick-stacks.md); bko-rescue doesn't, so an array
+  comes back degraded, and load refuses a pool in its plan.  (The tag is
+  there for a failing disk too, which is in the layout and comes back whole.)
+- Review's heading then says "from the INCOMPLETE backup of" or "from the
+  DEGRADED backup of".
 
 ## 5. Disks
 

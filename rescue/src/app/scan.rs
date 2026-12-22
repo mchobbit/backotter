@@ -27,8 +27,11 @@
 //! snapshot newer than it is unchecked; with no README.txt every one; with
 //! no usable ID the newest).  Nothing there is moved, tagged or written.
 //!
-//! No program (an image from before it) or a scan that fails: nothing is
-//! listed, and typing is all there is, as before.  The scan is Linux's.
+//! No program (an image from before it): nothing is listed, and typing is
+//! all there is, as before.  A scan that fails lists nothing too, but Type
+//! a location says so and why, and < Look again > scans once more; the
+//! same with nothing found, when the scan names filesystems it couldn't
+//! look in (its `skipped`).  The scan is Linux's.
 //!
 //! A typed address may name a machine's folder in a store
 //! (`.../backotter/machines/ID`, as README.txt and the store's own
@@ -179,7 +182,7 @@ pub fn release_cmd(prog: &Path, keep: Option<&str>) -> Cmd {
 
 /// The stores of a `bko-store-scan` document, in its order, each with its
 /// machines (a store with none is left out).  Anything it can't read is an
-/// error: the caller lists nothing.
+/// error: the caller lists nothing, and says why.
 pub fn read(v: &Value) -> Result<Vec<Store>, String> {
     if v.get_str("format") != Some(FORMAT) {
         return Err(format!("not a {FORMAT} document"));
@@ -241,6 +244,13 @@ pub fn read(v: &Value) -> Result<Vec<Store>, String> {
         }
     }
     Ok(out)
+}
+
+/// The filesystems a `bko-store-scan` document (one `read` takes) says it
+/// couldn't look in (`skipped`: the mount failed, or a folder's read), by
+/// device.
+pub fn skipped(v: &Value) -> Vec<String> {
+    v.arr_at(&["skipped"]).iter().filter_map(|k| k.get_str("device")).filter(|d| path_ok(d)).map(str::to_string).collect()
 }
 
 /// An old stick's folder's snapshots (newest first) its README.txt
@@ -315,6 +325,16 @@ mod tests {
         assert_eq!(f[1].old_layout_for("20261120-000000"), Some("/run/bko-store/sdb4/backups/machines/root-x/layout.json"));
         assert_eq!(f[1].checked_snapshot.as_deref().map(|c| &c[..8]), Some("3be04d2a"));
         assert_eq!(f[0].old_layout_for("20261120-000000"), None);
+    }
+
+    #[test]
+    fn a_scan_names_what_it_couldnt_look_in() {
+        let v = crate::json::parse(
+            r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[{"device":"/dev/sdc1","why":"mount failed"},{"device":"/dev/sdd1"},{"why":"x"},{"device":"rel"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(skipped(&v), ["/dev/sdc1", "/dev/sdd1"]);
+        assert!(skipped(&doc(LOVELACE)).is_empty());
     }
 
     #[test]

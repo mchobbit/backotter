@@ -4,6 +4,8 @@
 //! hostname, an address) is made by a function here from the cleaned
 //! parts; nothing from outside is ever a format string.
 
+use super::repo::Gap;
+
 // ---- Screens' names (the title line's right) ----
 pub const SCR_MACHINE: &str = "Machine";
 pub const SCR_NETWORK: &str = "Network";
@@ -67,19 +69,34 @@ pub const SCANNING: &str = "Looking for backups on this computer's disks.  Each 
 pub const FOUND_TEXT: &str = "Backups found on this computer's disks:";
 pub const FOUND_TYPE: &str = "Or type the address of your backup, as written on the sheet from when the backups were set up:";
 pub const FOUND_PICK_FIRST: &str = "Pick one first: move to it with the arrows, or type an address.";
+pub const BTN_LOOK_AGAIN: &str = "Look again";
+/// The scan gave no answer: that isn't "no backups".
+pub fn scan_failed(why: &str) -> String {
+    format!("Looking for backups on this computer's disks failed, so there may be some all the same: {why}")
+}
+/// Nothing found, and the scan couldn't look in these.
+pub fn scan_skipped(devices: &[String]) -> String {
+    format!("No backups were found here, but these couldn't be searched: {}.", some_of(devices))
+}
+
+/// At most three of NAMES: "a, b and c", "a, b, c and 2 more".
+fn some_of(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+    match (shown.as_slice(), names.len().saturating_sub(3)) {
+        ([], _) => String::new(),
+        ([a], _) => (*a).to_string(),
+        (s, 0) => format!("{} and {}", s[..s.len() - 1].join(", "), s[s.len() - 1]),
+        (s, n) => format!("{} and {n} more", s.join(", ")),
+    }
+}
 
 /// A store's machines on its row: "backups of lovelace and babbage", at
 /// most three named.
 pub fn found_of(names: &[String]) -> String {
-    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
-    let more = names.len().saturating_sub(3);
-    let list = match (shown.as_slice(), more) {
-        ([], _) => return "backups".to_string(),
-        ([a], 0) => (*a).to_string(),
-        (s, 0) => format!("{} and {}", s[..s.len() - 1].join(", "), s[s.len() - 1]),
-        (s, n) => format!("{} and {n} more", s.join(", ")),
-    };
-    format!("backups of {list}")
+    if names.is_empty() {
+        return "backups".to_string();
+    }
+    format!("backups of {}", some_of(names))
 }
 
 /// The password screen for a store, before its machine is known.
@@ -354,6 +371,41 @@ pub const NEWEST_USUAL: &str = "  The newest is usually the one you want.";
 /// (holt-json.md's open question 22), and the line under the list.
 pub const UNCHECKED: &str = "unchecked";
 pub const UNCHECKED_AFTER: &str = "\"unchecked\": the check after that backup failed.  Its files may still be good, but it may hold no disk layout of its own.";
+/// The tag column of a snapshot the backup tool's tags say lacks something
+/// (`Snap::mark`), the line under the list, and the question once such a
+/// one is chosen.
+pub const INCOMPLETE: &str = "incomplete";
+pub const DEGRADED: &str = "degraded";
+pub const MARKED_AFTER: &str = "\"incomplete\" or \"degraded\": choose that backup to see what it lacks.";
+pub const GAPS_TITLE: &str = "This backup isn't whole";
+pub const BTN_USE_BACKUP: &str = "Use this backup";
+pub const BTN_CHOOSE_ANOTHER: &str = "Choose another";
+/// What the backup of WHEN lacks, a line each.
+pub fn gaps_text(when: &str, gaps: &[Gap]) -> String {
+    let mut t = format!("The backup of {when}:");
+    let mut left = Vec::new();
+    let mut degraded = Vec::new();
+    for g in gaps {
+        match g {
+            Gap::Partial(n) => {
+                let n = n.map_or_else(|| "an unknown number".to_string(), |n| n.to_string());
+                t.push_str(&format!("\n- Paths that couldn't be read whole when it was made: {n}.  They are missing, or come back without their owner and permissions."));
+            }
+            Gap::LeftOut(x) => left.push(x.clone()),
+            Gap::Degraded(x) => degraded.push(x.clone()),
+            Gap::Refused => t.push_str("\n- Its disk layout said that a restore refuses it as it is.  If so, bko-rescue stops and says why."),
+            Gap::Asks => t.push_str("\n- Its disk layout said that a restore needs a decision from you."),
+        }
+    }
+    if !left.is_empty() {
+        t.push_str(&format!("\n- Left out of it, so empty after a restore: {}.", some_of(&left)));
+    }
+    if !degraded.is_empty() {
+        t.push_str(&format!("\n- An array or pool with a disk missing or failing when it was made: {}.  Restored here, it may be degraded again, or the restore is refused.  \"Restore this PC\" in the stick's boot menu can make it whole.", some_of(&degraded)));
+    }
+    t.push_str("\n\nChoosing it erases nothing yet.  Use this backup all the same?");
+    t
+}
 /// The newest unchecked (holt-json.md's open question 28): the first row,
 /// which chooses nothing, what OK there says, and the words under the
 /// list in place of `NEWEST_USUAL`.
@@ -1070,11 +1122,13 @@ pub fn review_unshown(nodes: &str) -> String {
 pub const REVIEW_NO_ROWS: &str = "bko-holt's plan names no disk to write, so there is nothing to confirm: go back to Disks, or make a report.";
 pub const BTN_TO_PASSPHRASES: &str = "Go back to the passphrases";
 pub const BTN_TO_RESUME: &str = "Go back to the Resume choice";
-pub fn review_head(host: &str, os: Option<&str>, when: &str, size: Option<&str>, same: bool) -> String {
+/// MARK: what `Snap::mark` says the backup is, if anything.
+pub fn review_head(host: &str, os: Option<&str>, mark: Option<&str>, when: &str, size: Option<&str>, same: bool) -> String {
     let os = os.map(|x| format!(" ({x})")).unwrap_or_default();
+    let mark = mark.map(|x| x.to_ascii_uppercase() + " ").unwrap_or_default();
     let size = size.map(|x| format!(", {x}")).unwrap_or_default();
     let from = if same { "Backed up from this computer." } else { "Backed up from a different computer." };
-    format!("Restore {host}{os} from the backup of {when}{size}.  {from}")
+    format!("Restore {host}{os} from the {mark}backup of {when}{size}.  {from}")
 }
 pub const REVIEW_ERASE: &str = "These disks will be ERASED, then filled from the backup.  Type the last six characters of each serial.  Check it against the label on the disk if you can: that's how you know it is the right disk.";
 pub const REVIEW_ERASE_PLAIN: &str = "These disks will be ERASED, then filled from the backup:";
@@ -1893,7 +1947,7 @@ pub const NO_RAM_FOR_SECRETS: &str = "no file system in memory for the passwords
 pub const ALL: &[&str] = &[
     SCR_MACHINE, SCR_NETWORK, SCR_REPOSITORY, SCR_KEYBOARD, SCR_SNAPSHOT, SCR_REPORT, SCR_DISKS, SCR_START, START_TITLE, CHECK_HOLT_TITLE, CHECKING_HOLT, MACHINE_TITLE,
     MACHINE_NONE_HERE, MACHINE_AFTER, MACHINE_PICK_FIRST, NO_NAME, BTN_TYPE_LOCATION, BTN_KEYBOARD, STATE_CHECKSUM_BAD,
-    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
+    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, BTN_LOOK_AGAIN, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
     STATE_CHECKSUM_MISSING, STATE_SCHEMA_UNKNOWN, STATE_UNREADABLE, STATE_OTHER, STATE_NO_REPO, STATE_BAD_REPO, LOCATION_TITLE, LOCATION_ASK,
     LOCATION_EXAMPLES, LOCATION_MISSING, LOCATION_DAMAGED, LOCATION_UNREADABLE, LOCATION_EMPTY, LOCATION_NO_HOLT,
     LOCATION_EMPTY_FIELD, LOCATION_BAD, KEYBOARD_BEFORE_TYPING, TWO_STICKS_TITLE, TWO_STICKS, BTN_RETRY, HOLT_TITLE,
@@ -1903,7 +1957,7 @@ pub const ALL: &[&str] = &[
     OPENING_TITLE, FROM_DEFAULT, FROM_CHOSEN, K_CHANGES, KEYBOARD_SSH, KEYBOARD_SERIAL, KEYBOARD_FIXED, OFFER_TITLE,
     OFFER_DESKTOP, BTN_ANOTHER_LAYOUT, LAYOUT_TITLE, LAYOUT_TEXT, TRY_IT, LAYOUT_FAILED_TITLE, RECOVERY_TITLE, RECOVERY_TEXT,
     RECOVERY_PLAIN, RECOVERY_AFTER, RECOVERY_CHECKING, RECOVERY_SUM, RECOVERY_NOT_IT, RECOVERY_PROBLEM_TITLE, WHICH_TITLE,
-    WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, SNAPSHOT_NO_PATH, NEWEST_UNCHECKED, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
+    WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, SNAPSHOT_NO_PATH, NEWEST_UNCHECKED, INCOMPLETE, DEGRADED, MARKED_AFTER, GAPS_TITLE, BTN_USE_BACKUP, BTN_CHOOSE_ANOTHER, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
     WHAT_HAPPENED, WHY, TODO, BTN_REPORT, BTN_RAW, BTN_NETWORK, BTN_MACHINE, RAW_TITLE, UNREACHABLE_WHY, UNREACHABLE_TODO,
     UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,
     MISMATCH_TODO, MISMATCH_TITLE, ERROR_WHY, ERROR_TODO, ERROR_TITLE, UNREADABLE_LIST, MAKING_REPORT_TITLE, MAKING_REPORT,
@@ -1966,7 +2020,11 @@ mod tests {
             earlier("lovelace", 4711),
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
             shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),
-            review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
+            review_head("lovelace", Some("Debian 13"), None, "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
+            review_head("lovelace", Some("Debian 13"), Some(INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
+            scan_failed("it took too long, and was stopped"),
+            scan_skipped(&["sdc1".to_string(), "sdd2".to_string()]),
+            gaps_text("22 Nov 2026 02:00 CET", &[Gap::Partial(Some(3)), Gap::LeftOut("/home".into()), Gap::Degraded("md0".into()), Gap::Refused, Gap::Asks]),
             boot_kb("lovelace", "German", "English (US)", Some("German"), Some(YZ_SWAPPED_BOOT), None),
             boot_kb("lovelace", "English (US)", "German", None, None, Some("the passphrase for /home")),
             kb_start_differs("English (US)", "lovelace", &["English (US)".to_string(), "German".to_string()]),
@@ -2011,6 +2069,19 @@ mod tests {
         ] {
             assert_eq!(Clean::text(&s, usize::MAX).as_str(), s);
         }
+    }
+
+    /// Every gap is named, long lists cut after three.
+    #[test]
+    fn what_a_backup_lacks_in_words() {
+        let left = |v: &[&str]| v.iter().map(|x| Gap::LeftOut(x.to_string())).collect::<Vec<_>>();
+        let t = gaps_text("22 Nov 2026 02:00 CET", &left(&["/a", "/b", "/c", "/d", "vg0/e"]));
+        assert_eq!(t, "The backup of 22 Nov 2026 02:00 CET:\n- Left out of it, so empty after a restore: /a, /b, /c and 2 more.\n\nChoosing it erases nothing yet.  Use this backup all the same?");
+        assert!(gaps_text("x", &left(&["/a", "/b"])).contains(": /a and /b."));
+        assert!(gaps_text("x", &[Gap::Partial(Some(1))]).contains("whole when it was made: 1.  "));
+        assert!(gaps_text("x", &[Gap::Partial(None)]).contains("whole when it was made: an unknown number.  "));
+        assert!(gaps_text("x", &[Gap::Degraded("md0".into())]).contains("made: md0.  Restored here, it may be degraded again, or the restore is refused.  \"Restore this PC\""));
+        assert!(gaps_text("x", &[Gap::Refused]).contains("a restore refuses it as it is") && gaps_text("x", &[Gap::Asks]).contains("needs a decision from you"));
     }
 
     /// Open question 47: the characters named, the rest counted.

@@ -850,7 +850,10 @@ out = []
 def walk(v):
     if isinstance(v, dict):
         if "time" in v and "tree" in v and "id" in v:
-            out.append(v)
+            # The EFI partitions or boot environments alone: what a stopped
+            # backup run left of its merge, without the system.
+            if not v.get("paths") or set(v["paths"]) - {"/run/bko-esp", "/run/bko-be"}:
+                out.append(v)
             return
         for x in v.values():
             walk(x)

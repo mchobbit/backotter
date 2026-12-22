@@ -3438,7 +3438,7 @@ fn review_at_its_fullest() {
         disk("sdb", 2_000_398_934_016, "WDC WD20EFRX-68EUZN0", "WD-WCC4M5XK7HPL"),
     ];
     let rows: Vec<crate::ui::SerialRow> = disks.iter().enumerate().map(|(i, c)| super::review::serial_row(i + 1, s::WORD_ERASED, c).0).collect();
-    let text = format!("{}\n\n{}", s::review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false), s::REVIEW_ERASE);
+    let text = format!("{}\n\n{}", s::review_head("lovelace", Some("Debian 13"), None, "22 Nov 2026 02:00 CET", Some("61.2 GB"), false), s::REVIEW_ERASE);
     let after = [
         format!("{:<10}{}", s::CHANGES, s::shrinks("/", "4.3", "465 GB", "445 GB", false)),
         format!("{:<10}{}", "", s::CHANGE_PASSPHRASE),
@@ -3464,6 +3464,13 @@ fn review_at_its_fullest() {
         assert!(screen.contains(want), "{want}: {screen}");
     }
     ui.golden("fullest", 0, "review-fullest");
+    // The backup's mark in the heading takes no row more.
+    let marked = s::review_head("lovelace", Some("Debian 13"), Some(s::INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false);
+    r.text = Clean::text(&format!("{marked}\n\n{}", s::REVIEW_ERASE), cap::PROBLEM);
+    ui.shot("marked", Dialog::review(&r, &[]));
+    let with = ui.text("marked", 0);
+    assert!(with.contains("from the INCOMPLETE backup of"), "{with}");
+    assert_eq!(with.lines().skip(5).collect::<Vec<_>>(), screen.lines().skip(5).collect::<Vec<_>>(), "{with}");
 }
 
 // ---- RT12 part 2: Restore, Done, Failure ----
@@ -4536,6 +4543,106 @@ fn plain_mode_says_the_row_chooses_nothing() {
     let at = out.find("Which backup?").unwrap();
     let end = out.find("Planning").unwrap_or(out.len());
     golden("tests/screens/app-plain-snapshot-unchecked.txt", &out[at..end]);
+}
+
+/// lovelace's backups, the I-th tagged TAGS.
+fn snapshots_tagged(tagged: &[(usize, &[&str])]) -> Vec<u8> {
+    use crate::json::Value;
+    let mut v = crate::json::parse(&String::from_utf8(fixture("rustic/lovelace/02-snapshots/stdout")).unwrap()).unwrap();
+    let snaps = v.at_mut(&["0", "snapshots"]).and_then(Value::as_array_mut).unwrap();
+    for (i, tags) in tagged {
+        snaps[*i].put("tags", Value::Arr(tags.iter().map(|t| Value::Str((*t).into())).collect()));
+    }
+    (v.pretty() + "\n").into_bytes()
+}
+
+#[test]
+fn a_backup_that_lacks_something_is_marked_and_agreed_to_first() {
+    let tags: &[(usize, &[&str])] = &[(0, &["partial:3", "excluded:/home"]), (1, &["degraded:md0"]), (2, &["bko-unchecked", "partial:1"])];
+    let app = || t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(tags)));
+    let first = [Pick(0), Sec(PASSWORD.to_vec()), P, P];
+    // The newest: marked in "newest"'s place and still chosen first; No
+    // goes back to the list, nothing chosen.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(0), Reply::No, Pick(0), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles()[2..], ["Which backup?", s::GAPS_TITLE, "Which backup?", s::GAPS_TITLE, "Which backup?"]);
+    assert!(t.app.snap.is_none());
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("(*) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{snap}");
+    assert!(snap.contains("( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB   degraded     3be04d2a"), "{snap}");
+    assert!(snap.contains("( ) 20 Nov 2026 02:00 UTC+01:00    60.9 GB   unchecked    d1185e77"), "{snap}");
+    assert!(ui.flat("Which backup?", 0).contains(s::MARKED_AFTER), "{snap}");
+    let gaps = ui.flat(s::GAPS_TITLE, 0);
+    for want in ["The backup of 22 Nov 2026 02:00 UTC+01:00:", "whole when it was made: 3.", "so empty after a restore: /home.", "Choosing it erases nothing yet.", "< Use this backup >", "< Choose another >"] {
+        assert!(gaps.contains(want), "{want}: {gaps}");
+    }
+    ui.golden("Which backup?", 0, "snapshot-incomplete");
+    ui.golden(s::GAPS_TITLE, 0, "backup-gaps");
+    // Yes: on to Disks.  Back and the same backup: not asked again;
+    // another one that lacks something: asked.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(0), Reply::Yes, P, Back, Pick(0), P, Back, Pick(1), Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let disks = "Where each disk goes";
+    assert_eq!(ui.titles()[2..], ["Which backup?", s::GAPS_TITLE, disks, "Which backup?", disks, "Which backup?", s::GAPS_TITLE, disks]);
+    assert!(ui.flat(s::GAPS_TITLE, 1).contains("\"Restore this PC\" in the stick's boot menu can make it whole."), "{}", ui.text(s::GAPS_TITLE, 1));
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("3be04d2a"));
+    // A backup that lacks nothing: no question, no line.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(3), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles()[2..], ["Which backup?", disks]);
+    let mut t = tt("stick-three", "lovelace");
+    let mut ui = Shots::new(script(&[&start(), &first, &[Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(!ui.flat("Which backup?", 0).contains("incomplete"));
+}
+
+#[test]
+fn a_question_with_every_gap_fits_its_screen() {
+    let long = format!("excluded:/{}", "x".repeat(200));
+    let tags: &[&str] = &["partial:18446744073709551615", &long, &long, &long, &long, "degraded:md0", "degraded:tank", "restore-refused"];
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, tags)])));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let flat = ui.flat(s::GAPS_TITLE, 0);
+    for want in ["The backup of", "and 1 more.", "md0 and tank.", "stops and says why.", "Use this backup all the same?", "< Choose another >"] {
+        assert!(flat.contains(want), "{want}: {}", ui.text(s::GAPS_TITLE, 0));
+    }
+}
+
+#[test]
+fn plain_mode_asks_about_a_backup_that_lacks_something() {
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, &["excluded:/home"])])));
+    let mut pl = Plain::new(FakeLine::typed("1\ncorrect horse\n1\nn\n1\ny\n"), Lines::Utf8);
+    t.app.run(&mut pl);
+    let out = pl.into_line().out;
+    assert!(out.contains("  1) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{out}");
+    assert_eq!(out.matches("so empty after a restore: /home.").count(), 2, "{out}");
+    assert!(out.contains("y) use this backup") && out.contains("n) choose another"), "{out}");
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
+}
+
+#[test]
+fn review_says_the_backup_is_incomplete_or_degraded() {
+    for (tags, want) in [(&["excluded:/home", "degraded:md0"][..], "from the INCOMPLETE backup of 22 Nov 2026"), (&["degraded:md0"][..], "from the DEGRADED backup of 22 Nov 2026")] {
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.disks = "app-lovelace".into();
+            f.snapshots = Some(snapshots_tagged(&[(0, tags)]));
+        });
+        let pass = b"two words".to_vec();
+        let mut ui = Shots::new(script(&[
+            &start(),
+            &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Yes, P],
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let review = ui.flat("Ready to restore", 0);
+        assert!(review.contains(want), "{review}");
+    }
 }
 
 #[test]

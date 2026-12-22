@@ -12,6 +12,10 @@
 //! rustic-bko reads it from its file and never writes it.  bko-holt's
 //! scrubs (`password=`, recovery keys) run after, as a last net.
 
+// As bko-holt's own --repo-file reads a login (holt/src/repofile.rs), and
+// as bs1-rustic's `urlenc` encodes one.
+pub use bko_holt::repofile::{percent_decode, percent_encode, url_password};
+
 /// The secrets to take out of each line, longest form first.
 #[derive(Default)]
 pub struct Redactor {
@@ -88,55 +92,6 @@ impl Redactor {
         let out = bko_holt::redact::scrub_passwords(&out).into_owned();
         bko_holt::redact::scrub_recovery_keys(&out).into_owned()
     }
-}
-
-/// BYTES percent-encoded for a URL's userinfo as bs1-rustic's `urlenc`
-/// does: every byte but RFC 3986's unreserved characters as `%XX`
-/// (upper-case hex).
-pub fn percent_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 15)]));
-        }
-    }
-    out
-}
-
-/// S with each `%XX` decoded; None when one is cut short or not hex, or
-/// the bytes aren't UTF-8 (rustic-bko would write them lossily: the
-/// encoded form is the one to look for then).
-pub fn percent_decode(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = b.get(i + 1..i + 3)?;
-            let v = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// The password of URL's login (`SCHEME://USER:PASSWORD@HOST/...`), as
-/// the URL holds it; None without one.
-pub fn url_password(url: &str) -> Option<&str> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
-    let (userinfo, _) = authority.rsplit_once('@')?;
-    let (_, pw) = userinfo.split_once(':')?;
-    (!pw.is_empty()).then_some(pw)
 }
 
 #[cfg(test)]

@@ -15,8 +15,8 @@
 //! comparisons around them and the capture table (BB8, snap/); database
 //! hooks and the warning for a database no hook covers (BB9, hook/); the
 //! rescue stick: finding it, writing it after each pass, `stick` and
-//! `stick repair` (BB10, stick/).  Setup and runs refuse what later steps
-//! build (a REST login) rather than pretend.
+//! `stick repair` (BB10, stick/); a rest-server's login (BB12: rustic/,
+//! `Repo::RestLogin`).
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 

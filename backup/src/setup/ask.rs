@@ -84,6 +84,13 @@ pub trait Ask {
     ///
     /// No answer.
     fn target(&mut self, offers: &[TargetOffer], suggest: &str) -> Result<TargetAnswer, Stop>;
+    /// Step 4, a REST server's login: the password of the user SHOWN, the
+    /// URL without it, names.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn login_password(&mut self, shown: &str) -> Result<Pw, Stop>;
     /// Step 5, a new repository: the password, typed twice.
     ///
     /// # Errors
@@ -191,16 +198,20 @@ impl FromFile {
     }
 
     fn read_password(&self) -> Result<Pw, Stop> {
-        use std::io::Read;
-        let p = &self.a.password_file;
-        let mut t = String::new();
-        std::fs::File::open(p)
-            .and_then(|f| f.take(4096).read_to_string(&mut t))
-            .map_err(|e| bad_answers(format!("password_file {}: {e}", p.display())))?;
-        let first = t.lines().next().unwrap_or("").to_string();
-        recovery::zeroize_string(&mut t);
-        Pw::new(first).map_err(|e| bad_answers(format!("password_file {}: {e}", p.display())))
+        first_line("password_file", &self.a.password_file)
     }
+}
+
+/// The password on the first line of the file P the answers' KEY names.
+fn first_line(key: &str, p: &Path) -> Result<Pw, Stop> {
+    use std::io::Read;
+    let mut t = String::new();
+    let read = std::fs::File::open(p).and_then(|f| f.take(4096).read_to_string(&mut t));
+    let first = t.lines().next().unwrap_or("").to_string();
+    recovery::zeroize_string(&mut t);
+    let pw = Pw::new(first);
+    read.map_err(|e| bad_answers(format!("{key} {}: {e}", p.display())))?;
+    pw.map_err(|e| bad_answers(format!("{key} {}: {e}", p.display())))
 }
 
 impl Ask for FromFile {
@@ -277,6 +288,16 @@ impl Ask for FromFile {
 
     fn target(&mut self, _offers: &[TargetOffer], _suggest: &str) -> Result<TargetAnswer, Stop> {
         Ok(self.a.target.clone())
+    }
+
+    fn login_password(&mut self, _shown: &str) -> Result<Pw, Stop> {
+        match &self.a.target {
+            TargetAnswer::Rest {
+                login_password_file: Some(p),
+                ..
+            } => first_line("target.login_password_file", p),
+            _ => Err(bad_answers("no target.login_password_file")),
+        }
     }
 
     fn new_password(&mut self) -> Result<Pw, Stop> {
@@ -577,7 +598,7 @@ impl Ask for Terminal {
             self.show(&format!("  {}. {}", i + 1, o.shown));
         }
         self.show(&format!(
-            "  or a rest-server URL, rest:http[s]://HOST[:PORT]/PATH (PATH this machine's own; {suggest} suggested)"
+            "  or a rest-server URL, rest:http[s]://[USER@]HOST[:PORT]/PATH (PATH this machine's own; {suggest} suggested; USER when the server wants a login, whose password is asked for next)"
         ));
         loop {
             let a = self.line("A number, a file system UUID, or a URL: ")?;
@@ -597,7 +618,10 @@ impl Ask for Terminal {
                     // screen (the line above, and the prompt's).
                     self.put("\x1b[1A\x1b[2K\r");
                 }
-                return Ok(TargetAnswer::Rest { url: a.to_string() });
+                return Ok(TargetAnswer::Rest {
+                    url: a.to_string(),
+                    login_password_file: None,
+                });
             } else if !a.is_empty() {
                 return Ok(TargetAnswer::Local {
                     uuid: a.to_string(),
@@ -605,6 +629,18 @@ impl Ask for Terminal {
                 });
             }
             self.show("That isn't one of them.");
+        }
+    }
+
+    fn login_password(&mut self, shown: &str) -> Result<Pw, Stop> {
+        self.show(&format!(
+            "\nThe server's login, for {shown} (not the repository's password, which is asked for later):"
+        ));
+        loop {
+            match self.secret("The login's password: ") {
+                Err(e) if e.code == "bad_password" => self.show(&e.text),
+                r => return r,
+            }
         }
     }
 

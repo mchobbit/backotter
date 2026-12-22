@@ -8,7 +8,7 @@
 //!  "disks": {"record": ["SERIAL" | "vdb" | "/dev/disk/by-id/..."],
 //!            "leave_out": ["/srv" | "UUID" | "pool"]},
 //!  "target": {"kind": "local", "uuid": "...", "holds_data_ok": false}
-//!            | {"kind": "rest", "url": "..."},
+//!            | {"kind": "rest", "url": "...", "login_password_file": "/root/login"},
 //!  "password_file": "/root/pw",
 //!  "adopt_empty": false,
 //!  "keyboard": {"layout": "de", "variant": "nodeadkeys"} | "ssh",
@@ -27,6 +27,11 @@
 //! - `target.holds_data_ok`: a local target on an internal disk that the
 //!   system mounts or fstab names (its own contents then in no backup) is
 //!   taken only when true.
+//! - `target.url`: a server that wants a login has its user name in the
+//!   URL (`rest:https://USER@HOST/PATH`), never its password:
+//!   `target.login_password_file` is then the file whose first line is
+//!   that password, as it is (not percent-encoded).  It is kept only in
+//!   `/var/lib/backotter/rest-url`.
 //! - `password_file`: the repository password, its first line.  Read once
 //!   and never written anywhere but `/var/lib/backotter/password`.
 //! - `adopt_empty`: an existing repository with no snapshot yet is taken as
@@ -58,12 +63,12 @@ pub enum TargetAnswer {
     /// `HOLDS_DATA_OK`: a file system of an internal disk, mounted or in
     /// fstab, is taken as the target although its own contents are then
     /// in no backup.
-    Local {
-        uuid: String,
-        holds_data_ok: bool,
-    },
+    Local { uuid: String, holds_data_ok: bool },
+    /// `LOGIN_PASSWORD_FILE`: from an answers file, where the password of
+    /// URL's login is.
     Rest {
         url: String,
+        login_password_file: Option<PathBuf>,
     },
 }
 
@@ -254,9 +259,26 @@ impl Answers {
                 }
             }
             "rest" => {
-                keys(t, "target", &["kind", "url"])?;
+                keys(t, "target", &["kind", "url", "login_password_file"])?;
+                let url = text(t.get("url").unwrap_or(&Value::Null), "target.url")?;
+                let login_password_file =
+                    path(t, "login_password_file").map_err(|e| format!("target.{e}"))?;
+                // Not quoted: a URL given wrongly may hold a password.
+                match (crate::state::has_login(&url), &login_password_file) {
+                    (true, None) => {
+                        return Err(
+                            "target.url has a login but there is no target.login_password_file"
+                                .into(),
+                        );
+                    }
+                    (false, Some(_)) => {
+                        return Err("target.login_password_file, but target.url has no login (USER@ before the host)".into());
+                    }
+                    _ => {}
+                }
                 TargetAnswer::Rest {
-                    url: text(t.get("url").unwrap_or(&Value::Null), "target.url")?,
+                    url,
+                    login_password_file,
                 }
             }
             k => return Err(format!("target.kind {k:?}: local or rest")),
@@ -397,7 +419,8 @@ mod tests {
         assert_eq!(
             a.target,
             TargetAnswer::Rest {
-                url: "rest:http://nas:8000/abc".into()
+                url: "rest:http://nas:8000/abc".into(),
+                login_password_file: None,
             }
         );
         assert!(a.recovery_key && a.first_run && a.adopt_empty);
@@ -409,6 +432,47 @@ mod tests {
             }
         );
         assert_eq!(a.password_hint.as_deref(), Some("the blue notebook"));
+    }
+
+    /// A rest-server's login: its name in the URL, its password in a file,
+    /// both or neither.
+    #[test]
+    fn rest_logins() {
+        let m = minimal();
+        let rest = |url: &str| {
+            m.replace(
+                r#""kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001""#,
+                &format!(r#""kind": "rest", "url": {url}"#),
+            )
+        };
+        let a = Answers::parse(&rest(
+            r#""rest:https://m@nas/abc", "login_password_file": "/root/l""#,
+        ))
+        .unwrap();
+        assert_eq!(
+            a.target,
+            TargetAnswer::Rest {
+                url: "rest:https://m@nas/abc".into(),
+                login_password_file: Some("/root/l".into()),
+            }
+        );
+        for (bad, why) in [
+            (
+                rest(r#""rest:https://m@nas/abc""#),
+                "no target.login_password_file",
+            ),
+            (
+                rest(r#""rest:https://nas/abc", "login_password_file": "/root/l""#),
+                "no login",
+            ),
+            (
+                rest(r#""rest:https://m@nas/abc", "login_password_file": "l""#),
+                "target.login_password_file",
+            ),
+        ] {
+            let e = Answers::parse(&bad).unwrap_err();
+            assert!(e.text.contains(why), "{e:?}");
+        }
     }
 
     #[test]

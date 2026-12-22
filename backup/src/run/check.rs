@@ -57,9 +57,6 @@ pub fn check(h: &mut dyn Host, full: bool, repair: bool, rep: &mut Report) -> Re
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    if st.rest_login {
-        return Err(Stop::not_built("a REST target with a login", "BB12"));
-    }
     bundle::verify(&paths.bundle)?;
     let mut machine = None;
     let o = open_repository(h, &st, false, &mut machine, None, &mut |l| rep.say(l))?;

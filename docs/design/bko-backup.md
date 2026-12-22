@@ -89,7 +89,7 @@ by name, rather than make a backup that would restore wrong.
   run `rustic-bko` from PATH unless `--archiver` names one, always put
   `--repository REPO` on its argv (luksfetch.rs `argv_path`), and refuse a
   `--repo` whose URL holds a password (`load::plan::repo_has_password`):
-  today they can't reach a REST repository that needs a login.
+  a REST repository that needs a login is reached by `--repo-file` (BB12).
 - A kept LUKS2 header is opened at restore only with a key one of its own
   keyslots takes: load restores it (`luksHeaderRestore`) and asks for the
   *old* passphrase (KeyAsk kind `luks_kept_header`, unlock
@@ -256,7 +256,9 @@ by name, rather than make a backup that would restore wrong.
 12. **State in one place.**  `/var/lib/backotter/` (mode 0700), backed up
     with the system, so a restore brings back the tool's setup:
     `install-id`, `layouts-since`, `sequence`, `config.json`, `password`
-    (0600), `rest-url` (0600, only with a REST login), `sticks.json`;
+    (0600), `rest-url` (0600, only with a REST login: the whole URL, password
+    included; `config.json` has the URL with the user's name only),
+    `sticks.json`;
     and while a read is owed, `read-all` or `read-packs` (Run step 14;
     they hold only while a snapshot in the repository carries
     `bko-read-owed`, so a restored older state can't lose an owed read;
@@ -340,7 +342,7 @@ refuses: see setup step 11).
    waiting for it: add `nofail`".  Recorded disks by serial; each run
    passes one `--only-disk` per recorded disk (as bko-stick-backup).
 4. The target (see "Targets"): a local drive (its file system UUID), or a
-   REST URL (with an optional login, open question 16).  Reached and
+   REST URL (with an optional login, its password typed unseen: BB12).  Reached and
    tested before going on.
 5. The repository password, typed twice; or, when the repository exists,
    typed once and tried.  An existing repository is adopted only when its
@@ -660,8 +662,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     for each header; `bko-holt snapshot-layout OUT --repo REPO
     --password-file PW --snapshot ID --install-id ID --json`; `bko-holt
     luks-headers OUT DIR ... --snapshot ID`.  With a REST login the
-    repository goes to bko-holt by `--repo-file` (BB12), never in its
-    argv.  D, DIR and FILE are then zeroed and removed.
+    repository goes to bko-holt by `--repo-file` (BB12), a 0600 copy of
+    `rest-url` in the run's work directory, never in its argv.  D, DIR and FILE are then zeroed and removed.
 12. **Result.**  Pass: `tag --add partial:N` if partial, then `tag --remove
     bko-unchecked` (each tag change gives a new ID; the tool finds it again
     as bko-store's `renamed` does and logs both IDs); `layouts-since` set
@@ -775,7 +777,7 @@ this spec left it open, and what later steps fill in:
   or an unmounted dataset `quiescent`; built since for btrfs, see
   "Consistency model", BB8 part 1); forget and prune (14): built in
   BB11 (below); the stick (16): built in BB10 ("Stick
-  update"); a REST login (BB12): refused (exit 1);
+  update"); a REST login: built in BB12 ("Secrets");
   open question 14's inconsistent tag: BB8.  Setup (BB7) records
   whether recovery words exist: README.txt says none until then.
 - After `check --repair` takes a pack out, the next backup's parent
@@ -787,8 +789,10 @@ this spec left it open, and what later steps fill in:
   run is partial only when another warning, an `error_count`, or an
   exit 3 with no parent warning says so.  No fork change.
 - A REST server that answers "no config" may mean no repository, a
-  refused login or a server error (rustic-bko can't tell them): exit
-  1, the message naming all three.  An unreachable target exits 4.
+  refused login or a server error (rustic-bko can't tell them: a 401
+  comes back as "No repository config file found"): exit
+  1, the message naming all three; setup with a login says so beside
+  its question whether to make a new repository.  An unreachable target exits 4.
 - `check --repair` on a REST target with a failing pack refuses
   (exit 1): taking a pack out needs a rustic-bko command that drops
   named packs from the index and the server (a fork change, the
@@ -1902,7 +1906,34 @@ this spec left it open:
   by rustic-bko through `--password-file`.  A REST login's URL (password
   included, percent-encoded, as bs1-rustic does) is a 0600 file
   `rest-url`, given to rustic-bko in `RUSTIC_REPOSITORY` and to bko-holt
-  by `--repo-file` (BB12).  Never in argv, a log, system.json or a stick.
+  by `--repo-file` (BB12).  Never in argv, a log, system.json or a stick:
+  those, `config.json`, `status` and `report` have the URL with the
+  user's name and no password.
+- As built (BB12, 2026-12-22): setup takes a URL with a user's name in it
+  (`rest:https://NAME@HOST/PATH`; one with a password in it is refused,
+  typed or in the answers) and asks for that user's password, unseen;
+  `--answers` has `target.login_password_file`, a 0600 file whose first
+  line it is.  The hint is refused when it holds either password.
+- `bko-holt --repo-file FILE` (load, luks-headers, snapshot-layout) reads
+  the address from a 0600 file of its own user as each archiver step
+  starts, sets `RUSTIC_REPOSITORY` and `RESTIC_REPOSITORY` in that step's
+  environment only, and takes the password's forms (as typed, encoded,
+  decoded) out of the archiver's stderr.  Plans, logs, the bug report and
+  `--expect-plan`'s hash name the file, never the address
+  (holt/src/repofile.rs).  What a restore writes is the same with it.
+- BB12's QEMU proof (2026-12-22, Chopin, `bb12b`): HoltTest1's debian13,
+  `HT_VARIANT=rescue HT_RESCUE_REST=1`, this branch's bko-rescue and
+  bko-holt put on the 2026-12-17 image, plain and full screen, both PASS.
+  A rest-server on the host that wants a login; a wrong password typed at
+  "Log in to 10.0.2.2" is refused (401) and typed again; the restore reads
+  the repository from the server; fsmeta 0 differences, the disk boots,
+  the dumps agree.  The password is in no command line sampled on the
+  image during the restore, nor on the config partition (raw), in the
+  journal, load.log, the transcript or anywhere else on the image at Done
+  (`repo-url` was wiped at `keys_done`).  The backup there was made with
+  rustic-bko and the stick's system.json by the harness: bko-backup's own
+  half (setup, run, check, status with a login) is
+  `backup/tests/setup_whole.rs`, against a small rest-server.
   rustic-bko's stderr goes through the same redaction filter bs1-rustic
   uses (ported).
 - Root on the machine can read the password: an unattended backup needs
@@ -1941,8 +1972,8 @@ this spec left it open:
   PATH the machine's repository; setup suggests `/<install-id>`, not the
   hostname (default hostnames repeat).  No store files: the server keeps
   repository files only.  bko-rescue finds it by the stick's system.json
-  or a typed address.  A login is allowed only once BB12 has landed
-  (open question 16); until then setup refuses one.  Probed at setup and
+  or a typed address, and asks for a login's password when the address
+  names a user (BB12, open question 16).  Probed at setup and
   each run through the bundle's rustic-bko (`cat config` against the URL;
   its errors sorted into present, absent and refused), since bko-backup
   has no HTTP or TLS of its own and the machine may have no Python.
@@ -2456,8 +2487,8 @@ Nothing new to restore: bko-rescue restores these snapshots as it restores
 bko-stick-backup's (snapshot of `/`, own system.json, headers,
 `snapshot_root`, `bko-unchecked`), from the stick's system.json (a local
 drive found by its file system, "Targets and repository layout"), a local
-store its scan finds, or a typed REST address (with a login, once BB12
-lands).  README.txt on a local store has the commands by hand, as
+store its scan finds, or a typed REST address (with a login, its
+password typed at bko-rescue: BB12).  README.txt on a local store has the commands by hand, as
 bko-stick-backup writes them.  A restored machine has `/var/lib/backotter`
 back and goes on backing up into the same repository; `sequence` and
 `layouts_since` take the larger and the earliest (above), so the older
@@ -2851,8 +2882,9 @@ the other way); BB15 follows on the user's go.
     `/var/log/backotter`.  *Recommendation:* amend that sentence: for a
     live backup, only those, each removed after the run except the state
     and logs; the stick's backup keeps the rule.
-16. **REST logins in v1.**  bko-holt's read-backs and bko-rescue can't use
-    a REST login today.  *Recommendation:* keep logins in v1 through BB12
+16. **REST logins in v1.**  *Built: BB12, 2026-12-22 ("Secrets"); the
+    user approved bko-holt's `--repo-file` that day.*  bko-holt's read-backs and bko-rescue can't use
+    a REST login before it.  *Recommendation:* keep logins in v1 through BB12
     (bko-holt `--repo-file`, bko-rescue's screen), since BackShot1's
     REST server has one; setup refuses a login until BB12 lands.  The
     other way: REST without a login only in v1.

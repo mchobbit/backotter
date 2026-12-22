@@ -40,9 +40,13 @@
 //! database read live that none covers is warned of, as runs warn.
 //!
 //! Left to later build steps, said or refused, never silent: a plugged-in
-//! stick's `root-<uuid>` folder (open question 18: not looked for, said); a REST
-//! login (BB12: refused).  The capture table is the one a run would list
-//! now.
+//! stick's `root-<uuid>` folder (open question 18: not looked for, said).
+//! The capture table is the one a run would list now.
+//!
+//! A rest-server's login (BB12): the URL is asked for with the user's name
+//! only, then the login's password without echo (an answers file names a
+//! file); together they go to rustic-bko in its environment and, with the
+//! state, into the 0600 file `rest-url`, nowhere else.
 
 pub mod answers;
 pub mod ask;
@@ -58,7 +62,7 @@ use crate::config::{self, Config, Keep, Keyboard, LeftOut, Room, Target};
 use crate::exit::{Exit, Stop};
 use crate::installid::InstallId;
 use crate::run::report::Report;
-use crate::run::{Host, Start, decide};
+use crate::run::{Host, Start, Zeroed, decide};
 use crate::rustic::{Cache, Dumped, Probe, Repo, Rustic, Snapshot};
 use crate::state;
 use crate::store::Store;
@@ -423,7 +427,7 @@ fn target_offers(facts: &Facts, needed: &[(String, String)]) -> Vec<TargetOffer>
 
 /// The target as asked, checked: a local file system the machine has
 /// (its kernel name, its disks), not on a disk the system needs; or a
-/// REST URL without a login.
+/// REST URL, a login's without its password.
 enum Chosen {
     Local {
         uuid: String,
@@ -476,13 +480,10 @@ fn check_target(
                 disks,
             })
         }
-        TargetAnswer::Rest { url } => {
+        TargetAnswer::Rest { url, .. } => {
             // Never the URL as given: a refused one may hold a password.
             config::rest_url_ok(url, false)
                 .map_err(|e| bad_answer(format!("{}: {e}", url_shown(url))))?;
-            if state::has_login(url) {
-                return Err(Stop::not_built("a REST target with a login", "BB12"));
-            }
             Ok(Chosen::Rest { url: url.clone() })
         }
     }
@@ -653,15 +654,6 @@ fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem,
             })
         })
         .unwrap_or(decide::NewestSystem::NoSnapshot))
-}
-
-/// REPO again, for another driver (setup never holds a REST login's).
-fn again(repo: &Repo) -> Repo {
-    match repo {
-        Repo::Local(p) => Repo::Local(p.clone()),
-        Repo::Rest(u) => Repo::Rest(u.clone()),
-        Repo::RestLogin(_) => Repo::Rest(repo.shown()),
-    }
 }
 
 /// The password in the work folder's NAME (0600, in RAM), for rustic-bko;
@@ -878,6 +870,11 @@ fn steps(
             return Err(e);
         }
     };
+    // A rest-server's login: its password, asked for apart from the URL.
+    let login = match &chosen {
+        Chosen::Rest { url } if state::has_login(url) => Some(ask.login_password(url)?),
+        _ => None,
+    };
     let (target_uuid, target_disks) = match &chosen {
         Chosen::Local { uuid, disks, .. } => (Some(uuid.clone()), disks.clone()),
         Chosen::Rest { .. } => (None, Vec::new()),
@@ -1026,8 +1023,15 @@ fn steps(
             top = Some(at);
             r
         }
-        Chosen::Rest { url } => Some(Repo::rest(url).map_err(|e| failed("target", e))?),
+        Chosen::Rest { url } => Some(
+            match &login {
+                Some(pw) => Repo::rest_with_password(url, pw.as_str()),
+                None => Repo::rest(url),
+            }
+            .map_err(|e| failed("target", e))?,
+        ),
     };
+    let rest_url = repo.as_ref().and_then(Repo::rest_url_bytes).map(Zeroed);
     let mut shown = repo.as_ref().map(Repo::shown).unwrap_or_default();
     let rest = matches!(chosen, Chosen::Rest { .. });
     rep.say(&format!("install ID {install_id}"));
@@ -1045,7 +1049,7 @@ fn steps(
         password_file(&paths.work, "probe-password", &probe_pw)?,
         repo.as_ref().map_or_else(
             || Repo::local(paths.work.join("no-repository")).map_err(|e| failed("rustic", e)),
-            |r| Ok(again(r)),
+            |r| Ok(r.again()),
         )?,
     )?;
     let version = probe.gate().map_err(|e| failed("rustic_version", e))?;
@@ -1053,7 +1057,15 @@ fn steps(
     let there = repo.is_some()
         && match probe.probe() {
             Probe::WrongPassword | Probe::Opens(_) => true,
-            Probe::NoConfig => false,
+            Probe::NoConfig => {
+                // rustic-bko can't tell a refused login from no repository.
+                if login.is_some() {
+                    rep.note(format!(
+                        "the server at {shown} has no repository there, or refused the login: a new repository is made there, which fails if it was the login"
+                    ));
+                }
+                false
+            }
             Probe::Unreachable(why) => {
                 return Err(Stop::new(
                     Exit::Deferred,
@@ -1073,7 +1085,7 @@ fn steps(
             let pw = ask.password(attempt)?;
             let r = rustic(
                 password_file(&paths.work, "setup-password", pw.as_str())?,
-                again(rp),
+                rp.again(),
             )?;
             match r.probe() {
                 Probe::Opens(c) => break (r, pw, c.id),
@@ -1136,7 +1148,11 @@ fn steps(
     // 7. The hint.
     let hint = loop {
         let h_ = ask.hint()?;
-        match check_hint(h_.as_deref(), pw.as_str()) {
+        let hint = check_hint(h_.as_deref(), pw.as_str()).and_then(|x| match &login {
+            Some(l) => check_hint(x.as_deref(), l.as_str()),
+            None => Ok(x),
+        });
+        match hint {
             Ok(h_) => break h_,
             Err(e) if ask.interactive() => ask.show(&e),
             Err(e) => return Err(bad_answer(e)),
@@ -1201,7 +1217,7 @@ fn steps(
             shown = rp.shown();
             let r = rustic(
                 password_file(&paths.work, "setup-password", pw.as_str())?,
-                again(&rp),
+                rp.again(),
             )?;
             repo = Some(rp);
             let c = r.init().map_err(|e| failed("init_failed", e))?;
@@ -1404,7 +1420,12 @@ fn steps(
         state::PASSWORD,
         state::Change::Write(pw.as_str().as_bytes().to_vec()),
     ));
-    changes.push((state::REST_URL, state::Change::Remove));
+    changes.push((
+        state::REST_URL,
+        rest_url.as_ref().map_or(state::Change::Remove, |u| {
+            state::Change::Write(u.as_slice().to_vec())
+        }),
+    ));
     // Setup again is the word that a thin pool a run stopped at has room.
     changes.push((state::LVM_LIVE, state::Change::Remove));
     changes.push((
@@ -1508,7 +1529,7 @@ fn add_recovery_key(
             rustic_exe.to_path_buf(),
             work,
             file.clone(),
-            again(repo),
+            repo.again(),
             Cache::None,
         )
         .map_err(|e| failed("rustic", e))?;
@@ -1635,15 +1656,18 @@ mod tests {
         assert_eq!((e.exit, e.code), (Exit::Refused, "target_on_recorded_disk"));
         let e = check_target(&local("nope"), &f, &needed).err().unwrap();
         assert_eq!(e.exit, Exit::Usage);
-        let rest = |u: &str| TargetAnswer::Rest { url: u.into() };
+        let rest = |u: &str| TargetAnswer::Rest {
+            url: u.into(),
+            login_password_file: None,
+        };
         assert!(matches!(
             check_target(&rest("rest:http://nas:8000/m1"), &f, &needed),
             Ok(Chosen::Rest { .. })
         ));
-        let e = check_target(&rest("rest:http://m@nas:8000/m1"), &f, &needed)
-            .err()
-            .unwrap();
-        assert!(e.text.contains("BB12"), "{e:?}");
+        assert!(matches!(
+            check_target(&rest("rest:http://m@nas:8000/m1"), &f, &needed),
+            Ok(Chosen::Rest { .. })
+        ));
         let e = check_target(&rest("rest:http://nas:8000/"), &f, &needed)
             .err()
             .unwrap();

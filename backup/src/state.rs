@@ -244,6 +244,22 @@ pub fn has_login(url: &str) -> bool {
     authority.contains('@')
 }
 
+/// URL (a login's, without its password: `USER@`) with the password PW,
+/// percent-encoded, as the `rest-url` file holds it.  None without a login,
+/// or with a password in it already.
+pub fn with_password(url: &str, pw: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (user, host) = authority.rsplit_once('@')?;
+    if user.is_empty() || user.contains(':') || pw.is_empty() {
+        return None;
+    }
+    let mut enc = bko_holt::repofile::percent_encode(pw.as_bytes());
+    let out = format!("{scheme}://{user}:{enc}@{host}{path}");
+    bko_holt::recovery::zeroize_string(&mut enc);
+    Some(out)
+}
+
 /// URL with the password of its login taken out (`USER:PASS@` to `USER@`).
 pub fn without_password(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -1025,6 +1041,14 @@ mod tests {
         assert!(has_login("rest:https://m:pw@h/r"));
         assert!(!has_login("rest:https://h/r@x"));
         assert!(!has_login("rest:http://h:8000/r"));
+        let u = with_password("rest:https://m@h:1/a/r", "p@s/s:é").unwrap();
+        assert_eq!(u, "rest:https://m:p%40s%2Fs%3A%C3%A9@h:1/a/r");
+        config::rest_url_ok(&u, true).unwrap();
+        assert_eq!(without_password(&u), "rest:https://m@h:1/a/r");
+        for bad in ["rest:https://h/r", "rest:https://m:x@h/r", "/srv/r"] {
+            assert_eq!(with_password(bad, "p"), None, "{bad}");
+        }
+        assert_eq!(with_password("rest:https://m@h/r", ""), None);
     }
 
     #[test]

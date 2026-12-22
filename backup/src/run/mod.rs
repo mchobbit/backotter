@@ -46,8 +46,6 @@
 //! `bko-damaged` ones once the run's own is checked; a prune when one
 //! is due and no read is owed, inside step 14's items 1-6 (owed.rs), each
 //! of their points asked of the `Host` (`Host::step14`).
-//!
-//! Left to later build steps, refused loudly: a REST login (BB12).
 
 pub mod bundle;
 pub mod busy;
@@ -520,17 +518,12 @@ fn hook_session<'c>(h: &dyn Host, rep: &Report, ctx: &'c mut Ctx) -> &'c mut cra
     })
 }
 
-/// The checks that refuse what later build steps make (each loudly,
-/// before anything changes).
-///
-/// # Errors
-///
-/// The config asks for one.
-pub fn not_built(st: &State) -> Result<(), Stop> {
-    if st.rest_login {
-        return Err(Stop::not_built("a REST target with a login", "BB12"));
-    }
-    Ok(())
+/// The repository as bko-holt's read-backs are given it.
+pub(crate) enum HoltRepo {
+    /// `--repo`.
+    Arg(String),
+    /// A REST login: `--repo-file`, a copy of the state's `rest-url`.
+    RestUrl(PathBuf),
 }
 
 /// The repository opened, checked, and its snapshots.
@@ -547,7 +540,7 @@ pub(crate) struct Opened {
     /// The target's file system UUID (a local one).
     pub fs_uuid: Option<String>,
     /// The repository as bko-holt is given it.
-    pub repo_arg: String,
+    pub holt_repo: HoltRepo,
     /// The repository as system.json names it: a local one by its
     /// drive's file system and its path from the drive's top (never a
     /// path of this run's namespace, nor where a desktop mounted it).
@@ -643,17 +636,21 @@ pub(crate) fn open_repository(
             )
         }
         Target::Rest { url } => (
-            Repo::rest(url).map_err(|e| failed("target", e))?,
+            match st.rest_url_file() {
+                Some(f) => Repo::rest_login(&f),
+                None => Repo::rest(url),
+            }
+            .map_err(|e| failed("target", e))?,
             true,
             None,
             system::Repository::Rest { url: url.clone() },
         ),
     };
     let shown = repo.shown();
-    let repo_arg = match &repo {
-        Repo::Local(p) => p.display().to_string(),
-        Repo::Rest(u) => u.clone(),
-        Repo::RestLogin(_) => return Err(Stop::not_built("a REST target with a login", "BB12")),
+    let holt_repo = match &repo {
+        Repo::Local(p) => HoltRepo::Arg(p.display().to_string()),
+        Repo::Rest(u) => HoltRepo::Arg(u.clone()),
+        Repo::RestLogin(_) => HoltRepo::RestUrl(st.dir.join(state::REST_URL)),
     };
     let cache = if dry {
         Cache::None
@@ -754,7 +751,7 @@ pub(crate) fn open_repository(
         newest_doc,
         newest_doc_of,
         fs_uuid,
-        repo_arg,
+        holt_repo,
         system_repo,
     })
 }
@@ -838,7 +835,6 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
             ""
         }
     ));
-    not_built(&st)?;
     bundle::verify(&paths.bundle)?;
     let mut opened = open_repository(h, &st, dry, &mut ctx.machine, rlog, &mut |l| rep.say(l))?;
     if let Some(d) = owed::damage(&st.dir, &opened.repository_id).map_err(|e| failed("state", e))? {
@@ -1437,7 +1433,7 @@ fn after_step(
 
 /// Bytes zeroed when dropped (LUKS2 headers read for a comparison: no
 /// copy left in freed memory, whichever way the comparison ends).
-struct Zeroed(Vec<u8>);
+pub(crate) struct Zeroed(pub(crate) Vec<u8>);
 
 impl std::ops::Deref for Zeroed {
     type Target = Vec<u8>;
@@ -2099,20 +2095,27 @@ fn readback(
     // As a restore reads it: bko-holt snapshot-layout, luks-headers.
     let rb = paths.work.join("readback");
     fresh_dir(&rb).map_err(|e| unchecked(rep, "readback_failed", e))?;
-    let pw = std::fs::read(st.password_file()).map_err(|e| unchecked(rep, "readback_failed", e))?;
-    let copied = state::write_file(&rb, "password", &pw);
-    let mut pw = pw;
-    pw.fill(0);
-    copied.map_err(|e| unchecked(rep, "readback_failed", e))?;
+    let copy = |from: &Path, name: &str| -> Result<String, Stop> {
+        let b = Zeroed(std::fs::read(from).map_err(|e| unchecked(rep, "readback_failed", e))?);
+        state::write_file(&rb, name, b.as_slice())
+            .map_err(|e| unchecked(rep, "readback_failed", e))?;
+        Ok(rb.join(name).display().to_string())
+    };
+    let pw = copy(&st.password_file(), "password")?;
+    // A REST login never in bko-holt's argv: the file's path.
+    let repo = match &o.holt_repo {
+        HoltRepo::Arg(r) => ["--repo".to_string(), r.clone()],
+        HoltRepo::RestUrl(f) => ["--repo-file".to_string(), copy(f, state::REST_URL)?],
+    };
     let holt = paths.holt();
     let archiver = paths.rustic();
     let sysid = system::system_id(&st.install_id);
     let common = || -> Vec<String> {
         vec![
-            "--repo".into(),
-            o.repo_arg.clone(),
+            repo[0].clone(),
+            repo[1].clone(),
             "--password-file".into(),
-            rb.join("password").display().to_string(),
+            pw.clone(),
             "--snapshot".into(),
             id.clone(),
             "--archiver".into(),

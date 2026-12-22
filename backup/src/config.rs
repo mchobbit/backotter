@@ -506,7 +506,7 @@ pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
         Some((user, host)) => {
             if user.contains(':') && !password_ok {
                 return Err(
-                    "a password in it: a login's URL goes in the 0600 file rest-url".into(),
+                    "a password in it: give the URL with the login's name only (setup asks for its password, kept in the 0600 file rest-url)".into(),
                 );
             }
             if user.is_empty() || user.starts_with(':') {

@@ -425,7 +425,6 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    crate::run::not_built(&st)?;
     crate::run::bundle::verify(&paths.bundle)?;
     let id = folder(&st);
     // The stick first: no reason to reach the repository for none.

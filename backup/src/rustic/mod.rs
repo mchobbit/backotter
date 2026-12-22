@@ -102,6 +102,38 @@ impl Repo {
         Ok(Repo::Rest(url.to_string()))
     }
 
+    /// URL, a login's without its password, with that password, PW (as
+    /// typed, not percent-encoded): setup's, before `rest-url` is written.
+    ///
+    /// # Errors
+    ///
+    /// URL isn't a rest-server URL with a login, or holds a password.
+    pub fn rest_with_password(url: &str, pw: &str) -> Result<Self, String> {
+        crate::config::rest_url_ok(url, false)?;
+        let full = crate::state::with_password(url, pw).ok_or("no login's user name in it")?;
+        let full = Secret(full);
+        crate::config::rest_url_ok(&full.0, true)?;
+        Ok(Repo::RestLogin(full))
+    }
+
+    /// The same repository again, for another driver.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        match self {
+            Repo::Local(p) => Repo::Local(p.clone()),
+            Repo::Rest(u) => Repo::Rest(u.clone()),
+            Repo::RestLogin(s) => Repo::RestLogin(Secret(s.0.clone())),
+        }
+    }
+
+    /// The bytes of the state's `rest-url` file, for a REST login.
+    pub fn rest_url_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Repo::RestLogin(s) => Some(format!("{}\n", s.0).into_bytes()),
+            Repo::Local(_) | Repo::Rest(_) => None,
+        }
+    }
+
     /// The URL in FILE (the state's `rest-url`: the tool's own, 0600).
     ///
     /// # Errors

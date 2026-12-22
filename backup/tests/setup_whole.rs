@@ -19,6 +19,10 @@
 //! repository (exit 2, nothing made); a setup that stops after making a
 //! repository (the bundle's link refused), then setup again taking that
 //! repository without being asked.
+//!
+//! And BB12's: a rest-server that wants a login, set up, run, checked and
+//! asked its status with that login, which is in no argument of rustic-bko
+//! or bko-holt, no log, no message and nothing kept but `rest-url`.
 
 #![allow(
     clippy::too_many_lines,
@@ -46,6 +50,8 @@ use bko_holt::testutil::TempDir;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+mod restserver;
 
 const PW: &str = "correct horse battery";
 const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
@@ -344,15 +350,9 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
-#[test]
-fn whole_setup() {
-    let (Some(rustic_bko), Some(holt)) =
-        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
-    else {
-        return;
-    };
-    let tmp = TempDir::new("bkob-bb7");
-    let tp = tmp.path();
+/// A machine in TP: its folders, a backup-bin set of `RUSTIC_BKO` and HOLT,
+/// its password file and its tree.
+fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
     std::fs::set_permissions(tp, std::fs::Permissions::from_mode(0o755)).unwrap();
     let paths = Paths {
         state: tp.join("state"),
@@ -365,6 +365,7 @@ fn whole_setup() {
     };
     private_dir(&tp.join("run"));
     std::fs::create_dir_all(&paths.logs).unwrap();
+    private_dir(&paths.work);
     // A backup-bin set: SHA256SUMS at its top naming linux-ARCH/NAME.
     let arch = setup::install::arch();
     let set = tp.join("backotter-backup");
@@ -373,8 +374,8 @@ fn whole_setup() {
     let mut sums = String::new();
     for (name, bytes) in [
         ("bko-backup", RUNNING.to_vec()),
-        ("bko-holt", std::fs::read(&holt).unwrap()),
-        ("rustic-bko", std::fs::read(&rustic_bko).unwrap()),
+        ("bko-holt", std::fs::read(holt).unwrap()),
+        ("rustic-bko", std::fs::read(rustic_bko).unwrap()),
     ] {
         write(&sub.join(name), &bytes);
         std::fs::set_permissions(sub.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -393,10 +394,10 @@ fn whole_setup() {
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap();
-    let mut t = Test {
-        paths: paths.clone(),
-        drive: drive.clone(),
-        layout: layout.clone(),
+    let t = Test {
+        paths,
+        drive,
+        layout,
         header: {
             let mut h = b"LUKS\xba\xbe\x00\x02".to_vec();
             h.extend(noise(7, 16384 - 8));
@@ -419,7 +420,20 @@ fn whole_setup() {
         &t.tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"),
         &noise(3, 4096),
     );
-    private_dir(&paths.work);
+    t
+}
+
+#[test]
+fn whole_setup() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-bb7");
+    let tp = tmp.path();
+    let mut t = machine(tp, &rustic_bko, &holt);
+    let (paths, drive, layout) = (t.paths.clone(), t.drive.clone(), t.layout.clone());
 
     // A token-only LUKS volume: refused before anything is written.
     let mut v = bko_holt::json::parse(&layout).unwrap();
@@ -831,4 +845,170 @@ fn whole_setup() {
     );
     assert!(!paths.state.join("setup-made").exists());
     assert_eq!(config(&t).repository_id, made_repo);
+}
+
+/// PROGRAM as a script that writes its arguments to LOG, then runs it.
+fn recorded(at: &Path, program: &Path, log: &Path) {
+    write(
+        at,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            program.display()
+        )
+        .as_bytes(),
+    );
+    std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Every file under DIR that holds one of WHAT, but SKIP.
+fn holding(dir: &Path, what: &[&str], skip: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let m = p.symlink_metadata().unwrap();
+            if m.is_dir() {
+                todo.push(p);
+            } else if m.is_file() && !skip.contains(&p) {
+                let b = std::fs::read(&p).unwrap();
+                if what
+                    .iter()
+                    .any(|w| b.windows(w.len()).any(|x| x == w.as_bytes()))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn whole_setup_with_a_rest_login() {
+    const LOGIN: &str = "n/a s@fe:100%";
+    const ENCODED: &str = "n%2Fa%20s%40fe%3A100%25";
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-bb12");
+    let tp = tmp.path();
+    // What both programs were given, as `ps` would show it.
+    let argv = tp.join("argv.log");
+    recorded(&tp.join("rec/rustic-bko"), &rustic_bko, &argv);
+    recorded(&tp.join("rec/bko-holt"), &holt, &argv);
+    let mut t = machine(tp, &tp.join("rec/rustic-bko"), &tp.join("rec/bko-holt"));
+    let paths = t.paths.clone();
+    let repo = tp.join("server");
+    let port = restserver::rest_server(repo.clone(), Some(format!("bko:{LOGIN}")));
+    let url = format!("rest:http://bko@127.0.0.1:{port}/m");
+    let answers = |name: &str, url: &str, login: &str| {
+        let login_file = tp.join(format!("{name}-login"));
+        write(&login_file, format!("{login}\n").as_bytes());
+        let p = tp.join(format!("{name}.json"));
+        write(
+            &p,
+            format!(
+                r#"{{"format": "bko-backup-answers", "schema": 1,
+                    "target": {{"kind": "rest", "url": "{url}", "login_password_file": "{}"}},
+                    "password_file": "{}", "keyboard": "ssh", "recovery_key": false}}"#,
+                login_file.display(),
+                tp.join("pw").display()
+            )
+            .as_bytes(),
+        );
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        p
+    };
+    let quiet = |said: &str| {
+        for p in [LOGIN, ENCODED, "wrong%21"] {
+            assert!(!said.contains(p), "{said}");
+        }
+    };
+
+    // The wrong password: said that it may be the login, nothing kept.
+    let (d, rep) = set_up(&mut t, &answers("wrong", &url, "wrong!"), false);
+    let e = d.unwrap_err();
+    assert_eq!(e.exit, Exit::Failed, "{e:?}");
+    assert!(
+        rep.said.iter().any(|l| l.contains("refused the login")),
+        "{:?}",
+        rep.said
+    );
+    quiet(&format!("{e:?} {:?}", rep.said));
+    assert!(!repo.join("config").exists() && !paths.state.join("rest-url").exists());
+
+    // The right one: the repository made there, the login kept 0600.
+    let (d, rep) = set_up(&mut t, &answers("right", &url, LOGIN), false);
+    let done = d.unwrap();
+    quiet(&format!("{:?}", rep.said));
+    let kept = paths.state.join("rest-url");
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap(),
+        format!("rest:http://bko:{ENCODED}@127.0.0.1:{port}/m\n")
+    );
+    let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let c = config(&t);
+    assert_eq!(c.target, Target::Rest { url: url.clone() });
+    assert_eq!(c.repository_id, done.repository_id);
+
+    // A run, its read-back through bko-holt included; a check; status.
+    let mut rep = Report::default();
+    let o = Options {
+        dry_run: false,
+        no_stick: false,
+    };
+    let r = run::run(&mut t, &o, &mut rep);
+    assert_eq!(
+        run::decide::exit_of(&r),
+        Exit::Checked,
+        "{r:?} {:?}",
+        rep.said
+    );
+    quiet(&format!("{:?}", rep.said));
+    let mut rep = Report::default();
+    run::check::check(&mut t, true, false, &mut rep).unwrap();
+    quiet(&format!("{:?}", rep.said));
+    let s = bko_backup::status::gather(&mut t).unwrap();
+    assert_eq!(s.backups.as_ref().unwrap().snapshots, 1);
+    let doc = bko_backup::status::doc(&s).compact();
+    quiet(&format!("{}{doc}", bko_backup::status::human(&s)));
+    assert!(doc.contains(&url), "{doc}");
+
+    // The backup's own system.json, the document a stick's copy is made
+    // of, has the address and no password.
+    let sys = std::process::Command::new(&rustic_bko)
+        .arg("-r")
+        .arg(&repo)
+        .arg("--password-file")
+        .arg(tp.join("pw"))
+        .args(["--no-progress", "--no-cache", "dump"])
+        .arg("latest:/.bko-holt/system.json")
+        .output()
+        .unwrap();
+    let sys = String::from_utf8(sys.stdout).unwrap();
+    assert!(sys.contains(&url), "{sys}");
+    quiet(&sys);
+
+    // Setup again takes the repository, the login typed again.
+    let (d, _) = set_up(&mut t, &answers("again", &url, LOGIN), false);
+    assert_eq!(d.unwrap().repository_id, done.repository_id);
+
+    // Both programs ran; neither was given the login, nor is it in any
+    // file but rest-url and the answers' (the tree, the logs, the
+    // server's repository, the folder in RAM).
+    let ran = std::fs::read_to_string(&argv).unwrap();
+    assert!(
+        ran.contains("snapshot-layout")
+            && ran.contains("--repo-file")
+            && ran.contains("luks-headers"),
+        "{ran}"
+    );
+    assert!(!ran.contains("--repository rest:http://bko"), "{ran}");
+    let skip = [kept, tp.join("right-login"), tp.join("again-login")];
+    assert_eq!(holding(tp, &[LOGIN, ENCODED], &skip), Vec::<PathBuf>::new());
 }

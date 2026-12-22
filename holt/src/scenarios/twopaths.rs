@@ -68,9 +68,6 @@ fn warned(v: &Value) -> Vec<String> {
     w
 }
 
-const SDB: &str = "take away one path, sdb, which nothing is seen to use here (unplug its cable, if no other disk is on it, or as root `echo 1 > /sys/block/sdb/device/delete`";
-const BOTH: &str = "turn the machine off, disconnect one path, start it again";
-
 /// All that a dump of the machine with one path has, and the other path's
 /// disk whole beside it.
 #[test]
@@ -86,9 +83,7 @@ fn a_disk_by_two_paths_is_there_twice_and_said() {
     );
     let parts = |v: &Value, d: &str| arr(v, &["storage", "disks", d, "partitions"]).len();
     assert_eq!(parts(&two, "1"), parts(&two, "0"));
-    let said = format!(
-        "sda and sdb have one WWN (naa.5000c500a1b2c3d4): they may be one disk seen by two paths, or one is a copy of the other. This dump has each, and a restore of it asks for a target for each; if they are one disk, {SDB}, which only removes it from the running system), and dump again"
-    );
+    let said = "sda and sdb have one WWN (naa.5000c500a1b2c3d4): they may be one disk by two paths, or one is a copy of the other (`cmp /dev/sda /dev/sdb` tells, while neither is in use: a difference means a copy). Each is in this dump, and a restore asks for a target for each; if they are one disk, shut the machine down, disconnect one path and dump again";
     assert_eq!(warned(&two), [said]);
     let mut rest = warning_texts(&two);
     rest.retain(|w| !w.contains(" have one WWN ("));
@@ -98,7 +93,7 @@ fn a_disk_by_two_paths_is_there_twice_and_said() {
 }
 
 /// Whatever two disks have in common, both are dumped; those with one WWN
-/// are named, and never a path that is in use as the one to take away.
+/// are named, with nothing said of which to take away: it may be in use.
 #[test]
 fn two_disks_alike_stay_two() {
     let udev0 = |from: &str, to: &str| UDEV[0].replace(from, to);
@@ -119,134 +114,142 @@ fn two_disks_alike_stay_two() {
     };
     let end = 131_072 * 512;
     type Change<'a> = &'a dyn Fn(&Tree);
-    let cases: [(&str, &str, Change<'_>); 33] = [
-        ("another WWN", "", &|t| {
+    let cases: [(&str, bool, Change<'_>); 33] = [
+        ("another WWN", false, &|t| {
             t.file("/sys/block/sdb/device/wwid", "naa.5000c500a1b2c3d5\n");
         }),
-        ("no WWN", "", &|t| wwn(t, "t10.ATA QEMU")),
-        ("a WWN of zeros", "", &|t| wwn(t, "naa.0000000000000000")),
-        ("a maker's WWN of zeros", "", &|t| {
+        ("no WWN", false, &|t| wwn(t, "t10.ATA QEMU")),
+        ("a WWN of zeros", false, &|t| wwn(t, "naa.0000000000000000")),
+        ("a maker's WWN of zeros", false, &|t| {
             wwn(t, "naa.5000000000000000")
         }),
-        ("an EUI of zeros", "", &|t| wwn(t, "eui.0000000000000000")),
-        ("a known default", "", &|t| wwn(t, "eui.0100000000000000")),
-        ("a WWN given locally", "", &|t| {
+        ("an EUI of zeros", false, &|t| {
+            wwn(t, "eui.0000000000000000")
+        }),
+        ("a known default", false, &|t| {
+            wwn(t, "eui.0100000000000000")
+        }),
+        ("a WWN given locally", false, &|t| {
             wwn(t, "naa.3000c500a1b2c3d4")
         }),
-        ("another unit serial number", SDB, &|t| {
+        ("another unit serial number", true, &|t| {
             t.file(
                 "/run/udev/data/b8:16",
                 udev0("SERIAL=QM00001", "SERIAL=QM00002"),
             );
         }),
-        ("another serial number", SDB, &|t| {
+        ("another serial number", true, &|t| {
             t.file(
                 "/run/udev/data/b8:16",
                 udev0("SHORT=5000c500a1b2c3d4", "SHORT=QM00002"),
             );
         }),
-        ("another serial number, by the disk", SDB, &|t| {
+        ("another serial number, by the disk", true, &|t| {
             page(t, "sda", "QM00001");
             page(t, "sdb", "QM00002");
         }),
-        ("no unit serial number", SDB, &|t| {
+        ("no unit serial number", true, &|t| {
             both(t, &udev0("E:ID_SCSI_SERIAL=QM00001\n", ""));
         }),
-        ("a unit serial number of one", SDB, &|t| {
+        ("a unit serial number of one", true, &|t| {
             t.file(
                 "/run/udev/data/b8:16",
                 udev0("E:ID_SCSI_SERIAL=QM00001\n", ""),
             );
         }),
-        ("the WWN as the unit serial number", SDB, &|t| {
+        ("the WWN as the unit serial number", true, &|t| {
             both(t, &udev0("SERIAL=QM00001", "SERIAL=5000C500A1B2C3D4"));
         }),
-        ("a unit serial number of zeros", SDB, &|t| {
+        ("a unit serial number of zeros", true, &|t| {
             both(t, &udev0("SERIAL=QM00001", "SERIAL=00000000"));
         }),
-        ("one USB bridge", SDB, &|t| {
+        ("one USB bridge", true, &|t| {
             both(t, &udev0("ID_BUS=scsi", "ID_BUS=usb"));
         }),
-        ("one USB bridge, its disks ATA", SDB, &|t| {
+        ("one USB bridge, its disks ATA", true, &|t| {
             both(
                 t,
                 &udev0("ID_BUS=scsi", "ID_BUS=ata\nE:ID_USB_DRIVER=usb-storage"),
             );
         }),
-        ("another size", SDB, &|t| {
+        ("another size", true, &|t| {
             t.file("/sys/block/sdb/size", "131080\n");
         }),
-        ("another sector size", SDB, &|t| {
+        ("another sector size", true, &|t| {
             t.file("/sys/block/sdb/queue/logical_block_size", "4096\n");
         }),
-        ("another UUID", SDB, &|t| {
+        ("another UUID", true, &|t| {
             t.file("/run/udev/data/b8:18", UDEV[2].replace("B1", "B2"));
         }),
-        ("a pool's other member", SDB, &|t| {
+        ("a pool's other member", true, &|t| {
             t.file("/run/udev/data/b8:3", udev3("E:ID_FS_UUID_SUB=a\n"))
                 .file("/run/udev/data/b8:19", udev3("E:ID_FS_UUID_SUB=b\n"));
         }),
-        ("no udev", SDB, &|t| {
+        ("no udev", true, &|t| {
             for n in [0, 16] {
                 std::fs::remove_file(t.p(&format!("/run/udev/data/b8:{n}"))).unwrap();
             }
         }),
-        ("another first MiB", SDB, &|t| change(t, "sdb", 300)),
-        ("another last MiB", SDB, &|t| change(t, "sdb", end - 1)),
-        ("another filesystem", SDB, &|t| change(t, "sdb2", 1024 + 48)),
-        ("another end of a partition", SDB, &|t| {
+        ("another first MiB", true, &|t| change(t, "sdb", 300)),
+        ("another last MiB", true, &|t| change(t, "sdb", end - 1)),
+        ("another filesystem", true, &|t| {
+            change(t, "sdb2", 1024 + 48)
+        }),
+        ("another end of a partition", true, &|t| {
             change(t, "sdb2", 16384 * 512 - 1)
         }),
-        ("another second LUKS header", SDB, &|t| {
+        ("another second LUKS header", true, &|t| {
             change(t, "sdb3", 4 << 20)
         }),
-        ("one that can't be read", SDB, &|t| {
+        ("one that can't be read", true, &|t| {
             std::fs::remove_file(t.p("/dev/sdb3")).unwrap();
         }),
-        ("one that is cut short", SDB, &|t| {
+        ("one that is cut short", true, &|t| {
             std::fs::write(t.p("/dev/sdb3"), [1u8; 4096]).unwrap();
         }),
-        ("held by one device", BOTH, &|t| {
+        ("held by one device", true, &|t| {
             t.file("/sys/block/sdb/sdb3/holders/dm-0", "")
                 .file("/sys/block/dm-0/slaves/sdb3", "");
         }),
-        ("each with a dm-crypt of its own", BOTH, &|t| {
+        ("each with a dm-crypt of its own", true, &|t| {
             t.disk("dm-7", "253:7", &[0u8; 4096], 512)
                 .file("/sys/block/dm-7/dm/uuid", "CRYPT-PLAIN-b\n")
                 .file("/sys/block/dm-7/dm/name", "b\n")
                 .file("/sys/block/sdb/sdb3/holders/dm-7", "")
                 .file("/sys/block/dm-7/slaves/sdb3", "");
         }),
-        ("a swap on the other", BOTH, &|t| {
+        ("a swap on the other", true, &|t| {
             t.file(
                 "/proc/swaps",
                 "Filename\tType\tSize\tUsed\tPriority\n/dev/sdb2\tpartition\t4\t0\t-2\n",
             );
         }),
-        ("a btrfs's second device on the other", BOTH, &|t| {
+        ("a btrfs's second device on the other", true, &|t| {
             t.file("/sys/fs/btrfs/f5/devices/sdb2", "");
         }),
-        ("a multipath map", "", &|t| {
+        ("a multipath map", false, &|t| {
             t.disk("dm-7", "253:7", &[0u8; 4096], 512)
                 .file("/sys/block/dm-7/dm/uuid", "mpath-35000c500a1b2c3d4\n")
                 .file("/sys/block/sdb/holders/dm-7", "")
                 .file("/sys/block/dm-7/slaves/sdb", "");
         }),
     ];
-    for (what, away, change) in cases {
+    for (what, one_wwn, change) in cases {
         let t = two_paths();
         change(&t);
         let v = dump(&t);
         assert_eq!(disks(&v), ["sda", "sdb"], "{what}");
         let said = warned(&v);
-        assert_eq!(
-            said.len(),
-            usize::from(!away.is_empty()),
-            "{what}: {said:?}"
-        );
+        assert_eq!(said.len(), usize::from(one_wwn), "{what}: {said:?}");
         for w in said {
-            assert!(w.contains(away), "{what}: {w}");
-            assert_eq!(w.contains("delete"), away == SDB, "{what}: {w}");
+            assert!(
+                w.contains("shut the machine down, disconnect one path"),
+                "{what}: {w}"
+            );
+            assert!(
+                !w.contains("delete") && !w.contains("unplug"),
+                "{what}: {w}"
+            );
         }
     }
 }
@@ -278,16 +281,15 @@ fn two_disks_with_nothing_known_on_them_stay_two() {
 }
 
 /// A copy of the system's disk mounted beside it, changed or not, keeps its
-/// mount; the paths' uses are told apart.
+/// mount.
 #[test]
-fn the_path_in_use_is_never_the_one_to_take_away() {
-    let root = "26 1 253:1 / / rw,relatime - ext4 /dev/mapper/vg0-root rw\n";
+fn a_mounted_copy_keeps_its_mount() {
     for changed in [true, false] {
         let t = two_paths();
         if changed {
             change(&t, "sdb2", 1024 + 48);
         }
-        t.file("/proc/self/mountinfo", format!("{root}27 26 8:2 / /boot rw - ext4 /dev/sda2 rw\n28 27 8:1 / /boot/efi rw - vfat /dev/sda1 rw\n29 26 8:18 / /mnt/copy rw - ext4 /dev/sdb2 rw\n"));
+        t.file("/proc/self/mountinfo", "26 1 253:1 / / rw,relatime - ext4 /dev/mapper/vg0-root rw\n27 26 8:2 / /boot rw - ext4 /dev/sda2 rw\n28 27 8:1 / /boot/efi rw - vfat /dev/sda1 rw\n29 26 8:18 / /mnt/copy rw - ext4 /dev/sdb2 rw\n");
         let v = dump(&t);
         assert_eq!(disks(&v), ["sda", "sdb"]);
         let copy = arr(&v, &["storage", "mounts"])
@@ -295,48 +297,46 @@ fn the_path_in_use_is_never_the_one_to_take_away() {
             .find(|m| m.get_str("target") == Some("/mnt/copy"))
             .unwrap();
         assert_eq!(copy.get_str("device"), Some("sdb2"));
-        assert!(warned(&v)[0].contains(BOTH));
+        assert_eq!(warned(&v).len(), 1);
     }
-    // The system is on sdb alone.
-    let t = two_paths();
-    std::fs::remove_file(t.p("/sys/block/sda/sda3/holders/dm-0")).unwrap();
-    std::fs::remove_file(t.p("/sys/block/dm-0/slaves/sda3")).unwrap();
-    t.file("/sys/block/sdb/sdb3/holders/dm-0", "")
-        .file("/sys/block/dm-0/slaves/sdb3", "")
-        .file("/proc/self/mountinfo", root);
-    let w = warned(&dump(&t));
-    assert!(w[0].contains(&SDB.replace("sdb", "sda")), "{w:?}");
-    // An array on another disk and on the second path: its members are all
-    // in the layout.
-    let t = two_paths();
-    t.disk("md0", "9:0", &[0u8; 4096], 512)
-        .file("/sys/block/md0/md/level", "raid1\n")
-        .file("/sys/block/md0/md/raid_disks", "2\n")
-        .file("/sys/block/sdb/sdb2/holders/md0", "")
-        .file("/sys/block/md0/slaves/sdb2", "")
-        .file("/sys/block/md0/md/dev-sdb2/slot", "0\n");
-    let v = dump(&t);
-    let member = s(
-        &v,
-        &["storage", "md_arrays", "0", "md", "members", "0", "device"],
-    );
-    assert_eq!(member, "sdb2");
-    assert_eq!(disks(&v), ["sda", "sdb"]);
-    assert!(warned(&v)[0].contains(BOTH));
 }
 
-/// An NVMe namespace has no `device/delete`.
+/// NVMe's `wwid` is the namespace's own, not its device's.  `cmp` is for two.
 #[test]
-fn an_nvme_path_is_only_unplugged() {
+fn three_nvme_paths_are_said_once() {
     let t = one_path();
-    for (d, no) in [("nvme0n1", "259:0"), ("nvme1n1", "259:1")] {
-        t.disk(d, no, &[0u8; 4096], 512)
+    for i in 0..3 {
+        let d = format!("nvme{i}n1");
+        t.disk(&d, &format!("259:{i}"), &[0u8; 4096], 512)
             .file(&format!("/sys/block/{d}/wwid"), "eui.0025384361a08d76\n");
     }
     let w = warned(&dump(&t));
     assert_eq!(w.len(), 1);
     assert!(
-        w[0].contains("nvme1n1, which nothing is seen to use here (unplug its cable, if no other disk is on it), and dump again"),
+        w[0].starts_with("nvme0n1 and nvme1n1 and nvme2n1 have one") && !w[0].contains("cmp"),
         "{w:?}"
     );
+}
+
+/// `--only-disk` with one of them: the other is named, as it may be a copy.
+#[test]
+fn a_left_out_disk_with_the_same_wwn_is_named() {
+    let of = |t: &Tree, only: &[&str]| {
+        let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let luks = crate::luksheader::Options::default();
+        let v = crate::report::build_with(&sys, None, "2026-12-22T00:00:00Z", &only, &[], &luks);
+        let mut w = warning_texts(&v);
+        w.retain(|w| w.contains("WWN"));
+        w
+    };
+    let t = two_paths();
+    assert_eq!(
+        of(&t, &["sda"]),
+        [
+            "sdb, left out of this dump, has the WWN of sda: if it is that disk by another path, nothing is missing; if it is a copy, what was changed on it isn't in the backup"
+        ]
+    );
+    t.file("/sys/block/sdb/device/wwid", "naa.5000c500a1b2c3d5\n");
+    assert_eq!(of(&t, &["sda"]), [""; 0]);
 }

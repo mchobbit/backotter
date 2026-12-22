@@ -1993,17 +1993,21 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
     devs
 }
 
-/// A warning for each disk whose partitions the kernel doesn't show, so
-/// that the dump lacks them and a restore makes a table with none; and for
-/// a GPT whose primary copy is damaged though they are shown.  Not for a
-/// disk that is used or holds something as a whole (a filesystem or a RAID,
-/// LVM or pool member may keep an older table; a multipath map has the
-/// partitions of its paths), nor a ZFS volume (`volmode=dev`).
+/// A warning for each disk or md array (firmware RAID's too) whose partitions
+/// the kernel doesn't show, so that the dump lacks them and a restore makes a
+/// table with none; and for a GPT whose primary copy is damaged though they
+/// are shown.  Not for one that is used or holds something as a whole (a
+/// filesystem or a RAID, LVM or pool member may keep an older table; a
+/// multipath map has the partitions of its paths), nor a ZFS volume
+/// (`volmode=dev`) or an LV: the kernel shows none of a guest's disk.
 fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
+    if !sys.privileged {
+        return;
+    }
     for d in ctx
         .devs
         .iter()
-        .filter(|d| d.b.kind == Kind::Disk && d.table.is_some() && zvol_pool(&d.b).is_none())
+        .filter(|d| matches!(d.b.kind, Kind::Disk | Kind::Md) && zvol_pool(&d.b).is_none())
     {
         let name = &d.b.name;
         if ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name)) {
@@ -2012,19 +2016,29 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
             }
             continue;
         }
-        let whole = !d.b.holders.is_empty()
-            || !d.contents.is_empty()
-            || d.b.udev.get("ID_FS_TYPE").is_some()
-            || !ctx.mounts_of(sys, d).is_empty();
-        let path = d.b.dev_path();
-        let Some(src) = (!whole).then(|| sys.open_dev(&path)).flatten() else {
+        // (No size: a card reader with no card, an array that isn't started.)
+        if d.b.size_bytes == 0 || !d.b.holders.is_empty() || !ctx.mounts_of(sys, d).is_empty() {
             continue;
+        }
+        let path = d.b.dev_path();
+        let src = sys.open_dev(&path);
+        let udev = d.b.udev.get("ID_FS_TYPE");
+        // (What a GPT left of an older FAT is no filesystem.)
+        let old_fat = |t: Option<&str>| {
+            (src.as_ref().zip(t)).is_some_and(|(s, t)| parttable::under_gpt(s, t))
         };
-        if let Some((why, n)) = parttable::unshown(&src, d.ss(), d.b.size_bytes)
-            .filter(|_| probe::probe_all(&src).is_empty())
-        {
+        let holds = |c: &[probe::Content]| c.iter().any(|c| !old_fat(Some(&c.kind)));
+        if udev.is_some() && !old_fat(udev) || holds(&d.contents) {
+            continue;
+        }
+        let why = match &src {
+            None => Some((parttable::Unshown::Unreadable, 0)),
+            Some(src) => parttable::unshown(src, d.ss(), d.b.size_bytes)
+                .filter(|_| !holds(&probe::probe_all(src))),
+        };
+        if let Some((why, n)) = why {
             let (what, way) = why.says(n, &[&path]);
-            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up, and a restore would make the disk without them; {way}, and dump again"));
+            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up, and a restore would make {name} without them; {way}, and dump again"));
         }
     }
 }
@@ -2032,13 +2046,11 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
 /// A warning for the disks that have one WWN: one disk by two paths (and no
 /// multipath map over them), a copy, or two that were given one.  Nothing
 /// tells these apart for sure, so the dump has them all: a disk left out of
-/// a backup is the worst it could do.  The path it says to take away is one
-/// that nothing here is seen to use.
-fn warn_one_wwn(sys: &Sys, devs: &[Dev]) {
-    let of = |name: &str| -> Vec<&Dev> {
-        let part = |d: &&Dev| d.b.name == name || d.b.parent.as_deref() == Some(name);
-        devs.iter().filter(part).collect()
-    };
+/// a backup is the worst it could do.  Nor does anything here tell which
+/// path is unused (an external journal, another mount namespace and a guest
+/// don't show), so it never says which to take away.  And one for a disk
+/// ONLY (`devices`) leaves out that has the WWN of one it keeps.
+fn warn_one_wwn(sys: &Sys, devs: &[Dev], only: &[String]) {
     let mpath = |d: &Dev| {
         d.b.udev.get("ID_FS_TYPE") == Some("mpath_member")
             || d.b.holders.iter().any(|h| {
@@ -2047,62 +2059,39 @@ fn warn_one_wwn(sys: &Sys, devs: &[Dev]) {
                     .is_some_and(|u| u.contains("mpath-"))
             })
     };
+    let wwn = |name: &str| blockdev::wwn(|p| sys.read(p), name);
     let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for d in devs.iter().filter(|d| d.b.kind == Kind::Disk) {
         let name = d.b.name.as_str();
-        if !of(name).into_iter().any(mpath) {
-            if let Some(w) = blockdev::wwn(|p| sys.read(p), name) {
+        if !devs
+            .iter()
+            .any(|p| (p.b.name == name || p.b.parent.as_deref() == Some(name)) && mpath(p))
+        {
+            if let Some(w) = wwn(name) {
                 groups.entry(w).or_default().push(name);
             }
         }
     }
-    groups.retain(|_, g| g.len() > 1);
-    if groups.is_empty() {
-        return;
-    }
-    // Every mount, the stick's own too, and those of the services.
-    let mounts: Vec<Mount> = ["/proc/self/mountinfo", "/proc/1/mountinfo"]
-        .iter()
-        .filter_map(|p| sys.read(p))
-        .flat_map(|t| mounts::parse_mountinfo(&t))
-        .collect();
-    let real = |p: &str| crate::load::target::resolve_name(sys, p);
-    let mut held: Vec<String> = sys
-        .read("/proc/swaps")
-        .map(|t| mounts::parse_swaps(&t))
-        .unwrap_or_default()
-        .iter()
-        .map(|s| real(&s.file))
-        .collect();
-    held.extend(devs.iter().filter_map(|d| d.b.loop_backing_file.as_deref()).map(real));
-    let zfs = sys.is_dir("/proc/spl/kstat/zfs");
-    let used = |name: &&str| {
-        of(name).iter().any(|d| {
-            let (n, path) = (&d.b.name, d.b.dev_path());
-            !d.b.holders.is_empty()
-                || held.contains(n)
-                || mounts.iter().any(|m| m.devno == d.b.devno || m.source.split(':').any(|s| s == path))
-                || ["btrfs", "bcachefs"].iter().any(|f| !fs_members(sys, f, &[n.clone()]).is_empty())
-                // (Which path a pool is on isn't said in sysfs.)
-                || (zfs && (d.contents.iter().any(|c| c.kind == "zfs_member") || d.b.udev.get("ID_FS_TYPE") == Some("zfs_member")))
-        })
-    };
-    for (wwn, names) in groups {
-        let free: Vec<&str> = names.iter().copied().filter(|n| !used(n)).collect();
-        let away = match free.last() {
-            None => "turn the machine off, disconnect one path, start it again".to_string(),
-            Some(d) => {
-                let cable = "unplug its cable, if no other disk is on it";
-                let how = if d.starts_with("sd") {
-                    format!("{cable}, or as root `echo 1 > /sys/block/{d}/device/delete`, which only removes it from the running system")
-                } else {
-                    cable.to_string()
-                };
-                format!("take away one path, {d}, which nothing is seen to use here ({how})")
+    if !only.is_empty() {
+        for out in sys.list("/sys/block") {
+            let twin = wwn(&out).and_then(|w| groups.get(&w));
+            if let Some(kept) = twin.filter(|_| !devs.iter().any(|d| d.b.name == out)) {
+                sys.warn(format!(
+                    "{out}, left out of this dump, has the WWN of {}: if it is that disk by another path, nothing is missing; if it is a copy, what was changed on it isn't in the backup",
+                    kept.join(" and ")
+                ));
             }
+        }
+    }
+    for (wwn, names) in groups.iter().filter(|(_, g)| g.len() > 1) {
+        let tell = match names[..] {
+            [a, b] => format!(
+                " (`cmp /dev/{a} /dev/{b}` tells, while neither is in use: a difference means a copy)"
+            ),
+            _ => String::new(),
         };
         sys.warn(format!(
-            "{} have one WWN ({wwn}): they may be one disk seen by two paths, or one is a copy of the other. This dump has each, and a restore of it asks for a target for each; if they are one disk, {away}, and dump again",
+            "{} have one WWN ({wwn}): they may be one disk by two paths, or one is a copy of the other{tell}. Each is in this dump, and a restore asks for a target for each; if they are one disk, shut the machine down, disconnect one path and dump again",
             names.join(" and ")
         ));
     }
@@ -2942,7 +2931,7 @@ pub fn build_with(
         mounts: &mountinfo,
     };
     warn_unshown(sys, &ctx);
-    warn_one_wwn(sys, &devs);
+    warn_one_wwn(sys, &devs, only);
 
     let section = |kinds: &[Kind],
                    extra: &dyn Fn(&Dev) -> Option<(&'static str, Value)>|

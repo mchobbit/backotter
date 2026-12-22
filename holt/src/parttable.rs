@@ -444,13 +444,22 @@ pub enum Unshown {
     /// Nothing the table shows: it wasn't read again since it was written,
     /// or since the disk was a multipath path.
     Unread(&'static str),
+    /// A protective MBR, and neither copy of a GPT: both are damaged, or
+    /// the primary is and the disk has grown since (the backup isn't at its
+    /// end then).
+    Lost,
+    /// Not known: the disk can't be opened or read.
+    Unreadable,
 }
 
 /// Why the kernel shows no partition of the disk SRC (SIZE bytes, sectors
 /// of SS), which is asked only where it shows none, and how many the table
-/// has.  None for no table, one with nothing in it, a lone protective MBR,
-/// and an MBR the kernel wouldn't follow (a filesystem's first sector).
+/// has (0 where that can't be read).  None for no table, one with nothing in
+/// it, and an MBR the kernel wouldn't follow (a filesystem's first sector).
 pub fn unshown(src: &dyn ByteSource, ss: u64, size: u64) -> Option<(Unshown, usize)> {
+    if size >= 512 && src.read_exact_at(0, 512).is_none() {
+        return Some((Unshown::Unreadable, 0));
+    }
     let table = read_table(src, ss)?;
     let count = |t: &Table, ss: u64| {
         t.extents()
@@ -479,10 +488,13 @@ pub fn unshown(src: &dyn ByteSource, ss: u64, size: u64) -> Option<(Unshown, usi
             (why, n)
         }
         Table::Mbr(m) if m.parts.iter().any(|p| p.ptype == 0xee) => {
-            let (gpt, other) = [512, 4096]
+            let Some((gpt, other)) = [512, 4096]
                 .into_iter()
                 .filter(|o| *o != ss)
-                .find_map(|o| Some((read_gpt(src, o)?, o)))?;
+                .find_map(|o| Some((read_gpt(src, o)?, o)))
+            else {
+                return Some((Unshown::Lost, 0));
+            };
             let t = Table::Gpt {
                 pmbr: m.clone(),
                 gpt,
@@ -506,6 +518,14 @@ pub fn unshown(src: &dyn ByteSource, ss: u64, size: u64) -> Option<(Unshown, usi
         Table::Mbr(_) => (Unshown::Unread("an MBR"), n),
     };
     (n > 0).then_some((why, n))
+}
+
+/// Whether FSTYPE, a whole disk's to udev, is only what a GPT left of an
+/// older filesystem in the disk's first sector, SRC: its protective MBR is
+/// in there.  These write that sector whole, so one made since hasn't it.
+pub fn under_gpt(src: &dyn ByteSource, fstype: &str) -> bool {
+    matches!(fstype, "vfat" | "exfat" | "ntfs")
+        && read_mbr(src, 512).is_some_and(|m| m.parts.iter().any(|p| p.ptype == 0xee))
 }
 
 /// Has udev look at every disk again: a multipath path's rules hid it.
@@ -557,6 +577,14 @@ impl Unshown {
             Self::Unread(kind) => (
                 format!("it has {kind} partition table with {n} partition{s} the kernel doesn't show"),
                 again(),
+            ),
+            Self::Lost => (
+                "it has a protective MBR, but no copy of its GPT can be read, so the kernel shows no partition of it".into(),
+                "if anything on it is still wanted, repair the table".into(),
+            ),
+            Self::Unreadable => (
+                "it can't be read, so whether it has partitions the kernel doesn't show isn't known".into(),
+                "find out what is wrong with it (dmesg)".into(),
             ),
         }
     }

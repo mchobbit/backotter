@@ -43,6 +43,15 @@ enum Pair {
     Unknown,
 }
 
+/// The disk NAME, whose partitions the kernel doesn't show: WHAT is wrong, the
+/// WAY out, and how `unmounted` lists it.
+struct Hidden {
+    name: String,
+    fstype: &'static str,
+    what: String,
+    way: String,
+}
+
 /// What `source open` was asked.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
@@ -272,7 +281,7 @@ pub struct Opener<'a> {
     passed: Vec<Passed>,
     /// Disks whose partitions the kernel doesn't show (`check_table`): the
     /// disk, what is wrong, and what can be done.
-    unshown: Vec<(String, String, String)>,
+    unshown: Vec<Hidden>,
     /// The root mounted at the altroot.
     mounted: Option<Root>,
     names_md: BTreeMap<String, String>,
@@ -681,6 +690,7 @@ impl<'a> Opener<'a> {
                     .build(),
             );
         }
+        self.left_out_twins(&all);
         for dir in [&self.o.work, &self.o.altroot] {
             self.h.mkdir(dir).map_err(|e| Refusal {
                 code: "state_unwritable",
@@ -758,7 +768,7 @@ impl<'a> Opener<'a> {
     /// RAID or pool member, with an older table or one that is the array's),
     /// and for `parttable::unshown`'s.
     fn unshown(&self, d: &Dev) -> Option<(Unshown, usize)> {
-        if !d.fstype.is_empty() || !d.children.is_empty() {
+        if !d.fstype.is_empty() && !self.old_fat(d) || !d.children.is_empty() {
             return None;
         }
         let ss = self
@@ -766,15 +776,27 @@ impl<'a> Opener<'a> {
             .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
             .and_then(|t| t.trim().parse().ok())
             .unwrap_or(512);
-        let src = self.h.direct(&d.name)?;
         let size = self.disk_size(d).unwrap_or(u64::MAX);
+        let Some(src) = self.h.direct(&d.name) else {
+            // (No size: a card reader with no card.)
+            return (size > 0).then_some((Unshown::Unreadable, 0));
+        };
         crate::parttable::unshown(&*src, ss, size)
+    }
+
+    /// Whether the whole disk D's filesystem is only an old one's remains
+    /// under its GPT (`parttable::under_gpt`).
+    fn old_fat(&self, d: &Dev) -> bool {
+        d.ty == "disk"
+            && (self.h.direct(&d.name))
+                .is_some_and(|src| crate::parttable::under_gpt(&*src, &d.fstype))
     }
 
     /// The whole disk D, of ALL, when its partitions aren't shown: refused,
     /// or, where the kernel doesn't take its table, noted with
     /// --allow-uncovered and listed (`coverage`).  One whose GPT has lost its
-    /// start is noted: it was wiped, more often than not.
+    /// start, or both copies, is noted: it was wiped, more often than not.
+    /// So is one that can't be read.
     fn check_table(&mut self, d: &Dev, all: &[Dev]) -> R<()> {
         let Some((why, n)) = self.unshown(d) else {
             return Ok(());
@@ -803,8 +825,12 @@ impl<'a> Opener<'a> {
                 ),
             );
         }
-        let wiped = matches!(why, Unshown::Damaged { pmbr: false } | Unshown::NoPmbr);
-        if !wiped && !self.o.allow_uncovered {
+        let wiped = matches!(
+            why,
+            Unshown::Damaged { pmbr: false } | Unshown::NoPmbr | Unshown::Lost
+        );
+        let unread = why == Unshown::Unreadable;
+        if !wiped && !unread && !self.o.allow_uncovered {
             return refuse_dev(
                 "partitions_unread",
                 name,
@@ -816,8 +842,38 @@ impl<'a> Opener<'a> {
         self.note(format!(
             "WARNING: {name}: {what}: not opened, not backed up; {way}"
         ));
-        self.unshown.push((name.clone(), what, way));
+        self.unshown.push(Hidden {
+            name: name.clone(),
+            fstype: if unread { "unknown" } else { "gpt" },
+            what,
+            way,
+        });
         Ok(())
+    }
+
+    /// A note for the disks of ALL left out that have the WWN of one that is
+    /// opened: a copy may hold what that one doesn't.
+    fn left_out_twins(&mut self, all: &[Dev]) {
+        let disks = || all.iter().filter(|d| d.ty == "disk");
+        let ours = |d: &Dev| self.disks.contains(&d.kname);
+        let mut notes = Vec::new();
+        for d in disks().filter(|d| ours(d)) {
+            let Some(wwn) = self.wwn(d) else { continue };
+            let twins: Vec<&str> = disks()
+                .filter(|x| !ours(x) && self.wwn(x).as_ref() == Some(&wwn))
+                .map(|x| x.name.as_str())
+                .collect();
+            if !twins.is_empty() {
+                notes.push(format!(
+                    "{}, left out, has the WWN of {}: if it is that disk by another path, nothing is missing; if it is a copy, what was changed on it isn't in the backup",
+                    twins.join(" and "),
+                    d.name
+                ));
+            }
+        }
+        for n in notes {
+            self.note(n);
+        }
     }
 
     /// The refusal E, and, where it misses the root or an fstab line's
@@ -825,8 +881,11 @@ impl<'a> Opener<'a> {
     /// doesn't show.
     fn missing_unshown(&self, mut e: Refusal) -> Refusal {
         if matches!(e.code, "no_root" | "fstab_device_missing") {
-            for (name, what, way) in &self.unshown {
-                e.text += &format!("; it may be on {name}: {what}: {way}, and try again");
+            for h in &self.unshown {
+                e.text += &format!(
+                    "; it may be on {}: {}: {}, and try again",
+                    h.name, h.what, h.way
+                );
             }
         }
         e
@@ -878,7 +937,7 @@ impl<'a> Opener<'a> {
             Pair::Lvs(vg) => format!("a snapshot or a copy of it, both in volume group {vg}"),
             Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
             Pair::TwoDisks => "a copy of it: they are two different disks".into(),
-            Pair::OneWwn(..) => "a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk)".into(),
+            Pair::OneWwn(..) => "a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it".into(),
             Pair::Unknown => "a copy of it, or the same disk by another path".into(),
         }
     }
@@ -895,7 +954,7 @@ impl<'a> Opener<'a> {
             ),
             Pair::TwoDisks => "and are two different disks (their WWNs differ), so one is a copy: not opened; disconnect the copy and try again".into(),
             Pair::OneWwn(x, y) => format!(
-                "and their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of {x} and {y} out (--disk with the others only): either path, or the copy"
+                "and their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of {x} and {y} out (--disk with the others only), or shut down and disconnect it: either path, or the copy"
             ),
             Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
         };
@@ -4432,7 +4491,7 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
-                let why = format!("fstab: {} ({}) isn't on the internal disks", e.file, e.spec);
+                let mut why = format!("fstab: {} ({}) isn't on the internal disks", e.file, e.spec);
                 // nofail, or noauto (never mounted at boot: an external
                 // disk's line): its device away is no fault.
                 if let Some(o) = ["nofail", "noauto"].into_iter().find(|o| opts.contains(o)) {
@@ -4464,7 +4523,9 @@ impl<'a> Opener<'a> {
                     );
                     continue;
                 }
-                let code = if e.spec.starts_with('/') && self.h.realpath(&e.spec).is_some() {
+                let here = (e.spec.starts_with('/')).then(|| self.h.realpath(&e.spec));
+                let code = if let Some(real) = here.flatten() {
+                    why += &format!(": it is {real}, on a disk left out (not given with --disk)");
                     "not_internal"
                 } else {
                     "fstab_device_missing"
@@ -4787,13 +4848,13 @@ impl<'a> Opener<'a> {
             .as_ref()
             .and_then(|r| r.get_str("abroot"))
             .map(str::to_string);
-        for (name, what, _) in &self.unshown {
+        for h in &self.unshown {
             self.unmounted.push(
                 Obj::new()
                     .set("kind", "filesystem")
-                    .set("name", name.as_str())
-                    .set("fstype", "gpt")
-                    .set("why", format!("{what}: not opened, not backed up"))
+                    .set("name", h.name.as_str())
+                    .set("fstype", h.fstype)
+                    .set("why", format!("{}: not opened, not backed up", h.what))
                     .build(),
             );
         }
@@ -4827,6 +4888,9 @@ impl<'a> Opener<'a> {
             if self.unmounted.iter().any(|u| {
                 u.get_str("kind") == Some("filesystem") && u.get_str("name") == Some(&d.name)
             }) {
+                continue;
+            }
+            if self.old_fat(&d) {
                 continue;
             }
             // An ESP copy (D9, E2): mounted on the stick, outside the tree,

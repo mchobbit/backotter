@@ -30,6 +30,14 @@ fn zeroed(from: usize, to: usize) -> Vec<u8> {
     img
 }
 
+/// `gpt` for 512-byte sectors, its primary header and its backup damaged:
+/// the protective MBR is left.
+fn lost() -> Vec<u8> {
+    let mut img = zeroed(512, 1024);
+    img[SIZE - 512..].fill(0);
+    img
+}
+
 fn with(img: &[u8], more: impl Fn(&Tree)) -> Vec<String> {
     let t = luks_lvm_tree();
     t.disk("sdb", "8:16", img, 512);
@@ -75,6 +83,7 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_said() {
             "it has an MBR partition table with 1 partition the",
             "blockdev --rereadpt /dev/sdb",
         ),
+        (lost(), "no copy of its GPT can be read", "repair the table"),
         (
             mbr(0x42),
             "it is a Windows dynamic disk",
@@ -87,6 +96,72 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_said() {
             assert!(w[0].contains(x), "{x}: {}", w[0]);
         }
     }
+    // The primary is damaged and the disk has grown since.
+    let mut grown = zeroed(512, 1024);
+    grown.resize(2 * SIZE, 0);
+    let w = with(&grown, |_| ());
+    assert!(
+        w.len() == 1 && w[0].contains("no copy of its GPT can be read"),
+        "{w:?}"
+    );
+}
+
+/// A disk that can't be opened, or its first sector read, isn't passed over.
+#[test]
+fn a_disk_that_cant_be_read_is_said() {
+    let gone = |t: &Tree| std::fs::remove_file(t.p("/dev/sdb")).unwrap();
+    let short = |t: &Tree| std::fs::write(t.p("/dev/sdb"), [0u8; 100]).unwrap();
+    let good = gpt(512, 2048);
+    for more in [&gone as &dyn Fn(&Tree), &short] {
+        let w = with(&good, more);
+        assert!(
+            w.len() == 1 && w[0].contains("sdb: it can't be read, so whether it has partitions"),
+            "{w:?}"
+        );
+        // Known by udev, or a card reader with no card.
+        let known = |t: &Tree| {
+            more(t);
+            t.file("/run/udev/data/b8:16", "E:ID_FS_TYPE=ext4\n");
+        };
+        let w = with(&good, known);
+        assert!(w.iter().all(|w| !w.contains("can't be read")), "{w:?}");
+        let empty = |t: &Tree| {
+            more(t);
+            t.file("/sys/block/sdb/size", "0\n");
+        };
+        assert_eq!(with(&good, empty), [""; 0]);
+    }
+    let t = luks_lvm_tree();
+    t.disk("sdb", "8:16", &good, 512);
+    let w = warning_texts(&run(&t, false, FakeRunner::default()));
+    assert!(w.iter().all(|w| !w.starts_with("sdb")), "{w:?}");
+}
+
+/// An array's table too (Intel's firmware RAID), but not an LV's, which is a
+/// guest's.
+#[test]
+fn an_md_array_whose_partitions_arent_shown_is_said() {
+    let of = |name: &str, more: &dyn Fn(&Tree)| {
+        let t = luks_lvm_tree();
+        t.disk(name, "9:126", &zeroed(512, 1024), 512);
+        more(&t);
+        let mut w = warning_texts(&run(&t, true, FakeRunner::default()));
+        w.retain(|w| w.contains("GPT"));
+        w
+    };
+    let md = |t: &Tree| {
+        t.file("/sys/block/md126/md/level", "raid1\n");
+    };
+    let w = of("md126", &md);
+    assert!(
+        w.len() == 1 && w[0].starts_with("md126: the primary copy of its GPT is damaged"),
+        "{w:?}"
+    );
+    let lv = |t: &Tree| {
+        t.file("/sys/block/dm-8/dm/uuid", "LVM-x\n")
+            .file("/sys/block/dm-8/dm/name", "vg0-guest\n");
+    };
+    assert_eq!(of("dm-8", &lv), [""; 0]);
 }
 
 #[test]
@@ -126,6 +201,34 @@ fn a_healthy_disk_or_one_in_use_as_a_whole_is_not() {
     }
     // Nothing in the table.
     let mut empty = vec![0u8; SIZE];
-    mbr_entry(&mut empty[..512], 0, 0, 0xee, 1, 8191);
+    let disk_guid = "cafe0000-0000-4000-8000-0000000000d0";
+    let none = GptSpec {
+        disk_guid,
+        parts: vec![],
+    };
+    write_gpt(&mut empty, 512, &none);
     assert_eq!(with(&empty, |_| ()), [""; 0]);
+}
+
+/// A GPT made over a FAT leaves its boot sector, which udev still calls
+/// vfat: the table is judged all the same.
+#[test]
+fn an_old_fat_under_a_gpt_hides_nothing() {
+    let fat = crate::probe::fat::sample::fat32(8192, 7, "OLD");
+    let vfat = |t: &Tree| {
+        t.file("/run/udev/data/b8:16", "E:ID_FS_TYPE=vfat\n");
+    };
+    for (mut img, what) in [
+        (zeroed(512, 1024), "the primary copy of its GPT is damaged"),
+        (lost(), "no copy of its GPT can be read"),
+    ] {
+        img[..446].copy_from_slice(&fat[..446]);
+        let w = with(&img, vfat);
+        assert!(w.iter().any(|w| w.contains(what)), "{what}: {w:?}");
+    }
+    // One made since.
+    let mut img = zeroed(512, 1024);
+    img[..512].copy_from_slice(&fat[..512]);
+    let w = with(&img, vfat);
+    assert!(!w.iter().any(|w| w.contains("GPT")), "{w:?}");
 }

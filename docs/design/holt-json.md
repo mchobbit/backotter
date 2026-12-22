@@ -1710,7 +1710,7 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   system ID, worked out from its LVM configuration, hostname and machine
   ID, or where that can't be, a nofail line doesn't count: the installed
   system mounts it.  Likewise a disk, `fstype` `gpt`, whose GPT the kernel
-  doesn't take).
+  doesn't take, or `unknown`, that can't be read).
 - Refusals, exit 1, everything opened closed again (`closed`,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk

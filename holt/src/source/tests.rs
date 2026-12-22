@@ -68,6 +68,8 @@ struct Fake {
     holders: RefCell<BTreeMap<String, Vec<String>>>,
     /// Devices' first bytes (`read_dev`).
     dev_bytes: BTreeMap<String, Vec<u8>>,
+    /// Devices that can't be opened (`direct`).
+    unopenable: BTreeSet<String>,
     /// Another `source open` or `close` holds the lock.
     lock_held: bool,
     /// Pools whose `zpool export` answers "pool is busy" this many more
@@ -434,7 +436,12 @@ impl Host for Fake {
     }
 
     fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
-        let b = self.dev_bytes.get(path)?.clone();
+        if self.unopenable.contains(path) {
+            return None;
+        }
+        // (Zeros where nothing is said.)
+        let b = self.dev_bytes.get(path).cloned();
+        let b = b.unwrap_or_else(|| vec![0; 1 << 20]);
         Some(Box::new(crate::bytes::MemSource(b)))
     }
 
@@ -3074,10 +3081,17 @@ fn a_disk_by_two_paths_is_refused_and_opens_by_one() {
         ok_or_show(c, &v, &one);
         let (c, w) = open(&two, &o);
         ok_or_show(c, &w, &two);
-        for k in ["root", "mounts", "unmounted", "notes"] {
+        for k in ["root", "mounts", "unmounted"] {
             let text = |v: &Value| v.get(k).map(Value::compact);
             assert_eq!(text(&v), text(&w), "{what}: {k}");
         }
+        // But for a note: it may be a copy.
+        let notes = |v: &Value| v.get_arr("notes").unwrap().to_vec();
+        let mut more = notes(&w);
+        let is = "/dev/vdb, left out, has the WWN of /dev/vda: if it is that disk by another path, nothing is missing; if it is a copy, what was changed on it isn't in the backup";
+        let at = more.iter().position(|n| n.as_str() == Some(is)).unwrap();
+        more.remove(at);
+        assert_eq!(more, notes(&v), "{what}");
         assert_eq!(*one.calls.borrow(), *two.calls.borrow(), "{what}");
 
         for allow in [false, true] {
@@ -3089,7 +3103,7 @@ fn a_disk_by_two_paths_is_refused_and_opens_by_one() {
             assert_eq!((c, got.as_str()), (1, code), "{text}");
             for w in [
                 &format!("hold the same {what}"),
-                "their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of /dev/vda and /dev/vdb out (--disk",
+                "their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of /dev/vda and /dev/vdb out (--disk with the others only), or shut down and disconnect it: either path, or the copy",
             ] {
                 assert!(text.contains(w), "{w}: {text}");
             }
@@ -3203,7 +3217,7 @@ fn a_pv_by_two_paths_or_copied_is_refused() {
     for (c, how) in [
         (
             WWN_A,
-            " (and /dev/vdc, a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk))",
+            " (and /dev/vdc, a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it)",
         ),
         (
             WWN_B,
@@ -3272,7 +3286,7 @@ fn a_filesystem_or_luks_volume_by_two_paths_is_named_twice() {
     for (wwn, says) in [
         (
             WWN_A,
-            "/dev/vdc (ext4, with /dev/vdb's UUID: a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk)",
+            "/dev/vdc (ext4, with /dev/vdb's UUID: a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it",
         ),
         (
             WWN_B,
@@ -3457,7 +3471,7 @@ fn a_whole_system_on_a_disk_by_two_paths_opens_by_one() {
         let (c, v) = open(&f, &opts(&["vda"], &[]));
         ok_or_show(c, &v, &f);
         assert!(!f.called("/dev/vdb"), "{spec}");
-        assert_eq!(v.get_arr("notes").unwrap().len(), 0);
+        assert_eq!(v.get_arr("notes").unwrap().len(), 1);
         assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
     }
     // Both: a copy, or not told apart.
@@ -3662,12 +3676,10 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
         fake("zfs_member", gpt(&[2048], 512), false),
         fake("", gpt(&[2048], 512), true),
         fake("", gpt(&[], 512), false),
-        fake("", mbr(0xee, 0, 1), false),
         fake("", mbr(0, 0, 0), false),
         fake("", mbr(0x83, 0x12, 2048), false),
         fake("", mbr(0x83, 0, 9000), false),
         fake("", vec![0u8; 1 << 20], false),
-        fake("", Vec::new(), false),
     ] {
         let (_, v) = open(&f, &o);
         assert!(!v.compact().contains("partitions_unread"), "{}", v.pretty());
@@ -3813,19 +3825,131 @@ fn a_disk_whose_gpt_the_kernel_refuses_is_named() {
             );
         }
     }
-    // A disk whose start was wiped is noted, no more; one that holds
-    // something as a whole isn't.
-    for (fstype, noted) in [("", true), ("ext4", false), ("linux_raid_member", false)] {
-        let f = fake(zeroed(0, 1 << 16), fstype, "8192", "512", true, "");
-        let (_, v) = open(&f, &o);
+    // A disk whose start was wiped, or both copies, and one that can't be
+    // read are noted and listed, no more; one that holds something as a
+    // whole isn't.
+    let wiped = "only the backup copy at its end is left";
+    let mut lost = zeroed(512, 1024);
+    lost[(4 << 20) - 512..].fill(0);
+    let gone = "no copy of its GPT can be read";
+    let unread = "it can't be read, so whether";
+    for (img, fstype, size, opens, what) in [
+        (zeroed(0, 1 << 16), "", "8192", true, Some((wiped, "gpt"))),
+        (zeroed(0, 1 << 16), "ext4", "8192", true, None),
+        (zeroed(0, 1 << 16), "linux_raid_member", "8192", true, None),
+        (lost.clone(), "", "8192", true, Some((gone, "gpt"))),
+        (lost, "ext4", "8192", true, None),
+        (Vec::new(), "", "8192", true, Some((unread, "unknown"))),
+        (Vec::new(), "", "8192", false, Some((unread, "unknown"))),
+        (Vec::new(), "", "0", false, None),
+        (Vec::new(), "ext4", "8192", false, None),
+    ] {
+        let line = if fstype.is_empty() {
+            ""
+        } else {
+            "UUID=D1 /srv ext4 nofail 0 2\n"
+        };
+        let mut f = fake(img, fstype, size, "512", true, line);
+        if !opens {
+            f.unopenable.insert("/dev/vdb".into());
+        }
+        let (c, v) = open(&f, &o);
         assert!(!v.compact().contains("partitions_unread"), "{}", v.pretty());
         assert!(f.called("blockdev --setro /dev/vdb"));
-        assert_eq!(
-            v.compact()
-                .contains("only the backup copy at its end is left"),
-            noted
-        );
+        for x in [wiped, gone, unread] {
+            let said = v.compact().contains(x);
+            assert_eq!(said, what.is_some_and(|w| w.0 == x), "{x}: {}", v.pretty());
+        }
+        if let Some((_, fstype)) = what {
+            ok_or_show(c, &v, &f);
+            let u = &v.get_arr("unmounted").unwrap()[0];
+            assert_eq!(u.get_str("name"), Some("/dev/vdb"));
+            assert_eq!(u.get_str("fstype"), Some(fstype));
+        }
     }
+}
+
+/// A GPT over an older FAT, whose boot sector udev still sees: the disk is
+/// no filesystem, and its table is judged as any other's.  And an fstab line
+/// by a link to a disk left out says so.
+#[test]
+fn an_old_fat_under_a_gpt_isnt_one() {
+    let mut img = crate::probe::fat::sample::fat32(8192, 7, "OLD");
+    let boot = img[..446].to_vec();
+    img.resize(4 << 20, 0);
+    let fat = img.clone();
+    let part = (
+        "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "cafe0000-0000-4000-8000-000000000001",
+        2048,
+        2057,
+        0,
+        "",
+    );
+    let spec = crate::parttable::build::GptSpec {
+        disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+        parts: vec![part],
+    };
+    crate::parttable::build::write_gpt(&mut img, 512, &spec);
+    img[..446].copy_from_slice(&boot);
+    let fake = |img: &[u8], shown: bool, line: &str| {
+        let mut b = n("/dev/vdb", "disk", "vfat").uuid("OLD1");
+        if shown {
+            b = b.kid(n("/dev/vdb1", "part", "ext4").uuid("D1"));
+        }
+        let a = || n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1"));
+        let t = tree(&[a(), b]);
+        let tab = format!("UUID=R1 / ext4 defaults 0 1\n{line}");
+        let files = [
+            ("etc/fstab", tab.as_str()),
+            ("etc/os-release", "ID=debian\n"),
+            ("srv/.k", ""),
+        ];
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1", "/dev/vdb1"])
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&tree(&[a()])))
+            .file("/sys/block/vdb/size", "8192")
+            .content("/dev/vda1", &files)
+            .content("/dev/vdb1", &[("x", "")]);
+        f.dev_bytes.insert("/dev/vdb".into(), img.to_vec());
+        f.real
+            .insert("/dev/disk/by-path/p-part1".into(), "/dev/vdb1".into());
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let srv = "UUID=D1 /srv ext4 defaults 0 2\n";
+    let f = on_disk(fake(&img, true, srv), "/dev/vdb1", "/dev/vdb");
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.get_arr("unmounted").unwrap().len(), 0, "{}", v.pretty());
+
+    // Its table damaged, and both copies.
+    let mut bad = img.clone();
+    bad[512..1024].fill(0);
+    let (_, v) = open(&fake(&bad, false, ""), &o);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "partitions_unread", "{text}");
+    assert!(text.contains("the primary copy of its GPT is damaged"));
+    bad[(4 << 20) - 512..].fill(0);
+    let (_, v) = open(&fake(&bad, false, srv), &o);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "fstab_device_missing", "{text}");
+    assert!(text.contains("; it may be on /dev/vdb: it has a protective MBR, but no copy"));
+
+    // A FAT made since is one.
+    let (_, v) = open(&fake(&fat, false, ""), &o);
+    let (_, text) = refusal(&v);
+    assert!(text.contains("/dev/vdb (vfat)"), "{text}");
+
+    let by_path = "/dev/disk/by-path/p-part1 /srv ext4 defaults 0 2\n";
+    let (_, v) = open(&fake(&img, true, by_path), &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "not_internal", "{text}");
+    assert!(
+        text.contains("it is /dev/vdb1, on a disk left out (not given with --disk)"),
+        "{text}"
+    );
 }
 
 #[test]

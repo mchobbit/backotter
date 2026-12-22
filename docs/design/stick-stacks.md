@@ -492,26 +492,32 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - So `source open` refuses two devices with one identity (LUKS volume, PV,
   md member, ZFS vdev, btrfs device, root), with `--allow-uncovered` too.
   Where their disks have one WWN it says that they may be one disk by two
-  paths: `--disk` without one of them opens it all by the other, and the one
-  left out isn't looked at.
+  paths: `--disk` without one of them opens it all by the other, or shut down
+  and disconnect one.  A disk left out that has the WWN of an opened one gets
+  a note, as it may be a copy that has changed; the dump's `--only-disk`
+  warns of it the same.
 - The dump has every disk.  Of those with one WWN (no maker's default) it
   warns: a restore asks for a target for each, and the way to a dump of one
-  disk is to take a path away, one that nothing is seen to use.  Not of
-  those under a multipath map.
+  disk is to shut down and disconnect a path.  It never says which path, or
+  that one can go while the system runs: a use may not show (an external
+  journal, another mount namespace, a guest).  Not of those under a
+  multipath map.
 - A disk with a partition table and none of its partitions is refused
   (`partitions_unread`): nothing on it would be opened or named.  Not one
   that holds something as a whole (FAT, a RAID or pool member), nor one
-  whose table is empty or only a protective MBR.  All the disk's paths are
-  named at once.
+  whose table is empty.  All the disk's paths are named at once.
 - A GPT the kernel doesn't take (`parttable::unshown`) is named by what is
   wrong: its primary copy damaged and the backup good (`partx -u DISK` shows
   the partitions with nothing written), made for another sector size (a dock)
   or for a larger disk.  Refused the same, or with `--allow-uncovered` noted,
   listed in `unmounted` (fstype `gpt`), and named in a `no_root` or
-  `fstab_device_missing`.  A GPT whose start is gone too (a wiped disk, more
-  often than not) is only noted.  The dump warns of each that it has none of
-  the disk's partitions, but not where the disk is held, mounted or holds
-  something as a whole.
+  `fstab_device_missing`.  A GPT whose start is gone too, or a protective MBR
+  with no copy of a GPT (a wiped disk, more often than not), is only noted
+  and listed; so is a disk that can't be read (fstype `unknown`).  The dump
+  warns of each, md arrays too, that it has none of the partitions, but not
+  where the disk is held, mounted or holds something as a whole.  (A FAT, exFAT
+  or NTFS is none of that where the disk's first sector has a protective MBR:
+  it was there before the GPT.)
 - An LV and a snapshot of it that LVM activates (no `k`) hold one
   filesystem twice: refused (`btrfs_copies`, `two_roots`), as nothing says
   which is wanted; removing it or `lvchange --setactivationskip y` is the

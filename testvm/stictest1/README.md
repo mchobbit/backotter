@@ -125,9 +125,10 @@ What the script does:
   pair sharing one check.sh takes the larger), M unchanged (D + M still over
   1.1 x upeak): ubuntu24 `5.5 5` (rdpeak 4.14), debian13-zfs `5.5 5` (4.16),
   guix15 and guix15-bios `4.5 5` (3.01, 2.82), guix15-luks `4 5` (2.81),
-  guix15-lvm and guix15-zfs `4.5 5` (3.15, 2.90), nixos2605 `3 5` (1.70), all
-  within a small host's ceiling now.  ubuntu26-zfs keeps `13 5`: its run went
-  to the SSD (no RAM-disk room for 13 GiB), so its rdpeak is unmeasured.
+  guix15-lvm and guix15-zfs `4.5 5` (3.15, 2.90), nixos2605 `3 5` (1.70), and
+  ubuntu26-zfs `5.5 5` (4.33, Chopin, 49 PASS; its first run went to the SSD,
+  with no RAM-disk room for 13 GiB, so it was measured again later that day),
+  all within a small host's ceiling now.
 - It boots a throwaway `vm-run --snapshot` overlay, so it never writes the
   guest's own disk image.
 - It prints one line per checklist item: `PASS need: detail`, `FAIL need: detail`,
@@ -172,8 +173,8 @@ What the script does:
   `trusted.overlay.*` xattrs, and the /etc each slot composes of them. The
   restored top levels' `ro` and the compressed sizes are measured only
   (LIMIT lines): load sets `ro`.
-- debian13-zfs, ubuntu24 (`5.5 5` since 2026-12-22, `13 5` before),
-  ubuntu26-zfs (`13 5`) and ubuntu26-zfsmirror (`23 MEM`) reserve through
+- debian13-zfs, ubuntu24, ubuntu26-zfs (`5.5 5` since 2026-12-22, `13 5`
+  before) and ubuntu26-zfsmirror (`23 MEM`) reserve through
   `scratch.sh`'s `stic_scratch DISK MEM`: RAM first, the SSD for overflow
   (docs/design/img-speed.md F9). On a host whose scratch_mode is overflow,
   a reservation over its RAM-disk ceiling (a small host's 9.0), or one the

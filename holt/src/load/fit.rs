@@ -1507,10 +1507,13 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
             ),
         ));
     }
+    // The report's figure only.  A dump may call the source disk smaller
+    // than its table: wrapping, as the release build always did, never a
+    // panic.
     let old_last = if gpt {
-        u(table, "last_usable_lba").unwrap_or(old_size / sector - tail)
+        u(table, "last_usable_lba").unwrap_or_else(|| (old_size / sector).wrapping_sub(tail))
     } else {
-        old_size / sector - 1
+        (old_size / sector).wrapping_sub(1)
     };
     // A bigger GPT target keeps the source's tail past its last usable LBA
     // (write-table's and the sfdisk script's rule, writetable::gpt_last_kept):
@@ -1755,7 +1758,8 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
         return Ok(o.done(None, vec![]));
     }
     o.notes.extend(unused);
-    if let Some(pct) = pct.filter(|&p| shrink > 0 && shrink * 100 > p * big.sectors) {
+    // A largest of no sectors has no percentage to give: refused below.
+    if let Some(pct) = pct.filter(|&p| shrink > 0 && big.sectors > 0 && shrink * 100 > p * big.sectors) {
         let text = format!(
             "--fit-largest {pct}%: {} would have to shrink by {} of its {}, more than {pct}%",
             big.name,
@@ -2272,7 +2276,7 @@ impl One<'_> {
         }
         match kind.as_str() {
             "ext2" | "ext3" | "ext4" | "f2fs" => {
-                let bs = u(c, "block_size").ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the {kind} on {dev}")))?;
+                let bs = u(c, "block_size").filter(|&b| b > 0).ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the {kind} on {dev}")))?;
                 let mut blocks = want / bs;
                 if kind != "f2fs" && u(c, "blocks") != Some(blocks) {
                     // As resize2fs would leave it: the same blocks and inodes
@@ -2311,7 +2315,7 @@ impl One<'_> {
                 self.put(c, at, "blocks", blocks);
             }
             "xfs" => {
-                let bs = u(c, "block_size").ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the XFS on {dev}")))?;
+                let bs = u(c, "block_size").filter(|&b| b > 0).ok_or_else(|| why("other", format!("--fit-largest: the dump doesn't give the block size of the XFS on {dev}")))?;
                 let mut blocks = want / bs;
                 if let Some(ag) = u(c, "ag_blocks").filter(|&a| a > 0) {
                     // mkfs.xfs refuses an allocation group size bigger than
@@ -2388,6 +2392,12 @@ impl One<'_> {
             let shrink = size - want;
             self.data_fits(dev, &kind, c, size, shrink)?;
             if let (Some(bs), Some(free)) = (u(c, "block_size"), u(c, "free_blocks")) {
+                if bs == 0 {
+                    return Err(why(
+                        "other",
+                        format!("--fit-largest: the dump gives the {kind} on {dev} blocks of 0 bytes"),
+                    ));
+                }
                 self.put(
                     c,
                     at,
@@ -7449,5 +7459,68 @@ mod tests {
             n("size=").unwrap().div_ceil(n("agsize=").unwrap())
         });
         assert!(groups >= 2, "one allocation group: {}", cmd.join(" "));
+    }
+
+    /// og2 7a06a2b590d77187: a dump whose source disk is smaller than its own
+    /// table (4 KiB, a GPT's tail 34 sectors) is fitted by the table's own
+    /// last usable LBA; without one, or with an MBR on less than a sector,
+    /// nothing panics either.
+    #[test]
+    fn a_source_disk_smaller_than_its_table_is_no_panic() {
+        let total = 2048 + 8 * G + 34;
+        let sized = |d: D, bytes: u64| {
+            let mut v = d.part(1, 2048, 8 * G, &ext4_on(8 * G, GIB), "").build();
+            set_path(&mut v, &path(&["storage", "disks", "0", "size_bytes"]), bytes.into()).unwrap();
+            v
+        };
+        let v = sized(D::gpt(total), 4096);
+        let big = (total + G) * 512;
+        let (out, f) = fitted(&v, big, 50);
+        assert_eq!(f.disks[0].old_last, total - 34);
+        assert_eq!(f.disks[0].new_last, total + G - 34);
+        assert_eq!(geom(&out), [(1, 2048, 9 * G)]);
+        assert_eq!(verdict(&v, "vda", "sdb", big).verdict, "bigger");
+
+        let mut none = v.clone();
+        let lu = path(&["storage", "disks", "0", "partition_table", "last_usable_lba"]);
+        set_path(&mut none, &lu, Value::Null).unwrap();
+        assert_eq!(geom(&fitted(&none, big, 50).0), [(1, 2048, 9 * G)]);
+
+        let mbr = sized(D::mbr(total), 100);
+        assert_eq!(fitted(&mbr, big, 50).1.disks[0].new_last, total + G - 1);
+    }
+
+    /// A largest partition of no sectors, past a smaller target's end: a
+    /// refusal, not a division by zero (og2 7a06a2b590d77187's sweep).
+    #[test]
+    fn a_largest_partition_of_no_sectors_is_refused() {
+        let total = 8 * G;
+        let v = D::gpt(total).part(1, total - 2048, 0, "null", "").build();
+        let small = (total - G) * 512;
+        assert!(refused(&v, small, 50).is("other").contains("vda1 is only"));
+        assert_eq!(verdict(&v, "vda", "sdb", small).verdict, "cant_resize");
+    }
+
+    /// A filesystem whose blocks the dump says are 0 bytes: a refusal, not a
+    /// division by zero (og2 7a06a2b590d77187's sweep).
+    #[test]
+    fn a_block_size_of_0_is_refused() {
+        let root = 8 * G;
+        let total = 2048 + root + 34;
+        let ext = ext4_on(root, 4 * GIB);
+        let no_blocks = |c: &str| c.replace("\"block_size\": 4096", "\"block_size\": 0");
+        for c in [
+            no_blocks(&ext),
+            no_blocks(&ext).replace("\"ext4\"", "\"f2fs\""),
+            no_blocks(&xfs(root / 8, root / 32)),
+            btrfs(root * 512).replace("\"devid\"", "\"block_size\": 0, \"free_blocks\": 9, \"devid\""),
+        ] {
+            let v = D::gpt(total)
+                .part(1, 2048, root, &c, "")
+                .mount("vda1", 8 * GIB, GIB)
+                .build();
+            let why = refused(&v, (total - G) * 512, 50).is("other");
+            assert!(why.contains("block"), "{c}: {why}");
+        }
     }
 }

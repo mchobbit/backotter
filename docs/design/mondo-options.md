@@ -4,7 +4,8 @@ Status: draft for discussion.  Nothing here is built.  It proposes a
 command-line mode for bko-rescue that takes a subset of the options of Mondo
 Rescue's `mondoarchive` and `mondorestore`, so that someone used to Mondo can
 back up and restore with BackOtter without learning a new command line
-first.  Open questions are at the end.
+first.  It also proposes restoring the backups Mondo itself made ("Restoring a
+Mondo backup", added 2026-12-22).  Open questions are at the end.
 
 ## Goal
 
@@ -19,12 +20,12 @@ the rest.
 
 Non-goals:
 
-- Reading Mondo's archives (afio/star sets, biggie slices, `all.tar.gz`).
-  Old Mondo backups stay with Mondo.
-- Writing anything Mondo can read.
+- Writing anything Mondo can read.  Reading is one way: BackOtter restores a
+  Mondo backup and never adds to one.
 - Any shared code with Mondo, any Mondo branding, or any change to Mondo.
   BackOtter states compatibility with its options and nothing more.
-- Optical media, tape, OBDR and PXE boot (see "Refused").
+- Optical media, tape, OBDR and PXE boot (see "Refused"), for backups and
+  for reading Mondo's.
 - Changing bko-rescue's screens.  With no Mondo option given, bko-rescue
   runs as it does today.
 
@@ -174,7 +175,7 @@ does.  It then maps `-Z`:
 | `nuke` | rebuild the disks and restore everything without asking | `bko-holt load`, all stages; see below |
 | `isonuke` | `nuke` from ISO media | the same as `nuke` |
 | `compare` | compare the backup with the disks | a read-only compare of the snapshot against the installed system (new; open question 10) |
-| `mbr` | reinstall the boot loader only | load's boot stage alone, if load can run it alone (open question 11) |
+| `mbr` | reinstall the boot loader only | `load`'s `open`, `mount`, `boot` and `close` stages, each with `--only` (open question 11) |
 | `iso` | restore the files into the existing filesystems | files only, into the disks as they are (new; open question 12) |
 
 `nuke` erases disks.  bko-rescue's screens make the user type the disks'
@@ -182,6 +183,158 @@ serials on Review (rescue-screens.md).  On the command line, `-Z nuke`
 prints the same plan and asks for the same typed serials unless both `-F`
 and a new `--yes-erase SERIAL...` naming every disk are given.  No Mondo
 option skips that check.
+
+## Restoring a Mondo backup
+
+The aim: someone with an old set of Mondo ISOs, a share or a USB stick boots
+the BackOtter stick, points it at them, and gets the machine back.  They need
+no Mondo install and no Mondo boot disk.
+
+What follows about Mondo's formats was read from its source (3.2.2 and a
+snapshot of the 3.3 branch).  No real Mondo backup has been read yet, so
+step 1 of "Order of work" checks it against some.
+
+### How it fits bko-holt
+
+`load` already allows for files that something else restores: `--through
+mount`, restore into the target tree, `--only boot`, `--only close`
+(layload.md, holt/README.md).  A Mondo restore is that path with two new
+parts, both in one new program (working name `bko-mondo`):
+
+1. `bko-mondo layout` reads Mondo's records and writes a layout JSON in the
+   dump schema `load` reads.
+2. `bko-holt load --through mount`, as for any layout.
+3. `bko-mondo unpack` restores the files into the mounted tree.
+4. `bko-holt load --only boot`, then `--only close`.
+
+bko-rescue runs the four and shows them as one restore.  bko-holt learns
+nothing about Mondo: it gets an ordinary layout and an already filled tree.
+`load --archiver` isn't used, since it expects a repository and refuses an
+archiver that isn't BackOtter's.
+
+### What a Mondo backup holds
+
+ISO files are named `PREFIX-1.iso`, `PREFIX-2.iso` and so on.  Each medium
+has:
+
+| Path | What it is |
+|---|---|
+| `archives/THIS-CD-NUMBER` | the medium's number |
+| `archives/SERIAL-STRING` | the set's identity, the same on every medium |
+| `archives/NOT-THE-LAST` | present on every medium but the last |
+| `archives/N.afio.SUFFIX` or `N.star.SUFFIX` | file set N |
+| `archives/slice-NNNNNNN.NNNNN.dat[.SUFFIX]` | a slice of a big file (over 64 MB of blocks unless `-M` said otherwise) |
+| `archives/xattr_list.N.gz`, `acl_list.N.gz` | `getfattr` and `getfacl` output for set N; `.big.gz` for the big files |
+| `images/all.tar.gz` | on the first medium: Mondo's records, below |
+
+In `all.tar.gz`, under `tmp/`:
+
+- `mountlist.txt`: device, mount point, format, size in MB, label or UUID.
+- `mondorestore.cfg`: compression, afio or star, BIOS or UEFI, boot loader
+  name and device, number of file sets, whether the backup is differential.
+- `i-want-my-lvm`: LVM as the commands that would make it.
+- `create-btrfs-subvol`, `mount-btrfs-subvol`: btrfs subvolumes, again as
+  commands.
+- `filelist.full.gz`, `biggielist.txt`: every file, and the big ones.
+
+md RAID is recorded only as an old-style `etc/raidtab`, which Mondo makes from
+`/proc/mdstat` when the machine has none.
+
+`BOOTLOADER.MBR` (446 bytes) is at the archive's top on a BIOS machine.
+
+`bko-store scan` would recognise a set by `archives/THIS-CD-NUMBER` with
+`images/all.tar.gz`.  Before anything is erased, bko-rescue checks that the
+media run from 1 to the last without a gap and share one `SERIAL-STRING`.
+
+### The layout: the hard part
+
+bko-holt's dump describes disks from their own tables and superblocks.
+Mondo's records leave most of that out, so `bko-mondo layout` infers it:
+
+| Missing from Mondo's records | What to do |
+|---|---|
+| each disk's size, model and serial | the user picks the target disks, as today |
+| GPT or MBR | GPT for UEFI; for BIOS, ask, offering GPT |
+| partition start, type and flags | new, aligned partitions; types from format and mount point |
+| partitions nothing mounts (BIOS boot, MSR, vendor recovery) | make the BIOS boot partition when GRUB needs one; say the rest aren't in the backup |
+| filesystem features and options | the rescue system's defaults, limited to what the restored system's kernel and GRUB can read |
+| what the restored system boots with | read from the backup's own files, below |
+
+The machine's own files fill many of the gaps.  Before writing the layout,
+`bko-mondo layout` unpacks a few to RAM: `/etc/fstab`, `/etc/crypttab`,
+`/etc/os-release`, `/etc/mdadm*`, `/etc/lvm/backup/` and GRUB's
+configuration.  `/etc/lvm/backup/` in particular is LVM's own full record and
+is preferred to `i-want-my-lvm`.
+
+Neither that file nor the two btrfs scripts is ever run.  They are parsed,
+and a line that isn't understood stops the restore with that line shown.
+
+UUIDs and labels are put back wherever Mondo recorded them, so fstab and the
+boot loader still match.
+
+Because the layout is inferred, bko-rescue shows it before Review, with each
+guessed value marked, and the user accepts or edits it.  `-Z nuke` on a Mondo
+backup therefore needs a layout the user has already accepted (`--layout
+FILE`), even with `-F` and `--yes-erase`.
+
+### Unpacking the files
+
+- **star sets** are POSIX tar with star's own headers for xattrs and ACLs.
+- **afio sets** are a cpio variant, with each file compressed on its own.
+  afio is in Debian (main), so the image could carry it and star.  Whether
+  `bko-mondo` runs them or has its own readers is open question 17.
+- **Big files** start with slice 0, a C struct written straight from memory:
+  name (512 bytes), MD5 (64), a `struct stat`, an NTFS flag.  Its size
+  depends on the machine that made the backup: 736 bytes on x86-64, 680 on
+  32-bit x86 with large-file support and 720 on arm64 (compiled there; the
+  x86 figures are worked out by hand).  The reader goes by the size and
+  refuses one it doesn't know.  The data slices follow, each compressed or
+  not, up to an empty one.  The MD5 is checked.
+- **Partition images** (`-x`) are big files whose name starts with `/dev/`,
+  NTFS ones made by ntfsclone.  Mondo writes them back to that same device
+  name.  `bko-mondo` never does, because names change between machines: the
+  first version lists them and leaves them out (open question 8).
+- **xattr and ACL lists** are applied after the files.
+
+A backup may be damaged or hostile, so `unpack` never writes outside the
+target tree: no absolute path, no `..`, no following a symlink out of it.
+
+Any file it can't read, or whose metadata it can't set, is listed at the end,
+and the restore is then reported as incomplete, not as a pass.
+
+### What can't come back
+
+Restore fidelity comes first in BackOtter, but a restore can't return what
+the backup never held.  bko-rescue says before the start which of these
+apply:
+
+- An afio backup made without `-z` has no xattrs and no ACLs, so no SELinux
+  labels and no file capabilities (`ping` and others may need them).  A
+  system that enforces SELinux needs a relabel at first boot.
+- In the 3.3 snapshot, `-z` on the command line doesn't record ACLs: the code
+  that should turn the ACL list on sets the xattr variable instead
+  (`libmondo-cli.c:524`).  3.2.2 is right.  The xattr list may still hold
+  them as `system.posix_acl_*`; to be checked on a real backup.
+- afio's times are whole seconds.
+- Hard links: Mondo's source does nothing about them, so two names in
+  different file sets may come back as two files.  To be checked.
+- Mondo's layout code handles neither LUKS nor ZFS.  The first version refuses
+  such a backup with a message (open question 14).
+- Files that changed while Mondo ran are as Mondo caught them.
+
+The judge has to know this too.  Such a restore is compared with what the
+backup holds, not with the source machine, and is never counted as a
+BackOtter round trip (open question 13).
+
+### First version
+
+Linux, BIOS and UEFI; ext2/3/4, XFS, FAT and swap, on plain partitions or
+LVM; full backups on ISO files, a network share or a Mondo USB stick; afio
+and star; every compressor Mondo offers.  btrfs and md RAID come next.
+
+Refused with a message: tape, differential backups (they need the full one
+first), LUKS, ZFS and other operating systems.  A CD or DVD set can be read
+once its discs are copied to ISO files.
 
 ## Testing
 
@@ -194,6 +347,13 @@ option skips that check.
 - A farm cell per kept or media option: back up with the Mondo form, restore
   with bko-rescue, judge the result as BackOtter's other round trips are
   judged.  Refused options: a self-test that each fails with its message.
+- Mondo backups: small fixtures for each format (afio and star, each
+  compressor, a sliced file, slice 0 from each architecture, a missing
+  medium, a path that tries to leave the tree), and parser tests over the
+  mountlists and LVM scripts of real backups.
+- Mondo backups on the farm: back a guest up with real Mondo, restore it with
+  bko-rescue, boot it, and compare it with the backup's contents.  At least
+  one cell each for BIOS and UEFI, and for plain partitions and LVM.
 - `t2 self-test` stays green.
 
 ## Order of work
@@ -205,6 +365,16 @@ option skips that check.
 3. `-i -d` and `-n`.
 4. `-Z interactive` and `-Z nuke`.
 5. `-Z compare`, `mbr`, `iso`, as their open questions are settled.
+
+Restoring Mondo backups is separate and needs none of the steps above:
+
+1. A trial by hand, before any code: back up a plain ext4 guest with real
+   Mondo, write its layout by hand, then `--through mount`, unpack with
+   afio, `--only boot`.  If the guest doesn't boot, stop and rethink.
+2. `bko-mondo unpack`, with its fixtures.
+3. `bko-mondo layout`: plain partitions, then LVM.
+4. `bko-store scan` and bko-rescue's screens.
+5. btrfs, then md RAID.
 
 ## Open questions
 
@@ -236,7 +406,28 @@ option skips that check.
    stick could do.  Refuse, or design separately?
 10. `-Z compare`: what does it compare (contents, metadata, both) and what
     does it print?
-11. `-Z mbr`: can `bko-holt load` run only its boot stage on disks that
-    already hold the restored system?
+11. `-Z mbr`: `load` runs its stages one at a time, so `--only open`,
+    `mount`, `boot` and `close` should do it on disks bko-holt restored.
+    Does that also hold for a system it never restored, which is what someone
+    with a broken boot loader has?
 12. `-Z iso` (files only): restore into filesystems as they are, without
     `load`'s disk stages; what does bko-holt need for that?
+13. How is the restore of a Mondo backup judged?  Recommendation: against the
+    backup's own contents, reported apart from BackOtter's round trips.  This
+    needs the user's approval, as every change to restore output does.
+14. A Mondo backup of a machine with LUKS: refuse, or offer to restore it
+    unencrypted?  Recommendation: refuse in the first version; losing
+    encryption must never happen quietly.
+15. Unpack straight onto the disks, or first turn the Mondo backup into a
+    BackOtter store and restore that?  The second leaves the user with a
+    modern backup and uses the normal restore, but needs room for a second
+    copy.  Recommendation: straight onto the disks; the first BackOtter
+    backup afterwards gives them the store.
+16. `bko-mondo` as its own program, or part of bko-rescue?  Recommendation:
+    its own, so that a parser of old, untrusted files stays out of both
+    bko-holt and bko-rescue.
+17. afio and star on the image, or readers of our own?  The programs are what
+    Mondo itself restores with, so they are the quickest start; our own
+    readers can hold every path inside the target tree and report each file
+    that fails.  Recommendation: the programs for the trial by hand, our own
+    readers in `bko-mondo`, checked against the programs' output.

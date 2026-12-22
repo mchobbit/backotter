@@ -1747,6 +1747,30 @@ The JSON records how each container was made but never a key.
 - ZFS native encryption: each encryption root is created with its recorded
   `encryption` and `keyformat`, and its key as below.
 
+### A LUKS2 header with a read error
+
+With one bad 4 KiB block in either copy of the header, cryptsetup mostly
+refuses the container ("ambiguous signatures"), and `cryptsetup repair` fails
+too ("Blkid scan failed"); where they don't, their exit 0 doesn't say that the
+block can be read again (2.7.5 and 2.8.4, 2026-12-22, a dm device with one bad
+block).  A mapping that is open keeps working: copy the data off it before it
+is closed.  A closed container is opened by a copy of its header:
+
+1. Copy the header area, the first 16 MiB unless the container was made with
+   other header sizes (more does no harm), to a file on another disk, with
+   zeros for what can't be read: `ddrescue -d -b 4096 -s 16777216 DEV FILE
+   MAP` (not among what was tried), then `truncate -s 16777216 FILE`.  Not
+   with `dd conv=noerror,sync`: Ubuntu 26.04's (uutils) stops at the bad
+   block, exits 0 and leaves a short file.  With any tool, check the file's
+   size (`stat -c %s FILE`).  FILE has the keyslots in it: only root may read
+   it, and it goes when it is no longer needed.
+2. `cryptsetup open --header FILE DEV NAME`: cryptsetup repairs FILE, and
+   writes nothing to DEV.  Mount it read-only and copy the data to another
+   disk.
+3. Replace the disk.  Only if it must go on for now, and still takes writes:
+   `cryptsetup luksDump FILE` (which repairs FILE), then `cryptsetup
+   luksHeaderRestore DEV --header-backup-file FILE`.
+
 ### Keys follow the original system
 
 load asks for keys the way the original system asked for them at boot,

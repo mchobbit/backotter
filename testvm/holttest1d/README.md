@@ -1678,7 +1678,17 @@ On the BSDs, illumos and Haiku `HT_RESCUE_HOLT=FILE` puts FILE there as the
 image's bko-holt too, the one
 bko-rescue's plan and load run (source, backup and verify keep the pin's):
 build both natively with `build-holt.sh` (`HOLT_CRATE=rescue` for
-bko-rescue) into a directory of the run's own.  It needs the pin and the RAM disk, as `+img` does, and mtools
+bko-rescue) into a directory of the run's own.  ht1.sh takes
+`HT_RESCUE_HOLT` too.  `HT_RESCUE_REST=1` (ht1.sh only; bko-backup.md, BB12)
+puts the repository behind a rest-server of the run's own that wants a login
+(`restic-rest-server` on the host's loopback, 10.0.2.2 from the image; a
+password made for the run): system.json has the address with the user's name
+only, and the driver types a wrong password at bko-rescue's "Log in to",
+presses Log in again, and types the right one.  At Done the password may be
+in bko-rescue's session file alone: the image, its config partition (raw),
+its journal, the command lines sampled during the restore and the run's logs
+are searched for it, and the server's log must have the refusal and the data
+read.  The variant needs the pin and the RAM disk, as `+img` does, and mtools
 and qemu-io on the host:
 
     cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \

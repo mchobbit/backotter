@@ -5079,7 +5079,7 @@ mod tests {
     #[test]
     fn a_leftover_luks2_copy_on_a_used_device_is_not_warned_of() {
         // A partition that was LUKS2, its first copy written over since.
-        let warned = |file: &str, text: &str| {
+        let said = |files: &[(&str, &str)], what: &str| {
             let mut img = vec![0u8; 8 * 512];
             img.extend_from_slice(&crate::luksheader::sample::backup(
                 "a3a3a3a3-0000-4000-8000-000000000003",
@@ -5091,7 +5091,9 @@ mod tests {
             let t = crate::testutil::Tree::new("luks2-leftover");
             t.disk("sda", "8:0", &img, 512)
                 .partition("sda", "sda1", "8:1", 1, 8, sectors, &img);
-            t.file(file, text);
+            for (file, text) in files {
+                t.file(file, *text);
+            }
             let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
             build_only(&s, None, "2026-12-22T00:00:00Z", &[])
                 .get("warnings")
@@ -5099,9 +5101,10 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .filter(|w| w.contains("old LUKS2 header copy"))
+                .filter(|w| w.contains(what))
                 .count()
         };
+        let warned = |file: &str, text: &str| said(&[(file, text)], "old LUKS2 header copy");
         assert_eq!(warned("/etc/issue", ""), 1);
         assert_eq!(warned("/etc/crypttab", "swap /dev/sda1 /dev/urandom swap\n"), 0);
         assert_eq!(warned("/etc/crypttab", "data /dev/sda1 none luks\n"), 1);
@@ -5109,6 +5112,23 @@ mod tests {
         assert_eq!(warned("/etc/fstab", "/dev/sda1 /x ext4 noauto 0 0\n"), 0);
         assert_eq!(warned("/proc/swaps", "Filename Type Size Used Priority\n/dev/sda1 partition 1024 0 -2\n"), 0);
         assert_eq!(warned("/sys/block/sda/sda1/holders/dm-0", ""), 0);
+        // Its open LUKS2 mapping, by the dm uuid: the container.
+        for (uuid, n) in [
+            ("CRYPT-LUKS2-a3a3a3a3000040008000000000000003-data", 1),
+            ("CRYPT-LUKS2-b3a3a3a3000040008000000000000003-data", 0),
+            ("CRYPT-PLAIN-data", 0),
+        ] {
+            let files = [
+                ("/sys/block/sda/sda1/holders/dm-0", ""),
+                ("/sys/block/dm-0/dev", "253:0"),
+                ("/sys/block/dm-0/size", "1024"),
+                ("/sys/block/dm-0/slaves/sda1", ""),
+                ("/sys/block/dm-0/dm/name", "data"),
+                ("/sys/block/dm-0/dm/uuid", uuid),
+            ];
+            assert_eq!(said(&files, "sda1: the first copy of its LUKS2 header is gone"), n, "{uuid}");
+            assert_eq!(said(&files, "old LUKS2 header copy"), 0, "{uuid}");
+        }
     }
 
     #[test]

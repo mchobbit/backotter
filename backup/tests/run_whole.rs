@@ -584,11 +584,15 @@ fn whole_runs() {
     );
     assert!(!paths.work.join("system.json").exists());
     assert!(!paths.work.join("luks-headers").exists());
+    // Step 14 (BB11): nothing to forget, and no prune recorded yet, so
+    // the first is due in keep.prune_days (forget_whole.rs runs them).
+    let runlog = std::fs::read_to_string(log.join("run.log")).unwrap();
+    assert!(runlog.contains("forget: nothing falls out"), "{runlog}");
     assert!(
-        rep.said.iter().any(|l| l.contains("BB11")),
-        "{:?}",
-        rep.said
+        runlog.contains("no prune recorded for this repository"),
+        "{runlog}"
     );
+    assert!(paths.state.join("pruned").exists());
     // A host with no sticks to look for: none written, nothing said.
     assert!(rep.stick.is_none());
     // The capture table: ext4 / read live, the ESP listed and unchanged.
@@ -888,7 +892,11 @@ fn whole_runs() {
     // read-all written, C tagged bko-read-owed, the pack moved out.  The
     // next check --repair finishes it.
     let before = r.list_packs().unwrap();
-    write(&tree.join("srv/data/d"), &noise(5, 400_000));
+    // Not noise(5): seed 5 is seed 4 (`seed | 1`), c's content, already
+    // in the repository; d's own blob must be new, in the pack damaged
+    // below, and the newest snapshot (the one after it) must use it, run
+    // d's own snapshot being forgotten by then (BB11: one checked a day).
+    write(&tree.join("srv/data/d"), &noise(8, 400_000));
     let (d, rep) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
     let broken = biggest_of(&repo, &added(&before, &r.list_packs().unwrap()));

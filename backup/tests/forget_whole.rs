@@ -1,0 +1,872 @@
+//! Build step BB11's whole runs (`docs/design/bko-backup.md`, Run steps
+//! 11 and 14):
+//! forget and prune over a test `Host` as `tests/run_whole.rs`'s (a corpus
+//! dump, a tree in a temporary folder, a local store) with the real
+//! rustic-bko and bko-holt, named by `BKO_BACKUP_TEST_RUSTIC` and
+//! `BKO_BACKUP_TEST_HOLT`; without them the test says so and passes.  No
+//! root needed.
+//!
+//! In order: a first run (no prune recorded: the days counted from it);
+//! a month of older snapshots of mixed kinds (checked, unchecked,
+//! `inconsistent:boot`, `bko-damaged`) made by rustic-bko with `--time`,
+//! then a run that forgets exactly what the keep policy leaves out, the
+//! unchecked ones kept; a prune due, run, its packs read; a run stopped at
+//! each point of step 14's items 1-6, the state and tags it leaves, and
+//! the next run's read as step 14 says; the state restored from before a
+//! prune whose read is still owed (the whole read) and from before a read
+//! done since (stale, dropped); a damaged pack, `check --repair`, a run,
+//! and a prune with the `bko-damaged` snapshot kept, the reads passing; a
+//! kept `bko-damaged` snapshot needing a blob no backup writes again,
+//! which rustic-bko's prune refuses (said, the run checked, nothing
+//! owed).
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    reason = "one run after another, as a machine makes them"
+)]
+
+use bko_backup::exit::{Exit, Stop};
+use bko_backup::installid::InstallId;
+use bko_backup::run::owed::Point;
+use bko_backup::run::report::Report;
+use bko_backup::run::{self, Host, Options, Paths, Start, check};
+use bko_backup::rustic::{AddFile, Backup, Cache, Dumped, Repo, Rustic, Snapshot, TagChange};
+use bko_backup::store::{Machine, Store};
+use bko_backup::tree::{Plan, Setup};
+use bko_holt::json::Value;
+use bko_holt::testutil::TempDir;
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const PW: &str = "correct horse battery";
+const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
+const ID_A: &str = "0f1e2d3c-4b5a-4987-8a1b-2c3d4e5f6a7b";
+const HOST: &str = "host-1";
+const OWED: &str = "bko-read-owed";
+const DAY: i64 = 86_400;
+
+fn tool(var: &str) -> Option<PathBuf> {
+    let p = std::env::var_os(var).map(PathBuf::from);
+    if p.is_none() {
+        eprintln!("{var} is not set: the whole run isn't tested");
+    }
+    p
+}
+
+fn write(p: &Path, bytes: &[u8]) {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(p, bytes).unwrap();
+}
+
+fn private_dir(p: &Path) {
+    std::fs::create_dir_all(p).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn private(p: &Path, bytes: &[u8]) {
+    write(p, bytes);
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap())
+}
+
+struct Test {
+    paths: Paths,
+    drive: PathBuf,
+    repo: PathBuf,
+    layout: String,
+    header: Vec<u8>,
+    tree: PathBuf,
+    /// Step 14's point at which the next run stops (as a power cut would).
+    stop_at: Option<Point>,
+    /// The points the last run passed.
+    passed: Vec<Point>,
+}
+
+impl Host for Test {
+    fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        self.passed.clear();
+        Ok(())
+    }
+
+    fn stop_flag(&self) -> Option<&'static std::sync::atomic::AtomicBool> {
+        None
+    }
+
+    fn now(&self) -> i64 {
+        now()
+    }
+
+    fn mount_target(
+        &mut self,
+        uuid: &str,
+        _dry: bool,
+        _say: &mut dyn FnMut(&str),
+    ) -> Result<Option<PathBuf>, Stop> {
+        assert_eq!(uuid, UUID);
+        Ok(Some(self.drive.clone()))
+    }
+
+    fn pin(&mut self, _m: &Machine) -> Result<PathBuf, String> {
+        Ok(self.repo.clone())
+    }
+
+    fn busy(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
+
+    fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+        if let Some(dir) = &req.luks.dir {
+            std::fs::write(Path::new(dir).join("luks-vdb1.img"), &self.header).unwrap();
+        }
+        let mut v = bko_holt::json::parse(&self.layout).unwrap();
+        let entry = bko_holt::json::parse(&format!(
+            r#"{{"device": "/dev/vdb1", "file": "luks-vdb1.img", "bytes": {}, "sha256": "{}"}}"#,
+            self.header.len(),
+            bko_holt::bytes::sha256_hex(&self.header)
+        ))
+        .unwrap();
+        if let Value::Obj(top) = &mut v {
+            if let Some((_, Value::Obj(storage))) = top.iter_mut().find(|(k, _)| k == "storage") {
+                storage.retain(|(k, _)| k != "luks_headers");
+                storage.push(("luks_headers".into(), Value::Arr(vec![entry])));
+            }
+        }
+        Ok(v.compact())
+    }
+
+    fn special(&self) -> bko_backup::special::Live {
+        bko_backup::special::Live::default()
+    }
+
+    fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
+        Ok(Vec::new())
+    }
+
+    fn root_meta(&self) -> Result<Value, String> {
+        bko_backup::rootmeta::root_meta(&self.tree)
+    }
+
+    fn build_tree(&mut self, _plan: &Plan, _say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
+        Ok(self.tree.clone())
+    }
+
+    fn release_tree(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn listing(&mut self, from: &str) -> Result<bko_backup::snap::listing::Listing, String> {
+        bko_backup::snap::listing::list(
+            &self.tree.join(from.trim_start_matches('/')),
+            bko_backup::snap::listing::LISTING_MAX,
+        )
+    }
+
+    fn step14(&mut self, at: Point) -> Result<(), Stop> {
+        self.passed.push(at);
+        if self.stop_at == Some(at) {
+            return Err(Stop::new(
+                Exit::Failed,
+                "interrupted",
+                format!("stopped at {at:?} (a test's power cut)"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A run: its outcome, its report and its run.log.
+fn run(t: &mut Test) -> (Result<usize, Stop>, Report, String) {
+    let mut rep = Report::default();
+    let done = run::run(
+        t,
+        &Options {
+            dry_run: false,
+            no_stick: true,
+        },
+        &mut rep,
+    );
+    eprintln!(
+        "== run (stop at {:?}): {:?}",
+        t.stop_at,
+        done.as_ref().map_err(|s| (s.exit, s.code, &s.text))
+    );
+    let log = rep
+        .log
+        .as_ref()
+        .map(|d| std::fs::read_to_string(d.join("run.log")).unwrap_or_default())
+        .unwrap_or_default();
+    (done, rep, log)
+}
+
+/// A run that must pass.
+fn passes(t: &mut Test) -> (Report, String) {
+    let (d, rep, log) = run(t);
+    if run::decide::exit_of(&d) != Exit::Checked {
+        for s in rustic(t).snapshots().unwrap_or_default() {
+            eprintln!("   {} {} {:?} {:?}", s.id, s.time, s.utc, s.tags);
+        }
+    }
+    assert_eq!(
+        run::decide::exit_of(&d),
+        Exit::Checked,
+        "{d:?}\n{}",
+        tail(&log)
+    );
+    (rep, log)
+}
+
+fn tail(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(60)..].join("\n")
+}
+
+fn rustic(t: &Test) -> Rustic {
+    Rustic::new(
+        t.paths.rustic(),
+        &t.paths.work.join("t"),
+        t.paths.state.join("password"),
+        Repo::local(&t.repo).unwrap(),
+        Cache::None,
+    )
+    .unwrap()
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[3]
+        })
+        .collect()
+}
+
+/// A snapshot of HOST saved by rustic-bko at SECS (`--time`), of a small
+/// tree of its own (one file of SEED's), tagged `bko-unchecked` and TAGS;
+/// CHECKED: `bko-unchecked` removed after.  Its ID now.
+fn fabricate(t: &Test, r: &Rustic, secs: i64, seed: u64, tags: &[&str], checked: bool) -> String {
+    let tree = t.tree.parent().unwrap().join(format!("past/{seed}"));
+    write(&tree.join(format!("srv/past/{seed}")), &noise(seed, 20_000));
+    let b = Backup {
+        tree: tree.clone(),
+        host: HOST.into(),
+        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+        globs: Vec::new(),
+        // The machine's own system.json (the first run's), as every
+        // snapshot of this tool has: the install-ID check reads the newest
+        // one's.
+        add_files: vec![AddFile {
+            at: "/.bko-holt/system.json".into(),
+            file: t.tree.parent().unwrap().join("system.json"),
+        }],
+    };
+    let mut args = b.args().unwrap();
+    let time = bko_holt::report::rfc3339(u64::try_from(secs).unwrap());
+    // "2026-12-01T12:00:00Z" as rustic-bko takes it.
+    let time = format!("{} {}+0000", &time[..10], &time[11..19]);
+    args.insert(1, format!("--time={time}"));
+    let argv = r.argv(&args).unwrap();
+    let out = std::process::Command::new(r.exe())
+        .args(&argv)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTIC_REPOSITORY", &t.repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v = bko_holt::json::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    let s = bko_backup::rustic::parse::snapshot(&v).unwrap();
+    if checked {
+        r.tag(&s.id, &TagChange::Remove(vec!["bko-unchecked".into()]))
+            .unwrap()
+            .id
+    } else {
+        s.id
+    }
+}
+
+fn first_ids(snaps: &[Snapshot]) -> BTreeSet<String> {
+    snaps.iter().map(|s| s.first_id().to_string()).collect()
+}
+
+fn owed_tags(r: &Rustic) -> usize {
+    r.snapshots()
+        .unwrap()
+        .iter()
+        .filter(|s| s.has_tag(OWED))
+        .count()
+}
+
+/// The prune made due: state's `pruned` 8 days back.
+fn prune_due(t: &Test, repo_id: &str) {
+    run::forget::record_prune(&t.paths.state, repo_id, now() - 8 * DAY).unwrap();
+}
+
+fn has(dir: &Path, name: &str) -> bool {
+    dir.join(name).exists()
+}
+
+/// Every file of the state folder, to be put back (a restore of
+/// `/var/lib/backotter` as a snapshot saved it).
+fn save_state(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn restore_state(dir: &Path, saved: &[(String, Vec<u8>)]) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    for (name, bytes) in saved {
+        private(&dir.join(name), bytes);
+    }
+}
+
+fn damage(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    let mid = b.len() / 2;
+    for x in &mut b[mid..mid + 16] {
+        *x ^= 0x55;
+    }
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(p, b).unwrap();
+}
+
+/// The tree packs the index names (`list indexpacks`, its type first).
+fn tree_packs(t: &Test, r: &Rustic) -> Vec<String> {
+    let argv = r
+        .argv(&["list".to_string(), "indexpacks".to_string()])
+        .unwrap();
+    let out = std::process::Command::new(r.exe())
+        .args(&argv)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTIC_REPOSITORY", &t.repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("Tree "))
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .map(|w| {
+            w.strip_prefix("PackId(")
+                .and_then(|r| r.strip_suffix(')'))
+                .unwrap_or(w)
+                .to_string()
+        })
+        .collect()
+}
+
+fn check(t: &mut Test, full: bool, repair: bool) -> Result<(), Stop> {
+    let mut rep = Report::default();
+    let done = check::check(t, full, repair, &mut rep);
+    eprintln!(
+        "== check full={full} repair={repair}: {:?}",
+        done.as_ref().map_err(|s| (s.exit, s.code, &s.text))
+    );
+    done
+}
+
+#[test]
+fn forget_and_prune() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-bb11");
+    let tp = tmp.path();
+    let paths = Paths {
+        state: tp.join("state"),
+        logs: tp.join("logs"),
+        bundle: tp.join("bundle"),
+        cache: tp.join("cache/rustic"),
+        work: tp.join("run/work"),
+        pin: tp.join("run/machine"),
+        hooks_pending: tp.join("run/backotter/hooks-pending"),
+    };
+    private_dir(&tp.join("run"));
+    std::fs::create_dir_all(&paths.bundle).unwrap();
+    let mut sums = String::new();
+    for (from, name) in [
+        (&rustic_bko, run::bundle::RUSTIC),
+        (&holt, run::bundle::HOLT),
+    ] {
+        let to = paths.bundle.join(name);
+        std::fs::copy(from, &to).unwrap();
+        let b = std::fs::read(&to).unwrap();
+        sums = format!(
+            "{sums}{}  linux-amd64/{name}\n",
+            bko_holt::bytes::sha256_hex(&b)
+        );
+    }
+    write(&paths.bundle.join(run::bundle::SUMS), sums.as_bytes());
+    let drive = tp.join("drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    let id_a = InstallId::parse(ID_A).unwrap();
+    let store = Store::open(&drive, "2026-12-16T00:00:00Z").unwrap();
+    let m = store.machine(&id_a).unwrap();
+    let repo = m.path().join("repo");
+    private_dir(&paths.state);
+    private(&paths.state.join("password"), PW.as_bytes());
+    private(
+        &paths.state.join("install-id"),
+        format!("{ID_A}\n").as_bytes(),
+    );
+    let layout = std::fs::read_to_string(format!(
+        "{}/../holt/tests/corpus/debian13-4kn/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut t = Test {
+        paths: paths.clone(),
+        drive,
+        repo: repo.clone(),
+        layout,
+        header: {
+            let mut h = b"LUKS\xba\xbe\x00\x02".to_vec();
+            h.extend(noise(7, 16384 - 8));
+            h
+        },
+        tree: tp.join("tree"),
+        stop_at: None,
+        passed: Vec::new(),
+    };
+    private_dir(&paths.work);
+    let r = rustic(&t);
+    let cfg = r.init().unwrap();
+    let repo_id = cfg.id.clone();
+    private(
+        &paths.state.join("config.json"),
+        format!(
+            r#"{{"format": "bko-backup-config", "schema": 1,
+                "target": {{"kind": "local", "uuid": "{UUID}"}},
+                "repository_id": "{repo_id}", "disks": ["QM00001"]}}"#
+        )
+        .as_bytes(),
+    );
+    let tree = t.tree.clone();
+    write(&tree.join("etc/hostname"), b"debian13\n");
+    write(&tree.join("srv/data/a"), &noise(1, 300_000));
+    write(&tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"), &noise(6, 4096));
+    let st = &paths.state;
+
+    // The first run: nothing to forget; no prune recorded, so the days
+    // are counted from now and no prune runs.
+    let (_, log) = passes(&mut t);
+    assert!(log.contains("forget: nothing falls out"), "{}", tail(&log));
+    assert!(log.contains("no prune recorded"), "{}", tail(&log));
+    let first = run::forget::last_prune(st, &repo_id).unwrap().unwrap();
+    let Dumped::Bytes(sj) = r
+        .dump(
+            r.snapshots().unwrap()[0].id.as_str(),
+            "/.bko-holt/system.json",
+            1 << 20,
+        )
+        .unwrap()
+    else {
+        panic!("no system.json");
+    };
+    write(&tp.join("system.json"), &sj);
+    assert!((now() - first).abs() < 600);
+    assert!(t.passed.is_empty(), "no prune: none of items 1-6");
+
+    // A month of older snapshots, as a machine's daily runs leave them:
+    // most checked, some failed read-backs (unchecked), some failed
+    // consistency checks (inconsistent:boot, unchecked), two bko-damaged.
+    let today = now().div_euclid(DAY) * DAY;
+    let mut unchecked = BTreeSet::new();
+    let mut inconsistent = Vec::new();
+    for k in 1..=40_i64 {
+        let secs = today - k * DAY + 12 * 3600;
+        let seed = 100 + u64::try_from(k).unwrap();
+        let id = match k % 9 {
+            3 => fabricate(&t, &r, secs, seed, &[], false),
+            5 => fabricate(&t, &r, secs, seed, &["inconsistent:boot"], false),
+            7 if k < 20 => fabricate(&t, &r, secs, seed, &["bko-damaged"], false),
+            _ => fabricate(&t, &r, secs, seed, &[], true),
+        };
+        let s = r
+            .snapshots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap();
+        if s.has_tag("inconsistent:boot") {
+            inconsistent.push(s.first_id().to_string());
+        } else if s.has_tag("bko-unchecked") {
+            unchecked.insert(s.first_id().to_string());
+        }
+        // A second checked run on some days, earlier that day.
+        if k % 4 == 0 {
+            fabricate(&t, &r, secs - 3600, seed + 1000, &[], true);
+        }
+    }
+    let before = r.snapshots().unwrap();
+    // A run: the policy over the checked ones alone, run 1's snapshot
+    // (today's older one) and every snapshot that falls out forgotten.
+    write(&tree.join("srv/data/b"), &noise(3, 50_000));
+    let (rep, log) = passes(&mut t);
+    let after = r.snapshots().unwrap();
+    let new = after
+        .iter()
+        .find(|s| Some(s.first_id()) == rep.first_id.as_deref())
+        .unwrap()
+        .clone();
+    let mut all = before.clone();
+    all.push(new.clone());
+    let want = run::forget::select(&all, HOST, &bko_backup::config::Keep::default(), now());
+    assert!(want.forget.len() > 10, "{want:#?}");
+    let gone: BTreeSet<String> = first_ids(&before)
+        .difference(&first_ids(&after))
+        .cloned()
+        .collect();
+    let want_gone: BTreeSet<String> = want
+        .forget
+        .iter()
+        .map(|id| {
+            all.iter()
+                .find(|s| &s.id == id)
+                .unwrap()
+                .first_id()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(gone, want_gone, "{}", tail(&log));
+    assert!(
+        rep.said.iter().any(|l| l.contains("forgot")),
+        "{:?}",
+        rep.said
+    );
+    // Every unchecked one is kept; of the inconsistent ones the newest 3
+    // (one under 7 days old), the 4th forgotten.
+    let left = first_ids(&after);
+    assert!(unchecked.is_subset(&left), "{unchecked:?}");
+    let kept_inc: Vec<&String> = inconsistent.iter().filter(|i| left.contains(*i)).collect();
+    assert_eq!(kept_inc, inconsistent.iter().take(3).collect::<Vec<_>>());
+    // The newest checked is the run's own; 7 daily slots at most, so at
+    // most 7 checked snapshots of the last 7 days with any.
+    let checked: Vec<&Snapshot> = after
+        .iter()
+        .filter(|s| !s.has_tag("bko-unchecked"))
+        .collect();
+    assert!(checked.len() <= 7 + 5 + 12, "{}", checked.len());
+    assert_eq!(
+        run::decide::newest_checked(&after, HOST, None).unwrap().id,
+        new.id
+    );
+    // Not due: no prune.
+    assert!(
+        log.contains("no prune this run: the last was at"),
+        "{}",
+        tail(&log)
+    );
+    assert!(t.passed.is_empty());
+
+    // The prune due: run inside items 1-6, its packs read, nothing left
+    // owed, the record moved on.
+    prune_due(&t, &repo_id);
+    let packs_before = r.list_packs().unwrap();
+    let (rep, log) = passes(&mut t);
+    assert!(log.contains("prune: the packs it writes"), "{}", tail(&log));
+    assert!(
+        rep.said.iter().any(|l| l.contains("pruned")),
+        "{:?}",
+        rep.said
+    );
+    let wrote =
+        !bko_backup::rustic::parse::added_packs(&packs_before, &r.list_packs().unwrap()).is_empty();
+    eprintln!("== the first prune wrote packs: {wrote}");
+    assert_eq!(
+        t.passed.first(),
+        Some(&Point::Listed),
+        "items 1-6: {:?}",
+        t.passed
+    );
+    assert!(!has(st, "read-all") && !has(st, "read-packs"));
+    assert_eq!(owed_tags(&r), 0);
+    assert!(run::forget::last_prune(st, &repo_id).unwrap().unwrap() > now() - 600);
+    let snap = r.snapshots().unwrap();
+    assert_eq!(
+        rep.id.as_deref(),
+        Some(
+            run::decide::newest_checked(&snap, HOST, None)
+                .unwrap()
+                .id
+                .as_str()
+        ),
+        "the run's ID after step 14's tag changes"
+    );
+    check(&mut t, true, false).unwrap();
+
+    // A run stopped at each point of items 1-6 (a power cut), then the
+    // next run's step 11 reads as step 14 says.  Each pruning run has a
+    // forgotten snapshot's pack and its own small pack to repack.
+    let mut seed = 5000;
+    let mut wrote_any = wrote;
+    for p in Point::ALL {
+        seed += 1;
+        fabricate(
+            &t,
+            &r,
+            today - 2 * DAY + 3600 + i64::try_from(seed % 100).unwrap(),
+            seed,
+            &[],
+            true,
+        );
+        write(
+            &tree.join(format!("srv/data/n{seed}")),
+            &noise(seed, 40_000),
+        );
+        prune_due(&t, &repo_id);
+        let packs_before = r.list_packs().unwrap();
+        t.stop_at = Some(p);
+        let (d, _rep, log) = run(&mut t);
+        t.stop_at = None;
+        let added = bko_backup::rustic::parse::added_packs(&packs_before, &r.list_packs().unwrap());
+        if !t.passed.contains(&p) {
+            // The point isn't on this run's way (no pack written: 5's
+            // read-packs points never come).
+            assert_eq!(run::decide::exit_of(&d), Exit::Checked, "{p:?}: {d:?}");
+            assert!(
+                matches!(p, Point::ReadPacks | Point::ReadAllRemoved),
+                "{p:?}"
+            );
+            eprintln!("== {p:?}: not reached (the prune wrote no pack)");
+            continue;
+        }
+        let e = d.unwrap_err();
+        assert_eq!(
+            (e.exit, e.code),
+            (Exit::Failed, "interrupted"),
+            "{p:?} {e:?}"
+        );
+        wrote_any |= t.passed.contains(&Point::ReadPacks);
+        let all_set = has(st, "read-all");
+        let packs_set = has(st, "read-packs");
+        let tagged = owed_tags(&r);
+        let wrote_packs = t.passed.contains(&Point::ReadPacks);
+        let (want_all, want_packs, want_tag) = match p {
+            Point::Listed => (false, false, 0),
+            Point::ReadAll => (true, false, 0),
+            Point::Tagged | Point::Acted | Point::ListedAgain => (true, false, 1),
+            Point::ReadPacks => (true, true, 1),
+            Point::ReadAllRemoved => (false, true, 1),
+            Point::Untagged => (!wrote_packs, wrote_packs, 0),
+        };
+        assert_eq!(
+            (all_set, packs_set, tagged),
+            (want_all, want_packs, want_tag),
+            "{p:?}: read-all, read-packs, tags\n{}",
+            tail(&log)
+        );
+        if packs_set {
+            let text = std::fs::read_to_string(st.join("read-packs")).unwrap();
+            let listed: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            // The packs the prune wrote: new since before the run (whose
+            // backup wrote some too, before the prune's before-list).
+            assert!(
+                !listed.is_empty() && listed.iter().all(|l| added.contains(l)),
+                "{p:?}: read-packs {listed:?}, new since the run began {added:?}"
+            );
+        }
+        // The snapshot the stopped run backed up is checked all the same.
+        let snaps = r.snapshots().unwrap();
+        let newest = snaps.iter().max_by_key(|s| s.utc).unwrap();
+        assert!(!newest.has_tag("bko-unchecked"), "{p:?} {:?}", newest.tags);
+        // The next run (no prune due when 3 was reached: it recorded it).
+        let saved = save_state(st);
+        let (rep, log) = passes(&mut t);
+        let whole = log.contains("a whole read is owed");
+        let named = log.contains("a read is owed: the");
+        let stale = log.contains("is stale (no snapshot carries bko-read-owed)");
+        let want = match p {
+            Point::Listed => (false, false, false),
+            // Stale: no tag, read-all or read-packs left.
+            Point::ReadAll | Point::Untagged => (false, false, true),
+            Point::Tagged | Point::Acted | Point::ListedAgain | Point::ReadPacks => {
+                (true, false, false)
+            }
+            Point::ReadAllRemoved => (false, true, false),
+        };
+        assert_eq!(
+            (whole, named, stale),
+            want,
+            "{p:?}: whole, named, stale\n{}",
+            tail(&log)
+        );
+        assert!(!has(st, "read-all") && !has(st, "read-packs"), "{p:?}");
+        assert_eq!(owed_tags(&r), 0, "{p:?}");
+        let pruned_again = rep.said.iter().any(|l| l.contains("pruned"));
+        assert_eq!(
+            pruned_again,
+            matches!(p, Point::Listed | Point::ReadAll | Point::Tagged),
+            "{p:?}: a prune stopped before it ran runs again next time"
+        );
+        // A restore of the state the stopped run left (from before the
+        // read done since): nothing owed any more, its files dropped.
+        if p == Point::ReadPacks {
+            restore_state(st, &saved);
+            assert!(has(st, "read-all") && has(st, "read-packs"));
+            let (_, log) = passes(&mut t);
+            assert!(log.contains("is stale"), "{}", tail(&log));
+            assert!(!log.contains("a whole read is owed"));
+            assert!(!has(st, "read-all") && !has(st, "read-packs"));
+        }
+    }
+    assert!(
+        wrote_any,
+        "no prune wrote a pack: item 6's read was never made"
+    );
+
+    // The state restored from before a prune whose read is still owed
+    // (stopped once read-packs is written and read-all removed): the tag
+    // in the repository keeps the read; the state has no read-packs, so
+    // the whole read.
+    seed += 1;
+    fabricate(&t, &r, today - 2 * DAY + 7200, seed, &[], true);
+    write(&tree.join("srv/data/r1"), &noise(seed, 40_000));
+    prune_due(&t, &repo_id);
+    let before_prune = save_state(st);
+    t.stop_at = Some(Point::ReadAllRemoved);
+    let (d, _, _) = run(&mut t);
+    t.stop_at = None;
+    if t.passed.contains(&Point::ReadAllRemoved) {
+        assert_eq!(d.unwrap_err().code, "interrupted");
+        assert_eq!(owed_tags(&r), 1);
+        restore_state(st, &before_prune);
+        assert!(!has(st, "read-packs") && !has(st, "read-all"));
+        let (_, log) = passes(&mut t);
+        assert!(
+            log.contains("a whole read is owed (the state has no read-packs)"),
+            "{}",
+            tail(&log)
+        );
+        assert_eq!(owed_tags(&r), 0);
+    } else {
+        eprintln!("== the restore case: the prune wrote no pack");
+        assert_eq!(run::decide::exit_of(&d), Exit::Checked);
+    }
+
+    // A kept bko-damaged snapshot and a prune after it.  A checked
+    // snapshot F whose one data pack holds one file's blob: that pack
+    // damaged, `check --repair` takes it out and tags F bko-damaged.  The
+    // same file then in the machine's tree: the next backup uploads its
+    // blob again, so F's blobs are all there again, and the prune (which
+    // walks every snapshot's trees, F's too) and its reads pass; F kept.
+    let trees_before = tree_packs(&t, &r);
+    let packs_before = r.list_packs().unwrap();
+    seed += 1;
+    let f = fabricate(&t, &r, today - DAY + 23 * 3600, seed, &[], true);
+    let f_first = r
+        .snapshots()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == f)
+        .unwrap()
+        .first_id()
+        .to_string();
+    let trees_after = tree_packs(&t, &r);
+    let data: Vec<String> =
+        bko_backup::rustic::parse::added_packs(&packs_before, &r.list_packs().unwrap())
+            .into_iter()
+            .filter(|p| !trees_after.contains(p) && !trees_before.contains(p))
+            .collect();
+    assert_eq!(data.len(), 1, "{data:?}");
+    damage(&repo.join("data").join(&data[0][..2]).join(&data[0]));
+    let e = check(&mut t, true, false).unwrap_err();
+    assert_eq!(e.exit, Exit::Damaged, "{e:?}");
+    check(&mut t, false, true).unwrap();
+    let is_damaged = |r: &Rustic, first: &str| {
+        r.snapshots().unwrap().iter().any(|s| {
+            s.first_id() == first && s.has_tag("bko-damaged") && s.has_tag("bko-unchecked")
+        })
+    };
+    assert!(is_damaged(&r, &f_first), "F tagged bko-damaged");
+    write(&tree.join("srv/data/copy"), &noise(seed, 20_000));
+    passes(&mut t);
+    prune_due(&t, &repo_id);
+    let (rep, log) = passes(&mut t);
+    assert!(
+        rep.said.iter().any(|l| l.contains("pruned")),
+        "{:?}\n{}",
+        rep.said,
+        tail(&log)
+    );
+    assert!(is_damaged(&r, &f_first), "a bko-damaged snapshot is kept");
+    check(&mut t, true, false).unwrap();
+
+    // The run's own pack damaged: it holds that run's system.json, which
+    // no later backup writes again, so the damaged snapshot needs a blob
+    // that never comes back.  rustic-bko's prune refuses such a
+    // repository ("Blob ID ... is missing in index files") before it
+    // writes anything: said in the result, the run checked (exit 0),
+    // nothing owed, the next prune tried once due again.
+    let trees_before = tree_packs(&t, &r);
+    let packs_before = r.list_packs().unwrap();
+    write(&tree.join("srv/data/t"), &noise(9, 100_000));
+    let (rep, _) = passes(&mut t);
+    let own = rep.first_id.clone().unwrap();
+    let trees_after = tree_packs(&t, &r);
+    let data: Vec<String> =
+        bko_backup::rustic::parse::added_packs(&packs_before, &r.list_packs().unwrap())
+            .into_iter()
+            .filter(|p| !trees_after.contains(p) && !trees_before.contains(p))
+            .collect();
+    assert!(!data.is_empty());
+    for id in &data {
+        damage(&repo.join("data").join(&id[..2]).join(id));
+    }
+    assert_eq!(check(&mut t, true, false).unwrap_err().exit, Exit::Damaged);
+    check(&mut t, false, true).unwrap();
+    assert!(is_damaged(&r, &own));
+    passes(&mut t);
+    prune_due(&t, &repo_id);
+    let (rep, log) = passes(&mut t);
+    let failed = rep
+        .said
+        .iter()
+        .find(|l| l.contains("the prune failed"))
+        .unwrap_or_else(|| panic!("{:?}\n{}", rep.said, tail(&log)));
+    assert!(failed.contains("missing in index"), "{failed}");
+    assert!(!rep.said.iter().any(|l| l.starts_with("pruned")));
+    assert!(!has(st, "read-all") && !has(st, "read-packs"));
+    assert_eq!(owed_tags(&r), 0);
+    assert!(is_damaged(&r, &own));
+    assert!(run::forget::last_prune(st, &repo_id).unwrap().unwrap() > now() - 600);
+    let (_, log) = passes(&mut t);
+    assert!(
+        log.contains("no prune this run: the last was at"),
+        "{}",
+        tail(&log)
+    );
+}

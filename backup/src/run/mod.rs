@@ -41,14 +41,18 @@
 //! `sequence`; a dry run says which stick it would write.  `--no-stick`
 //! skips all three.
 //!
-//! Left to later build steps, each said in every result or refused loudly:
-//! forget and prune (14: BB11) are not run, said; a REST login (BB12) is
-//! refused.
+//! Forget and prune (14, BB11, forget.rs): after a pass, the keep policy
+//! over the group's checked snapshots, forgotten by ID; a prune when one
+//! is due and no read is owed, inside step 14's items 1-6 (owed.rs), each
+//! of their points asked of the `Host` (`Host::step14`).
+//!
+//! Left to later build steps, refused loudly: a REST login (BB12).
 
 pub mod bundle;
 pub mod busy;
 pub mod check;
 pub mod decide;
+pub mod forget;
 pub mod owed;
 pub mod report;
 
@@ -329,6 +333,26 @@ pub trait Host {
     /// sticks to look for (a test's, unless it gives one).
     fn stick_media(&mut self) -> Option<&mut dyn crate::stick::Media> {
         None
+    }
+    /// Step 14: asked at each point of items 1-6 (`owed::Point`), after
+    /// the change it names is written; an error stops the run there, what
+    /// was recorded left for the next run's step 11.  The machine's: a
+    /// signal came (the stop flag).  A test's may stop the run at a point,
+    /// as a power cut would.
+    ///
+    /// # Errors
+    ///
+    /// The run stops here.
+    fn step14(&mut self, at: owed::Point) -> Result<(), Stop> {
+        let _ = at;
+        match self.stop_flag() {
+            Some(f) if f.load(std::sync::atomic::Ordering::SeqCst) => Err(Stop::new(
+                Exit::Failed,
+                "interrupted",
+                "stopped by a signal",
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1043,8 +1067,40 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
             }
         }
     }
-    // 14. Forget and prune: BB11.
-    rep.note("forget and prune are build step BB11: nothing was forgotten or pruned");
+    // 14. Forget and prune.
+    stopped(h)?;
+    let host_now = h.now();
+    let stepped = forget::step(
+        &opened.r,
+        &st.dir,
+        &opened.repository_id,
+        &host,
+        &st.config.keep,
+        host_now,
+        &mut |p| h.step14(p),
+        &mut |l| rep.say(l),
+    );
+    // The snapshot's ID now (step 14's tag on it, and off, saved it anew).
+    if let Some(first) = rep.first_id.clone() {
+        if let Ok(snaps) = opened.r.snapshots() {
+            if let Some(s) = crate::rustic::parse::renamed(&snaps, &first) {
+                rep.id = Some(s.id.clone());
+            }
+        }
+    }
+    let stepped = stepped?;
+    if !stepped.forgotten.is_empty() {
+        rep.note(format!(
+            "forgot {} checked snapshot(s) the keep policy left out",
+            stepped.forgotten.len()
+        ));
+    }
+    if stepped.pruned {
+        rep.note("pruned, and the packs the prune wrote read back");
+    }
+    if let Some(f) = stepped.failed {
+        rep.note(f);
+    }
     // 15. Store files.
     if let Some(m) = &ctx.machine {
         store_files(m, &opened, &layout, &st, &setup, &headers, rep);

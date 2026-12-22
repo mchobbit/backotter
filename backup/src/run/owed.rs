@@ -2,7 +2,7 @@
 //! 11, 13 and 14): the state's `read-all`, `read-packs` and `damaged`
 //! files, the repository's `bko-read-owed` tag, the owed read a run does
 //! first, and step 14's items 1-6 around anything that may write packs
-//! (`check --repair`'s `repair index` here; BB11's prune).
+//! (`check --repair`'s `repair index`; the run's prune, forget.rs).
 //!
 //! Each state change is written as every state file is (a new file
 //! synced, renamed over the old, the directory synced), in the order the
@@ -177,11 +177,62 @@ pub fn whole_read(r: &Rustic, snaps: &[Snapshot]) -> Result<Checked, rustic::Fai
 ///
 /// A tag change or a removal failed: the rest stays owed.
 pub fn settled(r: &Rustic, dir: &Path, ids: &[String]) -> Result<(), Stop> {
+    settled_at(r, dir, ids, &mut |_| Ok(()))
+}
+
+/// `settled`, AT asked between the tags and the state's files
+/// (`Point::Untagged`).
+fn settled_at(
+    r: &Rustic,
+    dir: &Path,
+    ids: &[String],
+    at: &mut dyn FnMut(Point) -> Result<(), Stop>,
+) -> Result<(), Stop> {
     for id in ids {
         r.tag(id, &TagChange::Remove(vec![READ_OWED.into()]))
             .map_err(|e| failed("removing bko-read-owed", e))?;
     }
+    at(Point::Untagged)?;
     clear(dir).map_err(|e| failed("the state", e))
+}
+
+/// The points of Run step 14's items 1-6 at which a run may stop (a
+/// signal, a power cut): after each change the spec orders, so a test can
+/// stop a run at each and the next run's step 11 is seen to read as the
+/// spec says.  A run asks its `Host` at each (`Host::step14`; the
+/// machine's: whether a signal came).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Point {
+    /// 1: the before-list made (nothing changed yet).
+    Listed,
+    /// 2: `read-all` written, C not yet tagged.
+    ReadAll,
+    /// 2: C tagged `bko-read-owed`.
+    Tagged,
+    /// 3: the prune (or repair) done.
+    Acted,
+    /// 4: the after-list made.
+    ListedAgain,
+    /// 5: `read-packs` written, `read-all` not yet removed.
+    ReadPacks,
+    /// 5: `read-all` removed, the read of 6 not yet made.
+    ReadAllRemoved,
+    /// 5 (no pack written) or 6 (the read passed): `bko-read-owed`
+    /// removed, `read-all` or `read-packs` not yet.
+    Untagged,
+}
+
+impl Point {
+    pub const ALL: [Point; 8] = [
+        Point::Listed,
+        Point::ReadAll,
+        Point::Tagged,
+        Point::Acted,
+        Point::ListedAgain,
+        Point::ReadPacks,
+        Point::ReadAllRemoved,
+        Point::Untagged,
+    ];
 }
 
 /// The outcome of an owed read.
@@ -301,27 +352,37 @@ fn pay_whole(
 }
 
 /// Run step 14's items 1-6 around ACTION (anything that may write packs:
-/// `check --repair`'s `repair index` here, BB11's prune), HOST the group's
+/// the run's prune, `check --repair`'s `repair index`), HOST the group's
 /// host: the packs it wrote read in full before anything relies on them.
+/// AT is asked after each change (`Point`); its error stops it there,
+/// what was recorded left as it is.
+///
+/// An ACTION that fails may have written packs before it stopped: items
+/// 4-6 are carried out all the same (more read, never fewer), and its
+/// error is returned once they passed.
 ///
 /// # Errors
 ///
-/// ACTION's, a step that failed (what was recorded stays, so the next
-/// run's step 11 reads as the spec says), or a damaged pack (exit 6).
+/// A damaged pack (exit 6, marked); a step that failed (what was recorded
+/// stays, so the next run's step 11 reads as the spec says); else
+/// ACTION's.
 pub fn around_pack_writes(
     r: &Rustic,
     dir: &Path,
     repository_id: &str,
     host: &str,
     action: &mut dyn FnMut() -> Result<(), Stop>,
+    at: &mut dyn FnMut(Point) -> Result<(), Stop>,
     say: &mut dyn FnMut(&str),
 ) -> Result<(), Stop> {
     // 1. The before-list, in this run only.
     let before = r
         .list_packs()
         .map_err(|e| failed("list packs (before)", e))?;
+    at(Point::Listed)?;
     // 2. read-all, then the tag on C.
     state::write_file(dir, READ_ALL, b"").map_err(|e| failed("the state", e))?;
+    at(Point::ReadAll)?;
     let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
     let c = match decide::newest_checked(&snaps, host, None) {
         Some(c) => Some(
@@ -331,24 +392,32 @@ pub fn around_pack_writes(
         ),
         None => None,
     };
-    // 3. The action.
-    action()?;
+    at(Point::Tagged)?;
+    // 3. The action.  Failed, whatever it wrote before it stopped is read
+    // all the same.
+    let acted = action();
+    if acted.is_ok() {
+        at(Point::Acted)?;
+    }
     // 4. The after-list: the packs it wrote.
     let after = r
         .list_packs()
         .map_err(|e| failed("list packs (after)", e))?;
+    at(Point::ListedAgain)?;
     let added = rustic::parse::added_packs(&before, &after);
     let tagged: Vec<String> = c.into_iter().collect();
     // 5. None: nothing to read.
     if added.is_empty() {
-        settled(r, dir, &tagged)?;
+        settled_at(r, dir, &tagged, at)?;
         say("no pack was written: nothing more to read");
-        return Ok(());
+        return acted;
     }
     let mut list = added.join("\n");
     list.push('\n');
     state::write_file(dir, READ_PACKS, list.as_bytes()).map_err(|e| failed("the state", e))?;
+    at(Point::ReadPacks)?;
     state::remove_file(dir, READ_ALL).map_err(|e| failed("the state", e))?;
+    at(Point::ReadAllRemoved)?;
     say(&format!(
         "{} pack(s) written: read in full now",
         added.len()
@@ -364,16 +433,16 @@ pub fn around_pack_writes(
     if ids.is_empty() {
         clear(dir).map_err(|e| failed("the state", e))?;
         say("no snapshot uses the packs written: nothing to read");
-        return Ok(());
+        return acted;
     }
     let checked = r
         .check_packs(&ids, &dir.join(READ_PACKS))
         .map_err(|e| failed("the read of the packs written (it stays owed)", e))?;
     match decide::verdict(&checked) {
         Verdict::Passed => {
-            settled(r, dir, &tagged)?;
+            settled_at(r, dir, &tagged, at)?;
             say("the packs written read back");
-            Ok(())
+            acted
         }
         Verdict::Damaged(p) => Err(mark_damaged(
             r,
@@ -383,7 +452,14 @@ pub fn around_pack_writes(
             "the read of the packs written",
             say,
         )),
-        Verdict::NotIndexed(_) => pay_whole(r, dir, repository_id, &tagged, say).map(drop),
+        Verdict::NotIndexed(p) => {
+            say(&format!(
+                "pack(s) {} written aren't in the index: the whole repository is read instead",
+                p.join(", ")
+            ));
+            pay_whole(r, dir, repository_id, &tagged, say)?;
+            acted
+        }
         Verdict::Failed(lines) => Err(failed(
             "the read of the packs written failed (it stays owed)",
             lines.join("; "),

@@ -505,10 +505,11 @@ fn hooks_around_whole_runs() {
         3,
         r#", "covers": ["postgresql@.service"], "on_fail": "warn""#,
     ));
-    let before = count();
     let (d, rep) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?}");
-    assert_eq!(count(), before + 1);
+    // Saved and checked (the count of snapshots tells nothing since BB11:
+    // the run forgets the day's older checked one).
+    assert!(rep.checked && rep.first_id.is_some(), "{:?}", rep.said);
     assert!(
         rep.said
             .iter()

@@ -749,8 +749,8 @@ this spec left it open, and what later steps fill in:
   layout comparisons (6, 10: BB8): every file system is read live, said
   in every result and in system.json's capture table (`live`, a hint's
   or an unmounted dataset `quiescent`; built since for btrfs, see
-  "Consistency model", BB8 part 1); forget and prune (14: BB11):
-  none run, said in every result; the stick (16): built in BB10 ("Stick
+  "Consistency model", BB8 part 1); forget and prune (14): built in
+  BB11 (below); the stick (16): built in BB10 ("Stick
   update"); a REST login (BB12): refused (exit 1);
   open question 14's inconsistent tag: BB8.  Setup (BB7) records
   whether recovery words exist: README.txt says none until then.
@@ -812,6 +812,74 @@ this spec left it open, and what later steps fill in:
   `bko-damaged`; any other failed check keeps the damage mark (exit 1).
   A drive mounted under a folder others can write is not used: the run
   mounts it itself.
+
+*Built (BB11: backup/src/run/forget.rs the keep policy, the prune's
+schedule and step 14; run/owed.rs items 1-6 with their stop points;
+wired into run/mod.rs after step 12; tests/forget_whole.rs with
+rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
+- Step 14 runs only after a pass (step 12; exit 0 or 5), never in a dry
+  run.  The policy is computed as rustic_core's `KeepOptions::matches`
+  computes `--keep-daily D --keep-weekly W --keep-monthly M`
+  (`keep.daily`, `weekly`, `monthly`), its quirks included: newest
+  first, a snapshot takes a slot of a kind when it lies in another
+  period than the next newer one, or is the oldest of the list; days,
+  ISO weeks (with the calendar year, as rustic compares them) and months
+  in the offset the snapshot's time was written with.  Over the run's
+  group (its host, no label) alone; other groups are neither kept nor
+  forgotten.  Checked: neither `bko-unchecked` nor `bko-damaged`.  Never
+  forgotten: an unchecked one (a `bko-damaged` one too), one tagged
+  `bko-read-owed`, the group's newest checked one.  `forget ID...`, 50
+  IDs a call, each said with its time.
+- Open question 14 is built here: a `bko-unchecked` snapshot tagged
+  `inconsistent:WHAT`, not `bko-damaged` nor `bko-read-owed`, older
+  than the group's newest checked one, is forgotten once 7 days old,
+  the newest 3 such kept (fixed numbers, not in config.json).  A
+  read-back failure's snapshot (no `inconsistent:` tag) never is.
+- "Weekly" is `keep.prune_days` (7) since the last prune, a new state
+  file `pruned` (`{"repository_id", "at", "time"}`; another
+  repository's counts as none), written once a prune was tried, passed
+  or not, so one that keeps failing is tried once a week.  None
+  recorded (a new machine, a new repository): the days are counted from
+  that run, so the first prune is a week after setup.  A last prune in
+  the future (a clock set back) makes one due.  A restored older
+  `pruned` only makes the next prune come sooner.
+- No prune, said: a snapshot carries `bko-read-owed`, state's `read-all`
+  or `read-packs` is there (step 11 removed stale ones), or the group
+  has no checked snapshot.
+- Items 1-6 ask the run's `Host` at each point after a change
+  (`owed::Point`: before-list made, `read-all` written, C tagged, the
+  prune done, after-list made, `read-packs` written, `read-all` removed,
+  the tag removed before the state's file): the machine's stops there
+  when a signal came; the test's stops there as a power cut would.  A
+  run stopped so exits 1 (`interrupted`), its snapshot checked; the next
+  run's step 11 reads as step 14's text says (tests/forget_whole.rs,
+  each point: nothing; stale `read-all` dropped; the whole read; the
+  named packs read; stale `read-packs` dropped).  The run's ID in the
+  result is found again after step 14's tag changes.
+- A prune (or `check --repair`'s action) that fails may have written
+  packs: items 4-6 run all the same, then its error.  In the run a
+  failed forget or prune is said in the result (`said`) and the exit
+  stays 0 or 5: the snapshot is checked, the repository as it was (what
+  the prune wrote read), only room not won back.  A failed forget skips
+  that run's prune.  Item 6's failures fail the run (exit 1, or 6 for a
+  damaged pack) as the spec says.
+- Found: rustic-bko's `prune` refuses any repository with a snapshot
+  whose trees name a blob the index hasn't ("Blob ID ... is missing in
+  index files", rustic_core prune.rs `check`, before anything is
+  written).  A kept `bko-damaged` snapshot needs such blobs until a
+  later backup writes the same ones again; one that held its run's own
+  system.json (every run's own data pack does), or a lost root tree,
+  never gets them back, so while it is kept no prune passes and the
+  repository can't shrink (said in every week's result).  The proof's
+  prune with a kept `bko-damaged` snapshot passes when its lost blobs
+  came back (the same file backed up again).  The way out is the
+  user's call: a rustic-bko option that prunes keeping what such
+  snapshots still have (a fork change), or forgetting a `bko-damaged`
+  snapshot once a newer one is checked (a change to open question 19).
+- REST: the same commands; a prune on a REST target is untested here.
+  `check --repair` on REST still refuses (a fork command).
+- Not built: a QEMU proof (the unit series and the whole run stand for
+  it), what a dry run would forget, `status` showing the last prune.
 
 ## Consistency model
 

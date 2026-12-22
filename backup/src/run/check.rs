@@ -210,9 +210,15 @@ fn repair(
             r.repair_index().map_err(|e| failed("repair_index", e))
         };
         let mut lines = Vec::new();
-        owed::around_pack_writes(r, dir, &o.repository_id, &host, &mut action, &mut |l| {
-            lines.push(l.to_string());
-        })?;
+        owed::around_pack_writes(
+            r,
+            dir,
+            &o.repository_id,
+            &host,
+            &mut action,
+            &mut |_| Ok(()),
+            &mut |l| lines.push(l.to_string()),
+        )?;
         for l in lines {
             rep.say(&l);
         }

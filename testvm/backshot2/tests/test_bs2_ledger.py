@@ -182,5 +182,47 @@ class Words(unittest.TestCase):
             self.assertIn("BS2_LEDGER=1 ", B.reserve_tier1("/x.case"))
 
 
+class Harness(unittest.TestCase):
+    """The rows' harness group (ledger.harness()): every file a tier 0, 1 or 2 case's verdict
+    depends on, sorted, by repo path, each less other variants' t2-only blocks."""
+    TESTVM = os.path.dirname(BS2_DIR)
+
+    def test_the_case_drivers_are_keyed(self):
+        h = L.harness()
+        want = {"backshot2/bs2-host", "backshot2/bs2-qmp.py", "holttest1d/ht1.sh", "holttest1d/ht1-bsd.sh",
+                "holttest1d/ht1-lib.sh", "holttest1d/judge.py", "compare/fsmeta.py",
+                "backshot2/ht1-bs2.sh", "backshot2/bs2-bsd.sh", "backshot2/bs2-offline.sh"}
+        # (every hook file, family module and bs2lib module, so a new one is keyed too)
+        for d, test in (("backshot2", lambda n: n.endswith(".sh")),
+                        ("backshot2/bs2lib", lambda n: n.endswith(".py")),
+                        ("backshot2/bs2lib/families", lambda n: n.endswith(".py"))):
+            want |= {f"{d}/{n}" for n in os.listdir(os.path.join(self.TESTVM, d)) if test(n)}
+        self.assertTrue({f"backshot2/ht1-bsd-bs2-{p}.sh" for p in ("freebsd", "haiku", "illumos")} <= want)
+        missing = sorted(w for w in want if "testvm/" + w not in h)
+        self.assertEqual(missing, [], "files a bs2 case runs, not in ledger.HARNESS_FILES")
+
+    def test_sorted_relative_and_deterministic(self):
+        h = L.harness()
+        self.assertEqual(list(h), sorted(h))
+        for k, v in h.items():
+            self.assertTrue(k.startswith("testvm/") and ".." not in k and not os.path.isabs(k), k)
+            self.assertRegex(v, r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(h, L.harness())
+
+    def test_only_bs2s_t2_only_blocks_key(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(os.path.join(t, "holttest1d"))
+            f = os.path.join(t, "holttest1d", "ht1.sh")
+
+            def key(bs2, json_):
+                with open(f, "w") as o:
+                    o.write(f"a\n# t2-only: bs2\n{bs2}\n# t2-only-end\n# t2-only: json\n{json_}\n# t2-only-end\nb\n")
+                with mock.patch.object(L, "TESTVM", t), mock.patch.object(L, "HARNESS_FILES", ("holttest1d/ht1.sh",)):
+                    return L.harness()["testvm/holttest1d/ht1.sh"]
+            k = key("x", "y")
+            self.assertEqual(k, key("x", "z"))      # another variant's block: the same key
+            self.assertNotEqual(k, key("w", "y"))   # a bs2 block: another key
+
+
 if __name__ == "__main__":
     unittest.main()

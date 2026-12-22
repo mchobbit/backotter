@@ -1680,30 +1680,43 @@
   {
    "id": "bs-lubuntu",
    "os": "Lubuntu 26.04.1",
-   "stack": "Calamares replay, LUKS2 ext4, dracut; family S",
+   "stack": "Calamares replay: 300M ESP, 4G ext4 /boot, LUKS2 ext4 /, /swapfile, shim+GRUB; dracut; family S",
    "kind": "bootstrap",
    "bootstrap": {
     "script": "lubuntu-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:lubuntu-26.04.1-desktop-amd64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "lubuntu-26.04.1-desktop-amd64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/lubuntu2604"
+      ]
+     }
+    ],
+    "ok": "BKO-LUBUNTU-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
-   "lane": "x13",
+   "lane": "a100",
    "attended": true,
    "unlock": "drive",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 55,
+   "notes": "First run on a100 2026-12-21 (runs ubuntu-26.04-20261221-143613 R and ubuntu-26.04-20261221-144627 B --load-wipes, docs/design/lubuntu.md): install 18 on the stick with the ISO check, R and B rounds 6 each, 0 unexpected. Typed once, at the first boot before adopt. est: install 25 (with the ISO copy), first boot + stage + adopt + restart 8, R 10 (phase1 3, round 6), B 10, waits 2.",
    "mode": "cycle",
    "halves": [
     "I",
     "R",
     "B"
    ],
-   "first_boot_typed": false,
-   "waiting": "its OS branch os/lubuntu isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "first_boot_typed": true
   },
   {
    "id": "bs-mocaccino",

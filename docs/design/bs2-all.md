@@ -622,8 +622,12 @@ Bigfoot's farm proof** (below): no Haiku case has run on a host.
   until the corpus is refreshed.
 - **Keys.**  ht1-bsd.sh's hunks key no holt cell.  Every bs2 ledger row
   re-keys (bs2lib/*.py and bs2-host are its harness), and gate:selftest
-  (`tree:testvm/backshot2/**`).  `ht1-bsd-bs2-haiku.sh` and ht1-bsd.sh are
-  not in the bs2 harness (`ledger.HARNESS_FILES`), as ht1-bs2.sh isn't.
+  (`tree:testvm/backshot2/**`).  Since 2026-12-21 the bs2 harness
+  (`ledger.HARNESS_FILES`) holds every case driver too: ht1-bsd.sh,
+  backshot2/*.sh (ht1-bs2.sh, the `ht1-bsd-bs2-*.sh` hooks, bs2-bsd.sh,
+  bs2-offline.sh), bs2-qmp.py and bs2lib/families/*.py, each less other
+  variants' t2-only blocks, as HoltTest2 keys them (so every bs2 row
+  re-keyed once).
 
 **Bigfoot's farm proof** (under its farm claim, from its branch head with
 this merged and `origin/main` merged in, `BS2_WT=bs2all-wt`, as "Starting it

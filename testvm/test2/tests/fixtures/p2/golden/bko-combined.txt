@@ -110,7 +110,7 @@ current: 0
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 HoltTest2 plan: bko-holt code 5db6749 (not built), rustic-bko bko-bin, base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 131 of 131 cells, est. 766.6 gm, ~N wall, 59.1 GB (chopin 30.1, cinqcent 28.9)
+due: 132 of 132 cells, est. 773.0 gm, ~N wall, 59.1 GB (chopin 30.1, cinqcent 28.9)
   holt:aerynos                       any      holt:new  no PASS yet  6.0 gm  tsv
   holt:alpine324                     any      holt:new  no PASS yet  1.9 gm  tsv
   holt:alpine325                     any      holt:new  no PASS yet  1.9 gm  tsv
@@ -173,6 +173,7 @@ due: 131 of 131 cells, est. 766.6 gm, ~N wall, 59.1 GB (chopin 30.1, cinqcent 28
   holt:kinoite44                     any      holt:new  no PASS yet  10.8 gm  tsv
   holt:kubuntu2604                   any      holt:new  no PASS yet  6.3 gm  tsv
   holt:leap16                        any      holt:new  no PASS yet  8.9 gm  tsv
+  holt:lubuntu2604                   any      holt:new  no PASS yet  6.3 gm  tsv
   holt:mageia10                      any      holt:new  no PASS yet  6.5 gm  tsv
   holt:manjaro                       any      holt:new  no PASS yet  4.0 gm  tsv
   holt:microos                       any      holt:new  no PASS yet  11.9 gm  tsv
@@ -246,7 +247,7 @@ current: 0
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 GuestTest2 plan: base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 116 of 116 guests, est. 669.4 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 117 of 117 guests, est. 683.3 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   guest:aeon                 any      new       no PASS yet  5.5 gm  tsv
   guest:aerynos              any      new       no PASS yet  1.8 gm  tsv
   guest:alpine324            any      new       no PASS yet  1.8 gm  tsv
@@ -309,6 +310,7 @@ due: 116 of 116 guests, est. 669.4 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   guest:kinoite44            any      new       no PASS yet  3.3 gm  tsv
   guest:kubuntu2604          any      new       no PASS yet  14.0 gm  tsv
   guest:leap16               any      new       no PASS yet  4.3 gm  tsv
+  guest:lubuntu2604          any      new       no PASS yet  14.0 gm  tsv
   guest:mageia10             any      new       no PASS yet  24.0 gm  tsv
   guest:manjaro              any      new       no PASS yet  3.3 gm  tsv
   guest:microos              any      new       no PASS yet  4.5 gm  tsv
@@ -376,4 +378,4 @@ not runnable: img:dragonfly (dragonfly/bko-holt 29a491194633: no PASS at its dig
 not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60; illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60; illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60)
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 sweep: SweepTest2 never ran, due now
-combined: 348 due, 2047.5 gm, 21768 s wall, 60.8 GB, ['gate:selftest'] left over
+combined: 350 due, 2067.8 gm, 21969 s wall, 60.8 GB, ['gate:selftest'] left over

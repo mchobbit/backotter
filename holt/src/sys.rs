@@ -1250,6 +1250,33 @@ impl Sys {
         }
     }
 
+    /// `probe`'s answer for `abs`, waited for at most `limit` (the runner's
+    /// where None), as `usage_within` does: a mount can lie below a dead NFS
+    /// server's.  None past it, without a word: the caller knows what it
+    /// goes without.
+    pub(crate) fn look_within<T: Send + 'static>(
+        &self,
+        abs: &str,
+        limit: Option<Duration>,
+        probe: fn(&Path) -> T,
+    ) -> Option<T> {
+        let path = self.p(abs);
+        let theirs = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("bko-holt-look".into())
+            .spawn(move || {
+                let _ = tx.send(probe(&theirs));
+            });
+        match spawned {
+            Ok(_) => rx
+                .recv_timeout(limit.unwrap_or_else(|| self.runner.time_limit()))
+                .ok(),
+            // No thread to be had: asked here, as `usage_within` does.
+            Err(_) => Some(probe(&path)),
+        }
+    }
+
     /// Size, free and available bytes of the filesystem mounted at `abs`:
     /// elsewhere (32-bit Linux), from `df -Pk`.
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -2733,6 +2760,24 @@ mod tests {
             .time_limit(),
             Duration::from_millis(7)
         );
+    }
+
+    #[test]
+    fn look_within_gives_up_on_a_hung_mount() {
+        fn hung(_: &Path) -> bool {
+            std::thread::sleep(Duration::from_secs(600));
+            true
+        }
+        let t = Tree::new("look-within");
+        t.dir("/mnt/ok");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let start = Instant::now();
+        let limit = Some(Duration::from_millis(100));
+        assert_eq!(s.look_within("/mnt/nas/disk", limit, hung), None);
+        assert!(start.elapsed() < Duration::from_secs(60));
+        assert_eq!(s.look_within("/mnt/ok", None, Path::is_dir), Some(true));
+        assert_eq!(s.look_within("/mnt/no", None, Path::is_dir), Some(false));
+        assert!(s.warnings.borrow().is_empty());
     }
 
     #[test]

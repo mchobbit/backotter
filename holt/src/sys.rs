@@ -55,6 +55,20 @@ pub trait Runner {
         self.run(prog, args).map(|o| (o, 0))
     }
 
+    /// `run` for a query a slow disk can hold up and whose answer the
+    /// restore needs (rpm's package list, a btrfs's subvolume list): `SLOW`
+    /// times the time limit, and why there is no answer, in words that
+    /// follow the command's name.
+    fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
+        self.run(prog, args).ok_or_else(|| {
+            String::from(if self.installed(prog) {
+                "failed"
+            } else {
+                "isn't installed"
+            })
+        })
+    }
+
     /// Whether PROG is installed where `run` looks for it: `run` says None
     /// both for a tool that isn't there and for one that ran and failed,
     /// and a caller whose answer differs (no zpool on a system with ZFS
@@ -99,6 +113,10 @@ const ASK_AGAIN: Duration = if cfg!(test) {
 /// The time limit of the running system's commands (`Sys::host`), and any
 /// runner's that doesn't say.
 pub const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// How many times the time limit a `run_slow` may take: five minutes on the
+/// running system (the user, 2026-12-22).
+const SLOW: u32 = 10;
 
 /// Runs real commands, from the system directories only (NixOS's
 /// /run/current-system/sw and Guix's /run/current-system/profile among
@@ -175,6 +193,25 @@ impl Runner for RealRunner {
             .find(|p| p.is_file())?;
         let (out, st) = self.exec_full(&exe, args)?;
         st.code().map(|c| (out, c))
+    }
+
+    fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
+        if !self.installed(prog) {
+            return Err("isn't installed".into());
+        }
+        let slow = Self {
+            timeout: self.timeout * SLOW,
+        };
+        let start = Instant::now();
+        match slow.run_code(prog, args) {
+            Some((out, 0)) => Ok(out),
+            Some((_, n)) => Err(format!("failed (exit status {n})")),
+            None if start.elapsed() >= slow.timeout => Err(format!(
+                "gave no answer within {} s",
+                slow.timeout.as_secs_f32()
+            )),
+            None => Err("failed".into()),
+        }
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -1192,6 +1229,12 @@ impl Sys {
     /// `Runner::run_code`.
     pub fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
         self.runner.run_code(prog, args)
+    }
+
+    /// Runs a system tool with a longer time limit, and says why it gave no
+    /// answer; see `Runner::run_slow`.
+    pub fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
+        self.runner.run_slow(prog, args)
     }
 
     /// Runs the program at an absolute path; see `Runner::run_file`.
@@ -2971,6 +3014,29 @@ mod tests {
             assert_eq!(s.ask("zpool", &["list"]), None);
             assert_eq!(calls.borrow().len(), asked);
         }
+    }
+
+    /// Only `run_slow` has the longer limit; it says why there's no answer.
+    #[test]
+    fn run_slow_waits_longer_and_says_why() {
+        let r = RealRunner {
+            timeout: Duration::from_millis(500),
+        };
+        let late = ["-c", "sleep 1; echo late"];
+        assert_eq!(r.run("sh", &late), None);
+        assert_eq!(r.run_slow("sh", &late).as_deref(), Ok("late\n"));
+        let why = |prog: &str, args: &[&str]| r.run_slow(prog, args).unwrap_err();
+        assert_eq!(
+            why("sh", &["-c", "echo x; exit 3"]),
+            "failed (exit status 3)"
+        );
+        assert_eq!(why("sleep", &["30"]), "gave no answer within 5 s");
+        assert_eq!(why("bko-no-such-program", &[]), "isn't installed");
+        let f = FakeRunner::default().with("rpm -qa", "x").without("btrfs");
+        assert_eq!(f.run_slow("rpm", &["-qa"]).as_deref(), Ok("x"));
+        assert_eq!(f.run_slow("rpm", &[]), Err("failed".into()));
+        assert_eq!(f.run_slow("btrfs", &[]), Err("isn't installed".into()));
+        assert_eq!(TIME_LIMIT * SLOW, Duration::from_secs(300));
     }
 
     #[test]

@@ -5481,7 +5481,7 @@ fn btrfs_unlisted_subvolumes_from_its_mounts() {
     );
     assert_eq!(f.matches("btrfs subvolume create").count(), 2, "{f}");
     let n = b.notes.join("\n");
-    assert!(n.contains("doesn't list its subvolumes (its dump couldn't run btrfs); made are those its mounts name, home, nix"), "{n}");
+    assert!(n.contains("doesn't list its subvolumes (its dump couldn't read them); made are those its mounts name, home, nix"), "{n}");
     // A layout that lists none (an empty list) makes none.
     let b = built_from(&nixos_top_level("[]"), &[]);
     assert!(!text(b.stage(Stage::Format)).contains("subvolume create"));

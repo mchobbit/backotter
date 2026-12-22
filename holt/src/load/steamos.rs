@@ -78,12 +78,15 @@ pub fn fstab_of_the_eight(layout: &Value, e: &Value) -> bool {
 
 /// Whether the btrfs FS (storage.btrfs) is one of the two rootfs.
 pub fn is_rootfs(layout: &Value, fs: &Value) -> bool {
-    of(layout).is_some_and(|st| {
-        SLOTS.iter().any(|x| {
-            role(st, &format!("rootfs-{x}"))
-                .and_then(|r| s(r, "device"))
-                .is_some_and(|d| strs(fs.get("devices")).contains(&d))
-        })
+    of(layout).is_some_and(|st| is_rootfs_of(st, fs))
+}
+
+/// The same, of the dump's boot.steamos.
+pub fn is_rootfs_of(st: &Value, fs: &Value) -> bool {
+    SLOTS.iter().any(|x| {
+        role(st, &format!("rootfs-{x}"))
+            .and_then(|r| s(r, "device"))
+            .is_some_and(|d| strs(fs.get("devices")).contains(&d))
     })
 }
 

@@ -1053,6 +1053,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     }
     b.btrfs_plans();
     b.btrfs_twin_problems();
+    b.btrfs_unread();
     b.qubes_note();
     b.qubes_problems();
     b.unread_problems();
@@ -7870,7 +7871,7 @@ impl Builder<'_> {
             let named = self.btrfs_named_subvolumes(fs);
             if !named.is_empty() {
                 self.notes.push(format!(
-                    "btrfs {uuid}: the layout doesn't list its subvolumes (its dump couldn't run btrfs); made are those its mounts name, {}: any other comes back as a plain directory, without its properties",
+                    "btrfs {uuid}: the layout doesn't list its subvolumes (its dump couldn't read them); made are those its mounts name, {}: any other comes back as a plain directory, without its properties",
                     named.join(", ")
                 ));
                 subs = named
@@ -11952,6 +11953,74 @@ impl Builder<'_> {
         }
     }
 
+    /// What the dump couldn't read of each btrfs, for a tool that failed:
+    /// a note for what the restore goes on without (the user, 2026-12-22),
+    /// and for a default subvolume taken from the source's mounts; a problem
+    /// for one that isn't known where fstab mounts it.
+    fn btrfs_unread(&mut self) {
+        use super::layout::{ASSUMED, default_unread, mounts_of_the_default};
+        use crate::report::{COMPRESSION_UNREAD, some_of};
+        for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
+            let uuid = s(&fs, "uuid").unwrap_or_default();
+            let top = fs.get("top_level");
+            let named = |f: &dyn Fn(&Value) -> bool, top_too: bool| -> Vec<String> {
+                fs.get("subvolumes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| f(v) && !self.is_timeshift(&fs, v)) // not made
+                    .filter_map(|v| {
+                        s(v, "path").map(|p| p.trim_start_matches("<FS_TREE>/").to_string())
+                    })
+                    .chain(
+                        top.filter(|t| top_too && f(t))
+                            .map(|_| "the top level".to_string()),
+                    )
+                    .collect()
+            };
+            // SteamOS's rootfs has a problem of its own.
+            let ro = named(
+                &|v| v.get("readonly") == Some(&Value::Null),
+                !super::steamos::is_rootfs(&self.layout.v, &fs),
+            );
+            let compression = named(
+                &|v| v.get(COMPRESSION_UNREAD) == Some(&Value::Bool(true)),
+                true,
+            );
+            let slots = named(&|v| v.get(ASSUMED).is_some(), false);
+            if !ro.is_empty() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read whether {} was read-only: restored writable (`btrfs property set -ts PATH ro true` makes one read-only)", some_of(&ro)));
+            }
+            if !slots.is_empty() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read whether {} was read-only: restored read-only, as transactional-update keeps every slot", some_of(&slots)));
+            }
+            if !compression.is_empty() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read the compression property of {}: restored without one (`btrfs property set PATH compression TYPE` sets it)", some_of(&compression)));
+            }
+            if fs.at(&["qgroups", "error"]).is_some() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read its quota groups and limits: quotas are on, without them (`btrfs qgroup limit` sets one)"));
+            }
+            let default = fs.get("default_subvolume");
+            if default.is_some_and(|d| d.get(ASSUMED).is_some()) {
+                let path = default.and_then(|d| s(d, "path")).unwrap_or_default();
+                let what = if path.is_empty() {
+                    "the top level".to_string()
+                } else {
+                    path
+                };
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read its default subvolume: taken is {what}, which the source had mounted"));
+            } else if default_unread(&fs) {
+                match mounts_of_the_default(&self.layout.v, &fs).first() {
+                    Some(at) => self.problem_once(format!("btrfs {uuid}: the dump couldn't read its default subvolume, which fstab mounts at {at}, and the subvolume mounted there isn't in the dump's list: dump again")),
+                    None => self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read its default subvolume: it's left the top level")),
+                }
+            }
+        }
+        if self.layout.v.at(&["boot", "initramfs", ASSUMED]).is_some() {
+            self.notes.push("WARNING: the backup's package list is empty: the initramfs is made again with dracut, this system's own tool; if the source had no dracut, the boot stage fails".into());
+        }
+    }
+
     /// The plan problem for a btrfs whose top level's files can't fit the
     /// filesystem as the restore writes them: uncompressed (the dump's
     /// `top_level.uncompressed_bytes`) where nothing compresses them, else
@@ -12418,7 +12487,14 @@ impl Builder<'_> {
         (!known).then(|| {
             format!(
                 "no initramfs generator bko-holt load knows ({}), and the source has no update-initramfs: the initramfs can't be made again, so the restored images would stay as the source's",
-                generator.map_or("the dump found none".to_string(), |g| format!("the dump says {g}"))
+                match (generator, self.layout.v.at(&["boot", "packages"])) {
+                    (Some(g), _) => format!("the dump says {g}"),
+                    (None, Some(Value::Obj(p))) if p.is_empty() => "the dump's package list is empty".to_string(),
+                    _ => match self.layout.str_at(&["boot", "packages_error"]) {
+                        Some(why) => format!("the dump couldn't read the package list: {why}"),
+                        None => "the dump found none".to_string(),
+                    },
+                }
             )
         })
     }

@@ -114,14 +114,14 @@ pub(crate) fn parse_apk_installed(text: &str) -> Vec<Package> {
 }
 
 /// Installed packages from rpm (Fedora): its database is `SQLite`, so rpm
-/// itself reads it.
-pub(crate) fn rpm_packages(sys: &Sys) -> Vec<Package> {
-    let Some(t) = sys.run(
-        "rpm",
-        &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"],
-    ) else {
-        return Vec::new();
-    };
+/// itself reads it.  An error, in words, when it gives none.
+pub(crate) fn rpm_packages(sys: &Sys) -> Result<Vec<Package>, String> {
+    let t = sys
+        .run_slow(
+            "rpm",
+            &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"],
+        )
+        .map_err(|why| format!("`rpm -qa` {why}"))?;
     let mut out: Vec<Package> = t
         .lines()
         .filter_map(|l| {
@@ -129,8 +129,36 @@ pub(crate) fn rpm_packages(sys: &Sys) -> Vec<Package> {
             Some(Package::new(f.next()?, f.next()?, f.next().unwrap_or("")))
         })
         .collect();
+    if out.is_empty() {
+        return Err("`rpm -qa` listed no package".into());
+    }
     out.sort();
-    out
+    Ok(out)
+}
+
+/// The package list of a system whose package manager gave none.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unread {
+    /// The command, and how it failed.
+    pub why: String,
+    /// The packages the initramfs generator is known by whose own program
+    /// is installed (without a version): what `crate::boot` finds it by.
+    pub found: Vec<Package>,
+}
+
+/// The initramfs generators of systems with rpm, by their programs: dracut,
+/// and `PCLinuxOS`'s mkinitrd (elsewhere a link to dracut, which
+/// `boot::mkinitrd_rh` tells by its text).
+fn generators_by_program(sys: &Sys) -> Vec<Package> {
+    ["dracut", "mkinitrd"]
+        .into_iter()
+        .filter(|p| {
+            ["/usr/bin", "/usr/sbin", "/sbin"]
+                .iter()
+                .any(|d| sys.is_file(&format!("{d}/{p}")))
+        })
+        .map(|p| Package::new(p, "", ""))
+        .collect()
 }
 
 /// Installed packages from xbps's database (Void): a property list whose
@@ -366,8 +394,28 @@ pub(crate) fn pkgtools_packages(sys: &Sys) -> Vec<Package> {
 }
 
 /// The installed packages, from whichever package manager the system has.
-/// Portage first: a Gentoo can have dpkg or rpm emerged as tools.
-pub(crate) fn installed_packages(sys: &Sys) -> Vec<Package> {
+/// Portage first: a Gentoo can have dpkg or rpm emerged as tools.  An
+/// error when rpm's database is there, rpm gives no list and no database
+/// after it does; but on `NixOS` it's a tool's, and load asks for no
+/// initramfs generator (`crate::store`).
+pub(crate) fn installed_packages(sys: &Sys) -> Result<Vec<Package>, Unread> {
+    let mut rpm = None;
+    let list = packages_of(sys, &mut rpm);
+    let store = || {
+        let os = crate::osrel::read(sys);
+        crate::store::system(os.as_ref().and_then(|o| o.get("ID"))).is_some()
+    };
+    match rpm {
+        Some(why) if list.is_empty() && !store() => Err(Unread {
+            why,
+            found: generators_by_program(sys),
+        }),
+        _ => Ok(list),
+    }
+}
+
+/// `installed_packages`; RPM: why rpm, whose database is there, gave none.
+fn packages_of(sys: &Sys, rpm: &mut Option<String>) -> Vec<Package> {
     if is_gentoo(sys) {
         return portage_packages(sys);
     }
@@ -386,7 +434,10 @@ pub(crate) fn installed_packages(sys: &Sys) -> Vec<Package> {
         return pacman_packages(sys);
     }
     if sys.is_dir("/var/lib/rpm") || sys.is_dir("/usr/lib/sysimage/rpm") {
-        return rpm_packages(sys);
+        match rpm_packages(sys) {
+            Ok(p) => return p,
+            Err(why) => *rpm = Some(why),
+        }
     }
     if let Some(t) = sys.read("/lib/apk/db/installed") {
         return parse_apk_installed(&t);
@@ -842,7 +893,7 @@ Version: 1
         );
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
         assert_eq!(
-            installed_packages(&s),
+            installed_packages(&s).unwrap(),
             vec![
                 Package::new("dist-kernel", "6.18.63", ""),
                 Package::new("dracut", "112", "x86_64-pc-linux-gnu"),
@@ -851,7 +902,7 @@ Version: 1
         );
         std::fs::remove_file(t.p("/etc/gentoo-release")).unwrap();
         assert_eq!(
-            installed_packages(&s),
+            installed_packages(&s).unwrap(),
             vec![Package::new("dpkg", "1.22", "")]
         );
     }
@@ -887,7 +938,7 @@ Version: 1
             // A full install's rpm (series ap) has a database too.
             .dir("/var/lib/rpm");
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        let p = installed_packages(&s);
+        let p = installed_packages(&s).unwrap();
         assert_eq!(
             p,
             vec![
@@ -904,6 +955,46 @@ Version: 1
             pkgtools_packages(&s),
             vec![Package::new("elilo", "3.16-1", "x86_64")]
         );
+    }
+
+    /// rpm's database is there and rpm gives no list: an error that says so,
+    /// with the generators whose programs are there, never an empty list.
+    /// Another database after it answers; a system with none has none.
+    #[test]
+    fn rpm_that_gives_no_list() {
+        const QA: &str = "rpm -qa --qf %{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n";
+        let t = Tree::new("rpm-unread");
+        t.dir("/usr/lib/sysimage/rpm")
+            .file("/usr/bin/dracut", "#!/bin/bash\n");
+        let read = |r: FakeRunner| installed_packages(&Sys::new(t.root(), Box::new(r), false));
+        let unread = |why: &str| {
+            Err(Unread {
+                why: why.into(),
+                found: vec![Package::new("dracut", "", "")],
+            })
+        };
+        assert_eq!(read(FakeRunner::default()), unread("`rpm -qa` failed"));
+        assert_eq!(
+            read(FakeRunner::default().without("rpm")),
+            unread("`rpm -qa` isn't installed")
+        );
+        assert_eq!(
+            read(FakeRunner::default().with(QA, "")),
+            unread("`rpm -qa` listed no package")
+        );
+        assert_eq!(
+            read(FakeRunner::default().with(QA, "bash\t5.3-1\tx86_64\n")),
+            Ok(vec![Package::new("bash", "5.3-1", "x86_64")])
+        );
+        // rpm as a tool on an apk system: apk's list.
+        t.file("/lib/apk/db/installed", "P:musl\nV:1.2.5-r9\nA:x86_64\n");
+        assert_eq!(
+            read(FakeRunner::default().with(QA, "")),
+            Ok(vec![Package::new("musl", "1.2.5-r9", "x86_64")])
+        );
+        let t = Tree::new("no-database");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        assert_eq!(installed_packages(&s), Ok(vec![]));
     }
 
     /// Names from the Solus 4.9 ISO's eopkg database (eopkg 4.4.2): the
@@ -966,6 +1057,6 @@ Version: 1
             x("usysconf-epoch", "1.0.0-26", ""),
         ];
         assert_eq!(eopkg_packages(&s), want);
-        assert_eq!(installed_packages(&s), want);
+        assert_eq!(installed_packages(&s).unwrap(), want);
     }
 }

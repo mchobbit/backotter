@@ -1236,6 +1236,32 @@ fn has(list: &[String], what: &str) -> bool {
     list.iter().any(|x| x.contains(what))
 }
 
+/// The rootfs's read-only flag that the dump couldn't read: said there, and
+/// refused by load.
+#[test]
+fn steamos_rootfs_flag_not_read_is_refused() {
+    let st = Steam::default();
+    let mut r = steamos_runner(st);
+    r.answers
+        .retain(|k, _| !k.starts_with("btrfs property get -t s "));
+    let (v, warnings) = steamos_dump_with(st, r);
+    assert!(
+        has(
+            &warnings,
+            "SteamOS: whether its rootfs is read-only couldn't be read"
+        ),
+        "{warnings:?}"
+    );
+    let b = plan(&v, &[]);
+    for x in ["A", "B"] {
+        assert!(
+            has(&b.problems, &format!("whether rootfs-{x} was read-only")),
+            "{:?}",
+            b.problems
+        );
+    }
+}
+
 /// Every state S4 restores (docs/design/steamos.md, "load"): the table as
 /// it was, the eight mounts at the backup's own paths and devices, the boot
 /// stage that regenerates nothing, the log under home's offload, and each

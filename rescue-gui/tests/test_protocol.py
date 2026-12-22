@@ -5,6 +5,7 @@ golden rescue/tests/pipe-samples.jsonl, which pipe.rs's tests write; and
 the samples the dialog tests and shots use have the golden's shape.
 """
 
+import ast
 import json
 import os
 import unittest
@@ -277,6 +278,30 @@ class Words(unittest.TestCase):
 class Fake(unittest.TestCase):
     def test_fake_is_executable(self):
         self.assertTrue(os.access(HERE / "fake_rescue.py", os.X_OK))
+
+
+class Binding(unittest.TestCase):
+    """Qt comes only through bko_rescue_gui/qtcompat.py, so every module
+    and test runs under PySide6 or PyQt6 alike."""
+
+    def test_only_qtcompat_imports_a_binding(self):
+        top = HERE.parent
+        bad = []
+        for path in sorted(top.rglob("*.py")):
+            if path == top / "bko_rescue_gui" / "qtcompat.py":
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path))):
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    names = [node.module or ""]
+                else:
+                    continue
+                for n in names:
+                    if n.split(".")[0] in ("PySide6", "PyQt6", "shiboken6", "sip", "qtpy"):
+                        bad.append("%s:%d: %s" % (path.relative_to(top), node.lineno, n))
+        self.assertEqual(bad, [])
+        self.assertGreater(len(list(top.rglob("*.py"))), 5)
 
 
 if __name__ == "__main__":

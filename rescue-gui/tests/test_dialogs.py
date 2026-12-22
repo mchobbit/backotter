@@ -17,8 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 from harness import CANARY, Gui, hello, sample  # noqa: E402
-from PySide6.QtCore import QPointF, Qt, QTimer  # noqa: E402
-from PySide6.QtTest import QTest  # noqa: E402
+from harness import QPointF, Qt, QTest, QTimer  # noqa: E402
 
 K = Qt.Key
 SHIFT = Qt.KeyboardModifier.ShiftModifier
@@ -37,6 +36,8 @@ class Case(unittest.TestCase):
     def gui(self, steps, end=True, **kw):
         """end: the fake exits 0 once its script is done (else it waits
         for the GUI's quit or EOF)."""
+        del harness.SLOT_ERRORS[:]
+        self.addCleanup(lambda: self.assertEqual(harness.SLOT_ERRORS, [], "exceptions in slots"))
         g = Gui(hello() + steps + ([{"exit": 0}] if end else []), **kw)
         self.addCleanup(g.close)
         return g
@@ -60,11 +61,223 @@ def floats(v):
     return False
 
 
+class Binding(unittest.TestCase):
+    """qtcompat.py: the binding chosen, and the same behaviour from both."""
+
+    def run_py(self, code, binding):
+        import os
+        import subprocess
+        env = dict(os.environ, BKO_QT_BINDING=binding)
+        return subprocess.run([sys.executable, "-B", "-c", code], cwd=str(QML.parent.parent), env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_forced_and_named(self):
+        from bko_rescue_gui import qtcompat
+        print("binding: " + qtcompat.describe(), file=sys.stderr)
+        self.assertIn(qtcompat.BINDING, qtcompat.BINDINGS)
+        r = self.run_py("from bko_rescue_gui import qtcompat; print(qtcompat.BINDING)", qtcompat.BINDING)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, qtcompat.BINDING), r.stderr)
+        r = self.run_py("import bko_rescue_gui.qtcompat", "pyqt5")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BKO_QT_BINDING=pyqt5: not one of pyside6, pyqt6", r.stderr)
+
+    def test_main_says_when_the_forced_binding_is_missing(self):
+        from bko_rescue_gui import qtcompat
+        other = [b for b in qtcompat.BINDINGS if b != qtcompat.BINDING][0]
+        r = self.run_py("import importlib.util, sys\n"
+                        "if importlib.util.find_spec(%r): sys.exit(77)\n"
+                        "from bko_rescue_gui.main import main; sys.exit(main(['--rescue', '/bin/true']))"
+                        % {"pyside6": "PySide6", "pyqt6": "PyQt6"}[other], other)
+        if r.returncode == 77:
+            self.skipTest(other + " is installed here too")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("bko-rescue-gui: no Qt binding (PySide6 or PyQt6): " + other, r.stderr)
+
+    def test_a_slot_exception_fails_the_pump(self):
+        # PySide6 raises it out of qWait; PyQt6 calls the harness's hook
+        # (Python's own would abort the whole run) and pump() raises.
+        harness.app()
+        del harness.SLOT_ERRORS[:]
+        self.addCleanup(lambda: harness.SLOT_ERRORS.clear())
+        QTimer.singleShot(0, lambda: 1 / 0)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises((ZeroDivisionError, harness.SlotError)) as cm:
+                harness.pump(30)
+            harness.pump(30)   # once only, and the loop goes on
+        self.assertIn("division by zero", str(cm.exception))
+
+    def test_uniform_exceptions_in_a_bare_app(self):
+        # main.py's hook: printed, and the loop goes on to its next timer.
+        code = ("import sys\n"
+                "from bko_rescue_gui import qtcompat as Q\n"
+                "Q.uniform_exceptions()\n"
+                "app = Q.QGuiApplication(['t'])\n"
+                "Q.QTimer.singleShot(0, lambda: 1 / 0)\n"
+                "Q.QTimer.singleShot(50, lambda: app.exit(5))\n"
+                "sys.exit(app.exec())\n")
+        from bko_rescue_gui import qtcompat
+        r = self.run_py(code, qtcompat.BINDING)
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("ZeroDivisionError", r.stderr)
+
+
+class Fonts(unittest.TestCase):
+    """fonts.py: Theme.qml's families installed where the tests run (an
+    image or host without them fails here, not only in the look of the
+    shots), and the fallback when one is missing, on faked font lists."""
+
+    WANT = {"sans": "Noto Sans", "mono": "Noto Sans Mono"}
+
+    def test_the_theme_fonts_are_installed(self):
+        from bko_rescue_gui import fonts
+        harness.app()
+        found = fonts.installed()
+        want = fonts.theme_families()
+        self.assertEqual(want, self.WANT, "Theme.qml's families changed: update ui.md's \"Fonts\" and this test")
+        subs, warning = fonts.choose(want, *found)
+        families = found[0]
+        self.assertIsNone(warning, "%s (Qt sees %d families: %s)" % (warning, len(families), sorted(families)[:20]))
+
+    def test_all_there_no_warning(self):
+        from bko_rescue_gui import fonts
+        self.assertEqual(fonts.choose(self.WANT, ["DejaVu Sans", "Noto Sans [GOOG]", "noto sans mono"]), ({}, None))
+
+    def test_missing_falls_back_to_dejavu(self):
+        from bko_rescue_gui import fonts
+        subs, warning = fonts.choose(self.WANT, ["Liberation Mono", "DejaVu Sans Mono", "DejaVu Sans", "Liberation Sans"])
+        self.assertEqual(subs, {"Noto Sans": "DejaVu Sans", "Noto Sans Mono": "DejaVu Sans Mono"})
+        self.assertEqual(warning.count("\n"), 0)
+        self.assertTrue(warning.startswith("bko-rescue-gui: warning: missing fonts 'Noto Sans' (using 'DejaVu Sans'), "
+                                           "'Noto Sans Mono' (using 'DejaVu Sans Mono')"), warning)
+
+    def test_one_missing_one_said(self):
+        from bko_rescue_gui import fonts
+        subs, warning = fonts.choose(self.WANT, ["Noto Sans", "Liberation Mono [1ASC]"])
+        self.assertEqual(subs, {"Noto Sans Mono": "Liberation Mono [1ASC]"})
+        self.assertIn("missing font 'Noto Sans Mono' (using 'Liberation Mono [1ASC]')", warning)
+        self.assertNotIn("'Noto Sans' ", warning)
+
+    def test_then_the_system_fonts_then_fixed_pitch_then_the_first(self):
+        from bko_rescue_gui import fonts
+        fams = ["Zebra", "Courier 10 Pitch", "Helvetica", "Mono X"]
+        subs, _ = fonts.choose(self.WANT, fams, {"sans": "Helvetica", "mono": "Gone Mono"},
+                               lambda f: f in ("Courier 10 Pitch", "Mono X"))
+        self.assertEqual(subs, {"Noto Sans": "Helvetica", "Noto Sans Mono": "Courier 10 Pitch"})
+        subs, _ = fonts.choose(self.WANT, ["Zebra", "Ant"], {}, lambda f: False)
+        self.assertEqual(subs, {"Noto Sans": "Zebra", "Noto Sans Mono": "Zebra"})
+
+    def test_no_fonts_at_all_says_boxes(self):
+        # fontconfig with no fonts still lists its aliases; none draws.
+        from bko_rescue_gui import fonts
+        for fams in ([], ["Monospace", "Sans Serif", "Serif"]):
+            subs, warning = fonts.choose(self.WANT, fams, {"sans": "Sans Serif", "mono": "Monospace"},
+                                         lambda f: True, lambda f: False)
+            self.assertEqual(subs, {})
+            self.assertIn("missing fonts 'Noto Sans', 'Noto Sans Mono': no installed font draws text, "
+                          "so every glyph will be a box", warning)
+
+    def test_listed_but_unusable_is_missing(self):
+        from bko_rescue_gui import fonts
+        subs, _ = fonts.choose(self.WANT, ["Noto Sans", "Noto Sans Mono", "DejaVu Sans", "Sans Serif"], {},
+                               None, lambda f: f in ("Noto Sans Mono", "DejaVu Sans"))
+        self.assertEqual(subs, {"Noto Sans": "DejaVu Sans"})
+
+    def test_apply_maps_and_warns_once(self):
+        # apply() with a faked database: the substitution reaches Qt's
+        # table and the warning is one line on the stream given.
+        from unittest import mock
+        from bko_rescue_gui import fonts
+        from bko_rescue_gui.qtcompat import QFont
+        harness.app()
+        fake = (["DejaVu Sans", "DejaVu Sans Mono"], {"sans": "DejaVu Sans", "mono": "DejaVu Sans Mono"},
+                lambda f: False, lambda f: True)
+        err = io.StringIO()
+        for want in self.WANT.values():
+            # Back as harness.app()'s apply() left them, after.
+            self.addCleanup(QFont.insertSubstitutions, want, QFont.substitutes(want))
+            self.addCleanup(QFont.removeSubstitutions, want)
+            QFont.removeSubstitutions(want)
+        with mock.patch.object(fonts, "installed", return_value=fake):
+            fonts.apply(err)
+        self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
+        self.assertIn("'Noto Sans' (using 'DejaVu Sans')", err.getvalue())
+        # (Qt keeps its table in lower case.)
+        self.assertEqual(QFont.substitute("Noto Sans Mono").casefold(), "dejavu sans mono")
+
+    def test_a_substitution_is_what_qt_draws_with(self):
+        # The mechanism apply() relies on, in this binding: a family that
+        # isn't there, substituted, resolves to the fallback.
+        from bko_rescue_gui import fonts
+        from bko_rescue_gui.qtcompat import QFont, QFontInfo
+        harness.app()
+        families, _, _, usable = fonts.installed()
+        gone = "Bko No Such Sans"
+        # One Qt wouldn't have picked for it anyway (asked by another
+        # unknown name: Qt caches what it resolved a name to).
+        unsubstituted = QFontInfo(QFont(gone + " Probe", 15)).family()
+        there = next((f for f in families if "[" not in f and f != unsubstituted and usable(f)), None)
+        if there is None:
+            self.skipTest("one usable family only: %s" % unsubstituted)
+        self.addCleanup(QFont.removeSubstitutions, gone)
+        QFont.insertSubstitution(gone, there)
+        self.assertEqual(QFontInfo(QFont(gone, 15)).family(), there)
+
+
+class Main(unittest.TestCase):
+    """main.main(), the whole program in its own process (its own
+    QGuiApplication and exec()), with the fake as its child: Reboot,
+    Text console and a closed window end it with 20, 21 and 0, after the
+    child got `quit`."""
+
+    DRIVER = """import sys
+from bko_rescue_gui import bridge as B, main as M
+from bko_rescue_gui.qtcompat import QTimer
+class Driven(B.Bridge):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.dialogChanged.connect(self.once)
+    def once(self):
+        self.dialogChanged.disconnect(self.once)
+        QTimer.singleShot(200, getattr(self, sys.argv[1]))
+B.Bridge = Driven
+sys.exit(M.main(sys.argv[2:]))
+"""
+
+    def run_main(self, action):
+        import json
+        import os
+        import subprocess
+        import tempfile
+        from bko_rescue_gui import qtcompat
+        d = Path(tempfile.mkdtemp(prefix="rescue-gui-main-"))
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        script, log = d / "script.jsonl", d / "fake.log"
+        script.write_text("".join(json.dumps(s) + "\n" for s in hello() + [send(sample("menu"))]),
+                          encoding="utf-8")
+        env = dict(os.environ, BKO_QT_BINDING=qtcompat.BINDING)
+        r = subprocess.run([sys.executable, "-B", "-c", self.DRIVER, action, "--rescue", str(harness.FAKE),
+                            "--size", "640x480", "--debug", "--", "--script", str(script), "--log", str(log)],
+                           cwd=str(QML.parent.parent), env=env, capture_output=True, text=True, timeout=60)
+        got = [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertIn("bko-rescue-gui: " + qtcompat.describe(), r.stderr)
+        self.assertEqual(got[-1], {"id": 1, "answer": "quit"}, r.stderr[-2000:])
+        return r.returncode
+
+    def test_reboot_20(self):
+        self.assertEqual(self.run_main("reboot"), 20)
+
+    def test_text_console_21(self):
+        self.assertEqual(self.run_main("textConsole"), 21)
+
+    def test_closed_0(self):
+        self.assertEqual(self.run_main("close"), 0)
+
+
 class Plain(unittest.TestCase):
     """bridge.plain: what QML passes, as the plain values protocol.py encodes."""
 
     def test_js_values(self):
-        from PySide6.QtQml import QJSEngine
+        from bko_rescue_gui.qtcompat import QJSEngine
         from bko_rescue_gui.bridge import plain
         harness.app()
         e = QJSEngine()
@@ -736,7 +949,8 @@ class Sizes(Case):
             g.key(K.Key_Tab)
         it = g.focus()
         self.assertEqual(it.property("text"), "Back")
-        p = it.mapToScene(it.boundingRect().bottomRight())
+        # Its width and height, not boundingRect(): PyQt6 has none on QQuickItem.
+        p = it.mapToScene(QPointF(it.width(), it.height()))
         self.assertLessEqual(p.y(), 600)
         self.assertLessEqual(p.x(), 800)
 

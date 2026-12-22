@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
-from PySide6.QtCore import Qt  # noqa: E402
+from harness import Qt  # noqa: E402
 
 SIZES = ((1024, 768), (800, 600), (1920, 1080))
 
@@ -35,6 +35,9 @@ def scenes():
                 for t in all_:
                     if t["type"] == "tick" and t["id"] == m["id"]:
                         g.bridge.on_message(t)
+                # Past the bar's 150 ms width animation, so a shot doesn't
+                # catch it at a different frame each run.
+                harness.pump(250)
         out.append((name, put))
 
     def refused(g):
@@ -112,6 +115,9 @@ def main(argv):
     print("%d scenes, %d shots in %s" % (len(rows), sum(len(c) for _, c in rows), out))
     if harness.QML_WARNINGS:
         print("QML warnings:\n  " + "\n  ".join(sorted(set(harness.QML_WARNINGS))), file=sys.stderr)
+        return 1
+    if harness.SLOT_ERRORS:
+        print("exceptions in slots:\n  " + "\n  ".join(harness.SLOT_ERRORS), file=sys.stderr)
         return 1
     return 0
 

@@ -123,6 +123,31 @@ pub fn restore() {
     }
 }
 
+/// Before the process exits: when it leads its session and fd 1 is a
+/// terminal, wait until the terminal has sent all that was written to it
+/// (tcsetattr TCSADRAIN with the settings as they are: tcdrain).  The
+/// exit of a session's leader revokes its terminal on the BSDs and macOS,
+/// and FreeBSD then throws away what the line hasn't sent yet ("If
+/// revoking, flush output now", sys/kern/tty.c): the last screen, the
+/// reset bytes and the last lines of plain mode, --check-tty and
+/// --profile were lost on a pty whose reader hadn't read them yet (the
+/// testvm/rescue tools, rescue-gui/bsd-test.sh) and would be on a slow
+/// serial line when bko-rescue is exec'd as the console's program.
+/// macOS waits for the drain itself; Linux and illumos only hang the
+/// terminal up, so there it changes nothing.  A follower of the session
+/// (bko-rescue run from a shell) is left alone: its exit revokes nothing,
+/// and a tcsetattr from a background job would stop it (SIGTTOU).
+pub fn drain_if_leader() {
+    let _ = io::stdout().flush();
+    if !ffi::session_leader() {
+        return;
+    }
+    let mut t = TermiosBuf::new(0);
+    if ffi::get_attr(1, &mut t).is_ok() {
+        let _ = ffi::set_attr(1, ffi::TCSADRAIN, &t);
+    }
+}
+
 /// Plain mode's password reading: echo, line editing and ISIG off on
 /// fd 0 (read-modify-write, as raw mode), so the bytes come one at a
 /// time, straight into a `Secret`, and are never shown.  Ctrl-C then

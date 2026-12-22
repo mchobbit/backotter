@@ -116,7 +116,7 @@ class Run:
             # A mount that refuses every mount (fake-bin/mount): the
             # restore log's read-write one fails, so the log stays in RAM.
             path.append(os.path.join(HERE, "fake-bin"))
-        env["PATH"] = ":".join(path + ["/usr/bin", "/bin"])
+        env["PATH"] = ":".join(path + drive.sys_path())
         self.d = drive.Drive(BIN, ["--holt", HOLT, "--rustic", RUSTIC] + list(args), rows, cols, env, timeout=10)
 
     def says(self, phrase):
@@ -484,7 +484,9 @@ def test_older_holt():
     scen = older_holt("fake", "app-lovelace", ("ssh_key",))
     log = os.path.join(TMP, "fake-refuses.log")
     env = dict(os.environ, FAKE_BKO_HOLT_SCENARIO=scen, FAKE_BKO_HOLT_LOG=log)
-    p = subprocess.run([HOLT, "load", "/nonexistent/layout.json", "--json", "--through", "plan", "--repo", "sftp://nas.local/backotter/lovelace",
+    # By this Python, not the fake's `#!/usr/bin/env python3`: the BSDs'
+    # PATH may have no python3 (drive.python_dir).
+    p = subprocess.run([sys.executable, HOLT, "load", "/nonexistent/layout.json", "--json", "--through", "plan", "--repo", "sftp://nas.local/backotter/lovelace",
                         "--ssh-key", "/nonexistent/ssh-key"], env=env, capture_output=True, text=True, timeout=30)
     doc = json.loads(p.stdout) if p.stdout.strip() else {}
     check(p.returncode == 2 and doc.get("code") == "bad_args" and '"--ssh-key"' in doc.get("text", ""), "fake: an unlisted --ssh-key refused as bad arguments (%s %r)" % (p.returncode, p.stdout[:200]))

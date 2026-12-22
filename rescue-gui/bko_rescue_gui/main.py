@@ -46,8 +46,7 @@ def environment():
 
 
 def make_engine(app, bridge):
-    from PySide6.QtQml import QQmlApplicationEngine
-    from PySide6 import QtQuick  # noqa: F401  (the root is then a QQuickWindow)
+    from .qtcompat import QQmlApplicationEngine
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("bridge", bridge)
     engine.load(str(QML_DIR / "Main.qml"))
@@ -69,10 +68,14 @@ def main(argv=None):
     o = parse(sys.argv[1:] if argv is None else argv)
     environment()
     try:
-        from PySide6.QtGui import QGuiApplication
+        from . import qtcompat
     except ImportError as e:
-        print("bko-rescue-gui: PySide6 is missing: %s" % e, file=sys.stderr)
+        print("bko-rescue-gui: %s" % e, file=sys.stderr)
         return 1
+    from .qtcompat import QGuiApplication
+    qtcompat.uniform_exceptions()
+    if o.debug:
+        print("bko-rescue-gui: " + qtcompat.describe(), file=sys.stderr, flush=True)
     from .bridge import Bridge, Hooks
     from .child import Child
 
@@ -82,6 +85,10 @@ def main(argv=None):
         return 1
     app = QGuiApplication(sys.argv[:1])
     app.setApplicationName("bko-rescue-gui")
+    # Theme's fonts, before the QML: a missing one said once, and mapped
+    # to one that is there rather than drawn as boxes (fonts.py).
+    from . import fonts
+    fonts.apply()
     child = Child(rescue, o.args, debug=o.debug)
     hooks = Hooks(reboot=lambda: app.exit(EXIT_REBOOT),
                   text_console=lambda: app.exit(EXIT_TEXT_CONSOLE),

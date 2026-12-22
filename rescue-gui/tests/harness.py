@@ -16,34 +16,70 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QGuiApplication, QKeyEvent  # noqa: E402
-from PySide6.QtQuick import QQuickItem, QQuickWindow  # noqa: E402,F401
-from PySide6.QtTest import QTest  # noqa: E402
-
 from bko_rescue_gui import main as gui_main  # noqa: E402
+from bko_rescue_gui import qtcompat  # noqa: E402
+from bko_rescue_gui.qtcompat import (  # noqa: E402,F401
+    QEvent, QGuiApplication, QKeyEvent, QObject, QPointF, QQuickItem, QQuickWindow, Qt, QTest, QTimer)
 from bko_rescue_gui.bridge import Bridge, Hooks  # noqa: E402
 from bko_rescue_gui.child import Child  # noqa: E402
 
 FAKE = HERE / "fake_rescue.py"
 SAMPLES = HERE / "samples.jsonl"
+
+
+def _python3_on_path():
+    """fake_rescue.py runs by its `#!/usr/bin/env python3`, as the GUI's
+    child and as main()'s --rescue: where the PATH has no python3 (the
+    BSDs' packages give python3.12 and the like), a directory with one,
+    this Python, goes at its end, for this process and its children."""
+    if shutil.which("python3"):
+        return
+    import atexit
+    import shlex
+    d = tempfile.mkdtemp(prefix="rescue-gui-python-")
+    atexit.register(shutil.rmtree, d, True)
+    exe = Path(d) / "python3"
+    exe.write_text("#!/bin/sh\nexec %s \"$@\"\n" % shlex.quote(sys.executable), encoding="utf-8")
+    exe.chmod(0o700)
+    os.environ["PATH"] = os.pathsep.join(p for p in (os.environ.get("PATH", ""), d) if p)
+
+
+_python3_on_path()
 CANARY = "hunter2"
 
 _app = None
 QML_WARNINGS = []
+# Exceptions raised in a slot or a callback Qt called while the tests
+# pump the event loop.  PySide6 raises one out of the qWait or
+# processEvents that ran it; PyQt6 calls sys.excepthook (with Python's
+# own hook it would abort).  This hook records PyQt6's, and pump() raises
+# it as PySide6 does, so a test fails the same way under both.
+SLOT_ERRORS = []
+
+
+def _slot_error(t, v, tb):
+    SLOT_ERRORS.append("%s: %s" % (t.__name__, v))
+    sys.__excepthook__(t, v, tb)
 
 
 def app():
     global _app
     if _app is None:
         _app = QGuiApplication.instance() or QGuiApplication(["bko-rescue-gui-test"])
-        from PySide6.QtCore import qInstallMessageHandler
+        from bko_rescue_gui.qtcompat import qInstallMessageHandler
 
         def handler(mode, ctx, msg):
             if "qml" in msg.lower() or ".qml" in (ctx.file or ""):
                 QML_WARNINGS.append(msg)
             print(msg, file=sys.stderr)
         qInstallMessageHandler(handler)
+        sys.excepthook = _slot_error
+        print("harness: " + qtcompat.describe(), file=sys.stderr)
+        # As main() does: a missing Theme font said and mapped to a
+        # fallback, so the shots draw what the stick would (fonts.py;
+        # test_dialogs.Fonts fails when they are missing).
+        from bko_rescue_gui import fonts
+        fonts.apply()
     return _app
 
 
@@ -58,11 +94,18 @@ def sample(t, id_=None):
     raise KeyError(t)
 
 
+class SlotError(Exception):
+    pass
+
+
 def pump(ms=0):
+    n = len(SLOT_ERRORS)
     if ms:
         QTest.qWait(ms)
     else:
         app().processEvents()
+    if len(SLOT_ERRORS) > n:
+        raise SlotError("exception in a slot: " + "; ".join(SLOT_ERRORS[n:]))
 
 
 def wait(cond, ms=8000, what="condition"):
@@ -70,7 +113,7 @@ def wait(cond, ms=8000, what="condition"):
     while time.monotonic() < end:
         if cond():
             return True
-        QTest.qWait(10)
+        pump(10)
     raise AssertionError("timed out waiting for " + what)
 
 

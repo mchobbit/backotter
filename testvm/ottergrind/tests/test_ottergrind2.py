@@ -144,6 +144,8 @@ class OtterGrind2(unittest.TestCase):
         with open(self.log) as f:
             out["stub"] = [l.rstrip("\n") for l in f]
         out["labels"] = [c["label"] for c in out["calls"]]
+        for c in out["calls"]:       # in every dry run, each agent is Opus at High effort (user, 2026-12-22)
+            self.assertEqual((c["model"], c["effort"]), ("opus", "high"), c["label"])
         return out
 
     def call(self, out, label):
@@ -200,7 +202,10 @@ class OtterGrind2(unittest.TestCase):
         for kw, why in ((dict(branch="og1/20261215"), "branch"), (dict(claim_owner="linux-og"), "only the main machine"),
                         (dict(fork_fixes=True), "no fork_fixes"), (dict(handoff_ssh=""), "handoff_ssh"),
                         (dict(sources=["S1", "S9"]), "sources"), (dict(budgets={"S7": 1}), "budgets"),
-                        (dict(effort_fix="max"), "never max"), (dict(canary_plants=3), "canary_plants")):
+                        (dict(effort_fix="max"), "effort_fix: never max"),
+                        (dict(effort_light="max"), "effort_light: never max"),
+                        (dict(effort_light="xhigh"), "effort_light: never max"),
+                        (dict(effort_light="ultra"), "effort_light: never max"), (dict(canary_plants=3), "canary_plants")):
             out = self.run_world(self.base_args(**kw), answers=[])
             self.assertIsNotNone(out["error"], kw)
             self.assertIn(why, out["error"])
@@ -229,6 +234,35 @@ class OtterGrind2(unittest.TestCase):
                                  "sys.argv[1],'%Y-%m-%dT%H:%M:%SZ')))", now], capture_output=True, text=True).stdout.strip()
             r = subprocess.run(["bash", "-c", m.group(1) + f" {ep}); echo $WMIN"], capture_output=True, text=True)
             self.assertEqual(r.stdout.strip(), str(want), now)
+
+    def test_every_agent_opus_high(self):
+        """No agent() call leaves out its model or effort (it would inherit the session's).  run_world checks
+        the calls each dry run makes; this one also reaches the lines review, a refix and the stop agent."""
+        with open(SCRIPT) as f:
+            src = re.sub(r"^\s*//.*$", "", f.read(), flags=re.M)
+        n = len(re.findall(r"\bagent\(", src))
+        self.assertGreater(n, 0)
+        self.assertEqual(len(re.findall(r"\bmodel: M_(?:LIGHT|WAIT), effort: E_LIGHT\b", src))
+                         + len(re.findall(r"\bmodel: M_FIX, effort: E_FIX\b", src)), n)
+        ans = [a for a in copy.deepcopy(world_answers()) if a["label"] != "^c1:review:"]
+        for a in ans:
+            if a["label"] == "^c1:classify$":
+                a["value"]["failures"].append({"id": "f3", "family": "GuestTest2", "run_id": "t2-run-3",
+                                               "cell": "debian14", "kind": "lines-only", "evidence": "2 new lines"})
+        ans += [{"label": "^c1:lines:debian14$", "value": {"guest": "debian14", "verdict": "accepted", "reason": "churn"}},
+                {"label": r"^c1:wait\d+$", "value": {"done": False, "exit_code": 4, "output": "guard passed"}},
+                {"label": "^c1:stop$", "value": "stopped"},
+                {"label": "^c1:review:c1-4$", "value": {"ok": False, "summary": "one S2", "problems": [
+                    {"sev": "S2", "bundle": "c1-4", "where": "plan.rs:1", "what": "swallowed error"}]}},
+                {"label": "^c1:refix:c1-4$", "value": dict(SMALL, id="c1-4", commits=["fix4"])},
+                {"label": "^c1:review:", "value": {"ok": True, "problems": [], "summary": "fine"}}]
+        out = self.run_world(self.base_args(), answers=ans)
+        self.assertIsNone(out["error"])
+        for l in ("preflight", "prove:canary", "c1:start", "c1:wait0", "c1:stop", "c1:classify", "c1:lines:debian14",
+                  "c1:fix:debian13-ht", "c1:fix:c1-1", "c1:review:batch1", "c1:refix:c1-4", "close", "freeze:start",
+                  "report"):
+            self.assertIn(l, out["labels"])
+        self.assertTrue(any(l.startswith("usage:") for l in out["labels"]))
 
     # ---- the dry runs ---------------------------------------------------------------------------
     def test_fake_world_main(self):
@@ -280,12 +314,6 @@ class OtterGrind2(unittest.TestCase):
             self.assertIn(f"bundle c1-{i} ", batch)
         self.assertNotIn("bundle c1-4 ", batch)
         self.assertNotIn("c1:review:debian13-ht", labels)        # touches_restore false: no review
-        # fixers and reviewers: Opus at High; light work never is
-        for c in out["calls"]:
-            if re.match(r"c\d+:(fix|refix|review):", c["label"]) or c["label"] in ("freeze:start", "report"):
-                self.assertEqual((c["model"], c["effort"]), ("opus", "high"), c["label"])
-            if c["label"] in ("c1:start", "c1:classify", "close"):
-                self.assertEqual(c["model"], "sonnet", c["label"])
         # freeze with og2 replay --all and the VM replays, the report's data, the mark off, the claim released
         fz = self.call(out, "freeze:start")["prompt"]
         self.assertIn("replay --all > ", fz)

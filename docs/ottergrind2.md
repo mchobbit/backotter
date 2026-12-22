@@ -64,12 +64,18 @@ Other args, as OtterGrind1's: `repo`, `work`, `mac_root`, `og2_root`
 (`WORK/og2`), `notes_dir` (`WORK/og2-LABEL`), `loop_wt`, `remote`,
 `merge_main` (true on a branch), `start`, `max_cycles` (12; smoke 1),
 `freeze_only`, `prior_notes`, `approved_output_changes`, `deferred`,
-`context`, `coauthor`, `model_light` (sonnet), `model_wait` (haiku),
-`model_fix` (opus) and `effort_fix` (high; the script refuses max, xhigh
-and ultra), `nightly` (`nightly-2026-10-31`), `wait_rounds`,
+`context`, `coauthor`, `model_light`, `model_wait` and `model_fix`
+(all opus), `effort_light` and `effort_fix` (both high; the script refuses
+max, xhigh and ultra), `nightly` (`nightly-2026-10-31`), `wait_rounds`,
 `freeze_wait_rounds`, `usage_pause_pct`, `usage_wait_checks`, `claim_hours`,
 `max_agent_failures`, `launch` (the launch time, only to print the plan's
 figures). There is no `fork_fixes` arg: the script refuses one.
+
+Every agent runs as Opus at High effort (user, 2026-12-22): `model_fix` and
+`effort_fix` set the fixers, reviewers, freeze start and report;
+`model_light` (Start, Classify, lines review, stop, Close), `model_wait`
+(waiters, scripted commands, the usage check) and `effort_light` (both
+groups) set the rest.
 
 ## Before launch (the main session)
 
@@ -133,7 +139,7 @@ items from):
    canary runs in `proofs.jsonl`, so each launch needs a run of its own. A
    miss stops the run before any grind; the claim is released.
 3. **Cycles**, `c` from `start`:
-   - **Start** (light): OtterGrind1's Start (claim, locks, batch beacons; on
+   - **Start** (Opus High): OtterGrind1's Start (claim, locks, batch beacons; on
      a branch the clean merge of `origin/main`, pushed; `loop-wt`; sync and
      reproject over the t2 and grind hosts), then the t2 net: cycle 1 a
      fresh BkoTest2All (unless `c1_fresh` is false), later cycles what is
@@ -170,7 +176,7 @@ items from):
      that far, `out/cN-findings.tsv`, then `og2 bundle C --run RUN
      --max-bundles N [--last-cycle] --json > out/cN-bundles.json` (the
      regress tests are written by it, spec §5.6).
-   - **Classify** (light): t2's non-PASS rows as OtterGrind1, plus kinds
+   - **Classify** (Opus High): t2's non-PASS rows as OtterGrind1, plus kinds
      `output-change`, `known`, `user-fork` (a fork:\* or fork-root:\* gate
      FAIL, or any cell, caused in restic-bko or rustic-bko: one entry a
      cell, with the tool, its version and a `t2 explain` file); og2's

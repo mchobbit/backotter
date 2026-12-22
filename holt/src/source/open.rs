@@ -1476,8 +1476,8 @@ impl<'a> Opener<'a> {
             if vg.is_empty() && field(r, "pv_mda_used_count") == "0" && !pv.starts_with('[') {
                 found.push(Passed {
                     count: (!self.holds_data(&pv, &field(r, "pe_start"))).then_some(0),
+                    what: self.damaged(&pv).unwrap_or_else(|| "a PV without metadata (its volume group's is on a disk that isn't here, or it is left over from a removed one)".into()),
                     pvs: vec![pv],
-                    what: "a PV without metadata, maybe of a volume group whose metadata is on a disk that isn't here".into(),
                     ..Passed::default()
                 });
                 continue;
@@ -1510,14 +1510,15 @@ impl<'a> Opener<'a> {
                 ("vgs doesn't list".to_string(), Next::Disconnect)
             };
             found.push(Passed {
-                pvs: vec![pv],
-                twins: Vec::new(),
                 what: if unknown {
-                    "a PV of a volume group whose metadata isn't found (on a disk that isn't here?)"
-                        .into()
+                    self.damaged(&pv).unwrap_or_else(|| {
+                        "a PV of a volume group whose metadata isn't found (on a disk that isn't here?)".into()
+                    })
                 } else {
                     format!("a PV of volume group {vg:?}, which {whose}")
                 },
+                pvs: vec![pv],
+                twins: Vec::new(),
                 next,
                 sysid,
                 vg: if unknown { String::new() } else { vg },
@@ -1607,10 +1608,42 @@ impl<'a> Opener<'a> {
             }
         }
         for p in &found {
+            let mut p = p.clone();
+            // Whose it is isn't known before the root is.
+            if p.next == Next::Foreign {
+                p.what = format!(
+                    "a PV of volume group {:?}, which has a system ID ({:?})",
+                    p.vg, p.sysid
+                );
+            }
             self.note(format!("{}: not opened", p.says()));
         }
         self.passed.extend(found);
         Ok(rows)
+    }
+
+    /// What PV is, where its own metadata area is damaged.  Only one area,
+    /// near its start, is looked at.
+    fn damaged(&self, pv: &str) -> Option<String> {
+        const LOOK: usize = 2 << 20;
+        let b = self.h.read_dev(pv, LOOK)?;
+        let d = crate::probe::lvm::probe(&crate::bytes::MemSource(b))?
+            .details
+            .build();
+        let [area] = d.get_arr("metadata_areas")?.as_slice() else {
+            return None;
+        };
+        let end = area
+            .get("offset")?
+            .as_u64()?
+            .checked_add(area.get("size")?.as_u64()?)?;
+        let e = d.get_str("metadata_error")?;
+        // Ignored, or empty: its VG's is on another PV.
+        (end <= LOOK as u64 && !e.starts_with("metadata area is ")).then(|| {
+            format!(
+                "a PV whose own metadata area is damaged ({e}), so its volume group isn't known"
+            )
+        })
     }
 
     /// Whether PV's extents, which begin at START (bytes), begin with

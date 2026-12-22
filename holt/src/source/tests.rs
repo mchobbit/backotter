@@ -2739,6 +2739,21 @@ fn a_pv_whose_volume_groups_metadata_isnt_here_is_uncovered() {
     );
     assert!(!text.contains("unknown"), "{text}");
     listed(&f(), true, "metadata");
+    // Its own is here, but damaged.
+    let area = |b: Vec<u8>| {
+        let mut f = f();
+        f.dev_bytes.insert("/dev/vda2".into(), b);
+        f
+    };
+    let mut b = crate::probe::lvm::sample::pv(512, 1 << 20);
+    let whole = uncovered(&area(b.clone()), &["(on a disk that isn't here?)"]);
+    assert!(!whole.contains("damaged"), "{whole}");
+    b[4096..8192].fill(0);
+    let text = uncovered(
+        &area(b),
+        &["/dev/vda2 is a PV whose own metadata area is damaged"],
+    );
+    assert!(!text.contains("isn't here"), "{text}");
 }
 
 /// `pv_beside_root` with vg0 open from vda2 (its `data` on a nofail line),
@@ -2883,13 +2898,24 @@ fn a_volume_group_with_the_installed_systems_own_id_isnt_spared() {
         "another host",
     );
     // Nor does the installed system mount these by itself.
-    listed(
-        &fake(
+    let f = || {
+        fake(
             "noauto",
             &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))],
-        ),
-        false,
-        "own system ID",
+        )
+    };
+    listed(&f(), false, "own system ID");
+    // The note is made before whose it is is known.
+    let (_, v) = open(&f(), &opts(&["vda"], &[]));
+    let notes = v.get_arr("notes").unwrap();
+    let said = notes
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|n| n.contains("thisbox"))
+        .unwrap();
+    assert!(
+        said.contains("which has a system ID") && !said.contains("another host"),
+        "{said}"
     );
     // The hostname isn't known: it may be the installed system's.
     let conf = ("etc/lvm/lvm.conf", &*source("uname"));
@@ -3230,7 +3256,7 @@ fn a_pv_without_metadata_in_no_volume_group_isnt_passed_over_silently() {
     };
     let what = "/dev/vda2 is a PV without metadata";
     let ext = [0x53, 0xef];
-    uncovered(&fake("0", ext), &[what]);
+    uncovered(&fake("0", ext), &[what, "left over from a removed one"]);
     listed(&fake("0", ext), true, "without metadata");
     for (mdas, data, noted) in [("0", [0, 0], true), ("1", ext, false)] {
         let f = fake(mdas, data);

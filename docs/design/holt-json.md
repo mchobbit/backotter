@@ -1702,10 +1702,13 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   filesystem nothing mounts or one of a type with no proven write-free
   mount, with `fstype`; likewise a PV, `fstype` `LVM2_member`, of a
   volume group LVM passes over, which is never opened: another host's
-  (system ID), a shared (lock type) or exported one, or a PV `pvs` doesn't
-  list (a clustered one's).  One whose every LV has a noauto, nofail or
-  swap line in fstab, or is one LVM skips, is listed without
-  `--allow-uncovered`).
+  (system ID), a shared (lock type) or exported one, one whose metadata is
+  on a PV that isn't here, or a PV `pvs` doesn't list (a clustered one's).
+  One whose every LV has only noauto, nofail or swap lines in fstab, or is
+  one LVM skips, is listed without `--allow-uncovered`; not one with an
+  opened volume group's name, nor (swap aside) one with the installed
+  system's own system ID, worked out from its LVM configuration, hostname
+  and machine ID.  Where that can't be, a nofail line doesn't count).
 - Refusals, exit 1, everything opened closed again (`closed`,
   `close_problems`): `refused` is `[{"code", "text", "dev"}]`, one of
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk

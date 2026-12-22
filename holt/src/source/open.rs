@@ -167,17 +167,28 @@ struct Passed {
     pvs: Vec<String>,
     vg: String,
     id: String,
-    /// What its PVs are, and what to do about it, for people.
+    /// What its PVs are, for people.
     what: String,
-    next: String,
+    next: Next,
+    /// The system ID it isn't opened for.
+    sysid: String,
     /// How many visible LVs it has.
     count: Option<usize>,
     /// Those the installed system may mount, when all of them are known.
     lvs: Option<Vec<String>>,
 }
 
-const PASSED_NEXT: &str =
-    "disconnect that disk and try again, or back up from the running installed system";
+/// What to do about a VG LVM passes over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Next {
+    #[default]
+    Disconnect,
+    /// Another host's, by its system ID.
+    Foreign,
+    /// The installed system's own, by its system ID.
+    Own,
+    Exported,
+}
 
 #[derive(Debug, Clone)]
 struct MdOpen {
@@ -205,6 +216,8 @@ pub struct Opener<'a> {
     pools: Vec<String>,
     btrfs: Vec<BtrfsFs>,
     passed: Vec<Passed>,
+    /// The root mounted at the altroot.
+    mounted: Option<Root>,
     names_md: BTreeMap<String, String>,
     names_luks: BTreeMap<String, String>,
     last_key: Option<usize>,
@@ -244,6 +257,7 @@ impl<'a> Opener<'a> {
             pools: Vec::new(),
             btrfs: Vec::new(),
             passed: Vec::new(),
+            mounted: None,
             names_md: BTreeMap::new(),
             names_luks: BTreeMap::new(),
             last_key: None,
@@ -270,15 +284,7 @@ impl<'a> Opener<'a> {
     ///
     /// The refusal that stopped it; the caller closes what `state` holds.
     pub fn run(&mut self) -> R<()> {
-        self.run_steps().map_err(|e| {
-            // What is missing may be in a VG LVM passed over.
-            let missing = matches!(e.code, "no_root" | "fstab_device_missing");
-            if missing && !self.o.allow_uncovered && !self.passed.is_empty() {
-                Self::passed_refusal(&self.passed)
-            } else {
-                e
-            }
-        })
+        self.run_steps().map_err(|e| self.missing_passed(e))
     }
 
     fn run_steps(&mut self) -> R<()> {
@@ -308,10 +314,7 @@ impl<'a> Opener<'a> {
         self.mount_rest(&root)?;
         self.extra_filesystems(&root)?;
         self.subvolumes_and_tops()?;
-        let fstab = self
-            .read_in(&self.o.altroot, &self.fstab_path(&root))
-            .unwrap_or_default();
-        self.judge_passed(&fstab)?;
+        self.judge_passed(&self.fstab_text(&root))?;
         self.coverage()?;
         self.final_checks()
     }
@@ -1288,35 +1291,38 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let (sysid, lock) = (field(r, "vg_systemid"), field(r, "vg_lock_type"));
+            // It holds none of its VG's metadata, and no PV that does is here.
+            let unknown = vg == "[unknown]";
             let (whose, next) = if !matches!(lock.as_str(), "" | "none") {
                 (
                     format!(
                         "is shared between machines (lock type {lock:?}, which needs lvmlockd)"
                     ),
-                    PASSED_NEXT.to_string(),
+                    Next::Disconnect,
                 )
             } else if !listed && !sysid.is_empty() {
                 (
                     format!("belongs to another host (system ID {sysid:?})"),
-                    format!(
-                        "if `lvm systemid` on the installed system says {sysid:?}, it is this machine's own: back up from the running system instead; if not, disconnect that disk and try again"
-                    ),
+                    Next::Foreign,
                 )
             } else if exported {
-                (
-                    "is exported".to_string(),
-                    "import it on the installed system (vgimport), or disconnect that disk, and try again".to_string(),
-                )
+                ("is exported".to_string(), Next::Exported)
             } else {
-                ("vgs doesn't list".to_string(), PASSED_NEXT.to_string())
+                ("vgs doesn't list".to_string(), Next::Disconnect)
             };
             found.push(Passed {
                 pvs: vec![pv],
-                what: format!("a PV of volume group {vg:?}, which {whose}"),
+                what: if unknown {
+                    "a PV of a volume group whose metadata isn't found (on a disk that isn't here?)"
+                        .into()
+                } else {
+                    format!("a PV of volume group {vg:?}, which {whose}")
+                },
                 next,
-                vg,
+                sysid,
+                vg: if unknown { String::new() } else { vg },
                 id,
-                count: field(r, "lv_count").parse().ok(),
+                count: field(r, "lv_count").parse().ok().filter(|_| !unknown),
                 lvs: None,
             });
         }
@@ -1338,7 +1344,6 @@ impl<'a> Opener<'a> {
             found.push(Passed {
                 pvs: vec![p.clone()],
                 what: "a PV that LVM doesn't list (of a clustered volume group?)".into(),
-                next: PASSED_NEXT.into(),
                 ..Passed::default()
             });
         }
@@ -1396,40 +1401,98 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
-    /// What comes of the VGs LVM passed over, the installed system's fstab
-    /// being TEXT: listed in `unmounted` where it doesn't count on any LV of
-    /// theirs (each has a noauto, nofail or swap line there, or is one LVM
-    /// skips), or with --allow-uncovered; else refused.
-    fn judge_passed(&mut self, text: &str) -> R<()> {
+    /// The VGs opened.
+    fn opened_vgs(&self) -> Vec<&str> {
+        self.opened
+            .iter()
+            .filter(|v| v.get_str("kind") == Some("vg"))
+            .filter_map(|v| v.get_str("vg"))
+            .collect()
+    }
+
+    /// The VGs LVM passed over, the installed system's fstab being TEXT:
+    /// those it starts without (each LV has noauto, nofail or swap lines
+    /// only, or is one LVM skips), and the others.  A VG with the installed
+    /// system's own system ID is opened there, so only swap is left out;
+    /// where its ID can't be told, an LV with a nofail line may be one it
+    /// mounts.  A name an opened VG has is that VG's in fstab.
+    fn sort_passed(&self, text: &str) -> (Vec<Passed>, Vec<Passed>) {
         let lines = crate::mounts::parse_fstab(text);
-        let spared = |vg: &str, lv: &String| {
-            let names = [
-                format!("/dev/{vg}/{lv}"),
-                format!("/dev/mapper/{}", parse::dm_name(vg, lv)),
-            ];
-            lines.iter().any(|e| {
-                names.contains(&e.spec)
-                    && (e.vfstype == "swap"
-                        || e.options
-                            .split(',')
-                            .any(|o| matches!(o, "noauto" | "nofail")))
-            })
+        let opened = self.opened_vgs();
+        let own = if self.passed.iter().any(|p| p.next == Next::Foreign) {
+            self.own_system_ids()
+        } else {
+            Some(Vec::new())
         };
-        let mut missing = Vec::new();
-        for p in std::mem::take(&mut self.passed) {
-            let ok = p
-                .lvs
-                .as_ref()
-                .is_some_and(|l| l.iter().all(|lv| spared(&p.vg, lv)));
-            if !ok && !self.o.allow_uncovered {
-                missing.push(p);
-                continue;
-            }
-            let why = if ok {
-                "; the installed system starts without its LVs (fstab's noauto, nofail or swap lines, or LVs that LVM skips)"
-            } else {
-                ""
+        let spared = |p: &Passed, lv: &String| {
+            let names = [
+                format!("/dev/{}/{lv}", p.vg),
+                format!("/dev/mapper/{}", parse::dm_name(&p.vg, lv)),
+            ];
+            let away: &[&str] = match (p.next, &own) {
+                (Next::Own, _) => &[],
+                (Next::Foreign, None) => &["noauto"],
+                _ => &["noauto", "nofail"],
             };
+            let mut its = lines.iter().filter(|e| names.contains(&e.spec)).peekable();
+            its.peek().is_some()
+                && its
+                    .all(|e| e.vfstype == "swap" || e.options.split(',').any(|o| away.contains(&o)))
+        };
+        self.passed
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                if p.next == Next::Foreign
+                    && own.as_ref().is_some_and(|o| o.contains(&p.sysid))
+                {
+                    p.next = Next::Own;
+                    p.what = format!(
+                        "a PV of volume group {:?}, which has the installed system's own system ID ({:?})",
+                        p.vg, p.sysid
+                    );
+                }
+                p
+            })
+            .partition(|p| {
+                p.lvs.as_ref().is_some_and(|l| {
+                    l.is_empty()
+                        || (!opened.contains(&p.vg.as_str()) && l.iter().all(|lv| spared(p, lv)))
+                })
+            })
+    }
+
+    /// The system IDs whose VGs the installed system opens (`systemid`).
+    fn own_system_ids(&self) -> Option<Vec<String>> {
+        let alt = &self.o.altroot;
+        super::systemid::own_ids(&|rel| {
+            let text = self.read_in(alt, rel);
+            let there = || {
+                self.view_path(rel)
+                    .unwrap_or_else(|| self.in_root(alt, rel))
+                    .is_some_and(|p| self.h.lexists(&p))
+            };
+            if text.is_none() && there() {
+                return None;
+            }
+            Some(text)
+        })
+    }
+
+    /// What comes of the VGs LVM passed over: listed in `unmounted` where
+    /// the installed system starts without them (`sort_passed`), or with
+    /// --allow-uncovered; else refused.
+    fn judge_passed(&mut self, text: &str) -> R<()> {
+        let (spared, others) = self.sort_passed(text);
+        if !others.is_empty() && !self.o.allow_uncovered {
+            return Err(self.passed_refusal(&others, " (--allow-uncovered lists it instead)"));
+        }
+        let why = "; the installed system starts without its LVs (fstab's noauto, nofail or swap lines, or LVs that LVM skips)";
+        for (p, why) in spared
+            .iter()
+            .map(|p| (p, why))
+            .chain(others.iter().map(|p| (p, "")))
+        {
             for pv in &p.pvs {
                 self.unmounted.push(
                     Obj::new()
@@ -1441,27 +1504,102 @@ impl<'a> Opener<'a> {
                 );
             }
         }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        Err(Self::passed_refusal(&missing))
+        Ok(())
     }
 
-    fn passed_refusal(passed: &[Passed]) -> Refusal {
+    /// The refusal E, or, where what it misses (the root, or an fstab line's
+    /// device) may be in a VG LVM passed over, that VG's.  --allow-uncovered
+    /// brings neither back.
+    fn missing_passed(&self, e: Refusal) -> Refusal {
+        if self.o.allow_uncovered || self.passed.is_empty() {
+            return e;
+        }
+        let may: Vec<Passed> = match (e.code, &self.mounted) {
+            ("no_root", _) => self.passed.clone(),
+            ("fstab_device_missing", Some(root)) => {
+                let spec = e.dev.as_deref().unwrap_or_default();
+                self.sort_passed(&self.fstab_text(root))
+                    .1
+                    .into_iter()
+                    .filter(|p| self.may_hold(p, spec))
+                    .collect()
+            }
+            _ => return e,
+        };
+        if may.is_empty() {
+            return e;
+        }
+        self.passed_refusal(&may, "")
+    }
+
+    /// Whether the missing device SPEC, of an fstab line, may be an LV of P:
+    /// by its VG's name where it gives one.
+    fn may_hold(&self, p: &Passed, spec: &str) -> bool {
+        let Some(name) = spec
+            .strip_prefix("/dev/")
+            .filter(|n| !n.starts_with("disk/"))
+        else {
+            // A UUID or a label.
+            return true;
+        };
+        let of = |vg: &str| {
+            let dm = format!("mapper/{}", parse::dm_name(vg, ""));
+            name.strip_prefix(vg).is_some_and(|r| r.starts_with('/'))
+                || name.strip_prefix(&dm).is_some_and(|r| !r.starts_with('-'))
+        };
+        if p.vg.is_empty() {
+            return name.contains('/');
+        }
+        of(&p.vg) && !self.opened_vgs().contains(&p.vg.as_str())
+    }
+
+    /// Whether any of PVS is on a disk of the root's, which can't be
+    /// disconnected.
+    fn beside_root(&self, pvs: &[String]) -> bool {
+        let root = self
+            .mounted
+            .as_ref()
+            .map(|r| self.root_disks(r))
+            .unwrap_or_default();
+        !root.is_empty()
+            && pvs
+                .iter()
+                .any(|p| self.disks_of(p).iter().any(|d| root.contains(d)))
+    }
+
+    fn passed_refusal(&self, passed: &[Passed], flag: &str) -> Refusal {
         let each: Vec<String> = passed
             .iter()
             .map(|p| {
+                let next = match (p.next, self.beside_root(&p.pvs)) {
+                    (Next::Own, _) => {
+                        "the stick can't open a volume group with a system ID: back up from the running installed system".to_string()
+                    }
+                    (Next::Exported, true) => {
+                        "import it on the installed system (vgimport), and try again".into()
+                    }
+                    (Next::Exported, false) => {
+                        "import it on the installed system (vgimport), or disconnect that disk, and try again".into()
+                    }
+                    (_, true) => "back up from the running installed system".into(),
+                    (Next::Disconnect, false) => {
+                        "disconnect that disk and try again, or back up from the running installed system".into()
+                    }
+                    (Next::Foreign, false) => format!(
+                        "if `lvm systemid` on the installed system says {:?}, it is this machine's own: back up from the running system instead; if not, disconnect that disk and try again",
+                        p.sysid
+                    ),
+                };
                 format!(
-                    "{} is {}: LVM passes over it here and it isn't opened, so what is on it wouldn't be backed up; {}",
+                    "{} is {}: LVM passes over it here and it isn't opened, so what is on it wouldn't be backed up; {next}",
                     p.pvs.join(", "),
                     p.what,
-                    p.next
                 )
             })
             .collect();
         Refusal {
             code: "uncovered",
-            text: format!("{} (--allow-uncovered lists it instead)", each.join(". ")),
+            text: format!("{}{flag}", each.join(". ")),
             dev: None,
         }
     }
@@ -3049,6 +3187,11 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
+    fn fstab_text(&self, root: &Root) -> String {
+        self.read_in(&self.o.altroot, &self.fstab_path(root))
+            .unwrap_or_default()
+    }
+
     fn fstab_path(&self, root: &Root) -> String {
         if let Some(l) = &root.abroot {
             let p = format!("var/lib/abroot/etc/{l}/fstab");
@@ -3063,6 +3206,7 @@ impl<'a> Opener<'a> {
     }
 
     fn mount_root(&mut self, root: &Root) -> R<()> {
+        self.mounted = Some(root.clone());
         let alt = self.o.altroot.clone();
         match &root.at {
             RootAt::Dev { dev, fstype } => {

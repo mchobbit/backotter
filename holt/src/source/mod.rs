@@ -20,6 +20,7 @@ pub mod host;
 pub mod open;
 pub mod parse;
 pub mod state;
+mod systemid;
 #[cfg(test)]
 mod tests;
 pub mod view;

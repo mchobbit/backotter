@@ -284,8 +284,12 @@ impl Builder<'_> {
                 ));
             }
             let bootfs = p.at(&["properties", "bootfs"]).and_then(Value::as_str);
-            if let Some(b) = bootfs.filter(|b| !matches!(*b, "" | "-") && !safe_dataset_name(b)) {
-                out.push(bad_dataset(b));
+            if let Some(b) = bootfs
+                .filter(|b| !matches!(*b, "" | "-"))
+                .map(|b| self.bootfs_made(&n, b))
+                .filter(|b| !safe_dataset_name(b))
+            {
+                out.push(bad_dataset(&b));
             }
         }
         for d in layout.arr(&["storage", "zfs", "tools", "datasets"]) {

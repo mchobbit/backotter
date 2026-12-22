@@ -994,6 +994,67 @@ class Runner(unittest.TestCase):
         self.assertEqual(row["gm"], 0.0)
         self.assertEqual(row["counts"], {"PASS": 1, "FAIL": 0, "LIMIT": 0})
 
+    def test_bko_holt_built_since_the_plan(self):
+        """A HoltTest2 beside the gate builds this very code's bko-holt after the gate's plan keyed
+        it absent (t2g-20261222T1613-eeb2, copland): gate:bin:version checked it, so its PASS counts."""
+        cell, code = "gate:bin:version", H["9"]
+
+        def go(now, needs, at_plan=None, planned_other=None, checked=None):
+            """run_one with bko-holt NOW ({PLAT: sha256}) at the measure, AT_PLAN when planned, and
+            CHECKED (default NOW) there while bincheck.sh ran."""
+            def inputs(sums, other="ver:1"):
+                return {"bin": dict({"linux/restic-bko": other},
+                                    **{f"{p}/bko-holt": "sha256:" + sums[p] if p in sums else "absent"
+                                       for p in ("linux", "freebsd")})}
+
+            class IO(FakeIO):
+                def script(self, host, script, data, timeout=120):
+                    if not data.get("measure"):
+                        return super().script(host, script, data, timeout)
+                    i = inputs(now)
+                    return {"measure": {cell: {"inputs": i, "key": keys.key(cell, i), "groups": keys.groups(i),
+                                               "spec": None, "unknown": []}}}
+            io, ctx = IO(), Ctx()
+            for f in ctx.facts.values():
+                f["holt_bins"] = {code: {"path": "x", "sums": dict(at_plan)}} if at_plan else {}
+            env, _ = env_with(io, [cell], ctx)
+            planned = keys.key(cell, inputs(at_plan or {}, planned_other or "ver:1"))
+            env.plan.cells[0].key = planned
+            o = gate.Outcome(dict(needs, agree="PASS"))
+            o.meta = {"bin": {"holt_code": code, "holt": now if checked is None else checked}}
+            entry = gate.run_one(env, cell, lambda a: o)
+            row = io.rows[0]
+            self.assertEqual(entry["valid"], row["valid"])
+            self.assertEqual(row["planned_key"], planned)
+            from t2lib import ledger
+            full = ledger.complete(dict(row, commit="a" * 40, committed=True, dirty={}, copy="c"), host="copland")
+            self.assertEqual(ledger.validate(full), [])
+            return row
+
+        linux, both = {"linux": H["1"]}, {"linux": H["1"], "freebsd": H["2"]}
+        r = go(linux, {"holt/bko-holt": "PASS", "holt/freebsd/bko-holt": "SKIP"})
+        self.assertTrue(r["valid"], r["note"])
+        self.assertEqual(r["extra"]["made"], ["bin/linux/bko-holt"])
+        self.assertIn("built since the plan", r["note"])
+        # one there at the plan, the other built since
+        r = go(both, {"holt/bko-holt": "PASS", "holt/freebsd/bko-holt": "PASS"}, at_plan=linux)
+        self.assertTrue(r["valid"], r["note"])
+        self.assertEqual(r["extra"]["made"], ["bin/freebsd/bko-holt"])
+        for why, a in (
+                ("it came after the check, which had none", (linux, {"holt/bko-holt": "SKIP"})),
+                ("no line of it", (linux, {})),
+                ("only one of the two was checked", (both, {"holt/bko-holt": "PASS", "holt/freebsd/bko-holt": "SKIP"})),
+                ("another input changed too", (linux, {"holt/bko-holt": "PASS"}, None, "ver:2")),
+                ("another build of it than the plan's", (linux, {"holt/bko-holt": "PASS"}, {"linux": H["3"]})),
+                ("another build of it than the check read", (linux, {"holt/bko-holt": "PASS"}, None, None,
+                                                             {"linux": H["3"]})),
+                ("not known which build the check read", (linux, {"holt/bko-holt": "PASS"}, None, None, {}))):
+            with self.subTest(why):
+                r = go(*a)
+                self.assertFalse(r["valid"])
+                self.assertNotIn("made", r["extra"])
+                self.assertIn("differ from the plan's", r["note"])
+
     def test_fast_in_order_slow_at_once_and_stops(self):
         order, live, peak = [], [0], [0]
         lock = threading.Lock()
@@ -1156,6 +1217,53 @@ class Runner(unittest.TestCase):
         exp = gate.expected_versions(env, f["commits"])
         self.assertEqual(exp["haiku/rustic-bko"], ("0.11.4+backotter.7", "0.13.0+backotter.6"))
         self.assertEqual(exp["linux/restic-bko"], ("0.19.1+backotter.5", ""))
+
+    def test_bin_layer_says_which_bko_holt_it_read(self):
+        """run_bin's own shell line: the sha256 of each bko-holt that was there all through the check."""
+        import hashlib
+        tmp = tempfile.mkdtemp(prefix="t2-bin-holt-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        code = keys.holt_code(keys.TreeSource(REPO))
+        hd = os.path.join(tmp, "holt-bin", code)
+
+        class IO(FakeIO):
+            def sh(self, host, cmd, timeout=60, input=None):
+                p = subprocess.run(["bash", "-c", cmd], input=input, capture_output=True, timeout=60)
+                return p.returncode, p.stdout.decode(), p.stderr.decode()
+
+            def fetch(self, host, d, names):
+                out = {}
+                for n in names:
+                    p = os.path.join(d, n)
+                    if os.path.exists(p):
+                        with open(p) as f:
+                            out[n] = f.read()
+                return out
+
+        def go(during="", there=("bko-holt", "freebsd/bko-holt")):
+            shutil.rmtree(tmp)
+            for n in there:
+                os.makedirs(os.path.dirname(os.path.join(hd, n)), exist_ok=True)
+                with open(os.path.join(hd, n), "w") as f:
+                    f.write(n)
+            env, _ = env_with(IO(), ["gate:bin:abi"])
+            env.host_root = tmp
+            copy = os.path.join(tmp, "copy")
+            os.makedirs(os.path.join(copy, "testvm", "test2", "gate"))
+            with open(os.path.join(copy, "testvm", "test2", "gate", "bincheck.sh"), "w") as f:
+                f.write("h=%s\n%s\necho PASS abi holt/freebsd/bko-holt: fine\nexit 1\n" % (hd, during))
+            env.copy_path = lambda host: copy
+            env.out_dir = lambda name, attempt: os.path.join(tmp, "out")
+            o = gate.run_bin(env, "abi", "chopin", 1)
+            self.assertNotEqual(o.verdict, "HARNESS", o.note)      # bincheck.sh's own exit is kept
+            return o.meta["bin"].get("holt")
+        def sha(s):
+            return hashlib.sha256(s.encode()).hexdigest()
+        linux, fbsd = sha("bko-holt"), sha("freebsd/bko-holt")
+        self.assertEqual(go(), {"linux": linux, "freebsd": fbsd})
+        self.assertEqual(go('echo other > "$h/bko-holt"'), {"freebsd": fbsd})             # another build came
+        self.assertEqual(go('mkdir "$h/illumos"; echo x > "$h/illumos/bko-holt"'), {"linux": linux, "freebsd": fbsd})
+        self.assertIsNone(go('mkdir -p "$h"; echo x > "$h/bko-holt"', there=()))          # it came during the check
 
 
 class MacTree(unittest.TestCase):

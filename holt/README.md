@@ -374,6 +374,9 @@ hand, then `--only boot`.
   `readonly` null, `compression_unread` true on the subvolume or
   `top_level`, `default_subvolume` null on a mounted filesystem,
   `qgroups.error`.  `load` goes on without it and says so in a note.
+  A filesystem whose every mount is covered by another one is not asked:
+  the same marks, `subvolumes` null, and a warning; `load` then makes the
+  subvolumes its mounts and fstab name.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names.  Each mount has `size_bytes`,

@@ -199,7 +199,18 @@ pub(super) fn btrfs_json(
             || record(known_top).unwrap_or(Value::Null),
             |p| top_level_json(sys, &p, features.as_deref()),
         );
-        if let Some(m) = mounts.first() {
+        // Asked at a mount that is what's there: where another covers it
+        // (`crate::mounts::hidden`), that one's filesystem would answer.
+        // Any directory of this one will do, a file bound somewhere won't.
+        // A covered place isn't even looked at: a dead network mount there
+        // would hang.
+        let seen = |m: &&&Mount| !crate::mounts::hidden(ctx.mounts, m);
+        let at = mounts
+            .iter()
+            .chain(&all)
+            .find(|m| seen(m) && sys.is_dir(&m.target))
+            .or_else(|| mounts.first().filter(seen));
+        if let Some(m) = at {
             if let Ok(out) = sys.run_slow(
                 "btrfs",
                 &["subvolume", "list", "-a", "-p", "-u", "-q", &m.target],
@@ -279,6 +290,13 @@ pub(super) fn btrfs_json(
                     }
                 };
             }
+        } else if let Some(m) = mounts.first() {
+            let mut lost = "its subvolumes and its default subvolume";
+            if ours && sys.is_dir(&format!("{sysfs}/qgroups")) {
+                lost = "its subvolumes, its default subvolume, its quota groups and limits";
+                qgroups = Obj::new().set("error", "no mount reaches it").build();
+            }
+            sys.warn(format!("btrfs {uuid}: another mount covers it at {}: {lost} aren't recorded; unmount what covers it and dump again", m.target));
         }
         out.push(
             Obj::new()

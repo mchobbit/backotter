@@ -439,6 +439,102 @@ fn btrfs_subvolumes_under_another_mount() {
     );
 }
 
+/// A btrfs mount another file system covers isn't asked for the subvolumes,
+/// the default one and the quota groups: what covers it would answer.  Asked
+/// is a mount of the same btrfs that is seen, a bind of a directory in it
+/// too; without one, nothing is recorded, and a warning says so.
+#[test]
+fn btrfs_mounts_under_another_mount() {
+    let qgroups = "qgroupid rfer excl max_rfer max_excl parent\n-------- ---- ---- -------- -------- ------\n0/256 16384 16384 1048576 none ---\n";
+    let sub = |path: &str| {
+        format!(
+            "ID 256 gen 99 parent 5 top level 5 parent_uuid - uuid 6c8a1b2c-0000-4000-8000-000000000001 path {path}\n"
+        )
+    };
+    let dump = |mounts: &str| {
+        let t = bios_btrfs();
+        t.file("/proc/self/mountinfo", mounts)
+            .dir("/sys/fs/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf/qgroups")
+            .dir("/srv")
+            .dir("/opt")
+            .file("/etc/one", "");
+        let mut r = super::bios_btrfs_runner().with("btrfs qgroup show -p -r -e --raw /", qgroups);
+        for (at, name) in [("/srv", "@upper"), ("/opt", "@rootfs")] {
+            r = r
+                .with(
+                    &format!("btrfs subvolume list -a -p -u -q {at}"),
+                    &sub(name),
+                )
+                .with(&format!("btrfs subvolume list -a -r {at}"), "")
+                .with(
+                    &format!("btrfs subvolume get-default {at}"),
+                    &format!("ID 256 gen 99 top level 5 path {name}\n"),
+                )
+                .with(&format!("btrfs qgroup show -p -r -e --raw {at}"), qgroups);
+        }
+        run(&t, true, r)
+    };
+    let fs = |v: &Value| v.at(&["storage", "btrfs", "0"]).cloned().unwrap();
+    let covered = |v: &Value| -> Vec<String> {
+        v.get("warnings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(str::to_string))
+            .filter(|w| w.starts_with("btrfs "))
+            .collect()
+    };
+    let srv = "40 26 0:25 / /srv rw - btrfs /dev/vda6 rw,subvolid=5,subvol=/\n";
+    let upper = "41 40 0:31 / /srv rw - btrfs /dev/vdb rw,subvolid=5,subvol=/\n";
+
+    // Its first mount is covered, its second is /.
+    let v = dump(&format!(
+        "{srv}{upper}26 1 0:25 /@rootfs / rw - btrfs /dev/vda6 rw,subvolid=256,subvol=/@rootfs\n"
+    ));
+    assert_eq!(s(&fs(&v), &["subvolumes", "0", "path"]), "@rootfs");
+    assert_eq!(u(&fs(&v), &["default_subvolume", "id"]), 5);
+    assert_eq!(covered(&v), Vec::<String>::new());
+
+    // Its only mount is covered, by another btrfs or a tmpfs; a bind of one
+    // of its files isn't a place to ask at.
+    let root = "26 1 254:1 / / rw - ext4 /dev/vda1 rw\n";
+    let file =
+        "42 26 0:25 /@rootfs/one /etc/one rw - btrfs /dev/vda6 rw,subvolid=256,subvol=/@rootfs\n";
+    for over in [upper, "41 40 0:32 / /srv rw - tmpfs tmpfs rw\n"] {
+        let v = dump(&format!("{root}{srv}{over}{file}"));
+        let f = fs(&v);
+        assert_eq!(f.get("subvolumes"), Some(&Value::Null), "{over}");
+        assert_eq!(f.get("default_subvolume"), Some(&Value::Null), "{over}");
+        assert!(f.at(&["qgroups", "error"]).is_some(), "{over}");
+        let w = covered(&v);
+        assert!(
+            w.len() == 1
+                && w[0].contains("another mount covers it at /srv: its subvolumes, its default subvolume, its quota groups and limits aren't recorded"),
+            "{w:?}"
+        );
+    }
+
+    // A directory of it is bound elsewhere: asked there, not at the file,
+    // also where no mount is a subvolume's own root.
+    let bind =
+        "43 26 0:25 /@rootfs/opt /opt rw - btrfs /dev/vda6 rw,subvolid=256,subvol=/@rootfs\n";
+    let covered_bind = srv.replace(" / /srv ", " /home /srv ");
+    for mounts in [
+        format!("{srv}{upper}{file}{bind}"),
+        format!("{covered_bind}{upper}{file}{bind}"),
+        format!("{file}{bind}"),
+    ] {
+        let v = dump(&format!("{root}{mounts}"));
+        assert_eq!(
+            s(&fs(&v), &["subvolumes", "0", "path"]),
+            "@rootfs",
+            "{mounts}"
+        );
+        assert_eq!(s(&fs(&v), &["default_subvolume", "path"]), "@rootfs");
+        assert_eq!(covered(&v), Vec::<String>::new(), "{mounts}");
+    }
+}
+
 /// The top level's own flag and compression, where `property get` fails:
 /// null and marked, a note, and no `ro true`.
 #[test]

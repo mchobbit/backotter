@@ -7805,7 +7805,7 @@ impl Builder<'_> {
             let named = self.btrfs_named_subvolumes(fs);
             if !named.is_empty() {
                 self.notes.push(format!(
-                    "btrfs {uuid}: the layout doesn't list its subvolumes (its dump couldn't run btrfs); made are those its mounts name, {}: any other comes back as a plain directory, without its properties",
+                    "btrfs {uuid}: the layout doesn't list its subvolumes (its dump couldn't read them); made are those its mounts name, {}: any other comes back as a plain directory, without its properties",
                     named.join(", ")
                 ));
                 subs = named
